@@ -161,6 +161,7 @@ fn bif_export_trap() {}
 
 /// A trapped BIF is scheduled out at `beam_bif_export_trap` with the caller's return
 /// address on the stack, the way `emit_enter_erlang_frame` leaves it for the export call.
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn note_export_trap(process: &mut Process) {
     let resume = process
         .native_retry_site()

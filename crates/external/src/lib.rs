@@ -10,8 +10,9 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
 use arinsal_term::raw::{
-    BinRef, Cons, Tuple, allocate_iolist_binary, finish_iolist_binary_output, term_at_pointer,
-    term_from_bits, with_iolist_binary_output,
+    BinRef, Cons, DEF_WSTACK_SIZE, SavedWordStack, Tuple, WStackDefault, WordStack,
+    allocate_iolist_binary, finish_iolist_binary_output, term_at_pointer, term_from_bits,
+    with_iolist_binary_output,
 };
 use arinsal_term::{
     Atom, FunRef, HeapAlloc, Identity, RefcBinary, Term, TermBuilder, TermKind, atoms, cmp_exact,
@@ -471,12 +472,12 @@ fn atom_bytes_in(
         out.extend_from_slice(&[82, iix]);
         return Ok(());
     }
-    let (name, latin1_chars) = atoms.table.encoding_info(atom).ok_or(EncodeError::BadArg)?;
-    if minor <= 1
-        && let Some(chars) = latin1_chars
-    {
+    let entry = atoms.table.entry(atom).ok_or(EncodeError::BadArg)?;
+    let name = entry.name;
+    if minor <= 1 && entry.latin1_chars >= 0 {
+        let chars = entry.latin1_chars as usize;
         out.extend_from_slice(&[100, (chars >> 8) as u8, chars as u8]);
-        if chars == name.len() {
+        if chars == entry.len {
             out.extend_from_slice(name.as_bytes());
         } else {
             for character in name.chars() {
@@ -486,10 +487,10 @@ fn atom_bytes_in(
         return Ok(());
     }
     let bytes = name.as_bytes();
-    if bytes.len() <= 255 {
-        out.extend_from_slice(&[119, bytes.len() as u8]);
+    if entry.len <= 255 {
+        out.extend_from_slice(&[119, entry.len as u8]);
     } else {
-        out.extend_from_slice(&[118, (bytes.len() >> 8) as u8, bytes.len() as u8]);
+        out.extend_from_slice(&[118, (entry.len >> 8) as u8, entry.len as u8]);
     }
     out.extend_from_slice(bytes);
     Ok(())
@@ -506,23 +507,19 @@ struct Atoms<'a> {
 // Port of erts/emulator/beam/external.c:encode_atom_size, OTP-29.1.1.
 #[inline(always)]
 fn atom_size_in(atoms: Atoms<'_>, atom: Atom, minor: u8) -> Result<usize, EncodeError> {
-    let (name, latin1_chars) = atoms.table.encoding_info(atom).ok_or(EncodeError::BadArg)?;
+    let entry = atoms.table.entry(atom).ok_or(EncodeError::BadArg)?;
     // Port of external.c (encode_atom_size): the full size is counted and the atom is
     // entered in the cache map (insert_acache_map).
     if let Some(acmp) = atoms.acmp {
         acmp.insert(atom);
     }
-    Ok(
-        if minor <= 1
-            && let Some(chars) = latin1_chars
-        {
-            3 + chars
-        } else if name.len() <= 255 {
-            2 + name.len()
-        } else {
-            3 + name.len()
-        },
-    )
+    Ok(if minor <= 1 && entry.latin1_chars >= 0 {
+        3 + entry.latin1_chars as usize
+    } else if entry.len <= 255 {
+        2 + entry.len
+    } else {
+        3 + entry.len
+    })
 }
 
 /// Read the local node name and creation the first time a pid, port or reference needs them.
@@ -539,15 +536,14 @@ fn resolve_local_node(opts: &mut EncodeOpts, source: Option<fn() -> (Atom, u32)>
 // Port of erts/emulator/beam/external.c (encode_one_cons), OTP-29.1.1.
 #[inline(always)]
 fn encode_one_cons(
-    stack: &mut WStack,
+    stack: &mut WStack<'_>,
     out: &mut impl ByteOutput,
-    cons: Cons<'static>,
+    cons: Cons<'_>,
 ) -> Result<Term, EncodeError> {
     let len_cnt = pop_stack_small(stack);
     let (head, tail) = cons.pair();
     if is_list_term(tail) {
-        stack.push(stack_small(len_cnt + 1)?);
-        push_term_task(stack, ENC_ONE_CONS, tail);
+        stack.push3(stack_small(len_cnt + 1)?, ENC_ONE_CONS, tail.word());
     } else {
         let len_at = pop_stack_small(stack);
         out.patch(
@@ -701,7 +697,7 @@ fn size_rare(
     obj: Term,
     opts: &mut EncodeOpts,
     node_source: Option<fn() -> (Atom, u32)>,
-    stack: &mut WStack,
+    stack: &mut WStack<'_>,
     table: Atoms<'_>,
 ) -> Result<(usize, usize, Option<Term>), EncodeError> {
     let minor = opts.minor;
@@ -721,8 +717,16 @@ fn size_rare(
                     let size = checked.size();
                     add!(5);
                     if size > 0 {
-                        push_size_array(stack, obj, size, ARRAY_FLAT_VALUES);
-                        push_size_array(stack, obj, size, ARRAY_FLAT_KEYS);
+                        let (kptr, vptr, n) =
+                            raw::flatmap_key_value_ptrs(obj).ok_or(EncodeError::BadArg)?;
+                        debug_assert_eq!(n, size);
+                        // WSTACK_PUSH4(values, TERM_ARRAY_OP(size), keys, TERM_ARRAY_OP(size))
+                        stack.push4(
+                            vptr as u64,
+                            term_array_op(n as u64),
+                            kptr as u64,
+                            term_array_op(n as u64),
+                        );
                     }
                 }
                 arinsal_maps::CheckedMapKind::Hashmap(_) => {
@@ -731,7 +735,7 @@ fn size_rare(
                     if children.is_head() {
                         add!(5);
                     }
-                    push_hashmap_root_tasks(stack, obj, size_op(SIZE_HASHMAP_NODE), None)?;
+                    push_hashmap_root_tasks(stack, obj, HASHMAP_NODE_OP, None)?;
                 }
             }
         }
@@ -795,10 +799,13 @@ fn size_rare(
                     stack.push(entry.pid.word());
                     let free = fun.num_free();
                     if free > 1 {
-                        push_size_array(stack, obj, free - 1, ARRAY_FUN_ENV);
+                        let pointer = raw::fun_env_ptr(obj, 1).ok_or(EncodeError::BadArg)?;
+                        stack.push2(pointer, term_array_op((free - 1) as u64));
                     }
                     if free != 0 {
-                        next = Some(fun.free(0).ok_or(EncodeError::BadArg)?);
+                        next = Some(term_at_pointer(
+                            raw::fun_env_ptr(obj, 0).ok_or(EncodeError::BadArg)?,
+                        ));
                     }
                 }
             }
@@ -823,10 +830,13 @@ fn size_rare(
             add!(size);
             let values = record.len();
             if values > 1 {
-                push_size_array(stack, obj, values - 1, ARRAY_RECORD);
+                let pointer = raw::record_value_ptr(obj, 1).ok_or(EncodeError::BadArg)?;
+                stack.push2(pointer, term_array_op((values - 1) as u64));
             }
             if values != 0 {
-                next = Some(record.value(0).ok_or(EncodeError::BadArg)?);
+                next = Some(term_at_pointer(
+                    raw::record_value_ptr(obj, 0).ok_or(EncodeError::BadArg)?,
+                ));
             }
         }
         _ => return Err(EncodeError::BadArg),
@@ -844,7 +854,7 @@ fn enc_rare<O: ByteOutput>(
     kind: TermKind,
     term: Term,
     out: &mut O,
-    stack: &mut WStack,
+    stack: &mut WStack<'_>,
     opts: &mut EncodeOpts,
     node_source: Option<fn() -> (Atom, u32)>,
     table: Atoms<'_>,
@@ -867,11 +877,13 @@ fn enc_rare<O: ByteOutput>(
                             .map_err(|_| EncodeError::BadArg)?;
                         cold.get_or_insert_with(Default::default).map_sort =
                             Some(Box::new(MapSort::new(pairs)));
-                        stack.push(ENC_START_SORTING_MAP);
-                        stack.push(Term::NON_VALUE.word());
+                        stack.push2(ENC_START_SORTING_MAP, Term::NON_VALUE.word());
                     } else if len > 0 {
+                        let (kptr, vptr, n) =
+                            raw::flatmap_key_value_ptrs(term).ok_or(EncodeError::BadArg)?;
+                        debug_assert_eq!(n, len);
                         // WSTACK_PUSH4(s, kptr, vptr, ENC_MAP_PAIR, size)
-                        push_flatmap_task(stack, term, len)?;
+                        push_flatmap_task(stack, kptr as u64, vptr as u64, n as u64);
                     }
                 }
                 arinsal_maps::CheckedMapKind::Hashmap(_) => {
@@ -890,8 +902,7 @@ fn enc_rare<O: ByteOutput>(
                                 .map_err(|_| EncodeError::BadArg)?;
                             cold.get_or_insert_with(Default::default).map_sort =
                                 Some(Box::new(MapSort::new(pairs)));
-                            stack.push(ENC_START_SORTING_MAP);
-                            stack.push(Term::NON_VALUE.word());
+                            stack.push2(ENC_START_SORTING_MAP, Term::NON_VALUE.word());
                         } else {
                             push_hashmap_root_tasks(stack, term, ENC_HASHMAP_NODE, Some(ENC_TERM))?;
                         }
@@ -968,8 +979,7 @@ fn enc_rare<O: ByteOutput>(
                 atom_bytes_in(table, out, entry.module, opts.minor)?;
                 write_nested_small(out, i64::from(entry.old_index), *opts);
                 write_nested_small(out, i64::from(entry.old_uniq), *opts);
-                stack.push(ENC_PATCH_FUN_SIZE);
-                stack.push(stack_small(at)?);
+                stack.push2(ENC_PATCH_FUN_SIZE, stack_small(at)?);
                 let view = fun_of(term)?;
                 for i in (0..view.num_free()).rev() {
                     push_term_task(stack, ENC_TERM, view.free(i).ok_or(EncodeError::BadArg)?);
@@ -1008,106 +1018,63 @@ fn enc_rare<O: ByteOutput>(
     Ok(())
 }
 
-/// The work stack of the encoder passes (`DECLARE_WSTACK` with the default size).
-type WStack = arinsal_term::raw::WordStack<32>;
+/// `DECLARE_WSTACK` of the encoder passes (`DEF_WSTACK_SIZE`).
+type WStack<'a> = WordStack<'a, DEF_WSTACK_SIZE>;
 
-// Size pass stack words. Port of LIST_TAIL_OP, HASHMAP_NODE_OP and TERM_ARRAY_OP(N) in
-// erts/emulator/beam/external.c (encode_size_struct_int), OTP-29.1.1: erts tells them from
-// terms because they are header-tagged; a `catch` immediate never occurs in a live term and
-// plays that role here, so plain terms are pushed as one word like `WSTACK_FAST_PUSH(s, node)`.
-const SIZE_LIST_TAIL: u64 = 0;
-const SIZE_HASHMAP_NODE: u64 = 1;
-const SIZE_ARRAY: u64 = 2;
-
-// Array kinds of TERM_ARRAY_OP: tuple tasks carry an Eterm* cursor plus a count like erts;
-// other Rust arrays retain their container term and kind with the count.
-const ARRAY_TUPLE: u64 = 0;
-const ARRAY_FLAT_KEYS: u64 = 1;
-const ARRAY_FLAT_VALUES: u64 = 2;
-const ARRAY_FUN_ENV: u64 = 3;
-const ARRAY_RECORD: u64 = 4;
-
-const fn size_op(code: u64) -> u64 {
-    Term::catch(code).word()
+// Port of LIST_TAIL_OP / HASHMAP_NODE_OP / TERM_ARRAY_OP(N) in
+// erts/emulator/beam/external.c (encode_size_struct_int), OTP-29.1.1.
+const LIST_TAIL_OP: u64 = 0;
+const HASHMAP_NODE_OP: u64 = 1 << 2;
+const fn term_array_op(n: u64) -> u64 {
+    n << 6
 }
 
-// Encode pass commands are the raw operation values used by enc_term_int.
-const ENC_TERM_CODE: u64 = 0;
-const ENC_ONE_CONS_CODE: u64 = 1;
-const ENC_PATCH_FUN_SIZE_CODE: u64 = 2;
-const ENC_BIN_COPY_CODE: u64 = 3;
 /// `ERL_ONHEAP_BITS_LIMIT` (erl_bits.h).
 const ERL_ONHEAP_BITS_LIMIT: usize = 64 * 8;
 /// `MAX_SYSIOVEC_IOVLEN` (erl_io_queue.h): the largest `iov_len` of one I/O vector element.
 pub(crate) const MAX_SYSIOVEC_IOVLEN: usize = 1 << 31;
-const ENC_MAP_PAIR_CODE: u64 = 4;
-const ENC_HASHMAP_NODE_CODE: u64 = 5;
-const ENC_START_SORTING_MAP_CODE: u64 = 7;
+
+// Port of ENC_* in erts/emulator/beam/external.c:3200-3209, OTP-29.1.1.
+const ENC_TERM: u64 = 0;
+const ENC_ONE_CONS: u64 = 1;
+const ENC_PATCH_FUN_SIZE: u64 = 2;
+const ENC_BIN_COPY: u64 = 3;
+const ENC_MAP_PAIR: u64 = 4;
+const ENC_HASHMAP_NODE: u64 = 5;
+const ENC_START_SORTING_MAP: u64 = 7;
 const ENC_LAST_ARRAY_ELEMENT: u64 = 10;
-
-const ENC_TERM: u64 = stack_command(ENC_TERM_CODE as i64);
-const ENC_ONE_CONS: u64 = stack_command(ENC_ONE_CONS_CODE as i64);
-const ENC_PATCH_FUN_SIZE: u64 = stack_command(ENC_PATCH_FUN_SIZE_CODE as i64);
-const ENC_BIN_COPY: u64 = stack_command(ENC_BIN_COPY_CODE as i64);
-const ENC_HASHMAP_NODE: u64 = stack_command(ENC_HASHMAP_NODE_CODE as i64);
-const ENC_START_SORTING_MAP: u64 = stack_command(ENC_START_SORTING_MAP_CODE as i64);
-
-const fn stack_command(code: i64) -> u64 {
-    match Term::small(code) {
-        Some(term) => term.word(),
-        None => panic!("ETF stack command must fit a small integer"),
-    }
-}
 
 #[inline(always)]
 fn is_list_term(term: Term) -> bool {
     term.word() & 3 == 1
 }
 
-// Port of WSTACK_PUSH2 in erts/emulator/beam/external.c, OTP-29.1.1.
+// Port of WSTACK_PUSH2(s, ENC_TERM, obj) in erts/emulator/beam/external.c, OTP-29.1.1.
 #[inline(always)]
-fn push_term_task(stack: &mut WStack, command: u64, term: Term) {
-    if command & 63 == 0x1b {
-        stack.push(term.word());
-        stack.push(command);
-    } else {
-        stack.push(command);
-        stack.push(term.word());
-    }
+fn push_term_task(stack: &mut WStack<'_>, command: u64, term: Term) {
+    stack.push2(command, term.word());
 }
 
+// Port of WSTACK_PUSH2(s, ENC_LAST_ARRAY_ELEMENT+i-1, ptr), OTP-29.1.1.
 #[inline(always)]
-// Port of WSTACK_PUSH2 in erts/emulator/beam/external.c (enc_term_int tuple array), OTP-29.1.1.
-fn push_tuple_pointer_task(stack: &mut WStack, command: u64, pointer: u64) {
-    stack.push(command);
-    stack.push(pointer);
+fn push_tuple_pointer_task(stack: &mut WStack<'_>, command: u64, pointer: u64) {
+    stack.push2(command, pointer);
 }
 
+// Port of WSTACK_PUSH4(s, kptr, vptr, ENC_MAP_PAIR, size), OTP-29.1.1.
 #[inline(always)]
-fn push_flatmap_task(
-    stack: &mut WStack,
-    container: Term,
-    remaining: usize,
-) -> Result<(), EncodeError> {
-    stack.push(container.word());
-    stack.push(stack_command(ENC_MAP_PAIR_CODE as i64));
-    stack.push(stack_small(remaining)?);
-    Ok(())
+fn push_flatmap_task(stack: &mut WStack<'_>, kptr: u64, vptr: u64, remaining: u64) {
+    stack.push4(kptr, vptr, ENC_MAP_PAIR, remaining);
 }
 
-// Port of the `WSTACK_PUSH` calls that push a node without an operation word.
+// Port of the `WSTACK_PUSH` / `WSTACK_PUSH2` calls that push a node, OTP-29.1.1.
 #[inline(always)]
-fn push_task(stack: &mut WStack, command: Option<u64>, term: Term) {
-    if let Some(command) = command {
-        if command & 63 == 0x1b {
-            stack.push(term.word());
-            stack.push(command);
-        } else {
-            stack.push(command);
-            stack.push(term.word());
-        }
-    } else {
-        stack.push(term.word());
+fn push_task(stack: &mut WStack<'_>, command: Option<u64>, term: Term) {
+    match command {
+        // Size-pass HASHMAP_NODE_OP is header-tagged: WSTACK_PUSH2(node, HASHMAP_NODE_OP).
+        Some(HASHMAP_NODE_OP) => stack.push2(term.word(), HASHMAP_NODE_OP),
+        Some(command) => stack.push2(command, term.word()),
+        None => stack.push(term.word()),
     }
 }
 
@@ -1118,125 +1085,64 @@ fn stack_small(value: usize) -> Result<u64, EncodeError> {
 
 // Port of the saved integer WSTACK words in erts/emulator/beam/external.c (enc_term_int).
 #[inline(always)]
-fn pop_stack_small(stack: &mut WStack) -> usize {
+fn pop_stack_small(stack: &mut WStack<'_>) -> usize {
     usize::try_from(stack.pop_word()).expect("WSTACK integer fits usize")
 }
 
-// Port of TERM_ARRAY_OP(N) pushes in erts/emulator/beam/external.c
-// (encode_size_struct_int), OTP-29.1.1: `remaining` elements still to read.
+// Port of WSTACK_PUSH2(s, ptr, TERM_ARRAY_OP(remaining)), OTP-29.1.1.
 #[inline(always)]
-fn push_size_array(stack: &mut WStack, container: Term, remaining: usize, kind: u64) {
-    stack.push(container.word());
-    stack.push(size_op(SIZE_ARRAY + (((remaining as u64) << 3) | kind)));
-}
-
-#[inline(always)]
-fn push_size_tuple_array(stack: &mut WStack, pointer: u64, remaining: usize) {
-    stack.push(pointer);
-    stack.push(size_op(
-        SIZE_ARRAY + ((remaining as u64) << 3) + ARRAY_TUPLE,
-    ));
-}
-
-/// Element `len - remaining` of the array a TERM_ARRAY_OP walks.
-#[inline(always)]
-fn size_array_element(kind: u64, container: Term, remaining: usize) -> Result<Term, EncodeError> {
-    match kind {
-        ARRAY_FLAT_KEYS | ARRAY_FLAT_VALUES => {
-            let (key, value) = flatmap_pair(container, remaining)?;
-            Ok(if kind == ARRAY_FLAT_KEYS { key } else { value })
-        }
-        ARRAY_FUN_ENV => {
-            let fun = fun_of(container)?;
-            let index = fun
-                .num_free()
-                .checked_sub(remaining)
-                .ok_or(EncodeError::BadArg)?;
-            fun.free(index).ok_or(EncodeError::BadArg)
-        }
-        _ => {
-            let record = record_of(container)?;
-            let index = record
-                .len()
-                .checked_sub(remaining)
-                .ok_or(EncodeError::BadArg)?;
-            record.value(index).ok_or(EncodeError::BadArg)
-        }
-    }
-}
-
-/// Key and value of a flatmap with `remaining` pairs still to read.
-#[inline(always)]
-fn flatmap_pair(map: Term, remaining: usize) -> Result<(Term, Term), EncodeError> {
-    let checked = arinsal_maps::checked_map(map).map_err(|_| EncodeError::BadArg)?;
-    let arinsal_maps::CheckedMapKind::Flatmap(flat) = checked.kind() else {
-        return Err(EncodeError::BadArg);
-    };
-    flat.pair_at(
-        flat.size()
-            .checked_sub(remaining)
-            .ok_or(EncodeError::BadArg)?,
-    )
-    .ok_or(EncodeError::BadArg)
+fn push_size_tuple_array(stack: &mut WStack<'_>, pointer: u64, remaining: usize) {
+    stack.push2(pointer, term_array_op(remaining as u64));
 }
 
 /// Pop the next object of the size pass, resolving the operation words.
 // Port of the pop section of erts/emulator/beam/external.c (encode_size_struct_int),
 // OTP-29.1.1.
 #[inline(always)]
-fn size_pop(stack: &mut WStack) -> Result<Option<Term>, EncodeError> {
-    let Some(word) = stack.pop() else {
+fn size_pop(stack: &mut WStack<'_>) -> Result<Option<Term>, EncodeError> {
+    if stack.is_empty() {
         return Ok(None);
-    };
-    if word & 63 != 0x1b {
-        return Ok(Some(term_from_bits(word)));
     }
-    let code = word >> 6;
-    if code == SIZE_LIST_TAIL {
-        let tail = term_from_bits(stack.pop_word());
-        if is_list_term(tail) {
-            let (head, rest) = Cons::try_from(tail)
-                .map_err(|_| EncodeError::BadArg)?
-                .pair();
-            push_term_task(stack, size_op(SIZE_LIST_TAIL), rest);
-            Ok(Some(head))
-        } else {
-            Ok(Some(tail))
+    let obj = stack.pop_word();
+    if obj & 3 != 0 {
+        return Ok(Some(term_from_bits(obj)));
+    }
+    match obj {
+        LIST_TAIL_OP => {
+            let tail = term_from_bits(stack.pop_word());
+            if is_list_term(tail) {
+                let (head, rest) = Cons::try_from(tail)
+                    .map_err(|_| EncodeError::BadArg)?
+                    .pair();
+                stack.push2(rest.word(), LIST_TAIL_OP);
+                Ok(Some(head))
+            } else {
+                Ok(Some(tail))
+            }
         }
-    } else if code == SIZE_HASHMAP_NODE {
-        let node = term_from_bits(stack.pop_word());
-        Ok(Some(push_hashmap_node_tasks(
-            stack,
-            node,
-            Some(size_op(SIZE_HASHMAP_NODE)),
-            None,
-        )?))
-    } else {
-        let spec = code - SIZE_ARRAY;
-        let remaining = (spec >> 3) as usize;
-        let obj = if spec & 7 == ARRAY_TUPLE {
+        HASHMAP_NODE_OP => {
+            let node = term_from_bits(stack.pop_word());
+            Ok(Some(push_hashmap_node_tasks(
+                stack,
+                node,
+                Some(HASHMAP_NODE_OP),
+                None,
+            )?))
+        }
+        op if op == term_array_op(1) => Ok(Some(term_at_pointer(stack.pop_word()))),
+        op => {
+            let remaining = op >> 6;
             let pointer = stack.pop_word();
-            let obj = term_at_pointer(pointer);
-            if remaining > 1 {
-                push_size_tuple_array(stack, pointer + 8, remaining - 1);
-            }
-            obj
-        } else {
-            let container = term_from_bits(stack.pop_word());
-            let obj = size_array_element(spec & 7, container, remaining)?;
-            if remaining > 1 {
-                push_term_task(stack, size_op(code - 8), container);
-            }
-            obj
-        };
-        Ok(Some(obj))
+            stack.push2(pointer + 8, term_array_op(remaining - 1));
+            Ok(Some(term_at_pointer(pointer)))
+        }
     }
 }
 
 // Port of erts/emulator/beam/external.c:5812-5825 (HASHMAP_NODE_OP), OTP-29.1.1.
 #[inline(always)]
 fn push_hashmap_root_tasks(
-    stack: &mut WStack,
+    stack: &mut WStack<'_>,
     map: Term,
     node_command: u64,
     term_command: Option<u64>,
@@ -1256,7 +1162,7 @@ fn push_hashmap_root_tasks(
 // Port of erts/emulator/beam/external.c:3404-3419 (ENC_HASHMAP_NODE), OTP-29.1.1.
 #[inline(always)]
 fn push_hashmap_node_tasks(
-    stack: &mut WStack,
+    stack: &mut WStack<'_>,
     node: Term,
     node_command: Option<u64>,
     value_command: Option<u64>,
@@ -1278,7 +1184,7 @@ fn push_hashmap_node_tasks(
 }
 
 #[inline(always)]
-fn push_sorted_map_tasks(stack: &mut WStack, pairs: Vec<(Term, Term)>) {
+fn push_sorted_map_tasks(stack: &mut WStack<'_>, pairs: Vec<(Term, Term)>) {
     // Port of erts/emulator/beam/external.c:3491-3510 (ENC_PUSH_SORTED_MAP), OTP-29.1.1.
     for (key, value) in pairs.into_iter().rev() {
         push_term_task(stack, ENC_TERM, value);
@@ -1607,7 +1513,7 @@ pub enum RefcEncoded {
 // Port of erts/emulator/beam/external.c (TTBSizeContext), OTP-29.1.1.
 struct TtbSizeContext {
     /// The saved work stack (`WSTACK_SAVE`).
-    work: Vec<u64>,
+    work: SavedWordStack,
     /// The object that was about to be sized when the pass yielded.
     current: Option<Term>,
     /// Size returned by `encode_size_struct_int` before the encoder's final binary resize.
@@ -1622,7 +1528,7 @@ struct TtbSizeContext {
 // Port of erts/emulator/beam/external.c (TTBEncodeContext), OTP-29.1.1.
 struct TtbEncodeContext {
     /// The saved work stack (`WSTACK_SAVE`).
-    work: Vec<u64>,
+    work: SavedWordStack,
     current: Option<Term>,
     written: usize,
     direct_started: bool,
@@ -1699,14 +1605,14 @@ impl TtbContext {
             state: TtbState::Size,
             opts: EncodeOpts::default(),
             size: TtbSizeContext {
-                work: Vec::new(),
+                work: SavedWordStack::new(),
                 current: None,
                 encoded: 0,
                 output: 0,
                 done: true,
             },
             encode: TtbEncodeContext {
-                work: Vec::new(),
+                work: SavedWordStack::new(),
                 current: None,
                 written: 0,
                 direct_started: false,
@@ -1757,14 +1663,14 @@ impl TtbContext {
             state: TtbState::Size,
             opts,
             size: TtbSizeContext {
-                work: Vec::new(),
+                work: SavedWordStack::new(),
                 current: Some(term),
                 encoded: encoded_size,
                 output: output_size,
                 done: false,
             },
             encode: TtbEncodeContext {
-                work: Vec::new(),
+                work: SavedWordStack::new(),
                 current: Some(term),
                 written: 0,
                 direct_started: false,
@@ -2223,7 +2129,8 @@ fn encode_size_struct_int(
 ) -> Result<bool, EncodeError> {
     let mut opts = ctx.opts;
     let node_source = ctx.node_source;
-    let mut stack = WStack::new();
+    let mut default = WStackDefault::new();
+    let mut stack = WStack::declare(&mut default);
     stack.restore(&mut ctx.size.work);
     let table = Atoms {
         table: global_atoms(),
@@ -2241,9 +2148,11 @@ fn encode_size_struct_int(
         },
     };
     macro_rules! save {
-        ($pending:expr) => {{
+        ($pending:expr, $save_stack:expr) => {{
             ctx.opts = opts;
-            stack.save(&mut ctx.size.work);
+            if $save_stack {
+                stack.save(&mut ctx.size.work);
+            }
             ctx.size.current = $pending;
             ctx.size.encoded = total;
             ctx.size.output = output_total;
@@ -2262,7 +2171,7 @@ fn encode_size_struct_int(
     loop {
         // `if (ctx && --r <= 0)` of erts: yield before sizing `obj`.
         if work + 1 >= budget {
-            save!(Some(obj));
+            save!(Some(obj), true);
             return Ok(false);
         }
         work += 1;
@@ -2279,7 +2188,7 @@ fn encode_size_struct_int(
                 } else {
                     add!(5);
                     let (head, rest) = cons.pair();
-                    push_term_task(&mut stack, size_op(SIZE_LIST_TAIL), rest);
+                    stack.push2(rest.word(), LIST_TAIL_OP);
                     obj = head;
                     continue;
                 }
@@ -2301,7 +2210,7 @@ fn encode_size_struct_int(
                 // writable), so the dist encode can reference it.
                 // Port of erts/emulator/beam/external.c (encode_size_struct_int, BITSTRING_DEF)
                 // and erl_bits.c (erts_pin_writable_binary), OTP-29.1.1.
-                arinsal_term::writable_finalize(obj);
+                arinsal_term::raw::pin_writable_bitstring(obj);
                 let bits =
                     arinsal_term::erl_bits::bitstring_bit_len(obj).ok_or(EncodeError::BadArg)?;
                 let len = bits.div_ceil(8);
@@ -2349,7 +2258,7 @@ fn encode_size_struct_int(
         match size_pop(&mut stack)? {
             Some(next) => obj = next,
             None => {
-                save!(None);
+                save!(None, false);
                 return Ok(true);
             }
         }
@@ -2381,7 +2290,8 @@ fn enc_term_int(
     };
     // The stack and the pending object live in locals so that the output writes cannot
     // alias them; erts keeps them in registers (`DECLARE_WSTACK`, `obj`).
-    let mut stack = WStack::new();
+    let mut default = WStackDefault::new();
+    let mut stack = WStack::declare(&mut default);
     stack.restore(&mut ctx.encode.work);
     let mut cur = ctx.encode.current.take();
     let mut free_first = ctx.encode.free_first;
@@ -2397,42 +2307,39 @@ fn enc_term_int(
                 break;
             };
             let command = stack.pop_word();
-            let code = command >> 4;
-            if code == ENC_TERM_CODE {
+            if command == ENC_TERM {
                 term_from_bits(object_word)
-            } else if code == ENC_ONE_CONS_CODE {
+            } else if command == ENC_ONE_CONS {
                 let list = term_from_bits(object_word);
                 let cons = Cons::try_from(list).map_err(|_| EncodeError::BadArg)?;
                 encode_one_cons(&mut stack, out, cons)?
-            } else if code == ENC_MAP_PAIR_CODE {
-                let remaining = usize::try_from(object_word).map_err(|_| EncodeError::BadArg)?;
-                let container = term_from_bits(stack.pop_word());
-                let (key, value) = flatmap_pair(container, remaining)?;
+            } else if command == ENC_MAP_PAIR {
+                let remaining = object_word;
+                let vptr = stack.pop_word();
+                let kptr = stack.pop_word();
+                let key = term_at_pointer(kptr);
+                let value = term_at_pointer(vptr);
                 if remaining > 1 {
-                    push_flatmap_task(&mut stack, container, remaining - 1)?;
+                    push_flatmap_task(&mut stack, kptr + 8, vptr + 8, remaining - 1);
                 }
                 push_term_task(&mut stack, ENC_TERM, value);
                 key
-            } else if code >= ENC_LAST_ARRAY_ELEMENT {
+            } else if command >= ENC_LAST_ARRAY_ELEMENT {
                 // ENC_LAST_ARRAY_ELEMENT+N: a tuple element pointer and count.
-                let remaining = code - ENC_LAST_ARRAY_ELEMENT + 1;
+                let remaining = command - ENC_LAST_ARRAY_ELEMENT + 1;
                 let pointer = object_word;
                 let element = term_at_pointer(pointer);
                 if remaining > 1 {
-                    push_tuple_pointer_task(
-                        &mut stack,
-                        stack_command((code - 1) as i64),
-                        pointer + 8,
-                    );
+                    push_tuple_pointer_task(&mut stack, command - 1, pointer + 8);
                 }
                 element
-            } else if code == ENC_PATCH_FUN_SIZE_CODE {
+            } else if command == ENC_PATCH_FUN_SIZE {
                 consumed += 1;
                 let at = usize::try_from(object_word).map_err(|_| EncodeError::BadArg)?;
                 let size = u32::try_from(out.len() - at).map_err(|_| EncodeError::SystemLimit)?;
                 out.patch(at, &size.to_be_bytes());
                 continue;
-            } else if code == ENC_BIN_COPY_CODE {
+            } else if command == ENC_BIN_COPY {
                 let term = term_from_bits(object_word);
                 let bits = pop_stack_small(&mut stack);
                 let copied = pop_stack_small(&mut stack);
@@ -2444,8 +2351,7 @@ fn enc_term_int(
                     stack.push(stack_small(start)?);
                     stack.push(stack_small(copied)?);
                     stack.push(stack_small(bits)?);
-                    stack.push(ENC_BIN_COPY);
-                    stack.push(term.word());
+                    stack.push2(ENC_BIN_COPY, term.word());
                     break;
                 }
                 let amount = len.saturating_sub(copied).min(available);
@@ -2456,8 +2362,7 @@ fn enc_term_int(
                     stack.push(stack_small(start)?);
                     stack.push(stack_small(copied + amount)?);
                     stack.push(stack_small(bits)?);
-                    stack.push(ENC_BIN_COPY);
-                    stack.push(term.word());
+                    stack.push2(ENC_BIN_COPY, term.word());
                 } else {
                     if !bits.is_multiple_of(8) {
                         out.mask_last(0xff << (8 - bits % 8));
@@ -2467,7 +2372,7 @@ fn enc_term_int(
                     }
                 }
                 continue;
-            } else if code == ENC_HASHMAP_NODE_CODE {
+            } else if command == ENC_HASHMAP_NODE {
                 let node = term_from_bits(object_word);
                 cur = Some(push_hashmap_node_tasks(
                     &mut stack,
@@ -2476,7 +2381,7 @@ fn enc_term_int(
                     Some(ENC_TERM),
                 )?);
                 continue;
-            } else if code == ENC_START_SORTING_MAP_CODE {
+            } else if command == ENC_START_SORTING_MAP {
                 debug_assert_eq!(object_word, Term::NON_VALUE.word());
                 let mut sorting = ctx.cold().map_sort.take().ok_or(EncodeError::BadArg)?;
                 let work_budget = budget.saturating_sub(consumed).max(1);
@@ -2485,8 +2390,7 @@ fn enc_term_int(
                     push_sorted_map_tasks(&mut stack, (*sorting).finish());
                 } else {
                     ctx.cold().map_sort = Some(sorting);
-                    stack.push(ENC_START_SORTING_MAP);
-                    stack.push(Term::NON_VALUE.word());
+                    stack.push2(ENC_START_SORTING_MAP, Term::NON_VALUE.word());
                 }
                 continue;
             } else {
@@ -2557,8 +2461,7 @@ fn enc_term_int(
                     let len_at = out.len();
                     out.extend_from_slice(&0u32.to_be_bytes());
                     // `WSTACK_PUSH2(s, ep, 1)` then `goto encode_one_cons`.
-                    stack.push(stack_small(len_at)?);
-                    stack.push(stack_small(1)?);
+                    stack.push2(stack_small(len_at)?, 1);
                     cur = Some(encode_one_cons(&mut stack, out, cons)?);
                 }
             }
@@ -2575,7 +2478,7 @@ fn enc_term_int(
                     let pointer = tuple.element_pointer(0).ok_or(EncodeError::BadArg)?;
                     push_tuple_pointer_task(
                         &mut stack,
-                        stack_command((ENC_LAST_ARRAY_ELEMENT + arity as u64 - 1) as i64),
+                        ENC_LAST_ARRAY_ELEMENT + arity as u64 - 1,
                         pointer,
                     );
                 }
@@ -2584,7 +2487,7 @@ fn enc_term_int(
                 // ERTS_PIN_BITSTRING before the base is read: pinning may move the bytes.
                 // Port of erts/emulator/beam/external.c (enc_term_int, BITSTRING_DEF) and
                 // erl_bits.c (erts_pin_writable_binary), OTP-29.1.1.
-                arinsal_term::writable_finalize(term);
+                arinsal_term::raw::pin_writable_bitstring(term);
                 // SAFETY: the binary owner remains live and no append runs during encoding.
                 let view = unsafe { term.binary_ref() }.ok_or(EncodeError::BadArg)?;
                 let bits = view.bit_len();
@@ -2620,8 +2523,7 @@ fn enc_term_int(
                         stack.push(stack_small(start)?);
                         stack.push(stack_small(0)?);
                         stack.push(stack_small(bits)?);
-                        stack.push(ENC_BIN_COPY);
-                        stack.push(term.word());
+                        stack.push2(ENC_BIN_COPY, term.word());
                     } else {
                         if aligned && bits.is_multiple_of(8) {
                             // copy_binary_to_buffer: one memcpy of the payload.
@@ -2661,7 +2563,9 @@ fn enc_term_int(
         && cur.is_none()
         && ctx.cold.as_ref().is_none_or(|cold| cold.map_sort.is_none());
     ctx.opts = opts;
-    stack.save(&mut ctx.encode.work);
+    if !done {
+        stack.save(&mut ctx.encode.work);
+    }
     ctx.encode.current = cur;
     ctx.encode.free_first = !done;
     if out.failed() || (done && !iovec && !opts.dist && out.len() != ctx.size.output) {
@@ -2678,7 +2582,7 @@ mod map_sort_tests {
         eprintln!(
             "TtbContext={} WStack={} EncodeCold={} BlockHashWalk={} EncodeOpts={} Compress={} out={} splits={} work={}",
             std::mem::size_of::<TtbContext>(),
-            std::mem::size_of::<WStack>(),
+            std::mem::size_of::<WordStack<'_>>(),
             std::mem::size_of::<EncodeCold>(),
             std::mem::size_of::<BlockHashWalk>(),
             std::mem::size_of::<EncodeOpts>(),

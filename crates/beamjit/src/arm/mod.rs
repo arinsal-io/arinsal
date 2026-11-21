@@ -3663,15 +3663,20 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 count(0)?;
                 assembler.emit_i_perf_counter(env.sys_perf_counter())
             }
-            erts_tables::GENOP_I_HIBERNATE_0 | erts_tables::GENOP_I_CALL_ON_LOAD_FUNCTION_0 => {
+            erts_tables::GENOP_I_HIBERNATE_0 => {
+                // Port of erts/emulator/beam/jit/arm/ops.tab:669-673 (`call_ext u==0
+                // u$func:erlang:hibernate/0 => i_hibernate`), OTP-29.1.1: hibernate/0 is no
+                // BIF; its export is erlang.erl's fallback, which calls itself.
+                count(0)?;
+                assembler.emit_i_hibernate()
+            }
+            erts_tables::GENOP_I_CALL_ON_LOAD_FUNCTION_0 => {
                 // Port of erts/emulator/beam/jit/arm/ops.tab:612-641, OTP-29.1.1: the loader
-                // turns these BIF calls into instructions. They keep their scheduler-visible
+                // turns this BIF call into an instruction. It keeps its scheduler-visible
                 // behaviour by calling the BIF's export, whose import the module still carries.
                 count(0)?;
-                let (module, function, arity): (&str, &str, u32) = match GENERIC {
-                    erts_tables::GENOP_I_HIBERNATE_0 => ("erlang", "hibernate", 0),
-                    _ => ("erlang", "call_on_load_function", 1),
-                };
+                let (module, function, arity): (&str, &str, u32) =
+                    ("erlang", "call_on_load_function", 1);
                 // The export enters `erlang`'s stub body, whose `call_bif_mfa` calls the BIF.
                 let import = beam
                     .imports

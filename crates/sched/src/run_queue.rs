@@ -87,11 +87,6 @@ impl<T: Task> ProcQueues<T> {
         self.lock().schedule_misc_op(op);
     }
 
-    /// Highest priority queue with an entry.
-    pub(crate) fn best_priority(&self) -> Option<usize> {
-        first_process_queue(self.qmask()).map(|(priority, _)| priority)
-    }
-
     /// `erts_runq_lock`.
     #[inline]
     pub(crate) fn lock(&self) -> LockedRunQueue<'_, T> {

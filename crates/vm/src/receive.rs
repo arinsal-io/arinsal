@@ -1156,12 +1156,10 @@ impl Process {
     /// timeout now, `Some(pos)` waits with the timer at wheel position `pos` (see
     /// [`arinsal_sched::erts_set_proc_timer_term`]), `None` waits without a timer.
     pub(crate) fn wait_timeout(&mut self, value: Term) -> Result<Option<u64>, VmError> {
-        // Port of erts/emulator/beam/emu/msg_instrs.tab:231 (F_DELAY_GC cleared), OTP-29.1.1.
-        self.set_delay_gc(false);
         // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1208-1240
-        // (beam_jit_wait_timeout), OTP-29.1.1: with F_INSLPQUEUE or F_TIMO set the timer is
-        // already set and the operand is not read again (no X register is live across the
-        // wait); the position computed when it was set is kept.
+        // (beam_jit_wait_timeout), OTP-29.1.1: the receive helper clears F_DELAY_GC before
+        // jumping here; with F_INSLPQUEUE or F_TIMO set the timer is already set and the
+        // operand is not read again (no X register is live across the wait).
         if let Some(pos) = self.receive_timeout_pos {
             // No clock is read: the timer word says whether the timer fired
             // (ERTS_PTMR_IS_TIMED_OUT, which beam_jit_wait_locked tests), and a timer that has

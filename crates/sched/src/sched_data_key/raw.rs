@@ -140,3 +140,20 @@ where
     // of its slice on that thread, so the data is live. The reference cannot outlive `f`.
     Ok(f(c_p, unsafe { &*data }))
 }
+
+/// The shared-access form of `erts_proc_sched_data(c_p)`.
+#[inline]
+pub(super) fn with_proc_ref<T: Task, R, F>(c_p: &T, f: F) -> Result<R, F>
+where
+    F: for<'a> FnOnce(&'a ErtsSchedulerData<T>) -> R,
+{
+    let data = c_p
+        .scheduler_data()
+        .map_or(std::ptr::null(), |slot| slot.0.get());
+    if data.is_null() {
+        return Err(f);
+    }
+    // SAFETY: `with_proc`'s scheduler lifetime applies; this shared form only passes the
+    // scheduler data by shared reference.
+    Ok(f(unsafe { &*data }))
+}

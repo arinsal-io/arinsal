@@ -58,6 +58,9 @@ pub(crate) const FLG_INACTIVE: u32 = 1 << (FLG_BASE2 + 4);
 pub(crate) const FLG_NONEMPTY: u32 = 1 << (FLG_BASE2 + 5);
 /// The scheduler of this run queue is executing (`ERTS_RUNQ_FLG_EXEC`).
 pub(crate) const FLG_EXEC: u32 = 1 << (FLG_BASE2 + 6);
+/// Blocked multi-scheduling hands execution between normal scheduler 1 and dirty scheduler 1
+/// of each type (`ERTS_RUNQ_FLG_MSB_EXEC`, set on run queue 0 only).
+pub(crate) const FLG_MSB_EXEC: u32 = 1 << (FLG_BASE2 + 7);
 pub(crate) const FLG_MISC_OP: u32 = 1 << (FLG_BASE2 + 8);
 pub(crate) const RUNQ_QMASK: u32 = (1 << PRIO_LEVELS) - 1;
 pub(crate) const PROC_QMASK: u32 = (1 << PROC_PRIO_LEVELS) - 1;

@@ -1,4 +1,4 @@
-use arinsal_sched::{Config, Payload, Scheduler, Task};
+use arinsal_sched::{Config, Payload, Priority, Scheduler, Task};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -248,8 +248,8 @@ fn cross_scheduler_requests_do_not_deadlock() {
     let slots: TimerSlots = Arc::new(Mutex::new([None, None]));
     let (sender, receiver) = mpsc::channel();
     for me in 0..2 {
-        let pid = scheduler
-            .spawn_unscheduled_on(
+        let spawned = scheduler
+            .spawn_unscheduled_on_handle(
                 CrossCancelTask {
                     scheduler: scheduler_ref.clone(),
                     slots: slots.clone(),
@@ -257,9 +257,10 @@ fn cross_scheduler_requests_do_not_deadlock() {
                     result: sender.clone(),
                 },
                 me + 1,
+                Priority::Normal,
             )
             .unwrap();
-        scheduler.schedule_unscheduled(pid).unwrap();
+        scheduler.schedule_spawned(spawned).unwrap();
     }
     for _ in 0..4 {
         let (_, _, remaining) = receiver

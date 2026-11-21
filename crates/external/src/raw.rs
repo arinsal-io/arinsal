@@ -1,8 +1,64 @@
-//! Pointer writes for the final, pre-sized ETF output buffer, and the Binary behind a
-//! referenced dist payload.
+//! Pointer writes for the final, pre-sized ETF output buffer, the Binary behind a
+//! referenced dist payload, and the live Eterm arrays a size/encode walk indexes.
 //!
 //! Port of erts/emulator/beam/external.c (`enc_term_int`), OTP-29.1.1. The size pass computed
 //! the required output length before `enc_term_int` writes through its byte pointer.
+
+use arinsal_term::Term;
+
+/// `flatmap_get_keys` / `flatmap_get_values` of a live flatmap.
+// Port of erts/emulator/beam/erl_map.h:92-102, OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn flatmap_key_value_ptrs(map: Term) -> Option<(*const u64, *const u64, usize)> {
+    let header = map.header()?;
+    if header & 63 != 0x2c || header & 0xc0 != 0 {
+        return None;
+    }
+    // SAFETY: a live flatmap stores size in word 1, the keys tuple in word 2, and `n` values
+    // from word 3; the keys tuple is an arity-`n` tuple of live terms.
+    unsafe {
+        let p = map.raw_ptr();
+        let n = *p.add(1) as usize;
+        let keys = Term::from_raw_bits(*p.add(2));
+        let keys_header = keys.header()?;
+        if keys_header & 63 != 0 || (keys_header >> 6) as usize != n {
+            return None;
+        }
+        Some((keys.raw_ptr().add(1), p.add(3), n))
+    }
+}
+
+/// Address of `funp->env[index]` of a live local fun.
+// Port of `funp->env` in erts/emulator/beam/external.c (FUN_DEF), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn fun_env_ptr(term: Term, index: usize) -> Option<u64> {
+    let header = term.header()?;
+    if header & 63 != 0x14 || header & (1 << 24) != 0 {
+        return None;
+    }
+    let free = ((header >> 16) & 255) as usize;
+    if index >= free {
+        return None;
+    }
+    // SAFETY: the fun header encodes `free` environment words from word 2 of a live fun thing.
+    Some(unsafe { term.raw_ptr().add(2 + index) as u64 })
+}
+
+/// Address of `instance->values[index]` of a live native record.
+// Port of `instance->values` in erts/emulator/beam/external.c (RECORD_DEF), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn record_value_ptr(term: Term, index: usize) -> Option<u64> {
+    let header = term.header()?;
+    if header & 63 != 0x1c {
+        return None;
+    }
+    let n = (header >> 6) as usize;
+    if n < 1 || index >= n - 1 {
+        return None;
+    }
+    // SAFETY: a live record instance stores values from word 2; the header arity is 2 + fields.
+    Some(unsafe { term.raw_ptr().add(2 + index) as u64 })
+}
 
 #[inline(always)]
 pub(crate) fn write_byte_validated(output: &mut [u8], at: usize, value: u8) {

@@ -186,6 +186,17 @@ pub struct AtomTable {
     index: IndexTable<AtomFns>,
 }
 
+/// The encoding fields read directly from one stable `atom_tab` entry.
+#[derive(Clone, Copy)]
+pub struct AtomEntryRef<'a> {
+    /// UTF-8 name stored by the atom entry.
+    pub name: &'a str,
+    /// UTF-8 byte length (`Atom.len`).
+    pub len: usize,
+    /// Latin-1 character count, or a negative value when the name is not Latin-1.
+    pub latin1_chars: i16,
+}
+
 impl AtomTable {
     /// Create a table with the given maximum, including predefined atoms.
     ///
@@ -366,14 +377,17 @@ impl AtomTable {
         Some(rec.latin1_chars as usize == rec.len as usize)
     }
 
-    /// UTF-8 text and Latin-1 character count of `atom` from one record lookup.
-    ///
-    /// Port of the `atom_tab(atom_val(atom))` reads in erts/emulator/beam/external.c
-    /// (enc_atom, encode_atom_size), OTP-29.1.1.
-    #[inline]
-    pub fn encoding_info(&self, atom: Atom) -> Option<(&str, Option<usize>)> {
+    /// Read `len`, `name`, and `latin1_chars` from the stable atom entry.
+    // Port of atom_tab(atom_val(atom)) in erts/emulator/beam/external.c (enc_atom,
+    // encode_atom_size), OTP-29.1.1.
+    #[inline(always)]
+    pub fn entry(&self, atom: Atom) -> Option<AtomEntryRef<'_>> {
         let rec = self.record(atom)?;
-        Some((rec.name(), usize::try_from(rec.latin1_chars).ok()))
+        Some(AtomEntryRef {
+            name: rec.name(),
+            len: rec.len as usize,
+            latin1_chars: rec.latin1_chars,
+        })
     }
 
     /// Number of Unicode scalar values in Latin-1 for this atom, or `None` if it is not.

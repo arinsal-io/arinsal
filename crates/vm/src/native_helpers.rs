@@ -412,6 +412,7 @@ fn process_bif_result(
 /// to `beam_bif_export_trap`.
 // Port of erts/emulator/beam/bif.h:316-326 (BIF_TRAP*) and
 // jit/arm/beam_asm_global.cpp:145-155 (emit_bif_export_trap), OTP-29.1.1.
+#[cfg(target_arch = "aarch64")]
 fn bif_trap_export(
     process: &mut crate::Process,
     export: ExportDispatch,
@@ -467,6 +468,15 @@ pub(crate) fn bif_return(
             process.heap.abi.exc.freason = freason;
             return arinsal_term::THE_NON_VALUE;
         }
+        // Port of erts/emulator/beam/bif.h:316-388 (ERTS_BIF_PREP_TRAP) and
+        // jit/x86/instr_bif.cpp (emit_bif_nif_epilogue: THE_NON_VALUE with TRAP goes to
+        // context_switch_simplified at `c_p->i`), OTP-29.1.1.
+        #[cfg(target_arch = "x86_64")]
+        Err(crate::VmError::TrapExport(trap)) => {
+            crate::natives::bif::erts_bif_prep_trap(process, &trap);
+            return arinsal_term::THE_NON_VALUE;
+        }
+        #[cfg(target_arch = "aarch64")]
         Err(crate::VmError::TrapExport(trap)) => {
             return bif_trap_export(process, export, trap, identity as usize);
         }

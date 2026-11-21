@@ -18,11 +18,11 @@ impl Runtime {
         linker: Option<Pid>,
         monitor: Option<crate::proc_create::DistOrigin>,
         parent: &arinsal_etf::OwnedTerm,
-    ) -> Result<Pid, VmError> {
-        self.spawn_mfa_scheduled(module, function, args, linker, monitor, Some(parent))
+    ) -> Result<arinsal_sched::SpawnedProcess<crate::process::Message>, VmError> {
+        self.spawn_mfa_unscheduled(module, function, args, linker, monitor, Some(parent))
     }
 
-    fn spawn_mfa_scheduled(
+    fn spawn_mfa_unscheduled(
         &'static self,
         module: &str,
         function: &str,
@@ -30,7 +30,7 @@ impl Runtime {
         linker: Option<Pid>,
         monitor: Option<crate::proc_create::DistOrigin>,
         parent: Option<&arinsal_etf::OwnedTerm>,
-    ) -> Result<Pid, VmError> {
+    ) -> Result<arinsal_sched::SpawnedProcess<crate::process::Message>, VmError> {
         let arity = u8::try_from(args.len())
             .map_err(|_| VmError::Unsupported("spawn: too many arguments".into()))?;
         let (module_atom, function_atom, _) = mfa_atoms(module, function, arity)
@@ -90,14 +90,14 @@ impl Runtime {
         let scheduler = self.scheduler()?;
         let Some(monitor) = monitor else {
             return scheduler
-                .spawn_unscheduled(child)
+                .spawn_unscheduled_handle(child, arinsal_sched::Priority::Normal)
                 .map_err(|error| VmError::Unsupported(format!("spawn: {error}")));
         };
         // Port of erts/emulator/beam/erl_process.c (erl_create_process, SPO_MONITOR with a
         // remote parent), OTP-29.1.1: the origin half goes into the connection and the target
         // half into the child's monitor tree, or both are released when the connection is
         // gone.
-        let spawned = scheduler
+        scheduler
             .spawn_unscheduled_init(
                 || child,
                 |pid, child: &mut Process| {
@@ -112,14 +112,19 @@ impl Runtime {
                     VmError::Unsupported(format!("spawn: {error}"))
                 }
                 arinsal_sched::SpawnInitError::Init(never) => match never {},
-            })?;
-        Ok(spawned.pid())
+            })
     }
 
-    /// Schedule a distributed child after its spawn reply was queued.
-    pub(crate) fn schedule_spawn(&self, pid: Pid) -> Result<(), VmError> {
+    /// Release the main lock of a distributed child after its spawn reply was sent and
+    /// schedule it (erl_create_process: `erts_proc_unlock(p, locks & ERTS_PROC_LOCK_MAIN)`,
+    /// then `schedule_process`).
+    // Port of erts/emulator/beam/erl_process.c:13104-13121 (erl_create_process), OTP-29.1.1.
+    pub(crate) fn schedule_spawn(
+        &self,
+        spawned: arinsal_sched::SpawnedProcess<crate::process::Message>,
+    ) -> Result<(), VmError> {
         self.scheduler()?
-            .schedule_unscheduled(pid)
+            .schedule_spawned(spawned)
             .map_err(|error| VmError::Unsupported(format!("spawn schedule: {error}")))
     }
 }

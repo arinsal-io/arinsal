@@ -320,6 +320,24 @@ pub(crate) fn sched_resume_wake(ssi: &ErtsSchedulerSleepInfo) {
     }
 }
 
+/// `erts_atomic32_read_bset_mb(&ssi->flags, mask, set)`: replace the `mask` bits of the flags
+/// with `set` in one atomic step, returning the old flags.
+// Port of erts/include/internal/ethr_atomics.h (ethr_atomic32_read_bset_mb), OTP-29.1.1.
+pub(crate) fn ssi_flags_read_bset(ssi: &ErtsSchedulerSleepInfo, mask: u32, set: u32) -> u32 {
+    let mut oflgs = ssi.flags.load(Ordering::Relaxed);
+    loop {
+        match ssi.flags.compare_exchange_weak(
+            oflgs,
+            (oflgs & !mask) | set,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        ) {
+            Ok(old) => return old,
+            Err(old) => oflgs = old,
+        }
+    }
+}
+
 /// `ssi_flags_set_wake`: reset every flag but SUSPENDED and MSB_EXEC, returning the old ones.
 fn ssi_flags_set_wake(ssi: &ErtsSchedulerSleepInfo) -> u32 {
     let mut nflgs = 0;

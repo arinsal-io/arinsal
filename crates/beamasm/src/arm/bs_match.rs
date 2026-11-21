@@ -667,7 +667,10 @@ impl BeamModuleAssembler {
         // before `emit_enter_runtime`, so stack walking sees the C call as a native frame.
         self.code.emit(|e| {
             e.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -16)?;
-            e.mov_reg(Gpr::x(29), Gpr::sp())
+            e.mov_reg(Gpr::x(29), Gpr::sp())?;
+            // instr_bs.cpp:422/3144 `lea(ARG1, a64::Mem(c_p, offsetof(Process, htop)))`:
+            // erts_build_sub_bitstring takes `Eterm **hp`, the address of `c_p->htop`.
+            e.add_imm(Gpr::x(8), Gpr::x(21), process::HTOP as u16, false)
         })?;
         emit_bs_runtime_call(
             self,
@@ -675,7 +678,7 @@ impl BeamModuleAssembler {
             live as usize,
             crate::Update::HEAP,
             &[
-                Gpr::x(21),
+                Gpr::x(8),
                 Gpr::x(11),
                 Gpr::x(10),
                 Gpr::x(9),

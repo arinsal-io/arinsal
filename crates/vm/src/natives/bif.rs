@@ -413,7 +413,6 @@ fn monitor_process(
     target: Term,
     (tag, alias_mode, priority): (Term, Option<AliasMode>, bool),
 ) -> Result<Term, VmError> {
-    let runtime = process.runtime.ok_or_else(badarg)?;
     let id = process.next_ref();
     let ref_term = if alias_mode.is_some() {
         crate::signals::pid_reference(process, id, me)?
@@ -429,10 +428,8 @@ fn monitor_process(
     } else {
         crate::signals::monitor_info_for(tag, name)?
     };
-    let scheduler = runtime.scheduler()?;
-    // erts_proc_sig_send_monitor: no lookup here. On a normal scheduler the monitor is held as
-    // `esdp->pending_signal`; a target gone when it is published gets the `noproc` DOWN
-    // (erl_proc_sig_queue.c, proc_queue_signal / erts_proc_sig_send_pending).
+    // `erts_proc_sig_send_monitor(c_p, ...)` keeps both `c_p` and its scheduler data at the
+    // proc_queue_signal call, where a normal scheduler holds the monitor as pending_signal.
     if let Some(pid) = pid {
         let (origin, target_half) = crate::proc_create::create_monitor_with_reference_at(
             process.heap.alloc_ix(),
@@ -446,16 +443,15 @@ fn monitor_process(
             OriginMonitor::Process(crate::proc_create::OriginHalf),
         );
         process.monitors.insert(origin);
-        // proc_queue_signal on a normal scheduler holds the monitor as the scheduler's
-        // pending signal.
-        let sent = scheduler.signal_ordered(
-            me,
-            pid,
-            arinsal_sched::Signal::Monitor {
-                reference: id,
-                shared: target_half.into_shared(),
-            },
-        );
+        let signal = arinsal_sched::Signal::Monitor {
+            reference: id,
+            shared: target_half.into_shared(),
+        };
+        let sent = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
+            arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.signal(pid, signal))
+        })
+        .flatten()
+        .ok_or_else(|| VmError::Unsupported("monitor: no scheduler data".into()))?;
         if let Err(error) = sent {
             process.monitors.remove(id);
             if error != arinsal_sched::Error::NoProcess {
@@ -541,12 +537,13 @@ fn demonitor(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
         // (erts_proc_sig_send_demonitor).
         OriginDemonitor::Process(origin) => {
             let target = Pid::from_data(origin.view().other());
-            let scheduler = process.runtime.ok_or_else(badarg)?.scheduler()?;
-            let _ = scheduler.signal_ordered(
-                me,
-                target,
-                arinsal_sched::Signal::DemonitorOrigin(origin.into_shared()),
-            );
+            let signal = arinsal_sched::Signal::DemonitorOrigin(origin.into_shared());
+            let sent = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
+                arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.signal(target, signal))
+            })
+            .flatten()
+            .ok_or_else(|| VmError::Unsupported("demonitor: no scheduler data".into()))?;
+            let _ = sent;
             true
         }
         // ERTS_MON_TYPE_PORT: `erts_port_demonitor`; ERTS_MON_TYPE_DIST_PORT: released.

@@ -296,22 +296,13 @@ impl Process {
         {
             return Ok(());
         }
-        // The whole batch is one splice onto the message queue in erts (LINK_MESSAGE of the
-        // fetched list); a plain message needs no alias, priority or receive-trace handling.
+        // erl_proc_sig_queue.c:1370-1380 (erts_proc_sig_fetch__): without non-message signals
+        // (priority and alias messages are `ERTS_SIG_Q_OP_ALTACT_MSG` non-message signals) the
+        // fetched list is one splice onto the message queue, `*sig_qs.last = first; sig_qs.last =
+        // last`. Relinking a node allocates nothing on the heap, so no call_memory break moves.
         let count = self.sig_cont().len();
         ctx.consume_fetched_many(count);
-        while let Some(node) = self.pop_sig_cont_signal() {
-            match &node.payload {
-                Payload::Message(message) if message.alias == 0 && !message.is_priority() => {
-                    let before = self.message_words_before();
-                    self.inbox.push_message_node(node);
-                    self.uncount_message_words(before);
-                }
-                _ => {
-                    self.move_message(ctx, node)?;
-                }
-            }
-        }
+        self.splice_sig_cont_to_msgq();
         crate::natives::erts_debug::after_message_queue_change(self);
         Ok(())
     }

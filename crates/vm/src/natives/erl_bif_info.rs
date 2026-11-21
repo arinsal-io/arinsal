@@ -224,12 +224,10 @@ pub(crate) fn system_info_body(process: &mut Process, selector: Term) -> Result<
         Some("info" | "procs" | "loaded" | "dist") => {
             crate::natives::sys::system_info_dump(process, name.unwrap())
         }
-        // Port of erts/emulator/beam/erl_bif_info.c:2784 (system_info scheduler_id), OTP-29.1.1.
+        // Port of erts/emulator/beam/erl_bif_info.c:2784-2786 (`erts_proc_sched_data(BIF_P)->no`).
         Some("scheduler_id") => {
-            let scheduler_id = crate::proc_create::raw::erts_psd_get_word(
-                &process.psd,
-                crate::proc_create::raw::ERTS_PSD_SCHED_ID,
-            );
+            let scheduler_id =
+                arinsal_sched::erts_proc_sched_data(process, |_, esdp| esdp.no()).unwrap_or(0);
             Term::small(scheduler_id as i64)
                 .filter(|_| scheduler_id != 0)
                 .ok_or_else(badarg)

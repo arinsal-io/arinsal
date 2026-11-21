@@ -1654,11 +1654,13 @@ pub fn fix_free_at(
     allocator_for(allocation_type)?.fix_free_at(ix, fix_ix, handle)
 }
 
-/// One fix_alloc shrink pass for the calling thread (allocator index `ix`); see
-/// `ThreadSpecificAllocators::fix_shrink_at`.
-pub fn fix_alloc_shrink(ix: usize, lower_limit: bool) -> crate::instances::FixShrink {
+/// One fix_alloc shrink pass of allocator instance `ix` with the fix alloc aux work flags
+/// `flgs`; returns the aux work flags that can continue at once (see
+/// `ThreadSpecificAllocators::fix_shrink_at`).
+// Port of erts/emulator/beam/erl_alloc.c (erts_alloc_fix_alloc_shrink), OTP-29.1.1.
+pub fn erts_alloc_fix_alloc_shrink(ix: usize, flgs: u32) -> u32 {
     allocator_for(ErtsAlcType::PROC)
-        .and_then(|allocators| allocators.fix_shrink_at(ix, lower_limit))
+        .and_then(|allocators| allocators.fix_shrink_at(ix, flgs))
         .unwrap_or_default()
 }
 
@@ -2191,7 +2193,10 @@ mod tests {
 
     #[test]
     fn periodic_shrink_gives_back_blocks_the_list_did_not_need() {
-        use super::{ErtsAlcType, fix_alloc_at, fix_alloc_shrink, fix_free_at};
+        use super::{ErtsAlcType, erts_alloc_fix_alloc_shrink, fix_alloc_at, fix_free_at};
+        use crate::instances::{
+            ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC, ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM,
+        };
         let ix = crate::instances::thread_alloc_ix();
         let blocks: Vec<_> = (0..40)
             .map(|_| fix_alloc_at(ix, ErtsAlcType::PROC, 1200).unwrap().0)
@@ -2201,12 +2206,13 @@ mod tests {
         }
         // The first pass only records the lowest list length; later passes give back what
         // stayed unused, at most 30 blocks a pass.
-        let first = fix_alloc_shrink(ix, true);
-        assert!(first.listed);
-        let second = fix_alloc_shrink(ix, true);
-        assert!(second.dealloc);
-        let third = fix_alloc_shrink(ix, false);
-        assert!(!third.dealloc);
+        let both = ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM | ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC;
+        let first = erts_alloc_fix_alloc_shrink(ix, both);
+        assert_eq!(first, 0);
+        let second = erts_alloc_fix_alloc_shrink(ix, both);
+        assert_eq!(second, ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC);
+        let third = erts_alloc_fix_alloc_shrink(ix, ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC);
+        assert_eq!(third, 0);
     }
 
     #[test]

@@ -8,8 +8,10 @@
 
 use crate::{ARITY, BIN_REF, HEAP_BITS, HeapAlloc, ProcessHeap, SUB_BITS, Term, TermError};
 use arinsal_alloc::raw::BinaryView;
+use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
+use std::ptr::NonNull;
 
 pub mod estack;
 pub(crate) mod heap_frag;
@@ -422,7 +424,6 @@ impl BinRefRecord {
 // overlaid on another structure, and the reads of a signal node that has no value yet.
 
 use crate::message::SignalNode;
-use std::ptr::NonNull;
 
 /// The queue header of a lazy node (`ErtsSignalCommon`): `next`, a marker where
 /// `fragment_words` sits, and the function that makes the signal value, where `value` sits.
@@ -509,8 +510,6 @@ pub(crate) fn node_value_mut<'a, T>(node: NonNull<SignalNode<T>>) -> &'a mut T {
 // (`TermBuilder`, a heap reservation, the loader) and its heap area is live and neither moved
 // nor freed (no GC, no heap fragment release) while a view is used.
 // ---------------------------------------------------------------------------------------
-
-use std::marker::PhantomData;
 
 /// Reads the word at byte distance `offset` from the tagged term word `word`.
 ///
@@ -1347,106 +1346,306 @@ pub(crate) fn node_entry<'a>(addr: usize) -> &'a crate::node_table::ErlNode {
     unsafe { &*(addr as *const crate::node_table::ErlNode) }
 }
 
-/// `DECLARE_WSTACK`: a word stack whose default-size array lives in the frame of its owner and
-/// is not initialized, with a heap overflow area beyond `N` words.
-// Port of DECLARE_WSTACK / WSTACK_PUSH / WSTACK_POP in erts/emulator/beam/global.h and
-// erl_grow_wstack in utils.c, OTP-29.1.1.
-pub struct WordStack<const N: usize> {
-    len: usize,
-    inline: [MaybeUninit<u64>; N],
-    spill: Vec<u64>,
+/// `DEF_WSTACK_SIZE` (global.h): the `DECLARE_WSTACK` default array length.
+pub const DEF_WSTACK_SIZE: usize = 16;
+
+/// The `UWord WSTK_DEF_STACK(s)[DEF_WSTACK_SIZE]` array of `DECLARE_WSTACK`.
+pub struct WStackDefault<const N: usize = DEF_WSTACK_SIZE> {
+    slots: [MaybeUninit<u64>; N],
 }
 
-impl<const N: usize> WordStack<N> {
-    /// An empty stack; the array is left uninitialized and nothing is allocated.
+impl<const N: usize> WStackDefault<N> {
+    /// Uninitialized default array; `DECLARE_WSTACK` does not clear it.
     #[inline(always)]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            len: 0,
-            inline: [MaybeUninit::uninit(); N],
-            spill: Vec::new(),
+            slots: [const { MaybeUninit::uninit() }; N],
+        }
+    }
+}
+
+impl<const N: usize> Default for WStackDefault<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Saved `ErtsWStack` fields that outlive the frame holding its default array.
+// Port of WSTACK_SAVE / WSTACK_RESTORE / DESTROY_SAVED_WSTACK in
+// erts/emulator/beam/global.h, OTP-29.1.1.
+pub struct SavedWordStack {
+    wstart: *mut u64,
+    wsp: *mut u64,
+    wend: *mut u64,
+    wdefault: usize,
+}
+
+// SAFETY: the saved block is exclusively owned; access and destruction require `&mut self`,
+// and restoring transfers its pointers while clearing this owner.
+unsafe impl Send for SavedWordStack {}
+// SAFETY: shared access exposes no operation that dereferences or mutates the owned block.
+unsafe impl Sync for SavedWordStack {}
+
+impl SavedWordStack {
+    /// An empty saved stack.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            wstart: std::ptr::null_mut(),
+            wsp: std::ptr::null_mut(),
+            wend: std::ptr::null_mut(),
+            wdefault: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        if !self.wstart.is_null() {
+            // SAFETY: a saved stack owns the `ERTS_ALC_T_ESTACK` block it names.
+            let words = unsafe { self.wend.offset_from(self.wstart) as usize };
+            let start = NonNull::new(self.wstart.cast::<u8>()).expect("saved stack is non-null");
+            arinsal_alloc::typed::estack_free(start, words * std::mem::size_of::<u64>());
+            self.wstart = std::ptr::null_mut();
+            self.wsp = std::ptr::null_mut();
+            self.wend = std::ptr::null_mut();
+            self.wdefault = 0;
+        }
+    }
+}
+
+impl Default for SavedWordStack {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for SavedWordStack {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// `ErtsWStack`: `wstart`/`wsp`/`wend`/`wdefault` into the `DECLARE_WSTACK` array, then an
+/// `ERTS_ALC_T_ESTACK` block after `erl_grow_wstack`.
+// Port of ErtsWStack / DECLARE_WSTACK / WSTACK_PUSH / WSTACK_PUSH2 / WSTACK_POP /
+// erl_grow_wstack in erts/emulator/beam/global.h and utils.c, OTP-29.1.1.
+pub struct WordStack<'a, const N: usize = DEF_WSTACK_SIZE> {
+    wstart: *mut u64,
+    wsp: *mut u64,
+    wend: *mut u64,
+    wdefault: usize,
+    _default: PhantomData<&'a mut WStackDefault<N>>,
+}
+
+impl<'a, const N: usize> WordStack<'a, N> {
+    /// `DECLARE_WSTACK`: `wstart = wsp = default`, `wend = default + N`.
+    #[inline(always)]
+    pub fn declare(default: &'a mut WStackDefault<N>) -> Self {
+        let wstart = default.slots.as_mut_ptr().cast::<u64>();
+        Self {
+            wstart,
+            wsp: wstart,
+            // SAFETY: `wstart` addresses `N` slots of `default`.
+            wend: unsafe { wstart.add(N) },
+            wdefault: wstart as usize,
+            _default: PhantomData,
+        }
+    }
+
+    /// `WSTACK_RESERVE(s, push_cnt)`.
+    #[inline(always)]
+    pub fn reserve(&mut self, push_cnt: usize) {
+        // SAFETY: `wend` and `wsp` stay inside the active array of this stack.
+        if unsafe { self.wend.offset_from(self.wsp) } < push_cnt as isize {
+            self.grow(push_cnt);
         }
     }
 
     /// `WSTACK_PUSH`.
     #[inline(always)]
     pub fn push(&mut self, word: u64) {
-        if self.len < N {
-            self.inline[self.len] = MaybeUninit::new(word);
-        } else {
-            self.push_spilled(word);
-        }
-        self.len += 1;
+        self.reserve(1);
+        self.fast_push(word);
     }
 
-    // `WSTACK_EXPAND`: the overflow area starts with a first block and doubles.
-    #[cold]
-    #[inline(never)]
-    fn push_spilled(&mut self, word: u64) {
-        if self.spill.capacity() == 0 {
-            self.spill.reserve(256);
-        }
-        self.spill.push(word);
+    /// `WSTACK_PUSH2`.
+    #[inline(always)]
+    pub fn push2(&mut self, first: u64, second: u64) {
+        self.reserve(2);
+        self.fast_push(first);
+        self.fast_push(second);
     }
 
-    /// `WSTACK_POP`: `None` on an empty stack.
+    /// `WSTACK_PUSH3`.
+    #[inline(always)]
+    pub fn push3(&mut self, first: u64, second: u64, third: u64) {
+        self.reserve(3);
+        self.fast_push(first);
+        self.fast_push(second);
+        self.fast_push(third);
+    }
+
+    /// `WSTACK_PUSH4`.
+    #[inline(always)]
+    pub fn push4(&mut self, first: u64, second: u64, third: u64, fourth: u64) {
+        self.reserve(4);
+        self.fast_push(first);
+        self.fast_push(second);
+        self.fast_push(third);
+        self.fast_push(fourth);
+    }
+
+    /// `WSTACK_FAST_PUSH` after `WSTACK_RESERVE`.
+    #[inline(always)]
+    pub fn fast_push(&mut self, word: u64) {
+        debug_assert!(self.wsp != self.wend);
+        // SAFETY: `reserve` left `wsp < wend`; the slot is in the active array.
+        unsafe {
+            self.wsp.write(word);
+            self.wsp = self.wsp.add(1);
+        }
+    }
+
+    /// `WSTACK_POP` when the stack may be empty.
     #[inline(always)]
     pub fn pop(&mut self) -> Option<u64> {
-        if self.len == 0 {
+        if self.wsp == self.wstart {
             return None;
         }
-        self.len -= 1;
-        if self.len < N {
-            // SAFETY: slots below the old `len` were written by `push` and not yet popped.
-            Some(unsafe { self.inline[self.len].assume_init() })
-        } else {
-            self.spill.pop()
-        }
+        Some(self.pop_word())
     }
 
-    /// `WSTACK_POP` of a stack known to be nonempty.
+    /// `WSTACK_POP` of a nonempty stack: `*(--wsp)`.
     #[inline(always)]
     pub fn pop_word(&mut self) -> u64 {
-        self.pop().expect("WSTACK is nonempty")
+        debug_assert!(self.wsp != self.wstart);
+        // SAFETY: `wsp` is above `wstart`; the previous slot was written by a push.
+        unsafe {
+            self.wsp = self.wsp.sub(1);
+            self.wsp.read()
+        }
     }
 
     /// `WSTACK_ISEMPTY`.
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.wsp == self.wstart
     }
 
-    /// `WSTACK_RESTORE`: take the words of a saved context, bottom first.
+    /// `WSTACK_COUNT`.
     #[inline(always)]
-    pub fn restore(&mut self, saved: &mut Vec<u64>) {
-        if !saved.is_empty() {
-            for word in saved.drain(..) {
-                self.push(word);
-            }
+    pub fn len(&self) -> usize {
+        // SAFETY: `wsp` is in `[wstart, wend]`.
+        unsafe { self.wsp.offset_from(self.wstart) as usize }
+    }
+
+    /// `WSTACK_RESTORE`: take ownership of the saved stack block.
+    #[inline(always)]
+    pub fn restore(&mut self, saved: &mut SavedWordStack) {
+        if !saved.wstart.is_null() {
+            self.wstart = saved.wstart;
+            self.wsp = saved.wsp;
+            self.wend = saved.wend;
+            self.wdefault = saved.wdefault;
+            saved.wstart = std::ptr::null_mut();
+            saved.wsp = std::ptr::null_mut();
+            saved.wend = std::ptr::null_mut();
+            saved.wdefault = 0;
         }
     }
 
-    /// `WSTACK_SAVE`: move the contents, bottom first, into `saved`.
-    pub fn save(&mut self, saved: &mut Vec<u64>) {
-        if self.len == 0 {
-            return;
-        }
+    /// `WSTACK_SAVE`: copy a static stack or transfer ownership of a grown one.
+    pub fn save(&mut self, saved: &mut SavedWordStack) {
         saved.clear();
-        let inline = self.len.min(N);
-        // SAFETY: the first `inline` slots were written by `push` and not yet popped.
-        saved.extend(
-            self.inline[..inline]
-                .iter()
-                .map(|slot| unsafe { slot.assume_init() }),
-        );
-        saved.append(&mut self.spill);
-        self.len = 0;
+        let count = self.len();
+        if self.wstart as usize == self.wdefault {
+            let bytes = N * std::mem::size_of::<u64>();
+            let block = arinsal_alloc::typed::estack_alloc(bytes).unwrap_or_else(|_| {
+                std::alloc::handle_alloc_error(
+                    std::alloc::Layout::array::<u64>(N).expect("wstack size fits"),
+                )
+            });
+            let start = block.as_ptr().cast::<u64>();
+            // SAFETY: the default array has N slots and the saved block has the same capacity.
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.wstart, start, count);
+                saved.wsp = start.add(count);
+                saved.wend = start.add(N);
+            }
+            saved.wstart = start;
+            saved.wdefault = 0;
+            self.wsp = self.wstart;
+            // SAFETY: `wstart` is the caller's live N-word default array.
+            self.wend = unsafe { self.wstart.add(N) };
+        } else {
+            saved.wstart = self.wstart;
+            saved.wsp = self.wsp;
+            saved.wend = self.wend;
+            saved.wdefault = self.wdefault;
+            // The saved stack now owns this block; leave nothing for `Drop` to free.
+            self.wstart = std::ptr::null_mut();
+            self.wsp = std::ptr::null_mut();
+            self.wend = std::ptr::null_mut();
+            self.wdefault = 0;
+        }
+    }
+
+    /// Port of `erl_grow_wstack` (utils.c): double, or more for a larger `need`.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, need: usize) {
+        // SAFETY: `wend`/`wsp`/`wstart` describe the active array.
+        let old_size = unsafe { self.wend.offset_from(self.wstart) as usize }.max(1);
+        // SAFETY: `wsp` is in `[wstart, wend]` of that same array.
+        let sp_offs = unsafe { self.wsp.offset_from(self.wstart) as usize };
+        let new_size = if need < old_size {
+            2 * old_size
+        } else {
+            (need / old_size + 2) * old_size
+        };
+        let old_bytes = old_size * std::mem::size_of::<u64>();
+        let new_bytes = new_size
+            .checked_mul(std::mem::size_of::<u64>())
+            .expect("wstack size fits");
+        let block = if self.wstart as usize != self.wdefault {
+            let start = NonNull::new(self.wstart.cast::<u8>()).expect("grown wstart");
+            arinsal_alloc::typed::estack_realloc(start, old_bytes, new_bytes)
+        } else {
+            arinsal_alloc::typed::estack_alloc(new_bytes).inspect(|block| {
+                // SAFETY: the default array holds `old_size` words; the new block has room
+                // for `new_size >= old_size` and does not overlap the default array.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        self.wstart,
+                        block.as_ptr().cast::<u64>(),
+                        old_size,
+                    );
+                }
+            })
+        };
+        let Ok(block) = block else {
+            std::alloc::handle_alloc_error(
+                std::alloc::Layout::array::<u64>(new_size).expect("wstack size fits"),
+            )
+        };
+        self.wstart = block.as_ptr().cast::<u64>();
+        // SAFETY: the new block holds `new_size` words and `sp_offs <= old_size <= new_size`.
+        unsafe {
+            self.wsp = self.wstart.add(sp_offs);
+            self.wend = self.wstart.add(new_size);
+        }
     }
 }
 
-impl<const N: usize> Default for WordStack<N> {
-    fn default() -> Self {
-        Self::new()
+impl<const N: usize> Drop for WordStack<'_, N> {
+    /// `WSTACK_DESTROY`: free a grown block; the default array is the caller's frame.
+    fn drop(&mut self) {
+        if self.wstart as usize != self.wdefault
+            && let Some(start) = NonNull::new(self.wstart.cast::<u8>())
+        {
+            // SAFETY: `wend` is `wstart + capacity` of the `estack_alloc` block.
+            let bytes = unsafe { self.wend.offset_from(self.wstart) as usize } * 8;
+            arinsal_alloc::typed::estack_free(start, bytes);
+        }
     }
 }
 
@@ -1471,6 +1670,58 @@ pub fn atom_literal_bytes(bin: Term, len: usize) -> &'static [u8] {
     let bytes = BinRef::try_from(bin).ok().and_then(BinRef::bytes);
     debug_assert!(bytes.is_some_and(|bytes| bytes.len() == len));
     bytes.unwrap_or(&[])
+}
+
+/// Inline `ERTS_PIN_BITSTRING` for the encoder's size walk.
+// Port of erts/emulator/beam/erl_bits.h (ERTS_PIN_BITSTRING) and
+// erts/emulator/beam/erl_bits.c (erts_pin_writable_binary), OTP-29.1.1.
+#[inline(always)]
+pub fn pin_writable_bitstring(term: Term) {
+    if !term
+        .header()
+        .is_some_and(|header| header & 63 == crate::SUB_BITS)
+    {
+        return;
+    }
+    // SAFETY: `term` is a live SUB_BITS; its original word keeps the BinRef and Binary alive.
+    unsafe {
+        let sub = term.raw_ptr().cast_mut();
+        if *sub.add(1) & crate::bits::SUB_BITS_VOLATILE == 0 {
+            return;
+        }
+        let original = Term(*sub.add(4));
+        if !original
+            .header()
+            .is_some_and(|header| header & 63 == crate::BIN_REF)
+        {
+            return;
+        }
+        let bin_ref = original.raw_ptr().cast_mut();
+        let value = *bin_ref.add(1);
+        if crate::bits::bin_ref_val_is_external(value) {
+            return;
+        }
+        let binary = value as *mut u64;
+        let flags = *binary;
+        let mut pinned_header = binary.cast_const();
+        if flags & (crate::bits::BINARY_FLAG_WRITABLE | crate::bits::BINARY_FLAG_ACTIVE_WRITER) != 0
+        {
+            let capacity = *binary.add(3) as usize;
+            let apparent_size = *binary.add(1) as usize;
+            *binary = 0;
+            if capacity.saturating_sub(apparent_size) >= 8 {
+                let view =
+                    arinsal_alloc::raw::BinaryView::from_header(binary, 4 + capacity.div_ceil(8));
+                let mut allocation = arinsal_alloc::typed::BinaryBlock::borrow_from_view(view)
+                    .expect("live writable Binary has allocator metadata");
+                crate::bits::shrink_writable_binary(&mut allocation)
+                    .expect("binary shrink is valid");
+                pinned_header = allocation.header_ptr();
+                *bin_ref.add(1) = pinned_header as u64;
+            }
+        }
+        *sub.add(1) = pinned_header.wrapping_add(4) as u64;
+    }
 }
 
 /// The final binary of the iolist and term-to-binary passes: a unique writer of `byte_len`
@@ -1525,4 +1776,67 @@ pub unsafe fn iolist_binary_output_ptr(
     // SAFETY: the caller guarantees this is the active exclusive writer; the callback ends
     // before the pointer is returned and performs no allocation.
     output.with_bytes_mut(|bytes| (bytes.as_mut_ptr(), bytes.len()))
+}
+
+#[cfg(test)]
+mod word_stack_tests {
+    use super::{SavedWordStack, WStackDefault, WordStack};
+    use similar_asserts::assert_eq;
+
+    #[test]
+    fn declare_push_pop_matches_wstack_macros() {
+        let mut default = WStackDefault::<16>::new();
+        let mut stack = WordStack::declare(&mut default);
+        assert!(stack.is_empty());
+        stack.push2(1, 2);
+        stack.push3(3, 4, 5);
+        assert_eq!(stack.len(), 5);
+        assert_eq!(stack.pop_word(), 5);
+        assert_eq!(stack.pop_word(), 4);
+        assert_eq!(stack.pop(), Some(3));
+        assert_eq!(stack.pop(), Some(2));
+        assert_eq!(stack.pop(), Some(1));
+        assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn grow_leaves_default_array_and_preserves_words() {
+        let mut default = WStackDefault::<2>::new();
+        let mut stack = WordStack::declare(&mut default);
+        stack.push4(10, 20, 30, 40);
+        assert_eq!(stack.len(), 4);
+        assert_eq!(stack.pop_word(), 40);
+        assert_eq!(stack.pop_word(), 30);
+        assert_eq!(stack.pop_word(), 20);
+        assert_eq!(stack.pop_word(), 10);
+        assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn save_restore_transfers_the_saved_stack() {
+        let mut default = WStackDefault::<4>::new();
+        let mut stack = WordStack::declare(&mut default);
+        stack.push2(7, 8);
+        let mut saved = SavedWordStack::new();
+        stack.save(&mut saved);
+        assert!(stack.is_empty());
+        stack.restore(&mut saved);
+        assert_eq!(stack.pop_word(), 8);
+        assert_eq!(stack.pop_word(), 7);
+    }
+
+    #[test]
+    fn save_restore_transfers_a_grown_stack_block() {
+        let mut default = WStackDefault::<2>::new();
+        let mut stack = WordStack::declare(&mut default);
+        stack.push4(10, 20, 30, 40);
+        let mut saved = SavedWordStack::new();
+        stack.save(&mut saved);
+        stack.restore(&mut saved);
+        assert_eq!(stack.pop_word(), 40);
+        assert_eq!(stack.pop_word(), 30);
+        assert_eq!(stack.pop_word(), 20);
+        assert_eq!(stack.pop_word(), 10);
+        assert!(stack.is_empty());
+    }
 }

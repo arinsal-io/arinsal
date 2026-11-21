@@ -214,7 +214,7 @@ fn erts_psd_set_ptr(
 }
 
 // Port of erts/emulator/beam/erl_process.c (`delete_process` PSD cleanup), OTP-29.1.1.
-fn destroy_psd(process_psd: &mut AtomicPtr<ErtsPSD>) {
+pub(crate) fn destroy_psd(process_psd: &mut AtomicPtr<ErtsPSD>) {
     let psd = process_psd.swap(std::ptr::null_mut(), Ordering::SeqCst);
     if psd.is_null() {
         return;
@@ -270,8 +270,8 @@ pub(crate) fn initialize_spawned(
     let started = std::time::Instant::now();
 
     // Construct every owning or fallible value before the first field write. If any of these
-    // operations panics, the allocated slot is still wholly uninitialized.
-    let x = ArgRegs::new(x_registers);
+    // operations panics, the allocated slot is still wholly uninitialized. `ArgRegs` is bound
+    // to `p->def_arg_reg` after the heap write (erl_create_process: `p->arg_reg = p->def_arg_reg`).
     let seq_trace_epoch = crate::seq_trace::current_epoch();
     let stats = ProcessStats::default();
     let inbox = process::MessageQueue::default();
@@ -281,7 +281,7 @@ pub(crate) fn initialize_spawned(
     let lt_monitors = TargetMonitorList::default();
     let persistent_terms = arinsal_pterm::global_store();
     let apply_inline = [Term::NIL, Term::NIL, Term::NIL];
-    let slow = Process::SLOW_NOT_STARTED | Process::SLOW_NO_NATIVE_PC | Process::SLOW_NO_PROBE;
+    let slow = Process::SLOW_INIT;
 
     let process = slot.as_mut_ptr();
     // SAFETY: the scheduler allocated this slot for exactly one Process and has not made it
@@ -298,7 +298,9 @@ pub(crate) fn initialize_spawned(
             crate::process::CONTEXT_REDS,
             x_registers.min(usize::from(u8::MAX)) as u8,
         ));
-        std::ptr::addr_of_mut!((*process).x).write(x);
+        // Port of erts/emulator/beam/erl_process.c:12630 (`p->arg_reg = p->def_arg_reg`).
+        let def = (*process).heap.abi.def_arg_reg.as_mut_ptr();
+        std::ptr::addr_of_mut!((*process).x).write(ArgRegs::in_block(def, x_registers));
         std::ptr::addr_of_mut!((*process).psd).write(AtomicPtr::new(std::ptr::null_mut()));
         std::ptr::addr_of_mut!((*process).dictionary).write(None);
         std::ptr::addr_of_mut!((*process).seq_trace_token).write(None);
@@ -308,6 +310,7 @@ pub(crate) fn initialize_spawned(
         std::ptr::addr_of_mut!((*process).seq_trace_epoch).write(seq_trace_epoch);
         std::ptr::addr_of_mut!((*process).seq_trace_spawn_pending).write(false);
         std::ptr::addr_of_mut!((*process).initial_mfa).write(None);
+        #[cfg(target_arch = "aarch64")]
         std::ptr::addr_of_mut!((*process).native_pc).write(None);
         std::ptr::addr_of_mut!((*process).slow).write(slow);
         std::ptr::addr_of_mut!((*process).entry_started).write(false);

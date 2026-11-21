@@ -2781,13 +2781,16 @@ fn handle_spawn_request(
     } else {
         Err(VmError::Unsupported("bad spawn options".into()))
     };
+    // The child stays main-locked by this thread until the reply is sent (erl_create_process
+    // sends the dist spawn reply before `erts_proc_unlock(p, locks & ERTS_PROC_LOCK_MAIN)`).
     let mut child_to_schedule = None;
     if let Ok(child) = spawn_result {
+        let pid = child.pid();
         let tables = node_tables::lock();
         result = OwnedTerm::Pid {
             node: crate::node_tables::this_node().0.to_owned(),
-            id: child.number(),
-            serial: child.serial(),
+            id: pid.number(),
+            serial: pid.serial(),
             creation: crate::node_tables::this_node().1,
         };
         drop(tables);
@@ -2799,15 +2802,19 @@ fn handle_spawn_request(
         0
     };
     // Port of erts/emulator/beam/dist.c:1875-1898 (erts_dsig_send_spawn_reply), OTP-29.1.1.
-    let mut ctl = CtlHeap::new();
-    let fields = [
-        ctl.owned(&reference)?,
-        ctl.owned(&from)?,
-        Term::small(flags).ok_or_else(badarg)?,
-        ctl.owned(&result)?,
-    ];
-    let reply = ctl.control(31, &fields)?;
-    let reply_result = emit_control_message_on_handle(runtime, handle, reply, None);
+    let send_reply = || {
+        let mut ctl = CtlHeap::new();
+        let fields = [
+            ctl.owned(&reference)?,
+            ctl.owned(&from)?,
+            Term::small(flags).ok_or_else(badarg)?,
+            ctl.owned(&result)?,
+        ];
+        let reply = ctl.control(31, &fields)?;
+        emit_control_message_on_handle(runtime, handle, reply, None)
+    };
+    let reply_result = send_reply();
+    // erl_create_process: `schedule_process(p, state, 0)` whatever the reply's outcome.
     if let Some(child) = child_to_schedule {
         runtime.schedule_spawn(child)?;
     }

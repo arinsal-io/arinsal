@@ -60,7 +60,7 @@ fn sys_message_queue() -> &'static SysMessageQueue {
             node: OnceLock::new(),
         }));
         std::thread::Builder::new()
-            .name("system message dispatcher".into())
+            .name("erts_smsg_disp".into())
             .spawn(move || sys_msg_dispatcher_func(smq))
             .expect("system message dispatcher thread");
         smq

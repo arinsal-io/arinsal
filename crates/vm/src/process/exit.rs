@@ -817,6 +817,11 @@ impl Process {
                     arinsal_alloc::typed::FixAllocBox::new(state)
                         .expect("exit continuation allocation"),
                 ));
+                // Port of erts/emulator/beam/dist.c (erts_dist_pend_spawn_exit_parent_wait:
+                // `erts_suspend(c_p, ...)` at the wait site), OTP-29.1.1: the process stops
+                // being runnable here, not at schedule-out; a signal already queued keeps it
+                // active so its next continue-exit absorbs it.
+                let _ = ctx.clear_active_unless_queued();
                 // `p->i = (ErtsCodePtr) beam_continue_exit` (erl_process.c:14819).
                 #[cfg(target_arch = "x86_64")]
                 {

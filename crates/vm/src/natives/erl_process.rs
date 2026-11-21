@@ -658,7 +658,7 @@ fn create_child(
             0
         },
     );
-    let spawned = match spawned {
+    let mut spawned = match spawned {
         Ok(spawned) => spawned,
         Err(arinsal_sched::SpawnInitError::Init(error)) => return Err(CreateError::Vm(error)),
         // Port of erts/emulator/beam/erl_process.c (erl_create_process), OTP-29.1.1:

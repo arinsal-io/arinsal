@@ -593,7 +593,10 @@ impl Process {
     // OTP-29.1.1.
     #[inline]
     pub(crate) fn next_ref(&self) -> u64 {
-        arinsal_sched::unique::next_ref_id()
+        arinsal_sched::erts_proc_sched_data_ref(self, |esdp| {
+            arinsal_sched::unique::ordinary_ref_key(esdp.erts_sched_make_ref_in_array())
+        })
+        .unwrap_or_else(arinsal_sched::unique::next_ref_id)
     }
 
     /// The running scheduler's native sender: one thread-local read for the first use in a run,
