@@ -171,17 +171,16 @@ pub(crate) fn install_scheduler_polling() {
             let sched = erts_poll_init(PollSetKind::Scheduler).expect("create scheduler poll set");
             let _ = SCHED_POLLSET.set(Mutex::new(sched));
         });
-        arinsal_sched::set_sched_poll(Arc::new(SchedPollHook));
+        arinsal_sched::set_sched_poll(
+            Box::new(SchedPollHook),
+            arinsal_drv::port_task::erts_port_task_outstanding_io_tasks(),
+        );
     }
 }
 
 struct SchedPollHook;
 
 impl arinsal_sched::SchedPoll for SchedPollHook {
-    fn enabled(&self) -> bool {
-        SCHED_POLLSET.get().is_some()
-    }
-
     // Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io on the scheduler pollset),
     // OTP-29.1.1.
     fn poll(&self, timeout: Option<Duration>) {
@@ -204,10 +203,6 @@ impl arinsal_sched::SchedPoll for SchedPollHook {
 
     fn interrupt(&self) {
         let _ = erts_poll_interrupt(PollSetKind::Scheduler);
-    }
-
-    fn have_outstanding_io(&self) -> bool {
-        arinsal_drv::port_task::have_outstanding_io_tasks()
     }
 }
 

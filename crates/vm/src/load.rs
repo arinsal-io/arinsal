@@ -751,17 +751,19 @@ impl Vm {
         bytes: &[u8],
         uniq: Option<[u8; 16]>,
     ) -> Result<Module, VmError> {
-        let mut module = arinsal_loader::load_native(beam)
-            .and_then(|mut module| {
-                // Port of erts/emulator/beam/jit/asm_load.c:73-135, OTP-29.1.1: the coverage
-                // table the emitted counters update is allocated with the module.
-                module.coverage = arinsal_loader::native_coverage(beam, self.coverage_mode())?;
-                if crate::trace_bp::line_breakpoints_instrumented() {
-                    arinsal_loader::set_native_debug_lines(&mut module, beam);
-                }
-                Ok(module)
-            })
-            .map_err(|e| VmError::Load(e.to_string()))?;
+        let mut module =
+            arinsal_loader::load_native(beam).map_err(|e| VmError::Load(e.to_string()))?;
+        // Port of erts/emulator/beam/jit/asm_load.c:73-135, OTP-29.1.1: on ARM the emitter
+        // writes the loader coverage table; on x86 `beam_load_prepare_emit` allocates
+        // `hdr->coverage` and `code:get_coverage/2` reads that.
+        #[cfg(target_arch = "aarch64")]
+        {
+            module.coverage = arinsal_loader::native_coverage(beam, self.coverage_mode())
+                .map_err(|e| VmError::Load(e.to_string()))?;
+        }
+        if crate::trace_bp::line_breakpoints_instrumented() {
+            arinsal_loader::set_native_debug_lines(&mut module, beam);
+        }
         // The checksum is computed once per file, like erts' beamfile_read does.
         let uniq = match uniq {
             Some(uniq) => uniq,

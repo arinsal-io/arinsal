@@ -57,7 +57,10 @@ impl SchedRefUnique {
         }
     }
 
-    fn bump_ref_words(&self) -> [u32; 3] {
+    /// Next ordinary-reference words from this scheduler's `esdp->ref` counter.
+    // Port of erts/emulator/beam/erl_bif_unique.h (`erts_sched_make_ref_in_array`), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn erts_sched_make_ref_in_array(&self) -> [u32; 3] {
         let value = self.ref_n.get();
         self.ref_n.set(value.wrapping_add(1));
         set_ref_numbers(self.thr_id.get(), value)
@@ -129,7 +132,7 @@ fn set_ref_numbers(thr_id: u32, value: u64) -> [u32; 3] {
 // (`erts_sched_make_ref_in_array`), OTP-29.1.1.
 #[inline]
 pub fn next_ref_words() -> [u32; 3] {
-    crate::sched_data_key::with_head(|esdp| esdp.ref_unique.bump_ref_words())
+    crate::sched_data_key::with_head(|esdp| esdp.ref_unique.erts_sched_make_ref_in_array())
         .unwrap_or_else(global_ref_words)
 }
 
@@ -281,8 +284,8 @@ mod tests {
             ref_n: Cell::new(9),
             unique_n: Cell::new(0),
         };
-        let first = data.bump_ref_words();
-        let second = data.bump_ref_words();
+        let first = data.erts_sched_make_ref_in_array();
+        let second = data.erts_sched_make_ref_in_array();
         assert_eq!(first, set_ref_numbers(7, 9));
         assert_eq!(second, set_ref_numbers(7, 10));
     }

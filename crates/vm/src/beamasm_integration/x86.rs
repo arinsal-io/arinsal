@@ -246,10 +246,16 @@ pub(crate) struct CompiledVersion {
     line_breakpoints: Vec<(u32, usize)>,
     literal_heap: Mutex<Option<Arc<VecHeap>>>,
     _module_literals: arinsal_loader::LiteralArea,
-    /// The coverage tables the code header points at.
+    /// `inst_p->code_hdr`: executable address of the module's `BeamCodeHeader`.
+    code_hdr: usize,
+    /// The coverage tables the code header points at (`hdr->coverage`).
     _coverage: Option<Box<[u64]>>,
     _line_coverage_valid: Option<Vec<u8>>,
     _loc_index_to_cover_id: Option<Vec<u32>>,
+    /// `stp->func_line`: first line-instruction index of each function.
+    func_line: Vec<u32>,
+    /// `loc_tab` of `finish_line_table`: `MAKE_LOCATION` of each line instruction.
+    line_loc_tab: Vec<u32>,
 }
 
 fn compiled_versions() -> &'static RwLock<Vec<Weak<CompiledVersion>>> {
@@ -269,16 +275,6 @@ pub(crate) fn owns_native_address(address: usize) -> bool {
             .upgrade()
             .is_some_and(|version| version.contains_code(address))
     })
-}
-
-/// Resolve an active native code address to its function metadata.
-// Port of erts/emulator/beam/beam_ranges.c (`erts_find_function_from_pc`), OTP-29.1.1.
-pub(crate) fn native_function_for_pc(address: usize) -> Option<crate::NativeFunction> {
-    let versions = compiled_versions().read().ok()?;
-    versions
-        .iter()
-        .filter_map(Weak::upgrade)
-        .find_map(|version| version.native_function_for_pc(address).cloned())
 }
 
 fn versions_of(module: &str) -> Vec<Arc<CompiledVersion>> {
@@ -534,6 +530,129 @@ impl CompiledVersion {
     pub(crate) fn code_range(&self) -> (usize, usize) {
         (self.code_start, self.code_end)
     }
+
+    /// `modp->curr.code_hdr != NULL`.
+    pub(crate) fn has_code_hdr(&self) -> bool {
+        self.code_hdr != 0
+    }
+
+    /// `hdr->coverage_mode`.
+    // Port of erts/emulator/beam/erl_bif_coverage.c (hdr->coverage_mode), OTP-29.1.1.
+    pub(crate) fn coverage_mode(&self) -> u64 {
+        self.read_hdr_u64(core::mem::offset_of!(BeamCodeHeader, coverage_mode))
+    }
+
+    /// `hdr->num_functions`.
+    pub(crate) fn coverage_num_functions(&self) -> usize {
+        self.read_hdr_u64(core::mem::offset_of!(BeamCodeHeader, num_functions)) as usize
+    }
+
+    /// `hdr->line_coverage_len`.
+    pub(crate) fn line_coverage_len(&self) -> usize {
+        self.read_hdr_u64(core::mem::offset_of!(BeamCodeHeader, line_coverage_len)) as usize
+    }
+
+    /// `hdr->functions[index]->mfa.{function,arity}`.
+    // Port of erts/emulator/beam/erl_bif_coverage.c (hdr->functions[i]->mfa), OTP-29.1.1.
+    pub(crate) fn coverage_function_mfa(&self, index: usize) -> Option<(arinsal_term::Atom, u8)> {
+        let functions = self.code_hdr + core::mem::offset_of!(BeamCodeHeader, functions);
+        let ci = self.read_usize(functions + index * 8);
+        let function = Term::from_immed_word(self.read_u64(
+            ci + core::mem::offset_of!(ErtsCodeInfo, mfa)
+                + core::mem::offset_of!(arinsal_term::ErtsCodeMfa, function),
+        ))?
+        .as_atom()?;
+        let arity = self.read_usize(
+            ci + core::mem::offset_of!(ErtsCodeInfo, mfa)
+                + core::mem::offset_of!(arinsal_term::ErtsCodeMfa, arity),
+        );
+        u8::try_from(arity).ok().map(|arity| (function, arity))
+    }
+
+    /// `hdr->coverage` as a byte table (`ERTS_COV_FUNCTION` / `ERTS_COV_LINE`).
+    pub(crate) fn coverage_byte(&self, index: usize) -> u8 {
+        let Some(table) = self._coverage.as_ref() else {
+            return 0;
+        };
+        let word = table.get(index / 8).copied().unwrap_or(0);
+        (word >> ((index % 8) * 8)) as u8
+    }
+
+    /// `hdr->coverage` as a word table (`ERTS_COV_FUNCTION_COUNTERS` / `ERTS_COV_LINE_COUNTERS`).
+    pub(crate) fn coverage_word(&self, index: usize) -> u64 {
+        self._coverage
+            .as_ref()
+            .and_then(|table| table.get(index).copied())
+            .unwrap_or(0)
+    }
+
+    /// `hdr->line_coverage_valid[index]`.
+    pub(crate) fn line_coverage_valid(&self, index: usize) -> bool {
+        self._line_coverage_valid
+            .as_ref()
+            .and_then(|table| table.get(index).copied())
+            .is_some_and(|flag| flag != 0)
+    }
+
+    /// `lt->loc_tab[index]` (`MAKE_LOCATION`).
+    pub(crate) fn line_location(&self, index: usize) -> u32 {
+        self.line_loc_tab.get(index).copied().unwrap_or(0)
+    }
+
+    /// `hdr->loc_index_to_cover_id[index]`.
+    pub(crate) fn loc_index_to_cover_id(&self, index: usize) -> u32 {
+        self._loc_index_to_cover_id
+            .as_ref()
+            .and_then(|table| table.get(index).copied())
+            .unwrap_or(0)
+    }
+
+    /// Line-instruction index range of function `index` (`func_tab[i] - func_tab[0]`).
+    // Port of erts/emulator/beam/erl_bif_coverage.c:238-239, OTP-29.1.1.
+    pub(crate) fn coverage_func_range(&self, index: usize) -> (usize, usize) {
+        let origin = self.func_line.first().copied().unwrap_or(0) as usize;
+        let start = self.func_line.get(index).copied().unwrap_or(0) as usize;
+        let end = self
+            .func_line
+            .get(index + 1)
+            .copied()
+            .unwrap_or(self.line_coverage_len() as u32) as usize;
+        (start.saturating_sub(origin), end.saturating_sub(origin))
+    }
+
+    /// `sys_memset(hdr->coverage, 0, …)` for `code_reset_coverage_1`.
+    // Port of erts/emulator/beam/erl_bif_coverage.c:466-478, OTP-29.1.1.
+    pub(crate) fn reset_coverage(&self) -> bool {
+        let Some(table) = self._coverage.as_ref() else {
+            return false;
+        };
+        let mode = self.coverage_mode();
+        let bytes = match mode {
+            1 => self.coverage_num_functions(),
+            2 => self.coverage_num_functions() * 8,
+            3 => self.line_coverage_len(),
+            4 => self.line_coverage_len() * 8,
+            _ => return false,
+        };
+        let max = table.len() * 8;
+        super::raw::memset(table.as_ptr() as *mut u8, bytes.min(max));
+        true
+    }
+
+    fn read_hdr_u64(&self, field_offset: usize) -> u64 {
+        self.read_u64(self.code_hdr + field_offset)
+    }
+
+    fn read_usize(&self, address: usize) -> usize {
+        self.read_u64(address) as usize
+    }
+
+    fn read_u64(&self, address: usize) -> u64 {
+        let mut bytes = [0u8; 8];
+        self.with_memory(|memory| memory.read(address - self.code_start, &mut bytes))
+            .expect("address inside the module's code");
+        u64::from_le_bytes(bytes)
+    }
 }
 
 impl Drop for CompiledVersion {
@@ -614,6 +733,135 @@ fn is_line_breakpoint_trampoline(memory: &CodeMemory, offset: usize) -> bool {
     target.wrapping_add_signed(6 + jump_offset) == expected_target
 }
 
+/// `stp->beam.lines.location_size`: 4 when the Line chunk names a file besides the
+/// implicit `<module>.erl`, else 2.
+// Port of erts/emulator/beam/beam_file.c:498-501, OTP-29.1.1.
+fn line_location_size(beam: &BeamFile) -> usize {
+    if beam
+        .lines
+        .as_ref()
+        .is_some_and(|lines| !lines.names.is_empty())
+    {
+        4
+    } else {
+        2
+    }
+}
+
+/// `MAKE_LOCATION(File, Line)`.
+// Port of erts/emulator/beam/beam_code.h:32-39, OTP-29.1.1.
+fn make_location(file: u32, line: u64) -> u32 {
+    if file < 255 && line < (1 << 24) - 1 {
+        (file << 24) | line as u32
+    } else {
+        0
+    }
+}
+
+fn line_instr_location(beam: &BeamFile, loc: u32) -> u32 {
+    if loc == 0 {
+        return 0;
+    }
+    let Some(item) = beam
+        .lines
+        .as_ref()
+        .and_then(|lines| lines.items.get((loc as usize).checked_sub(1)?))
+    else {
+        return 0;
+    };
+    make_location(item.name_index, item.line)
+}
+
+struct LineTableEmit<'a> {
+    line_instr: &'a [arinsal_beamjit::LineInstr],
+    func_line: &'a [u32],
+    current_li: u32,
+}
+
+/// `finish_line_table`: fills the `line` BSS with `BeamCodeLineTab` and returns
+/// (`line_tab_ro`, `loc_tab` values including the invalid terminator).
+// Port of erts/emulator/beam/jit/asm_load.c:795-889 (finish_line_table), OTP-29.1.1.
+fn finish_line_table(
+    memory: &mut CodeMemory,
+    ba: &arinsal_beamasm::beam_asm_module::BeamModuleAssembler,
+    beam: &BeamFile,
+    module_base: usize,
+    module_size: usize,
+    emit: LineTableEmit<'_>,
+) -> Option<(usize, Vec<u32>)> {
+    let line_tab_ro = ba.get_rodata("line")?;
+    let ftab_size = beam.code.function_count as usize;
+    let num_instrs = emit.current_li as usize;
+    let line_instr = emit.line_instr;
+    let func_line = emit.func_line;
+    let name_count = beam.lines.as_ref().map_or(1, |lines| lines.names.len() + 1);
+    let loc_size = line_location_size(beam);
+    let func_tab_ro =
+        line_tab_ro + arinsal_beamasm::beam_asm_module::BEAM_CODE_LINE_TAB_HEADER_BYTES;
+    let line_items_ro = func_tab_ro + (ftab_size + 1) * 8;
+    let fname_base_ro = line_items_ro + (num_instrs + 1) * 8;
+    let locp_base_ro = fname_base_ro + name_count * 8;
+    let write = |memory: &mut CodeMemory, addr: usize, bytes: &[u8]| {
+        memory.write(addr - module_base, bytes)
+    };
+    write(memory, line_tab_ro, &(fname_base_ro as u64).to_le_bytes()).ok()?;
+    write(memory, line_tab_ro + 8, &(loc_size as i32).to_le_bytes()).ok()?;
+    write(
+        memory,
+        line_tab_ro + 16,
+        &(locp_base_ro as u64).to_le_bytes(),
+    )
+    .ok()?;
+    for i in 0..ftab_size {
+        let li = func_line.get(i).copied().unwrap_or(0) as usize;
+        let ptr = line_items_ro + li * 8;
+        write(memory, func_tab_ro + i * 8, &(ptr as u64).to_le_bytes()).ok()?;
+    }
+    write(
+        memory,
+        func_tab_ro + ftab_size * 8,
+        &((line_items_ro + num_instrs * 8) as u64).to_le_bytes(),
+    )
+    .ok()?;
+    for i in 0..num_instrs {
+        let pos = line_instr.get(i).map(|entry| entry.pos).unwrap_or(0);
+        write(
+            memory,
+            line_items_ro + i * 8,
+            &((module_base + pos) as u64).to_le_bytes(),
+        )
+        .ok()?;
+    }
+    write(
+        memory,
+        line_items_ro + num_instrs * 8,
+        &((module_base + module_size) as u64).to_le_bytes(),
+    )
+    .ok()?;
+    let mut loc_tab = Vec::with_capacity(num_instrs);
+    for i in 0..num_instrs {
+        let loc = line_instr.get(i).map(|entry| entry.loc).unwrap_or(0);
+        let location = line_instr_location(beam, loc);
+        loc_tab.push(location);
+        if loc_size == 2 {
+            write(
+                memory,
+                locp_base_ro + i * 2,
+                &(location as u16).to_le_bytes(),
+            )
+            .ok()?;
+        } else {
+            write(memory, locp_base_ro + i * 4, &location.to_le_bytes()).ok()?;
+        }
+    }
+    if loc_size == 2 {
+        write(memory, locp_base_ro + num_instrs * 2, &0u16.to_le_bytes()).ok()?;
+    } else {
+        write(memory, locp_base_ro + num_instrs * 4, &0u32.to_le_bytes()).ok()?;
+    }
+    Some((line_tab_ro, loc_tab))
+}
+
 /// Loads `beam` with the x86 module assembler: `load_code` with `stp->ba`, then
 /// `beam_load_finish_emit` (`beamasm_codegen`, the literal and string patches). The
 /// rest of the patches wait for `beam_load_finalize_code` ([`CompiledVersion::install`]).
@@ -685,6 +933,23 @@ pub(crate) fn compile(
             return None;
         }
     }
+    // Port of erts/emulator/beam/jit/asm_load.c:947-973 (beamasm_embed_bss "line").
+    let has_line_table = stp.line_instr.is_some();
+    if has_line_table {
+        let ftab_size = beam.code.function_count as usize;
+        let num_instrs = stp.current_li as usize;
+        let name_count = beam.lines.as_ref().map_or(1, |lines| lines.names.len() + 1);
+        let loc_size = line_location_size(beam);
+        let line_size = arinsal_beamasm::beam_asm_module::BEAM_CODE_LINE_TAB_HEADER_BYTES
+            + (ftab_size + 1) * 8
+            + (num_instrs + 1) * 8
+            + name_count * 8
+            + (num_instrs + 1) * loc_size;
+        if let Err(error) = stp.ba.embed_bss("line", line_size) {
+            fail(failure, error.to_string());
+            return None;
+        }
+    }
     // Port of erts/emulator/beam/jit/asm_load.c:1002-1008: the coverage tables move to the
     // prepared code.
     let coverage = stp.coverage.take();
@@ -728,6 +993,8 @@ pub(crate) fn compile(
             }
         };
     }
+    let current_li = stp.current_li;
+    let func_line = stp.func_line.take().unwrap_or_default();
     let line_instr = stp.line_instr.take().unwrap_or_default();
     // Port of erts/emulator/beam/jit/asm_load.c:1177-1260 (beam_load_finalize_code: the code
     // header's function table is the assembler's `functions`), OTP-29.1.1.
@@ -774,6 +1041,37 @@ pub(crate) fn compile(
             fail(failure, format!("writing module code header: {error}"));
             return None;
         }
+    }
+    // Port of erts/emulator/beam/jit/asm_load.c:1072-1074
+    // (`code_hdr_rw->line_table = finish_line_table`).
+    let (line_table, line_loc_tab) = if has_line_table {
+        match finish_line_table(
+            &mut memory,
+            &ba,
+            beam,
+            code_start,
+            code_end - code_start,
+            LineTableEmit {
+                line_instr: &line_instr,
+                func_line: &func_line,
+                current_li,
+            },
+        ) {
+            Some(finished) => finished,
+            None => {
+                fail(failure, "line table".to_owned());
+                return None;
+            }
+        }
+    } else {
+        (0, Vec::new())
+    };
+    if let Err(error) = memory.write(
+        code_hdr_offset + core::mem::offset_of!(BeamCodeHeader, line_table),
+        &(line_table as u64).to_le_bytes(),
+    ) {
+        fail(failure, format!("writing module line table: {error}"));
+        return None;
     }
     // `beam_load_finalize_code`: patch each static and dynamic literal index once.
     for index in 0..env.literal_count(beam) {
@@ -959,8 +1257,11 @@ pub(crate) fn compile(
         line_breakpoints,
         literal_heap: Mutex::new(Some(Arc::from(literal_heap))),
         _module_literals: module.literal_area(),
+        code_hdr,
         _coverage: coverage,
         _line_coverage_valid: line_coverage_valid,
         _loc_index_to_cover_id: loc_index_to_cover_id,
+        func_line,
+        line_loc_tab,
     }))
 }

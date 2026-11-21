@@ -604,6 +604,48 @@ pub(crate) fn store(ptr: *mut u64, value: u64) {
     unsafe { *ptr = value }
 }
 
+/// `CONS(hp, car, cdr)`.
+// Port of erts/emulator/beam/erl_term.h:240-241 (CONS), OTP-29.1.1.
+#[inline(always)]
+pub fn cons_at(hp: *mut u64, car: Term, cdr: Term) -> Term {
+    store(hp, car.bits());
+    store(hp.wrapping_add(1), cdr.bits());
+    Term::from_ptr(hp, 1)
+}
+
+/// `heap_bits_size(num_bits)`.
+// Port of erts/emulator/beam/erl_bits.h:160-161 (heap_bits_size), OTP-29.1.1.
+#[inline(always)]
+pub fn heap_bits_size(num_bits: usize) -> usize {
+    let num_bytes = num_bits.div_ceil(8);
+    2 + num_bytes.div_ceil(8)
+}
+
+/// `HEAP_BITSTRING(hp, data, offset, size)`: write an on-heap bitstring at `hp`.
+///
+/// The caller advances `hp` by [`heap_bits_size`]`(size)`. `size` is at most
+/// `ERL_ONHEAP_BITS_LIMIT` (512 bits), as in `bitstring_to_list_1`'s trailing cell.
+// Port of erts/emulator/beam/erl_bits.h:171-176 (HEAP_BITSTRING), OTP-29.1.1.
+pub fn write_heap_bitstring(hp: *mut u64, src: &[u8], offset: usize, size: usize) -> Term {
+    let words = heap_bits_size(size);
+    let nbytes = size.div_ceil(8);
+    store(hp, (((words - 1) as u64) << 6) | HEAP_BITS);
+    store(hp.wrapping_add(1), size as u64);
+    let mut buf = [0u8; 64];
+    if size != 0 {
+        crate::copy::copy_binary_to_buffer(&mut buf[..nbytes], src, offset, size);
+    }
+    let data_words = nbytes.div_ceil(8);
+    for i in 0..data_words {
+        let mut word = [0u8; 8];
+        let from = i * 8;
+        let to = (from + 8).min(nbytes);
+        word[..to - from].copy_from_slice(&buf[from..to]);
+        store(hp.wrapping_add(2 + i), u64::from_le_bytes(word));
+    }
+    Term::from_ptr(hp, 2)
+}
+
 /// Read one word from a block the caller owns or is tracing.
 #[inline]
 pub(crate) fn load(ptr: *const u64) -> u64 {
@@ -1000,9 +1042,7 @@ impl HeapBinaryWriter {
         }
         let words = 2 + bytes.div_ceil(8);
         let restore_gc = heap.gc_enabled();
-        let start = heap
-            .alloc_halloc(words)
-            .unwrap_or_else(|| heap.heap_fragment(words));
+        let start = heap.alloc_halloc(words);
         let reservation = HeapReservation {
             heap,
             start,
@@ -2230,50 +2270,72 @@ impl ProcessHeap {
     /// Young-heap words `alloc` will accept, or `None` when allocations are
     /// redirected to a detached heap.
     pub fn alloc_words_left(&self) -> Option<usize> {
-        if self.detached {
+        if self.abi.heap.is_null() {
             None
         } else {
             Some(self.words_left())
         }
     }
-    /// erts `HeapWordsLeft`: words a normal heap allocation can hand out.
+    /// erts `HeapWordsLeft` when generated code is running (`HEAP_LIMIT - HTOP`); otherwise
+    /// the interpreter's `E - HTOP`.
     // Port of erts/emulator/beam/erl_vm.h:175 (HeapWordsLeft), OTP-29.1.1.
     pub fn words_left(&self) -> usize {
+        if self.abi.heap.is_null() {
+            return 0;
+        }
+        let top = self.abi.htop as usize;
         let limit = if self.native_allocation || self.native_redzone {
-            self.heap_limit_words()
+            self.heap_limit_addr()
         } else {
-            self.stop_index()
+            self.abi.stop as usize
         };
-        limit.saturating_sub(self.htop_index())
+        limit.saturating_sub(top) >> 3
     }
     /// Number of words between the heap and stack pointers.
     #[inline(always)]
     pub fn free_words(&self) -> usize {
         self.stop_index() - self.htop_index()
     }
+    /// `HEAP_LIMIT(p)` as an address: `MAX(htop, stop - S_REDZONE)`.
+    ///
+    /// Port of erts/emulator/beam/erl_process.h:997-999 (`HEAP_LIMIT`), OTP-29.1.1. Uses only
+    /// `c_p->htop` and `c_p->stop` so the HAlloc fast path stays in the erts process prefix.
+    #[inline(always)]
+    fn heap_limit_addr(&self) -> usize {
+        let top = self.abi.htop as usize;
+        let red = (self.abi.stop as usize).wrapping_sub(crate::S_REDZONE << 3);
+        if red < top { top } else { red }
+    }
     /// Runtime heap allocation boundary, leaving the stack redzone unused.
     // Port of erts/emulator/beam/erl_process.h:990-998, OTP-29.1.1.
     #[inline(always)]
     pub fn heap_limit_words(&self) -> usize {
-        self.htop_index().max(
-            self.stop_index()
-                .saturating_add(self.bif_hidden_words)
-                .saturating_sub(crate::S_REDZONE),
-        )
+        let heap = self.abi.heap as usize;
+        if heap == 0 {
+            return 0;
+        }
+        self.heap_limit_addr().wrapping_sub(heap) >> 3
     }
-    /// `E - HTOP` as the erts BIF epilogue sees it, with the words of a native continuation that
-    /// erts has not pushed yet left out of the stack.
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp (call_light_bif_shared computes
-    // `E - HTOP` after the BIF returns, before any return address is pushed), OTP-29.1.1.
+    /// `E - HTOP` as the erts BIF epilogue sees it.
+    // Port of erts/emulator/beam/erl_gc.h:132-139 (`ERTS_IS_GC_DESIRED_INTERNAL`
+    // `(STop) - (HTop)`), OTP-29.1.1.
     pub fn bif_free_words(&self) -> usize {
-        (self.stop_index() + self.bif_hidden_words).saturating_sub(self.htop_index())
+        (self.abi.stop as usize).wrapping_sub(self.abi.htop as usize) >> 3
     }
     /// Run a native BIF body as erts runs it: the `words` the executor already pushed for the
     /// caller's return are not part of the stack the body allocates against. Pass 0 to end it.
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp (call_light_bif_shared calls the
-    // BIF with E at the caller's frame; only `context_switch_simplified` pushes the return
-    // address), OTP-29.1.1.
+    ///
+    /// Port of erts/emulator/beam/jit/arm/instr_bif.cpp (call_light_bif_shared calls the
+    /// BIF with E at the caller's frame; only `context_switch_simplified` pushes the return
+    /// address), OTP-29.1.1. erts has no side counter: `c_p->stop` is E, so hiding the extra
+    /// CP moves `stop` up by that many words for the duration of the BIF.
     pub fn set_bif_hidden_words(&mut self, words: usize) {
+        let old = self.bif_hidden_words;
+        if words == old {
+            return;
+        }
+        let delta = (words as isize - old as isize) * 8;
+        self.abi.stop = (self.abi.stop as usize).wrapping_add_signed(delta) as *mut u64;
         self.bif_hidden_words = words;
     }
     /// The free young-heap window `[HEAP_TOP, HEAP_LIMIT)` of the process as a slice, for BIF
@@ -2283,15 +2345,12 @@ impl ProcessHeap {
     // Port of erts/emulator/beam/erl_process.h:990-998 (HEAP_LIMIT), OTP-29.1.1.
     #[inline(always)]
     pub fn halloc_window(&mut self) -> Option<&mut [u64]> {
-        if self.detached {
+        if self.abi.heap.is_null() {
             return None;
         }
-        let base = self.words.as_ptr() as usize;
+        let base = self.abi.heap as usize;
         let top = self.abi.htop as usize;
-        let limit = (self.abi.stop as usize)
-            .wrapping_add(self.bif_hidden_words << 3)
-            .wrapping_sub(crate::S_REDZONE << 3)
-            .max(top);
+        let limit = self.heap_limit_addr();
         let (lo, hi) = (top.wrapping_sub(base) >> 3, limit.wrapping_sub(base) >> 3);
         self.words.words_mut().get_mut(lo..hi)
     }
@@ -2310,7 +2369,8 @@ impl ProcessHeap {
     // Port of erts/emulator/beam/erl_vm.h:150-175 (HAllocX/HeapWordsLeft), OTP-29.1.1.
     #[inline(always)]
     pub fn halloc_words_left(&self) -> Option<usize> {
-        (!self.detached).then(|| self.heap_limit_words().saturating_sub(self.htop_index()))
+        (!self.abi.heap.is_null())
+            .then(|| self.heap_limit_addr().wrapping_sub(self.abi.htop as usize) >> 3)
     }
     /// Check `HeapWordsLeft` once and reserve object words plus a following-store allowance.
     #[inline(always)]
@@ -2319,16 +2379,12 @@ impl ProcessHeap {
         used_words: usize,
         extra_words: usize,
     ) -> Option<HAllocReservation<'_>> {
-        if self.detached {
+        if self.abi.heap.is_null() {
             return None;
         }
         let required = used_words.wrapping_add(extra_words);
         let top = self.abi.htop as usize;
-        let limit = (self.abi.stop as usize)
-            .wrapping_add(self.bif_hidden_words << 3)
-            .wrapping_sub(crate::S_REDZONE << 3)
-            .max(top);
-        let available_words = limit.wrapping_sub(top) >> 3;
+        let available_words = self.heap_limit_addr().wrapping_sub(top) >> 3;
         (available_words >= required).then_some(HAllocReservation {
             heap: self,
             used_words,
@@ -2342,16 +2398,12 @@ impl ProcessHeap {
         used_words: usize,
         extra_words: usize,
     ) -> Option<HAllocReservation<'_>> {
-        debug_assert!(!self.detached);
+        debug_assert!(!self.abi.heap.is_null());
         let required_bytes = used_words
             .wrapping_add(extra_words)
             .wrapping_mul(std::mem::size_of::<u64>());
         let top = self.abi.htop as usize;
-        let limit = (self.abi.stop as usize)
-            .wrapping_add(self.bif_hidden_words << 3)
-            .wrapping_sub(crate::S_REDZONE << 3)
-            .max(top);
-        if limit.wrapping_sub(top) < required_bytes {
+        if self.heap_limit_addr().wrapping_sub(top) < required_bytes {
             None
         } else {
             Some(HAllocReservation {
@@ -2378,25 +2430,13 @@ impl ProcessHeap {
         owner.transfer_to_bin_ref(bin_ref);
     }
     /// Allocate on the young heap only when `HAlloc` stays below `HEAP_LIMIT`.
-    // Port of erts/emulator/beam/erl_vm.h:150-162 (HAllocX), OTP-29.1.1.
+    ///
+    /// Port of `HAlloc` / `HAllocX` in erts/emulator/beam/erl_vm.h:154-162, OTP-29.1.1:
+    /// `!HEAP_START(p) || HeapWordsLeft(p) < sz` then `erts_heap_alloc`, else bump `HEAP_TOP`.
+    /// Never fails: the slow path is a heap fragment, as erts.
     #[inline(always)]
-    pub fn alloc_halloc(&mut self, words: usize) -> Option<*mut u64> {
-        // `HAlloc`: one test of `HEAP_LIMIT - HTOP >= n` against the cursors, which are
-        // addresses. `end + REDZONE <= stop + hidden` is that test without the saturating
-        // subtraction and the `max(htop)` clamp of `heap_limit_words`; the words are small, so
-        // the products cannot wrap, and a detached heap or a request that fails the test takes
-        // the full computation out of line.
-        let top = self.abi.htop as usize;
-        let end = top.wrapping_add(words << 3);
-        if !self.detached
-            && words < (1 << 40)
-            && end.wrapping_add(crate::S_REDZONE << 3)
-                <= self.abi.stop as usize + (self.bif_hidden_words << 3)
-        {
-            self.abi.htop = end as *mut u64;
-            return Some(top as *mut u64);
-        }
-        self.alloc_halloc_slow(words)
+    pub fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
+        self.alloc_halloc_with_extra(words, 0)
     }
     /// The tail of `setelement/3` after its argument checks: one `HAlloc` of `arity + 1`
     /// words, the copy of the tuple, then `resp[ix] = value` (`ix` is 1-based, `<= arity`).
@@ -2404,10 +2444,7 @@ impl ProcessHeap {
     #[inline(always)]
     pub fn setelement(&mut self, source: crate::raw::Tuple<'_>, ix: usize, value: Term) -> Term {
         let size = source.arity() + 1;
-        // HAlloc never fails: HAllocX falls back to a heap fragment (erts_heap_alloc).
-        let hp = self
-            .alloc_halloc(size)
-            .unwrap_or_else(|| self.heap_fragment(size));
+        let hp = self.alloc_halloc(size);
         // sys_memcpy(hp, ptr, sizeof(Eterm) * size): the header and every element.
         crate::raw::copy_words(
             (source.term().bits() as usize).wrapping_sub(2),
@@ -2423,9 +2460,7 @@ impl ProcessHeap {
     pub fn append_element(&mut self, source: crate::raw::Tuple<'_>, value: Term) -> Term {
         let arity = source.arity();
         let words = arity + 2;
-        let hp = self
-            .alloc_halloc(words)
-            .unwrap_or_else(|| self.heap_fragment(words));
+        let hp = self.alloc_halloc(words);
         store(hp, (((arity + 1) as u64) << 6) | ARITY);
         for (index, element) in source.elements().enumerate() {
             store(hp.wrapping_add(index + 1), element.bits());
@@ -2442,9 +2477,7 @@ impl ProcessHeap {
             return crate::global_empty_tuple();
         }
         let words = arity;
-        let hp = self
-            .alloc_halloc(words)
-            .unwrap_or_else(|| self.heap_fragment(words));
+        let hp = self.alloc_halloc(words);
         store(hp, (((arity - 1) as u64) << 6) | ARITY);
         let mut elements = source.elements();
         let mut dst = 1;
@@ -2470,9 +2503,7 @@ impl ProcessHeap {
     ) -> Term {
         let arity = source.arity();
         let words = arity + 2;
-        let hp = self
-            .alloc_halloc(words)
-            .unwrap_or_else(|| self.heap_fragment(words));
+        let hp = self.alloc_halloc(words);
         store(hp, (((arity + 1) as u64) << 6) | ARITY);
         let slot = index - 1;
         let mut elements = source.elements();
@@ -2495,9 +2526,7 @@ impl ProcessHeap {
     pub fn tuple_to_list(&mut self, source: crate::raw::Tuple<'_>) -> Term {
         let arity = source.arity();
         let words = arity * 2;
-        let hp = self
-            .alloc_halloc(words)
-            .unwrap_or_else(|| self.heap_fragment(words));
+        let hp = self.alloc_halloc(words);
         let mut list = Term::NIL;
         for at in (0..arity).rev() {
             let cell = hp.wrapping_add((arity - 1 - at) * 2);
@@ -2515,9 +2544,7 @@ impl ProcessHeap {
             return crate::global_empty_tuple();
         }
         let words = len + 1;
-        let hp = self
-            .alloc_halloc(words)
-            .unwrap_or_else(|| self.heap_fragment(words));
+        let hp = self.alloc_halloc(words);
         store(hp, ((len as u64) << 6) | ARITY);
         for at in 0..len {
             let cons = crate::raw::Cons::try_from(list).unwrap();
@@ -2534,9 +2561,7 @@ impl ProcessHeap {
             return crate::global_empty_tuple();
         }
         let words = len + 1;
-        let hp = self
-            .alloc_halloc(words)
-            .unwrap_or_else(|| self.heap_fragment(words));
+        let hp = self.alloc_halloc(words);
         store(hp, ((len as u64) << 6) | ARITY);
         for at in 0..len {
             store(hp.wrapping_add(at + 1), initial.bits());
@@ -2556,9 +2581,7 @@ impl ProcessHeap {
             crate::global_empty_tuple()
         } else {
             let words = len + 1;
-            let hp = self
-                .alloc_halloc(words)
-                .unwrap_or_else(|| self.heap_fragment(words));
+            let hp = self.alloc_halloc(words);
             store(hp, ((len as u64) << 6) | ARITY);
             for at in 0..len {
                 store(hp.wrapping_add(at + 1), initial.bits());
@@ -2589,49 +2612,36 @@ impl ProcessHeap {
     }
 
     /// Allocate `words` while keeping `extra` words available for native stores.
-    // Port of `HeapWordsLeft` and `HAlloc` in erts/emulator/beam/erl_vm.h, OTP-29.1.1.
+    ///
+    /// Port of `HAllocX` in erts/emulator/beam/erl_vm.h:154-160, OTP-29.1.1: the young-heap
+    /// test is `HeapWordsLeft(p) < sz`; `xtra` is only the extra fragment capacity of
+    /// `erts_heap_alloc`. Never fails.
     #[inline(always)]
-    pub fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
-        if self.detached {
-            return self
-                .owners
-                .detached
-                .as_deref_mut()?
-                .alloc_with_extra(words, extra);
-        }
-        let required = words.checked_add(extra)?;
-        if required < (1 << 40) {
-            let top = self.abi.htop as usize;
-            let end = top.wrapping_add(required << 3);
-            if end.wrapping_add(crate::S_REDZONE << 3)
-                <= self.abi.stop as usize + (self.bif_hidden_words << 3)
-            {
-                self.abi.htop = top.wrapping_add(words << 3) as *mut u64;
-                return Some(top as *mut u64);
-            }
-        }
-        let limit = self.heap_limit_words();
-        if required > limit.saturating_sub(self.htop_index()) {
-            return None;
-        }
+    pub fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
         let top = self.abi.htop as usize;
-        self.abi.htop = top.checked_add(words.checked_mul(8)?)? as *mut u64;
-        Some(top as *mut u64)
+        // `!HEAP_START(p) || HeapWordsLeft(p) < (sz)` then `erts_heap_alloc((p),(sz),(xtra))`.
+        if self.abi.heap.is_null() || (self.heap_limit_addr().wrapping_sub(top) >> 3) < words {
+            return self.alloc_halloc_slow(words, extra);
+        }
+        self.abi.htop = top.wrapping_add(words << 3) as *mut u64;
+        top as *mut u64
     }
 
+    /// Port of `erts_heap_alloc` in erts/emulator/beam/utils.c:135-192, OTP-29.1.1, as the
+    /// `HAllocX` slow arm. A detached heap (Arinsal tests) stays on its `VecHeap`.
     #[cold]
     #[inline(never)]
-    fn alloc_halloc_slow(&mut self, words: usize) -> Option<*mut u64> {
-        if self.detached {
-            return self.owners.detached.as_deref_mut()?.alloc(words);
+    fn alloc_halloc_slow(&mut self, words: usize, extra: usize) -> *mut u64 {
+        if self.detached
+            && let Some(ptr) = self
+                .owners
+                .detached
+                .as_deref_mut()
+                .and_then(|heap| heap.alloc_with_extra(words, extra))
+        {
+            return ptr;
         }
-        let top = self.abi.htop as usize;
-        let end = top.checked_add(words.checked_mul(8)?)?;
-        if end > self.words.as_ptr() as usize + (self.heap_limit_words() << 3) {
-            return None;
-        }
-        self.abi.htop = end as *mut u64;
-        Some(top as *mut u64)
+        self.heap_fragment_with_extra(words, extra)
     }
     /// Whether generated code is running on this heap (set by the native bridge).
     pub fn native_active(&self) -> bool {
@@ -3432,36 +3442,29 @@ impl HeapAlloc for ProcessHeap {
     }
     #[inline]
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        if self.detached {
+        if self.abi.heap.is_null() {
             return self.owners.detached.as_deref_mut()?.alloc(words);
         }
+        let top = self.abi.htop as usize;
+        let end = top.wrapping_add(words << 3);
         let limit = if self.native_allocation || self.native_redzone {
-            self.heap_limit_words()
+            self.heap_limit_addr()
         } else {
-            self.stop_index()
+            self.abi.stop as usize
         };
-        let available = limit.saturating_sub(self.htop_index());
-        if words > available {
+        if end > limit || end < top {
             return None;
         }
-        // SAFETY: htop is within the fixed boxed slice and capacity is checked.
-        let ptr = unsafe {
-            self.words
-                .as_ptr()
-                .add(self.htop_index())
-                .cast::<u64>()
-                .cast_mut()
-        };
-        self.set_htop_index(self.htop_index() + (words));
-        Some(ptr)
+        self.abi.htop = end as *mut u64;
+        Some(top as *mut u64)
     }
     #[inline]
     fn alloc_halloc(&mut self, words: usize) -> Option<*mut u64> {
-        ProcessHeap::alloc_halloc(self, words)
+        Some(ProcessHeap::alloc_halloc(self, words))
     }
     #[inline]
     fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
-        ProcessHeap::alloc_halloc_with_extra(self, words, extra)
+        Some(ProcessHeap::alloc_halloc_with_extra(self, words, extra))
     }
     #[inline]
     fn alloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
@@ -3472,10 +3475,7 @@ impl HeapAlloc for ProcessHeap {
                 .as_deref_mut()?
                 .alloc_with_extra(words, extra);
         }
-        Some(
-            self.alloc_halloc(words)
-                .unwrap_or_else(|| self.heap_fragment_with_extra(words, extra)),
-        )
+        Some(ProcessHeap::alloc_halloc_with_extra(self, words, extra))
     }
     fn alloc_fragment_only(&mut self, words: usize) -> Option<*mut u64> {
         // HeapFragOnlyAlloc reserves 512 extra words outside Valgrind builds.
@@ -6513,71 +6513,6 @@ impl ConsListBuilder {
         }
         self.head = head;
         self.written = end;
-        Ok(())
-    }
-
-    /// Prepend bytes from one reserved binary range using OTP's backward `CONS` loop.
-    ///
-    /// Port of `erts_bin_bytes_to_list` in erts/emulator/beam/binary.c, OTP-29.1.1.
-    #[inline(always)]
-    pub fn prepend_binary_bytes(
-        &mut self,
-        bytes: &[u8],
-        start: usize,
-        count: usize,
-        bitoffs: usize,
-    ) -> Result<(), TermError> {
-        let end_written = self
-            .written
-            .checked_add(count)
-            .ok_or(TermError::SystemLimit)?;
-        let end = start.checked_add(count).ok_or(TermError::SystemLimit)?;
-        let required_end = end
-            .checked_add(usize::from(bitoffs != 0))
-            .ok_or(TermError::SystemLimit)?;
-        if end_written > self.len || bitoffs >= 8 || (count != 0 && required_end > bytes.len()) {
-            return Err(TermError::BadArg);
-        }
-        if count == 0 {
-            return Ok(());
-        }
-
-        let mut cell = (self.start as *mut u64).wrapping_add(2 * self.written);
-        if self.written == 0 {
-            self.first_cdr = Some(cell.wrapping_add(1) as usize);
-        }
-        let mut head = self.head;
-        if bitoffs == 0 {
-            // The pre-sized source slice makes the down-counter bounds provable
-            // while matching OTP's single backward induction variable.
-            let source = &bytes[start..end];
-            let mut remaining = source.len();
-            while remaining != 0 {
-                remaining -= 1;
-                let byte = source[remaining];
-                let value = Term::small(i64::from(byte)).expect("byte fits small integer");
-                store(cell, value.bits());
-                store(cell.wrapping_add(1), head.bits());
-                head = Term((cell as u64).wrapping_add(1));
-                cell = cell.wrapping_add(2);
-            }
-        } else {
-            let mut remaining = count;
-            let mut next = bytes[end];
-            while remaining != 0 {
-                let present = next;
-                remaining -= 1;
-                next = bytes[start + remaining];
-                let byte = (present >> (8 - bitoffs)) | (next << bitoffs);
-                let value = Term::small(i64::from(byte)).expect("byte fits small integer");
-                store(cell, value.bits());
-                store(cell.wrapping_add(1), head.bits());
-                head = Term((cell as u64).wrapping_add(1));
-                cell = cell.wrapping_add(2);
-            }
-        }
-        self.head = head;
-        self.written = end_written;
         Ok(())
     }
 

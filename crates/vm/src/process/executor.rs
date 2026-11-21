@@ -116,11 +116,28 @@ pub struct SchedulerData {
 }
 
 impl Default for SchedulerData {
-    /// Port of erts/emulator/beam/erl_process.c:5994 (init_scheduler_data: `esdp->registers =
-    /// erts_alloc_permanent_cache_aligned(...)`), OTP-29.1.1: the register file is allocated
-    /// with the scheduler data, before the scheduler runs any process.
+    /// The scheduler data of a normal scheduler. Port of erts/emulator/beam/erl_process.c:5994
+    /// (init_scheduler_data, init_scheduler_registers), OTP-29.1.1: on x86 the register file
+    /// is the one process_main allocates in its frame; elsewhere it is allocated here, before
+    /// the scheduler runs any process.
     fn default() -> Self {
+        Self::with_registers(super::registers::RegisterBlock::default())
+    }
+}
+
+impl SchedulerData {
+    /// The scheduler data of a dirty scheduler: its register file is allocated here, as
+    /// init_scheduler_registers does for every scheduler that is not ERTS_SCHED_NORMAL (a
+    /// normal one's lives in its process_main frame).
+    pub(crate) fn dirty() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        let registers = super::registers::RegisterBlock::permanent();
+        #[cfg(not(target_arch = "x86_64"))]
         let registers = super::registers::RegisterBlock::default();
+        Self::with_registers(registers)
+    }
+
+    fn with_registers(registers: super::registers::RegisterBlock) -> Self {
         // The arm trace-return stub address is a per-scheduler constant (process_main sets it
         // once).
         #[cfg(target_arch = "aarch64")]

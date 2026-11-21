@@ -692,6 +692,108 @@ pub(crate) extern "C" fn process_flag_2(c_p: *mut ProcessHeader, reg: *mut u64, 
 /// signal buffers) through the process itself, as erts changes them on `BIF_P`.
 // Port of erts/emulator/beam/bif.c (process_flag_2, process_flag_aux), OTP-29.1.1.
 fn process_flag(process: &mut Process, flag: Term, value: Term) -> Result<Term, VmError> {
+    // Port of erts/emulator/beam/bif.c:2028-2237 (process_flag_2): compare BIF_ARG_1 to
+    // each `am_*` in order. `trap_exit` is `BIF_P->flags & F_TRAP_EXIT`, not a string table.
+    if flag == Term::atom(atoms::ASYNC_DIST) {
+        let old = process.heap.has_flag(arinsal_term::pflags::F_ASYNC_DIST);
+        if value == Term::atom(atoms::FALSE) {
+            process
+                .heap
+                .set_flag(arinsal_term::pflags::F_ASYNC_DIST, false);
+        } else if value == Term::atom(atoms::TRUE) {
+            process
+                .heap
+                .set_flag(arinsal_term::pflags::F_ASYNC_DIST, true);
+        } else {
+            return Err(badarg());
+        }
+        return Ok(Term::atom(if old { atoms::TRUE } else { atoms::FALSE }));
+    }
+    if flag == Term::atom(atoms::ERROR_HANDLER) {
+        return crate::natives::proc::flag(process, atoms::ERROR_HANDLER, value);
+    }
+    if flag == Term::atom(atoms::PRIORITY) {
+        let old = crate::natives::proc::flag(process, atoms::PRIORITY, value)?;
+        let priority = arinsal_term::global_atoms()
+            .text(value.as_atom().ok_or_else(badarg)?)
+            .and_then(crate::natives::proc::scheduler_priority)
+            .ok_or_else(badarg)?;
+        if let Some(probe) = process.signal_probe() {
+            probe.set_user_priority(priority);
+        }
+        return Ok(old);
+    }
+    if flag == Term::atom(atoms::TRAP_EXIT) {
+        let old = process.trap_exit();
+        if value == Term::atom(atoms::TRUE) {
+            process.set_trap_exit(true);
+        } else if value == Term::atom(atoms::FALSE) {
+            process.set_trap_exit(false);
+        } else {
+            return Err(badarg());
+        }
+        return Ok(Term::atom(if old { atoms::TRUE } else { atoms::FALSE }));
+    }
+    if flag == Term::atom(atoms::SCHEDULER) {
+        let scheduler_count = process
+            .runtime
+            .ok_or_else(badarg)?
+            .scheduler()?
+            .scheduler_count();
+        let sched = value
+            .as_small()
+            .filter(|&sched| sched >= 0 && sched as usize <= scheduler_count)
+            .ok_or_else(badarg)? as usize;
+        let (old, moves) = process
+            .signal_probe()
+            .map_or((0, false), |probe| probe.bind_scheduler(sched));
+        let old_value = Term::small(old as i64).ok_or_else(badarg)?;
+        if moves {
+            // ERTS_BIF_YIELD_RETURN_X(BIF_P, old_value, am_scheduler).
+            crate::bif_traps::vbump_all_reds(process);
+            return Err(VmError::TrapExport(crate::ExportTrap::new(
+                crate::natives::sys::bif_return_trap_export(),
+                vec![old_value, flag],
+            )));
+        }
+        return Ok(old_value);
+    }
+    if flag == Term::atom(atoms::FULLSWEEP_AFTER) {
+        return crate::natives::proc::flag(process, atoms::FULLSWEEP_AFTER, value);
+    }
+    if flag == Term::atom(atoms::MIN_HEAP_SIZE) {
+        return crate::natives::proc::flag(process, atoms::MIN_HEAP_SIZE, value);
+    }
+    if flag == Term::atom(atoms::MIN_BIN_VHEAP_SIZE) {
+        return crate::natives::proc::flag(process, atoms::MIN_BIN_VHEAP_SIZE, value);
+    }
+    if flag == Term::atom(atoms::MAX_HEAP_SIZE) {
+        return crate::natives::proc::max_heap_flag(process, value);
+    }
+    if flag == Term::atom(atoms::MESSAGE_QUEUE_DATA) {
+        // erts_change_message_queue_management.
+        let off_heap = if value == Term::atom(atoms::OFF_HEAP) {
+            true
+        } else if value == Term::atom(atoms::ON_HEAP) {
+            false
+        } else {
+            return Err(badarg());
+        };
+        let previous = process.cold.as_ref().is_some_and(|cold| cold.off_heap_msgq);
+        process.set_off_heap_msgq(off_heap);
+        return Ok(Term::atom(if previous {
+            atoms::OFF_HEAP
+        } else {
+            atoms::ON_HEAP
+        }));
+    }
+    if flag == Term::atom(atoms::SENSITIVE) {
+        let old = crate::natives::proc::flag(process, atoms::SENSITIVE, value)?;
+        // BIF_RET2(old_value, CONTEXT_REDS): rescheduled at once so the setting takes
+        // effect.
+        process.heap.abi.fcalls = (process.heap.abi.fcalls - CONTEXT_REDS).max(0);
+        return Ok(old);
+    }
     if flag == Term::atom(atoms::MONITOR_NODES) {
         return monitor_nodes(process, value, None);
     }
@@ -703,87 +805,17 @@ fn process_flag(process: &mut Process, flag: Term, value: Term) -> Result<Term, 
         let options = tuple.get(1).expect("2-tuple");
         return monitor_nodes(process, value, Some(options));
     }
-    let name = flag
-        .as_atom()
-        .and_then(|atom| arinsal_term::global_atoms().text(atom).map(str::to_owned));
-    let erlang = atoms::ERLANG;
-    match name.as_deref() {
-        Some("scheduler") => {
-            let scheduler_count = process
-                .runtime
-                .ok_or_else(badarg)?
-                .scheduler()?
-                .scheduler_count();
-            let sched = value
-                .as_small()
-                .filter(|&sched| sched >= 0 && sched as usize <= scheduler_count)
-                .ok_or_else(badarg)? as usize;
-            let (old, moves) = process
-                .signal_probe()
-                .map_or((0, false), |probe| probe.bind_scheduler(sched));
-            let old_value = Term::small(old as i64).ok_or_else(badarg)?;
-            if moves {
-                // ERTS_BIF_YIELD_RETURN_X(BIF_P, old_value, am_scheduler).
-                crate::bif_traps::vbump_all_reds(process);
-                return Err(VmError::TrapExport(crate::ExportTrap::new(
-                    crate::natives::sys::bif_return_trap_export(),
-                    vec![old_value, flag],
-                )));
-            }
-            Ok(old_value)
-        }
-        Some("max_heap_size") => crate::natives::proc::max_heap_flag(process, value),
-        Some("message_queue_data") => {
-            // erts_change_message_queue_management.
-            let off_heap = if value == Term::atom(atoms::OFF_HEAP) {
-                true
-            } else if value == Term::atom(atoms::ON_HEAP) {
-                false
-            } else {
-                return Err(badarg());
-            };
-            let previous = process.cold.as_ref().is_some_and(|cold| cold.off_heap_msgq);
-            process.set_off_heap_msgq(off_heap);
-            Ok(Term::atom(if previous {
-                atoms::OFF_HEAP
-            } else {
-                atoms::ON_HEAP
-            }))
-        }
-        Some("priority") => {
-            // erts_set_process_priority.
-            let old = crate::natives::proc::flag(process, "priority", value)?;
-            let priority = arinsal_term::global_atoms()
-                .text(value.as_atom().ok_or_else(badarg)?)
-                .and_then(crate::natives::proc::scheduler_priority)
-                .ok_or_else(badarg)?;
-            if let Some(probe) = process.signal_probe() {
-                probe.set_user_priority(priority);
-            }
-            Ok(old)
-        }
-        Some("sensitive") => {
-            let old = crate::natives::proc::flag(process, "sensitive", value)?;
-            // BIF_RET2(old_value, CONTEXT_REDS): rescheduled at once so the setting takes
-            // effect.
-            process.heap.abi.fcalls = (process.heap.abi.fcalls - CONTEXT_REDS).max(0);
-            Ok(old)
-        }
-        Some(
-            name @ ("async_dist" | "error_handler" | "trap_exit" | "fullsweep_after"
-            | "min_heap_size" | "min_bin_vheap_size"),
-        ) => crate::natives::proc::flag(process, name, value),
-        // process_flag_aux: `c_p->fvalue = am_none` for save_calls.
-        Some("save_calls") => crate::natives::proc::save_calls_flag(process, value)
-            .map_err(|_| badarg_ext(erlang, "process_flag", 2, Term::atom(atoms::NONE))),
-        // process_flag_aux: `c_p->fvalue = am_badopt`.
-        _ => Err(badarg_ext(
-            erlang,
-            "process_flag",
-            2,
-            Term::atom(atoms::BADOPT),
-        )),
+    // process_flag_aux: `c_p->fvalue = am_none` for save_calls, else `am_badopt`.
+    if flag == Term::atom(atoms::SAVE_CALLS) {
+        return crate::natives::proc::save_calls_flag(process, value)
+            .map_err(|_| badarg_ext(atoms::ERLANG, "process_flag", 2, Term::atom(atoms::NONE)));
     }
+    Err(badarg_ext(
+        atoms::ERLANG,
+        "process_flag",
+        2,
+        Term::atom(atoms::BADOPT),
+    ))
 }
 
 /// `CONTEXT_REDS`.
@@ -1218,7 +1250,14 @@ pub(crate) fn with_sched<R>(
 ) -> Result<R, VmError> {
     crate::native_hooks::note_call_site(process, reg);
     let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        arinsal_sched::RunCtx::with_current(esdp, |ctx| f(&mut Vm {}, process, ctx))
+        // erts_proc_sched_data returns `c_p->scheduler_data`; the BIF already has `c_p`.
+        // The process's signal probe is that `Process *` for sig_inq/state/xstate, so do
+        // not look up `esdp->current_process` (a second process reference erts does not take).
+        if let Some(probe) = process.signal_probe().copied() {
+            Some(esdp.with_c_p(&probe, process, |process, ctx| f(&mut Vm {}, process, ctx)))
+        } else {
+            arinsal_sched::RunCtx::with_current(esdp, |ctx| f(&mut Vm {}, process, ctx))
+        }
     })
     .flatten()
     .ok_or_else(|| VmError::Unsupported("BIF: no scheduler data".into()));
@@ -2073,7 +2112,6 @@ pub(crate) extern "C" fn setelement_3(c_p: *mut ProcessHeader, reg: *mut u64, _i
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [index, tuple, value] = bif_args::<3>(reg);
     let Some((ix, source)) = index
         .as_small()
@@ -2600,61 +2638,33 @@ pub(crate) extern "C" fn throw_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
 }
 
 /// `erlang:raise/3` stores a sanitized `freason` and erts' internal ftrace tuple.
-// Port of erts/emulator/beam/bif.c (raise_3), OTP-29.1.1.
+// Port of erts/emulator/beam/bif.c:1549-1696 (raise_3), OTP-29.1.1.
 pub(crate) extern "C" fn raise_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    use arinsal_term::exc::{EXC_ERROR, EXC_EXIT, EXC_THROWN};
+    use arinsal_term::exc::{EXC_ERROR, EXC_EXIT, EXC_THROWN, EXF_SAVETRACE};
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     let [class, value, stacktrace] = bif_args::<3>(reg);
-    let (class, freason) = match class.as_atom() {
-        Some(atom) if atom == atoms::ERROR => (arinsal_bifs::Class::Error, EXC_ERROR),
-        Some(atom) if atom == atoms::EXIT => (arinsal_bifs::Class::Exit, EXC_EXIT),
-        Some(atom) if atom == atoms::THROW => (arinsal_bifs::Class::Throw, EXC_THROWN),
+    let reason = match class.as_atom() {
+        Some(atom) if atom == atoms::ERROR => {
+            process.heap.abi.exc.fvalue = value.word();
+            EXC_ERROR
+        }
+        Some(atom) if atom == atoms::EXIT => {
+            process.heap.abi.exc.fvalue = value.word();
+            EXC_EXIT
+        }
+        Some(atom) if atom == atoms::THROW => {
+            process.heap.abi.exc.fvalue = value.word();
+            EXC_THROWN
+        }
         _ => return crate::native_hooks::raw(Term::atom(atoms::BADARG)),
-    };
-    if !valid_raise_stacktrace(stacktrace) {
+    } & !EXF_SAVETRACE;
+    if crate::stacktrace::raise_3_store(process, reason, stacktrace).is_none() {
         return crate::native_hooks::raw(Term::atom(atoms::BADARG));
     }
-    let Ok(stacktrace) = crate::stacktrace::save_explicit(process, class, stacktrace) else {
-        return bif_system_limit(c_p);
-    };
-    let abi = &mut process.heap.abi;
-    abi.exc.freason = freason & !arinsal_term::exc::EXF_SAVETRACE;
-    abi.exc.fvalue = value.word();
-    abi.ftrace = stacktrace.word();
+    process.heap.abi.exc.freason = reason;
     arinsal_term::THE_NON_VALUE
-}
-
-/// The syntax check of `raise_3`: a proper list of `{Fun, Args}`, `{Fun, Args, Location}`,
-/// `{M, F, A}` or `{M, F, A, Location}` frames, each `Location` a list.
-// Port of erts/emulator/beam/bif.c (raise_3: the stacktrace loop), OTP-29.1.1.
-fn valid_raise_stacktrace(stacktrace: Term) -> bool {
-    use arinsal_term::raw::{Cons, Tuple};
-    let is_atom = |term: Option<Term>| term.is_some_and(|t| t.as_atom().is_some());
-    let is_fun = |term: Option<Term>| term.is_some_and(|t| t.classify() == TermKind::Fun);
-    let is_location = |term: Option<Term>| {
-        term.is_some_and(|t| matches!(t.classify(), TermKind::List | TermKind::Nil))
-    };
-    let mut tail = stacktrace;
-    while let Ok(cons) = Cons::try_from(tail) {
-        let Ok(frame) = Tuple::try_from(cons.head()) else {
-            return false;
-        };
-        let first = frame.get(0);
-        let valid = match frame.arity() {
-            2 => is_fun(first),
-            3 if is_fun(first) => is_location(frame.get(2)),
-            3 => is_atom(first) && is_atom(frame.get(1)),
-            4 => is_atom(first) && is_atom(frame.get(1)) && is_location(frame.get(3)),
-            _ => false,
-        };
-        if !valid {
-            return false;
-        }
-        tail = cons.tail();
-    }
-    tail == Term::NIL
 }
 
 /// `ERTS_MAX_TUPLE_SIZE`.
@@ -2667,7 +2677,6 @@ pub(crate) extern "C" fn tuple_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64,
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [term] = bif_args::<1>(reg);
     let Ok(tuple) = arinsal_term::raw::Tuple::try_from(term) else {
         return bif_badarg(c_p);
@@ -2681,7 +2690,6 @@ pub(crate) extern "C" fn list_to_tuple_1(c_p: *mut ProcessHeader, reg: *mut u64,
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [list] = bif_args::<1>(reg);
     let Ok(proper_list) = arinsal_term::raw::ProperList::try_from(list) else {
         return bif_badarg(c_p);

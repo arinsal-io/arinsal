@@ -95,7 +95,8 @@ pub use heap::{
     HeapBinaryWriter, HeapBlockBuilder, HeapFactory, HeapFactoryMark, HeapReservation,
     HeapReservationState, HeapTermSlot, LiteralArea, MfaLocation, NativeAbi, ProcessHeap,
     S_REDZONE, S_RESERVED, StackWord, TemporaryHeap, TemporaryHeapFactory, TemporaryTermBuffer,
-    TermBuilder, Tuple3Chain, TupleBuilder, VecHeap, flat_key_cmp, pflags,
+    TermBuilder, Tuple3Chain, TupleBuilder, VecHeap, cons_at, flat_key_cmp, heap_bits_size, pflags,
+    write_heap_bitstring,
 };
 pub use identity::Identity;
 pub use internal_hash::{immediate_internal_hash, internal_hash, internal_salted_hash};
@@ -116,6 +117,7 @@ pub use ops::{
     size_object_preserving_sharing_after, size_shared, small_add, small_mul, small_sub,
 };
 pub use owned::{from_owned, to_owned};
+pub use raw::erts_bin_bytes_to_list;
 pub use raw::magic_bin::{
     ExclusiveMagicPayload, MAGIC_BIN_DATA_OFFSET, MagicBin, MagicDestructor, MagicPayload,
     MagicRef, MagicWeak,

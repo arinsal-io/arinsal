@@ -136,7 +136,6 @@ fn append(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_number: usize) -> 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [lhs, rhs] = crate::bif_table::bif_args::<2>(reg);
     if lhs == Term::NIL {
         return crate::native_hooks::raw(rhs);
@@ -816,7 +815,6 @@ pub(crate) extern "C" fn lists_reverse_2(c_p: *mut ProcessHeader, reg: *mut u64,
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [list, tail] = crate::bif_table::bif_args::<2>(reg);
     // Handle legal and illegal non-lists quickly.
     if list == Term::NIL {

@@ -306,6 +306,19 @@ impl CodeIndexes {
             .read(|ranges| self.tables[index].read(|tables| read(ranges.as_slice(), tables)))
     }
 
+    /// Read the active code index's module ranges: `r[erts_active_code_ix()]`, a plain pointer
+    /// load with no lock and no reference count.
+    // Port of erts/emulator/beam/beam_ranges.c:307-327 (find_range:
+    // `r[erts_active_code_ix()]`), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn with_active_code_ranges<R>(
+        &self,
+        read: impl FnOnce(&[crate::native_bridge::ModuleRange]) -> R,
+    ) -> R {
+        let index = self.active();
+        self.ranges[index].read(|ranges| read(ranges.as_slice()))
+    }
+
     /// Read the active export table without loading the unrelated module-range table.
     // Port of erts/emulator/beam/code_ix.h (`erts_active_code_ix`) and export.c
     // (`erts_find_export_entry` reads only the active export table), OTP-29.1.1.

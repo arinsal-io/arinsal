@@ -601,19 +601,11 @@ impl HeapAlloc for ProcessHeapHandle<'_> {
     }
     #[inline(always)]
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        if let Some(ptr) = self.0.alloc_halloc(words) {
-            Some(ptr)
-        } else {
-            Some(self.0.heap_fragment(words))
-        }
+        Some(self.0.alloc_halloc(words))
     }
     #[inline(always)]
     fn alloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
-        if let Some(ptr) = self.0.alloc_halloc(words) {
-            Some(ptr)
-        } else {
-            Some(self.0.heap_fragment_with_extra(words, extra))
-        }
+        Some(self.0.alloc_halloc_with_extra(words, extra))
     }
     fn alloc_fragment_only(&mut self, words: usize) -> Option<*mut u64> {
         HeapAlloc::alloc_fragment_only(self.0, words)

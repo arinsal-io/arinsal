@@ -410,6 +410,11 @@ pub struct BeamCodeHeader {
     pub functions: [usize; 1],
 }
 
+/// Words of `struct BeamCodeLineTab_` before the flexible `func_tab[]`.
+/// `fname_ptr` (8), `loc_size` (4), pad (4), `loc_tab` (8).
+// Port of erts/emulator/beam/beam_code.h:143-151 (struct BeamCodeLineTab_), OTP-29.1.1.
+pub const BEAM_CODE_LINE_TAB_HEADER_BYTES: usize = 24;
+
 impl BeamCodeHeader {
     /// The words before `functions`, in field order (every field is one word).
     fn head_words(&self) -> [u64; 19] {
@@ -748,6 +753,25 @@ impl BeamModuleAssembler {
         let result: Result<(), AsmError> = (|| {
             self.asm.bind(label_id)?;
             self.asm.a.embed(bytes)?;
+            Ok(())
+        })();
+        self.asm.a.select(Section::Code);
+        result?;
+        self.rodata_labels.insert(label.to_owned(), label_id);
+        Ok(())
+    }
+
+    /// Embeds `size` zero bytes at named label `label` in the read-only data section.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:174-182 (embed_bss), OTP-29.1.1.
+    pub fn embed_bss(&mut self, label: &str, size: usize) -> Result<(), AsmError> {
+        if size == 0 {
+            return Ok(());
+        }
+        let label_id = self.asm.new_label();
+        self.asm.a.select(Section::Data);
+        let result: Result<(), AsmError> = (|| {
+            self.asm.bind(label_id)?;
+            self.asm.embed_zeros(size)?;
             Ok(())
         })();
         self.asm.a.select(Section::Code);
@@ -1890,6 +1914,23 @@ mod tests {
         memory.read(address - base, &mut bytes).unwrap();
         similar_asserts::assert_eq!(bytes, [0, 1, 2, 255]);
         assert_eq!(module.get_rodata("empty"), None);
+    }
+
+    #[test]
+    fn named_bss_is_zeroed_through_codegen() {
+        let mut ga =
+            BeamGlobalAssembler::new(crate::common::process_offsets::ProcessOffsets::ERTS_X86_64)
+                .unwrap();
+        ga.codegen().unwrap();
+        let mut module =
+            BeamModuleAssembler::new_module(&ga, 1, 0, vec![ArgType::ANY], []).unwrap();
+        module.embed_bss("line", 16).unwrap();
+        let (memory, _) = module.codegen(&BeamCodeHeader::default()).unwrap();
+        let base = memory.as_ptr() as usize;
+        let address = module.get_rodata("line").unwrap();
+        let mut bytes = [0xff; 16];
+        memory.read(address - base, &mut bytes).unwrap();
+        similar_asserts::assert_eq!(bytes, [0; 16]);
     }
 
     #[test]

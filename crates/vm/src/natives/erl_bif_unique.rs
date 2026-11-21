@@ -12,15 +12,18 @@ use arinsal_bifs::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, atoms};
 
 /// `erlang:make_ref/0`.
-// Port of erts/emulator/beam/erl_bif_unique.c (make_ref_0) and erl_bif_unique.h
-// (erts_sched_make_ref_in_buffer), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_bif_unique.c (make_ref_0, erts_make_ref) and
+// erl_bif_unique.h (erts_sched_make_ref_in_buffer), OTP-29.1.1.
 pub(crate) extern "C" fn make_ref_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     process.heap.note_bif_entry();
-    let result =
-        Term::local_ref_with_process_heap(&mut process.heap, arinsal_sched::unique::next_ref_words);
+    // `erts_make_ref(BIF_P)` reaches the counter through `erts_proc_sched_data(p)`, not TLS.
+    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+        Term::local_ref_with_process_heap(&mut process.heap, || esdp.erts_sched_make_ref_in_array())
+    })
+    .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)");
     bif_ret(c_p, i, Ok(result))
 }
 

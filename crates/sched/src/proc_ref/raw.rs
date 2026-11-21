@@ -144,12 +144,11 @@ impl<C> Drop for ProcLockGuard<'_, C> {
 pub(crate) fn current_process_held<T: Task>(
     esdp: &crate::ErtsSchedulerData<T>,
     p: *mut T,
-) -> (crate::ProcRef<T>, HeldMainLock) {
+) -> (crate::ProcPtr<T>, HeldMainLock) {
     assert!(esdp.worker.is_some(), "erts_schedule: a normal scheduler");
     let current = esdp
         .current_process
         .borrow()
-        .clone()
         .expect("erts_schedule: p is esdp->current_process");
     let cell = current.cell.data_ptr();
     // SAFETY: `cell` addresses the live task cell of `current` (the reference above keeps the

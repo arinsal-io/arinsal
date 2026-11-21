@@ -46,118 +46,14 @@ impl Task for Process {
         }
     }
 
-    // Port of erts/emulator/beam/erl_process.c:10508-10546 (trace_schedule_in), OTP-29.1.1: an
-    // exiting process that resumes its exit (`p->u.terminate` set) reports `in_exiting`,
-    // any other `in`; a call-time traced process starts its schedule-in time break.
-    fn trace_schedule_in(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData) {
-        esdp.with_ctx(c_p, |process, ctx| {
-            // `p->scheduler_data = esdp` precedes the trace (erl_process.c:10232).
-            crate::proc_create::raw::erts_psd_set_word(
-                &mut process.psd,
-                crate::proc_create::raw::ERTS_PSD_SCHED_ID,
-                ctx.scheduler_id().unwrap_or(0),
-            );
-            let exiting = process.has_exit_cont();
-            if process.runtime.is_none() {
-                return;
-            }
-            if process.dirty_exiting()
-                || (!exiting && ctx.exit_flags().load(Ordering::Acquire) & proc_flags::TRACE == 0)
-            {
-                return;
-            }
-            {
-                let pid = ctx.pid();
-                if exiting {
-                    let zero = [Term::small(0).expect("small zero")];
-                    crate::trace::emit(
-                        Some(&mut Vm {}),
-                        process,
-                        ctx,
-                        pid,
-                        crate::trace::EXITING,
-                        "in_exiting",
-                        &zero,
-                    );
-                } else {
-                    // The MFA tuple is built on the process heap, where erts' HAlloc never fails.
-                    let running = crate::trace::running_mfa(process, pid).unwrap_or(None);
-                    let running_fields = [running.unwrap_or(Term::small(0).expect("small zero"))];
-                    crate::trace::emit(
-                        Some(&mut Vm {}),
-                        process,
-                        ctx,
-                        pid,
-                        crate::trace::RUNNING,
-                        "in",
-                        &running_fields,
-                    );
-                }
-                if crate::trace::flags(process, pid) & crate::trace::CALL != 0 {
-                    crate::trace_bp::schedule_time_break(process, pid, false);
-                }
-            }
-        })
-    }
-
-    // Port of erts/emulator/beam/erl_process.c:10548-10570 (trace_schedule_out), OTP-29.1.1: a
-    // process that yields in its exit reports `out_exiting`, any other `out`. A process that
-    // finished its exit is freed (ERTS_PSFLG_FREE in `p->state`) and has reported `out_exited`
-    // itself.
-    fn trace_schedule_out(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData) {
-        esdp.with_ctx(c_p, |process, ctx| {
-            if ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::FREE != 0 {
-                return;
-            }
-            let exiting = process.has_exit_cont();
-            if process.runtime.is_none() {
-                return;
-            }
-            if !exiting && ctx.exit_flags().load(Ordering::Acquire) & proc_flags::TRACE == 0 {
-                return;
-            }
-            {
-                let pid = ctx.pid();
-                if crate::trace::flags(process, pid) & crate::trace::CALL != 0 {
-                    crate::trace_bp::schedule_time_break(process, pid, true);
-                }
-                if exiting {
-                    let zero = [Term::small(0).expect("small zero")];
-                    crate::trace::emit(
-                        Some(&mut Vm {}),
-                        process,
-                        ctx,
-                        pid,
-                        crate::trace::EXITING,
-                        "out_exiting",
-                        &zero,
-                    );
-                } else {
-                    // erl_trace.c:752-760 (trace_sched_session): no current function is reported
-                    // as 0.
-                    let running = crate::trace::running_mfa(process, pid).unwrap_or(None);
-                    let running_fields = [running.unwrap_or(Term::small(0).expect("small zero"))];
-                    crate::trace::emit(
-                        Some(&mut Vm {}),
-                        process,
-                        ctx,
-                        pid,
-                        crate::trace::RUNNING,
-                        "out",
-                        &running_fields,
-                    );
-                }
-            }
-        })
-    }
-
     fn gc_nanoseconds(&self) -> u64 {
         self.stats.gc.nanoseconds
     }
 
-    // Port of erts/emulator/beam/erl_process.c:10232-10440 (erts_schedule, schedule-in of the
-    // selected process after `p->scheduler_data = esdp` and trace_schedule_in: `p->fcalls =
-    // reds`), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_process.c:10232-10470 (erts_schedule, schedule-in of the
+    // selected process: `p->scheduler_data = esdp`, trace_schedule_in, `p->fcalls = reds`, the
+    // RUNNING_SYS work, then `return p` to process_main or `goto sched_out_proc`), OTP-29.1.1.
+    // One body in the erts order; the steps it shares with no other path are inline.
     fn schedule_in(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData, reds: u32, calls: &mut u32) -> bool {
         esdp.with_ctx(c_p, |process, ctx| {
             // `c_p` (the native prefix at the start of this task) and the process state word are in
@@ -177,6 +73,16 @@ impl Task for Process {
                 crate::proc_create::raw::ERTS_PSD_SCHED_ID,
                 ctx.scheduler_id().unwrap_or(0),
             );
+            // Port of erts/emulator/beam/erl_process.c:10292 (erts_schedule: `if
+            // (ERTS_IS_P_TRACED_FL(p, F_TRACE_SCHED...) || exiting) trace_schedule_in(p,
+            // state)`), OTP-29.1.1.
+            let exiting = process.has_exit_cont();
+            if process.runtime.is_some()
+                && !process.dirty_exiting()
+                && (exiting || ctx.exit_flags().load(Ordering::Acquire) & proc_flags::TRACE != 0)
+            {
+                Process::trace_schedule_in(process, ctx, exiting);
+            }
             // Port of erts/emulator/beam/erl_trace.c:704-716 (trace_sched), OTP-29.1.1.
             if crate::trace::running_procs_enabled() {
                 crate::trace::emit_process(
@@ -216,40 +122,56 @@ impl Task for Process {
             // RUNNING_SYS work is the normal-scheduler branch; erts_dirty_process_main runs
             // a dirty scheduler's job), OTP-29.1.1. A process that is exiting resumes its
             // exit (`p->i = beam_continue_exit`) without it.
-            if ctx.scheduler_type().is_dirty()
-                || process.runtime.is_none()
-                || process.dirty_exiting()
-                || process.has_exit_cont()
-            {
+            let dirty = ctx.scheduler_type().is_dirty();
+            if dirty || process.runtime.is_none() || process.dirty_exiting() || exiting {
                 // An exiting process claimed for system work (ERTS_PSFLG_RUNNING_SYS) goes to
                 // ERTS_PSFLG_RUNNING: the cmpxchg of erl_process.c:10377-10404 never refuses an
                 // exiting process.
-                if !ctx.scheduler_type().is_dirty()
+                if !dirty
                     && ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::RUNNING_SYS
                         != 0
                 {
                     let _ = ctx.running_sys_to_running();
                 }
-                return process.schedule_in_run(ctx, esdp);
-            }
-            let result = super::executor_run::schedule_in_running_sys(process, ctx);
-            let used = u32::try_from(reds.saturating_sub(process.heap.abi.fcalls)).unwrap_or(0);
-            *calls = used;
-            let outcome = match result {
-                Ok(true) => {
+            } else {
+                let result = super::executor_run::schedule_in_running_sys(process, ctx);
+                let used = u32::try_from(reds.saturating_sub(process.heap.abi.fcalls)).unwrap_or(0);
+                *calls = used;
+                let outcome = match result {
                     // Port of erts/emulator/beam/erl_process.c:10440-10447 (`if (reds !=
                     // context_reds) { ... p->reds += actual_reds; }`), OTP-29.1.1.
-                    process.reductions_used =
-                        process.reductions_used.saturating_add(u64::from(used));
-                    return process.schedule_in_run(ctx, esdp);
+                    Ok(true) => {
+                        process.reductions_used =
+                            process.reductions_used.saturating_add(u64::from(used));
+                        None
+                    }
+                    Ok(false) => Some(
+                        crate::signals::reschedule_deferred_sys_tasks(process, ctx)
+                            .map(|()| RunState::Yield),
+                    ),
+                    Err(error) => Some(Err(error)),
+                };
+                if let Some(outcome) = outcome {
+                    // `goto sched_out_proc`: the schedule-in work is the slice's outcome.
+                    process.finish_run(ctx, outcome);
+                    return false;
                 }
-                Ok(false) => crate::signals::reschedule_deferred_sys_tasks(process, ctx)
-                    .map(|()| RunState::Yield),
-                Err(error) => Err(error),
-            };
-            // `goto sched_out_proc`: the schedule-in work is the slice's outcome.
-            process.finish_run(ctx, outcome);
-            false
+            }
+            // Port of erts/emulator/beam/erl_process.c:10440-10470 (erts_schedule: `return p` to
+            // process_main) and jit/x86/process_main.cpp:265-312 (`jmp c_p->i`), OTP-29.1.1: on
+            // x86 the generated process_main jumps to `c_p->i` next, so the resume is set up
+            // here; on a dirty scheduler, and on arm, `Task::run` runs the slice.
+            #[cfg(target_arch = "x86_64")]
+            if !dirty {
+                if !process.schedule_in_admit(ctx) {
+                    return false;
+                }
+                let slice = data
+                    .registers
+                    .with(|reg| super::executor_run::schedule_in_native(process, ctx, reg));
+                data.slice.set(Some(slice));
+            }
+            true
         })
     }
 
@@ -283,9 +205,9 @@ impl Task for Process {
             .process_main()
     }
 
-    // Port of erts/emulator/beam/erl_process.c:9660-9700 (erts_schedule, schedule-out of the
+    // Port of erts/emulator/beam/erl_process.c:9660-9720 (erts_schedule, schedule-out of the
     // process that ran: `actual_reds = calls - esdp->virtual_reds`, `p->reds += actual_reds`,
-    // then trace_schedule_out), OTP-29.1.1.
+    // then trace_schedule_out), OTP-29.1.1. One body in the erts order.
     fn schedule_out(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData, calls: u32) {
         esdp.with_ctx(c_p, |process, ctx| {
             // A slice that left native code at context_switch* / do_schedule: its outcome is
@@ -297,8 +219,7 @@ impl Task for Process {
                     let result = data.registers.with(|reg| {
                         super::executor_run::schedule_out_native(process, ctx, reg, slice)
                     });
-                    let result = process.run_executor_end(ctx, result);
-                    process.run_task_end(ctx, result);
+                    process.slice_out(ctx, result);
                 }
             }
             let virtual_reds = std::mem::take(&mut process.virtual_reds);
@@ -316,6 +237,18 @@ impl Task for Process {
                     "out",
                     &[],
                 );
+            }
+            // Port of erts/emulator/beam/erl_process.c:9715-9718 (erts_schedule: `if
+            // (ERTS_IS_P_TRACED_FL(p, F_TRACE_CALLS | F_TRACE_SCHED_EXIT | F_TRACE_SCHED |
+            // F_TRACE_SCHED_PROCS)) trace_schedule_out(p, state)`), OTP-29.1.1: a process that
+            // finished its exit is freed (ERTS_PSFLG_FREE) and has reported `out_exited` itself.
+            if process.runtime.is_some()
+                && ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::FREE == 0
+            {
+                let exiting = process.has_exit_cont();
+                if exiting || ctx.exit_flags().load(Ordering::Acquire) & proc_flags::TRACE != 0 {
+                    Process::trace_schedule_out(process, ctx, exiting);
+                }
             }
         })
     }
@@ -348,10 +281,11 @@ impl Task for Process {
         Process::finish_dirty_job(self, result, esdp);
     }
 
-    // Port of erts/emulator/beam/erl_process.c:6032 (init_scheduler_data:
-    // `esdp->dirty_shadow_process = shadow_proc` on a dirty scheduler), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_process.c:6030-6032 (init_scheduler_data:
+    // init_scheduler_registers allocates a dirty scheduler's register file, then
+    // `esdp->dirty_shadow_process = shadow_proc`), OTP-29.1.1.
     fn dirty_scheduler_data() -> SchedulerData {
-        let esdp = SchedulerData::default();
+        let esdp = SchedulerData::dirty();
         esdp.dirty_shadow_process
             .set(Some(crate::erl_nfunc_sched::erts_init_dirty_shadow_proc()));
         esdp
@@ -504,6 +438,102 @@ impl Task for Process {
 }
 
 impl Process {
+    // Port of erts/emulator/beam/erl_process.c:10508-10546 (trace_schedule_in), OTP-29.1.1: an
+    // exiting process that resumes its exit (`p->u.terminate` set) reports `in_exiting`,
+    // any other `in`; a call-time traced process starts its schedule-in time break.
+    // The caller tests the trace flags first (erl_process.c:10292: `if (ERTS_IS_P_TRACED_FL(p,
+    // ...) || p->u.terminate)`).
+    #[cold]
+    #[inline(never)]
+    fn trace_schedule_in(
+        process: &mut Process,
+        ctx: &mut RunCtx<'_, crate::Process>,
+        exiting: bool,
+    ) {
+        {
+            {
+                let pid = ctx.pid();
+                if exiting {
+                    let zero = [Term::small(0).expect("small zero")];
+                    crate::trace::emit(
+                        Some(&mut Vm {}),
+                        process,
+                        ctx,
+                        pid,
+                        crate::trace::EXITING,
+                        "in_exiting",
+                        &zero,
+                    );
+                } else {
+                    // The MFA tuple is built on the process heap, where erts' HAlloc never fails.
+                    let running = crate::trace::running_mfa(process, pid).unwrap_or(None);
+                    let running_fields = [running.unwrap_or(Term::small(0).expect("small zero"))];
+                    crate::trace::emit(
+                        Some(&mut Vm {}),
+                        process,
+                        ctx,
+                        pid,
+                        crate::trace::RUNNING,
+                        "in",
+                        &running_fields,
+                    );
+                }
+                if crate::trace::flags(process, pid) & crate::trace::CALL != 0 {
+                    crate::trace_bp::schedule_time_break(process, pid, false);
+                }
+            }
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_process.c:10548-10570 (trace_schedule_out), OTP-29.1.1: a
+    // process that yields in its exit reports `out_exiting`, any other `out`. A process that
+    // finished its exit is freed (ERTS_PSFLG_FREE in `p->state`) and has reported `out_exited`
+    // itself.
+    // The caller tests the trace flags first (erl_process.c:9715: `if (ERTS_IS_P_TRACED_FL(p,
+    // ...))`).
+    #[cold]
+    #[inline(never)]
+    fn trace_schedule_out(
+        process: &mut Process,
+        ctx: &mut RunCtx<'_, crate::Process>,
+        exiting: bool,
+    ) {
+        {
+            {
+                let pid = ctx.pid();
+                if crate::trace::flags(process, pid) & crate::trace::CALL != 0 {
+                    crate::trace_bp::schedule_time_break(process, pid, true);
+                }
+                if exiting {
+                    let zero = [Term::small(0).expect("small zero")];
+                    crate::trace::emit(
+                        Some(&mut Vm {}),
+                        process,
+                        ctx,
+                        pid,
+                        crate::trace::EXITING,
+                        "out_exiting",
+                        &zero,
+                    );
+                } else {
+                    // erl_trace.c:752-760 (trace_sched_session): no current function is reported
+                    // as 0.
+                    let running = crate::trace::running_mfa(process, pid).unwrap_or(None);
+                    let running_fields = [running.unwrap_or(Term::small(0).expect("small zero"))];
+                    crate::trace::emit(
+                        Some(&mut Vm {}),
+                        process,
+                        ctx,
+                        pid,
+                        crate::trace::RUNNING,
+                        "out",
+                        &running_fields,
+                    );
+                }
+            }
+        }
+    }
+
     /// The reductions the slice used, the `calls` the scheduler passes to `erts_schedule`:
     /// what it took from FCALLS on a normal scheduler, a dirty scheduler's own rule otherwise.
     /// `p->virtual_reds` stays for erts_schedule's schedule-out to subtract.
@@ -535,8 +565,10 @@ impl Process {
         if !self.run_task_begin(ctx) {
             return;
         }
-        let result = self.run_executor(ctx);
-        self.run_task_end(ctx, result)
+        let esdp = ctx.esdp();
+        let data = arinsal_sched::erts_sched_registers(esdp);
+        let result = data.registers.with(|reg| process_main(self, ctx, reg));
+        self.slice_out(ctx, result)
     }
 
     /// The part of [`Self::run_task`] before the process_main loop: `false` when the slice
@@ -554,34 +586,6 @@ impl Process {
             self.exit_outcome(ctx);
             return false;
         }
-        true
-    }
-
-    /// The end of erts_schedule's schedule-in of a process it returns to process_main. On x86
-    /// the generated process_main jumps to `c_p->i` next, so the resume is set up here; on a
-    /// dirty scheduler, and on arm, `Task::run` runs the slice. `false` when the process ended
-    /// instead (`goto sched_out_proc` with FREE in `p->state`).
-    // Port of erts/emulator/beam/erl_process.c:10440-10470 (erts_schedule: `return p` to
-    // process_main) and jit/x86/process_main.cpp:265-312 (`jmp c_p->i`), OTP-29.1.1.
-    #[inline(always)]
-    fn schedule_in_run(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        esdp: &ErtsSchedulerData,
-    ) -> bool {
-        #[cfg(target_arch = "x86_64")]
-        if !ctx.scheduler_type().is_dirty() {
-            if !self.schedule_in_admit(ctx) {
-                return false;
-            }
-            let data = arinsal_sched::erts_sched_registers(esdp);
-            let slice = data
-                .registers
-                .with(|reg| super::executor_run::schedule_in_native(self, ctx, reg));
-            data.slice.set(Some(slice));
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = (ctx, esdp);
         true
     }
 
@@ -612,31 +616,6 @@ impl Process {
             return false;
         }
         true
-    }
-
-    /// The part of [`Self::run_task`] after the process_main loop ended the slice.
-    fn run_task_end(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        result: Result<RunState, VmError>,
-    ) {
-        if self.has_exit_cont()
-            || ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::FREE != 0
-        {
-            // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:304-385 (process_exit /
-            // raise_exception_shared: `handle_error` returned NULL, `jmp do_schedule`),
-            // OTP-29.1.1: the slice terminated the process in place (terminate_proc ->
-            // erts_do_exit_process); erts_schedule reads FREE or the exit continuation.
-            return self.exit_outcome(ctx);
-        }
-        if self.dirty_exiting() {
-            // Port of erts/emulator/beam/erl_process.c:10096 (need_forced_exit), OTP-29.1.1:
-            // the process already terminated while the job ran; whatever the job returned,
-            // only the process structure remains to be released.
-            ctx.erts_proc_exit_free(self);
-            return;
-        }
-        self.finish_run(ctx, result)
     }
 
     /// How the slice that ran `erts_do_exit_process` / `erts_continue_exit_process` ends:
@@ -670,20 +649,17 @@ impl Process {
         self.exit_outcome(ctx)
     }
 
-    #[inline(always)]
-    fn run_executor(&mut self, ctx: &mut RunCtx<'_, crate::Process>) -> Result<RunState, VmError> {
-        let esdp = ctx.esdp();
-        let data = arinsal_sched::erts_sched_registers(esdp);
-        let result = data.registers.with(|reg| process_main(self, ctx, reg));
-        self.run_executor_end(ctx, result)
-    }
-
-    /// The part of [`Self::run_executor`] after the process_main loop ended the slice.
-    fn run_executor_end(
+    /// The end of the slice process_main ran, as the outcome erts_schedule's schedule-out
+    /// reads from `p->state`: a BIF trap's backtrace PC, the deferred system tasks of a slice
+    /// that yields or waits, a debug wait, then the terminated / dirty-exited / normal ends.
+    // Port of erts/emulator/beam/jit/x86/process_main.cpp (context_switch / do_schedule leave
+    // the slice's outcome in `p->state` for erts_schedule) and beam_jit_common.cpp
+    // (beam_jit_handle_error -> terminate_proc, `jmp do_schedule`), OTP-29.1.1.
+    fn slice_out(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
         mut result: Result<RunState, VmError>,
-    ) -> Result<RunState, VmError> {
+    ) {
         // BIF_TRAP context-switches to beam_bif_export_trap. The continuation is an export
         // call, so the caller's CP stays on the stack and the backtrace PC is that trap.
         if matches!(result, Ok(RunState::Yield))
@@ -702,14 +678,29 @@ impl Process {
             .and_then(|cold| cold.debug_wait_completion.as_ref())
             .is_some_and(|completed| !completed.load(Ordering::Acquire))
         {
-            Ok(if ctx.clear_active_unless_queued() {
+            result = Ok(if ctx.clear_active_unless_queued() {
                 RunState::Wait
             } else {
                 RunState::Yield
-            })
-        } else {
-            result
+            });
         }
+        if self.has_exit_cont()
+            || ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::FREE != 0
+        {
+            // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:304-385 (process_exit /
+            // raise_exception_shared: `handle_error` returned NULL, `jmp do_schedule`),
+            // OTP-29.1.1: the slice terminated the process in place (terminate_proc ->
+            // erts_do_exit_process); erts_schedule reads FREE or the exit continuation.
+            return self.exit_outcome(ctx);
+        }
+        if self.dirty_exiting() {
+            // Port of erts/emulator/beam/erl_process.c:10096 (need_forced_exit), OTP-29.1.1:
+            // the process already terminated while the job ran; whatever the job returned,
+            // only the process structure remains to be released.
+            ctx.erts_proc_exit_free(self);
+            return;
+        }
+        self.finish_run(ctx, result)
     }
 
     fn finish_run(

@@ -51,6 +51,8 @@ pub(crate) const FLG_HALFTIME_OUT_OF_WORK: u32 = 1 << (FLG_BASE2 + 1);
 /// The scheduler of the run queue is offline or stopped by blocked multi-scheduling
 /// (`ERTS_RUNQ_FLG_SUSPENDED`).
 pub(crate) const FLG_SUSPENDED: u32 = 1 << (FLG_BASE2 + 2);
+/// The scheduler of the run queue must look at its CPU binding (`ERTS_RUNQ_FLG_CHK_CPU_BIND`).
+pub(crate) const FLG_CHK_CPU_BIND: u32 = 1 << (FLG_BASE2 + 3);
 pub(crate) const FLG_INACTIVE: u32 = 1 << (FLG_BASE2 + 4);
 /// The scheduler of the run queue has not declared itself out of work (`ERTS_RUNQ_FLG_NONEMPTY`).
 pub(crate) const FLG_NONEMPTY: u32 = 1 << (FLG_BASE2 + 5);
@@ -254,9 +256,22 @@ impl RunQueueBalance {
 
     /// Port of erts/emulator/beam/erl_process.h:529 (ERTS_PROC_REDUCTIONS_EXECUTED),
     /// OTP-29.1.1.
+    ///
+    /// Only the scheduler owning the run queue calls this; erts updates the fields with plain
+    /// `+=`/`-=` (check_balance's halftime pass stores `check_balance_reds` of other run queues
+    /// without their lock as well), so a load and a store without a read-modify-write is the
+    /// erts operation.
     pub(crate) fn reductions_executed(&self, prio: usize, reds: i64) {
-        self.reds[prio].fetch_add(reds, Ordering::Relaxed);
-        self.check_balance_reds.fetch_sub(reds, Ordering::Relaxed);
+        let r = &self.reds[prio];
+        r.store(
+            r.load(Ordering::Relaxed).wrapping_add(reds),
+            Ordering::Relaxed,
+        );
+        let c = &self.check_balance_reds;
+        c.store(
+            c.load(Ordering::Relaxed).wrapping_sub(reds),
+            Ordering::Relaxed,
+        );
     }
 
     /// Port of erts/emulator/beam/erl_process.c:4226 (resume_run_queue statistics reset),

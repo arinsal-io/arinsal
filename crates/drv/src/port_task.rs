@@ -142,11 +142,12 @@ pub(crate) struct PortTask {
 /// I/O tasks scheduled and not yet freed (`erts_port_task_outstanding_io_tasks`).
 static OUTSTANDING_IO_TASKS: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether an I/O task waits for a scheduler, so that scheduler polling can be skipped.
+/// `erts_port_task_outstanding_io_tasks` itself: the scheduler loop reads it inline in
+/// prepare_for_sys_schedule (erts_port_task_have_outstanding_io_tasks).
 // Port of erts/emulator/beam/erl_port_task.h (erts_port_task_have_outstanding_io_tasks),
 // OTP-29.1.1.
-pub fn have_outstanding_io_tasks() -> bool {
-    OUTSTANDING_IO_TASKS.load(Ordering::Acquire) != 0
+pub fn erts_port_task_outstanding_io_tasks() -> &'static AtomicUsize {
+    &OUTSTANDING_IO_TASKS
 }
 
 impl Drop for PortTask {

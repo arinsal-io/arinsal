@@ -44,7 +44,7 @@ impl<T: Task> ProcQueues<T> {
         no_empty_run_queues: Option<std::sync::Arc<crate::balance::NoEmptyRunQueues>>,
     ) -> Self {
         Self {
-            lists: raw::RqMutex::new(raw::Lists::new()),
+            lists: raw::RqMutex::new(raw::Lists::new(no_empty_run_queues.is_none())),
             info: crate::balance::RunQueueBalance::new(no_empty_run_queues),
         }
     }

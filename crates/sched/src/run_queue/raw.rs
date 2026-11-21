@@ -6,7 +6,9 @@
 //!
 //! A node is either a process (links in `Process.rq_link`; `IN_RUNQ` lives in the process state word) or a
 //! proxy (a small heap node that stands for a process already queued at a lower priority).
-//! Every node in a list owns one counted reference to its process. The links are only touched
+//! A proxy owns one counted reference to its process (make_proxy_proc); a process node owns
+//! one only in a dirty run queue (erl_process.c:6846/6886: erts_proc_inc_refc when the run
+//! queue is dirty). A process node of a normal run queue is a bare `Process *`. The links are only touched
 //! by the thread that holds the run queue lock, which is the argument of every SAFETY comment
 //! below.
 
@@ -15,7 +17,7 @@ use std::cell::UnsafeCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
-use crate::proc_ref::ProcRef;
+use crate::proc_ref::{ProcPtr, ProcRef};
 use crate::{Enqueue, PROC_QUEUES, Scheduled, Task};
 
 /// The published contiguous migration path block (`erts_migration_paths`).
@@ -493,6 +495,8 @@ pub(crate) struct Lists<T: Task> {
     last: [usize; PROC_QUEUES],
     ports: PortList,
     misc: MiscOpList,
+    /// A dirty run queue: its process nodes own a reference.
+    counted: bool,
     _marker: std::marker::PhantomData<ProcRef<T>>,
 }
 
@@ -503,6 +507,8 @@ pub(crate) struct ProcessChain<T: Task> {
     last: usize,
     queue: usize,
     counts: [usize; crate::balance::PRIO_LEVELS],
+    /// The nodes come from a dirty run queue and own a reference each.
+    counted: bool,
     _marker: std::marker::PhantomData<ProcRef<T>>,
 }
 
@@ -513,6 +519,7 @@ impl<T: Task> Default for ProcessChain<T> {
             last: 0,
             queue: 0,
             counts: [0; crate::balance::PRIO_LEVELS],
+            counted: false,
             _marker: std::marker::PhantomData,
         }
     }
@@ -576,6 +583,7 @@ impl<T: Task> ProcessChain<T> {
             self.queue,
             schedule_count,
             prio,
+            self.counted,
         ))
     }
 }
@@ -588,7 +596,7 @@ impl<T: Task> Drop for ProcessChain<T> {
     }
 }
 
-// SAFETY: the lists own counted references to `Process<T>`, which is `Send + Sync` (the bound
+// SAFETY: the lists hold references (counted or bare) to `Process<T>`, which is `Send + Sync` (the bound
 // `ProcRef<T>: Send` of proc_ref.rs); the raw addresses are never shared outside the lock.
 unsafe impl<T: Task> Send for Lists<T> where ProcRef<T>: Send {}
 
@@ -596,8 +604,8 @@ unsafe impl<T: Task> Send for Lists<T> where ProcRef<T>: Send {}
 ///
 /// # Safety
 ///
-/// `node` is linked in a list the caller holds the lock of (so it owns a reference to its
-/// process and, if tagged, its `Proxy` box is alive).
+/// `node` is linked in a list the caller holds the lock of (so its process is alive, see
+/// [`ProcPtr`], and, if tagged, its `Proxy` box is alive).
 unsafe fn with_node<T: Task, R>(node: usize, f: impl FnOnce(&RqLink, &ProcRef<T>) -> R) -> R {
     if node & PROXY == 0 {
         // SAFETY: per the contract the list holds the reference `node` was made from.
@@ -609,24 +617,33 @@ unsafe fn with_node<T: Task, R>(node: usize, f: impl FnOnce(&RqLink, &ProcRef<T>
     }
 }
 
-// Port of erts/emulator/beam/erl_process.c (unqueue_process), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_process.c (unqueue_process), OTP-29.1.1: the entry hands
+// over the reference it owns, a proxy's or a dirty run queue node's.
 fn node_into_scheduled<T: Task>(
     node: usize,
     queue: usize,
     schedule_count: u8,
     prio: u8,
+    counted: bool,
 ) -> Scheduled<T> {
     let proxy = node & PROXY != 0;
-    let process = if !proxy {
-        // SAFETY: the owning intrusive list gave up the reference when this node was unlinked.
-        unsafe { ProcRef::<T>::from_raw(node as *mut ()) }
+    let (process, count) = if !proxy {
+        // SAFETY: real nodes are block addresses made by `into_raw` in `push_back`; a node of a
+        // counted list holds the reference `push_back` gave it, which unlinking hands over, and
+        // `ManuallyDrop` keeps an uncounted node from giving back a reference it never had.
+        let node_ref =
+            std::mem::ManuallyDrop::new(unsafe { ProcRef::<T>::from_raw(node as *mut ()) });
+        let process = ProcPtr::of(&node_ref);
+        let count = counted.then(|| std::mem::ManuallyDrop::into_inner(node_ref));
+        (process, count)
     } else {
         // SAFETY: the proxy box was allocated when this node entered its owning list.
         let proxy = unsafe { Box::from_raw((node & !PROXY) as *mut Proxy<T>) };
-        proxy.process.clone()
+        (ProcPtr::of(&proxy.process), Some(proxy.process))
     };
     Scheduled {
         process,
+        count,
         schedule_count,
         prio,
         kind: if proxy { Enqueue::Proxy } else { Enqueue::Real },
@@ -635,12 +652,14 @@ fn node_into_scheduled<T: Task>(
 }
 
 impl<T: Task> Lists<T> {
-    pub(crate) fn new() -> Self {
+    /// `counted`: a dirty run queue, whose process nodes own a reference.
+    pub(crate) fn new(counted: bool) -> Self {
         Self {
             first: [0; PROC_QUEUES],
             last: [0; PROC_QUEUES],
             ports: PortList::default(),
             misc: MiscOpList::default(),
+            counted,
             _marker: std::marker::PhantomData,
         }
     }
@@ -674,6 +693,7 @@ impl<T: Task> Lists<T> {
     pub(crate) fn push_back(&mut self, queue: usize, item: Scheduled<T>, proxy: bool) {
         let Scheduled {
             process,
+            count,
             schedule_count,
             prio,
             kind: _,
@@ -682,12 +702,22 @@ impl<T: Task> Lists<T> {
         // Whether this entry is the process struct or a proxy was decided by the state word CAS
         // (`check_enqueue_in_prio_queue` set `IN_RUNQ` for exactly one real entry).
         let node = if proxy {
+            // Port of erts/emulator/beam/erl_process.c:6480 (make_proxy_proc:
+            // erts_proc_inc_refc), OTP-29.1.1.
             let boxed = Box::new(Proxy {
                 link: RqLink::default(),
-                process,
+                process: count.unwrap_or_else(|| process.inc_refc()),
             });
             Box::into_raw(boxed) as usize | PROXY
+        } else if self.counted {
+            // Port of erts/emulator/beam/erl_process.c:6846/6886 (erts_proc_inc_refc before
+            // enqueue_process on a dirty run queue), OTP-29.1.1.
+            count.unwrap_or_else(|| process.inc_refc()).into_raw() as usize
         } else {
+            // A normal run queue holds the bare `Process *`; a reference the entry still owned
+            // (a dirty job back to a normal queue) is given back, as erts_schedule does with
+            // the `dec_refc` schedule_out_process returns (erl_process.c:9782).
+            drop(count);
             process.into_raw() as usize
         };
         let prev = self.last[queue];
@@ -735,7 +765,7 @@ impl<T: Task> Lists<T> {
                 with_node::<T, _>(next, |link, _| link.prev.store(prev, Ordering::Relaxed));
             }
         }
-        node_into_scheduled::<T>(node, queue, schedule_count, prio)
+        node_into_scheduled::<T>(node, queue, schedule_count, prio, self.counted)
     }
 
     /// Unlink the head of `queue` (`dequeue_process`).
@@ -817,6 +847,7 @@ impl<T: Task> Lists<T> {
     ) -> ProcessChain<T> {
         let mut chain = ProcessChain {
             queue,
+            counted: self.counted,
             ..ProcessChain::default()
         };
         let mut prev = 0;
@@ -874,6 +905,10 @@ impl<T: Task> Lists<T> {
         if chain.is_empty() {
             return;
         }
+        assert_eq!(
+            chain.counted, self.counted,
+            "a chain moves between run queues of one kind"
+        );
         let queue = chain.queue;
         let first = chain.first;
         let last = chain.last;
