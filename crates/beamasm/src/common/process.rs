@@ -49,6 +49,12 @@ pub const HIGH_WATER: i32 = offset_of!(ProcessHeader, high_water) as i32;
 pub const BIN_VHEAP_SZ: i32 = arinsal_term::ProcessHeap::BIN_VHEAP_SIZE_OFFSET as i32;
 /// `offsetof(Process, off_heap.overhead)`, see [`BIN_VHEAP_SZ`].
 pub const OFF_HEAP_OVERHEAD: i32 = arinsal_term::ProcessHeap::OFF_HEAP_OVERHEAD_OFFSET as i32;
+/// `offsetof(Process, def_arg_reg[5])`.
+pub const DEF_ARG_REG5: i32 = arinsal_term::ProcessHeap::DEF_ARG_REG5_OFFSET as i32;
+/// `offsetof(Process, sig_qs.save)`.
+pub const SIGQ_SAVE: i32 = arinsal_term::ProcessHeap::SIGQ_SAVE_OFFSET as i32;
+/// `offsetof(Process, state)`.
+pub const STATE: i32 = arinsal_term::ProcessHeap::STATE_OFFSET as i32;
 
 const _: () = assert!(
     FLAGS as usize == arinsal_term::ProcessHeap::FLAGS_OFFSET
@@ -109,16 +115,16 @@ mod erts_layout {
             "mbuf" => MBUF,
             "mbuf_sz" => MBUF_SZ,
             "bin_vheap_sz" => BIN_VHEAP_SZ,
-            "def_arg_reg[5]" | "sig_qs.save" | "state" => return None,
+            "def_arg_reg[5]" => DEF_ARG_REG5,
+            "sig_qs.save" => SIGQ_SAVE,
+            "state" => STATE,
             _ => unreachable!("unknown process field {field}"),
         })
     }
 
-    /// `ProcessHeader` / `process::` offsets versus erts 29.1.1 x86_64. Live `def_arg_reg`,
-    /// `sig_qs` and `state` are not in the 768-byte prefix. `off_heap.overhead` and
-    /// `bin_vheap_sz` still live in `ProcessHeap` after that prefix.
+    /// `ProcessHeader` / `process::` offsets versus erts 29.1.1 x86_64.
     #[test]
-    fn process_header_matches_erts_x86_64_except_listed_mismatches() {
+    fn process_header_matches_erts_x86_64() {
         let mut mismatches = Vec::new();
         for &(name, erts) in ERTS_X86_64_PROCESS_OFFSETS {
             match prefix_offset(name) {
@@ -128,15 +134,6 @@ mod erts_layout {
             }
         }
         eprintln!("prefix mismatches vs erts: {mismatches:?}");
-        similar_asserts::assert_eq!(
-            mismatches,
-            vec![
-                ("def_arg_reg[5]", 184, None),
-                ("sig_qs.save", 328, None),
-                ("off_heap.overhead", 528, Some(OFF_HEAP_OVERHEAD)),
-                ("bin_vheap_sz", 584, Some(BIN_VHEAP_SZ)),
-                ("state", 624, None),
-            ]
-        );
+        similar_asserts::assert_eq!(mismatches, Vec::<(&str, i32, Option<i32>)>::new());
     }
 }

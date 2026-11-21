@@ -9,7 +9,7 @@
 use std::ops::Deref;
 
 use crate::bif_traps::TrapContext;
-use crate::natives::bif::{badarg, bif_badarg, bif_ret, bif_system_limit};
+use crate::natives::bif::{badarg, bif_badarg, bif_ret, bif_system_limit, bump_reds};
 use crate::natives::erl_bif_lists::bif_trap;
 use crate::natives::erl_iolist::charge;
 use arinsal_beamasm::ProcessHeader;
@@ -2101,7 +2101,7 @@ pub(crate) fn copy_binary_to_buffer(
 }
 
 /// `binary_copy_loop`: repeat the source into `target` from `copied_bits` up to `trap_offset`;
-/// the bits copied so far. Sizes are whole bytes, so every stride is byte aligned in `target`.
+/// the bits copied so far.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_copy_loop), OTP-29.1.1.
 fn binary_copy_loop(
     source: BinRef,
@@ -2110,14 +2110,17 @@ fn binary_copy_loop(
     trap_offset: usize,
 ) -> usize {
     let source_size = source.bit_len();
+    let window = source.window();
+    let start = source.start_bit();
     while copied_bits < trap_offset {
         let copy_offset = copied_bits % source_size;
         let copy_stride = (trap_offset - copied_bits).min(source_size - copy_offset);
-        copy_binary_to_buffer(
-            &mut target[copied_bits / 8..],
-            source.window(),
-            source.start_bit() + copy_offset,
-            copy_stride / 8,
+        crate::natives::erl_iolist_generic::copy_bits(
+            target,
+            copied_bits,
+            window,
+            start + copy_offset,
+            copy_stride,
         );
         copied_bits += copy_stride;
     }
@@ -2181,44 +2184,35 @@ fn do_binary_copy(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, arity: usize) 
     if count >= usize::MAX / bits {
         return bif_system_limit(c_p);
     }
-    let length = source_len * count;
-    let target_bits = length * 8;
+    let target_bits = bits * count;
     let max_copy_bits = copy_reds(process);
-    if max_copy_bits >= target_bits {
-        // One slice: the whole result is built in place.
-        let built = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).binary_from_fn(
-            length,
-            |destination| {
-                binary_copy_loop(view, destination, 0, target_bits);
-            },
-        );
-        return match built {
-            Ok(value) => {
-                charge(process, target_bits / BITSTRING_COPY_LOOP_FACTOR);
-                crate::native_hooks::raw(value)
-            }
-            Err(_) => bif_system_limit(c_p),
-        };
-    }
-    // `erts_new_bitstring`: an uninitialized off-heap binary (the target is above one slice, so
-    // beyond the on-heap limit).
-    let Ok(output) = arinsal_term::raw::UninitBitstring::allocate(
+    // `erts_new_bitstring(p, cbs.target_size, &cbs.target_bytes)`.
+    let Ok(mut output) = arinsal_term::raw::UninitBitstring::allocate_bits(
         &mut ProcessHeapHandle(&mut process.heap),
-        length,
+        target_bits,
     ) else {
         return bif_system_limit(c_p);
     };
     let result = output.term();
-    let Ok(copied) = copy_loop(bin, result, 0, max_copy_bits.min(target_bits)) else {
+    let Some(copied) = output.with_bytes_mut(|destination| {
+        binary_copy_loop(view, destination, 0, max_copy_bits.min(target_bits))
+    }) else {
         return bif_badarg(c_p);
     };
-    // `ERTS_BIF_YIELD3(binary_copy_trap_export, bin, result, copied_bits)`.
-    crate::bif_traps::vbump_all_reds(process);
-    let copied_term = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .int_from_u64(copied as u64)
-        .expect("HAlloc");
-    let trap = bif_trap(binary_copy_trap_export(), vec![bin, result, copied_term]);
-    bif_ret(c_p, i, Err(trap))
+    if copied < target_bits {
+        // `ERTS_BIF_YIELD3(binary_copy_trap_export, bin, result, copied_bits)`.
+        crate::bif_traps::vbump_all_reds(process);
+        let copied_term = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+            .int_from_u64(copied as u64)
+            .expect("HAlloc");
+        let trap = bif_trap(binary_copy_trap_export(), vec![bin, result, copied_term]);
+        return bif_ret(c_p, i, Err(trap));
+    }
+    bump_reds(
+        process,
+        (target_bits / BITSTRING_COPY_LOOP_FACTOR).min(i32::MAX as usize) as i32,
+    );
+    crate::native_hooks::raw(result)
 }
 
 /// `binary:copy/1`.
@@ -2258,9 +2252,10 @@ pub(crate) extern "C" fn binary_copy_trap(c_p: *mut ProcessHeader, reg: *mut u64
         return bif_badarg(c_p);
     };
     if copied == target_size {
-        charge(
+        bump_reds(
             process,
-            (copied - initial_target_offset) / BITSTRING_COPY_LOOP_FACTOR,
+            ((copied - initial_target_offset) / BITSTRING_COPY_LOOP_FACTOR).min(i32::MAX as usize)
+                as i32,
         );
         return crate::native_hooks::raw(result);
     }

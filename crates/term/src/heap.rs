@@ -15,6 +15,7 @@ use std::cell::UnsafeCell;
 use std::cmp::Ordering;
 use std::ops::Index;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 /// One young or old heap block: the user pointer only.
 ///
@@ -1468,13 +1469,56 @@ pub mod pflags {
     pub const F_ASYNC_DIST: u32 = 1 << 26;
 }
 
+/// Off-heap list of a process or heap fragment (`p->off_heap`).
+///
+/// Port of erts/emulator/beam/erl_message.h (`ErlOffHeap`), OTP-29.1.1.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ErlOffHeap {
+    /// `off_heap.first`: head of the refc binary / fun / ref chain.
+    pub first: usize,
+    /// `off_heap.overhead`: administrative overhead used to force GC.
+    pub overhead: u64,
+}
+
+/// Private signal queues of a process (`p->sig_qs`).
+///
+/// Port of erts/emulator/beam/erl_message.h (`ErtsSignalPrivQueues`), OTP-29.1.1.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ErtsSignalPrivQueues {
+    /// Inner queue (`sig_qs.first`).
+    pub first: usize,
+    /// Inner queue (`sig_qs.last`): points at the last `next` field.
+    pub last: usize,
+    /// Inner queue (`sig_qs.save`): the `next` field a receive looks at.
+    pub save: usize,
+    /// Inner queue (`sig_qs.mq_len`).
+    pub mq_len: isize,
+    /// Middle queue (`sig_qs.cont`).
+    pub cont: usize,
+    /// Middle queue (`sig_qs.cont_last`).
+    pub cont_last: usize,
+    /// `sig_qs.nmsigs.next`.
+    pub nmsigs_next: usize,
+    /// `sig_qs.nmsigs.last`.
+    pub nmsigs_last: usize,
+    /// `sig_qs.mlenoffs`.
+    pub mlenoffs: isize,
+    /// `sig_qs.recv_mrk_blk`.
+    pub recv_mrk_blk: usize,
+    /// `sig_qs.flags`.
+    pub flags: u32,
+    _pad_flags: u32,
+}
+
 /// The erts `struct process` prefix native code addresses through `c_p`.
 ///
 /// Layout is erts 29.1.1 x86_64 / AArch64 `struct process` (`erl_process.h`) with
 /// `ERLANG_FRAME_POINTERS`, lock-count off and debug off: 768 bytes, same field
 /// order, sizes and padding. Arinsal-only `ProcessHeap` state follows this prefix.
-/// Fields whose live data still lives later in `Process` / `ProcShared` (`def_arg_reg`,
-/// `sig_qs`, `state`, …) are reserved here as padding until those owners move in.
+/// Live `def_arg_reg`, `sig_qs`, `off_heap`, `bin_vheap_sz` and `state` sit at the
+/// erts offsets so generated code and the runtime share one word each.
 // Port of erts/emulator/beam/erl_process.h (`struct process`), OTP-29.1.1.
 #[repr(C)]
 pub struct NativeAbi {
@@ -1499,8 +1543,14 @@ pub struct NativeAbi {
     pub _pad_128_133: [u8; 5],
     /// Current function arity.
     pub arity: u8,
-    /// `max_arg_reg`, `arg_reg`, `def_arg_reg[6]` (erts `def_arg_reg[5]` at 184).
-    pub _pad_134_192: [u8; 58],
+    /// `p->max_arg_reg`: length of `arg_reg` (6 while it is `def_arg_reg`).
+    pub max_arg_reg: u8,
+    /// Padding to align `arg_reg`.
+    pub _pad_135: u8,
+    /// `p->arg_reg`: saved X registers, `def_arg_reg` until the file grows past six.
+    pub arg_reg: *mut u64,
+    /// `p->def_arg_reg[6]`; generated code keeps `REDS_IN` in `[5]` at offset 184.
+    pub def_arg_reg: [Term; 6],
     /// Young heap start.
     pub heap: *mut u64,
     /// Young heap end.
@@ -1515,16 +1565,24 @@ pub struct NativeAbi {
     pub _pad_264_288: [u8; 24],
     /// Saved stacktrace term word (`c_p->ftrace`).
     pub ftrace: u64,
-    /// `next`, `uniq`, `sig_qs` (save at 328), `bif_timers`, `dictionary`, `seq_trace_*`, `u`.
-    pub _pad_296_464: [u8; 168],
+    /// `next`, `uniq`.
+    pub _pad_296_312: [u8; 16],
+    /// `p->sig_qs`: inner and middle queues. `save` is at offset 328.
+    pub sig_qs: ErtsSignalPrivQueues,
+    /// `bif_timers`, `dictionary`, `seq_trace_*`, `u`.
+    pub _pad_400_464: [u8; 64],
     /// Current function metadata pointer.
     pub current: *const core::ffi::c_void,
     /// `parent`, `static_flags`, `gen_gcs`, `max_gen_gcs`.
     pub _pad_472_488: [u8; 16],
     /// First heap address safe for destructive tuple updates.
     pub high_water: *mut u64,
-    /// `old_hend`/`old_htop`/`old_heap`, `off_heap` (overhead at 528), `wrt_bins`.
-    pub _pad_496_544: [u8; 48],
+    /// `old_hend`/`old_htop`/`old_heap`.
+    pub _pad_496_520: [u8; 24],
+    /// `p->off_heap` (`first` at 520, `overhead` at 528).
+    pub off_heap: ErlOffHeap,
+    /// `wrt_bins`.
+    pub _pad_536_544: [u8; 8],
     /// `c_p->mbuf`: the process's heap fragments, newest first. Generated code tests it
     /// against null after a light BIF.
     // Port of erts/emulator/beam/erl_process.h (`ErlHeapFragment* mbuf`), OTP-29.1.1.
@@ -1533,8 +1591,16 @@ pub struct NativeAbi {
     pub _pad_552_568: [u8; 16],
     /// `c_p->mbuf_sz`: the used words of `mbuf` and of the heap fragments of `msg_frag`.
     pub mbuf_sz: usize,
-    /// `psd`, `bin_vheap_sz` (584), `bin_old_*`, `sys_task_qs`, `dirty_sys_tasks`, `state` (624).
-    pub _pad_576_768: [u8; 192],
+    /// `psd`.
+    pub _pad_576_584: [u8; 8],
+    /// `p->bin_vheap_sz`: young virtual binary heap block size.
+    pub bin_vheap_sz: u64,
+    /// `bin_old_vheap_sz`, `bin_old_vheap`, `sys_task_qs`, `dirty_sys_tasks`.
+    pub _pad_592_624: [u8; 32],
+    /// `p->state`: `ERTS_PSFLG_*` bits. Generated code loads this word from `c_p`.
+    pub state: AtomicU32,
+    /// `xstate`, `sig_inq_*`, `lock`, `scheduler_data`, `run_queue`, …
+    pub _pad_628_768: [u8; 140],
 }
 
 // SAFETY: the pointers address the owning `ProcessHeap`'s own blocks and immutable code; the
@@ -1557,7 +1623,10 @@ impl Default for NativeAbi {
             flags: 0,
             _pad_128_133: [0; 5],
             arity: 0,
-            _pad_134_192: [0; 58],
+            max_arg_reg: 6,
+            _pad_135: 0,
+            arg_reg: std::ptr::null_mut(),
+            def_arg_reg: [Term::NIL; 6],
             heap: std::ptr::null_mut(),
             hend: std::ptr::null_mut(),
             _pad_208_248: [0; 40],
@@ -1565,15 +1634,23 @@ impl Default for NativeAbi {
             catches: 0,
             _pad_264_288: [0; 24],
             ftrace: 0,
-            _pad_296_464: [0; 168],
+            _pad_296_312: [0; 16],
+            sig_qs: ErtsSignalPrivQueues::default(),
+            _pad_400_464: [0; 64],
             current: std::ptr::null(),
             _pad_472_488: [0; 16],
             high_water: std::ptr::null_mut(),
-            _pad_496_544: [0; 48],
+            _pad_496_520: [0; 24],
+            off_heap: ErlOffHeap::default(),
+            _pad_536_544: [0; 8],
             mbuf: crate::raw::heap_frag::MbufList::EMPTY,
             _pad_552_568: [0; 16],
             mbuf_sz: 0,
-            _pad_576_768: [0; 192],
+            _pad_576_584: [0; 8],
+            bin_vheap_sz: 46_422,
+            _pad_592_624: [0; 32],
+            state: AtomicU32::new(0),
+            _pad_628_768: [0; 140],
         }
     }
 }
@@ -1595,8 +1672,18 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, catches) == 256);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, ftrace) == 288);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, current) == 464);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, high_water) == 488);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, max_arg_reg) == 134);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, arg_reg) == 136);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, def_arg_reg) == 144);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, sig_qs) == 312);
+const _: () = assert!(std::mem::offset_of!(ErtsSignalPrivQueues, save) == 16);
+const _: () = assert!(std::mem::size_of::<ErtsSignalPrivQueues>() == 88);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, off_heap) == 520);
+const _: () = assert!(std::mem::offset_of!(ErlOffHeap, overhead) == 8);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, mbuf) == 544);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, mbuf_sz) == 568);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, bin_vheap_sz) == 584);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, state) == 624);
 const _: () = assert!(pflags::F_DISABLE_GC == 0x800 && pflags::F_FORCE_GC == 0x400);
 const _: () = assert!(pflags::F_DELAY_GC == 0x2000 && pflags::F_TRAP_EXIT == 0x40_0000);
 
@@ -1617,7 +1704,6 @@ pub struct ProcessHeap {
     /// run; [`NO_ALLOC_IX`] otherwise, when allocations read it from thread-local storage.
     pub(crate) alloc_ix: u16,
     pub(crate) bin_vheap: u64,
-    pub(crate) bin_vheap_size: u64,
     pub(crate) native_allocation: bool,
     /// Set once generated code has run on this heap: runtime allocations stay below `HEAP_LIMIT`.
     pub(crate) native_redzone: bool,
@@ -1729,9 +1815,7 @@ impl Default for VheapCold {
 #[derive(Default)]
 pub(crate) struct HeapOwners {
     pub(crate) vheap: VheapCold,
-    pub(crate) off_heap_first: usize,
     pub(crate) wrt_bins: usize,
-    pub(crate) overhead: u64,
     /// Heap that receives all allocations while the heap is detached.
     pub(crate) detached: Option<Box<VecHeap>>,
 }
@@ -1757,7 +1841,6 @@ impl Drop for OffHeapLists {
 pub(crate) struct LazyOwners(pub(crate) HeapOwners);
 impl Drop for LazyOwners {
     fn drop(&mut self) {
-        crate::gc::release_off_heap_chain(self.0.off_heap_first);
         crate::gc::release_off_heap_chain(self.0.wrt_bins);
     }
 }
@@ -1767,24 +1850,18 @@ impl LazyOwners {
         Some(&mut self.0)
     }
 
-    /// Whether this process has state that needs off-heap collection work.
+    /// Whether this process has owner-box state that needs off-heap collection work.
     pub(crate) fn is_allocated(&self) -> bool {
-        self.0.off_heap_first != 0
-            || self.0.wrt_bins != 0
-            || self.0.overhead != 0
+        self.0.wrt_bins != 0
             || self.0.vheap.min != 46_422
             || self.0.vheap.old != 0
             || self.0.vheap.old_size != 46_422
             || self.0.detached.is_some()
     }
 
-    /// The refc and writable off-heap list heads in process state.
+    /// The writable off-heap list head.
     pub(crate) fn chain_heads(&self) -> (usize, usize) {
-        (self.0.off_heap_first, self.0.wrt_bins)
-    }
-
-    pub(crate) fn overhead(&self) -> u64 {
-        self.0.overhead
+        (0, self.0.wrt_bins)
     }
 
     pub(crate) fn vheap_min(&self) -> u64 {
@@ -1828,20 +1905,24 @@ impl ProcessHeap {
     // Port of erts/emulator/beam/erl_process.c (delete_process), OTP-29.1.1.
     pub fn clear_for_exit(&mut self) {
         // The off-heap lists link objects in the heap and its fragments: release them first.
+        crate::gc::release_off_heap_chain(self.abi.off_heap.first);
+        self.abi.off_heap = ErlOffHeap::default();
         self.owners = LazyOwners::default();
         // erl_gc.c erts_deallocate_young_generation: `free_message_buffer(c_p->mbuf)`,
         // `erts_cleanup_messages(c_p->msg_frag)`, then the heaps. delete_process frees the
-        // heap part only: `c_p->fcalls`, `i`, `arity`, `current`, `flags` and the id keep
-        // their values (the context switch after the exit reads FCALLS).
-        let NativeAbi {
-            fcalls,
-            i,
-            arity,
-            current,
-            flags,
-            self_pid,
-            ..
-        } = self.abi;
+        // heap part only: `c_p->fcalls`, `i`, `arity`, `current`, `flags`, the id, and
+        // `def_arg_reg` keep their values (the context switch after the exit reads FCALLS
+        // and REDS_IN in `def_arg_reg[5]`).
+        let fcalls = self.abi.fcalls;
+        let i = self.abi.i;
+        let arity = self.abi.arity;
+        let current = self.abi.current;
+        let flags = self.abi.flags;
+        let self_pid = self.abi.self_pid;
+        let max_arg_reg = self.abi.max_arg_reg;
+        let arg_reg = self.abi.arg_reg;
+        let def_arg_reg = self.abi.def_arg_reg;
+        let state = self.abi.state.load(std::sync::atomic::Ordering::Relaxed);
         self.abi = NativeAbi {
             fcalls,
             i,
@@ -1849,6 +1930,10 @@ impl ProcessHeap {
             current,
             flags,
             self_pid,
+            max_arg_reg,
+            arg_reg,
+            def_arg_reg,
+            state: AtomicU32::new(state),
             ..NativeAbi::default()
         };
         self.msg_frag = Vec::new();
@@ -1863,7 +1948,6 @@ impl ProcessHeap {
         self.minor_since_major = 0;
         self.alloc_ix = NO_ALLOC_IX;
         self.bin_vheap = 0;
-        self.bin_vheap_size = 46_422;
         self.native_allocation = false;
         self.native_redzone = false;
         self.bif_hidden_words = 0;
@@ -1884,11 +1968,30 @@ impl ProcessHeap {
     /// Byte offset of the process off-heap overhead field.
     /// Size of the owner state kept inline, as `Process.off_heap` is in erts.
     pub const OWNERS_SIZE: usize = std::mem::size_of::<HeapOwners>();
-    pub const OFF_HEAP_OVERHEAD_OFFSET: usize = std::mem::offset_of!(ProcessHeap, owners)
-        + std::mem::offset_of!(LazyOwners, 0)
-        + std::mem::offset_of!(HeapOwners, overhead);
-    /// Byte offset of `bin_vheap_size` (`bin_vheap_sz`) in the heap.
-    pub const BIN_VHEAP_SIZE_OFFSET: usize = std::mem::offset_of!(ProcessHeap, bin_vheap_size);
+    pub const OFF_HEAP_OVERHEAD_OFFSET: usize = std::mem::offset_of!(ProcessHeap, abi)
+        + std::mem::offset_of!(NativeAbi, off_heap)
+        + std::mem::offset_of!(ErlOffHeap, overhead);
+    /// Byte offset of `bin_vheap_sz` in the heap, which starts `c_p`.
+    pub const BIN_VHEAP_SIZE_OFFSET: usize =
+        std::mem::offset_of!(ProcessHeap, abi) + std::mem::offset_of!(NativeAbi, bin_vheap_sz);
+    /// Byte offset of `c_p->state` in the heap, which starts `c_p`.
+    pub const STATE_OFFSET: usize =
+        std::mem::offset_of!(ProcessHeap, abi) + std::mem::offset_of!(NativeAbi, state);
+    /// Byte offset of `c_p->def_arg_reg[5]` in the heap, which starts `c_p`.
+    pub const DEF_ARG_REG5_OFFSET: usize = std::mem::offset_of!(ProcessHeap, abi)
+        + std::mem::offset_of!(NativeAbi, def_arg_reg)
+        + 5 * std::mem::size_of::<Term>();
+    /// Byte offset of `c_p->sig_qs.save` in the heap, which starts `c_p`.
+    pub const SIGQ_SAVE_OFFSET: usize = std::mem::offset_of!(ProcessHeap, abi)
+        + std::mem::offset_of!(NativeAbi, sig_qs)
+        + std::mem::offset_of!(ErtsSignalPrivQueues, save);
+
+    /// Off-heap list, overhead, or owner-box state that collection must walk.
+    pub(crate) fn has_off_heap_state(&self) -> bool {
+        self.abi.off_heap.first != 0
+            || self.abi.off_heap.overhead != 0
+            || self.owners.is_allocated()
+    }
     /// Byte offset of `c_p->flags` ([`pflags`]) in the heap, which starts `c_p`.
     pub const FLAGS_OFFSET: usize =
         std::mem::offset_of!(ProcessHeap, abi) + std::mem::offset_of!(NativeAbi, flags);
@@ -1991,7 +2094,6 @@ impl ProcessHeap {
             minor_since_major: 0,
             alloc_ix: NO_ALLOC_IX,
             bin_vheap: 0,
-            bin_vheap_size: 46_422,
             native_allocation: false,
             native_redzone: false,
             bif_hidden_words: 0,
@@ -2068,8 +2170,8 @@ impl ProcessHeap {
             htop: self.htop_index(),
             heap_frags_saved: self.abi.mbuf.as_ptr() as usize,
             heap_frags_saved_used: saved.map_or(0, |bp| bp.used_size()),
-            off_heap_first: self.owners.off_heap_first,
-            overhead: self.owners.overhead,
+            off_heap_first: self.abi.off_heap.first,
+            overhead: self.abi.off_heap.overhead,
             bin_vheap: self.bin_vheap,
         }
     }
@@ -2078,7 +2180,7 @@ impl ProcessHeap {
     // Port of erts/emulator/beam/erl_message.c:1543 (erts_factory_undo, FACTORY_HALLOC), OTP-29.1.1.
     pub fn factory_undo(&mut self, mark: HeapFactoryMark) {
         // Cleanup off-heap: cut the chain at the saved head and release the new entries.
-        let first = self.owners.off_heap_first;
+        let first = self.abi.off_heap.first;
         if first != mark.off_heap_first {
             let mut prev = first;
             loop {
@@ -2090,8 +2192,8 @@ impl ProcessHeap {
             }
             store((prev as *mut u64).wrapping_add(2), 0);
             crate::gc::release_off_heap_chain(first);
-            self.owners.off_heap_first = mark.off_heap_first;
-            self.owners.overhead = mark.overhead;
+            self.abi.off_heap.first = mark.off_heap_first;
+            self.abi.off_heap.overhead = mark.overhead;
         }
         self.bin_vheap = mark.bin_vheap;
         // Free heap frags. erts leaves `mbuf_sz` as it is: the next collection resets it.
@@ -2272,7 +2374,7 @@ impl ProcessHeap {
         let owners = &mut self.owners.0;
         crate::raw::store(bin_ref.wrapping_add(2) as usize, owners.wrt_bins as u64);
         owners.wrt_bins = bin_ref as usize;
-        owners.overhead = owners.overhead.wrapping_add(overhead_words);
+        self.abi.off_heap.overhead = self.abi.off_heap.overhead.wrapping_add(overhead_words);
         owner.transfer_to_bin_ref(bin_ref);
     }
     /// Allocate on the young heap only when `HAlloc` stays below `HEAP_LIMIT`.
@@ -2944,7 +3046,7 @@ impl ProcessHeap {
             **root = Term(rebase(root.0));
         }
         let owners = &mut source.owners.0;
-        for head in [&mut owners.off_heap_first, &mut owners.wrt_bins] {
+        for head in [&mut source.abi.off_heap.first, &mut owners.wrt_bins] {
             if range.contains(&*head) {
                 *head = (*head as u64).wrapping_add(delta) as usize;
             }
@@ -3003,6 +3105,16 @@ impl ProcessHeap {
     // Port of erts/emulator/beam/erl_message.c:980-990 (erts_save_message_in_proc) and
     // erl_gc.c:2524 (OH_OVERHEAD in erts_copy_one_frag), OTP-29.1.1.
     pub(crate) fn absorb_fragment_owners(&mut self, source: &mut ProcessHeap) {
+        self.abi.off_heap.overhead = self
+            .abi
+            .off_heap
+            .overhead
+            .saturating_add(source.abi.off_heap.overhead);
+        source.abi.off_heap.overhead = 0;
+        Self::prepend_bin_ref_chain(
+            &mut self.abi.off_heap.first,
+            std::mem::take(&mut source.abi.off_heap.first),
+        );
         let owners = std::mem::take(&mut source.owners);
         self.absorb_owners(owners, source.bin_vheap);
     }
@@ -3014,13 +3126,15 @@ impl ProcessHeap {
             return;
         }
         self.bin_vheap = self.bin_vheap.saturating_add(bin_vheap);
-        let target = &mut *self.owners;
         Self::prepend_bin_ref_chain(
-            &mut target.off_heap_first,
+            &mut self.abi.off_heap.first,
             std::mem::take(&mut source.off_heap_first),
         );
-        Self::prepend_bin_ref_chain(&mut target.wrt_bins, std::mem::take(&mut source.wrt_bins));
-        target.overhead = target.overhead.saturating_add(source.overhead);
+        Self::prepend_bin_ref_chain(
+            &mut self.owners.wrt_bins,
+            std::mem::take(&mut source.wrt_bins),
+        );
+        self.abi.off_heap.overhead = self.abi.off_heap.overhead.saturating_add(source.overhead);
     }
 
     pub(crate) fn absorb_owners(&mut self, mut source: LazyOwners, bin_vheap: u64) {
@@ -3030,14 +3144,9 @@ impl ProcessHeap {
         self.bin_vheap = self.bin_vheap.saturating_add(bin_vheap);
         self.owners.vheap.old = self.owners.vheap.old.saturating_add(source.vheap.old);
         Self::prepend_bin_ref_chain(
-            &mut self.owners.off_heap_first,
-            std::mem::take(&mut source.off_heap_first),
-        );
-        Self::prepend_bin_ref_chain(
             &mut self.owners.wrt_bins,
             std::mem::take(&mut source.wrt_bins),
         );
-        self.owners.overhead = self.owners.overhead.saturating_add(source.overhead);
     }
 
     fn prepend_bin_ref_chain(head: &mut usize, prefix: usize) {
@@ -3057,7 +3166,7 @@ impl ProcessHeap {
     }
     /// Number of off-heap binary owners retained by this process.
     pub fn off_heap_count(&self) -> usize {
-        Self::bin_ref_chain_count(self.owners.off_heap_first)
+        Self::bin_ref_chain_count(self.abi.off_heap.first)
             + Self::bin_ref_chain_count(self.owners.wrt_bins)
     }
 
@@ -3073,7 +3182,7 @@ impl ProcessHeap {
     /// Number of bytes in the process's retained non-writable binaries.
     pub fn off_heap_binary_bytes(&self) -> u64 {
         let mut bytes = 0u64;
-        let mut head = self.owners.off_heap_first;
+        let mut head = self.abi.off_heap.first;
         while head != 0 {
             if off_heap_node_is_bin_ref(head) {
                 let val = load((head as *const u64).wrapping_add(1));
@@ -3093,9 +3202,8 @@ impl ProcessHeap {
     /// Port of erts/emulator/beam/erl_bif_info.c:179 (erts_bld_bin_list), OTP-29.1.1: every
     /// reference in the off-heap list is reported separately, newest first.
     pub fn off_heap_binary_info(&self) -> Vec<(usize, usize, usize)> {
-        let o = &self.owners;
         let mut out = Vec::new();
-        for mut head in [o.off_heap_first, o.wrt_bins] {
+        for mut head in [self.abi.off_heap.first, self.owners.wrt_bins] {
             while head != 0 {
                 let bin_ref = head as *const u64;
                 if off_heap_node_is_bin_ref(head) {
@@ -3128,7 +3236,7 @@ impl ProcessHeap {
 
     /// Current young virtual binary heap usage, in machine words.
     pub fn bin_vheap_used(&self) -> u64 {
-        self.owners.overhead
+        self.abi.off_heap.overhead
     }
 
     /// Current old virtual binary heap usage, in machine words.
@@ -3139,12 +3247,12 @@ impl ProcessHeap {
     /// Old virtual binary heap usage plus off-heap overhead used by `max_heap_size`.
     // Port of erts/emulator/beam/erl_gc.c:3730 (`has_reached_max_heap_size`), OTP-29.1.1.
     pub fn max_heap_off_heap_words(&self) -> u64 {
-        self.owners.vheap.old + self.owners.overhead
+        self.owners.vheap.old + self.abi.off_heap.overhead
     }
 
     /// Current young virtual binary heap block size, in machine words.
     pub fn bin_vheap_block_size(&self) -> u64 {
-        self.bin_vheap_size
+        self.abi.bin_vheap_sz
     }
 
     /// Current old virtual binary heap block size, in machine words.
@@ -3157,7 +3265,7 @@ impl ProcessHeap {
         // Port of bif.c (`process_flag_2`, min_bin_vheap_size), OTP-29.1.1.
         let requested = usize::try_from(words).unwrap_or(usize::MAX);
         let min = crate::gc::erts_next_heap_size(requested, 0) as u64;
-        self.bin_vheap_size = self.bin_vheap_size.max(min);
+        self.abi.bin_vheap_sz = self.abi.bin_vheap_sz.max(min);
         // erts keeps `min_vheap_size` in the process; the owner box is created only when the
         // value differs from what it already holds (the default for a new process).
         if min == self.owners.vheap_min() && self.owners.vheap_old_size() >= min {
@@ -3180,7 +3288,7 @@ impl ProcessHeap {
     // Port of erts/emulator/beam/erl_gc.h:132-139 (ERTS_IS_GC_DESIRED), OTP-29.1.1.
     #[inline(always)]
     pub fn bin_vheap_gc_due(&self) -> bool {
-        self.owners.overhead > self.bin_vheap_size
+        self.abi.off_heap.overhead > self.abi.bin_vheap_sz
     }
 
     /// Whether the epilogue of a BIF call collects: collection is enabled and heap fragments
@@ -3267,6 +3375,8 @@ impl Drop for ProcessHeap {
     fn drop(&mut self) {
         // The off-heap lists link objects in the heap blocks and the `mbuf` fragments, which
         // drop after them with `abi`: release the lists first.
+        crate::gc::release_off_heap_chain(self.abi.off_heap.first);
+        self.abi.off_heap.first = 0;
         drop(std::mem::take(&mut self.owners));
     }
 }
@@ -3411,18 +3521,17 @@ impl HeapAlloc for ProcessHeap {
         {
             return heap.link_bin_ref(bin_ref, writable, overhead_words, owner);
         }
-        let owners = &mut self.owners.0;
         let head = if writable {
-            &mut owners.wrt_bins
+            &mut self.owners.0.wrt_bins
         } else {
-            &mut owners.off_heap_first
+            &mut self.abi.off_heap.first
         };
         store(bin_ref.wrapping_add(2), *head as u64);
         *head = bin_ref as usize;
         if let Some(owner) = owner {
             owner.transfer_to_bin_ref(bin_ref);
         }
-        owners.overhead = owners.overhead.saturating_add(overhead_words);
+        self.abi.off_heap.overhead = self.abi.off_heap.overhead.saturating_add(overhead_words);
     }
     fn add_bin_vheap(&mut self, words: u64) {
         if self.detached
@@ -3491,11 +3600,10 @@ impl HeapAlloc for ProcessHeap {
         let old_start = self.old_words.as_ptr() as usize;
         let old_end = old_start.wrapping_add(self.old_htop.wrapping_mul(8));
         let old_generation = bin_ref >= old_start && bin_ref < old_end;
-        let owners = &mut self.owners.0;
         if old_generation {
-            owners.vheap.old = owners.vheap.old.wrapping_add(increase);
+            self.owners.0.vheap.old = self.owners.0.vheap.old.wrapping_add(increase);
         } else {
-            owners.overhead = owners.overhead.wrapping_add(increase);
+            self.abi.off_heap.overhead = self.abi.off_heap.overhead.wrapping_add(increase);
         }
     }
     fn supports_writable_binary(&self) -> bool {
@@ -3507,7 +3615,7 @@ impl HeapAlloc for ProcessHeap {
         {
             return heap.link_external_binary(bin_ref, binary);
         }
-        link_external_bin_ref(&mut self.owners.off_heap_first, bin_ref, binary);
+        link_external_bin_ref(&mut self.abi.off_heap.first, bin_ref, binary);
     }
     fn supports_external_binary(&self) -> bool {
         true
@@ -3518,7 +3626,7 @@ impl HeapAlloc for ProcessHeap {
         {
             return heap.link_node(thing, node);
         }
-        link_node_thing(&mut self.owners.off_heap_first, thing, node);
+        link_node_thing(&mut self.abi.off_heap.first, thing, node);
     }
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
         if self.detached
@@ -3526,13 +3634,8 @@ impl HeapAlloc for ProcessHeap {
         {
             return heap.link_magic_ref(thing, owner);
         }
-        let owners = &mut *self.owners;
-        link_magic_thing(
-            &mut owners.off_heap_first,
-            &mut owners.overhead,
-            thing,
-            owner,
-        );
+        let off = &mut self.abi.off_heap;
+        link_magic_thing(&mut off.first, &mut off.overhead, thing, owner);
     }
     fn supports_magic(&self) -> bool {
         true
@@ -6761,6 +6864,19 @@ impl Term {
 #[cfg(test)]
 mod heap_block_tests {
     use super::{HeapAlloc, ProcessHeap, TemporaryHeapFactory, Term, TermBuilder, VecHeap};
+
+    #[test]
+    fn clear_for_exit_keeps_reds_in_in_def_arg_reg() {
+        // Port of erts/emulator/beam/erl_process.c:13394 (delete_process) and
+        // erl_gc.c:2101 (erts_deallocate_young_generation): the Process prefix
+        // including `def_arg_reg[5]` (REDS_IN) is not reset.
+        let mut heap = ProcessHeap::with_words(64);
+        heap.abi.fcalls = 3882;
+        heap.abi.def_arg_reg[5] = Term(4000);
+        heap.clear_for_exit();
+        similar_asserts::assert_eq!(heap.abi.fcalls, 3882);
+        similar_asserts::assert_eq!(heap.abi.def_arg_reg[5].tagged_word(), 4000);
+    }
 
     #[test]
     fn positive_bignum_block_leaves_digits_for_incremental_fill() {

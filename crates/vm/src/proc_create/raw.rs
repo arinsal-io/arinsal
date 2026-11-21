@@ -380,6 +380,26 @@ pub(super) fn reds_in_word(reds: i32) -> Term {
     unsafe { Term::from_raw_bits(u64::from(reds as u32)) }
 }
 
+// SAFETY: `def` addresses `NativeAbi.def_arg_reg` of the owning process, which moves with the
+// process as a whole the same way `arg_reg` does in erts.
+unsafe impl Send for ArgRegs {}
+// SAFETY: as `Send`; shared references only read the prefix word through `def`.
+unsafe impl Sync for ArgRegs {}
+
+/// Overlay `p->def_arg_reg[6]`.
+pub(super) fn def_regs<'a>(def: *mut Term) -> &'a [Term; 6] {
+    debug_assert!(!def.is_null(), "def_arg_reg is bound in the process block");
+    // SAFETY: `bind_def_arg_reg` set this to `NativeAbi.def_arg_reg` of the owning process.
+    unsafe { &*(def as *const [Term; 6]) }
+}
+
+/// Overlay `p->def_arg_reg[6]`, mutably.
+pub(super) fn def_regs_mut<'a>(def: *mut Term) -> &'a mut [Term; 6] {
+    debug_assert!(!def.is_null(), "def_arg_reg is bound in the process block");
+    // SAFETY: as `def_regs`.
+    unsafe { &mut *(def as *mut [Term; 6]) }
+}
+
 #[cfg(test)]
 mod psd_tests {
     use super::*;

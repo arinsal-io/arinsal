@@ -305,8 +305,10 @@ fn barrier_enqueue_args(
     )
 }
 
-/// Port of erts/emulator/beam/code_ix.c:595 (`global_code_barrier_lop`), OTP-29.1.1.
-static GLOBAL_CODE_BARRIER_LOP: ErtsThrPrgrLaterOp = ErtsThrPrgrLaterOp::new();
+/// Port of erts/emulator/beam/code_ix.c:595 (`global_code_barrier_lop`), OTP-29.1.1: writable
+/// static storage the thread-progress later-op list links and fills; only its address is taken
+/// (`&raw mut`). An immutable `static` lands in read-only memory and the first enqueue faults.
+static mut GLOBAL_CODE_BARRIER_LOP: ErtsThrPrgrLaterOp = ErtsThrPrgrLaterOp::new();
 
 /// Port of erts/emulator/beam/code_ix.c:597 (`decrement_blocking_code_barriers`), OTP-29.1.1.
 fn decrement_blocking_code_barriers(_ignored: *mut ()) {
@@ -315,7 +317,7 @@ fn decrement_blocking_code_barriers(_ignored: *mut ()) {
         let scheduled = arinsal_sched::erts_schedule_thr_prgr_later_op_current::<crate::Process>(
             decrement_blocking_code_barriers,
             std::ptr::null_mut(),
-            GLOBAL_CODE_BARRIER_LOP.as_list_node(),
+            &raw mut GLOBAL_CODE_BARRIER_LOP,
         );
         debug_assert!(
             scheduled,
@@ -332,7 +334,7 @@ fn schedule_blocking_code_barriers(_ignored: *mut ()) {
         let scheduled = arinsal_sched::erts_schedule_thr_prgr_later_op_current::<crate::Process>(
             decrement_blocking_code_barriers,
             std::ptr::null_mut(),
-            GLOBAL_CODE_BARRIER_LOP.as_list_node(),
+            &raw mut GLOBAL_CODE_BARRIER_LOP,
         );
         debug_assert!(
             scheduled,

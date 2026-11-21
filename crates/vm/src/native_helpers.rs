@@ -206,49 +206,7 @@ pub(crate) fn vbump_reds(process: &mut crate::Process, reds: i32) {
 /// directly; trace and save_calls dispatch it through the export path.
 pub(crate) fn light_entry(export: ExportDispatch) -> Option<usize> {
     let arity = u8::try_from(export.arity).ok()?;
-    if let Some(func) = crate::bif_table::special(&export.module, &export.function, arity) {
-        return Some(func);
-    }
-    // The kind is fixed when the export is created (`bif_table[].f`). The call
-    // fragment branches to that pointer; it does not walk `invoke_dispatch_bif`.
-    if export.runs_in_executor() {
-        return Some(crate::bif_table::bif!(yield_executor_bif));
-    }
-    let bif = export.is_bif_export()
-        || matches!(
-            export.class,
-            arinsal_loader::ImportClass::Pure
-                | arinsal_loader::ImportClass::Native
-                | arinsal_loader::ImportClass::Dynamic
-                | arinsal_loader::ImportClass::Unsupported
-        );
-    if bif {
-        Some(crate::bif_table::bif!(yield_executor_bif))
-    } else {
-        None
-    }
-}
-
-/// A BIF the executor still owns. `THE_NON_VALUE` with the trap reason, so the
-/// fragment context-switches. This is not [`invoke_dispatch_bif`].
-pub(crate) extern "C" fn yield_executor_bif(
-    header: *mut ProcessHeader,
-    _regs: *mut u64,
-    i: u64,
-) -> u64 {
-    // Port of erts/emulator/beam/bif.h (BIF_ALIST: `c_p, reg, I`), OTP-29.1.1: the BIF
-    // finds its export through `c_p->current`, which the call fragment set.
-    let identity = crate::bif_table::current_export(header);
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp (call_light_bif_shared passes the
-    // call's entry address `I`), OTP-29.1.1: the export trampoline passes none.
-    let light_call = i != 0;
-    let Some(process) = crate::native_hooks::enter_runtime(header) else {
-        return 0;
-    };
-    let Some(export) = crate::beamasm_integration::export_dispatch(identity as usize) else {
-        return 0;
-    };
-    park_executor(process, export, identity, light_call)
+    crate::bif_table::special(&export.module, &export.function, arity)
 }
 
 /// `THE_NON_VALUE` + trap reason. The fragment context-switches into the executor.

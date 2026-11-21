@@ -49,6 +49,7 @@ copy_unaligned_source() ->
 measure(Fun) ->
     Parent = self(),
     Pid = spawn(fun() ->
+        Parent ! {ready, self()},
         receive go -> ok end,
         erlang:yield(),
         {reductions, R0} = process_info(self(), reductions),
@@ -56,6 +57,7 @@ measure(Fun) ->
         {reductions, R1} = process_info(self(), reductions),
         Parent ! {measured, R1 - R0, is_binary(Result) orelse is_list(Result)}
     end),
+    receive {ready, Pid} -> ok end,
     1 = erlang:trace(Pid, true, [running, {tracer, Parent}]),
     Pid ! go,
     receive
@@ -86,34 +88,9 @@ fn binary_copy_reductions_and_slices_match_otp() {
     let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
     let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
-    let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
-
-    let cases = [
-        "copy_4k",
-        "copy_64k",
-        "copy_100k",
-        "copy_300k",
-        "copy_odd_size",
-        "copy_1m",
-        "copy_loop_limit",
-        "copy_loop_limit_unaligned",
-        "copy_unaligned_source",
-    ];
-    for function in cases {
-        let CallResult::Ok(expected) = reference.call(MODULE, function, &[]) else {
-            panic!("OTP {function} failed");
-        };
-        let actual =
-            if function.starts_with("copy_loop_limit") || function == "copy_unaligned_source" {
-                crate::common::peer_eval(&[], &[&beam], &format!("{MODULE}:{function}()"))
-            } else {
-                vm.eval_scheduled_reductions(MODULE, function, &[], 1, 4_000)
-                    .unwrap()
-                    .term
-            };
-        let (expected_reds, expected_slices) = measured(&expected);
-        let (actual_reds, actual_slices) = measured(&actual);
+    fn check(function: &str, expected: &OwnedTerm, actual: &OwnedTerm) {
+        let (expected_reds, expected_slices) = measured(expected);
+        let (actual_reds, actual_slices) = measured(actual);
         assert_eq!(
             expected_slices, actual_slices,
             "{function}: scheduler slices"
@@ -122,5 +99,39 @@ fn binary_copy_reductions_and_slices_match_otp() {
             (expected_reds..=expected_reds + SLACK).contains(&actual_reds),
             "{function}: OTP reductions {expected_reds}, Arinsal reductions {actual_reds}"
         );
+    }
+
+    // `erts_sys_unix_later_init` sets SIGCHLD to SIG_IGN (sys.c:820). After `node()` boots,
+    // `waitpid` of a new child returns ECHILD, so the CLI peer must run first.
+    for function in [
+        "copy_loop_limit",
+        "copy_loop_limit_unaligned",
+        "copy_unaligned_source",
+    ] {
+        let CallResult::Ok(expected) = reference.call(MODULE, function, &[]) else {
+            panic!("OTP {function} failed");
+        };
+        let actual = crate::common::peer_eval(&[], &[&beam], &format!("{MODULE}:{function}()"));
+        check(function, &expected, &actual);
+    }
+
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    for function in [
+        "copy_4k",
+        "copy_64k",
+        "copy_100k",
+        "copy_300k",
+        "copy_odd_size",
+        "copy_1m",
+    ] {
+        let CallResult::Ok(expected) = reference.call(MODULE, function, &[]) else {
+            panic!("OTP {function} failed");
+        };
+        let actual = vm
+            .eval_scheduled_reductions(MODULE, function, &[], 1, 4_000)
+            .unwrap()
+            .term;
+        check(function, &expected, &actual);
     }
 }

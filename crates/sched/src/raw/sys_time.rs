@@ -130,30 +130,63 @@ fn component(value: Option<&[u8]>) -> u32 {
         .unwrap_or(0)
 }
 
+/// `ethr_runtime__.conf` fields `x86_init` publishes for TSC and `system_info(ethread_info)`.
+// Port of erts/lib_src/common/ethr_aux.c (`ethr_runtime__.conf` after `x86_init`), OTP-29.1.1.
 #[cfg(target_arch = "x86_64")]
-fn have_reliable_tsc() -> bool {
-    // Port of erts/lib_src/common/ethr_aux.c (x86_init), OTP-29.1.1: ethread trusts the
-    // extended TSC flags only for vendors whose feature-bit meanings it verified.
-    // SAFETY: CPUID is available on x86-64.
+#[derive(Clone, Copy)]
+pub(crate) struct EthrX86Conf {
+    pub have_sse2: bool,
+    pub have_dw_cmpxchg: bool,
+    pub have_constant_tsc: bool,
+    pub have_tsc_reliable: bool,
+}
+
+#[cfg(target_arch = "x86_64")]
+fn x86_init() -> EthrX86Conf {
+    // Port of erts/lib_src/common/ethr_aux.c (`x86_init`), OTP-29.1.1.
+    // Feature bits are trusted only for vendors whose meanings erts verified.
+    // `core::arch::x86_64::__cpuid` is the safe wrapper around the CPUID instruction.
     let vendor = core::arch::x86_64::__cpuid(0);
     let mut vendor_bytes = [0; 12];
     vendor_bytes[0..4].copy_from_slice(&vendor.ebx.to_le_bytes());
     vendor_bytes[4..8].copy_from_slice(&vendor.edx.to_le_bytes());
     vendor_bytes[8..12].copy_from_slice(&vendor.ecx.to_le_bytes());
-    if !matches!(
+    let known_vendor = matches!(
         &vendor_bytes,
         b"GenuineIntel" | b"AuthenticAMD" | b"HygonGenuine"
-    ) {
-        return false;
-    }
-    // SAFETY: the extended maximum leaf is read before querying the feature leaf.
+    );
+    let (ecx, edx) = if vendor.eax > 0 && known_vendor {
+        let features = core::arch::x86_64::__cpuid(1);
+        (features.ecx, features.edx)
+    } else {
+        (0, 0)
+    };
+    let mut conf = EthrX86Conf {
+        // edx bit 26: SSE2. ecx bit 13: CMPXCHG16B on 64-bit.
+        have_sse2: edx & (1 << 26) != 0,
+        have_dw_cmpxchg: ecx & (1 << 13) != 0,
+        have_constant_tsc: false,
+        have_tsc_reliable: false,
+    };
     let max = core::arch::x86_64::__cpuid(0x8000_0000);
-    if max.eax < 0x8000_0007 {
-        return false;
+    if max.eax >= 0x8000_0007 {
+        let power = core::arch::x86_64::__cpuid(0x8000_0007);
+        conf.have_constant_tsc = power.edx & (1 << 8) != 0;
+        conf.have_tsc_reliable = power.edx & (1 << 23) != 0;
     }
-    // SAFETY: 0x80000007 is present according to the preceding maximum-leaf check.
-    let power = core::arch::x86_64::__cpuid(0x8000_0007);
-    power.edx & (1 << 8) != 0 && power.edx & (1 << 23) != 0
+    conf
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn ethr_x86_conf() -> EthrX86Conf {
+    static CONF: std::sync::OnceLock<EthrX86Conf> = std::sync::OnceLock::new();
+    *CONF.get_or_init(x86_init)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn have_reliable_tsc() -> bool {
+    let conf = ethr_x86_conf();
+    conf.have_constant_tsc && conf.have_tsc_reliable
 }
 
 #[cfg(target_arch = "x86_64")]

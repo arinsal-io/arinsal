@@ -449,6 +449,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_generated_bif_has_a_direct_table_body() {
+        for bif in arinsal_spec::BIFS {
+            let body = crate::bif_table::special(bif.module, bif.name, bif.arity);
+            assert!(
+                body.is_some_and(crate::bif_table::is_body),
+                "{}:{}/{} has no direct bif_table body",
+                bif.module,
+                bif.name,
+                bif.arity
+            );
+        }
+    }
+
+    #[test]
     fn former_executor_bifs_are_direct_table_bodies() {
         let former_executor = [
             ("erts_debug", "breakpoint", 2),

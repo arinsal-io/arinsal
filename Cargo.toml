@@ -21,6 +21,7 @@ members = [
     "crates/nif-file",
     "crates/nif-buffer",
     "crates/nif-tty",
+    "crates/nif-tracer",
     "crates/nif-socket",
     "crates/re",
     "crates/nif-zlib",
@@ -58,6 +59,7 @@ arinsal-packet = { path = "crates/packet" }
 arinsal-nif-file = { path = "crates/nif-file" }
 arinsal-nif-buffer = { path = "crates/nif-buffer" }
 arinsal-nif-tty = { path = "crates/nif-tty" }
+arinsal-nif-tracer = { path = "crates/nif-tracer" }
 arinsal-nif-socket = { path = "crates/nif-socket" }
 arinsal-re = { path = "crates/re" }
 arinsal-nif-zlib = { path = "crates/nif-zlib" }

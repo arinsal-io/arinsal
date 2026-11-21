@@ -242,9 +242,9 @@ fn worker_panic_is_not_recovered() {
 
 #[test]
 fn idle_process_layout_stays_compact() {
-    // `first`, `last`, `save` and `mq_len` of erts `ErtsSignalPrivQueues` and the prio queue
-    // / save-info bits of `sig_qs.flags`.
-    assert_eq!(std::mem::size_of::<super::MessageQueue>(), 5 * 8);
+    // Handle to `c_p->sig_qs` in the 768-byte prefix (pointer plus a test-only box).
+    // The erts `first`/`last`/`save`/`mq_len`/`flags` words live in `NativeAbi.sig_qs`.
+    assert_eq!(std::mem::size_of::<super::MessageQueue>(), 2 * 8);
     // Before `MessageHeapBlock`, the enum was the same size as its 240-byte ProcessHeap
     // payload; the NodeFragment variant needed no extra discriminant space.
     // The native ABI words (erts c_p htop/stop/heap/hend/fcalls/freason) moved into the heap.
@@ -291,11 +291,11 @@ fn queued_event_stays_compact() {
     );
 }
 
-/// Live `Process` fields that native fragments still read past the 768-byte erts prefix.
+/// Live `Process` fields native fragments read in the 768-byte erts prefix.
 /// erts 29.1.1 x86_64: `def_arg_reg[5]` 184, `sig_qs.save` 328, `state` 624.
 #[test]
-fn live_process_fields_after_native_prefix_vs_erts() {
-    let mismatches = [
+fn live_process_fields_in_native_prefix_match_erts() {
+    let fields = [
         (
             "def_arg_reg[5]",
             184usize,
@@ -304,32 +304,25 @@ fn live_process_fields_after_native_prefix_vs_erts() {
         ("sig_qs.save", 328, super::PROCESS_SIGQ_SAVE_OFFSET),
         ("state", 624, super::PROCESS_STATE_OFFSET),
     ];
-    for (name, erts, ours) in mismatches {
+    for (name, erts, ours) in fields {
         eprintln!("{name}: erts={erts} arinsal={ours}");
-        assert_ne!(
-            ours, erts,
-            "{name} still lives after NativeAbi; expected mismatch with erts {erts}"
-        );
+        similar_asserts::assert_eq!(ours, erts, "{name}");
         assert_eq!(ours % 4, 0);
-        assert!(ours <= 4095 * 8, "{name} at {ours:#x}");
+        assert!(
+            ours < std::mem::size_of::<arinsal_term::NativeAbi>(),
+            "{name} at {ours:#x}"
+        );
     }
 }
 
-/// The state word is past the native prefix and in reach of a 32-bit load with an unsigned
+/// The state word is in the native prefix and in reach of a 32-bit load with an unsigned
 /// scaled immediate from `c_p` (arm64 `ldr w, [c_p, #imm]`: up to 4095 * 4), as erts keeps
 /// `c_p->state` addressable by a single displacement.
 #[test]
 fn process_state_word_offset_is_a_single_load_from_c_p() {
     let offset = super::PROCESS_STATE_OFFSET;
-    eprintln!(
-        "PROCESS_STATE_OFFSET = {offset:#x} size_of Process = {:#x}",
-        std::mem::size_of::<crate::Process>()
-    );
-    assert!(
-        offset >= std::mem::size_of::<crate::Process>(),
-        "c_p->state is past the task, as erts offsetof(Process, state)"
-    );
-    assert!(offset >= std::mem::size_of::<arinsal_term::NativeAbi>());
+    eprintln!("PROCESS_STATE_OFFSET = {offset:#x}");
+    assert!(offset < std::mem::size_of::<arinsal_term::NativeAbi>());
     assert_eq!(offset % 4, 0);
     assert!(offset <= 4095 * 4, "state word at {offset:#x}");
 }
@@ -355,10 +348,9 @@ fn sig_qs_fields_are_at_their_exported_offsets() {
         std::ptr::from_ref(queue.peek().expect("peek")) as usize,
         term_at
     );
-    assert_eq!(
-        super::PROCESS_SIGQ_FIRST_OFFSET,
-        std::mem::offset_of!(Process, inbox) + std::mem::offset_of!(super::MessageQueue, entries)
-    );
+    similar_asserts::assert_eq!(super::PROCESS_SIGQ_FIRST_OFFSET, 312);
+    similar_asserts::assert_eq!(super::PROCESS_SIGQ_SAVE_OFFSET, 328);
+    similar_asserts::assert_eq!(super::PROCESS_SIGQ_CONT_OFFSET, 344);
     for offset in [
         super::PROCESS_SIGQ_FIRST_OFFSET,
         super::PROCESS_SIGQ_LAST_OFFSET,

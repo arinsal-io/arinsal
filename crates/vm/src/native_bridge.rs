@@ -1042,6 +1042,29 @@ pub(crate) fn native_prepare(
     })
 }
 
+/// x86 erts_schedule schedule-in: the process resumes at `c_p->i` with `c_p->arity` live
+/// registers; the generated process_main does the `jmp c_p->i`.
+// Port of erts/emulator/beam/jit/x86/process_main.cpp:265-312 (schedule_next after
+// erts_schedule: copy_in_registers, REDS_IN, `jmp c_p->i`), OTP-29.1.1.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn native_schedule_in(
+    process: &mut Process,
+    registers: &mut SchedulerRegisters,
+) -> NativeEntry {
+    process.native_continuation_resume = false;
+    process.native_arity_set = false;
+    process.set_native_pc(None);
+    process.native_error_pc = 0;
+    registers.extra_tmp[1] = 0;
+    registers.entry_return = 0;
+    process.gc_live = usize::from(process.heap.abi.arity);
+    process.heap.set_native_allocation(true);
+    NativeEntry {
+        code_address: process.heap.abi.i as usize,
+        debug: crate::debug_env::slice::get(),
+    }
+}
+
 /// Enter native code at the prepared `c_p->i`; returns when the native code leaves to the
 /// scheduler loop.
 // Port of erts/emulator/beam/jit/arm/process_main.cpp (`br c_p->i`), OTP-29.1.1.

@@ -424,9 +424,17 @@ impl Process {
     /// resuming at its code address with three live registers.
     // Port of erts/emulator/beam/erl_process.c:12616 (erl_create_process), OTP-29.1.1.
     pub(crate) fn set_run_process_entry(&mut self) -> Result<(), VmError> {
-        self.set_native_pc(Some(crate::beam_jit_main::beam_run_process()));
-        self.native_continuation_resume = true;
-        self.set_native_resume_arity(3);
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.set_native_pc(Some(crate::beam_jit_main::beam_run_process()));
+            self.native_continuation_resume = true;
+            self.set_native_resume_arity(3);
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.heap.abi.i = crate::beam_jit_main::beam_run_process() as *const _;
+            self.heap.abi.arity = 3;
+        }
         Ok(())
     }
 

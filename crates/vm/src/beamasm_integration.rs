@@ -105,6 +105,7 @@ impl DispatchTarget {
 
     /// Whether this export has the `bif.tab` index that call fragments pass to `bif_table`.
     // Port of erts/emulator/beam/jit/beam_jit_main.cpp (`install_bifs`), OTP-29.1.1.
+    #[cfg(target_arch = "aarch64")]
     pub(crate) fn is_bif_export(&self) -> bool {
         self.slot.bif_number() >= 0
     }
@@ -115,6 +116,7 @@ impl DispatchTarget {
     }
 
     /// Trapping BIFs keep continuation state that only the executor's call site handles.
+    #[cfg(target_arch = "aarch64")]
     pub(crate) fn runs_in_executor(&self) -> bool {
         matches!(
             self.class,

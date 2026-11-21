@@ -36,7 +36,8 @@ impl Process {
         from: Term,
     ) {
         debug_assert!(
-            self.inbox.flags & (crate::receive::FS_FLUSHING_SIGS | crate::receive::FS_FLUSHED_SIGS)
+            *self.inbox.flags_mut()
+                & (crate::receive::FS_FLUSHING_SIGS | crate::receive::FS_FLUSHED_SIGS)
                 == 0
         );
         let (from_pid, force_flush, slot) = match flags {
@@ -56,7 +57,7 @@ impl Process {
             _ => {
                 self.set_gc_enabled(false);
                 let _ = self.fetch_signals(ctx);
-                self.inbox.flags |= crate::receive::FS_FLUSHING_SIGS;
+                *self.inbox.flags_mut() |= crate::receive::FS_FLUSHING_SIGS;
                 return;
             }
         };
@@ -64,7 +65,7 @@ impl Process {
             .expect("Failed to send flush signal to ourselves");
         self.set_gc_enabled(false);
         let _ = self.fetch_signals(ctx);
-        self.inbox.flags |= crate::receive::FS_FLUSHING_SIGS;
+        *self.inbox.flags_mut() |= crate::receive::FS_FLUSHING_SIGS;
     }
 
     /// Flush signals the caller may have sent to itself before gathering `process_info`.
@@ -75,13 +76,13 @@ impl Process {
         ctx: &mut RunCtx<'_, crate::Process>,
     ) -> Result<FlushSignals, VmError> {
         use crate::receive::{FS_FLUSHED_SIGS, FS_FLUSHING_SIGS};
-        if self.inbox.flags & FS_FLUSHED_SIGS != 0 {
-            debug_assert!(self.inbox.flags & FS_FLUSHING_SIGS != 0);
-            self.inbox.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
+        if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
+            debug_assert!(*self.inbox.flags_mut() & FS_FLUSHING_SIGS != 0);
+            *self.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
             self.set_gc_enabled(true);
             return Ok(FlushSignals::Done);
         }
-        if self.inbox.flags & FS_FLUSHING_SIGS == 0 {
+        if *self.inbox.flags_mut() & FS_FLUSHING_SIGS == 0 {
             if !ctx.maybe_self_sigs() {
                 if ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::MSG_SIG_IN_Q
                     != 0
@@ -95,13 +96,13 @@ impl Process {
                 ERTS_PROC_SIG_FLUSH_FLG_FROM_ID,
                 ctx.pid().to_term().unwrap_or(Term::NIL),
             );
-            if self.inbox.flags & FS_FLUSHED_SIGS != 0 {
-                self.inbox.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
+            if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
+                *self.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
                 self.set_gc_enabled(true);
                 return Ok(FlushSignals::Done);
             }
         }
-        debug_assert!(self.inbox.flags & FS_FLUSHING_SIGS != 0);
+        debug_assert!(*self.inbox.flags_mut() & FS_FLUSHING_SIGS != 0);
         let mut reds_left = self.heap.abi.fcalls;
         while reds_left > 0 {
             let mut sreds = reds_left;
@@ -111,8 +112,8 @@ impl Process {
             if Self::erts_proc_is_exiting(ctx) {
                 return Ok(FlushSignals::Exiting);
             }
-            if self.inbox.flags & FS_FLUSHED_SIGS != 0 {
-                self.inbox.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
+            if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
+                *self.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
                 self.set_gc_enabled(true);
                 return Ok(FlushSignals::Done);
             }
@@ -130,26 +131,26 @@ impl Process {
         value: Term,
     ) -> Result<Term, VmError> {
         use crate::receive::{FS_FLUSHED_SIGS, FS_FLUSHING_SIGS};
-        if self.inbox.flags & FS_FLUSHED_SIGS != 0 {
-            debug_assert!(self.inbox.flags & FS_FLUSHING_SIGS != 0);
-            self.inbox.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
+        if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
+            debug_assert!(*self.inbox.flags_mut() & FS_FLUSHING_SIGS != 0);
+            *self.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
             self.set_gc_enabled(true);
             return Ok(value);
         }
-        if self.inbox.flags & FS_FLUSHING_SIGS == 0 {
+        if *self.inbox.flags_mut() & FS_FLUSHING_SIGS == 0 {
             let flags = if from.is_pid() || from.is_port() {
                 ERTS_PROC_SIG_FLUSH_FLG_FROM_ID
             } else {
                 ERTS_PROC_SIG_FLUSH_FLG_FROM_ALL
             };
             self.erts_proc_sig_init_flush_signals(ctx, flags, from);
-            if self.inbox.flags & FS_FLUSHED_SIGS != 0 {
-                self.inbox.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
+            if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
+                *self.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
                 self.set_gc_enabled(true);
                 return Ok(value);
             }
         }
-        debug_assert!(self.inbox.flags & FS_FLUSHING_SIGS != 0);
+        debug_assert!(*self.inbox.flags_mut() & FS_FLUSHING_SIGS != 0);
         let mut reds_left = self.heap.abi.fcalls;
         while reds_left > 0 {
             let mut sreds = reds_left;
@@ -157,8 +158,8 @@ impl Process {
             let _ = self.handle_incoming(ctx, &mut sreds, max, true)?;
             super::executor::bump_fcalls(self, sreds);
             Self::erts_bif_chk_exited(self, ctx)?;
-            if self.inbox.flags & FS_FLUSHED_SIGS != 0 {
-                self.inbox.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
+            if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
+                *self.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
                 self.set_gc_enabled(true);
                 return Ok(value);
             }
@@ -341,7 +342,7 @@ impl Process {
         max_reds: i32,
         local_only: bool,
     ) -> Result<bool, VmError> {
-        if !local_only && self.inbox.flags & crate::receive::FS_FLUSHING_SIGS == 0 {
+        if !local_only && *self.inbox.flags_mut() & crate::receive::FS_FLUSHING_SIGS == 0 {
             let state = ctx.proc_state().load(Ordering::Acquire);
             if state & arinsal_sched::psflg::SIG_IN_Q != 0 {
                 self.fetch_signals(ctx)?;
@@ -434,8 +435,8 @@ impl Process {
             if matches!(node.payload, Payload::Signal(Signal::Flush)) {
                 // Port of erl_proc_sig_queue.c:6853-6865 (`ERTS_SIG_Q_OP_FLUSH`): set
                 // `FS_FLUSHED_SIGS` and `goto stop`. No `cnt++`.
-                debug_assert!(self.inbox.flags & crate::receive::FS_FLUSHING_SIGS != 0);
-                self.inbox.flags |= crate::receive::FS_FLUSHED_SIGS;
+                debug_assert!(*self.inbox.flags_mut() & crate::receive::FS_FLUSHING_SIGS != 0);
+                *self.inbox.flags_mut() |= crate::receive::FS_FLUSHED_SIGS;
                 break Ok(self.sig_cont_empty());
             }
             if !node.is_lazy() && !matches!(node.payload, Payload::Signal(_)) {

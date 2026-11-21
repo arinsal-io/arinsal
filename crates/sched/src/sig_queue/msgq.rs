@@ -15,7 +15,9 @@
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
+use super::raw::{self, PrivQInner};
 use super::{Iter, IterMut, OwnedSignal, SignalNode, SignalQueue};
+use arinsal_term::ErtsSignalPrivQueues;
 
 /// A `next` field: `&first` or `&node.next` (`ErtsMessage **`).
 type NextPtr<T> = *mut Option<NonNull<SignalNode<T>>>;
@@ -202,20 +204,17 @@ impl<T> PartialEq for YieldAdjMsgQ<T> {
 impl<T> Eq for YieldAdjMsgQ<T> {}
 
 /// The message queue (`sig_qs.first`/`last`/`save`/`mq_len`).
-#[repr(C)]
+///
+/// The words live in `ErtsSignalPrivQueues` of the process prefix once bound, or in
+/// a heap block until then. A handle, not a second copy of the list.
 pub struct MessageQueueList<T> {
-    first: Option<NonNull<SignalNode<T>>>,
-    /// `sig_qs.last`: the `next` field of the last node, `&first` when empty.
-    last: NextPtr<T>,
-    /// `sig_qs.save`: the `next` field pointing at the message a receive looks at next.
-    save: NextPtr<T>,
-    /// `sig_qs.mq_len`.
-    len: usize,
+    bound: *mut ErtsSignalPrivQueues,
+    owned: Option<Box<ErtsSignalPrivQueues>>,
     _values: PhantomData<T>,
 }
 
 // SAFETY: the list owns its nodes like a `Vec` owns its values; `last` and `save` only name
-// fields of the list or of its nodes.
+// fields of the list or of its nodes. `bound` is either null or the process prefix.
 unsafe impl<T: Send> Send for MessageQueueList<T> {}
 
 impl<T> Default for MessageQueueList<T> {
@@ -223,10 +222,8 @@ impl<T> Default for MessageQueueList<T> {
     /// `last = save = &first`.
     fn default() -> Self {
         Self {
-            first: None,
-            last: std::ptr::null_mut(),
-            save: std::ptr::null_mut(),
-            len: 0,
+            bound: std::ptr::null_mut(),
+            owned: Some(Box::new(ErtsSignalPrivQueues::default())),
             _values: PhantomData,
         }
     }
@@ -234,7 +231,7 @@ impl<T> Default for MessageQueueList<T> {
 
 impl<T> Drop for MessageQueueList<T> {
     fn drop(&mut self) {
-        let mut node = self.first.take();
+        let mut node = self.q_mut().first.take();
         while let Some(current) = node {
             // SAFETY: the list owned the node, which came from `OwnedSignal::into_raw`; a marker
             // node is the block's and is only unlinked.
@@ -249,85 +246,124 @@ impl<T> Drop for MessageQueueList<T> {
 }
 
 impl<T> MessageQueueList<T> {
-    /// Byte offset of `first` (`sig_qs.first`) in the queue. The layout does not depend on
-    /// `T`: every field is a pointer or a word.
-    pub const FIRST_OFFSET: usize = std::mem::offset_of!(MessageQueueList<T>, first);
-    /// Byte offset of `last` (`sig_qs.last`).
-    pub const LAST_OFFSET: usize = std::mem::offset_of!(MessageQueueList<T>, last);
-    /// Byte offset of `save` (`sig_qs.save`), which generated code loads to peek the message
-    /// a receive looks at next.
-    pub const SAVE_OFFSET: usize = std::mem::offset_of!(MessageQueueList<T>, save);
-    /// Byte offset of `len` (`sig_qs.mq_len`).
-    pub const LEN_OFFSET: usize = std::mem::offset_of!(MessageQueueList<T>, len);
+    fn q(&self) -> &PrivQInner<T> {
+        raw::privq_inner(self.qs())
+    }
+
+    fn q_mut(&mut self) -> &mut PrivQInner<T> {
+        raw::privq_inner_mut(self.qs_mut())
+    }
+
+    fn qs(&self) -> *const ErtsSignalPrivQueues {
+        if !self.bound.is_null() {
+            self.bound
+        } else {
+            self.owned
+                .as_deref()
+                .map(|qs| qs as *const ErtsSignalPrivQueues)
+                .unwrap_or(std::ptr::null())
+        }
+    }
+
+    fn qs_mut(&mut self) -> *mut ErtsSignalPrivQueues {
+        if !self.bound.is_null() {
+            self.bound
+        } else {
+            self.owned
+                .as_deref_mut()
+                .map(|qs| qs as *mut ErtsSignalPrivQueues)
+                .unwrap_or(std::ptr::null_mut())
+        }
+    }
+
+    /// Bind this handle to live `c_p->sig_qs` in the process prefix.
+    pub fn bind(&mut self, qs: &mut ErtsSignalPrivQueues) {
+        debug_assert!(
+            self.is_empty(),
+            "bind_erts_prefix only on an empty message queue"
+        );
+        self.owned = None;
+        self.bound = qs;
+    }
+
+    /// `sig_qs.flags`.
+    pub fn flags(&self) -> u32 {
+        *raw::privq_flags(self.qs())
+    }
+
+    /// `sig_qs.flags`, mutably.
+    pub fn flags_mut(&mut self) -> &mut u32 {
+        raw::privq_flags_mut(self.qs_mut())
+    }
 
     /// Anchor the queue where it stays: `last = save = &first`.
     // Port of erts/emulator/beam/erl_process.c:12723-12727 (erl_create_process), OTP-29.1.1.
     pub fn init_in_place(&mut self) {
-        debug_assert!(self.first.is_none(), "a queue is anchored while empty");
-        self.last = &raw mut self.first;
-        self.save = &raw mut self.first;
+        debug_assert!(self.q().first.is_none(), "a queue is anchored while empty");
+        let first = std::ptr::addr_of_mut!(self.q_mut().first);
+        let q = self.q_mut();
+        q.last = first;
+        q.save = first;
     }
 
     #[inline(always)]
     fn debug_check_anchor(&self) {
+        let q = self.q();
         debug_assert!(
-            !self.last.is_null() && (self.first.is_some() || std::ptr::eq(self.last, &self.first)),
+            !q.last.is_null() && (q.first.is_some() || std::ptr::eq(q.last, &q.first)),
             "message queue used unanchored or after a move"
         );
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        self.q().len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.first.is_none()
+        self.q().first.is_none()
     }
 
     /// `erts_msgq_peek_msg`: the message at the save pointer.
     #[inline(always)]
     pub fn peek(&self) -> Option<&T> {
         self.debug_check_anchor();
-        // SAFETY: `save` names `first` or the `next` of a node of this list.
-        let node = unsafe { *self.save }?;
-        OwnedSignal::value_of(node)
+        OwnedSignal::value_of(raw::load_next(self.q().save)?)
     }
 
     /// The node at the save pointer, for reading its term without a borrow of the value type.
     #[inline(always)]
     pub fn peek_node(&self) -> Option<NonNull<SignalNode<T>>> {
         self.debug_check_anchor();
-        // SAFETY: as in `peek`.
-        unsafe { *self.save }
+        raw::load_next(self.q().save)
     }
 
     /// [`MessageQueueList::peek`], mutably.
     pub fn peek_mut(&mut self) -> Option<&mut T> {
         self.debug_check_anchor();
-        // SAFETY: as in `peek`, with the list borrowed exclusively.
-        let node = unsafe { *self.save }?;
-        OwnedSignal::value_mut_of(node)
+        OwnedSignal::value_mut_of(raw::load_next(self.q().save)?)
     }
 
     /// Whether the save pointer is at the first message (`save == &first`).
     pub fn save_is_first(&self) -> bool {
-        std::ptr::eq(self.save, &self.first)
+        let q = self.q();
+        std::ptr::eq(q.save, &q.first)
     }
 
     /// `erts_msgq_set_save_first`.
     #[inline(always)]
     pub fn set_save_first(&mut self) {
-        self.save = &raw mut self.first;
+        let first = std::ptr::addr_of_mut!(self.q_mut().first);
+        self.q_mut().save = first;
     }
 
     /// `erts_msgq_set_save_next`: step past the message at the save pointer.
     #[inline(always)]
     pub fn set_save_next(&mut self) {
         self.debug_check_anchor();
+        let node = raw::load_next(self.q().save).expect("set_save_next at a message");
         // SAFETY: `save` names a `next` field of this list; a message is at it.
         unsafe {
-            let node = (*self.save).expect("set_save_next at a message");
-            self.save = &raw mut (*node.as_ptr()).next;
+            self.q_mut().save = &raw mut (*node.as_ptr()).next;
         }
     }
 
@@ -335,17 +371,18 @@ impl<T> MessageQueueList<T> {
     #[inline(always)]
     pub fn set_save_end(&mut self) {
         self.debug_check_anchor();
-        self.save = self.last;
+        let last = self.q().last;
+        self.q_mut().save = last;
     }
 
     /// The last signal: the node whose `next` field `last` names (`next` is the first field of
     /// a node).
     pub fn back(&self) -> Option<&T> {
         self.debug_check_anchor();
-        self.first?;
+        self.q().first?;
         // SAFETY: a nonempty queue's `last` is the `next` field of its last node, which is at
         // offset 0 of the `#[repr(C)]` node.
-        OwnedSignal::value_of(NonNull::new(self.last.cast::<SignalNode<T>>())?)
+        OwnedSignal::value_of(NonNull::new(self.q().last.cast::<SignalNode<T>>())?)
     }
 
     /// Walk the queue once, letting `f` put a node of its own in place of each node; `last`
@@ -354,7 +391,7 @@ impl<T> MessageQueueList<T> {
     // queue is relinked in place as the walk passes it), OTP-29.1.1.
     pub fn relink_each(&mut self, mut f: impl FnMut(usize, OwnedSignal<T>) -> OwnedSignal<T>) {
         self.debug_check_anchor();
-        let mut field: NextPtr<T> = &raw mut self.first;
+        let mut field: NextPtr<T> = std::ptr::addr_of_mut!(self.q_mut().first);
         let mut index = 0;
         // SAFETY: `field` is always `first` or the `next` of a node of this list; each node is
         // unlinked before `f` owns it and the node `f` gives back is linked in its place.
@@ -371,11 +408,12 @@ impl<T> MessageQueueList<T> {
                 let new_next: NextPtr<T> = &raw mut (*new.as_ptr()).next;
                 *new_next = next;
                 *field = Some(new);
-                if std::ptr::eq(self.save, old_next) {
-                    self.save = new_next;
+                let q = self.q_mut();
+                if std::ptr::eq(q.save, old_next) {
+                    q.save = new_next;
                 }
-                if std::ptr::eq(self.last, old_next) {
-                    self.last = new_next;
+                if std::ptr::eq(q.last, old_next) {
+                    q.last = new_next;
                 }
                 field = new_next;
                 index += 1;
@@ -384,19 +422,19 @@ impl<T> MessageQueueList<T> {
     }
 
     pub fn front_mut(&mut self) -> Option<&mut T> {
-        OwnedSignal::value_mut_of(self.first?)
+        OwnedSignal::value_mut_of(self.q().first?)
     }
 
     pub fn iter(&self) -> Iter<'_, T> {
         Iter {
-            node: self.first,
+            node: self.q().first,
             _queue: PhantomData,
         }
     }
 
     pub fn iter_mut(&mut self) -> IterMut<'_, T> {
         IterMut {
-            node: self.first,
+            node: self.q().first,
             _queue: PhantomData,
         }
     }
@@ -404,7 +442,7 @@ impl<T> MessageQueueList<T> {
     /// Each message with the words of its inline data; marker nodes, which have neither, are
     /// passed.
     pub fn iter_with_fragments(&self) -> impl Iterator<Item = (&T, Option<&[u64]>)> {
-        let mut node = self.first;
+        let mut node = self.q().first;
         std::iter::from_fn(move || {
             loop {
                 let current = node?;
@@ -432,12 +470,13 @@ impl<T> MessageQueueList<T> {
         // SAFETY: `last` names the `next` field of the last node or `first`; `node` is unlinked
         // and its `next` is empty.
         unsafe {
+            let q = self.q_mut();
             match RecvMarker::of(node) {
-                Some(marker) => (*marker.as_ptr()).prev_next = self.last,
-                None => self.len += 1,
+                Some(marker) => (*marker.as_ptr()).prev_next = q.last,
+                None => q.len += 1,
             }
-            *self.last = Some(node);
-            self.last = &raw mut (*node.as_ptr()).next;
+            *q.last = Some(node);
+            q.last = &raw mut (*node.as_ptr()).next;
         }
     }
 
@@ -446,17 +485,18 @@ impl<T> MessageQueueList<T> {
     pub fn append(&mut self, other: &mut SignalQueue<T>) {
         self.debug_check_anchor();
         debug_assert_eq!(other.non_messages, 0, "the message queue holds messages");
-        let Some(other_first) = other.first.take() else {
+        let Some(other_first) = super::raw::signal_queue_first_mut(other).take() else {
             return;
         };
         let other_last = other.last.take().expect("a nonempty queue has a last node");
         // SAFETY: `last` names a `next` field of this list; `other_last` is the last node of
         // the spliced chain.
         unsafe {
-            *self.last = Some(other_first);
-            self.last = &raw mut (*other_last.as_ptr()).next;
+            let q = self.q_mut();
+            *q.last = Some(other_first);
+            q.last = &raw mut (*other_last.as_ptr()).next;
         }
-        self.len += std::mem::take(&mut other.len);
+        self.q_mut().len += std::mem::take(&mut other.len);
         other.non_messages = 0;
     }
 
@@ -472,17 +512,18 @@ impl<T> MessageQueueList<T> {
             let old_next: NextPtr<T> = &raw mut (*node.as_ptr()).next;
             let next = (*old_next).take();
             *field = next;
-            if std::ptr::eq(self.last, old_next) {
-                self.last = field;
+            let q = self.q_mut();
+            if std::ptr::eq(q.last, old_next) {
+                q.last = field;
             }
-            if std::ptr::eq(self.save, old_next) {
-                self.save = field;
+            if std::ptr::eq(q.save, old_next) {
+                q.save = field;
             }
             if let Some(marker) = next.and_then(RecvMarker::of) {
                 (*marker.as_ptr()).prev_next = field;
             }
             if RecvMarker::of(node).is_none() {
-                self.len -= 1;
+                q.len -= 1;
             }
             OwnedSignal::from_raw(node)
         }
@@ -526,22 +567,22 @@ impl<T> MessageQueueList<T> {
 
     /// `sig_qs.save`.
     pub fn save_field(&self) -> NextField<T> {
-        NextField(self.save)
+        NextField(self.q().save)
     }
 
     /// Set `sig_qs.save` to a `next` field of this list.
     pub fn set_save_field(&mut self, field: NextField<T>) {
-        self.save = field.0;
+        self.q_mut().save = field.0;
     }
 
     /// `sig_qs.last`.
     pub fn last_field(&self) -> NextField<T> {
-        NextField(self.last)
+        NextField(self.q().last)
     }
 
     /// `&sig_qs.first`.
     pub fn first_field(&mut self) -> NextField<T> {
-        NextField(&raw mut self.first)
+        NextField(std::ptr::addr_of_mut!(self.q_mut().first))
     }
 
     /// `insert_prio_q_marker`: link `marker` at `field`; `last`, `save` and the `prev_next`
@@ -557,11 +598,12 @@ impl<T> MessageQueueList<T> {
         // SAFETY: `field` is a `next` field of this list; `node` is the marker's unlinked node.
         unsafe {
             let mark_next: NextPtr<T> = &raw mut (*node.as_ptr()).next;
-            if std::ptr::eq(self.last, field.0) {
-                self.last = mark_next;
+            let q = self.q_mut();
+            if std::ptr::eq(q.last, field.0) {
+                q.last = mark_next;
             }
-            if std::ptr::eq(self.save, field.0) {
-                self.save = mark_next;
+            if std::ptr::eq(q.save, field.0) {
+                q.save = mark_next;
             }
             if let Some(next) = (*field.0).and_then(RecvMarker::of) {
                 (*next.as_ptr()).prev_next = mark_next;
@@ -589,7 +631,7 @@ impl<T> MessageQueueList<T> {
             *field = Some(node);
             marker.prev_next = &raw mut (*node.as_ptr()).next;
         }
-        self.len += 1;
+        self.q_mut().len += 1;
     }
 
     /// `remove_innerq_sig` of a marker: unlink it from the message queue at its `prev_next`;
@@ -611,8 +653,9 @@ impl<T> MessageQueueList<T> {
     #[inline]
     pub fn unlink_at_save(&mut self) -> Option<OwnedSignal<T>> {
         self.debug_check_anchor();
-        // SAFETY: `save` is a `next` field of this list, checked to point at a node.
-        unsafe { (*self.save).is_some().then(|| self.unlink_at(self.save)) }
+        let save = self.q().save;
+        // SAFETY: `save` is a `next` field of this list; `load_next` confirmed a node.
+        raw::load_next(save).map(|_| unsafe { self.unlink_at(save) })
     }
 }
 

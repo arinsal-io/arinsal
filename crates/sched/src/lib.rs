@@ -1459,6 +1459,14 @@ pub trait Task: Send + 'static {
     /// it calls. Shared access only: whatever the task mutates in it is a `Cell` or behind
     /// its own raw module, so no exclusive borrow is held while the slice runs.
     type SchedulerData: Default + 'static;
+    /// The process prefix holds `p->state` (`NativeAbi.state` at this offset from `c_p`).
+    const STATE_IN_PREFIX: bool = false;
+    /// Offset of `p->state` from `c_p` when [`Self::STATE_IN_PREFIX`].
+    const STATE_WORD_OFFSET: usize = 0;
+    /// The prefix `state` word, when [`Self::STATE_IN_PREFIX`].
+    fn state_word(&self) -> Option<&std::sync::atomic::AtomicU32> {
+        None
+    }
     /// Execute the process `c_p` cooperatively, consuming at most `budget` reductions
     /// (`p->fcalls = reds`), on the scheduler whose data is `esdp`, and store in `calls` the reductions the slice used
     /// (`REDS_IN - FCALLS` from `c_p->fcalls`, or the dirty scheduler's own count), which
@@ -1476,19 +1484,6 @@ pub trait Task: Send + 'static {
     fn run(c_p: &mut CP<'_, Self>, esdp: &ErtsSchedulerData<Self>, budget: u32, calls: &mut u32)
     where
         Self: Sized;
-    /// The start of the slice of `c_p` as the generated `process_main` drives it
-    /// ([`erts_slice_step_c_abi`]). Returns `true` when the slice jumps to native code at
-    /// `c_p->i` (the generated loop does the jump), `false` when it ended in Rust. Only tasks
-    /// with generated code implement it.
-    ///
-    /// Port of erts/emulator/beam/jit/x86/process_main.cpp (emit_process_main: the slice
-    /// between `erts_schedule` returning and the next `schedule_next`), OTP-29.1.1.
-    fn run_step(_c_p: &mut CP<'_, Self>, _esdp: &ErtsSchedulerData<Self>) -> bool
-    where
-        Self: Sized,
-    {
-        unreachable!("run_step: only a task with generated code runs the generated process_main")
-    }
     /// The scheduler loop of a normal scheduler (erts `process_main(esdp)`). The default is
     /// the loop of beam_emu.c; a task with generated code runs its generated loop, which calls
     /// [`erts_schedule_c_abi`] at every `schedule_next`.
@@ -2206,13 +2201,25 @@ impl<T: Task> Process<T> {
     const TASK_OFFSET: usize = std::mem::offset_of!(Process<T>, cell)
         + ProcLock::<TaskCell<T>>::DATA_OFFSET
         + TaskCell::<T>::TASK_OFFSET;
+
+    /// After the task sits in this block, `Incoming::state` is `c_p->state` in the prefix.
+    fn bind_prefix_state(&mut self) {
+        let (cell, shared) = (&mut self.cell, &mut self.shared);
+        if let Some(live) = cell.get_mut().task().state_word() {
+            shared.input.bind_state(live);
+        }
+    }
 }
 
 /// Offset of the process state word (`p->state`, [`psflg`]) from the task of process type `T`,
 /// which is where generated code's `c_p` points (`offsetof(Process, state)` in erts).
 pub const fn process_state_offset<T: Task>() -> usize {
     assert!(Process::<T>::TASK_OFFSET == 0);
-    Process::<T>::STATE_OFFSET
+    if T::STATE_IN_PREFIX {
+        T::STATE_WORD_OFFSET
+    } else {
+        Process::<T>::STATE_OFFSET
+    }
 }
 
 impl<T: Task> std::ops::Deref for Process<T> {
@@ -2821,7 +2828,11 @@ impl<T: Task> ProcessTable<T> {
             |process, context| {
                 // alloc_process: the task is written straight into the allocated struct.
                 let cell = process.cell.get_mut();
-                init(context.pid, cell)
+                let result = init(context.pid, cell);
+                if result.is_ok() {
+                    process.bind_prefix_state();
+                }
+                result
             },
         ) else {
             return Err(SpawnInitError::Table(Error::Capacity));
@@ -11889,27 +11900,6 @@ pub fn erts_schedule_c_abi<T: Task>(p: *mut T, calls: i32) -> *mut T {
         task
     })
     .expect("erts_schedule runs on a normal scheduler thread")
-}
-
-/// The Rust slice of `p` (the running process, its main lock held) as the generated x86
-/// `process_main` calls it after `erts_schedule`, `copy_in_registers` and `REDS_IN`. Returns
-/// `true` when the loop jumps to the prepared `c_p->i`, `false` when the slice ended in Rust:
-/// the loop then computes `reds_used`, runs `copy_out_registers` and calls `erts_schedule`.
-/// Native code's own exits (`context_switch*`, `do_schedule`) go straight to `schedule_next`,
-/// where `erts_schedule` reads the outcome from `p->state` ([`Task::schedule_out`]).
-// Deviation (Step D of the generated_process_main plan): erts has no call between
-// `erts_schedule` and `jmp c_p->i`. Arinsal still prepares some entries and runs some
-// schedule-in work in Rust (`Task::run_step`).
-pub fn erts_slice_step_c_abi<T: Task>(p: *mut T) -> bool {
-    sched_data_key::erts_get_scheduler_data::<T, _>(|esdp| {
-        let (process, held) = proc_ref::raw::current_process_held(esdp, p);
-        let mut cell = process.cell.resume_locked(held);
-        let entered = T::run_step(&mut CP::new(&process, &mut cell), esdp);
-        // `esdp->current_process` keeps the process; its main lock stays held.
-        let _ = cell.keep_locked();
-        entered
-    })
-    .expect("the slice runs on a normal scheduler thread")
 }
 
 /// One pass of `erts_schedule`: the schedule-out of `p` when there is one, then on a normal

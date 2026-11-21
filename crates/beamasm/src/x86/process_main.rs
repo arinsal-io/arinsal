@@ -5,18 +5,11 @@
 //! `schedule_next`. A process that returns from its first function returns to the
 //! `beam_normal_exit` CP erl_create_process put at its stack bottom, which goes to
 //! `do_schedule` too.
-//!
-//! Deviation (Step D of the generated_process_main plan): between `copy_in_registers` /
-//! `REDS_IN` and `jmp c_p->i` the loop calls the Rust slice (`arinsal_slice_step`), which
-//! prepares the entry or ends the slice in Rust; an ended slice takes erts'
-//! `context_switch_simplified` tail (`reds_used`, `copy_out_registers`) into
-//! `schedule_next`. The schedule-out half is erts': `context_switch*` and `do_schedule` go
-//! to `schedule_next`, and `erts_schedule` reads the outcome from `p->state`.
 
 use arinsal_x64::enc::{CondCode, Mem, byte_ptr, dword_ptr, qword_ptr};
 
 use super::beam_asm::register::{
-    ACTIVE_CODE_IX, ARG1, ARG1D, ARG2, ARG3, ARG3D, C_P, E, FCALLS, REGISTERS, RET, RETD,
+    ACTIVE_CODE_IX, ARG1, ARG1D, ARG2, ARG3, ARG3D, C_P, E, FCALLS, REGISTERS, RET,
 };
 use super::beam_asm::{
     AsmError, ERTS_SAVE_CALLS_CODE_IX, Update, get_scheduler_reg_ref, process, process_ref,
@@ -46,7 +39,7 @@ impl BeamGlobalAssembler {
         let context_switch_simplified_local = self.asm.new_label();
         let do_schedule_local = self.asm.new_label();
         let schedule_next = self.asm.new_label();
-        let slice_ended = self.asm.new_label();
+        let copy_out = self.asm.new_label();
         let process_exit = self.label(GlobalLabels::ProcessExit);
         let dispatch_nif = self.label(GlobalLabels::DispatchNif);
         let dispatch_bif = self.label(GlobalLabels::DispatchBif);
@@ -81,7 +74,7 @@ impl BeamGlobalAssembler {
         // copy_out_registers (every do_schedule site left `c_p->arity` = 0). Arinsal's
         // copy_out_registers also ends the X file's attachment to `esdp->registers`
         // (`XRegs::copy_out`), which copy_in_registers asserts at the next schedule-in.
-        a.jmp(slice_ended)?;
+        a.jmp(copy_out)?;
 
         a.bind(context_switch_local)?;
         // Context switch, unknown arity/MFA.
@@ -120,9 +113,9 @@ impl BeamGlobalAssembler {
             a.bind(not_exiting)?;
         }
 
-        // The tail of context_switch_simplified; also where a slice the Rust slice ended
-        // continues (module documentation), with FCALLS reloaded from `p->fcalls`.
-        a.bind(slice_ended)?;
+        // The tail of context_switch_simplified; also where do_schedule continues (see the
+        // deviation there).
+        a.bind(copy_out)?;
         {
             // Figure out reds_used. def_arg_reg[5] = REDS_IN.
             a.emit(|e| e.mov_rm(ARG3, def_arg_reg5))?;
@@ -187,19 +180,6 @@ impl BeamGlobalAssembler {
             // Setup reduction counting.
             a.emit(|e| e.mov_rm(FCALLS, process_ref(process::FCALLS, 4)))?;
             a.emit(|e| e.mov_mr(def_arg_reg5, FCALLS.r64()))?;
-
-            // The Rust slice starts (module documentation).
-            let enter = a.new_label();
-            a.emit(|e| e.mov_rr(ARG1, C_P))?;
-            a.runtime_call(addr(super::rt::arinsal_slice_step as *const ()))?;
-            a.emit(|e| e.test_rr(RETD, RETD))?;
-            a.short_jcc(CondCode::NE, enter)?;
-            // The slice ended in Rust: it may have charged reductions to `p->fcalls`.
-            a.emit(|e| e.mov_rm(FCALLS, process_ref(process::FCALLS, 4)))?;
-            a.jmp(slice_ended)?;
-            a.bind(enter)?;
-            // The Rust slice may have charged reductions to `p->fcalls` before the entry.
-            a.emit(|e| e.mov_rm(FCALLS, process_ref(process::FCALLS, 4)))?;
 
             // Port of jit/x86/process_main.cpp:289-300, OTP-29.1.1: `erts_psd_get(c_p,
             // ERTS_PSD_SAVED_CALLS_BUF)` then `the_active_code_index`, overridden with

@@ -32,6 +32,8 @@ pub(crate) use raw::HeldNode;
 #[repr(C)]
 pub struct SignalQueue<T> {
     first: Option<NonNull<SignalNode<T>>>,
+    /// `sig_qs.cont` of the process prefix once bound; null while this queue is standalone.
+    bound_first: *mut Option<NonNull<SignalNode<T>>>,
     last: Option<NonNull<SignalNode<T>>>,
     len: usize,
     non_messages: usize,
@@ -51,6 +53,7 @@ impl<T> Default for SignalQueue<T> {
     fn default() -> Self {
         Self {
             first: None,
+            bound_first: std::ptr::null_mut(),
             last: None,
             len: 0,
             non_messages: 0,
@@ -79,12 +82,21 @@ impl<T: std::fmt::Debug> std::fmt::Debug for SignalQueue<T> {
 }
 
 impl<T> SignalQueue<T> {
+    /// Bind `first` to `c_p->sig_qs.cont` in the process prefix.
+    pub fn bind(&mut self, qs: &mut arinsal_term::ErtsSignalPrivQueues) {
+        debug_assert!(
+            self.is_empty(),
+            "bind_erts_prefix only on an empty middle queue"
+        );
+        self.bound_first = std::ptr::addr_of_mut!(qs.cont).cast::<Option<NonNull<SignalNode<T>>>>();
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.first.is_none()
+        raw::signal_queue_first(self).is_none()
     }
 
     /// Non-message signals in the queue.
@@ -96,21 +108,21 @@ impl<T> SignalQueue<T> {
     /// half queued as the signal itself, which has no value to lend before it is taken out).
     pub fn front(&self) -> Option<&T> {
         // The queue owns its nodes; the borrow of the queue covers the node.
-        OwnedSignal::value_of(self.first?)
+        OwnedSignal::value_of(raw::signal_queue_first(self)?)
     }
 
     /// [`SignalQueue::front`], mutably.
     pub fn front_mut(&mut self) -> Option<&mut T> {
         // As in `front`, with the queue borrowed exclusively.
-        OwnedSignal::value_mut_of(self.first?)
+        OwnedSignal::value_mut_of(raw::signal_queue_first(self)?)
     }
 
     /// Unlink the first node.
     fn pop_front_node(&mut self) -> Option<NonNull<SignalNode<T>>> {
-        let first = self.first?;
+        let first = raw::signal_queue_first_mut(self).take()?;
         // SAFETY: `first` is a node this queue owns.
         let next = unsafe { (*first.as_ptr()).next.take() };
-        self.first = next;
+        *raw::signal_queue_first_mut(self) = next;
         if next.is_none() {
             self.last = None;
         }
@@ -121,13 +133,13 @@ impl<T> SignalQueue<T> {
     /// Append the whole of `other`, leaving it empty (the splice of erts_proc_sig_fetch__ and
     /// enqueue_signals: `*last = first; last = other_last`).
     pub fn append(&mut self, other: &mut Self) {
-        let Some(other_first) = other.first.take() else {
+        let Some(other_first) = raw::signal_queue_first_mut(other).take() else {
             return;
         };
         match self.last {
             // SAFETY: `last` is a node this queue owns, and has no successor.
             Some(last) => unsafe { (*last.as_ptr()).next = Some(other_first) },
-            None => self.first = Some(other_first),
+            None => *raw::signal_queue_first_mut(self) = Some(other_first),
         }
         self.last = other.last.take();
         self.len += std::mem::take(&mut other.len);
@@ -136,14 +148,14 @@ impl<T> SignalQueue<T> {
 
     pub fn iter(&self) -> Iter<'_, T> {
         Iter {
-            node: self.first,
+            node: raw::signal_queue_first(self),
             _queue: PhantomData,
         }
     }
 
     pub fn iter_mut(&mut self) -> IterMut<'_, T> {
         IterMut {
-            node: self.first,
+            node: raw::signal_queue_first(self),
             _queue: PhantomData,
         }
     }
@@ -157,7 +169,7 @@ impl<T: InSignal> SignalQueue<T> {
         match self.last {
             // SAFETY: `last` is a node this queue owns, and has no successor.
             Some(last) => unsafe { (*last.as_ptr()).next = Some(node) },
-            None => self.first = Some(node),
+            None => *raw::signal_queue_first_mut(self) = Some(node),
         }
         self.last = Some(node);
         self.len += 1;

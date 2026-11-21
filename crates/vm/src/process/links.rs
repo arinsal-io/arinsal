@@ -249,8 +249,8 @@ impl Process {
                 Payload::Signal(Signal::DistSpawnReply(shared)) => spawn_replies.push(shared),
                 // Port of erl_proc_sig_queue.c:7439-7443 (`ERTS_SIG_Q_OP_FLUSH` while exiting).
                 Payload::Signal(Signal::Flush) => {
-                    debug_assert!(self.inbox.flags & crate::receive::FS_FLUSHING_SIGS != 0);
-                    self.inbox.flags |= crate::receive::FS_FLUSHED_SIGS;
+                    debug_assert!(*self.inbox.flags_mut() & crate::receive::FS_FLUSHING_SIGS != 0);
+                    *self.inbox.flags_mut() |= crate::receive::FS_FLUSHED_SIGS;
                 }
                 _ => {}
             }

@@ -34,6 +34,7 @@ fn number_to_double(term: Term) -> Result<f64, VmError> {
 }
 
 fn float_result(process: &mut Process, value: f64) -> Result<Term, VmError> {
+    // Port of erts/emulator/sys/unix/erl_unix_sys.h (`ERTS_FP_ERROR_THOROUGH`): `!isfinite`.
     if !value.is_finite() {
         return Err(badarith());
     }
@@ -49,6 +50,7 @@ fn math_call_1(
     function: fn(f64) -> f64,
     argument: Term,
 ) -> Result<Term, VmError> {
+    // Port of erts/emulator/sys/unix/erl_unix_sys.h (`ERTS_FP_CHECK_INIT`): a no-op on Unix.
     let value = number_to_double(argument)?;
     float_result(process, function(value))
 }
@@ -179,4 +181,43 @@ binary_bifs! {
     atan2_2 => math_atan2_2, raw::atan2;
     pow_2 => math_pow_2, raw::pow;
     fmod_2 => math_fmod_2, raw::fmod;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arinsal_bifs::ProcessHeapHandle;
+
+    type UnaryBif = extern "C" fn(*mut ProcessHeader, *mut u64, u64) -> u64;
+
+    fn call_unary(function: UnaryBif, value: f64) -> u64 {
+        let mut process = Process::new();
+        let argument = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+            .float(value)
+            .unwrap();
+        let mut regs = [crate::native_hooks::raw(argument)];
+        function(
+            std::ptr::from_mut(&mut process).cast(),
+            regs.as_mut_ptr(),
+            0,
+        )
+    }
+
+    #[test]
+    fn math_call_rejects_nonfinite_like_erts_fp_error_thorough() {
+        // OTP cannot inject inf/NaN through ETF (`binary_to_term` rejects them), so the
+        // `ERTS_FP_ERROR_THOROUGH` arm is exercised here with a heap float, as `GET_DOUBLE` does.
+        for (function, value) in [
+            (cos_1 as UnaryBif, f64::INFINITY),
+            (sin_1 as UnaryBif, f64::NEG_INFINITY),
+            (cos_1 as UnaryBif, f64::NAN),
+            (sin_1 as UnaryBif, f64::NAN),
+        ] {
+            assert_eq!(
+                call_unary(function, value),
+                arinsal_term::THE_NON_VALUE,
+                "math of {value:?} must be BADARITH / THE_NON_VALUE"
+            );
+        }
+    }
 }

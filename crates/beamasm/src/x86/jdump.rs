@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// The directory holding the `.asm` files of one `erl +JDdump true` boot, plus `atoms.bin`
 /// dumped from that same process after boot (so `i_get_hash` / map hashes match the dumps).
 /// Shared by all test processes: the first one dumps into a private directory and renames
-/// it into place. `None` without `erl`.
+/// it into place. `None` without `erl`. Extra stdlib modules (`compile`, …) are loaded in
+/// the same node when this cache is rebuilt so their dumps share `atoms.bin`.
 fn dump_dir() -> Option<&'static PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
@@ -19,9 +20,11 @@ fn dump_dir() -> Option<&'static PathBuf> {
         }
         let private = dir.with_file_name(format!("x86-jdump-otp29-{}", std::process::id()));
         std::fs::create_dir_all(&private).ok()?;
-        // Boot modules are dumped while they load; the eval then writes every atom in index
-        // order. Extra eval atoms intern after those dumps, at the end of the table.
+        // Boot modules are dumped while they load. Extra stdlib/kernel modules are loaded
+        // in this same node so their dumps share the atoms.bin written afterwards.
         let eval = "erts_debug:set_internal_state(available_internal_state,true),\
+                    lists:foreach(fun(M)-> code:ensure_loaded(M) end,\
+                      [compile, gen_statem, ets, maps]),\
                     N=erlang:system_info(atom_count),\
                     {ok,Fd}=file:open(\"atoms.bin\",[write,raw,binary]),\
                     lists:foreach(fun(I)->\
@@ -49,7 +52,9 @@ fn dump_dir() -> Option<&'static PathBuf> {
 }
 
 fn dump_dir_ready(dir: &Path) -> bool {
-    dir.join("beam_asm_global.asm").exists() && dir.join("atoms.bin").exists()
+    dir.join("beam_asm_global.asm").exists()
+        && dir.join("atoms.bin").exists()
+        && dir.join("compile.asm").exists()
 }
 
 /// Atom names of [`dump_dir`]'s `erl` process, in index order (`atom.c` slot `i`).
@@ -738,6 +743,45 @@ pub(crate) fn erts_to_arinsal(line: &str) -> String {
     asmjit_compact_qword_cmp(&line).unwrap_or(line)
 }
 
+/// GNU `as` 2.46 may ignore `{disp32}` ("pseudo prefix ahead of label") and emit `jcc rel8`
+/// when the target is in reach. asmjit unbound / `a.long_().jcc` jumps are always rel32.
+fn asmjit_rel32_jump(line: &str) -> Option<Vec<String>> {
+    let rest = line.strip_prefix("{disp32} ")?;
+    let (op, target) = rest.split_once(' ')?;
+    if target.is_empty() || target.contains(' ') {
+        return None;
+    }
+    let opcode: &[u8] = match op {
+        "jmp" => &[0xe9],
+        "jo" => &[0x0f, 0x80],
+        "jno" => &[0x0f, 0x81],
+        "jb" | "jc" | "jnae" => &[0x0f, 0x82],
+        "jae" | "jnb" | "jnc" => &[0x0f, 0x83],
+        "je" | "jz" => &[0x0f, 0x84],
+        "jne" | "jnz" => &[0x0f, 0x85],
+        "jbe" | "jna" => &[0x0f, 0x86],
+        "ja" | "jnbe" => &[0x0f, 0x87],
+        "js" => &[0x0f, 0x88],
+        "jns" => &[0x0f, 0x89],
+        "jp" | "jpe" => &[0x0f, 0x8a],
+        "jnp" | "jpo" => &[0x0f, 0x8b],
+        "jl" | "jnge" => &[0x0f, 0x8c],
+        "jge" | "jnl" => &[0x0f, 0x8d],
+        "jle" | "jng" => &[0x0f, 0x8e],
+        "jg" | "jnle" => &[0x0f, 0x8f],
+        _ => return None,
+    };
+    let bytes = opcode
+        .iter()
+        .map(|byte| format!("{byte:#04x}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(vec![
+        format!(".byte {bytes}"),
+        format!(".long {target} - . - 4"),
+    ])
+}
+
 fn parse_dump_imm(text: &str) -> Option<i64> {
     if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         i64::from_str_radix(hex, 16).ok()
@@ -950,12 +994,15 @@ fn counted_dot_byte_len(line: &str) -> Option<usize> {
     (n > 0).then_some(n)
 }
 
-/// GNU `as` `.balign` uses a different NOP mix than asmjit's `kOptimizedAlign` (6-byte pad is
-/// `90 0F 1F 44 00 00` vs asmjit `66 0F 1F 44 00 00`; 3-byte `align 4` is `90 66 90` vs
-/// `0F 1F 00`). Replace aligns while the offset is known from `.byte` / `nop` / labels.
-fn rewrite_align_directives(lines: &mut [String], mut offset: usize) {
+/// GNU `as` `.balign` uses a different NOP mix than asmjit's `kOptimizedAlign` after `jmp`
+/// / `add` (`90 90` vs `66 90`; `90 66 90` vs `0F 1F 00`). Replace aligns with asmjit NOPs
+/// once the offset is known from `.byte` / `.long` / `nop` / labels, recovering the offset
+/// with GNU `as` of the prefix when an earlier untracked instruction broke the walk.
+fn rewrite_align_directives(lines: &mut [String], start: usize) {
+    let mut offset = start;
     let mut tracking = true;
-    for line in lines {
+    for index in 0..lines.len() {
+        let line = lines[index].clone();
         if line.is_empty() || line.ends_with(':') || line.starts_with('#') {
             continue;
         }
@@ -971,28 +1018,66 @@ fn rewrite_align_directives(lines: &mut [String], mut offset: usize) {
             }
             continue;
         }
-        if let Some(align) = parse_align_directive(line) {
+        if let Some(align) = parse_align_directive(&line) {
             if !tracking {
-                continue;
+                let mut prefix = Vec::new();
+                if start != 0 {
+                    prefix.push(format!(".fill {start}, 1, 0"));
+                }
+                prefix.extend(lines[..index].iter().map(|line| sizing_line(line)));
+                match gnu_as(&prefix) {
+                    Some(bytes) => {
+                        offset = bytes.len();
+                        tracking = true;
+                    }
+                    None => continue,
+                }
             }
             let padding = (align - offset % align) % align;
             offset += padding;
-            *line = asmjit_align_nop_bytes(padding);
+            lines[index] = asmjit_align_nop_bytes(padding);
             continue;
         }
         if !tracking {
             continue;
         }
-        if line.as_str() == "nop" {
+        if line == "nop" {
             offset += 1;
             continue;
         }
-        if let Some(len) = counted_dot_byte_len(line) {
+        if let Some(len) = counted_dot_byte_len(&line) {
             offset += len;
+            continue;
+        }
+        if line.starts_with(".long ") {
+            offset += 4;
             continue;
         }
         tracking = false;
     }
+}
+
+/// A dump line whose assembled size matches the original, without undefined labels.
+fn sizing_line(line: &str) -> String {
+    if line.starts_with(".long ") {
+        return ".byte 0x00, 0x00, 0x00, 0x00".into();
+    }
+    if let Some((dst, _)) = line
+        .strip_prefix("lea ")
+        .and_then(|rest| rest.split_once(", "))
+        && (line.contains("ptr [rip") || line.contains("ptr [L") || line.contains("ptr [label_"))
+    {
+        return format!("lea {dst}, [rip + 0]");
+    }
+    // `short jmp L` becomes `jmp L` in `erts_to_arinsal`; GNU `as` of a prefix cannot see L.
+    if let Some((op, target)) = line.split_once(' ')
+        && op.starts_with('j')
+        && !target.contains(' ')
+        && is_reloc_code_target(target)
+    {
+        return ".byte 0xeb, 0x00".into();
+    }
+    line.to_string()
 }
 
 /// A dump branch target whose rel32 depends on code layout outside this snippet.
@@ -1318,6 +1403,7 @@ fn dump_first_mismatch(
                 branch_placeholder(&op, fill)
             })
             .map(|line| asmjit_encode_alu_imm(&line).unwrap_or(line))
+            .flat_map(|line| asmjit_rel32_jump(&line).unwrap_or_else(|| vec![line]))
             .collect()
     };
     let mismatch_at = |all_near: bool, short_external: bool| -> Option<Option<usize>> {
@@ -1609,6 +1695,38 @@ mod tests {
             seen.contains(&0) && seen.contains(&256),
             "dumps must mention common.id and catches: {seen:?}"
         );
+    }
+
+    #[test]
+    fn rel32_jump_is_explicit_bytes_and_disp() {
+        similar_asserts::assert_eq!(
+            asmjit_rel32_jump("{disp32} jnz label_274").unwrap(),
+            vec![
+                ".byte 0x0f, 0x85".to_string(),
+                ".long label_274 - . - 4".to_string(),
+            ]
+        );
+        similar_asserts::assert_eq!(
+            asmjit_rel32_jump("{disp32} jmp L800").unwrap(),
+            vec![".byte 0xe9".to_string(), ".long L800 - . - 4".to_string(),]
+        );
+        assert!(asmjit_rel32_jump("jnz label_274").is_none());
+    }
+
+    #[test]
+    fn align_after_untracked_instruction_uses_asmjit_nops() {
+        let Some(_) = gnu_as(&[]) else {
+            eprintln!("skipping: GNU binutils unavailable");
+            return;
+        };
+        // start≡2, `mov rbp, rsp` (3) + `add rsp, 16` (4) → offset 9 ≡ 1, 3-byte asmjit NOP.
+        let mut lines = vec![
+            "mov rbp, rsp".into(),
+            ".byte 0x48, 0x83, 0xc4, 0x10".into(),
+            ".balign 4".into(),
+        ];
+        rewrite_align_directives(&mut lines, 2);
+        similar_asserts::assert_eq!(lines[2], asmjit_align_nop_bytes(3));
     }
 
     #[test]

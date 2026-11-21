@@ -22,6 +22,8 @@ static BEAM_EXCEPTION_TRACE: AtomicUsize = AtomicUsize::new(0);
 static BEAM_RETURN_TRACE: AtomicUsize = AtomicUsize::new(0);
 static BEAM_RETURN_TO_TRACE: AtomicUsize = AtomicUsize::new(0);
 static BEAM_CALL_TRACE_RETURN: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "x86_64")]
+static BEAM_CONTINUE_EXIT: AtomicUsize = AtomicUsize::new(0);
 
 /// The code pointers `beamasm_init` of a backend publishes (beam_jit_main.cpp:373-397).
 pub(crate) struct BeamCodePtrs {
@@ -98,6 +100,14 @@ pub(crate) fn publish(ptrs: &BeamCodePtrs) {
 /// `beam_run_process`: where a process scheduled in for the first time enters `apply/3`.
 pub(crate) fn beam_run_process() -> usize {
     BEAM_RUN_PROCESS.load(Ordering::Relaxed)
+}
+
+/// `beam_continue_exit`: where a process whose exit yielded (`p->u.terminate`) resumes; it
+/// calls `erts_continue_exit_process` and goes to `do_schedule`.
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:59 (beam_continue_exit), OTP-29.1.1.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn beam_continue_exit() -> usize {
+    BEAM_CONTINUE_EXIT.load(Ordering::Relaxed)
 }
 
 /// `beam_normal_exit`: the continuation pointer at the bottom of every process stack
@@ -247,6 +257,13 @@ mod x86 {
             return;
         }
         let get = |label| jit.bga.get_ptr(label).unwrap_or(0);
+        // `beam_continue_exit` is the `continue_exit/0` stub of `erts_beamasm`
+        // (beam_jit_main.cpp:327-381).
+        assert_ne!(
+            jit.stubs.continue_exit, 0,
+            "beamasm_init: beam_continue_exit"
+        );
+        super::BEAM_CONTINUE_EXIT.store(jit.stubs.continue_exit, super::Ordering::Relaxed);
         super::publish(&super::BeamCodePtrs {
             // `beam_run_process` is code of the `erts_beamasm` stub module, which
             // beamasm_init emits after `bga` (beam_jit_main.cpp:327-381).
