@@ -170,6 +170,13 @@ pub(crate) fn later_data<'a, T>(data: *mut ()) -> &'a T {
     unsafe { &*data.cast() }
 }
 
+/// Mutable `later_data` of a later-op callback (`smp_bp_finisher` writes `finish_bp`).
+pub(crate) fn later_data_mut<'a, T>(data: *mut ()) -> &'a mut T {
+    debug_assert!(!data.is_null());
+    // SAFETY: as `later_data`; `func` is the unique mutator until it returns.
+    unsafe { &mut *data.cast() }
+}
+
 /// `erts_bin_release` of a `Binary *` stored as later-op `data`.
 pub(crate) fn magic_from_later_data(data: *mut ()) -> arinsal_term::MagicBin {
     debug_assert!(!data.is_null());

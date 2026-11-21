@@ -53,7 +53,34 @@ pub(crate) extern "C" fn erts_internal_gather_carrier_info_1(
 /// waits for the answer.
 // Port of erts/emulator/beam/erl_bif_info.c (erts_bif_info_init: is_process_alive_trap),
 // OTP-29.1.1.
-const IS_PROCESS_ALIVE_TRAP: &str = "erts_internal:is_process_alive/1";
+static IS_PROCESS_ALIVE_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static GATHER_SYSTEM_CHECK_RESULT_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+
+/// Initialize the exported continuations owned by `erts_bif_info_init`.
+// Port of erts/emulator/beam/erl_bif_info.c:6462-6465, OTP-29.1.1.
+pub(crate) fn init_trap_exports() {
+    crate::bif_traps::init_export_ref(
+        &IS_PROCESS_ALIVE_TRAP,
+        "erts_internal",
+        "is_process_alive",
+        1,
+    );
+    crate::bif_traps::init_export_ref(
+        &GATHER_SYSTEM_CHECK_RESULT_TRAP,
+        "erts_internal",
+        "gather_system_check_result",
+        1,
+    );
+}
+
+fn is_process_alive_trap_export() -> &'static arinsal_term::ExportEntry {
+    IS_PROCESS_ALIVE_TRAP
+        .get()
+        .copied()
+        .expect("is_process_alive trap export initialized by erl_init")
+}
 
 /// `ERTS_MONOTONIC_TIME_START_EXTERNAL`, the lower bound of external monotonic time.
 // Port of erts/emulator/beam/erl_time.h (ERTS_MONOTONIC_TIME_START_EXTERNAL), OTP-29.1.1.
@@ -134,10 +161,9 @@ pub(crate) extern "C" fn is_process_alive_1(c_p: *mut ProcessHeader, reg: *mut u
 /// `BIF_TRAP1(is_process_alive_trap, BIF_P, BIF_ARG_1)`.
 #[cold]
 #[inline(never)]
-fn alive_trap(process: &mut crate::Process, pid: Term) -> VmError {
+fn alive_trap(_process: &mut crate::Process, pid: Term) -> VmError {
     VmError::TrapExport(crate::ExportTrap::new(
-        process,
-        IS_PROCESS_ALIVE_TRAP,
+        is_process_alive_trap_export(),
         vec![pid],
     ))
 }
@@ -903,8 +929,10 @@ fn erts_system_check_request(
             }
         });
     Err(VmError::TrapExport(crate::ExportTrap::new(
-        process,
-        "erts_internal:gather_system_check_result/1",
+        GATHER_SYSTEM_CHECK_RESULT_TRAP
+            .get()
+            .copied()
+            .expect("system check result trap initialized by erl_init"),
         vec![reference],
     )))
 }

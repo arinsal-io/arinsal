@@ -191,15 +191,8 @@ impl LoaderEnv for X86LoaderEnv<'_> {
             .ok_or_else(|| format!("import index {index} is out of range"))
     }
 
-    // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:912 (emit_call_bif_mfa), OTP-29.1.1:
-    // the active export of M:F/A, then its `bif_table[e->bif_number].f`.
     fn bif_mfa_function(&self, module: &str, function: &str, arity: u8) -> Result<u64, String> {
-        let entry = bif_mfa_entry(module, function, u32::from(arity))
-            .ok_or_else(|| format!("no BIF export for {module}:{function}/{arity}"))?;
-        let bif = export_dispatch(entry).map_or(0, |export| export.bif_table_function());
-        (bif != 0)
-            .then_some(bif as u64)
-            .ok_or_else(|| format!("no BIF function for {module}:{function}/{arity}"))
+        super::call_bif_mfa_function(module, function, arity)
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:691-705 (emit_send), OTP-29.1.1:

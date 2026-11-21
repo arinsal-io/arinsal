@@ -9,10 +9,10 @@ use super::esock_descriptor::{
     ErlNifBinary, ErlNifMonitor, ErlNifPid, INVALID_SOCKET, Socket,
 };
 use arinsal_etf::OwnedTerm as O;
-use arinsal_nif::{MonitoredResourcePayload, ResourceMonitors};
+use arinsal_nif::{ErlNifEnv, MonitoredResourcePayload, ResourceMonitors};
 use arinsal_term::{Term, to_owned};
 use socket2::SockRef;
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void};
 use std::mem::size_of;
 use std::os::fd::BorrowedFd;
 use std::ptr;
@@ -488,4 +488,71 @@ pub(crate) fn free_descriptor_storage(desc: &mut ESockDescriptor) {
     desc.close_env = ptr::null_mut();
     free_env(desc.meta.env);
     desc.meta.env = ptr::null_mut();
+}
+
+/// `argv[0..argc]` of a NIF call.
+pub(crate) fn args<'a>(argc: c_int, argv: *const Term) -> &'a [Term] {
+    let Ok(len) = usize::try_from(argc) else {
+        return &[];
+    };
+    if argv.is_null() || len == 0 {
+        return &[];
+    }
+    // SAFETY: the emulator passes `argc` live argument registers at `argv` for the call.
+    unsafe { std::slice::from_raw_parts(argv, len) }
+}
+
+/// A new binary of `env` holding `bytes`.
+pub(crate) fn make_binary(env: *mut ErlNifEnv, bytes: &[u8]) -> Option<Term> {
+    let mut term = Term::NIL;
+    let data = arinsal_nif::enif_make_new_binary(env, bytes.len(), &mut term);
+    if data.is_null() {
+        return None;
+    }
+    // SAFETY: enif_make_new_binary returned `bytes.len()` writable bytes at `data`.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+    Some(term)
+}
+
+/// `*priv_data = value` in a load callback.
+pub(crate) fn put_priv(priv_data: *mut *mut c_void, value: *mut c_void) {
+    if !priv_data.is_null() {
+        // SAFETY: the emulator passes a writable `void **priv_data` to the callback.
+        unsafe { priv_data.write(value) }
+    }
+}
+
+/// `esock_dtor`.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c:18445 (esock_dtor), OTP-29.1.1.
+pub(crate) extern "C" fn esock_dtor(_env: *mut ErlNifEnv, obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: a `sockets` resource holds the `ESockDescriptor` written at alloc.
+    unsafe { obj.cast::<ESockDescriptor>().drop_in_place() }
+}
+
+/// `esock_stop`.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c:18487 (esock_stop), OTP-29.1.1.
+pub(crate) extern "C" fn esock_stop(
+    _env: *mut ErlNifEnv,
+    obj: *mut c_void,
+    _fd: c_int,
+    _direct: c_int,
+) {
+    // SAFETY: a `sockets` resource holds the `ESockDescriptor` written at alloc.
+    let Some(desc) = (unsafe { obj.cast::<ESockDescriptor>().as_ref() }) else {
+        return;
+    };
+    desc.release_for_select();
+}
+
+/// `esock_down`.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c:18639 (esock_down), OTP-29.1.1.
+pub(crate) extern "C" fn esock_down(
+    _env: *mut ErlNifEnv,
+    _obj: *mut c_void,
+    _pid: *mut c_void,
+    _mon: *mut c_void,
+) {
 }

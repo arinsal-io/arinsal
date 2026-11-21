@@ -1067,6 +1067,25 @@ impl Vm {
         targets: &[(usize, &str, u8)],
         process: &Process,
     ) {
+        self.patch_trace_functions_with(
+            module_id,
+            targets,
+            &|module, function, arity| {
+                crate::trace_bp::breakpoint_kinds(process, module, function, arity)
+            },
+            &|module, function, arity| {
+                crate::trace_bp::any_breakpoint(process, module, function, arity)
+            },
+        );
+    }
+
+    fn patch_trace_functions_with(
+        &mut self,
+        module_id: usize,
+        targets: &[(usize, &str, u8)],
+        kinds: &impl Fn(&str, &str, u8) -> (bool, bool),
+        any: &impl Fn(&str, &str, u8) -> bool,
+    ) {
         let Some(module) = code_tables(erts_active_code_ix())
             .modules
             .get(module_id)
@@ -1077,8 +1096,7 @@ impl Vm {
         let mut global_patches = Vec::new();
         let mut native_patches = Vec::new();
         for (entry, function, arity) in targets {
-            let (local, global) =
-                crate::trace_bp::breakpoint_kinds(process, &module.name, function, *arity);
+            let (local, global) = kinds(&module.name, function, *arity);
             if crate::beamasm_integration::erts_code_hdr_function(module_id, *entry).is_some() {
                 native_patches.push((*function, *arity, local));
             }
@@ -1086,7 +1104,7 @@ impl Vm {
                 *function,
                 *arity,
                 global,
-                global || crate::trace_bp::any_breakpoint(process, &module.name, function, *arity),
+                global || any(&module.name, function, *arity),
             ));
         }
         crate::beamasm_integration::patch_native_breakpoints(&module.name, &native_patches);
@@ -1125,6 +1143,40 @@ impl Vm {
         process: &Process,
         functions: &[crate::trace_bp::BpFunction],
     ) {
+        self.refresh_trace_functions_with(
+            functions,
+            |module, function, arity| {
+                crate::trace_bp::breakpoint_kinds(process, module, function, arity)
+            },
+            |module, function, arity| {
+                crate::trace_bp::any_breakpoint(process, module, function, arity)
+            },
+        );
+    }
+
+    /// [`refresh_trace_functions`] from `smp_bp_finisher` (`finish_bp` is node-global).
+    pub(crate) fn refresh_trace_functions_runtime(
+        &mut self,
+        runtime: &crate::process::Runtime,
+        functions: &[crate::trace_bp::BpFunction],
+    ) {
+        self.refresh_trace_functions_with(
+            functions,
+            |module, function, arity| {
+                crate::trace_bp::breakpoint_kinds_runtime(runtime, module, function, arity)
+            },
+            |module, function, arity| {
+                crate::trace_bp::any_breakpoint_runtime(runtime, module, function, arity)
+            },
+        );
+    }
+
+    fn refresh_trace_functions_with(
+        &mut self,
+        functions: &[crate::trace_bp::BpFunction],
+        kinds: impl Fn(&str, &str, u8) -> (bool, bool),
+        any: impl Fn(&str, &str, u8) -> bool,
+    ) {
         // Port of erts/emulator/beam/beam_bp.c:183-260 (erts_bp_match_functions), OTP-29.1.1:
         // each matched breakpoint carries its function entry, so refreshing it must not rescan
         // every loaded function to recover the same MFA.
@@ -1156,7 +1208,7 @@ impl Vm {
                 .iter()
                 .map(|(entry, function, arity)| (*entry, function.as_str(), *arity))
                 .collect::<Vec<_>>();
-            self.patch_trace_functions(module_id, &functions, process);
+            self.patch_trace_functions_with(module_id, &functions, &kinds, &any);
         }
     }
 

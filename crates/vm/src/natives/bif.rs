@@ -133,9 +133,12 @@ pub(crate) fn erts_bif_prep_trap(process: &mut Process, trap: &crate::ExportTrap
 /// to the BIF's own export with its own arguments, so it runs again in the next slice.
 // Port of erts/emulator/beam/bif.h (ERTS_BIF_YIELD1..4), OTP-29.1.1.
 #[cold]
-pub(crate) fn erts_bif_yield(process: &mut Process, bif: &'static str, args: &[Term]) -> VmError {
+pub(crate) fn erts_bif_yield(process: &mut Process, bif_number: usize, args: &[Term]) -> VmError {
     crate::bif_traps::vbump_all_reds(process);
-    VmError::TrapExport(crate::ExportTrap::new(process, bif, args.to_vec()))
+    VmError::TrapExport(crate::ExportTrap::new(
+        crate::bif_table::trap_export(bif_number),
+        args.to_vec(),
+    ))
 }
 
 /// `BIF_ERROR(c_p, freason)`: only `freason` (a cause is already in `fvalue`); `handle_error`
@@ -522,9 +525,7 @@ fn demonitor(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
         atoms::TRUE
     });
     if flush && !was_active {
-        return Err(crate::signals::flush_monitor_trap(
-            process, reference, result,
-        ));
+        return Err(crate::signals::flush_monitor_trap(reference, result));
     }
     Ok(result)
 }
@@ -678,8 +679,7 @@ fn process_flag(process: &mut Process, flag: Term, value: Term) -> Result<Term, 
                 // ERTS_BIF_YIELD_RETURN_X(BIF_P, old_value, am_scheduler).
                 crate::bif_traps::vbump_all_reds(process);
                 return Err(VmError::TrapExport(crate::ExportTrap::new(
-                    process,
-                    crate::natives::sys::BIF_RETURN_TRAP,
+                    crate::natives::sys::bif_return_trap_export(),
                     vec![old_value, flag],
                 )));
             }
@@ -810,7 +810,11 @@ fn erl_send(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
         Ok(Sent::NoConnect) => Ok(msg),
         // The sender is suspended on the busy port; the send is redone through the send/2
         // export once it is resumed.
-        Ok(Sent::Yield) => Err(send_yield(process, "erlang:send/2", vec![to, msg])),
+        Ok(Sent::Yield) => Err(send_yield(
+            process,
+            crate::bif_table::BIF_ERLANG_SEND_2,
+            vec![to, msg],
+        )),
         Ok(Sent::YieldReturn) => send_yield_return(process, msg),
         Ok(Sent::YieldContinue(ctx)) => send_yield_continue(process, ctx, msg),
         Err(error) => Err(error),
@@ -878,8 +882,7 @@ pub(crate) extern "C" fn dsend_continue_trap_1(
             process.set_gc_enabled(true);
             crate::bif_traps::vbump_all_reds(process);
             Err(VmError::TrapExport(crate::ExportTrap::new(
-                process,
-                crate::natives::sys::BIF_RETURN_TRAP,
+                crate::natives::sys::bif_return_trap_export(),
                 vec![return_term, Term::atom(atoms::UNDEFINED)],
             )))
         }
@@ -893,11 +896,8 @@ pub(crate) extern "C" fn dsend_continue_trap_1(
         crate::dist::DsendContinue::Continue => {
             // BUMP_ALL_REDS(BIF_P); BIF_TRAP1(&dsend_continue_trap_export, BIF_P, BIF_ARG_1).
             process.heap.abi.fcalls = 0;
-            let mut trap = crate::ExportTrap::new(
-                process,
-                crate::bif_traps::DSEND_CONTINUE_CONTINUATION,
-                vec![context],
-            );
+            let mut trap =
+                crate::ExportTrap::new(crate::bif_traps::dsend_continue_export(), vec![context]);
             trap.gc_disabled = true;
             Err(VmError::TrapExport(trap))
         }
@@ -926,8 +926,7 @@ fn send_return(process: &mut Process, value: Term) -> Result<Term, VmError> {
 fn send_yield_return(process: &mut Process, value: Term) -> Result<Term, VmError> {
     crate::bif_traps::vbump_all_reds(process);
     Err(VmError::TrapExport(crate::ExportTrap::new(
-        process,
-        crate::natives::sys::BIF_RETURN_TRAP,
+        crate::natives::sys::bif_return_trap_export(),
         vec![value, Term::atom(atoms::UNDEFINED)],
     )))
 }
@@ -1111,7 +1110,11 @@ pub(crate) extern "C" fn send_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) 
             atoms::OK
         })),
         Ok(Sent::Yield) if opts.nosuspend => Ok(Term::atom(atoms::NOSUSPEND)),
-        Ok(Sent::Yield) => Err(send_yield(process, "erlang:send/3", vec![to, msg, list])),
+        Ok(Sent::Yield) => Err(send_yield(
+            process,
+            crate::bif_table::BIF_ERLANG_SEND_3,
+            vec![to, msg, list],
+        )),
         Ok(Sent::YieldReturn) if opts.nosuspend => Ok(Term::atom(atoms::NOSUSPEND)),
         Ok(Sent::YieldReturn) => send_yield_return(process, ok),
         Ok(Sent::YieldContinue(ctx)) => send_yield_continue(process, ctx, ok),
@@ -1127,9 +1130,12 @@ pub(crate) extern "C" fn send_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) 
 // (ERTS_BIF_PREP_YIELD2, ERTS_BIF_PREP_YIELD3), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn send_yield(process: &mut Process, export: &'static str, args: Vec<Term>) -> VmError {
+fn send_yield(process: &mut Process, bif_number: usize, args: Vec<Term>) -> VmError {
     crate::bif_traps::vbump_all_reds(process);
-    VmError::TrapExport(crate::ExportTrap::new(process, export, args))
+    VmError::TrapExport(crate::ExportTrap::new(
+        crate::bif_table::trap_export(bif_number),
+        args,
+    ))
 }
 
 /// The options `send_3` reads.

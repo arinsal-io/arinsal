@@ -19,6 +19,27 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+static ETS_REVERSE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+
+/// Initialize the ETS reverse continuation export.
+// Port of erts/emulator/beam/erl_db_tree.c (db_initialize_tree), OTP-29.1.1.
+pub(crate) fn init_trap_exports() {
+    crate::bif_traps::init_hidden_export(
+        &ETS_REVERSE_EXPORT,
+        "ets",
+        "reverse",
+        3,
+        crate::bif_table::bif!(crate::natives::erl_db::ets_reverse_3),
+    );
+}
+
+pub(crate) fn ets_reverse_export() -> &'static arinsal_term::ExportEntry {
+    ETS_REVERSE_EXPORT
+        .get()
+        .expect("ets reverse trap initialized")
+}
+
 // Only atoms of the static erts table: interning others here would give them
 // indices erts does not (erts creates e.g. `safe_fixed` only when it is used).
 static ETS_ATOMS: LazyLock<HashMap<&'static str, arinsal_term::Atom>> = LazyLock::new(|| {
@@ -1610,8 +1631,7 @@ fn delete_or_clear(
             bump_direct(process, isize::MAX);
             let state = crate::natives::erl_db::new_free_state(process, garbage)?;
             return Err(VmError::TrapExport(crate::ExportTrap::new(
-                process,
-                "ets:delete_trap/1",
+                crate::natives::erl_db::ets_delete_trap_export(),
                 vec![state],
             )));
         }
@@ -1654,8 +1674,7 @@ fn delete_or_clear(
     if !done {
         bump_direct(process, isize::MAX);
         return Err(VmError::TrapExport(crate::ExportTrap::new(
-            process,
-            "ets:internal_delete_all/2",
+            crate::bif_table::trap_export(crate::bif_table::BIF_ETS_INTERNAL_DELETE_ALL_2),
             vec![tid_term, holder],
         )));
     }
@@ -2129,7 +2148,7 @@ fn hash_select(
                         got,
                         safety,
                     )?,
-                    "ets:count_trap/1",
+                    crate::natives::erl_db::ets_count_trap_export(),
                 ),
                 (ScanPosition::Slot(slot), false) => (
                     select_chunk::hash_trap_continuation(
@@ -2141,7 +2160,7 @@ fn hash_select(
                         matches,
                         safety,
                     )?,
-                    "ets:select_trap/1",
+                    crate::natives::erl_db::ets_select_trap_export(),
                 ),
                 (ScanPosition::After(key), false) => (
                     select_chunk::tree_trap_continuation(
@@ -2153,11 +2172,10 @@ fn hash_select(
                         key,
                         matches,
                     )?,
-                    "ets:select/1",
+                    crate::bif_table::trap_export(crate::bif_table::BIF_ETS_SELECT_1),
                 ),
             };
             return Err(VmError::TrapExport(crate::ExportTrap::new(
-                process,
                 export,
                 vec![continuation],
             )));
@@ -2195,8 +2213,7 @@ fn hash_select(
             // results newest first.
             let (accum, _) = accumulated(&mut heap, accum, &cycle.results)?;
             return Err(VmError::TrapExport(crate::ExportTrap::new(
-                process,
-                "ets:reverse/3",
+                ets_reverse_export(),
                 vec![accum, Term::NIL, continuation],
             )));
         }
@@ -2543,14 +2560,13 @@ fn info_counters(
         } else {
             vec![table_arg]
         };
-        let continuation = if args.len() == 2 {
-            "ets:info/2"
+        let bif_number = if args.len() == 2 {
+            crate::bif_table::BIF_ETS_INFO_2
         } else {
-            "ets:info/1"
+            crate::bif_table::BIF_ETS_INFO_1
         };
         return Err(VmError::TrapExport(crate::ExportTrap::new(
-            process,
-            continuation,
+            crate::bif_table::trap_export(bif_number),
             trap_args,
         )));
     }

@@ -369,6 +369,9 @@ impl Runtime {
     // init_register_table, init_db, erts_init_io, erts_init_bif), OTP-29.1.1.
     pub(crate) fn erl_init_tables() -> &'static Runtime {
         let code = Arc::clone(crate::code_ix::global());
+        crate::bif_table::init_trap_exports();
+        crate::bif_traps::init_bif_c_trap_exports();
+        crate::natives::init_trap_exports();
         let port_layout = arinsal_term::ptab::port_table_layout();
         let port_ids = PtabIdRing::new(port_layout.max());
         let named_ets = Arc::new(arinsal_ets::NamedTableIndex::new());
@@ -377,7 +380,6 @@ impl Runtime {
                 crate::natives::sys::erts_statistics_origins(),
             ),
             code,
-            trap_exports: std::array::from_fn(|_| OnceLock::new()),
             dirty_signal_handlers: Mutex::new(std::collections::HashSet::new()),
             literal_collector: Mutex::new(None),
             init_process_id: OnceLock::new(),

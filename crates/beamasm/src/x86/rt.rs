@@ -1,16 +1,13 @@
-//! Audited native runtime transition core on x86-64: the native exit fragment's fixed
-//! address and the trace return addresses.
+//! Audited native runtime transition core on x86-64: the erts runtime symbols generated code
+//! calls. Trace return CPs are the `erts_beamasm` functions `beamasm_init` emits.
 //!
 //! The scheduler loop is erts' generated `process_main` (`x86::process_main`): it allocates
 //! the register file on the scheduler thread's C stack, so every `emit_enter_runtime`
 //! switches to the runtime stack with `lea rsp, [registers + runtime_stack]`, as erts.
-//!
-//! Deviation (Step D of the generated_process_main plan): the exit fragment
-//! `arinsal_enter_native_return` is a CP erts does not have. The Rust slice running inside
-//! `erts_schedule` enters functions with it as their return address and reads the exit kind
-//! `process_main` leaves in `tmp_mem[3]` ([`take_native_exit`]).
 
-use crate::{ExitReason, ProcessHeader, RUNTIME_STACK_DISP, SchedulerRegisters, tmp_mem_disp};
+use crate::ProcessHeader;
+#[cfg(test)]
+use crate::RUNTIME_STACK_DISP;
 use core::ffi::c_void;
 
 /// Code address of an erts runtime symbol for BeamAsm `runtime_call`.
@@ -25,17 +22,6 @@ pub fn addr(f: *const ()) -> usize {
 // The pointer exposes the fixed C-layout prefix; trailing BIF bookkeeping is Rust-only.
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    /// The native exit fragment (see the module documentation); forwards to the fragment
-    /// `process_main` emits.
-    pub fn arinsal_enter_native_return();
-    /// erts `beam_return_trace`: the return address of a return_trace frame.
-    pub fn arinsal_return_trace();
-    /// erts `beam_exception_trace`: the return address of an exception_trace frame.
-    pub fn arinsal_exception_trace();
-    /// erts `beam_return_to_trace`: the return address of a return_to frame.
-    pub fn arinsal_return_to_trace();
-    /// erts `beam_call_trace_return`: the return address of a call time/memory frame.
-    pub fn arinsal_call_trace_return();
     /// `Process *erts_schedule(ErtsSchedulerData *esdp, Process *p, int calls)` (VM), the
     /// call at `schedule_next` of `process_main`.
     pub fn erts_schedule(
@@ -43,30 +29,6 @@ unsafe extern "C" {
         p: *mut ProcessHeader,
         calls: i32,
     ) -> *mut ProcessHeader;
-}
-
-/// The exit of the native code `process_main` jumped to last, left in the register file at
-/// `schedule_next`; consumed.
-pub fn take_native_exit(regs: &mut SchedulerRegisters) -> ExitReason {
-    match core::mem::take(&mut regs.tmp_mem[3]) {
-        1 => ExitReason::Returned,
-        3 => ExitReason::CallUnported {
-            target_pc: regs.tmp_mem[0] as usize,
-            resume_pc: regs.tmp_mem[1] as usize,
-        },
-        _ => ExitReason::Yield,
-    }
-}
-
-/// The native exit fragment `process_main` emitted, which `arinsal_enter_native_return`
-/// jumps to.
-static PROCESS_MAIN_NATIVE_EXIT: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
-/// Publishes the native exit fragment of the emitted `process_main`
-/// (`BeamGlobalAssembler::native_exit_ptr`).
-pub fn set_process_main_labels(native_exit: usize) {
-    PROCESS_MAIN_NATIVE_EXIT.store(native_exit, core::sync::atomic::Ordering::Release);
 }
 
 // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:1136 (get_on_load_address), OTP-29.1.1.
@@ -818,99 +780,25 @@ unsafe extern "C" {
     pub fn arinsal_slice_step(c_p: *mut crate::ProcessHeader, resume: i32) -> i32;
 }
 
-/// Displacements (from `registers`) the bridge shares with native fragments and the VM, as on
-/// arm64. `tmp_mem[0..2]`: the exit target and resume address a trace hook leaves.
-const TMP_MEM0: i32 = tmp_mem_disp(0);
-const TMP_MEM1: i32 = tmp_mem_disp(1);
-/// `tmp_mem[3]`: the exit kind marker a fragment leaves before jumping to the exit fragment.
 #[cfg(test)]
-const EXIT_MARKER: i32 = tmp_mem_disp(3);
-/// `tmp_mem[4]`: the exit fragment address, for runtime error fragments.
-#[cfg(test)]
-const EXIT_FRAGMENT: i32 = tmp_mem_disp(4);
-/// `extra_tmp[0]` (former `tmp_mem[5]`): the Rust trace return hook.
-const TRACE_HOOK: i32 = tmp_mem_disp(5);
-
-const HTOP: usize = core::mem::offset_of!(ProcessHeader, htop);
 const STOP: usize = core::mem::offset_of!(ProcessHeader, stop);
-const FCALLS: usize = core::mem::offset_of!(ProcessHeader, fcalls);
 
 #[cfg(windows)]
 compile_error!("the x86-64 BeamAsm entry bridge implements the System V ABI only");
 
 // Mach-O prepends an underscore to C symbols; ELF does not.
-#[cfg(target_vendor = "apple")]
+#[cfg(all(test, target_vendor = "apple"))]
 macro_rules! asm_sym {
     ($name:literal) => {
         concat!("_", $name)
     };
 }
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(all(test, not(target_vendor = "apple")))]
 macro_rules! asm_sym {
     ($name:literal) => {
         $name
     };
 }
-
-core::arch::global_asm!(
-    // Port of erts/emulator/beam/jit/beam_jit_main.cpp:255-270 (the `erts_beamasm` trace
-    // return addresses) and jit/x86/instr_trace.cpp (emit_return_trace,
-    // emit_i_return_to_trace, emit_i_call_trace_return), OTP-29.1.1: one return address per
-    // trace frame kind, each entered by a `ret` with `E` in rsp. Each passes its kind
-    // (`TRACE_FRAME_*`) to the shared Rust hook in ARG2.
-    concat!(".global ", asm_sym!("arinsal_return_trace")),
-    concat!(asm_sym!("arinsal_return_trace"), ":"),
-    "mov esi, 0",
-    "jmp 2f",
-    concat!(".global ", asm_sym!("arinsal_exception_trace")),
-    concat!(asm_sym!("arinsal_exception_trace"), ":"),
-    "mov esi, 1",
-    "jmp 2f",
-    concat!(".global ", asm_sym!("arinsal_return_to_trace")),
-    concat!(asm_sym!("arinsal_return_to_trace"), ":"),
-    "mov esi, 2",
-    "jmp 2f",
-    concat!(".global ", asm_sym!("arinsal_call_trace_return")),
-    concat!(asm_sym!("arinsal_call_trace_return"), ":"),
-    "mov esi, 3",
-    "2:",
-    // emit_enter_runtime<eStack | eHeap | eReductions> (jit/x86/beam_asm.hpp:700-800).
-    "mov [r13 + {htop}], r15",
-    "mov [r13 + {stop}], rsp",
-    "mov [r13 + {fcalls}], r14d",
-    "lea rsp, [rbx + {runtime_stack}]",
-    "mov rdi, r13",
-    // `reg`: the hook roots and reloads the X registers through it.
-    "mov rdx, rbx",
-    "call qword ptr [rbx + {trace_hook}]",
-    // emit_leave_runtime<eStack | eHeap | eReductions> (jit/x86/beam_asm.hpp:803-850).
-    "mov rsp, [r13 + {stop}]",
-    "mov r15, [r13 + {htop}]",
-    "mov r14d, [r13 + {fcalls}]",
-    // A hook that hands the return to the scheduler leaves the exit target and resume
-    // address in tmp_mem[0..2] and returns the exit fragment; ARG2/ARG3 are free at a return.
-    "mov rsi, [rbx + {tmp_mem0}]",
-    "mov rdx, [rbx + {tmp_mem1}]",
-    "jmp rax",
-    htop = const HTOP,
-    stop = const STOP,
-    fcalls = const FCALLS,
-    runtime_stack = const RUNTIME_STACK_DISP,
-    trace_hook = const TRACE_HOOK,
-    tmp_mem0 = const TMP_MEM0,
-    tmp_mem1 = const TMP_MEM1,
-);
-
-core::arch::global_asm!(
-    // The native exit fragment's fixed address (a CP the VM recognises and native code
-    // returns to): forwards to the fragment `process_main` emits (`x86::process_main`).
-    // Deviation: erts has no such CP; see the module documentation.
-    concat!(".global ", asm_sym!("arinsal_enter_native_return")),
-    ".p2align 2",
-    concat!(asm_sym!("arinsal_enter_native_return"), ":"),
-    "jmp qword ptr [rip + {native_exit}]",
-    native_exit = sym PROCESS_MAIN_NATIVE_EXIT,
-);
 
 // Port of erts/emulator/beam/jit/x86/instr_map.cpp runtime call prototypes, OTP-29.1.1.
 unsafe extern "C" {
@@ -965,6 +853,7 @@ unsafe extern "C" {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ExitReason, SchedulerRegisters};
 
     // Runtime symbols referenced by the BIF and trace fragment byte comparisons.
     #[unsafe(no_mangle)]
@@ -1337,9 +1226,11 @@ mod tests {
     extern "C" fn erts_psd_get(_: *mut crate::ProcessHeader, _: i32) -> *mut c_void {
         core::ptr::null_mut()
     }
+    /// The slice of a test job is its one native entry: `process_main` enters it at
+    /// schedule-in and ends the slice at its schedule-out.
     #[unsafe(no_mangle)]
-    extern "C" fn arinsal_slice_step(p: *mut crate::ProcessHeader, resume: i32) -> i32 {
-        crate::x86::test_sched::arinsal_slice_step(p, resume != 0)
+    extern "C" fn arinsal_slice_step(_: *mut crate::ProcessHeader, resume: i32) -> i32 {
+        i32::from(resume == 0)
     }
     #[unsafe(no_mangle)]
     extern "C" fn erts_schedule(
@@ -1457,8 +1348,8 @@ mod tests {
         unreachable!("byte-test fixture")
     }
     #[unsafe(no_mangle)]
-    extern "C" fn erts_do_exit_process(_c_p: *mut crate::ProcessHeader, _reason: u64) {
-        unreachable!("byte-test fixture")
+    extern "C" fn erts_do_exit_process(c_p: *mut crate::ProcessHeader, reason: u64) {
+        crate::x86::test_sched::erts_do_exit_process(c_p, reason);
     }
     #[unsafe(no_mangle)]
     extern "C" fn erts_continue_exit_process(_c_p: *mut crate::ProcessHeader) {
@@ -1621,11 +1512,6 @@ mod tests {
         "add r15, 16",
         "sub r14d, 1",
         "ret",
-        concat!(asm_sym!("arinsal_x86_test_handoff"), ":"),
-        "mov qword ptr [rbx + {exit_marker}], 2",
-        "mov esi, 0x1234",
-        "mov edx, 0x5678",
-        "ret",
         concat!(asm_sym!("arinsal_x86_test_runtime_call"), ":"),
         // emit_enter_runtime<eStack>, runtime_call, emit_leave_runtime<eStack>.
         "mov [r13 + {stop}], rsp",
@@ -1636,18 +1522,11 @@ mod tests {
         "mov [rbx + 16], rax",
         "ret",
         concat!(asm_sym!("arinsal_x86_test_yield_jump"), ":"),
-        // A fragment leaving by jump: E is rsp with no CP popped.
-        "mov qword ptr [rbx + {exit_marker}], 1",
+        // A fragment scheduling out by jump: E is rsp with no CP popped.
         "push 0",
         "pop rax",
-        "jmp qword ptr [rbx + {exit_fragment}]",
-        concat!(asm_sym!("arinsal_x86_test_exception_trace"), ":"),
-        // Returns through an exception_trace frame.
-        concat!("lea rax, [rip + ", asm_sym!("arinsal_exception_trace"), "]"),
-        "push rax",
-        "ret",
-        exit_marker = const EXIT_MARKER,
-        exit_fragment = const EXIT_FRAGMENT,
+        "jmp qword ptr [rip + {do_schedule}]",
+        do_schedule = sym crate::x86::test_sched::DO_SCHEDULE,
         stop = const STOP,
         runtime_stack = const RUNTIME_STACK_DISP,
         hook = sym runtime_hook,
@@ -1655,10 +1534,8 @@ mod tests {
 
     unsafe extern "C" {
         fn arinsal_x86_test_return();
-        fn arinsal_x86_test_handoff();
         fn arinsal_x86_test_runtime_call();
         fn arinsal_x86_test_yield_jump();
-        fn arinsal_x86_test_exception_trace();
     }
 
     /// A runtime function called from native code on the runtime stack. Heap allocation and
@@ -1676,16 +1553,6 @@ mod tests {
     }
     static RUNTIME_SP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-    /// The Rust trace return hook: records its kind and continues at the exit fragment. Like
-    /// the VM's `arinsal_beamasm_native_trace_return`, it gets `reg` (`x_reg_array`), not the
-    /// start of the register file.
-    extern "C" fn trace_hook(_c_p: *mut ProcessHeader, kind: u64, reg: *mut u64) -> usize {
-        let registers = SchedulerRegisters::from_reg(reg);
-        // SAFETY: the trace fragment passes the `reg` of the live register file it runs with.
-        unsafe { (*registers).extra_tmp[2] = kind + 10 };
-        addr(arinsal_enter_native_return as *const ())
-    }
-
     struct Fixture {
         header: ProcessHeader,
         regs: Box<SchedulerRegisters>,
@@ -1700,9 +1567,8 @@ mod tests {
                 stack: vec![0; 64],
             };
             // erl_create_process (erl_process.c:12598-12620): the stack bottom holds the
-            // first function's return address; the native exit fragment stands in for
-            // `beam_normal_exit` here.
-            fixture.stack[31] = arinsal_enter_native_return as *const () as u64;
+            // first function's return address, `beam_normal_exit`.
+            fixture.stack[31] = crate::x86::test_sched::beam_normal_exit() as u64;
             let heap = fixture.stack.as_mut_ptr();
             fixture.header.htop = heap;
             // SAFETY: 31 is within the 64-word stack allocation.
@@ -1737,25 +1603,8 @@ mod tests {
         );
         // The return popped the bottom CP, 4-byte aligned.
         let cp = fixture.stack[31];
-        assert_eq!(cp, arinsal_enter_native_return as *const () as u64);
+        assert_eq!(cp, crate::x86::test_sched::beam_normal_exit() as u64);
         assert_eq!(cp & 3, 0);
-    }
-
-    #[test]
-    fn handoff_marker_selects_call_unported() {
-        let mut fixture = Fixture::new();
-        assert_eq!(
-            fixture.enter(arinsal_x86_test_handoff),
-            ExitReason::CallUnported {
-                target_pc: 0x1234,
-                resume_pc: 0x5678
-            }
-        );
-        assert_eq!(fixture.regs.tmp_mem[3], 0);
-        assert_eq!(
-            fixture.regs.tmp_mem[4],
-            arinsal_enter_native_return as *const () as u64
-        );
     }
 
     #[test]
@@ -1777,27 +1626,13 @@ mod tests {
     }
 
     #[test]
-    fn jump_to_exit_fragment_yields() {
+    fn jump_to_do_schedule_yields() {
         let mut fixture = Fixture::new();
         assert_eq!(
             fixture.enter(arinsal_x86_test_yield_jump),
             ExitReason::Yield
         );
         // A jump leaves the bottom CP on the Erlang stack: `stop` is below it.
-        assert_eq!(fixture.stop_offset(), 31);
-    }
-
-    #[test]
-    fn trace_return_calls_hook_on_runtime_stack() {
-        let mut fixture = Fixture::new();
-        fixture.regs.extra_tmp[0] = trace_hook as *const () as u64;
-        assert_eq!(
-            fixture.enter(arinsal_x86_test_exception_trace),
-            ExitReason::Returned
-        );
-        similar_asserts::assert_eq!(fixture.regs.extra_tmp[2], 11);
-        // The trace frame's address was popped; the hook's jump to the exit fragment leaves
-        // the bottom CP below `stop`.
         assert_eq!(fixture.stop_offset(), 31);
     }
 }

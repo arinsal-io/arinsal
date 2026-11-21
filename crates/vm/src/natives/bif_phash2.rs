@@ -31,7 +31,7 @@ pub(crate) extern "C" fn phash2_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64
     if let Some(value) = arinsal_bifs::phash2_immediate_1(term) {
         return crate::native_hooks::raw(value);
     }
-    let result = trapping_make_hash2(process, term, None, "erlang:phash2/1");
+    let result = trapping_make_hash2(process, term, None, crate::bif_table::BIF_ERLANG_PHASH2_1);
     bif_ret(c_p, i, result)
 }
 
@@ -47,7 +47,12 @@ pub(crate) extern "C" fn phash2_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64
     if arinsal_bifs::phash2_range_arg(range).is_err() {
         return bif_badarg(c_p);
     }
-    let result = trapping_make_hash2(process, term, Some(range), "erlang:phash2/2");
+    let result = trapping_make_hash2(
+        process,
+        term,
+        Some(range),
+        crate::bif_table::BIF_ERLANG_PHASH2_2,
+    );
     bif_ret(c_p, i, result)
 }
 
@@ -59,7 +64,7 @@ fn trapping_make_hash2(
     process: &mut Process,
     term: Term,
     range: Option<Term>,
-    bif: &'static str,
+    bif_number: usize,
 ) -> Result<Term, VmError> {
     // `ASSERT(p->flags & F_DISABLE_GC); erts_set_gc_state(p, 1);` after restoring the context.
     let resumed = term.with_magic_payload_mut::<TrapContext<Phash2Cont>, _>(|context| {
@@ -80,7 +85,10 @@ fn trapping_make_hash2(
             // `BUMP_ALL_REDS` was charged by the slice; the context is saved again.
             Ok(None) => {
                 process.set_gc_enabled(false);
-                Err(bif_trap(process, bif, trap_args(term)))
+                Err(bif_trap(
+                    crate::bif_table::trap_export(bif_number),
+                    trap_args(term),
+                ))
             }
             Err(_) => Err(badarg()),
         };
@@ -106,7 +114,10 @@ fn trapping_make_hash2(
             Ctx::with_fcalls(&mut heap, &mut call).bump_all_reds();
             let state = create_trap_state(process, *context, ERTS_HASH2_CONTEXT_SIZE)?;
             process.set_gc_enabled(false);
-            Err(bif_trap(process, bif, trap_args(state)))
+            Err(bif_trap(
+                crate::bif_table::trap_export(bif_number),
+                trap_args(state),
+            ))
         }
     }
 }

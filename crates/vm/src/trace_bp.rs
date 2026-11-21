@@ -710,7 +710,15 @@ fn consolidate_bp_data(node: &BpNode, bps: &mut Vec<GenericBp>) {
 /// Make the staged breakpoint data active: only the node's index flips, no function is touched.
 // Port of erts/emulator/beam/beam_bp.c:562-569 (erts_commit_staged_bp), OTP-29.1.1.
 pub(crate) fn commit_staged(process: &Process) {
-    let node = bp_node(process);
+    commit_staged_node(bp_node(process));
+}
+
+/// [`commit_staged`] from `smp_bp_finisher` (`finish_bp` is node-global, not the stager).
+pub(crate) fn commit_staged_runtime(runtime: &crate::process::Runtime) {
+    commit_staged_node(&runtime.breakpoints);
+}
+
+fn commit_staged_node(node: &BpNode) {
     let _permission = node.lock();
     node.active_ix
         .store(node.staging_bp_ix(), Ordering::Release);
@@ -720,7 +728,18 @@ pub(crate) fn commit_staged(process: &Process) {
 // Port of erts/emulator/beam/erl_bif_trace.c (erts_finish_breakpointing case 3,
 // erts_consolidate_all_bp_data), OTP-29.1.1.
 pub(crate) fn consolidate_staged(process: &Process, functions: &[BpFunction]) {
-    let node = bp_node(process);
+    consolidate_staged_node(bp_node(process), functions);
+}
+
+/// [`consolidate_staged`] from `smp_bp_finisher`.
+pub(crate) fn consolidate_staged_runtime(
+    runtime: &crate::process::Runtime,
+    functions: &[BpFunction],
+) {
+    consolidate_staged_node(&runtime.breakpoints, functions);
+}
+
+fn consolidate_staged_node(node: &BpNode, functions: &[BpFunction]) {
     let _permission = node.lock();
     let runtime = node_id(node);
     for function in functions {
@@ -1279,8 +1298,44 @@ pub(crate) fn collect_timem_info(
     function: &str,
     arity: u8,
 ) -> TimemInfoSnapshot {
-    let staging = bp_node(process).staging_bp_ix();
-    let tag = (runtime_id(process), session);
+    collect_timem_info_on(
+        bp_node(process),
+        runtime_id(process),
+        session,
+        module,
+        function,
+        arity,
+    )
+}
+
+/// [`collect_timem_info`] from `smp_bp_finisher`.
+pub(crate) fn collect_timem_info_runtime(
+    runtime: &crate::process::Runtime,
+    session: u64,
+    module: &str,
+    function: &str,
+    arity: u8,
+) -> TimemInfoSnapshot {
+    collect_timem_info_on(
+        &runtime.breakpoints,
+        node_id(&runtime.breakpoints),
+        session,
+        module,
+        function,
+        arity,
+    )
+}
+
+fn collect_timem_info_on(
+    node: &BpNode,
+    runtime: usize,
+    session: u64,
+    module: &str,
+    function: &str,
+    arity: u8,
+) -> TimemInfoSnapshot {
+    let staging = node.staging_bp_ix();
+    let tag = (runtime, session);
     with_function_bps(module, function, arity, |bps| {
         let Some(bp) = bps.iter().find(|bp| (bp.runtime, bp.session) == tag) else {
             return (None, None);
@@ -1321,13 +1376,57 @@ pub(crate) fn consolidate_timem_info(
     time_base: Option<TimemSnapshot>,
     memory_base: Option<TimemSnapshot>,
 ) -> TimemInfoSnapshot {
-    let node = bp_node(process);
+    consolidate_timem_info_on(
+        bp_node(process),
+        runtime_id(process),
+        session,
+        module,
+        function,
+        arity,
+        time_base,
+        memory_base,
+    )
+}
+
+/// [`consolidate_timem_info`] from `smp_bp_finisher`.
+pub(crate) fn consolidate_timem_info_runtime(
+    runtime: &crate::process::Runtime,
+    session: u64,
+    module: &str,
+    function: &str,
+    arity: u8,
+    time_base: Option<TimemSnapshot>,
+    memory_base: Option<TimemSnapshot>,
+) -> TimemInfoSnapshot {
+    consolidate_timem_info_on(
+        &runtime.breakpoints,
+        node_id(&runtime.breakpoints),
+        session,
+        module,
+        function,
+        arity,
+        time_base,
+        memory_base,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // Same parameters as erts_timem_info_consolidate.
+fn consolidate_timem_info_on(
+    node: &BpNode,
+    runtime: usize,
+    session: u64,
+    module: &str,
+    function: &str,
+    arity: u8,
+    time_base: Option<TimemSnapshot>,
+    memory_base: Option<TimemSnapshot>,
+) -> TimemInfoSnapshot {
     let _permission = node.lock();
     let (active, staging) = (node.active_bp_ix(), node.staging_bp_ix());
     let Some(cell) = lookup_cell(module, function, arity) else {
         return (time_base, memory_base);
     };
-    let tag = (runtime_id(process), session);
+    let tag = (runtime, session);
     cell.write(node, |bps| {
         let Some(bp) = bps.iter_mut().find(|bp| (bp.runtime, bp.session) == tag) else {
             return (time_base, memory_base);
@@ -1446,16 +1545,51 @@ pub(crate) fn breakpoint_kinds(
     function: &str,
     arity: u8,
 ) -> (bool, bool) {
-    let mut local = crate::trace::return_to_enabled(process)
-        || debug_breakpoint_enabled(process, module, function, arity);
+    breakpoint_kinds_on(
+        bp_node(process),
+        runtime_id(process),
+        crate::trace::return_to_enabled(process),
+        debug_breakpoint_enabled(process, module, function, arity),
+        module,
+        function,
+        arity,
+    )
+}
+
+/// [`breakpoint_kinds`] from `smp_bp_finisher` (node-global `finish_bp`).
+pub(crate) fn breakpoint_kinds_runtime(
+    runtime: &crate::process::Runtime,
+    module: &str,
+    function: &str,
+    arity: u8,
+) -> (bool, bool) {
+    let node = &runtime.breakpoints;
+    breakpoint_kinds_on(
+        node,
+        node_id(node),
+        crate::trace::return_to_enabled_runtime(runtime),
+        debug_breakpoint_enabled_on(node_id(node), module, function, arity),
+        module,
+        function,
+        arity,
+    )
+}
+
+fn breakpoint_kinds_on(
+    node: &BpNode,
+    runtime: usize,
+    mut local: bool,
+    debug: bool,
+    module: &str,
+    function: &str,
+    arity: u8,
+) -> (bool, bool) {
+    local |= debug;
     let mut global = false;
-    let (ix, staging) = (
-        bp_node(process).active_bp_ix(),
-        bp_node(process).staging_bp_ix(),
-    );
+    let (ix, staging) = (node.active_bp_ix(), node.staging_bp_ix());
     let install = INSTALL_VIEW.with(std::cell::Cell::get);
     with_function_bps(module, function, arity, |bps| {
-        for g in function_bps(bps, runtime_id(process)) {
+        for g in function_bps(bps, runtime) {
             let mut flags = g.data[ix].flags;
             if install {
                 flags |= g.data[staging].flags;
@@ -1470,13 +1604,37 @@ pub(crate) fn breakpoint_kinds(
 /// Whether some session has any breakpoint flag on the function, as `breakpoint_kinds` sees it.
 // Port of erts/emulator/beam/beam_bp.c:321-330 (erts_export_is_bif_traced), OTP-29.1.1.
 pub(crate) fn any_breakpoint(process: &Process, module: &str, function: &str, arity: u8) -> bool {
-    let (ix, staging) = (
-        bp_node(process).active_bp_ix(),
-        bp_node(process).staging_bp_ix(),
-    );
+    any_breakpoint_on(
+        bp_node(process),
+        runtime_id(process),
+        module,
+        function,
+        arity,
+    )
+}
+
+/// [`any_breakpoint`] from `smp_bp_finisher`.
+pub(crate) fn any_breakpoint_runtime(
+    runtime: &crate::process::Runtime,
+    module: &str,
+    function: &str,
+    arity: u8,
+) -> bool {
+    let node = &runtime.breakpoints;
+    any_breakpoint_on(node, node_id(node), module, function, arity)
+}
+
+fn any_breakpoint_on(
+    node: &BpNode,
+    runtime: usize,
+    module: &str,
+    function: &str,
+    arity: u8,
+) -> bool {
+    let (ix, staging) = (node.active_bp_ix(), node.staging_bp_ix());
     let install = INSTALL_VIEW.with(std::cell::Cell::get);
     with_function_bps(module, function, arity, |bps| {
-        function_bps(bps, runtime_id(process)).any(|g| {
+        function_bps(bps, runtime).any(|g| {
             let mut flags = g.data[ix].flags;
             if install {
                 flags |= g.data[staging].flags;
@@ -1699,6 +1857,10 @@ pub(crate) fn debug_breakpoint_enabled(
     function: &str,
     arity: u8,
 ) -> bool {
+    debug_breakpoint_enabled_on(runtime_id(process), module, function, arity)
+}
+
+fn debug_breakpoint_enabled_on(owner: usize, module: &str, function: &str, arity: u8) -> bool {
     if !DEBUG_BREAKPOINTS_USED.load(Ordering::Relaxed) {
         return false;
     }
@@ -1706,9 +1868,9 @@ pub(crate) fn debug_breakpoint_enabled(
         .lock()
         .unwrap()
         .iter()
-        .any(|((owner, m, f, a), enabled)| {
+        .any(|((scope, m, f, a), enabled)| {
             *enabled
-                && *owner == runtime_id(process)
+                && *scope == owner
                 && (m == "_" || m == module)
                 && (f == "_" || f == function)
                 && a.is_none_or(|a| a == i64::from(arity))

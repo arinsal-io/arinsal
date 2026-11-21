@@ -6,7 +6,7 @@
 
 use std::cell::UnsafeCell;
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 thread_local! {
     /// Port of erts/emulator/beam/erl_threads.h (`erts_tse_fetch` / `ethr_get_ts_event`).
@@ -190,16 +190,6 @@ impl Default for LaterOpList {
     }
 }
 
-/// Result of looking at `later_op.first` the way `handle_thr_prgr_later_op` does.
-pub(crate) enum PopReady {
-    /// `first` is null.
-    Empty,
-    /// `!erts_thr_progress_has_reached_this(current, first->later)`.
-    NotReached,
-    /// Unlinked `first`; the caller runs it (and may free the node).
-    Ready(LaterOpExec),
-}
-
 /// Result of draining later operations from `ErtsAuxWorkData`.
 pub(crate) enum LaterOpHandle {
     /// The drain reached its limit and more nodes remain.
@@ -210,51 +200,63 @@ pub(crate) enum LaterOpHandle {
     Empty,
 }
 
-/// An unlinked node whose `func` has not run yet.
-pub(crate) struct LaterOpExec {
-    lop: *mut ErtsThrPrgrLaterOp,
-}
-
-impl LaterOpExec {
-    /// Port of `handle_thr_prgr_later_op`: `lop->func(lop->data)` after unlink.
-    pub(crate) fn run(self) {
-        exec(self.lop);
-    }
-}
-
 /// Port of `handle_thr_prgr_later_op` without retaining a Rust borrow across `lop->func`.
 /// The C callback may enqueue another operation on this same scheduler's list.
+///
+/// Port of erts/emulator/beam/erl_process.c:2281-2321 (`handle_thr_prgr_later_op`), OTP-29.1.1:
+/// unlink `first` then call `lop->func`; a nested `enqueue_later_op` appends to the live
+/// `awdp->later_op` and sets `ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP` before this function looks
+/// at `first` again. Only when `first` is still null after the callback does erts reset
+/// `size`/`last` and `unset_aux_work_flags`.
 pub(crate) fn handle_thr_prgr_later_op(
     later: &UnsafeCell<super::AuxWorkLater>,
     current: u64,
     minimum: usize,
     cleanup_threshold: usize,
     has_reached_this: fn(u64, u64) -> bool,
+    aux_work: &AtomicU32,
+    later_op_flag: u32,
 ) -> LaterOpHandle {
     let later = later.get();
     // SAFETY: the owning scheduler thread is the only mutator of its inline AuxWorkData. The
     // pointer is kept raw across callbacks so an op may enqueue on this list after unlink.
-    let limit = unsafe { (*later).later_op.list.list_len / 8 + minimum };
-    for _ in 0..limit {
-        // SAFETY: `later` still names the scheduler's live AuxWorkData; `pop_ready` unlinks
-        // the first node before returning and no reference to the list escapes this statement.
-        let next = unsafe { pop_ready(&mut (*later).later_op.list, current, has_reached_this) };
-        match next {
-            PopReady::Ready(op) => {
-                op.run();
-                // SAFETY: the callback may have enqueued more nodes, so inspect the live list
-                // only after it returns. The scheduler thread remains the sole mutator.
-                if unsafe { (*later).later_op.list.is_empty() } {
-                    // SAFETY: `later` is still the scheduler's live AuxWorkData.
-                    unsafe { (*later).later_op.size = cleanup_threshold };
-                    return LaterOpHandle::Empty;
-                }
+    // `list_len` is the erts node count (`Uint list_len`), not the cleanup-op byte `size`.
+    unsafe {
+        let limit = (*later).later_op.list.list_len / 8 + minimum;
+        for _ in 0..limit {
+            let lop = (*later).later_op.list.first;
+            if lop.is_null() {
+                later_op_list_became_empty(later, cleanup_threshold, aux_work, later_op_flag);
+                return LaterOpHandle::Empty;
             }
-            PopReady::NotReached => return LaterOpHandle::Waiting,
-            PopReady::Empty => return LaterOpHandle::Empty,
+            let op_later = (*lop).later;
+            if !has_reached_this(current, op_later) {
+                return LaterOpHandle::Waiting;
+            }
+            unlink_first(&mut (*later).later_op.list);
+            exec(lop);
+            if (*later).later_op.list.first.is_null() {
+                later_op_list_became_empty(later, cleanup_threshold, aux_work, later_op_flag);
+                return LaterOpHandle::Empty;
+            }
         }
     }
     LaterOpHandle::More
+}
+
+/// Port of erl_process.c:2312-2317: empty list after a later-op callback (or at entry).
+fn later_op_list_became_empty(
+    later: *mut super::AuxWorkLater,
+    cleanup_threshold: usize,
+    aux_work: &AtomicU32,
+    later_op_flag: u32,
+) {
+    // SAFETY: the owning scheduler thread is the only mutator; `first` is already null.
+    unsafe {
+        (*later).later_op.size = cleanup_threshold;
+        (*later).later_op.list.last = ptr::null_mut();
+    }
+    aux_work.fetch_and(!later_op_flag, Ordering::AcqRel);
 }
 
 /// Reset `current_thr_prgr` in the scheduler-owned `ErtsAuxWorkData`.
@@ -288,6 +290,13 @@ pub(crate) fn enqueue(
     lop.later = later;
     lop.next = ptr::null_mut();
     let lop = ptr::from_mut(lop);
+    // erts `enqueue_later_op` of a node still in this list writes `last->next = lop` after
+    // `lop->next = NULL`. When that node is already `last`, the list becomes a self-loop and
+    // `handle_thr_prgr_later_op` unlinks past `list_len` (`list_len -= 1` overflow).
+    debug_assert!(
+        list.first != lop && list.last != lop,
+        "enqueue_later_op of a node still in this list"
+    );
     if list.last.is_null() {
         list.first = lop;
     } else {
@@ -298,24 +307,52 @@ pub(crate) fn enqueue(
     list.list_len += 1;
 }
 
-/// Port of erts/emulator/beam/erl_process.c (`handle_thr_prgr_later_op` first-node test
-/// and unlink), OTP-29.1.1.
-pub(crate) fn pop_ready(
-    list: &mut LaterOpList,
-    current: u64,
-    has_reached_this: impl Fn(u64, u64) -> bool,
-) -> PopReady {
-    if list.first.is_null() {
-        return PopReady::Empty;
+/// `lop->data` of a later-op callback in tests (`parent`/`child` state).
+#[cfg(test)]
+pub(crate) fn later_data_mut<'a, T>(data: *mut ()) -> &'a mut T {
+    debug_assert!(!data.is_null());
+    // SAFETY: `data` is the object the test stored as `later_data` and keeps alive until
+    // every later op of that test has run.
+    unsafe { &mut *data.cast() }
+}
+
+/// `awdp` pointer a later-op callback uses to nest `enqueue_later_op`.
+#[cfg(test)]
+pub(crate) fn aux_work_from_ptr(
+    awdp: *mut super::AuxWorkLater,
+) -> &'static mut super::AuxWorkLater {
+    debug_assert!(!awdp.is_null());
+    // SAFETY: `awdp` is the `UnsafeCell` the test thread owns for the drain; erts
+    // `enqueue_later_op` from `lop->func` mutates the same `ErtsAuxWorkData`.
+    unsafe { &mut *awdp }
+}
+
+/// `ThrProgress` pointer stored next to a test later-op node.
+#[cfg(test)]
+pub(crate) fn progress_from_ptr(
+    progress: *const super::ThrProgress,
+) -> &'static super::ThrProgress {
+    debug_assert!(!progress.is_null());
+    // SAFETY: `progress` is the `Arc` the test thread holds until unregister.
+    unsafe { &*progress }
+}
+
+/// Walk `first`/`next` and check it against `list_len`/`last` (tprof-like drain invariant).
+#[cfg(test)]
+pub(crate) fn list_len_matches_chain(list: &LaterOpList) -> bool {
+    let mut n = 0usize;
+    let mut p = list.first;
+    let mut last = ptr::null_mut();
+    while !p.is_null() {
+        n = n.saturating_add(1);
+        last = p;
+        // SAFETY: `p` is a live node in this list; stop if a cycle would overflow the count.
+        p = unsafe { (*p).next };
+        if n > list.list_len.saturating_add(1) {
+            return false;
+        }
     }
-    // SAFETY: `first` is a live caller-owned node still in this list.
-    let later = unsafe { (*list.first).later };
-    if !has_reached_this(current, later) {
-        return PopReady::NotReached;
-    }
-    PopReady::Ready(LaterOpExec {
-        lop: unlink_first(list),
-    })
+    n == list.list_len && last == list.last
 }
 
 /// The `later` of `first`, if any (`handle_thr_prgr_later_op` / `later_op_ready`).

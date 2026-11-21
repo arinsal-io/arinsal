@@ -24,14 +24,14 @@ use std::sync::OnceLock;
 use arinsal_beam::BeamFile;
 use arinsal_beamops::{LiteralElement, NewLiteral, OpSink, SpecificOperand, TransformArena};
 use arinsal_term::raw::term_from_bits;
-use arinsal_term::{Atom, Term, TermBuilder, VecHeap, decode_literal};
+use arinsal_term::{Atom, Term, TermBuilder, VecHeap, decode_literal, global_atoms};
 
 use super::beam_asm::AsmError;
 use super::beam_asm_global::{BeamGlobalAssembler, GLOBAL_LABELS};
 use super::beam_asm_module::BeamModuleAssembler;
 use super::jdump::{
-    asmjit_align_nop_bytes, dump_functions, erts_dump, erts_to_arinsal,
-    first_mismatch_with_global_jumps_at, parse_align_directive,
+    asmjit_align_nop_bytes, dump_functions, erts_boot_atom_names, erts_dump, erts_to_arinsal,
+    first_mismatch_with_global_jumps_at, gnu_as, parse_align_directive,
 };
 use crate::common::args::{ArgVal, REG_MASK};
 use crate::common::types::ArgType;
@@ -136,6 +136,60 @@ fn register(beam: &BeamFile, operand: &SpecificOperand) -> Result<ArgVal, String
 
 fn atom_word(index: u32) -> u64 {
     Term::atom(arinsal_term::Atom(index)).word()
+}
+
+/// Interns every atom of the `erl +JDdump true` process that produced [`erts_dump`], in
+/// index order. `i_get_hash` embeds `atom_val` unmasked and `erts_internal_hash` of an
+/// atom is `mix64` of the tagged word, so a second `erl` boot's table does not match.
+fn intern_erts_boot_atoms(_modules: &[&str]) {
+    static DONE: OnceLock<()> = OnceLock::new();
+    DONE.get_or_init(intern_erts_boot_atoms_once);
+}
+
+fn intern_erts_boot_atoms_once() {
+    let Some(names) = erts_boot_atom_names() else {
+        eprintln!("erts boot-atom dump missing (no `erl +JDdump true` atoms.bin)");
+        return;
+    };
+    let table = global_atoms();
+    let start = table.len();
+    if start > names.len() {
+        eprintln!(
+            "erts boot-atom dump has {} names, table already {}",
+            names.len(),
+            start
+        );
+        return;
+    }
+    for (at, name) in names.iter().enumerate().skip(start) {
+        let at = at as u32;
+        match table.intern(name) {
+            Ok(atom) if atom.0 == at => {}
+            Ok(_) => {
+                let placeholder = format!("\u{1}dump_gap_{at}");
+                match table.intern(&placeholder) {
+                    Ok(atom) if atom.0 == at => {}
+                    Ok(atom) => {
+                        eprintln!("erts atom index {at} for {name:?} interned as {}", atom.0);
+                        return;
+                    }
+                    Err(error) => {
+                        eprintln!("intern placeholder at {at}: {error:?}");
+                        return;
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("intern {name:?} at {at}: {error:?}");
+                return;
+            }
+        }
+    }
+    eprintln!(
+        "interned erts boot atoms through index {} (table len {})",
+        names.len() - 1,
+        table.len()
+    );
 }
 
 fn module_types(beam: &BeamFile) -> Vec<ArgType> {
@@ -473,20 +527,42 @@ fn function_dump_lines(ops: &[(String, Vec<String>)], starts: &[usize]) -> Vec<S
     expected
 }
 
+struct FirstDiff {
+    op: String,
+    index: usize,
+    offset: Option<usize>,
+}
+
 fn first_differing_op(
     dump_ops: &[(String, Vec<String>)],
     ours: &[OpSpan],
     code: &[u8],
-) -> Option<String> {
+) -> Option<FirstDiff> {
     let n = dump_ops.len().max(ours.len());
     for index in 0..n {
         match (dump_ops.get(index), ours.get(index)) {
             (Some((dump_op, _)), Some(span)) if dump_op.as_str() == span.name => {}
             (Some((dump_op, _)), Some(span)) => {
-                return Some(format!("{dump_op} (Arinsal {})", span.name));
+                return Some(FirstDiff {
+                    op: format!("{dump_op} (Arinsal {})", span.name),
+                    index,
+                    offset: None,
+                });
             }
-            (Some((dump_op, _)), None) => return Some(format!("{dump_op} (missing in Arinsal)")),
-            (None, Some(span)) => return Some(format!("{} (extra in Arinsal)", span.name)),
+            (Some((dump_op, _)), None) => {
+                return Some(FirstDiff {
+                    op: format!("{dump_op} (missing in Arinsal)"),
+                    index,
+                    offset: None,
+                });
+            }
+            (None, Some(span)) => {
+                return Some(FirstDiff {
+                    op: format!("{} (extra in Arinsal)", span.name),
+                    index,
+                    offset: None,
+                });
+            }
             (None, None) => break,
         }
     }
@@ -499,18 +575,86 @@ fn first_differing_op(
         Some(None) => None,
         Some(Some(offset)) => {
             let at = start + offset;
-            for (dump_op, span) in dump_ops.iter().zip(ours) {
+            for (index, (dump_op, span)) in dump_ops.iter().zip(ours).enumerate() {
                 if at < span.code.end {
-                    return Some(dump_op.0.clone());
+                    return Some(FirstDiff {
+                        op: dump_op.0.clone(),
+                        index,
+                        offset: Some(offset),
+                    });
                 }
             }
-            dump_ops
-                .last()
-                .map(|(name, _)| name.clone())
-                .or(Some("layout/padding after matching ops".into()))
+            Some(FirstDiff {
+                op: dump_ops
+                    .last()
+                    .map(|(name, _)| name.clone())
+                    .unwrap_or_else(|| "layout/padding after matching ops".into()),
+                index: dump_ops.len().saturating_sub(1),
+                offset: Some(offset),
+            })
         }
-        None => Some("gnu as failed".into()),
+        None => Some(FirstDiff {
+            op: "gnu as failed".into(),
+            index: 0,
+            offset: None,
+        }),
     }
+}
+
+/// First op whose dump-assembled size (GNU `as` of the prefix) differs from our span.
+fn first_size_mismatch(
+    dump_ops: &[(String, Vec<String>)],
+    ours: &[OpSpan],
+    code_offset: usize,
+) -> Option<String> {
+    let starts: Vec<usize> = ours.iter().map(|span| span.code.start).collect();
+    let mut prefix: Vec<String> = Vec::new();
+    if code_offset != 0 {
+        prefix.push(format!(".fill {code_offset}, 1, 0"));
+    }
+    let mut dump_end = code_offset;
+    let n = dump_ops.len().min(ours.len());
+    for index in 0..n {
+        let op_lines = function_dump_lines(&dump_ops[index..index + 1], &starts[index..index + 1]);
+        prefix.extend(op_lines);
+        let assembled = gnu_as(&prefix)?;
+        let new_end = assembled.len();
+        let dump_size = new_end.saturating_sub(dump_end);
+        dump_end = new_end;
+        let ours_size = ours[index].code.end.saturating_sub(ours[index].code.start);
+        if dump_size != ours_size {
+            return Some(format!(
+                "{} dump={dump_size} ours={ours_size} (prev dump_end={})",
+                dump_ops[index].0,
+                dump_end - dump_size
+            ));
+        }
+    }
+    if dump_ops.len() != ours.len() {
+        return Some(format!(
+            "op count dump={} ours={}",
+            dump_ops.len(),
+            ours.len()
+        ));
+    }
+    None
+}
+
+fn hex_window(bytes: &[u8], at: usize) -> String {
+    let start = at.saturating_sub(8);
+    let end = (at + 16).min(bytes.len());
+    bytes[start..end]
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            if start + i == at {
+                format!("[{b:02x}]")
+            } else {
+                format!("{b:02x}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 struct ModuleReport {
@@ -519,6 +663,7 @@ struct ModuleReport {
     equal: usize,
     total: usize,
     diffs: Vec<String>,
+    examples: Vec<String>,
     error: Option<String>,
 }
 
@@ -529,6 +674,7 @@ fn compare_module(ga: &BeamGlobalAssembler, module: &'static str) -> ModuleRepor
             equal: 0,
             total: 0,
             diffs: Vec::new(),
+            examples: Vec::new(),
             error: Some("no erl +JDdump".into()),
         };
     };
@@ -538,6 +684,7 @@ fn compare_module(ga: &BeamGlobalAssembler, module: &'static str) -> ModuleRepor
             equal: 0,
             total: 0,
             diffs: Vec::new(),
+            examples: Vec::new(),
             error: Some("no .beam in OTP lib".into()),
         };
     };
@@ -549,6 +696,7 @@ fn compare_module(ga: &BeamGlobalAssembler, module: &'static str) -> ModuleRepor
                 equal: 0,
                 total: 0,
                 diffs: Vec::new(),
+                examples: Vec::new(),
                 error: Some(format!("read {}: {error}", path.display())),
             };
         }
@@ -561,6 +709,7 @@ fn compare_module(ga: &BeamGlobalAssembler, module: &'static str) -> ModuleRepor
                 equal: 0,
                 total: 0,
                 diffs: Vec::new(),
+                examples: Vec::new(),
                 error: Some(format!("parse: {error:?}")),
             };
         }
@@ -573,6 +722,7 @@ fn compare_module(ga: &BeamGlobalAssembler, module: &'static str) -> ModuleRepor
                 equal: 0,
                 total: 0,
                 diffs: Vec::new(),
+                examples: Vec::new(),
                 error: Some(format!("assemble: {error}")),
             };
         }
@@ -623,13 +773,54 @@ fn compare_module(ga: &BeamGlobalAssembler, module: &'static str) -> ModuleRepor
     let total = dump_functions.len();
     let mut equal = 0;
     let mut diffs = Vec::new();
+    let mut examples: Vec<String> = Vec::new();
     for (index, dump_function) in dump_functions.iter().enumerate() {
         let ours = by_function
             .get(index)
             .map(|(_, ops)| ops.as_slice())
             .unwrap_or(&[]);
-        if let Some(op) = first_differing_op(&dump_function.ops, ours, &code) {
-            diffs.push(format!("{}: {op}", dump_function.name));
+        if let Some(diff) = first_differing_op(&dump_function.ops, ours, &code) {
+            diffs.push(format!("{}: {}", dump_function.name, diff.op));
+            let already = examples
+                .iter()
+                .any(|example| example.contains(&format!("dump {}: ", diff.op)));
+            if !already && examples.len() < 60 {
+                let dump_op = dump_function.ops.get(diff.index);
+                let prev = diff
+                    .index
+                    .checked_sub(1)
+                    .and_then(|i| dump_function.ops.get(i));
+                let span = ours.get(diff.index);
+                let start = ours.first().map_or(0, |s| s.code.start);
+                let end = ours.last().map_or(start, |s| s.code.end);
+                let ours_fn = code.get(start..end).unwrap_or(&[]);
+                let span_hex = span
+                    .map(|s| {
+                        code.get(s.code.start..s.code.end)
+                            .unwrap_or(&[])
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let window = diff
+                    .offset
+                    .map(|off| hex_window(ours_fn, off))
+                    .unwrap_or_default();
+                let size_op = first_size_mismatch(&dump_function.ops, ours, start)
+                    .unwrap_or_else(|| "sizes match".into());
+                examples.push(format!(
+                    "{module} {} @{} off={:?} size_op={size_op}\n  prev {}: {:?}\n  dump {}: {:?}\n  ours span: {span_hex}\n  window: {window}",
+                    dump_function.name,
+                    diff.index,
+                    diff.offset,
+                    prev.map(|(n, _)| n.as_str()).unwrap_or("-"),
+                    prev.map(|(_, l)| l.clone()).unwrap_or_default(),
+                    dump_op.map(|(n, _)| n.as_str()).unwrap_or("-"),
+                    dump_op.map(|(_, l)| l.clone()).unwrap_or_default(),
+                ));
+            }
         } else {
             equal += 1;
         }
@@ -639,12 +830,13 @@ fn compare_module(ga: &BeamGlobalAssembler, module: &'static str) -> ModuleRepor
         equal,
         total,
         diffs,
+        examples,
         error: None,
     }
 }
 
 /// Boot functions byte-equal to erts on main; only ever raised.
-const MIN_EQUAL_FUNCTIONS: usize = 1343;
+const MIN_EQUAL_FUNCTIONS: usize = 1522;
 
 #[test]
 fn boot_modules_match_erts_dump_function_by_function() {
@@ -652,10 +844,13 @@ fn boot_modules_match_erts_dump_function_by_function() {
         eprintln!("skipping: `erl +JDdump true` unavailable");
         return;
     };
+    intern_erts_boot_atoms(BOOT_MODULES);
     let (ga, _global) = global_assembler();
     let mut counts = Vec::new();
     let mut diffs = Vec::new();
+    let mut examples = Vec::new();
     let mut equal = 0usize;
+    let mut total = 0usize;
     for module in BOOT_MODULES {
         let report = compare_module(&ga, module);
         if let Some(error) = &report.error {
@@ -664,27 +859,84 @@ fn boot_modules_match_erts_dump_function_by_function() {
             continue;
         }
         equal += report.equal;
+        total += report.total;
         counts.push(format!("{}: {}/{}", module, report.equal, report.total));
+        examples.extend(report.examples);
         for diff in report.diffs {
             diffs.push(format!("{module} {diff}"));
         }
+    }
+    let mut unique: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for line in &diffs {
+        let op = line.rsplit_once(": ").map_or(line.as_str(), |(_, op)| op);
+        *unique.entry(op).or_insert(0) += 1;
     }
     eprintln!("per-module equality (functions equal / total):");
     for line in &counts {
         eprintln!("  {line}");
     }
+    eprintln!("equal={equal}/{total}; unique first-differing ops:");
+    for (op, count) in &unique {
+        eprintln!("  {count} {op}");
+    }
+    let mut report = String::new();
+    report.push_str(&format!("equal={equal}/{total}\n"));
+    for line in &counts {
+        report.push_str(line);
+        report.push('\n');
+    }
+    report.push_str("unique first-differing ops:\n");
+    for (op, count) in &unique {
+        report.push_str(&format!("  {count} {op}\n"));
+    }
+    report.push_str("first-differing functions:\n");
+    for line in &diffs {
+        report.push_str(line);
+        report.push('\n');
+    }
+    report.push_str("unique size-mismatch ops:\n");
+    let mut size_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for example in &examples {
+        if let Some(size_op) = example
+            .lines()
+            .next()
+            .and_then(|line| line.split("size_op=").nth(1))
+        {
+            let key = size_op.split(' ').next().unwrap_or(size_op).to_owned();
+            *size_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    for (op, count) in &size_counts {
+        report.push_str(&format!("  {count} {op}\n"));
+    }
+    report.push_str("examples:\n");
+    let mut seen_ops = std::collections::BTreeSet::new();
+    let mut seen_size = std::collections::BTreeSet::new();
+    for example in &examples {
+        let op = example
+            .lines()
+            .find_map(|line| line.strip_prefix("  dump "))
+            .and_then(|line| line.split(':').next())
+            .unwrap_or("");
+        let size_op = example
+            .lines()
+            .next()
+            .and_then(|line| line.split("size_op=").nth(1))
+            .and_then(|s| s.split(' ').next())
+            .unwrap_or("");
+        if !seen_ops.insert(op.to_owned()) && !seen_size.insert(size_op.to_owned()) {
+            continue;
+        }
+        report.push_str(example);
+        report.push_str("\n\n");
+    }
+    let dump_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tmp");
+    let _ = std::fs::create_dir_all(&dump_dir);
+    let _ = std::fs::write(dump_dir.join("dump_diff_ops.txt"), &report);
     // Ratchet while the port converges: every landing must keep at least this many boot
     // functions byte-equal to erts; raise it with each emitter fix until no function differs.
     if equal < MIN_EQUAL_FUNCTIONS {
-        let mut unique: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-        for line in &diffs {
-            let op = line.rsplit_once(": ").map_or(line.as_str(), |(_, op)| op);
-            *unique.entry(op).or_insert(0) += 1;
-        }
-        eprintln!("unique first-differing ops:");
-        for (op, count) in &unique {
-            eprintln!("  {count} {op}");
-        }
         eprintln!("first differing BEAM op per function:");
         for line in &diffs {
             eprintln!("  {line}");

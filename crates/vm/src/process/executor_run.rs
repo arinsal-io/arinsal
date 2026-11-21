@@ -250,18 +250,14 @@ fn full_loop(
     let result = 'execution: {
         if slice.phase == (Phase::Full { first: true }) {
             slice.phase = Phase::Full { first: false };
-            let dirty_sys_gc = process.slice().is_some_and(|work| work.dirty_sys_gc);
             // Port of erts/emulator/beam/erl_process.c:10318-10372 (ERTS_PSFLG_RUNNING_SYS:
             // handle signals and execute system tasks before Erlang code), OTP-29.1.1.
-            // Port of erts/emulator/beam/erl_process.c:10363-10372 and 11018-11040
-            // (a dirty scheduler executes the dirty GC system task, then the process
-            // returns to a normal scheduler), OTP-29.1.1.
-            if dirty_sys_gc {
-                if !ctx.scheduler_type().is_dirty() {
-                    // ERTS_PSFLG_DIRTY_ACTIVE_SYS: the dirty work runs before Erlang code.
-                    break 'execution Err(VmError::Dirty(arinsal_sched::DirtyKind::Cpu));
-                }
-                process.slice_mut().dirty_sys_gc = false;
+            // Port of erts/emulator/beam/erl_process.c:11094-11238
+            // (`erts_execute_dirty_system_task`, selected by DIRTY_RUNNING_SYS), OTP-29.1.1.
+            if ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::DIRTY_RUNNING_SYS
+                != 0
+            {
+                debug_assert_eq!(ctx.scheduler_type(), arinsal_sched::SchedulerType::DirtyCpu);
                 process.run_dirty_gc();
                 crate::signals::execute_dirty_sys_tasks(process, ctx)?;
                 // The signals are handled on the normal scheduler the process returns to.
@@ -325,9 +321,9 @@ fn full_loop(
                         if process.heap.abi.fcalls <= 0 {
                             break Ok(RunState::Yield);
                         }
-                        // g_proc_sched: a suspended process is not scheduled; a hibernating
-                        // one stays waiting until a message arrives, then continues at apply/3.
-                        if let Some(wait) = schedule_suspend_hibernate(process, ctx, reg)? {
+                        // g_proc_sched: a hibernating process stays waiting until a message
+                        // arrives, then continues at apply/3.
+                        if let Some(wait) = schedule_hibernate(process, ctx, reg)? {
                             break Ok(wait);
                         }
                     }
@@ -420,17 +416,21 @@ fn full_loop(
                             trace_native_return_event(process, ctx, event)?;
                         }
                         let resume_pc = caller.tagged_word() as usize;
-                        let bridge =
-                            arinsal_beamasm::rt::arinsal_enter_native_return as *const () as usize;
-                        if resume_pc == bridge {
+                        // On x86 the caller below the first frame is `beam_normal_exit`, which
+                        // is entered like any continuation.
+                        #[cfg(target_arch = "aarch64")]
+                        if resume_pc
+                            == arinsal_beamasm::rt::arinsal_enter_native_return as *const ()
+                                as usize
+                        {
                             if !resume_after_native_return(process) {
                                 break Ok(RunState::Done(reg.x_reg_array[0]));
                             }
-                        } else {
-                            process.native_continuation_resume = true;
-                            process.set_native_resume_arity(1);
-                            process.set_native_pc(Some(resume_pc));
+                            continue;
                         }
+                        process.native_continuation_resume = true;
+                        process.set_native_resume_arity(1);
+                        process.set_native_pc(Some(resume_pc));
                         continue;
                     }
 
@@ -459,12 +459,6 @@ fn full_loop(
                             }
                             hibernate_wakeup(process, reg)?;
                             continue;
-                        }
-                        if matches!(&result, Ok(RunState::Yield))
-                            && process.runtime.is_some()
-                            && crate::suspend::ctx_suspended(ctx)
-                        {
-                            break park_suspended(process, ctx);
                         }
                         let trap = match result {
                             Err(VmError::Trap(trap)) => trap,
@@ -766,8 +760,7 @@ pub(super) fn schedule_in_running_sys(
         }
         // `if (reds <= 0 || (state & ERTS_PSFLGS_DIRTY_WORK)) goto sched_out_proc;`
         if process.heap.abi.fcalls <= 0
-            || process.slice().is_some_and(|work| work.dirty_sys_gc)
-            || dirty_proc_kind(ctx.proc_state()).is_some()
+            || ctx.proc_state().load(Ordering::Acquire) & psflg::DIRTY_WORK != 0
         {
             return Ok(false);
         }
@@ -809,7 +802,6 @@ pub(crate) fn schedule_in_signals(
     // Erlang work (`ERTS_PSFLG_ACTIVE`) and no dirty work, unless a BIF is flushing signals.
     // Port of erl_process.c:10334-10344, OTP-29.1.1.
     let mut sig_reds = if state & (psflg::DIRTY_WORK | psflg::ACTIVE) == psflg::ACTIVE
-        && !process.slice().is_some_and(|work| work.dirty_sys_gc)
         && process.inbox.flags & crate::receive::FS_FLUSHING_SIGS == 0
     {
         SIG_HANDLE_REDS_MAX_PREFERED

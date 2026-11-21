@@ -15,7 +15,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 mod raw;
 use raw::{RawSlot, RetireOp};
-pub(crate) use raw::{later_data, magic_from_later_data, magic_payload as raw_magic_payload};
+pub(crate) use raw::{
+    later_data, later_data_mut, magic_from_later_data, magic_payload as raw_magic_payload,
+};
 
 use crate::Process;
 use crate::load::CodeTables;

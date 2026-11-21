@@ -107,6 +107,10 @@ pub struct DispatchRuntimeHelpers {
     pub erts_call_nif_early: usize,
     /// Entry of `context_switch_simplified` (`YieldFragments::context_switch`).
     pub context_switch: usize,
+    /// Entry of `do_schedule` (`YieldFragments::do_schedule`).
+    pub do_schedule: usize,
+    /// Address of `the_active_code_index`, reloaded by `emit_leave_runtime<eCodeIndex>`.
+    pub the_active_code_index: usize,
     /// `erts_generic_breakpoint(c_p, ci, reg)`, called by `generic_bp_local`.
     pub erts_generic_breakpoint: usize,
     /// erts `call_error_handler(c_p, mfa, reg, func)`, called by `debug_bp`.
@@ -214,6 +218,8 @@ impl DispatchFragments {
             beam_jit_call_bif: 0,
             erts_call_nif_early: 0,
             context_switch: 0,
+            do_schedule: 0,
+            the_active_code_index: 0,
             erts_generic_breakpoint: 0,
             debug_bp_error_handler: 0,
             raise_exception_shared: 0,
@@ -240,6 +246,8 @@ impl DispatchFragments {
             beam_jit_call_bif,
             erts_call_nif_early,
             context_switch,
+            do_schedule,
+            the_active_code_index,
             erts_generic_breakpoint,
             debug_bp_error_handler,
             raise_exception_shared,
@@ -352,6 +360,8 @@ impl DispatchFragments {
                 beam_jit_call_bif,
                 erts_call_nif_early,
                 context_switch,
+                do_schedule,
+                the_active_code_index,
             },
             raise_exception,
         )
@@ -1693,6 +1703,10 @@ struct BifNifRuntime {
     erts_call_nif_early: usize,
     /// Entry of `context_switch_simplified`.
     context_switch: usize,
+    /// Entry of `do_schedule`.
+    do_schedule: usize,
+    /// Address of `the_active_code_index`.
+    the_active_code_index: usize,
 }
 
 /// Emits `call_nif_early`, `call_nif_shared`, `call_bif_shared` (each with
@@ -1721,7 +1735,14 @@ fn emit_nif_fragments(
         beam_jit_call_bif,
         erts_call_nif_early,
         context_switch,
+        do_schedule,
+        the_active_code_index,
     } = runtime;
+    let runtime_tail = EpilogueTargets {
+        context_switch,
+        do_schedule,
+        the_active_code_index,
+    };
     let prologue = crate::common::beam_asm_h::BEAM_ASM_FUNC_PROLOGUE_SIZE;
 
     // call_nif_early: ARG2 = the ErtsCodeInfo behind the trampoline's `bl`; the stub's code
@@ -1760,7 +1781,7 @@ fn emit_nif_fragments(
         encoder.mov_const(Gpr::x(17), beam_jit_call_nif as u64)?;
         encoder.blr(Gpr::x(17))
     })?;
-    emit_bif_nif_epilogue(code, context_switch, raise_exception)?;
+    emit_bif_nif_epilogue(code, &runtime_tail, raise_exception)?;
 
     // call_bif_shared: ARG2 = BIF MFA, ARG3 = I (need not point past an MFA), ARG4 = the
     // function to call. "Heavy" BIFs need up-to-date `c_p->i`, `c_p->current` and
@@ -1788,7 +1809,7 @@ fn emit_nif_fragments(
         // emit_leave_runtime_frame.
         encoder.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 16)
     })?;
-    emit_bif_nif_epilogue(code, context_switch, raise_exception)?;
+    emit_bif_nif_epilogue(code, &runtime_tail, raise_exception)?;
 
     // dispatch_bif: c_p->i points into the trampoline of an ErtsNativeFunc, right after the
     // `info` structure.
@@ -1840,16 +1861,42 @@ fn emit_nif_fragments(
 /// trap, or raise with `c_p->current` as the BIF MFA.
 // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:630-719 (emit_bif_nif_epilogue),
 // OTP-29.1.1.
+/// Where `emit_bif_nif_epilogue` continues: the scheduler entries and the code index it reloads.
+struct EpilogueTargets {
+    context_switch: usize,
+    do_schedule: usize,
+    the_active_code_index: usize,
+}
+
 fn emit_bif_nif_epilogue(
     code: &mut CodeBuffer,
-    context_switch: usize,
+    tail: &EpilogueTargets,
     raise_exception: arinsal_a64::buf::Label,
 ) -> Result<(), BufferError> {
     const ARG3: Gpr = Gpr::x(2);
     const PROCESS_I: u32 = process::I as u32;
     const PROCESS_FREASON: u32 = process::FREASON as u32;
+    const PROCESS_FLAGS: u32 = process::FLAGS as u32;
+    // `active_code_ix` (beam_asm.hpp) and SUPER_TMP.
+    const ACTIVE_CODE_IX: Gpr = Gpr::x(24);
+    const SUPER_TMP: Gpr = Gpr::x(17);
+    // Another process may have loaded new code and notified this one through the call, so the
+    // active code index is reloaded with the rest (`Update::eCodeIndex`).
     emit_leave_runtime(code, 6, RUNTIME_UPDATE)?;
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:559-568 (emit_leave_runtime,
+    // `eCodeIndex`), OTP-29.1.1: keep ERTS_SAVE_CALLS_CODE_IX while saving calls.
+    code.emit(|encoder| {
+        encoder.mov_const(SUPER_TMP, tail.the_active_code_index as u64)?;
+        encoder.ldr_uoff(Gpr::w(17), SUPER_TMP, 0)?;
+        encoder.cmp_imm(
+            ACTIVE_CODE_IX,
+            crate::bif::ERTS_SAVE_CALLS_CODE_IX as u16,
+            false,
+        )?;
+        encoder.csel(ACTIVE_CODE_IX, ACTIVE_CODE_IX, SUPER_TMP, Cond::Eq)
+    })?;
     let check_trap = code.new_label();
+    let trap = code.new_label();
     let error = code.new_label();
     code.cbz(Gpr::x(0), check_trap)?;
     // Return to the continuation the trampoline pushed.
@@ -1864,13 +1911,33 @@ fn emit_bif_nif_epilogue(
         encoder.cmp_imm(Gpr::x(9), TRAP_REASON, false)
     })?;
     code.b_cond(Cond::Ne, error)?;
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:700-701 (emit_bif_nif_epilogue):
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:682-693 (emit_bif_nif_epilogue,
+    // "test trap to hibernate"), OTP-29.1.1: a hibernate trap clears F_HIBERNATE_SCHED and
+    // schedules out through `do_schedule`.
+    code.emit(|encoder| encoder.ldr_uoff(Gpr::w(9), Gpr::x(21), PROCESS_FLAGS))?;
+    code.tbz(
+        Gpr::x(9),
+        arinsal_term::pflags::F_HIBERNATE_SCHED.trailing_zeros() as u8,
+        trap,
+    )?;
+    code.emit(|encoder| {
+        encoder.and_imm(
+            Gpr::w(9),
+            Gpr::w(9),
+            u64::from(!arinsal_term::pflags::F_HIBERNATE_SCHED),
+        )?;
+        encoder.str_uoff(Gpr::w(9), Gpr::x(21), PROCESS_FLAGS)?;
+        encoder.mov_const(SUPER_TMP, tail.do_schedule as u64)?;
+        encoder.br(SUPER_TMP)
+    })?;
+    code.bind(trap)?;
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:695-702 (emit_bif_nif_epilogue):
     // BIF_TRAP sets c_p->i, c_p->arity and c_p->current; ARG3 receives c_p->i for the
     // simplified context switch.
     code.emit(|encoder| {
         encoder.ldr_uoff(ARG3, Gpr::x(21), PROCESS_I)?;
-        encoder.mov_const(Gpr::x(17), context_switch as u64)?;
-        encoder.br(Gpr::x(17))
+        encoder.mov_const(SUPER_TMP, tail.context_switch as u64)?;
+        encoder.br(SUPER_TMP)
     })?;
     code.bind(error)?;
     // raise_exception_shared with bif_mfa = c_p->current (set by call_bif_shared or

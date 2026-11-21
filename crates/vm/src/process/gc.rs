@@ -52,7 +52,11 @@ pub(super) fn collect_on_schedule_in(process: &mut Process) -> bool {
     // `calls += cost; reds -= cost; if (reds <= 0) goto sched_out_proc;` and
     // `if (p->flags & (F_DIRTY_MAJOR_GC|F_DIRTY_MINOR_GC)) goto sched_out_proc;`: a delayed
     // collection leaves at once, before the process runs an instruction on this scheduler.
-    process.heap.abi.fcalls <= 0 || process.slice().is_some_and(|work| work.dirty_sys_gc)
+    process.heap.abi.fcalls <= 0
+        || process
+            .cold
+            .as_ref()
+            .is_some_and(|cold| cold.dirty_gc.is_some())
 }
 
 // g_proc_sched

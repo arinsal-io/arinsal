@@ -482,11 +482,14 @@ impl Vm {
         )
     )]
     pub(crate) fn ret(p: &mut Process, x0: Term) -> Option<Term> {
+        // Only an arm64 bridge CP repeats the loop.
+        #[cfg_attr(not(target_arch = "aarch64"), allow(clippy::never_loop))]
         while let Some(cp) = p.heap.stack_get(0) {
             if cp.classify() == TermKind::Catch {
                 break;
             } else {
                 let word = cp.tagged_word() as usize;
+                #[cfg(target_arch = "aarch64")]
                 if word == arinsal_beamasm::rt::arinsal_enter_native_return as *const () as usize {
                     p.heap.release_stack(1);
                     continue;

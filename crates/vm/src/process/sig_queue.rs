@@ -181,8 +181,7 @@ impl Process {
         }
         crate::bif_traps::vbump_all_reds(self);
         Err(VmError::TrapExport(crate::ExportTrap::new(
-            self,
-            crate::natives::sys::BIF_HANDLE_SIGNALS_RETURN,
+            crate::natives::sys::bif_handle_signals_return_export(),
             vec![from, value],
         )))
     }

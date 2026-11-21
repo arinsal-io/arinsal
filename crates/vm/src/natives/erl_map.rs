@@ -20,6 +20,27 @@ use arinsal_maps::{HashmapMergeContext, MAP_MERGE_LOOP_FACTOR, MapError};
 use arinsal_term::raw::{Cons, MapListValidator, Tuple, ValidatedMapPairs};
 use arinsal_term::{MagicBin, Term, TermBuilder, TermKind, atoms, hashmap_node_children};
 
+static MAPS_MERGE_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+
+/// Initialize the private map merge continuation export.
+// Port of erts/emulator/beam/erl_map.c (hashmap_merge_trap_export initialization), OTP-29.1.1.
+pub(crate) fn init_trap_exports() {
+    crate::bif_traps::init_hidden_export(
+        &MAPS_MERGE_TRAP_EXPORT,
+        "maps",
+        "merge_trap",
+        1,
+        crate::bif_table::bif!(maps_merge_trap_1),
+    );
+}
+
+fn maps_merge_trap_export() -> &'static arinsal_term::ExportEntry {
+    MAPS_MERGE_TRAP_EXPORT
+        .get()
+        .expect("hashmap_merge_trap_export initialized by erl_init")
+}
+
 /// `sizeof(erts_ycf_trap_driver_state_holder)` on a 64-bit build: the magic binary's
 /// `orig_size`.
 // Port of erts/emulator/beam/utils.c (erts_ycf_trap_driver_state_holder), OTP-29.1.1.
@@ -38,25 +59,53 @@ type ProjectionState = TrapContext<Option<MapProjectionWalk>>;
 /// `maps:from_list/1`.
 // Port of erts/emulator/beam/erl_map.c (maps_from_list_1), OTP-29.1.1.
 pub(crate) extern "C" fn maps_from_list_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    maps_build(c_p, reg, i, "maps:from_list/1", false)
+    maps_build(
+        c_p,
+        reg,
+        i,
+        "maps:from_list/1",
+        crate::bif_table::BIF_MAPS_FROM_LIST_1,
+        false,
+    )
 }
 
 /// `maps:from_keys/2`.
 // Port of erts/emulator/beam/erl_map.c (maps_from_keys_2), OTP-29.1.1.
 pub(crate) extern "C" fn maps_from_keys_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    maps_build(c_p, reg, i, "maps:from_keys/2", true)
+    maps_build(
+        c_p,
+        reg,
+        i,
+        "maps:from_keys/2",
+        crate::bif_table::BIF_MAPS_FROM_KEYS_2,
+        true,
+    )
 }
 
 /// `maps:keys/1`.
 // Port of erts/emulator/beam/erl_map.c (maps_keys_1), OTP-29.1.1.
 pub(crate) extern "C" fn maps_keys_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    maps_projection(c_p, reg, i, "maps:keys/1", true)
+    maps_projection(
+        c_p,
+        reg,
+        i,
+        "maps:keys/1",
+        crate::bif_table::BIF_MAPS_KEYS_1,
+        true,
+    )
 }
 
 /// `maps:values/1`.
 // Port of erts/emulator/beam/erl_map.c (maps_values_1), OTP-29.1.1.
 pub(crate) extern "C" fn maps_values_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    maps_projection(c_p, reg, i, "maps:values/1", false)
+    maps_projection(
+        c_p,
+        reg,
+        i,
+        "maps:values/1",
+        crate::bif_table::BIF_MAPS_VALUES_1,
+        false,
+    )
 }
 
 /// `map_size/1`.
@@ -584,14 +633,16 @@ fn ycf_trap(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
     i: u64,
-    process: &mut crate::Process,
-    export: &'static str,
+    bif_number: usize,
     arity: usize,
     state_mref: Term,
 ) -> u64 {
     let mut args = crate::bif_table::bif_arg_vec(reg, arity);
     args[0] = state_mref;
-    let trap = VmError::TrapExport(crate::ExportTrap::new(process, export, args));
+    let trap = VmError::TrapExport(crate::ExportTrap::new(
+        crate::bif_table::trap_export(bif_number),
+        args,
+    ));
     bif_ret(c_p, i, Err(trap))
 }
 
@@ -626,6 +677,7 @@ fn maps_build(
     reg: *mut u64,
     i: u64,
     export: &'static str,
+    bif_number: usize,
     from_keys: bool,
 ) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
@@ -664,7 +716,7 @@ fn maps_build(
                 Ok(Some(value)) => return crate::native_hooks::raw(value),
                 Ok(None) => {
                     process.set_gc_enabled(false);
-                    return ycf_trap(c_p, reg, i, process, export, arity, list);
+                    return ycf_trap(c_p, reg, i, bif_number, arity, list);
                 }
                 Err(error) => return map_error(c_p, reg, i, process, export, arity, error),
             }
@@ -687,7 +739,7 @@ fn maps_build(
     ycf_bump_reds(process, init, reds, FROM_LIST_ITERATIONS_PER_RED);
     match step {
         Ok(Some(value)) => crate::native_hooks::raw(value),
-        Ok(None) => build_first_trap(c_p, reg, i, process, export, arity, walk),
+        Ok(None) => build_first_trap(c_p, reg, i, process, bif_number, arity, walk),
         Err(error) => map_error(c_p, reg, i, process, export, arity, error),
     }
 }
@@ -701,7 +753,7 @@ fn build_first_trap(
     reg: *mut u64,
     i: u64,
     process: &mut crate::Process,
-    export: &'static str,
+    bif_number: usize,
     arity: usize,
     walk: MapBuildWalk,
 ) -> u64 {
@@ -714,7 +766,7 @@ fn build_first_trap(
         Err(error) => return bif_ret(c_p, i, Err(error)),
     };
     process.set_gc_enabled(false);
-    ycf_trap(c_p, reg, i, process, export, arity, state_mref)
+    ycf_trap(c_p, reg, i, bif_number, arity, state_mref)
 }
 
 /// `erts_ycf_trap_driver` over `maps_keys_1_helper` / `maps_values_1_helper`.
@@ -726,6 +778,7 @@ fn maps_projection(
     reg: *mut u64,
     i: u64,
     export: &'static str,
+    bif_number: usize,
     keys: bool,
 ) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
@@ -738,7 +791,7 @@ fn maps_projection(
     if is_boxed(map)
         && map.with_magic_payload_mut::<ProjectionState, _>(|state| state.0.is_some()) == Some(true)
     {
-        return projection_resume(c_p, reg, i, process, export, map);
+        return projection_resume(c_p, reg, i, process, export, bif_number, map);
     }
     // The flatmap arm runs without consuming YCF reductions and never yields.
     let flat = {
@@ -763,6 +816,11 @@ fn projection_hashmap(
     keys: bool,
     map: Term,
 ) -> u64 {
+    let bif_number = if keys {
+        crate::bif_table::BIF_MAPS_KEYS_1
+    } else {
+        crate::bif_table::BIF_MAPS_VALUES_1
+    };
     let init = ycf_reds(process, PROJECTION_ITERATIONS_PER_RED);
     let mut reds = init;
     let started = {
@@ -790,7 +848,7 @@ fn projection_hashmap(
         Err(error) => return bif_ret(c_p, i, Err(error)),
     };
     process.set_gc_enabled(false);
-    ycf_trap(c_p, reg, i, process, export, 1, state_mref)
+    ycf_trap(c_p, reg, i, bif_number, 1, state_mref)
 }
 
 /// X0 is the trap state of a yielded call: the next slice of its walk.
@@ -804,6 +862,7 @@ fn projection_resume(
     i: u64,
     process: &mut crate::Process,
     export: &'static str,
+    bif_number: usize,
     state_mref: Term,
 ) -> u64 {
     let init = ycf_reds(process, PROJECTION_ITERATIONS_PER_RED);
@@ -830,7 +889,7 @@ fn projection_resume(
         Ok(Some(value)) => crate::native_hooks::raw(value),
         Ok(None) => {
             process.set_gc_enabled(false);
-            ycf_trap(c_p, reg, i, process, export, 1, state_mref)
+            ycf_trap(c_p, reg, i, bif_number, 1, state_mref)
         }
         Err(error) => map_error(c_p, reg, i, process, export, 1, error),
     }
@@ -1023,11 +1082,8 @@ fn hashmap_merge(
             };
             // BUMP_ALL_REDS(p); BIF_TRAP1(&hashmap_merge_trap_export, p, ctx->trap_bin)
             crate::natives::erl_bif_chksum::bump_all_reds(process);
-            let trap = crate::natives::erl_bif_lists::bif_trap(
-                process,
-                "maps:merge_trap/1",
-                vec![state_mref],
-            );
+            let trap =
+                crate::natives::erl_bif_lists::bif_trap(maps_merge_trap_export(), vec![state_mref]);
             bif_ret(c_p, i, Err(trap))
         }
         Err(_) => ycf_error(

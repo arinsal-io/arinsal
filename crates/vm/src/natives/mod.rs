@@ -104,6 +104,28 @@ pub(crate) mod node;
 pub(crate) mod proc;
 pub(crate) mod raw;
 
+/// Initialize the static exports owned by erts modules before any process can trap to them.
+// Port of the per-module init functions that call `erts_init_trap_export`, OTP-29.1.1.
+pub(crate) fn init_trap_exports() {
+    sys::init_trap_exports();
+    erl_bif_chksum::init_trap_exports();
+    erl_bif_guard::init_trap_exports();
+    erl_bif_info::init_trap_exports();
+    sys::alloc_info::init_trap_exports();
+    erl_bif_re::init_trap_exports();
+    erl_ptab::init_trap_exports();
+    external::init_trap_exports();
+    binary::init_trap_exports();
+    erl_bif_binary::init_trap_exports();
+    erl_iolist::init_trap_exports();
+    erl_unicode::init_trap_exports();
+    erl_map::init_trap_exports();
+    erl_db::init_trap_exports();
+    ets::init_trap_exports();
+    erl_time_sup::init_trap_exports();
+    crate::signals::init_trap_exports();
+}
+
 /// Arguments passed to a process-aware native. Register windows stay in the scheduler's
 /// register array `reg` and are copied only when a legacy family needs a slice.
 #[derive(Clone, Copy)]
@@ -193,7 +215,6 @@ pub fn implemented_natives() -> &'static [(&'static str, &'static str, u8)] {
             dist::IMPLEMENTED,
             nif::IMPLEMENTED,
             proc::IMPLEMENTED,
-            tty::IMPLEMENTED,
             crate::signals::IMPLEMENTED,
         ] {
             for entry in table {
@@ -215,7 +236,6 @@ fn family_dispatches(module: &str, function: &str, arity: u8) -> bool {
         || dist::recognizes(module, function, arity)
         || nif::recognizes(module, function, arity)
         || proc::recognizes(module, function, arity)
-        || tty::recognizes(module, function, arity)
         || crate::signals::recognizes(module, function, arity)
 }
 
@@ -228,9 +248,6 @@ fn handler_agrees(module: &str, function: &str, arity: u8) -> bool {
     }
     if nif::recognizes(module, function, arity) {
         return nif::handler(module, function, arity).is_some();
-    }
-    if tty::recognizes(module, function, arity) {
-        return arinsal_nif_tty::lookup(module, function, arity).is_some();
     }
     if code::recognizes(module, function, arity)
         || dist::recognizes(module, function, arity)
@@ -429,7 +446,7 @@ fn classify_by_name(
 }
 
 /// Natives whose result depends on VM state, or miss-path side effects that
-/// must still run (`prim_tty` owner, conditional `erl_tracer`).
+/// must still run (conditional `erl_tracer`).
 fn is_dynamic(module: &str) -> bool {
     module == "erl_tracer"
 }
@@ -471,9 +488,6 @@ fn resolve(module: &str, function: &str, arity: u8) -> Option<NativeEntry> {
     }
     if proc_claims(module, function, arity) {
         return Some(NativeEntry::DirectFamily(proc::call));
-    }
-    if tty::recognizes(module, function, arity) {
-        return Some(NativeEntry::DirectFamily(tty::call));
     }
     None
 }

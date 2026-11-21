@@ -331,15 +331,15 @@ impl Process {
                 self.trace_gc(pid, "gc_minor_end", 0);
             }
         }
-        self.slice_mut().dirty_sys_gc = true;
         let cold = self.cold_mut();
         cold.dirty_gc = Some(if major {
             crate::proc_create::DirtyGc::Major
         } else {
             crate::proc_create::DirtyGc::Minor
         });
-        // erts_schedule_dirty_sys_execution: the process moves to a dirty CPU scheduler
-        // when it leaves this one.
+        // erts_schedule_dirty_sys_execution publishes the work directly in p->state; schedule-out
+        // will route the process from that bit to a dirty CPU scheduler.
+        crate::natives::nif::schedule_dirty_sys_execution(self);
         self.delay_heap_collection(need);
         Some(self.delay_garbage_collection_reds())
     }
@@ -428,9 +428,8 @@ impl Process {
             if in_native(word) {
                 return true;
             }
-            // A return or exception trace frame names its traced function (erts `&mfa`) by a
-            // pc in it, kept as a small integer; the process returns into that function's
-            // trace once it exits.
+            // A return or exception trace frame names its traced function by `make_cp(&mfa)`
+            // (beam_bp.c:1253); `function_pc` is the entry that follows that MFA.
             if let Some((crate::trace::TraceFrame::Return { function_pc, .. }, _)) =
                 crate::trace::trace_frame_at(&self.heap, index)
                 && in_native(function_pc)

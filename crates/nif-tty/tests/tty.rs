@@ -1,13 +1,13 @@
+mod common;
+
 use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
-use arinsal_bifs::{BifError, Ctx, ProcessHeapHandle};
 use arinsal_etf::{OwnedTerm as O, decode};
-use arinsal_term::{ProcessHeap, from_owned, to_owned};
+use arinsal_term::{ProcessHeap, to_owned};
 use similar_asserts::assert_eq;
 
 static TERM_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -19,17 +19,13 @@ fn atom(s: &str) -> O {
 fn tuple(a: O, b: O) -> O {
     O::tuple(vec![a, b])
 }
-fn call(name: &str, args: &[O]) -> Result<O, BifError> {
+fn call(name: &str, args: &[O]) -> Result<O, common::Badarg> {
+    common::call(name, args)
+}
+fn tty_from_fds(input: i32, output: i32) -> O {
+    let _ = common::library();
     let mut heap = ProcessHeap::with_words(2048);
-    let mut alloc = ProcessHeapHandle(&mut heap);
-    let terms = args
-        .iter()
-        .map(|a| from_owned(a, &mut alloc).unwrap())
-        .collect::<Vec<_>>();
-    let mut state = arinsal_bifs::BifState::default();
-    let mut ctx = Ctx::new(&mut alloc, &mut state);
-    let nif = arinsal_nif_tty::lookup("prim_tty", name, args.len() as u8).unwrap();
-    nif(&mut ctx, &terms).map(|term| to_owned(term).unwrap())
+    to_owned(arinsal_nif_tty::create_with_fds(&mut heap, input, output).unwrap()).unwrap()
 }
 fn pty() -> (OwnedFd, OwnedFd) {
     let (mut master, mut slave) = (-1, -1);
@@ -79,20 +75,18 @@ fn registry_matches_otp_nifs() {
         ("tputs_nif", 2),
     ];
     for (name, arity) in entries {
-        assert!(
-            arinsal_nif_tty::lookup("prim_tty", name, arity).is_some(),
-            "{name}/{arity}"
-        );
+        assert!(common::has(name, arity), "{name}/{arity}");
     }
-    assert!(arinsal_nif_tty::lookup("prim_tty", "tty_create", 0).is_none());
-    assert!(arinsal_nif_tty::lookup("other", "isatty", 1).is_none());
+    assert!(!common::has("tty_create", 0));
+    assert!(arinsal_nif_tty::has("isatty", 1));
+    assert!(!arinsal_nif_tty::has("isatty", 0));
 }
 
 #[test]
 fn pty_io_modes_geometry_and_selection() {
     let (master, slave) = pty();
     let original = attrs(slave.as_raw_fd());
-    let tty = arinsal_nif_tty::create_with_fds(slave.as_raw_fd(), slave.as_raw_fd()).unwrap();
+    let tty = tty_from_fds(slave.as_raw_fd(), slave.as_raw_fd());
     let opts = |input| O::Map(vec![(atom("input"), atom(input))]);
     assert_eq!(
         call("tty_init", &[tty.clone(), opts("raw")]).unwrap(),
@@ -124,14 +118,10 @@ fn pty_io_modes_geometry_and_selection() {
         call("tty_select", &[tty.clone(), read_ref.clone()]).unwrap(),
         atom("ok")
     );
-    let selection = arinsal_nif_tty::selection(&tty).unwrap().unwrap();
-    assert_eq!(selection.tty, tty);
-    assert_eq!(selection.reference, read_ref);
     let input = b"hello";
     // SAFETY: master is open and input points to five bytes.
     let written = unsafe { libc::write(master.as_raw_fd(), input.as_ptr().cast(), input.len()) };
     assert_eq!(written, input.len() as isize);
-    assert!(arinsal_nif_tty::wait_readable(&tty, Duration::from_secs(1)).unwrap());
     assert_eq!(
         call("read_nif", &[tty.clone(), read_ref, O::Int(5)]).unwrap(),
         tuple(atom("ok"), O::Binary(input.to_vec()))
@@ -164,7 +154,10 @@ fn pty_io_modes_geometry_and_selection() {
         call("tty_init", &[tty.clone(), opts("raw")]).unwrap(),
         atom("ok")
     );
-    arinsal_nif_tty::release(&tty).unwrap();
+    assert_eq!(
+        call("tty_init", &[tty, opts("cooked")]).unwrap(),
+        atom("ok")
+    );
     assert_eq!(
         attrs(slave.as_raw_fd()).c_lflag & (libc::ICANON | libc::ECHO),
         original.c_lflag & (libc::ICANON | libc::ECHO)
@@ -181,10 +174,14 @@ fn descriptor_kinds() {
     assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
     // SAFETY: successful pipe returned new owned descriptors.
     let (read, write) = unsafe { (OwnedFd::from_raw_fd(pipe[0]), OwnedFd::from_raw_fd(pipe[1])) };
-    assert!(arinsal_nif_tty::isatty_fd(slave.as_raw_fd()).unwrap());
-    assert!(!arinsal_nif_tty::isatty_fd(file.as_raw_fd()).unwrap());
-    assert!(!arinsal_nif_tty::isatty_fd(read.as_raw_fd()).unwrap());
-    assert!(!arinsal_nif_tty::isatty_fd(write.as_raw_fd()).unwrap());
+    // SAFETY: isatty only examines the descriptor.
+    assert_ne!(unsafe { libc::isatty(slave.as_raw_fd()) }, 0);
+    // SAFETY: isatty only examines the descriptor.
+    assert_eq!(unsafe { libc::isatty(file.as_raw_fd()) }, 0);
+    // SAFETY: isatty only examines the descriptor.
+    assert_eq!(unsafe { libc::isatty(read.as_raw_fd()) }, 0);
+    // SAFETY: isatty only examines the descriptor.
+    assert_eq!(unsafe { libc::isatty(write.as_raw_fd()) }, 0);
     fs::remove_file(path).unwrap();
 }
 
@@ -202,7 +199,7 @@ fn write_finishes_after_partial_nonblocking_writes() {
     // SAFETY: the pipe fd remains open and flags are from F_GETFL.
     let status = unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
     assert_eq!(status, 0);
-    let tty = arinsal_nif_tty::create_with_fds(read.as_raw_fd(), write.as_raw_fd()).unwrap();
+    let tty = tty_from_fds(read.as_raw_fd(), write.as_raw_fd());
     let bytes = vec![0x5a; 256 * 1024];
     let expected_len = bytes.len();
     let reader = std::thread::spawn(move || {
@@ -225,7 +222,7 @@ fn write_finishes_after_partial_nonblocking_writes() {
         atom("ok")
     );
     assert_eq!(reader.join().unwrap(), bytes);
-    arinsal_nif_tty::release(&tty).unwrap();
+    let _ = tty;
 }
 
 #[derive(Clone, Copy)]

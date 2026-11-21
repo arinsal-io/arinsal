@@ -719,6 +719,8 @@ fn next_catch_trace(
                         function_pc,
                         session,
                     } => {
+                        let session =
+                            crate::trace::session_id_from_frame_term(process, session).unwrap_or(0);
                         let class_reason = exceptions::trace_class_reason(process, class, reason)?;
                         crate::trace::native_return_event(
                             vm,
@@ -731,9 +733,13 @@ fn next_catch_trace(
                         )?;
                     }
                     crate::trace::TraceFrame::Return { session, .. } => {
+                        let session =
+                            crate::trace::session_id_from_frame_term(process, session).unwrap_or(0);
                         crate::trace::release_return_frame(process, session);
                     }
-                    crate::trace::TraceFrame::ReturnTo { session } => sessions.push(session),
+                    crate::trace::TraceFrame::ReturnTo { session } => sessions.push(
+                        crate::trace::session_id_from_frame_term(process, session).unwrap_or(0),
+                    ),
                     crate::trace::TraceFrame::CallAcc => {}
                 }
                 index += frame_words;
@@ -816,8 +822,14 @@ fn found_catch(
 fn register_bridge_continuation() -> Result<(), &'static str> {
     static REGISTERED: OnceLock<Result<(), &'static str>> = OnceLock::new();
     *REGISTERED.get_or_init(|| {
-        let address = arinsal_beamasm::rt::arinsal_enter_native_return as *const () as usize;
-        arinsal_term::register_native_code_range(address, address + 4)?;
+        // x86 has no bridge CP: the stack bottom is `beam_normal_exit`, registered with the
+        // `erts_beamasm` module (beamasm_init). Trace returns on x86 are the same module.
+        #[cfg(target_arch = "aarch64")]
+        {
+            let address = arinsal_beamasm::rt::arinsal_enter_native_return as *const () as usize;
+            arinsal_term::register_native_code_range(address, address + 4)?;
+        }
+        #[cfg(target_arch = "aarch64")]
         for kind in [
             crate::trace::TraceFrameKind::ReturnTrace,
             crate::trace::TraceFrameKind::ExceptionTrace,
@@ -1017,7 +1029,11 @@ pub(crate) fn native_prepare(
     // Port of erts/emulator/beam/jit/x86/process_main.cpp (process_main), OTP-29.1.1.
     process.heap.abi.i = code_address as *const std::ffi::c_void;
     process.heap.abi.arity = arity;
-    registers.tmp_mem[3] = 0;
+    // The arm64 exit marker the native exit fragment reads.
+    #[cfg(target_arch = "aarch64")]
+    {
+        registers.tmp_mem[3] = 0;
+    }
     process.heap.set_native_allocation(true);
     Ok(NativeEntry {
         code_address,
@@ -1150,7 +1166,11 @@ fn native_prepare_entry(
     // `jmp c_p->i` leaves `c_p->current` as the process left it (see native_prepare).
     process.heap.abi.i = code_ptr;
     process.heap.abi.arity = arity;
-    registers.tmp_mem[3] = 0;
+    // The arm64 exit marker the native exit fragment reads.
+    #[cfg(target_arch = "aarch64")]
+    {
+        registers.tmp_mem[3] = 0;
+    }
     process.heap.set_native_allocation(true);
     // The scheduler set `esdp->current_process` when it scheduled the process in
     // (Executor::run), so the NIF services native code calls already see this process.
@@ -1267,22 +1287,20 @@ pub(crate) fn native_exit(
         }
         ExitReason::Yield => {
             let resume = process.heap.abi.i as usize;
-            let bridge_return =
-                arinsal_beamasm::rt::arinsal_enter_native_return as *const () as usize;
-            if resume == bridge_return {
+            #[cfg(target_arch = "aarch64")]
+            if resume == arinsal_beamasm::rt::arinsal_enter_native_return as *const () as usize {
                 // The native function has returned into the exit bridge: the normal
                 // return path continues with what lies below (an interpreter caller,
                 // or nothing when the process is done).
                 process.set_native_pc(None);
-                ExitReason::Returned
-            } else {
-                process.native_continuation_resume = true;
-                // The yield site stored its live X register count in `c_p->arity`.
-                process.native_arity_set = true;
-                process.gc_live = usize::from(process.heap.abi.arity);
-                process.set_native_pc(Some(if resume == 0 { code_address } else { resume }));
-                ExitReason::Yield
+                return Ok(ExitReason::Returned);
             }
+            process.native_continuation_resume = true;
+            // The yield site stored its live X register count in `c_p->arity`.
+            process.native_arity_set = true;
+            process.gc_live = usize::from(process.heap.abi.arity);
+            process.set_native_pc(Some(if resume == 0 { code_address } else { resume }));
+            ExitReason::Yield
         }
         ExitReason::Returned => {
             process.set_native_pc(None);

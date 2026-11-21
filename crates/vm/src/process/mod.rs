@@ -53,7 +53,6 @@ pub(crate) use self::message_queue::*;
 pub(crate) use self::receive::*;
 pub use self::runtime::ScheduledResult;
 pub(crate) use self::runtime::*;
-use self::schedule::*;
 pub(crate) use self::sig_queue::*;
 pub use self::spawn_eval::EntryProcess;
 use self::spawn_eval::*;

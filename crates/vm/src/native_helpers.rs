@@ -85,9 +85,6 @@ pub(crate) fn static_nif_job(
     })?;
     // The job runs on this thread; NIF services find the process through these.
     crate::natives::nif::refresh_hub_native(process);
-    if module == "prim_tty" {
-        crate::natives::tty::note_caller_native(process);
-    }
     let args = process.x.get(..usize::from(arity))?.to_vec();
     let fcalls = process.heap.abi.fcalls;
     let pinned_caller =
@@ -124,9 +121,6 @@ pub(crate) fn run_static_nif(
         )));
     };
     crate::natives::nif::refresh_hub_native(process);
-    if module == "prim_tty" {
-        crate::natives::tty::note_caller_native(process);
-    }
     let args = reg[..usize::from(arity)].to_vec();
     let done = process
         .cold
@@ -194,9 +188,6 @@ pub extern "C" fn arinsal_beamasm_static_nif(
     }
     // Like the interpreter's NativeBody, the body reads the scheduler hub, which process_main
     // installed when the process was scheduled in.
-    if nif.module == "prim_tty" {
-        crate::natives::tty::note_caller_native(process);
-    }
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:635 (beam_jit_call_nif): `current` is
     // set "to please handle_error" before the NIF runs.
     if let Some(export) =
@@ -218,10 +209,6 @@ pub(crate) fn static_nif_dirty_class(
 ) -> Option<arinsal_bifs::SchedulerClass> {
     use arinsal_bifs::SchedulerClass;
     match module {
-        "prim_tty" => arinsal_nif_tty::dirty_io(function, arity).then_some(SchedulerClass::DirtyIo),
-        "prim_socket" | "prim_net" => {
-            arinsal_nif_socket::dirty_io(module, function, arity).then_some(SchedulerClass::DirtyIo)
-        }
         "zstd" => {
             arinsal_nif_zlib::dirty_cpu(module, function, arity).then_some(SchedulerClass::DirtyCpu)
         }
@@ -250,7 +237,7 @@ pub(crate) fn moves_to_dirty(
         SchedulerClass::DirtyCpu => current == arinsal_sched::SchedulerType::DirtyCpu,
         SchedulerClass::Normal => true,
     };
-    (!already && (module == "prim_tty" || process.runtime.is_some())).then_some(class)
+    (!already && process.runtime.is_some()).then_some(class)
 }
 
 /// Leave native code through the dirty NIF dispatch trap; the executor runs NIF

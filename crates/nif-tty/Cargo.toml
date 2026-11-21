@@ -10,7 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-arinsal-bifs.workspace = true
+arinsal-nif.workspace = true
 arinsal-term.workspace = true
 arinsal-etf.workspace = true
 libc = "0.2.175"

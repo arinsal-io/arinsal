@@ -14,7 +14,26 @@ use arinsal_sched::Scheduler;
 use arinsal_term::{MagicBin, Term, TermBuilder};
 use std::sync::Arc;
 
-pub(crate) const PTAB_LIST_CONTINUATION: &str = "erlang:ptab_list_continue/2";
+static PTAB_LIST_CONTINUE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+
+/// Initialize the ptab module's hidden continuation export.
+// Port of erts/emulator/beam/erl_ptab.c:1319 (`erts_init_ptab`), OTP-29.1.1.
+pub(crate) fn init_trap_exports() {
+    crate::bif_traps::init_hidden_export(
+        &PTAB_LIST_CONTINUE_EXPORT,
+        "erlang",
+        "ptab_list_continue",
+        2,
+        crate::bif_table::bif!(ptab_list_continue_2),
+    );
+}
+
+fn ptab_list_continue_export() -> &'static arinsal_term::ExportEntry {
+    PTAB_LIST_CONTINUE_EXPORT
+        .get()
+        .expect("ptab_list_continue_export initialized by erl_init")
+}
 const ERTS_PTAB_LIST_STATE_SIZE: usize = 64;
 const CHUNK_SIZE: u32 = 1000;
 const INDICES_PER_RED: u32 = 25;
@@ -277,11 +296,7 @@ pub(crate) extern "C" fn ptab_list_continue_2(
     }
 
     crate::bif_traps::vbump_all_reds(process);
-    let trap = ExportTrap::new(
-        process,
-        PTAB_LIST_CONTINUATION,
-        vec![accumulator, magic_ref],
-    );
+    let trap = ExportTrap::new(ptab_list_continue_export(), vec![accumulator, magic_ref]);
     bif_ret(c_p, i, Err(VmError::TrapExport(trap)))
 }
 
@@ -347,11 +362,7 @@ fn ptab_list(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, processes: bool) ->
     };
     crate::bif_traps::vbump_all_reds(process);
     set_bif_arg(reg, 0, accumulator);
-    let trap = ExportTrap::new(
-        process,
-        PTAB_LIST_CONTINUATION,
-        vec![accumulator, magic_ref],
-    );
+    let trap = ExportTrap::new(ptab_list_continue_export(), vec![accumulator, magic_ref]);
     bif_ret(c_p, i, Err(VmError::TrapExport(trap)))
 }
 

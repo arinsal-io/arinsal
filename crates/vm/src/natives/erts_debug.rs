@@ -2347,8 +2347,7 @@ pub(crate) fn internal_state_set(
         }
         crate::bif_traps::vbump_all_reds(process);
         return Err(VmError::TrapExport(crate::ExportTrap::new(
-            process,
-            "erts_debug:set_internal_state/2",
+            crate::bif_table::trap_export(crate::bif_table::BIF_ERTS_DEBUG_SET_INTERNAL_STATE_2),
             vec![selector, value],
         )));
     }

@@ -35,4 +35,3 @@ pub mod rt;
 mod test_sched;
 
 pub use beam_asm::*;
-pub use rt::{set_process_main_labels, take_native_exit};

@@ -5,10 +5,6 @@ pub(crate) struct Runtime {
     pub(crate) statistics: crate::natives::sys::StatisticsState,
     /// The node's code indexes and their code tables.
     pub(crate) code: Arc<crate::code_ix::CodeIndexes>,
-    /// Runtime-owned stable exports indexed by the target id interned with each continuation.
-    /// The entry remains the indirection when a module replaces code, as in erts' export table.
-    pub(super) trap_exports:
-        [OnceLock<Arc<arinsal_term::ExportEntry>>; crate::bif_traps::TRAP_EXPORT_CAPACITY],
     pub(crate) dirty_signal_handlers: Mutex<std::collections::HashSet<Pid>>,
     /// Pid of `erts_literal_area_collector` (an unregistered system process).
     pub(crate) literal_collector: Mutex<Option<Pid>>,
@@ -59,52 +55,7 @@ pub(crate) struct Runtime {
     pub(crate) persistent_term_resume_owner: std::sync::atomic::AtomicU64,
 }
 
-impl Process {
-    pub(crate) fn trap_export_entry(
-        &self,
-        target: &'static crate::bif_traps::ContinuationTarget,
-    ) -> Arc<arinsal_term::ExportEntry> {
-        self.runtime.map_or_else(
-            || {
-                Arc::new(arinsal_term::ExportEntry::new(
-                    target.module_atom,
-                    target.function_atom,
-                    target.arity as u32,
-                ))
-            },
-            |runtime| runtime.trap_export_entry(target),
-        )
-    }
-}
-
 impl Runtime {
-    // Port of erts/emulator/beam/export.c:200-245 (erts_export_get_or_make_stub), OTP-29.1.1.
-    pub(crate) fn trap_export_entry(
-        &self,
-        target: &'static crate::bif_traps::ContinuationTarget,
-    ) -> Arc<arinsal_term::ExportEntry> {
-        let mfa = (
-            target.module_atom,
-            target.function_atom,
-            target.arity as u32,
-        );
-        let export = self
-            .trap_exports
-            .get(target.trap_export_id)
-            .expect("trap export table capacity")
-            .get_or_init(|| {
-                // A hidden trap export (`erts_init_trap_export`) is a static `Export` that no
-                // export table holds, so reloading its module cannot invalidate it.
-                let hidden = target.trap_function.is_some();
-                if hidden {
-                    Arc::clone(crate::beamasm_integration::make_export(mfa))
-                } else {
-                    crate::export::export_get_or_make_stub(mfa)
-                }
-            });
-        Arc::clone(export)
-    }
-
     /// Read ranges and module tables from one active code index.
     pub(crate) fn with_active_code<R>(
         &self,

@@ -1,46 +1,6 @@
 use super::executor_run::process_main;
 use super::*;
 
-/// A suspended process that would run on is parked instead. Its queued signals are handled
-/// with the RUNNING_SYS reds budget (erts schedules it for them as system tasks).
-/// Returns `Yield` when a resume raced with this suspension, so it keeps running.
-// Port of erts/emulator/beam/erl_process.c:9742 (ERTS_PSFLG_SUSPENDED processes are scheduled for
-// ERTS_PSFLG_ACTIVE_SYS signal handling only) and :10319-10350 (erts_proc_sig_handle_incoming
-// with a reds budget), OTP-29.1.1.
-pub(super) fn park_suspended(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-) -> Result<RunState, VmError> {
-    use arinsal_sched::psflg;
-    use std::sync::atomic::Ordering;
-    let pid = ctx.pid();
-    process.cold_mut().sys_task_point = true;
-    let state = ctx.proc_state().load(Ordering::Acquire);
-    let handled = if state & (psflg::SIG_Q | psflg::NMSG_SIG_IN_Q) != 0 {
-        super::executor_run::schedule_in_signals(process, ctx, state)
-    } else {
-        Ok(())
-    };
-    let executed = handled.and_then(|()| crate::signals::execute_sys_tasks(process, ctx));
-    process.cold_mut().sys_task_point = false;
-    executed?;
-    // The resumer's wake-up signal may have been consumed by the RUNNING_SYS handling above:
-    // re-check so a resume racing with this suspension is not lost.
-    if process
-        .runtime
-        .as_ref()
-        .is_none_or(|runtime| runtime.suspend_total_of(pid) == 0)
-    {
-        return Ok(RunState::Yield);
-    }
-    // Signals queued since the drain keep the process active: the next slice drains them.
-    if !ctx.clear_active_unless_queued() {
-        return Ok(RunState::Yield);
-    }
-    process.slice_mut().suspend_parked = true;
-    Ok(RunState::Wait)
-}
-
 impl Task for Process {
     type Message = Message;
     type SchedulerData = SchedulerData;
@@ -320,8 +280,10 @@ impl Task for Process {
                     .slice
                     .take()
                     .expect("schedule_next continues the slice it left");
+                // process_main resumes the slice only at its schedule-out (`context_switch*`,
+                // `do_schedule`): the entry yielded.
                 let step = data.registers.with(|reg| {
-                    let exit = arinsal_beamasm::take_native_exit(reg);
+                    let exit = arinsal_beamasm::ExitReason::Yield;
                     slice_step(process, ctx, reg, &mut slice, Some(exit))
                 });
                 (slice, step)
@@ -716,12 +678,6 @@ impl Process {
         {
             crate::bif_traps::note_export_trap(self);
         }
-        // A native BIF yield returns before the interpreter's suspend check. erts leaves
-        // a suspended process out of the run queue (ERTS_PSFLG_SUSPENDED): the code-permission
-        // seize failure is `erts_suspend` plus `ERTS_BIF_YIELD`.
-        if matches!(result, Ok(RunState::Yield)) && crate::suspend::ctx_suspended(ctx) {
-            result = park_suspended(self, ctx);
-        }
         if matches!(result, Ok(RunState::Yield | RunState::Wait))
             && let Err(error) = crate::signals::reschedule_deferred_sys_tasks(self, ctx)
         {
@@ -755,14 +711,15 @@ impl Process {
             self.slice_mut().profile_active = false;
         }
         // Port of erts/emulator/beam/erl_process.c:6747-6763 (schedule_out_process), OTP-29.1.1:
-        // with GC disabled the dirty collection is dropped; the next collection does it.
+        // with GC disabled, drop the deferred GC and clear DIRTY_ACTIVE_SYS before enqueueing.
         if !ctx.scheduler_type().is_dirty()
             && !self.heap.gc_enabled()
-            && self.cold.as_mut().is_some_and(|cold| {
-                cold.dirty_gc.take().is_some() && cold.dirty_sys_tasks.is_empty()
-            })
+            && let Some(cold) = self.cold.as_mut()
+            && cold.dirty_sys_tasks.is_empty()
         {
-            self.update_work(|work| work.dirty_sys_gc = false);
+            cold.dirty_gc = None;
+            ctx.proc_state()
+                .fetch_and(!arinsal_sched::psflg::DIRTY_ACTIVE_SYS, Ordering::AcqRel);
         }
         match result {
             // Port of erts/emulator/beam/erl_process.c:6695-6840 (schedule_out_process),
@@ -770,20 +727,10 @@ impl Process {
             // CPU run queue.
             // The schedule-out sets the ACTIVE bit others read (remote_status) instead of
             // publishing a status under the runtime lock.
-            Ok(RunState::Yield)
-                if !ctx.scheduler_type().is_dirty()
-                    && self.slice().is_some_and(|work| work.dirty_sys_gc) =>
-            {
-                // ERTS_PSFLG_DIRTY_ACTIVE_SYS sends it to the dirty CPU run queue.
-                ctx.set_dirty_active_sys();
-            }
             Ok(RunState::Yield) => {}
-            Ok(RunState::Wait) => {
-                // The wait site cleared ERTS_PSFLG_ACTIVE under the msgq lock
-                // (beam_jit_wait_locked, erts_hibernate).
-                let _ =
-                    self.take_work(|work| std::mem::take(&mut work.suspend_parked).then_some(()));
-            }
+            // The wait site cleared ERTS_PSFLG_ACTIVE under the msgq lock
+            // (beam_jit_wait_locked, erts_hibernate).
+            Ok(RunState::Wait) => {}
             Ok(RunState::Done(term)) => {
                 if trace_boot_enabled() {
                     eprintln!(
@@ -821,9 +768,6 @@ impl Process {
                     return;
                 }
                 if let VmError::Dirty(kind) = error {
-                    if self.slice().is_some_and(|work| work.dirty_sys_gc) {
-                        ctx.set_dirty_active_sys();
-                    }
                     Self::schedule_dirty(ctx, kind);
                     return;
                 }

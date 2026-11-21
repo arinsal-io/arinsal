@@ -393,8 +393,7 @@ fn await_timer_access(
     *guard = TimerAccess::Awaiting { target: me, reply };
     drop(guard);
     Err(VmError::TrapExport(crate::ExportTrap::new(
-        process,
-        "erts_internal:await_result/1",
+        crate::natives::sys::await_result_export(),
         vec![rref],
     )))
 }

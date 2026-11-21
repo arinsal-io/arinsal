@@ -1,4 +1,7 @@
-use arinsal_sched::{Config, ErtsThrPrgrLaterOp, Event, Payload, Pid, Scheduler, Signal, Task};
+use arinsal_sched::{
+    Config, ErtsThrPrgrLaterOp, Event, Payload, Pid, Scheduler, Signal, Task,
+    erts_schedule_thr_prgr_later_cleanup_op_current,
+};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -735,6 +738,92 @@ fn thread_progress_later_waits_for_running_slices_without_blocking() {
     release.store(true, Ordering::Release);
     while !fired.load(Ordering::Acquire) {
         assert!(Instant::now() < deadline, "later operation never ran");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// erl_process.c:2295-2368: `table_updater` schedules `scheduled_deleter` as a later cleanup
+/// op from inside `lop->func`. With one scheduler the nested op must still run.
+struct NestedCleanup {
+    parent: ErtsThrPrgrLaterOp,
+    child: ErtsThrPrgrLaterOp,
+    parent_ran: Arc<AtomicBool>,
+    child_ran: Arc<AtomicBool>,
+    scheduled: bool,
+}
+
+fn nested_cleanup_parent(data: *mut ()) {
+    // SAFETY: `data` is the live `NestedCleanup` task until `child_ran`.
+    let this = unsafe { &mut *data.cast::<NestedCleanup>() };
+    this.parent_ran.store(true, Ordering::Release);
+    let scheduled = erts_schedule_thr_prgr_later_cleanup_op_current::<NestedCleanup>(
+        nested_cleanup_child,
+        data,
+        this.child.as_list_node(),
+        8,
+    );
+    similar_asserts::assert_eq!(scheduled, true);
+}
+
+fn nested_cleanup_child(data: *mut ()) {
+    // SAFETY: `data` is the live `NestedCleanup` task until this op runs.
+    let this = unsafe { &*data.cast::<NestedCleanup>() };
+    this.child_ran.store(true, Ordering::Release);
+}
+
+impl Task for NestedCleanup {
+    type Message = u32;
+    type SchedulerData = ();
+    fn run(
+        c_p: &mut arinsal_sched::CP<'_, Self>,
+        esdp: &arinsal_sched::ErtsSchedulerData<Self>,
+        _: u32,
+        _calls: &mut u32,
+    ) {
+        esdp.with_ctx(c_p, |this, ctx| {
+            if !this.scheduled {
+                this.scheduled = true;
+                ctx.erts_schedule_thr_prgr_later_op(
+                    nested_cleanup_parent,
+                    std::ptr::from_mut(this).cast(),
+                    this.parent.as_list_node(),
+                );
+            }
+            let _ = ctx.clear_active_unless_queued();
+        })
+    }
+}
+
+#[test]
+fn nested_later_cleanup_op_from_callback_runs_on_one_scheduler() {
+    let sched = start_scheduler(Config {
+        workers: 1,
+        max_processes: 16,
+        dirty_cpu_schedulers: 1,
+        dirty_io_schedulers: 1,
+        ..Config::default()
+    });
+    let parent_ran = Arc::new(AtomicBool::new(false));
+    let child_ran = Arc::new(AtomicBool::new(false));
+    sched
+        .spawn(NestedCleanup {
+            parent: ErtsThrPrgrLaterOp::new(),
+            child: ErtsThrPrgrLaterOp::new(),
+            parent_ran: Arc::clone(&parent_ran),
+            child_ran: Arc::clone(&child_ran),
+            scheduled: false,
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !parent_ran.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "parent later op never ran");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    while !child_ran.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "nested later cleanup op scheduled from a callback never ran"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
 }

@@ -1,21 +1,30 @@
 //! Unix implementations of the OTP 29.1.1 `prim_socket` and `prim_net` NIFs.
 //!
-//! A socket is a resource: a magic reference whose payload is the descriptor, and whose
-//! destructor runs when the last reference to it is released. The scheduler supplies a
-//! [`Reactor`] and calls [`down`] when a monitored process exits. No socket call waits for
-//! readiness on a scheduler thread.
+//! `prim_socket` is a static NIF library (`ERL_NIF_INIT(prim_socket, ...)`):
+//! [`prim_socket_nif_init`] is the `erts_static_nif_tab` entry. A socket is a resource:
+//! a magic reference whose payload is the descriptor, and whose destructor runs when the
+//! last reference to it is released. The scheduler supplies a [`Reactor`] and calls
+//! [`down`] when a monitored process exits. No socket call waits for readiness on a
+//! scheduler thread.
+//!
+//! `prim_net` still binds through the name-matched `lookup` path until its own static
+//! library lands.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use arinsal_bifs::{BifError, BifFn, Ctx};
+use arinsal_bifs::BifError;
 use arinsal_etf::OwnedTerm as O;
-use arinsal_term::{HeapAlloc, MagicBin, Node, Term, from_owned, to_owned};
+use arinsal_term::MagicBin;
 
 mod net;
 pub use net::{servbyname, servbyport};
 mod socket;
+pub use socket::prim_socket_nif_init;
+mod net_nif;
+pub use net_nif::prim_net_nif_init;
+mod raw;
 
 /// Serializes the tests that install a process-wide [`Reactor`].
 #[cfg(test)]
@@ -302,7 +311,7 @@ pub fn set_reactor(reactor: Option<Arc<dyn Reactor>>) {
 
 /// Associate a resource with its controlling process.
 pub fn set_owner(handle: &O, pid: O) -> Result<(), BifError> {
-    socket::set_owner(handle, pid)
+    socket::set_owner(handle, pid).map_err(|_| BifError::BADARG)
 }
 
 /// The resource down callback: the process `pid`, monitored through
@@ -348,228 +357,9 @@ pub fn abort_message(handle: &O, reference: &O, reason: &O) -> O {
     ])
 }
 
-/// Resolve a NIF entry in `prim_socket` or `prim_net`.
-pub fn lookup(module: &str, name: &str, arity: u8) -> Option<BifFn> {
-    lookup_entry(module, name, arity)
-}
-
-/// Whether the `prim_socket` or `prim_net` NIF `name/arity` is flagged
-/// `ERL_NIF_DIRTY_JOB_IO_BOUND`, so the VM runs it on a dirty IO scheduler.
-pub fn dirty_io(module: &str, name: &str, arity: u8) -> bool {
-    match module {
-        "prim_socket" => socket::dirty_io(name, arity),
-        "prim_net" => net::dirty_io(name, arity),
-        _ => false,
-    }
-}
-
-struct Heap<'a, H: HeapAlloc + ?Sized>(&'a mut H);
-impl<H: HeapAlloc + ?Sized> HeapAlloc for Heap<'_, H> {
-    fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        self.0.alloc(words)
-    }
-    fn retain_binary(&mut self, value: Arc<arinsal_term::RefcBinary>) {
-        self.0.retain_binary(value)
-    }
-    fn link_bin_ref(
-        &mut self,
-        bin_ref: *mut u64,
-        writable: bool,
-        overhead_words: u64,
-        owner: Option<arinsal_term::OwnedBinaryRef>,
-    ) {
-        HeapAlloc::link_bin_ref(self.0, bin_ref, writable, overhead_words, owner)
-    }
-    fn retain_writable_binary(&mut self, value: Arc<arinsal_term::WritableBinary>) {
-        self.0.retain_writable_binary(value)
-    }
-    fn supports_writable_binary(&self) -> bool {
-        self.0.supports_writable_binary()
-    }
-    fn link_magic_ref(&mut self, thing: *mut u64, owner: MagicBin) {
-        self.0.link_magic_ref(thing, owner)
-    }
-    fn supports_magic(&self) -> bool {
-        self.0.supports_magic()
-    }
-    fn add_bin_vheap(&mut self, words: u64) {
-        self.0.add_bin_vheap(words)
-    }
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        binary: Arc<arinsal_term::WritableBinary>,
-        apparent_size_bits: usize,
-    ) {
-        self.0
-            .retain_writable_binary_with_apparent_size(binary, apparent_size_bits)
-    }
-    fn update_writable_binary_overhead(
-        &mut self,
-        source: Term,
-        old_size_bits: usize,
-        new_size_bits: usize,
-    ) {
-        self.0
-            .update_writable_binary_overhead(source, old_size_bits, new_size_bits)
-    }
-    fn link_external_binary(
-        &mut self,
-        bin_ref: *mut u64,
-        binary: Arc<arinsal_term::ExternalBinary>,
-    ) {
-        self.0.link_external_binary(bin_ref, binary)
-    }
-    fn supports_external_binary(&self) -> bool {
-        self.0.supports_external_binary()
-    }
-    fn link_node(&mut self, thing: *mut u64, value: Node) {
-        self.0.link_node(thing, value)
-    }
-}
-
-thread_local! {
-    static RAISED: std::cell::RefCell<Option<O>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Raise `error:Reason` from the NIF currently running on this thread, like
-/// `enif_raise_exception`. Return the result from the NIF body.
-pub(crate) fn raise(reason: O) -> BifError {
-    RAISED.with(|raised| *raised.borrow_mut() = Some(reason));
-    BifError::Unsupported("enif_raise_exception")
-}
-
-fn call(
-    ctx: &mut Ctx<'_>,
-    args: &[Term],
-    f: impl FnOnce(&[O]) -> Result<O, BifError>,
-) -> Result<Term, BifError> {
-    let args = args
-        .iter()
-        .map(|a| to_owned(*a).map_err(|_| BifError::BADARG))
-        .collect::<Result<Vec<_>, _>>()?;
-    RAISED.with(|raised| raised.borrow_mut().take());
-    let mark = socket::created_mark();
-    let outcome = f(&args);
-    let result = match outcome {
-        Ok(result) => result,
-        Err(error) => {
-            let raised = match RAISED.with(|raised| raised.borrow_mut().take()) {
-                Some(reason) => from_owned(&reason, &mut Heap(&mut ctx.heap))
-                    .map_err(|_| BifError::SystemLimit)
-                    .and_then(|reason| Err(BifError::Error(reason))),
-                None => Err(error),
-            };
-            socket::release_created(mark);
-            return raised;
-        }
-    };
-    let term = from_owned(&result, &mut Heap(&mut ctx.heap)).map_err(|_| BifError::SystemLimit);
-    socket::release_created(mark);
-    term
-}
-
-macro_rules! entries {
-    ($module:literal, $dispatch:path; $(($function:ident, $name:literal, $arity:literal)),* $(,)?) => {
-        $(fn $function(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-            if args.len() != $arity { return Err(BifError::BADARG); }
-            call(ctx, args, |owned| $dispatch($name, owned))
-        })*
-    };
-}
-
-entries!("prim_socket", socket::dispatch;
-    (s_info0,"nif_info",0),(s_info1,"nif_info",1),(s_supports0,"nif_supports",0),(s_supports1,"nif_supports",1),
-    (s_command,"nif_command",1),(s_open2,"nif_open",2),(s_open4,"nif_open",4),(s_bind2,"nif_bind",2),
-    (s_bind3,"nif_bind",3),(s_connect1,"nif_connect",1),(s_connect3,"nif_connect",3),(s_listen,"nif_listen",2),
-    (s_accept,"nif_accept",2),(s_peeloff,"nif_peeloff",2),(s_send,"nif_send",4),(s_sendto,"nif_sendto",5),
-    (s_sendmsg,"nif_sendmsg",5),(s_sendmmsg,"nif_sendmmsg",4),(s_sendv,"nif_sendv",3),
-    (s_sendfile1,"nif_sendfile",1),(s_sendfile4,"nif_sendfile",4),
-    (s_recv,"nif_recv",4),(s_recvfrom,"nif_recvfrom",4),(s_recvmsg,"nif_recvmsg",5),
-    (s_recvmmsg,"nif_recvmmsg",6),(s_close,"nif_close",1),(s_finalize_close,"nif_finalize_close",1),
-    (s_shutdown,"nif_shutdown",2),(s_setopt,"nif_setopt",5),(s_getopt3,"nif_getopt",3),
-    (s_getopt5,"nif_getopt",5),(s_sockname,"nif_sockname",1),(s_socknames,"nif_socknames",2),
-    (s_peername,"nif_peername",1),(s_peernames,"nif_peernames",2),(s_ioctl2,"nif_ioctl",2),
-    (s_ioctl3,"nif_ioctl",3),(s_ioctl4,"nif_ioctl",4),(s_cancel,"nif_cancel",3));
-entries!("prim_net", net::dispatch;
-    (n_info,"nif_info",0),(n_command,"nif_command",1),(n_hostname,"nif_gethostname",0),
-    (n_nameinfo,"nif_getnameinfo",2),(n_addrinfo,"nif_getaddrinfo",3),(n_ifaddrs,"nif_getifaddrs",1),
-    (n_adapters,"nif_get_adapters_addresses",1),(n_if_entry,"nif_get_if_entry",1),
-    (n_interface_info,"nif_get_interface_info",1),(n_ip_table,"nif_get_ip_address_table",1),
-    (n_servname,"nif_getservbyname",2),(n_servport,"nif_getservbyport",2),
-    (n_name2index,"nif_if_name2index",1),(n_index2name,"nif_if_index2name",1),(n_if_names,"nif_if_names",0));
-
-fn s_sendfile5(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    if args.len() != 5 {
-        return Err(BifError::BADARG);
-    }
-    let fd = arinsal_nif_file::handle_fd(args[4]).ok_or(BifError::BADARG)?;
-    call(ctx, args, |owned| {
-        let mut owned = owned.to_vec();
-        owned[4] = O::Int(fd.into());
-        socket::dispatch("nif_sendfile", &owned)
-    })
-}
-
-/// Return the exact entry function pointer used by the BIF registry.
-pub fn lookup_entry(module: &str, name: &str, arity: u8) -> Option<BifFn> {
-    Some(match (module, name, arity) {
-        ("prim_socket", "nif_info", 0) => s_info0,
-        ("prim_socket", "nif_info", 1) => s_info1,
-        ("prim_socket", "nif_supports", 0) => s_supports0,
-        ("prim_socket", "nif_supports", 1) => s_supports1,
-        ("prim_socket", "nif_command", 1) => s_command,
-        ("prim_socket", "nif_open", 2) => s_open2,
-        ("prim_socket", "nif_open", 4) => s_open4,
-        ("prim_socket", "nif_bind", 2) => s_bind2,
-        ("prim_socket", "nif_bind", 3) => s_bind3,
-        ("prim_socket", "nif_connect", 1) => s_connect1,
-        ("prim_socket", "nif_connect", 3) => s_connect3,
-        ("prim_socket", "nif_listen", 2) => s_listen,
-        ("prim_socket", "nif_accept", 2) => s_accept,
-        ("prim_socket", "nif_peeloff", 2) => s_peeloff,
-        ("prim_socket", "nif_send", 4) => s_send,
-        ("prim_socket", "nif_sendto", 5) => s_sendto,
-        ("prim_socket", "nif_sendmsg", 5) => s_sendmsg,
-        ("prim_socket", "nif_sendmmsg", 4) => s_sendmmsg,
-        ("prim_socket", "nif_sendv", 3) => s_sendv,
-        ("prim_socket", "nif_sendfile", 1) => s_sendfile1,
-        ("prim_socket", "nif_sendfile", 4) => s_sendfile4,
-        ("prim_socket", "nif_sendfile", 5) => s_sendfile5,
-        ("prim_socket", "nif_recv", 4) => s_recv,
-        ("prim_socket", "nif_recvfrom", 4) => s_recvfrom,
-        ("prim_socket", "nif_recvmsg", 5) => s_recvmsg,
-        ("prim_socket", "nif_recvmmsg", 6) => s_recvmmsg,
-        ("prim_socket", "nif_close", 1) => s_close,
-        ("prim_socket", "nif_finalize_close", 1) => s_finalize_close,
-        ("prim_socket", "nif_shutdown", 2) => s_shutdown,
-        ("prim_socket", "nif_setopt", 5) => s_setopt,
-        ("prim_socket", "nif_getopt", 3) => s_getopt3,
-        ("prim_socket", "nif_getopt", 5) => s_getopt5,
-        ("prim_socket", "nif_sockname", 1) => s_sockname,
-        ("prim_socket", "nif_socknames", 2) => s_socknames,
-        ("prim_socket", "nif_peername", 1) => s_peername,
-        ("prim_socket", "nif_peernames", 2) => s_peernames,
-        ("prim_socket", "nif_ioctl", 2) => s_ioctl2,
-        ("prim_socket", "nif_ioctl", 3) => s_ioctl3,
-        ("prim_socket", "nif_ioctl", 4) => s_ioctl4,
-        ("prim_socket", "nif_cancel", 3) => s_cancel,
-        ("prim_net", "nif_info", 0) => n_info,
-        ("prim_net", "nif_command", 1) => n_command,
-        ("prim_net", "nif_gethostname", 0) => n_hostname,
-        ("prim_net", "nif_getnameinfo", 2) => n_nameinfo,
-        ("prim_net", "nif_getaddrinfo", 3) => n_addrinfo,
-        ("prim_net", "nif_getifaddrs", 1) => n_ifaddrs,
-        ("prim_net", "nif_get_adapters_addresses", 1) => n_adapters,
-        ("prim_net", "nif_get_if_entry", 1) => n_if_entry,
-        ("prim_net", "nif_get_interface_info", 1) => n_interface_info,
-        ("prim_net", "nif_get_ip_address_table", 1) => n_ip_table,
-        ("prim_net", "nif_getservbyname", 2) => n_servname,
-        ("prim_net", "nif_getservbyport", 2) => n_servport,
-        ("prim_net", "nif_if_name2index", 1) => n_name2index,
-        ("prim_net", "nif_if_index2name", 1) => n_index2name,
-        ("prim_net", "nif_if_names", 0) => n_if_names,
-        _ => return None,
-    })
+/// Raise `error:Reason` from a `prim_socket` NIF, like `enif_raise_exception`.
+pub(crate) fn raise(reason: O) -> socket::Fail {
+    socket::Fail::Raise(reason)
 }
 
 pub(crate) fn atom(s: &str) -> O {
@@ -614,22 +404,6 @@ pub(crate) fn list(value: &O) -> Option<&[O]> {
         _ => None,
     }
 }
-pub(crate) fn string(value: &O) -> Option<String> {
-    if let Some(chars) = list(value) {
-        chars
-            .iter()
-            .map(|c| {
-                number(c)
-                    .and_then(|n| u32::try_from(n).ok())
-                    .and_then(char::from_u32)
-            })
-            .collect()
-    } else if let O::Binary(bytes) = value {
-        String::from_utf8(bytes.clone()).ok()
-    } else {
-        None
-    }
-}
 pub(crate) fn errno(code: i32) -> O {
     error(&arinsal_drv::errno_id(code))
 }
@@ -641,74 +415,6 @@ pub(crate) fn last_error() -> O {
     )
 }
 
-pub(crate) fn notsup() -> BifError {
-    BifError::Error(arinsal_term::Term::atom(
-        arinsal_term::global_atoms().intern("notsup").unwrap(),
-    ))
-}
-
-#[cfg(test)]
-mod dirty_tests {
-    use super::*;
-
-    #[test]
-    fn nif_tables_list_every_entry_the_lookup_resolves() {
-        for (module, table) in [
-            ("prim_socket", &socket::NIF_FUNCS[..]),
-            ("prim_net", &net::NIF_FUNCS[..]),
-        ] {
-            for (name, arity, _) in table {
-                assert!(
-                    lookup_entry(module, name, *arity).is_some(),
-                    "{module}:{name}/{arity}"
-                );
-            }
-        }
-        assert_eq!(socket::NIF_FUNCS.len(), 40);
-        assert_eq!(net::NIF_FUNCS.len(), 15);
-    }
-
-    #[test]
-    fn dirty_io_entries_are_the_flagged_ones() {
-        let socket_dirty: Vec<_> = socket::NIF_FUNCS
-            .iter()
-            .filter(|(_, _, dirty)| *dirty)
-            .map(|(name, arity, _)| (*name, *arity))
-            .collect();
-        assert_eq!(
-            socket_dirty,
-            [
-                ("nif_sendfile", 5),
-                ("nif_sendfile", 4),
-                ("nif_sendfile", 1),
-                ("nif_ioctl", 2),
-                ("nif_ioctl", 3),
-                ("nif_ioctl", 4),
-                ("nif_finalize_close", 1),
-            ]
-        );
-        let net_dirty: Vec<_> = net::NIF_FUNCS
-            .iter()
-            .filter(|(_, _, dirty)| *dirty)
-            .map(|(name, arity, _)| (*name, *arity))
-            .collect();
-        assert_eq!(
-            net_dirty,
-            [
-                ("nif_getifaddrs", 1),
-                ("nif_get_adapters_addresses", 1),
-                ("nif_get_if_entry", 1),
-                ("nif_get_interface_info", 1),
-                ("nif_get_ip_address_table", 1),
-                ("nif_getservbyname", 2),
-                ("nif_getservbyport", 2),
-            ]
-        );
-        assert!(dirty_io("prim_net", "nif_getifaddrs", 1));
-        assert!(dirty_io("prim_socket", "nif_ioctl", 3));
-        assert!(!dirty_io("prim_socket", "nif_ioctl", 1));
-        assert!(!dirty_io("prim_net", "nif_getaddrinfo", 3));
-        assert!(!dirty_io("prim_socket", "nif_sendmmsg", 4));
-        assert!(!dirty_io("prim_file", "nif_ioctl", 3));
-    }
+pub(crate) fn notsup() -> socket::Fail {
+    socket::Fail::Raise(atom("notsup"))
 }

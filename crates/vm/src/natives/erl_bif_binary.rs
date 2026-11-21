@@ -19,6 +19,72 @@ use arinsal_term::{
     HeapAlloc, HeapFactory, MagicBin, ProcessHeap, Term, TermBuilder, TermKind, global_atoms,
 };
 
+static BINARY_FIND_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static BINARY_LONGEST_PREFIX_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static BINARY_LONGEST_SUFFIX_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static BINARY_COPY_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+
+/// Initialize the hidden exports used by the binary BIF continuations.
+// Port of erts/emulator/beam/erl_bif_binary.c (erts_init_bif_binary), OTP-29.1.1.
+pub(crate) fn init_trap_exports() {
+    crate::bif_traps::init_hidden_export(
+        &BINARY_FIND_TRAP_EXPORT,
+        "erlang",
+        "binary_find_trap",
+        3,
+        crate::bif_table::bif!(binary_find_trap),
+    );
+    crate::bif_traps::init_hidden_export(
+        &BINARY_LONGEST_PREFIX_TRAP_EXPORT,
+        "erlang",
+        "binary_longest_prefix_trap",
+        4,
+        crate::bif_table::bif!(binary_longest_prefix_trap),
+    );
+    crate::bif_traps::init_hidden_export(
+        &BINARY_LONGEST_SUFFIX_TRAP_EXPORT,
+        "erlang",
+        "binary_longest_suffix_trap",
+        4,
+        crate::bif_table::bif!(binary_longest_suffix_trap),
+    );
+    crate::bif_traps::init_hidden_export(
+        &BINARY_COPY_TRAP_EXPORT,
+        "erlang",
+        "binary_copy_trap",
+        3,
+        crate::bif_table::bif!(binary_copy_trap),
+    );
+}
+
+fn binary_find_trap_export() -> &'static arinsal_term::ExportEntry {
+    BINARY_FIND_TRAP_EXPORT
+        .get()
+        .expect("binary_find trap initialized")
+}
+
+fn binary_longest_prefix_trap_export() -> &'static arinsal_term::ExportEntry {
+    BINARY_LONGEST_PREFIX_TRAP_EXPORT
+        .get()
+        .expect("binary_longest_prefix trap initialized")
+}
+
+fn binary_longest_suffix_trap_export() -> &'static arinsal_term::ExportEntry {
+    BINARY_LONGEST_SUFFIX_TRAP_EXPORT
+        .get()
+        .expect("binary_longest_suffix trap initialized")
+}
+
+fn binary_copy_trap_export() -> &'static arinsal_term::ExportEntry {
+    BINARY_COPY_TRAP_EXPORT
+        .get()
+        .expect("binary_copy trap initialized")
+}
+
 /// The bytes of a byte-sized binary (`erts_get_aligned_binary_bytes`), copied when unaligned.
 fn with_binary_input<R>(
     term: Term,
@@ -1438,8 +1504,6 @@ fn split_options(
 // Port of erts/emulator/beam/erl_bif_binary.c (BinaryFindContext), OTP-29.1.1.
 const ERTS_BINARY_FIND_CONTEXT_SIZE: usize = 312;
 
-const BINARY_FIND_TRAP: &str = "erlang:binary_find_trap/3";
-
 /// The search loop's iterations per reduction (`ctx->loop_factor`).
 const SEARCH_LOOP_FACTOR: usize = 10;
 
@@ -1535,7 +1599,7 @@ fn binary_find(
         };
         process.set_gc_enabled(false);
         process.heap.abi.fcalls = 0;
-        let trap = bif_trap(process, BINARY_FIND_TRAP, vec![args[0], mref, pat_term]);
+        let trap = bif_trap(binary_find_trap_export(), vec![args[0], mref, pat_term]);
         return bif_ret(c_p, i, Err(trap));
     };
     charge(process, work / SEARCH_LOOP_FACTOR);
@@ -1601,7 +1665,7 @@ pub(crate) extern "C" fn binary_find_trap(c_p: *mut ProcessHeader, reg: *mut u64
             bif_ret(c_p, i, Err(find_error(error)))
         }
         Some(Ok((None, _))) => {
-            let trap = bif_trap(process, BINARY_FIND_TRAP, vec![subject, mref, pattern]);
+            let trap = bif_trap(binary_find_trap_export(), vec![subject, mref, pattern]);
             bif_ret(c_p, i, Err(trap))
         }
         None => bif_badarg(c_p),
@@ -1716,9 +1780,6 @@ const COMMON_LOOP_FACTOR: usize = 10;
 /// Bits compared per step: one cache line (`NBITS(sizeof(__scratchpad[0]))`).
 const COMMON_STRIDE_BITS: usize = 64 * 8;
 
-const BINARY_LONGEST_PREFIX_TRAP: &str = "erlang:binary_longest_prefix_trap/4";
-const BINARY_LONGEST_SUFFIX_TRAP: &str = "erlang:binary_longest_suffix_trap/4";
-
 /// `get_reds(p, COMMON_LOOP_FACTOR)`.
 fn common_reds(process: &crate::Process) -> usize {
     let reds = (process.heap.abi.fcalls.max(0) as usize).saturating_mul(COMMON_LOOP_FACTOR);
@@ -1779,11 +1840,11 @@ fn continue_longest_common(
             let size = builder.int_from_u64(smallest_size as u64).expect("HAlloc");
             let pos = builder.int_from_u64(position as u64).expect("HAlloc");
             let export = if suffix {
-                BINARY_LONGEST_SUFFIX_TRAP
+                binary_longest_suffix_trap_export()
             } else {
-                BINARY_LONGEST_PREFIX_TRAP
+                binary_longest_prefix_trap_export()
             };
-            let trap = bif_trap(process, export, vec![binaries, index, size, pos]);
+            let trap = bif_trap(export, vec![binaries, index, size, pos]);
             return bif_ret(c_p, i, Err(trap));
         }
         let mut stride = (smallest_size - position).min(COMMON_STRIDE_BITS);
@@ -2019,8 +2080,6 @@ pub(crate) extern "C" fn binary_decode_unsigned_2(
 /// Bits copied per reduction: a cache line (`ERTS_CACHE_LINE_SIZE * 8`).
 const BITSTRING_COPY_LOOP_FACTOR: usize = 64 * 8;
 
-const BINARY_COPY_TRAP: &str = "erlang:binary_copy_trap/3";
-
 /// `copy_binary_to_buffer` for a byte-aligned destination: `count` source bytes starting at bit
 /// `source_bit` of `window`, shifted when the source starts inside a byte.
 // Port of erts/emulator/beam/erl_bits.h (copy_binary_to_buffer), OTP-29.1.1.
@@ -2158,7 +2217,7 @@ fn do_binary_copy(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, arity: usize) 
     let copied_term = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
         .int_from_u64(copied as u64)
         .expect("HAlloc");
-    let trap = bif_trap(process, BINARY_COPY_TRAP, vec![bin, result, copied_term]);
+    let trap = bif_trap(binary_copy_trap_export(), vec![bin, result, copied_term]);
     bif_ret(c_p, i, Err(trap))
 }
 
@@ -2209,7 +2268,7 @@ pub(crate) extern "C" fn binary_copy_trap(c_p: *mut ProcessHeader, reg: *mut u64
     let copied_term = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
         .int_from_u64(copied as u64)
         .expect("HAlloc");
-    let trap = bif_trap(process, BINARY_COPY_TRAP, vec![bin, result, copied_term]);
+    let trap = bif_trap(binary_copy_trap_export(), vec![bin, result, copied_term]);
     bif_ret(c_p, i, Err(trap))
 }
 

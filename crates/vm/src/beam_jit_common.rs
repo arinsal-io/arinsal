@@ -565,6 +565,7 @@ mod tests {
 
     #[test]
     fn printable_return_address_skips_a_trace_frame() {
+        crate::beam_jit_main::beamasm_init();
         let continuation = 0x1234_5678_u64;
         for kind in [
             crate::trace::TraceFrameKind::ReturnTrace,
@@ -763,9 +764,9 @@ pub extern "C" fn beam_jit_int128_to_big(
     if sign != 0 {
         magnitude = -magnitude;
     }
-    // erts allocates with HeapFragOnlyAlloc, which cannot fail; a 128-bit magnitude needs at
-    // most three words.
-    arinsal_term::TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap))
+    // erts allocates with HeapFragOnlyAlloc, which cannot fail and leaves HTOP alone (the
+    // caller's HTOP register is not synced); a 128-bit magnitude needs at most three words.
+    arinsal_term::TermBuilder::new(&mut crate::erl_arith::FragmentOnlyHeap(&mut process.heap))
         .int_from_bigint(&magnitude)
         .map(crate::native_hooks::raw)
         .unwrap_or(arinsal_term::THE_NON_VALUE)

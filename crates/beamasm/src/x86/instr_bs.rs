@@ -2145,8 +2145,14 @@ impl BeamModuleAssembler {
                         if !self.always_small(seg.src) {
                             if self.always_one_of(seg.src, type_id::INTEGER | type_id::ALWAYS_BOXED)
                             {
-                                self.asm
-                                    .emit_is_not_boxed(value_is_small, ARG1, Distance::Long)?;
+                                // instr_bs.cpp:2305: `emit_is_boxed(value_is_small, seg.src,
+                                // ARG1)` leaves for the small path when ARG1 is not boxed.
+                                self.emit_is_boxed_source(
+                                    value_is_small,
+                                    seg.src,
+                                    ARG1,
+                                    Distance::Long,
+                                )?;
                             } else {
                                 self.asm.emit(|e| {
                                     e.mov_rr(ARG2D, ARG1D)?;

@@ -34,10 +34,10 @@ fn call(op: &str, args: &[O]) -> O {
 }
 
 fn raises(op: &str, args: &[O]) -> O {
-    assert!(dispatch(op, args).is_err(), "{op} did not raise");
-    crate::RAISED
-        .with(|raised| raised.borrow_mut().take())
-        .expect("a raised reason")
+    match dispatch(op, args) {
+        Err(Fail::Raise(reason)) => reason,
+        other => panic!("{op} did not raise: {other:?}"),
+    }
 }
 
 fn ok_value(value: &O) -> O {
