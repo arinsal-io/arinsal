@@ -2792,7 +2792,7 @@ pub(crate) fn call(
     ctx: &mut RunCtx<'_, crate::Process>,
     module: &str,
     function: &str,
-    args: super::NativeArgs<'_>,
+    args: super::NativeArgs,
 ) -> Option<Result<Term, VmError>> {
     args.with_values(process, |process, values| {
         call_values(vm, process, ctx, module, function, values)

@@ -4,7 +4,7 @@
 //! module_loaded_1, check_old_code_1), OTP-29.1.1.
 
 use crate::code_ix::{code_tables, erts_active_code_ix};
-use crate::natives::bif::{badarg, bif_ret};
+use crate::natives::bif::{badarg, bif_badarg, bif_ret};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{Term, TermBuilder, atoms, global_atoms};
@@ -24,6 +24,16 @@ fn make_list(
                 atoms::SYSTEM_LIMIT,
             )))
         })
+}
+
+/// `call_on_load_function/1` is lowered to `i_call_on_load_function` by BEAMASM.
+// Port of erts/emulator/beam/beam_bif_load.c:793-800, OTP-29.1.1.
+pub(crate) extern "C" fn call_on_load_function_1(
+    c_p: *mut ProcessHeader,
+    _reg: *mut u64,
+    _i: u64,
+) -> u64 {
+    bif_badarg(c_p)
 }
 
 /// `erlang:loaded/0`: every module with current or old code, consed in `module_code(i)` order.

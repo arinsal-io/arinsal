@@ -268,36 +268,21 @@ impl Task for Process {
     }
 
     // Port of erts/emulator/beam/jit/x86/process_main.cpp (emit_process_main: the slice
-    // between erts_schedule and `jmp c_p->i`, and from context_switch / do_schedule back to
-    // schedule_next), OTP-29.1.1.
+    // between erts_schedule and `jmp c_p->i`), OTP-29.1.1.
     #[cfg(target_arch = "x86_64")]
-    fn run_step(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData, resume: bool) -> bool {
+    fn run_step(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData) -> bool {
         use super::executor_run::{SliceStep, slice_begin, slice_step};
         esdp.with_ctx(c_p, |process, ctx| {
             let data = arinsal_sched::erts_sched_registers(esdp);
-            let (slice, step) = if resume {
-                let mut slice = data
-                    .slice
-                    .take()
-                    .expect("schedule_next continues the slice it left");
-                // process_main resumes the slice only at its schedule-out (`context_switch*`,
-                // `do_schedule`): the entry yielded.
-                let step = data.registers.with(|reg| {
-                    let exit = arinsal_beamasm::ExitReason::Yield;
-                    slice_step(process, ctx, reg, &mut slice, Some(exit))
-                });
+            // process_main has run copy_in_registers and set REDS_IN (def_arg_reg[5]).
+            if !process.run_task_begin(ctx) {
+                return false;
+            }
+            let (slice, step) = data.registers.with(|reg| {
+                let mut slice = slice_begin(process, ctx, reg);
+                let step = slice_step(process, ctx, reg, &mut slice, None);
                 (slice, step)
-            } else {
-                // process_main has run copy_in_registers and set REDS_IN (def_arg_reg[5]).
-                if !process.run_task_begin(ctx) {
-                    return false;
-                }
-                data.registers.with(|reg| {
-                    let mut slice = slice_begin(process, ctx, reg);
-                    let step = slice_step(process, ctx, reg, &mut slice, None);
-                    (slice, step)
-                })
-            };
+            });
             match step {
                 SliceStep::Enter(_) => {
                     data.slice.set(Some(slice));
@@ -326,6 +311,19 @@ impl Task for Process {
     // then trace_schedule_out), OTP-29.1.1.
     fn schedule_out(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData, calls: u32) {
         esdp.with_ctx(c_p, |process, ctx| {
+            // A slice that left native code at context_switch* / do_schedule: its outcome is
+            // in `p->state` (schedule_out_process).
+            #[cfg(target_arch = "x86_64")]
+            {
+                let data = arinsal_sched::erts_sched_registers(esdp);
+                if let Some(slice) = data.slice.take() {
+                    let result = data.registers.with(|reg| {
+                        super::executor_run::schedule_out_native(process, ctx, reg, slice)
+                    });
+                    let result = process.run_executor_end(ctx, result);
+                    process.run_task_end(ctx, result);
+                }
+            }
             let virtual_reds = std::mem::take(&mut process.virtual_reds);
             ctx.add_virtual_reds(virtual_reds);
             process.reductions_used = process

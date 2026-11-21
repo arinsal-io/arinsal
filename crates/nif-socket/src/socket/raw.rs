@@ -11,7 +11,7 @@ use super::esock_descriptor::{
 use arinsal_etf::OwnedTerm as O;
 use arinsal_nif::{ErlNifEnv, MonitoredResourcePayload, ResourceMonitors};
 use arinsal_term::{Term, to_owned};
-use socket2::SockRef;
+use socket2::{SockAddr, SockRef};
 use std::ffi::{c_int, c_void};
 use std::mem::size_of;
 use std::os::fd::BorrowedFd;
@@ -545,6 +545,65 @@ pub(crate) extern "C" fn esock_stop(
         return;
     };
     desc.release_for_select();
+}
+
+/// Port of erts/emulator/nifs/common/socket_util.c:1394 (esock_decode_sockaddr_un), OTP-29.1.1.
+pub(crate) fn decode_sockaddr_un(path: &[u8]) -> Option<SockAddr> {
+    let extra = if cfg!(target_os = "linux") && path.first() == Some(&0) {
+        0
+    } else {
+        1
+    };
+    let sun_path_len = std::mem::size_of::<libc::sockaddr_un>()
+        - std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    if path.len() + extra > sun_path_len {
+        return None;
+    }
+    // SAFETY: `try_init` zeroes storage; we write a `sockaddr_un` of `sun_path + path.len`
+    // bytes the same way erts memcpy's `bin.data` into `sun_path`.
+    unsafe {
+        SockAddr::try_init(|storage, len| {
+            let un = storage.cast::<libc::sockaddr_un>();
+            (*un).sun_family = libc::AF_UNIX as libc::sa_family_t;
+            ptr::copy_nonoverlapping(
+                path.as_ptr().cast::<libc::c_char>(),
+                (*un).sun_path.as_mut_ptr(),
+                path.len(),
+            );
+            let addr_len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len();
+            *len = addr_len as libc::socklen_t;
+            Ok(())
+        })
+        .ok()
+        .map(|(_, addr)| addr)
+    }
+}
+
+/// Port of erts/emulator/nifs/common/socket_util.c:2774 (esock_decode_sockaddr_native),
+/// OTP-29.1.1.
+pub(crate) fn decode_sockaddr_native(family: i32, bytes: &[u8]) -> Option<SockAddr> {
+    let sa_data_off = std::mem::offset_of!(libc::sockaddr, sa_data);
+    let max = std::mem::size_of::<libc::sockaddr_storage>().saturating_sub(sa_data_off);
+    if bytes.len() > max {
+        return None;
+    }
+    // SAFETY: `try_init` zeroes storage; we write `sa_family` and `sa_data` as erts memcpy's
+    // the native address bytes after the family field.
+    unsafe {
+        SockAddr::try_init(|storage, len| {
+            let sa = storage.cast::<libc::sockaddr>();
+            (*sa).sa_family = family as libc::sa_family_t;
+            ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                (*sa).sa_data.as_mut_ptr().cast::<u8>(),
+                bytes.len(),
+            );
+            *len = (sa_data_off + bytes.len()) as libc::socklen_t;
+            Ok(())
+        })
+        .ok()
+        .map(|(_, addr)| addr)
+    }
 }
 
 /// `esock_down`.

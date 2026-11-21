@@ -42,7 +42,7 @@ pub(crate) fn set_flag(process: &mut Process, name: &str, value: Term) -> Option
     }
 }
 
-fn list(term: Term) -> Option<Vec<Term>> {
+pub(crate) fn list(term: Term) -> Option<Vec<Term>> {
     let mut result = Vec::new();
     for_each_list_item(term, |item| {
         result.push(item);
@@ -79,7 +79,7 @@ fn make_list(
         .map_err(|error| VmError::Unsupported(format!("process list allocation: {error:?}")))
 }
 
-fn make_tuple(process: &mut Process, values: &[Term]) -> Result<Term, VmError> {
+pub(crate) fn make_tuple(process: &mut Process, values: &[Term]) -> Result<Term, VmError> {
     let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
         .tuple(values)
@@ -1020,34 +1020,6 @@ fn process_info_aux(
         arinsal_term::atoms::BACKTRACE => process_info_item_backtrace(process)?,
         arinsal_term::atoms::BINARY => process_info_item_binary(process)?,
         arinsal_term::atoms::CATCHLEVEL => Term::small(0).unwrap(),
-        arinsal_term::atoms::CURRENT_FUNCTION if process.hibernate_sched() => {
-            // Port of erts/emulator/beam/erl_bif_info.c (`current_function`) and
-            // beam_common.c (`erts_hibernate`), OTP-29.1.1: hibernate/3 parks at its export
-            // entry; i_hibernate/0 keeps the process's current function.
-            let current = process
-                .cold
-                .as_ref()
-                .and_then(|cold| cold.hibernate.as_ref())
-                .and_then(|cont| {
-                    if cont.resume_in_place {
-                        cont.current_mfa.clone()
-                    } else {
-                        Some(("erlang".to_owned(), "hibernate".to_owned(), 3))
-                    }
-                });
-            if let Some((module, function, arity)) = current {
-                make_tuple(
-                    process,
-                    &[
-                        Term::atom(global_atoms().intern(&module).map_err(|_| badarg())?),
-                        crate::atom_cache::put(&function),
-                        Term::small(i64::from(arity)).ok_or_else(badarg)?,
-                    ],
-                )?
-            } else {
-                process_info_item_current_function(vm, process)?
-            }
-        }
         arinsal_term::atoms::INITIAL_CALL => match src.read(process).initial_mfa {
             // Port of erts/emulator/beam/erl_bif_info.c:2027 (ERTS_PI_IX_INITIAL_CALL), OTP-29.1.1:
             // `p->u.initial` is the spawn MFA.
@@ -1059,8 +1031,8 @@ fn process_info_aux(
             }
             None => process_info_item_initial_call(vm, process)?,
         },
-        arinsal_term::atoms::CURRENT_FUNCTION => process_info_item_current_function(vm, process)?,
-        arinsal_term::atoms::CURRENT_LOCATION => process_info_item_current_location(vm, process)?,
+        arinsal_term::atoms::CURRENT_FUNCTION => process_info_item_current_function(src, process)?,
+        arinsal_term::atoms::CURRENT_LOCATION => process_info_item_current_location(src, process)?,
         arinsal_term::atoms::CURRENT_STACKTRACE => {
             // Port of erl_bif_info.c:2400 (`include_i = (p != rp || REQUEST_FOR_OTHER)`): a
             // target answering a request includes its own `i` (where it waits or yielded).
@@ -1467,52 +1439,188 @@ fn process_info_item_initial_call(vm: Option<&Vm>, process: &mut Process) -> Res
 
 #[inline(never)]
 fn process_info_item_current_function(
-    vm: Option<&Vm>,
+    src: InfoSource<'_>,
     process: &mut Process,
 ) -> Result<Term, VmError> {
-    Ok({
-        // Port of erts/emulator/beam/erl_bif_info.c (`current_function`), OTP-29.1.1:
-        // function metadata already carries the module and function atoms.
-        let (module, function, arity) = resolve_mfa_atoms(vm, process)?;
-        make_tuple(
-            process,
-            &[
-                Term::atom(module),
-                Term::atom(function),
-                Term::small(arity as i64).unwrap(),
-            ],
-        )?
-    })
+    current_function(src, process, false)
 }
 
 #[inline(never)]
 fn process_info_item_current_location(
-    vm: Option<&Vm>,
+    src: InfoSource<'_>,
     process: &mut Process,
 ) -> Result<Term, VmError> {
-    Ok({
-        let (module_name, function, arity) = resolve_mfa(vm, process)?;
-        let native = native_call_site(process).map(|(function, pc)| {
-            function
-                .line_at(pc)
-                .map(|(file, line)| (file.to_owned(), u64::from(line)))
-        });
-        // Port of erts/emulator/beam/erl_bif_info.c (current_function, full_info): the
-        // location is the line of `rp->i` when it lies in the current function, else none.
-        let source = native.flatten().or_else(|| {
-            let pc = native_position(process)?;
-            crate::native_bridge::with_native_function_at(pc, |f| {
-                (f.module == module_name && f.function == function && u32::from(f.arity) == arity)
-                    .then(|| {
-                        f.line_at(pc)
-                            .map(|(file, line)| (file.to_owned(), u64::from(line)))
-                    })
-                    .flatten()
-            })
-            .flatten()
-        });
-        let location = if let Some((file, line)) = source {
-            let file = charlist(process, &file)?;
+    current_function(src, process, true)
+}
+
+/// `FunctionInfo` filled for `process_info` `current_function` / `current_location`.
+// Port of erts/emulator/beam/global.h:964-973 (`FunctionInfo`), OTP-29.1.1.
+#[derive(Clone, Copy)]
+struct PiFunctionInfo {
+    module: Term,
+    function: Term,
+    arity: u32,
+    loc: Option<(Term, u64)>,
+    mfa: *const arinsal_term::ErtsCodeMfa,
+    present: bool,
+}
+
+impl PiFunctionInfo {
+    fn empty() -> Self {
+        Self {
+            module: Term::NIL,
+            function: Term::NIL,
+            arity: 0,
+            loc: None,
+            mfa: std::ptr::null(),
+            present: false,
+        }
+    }
+}
+
+/// Port of erts/emulator/beam/beam_ranges.c:245 (`erts_lookup_function_info`), OTP-29.1.1.
+///
+/// `find_range` only searches the module table filled by `erts_update_ranges`. Global
+/// assembler fragments (`beam_bif_export_trap`, `dispatch_return`) are not in that table, so
+/// a PC there leaves `fi.mfa == NULL`. `NativeFunction.start` is the code after `ErtsCodeInfo`;
+/// `fi.mfa` is `&ErtsCodeInfo.mfa` (`erts_code_to_codemfa`).
+fn pi_lookup_function_info(p: &Process, pc: usize, full_info: bool) -> PiFunctionInfo {
+    if pc == 0 {
+        return PiFunctionInfo::empty();
+    }
+    let frame = match p.runtime {
+        Some(runtime) => runtime
+            .with_active_code(|ranges, _| crate::native_bridge::stack_frame_in(Some(ranges), pc)),
+        None => crate::native_bridge::stack_frame_in(None, pc),
+    };
+    let Some(frame) = frame else {
+        return PiFunctionInfo::empty();
+    };
+    let Some(mfa) = crate::native_bridge::with_native_function_at(pc, |function| {
+        if function.fragment {
+            return None;
+        }
+        Some(
+            (function.start - std::mem::size_of::<arinsal_term::ErtsCodeMfa>())
+                as *const arinsal_term::ErtsCodeMfa,
+        )
+    })
+    .flatten() else {
+        return PiFunctionInfo::empty();
+    };
+    PiFunctionInfo {
+        module: Term::atom(frame.module_atom),
+        function: Term::atom(frame.function_atom),
+        arity: u32::from(frame.arity),
+        loc: if full_info { frame.location } else { None },
+        mfa,
+        present: true,
+    }
+}
+
+/// Port of erts/emulator/beam/beam_ranges.c:288 (`erts_set_current_function`), OTP-29.1.1.
+/// Stores `fi.mfa` only; `erts_build_mfa_item` reads the words later.
+fn pi_set_current_function(mfa: *const arinsal_term::ErtsCodeMfa) -> PiFunctionInfo {
+    if mfa.is_null() {
+        return PiFunctionInfo::empty();
+    }
+    PiFunctionInfo {
+        module: Term::NIL,
+        function: Term::NIL,
+        arity: 0,
+        loc: None,
+        mfa,
+        present: true,
+    }
+}
+
+fn pi_from_initial(module: Atom, function: Atom, arity: u8) -> PiFunctionInfo {
+    PiFunctionInfo {
+        module: Term::atom(module),
+        function: Term::atom(function),
+        arity: u32::from(arity),
+        loc: None,
+        mfa: std::ptr::null(),
+        present: true,
+    }
+}
+
+/// Port of erts/emulator/beam/erl_bif_info.c:2341 (`current_function`), OTP-29.1.1.
+///
+/// `full_info` is 0 for `current_function` and 1 for `current_location`. A request answered
+/// by the target (`CallerForOther`) carries `ERTS_PI_FLAG_REQUEST_FOR_OTHER`, so it reports
+/// `rp->current` / `rp->i` rather than the continuation on the stack.
+fn current_function(
+    src: InfoSource<'_>,
+    process: &mut Process,
+    full_info: bool,
+) -> Result<Term, VmError> {
+    let (mut current, i, entry_started, initial_mfa) = {
+        let rp = src.read(process);
+        (
+            rp.heap.abi.current as *const arinsal_term::ErtsCodeMfa,
+            rp.heap.abi.i as usize,
+            rp.entry_started(),
+            rp.initial_mfa,
+        )
+    };
+    let mut write_current = false;
+    let mut fi = if current.is_null() {
+        // `p->current = &p->u.initial` until the first run (erl_process.c:12614). The
+        // pointer is not stored; the spawn MFA is the same value.
+        if !entry_started {
+            if let Some((module, function, arity)) = initial_mfa {
+                pi_from_initial(module, function, arity)
+            } else {
+                let fi = pi_lookup_function_info(src.read(process), i, full_info);
+                current = fi.mfa;
+                write_current = true;
+                fi
+            }
+        } else {
+            let fi = pi_lookup_function_info(src.read(process), i, full_info);
+            current = fi.mfa;
+            write_current = true;
+            fi
+        }
+    } else if full_info {
+        let fi = pi_lookup_function_info(src.read(process), i, full_info);
+        if fi.present {
+            fi
+        } else {
+            pi_set_current_function(current)
+        }
+    } else {
+        pi_set_current_function(current)
+    };
+    if matches!(src, InfoSource::Caller) {
+        // process_info is a heavy BIF: the continuation on E is the caller, which is what
+        // this item has historically returned for a process inspecting itself.
+        let return_address = crate::raw::beam_common_ffi::printable_return_address(
+            std::ptr::from_ref(&process.heap.abi),
+            process.heap.abi.stop,
+        );
+        let caller = pi_lookup_function_info(process, return_address, full_info);
+        if caller.present {
+            fi = caller;
+            current = caller.mfa;
+            write_current = true;
+        }
+    }
+    if write_current && !matches!(src, InfoSource::Other(_)) {
+        process.heap.abi.current = current.cast();
+    }
+    if current.is_null() && !fi.present {
+        return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
+    }
+    if full_info {
+        // erl_bif_info.c:2384 / utils.c:3430 (`erts_build_mfa_item`): names come from `fi.mfa`.
+        let mfa = if fi.present { fi.mfa } else { current };
+        if mfa.is_null() {
+            return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
+        }
+        let mfa_ref = crate::natives::raw::code_mfa(mfa as usize);
+        let location = if let Some((file, line)) = fi.loc {
             let file = make_tuple(process, &[Term::atom(arinsal_term::atoms::FILE), file])?;
             let line = make_tuple(
                 process,
@@ -1528,13 +1636,33 @@ fn process_info_item_current_location(
         make_tuple(
             process,
             &[
-                Term::atom(global_atoms().intern(&module_name).map_err(|_| badarg())?),
-                crate::atom_cache::put(&function),
-                Term::small(arity as i64).unwrap(),
+                crate::native_hooks::from_raw(mfa_ref.module),
+                crate::native_hooks::from_raw(mfa_ref.function),
+                Term::small(mfa_ref.arity as i64).unwrap(),
                 location,
             ],
-        )?
-    })
+        )
+    } else if !current.is_null() {
+        // erl_bif_info.c:2388: TUPLE3 from `rp->current` after the writes above.
+        let mfa_ref = crate::natives::raw::code_mfa(current as usize);
+        make_tuple(
+            process,
+            &[
+                crate::native_hooks::from_raw(mfa_ref.module),
+                crate::native_hooks::from_raw(mfa_ref.function),
+                Term::small(mfa_ref.arity as i64).unwrap(),
+            ],
+        )
+    } else {
+        make_tuple(
+            process,
+            &[
+                fi.module,
+                fi.function,
+                Term::small(i64::from(fi.arity)).unwrap(),
+            ],
+        )
+    }
 }
 
 /// Port of `ERTS_PI_IX_GARBAGE_COLLECTION` in erts/emulator/beam/erl_bif_info.c
@@ -1793,13 +1921,6 @@ fn process_info_item_priority_messages(process: &Process) -> Result<Term, VmErro
     ))
 }
 
-fn charlist(process: &mut Process, value: &str) -> Result<Term, VmError> {
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
-    TermBuilder::new(&mut heap)
-        .string_to_list(value)
-        .map_err(|error| VmError::Unsupported(format!("charlist allocation: {error:?}")))
-}
-
 /// `term2list_dsprintf`: the term printed with `%T` into a list of bytes.
 // Port of erts/emulator/beam/bif.c (term2list_dsprintf), OTP-29.1.1.
 pub(crate) fn term2list_dsprintf(process: &mut Process, term: Term) -> Result<Term, VmError> {
@@ -1970,10 +2091,8 @@ pub(crate) fn list_to_ref(process: &mut Process, chars: Term) -> Result<Term, Vm
 /// `spawn_request` and `dist_spawn_request` are the exception: only the
 /// `erts_internal` entries are BIFs, so the `erlang` wrappers stay in BEAM.
 pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] = &[
-    ("erlang", "hibernate", 3),
     // `i_hibernate` is an OTP instruction, not an Erlang wrapper interception.
     ("erlang", "hibernate", 0),
-    ("erts_internal", "dist_spawn_request", 4),
 ];
 
 pub(crate) fn recognizes(module: &str, function: &str, arity: u8) -> bool {
@@ -2005,9 +2124,8 @@ fn initial_call_atoms(vm: Option<&Vm>, process: &Process) -> Result<(Atom, Atom,
     resolve_mfa_atoms(vm, process)
 }
 
-// Port of erts/emulator/beam/erl_bif_info.c (`current_function`), OTP-29.1.1. The regular
-// interpreter and native paths already expose MFA atoms; only synthetic trap metadata needs
-// interning because Arinsal currently stores those exceptional names as text.
+// MFA used when `initial_call` has no spawn triple. `process_info` `current_function`
+// uses [`current_function`].
 fn resolve_mfa_atoms(vm: Option<&Vm>, process: &Process) -> Result<(Atom, Atom, u32), VmError> {
     // `if (rp->current == NULL)` looks the code address up; until its first run a spawned
     // process has `p->current = &p->u.initial` (erl_process.c:12614), not its `p->i`.
@@ -2059,61 +2177,6 @@ fn native_position(process: &Process) -> Option<usize> {
     process
         .native_pc()
         .or_else(|| Some(process.heap.abi.i as usize).filter(|&pc| pc != 0))
-}
-
-fn resolve_mfa(vm: Option<&Vm>, process: &Process) -> Result<(String, String, u32), VmError> {
-    // `p->current = &p->u.initial` until the first run (erl_process.c:12614).
-    if !process.entry_started()
-        && let Some((module, function, arity)) = process.initial_mfa
-    {
-        let text = |atom: Atom| global_atoms().text(atom).unwrap_or_default().to_owned();
-        return Ok((text(module), text(function), u32::from(arity)));
-    }
-    if let Some((module, function, arity)) = crate::erl_nfunc_sched::trampoline_mfa(process) {
-        return Ok((module.to_owned(), function.to_owned(), arity));
-    }
-    // A trapped BIF reports its continuation export, as erts does.
-    if let Some(pending) = process
-        .cold
-        .as_ref()
-        .and_then(|cold| cold.bif_trap.as_ref())
-    {
-        return Ok((
-            global_atoms()
-                .text(pending.export.module())
-                .unwrap_or_default()
-                .to_owned(),
-            global_atoms()
-                .text(pending.export.function())
-                .unwrap_or_default()
-                .to_owned(),
-            pending.export.arity(),
-        ));
-    }
-    if let Some((function, _)) = native_call_site(process) {
-        return Ok((
-            function.module.to_owned(),
-            function.function.to_owned(),
-            u32::from(function.arity),
-        ));
-    }
-    if let Some(function) =
-        native_position(process).and_then(crate::native_bridge::native_function_at)
-    {
-        return Ok((
-            function.module.to_owned(),
-            function.function.to_owned(),
-            u32::from(function.arity),
-        ));
-    }
-    // erl_process.c:12614 (`p->current = &p->u.initial`): a process that has not run yet.
-    let (module, function, arity) = initial_call_atoms(vm, process)?;
-    let names = global_atoms();
-    Ok((
-        names.text(module).ok_or_else(badarg)?.to_owned(),
-        names.text(function).ok_or_else(badarg)?.to_owned(),
-        arity,
-    ))
 }
 
 /// `module:function/arity + offset` of a native code address.
@@ -2807,7 +2870,7 @@ pub(crate) fn call(
     ctx: &mut RunCtx<'_, crate::Process>,
     module: &str,
     function: &str,
-    args: super::NativeArgs<'_>,
+    args: super::NativeArgs,
 ) -> Option<Result<Term, VmError>> {
     args.with_values(process, |process, values| {
         call_values(vm, process, ctx, module, function, values)
@@ -2817,7 +2880,7 @@ pub(crate) fn call(
 fn call_values(
     vm: &mut Vm,
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    _ctx: &mut RunCtx<'_, crate::Process>,
     module: &str,
     function: &str,
     args: &[Term],
@@ -2837,27 +2900,18 @@ fn call_values(
     if !recognizes(module, function, args.len() as u8) {
         return None;
     }
-    let result = (|| -> Result<Term, VmError> {
-        match (function, args) {
-            ("hibernate", [module, function, args]) => {
-                hibernate(process, vm.x_regs()?, *module, *function, *args)
-            }
-            ("hibernate", []) if module == "erlang" => hibernate_zero(vm, process),
-            ("dist_spawn_request", [node, mfa, options, kind]) => {
-                dist_spawn_request(vm, process, ctx, *node, *mfa, *options, *kind)
-            }
-            _ => {
-                debug_assert!(
-                    !super::listed(IMPLEMENTED, "erlang", function, args.len() as u8)
-                        && !super::listed(IMPLEMENTED, "erts_internal", function, args.len() as u8),
-                    "process BIF {function}/{} is listed but has no match arm",
-                    args.len()
-                );
-                Err(badarg())
-            }
+    Some(match (function, args) {
+        ("hibernate", []) if module == "erlang" => hibernate_zero(vm, process),
+        _ => {
+            debug_assert!(
+                !super::listed(IMPLEMENTED, "erlang", function, args.len() as u8)
+                    && !super::listed(IMPLEMENTED, "erts_internal", function, args.len() as u8),
+                "process BIF {function}/{} is listed but has no match arm",
+                args.len()
+            );
+            Err(badarg())
         }
-    })();
-    Some(result)
+    })
 }
 
 /// Replaces the saved-call buffer and returns the previous size.
@@ -2879,59 +2933,8 @@ pub(crate) fn save_calls_flag(
     Ok(Term::small(old as i64).expect("bounded old save_calls size"))
 }
 
-// Port of erts/emulator/beam/bif.c:1366 (`hibernate_3`) and
-// beam_common.c:1568 (`erts_hibernate`), OTP-29.1.1.
-fn hibernate(
-    process: &mut Process,
-    reg: &mut [Term],
-    module: Term,
-    function: Term,
-    args: Term,
-) -> Result<Term, VmError> {
-    if module.as_atom().is_none() || function.as_atom().is_none() {
-        return Err(badarg());
-    }
-    let mut arity = 0u32;
-    let mut rest = args;
-    while rest.classify() == TermKind::List && arity <= 255 {
-        // SAFETY: The argument list stays rooted in the caller's registers.
-        let Some((_, tail)) = (unsafe { rest.cons_ref() }) else {
-            break;
-        };
-        rest = tail;
-        arity += 1;
-    }
-    if rest != Term::NIL {
-        if arity > 255 {
-            return Err(VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-                arinsal_term::atoms::SYSTEM_LIMIT,
-            ))));
-        }
-        return Err(badarg());
-    }
-    if process.runtime.is_none() {
-        return Err(VmError::Unsupported(
-            "hibernate requires a scheduler".into(),
-        ));
-    }
-    // Port of erts/emulator/beam/beam_common.c:1568 (erts_hibernate), OTP-29.1.1: the
-    // arguments stay in the argument registers (arity 3) as the only roots and the stack
-    // is discarded; the executor shrinks the heap once the BIF has unwound.
-    // bif.c:1407 (hibernate_3: `BIF_P->stop = BIF_P->hend - CP_SIZE`): on x86 the bottom
-    // `beam_normal_exit` CP stays; arm's Rust loop has none there.
-    let keep = if cfg!(target_arch = "x86_64") { 1 } else { 0 };
-    process
-        .heap
-        .release_stack(process.heap.stack_words().saturating_sub(keep));
-    reg[0] = module;
-    reg[1] = function;
-    reg[2] = args;
-    crate::process::begin_hibernate(process, &reg[..3], false, None);
-    Err(VmError::Unsupported("hibernate".into()))
-}
-
 // OTP-29.1.1 `erts/emulator/beam/ops.tab` lowers `hibernate/0` to `i_hibernate`.
-fn hibernate_zero(vm: &Vm, process: &mut Process) -> Result<Term, VmError> {
+fn hibernate_zero(_vm: &Vm, process: &mut Process) -> Result<Term, VmError> {
     if process.runtime.is_none() {
         return Err(VmError::Unsupported(
             "hibernate requires a scheduler".into(),
@@ -2946,10 +2949,7 @@ fn hibernate_zero(vm: &Vm, process: &mut Process) -> Result<Term, VmError> {
         process.cold_mut().hibernate = None;
         return Ok(Term::atom(arinsal_term::atoms::OK));
     }
-    // `i_hibernate/0` retains the current MFA. Capture it before the scheduler hands the process
-    // off, since the interpreter IP may then describe the process entry trampoline.
-    let current_mfa = resolve_mfa(Some(vm), process)?;
-    crate::process::begin_hibernate(process, &[], true, Some(current_mfa));
+    crate::process::begin_hibernate(process, &[], true);
     Err(VmError::Unsupported("hibernate".into()))
 }
 
@@ -3105,119 +3105,6 @@ pub(crate) fn trace_session_id(process: &Process, session: Term) -> Option<u64> 
             _ => None,
         },
         _ => None,
-    }
-}
-
-// Port of erts/emulator/beam/dist.c:5827 (`erts_internal_dist_spawn_request_4`), OTP-29.1.1.
-fn dist_spawn_request(
-    _vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    node: Term,
-    mfa: Term,
-    options: Term,
-    kind: Term,
-) -> Result<Term, VmError> {
-    if node.as_atom().is_none() || node == Term::atom(arinsal_term::atoms::NONAME) {
-        return Ok(Term::atom(arinsal_term::atoms::BADARG));
-    }
-    // SAFETY: The MFA tuple stays rooted in the caller's registers.
-    let Some(tuple) = (unsafe { mfa.tuple_ref() }) else {
-        return Ok(Term::atom(arinsal_term::atoms::BADARG));
-    };
-    if tuple.len() != 3 {
-        return Ok(Term::atom(arinsal_term::atoms::BADARG));
-    }
-    let (module, function, args) = (
-        tuple.get(0).ok_or_else(badarg)?,
-        tuple.get(1).ok_or_else(badarg)?,
-        tuple.get(2).ok_or_else(badarg)?,
-    );
-    if module.as_atom().is_none() || function.as_atom().is_none() || list(args).is_none() {
-        return Ok(Term::atom(arinsal_term::atoms::BADARG));
-    }
-    let Some(items) = list(options) else {
-        return Ok(Term::atom(arinsal_term::atoms::BADARG));
-    };
-    let mut tag = Term::atom(arinsal_term::atoms::SPAWN_REPLY);
-    let mut reply_error = true;
-    let mut monitor = false;
-    let mut bad = false;
-    for item in items {
-        if item == Term::atom(arinsal_term::atoms::MONITOR) {
-            monitor = true;
-        } else if let Some((key, value)) = tuple2(item) {
-            if key == Term::atom(arinsal_term::atoms::REPLY_TAG) {
-                if kind != Term::atom(arinsal_term::atoms::SPAWN_REQUEST) {
-                    return Ok(Term::atom(arinsal_term::atoms::BADARG));
-                }
-                tag = value;
-            } else if key == Term::atom(arinsal_term::atoms::REPLY) {
-                match reply_mode(value) {
-                    Some((success, error)) => {
-                        let _ = success;
-                        reply_error = error;
-                    }
-                    None if kind == Term::atom(arinsal_term::atoms::SPAWN_REQUEST) => bad = true,
-                    None => return Ok(Term::atom(arinsal_term::atoms::BADARG)),
-                }
-            } else if key == Term::atom(arinsal_term::atoms::MONITOR) {
-                monitor = true;
-            }
-        }
-    }
-    process
-        .runtime
-        .ok_or_else(|| VmError::Unsupported("spawn_request requires a scheduler".into()))?;
-    let id = process.next_ref();
-    let reference = crate::signals::reference(process, id)?;
-    let reason = Term::atom(if bad {
-        arinsal_term::atoms::BADOPT
-    } else {
-        arinsal_term::atoms::NOCONNECTION
-    });
-    if reply_error {
-        let message = make_tuple(
-            process,
-            &[
-                tag,
-                reference,
-                Term::atom(arinsal_term::atoms::ERROR),
-                reason,
-            ],
-        )?;
-        let self_pid = ctx.pid().to_term().ok_or_else(badarg)?;
-        process.send_message(self_pid, message)?;
-    }
-    if kind == Term::atom(arinsal_term::atoms::SPAWN_OPT) {
-        // Port of erts/emulator/beam/dist.c:6073-6080, OTP-29.1.1.
-        make_tuple(
-            process,
-            &[
-                reference,
-                Term::atom(if monitor {
-                    arinsal_term::atoms::TRUE
-                } else {
-                    arinsal_term::atoms::FALSE
-                }),
-            ],
-        )
-    } else {
-        Ok(reference)
-    }
-}
-
-fn reply_mode(value: Term) -> Option<(bool, bool)> {
-    if value == Term::atom(arinsal_term::atoms::YES) {
-        Some((true, true))
-    } else if value == Term::atom(arinsal_term::atoms::NO) {
-        Some((false, false))
-    } else if value == Term::atom(arinsal_term::atoms::ERROR_ONLY) {
-        Some((false, true))
-    } else if value == Term::atom(arinsal_term::atoms::SUCCESS_ONLY) {
-        Some((true, false))
-    } else {
-        None
     }
 }
 

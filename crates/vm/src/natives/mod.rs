@@ -69,7 +69,6 @@ use arinsal_sched::RunCtx;
 use arinsal_term::Term;
 
 pub(crate) mod code;
-pub(crate) use crate::dist;
 pub(crate) mod ets;
 pub(crate) mod maps;
 pub(crate) mod nif;
@@ -129,7 +128,7 @@ pub(crate) fn init_trap_exports() {
 /// Arguments passed to a process-aware native. Register windows stay in the scheduler's
 /// register array `reg` and are copied only when a legacy family needs a slice.
 #[derive(Clone, Copy)]
-pub(crate) enum NativeArgs<'a> {
+pub(crate) enum NativeArgs {
     /// `reg[..arity]`: the address of the register array (`esdp->registers`) and the arity.
     #[cfg_attr(
         target_arch = "x86_64",
@@ -139,10 +138,9 @@ pub(crate) enum NativeArgs<'a> {
         )
     )]
     Registers(usize, usize),
-    Slice(&'a [Term]),
 }
 
-impl NativeArgs<'_> {
+impl NativeArgs {
     /// The first `arity` registers of the scheduler's register array `reg`.
     #[cfg_attr(
         target_arch = "x86_64",
@@ -159,7 +157,6 @@ impl NativeArgs<'_> {
     pub(crate) fn len(self) -> usize {
         match self {
             Self::Registers(_, arity) => arity,
-            Self::Slice(args) => args.len(),
         }
     }
 
@@ -177,7 +174,6 @@ impl NativeArgs<'_> {
         f: impl FnOnce(&mut Process, &[Term]) -> R,
     ) -> R {
         match self {
-            Self::Slice(args) => f(process, args),
             Self::Registers(_, 0) => f(process, &[]),
             Self::Registers(reg, arity) if arity <= 8 => {
                 let mut values = [Term::NIL; 8];
@@ -200,7 +196,7 @@ pub(crate) type NativeFamily = fn(
     ctx: &mut RunCtx<'_, crate::Process>,
     module: &str,
     function: &str,
-    args: NativeArgs<'_>,
+    args: NativeArgs,
 ) -> Option<Result<Term, VmError>>;
 
 /// Every process-aware native the VM families and `signals` dispatch, deduplicated.
@@ -210,9 +206,6 @@ pub fn implemented_natives() -> &'static [(&'static str, &'static str, u8)] {
     ALL.get_or_init(|| {
         let mut entries = Vec::new();
         for table in [
-            code::IMPLEMENTED,
-            erl_debugger::IMPLEMENTED,
-            dist::IMPLEMENTED,
             nif::IMPLEMENTED,
             proc::IMPLEMENTED,
             crate::signals::IMPLEMENTED,
@@ -231,10 +224,7 @@ pub fn implemented_natives() -> &'static [(&'static str, &'static str, u8)] {
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn family_dispatches(module: &str, function: &str, arity: u8) -> bool {
-    listed(erl_debugger::IMPLEMENTED, module, function, arity)
-        || code::recognizes(module, function, arity)
-        || dist::recognizes(module, function, arity)
-        || nif::recognizes(module, function, arity)
+    nif::recognizes(module, function, arity)
         || proc::recognizes(module, function, arity)
         || crate::signals::recognizes(module, function, arity)
 }
@@ -243,15 +233,10 @@ fn family_dispatches(module: &str, function: &str, arity: u8) -> bool {
 /// admit the function name from the same `IMPLEMENTED` slice `call` reads.
 #[cfg_attr(not(test), allow(dead_code))]
 fn handler_agrees(module: &str, function: &str, arity: u8) -> bool {
-    if listed(erl_debugger::IMPLEMENTED, module, function, arity) {
-        return true;
-    }
     if nif::recognizes(module, function, arity) {
         return nif::handler(module, function, arity).is_some();
     }
-    if code::recognizes(module, function, arity)
-        || dist::recognizes(module, function, arity)
-        || proc::recognizes(module, function, arity)
+    if proc::recognizes(module, function, arity)
         || crate::signals::recognizes(module, function, arity)
     {
         return true;
@@ -272,7 +257,7 @@ pub(crate) type ResolvedNative = fn(
     vm: &mut Vm,
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
-    args: NativeArgs<'_>,
+    args: NativeArgs,
 ) -> Option<Result<Term, VmError>>;
 
 /// One resolved process-aware entry. Family variants still match the name
@@ -467,21 +452,12 @@ fn proc_claims(module: &str, function: &str, arity: u8) -> bool {
 
 /// The family or handler `call_import` would have selected, with signals first.
 fn resolve(module: &str, function: &str, arity: u8) -> Option<NativeEntry> {
-    if listed(erl_debugger::IMPLEMENTED, module, function, arity) {
-        return Some(NativeEntry::DirectFamily(erl_debugger::call));
-    }
     if module == "erlang" {
         match (function, arity) {
             ("monitor", 2 | 3) => return Some(NativeEntry::Direct(bif::monitor_executor)),
             ("demonitor", 1 | 2) => return Some(NativeEntry::Direct(bif::demonitor_executor)),
             _ => {}
         }
-    }
-    if dist::recognizes(module, function, arity) {
-        return Some(NativeEntry::DirectFamily(dist::call));
-    }
-    if code::recognizes(module, function, arity) {
-        return Some(NativeEntry::DirectFamily(code::call));
     }
     if nif::recognizes(module, function, arity) {
         return Some(NativeEntry::DirectFamily(nif::call));
@@ -495,6 +471,49 @@ fn resolve(module: &str, function: &str, arity: u8) -> Option<NativeEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn former_executor_bifs_are_direct_table_bodies() {
+        let former_executor = [
+            ("erts_debug", "breakpoint", 2),
+            ("erl_debugger", "supported", 0),
+            ("erl_debugger", "instrumentations", 0),
+            ("erl_debugger", "toggle_instrumentations", 1),
+            ("erl_debugger", "register", 1),
+            ("erl_debugger", "unregister", 2),
+            ("erl_debugger", "whereis", 0),
+            ("erl_debugger", "breakpoint", 3),
+            ("erl_debugger", "breakpoints", 1),
+            ("erl_debugger", "breakpoints", 3),
+            ("erl_debugger", "stack_frames", 2),
+            ("erl_debugger", "peek_stack_frame_slot", 4),
+            ("erl_debugger", "xregs_count", 1),
+            ("erl_debugger", "peek_xreg", 3),
+            ("erts_internal", "notify_breakpoint_hit", 3),
+            ("erlang", "hibernate", 3),
+            ("erlang", "call_on_load_function", 1),
+            ("erts_internal", "dist_spawn_request", 4),
+        ];
+        let implemented = implemented_natives();
+        let mut found = 0;
+        for bif in arinsal_spec::BIFS {
+            let mfa = (bif.module, bif.name, bif.arity);
+            if former_executor.contains(&mfa) {
+                found += 1;
+                let body = crate::bif_table::special(bif.module, bif.name, bif.arity);
+                assert!(body.is_some_and(crate::bif_table::is_body), "{mfa:?}");
+                assert!(
+                    !implemented.contains(&mfa),
+                    "{mfa:?} remains in an executor family"
+                );
+            }
+        }
+        assert_eq!(
+            found,
+            former_executor.len(),
+            "stale generated-BIF inventory"
+        );
+    }
 
     #[test]
     fn erlang_port_wrappers_use_the_preloaded_module_code() {

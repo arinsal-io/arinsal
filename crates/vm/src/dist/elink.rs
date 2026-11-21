@@ -480,7 +480,9 @@ pub(super) fn link_external(
             dist_half.view_mut().set_dead_dist(nodename);
             send_link_exit_noconnection(runtime, dist_half);
         }
-        super::DsigPrepare::Connected { connection_id, mld } => {
+        super::DsigPrepare::Connected {
+            connection_id, mld, ..
+        } => {
             let inserting = match (dist_half, prepared) {
                 (Some(dist_half), _) => Some(dist_half),
                 (None, Some((proc_half, dist_half))) if old_connection != Some(connection_id) => {

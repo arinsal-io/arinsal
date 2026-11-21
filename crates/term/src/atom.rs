@@ -747,6 +747,27 @@ mod tests {
     }
 
     #[test]
+    fn static_table_is_erts_atom_names_then_bif_tab() {
+        similar_asserts::assert_eq!(atoms::PREDEFINED[0], "false");
+        similar_asserts::assert_eq!(atoms::PREDEFINED[1], "true");
+        similar_asserts::assert_eq!(atoms::FALSE.0, 0);
+        similar_asserts::assert_eq!(atoms::TRUE.0, 1);
+        similar_asserts::assert_eq!(atoms::PREDEFINED[2], "_");
+        similar_asserts::assert_eq!(atoms::PREDEFINED[3], "nonode@nohost");
+    }
+
+    #[test]
+    fn erl_init_atoms_follow_static_table() {
+        crate::init_global_literals();
+        let table = AtomTable::new(DEFAULT_ATOM_TABLE_LIMIT);
+        crate::intern_erl_init_atoms_into(&table).unwrap();
+        let start = atoms::PREDEFINED.len() as u32;
+        similar_asserts::assert_eq!(table.get("erts_beamasm").unwrap().0, start);
+        similar_asserts::assert_eq!(table.get("unix").unwrap().0, start + 1);
+        similar_asserts::assert_eq!(table.get("false").unwrap().0, 0);
+    }
+
+    #[test]
     fn fresh_table_matches_index_and_hash_shape() {
         crate::init_global_literals();
         let table = AtomTable::new(DEFAULT_ATOM_TABLE_LIMIT);

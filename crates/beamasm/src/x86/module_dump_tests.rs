@@ -15,6 +15,10 @@
 //!
 //! Local label rel32, alignment padding, and instruction selection are compared. Process
 //! field displacements in the dump are rewritten with `erts_to_arinsal`.
+//!
+//! `erl +JDdump true` overwrites `<module>.asm` when `load_nif` emits a stub
+//! (`beamasm_emit_call_nif`). A dump whose only function is `call_nif` is compared against
+//! that stub, not the original `.beam`.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -30,8 +34,8 @@ use super::beam_asm::AsmError;
 use super::beam_asm_global::{BeamGlobalAssembler, GLOBAL_LABELS};
 use super::beam_asm_module::BeamModuleAssembler;
 use super::jdump::{
-    asmjit_align_nop_bytes, dump_functions, erts_boot_atom_names, erts_dump, erts_to_arinsal,
-    first_mismatch_with_global_jumps_at, gnu_as, parse_align_directive,
+    DumpFunction, asmjit_align_nop_bytes, dump_functions, erts_boot_atom_names, erts_dump,
+    erts_to_arinsal, first_mismatch_with_global_jumps_at, gnu_as, parse_align_directive,
 };
 use crate::common::args::{ArgVal, REG_MASK};
 use crate::common::types::ArgType;
@@ -455,10 +459,106 @@ impl OpSink for Loader<'_> {
     }
 }
 
+/// `+JDdump` of a NIF replacement stub (`beamasm_emit_call_nif`), not of the original module.
+/// erts writes that stub to the same `<module>.asm` as the module, overwriting it.
+fn dump_is_nif_stub(functions: &[DumpFunction]) -> bool {
+    functions.len() == 1
+        && functions[0]
+            .ops
+            .iter()
+            .any(|(name, _)| name.starts_with("call_nif"))
+}
+
+/// Assembles the NIF stub erts dumped: `aligned_label`, `i_func_info`, `aligned_label`,
+/// `i_breakpoint_trampoline`, `call_nif` (beam_jit_main.cpp:542-574 `beamasm_emit_call_nif`).
+fn assemble_nif_stub(
+    ga: &BeamGlobalAssembler,
+    dump_function: &DumpFunction,
+) -> Result<(Vec<u8>, Vec<OpSpan>), String> {
+    let (module_name, rest) = dump_function
+        .name
+        .split_once(':')
+        .ok_or_else(|| format!("nif stub MFA {}", dump_function.name))?;
+    let (fun_name, arity) = rest
+        .rsplit_once('/')
+        .ok_or_else(|| format!("nif stub MFA {}", dump_function.name))?;
+    let arity: u64 = arity
+        .parse()
+        .map_err(|_| format!("nif stub arity {}", dump_function.name))?;
+    let table = global_atoms();
+    let module = table
+        .intern(module_name)
+        .map_err(|error| format!("intern {module_name}: {error:?}"))?;
+    let function = table
+        .intern(fun_name)
+        .map_err(|error| format!("intern {fun_name}: {error:?}"))?;
+    let mut words = [TEST_FUNCTION_POINTER as u64; 3];
+    if let Some((_, lines)) = dump_function
+        .ops
+        .iter()
+        .find(|(name, _)| name.starts_with("call_nif"))
+    {
+        let parsed: Vec<u64> = lines
+            .iter()
+            .filter_map(|line| line.strip_prefix(".dq "))
+            .filter_map(|hex| u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok())
+            .collect();
+        if parsed.len() == 3 {
+            words.copy_from_slice(&parsed);
+        }
+    }
+    let mut ba = BeamModuleAssembler::with_fragment_addresses(3, ga.ptrs().to_vec());
+    let mut spans = Vec::new();
+    let mut push = |ba: &BeamModuleAssembler, name: &'static str, start: usize| {
+        let end = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
+        spans.push(OpSpan {
+            function: dump_function.name.clone(),
+            name,
+            code: start..end,
+        });
+    };
+    let start = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
+    ba.emit_aligned_label(ArgVal::Label(1), ArgVal::Word(8))
+        .map_err(|error| format!("aligned_label: {error:?}"))?;
+    push(&ba, "aligned_label_Lt", start);
+    let start = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
+    ba.emit_i_func_info(
+        ArgVal::Word(1),
+        ArgVal::Immediate(atom_word(module.0)),
+        ArgVal::Immediate(atom_word(function.0)),
+        ArgVal::Word(arity),
+    )
+    .map_err(|error| format!("i_func_info: {error:?}"))?;
+    push(&ba, "i_func_info_IaaI", start);
+    let start = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
+    ba.emit_aligned_label(ArgVal::Label(2), ArgVal::Word(8))
+        .map_err(|error| format!("aligned_label: {error:?}"))?;
+    push(&ba, "aligned_label_Lt", start);
+    let start = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
+    ba.emit_i_breakpoint_trampoline()
+        .map_err(|error| format!("i_breakpoint_trampoline: {error:?}"))?;
+    push(&ba, "i_breakpoint_trampoline", start);
+    let start = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
+    ba.emit_call_nif(
+        ArgVal::Word(words[0]),
+        ArgVal::Word(words[1]),
+        ArgVal::Word(words[2]),
+    )
+    .map_err(|error| format!("call_nif: {error:?}"))?;
+    push(&ba, "call_nif_WWW", start);
+    let code = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).to_vec();
+    Ok((code, spans))
+}
+
 fn assemble(ga: &BeamGlobalAssembler, beam: &BeamFile) -> Result<(Vec<u8>, Vec<OpSpan>), String> {
-    let module = arinsal_term::global_atoms()
+    let table = arinsal_term::global_atoms();
+    let module = table
         .intern(&beam.module)
         .map_err(|error| format!("intern {}: {error:?}", beam.module))?;
+    // Port of beam_file.c:1662/1699 (parse_atom_chunk then parse_literal_chunk).
+    table
+        .intern_all(beam.atoms.iter())
+        .map_err(|(index, error)| format!("atom chunk {index}: {error:?}"))?;
     let mut heap = VecHeap::new();
     let file_literals = intern_file_literals(beam, &mut heap)?;
     let mut ba = BeamModuleAssembler::new_module_with_module(
@@ -664,70 +764,57 @@ struct ModuleReport {
     total: usize,
     diffs: Vec<String>,
     examples: Vec<String>,
+    /// First-diffs whose dump still has `inc`/`dec qword ptr [r13+256]` (`Process.catches`).
+    layout: usize,
+    /// First-diffs with no CATCHES displacement in the dumped function.
+    not_layout: usize,
+    not_layout_diffs: Vec<String>,
     error: Option<String>,
 }
 
+fn dump_uses_erts_catches(ops: &[(String, Vec<String>)]) -> bool {
+    ops.iter()
+        .any(|(_, lines)| lines.iter().any(|line| line.contains("[r13+256]")))
+}
+
 fn compare_module(ga: &BeamGlobalAssembler, module: &'static str) -> ModuleReport {
+    let fail = |error: String| ModuleReport {
+        module,
+        equal: 0,
+        total: 0,
+        diffs: Vec::new(),
+        examples: Vec::new(),
+        layout: 0,
+        not_layout: 0,
+        not_layout_diffs: Vec::new(),
+        error: Some(error),
+    };
     let Some(dump) = erts_dump(module) else {
-        return ModuleReport {
-            module,
-            equal: 0,
-            total: 0,
-            diffs: Vec::new(),
-            examples: Vec::new(),
-            error: Some("no erl +JDdump".into()),
-        };
-    };
-    let Some(path) = otp_beam(module) else {
-        return ModuleReport {
-            module,
-            equal: 0,
-            total: 0,
-            diffs: Vec::new(),
-            examples: Vec::new(),
-            error: Some("no .beam in OTP lib".into()),
-        };
-    };
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return ModuleReport {
-                module,
-                equal: 0,
-                total: 0,
-                diffs: Vec::new(),
-                examples: Vec::new(),
-                error: Some(format!("read {}: {error}", path.display())),
-            };
-        }
-    };
-    let beam = match arinsal_beam::parse(&bytes) {
-        Ok(beam) => beam,
-        Err(error) => {
-            return ModuleReport {
-                module,
-                equal: 0,
-                total: 0,
-                diffs: Vec::new(),
-                examples: Vec::new(),
-                error: Some(format!("parse: {error:?}")),
-            };
-        }
-    };
-    let (code, spans) = match assemble(ga, &beam) {
-        Ok(assembled) => assembled,
-        Err(error) => {
-            return ModuleReport {
-                module,
-                equal: 0,
-                total: 0,
-                diffs: Vec::new(),
-                examples: Vec::new(),
-                error: Some(format!("assemble: {error}")),
-            };
-        }
+        return fail("no erl +JDdump".into());
     };
     let dump_functions = dump_functions(&dump);
+    let (code, spans) = if dump_is_nif_stub(&dump_functions) {
+        match assemble_nif_stub(ga, &dump_functions[0]) {
+            Ok(assembled) => assembled,
+            Err(error) => return fail(format!("nif stub: {error}")),
+        }
+    } else {
+        let Some(path) = otp_beam(module) else {
+            return fail("no .beam in OTP lib".into());
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => return fail(format!("read {}: {error}", path.display())),
+        };
+        let beam = match arinsal_beam::parse(&bytes) {
+            Ok(beam) => beam,
+            Err(error) => return fail(format!("parse: {error:?}")),
+        };
+        match assemble(ga, &beam) {
+            Ok(assembled) => assembled,
+            Err(error) => return fail(format!("assemble: {error}")),
+        }
+    };
     // Same grouping as `jdump::dump_functions`: prologue ops belong to the next `i_func_info`.
     let mut by_function: Vec<(String, Vec<OpSpan>)> = Vec::new();
     let mut pending: Vec<OpSpan> = Vec::new();
@@ -774,12 +861,21 @@ fn compare_module(ga: &BeamGlobalAssembler, module: &'static str) -> ModuleRepor
     let mut equal = 0;
     let mut diffs = Vec::new();
     let mut examples: Vec<String> = Vec::new();
+    let mut layout = 0;
+    let mut not_layout = 0;
+    let mut not_layout_diffs = Vec::new();
     for (index, dump_function) in dump_functions.iter().enumerate() {
         let ours = by_function
             .get(index)
             .map(|(_, ops)| ops.as_slice())
             .unwrap_or(&[]);
         if let Some(diff) = first_differing_op(&dump_function.ops, ours, &code) {
+            if dump_uses_erts_catches(&dump_function.ops) {
+                layout += 1;
+            } else {
+                not_layout += 1;
+                not_layout_diffs.push(format!("{}: {}", dump_function.name, diff.op));
+            }
             diffs.push(format!("{}: {}", dump_function.name, diff.op));
             let already = examples
                 .iter()
@@ -831,12 +927,15 @@ fn compare_module(ga: &BeamGlobalAssembler, module: &'static str) -> ModuleRepor
         total,
         diffs,
         examples,
+        layout,
+        not_layout,
+        not_layout_diffs,
         error: None,
     }
 }
 
 /// Boot functions byte-equal to erts on main; only ever raised.
-const MIN_EQUAL_FUNCTIONS: usize = 1522;
+const MIN_EQUAL_FUNCTIONS: usize = 1526;
 
 #[test]
 fn boot_modules_match_erts_dump_function_by_function() {
@@ -844,13 +943,16 @@ fn boot_modules_match_erts_dump_function_by_function() {
         eprintln!("skipping: `erl +JDdump true` unavailable");
         return;
     };
-    intern_erts_boot_atoms(BOOT_MODULES);
+    intern_erts_boot_atoms(&[]);
     let (ga, _global) = global_assembler();
     let mut counts = Vec::new();
     let mut diffs = Vec::new();
     let mut examples = Vec::new();
     let mut equal = 0usize;
     let mut total = 0usize;
+    let mut layout = 0usize;
+    let mut not_layout = 0usize;
+    let mut not_layout_diffs = Vec::new();
     for module in BOOT_MODULES {
         let report = compare_module(&ga, module);
         if let Some(error) = &report.error {
@@ -860,6 +962,11 @@ fn boot_modules_match_erts_dump_function_by_function() {
         }
         equal += report.equal;
         total += report.total;
+        layout += report.layout;
+        not_layout += report.not_layout;
+        for diff in report.not_layout_diffs {
+            not_layout_diffs.push(format!("{module} {diff}"));
+        }
         counts.push(format!("{}: {}/{}", module, report.equal, report.total));
         examples.extend(report.examples);
         for diff in report.diffs {
@@ -875,13 +982,22 @@ fn boot_modules_match_erts_dump_function_by_function() {
     for line in &counts {
         eprintln!("  {line}");
     }
-    eprintln!("equal={equal}/{total}; unique first-differing ops:");
+    eprintln!(
+        "equal={equal}/{total}; layout(CATCHES 256)={layout}; not_layout={not_layout}; unique first-differing ops:"
+    );
     for (op, count) in &unique {
         eprintln!("  {count} {op}");
     }
     let mut report = String::new();
-    report.push_str(&format!("equal={equal}/{total}\n"));
+    report.push_str(&format!(
+        "equal={equal}/{total}\nlayout(CATCHES 256)={layout}\nnot_layout={not_layout}\n"
+    ));
     for line in &counts {
+        report.push_str(line);
+        report.push('\n');
+    }
+    report.push_str("not_layout functions:\n");
+    for line in &not_layout_diffs {
         report.push_str(line);
         report.push('\n');
     }

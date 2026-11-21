@@ -1213,11 +1213,12 @@ fn finish_stage(
             // releases the permission and resumes the loader, which returns `res` through
             // ERTS_BIF_YIELD_RETURN.
             let ended = staged.ended;
-            crate::suspend::suspend_self(process);
+            // Port of erts' staging_epilogue order: queue the barrier before suspending its stager.
             arinsal_sched::RunCtx::with_current(esdp, |ctx| {
                 schedule_commit_code_ix(ctx, runtime, pid, ended)
             })
             .expect("finish_loading runs a process on this scheduler");
+            crate::suspend::suspend_self(process);
             *barrier = true;
             Err(erts_bif_yield_return(process, res))
         }
@@ -1710,15 +1711,6 @@ fn finish_after_on_load_2_body(
     result
 }
 
-/// `call_on_load_function/1` is an instruction (`i_call_on_load_function`). The BIF body
-/// under BEAMASM is `BIF_ERROR(BADARG)`; apply and the executor still run the on_load
-/// function through this family until that instruction is the only path.
-pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] = &[("erlang", "call_on_load_function", 1)];
-
-pub(crate) fn recognizes(module: &str, function: &str, arity: u8) -> bool {
-    super::listed(IMPLEMENTED, module, function, arity)
-}
-
 fn notsup() -> VmError {
     VmError::Trap(exceptions::Trap::error(Term::atom(
         arinsal_term::atoms::NOTSUP,
@@ -1867,87 +1859,6 @@ fn dirty_signal_handler(process: &Process, pid: Pid) -> bool {
         return false;
     };
     runtime.dirty_signal_handlers.lock().unwrap().contains(&pid)
-}
-
-pub(crate) fn call(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    module: &str,
-    function: &str,
-    args: super::NativeArgs<'_>,
-) -> Option<Result<Term, VmError>> {
-    args.with_values(process, |process, values| {
-        call_values(vm, process, ctx, module, function, values)
-    })
-}
-
-fn call_values(
-    vm: &mut Vm,
-    process: &mut Process,
-    _ctx: &mut RunCtx<'_, crate::Process>,
-    module: &str,
-    function: &str,
-    args: &[Term],
-) -> Option<Result<Term, VmError>> {
-    let arity = args.len() as u8;
-    if !recognizes(module, function, arity) {
-        return None;
-    }
-    match (module, function, args.len()) {
-        ("erlang", "call_on_load_function", 1) => {
-            // Port of erts/emulator/beam/beam_bif_load.c (call_on_load_function_1), OTP-29.1.1:
-            // the code server stages the module before invoking its on_load function.
-            let Some(name) = module_name(args[0]) else {
-                return Some(Err(badarg()));
-            };
-            let id = match code_tables(erts_active_code_ix())
-                .loaded
-                .on_load(&name)
-                .or_else(|| {
-                    code_tables(erts_active_code_ix())
-                        .loaded
-                        .get(&name)
-                        .copied()
-                }) {
-                Some(id) => id,
-                None => return Some(Err(badarg())),
-            };
-            let Some((function, arity)) = code_tables(erts_active_code_ix()).code_meta[id]
-                .as_ref()
-                .and_then(|meta| meta.on_load.clone())
-            else {
-                return Some(Err(badarg()));
-            };
-            let Some(target) = code_tables(erts_active_code_ix()).modules[id]
-                .export(&function, u32::from(arity))
-                .or_else(|| {
-                    code_tables(erts_active_code_ix()).modules[id]
-                        .functions
-                        .iter()
-                        .find(|(_, fname, a)| *fname == function && *a == arity)
-                        .map(|(start, _, _)| start + 1)
-                })
-            else {
-                return Some(Err(badarg()));
-            };
-            // Port of erts/emulator/beam/beam_bif_load.c:793
-            // (call_on_load_function_1), OTP-29.1.1. The call dispatcher
-            // installs the ordinary continuation and transfers to this entry.
-            if let Err(error) = vm.set_position(process, id, target) {
-                return Some(Err(error));
-            }
-            Some(Ok(Term::atom(arinsal_term::atoms::OK)))
-        }
-        _ => {
-            debug_assert!(
-                !recognizes(module, function, args.len() as u8),
-                "code {module}:{function}/{} is listed but has no match arm",
-                args.len()
-            );
-            None
-        }
-    }
 }
 
 #[cfg(test)]

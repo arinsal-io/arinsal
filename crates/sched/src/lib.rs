@@ -1443,15 +1443,14 @@ pub trait Task: Send + 'static {
     fn run(c_p: &mut CP<'_, Self>, esdp: &ErtsSchedulerData<Self>, budget: u32, calls: &mut u32)
     where
         Self: Sized;
-    /// One step of the slice of `c_p` as the generated `process_main` drives it
-    /// ([`erts_slice_step_c_abi`]): `resume` false starts the slice, true continues it after
-    /// native code came back. Returns `true` when the slice jumps to native code at
-    /// `c_p->i` (the generated loop does the jump), `false` when it ended. Only tasks with
-    /// generated code implement it.
+    /// The start of the slice of `c_p` as the generated `process_main` drives it
+    /// ([`erts_slice_step_c_abi`]). Returns `true` when the slice jumps to native code at
+    /// `c_p->i` (the generated loop does the jump), `false` when it ended in Rust. Only tasks
+    /// with generated code implement it.
     ///
     /// Port of erts/emulator/beam/jit/x86/process_main.cpp (emit_process_main: the slice
     /// between `erts_schedule` returning and the next `schedule_next`), OTP-29.1.1.
-    fn run_step(_c_p: &mut CP<'_, Self>, _esdp: &ErtsSchedulerData<Self>, _resume: bool) -> bool
+    fn run_step(_c_p: &mut CP<'_, Self>, _esdp: &ErtsSchedulerData<Self>) -> bool
     where
         Self: Sized,
     {
@@ -11837,20 +11836,19 @@ pub fn erts_schedule_c_abi<T: Task>(p: *mut T, calls: i32) -> *mut T {
 }
 
 /// The Rust slice of `p` (the running process, its main lock held) as the generated x86
-/// `process_main` calls it after `erts_schedule`, `copy_in_registers` and `REDS_IN`
-/// (`resume` false), and after native code came back to the native exit fragment or to
-/// `context_switch*` / `do_schedule` (`resume` true). Returns `true` when the loop jumps to
-/// the prepared `c_p->i`, `false` when the slice ended: the loop then computes `reds_used`,
-/// runs `copy_out_registers` and calls `erts_schedule`.
+/// `process_main` calls it after `erts_schedule`, `copy_in_registers` and `REDS_IN`. Returns
+/// `true` when the loop jumps to the prepared `c_p->i`, `false` when the slice ended in Rust:
+/// the loop then computes `reds_used`, runs `copy_out_registers` and calls `erts_schedule`.
+/// Native code's own exits (`context_switch*`, `do_schedule`) go straight to `schedule_next`,
+/// where `erts_schedule` reads the outcome from `p->state` ([`Task::schedule_out`]).
 // Deviation (Step D of the generated_process_main plan): erts has no call between
-// `erts_schedule` and `jmp c_p->i`, and every native exit reaches `schedule_next` with
-// `p->state` / `freason` set by the callee. Arinsal still finishes some exits in Rust
-// (`Task::run_step`); this entry keeps that work out of `erts_schedule`.
-pub fn erts_slice_step_c_abi<T: Task>(p: *mut T, resume: bool) -> bool {
+// `erts_schedule` and `jmp c_p->i`. Arinsal still prepares some entries and runs some
+// schedule-in work in Rust (`Task::run_step`).
+pub fn erts_slice_step_c_abi<T: Task>(p: *mut T) -> bool {
     sched_data_key::erts_get_scheduler_data::<T, _>(|esdp| {
         let (process, held) = proc_ref::raw::current_process_held(esdp, p);
         let mut cell = process.cell.resume_locked(held);
-        let entered = T::run_step(&mut CP::new(&process, &mut cell), esdp, resume);
+        let entered = T::run_step(&mut CP::new(&process, &mut cell), esdp);
         // `esdp->current_process` keeps the process; its main lock stays held.
         let _ = cell.keep_locked();
         entered

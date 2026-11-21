@@ -774,10 +774,10 @@ unsafe extern "C" {
     /// `void *erts_psd_get(Process *p, int ix)` (erl_process.h): the process-specific
     /// pointer at `ix`, or null.
     pub fn erts_psd_get(c_p: *mut crate::ProcessHeader, ix: i32) -> *mut c_void;
-    /// `int arinsal_slice_step(Process *c_p, int resume)`: the Rust slice of `c_p`; nonzero
-    /// when `process_main` jumps to `c_p->i`. Deviation (Step D, see `x86::process_main`):
-    /// erts has no such call.
-    pub fn arinsal_slice_step(c_p: *mut crate::ProcessHeader, resume: i32) -> i32;
+    /// `int arinsal_slice_step(Process *c_p)`: the Rust slice of `c_p` after schedule-in;
+    /// nonzero when `process_main` jumps to `c_p->i`. Deviation (Step D, see
+    /// `x86::process_main`): erts has no such call.
+    pub fn arinsal_slice_step(c_p: *mut crate::ProcessHeader) -> i32;
 }
 
 #[cfg(test)]
@@ -1227,10 +1227,10 @@ mod tests {
         core::ptr::null_mut()
     }
     /// The slice of a test job is its one native entry: `process_main` enters it at
-    /// schedule-in and ends the slice at its schedule-out.
+    /// schedule-in.
     #[unsafe(no_mangle)]
-    extern "C" fn arinsal_slice_step(_: *mut crate::ProcessHeader, resume: i32) -> i32 {
-        i32::from(resume == 0)
+    extern "C" fn arinsal_slice_step(_: *mut crate::ProcessHeader) -> i32 {
+        1
     }
     #[unsafe(no_mangle)]
     extern "C" fn erts_schedule(

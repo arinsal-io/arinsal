@@ -3,17 +3,29 @@
 
 use std::process::Command;
 
-use arinsal_term::{AtomEncoding, AtomError, AtomTable, DEFAULT_ATOM_TABLE_LIMIT, global_atoms};
+use arinsal_term::{
+    AtomEncoding, AtomError, AtomTable, DEFAULT_ATOM_TABLE_LIMIT, Term, global_atoms, internal_hash,
+};
 
 fn erl_stdout(expr: &str) -> Option<String> {
-    let output = Command::new("erl")
-        .args(["-noshell", "-eval", expr])
+    let output = Command::new("timeout")
+        .args(["60", "erl", "-noshell", "-eval", expr])
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
     String::from_utf8(output.stdout).ok()
+}
+
+fn parse_u64_list(text: &str) -> Option<Vec<u64>> {
+    let start = text.rfind('[')?;
+    let rest = &text[start + 1..];
+    let end = rest.find(']')?;
+    rest[..end]
+        .split(',')
+        .map(|part| part.trim().parse().ok())
+        .collect()
 }
 
 #[test]
@@ -47,13 +59,13 @@ fn atom_hash_low_32_matches_make_hash2() {
         "åäö",
         "😀",
     ];
-    assert_eq!(hashes.len(), names.len(), "{text}");
+    similar_asserts::assert_eq!(hashes.len(), names.len());
     let table = global_atoms();
     for (name, hash) in names.into_iter().zip(hashes) {
         let atom = table
             .get(name)
             .unwrap_or_else(|| table.intern(name).unwrap());
-        assert_eq!(table.hash(atom), Some(hash), "make_hash2({name})");
+        similar_asserts::assert_eq!(table.hash(atom), Some(hash));
     }
 }
 
@@ -86,27 +98,80 @@ fn latin1_round_trip_and_limits_match_erl() {
         .put(&[0, 127, 128, 255], AtomEncoding::Latin1, false)
         .unwrap();
     let stored: Vec<u8> = table.text(atom).unwrap().bytes().collect();
-    assert_eq!(
+    similar_asserts::assert_eq!(
         format!("{stored:?}").replace(' ', ""),
         utf8.replace(' ', "")
     );
-    assert_eq!(
+    similar_asserts::assert_eq!(
         format!("{:?}", table.latin1_bytes(atom).unwrap()).replace(' ', ""),
         latin1.replace(' ', "")
     );
-    assert_eq!(
+    similar_asserts::assert_eq!(
         table.put(&[255, 255], AtomEncoding::Utf8, false),
         Err(AtomError::BadEncoding)
     );
-    assert_eq!(
+    similar_asserts::assert_eq!(
         table.put(&vec![b'a'; 256], AtomEncoding::Utf8, false),
         Err(AtomError::TooLong)
     );
-    assert_eq!(
+    similar_asserts::assert_eq!(
         table.put(&vec![0xff; 1021], AtomEncoding::Utf8, false),
         Err(AtomError::TooLong)
     );
     assert!(bad.contains("badarg"), "{bad}");
     assert!(too_long.contains("system_limit"), "{too_long}");
     assert!(too_many_bytes.contains("system_limit"), "{too_many_bytes}");
+}
+
+#[test]
+fn static_and_erl_init_atom_indices_match_erl_boot() {
+    arinsal_term::init_global_literals();
+    let table = AtomTable::new(DEFAULT_ATOM_TABLE_LIMIT);
+    arinsal_term::intern_erl_init_atoms_into(&table).unwrap();
+    let flavor = if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        std::env::consts::OS
+    };
+    let names = [
+        "false",
+        "true",
+        "_",
+        "erts_beamasm",
+        "unix",
+        flavor,
+        "select_delete_trap",
+        "spawn_forker",
+        "tcp_inet",
+        "md5_trap",
+        "process_max",
+        "TRACE",
+        "prim_tty",
+        "sleep",
+    ];
+    let quoted: Vec<String> = names
+        .iter()
+        .map(|name| format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect();
+    let expr = format!(
+        "erts_debug:set_internal_state(available_internal_state,true),\
+         Names=[{}],\
+         io:format(\"~p~n\", [[erts_debug:get_internal_state({{internal_hash,list_to_atom(N)}}) || N <- Names]]),\
+         halt().",
+        quoted.join(",")
+    );
+    let Some(text) = erl_stdout(&expr) else {
+        eprintln!("erl unavailable; skipping atom index differential");
+        return;
+    };
+    let Some(hashes) = parse_u64_list(&text) else {
+        panic!("erts internal_hash list not in stdout: {text:?}");
+    };
+    similar_asserts::assert_eq!(hashes.len(), names.len());
+    for (name, hash) in names.into_iter().zip(hashes) {
+        let atom = table
+            .get(name)
+            .unwrap_or_else(|| table.intern(name).unwrap());
+        similar_asserts::assert_eq!(internal_hash(Term::atom(atom)), hash);
+    }
 }

@@ -833,8 +833,16 @@ pub(crate) fn compile(
                 };
             };
             let file_index = *file_indices.entry(item.name_index).or_insert_with(|| {
+                // Port of erts/emulator/beam/beam_file.c (parse_line_chunk): index 0 is the
+                // implicit "<module>.erl" entry, and an empty name is faked with it too
+                // (`lines->names[i] = lines->names[0]`), so every file has a literal.
                 let name: Arc<str> = match item.name_index.checked_sub(1) {
-                    Some(at) => lines.names.get(at as usize).cloned().unwrap_or_default(),
+                    Some(at) => lines
+                        .names
+                        .get(at as usize)
+                        .filter(|name| !name.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| format!("{}.erl", beam.module)),
                     None => format!("{}.erl", beam.module),
                 }
                 .into();

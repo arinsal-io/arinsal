@@ -1067,7 +1067,7 @@ impl Vm {
         targets: &[(usize, &str, u8)],
         process: &Process,
     ) {
-        self.patch_trace_functions_with(
+        Self::patch_trace_functions_with(
             module_id,
             targets,
             &|module, function, arity| {
@@ -1079,8 +1079,7 @@ impl Vm {
         );
     }
 
-    fn patch_trace_functions_with(
-        &mut self,
+    pub(crate) fn patch_trace_functions_with(
         module_id: usize,
         targets: &[(usize, &str, u8)],
         kinds: &impl Fn(&str, &str, u8) -> (bool, bool),
@@ -1143,7 +1142,7 @@ impl Vm {
         process: &Process,
         functions: &[crate::trace_bp::BpFunction],
     ) {
-        self.refresh_trace_functions_with(
+        Self::refresh_trace_functions_with(
             functions,
             |module, function, arity| {
                 crate::trace_bp::breakpoint_kinds(process, module, function, arity)
@@ -1160,7 +1159,7 @@ impl Vm {
         runtime: &crate::process::Runtime,
         functions: &[crate::trace_bp::BpFunction],
     ) {
-        self.refresh_trace_functions_with(
+        Self::refresh_trace_functions_with(
             functions,
             |module, function, arity| {
                 crate::trace_bp::breakpoint_kinds_runtime(runtime, module, function, arity)
@@ -1172,7 +1171,6 @@ impl Vm {
     }
 
     fn refresh_trace_functions_with(
-        &mut self,
         functions: &[crate::trace_bp::BpFunction],
         kinds: impl Fn(&str, &str, u8) -> (bool, bool),
         any: impl Fn(&str, &str, u8) -> bool,
@@ -1208,7 +1206,7 @@ impl Vm {
                 .iter()
                 .map(|(entry, function, arity)| (*entry, function.as_str(), *arity))
                 .collect::<Vec<_>>();
-            self.patch_trace_functions_with(module_id, &functions, &kinds, &any);
+            Self::patch_trace_functions_with(module_id, &functions, &kinds, &any);
         }
     }
 
@@ -1243,22 +1241,37 @@ impl Vm {
     }
 
     pub(crate) fn refresh_all_trace_breakpoints(&mut self, process: &Process) {
-        let targets = code_tables(erts_active_code_ix())
-            .modules
-            .iter()
-            .enumerate()
-            .map(|(module_id, module)| {
-                let functions = module
-                    .functions
-                    .iter()
-                    .map(|(start, function, arity)| (start + 1, *function, *arity))
-                    .collect::<Vec<_>>();
-                (module_id, functions)
-            })
-            .collect::<Vec<_>>();
-        for (module_id, functions) in targets {
-            self.patch_trace_functions(module_id, &functions, process);
-        }
+        refresh_all_trace_breakpoints(process);
+    }
+}
+
+/// Refresh every loaded export after `erts_debug:breakpoint/2` changes the global matcher.
+// Port of erts/emulator/beam/beam_debug.c:269-335 (`erts_debug_breakpoint_2`), OTP-29.1.1.
+pub(crate) fn refresh_all_trace_breakpoints(process: &Process) {
+    let targets = code_tables(erts_active_code_ix())
+        .modules
+        .iter()
+        .enumerate()
+        .map(|(module_id, module)| {
+            let functions = module
+                .functions
+                .iter()
+                .map(|(start, function, arity)| (start + 1, *function, *arity))
+                .collect::<Vec<_>>();
+            (module_id, functions)
+        })
+        .collect::<Vec<_>>();
+    for (module_id, functions) in targets {
+        Vm::patch_trace_functions_with(
+            module_id,
+            &functions,
+            &|module, function, arity| {
+                crate::trace_bp::breakpoint_kinds(process, module, function, arity)
+            },
+            &|module, function, arity| {
+                crate::trace_bp::any_breakpoint(process, module, function, arity)
+            },
+        );
     }
 }
 
