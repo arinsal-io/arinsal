@@ -1465,6 +1465,44 @@ impl BeamModuleAssembler {
         Ok(())
     }
 
+    /// `erlang:hibernate/0`: `erts_hibernate` shrinks the process, then it schedules out
+    /// through `dispatch_return` and resumes after the instruction with `ok` in XREG0.
+    // Port of erts/emulator/beam/jit/arm/instr_trace.cpp:222-239 (emit_i_hibernate),
+    // OTP-29.1.1.
+    pub fn emit_i_hibernate(&mut self) -> Result<(), ModuleError> {
+        let dispatch_return = self.yield_fragments.dispatch_return;
+        if dispatch_return == 0 {
+            return Err(ModuleError::InvalidOperand(
+                "dispatch_return fragment is missing",
+            ));
+        }
+        let update = crate::Update::REDUCTIONS
+            .union(crate::Update::HEAP)
+            .union(crate::Update::STACK);
+        crate::emit_enter_runtime(&mut self.code, 0, update)?;
+        let hibernate = crate::rt::addr(crate::raw::erts_hibernate as *const ()) as u64;
+        self.code.emit(|e| {
+            e.mov_reg(Gpr::x(0), C_P)?;
+            crate::arm::beam_asm::load_x_reg_array(e, Gpr::x(1))?;
+            e.mov_const(Gpr::x(2), 0)?;
+            e.mov_const(Gpr::x(17), hibernate)?;
+            e.blr(Gpr::x(17))
+        })?;
+        crate::emit_leave_runtime(&mut self.code, 0, update)?;
+        let ok = arinsal_term::Term::atom(arinsal_term::atoms::OK).tagged_word();
+        self.code.emit(|e| {
+            e.ldr_uoff(Gpr::w(9), C_P, process::FLAGS as u32)?;
+            e.and_imm(
+                Gpr::w(9),
+                Gpr::w(9),
+                u64::from(!arinsal_term::pflags::F_HIBERNATE_SCHED),
+            )?;
+            e.str_uoff(Gpr::w(9), C_P, process::FLAGS as u32)?;
+            e.mov_const(XREGS[0], ok)
+        })?;
+        self.fragment_call(dispatch_return)
+    }
+
     fn call_unported(&mut self, target_pc: usize) -> Result<(), ModuleError> {
         let continuation = self.code.new_label();
         self.code.emit(|e| {

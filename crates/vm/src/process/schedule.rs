@@ -50,6 +50,11 @@ impl Task for Process {
         self.stats.gc.nanoseconds
     }
 
+    #[inline(always)]
+    fn p_flags(&self) -> u32 {
+        self.heap.abi.flags
+    }
+
     // Port of erts/emulator/beam/erl_process.c:10232-10470 (erts_schedule, schedule-in of the
     // selected process: `p->scheduler_data = esdp`, trace_schedule_in, `p->fcalls = reds`, the
     // RUNNING_SYS work, then `return p` to process_main or `goto sched_out_proc`), OTP-29.1.1.
@@ -295,22 +300,26 @@ impl Task for Process {
     // off-heap list, message queue, dictionary and the link and monitor state are freed by
     // the exiting scheduler, not when the last reference to the struct goes.
     fn delete_process(&mut self) {
-        // Before the cold state, which holds the hold, is released (erts keeps it in `p->u.terminate`).
-        self.unblock_literal_release();
-        crate::trace::clear_save_calls(self);
-        crate::erl_nfunc_sched::erts_destroy_nfunc(self);
-        self.heap.clear_for_exit();
-        // The queues go before the cold state: receive markers linked in them are nodes of
-        // the marker block it holds (erts_proc_sig_cleanup_queues skips them).
+        // erts_proc_sig_cleanup_queues frees pending messages before PSD and heap state.
         self.inbox = MessageQueue::default();
         *self.sig_cont_mut() = Default::default();
-        self.cold = None;
+        // Port of erl_process.c:13415-13461 (delete_process): PSD data precedes off-heap and
+        // heap cleanup; nfunc cleanup runs while its wrapper is still in the PSD.
+        crate::trace::clear_save_calls(self);
+        crate::erl_nfunc_sched::erts_destroy_nfunc(self);
+        crate::proc_create::raw::destroy_psd(&mut self.psd);
+        self.heap.clear_for_exit();
         // The probe keeps a reference to this process; holding it past exit leaks the struct.
         self.set_signal_probe(None);
         self.dictionary = None;
+        // Port of erl_process.c:13475 (delete_process sets `p->fvalue = NIL`).
+        self.heap.abi.exc.fvalue = arinsal_term::Term::NIL.tagged_word();
         self.set_exit_cont(None);
         self.seq_trace_token = None;
         self.final_exit_reason = None;
+        // erts_unblock_release_literal_area is the last operation in delete_process.
+        self.unblock_literal_release();
+        self.cold = None;
     }
 
     fn reap_signals(&mut self, pid: Pid, events: Vec<Event<Message>>) {
@@ -583,7 +592,6 @@ impl Process {
             // (continue_exit: `erts_continue_exit_process(c_p); goto do_schedule`),
             // OTP-29.1.1: an exiting process resumes at its exit continuation.
             self.erts_continue_exit_process(&mut Vm {}, ctx);
-            self.exit_outcome(ctx);
             return false;
         }
         true
@@ -618,35 +626,9 @@ impl Process {
         true
     }
 
-    /// How the slice that ran `erts_do_exit_process` / `erts_continue_exit_process` ends:
-    /// both `goto do_schedule`, and erts_schedule reads FREE from `p->state`; an exit that
-    /// suspended at ERTS_CONTINUE_EXIT_DIST_PEND_SPAWN_MONITORS waits (ACTIVE cleared), any
-    /// other stays active.
-    // Port of erts/emulator/beam/beam_emu.c (normal_exit / continue_exit: `goto do_schedule`),
-    // OTP-29.1.1.
-    fn exit_outcome(&self, ctx: &RunCtx<'_, crate::Process>) {
-        if self.exit_waits() {
-            let _ = ctx.clear_active_unless_queued();
-        }
-    }
-
-    /// The slice ends with dirty work: `ERTS_PSFLG_DIRTY_CPU_PROC` / `ERTS_PSFLG_DIRTY_IO_PROC`
-    /// in `p->state`, which schedule_out_process reads to pick the dirty run queue.
-    // Port of erts/emulator/beam/bif.c:5683-5703 (erts_schedule_bif:
-    // `erts_atomic32_read_bset_nob(&c_p->state, mask, set)`) and erl_nif.c:3466
-    // (schedule_dirty_nif), OTP-29.1.1.
-    fn schedule_dirty(ctx: &RunCtx<'_, crate::Process>, kind: arinsal_sched::DirtyKind) {
-        let set = match kind {
-            arinsal_sched::DirtyKind::Cpu => arinsal_sched::psflg::DIRTY_CPU_PROC,
-            arinsal_sched::DirtyKind::Io => arinsal_sched::psflg::DIRTY_IO_PROC,
-        };
-        ctx.proc_state().fetch_or(set, Ordering::AcqRel);
-    }
-
     /// The process ends with `reason`: `erts_do_exit_process` runs on this scheduler's VM view.
     fn exit_with(&mut self, ctx: &mut RunCtx<'_, crate::Process>, reason: Term) {
         self.erts_do_exit_process(&mut Vm {}, ctx, reason);
-        self.exit_outcome(ctx)
     }
 
     /// The end of the slice process_main ran, as the outcome erts_schedule's schedule-out
@@ -661,7 +643,10 @@ impl Process {
         mut result: Result<RunState, VmError>,
     ) {
         // BIF_TRAP context-switches to beam_bif_export_trap. The continuation is an export
-        // call, so the caller's CP stays on the stack and the backtrace PC is that trap.
+        // call, so the caller's CP stays on the stack and the backtrace PC is that trap. On
+        // x86 the BIF return site does it (erts_bif_prep_trap, emit_bif_nif_epilogue); only
+        // the arm Rust process_main still completes a trap through `install_export_trap`.
+        #[cfg(target_arch = "aarch64")]
         if matches!(result, Ok(RunState::Yield))
             && self.slice().is_some_and(|work| work.bif_trap.is_some())
         {
@@ -690,8 +675,9 @@ impl Process {
             // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:304-385 (process_exit /
             // raise_exception_shared: `handle_error` returned NULL, `jmp do_schedule`),
             // OTP-29.1.1: the slice terminated the process in place (terminate_proc ->
-            // erts_do_exit_process); erts_schedule reads FREE or the exit continuation.
-            return self.exit_outcome(ctx);
+            // erts_do_exit_process); erts_schedule reads FREE or the exit continuation, and a
+            // pend-spawn wait cleared ACTIVE at its wait site.
+            return;
         }
         if self.dirty_exiting() {
             // Port of erts/emulator/beam/erl_process.c:10096 (need_forced_exit), OTP-29.1.1:
@@ -713,17 +699,6 @@ impl Process {
         {
             crate::natives::misc::profile_process_event(self, ctx, false);
             self.slice_mut().profile_active = false;
-        }
-        // Port of erts/emulator/beam/erl_process.c:6747-6763 (schedule_out_process), OTP-29.1.1:
-        // with GC disabled, drop the deferred GC and clear DIRTY_ACTIVE_SYS before enqueueing.
-        if !ctx.scheduler_type().is_dirty()
-            && !self.heap.gc_enabled()
-            && let Some(cold) = self.cold.as_mut()
-            && cold.dirty_sys_tasks.is_empty()
-        {
-            cold.dirty_gc = None;
-            ctx.proc_state()
-                .fetch_and(!arinsal_sched::psflg::DIRTY_ACTIVE_SYS, Ordering::AcqRel);
         }
         match result {
             // Port of erts/emulator/beam/erl_process.c:6695-6840 (schedule_out_process),
@@ -767,17 +742,11 @@ impl Process {
                     Term::atom(arinsal_term::atoms::NORMAL),
                 )
             }
-            Err(error) => {
-                if matches!(error, VmError::Yield) {
-                    return;
-                }
-                if let VmError::Dirty(kind) = error {
-                    Self::schedule_dirty(ctx, kind);
-                    return;
-                }
-                self.terminate_proc(ctx, error);
-                self.exit_outcome(ctx)
-            }
+            // The BIF or NIF call that asked for a dirty scheduler set ERTS_PSFLG_DIRTY_CPU_PROC /
+            // ERTS_PSFLG_DIRTY_IO_PROC in `p->state` (bif.c erts_schedule_bif, erl_nif.c
+            // schedule_dirty_nif); `VmError::Dirty` only carries what was read from there.
+            Err(VmError::Yield | VmError::Dirty(_)) => {}
+            Err(error) => self.terminate_proc(ctx, error),
         }
     }
 

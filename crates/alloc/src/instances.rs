@@ -27,6 +27,17 @@ static CLAIMED: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
 
 static OWNER_NOTIFIER: OnceLock<fn(usize)> = OnceLock::new();
 
+/// `erts_set_aux_work_timeout` of erl_process.c, bound once by the scheduler crate.
+static AUX_WORK_TIMEOUT: OnceLock<fn(usize, u32, bool) -> u32> = OnceLock::new();
+
+/// `ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC`: the fix lists still hold blocks to give back.
+// Port of erts/emulator/beam/erl_process.h (ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC_IX), OTP-29.1.1.
+pub const ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC: u32 = 1 << 3;
+/// `ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM`: the periodic pass that resets the shrink limits.
+// Port of erts/emulator/beam/erl_process.h (ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM_IX),
+// OTP-29.1.1.
+pub const ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM: u32 = 1 << 4;
+
 /// Releases a scheduler instance when its owning thread exits.
 struct InstanceClaim(usize);
 
@@ -146,6 +157,12 @@ pub fn set_owner_notifier(notify: fn(usize)) -> bool {
     OWNER_NOTIFIER.set(notify).is_ok()
 }
 
+/// Binds `erts_set_aux_work_timeout(ix, type, enable)` (erl_process.c), which the allocator
+/// calls from `sched_fix_shrink`; returns false when one is already bound.
+pub fn set_aux_work_timeout_fn(set_timeout: fn(usize, u32, bool) -> u32) -> bool {
+    AUX_WORK_TIMEOUT.set(set_timeout).is_ok()
+}
+
 /// Wakes the owner of `instance` so it handles its delayed frees; a no-op until a notifier is set.
 pub fn notify_owner(instance: usize) {
     if let Some(notify) = OWNER_NOTIFIER.get() {
@@ -154,6 +171,10 @@ pub fn notify_owner(instance: usize) {
 }
 
 struct Instance {
+    /// `allctr->ix`: the instance number, which is also the aux work thread id of its owner.
+    ix: usize,
+    /// `allctr->fix_shrink_scheduled`: the aux work timeout runs the fix shrink of this instance.
+    fix_shrink_scheduled: bool,
     allocator: AllocUtil,
     /// `allctr->fix`: the free lists of the fixed-size types this instance serves.
     fix: Vec<FixList>,
@@ -468,6 +489,8 @@ impl ThreadSpecificAllocators {
                     blocks_size: allocator.blocks_size_cell(),
                     lock: parking_lot::Mutex::new(()),
                     state: OwnerCell(UnsafeCell::new(Instance {
+                        ix: instance,
+                        fix_shrink_scheduled: false,
                         allocator,
                         fix: (0..FIX_TYPES).map(|_| FixList::default()).collect(),
                         ddq: DdHead::new(&ddq[instance], progress),
@@ -1057,11 +1080,13 @@ impl ThreadSpecificAllocators {
     }
 
     /// One shrink pass over the free lists of the calling thread's instance (allocator index
-    /// `ix`), run from the owner's aux work.
-    pub fn fix_shrink_at(&self, ix: usize, lower_limit: bool) -> Result<FixShrink, AllocError> {
+    /// `ix`), run from the owner's aux work with its fix alloc aux work flags `flgs` (0 flushes
+    /// the lists); returns the aux work flags that can continue at once.
+    // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_fix_alloc_shrink), OTP-29.1.1.
+    pub fn fix_shrink_at(&self, ix: usize, flgs: u32) -> Result<u32, AllocError> {
         let instance = self.instance_for(ix);
         let mut state = self.lock_instance(instance);
-        let result = fix_shrink_owned(&mut state, lower_limit)?;
+        let result = fix_shrink_owned(&mut state, flgs)?;
         self.publish_transfers(instance, &mut state)?;
         Ok(result)
     }
@@ -1528,8 +1553,8 @@ impl ThreadSpecificAllocators {
 
 /// The owner's half of fix_cpool_free: the block goes on the free list unless the list is full.
 ///
-/// Port of erts/emulator/beam/erl_alloc_util.c (fix_cpool_free), OTP-29.1.1. erts also trims the
-/// lists from aux work (fix_cpool_alloc_shrink); the port keeps only the list size limit.
+/// Port of erts/emulator/beam/erl_alloc_util.c (fix_cpool_free), OTP-29.1.1: a block put on a
+/// list schedules the aux work timeout that trims the lists (`sched_fix_shrink(allctr, 1)`).
 fn fix_free_owned(
     state: &mut Instance,
     fix_ix: usize,
@@ -1550,6 +1575,7 @@ fn fix_free_owned(
     fix.used = fix.used.saturating_sub(1);
     if fix.shrink_list == 0 && fix.list_size < FIX_MAX_LIST_SIZE {
         fix_list_push(fix, allocation);
+        sched_fix_shrink(state, true);
         return Ok(());
     }
     fix.allocated = fix.allocated.saturating_sub(1);
@@ -1611,30 +1637,46 @@ fn fix_list_pop_payload(fix: &mut FixList) -> Option<usize> {
 /// Port of erts/emulator/beam/erl_alloc_util.c (`ERTS_ALC_FIX_MAX_SHRINK_OPS`), OTP-29.1.1.
 const FIX_MAX_SHRINK_OPS: usize = 30;
 
-/// What one shrink pass leaves to do.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct FixShrink {
-    /// Blocks are still to be given back (erts `ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC`).
-    pub dealloc: bool,
-    /// Some free list holds blocks, so the periodic pass stays scheduled.
-    pub listed: bool,
+/// Turns the aux work timeout of this instance's fix shrink on or off.
+///
+/// Port of erts/emulator/beam/erl_alloc_util.c (sched_fix_shrink), OTP-29.1.1.
+fn sched_fix_shrink(state: &mut Instance, on: bool) {
+    if on == state.fix_shrink_scheduled {
+        return;
+    }
+    state.fix_shrink_scheduled = on;
+    if let Some(set_timeout) = AUX_WORK_TIMEOUT.get() {
+        set_timeout(
+            state.ix,
+            ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM | ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC,
+            on,
+        );
+    }
 }
 
-/// One shrink pass over the free lists of an instance. `lower_limit` is the periodic pass
-/// that sets the blocks to give back to the fewest the list held since the last pass.
+/// One shrink pass over the free lists of an instance. `ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM`
+/// in `flgs` is the periodic pass that sets the blocks to give back to the fewest the list held
+/// since the last pass; `flgs == 0` flushes every list. Returns
+/// `ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC` while blocks are still to be given back.
 ///
 /// Port of erts/emulator/beam/erl_alloc_util.c (fix_cpool_alloc_shrink), OTP-29.1.1.
-fn fix_shrink_owned(state: &mut Instance, lower_limit: bool) -> Result<FixShrink, AllocError> {
-    let mut result = FixShrink::default();
+fn fix_shrink_owned(state: &mut Instance, flgs: u32) -> Result<u32, AllocError> {
+    let mut all_empty = true;
+    let mut res = 0;
+    let flush = flgs == 0;
     for fix_ix in 0..state.fix.len() {
         {
             let fix = &mut state.fix[fix_ix];
-            if lower_limit {
+            if flush {
+                fix.shrink_list = fix.list_size;
+            } else if flgs & ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM != 0 {
                 fix.shrink_list = fix.min_list_size;
                 fix.min_list_size = fix.list_size;
             }
         }
-        for _ in 0..FIX_MAX_SHRINK_OPS {
+        let mut ops = 0;
+        while ops < FIX_MAX_SHRINK_OPS || flush {
+            ops += 1;
             let fix = &mut state.fix[fix_ix];
             if fix.shrink_list == 0 {
                 break;
@@ -1650,11 +1692,16 @@ fn fix_shrink_owned(state: &mut Instance, lower_limit: bool) -> Result<FixShrink
         let fix = &mut state.fix[fix_ix];
         fix.min_list_size = fix.min_list_size.min(fix.list_size);
         if fix.list_size != 0 {
-            result.dealloc |= fix.shrink_list > 0;
-            result.listed = true;
+            if fix.shrink_list > 0 {
+                res |= ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC;
+            }
+            all_empty = false;
         }
     }
-    Ok(result)
+    if all_empty {
+        sched_fix_shrink(state, false);
+    }
+    Ok(res)
 }
 
 #[allow(unsafe_code)]

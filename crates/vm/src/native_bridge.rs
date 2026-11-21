@@ -1071,13 +1071,8 @@ pub(crate) fn native_schedule_in(
     process: &mut Process,
     registers: &mut SchedulerRegisters,
 ) -> NativeEntry {
-    process.native_continuation_resume = false;
-    process.native_arity_set = false;
-    process.set_native_pc(None);
-    process.native_error_pc = 0;
     registers.extra_tmp[1] = 0;
     registers.entry_return = 0;
-    process.gc_live = usize::from(process.heap.abi.arity);
     process.heap.set_native_allocation(true);
     NativeEntry {
         code_address: process.heap.abi.i as usize,
@@ -1287,6 +1282,9 @@ pub(crate) fn native_exit(
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:533-540, OTP-29.1.1.
     // A VM-backed light BIF leaves TRAP for the scheduler when it exits native code.
     // A call handed to the scheduler keeps its call site too, for a BIF that raises there.
+    // x86 BIF epilogues raise through handle_error with the call site in hand
+    // (beam_jit_handle_error); only the arm Rust process_main carries it out of native code.
+    #[cfg(target_arch = "aarch64")]
     if process.heap.abi.exc.freason == arinsal_term::exc::TRAP
         || matches!(exit, ExitReason::CallUnported { .. })
     {
@@ -1329,9 +1327,15 @@ pub(crate) fn native_exit(
             process.set_native_pc(None);
             exit
         }
+        // Port of erts/emulator/beam/jit/x86/process_main.cpp (context_switch,
+        // context_switch_simplified), OTP-29.1.1: the yield site has written `c_p->i` and
+        // `c_p->arity`; nothing else records where the process stands.
+        #[cfg(target_arch = "x86_64")]
+        ExitReason::Yield => ExitReason::Yield,
+        // The arm Rust process_main enters `native_pc` next (its stand-in for `c_p->i`).
+        #[cfg(target_arch = "aarch64")]
         ExitReason::Yield => {
             let resume = process.heap.abi.i as usize;
-            #[cfg(target_arch = "aarch64")]
             if resume == arinsal_beamasm::rt::arinsal_enter_native_return as *const () as usize {
                 // The native function has returned into the exit bridge: the normal
                 // return path continues with what lies below (an interpreter caller,
@@ -1359,6 +1363,7 @@ pub(crate) fn native_exit(
 }
 
 /// `ARINSAL_BEAMASM_RETURN_TRACE`: log native entries and exits.
+#[cfg(target_arch = "aarch64")]
 #[inline]
 pub(crate) fn return_trace_enabled() -> bool {
     crate::debug_env::slice::get() & crate::debug_env::slice::RETURN_TRACE != 0

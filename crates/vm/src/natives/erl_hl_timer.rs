@@ -166,7 +166,6 @@ fn bif_timer(
         None => Some(receiver.as_atom().ok_or_else(badarg)?),
     };
     let runtime = process.runtime.ok_or_else(badarg)?;
-    let scheduler = runtime.scheduler()?;
     // erts_sched_make_ref_in_buffer(esdp, hp): the reference names the caller's scheduler.
     let id = process.next_ref();
     let reference = reference(process, id)?;
@@ -177,34 +176,20 @@ fn bif_timer(
         message
     };
     let message = Message::copy_from_timer(message, id, process.heap.alloc_ix())?;
-    // A timer for a process that does not exist is destroyed at once.
-    if let Some(pid) = pid
-        && !scheduler.lookup(pid)
-    {
-        return Ok(reference);
-    }
-    let me = process.self_pid().ok_or_else(badarg)?;
-    let esdp = process.native_handle().ok_or_else(no_scheduler)?;
-    let started = match (pid, name) {
-        (Some(pid), _) => esdp.start_timer(me, pid, ms, message, false),
-        (None, Some(name)) => esdp.start_resolved_timer(
-            me,
-            ms,
-            std::sync::Arc::new(move || runtime.reg.whereis_proc(name)),
-            message,
-            false,
-        ),
-        (None, None) => unreachable!("receiver is a pid or an atom"),
-    };
-    let timer = started
-        .map_err(|_| no_scheduler())?
-        .map_err(|error| VmError::Unsupported(format!("timer: {error}")))?;
-    // The receiver exited meanwhile; its exit may already have swept its timers.
-    if let Some(pid) = pid
-        && !scheduler.lookup(pid)
-    {
-        scheduler.cancel_timer_async(timer, |_| {});
-    }
+    // setup_bif_timer receives c_p and esdp directly; it creates the timer before looking up
+    // and linking its receiver, as erl_hl_timer.c does.
+    let started = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
+        arinsal_sched::RunCtx::with_current(esdp, |ctx| match (pid, name) {
+            (Some(pid), _) => ctx.schedule_timer(pid, ms, message, false),
+            (None, Some(name)) => ctx.schedule_resolved_timer(ms, message, false, move || {
+                runtime.reg.whereis_proc(name)
+            }),
+            (None, None) => unreachable!("receiver is a pid or an atom"),
+        })
+    })
+    .flatten()
+    .ok_or_else(no_scheduler)?;
+    started.map_err(|error| VmError::Unsupported(format!("timer: {error}")))?;
     Ok(reference)
 }
 
@@ -232,12 +217,15 @@ fn access_bif_timer(
         }
         return no_timer_result(process, tref, cancel, asynchronous, info);
     };
-    if !asynchronous
-        && let Some(remaining) = process
-            .native_handle()
-            .and_then(|esdp| esdp.access_timer(key, cancel))
-    {
-        return Ok(timer_result(remaining, info));
+    if !asynchronous {
+        let local = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
+            arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.try_access_bif_timer(key, cancel))
+        })
+        .flatten()
+        .flatten();
+        if let Some(remaining) = local {
+            return Ok(timer_result(remaining, info));
+        }
     }
     let scheduler = std::sync::Arc::clone(process.runtime.ok_or_else(badarg)?.scheduler()?);
     let timer = scheduler.timer_for_ref_key(key);

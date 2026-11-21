@@ -134,7 +134,7 @@ fn poller() -> &'static Poller {
         let worker_states = Arc::clone(&states);
         let (started, ready) = std::sync::mpsc::channel();
         thread::Builder::new()
-            .name("arinsal-check-io".into())
+            .name("erts_poll_0".into())
             .spawn(move || poll_loop(poll, worker_states, started))
             .expect("start shared ERTS poll thread");
         ready

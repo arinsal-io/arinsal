@@ -140,6 +140,7 @@ impl<'a> Reader<'a> {
 /// `struct dec_term_map`: a map whose keys and values are filled by the `next` chain and that
 /// is finished (sorted / hashed) after the whole term was decoded.
 // Port of erts/emulator/beam/external.c (struct dec_term_map), OTP-29.1.1.
+#[derive(Clone, Copy)]
 pub(crate) struct DecTermMap {
     /// `objp` of a hashmap (where the built HAMT goes); `None` for a flatmap.
     objp: Option<HeapSlotPtr>,
@@ -161,7 +162,7 @@ pub(crate) struct B2tDecodeContext {
     pub(crate) remaining_n: usize,
     pub(crate) remaining_bytes: usize,
     /// `map_array` saved across a yield (`PSTACK_SAVE`).
-    pub(crate) map_array: SmallVec<[DecTermMap; 10]>,
+    pub(crate) map_array: raw::SavedPStack<DecTermMap, 10>,
 }
 
 /// `flags` of `dec_term`: `ERTS_DIST_EXT_BTT_SAFE`, `ERTS_DIST_EXT_INTERNAL_NC`, and this node
@@ -211,6 +212,15 @@ fn produce<H: HeapAlloc + ?Sized>(
     fac.alloc(words)
         .and_then(HeapSlotPtr::from_ptr)
         .ok_or(BifError::SystemLimit)
+}
+
+/// Advance `dec_term`'s local `hp` through its preallocated block.
+// Port of the `hp += words` allocations in erts/emulator/beam/external.c (dec_term), OTP-29.1.1.
+#[inline(always)]
+fn alloc_from_hp(hp: &mut HeapSlotPtr, words: usize) -> HeapSlotPtr {
+    let allocated = *hp;
+    *hp = hp.offset(words);
+    allocated
 }
 
 /// `dec_sysname`: a node name atom, or `NIL_EXT` for this node under `LOCAL_EXT`.
@@ -480,7 +490,9 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
     let mut reds_l = *reds;
     let mut r = Reader::new(validated, ep);
     let mut next: Option<HeapSlotPtr>;
-    let mut map_array: SmallVec<[DecTermMap; 10]>;
+    let mut hp = HeapSlotPtr::from_ptr(fac.cursor()).ok_or(BifError::BADARG)?;
+    let mut map_default = raw::PStackDefault::<DecTermMap, 10>::new();
+    let mut map_array = raw::PStack::declare(&mut map_default);
     if let Some(c) = ctx.as_deref_mut() {
         next = c.dc.next;
         r.set_at(c.dc.ep);
@@ -523,7 +535,7 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                 B2tState::DecodeString => {
                     if n > 0 {
                         let src = r.take(n as usize)?;
-                        let hp = produce(fac, 2 * n as usize)?;
+                        let hp = alloc_from_hp(&mut hp, 2 * n as usize);
                         // Overwrite the premature NIL of the previous chunk.
                         hp.back(1).store(make_list(hp));
                         for (i, byte) in src.iter().enumerate() {
@@ -545,6 +557,7 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                 *c.state = B2tState::Decode;
             }
             if reds_l <= 0 {
+                fac.set_cursor(hp.as_ptr());
                 c.dc.next = next;
                 c.dc.ep = r.at();
                 reds_l = 0;
@@ -552,13 +565,12 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                 return Ok(None);
             }
         }
-        map_array = std::mem::take(&mut c.dc.map_array);
+        map_array.restore(&mut c.dc.map_array);
     } else {
         next = objp;
         if let Some(root) = objp {
             root.store(0);
         }
-        map_array = SmallVec::new();
     }
 
     while let Some(current) = next {
@@ -583,10 +595,10 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                     if n == 0 {
                         objp.store(arinsal_term::global_empty_tuple().word());
                     } else {
-                        let hp = produce(fac, n as usize + 1)?;
-                        objp.store(make_boxed(hp));
-                        hp.store((n as u64) << 6);
-                        let mut o = hp.offset(n as usize);
+                        let tuple = alloc_from_hp(&mut hp, n as usize + 1);
+                        objp.store(make_boxed(tuple));
+                        tuple.store((n as u64) << 6);
+                        let mut o = tuple.offset(n as usize);
                         if let Some(c) = ctx.as_deref_mut() {
                             if reds_l < n {
                                 *c.state = B2tState::DecodeTuple;
@@ -609,9 +621,9 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                     if nu == 0 {
                         next = Some(objp);
                     } else {
-                        let hp = produce(fac, 2 * nu as usize)?;
-                        objp.store(make_list(hp));
-                        let mut o = hp.offset(2 * nu as usize - 2);
+                        let list = alloc_from_hp(&mut hp, 2 * nu as usize);
+                        objp.store(make_list(list));
+                        let mut o = list.offset(2 * nu as usize - 2);
                         o.store(o.offset(1).address());
                         o.offset(1).store(link(next));
                         next = Some(o);
@@ -649,14 +661,15 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                             reds_l -= n;
                         }
                         let src = r.take(n as usize)?;
-                        let hp = produce(fac, 2 * n as usize)?;
-                        objp.store(make_list(hp));
+                        let list = alloc_from_hp(&mut hp, 2 * n as usize);
+                        objp.store(make_list(list));
                         for (i, byte) in src.iter().enumerate() {
-                            hp.offset(2 * i)
+                            list.offset(2 * i)
                                 .store(Term::small(i64::from(*byte)).unwrap().word());
-                            hp.offset(2 * i + 1).store(make_list(hp.offset(2 * i + 2)));
+                            list.offset(2 * i + 1)
+                                .store(make_list(list.offset(2 * i + 2)));
                         }
-                        hp.offset(2 * n as usize - 1).store(Term::NIL.word());
+                        list.offset(2 * n as usize - 1).store(Term::NIL.word());
                     }
                 }
                 109 | 77 => {
@@ -677,7 +690,7 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                         }
                         let src = r.take(nu)?;
                         let words = 2 + nu.div_ceil(8);
-                        let hb = produce(fac, words)?;
+                        let hb = alloc_from_hp(&mut hp, words);
                         hb.store((((words - 1) as u64) << 6) | HEAP_BITS);
                         hb.offset(1).store(size_in_bits as u64);
                         raw::copy_to_heap_payload(hb.offset(2), src);
@@ -699,9 +712,11 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                             }
                         }
                         data[..nu].copy_from_slice(r.take(nu)?);
+                        fac.set_cursor(hp.as_ptr());
                         let term = TermBuilder::new(&mut *fac)
                             .refc_binary(binary, size_in_bits)
                             .map_err(map_term_build_error)?;
+                        hp = HeapSlotPtr::from_ptr(fac.cursor()).ok_or(BifError::BADARG)?;
                         objp.store(term.word());
                     }
                 }
@@ -713,12 +728,12 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                         if size == 0 {
                             keys = arinsal_term::global_empty_tuple().word();
                         } else {
-                            let hp = produce(fac, size + 1)?;
-                            hp.store((size as u64) << 6);
-                            keys = make_boxed(hp);
-                            kptr = Some(hp.offset(size));
+                            let tuple = alloc_from_hp(&mut hp, size + 1);
+                            tuple.store((size as u64) << 6);
+                            keys = make_boxed(tuple);
+                            kptr = Some(tuple.offset(size));
                         }
-                        let mp = produce(fac, MAP_HEADER_FLATMAP_SZ + size)?;
+                        let mp = alloc_from_hp(&mut hp, MAP_HEADER_FLATMAP_SZ + size);
                         mp.store(MAP_HEADER_FLATMAP);
                         mp.offset(1).store(size as u64);
                         mp.offset(2).store(keys);
@@ -739,7 +754,7 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                             ptr: mp,
                         });
                     } else {
-                        let leaf_array = produce(fac, 2 * size)?;
+                        let leaf_array = alloc_from_hp(&mut hp, 2 * size);
                         map_array.push(DecTermMap {
                             objp: Some(objp),
                             size,
@@ -760,7 +775,9 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                     continue;
                 }
                 _ => {
+                    fac.set_cursor(hp.as_ptr());
                     let (at, rest) = dec_rare(tag, r, fac, flags, objp, next)?;
+                    hp = HeapSlotPtr::from_ptr(fac.cursor()).ok_or(BifError::BADARG)?;
                     r.set_at(at);
                     next = rest;
                 }
@@ -772,9 +789,10 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
         if reds_l <= 0 {
             if let Some(c) = ctx.as_deref_mut() {
                 if next.is_some() || *c.state != B2tState::Decode {
+                    fac.set_cursor(hp.as_ptr());
                     c.dc.ep = r.at();
                     c.dc.next = next;
-                    c.dc.map_array = map_array;
+                    map_array.save(&mut c.dc.map_array);
                     reds_l = 0;
                     *reds = reds_l;
                     return Ok(None);
@@ -785,10 +803,11 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
         }
     }
 
+    fac.set_cursor(hp.as_ptr());
     // Iterate through all the maps bottom-up: hash the keys and build the inner HAMT nodes of
     // hashmaps, check for duplicate keys and sort the keys of flatmaps. From here the factory
     // may produce heap fragments.
-    while let Some(map) = map_array.last() {
+    while let Some(map) = map_array.last().copied() {
         match map.objp {
             Some(objp) => {
                 let mut hxns = Vec::with_capacity(map.size);

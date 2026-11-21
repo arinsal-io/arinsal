@@ -84,7 +84,7 @@ fn pool() -> &'static Pool {
             let (tx, rx) = channel::<AsyncMessage>();
             let started = started.clone();
             let handle = thread::Builder::new()
-                .name(format!("arinsal-drv-async-{}", index + 1))
+                .name(format!("erts_async_{}", index + 1))
                 .spawn(move || {
                     arinsal_sched::erts_msacc_init_thread("async", index + 1, false);
                     let _ = started.send(());

@@ -32,7 +32,7 @@ pub(super) fn init_dispatcher(runtime: &'static Runtime) -> Result<(), VmError> 
         return Ok(());
     }
     if let Err(error) = std::thread::Builder::new()
-        .name("arinsal-signal-dispatch".into())
+        .name("erts_ssig_disp".into())
         .spawn(move || signal_dispatcher_thread_func(fds[0], runtime))
     {
         SIGNAL_WRITE_FD.store(-1, Ordering::Relaxed);

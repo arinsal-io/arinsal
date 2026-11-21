@@ -154,7 +154,7 @@ fn resize_writable_binary(allocation: &mut BinaryBlock, new_len: usize) -> Resul
     Ok(())
 }
 
-fn shrink_writable_binary(allocation: &mut BinaryBlock) -> Result<(), TermError> {
+pub(crate) fn shrink_writable_binary(allocation: &mut BinaryBlock) -> Result<(), TermError> {
     // Port of erts/emulator/beam/erl_bits.c:2053 (erts_pin_writable_binary), OTP-29.1.1.
     let new_capacity = allocation.apparent_size();
     if allocation.size().saturating_sub(new_capacity) >= 8 {

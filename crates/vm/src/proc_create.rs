@@ -116,6 +116,31 @@ impl ArgRegs {
         }
     }
 
+    /// `p->arg_reg = p->def_arg_reg` on a process that already sits in its table block.
+    // Port of erts/emulator/beam/erl_process.c:12630 (erl_create_process), OTP-29.1.1.
+    pub(crate) fn in_block(def: *mut Term, len: usize) -> Self {
+        debug_assert!(!def.is_null());
+        if len <= 6 {
+            Self {
+                def,
+                def_owner: None,
+                extra: Box::from([]),
+                len,
+                attached: 0,
+                f_attached: 0,
+            }
+        } else {
+            Self {
+                def,
+                def_owner: None,
+                extra: vec![Term::NIL; len].into_boxed_slice(),
+                len,
+                attached: 0,
+                f_attached: 0,
+            }
+        }
+    }
+
     /// Point the inline file at `p->def_arg_reg` in the process block.
     // Port of erts/emulator/beam/erl_process.c (erl_create_process: `p->arg_reg = p->def_arg_reg`),
     // OTP-29.1.1.
@@ -425,6 +450,10 @@ pub struct Process {
     pub(crate) seq_trace_spawn_pending: bool,
     /// `p->u.initial` (erl_process.c:12693): the MFA the process was spawned with, as atoms.
     pub(crate) initial_mfa: Option<(arinsal_term::Atom, arinsal_term::Atom, u8)>,
+    /// The arm Rust process_main's next native entry: its `c_p->i` until arm's process_main is
+    /// generated. On x86 the one word is `c_p->i` itself (`heap.abi.i`), written by the yield
+    /// sites and context_switch* as in erts.
+    #[cfg(target_arch = "aarch64")]
     native_pc: Option<usize>,
     /// The rare per-slice conditions, one bit each (`SLOW_*`): the slice fast path runs only
     /// while this is zero. Every field behind a bit is private and has setters that keep it.
@@ -1774,7 +1803,7 @@ impl Process {
         )
     )]
     pub(crate) fn position_marker(&self) -> Option<usize> {
-        self.native_pc
+        self.native_pc()
     }
 
     /// Enter a tail apply whose caller frame is already deallocated (see `apply_frame_released`).
@@ -1942,7 +1971,7 @@ impl Process {
         if native_function_at(address).is_none() {
             return Err("native entry is not registered");
         }
-        self.native_pc = Some(address);
+        self.set_native_pc(Some(address));
         Ok(())
     }
 
@@ -2006,11 +2035,19 @@ impl Process {
     /// The middle signal queue is not empty.
     pub(crate) const SLOW_SIG_CONT: u32 = 1 << 5;
     /// No native continuation: the process runs in the interpreter.
+    #[cfg(target_arch = "aarch64")]
     pub(crate) const SLOW_NO_NATIVE_PC: u32 = 1 << 6;
     /// A native call is redone by the scheduler (`native_retry`).
     pub(crate) const SLOW_RETRY: u32 = 1 << 7;
     /// The signal probe is not installed yet.
     pub(crate) const SLOW_NO_PROBE: u32 = 1 << 8;
+    /// The `SLOW_*` word of a new process.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) const SLOW_INIT: u32 =
+        Self::SLOW_NOT_STARTED | Self::SLOW_NO_NATIVE_PC | Self::SLOW_NO_PROBE;
+    /// The `SLOW_*` word of a new process (x86 tests `c_p->i` itself, see [`Self::slice_is_plain`]).
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const SLOW_INIT: u32 = Self::SLOW_NOT_STARTED | Self::SLOW_NO_PROBE;
 
     /// The `SLOW_*` word derived from the fields; `slow` must always equal it.
     pub(crate) fn recompute_slow(&self) -> u32 {
@@ -2027,6 +2064,7 @@ impl Process {
         if !self.sig_cont.is_empty() {
             slow |= Self::SLOW_SIG_CONT;
         }
+        #[cfg(target_arch = "aarch64")]
         if self.native_pc.is_none() {
             slow |= Self::SLOW_NO_NATIVE_PC;
         }
@@ -2043,7 +2081,10 @@ impl Process {
     #[inline(always)]
     pub(crate) fn slice_is_plain(&self) -> bool {
         debug_assert_eq!(self.slow, self.recompute_slow(), "stale SLOW word");
-        self.slow == 0
+        #[cfg(target_arch = "x86_64")]
+        return self.slow == 0 && !self.heap.abi.i.is_null();
+        #[cfg(target_arch = "aarch64")]
+        return self.slow == 0;
     }
 
     #[inline(always)]
@@ -2055,14 +2096,28 @@ impl Process {
         }
     }
 
+    /// The process's code address, erts `c_p->i`: on x86 that word itself; on arm the Rust
+    /// process_main's next entry, which stands in for it until arm's process_main is generated.
+    // Port of erts/emulator/beam/erl_process.h (`Process.i`), OTP-29.1.1.
     #[inline(always)]
     pub(crate) fn native_pc(&self) -> Option<usize> {
-        self.native_pc
+        #[cfg(target_arch = "x86_64")]
+        return (!self.heap.abi.i.is_null()).then_some(self.heap.abi.i as usize);
+        #[cfg(target_arch = "aarch64")]
+        return self.native_pc;
     }
+    /// `c_p->i = pc` (see [`Self::native_pc`]).
     #[inline(always)]
     pub(crate) fn set_native_pc(&mut self, pc: Option<usize>) {
-        self.native_pc = pc;
-        self.set_slow(Self::SLOW_NO_NATIVE_PC, pc.is_none());
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.heap.abi.i = pc.unwrap_or(0) as *const std::ffi::c_void;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.native_pc = pc;
+            self.set_slow(Self::SLOW_NO_NATIVE_PC, pc.is_none());
+        }
     }
     #[inline(always)]
     pub(crate) fn entry_started(&self) -> bool {
@@ -2077,9 +2132,6 @@ impl Process {
     }
     /// Whether a yielded exit waits (ERTS_CONTINUE_EXIT_DIST_PEND_SPAWN_MONITORS suspends the
     /// process) rather than yields with reductions used up: the phase in `p->u.terminate`.
-    pub(crate) fn exit_waits(&self) -> bool {
-        self.exit_cont.as_ref().is_some_and(|cont| cont.pend_spawn)
-    }
     #[inline(always)]
     pub(crate) fn has_exit_cont(&self) -> bool {
         self.exit_cont.is_some()
@@ -2186,6 +2238,15 @@ impl Process {
         &mut self,
     ) -> Option<arinsal_sched::OwnedSignal<arinsal_sched::Event<crate::process::Message>>> {
         self.sig_cont_mut().pop_front_signal()
+    }
+    /// Splices the whole middle queue, which holds only messages, onto the message queue.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1370-1380 (erts_proc_sig_fetch__:
+    // `*proc->sig_qs.last = proc->sig_inq.first; proc->sig_qs.last = proc->sig_inq.last`),
+    // OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn splice_sig_cont_to_msgq(&mut self) {
+        self.inbox.entries.append(&mut self.sig_cont);
+        self.set_slow(Self::SLOW_SIG_CONT, false);
     }
     /// Moves the whole outer queue to the middle queue through the signal probe.
     #[inline(always)]
@@ -2324,8 +2385,9 @@ impl Process {
             seq_trace_epoch: crate::seq_trace::current_epoch(),
             seq_trace_spawn_pending: false,
             initial_mfa: None,
+            #[cfg(target_arch = "aarch64")]
             native_pc: None,
-            slow: Self::SLOW_NOT_STARTED | Self::SLOW_NO_NATIVE_PC | Self::SLOW_NO_PROBE,
+            slow: Self::SLOW_INIT,
             entry_started: false,
             gc_live: 0,
             return_trace_frames: 0,
@@ -2957,6 +3019,7 @@ mod layout_report {
             "  Process.initial_mfa {}",
             size_of_val(&process.initial_mfa)
         );
+        #[cfg(target_arch = "aarch64")]
         eprintln!("  Process.native_pc {}", size_of_val(&process.native_pc));
         eprintln!(
             "  Process.entry_started {}",

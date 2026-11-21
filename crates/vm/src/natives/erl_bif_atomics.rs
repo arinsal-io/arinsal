@@ -381,7 +381,7 @@ fn counters_get(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
 }
 
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_add_3), OTP-29.1.1.
-fn counters_add(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
+fn counters_add(_process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
     let (reference, index_term, increment_term) = (x[0], x[1], x[2]);
     reference
         .with_magic_payload::<CountersArray, _>(|array| {
@@ -390,10 +390,10 @@ fn counters_add(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
                 .ok_or_else(badarg)?
                 - 1;
             let increment = arithmetic_value(increment_term).ok_or_else(badarg)?;
-            let slot = crate::proc_create::raw::erts_psd_get_word(
-                &process.psd,
-                crate::proc_create::raw::ERTS_PSD_SCHED_ID,
-            );
+            // Port of erts/emulator/beam/erl_bif_counters.c:149-152 (`esdp->no`).
+            let slot = arinsal_sched::current_normal_scheduler()
+                .map(|worker| worker + 1)
+                .unwrap_or(0);
             let cell = counter_cell(array, index, slot);
             let value = cell.load(Ordering::Relaxed).wrapping_add(increment);
             cell.store(value, Ordering::Relaxed);

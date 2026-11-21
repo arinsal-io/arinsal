@@ -1942,56 +1942,31 @@ pub enum AdoptError {
 
 impl ProcessHeap {
     /// Release process-owned heap storage after the exit phases have finished.
-    // Port of erts/emulator/beam/erl_process.c (delete_process), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_gc.c:2101-2148 (erts_deallocate_young_generation) and
+    // erl_process.c:13394-13482 (delete_process), OTP-29.1.1.
     pub fn clear_for_exit(&mut self) {
         // The off-heap lists link objects in the heap and its fragments: release them first.
         crate::gc::release_off_heap_chain(self.abi.off_heap.first);
         self.abi.off_heap = ErlOffHeap::default();
         self.owners = LazyOwners::default();
-        // erl_gc.c erts_deallocate_young_generation: `free_message_buffer(c_p->mbuf)`,
-        // `erts_cleanup_messages(c_p->msg_frag)`, then the heaps. delete_process frees the
-        // heap part only: `c_p->fcalls`, `i`, `arity`, `current`, `flags`, the id, and
-        // `def_arg_reg` keep their values (the context switch after the exit reads FCALLS
-        // and REDS_IN in `def_arg_reg[5]`).
-        let fcalls = self.abi.fcalls;
-        let i = self.abi.i;
-        let arity = self.abi.arity;
-        let current = self.abi.current;
-        let flags = self.abi.flags;
-        let self_pid = self.abi.self_pid;
-        let max_arg_reg = self.abi.max_arg_reg;
-        let arg_reg = self.abi.arg_reg;
-        let def_arg_reg = self.abi.def_arg_reg;
-        let state = self.abi.state.load(std::sync::atomic::Ordering::Relaxed);
-        self.abi = NativeAbi {
-            fcalls,
-            i,
-            arity,
-            current,
-            flags,
-            self_pid,
-            max_arg_reg,
-            arg_reg,
-            def_arg_reg,
-            state: AtomicU32::new(state),
-            ..NativeAbi::default()
-        };
+        // erts_deallocate_young_generation frees mbuf, cleans msg_frag, clears mbuf_sz, then
+        // frees the young generation. The process prefix otherwise remains intact.
+        self.abi.mbuf = crate::raw::heap_frag::MbufList::EMPTY;
         self.msg_frag = Vec::new();
-        self.abandoned_heap = WordBlock::default();
-        self.abandoned_used = 0;
-        self.abandoned_high_water = 0;
-        self.words = WordBlock::default();
+        self.abi.mbuf_sz = 0;
+        if !self.abandoned_heap.is_empty() {
+            // Port of erl_gc.c:2109-2130: `abandoned_heap` is the original young heap and
+            // the active heap is the temporary heap fragment linked into `mbuf` for freeing.
+            self.set_flag(pflags::F_ABANDONED_HEAP_USE, false);
+            let original_heap = std::mem::take(&mut self.abandoned_heap);
+            let temporary_heap = std::mem::take(&mut self.words);
+            self.abi.mbuf.push(temporary_heap.into_heap_frag());
+            self.abi.mbuf = crate::raw::heap_frag::MbufList::EMPTY;
+            drop(original_heap);
+        } else {
+            self.words = WordBlock::default();
+        }
         self.old_words = WordBlock::default();
-        self.old_htop = 0;
-        self.min_heap_size = 233;
-        self.fullsweep_after = u16::MAX;
-        self.minor_since_major = 0;
-        self.alloc_ix = NO_ALLOC_IX;
-        self.bin_vheap = 0;
-        self.native_allocation = false;
-        self.native_redzone = false;
-        self.bif_hidden_words = 0;
-        self.detached = false;
         self.live_frags_armed.set(false);
         self.live_frag_mark.set(INVALID_HFRAG);
         self.live_frag_saved.set(INVALID_HFRAG);
@@ -6798,19 +6773,51 @@ impl Term {
 }
 #[cfg(test)]
 mod heap_block_tests {
-    use super::{HeapAlloc, ProcessHeap, TemporaryHeapFactory, Term, TermBuilder, VecHeap};
+    use super::{HeapAlloc, ProcessHeap, TemporaryHeapFactory, Term, TermBuilder, VecHeap, pflags};
 
     #[test]
-    fn clear_for_exit_keeps_reds_in_in_def_arg_reg() {
+    fn clear_for_exit_releases_heap_storage_and_preserves_the_process_prefix() {
         // Port of erts/emulator/beam/erl_process.c:13394 (delete_process) and
-        // erl_gc.c:2101 (erts_deallocate_young_generation): the Process prefix
-        // including `def_arg_reg[5]` (REDS_IN) is not reset.
+        // erl_gc.c:2101 (erts_deallocate_young_generation): heap ownership ends, while the
+        // process prefix remains available to the post-exit scheduler path.
         let mut heap = ProcessHeap::with_words(64);
+        let heap_start = heap.abi.heap;
+        heap.abi.self_pid = 0x1234;
         heap.abi.fcalls = 3882;
+        heap.abi.i = 0x1111_usize as *const core::ffi::c_void;
+        heap.abi.current = 0x2222_usize as *const core::ffi::c_void;
+        heap.abi.flags = pflags::F_FORCE_GC;
         heap.abi.def_arg_reg[5] = Term(4000);
+        heap.abi.exc.fvalue = 0x3333;
+        heap.abi
+            .state
+            .store(0x4444, std::sync::atomic::Ordering::Relaxed);
         heap.clear_for_exit();
+        similar_asserts::assert_eq!(heap.abi.self_pid, 0x1234);
         similar_asserts::assert_eq!(heap.abi.fcalls, 3882);
+        similar_asserts::assert_eq!(heap.abi.i, 0x1111_usize as *const core::ffi::c_void);
+        similar_asserts::assert_eq!(heap.abi.current, 0x2222_usize as *const core::ffi::c_void);
+        similar_asserts::assert_eq!(heap.abi.flags, pflags::F_FORCE_GC);
         similar_asserts::assert_eq!(heap.abi.def_arg_reg[5].tagged_word(), 4000);
+        similar_asserts::assert_eq!(heap.abi.exc.fvalue, 0x3333);
+        similar_asserts::assert_eq!(
+            heap.abi.state.load(std::sync::atomic::Ordering::Relaxed),
+            0x4444
+        );
+        similar_asserts::assert_eq!(heap.abi.heap, heap_start);
+        similar_asserts::assert_eq!(heap.abi.mbuf_sz, 0);
+    }
+
+    #[test]
+    fn clear_for_exit_frees_the_temporary_heap_fragment_of_an_abandoned_generation() {
+        let mut heap = ProcessHeap::with_words(64);
+        heap.delay_collection(1);
+        assert!(!heap.abandoned_heap.is_empty());
+        heap.clear_for_exit();
+        assert!(heap.abandoned_heap.is_empty());
+        assert!(heap.words.is_empty());
+        assert!(heap.abi.mbuf.is_empty());
+        assert!(!heap.has_flag(pflags::F_ABANDONED_HEAP_USE));
     }
 
     #[test]

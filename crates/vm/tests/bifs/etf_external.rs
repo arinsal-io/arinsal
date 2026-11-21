@@ -169,3 +169,36 @@ fn binary_to_term_trapped_list_tail_matches_erts() {
     let actual = crate::common::peer_eval(&[], &[&beam], &format!("{module}:run()"));
     assert_eq!(actual, expected);
 }
+
+const WRITABLE_SUB_BINARY_SOURCE: &str = r#"
+-module(etf_writable_sub_binary_diff).
+-export([run/0]).
+run() ->
+    Base = binary:copy(<<16#aa>>, 2048),
+    Writable = <<Base/binary, 16#bb>>,
+    <<_:8, Slice:2047/binary, _/binary>> = Writable,
+    First = term_to_binary(Slice),
+    Size = erlang:external_size(Slice),
+    Second = term_to_binary(Slice),
+    {First, Size, Second}.
+"#;
+
+#[test]
+fn term_to_binary_pins_writable_sub_binary_like_erts() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping writable sub-binary ETF differential test");
+        return;
+    };
+    let module = "etf_writable_sub_binary_diff";
+    let beam = reference
+        .compile_named(module, WRITABLE_SUB_BINARY_SOURCE, &[])
+        .unwrap();
+    reference.load(module, &beam).unwrap();
+    let CallResult::Ok(expected) = reference.call(module, "run", &[]) else {
+        panic!("reference call failed");
+    };
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap().term;
+    assert_eq!(actual, expected);
+}

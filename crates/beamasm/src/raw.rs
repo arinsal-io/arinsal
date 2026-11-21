@@ -59,6 +59,13 @@ unsafe extern "C" {
     pub fn erts_trapping_length_1(c_p: *mut ProcessHeader, args: *mut u64) -> u64;
 }
 
+// Port of erts/emulator/beam/jit/arm/instr_trace.cpp (emit_i_hibernate:
+// `runtime_call<void (*)(Process *, Eterm *, int), erts_hibernate>`), OTP-29.1.1.
+unsafe extern "C" {
+    /// `void erts_hibernate(Process *c_p, Eterm *reg, int arity)` (beam_common.c).
+    pub fn erts_hibernate(c_p: *mut ProcessHeader, registers: *mut u64, arity: i32);
+}
+
 // Port of erts/emulator/beam/jit/arm/instr_bif.cpp (emit_i_bif_body_shared:
 // `runtime_call<ErtsCodeMFA *(*)(void *), ubif2mfa>`), OTP-29.1.1.
 unsafe extern "C" {
@@ -360,6 +367,11 @@ mod test_stubs {
 
     #[unsafe(no_mangle)]
     extern "C" fn ubif2mfa(_: *const core::ffi::c_void) -> *const arinsal_term::ErtsCodeMfa {
+        unreachable!("byte-test fixture")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_hibernate(_: *mut ProcessHeader, _: *mut u64, _: i32) {
         unreachable!("byte-test fixture")
     }
 
@@ -1025,9 +1037,9 @@ core::arch::global_asm!(
     "mov x1, #3",
     "1:",
     // Publish the BEAM cursors and register cache before the Rust trace hook.
-    "str x20, [x21, #8]",
-    "str x23, [x21, #0]",
-    "str w22, [x21, #32]",
+    "str x20, [x21, #{p_stop}]",
+    "str x23, [x21, #{p_htop}]",
+    "str w22, [x21, #{p_fcalls}]",
     "stp x25, x26, [x19, #{x0}]",
     "stp x27, x28, [x19, #{x2}]",
     "stp x15, x16, [x19, #{x4}]",
@@ -1042,9 +1054,9 @@ core::arch::global_asm!(
     "ldr x16, [x19, #{trace_hook}]",
     "blr x16",
     "mov x14, x0",
-    "ldr x20, [x21, #8]",
-    "ldr x23, [x21, #0]",
-    "ldr w22, [x21, #32]",
+    "ldr x20, [x21, #{p_stop}]",
+    "ldr x23, [x21, #{p_htop}]",
+    "ldr w22, [x21, #{p_fcalls}]",
     "ldp x25, x26, [x19, #{x0}]",
     "ldp x27, x28, [x19, #{x2}]",
     "ldp x15, x16, [x19, #{x4}]",
@@ -1058,6 +1070,10 @@ core::arch::global_asm!(
     "ldr x1, [x19, #{tmp_mem0}]",
     "ldr x2, [x19, #{tmp_mem1}]",
     "br x14",
+    // Port of erts/emulator/beam/jit/arm/process_main.cpp (`offsetof(Process, htop/stop/fcalls)`).
+    p_htop = const crate::common::process::HTOP,
+    p_stop = const crate::common::process::STOP,
+    p_fcalls = const crate::common::process::FCALLS,
     trace_hook = const crate::arm::beam_asm::tmp_mem_ref(5),
     tmp_mem0 = const crate::arm::beam_asm::tmp_mem_ref(0),
     tmp_mem1 = const crate::arm::beam_asm::tmp_mem_ref(1),
@@ -1094,9 +1110,9 @@ core::arch::global_asm!(
     // (process_main.cpp:61-73); x21 is c_p.
     "mov x19, x1",
     "mov x21, x0",
-    "ldr x20, [x21, #8]",
-    "ldr w22, [x21, #32]",
-    "ldr x23, [x21, #0]",
+    "ldr x20, [x21, #{p_stop}]",
+    "ldr w22, [x21, #{p_fcalls}]",
+    "ldr x23, [x21, #{p_htop}]",
     // Port of erts/emulator/beam/jit/arm/process_main.cpp:236-247, OTP-29.1.1: the runtime
     // already resolved the process's code index (save_calls or the active one).
     "ldr x24, [x19, #{active_code_ix}]",
@@ -1158,9 +1174,9 @@ core::arch::global_asm!(
     "mov x0, x9",
     "2:",
     // Spill native process state and all six register-backed X registers.
-    "str x23, [x21, #0]",
-    "str x20, [x21, #8]",
-    "str w22, [x21, #32]",
+    "str x23, [x21, #{p_htop}]",
+    "str x20, [x21, #{p_stop}]",
+    "str w22, [x21, #{p_fcalls}]",
     "stp x25, x26, [x19, #{x0}]",
     "stp x27, x28, [x19, #{x2}]",
     "stp x15, x16, [x19, #{x4}]",
@@ -1185,6 +1201,10 @@ core::arch::global_asm!(
     "ldp x19, x20, [sp], #16",
     "ldp x29, x30, [sp], #16",
     "ret",
+    // Port of erts/emulator/beam/jit/arm/process_main.cpp (`offsetof(Process, htop/stop/fcalls)`).
+    p_htop = const crate::common::process::HTOP,
+    p_stop = const crate::common::process::STOP,
+    p_fcalls = const crate::common::process::FCALLS,
     active_code_ix = const crate::arm::beam_asm::sched_ref(core::mem::offset_of!(SchedulerRegisters, active_code_ix)),
     op_call_nif = const arinsal_term::OP_CALL_NIF_WWW,
     op_call_bif = const arinsal_term::OP_CALL_BIF_W,

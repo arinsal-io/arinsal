@@ -4504,11 +4504,8 @@ fn emit_module(
     event: TraceEvent<'_>,
 ) {
     let scheduler_id = ctx.as_ref().and_then(|ctx| ctx.scheduler_id()).or_else(|| {
-        let scheduler_id = crate::proc_create::raw::erts_psd_get_word(
-            &process.psd,
-            crate::proc_create::raw::ERTS_PSD_SCHED_ID,
-        );
-        (scheduler_id != 0).then_some(scheduler_id)
+        // Port of erts/emulator/beam/erl_process.h:2649 (`erts_get_scheduler_id`).
+        arinsal_sched::current_normal_scheduler().map(|worker| worker + 1)
     });
     if let Some(ctx) = ctx {
         crate::natives::nif::refresh_hub(process, ctx);

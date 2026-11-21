@@ -18,6 +18,7 @@ pub mod types;
 
 pub use ddq::DdStatus;
 pub use instances::{
-    RegisterError, ThreadKind, notify_owner, register_thread, set_owner_notifier, thread_alloc_ix,
+    RegisterError, ThreadKind, notify_owner, register_thread, set_aux_work_timeout_fn,
+    set_owner_notifier, thread_alloc_ix,
 };
 pub use raw::{SysAllocStat, apply_default_sys_alloc_opts, sys_alloc_stat};

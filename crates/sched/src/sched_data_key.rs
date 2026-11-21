@@ -86,3 +86,16 @@ pub fn erts_proc_sched_data<T: Task, R>(
         Err(f) => raw::with::<T, R>(|esdp| f(c_p, esdp)),
     }
 }
+
+/// Runs `f` on the scheduler data reached through `c_p->scheduler_data`, or through the
+/// calling scheduler's data when the process has no normal scheduler pointer.
+#[inline]
+pub fn erts_proc_sched_data_ref<T: Task, R>(
+    c_p: &T,
+    f: impl for<'a> FnOnce(&'a ErtsSchedulerData<T>) -> R,
+) -> Option<R> {
+    match raw::with_proc_ref(c_p, f) {
+        Ok(result) => Some(result),
+        Err(f) => raw::with::<T, R>(f),
+    }
+}

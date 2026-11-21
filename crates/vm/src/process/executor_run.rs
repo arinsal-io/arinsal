@@ -622,33 +622,13 @@ fn slice_end(
         result,
         Ok(RunState::Yield | RunState::Wait) | Err(VmError::Yield | VmError::Dirty(_))
     ) {
-        // Port of erts/emulator/beam/erl_process.c:10550 and beam_common.c (the yield or
-        // wait site stores its live X register count in `c_p->arity`, and only those are
-        // saved in `c_p->arg_reg`), OTP-29.1.1: a native continuation already holds it in
-        // `header.arity`; an interpreted switch-out has it in `gc_live`, the count of its
-        // last live operand or call arity (4 from exception handler entry until it runs).
-        // A native call the scheduler redoes (BIF trap, traced apply) carries the larger of
-        // the two, whichever side stated it. From here on `header.arity` is the one count
-        // every reader of the saved file takes.
-        let arity_set = process.native_pc().is_some() && process.native_arity_set;
-        let call_arity = usize::from(process.heap.abi.arity);
-        let live_x = if arity_set {
-            call_arity
-        } else if process.native_pc().is_some() {
-            process.gc_live.max(call_arity)
-        } else {
-            process.gc_live
-        };
-        process.heap.abi.arity = live_x.min(usize::from(u8::MAX)) as u8;
-        process.gc_live = live_x;
-        if crate::native_bridge::return_trace_enabled() && process.native_pc().is_some() {
-            eprintln!(
-                "[sched-save-native] live_x={live_x} x0={:#x} native_pc={:?}",
-                process.x[0].tagged_word(),
-                process.native_pc()
-            );
-        }
-        // The scheduler loop's copy_out_registers saves these `c_p->arity` registers.
+        // Port of erts/emulator/beam/jit/x86/process_main.cpp (context_switch takes
+        // `c_p->arity` from the MFA; context_switch_simplified keeps the yield site's), and
+        // bif.h / erl_nfunc_sched.c (ERTS_BIF_PREP_TRAP, erts_nfunc_schedule set it at the
+        // scheduling site), OTP-29.1.1: on x86 every switch-out has already stated its live
+        // X register count, and copy_out_registers has saved those.
+        #[cfg(target_arch = "aarch64")]
+        slice_end_arm_arity(process);
     } else {
         // Port of erts/emulator/beam/jit/arm/process_main.cpp:140-144 (process_exit:
         // `c_p->arity = 0`), OTP-29.1.1: an exiting or finished process saves no register.
@@ -658,6 +638,39 @@ fn slice_end(
     // collection at schedule-out. ERTS_IS_GC_DESIRED is tested once, when the process is
     // scheduled in (`collect_on_schedule_in`), so a yielded process is collected there.
     result
+}
+
+/// The arm Rust process_main's live X register count of a switch-out: its Rust sites that set
+/// `native_pc` record the count in `gc_live` instead of `c_p->arity`.
+#[cfg(target_arch = "aarch64")]
+fn slice_end_arm_arity(process: &mut Process) {
+    // Port of erts/emulator/beam/erl_process.c:10550 and beam_common.c (the yield or
+    // wait site stores its live X register count in `c_p->arity`, and only those are
+    // saved in `c_p->arg_reg`), OTP-29.1.1: a native continuation already holds it in
+    // `header.arity`; an interpreted switch-out has it in `gc_live`, the count of its
+    // last live operand or call arity (4 from exception handler entry until it runs).
+    // A native call the scheduler redoes (BIF trap, traced apply) carries the larger of
+    // the two, whichever side stated it. From here on `header.arity` is the one count
+    // every reader of the saved file takes.
+    let arity_set = process.native_pc().is_some() && process.native_arity_set;
+    let call_arity = usize::from(process.heap.abi.arity);
+    let live_x = if arity_set {
+        call_arity
+    } else if process.native_pc().is_some() {
+        process.gc_live.max(call_arity)
+    } else {
+        process.gc_live
+    };
+    process.heap.abi.arity = live_x.min(usize::from(u8::MAX)) as u8;
+    process.gc_live = live_x;
+    if crate::native_bridge::return_trace_enabled() && process.native_pc().is_some() {
+        eprintln!(
+            "[sched-save-native] live_x={live_x} x0={:#x} native_pc={:?}",
+            process.x[0].tagged_word(),
+            process.native_pc()
+        );
+    }
+    // The scheduler loop's copy_out_registers saves these `c_p->arity` registers.
 }
 
 /// The schedule-out of a slice whose native code went to `context_switch*` / `do_schedule`
