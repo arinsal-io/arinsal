@@ -14,10 +14,7 @@ use std::cmp::Ordering;
 // `reg` from its fragment and enters through [`enter_runtime_reg`].
 #[track_caller]
 pub(crate) fn enter_runtime<'a>(header: *mut ProcessHeader) -> Option<&'a mut Process> {
-    let process = process_from_header(header)?;
-    // erts spills `c_p->mbuf` as the BIF starts (`live_hf_end`); every native helper enters here.
-    process.heap.note_bif_entry();
-    Some(process)
+    process_from_header(header)
 }
 
 /// The process and the register array `reg` (`x19`, the scheduler's `x_reg_array`) a native
@@ -31,7 +28,6 @@ pub(crate) fn enter_runtime_reg<'a>(
     reg: *mut u64,
 ) -> Option<(&'a mut Process, &'a mut SchedulerRegisters)> {
     let process = process_from_header(header)?;
-    process.heap.note_bif_entry();
     // `reg` is the register file's `x_reg_array`, which the JIT register base points at.
     scheduler_registers_at(process, SchedulerRegisters::from_reg(reg))
 }

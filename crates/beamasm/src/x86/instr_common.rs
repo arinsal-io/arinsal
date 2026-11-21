@@ -1760,6 +1760,44 @@ mod tests {
         m.asm.a.bytes(Section::Code)[start..].to_vec()
     }
 
+    fn coverage_movabs_imm(bytes: &[u8]) -> Option<u64> {
+        bytes.windows(10).find_map(|window| {
+            (window[0] == 0x48 && window[1] == 0xb8)
+                .then(|| u64::from_le_bytes(window[2..10].try_into().unwrap()))
+        })
+    }
+
+    /// `emit_coverage` plants `mov_imm(RET, &counter); lock inc [RET]` against the same
+    /// table `hdr->coverage` the BIF reads. Relocate must leave that heap address intact.
+    #[test]
+    fn emit_coverage_lock_inc_updates_table_after_codegen() {
+        let table = vec![0u64; 1].into_boxed_slice();
+        let ptr = table.as_ptr() as u64;
+        let mut m = BeamModuleAssembler::new(1);
+        m.emit_coverage(ptr as usize, 0, 8).unwrap();
+        m.asm.emit(|e| e.ret()).unwrap();
+        let encoded = m.asm.a.bytes(Section::Code).to_vec();
+        assert_eq!(
+            coverage_movabs_imm(&encoded),
+            Some(ptr),
+            "pre-codegen movabs: {encoded:02x?} ptr={ptr:#x}"
+        );
+        let memory = m.asm.codegen().unwrap();
+        let mut relocated = vec![0u8; encoded.len()];
+        memory.read(0, &mut relocated).unwrap();
+        assert_eq!(
+            coverage_movabs_imm(&relocated),
+            Some(ptr),
+            "post-codegen movabs: {relocated:02x?} ptr={ptr:#x}"
+        );
+        assert!(
+            relocated
+                .windows(3)
+                .any(|window| window == [0xf0, 0x48, 0xff] || window == [0xf0, 0xff, 0x00]),
+            "lock inc missing: {relocated:02x?}"
+        );
+    }
+
     fn expected_erts_block(
         block: &[String],
         start_offset: usize,

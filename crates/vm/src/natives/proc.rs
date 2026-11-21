@@ -5,8 +5,8 @@ use crate::process::Message;
 use crate::{Process, Vm, VmError};
 use arinsal_sched::{Pid, Priority, RunCtx, Signal};
 use arinsal_term::{
-    Atom, HeapReservation, TemporaryTermBuffer, Term, TermBuilder, TermError, TermKind,
-    global_atoms,
+    Atom, HeapReservation, ProcessHeap, TemporaryTermBuffer, Term, TermBuilder, TermError,
+    TermKind, global_atoms,
 };
 
 fn atom_name(term: Term) -> Option<String> {
@@ -96,12 +96,9 @@ fn info_produce<R>(
     process: &mut Process,
     extra: usize,
     words: usize,
-    build: impl FnOnce(
-        &mut TermBuilder<'_, HeapReservation<'_, arinsal_bifs::ProcessHeapHandle<'_>>>,
-    ) -> Result<R, TermError>,
+    build: impl FnOnce(&mut TermBuilder<'_, HeapReservation<'_, ProcessHeap>>) -> Result<R, TermError>,
 ) -> Result<R, VmError> {
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
-    let mut block = HeapReservation::with_extra(&mut heap, words, extra)
+    let mut block = HeapReservation::with_extra(&mut process.heap, words, extra)
         .map_err(|error| VmError::Unsupported(format!("process info allocation: {error:?}")))?;
     build(&mut TermBuilder::new(&mut block))
         .map_err(|error| VmError::Unsupported(format!("process info allocation: {error:?}")))
@@ -130,6 +127,14 @@ const GC_INFO_MAX_WORDS: usize = 11 * (2 + 3 + 2);
 
 const PROCESS_INFO_ARG_COUNT: usize = 41;
 const PROCESS_INFO_INLINE: usize = PROCESS_INFO_ARG_COUNT;
+
+// Port of erts/emulator/beam/erl_process.h:2165-2171 (ERTS_PI_FLAG_*), OTP-29.1.1.
+const ERTS_PI_FLAG_SINGELTON: u32 = 1 << 0;
+const ERTS_PI_FLAG_ALWAYS_WRAP: u32 = 1 << 1;
+const ERTS_PI_FLAG_WANT_MSGS: u32 = 1 << 2;
+const ERTS_PI_FLAG_NEED_MSGQ: u32 = 1 << 3;
+const ERTS_PI_FLAG_FORCE_SIG_SEND: u32 = 1 << 4;
+const ERTS_PI_FLAG_KEY_TUPLE2: u32 = 1 << 6;
 
 // The table order is ERTS_PI_IX_* in erl_bif_info.c. The duplicate dictionary atom at index 38
 // is the `{dictionary, Key}` lookup selector.
@@ -175,6 +180,51 @@ const PROCESS_INFO_ARG_ATOMS: [Term; PROCESS_INFO_ARG_COUNT] = [
     Term::atom(arinsal_term::atoms::DICTIONARY),
     Term::atom(arinsal_term::atoms::LABEL),
     Term::atom(arinsal_term::atoms::PRIORITY_MESSAGES),
+];
+
+// Port of `pi_args[].flags` in erts/emulator/beam/erl_bif_info.c:813-855, OTP-29.1.1.
+const PI_IX_FLAGS: [u32; PROCESS_INFO_ARG_COUNT] = [
+    0,
+    ERTS_PI_FLAG_FORCE_SIG_SEND,
+    0,
+    0,
+    ERTS_PI_FLAG_WANT_MSGS | ERTS_PI_FLAG_NEED_MSGQ | ERTS_PI_FLAG_FORCE_SIG_SEND,
+    0,
+    ERTS_PI_FLAG_FORCE_SIG_SEND,
+    ERTS_PI_FLAG_FORCE_SIG_SEND,
+    ERTS_PI_FLAG_FORCE_SIG_SEND,
+    ERTS_PI_FLAG_FORCE_SIG_SEND,
+    0,
+    0,
+    0,
+    0,
+    ERTS_PI_FLAG_NEED_MSGQ | ERTS_PI_FLAG_FORCE_SIG_SEND,
+    0,
+    0,
+    0,
+    0,
+    0,
+    ERTS_PI_FLAG_FORCE_SIG_SEND,
+    0,
+    0,
+    ERTS_PI_FLAG_FORCE_SIG_SEND,
+    0,
+    ERTS_PI_FLAG_NEED_MSGQ | ERTS_PI_FLAG_FORCE_SIG_SEND,
+    ERTS_PI_FLAG_FORCE_SIG_SEND,
+    0,
+    0,
+    0,
+    ERTS_PI_FLAG_FORCE_SIG_SEND,
+    ERTS_PI_FLAG_FORCE_SIG_SEND,
+    0,
+    0,
+    ERTS_PI_FLAG_FORCE_SIG_SEND,
+    0,
+    0,
+    0,
+    ERTS_PI_FLAG_FORCE_SIG_SEND | ERTS_PI_FLAG_KEY_TUPLE2,
+    ERTS_PI_FLAG_FORCE_SIG_SEND,
+    0,
 ];
 
 const PROCESS_INFO_ARG_NAMES: [&str; PROCESS_INFO_ARG_COUNT] = [
@@ -334,27 +384,38 @@ struct ProcessInfoArgs {
     items: ProcessInfoScratch,
     extras: Option<ProcessInfoExtras>,
     reserve_size: usize,
-    singleton: bool,
-    always_wrap: bool,
-    want_messages: bool,
+    flags: u32,
 }
 
 impl ProcessInfoArgs {
-    fn new(singleton: bool, always_wrap: bool) -> Self {
+    fn new(flags: u32) -> Self {
         Self {
             items: ProcessInfoScratch::new(),
             extras: None,
             reserve_size: 0,
-            singleton,
-            always_wrap,
-            want_messages: false,
+            flags,
         }
+    }
+
+    #[inline(always)]
+    fn singleton(&self) -> bool {
+        self.flags & ERTS_PI_FLAG_SINGELTON != 0
+    }
+
+    #[inline(always)]
+    fn always_wrap(&self) -> bool {
+        self.flags & ERTS_PI_FLAG_ALWAYS_WRAP != 0
+    }
+
+    #[inline(always)]
+    fn want_messages(&self) -> bool {
+        self.flags & ERTS_PI_FLAG_WANT_MSGS != 0
     }
 
     #[inline(always)]
     fn push(&mut self, index: u8, extra: Option<Term>) {
         // Port of erts/emulator/beam/erl_bif_info.c:1334-1336 (`process_info_bif` flags), OTP-29.1.1.
-        self.want_messages |= index == 4;
+        self.flags |= PI_IX_FLAGS[index as usize];
         if let Some(new_size) = self.items.grow_for_push()
             && let Some(extras) = &mut self.extras
         {
@@ -368,7 +429,7 @@ impl ProcessInfoArgs {
                 .set(item_index, extra);
         }
         self.reserve_size += info_reserve_words(self.items.get(item_index));
-        if !self.singleton {
+        if !self.singleton() {
             self.reserve_size += 3 + 2;
         }
     }
@@ -376,7 +437,7 @@ impl ProcessInfoArgs {
     #[inline(always)]
     fn parse(item: Option<Term>) -> Result<Self, VmError> {
         let Some(item) = item else {
-            let mut args = Self::new(false, false);
+            let mut args = Self::new(0);
             for index in PROCESS_INFO_1_ARGS {
                 args.push(index, None);
             }
@@ -385,13 +446,13 @@ impl ProcessInfoArgs {
 
         if item.as_atom().is_some() {
             let (index, extra) = info_arg_index(item).ok_or_else(badarg)?;
-            let mut args = Self::new(true, false);
+            let mut args = Self::new(ERTS_PI_FLAG_SINGELTON);
             args.push(index, extra);
             args.reserve_size += 3;
             return Ok(args);
         }
         if let Some((key, _)) = dictionary_lookup(item) {
-            let mut args = Self::new(true, true);
+            let mut args = Self::new(ERTS_PI_FLAG_SINGELTON | ERTS_PI_FLAG_ALWAYS_WRAP);
             args.push(38, Some(key));
             args.reserve_size += 3;
             return Ok(args);
@@ -400,7 +461,7 @@ impl ProcessInfoArgs {
             return Err(badarg());
         }
 
-        let mut args = Self::new(false, true);
+        let mut args = Self::new(ERTS_PI_FLAG_ALWAYS_WRAP);
         let mut invalid = false;
         let proper = for_each_list_item(item, |key| {
             let Some((index, extra)) = info_arg_index(key) else {
@@ -435,7 +496,7 @@ impl ProcessInfoArgs {
     }
 
     fn all_remote_readable(&self) -> bool {
-        (0..self.len()).all(|item| remote_readable(self.key(item)))
+        self.flags & ERTS_PI_FLAG_FORCE_SIG_SEND == 0
     }
 
     fn target_answers(&self, target: &Process) -> bool {
@@ -524,9 +585,10 @@ pub(crate) fn user_priority(process: &Process) -> Priority {
         .unwrap_or(Priority::Normal)
 }
 
-pub(crate) fn flag(process: &mut Process, name: &str, value: Term) -> Result<Term, VmError> {
+// Port of erts/emulator/beam/bif.c:2028-2145 (process_flag_2), OTP-29.1.1.
+pub(crate) fn flag(process: &mut Process, name: Atom, value: Term) -> Result<Term, VmError> {
     let previous = match name {
-        "trap_exit" => {
+        arinsal_term::atoms::TRAP_EXIT => {
             let enabled = if value == Term::atom(arinsal_term::atoms::TRUE) {
                 true
             } else if value == Term::atom(arinsal_term::atoms::FALSE) {
@@ -542,37 +604,37 @@ pub(crate) fn flag(process: &mut Process, name: &str, value: Term) -> Result<Ter
                 arinsal_term::atoms::FALSE
             })
         }
-        "error_handler" => {
+        arinsal_term::atoms::ERROR_HANDLER => {
             if value.as_atom().is_none() {
                 return Err(badarg());
             }
-            set_flag(process, name, value)
+            set_flag(process, "error_handler", value)
                 .unwrap_or_else(|| Term::atom(arinsal_term::atoms::ERROR_HANDLER))
         }
-        "priority" => {
+        arinsal_term::atoms::PRIORITY => {
             if !["low", "normal", "high", "max"]
                 .iter()
                 .any(|n| value == crate::atom_cache::put(n))
             {
                 return Err(badarg());
             }
-            set_flag(process, name, value)
+            set_flag(process, "priority", value)
                 .unwrap_or_else(|| Term::atom(arinsal_term::atoms::NORMAL))
         }
-        "message_queue_data" => {
+        arinsal_term::atoms::MESSAGE_QUEUE_DATA => {
             if value != Term::atom(arinsal_term::atoms::ON_HEAP)
                 && value != Term::atom(arinsal_term::atoms::OFF_HEAP)
             {
                 return Err(badarg());
             }
             // Port of erts/emulator/beam/erl_message.c:1054 (message queue data flag), OTP-29.1.1.
-            let previous = flag_value(process, name)
+            let previous = flag_value(process, "message_queue_data")
                 .unwrap_or_else(|| Term::atom(arinsal_term::atoms::ON_HEAP));
-            set_flag(process, name, value);
+            set_flag(process, "message_queue_data", value);
             process.set_off_heap_msgq(value == Term::atom(arinsal_term::atoms::OFF_HEAP));
             previous
         }
-        "sensitive" => {
+        arinsal_term::atoms::SENSITIVE => {
             if value != Term::atom(arinsal_term::atoms::TRUE)
                 && value != Term::atom(arinsal_term::atoms::FALSE)
             {
@@ -585,7 +647,7 @@ pub(crate) fn flag(process: &mut Process, name: &str, value: Term) -> Result<Ter
                 pid,
                 value == Term::atom(arinsal_term::atoms::TRUE),
             );
-            set_flag(process, name, value);
+            set_flag(process, "sensitive", value);
             Term::atom(if old {
                 arinsal_term::atoms::TRUE
             } else {
@@ -593,7 +655,7 @@ pub(crate) fn flag(process: &mut Process, name: &str, value: Term) -> Result<Ter
             })
         }
         // Port of erts/emulator/beam/bif.c:2031-2041 (process_flag_2, am_async_dist), OTP-29.1.1.
-        "async_dist" => {
+        arinsal_term::atoms::ASYNC_DIST => {
             let on = if value == Term::atom(arinsal_term::atoms::TRUE) {
                 true
             } else if value == Term::atom(arinsal_term::atoms::FALSE) {
@@ -611,21 +673,29 @@ pub(crate) fn flag(process: &mut Process, name: &str, value: Term) -> Result<Ter
                 arinsal_term::atoms::FALSE
             })
         }
-        "save_calls" => return save_calls_flag(process, value).map_err(VmError::Trap),
-        "fullsweep_after" | "min_heap_size" | "min_bin_vheap_size" => {
+        arinsal_term::atoms::SAVE_CALLS => {
+            return save_calls_flag(process, value).map_err(VmError::Trap);
+        }
+        arinsal_term::atoms::FULLSWEEP_AFTER
+        | arinsal_term::atoms::MIN_HEAP_SIZE
+        | arinsal_term::atoms::MIN_BIN_VHEAP_SIZE => {
             let n = value.as_small().filter(|n| *n >= 0).ok_or_else(badarg)?;
             let normalized = match name {
-                "fullsweep_after" => n.min(u16::MAX as i64),
-                "min_heap_size" => crate::natives::sys::normalize_spawn_heap_minimum(
-                    process.runtime,
-                    Some(n as usize),
-                    false,
-                ) as i64,
-                "min_bin_vheap_size" => crate::natives::sys::normalize_spawn_heap_minimum(
-                    process.runtime,
-                    Some(n as usize),
-                    true,
-                ) as i64,
+                arinsal_term::atoms::FULLSWEEP_AFTER => n.min(u16::MAX as i64),
+                arinsal_term::atoms::MIN_HEAP_SIZE => {
+                    crate::natives::sys::normalize_spawn_heap_minimum(
+                        process.runtime,
+                        Some(n as usize),
+                        false,
+                    ) as i64
+                }
+                arinsal_term::atoms::MIN_BIN_VHEAP_SIZE => {
+                    crate::natives::sys::normalize_spawn_heap_minimum(
+                        process.runtime,
+                        Some(n as usize),
+                        true,
+                    ) as i64
+                }
                 _ => n,
             };
             // The previous values are the process's own (erts p->max_gen_gcs, p->min_heap_size,
@@ -634,22 +704,23 @@ pub(crate) fn flag(process: &mut Process, name: &str, value: Term) -> Result<Ter
             let previous_min_heap = process.heap.min_heap_size_words();
             let previous_min_bin_vheap = process.heap.min_bin_vheap_size();
             match name {
-                "fullsweep_after" => {
+                arinsal_term::atoms::FULLSWEEP_AFTER => {
                     process.heap.set_fullsweep_after(normalized as u16);
                     Term::small(i64::from(previous_fullsweep)).unwrap()
                 }
-                "min_heap_size" => {
+                arinsal_term::atoms::MIN_HEAP_SIZE => {
                     process.heap.set_min_heap_size(normalized as usize);
                     Term::small(previous_min_heap as i64).unwrap()
                 }
-                _ => {
+                arinsal_term::atoms::MIN_BIN_VHEAP_SIZE => {
                     process.heap.set_min_bin_vheap_size(normalized as u64);
                     Term::small(previous_min_bin_vheap as i64).unwrap()
                 }
+                _ => return Err(badarg()),
             }
         }
         // Handled in `call` so the limit is stored on the scheduler runtime.
-        "max_heap_size" => return Err(badarg()),
+        arinsal_term::atoms::MAX_HEAP_SIZE => return Err(badarg()),
         _ => return Err(badarg()),
     };
     Ok(previous)
@@ -670,7 +741,7 @@ fn process_info(
     // `process_info_bif` snapshots these only when the matching indexed item is read.
     let mut info_reds = 0i32;
     let mut reserve = args.reserve_size;
-    if args.singleton {
+    if args.singleton() {
         let result = process_info_aux(
             vm,
             src,
@@ -678,7 +749,7 @@ fn process_info(
             pid,
             args.index(0),
             args.extra(0),
-            args.always_wrap,
+            args.always_wrap(),
             status,
             &mut reserve,
             &mut info_reds,
@@ -691,7 +762,7 @@ fn process_info(
 
     // `part_res` is indexed by the process-info argument index, like erts' ERTS_PI_ARGS array.
     let mut part_res = [Term::NON_VALUE; PROCESS_INFO_ARG_COUNT];
-    if args.want_messages {
+    if args.want_messages() {
         part_res[4] = process_info_aux(
             vm,
             src,
@@ -699,7 +770,7 @@ fn process_info(
             pid,
             4,
             Term::NON_VALUE,
-            args.always_wrap,
+            args.always_wrap(),
             status,
             &mut reserve,
             &mut info_reds,
@@ -718,7 +789,7 @@ fn process_info(
             pid,
             index,
             Term::NON_VALUE,
-            args.always_wrap,
+            args.always_wrap(),
             status,
             &mut reserve,
             &mut info_reds,
@@ -736,14 +807,14 @@ fn process_info(
                 pid,
                 index,
                 args.extra(item),
-                args.always_wrap,
+                args.always_wrap(),
                 status,
                 &mut reserve,
                 &mut info_reds,
             )?
         } else {
             let pair = part_res[index];
-            if index == 0 && pair == Term::NIL && !args.always_wrap {
+            if index == 0 && pair == Term::NIL && !args.always_wrap() {
                 continue;
             }
             pair
@@ -782,39 +853,10 @@ impl<'a> InfoSource<'a> {
 }
 
 /// Items another process answers from its state while its signal queues are empty, without a
-/// request signal. erts sends a request for the items flagged `ERTS_PI_FLAG_FORCE_SIG_SEND`
-/// (erl_bif_info.c:815-852, `pi_args`); of the others, this port reads those whose value needs
-/// no copy out of the source's heap or the module table, and sends a request for the rest.
-fn remote_readable(key: Term) -> bool {
-    matches!(
-        key.as_atom(),
-        Some(
-            arinsal_term::atoms::MESSAGE_QUEUE_LEN
-                | arinsal_term::atoms::STATUS
-                | arinsal_term::atoms::REGISTERED_NAME
-                | arinsal_term::atoms::HEAP_SIZE
-                | arinsal_term::atoms::TRAP_EXIT
-                | arinsal_term::atoms::STACK_SIZE
-                | arinsal_term::atoms::REDUCTIONS
-                | arinsal_term::atoms::GROUP_LEADER
-                | arinsal_term::atoms::PRIORITY
-                | arinsal_term::atoms::ERROR_HANDLER
-                | arinsal_term::atoms::ASYNC_DIST
-                | arinsal_term::atoms::MESSAGE_QUEUE_DATA
-                | arinsal_term::atoms::MIN_HEAP_SIZE
-                | arinsal_term::atoms::MIN_BIN_VHEAP_SIZE
-                | arinsal_term::atoms::MAX_HEAP_SIZE
-                | arinsal_term::atoms::FULLSWEEP_AFTER
-                | arinsal_term::atoms::TRACE
-                | arinsal_term::atoms::CATCHLEVEL
-                | arinsal_term::atoms::PARENT
-                | arinsal_term::atoms::PRIORITY_MESSAGES
-                | arinsal_term::atoms::INITIAL_CALL
-                | arinsal_term::atoms::GARBAGE_COLLECTION
-                | arinsal_term::atoms::LAST_CALLS
-                | arinsal_term::atoms::SEQUENTIAL_TRACE_TOKEN
-        )
-    )
+/// request signal. erts sends a request for items flagged `ERTS_PI_FLAG_FORCE_SIG_SEND`
+/// (`pi_args` in erl_bif_info.c:813-855).
+fn remote_readable_ix(item_ix: usize) -> bool {
+    item_ix < PI_IX_FLAGS.len() && PI_IX_FLAGS[item_ix] & ERTS_PI_FLAG_FORCE_SIG_SEND == 0
 }
 
 /// `key` needs the module table (a `Vm`) to be answered from `rp`, which the light BIF lacks.
@@ -836,7 +878,7 @@ fn needs_vm(rp: &Process, key: Term) -> bool {
 /// One indexed item of `process_info`, including its key/value tuple.
 /// The executor, the light BIF and the remote read all call this, so there is one arm table.
 /// `heap_size` and `total_heap_size` are the snapshot of `rp` taken before the signal drain.
-/// A foreign `src` answers only [`remote_readable`] items.
+/// A foreign `src` answers only items without `ERTS_PI_FLAG_FORCE_SIG_SEND`.
 // Port of erts/emulator/beam/erl_bif_info.c:1555-2330 (process_info_aux), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)]
 fn process_info_aux(
@@ -856,9 +898,11 @@ fn process_info_aux(
     // (erl_bif_info.c), OTP-29.1.1.
     info_unreserve(reserve, info_reserve_words(item_ix));
     let key = PROCESS_INFO_ARG_ATOMS[item_ix];
-    // Callers check `remote_readable` and `needs_vm` for a foreign source before the lock.
+    // Callers check `remote_readable_ix` and `needs_vm` for a foreign source before the lock.
     debug_assert!(match src {
-        InfoSource::Other(rp) => remote_readable(key) && !needs_vm(rp, key),
+        InfoSource::Other(rp) => {
+            remote_readable_ix(item_ix) && !needs_vm(rp, PROCESS_INFO_ARG_ATOMS[item_ix])
+        }
         InfoSource::Caller | InfoSource::CallerForOther => true,
     });
     if item_ix == 38 {
@@ -878,35 +922,32 @@ fn process_info_aux(
             value
         };
         let tuple_key = info_produce(process, *reserve, 3, |block| {
-            block.tuple(&[PROCESS_INFO_ARG_ATOMS[9], extra])
+            block.tuple2(PROCESS_INFO_ARG_ATOMS[9], extra)
         })?;
         info_unreserve(reserve, 3);
-        return info_produce(process, *reserve, 3, |block| {
-            block.tuple(&[tuple_key, value])
-        });
+        return info_produce(process, *reserve, 3, |block| block.tuple2(tuple_key, value));
     }
-    let name = key.as_atom().ok_or_else(badarg)?;
-    let value = match name {
+    // Port of erts/emulator/beam/erl_bif_info.c:1622 (`switch (item_ix)`), OTP-29.1.1.
+    let value = match item_ix {
         // Port of erts/emulator/beam/erl_proc_sig_queue.c:6768 (message queue info), OTP-29.1.1.
-        arinsal_term::atoms::MESSAGE_QUEUE_LEN => {
-            Term::small(src.read(process).inbox.len() as i64).ok_or_else(badarg)?
-        }
+        5 => Term::small(src.read(process).inbox.len() as i64).ok_or_else(badarg)?,
         // Port of erts/emulator/beam/erl_proc_sig_queue.c:6794 (messages process info), OTP-29.1.1.
         // Port of erts/emulator/beam/erl_bif_info.c:1692 (ERTS_PI_IX_MESSAGES), OTP-29.1.1.
-        arinsal_term::atoms::MESSAGES => process_info_item_messages(process)?,
+        4 => process_info_item_messages(process)?,
         // Port of erts/emulator/beam/erl_bif_info.c:1964 (ERTS_PI_IX_DICTIONARY), OTP-29.1.1.
-        arinsal_term::atoms::DICTIONARY => process_info_item_dictionary(process)?,
-        arinsal_term::atoms::TRAP_EXIT => Term::atom(if src.read(process).trap_exit() {
+        9 => process_info_item_dictionary(process)?,
+        // Port of erts/emulator/beam/erl_bif_info.c:1974 (ERTS_PI_IX_TRAP_EXIT), OTP-29.1.1.
+        10 => Term::atom(if src.read(process).trap_exit() {
             arinsal_term::atoms::TRUE
         } else {
             arinsal_term::atoms::FALSE
         }),
-        arinsal_term::atoms::HEAP_SIZE => {
+        12 => {
             let value = src.read(process).heap.heap_size_words();
             info_uint(process, *reserve, value)?
         }
         // Port of erts/emulator/beam/erl_message.c:1006 (message queue data info), OTP-29.1.1.
-        arinsal_term::atoms::TOTAL_HEAP_SIZE => {
+        25 => {
             let rp = src.read(process);
             let mut value = rp.heap.total_heap_size_words();
             // Port of erts/emulator/beam/erl_bif_info.c:2021-2044, OTP-29.1.1.
@@ -915,10 +956,8 @@ fn process_info_aux(
             }
             info_uint(process, *reserve, value)?
         }
-        arinsal_term::atoms::STACK_SIZE => {
-            Term::small(src.read(process).observed_stack_words() as i64).ok_or_else(badarg)?
-        }
-        arinsal_term::atoms::MEMORY => Term::small(
+        13 => Term::small(src.read(process).observed_stack_words() as i64).ok_or_else(badarg)?,
+        14 => Term::small(
             (std::mem::size_of::<Process>()
                 + process.heap.total_heap_size_words() * 8
                 + src.read(process).inbox.memory_bytes()
@@ -928,7 +967,7 @@ fn process_info_aux(
                     .map_or(0, |dictionary| dictionary.memory_bytes())) as i64,
         )
         .ok_or_else(badarg)?,
-        arinsal_term::atoms::REDUCTIONS => {
+        17 => {
             // Port of erts/emulator/beam/beam_common.c:2394 (`erts_current_reductions`)
             // and erl_bif_info.c:2115, OTP-29.1.1: the caller itself adds `REDS_IN - FCALLS`
             // of the running slice, which the context switch has not folded into `reds` yet.
@@ -951,7 +990,7 @@ fn process_info_aux(
             )
             .ok_or_else(badarg)?
         }
-        arinsal_term::atoms::STATUS => {
+        3 => {
             // Suspend count wins over the waiting/runnable/running atom the
             // caller (local BIF or remote request) passed in.
             let rp = src.read(process);
@@ -969,16 +1008,16 @@ fn process_info_aux(
                 _ => status,
             }
         }
-        arinsal_term::atoms::GROUP_LEADER => src
+        16 => src
             .read(process)
             .group_leader_pid(pid)
             .to_term()
             .unwrap_or(Term::NIL),
-        arinsal_term::atoms::LINKS => process_info_item_links(process, reserve, info_reds)?,
-        arinsal_term::atoms::MONITORS => process_info_item_monitors(process, pid)?,
-        arinsal_term::atoms::MONITORED_BY => process_info_item_monitored_by(process, pid)?,
+        6 => process_info_item_links(process, reserve, info_reds)?,
+        7 => process_info_item_monitors(process, pid)?,
+        8 => process_info_item_monitored_by(process, pid)?,
         // The queue mode is the process's own (erts p->sig_qs.flags FS_OFF_HEAP_MSGQ).
-        arinsal_term::atoms::MESSAGE_QUEUE_DATA => Term::atom(
+        32 => Term::atom(
             if src
                 .read(process)
                 .cold
@@ -992,7 +1031,7 @@ fn process_info_aux(
         ),
         // Port of erts/emulator/beam/erl_bif_info.c:2271 (`rp->flags & F_ASYNC_DIST`),
         // OTP-29.1.1.
-        arinsal_term::atoms::ASYNC_DIST => Term::atom(
+        37 => Term::atom(
             if src
                 .read(process)
                 .heap
@@ -1003,10 +1042,7 @@ fn process_info_aux(
                 arinsal_term::atoms::FALSE
             },
         ),
-        arinsal_term::atoms::PRIORITY
-        | arinsal_term::atoms::ERROR_HANDLER
-        | arinsal_term::atoms::SAVE_CALLS
-        | arinsal_term::atoms::SENSITIVE => {
+        11 | 18 => {
             // The flag name is needed as text for the process flag table, and the defaults
             // are per name; only these arms read it.
             let text = PROCESS_INFO_ARG_NAMES[item_ix];
@@ -1017,10 +1053,10 @@ fn process_info_aux(
                 _ => Term::small(0).unwrap(),
             })
         }
-        arinsal_term::atoms::BACKTRACE => process_info_item_backtrace(process)?,
-        arinsal_term::atoms::BINARY => process_info_item_binary(process)?,
-        arinsal_term::atoms::CATCHLEVEL => Term::small(0).unwrap(),
-        arinsal_term::atoms::INITIAL_CALL => match src.read(process).initial_mfa {
+        23 => process_info_item_backtrace(process)?,
+        20 => process_info_item_binary(process)?,
+        22 => Term::small(0).unwrap(),
+        2 => match src.read(process).initial_mfa {
             // Port of erts/emulator/beam/erl_bif_info.c:2027 (ERTS_PI_IX_INITIAL_CALL), OTP-29.1.1:
             // `p->u.initial` is the spawn MFA.
             Some((module, function, arity)) => {
@@ -1031,22 +1067,18 @@ fn process_info_aux(
             }
             None => process_info_item_initial_call(vm, process)?,
         },
-        arinsal_term::atoms::CURRENT_FUNCTION => process_info_item_current_function(src, process)?,
-        arinsal_term::atoms::CURRENT_LOCATION => process_info_item_current_location(src, process)?,
-        arinsal_term::atoms::CURRENT_STACKTRACE => {
+        1 => process_info_item_current_function(src, process)?,
+        30 => process_info_item_current_location(src, process)?,
+        31 => {
             // Port of erl_bif_info.c:2400 (`include_i = (p != rp || REQUEST_FOR_OTHER)`): a
             // target answering a request includes its own `i` (where it waits or yielded).
             let include_i = !matches!(src, InfoSource::Caller);
             current_stacktrace(process, reserve, include_i)?
         }
-        arinsal_term::atoms::GARBAGE_COLLECTION => {
-            process_info_item_garbage_collection(src, process, *reserve)?
-        }
-        arinsal_term::atoms::GARBAGE_COLLECTION_INFO => {
-            process_info_item_garbage_collection_info(process, *reserve)?
-        }
+        15 => process_info_item_garbage_collection(src, process, *reserve)?,
+        33 => process_info_item_garbage_collection_info(process, *reserve)?,
         // Port of erts/emulator/beam/erl_bif_info.c:2183 (ERTS_PI_IX_LAST_CALLS), OTP-29.1.1.
-        arinsal_term::atoms::LAST_CALLS => match crate::trace::saved_calls(src.read(process)) {
+        24 => match crate::trace::saved_calls(src.read(process)) {
             None => Term::atom(arinsal_term::atoms::FALSE),
             Some(calls) => {
                 // erts conses newest first, so the list starts with the oldest call.
@@ -1088,33 +1120,27 @@ fn process_info_aux(
                 make_list(process, terms)?
             }
         },
-        arinsal_term::atoms::SEQUENTIAL_TRACE_TOKEN => {
+        21 => {
             let token = crate::seq_trace::token_of(src.read(process));
             crate::seq_trace::token_term_on(process, token.as_ref())?
         }
-        arinsal_term::atoms::SUSPENDING => suspending_term(process, pid)?,
-        arinsal_term::atoms::TRACE => {
-            Term::small(trace_mask(src.read(process), pid) as i64).unwrap()
-        }
-        arinsal_term::atoms::REGISTERED_NAME => {
-            process_info_item_registered_name(src.read(process), pid)?
-        }
-        arinsal_term::atoms::FULLSWEEP_AFTER => {
+        26 => suspending_term(process, pid)?,
+        19 => Term::small(trace_mask(src.read(process), pid) as i64).unwrap(),
+        0 => process_info_item_registered_name(src.read(process), pid)?,
+        35 => {
             Term::small(i64::from(src.read(process).heap.fullsweep_after())).ok_or_else(badarg)?
         }
-        arinsal_term::atoms::MIN_HEAP_SIZE => {
+        27 => {
             // Port of erts/emulator/beam/erl_process.h (`p->min_heap_size`), OTP-29.1.1.
             Term::small(src.read(process).heap.min_heap_size_words() as i64).ok_or_else(badarg)?
         }
-        arinsal_term::atoms::MIN_BIN_VHEAP_SIZE => {
-            Term::small(src.read(process).heap.min_bin_vheap_size() as i64).ok_or_else(badarg)?
-        }
-        arinsal_term::atoms::MAX_HEAP_SIZE => {
+        28 => Term::small(src.read(process).heap.min_bin_vheap_size() as i64).ok_or_else(badarg)?,
+        29 => {
             let limit = stored_max_heap(src.read(process));
             max_heap_map(process, limit)?
         }
         // Port of erts/emulator/beam/erl_bif_info.c:2256 (ERTS_PI_IX_PARENT), OTP-29.1.1.
-        arinsal_term::atoms::PARENT => {
+        36 => {
             let rp = src.read(process);
             match (
                 rp.parent,
@@ -1132,18 +1158,17 @@ fn process_info_aux(
         }
         // Port of erts/emulator/beam/erl_bif_info.c:2274-2323 (magic_ref, label,
         // priority_messages), OTP-29.1.1. No magic references live on this heap.
-        arinsal_term::atoms::MAGIC_REF => Term::NIL,
-        arinsal_term::atoms::LABEL => process_info_item_label(process)?,
-        arinsal_term::atoms::PRIORITY_MESSAGES => {
-            process_info_item_priority_messages(src.read(process))?
-        }
+        34 => Term::NIL,
+        39 => process_info_item_label(process)?,
+        40 => process_info_item_priority_messages(src.read(process))?,
         _ => return Err(badarg()),
     };
     if item_ix == 0 && value == Term::NIL && !always_wrap {
         return Ok(Term::NIL);
     }
+    // Port of erts/emulator/beam/erl_bif_info.c:2329-2334 (`pi_ix2arg` then TUPLE2), OTP-29.1.1.
     info_unreserve(reserve, 3);
-    info_produce(process, *reserve, 3, |block| block.tuple(&[key, value]))
+    info_produce(process, *reserve, 3, |block| block.tuple2(key, value))
 }
 
 #[inline(never)]
@@ -2346,11 +2371,10 @@ pub(crate) fn process_info_call(
     item: Option<Term>,
 ) -> Result<Term, VmError> {
     let args = ProcessInfoArgs::parse(item)?;
-    let readable = args.all_remote_readable();
-    let pid = Pid::from_term(target).ok_or_else(badarg)?;
     // Port of erts/emulator/beam/erl_bif_info.c:1355 (`c_p->common.id == pid`), OTP-29.1.1.
     // The BIF process is `c_p`, not `esdp->current_process`.
     if target.tagged_word() == process.heap.abi.self_pid {
+        let pid = process.self_pid().ok_or_else(badarg)?;
         match process.pi_maybe_flush_signals(ctx)? {
             crate::process::FlushSignals::Done => {}
             crate::process::FlushSignals::Yield => {
@@ -2382,6 +2406,8 @@ pub(crate) fn process_info_call(
             true,
         );
     }
+    let readable = args.all_remote_readable();
+    let pid = Pid::from_term(target).ok_or_else(badarg)?;
     // erts publishes no pending signal before the sig-free try-lock
     // (erl_bif_info.c:1381-1417); a held monitor goes out with the next signal to its target.
     if readable {
@@ -2737,10 +2763,11 @@ struct ProcessFlag3Args {
 
 // Port of erts/emulator/beam/bif.c:1897 (process_flag_aux), OTP-29.1.1.
 fn process_flag_aux(process: &mut Process, flag: Term, value: Term) -> Term {
-    match atom_name(flag) {
-        Some(name) if name == "save_calls" => save_calls_flag(process, value)
-            .unwrap_or_else(|_| Term::atom(arinsal_term::atoms::BADARG)),
-        _ => Term::atom(arinsal_term::atoms::BADARG),
+    // Port of erts/emulator/beam/bif.c:1908 (`flag == am_save_calls`), OTP-29.1.1.
+    if flag == Term::atom(arinsal_term::atoms::SAVE_CALLS) {
+        save_calls_flag(process, value).unwrap_or_else(|_| Term::atom(arinsal_term::atoms::BADARG))
+    } else {
+        Term::atom(arinsal_term::atoms::BADARG)
     }
 }
 

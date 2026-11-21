@@ -41,9 +41,12 @@ fn halloc_reserves_the_stack_redzone_before_using_a_fragment() {
     let words = S_REDZONE + 16;
     let mut heap = ProcessHeap::with_words(words);
     assert_eq!(heap.halloc_words_left(), Some(16));
-    assert!(heap.alloc_halloc(16).is_some());
+    let _ = heap.alloc_halloc(16);
     assert_eq!(heap.halloc_words_left(), Some(0));
-    assert!(heap.alloc_halloc(1).is_none());
+    assert_eq!(heap.mbuf_size(), 0);
+    let _ = heap.alloc_halloc(1);
+    assert_eq!(heap.mbuf_size(), 1);
+    assert_eq!(heap.fragment_count(), 1);
 }
 
 #[test]

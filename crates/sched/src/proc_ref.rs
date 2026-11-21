@@ -31,6 +31,7 @@ struct ProcessBlock<T: Task> {
 
 /// A counted reference to a process (erts `Process *` with a reference taken by
 /// erts_proc_inc_refc).
+#[repr(transparent)]
 pub(crate) struct ProcRef<T: Task> {
     block: NonNull<ProcessBlock<T>>,
 }
@@ -171,6 +172,75 @@ impl<T: Task> ProcRef<T> {
     }
 }
 
+/// `Process *` without a reference of its own: what a normal run queue entry and
+/// `esdp->current_process` hold. The process is kept alive by the process table's reference
+/// until its exit, then by the reference `erts_continue_exit_process` takes for an entry still
+/// queued (ERTS_CONTINUE_EXIT_DONE), and the table's reference is released only after thread
+/// progress, which the scheduler that holds this pointer does not pass while it uses it.
+///
+/// Port of erts/emulator/beam/erl_process.c:6846/6886 (schedule_out_process / add2runq take
+/// erts_proc_inc_refc only for a dirty run queue) and erl_process.h (`esdp->current_process`),
+/// OTP-29.1.1.
+#[repr(transparent)]
+pub(crate) struct ProcPtr<T: Task> {
+    block: NonNull<ProcessBlock<T>>,
+}
+
+impl<T: Task> Clone for ProcPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: Task> Copy for ProcPtr<T> {}
+
+// SAFETY: as for `ProcRef`: shared access goes through `&Process<T>` only.
+unsafe impl<T: Task> Send for ProcPtr<T> where Process<T>: Send + Sync {}
+// SAFETY: as for `Send`.
+unsafe impl<T: Task> Sync for ProcPtr<T> where Process<T>: Send + Sync {}
+
+impl<T: Task> ProcPtr<T> {
+    /// The bare pointer of `process`; no reference is taken.
+    #[inline(always)]
+    pub(crate) fn of(process: &ProcRef<T>) -> Self {
+        Self {
+            block: process.block,
+        }
+    }
+
+    /// `erts_proc_inc_refc`: a counted reference of its own.
+    #[inline]
+    pub(crate) fn inc_refc(self) -> ProcRef<T> {
+        (*self).clone()
+    }
+
+    /// The block address, for an intrusive run queue node.
+    pub(crate) fn into_raw(self) -> *mut () {
+        self.block.as_ptr().cast()
+    }
+
+    /// Take over the reference `erts_proc_exit_free` took for the real entry of a process that
+    /// was still queued when it finished its exit (ERTS_CONTINUE_EXIT_DONE); the dequeue that
+    /// finds the entry free and inactive owns it (erl_process.c:10154 erts_proc_dec_refc).
+    /// Only that dequeue calls this, once per such reference: the `IN_RUNQ` bit the exit saw
+    /// is cleared by exactly that dequeue.
+    pub(crate) fn adopt_exit_refc(self) -> ProcRef<T> {
+        ProcRef { block: self.block }
+    }
+}
+
+impl<T: Task> std::ops::Deref for ProcPtr<T> {
+    type Target = ProcRef<T>;
+
+    #[inline(always)]
+    fn deref(&self) -> &ProcRef<T> {
+        // SAFETY: both types are `repr(transparent)` over the same block pointer; the borrowed
+        // `ProcRef` is never dropped (it is behind `&`), so no reference is given back. The
+        // block is alive while the pointer is used (see the type's documentation).
+        unsafe { &*std::ptr::from_ref(self).cast::<ProcRef<T>>() }
+    }
+}
+
 impl<T: Task> Clone for ProcRef<T> {
     /// Port of erts/emulator/beam/erl_process.h (erts_proc_inc_refc), OTP-29.1.1.
     fn clone(&self) -> Self {
@@ -281,7 +351,8 @@ impl Drop for ErasedProcRef {
 /// The probe is held only by the process it points into (set when the process is scheduled,
 /// cleared in `delete_process` and at scheduler shutdown), so the struct outlives every access,
 /// as erts code reaches `c_p->sig_inq` through `c_p` without a reference count. The progress
-/// domain is the runtime's, which outlives its processes.
+/// domain is the runtime's, which outlives its processes. Copying it copies those pointers,
+/// the same way erts copies a `Process *`.
 pub struct SignalProbe<M: SignalMessage> {
     input: NonNull<Incoming<Event<M>>>,
     flags: NonNull<AtomicU32>,
@@ -291,6 +362,13 @@ pub struct SignalProbe<M: SignalMessage> {
     /// The process struct itself, for the scheduling fields its own BIFs change
     /// (`process_flag(priority | scheduler | message_queue_data, _)` on `c_p`).
     shared: NonNull<crate::ProcShared<M>>,
+}
+
+impl<M: SignalMessage> Copy for SignalProbe<M> {}
+impl<M: SignalMessage> Clone for SignalProbe<M> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 // SAFETY: the probe only gives shared access to the queue, flags and timer of its own process

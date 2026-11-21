@@ -590,6 +590,100 @@ impl CompiledVersion {
     pub(crate) fn code_range(&self) -> (usize, usize) {
         (self.code_start, self.code_end)
     }
+
+    /// `modp->curr.code_hdr != NULL`.
+    pub(crate) fn has_code_hdr(&self) -> bool {
+        true
+    }
+
+    /// `hdr->coverage_mode`.
+    pub(crate) fn coverage_mode(&self) -> u64 {
+        self._coverage
+            .as_ref()
+            .map_or(0, |coverage| coverage.mode as u64)
+    }
+
+    /// `hdr->num_functions`.
+    pub(crate) fn coverage_num_functions(&self) -> usize {
+        self.native_functions.len()
+    }
+
+    /// `hdr->line_coverage_len`.
+    pub(crate) fn line_coverage_len(&self) -> usize {
+        self._coverage.as_ref().map_or(0, |coverage| coverage.len())
+    }
+
+    /// `hdr->functions[index]->mfa.{function,arity}`.
+    pub(crate) fn coverage_function_mfa(&self, index: usize) -> Option<(arinsal_term::Atom, u8)> {
+        let function = self.native_functions.get(index)?;
+        Some((function.function_atom, function.arity))
+    }
+
+    /// `hdr->coverage` as a byte table.
+    pub(crate) fn coverage_byte(&self, index: usize) -> u8 {
+        self._coverage
+            .as_ref()
+            .and_then(|coverage| coverage.load(index))
+            .unwrap_or(0) as u8
+    }
+
+    /// `hdr->coverage` as a word table.
+    pub(crate) fn coverage_word(&self, index: usize) -> u64 {
+        self._coverage
+            .as_ref()
+            .and_then(|coverage| coverage.load(index))
+            .unwrap_or(0)
+    }
+
+    /// `hdr->line_coverage_valid[index]`.
+    pub(crate) fn line_coverage_valid(&self, index: usize) -> bool {
+        self._coverage
+            .as_ref()
+            .is_some_and(|coverage| index < coverage.len())
+    }
+
+    /// `lt->loc_tab[index]`.
+    pub(crate) fn line_location(&self, index: usize) -> u32 {
+        self._coverage
+            .as_ref()
+            .and_then(|coverage| coverage.lines.get(index).copied())
+            .unwrap_or(0)
+    }
+
+    /// `hdr->loc_index_to_cover_id[index]`.
+    pub(crate) fn loc_index_to_cover_id(&self, index: usize) -> u32 {
+        self._coverage
+            .as_ref()
+            .and_then(|coverage| coverage.cover_ids.get(index).copied())
+            .unwrap_or(0)
+    }
+
+    /// Line-instruction index range of function `index`.
+    pub(crate) fn coverage_func_range(&self, index: usize) -> (usize, usize) {
+        let Some(coverage) = self._coverage.as_ref() else {
+            return (0, 0);
+        };
+        let mut start = None;
+        let mut end = 0;
+        for (probe, owner) in coverage.function_owners.iter().enumerate() {
+            if *owner as usize == index {
+                if start.is_none() {
+                    start = Some(probe);
+                }
+                end = probe + 1;
+            }
+        }
+        (start.unwrap_or(end), end)
+    }
+
+    /// `sys_memset(hdr->coverage, 0, …)`.
+    pub(crate) fn reset_coverage(&self) -> bool {
+        let Some(coverage) = self._coverage.as_ref() else {
+            return false;
+        };
+        coverage.reset();
+        true
+    }
 }
 
 impl Drop for CompiledVersion {
@@ -648,16 +742,6 @@ pub(crate) fn owns_native_address(address: usize) -> bool {
             .upgrade()
             .is_some_and(|version| version.code_start <= address && address < version.code_end)
     })
-}
-
-/// Resolve an active native code address to its function metadata.
-// Port of erts/emulator/beam/beam_ranges.c (`erts_find_function_from_pc`), OTP-29.1.1.
-pub(crate) fn native_function_for_pc(address: usize) -> Option<crate::NativeFunction> {
-    let versions = compiled_versions().read().ok()?;
-    versions
-        .iter()
-        .filter_map(Weak::upgrade)
-        .find_map(|version| version.native_function_for_pc(address).cloned())
 }
 
 struct VmModuleEnv<'a> {

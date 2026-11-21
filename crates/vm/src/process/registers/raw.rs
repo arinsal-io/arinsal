@@ -12,7 +12,8 @@ pub(crate) struct RegisterBlock(Box<UnsafeCell<SchedulerRegisters>>);
 
 /// The register file of one scheduler. A normal scheduler's lives on its own C stack, in the
 /// frame of the generated `process_main`, which stores its address here before running any
-/// process; a dirty scheduler's is allocated for good on first use.
+/// process; a dirty scheduler's is allocated for good with its scheduler data
+/// ([`RegisterBlock::permanent`]).
 // Port of erts/emulator/beam/erl_process.c:5972 (init_scheduler_registers: no allocation for
 // a normal scheduler under BEAMASM, `erts_alloc_permanent_cache_aligned` for a dirty one) and
 // jit/x86/process_main.cpp:64-77, OTP-29.1.1.
@@ -46,16 +47,28 @@ impl RegisterBlock {
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut SchedulerRegisters) -> R) -> R {
-        let mut block = self.0.get();
-        if block.is_null() {
-            // A dirty scheduler: erts_alloc_permanent_cache_aligned, never freed.
-            block = Box::into_raw(Box::<SchedulerRegisters>::default());
-            self.0.set(block);
-        }
+        let block = self.0.get();
+        debug_assert!(
+            !block.is_null(),
+            "esdp->registers is set by process_main or init_scheduler_registers"
+        );
         // SAFETY: `block` is this scheduler's register file (its process_main frame, which
-        // outlives every slice, or the permanent allocation above); the scheduler data is
-        // `!Sync`, and the callers never nest, so this is the one live `&mut` during `f`.
+        // outlives every slice, or the permanent allocation of `permanent`); the scheduler
+        // data is `!Sync`, and the callers never nest, so this is the one live `&mut` during
+        // `f`.
         f(unsafe { &mut *block })
+    }
+
+    /// The register file of a dirty scheduler, allocated once with its scheduler data and
+    /// never freed.
+    // Port of erts/emulator/beam/erl_process.c:5972 (init_scheduler_registers:
+    // `erts_alloc_permanent_cache_aligned(ERTS_ALC_T_BEAM_REGISTER, ...)` for a scheduler that
+    // is not ERTS_SCHED_NORMAL), OTP-29.1.1.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn permanent() -> Self {
+        Self(std::cell::Cell::new(Box::into_raw(
+            Box::<SchedulerRegisters>::default(),
+        )))
     }
 
     /// `process_main(esdp)` of the normal scheduler owning this block: the generated loop

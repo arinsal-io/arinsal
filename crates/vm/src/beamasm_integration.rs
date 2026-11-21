@@ -569,6 +569,9 @@ pub(crate) fn export_dispatch(identity: usize) -> Option<ExportDispatch> {
 }
 
 #[cfg(target_arch = "x86_64")]
+mod raw;
+
+#[cfg(target_arch = "x86_64")]
 mod x86;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86::*;

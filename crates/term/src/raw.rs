@@ -103,9 +103,7 @@ pub fn local_ref_with_ids(
 /// Process-heap `HAlloc` and fragment fallback, followed by the scheduler reference operation.
 // Port of erts/emulator/beam/erl_bif_unique.c (`make_ref_0`), OTP-29.1.1.
 pub fn local_ref_with_process_heap(heap: &mut ProcessHeap, ids: impl FnOnce() -> [u32; 3]) -> Term {
-    let ptr = heap
-        .alloc_halloc(3)
-        .unwrap_or_else(|| heap.heap_fragment(3));
+    let ptr = heap.alloc_halloc(3);
     write_local_ref(ptr, ids())
 }
 
@@ -525,6 +523,12 @@ fn read_tagged(word: u64, offset: i64) -> u64 {
     unsafe { *(word.wrapping_add_signed(offset) as *const u64) }
 }
 
+fn write_tagged(word: u64, offset: i64, value: u64) {
+    // SAFETY: the same contract as `read_tagged`; the caller allocated this cell and is
+    // filling `CDR` the way `raise_3` writes `*tp = CONS(...); tp = &CDR(list_val(*tp))`.
+    unsafe { *(word.wrapping_add_signed(offset) as *mut u64) = value }
+}
+
 /// The checked test failed: the term does not have the requested shape.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WrongShape;
@@ -572,6 +576,13 @@ impl Cons<'_> {
     #[inline(always)]
     pub fn tail(self) -> Term {
         Term(read_tagged(self.word, 7))
+    }
+
+    /// `CDR(list_val(term)) = value`.
+    // Port of erts/emulator/beam/bif.c:1683-1685 (`*tp = CONS`; `tp = &CDR`), OTP-29.1.1.
+    #[inline(always)]
+    pub fn set_tail(self, value: Term) {
+        write_tagged(self.word, 7, value.bits());
     }
 
     /// Both words.
@@ -989,6 +1000,80 @@ impl<'h> BinRef<'h> {
         }
         let from = self.start_bit / 8;
         self.bytes.get(from..from + self.bit_len / 8)
+    }
+}
+
+/// Port of erts/emulator/beam/binary.c:58-77 (`erts_bin_bytes_to_list`), OTP-29.1.1.
+///
+/// `bytes` is the address of the first byte of the extracted range (`base` after
+/// `BYTE_OFFSET`). When `bitoffs != 0` the caller must keep `bytes[size]` readable.
+/// `hp` is the address of `2 * size` heap words.
+#[inline(always)]
+pub fn erts_bin_bytes_to_list(
+    mut previous: Term,
+    hp: usize,
+    bytes: usize,
+    mut size: usize,
+    bitoffs: usize,
+) -> Term {
+    let mut hp = hp as *mut u64;
+    let bytes = bytes as *const u8;
+    // SAFETY: caller matches erts `erts_bin_bytes_to_list`: `size` bytes at `bytes`
+    // (`bytes[size]` too when `bitoffs != 0`) and `2 * size` heap words at `hp`.
+    unsafe {
+        if bitoffs == 0 {
+            while size != 0 {
+                size -= 1;
+                let car = (u64::from(*bytes.add(size)) << 4) | 0x0f;
+                crate::heap::store(hp, car);
+                crate::heap::store(hp.wrapping_add(1), previous.bits());
+                previous = Term::from_ptr(hp, 1);
+                hp = hp.wrapping_add(2);
+            }
+        } else {
+            let mut next = *bytes.add(size);
+            while size != 0 {
+                let present = next;
+                size -= 1;
+                next = *bytes.add(size);
+                let byte =
+                    ((u32::from(present) >> (8 - bitoffs)) | (u32::from(next) << bitoffs)) & 255;
+                let car = (u64::from(byte) << 4) | 0x0f;
+                crate::heap::store(hp, car);
+                crate::heap::store(hp.wrapping_add(1), previous.bits());
+                previous = Term::from_ptr(hp, 1);
+                hp = hp.wrapping_add(2);
+            }
+        }
+    }
+    previous
+}
+
+#[cfg(test)]
+mod bin_bytes_to_list_tests {
+    use super::Cons;
+    use super::erts_bin_bytes_to_list;
+    use crate::{HeapAlloc, Term, VecHeap};
+
+    #[test]
+    fn aligned_bytes_become_a_list_backwards() {
+        crate::init_global_literals();
+        let mut heap = VecHeap::new();
+        let hp = heap.alloc(6).expect("test heap");
+        let list = erts_bin_bytes_to_list(
+            Term::NIL,
+            hp as usize,
+            [10u8, 20, 30].as_ptr() as usize,
+            3,
+            0,
+        );
+        let first = Cons::try_from(list).unwrap();
+        assert_eq!(first.head(), Term::small(10).unwrap());
+        let second = Cons::try_from(first.tail()).unwrap();
+        assert_eq!(second.head(), Term::small(20).unwrap());
+        let third = Cons::try_from(second.tail()).unwrap();
+        assert_eq!(third.head(), Term::small(30).unwrap());
+        assert_eq!(third.tail(), Term::NIL);
     }
 }
 

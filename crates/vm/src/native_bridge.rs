@@ -957,6 +957,26 @@ pub(crate) fn with_native_function_at<R>(
     lookup_function(address, visit)
 }
 
+/// `erts_find_function_from_pc(pc)`: `&ErtsCodeInfo.mfa` of the module function containing
+/// `pc`, or `None` for a global assembler fragment (`beam_bif_export_trap`) or a non-code word.
+// Port of erts/emulator/beam/beam_ranges.c (erts_find_function_from_pc: erts_lookup_function_info
+// without location, then `fi.mfa`), OTP-29.1.1.
+pub(crate) fn erts_find_function_from_pc(pc: usize) -> Option<*const arinsal_term::ErtsCodeMfa> {
+    static HINT: AtomicUsize = AtomicUsize::new(0);
+    if !arinsal_term::may_be_native_code_pointer(pc) {
+        return None;
+    }
+    crate::code_ix::global().with_active_code_ranges(|ranges| {
+        let function = function_in(find_range_with(ranges, pc, &HINT)?, pc)?;
+        // The `ErtsCodeInfo` header of a module function sits right before its first
+        // instruction, as erts lays out `BeamCodeHeader.functions[i]`.
+        (!function.fragment).then(|| {
+            (function.start - std::mem::size_of::<arinsal_term::ErtsCodeMfa>())
+                as *const arinsal_term::ErtsCodeMfa
+        })
+    })
+}
+
 /// Test native code membership without cloning function metadata.
 pub(crate) fn is_native_function_at(address: usize) -> bool {
     if !arinsal_term::may_be_native_code_pointer(address) {

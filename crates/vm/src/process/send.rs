@@ -97,7 +97,6 @@ impl Process {
     /// and erl_process.h:2878 (`erts_alloc_message_heap_state`), OTP-29.1.1.
     /// `Ok(None)`: queued. `Ok(Some(off_heap))`: not queued; `off_heap` is the receiver's
     /// `ERTS_PSFLG_OFF_HEAP_MSGQ` as read by the same lookup, which picks the message layout.
-    #[allow(clippy::too_many_arguments)] // erts passes the scheduler data as one more.
     fn try_send_on_receiver_heap(
         &self,
         ctx: Option<&mut RunCtx<'_, crate::Process>>,
@@ -106,70 +105,34 @@ impl Process {
         counted: CountedSend<'_>,
         priority: bool,
         seq_token: &mut SendMeta,
-        handle: Option<&arinsal_sched::NativeHandle<Message>>,
     ) -> Result<Option<bool>, VmError> {
         use arinsal_sched::OnHeapSend;
         // No data: a message reference either way, whatever the queue mode.
         if counted.words + counted.token_words == 0 {
             return Ok(Some(false));
         }
-        let outcome = |sent: OnHeapSend| match sent {
+        let sent = match ctx {
+            Some(ctx) => ctx.try_send_on_heap(to, |receiver| {
+                message_on_receiver_heap(receiver, counted, priority, seq_token)
+            })?,
+            None => {
+                let Some(runtime) = self.runtime.as_ref() else {
+                    return Ok(Some(false));
+                };
+                let Ok(scheduler) = runtime.scheduler() else {
+                    return Ok(Some(false));
+                };
+                scheduler.try_send_on_heap(from, to, |receiver| {
+                    message_on_receiver_heap(receiver, counted, priority, seq_token)
+                })?
+            }
+        };
+        match sent {
             OnHeapSend::Unavailable | OnHeapSend::Declined => Ok(Some(false)),
             OnHeapSend::OffHeapMsgq => Ok(Some(true)),
             OnHeapSend::Queued => Ok(None),
             OnHeapSend::Failed(error) => Err(VmError::Unsupported(format!("send: {error}"))),
-        };
-        if ctx.is_none()
-            && let Some(handle) = handle
-        {
-            let mut failure = None;
-            let native = handle.try_send_on_heap(from, to, &mut |task: &mut dyn std::any::Any| {
-                let receiver = task.downcast_mut::<Process>()?;
-                match message_on_receiver_heap(receiver, counted, priority, seq_token) {
-                    Ok(envelope) => envelope,
-                    Err(error) => {
-                        failure = Some(error);
-                        None
-                    }
-                }
-            });
-            if let Some(error) = failure {
-                return Err(error);
-            }
-            if let Some(sent) = native {
-                return outcome(sent);
-            }
         }
-        let Some(runtime) = self.runtime.as_ref() else {
-            return Ok(Some(false));
-        };
-        let Ok(scheduler) = runtime.scheduler() else {
-            return Ok(Some(false));
-        };
-        if let Some(ctx) = ctx {
-            return match scheduler.try_with_receiver_task(to, |receiver| {
-                let Some(envelope) =
-                    message_on_receiver_heap(receiver, counted, priority, seq_token)?
-                else {
-                    return Ok(Some(false));
-                };
-                let delivered = ctx.send(to, envelope);
-                // A queued target buffers on this worker. Publish before the lock drops
-                // so the term is in the signal queue while it still lives on that heap.
-                ctx.flush_pending();
-                match delivered {
-                    Ok(()) | Err(arinsal_sched::Error::NoProcess) => Ok(None),
-                    Err(error) => Err(VmError::Unsupported(format!("send: {error}"))),
-                }
-            }) {
-                arinsal_sched::OnHeapTask::Done(result) => result,
-                arinsal_sched::OnHeapTask::OffHeapMsgq => Ok(Some(true)),
-                arinsal_sched::OnHeapTask::Unavailable => Ok(Some(false)),
-            };
-        }
-        outcome(scheduler.try_send_on_heap(from, to, |receiver| {
-            message_on_receiver_heap(receiver, counted, priority, seq_token)
-        })?)
     }
 
     pub(crate) fn send_message(&mut self, target: Term, value: Term) -> Result<Term, VmError> {
@@ -434,6 +397,41 @@ impl Process {
 
     fn send_counted(
         &mut self,
+        ctx: Option<&mut RunCtx<'_, crate::Process>>,
+        sender: Pid,
+        pid: Pid,
+        value: Term,
+        via_prio_alias: bool,
+        seq_token: SendMeta,
+    ) -> Result<Term, VmError> {
+        // A process sending to itself reaches its own queue through its own struct and
+        // schedules nothing (erts_proc_notify_new_message on a running process), so it needs
+        // no scheduler data.
+        if ctx.is_some() || pid == sender {
+            return self.send_counted_in(ctx, sender, pid, value, via_prio_alias, seq_token);
+        }
+        // Port of erts/emulator/beam/erl_process.h (erts_proc_sched_data: a BIF called from
+        // JIT code reaches its scheduler through `c_p->scheduler_data`), OTP-29.1.1. Only a
+        // process off any normal scheduler sends without it.
+        let mut seq_token = Some(seq_token);
+        let sent = arinsal_sched::erts_proc_sched_data(self, |this, esdp| {
+            RunCtx::with_current(esdp, |ctx| {
+                let seq_token = seq_token.take().expect("taken once");
+                this.send_counted_in(Some(ctx), sender, pid, value, via_prio_alias, seq_token)
+            })
+        })
+        .flatten();
+        match sent {
+            Some(sent) => sent,
+            None => {
+                let seq_token = seq_token.take().expect("not taken");
+                self.send_counted_in(None, sender, pid, value, via_prio_alias, seq_token)
+            }
+        }
+    }
+
+    fn send_counted_in(
+        &mut self,
         mut ctx: Option<&mut RunCtx<'_, crate::Process>>,
         sender: Pid,
         pid: Pid,
@@ -453,13 +451,6 @@ impl Process {
             && matches!(seq_token.seq, crate::seq_trace::SeqState::Nil)
             && self.message_queue_data() == MessageQueueData::OnHeap;
         let mut on_own_heap = shares_own_term;
-        // Port of erts/emulator/beam/erl_process.h (erts_get_scheduler_data), OTP-29.1.1: the
-        // scheduler data is read once per send and serves both the heap attempt and the node.
-        let native = if ctx.is_none() && pid != sender {
-            self.native_handle()
-        } else {
-            None
-        };
         let (envelope, words) = if shares_own_term {
             let mut envelope = Message::immediate(value);
             if via_prio_alias {
@@ -511,7 +502,6 @@ impl Process {
                     counted,
                     via_prio_alias,
                     &mut seq_token,
-                    native.as_ref(),
                 )? {
                     None => {
                         self.bump_send_reds(false, words);
@@ -577,20 +567,11 @@ impl Process {
                 {
                     probe.send_self_node(pid, node)
                 } else {
-                    match match (&native, pid == sender) {
-                        (Some(handle), false) => handle.send_node(pid, node),
-                        _ => Err(node),
-                    } {
-                        Ok(delivered) => delivered,
-                        Err(node) => self
-                            .runtime
-                            .as_ref()
-                            .ok_or_else(|| {
-                                VmError::Unsupported("send requires a scheduler".into())
-                            })?
-                            .scheduler()?
-                            .send_node(pid, node),
-                    }
+                    self.runtime
+                        .as_ref()
+                        .ok_or_else(|| VmError::Unsupported("send requires a scheduler".into()))?
+                        .scheduler()?
+                        .send_node(pid, node)
                 }
             }
         };

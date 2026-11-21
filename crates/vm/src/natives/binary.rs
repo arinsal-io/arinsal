@@ -1,19 +1,21 @@
 //! `binary_to_list/1,3`, `bitstring_to_list/1` and `split_binary/2` of binary.c.
 //!
 //! Port of erts/emulator/beam/binary.c (binary_to_list_1, binary_to_list_3, binary_to_list,
-//! binary_to_list_chunk, binary_to_list_continue), OTP-29.1.1. Each BIF is `bif_table[].f`
-//! with `(c_p, reg, I)`. A list too long for the reductions left is filled in chunks from its
-//! end: the state (`ErtsB2LState`) lives in a magic binary, collection is disabled while
-//! parked, and the BIF `BIF_TRAP1`s to the hidden `erts_internal:binary_to_list_continue/1`.
+//! binary_to_list_chunk, binary_to_list_continue, bitstring_to_list_1, split_binary_2),
+//! OTP-29.1.1. Each BIF is `bif_table[].f` with `(c_p, reg, I)`. A list too long for the
+//! reductions left is filled in chunks from its end: the state (`ErtsB2LState`) lives in a
+//! magic binary, collection is disabled while parked, and the BIF `BIF_TRAP1`s to the hidden
+//! `erts_internal:binary_to_list_continue/1`.
 
 use crate::bif_traps::TrapContext;
-use crate::natives::bif::bif_badarg;
-use crate::natives::bif::{badarg, bif_ret};
-use crate::natives::erl_bif_lists::bif_trap;
+use crate::natives::bif::{bif_badarg, bif_ret, bump_reds, erts_bif_yield};
+use crate::natives::erl_bif_lists::{bif_reds_left, bif_trap, create_trap_state};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::{BifCall, Ctx, ProcessHeapHandle};
+use arinsal_bifs::ProcessHeapHandle;
 use arinsal_term::raw::BinRef;
-use arinsal_term::{ConsListBuilder, MagicBin, Term, TermBuilder};
+use arinsal_term::{
+    Term, TermBuilder, cons_at, erts_bin_bytes_to_list, heap_bits_size, write_heap_bitstring,
+};
 
 static BINARY_TO_LIST_CONTINUE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
@@ -40,7 +42,7 @@ fn binary_to_list_continue_export() -> &'static arinsal_term::ExportEntry {
 const B2L_BYTES_PER_REDUCTION: usize = 256;
 
 /// `CONTEXT_REDS`, `B2L_MIN_EXEC_REDS` and `B2L_RESCHED_REDS`.
-const CONTEXT_REDS: usize = 4000;
+const CONTEXT_REDS: usize = crate::process::CONTEXT_REDS as usize;
 const B2L_MIN_EXEC_REDS: usize = CONTEXT_REDS / 4;
 const B2L_RESCHED_REDS: usize = CONTEXT_REDS / 40;
 
@@ -48,74 +50,56 @@ const B2L_RESCHED_REDS: usize = CONTEXT_REDS / 40;
 // Port of erts/emulator/beam/binary.c (ErtsB2LState), OTP-29.1.1.
 const ERTS_B2L_STATE_SIZE: usize = 40;
 
-/// `ErtsB2LState`: the source, how much of it is still to be turned into cells, and the
-/// reserved cells filled from the end of the source.
-// Port of erts/emulator/beam/binary.c (ErtsB2LState, binary_to_list_chunk), OTP-29.1.1.
-struct B2lState {
-    source: Term,
-    source_start: usize,
-    bit_offset: usize,
-    remaining: usize,
-    total: usize,
-    /// What the last cell points at: `[]`, or the cell of a trailing partial byte.
-    tail: Term,
-    list: Option<ConsListBuilder>,
+/// `ErtsB2LState`. Heap and source pointers are word-sized addresses; GC is disabled
+/// while this lives in the magic binary, as in erts (`F_DISABLE_GC`).
+// Port of erts/emulator/beam/binary.c:184-193 (ErtsB2LState), OTP-29.1.1.
+struct ErtsB2LState {
+    res: Term,
+    hp: usize,
+    bytes: usize,
+    size: usize,
+    bitoffs: usize,
 }
 
-impl B2lState {
-    fn new(source: Term, source_start: usize, bit_offset: usize, size: usize, tail: Term) -> Self {
-        Self {
-            source,
-            source_start,
-            bit_offset,
-            remaining: size,
-            total: size,
-            tail,
-            list: None,
-        }
-    }
+type B2lHolder = TrapContext<ErtsB2LState>;
 
-    /// `binary_to_list_chunk`: fill at most `max_bytes` more cells, from the end of the source;
-    /// the list once all are filled and the bytes of this chunk.
-    fn step(
-        &mut self,
-        heap: &mut ProcessHeapHandle<'_>,
-        max_bytes: usize,
-    ) -> Result<(Option<Term>, usize), ()> {
-        if self.list.is_none() {
-            self.list = Some(
-                TermBuilder::new(heap)
-                    .reserve_cons_list(self.total)
-                    .map_err(|_| ())?,
-            );
-        }
-        let view = BinRef::try_from(self.source).map_err(|_| ())?;
-        let count = self.remaining.min(max_bytes);
-        let from = self.source_start + self.remaining - count;
-        let list = self.list.as_mut().ok_or(())?;
-        list.prepend_binary_bytes(view.window(), from, count, self.bit_offset)
-            .map_err(|_| ())?;
-        self.remaining -= count;
-        if self.remaining != 0 {
-            return Ok((None, count));
-        }
-        let value = self
-            .list
-            .take()
-            .ok_or(())?
-            .finish(self.tail)
-            .map_err(|_| ())?;
-        Ok((Some(value), count))
+/// `HAlloc(p, words)`: young heap, else a heap fragment (`erts_heap_alloc`).
+// Port of erts/emulator/beam/erl_vm.h:154-162 (HAlloc), OTP-29.1.1.
+#[inline(always)]
+fn halloc(process: &mut crate::Process, words: usize) -> *mut u64 {
+    process.heap.alloc_halloc(words)
+}
+
+/// `term_to_Uint`: a non-negative small or big integer that fits a word.
+fn term_to_uint(term: Term) -> Option<usize> {
+    match term.as_small() {
+        Some(n) => usize::try_from(n).ok(),
+        None => arinsal_term::raw::big_value(term).and_then(|n| usize::try_from(n).ok()),
     }
 }
 
-/// `ERTS_GET_BITSTRING`: the bit length, first byte and bit offset of a bitstring.
-fn bitstring_source(term: Term) -> Option<(usize, usize, usize)> {
-    let view = BinRef::try_from(term).ok()?;
-    Some((view.bit_len(), view.start_bit() / 8, view.start_bit() % 8))
+/// `int bump_reds = (size - 1)/ERTS_B2L_BYTES_PER_REDUCTION + 1`.
+#[inline(always)]
+fn b2l_bump_reds(size: usize) -> i32 {
+    ((size.wrapping_sub(1) / B2L_BYTES_PER_REDUCTION) + 1) as i32
 }
 
-type B2lHolder = TrapContext<B2lState>;
+/// One-chunk decision of `binary_to_list_1` / `_3` / `bitstring_to_list_1`.
+// Port of erts/emulator/beam/binary.c:329-341, OTP-29.1.1.
+fn one_chunk_of(process: &crate::Process, size: usize) -> (usize, bool, bool) {
+    let mut reds_left = bif_reds_left(process);
+    let mut one_chunk = size < reds_left.saturating_mul(B2L_BYTES_PER_REDUCTION);
+    let mut yield_now = false;
+    if !one_chunk && size < B2L_MIN_EXEC_REDS * B2L_BYTES_PER_REDUCTION {
+        if reds_left <= B2L_RESCHED_REDS {
+            yield_now = true;
+        } else {
+            one_chunk = true;
+            reds_left = B2L_MIN_EXEC_REDS;
+        }
+    }
+    (reds_left, one_chunk, yield_now)
+}
 
 /// `erlang:binary_to_list/1`.
 // Port of erts/emulator/beam/binary.c (binary_to_list_1), OTP-29.1.1.
@@ -125,26 +109,44 @@ pub(crate) extern "C" fn binary_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64
     };
     process.heap.note_bif_entry();
     let [bin] = crate::bif_table::bif_args::<1>(reg);
-    let Some((bits, byte_start, bit_offset)) = bitstring_source(bin) else {
+    let Ok(view) = BinRef::try_from(bin) else {
         return bif_badarg(c_p);
     };
+    let offset = view.start_bit();
+    let bits = view.bit_len();
     if bits == 0 {
         return crate::native_hooks::raw(Term::NIL);
     }
     if bits % 8 != 0 {
         return bif_badarg(c_p);
     }
+    let base = view.window().as_ptr().wrapping_add(offset / 8);
+    let bitoffs = offset % 8;
     let size = bits / 8;
-    binary_to_list_checked(
+    let (reds_left, one_chunk, yield_now) = one_chunk_of(process, size);
+    if yield_now {
+        return bif_ret(
+            c_p,
+            i,
+            Err(erts_bif_yield(
+                process,
+                crate::bif_table::BIF_ERLANG_BINARY_TO_LIST_1,
+                &[bin],
+            )),
+        );
+    }
+    let hp = halloc(process, 2 * size);
+    binary_to_list(
         c_p,
-        reg,
         i,
         process,
-        crate::bif_table::BIF_ERLANG_BINARY_TO_LIST_1,
-        1,
-        (bin, byte_start, bit_offset, size),
+        hp,
         Term::NIL,
+        base,
         size,
+        bitoffs,
+        reds_left,
+        one_chunk,
     )
 }
 
@@ -155,13 +157,14 @@ pub(crate) extern "C" fn binary_to_list_3(c_p: *mut ProcessHeader, reg: *mut u64
         return 0;
     };
     process.heap.note_bif_entry();
-    let [bin, start, stop] = crate::bif_table::bif_args::<3>(reg);
-    let Some((bits, byte_start, bit_offset)) = bitstring_source(bin) else {
+    let [bin, start_arg, stop_arg] = crate::bif_table::bif_args::<3>(reg);
+    let Ok(view) = BinRef::try_from(bin) else {
         return bif_badarg(c_p);
     };
-    // term_to_Uint: a non-negative small integer.
-    let to_uint = |term: Term| term.as_small().and_then(|n| usize::try_from(n).ok());
-    let (Some(start), Some(stop)) = (to_uint(start), to_uint(stop)) else {
+    let offset = view.start_bit();
+    let bits = view.bit_len();
+    let base = view.window().as_ptr();
+    let (Some(start), Some(stop)) = (term_to_uint(start_arg), term_to_uint(stop_arg)) else {
         return bif_badarg(c_p);
     };
     if bits % 8 != 0 {
@@ -174,16 +177,32 @@ pub(crate) extern "C" fn binary_to_list_3(c_p: *mut ProcessHeader, reg: *mut u64
     if size == 0 {
         return crate::native_hooks::raw(Term::NIL);
     }
-    binary_to_list_checked(
+    let (reds_left, one_chunk, yield_now) = one_chunk_of(process, size);
+    if yield_now {
+        return bif_ret(
+            c_p,
+            i,
+            Err(erts_bif_yield(
+                process,
+                crate::bif_table::BIF_ERLANG_BINARY_TO_LIST_3,
+                &[bin, start_arg, stop_arg],
+            )),
+        );
+    }
+    let extracted = stop - start + 1;
+    let base = base.wrapping_add(offset / 8).wrapping_add(start - 1);
+    let hp = halloc(process, 2 * extracted);
+    binary_to_list(
         c_p,
-        reg,
         i,
         process,
-        crate::bif_table::BIF_ERLANG_BINARY_TO_LIST_3,
-        3,
-        (bin, byte_start + start - 1, bit_offset, stop - start + 1),
+        hp,
         Term::NIL,
-        size,
+        base,
+        extracted,
+        offset % 8,
+        reds_left,
+        one_chunk,
     )
 }
 
@@ -199,39 +218,50 @@ pub(crate) extern "C" fn bitstring_to_list_1(
     };
     process.heap.note_bif_entry();
     let [bin] = crate::bif_table::bif_args::<1>(reg);
-    let Some((size, byte_start, bit_offset)) = bitstring_source(bin) else {
+    let Ok(view) = BinRef::try_from(bin) else {
         return bif_badarg(c_p);
     };
-    if size == 0 {
+    let base = view.window().as_ptr();
+    let offset = view.start_bit();
+    let bits = view.bit_len();
+    if bits == 0 {
         return crate::native_hooks::raw(Term::NIL);
     }
-    // One cell per byte, plus one more for the trailing bits if any.
-    let cells = size.div_ceil(8);
-    let tail_bits = size % 8;
-    let tail = if tail_bits == 0 {
-        Term::NIL
+    let cells = bits.div_ceil(8);
+    let (reds_left, one_chunk, yield_now) = one_chunk_of(process, cells);
+    if yield_now {
+        return bif_ret(
+            c_p,
+            i,
+            Err(erts_bif_yield(
+                process,
+                crate::bif_table::BIF_ERLANG_BITSTRING_TO_LIST_1,
+                &[bin],
+            )),
+        );
+    }
+    let tail_bits = bits % 8;
+    let (hp, tail) = if tail_bits == 0 {
+        (halloc(process, 2 * cells), Term::NIL)
     } else {
-        // The trailing bits are a bitstring of their own, in the last cell.
-        let mut heap = ProcessHeapHandle(&mut process.heap);
-        let mut builder = TermBuilder::new(&mut heap);
-        let cell = builder
-            .sub_binary(bin, size - tail_bits, tail_bits)
-            .and_then(|last| builder.cons(last, Term::NIL));
-        match cell {
-            Ok(cell) => cell,
-            Err(_) => return bif_ret(c_p, i, Err(system_limit())),
-        }
+        let mut hp = halloc(process, heap_bits_size(tail_bits) + 2 * cells);
+        let last = write_heap_bitstring(hp, view.window(), offset + bits - tail_bits, tail_bits);
+        hp = hp.wrapping_add(heap_bits_size(tail_bits));
+        let tail = cons_at(hp, last, Term::NIL);
+        hp = hp.wrapping_add(2);
+        (hp, tail)
     };
-    binary_to_list_checked(
+    binary_to_list(
         c_p,
-        reg,
         i,
         process,
-        crate::bif_table::BIF_ERLANG_BITSTRING_TO_LIST_1,
-        1,
-        (bin, byte_start, bit_offset, size / 8),
+        hp,
         tail,
-        cells,
+        base.wrapping_add(offset / 8),
+        bits / 8,
+        offset % 8,
+        reds_left,
+        one_chunk,
     )
 }
 
@@ -277,66 +307,37 @@ pub(crate) extern "C" fn split_binary_2(c_p: *mut ProcessHeader, reg: *mut u64, 
     }
 }
 
-/// The tail shared by `binary_to_list_1` and `_3`: the one-chunk decision and the
-/// `ERTS_BIF_YIELD1/3` of a call that gets too few reductions.
-#[allow(clippy::too_many_arguments)]
-fn binary_to_list_checked(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-    process: &mut crate::Process,
-    bif_number: usize,
-    arity: usize,
-    (bin, source_start, bit_offset, count): (Term, usize, usize, usize),
-    tail: Term,
-    size: usize,
-) -> u64 {
-    // `size` is what the C code's decision below measures: the whole binary's byte size.
-    let mut reds_left = process.heap.abi.fcalls.max(0) as usize;
-    let mut one_chunk = size < reds_left.saturating_mul(B2L_BYTES_PER_REDUCTION);
-    if !one_chunk && size < B2L_MIN_EXEC_REDS * B2L_BYTES_PER_REDUCTION {
-        if reds_left <= B2L_RESCHED_REDS {
-            // ERTS_BIF_YIELD1/3: ERTS_VBUMP_ALL_REDS, then BIF_TRAP to the BIF itself.
-            crate::bif_traps::vbump_all_reds(process);
-            let args = crate::bif_table::bif_arg_vec(reg, arity);
-            let trap = bif_trap(crate::bif_table::trap_export(bif_number), args);
-            return bif_ret(c_p, i, Err(trap));
-        }
-        one_chunk = true;
-        reds_left = B2L_MIN_EXEC_REDS;
-    }
-    binary_to_list(
-        c_p,
-        i,
-        process,
-        B2lState::new(bin, source_start, bit_offset, count, tail),
-        reds_left,
-        one_chunk,
-    )
-}
-
 /// `binary_to_list`: the whole list in one chunk, or the first chunk of a trapped fill.
 // Port of erts/emulator/beam/binary.c (binary_to_list), OTP-29.1.1.
+#[allow(clippy::too_many_arguments)]
 fn binary_to_list(
     c_p: *mut ProcessHeader,
     i: u64,
     process: &mut crate::Process,
-    mut walk: B2lState,
+    hp: *mut u64,
+    tail: Term,
+    bytes: *const u8,
+    size: usize,
+    bitoffs: usize,
     reds_left: usize,
     one_chunk: bool,
 ) -> u64 {
     if one_chunk {
-        // BUMP_REDS((size - 1)/ERTS_B2L_BYTES_PER_REDUCTION + 1) before the fill.
-        return match chunk_locked(process, &mut walk, usize::MAX) {
-            Ok(Some(value)) => crate::native_hooks::raw(value),
-            Ok(None) => unreachable!("an unbounded chunk finishes the list"),
-            Err(error) => bif_ret(c_p, i, Err(error)),
-        };
+        bump_reds(process, b2l_bump_reds(size));
+        let res = erts_bin_bytes_to_list(tail, hp as usize, bytes as usize, size, bitoffs);
+        return crate::native_hooks::raw(res);
     }
-    let Some(mref) = create_state(process, walk) else {
-        return bif_ret(c_p, i, Err(system_limit()));
+    let sp = ErtsB2LState {
+        res: tail,
+        hp: hp as usize,
+        bytes: bytes as usize,
+        size,
+        bitoffs,
     };
-    binary_to_list_chunk(c_p, i, process, mref, reds_left, false)
+    match create_trap_state(process, sp, ERTS_B2L_STATE_SIZE) {
+        Ok(mref) => binary_to_list_chunk(c_p, i, process, mref, reds_left, false),
+        Err(error) => bif_ret(c_p, i, Err(error)),
+    }
 }
 
 /// `erts_internal:binary_to_list_continue/1`.
@@ -351,7 +352,7 @@ pub(crate) extern "C" fn binary_to_list_continue_1(
     };
     process.heap.note_bif_entry();
     let [mref] = crate::bif_table::bif_args::<1>(reg);
-    let reds_left = process.heap.abi.fcalls.max(0) as usize;
+    let reds_left = bif_reds_left(process);
     binary_to_list_chunk(c_p, i, process, mref, reds_left, true)
 }
 
@@ -365,26 +366,34 @@ fn binary_to_list_chunk(
     reds_left: usize,
     gc_disabled: bool,
 ) -> u64 {
-    let size = reds_left
+    let mut size = reds_left
         .saturating_add(1)
         .saturating_mul(B2L_BYTES_PER_REDUCTION);
-    let stepped = mref
-        .with_magic_payload_mut::<B2lHolder, _>(|holder| {
-            let walk = &mut holder.0;
-            chunk_locked(process, walk, size)
-        })
-        .unwrap_or_else(|| Err(badarg()));
+    let stepped = mref.with_magic_payload_mut::<B2lHolder, _>(|holder| {
+        let sp = &mut holder.0;
+        if size > sp.size {
+            size = sp.size;
+        }
+        let bytes = (sp.bytes as *const u8).wrapping_add(sp.size - size) as usize;
+        bump_reds(process, b2l_bump_reds(size));
+        sp.res = erts_bin_bytes_to_list(sp.res, sp.hp, bytes, size, sp.bitoffs);
+        sp.size -= size;
+        sp.hp = (sp.hp as *mut u64).wrapping_add(2 * size) as usize;
+        sp.size == 0
+    });
     match stepped {
-        Ok(None) => {
+        Some(false) => {
             if !gc_disabled {
                 process.set_gc_enabled(false);
             }
             let trap = bif_trap(binary_to_list_continue_export(), vec![mref]);
             bif_ret(c_p, i, Err(trap))
         }
-        Ok(Some(value)) => {
+        Some(true) => {
+            let value = mref
+                .with_magic_payload_mut::<B2lHolder, _>(|holder| holder.0.res)
+                .unwrap_or(Term::NIL);
             if gc_disabled && process.erts_set_gc_state_enable() {
-                // ERTS_BIF_PREP_YIELD_RETURN: ERTS_VBUMP_ALL_REDS, then bif_return_trap.
                 crate::bif_traps::vbump_all_reds(process);
                 let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
                 let trap = bif_trap(
@@ -395,36 +404,8 @@ fn binary_to_list_chunk(
             }
             crate::native_hooks::raw(value)
         }
-        Err(error) => bif_ret(c_p, i, Err(error)),
+        None => bif_ret(c_p, i, Err(crate::natives::bif::badarg())),
     }
-}
-
-/// `BUMP_REDS` of the bytes in the chunk, then `erts_bin_bytes_to_list` from the end.
-fn chunk_locked(
-    process: &mut crate::Process,
-    walk: &mut B2lState,
-    size: usize,
-) -> Result<Option<Term>, crate::VmError> {
-    let mut heap = ProcessHeapHandle(&mut process.heap);
-    let (value, used) = walk.step(&mut heap, size).map_err(|_| system_limit())?;
-    // `(size - 1)/ERTS_B2L_BYTES_PER_REDUCTION + 1` in unsigned arithmetic, kept in an `int`: an
-    // empty chunk (only the trailing bits of a bitstring) wraps to 0.
-    let reds = ((used as u64).wrapping_sub(1) / B2L_BYTES_PER_REDUCTION as u64 + 1) as i32 as usize;
-    let mut call = BifCall::default();
-    let mut ctx = Ctx::with_fcalls(&mut heap, &mut call);
-    ctx.charge_reductions(reds);
-    Ok(value)
-}
-
-/// `erts_create_magic_binary(sizeof(ErtsB2LState))` + `erts_mk_magic_ref`.
-fn create_state(process: &mut crate::Process, walk: B2lState) -> Option<Term> {
-    let state: MagicBin = MagicBin::with_erts_payload_size_and_refn(
-        B2lHolder::new(walk),
-        ERTS_B2L_STATE_SIZE,
-        arinsal_sched::unique::next_ref_words(),
-    );
-    let mut heap = ProcessHeapHandle(&mut process.heap);
-    TermBuilder::new(&mut heap).magic_ref(state).ok()
 }
 
 fn system_limit() -> crate::VmError {

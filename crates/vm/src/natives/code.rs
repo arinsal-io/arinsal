@@ -1908,26 +1908,6 @@ mod tests {
         }
     }
 
-    fn zero_coverage_counts(term: &OwnedTerm) -> OwnedTerm {
-        match term {
-            OwnedTerm::Tuple(items)
-                if items.len() == 2
-                    && matches!(items[0], OwnedTerm::Tuple(_) | OwnedTerm::Int(_))
-                    && matches!(items[1], OwnedTerm::Int(_) | OwnedTerm::Atom(_)) =>
-            {
-                OwnedTerm::Tuple(vec![items[0].clone(), OwnedTerm::Int(0)])
-            }
-            OwnedTerm::Tuple(items) => {
-                OwnedTerm::Tuple(items.iter().map(zero_coverage_counts).collect())
-            }
-            OwnedTerm::List { elems, tail } => OwnedTerm::List {
-                elems: elems.iter().map(zero_coverage_counts).collect(),
-                tail: Box::new(zero_coverage_counts(tail)),
-            },
-            _ => term.clone(),
-        }
-    }
-
     fn value(vm: &mut Vm, module: &str) -> OwnedTerm {
         // Through a scheduler, which runs the module's native code: a module loaded by
         // `prepare_loading` has no interpreter form to run.
@@ -2017,11 +1997,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        // BeamAsm native execution currently skips interpreter coverage probes.
-        assert_eq!(
-            zero_coverage_counts(&actual),
-            zero_coverage_counts(&expected)
-        );
+        similar_asserts::assert_eq!(actual, expected);
     }
 
     #[test]
@@ -2069,11 +2045,7 @@ mod tests {
         )
         .unwrap();
         let actual = to_owned(make_tuple(&mut process, &[line, cover_id]).unwrap()).unwrap();
-        // BeamAsm native execution currently skips interpreter coverage probes.
-        assert_eq!(
-            zero_coverage_counts(&actual),
-            zero_coverage_counts(&expected)
-        );
+        similar_asserts::assert_eq!(actual, expected);
         assert_eq!(
             to_owned(reset_coverage(crate::atom_cache::put(module)).unwrap()).unwrap(),
             OwnedTerm::Atom("ok".into())
@@ -2167,11 +2139,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        // BeamAsm native execution currently skips interpreter coverage probes.
-        assert_eq!(
-            zero_coverage_counts(&actual),
-            zero_coverage_counts(&expected)
-        );
+        similar_asserts::assert_eq!(actual, expected);
         assert!(coverage_mode_from(crate::atom_cache::put("unknown_mode")).is_none());
     }
 

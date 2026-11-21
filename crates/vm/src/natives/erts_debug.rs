@@ -363,8 +363,10 @@ pub(crate) fn check_monitor_long_schedule(
     {
         // `erts_find_function_from_pc(start_time_i)` and `erts_find_function_from_pc(c_p->i)`.
         let mfa = |pc: usize| {
-            crate::beamasm_integration::native_function_for_pc(pc)
-                .map(|f| (f.module, f.function, f.arity))
+            crate::native_bridge::with_native_function_at(pc, |f| {
+                (!f.fragment).then_some((f.module, f.function, f.arity))
+            })
+            .flatten()
         };
         let mfas = [mfa(start_time_i), mfa(i)];
         after_schedule_mfa(process, diff as u64 * 1_000_000, mfas);

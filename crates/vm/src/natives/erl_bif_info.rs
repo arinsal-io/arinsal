@@ -683,7 +683,7 @@ pub(crate) extern "C" fn fun_info_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
     let Some(view) = arinsal_term::raw::fun_view(fun) else {
         return crate::natives::bif::bif_badarg(c_p);
     };
-    let Some(key) = what.as_atom().and_then(|atom| global_atoms().text(atom)) else {
+    let Some(key) = what.as_atom() else {
         return crate::natives::bif::bif_badarg(c_p);
     };
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
@@ -706,7 +706,7 @@ fn fun_info_value(
     process: &mut Process,
     fun: Term,
     view: &arinsal_term::FunRef<'_>,
-    key: &str,
+    key: arinsal_term::Atom,
 ) -> Result<Option<Term>, VmError> {
     use arinsal_term::FunRef;
     // erts_get_fun_mfa(fe, erts_active_code_ix()) for a local fun, the export's MFA otherwise;
@@ -724,22 +724,22 @@ fn fun_info_value(
     let small = |value: i64| Term::small(value).ok_or_else(system_limit);
     let mut heap = HeapReservation::new(&mut process.heap, 0).map_err(|_| system_limit())?;
     let value = match (view, key) {
-        (_, "type") => atom(if local { "local" } else { "external" }),
+        (_, atoms::TYPE) => Term::atom(if local { atoms::LOCAL } else { atoms::EXTERNAL }),
         // erts_init_process_id for a local fun: set by erl_first_process_otp before any
         // process runs.
-        (FunRef::Local { .. }, "pid") => process
+        (FunRef::Local { .. }, atoms::PID) => process
             .runtime
             .and_then(|runtime| runtime.init_process_id.get().copied())
             .and_then(|pid| pid.to_term())
             .expect("erts_init_process_id is set before any process runs"),
-        (_, "module") => Term::atom(module),
-        (FunRef::Local { entry, .. }, "new_index") => small(i64::from(entry.index))?,
-        (FunRef::Local { entry, .. }, "new_uniq") => TermBuilder::new(&mut heap)
+        (_, atoms::MODULE) => Term::atom(module),
+        (FunRef::Local { entry, .. }, atoms::NEW_INDEX) => small(i64::from(entry.index))?,
+        (FunRef::Local { entry, .. }, atoms::NEW_UNIQ) => TermBuilder::new(&mut heap)
             .binary(&entry.uniq)
             .map_err(|_| system_limit())?,
-        (FunRef::Local { entry, .. }, "index") => small(i64::from(entry.old_index))?,
-        (FunRef::Local { entry, .. }, "uniq") => small(i64::from(entry.old_uniq))?,
-        (FunRef::Local { free_vars, .. }, "env") => {
+        (FunRef::Local { entry, .. }, atoms::INDEX) => small(i64::from(entry.old_index))?,
+        (FunRef::Local { entry, .. }, atoms::UNIQ) => small(i64::from(entry.old_uniq))?,
+        (FunRef::Local { free_vars, .. }, atoms::ENV) => {
             let mut list = Term::NIL;
             for &word in free_vars.iter().rev() {
                 list = TermBuilder::new(&mut heap)
@@ -748,14 +748,20 @@ fn fun_info_value(
             }
             list
         }
-        (FunRef::Local { .. }, "refc") => small(1)?,
-        (FunRef::Export { .. }, "pid" | "new_index" | "new_uniq" | "index" | "uniq" | "refc") => {
-            undefined
-        }
-        (FunRef::Export { .. }, "env") => Term::NIL,
-        (_, "arity") => small(i64::from(fun.fun_arity().unwrap_or(0)))?,
+        (FunRef::Local { .. }, atoms::REFC) => small(1)?,
+        (
+            FunRef::Export { .. },
+            atoms::PID
+            | atoms::NEW_INDEX
+            | atoms::NEW_UNIQ
+            | atoms::INDEX
+            | atoms::UNIQ
+            | atoms::REFC,
+        ) => undefined,
+        (FunRef::Export { .. }, atoms::ENV) => Term::NIL,
+        (_, atoms::ARITY) => small(i64::from(fun.fun_arity().unwrap_or(0)))?,
         // Name must be `[]` for unloaded funs.
-        (_, "name") => name.unwrap_or(Term::NIL),
+        (_, atoms::NAME) => name.unwrap_or(Term::NIL),
         _ => return Ok(None),
     };
     Ok(Some(value))

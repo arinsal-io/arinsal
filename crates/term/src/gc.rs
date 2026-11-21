@@ -1149,6 +1149,9 @@ impl ProcessHeap {
     pub fn begin_detached(&mut self) {
         self.owners.detached = Some(Box::new(VecHeap::new()));
         self.detached = true;
+        // `HAllocX` tests `!HEAP_START(p)` (erl_vm.h:157). Clearing `c_p->heap` sends the
+        // fast path to `erts_heap_alloc` without loading an Arinsal-only flag.
+        self.abi.heap = std::ptr::null_mut();
     }
 
     /// Whether allocations currently go to the detached heap.
@@ -1160,6 +1163,7 @@ impl ProcessHeap {
     pub fn end_detached(&mut self) {
         self.detached = false;
         self.owners.detached = None;
+        self.refresh_native_heap_bounds();
     }
 
     /// Total words in the contiguous young heap and stack allocation.

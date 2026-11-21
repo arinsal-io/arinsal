@@ -10,10 +10,11 @@ pub(crate) fn erts_get_fun_mfa(entry: &FunEntry) -> Option<ErtsCodeMfa> {
     if address == arinsal_term::beam_unloaded_fun() {
         return None;
     }
-    let native = crate::beamasm_integration::native_function_for_pc(address)?;
+    let mfa = crate::native_bridge::erts_find_function_from_pc(address)?;
+    let (module, function, arity) = crate::raw::beam_common_ffi::code_mfa(mfa as u64)?;
     Some(ErtsCodeMfa {
-        module: Term::atom(native.module_atom).tagged_word(),
-        function: Term::atom(native.function_atom).tagged_word(),
-        arity: usize::from(native.arity),
+        module: Term::atom(module).tagged_word(),
+        function: Term::atom(function).tagged_word(),
+        arity: arity as usize,
     })
 }

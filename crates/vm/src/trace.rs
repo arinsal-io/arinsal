@@ -4214,7 +4214,9 @@ pub(crate) fn running_mfa(process: &mut Process, subject: Pid) -> Result<Option<
     let mut current = process.heap.abi.current as *const arinsal_term::ErtsCodeMfa;
     if current.is_null() {
         // `if (!p->current) p->current = erts_find_function_from_pc(p->i)`
-        if let Some(mfa) = find_function_from_pc(process.heap.abi.i as usize) {
+        if let Some(mfa) =
+            crate::native_bridge::erts_find_function_from_pc(process.heap.abi.i as usize)
+        {
             process.heap.abi.current = mfa.cast();
             current = mfa;
         }
@@ -4232,22 +4234,6 @@ pub(crate) fn running_mfa(process: &mut Process, subject: Pid) -> Result<Option<
         return Ok(None);
     };
     running_mfa_tuple(process, Term::atom(module), Term::atom(function), arity)
-}
-
-/// `erts_find_function_from_pc(pc)`: `&ErtsCodeInfo.mfa` of the function containing `pc`, or
-/// NULL for a global assembler fragment (`beam_bif_export_trap`).
-// Port of erts/emulator/beam/beam_ranges.c (`erts_find_function_from_pc`), OTP-29.1.1.
-fn find_function_from_pc(pc: usize) -> Option<*const arinsal_term::ErtsCodeMfa> {
-    crate::native_bridge::with_native_function_at(pc, |function| {
-        if function.fragment {
-            return None;
-        }
-        Some(
-            (function.start - std::mem::size_of::<arinsal_term::ErtsCodeMfa>())
-                as *const arinsal_term::ErtsCodeMfa,
-        )
-    })
-    .flatten()
 }
 
 fn running_mfa_from_names(

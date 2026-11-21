@@ -1,22 +1,6 @@
 use arinsal_difftest::RefErl;
 use arinsal_etf::OwnedTerm;
 
-fn zero_coverage_counts(term: &OwnedTerm) -> OwnedTerm {
-    match term {
-        OwnedTerm::Tuple(items) if items.len() == 2 && matches!(items[1], OwnedTerm::Int(_)) => {
-            OwnedTerm::Tuple(vec![items[0].clone(), OwnedTerm::Int(0)])
-        }
-        OwnedTerm::Tuple(items) => {
-            OwnedTerm::Tuple(items.iter().map(zero_coverage_counts).collect())
-        }
-        OwnedTerm::List { elems, tail } => OwnedTerm::List {
-            elems: elems.iter().map(zero_coverage_counts).collect(),
-            tail: Box::new(zero_coverage_counts(tail)),
-        },
-        _ => term.clone(),
-    }
-}
-
 #[test]
 fn code_bifs_coverage_support_matches_otp() {
     let Ok(reference) = RefErl::start() else {
@@ -101,11 +85,7 @@ fn code_bifs_function_counters_match_otp_through_vm_dispatch() {
         &[&beam],
         "begin code:set_coverage_mode(function_counters),code_bifs_dispatch_cov:run(),code:get_coverage(function,code_bifs_dispatch_cov) end",
     );
-    // BeamAsm native execution currently skips interpreter coverage probes.
-    similar_asserts::assert_eq!(
-        zero_coverage_counts(&actual),
-        zero_coverage_counts(&expected)
-    );
+    similar_asserts::assert_eq!(actual, expected);
     assert_ne!(expected, OwnedTerm::Nil);
 }
 
@@ -139,9 +119,5 @@ fn code_bifs_line_counters_match_otp_through_vm_dispatch() {
         &[&beam],
         "begin code:set_coverage_mode(line_counters),code_bifs_dispatch_line_cov:run(a),{code:get_coverage(line,code_bifs_dispatch_line_cov),code:get_coverage(cover_id_line,code_bifs_dispatch_line_cov)} end",
     );
-    // BeamAsm native execution currently skips interpreter coverage probes.
-    similar_asserts::assert_eq!(
-        zero_coverage_counts(&actual),
-        zero_coverage_counts(&expected)
-    );
+    similar_asserts::assert_eq!(actual, expected);
 }
