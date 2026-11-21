@@ -7,16 +7,45 @@ use arinsal_arith::{ArithError, ArithResult};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{Term, exc};
 
+/// `HeapFragOnlyAlloc`: every allocation goes to a new heap fragment, never to HTOP.
+///
+/// The JIT calls the erl_arith.c entries and the guard BIFs with `emit_enter_runtime`
+/// without `Update::eHeap`: its HTOP register is not written back to `c_p->htop` and is not
+/// reloaded afterwards, so an allocation at `c_p->htop` would be overwritten by the next
+/// heap build of the generated code.
+// Port of erts/emulator/beam/erl_vm.h:219-224 (HeapFragOnlyAlloc) and
+// erts/emulator/beam/erl_arith.c:43-53 (maybe_shrink), OTP-29.1.1.
+pub(crate) struct FragmentOnlyHeap<'a>(pub(crate) &'a mut arinsal_term::ProcessHeap);
+
+impl arinsal_term::HeapAlloc for FragmentOnlyHeap<'_> {
+    fn alloc(&mut self, words: usize) -> Option<*mut u64> {
+        arinsal_term::HeapAlloc::alloc_fragment_only(self.0, words)
+    }
+
+    fn shrink_fragment_tail(&mut self, start: *mut u64, allocated: usize, used: usize) {
+        arinsal_term::HeapAlloc::shrink_fragment_tail(self.0, start, allocated, used)
+    }
+
+    fn retain_binary(&mut self, binary: std::sync::Arc<arinsal_term::RefcBinary>) {
+        arinsal_term::HeapAlloc::retain_binary(self.0, binary)
+    }
+
+    fn link_node(&mut self, thing: *mut u64, node: arinsal_term::Node) {
+        arinsal_term::HeapAlloc::link_node(self.0, thing, node)
+    }
+}
+
 /// Applies an arithmetic operation to a process heap and records its erts failure words.
-// erl_arith.c allocates its results with HAlloc: the young heap, or a heap fragment
-// (erts_heap_alloc, utils.c) when it is full, so a result never fails for lack of heap.
+// erl_arith.c allocates every result with HeapFragOnlyAlloc (erts_heap_alloc with 512
+// extra words, utils.c) and trims it with maybe_shrink, so a result never fails for lack
+// of heap and never touches HTOP.
 fn arithmetic(
     process: &mut Process,
     operation: &str,
     args: &[Term],
-    f: impl FnOnce(&mut crate::ProcessHeapHandle<'_>) -> ArithResult,
+    f: impl FnOnce(&mut FragmentOnlyHeap<'_>) -> ArithResult,
 ) -> u64 {
-    let result = f(&mut crate::ProcessHeapHandle(&mut process.heap));
+    let result = f(&mut FragmentOnlyHeap(&mut process.heap));
     let charge = arinsal_arith::reduction_charge(operation, args);
     process.heap.abi.fcalls = process
         .heap
@@ -52,11 +81,8 @@ fn mixed_plus(process: &mut Process, arg1: Term, arg2: Term) -> u64 {
 }
 
 fn mixed_times(process: &mut Process, arg1: Term, arg2: Term) -> u64 {
-    let (result, charge) = arinsal_arith::mul_with_charge(
-        arg1,
-        arg2,
-        &mut crate::ProcessHeapHandle(&mut process.heap),
-    );
+    let (result, charge) =
+        arinsal_arith::mul_with_charge(arg1, arg2, &mut FragmentOnlyHeap(&mut process.heap));
     process.heap.abi.fcalls = process
         .heap
         .abi
@@ -151,11 +177,8 @@ pub extern "C" fn erts_int_div_rem(
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
     );
-    let (result, charge) = arinsal_arith::integer_div_rem(
-        arg1,
-        arg2,
-        &mut crate::ProcessHeapHandle(&mut process.heap),
-    );
+    let (result, charge) =
+        arinsal_arith::integer_div_rem(arg1, arg2, &mut FragmentOnlyHeap(&mut process.heap));
     process.heap.abi.fcalls = process
         .heap
         .abi
@@ -302,7 +325,7 @@ pub extern "C" fn erts_mul_add(
             arg1,
             arg2,
             arg3,
-            &mut crate::ProcessHeapHandle(&mut process.heap),
+            &mut FragmentOnlyHeap(&mut process.heap),
         );
         let charge = arinsal_arith::mul_add_reduction_charge(arg1, arg2);
         process.heap.abi.fcalls = process
@@ -541,6 +564,47 @@ mod tests {
             tail: Box::new(arinsal_etf::OwnedTerm::Nil),
         };
         similar_asserts::assert_eq!(actual, expected);
+    }
+
+    /// erl_arith.c results come from HeapFragOnlyAlloc: HTOP does not move and the bignum
+    /// lives in a heap fragment. The JIT does not sync its HTOP register around these calls,
+    /// so a result at HTOP was overwritten by the next `put_tuple2` (the `{Self, _}` tuple
+    /// that made `size_object` spin during boot on x86).
+    #[test]
+    fn arithmetic_results_never_move_htop() {
+        let mut process = Process::new();
+        let big = {
+            let mut heap = crate::ProcessHeapHandle(&mut process.heap);
+            arinsal_term::TermBuilder::new(&mut heap)
+                .int_from_i128((1_i128 << 100) + 123)
+                .unwrap()
+        };
+        let big = crate::native_hooks::raw(big);
+        let small = crate::native_hooks::raw(Term::small(-1).unwrap());
+        let two = crate::native_hooks::raw(Term::small(2).unwrap());
+        let htop = process.heap.abi.htop;
+        let fragments = process.heap.fragment_count();
+        let results = [
+            erts_mixed_plus(process.native_header(), big, two),
+            erts_mixed_minus(process.native_header(), big, two),
+            erts_mixed_times(process.native_header(), big, two),
+            erts_mixed_div(process.native_header(), big, two),
+            erts_band(process.native_header(), big, small),
+            erts_bor(process.native_header(), big, two),
+            erts_bxor(process.native_header(), big, two),
+            erts_bnot(process.native_header(), big),
+            erts_bsl(process.native_header(), big, two),
+            erts_bsr(process.native_header(), big, two),
+            erts_unary_minus(process.native_header(), big),
+            crate::beam_jit_common::beam_jit_int128_to_big(process.native_header(), 0, 0, 1),
+        ];
+        assert_eq!(process.heap.abi.htop, htop);
+        assert!(process.heap.fragment_count() > fragments);
+        for result in results {
+            let term = crate::native_hooks::from_raw(result);
+            assert!(!term.is_immed(), "{result:#x}");
+            assert!(process.heap.owns_term(term), "{result:#x}");
+        }
     }
 
     fn own(bits: u64) -> arinsal_etf::OwnedTerm {

@@ -21,7 +21,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use arinsal_bifs::BifError;
 use arinsal_etf::OwnedTerm as O;
 use arinsal_term::MagicBin;
 use socket2::{Domain, MsgHdr, Protocol, SockAddr, Socket, Type};
@@ -32,8 +31,27 @@ mod esock_descriptor;
 mod lifecycle;
 #[cfg(test)]
 mod lifecycle_tests;
+mod nifs;
 mod options;
 mod raw;
+
+pub use nifs::prim_socket_nif_init;
+
+/// A NIF failure: `badarg`, or `enif_raise_exception` with `Raise`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Fail {
+    /// `enif_make_badarg`.
+    Badarg,
+    /// `enif_raise_exception`.
+    Raise(O),
+}
+
+impl Fail {
+    /// `BIF_ERROR(c_p, BADARG)`.
+    pub const BADARG: Fail = Fail::Badarg;
+}
+
+pub(crate) type BifError = Fail;
 use esock_descriptor::{ESOCK_DESCRIPTOR_SIZE, ESockDescriptor, INVALID_SOCKET};
 pub(crate) use esock_descriptor::{
     RECV_BUFFER_SIZE_DEFAULT, RECV_CTRL_BUFFER_SIZE_DEFAULT, SEND_CTRL_BUFFER_SIZE_DEFAULT,
@@ -1358,7 +1376,7 @@ fn essio_sendmsg(h: &Sock, send_ref: &O, message: &O, flags: i32, iov: &O) -> Re
     if let Some(ctrl) = field(message, "ctrl") {
         match list(ctrl) {
             Some([]) => {}
-            Some(_) => return Err(BifError::Unsupported("ancillary send control messages")),
+            Some(_) => return Err(crate::notsup()),
             None => return Ok(invalid("ctrl")),
         }
     }
@@ -3093,64 +3111,11 @@ pub(super) fn dispatch(name: &str, args: &[O]) -> Result<O, BifError> {
     }
 }
 
-/// The `prim_socket` NIF table: name, arity and whether the entry is flagged
-/// `ERL_NIF_DIRTY_JOB_IO_BOUND`, in the order erts declares them.
-pub(crate) const NIF_FUNCS: [(&str, u8, bool); 40] = [
-    ("nif_info", 0, false),
-    ("nif_info", 1, false),
-    ("nif_supports", 0, false),
-    ("nif_supports", 1, false),
-    ("nif_command", 1, false),
-    ("nif_open", 2, false),
-    ("nif_open", 4, false),
-    ("nif_bind", 2, false),
-    ("nif_bind", 3, false),
-    ("nif_connect", 1, false),
-    ("nif_connect", 3, false),
-    ("nif_listen", 2, false),
-    ("nif_accept", 2, false),
-    ("nif_peeloff", 2, false),
-    ("nif_send", 4, false),
-    ("nif_sendto", 5, false),
-    ("nif_sendmsg", 5, false),
-    ("nif_sendmmsg", 4, false),
-    ("nif_sendv", 3, false),
-    ("nif_sendfile", 5, true),
-    ("nif_sendfile", 4, true),
-    ("nif_sendfile", 1, true),
-    ("nif_recv", 4, false),
-    ("nif_recvfrom", 4, false),
-    ("nif_recvmsg", 5, false),
-    ("nif_recvmmsg", 6, false),
-    ("nif_close", 1, false),
-    ("nif_shutdown", 2, false),
-    ("nif_setopt", 5, false),
-    ("nif_getopt", 3, false),
-    ("nif_getopt", 5, false),
-    ("nif_sockname", 1, false),
-    ("nif_socknames", 2, false),
-    ("nif_peername", 1, false),
-    ("nif_peernames", 2, false),
-    ("nif_ioctl", 2, true),
-    ("nif_ioctl", 3, true),
-    ("nif_ioctl", 4, true),
-    ("nif_cancel", 3, false),
-    ("nif_finalize_close", 1, true),
-];
-
-/// Whether the `prim_socket` NIF `name/arity` runs on a dirty IO scheduler.
-pub(crate) fn dirty_io(name: &str, arity: u8) -> bool {
-    NIF_FUNCS
-        .iter()
-        .any(|(entry, entry_arity, dirty)| *dirty && *entry == name && *entry_arity == arity)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{BlockingReactor, set_reactor};
-    use arinsal_bifs::{Ctx, ProcessHeapHandle};
-    use arinsal_term::{ProcessHeap, from_owned, to_owned};
+    use arinsal_term::{ProcessHeap, Term, from_owned, to_owned};
     use std::os::fd::IntoRawFd;
     use std::process::Command;
     use std::time::Duration;
@@ -3161,7 +3126,7 @@ mod tests {
         O::Ref {
             node: "nonode@nohost".into(),
             creation: 0,
-            ids: vec![id],
+            ids: vec![id, 0, 0],
         }
     }
 
@@ -3213,8 +3178,35 @@ mod tests {
         assert_eq!(parts[0], atom("ok"), "{value:?}");
         parts[1].clone()
     }
+    fn library() -> &'static arinsal_nif::NifLibrary {
+        static LIBRARY: std::sync::OnceLock<arinsal_nif::NifLibrary> = std::sync::OnceLock::new();
+        LIBRARY.get_or_init(|| {
+            let library = arinsal_nif::static_nif_image(prim_socket_nif_init(), "prim_socket")
+                .unwrap()
+                .commit(Term::NIL)
+                .unwrap();
+            library.commit_standalone_types();
+            library
+        })
+    }
+
+    fn call_static(heap: &mut ProcessHeap, name: &str, terms: &[Term]) -> Term {
+        let function = (0..)
+            .map_while(|index| library().function(index))
+            .find(|function| function.name == name && function.arity as usize == terms.len())
+            .unwrap_or_else(|| panic!("prim_socket:{name}/{}", terms.len()));
+        function.call(heap, terms)
+    }
+
     fn invoke(op: &str, args: &[O]) -> O {
-        dispatch(op, args).unwrap_or_else(|error| panic!("{op} {args:?}: {error:?}"))
+        let mut heap = ProcessHeap::with_words(8192);
+        let terms: Vec<_> = args
+            .iter()
+            .map(|arg| from_owned(arg, &mut heap).unwrap())
+            .collect();
+        let result = call_static(&mut heap, op, &terms);
+        assert!(!result.is_non_value(), "{op} {args:?} raised");
+        to_owned(result).unwrap()
     }
     fn close_socket(socket: &O) {
         assert_eq!(
@@ -3284,21 +3276,20 @@ mod tests {
 
     fn invoke_bif(module: &str, op: &str, args: &[O]) -> O {
         let mut heap = ProcessHeap::with_words(2048);
-        let mut alloc = ProcessHeapHandle(&mut heap);
         let terms = args
             .iter()
             .map(|arg| {
-                from_owned(arg, &mut alloc)
+                from_owned(arg, &mut heap)
                     .unwrap_or_else(|error| panic!("{op} arg {arg:?}: {error:?}"))
             })
             .collect::<Vec<_>>();
         if module == "prim_file" {
-            return to_owned(prim_file_call(alloc.0, op, &terms)).unwrap();
+            return to_owned(prim_file_call(&mut heap, op, &terms)).unwrap();
         }
-        let mut state = arinsal_bifs::BifState::default();
-        let mut ctx = Ctx::new(&mut alloc, &mut state);
-        let entry = crate::lookup(module, op, args.len() as u8).unwrap();
-        to_owned(entry(&mut ctx, &terms).unwrap()).unwrap()
+        assert_eq!(module, "prim_socket");
+        let result = call_static(&mut heap, op, &terms);
+        assert!(!result.is_non_value(), "{module}:{op} raised");
+        to_owned(result).unwrap()
     }
     /// `prim_file:op(terms...)` through the static `prim_file` NIF library.
     fn prim_file_call(
@@ -3379,7 +3370,7 @@ mod tests {
         let select_ref = O::Ref {
             node: "nonode@nohost".into(),
             creation: 0,
-            ids: vec![42],
+            ids: vec![42, 0, 0],
         };
         let connected = invoke(
             "nif_connect",
@@ -3730,10 +3721,12 @@ mod tests {
         }
         reactor.set_caller(pid(6));
         assert_eq!(small_send(&client, 2).unwrap(), atom("select"));
-        assert!(small_send(&client, 3).is_err());
         assert_eq!(
-            crate::RAISED.with(|raised| raised.borrow().clone()),
-            Some(pair(atom("invalid"), atom("state")))
+            match small_send(&client, 3) {
+                Err(Fail::Raise(reason)) => reason,
+                other => panic!("{other:?}"),
+            },
+            pair(atom("invalid"), atom("state"))
         );
         assert_eq!(h.lock_write().queue_len(Kind::Writer), 1);
         let cancel = |op: &str, reference: u32| {
@@ -3894,10 +3887,12 @@ mod tests {
     fn shutdown_reports_how_and_closed_socket() {
         let (_lock, reactor) = caller_reactor();
         let (client, _accepted) = stream_pair(&reactor);
-        assert!(dispatch("nif_shutdown", &[client.clone(), atom("bad")]).is_err());
         assert_eq!(
-            crate::RAISED.with(|raised| raised.borrow().clone()),
-            Some(pair(atom("invalid"), pair(atom("how"), atom("bad"))))
+            match dispatch("nif_shutdown", &[client.clone(), atom("bad")]) {
+                Err(Fail::Raise(reason)) => reason,
+                other => panic!("{other:?}"),
+            },
+            pair(atom("invalid"), pair(atom("how"), atom("bad")))
         );
         assert_eq!(
             invoke("nif_shutdown", &[client.clone(), atom("write")]),
@@ -4460,7 +4455,7 @@ mod tests {
         let reference = O::Ref {
             node: "nonode@nohost".into(),
             creation: 0,
-            ids: vec![19],
+            ids: vec![19, 0, 0],
         };
         let first = invoke(
             "nif_sendfile",
@@ -4580,7 +4575,7 @@ mod tests {
         let reference = O::Ref {
             node: "nonode@nohost".into(),
             creation: 0,
-            ids: vec![20],
+            ids: vec![20, 0, 0],
         };
         let selections = reactor.pending.lock().unwrap().len();
         let sent = invoke(
@@ -5278,7 +5273,7 @@ mod tests {
         let reference = O::Ref {
             node: "nonode@nohost".into(),
             creation: 0,
-            ids: vec![999],
+            ids: vec![999, 0, 0],
         };
         assert_eq!(
             invoke(

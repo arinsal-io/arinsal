@@ -165,14 +165,14 @@ fn redirect(fd: RawFd, onto: RawFd) -> SavedFd {
     let saved = unsafe { libc::dup(fd) };
     assert!(saved >= 0);
     // SAFETY: onto is a live pipe end and fd is the saved standard stream.
-    assert_eq!(unsafe { libc::dup2(onto, fd) }, fd);
+    similar_asserts::assert_eq!(unsafe { libc::dup2(onto, fd) }, fd);
     SavedFd { fd, saved }
 }
 
 fn pipe() -> (OwnedFd, OwnedFd) {
     let mut fds = [-1; 2];
     // SAFETY: pipe writes two new descriptors into fds on success.
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    similar_asserts::assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
     // SAFETY: both values are fresh descriptors from the successful pipe call.
     unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
 }
@@ -181,7 +181,7 @@ fn set_nonblock(fd: RawFd) {
     // SAFETY: fd is a pipe end still owned by the caller.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     assert!(flags >= 0);
-    assert_eq!(
+    similar_asserts::assert_eq!(
         // SAFETY: the same descriptor stays open and the flag word is from F_GETFL.
         unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
         0
@@ -283,18 +283,14 @@ fn read_available(fd: RawFd, exact: usize) -> Vec<u8> {
     out
 }
 
-/// `++`, `atom_to_list/1` and `list_to_atom/1` are plain BIFs in erts; they must not
-/// register the caller with the tty poller.
+/// `++`, `atom_to_list/1` and `list_to_atom/1` are plain BIFs in erts.
 #[test]
-fn plain_bifs_do_not_touch_the_tty_poller() {
+fn plain_bifs_run_on_the_scheduler() {
     let _lock = stdio();
-    // The booted node's own standard I/O stays registered; only the call must add nothing.
     beam();
     drop(crate::common::node());
-    let before = arinsal_vm::tty_registered_callers();
     let result = scheduled("plain_bifs");
-    assert_eq!(result, atom("ok"));
-    assert_eq!(arinsal_vm::tty_registered_callers(), before);
+    similar_asserts::assert_eq!(result, atom("ok"));
 }
 
 #[test]
@@ -329,7 +325,7 @@ fn isatty_on_pipes_matches_erl() {
         let _c = redirect(2, err_w.as_raw_fd());
         scheduled("pipes")
     };
-    assert_eq!(actual, expected);
+    similar_asserts::assert_eq!(actual, expected);
 }
 
 #[test]
@@ -344,7 +340,7 @@ fn window_size_error_on_non_tty_matches_erl() {
         let _saved = redirect(1, write.as_raw_fd());
         scheduled("window")
     };
-    assert_eq!(actual, expected);
+    similar_asserts::assert_eq!(actual, expected);
 }
 
 #[test]
@@ -364,7 +360,7 @@ fn tty_init_on_pipe_matches_erts_non_tty_rules() {
         let _saved = redirect(1, write.as_raw_fd());
         scheduled("init_modes")
     };
-    assert_eq!(
+    similar_asserts::assert_eq!(
         actual,
         OwnedTerm::Tuple(vec![
             enotsup.clone(),
@@ -374,7 +370,7 @@ fn tty_init_on_pipe_matches_erts_non_tty_rules() {
             badarg,
         ])
     );
-    assert_eq!(enotsup, tuple(&atom("error"), &atom("enotsup")));
+    similar_asserts::assert_eq!(enotsup, tuple(&atom("error"), &atom("enotsup")));
 }
 
 #[test]
@@ -394,8 +390,8 @@ fn write_iodata_to_a_pipe_matches_erl_bytes() {
     discard_ready(read.as_raw_fd());
     let actual = call_with("write_ok", &tty);
     let got = read_available(read.as_raw_fd(), expected_bytes.len());
-    assert_eq!(actual, ok);
-    assert_eq!(got, expected_bytes);
+    similar_asserts::assert_eq!(actual, ok);
+    similar_asserts::assert_eq!(got, expected_bytes);
 }
 
 #[test]
@@ -416,8 +412,8 @@ fn write_finishes_after_partial_nonblocking_pipe() {
     let reader = std::thread::spawn(move || read_available(read_fd, expected_len));
     let actual = call_with("write_big", &tty);
     let got = reader.join().unwrap();
-    assert_eq!(actual, expected);
-    assert_eq!(got.len(), expected_len);
+    similar_asserts::assert_eq!(actual, expected);
+    similar_asserts::assert_eq!(got.len(), expected_len);
     assert!(got.iter().all(|byte| *byte == 0x5a));
 }
 
@@ -430,7 +426,7 @@ fn select_and_read_from_a_pipe_deliver_message_and_data() {
     );
     let expected_shape = erl_term(&[], "{select, true, true, ready_input}");
     let (read, write) = pipe();
-    assert_eq!(
+    similar_asserts::assert_eq!(
         // SAFETY: the write end is open and the five bytes remain borrowed for the call.
         unsafe { libc::write(write.as_raw_fd(), b"hello".as_ptr().cast(), 5) },
         5
@@ -442,9 +438,9 @@ fn select_and_read_from_a_pipe_deliver_message_and_data() {
     let OwnedTerm::Tuple(ref parts) = actual else {
         panic!("select result {actual}");
     };
-    assert_eq!(parts.len(), 2);
-    assert_eq!(parts[0], expected_shape);
-    assert_eq!(parts[1], expected_read);
+    similar_asserts::assert_eq!(parts.len(), 2);
+    similar_asserts::assert_eq!(parts[0], expected_shape);
+    similar_asserts::assert_eq!(parts[1], expected_read);
 }
 
 #[test]
@@ -457,7 +453,7 @@ fn read_on_closed_pipe_matches_closed_error() {
         let _saved = redirect(0, read.as_raw_fd());
         scheduled("closed")
     };
-    assert_eq!(actual, expected);
+    similar_asserts::assert_eq!(actual, expected);
 }
 
 #[test]
@@ -491,8 +487,8 @@ fn width_locale_and_badarg_match_erl() {
     let OwnedTerm::Tuple(ref expected_parts) = chars else {
         panic!("erl chars");
     };
-    assert_eq!(parts[0], expected_parts[0]);
-    assert_eq!(parts[1], expected_parts[1]);
+    similar_asserts::assert_eq!(parts[0], expected_parts[0]);
+    similar_asserts::assert_eq!(parts[1], expected_parts[1]);
     let OwnedTerm::List { elems: widths, .. } = &parts[1] else {
         panic!("widths");
     };
@@ -504,10 +500,10 @@ fn width_locale_and_badarg_match_erl() {
             OwnedTerm::Tuple(v) if v.len() == 2 && v[0] == OwnedTerm::Atom("ok".into()) => &v[1],
             other => other,
         };
-        assert_eq!(one, wide);
+        similar_asserts::assert_eq!(one, wide);
     }
-    assert_eq!(scheduled("locale"), locale);
-    assert_eq!(scheduled("encoding"), encoding);
+    similar_asserts::assert_eq!(scheduled("locale"), locale);
+    similar_asserts::assert_eq!(scheduled("encoding"), encoding);
     let OwnedTerm::Tuple(ref bad) = scheduled("bad") else {
         panic!("bad");
     };
@@ -515,8 +511,8 @@ fn width_locale_and_badarg_match_erl() {
     let arinsal_difftest::CallResult::Exception { class, reason, .. } = open_bad else {
         panic!("erl tty_is_open should fail: {open_bad:?}");
     };
-    assert_eq!(class, "error");
-    assert_eq!(reason, OwnedTerm::Atom("badarg".into()));
+    similar_asserts::assert_eq!(class, "error");
+    similar_asserts::assert_eq!(reason, OwnedTerm::Atom("badarg".into()));
 }
 
 #[test]
@@ -547,7 +543,7 @@ fn termcap_wrappers_match_erl() {
     // SAFETY: this test holds STDIO and is the only one publishing TERM.
     unsafe { std::env::set_var("TERM", term) };
     let actual = scheduled("termcap");
-    assert_eq!(normalize(&actual), normalize(&expected));
+    similar_asserts::assert_eq!(normalize(&actual), normalize(&expected));
 }
 
 fn normalize(term: &OwnedTerm) -> OwnedTerm {

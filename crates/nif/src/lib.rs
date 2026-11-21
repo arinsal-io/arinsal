@@ -1,4 +1,5 @@
 //! OTP 29.1.1 native function ABI hosted in the Arinsal executable.
+//! Port of erts/emulator/beam/erl_nif.c and erts/emulator/beam/erl_nif.h.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 mod binref;
@@ -12,18 +13,21 @@ mod res_monitor;
 mod resources;
 mod terms;
 pub use terms::{
-    enif_alloc, enif_alloc_binary, enif_consume_timeslice, enif_free, enif_get_int,
-    enif_get_local_pid, enif_has_pending_exception, enif_inspect_iolist_as_binary,
-    enif_is_empty_list, enif_is_exception, enif_is_identical, enif_make_atom, enif_make_atom_len,
-    enif_make_badarg, enif_make_binary, enif_make_copy, enif_make_double, enif_make_int,
-    enif_make_int64, enif_make_list_from_array, enif_make_new_binary, enif_make_tuple_from_array,
-    enif_make_uint64, enif_make_ulong, enif_raise_exception, enif_realloc_binary,
-    enif_release_binary, enif_self,
+    enif_alloc, enif_alloc_binary, enif_consume_timeslice, enif_free, enif_get_int, enif_get_int64,
+    enif_get_list_cell, enif_get_local_pid, enif_get_map_value, enif_get_string,
+    enif_get_string_length, enif_get_tuple, enif_get_uint, enif_has_pending_exception,
+    enif_inspect_binary, enif_inspect_iolist_as_binary, enif_is_empty_list, enif_is_exception,
+    enif_is_identical, enif_is_map, enif_make_atom, enif_make_atom_len, enif_make_badarg,
+    enif_make_binary, enif_make_copy, enif_make_double, enif_make_existing_atom, enif_make_int,
+    enif_make_int64, enif_make_list_from_array, enif_make_map_from_arrays, enif_make_new_binary,
+    enif_make_string_len, enif_make_tuple_from_array, enif_make_uint, enif_make_uint64,
+    enif_make_ulong, enif_raise_exception, enif_realloc_binary, enif_release_binary, enif_self,
+    enif_set_pid_undefined,
 };
 
 pub use extras::{
     SelectMessage, SelectRequest, SendHook, SentMessage, VmHooks, enif_alloc_env, enif_free_env,
-    set_vm_hooks, take_test_messages,
+    enif_select, set_vm_hooks, take_test_messages,
 };
 pub use ioq::{
     ERL_NIF_IOQ_NORMAL, ErlNifIOQueue, enif_ioq_create, enif_ioq_deq, enif_ioq_destroy,
@@ -33,11 +37,12 @@ pub use iovec::{ErlNifIOVec, SysIOVec, enif_inspect_iovec};
 pub use raw::MonitoredResourcePayload;
 pub use res_monitor::{
     DownFn, MonitorsOf, ResourceMonitor, ResourceMonitorCount, ResourceMonitors,
+    enif_monitor_process,
 };
 pub use resources::{
     LibraryRefs, enif_alloc_resource, enif_get_resource, enif_keep_resource, enif_make_resource,
-    enif_open_resource_type, enif_release_resource, resource_down, resource_magic_orig_size,
-    resource_stop, resource_stop_data, resource_type_name,
+    enif_open_resource_type, enif_open_resource_type_x, enif_release_resource, resource_down,
+    resource_magic_orig_size, resource_stop, resource_stop_data, resource_type_name,
 };
 
 // C ABI entry points implemented by shim.c and resolved by dynamically loaded NIFs.
@@ -225,6 +230,11 @@ impl ErlNifEntry {
         // SAFETY: an entry is built by `ErlNifEntry::new` from a static string.
         unsafe { std::ffi::CStr::from_ptr(self.name) }
     }
+
+    /// Whether `nif_funcs` contains `name/arity`.
+    pub fn has_function(&self, name: &str, arity: u32) -> bool {
+        raw::entry_has_function(self.funcs, self.num_of_funcs.max(0) as usize, name, arity)
+    }
 }
 // SAFETY: a static entry and its function table are immutable data pointing to static strings
 // and functions, as the `static ErlNifEntry` of a C library.
@@ -261,6 +271,22 @@ pub struct ErlNifResourceTypeInit {
     down: Option<unsafe extern "C" fn(*mut ErlNifEnv, *mut c_void, *mut c_void, *mut c_void)>,
     members: c_int,
     dyncall: Option<unsafe extern "C" fn(*mut ErlNifEnv, *mut c_void, *mut c_void)>,
+}
+impl ErlNifResourceTypeInit {
+    /// `{dtor, stop, down}` with `members = 3` (`enif_open_resource_type_x`).
+    pub const fn with_stop_and_down(
+        dtor: Option<unsafe extern "C" fn(*mut ErlNifEnv, *mut c_void)>,
+        stop: Option<unsafe extern "C" fn(*mut ErlNifEnv, *mut c_void, c_int, c_int)>,
+        down: Option<unsafe extern "C" fn(*mut ErlNifEnv, *mut c_void, *mut c_void, *mut c_void)>,
+    ) -> Self {
+        Self {
+            dtor,
+            stop,
+            down,
+            members: 3,
+            dyncall: None,
+        }
+    }
 }
 macro_rules! layout_check {
     ($ty:ident, $size:ident, $($field:ident => $off:ident),+ $(,)?) => {
@@ -745,6 +771,16 @@ pub fn scheduler_class(flags: u32) -> SchedulerClass {
 pub const ERL_NIF_DIRTY_JOB_CPU_BOUND: u32 = 1;
 /// `ERL_NIF_DIRTY_JOB_IO_BOUND` from erl_nif.h.
 pub const ERL_NIF_DIRTY_JOB_IO_BOUND: u32 = 2;
+/// `ERL_NIF_SELECT_READ` from erl_nif.h.
+pub const ERL_NIF_SELECT_READ: c_int = 1;
+/// `ERL_NIF_SELECT_WRITE` from erl_nif.h.
+pub const ERL_NIF_SELECT_WRITE: c_int = 1 << 1;
+/// `ERL_NIF_SELECT_STOP` from erl_nif.h.
+pub const ERL_NIF_SELECT_STOP: c_int = 1 << 2;
+/// `ERL_NIF_RT_CREATE` from erl_nif.h.
+pub const ERL_NIF_RT_CREATE: c_int = 1;
+/// `ERL_NIF_RT_TAKEOVER` from erl_nif.h.
+pub const ERL_NIF_RT_TAKEOVER: c_int = 2;
 
 struct HaltCalls {
     enabled: bool,

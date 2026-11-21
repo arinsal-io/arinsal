@@ -8,6 +8,8 @@ mod raw;
 pub(crate) use raw::{bif_arg_vec, bif_args, bif_at, set_bif_arg};
 
 use arinsal_beamasm::ProcessHeader;
+use arinsal_term::ExportEntry;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// `BIF_RETTYPE (*)(BIF_ALIST)`: `(c_p, reg, I)`, the term or THE_NON_VALUE (0).
@@ -33,6 +35,123 @@ pub(crate) const BIF_SIZE: usize = arinsal_spec::BIFS.len();
 // array from bif.tab at build time; here each entry is written by `install_bifs` once, as the
 // body each BIF reaches is still chosen per MFA (W2..Wn move bodies to their erts files).
 static BIF_TABLE: [AtomicUsize; BIF_SIZE] = [const { AtomicUsize::new(0) }; BIF_SIZE];
+
+/// `bif_trap_export[bif_number]`, initialized once with `erts_init_bif`'s table walk.
+// Port of erts/emulator/beam/bif.c:5528-5530 (`BIF_TRAP_EXPORT` entries), OTP-29.1.1.
+static BIF_TRAP_EXPORTS: [OnceLock<ExportEntry>; BIF_SIZE] = [const { OnceLock::new() }; BIF_SIZE];
+
+pub(crate) const BIF_ERLANG_ADLER32_2: usize = 2;
+pub(crate) const BIF_ERLANG_APPEND_2: usize = 238;
+pub(crate) const BIF_ERLANG_MINUSMINUS_2: usize = 239;
+pub(crate) const BIF_ERLANG_PLUSPLUS_2: usize = 237;
+pub(crate) const BIF_ERLANG_SUBTRACT_2: usize = 240;
+pub(crate) const BIF_ERLANG_BINARY_TO_LIST_1: usize = 5;
+pub(crate) const BIF_ERLANG_BINARY_TO_LIST_3: usize = 6;
+pub(crate) const BIF_ERLANG_BITSTRING_TO_LIST_1: usize = 355;
+pub(crate) const BIF_ERLANG_CRC32_2: usize = 9;
+pub(crate) const BIF_ERLANG_DELETE_MODULE_1: usize = 12;
+pub(crate) const BIF_ERLANG_DIST_CTRL_GET_DATA_1: usize = 115;
+pub(crate) const BIF_ERLANG_FINISH_AFTER_ON_LOAD_2: usize = 369;
+pub(crate) const BIF_ERLANG_FINISH_LOADING_1: usize = 410;
+pub(crate) const BIF_ERLANG_HALT_2: usize = 34;
+pub(crate) const BIF_ERLANG_IOLIST_TO_BINARY_1: usize = 348;
+pub(crate) const BIF_BINARY_LIST_TO_BIN_1: usize = 385;
+pub(crate) const BIF_ERLANG_LIST_TO_BINARY_1: usize = 43;
+pub(crate) const BIF_ERLANG_LIST_TO_BITSTRING_1: usize = 354;
+pub(crate) const BIF_ERLANG_MD5_UPDATE_2: usize = 57;
+pub(crate) const BIF_ERLANG_PHASH2_1: usize = 36;
+pub(crate) const BIF_ERLANG_PHASH2_2: usize = 37;
+pub(crate) const BIF_ERLANG_PROCESS_INFO_1: usize = 82;
+pub(crate) const BIF_ERLANG_PROCESS_INFO_2: usize = 83;
+pub(crate) const BIF_ERLANG_SEND_2: usize = 235;
+pub(crate) const BIF_ERLANG_SEND_3: usize = 236;
+pub(crate) const BIF_ERLANG_SYSTEM_FLAG_2: usize = 192;
+pub(crate) const BIF_ERLANG_TRACE_INFO_2: usize = 150;
+pub(crate) const BIF_ERTS_DEBUG_SET_INTERNAL_STATE_2: usize = 329;
+pub(crate) const BIF_ERTS_INTERNAL_ERASE_PERSISTENT_TERMS_0: usize = 468;
+pub(crate) const BIF_ERTS_INTERNAL_PORT_COMMAND_3: usize = 122;
+pub(crate) const BIF_ERTS_INTERNAL_PURGE_MODULE_2: usize = 439;
+pub(crate) const BIF_ERTS_INTERNAL_TRACE_3: usize = 149;
+pub(crate) const BIF_ERTS_INTERNAL_TRACE_4: usize = 514;
+pub(crate) const BIF_ERTS_INTERNAL_TRACE_INFO_3: usize = 516;
+pub(crate) const BIF_ERTS_INTERNAL_TRACE_PATTERN_3: usize = 148;
+pub(crate) const BIF_ERTS_INTERNAL_TRACE_PATTERN_4: usize = 515;
+pub(crate) const BIF_ERTS_INTERNAL_TRACE_SESSION_DESTROY_1: usize = 513;
+pub(crate) const BIF_ERTS_LITERAL_AREA_COLLECTOR_RELEASE_AREA_SWITCH_0: usize = 144;
+pub(crate) const BIF_ETS_INFO_1: usize = 267;
+pub(crate) const BIF_ETS_INFO_2: usize = 268;
+pub(crate) const BIF_ETS_INSERT_2: usize = 282;
+pub(crate) const BIF_ETS_INSERT_NEW_2: usize = 283;
+pub(crate) const BIF_ETS_INTERNAL_DELETE_ALL_2: usize = 461;
+pub(crate) const BIF_ETS_LOOKUP_2: usize = 264;
+pub(crate) const BIF_ETS_MEMBER_2: usize = 277;
+pub(crate) const BIF_ETS_SELECT_1: usize = 288;
+pub(crate) const BIF_LISTS_KEYFIND_3: usize = 323;
+pub(crate) const BIF_LISTS_KEYMEMBER_3: usize = 321;
+pub(crate) const BIF_LISTS_KEYSEARCH_3: usize = 322;
+pub(crate) const BIF_LISTS_MEMBER_2: usize = 319;
+pub(crate) const BIF_LISTS_REVERSE_2: usize = 320;
+pub(crate) const BIF_MAPS_FROM_KEYS_2: usize = 499;
+pub(crate) const BIF_MAPS_FROM_LIST_1: usize = 423;
+pub(crate) const BIF_MAPS_KEYS_1: usize = 425;
+pub(crate) const BIF_MAPS_VALUES_1: usize = 430;
+pub(crate) const BIF_PERSISTENT_TERM_ERASE_1: usize = 466;
+pub(crate) const BIF_PERSISTENT_TERM_GET_0: usize = 465;
+pub(crate) const BIF_PERSISTENT_TERM_PUT_2: usize = 463;
+pub(crate) const BIF_PERSISTENT_TERM_PUT_NEW_2: usize = 541;
+
+/// Build the `BIF_TRAP_EXPORT` entry paired with every generated BIF index.
+// Port of erts/emulator/beam/bif.c:5528-5530 (`erts_init_bif` table walk), OTP-29.1.1.
+pub(crate) fn init_trap_exports() {
+    for bif in arinsal_spec::BIFS {
+        let index = usize::from(bif.index);
+        let function = function(i32::from(bif.index));
+        crate::bif_traps::init_hidden_export(
+            &BIF_TRAP_EXPORTS[index],
+            bif.module,
+            bif.name,
+            u32::from(bif.arity),
+            function,
+        );
+    }
+}
+
+/// `BIF_TRAP_EXPORT(bif_number)`.
+// Port of erts/emulator/beam/bif.h (`BIF_TRAP_EXPORT`), OTP-29.1.1.
+pub(crate) fn trap_export(bif_number: usize) -> &'static ExportEntry {
+    BIF_TRAP_EXPORTS[bif_number]
+        .get()
+        .expect("BIF trap exports initialized by erl_init")
+}
+
+/// BIF index generated from the OTP `bif.tab` order for a literal native declaration.
+pub(crate) const fn bif_index(module: &str, name: &str, arity: u8) -> usize {
+    let mut index = 0;
+    while index < arinsal_spec::BIFS.len() {
+        let bif = &arinsal_spec::BIFS[index];
+        if const_str_eq(bif.module, module) && const_str_eq(bif.name, name) && bif.arity == arity {
+            return bif.index as usize;
+        }
+        index += 1;
+    }
+    panic!("BIF is absent from OTP bif.tab")
+}
+
+const fn const_str_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
 
 /// `bif_table[bif_number].f`, or 0.
 pub(crate) fn function(bif_number: i32) -> usize {

@@ -78,8 +78,6 @@ pub use bif_table::has_function as bif_table_has_function;
 pub use calls::call_bif;
 pub use native_bridge::install_crash_dump;
 pub use natives::implemented_natives;
-#[doc(hidden)]
-pub use natives::tty::registered_callers as tty_registered_callers;
 mod stacktrace;
 
 use arinsal_beam::BeamFile;
@@ -195,10 +193,8 @@ pub enum VmError {
 /// An Erlang export a BIF traps to, with the arguments it is called with.
 #[derive(Debug)]
 pub struct ExportTrap {
-    /// The stable export entry that dispatches the continuation after code replacement.
-    pub entry: std::sync::Arc<arinsal_term::ExportEntry>,
-    /// Parsed continuation metadata for Arinsal's interpreter and trap handler.
-    pub(crate) target: &'static crate::bif_traps::ContinuationTarget,
+    /// The export entry selected by the BIF's `BIF_TRAP` call site.
+    pub entry: &'static arinsal_term::ExportEntry,
     /// Arguments, X0 onwards.
     pub args: Vec<Term>,
     /// `erts_set_gc_state(c_p, 0)` before the trap: the continuation state holds process-heap
@@ -207,13 +203,11 @@ pub struct ExportTrap {
 }
 
 impl ExportTrap {
-    /// Builds a BIF export trap from the runtime's stable export entry.
+    /// Builds a BIF export trap from its initialized export.
     // Port of erts/emulator/beam/bif.h:316-326 (BIF_TRAP* names the Export*), OTP-29.1.1.
-    pub(crate) fn new(process: &Process, continuation: &'static str, args: Vec<Term>) -> Self {
-        let target = crate::bif_traps::continuation_target(continuation);
+    pub(crate) fn new(entry: &'static arinsal_term::ExportEntry, args: Vec<Term>) -> Self {
         Self {
-            entry: process.trap_export_entry(target),
-            target,
+            entry,
             args,
             gc_disabled: false,
         }

@@ -35,9 +35,9 @@ const MAX_SYSIOVEC_IOVLEN: usize = 1 << (usize::BITS - 1);
 /// `ErlNifIOVec` (erl_nif.h:288).
 #[repr(C)]
 pub struct ErlNifIOVec {
-    pub(crate) iovcnt: c_int,
-    pub(crate) size: usize,
-    pub(crate) iov: *mut SysIOVec,
+    pub iovcnt: c_int,
+    pub size: usize,
+    pub iov: *mut SysIOVec,
     pub(crate) ref_bins: *mut *mut c_void,
     flags: c_int,
     small_iov: [SysIOVec; ERL_NIF_IOVEC_SIZE],

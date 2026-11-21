@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 arinsal-bifs.workspace = true
+arinsal-nif.workspace = true
 arinsal-nif-file.workspace = true
 arinsal-nif-tty.workspace = true
 arinsal-nif-buffer.workspace = true

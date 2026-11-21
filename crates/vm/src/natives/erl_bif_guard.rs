@@ -7,10 +7,30 @@
 //! traps to the hidden `erlang:length/3` (`erlang_length_export`, installed by
 //! `erts_init_trap_export`) with `(List, Length, OriginalList)`.
 
+use crate::erl_arith::FragmentOnlyHeap;
 use crate::natives::bif::{bif_badarg, bif_ret, bif_system_limit};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::raw::Cons;
 use arinsal_term::{Term, TermBuilder, TermKind, atoms};
+
+static ERLANG_LENGTH_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn init_trap_exports() {
+    crate::bif_traps::init_hidden_export(
+        &ERLANG_LENGTH_TRAP_EXPORT,
+        "erlang",
+        "length",
+        3,
+        crate::bif_table::bif!(erlang_length_trap),
+    );
+}
+
+fn erlang_length_trap_export() -> &'static arinsal_term::ExportEntry {
+    ERLANG_LENGTH_TRAP_EXPORT
+        .get()
+        .expect("erlang_length_export initialized by erl_init")
+}
 
 /// `erlang:length/1`.
 // Port of erts/emulator/beam/erl_bif_guard.c (length_1), OTP-29.1.1.
@@ -104,8 +124,7 @@ fn length_run(
         LengthOutcome::Complete(value) => crate::native_hooks::raw(value),
         LengthOutcome::Trap => {
             let trap = crate::natives::erl_bif_lists::bif_trap(
-                process,
-                "erlang:length/3",
+                erlang_length_trap_export(),
                 vec![args[0], args[1], original],
             );
             bif_ret(c_p, i, Err(trap))
@@ -232,24 +251,6 @@ fn number_bif(
     match body(arg, &mut heap) {
         Ok(value) => crate::native_hooks::raw(value),
         Err(_) => crate::natives::bif::bif_badarg(c_p),
-    }
-}
-
-/// `HeapFragOnlyAlloc` for guard BIF results: native HTOP may not be synced at this entry.
-// Port of erts/emulator/beam/erl_vm.h:219-224 (HeapFragOnlyAlloc), OTP-29.1.1.
-struct FragmentOnlyHeap<'a>(&'a mut arinsal_term::ProcessHeap);
-
-impl arinsal_term::HeapAlloc for FragmentOnlyHeap<'_> {
-    fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        arinsal_term::HeapAlloc::alloc_fragment_only(self.0, words)
-    }
-
-    fn retain_binary(&mut self, binary: std::sync::Arc<arinsal_term::RefcBinary>) {
-        arinsal_term::HeapAlloc::retain_binary(self.0, binary)
-    }
-
-    fn link_node(&mut self, thing: *mut u64, node: arinsal_term::Node) {
-        arinsal_term::HeapAlloc::link_node(self.0, thing, node)
     }
 }
 

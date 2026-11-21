@@ -49,6 +49,8 @@ const WAKEUP_DATA_SIZE: usize = 4;
 const UNMANAGED_WAKEUP_BM_BITS: usize = 32;
 /// `ERTS_MIN_THR_PRGR_LATER_OPS`: later operations run per pass at least.
 const MIN_THR_PRGR_LATER_OPS: usize = 50;
+/// `ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP` (erl_process.h).
+const SSI_AUX_WORK_THR_PRGR_LATER_OP: u32 = 1 << 5;
 /// `thr_prgr_later_cleanup_op_threshold` at its default
 /// (`ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_MEDIUM`, `+swct medium`): bytes of later cleanup
 /// operations queued before a thread progress wakeup is requested for them.
@@ -1158,6 +1160,7 @@ pub(crate) fn scheduler_progress(managed: &ManagedThread, run_queue: &mut dyn Ru
 pub(crate) fn handle_thr_prgr_later_op(
     awdp: &UnsafeCell<AuxWorkLater>,
     current: u64,
+    aux_work: &AtomicU32,
 ) -> LaterOpHandle {
     raw::handle_thr_prgr_later_op(
         awdp,
@@ -1165,6 +1168,8 @@ pub(crate) fn handle_thr_prgr_later_op(
         MIN_THR_PRGR_LATER_OPS,
         LATER_CLEANUP_OP_THRESHOLD,
         has_reached_this,
+        aux_work,
+        SSI_AUX_WORK_THR_PRGR_LATER_OP,
     )
 }
 
@@ -1347,7 +1352,7 @@ pub(crate) fn enqueue_later_op(
         fence(Ordering::SeqCst);
         raw::enqueue(&mut awdp.later_op.list, later, later_func, later_data, lop);
         // Port of erl_process.c:2344 (`set_aux_work_flags_wakeup_nob` in `enqueue_later_op`).
-        aux_work.fetch_or(1 << 5, Ordering::Release);
+        aux_work.fetch_or(SSI_AUX_WORK_THR_PRGR_LATER_OP, Ordering::Release);
         match cleanup_size {
             Some(size) => haw_thr_prgr_later_cleanup_op_wakeup(tpd, awdp, later, size),
             None => haw_thr_prgr_wakeup(tpd, awdp, later),
@@ -1357,10 +1362,14 @@ pub(crate) fn enqueue_later_op(
 
 /// `enqueue_later_op` of a node already packed as `LaterOpArgs` (erts dirty/non-scheduler
 /// callers that first `erts_schedule_misc_aux_work`).
+///
+/// `poke` is `erts_sched_poke` of `set_aux_work_flags_wakeup_nob` when the later-op flag
+/// was not already set.
 pub(crate) fn enqueue_later_op_args(
     progress: &ThrProgress,
     awdp: &mut AuxWorkLater,
     aux_work: &AtomicU32,
+    poke: impl FnOnce(),
     args: raw::LaterOpArgs,
 ) {
     with_tpd(|tpd| {
@@ -1377,7 +1386,10 @@ pub(crate) fn enqueue_later_op_args(
         let cleanup_size = args.size;
         args.enqueue(&mut awdp.later_op.list, later);
         // Port of erl_process.c:2344 (`set_aux_work_flags_wakeup_nob` in `enqueue_later_op`).
-        aux_work.fetch_or(1 << 5, Ordering::Release);
+        let previous = aux_work.fetch_or(SSI_AUX_WORK_THR_PRGR_LATER_OP, Ordering::Release);
+        if previous & SSI_AUX_WORK_THR_PRGR_LATER_OP != SSI_AUX_WORK_THR_PRGR_LATER_OP {
+            poke();
+        }
         match cleanup_size {
             Some(size) => haw_thr_prgr_later_cleanup_op_wakeup(tpd, awdp, later, size),
             None => haw_thr_prgr_wakeup(tpd, awdp, later),
@@ -1521,7 +1533,7 @@ mod tests {
     }
 
     fn drain(awdp: &mut AuxWorkLater, current: u64) {
-        handle_thr_prgr_later_op(UnsafeCell::from_mut(awdp), current);
+        handle_thr_prgr_later_op(UnsafeCell::from_mut(awdp), current, &AUX_WORK_FLAGS);
     }
 
     #[test]
@@ -1671,6 +1683,192 @@ mod tests {
                 while !awdp.is_empty() {
                     drain(&mut awdp, progress.current.load(Ordering::Acquire));
                 }
+                unregister_managed_thread();
+            });
+        });
+    }
+
+    /// erl_process.c:2295-2346: `lop->func` may `erts_schedule_thr_prgr_later_cleanup_op`,
+    /// which appends to the live `awdp->later_op` (`table_updater` → `scheduled_deleter`).
+    #[test]
+    fn nested_later_cleanup_op_from_callback_runs() {
+        struct Nest {
+            parent: ErtsThrPrgrLaterOp,
+            child: ErtsThrPrgrLaterOp,
+            progress: *const ThrProgress,
+            awdp: *mut AuxWorkLater,
+            ran_parent: AtomicUsize,
+            ran_child: AtomicUsize,
+        }
+        fn parent_cb(data: *mut ()) {
+            let nest = raw::later_data_mut::<Nest>(data);
+            nest.ran_parent.fetch_add(1, Ordering::SeqCst);
+            erts_schedule_thr_prgr_later_cleanup_op(
+                raw::progress_from_ptr(nest.progress),
+                raw::aux_work_from_ptr(nest.awdp),
+                &AUX_WORK_FLAGS,
+                child_cb,
+                data,
+                &mut nest.child,
+                8,
+            );
+        }
+        fn child_cb(data: *mut ()) {
+            let nest = raw::later_data_mut::<Nest>(data);
+            nest.ran_child.fetch_add(1, Ordering::SeqCst);
+        }
+        let progress = progress(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                AUX_WORK_FLAGS.store(0, Ordering::SeqCst);
+                let managed = register_managed_thread(&progress, 0);
+                let awdp = UnsafeCell::new(AuxWorkLater::new());
+                let mut nest = Nest {
+                    parent: ErtsThrPrgrLaterOp::new(),
+                    child: ErtsThrPrgrLaterOp::new(),
+                    progress: Arc::as_ptr(&progress),
+                    awdp: awdp.get(),
+                    ran_parent: AtomicUsize::new(0),
+                    ran_child: AtomicUsize::new(0),
+                };
+                erts_schedule_thr_prgr_later_op(
+                    &progress,
+                    raw::aux_work_later_mut(&awdp),
+                    &AUX_WORK_FLAGS,
+                    parent_cb,
+                    std::ptr::from_mut(&mut nest).cast(),
+                    &mut nest.parent,
+                );
+                for _ in 0..8 {
+                    scheduler_progress(&managed, &mut ());
+                }
+                handle_thr_prgr_later_op(
+                    &awdp,
+                    progress.current.load(Ordering::Acquire),
+                    &AUX_WORK_FLAGS,
+                );
+                similar_asserts::assert_eq!(nest.ran_parent.load(Ordering::SeqCst), 1);
+                similar_asserts::assert_eq!(nest.ran_child.load(Ordering::SeqCst), 0);
+                assert!(
+                    AUX_WORK_FLAGS.load(Ordering::SeqCst) & SSI_AUX_WORK_THR_PRGR_LATER_OP != 0,
+                    "nested enqueue_later_op keeps ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP"
+                );
+                assert!(raw::list_len_matches_chain(
+                    &raw::aux_work_later_ref(&awdp).later_op.list
+                ));
+                for _ in 0..8 {
+                    scheduler_progress(&managed, &mut ());
+                }
+                handle_thr_prgr_later_op(
+                    &awdp,
+                    progress.current.load(Ordering::Acquire),
+                    &AUX_WORK_FLAGS,
+                );
+                similar_asserts::assert_eq!(nest.ran_child.load(Ordering::SeqCst), 1);
+                assert!(raw::aux_work_later_ref(&awdp).is_empty());
+                unregister_managed_thread();
+            });
+        });
+    }
+
+    /// tprof-like: many later ops, a callback reuses a node after unlink, `list_len` is a
+    /// node count (not cleanup-op bytes) and never underflows.
+    #[test]
+    fn later_op_list_len_never_underflows_under_tprof_like_nested_reuse() {
+        struct TprofLike {
+            extra: ErtsThrPrgrLaterOp,
+            extra_stage: AtomicUsize,
+            progress: *const ThrProgress,
+            awdp: *mut AuxWorkLater,
+            ran: AtomicUsize,
+        }
+        fn tprof_cb(data: *mut ()) {
+            let this = raw::later_data_mut::<TprofLike>(data);
+            this.ran.fetch_add(1, Ordering::SeqCst);
+            if this
+                .extra_stage
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                erts_schedule_thr_prgr_later_cleanup_op(
+                    raw::progress_from_ptr(this.progress),
+                    raw::aux_work_from_ptr(this.awdp),
+                    &AUX_WORK_FLAGS,
+                    extra_cb,
+                    data,
+                    &mut this.extra,
+                    64,
+                );
+            }
+        }
+        fn extra_cb(data: *mut ()) {
+            let this = raw::later_data_mut::<TprofLike>(data);
+            this.ran.fetch_add(1, Ordering::SeqCst);
+            if this
+                .extra_stage
+                .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                erts_schedule_thr_prgr_later_cleanup_op(
+                    raw::progress_from_ptr(this.progress),
+                    raw::aux_work_from_ptr(this.awdp),
+                    &AUX_WORK_FLAGS,
+                    extra_cb,
+                    data,
+                    &mut this.extra,
+                    64,
+                );
+            }
+        }
+        let progress = progress(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                AUX_WORK_FLAGS.store(0, Ordering::SeqCst);
+                let managed = register_managed_thread(&progress, 0);
+                let awdp = UnsafeCell::new(AuxWorkLater::new());
+                let mut state = TprofLike {
+                    extra: ErtsThrPrgrLaterOp::new(),
+                    extra_stage: AtomicUsize::new(0),
+                    progress: Arc::as_ptr(&progress),
+                    awdp: awdp.get(),
+                    ran: AtomicUsize::new(0),
+                };
+                let mut parents = vec![ErtsThrPrgrLaterOp::new(); 8];
+                for parent in &mut parents {
+                    erts_schedule_thr_prgr_later_op(
+                        &progress,
+                        raw::aux_work_later_mut(&awdp),
+                        &AUX_WORK_FLAGS,
+                        tprof_cb,
+                        std::ptr::from_mut(&mut state).cast(),
+                        parent,
+                    );
+                    assert!(raw::list_len_matches_chain(
+                        &raw::aux_work_later_ref(&awdp).later_op.list
+                    ));
+                }
+                similar_asserts::assert_eq!(raw::aux_work_later_ref(&awdp).list_len(), 8);
+                for _ in 0..8 {
+                    scheduler_progress(&managed, &mut ());
+                }
+                while !raw::aux_work_later_ref(&awdp).is_empty() {
+                    assert!(raw::list_len_matches_chain(
+                        &raw::aux_work_later_ref(&awdp).later_op.list
+                    ));
+                    handle_thr_prgr_later_op(
+                        &awdp,
+                        progress.current.load(Ordering::Acquire),
+                        &AUX_WORK_FLAGS,
+                    );
+                    for _ in 0..4 {
+                        scheduler_progress(&managed, &mut ());
+                    }
+                }
+                assert!(raw::list_len_matches_chain(
+                    &raw::aux_work_later_ref(&awdp).later_op.list
+                ));
+                similar_asserts::assert_eq!(raw::aux_work_later_ref(&awdp).list_len(), 0);
+                similar_asserts::assert_eq!(state.ran.load(Ordering::SeqCst), 10);
                 unregister_managed_thread();
             });
         });

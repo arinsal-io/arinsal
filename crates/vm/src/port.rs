@@ -3260,8 +3260,7 @@ fn driver_control(
 fn port_command_yield(process: &mut Process, args: &[Term]) -> VmError {
     crate::bif_traps::vbump_all_reds(process);
     VmError::TrapExport(crate::ExportTrap::new(
-        process,
-        "erts_internal:port_command/3",
+        crate::bif_table::trap_export(crate::bif_table::BIF_ERTS_INTERNAL_PORT_COMMAND_3),
         args.to_vec(),
     ))
 }

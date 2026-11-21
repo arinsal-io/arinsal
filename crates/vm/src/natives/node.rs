@@ -496,8 +496,7 @@ fn halt(
     crate::bif_traps::vbump_all_reds(process);
     let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
     Err(crate::natives::erl_bif_lists::bif_trap(
-        process,
-        "erlang:halt/2",
+        crate::bif_table::trap_export(crate::bif_table::BIF_ERLANG_HALT_2),
         vec![undefined, undefined],
     ))
 }

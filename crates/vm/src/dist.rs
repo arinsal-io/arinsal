@@ -598,8 +598,7 @@ pub(crate) fn get_data(
         // ERTS_BIF_YIELD1(BIF_TRAP_EXPORT(BIF_dist_ctrl_get_data_1), BIF_P, BIF_ARG_1).
         crate::bif_traps::vbump_all_reds(process);
         return Err(crate::natives::erl_bif_lists::bif_trap(
-            process,
-            "erlang:dist_ctrl_get_data/1",
+            crate::bif_table::trap_export(crate::bif_table::BIF_ERLANG_DIST_CTRL_GET_DATA_1),
             vec![handle],
         ));
     };

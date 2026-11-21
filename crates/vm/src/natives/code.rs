@@ -439,9 +439,12 @@ pub(crate) extern "C" fn has_prepared_code_on_load_1(
 /// `ERTS_BIF_YIELDn(BIF_TRAP_EXPORT(BIF_x))`: bump remaining reds, then trap to the BIF's
 /// own export so the call is retried after the waiter is resumed.
 // Port of erts/emulator/beam/bif.h (ERTS_BIF_YIELD0..3), OTP-29.1.1.
-fn erts_bif_yield(process: &mut Process, continuation: &'static str, args: &[Term]) -> VmError {
+fn erts_bif_yield(process: &mut Process, bif_number: usize, args: &[Term]) -> VmError {
     crate::bif_traps::vbump_all_reds(process);
-    VmError::TrapExport(crate::ExportTrap::new(process, continuation, args.to_vec()))
+    VmError::TrapExport(crate::ExportTrap::new(
+        crate::bif_table::trap_export(bif_number),
+        args.to_vec(),
+    ))
 }
 
 /// `ERTS_BIF_YIELD_RETURN`: the loader is resumed with the already-known result.
@@ -449,8 +452,7 @@ fn erts_bif_yield(process: &mut Process, continuation: &'static str, args: &[Ter
 pub(crate) fn erts_bif_yield_return(process: &mut Process, value: Term) -> VmError {
     crate::bif_traps::vbump_all_reds(process);
     VmError::TrapExport(crate::ExportTrap::new(
-        process,
-        crate::natives::sys::BIF_RETURN_TRAP,
+        crate::natives::sys::bif_return_trap_export(),
         vec![value, Term::atom(atoms::UNDEFINED)],
     ))
 }
@@ -459,12 +461,12 @@ pub(crate) fn erts_bif_yield_return(process: &mut Process, value: Term) -> VmErr
 fn seize_or_yield(
     process: &mut Process,
     pid: Option<Pid>,
-    continuation: &'static str,
+    bif_number: usize,
     args: &[Term],
 ) -> Result<(), VmError> {
     match seize_code_load_permission(process, pid) {
         Ok(()) => Ok(()),
-        Err(VmError::Yield) => Err(erts_bif_yield(process, continuation, args)),
+        Err(VmError::Yield) => Err(erts_bif_yield(process, bif_number, args)),
         Err(error) => Err(error),
     }
 }
@@ -1070,7 +1072,12 @@ fn finish(
     pid: Option<Pid>,
     args: &[Term],
 ) -> Result<Term, VmError> {
-    seize_or_yield(process, pid, "erlang:finish_loading/1", args)?;
+    seize_or_yield(
+        process,
+        pid,
+        crate::bif_table::BIF_ERLANG_FINISH_LOADING_1,
+        args,
+    )?;
     let mut barrier = false;
     let result = finish_stage(vm, process, esdp, pid, args, &mut barrier);
     // A load waiting for its code barrier keeps the permission; commit_code_ix releases it.
@@ -1460,7 +1467,7 @@ fn purge(
         seize_or_yield(
             process,
             Some(ctx.pid()),
-            "erts_internal:purge_module/2",
+            crate::bif_table::BIF_ERTS_INTERNAL_PURGE_MODULE_2,
             args,
         )?;
     }
@@ -1603,7 +1610,12 @@ fn delete_module_1_body(
 ) -> Result<Term, VmError> {
     let name = module_name(args[0]).ok_or_else(badarg)?;
     // Port of erts/emulator/beam/beam_bif_load.c:691-694, OTP-29.1.1.
-    seize_or_yield(process, Some(ctx.pid()), "erlang:delete_module/1", args)?;
+    seize_or_yield(
+        process,
+        Some(ctx.pid()),
+        crate::bif_table::BIF_ERLANG_DELETE_MODULE_1,
+        args,
+    )?;
     let result = match delete(process, &name) {
         Ok((result, Some(ended))) => {
             if let Some(runtime) = process.runtime {
@@ -1690,7 +1702,7 @@ fn finish_after_on_load_2_body(
     seize_or_yield(
         process,
         Some(ctx.pid()),
-        "erlang:finish_after_on_load/2",
+        crate::bif_table::BIF_ERLANG_FINISH_AFTER_ON_LOAD_2,
         args,
     )?;
     let result = finish_on_load(&name, keep == atoms::TRUE);
@@ -1780,7 +1792,7 @@ fn wait_release_area(
     }
     Err(erts_bif_yield(
         process,
-        "erts_literal_area_collector:release_area_switch/0",
+        crate::bif_table::BIF_ERTS_LITERAL_AREA_COLLECTOR_RELEASE_AREA_SWITCH_0,
         &[],
     ))
 }

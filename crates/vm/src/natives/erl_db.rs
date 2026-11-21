@@ -13,18 +13,84 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_bifs::ProcessHeapHandle;
 use arinsal_term::{MagicBin, Term, TermBuilder, atoms};
 
-/// `BIF_RET` / `BIF_ERROR` of an ETS body named `bif` (`"m:f/a"`, its `BIF_TRAP_EXPORT(bix)`).
+static ETS_DELETE_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static ETS_SELECT_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static ETS_COUNT_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static ETS_INFO_BINARY_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+
+/// Initialize the hidden ETS continuation exports and the binary information result export.
+// Port of erts/emulator/beam/erl_db.c:4817-4846 (erts_db_init), OTP-29.1.1.
+pub(crate) fn init_trap_exports() {
+    crate::bif_traps::init_hidden_export(
+        &ETS_SELECT_TRAP_EXPORT,
+        "ets",
+        "select_trap",
+        1,
+        crate::bif_table::bif!(ets_select_trap_1),
+    );
+    crate::bif_traps::init_hidden_export(
+        &ETS_COUNT_TRAP_EXPORT,
+        "ets",
+        "count_trap",
+        1,
+        crate::bif_table::bif!(ets_count_trap_1),
+    );
+    crate::bif_traps::init_hidden_export(
+        &ETS_DELETE_TRAP_EXPORT,
+        "ets",
+        "delete_trap",
+        1,
+        crate::bif_table::bif!(ets_delete_trap_1),
+    );
+    crate::bif_traps::init_export_ref(
+        &ETS_INFO_BINARY_EXPORT,
+        "erts_internal",
+        "ets_info_binary",
+        1,
+    );
+}
+
+pub(crate) fn ets_delete_trap_export() -> &'static arinsal_term::ExportEntry {
+    ETS_DELETE_TRAP_EXPORT
+        .get()
+        .expect("ets delete trap initialized")
+}
+
+pub(crate) fn ets_select_trap_export() -> &'static arinsal_term::ExportEntry {
+    ETS_SELECT_TRAP_EXPORT
+        .get()
+        .expect("ets select trap initialized")
+}
+
+pub(crate) fn ets_count_trap_export() -> &'static arinsal_term::ExportEntry {
+    ETS_COUNT_TRAP_EXPORT
+        .get()
+        .expect("ets count trap initialized")
+}
+
+fn ets_info_binary_export() -> &'static arinsal_term::ExportEntry {
+    ETS_INFO_BINARY_EXPORT
+        .get()
+        .copied()
+        .expect("ets_info_binary_trap initialized")
+}
+
+/// `BIF_RET` / `BIF_ERROR` of an ETS body, using its export when `db_get_table` returns `TRAP`.
 #[inline(always)]
 fn finish(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
     i: u64,
-    bif: &'static str,
+    trap_export: impl FnOnce() -> &'static arinsal_term::ExportEntry,
     result: Result<arinsal_term::Term, VmError>,
 ) -> u64 {
     match result {
         Ok(value) => crate::native_hooks::raw(value),
-        Err(error) => finish_error(c_p, reg, i, bif, error),
+        Err(error) => finish_error(c_p, reg, i, trap_export, error),
     }
 }
 
@@ -34,13 +100,13 @@ fn finish_error(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
     i: u64,
-    bif: &'static str,
+    trap_export: impl FnOnce() -> &'static arinsal_term::ExportEntry,
     error: VmError,
 ) -> u64 {
     match error {
         VmError::Freason(freason) => db_bif_fail(c_p, freason),
         // `db_get_table` found the table busy: `*freason_p = TRAP`.
-        VmError::Yield => db_bif_fail_trap(c_p, reg, i, bif),
+        VmError::Yield => db_bif_fail_trap(c_p, reg, i, trap_export()),
         error => crate::natives::bif::bif_ret(c_p, i, Err(error)),
     }
 }
@@ -60,16 +126,15 @@ fn db_bif_fail(c_p: *mut ProcessHeader, freason: u64) -> u64 {
 // Port of erts/emulator/beam/erl_db.c:102-115 (db_bif_fail), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn db_bif_fail_trap(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif: &'static str) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
-    let arity = bif
-        .rsplit_once('/')
-        .and_then(|(_, arity)| arity.parse::<usize>().ok())
-        .expect("an ETS BIF name is m:f/a");
+fn db_bif_fail_trap(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+    export: &'static arinsal_term::ExportEntry,
+) -> u64 {
+    let arity = export.arity() as usize;
     let args = crate::bif_table::bif_arg_vec(reg, arity);
-    let trap = crate::ExportTrap::new(process, bif, args);
+    let trap = crate::ExportTrap::new(export, args);
     crate::natives::bif::bif_ret(c_p, i, Err(VmError::TrapExport(trap)))
 }
 
@@ -84,7 +149,13 @@ fn insert_body<const NEW: bool>(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) 
         return ets_insert_2_list_driver::<NEW>(c_p, reg, i, process, x);
     }
     let result = ets::ets_insert_2::<NEW>(process, &x);
-    finish(c_p, reg, i, insert_bif(NEW), result)
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(insert_bif_number(NEW)),
+        result,
+    )
 }
 
 /// `ets_insert_2_list_info` in the magic binary a trapped list insert keeps: the slice state and
@@ -128,7 +199,13 @@ fn ets_insert_2_list_driver<const NEW: bool>(
     if let Err(error) = ets::help_busy_table(process, tid, own_list_insert) {
         return match state {
             Some(state) => trap_list(c_p, reg, i, process, NEW, tid, objects, state, state_mref),
-            None => finish_error(c_p, reg, i, insert_bif(NEW), error),
+            None => finish_error(
+                c_p,
+                reg,
+                i,
+                || crate::bif_table::trap_export(insert_bif_number(NEW)),
+                error,
+            ),
         };
     }
     let Some(caller) = process.self_pid().and_then(|pid| pid.to_term()) else {
@@ -142,7 +219,13 @@ fn ets_insert_2_list_driver<const NEW: bool>(
         Err(error) => {
             // `ERTS_BIF_ERROR_TRAPPED2(p, freason, BIF_TRAP_EXPORT(bix), ctx->tid, ctx->list)`.
             crate::bif_table::set_bif_arg(reg, 1, objects);
-            finish_error(c_p, reg, i, insert_bif(NEW), error)
+            finish_error(
+                c_p,
+                reg,
+                i,
+                || crate::bif_table::trap_export(insert_bif_number(NEW)),
+                error,
+            )
         }
     }
 }
@@ -188,8 +271,7 @@ fn trap_list(
     // The slice is spent: BUMP_REDS to the end.
     ets::bump_direct(process, isize::MAX);
     let trap = VmError::TrapExport(crate::ExportTrap::new(
-        process,
-        insert_bif(insert_new),
+        crate::bif_table::trap_export(insert_bif_number(insert_new)),
         vec![tid, state_mref],
     ));
     crate::natives::bif::bif_ret(c_p, i, Err(trap))
@@ -198,12 +280,11 @@ fn trap_list(
 /// `sizeof(ets_insert_2_list_info)`: the payload size the magic binary reports.
 const ERTS_LIST_STATE_SIZE: usize = 88;
 
-/// `BIF_TRAP_EXPORT(BIF_ets_insert_2)` / `BIF_TRAP_EXPORT(BIF_ets_insert_new_2)`.
-const fn insert_bif(insert_new: bool) -> &'static str {
+const fn insert_bif_number(insert_new: bool) -> usize {
     if insert_new {
-        "ets:insert_new/2"
+        crate::bif_table::BIF_ETS_INSERT_NEW_2
     } else {
-        "ets:insert/2"
+        crate::bif_table::BIF_ETS_INSERT_2
     }
 }
 
@@ -228,12 +309,35 @@ pub(crate) extern "C" fn ets_lookup_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
     process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let result = ets::ets_lookup_2(process, &x);
-    finish(c_p, reg, i, "ets:lookup/2", result)
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_LOOKUP_2),
+        result,
+    )
 }
 
 /// One ETS BIF body: the table operation on the scheduler's data, `BIF_ERROR` on failure.
 macro_rules! ets_bif {
     ($name:ident, $kind:ident, $module:literal, $function:literal, $arity:literal) => {
+        ets_bif!(
+            @body
+            $name,
+            $kind,
+            $module,
+            $function,
+            $arity,
+            || {
+                const BIF_NUMBER: usize = crate::bif_table::bif_index($module, $function, $arity);
+                crate::bif_table::trap_export(BIF_NUMBER)
+            }
+        );
+    };
+    ($name:ident, $kind:ident, $module:literal, $function:literal, $arity:literal, $trap_export:expr) => {
+        ets_bif!(@body $name, $kind, $module, $function, $arity, $trap_export);
+    };
+    (@body $name:ident, $kind:ident, $module:literal, $function:literal, $arity:literal, $trap_export:expr) => {
         #[doc = concat!($module, ":", $function)]
         pub(crate) extern "C" fn $name(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
             let Some(process) = crate::native_hooks::process_from_header(c_p) else {
@@ -246,7 +350,7 @@ macro_rules! ets_bif {
                 c_p,
                 reg,
                 i,
-                concat!($module, ":", $function, "/", $arity),
+                $trap_export,
                 result,
             )
         }
@@ -264,8 +368,7 @@ fn ets_body(process: &mut Process, kind: ets::EtsBif, x: &[Term]) -> Result<Term
         (EtsBif::Info, 2) if x[1] == Term::atom(atoms::BINARY) => {
             // Port of erts/emulator/beam/erl_db.c (ets_info_2: BIF_TRAP1 ets_info_binary_trap).
             Err(VmError::TrapExport(crate::ExportTrap::new(
-                process,
-                "erts_internal:ets_info_binary/1",
+                ets_info_binary_export(),
                 vec![x[0]],
             )))
         }
@@ -280,7 +383,13 @@ pub(crate) extern "C" fn ets_member_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
     process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let result = ets::ets_member_2(process, &x);
-    finish(c_p, reg, i, "ets:member/2", result)
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_MEMBER_2),
+        result,
+    )
 }
 
 ets_bif!(
@@ -498,8 +607,7 @@ pub(crate) extern "C" fn ets_delete_trap_1(c_p: *mut ProcessHeader, reg: *mut u6
         Some(false) => {
             ets::bump_direct(process, isize::MAX);
             let trap = VmError::TrapExport(crate::ExportTrap::new(
-                process,
-                "ets:delete_trap/1",
+                ets_delete_trap_export(),
                 vec![state],
             ));
             crate::natives::bif::bif_ret(c_p, i, Err(trap))
@@ -514,8 +622,17 @@ pub(crate) extern "C" fn ets_delete_trap_1(c_p: *mut ProcessHeader, reg: *mut u6
 
 // `ets:select_trap/1` and `ets:count_trap/1`, the hidden exports a trapped traversal continues
 // in. Port of erts/emulator/beam/erl_db.c (ets_select_trap_1, ets_select_count_1), OTP-29.1.1.
-ets_bif!(ets_select_trap_1, Select, "ets", "select_trap", 1);
-ets_bif!(ets_count_trap_1, SelectCount, "ets", "count_trap", 1);
+ets_bif!(ets_select_trap_1, Select, "ets", "select_trap", 1, || {
+    ets_select_trap_export()
+});
+ets_bif!(
+    ets_count_trap_1,
+    SelectCount,
+    "ets",
+    "count_trap",
+    1,
+    ets_count_trap_export
+);
 
 /// `CONTEXT_REDS * 10` list cells per pass of `ets:reverse/3`.
 const REVERSE_CELLS: i64 = 40_000;
@@ -546,8 +663,7 @@ pub(crate) extern "C" fn ets_reverse_3(c_p: *mut ProcessHeader, reg: *mut u64, i
         if max_iter == 0 {
             ets::bump_direct(process, isize::MAX);
             let trap = VmError::TrapExport(crate::ExportTrap::new(
-                process,
-                "ets:reverse/3",
+                crate::natives::ets::ets_reverse_export(),
                 vec![list, result, a3],
             ));
             return crate::natives::bif::bif_ret(c_p, i, Err(trap));

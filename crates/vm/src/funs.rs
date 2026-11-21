@@ -357,16 +357,19 @@ impl Vm {
         trap: crate::ExportTrap,
         ctx: Option<&mut RunCtx<'_, crate::Process>>,
     ) -> Result<ImportOutcome, VmError> {
-        let target = trap.target;
-        let (module, function, arity) = (target.module, target.function, target.arity);
+        let target = trap.entry;
+        let module_atom = target.module();
+        let function_atom = target.function();
+        let atoms = global_atoms();
+        let module = atoms.text(module_atom).unwrap_or("");
+        let function = atoms.text(function_atom).unwrap_or("");
+        let arity = target.arity() as usize;
         if arity != trap.args.len() {
             return Err(VmError::Unsupported(format!(
                 "trap to {module}:{function}/{arity} with {} arguments",
                 trap.args.len()
             )));
         }
-        let module_atom = trap.entry.module();
-        let function_atom = trap.entry.function();
         if !crate::trace_bp::any_pattern()
             && !crate::trace::saves_calls(p)
             && !code_tables(erts_active_code_ix())
@@ -420,12 +423,12 @@ impl Vm {
         p: &mut Process,
         trap: crate::ExportTrap,
     ) -> Result<ImportOutcome, VmError> {
-        let target = trap.target;
+        let target = trap.entry;
         let trap_pc = crate::bif_traps::bif_export_trap_pc();
         crate::bif_traps::install_export_trap(
             p,
             trap_pc,
-            (target.module_atom, target.function_atom),
+            (target.module(), target.function()),
             &trap,
             // The slice ends here: this yield is the trap's context switch.
             false,

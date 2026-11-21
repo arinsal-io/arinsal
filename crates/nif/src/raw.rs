@@ -9,7 +9,7 @@ use arinsal_term::{
     BinaryOwner, BinaryRef, ExternalBinary, FloatRef, ListIter, MagicBin, MagicPayload, MagicRef,
     Term, TermBuilder, TupleRef,
 };
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, c_char, c_uint, c_void};
 
 /// A magic payload whose destructor defers payload destruction until its monitor state reaches
 /// zero, and whose monitor state stays at a stable address inside the payload.
@@ -273,4 +273,26 @@ pub(crate) fn float_view<'a>(t: Term) -> Option<FloatRef<'a>> {
 pub(crate) fn tuple_view<'a>(t: Term) -> Option<TupleRef<'a>> {
     // SAFETY: the term's heap stays live and unmoved for the NIF call.
     unsafe { t.tuple_ref() }
+}
+
+/// Whether a static `ErlNifFunc` table contains `name/arity`.
+pub(crate) fn entry_has_function(
+    funcs: *const crate::ErlNifFunc,
+    n: usize,
+    name: &str,
+    arity: u32,
+) -> bool {
+    if funcs.is_null() || n == 0 {
+        return false;
+    }
+    // SAFETY: `funcs` is the static `ErlNifFunc` table of this library entry.
+    let funcs = unsafe { std::slice::from_raw_parts(funcs, n) };
+    funcs.iter().any(|function| {
+        if function.name.is_null() {
+            return false;
+        }
+        // SAFETY: each function name is a static C string in the table.
+        let function_name = unsafe { CStr::from_ptr(function.name) };
+        function_name.to_bytes() == name.as_bytes() && function.arity == arity as c_uint
+    })
 }

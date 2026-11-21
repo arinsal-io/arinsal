@@ -989,6 +989,15 @@ pub(crate) fn bset_running_dirty_psflg(c_p: &mut Process, flag: u32) {
     });
 }
 
+/// `erts_schedule_dirty_sys_execution(c_p)` for the currently executing process.
+// Port of erts/emulator/beam/erl_process.h:2253 (`erts_schedule_dirty_sys_execution`),
+// OTP-29.1.1.
+pub(crate) fn schedule_dirty_sys_execution(c_p: &mut Process) {
+    arinsal_sched::erts_proc_sched_data(c_p, |_, esdp| {
+        arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.set_dirty_active_sys())
+    });
+}
+
 fn bset_dirty_bits(state: &std::sync::atomic::AtomicU32, flag: u32) {
     use arinsal_sched::psflg;
     let _ = state.fetch_update(
@@ -1899,7 +1908,7 @@ struct ErtsStaticNif {
 }
 
 /// `erts_static_nif_tab`.
-static ERTS_STATIC_NIF_TAB: [ErtsStaticNif; 3] = [
+static ERTS_STATIC_NIF_TAB: [ErtsStaticNif; 6] = [
     ErtsStaticNif {
         nif_init: arinsal_nif_file::prim_file_nif_init,
         taint: false,
@@ -1910,6 +1919,18 @@ static ERTS_STATIC_NIF_TAB: [ErtsStaticNif; 3] = [
     },
     ErtsStaticNif {
         nif_init: arinsal_nif_zlib::zlib_nif_init,
+        taint: false,
+    },
+    ErtsStaticNif {
+        nif_init: arinsal_nif_tty::prim_tty_nif_init,
+        taint: false,
+    },
+    ErtsStaticNif {
+        nif_init: arinsal_nif_socket::prim_socket_nif_init,
+        taint: false,
+    },
+    ErtsStaticNif {
+        nif_init: arinsal_nif_socket::prim_net_nif_init,
         taint: false,
     },
 ];
@@ -2094,13 +2115,8 @@ pub(crate) fn erts_load_nif(
         return Ok(term);
     }
     let loaded = match caller.as_str() {
-        "zstd" | "prim_tty" | "prim_socket" | "prim_net" => {
+        "zstd" => {
             intern_load_atoms(&caller)?;
-            if caller == "prim_socket"
-                && let Ok(info) = arinsal_term::to_owned(info)
-            {
-                arinsal_nif_socket::load_info(&info);
-            }
             Term::atom(arinsal_term::atoms::OK)
         }
         "erl_tracer" => {
@@ -2818,8 +2834,6 @@ fn call_values(
 pub(crate) fn lookup(module: &str, function: &str, arity: u8) -> Option<BifFn> {
     match module {
         "zstd" => arinsal_nif_zlib::lookup(module, function, arity),
-        "prim_tty" => arinsal_nif_tty::lookup(module, function, arity),
-        "prim_socket" | "prim_net" => arinsal_nif_socket::lookup(module, function, arity),
         _ => None,
     }
 }

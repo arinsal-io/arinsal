@@ -683,10 +683,10 @@ impl Process {
             // SAFETY: boxed arguments point into `self.stack`, which outlives the call.
             self.regs.x_reg_array[i] = unsafe { Term::from_raw_bits(*arg) };
         }
-        // erl_create_process (erl_process.c:12598-12620): the callee's return address at the
-        // stack bottom; the native exit fragment stands in for `beam_normal_exit` here.
+        // erl_create_process (erl_process.c:12598-12620): `beam_normal_exit` is the callee's
+        // return address at the stack bottom.
         let bottom = self.stack.len() - 1;
-        self.stack[bottom] = super::rt::arinsal_enter_native_return as *const () as u64;
+        self.stack[bottom] = super::test_sched::beam_normal_exit() as u64;
         self.header.stop = self.stack.as_mut_ptr().wrapping_add(bottom);
         // `entry` is a function entry of a module generated for the x86-64 BeamAsm register
         // contract, alive in executable memory for the duration of the call; the process

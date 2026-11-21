@@ -395,7 +395,7 @@ impl BeamModuleAssembler {
         let fail = self
             .resolve_beam_label(arg_label(fail)?)
             .ok_or(AsmError::Operand("list test to an unknown label"))?;
-        self.asm.emit_is_cons(fail, RET, Distance::Long)?;
+        self.emit_is_cons(fail, RET, Distance::Long)?;
         self.emit_get_list_from_reg(RET, hd, tl)
     }
 
@@ -412,7 +412,7 @@ impl BeamModuleAssembler {
         let fail = self
             .resolve_beam_label(arg_label(fail)?)
             .ok_or(AsmError::Operand("list test to an unknown label"))?;
-        self.asm.emit_is_cons(fail, RET, Distance::Long)?;
+        self.emit_is_cons(fail, RET, Distance::Long)?;
         let ptr = self.asm.emit_ptr_val(RET, RET);
         self.mov_preserve_cache_load(ARG2, get_car_ref(ptr, 8))?;
         self.mov_arg_from_reg(hd, ARG2)
@@ -431,7 +431,7 @@ impl BeamModuleAssembler {
         let fail = self
             .resolve_beam_label(arg_label(fail)?)
             .ok_or(AsmError::Operand("list test to an unknown label"))?;
-        self.asm.emit_is_cons(fail, RET, Distance::Long)?;
+        self.emit_is_cons(fail, RET, Distance::Long)?;
         let ptr = self.asm.emit_ptr_val(RET, RET);
         self.mov_preserve_cache_load(ARG2, get_cdr_ref(ptr, 8))?;
         self.mov_arg_from_reg(tl, ARG2)
@@ -1181,7 +1181,7 @@ impl BeamModuleAssembler {
         self.mov_arg_to_reg(ARG2, src)?;
         let boxed_ptr = self.asm.emit_ptr_val(ARG2, ARG2);
         if self.masked_types(src, type_id::MAYBE_BOXED) == type_id::TUPLE {
-            self.asm.emit_is_boxed(not_tuple, ARG2, Distance::Long)?;
+            self.emit_is_boxed(not_tuple, ARG2, Distance::Long)?;
             self.preserve_cache(&[], &[], |m| {
                 m.asm
                     .emit(|e| e.cmp_mi(emit_boxed_val(boxed_ptr, 0, 4), arity_word))?;
@@ -4246,27 +4246,27 @@ impl BeamModuleAssembler {
         distance: Distance,
     ) -> Result<(), AsmError> {
         if self.always_one_of(src1, type_id::ALWAYS_BOXED) {
-            return self.asm.emit_is_boxed(unequal, reg2, distance);
+            return self.emit_is_boxed(unequal, reg2, distance);
         }
         if self.always_one_of(src2, type_id::ALWAYS_BOXED) {
-            return self.asm.emit_is_boxed(unequal, reg1, distance);
+            return self.emit_is_boxed(unequal, reg1, distance);
         }
         if self.exact_type(src1, type_id::CONS) {
-            return self.asm.emit_is_cons(unequal, reg2, distance);
+            return self.emit_is_cons(unequal, reg2, distance);
         }
         if self.exact_type(src2, type_id::CONS) {
-            return self.asm.emit_is_cons(unequal, reg1, distance);
+            return self.emit_is_cons(unequal, reg1, distance);
         }
 
         self.asm.emit(|e| e.mov_rr(RETD, reg1.r32()))?;
         self.asm.emit(|e| e.or_rr(RETD, reg2.r32()))?;
         if self.never_one_of(src1, type_id::CONS) || self.never_one_of(src2, type_id::CONS) {
-            return self.asm.emit_is_boxed(unequal, RET, distance);
+            return self.emit_is_boxed(unequal, RET, distance);
         }
         if self.never_one_of(src1, type_id::ALWAYS_BOXED)
             || self.never_one_of(src2, type_id::ALWAYS_BOXED)
         {
-            return self.asm.emit_is_cons(unequal, RET, distance);
+            return self.emit_is_cons(unequal, RET, distance);
         }
         self.asm.emit(|e| e.and_ri(RETB, TAG_PRIMARY_MASK as i64))?;
         self.asm.emit(|e| e.cmp_ri(RETB, TAG_PRIMARY_MASK as i64))?;
@@ -4309,7 +4309,7 @@ impl BeamModuleAssembler {
                     let head = head.word() as i64;
                     self.mov_arg_to_reg(RET, x)?;
                     if !self.exact_type(x, type_id::CONS) {
-                        self.asm.emit_is_cons(fail, RET, Distance::Long)?;
+                        self.emit_is_cons(fail, RET, Distance::Long)?;
                     }
                     let ptr = self.asm.emit_ptr_val(RET, RET);
                     if is_int32(head) {
@@ -4430,7 +4430,7 @@ impl BeamModuleAssembler {
                     let head = head.word() as i64;
                     self.mov_arg_to_reg(RET, x)?;
                     if !self.exact_type(x, type_id::CONS) {
-                        self.asm.emit_is_cons(next, RET, Distance::Short)?;
+                        self.emit_is_cons(next, RET, Distance::Short)?;
                     }
                     let ptr = self.asm.emit_ptr_val(RET, RET);
                     if is_int32(head) {
@@ -4739,7 +4739,7 @@ impl BeamModuleAssembler {
         } else if self.exact_type(lhs, type_id::INTEGER) && self.always_small(rhs) {
             let sign_bit = TAG_HEADER_NEG_BIG - TAG_HEADER_POS_BIG;
             need_generic = false;
-            self.asm.emit_is_boxed(small, ARG1, Distance::Short)?;
+            self.emit_is_boxed(small, ARG1, Distance::Short)?;
             let boxed = self.asm.emit_ptr_val(ARG1, ARG1);
             self.asm
                 .emit(|e| e.mov_rm(RETD, emit_boxed_val(boxed, 0, 4)))?;
@@ -4748,7 +4748,7 @@ impl BeamModuleAssembler {
             self.asm.short_jmp(next)?;
         } else if self.always_small(lhs) && self.exact_type(rhs, type_id::INTEGER) {
             need_generic = false;
-            self.asm.emit_is_boxed(small, ARG2, Distance::Short)?;
+            self.emit_is_boxed(small, ARG2, Distance::Short)?;
             let boxed = self.asm.emit_ptr_val(ARG2, ARG2);
             self.asm
                 .emit(|e| e.mov_rm(RETD, emit_boxed_val(boxed, 0, 4)))?;
@@ -4966,6 +4966,9 @@ impl BeamModuleAssembler {
         let next = self.asm.new_label();
         let generic = self.asm.new_label();
         let mut need_generic = true;
+        // erts `goto test_done` after the combined small+range check
+        // (instr_common.cpp:2690-2711): skip the second range test, keep the generic fragment.
+        let mut skip_small_range = false;
         self.mov_arg_to_reg(ARG1, src)?;
 
         if self.always_small(src) {
@@ -4990,8 +4993,7 @@ impl BeamModuleAssembler {
             self.asm.jcc(CondCode::NE, generic)?;
             self.cmp(RET, max_imm.wrapping_sub(min_imm), ARG4)?;
             self.asm.jcc(CondCode::A, small_fail)?;
-            need_generic = false;
-            self.asm.short_jmp(next)?;
+            skip_small_range = true;
         } else {
             self.asm.emit(|e| e.mov_rr(RETD, ARG1D))?;
             self.asm.emit(|e| e.and_ri(RETB, TAG_IMMED1_MASK))?;
@@ -4999,23 +5001,25 @@ impl BeamModuleAssembler {
             self.asm.short_jcc(CondCode::NE, generic)?;
         }
 
-        if same_fail {
-            self.preserve_cache(&[ARG1, RET], &[], |m| {
-                m.sub(ARG1, immediate_word(min)?, RET)?;
-                m.cmp(
-                    ARG1,
-                    immediate_word(max)?.wrapping_sub(immediate_word(min)?),
-                    RET,
-                )?;
-                m.asm.jcc(CondCode::A, small_fail)
-            })?;
-        } else {
-            self.preserve_cache(&[RET], &[], |m| {
-                m.cmp_arg_reg(ARG1, min, RET)?;
-                m.asm.jcc(CondCode::L, small_fail)?;
-                m.cmp_arg_reg(ARG1, max, RET)?;
-                m.asm.jcc(CondCode::G, large_fail)
-            })?;
+        if !skip_small_range {
+            if same_fail {
+                self.preserve_cache(&[ARG1, RET], &[], |m| {
+                    m.sub(ARG1, immediate_word(min)?, RET)?;
+                    m.cmp(
+                        ARG1,
+                        immediate_word(max)?.wrapping_sub(immediate_word(min)?),
+                        RET,
+                    )?;
+                    m.asm.jcc(CondCode::A, small_fail)
+                })?;
+            } else {
+                self.preserve_cache(&[RET], &[], |m| {
+                    m.cmp_arg_reg(ARG1, min, RET)?;
+                    m.asm.jcc(CondCode::L, small_fail)?;
+                    m.cmp_arg_reg(ARG1, max, RET)?;
+                    m.asm.jcc(CondCode::G, large_fail)
+                })?;
+            }
         }
         if need_generic {
             self.asm.short_jmp(next)?;

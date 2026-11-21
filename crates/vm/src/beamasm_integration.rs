@@ -217,8 +217,6 @@ struct DispatchRegistry {
     // Leaked on first registration: native BIF calls read these on every call, and a shared
     // reference count would bounce between schedulers. Each is a few hundred bytes per import.
     by_identity: HashMap<usize, &'static DispatchTarget>,
-    // Slots for `call_bif_mfa`; unlike imports they always enter the BIF itself.
-    bif_mfas: HashMap<Mfa, Arc<DispatchTarget>>,
 }
 
 impl DispatchRegistry {
@@ -402,43 +400,34 @@ fn import_entries(module: &arinsal_loader::Module) -> Option<ImportEntries> {
 }
 
 /// The export the BIF `module:function/arity` runs under when its export entry is called
-/// (`call_bif_mfa`): `c_p->current` while its `bif_table[].f` runs.
-// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:819-838 (call_bif_mfa) and 729-739
-// (call_bif_shared stores `&ep->info.mfa` in `c_p->current`), OTP-29.1.1.
+/// (`call_bif_mfa`): `c_p->current` while its `bif_table[].f` runs. `None` for an MFA whose
+/// atoms do not exist (no module ever named it).
+// Port of erts/emulator/beam/export.h (erts_active_export_entry) and
+// erts/emulator/beam/jit/beam_jit_main.cpp:117-153 (install_bifs: every bif.tab MFA has its
+// Export from boot), OTP-29.1.1: the one export of the MFA, as every other caller sees it.
 pub(crate) fn bif_mfa_export(module: &str, function: &str, arity: u32) -> Option<ExportDispatch> {
-    export_dispatch(bif_mfa_entry(module, function, arity)?)
+    let mfa = (
+        global_atoms().get(module)?,
+        global_atoms().get(function)?,
+        arity,
+    );
+    export_dispatch(Arc::as_ptr(make_export(mfa)) as usize)
 }
 
-/// Returns the dispatch slot that runs the BIF `module:function/arity` from its stub body.
-fn bif_mfa_entry(module: &str, function: &str, arity: u32) -> Option<usize> {
-    let trampoline = crate::beam_jit_main::beam_export_trampoline();
-    let save_calls = crate::beam_jit_main::beam_save_calls_export();
-    let mut registry = dispatch_registry().write().ok()?;
-    let module_atom = global_atoms().get(module)?;
-    let function_atom = global_atoms().get(function)?;
-    let key = (module_atom, function_atom, arity);
-    let entry = Arc::clone(registry.bif_mfas.entry(key).or_insert_with(|| {
-        let (class, bits) = if let Ok(arity8) = u8::try_from(arity) {
-            let has_bif = arinsal_spec::bif_lookup(module, function, arity8).is_some();
-            crate::natives::classify(module, function, arity8, has_bif)
-        } else {
-            (arinsal_loader::ImportClass::Remote, 0)
-        };
-        Arc::new(DispatchTarget {
-            slot: new_export_slot(key, trampoline, save_calls),
-            light_kind: light_kind(module, function, arity),
-            module: module.to_owned(),
-            function: function.to_owned(),
-            module_atom,
-            function_atom,
-            arity,
-            class,
-            native_bits: bits,
-        })
-    }));
-    let identity = Arc::as_ptr(entry.slot) as usize;
-    registry.intern_identity(identity, &entry);
-    Some(identity)
+/// `bif_table[erts_active_export_entry(M,F,A)->bif_number].f`, the function `call_bif_mfa`
+/// calls.
+// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:819-838 and
+// erts/emulator/beam/jit/x86/instr_bif.cpp:912 (emit_call_bif_mfa), OTP-29.1.1.
+pub(crate) fn call_bif_mfa_function(
+    module: &str,
+    function: &str,
+    arity: u8,
+) -> Result<u64, String> {
+    let bif = bif_mfa_export(module, function, u32::from(arity))
+        .map_or(0, |export| export.bif_table_function());
+    (bif != 0)
+        .then_some(bif as u64)
+        .ok_or_else(|| format!("no BIF function for {module}:{function}/{arity}"))
 }
 
 // Port of erts/emulator/beam/export.c:154-180 (find an export) and erts_export_put, OTP-29.1.1.
@@ -506,9 +495,6 @@ pub(crate) fn set_bif_traced(module: &str, function: &str, arity: u32, traced: b
         return;
     };
     if let Some(target) = registry.exports.dispatch.get(&mfa) {
-        target.slot.set_bif_traced(traced);
-    }
-    if let Some(target) = registry.bif_mfas.get(&mfa) {
         target.slot.set_bif_traced(traced);
     }
 }

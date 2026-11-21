@@ -26,6 +26,42 @@ use arinsal_external::{EncodeError, TERM_TO_BINARY_LOOP_FACTOR, TtbContext, TtbS
 use arinsal_term::raw::BinRef;
 use arinsal_term::{HeapReservation, Term, TermBuilder, atoms};
 
+static TERM_TO_BINARY_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static BINARY_TO_TERM_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+
+/// Initialize `term_to_binary_trap_export` and `binary_to_term_trap_export`.
+// Port of erts/emulator/beam/external.c:124-133 (`erts_init_external`), OTP-29.1.1.
+pub(crate) fn init_trap_exports() {
+    crate::bif_traps::init_hidden_export(
+        &TERM_TO_BINARY_TRAP_EXPORT,
+        "erts_internal",
+        "term_to_binary_trap",
+        1,
+        crate::bif_table::bif!(term_to_binary_trap_1),
+    );
+    crate::bif_traps::init_hidden_export(
+        &BINARY_TO_TERM_TRAP_EXPORT,
+        "erts_internal",
+        "binary_to_term_trap",
+        1,
+        crate::bif_table::bif!(binary_to_term_trap_1),
+    );
+}
+
+fn term_to_binary_trap_export() -> &'static arinsal_term::ExportEntry {
+    TERM_TO_BINARY_TRAP_EXPORT
+        .get()
+        .expect("term_to_binary_trap_export initialized by erl_init")
+}
+
+fn binary_to_term_trap_export() -> &'static arinsal_term::ExportEntry {
+    BINARY_TO_TERM_TRAP_EXPORT
+        .get()
+        .expect("binary_to_term_trap_export initialized by erl_init")
+}
+
 /// The BIF error of a failure of either layer.
 trait ToBifError {
     fn to_bif(self) -> BifError;
@@ -50,8 +86,6 @@ impl ToBifError for EncodeError {
 /// binary's `orig_size`.
 // Port of erts/emulator/beam/dist.h (TTBContext), OTP-29.1.1.
 const ERTS_TTB_CONTEXT_SIZE: usize = 296;
-
-const TERM_TO_BINARY_TRAP: &str = "erts_internal:term_to_binary_trap/1";
 
 /// The four BIFs that share `erts_term_to_binary_int`, indexed by the `bif_ix` of the trap
 /// tuple: name, arity, `iovec`.
@@ -260,7 +294,10 @@ fn ttb_outcome(
                 // ERTS_BIF_YIELD_RETURN: ERTS_VBUMP_ALL_REDS, then bif_return_trap.
                 crate::bif_traps::vbump_all_reds(process);
                 let undefined = Term::atom(atoms::UNDEFINED);
-                let trap = bif_trap(process, "erlang:bif_return_trap/2", vec![value, undefined]);
+                let trap = bif_trap(
+                    crate::natives::sys::bif_return_trap_export(),
+                    vec![value, undefined],
+                );
                 return TtbOutcome::Trap(trap);
             }
             TtbOutcome::Value(value)
@@ -294,7 +331,7 @@ fn ttb_outcome(
             // BUMP_ALL_REDS(p).
             process.heap.abi.fcalls = 0;
             match tuple {
-                Ok(state) => TtbOutcome::Trap(bif_trap(process, TERM_TO_BINARY_TRAP, vec![state])),
+                Ok(state) => TtbOutcome::Trap(bif_trap(term_to_binary_trap_export(), vec![state])),
                 Err(_) => TtbOutcome::Failed(BifError::SystemLimit),
             }
         }
@@ -382,8 +419,6 @@ const B2T_MEMCPY_FACTOR: i64 = 8;
 /// binary's `orig_size`.
 // Port of erts/emulator/beam/external.c (B2TContext), OTP-29.1.1.
 const ERTS_B2T_CONTEXT_SIZE: usize = 296;
-
-const BINARY_TO_TERM_TRAP: &str = "erts_internal:binary_to_term_trap/1";
 
 pub(crate) type B2tHolder = TrapContext<Option<Box<B2tContext<'static>>>>;
 
@@ -536,7 +571,7 @@ fn b2t_exit_exported(
         holder.0 = Some(ctx);
     });
     process.heap.abi.fcalls = 0;
-    let trap = bif_trap(process, BINARY_TO_TERM_TRAP, vec![mref]);
+    let trap = bif_trap(binary_to_term_trap_export(), vec![mref]);
     bif_ret(c_p, i, Err(trap))
 }
 

@@ -7,6 +7,27 @@ use arinsal_term::{Atom, Term, TermBuilder, TermKind, global_atoms, to_owned};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
+static FLUSH_MONITOR_MESSAGES_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> =
+    OnceLock::new();
+
+/// Initialize the regular `erts_export_put` target used by `demonitor/2`.
+// Port of erts/emulator/beam/bif.c:5542-5544 (`erts_init_bif`), OTP-29.1.1.
+pub(crate) fn init_trap_exports() {
+    crate::bif_traps::init_export_ref(
+        &FLUSH_MONITOR_MESSAGES_EXPORT,
+        "erts_internal",
+        "flush_monitor_messages",
+        3,
+    );
+}
+
+pub(crate) fn flush_monitor_messages_export() -> &'static arinsal_term::ExportEntry {
+    FLUSH_MONITOR_MESSAGES_EXPORT
+        .get()
+        .copied()
+        .expect("flush_monitor_messages initialized by erl_init")
+}
+
 #[cfg(feature = "pf-mem-counters")]
 pub(crate) static PF_SPAWN_FUN_LOAD_NS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -431,17 +452,12 @@ pub(crate) fn demonitor_flags(term: Term) -> Option<(bool, bool)> {
 /// `erts_internal:flush_monitor_messages(Ref, Multi, Res)`, with `Multi` false for a plain monitor.
 // Port of erts/emulator/beam/bif.c:640-654 (demonitor_2 flush_messages: BIF_TRAP3
 // flush_monitor_messages_trap), OTP-29.1.1.
-pub(crate) fn flush_monitor_trap(process: &Process, reference: Term, result: Term) -> VmError {
+pub(crate) fn flush_monitor_trap(reference: Term, result: Term) -> VmError {
     VmError::TrapExport(crate::ExportTrap::new(
-        // This BIF may run without a scheduler runtime in unit-level VM calls; the export entry
-        // helper then uses the same unloaded-export stub as `make_fun/3`.
-        process,
-        FLUSH_MONITOR_CONTINUATION,
+        flush_monitor_messages_export(),
         vec![reference, Term::atom(arinsal_term::atoms::FALSE), result],
     ))
 }
-
-const FLUSH_MONITOR_CONTINUATION: &str = "erts_internal:flush_monitor_messages/3";
 
 pub(crate) fn reference(process: &mut Process, id: u64) -> Result<Term, VmError> {
     let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
@@ -1203,8 +1219,8 @@ fn run_request(
     ) && !ctx.scheduler_type().is_dirty()
     {
         process.cold_mut().dirty_sys_tasks.push(pending);
-        process.slice_mut().dirty_sys_gc = true;
-        return Err(VmError::Dirty(arinsal_sched::DirtyKind::Cpu));
+        ctx.set_dirty_active_sys();
+        return Ok(());
     }
     // Port of erts/emulator/beam/erl_gc.c:688-715 (check_for_possibly_long_gc) as called for
     // the ERTS_PSTT_GC system task (erl_process.c:11018-11040), OTP-29.1.1: a potentially
@@ -1219,8 +1235,8 @@ fn run_request(
         && potentially_long_gc(process, *major)
     {
         process.cold_mut().dirty_sys_tasks.push(pending);
-        process.slice_mut().dirty_sys_gc = true;
-        return Err(VmError::Dirty(arinsal_sched::DirtyKind::Cpu));
+        ctx.set_dirty_active_sys();
+        return Ok(());
     }
     reply_request(process, ctx, pending)
 }
@@ -1771,8 +1787,7 @@ pub(crate) fn is_process_alive_2(
             // before returning `ok`.
             if ctx.has_incoming_signals() {
                 return Err(VmError::TrapExport(crate::ExportTrap::new(
-                    process,
-                    crate::natives::sys::BIF_HANDLE_SIGNALS_RETURN,
+                    crate::natives::sys::bif_handle_signals_return_export(),
                     vec![
                         pid.to_term().unwrap_or(Term::NIL),
                         Term::atom(arinsal_term::atoms::OK),

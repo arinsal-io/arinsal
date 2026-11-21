@@ -14,15 +14,59 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_bifs::{BifError, Ctx, ProcessHeapHandle};
 use arinsal_term::{MagicBin, Term, TermBuilder};
 
-/// `re:ucompile/2`, the named Erlang export `erts_export_put(am_re, am_ucompile, 2)`.
-// Port of erts/emulator/beam/erl_bif_re.c (ucompile_trap_exportp), OTP-29.1.1.
-const RE_UCOMPILE_TRAP: &str = "re:ucompile/2";
-
 const CONTEXT_REDS: i32 = 4_000;
 const ERTS_REGEX_RESTART_CONTEXT_SIZE: usize = 64;
-const RE_RUN_CONTINUATION: &str = "erlang:re_run_trap/3";
-const RE_GRUN_CONTINUATION: &str = "re:grun/3";
-const RE_URUN_CONTINUATION: &str = "re:urun/3";
+
+static RE_RUN_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static RE_GRUN_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static RE_URUN_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static RE_UCOMPILE_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+
+/// Initialize the regex module's continuation and export entries.
+// Port of erts/emulator/beam/erl_bif_re.c:220-224 (`erts_init_bif_re`), OTP-29.1.1.
+pub(crate) fn init_trap_exports() {
+    crate::bif_traps::init_hidden_export(
+        &RE_RUN_TRAP_EXPORT,
+        "erlang",
+        "re_run_trap",
+        3,
+        crate::bif_table::bif!(re_run_trap_3),
+    );
+    crate::bif_traps::init_export_ref(&RE_GRUN_EXPORT, "re", "grun", 3);
+    crate::bif_traps::init_export_ref(&RE_URUN_EXPORT, "re", "urun", 3);
+    crate::bif_traps::init_export_ref(&RE_UCOMPILE_EXPORT, "re", "ucompile", 2);
+}
+
+fn re_run_trap_export() -> &'static arinsal_term::ExportEntry {
+    RE_RUN_TRAP_EXPORT
+        .get()
+        .expect("re_run_trap_export initialized by erl_init")
+}
+
+fn re_grun_export() -> &'static arinsal_term::ExportEntry {
+    RE_GRUN_EXPORT
+        .get()
+        .copied()
+        .expect("re:grun/3 initialized by erl_init")
+}
+
+fn re_urun_export() -> &'static arinsal_term::ExportEntry {
+    RE_URUN_EXPORT
+        .get()
+        .copied()
+        .expect("re:urun/3 initialized by erl_init")
+}
+
+fn re_ucompile_export() -> &'static arinsal_term::ExportEntry {
+    RE_UCOMPILE_EXPORT
+        .get()
+        .copied()
+        .expect("re:ucompile/2 initialized by erl_init")
+}
 
 type RestartContext = TrapContext<Option<Box<arinsal_re::RunState>>>;
 
@@ -170,11 +214,8 @@ fn run(
                             }
                         }
                     };
-                    let trap = ExportTrap::new(
-                        process,
-                        RE_RUN_CONTINUATION,
-                        vec![args[0], args[1], restart],
-                    );
+                    let trap =
+                        ExportTrap::new(re_run_trap_export(), vec![args[0], args[1], restart]);
                     bif_ret(c_p, i, Err(VmError::TrapExport(trap)))
                 }
             }
@@ -184,18 +225,13 @@ fn run(
         }
         arinsal_re::RunDispatch::Global(arinsal_re::GlobalRun::UnicodeTrap) => {
             let trap = ExportTrap::new(
-                process,
-                RE_URUN_CONTINUATION,
+                re_urun_export(),
                 vec![args[0], args[1], args.get(2).copied().unwrap_or(Term::NIL)],
             );
             bif_ret(c_p, i, Err(VmError::TrapExport(trap)))
         }
         arinsal_re::RunDispatch::Global(arinsal_re::GlobalRun::Trap { pattern, options }) => {
-            let trap = ExportTrap::new(
-                process,
-                RE_GRUN_CONTINUATION,
-                vec![args[0], pattern, options],
-            );
+            let trap = ExportTrap::new(re_grun_export(), vec![args[0], pattern, options]);
             bif_ret(c_p, i, Err(VmError::TrapExport(trap)))
         }
     }
@@ -263,7 +299,7 @@ fn compile(c_p: *mut ProcessHeader, i: u64, pattern: Term, options: Term) -> u64
     process.heap.note_bif_entry();
     match arinsal_re::compile_traps_to_ucompile(pattern, options) {
         Ok(true) => {
-            let trap = ExportTrap::new(process, RE_UCOMPILE_TRAP, vec![pattern, options]);
+            let trap = ExportTrap::new(re_ucompile_export(), vec![pattern, options]);
             bif_ret(c_p, i, Err(VmError::TrapExport(trap)))
         }
         Ok(false) => invoke(c_p, i, process, "compile", &[pattern, options]),

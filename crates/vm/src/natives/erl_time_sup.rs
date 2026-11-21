@@ -6,6 +6,21 @@ use crate::bif_table::bif_args;
 use crate::natives::bif::{badarg, bif_ret};
 use crate::natives::erl_bif_lists::bif_trap;
 use crate::{Process, VmError};
+
+static CONVERT_TIME_UNIT_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+
+/// Cache the export used when the C time conversion helper delegates to `erlang.erl`.
+// Port of erts/emulator/beam/erl_time_sup.c (init_time), OTP-29.1.1.
+pub(crate) fn init_trap_exports() {
+    crate::bif_traps::init_export_ref(&CONVERT_TIME_UNIT_EXPORT, "erlang", "convert_time_unit", 3);
+}
+
+fn convert_time_unit_export() -> &'static arinsal_term::ExportEntry {
+    CONVERT_TIME_UNIT_EXPORT
+        .get()
+        .expect("convert_time_unit export initialized by erl_init")
+}
 use arinsal_beamasm::ProcessHeader;
 use arinsal_bifs::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, atoms, global_atoms};
@@ -100,8 +115,7 @@ fn convert_native(
         let native = Term::small(NATIVE as i64).ok_or_else(system_limit)?;
         let value = integer(process, external_value)?;
         return Err(bif_trap(
-            process,
-            "erlang:convert_time_unit/3",
+            convert_time_unit_export(),
             vec![value, native, unit],
         ));
     }
@@ -133,8 +147,7 @@ fn convert_native(
     let native = Term::small(NATIVE as i64).ok_or_else(system_limit)?;
     let value = integer(process, external_value)?;
     Err(bif_trap(
-        process,
-        "erlang:convert_time_unit/3",
+        convert_time_unit_export(),
         vec![value, native, unit],
     ))
 }

@@ -18,14 +18,122 @@ use arinsal_term::raw::{
 };
 use arinsal_term::{EStack, HeapBinaryWriter, Term, TermBuilder, atoms};
 
+static CHARACTERS_TO_UTF8_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static CHARACTERS_TO_LIST_TRAP_1_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static CHARACTERS_TO_LIST_TRAP_2_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static CHARACTERS_TO_LIST_TRAP_3_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static CHARACTERS_TO_LIST_TRAP_4_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static CHARACTERS_TO_BINARY_INT_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static CHARACTERS_TO_LIST_INT_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+
+/// Initialize Unicode's private continuation exports and internal Erlang exports.
+// Port of erts/emulator/beam/erl_unicode.c:79-102 (erts_init_unicode), OTP-29.1.1.
+pub(crate) fn init_trap_exports() {
+    crate::bif_traps::init_hidden_export(
+        &CHARACTERS_TO_UTF8_TRAP_EXPORT,
+        "erlang",
+        "characters_to_utf8_trap",
+        4,
+        crate::bif_table::bif!(characters_to_utf8_trap),
+    );
+    crate::bif_traps::init_hidden_export(
+        &CHARACTERS_TO_LIST_TRAP_1_EXPORT,
+        "erlang",
+        "characters_to_list_trap_1",
+        3,
+        crate::bif_table::bif!(characters_to_list_trap_1),
+    );
+    crate::bif_traps::init_hidden_export(
+        &CHARACTERS_TO_LIST_TRAP_2_EXPORT,
+        "erlang",
+        "characters_to_list_trap_2",
+        3,
+        crate::bif_table::bif!(characters_to_list_trap_2),
+    );
+    crate::bif_traps::init_hidden_export(
+        &CHARACTERS_TO_LIST_TRAP_3_EXPORT,
+        "erlang",
+        "characters_to_list_trap_3",
+        3,
+        crate::bif_table::bif!(characters_to_list_trap_3),
+    );
+    crate::bif_traps::init_hidden_export(
+        &CHARACTERS_TO_LIST_TRAP_4_EXPORT,
+        "erlang",
+        "characters_to_list_trap_4",
+        1,
+        crate::bif_table::bif!(characters_to_list_trap_4),
+    );
+    crate::bif_traps::init_export_ref(
+        &CHARACTERS_TO_BINARY_INT_EXPORT,
+        "unicode",
+        "characters_to_binary_int",
+        2,
+    );
+    crate::bif_traps::init_export_ref(
+        &CHARACTERS_TO_LIST_INT_EXPORT,
+        "unicode",
+        "characters_to_list_int",
+        2,
+    );
+}
+
+fn characters_to_utf8_trap_export() -> &'static arinsal_term::ExportEntry {
+    CHARACTERS_TO_UTF8_TRAP_EXPORT
+        .get()
+        .expect("characters_to_utf8_trap initialized")
+}
+
+fn characters_to_list_trap_1_export() -> &'static arinsal_term::ExportEntry {
+    CHARACTERS_TO_LIST_TRAP_1_EXPORT
+        .get()
+        .expect("characters_to_list_trap_1 initialized")
+}
+
+fn characters_to_list_trap_2_export() -> &'static arinsal_term::ExportEntry {
+    CHARACTERS_TO_LIST_TRAP_2_EXPORT
+        .get()
+        .expect("characters_to_list_trap_2 initialized")
+}
+
+fn characters_to_list_trap_3_export() -> &'static arinsal_term::ExportEntry {
+    CHARACTERS_TO_LIST_TRAP_3_EXPORT
+        .get()
+        .expect("characters_to_list_trap_3 initialized")
+}
+
+fn characters_to_list_trap_4_export() -> &'static arinsal_term::ExportEntry {
+    CHARACTERS_TO_LIST_TRAP_4_EXPORT
+        .get()
+        .expect("characters_to_list_trap_4 initialized")
+}
+
+fn characters_to_binary_int_export() -> &'static arinsal_term::ExportEntry {
+    CHARACTERS_TO_BINARY_INT_EXPORT
+        .get()
+        .copied()
+        .expect("characters_to_binary_int export initialized")
+}
+
+fn characters_to_list_int_export() -> &'static arinsal_term::ExportEntry {
+    CHARACTERS_TO_LIST_INT_EXPORT
+        .get()
+        .copied()
+        .expect("characters_to_list_int export initialized")
+}
+
 /// `LOOP_FACTOR` and `LOOP_FACTOR_SIMPLE`.
 const LOOP_FACTOR: i64 = 10;
 const LOOP_FACTOR_SIMPLE: i64 = 50;
 /// `ERL_ONHEAP_BINARY_LIMIT`.
 const ERL_ONHEAP_BINARY_LIMIT: i64 = 64;
-
-const CHARACTERS_TO_UTF8_TRAP: &str = "erlang:characters_to_utf8_trap/4";
-const CHARACTERS_TO_BINARY_INT: &str = "unicode:characters_to_binary_int/2";
 
 /// `allowed_iterations`.
 // Port of erts/emulator/beam/erl_unicode.c (allowed_iterations), OTP-29.1.1.
@@ -700,8 +808,7 @@ fn build_utf8_return(
             .int_from_u64(pos as u64)
             .expect("HAlloc");
         let trap = bif_trap(
-            process,
-            CHARACTERS_TO_UTF8_TRAP,
+            characters_to_utf8_trap_export(),
             vec![bin, pos_term, rest_term, encoding],
         );
         return bif_ret(c_p, i, Err(trap));
@@ -751,7 +858,7 @@ pub(crate) extern "C" fn unicode_characters_to_binary_2(
     } else if arg2 == Term::atom(atoms::UNICODE) || arg2 == Term::atom(atoms::UTF8) {
         false
     } else {
-        let trap = bif_trap(process, CHARACTERS_TO_BINARY_INT, vec![arg1, arg2]);
+        let trap = bif_trap(characters_to_binary_int_export(), vec![arg1, arg2]);
         return bif_ret(c_p, i, Err(trap));
     };
     let subject = match Cons::try_from(arg1) {
@@ -903,12 +1010,6 @@ const ERTS_UTF8_OK: i32 = 0;
 const ERTS_UTF8_INCOMPLETE: i32 = 1;
 const ERTS_UTF8_ERROR: i32 = 2;
 const ERTS_UTF8_ANALYZE_MORE: i32 = 3;
-
-const CHARACTERS_TO_LIST_INT: &str = "unicode:characters_to_list_int/2";
-const CHARACTERS_TO_LIST_TRAP_1: &str = "erlang:characters_to_list_trap_1/3";
-const CHARACTERS_TO_LIST_TRAP_2: &str = "erlang:characters_to_list_trap_2/3";
-const CHARACTERS_TO_LIST_TRAP_3: &str = "erlang:characters_to_list_trap_3/3";
-const CHARACTERS_TO_LIST_TRAP_4: &str = "erlang:characters_to_list_trap_4/1";
 
 /// `sizeof(RestartContext)` on a 64-bit build: the magic binary's `orig_size`.
 const ERTS_RESTART_CONTEXT_SIZE: usize = 40;
@@ -1121,8 +1222,7 @@ fn finalize_list_to_list(
             process.heap.abi.fcalls = 0;
             let mref = make_magic_bin_for_restart(process, rc);
             let trap = bif_trap(
-                process,
-                CHARACTERS_TO_LIST_TRAP_2,
+                characters_to_list_trap_2_export(),
                 vec![mref, rest, converted],
             );
             return bif_ret(c_p, i, Err(trap));
@@ -1216,8 +1316,7 @@ fn build_list_return(
         };
         let mref = make_magic_bin_for_restart(process, rc);
         let trap = bif_trap(
-            process,
-            CHARACTERS_TO_LIST_TRAP_1,
+            characters_to_list_trap_1_export(),
             vec![mref, rest_term, latin1],
         );
         return bif_ret(c_p, i, Err(trap));
@@ -1254,7 +1353,7 @@ pub(crate) extern "C" fn unicode_characters_to_list_2(
     } else if arg2 == Term::atom(atoms::UNICODE) || arg2 == Term::atom(atoms::UTF8) {
         false
     } else {
-        let trap = bif_trap(process, CHARACTERS_TO_LIST_INT, vec![arg1, arg2]);
+        let trap = bif_trap(characters_to_list_int_export(), vec![arg1, arg2]);
         return bif_ret(c_p, i, Err(trap));
     };
     if is_bitstring(arg1) && !latin1 {
@@ -1350,8 +1449,7 @@ fn do_bif_utf8_to_list(
             let enumchar = make_integer(process, num_resulting_chars);
             process.heap.abi.fcalls = 0;
             let trap = bif_trap(
-                process,
-                CHARACTERS_TO_LIST_TRAP_3,
+                characters_to_list_trap_3_export(),
                 vec![orig_bin, epos, enumchar],
             );
             return bif_ret(c_p, i, Err(trap));
@@ -1385,7 +1483,7 @@ fn do_bif_utf8_to_list(
                 ])
                 .expect("HAlloc");
             process.heap.abi.fcalls = 0;
-            let trap = bif_trap(process, CHARACTERS_TO_LIST_TRAP_4, vec![trap_tuple]);
+            let trap = bif_trap(characters_to_list_trap_4_export(), vec![trap_tuple]);
             return bif_ret(c_p, i, Err(trap));
         }
         list

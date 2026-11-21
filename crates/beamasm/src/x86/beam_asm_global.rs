@@ -456,9 +456,6 @@ pub struct BeamGlobalAssembler {
     ptrs: Vec<Option<usize>>,
     /// The `offsetof` values of the VM's `Process` the fragments compile in.
     pub(crate) offsets: ProcessOffsets,
-    /// The native exit fragment `emit_process_main` binds (Arinsal's exit protocol, see
-    /// `x86::process_main`).
-    pub(crate) native_exit: Option<Label>,
 }
 
 /// `ErtsCodeMFA` a global fragment raises with (`static ErtsCodeMFA mfa` in its emitter).
@@ -506,7 +503,6 @@ impl BeamGlobalAssembler {
             labels,
             ptrs: Vec::new(),
             offsets,
-            native_exit: None,
         }
     }
 

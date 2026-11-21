@@ -1,17 +1,17 @@
 //! Port of erts/emulator/beam/jit/x86/process_main.cpp (emit_process_main), OTP-29.1.1: the
 //! scheduler thread's loop. `process_main(esdp)` allocates `ErtsSchedulerRegisters` on its own
 //! C stack, then loops over `erts_schedule` and `jmp c_p->i`; native code comes back through
-//! `context_switch`, `context_switch_simplified` and `do_schedule` (and, in this port, the
-//! native exit fragment), which lead back to `schedule_next`.
+//! `context_switch`, `context_switch_simplified` and `do_schedule`, which lead back to
+//! `schedule_next`. A process that returns from its first function returns to the
+//! `beam_normal_exit` CP erl_create_process put at its stack bottom, which goes to
+//! `do_schedule` too.
 //!
 //! Deviation (Step D of the generated_process_main plan): between `copy_in_registers` /
-//! `REDS_IN` and `jmp c_p->i`, and on every native exit, the loop calls the Rust slice
-//! (`arinsal_slice_step`), which still finishes some exits itself and prepares the next
-//! entry. It reads the exit kind this loop leaves in `tmp_mem[3]` (1 returned to the exit
-//! fragment, 2 scheduled out through `context_switch*` / `do_schedule`, 3 a call handed to
-//! the slice with its target and resume address in `tmp_mem[0]`/`[1]`). When the slice ends
-//! the loop takes erts' `context_switch` tail (`reds_used`, `copy_out_registers`) into
-//! `schedule_next`; `erts_schedule` itself only schedules.
+//! `REDS_IN` and `jmp c_p->i`, and after every `context_switch*` / `do_schedule`, the loop
+//! calls the Rust slice (`arinsal_slice_step`), which still finishes some schedule-outs
+//! itself and prepares the next entry. When the slice ends the loop takes erts'
+//! `context_switch` tail (`reds_used`, `copy_out_registers`) into `schedule_next`;
+//! `erts_schedule` itself only schedules.
 
 use arinsal_x64::enc::{CondCode, Mem, byte_ptr, dword_ptr, qword_ptr};
 
@@ -24,28 +24,19 @@ use super::beam_asm::{
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::rt::addr;
 pub use super::rt::copy_out_registers;
-use crate::{SchedulerRegisters, X_REG_ARRAY_OFFSET, tmp_mem_disp};
+use crate::{SchedulerRegisters, X_REG_ARRAY_OFFSET};
 
 pub use crate::common::process_offsets::ERTS_PSFLG_EXITING;
 
 /// `ERTS_CACHE_LINE_SIZE`.
 const CACHE_LINE_SIZE: i64 = 64;
 
-/// `tmp_mem[index]` of the register file, addressed from `registers`.
-const fn tmp_mem(index: usize) -> Mem {
-    Mem::base_disp(REGISTERS, tmp_mem_disp(index), 8)
-}
-
-/// The exit kind `schedule_next` hands the slice: scheduled out through `context_switch*` or
-/// `do_schedule` (see the module documentation).
-const EXIT_SCHEDULED_OUT: i64 = 2;
-
 /// `ERTS_PSD_SAVED_CALLS_BUF` (erl_process.h).
 const ERTS_PSD_SAVED_CALLS_BUF: u64 = 1;
 
 impl BeamGlobalAssembler {
     /// `process_main(esdp)`: binds the `context_switch`, `context_switch_simplified` and
-    /// `do_schedule` labels and the native exit fragment ([`Self::native_exit_label`]).
+    /// `do_schedule` labels.
     ///
     /// Called (System V) with `ARG1` = `&esdp->registers`; never returns.
     // Port of erts/emulator/beam/jit/x86/process_main.cpp:53-353 (emit_process_main),
@@ -56,10 +47,7 @@ impl BeamGlobalAssembler {
         let do_schedule_local = self.asm.new_label();
         let schedule_out = self.asm.new_label();
         let schedule_next = self.asm.new_label();
-        let slice_continue = self.asm.new_label();
         let slice_ended = self.asm.new_label();
-        let native_exit = self.asm.new_label();
-        self.native_exit = Some(native_exit);
         let process_exit = self.label(GlobalLabels::ProcessExit);
         let dispatch_nif = self.label(GlobalLabels::DispatchNif);
         let dispatch_bif = self.label(GlobalLabels::DispatchBif);
@@ -140,22 +128,9 @@ impl BeamGlobalAssembler {
 
         a.bind(schedule_out)?;
         a.emit(|e| e.mov_mr(process_ref(process::FCALLS, 4), FCALLS))?;
-        a.emit(|e| e.mov_mi(tmp_mem(3), EXIT_SCHEDULED_OUT))?;
-        a.jmp(slice_continue)?;
 
-        // The native exit fragment (`rt::arinsal_enter_native_return` forwards here): a
-        // function the slice entered returned (its CP was this fragment), or native code
-        // jumped here with an exit marker in tmp_mem[3] and the handoff target and resume
-        // address in ARG2/ARG3. Executes on the Erlang stack.
-        a.bind(native_exit)?;
-        a.emit_enter_runtime(Update::STACK.union(Update::HEAP).union(Update::REDUCTIONS))?;
-        a.emit(|e| e.inc_m(tmp_mem(3)))?;
-        a.emit(|e| e.mov_mr(tmp_mem(0), ARG2))?;
-        a.emit(|e| e.mov_mr(tmp_mem(1), ARG3))?;
-
-        // The Rust slice continues after the exit (module documentation).
+        // The Rust slice continues after the schedule-out (module documentation).
         let enter = a.new_label();
-        a.bind(slice_continue)?;
         a.emit(|e| e.mov_rr(ARG1, C_P))?;
         a.mov_imm(ARG2, 1)?;
         a.runtime_call(addr(super::rt::arinsal_slice_step as *const ()))?;
@@ -207,7 +182,7 @@ impl BeamGlobalAssembler {
 
             // Port of jit/x86/process_main.cpp:289-300, OTP-29.1.1: `erts_psd_get(c_p,
             // ERTS_PSD_SAVED_CALLS_BUF)` then `the_active_code_index`, overridden with
-            // `ERTS_SAVE_CALLS_CODE_IX` when save_calls is on. `slice_continue` jumps to
+            // `ERTS_SAVE_CALLS_CODE_IX` when save_calls is on. The schedule-out jumps to
             // `enter` and keeps this register.
             a.emit(|e| e.mov_rr(ARG1, C_P))?;
             a.mov_imm(ARG2, ERTS_PSD_SAVED_CALLS_BUF)?;
@@ -221,11 +196,6 @@ impl BeamGlobalAssembler {
             a.bind(enter)?;
             // Setup reduction counting.
             a.emit(|e| e.mov_rm(FCALLS, process_ref(process::FCALLS, 4)))?;
-            // Runtime error fragments leave through the native exit fragment.
-            let exit_fragment = addr(super::rt::arinsal_enter_native_return as *const ());
-            a.emit(|e| e.mov_ri(RET, exit_fragment as i64))?;
-            a.emit(|e| e.mov_mr(tmp_mem(4), RET))?;
-
             // Start executing the Erlang process.
             a.emit_leave_runtime(Update::STACK.union(Update::HEAP))?;
 
@@ -263,11 +233,5 @@ impl BeamGlobalAssembler {
             a.jmp(local)?;
         }
         Ok(())
-    }
-
-    /// The native exit fragment of `process_main` after [`Self::codegen`], which
-    /// `rt::arinsal_enter_native_return` forwards to (`rt::set_process_main_labels`).
-    pub fn native_exit_ptr(&self) -> Option<usize> {
-        self.native_exit.and_then(|label| self.asm.get_code(label))
     }
 }

@@ -150,8 +150,10 @@ impl TraceFrameKind {
     /// The kind of the trace frame whose return address is `address`.
     #[inline]
     pub(crate) fn of(address: usize) -> Option<Self> {
-        // erts' BeamIsReturn* macros compare each return address with its exact stub. The x86
-        // stubs have variable instruction lengths, so they are not a fixed-stride address range.
+        // erts' BeamIsReturn* macros compare each return address with its exact stub.
+        if address == 0 {
+            return None;
+        }
         [
             Self::ReturnTrace,
             Self::ExceptionTrace,
@@ -175,13 +177,14 @@ impl TraceFrameKind {
     }
 
     /// The return address that marks this kind of frame.
+    // Port of erts/emulator/beam/erl_vm.h:314-319 (`BeamIsReturn*` compares `w` with the
+    // `beam_*` CPs `beamasm_init` takes from the `erts_beamasm` module), OTP-29.1.1.
     pub(crate) fn address(self) -> usize {
-        use arinsal_beamasm::rt;
         match self {
-            Self::ReturnTrace => rt::arinsal_return_trace as *const () as usize,
-            Self::ExceptionTrace => rt::arinsal_exception_trace as *const () as usize,
-            Self::ReturnToTrace => rt::arinsal_return_to_trace as *const () as usize,
-            Self::CallTraceReturn => rt::arinsal_call_trace_return as *const () as usize,
+            Self::ReturnTrace => crate::beam_jit_main::beam_return_trace(),
+            Self::ExceptionTrace => crate::beam_jit_main::beam_exception_trace(),
+            Self::ReturnToTrace => crate::beam_jit_main::beam_return_to_trace(),
+            Self::CallTraceReturn => crate::beam_jit_main::beam_call_trace_return(),
         }
     }
 
@@ -195,6 +198,52 @@ impl TraceFrameKind {
     }
 }
 
+/// `make_cp(&info->mfa.module)`: the MFA of the function at `function_pc`.
+// Port of erts/emulator/beam/beam_bp.c:1253, OTP-29.1.1.
+fn return_trace_mfa_term(function_pc: usize) -> Term {
+    crate::proc_create::native_continuation_term(
+        function_pc.saturating_sub(core::mem::size_of::<arinsal_term::ErtsCodeMfa>()),
+    )
+}
+
+/// The function entry that follows the `ErtsCodeMFA` stored as a CP in a return_trace frame.
+fn function_pc_from_mfa_word(word: Term) -> usize {
+    (word.tagged_word() as usize).wrapping_add(core::mem::size_of::<arinsal_term::ErtsCodeMfa>())
+}
+
+/// `session->weak_id` of a trace frame: `am_default` for the legacy session, else a small.
+// Port of erts/emulator/beam/erl_bif_trace.c:178 (`s->weak_id = am_default`) and beam_bp.c
+// (`E[n] = session->weak_id`), OTP-29.1.1.
+fn session_weak_id_term(process: &Process, session: u64) -> Term {
+    if crate::trace_bp::is_meta_id(session) {
+        return Term::small(session as i64).unwrap_or(Term::NIL);
+    }
+    let weak_id = session_ref(process, session)
+        .map(|(_, weak_id)| weak_id)
+        .unwrap_or(if session == 0 { -1 } else { session as i64 });
+    if weak_id < 0 {
+        Term::atom(arinsal_term::atoms::DEFAULT)
+    } else {
+        Term::small(weak_id).unwrap_or(Term::NIL)
+    }
+}
+
+/// The session of a frame word: a weak id, `am_default`, a meta tracer id, or a session id.
+pub(crate) fn session_id_from_frame_term(process: &Process, session: Term) -> Option<u64> {
+    if session == Term::atom(arinsal_term::atoms::DEFAULT) {
+        return Some(0);
+    }
+    session_id_from_frame_id(process, session.as_small()? as u64)
+}
+
+fn session_id_from_frame_id(process: &Process, id: u64) -> Option<u64> {
+    if crate::trace_bp::is_meta_id(id) {
+        return Some(id);
+    }
+    session_id_from_weak_id(process, id as i64)
+        .or_else(|| session_ref(process, id).is_some().then_some(id))
+}
+
 /// The decoded data words of a trace frame.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TraceFrame {
@@ -202,10 +251,10 @@ pub(crate) enum TraceFrame {
     Return {
         exception: bool,
         function_pc: usize,
-        session: u64,
+        session: Term,
     },
     /// A return_to frame.
-    ReturnTo { session: u64 },
+    ReturnTo { session: Term },
     /// A call time/memory frame.
     CallAcc,
 }
@@ -219,16 +268,15 @@ pub(crate) fn trace_frame_at(
 ) -> Option<(TraceFrame, usize)> {
     let kind = TraceFrameKind::of(heap.stack_get(index)?.tagged_word() as usize)?;
     let data = |offset: usize| heap.stack_get(index + 1 + offset).unwrap_or(Term::NIL);
-    let small = |offset: usize| data(offset).as_small().unwrap_or(0);
     let frame = match kind {
         TraceFrameKind::ReturnTrace | TraceFrameKind::ExceptionTrace => TraceFrame::Return {
             exception: kind == TraceFrameKind::ExceptionTrace,
-            function_pc: small(0) as usize,
-            session: small(2) as u64,
+            // erts `make_cp(&info->mfa.module)`: the MFA sits immediately before the function
+            // entry (`ErtsCodeInfo` ends with `mfa`).
+            function_pc: function_pc_from_mfa_word(data(0)),
+            session: data(2),
         },
-        TraceFrameKind::ReturnToTrace => TraceFrame::ReturnTo {
-            session: small(0) as u64,
-        },
+        TraceFrameKind::ReturnToTrace => TraceFrame::ReturnTo { session: data(0) },
         TraceFrameKind::CallTraceReturn => TraceFrame::CallAcc,
     };
     Some((frame, 1 + kind.data_words()))
@@ -1572,10 +1620,18 @@ pub(crate) fn flags(process: &Process, pid: Pid) -> u64 {
 }
 
 pub(crate) fn return_to_enabled(process: &Process) -> bool {
+    return_to_enabled_scope(scope(process))
+}
+
+/// [`return_to_enabled`] from a later-op callback that has the node, not the stager.
+pub(crate) fn return_to_enabled_runtime(runtime: &crate::process::Runtime) -> bool {
+    return_to_enabled_scope(scope_runtime(runtime))
+}
+
+fn return_to_enabled_scope(runtime: usize) -> bool {
     if !RETURN_TO_USED.load(Ordering::Relaxed) {
         return false;
     }
-    let runtime = scope(process);
     table()
         .read()
         .unwrap()
@@ -2591,8 +2647,8 @@ fn emit_meta(
 enum SpecialFrame {
     /// A return_trace, exception_trace or call time/memory frame.
     Trace,
-    /// A return_to frame of a session.
-    ReturnTo(u64),
+    /// A return_to frame of a session (`session->weak_id`).
+    ReturnTo(Term),
 }
 
 /// Where a traced call looks for the trace frames already on the stack.
@@ -2669,13 +2725,13 @@ pub(crate) fn dedupe_return_frames(
     let mut actions = actions;
     for action in &mut actions {
         if action.return_to {
-            if frames
-                .iter()
-                .any(|frame| matches!(frame, SpecialFrame::ReturnTo(session) if *session == action.session))
-            {
+            let weak_id = session_weak_id_term(process, action.session);
+            if frames.iter().any(
+                |frame| matches!(frame, SpecialFrame::ReturnTo(session) if *session == weak_id),
+            ) {
                 action.return_to = false;
             } else {
-                frames.insert(0, SpecialFrame::ReturnTo(action.session));
+                frames.insert(0, SpecialFrame::ReturnTo(weak_id));
             }
         }
         if action.return_trace || action.exception_trace {
@@ -3011,21 +3067,32 @@ pub(crate) fn return_through_trace_frame(
             .and_then(Term::as_small)
             .unwrap_or(0)
     };
+    let session_of = |offset: usize| {
+        process
+            .heap
+            .stack_get(offset)
+            .and_then(|word| session_id_from_frame_term(process, word))
+            .unwrap_or(0)
+    };
     let event = match kind {
         TraceFrameKind::ReturnTrace | TraceFrameKind::ExceptionTrace => {
             Some(NativeReturnEvent::Return {
-                function_pc: data(process, 0) as usize,
-                session: data(process, 2) as u64,
+                function_pc: process
+                    .heap
+                    .stack_get(0)
+                    .map(function_pc_from_mfa_word)
+                    .unwrap_or(0),
+                session: session_of(2),
                 value: x0,
             })
         }
         TraceFrameKind::ReturnToTrace => Some(NativeReturnEvent::ReturnTo {
-            session: data(process, 0) as u64,
+            session: session_of(0),
             // The frame after this one names the function returned to.
             target: return_to_target(process, words),
         }),
         TraceFrameKind::CallTraceReturn => {
-            let session = data(process, 2) as u64;
+            let session = session_of(2);
             let flags = data(process, 1) as u32;
             let prev = process
                 .heap
@@ -3055,12 +3122,13 @@ pub(crate) fn push_native_trace_frame(
     objv: &mut [Term],
 ) -> Result<(), VmError> {
     let mut frames: SmallVec<[(TraceFrameKind, [Term; 3]); 2]> = SmallVec::new();
-    let small = |value: u64| Term::small(value as i64).unwrap_or(Term::NIL);
+    let small = |value: i64| Term::small(value).unwrap_or(Term::NIL);
+    let session_word = |session: u64| session_weak_id_term(process, session);
     for action in actions {
         if action.return_to {
             frames.push((
                 TraceFrameKind::ReturnToTrace,
-                [small(action.session), Term::NIL, Term::NIL],
+                [session_word(action.session), Term::NIL, Term::NIL],
             ));
         }
         if action.return_trace || action.exception_trace {
@@ -3069,20 +3137,23 @@ pub(crate) fn push_native_trace_frame(
             } else {
                 TraceFrameKind::ReturnTrace
             };
-            // erts keeps a copy of the tracer in the frame; Arinsal resolves the session's
-            // tracer at the return (meta tracers are held by `hold_meta_frame`).
+            // Port of beam_bp.c:1249-1253: `&info->mfa`, a copy of the tracer, session weak id.
             frames.push((
                 kind,
-                [small(function_pc as u64), Term::NIL, small(action.session)],
+                [
+                    return_trace_mfa_term(function_pc),
+                    Term::atom(arinsal_term::atoms::TRUE),
+                    session_word(action.session),
+                ],
             ));
         }
         if let Some(acc) = action.acc {
             frames.push((
                 TraceFrameKind::CallTraceReturn,
                 [
-                    acc.prev.map_or(Term::NIL, |prev| small(u64::from(prev))),
-                    small(u64::from(acc.flags)),
-                    small(action.session),
+                    acc.prev.map_or(Term::NIL, |prev| small(i64::from(prev))),
+                    small(i64::from(acc.flags)),
+                    session_word(action.session),
                 ],
             ));
         }
@@ -3190,6 +3261,14 @@ fn native_return_event_inner(
         return Ok(());
     };
     let pid = ctx.pid();
+    let session = if crate::trace_bp::is_meta_id(session)
+        || session == 0
+        || session_ref(process, session).is_some()
+    {
+        session
+    } else {
+        session_id_from_frame_id(process, session).unwrap_or(session)
+    };
     let meta = if crate::trace_bp::is_meta_id(session) {
         let Some(meta) = crate::trace_bp::meta_tracer_by_id(session) else {
             return Ok(());
@@ -3773,29 +3852,22 @@ fn native_trace_return(process: &mut Process, mfa: u64, value: Term, tracer: Ter
     else {
         return;
     };
-    let Some(weak_id) = session.as_small() else {
+    let Some(session) = session_id_from_frame_term(process, session) else {
         return;
     };
-    let Some(session) = session_id_from_weak_id(process, weak_id).or_else(|| {
-        session
-            .as_small()
-            .and_then(|id| u64::try_from(id).ok())
-            .filter(|id| session_ref(process, *id).is_some())
-    }) else {
+    if crate::trace_bp::is_meta_id(session)
+        && let Some(meta) = crate::trace_bp::meta_tracer_by_id(session)
+    {
+        emit_meta_return_without_ctx(process, pid, &meta, mfa, value);
         return;
-    };
+    }
     if tracer == Term::atom(arinsal_term::atoms::TRUE) {
         if process_tracer(process, session, pid).is_none()
             || active_session_flags(process, session, pid) & CALL == 0
         {
             return;
         }
-    } else if crate::trace_bp::is_meta_id(session)
-        && let Some(meta) = crate::trace_bp::meta_tracer_by_id(session)
-    {
-        emit_meta_return_without_ctx(process, pid, &meta, mfa, value);
-        return;
-    } else if !session_ref(process, session).is_some() {
+    } else if session_ref(process, session).is_none() {
         return;
     }
     // Session selection is the Arinsal equivalent of the C tracer reference: it keeps the
@@ -3908,10 +3980,9 @@ pub extern "C" fn beam_jit_return_to_trace(
     let Some(pid) = process.self_pid() else {
         return;
     };
-    let Some(weak_id) = crate::native_hooks::from_raw(session_weak_id).as_small() else {
-        return;
-    };
-    let Some(session) = session_id_from_weak_id(process, weak_id) else {
+    let Some(session) =
+        session_id_from_frame_term(process, crate::native_hooks::from_raw(session_weak_id))
+    else {
         return;
     };
     if is_sensitive(process, pid) || active_session_flags(process, session, pid) & RETURN_TO == 0 {
@@ -3979,10 +4050,9 @@ pub extern "C" fn erts_call_trace_return(
     let Some(pid) = process.self_pid() else {
         return;
     };
-    let Some(weak_id) = crate::native_hooks::from_raw(session_weak_id).as_small() else {
-        return;
-    };
-    let Some(session) = session_id_from_weak_id(process, weak_id) else {
+    let Some(session) =
+        session_id_from_frame_term(process, crate::native_hooks::from_raw(session_weak_id))
+    else {
         return;
     };
     let Some(flags) = crate::native_hooks::from_raw(bp_flags)
@@ -4129,9 +4199,11 @@ pub(crate) fn running_mfa(process: &mut Process, subject: Pid) -> Result<Option<
         .as_ref()
         .and_then(|cold| cold.bif_trap.as_ref())
         .and_then(|pending| {
-            let (module, rest) = pending.continuation.split_once(':')?;
-            let (function, arity) = rest.rsplit_once('/')?;
-            Some((module, function, arity.parse::<u8>().ok()?))
+            Some((
+                pending.export.module(),
+                pending.export.function(),
+                u8::try_from(pending.export.arity()).ok()?,
+            ))
         });
     // Port of erts/emulator/beam/erl_db.c:3075 (BIF_TRAP1 ets_delete_continue_exp) and :3275
     // (BIF_TRAP2 ets_internal_delete_all_2), OTP-29.1.1: a trapped call runs as the trap export.
@@ -4161,7 +4233,11 @@ pub(crate) fn running_mfa(process: &mut Process, subject: Pid) -> Result<Option<
     let (module, function, arity) = if let Some(finalizer) = dirty_finalizer {
         finalizer
     } else if let Some(continuation) = continuation {
-        (continuation.0, continuation.1, u32::from(continuation.2))
+        (
+            global_atoms().text(continuation.0).unwrap_or(""),
+            global_atoms().text(continuation.1).unwrap_or(""),
+            u32::from(continuation.2),
+        )
     } else if let Some(native) = native.as_ref() {
         (native.module, native.function, u32::from(native.arity))
     } else {

@@ -236,12 +236,22 @@ fn bif_tab_missing(root: &Path) -> Result<()> {
 }
 
 fn static_nif(module: &str, name: &str, arity: u8) -> bool {
-    // Static ErlNifEntry libraries (erts_static_nif_tab) export every function of the module.
-    matches!(module, "prim_file" | "prim_buffer" | "zlib")
-        || arinsal_nif_tty::lookup(module, name, arity).is_some()
-        || arinsal_nif_zlib::lookup(module, name, arity).is_some()
-        || arinsal_nif_socket::lookup(module, name, arity).is_some()
-        || arinsal_re::lookup(module, name, arity).is_some()
+    match module {
+        "prim_file" => arinsal_nif_file::prim_file_nif_init().has_function(name, u32::from(arity)),
+        "prim_buffer" => {
+            arinsal_nif_buffer::prim_buffer_nif_init().has_function(name, u32::from(arity))
+        }
+        "prim_tty" => arinsal_nif_tty::prim_tty_nif_init().has_function(name, u32::from(arity)),
+        "zlib" => arinsal_nif_zlib::zlib_nif_init().has_function(name, u32::from(arity)),
+        "prim_socket" => {
+            arinsal_nif_socket::prim_socket_nif_init().has_function(name, u32::from(arity))
+        }
+        "prim_net" => arinsal_nif_socket::prim_net_nif_init().has_function(name, u32::from(arity)),
+        _ => {
+            arinsal_nif_zlib::lookup(module, name, arity).is_some()
+                || arinsal_re::lookup(module, name, arity).is_some()
+        }
+    }
 }
 
 fn subsystem(call: &Call, kind: &str) -> &'static str {

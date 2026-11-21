@@ -391,6 +391,7 @@ fn gather_stacktrace(p: &Process, s_pc: usize, trace: &mut [u64], mut depth: usi
     } else {
         s_pc
     };
+    #[cfg(target_arch = "aarch64")]
     let bridge = arinsal_beamasm::rt::arinsal_enter_native_return as *const () as usize;
     let words = p.heap.stack_raw_words();
     let mut index = 0usize;
@@ -404,9 +405,13 @@ fn gather_stacktrace(p: &Process, s_pc: usize, trace: &mut [u64], mut depth: usi
             index = index.saturating_add(kind.data_words());
             continue;
         }
-        // The interpreter-to-native bridge CP is not a frame erts would record: erts has only
-        // the caller's continuation. Skipping it keeps the same `trace[]` occupancy.
-        if return_address == prev || return_address == bridge {
+        if return_address == prev {
+            continue;
+        }
+        // The arm64 interpreter-to-native bridge CP is not a frame erts would record: erts
+        // has only the caller's continuation. Skipping it keeps the same `trace[]` occupancy.
+        #[cfg(target_arch = "aarch64")]
+        if return_address == bridge {
             continue;
         }
         prev = return_address;

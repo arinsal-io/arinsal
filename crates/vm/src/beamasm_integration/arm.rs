@@ -37,6 +37,12 @@ pub(crate) fn beamasm_init() {
         exit: crate::process::beam_exit_address(),
         // The Rust process_main's trap-export dispatch, as `beam_exit` above.
         bif_export_trap: crate::bif_traps::arm_loop_bif_export_trap(),
+        // arm still enters these through the `raw.rs` global_asm stubs until its own
+        // erts_beamasm port; they are the `beam_*` CPs of BeamIsReturn*.
+        exception_trace: arinsal_beamasm::rt::arinsal_exception_trace as *const () as usize,
+        return_trace: arinsal_beamasm::rt::arinsal_return_trace as *const () as usize,
+        return_to_trace: arinsal_beamasm::rt::arinsal_return_to_trace as *const () as usize,
+        call_trace_return: arinsal_beamasm::rt::arinsal_call_trace_return as *const () as usize,
     });
     arinsal_beamasm::set_process_main_labels(fragments.dispatch_nif(), fragments.dispatch_bif());
 }
@@ -89,6 +95,10 @@ fn fragments() -> Option<&'static DispatchFragments> {
                     erts_call_nif_early: crate::natives::nif::erts_call_nif_early as *const ()
                         as usize,
                     context_switch: yield_fragments()?.context_switch(),
+                    do_schedule: yield_fragments()?.do_schedule(),
+                    the_active_code_index: std::ptr::from_ref(
+                        &crate::code_ix::the_active_code_index,
+                    ) as usize,
                     erts_generic_breakpoint: crate::trace_bp::erts_generic_breakpoint as *const ()
                         as usize,
                     debug_bp_error_handler: crate::beam_common::call_error_handler_abi as *const ()
@@ -1097,9 +1107,8 @@ impl ModuleEnv for VmModuleEnv<'_> {
         fragments().map_or(0, DispatchFragments::call_bif_shared)
     }
 
-    fn bif_mfa_entry(&self, module: &str, function: &str, arity: u8) -> Result<usize, String> {
-        bif_mfa_entry(module, function, u32::from(arity))
-            .ok_or_else(|| format!("no BIF dispatch slot for {module}:{function}/{arity}"))
+    fn bif_mfa_function(&self, module: &str, function: &str, arity: u8) -> Result<u64, String> {
+        call_bif_mfa_function(module, function, arity)
     }
     fn map_runtime(&self) -> arinsal_beamasm::map::MapRuntime {
         map_fragments()

@@ -960,6 +960,6 @@ fn process_info_monitored_by_lists_the_socket_like_erts() {
 }
 
 #[test]
-fn dirty_io_socket_and_net_nifs_wait_for_dirty_schedulers_like_erts() {
+fn prim_net_and_socket_dirty_io_nifs_wait_for_dirty_schedulers_like_erts() {
     compare("dirty_io_nifs_wait_for_dirty_schedulers");
 }

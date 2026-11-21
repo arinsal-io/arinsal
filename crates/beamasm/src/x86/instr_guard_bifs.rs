@@ -701,7 +701,7 @@ impl BeamModuleAssembler {
         src: ArgVal,
         dst: ArgVal,
     ) -> Result<(), AsmError> {
-        use super::beam_asm::register::{RET, RETB, RETD};
+        use super::beam_asm::register::{RET, RETB};
         let fail = fail_label(self, fail)?;
         let error = self.asm.new_label();
         let good_map = self.asm.new_label();
@@ -716,9 +716,10 @@ impl BeamModuleAssembler {
             self.asm.bind(error)?;
         } else {
             self.asm
-                .emit(|e| e.mov_rm(RETD, emit_boxed_val(boxed, 0, 4)))?;
-            self.asm.emit(|e| e.and_ri(RETB, TAG_HEADER_MASK))?;
-            self.asm.emit(|e| e.cmp_ri(RETB, TAG_HEADER_MAP))?;
+                .emit(|e| e.mov_rm(enc::ECX, emit_boxed_val(boxed, 0, 4)))?;
+            self.asm
+                .emit(|e| e.and_ri(enc::ECX.r8(), TAG_HEADER_MASK))?;
+            self.asm.emit(|e| e.cmp_ri(enc::ECX.r8(), TAG_HEADER_MAP))?;
             if let Some(fail) = fail {
                 self.asm.jcc(CondCode::NE, fail)?;
                 self.asm.bind(error)?;
@@ -863,10 +864,13 @@ impl BeamModuleAssembler {
                 self.asm.fragment_call_abs(fragment)?;
             }
             self.asm.bind(external)?;
-            self.asm
-                .emit(|e| e.mov_rm(ARG1, emit_boxed_val(boxed, 8, 8)))?;
-            self.asm.short_jmp(next)?;
         }
+        // erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:902-903: the boxed path always
+        // loads `ExternalThing.node`, including when `always_identifier` skipped the header
+        // range check.
+        self.asm
+            .emit(|e| e.mov_rm(ARG1, emit_boxed_val(boxed, 8, 8)))?;
+        self.asm.short_jmp(next)?;
 
         self.asm.bind(test_internal)?;
         if !always_identifier {

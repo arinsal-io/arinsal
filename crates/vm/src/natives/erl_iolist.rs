@@ -20,6 +20,57 @@ use arinsal_bifs::{BifCall, BifError, Ctx, ProcessHeapHandle};
 use arinsal_term::raw::{BinRef, Cons, UninitBitstring};
 use arinsal_term::{MagicBin, Term, TermBuilder};
 
+static IOLIST_SIZE_CONTINUE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static LIST_TO_BITSTRING_CONTINUE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static IOLIST_TO_IOVEC_CONTINUE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+
+/// Initialize the private continuation exports owned by `erl_iolist.c`.
+// Port of erts/emulator/beam/erl_iolist.c (`erts_init_iolist`), OTP-29.1.1.
+pub(crate) fn init_trap_exports() {
+    crate::bif_traps::init_hidden_export(
+        &IOLIST_SIZE_CONTINUE_EXPORT,
+        "erts_internal",
+        "iolist_size_continue",
+        1,
+        crate::bif_table::bif!(iolist_size_continue_1),
+    );
+    crate::bif_traps::init_hidden_export(
+        &LIST_TO_BITSTRING_CONTINUE_EXPORT,
+        "erts_internal",
+        "list_to_bitstring_continue",
+        1,
+        crate::bif_table::bif!(list_to_bitstring_continue_1),
+    );
+    crate::bif_traps::init_hidden_export(
+        &IOLIST_TO_IOVEC_CONTINUE_EXPORT,
+        "erts_internal",
+        "iolist_to_iovec_continue",
+        1,
+        crate::bif_table::bif!(iolist_to_iovec_continue_1),
+    );
+}
+
+fn iolist_size_continue_export() -> &'static arinsal_term::ExportEntry {
+    IOLIST_SIZE_CONTINUE_EXPORT
+        .get()
+        .expect("iolist_size_continue initialized")
+}
+
+fn list_to_bitstring_continue_export() -> &'static arinsal_term::ExportEntry {
+    LIST_TO_BITSTRING_CONTINUE_EXPORT
+        .get()
+        .expect("list_to_bitstring_continue initialized")
+}
+
+fn iolist_to_iovec_continue_export() -> &'static arinsal_term::ExportEntry {
+    IOLIST_TO_IOVEC_CONTINUE_EXPORT
+        .get()
+        .expect("iolist_to_iovec_continue initialized")
+}
+
 /// `CONTEXT_REDS`.
 const CONTEXT_REDS: usize = 4000;
 /// `IOL2B_MIN_EXEC_REDS` and `IOL2B_RESCHED_REDS`.
@@ -38,9 +89,6 @@ const ERTS_IOLIST_TO_IOVEC_STATE_SIZE: usize = 152;
 
 /// `IOL2V_COPY_THRESHOLD`: `ERL_ONHEAP_BITS_LIMIT * 8` bits.
 const IOL2V_COPY_THRESHOLD: usize = 64 * 8 * 8;
-
-const LIST_TO_BITSTRING_CONTINUE: &str = "erts_internal:list_to_bitstring_continue/1";
-const IOLIST_TO_IOVEC_CONTINUE: &str = "erts_internal:iolist_to_iovec_continue/1";
 
 /// `IOListSizeState`.
 struct SizeState {
@@ -133,11 +181,10 @@ fn fail(
 fn trap_continue(
     c_p: *mut ProcessHeader,
     i: u64,
-    process: &mut crate::Process,
-    export: &'static str,
+    export: &'static arinsal_term::ExportEntry,
     mref: Term,
 ) -> u64 {
-    let trap = crate::natives::erl_bif_lists::bif_trap(process, export, vec![mref]);
+    let trap = crate::natives::erl_bif_lists::bif_trap(export, vec![mref]);
     bif_ret(c_p, i, Err(trap))
 }
 
@@ -265,13 +312,7 @@ fn iolist_size_dispatch(
                         }
                     }
                 };
-                return trap_continue(
-                    c_p,
-                    i,
-                    process,
-                    "erts_internal:iolist_size_continue/1",
-                    mref,
-                );
+                return trap_continue(c_p, i, iolist_size_continue_export(), mref);
             }
             IolistAction::Ok => {
                 let bytes = std::mem::take(&mut state.iolist.size) / 8;
@@ -310,19 +351,43 @@ pub(crate) extern "C" fn binary_list_to_bin_1(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    list_to_bitstring_bif(c_p, reg, i, "binary:list_to_bin/1", 8, false)
+    list_to_bitstring_bif(
+        c_p,
+        reg,
+        i,
+        "binary:list_to_bin/1",
+        crate::bif_table::BIF_BINARY_LIST_TO_BIN_1,
+        8,
+        false,
+    )
 }
 
 /// `erlang:list_to_binary/1`.
 // Port of erts/emulator/beam/erl_iolist.c (list_to_binary_1), OTP-29.1.1.
 pub(crate) extern "C" fn list_to_binary_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    list_to_bitstring_bif(c_p, reg, i, "erlang:list_to_binary/1", 8, false)
+    list_to_bitstring_bif(
+        c_p,
+        reg,
+        i,
+        "erlang:list_to_binary/1",
+        crate::bif_table::BIF_ERLANG_LIST_TO_BINARY_1,
+        8,
+        false,
+    )
 }
 
 /// `erlang:iolist_to_binary/1`.
 // Port of erts/emulator/beam/erl_iolist.c (iolist_to_binary_1), OTP-29.1.1.
 pub(crate) extern "C" fn iolist_to_binary_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    list_to_bitstring_bif(c_p, reg, i, "erlang:iolist_to_binary/1", 8, true)
+    list_to_bitstring_bif(
+        c_p,
+        reg,
+        i,
+        "erlang:iolist_to_binary/1",
+        crate::bif_table::BIF_ERLANG_IOLIST_TO_BINARY_1,
+        8,
+        true,
+    )
 }
 
 /// `erlang:list_to_bitstring/1`.
@@ -332,7 +397,15 @@ pub(crate) extern "C" fn list_to_bitstring_1(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    list_to_bitstring_bif(c_p, reg, i, "erlang:list_to_bitstring/1", 1, false)
+    list_to_bitstring_bif(
+        c_p,
+        reg,
+        i,
+        "erlang:list_to_bitstring/1",
+        crate::bif_table::BIF_ERLANG_LIST_TO_BITSTRING_1,
+        1,
+        false,
+    )
 }
 
 /// `list_to_bitstring_bif`, with the `is_bitstring` head of `iolist_to_binary_1`.
@@ -343,6 +416,7 @@ fn list_to_bitstring_bif(
     reg: *mut u64,
     i: u64,
     bif: &'static str,
+    bif_number: usize,
     unit: usize,
     iolist_to_binary: bool,
 ) -> u64 {
@@ -363,7 +437,10 @@ fn list_to_bitstring_bif(
         if reds_left <= IOL2B_RESCHED_REDS as i64 {
             // ERTS_BIF_YIELD1(bif, c_p, arg): ERTS_VBUMP_ALL_REDS, then BIF_TRAP1 to itself.
             crate::bif_traps::vbump_all_reds(process);
-            let trap = crate::natives::erl_bif_lists::bif_trap(process, bif, vec![arg]);
+            let trap = crate::natives::erl_bif_lists::bif_trap(
+                crate::bif_table::trap_export(bif_number),
+                vec![arg],
+            );
             return bif_ret(c_p, i, Err(trap));
         }
         // Allow a bit more reductions...
@@ -507,7 +584,7 @@ fn list_to_bitstring_dispatch(
                     }
                 }
             };
-            trap_continue(c_p, i, process, LIST_TO_BITSTRING_CONTINUE, mref)
+            trap_continue(c_p, i, list_to_bitstring_continue_export(), mref)
         }
         action => {
             let error = if action == IolistAction::Overflow {
@@ -684,7 +761,7 @@ fn iolist_to_iovec_dispatch(
                     }
                 }
             };
-            trap_continue(c_p, i, process, IOLIST_TO_IOVEC_CONTINUE, mref)
+            trap_continue(c_p, i, iolist_to_iovec_continue_export(), mref)
         }
         action => {
             let error = if action == IolistAction::Overflow {

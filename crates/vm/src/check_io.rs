@@ -12,9 +12,9 @@ use crate::erl_poll::{
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod raw;
 
@@ -57,7 +57,6 @@ pub(crate) struct InterestSet {
 enum RegistrationKind {
     Driver,
     Nif,
-    Internal,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -212,92 +211,6 @@ impl arinsal_sched::SchedPoll for SchedPollHook {
     }
 }
 
-/// Wait for a NIF selection while sharing the single ERTS poll thread.
-pub(crate) fn wait_any_nif_timeout_wake(
-    fds: &[(RawFd, InterestSet)],
-    timeout: Option<Duration>,
-    wake: RawFd,
-) -> io::Result<Option<(RawFd, Ready)>> {
-    wait_any_timeout_kind(fds, timeout, RegistrationKind::Nif, Some(wake))
-}
-
-struct WaitResult {
-    value: Mutex<Option<(RawFd, Ready)>>,
-    changed: Condvar,
-}
-
-fn wait_any_timeout_kind(
-    fds: &[(RawFd, InterestSet)],
-    timeout: Option<Duration>,
-    kind: RegistrationKind,
-    wake: Option<RawFd>,
-) -> io::Result<Option<(RawFd, Ready)>> {
-    if fds.is_empty() {
-        return Ok(None);
-    }
-    let result = Arc::new(WaitResult {
-        value: Mutex::new(None),
-        changed: Condvar::new(),
-    });
-    let mut registrations = Vec::with_capacity(fds.len());
-    for (fd, interests) in fds {
-        let result_slot = Arc::clone(&result);
-        let watch_kind = if Some(*fd) == wake {
-            RegistrationKind::Internal
-        } else {
-            kind
-        };
-        match register_kind(*fd, *interests, watch_kind, move |ready_fd, ready| {
-            let mut value = result_slot.value.lock().unwrap();
-            if value.is_none() {
-                *value = Some((ready_fd, ready));
-                result_slot.changed.notify_one();
-            }
-        }) {
-            Ok(registration) => registrations.push(registration),
-            Err(error) => {
-                for registration in registrations {
-                    deregister(registration);
-                }
-                return Err(error);
-            }
-        }
-    }
-
-    let mut value = result.value.lock().unwrap();
-    let result_value = match timeout {
-        Some(timeout) => {
-            let deadline = Instant::now() + timeout;
-            while value.is_none() {
-                let now = Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let (next, wait) = result.changed.wait_timeout(value, deadline - now).unwrap();
-                value = next;
-                if wait.timed_out() && value.is_none() {
-                    break;
-                }
-            }
-            value
-                .take()
-                .map(Some)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "poll timeout"))
-        }
-        None => {
-            while value.is_none() {
-                value = result.changed.wait(value).unwrap();
-            }
-            Ok(value.take())
-        }
-    };
-    drop(value);
-    for registration in registrations {
-        deregister(registration);
-    }
-    result_value
-}
-
 /// Add an asynchronous one-shot selection to the shared poll set.
 pub(crate) fn register(
     fd: RawFd,
@@ -325,7 +238,7 @@ pub(crate) fn with_sel(fd: RawFd, f: &mut dyn FnMut(&mut arinsal_drv::SelSlot)) 
     if read || write {
         // Port of erts/emulator/sys/common/erl_poll.c (concurrent_update_pollset: ADD of fds
         // 0-2 returns NVAL, so they live in the fallback set), OTP-29.1.1.
-        if fd <= 2 || fallback_marked(fd) {
+        if fd <= 2 {
             state.fallback = true;
         }
         // Port of erl_check_io.c (erts_io_notify_port_task_executed): the read descriptor of a
@@ -373,9 +286,8 @@ fn register_kind(
     let registration = Registration { fd, id };
     let mut state = poller.states.lock_slots(fd)?;
     // Port of erts/emulator/sys/common/erl_poll.c (concurrent_update_pollset: ADD of fds 0-2
-    // returns NVAL, so they live in the fallback set), OTP-29.1.1. A descriptor the owner
-    // marked (a regular file, always ready under `select`) goes there as well.
-    if fd <= 2 || fallback_marked(fd) {
+    // returns NVAL, so they live in the fallback set), OTP-29.1.1.
+    if fd <= 2 {
         state.fallback = true;
     }
     // A descriptor has one watch most of the time; Vec's first growth step is four.
@@ -573,7 +485,7 @@ fn sync_pollset(fd: RawFd, state: &mut FdState) -> io::Result<()> {
         PollSetKind::Main
     };
     sync_set(main_kind, fd, main_want, selected, &mut state.main)?;
-    if state.watches.is_empty() && !state.main.registered && fd > 2 && !fallback_marked(fd) {
+    if state.watches.is_empty() && !state.main.registered && fd > 2 {
         state.fallback = false;
     }
     if state.scheduler || state.sched.registered {
@@ -673,12 +585,7 @@ pub(crate) fn debug_info() -> DebugInfo {
             // Port of erts/emulator/sys/common/erl_check_io.c (doit_erts_check_io_debug), OTP-29.1.1:
             // internal wake registrations do not contribute to the used-fd counter.
             let (driver_dirs, nif_dirs) = arinsal_drv::selection_counts(&state.sel);
-            if driver_dirs + nif_dirs > 0
-                || state
-                    .watches
-                    .iter()
-                    .any(|watch| !matches!(watch.kind, RegistrationKind::Internal))
-            {
+            if driver_dirs + nif_dirs > 0 || !state.watches.is_empty() {
                 info.used_fds += 1;
             }
             info.driver_selects += driver_dirs;
@@ -687,31 +594,11 @@ pub(crate) fn debug_info() -> DebugInfo {
                 match watch.kind {
                     RegistrationKind::Driver => info.driver_selects += 1,
                     RegistrationKind::Nif => info.nif_selects += 1,
-                    RegistrationKind::Internal => {}
                 }
             }
         }
     });
     info
-}
-
-static FALLBACK_FDS: std::sync::LazyLock<RwLock<std::collections::HashSet<RawFd>>> =
-    std::sync::LazyLock::new(|| RwLock::new(std::collections::HashSet::new()));
-
-fn fallback_marked(fd: RawFd) -> bool {
-    FALLBACK_FDS.read().unwrap().contains(&fd)
-}
-
-/// Put `fd` in the fallback set while `on`. The owner of a descriptor that `select` reports
-/// ready but the kernel poller does not (a regular file) states it once at open, instead of
-/// the poller classifying the descriptor on every selection.
-pub(crate) fn mark_fallback(fd: RawFd, on: bool) {
-    let mut marked = FALLBACK_FDS.write().unwrap();
-    if on {
-        marked.insert(fd);
-    } else {
-        marked.remove(&fd);
-    }
 }
 
 #[cfg(test)]
@@ -732,26 +619,6 @@ pub(crate) mod tests {
                 & ERTS_POLL_EV_NVAL,
             0
         );
-    }
-
-    #[test]
-    fn check_io_debug_excludes_internal_watches_from_used_fds() {
-        let _guard = TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let (reader, _writer) = UnixStream::pair().unwrap();
-        let registration = register_kind(
-            reader.as_raw_fd(),
-            InterestSet {
-                readable: true,
-                writable: false,
-            },
-            RegistrationKind::Internal,
-            |_, _| {},
-        )
-        .unwrap();
-        similar_asserts::assert_eq!(debug_info().used_fds, 0);
-        deregister(registration);
     }
 
     #[test]

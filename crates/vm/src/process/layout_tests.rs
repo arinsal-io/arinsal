@@ -119,6 +119,7 @@ fn post_bif_result_root_survives_collection_in_the_fast_arm() {
 
 #[test]
 fn trace_frame_kinds_round_trip_through_their_return_addresses() {
+    crate::beam_jit_main::beamasm_init();
     use crate::trace::TraceFrameKind;
     for kind in [
         TraceFrameKind::ReturnTrace,
@@ -135,6 +136,7 @@ fn trace_frame_kinds_round_trip_through_their_return_addresses() {
 fn check_process_code_sees_the_function_of_a_return_trace_frame() {
     // A return trace frame names its traced function by a pc in it (erts `&mfa`); a purge of
     // that code has to find it.
+    crate::beam_jit_main::beamasm_init();
     let mut process = Process::new();
     arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
     let range = (0x4000_usize, 0x5000_usize);
@@ -142,9 +144,9 @@ fn check_process_code_sees_the_function_of_a_return_trace_frame() {
     assert!(process.heap.reserve_stack(4));
     let words = [
         crate::proc_create::native_continuation_term(stub),
-        Term::small(0x4468).unwrap(),
-        Term::NIL,
-        Term::small(0).unwrap(),
+        crate::proc_create::native_continuation_term(0x4468),
+        Term::atom(arinsal_term::atoms::TRUE),
+        Term::atom(arinsal_term::atoms::DEFAULT),
     ];
     for (index, word) in words.into_iter().enumerate() {
         process.heap.stack_set(index, word);

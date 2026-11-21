@@ -18,6 +18,10 @@ static BEAM_UNLOADED_FUN: AtomicUsize = AtomicUsize::new(0);
 static BEAM_I_LINE_BREAKPOINT_CLEANUP: AtomicUsize = AtomicUsize::new(0);
 static BEAM_EXIT: AtomicUsize = AtomicUsize::new(0);
 static BEAM_BIF_EXPORT_TRAP: AtomicUsize = AtomicUsize::new(0);
+static BEAM_EXCEPTION_TRACE: AtomicUsize = AtomicUsize::new(0);
+static BEAM_RETURN_TRACE: AtomicUsize = AtomicUsize::new(0);
+static BEAM_RETURN_TO_TRACE: AtomicUsize = AtomicUsize::new(0);
+static BEAM_CALL_TRACE_RETURN: AtomicUsize = AtomicUsize::new(0);
 
 /// The code pointers `beamasm_init` of a backend publishes (beam_jit_main.cpp:373-397).
 pub(crate) struct BeamCodePtrs {
@@ -39,6 +43,14 @@ pub(crate) struct BeamCodePtrs {
     pub(crate) exit: usize,
     /// `beam_bif_export_trap`.
     pub(crate) bif_export_trap: usize,
+    /// `beam_exception_trace`.
+    pub(crate) exception_trace: usize,
+    /// `beam_return_trace`.
+    pub(crate) return_trace: usize,
+    /// `beam_return_to_trace`.
+    pub(crate) return_to_trace: usize,
+    /// `beam_call_trace_return`.
+    pub(crate) call_trace_return: usize,
 }
 
 /// Stores the code pointers of the backend's global code.
@@ -63,6 +75,23 @@ pub(crate) fn publish(ptrs: &BeamCodePtrs) {
         "beamasm_init: beam_bif_export_trap"
     );
     BEAM_BIF_EXPORT_TRAP.store(ptrs.bif_export_trap, Ordering::Relaxed);
+    assert_ne!(
+        ptrs.exception_trace, 0,
+        "beamasm_init: beam_exception_trace"
+    );
+    assert_ne!(ptrs.return_trace, 0, "beamasm_init: beam_return_trace");
+    assert_ne!(
+        ptrs.return_to_trace, 0,
+        "beamasm_init: beam_return_to_trace"
+    );
+    assert_ne!(
+        ptrs.call_trace_return, 0,
+        "beamasm_init: beam_call_trace_return"
+    );
+    BEAM_EXCEPTION_TRACE.store(ptrs.exception_trace, Ordering::Relaxed);
+    BEAM_RETURN_TRACE.store(ptrs.return_trace, Ordering::Relaxed);
+    BEAM_RETURN_TO_TRACE.store(ptrs.return_to_trace, Ordering::Relaxed);
+    BEAM_CALL_TRACE_RETURN.store(ptrs.call_trace_return, Ordering::Relaxed);
     crate::fun_dispatch::init(ptrs.unloaded_fun, ptrs.save_calls_fun);
 }
 
@@ -103,6 +132,26 @@ pub(crate) fn beam_exit() -> usize {
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:60,393 (beam_bif_export_trap), OTP-29.1.1.
 pub(crate) fn beam_bif_export_trap() -> usize {
     BEAM_BIF_EXPORT_TRAP.load(Ordering::Relaxed)
+}
+
+/// `beam_exception_trace`: the CP of an exception_trace frame (`op_return_trace`).
+pub(crate) fn beam_exception_trace() -> usize {
+    BEAM_EXCEPTION_TRACE.load(Ordering::Relaxed)
+}
+
+/// `beam_return_trace`: the CP of a return_trace frame (`op_return_trace`).
+pub(crate) fn beam_return_trace() -> usize {
+    BEAM_RETURN_TRACE.load(Ordering::Relaxed)
+}
+
+/// `beam_return_to_trace`: the CP of a return_to frame (`op_i_return_to_trace`).
+pub(crate) fn beam_return_to_trace() -> usize {
+    BEAM_RETURN_TO_TRACE.load(Ordering::Relaxed)
+}
+
+/// `beam_call_trace_return`: the CP of a call time/memory frame (`op_i_call_trace_return`).
+pub(crate) fn beam_call_trace_return() -> usize {
+    BEAM_CALL_TRACE_RETURN.load(Ordering::Relaxed)
 }
 
 /// `beamasm_init()`: the global code of the backend, generated once per OS process.
@@ -213,41 +262,76 @@ mod x86 {
             // `beam_bif_export_trap = (ErtsCodePtr)bga->get_bif_export_trap()`
             // (beam_jit_main.cpp:393).
             bif_export_trap: get(GlobalLabels::BifExportTrap),
+            // Port of beam_jit_main.cpp:377-381 (`*op.target = bma->getCode(op.operand)`).
+            exception_trace: jit.stubs.exception_trace,
+            return_trace: jit.stubs.return_trace,
+            return_to_trace: jit.stubs.return_to_trace,
+            call_trace_return: jit.stubs.call_trace_return,
         });
         // Port of erts/emulator/beam/jit/beam_jit_main.cpp:327-381 (beamasm_init: the
         // `erts_beamasm` module is registered with beam_ranges like any loaded module),
         // OTP-29.1.1: the `beam_normal_exit` CP at a stack bottom is a code address the GC,
         // stack walks and returns recognise. beamasm_init emits the stubs in its `operands`
-        // order, so `normal_exit/0` ends where `continue_exit/0` starts.
+        // order, so `normal_exit/0` ends where `continue_exit/0` starts, and each trace
+        // return is the next function.
         {
-            let (start, end) = (jit.stubs.normal_exit, jit.stubs.continue_exit);
-            assert!(
-                start < end,
-                "erts_beamasm: normal_exit precedes continue_exit"
-            );
             let names = arinsal_term::global_atoms();
             let module_atom = names.intern("erts_beamasm").expect("atom table");
-            crate::register_native_function(crate::NativeFunction {
-                fragment: true,
-                start,
-                end,
-                module: "erts_beamasm",
-                module_atom,
-                function: "normal_exit",
-                function_atom: arinsal_term::atoms::NORMAL_EXIT,
-                arity: 0,
-                line: None,
-                file: None,
-                file_term: None,
-                line_table: Default::default(),
-            })
-            .expect("register erts_beamasm:normal_exit/0");
+            let register = |function: &'static str,
+                            function_atom: arinsal_term::Atom,
+                            start: usize,
+                            end: usize| {
+                assert!(
+                    start < end,
+                    "erts_beamasm: {function} precedes the next stub"
+                );
+                crate::register_native_function(crate::NativeFunction {
+                    fragment: true,
+                    start,
+                    end,
+                    module: "erts_beamasm",
+                    module_atom,
+                    function,
+                    function_atom,
+                    arity: 0,
+                    line: None,
+                    file: None,
+                    file_term: None,
+                    line_table: Default::default(),
+                })
+                .unwrap_or_else(|_| panic!("register erts_beamasm:{function}/0"));
+            };
+            register(
+                "normal_exit",
+                arinsal_term::atoms::NORMAL_EXIT,
+                jit.stubs.normal_exit,
+                jit.stubs.continue_exit,
+            );
+            register(
+                "exception_trace",
+                arinsal_term::atoms::EXCEPTION_TRACE,
+                jit.stubs.exception_trace,
+                jit.stubs.return_trace,
+            );
+            register(
+                "return_trace",
+                arinsal_term::atoms::RETURN_TRACE,
+                jit.stubs.return_trace,
+                jit.stubs.return_to_trace,
+            );
+            register(
+                "return_to_trace",
+                arinsal_term::atoms::RETURN_TO_TRACE,
+                jit.stubs.return_to_trace,
+                jit.stubs.call_trace_return,
+            );
+            register(
+                "call_trace_return",
+                arinsal_term::atoms::CALL_TRACE_RETURN,
+                jit.stubs.call_trace_return,
+                jit.stub_end,
+            );
         }
-        arinsal_beamasm::set_process_main_labels(
-            jit.bga
-                .native_exit_ptr()
-                .expect("process_main emits the native exit fragment"),
-        );
     }
 
     /// `bga->get_process_main()`: the generated scheduler loop `void

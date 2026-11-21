@@ -319,6 +319,7 @@ name = "arinsal-nif-socket"
 version = "0.0.1"
 dependencies = [
  "arinsal-bifs",
+ "arinsal-difftest",
  "arinsal-drv",
  "arinsal-etf",
  "arinsal-nif",
@@ -335,8 +336,8 @@ dependencies = [
 name = "arinsal-nif-tty"
 version = "0.0.1"
 dependencies = [
- "arinsal-bifs",
  "arinsal-etf",
+ "arinsal-nif",
  "arinsal-term",
  "libc",
  "num-traits",
@@ -698,6 +699,7 @@ name = "gap-report"
 version = "0.0.1"
 dependencies = [
  "arinsal-bifs",
+ "arinsal-nif",
  "arinsal-nif-buffer",
  "arinsal-nif-file",
  "arinsal-nif-socket",

@@ -9,6 +9,22 @@ use super::{MemorySources, Process, VmError, badarg};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::Term;
 
+static ALLOC_SIZES_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+
+/// Initialize the allocation-size result continuation.
+// Port of erts/emulator/beam/erl_bif_info.c:6463 (`alloc_sizes_trap`), OTP-29.1.1.
+pub(crate) fn init_trap_exports() {
+    crate::bif_traps::init_export_ref(&ALLOC_SIZES_EXPORT, "erlang", "alloc_sizes", 1);
+}
+
+fn alloc_sizes_export() -> &'static arinsal_term::ExportEntry {
+    ALLOC_SIZES_EXPORT
+        .get()
+        .copied()
+        .expect("alloc_sizes export initialized by erl_init")
+}
+
 const ALLOCATORS: &[&str] = &[
     "temp_alloc",
     "sl_alloc",
@@ -43,8 +59,7 @@ pub(crate) fn system_info(process: &mut Process, selector: Term) -> Option<Resul
         .map_err(|_| badarg());
         return Some(argument.and_then(|argument| {
             Err(VmError::TrapExport(crate::ExportTrap::new(
-                process,
-                "erlang:alloc_sizes/1",
+                alloc_sizes_export(),
                 vec![argument],
             )))
         }));

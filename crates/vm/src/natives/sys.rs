@@ -17,6 +17,94 @@ use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+static BIF_RETURN_TRAP_EXPORT: OnceLock<arinsal_term::ExportEntry> = OnceLock::new();
+static BIF_HANDLE_SIGNALS_RETURN_EXPORT: OnceLock<arinsal_term::ExportEntry> = OnceLock::new();
+static SYSTEM_FLAG_SCHEDULER_WALL_TIME_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> =
+    OnceLock::new();
+static AWAIT_MICROSTATE_MODIFICATIONS_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> =
+    OnceLock::new();
+static GATHER_MICROSTATE_RESULT_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> =
+    OnceLock::new();
+static AWAIT_RESULT_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> = OnceLock::new();
+
+/// Initialize the hidden and public continuation exports owned by `bif.c`.
+// Port of erts/emulator/beam/bif.c (erts_init_bif), OTP-29.1.1.
+pub(crate) fn init_trap_exports() {
+    crate::bif_traps::init_hidden_export(
+        &BIF_RETURN_TRAP_EXPORT,
+        "erlang",
+        "bif_return_trap",
+        2,
+        crate::bif_table::bif!(bif_return_trap_2),
+    );
+    crate::bif_traps::init_hidden_export(
+        &BIF_HANDLE_SIGNALS_RETURN_EXPORT,
+        "erlang",
+        "bif_handle_signals_return",
+        2,
+        crate::bif_table::bif!(bif_handle_signals_return_2),
+    );
+    crate::bif_traps::init_export_ref(
+        &SYSTEM_FLAG_SCHEDULER_WALL_TIME_EXPORT,
+        "erts_internal",
+        "system_flag_scheduler_wall_time",
+        1,
+    );
+    crate::bif_traps::init_export_ref(
+        &AWAIT_MICROSTATE_MODIFICATIONS_EXPORT,
+        "erts_internal",
+        "await_microstate_accounting_modifications",
+        3,
+    );
+    crate::bif_traps::init_export_ref(
+        &GATHER_MICROSTATE_RESULT_EXPORT,
+        "erts_internal",
+        "gather_microstate_accounting_result",
+        2,
+    );
+    crate::bif_traps::init_export_ref(&AWAIT_RESULT_EXPORT, "erts_internal", "await_result", 1);
+}
+
+pub(crate) fn bif_return_trap_export() -> &'static arinsal_term::ExportEntry {
+    BIF_RETURN_TRAP_EXPORT
+        .get()
+        .expect("bif_return_trap_export initialized by erl_init")
+}
+
+pub(crate) fn await_result_export() -> &'static arinsal_term::ExportEntry {
+    AWAIT_RESULT_EXPORT
+        .get()
+        .copied()
+        .expect("await_result export initialized by erl_init")
+}
+
+pub(crate) fn bif_handle_signals_return_export() -> &'static arinsal_term::ExportEntry {
+    BIF_HANDLE_SIGNALS_RETURN_EXPORT
+        .get()
+        .expect("bif_handle_signals_return_export initialized by erl_init")
+}
+
+pub(crate) fn system_flag_scheduler_wall_time_export() -> &'static arinsal_term::ExportEntry {
+    SYSTEM_FLAG_SCHEDULER_WALL_TIME_EXPORT
+        .get()
+        .copied()
+        .expect("system_flag_scheduler_wall_time initialized by erl_init")
+}
+
+pub(crate) fn await_microstate_modifications_export() -> &'static arinsal_term::ExportEntry {
+    AWAIT_MICROSTATE_MODIFICATIONS_EXPORT
+        .get()
+        .copied()
+        .expect("await_microstate_accounting_modifications initialized by erl_init")
+}
+
+pub(crate) fn gather_microstate_result_export() -> &'static arinsal_term::ExportEntry {
+    GATHER_MICROSTATE_RESULT_EXPORT
+        .get()
+        .copied()
+        .expect("gather_microstate_accounting_result initialized by erl_init")
+}
+
 #[path = "alloc_atoms.rs"]
 mod alloc_atoms;
 #[path = "alloc_info.rs"]
@@ -459,9 +547,6 @@ fn bif_return_trap(process: &mut Process, args: &[Term]) -> Result<Term, VmError
     }
 }
 
-/// The continuation of `ERTS_BIF_YIELD_RETURN`.
-pub(crate) const BIF_RETURN_TRAP: &str = "erlang:bif_return_trap/2";
-
 /// `erlang:bif_handle_signals_return/2`, the trap export of `ERTS_BIF_HANDLE_SIGNALS_FROM_RETURN`.
 // Port of erts/emulator/beam/bif.c:5452-5498 (`bif_handle_signals_return`) and bif.h:527-528,
 // OTP-29.1.1.
@@ -481,21 +566,17 @@ pub(crate) extern "C" fn bif_handle_signals_return_2(
     crate::natives::bif::bif_ret(c_p, i, result)
 }
 
-/// The continuation of `ERTS_BIF_HANDLE_SIGNALS_FROM_RETURN`.
-pub(crate) const BIF_HANDLE_SIGNALS_RETURN: &str = "erlang:bif_handle_signals_return/2";
-
 /// `ERTS_BIF_HANDLE_SIGNALS_FROM_RETURN`: `BIF_TRAP2` to `bif_handle_signals_return/2`.
 // Port of erts/emulator/beam/bif.h:527-528, OTP-29.1.1.
 #[cold]
 #[inline(never)]
 pub(crate) fn handle_signals_from_return(
-    process: &mut crate::Process,
+    _process: &mut crate::Process,
     from: Term,
     value: Term,
 ) -> VmError {
     VmError::TrapExport(crate::ExportTrap::new(
-        process,
-        BIF_HANDLE_SIGNALS_RETURN,
+        bif_handle_signals_return_export(),
         vec![from, value],
     ))
 }
@@ -507,7 +588,7 @@ pub(crate) fn handle_signals_from_return(
 fn persistent_update(
     process: &mut Process,
     esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
-    continuation: &'static str,
+    bif_number: usize,
     args: &[Term],
     update: impl FnOnce(&arinsal_pterm::Store) -> Result<Term, VmError>,
 ) -> Result<Term, VmError> {
@@ -518,8 +599,7 @@ fn persistent_update(
     if !store.try_seize_update_permission(owner) {
         crate::bif_traps::vbump_all_reds(process);
         return Err(VmError::TrapExport(crate::ExportTrap::new(
-            process,
-            continuation,
+            crate::bif_table::trap_export(bif_number),
             args.to_vec(),
         )));
     }
@@ -565,8 +645,7 @@ fn persistent_update(
     .expect("a persistent-term BIF runs a process on this scheduler");
     crate::bif_traps::vbump_all_reds(process);
     Err(VmError::TrapExport(crate::ExportTrap::new(
-        process,
-        BIF_RETURN_TRAP,
+        bif_return_trap_export(),
         vec![value, Term::atom(arinsal_term::atoms::UNDEFINED)],
     )))
 }
@@ -616,7 +695,7 @@ fn persistent_term_put_2_body(
     persistent_update(
         process,
         ctx.esdp(),
-        "persistent_term:put/2",
+        crate::bif_table::BIF_PERSISTENT_TERM_PUT_2,
         args,
         |store| {
             store
@@ -650,7 +729,7 @@ fn persistent_term_put_new_2_body(
     persistent_update(
         process,
         ctx.esdp(),
-        "persistent_term:put_new/2",
+        crate::bif_table::BIF_PERSISTENT_TERM_PUT_NEW_2,
         args,
         |store| {
             if !store
@@ -726,7 +805,7 @@ fn persistent_term_erase_1_body(
     persistent_update(
         process,
         ctx.esdp(),
-        "persistent_term:erase/1",
+        crate::bif_table::BIF_PERSISTENT_TERM_ERASE_1,
         args,
         |store| {
             Ok(Term::atom(if store.erase(*key) {
@@ -789,7 +868,7 @@ fn erase_persistent_terms_0_body(
     persistent_update(
         process,
         ctx.esdp(),
-        "erts_internal:erase_persistent_terms/0",
+        crate::bif_table::BIF_ERTS_INTERNAL_ERASE_PERSISTENT_TERMS_0,
         args,
         |store| {
             store.clear();
@@ -956,8 +1035,7 @@ fn get_all_step(process: &mut Process) -> Result<Term, VmError> {
         process.heap.abi.fcalls -= i32::try_from(copied).unwrap_or(i32::MAX);
         crate::bif_traps::vbump_all_reds(process);
         Err(VmError::TrapExport(crate::ExportTrap::new(
-            process,
-            "persistent_term:get/0",
+            crate::bif_table::trap_export(crate::bif_table::BIF_PERSISTENT_TERM_GET_0),
             vec![],
         )))
     }
@@ -2998,8 +3076,7 @@ fn system_flag(
                 return Err(badarg());
             }
             Err(VmError::TrapExport(crate::ExportTrap::new(
-                process,
-                "erts_internal:system_flag_scheduler_wall_time/1",
+                system_flag_scheduler_wall_time_export(),
                 vec![args[1]],
             )))
         }
@@ -4489,8 +4566,7 @@ fn multi_scheduling(process: &mut Process, value: Term) -> Result<Term, VmError>
         arinsal_sched::SchedulerSuspendResult::YieldDoneMschedBlocked => {
             crate::bif_traps::vbump_all_reds(process);
             Err(VmError::TrapExport(crate::ExportTrap::new(
-                process,
-                BIF_RETURN_TRAP,
+                bif_return_trap_export(),
                 vec![
                     crate::atom_cache::put("blocked"),
                     crate::atom_cache::put("multi_scheduling"),
@@ -4500,8 +4576,7 @@ fn multi_scheduling(process: &mut Process, value: Term) -> Result<Term, VmError>
         arinsal_sched::SchedulerSuspendResult::YieldDoneNmschedBlocked => {
             crate::bif_traps::vbump_all_reds(process);
             Err(VmError::TrapExport(crate::ExportTrap::new(
-                process,
-                BIF_RETURN_TRAP,
+                bif_return_trap_export(),
                 vec![
                     crate::atom_cache::put("blocked_normal"),
                     crate::atom_cache::put("multi_scheduling"),
@@ -4519,16 +4594,14 @@ fn multi_scheduling(process: &mut Process, value: Term) -> Result<Term, VmError>
         arinsal_sched::SchedulerSuspendResult::YieldRestart => {
             crate::bif_traps::vbump_all_reds(process);
             Err(VmError::TrapExport(crate::ExportTrap::new(
-                process,
-                "erlang:system_flag/2",
+                crate::bif_table::trap_export(crate::bif_table::BIF_ERLANG_SYSTEM_FLAG_2),
                 vec![crate::atom_cache::put("multi_scheduling"), value],
             )))
         }
         arinsal_sched::SchedulerSuspendResult::YieldDone => {
             crate::bif_traps::vbump_all_reds(process);
             Err(VmError::TrapExport(crate::ExportTrap::new(
-                process,
-                BIF_RETURN_TRAP,
+                bif_return_trap_export(),
                 vec![
                     crate::atom_cache::put("enabled"),
                     crate::atom_cache::put("multi_scheduling"),
@@ -4887,8 +4960,7 @@ fn set_microstate(
         return Ok(previous_atom);
     };
     Err(VmError::TrapExport(crate::ExportTrap::new(
-        process,
-        "erts_internal:await_microstate_accounting_modifications/3",
+        await_microstate_modifications_export(),
         vec![
             reference,
             previous_atom,
@@ -5351,8 +5423,7 @@ fn microstate(
                 .expect("microstate snapshot fits in a message")
         });
         return Err(VmError::TrapExport(crate::ExportTrap::new(
-            process,
-            "erts_internal:gather_microstate_accounting_result/2",
+            gather_microstate_result_export(),
             vec![reference, small(i64::try_from(threads).unwrap_or(i64::MAX))],
         )));
     }

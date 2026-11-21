@@ -42,6 +42,8 @@ pub struct BeamAsm {
     pub stub_code: CodeMemory,
     /// The code pointers of the `erts_beamasm` module.
     pub stubs: BeamAsmStubs,
+    /// `bma->getCode(op_int_code_end)`: exclusive end of the `erts_beamasm` module image.
+    pub stub_end: usize,
 }
 
 /// The `ErtsCodePtr` globals `beamasm_init` takes from the `erts_beamasm` module
@@ -153,11 +155,15 @@ pub fn beamasm_init(offsets: ProcessOffsets, dump: bool) -> Result<BeamAsm, AsmE
         return_to_trace: code(5)?,
         call_trace_return: code(6)?,
     };
+    let stub_end = bma
+        .get_code_end()
+        .ok_or(AsmError::Operand("erts_beamasm code_end"))?;
     Ok(BeamAsm {
         bga,
         global_code,
         stub_code,
         stubs,
+        stub_end,
     })
 }
 

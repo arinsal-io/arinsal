@@ -307,32 +307,17 @@ pub(super) fn process_main_dispatch(
     }
 }
 
-// g_proc_sched. A suspended process drains its mailbox and does not run.
-// A hibernating process waits until the inbox is non-empty, then continues
-// at `erlang:apply/3`. Port of beam_common.c:1568 (`erts_hibernate`) and
-// erl_process.c:9304 (`erts_process_state2status`), OTP-29.1.1.
-pub(super) fn schedule_suspend_hibernate(
+// g_proc_sched. A hibernating process waits until the inbox is non-empty, then continues
+// at `erlang:apply/3`. Port of beam_common.c:1568 (`erts_hibernate`), OTP-29.1.1. A suspended
+// process is not handled here: erts_schedule leaves it out of the run queues
+// (check_enqueue_in_prio_queue, `is_suspended`).
+pub(super) fn schedule_hibernate(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     reg: &mut SchedulerRegisters,
 ) -> Result<Option<RunState>, VmError> {
-    // Nothing to do at most scheduling points: no suspend and no hibernation. Checked
-    // before the runtime handle is cloned.
-    if process.runtime.is_some()
-        && !crate::suspend::ctx_suspended(ctx)
-        && !process.hibernate_sched()
-    {
+    if process.runtime.is_none() {
         return Ok(None);
-    }
-    let Some(runtime) = process.runtime else {
-        return Ok(None);
-    };
-    let pid = ctx.pid();
-    if runtime.suspend_total_of(pid) > 0 {
-        return match park_suspended(process, ctx)? {
-            RunState::Yield => Ok(None),
-            parked => Ok(Some(parked)),
-        };
     }
     if process.hibernate_sched() {
         // Port of beam_common.c:1586-1596 (`erts_hibernate`): fetch only; do not drain the
@@ -399,12 +384,15 @@ pub(crate) fn switched_out_live(process: &Process) -> usize {
 }
 
 pub(super) fn resume_after_native_return(process: &mut Process) -> bool {
+    // Only an arm64 bridge CP repeats the loop.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(clippy::never_loop))]
     loop {
         let Some(word) = process.heap.stack_get(0) else {
             return false;
         };
         // SAFETY: A live stack slot contains a tagged term or a raw native CP.
         let raw = unsafe { word.raw_bits() } as usize;
+        #[cfg(target_arch = "aarch64")]
         if raw == arinsal_beamasm::rt::arinsal_enter_native_return as *const () as usize {
             process.heap.release_stack(1);
             continue;

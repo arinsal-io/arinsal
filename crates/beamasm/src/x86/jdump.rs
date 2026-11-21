@@ -1,38 +1,72 @@
 //! Test support: erts 29.1.1's own x86 code (`erl +JDdump true`) and GNU `as`, the reference
 //! the x86 emitters are byte-compared against (docs/design/x86_ibox_guide.md).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The directory holding the `.asm` files of `erl +JDdump true -noshell -eval 'halt().'`,
-/// shared by all test processes: the first one dumps into a private directory and renames it
-/// into place. `None` without `erl`.
+/// The directory holding the `.asm` files of one `erl +JDdump true` boot, plus `atoms.bin`
+/// dumped from that same process after boot (so `i_get_hash` / map hashes match the dumps).
+/// Shared by all test processes: the first one dumps into a private directory and renames
+/// it into place. `None` without `erl`.
 fn dump_dir() -> Option<&'static PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
-        let dir = std::env::temp_dir().join("arinsal-x86-jdump-otp29");
-        if dir.join("beam_asm_global.asm").exists() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tmp/x86-jdump-otp29");
+        if dump_dir_ready(&dir) {
             return Some(dir);
         }
-        let private =
-            std::env::temp_dir().join(format!("arinsal-x86-jdump-{}", std::process::id()));
+        let private = dir.with_file_name(format!("x86-jdump-otp29-{}", std::process::id()));
         std::fs::create_dir_all(&private).ok()?;
+        // Boot modules are dumped while they load; the eval then writes every atom in index
+        // order. Extra eval atoms intern after those dumps, at the end of the table.
+        let eval = "erts_debug:set_internal_state(available_internal_state,true),\
+                    N=erlang:system_info(atom_count),\
+                    {ok,Fd}=file:open(\"atoms.bin\",[write,raw,binary]),\
+                    lists:foreach(fun(I)->\
+                      A=erts_debug:get_internal_state({atom,I}),\
+                      B=atom_to_binary(A,utf8),\
+                      ok=file:write(Fd,<<(byte_size(B)):32/little,B/binary>>)\
+                    end, lists:seq(0,N-1)),\
+                    ok=file:close(Fd), halt().";
         let dumped = Command::new("timeout")
-            .args([
-                "60", "erl", "+JDdump", "true", "-noshell", "-eval", "halt().",
-            ])
+            .args(["60", "erl", "+JDdump", "true", "-noshell", "-eval", eval])
             .current_dir(&private)
             .status()
             .is_ok_and(|status| status.success());
-        // Another process may have won the rename; its dump is the same.
-        if !dumped || std::fs::rename(&private, &dir).is_err() {
+        if dumped && dump_dir_ready(&private) {
+            let _ = std::fs::remove_dir_all(&dir);
+            if std::fs::rename(&private, &dir).is_err() {
+                let _ = std::fs::remove_dir_all(&private);
+            }
+        } else {
             let _ = std::fs::remove_dir_all(&private);
         }
-        dir.join("beam_asm_global.asm").exists().then_some(dir)
+        dump_dir_ready(&dir).then_some(dir)
     })
     .as_ref()
+}
+
+fn dump_dir_ready(dir: &Path) -> bool {
+    dir.join("beam_asm_global.asm").exists() && dir.join("atoms.bin").exists()
+}
+
+/// Atom names of [`dump_dir`]'s `erl` process, in index order (`atom.c` slot `i`).
+pub(crate) fn erts_boot_atom_names() -> Option<Vec<String>> {
+    let blob = std::fs::read(dump_dir()?.join("atoms.bin")).ok()?;
+    let mut names = Vec::new();
+    let mut rest = blob.as_slice();
+    while rest.len() >= 4 {
+        let len = u32::from_le_bytes(rest[..4].try_into().ok()?) as usize;
+        rest = &rest[4..];
+        if rest.len() < len {
+            return None;
+        }
+        names.push(String::from_utf8_lossy(&rest[..len]).into_owned());
+        rest = &rest[len..];
+    }
+    (!names.is_empty()).then_some(names)
 }
 
 /// The `<module>.asm` erts emitted for a module loaded at boot (`lists`, `beam_asm_global`, ...).

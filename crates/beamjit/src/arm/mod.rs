@@ -189,10 +189,11 @@ pub trait ModuleEnv {
     }
     /// The process-wide `call_bif_shared` fragment, which `call_bif_mfa` branches to.
     fn call_bif_shared_fragment(&self) -> usize;
-    /// The active export of the BIF `module:function/arity`, whose
-    /// `bif_table[e->bif_number].f` `call_bif_mfa` calls.
-    fn bif_mfa_entry(&self, _module: &str, _function: &str, _arity: u8) -> Result<usize, String> {
-        Err("module environment has no BIF dispatch slots".into())
+    /// `bif_table[erts_active_export_entry(M,F,A)->bif_number].f`, which `call_bif_mfa` calls.
+    fn bif_mfa_function(&self, module: &str, function: &str, arity: u8) -> Result<u64, String> {
+        Err(format!(
+            "module environment has no BIF function for {module}:{function}/{arity}"
+        ))
     }
     /// Runtime callbacks for map creation and updates.
     fn map_runtime(&self) -> arinsal_beamasm::map::MapRuntime;
@@ -292,13 +293,9 @@ impl<E: ModuleEnv + ?Sized> crate::beam_asm::LoaderEnv for E {
             .ok_or_else(|| format!("import {index} not a BIF"))
     }
     fn bif_mfa_function(&self, module: &str, function: &str, arity: u8) -> Result<u64, String> {
-        // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:912 (emit_call_bif_mfa),
-        // OTP-29.1.1: resolve the active export, then call its `bif_table[e->bif_number].f`.
-        let entry = ModuleEnv::bif_mfa_entry(self, module, function, arity)?;
-        let bif = ModuleEnv::bif_function(self, entry);
-        (bif != 0)
-            .then_some(bif as u64)
-            .ok_or_else(|| format!("no BIF function for {module}:{function}/{arity}"))
+        // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:819-838 (emit_call_bif_mfa),
+        // OTP-29.1.1: resolved at load time by the environment.
+        ModuleEnv::bif_mfa_function(self, module, function, arity)
     }
     fn send_target(&self) -> Result<(u64, u64), String> {
         // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:691 (emit_send), OTP-29.1.1:

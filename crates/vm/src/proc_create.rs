@@ -1478,9 +1478,6 @@ pub(crate) struct SliceWork {
     pub(crate) profile_active: bool,
     /// Call site (module, ip) of a traced native BIF whose call event was emitted and which
     /// yielded before finishing, with the trace actions its return events still need.
-    /// The last slice ended because the process is suspended, not because it waits in a
-    /// receive: it stays active (runnable once resumed).
-    pub(crate) suspend_parked: bool,
     /// Receive-timeout pause of the active suspends (erts `common.timer` as `ErtsPausedProcTimer`).
     pub(crate) timer_pause: Option<crate::process::TimerPause>,
     /// Static NIF identity, native return point and target scheduler class of a NIF call
@@ -1491,8 +1488,6 @@ pub(crate) struct SliceWork {
     pub(crate) sys_tasks_deferred: bool,
     /// A process-local BIF trap waiting for its private continuation export.
     pub(crate) bif_trap: Option<BifTrapPending>,
-    /// A system task GC request waits in `cold.dirty_sys_tasks` for a dirty CPU scheduler.
-    pub(crate) dirty_sys_gc: bool,
     /// When the dirty CPU scheduler picked the process (`start_time` of
     /// erts_dirty_process_main); the time until it schedules again is the charge.
     pub(crate) dirty_pickup: Option<std::time::Instant>,
@@ -1522,7 +1517,6 @@ impl SliceWork {
     #[inline]
     pub(crate) fn any(&self) -> bool {
         self.native_dirty_nif.is_some()
-            || self.dirty_sys_gc
             || self.timer_pause.is_some()
             || self.bif_trap.is_some()
             || self.debug_wait_completion.is_some()
@@ -1531,7 +1525,6 @@ impl SliceWork {
             || self.dirty_exited
             || self.rla_block.is_some()
             || self.dirty_pickup.is_some()
-            || self.suspend_parked
     }
 }
 
@@ -1678,10 +1671,8 @@ pub(crate) struct BifTrapPending {
     /// (erts `context_switch_simplified`) and bind the trap to its native call site.
     pub(crate) schedule_out: bool,
     pub(crate) import: usize,
-    pub(crate) continuation: &'static str,
-    /// The continuation export, resolved when the trap is installed (erts BIF_TRAP names the
-    /// trap `Export*` directly).
-    pub(crate) target: &'static crate::bif_traps::ContinuationTarget,
+    /// The continuation export named by the BIF's `BIF_TRAP` call site.
+    pub(crate) export: &'static arinsal_term::ExportEntry,
     pub(crate) gc_was_enabled: bool,
     /// The call's arguments, kept with the trap state like the arguments of a BIF_TRAP export:
     /// a retry never reads them back from the X registers.
@@ -2126,15 +2117,6 @@ impl Process {
         let busy = cold.work.any();
         self.set_slow(Self::SLOW_COLD, busy);
         taken
-    }
-    /// Runs `f` on the slice work of the existing cold part, if any.
-    #[inline(always)]
-    pub(crate) fn update_work(&mut self, f: impl FnOnce(&mut SliceWork)) {
-        if let Some(cold) = self.cold.as_deref_mut() {
-            f(&mut cold.work);
-            let busy = cold.work.any();
-            self.set_slow(Self::SLOW_COLD, busy);
-        }
     }
     /// The pending BIF trap, for a change that leaves it pending.
     #[inline(always)]

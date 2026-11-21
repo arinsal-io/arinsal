@@ -230,7 +230,7 @@ impl ModuleEnv for CorpusEnv {
         // Compiled, never run.
         0x0E00
     }
-    fn bif_mfa_entry(&self, _module: &str, _function: &str, _arity: u8) -> Result<usize, String> {
+    fn bif_mfa_function(&self, _module: &str, _function: &str, _arity: u8) -> Result<u64, String> {
         Ok(0x0D00)
     }
     fn map_runtime(&self) -> arinsal_beamasm::map::MapRuntime {

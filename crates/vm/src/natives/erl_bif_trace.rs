@@ -56,7 +56,7 @@ pub(crate) extern "C" fn erts_internal_trace_session_destroy_1(
     i: u64,
 ) -> u64 {
     crate::natives::bif::bif_sched(c_p, reg, i, |vm, process, ctx, [session_term]| {
-        let bif = "erts_internal:trace_session_destroy/1";
+        let bif = crate::bif_table::BIF_ERTS_INTERNAL_TRACE_SESSION_DESTROY_1;
         crate::natives::proc::with_code_mod_permission(
             vm,
             process,
@@ -86,7 +86,7 @@ pub(crate) extern "C" fn erts_internal_trace_session_destroy_1(
 // Port of erts/emulator/beam/erl_bif_trace.c:1386 (trace_info_2), OTP-29.1.1.
 pub(crate) extern "C" fn trace_info_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     crate::natives::bif::bif_sched(c_p, reg, i, |_vm, process, ctx, [spec, item]| {
-        let (bif, a) = ("erlang:trace_info/2", [spec, item]);
+        let (bif, a) = (crate::bif_table::BIF_ERLANG_TRACE_INFO_2, [spec, item]);
         crate::natives::proc::with_code_mod_permission(
             _vm,
             process,
@@ -106,7 +106,10 @@ pub(crate) extern "C" fn erts_internal_trace_info_3(
     i: u64,
 ) -> u64 {
     crate::natives::bif::bif_sched(c_p, reg, i, |_vm, process, ctx, [session, spec, item]| {
-        let (bif, a) = ("erts_internal:trace_info/3", [session, spec, item]);
+        let (bif, a) = (
+            crate::bif_table::BIF_ERTS_INTERNAL_TRACE_INFO_3,
+            [session, spec, item],
+        );
         crate::natives::proc::with_code_mod_permission(
             _vm,
             process,
@@ -136,7 +139,7 @@ pub(crate) extern "C" fn erts_internal_trace_3(
         c_p,
         reg,
         i,
-        "erts_internal:trace/3",
+        crate::bif_table::BIF_ERTS_INTERNAL_TRACE_3,
         |vm, process, ctx, [spec, how, flags]| {
             crate::natives::proc::trace(vm, process, ctx, 0, spec, how, flags)
         },
@@ -154,7 +157,7 @@ pub(crate) extern "C" fn erts_internal_trace_4(
         c_p,
         reg,
         i,
-        "erts_internal:trace/4",
+        crate::bif_table::BIF_ERTS_INTERNAL_TRACE_4,
         |vm, process, ctx, [session, spec, how, flags]| {
             let session =
                 crate::natives::proc::trace_session_id(process, session).ok_or_else(badarg)?;
@@ -174,7 +177,7 @@ pub(crate) extern "C" fn erts_internal_trace_pattern_3(
         c_p,
         reg,
         i,
-        "erts_internal:trace_pattern/3",
+        crate::bif_table::BIF_ERTS_INTERNAL_TRACE_PATTERN_3,
         |vm, process, ctx, [spec, pattern, flags]| {
             crate::natives::proc::trace_pattern(vm, process, ctx, 0, spec, pattern, flags)
         },
@@ -192,7 +195,7 @@ pub(crate) extern "C" fn erts_internal_trace_pattern_4(
         c_p,
         reg,
         i,
-        "erts_internal:trace_pattern/4",
+        crate::bif_table::BIF_ERTS_INTERNAL_TRACE_PATTERN_4,
         |vm, process, ctx, [session, spec, pattern, flags]| {
             let session =
                 crate::natives::proc::trace_session_id(process, session).ok_or_else(badarg)?;
@@ -205,7 +208,7 @@ fn trace_with_code_permission<const N: usize>(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
     i: u64,
-    continuation: &'static str,
+    bif_number: usize,
     body: impl FnOnce(
         &mut crate::Vm,
         &mut Process,
@@ -220,7 +223,7 @@ fn trace_with_code_permission<const N: usize>(
             vm,
             process,
             ctx,
-            continuation,
+            bif_number,
             &args,
             |vm, process, ctx| body(vm, process, ctx, args),
         )

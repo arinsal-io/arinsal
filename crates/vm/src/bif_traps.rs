@@ -1,10 +1,10 @@
 //! Resumable BIF calls and their private continuation exports.
+// Port of erts/emulator/beam/bif.c (erts_init_trap_export and ERTS_BIF_YIELD), OTP-29.1.1.
 
 use super::*;
 use arinsal_bifs::BifError;
-use arinsal_term::{MagicBin, global_atoms};
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use arinsal_term::{ExportEntry, MagicBin, global_atoms};
+use std::sync::OnceLock;
 
 /// The data of a trap context's magic binary: the C context struct (`ErtsAppendContext`,
 /// `TTBContext`, ...) inline in the magic binary, mutated in place by the owning process as
@@ -48,8 +48,66 @@ arinsal_term::magic_payload!(
 
 );
 
-/// `dsend_continue_trap_export`.
-pub(crate) const DSEND_CONTINUE_CONTINUATION: &str = "erts_internal:dsend_continue_trap/1";
+static DSEND_CONTINUE_EXPORT: OnceLock<ExportEntry> = OnceLock::new();
+
+/// Initializes a module's hidden trap export the way `erts_init_trap_export` does.
+// Port of erts/emulator/beam/bif.c:5504-5520 (erts_init_trap_export), OTP-29.1.1.
+pub(crate) fn init_hidden_export(
+    slot: &'static OnceLock<ExportEntry>,
+    module: &str,
+    function: &str,
+    arity: u32,
+    bif: usize,
+) -> &'static ExportEntry {
+    slot.get_or_init(|| {
+        let atoms = global_atoms();
+        let module = atoms.intern(module).expect("trap export module atom");
+        let function = atoms.intern(function).expect("trap export function atom");
+        let export = ExportEntry::with_addresses(
+            module,
+            function,
+            arity,
+            crate::beam_jit_main::beam_export_trampoline(),
+            crate::beam_jit_main::beam_save_calls_export(),
+        );
+        export.set_trampoline_op(arinsal_term::OP_CALL_BIF_W);
+        export.set_trampoline_address(bif);
+        export
+    })
+}
+
+/// The `Export *` installed by `erts_export_put` for a regular trap target.
+// Port of erts/emulator/beam/export.c:204-226 (erts_export_put), OTP-29.1.1.
+pub(crate) fn init_export_ref(
+    slot: &OnceLock<&'static ExportEntry>,
+    module: &str,
+    function: &str,
+    arity: u32,
+) -> &'static ExportEntry {
+    slot.get_or_init(|| {
+        let atoms = global_atoms();
+        let module = atoms.intern(module).expect("trap export module atom");
+        let function = atoms.intern(function).expect("trap export function atom");
+        crate::export::export_entry_or_stub((module, function, arity)).as_ref()
+    })
+}
+
+/// `dsend_continue_trap_export`, initialized with the other `bif.c` exports.
+pub(crate) fn init_bif_c_trap_exports() {
+    init_hidden_export(
+        &DSEND_CONTINUE_EXPORT,
+        "erts_internal",
+        "dsend_continue_trap",
+        1,
+        crate::bif_table::bif!(crate::natives::bif::dsend_continue_trap_1),
+    );
+}
+
+pub(crate) fn dsend_continue_export() -> &'static ExportEntry {
+    DSEND_CONTINUE_EXPORT
+        .get()
+        .expect("dsend_continue_trap_export initialized by erl_init")
+}
 // sizeof(ErtsDSigSendContext) (dist.h), measured with a C probe against the configured OTP-29.1.1
 // aarch64-apple-darwin tree: the magic binary payload of a parked send.
 const ERTS_DSIG_SEND_CONTEXT_SIZE: usize = 536;
@@ -136,94 +194,6 @@ fn clear_export_trap(process: &mut Process) {
     }
 }
 
-/// The export a trap continues in. erts `BIF_TRAP` names the trap `Export*` directly; here the
-/// name-keyed lookup is done once, when the trap is installed, and a resume reads the result.
-pub(crate) struct ContinuationTarget {
-    pub(crate) continuation: &'static str,
-    pub(crate) trap_export_id: usize,
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) module: &'static str,
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) function: &'static str,
-    pub(crate) arity: usize,
-    pub(crate) module_atom: arinsal_term::Atom,
-    pub(crate) function_atom: arinsal_term::Atom,
-    /// `trampoline.bif.address` of a hidden trap export (`erts_init_trap_export`).
-    pub(crate) trap_function: Option<usize>,
-}
-
-impl std::fmt::Debug for ContinuationTarget {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ContinuationTarget")
-            .field("continuation", &self.continuation)
-            .field("arity", &self.arity)
-            .finish()
-    }
-}
-
-/// The target of a continuation string, cached per string address so a trap pays no hashing.
-/// Its stable id indexes each runtime's `ExportEntry` table.
-pub(crate) const TRAP_EXPORT_CAPACITY: usize = 128;
-
-pub(crate) fn continuation_target(continuation: &'static str) -> &'static ContinuationTarget {
-    use std::cell::Cell;
-    const SLOTS: usize = 64;
-    type Slot = Option<(usize, usize, &'static ContinuationTarget)>;
-    thread_local! {
-        static RECENT: Cell<[Slot; SLOTS]> = const { Cell::new([None; SLOTS]) };
-    }
-    let key = (continuation.as_ptr() as usize, continuation.len());
-    let slot = (key.0 >> 3) % SLOTS;
-    if let Some(target) = RECENT.with(|recent| {
-        recent.get()[slot].and_then(|(ptr, len, target)| ((ptr, len) == key).then_some(target))
-    }) {
-        return target;
-    }
-    static ALL: OnceLock<Mutex<HashMap<&'static str, &'static ContinuationTarget>>> =
-        OnceLock::new();
-    let mut all = ALL
-        .get_or_init(Default::default)
-        .lock()
-        .expect("continuation targets");
-    let target = if let Some(target) = all.get(continuation) {
-        *target
-    } else {
-        assert!(
-            all.len() < TRAP_EXPORT_CAPACITY,
-            "trap export table capacity"
-        );
-        let (module, function, arity) =
-            continuation_parts(continuation).expect("a continuation is `module:function/arity`");
-        let target: &'static ContinuationTarget = Box::leak(Box::new(ContinuationTarget {
-            continuation,
-            trap_export_id: all.len(),
-            #[cfg(target_arch = "aarch64")]
-            module,
-            #[cfg(target_arch = "aarch64")]
-            function,
-            arity,
-            module_atom: global_atoms()
-                .intern(module)
-                .expect("continuation module atom"),
-            function_atom: global_atoms()
-                .intern(function)
-                .expect("continuation function atom"),
-            trap_function: u8::try_from(arity)
-                .ok()
-                .and_then(|arity| crate::bif_table::trap_function(module, function, arity)),
-        }));
-        let _ = all.insert(continuation, target);
-        target
-    };
-    drop(all);
-    RECENT.with(|recent| {
-        let mut slots = recent.get();
-        slots[slot] = Some((key.0, key.1, target));
-        recent.set(slots);
-    });
-    target
-}
-
 /// The pending `BIF_TRAP*` to an export as the call the scheduler makes next: the export and
 /// the arguments the trap left in the X registers (erts BIF_TRAPn, reg[0..n]).
 // Port of erts/emulator/beam/bif.h:316-326 (BIF_TRAP*) and beam_common.c, OTP-29.1.1.
@@ -238,7 +208,7 @@ pub(crate) fn take_export_trap(process: &mut Process) -> Option<crate::ExportTra
     let pending = process.take_work(|w| w.bif_trap.take())?;
     clear_export_trap(process);
     let args = process.x[..pending.arity].to_vec();
-    Some(crate::ExportTrap::new(process, pending.continuation, args))
+    Some(crate::ExportTrap::new(pending.export, args))
 }
 
 /// Install the trap state of a BIF that traps to an Erlang export. The scheduler then runs
@@ -275,8 +245,7 @@ pub(crate) fn install_export_trap(
         caller_ip: process.trap_site().1,
         schedule_out,
         import,
-        continuation: trap.target.continuation,
-        target: trap.target,
+        export: trap.entry,
         gc_was_enabled,
         arity,
         #[cfg(target_arch = "aarch64")]
@@ -289,14 +258,6 @@ pub(crate) fn install_export_trap(
     });
 }
 
-pub(crate) fn continuation_parts(
-    continuation: &'static str,
-) -> Option<(&'static str, &'static str, usize)> {
-    let (module, rest) = continuation.split_once(':')?;
-    let (function, arity_text) = rest.rsplit_once('/')?;
-    Some((module, function, arity_text.parse().ok()?))
-}
-
 /// Point `c_p->i` at `beam_bif_export_trap` and record the continuation export's arity.
 // Port of erts/emulator/beam/bif.h:316-326 (BIF_TRAP*), OTP-29.1.1.
 pub(crate) fn arm_export_trap(process: &mut Process) {
@@ -304,7 +265,7 @@ pub(crate) fn arm_export_trap(process: &mut Process) {
         .cold
         .as_ref()
         .and_then(|cold| cold.bif_trap.as_ref())
-        .map(|pending| pending.target.arity)
+        .map(|pending| pending.export.arity())
     {
         process.heap.abi.arity = arity as u8;
     }
@@ -338,7 +299,7 @@ pub(crate) fn dsend_export_trap(
     let state_term = trap_state_term(process, &state)
         .map_err(|_| BifError::SystemLimit)?
         .ok_or(BifError::SystemLimit)?;
-    let mut trap = crate::ExportTrap::new(process, DSEND_CONTINUE_CONTINUATION, vec![state_term]);
+    let mut trap = crate::ExportTrap::new(dsend_continue_export(), vec![state_term]);
     trap.gc_disabled = true;
     Ok(trap)
 }
@@ -351,7 +312,7 @@ pub(crate) fn finish_parked_dsend(process: &mut Process, sender: arinsal_sched::
         .cold
         .as_ref()
         .and_then(|cold| cold.bif_trap.as_ref())
-        .filter(|pending| pending.continuation == DSEND_CONTINUE_CONTINUATION)
+        .filter(|pending| std::ptr::eq(pending.export, dsend_continue_export()))
         .map(|pending| pending.args[0])
     else {
         return;
@@ -372,6 +333,10 @@ mod export_trap_tests {
     /// live X registers now, not state that is only valid while GC is disabled.
     #[test]
     fn export_trap_arguments_survive_a_collection_while_trapped() {
+        crate::code_ix::global();
+        crate::bif_table::init_trap_exports();
+        crate::bif_traps::init_bif_c_trap_exports();
+        crate::natives::init_trap_exports();
         let mut process = Process::new();
         let tuple = TermBuilder::new(&mut process.heap)
             .tuple(&[Term::small(7).unwrap(), Term::small(8).unwrap()])
@@ -379,8 +344,7 @@ mod export_trap_tests {
         let false_atom = Term::atom(global_atoms().intern("false").unwrap());
         let true_atom = Term::atom(global_atoms().intern("true").unwrap());
         let trap = crate::ExportTrap::new(
-            &process,
-            "erts_internal:flush_monitor_messages/3",
+            crate::signals::flush_monitor_messages_export(),
             vec![tuple, false_atom, true_atom],
         );
         let callee = (
@@ -396,16 +360,16 @@ mod export_trap_tests {
         let Some(resumed) = take_export_trap(&mut process) else {
             panic!("the export trap resumes as an export call");
         };
-        assert_eq!(
-            resumed.target.continuation,
-            "erts_internal:flush_monitor_messages/3"
+        similar_asserts::assert_eq!(
+            global_atoms().text(resumed.entry.module()).unwrap(),
+            "erts_internal"
         );
-        assert_eq!(
+        similar_asserts::assert_eq!(
             arinsal_term::to_owned(resumed.args[0]).unwrap(),
             OwnedTerm::Tuple(vec![OwnedTerm::Int(7), OwnedTerm::Int(8)])
         );
-        assert_eq!(resumed.args[1], false_atom);
-        assert_eq!(resumed.args[2], true_atom);
+        similar_asserts::assert_eq!(resumed.args[1], false_atom);
+        similar_asserts::assert_eq!(resumed.args[2], true_atom);
         assert!(process.cold.as_ref().is_none_or(|c| c.bif_trap.is_none()));
     }
 }

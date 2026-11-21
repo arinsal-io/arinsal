@@ -330,7 +330,15 @@ enum Enqueue {
 /// already queued at the same or a higher priority. The `IN_PRQ_*` bit and `PRQ_PRIO` are
 /// indexed by the priority itself, so low and normal have bits of their own although they
 /// share the normal run queue (enqueue_process).
+///
+/// A suspended process without system work gets no entry (erl_process.c:6582-6590): it keeps
+/// `ERTS_PSFLG_ACTIVE` outside every run queue until a resume, which comes as a signal and
+/// so queues it with `ERTS_PSFLG_ACTIVE_SYS`.
 fn check_enqueue(word: &mut u32, prio: usize) -> Enqueue {
+    if *word & (psflg::SUSPENDED | psflg::ACTIVE_SYS | psflg::DIRTY_ACTIVE_SYS) == psflg::SUSPENDED
+    {
+        return Enqueue::Not;
+    }
     let qbit = 1_u32 << prio;
     // The highest priority queue the process is in; a bit out of range when in none.
     let in_prq = ((*word & psflg::IN_PRQ_MASK) >> psflg::IN_PRQ_OFFSET) | (1 << 4);
@@ -399,8 +407,7 @@ impl RunStateWord<'_> {
     /// decides, and the swap retries only while other bits change.
     // Port of erts/emulator/beam/erl_process.c:6899-7005 (change_proc_schedule_state with
     // set_state_flags = ERTS_PSFLG_ACTIVE, as schedule_process calls it), OTP-29.1.1.
-    // `ERTS_PSFLG_SUSPENDED` and the exiting-while-dirty case are not part of this test: a
-    // suspended process is parked by the vm (suspend.rs), not by its state word.
+    // A suspended process gets ACTIVE and no entry: check_enqueue_in_prio_queue decides it.
     fn wake(&self, known: Option<u32>, prio: usize) -> Option<Enqueue> {
         // The state word the sender's own read-modify-write produced is the first guess;
         // an active receiver then needs no further access to the shared word.
@@ -447,7 +454,9 @@ impl RunStateWord<'_> {
             }
             let mut n = a | enable;
             let mut enqueue = Enqueue::Not;
-            let unpublished = a & psflg::ACTIVE != 0
+            // A suspended process is active outside the run queues too
+            // (check_enqueue_in_prio_queue); its signals queue it.
+            let unpublished = a & (psflg::ACTIVE | psflg::SUSPENDED) == psflg::ACTIVE
                 && a & (psflg::IN_RUNQ | psflg::IN_PRQ_MASK | ANY_RUNNING) == 0;
             if a & ANY_RUNNING == 0 && !unpublished {
                 enqueue = check_enqueue(&mut n, prio);
@@ -631,7 +640,12 @@ impl RunStateWord<'_> {
                 } else {
                     ANY_ACTIVE
                 };
+                // `is_suspended`: suspend does not affect active-sys.
+                let suspended = word
+                    & (psflg::SUSPENDED | psflg::ACTIVE_SYS | psflg::DIRTY_ACTIVE_SYS)
+                    == psflg::SUSPENDED;
                 runs = word & active != 0
+                    && !suspended
                     && word & (ANY_RUNNING | psflg::FREE) == 0
                     && (dirty_sched || word & psflg::DIRTY_WORK == 0);
                 if runs {
@@ -4320,7 +4334,7 @@ impl<T: Task> Inner<T> {
         ignore |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP;
         if aux_work & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP != 0 {
             let current = thr_progress::haw_thr_prgr_current(later, &self.progress);
-            match thr_progress::handle_thr_prgr_later_op(later, current) {
+            match thr_progress::handle_thr_prgr_later_op(later, current, &ssi.aux_work) {
                 thr_progress::LaterOpHandle::More => {}
                 thr_progress::LaterOpHandle::Waiting => {
                     aux_work &= !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP;
@@ -6959,15 +6973,19 @@ impl<T: Task> RunCtx<'_, T> {
     pub fn running_sys_to_running(&self) -> Result<u32, u32> {
         self.proc.run_state().running_sys_to_running()
     }
-    /// The process leaves this slice for a dirty scheduler to execute a system task (the dirty
-    /// GC): sets `ERTS_PSFLG_DIRTY_ACTIVE_SYS` in its state.
-    // Port of erts/emulator/beam/erl_process.c (erts_schedule_dirty_sys_execution, called at :10901),
+    /// Schedule dirty system execution for the currently running process unless it is exiting.
+    // Port of erts/emulator/beam/erl_process.h:2253 (`erts_schedule_dirty_sys_execution`),
     // OTP-29.1.1.
     pub fn set_dirty_active_sys(&self) {
-        self.proc
-            .input
-            .state()
-            .fetch_or(psflg::DIRTY_ACTIVE_SYS, Ordering::AcqRel);
+        let state = self.proc.input.state();
+        debug_assert_ne!(
+            state.load(Ordering::Acquire) & (psflg::RUNNING | psflg::RUNNING_SYS),
+            0
+        );
+        let _ = state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |word| {
+            (word & (psflg::DIRTY_ACTIVE_SYS | psflg::EXITING) == 0)
+                .then_some(word | psflg::DIRTY_ACTIVE_SYS)
+        });
     }
     /// Send an opaque envelope to another process.
     pub fn send(&mut self, to: Pid, msg: T::Message) -> Result<(), Error> {
@@ -7453,10 +7471,23 @@ fn apply_later_op_on_normal<T: Task>(
     args: thr_progress::raw::LaterOpArgs,
 ) {
     let later = esdp.aux_work_data.later_mut();
-    let aux_work = esdp
-        .run_queue
-        .aux_work_flags_tid(esdp.aux_work_data.sched_id);
-    thr_progress::enqueue_later_op_args(&esdp.run_queue.progress, later, aux_work, args);
+    let tid = esdp.aux_work_data.sched_id;
+    let aux_work = esdp.run_queue.aux_work_flags_tid(tid);
+    // Port of erl_process.c:2344 (`set_aux_work_flags_wakeup_nob` in `enqueue_later_op`):
+    // a nested schedule from `lop->func` must poke if the later-op flag was unset.
+    thr_progress::enqueue_later_op_args(
+        &esdp.run_queue.progress,
+        later,
+        aux_work,
+        || {
+            if tid == 0 {
+                ssi::erts_sched_poke(&esdp.run_queue.aux_ssi, sched_poll_interrupt);
+            } else {
+                esdp.run_queue.wake_scheduler(tid - 1);
+            }
+        },
+        args,
+    );
 }
 
 fn enqueue_later_op_args<T: Task>(args: thr_progress::raw::LaterOpArgs, inner: Option<&Inner<T>>) {

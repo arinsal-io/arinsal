@@ -17,9 +17,25 @@ use num_traits::ToPrimitive;
 
 mod raw;
 
-/// `erlang:md5_trap/2`, `chksum_md5_2_exp`.
-// Port of erts/emulator/beam/erl_bif_chksum.c (erts_init_bif_chksum), OTP-29.1.1.
-const MD5_TRAP: &str = "erlang:md5_trap/2";
+static MD5_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> = std::sync::OnceLock::new();
+
+/// Initialize `chksum_md5_2_exp`.
+// Port of erts/emulator/beam/erl_bif_chksum.c:48 (`erts_init_bif_chksum`), OTP-29.1.1.
+pub(crate) fn init_trap_exports() {
+    crate::bif_traps::init_hidden_export(
+        &MD5_TRAP_EXPORT,
+        "erlang",
+        "md5_trap",
+        2,
+        crate::bif_table::bif!(md5_trap_2),
+    );
+}
+
+fn md5_trap_export() -> &'static arinsal_term::ExportEntry {
+    MD5_TRAP_EXPORT
+        .get()
+        .expect("chksum_md5_2_exp initialized by erl_init")
+}
 
 /// Bytes of a checksum charged as one reduction.
 // Port of BYTES_PER_REDUCTION in erts/emulator/beam/erl_bif_chksum.c, OTP-29.1.1.
@@ -312,7 +328,7 @@ fn zlib_sum(
     adler: bool,
     seed: u32,
     data: Term,
-    bif: &'static str,
+    bif_number: usize,
 ) -> Result<Term, VmError> {
     let mut sum = seed;
     let Chksum {
@@ -327,7 +343,10 @@ fn zlib_sum(
     let res_sum = sum_term(sum);
     if rest != Term::NIL {
         bump_all_reds(process);
-        return Err(bif_trap(process, bif, vec![res_sum, rest]));
+        return Err(bif_trap(
+            crate::bif_table::trap_export(bif_number),
+            vec![res_sum, rest],
+        ));
     }
     Ok(res_sum)
 }
@@ -336,21 +355,21 @@ fn zlib_1(
     process: &mut Process,
     reg: *mut u64,
     adler: bool,
-    bif: &'static str,
+    bif_number: usize,
 ) -> Result<Term, VmError> {
     let [data] = crate::bif_table::bif_args::<1>(reg);
-    zlib_sum(process, adler, zlib_initial(adler), data, bif)
+    zlib_sum(process, adler, zlib_initial(adler), data, bif_number)
 }
 
 fn zlib_2(
     process: &mut Process,
     reg: *mut u64,
     adler: bool,
-    bif: &'static str,
+    bif_number: usize,
 ) -> Result<Term, VmError> {
     let [seed, data] = crate::bif_table::bif_args::<2>(reg);
     let seed = term_to_u32(seed)?;
-    zlib_sum(process, adler, seed, data, bif)
+    zlib_sum(process, adler, seed, data, bif_number)
 }
 
 /// `erlang:crc32/1`.
@@ -360,7 +379,7 @@ pub(crate) extern "C" fn crc32_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64)
         return 0;
     };
     process.heap.note_bif_entry();
-    let result = zlib_1(process, reg, false, "erlang:crc32/2");
+    let result = zlib_1(process, reg, false, crate::bif_table::BIF_ERLANG_CRC32_2);
     bif_ret(c_p, i, result)
 }
 
@@ -371,7 +390,7 @@ pub(crate) extern "C" fn crc32_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64)
         return 0;
     };
     process.heap.note_bif_entry();
-    let result = zlib_2(process, reg, false, "erlang:crc32/2");
+    let result = zlib_2(process, reg, false, crate::bif_table::BIF_ERLANG_CRC32_2);
     bif_ret(c_p, i, result)
 }
 
@@ -382,7 +401,7 @@ pub(crate) extern "C" fn adler32_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u6
         return 0;
     };
     process.heap.note_bif_entry();
-    let result = zlib_1(process, reg, true, "erlang:adler32/2");
+    let result = zlib_1(process, reg, true, crate::bif_table::BIF_ERLANG_ADLER32_2);
     bif_ret(c_p, i, result)
 }
 
@@ -393,7 +412,7 @@ pub(crate) extern "C" fn adler32_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u6
         return 0;
     };
     process.heap.note_bif_entry();
-    let result = zlib_2(process, reg, true, "erlang:adler32/2");
+    let result = zlib_2(process, reg, true, crate::bif_table::BIF_ERLANG_ADLER32_2);
     bif_ret(c_p, i, result)
 }
 
@@ -450,7 +469,10 @@ fn md5_run(process: &mut Process, mut context: Md5State, data: Term) -> Result<T
     if rest != Term::NIL {
         bump_all_reds(process);
         let bin = binary(process, &context.bytes())?;
-        return Err(bif_trap(process, MD5_TRAP, vec![bin, rest]));
+        return Err(VmError::TrapExport(crate::ExportTrap::new(
+            md5_trap_export(),
+            vec![bin, rest],
+        )));
     }
     bump_reds(process, consumed);
     binary(process, &context.final_digest())
@@ -522,7 +544,10 @@ fn md5_update(process: &mut Process, context: Term, data: Term) -> Result<Term, 
     let bin = binary(process, &context.bytes())?;
     if rest != Term::NIL {
         bump_all_reds(process);
-        return Err(bif_trap(process, "erlang:md5_update/2", vec![bin, rest]));
+        return Err(bif_trap(
+            crate::bif_table::trap_export(crate::bif_table::BIF_ERLANG_MD5_UPDATE_2),
+            vec![bin, rest],
+        ));
     }
     bump_reds(process, consumed);
     Ok(bin)
