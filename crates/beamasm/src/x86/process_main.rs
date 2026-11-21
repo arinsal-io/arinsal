@@ -70,8 +70,20 @@ impl BeamGlobalAssembler {
         // Center `registers` at the base of x_reg_array so we can use negative 8-bit
         // displacement to address the commonly used aux_regs.
         a.emit(|e| e.lea(REGISTERS, qword_ptr(E, X_REG_ARRAY_OFFSET as i32)))?;
-        // start_time_i / start_time: the long_schedule timestamps are the slice's (see the
-        // module documentation).
+        // Port of erts/emulator/beam/jit/x86/process_main.cpp:108-109: zero the long_schedule
+        // timestamps. Wiring `check_monitor_long_schedule` is LONG-SCHED-FLAG-1.
+        a.emit(|e| {
+            e.mov_mi(
+                get_scheduler_reg_ref(core::mem::offset_of!(SchedulerRegisters, start_time_i), 8),
+                0,
+            )
+        })?;
+        a.emit(|e| {
+            e.mov_mi(
+                get_scheduler_reg_ref(core::mem::offset_of!(SchedulerRegisters, start_time), 8),
+                0,
+            )
+        })?;
         a.mov_imm(C_P, 0)?;
         a.mov_imm(FCALLS, 0)?;
         a.mov_imm(ARG3, 0)?;
@@ -165,8 +177,6 @@ impl BeamGlobalAssembler {
         // msacc cache update are the slice's (module documentation).
         {
             let not_nif = a.new_label();
-            let push_exit = a.new_label();
-            let jump = a.new_label();
             a.mov_imm(ARG1, 0)?;
             a.emit(|e| e.mov_rr(ARG2, C_P))?;
             a.runtime_call(addr(super::rt::erts_schedule as *const ()))?;
@@ -215,20 +225,6 @@ impl BeamGlobalAssembler {
             a.short_jcc(CondCode::NE, not_nif)?;
             a.a.emit_rip_label(dispatch_nif, |e| e.lea(ARG3, Mem::rip(0, 8)))?;
             a.bind(not_nif)?;
-            // Deviation (see the module documentation): a call the slice performs for native
-            // code gets its caller's CP (`entry_return`), any other entry the exit fragment.
-            let entry_return =
-                get_scheduler_reg_ref(core::mem::offset_of!(SchedulerRegisters, entry_return), 8);
-            a.emit(|e| e.mov_rm(RET, entry_return))?;
-            a.emit(|e| e.test_rr(RET, RET))?;
-            a.short_jcc(CondCode::E, push_exit)?;
-            a.emit(|e| e.mov_mi(entry_return, 0))?;
-            a.emit(|e| e.push_r(RET))?;
-            a.short_jmp(jump)?;
-            a.bind(push_exit)?;
-            a.emit(|e| e.mov_ri(RET, exit_fragment as i64))?;
-            a.emit(|e| e.push_r(RET))?;
-            a.bind(jump)?;
             // A scheduler re-entry can target a BIF continuation, whose result is in RET.
             a.emit(|e| e.mov_rm(RET, qword_ptr(REGISTERS, 0)))?;
             a.emit(|e| e.jmp_r(ARG3))?;

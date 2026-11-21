@@ -833,7 +833,7 @@ fn register_bridge_continuation() -> Result<(), &'static str> {
 /// The native exit bridge: the return address of a call without a native caller, erts'
 /// `beam_normal_exit`.
 pub(crate) fn bridge_return_address() -> usize {
-    arinsal_beamasm::rt::arinsal_enter_native_return as *const () as usize
+    crate::beam_jit_main::beam_normal_exit()
 }
 
 /// Register a native code range for GC continuation recognition and stack traces.
@@ -1002,7 +1002,7 @@ pub(crate) fn native_prepare(
     process.native_continuation_resume = false;
     process.native_arity_set = false;
     process.native_error_pc = 0;
-    registers.tmp_mem[6] = 0;
+    registers.extra_tmp[1] = 0;
     let arity = process.heap.abi.arity;
     process.heap.arm_native_redzone();
     let objv = registers
@@ -1074,7 +1074,7 @@ fn native_prepare_entry(
         );
     }
     process.native_error_pc = 0;
-    registers.tmp_mem[6] = 0;
+    registers.extra_tmp[1] = 0;
     #[cfg(target_arch = "aarch64")]
     crate::beamasm_integration::set_trace_return_hook(registers);
     let resuming_continuation = std::mem::take(&mut process.native_continuation_resume);
@@ -1122,6 +1122,9 @@ fn native_prepare_entry(
     // holds that one CP. With no native caller (a new process) LR is the exit bridge,
     // erts' `beam_normal_exit`.
     registers.entry_return = 0;
+    // x86 process_main jumps to `c_p->i` with the stack as the process left it
+    // (jit/x86/process_main.cpp schedule_next): the caller's CP stays on the stack.
+    #[cfg(target_arch = "aarch64")]
     if !resuming_continuation
         && function.is_some_and(|(_, starts)| starts)
         && let Some(word) = process.heap.stack_get(0)
@@ -1222,7 +1225,7 @@ pub(crate) fn native_exit(
     if process.heap.abi.exc.freason == arinsal_term::exc::TRAP
         || matches!(exit, ExitReason::CallUnported { .. })
     {
-        process.native_error_pc = registers.tmp_mem[6] as usize;
+        process.native_error_pc = registers.extra_tmp[1] as usize;
     }
     if process.heap.abi.exc.freason != 0
         && process.heap.abi.exc.freason != 1 << 10
@@ -1233,12 +1236,12 @@ pub(crate) fn native_exit(
             process.heap.abi.exc.freason,
             arinsal_term::to_owned(crate::native_hooks::from_raw(process.heap.abi.exc.fvalue))
                 .map(|term| format!("{term}").chars().take(200).collect::<String>()),
-            native_function_at(registers.tmp_mem[6] as usize).map(|function| format!(
+            native_function_at(registers.extra_tmp[1] as usize).map(|function| format!(
                 "{}:{}/{} +{:#x}",
                 function.module,
                 function.function,
                 function.arity,
-                registers.tmp_mem[6] as usize - function.start
+                registers.extra_tmp[1] as usize - function.start
             ))
         );
     }

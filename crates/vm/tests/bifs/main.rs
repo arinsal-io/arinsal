@@ -52,6 +52,7 @@ mod misc_bifs;
 mod missing_bifs;
 mod moved_bif_differential;
 mod phash2_unaligned_differential;
+mod process_bif_table_differential;
 mod ptab_list_trap;
 mod pure_moved_differential;
 mod re;

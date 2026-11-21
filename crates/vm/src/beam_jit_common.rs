@@ -304,11 +304,12 @@ fn remove_message_leave_reds(process: &mut crate::Process, fcalls: i32) -> i32 {
 /// schedule_out_process leaves it out of the run queues. The caller holds
 /// `ERTS_PROC_LOCKS_MSG_RECEIVE` (the receive helper's final fetch or
 /// beam_jit_take_receive_lock kept it), which every sender holds while it enqueues, and this
-/// releases it. The generated code then jumps to do_schedule; the process resumes at `cp`.
+/// releases it, then clears `c_p->current` and sets `c_p->i = cp`. The generated code then
+/// jumps to do_schedule; the process resumes at `cp`.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1192-1201 (beam_jit_wait_locked) and
 // emu/msg_instrs.tab:110 (wait clears F_DELAY_GC), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn beam_jit_wait_locked(header: *mut ProcessHeader, _cp: usize) {
+pub extern "C" fn beam_jit_wait_locked(header: *mut ProcessHeader, cp: usize) {
     let process = crate::native_hooks::enter_runtime(header)
         .expect("the wait instruction runs on its own process");
     process.set_delay_gc(false);
@@ -319,6 +320,8 @@ pub extern "C" fn beam_jit_wait_locked(header: *mut ProcessHeader, _cp: usize) {
         arinsal_sched::erts_wait_clear_active(probe.proc_state());
     }
     probe.release_receive_lock();
+    process.heap.abi.current = std::ptr::null();
+    process.heap.abi.i = cp as *const std::ffi::c_void;
 }
 
 /// The process's signal queue handle, which the receive helper installs before any wait.

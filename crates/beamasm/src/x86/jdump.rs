@@ -19,8 +19,10 @@ fn dump_dir() -> Option<&'static PathBuf> {
         let private =
             std::env::temp_dir().join(format!("arinsal-x86-jdump-{}", std::process::id()));
         std::fs::create_dir_all(&private).ok()?;
-        let dumped = Command::new("erl")
-            .args(["+JDdump", "true", "-noshell", "-eval", "halt()."])
+        let dumped = Command::new("timeout")
+            .args([
+                "60", "erl", "+JDdump", "true", "-noshell", "-eval", "halt().",
+            ])
             .current_dir(&private)
             .status()
             .is_ok_and(|status| status.success());
@@ -38,6 +40,51 @@ pub(crate) fn erts_dump(module: &str) -> Option<String> {
     // Atom and string comments may hold bytes that are not UTF-8.
     let bytes = std::fs::read(dump_dir()?.join(format!("{module}.asm"))).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Returns the BEAM files that the reference node loaded at boot, in the same OTP build that
+/// produced [`erts_dump`].
+pub(crate) fn erts_beams(modules: &[&str]) -> Option<Vec<Vec<u8>>> {
+    if modules.iter().any(|module| {
+        module.is_empty()
+            || !module
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    }) {
+        return None;
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "arinsal-x86-beams-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).ok()?;
+    let atoms = modules.join(",");
+    let eval = format!(
+        "lists:foreach(fun(M) -> {{M,B,_}} = code:get_object_code(M), ok = file:write_file(atom_to_list(M) ++ \".beam\", B) end, [{atoms}]), halt()."
+    );
+    let output = Command::new("timeout")
+        .args(["60", "erl", "-noshell", "-eval"])
+        .arg(eval)
+        .current_dir(&dir)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        eprintln!(
+            "skipping: erl could not retrieve boot module BEAM files ({})",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        return None;
+    }
+
+    let beams = modules
+        .iter()
+        .map(|module| std::fs::read(dir.join(format!("{module}.beam"))).ok())
+        .collect::<Option<Vec<_>>>();
+    let _ = std::fs::remove_dir_all(&dir);
+    beams
 }
 
 /// Emits old-style BEAM instructions that OTP 29's compiler no longer generates.
@@ -148,14 +195,140 @@ pub(crate) fn generated_misc_emitters_dump() -> Option<String> {
     .clone()
 }
 
+/// An asmjit `# <specific-op>` header: the `opc[].name` comment `BeamModuleAssembler::emit`
+/// writes (letters, digits, underscore).
+pub(crate) fn is_op_header(line: &str) -> bool {
+    line.strip_prefix("# ").is_some_and(|name| {
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+/// One function in an `erl +JDdump true` module dump: the `opc[].name` blocks from its
+/// `i_func_label` / `i_func_info` through the op before the next function.
+#[derive(Debug, Clone)]
+pub(crate) struct DumpFunction {
+    /// `comment("%T:%T/%d")` from `emit_i_func_info`, e.g. `lists:reverse/2`.
+    pub name: String,
+    /// Specific-op print names and their instruction lines (inner `#` comments dropped).
+    pub ops: Vec<(String, Vec<String>)>,
+}
+
+/// Splits a module dump into functions, in emit order. `int_code_end` and later (dispatch
+/// table, `.section .rodata`) are not a function.
+pub(crate) fn dump_functions(dump: &str) -> Vec<DumpFunction> {
+    let mut functions = Vec::new();
+    let mut pending: Vec<(String, Vec<String>)> = Vec::new();
+    let mut current: Option<DumpFunction> = None;
+    for (op, lines) in dump_op_blocks(dump) {
+        if op == "int_code_end" {
+            if let Some(function) = current.take() {
+                functions.push(function);
+            }
+            break;
+        }
+        let prologue = op.starts_with("i_func_label")
+            || op.starts_with("func_line")
+            || op == "empty_func_line";
+        if prologue {
+            if current.as_ref().is_some_and(|function| {
+                function
+                    .ops
+                    .iter()
+                    .any(|(name, _)| name.starts_with("i_func_info"))
+            }) {
+                functions.push(current.take().unwrap());
+            }
+            pending.push((op, lines));
+            continue;
+        }
+        if op.starts_with("i_func_info") {
+            if let Some(function) = current.take() {
+                functions.push(function);
+            }
+            let mut ops = std::mem::take(&mut pending);
+            ops.push((op, lines));
+            current = Some(DumpFunction {
+                name: String::new(),
+                ops,
+            });
+            continue;
+        }
+        if let Some(function) = current.as_mut() {
+            function.ops.push((op, lines));
+        } else {
+            pending.push((op, lines));
+        }
+    }
+    if let Some(function) = current.take() {
+        functions.push(function);
+    }
+    let mut names = dump_mfa_comments(dump).into_iter();
+    for function in &mut functions {
+        function.name = names.next().unwrap_or_else(|| "unknown/0".into());
+    }
+    functions
+}
+
+fn dump_mfa_comments(dump: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut after_func_info = false;
+    for line in dump.lines() {
+        if is_op_header(line) {
+            after_func_info = line
+                .strip_prefix("# ")
+                .is_some_and(|op| op.starts_with("i_func_info"));
+            continue;
+        }
+        if after_func_info
+            && let Some(comment) = line.strip_prefix("# ")
+            && comment.contains(':')
+            && let Some((left, arity)) = comment.rsplit_once('/')
+            && left.contains(':')
+            && arity.bytes().all(|b| b.is_ascii_digit())
+        {
+            names.push(comment.to_string());
+            after_func_info = false;
+        }
+    }
+    names
+}
+
+/// Every `# <op>` block in emit order. A block ends at the next instruction header;
+/// `# comment text` and `.section` lines inside it are dropped.
+pub(crate) fn dump_op_blocks(dump: &str) -> Vec<(String, Vec<String>)> {
+    let mut blocks = Vec::new();
+    let mut current: Option<(String, Vec<String>)> = None;
+    let mut in_code = true;
+    for line in dump.lines() {
+        if line.starts_with(".section .rodata") {
+            in_code = false;
+            continue;
+        }
+        if line.starts_with(".section .text") {
+            in_code = true;
+            continue;
+        }
+        if is_op_header(line) {
+            if let Some(block) = current.take() {
+                blocks.push(block);
+            }
+            current = Some((line[2..].to_owned(), Vec::new()));
+        } else if in_code
+            && let Some((_, lines)) = current.as_mut()
+            && !line.starts_with('#')
+            && !line.starts_with(".section")
+        {
+            lines.push(line.trim().to_string());
+        }
+    }
+    blocks.extend(current);
+    blocks
+}
+
 /// The instruction lines of every `# <op>` block in a module dump. A block ends at the next
 /// instruction header or label; `# comment text` lines inside it are dropped.
 pub(crate) fn op_blocks(dump: &str, op: &str) -> Vec<Vec<String>> {
-    let is_header = |line: &str| {
-        line.strip_prefix("# ").is_some_and(|name| {
-            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        })
-    };
+    let is_header = is_op_header;
     let mut blocks = Vec::new();
     let mut current: Option<Vec<String>> = None;
     for line in dump.lines() {
@@ -176,6 +349,132 @@ pub(crate) fn op_blocks(dump: &str, op: &str) -> Vec<Vec<String>> {
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
+/// asmjit dumps function labels as MFA names (`foo/2`, `'-bar/1-fun-0-'/1`). GNU `as` treats
+/// `'@…'`, `/` and `$` as syntax, so those tokens become C identifiers.
+fn mem_base_is_register(base: &str) -> bool {
+    matches!(
+        base,
+        "rax"
+            | "rbx"
+            | "rcx"
+            | "rdx"
+            | "rsi"
+            | "rdi"
+            | "rbp"
+            | "rsp"
+            | "r8"
+            | "r9"
+            | "r10"
+            | "r11"
+            | "r12"
+            | "r13"
+            | "r14"
+            | "r15"
+            | "eax"
+            | "ebx"
+            | "ecx"
+            | "edx"
+            | "esi"
+            | "edi"
+            | "ebp"
+            | "esp"
+            | "r8d"
+            | "r9d"
+            | "r10d"
+            | "r11d"
+            | "r12d"
+            | "r13d"
+            | "r14d"
+            | "r15d"
+            | "ax"
+            | "bx"
+            | "cx"
+            | "dx"
+            | "si"
+            | "di"
+            | "bp"
+            | "sp"
+            | "al"
+            | "bl"
+            | "cl"
+            | "dl"
+            | "rip"
+            | "eip"
+    ) || base.starts_with("xmm")
+        || base.starts_with("ymm")
+        || base.starts_with("zmm")
+}
+
+/// asmjit's `[label+N]` is RIP-relative; GNU `as` Intel syntax needs `[rip+label+N]`.
+fn force_rip_relative_labels(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut rest = line;
+    while let Some(index) = rest.find("ptr [") {
+        let at = index + "ptr [".len();
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let base: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !base.is_empty() && !mem_base_is_register(&base) {
+            out.push_str("rip + ");
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn rewrite_mfa_idents(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut index = 0;
+    while index < line.len() {
+        if let Some((end, ident)) = mfa_ident_at(line, index) {
+            out.push_str(&ident);
+            index = end;
+            continue;
+        }
+        let ch = line[index..].chars().next().unwrap();
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+fn mfa_ident_at(line: &str, start: usize) -> Option<(usize, String)> {
+    let rest = line.get(start..)?;
+    let end = if let Some(quoted) = rest.strip_prefix('\'') {
+        let close = quoted.find('\'')?;
+        let after = quoted.get(close + 1..)?;
+        let arity = after.strip_prefix('/')?;
+        let digits = arity
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(arity.len());
+        (digits > 0).then_some(start + 1 + close + 1 + 1 + digits)?
+    } else {
+        let slash = rest.find('/')?;
+        let name = &rest[..slash];
+        if name.is_empty()
+            || !name.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '@' | '-'))
+            || !name.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '@' | '$' | '-' | '^' | '.')
+            })
+        {
+            return None;
+        }
+        let arity = rest.get(slash + 1..)?;
+        let digits = arity
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(arity.len());
+        (digits > 0).then_some(start + slash + 1 + digits)?
+    };
+    let ident: String = line[start..end]
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    Some((end, ident))
+}
+
 /// Assembles erts' Intel-syntax dump `lines` with GNU `as`; `None` without binutils. asmjit's
 /// `long` prefix (forced imm64) is spelled `movabs`.
 pub(crate) fn gnu_as(lines: &[String]) -> Option<Vec<u8>> {
@@ -188,9 +487,8 @@ pub(crate) fn gnu_as(lines: &[String]) -> Option<Vec<u8>> {
     let text: Vec<String> = lines
         .iter()
         .map(|l| {
-            l.replace("long mov ", "movabs ")
-                .trim_start_matches("rex ")
-                .to_string()
+            let rewritten = l.replace("long mov ", "movabs ");
+            force_rip_relative_labels(&rewrite_mfa_idents(rewritten.trim_start_matches("rex ")))
         })
         .collect();
     let src = format!(".intel_syntax noprefix\n.text\n{}\n", text.join("\n"));
@@ -342,11 +640,23 @@ fn asmjit_compact_qword_cmp(line: &str) -> Option<String> {
     ))
 }
 
-/// Rewrites one erts dump line to Arinsal's layouts: `Process` fields (`[r13+N]`) and the
-/// scheduler registers' auxiliary area (`[rbx-N]`: erts' `runtime_stack` is at -64 and
-/// `TMP_MEM1..5` follow it; Arinsal's start at -128).
+/// Displacement from `registers` (rbx) in an erts dump operand, e.g. `[rbx-56]` or
+/// `[rbx+8256]`.
+pub(crate) fn rbx_disp(line: &str) -> Option<i32> {
+    let start = line.find("[rbx")?;
+    let inner = line[start + 1..].split(']').next()?;
+    let rest = inner.strip_prefix("rbx")?;
+    if rest.is_empty() {
+        Some(0)
+    } else {
+        rest.parse().ok()
+    }
+}
+
+/// Rewrites one erts dump line to Arinsal's layouts: `Process` fields (`[r13+N]`). Scheduler
+/// register displacements (`[rbx±N]`) match erts after the `ErtsSchedulerRegisters` layout
+/// port, so they are left alone.
 pub(crate) fn erts_to_arinsal(line: &str) -> String {
-    use crate::x86::beam_asm::{get_runtime_stack_ref, tmp_mem_q_disp};
     let mut line = asmjit_size_optimized(line.trim_start_matches("rex "))
         .replace(".db ", ".byte ")
         // asmjit's explicit no-base marker has no GNU `as` spelling.
@@ -354,9 +664,12 @@ pub(crate) fn erts_to_arinsal(line: &str) -> String {
     // A short jump to a local label: GNU `as` picks rel8 itself for a label in reach.
     if line.starts_with("short j") && !line.contains("global::") {
         line = line.trim_start_matches("short ").to_string();
-    } else if line.starts_with('j') && line.contains(" L") && !line.starts_with("jmp r") {
+    } else if line.starts_with('j')
+        && !line.starts_with("jmp r")
+        && (line.contains(" L") || line.contains(" label_"))
+    {
         // asmjit's dump marks every rel8 jump `short`; any other local jump is rel32, which
-        // GNU `as` would relax to rel8 when in reach.
+        // GNU `as` would relax to rel8 when in reach. Beam labels are `L*` or `label_*`.
         line = format!("{{disp32}} {line}");
     }
     for (erts, ours) in ERTS_PROCESS_OFFSETS {
@@ -370,22 +683,140 @@ pub(crate) fn erts_to_arinsal(line: &str) -> String {
             break;
         }
     }
-    let aux = |disp: i32| format!("[rbx{disp}]");
-    if line.contains(&aux(-64)) {
-        line = line.replace(&aux(-64), &aux(get_runtime_stack_ref().disp));
-    }
-    for index in 0..5u32 {
-        let erts = -56 + 8 * index as i32;
-        if line.contains(&aux(erts)) {
-            line = line.replace(&aux(erts), &aux(tmp_mem_q_disp(index)));
-            break;
-        }
-    }
-    // `aux_regs.d.erl_bits_state` follows TMP_MEM5.
-    if line.contains(&aux(-16)) {
-        line = line.replace(&aux(-16), &aux(crate::ERL_BITS_STATE_DISP));
-    }
     asmjit_compact_qword_cmp(&line).unwrap_or(line)
+}
+
+fn parse_dump_imm(text: &str) -> Option<i64> {
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        i64::from_str_radix(hex, 16).ok()
+    } else {
+        text.parse().ok()
+    }
+}
+
+fn gp_from_dump_name(name: &str) -> Option<arinsal_x64::enc::Gp> {
+    use arinsal_x64::enc::{
+        R8, R9, R10, R11, R12, R13, R14, R15, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP,
+    };
+    Some(match name {
+        "rax" | "eax" | "ax" | "al" => RAX,
+        "rcx" | "ecx" | "cx" | "cl" => RCX,
+        "rdx" | "edx" | "dx" | "dl" => RDX,
+        "rbx" | "ebx" | "bx" | "bl" => RBX,
+        "rsp" | "esp" | "sp" | "spl" => RSP,
+        "rbp" | "ebp" | "bp" | "bpl" => RBP,
+        "rsi" | "esi" | "si" | "sil" => RSI,
+        "rdi" | "edi" | "di" | "dil" => RDI,
+        "r8" | "r8d" | "r8w" | "r8b" => R8,
+        "r9" | "r9d" | "r9w" | "r9b" => R9,
+        "r10" | "r10d" | "r10w" | "r10b" => R10,
+        "r11" | "r11d" | "r11w" | "r11b" => R11,
+        "r12" | "r12d" | "r12w" | "r12b" => R12,
+        "r13" | "r13d" | "r13w" | "r13b" => R13,
+        "r14" | "r14d" | "r14w" | "r14b" => R14,
+        "r15" | "r15d" | "r15w" | "r15b" => R15,
+        _ => return None,
+    })
+    .map(|reg| {
+        if name.ends_with('l') && name.len() == 2
+            || name.ends_with("il")
+            || name.ends_with("pl")
+            || name.ends_with('b')
+        {
+            reg.r8()
+        } else if name.ends_with('x') && name.len() == 2
+            || name.ends_with('p') && name.len() == 2
+            || name.ends_with('i') && name.len() == 2
+            || name.ends_with('w')
+        {
+            reg.r16()
+        } else if name.starts_with('e') || name.ends_with('d') {
+            reg.r32()
+        } else {
+            reg
+        }
+    })
+}
+
+/// GNU `as` truncates immediates that do not fit in imm8 (`0x7fffff4b` → `0x4b`). Encode
+/// those ALU forms with the same encoder the x86 emitters use.
+fn asmjit_encode_gp_imm(line: &str) -> Option<String> {
+    let (op, rest) = line.split_once(' ')?;
+    if !matches!(op, "and" | "or" | "xor" | "cmp" | "add" | "sub" | "test") {
+        return None;
+    }
+    let (dst, imm) = rest.split_once(", ")?;
+    if dst.contains('[') {
+        return None;
+    }
+    let imm = parse_dump_imm(imm)?;
+    if i8::try_from(imm).is_ok() {
+        return None;
+    }
+    let gp = gp_from_dump_name(dst)?;
+    let mut assembler = crate::x86::beam_asm::BeamAssembler::new();
+    match op {
+        "and" => assembler.emit(|e| e.and_ri(gp, imm)).ok()?,
+        "or" => assembler.emit(|e| e.or_ri(gp, imm)).ok()?,
+        "xor" => assembler.emit(|e| e.xor_ri(gp, imm)).ok()?,
+        "cmp" => assembler.emit(|e| e.cmp_ri(gp, imm)).ok()?,
+        "add" => assembler.emit(|e| e.add_ri(gp, imm)).ok()?,
+        "sub" => assembler.emit(|e| e.sub_ri(gp, imm)).ok()?,
+        "test" => assembler.emit(|e| e.test_ri(gp, imm)).ok()?,
+        _ => return None,
+    }
+    let bytes = assembler.a.bytes(arinsal_x64::buf::Section::Code);
+    (!bytes.is_empty()).then(|| {
+        format!(
+            ".byte {}",
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:#04x}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
+}
+
+/// A dump branch target whose rel32 depends on code layout outside this snippet.
+fn is_reloc_code_target(target: &str) -> bool {
+    target.starts_with('L')
+        || target.starts_with("label_")
+        || target.contains('/')
+        || mfa_ident_at(target, 0).is_some_and(|(end, _)| end == target.len())
+}
+
+/// RIP-relative `lea` to a label not present in this snippet: keep the 7-byte encoding, mask
+/// disp32. Forward labels that *are* in the snippet keep their real displacement.
+fn lea_forward_placeholder(
+    line: &str,
+    fill: u8,
+    label_in_snippet: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let rest = line.strip_prefix("lea ")?;
+    let (reg, mem) = rest.split_once(", qword ptr [")?;
+    let inner = mem.strip_suffix(']')?;
+    let target = inner.split(['+', '-']).next()?.trim();
+    if label_in_snippet(target) || !is_reloc_code_target(target) {
+        return None;
+    }
+    let gp = gp_from_dump_name(reg)?;
+    let disp = if fill == 0 { 0 } else { -1 };
+    let mut assembler = crate::x86::beam_asm::BeamAssembler::new();
+    assembler
+        .emit(|e| e.lea(gp, arinsal_x64::enc::Mem::rip(disp, 8)))
+        .ok()?;
+    let bytes = assembler.a.bytes(arinsal_x64::buf::Section::Code);
+    (!bytes.is_empty()).then(|| {
+        format!(
+            ".byte {}",
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:#04x}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
 }
 
 fn branch_placeholder(op: &str, fill: u8) -> String {
@@ -434,8 +865,53 @@ fn branch_placeholder(op: &str, fill: u8) -> String {
     format!(".byte {bytes}")
 }
 
+/// Absolute immediate too large to be a tagged small / displacement: erts' literals,
+/// exports, BIF/NIF pointers, and this crate's dummy function pointers.
+pub(crate) fn is_address_immediate(value: u64) -> bool {
+    value >= (1 << 32)
+}
+
+fn rewrite_embedded_atoms(line: &str, atom_variant: usize) -> Option<String> {
+    let rest = line
+        .strip_prefix(".db ")
+        .or_else(|| line.strip_prefix(".byte "))?;
+    let mut bytes = Vec::new();
+    for part in rest.split(", ") {
+        bytes.push(u8::from_str_radix(part.trim_start_matches("0x"), 16).ok()?);
+    }
+    if bytes.len() < 8 || !bytes.len().is_multiple_of(8) {
+        return None;
+    }
+    let index_bits = match atom_variant {
+        0 => 0x80_u64,
+        1 => 0x7fff_ffc0 & !0x80,
+        2 => 0x100,
+        _ => unreachable!(),
+    };
+    let mut changed = false;
+    for chunk in bytes.as_chunks_mut::<8>().0 {
+        let mut word = u64::from_le_bytes(*chunk);
+        if word & 0x3f == 0x0b {
+            word = (word & 0x3f) | index_bits;
+            chunk.copy_from_slice(&word.to_le_bytes());
+            changed = true;
+        }
+    }
+    changed.then(|| {
+        format!(
+            ".byte {}",
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:#04x}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
+}
+
 /// Compares `ours` with erts' assembler text, ignoring out-of-span branch relocations,
-/// absolute runtime-call targets and process-local atom indices. `None` without binutils.
+/// absolute runtime-call targets, process-local atom indices, and absolute immediates for
+/// literals/exports/BIF pointers (`>= 1<<32`). `None` without binutils.
 pub(crate) fn matches_with_global_jumps(
     lines: &[String],
     ours: &[u8],
@@ -451,6 +927,25 @@ pub(crate) fn matches_with_global_jumps_at(
     unbound: &[&str],
     code_offset: usize,
 ) -> Option<bool> {
+    Some(dump_first_mismatch(lines, ours, unbound, code_offset)?.is_none())
+}
+
+/// First unmasked byte that differs from erts' dump (`Some(None)` if the snippet matches).
+pub(crate) fn first_mismatch_with_global_jumps_at(
+    lines: &[String],
+    ours: &[u8],
+    unbound: &[&str],
+    code_offset: usize,
+) -> Option<Option<usize>> {
+    dump_first_mismatch(lines, ours, unbound, code_offset)
+}
+
+fn dump_first_mismatch(
+    lines: &[String],
+    ours: &[u8],
+    unbound: &[&str],
+    code_offset: usize,
+) -> Option<Option<usize>> {
     // `emit_leave_runtime<eCodeIndex>` loads `the_active_code_index` by its process-local
     // address. This symbol moves between the short-lived reference `erl` and this test process.
     let active_code_index = &raw const crate::x86::rt::the_active_code_index as u64;
@@ -465,21 +960,26 @@ pub(crate) fn matches_with_global_jumps_at(
             {
                 format!("movabs rdi, {active_code_index}")
             } else {
-                line.clone()
+                asmjit_encode_gp_imm(line).unwrap_or_else(|| line.clone())
             }
         })
         .collect();
-    let labels: std::collections::HashSet<&str> = lines
+    let label_line: std::collections::HashMap<&str, usize> = lines
         .iter()
-        .filter_map(|line| line.strip_suffix(':'))
+        .enumerate()
+        .filter_map(|(index, line)| line.strip_suffix(':').map(|name| (name, index)))
         .collect();
     let external_label = lines.iter().any(|line| {
         let Some((_, target)) = line.rsplit_once(' ') else {
             return false;
         };
-        (target.starts_with('L') || target.starts_with("label_")) && !labels.contains(target)
+        !label_line.contains_key(target) && is_reloc_code_target(target)
     });
-    let placeholder = |fill: u8, all_near: bool, atom_variant: usize| -> Vec<String> {
+    let placeholder = |fill: u8,
+                       all_near: bool,
+                       short_external: bool,
+                       atom_variant: usize|
+     -> Vec<String> {
         normalized
             .iter()
             .map(|line| {
@@ -499,6 +999,41 @@ pub(crate) fn matches_with_global_jumps_at(
                     let value = (value & 0x3f) | index_bits;
                     return format!("{instruction}, {value}");
                 }
+                // Absolute immediates for literals, exports and BIF/NIF pointers. GNU `as`
+                // shortens `mov r64, 0` / `mov r64, -1`, so keep a 10-byte `movabs` and vary
+                // the whole 64-bit payload.
+                if let Some((instruction, immediate)) = line.split_once(", ")
+                    && (instruction.starts_with("mov") || instruction.starts_with("long mov"))
+                    && let Ok(value) = immediate.parse::<u64>()
+                    && is_address_immediate(value)
+                {
+                    // Both immediates assemble as 10-byte `movabs`; their XOR is `u64::MAX`.
+                    // `0` / `-1` would shorten under GNU `as`.
+                    let fill_imm = if fill == 0 {
+                        1_u64 << 32
+                    } else {
+                        !(1_u64 << 32)
+                    };
+                    let dest = instruction.rsplit(' ').next().unwrap_or(instruction);
+                    return format!("movabs {dest}, {fill_imm}");
+                }
+                if let Some(hex) = line
+                    .strip_prefix(".dq ")
+                    .or_else(|| line.strip_prefix(".quad "))
+                    && let Ok(value) = u64::from_str_radix(hex.trim_start_matches("0x"), 16)
+                    && is_address_immediate(value)
+                {
+                    return format!(
+                        ".byte {}",
+                        std::iter::repeat_n(fill, 8)
+                            .map(|byte| format!("{byte:#04x}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+                if let Some(rewritten) = rewrite_embedded_atoms(line, atom_variant) {
+                    return rewritten;
+                }
                 if line.contains("ptr [rip + 0]") && fill != 0 {
                     return line.replace("ptr [rip + 0]", "ptr [rip - 1]");
                 }
@@ -513,6 +1048,11 @@ pub(crate) fn matches_with_global_jumps_at(
                         ".byte 0x40, {opcode:#04x}, {fill:#04x}, {fill:#04x}, {fill:#04x}, {fill:#04x}"
                     );
                 }
+                if let Some(rewritten) =
+                    lea_forward_placeholder(line, fill, |target| label_line.contains_key(target))
+                {
+                    return rewritten;
+                }
                 if let Some((op, target)) = line.split_once(" global::") {
                     // A fragment Arinsal does not emit yet is unbound here, so asmjit's rule gives
                     // the near form where erts reached it backward with rel8; with fragments
@@ -524,31 +1064,42 @@ pub(crate) fn matches_with_global_jumps_at(
                     };
                     return branch_placeholder(op, fill);
                 }
-                let (prefix, operation) = match line.strip_prefix("{disp32} ") {
-                    Some(near) => ("{disp32} ", near),
-                    None => ("", line.as_str()),
+                // asmjit's `a.long_().jcc(label)` dumps as `long jcc Lnnn`. Module code
+                // uses that for dispatch-table thunks (`i_test_yield` → `i_test_yield_shared`).
+                let (prefix, operation) = if let Some(near) = line.strip_prefix("{disp32} ") {
+                    ("{disp32} ", near)
+                } else if let Some(near) = line.strip_prefix("long ")
+                    && near.starts_with('j')
+                {
+                    ("{disp32} ", near)
+                } else {
+                    ("", line.as_str())
                 };
                 let Some((op, target)) = operation.split_once(' ') else {
                     return line.clone();
                 };
+                // Mask rel32 to labels not bound in this snippet (other functions, MFA,
+                // global fragments). Bound local labels keep their displacement.
                 if (op != "call" && !op.starts_with('j'))
-                    || !(target.starts_with('L') || target.starts_with("label_"))
-                    || labels.contains(target)
+                    || label_line.contains_key(target)
+                    || !is_reloc_code_target(target)
                 {
                     return line.clone();
                 }
                 let op = match op.strip_prefix("short ") {
-                    Some(near) if all_near => near,
-                    _ => op,
+                    Some(near) if all_near => near.to_string(),
+                    Some(_) => op.to_string(),
+                    None if short_external && op != "call" => format!("short {op}"),
+                    None => op.to_string(),
                 };
                 let op = format!("{prefix}{op}");
                 branch_placeholder(&op, fill)
             })
             .collect()
     };
-    let matches = |all_near: bool| -> Option<bool> {
+    let mismatch_at = |all_near: bool, short_external: bool| -> Option<Option<usize>> {
         let assemble = |fill, atom_variant| {
-            let mut lines = placeholder(fill, all_near, atom_variant);
+            let mut lines = placeholder(fill, all_near, short_external, atom_variant);
             if code_offset != 0 {
                 lines.insert(0, format!(".fill {code_offset}, 1, 0"));
             }
@@ -561,7 +1112,7 @@ pub(crate) fn matches_with_global_jumps_at(
             for fill in [0, 0xff] {
                 let bytes = assemble(fill, atom_variant)?;
                 if bytes.len() != baseline.len() {
-                    return Some(false);
+                    return Some(Some(0));
                 }
                 for (mask, (base, byte)) in varying_bits.iter_mut().zip(baseline.iter().zip(bytes))
                 {
@@ -569,12 +1120,120 @@ pub(crate) fn matches_with_global_jumps_at(
                 }
             }
         }
-        let matched = ours.len() == baseline.len()
-            && ours
-                .iter()
-                .zip(baseline.iter().zip(&varying_bits))
-                .all(|(ours, (base, mask))| (ours ^ base) & !mask == 0);
-        Some(matched)
+        let n = ours.len().min(baseline.len());
+        for index in 0..n {
+            if (ours[index] ^ baseline[index]) & !varying_bits[index] != 0 {
+                return Some(Some(index));
+            }
+        }
+        if ours.len() != baseline.len() {
+            return Some(Some(n));
+        }
+        Some(None)
     };
-    Some(matches(false)? || ((!unbound.is_empty() || external_label) && matches(true)?))
+    let primary = mismatch_at(false, false)?;
+    if primary.is_none() {
+        return Some(None);
+    }
+    if (!unbound.is_empty() || external_label) && mismatch_at(true, false)?.is_none() {
+        return Some(None);
+    }
+    if external_label && mismatch_at(false, true)?.is_none() {
+        return Some(None);
+    }
+    Some(primary)
+}
+
+/// True when any `.asm` in the erts dump directory contains a `[rbx±disp]` operand.
+fn dump_has_rbx_disp(disp: i32) -> bool {
+    let Some(dir) = dump_dir() else {
+        return false;
+    };
+    let needle = if disp == 0 {
+        "[rbx]".to_string()
+    } else if disp > 0 {
+        format!("[rbx+{disp}]")
+    } else {
+        format!("[rbx{disp}]")
+    };
+    std::fs::read_dir(dir).ok().is_some_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.path().extension().is_some_and(|ext| ext == "asm")
+                && std::fs::read_to_string(entry.path()).is_ok_and(|text| text.contains(&needle))
+        })
+    })
+}
+
+#[test]
+fn scheduler_register_displacements_match_erts_dump() {
+    use crate::x86::beam_asm::{f_ref_disp, x_ref_disp};
+    use crate::{
+        ERL_BITS_STATE_DISP, F_REG_ARRAY_DISP, RUNTIME_STACK_DISP, START_TIME_DISP,
+        START_TIME_I_DISP, tmp_mem_disp,
+    };
+
+    let Some(dump) = erts_dump("beam_asm_global") else {
+        eprintln!("skipping: `erl +JDdump true` unavailable");
+        return;
+    };
+    let disps: Vec<i32> = dump.lines().filter_map(rbx_disp).collect();
+    assert!(
+        disps.contains(&RUNTIME_STACK_DISP),
+        "beam_asm_global.asm should address runtime_stack at [rbx{RUNTIME_STACK_DISP}]"
+    );
+    assert!(
+        disps.contains(&tmp_mem_disp(0)),
+        "beam_asm_global.asm should address TMP_MEM1q at [rbx{}]",
+        tmp_mem_disp(0)
+    );
+    assert!(
+        disps.contains(&ERL_BITS_STATE_DISP) || dump_has_rbx_disp(ERL_BITS_STATE_DISP),
+        "erts dump should address erl_bits_state at [rbx{ERL_BITS_STATE_DISP}]"
+    );
+    assert!(
+        disps.contains(&START_TIME_I_DISP),
+        "process_main should zero start_time_i at [rbx{START_TIME_I_DISP}]"
+    );
+    assert!(
+        disps.contains(&START_TIME_DISP),
+        "process_main should zero start_time at [rbx{START_TIME_DISP}]"
+    );
+
+    let x1026 = x_ref_disp(1026);
+    similar_asserts::assert_eq!(x1026, 1026 * 8);
+    // `getXRef(1026)` is the last allocated X slot; boot dumps may not mention it as a
+    // literal, so compare our encoding to GNU `as` of erts' dump spelling.
+    let mut assembler = crate::x86::beam_asm::BeamAssembler::new();
+    assembler
+        .emit(|e| {
+            e.mov_rm(
+                arinsal_x64::enc::RAX,
+                crate::x86::beam_asm::get_x_ref(1026, 8),
+            )
+        })
+        .unwrap();
+    let ours = assembler.a.bytes(arinsal_x64::buf::Section::Code).to_vec();
+    if let Some(expected) = gnu_as(&[format!("mov rax, qword ptr [rbx+{x1026}]")]) {
+        similar_asserts::assert_eq!(ours, expected);
+    }
+
+    let f0 = f_ref_disp(0);
+    similar_asserts::assert_eq!(f0, F_REG_ARRAY_DISP);
+    let mut assembler = crate::x86::beam_asm::BeamAssembler::new();
+    assembler
+        .emit(|e| e.mov_rm(arinsal_x64::enc::RAX, crate::x86::beam_asm::get_f_ref(0, 8)))
+        .unwrap();
+    let ours = assembler.a.bytes(arinsal_x64::buf::Section::Code).to_vec();
+    if let Some(expected) = gnu_as(&[format!("mov rax, qword ptr [rbx+{f0}]")]) {
+        similar_asserts::assert_eq!(ours, expected);
+    }
+    if let Some(scan) = erts_dump("erl_scan") {
+        let f_disps: Vec<i32> = scan.lines().filter_map(rbx_disp).collect();
+        assert!(
+            f_disps.iter().any(|d| *d >= f0 && (*d - f0) % 8 == 0)
+                || dump_has_rbx_disp(f0)
+                || dump_has_rbx_disp(f_ref_disp(8)),
+            "erl_scan.asm / dump dir should address f_reg_array at [rbx+{f0}] (or f[8])"
+        );
+    }
 }

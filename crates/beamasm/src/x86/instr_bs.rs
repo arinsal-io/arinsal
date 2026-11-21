@@ -2021,8 +2021,7 @@ impl BeamModuleAssembler {
                 self.asm.mov_imm(ARG4, num_bits)?;
             }
             let init_bits = self.ga_get(GlobalLabels::BsInitBitsShared)?;
-            let init_bits = self.resolve_fragment(init_bits);
-            self.asm.fragment_call(init_bits)?;
+            self.asm.fragment_call_abs(init_bits)?;
             self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), RET))?;
         }
 
@@ -3431,8 +3430,13 @@ mod tests {
                         .is_some_and(|line| {
                             line.starts_with("mov ecx, ") || line == "xor ecx, ecx"
                         });
-                let module_fragment_call =
-                    allocated_fragment_call || garbage_collect_call || external;
+                // `fragment_call(ga->get_x())` is 6-byte `aligned_call(FuncPtr *)`.
+                // `call L*` (`safe_fragment_call` / `resolve_fragment`) stays 5-byte; `mov ecx`
+                // before a numeric call is `emit_gc_test`, before `call L*` is store_unaligned.
+                let abs_fragment_call = allocated_fragment_call
+                    || test_heap_fragment_call
+                    || (garbage_collect_call && target.parse::<u64>().is_ok());
+                let module_fragment_call = abs_fragment_call || external;
                 if module_fragment_call {
                     while out.last().is_some_and(|line| is_call_alignment_nop(line)) {
                         out.pop();
@@ -3443,8 +3447,26 @@ mod tests {
                     {
                         measured.pop();
                     }
-                    out.push(".byte 0xe8, 0, 0, 0, 0".to_string());
-                    measured.push(".byte 0xe8, 0, 0, 0, 0".to_string());
+                    if abs_fragment_call {
+                        let offset = gnu_as(&measured)?.len();
+                        let nop_count = (4 - (offset + 6) % 4) % 4;
+                        let nops = match nop_count {
+                            0 => None,
+                            1 => Some(".byte 0x90"),
+                            2 => Some(".byte 0x66, 0x90"),
+                            3 => Some(".byte 0x0f, 0x1f, 0x00"),
+                            _ => unreachable!(),
+                        };
+                        if let Some(nops) = nops {
+                            out.push(nops.to_string());
+                            measured.push(nops.to_string());
+                        }
+                        out.push(".byte 0x40, 0xe8, 0, 0, 0, 0".to_string());
+                        measured.push(".byte 0x40, 0xe8, 0, 0, 0, 0".to_string());
+                    } else {
+                        out.push(".byte 0xe8, 0, 0, 0, 0".to_string());
+                        measured.push(".byte 0xe8, 0, 0, 0, 0".to_string());
+                    }
                 } else {
                     if align_absolute_calls && aligned_call_pending && target.parse::<u64>().is_ok()
                     {
@@ -3486,8 +3508,8 @@ mod tests {
                 measured.push(erts_to_arinsal(line));
             }
             let mut line = erts_to_arinsal(line);
-            // erts stores the two erl_bits_state words at [registers-16] and [registers-8].
-            // Arinsal's scheduler register prefix places that pair at ERL_BITS_STATE_DISP.
+            // erts stores the two erl_bits_state words at [rbx-16] and [rbx-8], which is
+            // ERL_BITS_STATE_DISP after the ErtsSchedulerRegisters layout port.
             if align_absolute_calls {
                 let erts_second_bits_word = "[rbx-8]";
                 if line.contains(erts_second_bits_word) {

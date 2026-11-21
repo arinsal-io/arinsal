@@ -63,11 +63,6 @@ pub enum BifError {
     },
     /// The BIF exists but this part is not implemented in Arinsal yet.
     Unsupported(&'static str),
-    /// The call must continue on a scheduler of this class; the VM re-executes it there.
-    /// Port of erts/emulator/beam/erl_nif.c:3540 (enif_schedule_nif dirty flags), OTP-29.1.1.
-    Dirty(SchedulerClass),
-    /// Trap marker returned by the dirty BIF trampoline after restoring its native wrapper.
-    DirtyTrap,
 }
 
 /// Scheduler class a rescheduled native call continues on.
@@ -364,8 +359,8 @@ pub type BifFn = fn(&mut Ctx<'_>, &[Term]) -> Result<Term, BifError>;
 pub type ProcessBifFn = fn(&mut ProcessBif<'_>, &[Term], usize) -> Result<Term, BifError>;
 
 /// Leaves `error` in the failure words of a process, as erts leaves `freason`, `fvalue` and
-/// `ftrace`. `Unsupported` raises `undef` without its message, and `Dirty` is a `TRAP` whose
-/// `ftrace` names the scheduler class (deviations from erts, which has neither).
+/// `ftrace`. `Unsupported` raises `undef` without its message (a deviation: erts has no such
+/// outcome).
 fn encode_failure(exc: &mut arinsal_term::exc::ExcFields, error: BifError) {
     use arinsal_term::exc::*;
     let class_code = |class: Class| match class {
@@ -398,16 +393,6 @@ fn encode_failure(exc: &mut arinsal_term::exc::ExcFields, error: BifError) {
             exc.ftrace = stacktrace.map_or(0, Term::word);
         }
         BifError::Unsupported(_) => exc.freason = EXC_UNDEF,
-        BifError::Dirty(class) => {
-            exc.freason = TRAP;
-            exc.ftrace = match class {
-                SchedulerClass::Normal => 1,
-                SchedulerClass::DirtyCpu => 2,
-                SchedulerClass::DirtyIo => 3,
-            };
-        }
-        // The process-aware apply path consumes this before failure encoding.
-        BifError::DirtyTrap => exc.freason = TRAP,
     }
 }
 

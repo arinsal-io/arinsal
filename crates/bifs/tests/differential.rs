@@ -115,7 +115,7 @@ fn differential_1000_per_stable_bif() {
         }
         if matches!(
             (spec.module, spec.name),
-            ("erlang", "self") | ("binary", "compile_pattern") | ("os", "getpid" | "perf_counter")
+            ("erlang", "self") | ("binary", "compile_pattern") | ("os", "perf_counter")
         ) {
             continue;
         }

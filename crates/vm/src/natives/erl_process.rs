@@ -7,7 +7,8 @@
 //! child is allocated, its heap sized and filled, its links and monitors installed, and it is
 //! queued on the calling scheduler's run queue. Only tracing and seq_trace reach the scheduler's
 //! data, through `with_sched`, as the trace calls of `erl_create_process` take the tracer through
-//! the scheduler. `suspend_process/2` stays on the executor (`erts_suspend` + `ERTS_BIF_YIELD`).
+//! the scheduler. `erts_internal:suspend_process/2` is `bif_table[].f` (`BIF_RET` of
+//! `erts_internal_suspend_process_2`; `maybe_elevate_sig_handling_prio` is the send path).
 
 use crate::natives::bif::{badarg, bif_ret, with_sched};
 use crate::proc_create::AliasMode;
@@ -596,6 +597,7 @@ fn create_child(
         child.x[2] = copied_args;
         // Port of erts/emulator/beam/erl_process.c:12616 (erl_create_process: `p->i =
         // beam_run_process; p->arity = 3`), OTP-29.1.1: the stub applies X0..X2.
+        child.erl_create_process_stack()?;
         child.set_run_process_entry()?;
         // The link must be on the child before it becomes schedulable.
         if so.link {
@@ -705,6 +707,18 @@ fn create_child(
         }
     }
     Ok(UnscheduledChild { spawned, seq_spawn })
+}
+
+/// `erts_internal:suspend_process/2`.
+// Port of erts/emulator/beam/erl_process.c:9013 (erts_internal_suspend_process_2), OTP-29.1.1.
+pub(crate) extern "C" fn erts_internal_suspend_process_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    crate::natives::bif::bif_sched(c_p, reg, i, |_, process, ctx, [pid, options]| {
+        crate::natives::proc::suspend_process(process, ctx, pid, options)
+    })
 }
 
 /// `erlang:resume_process/1`.

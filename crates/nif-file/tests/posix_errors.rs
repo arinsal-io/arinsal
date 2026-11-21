@@ -1,7 +1,8 @@
-use arinsal_bifs::{BifError, Ctx, ProcessHeapHandle};
+mod common;
 use arinsal_difftest::{CallResult, Error as RefError, RefErl};
 use arinsal_etf::OwnedTerm as O;
-use arinsal_term::{ProcessHeap, from_owned, to_owned};
+use common::call;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,19 +23,6 @@ fn path(value: &Path) -> O {
 
 fn name(value: &Path) -> O {
     O::Binary(value.as_os_str().as_encoded_bytes().to_vec())
-}
-
-fn call(function: &str, args: &[O]) -> Result<O, BifError> {
-    let mut heap = ProcessHeap::with_words(2048);
-    let mut alloc = ProcessHeapHandle(&mut heap);
-    let terms = args
-        .iter()
-        .map(|arg| from_owned(arg, &mut alloc).unwrap())
-        .collect::<Vec<_>>();
-    let mut state = arinsal_bifs::BifState::default();
-    let mut ctx = Ctx::new(&mut alloc, &mut state);
-    let nif = arinsal_nif_file::lookup("prim_file", function, args.len() as u8).unwrap();
-    nif(&mut ctx, &terms).map(|term| to_owned(term).unwrap())
 }
 
 fn expected(reference: &RefErl, function: &str, args: &[O]) -> O {

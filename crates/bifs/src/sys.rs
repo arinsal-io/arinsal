@@ -16,7 +16,6 @@ pub(super) fn lookup<V: crate::BifTableVisitor>(
     let f = match (module, name, arity) {
         ("erts_internal", "no_aux_work_threads", 0) => v.entry::<bodies::no_aux_work_threads>(),
         ("os", "getenv", 1) => v.entry::<bodies::getenv>(),
-        ("os", "getpid", 0) => v.entry::<bodies::getpid>(),
         _ => return None,
     };
     if module == "os" || arinsal_spec::bif_lookup(module, name, arity).is_some() {
@@ -75,10 +74,6 @@ fn getenv_result(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
         None => Ok(atom("false")),
     }
 }
-fn getpid_result(ctx: &mut Ctx<'_>, _: &[Term]) -> Result<Term, BifError> {
-    // SAFETY: getpid has no preconditions and does not retain pointers.
-    string(ctx, &unsafe { libc::getpid() }.to_string())
-}
 macro_rules! word_adapters {
     ($($word:ident => $body:ident),+ $(,)?) => {
         $(#[inline(always)]
@@ -87,9 +82,8 @@ macro_rules! word_adapters {
         })+
     };
 }
-word_adapters!(no_aux_work_threads => no_aux_work_threads_result, getenv => getenv_result,
-    getpid => getpid_result);
-crate::word_bif_bodies_in!(bodies; no_aux_work_threads, getenv, getpid);
+word_adapters!(no_aux_work_threads => no_aux_work_threads_result, getenv => getenv_result);
+crate::word_bif_bodies_in!(bodies; no_aux_work_threads, getenv);
 
 /// Build the `os_type` and `os_version` global literals.
 // Port of erts/emulator/beam/erl_bif_info.c (os_info_init), OTP-29.1.1. Guarded by a `Once`

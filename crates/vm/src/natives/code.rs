@@ -1,4 +1,10 @@
 //! Code loading and module query natives.
+//!
+//! Port of erts/emulator/beam/beam_bif_load.c (prepare_loading, finish_loading,
+//! has_prepared_code_on_load, delete_module, purge_module, check_process_code,
+//! call_on_load is the i_call_on_load_function instruction, finish_after_on_load,
+//! beamfile_chunk, beamfile_module_md5, get_debug_info, literal-area collector),
+//! OTP-29.1.1.
 
 use crate::code_ix::{code_tables, erts_active_code_ix};
 use crate::process::Runtime;
@@ -423,16 +429,181 @@ pub(crate) extern "C" fn has_prepared_code_on_load_1(
     crate::natives::bif::bif_ret(c_p, i, has_prepared_code_on_load(prepared))
 }
 
-/// `erlang:finish_loading/1` yields while code-load permission or a code barrier is pending.
-// Port of erts/emulator/beam/beam_bif_load.c (finish_loading_1), OTP-29.1.1.
-fn finish_loading_1(
-    vm: &mut Vm,
+/// `ERTS_BIF_YIELDn(BIF_TRAP_EXPORT(BIF_x))`: bump remaining reds, then trap to the BIF's
+/// own export so the call is retried after the waiter is resumed.
+// Port of erts/emulator/beam/bif.h (ERTS_BIF_YIELD0..3), OTP-29.1.1.
+fn erts_bif_yield(process: &mut Process, continuation: &'static str, args: &[Term]) -> VmError {
+    crate::bif_traps::vbump_all_reds(process);
+    VmError::TrapExport(crate::ExportTrap::new(process, continuation, args.to_vec()))
+}
+
+/// `ERTS_BIF_YIELD_RETURN`: the loader is resumed with the already-known result.
+// Port of erts/emulator/beam/bif.h (ERTS_BIF_YIELD_RETURN), OTP-29.1.1.
+fn erts_bif_yield_return(process: &mut Process, value: Term) -> VmError {
+    crate::bif_traps::vbump_all_reds(process);
+    VmError::TrapExport(crate::ExportTrap::new(
+        process,
+        crate::natives::sys::BIF_RETURN_TRAP,
+        vec![value, Term::atom(atoms::UNDEFINED)],
+    ))
+}
+
+/// `erts_try_seize_code_load_permission`; on failure `ERTS_BIF_YIELD` to `continuation`.
+fn seize_or_yield(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    pid: Option<Pid>,
+    continuation: &'static str,
     args: &[Term],
-) -> Result<Term, VmError> {
-    let pid = ctx.pid();
-    finish(vm, process, Some(ctx.esdp()), Some(pid), args)
+) -> Result<(), VmError> {
+    match seize_code_load_permission(process, pid) {
+        Ok(()) => Ok(()),
+        Err(VmError::Yield) => Err(erts_bif_yield(process, continuation, args)),
+        Err(error) => Err(error),
+    }
+}
+
+/// `erts_internal:prepare_loading/2`.
+// Port of erts/emulator/beam/beam_bif_load.c (erts_internal_prepare_loading_2), OTP-29.1.1.
+pub(crate) extern "C" fn erts_internal_prepare_loading_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    crate::natives::bif::bif_process::<2>(c_p, reg, i, |process, args| {
+        prepare(&crate::Vm {}, process, &args)
+    })
+}
+
+/// `erlang:finish_loading/1`.
+// Port of erts/emulator/beam/beam_bif_load.c (finish_loading_1), OTP-29.1.1.
+pub(crate) extern "C" fn finish_loading_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    crate::natives::bif::bif_sched::<1>(c_p, reg, i, |vm, process, ctx, args| {
+        finish(vm, process, Some(ctx.esdp()), Some(ctx.pid()), &args)
+    })
+}
+
+/// `erlang:delete_module/1`.
+// Port of erts/emulator/beam/beam_bif_load.c (delete_module_1), OTP-29.1.1.
+pub(crate) extern "C" fn delete_module_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    crate::natives::bif::bif_sched::<1>(c_p, reg, i, |_vm, process, ctx, args| {
+        delete_module_1_body(process, ctx, &args)
+    })
+}
+
+/// `erts_internal:purge_module/2`.
+// Port of erts/emulator/beam/beam_bif_load.c (erts_internal_purge_module_2), OTP-29.1.1.
+pub(crate) extern "C" fn erts_internal_purge_module_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    crate::natives::bif::bif_sched::<2>(c_p, reg, i, |_vm, process, ctx, args| {
+        purge_module_2_body(process, ctx, &args)
+    })
+}
+
+/// `erts_internal:check_process_code/1`.
+// Port of erts/emulator/beam/beam_bif_load.c (erts_internal_check_process_code_1), OTP-29.1.1.
+pub(crate) extern "C" fn erts_internal_check_process_code_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    crate::natives::bif::bif_process::<1>(c_p, reg, i, |process, [module]| {
+        let name = module_name(module).ok_or_else(badarg)?;
+        Ok(Term::atom(if check_process_code(process, &name) {
+            atoms::TRUE
+        } else {
+            atoms::FALSE
+        }))
+    })
+}
+
+/// `erts_internal:check_dirty_process_code/2`.
+// Port of erts/emulator/beam/beam_bif_load.c (erts_internal_check_dirty_process_code_2),
+// OTP-29.1.1.
+pub(crate) extern "C" fn erts_internal_check_dirty_process_code_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    crate::natives::bif::bif_sched::<2>(c_p, reg, i, |_vm, process, ctx, args| {
+        check_dirty_process_code_2_body(process, ctx, &args)
+    })
+}
+
+/// `erlang:finish_after_on_load/2`.
+// Port of erts/emulator/beam/beam_bif_load.c (finish_after_on_load_2), OTP-29.1.1.
+pub(crate) extern "C" fn finish_after_on_load_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    crate::natives::bif::bif_sched::<2>(c_p, reg, i, |_vm, process, ctx, args| {
+        finish_after_on_load_2_body(process, ctx, &args)
+    })
+}
+
+/// `erts_internal:beamfile_chunk/2`.
+// Port of erts/emulator/beam/beam_bif_load.c (erts_internal_beamfile_chunk_2), OTP-29.1.1.
+pub(crate) extern "C" fn erts_internal_beamfile_chunk_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    crate::natives::bif::bif_process::<2>(c_p, reg, i, |process, args| {
+        beamfile_chunk(process, &args)
+    })
+}
+
+/// `erts_internal:beamfile_module_md5/1`.
+// Port of erts/emulator/beam/beam_bif_load.c (erts_internal_beamfile_module_md5_1), OTP-29.1.1.
+pub(crate) extern "C" fn erts_internal_beamfile_module_md5_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    crate::natives::bif::bif_process::<1>(c_p, reg, i, |process, [binary]| {
+        beamfile_module_md5(process, binary)
+    })
+}
+
+/// `code:get_debug_info/1`.
+// Port of erts/emulator/beam/beam_bif_load.c (code_get_debug_info_1), OTP-29.1.1.
+pub(crate) extern "C" fn code_get_debug_info_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    crate::natives::bif::bif_process::<1>(c_p, reg, i, |process, [module]| {
+        get_debug_info(process, module)
+    })
+}
+
+/// `erts_literal_area_collector:send_copy_request/3`.
+// Port of erts/emulator/beam/beam_bif_load.c
+// (erts_literal_area_collector_send_copy_request_3), OTP-29.1.1.
+pub(crate) extern "C" fn erts_literal_area_collector_send_copy_request_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    crate::natives::bif::bif_sched::<3>(c_p, reg, i, |_vm, process, ctx, args| {
+        send_copy_request(process, ctx, &args)
+    })
+}
+
+/// `erts_literal_area_collector:release_area_switch/0`.
+// Port of erts/emulator/beam/beam_bif_load.c
+// (erts_literal_area_collector_release_area_switch_0), OTP-29.1.1.
+pub(crate) extern "C" fn erts_literal_area_collector_release_area_switch_0(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    crate::natives::bif::bif_sched::<0>(c_p, reg, i, |_vm, process, ctx, _args| {
+        release_area_switch(process, ctx)
+    })
 }
 
 fn has_prepared_code_on_load(term: Term) -> Result<Term, VmError> {
@@ -892,7 +1063,7 @@ fn finish(
     pid: Option<Pid>,
     args: &[Term],
 ) -> Result<Term, VmError> {
-    seize_code_load_permission(process, pid)?;
+    seize_or_yield(process, pid, "erlang:finish_loading/1", args)?;
     let mut barrier = false;
     let result = finish_stage(vm, process, esdp, pid, args, &mut barrier);
     // A load waiting for its code barrier keeps the permission; commit_code_ix releases it.
@@ -1006,12 +1177,7 @@ fn finish_stage(
             })
             .expect("finish_loading runs a process on this scheduler");
             *barrier = true;
-            crate::bif_traps::vbump_all_reds(process);
-            Err(VmError::TrapExport(crate::ExportTrap::new(
-                process,
-                crate::natives::sys::BIF_RETURN_TRAP,
-                vec![res, Term::atom(arinsal_term::atoms::UNDEFINED)],
-            )))
+            Err(erts_bif_yield_return(process, res))
         }
         Err(("system_limit", _)) => Err(VmError::Trap(exceptions::Trap::error(Term::atom(
             arinsal_term::atoms::SYSTEM_LIMIT,
@@ -1242,6 +1408,7 @@ fn purge(
     ctx: &mut RunCtx<'_, crate::Process>,
     name: &str,
     phase: &str,
+    args: &[Term],
 ) -> Result<Term, VmError> {
     let state = crate::natives::code::erts_purge_state();
     match phase {
@@ -1255,7 +1422,12 @@ fn purge(
     // permission, so prepare holds the modification permission only for its own call.
     let seizes = phase != "abort";
     if seizes {
-        seize_code_load_permission(process, Some(ctx.pid()))?;
+        seize_or_yield(
+            process,
+            Some(ctx.pid()),
+            "erts_internal:purge_module/2",
+            args,
+        )?;
     }
     let mut resume = Vec::new();
     // Purging changes the old code of the active code index in place (erts_rwlock_old_code).
@@ -1378,22 +1550,123 @@ pub(crate) fn finish_after_on_load(name: &str, keep: bool) -> Result<(), VmError
     Ok(())
 }
 
-/// Code-loading BIFs. `recognizes` is the same MFA set as the `match` in [`call`].
-pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] = &[
-    ("code", "get_debug_info", 1),
-    ("erts_internal", "beamfile_chunk", 2),
-    ("erts_internal", "beamfile_module_md5", 1),
-    ("erts_internal", "prepare_loading", 2),
-    ("erlang", "finish_loading", 1),
-    ("erlang", "delete_module", 1),
-    ("erts_internal", "purge_module", 2),
-    ("erts_internal", "check_process_code", 1),
-    ("erts_internal", "check_dirty_process_code", 2),
-    ("erlang", "call_on_load_function", 1),
-    ("erlang", "finish_after_on_load", 2),
-    ("erts_literal_area_collector", "send_copy_request", 3),
-    ("erts_literal_area_collector", "release_area_switch", 0),
-];
+fn wake_after_code_change(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    result: Result<Term, VmError>,
+) -> Result<Term, VmError> {
+    if result.is_ok() {
+        super::sys::wake_literal_collector(process, ctx.esdp());
+    }
+    result
+}
+
+fn delete_module_1_body(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    args: &[Term],
+) -> Result<Term, VmError> {
+    let name = module_name(args[0]).ok_or_else(badarg)?;
+    // Port of erts/emulator/beam/beam_bif_load.c:691-694, OTP-29.1.1.
+    seize_or_yield(process, Some(ctx.pid()), "erlang:delete_module/1", args)?;
+    let result = match delete(process, &name) {
+        Ok((result, Some(ended))) => {
+            if let Some(runtime) = process.runtime {
+                let pid = ctx.pid();
+                crate::suspend::suspend_self(process);
+                schedule_commit_code_ix(ctx, runtime, pid, Some(ended));
+                super::sys::wake_literal_collector(process, ctx.esdp());
+                return Err(erts_bif_yield_return(process, result));
+            }
+            ctx.block_thread_progress(std::time::Duration::ZERO);
+            ended.commit();
+            release_code_load_permission(process, Some(ctx.pid()));
+            Ok(result)
+        }
+        Ok((result, None)) => {
+            release_code_load_permission(process, Some(ctx.pid()));
+            Ok(result)
+        }
+        Err(error) => {
+            release_code_load_permission(process, Some(ctx.pid()));
+            Err(error)
+        }
+    };
+    wake_after_code_change(process, ctx, result)
+}
+
+fn purge_module_2_body(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    args: &[Term],
+) -> Result<Term, VmError> {
+    let allowed = process
+        .runtime
+        .as_ref()
+        .and_then(|runtime| runtime.reg.whereis_proc_str("erts_code_purger"))
+        == Some(ctx.pid());
+    if !allowed {
+        return Err(notsup());
+    }
+    let name = module_name(args[0]).ok_or_else(badarg)?;
+    let phase = module_name(args[1]).ok_or_else(badarg)?;
+    let result = purge(process, ctx, &name, &phase, args);
+    wake_after_code_change(process, ctx, result)
+}
+
+fn check_dirty_process_code_2_body(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    args: &[Term],
+) -> Result<Term, VmError> {
+    // Port of erts/emulator/beam/beam_bif_load.c:634
+    // (erts_internal_check_dirty_process_code_2), OTP-29.1.1.
+    // notsup is raised before argument checks when the caller is not a
+    // dirty-process signal handler.
+    if !dirty_signal_handler(process, ctx.pid()) {
+        return Err(notsup());
+    }
+    let pid = Pid::from_term(args[0]).ok_or_else(badarg)?;
+    let _name = module_name(args[1]).ok_or_else(badarg)?;
+    if pid == ctx.pid() {
+        return Ok(Term::atom(arinsal_term::atoms::NORMAL));
+    }
+    let known = process
+        .runtime
+        .as_ref()
+        .is_some_and(|runtime| runtime.process_alive(pid));
+    if !known {
+        return Ok(Term::atom(atoms::FALSE));
+    }
+    Ok(Term::atom(arinsal_term::atoms::NORMAL))
+}
+
+fn finish_after_on_load_2_body(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    args: &[Term],
+) -> Result<Term, VmError> {
+    let name = module_name(args[0]).ok_or_else(badarg)?;
+    let keep = args[1].as_atom().ok_or_else(badarg)?;
+    if keep != atoms::TRUE && keep != atoms::FALSE {
+        return Err(badarg());
+    }
+    // Port of erts/emulator/beam/beam_bif_load.c:828-831, OTP-29.1.1.
+    seize_or_yield(
+        process,
+        Some(ctx.pid()),
+        "erlang:finish_after_on_load/2",
+        args,
+    )?;
+    let result = finish_on_load(&name, keep == atoms::TRUE);
+    release_code_load_permission(process, Some(ctx.pid()));
+    result
+}
+
+/// `call_on_load_function/1` is an instruction (`i_call_on_load_function`). The BIF body
+/// under BEAMASM is `BIF_ERROR(BADARG)`; apply and the executor still run the on_load
+/// function through this family until that instruction is the only path.
+pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] = &[("erlang", "call_on_load_function", 1)];
 
 pub(crate) fn recognizes(module: &str, function: &str, arity: u8) -> bool {
     super::listed(IMPLEMENTED, module, function, arity)
@@ -1470,7 +1743,11 @@ fn wait_release_area(
     {
         resume_suspended(runtime, pid);
     }
-    Err(VmError::Yield)
+    Err(erts_bif_yield(
+        process,
+        "erts_literal_area_collector:release_area_switch/0",
+        &[],
+    ))
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:1750
@@ -1553,23 +1830,15 @@ pub(crate) fn call(
     function: &str,
     args: super::NativeArgs<'_>,
 ) -> Option<Result<Term, VmError>> {
-    let result = args.with_values(process, |process, values| {
+    args.with_values(process, |process, values| {
         call_values(vm, process, ctx, module, function, values)
-    });
-    if matches!(
-        (module, function, args.len()),
-        ("erts_internal", "purge_module", 2) | ("erlang", "delete_module", 1)
-    ) && result.as_ref().is_some_and(Result::is_ok)
-    {
-        super::sys::wake_literal_collector(process, ctx.esdp());
-    }
-    result
+    })
 }
 
 fn call_values(
     vm: &mut Vm,
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    _ctx: &mut RunCtx<'_, crate::Process>,
     module: &str,
     function: &str,
     args: &[Term],
@@ -1579,94 +1848,6 @@ fn call_values(
         return None;
     }
     match (module, function, args.len()) {
-        ("code", "get_debug_info", 1) => Some(get_debug_info(process, args[0])),
-        ("erts_internal", "beamfile_chunk", 2) => Some(beamfile_chunk(process, args)),
-        ("erts_internal", "beamfile_module_md5", 1) => Some(beamfile_module_md5(process, args[0])),
-        ("erts_internal", "prepare_loading", 2) => Some(prepare(vm, process, args)),
-        ("erlang", "finish_loading", 1) => Some(finish_loading_1(vm, process, ctx, args)),
-        ("erlang", "delete_module", 1) => Some((|| {
-            let name = module_name(args[0]).ok_or_else(badarg)?;
-            // The thread-progress callback commits the ended staging area and releases this
-            // process's code permission before it resumes the BIF.
-            if let Some(result) = process
-                .cold
-                .as_mut()
-                .and_then(|cold| cold.delete_module_result.take())
-            {
-                return Ok(result);
-            }
-            // Port of erts/emulator/beam/beam_bif_load.c:691-694, OTP-29.1.1.
-            seize_code_load_permission(process, Some(ctx.pid()))?;
-            match delete(process, &name) {
-                Ok((result, Some(ended))) => {
-                    if let Some(runtime) = process.runtime {
-                        let pid = ctx.pid();
-                        process.cold_mut().delete_module_result = Some(result);
-                        crate::suspend::suspend_self(process);
-                        schedule_commit_code_ix(ctx, runtime, pid, Some(ended));
-                        Err(VmError::Yield)
-                    } else {
-                        ctx.block_thread_progress(std::time::Duration::ZERO);
-                        ended.commit();
-                        release_code_load_permission(process, Some(ctx.pid()));
-                        Ok(result)
-                    }
-                }
-                Ok((result, None)) => {
-                    release_code_load_permission(process, Some(ctx.pid()));
-                    Ok(result)
-                }
-                Err(error) => {
-                    release_code_load_permission(process, Some(ctx.pid()));
-                    Err(error)
-                }
-            }
-        })()),
-        ("erts_internal", "purge_module", 2) => Some((|| {
-            let allowed = process
-                .runtime
-                .as_ref()
-                .and_then(|runtime| runtime.reg.whereis_proc_str("erts_code_purger"))
-                == Some(ctx.pid());
-            if !allowed {
-                return Err(VmError::Trap(exceptions::Trap::error(Term::atom(
-                    arinsal_term::atoms::NOTSUP,
-                ))));
-            }
-            let name = module_name(args[0]).ok_or_else(badarg)?;
-            let phase = module_name(args[1]).ok_or_else(badarg)?;
-            purge(process, ctx, &name, &phase)
-        })()),
-        ("erts_internal", "check_process_code", 1) => Some((|| {
-            let name = module_name(args[0]).ok_or_else(badarg)?;
-            Ok(Term::atom(if check_process_code(process, &name) {
-                atoms::TRUE
-            } else {
-                atoms::FALSE
-            }))
-        })()),
-        ("erts_internal", "check_dirty_process_code", 2) => Some((|| {
-            // Port of erts/emulator/beam/beam_bif_load.c:634
-            // (erts_internal_check_dirty_process_code_2), OTP-29.1.1.
-            // notsup is raised before argument checks when the caller is not a
-            // dirty-process signal handler.
-            if !dirty_signal_handler(process, ctx.pid()) {
-                return Err(notsup());
-            }
-            let pid = Pid::from_term(args[0]).ok_or_else(badarg)?;
-            let _name = module_name(args[1]).ok_or_else(badarg)?;
-            if pid == ctx.pid() {
-                return Ok(Term::atom(arinsal_term::atoms::NORMAL));
-            }
-            let known = process
-                .runtime
-                .as_ref()
-                .is_some_and(|runtime| runtime.process_alive(pid));
-            if !known {
-                return Ok(Term::atom(atoms::FALSE));
-            }
-            Ok(Term::atom(arinsal_term::atoms::NORMAL))
-        })()),
         ("erlang", "call_on_load_function", 1) => {
             // Port of erts/emulator/beam/beam_bif_load.c (call_on_load_function_1), OTP-29.1.1:
             // the code server stages the module before invoking its on_load function.
@@ -1711,24 +1892,6 @@ fn call_values(
             }
             Some(Ok(Term::atom(arinsal_term::atoms::OK)))
         }
-        ("erts_literal_area_collector", "release_area_switch", 0) => {
-            Some(release_area_switch(process, ctx))
-        }
-        ("erts_literal_area_collector", "send_copy_request", 3) => {
-            Some(send_copy_request(process, ctx, args))
-        }
-        ("erlang", "finish_after_on_load", 2) => Some((|| {
-            let name = module_name(args[0]).ok_or_else(badarg)?;
-            let keep = args[1].as_atom().ok_or_else(badarg)?;
-            if keep != atoms::TRUE && keep != atoms::FALSE {
-                return Err(badarg());
-            }
-            // Port of erts/emulator/beam/beam_bif_load.c:828-831, OTP-29.1.1.
-            seize_code_load_permission(process, Some(ctx.pid()))?;
-            let result = finish_on_load(&name, keep == atoms::TRUE);
-            release_code_load_permission(process, Some(ctx.pid()));
-            result
-        })()),
         _ => {
             debug_assert!(
                 !recognizes(module, function, args.len() as u8),

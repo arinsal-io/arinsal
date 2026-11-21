@@ -16,6 +16,8 @@ pub(crate) mod erl_bif_atomics;
 pub(crate) mod erl_bif_binary;
 pub(crate) mod erl_bif_chksum;
 pub(crate) mod erl_bif_coverage;
+pub(crate) mod erl_bif_ddll;
+pub(crate) mod erl_bif_dist;
 pub(crate) mod erl_bif_guard;
 pub(crate) mod erl_bif_info;
 pub(crate) mod erl_bif_lists;
@@ -32,6 +34,7 @@ pub(crate) mod erl_init;
 pub(crate) mod erl_iolist;
 pub(crate) mod erl_iolist_generic;
 pub(crate) mod erl_map;
+pub(crate) mod erl_proc_sig_queue;
 pub(crate) mod erl_time_sup;
 // Port of erts/emulator/beam/erl_math.c, OTP-29.1.1.
 pub(crate) mod erl_math;
@@ -164,23 +167,6 @@ pub(crate) type NativeFamily = fn(
     args: NativeArgs<'_>,
 ) -> Option<Result<Term, VmError>>;
 
-fn port_call(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    module: &str,
-    function: &str,
-    args: NativeArgs<'_>,
-) -> Option<Result<Term, VmError>> {
-    // Port of erts/emulator/beam/erl_port_task.c:1731 (port execution state), OTP-29.1.1.
-    ctx.set_msacc_state(arinsal_sched::MsaccState::Port);
-    let result = args.with_values(process, |process, values| {
-        crate::port::family(vm, process, ctx, module, function, values)
-    });
-    ctx.set_msacc_state(arinsal_sched::MsaccState::Emulator);
-    result
-}
-
 /// Every process-aware native the VM families and `signals` dispatch, deduplicated.
 pub fn implemented_natives() -> &'static [(&'static str, &'static str, u8)] {
     use std::sync::OnceLock;
@@ -193,15 +179,9 @@ pub fn implemented_natives() -> &'static [(&'static str, &'static str, u8)] {
             erts_debug::IMPLEMENTED,
             dist::IMPLEMENTED,
             nif::IMPLEMENTED,
-            node::IMPLEMENTED,
-            sys::IMPLEMENTED,
-            misc::IMPLEMENTED,
             proc::IMPLEMENTED,
             tty::IMPLEMENTED,
             crate::signals::IMPLEMENTED,
-            // `port::family` lives outside this module. Only `port_command/3`
-            // stays here (`ERTS_BIF_YIELD3` on a busy port).
-            PORT_IMPLEMENTED,
         ] {
             for entry in table {
                 if !entries.contains(entry) {
@@ -221,14 +201,10 @@ fn family_dispatches(module: &str, function: &str, arity: u8) -> bool {
         || listed(erts_debug::IMPLEMENTED, module, function, arity)
         || code::recognizes(module, function, arity)
         || dist::recognizes(module, function, arity)
-        || listed(misc::IMPLEMENTED, module, function, arity)
         || nif::recognizes(module, function, arity)
-        || node::recognizes(module, function, arity)
-        || sys::recognizes(module, function, arity)
         || proc::recognizes(module, function, arity)
         || tty::recognizes(module, function, arity)
         || crate::signals::recognizes(module, function, arity)
-        || port_recognizes(module, function, arity)
 }
 
 /// The family's handler table (or lookup) accepts this MFA. Name-gated families
@@ -238,15 +214,8 @@ fn handler_agrees(module: &str, function: &str, arity: u8) -> bool {
     if listed(erl_debugger::IMPLEMENTED, module, function, arity) {
         return true;
     }
-    if node::recognizes(module, function, arity) {
-        return node::handler(module, function, arity).is_some();
-    }
     if nif::recognizes(module, function, arity) {
         return nif::handler(module, function, arity).is_some();
-    }
-    if sys::recognizes(module, function, arity) {
-        return sys::handler(module, function, arity).is_some()
-            || arinsal_pterm::lookup(module, function, arity).is_some();
     }
     if tty::recognizes(module, function, arity) {
         return arinsal_nif_tty::lookup(module, function, arity).is_some();
@@ -256,20 +225,10 @@ fn handler_agrees(module: &str, function: &str, arity: u8) -> bool {
         || dist::recognizes(module, function, arity)
         || proc::recognizes(module, function, arity)
         || crate::signals::recognizes(module, function, arity)
-        || port_recognizes(module, function, arity)
-        || listed(misc::IMPLEMENTED, module, function, arity)
     {
         return true;
     }
     false
-}
-
-/// `port::family` arms that stay on the executor (`ERTS_BIF_YIELD3` on a busy port).
-const PORT_IMPLEMENTED: &[(&str, &str, u8)] = &[("erts_internal", "port_command", 3)];
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn port_recognizes(module: &str, function: &str, arity: u8) -> bool {
-    listed(PORT_IMPLEMENTED, module, function, arity)
 }
 
 /// Process-aware native with the MFA already chosen.
@@ -279,51 +238,6 @@ pub(crate) type DirectNative = fn(
     ctx: &mut RunCtx<'_, crate::Process>,
     args: &[Term],
 ) -> Result<Term, VmError>;
-
-/// A BIF that can run with only its process, like an erts BIF called with `c_p` and its
-/// arguments. `None` asks the caller to retry with scheduler context; a failure is the Erlang
-/// exception it raises (`BIF_ERROR`), and the call site gives it the BIF frame.
-// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:378-471 (call_light_bif_shared), OTP-29.1.1.
-pub(crate) type ProcessBif =
-    fn(&mut Process, &[Term]) -> Option<Result<Term, crate::exceptions::Trap>>;
-
-/// The process BIF native code calls for `module:function/arity`, if it has one.
-pub(crate) fn process_bif(module: &str, function: &str, arity: u8) -> Option<ProcessBif> {
-    // Port of bif.tab `hbif erts_internal:garbage_collect/1`: a plain BIF called
-    // through the export entry (`call_light_bif`), not an executor native.
-    if module == "erts_internal" && function == "garbage_collect" && arity == 1 {
-        return Some(sys::garbage_collect_bif);
-    }
-    // Port of bif.tab `bif erlang:dt_spread_tag/1` and `dt_restore_tag/1`: plain BIFs.
-    if module == "erlang" && function == "dt_spread_tag" && arity == 1 {
-        return Some(sys::dt_spread_tag_light);
-    }
-    if module == "erlang" && function == "dt_restore_tag" && arity == 1 {
-        return Some(sys::dt_restore_tag_light);
-    }
-    if module == "erlang" && matches!(function, "dt_get_tag" | "dt_get_tag_data") && arity == 0 {
-        return Some(sys::dt_get_tag_light);
-    }
-    if module == "erlang" && function == "dt_put_tag" && arity == 1 {
-        return Some(sys::dt_put_tag_light);
-    }
-    if module == "erlang"
-        && matches!(function, "dt_prepend_vm_tag_data" | "dt_append_vm_tag_data")
-        && arity == 1
-    {
-        return Some(sys::dt_vm_tag_data_light);
-    }
-    if module == "erlang" && function == "nodes" && arity == 0 {
-        return Some(node::nodes0_bif);
-    }
-    if module == "erlang" && function == "list_to_pid" && arity == 1 {
-        return Some(proc::list_to_pid_light);
-    }
-    if module == "erts_internal" && function == "suspend_process" && arity == 2 {
-        return Some(proc::suspend_process_light);
-    }
-    None
-}
 
 /// Per-import process-aware entry with its MFA already resolved.
 pub(crate) type ResolvedNative = fn(
@@ -502,19 +416,6 @@ fn proc_claims(module: &str, function: &str, arity: u8) -> bool {
     listed(proc::IMPLEMENTED, module, function, arity)
 }
 
-fn sys_extra(module: &str, function: &str, arity: u8) -> bool {
-    matches!(
-        (module, function, arity),
-        ("erlang", "dt_get_tag" | "dt_get_tag_data", 0)
-            | ("erlang", "dt_put_tag", 1)
-            | (
-                "erlang",
-                "dt_prepend_vm_tag_data" | "dt_append_vm_tag_data",
-                1
-            )
-    )
-}
-
 /// The family or handler `call_import` would have selected, with signals first.
 fn resolve(module: &str, function: &str, arity: u8) -> Option<NativeEntry> {
     if listed(erl_debugger::IMPLEMENTED, module, function, arity) {
@@ -522,9 +423,6 @@ fn resolve(module: &str, function: &str, arity: u8) -> Option<NativeEntry> {
     }
     if listed(erts_debug::IMPLEMENTED, module, function, arity) {
         return Some(NativeEntry::DirectFamily(erts_debug::call));
-    }
-    if listed(misc::IMPLEMENTED, module, function, arity) {
-        return Some(NativeEntry::DirectFamily(misc::call));
     }
     if module == "erlang" {
         match (function, arity) {
@@ -536,35 +434,17 @@ fn resolve(module: &str, function: &str, arity: u8) -> Option<NativeEntry> {
     if dist::recognizes(module, function, arity) {
         return Some(NativeEntry::DirectFamily(dist::call));
     }
-    if let Some(handle) = crate::signals::handler(module, function, arity) {
-        return Some(NativeEntry::Resolved(handle));
-    }
     if code::recognizes(module, function, arity) {
         return Some(NativeEntry::DirectFamily(code::call));
     }
     if nif::recognizes(module, function, arity) {
         return Some(NativeEntry::DirectFamily(nif::call));
     }
-    if let Some(handle) = node::handler(module, function, arity) {
-        return Some(NativeEntry::Direct(handle));
-    }
-    if port_recognizes(module, function, arity) {
-        return Some(NativeEntry::DirectFamily(port_call));
-    }
-    if arinsal_pterm::lookup(module, function, arity).is_some() {
-        return Some(NativeEntry::DirectFamily(sys::call));
-    }
-    if let Some(handle) = sys::handler(module, function, arity) {
-        return Some(NativeEntry::Direct(handle));
-    }
     if proc_claims(module, function, arity) {
         return Some(NativeEntry::DirectFamily(proc::call));
     }
     if tty::recognizes(module, function, arity) {
         return Some(NativeEntry::DirectFamily(tty::call));
-    }
-    if sys_extra(module, function, arity) {
-        return Some(NativeEntry::DirectFamily(sys::call));
     }
     None
 }
@@ -593,10 +473,10 @@ mod tests {
             !implemented_natives().contains(&("erts_internal", "port_command", 2)),
             "OTP 29.1.1 does not export or implement erts_internal:port_command/2"
         );
-        assert!(implemented_natives().contains(&("erts_internal", "port_command", 3)));
         for (function, arity) in [
             ("open_port", 2),
             ("port_close", 1),
+            ("port_command", 3),
             ("port_connect", 2),
             ("port_control", 3),
             ("port_call", 3),
@@ -615,8 +495,7 @@ mod tests {
     #[test]
     fn decode_packet_is_called_from_native_code_like_a_plain_bif() {
         assert!(crate::bif_table::special("erlang", "decode_packet", 3).is_some());
-        assert!(process_bif("erlang", "decode_packet", 3).is_none());
-        assert!(process_bif("erlang", "decode_packet", 2).is_none());
+        assert!(crate::bif_table::special("erlang", "decode_packet", 2).is_none());
     }
 
     #[test]
@@ -641,17 +520,11 @@ mod tests {
             ("erlang", "demonitor", 1),
             ("erlang", "demonitor", 2),
         ];
-        let entries = crate::signals::IMPLEMENTED
-            .iter()
-            .filter(|entry| !direct.contains(entry))
-            .map(|&(module, function, arity)| {
-                crate::signals::handler(module, function, arity)
-                    .expect("listed signal BIF has a resolved entry") as usize
-            })
-            .collect::<std::collections::HashSet<_>>();
-        assert_eq!(
-            entries.len(),
-            crate::signals::IMPLEMENTED.len() - direct.len()
+        // Every signal BIF left in this table is a direct executor entry.
+        assert!(
+            crate::signals::IMPLEMENTED
+                .iter()
+                .all(|entry| direct.contains(entry))
         );
 
         for (module, function, arity) in crate::signals::IMPLEMENTED {
@@ -675,6 +548,11 @@ mod tests {
             ("erlang", "process_info", 2),
             ("erlang", "monitor", 2),
             ("erlang", "bif_return_trap", 2),
+            ("erts_internal", "prepare_loading", 2),
+            ("erlang", "finish_loading", 1),
+            ("erlang", "statistics", 1),
+            ("erlang", "halt", 2),
+            ("erts_internal", "port_command", 3),
         ] {
             let (class, bits) = classify(module, function, arity, true);
             assert_eq!(class, arinsal_loader::ImportClass::Native);

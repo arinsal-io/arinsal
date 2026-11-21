@@ -124,7 +124,6 @@ dependencies = [
  "arinsal-spec",
  "arinsal-term",
  "flate2",
- "libc",
  "libz-sys",
  "md-5",
  "memchr",
@@ -304,9 +303,9 @@ dependencies = [
 name = "arinsal-nif-file"
 version = "0.0.1"
 dependencies = [
- "arinsal-bifs",
  "arinsal-difftest",
  "arinsal-etf",
+ "arinsal-nif",
  "arinsal-term",
  "libc",
  "nix",

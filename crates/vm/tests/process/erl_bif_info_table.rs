@@ -59,7 +59,9 @@ run(internal_state) ->
     {err(fun() -> erts_debug:get_internal_state(reds_left) end),
      erts_debug:set_internal_state(available_internal_state, true),
      erts_debug:get_internal_state(available_internal_state),
-     erts_debug:set_internal_state(available_internal_state, false)}.
+     erts_debug:set_internal_state(available_internal_state, false)};
+run(statistics) ->
+    err(fun() -> erlang:statistics(not_a_key) end).
 "#;
 
 fn assert_case(reference: &RefErl, name: &str) {
@@ -133,4 +135,9 @@ fn warning_map_matches_otp() {
 #[test]
 fn internal_state_table_matches_otp() {
     with_erl("internal_state", "internal_state");
+}
+
+#[test]
+fn statistics_1_badarg_matches_otp() {
+    with_erl("statistics/1", "statistics");
 }

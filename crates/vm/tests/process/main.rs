@@ -3,6 +3,7 @@
 mod common;
 
 mod alias_light_differential;
+mod boot_path_bifs;
 mod call_trace_exceptions;
 mod call_trace_meta;
 mod check_process_code_signal_order;

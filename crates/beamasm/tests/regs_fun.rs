@@ -81,7 +81,7 @@ fn run_with_literals(
     // Fragment calls clobber LR, so keep the return address in scratch memory (the stack
     // pointer is asserted) unless the case builds its own frame.
     let own_cp = target_frame == TargetFrame::None;
-    let cp_slot = std::mem::offset_of!(SchedulerRegisters, tmp_mem) as u32 + 7 * 8;
+    let cp_slot = std::mem::offset_of!(SchedulerRegisters, extra_tmp) as u32 + 2 * 8;
     asm.emit_i_func_label(1).unwrap();
     if own_cp {
         asm.emit_raw(|e| e.str_uoff(Gpr::x(30), Gpr::x(19), cp_slot))

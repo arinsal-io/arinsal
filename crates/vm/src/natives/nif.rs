@@ -1877,9 +1877,33 @@ fn bind_tracer(module_id: usize) -> Result<(), VmError> {
     Ok(())
 }
 
+/// `ErtsStaticNif`: a NIF library linked into the executable.
+// Port of erts/emulator/beam/erl_nif.c:5311-5331 (static_nifs_init, is_static_nif_module) and
+// the `erts_static_nif_tab` the build generates (erts/emulator/utils/make_driver_tab),
+// OTP-29.1.1. erts calls every `nif_init` once at boot and keeps entry and module atom in the
+// table; the Rust entries are static data, so `nif_init` is called at lookup.
+struct ErtsStaticNif {
+    nif_init: fn() -> &'static arinsal_nif::ErlNifEntry,
+    taint: bool,
+}
+
+/// `erts_static_nif_tab`.
+static ERTS_STATIC_NIF_TAB: [ErtsStaticNif; 1] = [ErtsStaticNif {
+    nif_init: arinsal_nif_file::prim_file_nif_init,
+    taint: false,
+}];
+
+/// The static library of `module`, if it has one.
+// Port of erts/emulator/beam/erl_nif.c:5324-5331 (is_static_nif_module), OTP-29.1.1.
+fn is_static_nif_module(module: &str) -> Option<&'static ErtsStaticNif> {
+    ERTS_STATIC_NIF_TAB
+        .iter()
+        .find(|sne| (sne.nif_init)().name().to_bytes() == module.as_bytes())
+}
+
 fn load_dynamic(
     process: &mut Process,
-    (caller_id, prev_id): (usize, Option<usize>),
+    ids: (usize, Option<usize>),
     caller: &str,
     path: &[u8],
     info: Term,
@@ -1889,6 +1913,20 @@ fn load_dynamic(
         Ok(image) => image,
         Err(error) => return nif_open_error(process, path, error),
     };
+    load_image(process, ids, caller, path, image, info)
+}
+
+/// Binds the library `image` to the module instance `caller_id`.
+// Port of erts/emulator/beam/erl_nif.c:4800-5031 (erts_load_nif after the library entry is
+// known, the same for a static and a dynamic library), OTP-29.1.1.
+fn load_image(
+    process: &mut Process,
+    (caller_id, prev_id): (usize, Option<usize>),
+    caller: &str,
+    path: &[u8],
+    image: arinsal_nif::NifImage,
+    info: Term,
+) -> Result<Term, VmError> {
     let binds = match validate_image(caller_id, caller, &image) {
         Ok(binds) => binds,
         Err(message) => return error_reason(process, "bad_lib", &message),
@@ -2018,8 +2056,24 @@ pub(crate) fn erts_load_nif(
             "NIF library already loaded (reload disallowed since OTP 20).",
         );
     }
+    // Port of erts/emulator/beam/erl_nif.c:4751-4757 (erts_load_nif: `entry = sne->entry;
+    // is_static = 1`), OTP-29.1.1: a static library skips only the dlopen.
+    if let Some(sne) = is_static_nif_module(&caller) {
+        let image = match arinsal_nif::static_nif_image((sne.nif_init)(), &caller) {
+            Ok(image) => image,
+            Err(error) => return nif_open_error(process, &bytes, error),
+        };
+        let term = load_image(process, (caller_id, prev_id), &caller, &bytes, image, info)?;
+        if term == Term::atom(arinsal_term::atoms::OK) {
+            if sne.taint {
+                crate::ddll::add_taint(&caller);
+            }
+            publish(&crate::load::nif_key(&caller, caller_id));
+        }
+        return Ok(term);
+    }
     let loaded = match caller.as_str() {
-        "prim_file" | "prim_buffer" | "zlib" | "zstd" | "prim_tty" | "prim_socket" | "prim_net" => {
+        "prim_buffer" | "zlib" | "zstd" | "prim_tty" | "prim_socket" | "prim_net" => {
             intern_load_atoms(&caller)?;
             if caller == "prim_socket"
                 && let Ok(info) = arinsal_term::to_owned(info)
@@ -2742,7 +2796,6 @@ fn call_values(
 
 pub(crate) fn lookup(module: &str, function: &str, arity: u8) -> Option<BifFn> {
     match module {
-        "prim_file" => arinsal_nif_file::lookup(module, function, arity),
         "prim_buffer" => arinsal_nif_buffer::lookup(module, function, arity),
         "zlib" | "zstd" => arinsal_nif_zlib::lookup(module, function, arity),
         "prim_tty" => arinsal_nif_tty::lookup(module, function, arity),

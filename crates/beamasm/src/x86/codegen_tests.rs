@@ -27,7 +27,7 @@ use crate::common::types::ArgType;
 use crate::{ExitReason, ProcessHeader, SchedulerRegisters};
 
 const SOURCE: &str = "-module(x86_first).
--export([id/1, second/2, head/1, tail/1, sel/1, elem2/1, swap/2]).
+-export([id/1, second/2, head/1, tail/1, sel/1, elem2/1, swap/2, same/2]).
 id(X) -> X.
 second(_, B) -> B.
 head([H | _]) -> H.
@@ -39,6 +39,8 @@ sel(_) -> 0.
 elem2({_, B}) -> B.
 swap(A, B) -> id2(B, A).
 id2(X, _) -> X.
+same(X, X) -> yes;
+same(_, _) -> no.
 ";
 
 /// Compiles [`SOURCE`] with `erlc`; `None` (the test is skipped) without `erlc`.
@@ -48,7 +50,9 @@ fn compile() -> Option<Vec<u8>> {
     std::fs::create_dir_all(&dir).unwrap();
     let source = dir.join("x86_first.erl");
     std::fs::write(&source, SOURCE).unwrap();
-    let status = match Command::new("erlc")
+    let status = match Command::new("timeout")
+        .arg("60")
+        .arg("erlc")
         .arg("+deterministic")
         .arg("-o")
         .arg(&dir)
@@ -72,11 +76,21 @@ fn compile_source_with_dependencies(
     source: &str,
     dependencies: &[(&str, &str)],
 ) -> Option<Vec<u8>> {
+    compile_source_with_dependencies_and_flags(module, source, dependencies, &[])
+}
+
+fn compile_source_with_dependencies_and_flags(
+    module: &str,
+    source: &str,
+    dependencies: &[(&str, &str)],
+    flags: &[&str],
+) -> Option<Vec<u8>> {
     let dir = std::env::temp_dir().join(format!("arinsal-x86-{module}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).ok()?;
     for (dependency, dependency_source) in dependencies {
         std::fs::write(dir.join(format!("{dependency}.erl")), dependency_source).ok()?;
-        let status = Command::new("erlc")
+        let status = Command::new("timeout")
+            .args(["60", "erlc"])
             .args(["+deterministic", "-o"])
             .arg(&dir)
             .arg(dir.join(format!("{dependency}.erl")))
@@ -87,9 +101,10 @@ fn compile_source_with_dependencies(
         }
     }
     std::fs::write(dir.join(format!("{module}.erl")), source).ok()?;
-    let status = Command::new("erlc")
-        .args(["+deterministic", "-pa"])
+    let status = Command::new("timeout")
+        .args(["60", "erlc", "+deterministic", "-pa"])
         .arg(&dir)
+        .args(flags)
         .arg("-o")
         .arg(&dir)
         .arg(dir.join(format!("{module}.erl")))
@@ -138,6 +153,12 @@ fn full_dump_blocks(dump: &str) -> Vec<(String, Vec<String>)> {
     let mut blocks = Vec::new();
     let mut current: Option<(String, Vec<String>)> = None;
     for line in dump.lines() {
+        if line.starts_with("global::") {
+            if let Some(block) = current.take() {
+                blocks.push(block);
+            }
+            continue;
+        }
         if is_header(line) {
             if let Some(block) = current.take() {
                 blocks.push(block);
@@ -279,6 +300,7 @@ fn massage(sign: &str, operands: &[SpecificOperand]) -> Result<Vec<ArgVal>, Stri
         let curr = rest.next().ok_or("operand missing")?;
         args.push(match (letter, curr) {
             ('n', SpecificOperand::Nil) => ArgVal::Immediate(NIL),
+            ('l', SpecificOperand::FloatRegister(index)) => ArgVal::FReg(index * 8),
             ('x' | 'd' | 'S' | 's', SpecificOperand::X(index)) => ArgVal::X(*index),
             ('x' | 'd' | 'S' | 's', SpecificOperand::TypedX { index, type_index }) => {
                 ArgVal::typed_x(*index, *type_index)
@@ -294,6 +316,8 @@ fn massage(sign: &str, operands: &[SpecificOperand]) -> Result<Vec<ArgVal>, Stri
             ('c' | 's', SpecificOperand::Nil) => ArgVal::Immediate(NIL),
             ('t' | 'I' | 'W', SpecificOperand::Unsigned(value)) => ArgVal::Word(*value),
             ('A', SpecificOperand::Unsigned(value)) => ArgVal::Word(*value << 6),
+            ('A', SpecificOperand::ArityVal(value)) => ArgVal::Word(*value),
+            ('F', SpecificOperand::Unsigned(index)) => ArgVal::FunEntry(*index as u32),
             ('P', SpecificOperand::Unsigned(value)) => ArgVal::Word((*value + 1) * 8),
             ('f' | 'j', SpecificOperand::Label(label)) => ArgVal::Label(*label),
             // A defined label is verified as `TAG_u` and becomes `TAG_f`.
@@ -303,6 +327,7 @@ fn massage(sign: &str, operands: &[SpecificOperand]) -> Result<Vec<ArgVal>, Stri
                 ArgVal::Literal(i64::from(*index))
             }
             ('e', SpecificOperand::Unsigned(value)) => ArgVal::Export(*value as u32),
+            ('e', SpecificOperand::Export(index)) => ArgVal::Export(*index),
             // The BIF function pointer of an import: only `module_info`'s substituted
             // instructions take one here.
             ('b', SpecificOperand::Unsigned(_)) => ArgVal::Word(TEST_FUNCTION_POINTER as u64),
@@ -317,12 +342,15 @@ fn massage(sign: &str, operands: &[SpecificOperand]) -> Result<Vec<ArgVal>, Stri
                 ArgVal::Immediate(Term::atom(arinsal_term::Atom(*index)).word())
             }
             SpecificOperand::Unsigned(value) => ArgVal::Word(*value),
+            SpecificOperand::Export(index) => ArgVal::Export(*index),
+            SpecificOperand::FloatRegister(index) => ArgVal::FReg(index * 8),
+            SpecificOperand::ArityVal(value) => ArgVal::Word(*value),
+            SpecificOperand::Literal(index) => ArgVal::Literal(i64::from(*index)),
             SpecificOperand::Label(label) => ArgVal::Label(*label),
             SpecificOperand::X(index) => ArgVal::X(*index),
             SpecificOperand::TypedX { index, type_index } => ArgVal::typed_x(*index, *type_index),
             SpecificOperand::Y(index) => ArgVal::Y(*index),
             SpecificOperand::TypedY { index, type_index } => ArgVal::typed_y(*index, *type_index),
-            other => return Err(format!("unsupported primitive type {other:?}")),
         });
     }
     Ok(args)
@@ -349,8 +377,10 @@ struct OpSpan {
 impl OpSink for Loader<'_> {
     fn new_literal(&mut self, _index: u32, literal: &NewLiteral) -> Result<(), String> {
         match literal {
-            NewLiteral::Record { .. } => Ok(()),
-            _ => Err(format!("unexpected literal {literal:?}")),
+            NewLiteral::Bignum(_)
+            | NewLiteral::Tuple(_)
+            | NewLiteral::Record { .. }
+            | NewLiteral::FunPlaceholder { .. } => Ok(()),
         }
     }
 
@@ -373,12 +403,20 @@ impl OpSink for Loader<'_> {
             "label" => m.emit_label(a[0]),
             "aligned_label" => m.emit_aligned_label(a[0], a[1]),
             "i_breakpoint_trampoline" => m.emit_i_breakpoint_trampoline(),
+            "i_debug_breakpoint" => m.emit_i_debug_breakpoint(),
+            "i_generic_breakpoint" => m.emit_i_generic_breakpoint(),
             "i_test_yield" => m.emit_i_test_yield(),
             "line" => m.emit_line(a[0]),
             "func_line" => m.emit_func_line(a[0]),
             "empty_func_line" => m.emit_empty_func_line(),
+            "executable_line" => m.emit_executable_line(a[0], a[1]),
+            "on_load" => m.emit_on_load(),
+            "trace_jump" => m.emit_trace_jump(a[0]),
+            "call_error_handler" => m.emit_call_error_handler(),
             "int_code_end" => m.emit_int_code_end(),
             "return" => m.emit_return(),
+            "badmatch" => m.emit_badmatch(a[0]),
+            "case_end" => m.emit_case_end(a[0]),
             "move" | "i_move" => m.emit_i_move(a[0], a[1]),
             "swap" => m.emit_swap(a[0], a[1]),
             "jump" => m.emit_jump(a[0]),
@@ -390,6 +428,11 @@ impl OpSink for Loader<'_> {
             "i_select_val_bins" => m.emit_i_select_val_bins(a[0], a[1], a[2], &a[3..]),
             "i_is_tuple_of_arity" => m.emit_i_is_tuple_of_arity(a[0], a[1], a[2]),
             "i_get_tuple_element" => m.emit_i_get_tuple_element(a[0], a[1], a[2]),
+            "is_list" => m.emit_is_list(a[0], a[1]),
+            // This loader keeps no literal area; literal operands take the `ud2` default.
+            "is_eq_exact" if !matches!(a[2], ArgVal::Literal(_)) => {
+                m.emit_is_eq_exact(a[0], a[1], a[2])
+            }
             "is_any_native_record" => m.emit_is_any_native_record(a[0], a[1]),
             "is_native_record" => m.emit_is_native_record(a[0], a[1], a[2], a[3]),
             "is_record_accessible" => m.emit_is_record_accessible(a[0], a[1], a[2]),
@@ -408,6 +451,8 @@ impl OpSink for Loader<'_> {
             "i_call_trace_return" => m.emit_i_call_trace_return(),
             "i_return_to_trace" => m.emit_i_return_to_trace(),
             "i_hibernate" => m.emit_i_hibernate(),
+            "i_apply_fun" => m.emit_i_apply_fun(),
+            "i_apply_fun_only" => m.emit_i_apply_fun_only(),
             "call_bif" => m.emit_call_bif(a[0]),
             "call_bif_mfa" => {
                 m.set_call_bif_mfa_function(TEST_FUNCTION_POINTER);
@@ -425,6 +470,11 @@ impl OpSink for Loader<'_> {
             "i_bif1" => m.emit_i_bif1(a[0], a[1], a[2], a[3]),
             "i_bif2" => m.emit_i_bif2(a[0], a[1], a[2], a[3], a[4]),
             "i_bif3" => m.emit_i_bif3(a[0], a[1], a[2], a[3], a[4], a[5]),
+            "i_fadd" => m.emit_i_fadd(a[0], a[1], a[2]),
+            "i_fsub" => m.emit_i_fsub(a[0], a[1], a[2]),
+            "i_fmul" => m.emit_i_fmul(a[0], a[1], a[2]),
+            "i_fdiv" => m.emit_i_fdiv(a[0], a[1], a[2]),
+            "i_m_div" => m.emit_i_m_div(a[0], a[1], a[2], a[3]),
             "nofail_bif1" => m.emit_nofail_bif1(a[0], a[1], a[2]),
             "nofail_bif2" => m.emit_nofail_bif2(a[0], a[1], a[2], a[3]),
             "i_length_setup" => m.emit_i_length_setup(a[0], a[1], a[2]),
@@ -448,6 +498,108 @@ impl OpSink for Loader<'_> {
             data: data_start..m.asm.a.bytes(arinsal_x64::buf::Section::Data).len(),
         });
         result.map_err(|error| format!("{name}: {error:?}"))
+    }
+}
+
+/// Runs the same `load_code` transform and `beamasm_emit` sequence as erts for one BEAM file.
+fn emit_for_dump(
+    bytes: &[u8],
+    module_name: &str,
+    ga: &BeamGlobalAssembler,
+) -> Result<(Vec<OpSpan>, Vec<u8>), String> {
+    let beam = arinsal_beam::parse(bytes).map_err(|error| format!("{module_name}: {error:?}"))?;
+    let module = arinsal_term::global_atoms()
+        .intern(module_name)
+        .map_err(|error| format!("{module_name}: {error:?}"))?;
+    let mut ba = BeamModuleAssembler::new_module_with_module(
+        ga,
+        beam.code.label_count,
+        beam.code.function_count as usize,
+        module_types(&beam),
+        beam.lambdas
+            .iter()
+            .map(|lambda| (lambda.index, lambda.label, lambda.num_free)),
+        Some(module),
+    )
+    .map_err(|error| format!("{module_name}: {error:?}"))?;
+    let mut loader = Loader {
+        ba: &mut ba,
+        emitted: Vec::new(),
+        spans: Vec::new(),
+        function: ArgVal::Immediate(NIL),
+        substituted: Vec::new(),
+    };
+    arinsal_beamops::load_code(&beam, false, true, &mut TransformArena::new(), &mut loader)
+        .map_err(|error| format!("{module_name}: {error:?}"))?;
+    let spans = std::mem::take(&mut loader.spans);
+    drop(loader);
+    let code = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).to_vec();
+    Ok((spans, code))
+}
+
+#[derive(Default)]
+struct DumpMatchProgress {
+    checked: std::collections::HashSet<&'static str>,
+    line_variants: std::collections::HashSet<usize>,
+    failures: std::collections::HashMap<&'static str, String>,
+}
+
+fn assert_dump_spans_match(
+    dump: &str,
+    module_name: &str,
+    spans: &[OpSpan],
+    code: &[u8],
+    target_names: &[&str],
+    progress: &mut DumpMatchProgress,
+) {
+    let dump_blocks = full_dump_blocks(dump);
+    let mut occurrences = std::collections::HashMap::<&str, usize>::new();
+    for span in spans {
+        if !target_names.contains(&span.name) {
+            continue;
+        }
+        if progress.checked.contains(span.name)
+            && (span.name != "line_I" || progress.line_variants.contains(&span.code.len()))
+        {
+            continue;
+        }
+        let occurrence = occurrences.entry(span.name).or_default();
+        let Some(reference) = dump_blocks
+            .iter()
+            .filter(|(name, _)| name == span.name)
+            .nth(*occurrence)
+            .map(|(_, lines)| lines)
+        else {
+            progress.failures.entry(span.name).or_insert_with(|| {
+                format!(
+                    "{module_name}: erts dump did not contain emitted {}",
+                    span.name
+                )
+            });
+            continue;
+        };
+        *occurrence += 1;
+        let expected = module_code_lines(reference, span.name, span.code.start);
+        let actual = &code[span.code.clone()];
+        match matches_with_global_jumps_at(&expected, actual, &[], span.code.start) {
+            Some(true) => {
+                progress.checked.insert(span.name);
+                if span.name == "line_I" {
+                    progress.line_variants.insert(span.code.len());
+                }
+            }
+            _ => {
+                progress.failures.entry(span.name).or_insert_with(|| {
+                    format!(
+                        "{module_name}: {} occurrence {}: expected={expected:?}; actual={actual:02x?}; code={:?}; data={:?}",
+                        span.name,
+                        *occurrence - 1,
+                        span.code,
+                        span.data,
+                    )
+                });
+            }
+        }
     }
 }
 
@@ -531,6 +683,11 @@ impl Process {
             // SAFETY: boxed arguments point into `self.stack`, which outlives the call.
             self.regs.x_reg_array[i] = unsafe { Term::from_raw_bits(*arg) };
         }
+        // erl_create_process (erl_process.c:12598-12620): the callee's return address at the
+        // stack bottom; the native exit fragment stands in for `beam_normal_exit` here.
+        let bottom = self.stack.len() - 1;
+        self.stack[bottom] = super::rt::arinsal_enter_native_return as *const () as u64;
+        self.header.stop = self.stack.as_mut_ptr().wrapping_add(bottom);
         // `entry` is a function entry of a module generated for the x86-64 BeamAsm register
         // contract, alive in executable memory for the duration of the call; the process
         // heap and stack point into `self.stack`.
@@ -643,6 +800,13 @@ fn erlc_module_runs_as_x86_native_code() {
     assert_eq!(p.call(entry("sel", 1), &[c]), make_small(3));
     assert_eq!(p.call(entry("sel", 1), &[d]), make_small(0));
     assert_eq!(p.call(entry("sel", 1), &[make_small(7)]), make_small(0));
+    // `is_eq_exact` of two untyped registers: unequal immediates fail on their tags.
+    assert_eq!(p.call(entry("same", 2), &[a, a]), atom_word("yes"));
+    assert_eq!(p.call(entry("same", 2), &[a, b]), atom_word("no"));
+    assert_eq!(
+        p.call(entry("same", 2), &[a, make_small(1)]),
+        atom_word("no")
+    );
 
     // [a, b | c] and {c, d} built in the process heap.
     let heap = p.stack.as_mut_ptr();
@@ -828,6 +992,174 @@ guard(X) when is_atom(X), is_function(X,1) -> true; guard(_) -> false.
 }
 
 #[test]
+fn unverified_boot_emitters_match_erts_dumps() {
+    const MODULES: &[&str] = &[
+        "binary",
+        "c",
+        "erl_eval",
+        "gen_server",
+        "init",
+        "logger_olp",
+        "logger_server",
+        "ordsets",
+        "prim_eval",
+        "rand",
+        "beam_lib",
+        "gb_sets",
+    ];
+    const TARGETS: &[&str] = &[
+        "call_light_bif_be",
+        "empty_func_line",
+        "func_line_I",
+        "i_bif1_sjbd",
+        "i_bif2_ssjbd",
+        "i_bif3_sssjbd",
+        "i_breakpoint_trampoline",
+        "i_fadd_lll",
+        "i_fdiv_lll",
+        "i_fmul_lll",
+        "i_fsub_lll",
+        "i_length_jtd",
+        "i_length_setup_jts",
+        "is_any_native_record_fx",
+        "is_any_native_record_fy",
+        "is_eq_exact_fss",
+        "jump_f",
+        "line_I",
+        "nofail_bif1_sbd",
+        "nofail_bif2_ssbd",
+        "send",
+    ];
+    let Some(beams) = super::jdump::erts_beams(MODULES) else {
+        eprintln!("skipping: reference BEAM files are unavailable");
+        return;
+    };
+    let (ga, _global) = global_assembler();
+    let mut progress = DumpMatchProgress::default();
+    for (module_name, beam) in MODULES.iter().zip(beams) {
+        if TARGETS
+            .iter()
+            .all(|target| progress.checked.contains(target))
+            && progress.line_variants.contains(&0)
+            && progress.line_variants.contains(&1)
+        {
+            break;
+        }
+        let Some(dump) = super::jdump::erts_dump(module_name) else {
+            panic!("erts boot dump did not contain {module_name}");
+        };
+        let (spans, code) = emit_for_dump(&beam, module_name, &ga).unwrap();
+        assert_dump_spans_match(&dump, module_name, &spans, &code, TARGETS, &mut progress);
+    }
+    for target in TARGETS {
+        assert!(
+            progress.checked.contains(target),
+            "{target} was not byte-compared in boot modules: {}; mismatches={:?}",
+            progress.checked.len(),
+            progress.failures
+        );
+    }
+    assert!(
+        progress.line_variants.contains(&0) && progress.line_variants.contains(&1),
+        "line_I was not checked with and without its flush nop: {:?}; mismatches={:?}",
+        progress.line_variants,
+        progress.failures
+    );
+}
+
+#[test]
+fn unverified_record_and_coverage_emitters_match_erts_dump() {
+    const EXTERNAL: &str = "-module(x86_native_ext).\n\
+-export_record([external]).\n\
+-record #external{a=1,b=2}.\n";
+    const MODULE: &str = "x86_emitters_fixture";
+    const SOURCE: &str = r#"-module(x86_emitters_fixture).
+-export([init/0, load/0, nif/1, local_make/2, local_get/1, local_get_y/2,
+         local_update/2, external_make/2, external_get/1, external_get_y/2,
+         external_match/1, external_match_y/2, any_record/1, any_record_y/2,
+         is_record_x/1, is_record_y/2, length1/1, is_atom1/1, is_function2/2,
+         bif2/2, bif3/3, apply_non_tail/2, apply_tail/2,
+         float_add/2, float_sub/2, float_mul/2, float_div/2]).
+-nifs([nif/1]).
+-on_load(init/0).
+-record #local{a=0,b=1}.
+-record(old, {a=0,b=1}).
+-import_record(x86_native_ext,[external]).
+init() -> ok.
+load() -> erlang:load_nif("none", 0).
+nif(X) -> X.
+local_make(A,B) -> #local{a=A,b=B}.
+local_get(#local{a=A,b=B}) -> {A,B}.
+local_get_y(R,P) -> P ! ok, #local{a=A,b=B} = R, {A,B}.
+local_update(R,A) -> R#local{a=A}.
+external_make(A,B) -> #external{a=A,b=B}.
+external_get(R) -> R#external.a.
+external_get_y(R,P) -> P ! ok, R#external.a.
+external_match(R) -> case R of #external{a=A} -> A; _ -> false end.
+external_match_y(R,P) -> P ! ok, case R of #external{a=A} -> A; _ -> false end.
+any_record(R) -> case R of #_{a=A,b=B} -> {A,B}; _ -> false end.
+any_record_y(R,P) -> P ! ok, case R of #_{a=A,b=B} -> {A,B}; _ -> false end.
+is_record_x(R) -> is_record(R, local).
+is_record_y(R,P) -> P ! ok, is_record(R, local).
+length1(L) -> length(L).
+is_atom1(A) -> is_atom(A).
+is_function2(F,A) -> is_function(F,A).
+bif2(B,Base) -> binary_to_integer(B,Base).
+bif3(I,T,V) -> setelement(I,T,V).
+apply_non_tail(F,A) -> {apply(F,A), ok}.
+apply_tail(F,A) -> apply(F,A).
+float_add(A,B) -> float(A) + float(B).
+float_sub(A,B) -> float(A) - float(B).
+float_mul(A,B) -> float(A) * float(B).
+float_div(A,B) -> float(A) / float(B).
+"#;
+    let flags = &["+line_coverage"];
+    let dependencies = &[("x86_native_ext", EXTERNAL)];
+    let Some(beam) =
+        compile_source_with_dependencies_and_flags(MODULE, SOURCE, dependencies, flags)
+    else {
+        eprintln!("skipping: erlc could not compile the byte-parity fixture");
+        return;
+    };
+    let Some(dumps) = erts_dump_of(&[("x86_native_ext", EXTERNAL, &[]), (MODULE, SOURCE, flags)])
+    else {
+        return;
+    };
+    let (ga, _global) = global_assembler();
+    let (spans, code) = emit_for_dump(&beam, MODULE, &ga).unwrap();
+    let targets = [
+        "executable_line_II",
+        "get_record_field_jxcad",
+        "get_record_field_jycad",
+        "i_create_local_native_record_qdtI",
+        "i_create_native_record_cdtI",
+        "i_get_record_elements_fxI",
+        "i_get_record_elements_fyI",
+        "i_length_jtd",
+        "i_length_setup_jts",
+        "i_load_nif",
+        "i_update_native_record_sdtI",
+        "is_any_native_record_fx",
+        "is_any_native_record_fy",
+        "is_native_record_fxaa",
+        "is_native_record_fyaa",
+        "is_record_accessible_fxa",
+        "is_record_accessible_fya",
+        "nif_start",
+        "on_load",
+    ];
+    let mut progress = DumpMatchProgress::default();
+    assert_dump_spans_match(&dumps[1], MODULE, &spans, &code, &targets, &mut progress);
+    for target in targets {
+        assert!(
+            progress.checked.contains(target),
+            "{target} was not byte-compared; mismatches={:?}",
+            progress.failures
+        );
+    }
+}
+
+#[test]
 fn trace_emitters_match_erts_boot_dump() {
     let Some(erts) = super::jdump::erts_dump("erts_beamasm") else {
         eprintln!("skipping: no erl +JDdump");
@@ -954,6 +1286,8 @@ fn call_nif_emitter_matches_erts_dump() {
         .get_code(ga.label(super::beam_asm_global::GlobalLabels::CallNifYieldHelper))
         .unwrap();
     let mut module = BeamModuleAssembler::new_module(&ga, 2, 1, vec![ArgType::ANY], []).unwrap();
+    // `call_nif` addresses its function's `current_label` (instr_bif.cpp:1089).
+    module.emit_label(ArgVal::Label(1)).unwrap();
     let start = module.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
     module
         .emit_call_nif(
@@ -1283,6 +1617,63 @@ fn int_code_end_matches_erts_dump() {
     assert_eq!(rest.len(), 16);
 }
 
+#[test]
+fn nyi_instruction_emitters_match_erts_emit_nyi() {
+    use super::jdump::{erts_dump, erts_to_arinsal};
+    let Some(dump) = erts_dump("lists") else {
+        eprintln!("skipping: no erl +JDdump");
+        return;
+    };
+    let lines: Vec<&str> = dump.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| *line == "# int_code_end")
+        .unwrap();
+    let runtime: Vec<String> = lines[start + 2..start + 5]
+        .iter()
+        .map(|line| erts_to_arinsal(line.trim()))
+        .collect();
+    let Some(reference_prefix) = gnu_as(&runtime) else {
+        eprintln!("skipping: no binutils");
+        return;
+    };
+
+    type Emit = fn(&mut BeamModuleAssembler) -> Result<(), super::beam_asm::AsmError>;
+    for (name, emit) in [
+        (
+            "call_error_handler",
+            BeamModuleAssembler::emit_call_error_handler as Emit,
+        ),
+        (
+            "i_debug_breakpoint",
+            BeamModuleAssembler::emit_i_debug_breakpoint as Emit,
+        ),
+        (
+            "i_generic_breakpoint",
+            BeamModuleAssembler::emit_i_generic_breakpoint as Emit,
+        ),
+        ("trace_jump_W", |module: &mut BeamModuleAssembler| {
+            module.emit_trace_jump(ArgVal::Word(0))
+        }),
+    ] {
+        // These four erts emitters delegate to the same emit_nyi() body as int_code_end;
+        // only the diagnostic string differs.
+        let mut module = BeamModuleAssembler::with_fragment_addresses(1, Vec::new());
+        emit(&mut module).unwrap();
+        let code = module.asm.a.bytes(arinsal_x64::buf::Section::Code);
+        similar_asserts::assert_eq!(&code[..reference_prefix.len()], &reference_prefix, "{name}");
+        let message = &code[reference_prefix.len()..];
+        assert_eq!(message.len(), 16, "{name}");
+        assert_eq!(&message[..2], &[0x48, 0xbf], "{name}");
+        assert_ne!(
+            u64::from_le_bytes(message[2..10].try_into().unwrap()),
+            0,
+            "{name}"
+        );
+        assert_eq!(&message[10..12], &[0x40, 0xe8], "{name}");
+    }
+}
+
 /// Compiles `modules` (name, source, extra `erlc` flags) and loads them into
 /// `erl +D +JDdump true` (the debugger with line breakpoints on), returning erts' dump of
 /// each; `None` (the test is skipped) without `erlc`/`erl`.
@@ -1292,7 +1683,8 @@ fn erts_dump_of(modules: &[(&str, &str, &[&str])]) -> Option<Vec<String>> {
     let mut loads = String::from("code:add_patha(\".\"), ");
     for (name, source, flags) in modules {
         std::fs::write(dir.join(format!("{name}.erl")), source).unwrap();
-        let compiled = Command::new("erlc")
+        let compiled = Command::new("timeout")
+            .args(["60", "erlc"])
             .args(*flags)
             .arg(format!("{name}.erl"))
             .current_dir(&dir)
@@ -1305,8 +1697,8 @@ fn erts_dump_of(modules: &[(&str, &str, &[&str])]) -> Option<Vec<String>> {
         loads.push_str(&format!("{{module, _}} = code:load_file({name}), "));
     }
     // A one-shot node: `halt()` ends it once the modules are loaded and dumped.
-    let dumped = Command::new("erl")
-        .args(["+D", "+JDdump", "true", "-noshell", "-eval"])
+    let dumped = Command::new("timeout")
+        .args(["60", "erl", "+D", "+JDdump", "true", "-noshell", "-eval"])
         .arg(format!("{loads}halt()."))
         .current_dir(&dir)
         .status()

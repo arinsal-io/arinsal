@@ -12,8 +12,9 @@ mod res_monitor;
 mod resources;
 mod terms;
 pub use terms::{
-    enif_has_pending_exception, enif_is_exception, enif_make_atom, enif_make_badarg,
-    enif_raise_exception,
+    enif_has_pending_exception, enif_is_exception, enif_make_atom, enif_make_atom_len,
+    enif_make_badarg, enif_make_double, enif_make_int64, enif_make_list_from_array,
+    enif_make_new_binary, enif_make_tuple_from_array, enif_make_uint64, enif_raise_exception,
 };
 
 pub use extras::{
@@ -24,8 +25,9 @@ pub use res_monitor::{
     DownFn, MonitorsOf, ResourceMonitor, ResourceMonitorCount, ResourceMonitors,
 };
 pub use resources::{
-    LibraryRefs, enif_keep_resource, enif_release_resource, resource_down,
-    resource_magic_orig_size, resource_stop, resource_stop_data, resource_type_name,
+    LibraryRefs, enif_alloc_resource, enif_get_resource, enif_keep_resource, enif_make_resource,
+    enif_open_resource_type, enif_release_resource, resource_down, resource_magic_orig_size,
+    resource_stop, resource_stop_data, resource_type_name,
 };
 
 // C ABI entry points implemented by shim.c and resolved by dynamically loaded NIFs.
@@ -158,6 +160,67 @@ pub struct ErlNifEntry {
     resource_init_size: usize,
     min_erts: *const c_char,
 }
+/// The load callback of an [`ErlNifEntry`].
+pub type NifLoadFn = LoadFn;
+/// The unload callback of an [`ErlNifEntry`].
+pub type NifUnloadFn = UnloadFn;
+impl ErlNifFunc {
+    /// A function entry of a static library (`{name, arity, fptr, flags}` in a C `ErlNifFunc`
+    /// array).
+    pub const fn new(
+        name: &'static std::ffi::CStr,
+        arity: c_uint,
+        fptr: NifFn,
+        flags: c_uint,
+    ) -> Self {
+        Self {
+            name: name.as_ptr(),
+            arity,
+            fptr: Some(fptr),
+            flags,
+        }
+    }
+}
+impl ErlNifEntry {
+    /// The entry `ERL_NIF_INIT(NAME, FUNCS, LOAD, NULL, UPGRADE, UNLOAD)` builds for a static
+    /// library.
+    // Port of erts/emulator/beam/erl_nif.h:420-444 (ERL_NIF_INIT), OTP-29.1.1.
+    pub const fn new(
+        name: &'static std::ffi::CStr,
+        funcs: &'static [ErlNifFunc],
+        load: Option<LoadFn>,
+        upgrade: Option<UpgradeFn>,
+        unload: Option<UnloadFn>,
+    ) -> Self {
+        Self {
+            major: 2,
+            minor: 18,
+            name: name.as_ptr(),
+            num_of_funcs: funcs.len() as c_int,
+            funcs: funcs.as_ptr(),
+            load,
+            reload: None,
+            upgrade,
+            unload,
+            vm_variant: c"beam.vanilla".as_ptr(),
+            options: 1,
+            resource_init_size: size_of::<ErlNifResourceTypeInit>(),
+            min_erts: c"erts-14.0".as_ptr(),
+        }
+    }
+}
+impl ErlNifEntry {
+    /// The module the library is for (`entry->name`).
+    pub fn name(&self) -> &'static std::ffi::CStr {
+        // SAFETY: an entry is built by `ErlNifEntry::new` from a static string.
+        unsafe { std::ffi::CStr::from_ptr(self.name) }
+    }
+}
+// SAFETY: a static entry and its function table are immutable data pointing to static strings
+// and functions, as the `static ErlNifEntry` of a C library.
+unsafe impl Sync for ErlNifFunc {}
+// SAFETY: as for `ErlNifFunc`.
+unsafe impl Sync for ErlNifEntry {}
 /// ABI mirror of OTP's binary descriptor.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -896,7 +959,8 @@ impl Drop for NifLibrary {
 ///
 /// Dropping it closes the dynamic library without calling `unload`.
 pub struct NifImage {
-    library: Arc<Library>,
+    /// The `dlopen` handle; `None` for a static library linked into the executable.
+    library: Option<Arc<Library>>,
     module: String,
     functions: Vec<NifFunction>,
     load: Option<LoadFn>,
@@ -952,7 +1016,7 @@ impl NifImage {
         let mut env = ErlNifEnv::independent();
         env.pid = pid;
         env.module = Some(self.module.clone());
-        env.library = Some(Arc::clone(&self.library));
+        env.library = self.library.clone();
         env.options.loading = true;
         let cell = Arc::new(AtomicPtr::new(ptr::null_mut()));
         env.priv_cell = Some(Arc::clone(&cell));
@@ -992,7 +1056,7 @@ impl NifImage {
         let module_name = self.module.clone();
         let owner_priv_data = Arc::clone(&priv_data);
         Ok(NifLibrary {
-            library: Mutex::new(Some(self.library)),
+            library: Mutex::new(self.library),
             closed: AtomicBool::new(false),
             module: self.module,
             functions: self.functions,
@@ -1030,8 +1094,27 @@ pub fn open_nif(path: &Path, module: &str) -> Result<NifImage, NifError> {
             .or_else(|_| library.get(b"_nif_init\0"))
             .map_err(|error| NifError::MissingInit(error.to_string()))?
     };
+    // SAFETY: the init function returns its library's static entry or NULL.
+    let entry = unsafe { (*init)() };
+    nif_image(entry.cast(), Some(library), module)
+}
+/// The image of the static library whose `nif_init` returned `entry`.
+// Port of erts/emulator/beam/erl_nif.c:4751-4757 (erts_load_nif, static branch:
+// `entry = sne->entry; is_static = 1`), OTP-29.1.1: a static library takes the same checks,
+// create_lib and load callback as a dynamic one; only the dlopen is skipped.
+pub fn static_nif_image(entry: &'static ErlNifEntry, module: &str) -> Result<NifImage, NifError> {
+    nif_image(entry, None, module)
+}
+/// Checks `entry` and builds its image.
+// Port of erts/emulator/beam/erl_nif.c:4775-4880 (erts_load_nif: init-call result, version
+// checks, create_lib, function table checks), OTP-29.1.1.
+fn nif_image(
+    entry: *const ErlNifEntry,
+    library: Option<Arc<Library>>,
+    module: &str,
+) -> Result<NifImage, NifError> {
     // SAFETY: a non-null entry points to static data while the library stays loaded.
-    let version = unsafe { (*init)().as_ref() }
+    let version = unsafe { entry.cast::<EntryVersion>().as_ref() }
         .ok_or_else(|| NifError::BadLibrary("Library init-call unsuccessful".into()))?;
     // Port of erts/emulator/beam/erl_nif.c:4799 (erts_load_nif version checks), OTP-29.1.1.
     if version.major > 2 || (version.major == 2 && version.minor > 18) {

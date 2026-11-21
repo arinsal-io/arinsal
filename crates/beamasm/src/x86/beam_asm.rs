@@ -183,7 +183,7 @@ pub enum Distance {
 /// Displacement from `registers` of X register `index` (`getXRef`).
 // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:252-258 (getXRef), OTP-29.1.1.
 pub const fn x_ref_disp(index: u32) -> i32 {
-    assert!(index < 1024);
+    assert!(index < crate::ERTS_X_REGS_ALLOCATED as u32);
     scheduler_reg_disp(X_REG_ARRAY_OFFSET + index as usize * 8)
 }
 
@@ -1034,7 +1034,7 @@ const _: () = {
     // `registers` points at x_reg_array; the auxiliary registers before it take 8-bit
     // displacements (getSchedulerRegRef's ERTS_CT_ASSERT(x_reg_offset <= 128)).
     assert!(x_ref_disp(0) == 0);
-    assert!(f_ref_disp(0) == 8192);
+    assert!(f_ref_disp(0) == 8256);
     assert!(tmp_mem_q_disp(4) >= -128 && tmp_mem_q_disp(4) < 0);
     assert!(RUNTIME_STACK_DISP >= -128);
 };
@@ -1082,18 +1082,19 @@ mod tests {
 
     #[test]
     fn stack_and_register_displacements() {
-        assert_eq!(x_ref_disp(1023), 1023 * 8);
-        assert_eq!(f_ref_disp(1), 8200);
-        assert_eq!(tmp_mem_q_disp(4), -120 + 32);
-        assert_eq!(y_ref_disp(3), 24);
-        assert_eq!(get_runtime_stack_ref(), Mem::base_disp(enc::RBX, -128, 8));
-        assert_eq!(get_y_ref(2, 8), Mem::base_disp(enc::RSP, 16, 8));
-        assert_eq!(get_car_ref(enc::RAX, 8).disp, -1);
-        assert_eq!(get_cdr_ref(enc::RAX, 8).disp, 7);
-        assert_eq!(emit_boxed_val(enc::RAX, 8, 8).disp, 6);
-        assert_eq!(tmp_mem_d(0).size, 4);
-        assert_eq!(get_arg_ref(ArgVal::X(2), 8), Some(get_x_ref(2, 8)));
-        assert_eq!(get_arg_ref(ArgVal::Label(2), 8), None);
+        similar_asserts::assert_eq!(x_ref_disp(1023), 1023 * 8);
+        similar_asserts::assert_eq!(x_ref_disp(1026), 1026 * 8);
+        similar_asserts::assert_eq!(f_ref_disp(1), 8264);
+        similar_asserts::assert_eq!(tmp_mem_q_disp(4), -24);
+        similar_asserts::assert_eq!(y_ref_disp(3), 24);
+        similar_asserts::assert_eq!(get_runtime_stack_ref(), Mem::base_disp(enc::RBX, -64, 8));
+        similar_asserts::assert_eq!(get_y_ref(2, 8), Mem::base_disp(enc::RSP, 16, 8));
+        similar_asserts::assert_eq!(get_car_ref(enc::RAX, 8).disp, -1);
+        similar_asserts::assert_eq!(get_cdr_ref(enc::RAX, 8).disp, 7);
+        similar_asserts::assert_eq!(emit_boxed_val(enc::RAX, 8, 8).disp, 6);
+        similar_asserts::assert_eq!(tmp_mem_d(0).size, 4);
+        similar_asserts::assert_eq!(get_arg_ref(ArgVal::X(2), 8), Some(get_x_ref(2, 8)));
+        similar_asserts::assert_eq!(get_arg_ref(ArgVal::Label(2), 8), None);
     }
 
     // Expected bytes are the encodings of the instructions erts 29.1.1 emits for the same
@@ -1102,10 +1103,10 @@ mod tests {
     fn helpers_emit_erts_sequences() {
         // load_x_reg_array(ARG3): mov rdx, rbx
         assert_eq!(bytes(|a| a.load_x_reg_array(ARG3)), [0x48, 0x89, 0xda]);
-        // load_erl_bits_state(ARG1): lea rdi, [rbx-56]
-        assert_eq!(
+        // load_erl_bits_state(ARG1): lea rdi, [rbx-16] (erts aux_regs.d.erl_bits_state).
+        similar_asserts::assert_eq!(
             bytes(|a| a.load_erl_bits_state(ARG1)),
-            [0x48, 0x8d, 0x7b, 0xc8]
+            [0x48, 0x8d, 0x7b, 0xf0]
         );
         // emit_unwind_frame(): add rsp, 8
         assert_eq!(bytes(|a| a.emit_unwind_frame()), [0x48, 0x83, 0xc4, 0x08]);

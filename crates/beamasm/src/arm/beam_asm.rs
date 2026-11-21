@@ -4,7 +4,7 @@
 
 use arinsal_a64::{
     buf::{BufferError, CodeBuffer},
-    enc::Gpr,
+    enc::{Emitter, EncodeError, Gpr, Shift},
 };
 
 pub mod register {
@@ -43,10 +43,15 @@ pub(crate) const fn x_ref(index: u32) -> u32 {
     sched_ref(crate::X_REG_ARRAY_OFFSET) + index * 8
 }
 
-/// `TMP_MEM{index+1}q`.
+/// `TMP_MEM{index+1}q`. Indexes 0..5 are erts `TMP_MEM`; 5..8 are `extra_tmp`.
 // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:194-203 (TMP_MEM1q..TMP_MEM5q), OTP-29.1.1.
 pub(crate) const fn tmp_mem_ref(index: usize) -> u32 {
-    sched_ref(std::mem::offset_of!(crate::SchedulerRegisters, tmp_mem) + index * 8)
+    let offset = match index {
+        0..=4 => std::mem::offset_of!(crate::SchedulerRegisters, tmp_mem) + index * 8,
+        5..=7 => std::mem::offset_of!(crate::SchedulerRegisters, extra_tmp) + (index - 5) * 8,
+        _ => panic!("TMP_MEM index out of range"),
+    };
+    sched_ref(offset)
 }
 
 /// `aux_regs.d.erl_bits_state` from x19.
@@ -59,11 +64,19 @@ pub(crate) const F_REG_ARRAY_REF: u32 =
     sched_ref(std::mem::offset_of!(crate::SchedulerRegisters, f_reg_array));
 /// `load_x_reg_array(to)`: `reg` for a runtime helper, the address of `getXRef(0)`.
 // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:276-282 (load_x_reg_array), OTP-29.1.1.
-pub(crate) fn load_x_reg_array(
-    e: &mut arinsal_a64::enc::Emitter,
-    to: Gpr,
-) -> Result<(), arinsal_a64::enc::EncodeError> {
+pub(crate) fn load_x_reg_array(e: &mut Emitter, to: Gpr) -> Result<(), EncodeError> {
     e.add_imm(to, Gpr::x(19), x_ref(0) as u16, false)
+}
+
+/// `lea dst, [x19, #offset]` when `offset` may sit past add_imm's 12-bit reach (native-bridge
+/// extra slots after the erts layout).
+pub(crate) fn lea_sched_ref(e: &mut Emitter, dst: Gpr, offset: u32) -> Result<(), EncodeError> {
+    if offset < 4096 {
+        e.add_imm(dst, Gpr::x(19), offset as u16, false)
+    } else {
+        e.mov_const(dst, u64::from(offset))?;
+        e.add_reg(dst, Gpr::x(19), dst, Shift::Lsl, 0)
+    }
 }
 
 /// X registers arm64 keeps in machine registers (`num_register_backed_xregs`).

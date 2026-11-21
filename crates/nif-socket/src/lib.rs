@@ -502,14 +502,7 @@ fn s_sendfile5(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
     if args.len() != 5 {
         return Err(BifError::BADARG);
     }
-    let get_fd = arinsal_nif_file::lookup("prim_file", "get_handle_nif", 1)
-        .expect("prim_file descriptor entry");
-    let descriptor = get_fd(ctx, &args[4..5])?;
-    let fd = to_owned(descriptor).map_err(|_| BifError::BADARG)?;
-    let O::Binary(bytes) = &fd else {
-        return Err(BifError::BADARG);
-    };
-    let fd = i32::from_ne_bytes(bytes.as_slice().try_into().map_err(|_| BifError::BADARG)?);
+    let fd = arinsal_nif_file::handle_fd(args[4]).ok_or(BifError::BADARG)?;
     call(ctx, args, |owned| {
         let mut owned = owned.to_vec();
         owned[4] = O::Int(fd.into());

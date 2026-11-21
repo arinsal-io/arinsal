@@ -42,7 +42,8 @@ struct ResourceType {
     /// `fn_real`; callbacks are copied out before they run, so a takeover never waits for one.
     callbacks: RwLock<ErlNifResourceTypeInit>,
     owner: Mutex<Option<TypeOwner>>,
-    _library: Mutex<Arc<Library>>,
+    /// The `dlopen` handle a dynamic library's types keep open; a static library has none.
+    _library: Mutex<Option<Arc<Library>>>,
 }
 impl Drop for ResourceType {
     // Port of erts/emulator/beam/erl_nif.c:3022-3029 (nif_resource_dtor), 5359-5363.
@@ -61,7 +62,7 @@ pub(crate) struct OpenedType {
     ty: Arc<ResourceType>,
     key: String,
     callbacks: ErlNifResourceTypeInit,
-    library: Arc<Library>,
+    library: Option<Arc<Library>>,
 }
 /// Every live type by address, to resolve the `ErlNifResourceType*` a NIF hands back.
 static ALL_TYPES: OnceLock<Mutex<HashMap<usize, Weak<ResourceType>>>> = OnceLock::new();
@@ -430,16 +431,14 @@ fn open_type_op(
     if !env.options.loading {
         return (flags, ptr::null_mut());
     }
-    let Some(library) = env.library.clone() else {
-        return (flags, ptr::null_mut());
-    };
+    let library = env.library.clone();
     let found = types().lock().unwrap().get(key).cloned();
     let (op, ty) = match found {
         None if flags & 1 != 0 => {
             let ty = Arc::new(ResourceType {
                 callbacks: RwLock::new(ErlNifResourceTypeInit::default()),
                 owner: Mutex::new(None),
-                _library: Mutex::new(Arc::clone(&library)),
+                _library: Mutex::new(library.clone()),
             });
             all_types()
                 .lock()

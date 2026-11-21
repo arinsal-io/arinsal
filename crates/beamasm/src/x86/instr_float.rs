@@ -13,7 +13,7 @@ use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::BeamModuleAssembler;
 use super::rt::addr;
 pub use super::rt::big_to_double;
-use crate::common::args::ArgVal;
+use crate::common::args::{ArgVal, REG_MASK};
 use crate::common::types::{BeamModuleAssemblerCommon, type_id};
 use crate::exc::EXC_BADARITH;
 
@@ -26,8 +26,11 @@ const HEADER_POS_BIG: i64 = 0x08;
 fn fregister(arg: ArgVal) -> Result<Mem, AsmError> {
     match arg {
         ArgVal::FReg(byte_offset) if byte_offset.is_multiple_of(8) => {
-            let index = byte_offset / 8;
-            Ok(get_f_ref(index, 8))
+            // The loader scales a float register by sizeof(FloatDef), then ArgFRegister::get()
+            // applies REG_MASK to that scaled value before getFRef uses it as an index.
+            // Port of erts/emulator/beam/jit/beam_jit_args.hpp:309-319 and
+            // erts/emulator/beam/jit/x86/beam_asm.hpp:559-569, OTP-29.1.1.
+            Ok(get_f_ref(byte_offset & REG_MASK, 8))
         }
         ArgVal::FReg(_) => Err(AsmError::Operand("float register byte offset")),
         _ => Err(AsmError::Operand("float register operand")),
@@ -475,7 +478,7 @@ mod tests {
         );
         assert_eq!(
             fregister(ArgVal::FReg(8)).unwrap().disp,
-            super::super::beam_asm::f_ref_disp(1)
+            super::super::beam_asm::f_ref_disp(8)
         );
         assert!(fregister(ArgVal::FReg(1)).is_err());
     }
@@ -491,7 +494,7 @@ mod tests {
         )
         .expect("GNU as");
         let mut module = BeamModuleAssembler::new(0);
-        module.emit_fload(ArgVal::X(0), ArgVal::FReg(128)).unwrap();
+        module.emit_fload(ArgVal::X(0), ArgVal::FReg(8)).unwrap();
         assert_eq!(module.asm.a.bytes(Section::Code), expected);
     }
 
@@ -506,7 +509,7 @@ mod tests {
         )
         .expect("GNU as");
         let mut module = BeamModuleAssembler::new(0);
-        module.emit_fstore(ArgVal::FReg(64), ArgVal::X(7)).unwrap();
+        module.emit_fstore(ArgVal::FReg(0), ArgVal::X(7)).unwrap();
         assert_eq!(module.asm.a.bytes(Section::Code), expected);
     }
 
@@ -518,30 +521,24 @@ mod tests {
                 "i_fadd_lll",
                 BeamModuleAssembler::emit_i_fadd
                     as fn(&mut BeamModuleAssembler, ArgVal, ArgVal, ArgVal) -> Result<(), AsmError>,
-                128,
-                64,
+                8,
+                0,
             ),
             (
                 "erl_scan",
                 "i_fmul_lll",
                 BeamModuleAssembler::emit_i_fmul,
-                64,
-                128,
+                0,
+                8,
             ),
             (
                 "beam_lib",
                 "i_fdiv_lll",
                 BeamModuleAssembler::emit_i_fdiv,
-                64,
-                128,
+                0,
+                8,
             ),
-            (
-                "rand",
-                "i_fsub_lll",
-                BeamModuleAssembler::emit_i_fsub,
-                64,
-                128,
-            ),
+            ("rand", "i_fsub_lll", BeamModuleAssembler::emit_i_fsub, 0, 8),
         ] {
             let lines = first_block(module_name, op);
             let mut module = fragment_module();
@@ -549,7 +546,7 @@ mod tests {
                 &mut module,
                 ArgVal::FReg(lhs),
                 ArgVal::FReg(rhs),
-                ArgVal::FReg(64),
+                ArgVal::FReg(0),
             )
             .unwrap();
             let actual = module.asm.a.bytes(Section::Code);
@@ -570,7 +567,7 @@ mod tests {
             max: None,
             unit: 1,
         });
-        module.emit_fconv(source, ArgVal::FReg(64)).unwrap();
+        module.emit_fconv(source, ArgVal::FReg(0)).unwrap();
         let actual = module.asm.a.bytes(Section::Code);
         let expected = module_block(&lines);
         assert_eq!(
@@ -582,7 +579,7 @@ mod tests {
         let lines = first_block("rand", "i_fnegate_ll");
         let mut module = fragment_module();
         module
-            .emit_i_fnegate(ArgVal::FReg(64), ArgVal::FReg(64))
+            .emit_i_fnegate(ArgVal::FReg(0), ArgVal::FReg(0))
             .unwrap();
         let expected = gnu_as(&module_block(&lines)).expect("GNU as");
         assert_eq!(module.asm.a.bytes(Section::Code), expected);

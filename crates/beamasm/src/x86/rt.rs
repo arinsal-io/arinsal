@@ -825,7 +825,7 @@ const EXIT_MARKER: i32 = tmp_mem_disp(3);
 /// `tmp_mem[4]`: the exit fragment address, for runtime error fragments.
 #[cfg(test)]
 const EXIT_FRAGMENT: i32 = tmp_mem_disp(4);
-/// `tmp_mem[5]`: the Rust trace return hook.
+/// `extra_tmp[0]` (former `tmp_mem[5]`): the Rust trace return hook.
 const TRACE_HOOK: i32 = tmp_mem_disp(5);
 
 const HTOP: usize = core::mem::offset_of!(ProcessHeader, htop);
@@ -1675,7 +1675,7 @@ mod tests {
     extern "C" fn trace_hook(_c_p: *mut ProcessHeader, kind: u64, reg: *mut u64) -> usize {
         let registers = SchedulerRegisters::from_reg(reg);
         // SAFETY: the trace fragment passes the `reg` of the live register file it runs with.
-        unsafe { (*registers).tmp_mem[7] = kind + 10 };
+        unsafe { (*registers).extra_tmp[2] = kind + 10 };
         addr(arinsal_enter_native_return as *const ())
     }
 
@@ -1692,10 +1692,14 @@ mod tests {
                 regs: Box::default(),
                 stack: vec![0; 64],
             };
+            // erl_create_process (erl_process.c:12598-12620): the stack bottom holds the
+            // first function's return address; the native exit fragment stands in for
+            // `beam_normal_exit` here.
+            fixture.stack[31] = arinsal_enter_native_return as *const () as u64;
             let heap = fixture.stack.as_mut_ptr();
             fixture.header.htop = heap;
-            // SAFETY: 32 is within the 64-word stack allocation.
-            fixture.header.stop = unsafe { heap.add(32) };
+            // SAFETY: 31 is within the 64-word stack allocation.
+            fixture.header.stop = unsafe { heap.add(31) };
             fixture.header.fcalls = 100;
             fixture.regs.x_reg_array[0] = arinsal_term::Term::NIL;
             fixture
@@ -1724,7 +1728,7 @@ mod tests {
             fixture.regs.x_reg_array[1].tagged_word(),
             arinsal_term::Term::NIL.tagged_word()
         );
-        // schedule_next pushed the exit fragment just below `stop`, 4-byte aligned.
+        // The return popped the bottom CP, 4-byte aligned.
         let cp = fixture.stack[31];
         assert_eq!(cp, arinsal_enter_native_return as *const () as u64);
         assert_eq!(cp & 3, 0);
@@ -1745,15 +1749,6 @@ mod tests {
             fixture.regs.tmp_mem[4],
             arinsal_enter_native_return as *const () as u64
         );
-    }
-
-    #[test]
-    fn entry_return_becomes_callee_cp() {
-        let mut fixture = Fixture::new();
-        fixture.regs.entry_return = arinsal_enter_native_return as *const () as u64;
-        assert_eq!(fixture.enter(arinsal_x86_test_return), ExitReason::Returned);
-        assert_eq!(fixture.regs.entry_return, 0);
-        assert_eq!(fixture.stop_offset(), 32);
     }
 
     #[test]
@@ -1781,21 +1776,21 @@ mod tests {
             fixture.enter(arinsal_x86_test_yield_jump),
             ExitReason::Yield
         );
-        // A jump leaves schedule_next's CP on the Erlang stack: `stop` is below it.
+        // A jump leaves the bottom CP on the Erlang stack: `stop` is below it.
         assert_eq!(fixture.stop_offset(), 31);
     }
 
     #[test]
     fn trace_return_calls_hook_on_runtime_stack() {
         let mut fixture = Fixture::new();
-        fixture.regs.tmp_mem[5] = trace_hook as *const () as u64;
+        fixture.regs.extra_tmp[0] = trace_hook as *const () as u64;
         assert_eq!(
             fixture.enter(arinsal_x86_test_exception_trace),
             ExitReason::Returned
         );
-        assert_eq!(fixture.regs.tmp_mem[7], 11);
+        similar_asserts::assert_eq!(fixture.regs.extra_tmp[2], 11);
         // The trace frame's address was popped; the hook's jump to the exit fragment leaves
-        // schedule_next's CP below `stop`.
+        // the bottom CP below `stop`.
         assert_eq!(fixture.stop_offset(), 31);
     }
 }

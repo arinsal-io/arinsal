@@ -669,8 +669,6 @@ pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] = &[
     ("erts_debug", "dirty", 3),
     ("erts_debug", "dirty_cpu", 2),
     ("erts_debug", "dirty_io", 2),
-    ("erts_internal", "gather_alloc_histograms", 1),
-    ("erts_internal", "gather_carrier_info", 1),
 ];
 
 fn badarg() -> VmError {
@@ -1149,18 +1147,12 @@ fn build(
             ("erts_debug", "dirty_io", 2),
             args,
         ),
-        ("erts_internal", "gather_alloc_histograms", 1) => {
-            gather_allocator_info(process, ctx, args[0], false)
-        }
-        ("erts_internal", "gather_carrier_info", 1) => {
-            gather_allocator_info(process, ctx, args[0], true)
-        }
         _ => Err(undef()),
     }
 }
 
 /// Port of erts/emulator/beam/erl_bif_info.c:5678-5728, OTP-29.1.1.
-fn gather_allocator_info(
+pub(crate) fn gather_allocator_info(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     arg: Term,

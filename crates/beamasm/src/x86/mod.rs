@@ -23,6 +23,8 @@ pub mod instr_select;
 pub mod instr_trace;
 #[cfg(test)]
 mod jdump;
+#[cfg(test)]
+mod module_dump_tests;
 pub mod process_main;
 #[allow(unsafe_code)]
 mod raw;

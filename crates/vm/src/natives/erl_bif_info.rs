@@ -1,7 +1,7 @@
 //! The process inspection and system information BIFs of erl_bif_info.c.
 //!
 //! Port of erts/emulator/beam/erl_bif_info.c (is_process_alive_1, is_process_alive_trap,
-//! system_info_1, process_info_1, erts_internal_is_process_alive_2, get_module_info_1/2,
+//! system_info_1, statistics_1, process_info_1, erts_internal_is_process_alive_2, get_module_info_1/2,
 //! erts_internal_is_system_process_1, erts_internal_process_display_2,
 //! erts_internal_system_check_1, erts_debug_lcnt_*, error_logger_warning_map_0,
 //! erts_debug_get_internal_state_1, erts_debug_set_internal_state_2,
@@ -15,6 +15,38 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_sched::Pid;
 use arinsal_term::{HeapAlloc, HeapReservation, Term, TermBuilder, atoms, global_atoms};
 use num_bigint::BigInt;
+
+/// `erlang:statistics/1` uses the calling scheduler's data for scheduler statistics.
+// Port of erts/emulator/beam/erl_bif_info.c:4160 (statistics_1), OTP-29.1.1.
+pub(crate) extern "C" fn statistics_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    crate::natives::bif::bif_sched(c_p, reg, i, |_vm, process, ctx, [selector]| {
+        crate::natives::sys::statistics(process, Some(ctx.esdp()), selector)
+    })
+}
+
+/// `erts_internal:gather_alloc_histograms/1` invokes the allocator histogram gather callback.
+// Port of erts/emulator/beam/erl_bif_info.c:5719-5723, OTP-29.1.1.
+pub(crate) extern "C" fn erts_internal_gather_alloc_histograms_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    crate::natives::bif::bif_sched(c_p, reg, i, |_vm, process, ctx, [request]| {
+        crate::natives::erts_debug::gather_allocator_info(process, ctx, request, false)
+    })
+}
+
+/// `erts_internal:gather_carrier_info/1` invokes the carrier info gather callback.
+// Port of erts/emulator/beam/erl_bif_info.c:5725-5728, OTP-29.1.1.
+pub(crate) extern "C" fn erts_internal_gather_carrier_info_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    crate::natives::bif::bif_sched(c_p, reg, i, |_vm, process, ctx, [request]| {
+        crate::natives::erts_debug::gather_allocator_info(process, ctx, request, true)
+    })
+}
 
 /// `is_process_alive_trap`: `erts_export_put(am_erts_internal, am_is_process_alive, 1)`, the
 /// Erlang function that sends the `is alive` request through the target's signal queue and

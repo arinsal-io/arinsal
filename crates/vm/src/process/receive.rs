@@ -67,15 +67,6 @@ impl Process {
     pub(crate) fn gc_must_fetch_signals(&self) -> bool {
         self.message_queue_data() == MessageQueueData::OnHeap
     }
-
-    /// Whether an outer signal is waiting on an on-heap message queue.
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) fn gc_outer_queue_pending(&self) -> bool {
-        self.message_queue_data() == MessageQueueData::OnHeap
-            && self
-                .signal_probe()
-                .is_some_and(arinsal_sched::SignalProbe::has_pending)
-    }
 }
 
 /// Outcome of [`Process::receive_helper`] (`*msgpp` / `*get_outp`).
