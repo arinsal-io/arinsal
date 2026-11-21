@@ -4189,77 +4189,97 @@ fn emit_filtered_without_ctx(
     }
 }
 
-/// Return the MFA reported by running-status events, including a trapped BIF's continuation.
+/// `{trace, Pid, in|out, MFA}` of `trace_sched_session`: `p->current`, else
+/// `erts_find_function_from_pc(p->i)`, else `0`.
+///
+/// Port of erts/emulator/beam/erl_trace.c:745-760 (trace_sched_session), OTP-29.1.1.
 pub(crate) fn running_mfa(process: &mut Process, subject: Pid) -> Result<Option<Term>, VmError> {
     if flags(process, subject) & RUNNING == 0 {
         return Ok(None);
     }
-    let continuation = process
-        .cold
-        .as_ref()
-        .and_then(|cold| cold.bif_trap.as_ref())
-        .and_then(|pending| {
-            Some((
-                pending.export.module(),
-                pending.export.function(),
-                u8::try_from(pending.export.arity()).ok()?,
-            ))
-        });
-    // Port of erts/emulator/beam/erl_db.c:3075 (BIF_TRAP1 ets_delete_continue_exp) and :3275
-    // (BIF_TRAP2 ets_internal_delete_all_2), OTP-29.1.1: a trapped call runs as the trap export.
-    // Port of erts/emulator/beam/erl_process.c:12604 (`p->current = &p->u.initial`) and
-    // erl_trace.c:752-760 (trace_sched_session), OTP-29.1.1: a process that has not run yet
-    // is at its initial function.
+    // Port of erts/emulator/beam/erl_process.c:12604 (`p->current = &p->u.initial`): a process
+    // that has not run yet is at its initial function. Arinsal keeps that MFA in `initial_mfa`
+    // rather than a pointer into `p->u.initial`.
     if !process.entry_started()
         && let Some((module, function, arity)) = process.initial_mfa
     {
-        let tuple = TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
-            .tuple(&[
-                Term::atom(module),
-                Term::atom(function),
-                Term::small(i64::from(arity))
-                    .ok_or_else(|| VmError::Unsupported("running arity".into()))?,
-            ])
-            .map_err(|error| VmError::Unsupported(format!("running MFA: {error:?}")))?;
-        return Ok(Some(tuple));
+        return running_mfa_tuple(
+            process,
+            Term::atom(module),
+            Term::atom(function),
+            u32::from(arity),
+        );
     }
-    // A process at a wrapper trampoline runs the function the wrapper scheduled.
-    let dirty_finalizer = crate::erl_nfunc_sched::trampoline_mfa(process);
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:944-946 (c_p->current is set when a
-    // process yields): a process that yielded in native code runs the function it resumes in.
-    let native = process
-        .native_pc()
-        .and_then(crate::native_bridge::native_function_at);
-    let (module, function, arity) = if let Some(finalizer) = dirty_finalizer {
-        finalizer
-    } else if let Some(continuation) = continuation {
-        (
-            global_atoms().text(continuation.0).unwrap_or(""),
-            global_atoms().text(continuation.1).unwrap_or(""),
-            u32::from(continuation.2),
-        )
-    } else if let Some(native) = native.as_ref() {
-        (native.module, native.function, u32::from(native.arity))
-    } else {
+
+    let mut current = process.heap.abi.current as *const arinsal_term::ErtsCodeMfa;
+    if current.is_null() {
+        // `if (!p->current) p->current = erts_find_function_from_pc(p->i)`
+        if let Some(mfa) = find_function_from_pc(process.heap.abi.i as usize) {
+            process.heap.abi.current = mfa.cast();
+            current = mfa;
+        }
+    }
+    if current.is_null() {
+        // A dirty NIF wrapper: erts names the NIF through `c_p->current`; when that pointer is
+        // still unset, name the function the wrapper scheduled.
+        if let Some((module, function, arity)) = crate::erl_nfunc_sched::trampoline_mfa(process) {
+            return running_mfa_from_names(process, module, function, arity);
+        }
+        return Ok(None);
+    }
+    let Some((module, function, arity)) = crate::raw::beam_common_ffi::code_mfa(current as u64)
+    else {
         return Ok(None);
     };
-    let tuple = TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+    running_mfa_tuple(process, Term::atom(module), Term::atom(function), arity)
+}
+
+/// `erts_find_function_from_pc(pc)`: `&ErtsCodeInfo.mfa` of the function containing `pc`, or
+/// NULL for a global assembler fragment (`beam_bif_export_trap`).
+// Port of erts/emulator/beam/beam_ranges.c (`erts_find_function_from_pc`), OTP-29.1.1.
+fn find_function_from_pc(pc: usize) -> Option<*const arinsal_term::ErtsCodeMfa> {
+    crate::native_bridge::with_native_function_at(pc, |function| {
+        if function.fragment {
+            return None;
+        }
+        Some(
+            (function.start - std::mem::size_of::<arinsal_term::ErtsCodeMfa>())
+                as *const arinsal_term::ErtsCodeMfa,
+        )
+    })
+    .flatten()
+}
+
+fn running_mfa_from_names(
+    process: &mut Process,
+    module: &str,
+    function: &str,
+    arity: u32,
+) -> Result<Option<Term>, VmError> {
+    let module = global_atoms()
+        .intern(module)
+        .map_err(|_| VmError::Unsupported("running module atom".into()))?;
+    let function = global_atoms()
+        .intern(function)
+        .map_err(|_| VmError::Unsupported("running function atom".into()))?;
+    running_mfa_tuple(process, Term::atom(module), Term::atom(function), arity)
+}
+
+fn running_mfa_tuple(
+    process: &mut Process,
+    module: Term,
+    function: Term,
+    arity: u32,
+) -> Result<Option<Term>, VmError> {
+    TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
         .tuple(&[
-            Term::atom(
-                global_atoms()
-                    .intern(module)
-                    .map_err(|_| VmError::Unsupported("running module atom".into()))?,
-            ),
-            Term::atom(
-                global_atoms()
-                    .intern(function)
-                    .map_err(|_| VmError::Unsupported("running function atom".into()))?,
-            ),
+            module,
+            function,
             Term::small(i64::from(arity))
                 .ok_or_else(|| VmError::Unsupported("running arity".into()))?,
         ])
-        .map_err(|error| VmError::Unsupported(format!("running MFA: {error:?}")))?;
-    Ok(Some(tuple))
+        .map(Some)
+        .map_err(|error| VmError::Unsupported(format!("running MFA: {error:?}")))
 }
 
 #[allow(clippy::too_many_arguments)] // Trace event identity and routing stay explicit at emission sites.

@@ -204,6 +204,23 @@ pub(super) fn slice_begin(
     }
 }
 
+/// The end of x86 erts_schedule's schedule-in of a process that runs Erlang code: the
+/// [`slice_begin`] state, then the resume at `c_p->i`, which the generated process_main jumps
+/// to. The returned slice is the one [`schedule_out_native`] ends.
+// Port of erts/emulator/beam/jit/x86/process_main.cpp:265-312 (schedule_next after
+// erts_schedule returns: copy_in_registers, REDS_IN, `jmp c_p->i`), OTP-29.1.1.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn schedule_in_native(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    reg: &mut SchedulerRegisters,
+) -> Slice {
+    let mut slice = slice_begin(process, ctx, reg);
+    let entry = crate::native_bridge::native_schedule_in(process, reg);
+    let _ = slice.enter(entry);
+    slice
+}
+
 /// One pass of the process_main loop body. `exit` is the native exit of the previous
 /// [`SliceStep::Enter`]: it is handled first (context_switch / do_schedule), then the body
 /// continues to the next native entry or the end of the slice.
@@ -699,7 +716,7 @@ pub(super) fn schedule_in_running_sys(
         let state = ctx.proc_state().load(Ordering::Acquire);
         if state & (psflg::SYS_TASKS | psflg::EXITING) == psflg::SYS_TASKS
             && !process.delay_gc()
-            && process.inbox.flags & crate::receive::FS_FLUSHING_SIGS == 0
+            && *process.inbox.flags_mut() & crate::receive::FS_FLUSHING_SIGS == 0
         {
             process.cold_mut().sys_task_point = true;
             let executed = crate::signals::execute_sys_tasks(process, ctx);
@@ -750,7 +767,7 @@ pub(crate) fn schedule_in_signals(
     // Erlang work (`ERTS_PSFLG_ACTIVE`) and no dirty work, unless a BIF is flushing signals.
     // Port of erl_process.c:10334-10344, OTP-29.1.1.
     let mut sig_reds = if state & (psflg::DIRTY_WORK | psflg::ACTIVE) == psflg::ACTIVE
-        && process.inbox.flags & crate::receive::FS_FLUSHING_SIGS == 0
+        && *process.inbox.flags_mut() & crate::receive::FS_FLUSHING_SIGS == 0
     {
         SIG_HANDLE_REDS_MAX_PREFERED
     } else {

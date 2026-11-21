@@ -270,10 +270,11 @@ fn test_bindir() -> std::path::PathBuf {
         let helper = find_erl_child_setup();
         let dir = std::env::temp_dir().join(format!("arinsal-bindir-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create test BINDIR");
+        // The directory is keyed by pid: a dead process with the same (recycled) pid can have
+        // left a link to another build's helper, dangling or not. Replace it with ours.
         let dest = dir.join("erl_child_setup");
-        if !dest.exists() {
-            std::os::unix::fs::symlink(&helper, &dest).expect("link erl_child_setup into BINDIR");
-        }
+        let _ = std::fs::remove_file(&dest);
+        std::os::unix::fs::symlink(&helper, &dest).expect("link erl_child_setup into BINDIR");
         if let Some(root) = arinsal_difftest::reference::otp_root() {
             let src = root.join("erts-17.1/bin/inet_gethost");
             let dest = dir.join("inet_gethost");

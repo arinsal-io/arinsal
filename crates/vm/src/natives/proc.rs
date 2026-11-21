@@ -1913,7 +1913,7 @@ fn process_info_item_label(process: &mut Process) -> Result<Term, VmError> {
 fn process_info_item_priority_messages(process: &Process) -> Result<Term, VmError> {
     // Port of erts/emulator/beam/erl_bif_info.c:2320 (ERTS_PI_IX_PRIORITY_MESSAGES), OTP-29.1.1.
     Ok(Term::atom(
-        if process.inbox.flags & crate::receive::FS_PRIO_MQ != 0 {
+        if process.inbox.flags() & crate::receive::FS_PRIO_MQ != 0 {
             arinsal_term::atoms::TRUE
         } else {
             arinsal_term::atoms::FALSE

@@ -298,11 +298,12 @@ impl Process {
     }
 
     fn save_info(&self) -> u32 {
-        self.inbox.flags & FS_SET_SAVE_INFO_MASK
+        self.inbox.flags() & FS_SET_SAVE_INFO_MASK
     }
 
     fn set_save_info(&mut self, info: u32) {
-        self.inbox.flags = (self.inbox.flags & !FS_SET_SAVE_INFO_MASK) | info;
+        let flags = self.inbox.flags_mut();
+        *flags = (*flags & !FS_SET_SAVE_INFO_MASK) | info;
     }
 
     /// Remove a queued priority marker and clear its queue state.
@@ -324,8 +325,8 @@ impl Process {
     /// end marker is left.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:9065 (destroy_prio_q_info), OTP-29.1.1.
     fn destroy_prio_q_info(&mut self, markers: &mut Markers, terminating: bool) {
-        debug_assert!(terminating || self.inbox.flags & FS_PRIO_MQ_SAVE == 0);
-        debug_assert!(terminating || self.inbox.flags & FS_PRIO_MQ_END_MARK == 0);
+        debug_assert!(terminating || *self.inbox.flags_mut() & FS_PRIO_MQ_SAVE == 0);
+        debug_assert!(terminating || *self.inbox.flags_mut() & FS_PRIO_MQ_END_MARK == 0);
         debug_assert!(
             terminating || {
                 crate::proc_create::raw::erts_psd_get::<PrioQInfo>(
@@ -409,14 +410,14 @@ impl Process {
                     if leading && self.save_info() == FS_SET_SAVE_INFO_FIRST {
                         // Empty prio queue; remove the end marker. The info stays while
                         // priority items keep the prio queue installed.
-                        self.inbox.flags &= !(FS_PRIO_MQ_SAVE | FS_PRIO_MQ_END_MARK);
-                        if self.inbox.flags & FS_PRIO_MQ != 0 {
+                        *self.inbox.flags_mut() &= !(FS_PRIO_MQ_SAVE | FS_PRIO_MQ_END_MARK);
+                        if *self.inbox.flags_mut() & FS_PRIO_MQ != 0 {
                             self.remove_prio_q_marker(PRIO_Q_MARK_END);
                         } else {
                             self.destroy_prio_q_info(markers, false);
                         }
                     } else {
-                        self.inbox.flags &= !FS_PRIO_MQ_SAVE;
+                        *self.inbox.flags_mut() &= !FS_PRIO_MQ_SAVE;
                         if self.save_info() != FS_SET_SAVE_INFO_FIRST {
                             return self.msgq_pass_recv_markers_prioq_end(markers);
                         }
@@ -494,8 +495,8 @@ impl Process {
         {
             blk.clear_pending_set_save();
         }
-        if self.inbox.flags & FS_PRIO_MQ_END_MARK != 0 {
-            self.inbox.flags |= FS_PRIO_MQ_SAVE;
+        if *self.inbox.flags_mut() & FS_PRIO_MQ_END_MARK != 0 {
+            *self.inbox.flags_mut() |= FS_PRIO_MQ_SAVE;
         }
         self.set_save_info(FS_SET_SAVE_INFO_FIRST);
         self.inbox.set_save_first();
@@ -513,7 +514,7 @@ impl Process {
     pub(crate) fn msgq_set_save_end(&mut self) {
         if self.sig_cont_empty() {
             self.inbox.set_save_end();
-            self.inbox.flags &= !FS_PRIO_MQ_SAVE;
+            *self.inbox.flags_mut() &= !FS_PRIO_MQ_SAVE;
         } else {
             self.recv_marker_create_insert_set_save();
         }
@@ -538,7 +539,7 @@ impl Process {
         node: MessageNode,
         message: Term,
     ) -> Result<(), VmError> {
-        let empty_prio_q = self.inbox.flags & FS_PRIO_MQ_END_MARK == 0;
+        let empty_prio_q = *self.inbox.flags_mut() & FS_PRIO_MQ_END_MARK == 0;
         if let Some(blk) = markers.blk.as_mut() {
             // References of receive markers seen in this prio message (`in_prioq`).
             let mut owned = None;
@@ -564,15 +565,15 @@ impl Process {
                 }
             }
         }
-        debug_assert!(self.inbox.flags & FS_PRIO_MQ != 0);
+        debug_assert!(*self.inbox.flags_mut() & FS_PRIO_MQ != 0);
         let (psd, inbox) = (&mut self.psd, &mut self.inbox);
         let pq = crate::proc_create::raw::erts_psd_get_mut::<PrioQInfo>(
             psd,
             crate::proc_create::raw::ERTS_PSD_PRIO_Q_INFO,
         )
         .expect("a priority message needs an installed prio queue");
-        if inbox.flags & FS_PRIO_MQ_SAVE == 0 {
-            let save_info = inbox.flags & FS_SET_SAVE_INFO_MASK;
+        if *inbox.flags_mut() & FS_PRIO_MQ_SAVE == 0 {
+            let save_info = *inbox.flags_mut() & FS_SET_SAVE_INFO_MASK;
             let set_save = match save_info {
                 FS_SET_SAVE_INFO_FIRST => true,
                 FS_SET_SAVE_INFO_LAST => false,
@@ -589,7 +590,7 @@ impl Process {
                     &mut pq.marker[PRIO_Q_MARK_END],
                     marker_value,
                 );
-                inbox.flags |= FS_PRIO_MQ_END_MARK;
+                *inbox.flags_mut() |= FS_PRIO_MQ_END_MARK;
             }
             if set_save {
                 if pq.marker[PRIO_Q_MARK_CONT].in_msgq != 0 {
@@ -606,10 +607,11 @@ impl Process {
                     marker_value,
                 );
                 pq.saved_save_info = save_info;
-                inbox.flags = (inbox.flags & !FS_SET_SAVE_INFO_MASK) | FS_SET_SAVE_INFO_MARK;
+                let flags = inbox.flags_mut();
+                *flags = (*flags & !FS_SET_SAVE_INFO_MASK) | FS_SET_SAVE_INFO_MARK;
                 let end = pq.marker[PRIO_Q_MARK_END].prev_next();
                 inbox.entries.set_save_field(end);
-                inbox.flags |= FS_PRIO_MQ_SAVE;
+                *inbox.flags_mut() |= FS_PRIO_MQ_SAVE;
             }
         }
         inbox
@@ -624,9 +626,9 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:9543 (erts_proc_sig_prio_item_added),
     // OTP-29.1.1.
     pub(crate) fn prio_item_added(&mut self, item: PrioItemType) {
-        if self.inbox.flags & FS_PRIO_MQ == 0 {
-            self.inbox.flags |= FS_PRIO_MQ;
-            if self.inbox.flags & FS_PRIO_MQ_END_MARK == 0 {
+        if *self.inbox.flags_mut() & FS_PRIO_MQ == 0 {
+            *self.inbox.flags_mut() |= FS_PRIO_MQ;
+            if *self.inbox.flags_mut() & FS_PRIO_MQ_END_MARK == 0 {
                 let previous = crate::proc_create::raw::erts_psd_set::<PrioQInfo>(
                     &mut self.psd,
                     crate::proc_create::raw::ERTS_PSD_PRIO_Q_INFO,
@@ -655,7 +657,7 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:9502 (erts_proc_sig_prio_item_deleted),
     // OTP-29.1.1.
     pub(crate) fn prio_item_deleted(&mut self, item: PrioItemType) {
-        debug_assert!(self.inbox.flags & FS_PRIO_MQ != 0);
+        debug_assert!(*self.inbox.flags_mut() & FS_PRIO_MQ != 0);
         let pq = crate::proc_create::raw::erts_psd_get_mut::<PrioQInfo>(
             &mut self.psd,
             crate::proc_create::raw::ERTS_PSD_PRIO_Q_INFO,
@@ -670,8 +672,8 @@ impl Process {
         }
         let _ = item;
         if pq.refc == 0 {
-            self.inbox.flags &= !FS_PRIO_MQ;
-            if self.inbox.flags & FS_PRIO_MQ_END_MARK == 0 {
+            *self.inbox.flags_mut() &= !FS_PRIO_MQ;
+            if *self.inbox.flags_mut() & FS_PRIO_MQ_END_MARK == 0 {
                 self.with_markers(|process, markers| process.destroy_prio_q_info(markers, false));
             }
         }
@@ -682,7 +684,7 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:7270-7271 (erts_proc_sig_handle_exit),
     // OTP-29.1.1.
     pub(crate) fn destroy_prio_q_info_terminating(&mut self) {
-        if self.inbox.flags & (FS_PRIO_MQ | FS_PRIO_MQ_END_MARK) != 0 {
+        if *self.inbox.flags_mut() & (FS_PRIO_MQ | FS_PRIO_MQ_END_MARK) != 0 {
             self.with_markers(|process, markers| process.destroy_prio_q_info(markers, true));
         }
     }
@@ -862,7 +864,7 @@ impl Process {
                     process.inbox.set_save_end();
                     b.pending_set_save_ix = -1;
                     // All receive markers are outside of the prio queue.
-                    process.inbox.flags &= !FS_PRIO_MQ_SAVE;
+                    *process.inbox.flags_mut() &= !FS_PRIO_MQ_SAVE;
                 }
                 let marker = &mut b.marker[ix];
                 marker.in_prioq = 0;
@@ -881,7 +883,7 @@ impl Process {
                     // `save = &markp->sig.common.next`: the marker is the last node.
                     process.inbox.set_save_end();
                     b.pending_set_save_ix = -1;
-                    process.inbox.flags &= !FS_PRIO_MQ_SAVE;
+                    *process.inbox.flags_mut() &= !FS_PRIO_MQ_SAVE;
                 }
             }
         });
@@ -937,7 +939,7 @@ impl Process {
     fn recv_marker_pending_set_save(&mut self, blk: &mut ReceiveMarkers, ix: usize) {
         self.inbox.set_save_end();
         // Save past the prio queue.
-        self.inbox.flags &= !FS_PRIO_MQ_SAVE;
+        *self.inbox.flags_mut() &= !FS_PRIO_MQ_SAVE;
         blk.marker[ix].set_save = 1;
         debug_assert_eq!(blk.pending_set_save_ix, -1);
         blk.pending_set_save_ix = ix as i8;
@@ -952,17 +954,18 @@ impl Process {
         if blk.marker[ix].in_msgq == 0 {
             self.recv_marker_pending_set_save(blk, ix);
         } else {
-            let field =
-                if blk.marker[ix].in_prioq != 0 && self.inbox.flags & FS_PRIO_MQ_END_MARK != 0 {
-                    // Messages with the reference were seen in the prio queue: scan it first.
-                    self.inbox.flags |= FS_PRIO_MQ_SAVE;
-                    self.inbox.entries.first_field()
-                } else {
-                    // The prio queue is empty or has no message with the reference.
-                    blk.marker[ix].in_prioq = 0;
-                    self.inbox.flags &= !FS_PRIO_MQ_SAVE;
-                    blk.marker[ix].next_field()
-                };
+            let field = if blk.marker[ix].in_prioq != 0
+                && *self.inbox.flags_mut() & FS_PRIO_MQ_END_MARK != 0
+            {
+                // Messages with the reference were seen in the prio queue: scan it first.
+                *self.inbox.flags_mut() |= FS_PRIO_MQ_SAVE;
+                self.inbox.entries.first_field()
+            } else {
+                // The prio queue is empty or has no message with the reference.
+                blk.marker[ix].in_prioq = 0;
+                *self.inbox.flags_mut() &= !FS_PRIO_MQ_SAVE;
+                blk.marker[ix].next_field()
+            };
             let field = if self.inbox.entries.marker_at(field).is_some() {
                 self.msgq_pass_recv_markers(markers, field, false)
             } else {
@@ -1009,7 +1012,7 @@ impl Process {
     #[inline]
     pub(crate) fn remove_first_message(&mut self) -> Result<bool, VmError> {
         if !self.inbox.entries.save_is_first()
-            || self.inbox.flags & FS_PRIO_MQ_END_MARK != 0
+            || *self.inbox.flags_mut() & FS_PRIO_MQ_END_MARK != 0
             || self
                 .cold
                 .as_ref()
@@ -1141,7 +1144,12 @@ impl Process {
         // ERTS_PTMR_CLEAR; F_INSLPQUEUE becomes F_TIMO (`receive_timeout_pos` stays set until
         // `timeout` runs).
         probe.receive_timer().clear();
+        #[cfg(target_arch = "aarch64")]
         self.set_native_pc(Some(next));
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.heap.abi.i = next as *const _;
+        }
     }
 
     /// `i_wait_timeout`: sets the receive timer once per receive. `Some(0)` takes the

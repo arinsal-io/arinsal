@@ -51,27 +51,45 @@ fn eval_once(
         "io:format(\"~s~s~n\", [\"{RESULT_MARKER}\", binary:encode_hex(term_to_binary(({expr})))]), halt()."
     );
     // Keep one-shot evaluations independent of the test runner's terminal and input descriptors.
-    let output = Command::new("timeout")
+    let mut child = Command::new("timeout")
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .args(["-s", "KILL", "120"])
         .arg(program)
         .args(flags)
         .args(["-noshell", "-noinput", "-pa"])
         .arg(dir)
         .args(["-eval", &script])
-        .output()
+        .spawn()
         .ok()?;
-    if !output.status.success() {
-        eprintln!(
-            "{} exited {:?}: {}{}",
-            program.display(),
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return None;
+    let stderr = child.stderr.take()?;
+    let stderr = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut { stderr }, &mut text);
+        text
+    });
+    let mut stdout = Vec::new();
+    std::io::Read::read_to_end(&mut child.stdout.take()?, &mut stdout).ok()?;
+    let stderr = stderr.join().ok()?;
+    // Once the test's in-process node has booted, SIGCHLD is ignored as in erts (sys.c
+    // erts_sys_unix_later_init), so the kernel reaps the child and waitpid fails with ECHILD:
+    // the exit status is gone and the marked result line alone tells success.
+    match child.wait() {
+        Ok(status) if !status.success() => {
+            eprintln!(
+                "{} exited {status:?}: {}{}",
+                program.display(),
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr)
+            );
+            return None;
+        }
+        Ok(_) => {}
+        Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {}
+        Err(_) => return None,
     }
-    let output = String::from_utf8(output.stdout).ok()?;
+    let output = String::from_utf8(stdout).ok()?;
     // The logger prints its reports (deprecation warnings and the like) to the same stdout, as
     // in erl, so the result is the marked line, not the first one.
     let hex = output

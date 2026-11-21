@@ -20,11 +20,8 @@ pub(crate) struct RootSlot {
 #[derive(Default)]
 #[repr(C)]
 pub(crate) struct MessageQueue {
-    /// `sig_qs.first`/`last`/`save`/`mq_len`.
+    /// Handle to `sig_qs.first`/`last`/`save`/`mq_len`/`flags` in the process prefix.
     pub(crate) entries: arinsal_sched::MessageQueueList<Event<Message>>,
-    /// `sig_qs.flags` (prio-queue bits remapped in the low byte; `FS_FLUSHING_SIGS` /
-    /// `FS_FLUSHED_SIGS` at erts bits 7/8). See `crate::receive`.
-    pub(crate) flags: u32,
 }
 
 /// A message in the message queue: the signal node it arrived in, relinked from the middle
@@ -132,9 +129,19 @@ impl MessageQueue {
 
     /// Anchor `last` and `save` at `first` where the process block stays.
     // Port of erts/emulator/beam/erl_process.c:12723-12727 (erl_create_process), OTP-29.1.1.
+    /// `sig_qs.flags`.
+    pub(crate) fn flags(&self) -> u32 {
+        self.entries.flags()
+    }
+
+    /// `sig_qs.flags`, mutably.
+    pub(crate) fn flags_mut(&mut self) -> &mut u32 {
+        self.entries.flags_mut()
+    }
+
     pub(crate) fn init_in_place(&mut self) {
         self.entries.init_in_place();
-        self.flags = 0;
+        *self.flags_mut() = 0;
     }
 
     /// `erts_msgq_peek_msg`: the message at the save pointer.

@@ -192,8 +192,7 @@ pub(crate) fn current_export(header: *mut ProcessHeader) -> u64 {
 
 /// Runs `bif_table[bif_number].f` for a BIF the executor calls by its MFA (a traced BIF, an
 /// `apply` the executor resolves): the same function the call fragments branch to, with
-/// `(c_p, reg, I)`. `None` when the entry is not a BIF body yet (no entry, or the W1 shim that
-/// parks the call in the executor, whose named native runs it instead).
+/// `(c_p, reg, I)`. `None` when erts did not install a body for the entry.
 // Port of erts/emulator/beam/beam_bp.c (erts_bif_trace: `(*bif)(p, args, I)` through the BIF
 // table), OTP-29.1.1.
 #[cfg_attr(
@@ -266,7 +265,7 @@ pub(crate) fn call_from_executor(
     ))
 }
 
-/// Whether `f` is a complete BIF body, not a light-call adapter that hands the call to the VM.
+/// Whether erts installed a BIF body at `f`.
 #[cfg_attr(
     target_arch = "x86_64",
     allow(
@@ -275,10 +274,10 @@ pub(crate) fn call_from_executor(
     )
 )]
 pub(crate) fn is_body(f: usize) -> bool {
-    f != 0 && f != bif!(crate::native_helpers::yield_executor_bif)
+    f != 0
 }
 
-/// The [`Bif`] at `bif_table[index]`, unless it only handles a generated light call.
+/// The [`Bif`] at `bif_table[index]`.
 #[cfg_attr(
     target_arch = "x86_64",
     allow(
@@ -302,10 +301,10 @@ use crate::natives::{
     external, register,
 };
 
-/// `bif_table[i].f` for a BIF whose body is not the shared executor park adapter.
+/// `bif_table[i].f` for a BIF declared in `bif.tab`.
 ///
-/// The lookup runs when the export is interned, not on the call. A miss means
-/// `yield_executor_bif` is the pointer until that BIF is moved to its erts file.
+/// The lookup runs when the export is interned, not on the call. Each BIF entry points at its
+/// erts body.
 pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> {
     let func = match (module, function, arity) {
         // beam_debug.c
@@ -1488,7 +1487,10 @@ mod tests {
                 "erts_debug",
                 "lcnt_clear",
                 0,
-                bif!(erl_bif_info::erts_debug_lcnt_clear_0),
+                // `dirty-cpu` in erl_dirty_bif.tab: the table entry is its erl_dirty_bif_wrap wrapper.
+                bif!(
+                    crate::natives::erl_dirty_bif_wrap::schedule_dirty_cpu_erts_debug_lcnt_clear_0
+                ),
             ),
             (
                 "error_logger",

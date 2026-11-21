@@ -23,6 +23,7 @@ pub(crate) fn copy_in_registers(c_p: &mut Process, reg: &mut arinsal_beamasm::Sc
 pub(crate) fn copy_out_registers(c_p: &mut Process, reg: &[Term]) {
     let arity = usize::from(c_p.heap.abi.arity);
     c_p.x.copy_out(reg, arity);
+    c_p.publish_arg_reg();
 }
 
 /// Copy live X registers into `arg_reg`, fetch, maybe hibernate-GC, maybe clear ACTIVE, set
@@ -32,6 +33,7 @@ pub(crate) fn erts_hibernate(c_p: &mut Process, regs: &mut [Term], arity: usize)
     c_p.heap.abi.arity = arity as u8;
     c_p.gc_live = arity;
     c_p.x.copy_out(regs, arity);
+    c_p.publish_arg_reg();
 
     // `erts_proc_lock(MSGQ|STATUS)`; `if (!erts_proc_sig_fetch(c_p))` collect and maybe
     // clear `ERTS_PSFLG_ACTIVE`. Fetch returns `sig_qs.mq_len`.

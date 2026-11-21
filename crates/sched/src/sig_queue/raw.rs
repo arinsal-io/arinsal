@@ -7,7 +7,78 @@
 
 use std::ptr::NonNull;
 
-use super::{InSignal, OwnedSignal, SignalQueue};
+use arinsal_term::ErtsSignalPrivQueues;
+
+use super::{InSignal, OwnedSignal, SignalNode, SignalQueue};
+
+/// First four words of `ErtsSignalPrivQueues` (`first`/`last`/`save`/`mq_len`).
+#[repr(C)]
+pub(super) struct PrivQInner<T> {
+    pub first: Option<NonNull<SignalNode<T>>>,
+    pub last: *mut Option<NonNull<SignalNode<T>>>,
+    pub save: *mut Option<NonNull<SignalNode<T>>>,
+    pub len: usize,
+}
+
+/// Overlay the inner-queue words of `qs`.
+pub(super) fn privq_inner<'a, T>(qs: *const ErtsSignalPrivQueues) -> &'a PrivQInner<T> {
+    debug_assert!(!qs.is_null());
+    // SAFETY: `qs` is a live `ErtsSignalPrivQueues`; its first four words match `PrivQInner`.
+    unsafe { &*qs.cast() }
+}
+
+/// Overlay the inner-queue words of `qs`, mutably.
+pub(super) fn privq_inner_mut<'a, T>(qs: *mut ErtsSignalPrivQueues) -> &'a mut PrivQInner<T> {
+    debug_assert!(!qs.is_null());
+    // SAFETY: as `privq_inner`; the caller holds exclusive access to those words.
+    unsafe { &mut *qs.cast() }
+}
+
+/// The node a `next` field names (`*sig_qs.save` / `*last` / `*first`).
+pub(super) fn load_next<T>(
+    field: *mut Option<NonNull<SignalNode<T>>>,
+) -> Option<NonNull<SignalNode<T>>> {
+    debug_assert!(!field.is_null());
+    // SAFETY: `field` is `sig_qs.first`, `last`, or `save` (or the owned copy): a live
+    // `ErtsMessage **` of this list.
+    unsafe { *field }
+}
+
+/// `sig_qs.flags`.
+pub(super) fn privq_flags<'a>(qs: *const ErtsSignalPrivQueues) -> &'a u32 {
+    debug_assert!(!qs.is_null());
+    // SAFETY: `qs` is a live `ErtsSignalPrivQueues`.
+    unsafe { &(*qs).flags }
+}
+
+/// `sig_qs.flags`, mutably.
+pub(super) fn privq_flags_mut<'a>(qs: *mut ErtsSignalPrivQueues) -> &'a mut u32 {
+    debug_assert!(!qs.is_null());
+    // SAFETY: `qs` is a live `ErtsSignalPrivQueues`.
+    unsafe { &mut (*qs).flags }
+}
+
+/// The live `first` of a middle queue: `sig_qs.cont` when bound, else the queue's own field.
+pub(super) fn signal_queue_first<T>(queue: &SignalQueue<T>) -> Option<NonNull<SignalNode<T>>> {
+    if queue.bound_first.is_null() {
+        queue.first
+    } else {
+        // SAFETY: `bind` set this to `sig_qs.cont` of the process prefix, or the field is null.
+        unsafe { *queue.bound_first }
+    }
+}
+
+/// [`signal_queue_first`], mutably.
+pub(super) fn signal_queue_first_mut<T>(
+    queue: &mut SignalQueue<T>,
+) -> &mut Option<NonNull<SignalNode<T>>> {
+    if queue.bound_first.is_null() {
+        &mut queue.first
+    } else {
+        // SAFETY: as `signal_queue_first`.
+        unsafe { &mut *queue.bound_first }
+    }
+}
 
 /// A signal node held outside any queue with its type erased, for the scheduler's pending
 /// signal slot, which is not generic (`esdp->pending_signal.sig`, erl_process.h:735).
@@ -56,8 +127,8 @@ pub(super) fn push_front<T: InSignal>(queue: &mut SignalQueue<T>, signal: OwnedS
     let node = signal.into_raw();
     // SAFETY: the queue owns `node`, and `first` is either empty or the first node it owns.
     unsafe {
-        (*node.as_ptr()).next = queue.first;
-        queue.first = Some(node);
+        (*node.as_ptr()).next = signal_queue_first(queue);
+        *signal_queue_first_mut(queue) = Some(node);
     }
     if queue.last.is_none() {
         queue.last = Some(node);

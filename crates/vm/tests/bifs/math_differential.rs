@@ -133,28 +133,7 @@ fn math_bifs_match_otp_29_values_and_error_info() {
         }
     }
 
-    // OTP's ETF decoder and NIF enif_make_double reject non-finite floats, so they cannot be
-    // supplied to the reference BIF through RefErl. These synthetic process arguments verify
-    // the erl_math.c result check directly: cos/sin of either value produce a non-finite result.
-    for (function, value) in [
-        ("cos", f64::INFINITY),
-        ("sin", f64::NEG_INFINITY),
-        ("cos", f64::NAN),
-        ("sin", f64::NAN),
-    ] {
-        let vm_arguments = [
-            from_owned(&atom(function), &mut heap).unwrap(),
-            from_owned(&list(vec![O::Float(value)]), &mut heap).unwrap(),
-        ];
-        let actual = vm
-            .eval_scheduled(MODULE, "run", &vm_arguments, 1)
-            .unwrap_or_else(|error| panic!("math:{function}({value:?}): {error}"));
-        let O::Tuple(parts) = &actual.term else {
-            panic!("math:{function}({value:?}) did not return captured error");
-        };
-        assert_eq!(parts[0], atom("error"));
-        assert_eq!(parts[2], atom("badarith"));
-        assert_eq!(parts[3], atom("math"));
-        assert_eq!(parts[4], atom(function));
-    }
+    // Inf/NaN cannot be injected through ETF: erts `binary_to_term` and `enif_make_double`
+    // reject them. `math_call_rejects_nonfinite_like_erts_fp_error_thorough` in `erl_math.rs`
+    // exercises `ERTS_FP_ERROR_THOROUGH` with a heap float, the same way `GET_DOUBLE` does.
 }

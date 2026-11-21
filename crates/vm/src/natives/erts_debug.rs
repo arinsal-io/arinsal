@@ -2376,18 +2376,25 @@ pub(crate) fn internal_state_set(
         if value == Term::atom(arinsal_term::atoms::TRUE)
             && let (Some(runtime), Some(pid)) = (process.runtime, ctx.pid().to_term())
         {
-            let arinsal_etf::OwnedTerm::Pid {
-                id,
-                serial,
-                creation,
-                ..
-            } = arinsal_term::to_owned(pid).expect("process identifier")
-            else {
-                unreachable!("process identifier is a pid")
-            };
-            let text = format!(
-                "Process <{id}.{serial}.{creation}> enabled access to the emulator internal state.\nNOTE: This is an erts internal test feature and should *only* be used by OTP test-suites.\n"
+            // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_set_internal_state_2,
+            // available_internal_state), OTP-29.1.1: "Process %T [on node %T ]enabled ...".
+            let mut text = b"Process ".to_vec();
+            arinsal_term::printf_term::erts_printf_t(&mut text, pid, -1);
+            text.push(b' ');
+            if crate::node_tables::is_alive() {
+                let (sysname, _) = crate::node_tables::this_node();
+                text.extend_from_slice(b"on node ");
+                arinsal_term::printf_term::erts_printf_t(
+                    &mut text,
+                    crate::atom_cache::put(sysname),
+                    -1,
+                );
+                text.push(b' ');
+            }
+            text.extend_from_slice(
+                b"enabled access to the emulator internal state.\nNOTE: This is an erts internal test feature and should *only* be used by OTP test-suites.\n",
             );
+            let text = String::from_utf8_lossy(&text);
             let group_leader = process
                 .group_leader_pid(ctx.pid())
                 .to_term()

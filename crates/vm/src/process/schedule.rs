@@ -4,6 +4,12 @@ use super::*;
 impl Task for Process {
     type Message = Message;
     type SchedulerData = SchedulerData;
+    const STATE_IN_PREFIX: bool = true;
+    const STATE_WORD_OFFSET: usize = arinsal_term::ProcessHeap::STATE_OFFSET;
+
+    fn state_word(&self) -> Option<&std::sync::atomic::AtomicU32> {
+        Some(&self.heap.abi.state)
+    }
 
     fn resume_internal_suspend(&mut self) -> bool {
         crate::suspend::resume_self(self)
@@ -19,6 +25,7 @@ impl Task for Process {
     // the process knows its own identifier from its creation on.
     fn init_in_place(&mut self, pid: Pid) {
         self.heap.abi.self_pid = pid.to_term().expect("valid pid").tagged_word();
+        self.bind_erts_prefix();
         self.inbox.init_in_place();
     }
 
@@ -223,7 +230,7 @@ impl Task for Process {
                 {
                     let _ = ctx.running_sys_to_running();
                 }
-                return true;
+                return process.schedule_in_run(ctx, esdp);
             }
             let result = super::executor_run::schedule_in_running_sys(process, ctx);
             let used = u32::try_from(reds.saturating_sub(process.heap.abi.fcalls)).unwrap_or(0);
@@ -234,7 +241,7 @@ impl Task for Process {
                     // context_reds) { ... p->reds += actual_reds; }`), OTP-29.1.1.
                     process.reductions_used =
                         process.reductions_used.saturating_add(u64::from(used));
-                    return true;
+                    return process.schedule_in_run(ctx, esdp);
                 }
                 Ok(false) => crate::signals::reschedule_deferred_sys_tasks(process, ctx)
                     .map(|()| RunState::Yield),
@@ -264,36 +271,6 @@ impl Task for Process {
                 });
             process.run_task(ctx);
             *calls = process.reds_used(ctx, dirty_start);
-        })
-    }
-
-    // Port of erts/emulator/beam/jit/x86/process_main.cpp (emit_process_main: the slice
-    // between erts_schedule and `jmp c_p->i`), OTP-29.1.1.
-    #[cfg(target_arch = "x86_64")]
-    fn run_step(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData) -> bool {
-        use super::executor_run::{SliceStep, slice_begin, slice_step};
-        esdp.with_ctx(c_p, |process, ctx| {
-            let data = arinsal_sched::erts_sched_registers(esdp);
-            // process_main has run copy_in_registers and set REDS_IN (def_arg_reg[5]).
-            if !process.run_task_begin(ctx) {
-                return false;
-            }
-            let (slice, step) = data.registers.with(|reg| {
-                let mut slice = slice_begin(process, ctx, reg);
-                let step = slice_step(process, ctx, reg, &mut slice, None);
-                (slice, step)
-            });
-            match step {
-                SliceStep::Enter(_) => {
-                    data.slice.set(Some(slice));
-                    true
-                }
-                SliceStep::End(result) => {
-                    let result = process.run_executor_end(ctx, result);
-                    process.run_task_end(ctx, result);
-                    false
-                }
-            }
         })
     }
 
@@ -565,6 +542,53 @@ impl Process {
     /// The part of [`Self::run_task`] before the process_main loop: `false` when the slice
     /// ended without running Erlang code.
     fn run_task_begin(&mut self, ctx: &mut RunCtx<'_, crate::Process>) -> bool {
+        if !self.schedule_in_admit(ctx) {
+            return false;
+        }
+        if self.has_exit_cont() {
+            // Port of erts/emulator/beam/erl_process.c:14819 (erts_continue_exit_process
+            // yield: `p->i = beam_continue_exit`) and beam_emu.c / jit/x86/instr_common.cpp:295
+            // (continue_exit: `erts_continue_exit_process(c_p); goto do_schedule`),
+            // OTP-29.1.1: an exiting process resumes at its exit continuation.
+            self.erts_continue_exit_process(&mut Vm {}, ctx);
+            self.exit_outcome(ctx);
+            return false;
+        }
+        true
+    }
+
+    /// The end of erts_schedule's schedule-in of a process it returns to process_main. On x86
+    /// the generated process_main jumps to `c_p->i` next, so the resume is set up here; on a
+    /// dirty scheduler, and on arm, `Task::run` runs the slice. `false` when the process ended
+    /// instead (`goto sched_out_proc` with FREE in `p->state`).
+    // Port of erts/emulator/beam/erl_process.c:10440-10470 (erts_schedule: `return p` to
+    // process_main) and jit/x86/process_main.cpp:265-312 (`jmp c_p->i`), OTP-29.1.1.
+    #[inline(always)]
+    fn schedule_in_run(
+        &mut self,
+        ctx: &mut RunCtx<'_, crate::Process>,
+        esdp: &ErtsSchedulerData,
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if !ctx.scheduler_type().is_dirty() {
+            if !self.schedule_in_admit(ctx) {
+                return false;
+            }
+            let data = arinsal_sched::erts_sched_registers(esdp);
+            let slice = data
+                .registers
+                .with(|reg| super::executor_run::schedule_in_native(self, ctx, reg));
+            data.slice.set(Some(slice));
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (ctx, esdp);
+        true
+    }
+
+    /// The schedule-in checks before a process runs: a process with no runtime (the
+    /// in-process test harness) or one a dirty signal handler already exited is freed at
+    /// once (`false`); runnable-proc profiling records the process active.
+    fn schedule_in_admit(&mut self, ctx: &mut RunCtx<'_, crate::Process>) -> bool {
         if self.runtime.is_none() {
             // A process with no node runtime (the in-process test harness) has no code to
             // run; it ends at once.
@@ -585,15 +609,6 @@ impl Process {
             // Exited by a dirty signal handler while queued for a dirty scheduler: the exit
             // ran there, only the process structure remains to be released.
             ctx.erts_proc_exit_free(self);
-            return false;
-        }
-        if self.has_exit_cont() {
-            // Port of erts/emulator/beam/erl_process.c:14819 (erts_continue_exit_process
-            // yield: `p->i = beam_continue_exit`) and beam_emu.c / jit/x86/instr_common.cpp:295
-            // (continue_exit: `erts_continue_exit_process(c_p); goto do_schedule`),
-            // OTP-29.1.1: an exiting process resumes at its exit continuation.
-            self.erts_continue_exit_process(&mut Vm {}, ctx);
-            self.exit_outcome(ctx);
             return false;
         }
         true

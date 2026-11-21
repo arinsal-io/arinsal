@@ -752,6 +752,11 @@ impl Process {
                     arinsal_alloc::typed::FixAllocBox::new(state)
                         .expect("exit continuation allocation"),
                 ));
+                // `p->i = (ErtsCodePtr) beam_continue_exit` (erl_process.c:14819).
+                #[cfg(target_arch = "x86_64")]
+                {
+                    self.heap.abi.i = crate::beam_jit_main::beam_continue_exit() as *const _;
+                }
                 return;
             }
             crate::trace::emit(
@@ -812,6 +817,11 @@ impl Process {
                     arinsal_alloc::typed::FixAllocBox::new(state)
                         .expect("exit continuation allocation"),
                 ));
+                // `p->i = (ErtsCodePtr) beam_continue_exit` (erl_process.c:14819).
+                #[cfg(target_arch = "x86_64")]
+                {
+                    self.heap.abi.i = crate::beam_jit_main::beam_continue_exit() as *const _;
+                }
                 return;
             }
         }

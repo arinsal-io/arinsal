@@ -77,7 +77,10 @@ const NIL_REGS: [Term; 6] = [
 /// float register across a scheduling point (they are dead there), so that array is the float
 /// file for the slice and nothing is copied in or out.
 pub struct ArgRegs {
-    inline: [Term; 6],
+    /// `p->def_arg_reg`, bound once the process sits in its block.
+    def: *mut Term,
+    /// Local `def_arg_reg` until [`Self::bind_def_arg_reg`] points at the process prefix.
+    def_owner: Option<Box<[Term; 6]>>,
     extra: Box<[Term]>,
     len: usize,
     /// Address of the scheduler array while attached, zero otherwise. An address and not a
@@ -90,9 +93,12 @@ pub struct ArgRegs {
 impl ArgRegs {
     /// `len` registers, all `NIL`. Lengths up to 6 do not allocate.
     pub fn new(len: usize) -> Self {
+        let mut owner = Box::new(NIL_REGS);
+        let def = owner.as_mut_ptr();
         if len <= 6 {
             Self {
-                inline: NIL_REGS,
+                def,
+                def_owner: Some(owner),
                 extra: Box::from([]),
                 len,
                 attached: 0,
@@ -100,13 +106,24 @@ impl ArgRegs {
             }
         } else {
             Self {
-                inline: NIL_REGS,
+                def,
+                def_owner: Some(owner),
                 extra: vec![Term::NIL; len].into_boxed_slice(),
                 len,
                 attached: 0,
                 f_attached: 0,
             }
         }
+    }
+
+    /// Point the inline file at `p->def_arg_reg` in the process block.
+    // Port of erts/emulator/beam/erl_process.c (erl_create_process: `p->arg_reg = p->def_arg_reg`),
+    // OTP-29.1.1.
+    pub(crate) fn bind_def_arg_reg(&mut self, def: *mut Term) {
+        if let Some(owner) = self.def_owner.take() {
+            raw::def_regs_mut(def).copy_from_slice(&*owner);
+        }
+        self.def = def;
     }
 
     pub fn empty() -> Self {
@@ -163,7 +180,7 @@ impl ArgRegs {
         );
         let len = self.len;
         let saved: &[Term] = if len <= 6 {
-            &self.inline[..len]
+            &self.def_regs()[..len]
         } else {
             &self.extra[..len]
         };
@@ -184,7 +201,7 @@ impl ArgRegs {
         );
         if arity <= 6 {
             // Only the `arity` live registers move; zero live registers is a length store.
-            self.inline[..arity].copy_from_slice(&reg[..arity]);
+            self.def_regs_mut()[..arity].copy_from_slice(&reg[..arity]);
         } else {
             let mut block = std::mem::take(&mut self.extra);
             if block.len() < arity {
@@ -205,10 +222,6 @@ impl ArgRegs {
         self.copy_out(&saved, arity);
     }
 
-    /// Offset of the `REDS_IN` slot (`def_arg_reg[5]`) in the file, for generated code.
-    pub const REDS_IN_OFFSET: usize =
-        std::mem::offset_of!(Self, inline) + 5 * std::mem::size_of::<Term>();
-
     /// `REDS_IN` (`c_p->def_arg_reg[5]`): FCALLS at the start of the running slice. The slot
     /// is free while the X file is attached, since `copy_in_registers` moved the saved
     /// registers out; `copy_out_registers` overwrites it when the arity reaches six.
@@ -216,13 +229,21 @@ impl ArgRegs {
     // (`def_arg_reg[5] = REDS_IN = FCALLS` after copy_in_registers), OTP-29.1.1.
     #[inline]
     pub fn reds_in(&self) -> i32 {
-        self.inline[5].tagged_word() as i32
+        self.def_regs()[5].tagged_word() as i32
     }
 
     /// Store `REDS_IN` in `c_p->def_arg_reg[5]` at schedule-in.
     #[inline]
     pub fn set_reds_in(&mut self, reds: i32) {
-        self.inline[5] = raw::reds_in_word(reds);
+        self.def_regs_mut()[5] = raw::reds_in_word(reds);
+    }
+
+    fn def_regs(&self) -> &[Term; 6] {
+        raw::def_regs(self.def)
+    }
+
+    fn def_regs_mut(&mut self) -> &mut [Term; 6] {
+        raw::def_regs_mut(self.def)
     }
 
     /// The scheduler register file the X array belongs to while attached, null otherwise.
@@ -277,7 +298,7 @@ impl ArgRegs {
             if self.extra.len() < n {
                 let mut grown = vec![Term::NIL; n];
                 let old: &[Term] = if len <= 6 {
-                    &self.inline[..len]
+                    &self.def_regs()[..len]
                 } else {
                     &self.extra[..len]
                 };
@@ -285,25 +306,40 @@ impl ArgRegs {
                 self.extra = grown.into_boxed_slice();
             } else {
                 if len <= 6 {
-                    self.extra[..len].copy_from_slice(&self.inline[..len]);
+                    let saved = self.def_regs()[..len].to_vec();
+                    self.extra[..len].copy_from_slice(&saved);
                 }
                 self.extra[len..n].fill(Term::NIL);
             }
         } else {
-            self.inline[len..n].fill(Term::NIL);
+            self.def_regs_mut()[len..n].fill(Term::NIL);
         }
         self.len = n;
+    }
+
+    /// Pointer to the extra `arg_reg` block, when the file has grown past six.
+    pub(crate) fn extra_as_mut_ptr(&mut self) -> *mut u64 {
+        self.extra.as_mut_ptr().cast()
+    }
+
+    /// Length of the extra `arg_reg` block.
+    pub(crate) fn extra_len(&self) -> usize {
+        self.extra.len()
     }
 }
 
 impl From<Vec<Term>> for ArgRegs {
     fn from(values: Vec<Term>) -> Self {
         let len = values.len();
+        let mut owner = Box::new(NIL_REGS);
         if len <= 6 {
-            let mut inline = [Term::NIL; 6];
-            inline[..len].copy_from_slice(&values);
+            owner[..len].copy_from_slice(&values);
+        }
+        let def = owner.as_mut_ptr();
+        if len <= 6 {
             Self {
-                inline,
+                def,
+                def_owner: Some(owner),
                 extra: Box::from([]),
                 len,
                 attached: 0,
@@ -311,7 +347,8 @@ impl From<Vec<Term>> for ArgRegs {
             }
         } else {
             Self {
-                inline: [Term::NIL; 6],
+                def,
+                def_owner: Some(owner),
                 extra: values.into_boxed_slice(),
                 len,
                 attached: 0,
@@ -334,7 +371,7 @@ impl std::ops::Deref for ArgRegs {
             };
         }
         if self.len <= 6 {
-            &self.inline[..self.len]
+            &self.def_regs()[..self.len]
         } else {
             &self.extra[..self.len]
         }
@@ -351,10 +388,11 @@ impl std::ops::DerefMut for ArgRegs {
                 std::slice::from_raw_parts_mut(self.attached as *mut Term, ATTACHED_X_REGS)
             };
         }
-        if self.len <= 6 {
-            &mut self.inline[..self.len]
+        let len = self.len;
+        if len <= 6 {
+            &mut self.def_regs_mut()[..len]
         } else {
-            &mut self.extra[..self.len]
+            &mut self.extra[..len]
         }
     }
 }
@@ -1680,11 +1718,34 @@ pub(crate) struct BifTrapPending {
 pub(crate) const ERTS_STC_FLG_SYSTEM_PROC: u8 = 1 << 0;
 
 impl Process {
+    /// Bind `def_arg_reg`, `arg_reg` and `sig_qs` to the erts prefix of this process block.
+    // Port of erts/emulator/beam/erl_process.c (erl_create_process:
+    // `p->arg_reg = p->def_arg_reg`, `p->sig_qs.last = p->sig_qs.save = &p->sig_qs.first`),
+    // OTP-29.1.1.
+    pub(crate) fn bind_erts_prefix(&mut self) {
+        let def = self.heap.abi.def_arg_reg.as_mut_ptr();
+        self.x.bind_def_arg_reg(def);
+        self.publish_arg_reg();
+        self.inbox.entries.bind(&mut self.heap.abi.sig_qs);
+        self.sig_cont.bind(&mut self.heap.abi.sig_qs);
+    }
+
+    /// `p->arg_reg` / `p->max_arg_reg`: `def_arg_reg` until the file grows past six.
+    // Port of erts/emulator/beam/beam_common.c:306-334 (copy_out_registers), OTP-29.1.1.
+    pub(crate) fn publish_arg_reg(&mut self) {
+        if self.x.is_def_arg_reg() {
+            self.heap.abi.arg_reg = self.heap.abi.def_arg_reg.as_mut_ptr().cast();
+            self.heap.abi.max_arg_reg = 6;
+        } else {
+            self.heap.abi.arg_reg = self.x.extra_as_mut_ptr();
+            self.heap.abi.max_arg_reg = u8::try_from(self.x.extra_len()).unwrap_or(u8::MAX);
+        }
+    }
+
     /// `p->common.id`, the one copy of the process's own pid: the word native code reads at
     /// `ProcessHeader.self_pid`, set at creation (`init_in_place`). `None` before that.
     // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.id) and erl_process.c
     // (erl_create_process: `p->common.id` from erts_ptab_new_element), OTP-29.1.1.
-    #[inline]
     pub(crate) fn self_pid(&self) -> Option<arinsal_sched::Pid> {
         let word = self.heap.abi.self_pid;
         (word & 15 == 3).then(|| {

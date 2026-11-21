@@ -66,8 +66,7 @@ pub const PROCESS_STATE_OFFSET: usize = arinsal_sched::process_state_offset::<cr
 /// ([`crate::proc_create::ArgRegs::reds_in`]).
 // Port of erts/emulator/beam/erl_process.h (`Eterm def_arg_reg[6]` in `struct process`),
 // OTP-29.1.1.
-pub const PROCESS_DEF_ARG_REG5_OFFSET: usize =
-    std::mem::offset_of!(crate::Process, x) + crate::proc_create::ArgRegs::REDS_IN_OFFSET;
+pub const PROCESS_DEF_ARG_REG5_OFFSET: usize = arinsal_term::ProcessHeap::DEF_ARG_REG5_OFFSET;
 /// Offset of `c_p->flags` ([`arinsal_term::pflags`]) from `c_p`.
 // Port of erts/emulator/beam/erl_process.h (`Uint32 flags` in `struct process`), OTP-29.1.1.
 pub const PROCESS_FLAGS_OFFSET: usize =
@@ -91,20 +90,22 @@ const _: () = assert!(std::mem::offset_of!(crate::Process, heap) == 0);
 /// peek the message a receive looks at, as erts reads `offsetof(Process, sig_qs.save)`.
 // Port of erts/emulator/beam/erl_message.h (`ErtsSignalPrivQueues`) and erl_process.h
 // (`ErtsSignalPrivQueues sig_qs` in `struct process`), OTP-29.1.1.
-const PROCESS_SIGQ_OFFSET: usize =
-    std::mem::offset_of!(crate::Process, inbox) + std::mem::offset_of!(MessageQueue, entries);
-type MsgQList = arinsal_sched::MessageQueueList<arinsal_sched::Event<Message>>;
+const PROCESS_SIGQ_OFFSET: usize = std::mem::offset_of!(arinsal_term::NativeAbi, sig_qs);
 /// Offset of `c_p->sig_qs.first` from `c_p`.
-pub const PROCESS_SIGQ_FIRST_OFFSET: usize = PROCESS_SIGQ_OFFSET + MsgQList::FIRST_OFFSET;
+pub const PROCESS_SIGQ_FIRST_OFFSET: usize =
+    PROCESS_SIGQ_OFFSET + std::mem::offset_of!(arinsal_term::ErtsSignalPrivQueues, first);
 /// Offset of `c_p->sig_qs.last` from `c_p`.
-pub const PROCESS_SIGQ_LAST_OFFSET: usize = PROCESS_SIGQ_OFFSET + MsgQList::LAST_OFFSET;
+pub const PROCESS_SIGQ_LAST_OFFSET: usize =
+    PROCESS_SIGQ_OFFSET + std::mem::offset_of!(arinsal_term::ErtsSignalPrivQueues, last);
 /// Offset of `c_p->sig_qs.save` from `c_p`.
-pub const PROCESS_SIGQ_SAVE_OFFSET: usize = PROCESS_SIGQ_OFFSET + MsgQList::SAVE_OFFSET;
+pub const PROCESS_SIGQ_SAVE_OFFSET: usize =
+    PROCESS_SIGQ_OFFSET + std::mem::offset_of!(arinsal_term::ErtsSignalPrivQueues, save);
 /// Offset of `c_p->sig_qs.mq_len` from `c_p`.
-pub const PROCESS_SIGQ_MQ_LEN_OFFSET: usize = PROCESS_SIGQ_OFFSET + MsgQList::LEN_OFFSET;
+pub const PROCESS_SIGQ_MQ_LEN_OFFSET: usize =
+    PROCESS_SIGQ_OFFSET + std::mem::offset_of!(arinsal_term::ErtsSignalPrivQueues, mq_len);
 /// Offset of `c_p->sig_qs.cont` (the first signal of the middle queue) from `c_p`.
-pub const PROCESS_SIGQ_CONT_OFFSET: usize = std::mem::offset_of!(crate::Process, sig_cont)
-    + arinsal_sched::SignalQueue::<arinsal_sched::Event<Message>>::FIRST_OFFSET;
+pub const PROCESS_SIGQ_CONT_OFFSET: usize =
+    PROCESS_SIGQ_OFFSET + std::mem::offset_of!(arinsal_term::ErtsSignalPrivQueues, cont);
 /// `offsetof(ErtsMessage, m[0])`: the term of a message in its queue node.
 // Port of erts/emulator/beam/erl_message.h (`ErtsMessage.m[0]`), OTP-29.1.1.
 pub const ERTS_MESSAGE_TERM_OFFSET: usize = MESSAGE_TERM_OFFSET;
@@ -112,6 +113,10 @@ const _: () = assert!(
     PROCESS_SIGQ_LAST_OFFSET == PROCESS_SIGQ_FIRST_OFFSET + 8
         && PROCESS_SIGQ_SAVE_OFFSET == PROCESS_SIGQ_FIRST_OFFSET + 16
         && PROCESS_SIGQ_MQ_LEN_OFFSET == PROCESS_SIGQ_FIRST_OFFSET + 24
+        && PROCESS_SIGQ_SAVE_OFFSET == 328
+        && PROCESS_SIGQ_CONT_OFFSET == 344
+        && PROCESS_STATE_OFFSET == 624
+        && PROCESS_DEF_ARG_REG5_OFFSET == 184
 );
 
 const _: () = assert!(std::mem::offset_of!(arinsal_term::ProcessHeap, abi) == 0);

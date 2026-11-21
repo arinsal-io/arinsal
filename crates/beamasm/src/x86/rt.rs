@@ -786,10 +786,6 @@ unsafe extern "C" {
     /// `Uint erts_system_monitor_long_schedule` (erl_process.h): the lowest long_schedule
     /// limit, 0 when off.
     pub safe static erts_system_monitor_long_schedule: u64;
-    /// `int arinsal_slice_step(Process *c_p)`: the Rust slice of `c_p` after schedule-in;
-    /// nonzero when `process_main` jumps to `c_p->i`. Deviation (Step D, see
-    /// `x86::process_main`): erts has no such call.
-    pub fn arinsal_slice_step(c_p: *mut crate::ProcessHeader) -> i32;
 }
 
 #[cfg(test)]
@@ -1249,12 +1245,6 @@ mod tests {
     /// Fixture for the VM's `erts_system_monitor_long_schedule`: long_schedule off.
     #[unsafe(no_mangle)]
     static erts_system_monitor_long_schedule: u64 = 0;
-    /// The slice of a test job is its one native entry: `process_main` enters it at
-    /// schedule-in.
-    #[unsafe(no_mangle)]
-    extern "C" fn arinsal_slice_step(_: *mut crate::ProcessHeader) -> i32 {
-        1
-    }
     #[unsafe(no_mangle)]
     extern "C" fn erts_schedule(
         _: *mut c_void,

@@ -92,19 +92,15 @@ fn yielding_map_bifs_match_otp_29() {
         similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term), "{function}");
     }
 
-    // erts_qsort seeds its pivot selection from scheduler-local random state and the
-    // input array address (`utils.c:3681-3688`, called by `erl_map.c:777`), so map
-    // constructor yields vary between otherwise equal OTP runs. Separate OTP runs of
-    // this workload have differed by three trace-outs (12 versus 15). Use a fresh
-    // node per sample and widen the observed range by at least that qsort variation.
-    // Projection-only and merge counts do not use that randomized construction path.
-    let mut reference_counts = Vec::with_capacity(5);
-    for _ in 0..5 {
-        let sample_reference = RefErl::start().expect("start OTP trap-count sample node");
-        sample_reference
-            .load("maps_yield_diff", &beam)
-            .expect("load map differential module into sample node");
-        reference_counts.push(trap_counts(sample_reference.call(
+    // erts_qsort seeds its pivot from scheduler-local random state, the compare
+    // function pointer and the input array address (`utils.c:3681-3688`, called by
+    // `erl_map.c:777`), so constructor yields vary between otherwise equal OTP runs
+    // of this workload (from_list 12 or 13). Fifteen calls on one node are enough
+    // to see both values; five often miss one. Projection-only and merge counts do
+    // not use that randomized construction path.
+    let mut reference_counts = Vec::with_capacity(15);
+    for _ in 0..15 {
+        reference_counts.push(trap_counts(reference.call(
             "maps_yield_diff",
             "trap_count",
             &[],
@@ -124,6 +120,7 @@ fn yielding_map_bifs_match_otp_29() {
         .eval_scheduled("maps_yield_diff", "trap_count", &[], 2)
         .unwrap_or_else(|error| panic!("trap_count: {error}"));
     let actual_counts = trap_counts(CallResult::Ok(actual.term));
+    eprintln!("maps_yield trap_count: OTP samples {reference_counts:?}; Arinsal {actual_counts:?}");
     for index in [0, 1, 2, 4] {
         let low = reference_counts
             .iter()
@@ -135,13 +132,9 @@ fn yielding_map_bifs_match_otp_29() {
             .map(|counts| counts[index])
             .max()
             .unwrap();
-        let qsort_variation = (high - low).max(3);
-        let lower_bound = low - qsort_variation;
-        let upper_bound = high + qsort_variation;
         assert!(
-            (lower_bound..=upper_bound).contains(&actual_counts[index]),
-            "qsort-affected OTP trap count at {index} was {low}..={high} over five runs; \
-             widened by qsort variation {qsort_variation} to {lower_bound}..={upper_bound}, \
+            (low..=high).contains(&actual_counts[index]),
+            "qsort-affected OTP trap count at {index} was {low}..={high} over fifteen runs; \
              Arinsal was {} (samples {reference_counts:?})",
             actual_counts[index]
         );
@@ -167,6 +160,6 @@ fn trap_counts(result: CallResult) -> Vec<i64> {
             other => panic!("trap_count returned a non-integer: {other:?}"),
         })
         .collect::<Vec<_>>();
-    assert_eq!(counts.len(), 7, "trap_count returned an unexpected shape");
+    similar_asserts::assert_eq!(counts.len(), 7, "trap_count returned an unexpected shape");
     counts
 }

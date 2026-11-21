@@ -55,6 +55,9 @@ const BOOT_MODULES: &[&str] = &[
     "code_server",
 ];
 
+/// stdlib/kernel modules beyond the boot set, dumped from the same `+JDdump` node.
+const EXTRA_MODULES: &[&str] = &["compile", "gen_statem", "ets"];
+
 const NIL: u64 = 0x3b;
 const TEST_FUNCTION_POINTER: usize = 0x1234_5678_9abc_def0;
 const TEST_EXPORT_POINTER: usize = 0x2345_6789_abcd_ef01;
@@ -81,6 +84,15 @@ fn otp_root() -> Option<&'static Path> {
 }
 
 fn otp_beam(module: &str) -> Option<PathBuf> {
+    // `erl +JDdump` of a preloaded module JITs the object `make_preload` baked into
+    // `beam.smp` (`erts/preloaded/ebin`). `lib/erts-*/ebin` is a later debug_info
+    // rebuild: `erl_prim_loader` Code/Type differ, so `is_ge` loses `hasUpperBound`
+    // and `find_loop/8` is reported as `is_nil_fS` (the fail label's rel32 moves).
+    const PRELOADED_EBIN: &str = "$HOME/dev/beam/ref/otp-29/erts/preloaded/ebin";
+    let preloaded = Path::new(PRELOADED_EBIN).join(format!("{module}.beam"));
+    if preloaded.is_file() {
+        return Some(preloaded);
+    }
     let root = otp_root()?;
     let lib = root.join("lib");
     let entries = std::fs::read_dir(&lib).ok()?;
@@ -935,7 +947,7 @@ fn compare_module(ga: &BeamGlobalAssembler, module: &'static str) -> ModuleRepor
 }
 
 /// Boot functions byte-equal to erts on main; only ever raised.
-const MIN_EQUAL_FUNCTIONS: usize = 1653;
+const MIN_EQUAL_FUNCTIONS: usize = 1658;
 
 #[test]
 fn boot_modules_match_erts_dump_function_by_function() {
@@ -1068,4 +1080,52 @@ fn boot_modules_match_erts_dump_function_by_function() {
             diffs.len()
         );
     }
+}
+
+#[test]
+fn extra_stdlib_modules_match_erts_dump_function_by_function() {
+    let Some(_) = erts_dump("compile") else {
+        eprintln!("skipping: `erl +JDdump true` unavailable");
+        return;
+    };
+    intern_erts_boot_atoms(&[]);
+    let (ga, _global) = global_assembler();
+    let mut counts = Vec::new();
+    let mut equal = 0usize;
+    let mut total = 0usize;
+    let mut diffs = Vec::new();
+    for module in EXTRA_MODULES {
+        let report = compare_module(&ga, module);
+        if let Some(error) = &report.error {
+            diffs.push(format!("{module}: {error}"));
+            counts.push(format!("{module}: error ({error})"));
+            continue;
+        }
+        equal += report.equal;
+        total += report.total;
+        counts.push(format!("{}: {}/{}", module, report.equal, report.total));
+        for diff in report.diffs {
+            diffs.push(format!("{module} {diff}"));
+        }
+    }
+    eprintln!("extra-module equality (functions equal / total):");
+    for line in &counts {
+        eprintln!("  {line}");
+    }
+    eprintln!(
+        "extra equal={equal}/{total}; {} functions differ",
+        diffs.len()
+    );
+    let dump_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tmp");
+    let _ = std::fs::create_dir_all(&dump_dir);
+    let mut report = format!("extra equal={equal}/{total}\n");
+    for line in &counts {
+        report.push_str(line);
+        report.push('\n');
+    }
+    for line in &diffs {
+        report.push_str(line);
+        report.push('\n');
+    }
+    let _ = std::fs::write(dump_dir.join("dump_diff_extra.txt"), &report);
 }

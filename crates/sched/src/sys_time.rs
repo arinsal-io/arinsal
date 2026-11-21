@@ -22,6 +22,18 @@ pub fn erts_sys_perf_counter_unit() -> u64 {
     crate::raw::sys_time::perf_counter_unit()
 }
 
+/// `ETHR_X86_RUNTIME_CONF_HAVE_SSE2__` after `x86_init`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn ethr_x86_have_sse2() -> bool {
+    crate::raw::sys_time::ethr_x86_conf().have_sse2
+}
+
+/// `ETHR_X86_RUNTIME_CONF_HAVE_DW_CMPXCHG__` after `x86_init` (`cmpxchg16b`).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn ethr_x86_have_dw_cmpxchg() -> bool {
+    crate::raw::sys_time::ethr_x86_conf().have_dw_cmpxchg
+}
+
 /// Initialize the system time provider on platforms whose provider is static.
 #[cfg(not(target_os = "linux"))]
 pub fn initialize() {}

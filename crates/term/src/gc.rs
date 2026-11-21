@@ -309,10 +309,10 @@ fn rebase_binref_chains(
             address
         }
     };
+    heap.abi.off_heap.first = rebase(heap.abi.off_heap.first);
     let Some(owners) = heap.owners.as_mut() else {
         return;
     };
-    owners.off_heap_first = rebase(owners.off_heap_first);
     owners.wrt_bins = rebase(owners.wrt_bins);
     for &old_node in nodes {
         let node = rebase(old_node) as *mut u64;
@@ -803,8 +803,8 @@ impl Copier<'_> {
     /// Sweep the refc list, then the separate writable list, before releasing from-space.
     // Port of erts/emulator/beam/erl_gc.c:2996-3289 (sweep_off_heap), OTP-29.1.1.
     fn sweep_off_heap(&mut self) {
-        let (refc_head, writable_head) = self.from.owners.chain_heads();
-        if refc_head == 0 && writable_head == 0 && !self.to.owners.is_allocated() {
+        let (refc_head, writable_head) = (self.to.abi.off_heap.first, self.from.owners.wrt_bins);
+        if refc_head == 0 && writable_head == 0 && !self.to.has_off_heap_state() {
             return;
         }
         let old_block = if self.major {
@@ -818,17 +818,13 @@ impl Copier<'_> {
         };
         let refc = self.sweep_off_heap_list(refc_head, false, old_block);
         let writable = self.sweep_off_heap_list(writable_head, true, old_block);
+        self.to.abi.off_heap.first = refc;
         if let Some(owners) = self.from.owners.as_mut() {
-            owners.off_heap_first = 0;
             owners.wrt_bins = 0;
         }
-        if refc != 0 || writable != 0 {
-            let owners = &mut *self.to.owners;
-            owners.off_heap_first = refc;
-            owners.wrt_bins = writable;
-        }
-        if self.to.owners.is_allocated() {
-            self.to.owners.overhead = self.to.bin_vheap;
+        self.to.owners.wrt_bins = writable;
+        if self.to.has_off_heap_state() {
+            self.to.abi.off_heap.overhead = self.to.bin_vheap;
         }
     }
 }
@@ -1615,7 +1611,7 @@ impl ProcessHeap {
             ranges
         };
         // `erl_gc.c:3285` sizes the old virtual heap from MSO(p).overhead before sweep_off_heap.
-        let off_heap_overhead = self.owners.overhead();
+        let off_heap_overhead = self.abi.off_heap.overhead;
         let major = self.collection_is_major() || self.minor_attempt_fails(mature_words);
         let stack = self.stack_words();
         let source_words = self.htop_index() + fragments;
@@ -1838,8 +1834,11 @@ impl ProcessHeap {
             let pre_overhead = self.bin_vheap;
             msgq.move_msgs_to_heap(self);
             if pre_overhead != self.bin_vheap {
-                self.bin_vheap_size =
-                    next_vheap_size(self.bin_vheap, self.bin_vheap_size, self.owners.vheap_min());
+                self.abi.bin_vheap_sz = next_vheap_size(
+                    self.bin_vheap,
+                    self.abi.bin_vheap_sz,
+                    self.owners.vheap_min(),
+                );
             }
         }
         // erts resize_new_heap offsets the on-heap queue with the rest of the root set.
@@ -1880,7 +1879,7 @@ impl ProcessHeap {
             ),
         };
         // Port of erts/emulator/beam/erl_gc.c:3284-3289 (sweep_off_heap), OTP-29.1.1.
-        if major && self.owners.is_allocated() {
+        if major && self.has_off_heap_state() {
             self.owners.vheap.old = 0;
             self.owners.vheap.old_size = next_vheap_size(
                 off_heap_overhead,
@@ -1888,8 +1887,11 @@ impl ProcessHeap {
                 self.owners.vheap_min(),
             );
         }
-        self.bin_vheap_size =
-            next_vheap_size(self.bin_vheap, self.bin_vheap_size, self.owners.vheap_min());
+        self.abi.bin_vheap_sz = next_vheap_size(
+            self.bin_vheap,
+            self.abi.bin_vheap_sz,
+            self.owners.vheap_min(),
+        );
         crate::validate::check_heap_bits_if_active(self, "after collection");
         stats
     }
@@ -2151,7 +2153,7 @@ impl ProcessHeap {
             return;
         }
         let prev_heap = self.words.as_ptr() as usize;
-        let mut binref_nodes = binref_chain_nodes(self.owners.off_heap_first);
+        let mut binref_nodes = binref_chain_nodes(self.abi.off_heap.first);
         if self.owners.wrt_bins != 0 {
             binref_nodes.extend(binref_chain_nodes(self.owners.wrt_bins));
         }
@@ -2657,8 +2659,8 @@ mod tests {
         heap.collect(&mut [], &mut [], 0);
 
         assert!(!heap.collection_is_major());
-        similar_asserts::assert_eq!(heap.owners.chain_heads(), (0, 0));
-        similar_asserts::assert_eq!(heap.owners.overhead(), 0);
+        similar_asserts::assert_eq!((heap.abi.off_heap.first, heap.owners.wrt_bins), (0, 0));
+        similar_asserts::assert_eq!(heap.abi.off_heap.overhead, 0);
     }
 
     #[test]

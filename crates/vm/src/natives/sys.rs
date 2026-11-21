@@ -2717,7 +2717,7 @@ fn max_integer(process: &mut Process) -> Result<Term, VmError> {
         .map_err(|_| badarg())
 }
 
-// Port of erts/emulator/beam/erl_bif_info.c:5487 (erts_get_ethread_info), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_bif_info.c:5484 (erts_get_ethread_info), OTP-29.1.1.
 fn ethread_info(process: &mut Process) -> Result<Term, VmError> {
     use arinsal_etf::OwnedTerm as O;
 
@@ -2730,73 +2730,126 @@ fn ethread_info(process: &mut Process) -> Result<Term, VmError> {
     fn string(value: &str) -> O {
         list(value.bytes().map(|byte| O::Int(i64::from(byte))).collect())
     }
+    /// `erts_bld_cons` of `ethr_native_*_ops()`: the C array is consed so the last HAVE
+    /// name is the head of the Erlang list.
+    fn ops_list(prefix: &str, ops_c_order: &[&str]) -> O {
+        list(
+            ops_c_order
+                .iter()
+                .rev()
+                .map(|operation| string(&format!("{prefix}{operation}()")))
+                .collect(),
+        )
+    }
     fn atomic_entry(label: &str, width: &str, name: &str, operations: &[&str]) -> O {
         O::Tuple(vec![
             string(label),
             string(name),
-            list(
-                operations
-                    .iter()
-                    .map(|operation| string(&format!("ethr_native_atomic{width}_{operation}()")))
-                    .collect(),
-            ),
+            ops_list(&format!("ethr_native_atomic{width}_"), operations),
         ])
     }
 
-    let bit_ops = [
-        "or_retold_relb",
-        "or_retold_acqb",
-        "or_retold",
-        "and_retold_relb",
-        "and_retold_acqb",
-        "and_retold",
-        "read_acqb",
-        "read",
-        "add_return_relb",
-        "add_return_acqb",
-        "add_return",
-        "set_relb",
-        "set",
-        "cmpxchg_acqb",
-        "cmpxchg",
-    ];
-    let double_word_ops = [
-        "read_acqb",
-        "read",
-        "set_relb",
-        "set",
-        "cmpxchg_acqb",
-        "cmpxchg",
-    ];
-    let entries = vec![
-        atomic_entry(
-            "32-bit native atomics",
-            "32",
-            "gcc_atomic_and_sync_builtins",
-            &bit_ops,
-        ),
-        atomic_entry(
-            "64-bit native atomics",
-            "64",
-            "gcc_atomic_and_sync_builtins",
-            &bit_ops,
-        ),
-        O::Tuple(vec![
-            string("Double word native atomics"),
-            string("gcc_atomic_and_sync_builtins"),
-            list(
-                double_word_ops
-                    .iter()
-                    .map(|operation| string(&format!("ethr_native_su_dw_atomic_{operation}()")))
-                    .collect(),
+    // Native-atomic impl selected the way `ethread.h` includes a backend (OTP-29.1.1):
+    // unless `ETHR_PREFER_GCC_NATIVE_IMPLS`, x86_64 takes `x86_64/ethread.h` → `i386/ethread.h`;
+    // other arches take `gcc/ethread.h`.
+    #[cfg(target_arch = "x86_64")]
+    let entries = {
+        // i386/atomic.h HAVE_* names, in `ethr_atomics.c` `native_atomic32_ops` order.
+        const I386_ATOMIC_OPS: &[&str] = &[
+            "cmpxchg_mb",
+            "xchg_mb",
+            "set",
+            "set_relb",
+            "set_mb",
+            "add_return_mb",
+            "read",
+            "add_mb",
+            "inc_mb",
+            "dec_mb",
+        ];
+        // i386/ethr_dw_atomic.h: only `ETHR_HAVE_ETHR_NATIVE_DW_ATOMIC_CMPXCHG_MB`.
+        // su_dw read/set exist only when `ETHR_SIZEOF_PTR == 4`.
+        const I386_DW_OPS: &[&str] = &["cmpxchg_mb"];
+        let have_dw = arinsal_sched::sys_time::ethr_x86_have_dw_cmpxchg();
+        let sse2 = if arinsal_sched::sys_time::ethr_x86_have_sse2() {
+            "yes"
+        } else {
+            "no"
+        };
+        // `erts_get_ethread_info` conses from the tail: membar tuples first, then
+        // rw-spinlocks, spinlocks, DW, 64-bit, 32-bit. Display order is the reverse.
+        vec![
+            atomic_entry("32-bit native atomics", "32", "ethread", I386_ATOMIC_OPS),
+            atomic_entry("64-bit native atomics", "64", "ethread", I386_ATOMIC_OPS),
+            O::Tuple(vec![
+                string("Double word native atomics"),
+                string(if have_dw { "ethread" } else { "no" }),
+                if have_dw {
+                    ops_list("ethr_native_dw_atomic_", I386_DW_OPS)
+                } else {
+                    list(Vec::new())
+                },
+            ]),
+            O::Tuple(vec![string("Native spinlocks"), string("ethread")]),
+            O::Tuple(vec![string("Native rw-spinlocks"), string("ethread")]),
+            // ETHR_X86_MEMBAR_H__: `ETHR_X86_OUT_OF_ORDER` is undefined by default.
+            O::Tuple(vec![string("x86_64 OOO"), string("no")]),
+            O::Tuple(vec![string("sse2"), string(sse2)]),
+        ]
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let entries = {
+        // gcc/ethr_atomic.h HAVE_* names, in `ethr_atomics.c` array order, cons-reversed.
+        const GCC_ATOMIC_OPS: &[&str] = &[
+            "cmpxchg",
+            "cmpxchg_acqb",
+            "set",
+            "set_relb",
+            "add_return",
+            "add_return_acqb",
+            "add_return_relb",
+            "read",
+            "read_acqb",
+            "and_retold",
+            "and_retold_acqb",
+            "and_retold_relb",
+            "or_retold",
+            "or_retold_acqb",
+            "or_retold_relb",
+        ];
+        const GCC_SU_DW_OPS: &[&str] = &[
+            "cmpxchg",
+            "cmpxchg_acqb",
+            "set",
+            "set_relb",
+            "read",
+            "read_acqb",
+        ];
+        vec![
+            atomic_entry(
+                "32-bit native atomics",
+                "32",
+                "gcc_atomic_and_sync_builtins",
+                GCC_ATOMIC_OPS,
             ),
-        ]),
-        O::Tuple(vec![string("Native spinlocks"), string("native-atomics")]),
-        O::Tuple(vec![
-            string("Native rw-spinlocks"),
-            string("native-atomics"),
-        ]),
-    ];
+            atomic_entry(
+                "64-bit native atomics",
+                "64",
+                "gcc_atomic_and_sync_builtins",
+                GCC_ATOMIC_OPS,
+            ),
+            O::Tuple(vec![
+                string("Double word native atomics"),
+                string("gcc_atomic_and_sync_builtins"),
+                ops_list("ethr_native_su_dw_atomic_", GCC_SU_DW_OPS),
+            ]),
+            O::Tuple(vec![string("Native spinlocks"), string("native-atomics")]),
+            O::Tuple(vec![
+                string("Native rw-spinlocks"),
+                string("native-atomics"),
+            ]),
+        ]
+    };
     arinsal_term::from_owned(
         &list(entries),
         &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
@@ -3187,7 +3240,13 @@ pub(crate) fn system_info_topology_item(
         return None;
     };
     match (name.as_str(), kind.as_str()) {
-        ("wordsize", "internal" | "external") => Some(Ok(Term::small(8).unwrap())),
+        // Port of erts/emulator/beam/erl_bif_info.c:2520-2526 (`sizeof(Eterm)` / `sizeof(UWord)`).
+        ("wordsize", "internal") => {
+            Some(Ok(Term::small(std::mem::size_of::<Term>() as i64).unwrap()))
+        }
+        ("wordsize", "external") => {
+            Some(Ok(Term::small(std::mem::size_of::<usize>() as i64).unwrap()))
+        }
         ("wordsize", _) => Some(Err(badarg())),
         ("cpu_topology", "detected") => Some(detected_cpu_topology_info(process)),
         ("cpu_topology", "defined") => Some(defined_cpu_topology_info(process)),
@@ -6106,6 +6165,15 @@ mod tests {
             &[],
             "{[erlang:system_info({allocator,A}) || A <- [temp_alloc,sl_alloc,std_alloc,ll_alloc,eheap_alloc,ets_alloc,fix_alloc,literal_alloc,binary_alloc,driver_alloc]],erlang:system_info(allocator),erlang:system_info(alloc_util_allocators)}",
         );
+        // Both reference runs come before the node boots: the runtime ignores SIGCHLD as erts
+        // does (sys.c erts_sys_unix_later_init), so a child spawned afterwards cannot be waited.
+        let flagged_output = reference_term(
+            &[
+                "+S", "2:2", "+MHsbct", "100", "+MSas", "ageffcbf", "+MEacul", "75", "+MBatags",
+                "true", "+MHt", "false", "+MHt", "true", "+MMmcs", "5",
+            ],
+            "{[erlang:system_info({allocator,A}) || A <- [eheap_alloc,sl_alloc,ets_alloc,binary_alloc]],erlang:system_info({allocator,mseg_alloc}),erlang:system_info(allocator)}",
+        );
         let O::Tuple(default_values) = &default_output else {
             panic!("OTP default allocator query was not a tuple");
         };
@@ -6289,13 +6357,7 @@ mod tests {
         }
 
         let names = ["eheap_alloc", "sl_alloc", "ets_alloc", "binary_alloc"];
-        let expected = reference_term(
-            &[
-                "+S", "2:2", "+MHsbct", "100", "+MSas", "ageffcbf", "+MEacul", "75", "+MBatags",
-                "true", "+MHt", "false", "+MHt", "true", "+MMmcs", "5",
-            ],
-            "{[erlang:system_info({allocator,A}) || A <- [eheap_alloc,sl_alloc,ets_alloc,binary_alloc]],erlang:system_info({allocator,mseg_alloc}),erlang:system_info(allocator)}",
-        );
+        let expected = flagged_output;
         let mut actual_infos = Vec::new();
         let active = arinsal_args::ActiveAllocatorOptions {
             schedulers: Some(2),
