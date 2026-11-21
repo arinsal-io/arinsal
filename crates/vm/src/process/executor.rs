@@ -460,6 +460,33 @@ impl Process {
         self.gc_live = 3;
         self.heap.abi.arity = 3;
         self.initial_mfa = Some((module, function, arity));
+        self.erl_create_process_stack()?;
         self.set_run_process_entry()
+    }
+
+    /// The stack of a new process: `p->stop[0] = make_cp(beam_normal_exit)`, the return
+    /// address of its first function (ERTS_FRAME_LAYOUT_RA).
+    // Port of erts/emulator/beam/erl_process.c:12598-12620 (erl_create_process), OTP-29.1.1.
+    // arm's Rust process_main still gives the first call the exit bridge as LR instead.
+    pub(crate) fn erl_create_process_stack(&mut self) -> Result<(), VmError> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            debug_assert_eq!(
+                self.heap.stack_words(),
+                0,
+                "a new process has an empty stack"
+            );
+            if !self.heap.reserve_stack(1)
+                || !self.heap.stack_set(
+                    0,
+                    crate::proc_create::native_continuation_term(
+                        crate::beam_jit_main::beam_normal_exit(),
+                    ),
+                )
+            {
+                return Err(VmError::Unsupported("new process stack".into()));
+            }
+        }
+        Ok(())
     }
 }

@@ -6,7 +6,7 @@ use arinsal_term::{ErtsCodeMfa, Term, atoms};
 use arinsal_x64::buf::Label;
 use arinsal_x64::enc::{self, CondCode, Mem, byte_ptr, dword_ptr, qword_ptr};
 
-use crate::common::args::{ArgVal, Relation, memory_relation};
+use crate::common::args::{ArgVal, MAX_REG, Relation, memory_relation};
 
 use super::beam_asm::register::{
     ACTIVE_CODE_IX, ARG1, ARG1D, ARG2, ARG2D, ARG3, ARG4, ARG5, ARG5D, ARG6, C_P, E, FCALLS, HTOP,
@@ -607,6 +607,9 @@ impl BeamModuleAssembler {
             .map(|arg| arg.word().ok_or(AsmError::Operand("call_nif word")))
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
+        let current = self
+            .current_label()
+            .ok_or(AsmError::Operand("call_nif without current function"))?;
         let entry = self.asm.new_label();
         let dispatch = self.asm.new_label();
         self.asm.bind(entry)?;
@@ -617,9 +620,11 @@ impl BeamModuleAssembler {
             self.asm.a.embed_u64(word)?;
         }
         self.asm.bind(dispatch)?;
+        // ARG3 = the function's code (`lea ARG3, [current_label]`): call_nif_shared reads the
+        // ErtsNativeFunc words at fixed offsets past it.
         self.asm
             .a
-            .emit_rip_label(dispatch, |e| e.lea(ARG3, Mem::rip(0, 8)))?;
+            .emit_rip_label(current, |e| e.lea(ARG3, Mem::rip(0, 8)))?;
         let fragment = self.ga_get(GlobalLabels::CallNifYieldHelper)?;
         self.asm.pic_jmp(fragment)
     }
@@ -830,7 +835,7 @@ impl BeamModuleAssembler {
         src: ArgVal,
     ) -> Result<(), AsmError> {
         let live = live.word().ok_or(AsmError::Operand("length live count"))? as u32;
-        assert!(live < 1024);
+        assert!(live <= MAX_REG);
         let state = get_x_ref(live, 8);
         self.mov_arg_to_mem(state, src, ARG1)?;
         self.asm

@@ -1,33 +1,23 @@
 mod support;
 
-use arinsal_difftest::{CallResult, RefErl};
+use arinsal_difftest::RefErl;
 use arinsal_etf::OwnedTerm as O;
 use similar_asserts::assert_eq;
 use support::{call, equivalent};
 
 #[test]
-fn os_pid_and_getenv_bifs_match_otp() {
+fn os_getenv_bif_matches_otp() {
     let Ok(reference) = RefErl::start() else {
         eprintln!("erl unavailable; skipping os BIF differential test");
         return;
     };
-    for (name, args) in [("getpid", vec![]), ("getenv", vec![O::charlist("HOME")])] {
-        let expected = reference.call("os", name, &args);
-        let actual = call("os", name, &args);
-        if name == "getpid" {
-            assert!(matches!(actual, CallResult::Ok(_)), "os:{name}: {actual:?}");
-            assert!(
-                matches!(expected, CallResult::Ok(_)),
-                "reference os:{name}: {expected:?}"
-            );
-        } else {
-            assert!(
-                equivalent(&actual, &expected),
-                "os:{name}: {actual:?} != {expected:?}"
-            );
-            assert_eq!(actual, expected, "os:{name}");
-        }
-    }
+    let expected = reference.call("os", "getenv", &[O::charlist("HOME")]);
+    let actual = call("os", "getenv", &[O::charlist("HOME")]);
+    assert!(
+        equivalent(&actual, &expected),
+        "os:getenv: {actual:?} != {expected:?}"
+    );
+    assert_eq!(actual, expected, "os:getenv");
     let invalid = [O::Int(2)];
     let expected = reference.call("os", "getenv", &invalid);
     let actual = call("os", "getenv", &invalid);

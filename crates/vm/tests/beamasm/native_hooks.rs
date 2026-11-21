@@ -19,7 +19,7 @@ fn run(
     asm.emit_i_func_label(1).unwrap();
     // Fragment calls clobber LR; keep the return address in scratch memory (a stack word
     // would be scanned by the GC cases).
-    let cp_slot = std::mem::offset_of!(SchedulerRegisters, tmp_mem) as u32 + 7 * 8;
+    let cp_slot = std::mem::offset_of!(SchedulerRegisters, extra_tmp) as u32 + 2 * 8;
     asm.emit_raw(|e| e.str_uoff(Gpr::x(30), Gpr::x(19), cp_slot))
         .unwrap();
     emit(&mut asm);

@@ -3292,15 +3292,37 @@ mod tests {
                     .unwrap_or_else(|error| panic!("{op} arg {arg:?}: {error:?}"))
             })
             .collect::<Vec<_>>();
+        if module == "prim_file" {
+            return to_owned(prim_file_call(alloc.0, op, &terms)).unwrap();
+        }
         let mut state = arinsal_bifs::BifState::default();
         let mut ctx = Ctx::new(&mut alloc, &mut state);
-        let entry = if module == "prim_file" {
-            arinsal_nif_file::lookup(module, op, args.len() as u8)
-        } else {
-            crate::lookup(module, op, args.len() as u8)
-        }
-        .unwrap();
+        let entry = crate::lookup(module, op, args.len() as u8).unwrap();
         to_owned(entry(&mut ctx, &terms).unwrap()).unwrap()
+    }
+    /// `prim_file:op(terms...)` through the static `prim_file` NIF library.
+    fn prim_file_call(
+        heap: &mut ProcessHeap,
+        op: &str,
+        terms: &[arinsal_term::Term],
+    ) -> arinsal_term::Term {
+        static LIBRARY: std::sync::OnceLock<arinsal_nif::NifLibrary> = std::sync::OnceLock::new();
+        let library = LIBRARY.get_or_init(|| {
+            let library =
+                arinsal_nif::static_nif_image(arinsal_nif_file::prim_file_nif_init(), "prim_file")
+                    .unwrap()
+                    .commit(arinsal_term::Term::NIL)
+                    .unwrap();
+            library.commit_standalone_types();
+            library
+        });
+        let function = (0..)
+            .map_while(|index| library.function(index))
+            .find(|function| function.name == op && function.arity as usize == terms.len())
+            .unwrap();
+        let result = function.call(heap, terms);
+        assert!(!result.is_non_value(), "prim_file:{op} raised");
+        result
     }
     fn open_socket(domain: &str, kind: &str, protocol: i64) -> O {
         result(invoke(

@@ -56,21 +56,29 @@ pub(crate) extern "C" fn erts_internal_trace_session_destroy_1(
     i: u64,
 ) -> u64 {
     crate::natives::bif::bif_sched(c_p, reg, i, |vm, process, ctx, [session_term]| {
-        crate::natives::proc::with_code_mod_permission(vm, process, ctx, |vm, process, _| {
-            let session =
-                crate::natives::proc::trace_session_id(process, session_term).ok_or_else(badarg)?;
-            let destroyed = crate::trace::destroy_session(process, session);
-            if destroyed {
-                crate::natives::erts_debug::session_destroyed(process, session_term);
-                crate::trace_bp::clear_session(process, session);
-                vm.refresh_all_trace_breakpoints(process);
-            }
-            Ok(Term::atom(if destroyed {
-                atoms::TRUE
-            } else {
-                atoms::FALSE
-            }))
-        })
+        let bif = "erts_internal:trace_session_destroy/1";
+        crate::natives::proc::with_code_mod_permission(
+            vm,
+            process,
+            ctx,
+            bif,
+            &[session_term],
+            |vm, process, _| {
+                let session = crate::natives::proc::trace_session_id(process, session_term)
+                    .ok_or_else(badarg)?;
+                let destroyed = crate::trace::destroy_session(process, session);
+                if destroyed {
+                    crate::natives::erts_debug::session_destroyed(process, session_term);
+                    crate::trace_bp::clear_session(process, session);
+                    vm.refresh_all_trace_breakpoints(process);
+                }
+                Ok(Term::atom(if destroyed {
+                    atoms::TRUE
+                } else {
+                    atoms::FALSE
+                }))
+            },
+        )
     })
 }
 
@@ -78,9 +86,15 @@ pub(crate) extern "C" fn erts_internal_trace_session_destroy_1(
 // Port of erts/emulator/beam/erl_bif_trace.c:1386 (trace_info_2), OTP-29.1.1.
 pub(crate) extern "C" fn trace_info_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     crate::natives::bif::bif_sched(c_p, reg, i, |_vm, process, ctx, [spec, item]| {
-        crate::natives::proc::with_code_mod_permission(_vm, process, ctx, |_vm, process, ctx| {
-            crate::natives::proc::trace_info(process, ctx, spec, item)
-        })
+        let (bif, a) = ("erlang:trace_info/2", [spec, item]);
+        crate::natives::proc::with_code_mod_permission(
+            _vm,
+            process,
+            ctx,
+            bif,
+            &a,
+            |_vm, process, ctx| crate::natives::proc::trace_info(process, ctx, spec, item),
+        )
     })
 }
 
@@ -92,14 +106,124 @@ pub(crate) extern "C" fn erts_internal_trace_info_3(
     i: u64,
 ) -> u64 {
     crate::natives::bif::bif_sched(c_p, reg, i, |_vm, process, ctx, [session, spec, item]| {
-        crate::natives::proc::with_code_mod_permission(_vm, process, ctx, |_vm, process, ctx| {
-            let session = if atom_name(session).as_deref() == Some("any") {
-                0
-            } else {
-                crate::natives::proc::trace_session_id(process, session).ok_or_else(badarg)?
-            };
-            crate::natives::proc::trace_session_info(process, ctx, session, spec, item)
-        })
+        let (bif, a) = ("erts_internal:trace_info/3", [session, spec, item]);
+        crate::natives::proc::with_code_mod_permission(
+            _vm,
+            process,
+            ctx,
+            bif,
+            &a,
+            |_vm, process, ctx| {
+                let session = if atom_name(session).as_deref() == Some("any") {
+                    0
+                } else {
+                    crate::natives::proc::trace_session_id(process, session).ok_or_else(badarg)?
+                };
+                crate::natives::proc::trace_session_info(process, ctx, session, spec, item)
+            },
+        )
+    })
+}
+
+/// `erts_internal:trace/3` seizes code-modification permission or traps to this export.
+// Port of erts/emulator/beam/erl_bif_trace.c:889-896 (erts_internal_trace_3), OTP-29.1.1.
+pub(crate) extern "C" fn erts_internal_trace_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    trace_with_code_permission(
+        c_p,
+        reg,
+        i,
+        "erts_internal:trace/3",
+        |vm, process, ctx, [spec, how, flags]| {
+            crate::natives::proc::trace(vm, process, ctx, 0, spec, how, flags)
+        },
+    )
+}
+
+/// `erts_internal:trace/4` resolves its session after acquiring code-modification permission.
+// Port of erts/emulator/beam/erl_bif_trace.c:899-918 (erts_internal_trace_4), OTP-29.1.1.
+pub(crate) extern "C" fn erts_internal_trace_4(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    trace_with_code_permission(
+        c_p,
+        reg,
+        i,
+        "erts_internal:trace/4",
+        |vm, process, ctx, [session, spec, how, flags]| {
+            let session =
+                crate::natives::proc::trace_session_id(process, session).ok_or_else(badarg)?;
+            crate::natives::proc::trace(vm, process, ctx, session, spec, how, flags)
+        },
+    )
+}
+
+/// `erts_internal:trace_pattern/3` seizes code-modification permission or traps to this export.
+// Port of erts/emulator/beam/erl_bif_trace.c:303-311 (erts_internal_trace_pattern_3), OTP-29.1.1.
+pub(crate) extern "C" fn erts_internal_trace_pattern_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    trace_with_code_permission(
+        c_p,
+        reg,
+        i,
+        "erts_internal:trace_pattern/3",
+        |vm, process, ctx, [spec, pattern, flags]| {
+            crate::natives::proc::trace_pattern(vm, process, ctx, 0, spec, pattern, flags)
+        },
+    )
+}
+
+/// `erts_internal:trace_pattern/4` releases permission on an invalid session.
+// Port of erts/emulator/beam/erl_bif_trace.c:315-331 (erts_internal_trace_pattern_4), OTP-29.1.1.
+pub(crate) extern "C" fn erts_internal_trace_pattern_4(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    trace_with_code_permission(
+        c_p,
+        reg,
+        i,
+        "erts_internal:trace_pattern/4",
+        |vm, process, ctx, [session, spec, pattern, flags]| {
+            let session =
+                crate::natives::proc::trace_session_id(process, session).ok_or_else(badarg)?;
+            crate::natives::proc::trace_pattern(vm, process, ctx, session, spec, pattern, flags)
+        },
+    )
+}
+
+fn trace_with_code_permission<const N: usize>(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+    continuation: &'static str,
+    body: impl FnOnce(
+        &mut crate::Vm,
+        &mut Process,
+        &mut arinsal_sched::RunCtx<'_, crate::Process>,
+        [Term; N],
+    ) -> Result<Term, VmError>,
+) -> u64 {
+    crate::natives::bif::bif_sched(c_p, reg, i, |vm, process, ctx, args| {
+        // erl_bif_trace.c: `ERTS_BIF_YIELDn(BIF_TRAP_EXPORT(own), ...)` when the code
+        // modification permission is busy; done inside with_code_mod_permission.
+        crate::natives::proc::with_code_mod_permission(
+            vm,
+            process,
+            ctx,
+            continuation,
+            &args,
+            |vm, process, ctx| body(vm, process, ctx, args),
+        )
     })
 }
 

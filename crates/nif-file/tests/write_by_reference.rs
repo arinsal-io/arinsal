@@ -8,11 +8,12 @@ use std::os::fd::{IntoRawFd, OwnedFd};
 use std::sync::Arc;
 use std::time::Instant;
 
-use arinsal_bifs::{BifError, Ctx, ProcessHeapHandle};
+mod common;
 use arinsal_etf::OwnedTerm as O;
 use arinsal_term::{
     ExternalBinary, MagicBin, ProcessHeap, Term, TermBuilder, from_owned, to_owned,
 };
+use common::call_owned;
 
 const MIB: usize = 1024 * 1024;
 
@@ -24,28 +25,9 @@ fn atom(name: &str) -> O {
     O::atom(name)
 }
 
-fn nif(name: &str, arity: u8) -> arinsal_bifs::BifFn {
-    arinsal_nif_file::lookup("prim_file", name, arity).unwrap()
-}
-
-fn call_owned(heap: &mut ProcessHeap, name: &str, args: &[O]) -> Result<O, BifError> {
-    let mut alloc = ProcessHeapHandle(heap);
-    let terms = args
-        .iter()
-        .map(|a| from_owned(a, &mut alloc).unwrap())
-        .collect::<Vec<_>>();
-    let mut state = arinsal_bifs::BifState::default();
-    let mut ctx = Ctx::new(&mut alloc, &mut state);
-    nif(name, args.len() as u8)(&mut ctx, &terms).map(|value| to_owned(value).unwrap())
-}
-
 /// Call `name` with live terms.
 fn call_terms(heap: &mut ProcessHeap, name: &str, args: &[Term]) -> O {
-    let mut alloc = ProcessHeapHandle(heap);
-    let mut state = arinsal_bifs::BifState::default();
-    let mut ctx = Ctx::new(&mut alloc, &mut state);
-    let result = nif(name, args.len() as u8)(&mut ctx, args).unwrap();
-    to_owned(result).unwrap()
+    to_owned(common::call_terms(heap, name, args).unwrap()).unwrap()
 }
 
 fn open(heap: &mut ProcessHeap, path: &std::path::Path) -> O {
@@ -79,10 +61,10 @@ fn write_of_256_mib_refc_binary() {
     let handle = open(&mut heap, &file);
     let data = pattern(256 * MIB);
     let (handle_term, list, offset) = {
-        let mut alloc = ProcessHeapHandle(&mut heap);
-        let handle_term = from_owned(&handle, &mut alloc).unwrap();
-        let binary = TermBuilder::new(&mut alloc).binary(&data).unwrap();
-        let list = TermBuilder::new(&mut alloc)
+        let alloc = &mut heap;
+        let handle_term = from_owned(&handle, &mut *alloc).unwrap();
+        let binary = TermBuilder::new(&mut *alloc).binary(&data).unwrap();
+        let list = TermBuilder::new(&mut *alloc)
             .cons(binary, Term::NIL)
             .unwrap();
         let offset = Term::small(0).unwrap();
@@ -114,13 +96,13 @@ fn write_of_resource_binary_references_its_bytes() {
     let external =
         ExternalBinary::new::<ResourceBytes>(bytes.as_ptr(), bytes.len(), owner).unwrap();
     let (handle_term, list) = {
-        let mut alloc = ProcessHeapHandle(&mut heap);
-        let handle_term = from_owned(&handle, &mut alloc).unwrap();
-        let binary = TermBuilder::new(&mut alloc)
+        let alloc = &mut heap;
+        let handle_term = from_owned(&handle, &mut *alloc).unwrap();
+        let binary = TermBuilder::new(&mut *alloc)
             .external_binary(external)
             .unwrap();
-        let small = TermBuilder::new(&mut alloc).binary(b"tail").unwrap();
-        let mut builder = TermBuilder::new(&mut alloc);
+        let small = TermBuilder::new(&mut *alloc).binary(b"tail").unwrap();
+        let mut builder = TermBuilder::new(&mut *alloc);
         let rest = builder.cons(small, Term::NIL).unwrap();
         (handle_term, builder.cons(binary, rest).unwrap())
     };
@@ -167,15 +149,15 @@ fn partial_writes_continue_with_the_unwritten_remainder() {
     };
     let handle = parts[1].clone();
     let (handle_term, list) = {
-        let mut alloc = ProcessHeapHandle(&mut heap);
-        let handle_term = from_owned(&handle, &mut alloc).unwrap();
+        let alloc = &mut heap;
+        let handle_term = from_owned(&handle, &mut *alloc).unwrap();
         let binaries = segments
             .iter()
-            .map(|segment| TermBuilder::new(&mut alloc).binary(segment).unwrap())
+            .map(|segment| TermBuilder::new(&mut *alloc).binary(segment).unwrap())
             .collect::<Vec<_>>();
         let mut list = Term::NIL;
         for binary in binaries.into_iter().rev() {
-            list = TermBuilder::new(&mut alloc).cons(binary, list).unwrap();
+            list = TermBuilder::new(&mut *alloc).cons(binary, list).unwrap();
         }
         (handle_term, list)
     };
@@ -183,8 +165,8 @@ fn partial_writes_continue_with_the_unwritten_remainder() {
     assert_eq!(result, atom("ok"));
     // pwrite on a pipe fails like erts: {error, espipe}.
     let offset = {
-        let mut alloc = ProcessHeapHandle(&mut heap);
-        from_owned(&O::Int(0), &mut alloc).unwrap()
+        let alloc = &mut heap;
+        from_owned(&O::Int(0), &mut *alloc).unwrap()
     };
     let result = call_terms(&mut heap, "pwrite_nif", &[handle_term, offset, list]);
     assert_eq!(result, O::Tuple(vec![atom("error"), atom("espipe")]));

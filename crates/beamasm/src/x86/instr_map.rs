@@ -373,8 +373,7 @@ impl BeamModuleAssembler {
         self.asm.mov_imm(ARG4, args.len() as u64)?;
         self.embed_vararg_rodata(args, ARG5, super::beam_asm::CP_SIZE as u32)?;
         let fragment = self.ga_get(GlobalLabels::NewMapShared)?;
-        let target = self.resolve_fragment(fragment);
-        self.asm.fragment_call(target)?;
+        self.asm.fragment_call_abs(fragment)?;
         self.mov_arg_from_reg(dst, RET)
     }
 
@@ -635,8 +634,7 @@ impl BeamModuleAssembler {
             self.asm.mov_imm(ARG4, args.len() as u64)?;
             self.embed_vararg_rodata(args, ARG5, super::beam_asm::CP_SIZE as u32)?;
             let fragment = self.ga_get(GlobalLabels::UpdateMapAssocShared)?;
-            let target = self.resolve_fragment(fragment);
-            self.asm.fragment_call(target)?;
+            self.asm.fragment_call_abs(fragment)?;
         }
         self.mov_arg_from_reg(dst, RET)
     }
@@ -661,8 +659,7 @@ impl BeamModuleAssembler {
             self.mov_arg_to_reg(ARG3, args[1])?;
             self.mov_arg_to_reg(ARG4, src)?;
             let fragment = self.ga_get(GlobalLabels::UpdateMapSingleExactBodyShared)?;
-            let target = self.resolve_fragment(fragment);
-            self.asm.fragment_call(target)?;
+            self.asm.fragment_call_abs(fragment)?;
         } else {
             self.mov_arg_to_mem(get_x_ref(live as u32, 8), src, ARG1)?;
             self.asm.mov_imm(ARG3, live)?;
@@ -670,16 +667,14 @@ impl BeamModuleAssembler {
             self.embed_vararg_rodata(args, ARG5, super::beam_asm::CP_SIZE as u32)?;
             if fail != 0 {
                 let fragment = self.ga_get(GlobalLabels::UpdateMapExactGuardShared)?;
-                let target = self.resolve_fragment(fragment);
-                self.asm.fragment_call(target)?;
+                self.asm.fragment_call_abs(fragment)?;
                 let fail = self
                     .resolve_beam_label(fail)
                     .ok_or(AsmError::Operand("map-update fail label"))?;
                 self.asm.jcc(CondCode::E, fail)?;
             } else {
                 let fragment = self.ga_get(GlobalLabels::UpdateMapExactBodyShared)?;
-                let target = self.resolve_fragment(fragment);
-                self.asm.fragment_call(target)?;
+                self.asm.fragment_call_abs(fragment)?;
             }
         }
         self.mov_arg_from_reg(dst, RET)
@@ -866,11 +861,11 @@ mod tests {
                         normalized.pop();
                     }
                     let prefix_len = gnu_as(&normalized).expect("GNU as for call prefix").len();
-                    let padding = (4 - (start_offset + prefix_len + 5) % 4) % 4;
+                    let padding = (4 - (start_offset + prefix_len + 6) % 4) % 4;
                     if padding > 0 {
                         normalized.push(format!(".byte {}", NOPS[padding - 1]));
                     }
-                    normalized.push(".byte 0xe8, 0, 0, 0, 0".to_owned());
+                    normalized.push(".byte 0x40, 0xe8, 0, 0, 0, 0".to_owned());
                 } else {
                     normalized.push(line);
                 }
@@ -881,16 +876,16 @@ mod tests {
         let mut actual_bytes = bytes.to_vec();
         let mut search_from = 0;
         for line in &lines {
-            if line == ".byte 0xe8, 0, 0, 0, 0" {
+            if line == ".byte 0x40, 0xe8, 0, 0, 0, 0" {
                 let call_offset = search_from
                     + expected_bytes[search_from..]
-                        .windows(5)
-                        .position(|window| window == [0xe8, 0, 0, 0, 0])
-                        .expect("expected relative fragment call");
-                if let Some(displacement) = actual_bytes.get_mut(call_offset + 1..call_offset + 5) {
+                        .windows(6)
+                        .position(|window| window == [0x40, 0xe8, 0, 0, 0, 0])
+                        .expect("expected absolute fragment call");
+                if let Some(displacement) = actual_bytes.get_mut(call_offset + 2..call_offset + 6) {
                     displacement.fill(0);
                 }
-                search_from = call_offset + 5;
+                search_from = call_offset + 6;
             }
         }
         let unbound = [];

@@ -3,7 +3,7 @@
 //! Return shapes follow OTP-29.1.1's `statistics_1` and `system_info_1`.
 
 use crate::process::Message;
-use crate::{Process, Vm, VmError};
+use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_pterm::RetiredArea;
 use arinsal_sched::RunCtx;
@@ -356,52 +356,6 @@ pub(crate) fn reply_literal_area_copy(
     }
 }
 
-/// System and persistent-term BIFs this family dispatches.
-///
-/// The `nodes/2` visible-map fast path stays outside the table: that arm returns
-/// `None` for selectors it does not handle.
-pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] = &[
-    ("persistent_term", "get", 0),
-    ("persistent_term", "get", 1),
-    ("persistent_term", "get", 2),
-    ("erlang", "nodes", 0),
-    ("erlang", "statistics", 1),
-    // `term_to_string/1` is `term_to_string(T, undefined)` in erts_internal.erl.
-    ("erts_internal", "garbage_collect", 1),
-    ("erlang", "dt_spread_tag", 1),
-    ("erlang", "dt_restore_tag", 1),
-];
-
-pub(crate) fn recognizes(module: &str, function: &str, arity: u8) -> bool {
-    super::listed(IMPLEMENTED, module, function, arity)
-}
-
-type Handler =
-    fn(&mut Vm, &mut Process, &mut RunCtx<'_, crate::Process>, &[Term]) -> Result<Term, VmError>;
-
-pub(crate) fn handler(module: &str, function: &str, arity: u8) -> Option<Handler> {
-    match (module, function, arity) {
-        ("persistent_term", "get", 0) => Some(persistent_term_get_0),
-        ("persistent_term", "get", 1) => Some(call_persistent_term_get_1),
-        ("persistent_term", "get", 2) => Some(call_persistent_term_get_2),
-        ("erlang", "nodes", 0) => Some(call_nodes0),
-        ("erlang", "statistics", 1) => Some(call_statistics),
-        ("erts_internal", "garbage_collect", 1) => Some(call_garbage_collect),
-        ("erlang", "dt_spread_tag", 1) => Some(call_dt_spread_tag),
-        ("erlang", "dt_restore_tag", 1) => Some(call_dt_restore_tag),
-        _ => None,
-    }
-}
-
-fn call_nodes0(
-    _vm: &mut Vm,
-    _process: &mut Process,
-    _ctx: &mut RunCtx<'_, crate::Process>,
-    _args: &[Term],
-) -> Result<Term, VmError> {
-    Ok(Term::NIL)
-}
-
 /// `erlang:display/1`.
 // Port of erts/emulator/beam/bif.c:4144 (display_1), OTP-29.1.1.
 pub(crate) extern "C" fn display_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
@@ -430,17 +384,6 @@ pub(crate) extern "C" fn term_to_string_2(c_p: *mut ProcessHeader, reg: *mut u64
     crate::natives::bif::bif_ret(c_p, i, result)
 }
 
-/// `erlang:statistics/1` has selectors that trap while scheduler state is gathered.
-// Port of erts/emulator/beam/erl_bif_info.c (statistics_1), OTP-29.1.1.
-fn call_statistics(
-    _vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    statistics(process, Some(ctx.esdp()), args[0])
-}
-
 // Port of erts/emulator/beam/beam_common.c (erts_current_reductions: `REDS_IN(c_p) -
 // FCALLS - virtual_reds`), OTP-29.1.1.
 fn current_reductions(process: &Process) -> u64 {
@@ -452,19 +395,6 @@ fn current_reductions(process: &Process) -> u64 {
             .saturating_sub(i32::try_from(process.virtual_reds).unwrap_or(i32::MAX)),
     )
     .unwrap_or(0)
-}
-
-fn call_garbage_collect(
-    _vm: &mut Vm,
-    process: &mut Process,
-    _ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    // Port of erts/emulator/beam/bif.c:4077 (erts_internal_garbage_collect_1), OTP-29.1.1:
-    // no signal is handled here. The collection itself fetches the outer queue
-    // (erl_gc.c:987-990), and literals of an area being released stay referenced until
-    // the process handles its copy-literals request (erts_garbage_collect_literals).
-    garbage_collect(process, args[0])
 }
 
 /// `erlang:system_flag/2`; the scheduler-data items reach `esdp` through
@@ -499,165 +429,6 @@ pub(crate) extern "C" fn scheduler_wall_time_1(
     })
     .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)");
     crate::natives::bif::bif_ret(c_p, i, result)
-}
-
-/// `erlang:dt_spread_tag/1` from the generated code.
-// Port of erts/emulator/beam/bif.c:6032 (dt_spread_tag_1), OTP-29.1.1: without USE_VM_PROBES
-// the BIF only checks the boolean.
-pub(crate) fn dt_spread_tag_light(
-    _process: &mut Process,
-    args: &[Term],
-) -> Option<Result<Term, crate::exceptions::Trap>> {
-    let [flag] = args else {
-        return None;
-    };
-    Some(
-        if *flag == Term::atom(arinsal_term::atoms::TRUE)
-            || *flag == Term::atom(arinsal_term::atoms::FALSE)
-        {
-            Ok(Term::atom(arinsal_term::atoms::TRUE))
-        } else {
-            Err(crate::exceptions::Trap::error(Term::atom(
-                arinsal_term::atoms::BADARG,
-            )))
-        },
-    )
-}
-
-/// `erlang:dt_get_tag/0` and `dt_get_tag_data/0` from the generated code.
-// Port of erts/emulator/beam/bif.c:5957 and :5965 (dt_get_tag_0, dt_get_tag_data_0), OTP-29.1.1:
-// without USE_VM_PROBES both return `undefined`.
-pub(crate) fn dt_get_tag_light(
-    _process: &mut Process,
-    args: &[Term],
-) -> Option<Result<Term, crate::exceptions::Trap>> {
-    args.is_empty()
-        .then(|| Ok(Term::atom(arinsal_term::atoms::UNDEFINED)))
-}
-
-/// `erlang:dt_put_tag/1` from the generated code.
-// Port of erts/emulator/beam/bif.c:5929 (dt_put_tag_1), OTP-29.1.1: without USE_VM_PROBES the
-// argument is not checked and the result is `undefined`.
-pub(crate) fn dt_put_tag_light(
-    _process: &mut Process,
-    args: &[Term],
-) -> Option<Result<Term, crate::exceptions::Trap>> {
-    (args.len() == 1).then(|| Ok(Term::atom(arinsal_term::atoms::UNDEFINED)))
-}
-
-/// `erlang:dt_prepend_vm_tag_data/1` and `dt_append_vm_tag_data/1` from the generated code.
-// Port of erts/emulator/beam/bif.c:5973 and :6001 (dt_prepend_vm_tag_data_1,
-// dt_append_vm_tag_data_1), OTP-29.1.1: without USE_VM_PROBES the argument is returned as is.
-pub(crate) fn dt_vm_tag_data_light(
-    _process: &mut Process,
-    args: &[Term],
-) -> Option<Result<Term, crate::exceptions::Trap>> {
-    let [data] = args else {
-        return None;
-    };
-    Some(Ok(*data))
-}
-
-/// `erlang:dt_restore_tag/1` from the generated code.
-// Port of erts/emulator/beam/bif.c:6066 (dt_restore_tag_1), OTP-29.1.1: without USE_VM_PROBES
-// only `true` is accepted.
-pub(crate) fn dt_restore_tag_light(
-    _process: &mut Process,
-    args: &[Term],
-) -> Option<Result<Term, crate::exceptions::Trap>> {
-    let [flag] = args else {
-        return None;
-    };
-    Some(if *flag == Term::atom(arinsal_term::atoms::TRUE) {
-        Ok(Term::atom(arinsal_term::atoms::TRUE))
-    } else {
-        Err(crate::exceptions::Trap::error(Term::atom(
-            arinsal_term::atoms::BADARG,
-        )))
-    })
-}
-
-fn call_dt_spread_tag(
-    _vm: &mut Vm,
-    _process: &mut Process,
-    _ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    // Port of erts/emulator/beam/bif.c:6032 (dt_spread_tag_1), OTP-29.1.1.
-    // Without DTrace the BIF checks the boolean and returns `true`.
-    if args[0] != Term::atom(arinsal_term::atoms::TRUE)
-        && args[0] != Term::atom(arinsal_term::atoms::FALSE)
-    {
-        return Err(badarg());
-    }
-    Ok(Term::atom(arinsal_term::atoms::TRUE))
-}
-
-fn call_dt_restore_tag(
-    _vm: &mut Vm,
-    _process: &mut Process,
-    _ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    // Port of erts/emulator/beam/bif.c:6066 (dt_restore_tag_1), OTP-29.1.1.
-    // Without DTrace only `true` is accepted, and the BIF returns `true`.
-    if args[0] != Term::atom(arinsal_term::atoms::TRUE) {
-        return Err(badarg());
-    }
-    Ok(Term::atom(arinsal_term::atoms::TRUE))
-}
-
-pub(super) fn call(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    module: &str,
-    function: &str,
-    args: super::NativeArgs<'_>,
-) -> Option<Result<Term, VmError>> {
-    args.with_values(process, |process, values| {
-        call_values(vm, process, ctx, module, function, values)
-    })
-}
-
-fn call_values(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    module: &str,
-    function: &str,
-    args: &[Term],
-) -> Option<Result<Term, VmError>> {
-    let arity = args.len() as u8;
-    if let Some(handle) = handler(module, function, arity) {
-        return Some(handle(vm, process, ctx, args));
-    }
-    match (module, function, args.len()) {
-        // Port of erts/emulator/beam/bif.c:5929-6119 (DTrace BIFs without
-        // USE_VM_PROBES), OTP-29.1.1.
-        ("erlang", "dt_get_tag" | "dt_get_tag_data", 0) => {
-            Some(Ok(Term::atom(arinsal_term::atoms::UNDEFINED)))
-        }
-        ("erlang", "dt_put_tag", 1) => Some(Ok(Term::atom(arinsal_term::atoms::UNDEFINED))),
-        ("erlang", "dt_spread_tag", 1) => Some(
-            if args[0] == Term::atom(arinsal_term::atoms::TRUE)
-                || args[0] == Term::atom(arinsal_term::atoms::FALSE)
-            {
-                Ok(Term::atom(arinsal_term::atoms::TRUE))
-            } else {
-                Err(badarg())
-            },
-        ),
-        ("erlang", "dt_restore_tag", 1) => {
-            Some(if args[0] == Term::atom(arinsal_term::atoms::TRUE) {
-                Ok(Term::atom(arinsal_term::atoms::TRUE))
-            } else {
-                Err(badarg())
-            })
-        }
-        ("erlang", "dt_prepend_vm_tag_data" | "dt_append_vm_tag_data", 1) => Some(Ok(args[0])),
-        _ => None,
-    }
 }
 
 /// `erlang:bif_return_trap/2`, the continuation of `ERTS_BIF_YIELD_RETURN`.
@@ -895,13 +666,12 @@ fn persistent_term_put_new_2_body(
 
 /// `persistent_term:get/0`.
 // Port of erts/emulator/beam/erl_bif_persistent.c (persistent_term_get_0), OTP-29.1.1.
-pub(crate) fn persistent_term_get_0(
-    _vm: &mut Vm,
-    process: &mut Process,
-    _ctx: &mut RunCtx<'_, crate::Process>,
-    _args: &[Term],
-) -> Result<Term, VmError> {
-    get_all_step(process)
+pub(crate) extern "C" fn persistent_term_get_0(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    crate::natives::bif::bif_process::<0>(c_p, reg, i, |process, _args| get_all_step(process))
 }
 
 /// `persistent_term:get/1`.
@@ -933,24 +703,6 @@ pub(crate) extern "C" fn persistent_term_get_2(
         return 0;
     };
     crate::native_hooks::raw(process.persistent_terms.get(key).unwrap_or(default))
-}
-
-fn call_persistent_term_get_1(
-    _vm: &mut Vm,
-    process: &mut Process,
-    _ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    process.persistent_terms.get(args[0]).ok_or_else(badarg)
-}
-
-fn call_persistent_term_get_2(
-    _vm: &mut Vm,
-    process: &mut Process,
-    _ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    Ok(process.persistent_terms.get(args[0]).unwrap_or(args[1]))
 }
 
 /// `persistent_term:erase/1`.
@@ -1202,7 +954,12 @@ fn get_all_step(process: &mut Process) -> Result<Term, VmError> {
     } else {
         // BUMP_REDS on FCALLS; the slice folds it (`fold_fcalls`).
         process.heap.abi.fcalls -= i32::try_from(copied).unwrap_or(i32::MAX);
-        Err(VmError::Yield)
+        crate::bif_traps::vbump_all_reds(process);
+        Err(VmError::TrapExport(crate::ExportTrap::new(
+            process,
+            "persistent_term:get/0",
+            vec![],
+        )))
     }
 }
 
@@ -3120,7 +2877,7 @@ fn ets_structure_bytes(process: &Process) -> u64 {
     registry.total_structure_memory_words(schedulers) as u64 * std::mem::size_of::<usize>() as u64
 }
 
-fn statistics(
+pub(crate) fn statistics(
     process: &mut Process,
     esdp: Option<&arinsal_sched::ErtsSchedulerData<crate::Process>>,
     key: Term,
@@ -5140,50 +4897,6 @@ fn set_microstate(
     )))
 }
 
-/// `erts_internal:garbage_collect/1` from native code, on the light BIF path.
-// Port of erts/emulator/beam/bif.c:4077 (`erts_internal_garbage_collect_1`) and
-// jit/arm/instr_bif.cpp:378 (`call_light_bif_shared`), OTP-29.1.1.
-pub(crate) fn garbage_collect_bif(
-    process: &mut Process,
-    args: &[Term],
-) -> Option<Result<Term, crate::exceptions::Trap>> {
-    if let Some(slot) = process.x.first_mut() {
-        *slot = args[0];
-    }
-    Some(match garbage_collect(process, args[0]) {
-        Ok(term) => Ok(term),
-        Err(VmError::Trap(trap)) => Err(trap),
-        Err(_) => Err(crate::exceptions::Trap::error(Term::atom(
-            arinsal_term::atoms::SYSTEM_LIMIT,
-        ))),
-    })
-}
-
-fn garbage_collect(process: &mut Process, arg: Term) -> Result<Term, VmError> {
-    // Port of erts/emulator/beam/bif.c:4079-4089, OTP-29.1.1: the argument is
-    // compared to the predefined atoms, and the result is `am_true`.
-    let major = if arg == Term::atom(arinsal_term::atoms::MAJOR) {
-        true
-    } else if arg == Term::atom(arinsal_term::atoms::MINOR) {
-        false
-    } else {
-        return Err(badarg());
-    };
-    let fullsweep_after = process.heap.fullsweep_after();
-    if major {
-        process.heap.set_fullsweep_after(0);
-    }
-    // Port of bif.c:4084 (`erts_garbage_collect(BIF_P, 0, NULL, 0)`), OTP-29.1.1:
-    // the caller spilled live X registers, so this BIF passes no register roots.
-    let gc = process.collect_heap_roots_objv(&mut [], &mut [], 0);
-    process.heap.set_fullsweep_after(fullsweep_after);
-    after_collection(process, gc.collections, gc.words_reclaimed);
-    // Port of erts/emulator/beam/erl_gc.c (`erts_garbage_collect`: BUMP_REDS(p, reds) with the
-    // cost `garbage_collect` returns), OTP-29.1.1.
-    process.bump_gc_reds(gc.reductions);
-    Ok(Term::atom(arinsal_term::atoms::TRUE))
-}
-
 fn rewrite_roots(
     process: &mut Process,
     live_x: usize,
@@ -5831,7 +5544,7 @@ mod tests {
     static SCHEDULER_FLAGS: Mutex<()> = Mutex::new(());
 
     fn system_info_test_item(
-        _vm: &Vm,
+        _vm: &crate::Vm,
         process: &mut Process,
         selector: Term,
     ) -> Option<Result<Term, VmError>> {
@@ -5949,11 +5662,27 @@ mod tests {
         for mode in ["major", "minor"] {
             let expected =
                 reference.call("erts_internal", "garbage_collect", &[OwnedTerm::atom(mode)]);
+            let mut process = Process::new();
             let term = Term::atom(global_atoms().intern(mode).unwrap());
-            let actual = garbage_collect(&mut Process::new(), term)
-                .and_then(|term| to_owned(term).map_err(|_| badarg()));
-            assert_eq!(expected, CallResult::Ok(actual.unwrap()));
+            let mut regs = [crate::native_hooks::raw(term)];
+            let raw = crate::natives::bif::erts_internal_garbage_collect_1(
+                std::ptr::from_mut(&mut process).cast(),
+                regs.as_mut_ptr(),
+                0,
+            );
+            let actual = crate::native_hooks::from_raw(raw);
+            assert_eq!(expected, CallResult::Ok(to_owned(actual).unwrap()));
         }
+        let mut process = Process::new();
+        let term = Term::atom(global_atoms().intern("other").unwrap());
+        let mut regs = [crate::native_hooks::raw(term)];
+        let raw = crate::natives::bif::erts_internal_garbage_collect_1(
+            std::ptr::from_mut(&mut process).cast(),
+            regs.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(raw, arinsal_term::THE_NON_VALUE);
+        assert_eq!(process.heap.abi.exc.freason, arinsal_term::exc::EXC_BADARG);
     }
 
     #[test]

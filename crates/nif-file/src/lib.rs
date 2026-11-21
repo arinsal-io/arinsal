@@ -1,182 +1,222 @@
-//! OTP 29.1.1 `prim_file` native operations.
+//! OTP 29.1.1 `prim_file` NIF library, linked into the executable as a static NIF library.
 //!
-//! The stage 4 resource implementation can replace `FileHandle` and its local
-//! reference encoding. Each handle is a local ref `[0x46494c45, low32(id),
-//! high32(id)]`, backed by a unique, never reused table key. The VM runs every
-//! operation flagged `ERL_NIF_DIRTY_JOB_IO_BOUND` in [`NIF_FUNCS`] on a dirty IO
-//! scheduler ([`dirty_io`]). The table does not yet receive process death
-//! notifications; the VM must close orphaned handles.
+//! [`prim_file_nif_init`] returns the library's `ErlNifEntry` (`ERL_NIF_INIT(prim_file, ...)`),
+//! which the emulator's `erts_static_nif_tab` lists; `erlang:load_nif/2` from `prim_file` binds
+//! it through the same path as a dynamic library. File handles are `efile` resources.
+// Port of erts/emulator/nifs/common/prim_file_nif.c and
+// erts/emulator/nifs/unix/unix_prim_file.c, OTP-29.1.1.
 
 mod iovec;
+mod raw;
 
-use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{CStr, OsStr, c_int, c_void};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
-use arinsal_bifs::{BifError, BifFn, Ctx};
 use arinsal_etf::OwnedTerm as O;
-use arinsal_term::{HeapAlloc, Node, Term, from_owned, to_owned};
+use arinsal_nif::{ERL_NIF_DIRTY_JOB_IO_BOUND, ErlNifEntry, ErlNifEnv, ErlNifFunc};
+use arinsal_term::{Term, to_owned};
 use num_traits::ToPrimitive;
 
-const MAGIC: u32 = 0x4649_4c45;
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-static HANDLES: OnceLock<Mutex<HashMap<u64, Arc<FileHandle>>>> = OnceLock::new();
+/// `efile_resource_type`.
+// Port of erts/emulator/nifs/common/prim_file_nif.c:43 (efile_resource_type), OTP-29.1.1.
+static EFILE_RESOURCE_TYPE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
-struct FileHandle {
-    file: Mutex<Option<File>>,
-}
+const IO: u32 = ERL_NIF_DIRTY_JOB_IO_BOUND;
 
-fn handles() -> &'static Mutex<HashMap<u64, Arc<FileHandle>>> {
-    HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-struct Heap<'a, H: HeapAlloc + ?Sized>(&'a mut H);
-impl<H: HeapAlloc + ?Sized> HeapAlloc for Heap<'_, H> {
-    fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        self.0.alloc(words)
-    }
-    fn retain_binary(&mut self, value: Arc<arinsal_term::RefcBinary>) {
-        self.0.retain_binary(value)
-    }
-    fn link_bin_ref(
-        &mut self,
-        bin_ref: *mut u64,
-        writable: bool,
-        overhead_words: u64,
-        owner: Option<arinsal_term::OwnedBinaryRef>,
-    ) {
-        HeapAlloc::link_bin_ref(self.0, bin_ref, writable, overhead_words, owner)
-    }
-    fn retain_writable_binary(&mut self, value: Arc<arinsal_term::WritableBinary>) {
-        self.0.retain_writable_binary(value)
-    }
-    fn supports_writable_binary(&self) -> bool {
-        self.0.supports_writable_binary()
-    }
-    fn add_bin_vheap(&mut self, words: u64) {
-        self.0.add_bin_vheap(words)
-    }
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        binary: Arc<arinsal_term::WritableBinary>,
-        apparent_size_bits: usize,
-    ) {
-        self.0
-            .retain_writable_binary_with_apparent_size(binary, apparent_size_bits)
-    }
-    fn update_writable_binary_overhead(
-        &mut self,
-        source: Term,
-        old_size_bits: usize,
-        new_size_bits: usize,
-    ) {
-        self.0
-            .update_writable_binary_overhead(source, old_size_bits, new_size_bits)
-    }
-    fn link_external_binary(
-        &mut self,
-        bin_ref: *mut u64,
-        binary: Arc<arinsal_term::ExternalBinary>,
-    ) {
-        self.0.link_external_binary(bin_ref, binary)
-    }
-    fn supports_external_binary(&self) -> bool {
-        self.0.supports_external_binary()
-    }
-    fn link_node(&mut self, thing: *mut u64, value: Node) {
-        self.0.link_node(thing, value)
-    }
-    fn link_magic_ref(&mut self, thing: *mut u64, owner: arinsal_term::MagicBin) {
-        self.0.link_magic_ref(thing, owner)
-    }
-    fn supports_magic(&self) -> bool {
-        self.0.supports_magic()
-    }
-}
-
-/// `prim_file` NIF entries: name, arity, implementation and whether erts flags the entry
-/// `ERL_NIF_DIRTY_JOB_IO_BOUND`.
+/// `nif_funcs`.
 // Port of erts/emulator/nifs/common/prim_file_nif.c:177-219 (nif_funcs), OTP-29.1.1.
-const NIF_FUNCS: [(&str, u8, BifFn, bool); 33] = [
+static NIF_FUNCS: [ErlNifFunc; 33] = [
     // File handle ops
-    ("open_nif", 2, open_nif, true),
-    ("close_nif", 1, close_nif, true),
-    ("read_nif", 2, read_nif, true),
-    ("write_nif", 2, write_nif, true),
-    ("pread_nif", 3, pread_nif, true),
-    ("pwrite_nif", 3, pwrite_nif, true),
-    ("seek_nif", 3, seek_nif, true),
-    ("sync_nif", 2, sync_nif, true),
-    ("truncate_nif", 1, truncate_nif, true),
-    ("allocate_nif", 3, allocate_nif, true),
-    ("advise_nif", 4, advise_nif, true),
-    ("read_handle_info_nif", 1, read_handle_info_nif, true),
+    ErlNifFunc::new(c"open_nif", 2, open_nif, IO),
+    ErlNifFunc::new(c"close_nif", 1, close_nif, IO),
+    ErlNifFunc::new(c"read_nif", 2, read_nif, IO),
+    ErlNifFunc::new(c"write_nif", 2, write_nif, IO),
+    ErlNifFunc::new(c"pread_nif", 3, pread_nif, IO),
+    ErlNifFunc::new(c"pwrite_nif", 3, pwrite_nif, IO),
+    ErlNifFunc::new(c"seek_nif", 3, seek_nif, IO),
+    ErlNifFunc::new(c"sync_nif", 2, sync_nif, IO),
+    ErlNifFunc::new(c"truncate_nif", 1, truncate_nif, IO),
+    ErlNifFunc::new(c"allocate_nif", 3, allocate_nif, IO),
+    ErlNifFunc::new(c"advise_nif", 4, advise_nif, IO),
+    ErlNifFunc::new(c"read_handle_info_nif", 1, read_handle_info_nif, IO),
     // Filesystem ops
-    ("make_hard_link_nif", 2, make_hard_link_nif, true),
-    ("make_soft_link_nif", 2, make_soft_link_nif, true),
-    ("rename_nif", 2, rename_nif, true),
-    ("read_info_nif", 2, read_info_nif, true),
-    ("set_permissions_nif", 2, set_permissions_nif, true),
-    ("set_owner_nif", 3, set_owner_nif, true),
-    ("set_time_nif", 4, set_time_nif, true),
-    ("read_link_nif", 1, read_link_nif, true),
-    ("list_dir_nif", 1, list_dir_nif, true),
-    ("make_dir_nif", 1, make_dir_nif, true),
-    ("del_file_nif", 1, del_file_nif, true),
-    ("del_dir_nif", 1, del_dir_nif, true),
-    ("get_device_cwd_nif", 1, get_device_cwd_nif, true),
-    ("set_cwd_nif", 1, set_cwd_nif, true),
-    ("get_cwd_nif", 0, get_cwd_nif, true),
+    ErlNifFunc::new(c"make_hard_link_nif", 2, make_hard_link_nif, IO),
+    ErlNifFunc::new(c"make_soft_link_nif", 2, make_soft_link_nif, IO),
+    ErlNifFunc::new(c"rename_nif", 2, rename_nif, IO),
+    ErlNifFunc::new(c"read_info_nif", 2, read_info_nif, IO),
+    ErlNifFunc::new(c"set_permissions_nif", 2, set_permissions_nif, IO),
+    ErlNifFunc::new(c"set_owner_nif", 3, set_owner_nif, IO),
+    ErlNifFunc::new(c"set_time_nif", 4, set_time_nif, IO),
+    ErlNifFunc::new(c"read_link_nif", 1, read_link_nif, IO),
+    ErlNifFunc::new(c"list_dir_nif", 1, list_dir_nif, IO),
+    ErlNifFunc::new(c"make_dir_nif", 1, make_dir_nif, IO),
+    ErlNifFunc::new(c"del_file_nif", 1, del_file_nif, IO),
+    ErlNifFunc::new(c"del_dir_nif", 1, del_dir_nif, IO),
+    ErlNifFunc::new(c"get_device_cwd_nif", 1, get_device_cwd_nif, IO),
+    ErlNifFunc::new(c"set_cwd_nif", 1, set_cwd_nif, IO),
+    ErlNifFunc::new(c"get_cwd_nif", 0, get_cwd_nif, IO),
     // These operations are equivalent to chained calls of other operations, but have
     // been moved down to avoid excessive rescheduling.
-    ("ipread_s32bu_p32bu_nif", 3, ipread_s32bu_p32bu_nif, true),
-    ("read_file_nif", 1, read_file_nif, true),
+    ErlNifFunc::new(c"ipread_s32bu_p32bu_nif", 3, ipread_s32bu_p32bu_nif, IO),
+    ErlNifFunc::new(c"read_file_nif", 1, read_file_nif, IO),
     // Internal ops.
-    ("get_handle_nif", 1, get_handle_nif, false),
-    ("delayed_close_nif", 1, delayed_close_nif, true),
-    ("altname_nif", 1, altname_nif, true),
-    ("file_desc_to_ref_nif", 1, file_desc_to_ref_nif, true),
+    ErlNifFunc::new(c"get_handle_nif", 1, get_handle_nif, 0),
+    ErlNifFunc::new(c"delayed_close_nif", 1, delayed_close_nif, IO),
+    ErlNifFunc::new(c"altname_nif", 1, altname_nif, IO),
+    ErlNifFunc::new(c"file_desc_to_ref_nif", 1, file_desc_to_ref_nif, IO),
 ];
 
-fn entry(module: &str, name: &str, arity: u8) -> Option<&'static (&'static str, u8, BifFn, bool)> {
-    if module != "prim_file" {
-        return None;
+// Port of erts/emulator/nifs/common/prim_file_nif.c:221 (ERL_NIF_INIT), OTP-29.1.1.
+static ENTRY: ErlNifEntry = ErlNifEntry::new(
+    c"prim_file",
+    &NIF_FUNCS,
+    Some(load),
+    Some(upgrade),
+    Some(unload),
+);
+
+/// `prim_file_nif_init`: the entry of the static `prim_file` library.
+// Port of erts/emulator/beam/erl_nif.h:403-404 (ERL_NIF_INIT_DECL with STATIC_ERLANG_NIF),
+// OTP-29.1.1.
+pub fn prim_file_nif_init() -> &'static ErlNifEntry {
+    &ENTRY
+}
+
+/// The atoms `load` creates.
+// Port of erts/emulator/nifs/common/prim_file_nif.c:237-275 (load), OTP-29.1.1.
+const LOAD_ATOMS: [&CStr; 28] = [
+    c"close",
+    c"ok",
+    c"error",
+    c"continue",
+    c"read",
+    c"write",
+    c"exclusive",
+    c"append",
+    c"sync",
+    c"skip_type_check",
+    c"directory",
+    c"read_write",
+    c"none",
+    c"normal",
+    c"random",
+    c"sequential",
+    c"will_need",
+    c"dont_need",
+    c"no_reuse",
+    c"device",
+    c"directory",
+    c"regular",
+    c"symlink",
+    c"other",
+    c"file_info",
+    c"bof",
+    c"cur",
+    c"eof",
+];
+
+// Port of erts/emulator/nifs/common/prim_file_nif.c:229-285 (load), OTP-29.1.1.
+extern "C" fn load(env: *mut ErlNifEnv, priv_data: *mut *mut c_void, _pid: Term) -> c_int {
+    for name in LOAD_ATOMS {
+        arinsal_nif::enif_make_atom(env, name.as_ptr());
     }
-    NIF_FUNCS
-        .iter()
-        .find(|(entry, entry_arity, _, _)| *entry == name && *entry_arity == arity)
+    let mut tried = 0;
+    let kind = arinsal_nif::enif_open_resource_type(
+        env,
+        std::ptr::null(),
+        c"efile".as_ptr(),
+        Some(raw::efile_dtor),
+        1, // ERL_NIF_RT_CREATE
+        &mut tried,
+    );
+    EFILE_RESOURCE_TYPE.store(kind, Ordering::Release);
+    raw::put_priv(priv_data, std::ptr::null_mut());
+    0
 }
 
-/// Return the native implementation for a `prim_file` NIF entry.
-pub fn lookup(module: &str, name: &str, arity: u8) -> Option<BifFn> {
-    entry(module, name, arity).map(|(_, _, f, _)| *f)
+// Port of erts/emulator/nifs/common/prim_file_nif.c:287-290 (unload), OTP-29.1.1.
+extern "C" fn unload(_env: *mut ErlNifEnv, _priv_data: *mut c_void) {}
+
+// Port of erts/emulator/nifs/common/prim_file_nif.c:292-306 (upgrade), OTP-29.1.1.
+extern "C" fn upgrade(
+    env: *mut ErlNifEnv,
+    priv_data: *mut *mut c_void,
+    old_priv_data: *mut *mut c_void,
+    load_info: Term,
+) -> c_int {
+    if !raw::get_priv(old_priv_data).is_null() || !raw::get_priv(priv_data).is_null() {
+        return -1;
+    }
+    if load(env, priv_data, load_info) != 0 {
+        return -1;
+    }
+    0
 }
 
-/// Whether the `prim_file` NIF `name/arity` runs on a dirty IO scheduler
-/// (`ERL_NIF_DIRTY_JOB_IO_BOUND` in erts' `nif_funcs`).
-pub fn dirty_io(name: &str, arity: u8) -> bool {
-    entry("prim_file", name, arity).is_some_and(|(_, _, _, dirty)| *dirty)
+/// The descriptor of the open file of the `efile` resource `handle` (the binary
+/// `get_handle_nif` returns), for `prim_socket` sendfile.
+pub fn handle_fd(handle: Term) -> Option<i32> {
+    let data = raw::efile(EFILE_RESOURCE_TYPE.load(Ordering::Acquire), handle)?;
+    let guard = data
+        .file
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    guard.as_ref().map(AsRawFd::as_raw_fd)
 }
 
-type Outcome = Result<O, BifError>;
+/// A NIF argument of the wrong type: the call raises `badarg` (enif_make_badarg).
+#[derive(Debug, Clone, Copy)]
+struct Badarg;
+
+type Outcome = Result<O, Badarg>;
+
+/// The result `value` as a term of `env`, built with the enif API.
+fn make(env: *mut ErlNifEnv, value: &O) -> Term {
+    match value {
+        O::Atom(name) => arinsal_nif::enif_make_atom_len(env, name.as_ptr().cast(), name.len()),
+        O::Int(n) => arinsal_nif::enif_make_int64(env, *n),
+        O::BigInt(n) => match n.to_u64() {
+            Some(n) => arinsal_nif::enif_make_uint64(env, n),
+            None => arinsal_nif::enif_make_badarg(env),
+        },
+        O::Float(f) => arinsal_nif::enif_make_double(env, *f),
+        O::Binary(bytes) => {
+            raw::make_binary(env, bytes).unwrap_or_else(|| arinsal_nif::enif_make_badarg(env))
+        }
+        O::Tuple(items) => {
+            let items = items.iter().map(|item| make(env, item)).collect::<Vec<_>>();
+            arinsal_nif::enif_make_tuple_from_array(env, items.as_ptr(), items.len() as u32)
+        }
+        O::Nil => Term::NIL,
+        O::List { elems, tail } if **tail == O::Nil => {
+            let items = elems.iter().map(|item| make(env, item)).collect::<Vec<_>>();
+            arinsal_nif::enif_make_list_from_array(env, items.as_ptr(), items.len() as u32)
+        }
+        _ => arinsal_nif::enif_make_badarg(env),
+    }
+}
+
+/// Runs `op` on the decoded arguments and returns its result as a term of `env`.
 fn call(
-    ctx: &mut Ctx<'_>,
-    args: &[Term],
+    env: *mut ErlNifEnv,
+    argc: c_int,
+    argv: *const Term,
     op: impl FnOnce(&[O]) -> Outcome,
-) -> Result<Term, BifError> {
-    let args = args
+) -> Term {
+    let args = raw::args(argc, argv)
         .iter()
-        .map(|arg| to_owned(*arg).map_err(|_| BifError::BADARG))
-        .collect::<Result<Vec<_>, _>>()?;
-    let result = op(&args)?;
-    from_owned(&result, &mut Heap(&mut ctx.heap)).map_err(|_| BifError::SystemLimit)
+        .map(|arg| to_owned(*arg).map_err(|_| Badarg))
+        .collect::<Result<Vec<_>, _>>();
+    match args.and_then(|args| op(&args)) {
+        Ok(result) => make(env, &result),
+        Err(Badarg) => arinsal_nif::enif_make_badarg(env),
+    }
 }
 fn atom(name: &str) -> O {
     O::atom(name)
@@ -203,21 +243,21 @@ fn number(value: &O) -> Option<i64> {
         _ => None,
     }
 }
-fn numeric_i64(value: &O) -> Result<Option<i64>, BifError> {
+fn numeric_i64(value: &O) -> Result<Option<i64>, Badarg> {
     if matches!(value, O::Int(_) | O::BigInt(_) | O::Float(_)) {
         Ok(number(value))
     } else {
-        Err(BifError::BADARG)
+        Err(Badarg)
     }
 }
-fn signed(value: &O) -> Result<i64, BifError> {
-    number(value).ok_or(BifError::BADARG)
+fn signed(value: &O) -> Result<i64, Badarg> {
+    number(value).ok_or(Badarg)
 }
-fn u32_number(value: &O) -> Result<u32, BifError> {
-    signed(value)?.try_into().map_err(|_| BifError::BADARG)
+fn u32_number(value: &O) -> Result<u32, Badarg> {
+    signed(value)?.try_into().map_err(|_| Badarg)
 }
-fn i32_number(value: &O) -> Result<i32, BifError> {
-    signed(value)?.try_into().map_err(|_| BifError::BADARG)
+fn i32_number(value: &O) -> Result<i32, Badarg> {
+    signed(value)?.try_into().map_err(|_| Badarg)
 }
 fn integer(value: u64) -> O {
     i64::try_from(value)
@@ -303,56 +343,52 @@ fn path(value: &O) -> Result<PathBuf, O> {
 fn path_result(value: &O) -> Result<PathBuf, O> {
     path(value)
 }
-fn handle_id(value: &O) -> Result<u64, BifError> {
-    match value {
-        O::Ref {
-            node,
-            creation,
-            ids,
-        } if node == "nonode@nohost" && *creation == 0 && ids.len() == 3 && ids[0] == MAGIC => {
-            Ok(u64::from(ids[1]) | (u64::from(ids[2]) << 32))
+/// The `efile` payload of the handle `term`; any other term is `badarg`.
+fn efile<'a>(term: Term) -> Result<&'a raw::EfileData, Badarg> {
+    raw::efile(EFILE_RESOURCE_TYPE.load(Ordering::Acquire), term).ok_or(Badarg)
+}
+/// Runs `op` on the open file of the handle `argv[0]`; a closed handle is `{error, einval}`.
+// Port of erts/emulator/nifs/common/prim_file_nif.c:315-357 (file_handle_wrapper),
+// OTP-29.1.1.
+fn with_file(argv: *const Term, argc: c_int, op: impl FnOnce(&mut File) -> Outcome) -> Outcome {
+    let handle = *raw::args(argc, argv).first().ok_or(Badarg)?;
+    let data = efile(handle)?;
+    let mut guard = data
+        .file
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    match guard.as_mut() {
+        Some(file) => op(file),
+        None => Ok(invalid()),
+    }
+}
+/// `{ok, Handle}` with a new `efile` resource owning `file`.
+fn efile_term(env: *mut ErlNifEnv, file: File) -> Term {
+    match raw::new_efile(env, EFILE_RESOURCE_TYPE.load(Ordering::Acquire), file) {
+        Some(handle) => {
+            let items = [make(env, &ok()), handle];
+            arinsal_nif::enif_make_tuple_from_array(env, items.as_ptr(), 2)
         }
-        _ => Err(BifError::BADARG),
+        None => make(env, &error("enomem")),
     }
 }
-fn ref_for(file: File) -> O {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    handles().lock().unwrap().insert(
-        id,
-        Arc::new(FileHandle {
-            file: Mutex::new(Some(file)),
-        }),
-    );
-    O::Ref {
-        node: "nonode@nohost".into(),
-        creation: 0,
-        ids: vec![MAGIC, id as u32, (id >> 32) as u32],
+/// Closes the file of the handle `argv[0]`.
+// Port of erts/emulator/nifs/common/prim_file_nif.c:557-597 (close_nif_impl), OTP-29.1.1.
+fn close_impl(argv: *const Term, argc: c_int) -> Outcome {
+    let handle = *raw::args(argc, argv).first().ok_or(Badarg)?;
+    let data = efile(handle)?;
+    let file = data
+        .file
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .take();
+    match file {
+        Some(file) => {
+            drop(file);
+            Ok(ok())
+        }
+        None => Ok(invalid()),
     }
-}
-fn with_file(value: &O, op: impl FnOnce(&mut File) -> Outcome) -> Outcome {
-    let id = handle_id(value)?;
-    let handle = { handles().lock().unwrap().get(&id).cloned() };
-    let Some(handle) = handle else {
-        return Ok(invalid());
-    };
-    let mut guard = handle.file.lock().unwrap();
-    let Some(file) = guard.as_mut() else {
-        return Ok(invalid());
-    };
-    op(file)
-}
-fn close_impl(value: &O) -> Outcome {
-    let id = handle_id(value)?;
-    let handle = handles().lock().unwrap().remove(&id);
-    let Some(handle) = handle else {
-        return Ok(invalid());
-    };
-    let file = handle.file.lock().unwrap().take();
-    if file.is_none() {
-        return Ok(invalid());
-    }
-    drop(file);
-    Ok(ok())
 }
 fn read_full(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut done = 0;
@@ -378,19 +414,36 @@ fn pread_full(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize
     }
     Ok(done)
 }
-fn open_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
+/// Runs `op`, which opens a file or fails with an error term, and returns `{ok, Handle}`.
+fn call_open(
+    env: *mut ErlNifEnv,
+    argc: c_int,
+    argv: *const Term,
+    op: impl FnOnce(&[O]) -> Result<Result<File, O>, Badarg>,
+) -> Term {
+    let args = raw::args(argc, argv)
+        .iter()
+        .map(|arg| to_owned(*arg).map_err(|_| Badarg))
+        .collect::<Result<Vec<_>, _>>();
+    match args.and_then(|args| op(&args)) {
+        Ok(Ok(file)) => efile_term(env, file),
+        Ok(Err(error)) => make(env, &error),
+        Err(Badarg) => arinsal_nif::enif_make_badarg(env),
+    }
+}
+extern "C" fn open_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call_open(env, argc, argv, |a| {
         let O::List { elems: modes, tail } = &a[1] else {
             if a[1] == O::Nil {
                 return open_modes(&a[0], &[]);
             }
-            return Err(BifError::BADARG);
+            return Err(Badarg);
         };
         let _ = tail;
         open_modes(&a[0], modes)
     })
 }
-fn open_modes(path_arg: &O, modes: &[O]) -> Outcome {
+fn open_modes(path_arg: &O, modes: &[O]) -> Result<Result<File, O>, Badarg> {
     // Port of erts/emulator/nifs/common/prim_file_nif.c:497 and
     // erts/emulator/nifs/unix/unix_prim_file.c:138 (get_flags), OTP-29.1.1.
     let mut r = false;
@@ -419,7 +472,7 @@ fn open_modes(path_arg: &O, modes: &[O]) -> Outcome {
     }
     let path = match path_result(path_arg) {
         Ok(p) => p,
-        Err(e) => return Ok(e),
+        Err(e) => return Ok(Err(e)),
     };
     let mut opts = OpenOptions::new();
     opts.read(r)
@@ -434,33 +487,33 @@ fn open_modes(path_arg: &O, modes: &[O]) -> Outcome {
     match opts.open(&path) {
         Ok(file) => {
             if !directory && !skip_type && file.metadata().is_ok_and(|m| m.is_dir()) {
-                return Ok(error("eisdir"));
+                return Ok(Err(error("eisdir")));
             }
-            Ok(success(ref_for(file)))
+            Ok(Ok(file))
         }
-        Err(e) => Ok(posix(&e)),
+        Err(e) => Ok(Err(posix(&e))),
     }
 }
-fn close_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| close_impl(&a[0]))
+extern "C" fn close_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |_| close_impl(argv, argc))
 }
-fn delayed_close_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| close_impl(&a[0]))
+extern "C" fn delayed_close_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |_| close_impl(argv, argc))
 }
-fn file_desc_to_ref_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
+extern "C" fn file_desc_to_ref_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call_open(env, argc, argv, |a| {
         let fd = i32_number(&a[0])?;
         // SAFETY: fcntl only reads the descriptor state and does not take ownership.
         if unsafe { libc::fcntl(fd, libc::F_GETFL) } < 0 {
-            return Ok(posix(&std::io::Error::last_os_error()));
+            return Ok(Err(posix(&std::io::Error::last_os_error())));
         }
         // SAFETY: OTP transfers ownership of this existing file descriptor to the resource.
-        Ok(success(ref_for(unsafe { File::from_raw_fd(fd) })))
+        Ok(Ok(unsafe { File::from_raw_fd(fd) }))
     })
 }
-fn read_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
-        with_file(&a[0], |file| {
+extern "C" fn read_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |a| {
+        with_file(argv, argc, |file| {
             let Some(size) = numeric_i64(&a[1])? else {
                 return Ok(invalid());
             };
@@ -486,9 +539,9 @@ fn read_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
         })
     })
 }
-fn pread_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
-        with_file(&a[0], |file| {
+extern "C" fn pread_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |a| {
+        with_file(argv, argc, |file| {
             let (Some(offset), Some(size)) = (numeric_i64(&a[1])?, numeric_i64(&a[2])?) else {
                 return Ok(invalid());
             };
@@ -514,85 +567,86 @@ fn pread_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
         })
     })
 }
-/// Run `op` on the open file of handle `handle`; a closed handle is `{error, einval}`.
+/// Runs `op` on the open file of the handle `argv[0]` and the raw arguments; a closed handle
+/// is `{error, einval}`.
 // Port of erts/emulator/nifs/common/prim_file_nif.c:315-357 (file_handle_wrapper),
 // OTP-29.1.1.
 fn with_file_term(
-    ctx: &mut Ctx<'_>,
-    handle: Term,
-    op: impl FnOnce(&mut Ctx<'_>, &mut File) -> Result<Term, BifError>,
-) -> Result<Term, BifError> {
-    let id = handle_id(&to_owned(handle).map_err(|_| BifError::BADARG)?)?;
-    let handle = { handles().lock().unwrap().get(&id).cloned() };
-    let mut guard = handle.as_ref().map(|handle| handle.file.lock().unwrap());
-    match guard.as_mut().and_then(|guard| guard.as_mut()) {
-        Some(file) => op(ctx, file),
-        None => owned_term(ctx, &invalid()),
-    }
+    env: *mut ErlNifEnv,
+    argc: c_int,
+    argv: *const Term,
+    op: impl FnOnce(&mut File, &[Term]) -> Result<Term, Badarg>,
+) -> Term {
+    let args = raw::args(argc, argv);
+    let result = args.first().ok_or(Badarg).and_then(|&handle| {
+        let data = efile(handle)?;
+        let mut guard = data
+            .file
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match guard.as_mut() {
+            Some(file) => op(file, args),
+            None => Ok(make(env, &invalid())),
+        }
+    });
+    result.unwrap_or_else(|Badarg| arinsal_nif::enif_make_badarg(env))
 }
-fn owned_term(ctx: &mut Ctx<'_>, value: &O) -> Result<Term, BifError> {
-    from_owned(value, &mut Heap(&mut ctx.heap)).map_err(|_| BifError::SystemLimit)
+fn tuple_term(env: *mut ErlNifEnv, values: &[Term]) -> Term {
+    arinsal_nif::enif_make_tuple_from_array(env, values.as_ptr(), values.len() as u32)
 }
-fn atom_term(name: &str) -> Result<Term, BifError> {
-    arinsal_term::global_atoms()
-        .intern(name)
-        .map(Term::atom)
-        .map_err(|_| BifError::SystemLimit)
-}
-fn tuple_term(ctx: &mut Ctx<'_>, values: &[Term]) -> Result<Term, BifError> {
-    arinsal_term::TermBuilder::new(&mut Heap(&mut ctx.heap))
-        .tuple(values)
-        .map_err(|_| BifError::SystemLimit)
-}
-fn write_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
+extern "C" fn write_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
     // Port of erts/emulator/nifs/common/prim_file_nif.c:688-710 (write_nif_impl),
     // OTP-29.1.1: the iovec references the argument binaries; nothing is copied but
     // on-heap and unaligned binaries.
-    with_file_term(ctx, a[0], |ctx, file| {
+    with_file_term(env, argc, argv, |file, a| {
         let mut copy = Vec::new();
-        let mut input = iovec::inspect_iovec(a[1], 64, &mut copy).ok_or(BifError::BADARG)?;
-        match iovec::efile_writev(&*file, &mut input) {
-            Err(code) => owned_term(ctx, &posix_code(code)),
+        let mut input = iovec::inspect_iovec(a[1], 64, &mut copy).ok_or(Badarg)?;
+        Ok(match iovec::efile_writev(&*file, &mut input) {
+            Err(code) => make(env, &posix_code(code)),
             Ok(_) if input.tail != Term::NIL => {
-                let tail = input.tail;
-                tuple_term(ctx, &[atom_term("continue")?, tail])
+                tuple_term(env, &[make(env, &atom("continue")), input.tail])
             }
-            Ok(_) => atom_term("ok"),
-        }
+            Ok(_) => make(env, &ok()),
+        })
     })
 }
-fn pwrite_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
+extern "C" fn pwrite_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
     // Port of erts/emulator/nifs/common/prim_file_nif.c:752-780 (pwrite_nif_impl),
     // OTP-29.1.1.
-    with_file_term(ctx, a[0], |ctx, file| {
-        let offset = to_owned(a[1]).map_err(|_| BifError::BADARG)?;
+    with_file_term(env, argc, argv, |file, a| {
+        let offset = to_owned(a[1]).map_err(|_| Badarg)?;
         let offset = numeric_i64(&offset)?;
         let mut copy = Vec::new();
-        let mut input = iovec::inspect_iovec(a[2], 64, &mut copy).ok_or(BifError::BADARG)?;
+        let mut input = iovec::inspect_iovec(a[2], 64, &mut copy).ok_or(Badarg)?;
         let Some(offset) = offset.filter(|offset| *offset >= 0) else {
-            return owned_term(ctx, &invalid());
+            return Ok(make(env, &invalid()));
         };
-        match iovec::efile_pwritev(&*file, offset as u64, &mut input) {
-            Err(code) => owned_term(ctx, &posix_code(code)),
-            Ok(bytes_written) if input.tail != Term::NIL => {
-                let tail = input.tail;
-                let written = owned_term(ctx, &integer(bytes_written))?;
-                tuple_term(ctx, &[atom_term("continue")?, written, tail])
-            }
-            Ok(_) => atom_term("ok"),
-        }
+        Ok(
+            match iovec::efile_pwritev(&*file, offset as u64, &mut input) {
+                Err(code) => make(env, &posix_code(code)),
+                Ok(bytes_written) if input.tail != Term::NIL => tuple_term(
+                    env,
+                    &[
+                        make(env, &atom("continue")),
+                        make(env, &integer(bytes_written)),
+                        input.tail,
+                    ],
+                ),
+                Ok(_) => make(env, &ok()),
+            },
+        )
     })
 }
-fn seek_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
-        with_file(&a[0], |file| {
+extern "C" fn seek_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |a| {
+        with_file(argv, argc, |file| {
             let offset = signed(&a[2])?;
             let from = match name(&a[1]) {
                 Some("bof") if offset >= 0 => SeekFrom::Start(offset as u64),
                 Some("bof") => return Ok(invalid()),
                 Some("cur") => SeekFrom::Current(offset),
                 Some("eof") => SeekFrom::End(offset),
-                _ => return Err(BifError::BADARG),
+                _ => return Err(Badarg),
             };
             Ok(file
                 .seek(from)
@@ -601,9 +655,9 @@ fn seek_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
         })
     })
 }
-fn sync_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
-        with_file(&a[0], |file| {
+extern "C" fn sync_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |a| {
+        with_file(argv, argc, |file| {
             let data_only = i32_number(&a[1])?;
             // Port of erts/emulator/nifs/unix/unix_prim_file.c (efile_sync), OTP-29.1.1.
             #[cfg(target_vendor = "apple")]
@@ -622,9 +676,9 @@ fn sync_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
         })
     })
 }
-fn truncate_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
-        with_file(&a[0], |file| {
+extern "C" fn truncate_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |_| {
+        with_file(argv, argc, |file| {
             let position = match file.stream_position() {
                 Ok(p) => p,
                 Err(e) => return Ok(posix(&e)),
@@ -636,9 +690,9 @@ fn truncate_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
         })
     })
 }
-fn advise_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
-        with_file(&a[0], |_file| {
+extern "C" fn advise_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |a| {
+        with_file(argv, argc, |_file| {
             let (Some(offset), Some(length)) = (numeric_i64(&a[1])?, numeric_i64(&a[2])?) else {
                 return Ok(invalid());
             };
@@ -676,9 +730,9 @@ fn advise_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
         })
     })
 }
-fn allocate_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
-        with_file(&a[0], |file| {
+extern "C" fn allocate_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |a| {
+        with_file(argv, argc, |file| {
             let (Some(offset), Some(length)) = (numeric_i64(&a[1])?, numeric_i64(&a[2])?) else {
                 return Ok(invalid());
             };
@@ -756,16 +810,16 @@ fn allocate_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
         })
     })
 }
-fn get_handle_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
-        with_file(&a[0], |file| {
+extern "C" fn get_handle_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |_| {
+        with_file(argv, argc, |file| {
             Ok(O::Binary(file.as_raw_fd().to_ne_bytes().to_vec()))
         })
     })
 }
-fn ipread_s32bu_p32bu_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
-        with_file(&a[0], |file| {
+extern "C" fn ipread_s32bu_p32bu_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |a| {
+        with_file(argv, argc, |file| {
             let (Some(offset), Some(max)) = (numeric_i64(&a[1])?, numeric_i64(&a[2])?) else {
                 return Ok(invalid());
             };
@@ -871,8 +925,8 @@ fn handle_access(meta: &fs::Metadata) -> &'static str {
         _ => "none",
     }
 }
-fn read_info_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
+extern "C" fn read_info_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |a| {
         let follow = i32_number(&a[1])? != 0;
         let path = match path_result(&a[0]) {
             Ok(p) => p,
@@ -888,9 +942,9 @@ fn read_info_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
             .unwrap_or_else(|e| posix(&e)))
     })
 }
-fn read_handle_info_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
-        with_file(&a[0], |file| {
+extern "C" fn read_handle_info_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |_| {
+        with_file(argv, argc, |file| {
             Ok(file
                 .metadata()
                 .map(|m| {
@@ -901,8 +955,8 @@ fn read_handle_info_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError>
         })
     })
 }
-fn read_file_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
+extern "C" fn read_file_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |a| {
         let path = match path_result(&a[0]) {
             Ok(p) => p,
             Err(e) => return Ok(e),
@@ -915,8 +969,8 @@ fn read_file_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
             .unwrap_or_else(|e| posix(&e)))
     })
 }
-fn list_dir_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
+extern "C" fn list_dir_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |a| {
         let path = match path_result(&a[0]) {
             Ok(p) => p,
             Err(e) => return Ok(e),
@@ -935,8 +989,8 @@ fn list_dir_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
         Ok(success(O::list(names)))
     })
 }
-fn read_link_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
+extern "C" fn read_link_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |a| {
         let path = match path_result(&a[0]) {
             Ok(p) => p,
             Err(e) => return Ok(e),
@@ -947,11 +1001,12 @@ fn read_link_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
     })
 }
 fn unary_path(
-    ctx: &mut Ctx<'_>,
-    a: &[Term],
+    env: *mut ErlNifEnv,
+    argc: c_int,
+    argv: *const Term,
     op: impl FnOnce(PathBuf) -> std::io::Result<()>,
-) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
+) -> Term {
+    call(env, argc, argv, |a| {
         let path = match path_result(&a[0]) {
             Ok(p) => p,
             Err(e) => return Ok(e),
@@ -960,11 +1015,12 @@ fn unary_path(
     })
 }
 fn binary_path(
-    ctx: &mut Ctx<'_>,
-    a: &[Term],
+    env: *mut ErlNifEnv,
+    argc: c_int,
+    argv: *const Term,
     op: impl FnOnce(PathBuf, PathBuf) -> std::io::Result<()>,
-) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
+) -> Term {
+    call(env, argc, argv, |a| {
         let first = match path_result(&a[0]) {
             Ok(p) => p,
             Err(e) => return Ok(e),
@@ -978,15 +1034,15 @@ fn binary_path(
             .unwrap_or_else(|e| posix(&e)))
     })
 }
-fn make_dir_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    unary_path(ctx, a, fs::create_dir)
+extern "C" fn make_dir_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    unary_path(env, argc, argv, fs::create_dir)
 }
-fn del_file_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    unary_path(ctx, a, fs::remove_file)
+extern "C" fn del_file_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    unary_path(env, argc, argv, fs::remove_file)
 }
-fn del_dir_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
+extern "C" fn del_dir_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
     // Port of erts/emulator/nifs/unix/unix_prim_file.c (efile_del_dir), OTP-29.1.1.
-    call(ctx, a, |a| {
+    call(env, argc, argv, |a| {
         let path = match path_result(&a[0]) {
             Ok(path) => path,
             Err(error) => return Ok(error),
@@ -1010,9 +1066,9 @@ fn del_dir_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
         }
     })
 }
-fn rename_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
+extern "C" fn rename_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
     // Port of erts/emulator/nifs/unix/unix_prim_file.c (efile_rename), OTP-29.1.1.
-    call(ctx, a, |a| {
+    call(env, argc, argv, |a| {
         let old_path = match path_result(&a[0]) {
             Ok(path) => path,
             Err(error) => return Ok(error),
@@ -1036,36 +1092,36 @@ fn rename_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
         }
     })
 }
-fn make_hard_link_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    binary_path(ctx, a, fs::hard_link)
+extern "C" fn make_hard_link_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    binary_path(env, argc, argv, fs::hard_link)
 }
-fn make_soft_link_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    binary_path(ctx, a, std::os::unix::fs::symlink)
+extern "C" fn make_soft_link_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    binary_path(env, argc, argv, std::os::unix::fs::symlink)
 }
-fn get_cwd_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |_| {
+extern "C" fn get_cwd_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |_| {
         Ok(std::env::current_dir()
             .map(|p| success(O::Binary(p.into_os_string().into_vec())))
             .unwrap_or_else(|e| posix(&e)))
     })
 }
-fn set_cwd_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    unary_path(ctx, a, std::env::set_current_dir)
+extern "C" fn set_cwd_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    unary_path(env, argc, argv, std::env::set_current_dir)
 }
-fn get_device_cwd_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
+extern "C" fn get_device_cwd_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |a| {
         i32_number(&a[0])?;
         Ok(error("enotsup"))
     })
 }
-fn altname_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| match path_result(&a[0]) {
+extern "C" fn altname_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |a| match path_result(&a[0]) {
         Ok(_) => Ok(error("enotsup")),
         Err(e) => Ok(e),
     })
 }
-fn set_permissions_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
+extern "C" fn set_permissions_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |a| {
         let mode = u32_number(&a[1])? & 0o7777;
         let path = match path_result(&a[0]) {
             Ok(p) => p,
@@ -1078,8 +1134,8 @@ fn set_permissions_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> 
         Ok(result.map(|()| ok()).unwrap_or_else(|e| posix(&e)))
     })
 }
-fn set_owner_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
+extern "C" fn set_owner_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |a| {
         let uid = i32_number(&a[1])?;
         let gid = i32_number(&a[2])?;
         let path = match path_result(&a[0]) {
@@ -1094,8 +1150,8 @@ fn set_owner_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
             .unwrap_or_else(|e| posix(&e.into())))
     })
 }
-fn set_time_nif(ctx: &mut Ctx<'_>, a: &[Term]) -> Result<Term, BifError> {
-    call(ctx, a, |a| {
+extern "C" fn set_time_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    call(env, argc, argv, |a| {
         let atime = signed(&a[1])?;
         let mtime = signed(&a[2])?;
         let _ctime = signed(&a[3])?;

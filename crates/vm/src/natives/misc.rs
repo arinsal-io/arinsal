@@ -1,7 +1,7 @@
 //! Miscellaneous OTP 29.1.1 BIFs whose state belongs to the VM process layer.
 
 use crate::process::Message;
-use crate::{Process, Vm, VmError};
+use crate::{Process, VmError};
 use arinsal_etf::OwnedTerm as O;
 use arinsal_sched::RunCtx;
 use arinsal_term::{Term, TermBuilder, from_owned, to_owned};
@@ -33,52 +33,6 @@ static PROFILE_UNIQUE: AtomicU64 = AtomicU64::new(0);
 fn profile() -> &'static Mutex<Profile> {
     static PROFILE: OnceLock<Mutex<Profile>> = OnceLock::new();
     PROFILE.get_or_init(|| Mutex::new(Profile::default()))
-}
-
-pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] = &[
-    ("erl_ddll", "demonitor", 1),
-    ("erl_ddll", "format_error_int", 1),
-    ("erl_ddll", "info", 2),
-    ("erl_ddll", "loaded_drivers", 0),
-    ("erl_ddll", "monitor", 2),
-    ("erl_ddll", "try_load", 3),
-    ("erl_ddll", "try_unload", 2),
-    ("erlang", "dt_append_vm_tag_data", 1),
-    ("erlang", "dt_get_tag", 0),
-    ("erlang", "dt_get_tag_data", 0),
-    ("erlang", "dt_prepend_vm_tag_data", 1),
-    ("erlang", "dt_put_tag", 1),
-    ("string", "list_to_float", 1),
-];
-
-pub(crate) fn call(
-    _vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    module: &str,
-    function: &str,
-    args: super::NativeArgs<'_>,
-) -> Option<Result<Term, VmError>> {
-    args.with_values(process, |process, args| {
-        let result = match (module, function, args.len()) {
-            ("erlang", "dt_get_tag" | "dt_get_tag_data", 0) => {
-                Ok(Term::atom(arinsal_term::atoms::UNDEFINED))
-            }
-            ("erlang", "dt_put_tag", 1) => Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
-            ("erlang", "dt_append_vm_tag_data" | "dt_prepend_vm_tag_data", 1) => Ok(args[0]),
-            ("erl_ddll", "loaded_drivers", 0) => crate::ddll::loaded_drivers(process),
-            ("erl_ddll", "info", 2) => crate::ddll::info(process, args),
-            ("erl_ddll", "try_load", 3) => crate::ddll::try_load(process, ctx, args),
-            ("erl_ddll", "try_unload", 2) => crate::ddll::try_unload(process, ctx, args),
-            ("erl_ddll", "format_error_int", 1) => crate::ddll::format_error(process, args[0]),
-            ("erl_ddll", "monitor", 2) => crate::ddll::monitor(process, ctx, args),
-            ("erl_ddll", "demonitor", 1) => crate::ddll::demonitor(ctx, args[0]),
-            ("string", "list_to_float", 1) => string_list_to_float(process, args[0]),
-            _ => return None,
-        };
-        let _ = ctx;
-        Some(result)
-    })
 }
 
 /// `erts_system_profile_clear`.
@@ -371,7 +325,7 @@ fn profile_timestamp(timestamp: Timestamp) -> O {
     }
 }
 
-fn string_list_to_float(process: &mut Process, term: Term) -> Result<Term, VmError> {
+pub(crate) fn string_list_to_float(process: &mut Process, term: Term) -> Result<Term, VmError> {
     // Port of erts/emulator/beam/bif.c:3517 (string_list_to_float_1), OTP-29.1.1.
     let owned = to_owned(term).map_err(|_| badarg())?;
     if owned == O::Nil

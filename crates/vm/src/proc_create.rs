@@ -1585,8 +1585,6 @@ pub(crate) struct ProcessCold {
     pub(crate) off_heap_msgq: bool,
     /// Stable snapshot and cursor for a trapped `persistent_term:get/0` call.
     pub(crate) persistent_get_all: Option<Box<PersistentGetAll>>,
-    /// Result of `delete_module/1` retained until its code barrier commits the index.
-    pub(crate) delete_module_result: Option<Term>,
     /// Breakpoint update a trace BIF caller finishes between code barriers while it holds
     /// the code modification permission.
     pub(crate) trace_finish: Option<Box<crate::trace_bp::TraceFinish>>,

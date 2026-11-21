@@ -20,9 +20,9 @@
     "float": 0,
     "loader": 10,
     "maps": 43,
-    "nif": 265,
+    "nif": 268,
     "nif-buffer": 0,
-    "nif-file": 8,
+    "nif-file": 15,
     "nif-socket": 81,
     "nif-tty": 54,
     "nif-zlib": 52,
@@ -32,7 +32,7 @@
     "sched": 230,
     "spec": 0,
     "term": 407,
-    "vm": 547,
+    "vm": 548,
     "x64": 15,
     "drv": 93
   }

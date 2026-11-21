@@ -1,7 +1,7 @@
 //! OS environment BIFs.
 //!
 //! Port of erts/emulator/beam/erl_bif_os.c (os_env_0, os_getenv_1, os_putenv_2,
-//! os_unsetenv_1, os_set_signal_2), OTP-29.1.1. The environment storage is
+//! os_unsetenv_1, os_getpid_0, os_set_signal_2), OTP-29.1.1. The environment storage is
 //! `erts_osenv_t` in `crate::erl_osenv`, protected by its process-wide rwlock.
 
 use crate::VmError;
@@ -89,6 +89,39 @@ pub(crate) extern "C" fn env_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) 
     crate::native_hooks::raw(result)
 }
 
+/// `os:getpid/0`: the OS process id as a character list of decimal digits.
+// Port of erts/emulator/beam/erl_bif_os.c:60-69 (os_getpid_0), OTP-29.1.1.
+pub(crate) extern "C" fn getpid_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let mut buf = [0u8; 21];
+    let len = sys_get_pid(&mut buf);
+    let mut heap = crate::ProcessHeapHandle(&mut process.heap);
+    let term = TermBuilder::new(&mut heap)
+        .bytes_to_list(&buf[..len])
+        .expect("HAlloc");
+    crate::native_hooks::raw(term)
+}
+
+/// Decimal OS pid into `buf`, as `sys_get_pid`.
+fn sys_get_pid(buf: &mut [u8; 21]) -> usize {
+    let mut n = u64::from(std::process::id());
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let len = buf.len() - i;
+    buf.copy_within(i.., 0);
+    len
+}
+
 /// `os:getenv/1`.
 // Port of erts/emulator/beam/erl_bif_os.c:94-111 (os_getenv_1), OTP-29.1.1.
 pub(crate) extern "C" fn getenv_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
@@ -169,5 +202,39 @@ pub(crate) extern "C" fn set_signal_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
     match crate::sys_signals::set_signal(process, signal, action) {
         Ok(value) => crate::native_hooks::raw(value),
         Err(error) => super::bif::bif_ret(c_p, i, Err(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Process;
+
+    #[test]
+    fn getpid_0_returns_decimal_charlist() {
+        let mut process = Process::new();
+        let raw = getpid_0(
+            std::ptr::from_mut(&mut process).cast(),
+            std::ptr::null_mut(),
+            0,
+        );
+        assert_ne!(
+            raw,
+            arinsal_term::THE_NON_VALUE,
+            "freason={}",
+            process.heap.abi.exc.freason
+        );
+        let term = crate::native_hooks::from_raw(raw);
+        let expected = std::process::id().to_string();
+        let mut chars = String::new();
+        let mut cursor = term;
+        while cursor != Term::NIL {
+            // SAFETY: `getpid_0` built this cons cell on `process.heap`.
+            let (head, tail) = unsafe { cursor.cons_ref() }.expect("pid charlist cons");
+            let code = head.as_small().expect("digit smallint") as u32;
+            chars.push(char::from_u32(code).expect("digit char"));
+            cursor = tail;
+        }
+        similar_asserts::assert_eq!(chars, expected);
     }
 }

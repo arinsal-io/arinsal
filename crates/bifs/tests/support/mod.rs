@@ -34,14 +34,6 @@ pub fn call(module: &str, name: &str, args: &[OwnedTerm]) -> CallResult {
                 BifError::Unsupported(reason) => {
                     return CallResult::TransportError(format!("unsupported: {reason}"));
                 }
-                BifError::Dirty(class) => {
-                    return CallResult::TransportError(format!("dirty reschedule: {class:?}"));
-                }
-                BifError::DirtyTrap => {
-                    return CallResult::TransportError(
-                        "dirty trap requires process context".into(),
-                    );
-                }
             };
             CallResult::Exception {
                 class: class.to_owned(),

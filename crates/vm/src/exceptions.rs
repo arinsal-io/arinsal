@@ -261,13 +261,6 @@ pub(super) fn bif_error_with_atoms(
     args: &[Term],
     error: BifError,
 ) -> VmError {
-    if let BifError::Dirty(class) = error {
-        return match class {
-            arinsal_bifs::SchedulerClass::Normal => VmError::Yield,
-            arinsal_bifs::SchedulerClass::DirtyCpu => VmError::Dirty(arinsal_sched::DirtyKind::Cpu),
-            arinsal_bifs::SchedulerClass::DirtyIo => VmError::Dirty(arinsal_sched::DirtyKind::Io),
-        };
-    }
     // A raised BIF exception abandons the suspended call before catch/after
     // code runs, so its process-local continuation must not survive unwind.
     if let Some(pending) = p.take_work(|w| w.bif_trap.take()) {
@@ -312,12 +305,7 @@ pub(super) fn bif_error_with_atoms(
             BifError::Badarith => atom("badarith")?,
             BifError::SystemLimit => atom("system_limit")?,
             BifError::Error(value) => value,
-            BifError::Raise { .. }
-            | BifError::Unsupported(_)
-            | BifError::Dirty(_)
-            | BifError::DirtyTrap => {
-                unreachable!()
-            }
+            BifError::Raise { .. } | BifError::Unsupported(_) => unreachable!(),
         };
         Ok(Trap {
             class: Class::Error,

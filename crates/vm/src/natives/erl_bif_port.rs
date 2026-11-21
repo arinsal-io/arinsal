@@ -1,7 +1,7 @@
 //! The port BIFs of erl_bif_port.c.
 //!
 //! Port of erts/emulator/beam/erl_bif_port.c (erts_internal_open_port_2,
-//! erts_internal_port_command_3 stays on the executor: ERTS_BIF_YIELD3 on a busy port,
+//! erts_internal_port_command_3 (`ERTS_BIF_YIELD3` on a busy port),
 //! erts_internal_port_call_3, erts_internal_port_control_3, erts_internal_port_close_1,
 //! erts_internal_port_connect_2, erts_internal_port_info_1, erts_internal_port_info_2,
 //! port_set_data_2, port_get_data_1, decode_packet_3), OTP-29.1.1. Each BIF is
@@ -121,6 +121,18 @@ pub(crate) extern "C" fn erts_internal_open_port_2(
         result
     });
     bif_ret(c_p, i, result.and_then(port_reply))
+}
+
+/// `erts_internal:port_command/3`.
+// Port of erts/emulator/beam/erl_bif_port.c (erts_internal_port_command_3), OTP-29.1.1.
+pub(crate) extern "C" fn erts_internal_port_command_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    crate::natives::bif::bif_sched::<3>(c_p, reg, i, |_vm, process, ctx, args| {
+        crate::port::port_command(process, ctx, args[0], args[1], &args)
+    })
 }
 
 /// `erts_internal:port_call/3`.

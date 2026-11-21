@@ -111,8 +111,7 @@ impl BeamModuleAssembler {
         let wait = self.msg_label(wait)?;
         self.lea_label(ARG2, wait)?;
         let fragment = self.ga_get(GlobalLabels::ILoopRecShared)?;
-        let target = self.resolve_fragment(fragment);
-        self.asm.fragment_call(target)
+        self.asm.fragment_call_abs(fragment)
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:247-263 (emit_remove_message),
@@ -342,7 +341,7 @@ mod tests {
 
     /// One erts dump line with every displacement to code outside the block (labels, the
     /// module's fragment thunks, absolute runtime calls) written as `fill` bytes.
-    fn masked(line: &str, fill: u8, relative_fragment_call: bool) -> String {
+    fn masked(line: &str, fill: u8, _relative_fragment_call: bool) -> String {
         let bytes = |opcode: &[u8], width: usize| {
             let all: Vec<String> = opcode
                 .iter()
@@ -356,11 +355,7 @@ mod tests {
         if let Some(target) = line.strip_prefix("call ")
             && target.parse::<u64>().is_ok()
         {
-            return if relative_fragment_call {
-                bytes(&[0xe8], 4)
-            } else {
-                bytes(&[0x40, 0xe8], 4)
-            };
+            return bytes(&[0x40, 0xe8], 4);
         }
         if let Some((dst, target)) = line
             .strip_prefix("lea ")
@@ -411,7 +406,7 @@ mod tests {
                         output.pop();
                     }
                     let prefix_len = gnu_as(&output).expect("GNU as for call prefix").len();
-                    let padding = (4 - (prefix_len + 5) % 4) % 4;
+                    let padding = (4 - (prefix_len + 6) % 4) % 4;
                     if padding > 0 {
                         output.push(format!(".byte {}", NOPS[padding - 1]));
                     }

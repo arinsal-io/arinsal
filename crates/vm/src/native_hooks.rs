@@ -74,7 +74,7 @@ pub(crate) fn note_call_site(process: &mut Process, reg: *mut u64) {
     if let Some((process, registers)) =
         scheduler_registers_at(process, SchedulerRegisters::from_reg(reg))
     {
-        process.native_call_pc = registers.tmp_mem[6] as usize;
+        process.native_call_pc = registers.extra_tmp[1] as usize;
     }
 }
 

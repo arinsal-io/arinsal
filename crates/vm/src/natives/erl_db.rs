@@ -13,34 +13,64 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_bifs::ProcessHeapHandle;
 use arinsal_term::{MagicBin, Term, TermBuilder, atoms};
 
-/// `BIF_RET` / `BIF_ERROR` of an ETS body. A failure that is not an exception is an outcome only the
-/// scheduler completes (a yield).
+/// `BIF_RET` / `BIF_ERROR` of an ETS body named `bif` (`"m:f/a"`, its `BIF_TRAP_EXPORT(bix)`).
 #[inline(always)]
-fn finish(c_p: *mut ProcessHeader, i: u64, result: Result<arinsal_term::Term, VmError>) -> u64 {
+fn finish(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+    bif: &'static str,
+    result: Result<arinsal_term::Term, VmError>,
+) -> u64 {
     match result {
         Ok(value) => crate::native_hooks::raw(value),
-        Err(error) => finish_error(c_p, i, error),
+        Err(error) => finish_error(c_p, reg, i, bif, error),
     }
 }
 
 #[cold]
 #[inline(never)]
-fn finish_error(c_p: *mut ProcessHeader, i: u64, error: VmError) -> u64 {
+fn finish_error(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+    bif: &'static str,
+    error: VmError,
+) -> u64 {
     match error {
         VmError::Freason(freason) => db_bif_fail(c_p, freason),
-        error => crate::native_helpers::bif_return_current(c_p, i, error),
+        // `db_get_table` found the table busy: `*freason_p = TRAP`.
+        VmError::Yield => db_bif_fail_trap(c_p, reg, i, bif),
+        error => crate::natives::bif::bif_ret(c_p, i, Err(error)),
     }
 }
 
 /// `db_bif_fail`: `p->freason = freason; return THE_NON_VALUE`. A cause the failure names is
-/// already in `p->fvalue`. `freason == TRAP` is a continuation (`ERTS_BIF_PREP_TRAP`); those
-/// arrive as `Yield` / `TrapExport` and go through `bif_return_current`, not here.
+/// already in `p->fvalue`. `freason == TRAP` is [`db_bif_fail_trap`].
 // Port of erts/emulator/beam/erl_db.c (`db_bif_fail`) and bif.h (`BIF_ERROR`), OTP-29.1.1.
 fn db_bif_fail(c_p: *mut ProcessHeader, freason: u64) -> u64 {
     if let Some(process) = crate::native_hooks::process_from_header(c_p) {
         process.heap.abi.exc.freason = freason;
     }
     arinsal_term::THE_NON_VALUE
+}
+
+/// `db_bif_fail` with `freason == TRAP`: `ERTS_BIF_PREP_TRAP(BIF_TRAP_EXPORT(bix), p, arity)`.
+/// The BIF retries itself with the arguments it was called with, still in `reg`.
+// Port of erts/emulator/beam/erl_db.c:102-115 (db_bif_fail), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn db_bif_fail_trap(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif: &'static str) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    let arity = bif
+        .rsplit_once('/')
+        .and_then(|(_, arity)| arity.parse::<usize>().ok())
+        .expect("an ETS BIF name is m:f/a");
+    let args = crate::bif_table::bif_arg_vec(reg, arity);
+    let trap = crate::ExportTrap::new(process, bif, args);
+    crate::natives::bif::bif_ret(c_p, i, Err(VmError::TrapExport(trap)))
 }
 
 fn insert_body<const NEW: bool>(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
@@ -54,7 +84,7 @@ fn insert_body<const NEW: bool>(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) 
         return ets_insert_2_list_driver::<NEW>(c_p, reg, i, process, x);
     }
     let result = ets::ets_insert_2::<NEW>(process, &x);
-    finish(c_p, i, result)
+    finish(c_p, reg, i, insert_bif(NEW), result)
 }
 
 /// `ets_insert_2_list_info` in the magic binary a trapped list insert keeps: the slice state and
@@ -98,7 +128,7 @@ fn ets_insert_2_list_driver<const NEW: bool>(
     if let Err(error) = ets::help_busy_table(process, tid, own_list_insert) {
         return match state {
             Some(state) => trap_list(c_p, reg, i, process, NEW, tid, objects, state, state_mref),
-            None => finish_error(c_p, i, error),
+            None => finish_error(c_p, reg, i, insert_bif(NEW), error),
         };
     }
     let Some(caller) = process.self_pid().and_then(|pid| pid.to_term()) else {
@@ -112,7 +142,7 @@ fn ets_insert_2_list_driver<const NEW: bool>(
         Err(error) => {
             // `ERTS_BIF_ERROR_TRAPPED2(p, freason, BIF_TRAP_EXPORT(bix), ctx->tid, ctx->list)`.
             crate::bif_table::set_bif_arg(reg, 1, objects);
-            finish_error(c_p, i, error)
+            finish_error(c_p, reg, i, insert_bif(NEW), error)
         }
     }
 }
@@ -157,21 +187,25 @@ fn trap_list(
     process.set_gc_enabled(false);
     // The slice is spent: BUMP_REDS to the end.
     ets::bump_direct(process, isize::MAX);
-    let export = if insert_new {
-        "ets:insert_new/2"
-    } else {
-        "ets:insert/2"
-    };
     let trap = VmError::TrapExport(crate::ExportTrap::new(
         process,
-        export,
+        insert_bif(insert_new),
         vec![tid, state_mref],
     ));
-    crate::native_helpers::bif_return_current(c_p, i, trap)
+    crate::natives::bif::bif_ret(c_p, i, Err(trap))
 }
 
 /// `sizeof(ets_insert_2_list_info)`: the payload size the magic binary reports.
 const ERTS_LIST_STATE_SIZE: usize = 88;
+
+/// `BIF_TRAP_EXPORT(BIF_ets_insert_2)` / `BIF_TRAP_EXPORT(BIF_ets_insert_new_2)`.
+const fn insert_bif(insert_new: bool) -> &'static str {
+    if insert_new {
+        "ets:insert_new/2"
+    } else {
+        "ets:insert/2"
+    }
+}
 
 /// `ets:insert/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_insert_2), OTP-29.1.1.
@@ -194,7 +228,7 @@ pub(crate) extern "C" fn ets_lookup_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
     process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let result = ets::ets_lookup_2(process, &x);
-    finish(c_p, i, result)
+    finish(c_p, reg, i, "ets:lookup/2", result)
 }
 
 /// One ETS BIF body: the table operation on the scheduler's data, `BIF_ERROR` on failure.
@@ -208,7 +242,13 @@ macro_rules! ets_bif {
             process.heap.note_bif_entry();
             let x = bif_args::<$arity>(reg);
             let result = ets_body(process, ets::EtsBif::$kind, &x);
-            finish(c_p, i, result)
+            finish(
+                c_p,
+                reg,
+                i,
+                concat!($module, ":", $function, "/", $arity),
+                result,
+            )
         }
     };
 }
@@ -240,7 +280,7 @@ pub(crate) extern "C" fn ets_member_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
     process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let result = ets::ets_member_2(process, &x);
-    finish(c_p, i, result)
+    finish(c_p, reg, i, "ets:member/2", result)
 }
 
 ets_bif!(
@@ -462,7 +502,7 @@ pub(crate) extern "C" fn ets_delete_trap_1(c_p: *mut ProcessHeader, reg: *mut u6
                 "ets:delete_trap/1",
                 vec![state],
             ));
-            crate::native_helpers::bif_return_current(c_p, i, trap)
+            crate::natives::bif::bif_ret(c_p, i, Err(trap))
         }
         Some(true) => {
             state.with_magic_payload_mut::<FreeState, _>(|holder| holder.0 = None);
@@ -510,7 +550,7 @@ pub(crate) extern "C" fn ets_reverse_3(c_p: *mut ProcessHeader, reg: *mut u64, i
                 "ets:reverse/3",
                 vec![list, result, a3],
             ));
-            return crate::native_helpers::bif_return_current(c_p, i, trap);
+            return crate::natives::bif::bif_ret(c_p, i, Err(trap));
         }
         let Ok(cell) = TermBuilder::new(&mut heap).cons(head, result) else {
             return crate::natives::bif::bif_system_limit(c_p);

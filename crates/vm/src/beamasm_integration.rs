@@ -55,9 +55,6 @@ pub(crate) struct DispatchTarget {
     /// The MFA is a light (not heap) BIF in the BIF table (erts `Export.bif_number` with the
     /// light-BIF kind), looked up once at intern.
     pub light_kind: bool,
-    /// The process BIF a light BIF call runs straight away, for a native that needs only its
-    /// process (see `natives::ProcessBif`); the executor still runs it for interpreted code.
-    pub light_process_bif: Option<crate::natives::ProcessBif>,
 }
 
 /// Whether `module:function/arity` is a light BIF of the BIF table.
@@ -230,18 +227,7 @@ impl DispatchRegistry {
         entry: &Arc<DispatchTarget>,
     ) -> &'static DispatchTarget {
         self.by_identity.entry(identity).or_insert_with(|| {
-            let mut leaked = DispatchTarget::clone(entry);
-            // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:378-471 (call_light_bif_shared),
-            // OTP-29.1.1: erts calls every BIF from the generated code with `c_p`, so a native
-            // that needs only its process is called the same way.
-            leaked.light_process_bif = if leaked.class == arinsal_loader::ImportClass::Native {
-                u8::try_from(leaked.arity).ok().and_then(|arity| {
-                    crate::natives::process_bif(&leaked.module, &leaked.function, arity)
-                })
-            } else {
-                None
-            };
-            let target: &'static DispatchTarget = Box::leak(Box::new(leaked));
+            let target: &'static DispatchTarget = Box::leak(Box::new(DispatchTarget::clone(entry)));
             // Port of erts/emulator/beam/jit/beam_jit_main.cpp (install_bifs:
             // `trampoline.bif.op = op_call_bif_W`), OTP-29.1.1: a BIF, or a native the runtime
             // implements in place of Erlang code, is called by the trampoline; any other
@@ -351,7 +337,6 @@ pub(crate) fn make_export(mfa: Mfa) -> &'static Arc<arinsal_term::ExportEntry> {
             arity: mfa.2,
             class,
             native_bits: bits,
-            light_process_bif: None,
         }
     });
     entry.export_object()
@@ -411,7 +396,6 @@ fn import_entries(module: &arinsal_loader::Module) -> Option<ImportEntries> {
                 arity: u32::from(import.arity),
                 class,
                 native_bits: bits,
-                light_process_bif: None,
             }
         });
         bindings.push((mfa, entry.export_object()));
@@ -453,7 +437,6 @@ fn bif_mfa_entry(module: &str, function: &str, arity: u32) -> Option<usize> {
             arity,
             class,
             native_bits: bits,
-            light_process_bif: None,
         })
     }));
     let identity = Arc::as_ptr(entry.slot) as usize;
@@ -490,7 +473,6 @@ fn publish_module(
                 arity: u32::from(export.arity),
                 class,
                 native_bits: bits,
-                light_process_bif: None,
             }
         });
         dispatch_entries.push((mfa, target));

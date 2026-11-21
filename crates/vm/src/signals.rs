@@ -480,7 +480,7 @@ pub(crate) fn ref_id(term: Term) -> Option<u64> {
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:8893
 // (erts_internal_dirty_process_handle_signals_1), OTP-29.1.1.
-fn dirty_process_handle_signals(
+pub(crate) fn dirty_process_handle_signals(
     vm: &mut Vm,
     process: &Process,
     ctx: &mut RunCtx<'_, crate::Process>,
@@ -525,7 +525,6 @@ pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] = &[
     ("erlang", "monitor", 3),
     ("erlang", "demonitor", 1),
     ("erlang", "demonitor", 2),
-    ("erts_internal", "dirty_process_handle_signals", 1),
 ];
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -535,26 +534,6 @@ pub(crate) fn recognizes(module: &str, function: &str, arity: u8) -> bool {
         .any(|&(item_module, item_function, item_arity)| {
             item_module == module && item_function == function && item_arity == arity
         })
-}
-
-#[derive(Clone, Copy)]
-enum SignalBif {
-    DirtyProcessHandleSignals1,
-}
-
-macro_rules! resolved_signal_handler {
-    ($name:ident, $entry:ident) => {
-        fn $name(
-            vm: &mut Vm,
-            process: &mut Process,
-            ctx: &mut RunCtx<'_, crate::Process>,
-            args: crate::natives::NativeArgs<'_>,
-        ) -> Option<Result<Term, VmError>> {
-            Some(args.with_values(process, |process, args| {
-                call_resolved(vm, process, ctx, SignalBif::$entry, args)
-            }))
-        }
-    };
 }
 
 /// Clear alias state from this process's monitor tree, retaining an active monitor when present.
@@ -695,19 +674,6 @@ fn finish_demonitor_origin(
     }
 }
 
-resolved_signal_handler!(dirty_process_handle_signals1, DirtyProcessHandleSignals1);
-
-pub(crate) fn handler(
-    module: &str,
-    function: &str,
-    arity: u8,
-) -> Option<crate::natives::ResolvedNative> {
-    Some(match (module, function, arity) {
-        ("erts_internal", "dirty_process_handle_signals", 1) => dirty_process_handle_signals1,
-        _ => return None,
-    })
-}
-
 /// Resolve a process-aware BIF from the atom identities carried by apply/3.
 /// The table is built once from the same load-time resolver used for imports.
 pub(crate) fn handler_atoms(
@@ -736,11 +702,7 @@ pub(crate) fn handler_atoms(
                     (m, f, 2) if m == arinsal_term::atoms::ERLANG && f == atom_id("demonitor")? => {
                         crate::natives::NativeEntry::Direct(crate::natives::bif::demonitor_executor)
                     }
-                    _ => crate::natives::NativeEntry::Resolved(handler(
-                        global_atoms().text(module)?,
-                        global_atoms().text(function)?,
-                        arity,
-                    )?),
+                    _ => return None,
                 };
                 Some(((module, function, arity), entry))
             })
@@ -876,21 +838,6 @@ fn named_on_this_node(target: Term, local_node: Option<Atom>) -> Option<Atom> {
     }
     let (name, node) = (tuple.get(0)?.as_atom()?, tuple.get(1)?.as_atom()?);
     (Some(node) == local_node).then_some(name)
-}
-
-fn call_resolved(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    entry: SignalBif,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    match (entry, args) {
-        (SignalBif::DirtyProcessHandleSignals1, [arg]) => {
-            dirty_process_handle_signals(vm, process, ctx, *arg)
-        }
-        _ => Err(VmError::Unsupported("resolved signal BIF arity".into())),
-    }
 }
 
 /// Work a target process runs when it next handles signals.

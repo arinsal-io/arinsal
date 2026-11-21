@@ -257,10 +257,9 @@ pub(crate) fn efile_pwritev(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arinsal_bifs::ProcessHeapHandle;
     use arinsal_term::{ProcessHeap, TermBuilder};
 
-    fn list(heap: &mut ProcessHeapHandle<'_>, items: &[Term]) -> Term {
+    fn list(heap: &mut ProcessHeap, items: &[Term]) -> Term {
         let mut list = Term::NIL;
         for item in items.iter().rev() {
             list = TermBuilder::new(heap).cons(*item, list).unwrap();
@@ -271,12 +270,12 @@ mod tests {
     #[test]
     fn refc_binaries_are_referenced_and_heap_or_unaligned_ones_copied() {
         let mut process = ProcessHeap::with_words(1024);
-        let mut heap = ProcessHeapHandle(&mut process);
+        let heap = &mut process;
         let data: Vec<u8> = (0..=255).cycle().take(1 << 20).collect();
-        let refc = TermBuilder::new(&mut heap).binary(&data).unwrap();
-        let small = TermBuilder::new(&mut heap).binary(b"small").unwrap();
-        let empty = TermBuilder::new(&mut heap).binary(b"").unwrap();
-        let input = list(&mut heap, &[refc, empty, small, refc]);
+        let refc = TermBuilder::new(&mut *heap).binary(&data).unwrap();
+        let small = TermBuilder::new(&mut *heap).binary(b"small").unwrap();
+        let empty = TermBuilder::new(&mut *heap).binary(b"").unwrap();
+        let input = list(heap, &[refc, empty, small, refc]);
         let refc_bytes = part(refc).unwrap().bytes.as_ptr();
         let mut copy = Vec::new();
         let vec = inspect_iovec(input, 64, &mut copy).unwrap();
@@ -298,16 +297,16 @@ mod tests {
         copy_binary_to_buffer(&mut out, &bytes, 3);
         assert_eq!(out, [0b0101_0110, 0b0110_0111]);
         let mut process = ProcessHeap::with_words(1024);
-        let mut heap = ProcessHeapHandle(&mut process);
-        let item = TermBuilder::new(&mut heap).binary(b"x").unwrap();
-        let input = list(&mut heap, &[item; 65]);
+        let heap = &mut process;
+        let item = TermBuilder::new(&mut *heap).binary(b"x").unwrap();
+        let input = list(heap, &[item; 65]);
         let mut copy = Vec::new();
         let vec = inspect_iovec(input, 64, &mut copy).unwrap();
         assert_eq!(vec.iov.len(), 64);
         let (_, rest) = cell(vec.tail).unwrap();
         assert_eq!(rest, Term::NIL);
-        let bits = TermBuilder::new(&mut heap).bitstring(b"\xff", 7).unwrap();
-        let improper = TermBuilder::new(&mut heap).cons(bits, Term::NIL).unwrap();
+        let bits = TermBuilder::new(&mut *heap).bitstring(b"\xff", 7).unwrap();
+        let improper = TermBuilder::new(&mut *heap).cons(bits, Term::NIL).unwrap();
         assert!(inspect_iovec(improper, 64, &mut copy).is_none());
     }
 }

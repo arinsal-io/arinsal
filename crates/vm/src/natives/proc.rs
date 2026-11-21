@@ -759,9 +759,12 @@ fn process_info(
 
 /// The process `process_info_aux` reads (`rp` in erts). The result is always built on the
 /// caller, whose heap is the factory (`hfact`); `Caller` is the case `rp == c_p`.
+/// `CallerForOther` is `rp == c_p` answering another process's request signal: erts sets
+/// `ERTS_PI_FLAG_REQUEST_FOR_OTHER` on the request (erl_bif_info.c:1483, `send_signal`).
 #[derive(Clone, Copy)]
 enum InfoSource<'a> {
     Caller,
+    CallerForOther,
     Other(&'a Process),
 }
 
@@ -772,7 +775,7 @@ impl<'a> InfoSource<'a> {
         'a: 'b,
     {
         match self {
-            InfoSource::Caller => caller,
+            InfoSource::Caller | InfoSource::CallerForOther => caller,
             InfoSource::Other(rp) => rp,
         }
     }
@@ -856,7 +859,7 @@ fn process_info_aux(
     // Callers check `remote_readable` and `needs_vm` for a foreign source before the lock.
     debug_assert!(match src {
         InfoSource::Other(rp) => remote_readable(key) && !needs_vm(rp, key),
-        InfoSource::Caller => true,
+        InfoSource::Caller | InfoSource::CallerForOther => true,
     });
     if item_ix == 38 {
         // Port of erts/emulator/beam/erl_bif_info.c:852, OTP-29.1.1.
@@ -930,7 +933,7 @@ fn process_info_aux(
             // and erl_bif_info.c:2115, OTP-29.1.1: the caller itself adds `REDS_IN - FCALLS`
             // of the running slice, which the context switch has not folded into `reds` yet.
             let rp = src.read(process);
-            let inflight = if matches!(src, InfoSource::Caller) {
+            let inflight = if matches!(src, InfoSource::Caller | InfoSource::CallerForOther) {
                 // `- virtual_reds`: what ERTS_VBUMP_REDS took is not the process's own work.
                 u64::try_from(
                     rp.x.reds_in()
@@ -958,7 +961,9 @@ fn process_info_aux(
                 (Some(runtime), InfoSource::Other(_)) => {
                     crate::atom_cache::put(runtime.remote_status(pid))
                 }
-                (Some(runtime), InfoSource::Caller) if runtime.suspend_active(pid) => {
+                (Some(runtime), InfoSource::Caller | InfoSource::CallerForOther)
+                    if runtime.suspend_active(pid) =>
+                {
                     crate::atom_cache::put(runtime.remote_status(pid))
                 }
                 _ => status,
@@ -1057,8 +1062,9 @@ fn process_info_aux(
         arinsal_term::atoms::CURRENT_FUNCTION => process_info_item_current_function(vm, process)?,
         arinsal_term::atoms::CURRENT_LOCATION => process_info_item_current_location(vm, process)?,
         arinsal_term::atoms::CURRENT_STACKTRACE => {
-            // Port of erl_bif_info.c:2400 (`include_i = (p != rp || REQUEST_FOR_OTHER)`).
-            let include_i = matches!(src, InfoSource::Other(_));
+            // Port of erl_bif_info.c:2400 (`include_i = (p != rp || REQUEST_FOR_OTHER)`): a
+            // target answering a request includes its own `i` (where it waits or yielded).
+            let include_i = !matches!(src, InfoSource::Caller);
             current_stacktrace(process, reserve, include_i)?
         }
         arinsal_term::atoms::GARBAGE_COLLECTION => {
@@ -1796,7 +1802,7 @@ fn charlist(process: &mut Process, value: &str) -> Result<Term, VmError> {
 
 /// `term2list_dsprintf`: the term printed with `%T` into a list of bytes.
 // Port of erts/emulator/beam/bif.c (term2list_dsprintf), OTP-29.1.1.
-fn term2list_dsprintf(process: &mut Process, term: Term) -> Result<Term, VmError> {
+pub(crate) fn term2list_dsprintf(process: &mut Process, term: Term) -> Result<Term, VmError> {
     let bytes = super::sys::printf_t(term, -1)
         .into_iter()
         .map(|byte| Term::small(i64::from(byte)).unwrap());
@@ -1840,7 +1846,7 @@ fn parse_uint(bytes: &[u8], i: &mut usize) -> Option<u64> {
 }
 
 // Port of erts/emulator/beam/bif.c:4525 (list_to_pid_1), OTP-29.1.1.
-fn list_to_pid(_process: &mut Process, chars: Term) -> Result<Term, VmError> {
+pub(crate) fn list_to_pid(_process: &mut Process, chars: Term) -> Result<Term, VmError> {
     let buf = intlist_to_buf(chars, 64).ok_or_else(badarg)?;
     let mut i = 0;
     if buf.get(i) != Some(&b'<') {
@@ -1871,21 +1877,8 @@ fn list_to_pid(_process: &mut Process, chars: Term) -> Result<Term, VmError> {
     Term::pid(b as u32, c as u32).ok_or_else(badarg)
 }
 
-/// `list_to_pid/1` parses a pid from the caller's character list without VM access.
-// Port of erts/emulator/beam/bif.c:4525 (list_to_pid_1), OTP-29.1.1.
-pub(crate) fn list_to_pid_light(
-    process: &mut Process,
-    args: &[Term],
-) -> Option<Result<Term, crate::exceptions::Trap>> {
-    let [chars] = args else {
-        return None;
-    };
-    // A failure declines: the executor raises it with the argument list in the frame.
-    list_to_pid(process, *chars).ok().map(Ok)
-}
-
 // Port of erts/emulator/beam/bif.c:4608 (list_to_port_1), OTP-29.1.1.
-fn list_to_port(chars: Term) -> Result<Term, VmError> {
+pub(crate) fn list_to_port(chars: Term) -> Result<Term, VmError> {
     let buf = intlist_to_buf(chars, 6 + 11 + 21 + 1).ok_or_else(badarg)?;
     if !buf.starts_with(b"#Port<") {
         return Err(badarg());
@@ -1910,7 +1903,7 @@ fn list_to_port(chars: Term) -> Result<Term, VmError> {
 }
 
 // Port of erts/emulator/beam/bif.c:4705 (list_to_ref_1), OTP-29.1.1.
-fn list_to_ref(process: &mut Process, chars: Term) -> Result<Term, VmError> {
+pub(crate) fn list_to_ref(process: &mut Process, chars: Term) -> Result<Term, VmError> {
     // `#Ref<` + up to 4×(10 digits + `.`) + `\0` bound from OTP.
     let buf = intlist_to_buf(chars, 5 + 4 * 11 + 1).ok_or_else(badarg)?;
     if !buf.starts_with(b"#Ref<") {
@@ -1977,25 +1970,10 @@ fn list_to_ref(process: &mut Process, chars: Term) -> Result<Term, VmError> {
 /// `spawn_request` and `dist_spawn_request` are the exception: only the
 /// `erts_internal` entries are BIFs, so the `erlang` wrappers stay in BEAM.
 pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] = &[
-    ("erts_internal", "group_leader", 3),
-    ("erlang", "pid_to_list", 1),  // elixir_loop1
-    ("erlang", "ref_to_list", 1),  // mix_loop6
-    ("erlang", "port_to_list", 1), // mix_loop6
-    ("erlang", "list_to_pid", 1),
-    ("erlang", "list_to_port", 1),
-    ("erlang", "list_to_ref", 1),
-    ("erlang", "fun_to_list", 1), // mix_loop6
-    ("erts_internal", "process_flag", 3),
     ("erlang", "hibernate", 3),
     // `i_hibernate` is an OTP instruction, not an Erlang wrapper interception.
     ("erlang", "hibernate", 0),
-    ("erts_internal", "suspend_process", 2),
     ("erts_internal", "dist_spawn_request", 4),
-    ("erts_internal", "trace", 3),
-    // `erlang:trace/3` loads the tracer module, then calls `erts_internal:trace/3`.
-    ("erts_internal", "trace", 4),
-    ("erts_internal", "trace_pattern", 3),
-    ("erts_internal", "trace_pattern", 4),
 ];
 
 pub(crate) fn recognizes(module: &str, function: &str, arity: u8) -> bool {
@@ -2532,7 +2510,15 @@ pub(crate) fn fulfill_request(
                 arinsal_term::atoms::RUNNING
             });
             let pid = ctx.pid();
-            let info = process_info(None, InfoSource::Caller, process, pid, &args, status, false)?;
+            let info = process_info(
+                None,
+                InfoSource::CallerForOther,
+                process,
+                pid,
+                &args,
+                status,
+                false,
+            )?;
             make_tuple(process, &[reference, info])
         }
         crate::signals::RemoteOp::GroupLeader { leader } => {
@@ -2648,10 +2634,56 @@ pub(crate) fn failure_reply(
     }
 }
 
-// Port of erts/emulator/beam/bif.c:4898 (erts_internal_group_leader_3), OTP-29.1.1: the
-// target, the caller itself included, gets the group-leader signal and the caller receives
-// `{Ref, Result}` when the target handles it.
-fn group_leader_3(
+/// `erts_internal:process_flag/3`.
+// Port of erts/emulator/beam/bif.c:2262 (erts_internal_process_flag_3), OTP-29.1.1.
+pub(crate) fn process_flag_3(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    target: Term,
+    flag: Term,
+    value: Term,
+) -> Result<Term, VmError> {
+    if Pid::from_term(target) == Some(ctx.pid()) {
+        return Ok(process_flag_aux(process, flag, value));
+    }
+    let Some(pid) = Pid::from_term(target) else {
+        return Ok(Term::atom(arinsal_term::atoms::BADTYPE));
+    };
+    let args = ProcessFlag3Args {
+        flag: Message::copy_from(flag)?,
+        value: Message::copy_from(value)?,
+    };
+    match crate::process::erts_proc_sig_send_rpc_request(
+        process,
+        ctx,
+        pid,
+        true,
+        exec_process_flag_3,
+        Some(Box::new(args)),
+    )? {
+        Some(res) => Ok(res),
+        None => Ok(Term::atom(arinsal_term::atoms::BADTYPE)),
+    }
+}
+
+/// `ErtsProcessFlag3Args`.
+struct ProcessFlag3Args {
+    flag: Message,
+    value: Message,
+}
+
+// Port of erts/emulator/beam/bif.c:1897 (process_flag_aux), OTP-29.1.1.
+fn process_flag_aux(process: &mut Process, flag: Term, value: Term) -> Term {
+    match atom_name(flag) {
+        Some(name) if name == "save_calls" => save_calls_flag(process, value)
+            .unwrap_or_else(|_| Term::atom(arinsal_term::atoms::BADARG)),
+        _ => Term::atom(arinsal_term::atoms::BADARG),
+    }
+}
+
+/// `erts_internal:group_leader/3`.
+// Port of erts/emulator/beam/bif.c:4898 (erts_internal_group_leader_3), OTP-29.1.1.
+pub(crate) fn group_leader_3(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     leader: Term,
@@ -2749,8 +2781,8 @@ fn process_display(
     Ok(Term::atom(arinsal_term::atoms::TRUE))
 }
 
-// Port of erts/emulator/beam/bif.c:2245 (exec_process_flag_3), OTP-29.1.1: `arg` is the
-// copy of the value (ErtsProcessFlag3Args).
+// Port of erts/emulator/beam/bif.c:2245 (exec_process_flag_3), OTP-29.1.1: `arg` is
+// `ErtsProcessFlag3Args`.
 fn exec_process_flag_3(
     c_p: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
@@ -2758,14 +2790,15 @@ fn exec_process_flag_3(
     _redsp: Option<&mut i32>,
     _bpp: Option<&mut Option<arinsal_term::message::MessageHeapBlock>>,
 ) -> Result<Term, VmError> {
-    let value = *arg
-        .and_then(|arg| arg.downcast::<Message>().ok())
-        .expect("process_flag/3 rpc carries its value");
+    let args = arg
+        .and_then(|arg| arg.downcast::<ProcessFlag3Args>().ok())
+        .expect("process_flag/3 rpc carries ErtsProcessFlag3Args");
     if proc_is_exiting(ctx) {
         return Ok(Term::atom(arinsal_term::atoms::BADARG));
     }
-    let value = value.decode_into(c_p)?;
-    Ok(save_calls_flag(c_p, value).unwrap_or_else(|_| Term::atom(arinsal_term::atoms::BADARG)))
+    let flag = args.flag.decode_into(c_p)?;
+    let value = args.value.decode_into(c_p)?;
+    Ok(process_flag_aux(c_p, flag, value))
 }
 
 /// Dispatch process-local BIFs that use the scheduler context.
@@ -2807,112 +2840,12 @@ fn call_values(
     }
     let result = (|| -> Result<Term, VmError> {
         match (function, args) {
-            ("group_leader", [leader, pid, reference]) if module == "erts_internal" => {
-                group_leader_3(process, ctx, *leader, *pid, *reference)
-            }
-            // Port of erts/emulator/beam/bif.c:4505 (pid_to_list_1), OTP-29.1.1.
-            ("pid_to_list", [pid]) if module == "erlang" => {
-                if pid.classify() != TermKind::Pid {
-                    return Err(badarg());
-                }
-                term2list_dsprintf(process, *pid)
-            }
-            // Port of erts/emulator/beam/bif.c:4459 (ref_to_list_1), OTP-29.1.1.
-            ("ref_to_list", [reference]) if module == "erlang" => {
-                if reference.classify() != TermKind::Ref {
-                    return Err(badarg());
-                }
-                reference.save_magic_ref();
-                term2list_dsprintf(process, *reference)
-            }
-            // Port of erts/emulator/beam/bif.c:4512 (port_to_list_1), OTP-29.1.1.
-            ("port_to_list", [port]) if module == "erlang" => {
-                if port.classify() != TermKind::Port {
-                    return Err(badarg());
-                }
-                term2list_dsprintf(process, *port)
-            }
-            // Port of erts/emulator/beam/bif.c:4525 (list_to_pid_1), OTP-29.1.1.
-            ("list_to_pid", [chars]) if module == "erlang" => list_to_pid(process, *chars),
-            // Port of erts/emulator/beam/bif.c:4608 (list_to_port_1), OTP-29.1.1.
-            ("list_to_port", [chars]) if module == "erlang" => list_to_port(*chars),
-            // Port of erts/emulator/beam/bif.c:4705 (list_to_ref_1), OTP-29.1.1.
-            ("list_to_ref", [chars]) if module == "erlang" => list_to_ref(process, *chars),
-            // Port of erts/emulator/beam/bif.c:4487 (fun_to_list_1), OTP-29.1.1.
-            ("fun_to_list", [fun]) if module == "erlang" => {
-                if fun.classify() != TermKind::Fun {
-                    return Err(badarg());
-                }
-                term2list_dsprintf(process, *fun)
-            }
-            // Port of erts/emulator/beam/bif.c:2262 (erts_internal_process_flag_3): another
-            // process gets an RPC request and the caller receives `{Ref, Result}` itself.
-            ("process_flag", [target, name, value]) if module == "erts_internal" => {
-                let name = atom_name(*name).ok_or_else(badarg)?;
-                if Pid::from_term(*target) == Some(ctx.pid()) {
-                    if name != "save_calls" {
-                        return Err(badarg());
-                    }
-                    return save_calls_flag(process, *value).map_err(VmError::Trap);
-                }
-                let Some(pid) = Pid::from_term(*target) else {
-                    return Ok(Term::atom(arinsal_term::atoms::BADTYPE));
-                };
-                if name != "save_calls" {
-                    return Err(badarg());
-                }
-                let value = Message::copy_from(*value)?;
-                match crate::process::erts_proc_sig_send_rpc_request(
-                    process,
-                    ctx,
-                    pid,
-                    true,
-                    exec_process_flag_3,
-                    Some(Box::new(value)),
-                )? {
-                    Some(res) => Ok(res),
-                    None => Ok(Term::atom(arinsal_term::atoms::BADTYPE)),
-                }
-            }
             ("hibernate", [module, function, args]) => {
                 hibernate(process, vm.x_regs()?, *module, *function, *args)
             }
             ("hibernate", []) if module == "erlang" => hibernate_zero(vm, process),
-            ("suspend_process", [pid, options]) if module == "erts_internal" => {
-                suspend_process(process, ctx, *pid, *options)
-            }
             ("dist_spawn_request", [node, mfa, options, kind]) => {
                 dist_spawn_request(vm, process, ctx, *node, *mfa, *options, *kind)
-            }
-            // Port of erts/emulator/beam/erl_bif_trace.c:889-918 (erts_internal_trace_3/4),
-            // OTP-29.1.1.
-            ("trace", [spec, how, flags]) if module == "erts_internal" => {
-                let (spec, how, flags) = (*spec, *how, *flags);
-                with_code_mod_permission(vm, process, ctx, |vm, process, ctx| {
-                    trace(vm, process, ctx, 0, spec, how, flags)
-                })
-            }
-            ("trace", [session, spec, how, flags]) if module == "erts_internal" => {
-                let (session, spec, how, flags) = (*session, *spec, *how, *flags);
-                with_code_mod_permission(vm, process, ctx, |vm, process, ctx| {
-                    let session = trace_session_id(process, session).ok_or_else(badarg)?;
-                    trace(vm, process, ctx, session, spec, how, flags)
-                })
-            }
-            // Port of erts/emulator/beam/erl_bif_trace.c:302-331 (erts_internal_trace_pattern_3/4),
-            // OTP-29.1.1.
-            ("trace_pattern", [spec, pattern, flags]) if module == "erts_internal" => {
-                let (spec, pattern, flags) = (*spec, *pattern, *flags);
-                with_code_mod_permission(vm, process, ctx, |vm, process, ctx| {
-                    trace_pattern(vm, process, ctx, 0, spec, pattern, flags)
-                })
-            }
-            ("trace_pattern", [session, spec, pattern, flags]) if module == "erts_internal" => {
-                let (session, spec, pattern, flags) = (*session, *spec, *pattern, *flags);
-                with_code_mod_permission(vm, process, ctx, |vm, process, ctx| {
-                    let session = trace_session_id(process, session).ok_or_else(badarg)?;
-                    trace_pattern(vm, process, ctx, session, spec, pattern, flags)
-                })
             }
             _ => {
                 debug_assert!(
@@ -2985,7 +2918,12 @@ fn hibernate(
     // Port of erts/emulator/beam/beam_common.c:1568 (erts_hibernate), OTP-29.1.1: the
     // arguments stay in the argument registers (arity 3) as the only roots and the stack
     // is discarded; the executor shrinks the heap once the BIF has unwound.
-    process.heap.release_stack(process.heap.stack_words());
+    // bif.c:1407 (hibernate_3: `BIF_P->stop = BIF_P->hend - CP_SIZE`): on x86 the bottom
+    // `beam_normal_exit` CP stays; arm's Rust loop has none there.
+    let keep = if cfg!(target_arch = "x86_64") { 1 } else { 0 };
+    process
+        .heap
+        .release_stack(process.heap.stack_words().saturating_sub(keep));
     reg[0] = module;
     reg[1] = function;
     reg[2] = args;
@@ -3018,7 +2956,7 @@ fn hibernate_zero(vm: &Vm, process: &mut Process) -> Result<Term, VmError> {
 
 // Port of erts/emulator/beam/erl_process.c:9013
 // (`erts_internal_suspend_process_2`), OTP-29.1.1.
-fn suspend_process(
+pub(crate) fn suspend_process(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     target: Term,
@@ -3105,38 +3043,6 @@ fn suspend_core(
         return Ok((Term::atom(atoms::BADARG), requested));
     }
     Ok((reference.unwrap_or(result), requested))
-}
-
-/// `erts_internal:suspend_process/2` called directly from native code (`c_p` only). A target
-/// whose signal handling priority would have to be raised takes the executor.
-// Port of erts/emulator/beam/erl_process.c:9013 (erts_internal_suspend_process_2), OTP-29.1.1.
-pub(crate) fn suspend_process_light(
-    process: &mut Process,
-    args: &[Term],
-) -> Option<Result<Term, crate::exceptions::Trap>> {
-    let [target, options] = args else {
-        return None;
-    };
-    if crate::trace::active() {
-        return None;
-    }
-    let me = process.self_pid()?;
-    let target_pid = Pid::from_term(*target)?;
-    let scheduler = process.runtime.as_ref()?.scheduler().ok()?;
-    let mine = scheduler.process_priority(me)?;
-    match scheduler.process_priority(target_pid) {
-        Some(other) if crate::signals::sys_index(other) > crate::signals::sys_index(mine) => {
-            return None;
-        }
-        _ => {}
-    }
-    match suspend_core(process, me, *target, *options) {
-        Ok((result, _)) => Some(Ok(result)),
-        Err(VmError::Trap(trap)) => Some(Err(trap)),
-        Err(_) => Some(Err(crate::exceptions::Trap::error(Term::atom(
-            arinsal_term::atoms::SYSTEM_LIMIT,
-        )))),
-    }
 }
 
 struct SuspendOptions {
@@ -3508,7 +3414,7 @@ pub(crate) fn trace_flag_bit(name: &str) -> Option<u64> {
 }
 
 // Port of erts/emulator/beam/erl_bif_trace.c:890 (erts_internal_trace_3), OTP-29.1.1.
-fn trace(
+pub(crate) fn trace(
     vm: &mut Vm,
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
@@ -4677,7 +4583,8 @@ fn trace_info_on_load(process: &mut Process, session: u64, item: Term) -> Result
 }
 
 /// Runs a trace BIF holding the code modification permission. A caller that is not given
-/// the permission is suspended and retries the call once it is handed over; a caller
+/// the permission is suspended and retries the call once it is handed over
+/// (`ERTS_BIF_YIELDn(BIF_TRAP_EXPORT(bif), args..)`); a caller
 /// suspended between the code barriers of a breakpoint update continues it instead.
 // Port of erts/emulator/beam/erl_bif_trace.c:302-331, 889-918, 1386-1435 (seize, yield and
 // release around trace_pattern, trace, trace_info), OTP-29.1.1.
@@ -4685,6 +4592,8 @@ pub(crate) fn with_code_mod_permission(
     vm: &mut Vm,
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
+    bif: &'static str,
+    args: &[Term],
     body: impl FnOnce(&mut Vm, &mut Process, &mut RunCtx<'_, crate::Process>) -> Result<Term, VmError>,
 ) -> Result<Term, VmError> {
     let pid = ctx.pid();
@@ -4707,7 +4616,7 @@ pub(crate) fn with_code_mod_permission(
     } else if let Some(runtime) = &runtime
         && !crate::natives::code::try_seize_code_mod_permission(runtime, process, pid)
     {
-        return Err(VmError::Yield);
+        return Err(crate::natives::bif::erts_bif_yield(process, bif, args));
     }
     let result = body(vm, process, ctx);
     let pending = match process.cold.as_mut() {
@@ -4974,7 +4883,7 @@ pub(crate) fn trace_finish_process_exit(
     }
 }
 
-fn trace_pattern(
+pub(crate) fn trace_pattern(
     vm: &mut Vm,
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
@@ -5526,5 +5435,30 @@ process_info_looper(Parent) ->
             .eval_scheduled("process_info_location_diff", "run", &[], 4)
             .unwrap();
         assert_eq!(expected, CallResult::Ok(actual.term));
+    }
+
+    #[test]
+    fn suspend_process_self_and_non_pid_return_badarg_atom() {
+        let mut process = crate::Process::new();
+        let me = arinsal_sched::Pid::new(1, 0);
+        let self_pid = me.to_term().expect("self pid");
+        let (self_bad, _) =
+            super::suspend_core(&mut process, me, self_pid, arinsal_term::Term::NIL)
+                .expect("self suspend");
+        similar_asserts::assert_eq!(
+            self_bad,
+            arinsal_term::Term::atom(arinsal_term::atoms::BADARG)
+        );
+        let (not_pid, _) = super::suspend_core(
+            &mut process,
+            me,
+            arinsal_term::Term::atom(arinsal_term::atoms::TRUE),
+            arinsal_term::Term::NIL,
+        )
+        .expect("atom suspend");
+        similar_asserts::assert_eq!(
+            not_pid,
+            arinsal_term::Term::atom(arinsal_term::atoms::BADARG)
+        );
     }
 }

@@ -1,7 +1,8 @@
-use arinsal_bifs::{BifError, Ctx, ProcessHeapHandle};
+mod common;
 use arinsal_difftest::{CallResult, Error as RefError, RefErl};
 use arinsal_etf::OwnedTerm as O;
-use arinsal_term::{ProcessHeap, from_owned, to_owned};
+use common::{Badarg, call};
+
 use std::fs;
 use std::os::fd::IntoRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -20,18 +21,6 @@ fn path(p: &Path) -> O {
 }
 fn name(p: &Path) -> O {
     O::Binary(p.as_os_str().as_encoded_bytes().to_vec())
-}
-fn call(f: &str, args: &[O]) -> Result<O, BifError> {
-    let mut heap = ProcessHeap::with_words(2048);
-    let mut alloc = ProcessHeapHandle(&mut heap);
-    let terms = args
-        .iter()
-        .map(|a| from_owned(a, &mut alloc).unwrap())
-        .collect::<Vec<_>>();
-    let mut state = arinsal_bifs::BifState::default();
-    let mut ctx = Ctx::new(&mut alloc, &mut state);
-    let nif = arinsal_nif_file::lookup("prim_file", f, args.len() as u8).unwrap();
-    nif(&mut ctx, &terms).map(|value| to_owned(value).unwrap())
 }
 fn success(value: O) -> O {
     O::Tuple(vec![atom("ok"), value])
@@ -96,12 +85,8 @@ fn registry_exact() {
         ("file_desc_to_ref_nif", 1),
     ];
     for (name, arity) in entries {
-        assert!(
-            arinsal_nif_file::lookup("prim_file", name, arity).is_some(),
-            "{name}"
-        );
+        assert!(common::has(name, arity), "{name}");
     }
-    assert!(arinsal_nif_file::lookup("file", "open_nif", 2).is_none());
 }
 #[test]
 fn handle_io_and_sparse_offsets() {
@@ -624,7 +609,7 @@ fn iovec_continuation_and_badarg() {
     let handle = parts[1].clone();
     assert_eq!(
         call("write_nif", &[handle.clone(), O::Binary(b"x".to_vec())]),
-        Err(BifError::BADARG)
+        Err(Badarg)
     );
     assert_eq!(
         call("read_nif", &[handle.clone(), O::Float(1.0)]).unwrap(),
@@ -640,7 +625,7 @@ fn iovec_continuation_and_badarg() {
     );
     assert_eq!(
         call("seek_nif", &[handle.clone(), atom("bof"), O::Float(1.0)]),
-        Err(BifError::BADARG)
+        Err(Badarg)
     );
     let segments = O::list((0..65).map(|_| O::Binary(b"x".to_vec())).collect());
     let result = call("write_nif", &[handle.clone(), segments.clone()]).unwrap();

@@ -107,7 +107,7 @@ pub(crate) fn call_from_executor(
     if let Some(registers) =
         crate::native_hooks::registers_at(arinsal_beamasm::SchedulerRegisters::from_reg(reg_ptr))
     {
-        registers.tmp_mem[6] = process.native_call_pc as u64;
+        registers.extra_tmp[1] = process.native_call_pc as u64;
     }
     let c_p = std::ptr::from_mut(process).cast::<ProcessHeader>();
     let raw = crate::beam_jit_common::beam_jit_call_bif(c_p, reg_ptr, 0, func, arity);
@@ -149,9 +149,7 @@ pub(crate) fn call_from_executor(
 
 /// Whether `f` is a complete BIF body, not a light-call adapter that hands the call to the VM.
 pub(crate) fn is_body(f: usize) -> bool {
-    f != 0
-        && f != bif!(crate::native_helpers::yield_executor_bif)
-        && f != bif!(crate::native_helpers::process_bif_light)
+    f != 0 && f != bif!(crate::native_helpers::yield_executor_bif)
 }
 
 /// The [`Bif`] at `bif_table[index]`, unless it only handles a generated light call.
@@ -165,16 +163,16 @@ fn function_at(index: usize) -> Option<Bif> {
 
 use crate::natives::{
     beam_debug, bif_phash2, binary, erl_arith, erl_bif_atomics, erl_bif_binary, erl_bif_chksum,
-    erl_bif_coverage, erl_bif_guard, erl_bif_info, erl_bif_lists, erl_bif_op, erl_bif_re,
-    erl_bif_unique, erl_db, erl_hl_timer, erl_iolist, erl_map, erl_math, erl_process_dict,
-    erl_ptab, erl_record, erl_time_sup, erl_unicode, external, register,
+    erl_bif_coverage, erl_bif_ddll, erl_bif_guard, erl_bif_info, erl_bif_lists, erl_bif_op,
+    erl_bif_re, erl_bif_unique, erl_db, erl_hl_timer, erl_iolist, erl_map, erl_math,
+    erl_proc_sig_queue, erl_process_dict, erl_ptab, erl_record, erl_time_sup, erl_unicode,
+    external, register,
 };
 
-/// `bif_table[i].f` for a BIF whose body is not the shared plain/process/trap adapter.
+/// `bif_table[i].f` for a BIF whose body is not the shared executor park adapter.
 ///
-/// The lookup runs when the export is interned, not on the call. A miss means the
-/// BIF's own [`entry`] or the export's kind adapter (`process_bif_light`, …) is the
-/// pointer.
+/// The lookup runs when the export is interned, not on the call. A miss means
+/// `yield_executor_bif` is the pointer until that BIF is moved to its erts file.
 pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> {
     let func = match (module, function, arity) {
         // erl_bif_re.c
@@ -211,6 +209,13 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
         ("erlang", "whereis", 1) => bif!(register::whereis_1),
         ("erlang", "registered", 0) => bif!(register::registered_0),
         // erl_bif_info.c
+        ("erlang", "statistics", 1) => bif!(erl_bif_info::statistics_1),
+        ("erts_internal", "gather_alloc_histograms", 1) => {
+            bif!(erl_bif_info::erts_internal_gather_alloc_histograms_1)
+        }
+        ("erts_internal", "gather_carrier_info", 1) => {
+            bif!(erl_bif_info::erts_internal_gather_carrier_info_1)
+        }
         ("erlang", "is_process_alive", 1) => bif!(erl_bif_info::is_process_alive_1),
         ("erlang", "system_info", 1) => bif!(erl_bif_info::system_info_1),
         ("erlang", "fun_info", 2) => bif!(erl_bif_info::fun_info_2),
@@ -613,6 +618,18 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
         ("erlang", "integer_to_list", 2) => bif!(erl_arith::integer_to_list_2),
         ("erts_internal", "list_to_integer", 2) => bif!(erl_arith::list_to_integer_2),
         ("erts_internal", "binary_to_integer", 2) => bif!(erl_arith::binary_to_integer_2),
+        ("string", "list_to_float", 1) => bif!(crate::natives::bif::string_list_to_float_1),
+        ("erts_internal", "dirty_process_handle_signals", 1) => {
+            bif!(erl_proc_sig_queue::dirty_process_handle_signals_1)
+        }
+        // erl_bif_ddll.c
+        ("erl_ddll", "try_load", 3) => bif!(erl_bif_ddll::try_load_3),
+        ("erl_ddll", "try_unload", 2) => bif!(erl_bif_ddll::try_unload_2),
+        ("erl_ddll", "loaded_drivers", 0) => bif!(erl_bif_ddll::loaded_drivers_0),
+        ("erl_ddll", "info", 2) => bif!(erl_bif_ddll::info_2),
+        ("erl_ddll", "monitor", 2) => bif!(erl_bif_ddll::monitor_2),
+        ("erl_ddll", "demonitor", 1) => bif!(erl_bif_ddll::demonitor_1),
+        ("erl_ddll", "format_error_int", 1) => bif!(erl_bif_ddll::format_error_int_1),
         // erl_process_dict.c
         ("erlang", "get", 0) => bif!(erl_process_dict::get_0),
         ("erlang", "get", 1) => bif!(erl_process_dict::get_1),
@@ -623,6 +640,7 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
         ("erlang", "erase", 1) => bif!(erl_process_dict::erase_1),
         // erl_bif_os.c
         ("os", "env", 0) => bif!(crate::natives::erl_bif_os::env_0),
+        ("os", "getpid", 0) => bif!(crate::natives::erl_bif_os::getpid_0),
         ("os", "getenv", 1) => bif!(crate::natives::erl_bif_os::getenv_1),
         ("os", "putenv", 2) => bif!(crate::natives::erl_bif_os::putenv_2),
         ("os", "unsetenv", 1) => bif!(crate::natives::erl_bif_os::unsetenv_1),
@@ -643,6 +661,7 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
         // These were `light_dispatch` → `invoke_dispatch_bif` (Native, no process BIF).
         ("erlang", "node", 0) => bif!(crate::dist::node_0),
         ("erlang", "node", 1) => bif!(crate::dist::node_1),
+        ("persistent_term", "get", 0) => bif!(crate::natives::sys::persistent_term_get_0),
         ("persistent_term", "get", 1) => bif!(crate::natives::sys::persistent_term_get_1),
         ("persistent_term", "get", 2) => bif!(crate::natives::sys::persistent_term_get_2),
         // erl_bif_persistent.c
@@ -664,6 +683,18 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
             bif!(crate::natives::bif::erts_internal_group_leader_2)
         }
         ("erlang", "process_flag", 2) => bif!(crate::natives::bif::process_flag_2),
+        ("erts_internal", "process_flag", 3) => {
+            bif!(crate::natives::bif::erts_internal_process_flag_3)
+        }
+        ("erts_internal", "group_leader", 3) => {
+            bif!(crate::natives::bif::erts_internal_group_leader_3)
+        }
+        ("erlang", "pid_to_list", 1) => bif!(crate::natives::bif::pid_to_list_1),
+        ("erlang", "ref_to_list", 1) => bif!(crate::natives::bif::ref_to_list_1),
+        ("erlang", "port_to_list", 1) => bif!(crate::natives::bif::port_to_list_1),
+        ("erlang", "fun_to_list", 1) => bif!(crate::natives::bif::fun_to_list_1),
+        ("erlang", "list_to_port", 1) => bif!(crate::natives::bif::list_to_port_1),
+        ("erlang", "list_to_ref", 1) => bif!(crate::natives::bif::list_to_ref_1),
         ("erlang", "!", 2) => bif!(crate::natives::bif::ebif_bang_2),
         ("erlang", "send", 2) => bif!(crate::natives::bif::send_2),
         ("erlang", "send", 3) => bif!(crate::natives::bif::send_3),
@@ -681,6 +712,21 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
         ("erlang", "module_loaded", 1) => bif!(crate::natives::beam_bif_load::module_loaded_1),
         ("erlang", "check_old_code", 1) => bif!(crate::natives::beam_bif_load::check_old_code_1),
         ("erlang", "function_exported", 3) => bif!(crate::natives::bif::function_exported_3),
+        ("erlang", "list_to_pid", 1) => bif!(crate::natives::bif::list_to_pid_1),
+        ("erts_internal", "garbage_collect", 1) => {
+            bif!(crate::natives::bif::erts_internal_garbage_collect_1)
+        }
+        ("erlang", "dt_put_tag", 1) => bif!(crate::natives::bif::dt_put_tag_1),
+        ("erlang", "dt_get_tag", 0) => bif!(crate::natives::bif::dt_get_tag_0),
+        ("erlang", "dt_get_tag_data", 0) => bif!(crate::natives::bif::dt_get_tag_data_0),
+        ("erlang", "dt_prepend_vm_tag_data", 1) => {
+            bif!(crate::natives::bif::dt_prepend_vm_tag_data_1)
+        }
+        ("erlang", "dt_append_vm_tag_data", 1) => {
+            bif!(crate::natives::bif::dt_append_vm_tag_data_1)
+        }
+        ("erlang", "dt_spread_tag", 1) => bif!(crate::natives::bif::dt_spread_tag_1),
+        ("erlang", "dt_restore_tag", 1) => bif!(crate::natives::bif::dt_restore_tag_1),
         // erl_init.c
         ("erts_internal", "spawn_system_process", 3) => {
             bif!(crate::natives::erl_init::erts_internal_spawn_system_process_3)
@@ -707,8 +753,40 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
         ("erlang", "has_prepared_code_on_load", 1) => {
             bif!(crate::natives::code::has_prepared_code_on_load_1)
         }
+        ("erts_internal", "prepare_loading", 2) => {
+            bif!(crate::natives::code::erts_internal_prepare_loading_2)
+        }
+        ("erlang", "finish_loading", 1) => bif!(crate::natives::code::finish_loading_1),
+        ("erlang", "delete_module", 1) => bif!(crate::natives::code::delete_module_1),
+        ("erts_internal", "purge_module", 2) => {
+            bif!(crate::natives::code::erts_internal_purge_module_2)
+        }
+        ("erts_internal", "check_process_code", 1) => {
+            bif!(crate::natives::code::erts_internal_check_process_code_1)
+        }
+        ("erts_internal", "check_dirty_process_code", 2) => {
+            bif!(crate::natives::code::erts_internal_check_dirty_process_code_2)
+        }
+        ("erlang", "finish_after_on_load", 2) => {
+            bif!(crate::natives::code::finish_after_on_load_2)
+        }
+        ("erts_internal", "beamfile_chunk", 2) => {
+            bif!(crate::natives::code::erts_internal_beamfile_chunk_2)
+        }
+        ("erts_internal", "beamfile_module_md5", 1) => {
+            bif!(crate::natives::code::erts_internal_beamfile_module_md5_1)
+        }
+        ("code", "get_debug_info", 1) => bif!(crate::natives::code::code_get_debug_info_1),
+        ("erts_literal_area_collector", "send_copy_request", 3) => {
+            bif!(crate::natives::code::erts_literal_area_collector_send_copy_request_3)
+        }
+        ("erts_literal_area_collector", "release_area_switch", 0) => {
+            bif!(crate::natives::code::erts_literal_area_collector_release_area_switch_0)
+        }
         ("erlang", "load_nif", 2) => bif!(crate::natives::nif::load_nif_2),
+        ("erlang", "nodes", 0) => bif!(crate::natives::node::nodes_0),
         ("erlang", "nodes", 2) => bif!(crate::natives::node::nodes_2),
+        ("erlang", "halt", 2) => bif!(crate::natives::node::halt_2),
         ("erlang", "bif_return_trap", 2) => {
             bif!(crate::natives::sys::bif_return_trap_2)
         }
@@ -727,6 +805,9 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
         // erl_bif_port.c
         ("erts_internal", "open_port", 2) => {
             bif!(crate::natives::erl_bif_port::erts_internal_open_port_2)
+        }
+        ("erts_internal", "port_command", 3) => {
+            bif!(crate::natives::erl_bif_port::erts_internal_port_command_3)
         }
         ("erts_internal", "port_call", 3) => {
             bif!(crate::natives::erl_bif_port::erts_internal_port_call_3)
@@ -750,6 +831,9 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
         ("erlang", "port_get_data", 1) => bif!(crate::natives::erl_bif_port::port_get_data_1),
         ("erlang", "decode_packet", 3) => bif!(crate::natives::erl_bif_port::decode_packet_3),
         // erl_process.c
+        ("erts_internal", "suspend_process", 2) => {
+            bif!(crate::natives::erl_process::erts_internal_suspend_process_2)
+        }
         ("erlang", "resume_process", 1) => bif!(crate::natives::erl_process::resume_process_1),
         ("erts_internal", "is_process_executing_dirty", 1) => {
             bif!(crate::natives::erl_process::erts_internal_is_process_executing_dirty_1)
@@ -769,6 +853,12 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
         ("erlang", "monitor_node", 2) => bif!(crate::natives::node::monitor_node_2),
         ("erlang", "monitor_node", 3) => bif!(crate::natives::node::monitor_node_3),
         ("erlang", "dist_get_stat", 1) => bif!(crate::dist::dist_get_stat_1),
+        ("erlang", "dist_ctrl_get_data", 1) => {
+            bif!(crate::natives::erl_bif_dist::dist_ctrl_get_data_1)
+        }
+        ("erlang", "dist_ctrl_put_data", 2) => {
+            bif!(crate::natives::erl_bif_dist::dist_ctrl_put_data_2)
+        }
         ("erlang", "dist_ctrl_get_opt", 2) => bif!(crate::dist::dist_ctrl_get_opt_2),
         ("erlang", "dist_ctrl_set_opt", 3) => bif!(crate::dist::dist_ctrl_set_opt_3),
         ("erlang", "dist_ctrl_input_handler", 2) => {
@@ -809,6 +899,18 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
             bif!(crate::natives::erl_bif_trace::system_profile_2)
         }
         ("erlang", "trace_info", 2) => bif!(crate::natives::erl_bif_trace::trace_info_2),
+        ("erts_internal", "trace", 3) => {
+            bif!(crate::natives::erl_bif_trace::erts_internal_trace_3)
+        }
+        ("erts_internal", "trace", 4) => {
+            bif!(crate::natives::erl_bif_trace::erts_internal_trace_4)
+        }
+        ("erts_internal", "trace_pattern", 3) => {
+            bif!(crate::natives::erl_bif_trace::erts_internal_trace_pattern_3)
+        }
+        ("erts_internal", "trace_pattern", 4) => {
+            bif!(crate::natives::erl_bif_trace::erts_internal_trace_pattern_4)
+        }
         ("erts_internal", "trace_info", 3) => {
             bif!(crate::natives::erl_bif_trace::erts_internal_trace_info_3)
         }
@@ -890,33 +992,6 @@ pub(crate) fn trap_function(module: &str, function: &str, arity: u8) -> Option<u
         }
         _ => return None,
     })
-}
-
-/// The entries compiled for one BIF of `arinsal_bifs`: its body is inlined into
-/// each, so the call needs no `Ctx` or heap fragment unless the body allocates.
-#[derive(Clone, Copy)]
-pub(crate) struct Entry {
-    /// Called as a plain BIF.
-    pub(crate) plain: usize,
-}
-
-/// The entry compiled for `module:function/arity`, if `arinsal_bifs` has that BIF.
-///
-/// Runs when the export is created, like the `bif_table` erts builds at boot.
-pub(crate) fn entry(module: &str, function: &str, arity: u8) -> Option<Entry> {
-    arinsal_bifs::visit_bif(module, function, arity, &mut Compile)
-}
-
-/// Compiles the light-BIF entries of one BIF body.
-struct Compile;
-
-impl arinsal_bifs::BifTableVisitor for Compile {
-    type Output = Entry;
-    fn entry<B: arinsal_bifs::BifBody>(&mut self) -> Entry {
-        Entry {
-            plain: bif!(crate::native_helpers::plain_bif_entry::<B>),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1145,6 +1220,7 @@ mod tests {
     fn os_environment_bifs_have_direct_entries() {
         let entries = [
             ("env", 0, bif!(crate::natives::erl_bif_os::env_0)),
+            ("getpid", 0, bif!(crate::natives::erl_bif_os::getpid_0)),
             ("getenv", 1, bif!(crate::natives::erl_bif_os::getenv_1)),
             ("putenv", 2, bif!(crate::natives::erl_bif_os::putenv_2)),
             ("unsetenv", 1, bif!(crate::natives::erl_bif_os::unsetenv_1)),
@@ -1236,5 +1312,341 @@ mod tests {
             assert!(super::is_body(expected));
             assert!(super::has_function(module, function, arity));
         }
+    }
+
+    #[test]
+    fn former_process_bif_light_mfas_are_table_bodies() {
+        use crate::natives::bif;
+        let entries = [
+            ("erlang", "dt_put_tag", 1, bif!(bif::dt_put_tag_1)),
+            ("erlang", "dt_get_tag", 0, bif!(bif::dt_get_tag_0)),
+            ("erlang", "dt_get_tag_data", 0, bif!(bif::dt_get_tag_data_0)),
+            (
+                "erlang",
+                "dt_prepend_vm_tag_data",
+                1,
+                bif!(bif::dt_prepend_vm_tag_data_1),
+            ),
+            (
+                "erlang",
+                "dt_append_vm_tag_data",
+                1,
+                bif!(bif::dt_append_vm_tag_data_1),
+            ),
+            ("erlang", "dt_spread_tag", 1, bif!(bif::dt_spread_tag_1)),
+            ("erlang", "dt_restore_tag", 1, bif!(bif::dt_restore_tag_1)),
+            ("erlang", "nodes", 0, bif!(crate::natives::node::nodes_0)),
+            ("erlang", "list_to_pid", 1, bif!(bif::list_to_pid_1)),
+            (
+                "erts_internal",
+                "garbage_collect",
+                1,
+                bif!(bif::erts_internal_garbage_collect_1),
+            ),
+            (
+                "erts_internal",
+                "suspend_process",
+                2,
+                bif!(crate::natives::erl_process::erts_internal_suspend_process_2),
+            ),
+            (
+                "os",
+                "getpid",
+                0,
+                bif!(crate::natives::erl_bif_os::getpid_0),
+            ),
+        ];
+        for (module, function, arity, expected) in entries {
+            similar_asserts::assert_eq!(special(module, function, arity), Some(expected));
+            assert!(super::is_body(expected));
+            assert!(super::has_function(module, function, arity));
+        }
+    }
+
+    #[test]
+    fn ddll_exports_have_direct_bif_table_bodies() {
+        for &(function, arity, expected) in &[
+            (
+                "try_load",
+                3,
+                bif!(crate::natives::erl_bif_ddll::try_load_3),
+            ),
+            (
+                "try_unload",
+                2,
+                bif!(crate::natives::erl_bif_ddll::try_unload_2),
+            ),
+            (
+                "loaded_drivers",
+                0,
+                bif!(crate::natives::erl_bif_ddll::loaded_drivers_0),
+            ),
+            ("info", 2, bif!(crate::natives::erl_bif_ddll::info_2)),
+            ("monitor", 2, bif!(crate::natives::erl_bif_ddll::monitor_2)),
+            (
+                "demonitor",
+                1,
+                bif!(crate::natives::erl_bif_ddll::demonitor_1),
+            ),
+            (
+                "format_error_int",
+                1,
+                bif!(crate::natives::erl_bif_ddll::format_error_int_1),
+            ),
+        ] {
+            similar_asserts::assert_eq!(special("erl_ddll", function, arity), Some(expected));
+            assert!(super::is_body(expected));
+        }
+    }
+
+    #[test]
+    fn boot_path_bifs_have_direct_table_bodies() {
+        let entries = [
+            (
+                "erlang",
+                "statistics",
+                1,
+                bif!(crate::natives::erl_bif_info::statistics_1),
+            ),
+            ("erlang", "halt", 2, bif!(crate::natives::node::halt_2)),
+            (
+                "erlang",
+                "pid_to_list",
+                1,
+                bif!(crate::natives::bif::pid_to_list_1),
+            ),
+            (
+                "erlang",
+                "ref_to_list",
+                1,
+                bif!(crate::natives::bif::ref_to_list_1),
+            ),
+            (
+                "erlang",
+                "port_to_list",
+                1,
+                bif!(crate::natives::bif::port_to_list_1),
+            ),
+            (
+                "erlang",
+                "fun_to_list",
+                1,
+                bif!(crate::natives::bif::fun_to_list_1),
+            ),
+            (
+                "erlang",
+                "list_to_port",
+                1,
+                bif!(crate::natives::bif::list_to_port_1),
+            ),
+            (
+                "erlang",
+                "list_to_ref",
+                1,
+                bif!(crate::natives::bif::list_to_ref_1),
+            ),
+            (
+                "erts_internal",
+                "process_flag",
+                3,
+                bif!(crate::natives::bif::erts_internal_process_flag_3),
+            ),
+            (
+                "erts_internal",
+                "group_leader",
+                3,
+                bif!(crate::natives::bif::erts_internal_group_leader_3),
+            ),
+            (
+                "erts_internal",
+                "prepare_loading",
+                2,
+                bif!(crate::natives::code::erts_internal_prepare_loading_2),
+            ),
+            (
+                "erlang",
+                "finish_loading",
+                1,
+                bif!(crate::natives::code::finish_loading_1),
+            ),
+            (
+                "erlang",
+                "delete_module",
+                1,
+                bif!(crate::natives::code::delete_module_1),
+            ),
+            (
+                "erts_internal",
+                "purge_module",
+                2,
+                bif!(crate::natives::code::erts_internal_purge_module_2),
+            ),
+            (
+                "erts_internal",
+                "check_process_code",
+                1,
+                bif!(crate::natives::code::erts_internal_check_process_code_1),
+            ),
+            (
+                "erts_internal",
+                "check_dirty_process_code",
+                2,
+                bif!(crate::natives::code::erts_internal_check_dirty_process_code_2),
+            ),
+            (
+                "erlang",
+                "finish_after_on_load",
+                2,
+                bif!(crate::natives::code::finish_after_on_load_2),
+            ),
+            (
+                "erts_internal",
+                "beamfile_chunk",
+                2,
+                bif!(crate::natives::code::erts_internal_beamfile_chunk_2),
+            ),
+            (
+                "erts_internal",
+                "beamfile_module_md5",
+                1,
+                bif!(crate::natives::code::erts_internal_beamfile_module_md5_1),
+            ),
+            (
+                "code",
+                "get_debug_info",
+                1,
+                bif!(crate::natives::code::code_get_debug_info_1),
+            ),
+            (
+                "erts_literal_area_collector",
+                "send_copy_request",
+                3,
+                bif!(crate::natives::code::erts_literal_area_collector_send_copy_request_3),
+            ),
+            (
+                "erts_literal_area_collector",
+                "release_area_switch",
+                0,
+                bif!(crate::natives::code::erts_literal_area_collector_release_area_switch_0),
+            ),
+            (
+                "persistent_term",
+                "get",
+                0,
+                bif!(crate::natives::sys::persistent_term_get_0),
+            ),
+            (
+                "erts_internal",
+                "port_command",
+                3,
+                bif!(crate::natives::erl_bif_port::erts_internal_port_command_3),
+            ),
+        ];
+        for (module, function, arity, expected) in entries {
+            similar_asserts::assert_eq!(special(module, function, arity), Some(expected));
+            assert!(super::is_body(expected));
+            assert!(super::has_function(module, function, arity));
+        }
+        assert!(
+            special("erlang", "call_on_load_function", 1).is_none(),
+            "call_on_load_function/1 is i_call_on_load_function, not a table body"
+        );
+    }
+
+    #[test]
+    fn string_list_to_float_has_a_direct_bif_table_body() {
+        let expected = bif!(crate::natives::bif::string_list_to_float_1);
+        similar_asserts::assert_eq!(special("string", "list_to_float", 1), Some(expected));
+        assert!(super::is_body(expected));
+    }
+
+    #[test]
+    fn nif_error_exports_have_direct_bif_table_bodies() {
+        similar_asserts::assert_eq!(
+            special("erlang", "nif_error", 1),
+            Some(bif!(crate::natives::bif::nif_error_1))
+        );
+        similar_asserts::assert_eq!(
+            special("erlang", "nif_error", 2),
+            Some(bif!(crate::natives::bif::nif_error_2))
+        );
+    }
+
+    #[test]
+    fn dirty_process_handle_signals_has_a_direct_bif_table_body() {
+        let expected = bif!(crate::natives::erl_proc_sig_queue::dirty_process_handle_signals_1);
+        similar_asserts::assert_eq!(
+            special("erts_internal", "dirty_process_handle_signals", 1),
+            Some(expected)
+        );
+        assert!(super::is_body(expected));
+    }
+
+    #[test]
+    fn trace_exports_have_direct_bif_table_bodies() {
+        for &(function, arity, expected) in &[
+            (
+                "trace",
+                3,
+                bif!(crate::natives::erl_bif_trace::erts_internal_trace_3),
+            ),
+            (
+                "trace",
+                4,
+                bif!(crate::natives::erl_bif_trace::erts_internal_trace_4),
+            ),
+            (
+                "trace_pattern",
+                3,
+                bif!(crate::natives::erl_bif_trace::erts_internal_trace_pattern_3),
+            ),
+            (
+                "trace_pattern",
+                4,
+                bif!(crate::natives::erl_bif_trace::erts_internal_trace_pattern_4),
+            ),
+        ] {
+            similar_asserts::assert_eq!(special("erts_internal", function, arity), Some(expected));
+            assert!(super::is_body(expected));
+        }
+    }
+
+    #[test]
+    fn info_tail_exports_have_direct_bif_table_bodies() {
+        for &(module, function, arity, expected) in &[
+            (
+                "erlang",
+                "statistics",
+                1,
+                bif!(crate::natives::erl_bif_info::statistics_1),
+            ),
+            (
+                "erts_internal",
+                "gather_alloc_histograms",
+                1,
+                bif!(crate::natives::erl_bif_info::erts_internal_gather_alloc_histograms_1),
+            ),
+            (
+                "erts_internal",
+                "gather_carrier_info",
+                1,
+                bif!(crate::natives::erl_bif_info::erts_internal_gather_carrier_info_1),
+            ),
+        ] {
+            similar_asserts::assert_eq!(special(module, function, arity), Some(expected));
+            assert!(super::is_body(expected));
+        }
+    }
+
+    #[test]
+    fn dist_control_data_exports_have_direct_bif_table_bodies() {
+        similar_asserts::assert_eq!(
+            special("erlang", "dist_ctrl_get_data", 1),
+            Some(bif!(crate::natives::erl_bif_dist::dist_ctrl_get_data_1))
+        );
+        similar_asserts::assert_eq!(
+            special("erlang", "dist_ctrl_put_data", 2),
+            Some(bif!(crate::natives::erl_bif_dist::dist_ctrl_put_data_2))
+        );
     }
 }

@@ -24,6 +24,9 @@ pub(crate) fn beamasm_init() {
     let fragments = fragments().expect("beamasm_init: the arm fragments");
     crate::beam_jit_main::publish(&crate::beam_jit_main::BeamCodePtrs {
         run_process: fragments.run_process().map_or(0, |(start, _)| start),
+        // arm's Rust process_main gives a call with no native caller the exit bridge as LR,
+        // the stack bottom erts marks with `beam_normal_exit`.
+        normal_exit: arinsal_beamasm::rt::arinsal_enter_native_return as *const () as usize,
         export_trampoline: fragments.export_trampoline(),
         save_calls_export: fragments.save_calls_export(),
         save_calls_fun: fragments.save_calls_fun(),
@@ -1488,11 +1491,11 @@ fn raw_word(term: Term) -> u64 {
     term.tagged_word()
 }
 
-/// Installs the arm trace-return hook in `tmp_mem[5]`: arm's `return_trace`,
+/// Installs the arm trace-return hook in `extra_tmp[0]` (former `tmp_mem[5]`): arm's `return_trace`,
 /// `i_return_to_trace` and `i_call_trace_return` stubs call it (erts calls
 /// `beam_jit_return_to_trace` and friends by address instead).
 pub(crate) fn set_trace_return_hook(registers: &mut arinsal_beamasm::SchedulerRegisters) {
-    registers.tmp_mem[5] =
+    registers.extra_tmp[0] =
         crate::native_helpers::arinsal_beamasm_native_trace_return as *const () as usize as u64;
 }
 

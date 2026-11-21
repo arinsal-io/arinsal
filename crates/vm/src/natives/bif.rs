@@ -2,7 +2,10 @@
 //!
 //! Port of erts/emulator/beam/bif.c (monitor_2, monitor_3, monitor, demonitor_1, demonitor_2,
 //! demonitor, self_0, group_leader_0, erts_internal_group_leader_2, process_flag_2,
-//! ebif_bang_2, send_2, send_3, erl_send), OTP-29.1.1. Each BIF is `bif_table[].f`, called by
+//! ebif_bang_2, send_2, send_3, erl_send, list_to_pid_1, erts_internal_garbage_collect_1,
+//! dt_put_tag_1, dt_get_tag_0, dt_get_tag_data_0, dt_prepend_vm_tag_data_1,
+//! dt_append_vm_tag_data_1, dt_spread_tag_1, dt_restore_tag_1), OTP-29.1.1. Each BIF is
+//! `bif_table[].f`, called by
 //! `call_light_bif_shared` / `call_bif_shared` with `(c_p, reg, I)`; GC after the BIF is the
 //! fragment's. Only the arms that need it (a distributed monitor, a send that is not to an
 //! internal pid of an untraced sender) reach the scheduler's data, as erts reaches `esdp`
@@ -58,6 +61,27 @@ pub(crate) fn bif_ret(c_p: *mut ProcessHeader, i: u64, result: Result<Term, VmEr
         Err(VmError::Trap(trap)) => crate::native_helpers::bif_error_trap(c_p, trap),
         #[cfg(target_arch = "x86_64")]
         Err(VmError::TrapExport(trap)) => bif_trap(c_p, trap),
+        Err(VmError::Exception { reason, frame }) => bif_error_legacy(c_p, i, reason, frame),
+        // erts has no "not implemented" outcome; it is encoded as `encode_failure` encodes
+        // `BifError::Unsupported`: `BIF_ERROR(p, EXC_UNDEF)`.
+        Err(VmError::Unsupported(_)) => bif_error(c_p, arinsal_term::exc::EXC_UNDEF),
+        Err(error) => crate::native_helpers::bif_return_current(c_p, i, error),
+    }
+}
+
+/// `BIF_ERROR` of a body that still reports its exception by legacy reason text: the reason
+/// becomes `freason` / `fvalue`; `handle_error` names the BIF from `c_p->current` and the
+/// argument registers.
+// Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn bif_error_legacy(c_p: *mut ProcessHeader, i: u64, reason: String, frame: String) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    let reg: &[Term] = (crate::Vm {}).x_regs().ok().map_or(&[], |reg| &*reg);
+    match crate::process::legacy_exception_trap(process, reg, &reason, &frame) {
+        Ok(trap) => crate::native_helpers::bif_error_trap(c_p, trap),
         Err(error) => crate::native_helpers::bif_return_current(c_p, i, error),
     }
 }
@@ -103,6 +127,15 @@ pub(crate) fn erts_bif_prep_trap(process: &mut Process, trap: &crate::ExportTrap
     process.heap.abi.arity = arity as u8;
     process.heap.abi.exc.freason = arinsal_term::exc::TRAP;
     process.heap.abi.current = std::ptr::from_ref(&trap.entry.info.mfa).cast();
+}
+
+/// `ERTS_BIF_YIELDn(BIF_TRAP_EXPORT(bif), p, args..)`: `ERTS_VBUMP_ALL_REDS`, then `BIF_TRAPn`
+/// to the BIF's own export with its own arguments, so it runs again in the next slice.
+// Port of erts/emulator/beam/bif.h (ERTS_BIF_YIELD1..4), OTP-29.1.1.
+#[cold]
+pub(crate) fn erts_bif_yield(process: &mut Process, bif: &'static str, args: &[Term]) -> VmError {
+    crate::bif_traps::vbump_all_reds(process);
+    VmError::TrapExport(crate::ExportTrap::new(process, bif, args.to_vec()))
 }
 
 /// `BIF_ERROR(c_p, freason)`: only `freason` (a cause is already in `fvalue`); `handle_error`
@@ -2411,6 +2444,18 @@ pub(crate) extern "C" fn list_to_float(c_p: *mut ProcessHeader, reg: *mut u64, _
     parse_float(c_p, process, &bytes)
 }
 
+/// `string:list_to_float/1`.
+// Port of erts/emulator/beam/bif.c:3517 (string_list_to_float_1), OTP-29.1.1.
+pub(crate) extern "C" fn string_list_to_float_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    bif_process(c_p, reg, i, |process, [list]| {
+        crate::natives::misc::string_list_to_float(process, list)
+    })
+}
+
 /// `binary_to_float/1`.
 // Port of erts/emulator/beam/bif.c (binary_to_float_1), OTP-29.1.1.
 pub(crate) extern "C" fn binary_to_float(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
@@ -2724,4 +2769,366 @@ pub(crate) extern "C" fn function_exported_3(
         }))
     })();
     bif_ret(c_p, i, result)
+}
+
+/// `erlang:pid_to_list/1`.
+// Port of erts/emulator/beam/bif.c (pid_to_list_1), OTP-29.1.1.
+pub(crate) extern "C" fn pid_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    bif_process::<1>(c_p, reg, i, |process, [pid]| {
+        if pid.classify() != TermKind::Pid {
+            return Err(badarg());
+        }
+        crate::natives::proc::term2list_dsprintf(process, pid)
+    })
+}
+
+/// `erlang:ref_to_list/1`.
+// Port of erts/emulator/beam/bif.c (ref_to_list_1), OTP-29.1.1.
+pub(crate) extern "C" fn ref_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    bif_process::<1>(c_p, reg, i, |process, [reference]| {
+        if reference.classify() != TermKind::Ref {
+            return Err(badarg());
+        }
+        reference.save_magic_ref();
+        crate::natives::proc::term2list_dsprintf(process, reference)
+    })
+}
+
+/// `erlang:port_to_list/1`.
+// Port of erts/emulator/beam/bif.c (port_to_list_1), OTP-29.1.1.
+pub(crate) extern "C" fn port_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    bif_process::<1>(c_p, reg, i, |process, [port]| {
+        if port.classify() != TermKind::Port {
+            return Err(badarg());
+        }
+        crate::natives::proc::term2list_dsprintf(process, port)
+    })
+}
+
+/// `erlang:fun_to_list/1`.
+// Port of erts/emulator/beam/bif.c (fun_to_list_1), OTP-29.1.1.
+pub(crate) extern "C" fn fun_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    bif_process::<1>(c_p, reg, i, |process, [fun]| {
+        if fun.classify() != TermKind::Fun {
+            return Err(badarg());
+        }
+        crate::natives::proc::term2list_dsprintf(process, fun)
+    })
+}
+
+/// `erlang:list_to_port/1`.
+// Port of erts/emulator/beam/bif.c (list_to_port_1), OTP-29.1.1.
+pub(crate) extern "C" fn list_to_port_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    bif_process::<1>(c_p, reg, i, |_process, [chars]| {
+        crate::natives::proc::list_to_port(chars)
+    })
+}
+
+/// `erlang:list_to_ref/1`.
+// Port of erts/emulator/beam/bif.c (list_to_ref_1), OTP-29.1.1.
+pub(crate) extern "C" fn list_to_ref_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    bif_process::<1>(c_p, reg, i, |process, [chars]| {
+        crate::natives::proc::list_to_ref(process, chars)
+    })
+}
+
+/// `erts_internal:process_flag/3`.
+// Port of erts/emulator/beam/bif.c (erts_internal_process_flag_3), OTP-29.1.1.
+pub(crate) extern "C" fn erts_internal_process_flag_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    bif_sched::<3>(c_p, reg, i, |_vm, process, ctx, [target, name, value]| {
+        crate::natives::proc::process_flag_3(process, ctx, target, name, value)
+    })
+}
+
+/// `erts_internal:group_leader/3`.
+// Port of erts/emulator/beam/bif.c (erts_internal_group_leader_3), OTP-29.1.1.
+pub(crate) extern "C" fn erts_internal_group_leader_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    bif_sched::<3>(
+        c_p,
+        reg,
+        i,
+        |_vm, process, ctx, [leader, pid, reference]| {
+            crate::natives::proc::group_leader_3(process, ctx, leader, pid, reference)
+        },
+    )
+}
+
+/// `list_to_pid/1`.
+// Port of erts/emulator/beam/bif.c:4525 (list_to_pid_1), OTP-29.1.1.
+pub(crate) extern "C" fn list_to_pid_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let [chars] = bif_args::<1>(reg);
+    match crate::natives::proc::list_to_pid(process, chars) {
+        Ok(term) => crate::native_hooks::raw(term),
+        // erts `BIF_ERROR(BIF_P, BADARG)` on every parse failure.
+        Err(_) => bif_badarg(c_p),
+    }
+}
+
+/// `erts_internal:garbage_collect/1`.
+// Port of erts/emulator/beam/bif.c:4077 (erts_internal_garbage_collect_1), OTP-29.1.1.
+pub(crate) extern "C" fn erts_internal_garbage_collect_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    _i: u64,
+) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    let [arg] = bif_args::<1>(reg);
+    if arg == Term::atom(atoms::MAJOR) {
+        process.heap.request_full_sweep();
+    } else if arg != Term::atom(atoms::MINOR) {
+        return bif_badarg(c_p);
+    }
+    // Port of bif.c:4084 (`erts_garbage_collect(BIF_P, 0, NULL, 0)`): the caller spilled
+    // live X registers, so this BIF passes no register roots.
+    let gc = process.collect_heap_roots_objv(&mut [], &mut [], 0);
+    crate::natives::sys::after_collection(process, gc.collections, gc.words_reclaimed);
+    process.bump_gc_reds(gc.reductions);
+    // Port of bif.c:4085-4088: max-heap collection already set EXITING; THE_NON_VALUE with
+    // that state, no extra freason.
+    if process.erts_c_p_state_exiting() {
+        return arinsal_term::THE_NON_VALUE;
+    }
+    crate::native_hooks::raw(Term::atom(atoms::TRUE))
+}
+
+/// `erlang:dt_put_tag/1`.
+// Port of erts/emulator/beam/bif.c:5929 (dt_put_tag_1), OTP-29.1.1: without USE_VM_PROBES
+// the argument is not checked and the result is `undefined`.
+pub(crate) extern "C" fn dt_put_tag_1(_c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+    crate::native_hooks::raw(Term::atom(atoms::UNDEFINED))
+}
+
+/// `erlang:dt_get_tag/0`.
+// Port of erts/emulator/beam/bif.c:5957 (dt_get_tag_0), OTP-29.1.1: without USE_VM_PROBES
+// the result is `undefined`.
+pub(crate) extern "C" fn dt_get_tag_0(_c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+    crate::native_hooks::raw(Term::atom(atoms::UNDEFINED))
+}
+
+/// `erlang:dt_get_tag_data/0`.
+// Port of erts/emulator/beam/bif.c:5965 (dt_get_tag_data_0), OTP-29.1.1: without USE_VM_PROBES
+// the result is `undefined`.
+pub(crate) extern "C" fn dt_get_tag_data_0(
+    _c_p: *mut ProcessHeader,
+    _reg: *mut u64,
+    _i: u64,
+) -> u64 {
+    crate::native_hooks::raw(Term::atom(atoms::UNDEFINED))
+}
+
+/// `erlang:dt_prepend_vm_tag_data/1`.
+// Port of erts/emulator/beam/bif.c:5973 (dt_prepend_vm_tag_data_1), OTP-29.1.1: without
+// USE_VM_PROBES the argument is returned as is.
+pub(crate) extern "C" fn dt_prepend_vm_tag_data_1(
+    _c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    _i: u64,
+) -> u64 {
+    crate::native_hooks::raw(bif_args::<1>(reg)[0])
+}
+
+/// `erlang:dt_append_vm_tag_data/1`.
+// Port of erts/emulator/beam/bif.c:6001 (dt_append_vm_tag_data_1), OTP-29.1.1: without
+// USE_VM_PROBES the argument is returned as is.
+pub(crate) extern "C" fn dt_append_vm_tag_data_1(
+    _c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    _i: u64,
+) -> u64 {
+    crate::native_hooks::raw(bif_args::<1>(reg)[0])
+}
+
+/// `erlang:dt_spread_tag/1`.
+// Port of erts/emulator/beam/bif.c:6032 (dt_spread_tag_1), OTP-29.1.1: without USE_VM_PROBES
+// the BIF only checks the boolean and returns `true`.
+pub(crate) extern "C" fn dt_spread_tag_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+    let [flag] = bif_args::<1>(reg);
+    if flag != Term::atom(atoms::TRUE) && flag != Term::atom(atoms::FALSE) {
+        return bif_badarg(c_p);
+    }
+    crate::native_hooks::raw(Term::atom(atoms::TRUE))
+}
+
+/// `erlang:dt_restore_tag/1`.
+// Port of erts/emulator/beam/bif.c:6066 (dt_restore_tag_1), OTP-29.1.1: without USE_VM_PROBES
+// only `true` is accepted.
+pub(crate) extern "C" fn dt_restore_tag_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+    let [flag] = bif_args::<1>(reg);
+    if flag != Term::atom(atoms::TRUE) {
+        return bif_badarg(c_p);
+    }
+    crate::native_hooks::raw(Term::atom(atoms::TRUE))
+}
+
+#[cfg(test)]
+mod process_bif_table_tests {
+    use super::*;
+    use arinsal_difftest::{CallResult, RefErl};
+    use arinsal_etf::OwnedTerm;
+    use arinsal_term::to_owned;
+
+    type TableBif = extern "C" fn(*mut ProcessHeader, *mut u64, u64) -> u64;
+
+    fn table_ok(process: &mut Process, f: TableBif, args: &[Term]) -> Term {
+        let mut regs = [0u64; 4];
+        for (i, arg) in args.iter().enumerate() {
+            regs[i] = crate::native_hooks::raw(*arg);
+        }
+        let raw = f(std::ptr::from_mut(process).cast(), regs.as_mut_ptr(), 0);
+        assert_ne!(
+            raw,
+            arinsal_term::THE_NON_VALUE,
+            "freason={}",
+            process.heap.abi.exc.freason
+        );
+        crate::native_hooks::from_raw(raw)
+    }
+
+    fn table_badarg(process: &mut Process, f: TableBif, args: &[Term]) {
+        let mut regs = [0u64; 4];
+        for (i, arg) in args.iter().enumerate() {
+            regs[i] = crate::native_hooks::raw(*arg);
+        }
+        let raw = f(std::ptr::from_mut(process).cast(), regs.as_mut_ptr(), 0);
+        assert_eq!(raw, arinsal_term::THE_NON_VALUE);
+        assert_eq!(process.heap.abi.exc.freason, arinsal_term::exc::EXC_BADARG);
+    }
+
+    #[test]
+    fn dt_tag_bifs_match_erts_without_vm_probes() {
+        let Ok(reference) = RefErl::start() else {
+            eprintln!("erl unavailable; skipping dt_* table differential");
+            return;
+        };
+        let undefined = CallResult::Ok(OwnedTerm::atom("undefined"));
+        similar_asserts::assert_eq!(reference.call("erlang", "dt_get_tag", &[]), undefined);
+        similar_asserts::assert_eq!(reference.call("erlang", "dt_get_tag_data", &[]), undefined);
+        similar_asserts::assert_eq!(
+            reference.call("erlang", "dt_put_tag", &[OwnedTerm::Int(42)]),
+            undefined
+        );
+        similar_asserts::assert_eq!(
+            reference.call("erlang", "dt_spread_tag", &[OwnedTerm::atom("true")]),
+            CallResult::Ok(OwnedTerm::atom("true"))
+        );
+        similar_asserts::assert_eq!(
+            reference.call(
+                "erlang",
+                "dt_prepend_vm_tag_data",
+                &[OwnedTerm::atom("foo")]
+            ),
+            CallResult::Ok(OwnedTerm::atom("foo"))
+        );
+        let mut process = Process::new();
+        similar_asserts::assert_eq!(
+            to_owned(table_ok(&mut process, dt_get_tag_0, &[])).unwrap(),
+            OwnedTerm::atom("undefined")
+        );
+        similar_asserts::assert_eq!(
+            to_owned(table_ok(&mut process, dt_get_tag_data_0, &[])).unwrap(),
+            OwnedTerm::atom("undefined")
+        );
+        similar_asserts::assert_eq!(
+            to_owned(table_ok(
+                &mut process,
+                dt_put_tag_1,
+                &[Term::small(42).unwrap()]
+            ))
+            .unwrap(),
+            OwnedTerm::atom("undefined")
+        );
+        similar_asserts::assert_eq!(
+            to_owned(table_ok(
+                &mut process,
+                dt_spread_tag_1,
+                &[Term::atom(atoms::TRUE)]
+            ))
+            .unwrap(),
+            OwnedTerm::atom("true")
+        );
+        similar_asserts::assert_eq!(
+            to_owned(table_ok(
+                &mut process,
+                dt_spread_tag_1,
+                &[Term::atom(atoms::FALSE)]
+            ))
+            .unwrap(),
+            OwnedTerm::atom("true")
+        );
+        similar_asserts::assert_eq!(
+            to_owned(table_ok(
+                &mut process,
+                dt_restore_tag_1,
+                &[Term::atom(atoms::TRUE)]
+            ))
+            .unwrap(),
+            OwnedTerm::atom("true")
+        );
+        let foo = Term::atom(global_atoms().intern("foo").unwrap());
+        similar_asserts::assert_eq!(
+            to_owned(table_ok(&mut process, dt_prepend_vm_tag_data_1, &[foo])).unwrap(),
+            OwnedTerm::atom("foo")
+        );
+        similar_asserts::assert_eq!(
+            to_owned(table_ok(&mut process, dt_append_vm_tag_data_1, &[foo])).unwrap(),
+            OwnedTerm::atom("foo")
+        );
+        table_badarg(
+            &mut process,
+            dt_spread_tag_1,
+            &[Term::atom(atoms::UNDEFINED)],
+        );
+        table_badarg(&mut process, dt_restore_tag_1, &[Term::atom(atoms::FALSE)]);
+    }
+
+    #[test]
+    fn list_to_pid_matches_erts() {
+        let Ok(reference) = RefErl::start() else {
+            eprintln!("erl unavailable; skipping list_to_pid table differential");
+            return;
+        };
+        let mut process = Process::new();
+        let nope = {
+            let mut heap = crate::ProcessHeapHandle(&mut process.heap);
+            TermBuilder::new(&mut heap)
+                .bytes_to_list(b"nope")
+                .expect("HAlloc")
+        };
+        table_badarg(&mut process, list_to_pid_1, &[nope]);
+        let remote = {
+            let mut heap = crate::ProcessHeapHandle(&mut process.heap);
+            TermBuilder::new(&mut heap)
+                .bytes_to_list(b"<1.0.0>")
+                .expect("HAlloc")
+        };
+        table_badarg(&mut process, list_to_pid_1, &[remote]);
+        let expected_bad = reference.call("erlang", "list_to_pid", &[OwnedTerm::charlist("nope")]);
+        assert!(
+            matches!(expected_bad, CallResult::Exception { .. }),
+            "{expected_bad:?}"
+        );
+        let local = {
+            let mut heap = crate::ProcessHeapHandle(&mut process.heap);
+            TermBuilder::new(&mut heap)
+                .bytes_to_list(b"<0.0.0>")
+                .expect("HAlloc")
+        };
+        let actual = to_owned(table_ok(&mut process, list_to_pid_1, &[local])).unwrap();
+        let expected = reference.call("erlang", "list_to_pid", &[OwnedTerm::charlist("<0.0.0>")]);
+        similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
+    }
 }

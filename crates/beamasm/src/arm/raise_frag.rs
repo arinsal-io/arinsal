@@ -800,7 +800,7 @@ fn emit_mul_add_body_shared(
     code.b_cond(Cond::Eq, mul_only)?;
     code.emit(|e| {
         e.str_uoff(ARG4, SCHEDULER_REGS, TMP_MEM4)?;
-        e.add_imm(ARG5, SCHEDULER_REGS, TMP_MEM3 as u16, false)?;
+        crate::arm::beam_asm::lea_sched_ref(e, ARG5, TMP_MEM3)?;
         e.mov_const(SUPER_TMP, crate::rt::erts_mul_add as *const () as u64)?;
         e.blr(SUPER_TMP)
     })?;
@@ -971,8 +971,8 @@ fn emit_int_div_rem_generic(code: &mut CodeBuffer) -> Result<(), BufferError> {
     use arinsal_a64::enc::Shift;
     code.emit(|e| {
         e.mov_reg(ARG1, C_P)?;
-        e.add_imm(ARG4, SCHEDULER_REGS, TMP_MEM4 as u16, false)?;
-        e.add_imm(ARG5, SCHEDULER_REGS, TMP_MEM3 as u16, false)?;
+        crate::arm::beam_asm::lea_sched_ref(e, ARG4, TMP_MEM4)?;
+        crate::arm::beam_asm::lea_sched_ref(e, ARG5, TMP_MEM3)?;
         e.mov_const(SUPER_TMP, crate::rt::erts_int_div_rem as *const () as u64)?;
         e.blr(SUPER_TMP)
     })?;

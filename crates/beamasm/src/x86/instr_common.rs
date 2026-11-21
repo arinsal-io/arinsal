@@ -876,7 +876,7 @@ impl BeamModuleAssembler {
             m.asm.emit(|e| e.cmp_ri(RET, NIL))?;
             m.asm.short_jcc(CondCode::E, next)
         })?;
-        self.asm.emit_is_cons(fail, RET, Distance::Long)?;
+        self.emit_is_cons(fail, RET, Distance::Long)?;
         self.asm.bind(next)
     }
 
@@ -1597,17 +1597,16 @@ impl BeamModuleAssembler {
         self.asm.emit(|e| e.cmp_rr(ARG3, E))?;
         self.asm.short_jcc(CondCode::BE, after_gc_check)?;
         let garbage_collect = self.ga_get(GlobalLabels::GarbageCollect)?;
-        let garbage_collect = self.resolve_fragment(garbage_collect);
         // The preserved term need not be stashed when it is currently live.
         if !(preserve.is_x_register() && preserve.reg().is_some_and(|x| u64::from(x) >= live)) {
             self.asm.mov_imm(ARG4, live)?;
-            self.asm.fragment_call(garbage_collect)?;
+            self.asm.fragment_call_abs(garbage_collect)?;
             self.mov_arg_to_reg(preserve_reg, preserve)?;
         } else {
             let slot = get_x_ref(live as u32, 8);
             self.asm.emit(|e| e.mov_mr(slot, preserve_reg))?;
             self.asm.mov_imm(ARG4, live + 1)?;
-            self.asm.fragment_call(garbage_collect)?;
+            self.asm.fragment_call_abs(garbage_collect)?;
             self.asm.emit(|e| e.mov_rm(preserve_reg, slot))?;
         }
         self.asm.bind(after_gc_check)
@@ -1625,8 +1624,7 @@ impl BeamModuleAssembler {
         self.asm.short_jcc(CondCode::BE, after_gc_check)?;
         self.asm.mov_imm(ARG4, live)?;
         let garbage_collect = self.ga_get(GlobalLabels::GarbageCollect)?;
-        let garbage_collect = self.resolve_fragment(garbage_collect);
-        self.asm.fragment_call(garbage_collect)?;
+        self.asm.fragment_call_abs(garbage_collect)?;
         self.asm.bind(after_gc_check)
     }
 }
@@ -1798,15 +1796,17 @@ mod tests {
             // module's dispatch-table thunk of a fragment (`safe_fragment_call`).
             if op == "call" && target.parse::<u64>().is_ok() {
                 if resolve_fragment_calls {
+                    // `fragment_call(ga->get_x())` is BeamAssembler `aligned_call(FuncPtr *)`:
+                    // 6-byte `REX call rel32` with a CP-aligned return address.
                     while lines.last().is_some_and(|line| is_call_alignment_nop(line)) {
                         lines.pop();
                     }
                     let prefix_len = gnu_as(&lines)?.len();
-                    let padding = (4 - (start_offset + prefix_len + 5) % 4) % 4;
+                    let padding = (4 - (start_offset + prefix_len + 6) % 4) % 4;
                     if padding > 0 {
                         lines.push(format!(".byte {}", CALL_NOPS[padding - 1]));
                     }
-                    lines.push(".byte 0xe8, 0, 0, 0, 0".to_owned());
+                    lines.push(".byte 0x40, 0xe8, 0, 0, 0, 0".to_owned());
                 } else {
                     lines.push(".byte 0x40, 0xe8, 0, 0, 0, 0".to_owned());
                 }
@@ -3964,8 +3964,7 @@ impl BeamModuleAssembler {
             .emit(|e| e.cmp_mi(get_x_ref(0, 8), arinsal_term::THE_NON_VALUE as i64))?;
         self.asm.short_jcc(CondCode::NE, next)?;
         let fragment = self.ga_get(GlobalLabels::CatchEndShared)?;
-        let target = self.resolve_fragment(fragment);
-        self.asm.fragment_call(target)?;
+        self.asm.fragment_call_abs(fragment)?;
         self.asm.bind(next)
     }
 
@@ -4397,7 +4396,8 @@ impl BeamModuleAssembler {
             self.asm.emit_test_boxed(RET)?;
             self.asm.jcc(CondCode::NE, fail)?;
         } else if !self.always_same_types(x, y) {
-            self.emit_is_unequal_based_on_tags(next, x, ARG1, y, ARG2, Distance::Long)?;
+            // Port of instr_common.cpp:1948-1953: fail immediately when pointer tags differ.
+            self.emit_is_unequal_based_on_tags(fail, x, ARG1, y, ARG2, Distance::Long)?;
         }
         if self.always_one_of(x, type_id::INTEGER | type_id::FLOAT)
             || self.always_one_of(y, type_id::INTEGER | type_id::FLOAT)

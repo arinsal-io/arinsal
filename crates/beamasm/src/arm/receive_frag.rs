@@ -28,6 +28,7 @@ const TMP2: Gpr = Gpr::x(9);
 const SUPER_TMP: Gpr = Gpr::x(17);
 const PROCESS_I: u32 = 72;
 const PROCESS_ARITY: u16 = 80;
+const PROCESS_CURRENT: u32 = core::mem::offset_of!(crate::ProcessHeader, current) as u32;
 /// `message_ptr` (TMP_MEM2q): where the receive helper leaves the message it made available.
 const MESSAGE_PTR: u32 = tmp_mem_ref(1);
 /// `get_out` (TMP_MEM3q): nonzero when the process must schedule out.
@@ -150,9 +151,11 @@ impl ReceiveFragments {
         // address (`c_p->i`) was set on entry.
         code.bind(schedule_out).map_err(fail)?;
         clear_delay_gc(&mut code, PROCESS_FLAGS).map_err(fail)?;
+        // instr_msg.cpp:193-194: `strb ZERO, arity; str ZERO, current`.
         code.emit(|e| {
             e.mov_const(TMP2, 0)?;
             e.strb_uoff(TMP2, C_P, PROCESS_ARITY)?;
+            e.str_uoff(Gpr::xzr(), C_P, PROCESS_CURRENT)?;
             e.ldr_uoff(ARG3, C_P, PROCESS_I)?;
             e.mov_const(SUPER_TMP, context_switch as u64)?;
             e.br(SUPER_TMP)

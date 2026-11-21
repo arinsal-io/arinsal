@@ -3113,24 +3113,6 @@ pub(crate) fn port_set_data(process: &Process, port: Term, data: Term) -> Result
     Ok(Term::atom(arinsal_term::atoms::TRUE))
 }
 
-pub(crate) fn family(
-    _vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    module: &str,
-    function: &str,
-    args: &[Term],
-) -> Option<Result<Term, VmError>> {
-    if module != "erts_internal" {
-        return None;
-    }
-    let result = match (function, args) {
-        ("port_command", [port, data, _]) => port_command(process, ctx, *port, *data, args),
-        _ => return None,
-    };
-    Some(result)
-}
-
 // Port of erts/emulator/beam/erl_bif_port.c:322 (erts_internal_port_control_3), OTP-29.1.1.
 // Non-inet ports still return the atom `badarg`. `tcp_inet` returns a byte list.
 pub(crate) fn port_control(
@@ -3284,7 +3266,7 @@ fn port_command_yield(process: &mut Process, args: &[Term]) -> VmError {
     ))
 }
 
-fn port_command(
+pub(crate) fn port_command(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     port: Term,

@@ -240,6 +240,33 @@ fn misc_bifs_string_list_to_float_prefix_and_errors_match_erts() {
 }
 
 #[test]
+fn misc_bifs_nif_error_two_preserves_arguments_match_erts() {
+    compare(
+        r#"-module(misc_bifs_nif_error). -export([run/0]).
+        run() ->
+            try erlang:nif_error(reason, [first, second])
+            catch error:Reason:Stack -> {Reason, hd(Stack)} end."#,
+        "misc_bifs_nif_error",
+        "run",
+    );
+}
+
+#[test]
+fn misc_bifs_dirty_process_handle_signals_matches_erts() {
+    compare(
+        r#"-module(misc_bifs_dirty_signals). -export([run/0]).
+        run() ->
+            SelfResult = try erts_internal:dirty_process_handle_signals(self())
+                         catch error:Reason1 -> Reason1 end,
+            IntegerResult = try erts_internal:dirty_process_handle_signals(1)
+                            catch error:Reason2 -> Reason2 end,
+            {SelfResult, IntegerResult}."#,
+        "misc_bifs_dirty_signals",
+        "run",
+    );
+}
+
+#[test]
 fn misc_bifs_decode_packet_and_dflag_match_erts() {
     let _ = global_atoms();
     compare(

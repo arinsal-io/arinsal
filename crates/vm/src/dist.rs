@@ -39,12 +39,8 @@ fn may_be_proxy() -> bool {
     PROXIES_CREATED.load(Ordering::Acquire)
 }
 
-/// Distribution controller BIFs that trap or yield stay on the executor.
-pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] = &[
-    ("erlang", "dist_ctrl_get_data", 1),
-    ("erlang", "dist_ctrl_put_data", 2),
-    ("erts_internal", "dist_spawn_request", 4),
-];
+/// The process-spawn distribution BIF stays on the executor.
+pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] = &[("erts_internal", "dist_spawn_request", 4)];
 
 pub(crate) fn recognizes(module: &str, function: &str, arity: u8) -> bool {
     crate::natives::listed(IMPLEMENTED, module, function, arity)
@@ -76,8 +72,6 @@ fn dispatch(
 ) -> Result<Term, VmError> {
     match (module, function, args.len()) {
         ("erts_internal", "dist_spawn_request", 4) => dist_spawn_request(vm, process, ctx, args),
-        ("erlang", "dist_ctrl_get_data", 1) => get_data(process, ctx, args[0]),
-        ("erlang", "dist_ctrl_put_data", 2) => put_data(process, ctx, args[0], args[1]),
         _ => Err(badarg()),
     }
 }
@@ -553,7 +547,7 @@ fn dhandle_term(process: &mut Process, conn_id: u32, entry_ref: u64) -> Result<T
     tuple(process, vec![integer(u64::from(conn_id)), reference])
 }
 
-fn get_data(
+pub(crate) fn get_data(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     handle: Term,
@@ -657,7 +651,7 @@ const ERTS_PORT_REDS_DIST_CMD_RESUMED: i64 = 5;
 /// `ERL_REFC_BITS_SIZE` (erl_bits.h): the heap words of a BinRef and its SubBits.
 const ERL_REFC_BITS_SIZE: usize = 3 + 5;
 
-fn put_data(
+pub(crate) fn put_data(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     handle: Term,

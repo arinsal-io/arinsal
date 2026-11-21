@@ -11,61 +11,25 @@ use std::io::Write;
 
 use crate::node_tables;
 
-/// Halt and node-identity BIFs. `handler` is this table.
-pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] =
-    &[("erlang", "halt", 2), ("erlang", "nodes", 0)];
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn recognizes(module: &str, function: &str, arity: u8) -> bool {
-    super::listed(IMPLEMENTED, module, function, arity)
+/// `erlang:halt/2`.
+// Port of erts/emulator/beam/bif.c:4309 (halt_2), OTP-29.1.1.
+pub(crate) extern "C" fn halt_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    crate::natives::bif::bif_sched::<2>(c_p, reg, i, |_vm, process, ctx, [code, options]| {
+        halt(process, ctx, code, options)
+    })
 }
 
-type Handler =
-    fn(&mut Vm, &mut Process, &mut RunCtx<'_, crate::Process>, &[Term]) -> Result<Term, VmError>;
-
-pub(crate) fn handler(module: &str, function: &str, arity: u8) -> Option<Handler> {
-    match (module, function, arity) {
-        ("erlang", "halt", 2) => Some(call_halt2),
-        ("erlang", "nodes", 0) => Some(call_nodes0),
-        _ => None,
-    }
-}
-
-fn call_halt2(
-    _vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    halt(process, ctx, args[0], args[1])
-}
-
-fn call_nodes0(
-    _vm: &mut Vm,
-    process: &mut Process,
-    _ctx: &mut RunCtx<'_, crate::Process>,
-    _args: &[Term],
-) -> Result<Term, VmError> {
-    // Port of erts/emulator/beam/dist.c:6279 (nodes/0 → visible), OTP-29.1.1.
-    nodes(process, Term::atom(arinsal_term::atoms::VISIBLE), None)
-}
-
-/// The `nodes/0` light BIF uses the same node-table scan as the executor body.
-// Port of erts/emulator/beam/dist.c:6279 (nodes/0), OTP-29.1.1.
-pub(crate) fn nodes0_bif(
-    process: &mut Process,
-    args: &[Term],
-) -> Option<Result<Term, crate::exceptions::Trap>> {
-    if !args.is_empty() {
-        return None;
-    }
-    Some(
-        nodes(process, Term::atom(arinsal_term::atoms::VISIBLE), None).map_err(
-            |error| match error {
-                VmError::Trap(trap) => trap,
-                _ => crate::exceptions::Trap::error(Term::atom(arinsal_term::atoms::SYSTEM_LIMIT)),
-            },
-        ),
+/// `erlang:nodes/0`: `nodes(visible)`.
+// Port of erts/emulator/beam/dist.c:6240 (nodes_0), OTP-29.1.1.
+pub(crate) extern "C" fn nodes_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    crate::natives::bif::bif_ret(
+        c_p,
+        i,
+        nodes(process, Term::atom(arinsal_term::atoms::VISIBLE), None),
     )
 }
 
@@ -526,7 +490,16 @@ fn halt(
             crate::erts_exit(status);
         },
     );
-    Err(VmError::Yield)
+    // bif.c:4355-4359: this process waits for the halt to terminate the runtime, suspended,
+    // with a dummy trap to its own trap export.
+    crate::suspend::suspend_self(process);
+    crate::bif_traps::vbump_all_reds(process);
+    let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
+    Err(crate::natives::erl_bif_lists::bif_trap(
+        process,
+        "erlang:halt/2",
+        vec![undefined, undefined],
+    ))
 }
 
 fn halt_options(options: Term) -> Result<(bool, Option<u32>), VmError> {
@@ -706,5 +679,23 @@ badarg(F) -> try F() of _ -> unexpected catch error:badarg -> badarg end.
             .eval_scheduled("node_native_diff", "run", &[], 2)
             .unwrap();
         assert_eq!(expected, CallResult::Ok(actual.term));
+    }
+
+    #[test]
+    fn nodes_0_table_body_matches_erts() {
+        let Ok(reference) = RefErl::start() else {
+            eprintln!("erl unavailable; skipping nodes/0 table differential");
+            return;
+        };
+        let expected = reference.call("erlang", "nodes", &[]);
+        let mut process = crate::Process::new();
+        let raw = super::nodes_0(
+            std::ptr::from_mut(&mut process).cast(),
+            std::ptr::null_mut(),
+            0,
+        );
+        assert_ne!(raw, arinsal_term::THE_NON_VALUE);
+        let actual = arinsal_term::to_owned(crate::native_hooks::from_raw(raw)).unwrap();
+        similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
     }
 }

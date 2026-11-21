@@ -112,6 +112,7 @@ fn copy_state(to: &mut SchedulerRegisters, from: &SchedulerRegisters) {
     to.x_reg_array = from.x_reg_array;
     to.f_reg_array = from.f_reg_array;
     to.tmp_mem = from.tmp_mem;
+    to.extra_tmp = from.extra_tmp;
     to.entry_return = from.entry_return;
     to.active_code_ix = from.active_code_ix;
 }

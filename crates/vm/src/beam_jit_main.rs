@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 // in beam_common.h:280-289), OTP-29.1.1. Written once by `beamasm_init` before any code index
 // exists; every reader reaches them through the code indexes created after it.
 static BEAM_RUN_PROCESS: AtomicUsize = AtomicUsize::new(0);
+static BEAM_NORMAL_EXIT: AtomicUsize = AtomicUsize::new(0);
 static BEAM_EXPORT_TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static BEAM_SAVE_CALLS_EXPORT: AtomicUsize = AtomicUsize::new(0);
 static BEAM_SAVE_CALLS_FUN: AtomicUsize = AtomicUsize::new(0);
@@ -22,6 +23,8 @@ static BEAM_BIF_EXPORT_TRAP: AtomicUsize = AtomicUsize::new(0);
 pub(crate) struct BeamCodePtrs {
     /// `beam_run_process`.
     pub(crate) run_process: usize,
+    /// `beam_normal_exit`.
+    pub(crate) normal_exit: usize,
     /// `beam_export_trampoline`.
     pub(crate) export_trampoline: usize,
     /// `beam_save_calls_export`.
@@ -43,6 +46,9 @@ pub(crate) struct BeamCodePtrs {
 // `beam_* = bga->get_*()` assignments), OTP-29.1.1.
 pub(crate) fn publish(ptrs: &BeamCodePtrs) {
     BEAM_RUN_PROCESS.store(ptrs.run_process, Ordering::Relaxed);
+    // erl_create_process puts `make_cp(beam_normal_exit)` at every stack bottom.
+    assert_ne!(ptrs.normal_exit, 0, "beamasm_init: beam_normal_exit");
+    BEAM_NORMAL_EXIT.store(ptrs.normal_exit, Ordering::Relaxed);
     BEAM_EXPORT_TRAMPOLINE.store(ptrs.export_trampoline, Ordering::Relaxed);
     BEAM_SAVE_CALLS_EXPORT.store(ptrs.save_calls_export, Ordering::Relaxed);
     BEAM_SAVE_CALLS_FUN.store(ptrs.save_calls_fun, Ordering::Relaxed);
@@ -63,6 +69,12 @@ pub(crate) fn publish(ptrs: &BeamCodePtrs) {
 /// `beam_run_process`: where a process scheduled in for the first time enters `apply/3`.
 pub(crate) fn beam_run_process() -> usize {
     BEAM_RUN_PROCESS.load(Ordering::Relaxed)
+}
+
+/// `beam_normal_exit`: the continuation pointer at the bottom of every process stack
+/// (erl_create_process, erts_hibernate); returning to it exits the process with `normal`.
+pub(crate) fn beam_normal_exit() -> usize {
+    BEAM_NORMAL_EXIT.load(Ordering::Relaxed)
 }
 
 /// `beam_export_trampoline`: the address of an export without code.
@@ -187,6 +199,7 @@ mod x86 {
             // `beam_run_process` is code of the `erts_beamasm` stub module, which
             // beamasm_init emits after `bga` (beam_jit_main.cpp:327-381).
             run_process: jit.stubs.run_process,
+            normal_exit: jit.stubs.normal_exit,
             export_trampoline: get(GlobalLabels::ExportTrampoline),
             save_calls_export: get(GlobalLabels::DispatchSaveCallsExport),
             save_calls_fun: get(GlobalLabels::DispatchSaveCallsFun),
@@ -198,6 +211,35 @@ mod x86 {
             // (beam_jit_main.cpp:393).
             bif_export_trap: get(GlobalLabels::BifExportTrap),
         });
+        // Port of erts/emulator/beam/jit/beam_jit_main.cpp:327-381 (beamasm_init: the
+        // `erts_beamasm` module is registered with beam_ranges like any loaded module),
+        // OTP-29.1.1: the `beam_normal_exit` CP at a stack bottom is a code address the GC,
+        // stack walks and returns recognise. beamasm_init emits the stubs in its `operands`
+        // order, so `normal_exit/0` ends where `continue_exit/0` starts.
+        {
+            let (start, end) = (jit.stubs.normal_exit, jit.stubs.continue_exit);
+            assert!(
+                start < end,
+                "erts_beamasm: normal_exit precedes continue_exit"
+            );
+            let names = arinsal_term::global_atoms();
+            let module_atom = names.intern("erts_beamasm").expect("atom table");
+            crate::register_native_function(crate::NativeFunction {
+                fragment: true,
+                start,
+                end,
+                module: "erts_beamasm",
+                module_atom,
+                function: "normal_exit",
+                function_atom: arinsal_term::atoms::NORMAL_EXIT,
+                arity: 0,
+                line: None,
+                file: None,
+                file_term: None,
+                line_table: Default::default(),
+            })
+            .expect("register erts_beamasm:normal_exit/0");
+        }
         arinsal_beamasm::set_process_main_labels(
             jit.bga
                 .native_exit_ptr()

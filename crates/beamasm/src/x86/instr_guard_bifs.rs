@@ -656,8 +656,7 @@ impl BeamModuleAssembler {
             self.asm.bind(bad_map)?;
             if fail.is_none() {
                 let fragment = self.ga_get(GlobalLabels::HandleMapGetBadmap)?;
-                let target = self.resolve_fragment(fragment);
-                self.asm.fragment_call(target)?;
+                self.asm.fragment_call_abs(fragment)?;
             }
             self.asm.bind(good_map)?;
         }
@@ -687,8 +686,7 @@ impl BeamModuleAssembler {
             self.mov_arg_to_reg(ARG1, src)?;
             self.mov_arg_to_reg(ARG2, key)?;
             let fragment = self.ga_get(GlobalLabels::HandleMapGetBadkey)?;
-            let target = self.resolve_fragment(fragment);
-            self.asm.fragment_call(target)?;
+            self.asm.fragment_call_abs(fragment)?;
         }
         self.asm.bind(good_key)?;
         self.mov_arg_from_reg(dst, RET)
@@ -862,8 +860,7 @@ impl BeamModuleAssembler {
                 self.asm.short_jcc(CondCode::BE, external)?;
                 self.asm.bind(local_fail.expect("created for body error"))?;
                 let fragment = self.ga_get(GlobalLabels::HandleNodeError)?;
-                let target = self.resolve_fragment(fragment);
-                self.asm.fragment_call(target)?;
+                self.asm.fragment_call_abs(fragment)?;
             }
             self.asm.bind(external)?;
             self.asm
@@ -1018,11 +1015,11 @@ mod tests {
                     output.pop();
                 }
                 let prefix_len = gnu_as(&output).expect("GNU as for call prefix").len();
-                let padding = (4 - (start_offset + prefix_len + 5) % 4) % 4;
+                let padding = (4 - (start_offset + prefix_len + 6) % 4) % 4;
                 if padding > 0 {
                     output.push(format!(".byte {}", NOPS[padding - 1]));
                 }
-                output.push(".byte 0xe8, 0, 0, 0, 0".to_string());
+                output.push(".byte 0x40, 0xe8, 0, 0, 0, 0".to_string());
             } else {
                 output.push(line);
             }
