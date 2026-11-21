@@ -83,72 +83,92 @@ impl Emitter {
 
     /// `andn dst, src, mask` (asmjit `a.andn(Gp, Gp, Gp)`; BMI1).
     pub fn andn_rrr(&mut self, dst: Gp, src: Gp, mask: Gp) -> Result<(), EncodeError> {
-        self.bmi_three(ANDN, dst, src, mask)
+        super::emit_logged!(self, "", "andn", [dst, src, mask], |this| {
+            this.bmi_three(ANDN, dst, src, mask)
+        })
     }
 
     /// `bzhi dst, src, index` (asmjit `a.bzhi(Gp, Gp, Gp)`; BMI2).
     pub fn bzhi_rrr(&mut self, dst: Gp, src: Gp, index: Gp) -> Result<(), EncodeError> {
-        let (d, size) = Self::bmi_id(dst)?;
-        let (s, _) = Self::bmi_id(src)?;
-        let (i, index_size) = Self::bmi_id(index)?;
-        // asmjit `VexRmv_Wx` puts the third operand in VEX.vvvv and the second in r/m.
-        self.vex_rm(
-            BZHI.with_w(size == 8 || index_size == 8),
-            false,
-            d,
-            i,
-            Rm::Reg(s),
-            Imm::NONE,
-        )
+        super::emit_logged!(self, "", "bzhi", [dst, src, index], |this| {
+            let (d, size) = Self::bmi_id(dst)?;
+            let (s, _) = Self::bmi_id(src)?;
+            let (i, index_size) = Self::bmi_id(index)?;
+            // asmjit `VexRmv_Wx` puts the third operand in VEX.vvvv and the second in r/m.
+            this.vex_rm(
+                BZHI.with_w(size == 8 || index_size == 8),
+                false,
+                d,
+                i,
+                Rm::Reg(s),
+                Imm::NONE,
+            )
+        })
     }
 
     /// `mulx high, low, src` with implicit `rdx` (asmjit `a.mulx(Gp, Gp, Gp)`; BMI2).
     pub fn mulx_rrr(&mut self, high: Gp, low: Gp, src: Gp) -> Result<(), EncodeError> {
-        let (h, hs) = Self::bmi_id(high)?;
-        let (l, _) = Self::bmi_id(low)?;
-        let (s, src_size) = Self::bmi_id(src)?;
-        self.vex_rm(
-            MULX.with_w(hs == 8 || src_size == 8),
-            false,
-            h,
-            l,
-            Rm::Reg(s),
-            Imm::NONE,
-        )
+        super::emit_logged!(self, "", "mulx", [high, low, src], |this| {
+            let (h, hs) = Self::bmi_id(high)?;
+            let (l, _) = Self::bmi_id(low)?;
+            let (s, src_size) = Self::bmi_id(src)?;
+            this.vex_rm(
+                MULX.with_w(hs == 8 || src_size == 8),
+                false,
+                h,
+                l,
+                Rm::Reg(s),
+                Imm::NONE,
+            )
+        })
     }
 
     /// `pext dst, src, mask` (asmjit `a.pext(Gp, Gp, Gp)`; BMI2).
     pub fn pext_rrr(&mut self, dst: Gp, src: Gp, mask: Gp) -> Result<(), EncodeError> {
-        self.bmi_three(PEXT, dst, src, mask)
+        super::emit_logged!(self, "", "pext", [dst, src, mask], |this| {
+            this.bmi_three(PEXT, dst, src, mask)
+        })
     }
 
     /// `sarx dst, src, count` (asmjit `a.sarx(Gp, Gp, Gp)`; BMI2).
     pub fn sarx_rrr(&mut self, dst: Gp, src: Gp, count: Gp) -> Result<(), EncodeError> {
-        self.bmi_shift(SARX, dst, src, count)
+        super::emit_logged!(self, "", "sarx", [dst, src, count], |this| {
+            this.bmi_shift(SARX, dst, src, count)
+        })
     }
 
     /// `shlx dst, src, count` (asmjit `a.shlx(Gp, Gp, Gp)`; BMI2).
     pub fn shlx_rrr(&mut self, dst: Gp, src: Gp, count: Gp) -> Result<(), EncodeError> {
-        self.bmi_shift(SHLX, dst, src, count)
+        super::emit_logged!(self, "", "shlx", [dst, src, count], |this| {
+            this.bmi_shift(SHLX, dst, src, count)
+        })
     }
 
     /// `shrx dst, src, count` (asmjit `a.shrx(Gp, Gp, Gp)`; BMI2).
     pub fn shrx_rrr(&mut self, dst: Gp, src: Gp, count: Gp) -> Result<(), EncodeError> {
-        self.bmi_shift(SHRX, dst, src, count)
+        super::emit_logged!(self, "", "shrx", [dst, src, count], |this| {
+            this.bmi_shift(SHRX, dst, src, count)
+        })
     }
 
     /// `lzcnt dst, src` (asmjit `a.lzcnt(Gp, Gp)`; LZCNT).
     pub fn lzcnt_rr(&mut self, dst: Gp, src: Gp) -> Result<(), EncodeError> {
-        self.bmi_unary(0xBD, dst, src)
+        super::emit_logged!(self, "", "lzcnt", [dst, src], |this| {
+            this.bmi_unary(0xBD, dst, src)
+        })
     }
 
     /// `tzcnt dst, src` (asmjit `a.tzcnt(Gp, Gp)`; BMI1).
     pub fn tzcnt_rr(&mut self, dst: Gp, src: Gp) -> Result<(), EncodeError> {
-        self.bmi_unary(0xBC, dst, src)
+        super::emit_logged!(self, "", "tzcnt", [dst, src], |this| {
+            this.bmi_unary(0xBC, dst, src)
+        })
     }
 
     /// `popcnt dst, src` (asmjit `a.popcnt(Gp, Gp)`; POPCNT).
     pub fn popcnt_rr(&mut self, dst: Gp, src: Gp) -> Result<(), EncodeError> {
-        self.bmi_unary(0xB8, dst, src)
+        super::emit_logged!(self, "", "popcnt", [dst, src], |this| {
+            this.bmi_unary(0xB8, dst, src)
+        })
     }
 }

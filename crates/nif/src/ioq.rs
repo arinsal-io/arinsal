@@ -16,7 +16,7 @@ use std::ptr;
 /// `ERL_ONHEAP_BINARY_LIMIT` (erl_bits.h:167).
 const ERL_ONHEAP_BINARY_LIMIT: usize = 64;
 /// `ERL_NIF_IOQ_NORMAL`.
-const ERL_NIF_IOQ_NORMAL: c_int = 1;
+pub const ERL_NIF_IOQ_NORMAL: c_int = 1;
 
 /// `ErtsIOQueue`.
 pub struct ErlNifIOQueue {

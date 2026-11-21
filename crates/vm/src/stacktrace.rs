@@ -286,6 +286,13 @@ impl BifArgs {
         }
     }
 
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(super) fn root_terms(&self, roots: &mut Vec<Term>) -> Option<(usize, usize)> {
         let Self::Inline { values, len } = self else {
             return None;
@@ -295,6 +302,13 @@ impl BifArgs {
         Some((start, usize::from(*len)))
     }
 
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(super) fn update_root_terms(&mut self, roots: &[Term], start: usize, len: usize) {
         if let Self::Inline { values, .. } = self {
             values[..len].copy_from_slice(&roots[start..start + len]);

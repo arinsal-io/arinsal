@@ -666,10 +666,11 @@ pub(crate) fn erts_to_arinsal(line: &str) -> String {
         line = line.trim_start_matches("short ").to_string();
     } else if line.starts_with('j')
         && !line.starts_with("jmp r")
-        && (line.contains(" L") || line.contains(" label_"))
+        && (line.contains(" L") || line.contains(" label_") || line.contains('/'))
     {
         // asmjit's dump marks every rel8 jump `short`; any other local jump is rel32, which
-        // GNU `as` would relax to rel8 when in reach. Beam labels are `L*` or `label_*`.
+        // GNU `as` would relax to rel8 when in reach. Beam labels are `L*`, `label_*`, or
+        // an MFA (`foo/2`) from `aligned_label`.
         line = format!("{{disp32}} {line}");
     }
     for (erts, ours) in ERTS_PROCESS_OFFSETS {
@@ -738,33 +739,33 @@ fn gp_from_dump_name(name: &str) -> Option<arinsal_x64::enc::Gp> {
     })
 }
 
-/// GNU `as` truncates immediates that do not fit in imm8 (`0x7fffff4b` → `0x4b`). Encode
-/// those ALU forms with the same encoder the x86 emitters use.
-fn asmjit_encode_gp_imm(line: &str) -> Option<String> {
-    let (op, rest) = line.split_once(' ')?;
-    if !matches!(op, "and" | "or" | "xor" | "cmp" | "add" | "sub" | "test") {
+fn parse_sized_mem(operand: &str) -> Option<arinsal_x64::enc::Mem> {
+    use arinsal_x64::enc::Mem;
+    let (size, rest) = operand
+        .strip_prefix("byte ptr [")
+        .map(|rest| (1_u8, rest))
+        .or_else(|| operand.strip_prefix("word ptr [").map(|rest| (2, rest)))
+        .or_else(|| operand.strip_prefix("dword ptr [").map(|rest| (4, rest)))
+        .or_else(|| operand.strip_prefix("qword ptr [").map(|rest| (8, rest)))?;
+    let inner = rest.strip_suffix(']')?;
+    if inner.contains('*') {
         return None;
     }
-    let (dst, imm) = rest.split_once(", ")?;
-    if dst.contains('[') {
-        return None;
-    }
-    let imm = parse_dump_imm(imm)?;
-    if i8::try_from(imm).is_ok() {
-        return None;
-    }
-    let gp = gp_from_dump_name(dst)?;
+    let (base, disp) = if let Some((base, disp)) = inner.split_once('+') {
+        (base, disp.parse().ok()?)
+    } else if let Some(minus) = inner.find('-').filter(|&index| index > 0) {
+        (inner.get(..minus)?, inner.get(minus..)?.parse().ok()?)
+    } else {
+        (inner, 0)
+    };
+    Some(Mem::base_disp(gp_from_dump_name(base)?.r64(), disp, size))
+}
+
+fn assembler_bytes(
+    assemble: impl FnOnce(&mut crate::x86::beam_asm::BeamAssembler) -> Option<()>,
+) -> Option<String> {
     let mut assembler = crate::x86::beam_asm::BeamAssembler::new();
-    match op {
-        "and" => assembler.emit(|e| e.and_ri(gp, imm)).ok()?,
-        "or" => assembler.emit(|e| e.or_ri(gp, imm)).ok()?,
-        "xor" => assembler.emit(|e| e.xor_ri(gp, imm)).ok()?,
-        "cmp" => assembler.emit(|e| e.cmp_ri(gp, imm)).ok()?,
-        "add" => assembler.emit(|e| e.add_ri(gp, imm)).ok()?,
-        "sub" => assembler.emit(|e| e.sub_ri(gp, imm)).ok()?,
-        "test" => assembler.emit(|e| e.test_ri(gp, imm)).ok()?,
-        _ => return None,
-    }
+    assemble(&mut assembler)?;
     let bytes = assembler.a.bytes(arinsal_x64::buf::Section::Code);
     (!bytes.is_empty()).then(|| {
         format!(
@@ -776,6 +777,171 @@ fn asmjit_encode_gp_imm(line: &str) -> Option<String> {
                 .join(", ")
         )
     })
+}
+
+/// GNU `as` truncates immediates that do not fit in signed imm8 (`0x10b` → `0xb`,
+/// `0x7fffff4b` → `0x4b`) and then the three atom-index variants of `cmp mem, imm` assemble to
+/// different lengths, so the function comparison reports a mismatch at offset 0 (`i_func_label`).
+/// Encode ALU `reg/mem, imm` with the same encoder the x86 emitters use, after atom rewriting.
+fn asmjit_encode_alu_imm(line: &str) -> Option<String> {
+    let (op, rest) = line.split_once(' ')?;
+    if !matches!(op, "and" | "or" | "xor" | "cmp" | "add" | "sub" | "test") {
+        return None;
+    }
+    let (dst, imm) = rest.split_once(", ")?;
+    let imm = parse_dump_imm(imm)?;
+    if let Some(mem) = parse_sized_mem(dst) {
+        return assembler_bytes(|assembler| {
+            match op {
+                "and" => assembler.emit(|e| e.and_mi(mem, imm)).ok()?,
+                "or" => assembler.emit(|e| e.or_mi(mem, imm)).ok()?,
+                "xor" => assembler.emit(|e| e.xor_mi(mem, imm)).ok()?,
+                "cmp" => assembler.emit(|e| e.cmp_mi(mem, imm)).ok()?,
+                "add" => assembler.emit(|e| e.add_mi(mem, imm)).ok()?,
+                "sub" => assembler.emit(|e| e.sub_mi(mem, imm)).ok()?,
+                "test" => assembler.emit(|e| e.test_mi(mem, imm)).ok()?,
+                _ => return None,
+            };
+            Some(())
+        });
+    }
+    let gp = gp_from_dump_name(dst)?;
+    assembler_bytes(|assembler| {
+        match op {
+            "and" => assembler.emit(|e| e.and_ri(gp, imm)).ok()?,
+            "or" => assembler.emit(|e| e.or_ri(gp, imm)).ok()?,
+            "xor" => assembler.emit(|e| e.xor_ri(gp, imm)).ok()?,
+            "cmp" => assembler.emit(|e| e.cmp_ri(gp, imm)).ok()?,
+            "add" => assembler.emit(|e| e.add_ri(gp, imm)).ok()?,
+            "sub" => assembler.emit(|e| e.sub_ri(gp, imm)).ok()?,
+            "test" => assembler.emit(|e| e.test_ri(gp, imm)).ok()?,
+            _ => return None,
+        };
+        Some(())
+    })
+}
+
+/// `aligned_call(OperandType)` in beam_asm.hpp:400-415 emits a sizing `call`, rewinds the
+/// asmjit cursor, then emits padding and the real `call`. JDdump still logs the probe.
+fn strip_aligned_call_probes(lines: &[String]) -> Vec<String> {
+    let mut stripped = Vec::with_capacity(lines.len());
+    let mut index = 0;
+    while index < lines.len() {
+        if lines[index].starts_with("call ") {
+            let mut next = index + 1;
+            while next < lines.len()
+                && (lines[next].starts_with(".byte ")
+                    || lines[next].starts_with(".db ")
+                    || lines[next] == "nop")
+            {
+                next += 1;
+            }
+            if next < lines.len() && lines[next] == lines[index] {
+                index += 1;
+                continue;
+            }
+        }
+        stripped.push(lines[index].clone());
+        index += 1;
+    }
+    stripped
+}
+
+/// asmjit `kOptimizedAlign` NOP table (`x86assembler.cpp` Assembler::align, OTP-29.1.1).
+const ASMJIT_ALIGN_NOPS: [&[u8]; 9] = [
+    &[0x90],
+    &[0x66, 0x90],
+    &[0x0F, 0x1F, 0x00],
+    &[0x0F, 0x1F, 0x40, 0x00],
+    &[0x0F, 0x1F, 0x44, 0x00, 0x00],
+    &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+    &[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00],
+    &[0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+    &[0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+];
+
+pub(crate) fn asmjit_align_nop_bytes(padding: usize) -> String {
+    if padding == 0 {
+        return String::new();
+    }
+    let mut bytes = Vec::with_capacity(padding);
+    let mut remaining = padding;
+    while remaining > 0 {
+        let chunk = remaining.min(ASMJIT_ALIGN_NOPS.len());
+        bytes.extend_from_slice(ASMJIT_ALIGN_NOPS[chunk - 1]);
+        remaining -= chunk;
+    }
+    format!(
+        ".byte {}",
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:#04x}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+pub(crate) fn parse_align_directive(line: &str) -> Option<usize> {
+    let rest = line
+        .strip_prefix(".balign ")
+        .or_else(|| line.strip_prefix("align "))?;
+    let width = rest.split(',').next()?.trim();
+    let align: usize = width.parse().ok()?;
+    align.is_power_of_two().then_some(align)
+}
+
+fn counted_dot_byte_len(line: &str) -> Option<usize> {
+    let rest = line.strip_prefix(".byte ")?;
+    let n = rest
+        .split(',')
+        .filter(|part| !part.trim().is_empty())
+        .count();
+    (n > 0).then_some(n)
+}
+
+/// GNU `as` `.balign` uses a different NOP mix than asmjit's `kOptimizedAlign` (6-byte pad is
+/// `90 0F 1F 44 00 00` vs asmjit `66 0F 1F 44 00 00`; 3-byte `align 4` is `90 66 90` vs
+/// `0F 1F 00`). Replace aligns while the offset is known from `.byte` / `nop` / labels.
+fn rewrite_align_directives(lines: &mut [String], mut offset: usize) {
+    let mut tracking = true;
+    for line in lines {
+        if line.is_empty() || line.ends_with(':') || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(".fill ") {
+            if let Some(count) = rest
+                .split(',')
+                .next()
+                .and_then(|count| count.trim().parse::<usize>().ok())
+            {
+                offset += count;
+            } else {
+                tracking = false;
+            }
+            continue;
+        }
+        if let Some(align) = parse_align_directive(line) {
+            if !tracking {
+                continue;
+            }
+            let padding = (align - offset % align) % align;
+            offset += padding;
+            *line = asmjit_align_nop_bytes(padding);
+            continue;
+        }
+        if !tracking {
+            continue;
+        }
+        if line.as_str() == "nop" {
+            offset += 1;
+            continue;
+        }
+        if let Some(len) = counted_dot_byte_len(line) {
+            offset += len;
+            continue;
+        }
+        tracking = false;
+    }
 }
 
 /// A dump branch target whose rel32 depends on code layout outside this snippet.
@@ -946,6 +1112,8 @@ fn dump_first_mismatch(
     unbound: &[&str],
     code_offset: usize,
 ) -> Option<Option<usize>> {
+    let stripped = strip_aligned_call_probes(lines);
+    let lines = stripped.as_slice();
     // `emit_leave_runtime<eCodeIndex>` loads `the_active_code_index` by its process-local
     // address. This symbol moves between the short-lived reference `erl` and this test process.
     let active_code_index = &raw const crate::x86::rt::the_active_code_index as u64;
@@ -960,7 +1128,7 @@ fn dump_first_mismatch(
             {
                 format!("movabs rdi, {active_code_index}")
             } else {
-                asmjit_encode_gp_imm(line).unwrap_or_else(|| line.clone())
+                line.clone()
             }
         })
         .collect();
@@ -989,6 +1157,7 @@ fn dump_first_mismatch(
                     && (instruction.starts_with("mov ") || instruction.starts_with("cmp "))
                     && let Ok(value) = immediate.parse::<u32>()
                     && value & 0x3f == 0x0b
+                    && i8::try_from(value).is_err()
                 {
                     let index_bits = match atom_variant {
                         0 => 0x80,
@@ -1080,6 +1249,8 @@ fn dump_first_mismatch(
                 };
                 // Mask rel32 to labels not bound in this snippet (other functions, MFA,
                 // global fragments). Bound local labels keep their displacement.
+                // `erts_to_arinsal` already forced `{disp32}` on dumped near jumps and
+                // stripped `short` so GNU `as` encodes those as rel8; do not re-widen them.
                 if (op != "call" && !op.starts_with('j'))
                     || label_line.contains_key(target)
                     || !is_reloc_code_target(target)
@@ -1095,11 +1266,13 @@ fn dump_first_mismatch(
                 let op = format!("{prefix}{op}");
                 branch_placeholder(&op, fill)
             })
+            .map(|line| asmjit_encode_alu_imm(&line).unwrap_or(line))
             .collect()
     };
     let mismatch_at = |all_near: bool, short_external: bool| -> Option<Option<usize>> {
         let assemble = |fill, atom_variant| {
             let mut lines = placeholder(fill, all_near, short_external, atom_variant);
+            rewrite_align_directives(&mut lines, code_offset);
             if code_offset != 0 {
                 lines.insert(0, format!(".fill {code_offset}, 1, 0"));
             }
@@ -1234,6 +1407,95 @@ fn scheduler_register_displacements_match_erts_dump() {
                 || dump_has_rbx_disp(f0)
                 || dump_has_rbx_disp(f_ref_disp(8)),
             "erl_scan.asm / dump dir should address f_reg_array at [rbx+{f0}] (or f[8])"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gnu_len(line: &str) -> Option<usize> {
+        gnu_as(&[line.to_string()]).map(|bytes| bytes.len())
+    }
+
+    #[test]
+    fn atom_cmp_mem_imm_encoder_keeps_variant_lengths_equal() {
+        // The three atom-index fill patterns dump_first_mismatch uses. Byte-sized `cmp al`
+        // truncates 0x10b → 0xb under GNU `as`; encoding with the x86 emitter keeps the
+        // variants the same length as a qword `cmp`.
+        let variants = [0x8b_u32, 0x7fff_ff4b, 0x10b];
+        for dst in ["qword ptr [rbx]", "al", "rsi"] {
+            let encoded_len: Vec<usize> = variants
+                .iter()
+                .map(|value| {
+                    let line = format!("cmp {dst}, {value}");
+                    let encoded = asmjit_encode_alu_imm(&line).unwrap_or(line);
+                    gnu_len(&encoded).expect("assemble encoded cmp")
+                })
+                .collect();
+            similar_asserts::assert_eq!(encoded_len[0], encoded_len[1]);
+            similar_asserts::assert_eq!(encoded_len[0], encoded_len[2]);
+        }
+        let truncated = gnu_as(&["cmp al, 267".to_string()]).expect("cmp al, 0x10b");
+        similar_asserts::assert_eq!(truncated, vec![0x3c, 0x0b]);
+        let encoded = asmjit_encode_alu_imm("cmp al, 267").expect("encode cmp al");
+        let bytes = gnu_as(&[encoded]).expect("assemble encoded cmp al");
+        similar_asserts::assert_eq!(bytes, vec![0x3c, 0x0b]);
+    }
+
+    #[test]
+    fn balign_uses_asmjit_optimized_nops_not_gnu_as() {
+        similar_asserts::assert_eq!(
+            asmjit_align_nop_bytes(6),
+            ".byte 0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00"
+        );
+        let mut lines = vec![".balign 8".to_string(), "nop".to_string()];
+        rewrite_align_directives(&mut lines, 2);
+        similar_asserts::assert_eq!(lines[0], asmjit_align_nop_bytes(6));
+        similar_asserts::assert_eq!(lines[1], "nop");
+        let mut pad3 = vec!["nop".to_string(), ".balign 4".to_string()];
+        rewrite_align_directives(&mut pad3, 0);
+        similar_asserts::assert_eq!(pad3[1], asmjit_align_nop_bytes(3));
+        similar_asserts::assert_eq!(pad3[1], ".byte 0x0f, 0x1f, 0x00");
+    }
+
+    #[test]
+    fn local_near_jnz_is_not_shortened_by_gnu_as() {
+        let lines = [
+            "test byte ptr [rbx], 2",
+            "jnz label_1",
+            "nop",
+            "label_1:",
+            "ret",
+        ]
+        .into_iter()
+        .map(erts_to_arinsal)
+        .collect::<Vec<_>>();
+        let ours = [
+            0xf6, 0x03, 0x02, 0x0f, 0x85, 0x01, 0x00, 0x00, 0x00, 0x90, 0xc3,
+        ];
+        similar_asserts::assert_eq!(matches_with_global_jumps(&lines, &ours, &[]), Some(true));
+    }
+
+    #[test]
+    fn aligned_call_probe_is_dropped_before_padding() {
+        let lines = [
+            "long mov rax, 9223372036854775807",
+            "call qword ptr [rax+r12*8]",
+            ".byte 0x66, 0x90",
+            "call qword ptr [rax+r12*8]",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        similar_asserts::assert_eq!(
+            strip_aligned_call_probes(&lines),
+            vec![
+                "long mov rax, 9223372036854775807".to_string(),
+                ".byte 0x66, 0x90".to_string(),
+                "call qword ptr [rax+r12*8]".to_string(),
+            ]
         );
     }
 }

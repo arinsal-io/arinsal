@@ -142,6 +142,27 @@ fn rejects_unknown_and_invalid_emulator_options() {
 }
 
 #[test]
+fn jd_dump_is_a_typed_emulator_flag() {
+    let env = environment();
+    assert!(
+        parse(&["erl", "+JDdump", "true"], &env)
+            .unwrap()
+            .emulator
+            .jit_asm_dump
+    );
+    assert!(
+        !parse(&["erl", "+JDdump", "false"], &env)
+            .unwrap()
+            .emulator
+            .jit_asm_dump
+    );
+    assert!(matches!(
+        parse(&["erl", "+JDdump", "invalid"], &env),
+        Err(ArgsError::ErlDiagnostic(message)) if message.starts_with("bad +JDdump flag invalid")
+    ));
+}
+
+#[test]
 fn accepted_ignored_flags_are_reported() {
     let launch = parse(
         &[

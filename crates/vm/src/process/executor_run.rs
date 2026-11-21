@@ -143,9 +143,11 @@ pub(super) fn process_main(
 }
 
 /// The schedule-in part of process_main after `erts_schedule` returned: `start_time`,
-/// `esdp->registers`, the X registers the scheduler loaded (copy_in_registers).
-// Port of erts/emulator/beam/jit/x86/process_main.cpp:200-280 (schedule_next ..
-// copy_in_registers), OTP-29.1.1.
+/// `esdp->registers`, the X registers the scheduler loaded (copy_in_registers), and the
+/// process's code index (save_calls or `the_active_code_index`).
+// Port of erts/emulator/beam/jit/x86/process_main.cpp:200-300 and
+// jit/arm/process_main.cpp:223-247 (schedule_next .. copy_in_registers and the code-index
+// sequence), OTP-29.1.1.
 #[inline(always)]
 pub(super) fn slice_begin(
     process: &mut Process,
@@ -175,6 +177,11 @@ pub(super) fn slice_begin(
     // RUNNING_SYS signal handling, system tasks and GC check already ran inside erts_schedule
     // (`Task::schedule_in`, `schedule_in_running_sys`).
     let sys_task_run = ctx.sys_task_run();
+    // Port of jit/arm/process_main.cpp:236-247 and jit/x86/process_main.cpp:289-300,
+    // OTP-29.1.1: resolve once per schedule_next. x86 generated process_main then loads the
+    // same value into `active_code_ix` (r12) from `erts_psd_get` / `the_active_code_index`.
+    reg.active_code_ix =
+        crate::code_ix::global().process_code_ix(crate::trace::saves_calls(process)) as u64;
     Slice {
         schedule_started,
         sys_task_run,
@@ -322,63 +329,6 @@ fn full_loop(
                         // one stays waiting until a message arrives, then continues at apply/3.
                         if let Some(wait) = schedule_suspend_hibernate(process, ctx, reg)? {
                             break Ok(wait);
-                        }
-                    }
-                    // Port of erts/emulator/beam/erl_process.c:10190 (a finished dirty
-                    // job returns the process to a normal scheduler before its continuation).
-                    if ctx.scheduler_type().is_dirty() && process.dirty_bif_completed() {
-                        break Ok(RunState::Yield);
-                    }
-                    // Port of erts/emulator/beam/bif.c:5814-5835
-                    // (erts_call_dirty_bif): a completed dirty BIF resumes by calling its
-                    // internal result/exception export with the scheduled argument registers.
-                    if let Some(((module, function, arity), args)) =
-                        process.take_dirty_bif_continuation()
-                    {
-                        let arity = usize::from(arity);
-                        reg.x_reg_array[arity] =
-                            Term::atom(arinsal_term::global_atoms().intern(module).map_err(
-                                |_| VmError::Unsupported("dirty continuation module atom".into()),
-                            )?);
-                        reg.x_reg_array[arity + 1] =
-                            Term::atom(arinsal_term::global_atoms().intern(function).map_err(
-                                |_| VmError::Unsupported("dirty continuation function atom".into()),
-                            )?);
-                        reg.x_reg_array[..arity].copy_from_slice(&args);
-                        process.heap.abi.arity = arity as u8;
-                        process.gc_live = arity;
-                        let continuation = crate::beam_common::fixed_apply(
-                            process,
-                            (Vm {}).x_regs()?,
-                            arity,
-                            &mut Vm {},
-                            Some(ctx),
-                        );
-                        let continuation = match continuation {
-                            Ok(outcome) => outcome,
-                            Err(VmError::Trap(trap)) => {
-                                if let Some(error) =
-                                    crate::exceptions::resume(&mut Vm {}, process, Some(ctx), trap)?
-                                {
-                                    process.heap.abi.exc.freason = 0;
-                                    process.heap.abi.exc.fvalue = 0;
-                                    break Err(error);
-                                }
-                                process.heap.abi.exc.freason = 0;
-                                process.heap.abi.exc.fvalue = 0;
-                                continue;
-                            }
-                            Err(error) => break Err(error),
-                        };
-                        match continuation {
-                            crate::ImportOutcome::Dispatch => continue,
-                            crate::ImportOutcome::Yield => break Ok(RunState::Yield),
-                            crate::ImportOutcome::Returned(value) => {
-                                if process.native_pc().is_none() {
-                                    break Ok(RunState::Done(value));
-                                }
-                                continue;
-                            }
                         }
                     }
                     process.native_transfer = false;
@@ -646,15 +596,6 @@ fn full_loop(
                         // Port of erts/emulator/beam/erl_process.c (schedule: reductions
                         // used = REDS_IN - FCALLS), OTP-29.1.1: native code counts down
                         // FCALLS, the slice's one counter; the context switch charges it.
-                        // A code change this scheduler committed waits for thread
-                        // progress first: every other scheduler then finishes the slice it
-                        // runs with the previous code index (erts' code barrier).
-                        if crate::code_ix::take_code_barrier() {
-                            ctx.block_thread_progress(std::time::Duration::ZERO);
-                        }
-                        reg.active_code_ix = crate::code_ix::global()
-                            .process_code_ix(crate::trace::saves_calls(process))
-                            as u64;
                         match crate::native_bridge::native_prepare(process, &mut *reg, code_ptr) {
                             Ok(entry) => {
                                 slice.pending = Some(Pending { entry, function });

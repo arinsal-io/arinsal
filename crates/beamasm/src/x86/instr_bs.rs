@@ -2368,10 +2368,13 @@ impl BeamModuleAssembler {
                     }
                 }
             } else if seg.type_ == atom_arg(atoms::STRING) {
+                // `ArgBytePtr string_ptr(ArgVal(BytePtr, seg.src.as<ArgWord>()))`: the
+                // operand is an offset into the string table, patched by patchStrings.
+                let string_ptr = ArgVal::BytePtr(arg_word(seg.src)?);
                 runtime_entered = self.bs_maybe_enter_runtime(runtime_entered)?;
                 debug_assert!(seg.effective_size >= 0);
                 self.asm.mov_imm(ARG3, (seg.effective_size / 8) as u64)?;
-                self.mov_arg_to_reg(ARG2, seg.src)?;
+                self.mov_arg_to_reg(ARG2, string_ptr)?;
                 self.asm.load_erl_bits_state(ARG1)?;
                 self.asm
                     .runtime_call(addr(erts_bs_put_string as *const ()))?;
@@ -3667,7 +3670,8 @@ zero_large() -> <<0:1024>>.
                 let Operand::U(offset) = &fields[4] else {
                     panic!("string segment must use a string-table offset")
                 };
-                args.push(ArgVal::BytePtr(*offset));
+                // erts passes the offset as an `ArgWord` (`seg.src.as<ArgWord>()`).
+                args.push(ArgVal::Word(*offset));
             } else {
                 args.push(match &fields[4] {
                     Operand::X(_) | Operand::Y(_) | Operand::TypedReg { .. } => {

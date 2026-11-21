@@ -655,12 +655,15 @@ pub(crate) fn compile(
             beam.module
         )));
     };
+    let asm_dump = arinsal_args::active_emulator_flags().jit_asm_dump;
+    let asm_path = asm_dump.then(|| format!("{}.asm", beam.module));
     let mut stp = match arinsal_beamjit::beam_load_prepare_emit(
         crate::beam_jit_main::bga(),
         beam,
         &env,
         coverage_mode(code_ix.coverage_mode()),
         debugger_flags,
+        asm_path.as_deref(),
     ) {
         Ok(stp) => stp,
         Err(error) => {
@@ -904,16 +907,13 @@ pub(crate) fn compile(
             file_term: None,
         });
     }
-    // Port of erts/emulator/beam/jit/asm_load.c:1162-1176 (exports: beamasm_get_code of each
-    // export label).
+    // Port of erts/emulator/beam/jit/asm_load.c:1177-1195 (exports: beamasm_get_code of each
+    // export label). A BIF export is no exception: its body is `call_bif_mfa` (ops.tab
+    // is_mfa_bif), so the export enters the module code like any other.
     let mut export_addresses = Vec::with_capacity(beam.exports.len());
     for export in &beam.exports {
         let name = beam.atom(export.function_atom)?;
         let arity = u8::try_from(export.arity).ok()?;
-        // BIF exports retain their `call_bif` dispatch address.
-        if arinsal_spec::bif_lookup(&beam.module, name, arity).is_some() {
-            continue;
-        }
         let atom = global_atoms().get(name)?;
         module.export_slot_atom(atom, u32::from(arity))?;
         export_addresses.push((

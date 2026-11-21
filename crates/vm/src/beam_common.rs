@@ -27,6 +27,13 @@ pub(crate) fn copy_out_registers(c_p: &mut Process, reg: &[Term]) {
 
 /// Invoke a fun from the scheduler register array.
 // Port of erts/emulator/beam/beam_common.c:1605 (`call_fun`), OTP-29.1.1.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn call_fun(
     c_p: &mut Process,
     arity: usize,
@@ -110,6 +117,13 @@ pub(crate) fn call_fun(
 
 /// Resolve an `apply_last` target from the module/function registers.
 // Port of erts/emulator/beam/beam_common.c:1529 (`fixed_apply`), OTP-29.1.1.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn fixed_apply(
     c_p: &mut Process,
     reg: &mut [Term],
@@ -169,6 +183,13 @@ pub(crate) fn fixed_apply(
 
 /// Apply an MFA to the terms in the argument list.
 // Port of erts/emulator/beam/beam_common.c:1434 (`apply`), OTP-29.1.1.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn apply(
     c_p: &mut Process,
     reg: &mut [Term],
@@ -280,6 +301,13 @@ pub(crate) fn apply(
 
 /// Apply a fun to the terms in its argument list.
 // Port of erts/emulator/beam/beam_common.c:1734 (`apply_fun`), OTP-29.1.1.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn apply_fun(
     c_p: &mut Process,
     fun: Term,
@@ -355,6 +383,13 @@ pub(crate) fn apply_fun(
 
 /// Dispatch an undefined or breakpoint call through the process error handler.
 // Port of erts/emulator/beam/beam_common.c:1294 (`call_error_handler`), OTP-29.1.1.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn call_error_handler(
     c_p: &mut Process,
     mfa: (&str, &str, usize),

@@ -21,11 +21,15 @@ impl Emitter {
 
     /// Emits asmjit `a.vmovups(zmm, Mem)` as used by x86 `emit_copy_words`.
     pub fn vmovups_zm(&mut self, dst: Zmm, src: Mem) -> Result<(), EncodeError> {
-        self.evex_rm_512(VMOVUPS_LOAD, Self::zmm_id(dst)?, &src, Imm::NONE)
+        super::emit_logged!(self, "", "vmovups", [dst, src], |this| {
+            this.evex_rm_512(VMOVUPS_LOAD, Self::zmm_id(dst)?, &src, Imm::NONE)
+        })
     }
 
     /// Emits asmjit `a.vmovups(Mem, zmm)` as used by x86 `emit_copy_words`.
     pub fn vmovups_mz(&mut self, dst: Mem, src: Zmm) -> Result<(), EncodeError> {
-        self.evex_rm_512(VMOVUPS_STORE, Self::zmm_id(src)?, &dst, Imm::NONE)
+        super::emit_logged!(self, "", "vmovups", [dst, src], |this| {
+            this.evex_rm_512(VMOVUPS_STORE, Self::zmm_id(src)?, &dst, Imm::NONE)
+        })
     }
 }

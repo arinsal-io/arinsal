@@ -19,6 +19,7 @@ mod cond;
 mod core;
 pub mod cpu;
 mod evex;
+pub(crate) mod logger;
 mod misc;
 mod mov;
 mod muldiv;
@@ -28,9 +29,24 @@ mod sse;
 mod stack;
 
 pub use cond::CondCode;
+pub use logger::Logger;
 pub use operand::*;
 
+use logger::Operand as LogOperand;
 use std::fmt;
+
+macro_rules! emit_logged {
+    ($emitter:expr, $prefix:expr, $mnemonic:expr, [$($operand:expr),* $(,)?], $encode:expr) => {
+        $emitter.emit_logged(
+            $prefix,
+            $mnemonic,
+            || [$($crate::enc::logger::Operand::from($operand)),*],
+            $encode,
+        )
+    };
+}
+
+pub(crate) use emit_logged;
 
 /// Encoding validation failure, named after the asmjit error asmjit returns for the same input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,6 +101,7 @@ pub struct Emitter {
     /// Encoded bytes.
     pub bytes: Vec<u8>,
     last_rip: Option<RipFixup>,
+    logger: Option<Logger>,
 }
 
 impl Emitter {
@@ -97,6 +114,7 @@ impl Emitter {
         Self {
             bytes: Vec::with_capacity(bytes),
             last_rip: None,
+            logger: None,
         }
     }
     /// Returns the current byte length.
@@ -111,4 +129,121 @@ impl Emitter {
     pub fn last_rip_fixup(&self) -> Option<RipFixup> {
         self.last_rip
     }
+
+    /// Attaches a fresh AsmJit-format logger to this emitter.
+    // Port of `BaseEmitter::set_logger`, `erts/emulator/asmjit/core/emitter.h`, OTP-29.1.1.
+    pub fn enable_logger(&mut self) {
+        self.logger = Some(Logger::default());
+    }
+
+    /// Returns text collected by the attached logger.
+    pub fn logger_text(&self) -> Option<&str> {
+        self.logger.as_ref().map(Logger::text)
+    }
+
+    /// Takes the logger's complete text and leaves the logger attached and empty.
+    pub fn take_logger_text(&mut self) -> Option<String> {
+        self.logger.as_mut().map(Logger::take_text)
+    }
+
+    /// Emits one instruction and records it only after successful encoding.
+    // Port of `x86::Assembler::_emit` logging in `x86/x86assembler.cpp`, OTP-29.1.1.
+    pub(crate) fn emit_logged<const N: usize>(
+        &mut self,
+        prefix: &str,
+        mnemonic: &str,
+        operands: impl FnOnce() -> [LogOperand; N],
+        encode: impl FnOnce(&mut Self) -> Result<(), EncodeError>,
+    ) -> Result<(), EncodeError> {
+        encode(self)?;
+        if let Some(logger) = &mut self.logger {
+            let operands = operands();
+            append_logged_instruction(logger, prefix, mnemonic, &operands);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn log_instruction(
+        &mut self,
+        prefix: &str,
+        mnemonic: &str,
+        operands: &[LogOperand],
+    ) {
+        if let Some(logger) = &mut self.logger {
+            append_logged_instruction(logger, prefix, mnemonic, operands);
+        }
+    }
+
+    /// Emits a BEAM comment in AsmJit's `# ...` form when logging is enabled.
+    pub fn comment(&mut self, comment: &str) {
+        if let Some(logger) = &mut self.logger {
+            logger.comment(comment);
+        }
+    }
+
+    pub(crate) fn log_label(&mut self, id: u32) {
+        if let Some(logger) = &mut self.logger {
+            logger.label(id);
+        }
+    }
+
+    pub(crate) fn log_named_label(&mut self, name: &str) {
+        if let Some(logger) = &mut self.logger {
+            logger.named_label(name);
+        }
+    }
+
+    pub(crate) fn log_branch(
+        &mut self,
+        prefix: &str,
+        mnemonic: &str,
+        label: u32,
+        name: Option<&str>,
+    ) {
+        if let Some(logger) = &mut self.logger {
+            logger.branch_label(prefix, mnemonic, label, name);
+        }
+    }
+
+    pub(crate) fn log_align(&mut self, alignment: usize) {
+        if let Some(logger) = &mut self.logger {
+            logger.align(alignment);
+        }
+    }
+
+    pub(crate) fn log_data(&mut self, directive: &str, data: &[u8]) {
+        if let Some(logger) = &mut self.logger {
+            logger.data(directive, data);
+        }
+    }
+
+    pub(crate) fn log_data_expression(&mut self, directive: &str, expression: &str) {
+        if let Some(logger) = &mut self.logger {
+            logger.data_expression(directive, expression);
+        }
+    }
+
+    pub(crate) fn log_data_label(&mut self, directive: &str, label: u32, name: Option<&str>) {
+        if let Some(logger) = &mut self.logger {
+            if let Some(name) = name {
+                logger.data_expression(directive, name);
+            } else {
+                logger.data_expression(directive, &format!("L{label}"));
+            }
+        }
+    }
+}
+
+fn append_logged_instruction(
+    logger: &mut Logger,
+    prefix: &str,
+    mnemonic: &str,
+    operands: &[LogOperand],
+) {
+    // Port of x86/x86formatter.cpp (FormatterInternal::format_instruction): AsmJit marks
+    // byte-register operands that require a REX prefix with `rex`.
+    let rex = operands.iter().any(
+        |operand| matches!(operand, LogOperand::Gp(reg) if reg.kind == GpKind::B8Lo && reg.id >= 4),
+    );
+    logger.instruction(prefix, mnemonic, operands, rex);
 }

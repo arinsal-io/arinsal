@@ -73,13 +73,13 @@ pub struct BeamAsmStubs {
 ///
 /// `offsets` are the VM's `offsetof(Process, ...)` values the fragments compile in
 /// (`arinsal_vm::PROCESS_STATE_OFFSET`, `PROCESS_SIGQ_SAVE_OFFSET`, `ERTS_MESSAGE_TERM_OFFSET`).
-pub fn beamasm_init(offsets: ProcessOffsets) -> Result<BeamAsm, AsmError> {
+pub fn beamasm_init(offsets: ProcessOffsets, dump: bool) -> Result<BeamAsm, AsmError> {
     use arinsal_beamops::beam_opcodes::{
         op_continue_exit, op_i_apply_only, op_i_call_trace_return, op_i_return_to_trace,
         op_normal_exit, op_return_trace,
     };
     use arinsal_term::{Term, atoms};
-    let mut bga = BeamGlobalAssembler::new(offsets)?;
+    let mut bga = BeamGlobalAssembler::new_with_logger(offsets, dump)?;
     let global_code = bga.codegen()?;
     let operands = [
         (atoms::RUN_PROCESS, 3, op_i_apply_only),
@@ -94,13 +94,15 @@ pub fn beamasm_init(offsets: ProcessOffsets) -> Result<BeamAsm, AsmError> {
     let mod_name = arinsal_term::global_atoms()
         .intern("erts_beamasm")
         .map_err(|_| AsmError::Operand("erts_beamasm atom"))?;
-    let mut bma = BeamModuleAssembler::new_module_with_module(
+    let mut bma = BeamModuleAssembler::new_module_with_logger(
         &bga,
         1 + operands.len() as u32 * 2,
         operands.len(),
         vec![ArgType::ANY],
         [],
         Some(mod_name),
+        dump.then_some("erts_beamasm.asm"),
+        None,
     )?;
     let word = core::mem::size_of::<u64>() as u64;
     let mut label = 1;
@@ -165,11 +167,23 @@ pub fn beamasm_init(offsets: ProcessOffsets) -> Result<BeamAsm, AsmError> {
 pub fn beamasm_new_assembler(
     jit: &BeamAsm,
     beam: &BeamFile,
+    logger_file: Option<&str>,
 ) -> Result<BeamModuleAssembler, AsmError> {
     let module = arinsal_term::global_atoms()
         .intern(&beam.module)
         .map_err(|_| AsmError::Operand("module atom"))?;
-    BeamModuleAssembler::new_module_with_module(
+    let named_labels = logger_file.map(|_| {
+        let mut names = std::collections::HashMap::new();
+        for entry in beam.exports.iter().chain(&beam.locals) {
+            if let Some(function) = beam.atom(entry.function_atom) {
+                names
+                    .entry(entry.label)
+                    .or_insert_with(|| format!("{function}/{}", entry.arity));
+            }
+        }
+        names
+    });
+    BeamModuleAssembler::new_module_with_logger(
         &jit.bga,
         beam.code.label_count,
         beam.code.function_count as usize,
@@ -178,6 +192,8 @@ pub fn beamasm_new_assembler(
             .iter()
             .map(|lambda| (lambda.index, lambda.label, lambda.num_free)),
         Some(module),
+        logger_file,
+        named_labels.as_ref(),
     )
 }
 
@@ -427,8 +443,9 @@ pub fn beam_load_prepare_emit<'a, E: LoaderEnv + ?Sized>(
     env: &'a E,
     erts_coverage_mode: CoverageMode,
     erts_debugger_flags: u64,
+    logger_file: Option<&str>,
 ) -> Result<LoaderState<'a, E>, AsmError> {
-    let mut ba = beamasm_new_assembler(jit, beam)?;
+    let mut ba = beamasm_new_assembler(jit, beam, logger_file)?;
     for index in 0..env.literal_count(beam) {
         let literal = env
             .literal(beam, index as i64)

@@ -8,7 +8,7 @@ use arinsal_beam::BeamFile;
 use arinsal_beamasm::{
     dispatch::CompareHelpers, dispatch::DispatchFragments, guard::CompareShared,
 };
-use arinsal_beamjit::{BifMfaHelper, ModuleEnv, compile_parsed_module_with_options};
+use arinsal_beamjit::{ModuleEnv, compile_parsed_module_with_options};
 use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, global_atoms};
 use num_bigint::BigInt;
 use std::collections::HashMap;
@@ -38,7 +38,7 @@ pub(crate) fn beamasm_init() {
         // The Rust process_main's trap-export dispatch, as `beam_exit` above.
         bif_export_trap: crate::bif_traps::arm_loop_bif_export_trap(),
     });
-    arinsal_beamasm::set_process_main_labels(fragments.dispatch_nif());
+    arinsal_beamasm::set_process_main_labels(fragments.dispatch_nif(), fragments.dispatch_bif());
 }
 
 /// The `call_nif_yield_helper` global fragment, which `call_nif` code jumps to.
@@ -56,7 +56,6 @@ fn fragments() -> Option<&'static DispatchFragments> {
                         as usize,
                     light_bif: crate::native_helpers::arinsal_beamasm_call_light_bif_shared
                         as *const () as usize,
-                    bif_table: crate::bif_table::table_address(),
                     light_bif_gc: crate::raw::gc_ffi::erts_gc_after_bif_call_lhf as *const ()
                         as usize,
                     exception_resolver: crate::beam_common::handle_error as *const () as usize,
@@ -84,6 +83,8 @@ fn fragments() -> Option<&'static DispatchFragments> {
                     call_error_handler: crate::native_helpers::arinsal_beamasm_call_error_handler
                         as *const () as usize,
                     beam_jit_call_nif: crate::beam_jit_common::beam_jit_call_nif as *const ()
+                        as usize,
+                    beam_jit_call_bif: crate::beam_jit_common::beam_jit_call_bif as *const ()
                         as usize,
                     erts_call_nif_early: crate::natives::nif::erts_call_nif_early as *const ()
                         as usize,
@@ -1092,8 +1093,8 @@ impl ModuleEnv for VmModuleEnv<'_> {
         shared.eq = crate::utils::eq as *const () as usize;
         shared
     }
-    fn bif_mfa_helper(&self) -> BifMfaHelper {
-        crate::arinsal_beamasm_bif_mfa
+    fn call_bif_shared_fragment(&self) -> usize {
+        fragments().map_or(0, DispatchFragments::call_bif_shared)
     }
 
     fn bif_mfa_entry(&self, module: &str, function: &str, arity: u8) -> Result<usize, String> {
@@ -1320,11 +1321,9 @@ pub(crate) fn compile(
     let export_addresses = runtime_functions
         .iter()
         .filter_map(|function| {
-            // Port of erts/emulator/beam/jit/asm_load.c:185-192, OTP-29.1.1.
-            // BIF exports retain their `call_bif` dispatch address.
-            if arinsal_spec::bif_lookup(&compiled.name, function.name, function.arity).is_some() {
-                return None;
-            }
+            // Port of erts/emulator/beam/jit/asm_load.c:1177-1195 (exports: beamasm_get_code of
+            // each export label), OTP-29.1.1. A BIF export is no exception: its body is
+            // `call_bif_mfa` (ops.tab is_mfa_bif).
             let name = arinsal_term::Atom(function.atom);
             module.export_slot_atom(name, u32::from(function.arity))?;
             let entry = compiled.native.entries.get(&function.label)?;

@@ -983,7 +983,7 @@ fn current_proc<'a>() -> Option<&'a mut Process> {
 
 /// `erts_atomic32_read_bset_nob(&proc->state, DIRTY_CPU_PROC | DIRTY_IO_PROC, flag)` on the
 /// state word of the process running on this normal scheduler.
-fn bset_running_dirty_psflg(c_p: &mut Process, flag: u32) {
+pub(crate) fn bset_running_dirty_psflg(c_p: &mut Process, flag: u32) {
     arinsal_sched::erts_proc_sched_data(c_p, |_, esdp| {
         arinsal_sched::RunCtx::with_current(esdp, |ctx| bset_dirty_bits(ctx.proc_state(), flag))
     });
@@ -1000,7 +1000,7 @@ fn bset_dirty_bits(state: &std::sync::atomic::AtomicU32, flag: u32) {
 
 /// [`bset_running_dirty_psflg`] for a process that is not running on this thread (its dirty
 /// job, or the dirty scheduler that takes the job), through the process table.
-fn bset_dirty_psflg(
+pub(crate) fn bset_dirty_psflg(
     runtime: Option<&'static crate::process::Runtime>,
     pid: Option<Pid>,
     flag: u32,
@@ -1614,7 +1614,7 @@ fn install_stubs(
             // Port of erts/emulator/beam/erl_nif.c:5004-5011 (erts_load_nif), OTP-29.1.1:
             // no process may run the functions being patched, and the call_nif_early
             // breakpoints must be in effect, before the module code is patched.
-            erts_schedule_code_barrier(&lib, load_nif_1st_finisher);
+            erts_schedule_code_barrier(&lib, load_nif_1st_finisher, 0);
         }
         // Port of erts/emulator/beam/erl_nif.c:5019-5031 (erts_load_nif error path), OTP-29.1.1:
         // a library that did not get bound is released.
@@ -1737,14 +1737,21 @@ fn beam_stub(
 // Port of erts/emulator/beam/code_ix.c:558-575 (erts_schedule_code_barrier, scheduled as a
 // thread progress later op), OTP-29.1.1. Without schedulers (`Vm::eval`) nothing else runs
 // code, so the function runs at once.
-fn erts_schedule_code_barrier(lib: &ModuleNif, later_function: fn(*mut ())) {
+fn erts_schedule_code_barrier(lib: &ModuleNif, later_function: fn(*mut ()), size: usize) {
     let later_data = lib as *const ModuleNif as *mut ();
     match lib.scheduler.upgrade() {
-        Some(scheduler) => crate::code_ix::erts_schedule_code_barrier(
+        Some(scheduler) if size == 0 => crate::code_ix::erts_schedule_code_barrier(
             &scheduler,
             &lib.barrier,
             later_function,
             later_data,
+        ),
+        Some(scheduler) => crate::code_ix::erts_schedule_code_barrier_cleanup(
+            &scheduler,
+            &lib.barrier,
+            later_function,
+            later_data,
+            size,
         ),
         None => later_function(later_data),
     }
@@ -1773,7 +1780,7 @@ fn load_nif_1st_finisher(data: *mut ()) {
     // Unloaded: the Arc of the later op is the reference erts drops with deref_nifmod.
     if !unloaded {
         // The `call_nif` code is visible before the breakpoints are disabled.
-        erts_schedule_code_barrier(lib, load_nif_2nd_finisher);
+        erts_schedule_code_barrier(lib, load_nif_2nd_finisher, 0);
     }
 }
 
@@ -1793,11 +1800,15 @@ fn load_nif_2nd_finisher(data: *mut ()) {
             );
         }
     }
+    let nstubs = fin.as_ref().map_or(0, |fin| fin.beam_stubv.len());
     let unloaded = fin.is_none();
     drop(fin);
     if !unloaded {
-        // The breakpoints are gone and nobody executes them before the stubs are freed.
-        erts_schedule_code_barrier(lib, load_nif_3rd_finisher);
+        // Port of erts/emulator/beam/erl_nif.c:5261-5269 (`erts_schedule_code_barrier_cleanup`
+        // of `sizeof_ErtsNifFinish`), OTP-29.1.1.
+        let bytes =
+            std::mem::size_of::<ErtsNifFinish>() + nstubs * std::mem::size_of::<ErtsNifBeamStub>();
+        erts_schedule_code_barrier(lib, load_nif_3rd_finisher, bytes);
     }
 }
 
@@ -1888,10 +1899,20 @@ struct ErtsStaticNif {
 }
 
 /// `erts_static_nif_tab`.
-static ERTS_STATIC_NIF_TAB: [ErtsStaticNif; 1] = [ErtsStaticNif {
-    nif_init: arinsal_nif_file::prim_file_nif_init,
-    taint: false,
-}];
+static ERTS_STATIC_NIF_TAB: [ErtsStaticNif; 3] = [
+    ErtsStaticNif {
+        nif_init: arinsal_nif_file::prim_file_nif_init,
+        taint: false,
+    },
+    ErtsStaticNif {
+        nif_init: arinsal_nif_buffer::prim_buffer_nif_init,
+        taint: false,
+    },
+    ErtsStaticNif {
+        nif_init: arinsal_nif_zlib::zlib_nif_init,
+        taint: false,
+    },
+];
 
 /// The static library of `module`, if it has one.
 // Port of erts/emulator/beam/erl_nif.c:5324-5331 (is_static_nif_module), OTP-29.1.1.
@@ -2073,7 +2094,7 @@ pub(crate) fn erts_load_nif(
         return Ok(term);
     }
     let loaded = match caller.as_str() {
-        "prim_buffer" | "zlib" | "zstd" | "prim_tty" | "prim_socket" | "prim_net" => {
+        "zstd" | "prim_tty" | "prim_socket" | "prim_net" => {
             intern_load_atoms(&caller)?;
             if caller == "prim_socket"
                 && let Ok(info) = arinsal_term::to_owned(info)
@@ -2796,8 +2817,7 @@ fn call_values(
 
 pub(crate) fn lookup(module: &str, function: &str, arity: u8) -> Option<BifFn> {
     match module {
-        "prim_buffer" => arinsal_nif_buffer::lookup(module, function, arity),
-        "zlib" | "zstd" => arinsal_nif_zlib::lookup(module, function, arity),
+        "zstd" => arinsal_nif_zlib::lookup(module, function, arity),
         "prim_tty" => arinsal_nif_tty::lookup(module, function, arity),
         "prim_socket" | "prim_net" => arinsal_nif_socket::lookup(module, function, arity),
         _ => None,

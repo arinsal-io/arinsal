@@ -78,7 +78,7 @@ pub(crate) fn register_static_nif(
 pub(crate) fn static_nif_job(
     process: &mut crate::Process,
     identity: usize,
-) -> Option<arinsal_sched::DirtyJob> {
+) -> Option<crate::dirty::ShadowJob> {
     let (module, arity, entry) = static_nifs().lock().ok().and_then(|nifs| {
         let nif = nifs.get(&identity)?;
         Some((nif.module.clone(), nif.arity, nif.entry))
@@ -90,8 +90,8 @@ pub(crate) fn static_nif_job(
     }
     let args = process.x.get(..usize::from(arity))?.to_vec();
     let fcalls = process.heap.abi.fcalls;
-    let pinned_caller = (module == "zstd" || module == "zlib")
-        .then(|| process.self_pid().and_then(|pid| pid.to_term()));
+    let pinned_caller =
+        (module == "zstd").then(|| process.self_pid().and_then(|pid| pid.to_term()));
     Some(crate::dirty::static_nif_job(move |heap| {
         heap.abi.fcalls = fcalls;
         let mut run = || crate::calls::call_bif(heap, entry, &args);
@@ -605,6 +605,13 @@ fn invoke_dispatch_bif_slow(
 /// cleared. `None` when no failure is recorded or it is a `TRAP`.
 // Inverse of `arinsal_bifs`'s `encode_failure`; port of the class and index decoding of
 // erts/emulator/beam/error.h (GET_EXC_CLASS, GET_EXC_INDEX), OTP-29.1.1.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn decode_failure(
     exc: &mut arinsal_term::exc::ExcFields,
 ) -> Option<arinsal_bifs::BifError> {

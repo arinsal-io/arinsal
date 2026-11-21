@@ -3,12 +3,26 @@
 use crate::{Process, VmError};
 use arinsal_term::{Term, TermKind};
 
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 enum BifErrorRoots {
     BadargCause(usize),
     Reason(usize),
     Raise(usize, Option<usize>),
 }
 
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 enum NativeErrorRoots {
     Trap {
         reason: usize,
@@ -17,6 +31,13 @@ enum NativeErrorRoots {
     },
 }
 
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 enum NativeTopRoots {
     BifArgs { start: usize, len: usize },
     BifRegisters { start: usize, len: usize },
@@ -47,6 +68,13 @@ pub fn call_bif(
 /// Collect after a BIF when message-buffer fragments occupy more space than
 /// the process can keep free on its heap.
 // Port of erts/emulator/beam/erl_gc.c:418-478 (erts_gc_after_bif_call_lhf), OTP-29.1.1.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(super) fn gc_after_bif(
     process: &mut Process,
     arguments: &mut [Term],
@@ -131,6 +159,13 @@ pub(super) fn gc_after_bif(
 
 /// Apply the native BIF epilogue, preserving error arguments when needed.
 // Port of erts/emulator/beam/erl_gc.c:418-478 (erts_gc_after_bif_call_lhf), OTP-29.1.1.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(super) fn gc_after_native(
     process: &mut Process,
     arguments: &mut [Term],
@@ -144,6 +179,13 @@ pub(super) fn gc_after_native(
 }
 
 /// [`gc_after_native`] for a result already split into its value or raised exception.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn gc_after_native_parts(
     process: &mut Process,
     arguments: &mut [Term],
@@ -271,6 +313,13 @@ pub(crate) fn gc_after_native_parts(
 
 /// How a call made on behalf of native code (an apply, a fun call, a BIF trap) left the
 /// process.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) enum ImportOutcome {
     /// The callee returned this value (also in `x0`), and the process continues at its
     /// native pc when it has one (the caller's continuation popped by `Vm::ret`).
@@ -290,6 +339,13 @@ use super::*;
 impl Vm {
     /// `trace_native_call` for a caller that knows the callee name, keyed by its call site.
     #[allow(clippy::too_many_arguments)] // The call site and its stack scan accompany the MFA.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(crate) fn trace_native_call_named(
         &mut self,
         p: &mut Process,
@@ -315,6 +371,13 @@ impl Vm {
     }
 
     /// Emit the return or exception events of a traced native BIF that finished.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(crate) fn trace_native_return(
         &mut self,
         p: &mut Process,
@@ -344,6 +407,13 @@ impl Vm {
     }
 
     /// `trace_native_return` for an outcome already reduced to a value or a class and reason.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(crate) fn trace_native_return_outcome(
         &mut self,
         p: &mut Process,
@@ -374,12 +444,26 @@ impl Vm {
     }
 
     /// Return the BIF result `x0` (`reg[0]`) to the caller's continuation.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(crate) fn return_value(p: &mut Process, x0: Term) -> ImportOutcome {
         Self::ret(p, x0);
         ImportOutcome::Returned(x0)
     }
 
     /// `return_value`, but a dirty scheduler hands a resumed continuation back to a normal one.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(crate) fn return_value_after_dirty(p: &mut Process, x0: Term) -> ImportOutcome {
         match Self::ret(p, x0) {
             Some(value) => ImportOutcome::Returned(value),
@@ -390,6 +474,13 @@ impl Vm {
     /// Return a BIF's result to its caller's continuation.
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp (bif_nif_epilogue: `ret` to the CP with
     // no reduction test), OTP-29.1.1: the BIF's BUMP_REDS is its whole charge.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(crate) fn ret(p: &mut Process, x0: Term) -> Option<Term> {
         while let Some(cp) = p.heap.stack_get(0) {
             if cp.classify() == TermKind::Catch {
@@ -423,6 +514,13 @@ impl Vm {
 ///
 /// Port of erts/emulator/beam/erl_process.c:10190 (a finished dirty job is scheduled out
 /// to a normal run queue), OTP-29.1.1.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn after_dirty(outcome: ImportOutcome) -> ImportOutcome {
     if arinsal_sched::current_scheduler_type().is_dirty()
         && matches!(outcome, ImportOutcome::Returned(_))

@@ -3,6 +3,13 @@
 use super::*;
 
 impl Vm {
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(crate) fn dispatch_native(
         &mut self,
         p: &mut Process,
@@ -71,6 +78,13 @@ impl Vm {
         }
         result
     }
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(crate) fn dispatch_resolved_entry(
         &mut self,
         p: &mut Process,
@@ -87,6 +101,13 @@ impl Vm {
         }
     }
 
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     fn dispatch_native_source(
         &mut self,
         p: &mut Process,

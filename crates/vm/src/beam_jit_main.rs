@@ -182,12 +182,15 @@ mod x86 {
         let mut first = false;
         let jit = BGA.get_or_init(|| {
             first = true;
-            arinsal_beamjit::beamasm_init(ProcessOffsets {
-                state: crate::PROCESS_STATE_OFFSET as u32,
-                sig_qs_save: crate::PROCESS_SIGQ_SAVE_OFFSET as u32,
-                message_term: crate::ERTS_MESSAGE_TERM_OFFSET as u32,
-                def_arg_reg5: crate::PROCESS_DEF_ARG_REG5_OFFSET as u32,
-            })
+            arinsal_beamjit::beamasm_init(
+                ProcessOffsets {
+                    state: crate::PROCESS_STATE_OFFSET as u32,
+                    sig_qs_save: crate::PROCESS_SIGQ_SAVE_OFFSET as u32,
+                    message_term: crate::ERTS_MESSAGE_TERM_OFFSET as u32,
+                    def_arg_reg5: crate::PROCESS_DEF_ARG_REG5_OFFSET as u32,
+                },
+                arinsal_args::active_emulator_flags().jit_asm_dump,
+            )
             // erts_exit(ERTS_ABORT_EXIT, ...) when the global code cannot be generated.
             .unwrap_or_else(|error| panic!("beamasm_init: {error}"))
         });

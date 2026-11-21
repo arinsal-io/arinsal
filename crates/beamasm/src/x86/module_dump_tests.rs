@@ -30,7 +30,8 @@ use super::beam_asm::AsmError;
 use super::beam_asm_global::{BeamGlobalAssembler, GLOBAL_LABELS};
 use super::beam_asm_module::BeamModuleAssembler;
 use super::jdump::{
-    dump_functions, erts_dump, erts_to_arinsal, first_mismatch_with_global_jumps_at,
+    asmjit_align_nop_bytes, dump_functions, erts_dump, erts_to_arinsal,
+    first_mismatch_with_global_jumps_at, parse_align_directive,
 };
 use crate::common::args::{ArgVal, REG_MASK};
 use crate::common::types::ArgType;
@@ -436,17 +437,40 @@ fn assemble(ga: &BeamGlobalAssembler, beam: &BeamFile) -> Result<(Vec<u8>, Vec<O
     Ok((code, spans))
 }
 
-fn function_dump_lines(ops: &[(String, Vec<String>)]) -> Vec<String> {
-    ops.iter()
-        .flat_map(|(_, lines)| lines.iter())
-        .filter(|line| !line.is_empty())
-        .map(|line| {
+fn function_dump_lines(ops: &[(String, Vec<String>)], starts: &[usize]) -> Vec<String> {
+    let mut expected = Vec::new();
+    for (index, (_, lines)) in ops.iter().enumerate() {
+        let mut leading = true;
+        let offset = starts.get(index).copied().unwrap_or(0);
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
             let line = erts_to_arinsal(line);
-            line.strip_prefix("align ")
+            let line = line
+                .strip_prefix("align ")
                 .map(|alignment| format!(".balign {alignment}"))
-                .unwrap_or(line)
-        })
-        .collect()
+                .unwrap_or(line);
+            if leading {
+                if line.ends_with(':') {
+                    expected.push(line);
+                    continue;
+                }
+                if let Some(align) = parse_align_directive(&line) {
+                    let padding = (align - offset % align) % align;
+                    let nops = asmjit_align_nop_bytes(padding);
+                    if !nops.is_empty() {
+                        expected.push(nops);
+                    }
+                    leading = false;
+                    continue;
+                }
+                leading = false;
+            }
+            expected.push(line);
+        }
+    }
+    expected
 }
 
 fn first_differing_op(
@@ -468,7 +492,8 @@ fn first_differing_op(
     }
     let start = ours.first().map_or(0, |span| span.code.start);
     let end = ours.last().map_or(start, |span| span.code.end);
-    let expected = function_dump_lines(dump_ops);
+    let starts: Vec<usize> = ours.iter().map(|span| span.code.start).collect();
+    let expected = function_dump_lines(dump_ops, &starts);
     let ours_bytes = code.get(start..end).unwrap_or(&[]);
     match first_mismatch_with_global_jumps_at(&expected, ours_bytes, &[], start) {
         Some(None) => None,
@@ -619,7 +644,7 @@ fn compare_module(ga: &BeamGlobalAssembler, module: &'static str) -> ModuleRepor
 }
 
 /// Boot functions byte-equal to erts on main; only ever raised.
-const MIN_EQUAL_FUNCTIONS: usize = 289;
+const MIN_EQUAL_FUNCTIONS: usize = 1343;
 
 #[test]
 fn boot_modules_match_erts_dump_function_by_function() {

@@ -291,11 +291,10 @@ dependencies = [
 name = "arinsal-nif-buffer"
 version = "0.0.1"
 dependencies = [
- "arinsal-bifs",
  "arinsal-difftest",
  "arinsal-etf",
+ "arinsal-nif",
  "arinsal-term",
- "num-traits",
  "similar-asserts",
 ]
 
@@ -349,12 +348,15 @@ name = "arinsal-nif-zlib"
 version = "0.0.1"
 dependencies = [
  "arinsal-bifs",
+ "arinsal-difftest",
  "arinsal-etf",
+ "arinsal-nif",
  "arinsal-sched",
  "arinsal-term",
  "libc",
  "libz-sys",
  "num-traits",
+ "similar-asserts",
  "zstd-sys",
 ]
 

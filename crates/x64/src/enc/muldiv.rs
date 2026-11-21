@@ -75,118 +75,132 @@ impl Emitter {
 
     /// `mul reg` (asmjit `a.mul(Gp)`), using the implicit RAX/RDX result.
     pub fn mul_r(&mut self, src: Gp) -> Result<(), EncodeError> {
-        self.muldiv_r(src, 4)
+        super::emit_logged!(self, "", "mul", [src], |this| this.muldiv_r(src, 4))
     }
 
     /// `mul mem` (asmjit `a.mul(Mem)`), using the implicit RAX/RDX result.
     pub fn mul_m(&mut self, src: Mem) -> Result<(), EncodeError> {
-        self.muldiv_m(src, 4)
+        super::emit_logged!(self, "", "mul", [src], |this| this.muldiv_m(src, 4))
     }
 
     /// One-operand signed `imul reg` (asmjit `a.imul(Gp)`), using implicit RAX/RDX.
     pub fn imul_r(&mut self, src: Gp) -> Result<(), EncodeError> {
-        self.muldiv_r(src, 5)
+        super::emit_logged!(self, "", "imul", [src], |this| this.muldiv_r(src, 5))
     }
 
     /// One-operand signed `imul mem` (asmjit `a.imul(Mem)`), using implicit RAX/RDX.
     pub fn imul_m(&mut self, src: Mem) -> Result<(), EncodeError> {
-        self.muldiv_m(src, 5)
+        super::emit_logged!(self, "", "imul", [src], |this| this.muldiv_m(src, 5))
     }
 
     /// Two-operand signed `imul dst, src` (asmjit `a.imul(Gp, Gp)`).
     pub fn imul_rr(&mut self, dst: Gp, src: Gp) -> Result<(), EncodeError> {
-        if src.size() == 1 {
-            if dst.id != 0 || dst.size() != 2 {
+        super::emit_logged!(self, "", "imul", [dst, src], |this| {
+            if src.size() == 1 {
+                if dst.id != 0 || dst.size() != 2 {
+                    return Err(EncodeError::InvalidInstruction);
+                }
+                let mut rex = ByteRex::default();
+                let src_id = Self::gp_id(src, &mut rex)?;
+                return this.x86_rm(Opcode::legacy(0xF6), 5, Rm::Reg(src_id), rex, Imm::NONE);
+            }
+            let size = Self::same_size(dst, src)?;
+            if !matches!(size, 2 | 4 | 8) {
                 return Err(EncodeError::InvalidInstruction);
             }
             let mut rex = ByteRex::default();
+            let dst_id = Self::gp_id(dst, &mut rex)?;
             let src_id = Self::gp_id(src, &mut rex)?;
-            return self.x86_rm(Opcode::legacy(0xF6), 5, Rm::Reg(src_id), rex, Imm::NONE);
-        }
-        let size = Self::same_size(dst, src)?;
-        if !matches!(size, 2 | 4 | 8) {
-            return Err(EncodeError::InvalidInstruction);
-        }
-        let mut rex = ByteRex::default();
-        let dst_id = Self::gp_id(dst, &mut rex)?;
-        let src_id = Self::gp_id(src, &mut rex)?;
-        self.x86_rm(
-            Opcode::m0f(0xAF).prefix_by_size(size),
-            dst_id,
-            Rm::Reg(src_id),
-            rex,
-            Imm::NONE,
-        )
+            this.x86_rm(
+                Opcode::m0f(0xAF).prefix_by_size(size),
+                dst_id,
+                Rm::Reg(src_id),
+                rex,
+                Imm::NONE,
+            )
+        })
     }
 
     /// Two-operand signed `imul dst, src` with memory source (asmjit `a.imul(Gp, Mem)`).
     pub fn imul_rm(&mut self, dst: Gp, src: Mem) -> Result<(), EncodeError> {
-        let size = dst.size();
-        if src.size == 1 {
-            if dst.id != 0 || size != 2 {
-                return Err(EncodeError::InvalidInstruction);
+        super::emit_logged!(self, "", "imul", [dst, src], |this| {
+            let size = dst.size();
+            if src.size == 1 {
+                if dst.id != 0 || size != 2 {
+                    return Err(EncodeError::InvalidInstruction);
+                }
+                return this.x86_rm(
+                    Opcode::legacy(0xF6),
+                    5,
+                    Rm::Mem(&src),
+                    ByteRex::default(),
+                    Imm::NONE,
+                );
             }
-            return self.x86_rm(
-                Opcode::legacy(0xF6),
-                5,
+            let dst_id = raw_gp_id(dst)?;
+            this.x86_rm(
+                Opcode::m0f(0xAF).prefix_by_size(size),
+                dst_id,
                 Rm::Mem(&src),
                 ByteRex::default(),
                 Imm::NONE,
-            );
-        }
-        let dst_id = raw_gp_id(dst)?;
-        self.x86_rm(
-            Opcode::m0f(0xAF).prefix_by_size(size),
-            dst_id,
-            Rm::Mem(&src),
-            ByteRex::default(),
-            Imm::NONE,
-        )
+            )
+        })
     }
 
     /// Three-operand signed `imul dst, src, imm` (asmjit `a.imul(Gp, Gp, Imm)`).
     pub fn imul_rri(&mut self, dst: Gp, src: Gp, imm: i64) -> Result<(), EncodeError> {
-        self.imul_imm(dst, ImulSource::Reg(src), imm, false)
+        super::emit_logged!(self, "", "imul", [dst, src, imm], |this| {
+            this.imul_imm(dst, ImulSource::Reg(src), imm, false)
+        })
     }
 
     /// Three-operand signed `imul dst, mem, imm` (asmjit `a.imul(Gp, Mem, Imm)`).
     pub fn imul_rmi(&mut self, dst: Gp, src: Mem, imm: i64) -> Result<(), EncodeError> {
-        self.imul_imm(dst, ImulSource::Mem(&src), imm, true)
+        super::emit_logged!(self, "", "imul", [dst, src, imm], |this| {
+            this.imul_imm(dst, ImulSource::Mem(&src), imm, true)
+        })
     }
 
     /// Two-operand immediate `imul dst, imm` shorthand (asmjit `a.imul(Gp, Imm)`).
     pub fn imul_ri(&mut self, dst: Gp, imm: i64) -> Result<(), EncodeError> {
-        self.imul_imm(dst, ImulSource::Reg(dst), imm, true)
+        super::emit_logged!(self, "", "imul", [dst, imm], |this| {
+            this.imul_imm(dst, ImulSource::Reg(dst), imm, true)
+        })
     }
 
     /// Unsigned `div reg` (asmjit `a.div(Gp)`), dividing implicit RDX:RAX.
     pub fn div_r(&mut self, src: Gp) -> Result<(), EncodeError> {
-        self.muldiv_r(src, 6)
+        super::emit_logged!(self, "", "div", [src], |this| this.muldiv_r(src, 6))
     }
 
     /// Unsigned `div mem` (asmjit `a.div(Mem)`), dividing implicit RDX:RAX.
     pub fn div_m(&mut self, src: Mem) -> Result<(), EncodeError> {
-        self.muldiv_m(src, 6)
+        super::emit_logged!(self, "", "div", [src], |this| this.muldiv_m(src, 6))
     }
 
     /// Signed `idiv reg` (asmjit `a.idiv(Gp)`), dividing implicit RDX:RAX.
     pub fn idiv_r(&mut self, src: Gp) -> Result<(), EncodeError> {
-        self.muldiv_r(src, 7)
+        super::emit_logged!(self, "", "idiv", [src], |this| this.muldiv_r(src, 7))
     }
 
     /// Signed `idiv mem` (asmjit `a.idiv(Mem)`), dividing implicit RDX:RAX.
     pub fn idiv_m(&mut self, src: Mem) -> Result<(), EncodeError> {
-        self.muldiv_m(src, 7)
+        super::emit_logged!(self, "", "idiv", [src], |this| this.muldiv_m(src, 7))
     }
 
     /// Sign-extends RAX into RDX:RAX (asmjit `a.cqo()`).
     pub fn cqo(&mut self) -> Result<(), EncodeError> {
-        self.x86_op(Opcode::legacy(0x99).with_w(true), Imm::NONE)
+        super::emit_logged!(self, "", "cqo", [], |this| {
+            this.x86_op(Opcode::legacy(0x99).with_w(true), Imm::NONE)
+        })
     }
 
     /// Sign-extends EAX into EDX:EAX (asmjit `a.cdq()`).
     pub fn cdq(&mut self) -> Result<(), EncodeError> {
-        self.x86_op(Opcode::legacy(0x99), Imm::NONE)
+        super::emit_logged!(self, "", "cdq", [], |this| {
+            this.x86_op(Opcode::legacy(0x99), Imm::NONE)
+        })
     }
 }
 

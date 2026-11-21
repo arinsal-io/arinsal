@@ -123,6 +123,13 @@ pub(crate) fn note_export_trap(process: &mut Process) {
     process.heap.abi.i = bif_export_trap_pc() as *const _;
 }
 
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 fn clear_export_trap(process: &mut Process) {
     if process.heap.abi.i as usize == bif_export_trap_pc() {
         process.heap.abi.i = std::ptr::null();
@@ -220,6 +227,13 @@ pub(crate) fn continuation_target(continuation: &'static str) -> &'static Contin
 /// The pending `BIF_TRAP*` to an export as the call the scheduler makes next: the export and
 /// the arguments the trap left in the X registers (erts BIF_TRAPn, reg[0..n]).
 // Port of erts/emulator/beam/bif.h:316-326 (BIF_TRAP*) and beam_common.c, OTP-29.1.1.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn take_export_trap(process: &mut Process) -> Option<crate::ExportTrap> {
     let pending = process.take_work(|w| w.bif_trap.take())?;
     clear_export_trap(process);

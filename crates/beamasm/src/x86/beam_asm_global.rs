@@ -497,7 +497,10 @@ impl BeamGlobalAssembler {
     // (BeamGlobalAssembler::BeamGlobalAssembler, the `labelNames` loop), OTP-29.1.1.
     pub fn declare_labels(offsets: ProcessOffsets) -> Self {
         let mut asm = BeamAssembler::new();
-        let labels = GLOBAL_LABELS.iter().map(|_| asm.new_label()).collect();
+        let labels = GLOBAL_LABELS
+            .iter()
+            .map(|label| asm.a.new_named_label(format!("global::{}", label.name())))
+            .collect();
         Self {
             asm,
             labels,
@@ -628,7 +631,16 @@ impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:35-55
     // (BeamGlobalAssembler::BeamGlobalAssembler, up to codegen), OTP-29.1.1.
     pub fn new(offsets: ProcessOffsets) -> Result<Self, AsmError> {
+        Self::new_with_logger(offsets, false)
+    }
+
+    /// Emits the global fragment table, optionally logging to `beam_asm_global.asm`.
+    // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:35-55, OTP-29.1.1.
+    pub fn new_with_logger(offsets: ProcessOffsets, dump: bool) -> Result<Self, AsmError> {
         let mut ga = Self::declare_labels(offsets);
+        if dump {
+            ga.asm.set_logger_file("beam_asm_global.asm");
+        }
         for label in &GLOBAL_LABELS[..GLOBAL_FRAGMENT_COUNT] {
             if let Some(emit) = Self::emit_ptr(*label) {
                 ga.asm.align_code(8)?;
@@ -923,6 +935,7 @@ impl BeamGlobalAssembler {
 mod tests {
     use super::*;
     use arinsal_x64::buf::Section;
+    use similar_asserts::assert_eq;
 
     #[test]
     fn label_table_matches_generator() {
@@ -1237,6 +1250,30 @@ mod tests {
                 ours
             );
         }
+    }
+
+    #[test]
+    fn global_logger_writes_asmjit_dump() {
+        struct RestoreCurrentDir(std::path::PathBuf);
+        impl Drop for RestoreCurrentDir {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let output_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/jdump_generated");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let previous_dir = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&output_dir).unwrap();
+        let _restore = RestoreCurrentDir(previous_dir);
+
+        let mut ga =
+            BeamGlobalAssembler::new_with_logger(ProcessOffsets::ERTS_X86_64, true).unwrap();
+        ga.codegen().unwrap();
+        let dump = std::fs::read_to_string("beam_asm_global.asm").unwrap();
+        assert!(dump.starts_with("    align 8\nglobal::apply_fun_shared:\n"));
+        assert!(dump.contains("global::handle_element_error:"));
     }
 
     /// The schedule-out half of erts' `process_main` text, from `do_schedule_local` to the

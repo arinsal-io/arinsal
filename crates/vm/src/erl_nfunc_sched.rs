@@ -4,12 +4,17 @@
 //! Port of erts/emulator/beam/erl_nfunc_sched.c and erl_nfunc_sched.h, OTP-29.1.1.
 
 mod raw;
+mod shadow;
 
 use crate::Process;
 use arinsal_beamasm::common::beam_asm_h::{BEAM_ASM_NFUNC_SIZE, ErtsCodeInfo};
 use arinsal_term::{ErtsCodeMfa, Term};
 pub(crate) use raw::{
     NativeFuncBox, NfuncPtr, code_word, container_func, i_beam_op_to_nfunc, nfunc_argv, nfunc_at,
+};
+pub(crate) use shadow::{
+    ShadowNext, erts_flush_dirty_shadow_proc, erts_init_dirty_shadow_proc,
+    erts_make_dirty_shadow_proc, shadow_next,
 };
 
 /// `ErtsNativeFunc.trampoline`: laid out like the head of a `call_nif` sequence, so
@@ -59,6 +64,14 @@ impl ErtsNativeFunc {
 pub(crate) fn get_nfunc_trap_wrapper(p: &mut Process) -> Option<&mut NativeFuncBox> {
     crate::proc_create::raw::erts_psd_get_mut(
         &mut p.psd,
+        crate::proc_create::raw::ERTS_PSD_NFUNC_TRAP_WRAPPER,
+    )
+}
+
+/// `ERTS_PROC_GET_NFUNC_TRAP_WRAPPER(p)` for a read.
+fn nfunc_trap_wrapper(p: &Process) -> Option<&NativeFuncBox> {
+    crate::proc_create::raw::erts_psd_get(
+        &p.psd,
         crate::proc_create::raw::ERTS_PSD_NFUNC_TRAP_WRAPPER,
     )
 }
@@ -197,20 +210,27 @@ pub(crate) fn erts_nfunc_restore_error(
 
 /// Whether `c_p->i` is the trampoline of the process's wrapper in use:
 /// `BeamIsOpCode(*c_p->i, op_call_nif_WWW)` for the dirty scheduler loop.
-pub(crate) fn i_is_call_nif(p: &mut Process) -> bool {
+pub(crate) fn i_is_call_nif(p: &Process) -> bool {
     let i = p.heap.abi.i as usize;
-    get_nfunc_trap_wrapper(p)
-        .is_some_and(|nep| nep.get().argc >= 0 && nep.get().trampoline_i() == i)
+    nfunc_trap_wrapper(p).is_some_and(|nep| nep.get().argc >= 0 && nep.get().trampoline_i() == i)
         && code_word(i) == arinsal_term::OP_CALL_NIF_WWW
 }
 
+/// Whether `c_p->i` is the trampoline of the process's wrapper in use:
+/// `BeamIsOpCode(*c_p->i, op_call_bif_W)` for the dirty scheduler loop.
+pub(crate) fn i_is_call_bif(p: &Process) -> bool {
+    let i = p.heap.abi.i as usize;
+    nfunc_trap_wrapper(p).is_some_and(|nep| nep.get().argc >= 0 && nep.get().trampoline_i() == i)
+        && code_word(i) == arinsal_term::OP_CALL_BIF_W
+}
+
 /// The MFA of the trampoline `c_p->i` is at, when the process is about to run a scheduled
-/// wrapper call.
-pub(crate) fn trampoline_mfa(p: &mut Process) -> Option<(&'static str, &'static str, u32)> {
-    if !i_is_call_nif(p) {
+/// wrapper call (`call_nif` or `call_bif`).
+pub(crate) fn trampoline_mfa(p: &Process) -> Option<(&'static str, &'static str, u32)> {
+    if !i_is_call_nif(p) && !i_is_call_bif(p) {
         return None;
     }
-    let mfa = &get_nfunc_trap_wrapper(p)?.get().trampoline.info.mfa;
+    let mfa = &nfunc_trap_wrapper(p)?.get().trampoline.info.mfa;
     let atoms = arinsal_term::global_atoms();
     let module = atoms.text(crate::native_hooks::from_raw(mfa.module).as_atom()?)?;
     let function = atoms.text(crate::native_hooks::from_raw(mfa.function).as_atom()?)?;

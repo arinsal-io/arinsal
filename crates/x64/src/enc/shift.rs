@@ -65,12 +65,16 @@ macro_rules! shift_methods {
         impl Emitter {
             #[doc = concat!("`", $name, " reg, imm` (asmjit `a.", $name, "(Gp, Imm)`).")]
             pub fn $imm(&mut self, dst: Gp, count: i64) -> Result<(), EncodeError> {
-                self.shift_imm(dst, count, Operation::$operation)
+                super::emit_logged!(self, "", $name, [dst, count], |this| {
+                    this.shift_imm(dst, count, Operation::$operation)
+                })
             }
 
             #[doc = concat!("`", $name, " reg, cl` (asmjit `a.", $name, "(Gp, Gp)`); asmjit selects the CL form by register id.")]
             pub fn $cl(&mut self, dst: Gp, count: Gp) -> Result<(), EncodeError> {
-                self.shift_cl(dst, count, Operation::$operation)
+                super::emit_logged!(self, "", $name, [dst, count], |this| {
+                    this.shift_cl(dst, count, Operation::$operation)
+                })
             }
         }
     };

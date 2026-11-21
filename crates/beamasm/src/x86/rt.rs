@@ -809,6 +809,9 @@ unsafe extern "C" {
     /// `void copy_in_registers(Process *c_p, Eterm *reg)` (beam_common.h): loads the saved
     /// argument registers into the scheduler's array after `erts_schedule`.
     pub fn copy_in_registers(c_p: *mut crate::ProcessHeader, reg: *mut u64);
+    /// `void *erts_psd_get(Process *p, int ix)` (erl_process.h): the process-specific
+    /// pointer at `ix`, or null.
+    pub fn erts_psd_get(c_p: *mut crate::ProcessHeader, ix: i32) -> *mut c_void;
     /// `int arinsal_slice_step(Process *c_p, int resume)`: the Rust slice of `c_p`; nonzero
     /// when `process_main` jumps to `c_p->i`. Deviation (Step D, see `x86::process_main`):
     /// erts has no such call.
@@ -1330,6 +1333,10 @@ mod tests {
     extern "C" fn copy_out_registers(_: *mut crate::ProcessHeader, _: *mut u64) {}
     #[unsafe(no_mangle)]
     extern "C" fn copy_in_registers(_: *mut crate::ProcessHeader, _: *mut u64) {}
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_psd_get(_: *mut crate::ProcessHeader, _: i32) -> *mut c_void {
+        core::ptr::null_mut()
+    }
     #[unsafe(no_mangle)]
     extern "C" fn arinsal_slice_step(p: *mut crate::ProcessHeader, resume: i32) -> i32 {
         crate::x86::test_sched::arinsal_slice_step(p, resume != 0)

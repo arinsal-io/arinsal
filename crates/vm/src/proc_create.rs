@@ -1548,18 +1548,9 @@ pub(crate) struct ProcessCold {
     pub(crate) max_heap: crate::process::MaxHeap,
     /// Shared copy of `dirty_exited` for a dirty job running without the process.
     pub(crate) dirty_exit_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// A dirty BIF call waiting for its dirty job, or the job's result.
-    pub(crate) dirty_bif: Option<crate::dirty::DirtyBif>,
-    /// Export of the dirty BIF that is scheduled or running; `current_function` reports it.
-    pub(crate) dirty_bif_mfa: Option<crate::dirty::DirtyBifMfa>,
-    /// Original dirty BIF frame preserved by the native trap wrapper across reschedules.
-    pub(crate) dirty_bif_original: Option<crate::dirty::DirtyBifCall>,
-    /// Native call site of the original dirty BIF (`nep->pc`), where its exception is raised.
-    pub(crate) dirty_bif_call_pc: Option<usize>,
-    /// Saved target export and registers restored by `erts_internal:dirty_bif_trap`.
-    pub(crate) dirty_bif_trap_target: Option<crate::dirty::DirtyBifCall>,
-    /// Saved `ftrace` restored by `dirty_bif_exception/2` from the dirty shadow process.
-    pub(crate) dirty_bif_exception_trace: Option<Term>,
+    /// `static_flags & ERTS_STC_FLG_SHADOW_PROC` and `next` of a dirty shadow process; `None`
+    /// on every real process.
+    pub(crate) dirty_shadow: Option<crate::erl_nfunc_sched::ShadowNext>,
     /// Result of a static dirty NIF executed as a dirty job.
     pub(crate) static_nif_done: Option<Result<Term, arinsal_bifs::BifError>>,
     /// The traced function (by pc), actions and return value of a native trace frame whose
@@ -1575,6 +1566,13 @@ pub(crate) struct ProcessCold {
     // address from `ip` instead of an explicit continuation. Remove once interpreter BIF calls
     // carry their return address the way erts does.
     pub(crate) apply_frame_released: u8,
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(crate) traced_native_call: Option<(usize, usize, Vec<crate::trace::CallActions>)>,
     /// The trace flags of the process per session as of trace epoch `.0` (erts reaches them
     /// through the process's tracer reference list, `get_tracer_ref`).
@@ -1651,9 +1649,23 @@ pub(crate) struct PersistentGetAll {
 
 /// `apply_frame_released` of a tail `apply/3` or fixed apply: erts passes the apply site `I`
 /// and a BIF failure other than error/exit/throw is attributed to the continuation.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) const TAIL_APPLY: u8 = 1;
 /// `apply_frame_released` of a tail fun call, which has no apply-site adjustment at all: the
 /// raising BIF's pc is the continuation on top of the stack.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) const TAIL_FUN_CALL: u8 = 2;
 
 /// The resumable part of an interrupted BIF call.
@@ -1712,12 +1724,26 @@ impl Process {
 
     /// Where the process stands, to tell whether a call moved it: its code address (`c_p->i`).
     #[inline]
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(crate) fn position_marker(&self) -> Option<usize> {
         self.native_pc
     }
 
     /// Enter a tail apply whose caller frame is already deallocated (see `apply_frame_released`).
     /// Returns whether this call set the flag, for `end_tail_apply`.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(crate) fn begin_tail_apply(&mut self, kind: u8) -> bool {
         if self.apply_frame_released() || self.native_apply {
             return false;
@@ -1726,12 +1752,26 @@ impl Process {
         true
     }
     /// Leave a tail apply. A BIF failure keeps the flag until `exceptions::resume` saves its trace.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(crate) fn end_tail_apply<T>(&mut self, began: bool, result: &Result<T, VmError>) {
         if began && !matches!(result, Err(VmError::Trap(trap)) if trap.is_raw_bif_failure()) {
             self.cold_mut().apply_frame_released = 0;
         }
     }
     /// Whether a running tail `apply` has already deallocated its caller's frame.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(crate) fn apply_frame_released(&self) -> bool {
         self.cold
             .as_ref()
@@ -2017,6 +2057,13 @@ impl Process {
         self.native_retry
     }
     #[inline(always)]
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(crate) fn set_native_retry(&mut self, target: Option<usize>) {
         self.native_retry = target;
         self.set_slow(Self::SLOW_RETRY, target.is_some());
@@ -3028,7 +3075,6 @@ mod layout_report {
         }
         field!("hibernate", Option<crate::process::HibernateCont>);
         field!("max_heap", crate::process::MaxHeap);
-        field!("dirty_bif", Option<crate::dirty::DirtyBif>);
         field!(
             "static_nif_done",
             Option<Result<Term, arinsal_bifs::BifError>>

@@ -260,6 +260,13 @@ pub(crate) fn erts_purge_state() -> &'static PurgeState {
 impl PurgeState {
     /// Whether calls into module instance `id` must wait for the purge.
     #[inline]
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(crate) fn pending(&self, id: usize) -> bool {
         let old = self.old_id.load(Ordering::Acquire);
         old != 0 && old - 1 == id
@@ -439,7 +446,7 @@ fn erts_bif_yield(process: &mut Process, continuation: &'static str, args: &[Ter
 
 /// `ERTS_BIF_YIELD_RETURN`: the loader is resumed with the already-known result.
 // Port of erts/emulator/beam/bif.h (ERTS_BIF_YIELD_RETURN), OTP-29.1.1.
-fn erts_bif_yield_return(process: &mut Process, value: Term) -> VmError {
+pub(crate) fn erts_bif_yield_return(process: &mut Process, value: Term) -> VmError {
     crate::bif_traps::vbump_all_reds(process);
     VmError::TrapExport(crate::ExportTrap::new(
         process,
@@ -1146,9 +1153,37 @@ fn finish_stage(
                     .names
                     .iter()
                     .any(|name| crate::trace_bp::module_has_breakpoints(process, name));
-            let (Some(runtime), Some(pid), Some(esdp), false) =
-                (process.runtime, pid, esdp, blocking)
-            else {
+            if blocking {
+                // Port of erts/emulator/beam/beam_bif_load.c:511-528 (staging_epilogue
+                // `is_blocking`: commit while thread progress is blocked, then
+                // `erts_blocking_code_barrier`), OTP-29.1.1.
+                let publish = |vm: &mut Vm, process: &mut Process| {
+                    for name in &staged.names {
+                        crate::trace_bp::module_code_changed(process, name);
+                    }
+                    if let Some(ended) = staged.ended {
+                        ended.commit();
+                    }
+                    for name in staged
+                        .names
+                        .iter()
+                        .filter(|name| !staged.on_load.contains(name))
+                    {
+                        apply_on_load_patterns(vm, process, name);
+                    }
+                };
+                if let Some(esdp) = esdp {
+                    let mut publish = Some(publish);
+                    esdp.with_thread_progress_blocked(|| {
+                        publish.take().expect("publish runs once")(vm, process);
+                        crate::code_ix::erts_blocking_code_barrier();
+                    });
+                } else {
+                    publish(vm, process);
+                }
+                return Ok(res);
+            }
+            let (Some(runtime), Some(pid), Some(esdp)) = (process.runtime, pid, esdp) else {
                 for name in &staged.names {
                     crate::trace_bp::module_code_changed(process, name);
                 }

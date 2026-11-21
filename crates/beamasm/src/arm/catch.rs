@@ -29,9 +29,6 @@ use crate::exc::{EXC_BADMATCH, EXC_BADRECORD, EXC_CASE_CLAUSE, EXC_IF_CLAUSE, EX
 pub const RAW_RAISE: u64 = crate::exc::EXF_HAS_EXT_INFO;
 const NIL: u64 = 0x3b;
 const TAG_IMMED2_CATCH: u64 = 0x1b;
-/// Stands in for `THE_NON_VALUE` in X0 while a native handler runs: a catch immediate is
-/// never an Erlang term.
-pub const NON_VALUE_MARKER: u64 = TAG_IMMED2_CATCH;
 
 /// `ErtsCodePtr handle_error(Process *c_p, ErtsCodePtr pc, Eterm *reg, const ErtsCodeMFA
 /// *bif_mfa)` (beam_common.h): the handler to continue at, or null after it terminated the
@@ -87,7 +84,7 @@ impl BeamModuleAssembler {
 
     /// Ends a catch expression after removing its catch record.
     ///
-    /// `X0` is the value of the catch body, or the non-value marker when an exception was
+    /// `X0` is the value of the catch body, or `THE_NON_VALUE` when an exception was
     /// caught, with the reason in `X1`, the raw stacktrace in `X2` and the class in `X3`.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2937-2949 and
     // beam_asm_global.cpp (emit_catch_end_shared), OTP-29.1.1
@@ -100,7 +97,7 @@ impl BeamModuleAssembler {
         let have_reason = self.code.new_label();
         self.emit_try_end(y)?;
         self.code
-            .emit(|e| e.cmp_imm(XREGS[0], NON_VALUE_MARKER as u16, false))?;
+            .emit(|e| e.cmp_imm(XREGS[0], arinsal_term::THE_NON_VALUE as u16, false))?;
         self.code.b_cond(arinsal_a64::enc::Cond::Ne, done)?;
         self.code.emit(|e| {
             e.mov_reg(XREGS[0], XREGS[1])?;
@@ -384,7 +381,7 @@ impl BeamModuleAssembler {
             e.ldr_uoff(XREGS[3], C_P, 40)?;
             e.ldr_uoff(XREGS[1], C_P, 48)?;
             e.ldr_uoff(XREGS[2], C_P, 56)?;
-            e.mov_const(XREGS[0], NON_VALUE_MARKER)?;
+            e.mov_const(XREGS[0], arinsal_term::THE_NON_VALUE)?;
             e.ldr_uoff(E, Gpr::x(0), 24)?;
             e.ldr_uoff(Gpr::x(17), Gpr::x(0), 8)?;
             e.br(Gpr::x(17))

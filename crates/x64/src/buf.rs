@@ -5,6 +5,7 @@
 
 use std::fmt;
 
+use crate::enc::logger::Operand as LogOperand;
 use crate::enc::{Emitter, EncodeError, RipFixup};
 
 /// The active section in a [`CodeBuffer`].
@@ -370,6 +371,7 @@ pub struct CodeBuffer {
     active: Section,
     data_alignment: usize,
     labels: Vec<Option<LabelLocation>>,
+    label_names: Vec<Option<String>>,
     fixups: Vec<Fixup>,
     waiting: Vec<Option<usize>>,
     relocations: Vec<Relocation>,
@@ -385,6 +387,7 @@ impl Default for CodeBuffer {
             active: Section::Code,
             data_alignment: 1,
             labels: Vec::new(),
+            label_names: Vec::new(),
             fixups: Vec::new(),
             waiting: Vec::new(),
             relocations: Vec::new(),
@@ -451,7 +454,16 @@ impl CodeBuffer {
     pub fn new_label(&mut self) -> Label {
         let label = Label(u32::try_from(self.labels.len()).expect("x86 label id exhausted"));
         self.labels.push(None);
+        self.label_names.push(None);
         self.waiting.push(None);
+        label
+    }
+
+    /// Allocates an AsmJit named label.
+    // Port of `CodeHolder::new_named_label`, asmjit `core/codeholder.cpp`, OTP-29.1.1.
+    pub fn new_named_label(&mut self, name: impl Into<String>) -> Label {
+        let label = self.new_label();
+        self.label_names[label.0 as usize] = Some(name.into());
         label
     }
 
@@ -492,6 +504,11 @@ impl CodeBuffer {
                 self.fixups[fixup_index].resolved = true;
             }
         }
+        if let Some(name) = self.label_names[index].as_deref() {
+            self.code.log_named_label(name);
+        } else {
+            self.code.log_label(label.0);
+        }
         Ok(())
     }
 
@@ -509,6 +526,26 @@ impl CodeBuffer {
             return Err(error.into());
         }
         Ok(())
+    }
+
+    /// Attaches a fresh AsmJit-format logger to this buffer's emitter.
+    pub fn enable_logger(&mut self) {
+        self.code.enable_logger();
+    }
+
+    /// Returns assembly text collected by the attached emitter logger.
+    pub fn logger_text(&self) -> Option<&str> {
+        self.code.logger_text()
+    }
+
+    /// Takes assembly text collected so far and leaves the logger attached and empty.
+    pub fn take_logger_text(&mut self) -> Option<String> {
+        self.code.take_logger_text()
+    }
+
+    /// Emits a `# ...` line when this buffer has an attached logger.
+    pub fn comment(&mut self, text: &str) {
+        self.code.comment(text);
     }
 
     /// Emits an instruction containing `[rip + addend]` and binds its displacement to `label`.
@@ -632,17 +669,31 @@ impl CodeBuffer {
                 next_offset,
             },
         });
+        self.code.log_instruction(
+            "",
+            if opcode == 0xe8 { "call" } else { "jmp" },
+            &[LogOperand::Address(address)],
+        );
         Ok(offset)
     }
 
     /// Emits an external near conditional branch and records its base-dependent relocation.
     pub fn jcc_external(&mut self, condition: u8, address: u64) -> Result<usize, BufferError> {
         self.check_condition(condition)?;
-        self.external_branch(&[0x0f, 0x80 | condition], address)
+        self.external_branch(
+            &[0x0f, 0x80 | condition],
+            address,
+            condition_name(condition),
+        )
     }
 
     // Port of asmjit x86assembler.cpp `EmitJmpCall` and `RelocType::kAbsToRel`, OTP-29.1.1.
-    fn external_branch(&mut self, opcode: &[u8], address: u64) -> Result<usize, BufferError> {
+    fn external_branch(
+        &mut self,
+        opcode: &[u8],
+        address: u64,
+        mnemonic: &str,
+    ) -> Result<usize, BufferError> {
         if self.active != Section::Code {
             return Err(BufferError::CodeSectionRequired);
         }
@@ -656,6 +707,8 @@ impl CodeBuffer {
                 next_offset,
             },
         });
+        self.code
+            .log_instruction("", mnemonic, &[LogOperand::Address(address)]);
         Ok(offset)
     }
 
@@ -721,7 +774,18 @@ impl CodeBuffer {
             addend: 0,
             next: None,
             resolved: false,
-        })
+        })?;
+        let (prefix, mnemonic) = match kind {
+            BranchKind::Jump => (if width == 1 { "short " } else { "" }, "jmp"),
+            BranchKind::Call => ("", "call"),
+            BranchKind::Conditional(condition) => (
+                if width == 1 { "short " } else { "" },
+                condition_name(condition),
+            ),
+        };
+        let name = self.label_names[label.0 as usize].as_deref();
+        self.code.log_branch(prefix, mnemonic, label.0, name);
+        Ok(())
     }
 
     fn record_fixup(&mut self, mut fixup: Fixup) -> Result<(), BufferError> {
@@ -791,6 +855,7 @@ impl CodeBuffer {
             Section::Code => self.code.bytes.extend_from_slice(bytes),
             Section::Data => self.data.extend_from_slice(bytes),
         }
+        self.code.log_data("db", bytes);
         Ok(offset)
     }
 
@@ -801,18 +866,18 @@ impl CodeBuffer {
 
     /// Embeds a little-endian 16-bit value in the active section.
     pub fn embed_u16(&mut self, value: u16) -> Result<usize, BufferError> {
-        self.embed(&value.to_le_bytes())
+        self.embed_typed(&value.to_le_bytes(), "dw")
     }
 
     /// Embeds a little-endian 32-bit value in the active section.
     pub fn embed_u32(&mut self, value: u32) -> Result<usize, BufferError> {
-        self.embed(&value.to_le_bytes())
+        self.embed_typed(&value.to_le_bytes(), "dd")
     }
 
     /// Embeds a little-endian 64-bit value in the active section.
     // Port of erts/emulator/beam/jit/x86/beam_asm_module.cpp:116-133 (`embed_uint64`), OTP-29.1.1.
     pub fn embed_u64(&mut self, value: u64) -> Result<usize, BufferError> {
-        self.embed(&value.to_le_bytes())
+        self.embed_typed(&value.to_le_bytes(), "dq")
     }
 
     /// Embeds an IEEE-754 double in the active section.
@@ -825,7 +890,9 @@ impl CodeBuffer {
     // Port of x86 `BeamModuleAssembler::embed_vararg_rodata`, beam_asm_module.cpp:126-128.
     pub fn embed_label(&mut self, label: Label) -> Result<usize, BufferError> {
         self.ensure_label(label)?;
-        let offset = self.embed_u64(0)?;
+        let offset = self.store_bytes(&[0; 8]);
+        let name = self.label_names[label.0 as usize].as_deref();
+        self.code.log_data_label("dq", label.0, name);
         self.relocations.push(Relocation {
             section: self.active,
             offset,
@@ -839,7 +906,9 @@ impl CodeBuffer {
 
     /// Embeds an external absolute 64-bit address and records its relocation.
     pub fn embed_external(&mut self, address: u64) -> Result<usize, BufferError> {
-        let offset = self.embed_u64(0)?;
+        let offset = self.store_bytes(&[0; 8]);
+        self.code
+            .log_data_expression("dq", &format!("0x{address:016X}"));
         self.relocations.push(Relocation {
             section: self.active,
             offset,
@@ -874,9 +943,25 @@ impl CodeBuffer {
                     .ok_or(BufferError::LayoutOverflow)?;
                 self.data.resize(new_len, 0xcc);
                 self.data_alignment = self.data_alignment.max(alignment);
+                self.code.log_align(alignment);
             }
         }
         Ok(())
+    }
+
+    fn embed_typed(&mut self, bytes: &[u8], directive: &str) -> Result<usize, BufferError> {
+        let offset = self.store_bytes(bytes);
+        self.code.log_data(directive, bytes);
+        Ok(offset)
+    }
+
+    fn store_bytes(&mut self, bytes: &[u8]) -> usize {
+        let offset = self.offset();
+        match self.active {
+            Section::Code => self.code.bytes.extend_from_slice(bytes),
+            Section::Data => self.data.extend_from_slice(bytes),
+        }
+        offset
     }
 
     /// Resolves cross-section references and returns both sections and relocation records.
@@ -971,6 +1056,14 @@ fn opcode(kind: BranchKind, width: u8) -> Vec<u8> {
         (BranchKind::Conditional(condition), 1) => vec![0x70 | condition],
         (BranchKind::Conditional(condition), _) => vec![0x0f, 0x80 | condition],
     }
+}
+
+fn condition_name(condition: u8) -> &'static str {
+    const MNEMONICS: [&str; 16] = [
+        "jo", "jno", "jb", "jnb", "jz", "jnz", "jbe", "jnbe", "js", "jns", "jp", "jnp", "jl",
+        "jnl", "jle", "jnle",
+    ];
+    MNEMONICS[condition as usize]
 }
 
 #[cfg(test)]

@@ -1053,6 +1053,38 @@ impl BeamModuleAssembler {
         self.call_nif_yield_helper = fragment;
     }
 
+    /// Emits `call_bif_mfa M F A`, the body of a BIF export: ARG3 = this function's entry,
+    /// ARG2 = its `ErtsCodeMFA`, ARG4 = `func` (`bif_table[e->bif_number].f` of the active
+    /// export), then a branch to `call_bif_shared`.
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:820-838 (emit_call_bif_mfa), OTP-29.1.1.
+    pub fn emit_call_bif_mfa(
+        &mut self,
+        func: usize,
+        call_bif_shared: usize,
+    ) -> Result<(), ModuleError> {
+        let Some(current) = self.entry_label else {
+            return Err(ModuleError::InvalidOperand(
+                "call_bif_mfa has no function entry",
+            ));
+        };
+        if func == 0 || call_bif_shared == 0 {
+            return Err(ModuleError::InvalidOperand(
+                "call_bif_mfa without a BIF function or call_bif_shared",
+            ));
+        }
+        self.code.adr(Gpr::x(2), current)?;
+        self.code.emit(|e| {
+            e.sub_imm(
+                Gpr::x(1),
+                Gpr::x(2),
+                core::mem::size_of::<crate::bif::ErtsCodeMfa>() as u16,
+                false,
+            )
+        })?;
+        self.code.ldr_literal(Gpr::x(3), func as u64)?;
+        self.fragment_branch(call_bif_shared)
+    }
+
     /// Emits `call_nif Func NifMod DirtyFunc`: a branch over the three words of an
     /// `ErtsNativeFunc` (`func`, `m`, `dfunc`), then the jump to `call_nif_yield_helper` with
     /// the function's entry in ARG3. The sequence is copied over function bodies by

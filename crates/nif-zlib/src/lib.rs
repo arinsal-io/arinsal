@@ -1,8 +1,8 @@
 //! OTP 29.1.1 `zlib` and `zstd` NIFs backed by stock zlib and zstd 1.5.7.
 //!
-//! `zlib` resource handles are local refs until stage 4 adds VM resource terms. The
-//! `call_with_pid` entry point checks the owner; the `zlib` entries of `lookup` read the
-//! current scheduler process because the frozen `Ctx` contract has no process identity yet.
+//! `zlib` is a static NIF library (`ERL_NIF_INIT(zlib, ...)`): [`zlib_nif_init`] is the
+//! `erts_static_nif_tab` entry and the bodies are C-ABI `enif` functions. Handles are
+//! `gc_zlib` resources.
 //!
 //! The `zstd` NIFs take their arguments as terms. Their resources are magic references
 //! and `enif_self` is the scheduler thread's current process ([`set_scheduler_caller`]), or the
@@ -12,13 +12,17 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use arinsal_bifs::{BifError, BifFn, Ctx};
+#[cfg(test)]
 use arinsal_etf::OwnedTerm as O;
-use arinsal_term::{HeapAlloc, Node, Term, from_owned, to_owned};
-use num_traits::ToPrimitive;
+use arinsal_term::{HeapAlloc, Node, Term};
 
+mod raw;
 mod zlib;
 mod zstd;
 
+pub use zlib::zlib_nif_init;
+
+#[cfg(test)]
 pub(crate) type Outcome = Result<O, Fault>;
 
 thread_local! {
@@ -58,81 +62,16 @@ pub(crate) fn caller() -> Option<Term> {
         .unwrap_or_else(|| SCHEDULER_CALLER.get().and_then(|current| current()))
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) enum Fault {
     Badarg,
     Reason(O),
 }
 
+#[cfg(test)]
 pub(crate) fn atom(name: &str) -> O {
     O::atom(name)
-}
-pub(crate) fn tuple(items: impl Into<Vec<O>>) -> O {
-    O::Tuple(items.into())
-}
-pub(crate) fn pair(a: O, b: O) -> O {
-    tuple(vec![a, b])
-}
-pub(crate) fn number(n: &O) -> Result<i32, Fault> {
-    match n {
-        O::Int(x) => (*x).try_into().map_err(|_| Fault::Badarg),
-        O::BigInt(x) => x.to_i32().ok_or(Fault::Badarg),
-        _ => Err(Fault::Badarg),
-    }
-}
-pub(crate) fn int(n: u64) -> O {
-    i64::try_from(n)
-        .map(O::Int)
-        .unwrap_or_else(|_| O::BigInt(n.into()))
-}
-pub(crate) fn bytes(term: &O) -> Result<Vec<u8>, Fault> {
-    fn append(term: &O, out: &mut Vec<u8>, depth: usize) -> Result<(), Fault> {
-        if depth > 1024 {
-            return Err(Fault::Badarg);
-        }
-        match term {
-            O::Binary(b) => out.extend_from_slice(b),
-            O::Nil => {}
-            O::Int(n) if (0..=255).contains(n) => out.push(*n as u8),
-            O::List { elems, tail } => {
-                for elem in elems {
-                    append(elem, out, depth + 1)?;
-                }
-                append(tail, out, depth + 1)?;
-            }
-            _ => return Err(Fault::Badarg),
-        }
-        Ok(())
-    }
-    let mut out = Vec::new();
-    append(term, &mut out, 0)?;
-    Ok(out)
-}
-pub(crate) fn reference(magic: u32, id: u64) -> O {
-    O::Ref {
-        node: "nonode@nohost".into(),
-        creation: 0,
-        ids: vec![magic, id as u32, (id >> 32) as u32],
-    }
-}
-pub(crate) fn reference_id(term: &O, magic: u32) -> Result<u64, Fault> {
-    match term {
-        O::Ref {
-            node,
-            creation,
-            ids,
-        } if node == "nonode@nohost" && *creation == 0 && ids.len() == 3 && ids[0] == magic => {
-            Ok(u64::from(ids[1]) | (u64::from(ids[2]) << 32))
-        }
-        _ => Err(Fault::Badarg),
-    }
-}
-pub(crate) fn owner_check(expected: &Option<O>, caller: &Option<O>) -> Result<(), Fault> {
-    if expected == caller {
-        Ok(())
-    } else {
-        Err(Fault::Reason(atom("not_on_controlling_process")))
-    }
 }
 
 struct Heap<'a, H: HeapAlloc + ?Sized>(&'a mut H);
@@ -217,85 +156,19 @@ pub fn call_with_pid(
         let previous = CALLER.with(|pinned| pinned.replace(Some(caller)));
         let result = function(ctx, args);
         CALLER.with(|pinned| pinned.set(previous));
-        return result;
-    }
-    let caller = caller.or_else(self::caller);
-    let owned = args
-        .iter()
-        .map(|t| to_owned(*t).map_err(|_| BifError::BADARG))
-        .collect::<Result<Vec<_>, _>>()?;
-    let pid = caller
-        .map(|t| to_owned(t).map_err(|_| BifError::BADARG))
-        .transpose()?;
-    if !matches!(pid, None | Some(O::Pid { .. })) {
-        return Err(BifError::BADARG);
-    }
-    let result = match module {
-        "zlib" => zlib::dispatch(name, &owned, &pid),
-        _ => return Err(BifError::Unsupported("unknown NIF module")),
-    };
-    let mut heap = Heap(&mut ctx.heap);
-    match result {
-        Ok(term) => from_owned(&term, &mut heap).map_err(|_| BifError::SystemLimit),
-        Err(Fault::Badarg) => Err(BifError::BADARG),
-        Err(Fault::Reason(reason)) => Err(BifError::Error(
-            from_owned(&reason, &mut heap).map_err(|_| BifError::SystemLimit)?,
-        )),
+        result
+    } else {
+        let _ = (ctx, name);
+        Err(BifError::Unsupported("unknown NIF module"))
     }
 }
 
-macro_rules! entry {
-    ($function:ident, $module:literal, $name:literal) => {
-        fn $function(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-            call_with_pid(ctx, $module, $name, args, None)
-        }
-    };
-}
-entry!(z_open, "zlib", "open_nif");
-entry!(z_close, "zlib", "close_nif");
-entry!(z_controller, "zlib", "set_controller_nif");
-entry!(z_di, "zlib", "deflateInit_nif");
-entry!(z_dsd, "zlib", "deflateSetDictionary_nif");
-entry!(z_dr, "zlib", "deflateReset_nif");
-entry!(z_de, "zlib", "deflateEnd_nif");
-entry!(z_dp, "zlib", "deflateParams_nif");
-entry!(z_d, "zlib", "deflate_nif");
-entry!(z_ii, "zlib", "inflateInit_nif");
-entry!(z_isd, "zlib", "inflateSetDictionary_nif");
-entry!(z_igd, "zlib", "inflateGetDictionary_nif");
-entry!(z_ir, "zlib", "inflateReset_nif");
-entry!(z_ie, "zlib", "inflateEnd_nif");
-entry!(z_i, "zlib", "inflate_nif");
-entry!(z_cs, "zlib", "clearStash_nif");
-entry!(z_ss, "zlib", "setStash_nif");
-entry!(z_gs, "zlib", "getStash_nif");
-entry!(z_enq, "zlib", "enqueue_nif");
-
-/// Return the implementation of a `zlib` or `zstd` NIF entry.
+/// Return the implementation of a `zstd` NIF entry. `zlib` is a static NIF library.
 pub fn lookup(module: &str, name: &str, arity: u8) -> Option<BifFn> {
-    Some(match (module, name, arity) {
-        ("zlib", "open_nif", 0) => z_open,
-        ("zlib", "close_nif", 1) => z_close,
-        ("zlib", "set_controller_nif", 2) => z_controller,
-        ("zlib", "deflateInit_nif", 6) => z_di,
-        ("zlib", "deflateSetDictionary_nif", 2) => z_dsd,
-        ("zlib", "deflateReset_nif", 1) => z_dr,
-        ("zlib", "deflateEnd_nif", 1) => z_de,
-        ("zlib", "deflateParams_nif", 3) => z_dp,
-        ("zlib", "deflate_nif", 4) => z_d,
-        ("zlib", "inflateInit_nif", 3) => z_ii,
-        ("zlib", "inflateSetDictionary_nif", 2) => z_isd,
-        ("zlib", "inflateGetDictionary_nif", 1) => z_igd,
-        ("zlib", "inflateReset_nif", 1) => z_ir,
-        ("zlib", "inflateEnd_nif", 1) => z_ie,
-        ("zlib", "inflate_nif", 4) => z_i,
-        ("zlib", "clearStash_nif", 1) => z_cs,
-        ("zlib", "setStash_nif", 2) => z_ss,
-        ("zlib", "getStash_nif", 1) => z_gs,
-        ("zlib", "enqueue_nif", 2) => z_enq,
-        ("zstd", name, arity) => return zstd::lookup(name, arity),
-        _ => return None,
-    })
+    match module {
+        "zstd" => zstd::lookup(name, arity),
+        _ => None,
+    }
 }
 
 /// `zstd` NIF entries in `nif_funcs` order: name, arity and whether erts flags the entry

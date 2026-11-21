@@ -100,6 +100,13 @@ impl Vm {
                 |f| format!("{}:{}/{}", f.module, f.function, f.arity),
             )
     }
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(crate) fn exception(&self, p: &Process, reason: impl Into<String>) -> VmError {
         let reason = reason.into();
         VmError::Exception {
