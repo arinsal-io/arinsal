@@ -577,30 +577,29 @@ pub(crate) fn beam_register(operand: &str) -> Option<crate::common::args::ArgVal
 
 /// erts 29.1.1 x86-64 `Process` field offsets in the dumps (`[r13+N]`), with Arinsal's
 /// `ProcessHeader` offset of the same field.
-pub(crate) const ERTS_PROCESS_OFFSETS: [(i32, i32); 18] = {
+pub(crate) const ERTS_PROCESS_OFFSETS: [(i32, i32); 20] = {
     use crate::x86::beam_asm::process;
     [
         (0, process::SELF_PID),
         (80, process::HTOP),
         (88, process::STOP),
+        (96, process::FRAME_POINTER),
         (104, process::FREASON),
         (112, process::FVALUE),
         (120, process::FCALLS),
         (133, process::ARITY),
+        (192, process::HEAP),
+        (200, process::HEND),
         (248, process::I),
+        (256, process::CATCHES),
         (288, process::FTRACE),
         (464, process::CURRENT),
-        (96, process::HEAP),
-        (256, process::CATCHES),
         (124, process::FLAGS),
         (528, process::OFF_HEAP_OVERHEAD),
         (544, process::MBUF),
         (568, process::MBUF_SZ),
         (584, process::BIN_VHEAP_SZ),
-        (
-            488,
-            core::mem::offset_of!(crate::ProcessHeader, high_water) as i32,
-        ),
+        (488, process::HIGH_WATER),
     ]
 };
 
@@ -1565,6 +1564,51 @@ mod tests {
         );
         similar_asserts::assert_eq!(functions[0].ops[1].1, ["mov rax, 1", "mov rax, 2"]);
         similar_asserts::assert_eq!(functions[0].ops[2].1, ["mov rax, 3", "mov rax, 4"]);
+    }
+
+    #[test]
+    fn jdump_r13_displacements_are_erts_process_fields() {
+        let Some(_) = erts_dump("lists") else {
+            eprintln!("skipping: `erl +JDdump true` unavailable");
+            return;
+        };
+        let allowed: std::collections::BTreeSet<i32> =
+            crate::common::process::ERTS_X86_64_PROCESS_OFFSETS
+                .iter()
+                .map(|(_, offset)| *offset)
+                .collect();
+        let mut unknown = std::collections::BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let dumps: Vec<String> = ["lists", "erlang", "beam_asm_global", "gen_server", "init"]
+            .into_iter()
+            .filter_map(erts_dump)
+            .collect();
+        for dump in &dumps {
+            let mut rest = dump.as_str();
+            while let Some(at) = rest.find("[r13") {
+                rest = &rest[at + 4..];
+                let offset = if rest.starts_with(']') {
+                    0
+                } else if let Some(digits) = rest.strip_prefix('+') {
+                    let n = digits.bytes().take_while(u8::is_ascii_digit).count();
+                    match digits[..n].parse::<i32>() {
+                        Ok(offset) => offset,
+                        Err(_) => continue,
+                    }
+                } else {
+                    continue;
+                };
+                seen.insert(offset);
+                if !allowed.contains(&offset) {
+                    unknown.insert(offset);
+                }
+            }
+        }
+        similar_asserts::assert_eq!(unknown, std::collections::BTreeSet::new());
+        assert!(
+            seen.contains(&0) && seen.contains(&256),
+            "dumps must mention common.id and catches: {seen:?}"
+        );
     }
 
     #[test]

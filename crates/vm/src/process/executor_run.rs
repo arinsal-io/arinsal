@@ -73,7 +73,10 @@ pub(super) struct Pending {
 /// The state one slice keeps across native entries: the locals of erts process_main
 /// between `erts_schedule` returning and the next `do_schedule`.
 pub(super) struct Slice {
-    /// `start_time` when long_schedule is monitored.
+    /// `start_time` when long_schedule is monitored. On x86 the generated `schedule_next`
+    /// keeps it (`start_time` in `ErtsSchedulerRegisters`), and erts_dirty_process_main has
+    /// none.
+    #[cfg(target_arch = "aarch64")]
     schedule_started: Option<std::time::Instant>,
     /// erts_schedule's `state & ERTS_PSFLG_SYS_TASKS` of this schedule-in.
     sys_task_run: bool,
@@ -121,14 +124,23 @@ pub(super) fn process_main(
     #[cfg(target_arch = "aarch64")]
     {
         let mut exit = None;
-        loop {
+        let result = loop {
             match slice_step(process, ctx, reg, &mut slice, exit.take()) {
                 SliceStep::Enter(entry) => {
                     exit = Some(crate::native_bridge::native_enter(process, reg, &entry));
                 }
                 SliceStep::End(result) => break result,
             }
+        };
+        // Port of erts/emulator/beam/jit/arm/process_main.cpp:160-180 (schedule_next:
+        // check_monitor_long_schedule when `start_time` was taken), OTP-29.1.1.
+        if let Some(schedule_started) = slice.schedule_started {
+            crate::natives::erts_debug::after_schedule(
+                process,
+                schedule_started.elapsed().as_nanos() as u64,
+            );
         }
+        result
     }
     // On x86 only the generated process_main jumps to `c_p->i`; this slice runs on dirty
     // schedulers, and erts_dirty_process_main (beam_common.c) never executes Erlang code.
@@ -159,6 +171,7 @@ pub(super) fn slice_begin(
     // Port of jit/x86/process_main.cpp:200-230 and beam_emu.c (process_main: `start_time =
     // erts_timestamp_millis()` after erts_schedule returns, when long_schedule is monitored),
     // OTP-29.1.1.
+    #[cfg(target_arch = "aarch64")]
     let schedule_started =
         crate::natives::erts_debug::long_schedule_monitored(process).then(std::time::Instant::now);
     // A spawned process entered at `p->i = beam_run_process` (erl_create_process); from its
@@ -183,6 +196,7 @@ pub(super) fn slice_begin(
     reg.active_code_ix =
         crate::code_ix::global().process_code_ix(crate::trace::saves_calls(process)) as u64;
     Slice {
+        #[cfg(target_arch = "aarch64")]
         schedule_started,
         sys_task_run,
         phase: Phase::Begin,
@@ -217,7 +231,7 @@ pub(super) fn slice_step(
         slice.phase = if at_beam_exit(process) {
             // process_main: `jmp c_p->i` enters beam_exit.
             let result = error_action_code(process, reg);
-            return SliceStep::End(slice_end(process, ctx, slice, result));
+            return SliceStep::End(slice_end(process, result));
         } else if fast_entry_ok(process, ctx, slice.sys_task_run) {
             Phase::Fast { first: true }
         } else {
@@ -227,16 +241,16 @@ pub(super) fn slice_step(
     if let Phase::Fast { .. } = slice.phase {
         match process_main_dispatch(process, ctx, reg, slice, native.take()) {
             Some(SliceStep::End(result)) => {
-                return SliceStep::End(slice_end(process, ctx, slice, result));
+                return SliceStep::End(slice_end(process, result));
             }
             Some(step) => return step,
             None => slice.phase = Phase::Full { first: true },
         }
     }
     match full_loop(process, ctx, reg, slice, native) {
-        Ok(SliceStep::End(result)) => SliceStep::End(slice_end(process, ctx, slice, result)),
+        Ok(SliceStep::End(result)) => SliceStep::End(slice_end(process, result)),
         Ok(step) => step,
-        Err(error) => SliceStep::End(slice_end(process, ctx, slice, Err(error))),
+        Err(error) => SliceStep::End(slice_end(process, Err(error))),
     }
 }
 
@@ -274,36 +288,13 @@ fn full_loop(
             let (native, code_ptr, function) = match native.take() {
                 Some((native, pending)) => (native, pending.entry.code_address, pending.function),
                 None => {
-                    // Port of erts/emulator/beam/erl_process.c (schedule: the scheduler-type
-                    // switch; check_dirty_enqueue_in_prio_queue), OTP-29.1.1: a process whose dirty NIF has not run yet carries its
-                    // ERTS_PSFLG_DIRTY_*_PROC flag, so it executes only on that dirty scheduler
-                    // class and every other scheduler sends it back to the dirty run queue.
-                    // Yielding or running here would resume the dirty-NIF dispatch stub as if
-                    // it were an unresolved export.
-                    let pending_dirty = process
-                        .cold
-                        .as_ref()
-                        .and_then(|cold| cold.native_dirty_nif)
-                        .map(|(_, _, class)| class);
-                    let dirty_here = pending_dirty
-                        .is_some_and(|class| class == scheduler_class(ctx.scheduler_type()));
                     // Port of erts/emulator/beam/erl_process.c (schedule: a process with
-                    // ERTS_PSFLG_DIRTY_CPU_PROC / ERTS_PSFLG_DIRTY_IO_PROC set by
-                    // static_schedule_dirty_nif or enif_schedule_nif goes to that dirty run
-                    // queue), OTP-29.1.1.
+                    // ERTS_PSFLG_DIRTY_CPU_PROC / ERTS_PSFLG_DIRTY_IO_PROC set by a NIF call
+                    // goes to that dirty run queue), OTP-29.1.1.
                     if !ctx.scheduler_type().is_dirty()
                         && let Some(kind) = dirty_proc_kind(ctx.proc_state())
                     {
                         break Err(VmError::Dirty(kind));
-                    }
-                    match pending_dirty {
-                        Some(arinsal_bifs::SchedulerClass::DirtyCpu) if !dirty_here => {
-                            break Err(VmError::Dirty(arinsal_sched::DirtyKind::Cpu));
-                        }
-                        Some(arinsal_bifs::SchedulerClass::DirtyIo) if !dirty_here => {
-                            break Err(VmError::Dirty(arinsal_sched::DirtyKind::Io));
-                        }
-                        _ => {}
                     }
                     // Port of erts/emulator/beam/beam_common.c (erts_dirty_process_main)
                     // and erl_nif.c (erts_call_dirty_nif), OTP-29.1.1: the dirty call ran
@@ -311,14 +302,42 @@ fn full_loop(
                     // `dirty_nif_exception` or a new call; a call for a dirty scheduler
                     // goes back to a dirty run queue, any other runs on a normal one.
                     if ctx.scheduler_type().is_dirty()
-                        && crate::erl_nfunc_sched::i_is_call_nif(process)
+                        && (crate::erl_nfunc_sched::i_is_call_nif(process)
+                            || crate::erl_nfunc_sched::i_is_call_bif(process))
                     {
-                        break match dirty_proc_kind(ctx.proc_state()) {
-                            Some(kind) => Err(VmError::Dirty(kind)),
-                            None => Ok(RunState::Yield),
-                        };
+                        if ctx.scheduler_type().is_dirty() {
+                            break match dirty_proc_kind(ctx.proc_state()) {
+                                Some(kind) => Err(VmError::Dirty(kind)),
+                                None => Ok(RunState::Yield),
+                            };
+                        }
+                        if crate::erl_nfunc_sched::i_is_call_bif(process) {
+                            let raw = crate::natives::bif::dispatch_call_bif(
+                                process,
+                                &mut reg.x_reg_array,
+                            );
+                            let result = crate::native_hooks::from_raw(raw);
+                            if !result.is_non_value() {
+                                // emit_bif_nif_epilogue: XREG0 = result, leave_erlang_frame, ret.
+                                reg.x_reg_array[0] = result;
+                                let Some(cp) = process.heap.stack_get(0) else {
+                                    break Err(VmError::Unsupported(
+                                        "dispatch_bif: no Erlang frame".into(),
+                                    ));
+                                };
+                                process.heap.release_stack(1);
+                                process.native_continuation_resume = true;
+                                process.set_native_resume_arity(1);
+                                process.set_native_pc(Some(cp.tagged_word() as usize));
+                                continue;
+                            }
+                            if process.heap.abi.exc.freason == arinsal_term::exc::TRAP {
+                                break Ok(RunState::Yield);
+                            }
+                            break error_action_code(process, &mut *reg);
+                        }
                     }
-                    if !dirty_here {
+                    if !ctx.scheduler_type().is_dirty() {
                         // A caught exception re-enters this loop without replenishing its process slice.
                         if process.heap.abi.fcalls <= 0 {
                             break Ok(RunState::Yield);
@@ -330,69 +349,6 @@ fn full_loop(
                         }
                     }
                     process.native_transfer = false;
-                    // Port of erts/emulator/beam/erl_nif.c (erts_call_dirty_nif), OTP-29.1.1:
-                    // the dirty scheduler runs the NIF, then the process returns to a normal
-                    // scheduler to continue after the call.
-                    if let Some((identity, resume_pc, class)) =
-                        process.cold.as_ref().and_then(|cold| cold.native_dirty_nif)
-                        && scheduler_class(ctx.scheduler_type()) == class
-                    {
-                        // Port of erts/emulator/beam/erl_nif.c (erts_call_dirty_nif: the
-                        // finished call schedules `dirty_nif_finalizer/1` or
-                        // `dirty_nif_exception/1`), OTP-29.1.1: the dirty scheduler only runs
-                        // the NIF. Its result or exception is taken on the normal scheduler
-                        // the process returns to, so no Erlang code (an exception handler
-                        // included) runs on the dirty scheduler.
-                        if ctx.scheduler_type().is_dirty() && process.dirty_nif_done() {
-                            process.slice_mut().native_dirty_nif =
-                                Some((identity, resume_pc, arinsal_bifs::SchedulerClass::Normal));
-                            break Ok(RunState::Yield);
-                        }
-                        process.slice_mut().native_dirty_nif = None;
-                        match crate::native_helpers::run_static_nif(
-                            process,
-                            &reg.x_reg_array,
-                            identity,
-                        ) {
-                            Ok(value) => {
-                                reg.x_reg_array[0] = value;
-                                process.native_continuation_resume = true;
-                                process.set_native_resume_arity(1);
-                                process.set_native_pc(Some(resume_pc));
-                                if ctx.scheduler_type().is_dirty() {
-                                    break Ok(RunState::Yield);
-                                }
-                                continue;
-                            }
-                            Err(error @ (VmError::Dirty(_) | VmError::Yield)) => {
-                                // A continuation scheduled for another scheduler class.
-                                let class = match error {
-                                    VmError::Dirty(arinsal_sched::DirtyKind::Cpu) => {
-                                        arinsal_bifs::SchedulerClass::DirtyCpu
-                                    }
-                                    VmError::Dirty(arinsal_sched::DirtyKind::Io) => {
-                                        arinsal_bifs::SchedulerClass::DirtyIo
-                                    }
-                                    _ => arinsal_bifs::SchedulerClass::Normal,
-                                };
-                                process.slice_mut().native_dirty_nif =
-                                    Some((identity, resume_pc, class));
-                                break Err(error);
-                            }
-                            Err(VmError::Trap(trap)) => {
-                                if let Some(error) =
-                                    crate::exceptions::resume(&mut Vm {}, process, Some(ctx), trap)?
-                                {
-                                    break Err(error);
-                                }
-                                process.heap.abi.exc.freason = 0;
-                                process.heap.abi.exc.fvalue = 0;
-                                process.heap.abi.exc.ftrace = 0;
-                                continue;
-                            }
-                            Err(error) => break Err(error),
-                        }
-                    }
                     if let Some(kind) = process
                         .native_pc()
                         .and_then(crate::trace::TraceFrameKind::of)
@@ -533,7 +489,7 @@ fn full_loop(
                         }
                         process.heap.abi.exc.freason = 0;
                         process.heap.abi.exc.fvalue = 0;
-                        process.heap.abi.exc.ftrace = 0;
+                        process.heap.abi.ftrace = 0;
                         continue;
                     };
                     #[cfg(target_arch = "aarch64")]
@@ -612,7 +568,7 @@ fn full_loop(
                     }
                     process.heap.abi.exc.freason = 0;
                     process.heap.abi.exc.fvalue = 0;
-                    process.heap.abi.exc.ftrace = 0;
+                    process.heap.abi.ftrace = 0;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -643,34 +599,8 @@ fn full_loop(
 #[inline(always)]
 fn slice_end(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    slice: &mut Slice,
     result: Result<RunState, VmError>,
 ) -> Result<RunState, VmError> {
-    let schedule_started = slice.schedule_started;
-    // erts keeps a process whose middle queue holds unhandled signals (ERTS_PSFLG_SIG_Q)
-    // scheduled for signal handling even when it waits (erl_process.c:10318-10351, with
-    // all reductions since it has no Erlang work); this scheduler only wakes a process for
-    // new input, so the rest is handled before it sleeps. Messages it produces end the
-    // wait like a new message would.
-    let result = match result {
-        Ok(RunState::Wait) if !process.sig_cont_empty() => {
-            let queued = process.inbox.len();
-            match process.handle_local_signals(ctx) {
-                Ok(()) if process.inbox.len() == queued => Ok(RunState::Wait),
-                // A message reached the queue after the wait cleared ERTS_PSFLG_ACTIVE: it
-                // makes the process active again, as erts_proc_notify_new_message does for a
-                // process that is not active (erl_proc_sig_queue.h:2080).
-                Ok(()) => {
-                    ctx.proc_state()
-                        .fetch_or(arinsal_sched::psflg::ACTIVE, Ordering::AcqRel);
-                    Ok(RunState::Yield)
-                }
-                Err(error) => Err(error),
-            }
-        }
-        other => other,
-    };
     if matches!(
         result,
         Ok(RunState::Yield | RunState::Wait) | Err(VmError::Yield | VmError::Dirty(_))
@@ -710,12 +640,6 @@ fn slice_end(
     // Port of erts/emulator/beam/erl_process.c:10415 (erts_schedule), OTP-29.1.1: erts has no
     // collection at schedule-out. ERTS_IS_GC_DESIRED is tested once, when the process is
     // scheduled in (`collect_on_schedule_in`), so a yielded process is collected there.
-    if let Some(schedule_started) = schedule_started {
-        crate::natives::erts_debug::after_schedule(
-            process,
-            schedule_started.elapsed().as_nanos() as u64,
-        );
-    }
     result
 }
 
@@ -738,7 +662,7 @@ pub(super) fn schedule_out_native(
     let exit = arinsal_beamasm::ExitReason::Yield;
     let result = crate::native_bridge::native_exit(process, reg, pending.entry, exit)
         .and_then(|_| super::executor::do_schedule_outcome(ctx));
-    slice_end(process, ctx, &mut slice, result)
+    slice_end(process, result)
 }
 
 /// The `ERTS_PSFLG_RUNNING_SYS` part of a normal scheduler's `erts_schedule` schedule-in,

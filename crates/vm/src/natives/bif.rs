@@ -4,7 +4,7 @@
 //! demonitor, self_0, group_leader_0, erts_internal_group_leader_2, process_flag_2,
 //! ebif_bang_2, send_2, send_3, erl_send, list_to_pid_1, erts_internal_garbage_collect_1,
 //! dt_put_tag_1, dt_get_tag_0, dt_get_tag_data_0, dt_prepend_vm_tag_data_1,
-//! dt_append_vm_tag_data_1, dt_spread_tag_1, dt_restore_tag_1), OTP-29.1.1. Each BIF is
+//! dt_append_vm_tag_data_1, dt_spread_tag_1, dt_restore_tag_1, hibernate_3), OTP-29.1.1. Each BIF is
 //! `bif_table[].f`, called by
 //! `call_light_bif_shared` / `call_bif_shared` with `(c_p, reg, I)`; GC after the BIF is the
 //! fragment's. Only the arms that need it (a distributed monitor, a send that is not to an
@@ -141,13 +141,9 @@ pub(crate) fn erts_bif_yield(process: &mut Process, bif_number: usize, args: &[T
     ))
 }
 
-/// `hibernate/3` discards the Erlang frame and schedules out with its arguments live.
-// Port of erts/emulator/beam/bif.c:1366-1427 (`hibernate_3`), OTP-29.1.1.
-pub(crate) extern "C" fn erlang_hibernate_3(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+/// `hibernate/3`.
+// Port of erts/emulator/beam/bif.c:1366-1428 (`hibernate_3`), OTP-29.1.1.
+pub(crate) extern "C" fn hibernate_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(c_p, reg) else {
         return 0;
     };
@@ -155,32 +151,39 @@ pub(crate) extern "C" fn erlang_hibernate_3(
     if module.as_atom().is_none() || function.as_atom().is_none() {
         return bif_badarg(c_p);
     }
-    let mut arity = 0u32;
+    // `MAX_ARG` (erl_vm.h): walk `is_list(args) && arity <= MAX_ARG`, then SYSTEM_LIMIT
+    // when the remainder is still a list (`arity > MAX_ARG`), else BADARG if not NIL.
+    const MAX_ARG: usize = 255;
+    let mut arity = 0usize;
     let mut rest = args;
-    while rest.classify() == TermKind::List && arity <= 255 {
-        // SAFETY: the argument list remains rooted in the caller's live X registers.
-        let Some((_, tail)) = (unsafe { rest.cons_ref() }) else {
+    while rest.classify() == TermKind::List && arity <= MAX_ARG {
+        let Ok(cell) = arinsal_term::raw::Cons::try_from(rest) else {
             break;
         };
-        rest = tail;
+        rest = cell.tail();
         arity += 1;
     }
     if rest != Term::NIL {
-        if arity > 255 {
+        if arity > MAX_ARG {
             return bif_system_limit(c_p);
         }
         return bif_badarg(c_p);
     }
-    if process.runtime.is_none() {
-        return bif_error(c_p, arinsal_term::exc::EXC_UNDEF);
+
+    // `BIF_P->stop = BIF_P->hend - CP_SIZE`; `return_trace_frames = 0`; `catches = 0`.
+    let keep = arinsal_term::CP_WORDS;
+    if process.heap.stack_words() >= keep {
+        process
+            .heap
+            .release_stack(process.heap.stack_words() - keep);
     }
-    let keep = usize::from(cfg!(target_arch = "x86_64"));
-    process
-        .heap
-        .release_stack(process.heap.stack_words().saturating_sub(keep));
     process.return_trace_frames = 0;
     process.heap.abi.catches = 0;
-    crate::process::begin_hibernate(process, &registers.x_reg_array[..3], false);
+
+    crate::beam_common::erts_hibernate(process, &mut registers.x_reg_array, 3);
+    // `BIF_TRAP_CODE_PTR(BIF_P, beam_run_process, 3)`.
+    process.heap.abi.arity = 3;
+    process.heap.abi.i = crate::beam_jit_main::beam_run_process() as *const _;
     process.heap.abi.exc.freason = arinsal_term::exc::TRAP;
     arinsal_term::THE_NON_VALUE
 }
@@ -2089,10 +2092,10 @@ fn primary_exception(c_p: *mut ProcessHeader, reg: *mut u64, freason: u64) -> u6
         return 0;
     };
     let [reason] = bif_args::<1>(reg);
-    let exc = &mut process.heap.abi.exc;
-    exc.freason = freason;
-    exc.fvalue = reason.word();
-    exc.ftrace = 0;
+    let abi = &mut process.heap.abi;
+    abi.exc.freason = freason;
+    abi.exc.fvalue = reason.word();
+    abi.ftrace = 0;
     arinsal_term::THE_NON_VALUE
 }
 
@@ -2178,10 +2181,10 @@ fn error_with_value(
     else {
         return bif_system_limit(c_p);
     };
-    let exc = &mut process.heap.abi.exc;
-    exc.freason = freason;
-    exc.fvalue = value.word();
-    exc.ftrace = 0;
+    let abi = &mut process.heap.abi;
+    abi.exc.freason = freason;
+    abi.exc.fvalue = value.word();
+    abi.ftrace = 0;
     arinsal_term::THE_NON_VALUE
 }
 
@@ -2616,10 +2619,10 @@ pub(crate) extern "C" fn raise_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
     let Ok(stacktrace) = crate::stacktrace::save_explicit(process, class, stacktrace) else {
         return bif_system_limit(c_p);
     };
-    let exc = &mut process.heap.abi.exc;
-    exc.freason = freason & !arinsal_term::exc::EXF_SAVETRACE;
-    exc.fvalue = value.word();
-    exc.ftrace = stacktrace.word();
+    let abi = &mut process.heap.abi;
+    abi.exc.freason = freason & !arinsal_term::exc::EXF_SAVETRACE;
+    abi.exc.fvalue = value.word();
+    abi.ftrace = stacktrace.word();
     arinsal_term::THE_NON_VALUE
 }
 
@@ -3072,6 +3075,17 @@ fn schedule(
     );
 }
 
+/// `dispatch_bif`: `c_p->i` is `&nep->trampoline.call_bif_nif`; run `nep->trampoline.dfunc`.
+// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:791-809 (emit_dispatch_bif) then
+// call_bif_shared / emit_bif_nif_epilogue, OTP-29.1.1.
+pub(crate) fn dispatch_call_bif(c_p: &mut Process, reg: &mut [Term]) -> u64 {
+    let i = c_p.heap.abi.i as usize;
+    let nep = crate::erl_nfunc_sched::i_beam_op_to_nfunc(i);
+    let bf = crate::bif_table::bif_at(crate::erl_nfunc_sched::nfunc_at(nep).trampoline.dfunc);
+    let header = std::ptr::from_mut(c_p).cast::<ProcessHeader>();
+    bf(header, reg.as_mut_ptr().cast::<u64>(), i as u64)
+}
+
 /// `erts_internal:dirty_bif_result/1`: the value a dirty BIF returned, on the normal scheduler.
 // Port of erts/emulator/beam/bif.c:5605 (dirty_bif_result), OTP-29.1.1.
 pub(crate) extern "C" fn dirty_bif_result(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
@@ -3196,6 +3210,9 @@ pub(crate) fn erts_schedule_bif(
             }
             None => {
                 crate::natives::nif::bset_running_dirty_psflg(proc, set);
+                // Port of erts/emulator/beam/erl_nfunc_sched.c:93 (erts_nfunc_schedule:
+                // `ERTS_VBUMP_ALL_REDS(c_p)` on a normal scheduler), OTP-29.1.1.
+                crate::bif_traps::vbump_all_reds(proc);
                 let current = proc.heap.abi.current.cast::<arinsal_term::ErtsCodeMfa>();
                 let nep = crate::erl_nfunc_sched::erts_get_proc_nfunc(proc, mfa.arity).as_ptr();
                 let first = (crate::erl_nfunc_sched::nfunc_at(nep).argc < 0).then(|| {
@@ -3226,6 +3243,31 @@ pub(crate) fn erts_schedule_bif(
         }
     }
     arinsal_term::THE_NON_VALUE
+}
+
+/// Port of erts/emulator/beam/bif.h:567 (erts_reschedule_bif), OTP-29.1.1: reschedule the
+/// original call `mfa` as `dbf` on a dirty scheduler of `sched_type` (`argc = -1`).
+pub(crate) fn erts_reschedule_bif(
+    proc: *mut ProcessHeader,
+    argv: *mut u64,
+    i: u64,
+    mfa: &'static arinsal_term::ErtsCodeMfa,
+    dbf: crate::bif_table::Bif,
+    sched_type: arinsal_sched::SchedulerType,
+) -> u64 {
+    with_bif_reg(argv, mfa.arity, |args| {
+        erts_schedule_bif(
+            proc,
+            argv,
+            args,
+            i,
+            mfa,
+            dbf,
+            sched_type,
+            (Term::NON_VALUE, Term::NON_VALUE),
+            -1,
+        )
+    })
 }
 
 /// The `dfunc` of a BIF scheduled on a normal scheduler: calls the BIF in `nep->func`.
@@ -3292,32 +3334,34 @@ pub(crate) fn erts_call_dirty_bif(c_p: &mut Process) -> crate::dirty::ShadowJob 
     let ep = crate::erl_nfunc_sched::nfunc_at(nep);
     ep.func = ERTS_SCHED_BIF_TRAP_MARKER;
     let bf = crate::bif_table::bif_at(ep.trampoline.dfunc);
-    let arity = ep.trampoline.info.mfa.arity;
+    // `c_p->arity` / `nep->argc` after erts_nfunc_schedule; `reg` is erts' `esdp->registers`.
+    let arity = (ep.argc.max(0) as usize).min(DIRTY_BIF_REGS);
     // erts_atomic32_read_band_mb(&c_p->state, ~(DIRTY_CPU_PROC | DIRTY_IO_PROC)).
     crate::natives::nif::bset_dirty_psflg(c_p.runtime, c_p.self_pid(), 0);
     let (freason, fvalue, ftrace) = (
         c_p.heap.abi.exc.freason,
         c_p.heap.abi.exc.fvalue,
-        c_p.heap.abi.exc.ftrace,
+        c_p.heap.abi.ftrace,
     );
     let mut reg = vec![Term::NIL; DIRTY_BIF_REGS];
+    c_p.x.ensure_x(arity);
     reg[..arity].copy_from_slice(&c_p.x[..arity]);
     let nep = crate::erl_nfunc_sched::NfuncPtr(nep);
     Box::new(move |sproc: &mut Process| {
         sproc.heap.abi.exc.freason = freason;
         sproc.heap.abi.exc.fvalue = fvalue;
-        sproc.heap.abi.exc.ftrace = ftrace;
+        sproc.heap.abi.ftrace = ftrace;
         sproc.heap.abi.i = i as *const _;
         let header = std::ptr::from_mut(sproc).cast::<ProcessHeader>();
         let result = bf(header, reg.as_mut_ptr().cast::<u64>(), i as u64);
         let arity = sproc.heap.abi.arity;
         reg.truncate(usize::from(arity).max(2));
-        let exc = &sproc.heap.abi.exc;
+        let abi = &sproc.heap.abi;
         crate::dirty::DirtyDone::Bif(DirtyBifDone {
             result: crate::native_hooks::from_raw(result),
-            freason: exc.freason,
-            fvalue: crate::native_hooks::from_raw(exc.fvalue),
-            ftrace: crate::native_hooks::from_raw(exc.ftrace),
+            freason: abi.exc.freason,
+            fvalue: crate::native_hooks::from_raw(abi.exc.fvalue),
+            ftrace: crate::native_hooks::from_raw(abi.ftrace),
             i: sproc.heap.abi.i as usize,
             arity,
             reg,
@@ -3389,7 +3433,7 @@ pub(crate) fn erts_call_dirty_bif_finish(c_p: &mut Process, mut done: DirtyBifDo
     let abi = &mut c_p.heap.abi;
     abi.exc.freason = freason;
     abi.exc.fvalue = crate::native_hooks::raw(done.fvalue);
-    abi.exc.ftrace = crate::native_hooks::raw(done.ftrace);
+    abi.ftrace = crate::native_hooks::raw(done.ftrace);
     abi.i = i;
     abi.arity = arity;
     let arity = usize::from(arity);

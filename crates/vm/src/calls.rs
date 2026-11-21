@@ -10,19 +10,6 @@ use arinsal_term::{Term, TermKind};
         reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
     )
 )]
-enum BifErrorRoots {
-    BadargCause(usize),
-    Reason(usize),
-    Raise(usize, Option<usize>),
-}
-
-#[cfg_attr(
-    target_arch = "x86_64",
-    allow(
-        dead_code,
-        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-    )
-)]
 enum NativeErrorRoots {
     Trap {
         reason: usize,
@@ -63,98 +50,6 @@ pub fn call_bif(
     let mut state = arinsal_bifs::BifState::default();
     let mut ctx = arinsal_bifs::Ctx::with_fcalls(&mut fragment, &mut state);
     target(&mut ctx, args)
-}
-
-/// Collect after a BIF when message-buffer fragments occupy more space than
-/// the process can keep free on its heap.
-// Port of erts/emulator/beam/erl_gc.c:418-478 (erts_gc_after_bif_call_lhf), OTP-29.1.1.
-#[cfg_attr(
-    target_arch = "x86_64",
-    allow(
-        dead_code,
-        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-    )
-)]
-pub(super) fn gc_after_bif(
-    process: &mut Process,
-    arguments: &mut [Term],
-    result: &mut Result<Term, arinsal_bifs::BifError>,
-) -> Result<(), VmError> {
-    if !process.heap.gc_after_bif_desired() {
-        return Ok(());
-    }
-    // Port of erl_gc.c:418-478 (`erts_gc_after_bif_call_lhf`), OTP-29.1.1:
-    // a successful BIF return roots only the result slot; argument registers are dead.
-    if let Ok(value) = result {
-        let mut roots = [*value];
-        let collected = process.collect_heap_roots_objv(&mut [], &mut roots, 0);
-        let stats = collected;
-        *value = roots[0];
-        // Port of erl_gc.c:922-932 (`garbage_collect` records scheduler GC statistics), OTP-29.1.1.
-        crate::natives::sys::after_collection(process, stats.collections, stats.words_reclaimed);
-        process.charge_gc_stats(&stats);
-        return Ok(());
-    }
-
-    // The error path roots the BIF argument registers plus process-owned error terms.
-    let mut roots: smallvec::SmallVec<[Term; 8]> = smallvec::SmallVec::new();
-    let error_roots = if let Err(error) = result {
-        match error {
-            arinsal_bifs::BifError::Badarg { cause: Some(cause) } => {
-                let index = roots.len();
-                roots.push(*cause);
-                Some(BifErrorRoots::BadargCause(index))
-            }
-            arinsal_bifs::BifError::Error(reason) => {
-                let index = roots.len();
-                roots.push(*reason);
-                Some(BifErrorRoots::Reason(index))
-            }
-            arinsal_bifs::BifError::Raise {
-                reason, stacktrace, ..
-            } => {
-                let reason_index = roots.len();
-                roots.push(*reason);
-                let trace_index = stacktrace.map(|trace| {
-                    roots.push(trace);
-                    roots.len() - 1
-                });
-                Some(BifErrorRoots::Raise(reason_index, trace_index))
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    // `arguments` is the `reg[..arity]` the caller holds (erts' `regs`, `arity`).
-    let stats = process.collect_heap_roots_objv(arguments, &mut roots, 0);
-    if let Some(error_roots) = error_roots
-        && let Err(error) = result
-    {
-        match (error_roots, error) {
-            (BifErrorRoots::BadargCause(index), arinsal_bifs::BifError::Badarg { cause }) => {
-                *cause = Some(roots[index]);
-            }
-            (BifErrorRoots::Reason(index), arinsal_bifs::BifError::Error(reason)) => {
-                *reason = roots[index];
-            }
-            (
-                BifErrorRoots::Raise(reason_index, trace_index),
-                arinsal_bifs::BifError::Raise {
-                    reason, stacktrace, ..
-                },
-            ) => {
-                *reason = roots[reason_index];
-                *stacktrace = trace_index.map(|index| roots[index]);
-            }
-            _ => unreachable!("the error variant is stable across collection"),
-        }
-    }
-    // Port of erts/emulator/beam/erl_gc.c:922-932 (`garbage_collect` updates
-    // `esdp->gc_info`), OTP-29.1.1: the BIF epilogue collection is counted.
-    crate::natives::sys::after_collection(process, stats.collections, stats.words_reclaimed);
-    process.charge_gc_stats(&stats);
-    Ok(())
 }
 
 /// Apply the native BIF epilogue, preserving error arguments when needed.
@@ -443,19 +338,6 @@ impl Vm {
         );
     }
 
-    /// Return the BIF result `x0` (`reg[0]`) to the caller's continuation.
-    #[cfg_attr(
-        target_arch = "x86_64",
-        allow(
-            dead_code,
-            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-        )
-    )]
-    pub(crate) fn return_value(p: &mut Process, x0: Term) -> ImportOutcome {
-        Self::ret(p, x0);
-        ImportOutcome::Returned(x0)
-    }
-
     /// `return_value`, but a dirty scheduler hands a resumed continuation back to a normal one.
     #[cfg_attr(
         target_arch = "x86_64",
@@ -531,85 +413,5 @@ pub(crate) fn after_dirty(outcome: ImportOutcome) -> ImportOutcome {
         ImportOutcome::Yield
     } else {
         outcome
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use arinsal_term::{ProcessHeap, TermBuilder};
-
-    #[test]
-    fn bif_epilogue_collects_when_heap_fragments_exceed_free_heap() {
-        let mut process = Process::with_registers(4);
-        process.heap.gc_fragment(process.heap.free_words() + 1);
-        let mut arguments = [Term::NIL];
-        let mut result = Ok(Term::atom(arinsal_term::atoms::TRUE));
-
-        gc_after_bif(&mut process, &mut arguments, &mut result).unwrap();
-
-        assert!(!process.heap.gc_desired());
-        assert!(process.stats.gc.collections > 0);
-        assert_eq!(result.unwrap().as_atom(), Some(arinsal_term::atoms::TRUE));
-    }
-
-    fn process_over_the_bin_vheap_limit() -> Process {
-        let mut process = Process::with_registers(4);
-        process.heap = ProcessHeap::with_words(256);
-        let bytes = vec![1u8; 8 * (process.heap.bin_vheap_block_size() as usize + 1)];
-        TermBuilder::new(&mut process.heap).binary(&bytes).unwrap();
-        assert!(process.heap.bin_vheap_gc_due());
-        assert!(!process.heap.gc_desired());
-        process
-    }
-
-    #[test]
-    fn bif_epilogue_collects_when_the_bin_vheap_is_over_its_limit() {
-        let mut process = process_over_the_bin_vheap_limit();
-        let mut arguments = [Term::NIL];
-        let mut result = Ok(Term::atom(arinsal_term::atoms::TRUE));
-
-        gc_after_bif(&mut process, &mut arguments, &mut result).unwrap();
-
-        assert_eq!(process.stats.gc.collections, 1);
-        assert!(!process.heap.bin_vheap_gc_due());
-    }
-
-    #[test]
-    fn bif_epilogue_collects_a_failed_bif_when_the_bin_vheap_is_over_its_limit() {
-        let mut process = process_over_the_bin_vheap_limit();
-        let mut arguments = [Term::NIL];
-        let mut result = Err(arinsal_bifs::BifError::Badarg { cause: None });
-
-        gc_after_bif(&mut process, &mut arguments, &mut result).unwrap();
-
-        assert_eq!(process.stats.gc.collections, 1);
-        assert!(!process.heap.bin_vheap_gc_due());
-    }
-
-    #[test]
-    fn bif_epilogue_collects_once_for_fragments_and_bin_vheap() {
-        let mut process = process_over_the_bin_vheap_limit();
-        process.heap.gc_fragment(process.heap.free_words() + 1);
-        assert!(process.heap.gc_desired());
-        let mut arguments = [Term::NIL];
-        let mut result = Ok(Term::atom(arinsal_term::atoms::TRUE));
-
-        gc_after_bif(&mut process, &mut arguments, &mut result).unwrap();
-
-        assert_eq!(process.stats.gc.collections, 1);
-        assert!(!process.heap.gc_after_bif_desired());
-    }
-
-    #[test]
-    fn bif_epilogue_does_not_collect_with_gc_disabled() {
-        let mut process = process_over_the_bin_vheap_limit();
-        process.heap.set_gc_enabled(false);
-        let mut arguments = [Term::NIL];
-        let mut result = Ok(Term::atom(arinsal_term::atoms::TRUE));
-
-        gc_after_bif(&mut process, &mut arguments, &mut result).unwrap();
-
-        assert_eq!(process.stats.gc.collections, 0);
     }
 }

@@ -1210,8 +1210,26 @@ fn erl_tracer_enabled_and_trace_match_erts() {
             Seq = receive M2 -> M2 end,
             ok = erl_tracer:trace(send, Me, other, msg, #{extra => more}),
             Extra = receive M3 -> norm_extra(M3) end,
+            ok = erl_tracer:trace(send, Me, other, selected, #{match_spec_result => matched}),
+            MatchSpec = receive M4 -> norm(M4) end,
+            ok = erl_tracer:trace(send, Me, other, scheduled, #{scheduler_id => 7}),
+            Scheduler = receive M5 -> norm(M5) end,
+            ok = erl_tracer:trace(send, Me, other, combined,
+                                  #{extra => extra, match_spec_result => matched,
+                                    scheduler_id => 7}),
+            Combined = receive M6 -> norm(M6) end,
+            Timestamps = [time_shape(Kind, Me) || Kind <-
+                          [monotonic, strict_monotonic, timestamp, cpu_timestamp]],
+            Port = open_port({spawn, "cat"}, [binary]),
+            ok = erl_tracer:trace(send, Port, other, port_message, #{}),
+            PortMessage = receive
+                {Port, {data, Binary}} -> norm(binary_to_term(Binary))
+            after 1000 -> timeout
+            end,
+            true = port_close(Port),
             {Reload, DeadState, EnabledAlive, EnabledSame, EnabledDeadStatus,
-             EnabledDeadSend, EnabledAtom, EnabledAtomStatus, Sent, Seq, Extra}.
+             EnabledDeadSend, EnabledAtom, EnabledAtomStatus, Sent, Seq, Extra,
+             MatchSpec, Scheduler, Combined, Timestamps, PortMessage}.
         reload(0) -> failed;
         reload(N) ->
             try erl_tracer:on_load() of
@@ -1222,9 +1240,22 @@ fn erl_tracer_enabled_and_trace_match_erts() {
         spin(0) -> ok;
         spin(N) -> spin(N - 1).
         norm({trace, _, Tag, Msg}) -> {trace, Tag, Msg};
+        norm({trace, _, Tag, Msg, Extra}) -> {trace, Tag, Msg, Extra};
+        norm({trace, _, Tag, Msg, Extra, Match, Scheduler}) ->
+            {trace, Tag, Msg, Extra, Match, Scheduler};
         norm(Other) -> {bad, Other}.
         norm_extra({trace, _, Tag, Msg, Extra}) -> {trace, Tag, Msg, Extra};
         norm_extra(Other) -> {bad, Other}.
+        time_shape(Kind, Tracer) ->
+            ok = erl_tracer:trace(send, Tracer, other, Kind, #{timestamp => Kind}),
+            receive M -> norm_timestamp(M) end.
+        norm_timestamp({trace_ts, _, Tag, Msg, Stamp}) ->
+            {trace_ts, Tag, Msg, timestamp_shape(Stamp)};
+        norm_timestamp(Other) -> {bad, Other}.
+        timestamp_shape({A, B, C}) when is_integer(A), is_integer(B), is_integer(C) -> triple;
+        timestamp_shape({A, B}) when is_integer(A), is_integer(B) -> pair;
+        timestamp_shape(Value) when is_integer(Value) -> integer;
+        timestamp_shape(Other) -> {bad, Other}.
         "#,
     );
     assert_same(&dir, &erl, "nifdyn_tracer");

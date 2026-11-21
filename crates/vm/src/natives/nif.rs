@@ -1,4 +1,4 @@
-//! `erlang:load_nif/2`, dynamic `.so` bindings, and the static `erl_tracer` NIFs.
+//! `erlang:load_nif/2` and dynamic `.so` bindings.
 //!
 //! Dirty NIFs and dirty `enif_schedule_nif` continuations move the calling process
 //! to the dirty scheduler pools (see [`DirtyNifJob`]).
@@ -9,16 +9,12 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::{BifError, BifFn, Ctx, ProcessHeapHandle};
+use arinsal_bifs::{BifError, ProcessHeapHandle};
 use arinsal_sched::{Pid, RunCtx, Scheduler, SchedulerType};
-use arinsal_term::{
-    HeapAlloc, Term, TermBuilder, TermKind, VecHeap, exact_eq, from_owned, global_atoms,
-};
+use arinsal_term::{Term, TermBuilder, TermKind, VecHeap, from_owned};
 
-use crate::calls;
 use crate::process::Message;
 use crate::{Process, Vm, VmError};
 
@@ -43,20 +39,17 @@ const TRACER_FUNCTIONS: &[(&str, u8)] = &[
     ("enabled_ports", 3),
 ];
 
-struct CachedTracerCallbacks {
-    generation: u64,
-    callbacks: HashMap<(String, u8), NativeFn>,
-}
+type TracerCallbacks = HashMap<(String, u8), NativeFn>;
+type TracerNifCache = HashMap<String, TracerCallbacks>;
 
-static TRACER_CALLBACKS: OnceLock<Mutex<HashMap<String, CachedTracerCallbacks>>> = OnceLock::new();
+static TRACER_CALLBACKS: OnceLock<Mutex<TracerNifCache>> = OnceLock::new();
 
-fn tracer_callbacks() -> &'static Mutex<HashMap<String, CachedTracerCallbacks>> {
+fn tracer_callbacks() -> &'static Mutex<TracerNifCache> {
     TRACER_CALLBACKS.get_or_init(Default::default)
 }
 
-/// Drops cached callback pointers when new active code is published.
-// Port of erts/emulator/beam/code_ix.c:169 and erl_trace.c:3553-3596
-// (erts_tracer_nif_clear), OTP-29.1.1.
+/// Drops cached callback pointers before unloading a tracer NIF.
+// Port of erts/emulator/beam/erl_trace.c:3553-3596 (erts_tracer_nif_clear), OTP-29.1.1.
 pub(crate) fn invalidate_tracer_callbacks() {
     tracer_callbacks()
         .lock()
@@ -66,16 +59,13 @@ pub(crate) fn invalidate_tracer_callbacks() {
 
 fn tracer_callback(module_name: &str, function: &str, arity: u8) -> Option<NativeFn> {
     let code = crate::code_ix::global().active_tables();
-    let generation = code.generation;
     let key = module_name.to_owned();
     {
         let cache = tracer_callbacks()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(cached) = cache.get(&key)
-            && cached.generation == generation
-        {
-            return cached.callbacks.get(&(function.to_owned(), arity)).cloned();
+        if let Some(callbacks) = cache.get(&key) {
+            return callbacks.get(&(function.to_owned(), arity)).cloned();
         }
     }
 
@@ -107,35 +97,17 @@ fn tracer_callback(module_name: &str, function: &str, arity: u8) -> Option<Nativ
                 }),
             );
         }
-    } else if let Some(module) = current.and_then(|id| code.modules.get(id)) {
-        // erl_tracer is not yet a static NIF library (erl_tracer.c via erts_static_nif_tab):
-        // its callbacks are the bodies bind_tracer gave its entries.
-        let native_fns = crate::code_ix::global().native_fns();
-        for &(name, expected_arity) in TRACER_FUNCTIONS {
-            let Some(ordinal) = module.functions.iter().position(|(_, found, found_arity)| {
-                *found == name && *found_arity == expected_arity
-            }) else {
-                continue;
-            };
-            let Some(index) = module.nif_body(ordinal) else {
-                continue;
-            };
-            if let Some(callback) = native_fns.get(index as usize).cloned().flatten() {
-                callbacks.insert((name.to_owned(), expected_arity), callback);
-            }
-        }
+    }
+    if !callbacks.contains_key(&("trace".to_owned(), 5))
+        || !callbacks.contains_key(&("enabled".to_owned(), 3))
+    {
+        return None;
     }
     let selected = callbacks.get(&(function.to_owned(), arity)).cloned();
     tracer_callbacks()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .insert(
-            key,
-            CachedTracerCallbacks {
-                generation,
-                callbacks,
-            },
-        );
+        .insert(key, callbacks);
     selected
 }
 
@@ -261,8 +233,6 @@ pub(crate) struct NifBinding {
 /// What a `NativeBody` instruction runs: a Rust body or a NIF of a loaded library.
 #[derive(Clone)]
 pub(crate) enum NativeFn {
-    /// A loader-bound static NIF or BIF body.
-    Bif(BifFn),
     /// A function of a library loaded by `load_nif`.
     Nif(NifBinding),
 }
@@ -274,7 +244,6 @@ pub(crate) fn call_native(
     args: &[Term],
 ) -> Result<Term, BifError> {
     match native {
-        NativeFn::Bif(function) => calls::call_bif(heap, *function, args),
         NativeFn::Nif(binding) => binding.call(heap, args),
     }
 }
@@ -308,10 +277,46 @@ impl NifBinding {
         if args.len() != function.arity as usize {
             return Err(BifError::BADARG);
         }
-        // Port of erts/emulator/beam/erl_nif.c (erts_nif_call_function), OTP-29.1.1: a tracer
-        // callback is called directly with an environment of the calling process.
         let pid = thread_hub().and_then(|hub| hub.pid.to_term());
-        let value = function.call_with_pid(heap, args, pid);
+        // Port of erts/emulator/beam/emu/bif_instrs.tab:480-543 (call_nif: `fp = $Func`) and
+        // erl_nif.c:3437-3471 (static_schedule_dirty_nif), OTP-29.1.1: a dirty NIF's Func is
+        // static_schedule_dirty_* on a normal scheduler. The interpreter has no `call_nif`
+        // words to read `ep->func` from, so this is that wrapper: set the dirty psflg and
+        // `schedule(direct_fp)` with the NIF as `direct_fp`. A tracer callback (no scheduler)
+        // is called directly, as erts_nif_call_function does.
+        let value = match crate::natives::raw::process_from_heap(heap) {
+            Some(process) if process.runtime.is_some() => {
+                let mut reg = args.to_vec();
+                let current = CurrentNif {
+                    c_p: std::ptr::from_mut(process),
+                    reg: reg.as_mut_ptr(),
+                    reg_len: reg.len(),
+                    mod_nif: Arc::as_ptr(lib) as usize,
+                    dirty: None,
+                };
+                with_current_nif(current, || {
+                    if function.flags != 0 && !arinsal_sched::current_scheduler_type().is_dirty() {
+                        let flag = if function.flags == arinsal_nif::ERL_NIF_DIRTY_JOB_IO_BOUND {
+                            arinsal_sched::psflg::DIRTY_IO_PROC
+                        } else {
+                            arinsal_sched::psflg::DIRTY_CPU_PROC
+                        };
+                        bset_running_dirty_psflg(process, flag);
+                        let module = crate::atom_cache::put(lib.library.module_name());
+                        let func = crate::atom_cache::put(&function.name);
+                        schedule(function.fptr as usize, 0, (module, func), &reg)
+                    } else {
+                        lib.library.call(
+                            &mut process.heap,
+                            (function.fptr, current.reg, args.len()),
+                            pid,
+                            false,
+                        )
+                    }
+                })
+            }
+            _ => function.call_with_pid(heap, args, pid),
+        };
         nif_outcome(heap, value)
     }
 }
@@ -416,6 +421,11 @@ pub(crate) fn unload_instance(id: usize) {
         *libs = kept;
         released
     };
+    if !released.is_empty() {
+        // Port of erts/emulator/beam/erl_nif.c:5345 (erts_unload_nif), OTP-29.1.1:
+        // clear the per-module tracer callback pointers before releasing NIF stubs or refs.
+        invalidate_tracer_callbacks();
+    }
     for lib in released {
         // Port of erts/emulator/beam/erl_nif.c:5352 (erts_unload_nif: release_beam_stubs),
         // OTP-29.1.1.
@@ -525,16 +535,6 @@ impl Hub {
 /// This thread's hub, resolved to its current process.
 fn thread_hub() -> Option<Hub> {
     HUB.with(|hub| hub.borrow().as_ref().map(Hub::resolved))
-}
-
-/// The process this thread's scheduler runs, as an immediate pid term: erts' `enif_self` of
-/// the built-in `zstd` NIFs reads `esdp->current_process` instead of a per-slice store.
-pub(crate) fn scheduler_caller() -> Option<Term> {
-    HUB.with(|hub| {
-        hub.borrow()
-            .as_ref()
-            .and_then(|hub| hub.current_pid().to_term())
-    })
 }
 
 /// The hub of the most recent NIF caller: NIF-created threads and the poller have no
@@ -946,10 +946,16 @@ fn nif_outcome(heap: &arinsal_term::ProcessHeap, value: Term) -> Result<Term, Bi
     if !value.is_non_value() {
         return Ok(value);
     }
-    Err(match heap.abi.exc.freason {
-        arinsal_term::exc::EXC_BADARG => BifError::BADARG,
-        _ => BifError::Error(crate::native_hooks::from_raw(heap.abi.exc.fvalue)),
-    })
+    // Port of erts/emulator/beam/emu/bif_instrs.tab (nif_bif.epilogue) and
+    // jit/arm/instr_bif.cpp:676-700 (emit_bif_nif_epilogue): TRAP is a context switch, not
+    // an exception. `decode_failure` leaves it as `None` the same way.
+    match heap.abi.exc.freason {
+        arinsal_term::exc::TRAP => Ok(value),
+        arinsal_term::exc::EXC_BADARG => Err(BifError::BADARG),
+        _ => Err(BifError::Error(crate::native_hooks::from_raw(
+            heap.abi.exc.fvalue,
+        ))),
+    }
 }
 
 /// `nfunc_cleanup_nif_mod`: drop the wrapper's `dynlib_refc` reference to its library.
@@ -984,9 +990,7 @@ fn current_proc<'a>() -> Option<&'a mut Process> {
 /// `erts_atomic32_read_bset_nob(&proc->state, DIRTY_CPU_PROC | DIRTY_IO_PROC, flag)` on the
 /// state word of the process running on this normal scheduler.
 pub(crate) fn bset_running_dirty_psflg(c_p: &mut Process, flag: u32) {
-    arinsal_sched::erts_proc_sched_data(c_p, |_, esdp| {
-        arinsal_sched::RunCtx::with_current(esdp, |ctx| bset_dirty_bits(ctx.proc_state(), flag))
-    });
+    crate::natives::raw::bset_proc_dirty_psflg(c_p, flag);
 }
 
 /// `erts_schedule_dirty_sys_execution(c_p)` for the currently executing process.
@@ -1334,7 +1338,7 @@ impl DirtyNifJob {
         };
         shadow.abi.exc.freason = 0;
         shadow.abi.exc.fvalue = crate::native_hooks::raw(Term::NIL);
-        shadow.abi.exc.ftrace = crate::native_hooks::raw(Term::NIL);
+        shadow.abi.ftrace = crate::native_hooks::raw(Term::NIL);
         let mut reg = vec![Term::NIL; MAX_ARG as usize + 1];
         let pid = thread_hub().and_then(|hub| hub.pid.to_term());
         let current = CurrentNif {
@@ -1713,12 +1717,8 @@ fn finish_stubs(
 /// The stub of `function`, whose native code begins at the `ErtsCodeInfo` `ci`.
 // Port of erts/emulator/beam/erl_nif.c:4890-4938 (`stub->info = *ci` and
 // beamasm_emit_call_nif with static_schedule_dirty_{io,cpu}_nif for a dirty NIF), OTP-29.1.1.
-fn beam_stub(
-    ci: usize,
-    lib: &Arc<ModuleNif>,
-    function: &arinsal_nif::NifFunction,
-) -> Result<Box<ErtsNifBeamStub>, VmError> {
-    let (normal_fptr, dirty_fptr) = match function.flags {
+fn call_nif_fptrs(function: &arinsal_nif::NifFunction) -> (usize, usize) {
+    match function.flags {
         0 => (function.fptr as usize, 0),
         arinsal_nif::ERL_NIF_DIRTY_JOB_IO_BOUND => (
             static_schedule_dirty_io_nif as *const () as usize,
@@ -1728,7 +1728,15 @@ fn beam_stub(
             static_schedule_dirty_cpu_nif as *const () as usize,
             function.fptr as usize,
         ),
-    };
+    }
+}
+
+fn beam_stub(
+    ci: usize,
+    lib: &Arc<ModuleNif>,
+    function: &arinsal_nif::NifFunction,
+) -> Result<Box<ErtsNifBeamStub>, VmError> {
+    let (normal_fptr, dirty_fptr) = call_nif_fptrs(function);
     let mut stub = Box::new(ErtsNifBeamStub {
         code_info_ptr: ci,
         info: [0; FUNC_INFO_BYTES + NIF_STUB_CODE_BYTES],
@@ -1746,8 +1754,10 @@ fn beam_stub(
 // Port of erts/emulator/beam/code_ix.c:558-575 (erts_schedule_code_barrier, scheduled as a
 // thread progress later op), OTP-29.1.1. Without schedulers (`Vm::eval`) nothing else runs
 // code, so the function runs at once.
-fn erts_schedule_code_barrier(lib: &ModuleNif, later_function: fn(*mut ()), size: usize) {
-    let later_data = lib as *const ModuleNif as *mut ();
+fn erts_schedule_code_barrier(lib: &Arc<ModuleNif>, later_function: fn(*mut ()), size: usize) {
+    // `erts_load_nif` holds a `refc` reference for the pending finisher; an `Arc` owns the
+    // same lifetime while the code barrier carries its raw data pointer.
+    let later_data = Arc::into_raw(Arc::clone(lib)) as *mut ();
     match lib.scheduler.upgrade() {
         Some(scheduler) if size == 0 => crate::code_ix::erts_schedule_code_barrier(
             &scheduler,
@@ -1770,7 +1780,7 @@ fn erts_schedule_code_barrier(lib: &ModuleNif, later_function: fn(*mut ()), size
 /// breakpoint trampoline.
 // Port of erts/emulator/beam/erl_nif.c:5124-5203 (load_nif_1st_finisher), OTP-29.1.1.
 fn load_nif_1st_finisher(data: *mut ()) {
-    let lib = crate::code_ix::later_data::<ModuleNif>(data);
+    let lib = crate::natives::raw::nif_mod_from_code_barrier(data);
     let fin = lib
         .finish
         .lock()
@@ -1789,14 +1799,14 @@ fn load_nif_1st_finisher(data: *mut ()) {
     // Unloaded: the Arc of the later op is the reference erts drops with deref_nifmod.
     if !unloaded {
         // The `call_nif` code is visible before the breakpoints are disabled.
-        erts_schedule_code_barrier(lib, load_nif_2nd_finisher, 0);
+        erts_schedule_code_barrier(&lib, load_nif_2nd_finisher, 0);
     }
 }
 
 /// Clears the `call_nif_early` breakpoint flag of every function.
 // Port of erts/emulator/beam/erl_nif.c:5205-5275 (load_nif_2nd_finisher), OTP-29.1.1.
 fn load_nif_2nd_finisher(data: *mut ()) {
-    let lib = crate::code_ix::later_data::<ModuleNif>(data);
+    let lib = crate::natives::raw::nif_mod_from_code_barrier(data);
     let fin = lib
         .finish
         .lock()
@@ -1817,14 +1827,14 @@ fn load_nif_2nd_finisher(data: *mut ()) {
         // of `sizeof_ErtsNifFinish`), OTP-29.1.1.
         let bytes =
             std::mem::size_of::<ErtsNifFinish>() + nstubs * std::mem::size_of::<ErtsNifBeamStub>();
-        erts_schedule_code_barrier(lib, load_nif_3rd_finisher, bytes);
+        erts_schedule_code_barrier(&lib, load_nif_3rd_finisher, bytes);
     }
 }
 
 // Port of erts/emulator/beam/erl_nif.c:5277-5283 (load_nif_3rd_finisher), OTP-29.1.1.
 fn load_nif_3rd_finisher(data: *mut ()) {
-    let lib = crate::code_ix::later_data::<ModuleNif>(data);
-    release_beam_stubs(lib);
+    let lib = crate::natives::raw::nif_mod_from_code_barrier(data);
+    release_beam_stubs(&lib);
 }
 
 /// Erases the stubs of `lib` from the call table and frees them.
@@ -1873,30 +1883,6 @@ fn native_version(module_id: usize) -> Option<Arc<crate::beamasm_integration::Co
         .and_then(|meta| meta.beamasm.clone())
 }
 
-fn bind_tracer(module_id: usize) -> Result<(), VmError> {
-    let module = Arc::clone(&code_tables(erts_active_code_ix()).modules[module_id]);
-    let find = |wanted: &str, wanted_arity: u8| {
-        module.functions.iter().find_map(|(entry, name, arity)| {
-            (*name == wanted && *arity == wanted_arity).then_some(*entry)
-        })
-    };
-    let (Some(enabled), Some(trace)) = (find("enabled", 3), find("trace", 5)) else {
-        return Err(VmError::Unsupported(
-            "erl_tracer enabled/3 or trace/5 is missing".into(),
-        ));
-    };
-    // The tracer callbacks of the trace delivery are these entries; native erl_tracer code is
-    // not bound until erl_tracer.c is a static NIF library with ErlNifFunc entries.
-    for (entry, body) in [
-        (enabled, tracer_enabled as BifFn),
-        (trace, tracer_trace as BifFn),
-    ] {
-        let index = push_native(NativeFn::Bif(body))?;
-        patch_native(&module, entry, index)?;
-    }
-    Ok(())
-}
-
 /// `ErtsStaticNif`: a NIF library linked into the executable.
 // Port of erts/emulator/beam/erl_nif.c:5311-5331 (static_nifs_init, is_static_nif_module) and
 // the `erts_static_nif_tab` the build generates (erts/emulator/utils/make_driver_tab),
@@ -1908,7 +1894,7 @@ struct ErtsStaticNif {
 }
 
 /// `erts_static_nif_tab`.
-static ERTS_STATIC_NIF_TAB: [ErtsStaticNif; 6] = [
+static ERTS_STATIC_NIF_TAB: [ErtsStaticNif; 8] = [
     ErtsStaticNif {
         nif_init: arinsal_nif_file::prim_file_nif_init,
         taint: false,
@@ -1931,6 +1917,14 @@ static ERTS_STATIC_NIF_TAB: [ErtsStaticNif; 6] = [
     },
     ErtsStaticNif {
         nif_init: arinsal_nif_socket::prim_net_nif_init,
+        taint: false,
+    },
+    ErtsStaticNif {
+        nif_init: arinsal_nif_zlib::zstd_nif_init,
+        taint: false,
+    },
+    ErtsStaticNif {
+        nif_init: arinsal_nif_tracer::erl_tracer_nif_init,
         taint: false,
     },
 ];
@@ -1994,18 +1988,6 @@ fn load_image(
         .map_or_else(Weak::new, Arc::downgrade);
     install_stubs(caller_id, library, &binds, scheduler)?;
     Ok(Term::atom(arinsal_term::atoms::OK))
-}
-
-/// Run the atom side of a static NIF library's `load` callback.
-// Port of erts/emulator/beam/erl_nif.c:4980-4982 (erts_load_nif calling the
-// library's load callback), OTP-29.1.1.
-fn intern_load_atoms(module: &str) -> Result<(), VmError> {
-    for name in super::nif_load_atoms::load_atoms(module) {
-        global_atoms()
-            .intern(name)
-            .map_err(|_| VmError::Unsupported("atom table full".into()))?;
-    }
-    Ok(())
 }
 
 /// Loads the NIF library `filename` for the module whose code `i` is in.
@@ -2114,281 +2096,16 @@ pub(crate) fn erts_load_nif(
         }
         return Ok(term);
     }
-    let loaded = match caller.as_str() {
-        "zstd" => {
-            intern_load_atoms(&caller)?;
-            Term::atom(arinsal_term::atoms::OK)
-        }
-        "erl_tracer" => {
-            bind_tracer(caller_id)?;
-            intern_load_atoms(&caller)?;
-            Term::atom(arinsal_term::atoms::OK)
-        }
-        _ => {
-            let term = load_dynamic(process, (caller_id, prev_id), &caller, &bytes, info)?;
-            if term != Term::atom(arinsal_term::atoms::OK) {
-                return Ok(term);
-            }
-            crate::ddll::add_taint(&caller);
-            term
-        }
-    };
+    let loaded = load_dynamic(process, (caller_id, prev_id), &caller, &bytes, info)?;
+    if loaded != Term::atom(arinsal_term::atoms::OK) {
+        return Ok(loaded);
+    }
+    crate::ddll::add_taint(&caller);
     if loaded == Term::atom(arinsal_term::atoms::OK) {
         let key = crate::load::nif_key(&caller, caller_id);
         publish(&key);
     }
     Ok(loaded)
-}
-
-fn state_alive(process: &Process, state: Term) -> Option<bool> {
-    if let Some(pid) = Pid::from_term(state) {
-        let runtime = process.runtime.as_ref()?;
-        return Some(runtime.scheduler().ok()?.lookup(pid));
-    }
-    if let Some(id) = state.as_port() {
-        let runtime = process.runtime.as_ref()?;
-        return Some(runtime.ports.contains(id));
-    }
-    None
-}
-
-fn enabled_term(default_remove: bool, alive: Option<bool>, same: bool) -> Term {
-    let default = Term::atom(if default_remove {
-        arinsal_term::atoms::REMOVE
-    } else {
-        arinsal_term::atoms::DISCARD
-    });
-    if alive == Some(true) && !same {
-        Term::atom(arinsal_term::atoms::TRACE)
-    } else if alive == Some(true) && same {
-        Term::atom(arinsal_term::atoms::DISCARD)
-    } else {
-        default
-    }
-}
-
-fn tracer_enabled_term(args: &[Term], alive: Option<bool>) -> Term {
-    let default_remove = exact_eq(args[0], Term::atom(arinsal_term::atoms::TRACE_STATUS));
-    let same = exact_eq(args[1], args[2]);
-    enabled_term(default_remove, alive, same)
-}
-
-fn tracer_enabled(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    let _ = ctx;
-    if args.len() != 3 {
-        return Err(BifError::BADARG);
-    }
-    let alive = (|| {
-        let hub = thread_hub()?;
-        let scheduler = hub.scheduler.upgrade()?;
-        if let Some(pid) = Pid::from_term(args[1]) {
-            return Some(scheduler.lookup(pid));
-        }
-        if args[1].as_port().is_some() {
-            return Some(false);
-        }
-        None
-    })();
-    Ok(tracer_enabled_term(args, alive))
-}
-
-fn small_or_zero(value: i64) -> Term {
-    Term::small(value).unwrap_or_else(|| Term::small(0).expect("zero"))
-}
-
-fn monotonic_ns() -> i64 {
-    static BASE: OnceLock<std::time::Instant> = OnceLock::new();
-    let base = BASE.get_or_init(std::time::Instant::now);
-    i64::try_from(base.elapsed().as_nanos()).unwrap_or(i64::MAX)
-}
-
-fn timestamp_term<H: HeapAlloc>(heap: &mut H, kind: Term) -> Option<Term> {
-    let mut builder = TermBuilder::new(heap);
-    if exact_eq(kind, Term::atom(arinsal_term::atoms::MONOTONIC)) {
-        return Some(small_or_zero(monotonic_ns()));
-    }
-    if exact_eq(kind, Term::atom(arinsal_term::atoms::STRICT_MONOTONIC)) {
-        static UNIQUE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
-        let unique = UNIQUE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return builder
-            .tuple(&[small_or_zero(monotonic_ns()), small_or_zero(unique)])
-            .ok();
-    }
-    if exact_eq(kind, Term::atom(arinsal_term::atoms::TIMESTAMP)) {
-        let micros = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_micros())
-            .unwrap_or(0);
-        let mega = (micros / 1_000_000) / 1_000_000;
-        let sec = (micros / 1_000_000) % 1_000_000;
-        let micro = micros % 1_000_000;
-        return builder
-            .tuple(&[
-                small_or_zero(mega as i64),
-                small_or_zero(sec as i64),
-                small_or_zero(micro as i64),
-            ])
-            .ok();
-    }
-    if exact_eq(kind, Term::atom(arinsal_term::atoms::CPU_TIMESTAMP)) {
-        return Some(small_or_zero(monotonic_ns()));
-    }
-    None
-}
-
-fn map_value(map: Term, key: &str) -> Option<Term> {
-    arinsal_maps::get(map, crate::atom_cache::put(key))
-        .ok()
-        .flatten()
-}
-
-/// Build the trace tuple from `erl_tracer_nif.c` `trace/5`. `None` means do not send.
-fn build_trace<H: HeapAlloc>(heap: &mut H, args: &[Term]) -> Option<Term> {
-    let opts = args[4];
-    let opts_sz = arinsal_maps::size(opts).unwrap_or(0);
-    let mut parts = Vec::new();
-    if opts_sz > 0
-        && let Some(extra) = map_value(opts, "extra")
-    {
-        parts.extend([
-            Term::atom(arinsal_term::atoms::TRACE),
-            args[2],
-            args[0],
-            args[3],
-            extra,
-        ]);
-    } else if exact_eq(args[0], Term::atom(arinsal_term::atoms::SEQ_TRACE)) {
-        parts.extend([Term::atom(arinsal_term::atoms::SEQ_TRACE), args[2], args[3]]);
-    } else {
-        parts.extend([
-            Term::atom(arinsal_term::atoms::TRACE),
-            args[2],
-            args[0],
-            args[3],
-        ]);
-    }
-    if opts_sz > 0
-        && let Some(value) = map_value(opts, "match_spec_result")
-    {
-        parts.push(value);
-    }
-    if opts_sz > 0
-        && let Some(value) = map_value(opts, "scheduler_id")
-    {
-        parts.push(value);
-    }
-    if opts_sz > 0
-        && let Some(kind) = map_value(opts, "timestamp")
-    {
-        let stamp = timestamp_term(heap, kind)?;
-        parts.push(stamp);
-        if exact_eq(parts[0], Term::atom(arinsal_term::atoms::TRACE)) {
-            parts[0] = crate::atom_cache::put("trace_ts");
-        }
-    }
-    TermBuilder::new(heap).tuple(&parts).ok()
-}
-
-fn deliver_trace(process: &mut Process, _ctx: &mut RunCtx<'_, crate::Process>, args: &[Term]) {
-    let message = {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
-        build_trace(&mut heap, args)
-    };
-    let Some(message) = message else {
-        return;
-    };
-    if Pid::from_term(args[1]).is_some() {
-        let _ = process.send_message(args[1], message);
-        return;
-    }
-    if args[1].as_port().is_some() {
-        let _ = crate::port::trace_command(process, args[1], message);
-    }
-}
-
-struct HeapAdapter<'a, H: HeapAlloc + ?Sized>(&'a mut H);
-
-impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapAdapter<'_, H> {
-    fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        self.0.alloc(words)
-    }
-    fn retain_binary(&mut self, binary: std::sync::Arc<arinsal_term::RefcBinary>) {
-        self.0.retain_binary(binary);
-    }
-    fn link_bin_ref(
-        &mut self,
-        bin_ref: *mut u64,
-        writable: bool,
-        overhead_words: u64,
-        owner: Option<arinsal_term::OwnedBinaryRef>,
-    ) {
-        HeapAlloc::link_bin_ref(self.0, bin_ref, writable, overhead_words, owner)
-    }
-    fn retain_writable_binary(&mut self, binary: std::sync::Arc<arinsal_term::WritableBinary>) {
-        self.0.retain_writable_binary(binary)
-    }
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        binary: std::sync::Arc<arinsal_term::WritableBinary>,
-        apparent_size_bits: usize,
-    ) {
-        self.0
-            .retain_writable_binary_with_apparent_size(binary, apparent_size_bits)
-    }
-    fn add_bin_vheap(&mut self, words: u64) {
-        self.0.add_bin_vheap(words)
-    }
-    fn update_writable_binary_overhead(
-        &mut self,
-        source: Term,
-        old_size_bits: usize,
-        new_size_bits: usize,
-    ) {
-        self.0
-            .update_writable_binary_overhead(source, old_size_bits, new_size_bits)
-    }
-    fn supports_writable_binary(&self) -> bool {
-        self.0.supports_writable_binary()
-    }
-    fn link_external_binary(
-        &mut self,
-        bin_ref: *mut u64,
-        binary: std::sync::Arc<arinsal_term::ExternalBinary>,
-    ) {
-        self.0.link_external_binary(bin_ref, binary)
-    }
-    fn supports_external_binary(&self) -> bool {
-        self.0.supports_external_binary()
-    }
-    fn link_node(&mut self, thing: *mut u64, node: arinsal_term::Node) {
-        self.0.link_node(thing, node);
-    }
-    fn link_magic_ref(&mut self, thing: *mut u64, owner: arinsal_term::MagicBin) {
-        self.0.link_magic_ref(thing, owner)
-    }
-    fn supports_magic(&self) -> bool {
-        self.0.supports_magic()
-    }
-}
-
-fn tracer_trace(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    if args.len() != 5 {
-        return Err(BifError::BADARG);
-    }
-    if Pid::from_term(args[1]).is_none() && args[1].as_port().is_none() {
-        return Ok(Term::atom(arinsal_term::atoms::OK));
-    }
-    let Some(message) = build_trace(&mut HeapAdapter(&mut ctx.heap), args) else {
-        return Ok(Term::atom(arinsal_term::atoms::OK));
-    };
-    if let Some(pid) = Pid::from_term(args[1])
-        && let Some(hub) = thread_hub()
-        && let Some(scheduler) = hub.scheduler.upgrade()
-        && let Ok(envelope) = Message::copy_from(message)
-    {
-        let _ = scheduler.send(hub.pid, pid, envelope);
-    }
-    Ok(Term::atom(arinsal_term::atoms::OK))
 }
 
 #[inline(never)]
@@ -2739,7 +2456,6 @@ fn nif_port_command_hook(from: Option<Term>, port: Term, data: Term) -> bool {
 
 /// Scheduler-path natives in this family that always handle the MFA.
 ///
-/// `erl_tracer` stays out of the table because its entry points are conditional.
 /// `nif_error` of any other arity still falls through to [`call`].
 pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] = &[("erlang", "load_nif", 2)];
 
@@ -2785,7 +2501,7 @@ fn load_nif_bif_error(process: &mut Process) -> Result<Term, VmError> {
     )
 }
 
-/// Dispatches `load_nif`, dynamic NIF entry, and `erl_tracer` on the scheduler.
+/// Dispatches `load_nif` and dynamic NIF entries on the scheduler.
 pub(crate) fn call(
     vm: &mut Vm,
     process: &mut Process,
@@ -2811,29 +2527,5 @@ fn call_values(
     if let Some(handle) = handler(module, function, args.len() as u8) {
         return Some(handle(vm, process, ctx, args));
     }
-    if module == "erl_tracer"
-        && code_tables(erts_active_code_ix())
-            .loaded_nifs
-            .iter()
-            .any(|key| key.starts_with("erl_tracer#"))
-    {
-        if function == "enabled" && args.len() == 3 {
-            return Some(Ok(tracer_enabled_term(args, state_alive(process, args[1]))));
-        }
-        if function == "trace" && args.len() == 5 {
-            if Pid::from_term(args[1]).is_none() && args[1].as_port().is_none() {
-                return Some(Ok(Term::atom(arinsal_term::atoms::OK)));
-            }
-            deliver_trace(process, ctx, args);
-            return Some(Ok(Term::atom(arinsal_term::atoms::OK)));
-        }
-    }
     None
-}
-
-pub(crate) fn lookup(module: &str, function: &str, arity: u8) -> Option<BifFn> {
-    match module {
-        "zstd" => arinsal_nif_zlib::lookup(module, function, arity),
-        _ => None,
-    }
 }

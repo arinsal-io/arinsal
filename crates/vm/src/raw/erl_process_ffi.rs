@@ -5,6 +5,7 @@
 // erts_continue_exit_process), OTP-29.1.1.
 
 use arinsal_beamasm::ProcessHeader;
+use std::sync::atomic::AtomicU64;
 
 /// `Process *erts_schedule(ErtsSchedulerData *esdp, Process *p, int calls)`: schedule out `p`
 /// (its slice used `calls` reductions; NULL in the first call) and return the next process to
@@ -87,3 +88,36 @@ pub extern "C" fn erts_continue_exit_process(c_p: *mut ProcessHeader) {
     .flatten()
     .expect("erts_continue_exit_process: called from the process's native slice");
 }
+
+/// `Uint64 erts_timestamp_millis(void)`, called by the generated `schedule_next` to take the
+/// long_schedule `start_time`.
+// Port of erts/emulator/beam/utils.c:3372 (erts_timestamp_millis), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn erts_timestamp_millis() -> u64 {
+    crate::natives::erts_debug::erts_timestamp_millis()
+}
+
+/// `void check_monitor_long_schedule(Process *c_p, Uint64 start_time, ErtsCodePtr
+/// start_time_i)`, called by the generated `schedule_next` before `erts_schedule` when the
+/// slice took a `start_time`.
+// Port of erts/emulator/beam/beam_common.c:347 (check_monitor_long_schedule), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn check_monitor_long_schedule(
+    c_p: *mut ProcessHeader,
+    start_time: u64,
+    start_time_i: usize,
+) {
+    let process = crate::native_hooks::process_from_header(c_p)
+        .expect("check_monitor_long_schedule: c_p is the process scheduled out");
+    let i = process.native_header().i as usize;
+    crate::natives::erts_debug::check_monitor_long_schedule(process, start_time, start_time_i, i);
+}
+
+/// `Uint erts_system_monitor_long_schedule`: the lowest `long_schedule` limit (ms) of the
+/// system monitor sessions, 0 when none monitors it. The generated `schedule_next` reads it
+/// by address to decide whether to take `start_time`.
+// Port of erts/emulator/beam/erl_process.c:433 (erts_system_monitor_long_schedule),
+// OTP-29.1.1.
+#[allow(non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static erts_system_monitor_long_schedule: AtomicU64 = AtomicU64::new(0);

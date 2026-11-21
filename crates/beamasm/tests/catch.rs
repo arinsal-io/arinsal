@@ -437,7 +437,7 @@ extern "C" fn raw_raise_for_test(
         };
         header.exc.freason = freason & !arinsal_beamasm::exc::EXF_SAVETRACE;
         header.exc.fvalue = value;
-        header.exc.ftrace = trace;
+        header.ftrace = trace;
         0
     })
 }
@@ -460,7 +460,7 @@ fn native_raw_raise() {
         arinsal_beamasm::exc::EXC_EXIT & !arinsal_beamasm::exc::EXF_SAVETRACE
     );
     assert_eq!(header.exc.fvalue, 12);
-    assert_eq!(header.exc.ftrace, 0x3b);
+    assert_eq!(header.ftrace, 0x3b);
 }
 
 // Port of erts/emulator/beam/beam_common.c:1148-1178 (raw_raise): an invalid class leaves

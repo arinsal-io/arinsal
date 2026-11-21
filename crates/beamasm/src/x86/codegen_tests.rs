@@ -211,12 +211,6 @@ fn module_code_lines(lines: &[String], op_name: &str, code_offset: usize) -> Vec
                 .strip_prefix(".dq ")
                 .map(|value| format!(".quad {value}"))
                 .unwrap_or(line);
-            // Native record headers use different immediate tag bits in the two term layouts.
-            let line = match line.as_str() {
-                "and al, 63" => "and al, 252".to_owned(),
-                "cmp al, 28" => "cmp al, 60".to_owned(),
-                _ => line,
-            };
             let line = if let Some((op, value)) = line.split_once(", ")
                 && op.starts_with("mov ")
                 && value

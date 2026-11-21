@@ -2092,6 +2092,7 @@ pub(crate) fn list_to_ref(process: &mut Process, chars: Term) -> Result<Term, Vm
 /// `erts_internal` entries are BIFs, so the `erlang` wrappers stay in BEAM.
 pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] = &[
     // `i_hibernate` is an OTP instruction, not an Erlang wrapper interception.
+    // `hibernate/3` is `bif_table[].f` (`natives/bif.rs` `hibernate_3`).
     ("erlang", "hibernate", 0),
 ];
 
@@ -2878,7 +2879,7 @@ pub(crate) fn call(
 }
 
 fn call_values(
-    vm: &mut Vm,
+    _vm: &mut Vm,
     process: &mut Process,
     _ctx: &mut RunCtx<'_, crate::Process>,
     module: &str,
@@ -2901,7 +2902,7 @@ fn call_values(
         return None;
     }
     Some(match (function, args) {
-        ("hibernate", []) if module == "erlang" => hibernate_zero(vm, process),
+        ("hibernate", []) if module == "erlang" => hibernate_zero(process),
         _ => {
             debug_assert!(
                 !super::listed(IMPLEMENTED, "erlang", function, args.len() as u8)
@@ -2934,7 +2935,7 @@ pub(crate) fn save_calls_flag(
 }
 
 // OTP-29.1.1 `erts/emulator/beam/ops.tab` lowers `hibernate/0` to `i_hibernate`.
-fn hibernate_zero(_vm: &Vm, process: &mut Process) -> Result<Term, VmError> {
+fn hibernate_zero(process: &mut Process) -> Result<Term, VmError> {
     if process.runtime.is_none() {
         return Err(VmError::Unsupported(
             "hibernate requires a scheduler".into(),

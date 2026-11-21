@@ -19,9 +19,12 @@ pub(crate) fn erts_gc_after_bif_call_lhf(
     // `if (!p->mbuf) live_hf_end = ERTS_INVALID_HFRAG_PTR` is applied where the collection
     // takes the mark (ProcessHeap::take_live_hf_end).
     p.heap.set_live_hf_end(live_hf_end);
-    if !p.heap.gc_enabled() {
-        // The first trap with collection disabled saves live_hf_end in `c_p->live_hf_end`.
-        if result == THE_NON_VALUE && p.heap.abi.exc.freason == exc::TRAP {
+    // Port of erl_gc.c:428-445: `if (p->flags & (F_HIBERNATE_SCHED | F_DISABLE_GC))`.
+    // Hibernate must not be followed by an ordinary GC; F_DISABLE_GC still books live_hf_end
+    // on the first trap.
+    let gc_disabled = !p.heap.gc_enabled();
+    if p.hibernate_sched() || gc_disabled {
+        if gc_disabled && result == THE_NON_VALUE && p.heap.abi.exc.freason == exc::TRAP {
             p.heap.save_live_frags_mark();
         }
         return result;

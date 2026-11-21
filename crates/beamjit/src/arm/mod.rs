@@ -169,10 +169,6 @@ pub trait ModuleEnv {
     /// instruction calls through `call_light_bif_shared`. It exists once the BIFs are installed
     /// (install_bifs), so every environment has one.
     fn send_export_entry(&self) -> usize;
-    /// Resolve a loader-patched NIF body to its native runtime trampoline.
-    fn native_body(&self, _name: &str, _arity: u8) -> Option<(usize, usize)> {
-        None
-    }
     /// Runtime helper that reads the process dictionary with exact key equality.
     fn process_dictionary_get_helper(&self) -> usize {
         0
@@ -1531,9 +1527,6 @@ impl OpView<'_> {
 struct CurrentFunction {
     name: &'static str,
     arity: u8,
-    /// Its body is a native stub: the rest of its operations are not emitted.
-    skip: bool,
-    native_body: Option<(usize, usize)>,
 }
 
 /// The module assembler as the receiver of `load_code`: the functions are emitted one after
@@ -1560,12 +1553,7 @@ impl<E: ModuleEnv> ModuleCompiler<'_, E> {
             atom: 0,
             nif_stub: false,
         });
-        self.current = Some(CurrentFunction {
-            name: "",
-            arity: 0,
-            skip: false,
-            native_body: None,
-        });
+        self.current = Some(CurrentFunction { name: "", arity: 0 });
     }
 
     /// `i_func_info` names the function that `begin_function` started.
@@ -1588,13 +1576,7 @@ impl<E: ModuleEnv> ModuleCompiler<'_, E> {
         function.arity = arity;
         function.atom = *atom;
         self.assembler.name_dump_function(name, arity);
-        let native_body = self.env.native_body(name, arity);
-        self.current = Some(CurrentFunction {
-            name,
-            arity,
-            skip: false,
-            native_body,
-        });
+        self.current = Some(CurrentFunction { name, arity });
         Ok(())
     }
 }
@@ -1632,9 +1614,6 @@ impl<E: ModuleEnv> OpSink for ModuleCompiler<'_, E> {
             self.on_load = self.compiled.len().checked_sub(1);
         }
 
-        // Veneers are flushed before every function, whether it is emitted or not, so they
-        // never land in a prologue (ops.tab: i_flush_stubs).
-        let flush = id == erts_tables::GENOP_I_FLUSH_STUBS_0;
         let Self {
             assembler,
             current,
@@ -1642,10 +1621,9 @@ impl<E: ModuleEnv> OpSink for ModuleCompiler<'_, E> {
             env,
             ..
         } = self;
-        let (name, arity, native_body) = match current.as_ref() {
-            Some(function) if function.skip && !flush => return Ok(()),
-            Some(function) => (function.name, function.arity, function.native_body),
-            None => ("<module>", 0, None),
+        let (name, arity) = match current.as_ref() {
+            Some(function) => (function.name, function.arity),
+            None => ("<module>", 0),
         };
         let dynamic_literals_before = env.dynamic_literal_count();
         let dump_enabled = assembler.dump_enabled();
@@ -1654,22 +1632,8 @@ impl<E: ModuleEnv> OpSink for ModuleCompiler<'_, E> {
         } else {
             0
         };
-        let mut ends_function = false;
-        // A statically known NIF function ends with its call-NIF body (instr_bif.cpp:863).
-        if let Some((identity, helper)) =
-            native_body.filter(|_| id == erts_tables::GENOP_NIF_START_0)
-        {
-            assembler
-                .check_pending_stubs()
-                .map_err(|e| format!("{e:?}"))?;
-            assembler
-                .emit_native_body(identity, helper, usize::from(arity))
-                .map_err(|error| format!("{name}/{arity}: nif_start: {error:?}"))?;
-            ends_function = true;
-        } else {
-            dispatch_specific_op(specific, assembler, &view, beam, *env, name, arity)
-                .map_err(|error| describe(&view, &error))?;
-        }
+        dispatch_specific_op(specific, assembler, &view, beam, *env, name, arity)
+            .map_err(|error| describe(&view, &error))?;
         for dynamic_index in dynamic_literals_before..env.dynamic_literal_count() {
             let index = !(dynamic_index as i64);
             let word = env.literal(beam, index)?;
@@ -1682,9 +1646,6 @@ impl<E: ModuleEnv> OpSink for ModuleCompiler<'_, E> {
                 start,
                 end,
             );
-        }
-        if ends_function && let Some(function) = current.as_mut() {
-            function.skip = true;
         }
         Ok(())
     }

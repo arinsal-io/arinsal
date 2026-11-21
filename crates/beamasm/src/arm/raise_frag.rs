@@ -24,11 +24,11 @@ const XREG0: Gpr = Gpr::x(25);
 const XREG1: Gpr = Gpr::x(26);
 const VALUE: Gpr = Gpr::x(26);
 const TRACE: Gpr = Gpr::x(27);
-const PROCESS_FREASON: u32 = 40;
-const PROCESS_FVALUE: u32 = 48;
-const PROCESS_FTRACE: u32 = 56;
-const PROCESS_CURRENT: u32 = 88;
-const PROCESS_HTOP_STOP: u32 = 8;
+const PROCESS_FREASON: u32 = crate::common::process::FREASON as u32;
+const PROCESS_FVALUE: u32 = crate::common::process::FVALUE as u32;
+const PROCESS_FTRACE: u32 = crate::common::process::FTRACE as u32;
+const PROCESS_CURRENT: u32 = crate::common::process::CURRENT as u32;
+const PROCESS_HTOP_STOP: u32 = crate::common::process::STOP as u32;
 const NATIVE_ERROR_PC_SLOT: u32 = crate::arm::beam_asm::tmp_mem_ref(6);
 const SCHEDULER_RETURN_SLOT: u32 = crate::arm::beam_asm::tmp_mem_ref(4);
 
@@ -499,7 +499,7 @@ fn leave_runtime_frame(code: &mut CodeBuffer) -> Result<(), BufferError> {
 const LENGTH_UPDATE: Update = Update::REDUCTIONS.union(Update::X_REGS);
 const TMP_MEM1: u32 = crate::arm::beam_asm::tmp_mem_ref(0);
 const TMP_MEM2: u32 = crate::arm::beam_asm::tmp_mem_ref(1);
-const PROCESS_ARITY: u16 = 80;
+const PROCESS_ARITY: u16 = crate::common::process::ARITY as u16;
 
 /// ARG2 = live registers, ARG3 = entry address; the result is returned in ARG1. Binds no
 /// label of its own except `fail`'s callers: the error path is the caller's `fail`.

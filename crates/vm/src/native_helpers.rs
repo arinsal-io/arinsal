@@ -34,231 +34,6 @@ pub extern "C" fn get_on_load_address(header: *mut ProcessHeader, module_raw: u6
     }
 }
 
-struct StaticNif {
-    module: String,
-    function: String,
-    arity: u8,
-    entry: arinsal_bifs::BifFn,
-}
-
-fn static_nifs() -> &'static std::sync::Mutex<std::collections::HashMap<usize, StaticNif>> {
-    static NIFS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<usize, StaticNif>>,
-    > = std::sync::OnceLock::new();
-    NIFS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-#[cfg(target_arch = "aarch64")]
-static NEXT_STATIC_NIF: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn register_static_nif(
-    module: String,
-    function: String,
-    arity: u8,
-    entry: arinsal_bifs::BifFn,
-) -> usize {
-    let identity = NEXT_STATIC_NIF.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static_nifs().lock().unwrap().insert(
-        identity,
-        StaticNif {
-            module,
-            function,
-            arity,
-            entry,
-        },
-    );
-    identity
-}
-
-/// The static NIF `identity` with the arguments in `process.x` as a dirty job; the
-/// executor's [`run_static_nif`] takes its result.
-///
-/// Port of erts/emulator/beam/erl_nif.c:426 (erts_call_dirty_nif), OTP-29.1.1.
-pub(crate) fn static_nif_job(
-    process: &mut crate::Process,
-    identity: usize,
-) -> Option<crate::dirty::ShadowJob> {
-    let (module, arity, entry) = static_nifs().lock().ok().and_then(|nifs| {
-        let nif = nifs.get(&identity)?;
-        Some((nif.module.clone(), nif.arity, nif.entry))
-    })?;
-    // The job runs on this thread; NIF services find the process through these.
-    crate::natives::nif::refresh_hub_native(process);
-    let args = process.x.get(..usize::from(arity))?.to_vec();
-    let fcalls = process.heap.abi.fcalls;
-    let pinned_caller =
-        (module == "zstd").then(|| process.self_pid().and_then(|pid| pid.to_term()));
-    Some(crate::dirty::static_nif_job(move |heap| {
-        heap.abi.fcalls = fcalls;
-        let mut run = || crate::calls::call_bif(heap, entry, &args);
-        match pinned_caller {
-            Some(caller) => arinsal_nif_zlib::with_caller(caller, run),
-            None => run(),
-        }
-    }))
-}
-
-/// Runs a static NIF with the arguments in `reg`, for a dirty NIF call the executor
-/// performs on a dirty scheduler, or takes the result of its dirty job.
-pub(crate) fn run_static_nif(
-    process: &mut crate::Process,
-    reg: &[Term],
-    identity: usize,
-) -> Result<Term, crate::VmError> {
-    let nif = static_nifs().lock().ok().and_then(|nifs| {
-        let nif = nifs.get(&identity)?;
-        Some((
-            nif.module.clone(),
-            nif.function.clone(),
-            nif.arity,
-            nif.entry,
-        ))
-    });
-    let Some((module, function, arity, entry)) = nif else {
-        return Err(crate::VmError::Trap(crate::exceptions::Trap::error(
-            Term::atom(arinsal_term::atoms::UNDEF),
-        )));
-    };
-    crate::natives::nif::refresh_hub_native(process);
-    let args = reg[..usize::from(arity)].to_vec();
-    let done = process
-        .cold
-        .as_mut()
-        .and_then(|cold| cold.static_nif_done.take());
-    let result = match done {
-        Some(result) => result,
-        None => crate::calls::call_bif(&mut process.heap, entry, &args),
-    };
-    result.map_err(|error| crate::exceptions::bif_error(process, &module, &function, &args, error))
-}
-
-/// Returns the result of a native call-NIF body to native code: the result term, a trap to
-/// the dirty scheduler executor or an exception.
-#[cfg(target_arch = "aarch64")]
-fn leave_native_nif(
-    process: &mut crate::Process,
-    reg: &mut [Term],
-    result: Result<Term, arinsal_bifs::BifError>,
-) -> u64 {
-    match result {
-        Ok(value) => {
-            reg[0] = value;
-            crate::native_hooks::raw(value)
-        }
-        // beam_jit_call_nif set `c_p->current` before the call and the arguments are still in
-        // `reg`: the failure is only `freason`/`fvalue` (beam_jit_common.cpp:623-690).
-        Err(error) => {
-            set_light_bif_error(process, &error);
-            0
-        }
-    }
-}
-
-/// Calls a static NIF body through the same BIF function used by NativeBody.
-// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:863-900, OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-pub extern "C" fn arinsal_beamasm_static_nif(
-    header: *mut ProcessHeader,
-    identity: u64,
-    reg: *mut u64,
-) -> u64 {
-    let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(header, reg) else {
-        return 0;
-    };
-    // `reg`: the NIF's arguments, as beam_jit_call_nif passes them.
-    let reg = &mut registers.x_reg_array;
-    let Some(nif) = static_nifs().lock().ok().and_then(|nifs| {
-        let nif = nifs.get(&(identity as usize))?;
-        Some(StaticNif {
-            module: nif.module.clone(),
-            function: nif.function.clone(),
-            arity: nif.arity,
-            entry: nif.entry,
-        })
-    }) else {
-        crate::native_hooks::set_error(process, "undef");
-        return 0;
-    };
-    // Port of erts/emulator/beam/erl_nif.c (schedule_dirty_nif / erts_call_dirty_nif),
-    // OTP-29.1.1: a dirty NIF called on a normal scheduler first moves the process to a
-    // dirty scheduler; the executor runs it there and returns to this body's caller.
-    if let Some(class) = moves_to_dirty(process, &nif.module, &nif.function, nif.arity) {
-        return trap_to_dirty_nif(process, identity as usize, class, nif.arity);
-    }
-    // Like the interpreter's NativeBody, the body reads the scheduler hub, which process_main
-    // installed when the process was scheduled in.
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:635 (beam_jit_call_nif): `current` is
-    // set "to please handle_error" before the NIF runs.
-    if let Some(export) =
-        crate::beamasm_integration::bif_mfa_export(&nif.module, &nif.function, u32::from(nif.arity))
-    {
-        process.heap.abi.current = std::ptr::from_ref(export.mfa()).cast();
-    }
-    let result =
-        crate::calls::call_bif(&mut process.heap, nif.entry, &reg[..usize::from(nif.arity)]);
-    leave_native_nif(process, reg, result)
-}
-
-/// The dirty scheduler class static NIF `module:function/arity` is flagged with in its library's
-/// `nif_funcs` table (`ERL_NIF_DIRTY_JOB_IO_BOUND` or `ERL_NIF_DIRTY_JOB_CPU_BOUND`).
-pub(crate) fn static_nif_dirty_class(
-    module: &str,
-    function: &str,
-    arity: u8,
-) -> Option<arinsal_bifs::SchedulerClass> {
-    use arinsal_bifs::SchedulerClass;
-    match module {
-        "zstd" => {
-            arinsal_nif_zlib::dirty_cpu(module, function, arity).then_some(SchedulerClass::DirtyCpu)
-        }
-        _ => None,
-    }
-}
-
-/// The dirty scheduler class a call of static NIF `module:function/arity` first moves `process`
-/// to, if any.
-///
-/// Port of erts/emulator/beam/erl_nif.c:3437-3477 (static_schedule_dirty_nif and
-/// static_schedule_dirty_io_nif), OTP-29.1.1. A process outside a scheduler (`Vm::eval`) has no
-/// dirty scheduler to move to and runs the NIF in place.
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn moves_to_dirty(
-    process: &crate::Process,
-    module: &str,
-    function: &str,
-    arity: u8,
-) -> Option<arinsal_bifs::SchedulerClass> {
-    use arinsal_bifs::SchedulerClass;
-    let class = static_nif_dirty_class(module, function, arity)?;
-    let current = arinsal_sched::current_scheduler_type();
-    let already = match class {
-        SchedulerClass::DirtyIo => current == arinsal_sched::SchedulerType::DirtyIo,
-        SchedulerClass::DirtyCpu => current == arinsal_sched::SchedulerType::DirtyCpu,
-        SchedulerClass::Normal => true,
-    };
-    (!already && process.runtime.is_some()).then_some(class)
-}
-
-/// Leave native code through the dirty NIF dispatch trap; the executor runs NIF
-/// `identity` (or the process's pending continuation) on a scheduler of `class` and
-/// resumes after the native call with the result in x0.
-#[cfg(target_arch = "aarch64")]
-fn trap_to_dirty_nif(
-    process: &mut crate::Process,
-    identity: usize,
-    class: arinsal_bifs::SchedulerClass,
-    arity: u8,
-) -> u64 {
-    process.slice_mut().native_dirty_nif = Some((identity, 0, class));
-    process.heap.abi.arity = arity;
-    process.gc_live = usize::from(arity);
-    process.heap.abi.i =
-        arinsal_beamasm::dispatch::DIRTY_NIF_DISPATCH_IDENTITY as *const u8 as *const _;
-    process.heap.abi.exc.freason = 1 << 10;
-    0
-}
-
 /// Dispatches a BIF export from the shared export trampoline.
 // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:164-210, OTP-29.1.1.
 #[cfg(target_arch = "aarch64")]
@@ -599,18 +374,16 @@ fn invoke_dispatch_bif_slow(
         reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
     )
 )]
-pub(crate) fn decode_failure(
-    exc: &mut arinsal_term::exc::ExcFields,
-) -> Option<arinsal_bifs::BifError> {
+pub(crate) fn decode_failure(abi: &mut arinsal_term::NativeAbi) -> Option<arinsal_bifs::BifError> {
     use arinsal_bifs::BifError;
     use arinsal_term::exc::{EXF_ARGLIST, EXF_HAS_EXT_INFO, TRAP, exc_index};
-    let freason = std::mem::take(&mut exc.freason);
+    let freason = std::mem::take(&mut abi.exc.freason);
     if freason == 0 {
         return None;
     }
     let (fvalue, ftrace) = (
-        crate::native_hooks::from_raw(exc.fvalue),
-        crate::native_hooks::from_raw(std::mem::take(&mut exc.ftrace)),
+        crate::native_hooks::from_raw(abi.exc.fvalue),
+        crate::native_hooks::from_raw(std::mem::take(&mut abi.ftrace)),
     );
     if freason == TRAP {
         return None;
@@ -630,7 +403,7 @@ pub(crate) fn decode_failure(
         if freason & EXF_HAS_EXT_INFO != 0
             && let Some(info) = tuple.get(2)
         {
-            exc.fvalue = crate::native_hooks::raw(info);
+            abi.exc.fvalue = crate::native_hooks::raw(info);
         }
         tuple.get(0)?
     } else {
@@ -904,7 +677,7 @@ pub(crate) fn bif_error(process: &mut crate::Process, trap: crate::exceptions::T
     };
     process.heap.abi.exc.freason = freason;
     process.heap.abi.exc.fvalue = crate::native_hooks::raw(fvalue);
-    process.heap.abi.exc.ftrace = ftrace;
+    process.heap.abi.ftrace = ftrace;
     0
 }
 
@@ -1026,7 +799,7 @@ fn set_light_bif_error(process: &mut crate::Process, error: &arinsal_bifs::BifEr
     };
     process.heap.abi.exc.freason = freason;
     process.heap.abi.exc.fvalue = crate::native_hooks::raw(reason);
-    process.heap.abi.exc.ftrace = ftrace;
+    process.heap.abi.ftrace = ftrace;
 }
 
 /// `exception_tag[GET_EXC_CLASS(freason)]`: the class of any raised `freason`.

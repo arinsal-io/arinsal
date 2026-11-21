@@ -27,7 +27,7 @@ pub(super) fn raise_undefined_call(
     if resumed.is_none() {
         process.heap.abi.exc.freason = 0;
         process.heap.abi.exc.fvalue = 0;
-        process.heap.abi.exc.ftrace = 0;
+        process.heap.abi.ftrace = 0;
     }
     Ok(resumed)
 }
@@ -241,9 +241,6 @@ pub(super) fn process_main_dispatch(
                 }
                 if first {
                     slice.clear_fast_first();
-                    if collect_on_schedule_in(process) {
-                        return Some(SliceStep::End(Ok(RunState::Yield)));
-                    }
                 }
                 #[cfg(target_arch = "aarch64")]
                 crate::beamasm_integration::count_native_call();
@@ -266,7 +263,7 @@ pub(super) fn process_main_dispatch(
                     Ok(None) => {
                         process.heap.abi.exc.freason = 0;
                         process.heap.abi.exc.fvalue = 0;
-                        process.heap.abi.exc.ftrace = 0;
+                        process.heap.abi.ftrace = 0;
                         continue;
                     }
                 }

@@ -3,12 +3,13 @@
 //! are safe.
 // Port of the C-ABI side of erts/emulator/nifs/common/zlib_nif.c, OTP-29.1.1.
 
-use std::ffi::{c_int, c_uint, c_void};
-use std::sync::Mutex;
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ptr;
 
 use arinsal_nif::{ErlNifBinary, ErlNifEnv, ErlNifIOQueue, SysIOVec};
 use arinsal_term::Term;
 use libz_sys as z;
+use zstd_sys as zstd;
 
 /// `zlib_state_t`.
 // Port of erts/emulator/nifs/common/zlib_nif.c:71-76 (zlib_state_t), OTP-29.1.1.
@@ -56,7 +57,8 @@ pub(crate) struct ZlibData {
     pub(crate) eos_seen: i32,
     #[allow(dead_code)]
     pub(crate) inflate_chunk_buffer_size: i32,
-    pub(crate) controlling_process: Mutex<Term>,
+    pub(crate) controlling_process: Term,
+    pub(crate) controller_lock: *mut ErlNifMutex,
     pub(crate) input_queue: *mut ErlNifIOQueue,
     pub(crate) stash_env: *mut ErlNifEnv,
     pub(crate) stash_term: Term,
@@ -132,10 +134,10 @@ pub(crate) extern "C" fn gc_zlib(_env: *mut ErlNifEnv, obj: *mut c_void) {
     // SAFETY: the resource is being freed and holds the `ZlibData` written by `write_zlib`.
     unsafe {
         let d = &mut *data;
-        if !d.input_queue.is_null() {
-            arinsal_nif::enif_ioq_destroy(d.input_queue);
-            d.input_queue = std::ptr::null_mut();
-        }
+        mutex_destroy(d.controller_lock);
+        d.controller_lock = ptr::null_mut();
+        arinsal_nif::enif_ioq_destroy(d.input_queue);
+        d.input_queue = ptr::null_mut();
         zlib_internal_close(d);
         data.drop_in_place();
     }
@@ -371,3 +373,418 @@ pub(crate) fn bin_bytes_mut(bin: &mut ErlNifBinary) -> &mut [u8] {
     // SAFETY: the NIF filled `bin` with `bin.size` writable bytes at `bin.data`.
     unsafe { std::slice::from_raw_parts_mut(bin.data, bin.size) }
 }
+
+/// Opaque `ErlNifMutex` from `erl_nif.c` (`enif_mutex_*` → `erl_drv_mutex_*`).
+// Port of erts/emulator/beam/erl_nif.c:2405 (enif_mutex_create), OTP-29.1.1.
+#[repr(C)]
+pub(crate) struct ErlNifMutex {
+    _opaque: [u8; 0],
+}
+
+unsafe extern "C" {
+    fn enif_mutex_create(name: *mut c_char) -> *mut ErlNifMutex;
+    fn enif_mutex_destroy(mtx: *mut ErlNifMutex);
+    fn enif_mutex_lock(mtx: *mut ErlNifMutex);
+    fn enif_mutex_unlock(mtx: *mut ErlNifMutex);
+}
+
+/// `enif_mutex_create`.
+pub(crate) fn mutex_create(name: &CStr) -> *mut ErlNifMutex {
+    // SAFETY: shim.c `enif_mutex_create` copies `name` and returns a heap mutex, or null.
+    unsafe { enif_mutex_create(name.as_ptr().cast_mut()) }
+}
+
+/// `enif_mutex_destroy`.
+pub(crate) fn mutex_destroy(mtx: *mut ErlNifMutex) {
+    // SAFETY: `mtx` is a lock from `mutex_create`, destroyed once from the resource dtor.
+    unsafe { enif_mutex_destroy(mtx) }
+}
+
+/// `enif_mutex_lock`.
+pub(crate) fn mutex_lock(mtx: *mut ErlNifMutex) {
+    // SAFETY: `mtx` is a live lock from `mutex_create`.
+    unsafe { enif_mutex_lock(mtx) }
+}
+
+/// `enif_mutex_unlock`.
+pub(crate) fn mutex_unlock(mtx: *mut ErlNifMutex) {
+    // SAFETY: `mtx` is the lock this thread holds.
+    unsafe { enif_mutex_unlock(mtx) }
+}
+
+/// `ZstdCtx`.
+// Port of erts/emulator/nifs/common/zstd_nif.c:66-76 (ZstdCtx), OTP-29.1.1.
+pub(crate) struct ZstdCtx {
+    pub handle: *mut c_void,
+    pub dict: *mut ErlNifEnv,
+    pub owner: Term,
+    pub in_use: u8,
+}
+
+// SAFETY: a context is used from its controlling process; the destructor runs once.
+unsafe impl Send for ZstdCtx {}
+
+/// `ZstdDict`.
+// Port of erts/emulator/nifs/common/zstd_nif.c:78-85 (ZstdDict), OTP-29.1.1.
+pub(crate) struct ZstdDict {
+    pub ptr: *mut c_void,
+    pub env: *mut ErlNifEnv,
+}
+
+// SAFETY: a digested dictionary is immutable; the destructor runs once.
+unsafe impl Send for ZstdDict {}
+
+/// `ztsd_alloc`.
+// Port of erts/emulator/nifs/common/zstd_nif.c:87-91 (ztsd_alloc), OTP-29.1.1.
+unsafe extern "C" fn ztsd_alloc(_state: *mut c_void, size: usize) -> *mut c_void {
+    arinsal_nif::enif_alloc(size)
+}
+
+/// `zstd_free`.
+// Port of erts/emulator/nifs/common/zstd_nif.c:93-96 (zstd_free), OTP-29.1.1.
+unsafe extern "C" fn zstd_free(_state: *mut c_void, ptr: *mut c_void) {
+    arinsal_nif::enif_free(ptr)
+}
+
+fn zstd_custom_mem() -> zstd::ZSTD_customMem {
+    zstd::ZSTD_customMem {
+        customAlloc: Some(ztsd_alloc),
+        customFree: Some(zstd_free),
+        opaque: ptr::null_mut(),
+    }
+}
+
+pub(crate) fn alloc_zstd_ctx(kind: *mut c_void) -> *mut ZstdCtx {
+    arinsal_nif::enif_alloc_resource(kind, size_of::<ZstdCtx>()).cast()
+}
+
+pub(crate) fn write_zstd_ctx(data: *mut ZstdCtx, value: ZstdCtx) {
+    // SAFETY: `data` is `size_of::<ZstdCtx>()` unused bytes from `enif_alloc_resource`.
+    unsafe { data.write(value) }
+}
+
+pub(crate) fn alloc_zstd_dict(kind: *mut c_void) -> *mut ZstdDict {
+    arinsal_nif::enif_alloc_resource(kind, size_of::<ZstdDict>()).cast()
+}
+
+pub(crate) fn write_zstd_dict(data: *mut ZstdDict, value: ZstdDict) {
+    // SAFETY: `data` is `size_of::<ZstdDict>()` unused bytes from `enif_alloc_resource`.
+    unsafe { data.write(value) }
+}
+
+pub(crate) fn zstd_ctx<'a>(
+    env: *mut ErlNifEnv,
+    kind: *mut c_void,
+    term: Term,
+) -> Option<&'a mut ZstdCtx> {
+    let mut data = ptr::null_mut();
+    if arinsal_nif::enif_get_resource(env, term, kind, &mut data) == 0 {
+        return None;
+    }
+    // SAFETY: a resource of a zstd context type holds a `ZstdCtx` written by `write_zstd_ctx`.
+    unsafe { data.cast::<ZstdCtx>().as_mut() }
+}
+
+pub(crate) fn zstd_dict<'a>(
+    env: *mut ErlNifEnv,
+    kind: *mut c_void,
+    term: Term,
+) -> Option<&'a mut ZstdDict> {
+    let mut data = ptr::null_mut();
+    if arinsal_nif::enif_get_resource(env, term, kind, &mut data) == 0 {
+        return None;
+    }
+    // SAFETY: a resource of a zstd dictionary type holds a `ZstdDict` written by `write_zstd_dict`.
+    unsafe { data.cast::<ZstdDict>().as_mut() }
+}
+
+pub(crate) fn create_cctx() -> *mut c_void {
+    // SAFETY: `ZSTD_createCCtx_advanced` has no preconditions on `zstd_custom_mem`.
+    unsafe { zstd::ZSTD_createCCtx_advanced(zstd_custom_mem()).cast() }
+}
+
+pub(crate) fn create_dctx() -> *mut c_void {
+    // SAFETY: as `create_cctx`.
+    unsafe { zstd::ZSTD_createDCtx_advanced(zstd_custom_mem()).cast() }
+}
+
+/// `close_compress_context`.
+// Port of erts/emulator/nifs/common/zstd_nif.c:112-120, OTP-29.1.1.
+pub(crate) fn close_compress_context(ctx: &mut ZstdCtx) {
+    if !ctx.handle.is_null() {
+        // SAFETY: `handle` came from `create_cctx` and is freed once.
+        unsafe { zstd::ZSTD_freeCCtx(ctx.handle.cast()) };
+        ctx.handle = ptr::null_mut();
+        if !ctx.dict.is_null() {
+            arinsal_nif::enif_free_env(ctx.dict);
+        }
+        ctx.dict = ptr::null_mut();
+    }
+}
+
+/// `close_decompress_context`.
+// Port of erts/emulator/nifs/common/zstd_nif.c:122-130, OTP-29.1.1.
+pub(crate) fn close_decompress_context(ctx: &mut ZstdCtx) {
+    if !ctx.handle.is_null() {
+        // SAFETY: `handle` came from `create_dctx` and is freed once.
+        unsafe { zstd::ZSTD_freeDCtx(ctx.handle.cast()) };
+        ctx.handle = ptr::null_mut();
+        if !ctx.dict.is_null() {
+            arinsal_nif::enif_free_env(ctx.dict);
+        }
+        ctx.dict = ptr::null_mut();
+    }
+}
+
+/// `reset_compress_context`.
+// Port of erts/emulator/nifs/common/zstd_nif.c:132-137, OTP-29.1.1.
+pub(crate) fn reset_compress_context(ctx: &mut ZstdCtx) {
+    if !ctx.handle.is_null() {
+        // SAFETY: `handle` is a live compression context.
+        unsafe {
+            zstd::ZSTD_CCtx_reset(
+                ctx.handle.cast(),
+                zstd::ZSTD_ResetDirective::ZSTD_reset_session_only,
+            )
+        };
+        ctx.in_use = 0;
+    }
+}
+
+/// `reset_decompress_context`.
+// Port of erts/emulator/nifs/common/zstd_nif.c:139-144, OTP-29.1.1.
+pub(crate) fn reset_decompress_context(ctx: &mut ZstdCtx) {
+    if !ctx.handle.is_null() {
+        // SAFETY: `handle` is a live decompression context.
+        unsafe {
+            zstd::ZSTD_DCtx_reset(
+                ctx.handle.cast(),
+                zstd::ZSTD_ResetDirective::ZSTD_reset_session_only,
+            )
+        };
+        ctx.in_use = 0;
+    }
+}
+
+pub(crate) extern "C" fn compress_context_dtor(_env: *mut ErlNifEnv, obj: *mut c_void) {
+    // SAFETY: the resource is being freed and holds the `ZstdCtx` written at alloc.
+    if let Some(ctx) = unsafe { obj.cast::<ZstdCtx>().as_mut() } {
+        close_compress_context(ctx);
+    }
+}
+
+pub(crate) extern "C" fn decompress_context_dtor(_env: *mut ErlNifEnv, obj: *mut c_void) {
+    // SAFETY: as `compress_context_dtor`.
+    if let Some(ctx) = unsafe { obj.cast::<ZstdCtx>().as_mut() } {
+        close_decompress_context(ctx);
+    }
+}
+
+pub(crate) extern "C" fn compress_dict_dtor(_env: *mut ErlNifEnv, obj: *mut c_void) {
+    // SAFETY: the resource is being freed and holds the `ZstdDict` written at alloc.
+    if let Some(dict) = unsafe { obj.cast::<ZstdDict>().as_mut() } {
+        // SAFETY: `ptr` came from `create_cdict` and is freed once.
+        unsafe { zstd::ZSTD_freeCDict(dict.ptr.cast()) };
+        arinsal_nif::enif_free_env(dict.env);
+        dict.ptr = ptr::null_mut();
+        dict.env = ptr::null_mut();
+    }
+}
+
+pub(crate) extern "C" fn decompress_dict_dtor(_env: *mut ErlNifEnv, obj: *mut c_void) {
+    // SAFETY: as `compress_dict_dtor`.
+    if let Some(dict) = unsafe { obj.cast::<ZstdDict>().as_mut() } {
+        // SAFETY: `ptr` came from `create_ddict` and is freed once.
+        unsafe { zstd::ZSTD_freeDDict(dict.ptr.cast()) };
+        arinsal_nif::enif_free_env(dict.env);
+        dict.ptr = ptr::null_mut();
+        dict.env = ptr::null_mut();
+    }
+}
+
+pub(crate) fn is_error(code: usize) -> bool {
+    // SAFETY: any zstd result may be passed to `ZSTD_isError`.
+    unsafe { zstd::ZSTD_isError(code) != 0 }
+}
+
+pub(crate) fn error_name(code: usize) -> &'static [u8] {
+    // SAFETY: zstd returns a static NUL-terminated name for any code.
+    unsafe { CStr::from_ptr(zstd::ZSTD_getErrorName(code)) }.to_bytes()
+}
+
+pub(crate) fn copy_to(dst: *mut u8, src: &[u8]) {
+    if dst.is_null() || src.is_empty() {
+        return;
+    }
+    // SAFETY: `dst` has `src.len()` writable bytes from `enif_make_new_binary`.
+    unsafe { ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) }
+}
+
+pub(crate) fn cctx_load_dictionary(ctx: *mut c_void, data: &[u8]) -> usize {
+    // SAFETY: `ctx` is a live compression context; zstd copies `data`.
+    unsafe { zstd::ZSTD_CCtx_loadDictionary(ctx.cast(), data.as_ptr().cast(), data.len()) }
+}
+
+pub(crate) fn dctx_load_dictionary(ctx: *mut c_void, data: &[u8]) -> usize {
+    // SAFETY: `ctx` is a live decompression context; zstd copies `data`.
+    unsafe { zstd::ZSTD_DCtx_loadDictionary(ctx.cast(), data.as_ptr().cast(), data.len()) }
+}
+
+pub(crate) fn cctx_ref_cdict(ctx: *mut c_void, dict: *mut c_void) -> usize {
+    // SAFETY: `ctx` is a live compression context and `dict` a live CDict.
+    unsafe { zstd::ZSTD_CCtx_refCDict(ctx.cast(), dict.cast()) }
+}
+
+pub(crate) fn dctx_ref_ddict(ctx: *mut c_void, dict: *mut c_void) -> usize {
+    // SAFETY: `ctx` is a live decompression context and `dict` a live DDict.
+    unsafe { zstd::ZSTD_DCtx_refDDict(ctx.cast(), dict.cast()) }
+}
+
+pub(crate) fn cctx_set_parameter(
+    ctx: *mut c_void,
+    param: zstd::ZSTD_cParameter,
+    value: i32,
+) -> usize {
+    // SAFETY: `ctx` is a live compression context.
+    unsafe { zstd::ZSTD_CCtx_setParameter(ctx.cast(), param, value) }
+}
+
+pub(crate) fn cctx_get_parameter(
+    ctx: *mut c_void,
+    param: zstd::ZSTD_cParameter,
+    value: &mut i32,
+) -> usize {
+    // SAFETY: `ctx` is a live compression context; `value` is writable.
+    unsafe { zstd::ZSTD_CCtx_getParameter(ctx.cast(), param, value) }
+}
+
+pub(crate) fn cctx_set_pledged_src_size(ctx: *mut c_void, size: u64) -> usize {
+    // SAFETY: `ctx` is a live compression context.
+    unsafe { zstd::ZSTD_CCtx_setPledgedSrcSize(ctx.cast(), size) }
+}
+
+pub(crate) fn dctx_set_parameter(
+    ctx: *mut c_void,
+    param: zstd::ZSTD_dParameter,
+    value: i32,
+) -> usize {
+    // SAFETY: `ctx` is a live decompression context.
+    unsafe { zstd::ZSTD_DCtx_setParameter(ctx.cast(), param, value) }
+}
+
+pub(crate) fn dctx_get_parameter(
+    ctx: *mut c_void,
+    param: zstd::ZSTD_dParameter,
+    value: &mut i32,
+) -> usize {
+    // SAFETY: `ctx` is a live decompression context; `value` is writable.
+    unsafe { zstd::ZSTD_DCtx_getParameter(ctx.cast(), param, value) }
+}
+
+unsafe extern "C" {
+    /// `ZSTD_compressStream2` with the end directive as the plain `int` the NIF receives.
+    #[link_name = "ZSTD_compressStream2"]
+    fn compress_stream_any(
+        ctx: *mut zstd::ZSTD_CCtx,
+        output: *mut zstd::ZSTD_outBuffer,
+        input: *mut zstd::ZSTD_inBuffer,
+        directive: i32,
+    ) -> usize;
+}
+
+pub(crate) fn compress_stream2(
+    ctx: *mut c_void,
+    out: &mut zstd::ZSTD_outBuffer,
+    input: &mut zstd::ZSTD_inBuffer,
+    flush: i32,
+) -> usize {
+    // SAFETY: `ctx` is a live compression context; both buffers describe live memory.
+    unsafe { compress_stream_any(ctx.cast(), out, input, flush) }
+}
+
+pub(crate) fn decompress_stream(
+    ctx: *mut c_void,
+    out: &mut zstd::ZSTD_outBuffer,
+    input: &mut zstd::ZSTD_inBuffer,
+) -> usize {
+    // SAFETY: `ctx` is a live decompression context; both buffers describe live memory.
+    unsafe { zstd::ZSTD_decompressStream(ctx.cast(), out, input) }
+}
+
+pub(crate) fn cstream_out_size() -> usize {
+    // SAFETY: the size function has no preconditions.
+    unsafe { zstd::ZSTD_CStreamOutSize() }
+}
+
+pub(crate) fn dstream_out_size() -> usize {
+    // SAFETY: the size function has no preconditions.
+    unsafe { zstd::ZSTD_DStreamOutSize() }
+}
+
+pub(crate) fn find_decompressed_size(data: &[u8]) -> u64 {
+    // SAFETY: zstd reads only `data`.
+    unsafe { zstd::ZSTD_findDecompressedSize(data.as_ptr().cast(), data.len()) }
+}
+
+pub(crate) fn create_cdict(data: &[u8], level: i32) -> *mut c_void {
+    // SAFETY: `data` is kept alive in the dictionary's `ErlNifEnv` (`ZSTD_dlm_byRef`).
+    unsafe {
+        zstd::ZSTD_createCDict_advanced(
+            data.as_ptr().cast(),
+            data.len(),
+            zstd::ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef,
+            zstd::ZSTD_dictContentType_e::ZSTD_dct_auto,
+            zstd::ZSTD_getCParams(level, 0, data.len()),
+            zstd_custom_mem(),
+        )
+        .cast()
+    }
+}
+
+pub(crate) fn create_ddict(data: &[u8]) -> *mut c_void {
+    // SAFETY: as `create_cdict`.
+    unsafe {
+        zstd::ZSTD_createDDict_advanced(
+            data.as_ptr().cast(),
+            data.len(),
+            zstd::ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef,
+            zstd::ZSTD_dictContentType_e::ZSTD_dct_auto,
+            zstd_custom_mem(),
+        )
+        .cast()
+    }
+}
+
+pub(crate) fn dict_id_from_cdict(dict: *mut c_void) -> u32 {
+    // SAFETY: `dict` is a live CDict.
+    unsafe { zstd::ZSTD_getDictID_fromCDict(dict.cast()) }
+}
+
+pub(crate) fn dict_id_from_ddict(dict: *mut c_void) -> u32 {
+    // SAFETY: `dict` is a live DDict.
+    unsafe { zstd::ZSTD_getDictID_fromDDict(dict.cast()) }
+}
+
+pub(crate) fn dict_id_from_dict(data: &[u8]) -> u32 {
+    // SAFETY: zstd reads only `data`.
+    unsafe { zstd::ZSTD_getDictID_fromDict(data.as_ptr().cast(), data.len()) }
+}
+
+pub(crate) fn dict_id_from_frame(data: &[u8]) -> u32 {
+    // SAFETY: zstd reads only `data`.
+    unsafe { zstd::ZSTD_getDictID_fromFrame(data.as_ptr().cast(), data.len()) }
+}
+
+pub(crate) fn get_frame_header(data: &[u8]) -> (zstd::ZSTD_FrameHeader, usize) {
+    // SAFETY: this C POD may be zeroed before `ZSTD_getFrameHeader` fills it.
+    unsafe {
+        let mut hdr: zstd::ZSTD_FrameHeader = std::mem::zeroed();
+        let result = zstd::ZSTD_getFrameHeader(&mut hdr, data.as_ptr().cast(), data.len());
+        (hdr, result)
+    }
+}
+
+pub(crate) use zstd::{
+    ZSTD_CONTENTSIZE_ERROR, ZSTD_CONTENTSIZE_UNKNOWN, ZSTD_FrameType_e, ZSTD_cParameter,
+    ZSTD_dParameter, ZSTD_inBuffer, ZSTD_outBuffer, ZSTD_strategy,
+};

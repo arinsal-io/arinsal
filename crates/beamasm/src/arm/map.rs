@@ -7,6 +7,7 @@ use arinsal_a64::{
     exec::{CodeMemory, ExecError},
 };
 
+use crate::common::process;
 use crate::rt::addr;
 use crate::{
     Update, emit_enter_runtime, emit_leave_runtime,
@@ -557,11 +558,12 @@ impl BeamModuleAssembler {
         emit_enter_runtime(&mut self.code, 6, Update::NONE)?;
         self.code.emit(|e| {
             e.mov_const(Gpr::x(17), target as u64)?;
-            e.str_uoff(Gpr::x(30), Gpr::x(21), 72)?;
+            e.str_uoff(Gpr::x(30), Gpr::x(21), process::I as u32)?;
             e.blr(Gpr::x(17))
         })?;
         emit_leave_runtime(&mut self.code, 6, Update::NONE)?;
-        self.code.emit(|e| e.ldr_uoff(Gpr::x(30), Gpr::x(21), 72))?;
+        self.code
+            .emit(|e| e.ldr_uoff(Gpr::x(30), Gpr::x(21), process::I as u32))?;
         Ok(())
     }
 
@@ -632,11 +634,12 @@ impl BeamModuleAssembler {
                 Gpr::x(17),
                 crate::rt::beam_jit_get_map_elements as *const () as u64,
             )?;
-            e.str_uoff(Gpr::x(30), Gpr::x(21), 72)?;
+            e.str_uoff(Gpr::x(30), Gpr::x(21), process::I as u32)?;
             e.blr(Gpr::x(17))
         })?;
         emit_leave_runtime(&mut self.code, 6, Update::X_REGS)?;
-        self.code.emit(|e| e.ldr_uoff(Gpr::x(30), Gpr::x(21), 72))?;
+        self.code
+            .emit(|e| e.ldr_uoff(Gpr::x(30), Gpr::x(21), process::I as u32))?;
         let fail_label = self.label(fail);
         self.code.cbz(ARG1, fail_label)?;
         let fail_label = self.label(fail);

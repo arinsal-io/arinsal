@@ -9,7 +9,7 @@ use arinsal_pterm::RetiredArea;
 use arinsal_sched::RunCtx;
 use arinsal_term::{
     FragmentIndex, HeapReservation, SharedCopyCache, Term, TermBuilder, TermKind, copy_term,
-    copy_term_preserving_sharing_with_cache, global_atoms,
+    copy_term_preserving_sharing_with_cache, global_atoms, pflags,
 };
 use std::collections::HashSet;
 use std::io::Write;
@@ -297,7 +297,7 @@ fn check_copy_literal_area_gc_need(process: &mut Process, area: &RetiredArea) ->
     if area.contains(exception_value) {
         process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_NULL;
         process.heap.abi.exc.fvalue = 0;
-        process.heap.abi.exc.ftrace = 0;
+        process.heap.abi.ftrace = 0;
     }
     let mut scanned = 1_usize;
     let (found, words) = process
@@ -359,11 +359,6 @@ fn check_copy_literal_area_gc_need(process: &mut Process, area: &RetiredArea) ->
         .copied()
         .any(|term| area.contains(term))
     {
-        return (true, literal_scan_reds(scanned));
-    }
-    let dirty_results = process.dirty_result_roots();
-    scanned = scanned.saturating_add(dirty_results.len());
-    if dirty_results.into_iter().any(|term| area.contains(term)) {
         return (true, literal_scan_reds(scanned));
     }
     if let Some(result) = process
@@ -1196,9 +1191,11 @@ pub(crate) fn system_info_process_item(
         Some("port_tasks") => Some(Ok(Term::atom(arinsal_term::atoms::TRUE))),
         Some("io_thread" | "lock_counting") => Some(Ok(Term::atom(arinsal_term::atoms::FALSE))),
         Some("literal_test") => Some(Ok(crate::atom_cache::put("range"))),
-        Some("reader_groups_map" | "decentralized_counter_groups_map") => {
-            Some(cons_list(process, &[]))
-        }
+        Some("reader_groups_map") => Some(cpu_groups_map_info(process, CpuGroupsKind::Reader)),
+        Some("decentralized_counter_groups_map") => Some(cpu_groups_map_info(
+            process,
+            CpuGroupsKind::DecentralizedCounter,
+        )),
         Some("dist_ctrl") => Some(dist_ctrl_info(process)),
         Some("modified_timing_level") => Some(Ok(arinsal_args::active_emulator_flags()
             .ignored
@@ -1671,10 +1668,7 @@ pub(crate) fn allocator_system_info(process: &mut Process, name: &str) -> Result
                         elems: vec![O::Tuple(vec![
                             O::Atom("options".into()),
                             O::List {
-                                elems: vec![
-                                    option("e", O::Atom("true".into())),
-                                    option("m", O::Atom("libc".into())),
-                                ],
+                                elems: sys_alloc_option_terms(),
                                 tail: Box::new(O::Nil),
                             },
                         ])],
@@ -1964,10 +1958,7 @@ fn all_allocator_options(process: &mut Process) -> Result<Term, VmError> {
     let mut configured = vec![O::Tuple(vec![
         O::Atom("sys_alloc".into()),
         O::List {
-            elems: vec![
-                option("e", O::Atom("true".into())),
-                option("m", O::Atom("libc".into())),
-            ],
+            elems: sys_alloc_option_terms(),
             tail: Box::new(O::Nil),
         },
     ])];
@@ -2045,11 +2036,12 @@ fn all_allocator_options(process: &mut Process) -> Result<Term, VmError> {
         O::Atom("lock_physical_memory".into()),
         O::Atom(lock_memory.into()),
     ]));
+    let (malloc, malloc_version) = allocator_malloc_ident();
     owned_system_info(
         process,
         O::Tuple(vec![
-            O::Atom("undefined".into()),
-            O::Nil,
+            malloc,
+            malloc_version,
             allocators,
             O::List {
                 elems: configured,
@@ -2057,6 +2049,47 @@ fn all_allocator_options(process: &mut Process) -> Result<Term, VmError> {
             },
         ]),
     )
+}
+
+/// `{e,true},{m,libc}` plus `tt`/`tp` when `sys_alloc_opt` stored them (`>= 0`).
+// Port of erts/emulator/beam/erl_alloc.c:2947-2972 (erts_allocator_options sys_alloc), OTP-29.1.1.
+fn sys_alloc_option_terms() -> Vec<arinsal_etf::OwnedTerm> {
+    use arinsal_etf::OwnedTerm as O;
+    let mut elems = vec![
+        option("e", O::Atom("true".into())),
+        option("m", O::Atom("libc".into())),
+    ];
+    let stat = arinsal_alloc::sys_alloc_stat();
+    if stat.trim_threshold >= 0 {
+        elems.push(option("tt", O::Int(i64::from(stat.trim_threshold))));
+    }
+    if stat.top_pad >= 0 {
+        elems.push(option("tp", O::Int(i64::from(stat.top_pad))));
+    }
+    elems
+}
+
+/// First two elements of `erts_allocator_options`: `{glibc, [major, minor]}` when the C
+/// headers define `__GLIBC__`, otherwise `{undefined, []}`.
+// Port of erts/emulator/beam/erl_alloc.c:3029-3054, OTP-29.1.1.
+fn allocator_malloc_ident() -> (arinsal_etf::OwnedTerm, arinsal_etf::OwnedTerm) {
+    use arinsal_etf::OwnedTerm as O;
+    match (
+        option_env!("ARINSAL_GLIBC_MAJOR"),
+        option_env!("ARINSAL_GLIBC_MINOR"),
+    ) {
+        (Some(major), Some(minor)) => (
+            O::Atom("glibc".into()),
+            O::List {
+                elems: vec![
+                    O::Int(major.parse().expect("glibc major")),
+                    O::Int(minor.parse().expect("glibc minor")),
+                ],
+                tail: Box::new(O::Nil),
+            },
+        ),
+        _ => (O::Atom("undefined".into()), O::Nil),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3605,6 +3638,58 @@ pub(crate) fn fake_scheduler_bindings(process: &mut Process, how: &str) -> Resul
     tuple(process, &logicals)
 }
 
+/// Which CPU-groups map `system_info` is building.
+// Port of erts/emulator/beam/erl_cpu_topology.c (`reader_groups` vs `decentralized_counter_groups`).
+enum CpuGroupsKind {
+    Reader,
+    DecentralizedCounter,
+}
+
+/// `erlang:system_info(reader_groups_map | decentralized_counter_groups_map)`.
+// Port of erts/emulator/beam/erl_cpu_topology.c:1853-1869 and :1710-1721, OTP-29.1.1.
+fn cpu_groups_map_info(process: &mut Process, kind: CpuGroupsKind) -> Result<Term, VmError> {
+    let groups = default_cpu_groups(kind);
+    if groups <= 0 {
+        return Ok(Term::NIL);
+    }
+    reader_groups_map(process, groups)
+}
+
+/// Group count from `erts_early_init_cpu_topology` with the default max (`+rg` / flxctr caps).
+// Port of erts/emulator/beam/erl_cpu_topology.c:1705-1721, OTP-29.1.1.
+fn default_cpu_groups(kind: CpuGroupsKind) -> i64 {
+    const ERTS_MAX_READER_GROUPS: i64 = 64;
+    const ERTS_MAX_FLXCTR_GROUPS: i64 = 256;
+    let no_schedulers = i64::try_from(schedulers_total()).unwrap_or(i64::MAX);
+    let configured = i64::try_from(arinsal_alloc::cpuinfo::cpu_info().configured).unwrap_or(-1);
+    let mut max_main_threads = if configured <= 0 { -1 } else { configured };
+    if max_main_threads > no_schedulers || max_main_threads < 0 {
+        max_main_threads = no_schedulers;
+    }
+    match kind {
+        CpuGroupsKind::Reader => {
+            let mut groups = max_main_threads;
+            if groups <= 1 || ERTS_MAX_READER_GROUPS <= 1 {
+                groups = 0;
+            }
+            if groups > ERTS_MAX_READER_GROUPS {
+                groups = ERTS_MAX_READER_GROUPS;
+            }
+            groups
+        }
+        CpuGroupsKind::DecentralizedCounter => {
+            let mut groups = max_main_threads;
+            if groups <= 1 || ERTS_MAX_FLXCTR_GROUPS <= 1 {
+                groups = 1;
+            }
+            if groups > ERTS_MAX_FLXCTR_GROUPS {
+                groups = ERTS_MAX_FLXCTR_GROUPS;
+            }
+            groups
+        }
+    }
+}
+
 /// Build OTP's test reader-group assignment for the currently defined topology.
 // Port of erts/emulator/beam/erl_cpu_topology.c:1834-1848 and :1918-2256, OTP-29.1.1.
 pub(crate) fn reader_groups_map(process: &mut Process, groups: i64) -> Result<Term, VmError> {
@@ -4539,11 +4624,15 @@ fn multi_scheduling(process: &mut Process, value: Term) -> Result<Term, VmError>
     if on {
         // erts suspends the caller before taking `schdlr_sspnd.mtx` to avoid a resume/suspend race.
         crate::suspend::suspend_self(process);
-        if normal {
-            process.cold_mut().have_blocked_normal_multi_scheduling = true;
-        } else {
-            process.cold_mut().have_blocked_multi_scheduling = true;
-        }
+        // Port of erts/emulator/beam/erl_process.c:8526-8549 (`p->flags |= have_blckd_flg`).
+        process.heap.set_flag(
+            if normal {
+                pflags::F_HAVE_BLCKD_NMSCHED
+            } else {
+                pflags::F_HAVE_BLCKD_MSCHED
+            },
+            true,
+        );
     }
     let result = scheduler.block_multi_scheduling(pid, on, normal, false);
     match result {
@@ -4619,38 +4708,44 @@ fn multi_scheduling(process: &mut Process, value: Term) -> Result<Term, VmError>
 }
 
 fn clear_multi_scheduling_flag(process: &mut Process, normal: bool) {
-    if let Some(cold) = process.cold.as_mut() {
+    // Port of erts/emulator/beam/erl_process.c:8620 (`p->flags &= ~have_blckd_flg` when
+    // the matching block lists are empty).
+    process.heap.set_flag(
         if normal {
-            cold.have_blocked_normal_multi_scheduling = false;
+            pflags::F_HAVE_BLCKD_NMSCHED
         } else {
-            cold.have_blocked_multi_scheduling = false;
-        }
-    }
+            pflags::F_HAVE_BLCKD_MSCHED
+        },
+        false,
+    );
 }
 
 /// Release every multi-scheduling block `process` still holds.
 ///
 /// Port of erts/emulator/beam/erl_process.c:14318-14353 (erts_continue_exit_process,
 /// ERTS_CONTINUE_EXIT_BLCKD_MSHED / _NMSHED), OTP-29.1.1.
-pub(crate) fn release_multi_scheduling_blocks(process: &mut Process, pid: arinsal_sched::Pid) {
-    let Some(cold) = process.cold.as_mut() else {
-        return;
-    };
-    let full = std::mem::take(&mut cold.have_blocked_multi_scheduling);
-    let normal = std::mem::take(&mut cold.have_blocked_normal_multi_scheduling);
+pub(crate) fn release_multi_scheduling_blocks(process: &mut Process) {
+    let full = process.heap.has_flag(pflags::F_HAVE_BLCKD_MSCHED);
+    let normal = process.heap.has_flag(pflags::F_HAVE_BLCKD_NMSCHED);
     if !full && !normal {
         return;
     }
+    let Some(pid) = process.self_pid() else {
+        return;
+    };
     let Some(runtime) = process.runtime.as_ref() else {
         return;
     };
-    if let Ok(scheduler) = runtime.scheduler() {
-        if full {
-            let _ = scheduler.block_multi_scheduling(pid, false, false, true);
-        }
-        if normal {
-            let _ = scheduler.block_multi_scheduling(pid, false, true, true);
-        }
+    let Ok(scheduler) = runtime.scheduler() else {
+        return;
+    };
+    if full {
+        let _ = scheduler.block_multi_scheduling(pid, false, false, true);
+        process.heap.set_flag(pflags::F_HAVE_BLCKD_MSCHED, false);
+    }
+    if normal {
+        let _ = scheduler.block_multi_scheduling(pid, false, true, true);
+        process.heap.set_flag(pflags::F_HAVE_BLCKD_NMSCHED, false);
     }
 }
 
@@ -5023,19 +5118,6 @@ fn rewrite_roots(
             .expect("persistent get/0 continuation remains live")
             .result = updated;
         copied += u32::from(did);
-    }
-    // A finished dirty job's result is in erts' argument registers, which
-    // erts_garbage_collect_literals copies out of the area like the other roots.
-    // Port of erts/emulator/beam/erl_gc.c:1243 (`p->arg_reg, p->arity`), OTP-29.1.1.
-    let dirty_results = process.dirty_result_roots();
-    let mut rewritten = Vec::with_capacity(dirty_results.len());
-    for term in dirty_results {
-        let (updated, did) = rewrite_root(process, term, areas, &mut shared_copy, &mut frag_index)?;
-        rewritten.push(updated);
-        copied += u32::from(did);
-    }
-    for (slot, term) in process.dirty_result_roots_mut().into_iter().zip(rewritten) {
-        *slot = term;
     }
     // Off-heap message fragments remain owned by the queue and are not roots.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:8460 (off-heap queue GC handling), OTP-29.1.1.

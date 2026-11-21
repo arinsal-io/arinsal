@@ -204,7 +204,7 @@ impl<'a, H: HeapAlloc> ProcessBif<'a, H> {
         if self.state.uses_process_exc
             && let Some(abi) = self.heap.native_abi_mut()
         {
-            encode_failure(&mut abi.exc, error);
+            encode_failure(abi, error);
         } else {
             self.state.error = Some(error);
         }
@@ -361,38 +361,38 @@ pub type ProcessBifFn = fn(&mut ProcessBif<'_>, &[Term], usize) -> Result<Term, 
 /// Leaves `error` in the failure words of a process, as erts leaves `freason`, `fvalue` and
 /// `ftrace`. `Unsupported` raises `undef` without its message (a deviation: erts has no such
 /// outcome).
-fn encode_failure(exc: &mut arinsal_term::exc::ExcFields, error: BifError) {
+fn encode_failure(abi: &mut arinsal_term::NativeAbi, error: BifError) {
     use arinsal_term::exc::*;
     let class_code = |class: Class| match class {
         Class::Error => EXC_ERROR,
         Class::Exit => EXC_EXIT,
         Class::Throw => EXC_THROWN,
     };
-    exc.ftrace = 0;
+    abi.ftrace = 0;
     match error {
-        BifError::Badarg { cause: None } => exc.freason = EXC_BADARG,
+        BifError::Badarg { cause: None } => abi.exc.freason = EXC_BADARG,
         BifError::Badarg { cause: Some(cause) } => {
-            exc.freason = EXC_BADARG | EXF_HAS_EXT_INFO;
-            exc.fvalue = cause.word();
+            abi.exc.freason = EXC_BADARG | EXF_HAS_EXT_INFO;
+            abi.exc.fvalue = cause.word();
         }
-        BifError::Badarith => exc.freason = EXC_BADARITH,
-        BifError::SystemLimit => exc.freason = EXC_SYSTEM_LIMIT,
+        BifError::Badarith => abi.exc.freason = EXC_BADARITH,
+        BifError::SystemLimit => abi.exc.freason = EXC_SYSTEM_LIMIT,
         BifError::Error(reason) => {
-            exc.freason = EXC_ERROR;
-            exc.fvalue = reason.word();
+            abi.exc.freason = EXC_ERROR;
+            abi.exc.fvalue = reason.word();
         }
         BifError::Raise {
             class,
             reason,
             stacktrace,
         } => {
-            // raise/3 stores its trace in ftrace; error/2 and error/3 store their caller
-            // arguments in the EXF_ARGLIST failure representation.
-            exc.freason = class_code(class) | if stacktrace.is_none() { EXF_ARGLIST } else { 0 };
-            exc.fvalue = reason.word();
-            exc.ftrace = stacktrace.map_or(0, Term::word);
+            // raise/3 stores its trace in ftrace; error/2 and error/3 use EXF_ARGLIST.
+            abi.exc.freason =
+                class_code(class) | if stacktrace.is_none() { EXF_ARGLIST } else { 0 };
+            abi.exc.fvalue = reason.word();
+            abi.ftrace = stacktrace.map_or(0, Term::word);
         }
-        BifError::Unsupported(_) => exc.freason = EXC_UNDEF,
+        BifError::Unsupported(_) => abi.exc.freason = EXC_UNDEF,
     }
 }
 

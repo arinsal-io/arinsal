@@ -4,6 +4,7 @@
 
 use super::beam_asm::NUM_REGISTER_BACKED_XREGS;
 
+use crate::common::process;
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::rt::addr;
 use arinsal_a64::enc::{Cond, Gpr, Shift};
@@ -564,12 +565,13 @@ fn emit_runtime_call(
                 e.mov_reg(dst, arg)?;
             }
         }
-        e.str_uoff(Gpr::x(30), C_P, 72)?;
+        e.str_uoff(Gpr::x(30), C_P, process::I as u32)?;
         e.mov_const(Gpr::x(17), target as u64)?;
         e.blr(Gpr::x(17))
     })?;
     crate::emit_leave_runtime(&mut asm.code, live, update)?;
-    asm.code.emit(|e| e.ldr_uoff(Gpr::x(30), C_P, 72))?;
+    asm.code
+        .emit(|e| e.ldr_uoff(Gpr::x(30), C_P, process::I as u32))?;
     Ok(())
 }
 

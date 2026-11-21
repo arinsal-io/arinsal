@@ -1511,6 +1511,7 @@ pub struct AlreadyConfigured;
 /// allocation; afterwards the counts are fixed and the call fails. Without a call the first
 /// allocation sizes the instances from the available parallelism and no dirty instances.
 pub fn configure(schedulers: usize, dirty_instances: usize) -> Result<(), AlreadyConfigured> {
+    crate::raw::apply_default_sys_alloc_opts();
     CONFIG
         .set(InstanceConfig {
             schedulers: schedulers.max(1),

@@ -686,17 +686,6 @@ impl CodeIndexes {
         for ix in 0..ERTS_NUM_CODE_IX {
             self.store_slot(ix, Arc::clone(&tables));
         }
-        crate::natives::nif::invalidate_tracer_callbacks();
-    }
-
-    /// The NIF bodies `NativeBody` instructions index.
-    pub(crate) fn native_fns(&self) -> Arc<Vec<Option<crate::natives::nif::NativeFn>>> {
-        Arc::clone(
-            &self
-                .native_fns
-                .read()
-                .unwrap_or_else(|error| error.into_inner()),
-        )
     }
 
     /// Stores a NIF body in a free slot or appends one and returns its index.
@@ -730,20 +719,6 @@ impl CodeIndexes {
             {
                 *function = None;
             }
-        }
-    }
-
-    #[cfg(test)]
-    fn release_native_fn(&self, index: usize) {
-        if let Some(function) = Arc::make_mut(
-            &mut *self
-                .native_fns
-                .write()
-                .unwrap_or_else(|error| error.into_inner()),
-        )
-        .get_mut(index)
-        {
-            *function = None;
         }
     }
 
@@ -1073,27 +1048,6 @@ mod tests {
         let staging = code.start_staging();
         assert!(!staging.with(|tables| tables.loaded.contains_key("aborted_mod")));
         drop(staging);
-    }
-
-    #[test]
-    fn purged_native_body_slots_are_reused() {
-        let code = node();
-        // Any body: the slots hold function pointers, not BIF registry entries.
-        fn body(
-            _: &mut arinsal_bifs::Ctx<'_>,
-            _: &[arinsal_term::Term],
-        ) -> Result<arinsal_term::Term, arinsal_bifs::BifError> {
-            Ok(arinsal_term::Term::NIL)
-        }
-        let native = crate::natives::nif::NativeFn::Bif(body);
-        let first = code.push_native_fn(native.clone()).unwrap();
-        let second = code.push_native_fn(native.clone()).unwrap();
-        assert_eq!((first, second), (0, 1));
-        code.release_native_fn(first as usize);
-        assert_eq!(code.native_fns().len(), 2);
-        assert!(code.native_fns()[first as usize].is_none());
-        assert_eq!(code.push_native_fn(native), Some(first));
-        assert_eq!(code.native_fns().len(), 2);
     }
 
     #[test]

@@ -1468,48 +1468,73 @@ pub mod pflags {
     pub const F_ASYNC_DIST: u32 = 1 << 26;
 }
 
-/// The fixed process prefix read and written by generated BeamAsm code.
+/// The erts `struct process` prefix native code addresses through `c_p`.
 ///
-/// Port of erts/emulator/beam/jit/arm/beam_asm.hpp (`emit_enter_runtime` and
-/// `emit_leave_runtime`), OTP-29.1.1.
+/// Layout is erts 29.1.1 x86_64 / AArch64 `struct process` (`erl_process.h`) with
+/// `ERLANG_FRAME_POINTERS`, lock-count off and debug off: 768 bytes, same field
+/// order, sizes and padding. Arinsal-only `ProcessHeap` state follows this prefix.
+/// Fields whose live data still lives later in `Process` / `ProcShared` (`def_arg_reg`,
+/// `sig_qs`, `state`, …) are reserved here as padding until those owners move in.
+// Port of erts/emulator/beam/erl_process.h (`struct process`), OTP-29.1.1.
 #[repr(C)]
 pub struct NativeAbi {
+    /// `p->common.id`: the tagged pid, offset 0 of erts `ErtsPTabElementCommon`.
+    pub self_pid: u64,
+    /// Rest of `ErtsPTabElementCommon` (`refc`, `timer`, `u`, `tracee`) through offset 80.
+    pub _pad_8_80: [u8; 72],
     /// Current young heap allocation pointer.
     pub htop: *mut u64,
     /// Erlang stack pointer, growing toward lower addresses.
     pub stop: *mut u64,
+    /// `p->frame_pointer` (`ERLANG_FRAME_POINTERS`).
+    pub frame_pointer: *mut u64,
+    /// `c_p->freason` and `c_p->fvalue`.
+    pub exc: crate::exc::ExcFields,
+    /// Reductions remaining in the current scheduler slice.
+    pub fcalls: i32,
+    /// `c_p->flags`: the [`pflags`] `F_*` bits. Written only by the thread that holds the
+    /// process (erts changes `p->flags` with the main lock held).
+    pub flags: u32,
+    /// `rcount` and `schedule_count` (erts 128..133).
+    pub _pad_128_133: [u8; 5],
+    /// Current function arity.
+    pub arity: u8,
+    /// `max_arg_reg`, `arg_reg`, `def_arg_reg[6]` (erts `def_arg_reg[5]` at 184).
+    pub _pad_134_192: [u8; 58],
     /// Young heap start.
     pub heap: *mut u64,
     /// Young heap end.
     pub hend: *mut u64,
-    /// Reductions remaining in the current scheduler slice.
-    pub fcalls: i32,
-    pub _fcalls_pad: u32,
-    /// `c_p->freason`, `fvalue` and `ftrace` in adjacent words.
-    pub exc: crate::exc::ExcFields,
-    /// Number of active catch tags in the process stack.
-    pub catches: usize,
+    /// `abandoned_heap`, `heap_sz`, `min_heap_size`, `min_vheap_size`, `max_heap_size`.
+    pub _pad_208_248: [u8; 40],
     /// Next instruction or native code pointer.
     pub i: *const core::ffi::c_void,
-    /// Current function arity.
-    pub arity: u8,
-    pub _arity_pad: [u8; 7],
+    /// Number of active catch tags in the process stack.
+    pub catches: usize,
+    /// `return_trace_frames`, `reds`, `group_leader`.
+    pub _pad_264_288: [u8; 24],
+    /// Saved stacktrace term word (`c_p->ftrace`).
+    pub ftrace: u64,
+    /// `next`, `uniq`, `sig_qs` (save at 328), `bif_timers`, `dictionary`, `seq_trace_*`, `u`.
+    pub _pad_296_464: [u8; 168],
     /// Current function metadata pointer.
     pub current: *const core::ffi::c_void,
-    /// `c_p->flags`: the [`pflags`] `F_*` bits. Written only by the thread that holds the
-    /// process (erts changes `p->flags` with the main lock held).
-    pub flags: u32,
-    pub _flags_pad: u32,
-    /// Current process identifier consumed by the inline `self/0` emitter.
-    pub self_pid: u64,
+    /// `parent`, `static_flags`, `gen_gcs`, `max_gen_gcs`.
+    pub _pad_472_488: [u8; 16],
     /// First heap address safe for destructive tuple updates.
     pub high_water: *mut u64,
+    /// `old_hend`/`old_htop`/`old_heap`, `off_heap` (overhead at 528), `wrt_bins`.
+    pub _pad_496_544: [u8; 48],
     /// `c_p->mbuf`: the process's heap fragments, newest first. Generated code tests it
     /// against null after a light BIF.
     // Port of erts/emulator/beam/erl_process.h (`ErlHeapFragment* mbuf`), OTP-29.1.1.
     pub mbuf: crate::raw::heap_frag::MbufList,
+    /// `live_hf_end`, `msg_frag`.
+    pub _pad_552_568: [u8; 16],
     /// `c_p->mbuf_sz`: the used words of `mbuf` and of the heap fragments of `msg_frag`.
     pub mbuf_sz: usize,
+    /// `psd`, `bin_vheap_sz` (584), `bin_old_*`, `sys_task_qs`, `dirty_sys_tasks`, `state` (624).
+    pub _pad_576_768: [u8; 192],
 }
 
 // SAFETY: the pointers address the owning `ProcessHeap`'s own blocks and immutable code; the
@@ -1522,45 +1547,58 @@ unsafe impl Sync for NativeAbi {}
 impl Default for NativeAbi {
     fn default() -> Self {
         Self {
+            self_pid: 0,
+            _pad_8_80: [0; 72],
             htop: std::ptr::null_mut(),
             stop: std::ptr::null_mut(),
+            frame_pointer: std::ptr::null_mut(),
+            exc: crate::exc::ExcFields::default(),
+            fcalls: 0,
+            flags: 0,
+            _pad_128_133: [0; 5],
+            arity: 0,
+            _pad_134_192: [0; 58],
             heap: std::ptr::null_mut(),
             hend: std::ptr::null_mut(),
-            fcalls: 0,
-            _fcalls_pad: 0,
-            exc: crate::exc::ExcFields::default(),
-            catches: 0,
+            _pad_208_248: [0; 40],
             i: std::ptr::null(),
-            arity: 0,
-            _arity_pad: [0; 7],
+            catches: 0,
+            _pad_264_288: [0; 24],
+            ftrace: 0,
+            _pad_296_464: [0; 168],
             current: std::ptr::null(),
-            flags: 0,
-            _flags_pad: 0,
-            self_pid: 0,
+            _pad_472_488: [0; 16],
             high_water: std::ptr::null_mut(),
+            _pad_496_544: [0; 48],
             mbuf: crate::raw::heap_frag::MbufList::EMPTY,
+            _pad_552_568: [0; 16],
             mbuf_sz: 0,
+            _pad_576_768: [0; 192],
         }
     }
 }
 
-const _: () = assert!(std::mem::offset_of!(NativeAbi, htop) == 0x00);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, stop) == 0x08);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, heap) == 0x10);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, hend) == 0x18);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, fcalls) == 0x20);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, exc) == 0x28);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, catches) == 0x40);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, i) == 0x48);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, arity) == 0x50);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, current) == 0x58);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, flags) == 0x60);
+// erts 29.1.1 x86_64 `struct process` (gdb `ptype /o`, `erl +JDdump true` `[r13+N]`).
+const _: () = assert!(std::mem::size_of::<NativeAbi>() == 768);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, self_pid) == 0);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, htop) == 80);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, stop) == 88);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, frame_pointer) == 96);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, exc) == 104);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, fcalls) == 120);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, flags) == 124);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, arity) == 133);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, heap) == 192);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, hend) == 200);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, i) == 248);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, catches) == 256);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, ftrace) == 288);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, current) == 464);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, high_water) == 488);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, mbuf) == 544);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, mbuf_sz) == 568);
 const _: () = assert!(pflags::F_DISABLE_GC == 0x800 && pflags::F_FORCE_GC == 0x400);
 const _: () = assert!(pflags::F_DELAY_GC == 0x2000 && pflags::F_TRAP_EXIT == 0x40_0000);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, self_pid) == 0x68);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, high_water) == 0x70);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, mbuf) == 0x78);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, mbuf_sz) == 0x80);
 
 /// A process heap with an upward bump pointer and a downward stack pointer.
 #[repr(C)]
@@ -5347,6 +5385,17 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         bit_len: usize,
     ) -> Result<Term, TermError> {
         self.sub_binary_inner(original, start, bit_len, false, false)
+    }
+
+    /// Port of erts/emulator/beam/erl_bits.c:2635 (`erts_build_sub_bitstring`), OTP-29.1.1:
+    /// extract an on-heap bitstring when `bit_len <= ERL_ONHEAP_BITS_LIMIT`.
+    pub fn extracted_sub_binary(
+        &mut self,
+        original: Term,
+        start: usize,
+        bit_len: usize,
+    ) -> Result<Term, TermError> {
+        self.sub_binary_inner(original, start, bit_len, true, false)
     }
 
     fn sub_binary_inner(

@@ -1386,6 +1386,78 @@ mod tests {
         }
     }
 
+    /// erts' `schedule_next` head, from its `start_time` test to the label after the long_schedule
+    /// start: check_monitor_long_schedule, erts_schedule and the `start_time` sequence. Calls
+    /// and absolute addresses are masked with `fill`; the `start_time` slots get Arinsal's
+    /// displacements.
+    fn schedule_next_text(dump: &str, fill: u8) -> Vec<String> {
+        use crate::scheduler_reg_disp;
+        let main = fragment_lines(dump, "process_main");
+        let head = main
+            .iter()
+            .position(|l| *l == "cmp qword ptr [rbx+16456], 0")
+            .unwrap();
+        let skip = main[head..]
+            .iter()
+            .position(|l| *l == "mov qword ptr [rbx+16448], rax")
+            .unwrap()
+            + head
+            + 1;
+        let start_time =
+            scheduler_reg_disp(core::mem::offset_of!(crate::SchedulerRegisters, start_time));
+        let start_time_i = scheduler_reg_disp(core::mem::offset_of!(
+            crate::SchedulerRegisters,
+            start_time_i
+        ));
+        let call = format!(".byte 0x40, 0xe8, {fill:#04x}, {fill:#04x}, {fill:#04x}, {fill:#04x}");
+        main[head..=skip]
+            .iter()
+            .map(|l| {
+                let l = l
+                    .replace("[rbx+16456]", &format!("[rbx{start_time:+}]"))
+                    .replace("[rbx+16448]", &format!("[rbx{start_time_i:+}]"));
+                if l.starts_with("call ") {
+                    call.clone()
+                } else if l.starts_with("mov rdi, ") && l[9..].bytes().all(|b| b.is_ascii_digit()) {
+                    format!(".byte 0x48, 0xbf{}", format!(", {fill:#04x}").repeat(8))
+                } else {
+                    crate::x86::jdump::erts_to_arinsal(&l)
+                }
+            })
+            .collect()
+    }
+
+    // process_main's schedule_next against erts' text: check_monitor_long_schedule before
+    // erts_schedule, then the long_schedule `start_time` / `start_time_i`.
+    #[test]
+    fn schedule_next_matches_erts_dump() {
+        let Some(dump) = crate::x86::jdump::erts_dump("beam_asm_global") else {
+            eprintln!("skipping: `erl +JDdump true` unavailable");
+            return;
+        };
+        let (Some(zeros), Some(ones)) = (
+            crate::x86::jdump::gnu_as(&schedule_next_text(&dump, 0)),
+            crate::x86::jdump::gnu_as(&schedule_next_text(&dump, 0xff)),
+        ) else {
+            eprintln!("skipping byte comparison: GNU binutils unavailable");
+            return;
+        };
+        let ga = BeamGlobalAssembler::new(ProcessOffsets::ERTS_X86_64).unwrap();
+        let code = ga.asm.a.bytes(Section::Code);
+        let (_, range) = ga
+            .ranges()
+            .into_iter()
+            .find(|(label, _)| *label == GlobalLabels::ProcessMain)
+            .unwrap();
+        let ours = &code[range];
+        assert!(
+            find_masked(ours, &zeros, &ones).is_some(),
+            "{:02x?}\nnot in\n{:02x?}",
+            zeros,
+            ours
+        );
+    }
+
     #[test]
     fn exception_reasons_match_erts() {
         // freason immediates of erts' handle_*_error fragments in the 29.1.1 dump.

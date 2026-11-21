@@ -2,6 +2,7 @@
 
 use arinsal_a64::enc::{Cond, Gpr, VecReg};
 
+use crate::common::process;
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 
 const C_P: Gpr = Gpr::x(21);
@@ -100,9 +101,9 @@ impl BeamModuleAssembler {
         .tagged_word();
         self.code.emit(|e| {
             e.mov_const(Gpr::x(9), crate::exc::EXC_BADARITH)?;
-            e.str_uoff(Gpr::x(9), C_P, 40)?;
+            e.str_uoff(Gpr::x(9), C_P, process::FREASON as u32)?;
             e.mov_const(Gpr::x(9), badarith)?;
-            e.str_uoff(Gpr::x(9), C_P, 48)?;
+            e.str_uoff(Gpr::x(9), C_P, process::FVALUE as u32)?;
             e.mov_reg(Gpr::x(0), Gpr::xzr())?;
             Ok(())
         })?;

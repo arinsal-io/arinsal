@@ -1,6 +1,7 @@
 //! Module-local BeamAsm code generation for calls, frames, and register moves.
 
 use super::beam_asm::{NUM_REGISTER_BACKED_XREGS, is_register_backed};
+use crate::common::process;
 use arinsal_a64::buf::IdMap;
 use std::path::Path;
 
@@ -1354,7 +1355,7 @@ impl BeamModuleAssembler {
     pub(crate) fn emit_yield_live(&mut self, live: u8) -> Result<(), ModuleError> {
         self.code.emit(|e| {
             e.mov_const(Gpr::x(9), u64::from(live))?;
-            e.strb_uoff(Gpr::x(9), C_P, 80)
+            e.strb_uoff(Gpr::x(9), C_P, process::ARITY as u16)
         })?;
         Ok(())
     }
@@ -1367,7 +1368,7 @@ impl BeamModuleAssembler {
             self.code.bind(stub)?;
             self.code.adr(Gpr::x(8), continuation)?;
             self.code.emit(|e| {
-                e.str_uoff(Gpr::x(8), C_P, 72)?;
+                e.str_uoff(Gpr::x(8), C_P, process::I as u32)?;
                 e.mov_reg(Gpr::x(2), Gpr::x(8))
             })?;
             self.emit_yield_live(live)?;
@@ -1455,7 +1456,7 @@ impl BeamModuleAssembler {
         self.code.emit(|e| e.mov_const(XREGS[0], true_word))?;
         self.code.adr(Gpr::x(8), continuation)?;
         self.code.emit(|e| {
-            e.str_uoff(Gpr::x(8), C_P, 72)?;
+            e.str_uoff(Gpr::x(8), C_P, process::I as u32)?;
             e.mov_reg(Gpr::x(2), Gpr::x(8))
         })?;
         self.emit_yield_live(1)?;
@@ -1574,7 +1575,7 @@ impl BeamModuleAssembler {
         self.code.emit(|e| e.ret(Gpr::x(30)))?;
         self.code.bind(stub)?;
         self.code.emit(|e| {
-            e.str_uoff(Gpr::x(30), C_P, 72)?;
+            e.str_uoff(Gpr::x(30), C_P, process::I as u32)?;
             e.mov_reg(Gpr::x(2), Gpr::x(30))
         })?;
         self.emit_yield_live(1)?;
@@ -2223,9 +2224,9 @@ impl BeamModuleAssembler {
         .tagged_word();
         self.code.emit(|e| {
             e.mov_const(Gpr::x(9), crate::exc::EXC_BADARG)?;
-            e.str_uoff(Gpr::x(9), C_P, 40)?;
+            e.str_uoff(Gpr::x(9), C_P, process::FREASON as u32)?;
             e.mov_const(Gpr::x(9), badarg)?;
-            e.str_uoff(Gpr::x(9), C_P, 48)
+            e.str_uoff(Gpr::x(9), C_P, process::FVALUE as u32)
         })?;
         self.branch_error_with_mfa(mfa)
     }
@@ -2268,12 +2269,6 @@ impl BeamModuleAssembler {
     // (BeamModuleAssembler::emit_raise_exception), OTP-29.1.1.
     pub(super) fn branch_error_with_mfa(&mut self, mfa: usize) -> Result<(), ModuleError> {
         self.code.emit(|e| e.mov_const(Gpr::x(3), mfa as u64))?;
-        self.code.bl(self.error_pc_label)?;
-        self.last_error_offset = self.code.offset();
-        Ok(())
-    }
-
-    pub(super) fn branch_error_preserving_bif(&mut self) -> Result<(), ModuleError> {
         self.code.bl(self.error_pc_label)?;
         self.last_error_offset = self.code.offset();
         Ok(())
@@ -2327,118 +2322,6 @@ impl BeamModuleAssembler {
         })?;
         self.fragment_call(helper)?;
         crate::emit_leave_runtime(&mut self.code, live, update)?;
-        Ok(())
-    }
-
-    /// Calls a loader-patched static NIF body through the process runtime.
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:863-900, OTP-29.1.1.
-    pub fn emit_native_body(
-        &mut self,
-        identity: usize,
-        helper: usize,
-        arity: usize,
-    ) -> Result<(), ModuleError> {
-        if arity > 6 {
-            return Err(ModuleError::InvalidOperand(
-                "native body arity exceeds X register ABI",
-            ));
-        }
-        self.emit_call_nif_body(identity, helper, arity)
-    }
-
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:863-900 (call_nif), OTP-29.1.1: the
-    // arguments above the register cache are already in the X register array.
-    fn emit_call_nif_body(
-        &mut self,
-        identity: usize,
-        helper: usize,
-        arity: usize,
-    ) -> Result<(), ModuleError> {
-        // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:924-952 (emit_call_nif_yield_helper),
-        // OTP-29.1.1: `FCALLS--` and a context switch when it reaches zero, before the NIF
-        // runs; the process resumes here with its arguments in the X registers.
-        let continuation = self.code.new_label();
-        let stub = self.code.new_label();
-        self.code.emit(|e| e.subs_imm(FCALLS, FCALLS, 1, false))?;
-        self.code.b_cond(Cond::Le, stub)?;
-        self.code.bind(continuation)?;
-        self.yield_stubs.push((
-            stub,
-            continuation,
-            u8::try_from(arity).map_err(|_| {
-                ModuleError::InvalidOperand("native body arity exceeds X register ABI")
-            })?,
-        ));
-        let update = crate::Update::HEAP_ALLOC
-            .union(crate::Update::REDUCTIONS)
-            .union(crate::Update::X_REGS);
-        self.code
-            .emit(|e| e.mov_const(Gpr::x(13), identity as u64))?;
-        // The helper may set c_p->i to a trap target, so the return address is kept on the
-        // machine stack instead of being reloaded from c_p->i.
-        self.code
-            .emit(|e| e.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -16))?;
-        crate::emit_enter_runtime(&mut self.code, 6, update)?;
-        self.code.emit(|e| {
-            e.mov_reg(Gpr::x(0), C_P)?;
-            e.mov_reg(Gpr::x(1), Gpr::x(13))?;
-            // `reg`: beam_jit_call_nif reads the arguments from the X register array.
-            crate::arm::beam_asm::load_x_reg_array(e, Gpr::x(2))
-        })?;
-        self.fragment_call(helper)?;
-        crate::emit_leave_runtime(&mut self.code, 6, update)?;
-        self.code
-            .emit(|e| e.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 16))?;
-        // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:662-679 (emit_bif_nif_epilogue),
-        // OTP-29.1.1: `emit_branch_if_not_value(ARG1, check_trap)` first; only a
-        // THE_NON_VALUE result reads `c_p->freason`, where TRAP yields and anything else
-        // raises.
-        let resume = self.code.new_label();
-        let check_trap = self.code.new_label();
-        self.code.cbz(Gpr::x(0), check_trap)?;
-        self.code.bind(resume)?;
-        self.emit_leave_frame()?;
-        self.code.emit(|e| e.ret(Gpr::x(30)))?;
-        self.code.bind(check_trap)?;
-        self.code.emit(|e| e.ldr_uoff(Gpr::x(9), C_P, 40))?;
-        // Port of erts/emulator/beam/erl_nif.c (schedule_dirty_nif), OTP-29.1.1: a dirty NIF
-        // called on a normal scheduler traps to the executor, which runs it on a dirty
-        // scheduler and resumes at `resume` with the result in x0.
-        let not_trap = self.code.new_label();
-        self.code
-            .emit(|e| e.cmp_imm(Gpr::x(9), crate::dispatch::TRAP_REASON, false))?;
-        self.code.b_cond(Cond::Ne, not_trap)?;
-        // Same context switch as a trapping light BIF (instr_bif.cpp:533-540): the resume
-        // point is pushed on E and handed over as the exit's continuation.
-        self.code.adr(Gpr::x(2), resume)?;
-        self.code.emit(|e| {
-            e.str_pre(Gpr::x(2), E, -8)?;
-            e.str_uoff(Gpr::xzr(), C_P, 40)?;
-            e.mov_const(
-                Gpr::x(1),
-                crate::dispatch::DIRTY_NIF_DISPATCH_IDENTITY as u64,
-            )?;
-            e.mov_const(Gpr::x(0), 2)?;
-            e.str_uoff(
-                Gpr::x(0),
-                SCHEDULER_REGS,
-                crate::arm::beam_asm::tmp_mem_ref(3),
-            )?;
-            e.mov_const(Gpr::x(17), arinsal_enter_native_return as *const () as u64)?;
-            e.br(Gpr::x(17))
-        })?;
-        self.code.bind(not_trap)?;
-        // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:709-717 (emit_bif_nif_epilogue):
-        // the error path hands `c_p->current`, which beam_jit_call_nif set, to
-        // raise_exception_shared as `bif_mfa`.
-        self.code.emit(|e| {
-            e.ldr_uoff(
-                Gpr::x(3),
-                Gpr::x(21),
-                std::mem::offset_of!(crate::ProcessHeader, current) as u32,
-            )
-        })?;
-        self.branch_error_preserving_bif()?;
         Ok(())
     }
 
@@ -2868,7 +2751,7 @@ mod runtime_sync_tests {
             .emit(|e| {
                 e.mov_reg(Gpr::x(0), C_P)?;
                 crate::arm::beam_asm::load_x_reg_array(e, Gpr::x(1))?;
-                e.str_uoff(Gpr::x(30), C_P, 72)?;
+                e.str_uoff(Gpr::x(30), C_P, process::I as u32)?;
                 e.mov_const(Gpr::x(17), update_runtime_state as *const () as u64)?;
                 e.blr(Gpr::x(17))
             })
@@ -2878,7 +2761,7 @@ mod runtime_sync_tests {
             .code
             .emit(|e| {
                 e.mov_reg(Gpr::x(0), Gpr::xzr())?;
-                e.ldr_uoff(Gpr::x(30), C_P, 72)
+                e.ldr_uoff(Gpr::x(30), C_P, process::I as u32)
             })
             .unwrap();
         assembler.code.emit(|e| e.ret(Gpr::x(30))).unwrap();

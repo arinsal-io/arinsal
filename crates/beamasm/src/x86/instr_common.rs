@@ -2066,8 +2066,7 @@ mod tests {
         );
     }
 
-    // erts' `self_d`: `common.id` is at offset 0 of erts' Process, `self_pid` in Arinsal's
-    // `ProcessHeader`.
+    // erts' `self_d`: `common.id` / Arinsal `self_pid` at offset 0 of the process prefix.
     #[test]
     fn self_matches_erts_dump() {
         let Some(dump) = erts_dump("lists").or_else(|| erts_dump("gen_server")) else {

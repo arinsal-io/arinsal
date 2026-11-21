@@ -7,6 +7,7 @@ use arinsal_a64::{
     enc::{Cond, Gpr, Shift, Shifted},
 };
 
+use crate::common::process;
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::types::{TypedArg, type_id};
 use arinsal_term::raw::{Tuple, term_from_bits};
@@ -551,9 +552,9 @@ impl BeamModuleAssembler {
         let mfa = self.guard_mfa(0)?;
         self.code.emit(|e| {
             e.mov_const(TMP2, crate::exc::EXC_BADARG)?;
-            e.str_uoff(TMP2, Gpr::x(21), 40)?;
+            e.str_uoff(TMP2, Gpr::x(21), process::FREASON as u32)?;
             e.mov_const(TMP2, badarg)?;
-            e.str_uoff(TMP2, Gpr::x(21), 48)?;
+            e.str_uoff(TMP2, Gpr::x(21), process::FVALUE as u32)?;
             // `emit_raise_exception(&element_mfa)`: the MFA travels in ARG4.
             e.mov_const(Gpr::x(3), mfa as u64)
         })?;

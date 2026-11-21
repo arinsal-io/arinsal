@@ -139,10 +139,6 @@ pub const fn decode_line_breakpoint_identity(identity: usize) -> Option<(u32, u1
 /// `target_pc` of the exit a traced native return takes so the executor can emit its
 /// `return_to` event; `resume_pc` is the caller continuation.
 pub const RETURN_TO_DISPATCH_IDENTITY: usize = usize::MAX - 0xF6;
-/// `target_pc` of the exit a dirty NIF called on a normal scheduler takes, so the executor
-/// can move the process to a dirty scheduler; `resume_pc` is the NIF body's return point.
-pub const DIRTY_NIF_DISPATCH_IDENTITY: usize = usize::MAX - 0xF7;
-
 impl DispatchFragments {
     /// Emits the export and light-BIF runtime fragments once for the VM.
     /// `save_calls_helper(c_p, export)` records a remote call of a process saving calls and
@@ -901,8 +897,8 @@ fn emit_apply_fun_fragment(code: &mut CodeBuffer) -> Result<(), BufferError> {
     code.bind(raise_error)?;
     emit_leave_runtime(code, 0, Update::X_REGS)?;
     code.emit(|e| {
-        e.str_uoff(Gpr::x(9), Gpr::x(21), 40)?;
-        e.str_uoff(Gpr::x(10), Gpr::x(21), 48)?;
+        e.str_uoff(Gpr::x(9), Gpr::x(21), process::FREASON as u32)?;
+        e.str_uoff(Gpr::x(10), Gpr::x(21), process::FVALUE as u32)?;
         e.mov_const(Gpr::x(0), 1)?;
         e.ret(Gpr::x(30))
     })?;
@@ -1276,8 +1272,8 @@ fn emit_raise_exception_fragment(
         encoder.ldr_uoff(Gpr::x(26), Gpr::x(19), crate::arm::beam_asm::x_ref(1))?;
         encoder.ldr_uoff(Gpr::x(27), Gpr::x(19), crate::arm::beam_asm::x_ref(2))?;
         encoder.ldr_uoff(Gpr::x(28), Gpr::x(19), crate::arm::beam_asm::x_ref(3))?;
-        encoder.ldr_uoff(Gpr::x(20), Gpr::x(21), 8)?;
-        encoder.ldr_uoff(Gpr::x(23), Gpr::x(21), 0)?;
+        encoder.ldr_uoff(Gpr::x(20), Gpr::x(21), process::STOP as u32)?;
+        encoder.ldr_uoff(Gpr::x(23), Gpr::x(21), process::HTOP as u32)?;
         encoder.br(Gpr::x(0))
     })?;
     code.bind(exit)?;
@@ -1286,8 +1282,8 @@ fn emit_raise_exception_fragment(
     // and E, so reload them or the trace ends up above the top and is overwritten.
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp (emit_leave_runtime, eHeapAlloc).
     code.emit(|encoder| {
-        encoder.ldr_uoff(Gpr::x(20), Gpr::x(21), 8)?;
-        encoder.ldr_uoff(Gpr::x(23), Gpr::x(21), 0)?;
+        encoder.ldr_uoff(Gpr::x(20), Gpr::x(21), process::STOP as u32)?;
+        encoder.ldr_uoff(Gpr::x(23), Gpr::x(21), process::HTOP as u32)?;
         encoder.str_uoff(Gpr::x(0), Gpr::x(19), crate::arm::beam_asm::tmp_mem_ref(3))?;
         encoder.mov_const(Gpr::x(17), arinsal_enter_native_return as *const () as u64)?;
         encoder.br(Gpr::x(17))
@@ -1303,8 +1299,8 @@ fn emit_raise_exception_fragment(
 // with the heap/stack reload split for the Apple core's store-to-load forwarding.
 fn emit_leave_light_bif(code: &mut CodeBuffer) -> Result<(), BufferError> {
     code.emit(|encoder| {
-        encoder.ldr_uoff(Gpr::x(23), Gpr::x(21), 0)?;
-        encoder.ldr_uoff(Gpr::x(20), Gpr::x(21), 8)
+        encoder.ldr_uoff(Gpr::x(23), Gpr::x(21), process::HTOP as u32)?;
+        encoder.ldr_uoff(Gpr::x(20), Gpr::x(21), process::STOP as u32)
     })?;
     emit_leave_runtime(
         code,
@@ -1419,7 +1415,7 @@ fn emit_call_light_bif_shared(
     code.cbnz(Gpr::x(0), store)?;
     code.bind(not_value)?;
     code.emit(|encoder| {
-        encoder.ldr_uoff(Gpr::x(9), Gpr::x(21), 40)?;
+        encoder.ldr_uoff(Gpr::x(9), Gpr::x(21), process::FREASON as u32)?;
         encoder.cmp_imm(Gpr::x(9), TRAP_REASON, false)
     })?;
     code.b_cond(Cond::Eq, trap)?;
@@ -1452,9 +1448,9 @@ fn emit_call_light_bif_shared(
         encoder.ldr_uoff(Gpr::x(26), Gpr::x(19), crate::arm::beam_asm::x_ref(1))?;
         encoder.ldr_uoff(Gpr::x(27), Gpr::x(19), crate::arm::beam_asm::x_ref(2))?;
         encoder.ldr_uoff(Gpr::x(28), Gpr::x(19), crate::arm::beam_asm::x_ref(3))?;
-        encoder.ldr_uoff(Gpr::x(20), Gpr::x(21), 8)?;
-        encoder.ldr_uoff(Gpr::x(23), Gpr::x(21), 0)?;
-        encoder.ldr_uoff(Gpr::w(22), Gpr::x(21), 32)?;
+        encoder.ldr_uoff(Gpr::x(20), Gpr::x(21), process::STOP as u32)?;
+        encoder.ldr_uoff(Gpr::x(23), Gpr::x(21), process::HTOP as u32)?;
+        encoder.ldr_uoff(Gpr::w(22), Gpr::x(21), process::FCALLS as u32)?;
         encoder.br(Gpr::x(17))
     })?;
     code.bind(scheduler_error)?;
@@ -1462,8 +1458,8 @@ fn emit_call_light_bif_shared(
     // stacktrace through `c_p->htop`; the exit bridge spills the cached HTOP and E, so reload
     // them first (erts' emit_leave_runtime reloads HTOP after the runtime call).
     code.emit(|encoder| {
-        encoder.ldr_uoff(Gpr::x(20), Gpr::x(21), 8)?;
-        encoder.ldr_uoff(Gpr::x(23), Gpr::x(21), 0)?;
+        encoder.ldr_uoff(Gpr::x(20), Gpr::x(21), process::STOP as u32)?;
+        encoder.ldr_uoff(Gpr::x(23), Gpr::x(21), process::HTOP as u32)?;
         encoder.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 32)?;
         encoder.ldr_uoff(Gpr::x(30), Gpr::x(19), crate::arm::beam_asm::tmp_mem_ref(4))?;
         encoder.br(Gpr::x(30))
@@ -1507,19 +1503,19 @@ fn emit_call_light_bif_shared(
         // frame. That is the address a trapping BIF returns to, with the result in XREG0.
         encoder.ldr_uoff(Gpr::x(17), Gpr::sp(), 8)?;
         encoder.str_pre(Gpr::x(17), Gpr::x(20), -8)?;
-        encoder.ldr_uoff(Gpr::x(1), Gpr::x(21), 72)?;
+        encoder.ldr_uoff(Gpr::x(1), Gpr::x(21), process::I as u32)?;
         encoder.mov_reg(Gpr::x(2), Gpr::x(17))?;
         encoder.mov_reg(Gpr::x(9), Gpr::xzr())?;
-        encoder.str_uoff(Gpr::x(9), Gpr::x(21), 40)?;
+        encoder.str_uoff(Gpr::x(9), Gpr::x(21), process::FREASON as u32)?;
         encoder.mov_const(Gpr::x(0), 2)
     })?;
     emit_restore_and_exit_frame(code, 32)?;
     code.bind(yield_bif)?;
     code.emit(|encoder| {
         // c_p->i = entry, c_p->arity = the export's arity, then the yield bridge.
-        encoder.str_uoff(Gpr::x(2), Gpr::x(21), 72)?;
+        encoder.str_uoff(Gpr::x(2), Gpr::x(21), process::I as u32)?;
         encoder.ldrb_uoff(Gpr::w(8), Gpr::x(3), crate::bif::EXPORT_ARITY_OFFSET as u16)?;
-        encoder.strb_uoff(Gpr::w(8), Gpr::x(21), 80)?;
+        encoder.strb_uoff(Gpr::w(8), Gpr::x(21), process::ARITY as u16)?;
         Ok(())
     })?;
     emit_enter_runtime(code, 6, RUNTIME_UPDATE)?;

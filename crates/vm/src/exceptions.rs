@@ -400,7 +400,7 @@ pub(super) fn resume(
     // process-heap root for the exception value while save_stacktrace may collect.
     p.heap.abi.exc.fvalue = trap.reason.tagged_word();
     if trap.untrappable {
-        p.heap.abi.exc.ftrace = 0;
+        p.heap.abi.ftrace = 0;
         let reason = to_owned(trap.reason)
             .map_err(|e| VmError::Unsupported(format!("exception reason {e:?}")))?;
         return Ok(Some(VmError::Raised(Box::new(Raised {
@@ -424,7 +424,7 @@ pub(super) fn resume(
         let registers = vm.reg_prefix(crate::proc_create::ATTACHED_X_REGS)?;
         save_raw(p, registers, trap.class, trap.top.as_ref())?
     };
-    p.heap.abi.exc.ftrace = crate::native_hooks::raw(trace);
+    p.heap.abi.ftrace = crate::native_hooks::raw(trace);
     trap.reason = crate::native_hooks::from_raw(p.heap.abi.exc.fvalue);
     let trace = if trap.raw_rethrow && trap.reason == atom("function_clause")? {
         let cooked = materialize(p, trace)?;
@@ -626,7 +626,7 @@ pub extern "C" fn raw_raise(
     process.heap.abi.exc.freason =
         crate::stacktrace::class_to_freason(Some(class)) & !arinsal_beamasm::exc::EXF_SAVETRACE;
     process.heap.abi.exc.fvalue = value_raw;
-    process.heap.abi.exc.ftrace = trace_raw;
+    process.heap.abi.ftrace = trace_raw;
     0
 }
 

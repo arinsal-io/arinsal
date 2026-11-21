@@ -3,6 +3,7 @@
 //! Port of erts/emulator/beam/jit/arm/instr_bs.cpp and beam_jit_bs.cpp, OTP-29.1.1.
 
 use super::beam_asm::{NUM_REGISTER_BACKED_XREGS, is_register_backed};
+use crate::common::process;
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::rt::addr;
 use arinsal_a64::enc::{Cond, Gpr};
@@ -59,12 +60,13 @@ pub(super) fn emit_bs_runtime_call(
                 }
             }
         }
-        e.str_uoff(Gpr::x(30), Gpr::x(21), 72)?;
+        e.str_uoff(Gpr::x(30), Gpr::x(21), process::I as u32)?;
         e.mov_const(Gpr::x(17), target as u64)?;
         e.blr(Gpr::x(17))
     })?;
     crate::emit_leave_runtime(&mut asm.code, live, update)?;
-    asm.code.emit(|e| e.ldr_uoff(Gpr::x(30), Gpr::x(21), 72))?;
+    asm.code
+        .emit(|e| e.ldr_uoff(Gpr::x(30), Gpr::x(21), process::I as u32))?;
     Ok(())
 }
 

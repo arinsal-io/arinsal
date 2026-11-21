@@ -400,6 +400,39 @@ impl RunStateWord<'_> {
             .map_err(|_| ())
     }
 
+    /// Port of erts/emulator/beam/erl_process.c:6899 (change_proc_schedule_state), OTP-29.1.1:
+    /// apply `clear` then `set` to `p->state` and decide the run-queue entry. `resume_process`
+    /// calls this with `clear = ERTS_PSFLG_SUSPENDED` and `set = 0`: an already-active process
+    /// that is not executing is enqueued once the suspend bit drops.
+    fn change_proc_schedule_state(&self, clear: u32, set: u32, prio: usize) -> Option<Enqueue> {
+        let mut a = self.0.load(Ordering::SeqCst);
+        loop {
+            if a & (psflg::FREE | psflg::ACTIVE) == psflg::FREE {
+                return None;
+            }
+            let mut n = (a & !clear) | set;
+            let mut enqueue = Enqueue::Not;
+            if (n & (psflg::SUSPENDED | ANY_RUNNING | psflg::IN_RUNQ | psflg::ACTIVE))
+                == psflg::ACTIVE
+                || (n & (psflg::RUNNING | psflg::RUNNING_SYS | psflg::EXITING)) == psflg::EXITING
+            {
+                enqueue = check_enqueue(&mut n, prio);
+            }
+            match self
+                .0
+                .compare_exchange_weak(a, n, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return (enqueue != Enqueue::Not).then_some(enqueue),
+                Err(current) => {
+                    if enqueue == Enqueue::Not && n == current {
+                        return None;
+                    }
+                    a = current;
+                }
+            }
+        }
+    }
+
     /// Set `ERTS_PSFLG_ACTIVE` (a message, a timeout, a resume) and decide whether the process
     /// needs an entry at `prio`: only an active process that is neither executing nor in a run
     /// queue does. `None` when no entry is to be made: already active, free, executing (the
@@ -3924,7 +3957,9 @@ impl<T: Task> Inner<T> {
     }
 
     /// `schdlr_sspnd_resume_procs`: release one internal suspend and enqueue each process.
-    // Port of erts/emulator/beam/erl_process.c (`schdlr_sspnd_resume_procs`), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_process.c:7498 (`schdlr_sspnd_resume_procs`) and
+    // :7306 (`resume_process`: `--p->rcount`, then `change_proc_schedule_state` clearing
+    // `ERTS_PSFLG_SUSPENDED` and `add2runq`), OTP-29.1.1.
     fn resume_scheduler_processes(&self, mut processes: SchedulerProcList) {
         while let Some(entry) = processes.pop_first() {
             let Some(process) = self.table.lookup(entry.pid) else {
@@ -3935,7 +3970,14 @@ impl<T: Task> Inner<T> {
                 cell.task_mut().resume_internal_suspend()
             };
             if resumed {
-                self.wake_waiting_process(process);
+                let prio = process.priority().index();
+                if let Some(kind) =
+                    process
+                        .run_state()
+                        .change_proc_schedule_state(psflg::SUSPENDED, 0, prio)
+                {
+                    self.enqueue(Scheduled::at_prio(process, kind, prio));
+                }
             }
         }
     }
@@ -10967,15 +11009,27 @@ fn run_slice<T: Task>(esdp: &ErtsSchedulerData<T>, process: &ProcRef<T>) -> u32 
         !(psflg::DIRTY_CPU_PROC | psflg::DIRTY_IO_PROC),
         Ordering::AcqRel,
     );
+    // Port of erts/emulator/beam/beam_common.c:206-302 (erts_dirty_process_main:
+    // DIRTY_RUNNING_SYS runs the dirty system task then `goto do_dirty_schedule`; otherwise
+    // erts_call_dirty_bif/nif then `goto context_switch` — never Erlang on a dirty scheduler).
+    let dirty_running_sys =
+        process.input.state().load(Ordering::Acquire) & psflg::DIRTY_RUNNING_SYS != 0;
     let mut cell = lock_cell(process);
-    if let Some(job) = cell.task_mut().take_dirty_job(kind, &esdp.registers) {
-        // Port of erts/emulator/beam/erl_nif.c:468-499 (erts_call_dirty_nif), OTP-29.1.1:
-        // the job runs without the main lock, so a dirty signal handler can take it.
-        drop(cell);
-        let result = job();
-        cell = lock_cell(process);
-        cell.task_mut().finish_dirty_job(result, &esdp.registers);
-    }
+    let ran_dirty_call = if !dirty_running_sys {
+        if let Some(job) = cell.task_mut().take_dirty_job(kind, &esdp.registers) {
+            // Port of erts/emulator/beam/erl_nif.c:468-499 (erts_call_dirty_nif), OTP-29.1.1:
+            // the job runs without the main lock, so a dirty signal handler can take it.
+            drop(cell);
+            let result = job();
+            cell = lock_cell(process);
+            cell.task_mut().finish_dirty_job(result, &esdp.registers);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let calls = {
         let mut c_p = CP::new(process, &mut cell);
         schedule_in_accounting(esdp, accounting_flags);
@@ -10988,7 +11042,9 @@ fn run_slice<T: Task>(esdp: &ErtsSchedulerData<T>, process: &ProcRef<T>) -> u32 
         let _ = T::schedule_in(&mut c_p, esdp, budget, &mut sys_calls);
         T::copy_in_registers(&mut c_p, &esdp.registers);
         let mut calls = 0;
-        T::run(&mut c_p, esdp, budget, &mut calls);
+        if !ran_dirty_call {
+            T::run(&mut c_p, esdp, budget, &mut calls);
+        }
         T::copy_out_registers(&mut c_p, &esdp.registers);
         T::schedule_out(&mut c_p, esdp, calls);
         T::trace_schedule_out(&mut c_p, esdp);

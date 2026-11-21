@@ -7,6 +7,8 @@ use arinsal_a64::{
     enc::{Emitter, EncodeError, Gpr, Shift},
 };
 
+use crate::common::process;
+
 pub mod register {
     /// Scheduler X register array base.
     pub const SCHEDULER_REGISTERS: &str = "x19";
@@ -160,17 +162,17 @@ pub fn emit_enter_runtime(
 ) -> Result<(), BufferError> {
     code.emit(|e| {
         if update.contains(Update::STACK) && update.contains(Update::HEAP) {
-            e.stp(Gpr::x(23), Gpr::x(20), Gpr::x(21), 0)?;
+            e.stp(Gpr::x(23), Gpr::x(20), Gpr::x(21), process::HTOP as i16)?;
         } else {
             if update.contains(Update::STACK) {
-                e.str_uoff(Gpr::x(20), Gpr::x(21), 8)?;
+                e.str_uoff(Gpr::x(20), Gpr::x(21), process::STOP as u32)?;
             }
             if update.contains(Update::HEAP) {
-                e.str_uoff(Gpr::x(23), Gpr::x(21), 0)?;
+                e.str_uoff(Gpr::x(23), Gpr::x(21), process::HTOP as u32)?;
             }
         }
         if update.contains(Update::REDUCTIONS) {
-            e.str_uoff(Gpr::w(22), Gpr::x(21), 32)?;
+            e.str_uoff(Gpr::w(22), Gpr::x(21), process::FCALLS as u32)?;
         }
         for (first, second) in cached_x_regs(live, update) {
             let offset = x_ref(first as u32);
@@ -197,17 +199,17 @@ pub fn emit_leave_runtime(
 ) -> Result<(), BufferError> {
     code.emit(|e| {
         if update.contains(Update::STACK) && update.contains(Update::HEAP) {
-            e.ldp(Gpr::x(23), Gpr::x(20), Gpr::x(21), 0)?;
+            e.ldp(Gpr::x(23), Gpr::x(20), Gpr::x(21), process::HTOP as i16)?;
         } else {
             if update.contains(Update::HEAP) {
-                e.ldr_uoff(Gpr::x(23), Gpr::x(21), 0)?;
+                e.ldr_uoff(Gpr::x(23), Gpr::x(21), process::HTOP as u32)?;
             }
             if update.contains(Update::STACK) {
-                e.ldr_uoff(Gpr::x(20), Gpr::x(21), 8)?;
+                e.ldr_uoff(Gpr::x(20), Gpr::x(21), process::STOP as u32)?;
             }
         }
         if update.contains(Update::REDUCTIONS) {
-            e.ldr_uoff(Gpr::w(22), Gpr::x(21), 32)?;
+            e.ldr_uoff(Gpr::w(22), Gpr::x(21), process::FCALLS as u32)?;
         }
         for (first, second) in cached_x_regs(live, update) {
             let offset = x_ref(first as u32);
@@ -263,8 +265,8 @@ pub fn emit_validate_native_cursor(code: &mut CodeBuffer) -> Result<(), BufferEr
             e.mov_reg(Gpr::x(2), Gpr::x(23))?;
             e.mov_reg(Gpr::x(5), Gpr::x(25))?;
             e.mov_reg(Gpr::x(6), Gpr::x(26))?;
-            e.ldr_uoff(Gpr::x(3), Gpr::x(21), 16)?;
-            e.ldr_uoff(Gpr::x(4), Gpr::x(21), 24)?;
+            e.ldr_uoff(Gpr::x(3), Gpr::x(21), process::HEAP as u32)?;
+            e.ldr_uoff(Gpr::x(4), Gpr::x(21), process::HEND as u32)?;
             e.mov_reg(Gpr::x(7), Gpr::x(30))?;
             e.mov_const(Gpr::x(17), report_native_cursor as *const () as u64)?;
             e.blr(Gpr::x(17))?;
@@ -279,10 +281,10 @@ pub fn emit_validate_native_cursor(code: &mut CodeBuffer) -> Result<(), BufferEr
     code.b_cond(arinsal_a64::enc::Cond::Ne, failed)?;
     code.emit(|e| e.cmp_reg(Gpr::x(20), Gpr::x(23), arinsal_a64::enc::Shift::Lsl, 0))?;
     code.b_cond(arinsal_a64::enc::Cond::Cc, failed)?;
-    code.emit(|e| e.ldr_uoff(Gpr::x(8), Gpr::x(21), 16))?;
+    code.emit(|e| e.ldr_uoff(Gpr::x(8), Gpr::x(21), process::HEAP as u32))?;
     code.emit(|e| e.cmp_reg(Gpr::x(23), Gpr::x(8), arinsal_a64::enc::Shift::Lsl, 0))?;
     code.b_cond(arinsal_a64::enc::Cond::Cc, failed)?;
-    code.emit(|e| e.ldr_uoff(Gpr::x(8), Gpr::x(21), 24))?;
+    code.emit(|e| e.ldr_uoff(Gpr::x(8), Gpr::x(21), process::HEND as u32))?;
     code.emit(|e| e.cmp_reg(Gpr::x(20), Gpr::x(8), arinsal_a64::enc::Shift::Lsl, 0))?;
     code.b_cond(arinsal_a64::enc::Cond::Hi, failed)?;
     code.b(valid)?;
@@ -291,8 +293,8 @@ pub fn emit_validate_native_cursor(code: &mut CodeBuffer) -> Result<(), BufferEr
         e.mov_const(Gpr::x(0), u64::from(instruction))?;
         e.mov_reg(Gpr::x(1), Gpr::x(20))?;
         e.mov_reg(Gpr::x(2), Gpr::x(23))?;
-        e.ldr_uoff(Gpr::x(3), Gpr::x(21), 16)?;
-        e.ldr_uoff(Gpr::x(4), Gpr::x(21), 24)?;
+        e.ldr_uoff(Gpr::x(3), Gpr::x(21), process::HEAP as u32)?;
+        e.ldr_uoff(Gpr::x(4), Gpr::x(21), process::HEND as u32)?;
         e.mov_reg(Gpr::x(5), Gpr::x(25))?;
         e.mov_reg(Gpr::x(6), Gpr::x(26))?;
         e.mov_reg(Gpr::x(7), Gpr::x(30))?;

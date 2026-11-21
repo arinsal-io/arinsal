@@ -817,7 +817,7 @@ fn found_catch(
     reg[3] = exception_class_atom(class);
     // `handle_error` leaves PRIMARY_EXCEPTION in `c_p->freason` across `found_catch`; the catch
     // code consumes it after THE_NON_VALUE in x0 (beam_common.c:517-525, :650-678).
-    process.heap.abi.exc.ftrace = 0;
+    process.heap.abi.ftrace = 0;
 }
 
 fn register_bridge_continuation() -> Result<(), &'static str> {

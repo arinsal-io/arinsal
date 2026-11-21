@@ -791,12 +791,11 @@ pub(crate) fn compile(
         arinsal_beamjit::beamasm_patch_strings(&ba, &mut memory, string_table).ok()?;
     }
     drop(env);
-    if module.awaits_native_functions() {
-        if let Err(error) = module.finish_native(beam, &functions) {
-            fail(failure, format!("{error:?}"));
-            return None;
-        }
-        crate::load::bind_native_static_nifs(module, code_ix);
+    if module.awaits_native_functions()
+        && let Err(error) = module.finish_native(beam, &functions)
+    {
+        fail(failure, format!("{error:?}"));
+        return None;
     }
     let module = &*module;
     let module_text = global_atoms().text(module.name_atom)?;

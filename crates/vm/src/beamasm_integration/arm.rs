@@ -677,10 +677,7 @@ struct VmModuleEnv<'a> {
     line_breakpoint_fragment: usize,
     /// `BIF_TRAP_EXPORT(BIF_send_2)`: the `erlang:send/2` export of the module's code.
     send_export: usize,
-    module_name: String,
     string_table_base: usize,
-    /// The module's NIFs are in this runtime (`static_nif_module`).
-    static_nifs: bool,
     functions: Vec<(String, u8)>,
     coverage: Option<arinsal_loader::Coverage>,
     lambda_targets: std::cell::RefCell<HashMap<u32, usize>>,
@@ -740,9 +737,7 @@ impl<'a> VmModuleEnv<'a> {
             breakpoint_fragment: fragments.breakpoint(),
             line_breakpoint_fragment: fragments.line_breakpoint(),
             send_export,
-            module_name: module.name.clone(),
             string_table_base: module.strings.as_ptr() as usize,
-            static_nifs: crate::load::static_nif_module(&module.name),
             functions: if module.awaits_native_functions() {
                 // A module without the interpreter form: its functions in code order, the
                 // indices of its function coverage slots (asm_load.c:757-769).
@@ -1001,26 +996,6 @@ impl ModuleEnv for VmModuleEnv<'_> {
         crate::natives::erl_process_dict::erts_pd_hash_get as *const () as usize
     }
 
-    fn native_body(&self, name: &str, arity: u8) -> Option<(usize, usize)> {
-        // Almost no module has a static NIF.
-        if !self.static_nifs {
-            return None;
-        }
-        // Port of erts/emulator/beam/jit/arm/asm_load.c:651, OTP-29.1.1: loader-patched static
-        // NIF bodies call their Rust body through the shared runtime helper.
-        let nif = crate::natives::static_nif_lookup(&self.module_name, name, arity)?;
-        let identity = crate::native_helpers::register_static_nif(
-            self.module_name.clone(),
-            name.to_owned(),
-            arity,
-            nif,
-        );
-        Some((
-            identity,
-            crate::native_helpers::arinsal_beamasm_static_nif as *const () as usize,
-        ))
-    }
-
     fn publish_lambda_target(
         &self,
         _beam: &BeamFile,
@@ -1192,7 +1167,7 @@ pub(crate) fn compile(
     module: &mut arinsal_loader::Module,
     _md5: Option<[u8; 16]>,
     line_breakpoints: bool,
-    code_ix: &crate::code_ix::CodeIndexes,
+    _code_ix: &crate::code_ix::CodeIndexes,
     failure: &mut Option<arinsal_beamjit::CompileError>,
 ) -> Option<Arc<CompiledVersion>> {
     if lifetime_trace_enabled() {
@@ -1254,7 +1229,6 @@ pub(crate) fn compile(
             );
             return None;
         }
-        crate::load::bind_native_static_nifs(module, code_ix);
     }
     let module = &*module;
     // Port of erts/emulator/beam/jit/asm_load.c:1177-1195 (beam_load_finalize_code), OTP-29.1.1:
@@ -1553,7 +1527,6 @@ pub(crate) fn count_call_unported(
     let atoms = arinsal_term::global_atoms();
     let name = match target_pc {
         d::RETURN_TO_DISPATCH_IDENTITY => "return_to_dispatch".to_owned(),
-        d::DIRTY_NIF_DISPATCH_IDENTITY => "dirty_nif".to_owned(),
         pc if d::decode_line_breakpoint_identity(pc).is_some() => "line_breakpoint".to_owned(),
         pc if pc == crate::bif_traps::bif_export_trap_pc() => match trapped {
             Some((m, f, a)) => format!(

@@ -1480,9 +1480,6 @@ pub(crate) struct SliceWork {
     /// yielded before finishing, with the trace actions its return events still need.
     /// Receive-timeout pause of the active suspends (erts `common.timer` as `ErtsPausedProcTimer`).
     pub(crate) timer_pause: Option<crate::process::TimerPause>,
-    /// Static NIF identity, native return point and target scheduler class of a NIF call
-    /// (or `enif_schedule_nif` continuation) waiting for a scheduler of that class.
-    pub(crate) native_dirty_nif: Option<(usize, usize, arinsal_bifs::SchedulerClass)>,
     /// A system task woke the process while it was executing; it runs at the next scheduling
     /// point instead.
     pub(crate) sys_tasks_deferred: bool,
@@ -1516,8 +1513,7 @@ impl SliceWork {
     /// Whether any of the fields holds work for the next slice.
     #[inline]
     pub(crate) fn any(&self) -> bool {
-        self.native_dirty_nif.is_some()
-            || self.timer_pause.is_some()
+        self.timer_pause.is_some()
             || self.bif_trap.is_some()
             || self.debug_wait_completion.is_some()
             || self.sys_tasks_deferred
@@ -1544,8 +1540,6 @@ pub(crate) struct ProcessCold {
     /// `static_flags & ERTS_STC_FLG_SHADOW_PROC` and `next` of a dirty shadow process; `None`
     /// on every real process.
     pub(crate) dirty_shadow: Option<crate::erl_nfunc_sched::ShadowNext>,
-    /// Result of a static dirty NIF executed as a dirty job.
-    pub(crate) static_nif_done: Option<Result<Term, arinsal_bifs::BifError>>,
     /// The traced function (by pc), actions and return value of a native trace frame whose
     /// return events the executor emits.
     #[cfg(target_arch = "aarch64")]
@@ -1596,10 +1590,6 @@ pub(crate) struct ProcessCold {
     /// erts `F_DIRTY_MAJOR_GC` / `F_DIRTY_MINOR_GC`: a potentially long collection the
     /// process started itself waits for a dirty CPU scheduler.
     pub(crate) dirty_gc: Option<DirtyGc>,
-    /// erts `F_HAVE_BLCKD_MSCHED`: this process holds a full multi-scheduling block.
-    pub(crate) have_blocked_multi_scheduling: bool,
-    /// erts `F_HAVE_BLCKD_NMSCHED`: this process holds a normal-scheduler block.
-    pub(crate) have_blocked_normal_multi_scheduling: bool,
     pub(crate) flags: ProcFlags,
     pub(crate) monitor_nodes: usize,
     pub(crate) group_leader: Option<arinsal_sched::Pid>,
@@ -2129,14 +2119,6 @@ impl Process {
     pub(crate) fn timer_pause_mut(&mut self) -> Option<&mut crate::process::TimerPause> {
         self.cold.as_deref_mut()?.work.timer_pause.as_mut()
     }
-    /// The pending dirty NIF, for a change that leaves it pending.
-    #[inline(always)]
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) fn native_dirty_nif_mut(
-        &mut self,
-    ) -> Option<&mut (usize, usize, arinsal_bifs::SchedulerClass)> {
-        self.cold.as_deref_mut()?.work.native_dirty_nif.as_mut()
-    }
     /// Removes the first signal of the middle queue.
     #[inline(always)]
     pub(crate) fn pop_sig_cont_signal(
@@ -2206,10 +2188,6 @@ impl Process {
     /// Construct a process with the erts minimum heap size.
     pub fn new() -> Self {
         Self::with_registers_and_min_heap(1024, 233)
-    }
-    #[cfg(test)]
-    pub(crate) fn with_registers(x_registers: usize) -> Self {
-        Self::with_registers_and_min_heap(x_registers, 64)
     }
     pub(crate) fn with_spawn_registers(x_registers: usize) -> Self {
         Self::with_spawn_registers_heap(x_registers, Self::initial_heap(233))
@@ -3058,10 +3036,6 @@ mod layout_report {
         field!("hibernate", Option<crate::process::HibernateCont>);
         field!("max_heap", crate::process::MaxHeap);
         field!(
-            "static_nif_done",
-            Option<Result<Term, arinsal_bifs::BifError>>
-        );
-        field!(
             "traced_native_call",
             Option<(usize, usize, Vec<crate::trace::CallActions>)>
         );
@@ -3072,9 +3046,5 @@ mod layout_report {
         field!("flags", ProcFlags);
         field!("btreeset", std::collections::BTreeSet<u64>);
         field!("suspend_map", std::collections::BTreeMap<arinsal_sched::Pid, std::sync::Arc<crate::suspend::SuspendMonitor>>);
-        field!(
-            "native_dirty_nif",
-            Option<(usize, usize, arinsal_bifs::SchedulerClass)>
-        );
     }
 }

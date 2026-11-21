@@ -25,6 +25,50 @@ pub(crate) fn copy_out_registers(c_p: &mut Process, reg: &[Term]) {
     c_p.x.copy_out(reg, arity);
 }
 
+/// Copy live X registers into `arg_reg`, fetch, maybe hibernate-GC, maybe clear ACTIVE, set
+/// `F_HIBERNATE_SCHED`.
+// Port of erts/emulator/beam/beam_common.c:1568-1602 (`erts_hibernate`), OTP-29.1.1.
+pub(crate) fn erts_hibernate(c_p: &mut Process, regs: &mut [Term], arity: usize) {
+    c_p.heap.abi.arity = arity as u8;
+    c_p.gc_live = arity;
+    c_p.x.copy_out(regs, arity);
+
+    // `erts_proc_lock(MSGQ|STATUS)`; `if (!erts_proc_sig_fetch(c_p))` collect and maybe
+    // clear `ERTS_PSFLG_ACTIVE`. Fetch returns `sig_qs.mq_len`.
+    if hibernate_mq_empty_after_fetch(c_p) {
+        c_p.heap.abi.exc.fvalue = Term::NIL.word();
+        c_p.garbage_collect_hibernate(arity);
+        if hibernate_mq_empty_after_fetch(c_p)
+            && let Some(probe) = c_p.signal_probe()
+        {
+            arinsal_sched::erts_wait_clear_active(probe.proc_state());
+        }
+    }
+
+    // Arinsal `do_schedule` still `copy_out_registers` (erts jumps to `schedule_next`
+    // without it). Write the GC'd `arg_reg` back so that extra copy_out keeps the hibernate
+    // heap. Harmless once process_main matches erts (x86_slice_out).
+    let live = usize::from(c_p.heap.abi.arity)
+        .min(c_p.x.len())
+        .min(regs.len());
+    if live > 0 {
+        regs[..live].copy_from_slice(&c_p.x[..live]);
+    }
+    c_p.set_hibernate_sched(true);
+}
+
+/// `erts_proc_sig_fetch(c_p)` then `mq_len == 0`.
+fn hibernate_mq_empty_after_fetch(c_p: &mut Process) -> bool {
+    arinsal_sched::erts_proc_sched_data(c_p, |process, esdp| {
+        arinsal_sched::RunCtx::with_current(esdp, |ctx| {
+            let _ = process.fetch_signals(ctx);
+            process.inbox.is_empty()
+        })
+    })
+    .flatten()
+    .unwrap_or(true)
+}
+
 /// Invoke a fun from the scheduler register array.
 // Port of erts/emulator/beam/beam_common.c:1605 (`call_fun`), OTP-29.1.1.
 #[cfg_attr(
@@ -555,7 +599,7 @@ pub extern "C" fn handle_error(
     process.heap.abi.exc.freason = exc::primary_exception(process.heap.abi.exc.freason);
     process.heap.abi.exc.fvalue = Term::NIL.tagged_word();
     let class = crate::native_helpers::get_exc_class(process.heap.abi.exc.freason);
-    let trace = crate::native_hooks::from_raw(process.heap.abi.exc.ftrace);
+    let trace = crate::native_hooks::from_raw(process.heap.abi.ftrace);
     if let Some(handler) =
         crate::native_bridge::native_found_catch(process, registers, class, reason, trace)
     {
@@ -575,7 +619,7 @@ fn terminate_proc(process: &mut Process, class: arinsal_bifs::Class, value: Term
     let stack = if class == arinsal_bifs::Class::Error {
         crate::exceptions::materialize(
             process,
-            crate::native_hooks::from_raw(process.heap.abi.exc.ftrace),
+            crate::native_hooks::from_raw(process.heap.abi.ftrace),
         )
         .and_then(|trace| {
             arinsal_term::to_owned(trace)

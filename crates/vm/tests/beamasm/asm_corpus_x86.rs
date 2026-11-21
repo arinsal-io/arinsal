@@ -98,12 +98,14 @@ fn extended_x_fixtures_load_through_x86_beamasm() {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("asm_corpus_xmem");
     std::fs::create_dir_all(&root).unwrap();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../beamjit/tests/fixtures");
-    let mut vm = crate::common::node();
-    for (file, module) in [
+    let fixtures_and_modules = [
         ("jit_xmem.erl", "jit_xmem"),
         ("jit_xmem_asm.S", "jit_xmem_asm"),
         ("jit_big_range.erl", "jit_big_range"),
-    ] {
+    ];
+    // erlc runs before the node boots: the runtime ignores SIGCHLD as erts does (sys.c
+    // erts_sys_unix_later_init), so a child spawned afterwards cannot be waited for.
+    for (file, _) in fixtures_and_modules {
         let output = std::process::Command::new("erlc")
             .arg("-o")
             .arg(&root)
@@ -115,6 +117,9 @@ fn extended_x_fixtures_load_through_x86_beamasm() {
             "erlc {file}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+    let mut vm = crate::common::node();
+    for (file, module) in fixtures_and_modules {
         let bytes = std::fs::read(root.join(format!("{module}.beam"))).unwrap();
         vm.load_bytes(&bytes)
             .unwrap_or_else(|error| panic!("{file}: x86 BeamAsm load failed: {error:?}"));

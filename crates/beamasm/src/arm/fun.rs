@@ -2,6 +2,7 @@
 
 use arinsal_a64::enc::{Cond, Gpr};
 
+use crate::common::process;
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::{Update, emit_enter_runtime, emit_leave_runtime};
 
@@ -384,7 +385,8 @@ pub(crate) fn emit_call_fun_error(
     let update = Update::HEAP_ALLOC
         .union(Update::X_REGS)
         .union(Update::REDUCTIONS);
-    asm.code.emit(|e| e.str_uoff(Gpr::x(4), Gpr::x(21), 72))?;
+    asm.code
+        .emit(|e| e.str_uoff(Gpr::x(4), Gpr::x(21), process::I as u32))?;
     emit_enter_runtime(&mut asm.code, 6, update)?;
     asm.code.emit(|e| {
         e.mov_reg(Gpr::x(0), Gpr::x(21))?;
@@ -395,7 +397,8 @@ pub(crate) fn emit_call_fun_error(
     })?;
     asm.fragment_call(helper)?;
     emit_leave_runtime(&mut asm.code, 6, update)?;
-    asm.code.emit(|e| e.ldr_uoff(Gpr::x(30), Gpr::x(21), 72))?;
+    asm.code
+        .emit(|e| e.ldr_uoff(Gpr::x(30), Gpr::x(21), process::I as u32))?;
     asm.branch_error_from_lr()?;
     Ok(())
 }

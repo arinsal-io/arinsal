@@ -275,6 +275,25 @@ pub(crate) fn tuple_view<'a>(t: Term) -> Option<TupleRef<'a>> {
     unsafe { t.tuple_ref() }
 }
 
+/// The `size`/`data`/`ref_bin` fields `enif_inspect_binary` writes.
+pub(crate) fn write_inspected_binary(out: *mut crate::ErlNifBinary, data: *mut u8, size: usize) {
+    let bin = deref_mut(out);
+    bin.size = size;
+    bin.data = data;
+    bin.ref_bin = std::ptr::null_mut();
+}
+
+/// `bin->data = (unsigned char*)&bin->data` for the empty iolist (`[]`) in
+/// `enif_inspect_iolist_as_binary` (erl_nif.c:1391-1396).
+pub(crate) fn write_empty_iolist_binary(out: *mut crate::ErlNifBinary) {
+    // SAFETY: `out` is the caller's live `ErlNifBinary` for this ABI call.
+    unsafe {
+        (*out).size = 0;
+        (*out).data = std::ptr::addr_of_mut!((*out).data).cast();
+        (*out).ref_bin = std::ptr::null_mut();
+    }
+}
+
 /// Whether a static `ErlNifFunc` table contains `name/arity`.
 pub(crate) fn entry_has_function(
     funcs: *const crate::ErlNifFunc,

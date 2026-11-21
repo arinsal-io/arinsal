@@ -935,7 +935,7 @@ fn compare_module(ga: &BeamGlobalAssembler, module: &'static str) -> ModuleRepor
 }
 
 /// Boot functions byte-equal to erts on main; only ever raised.
-const MIN_EQUAL_FUNCTIONS: usize = 1526;
+const MIN_EQUAL_FUNCTIONS: usize = 1653;
 
 #[test]
 fn boot_modules_match_erts_dump_function_by_function() {

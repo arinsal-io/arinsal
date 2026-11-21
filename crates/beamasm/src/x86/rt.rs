@@ -774,6 +774,18 @@ unsafe extern "C" {
     /// `void *erts_psd_get(Process *p, int ix)` (erl_process.h): the process-specific
     /// pointer at `ix`, or null.
     pub fn erts_psd_get(c_p: *mut crate::ProcessHeader, ix: i32) -> *mut c_void;
+    /// `void check_monitor_long_schedule(Process *c_p, Uint64 start_time, ErtsCodePtr
+    /// start_time_i)` (beam_common.h): the long_schedule system monitor test of a slice.
+    pub fn check_monitor_long_schedule(
+        c_p: *mut crate::ProcessHeader,
+        start_time: u64,
+        start_time_i: usize,
+    );
+    /// `Uint64 erts_timestamp_millis(void)` (global.h).
+    pub fn erts_timestamp_millis() -> u64;
+    /// `Uint erts_system_monitor_long_schedule` (erl_process.h): the lowest long_schedule
+    /// limit, 0 when off.
+    pub safe static erts_system_monitor_long_schedule: u64;
     /// `int arinsal_slice_step(Process *c_p)`: the Rust slice of `c_p` after schedule-in;
     /// nonzero when `process_main` jumps to `c_p->i`. Deviation (Step D, see
     /// `x86::process_main`): erts has no such call.
@@ -1226,6 +1238,17 @@ mod tests {
     extern "C" fn erts_psd_get(_: *mut crate::ProcessHeader, _: i32) -> *mut c_void {
         core::ptr::null_mut()
     }
+    #[unsafe(no_mangle)]
+    extern "C" fn check_monitor_long_schedule(_: *mut crate::ProcessHeader, _: u64, _: usize) {
+        unreachable!("byte-test fixture")
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_timestamp_millis() -> u64 {
+        unreachable!("byte-test fixture")
+    }
+    /// Fixture for the VM's `erts_system_monitor_long_schedule`: long_schedule off.
+    #[unsafe(no_mangle)]
+    static erts_system_monitor_long_schedule: u64 = 0;
     /// The slice of a test job is its one native entry: `process_main` enters it at
     /// schedule-in.
     #[unsafe(no_mangle)]
