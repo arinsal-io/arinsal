@@ -67,7 +67,7 @@ impl Process {
             // `fvalue` and `ftrace` are roots (erl_gc.c:2678-2690); a BIF that failed before
             // `erts_gc_after_bif_call_lhf` collects keeps its exception there.
             && !matches!(self.heap.abi.exc.fvalue & 3, 1 | 2)
-            && !matches!(self.heap.abi.exc.ftrace & 3, 1 | 2)
+            && !matches!(self.heap.abi.ftrace & 3, 1 | 2)
             && self.apply_inline_len == 0
             && self.cold.as_ref().is_none_or(|cold| {
                 cold.persistent_get_all.is_none()
@@ -83,7 +83,6 @@ impl Process {
                 crate::proc_create::raw::ERTS_PSD_CALL_MEMORY_BP,
             )
             .is_none_or(Vec::is_empty)
-            && !self.has_dirty_result_roots()
             && !self.max_heap_limited()
             && self
                 .self_pid()
@@ -188,12 +187,12 @@ impl Process {
         // Port of erts/emulator/beam/erl_gc.c:2678-2690 (`setup_rootset`), OTP-29.1.1.
         let mut exc_roots = [
             crate::native_hooks::from_raw(self.heap.abi.exc.fvalue),
-            crate::native_hooks::from_raw(self.heap.abi.exc.ftrace),
+            crate::native_hooks::from_raw(self.heap.abi.ftrace),
         ];
         let exc_heap = |word: u64| matches!(word & 3, 1 | 2);
         let exc_rooted = [
             exc_heap(self.heap.abi.exc.fvalue),
-            exc_heap(self.heap.abi.exc.ftrace),
+            exc_heap(self.heap.abi.ftrace),
         ];
         let mut roots = arinsal_term::GcRootSet::new();
         for (root, rooted) in exc_roots.iter_mut().zip(exc_rooted) {
@@ -221,9 +220,6 @@ impl Process {
                 roots.push_term(&mut state.result);
             }
             roots.push(&mut cold.apply_roots);
-            for root in crate::dirty::dirty_result_slots(cold.static_nif_done.as_mut()) {
-                roots.push_term(root);
-            }
         }
         for event in &mut self.sig_cont {
             if let Some(message) = Self::sig_cont_message_mut(&mut event.payload) {
@@ -249,7 +245,7 @@ impl Process {
             self.heap.abi.exc.fvalue = exc_roots[0].tagged_word();
         }
         if exc_rooted[1] {
-            self.heap.abi.exc.ftrace = exc_roots[1].tagged_word();
+            self.heap.abi.ftrace = exc_roots[1].tagged_word();
         }
         if let Some(pid) = traced {
             self.trace_gc(pid, end_tag, stats.words_reclaimed as usize);
@@ -384,8 +380,7 @@ impl Process {
             return;
         }
         arinsal_term::validate::set_context(when);
-        let mut roots: Vec<Term> = self.x[..live.min(self.x.len())].to_vec();
-        roots.extend(self.dirty_result_roots());
+        let roots: Vec<Term> = self.x[..live.min(self.x.len())].to_vec();
         arinsal_term::validate::check_roots_if_active(&self.heap, &roots, &[]);
     }
 
@@ -412,12 +407,7 @@ impl Process {
             .native_retry()
             .and(self.native_retry_site())
             .is_some_and(|(resume, site)| in_native(resume) || in_native(site));
-        let dirty = self
-            .cold
-            .as_deref()
-            .and_then(|cold| cold.native_dirty_nif)
-            .is_some_and(|(_, resume, _)| in_native(resume));
-        if retry || dirty {
+        if retry {
             return true;
         }
         for index in 0..self.heap.stack_words() {
@@ -448,7 +438,7 @@ impl Process {
     /// Drop `freason`, `fvalue` and `ftrace` when the saved stacktrace names `module`.
     // Port of erts/emulator/beam/beam_bif_load.c:1191-1213 (check_process_code), OTP-29.1.1.
     fn discard_ftrace_in_code(&mut self, module: usize, in_native: &impl Fn(usize) -> bool) {
-        let word = self.heap.abi.exc.ftrace;
+        let word = self.heap.abi.ftrace;
         // erts compares with `NIL`. This ABI stores "no trace" as 0 (every other clear of
         // the slot); `NIL` is `0x3b` and would pass the `!= 0` tests that stand in for `!= NIL`.
         if word == 0 || word == Term::NIL.tagged_word() {
@@ -460,6 +450,6 @@ impl Process {
         }
         self.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_NULL;
         self.heap.abi.exc.fvalue = 0;
-        self.heap.abi.exc.ftrace = 0;
+        self.heap.abi.ftrace = 0;
     }
 }

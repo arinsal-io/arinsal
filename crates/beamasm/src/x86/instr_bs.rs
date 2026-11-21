@@ -1949,10 +1949,9 @@ impl BeamModuleAssembler {
             }
             self.asm.mov_imm(ARG5, alloc)?;
             self.asm.mov_imm(ARG6, seg.unit)?;
-            let append_source = seg
-                .src
-                .copy(live)
-                .ok_or(AsmError::Operand("bs_create_bin append source"))?;
+            // `ArgXRegister(Live)`: the source goes to the first free X register whatever its
+            // kind (a literal binary is a valid append source too).
+            let append_source = ArgVal::X(live);
             self.mov_arg(append_source, seg.src, ARG1)?;
             self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
             self.asm.load_x_reg_array(ARG2)?;

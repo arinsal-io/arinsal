@@ -9,6 +9,7 @@ use arinsal_term::{
     raw::{Cons, Tuple, bitstring_extent, term_from_bits},
 };
 
+use crate::common::process;
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::rt::addr;
 use crate::types::{ArgType, TypedArg, type_id};
@@ -464,13 +465,14 @@ impl BeamModuleAssembler {
                 e.mov_reg(Gpr::x(index as u8 + 1), arg)?;
             }
             e.mov_const(Gpr::x(17), target as u64)?;
-            e.str_uoff(Gpr::x(30), Gpr::x(21), 72)?;
+            e.str_uoff(Gpr::x(30), Gpr::x(21), process::I as u32)?;
             e.blr(Gpr::x(17))
         })?;
         emit_leave_runtime(&mut self.code, 6, update)?;
         // The caller tests the result (`cmp ARG1, am_true` / THE_NON_VALUE), as each erts
         // emitter does after `runtime_call`.
-        self.code.emit(|e| e.ldr_uoff(Gpr::x(30), Gpr::x(21), 72))?;
+        self.code
+            .emit(|e| e.ldr_uoff(Gpr::x(30), Gpr::x(21), process::I as u32))?;
         Ok(())
     }
 
@@ -896,13 +898,13 @@ impl BeamModuleAssembler {
         self.code.emit(|e| {
             e.mov_reg(Gpr::x(0), Gpr::x(11))?;
             e.mov_reg(Gpr::x(1), Gpr::x(12))?;
-            e.str_uoff(Gpr::x(30), Gpr::x(21), 72)?;
+            e.str_uoff(Gpr::x(30), Gpr::x(21), process::I as u32)?;
             e.mov_const(Gpr::x(17), eq as u64)?;
             e.blr(Gpr::x(17))
         })?;
         emit_leave_runtime(&mut self.code, 6, Update::NONE)?;
         self.code.emit(|e| {
-            e.ldr_uoff(Gpr::x(30), Gpr::x(21), 72)?;
+            e.ldr_uoff(Gpr::x(30), Gpr::x(21), process::I as u32)?;
             // `eq` returns a C int: only the low word of x0 is defined.
             e.and_imm(Gpr::x(0), Gpr::x(0), 0xffff_ffff)
         })?;
@@ -1418,7 +1420,7 @@ impl BeamModuleAssembler {
                 }
             }
             e.mov_const(Gpr::x(9), crate::exc::EXC_BADARG)?;
-            e.str_uoff(Gpr::x(9), Gpr::x(21), 40)
+            e.str_uoff(Gpr::x(9), Gpr::x(21), process::FREASON as u32)
         })?;
         self.branch_error_with_mfa(mfa)
     }
@@ -1604,8 +1606,8 @@ impl BeamModuleAssembler {
                 self.code.emit(|e| {
                     e.mov_reg(Gpr::x(25), map_reg)?;
                     e.mov_const(Gpr::x(9), EXC_BADMAP)?;
-                    e.str_uoff(Gpr::x(9), Gpr::x(21), 40)?;
-                    e.str_uoff(Gpr::x(25), Gpr::x(21), 48)
+                    e.str_uoff(Gpr::x(9), Gpr::x(21), process::FREASON as u32)?;
+                    e.str_uoff(Gpr::x(25), Gpr::x(21), process::FVALUE as u32)
                 })?;
                 let mfa = self.guard_mfa(5)?;
                 self.branch_error_with_mfa(mfa)?;
@@ -1849,7 +1851,8 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:844-857, OTP-29.1.1
     pub fn emit_bif_self(&mut self, destination: ArgVal) -> Result<(), ModuleError> {
         let output = self.guard_destination(destination)?;
-        self.code.emit(|e| e.ldr_uoff(output, Gpr::x(21), 104))?;
+        self.code
+            .emit(|e| e.ldr_uoff(output, Gpr::x(21), process::SELF_PID as u32))?;
         self.store_guard_result(destination, output)?;
         Ok(())
     }

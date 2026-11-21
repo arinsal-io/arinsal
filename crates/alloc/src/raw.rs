@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 const WORD_BYTES: usize = std::mem::size_of::<usize>();
 const BIN_FLAG_WRITABLE: u64 = 1 << 2;
@@ -587,6 +587,81 @@ pub(crate) fn words_at<'a>(ptr: *const u64, len: usize) -> &'a [u64] {
 pub(crate) fn words_at_mut<'a>(ptr: *mut u64, len: usize) -> &'a mut [u64] {
     // SAFETY: callers pass a live, aligned payload of `len` words and exclusive access for `'a`.
     unsafe { std::slice::from_raw_parts_mut(ptr, len) }
+}
+
+/// Values `sys_alloc_stat` reports after `sys_alloc_opt` of erts `utils.c`.
+// Port of erts/emulator/beam/sys.h (`SysAllocStat`), OTP-29.1.1.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SysAllocStat {
+    /// `M_TRIM_THRESHOLD` in bytes, or -1 when `mallopt` is unavailable or refused it.
+    pub trim_threshold: i32,
+    /// `M_TOP_PAD` in bytes, or -1 when `mallopt` is unavailable or refused it.
+    pub top_pad: i32,
+}
+
+/// `erts_init_utils_mem`: the mallopt-backed tunables start unknown.
+static TRIM_THRESHOLD: AtomicI32 = AtomicI32::new(-1);
+static TOP_PAD: AtomicI32 = AtomicI32::new(-1);
+
+/// Default `+MYtt` (`ERTS_DEFAULT_TRIM_THRESHOLD`).
+// Port of erts/emulator/beam/sys.h:940, OTP-29.1.1.
+pub const ERTS_DEFAULT_TRIM_THRESHOLD: i32 = 128 * 1024;
+/// Default `+MYtp` (`ERTS_DEFAULT_TOP_PAD`).
+// Port of erts/emulator/beam/sys.h:941, OTP-29.1.1.
+pub const ERTS_DEFAULT_TOP_PAD: i32 = 0;
+
+/// `sys_alloc_stat` of utils.c: the last values `sys_alloc_opt` stored.
+// Port of erts/emulator/beam/utils.c:3159 (`sys_alloc_stat`), OTP-29.1.1.
+pub fn sys_alloc_stat() -> SysAllocStat {
+    apply_default_sys_alloc_opts();
+    SysAllocStat {
+        trim_threshold: TRIM_THRESHOLD.load(Ordering::Relaxed),
+        top_pad: TOP_PAD.load(Ordering::Relaxed),
+    }
+}
+
+/// `erts_alloc_init` applies the default trim threshold and top pad through `sys_alloc_opt`.
+// Port of erts/emulator/beam/erl_alloc.c:799-800, OTP-29.1.1.
+pub fn apply_default_sys_alloc_opts() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = sys_alloc_opt(SysAllocOpt::TrimThreshold, ERTS_DEFAULT_TRIM_THRESHOLD);
+        let _ = sys_alloc_opt(SysAllocOpt::TopPad, ERTS_DEFAULT_TOP_PAD);
+    });
+}
+
+/// `SYS_ALLOC_OPT_*` keys of utils.c `sys_alloc_opt`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SysAllocOpt {
+    TrimThreshold,
+    TopPad,
+}
+
+/// `sys_alloc_opt` of utils.c: `mallopt` on glibc, then remember the value.
+// Port of erts/emulator/beam/utils.c:3105-3156, OTP-29.1.1.
+fn sys_alloc_opt(opt: SysAllocOpt, value: i32) -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let key = match opt {
+            SysAllocOpt::TrimThreshold => libc::M_TRIM_THRESHOLD,
+            SysAllocOpt::TopPad => libc::M_TOP_PAD,
+        };
+        // SAFETY: `mallopt` only updates glibc malloc tunables; erts passes these same
+        // `M_TRIM_THRESHOLD` / `M_TOP_PAD` keys from `erts_alloc_init`.
+        if unsafe { libc::mallopt(key, value) } == 0 {
+            return false;
+        }
+        match opt {
+            SysAllocOpt::TrimThreshold => TRIM_THRESHOLD.store(value, Ordering::Relaxed),
+            SysAllocOpt::TopPad => TOP_PAD.store(value, Ordering::Relaxed),
+        }
+        true
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        let _ = (opt, value);
+        false
+    }
 }
 
 /// A system page size in bytes on the current host.

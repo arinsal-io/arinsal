@@ -99,6 +99,41 @@ pub(crate) fn nif_mod_from_raw(m: usize) -> std::sync::Arc<crate::natives::nif::
     unsafe { std::sync::Arc::from_raw(m as *const crate::natives::nif::ModuleNif) }
 }
 
+/// Take the `Arc<ModuleNif>` reference owned by one pending NIF load finisher.
+pub(crate) fn nif_mod_from_code_barrier(
+    data: *mut (),
+) -> std::sync::Arc<crate::natives::nif::ModuleNif> {
+    // SAFETY: `data` is the strong reference transferred with `Arc::into_raw` when this code
+    // barrier finisher was scheduled; each finisher takes that reference exactly once.
+    unsafe { std::sync::Arc::from_raw(data.cast()) }
+}
+
+/// `erts_atomic32_read_bset_nob(&proc->state, DIRTY_CPU_PROC | DIRTY_IO_PROC, flag)`.
+// Port of erts/emulator/beam/erl_nif.c:3466 (static_schedule_dirty_nif), OTP-29.1.1.
+pub(crate) fn bset_proc_dirty_psflg(c_p: &mut crate::Process, flag: u32) {
+    use arinsal_sched::psflg;
+    // SAFETY: `PROCESS_STATE_OFFSET` is `offsetof(Process, state)`; `c_p` is a live process.
+    let state = unsafe {
+        &*std::ptr::from_mut(c_p)
+            .cast::<u8>()
+            .add(crate::PROCESS_STATE_OFFSET)
+            .cast::<std::sync::atomic::AtomicU32>()
+    };
+    let _ = state.fetch_update(
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+        |word| Some((word & !(psflg::DIRTY_CPU_PROC | psflg::DIRTY_IO_PROC)) | flag),
+    );
+}
+
+/// The process whose heap is `heap`: `Process` is `repr(C)` with `heap` first, as erts'
+/// `Process` starts at the same address as the native prefix `call_nif` receives.
+pub(crate) fn process_from_heap(
+    heap: &mut arinsal_term::ProcessHeap,
+) -> Option<&mut crate::Process> {
+    crate::native_hooks::process_from_header(std::ptr::from_mut(heap).cast())
+}
+
 /// `c_p` of `esdp->current_nif` on a normal scheduler.
 pub(crate) fn current_nif_proc<'a>(c_p: *mut crate::Process) -> Option<&'a mut crate::Process> {
     // SAFETY: `beam_jit_call_nif` sets `c_p` to the process it runs for the span of the NIF

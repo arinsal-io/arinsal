@@ -26,8 +26,8 @@ const ARG4: Gpr = Gpr::x(3);
 const TMP1: Gpr = Gpr::x(8);
 const TMP2: Gpr = Gpr::x(9);
 const SUPER_TMP: Gpr = Gpr::x(17);
-const PROCESS_I: u32 = 72;
-const PROCESS_ARITY: u16 = 80;
+const PROCESS_I: u32 = crate::common::process::I as u32;
+const PROCESS_ARITY: u16 = crate::common::process::ARITY as u16;
 const PROCESS_CURRENT: u32 = core::mem::offset_of!(crate::ProcessHeader, current) as u32;
 /// `message_ptr` (TMP_MEM2q): where the receive helper leaves the message it made available.
 const MESSAGE_PTR: u32 = tmp_mem_ref(1);

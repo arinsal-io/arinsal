@@ -1,5 +1,8 @@
 //! Term-oriented NIF entry points.
-use crate::raw::{binary_view, cons, cstr, deref_mut, float_view, list_iter, slice, tuple_view};
+use crate::raw::{
+    binary_view, cons, cstr, deref_mut, float_view, list_iter, slice, tuple_view,
+    write_empty_iolist_binary, write_inspected_binary,
+};
 use crate::{ErlNifBinary, ErlNifEnv, bits, put, term};
 use arinsal_term::{
     Term, TermBuilder, TermKind, cmp, copy_term, exact_eq, global_atoms, internal_salted_hash,
@@ -106,7 +109,10 @@ pub extern "C" fn enif_is_empty_list(_: *mut ErlNifEnv, t: Term) -> c_int {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_is_binary(_: *mut ErlNifEnv, t: Term) -> c_int {
-    i32::from(binary_bytes(t).is_some())
+    // Port of erts/emulator/beam/erl_nif.c:1248-1251 (enif_is_binary), OTP-29.1.1:
+    // `is_bitstring(term) && TAIL_BITS(bitstring_size(term)) == 0`. An unaligned
+    // sub-binary whose size is a whole number of bytes is still a binary.
+    i32::from(binary_view(t).is_some_and(|view| view.bit_len().is_multiple_of(8)))
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_is_identical(a: Term, b: Term) -> c_int {
@@ -752,13 +758,8 @@ pub extern "C" fn enif_inspect_binary(e: *mut ErlNifEnv, t: Term, out: *mut ErlN
     if out.is_null() {
         return 0;
     };
-    // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
-    unsafe {
-        // Only the fields erts writes: libraries built for API 2.4 have a smaller struct.
-        (*out).size = data.len();
-        (*out).data = data.as_ptr().cast_mut();
-        (*out).ref_bin = ptr::null_mut();
-    };
+    // Only the fields erts writes: libraries built for API 2.4 have a smaller struct.
+    write_inspected_binary(out, data.as_ptr().cast_mut(), data.len());
     1
 }
 #[unsafe(no_mangle)]
@@ -819,38 +820,7 @@ pub extern "C" fn enif_make_sub_binary(
     let Some(len) = size.checked_mul(8) else {
         return enif_make_badarg(e);
     };
-    built(env(e), |b| b.sub_binary(t, start, len))
-}
-fn append_iolist(t: Term, out: &mut Vec<u8>) -> bool {
-    if let Some(bytes) = binary_bytes(t) {
-        out.extend_from_slice(bytes);
-        return true;
-    };
-    if let Some(n) = t.as_small() {
-        if let Ok(b) = u8::try_from(n) {
-            out.push(b);
-            return true;
-        }
-        return false;
-    };
-    if t == Term::NIL {
-        return true;
-    };
-    let mut next = t;
-    while let Some((head, tail)) =
-        // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
-        cons(next)
-    {
-        if !append_iolist(head, out) {
-            return false;
-        };
-        next = tail
-    }
-    next == Term::NIL
-        || binary_bytes(next).is_some_and(|b| {
-            out.extend_from_slice(b);
-            true
-        })
+    built(env(e), |b| b.extracted_sub_binary(t, start, len))
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_inspect_iolist_as_binary(
@@ -858,26 +828,31 @@ pub extern "C" fn enif_inspect_iolist_as_binary(
     t: Term,
     out: *mut ErlNifBinary,
 ) -> c_int {
+    // Port of erts/emulator/beam/erl_nif.c:1385-1407 (enif_inspect_iolist_as_binary), OTP-29.1.1.
     if out.is_null() {
         return 0;
     };
     if enif_inspect_binary(e, t, out) == 1 {
         return 1;
     };
-    let mut data = Vec::new();
-    if !append_iolist(t, &mut data) {
+    if t == Term::NIL {
+        write_empty_iolist_binary(out);
+        return 1;
+    }
+    let mut size = arinsal_term::erl_iolist::IolistSizeWalk::new(t);
+    let Ok((true, _)) = size.step(usize::MAX) else {
+        return 0;
+    };
+    let length = size.take_size();
+    let mut data = vec![0_u8; length];
+    let mut copy = arinsal_term::erl_iolist::IolistCopyWalk::new(t);
+    let Ok((true, _)) = copy.step(&mut data, usize::MAX) else {
         return 0;
     };
     let env = env(e);
     env.scratch.push(data);
     let b = env.scratch.last().unwrap();
-    // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
-    unsafe {
-        // Only the fields erts writes: libraries built for API 2.4 have a smaller struct.
-        (*out).size = b.len();
-        (*out).data = b.as_ptr().cast_mut();
-        (*out).ref_bin = ptr::null_mut();
-    };
+    write_inspected_binary(out, b.as_ptr().cast_mut(), b.len());
     1
 }
 

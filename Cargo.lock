@@ -333,6 +333,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arinsal-nif-tracer"
+version = "0.0.1"
+dependencies = [
+ "arinsal-nif",
+ "arinsal-term",
+ "similar-asserts",
+]
+
+[[package]]
 name = "arinsal-nif-tty"
 version = "0.0.1"
 dependencies = [
@@ -348,15 +357,11 @@ dependencies = [
 name = "arinsal-nif-zlib"
 version = "0.0.1"
 dependencies = [
- "arinsal-bifs",
  "arinsal-difftest",
  "arinsal-etf",
  "arinsal-nif",
- "arinsal-sched",
  "arinsal-term",
- "libc",
  "libz-sys",
- "num-traits",
  "similar-asserts",
  "zstd-sys",
 ]
@@ -455,6 +460,7 @@ dependencies = [
  "arinsal-nif-buffer",
  "arinsal-nif-file",
  "arinsal-nif-socket",
+ "arinsal-nif-tracer",
  "arinsal-nif-tty",
  "arinsal-nif-zlib",
  "arinsal-packet",

@@ -128,12 +128,6 @@ fn bind_import_targets_of(
             import.set_class(class);
             continue;
         }
-        if import.bif.is_none()
-            && let Some(bif) =
-                natives::plain_static_nif_lookup(import.module, import.function, import.arity)
-        {
-            import.set_extra_bif(bif);
-        }
         let (class, bits) = natives::classify(
             import.module,
             import.function,
@@ -149,37 +143,6 @@ fn bind_import_targets_of(
     }
 }
 
-/// The modules whose NIFs are in this runtime (`erl_nif.c` `erts_load_static_nif`).
-pub(crate) fn static_nif_module(name: &str) -> bool {
-    matches!(
-        name,
-        "prim_file" | "zlib" | "zstd" | "prim_tty" | "prim_socket" | "prim_net" | "erts_debug"
-    )
-}
-
-/// The static NIF of a function of a module in [`static_nif_module`].
-fn static_nif_body(module: &str, function: &str, arity: u8) -> Option<arinsal_bifs::BifFn> {
-    natives::static_nif_lookup(module, function, arity).or_else(|| {
-        (module == "erts_debug")
-            .then(|| arinsal_bifs::lookup(module, function, arity))
-            .flatten()
-    })
-}
-
-/// Binds the static NIF bodies of a module whose functions the emitter has just found.
-pub(crate) fn bind_native_static_nifs(module: &Module, code_ix: &crate::code_ix::CodeIndexes) {
-    if !static_nif_module(&module.name) {
-        return;
-    }
-    for (ordinal, (_, function, arity)) in module.functions.iter().enumerate() {
-        let Some(native) = static_nif_body(&module.name, function, *arity) else {
-            continue;
-        };
-        if let Some(index) = code_ix.push_native_fn(crate::natives::nif::NativeFn::Bif(native)) {
-            module.set_nif_body(ordinal, index);
-        }
-    }
-}
 #[derive(Clone)]
 pub(crate) struct CodeMeta {
     pub(crate) beam: BeamFile,
@@ -726,7 +689,6 @@ impl Vm {
         crate::code_ix::global();
         crate::natives::sys::initialize_statistics_origins();
         crate::erl_init::erts_set_root_dir(otp_root);
-        arinsal_nif_zlib::set_scheduler_caller(crate::natives::nif::scheduler_caller);
         Self {}
     }
 
@@ -806,8 +768,6 @@ impl Vm {
             None => arinsal_loader::module_uniq(bytes).map_err(|e| VmError::Load(e.to_string()))?,
         };
         funs::set_module_uniq(&mut module, uniq);
-        // The functions of a module that is not emitted yet are not known: its NIF bodies
-        // are bound after the emitter has found them (`bind_native_static_nifs`).
         let known = beamasm_integration::known_imports(&module.imports);
         bind_import_targets_of(&mut module, &known);
         Ok(module)

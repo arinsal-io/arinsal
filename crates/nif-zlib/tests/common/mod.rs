@@ -1,23 +1,30 @@
-//! Calls the `zlib` NIFs of the static library as the emulator does: the library is
+//! Calls the `zlib`/`zstd` NIFs of the static libraries as the emulator does: the library is
 //! loaded through its `ErlNifEntry` and every call runs between pre_nif and post_nif.
 #![allow(dead_code)]
 
 use std::sync::OnceLock;
 
 use arinsal_etf::OwnedTerm as O;
-use arinsal_nif::NifLibrary;
+use arinsal_nif::{ErlNifEntry, NifLibrary};
 use arinsal_term::{ProcessHeap, Term, from_owned, to_owned};
+
+fn load(entry: &'static ErlNifEntry, module: &str) -> NifLibrary {
+    let image = arinsal_nif::static_nif_image(entry, module).unwrap();
+    let library = image.commit(Term::NIL).unwrap();
+    library.commit_standalone_types();
+    library
+}
 
 /// The loaded static `zlib` library.
 pub fn library() -> &'static NifLibrary {
     static LIBRARY: OnceLock<NifLibrary> = OnceLock::new();
-    LIBRARY.get_or_init(|| {
-        let image =
-            arinsal_nif::static_nif_image(arinsal_nif_zlib::zlib_nif_init(), "zlib").unwrap();
-        let library = image.commit(Term::NIL).unwrap();
-        library.commit_standalone_types();
-        library
-    })
+    LIBRARY.get_or_init(|| load(arinsal_nif_zlib::zlib_nif_init(), "zlib"))
+}
+
+/// The loaded static `zstd` library.
+pub fn zstd_library() -> &'static NifLibrary {
+    static LIBRARY: OnceLock<NifLibrary> = OnceLock::new();
+    LIBRARY.get_or_init(|| load(arinsal_nif_zlib::zstd_nif_init(), "zstd"))
 }
 
 /// Whether the library has `name/arity`.
@@ -74,4 +81,57 @@ pub fn call(name: &str, args: &[O]) -> Result<O, O> {
 pub fn call_as(name: &str, args: &[O], pid: Option<O>) -> Result<O, O> {
     let mut heap = ProcessHeap::with_words(1 << 20);
     call_owned_as(&mut heap, name, args, pid)
+}
+
+fn call_terms_on(
+    library: &NifLibrary,
+    heap: &mut ProcessHeap,
+    name: &str,
+    terms: &[Term],
+    pid: Option<Term>,
+) -> Result<Term, O> {
+    let function = library
+        .lookup(name, terms.len())
+        .unwrap_or_else(|| panic!("{}:{name}/{}", library.module_name(), terms.len()));
+    let result = function.call_with_pid(heap, terms, pid);
+    if result.is_non_value() {
+        let reason = arinsal_term::raw::term_from_bits(heap.abi.exc.fvalue);
+        heap.abi.exc.freason = 0;
+        return Err(to_owned(reason).unwrap());
+    }
+    Ok(result)
+}
+
+/// `zstd:name(args...)` with owned arguments and result, as process `pid`.
+pub fn zstd_call_owned_as(
+    heap: &mut ProcessHeap,
+    name: &str,
+    args: &[O],
+    pid: Option<O>,
+) -> Result<O, O> {
+    let terms = args
+        .iter()
+        .map(|arg| from_owned(arg, &mut *heap).unwrap())
+        .collect::<Vec<_>>();
+    let caller = pid.map(|pid| from_owned(&pid, &mut *heap).unwrap());
+    call_terms_on(
+        zstd_library(),
+        heap,
+        name,
+        &terms,
+        caller.or_else(default_pid),
+    )
+    .map(|term| to_owned(term).unwrap())
+}
+
+/// `zstd:name(args...)` on a fresh heap as the default test process.
+pub fn zstd_call(name: &str, args: &[O]) -> Result<O, O> {
+    let mut heap = ProcessHeap::with_words(1 << 20);
+    zstd_call_owned_as(&mut heap, name, args, None)
+}
+
+/// `zstd:name(args...)` as process `pid`.
+pub fn zstd_call_as(name: &str, args: &[O], pid: Option<O>) -> Result<O, O> {
+    let mut heap = ProcessHeap::with_words(1 << 20);
+    zstd_call_owned_as(&mut heap, name, args, pid)
 }

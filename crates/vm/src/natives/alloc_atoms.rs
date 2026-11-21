@@ -585,6 +585,7 @@ pub(super) fn note_memory_internal(names: &[&str]) {
                 intern("e");
                 intern("m");
                 intern("libc");
+                intern_sys_alloc_mallopt_atoms();
             }
             "test_alloc" => intern("test_alloc"),
             _ => {
@@ -614,14 +615,14 @@ pub(super) fn note_disabled_allocator(name: &str) {
     intern(name);
 }
 
-/// Option atoms of `sys_alloc` (`m`/`libc`). `tt` and `tp` stay absent: this
-/// host's trim threshold and top pad are negative, so erts does not create them.
+/// Option atoms of `sys_alloc` (`m`/`libc`, plus `tt`/`tp` when `sys_alloc_opt` stored them).
 pub(super) fn note_sys_alloc_options() {
     let _order = ORDER.lock().unwrap();
     intern("sys_alloc");
     intern("e");
     intern("m");
     intern("libc");
+    intern_sys_alloc_mallopt_atoms();
 }
 
 /// `erlang:system_info({allocator, mseg_alloc})`.
@@ -638,6 +639,7 @@ pub(super) fn note_allocator_catalog() {
     intern("e");
     intern("m");
     intern("libc");
+    intern_sys_alloc_mallopt_atoms();
     for name in [
         "temp_alloc",
         "sl_alloc",
@@ -665,4 +667,19 @@ pub(super) fn note_allocator_catalog() {
     intern("lock_physical_memory");
     intern("sys_aligned_alloc");
     intern("literal_mmap");
+    if option_env!("ARINSAL_GLIBC_MAJOR").is_some() {
+        intern("glibc");
+    }
+}
+
+/// `ERTS_MAKE_AM("tt")` / `"tp"` of `erts_allocator_options` when `sys_alloc_stat` has them.
+// Port of erts/emulator/beam/erl_alloc.c:2958-2966, OTP-29.1.1.
+fn intern_sys_alloc_mallopt_atoms() {
+    let stat = arinsal_alloc::sys_alloc_stat();
+    if stat.trim_threshold >= 0 {
+        intern("tt");
+    }
+    if stat.top_pad >= 0 {
+        intern("tp");
+    }
 }

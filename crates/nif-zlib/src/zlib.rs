@@ -7,7 +7,6 @@
 #![allow(non_snake_case)]
 
 use std::ffi::{CStr, c_int, c_ulong, c_void};
-use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -161,11 +160,10 @@ fn get_zlib_data<'a>(env: *mut ErlNifEnv, opaque: Term) -> Option<&'a mut ZlibDa
 fn zlib_process_check(env: *mut ErlNifEnv, d: &ZlibData) -> bool {
     let mut current = Term::NIL;
     arinsal_nif::enif_self(env, &mut current);
-    let owner = d
-        .controlling_process
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    arinsal_nif::enif_is_identical(current, *owner) != 0
+    raw::mutex_lock(d.controller_lock);
+    let same = arinsal_nif::enif_is_identical(current, d.controlling_process);
+    raw::mutex_unlock(d.controller_lock);
+    same != 0
 }
 
 fn not_controlling(env: *mut ErlNifEnv) -> Term {
@@ -405,9 +403,6 @@ extern "C" fn zlib_setStash(env: *mut ErlNifEnv, argc: c_int, argv: *const Term)
 // Port of erts/emulator/nifs/common/zlib_nif.c:524-564 (zlib_open), OTP-29.1.1.
 extern "C" fn zlib_open(env: *mut ErlNifEnv, _argc: c_int, _argv: *const Term) -> Term {
     let d = raw::alloc_zlib(rtype());
-    if d.is_null() {
-        return zlib_return(env, z::Z_MEM_ERROR);
-    }
     let mut owner = Term::NIL;
     arinsal_nif::enif_self(env, &mut owner);
     let queue = arinsal_nif::enif_ioq_create(ERL_NIF_IOQ_NORMAL);
@@ -424,7 +419,8 @@ extern "C" fn zlib_open(env: *mut ErlNifEnv, _argc: c_int, _argv: *const Term) -
             is_raw_stream: 0,
             eos_seen: 0,
             inflate_chunk_buffer_size: 4000,
-            controlling_process: Mutex::new(owner),
+            controlling_process: owner,
+            controller_lock: raw::mutex_create(c"zlib_controller_lock"),
             input_queue: queue,
             stash_env: std::ptr::null_mut(),
             stash_term: Term::NIL,
@@ -468,9 +464,9 @@ extern "C" fn zlib_set_controller(env: *mut ErlNifEnv, argc: c_int, argv: *const
     if !zlib_process_check(env, d) {
         return not_controlling(env);
     }
-    *d.controlling_process
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) = new_owner;
+    raw::mutex_lock(d.controller_lock);
+    d.controlling_process = new_owner;
+    raw::mutex_unlock(d.controller_lock);
     atoms().ok
 }
 

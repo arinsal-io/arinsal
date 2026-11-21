@@ -50,5 +50,5 @@ fn gc_flags_live_in_the_process_flags_word() {
     heap.set_gc_enabled(true);
     heap.set_force_gc(false);
     assert_eq!(heap.abi.flags, pflags::F_TRAP_EXIT);
-    assert_eq!(ProcessHeap::FLAGS_OFFSET, 0x60);
+    assert_eq!(ProcessHeap::FLAGS_OFFSET, 124);
 }

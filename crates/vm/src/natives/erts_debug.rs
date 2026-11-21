@@ -178,6 +178,19 @@ fn refresh_system_monitor_flags(runtime: &crate::process::Runtime) {
         }
     }
     runtime.system_monitor_flags.store(flags, Ordering::Relaxed);
+    // Port of erts/emulator/beam/erl_bif_trace.c:3453-3473 (set_sysmon_global_limit for
+    // ERTS_SYSMON_LONG_SCHEDULE: the lowest enabled limit of all sessions, 0 when off),
+    // OTP-29.1.1.
+    let long_schedule = monitor_states(runtime)
+        .iter()
+        .filter_map(|state| match state.options.get("long_schedule") {
+            Some(MonitorOption::Limit(limit)) if *limit != 0 => Some(*limit),
+            _ => None,
+        })
+        .min()
+        .unwrap_or(0);
+    crate::raw::erl_process_ffi::erts_system_monitor_long_schedule
+        .store(long_schedule, Ordering::Relaxed);
     // Port of erl_gc.c:803 (`if (erts_system_monitor_long_gc)`), OTP-29.1.1.
     arinsal_term::set_gc_clock_for_long_gc(flags & MONITOR_LONG_GC != 0);
 }
@@ -300,21 +313,70 @@ fn send_system_monitor_event(
 /// Whether a long_schedule system monitor is active, so a schedule-in records its start time.
 // Port of erts/emulator/beam/jit/arm/process_main.cpp:84-85,173-180 (start_time only set when
 // erts_system_monitor_long_schedule != 0), OTP-29.1.1.
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn long_schedule_monitored(process: &Process) -> bool {
     process.runtime.as_ref().is_some_and(|runtime| {
         runtime.system_monitor_flags.load(Ordering::Relaxed) & MONITOR_LONG_SCHEDULE != 0
     })
 }
 
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn after_schedule(process: &mut Process, elapsed_nanoseconds: u64) {
+    after_schedule_mfa(process, elapsed_nanoseconds, [None, None]);
+}
+
+/// The `{in, MFA}` / `{out, MFA}` of a long_schedule event: `undefined` without a function.
+type ScheduleMfas = [Option<(&'static str, &'static str, u8)>; 2];
+
+// Port of erts/emulator/beam/erl_trace.c:1528-1538 (monitor_long_schedule_proc: every
+// session whose limit the time exceeds), OTP-29.1.1.
+fn after_schedule_mfa(process: &mut Process, elapsed_nanoseconds: u64, mfas: ScheduleMfas) {
     if let Some(runtime) = process.runtime {
         for state in monitor_states(runtime) {
-            after_schedule_one(process, elapsed_nanoseconds, &state);
+            after_schedule_one(process, elapsed_nanoseconds, &state, mfas);
         }
     }
 }
 
-fn after_schedule_one(process: &mut Process, elapsed_nanoseconds: u64, state: &SystemMonitorState) {
+/// `erts_timestamp_millis()`: milliseconds of the OS monotonic clock, without time correction.
+// Port of erts/emulator/beam/utils.c:3372 (erts_timestamp_millis with
+// ERTS_HAVE_OS_MONOTONIC_TIME_SUPPORT: ERTS_MONOTONIC_TO_MSEC(erts_os_monotonic_time())),
+// OTP-29.1.1.
+pub(crate) fn erts_timestamp_millis() -> u64 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    (now.tv_sec as u64) * 1000 + (now.tv_nsec as u64) / 1_000_000
+}
+
+/// `check_monitor_long_schedule(c_p, start_time, start_time_i)`: report a slice that ran
+/// longer than the lowest `long_schedule` limit; each session then tests its own limit.
+// Port of erts/emulator/beam/beam_common.c:347-356 (check_monitor_long_schedule), OTP-29.1.1.
+pub(crate) fn check_monitor_long_schedule(
+    process: &mut Process,
+    start_time: u64,
+    start_time_i: usize,
+    i: usize,
+) {
+    let diff = erts_timestamp_millis() as i64 - start_time as i64;
+    if diff > 0
+        && diff as u64
+            > crate::raw::erl_process_ffi::erts_system_monitor_long_schedule.load(Ordering::Relaxed)
+    {
+        // `erts_find_function_from_pc(start_time_i)` and `erts_find_function_from_pc(c_p->i)`.
+        let mfa = |pc: usize| {
+            crate::beamasm_integration::native_function_for_pc(pc)
+                .map(|f| (f.module, f.function, f.arity))
+        };
+        let mfas = [mfa(start_time_i), mfa(i)];
+        after_schedule_mfa(process, diff as u64 * 1_000_000, mfas);
+    }
+}
+
+fn after_schedule_one(
+    process: &mut Process,
+    elapsed_nanoseconds: u64,
+    state: &SystemMonitorState,
+    [mfa_in, mfa_out]: ScheduleMfas,
+) {
     let Some(runtime) = process.runtime else {
         return;
     };
@@ -350,8 +412,8 @@ fn after_schedule_one(process: &mut Process, elapsed_nanoseconds: u64, state: &S
             OwnedTerm::atom("timeout"),
             OwnedTerm::Int(elapsed_ms as i64),
         ]),
-        OwnedTerm::tuple(vec![OwnedTerm::atom("in"), OwnedTerm::atom("undefined")]),
-        OwnedTerm::tuple(vec![OwnedTerm::atom("out"), OwnedTerm::atom("undefined")]),
+        OwnedTerm::tuple(vec![OwnedTerm::atom("in"), mfa_term(mfa_in)]),
+        OwnedTerm::tuple(vec![OwnedTerm::atom("out"), mfa_term(mfa_out)]),
     ]);
     let event = OwnedTerm::Tuple(vec![
         OwnedTerm::atom("monitor"),
@@ -370,6 +432,18 @@ fn after_schedule_one(process: &mut Process, elapsed_nanoseconds: u64, state: &S
     ) && let Ok(message) = Message::copy_from(term)
     {
         enqueue_sysmon(runtime, pid, receiver, message);
+    }
+}
+
+/// `{M, F, A}` of a found function, `undefined` otherwise (erl_trace.c:1484-1508).
+fn mfa_term(mfa: Option<(&'static str, &'static str, u8)>) -> OwnedTerm {
+    match mfa {
+        Some((module, function, arity)) => OwnedTerm::tuple(vec![
+            OwnedTerm::atom(module),
+            OwnedTerm::atom(function),
+            OwnedTerm::Int(i64::from(arity)),
+        ]),
+        None => OwnedTerm::atom("undefined"),
     }
 }
 
@@ -859,7 +933,7 @@ fn dirty_test_body(
 
 /// `BIF_TRAP_EXPORT(bif)->info.mfa`.
 fn trap_export_mfa(function: &str, arity: u32) -> &'static arinsal_term::ErtsCodeMfa {
-    crate::beamasm_integration::bif_mfa_export("erts_debug", function, arity)
+    crate::beamasm_integration::bif_trap_export("erts_debug", function, arity)
         .expect("erts_debug dirty BIF export")
         .mfa()
 }

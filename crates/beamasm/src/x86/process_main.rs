@@ -52,6 +52,10 @@ impl BeamGlobalAssembler {
         let dispatch_bif = self.label(GlobalLabels::DispatchBif);
         let state = dword_ptr(C_P, self.offsets.state as i32);
         let def_arg_reg5 = qword_ptr(C_P, self.offsets.def_arg_reg5 as i32);
+        let start_time =
+            get_scheduler_reg_ref(core::mem::offset_of!(SchedulerRegisters, start_time), 8);
+        let start_time_i =
+            get_scheduler_reg_ref(core::mem::offset_of!(SchedulerRegisters, start_time_i), 8);
         let a = &mut self.asm;
 
         // Allocate the register structure on the stack to allow computing the runtime stack
@@ -64,19 +68,9 @@ impl BeamGlobalAssembler {
         // displacement to address the commonly used aux_regs.
         a.emit(|e| e.lea(REGISTERS, qword_ptr(E, X_REG_ARRAY_OFFSET as i32)))?;
         // Port of erts/emulator/beam/jit/x86/process_main.cpp:108-109: zero the long_schedule
-        // timestamps. Wiring `check_monitor_long_schedule` is LONG-SCHED-FLAG-1.
-        a.emit(|e| {
-            e.mov_mi(
-                get_scheduler_reg_ref(core::mem::offset_of!(SchedulerRegisters, start_time_i), 8),
-                0,
-            )
-        })?;
-        a.emit(|e| {
-            e.mov_mi(
-                get_scheduler_reg_ref(core::mem::offset_of!(SchedulerRegisters, start_time), 8),
-                0,
-            )
-        })?;
+        // timestamps.
+        a.emit(|e| e.mov_mi(start_time_i, 0))?;
+        a.emit(|e| e.mov_mi(start_time, 0))?;
         a.mov_imm(C_P, 0)?;
         a.mov_imm(FCALLS, 0)?;
         a.mov_imm(ARG3, 0)?;
@@ -143,15 +137,47 @@ impl BeamGlobalAssembler {
         }
 
         a.bind(schedule_next)?;
-        // schedule_next. The long_schedule check (check_monitor_long_schedule) and the
-        // msacc cache update are still the Rust slice's (LONG-SCHED-FLAG-1).
+        // schedule_next. erts' ERTS_MSACC_EXTENDED_STATES cache update is not part of the
+        // default build, so it is not emitted.
         {
             let not_nif = a.new_label();
             let not_bif = a.new_label();
+            let schedule = a.new_label();
+            let skip_long_schedule = a.new_label();
+            // ARG3 contains reds_used at this point.
+            a.emit(|e| e.cmp_mi(start_time, 0))?;
+            a.short_jcc(CondCode::E, schedule)?;
+            {
+                a.emit(|e| e.mov_rr(ARG1, C_P))?;
+                a.emit(|e| e.mov_rm(ARG2, start_time))?;
+                // Spill reds_used in start_time slot.
+                a.emit(|e| e.mov_mr(start_time, ARG3))?;
+                a.emit(|e| e.mov_rm(ARG3, start_time_i))?;
+                a.runtime_call(addr(super::rt::check_monitor_long_schedule as *const ()))?;
+                // Restore reds_used.
+                a.emit(|e| e.mov_rm(ARG3, start_time))?;
+            }
+            a.bind(schedule)?;
             a.mov_imm(ARG1, 0)?;
             a.emit(|e| e.mov_rr(ARG2, C_P))?;
             a.runtime_call(addr(super::rt::erts_schedule as *const ()))?;
             a.emit(|e| e.mov_rr(C_P, RET))?;
+
+            a.mov_imm(
+                ARG1,
+                &raw const super::rt::erts_system_monitor_long_schedule as u64,
+            )?;
+            a.emit(|e| e.cmp_mi(qword_ptr(ARG1, 0), 0))?;
+            a.emit(|e| e.mov_mi(start_time, 0))?;
+            a.short_jcc(CondCode::E, skip_long_schedule)?;
+            {
+                // Enable long schedule test.
+                a.runtime_call(addr(super::rt::erts_timestamp_millis as *const ()))?;
+                a.emit(|e| e.mov_mr(start_time, RET))?;
+                a.emit(|e| e.mov_rm(RET, process_ref(process::I, 8)))?;
+                a.emit(|e| e.mov_mr(start_time_i, RET))?;
+            }
+            a.bind(skip_long_schedule)?;
 
             // Copy arguments.
             a.emit(|e| e.mov_rr(ARG1, C_P))?;

@@ -59,9 +59,7 @@ impl Vm {
         }
         let mut process = Process::new();
         let frame = format!("{module}:{function}/{}", args.len());
-        let result = if let Some(bif) = arinsal_bifs::lookup(module, function, args.len() as u8)
-            .or_else(|| natives::static_nif_lookup(module, function, args.len() as u8))
-        {
+        let result = if let Some(bif) = arinsal_bifs::lookup(module, function, args.len() as u8) {
             let result = {
                 let mut heap = ProcessHeapHandle(&mut process.heap);
                 let mut state = arinsal_bifs::BifState::default();

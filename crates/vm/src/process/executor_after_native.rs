@@ -66,27 +66,34 @@ pub(super) fn context_switch(
                 }
                 return Ok(Flow::Continue);
             }
-            if target_pc == arinsal_beamasm::dispatch::DIRTY_NIF_DISPATCH_IDENTITY {
-                // The NIF body's return point resumes once the dirty
-                // scheduler ran the NIF.
-                if process
-                    .heap
-                    .stack_get(0)
-                    .is_some_and(|word| word.tagged_word() as usize == resume_pc)
-                {
-                    process.heap.release_stack(1);
-                }
-                let class = process.native_dirty_nif_mut().map(|(_, resume, class)| {
-                    *resume = resume_pc;
-                    *class
-                });
-                return Ok(Flow::Break(Err(match class {
-                    Some(arinsal_bifs::SchedulerClass::DirtyCpu) => {
-                        VmError::Dirty(arinsal_sched::DirtyKind::Cpu)
+            // Port of erts/emulator/beam/erl_process.c (erts_schedule:
+            // `ERTS_PSFLG_DIRTY_CPU_PROC` / `ERTS_PSFLG_DIRTY_IO_PROC` enqueue) and
+            // beam_common.c (erts_dirty_process_main: `op_call_bif_W`). A dirty BIF wrap
+            // traps with `c_p->i` at the `ErtsNativeFunc` trampoline (not an export).
+            // erts_nfunc_schedule already wrote `c_p->arity = argc`. slice_end uses
+            // `gc_live` when `native_pc` is unset; do not point `native_pc` at the
+            // trampoline (it is `op_call_bif_W`, not ARM).
+            if !ctx.scheduler_type().is_dirty() {
+                use arinsal_sched::psflg;
+                let state = ctx.proc_state().load(std::sync::atomic::Ordering::Acquire);
+                let kind = if state & psflg::DIRTY_CPU_PROC != 0 {
+                    Some(arinsal_sched::DirtyKind::Cpu)
+                } else if state & psflg::DIRTY_IO_PROC != 0 {
+                    Some(arinsal_sched::DirtyKind::Io)
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
+                    if let Some(nep) = crate::erl_nfunc_sched::get_nfunc_trap_wrapper(process) {
+                        let argc = nep.get().argc;
+                        if argc >= 0 {
+                            process.heap.abi.arity = argc as u8;
+                            process.gc_live = argc as usize;
+                        }
                     }
-                    Some(arinsal_bifs::SchedulerClass::Normal) => VmError::Yield,
-                    _ => VmError::Dirty(arinsal_sched::DirtyKind::Io),
-                })));
+                    process.set_native_pc(None);
+                    return Ok(Flow::Break(Err(VmError::Dirty(kind))));
+                }
             }
             if let Some((line, live)) =
                 arinsal_beamasm::dispatch::decode_line_breakpoint_identity(target_pc)
@@ -304,7 +311,7 @@ pub(super) fn context_switch(
                         }
                         process.heap.abi.exc.freason = 0;
                         process.heap.abi.exc.fvalue = 0;
-                        process.heap.abi.exc.ftrace = 0;
+                        process.heap.abi.ftrace = 0;
                         return Ok(Flow::Continue);
                     }
                     outcome => outcome?,
@@ -512,7 +519,7 @@ pub(super) fn context_switch(
                             }
                             process.heap.abi.exc.freason = 0;
                             process.heap.abi.exc.fvalue = 0;
-                            process.heap.abi.exc.ftrace = 0;
+                            process.heap.abi.ftrace = 0;
                             return Ok(Flow::Continue);
                         }
                         // ERTS_BIF_YIELD (e.g. a persistent_term updater

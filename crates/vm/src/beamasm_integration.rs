@@ -399,6 +399,19 @@ fn import_entries(module: &arinsal_loader::Module) -> Option<ImportEntries> {
     Some((identities, bindings))
 }
 
+/// `BIF_TRAP_EXPORT(BIF_m_f_a)`: the export-table entry `export_init` made for this MFA.
+///
+/// Port of erts/emulator/beam/erl_bif_table.h (`BIF_TRAP_EXPORT`), OTP-29.1.1. Distinct from
+/// [`bif_mfa_export`], which is the stub export `call_bif_mfa` uses.
+pub(crate) fn bif_trap_export(module: &str, function: &str, arity: u32) -> Option<ExportDispatch> {
+    let atoms = global_atoms();
+    let module_atom = atoms.get(module).or_else(|| atoms.intern(module).ok())?;
+    let function_atom = atoms
+        .get(function)
+        .or_else(|| atoms.intern(function).ok())?;
+    export_dispatch(Arc::as_ptr(make_export((module_atom, function_atom, arity))) as usize)
+}
+
 /// The export the BIF `module:function/arity` runs under when its export entry is called
 /// (`call_bif_mfa`): `c_p->current` while its `bif_table[].f` runs. `None` for an MFA whose
 /// atoms do not exist (no module ever named it).

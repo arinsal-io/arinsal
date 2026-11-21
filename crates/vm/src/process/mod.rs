@@ -55,7 +55,6 @@ pub use self::runtime::ScheduledResult;
 pub(crate) use self::runtime::*;
 pub(crate) use self::sig_queue::*;
 pub use self::spawn_eval::EntryProcess;
-use self::spawn_eval::*;
 
 /// Offset of the process state word (`c_p->state`, [`arinsal_sched::psflg`]) from `c_p`, the
 /// native prefix at the start of a process. Generated code tests `ERTS_PSFLG_*` bits at this
@@ -73,7 +72,7 @@ pub const PROCESS_DEF_ARG_REG5_OFFSET: usize =
 // Port of erts/emulator/beam/erl_process.h (`Uint32 flags` in `struct process`), OTP-29.1.1.
 pub const PROCESS_FLAGS_OFFSET: usize =
     std::mem::offset_of!(crate::Process, heap) + arinsal_term::ProcessHeap::FLAGS_OFFSET;
-const _: () = assert!(PROCESS_FLAGS_OFFSET == 0x60);
+const _: () = assert!(PROCESS_FLAGS_OFFSET == 124);
 /// Offset of `c_p->mbuf` (the heap fragment list head) from `c_p`. Generated code compares it
 /// with null after a light BIF, as erts does.
 // Port of erts/emulator/beam/erl_process.h (`ErlHeapFragment* mbuf` in `struct process`),
@@ -84,7 +83,7 @@ pub const PROCESS_MBUF_OFFSET: usize =
 // Port of erts/emulator/beam/erl_process.h (`Uint mbuf_sz` in `struct process`), OTP-29.1.1.
 pub const PROCESS_MBUF_SZ_OFFSET: usize =
     std::mem::offset_of!(crate::Process, heap) + arinsal_term::ProcessHeap::MBUF_SZ_OFFSET;
-const _: () = assert!(PROCESS_MBUF_OFFSET == 0x78 && PROCESS_MBUF_SZ_OFFSET == 0x80);
+const _: () = assert!(PROCESS_MBUF_OFFSET == 544 && PROCESS_MBUF_SZ_OFFSET == 568);
 const _: () = assert!(std::mem::offset_of!(crate::Process, heap) == 0);
 
 /// `sig_qs` of `struct process`: the message queue (`first`, `last`, `save`, `mq_len`) and the

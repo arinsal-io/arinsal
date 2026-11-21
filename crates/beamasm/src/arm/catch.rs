@@ -4,6 +4,7 @@ use arinsal_a64::enc::Gpr;
 
 use crate::{
     ProcessHeader,
+    common::process,
     module::{ArgVal, BeamModuleAssembler, ModuleError},
 };
 
@@ -62,9 +63,9 @@ impl BeamModuleAssembler {
 
         // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2855-2862, OTP-29.1.1.
         self.code.emit(|e| {
-            e.ldr_uoff(TMP, C_P, 64)?;
+            e.ldr_uoff(TMP, C_P, process::CATCHES as u32)?;
             e.add_imm(TMP, TMP, 1, false)?;
-            e.str_uoff(TMP, C_P, 64)
+            e.str_uoff(TMP, C_P, process::CATCHES as u32)
         })?;
         let patch_offset = self.code.offset();
         self.add_catch_patch(patch_offset, code_label);
@@ -150,9 +151,9 @@ impl BeamModuleAssembler {
             .checked_mul(8)
             .ok_or(ModuleError::InvalidOperand("catch Y offset overflow"))?;
         self.code.emit(|e| {
-            e.ldr_uoff(TMP, C_P, 64)?;
+            e.ldr_uoff(TMP, C_P, process::CATCHES as u32)?;
             e.sub_imm(TMP, TMP, 1, false)?;
-            e.str_uoff(TMP, C_P, 64)?;
+            e.str_uoff(TMP, C_P, process::CATCHES as u32)?;
             e.mov_const(TMP, NIL)?;
             e.str_uoff(TMP, E, offset)
         })?;
@@ -163,9 +164,9 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2958-2978, OTP-29.1.1
     pub fn emit_try_end_deallocate(&mut self, words: u32) -> Result<(), ModuleError> {
         self.code.emit(|e| {
-            e.ldr_uoff(TMP, C_P, 64)?;
+            e.ldr_uoff(TMP, C_P, process::CATCHES as u32)?;
             e.sub_imm(TMP, TMP, 1, false)?;
-            e.str_uoff(TMP, C_P, 64)
+            e.str_uoff(TMP, C_P, process::CATCHES as u32)
         })?;
         self.deallocate(words)
     }
@@ -179,9 +180,9 @@ impl BeamModuleAssembler {
         words: u32,
     ) -> Result<(), ModuleError> {
         self.code.emit(|e| {
-            e.ldr_uoff(TMP, C_P, 64)?;
+            e.ldr_uoff(TMP, C_P, process::CATCHES as u32)?;
             e.sub_imm(TMP, TMP, 1, false)?;
-            e.str_uoff(TMP, C_P, 64)
+            e.str_uoff(TMP, C_P, process::CATCHES as u32)
         })?;
         self.move_(src, dst)?;
         self.deallocate(words)
@@ -195,10 +196,10 @@ impl BeamModuleAssembler {
         // handler was selected.
         let _ = y;
         self.code.emit(|e| {
-            e.ldr_uoff(TMP, C_P, 64)?;
+            e.ldr_uoff(TMP, C_P, process::CATCHES as u32)?;
             e.mov_reg(XREGS[0], XREGS[3])?;
             e.sub_imm(TMP, TMP, 1, false)?;
-            e.str_uoff(TMP, C_P, 64)
+            e.str_uoff(TMP, C_P, process::CATCHES as u32)
         })?;
         Ok(())
     }
@@ -286,8 +287,10 @@ impl BeamModuleAssembler {
         // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3020-3044, OTP-29.1.1:
         // `erts_sanitize_freason` writes `PRIMARY_EXCEPTION` to `c_p->freason`.
         let update = crate::Update::NONE;
-        self.code.emit(|e| e.str_uoff(XREGS[1], C_P, 48))?;
-        self.code.emit(|e| e.str_uoff(XREGS[2], C_P, 56))?;
+        self.code
+            .emit(|e| e.str_uoff(XREGS[1], C_P, process::FVALUE as u32))?;
+        self.code
+            .emit(|e| e.str_uoff(XREGS[2], C_P, process::FTRACE as u32))?;
         crate::emit_enter_runtime(&mut self.code, 2, update)?;
         self.code.emit(|e| {
             e.mov_reg(Gpr::x(0), C_P)?;
@@ -296,8 +299,8 @@ impl BeamModuleAssembler {
         self.fragment_call(sanitize_freason)?;
         crate::emit_leave_runtime(&mut self.code, 2, update)?;
         self.code.emit(|e| {
-            e.ldr_uoff(TMP3, C_P, 40)?;
-            e.ldr_uoff(TMP2, C_P, 48)
+            e.ldr_uoff(TMP3, C_P, process::FREASON as u32)?;
+            e.ldr_uoff(TMP2, C_P, process::FVALUE as u32)
         })?;
         self.emit_exception_transfer(TMP3, TMP2, XREGS[2], resolver)
     }
@@ -337,9 +340,9 @@ impl BeamModuleAssembler {
             self.fragment_branch(raise_exception)?;
         } else {
             self.code.emit(|e| {
-                e.ldr_uoff(TMP3, C_P, 40)?;
-                e.ldr_uoff(TMP2, C_P, 48)?;
-                e.ldr_uoff(TMP, C_P, 56)
+                e.ldr_uoff(TMP3, C_P, process::FREASON as u32)?;
+                e.ldr_uoff(TMP2, C_P, process::FVALUE as u32)?;
+                e.ldr_uoff(TMP, C_P, process::FTRACE as u32)
             })?;
             self.emit_exception_transfer(TMP3, TMP2, TMP, resolver)?;
         }
@@ -365,10 +368,10 @@ impl BeamModuleAssembler {
         self.code.emit(|e| e.mov_reg(TMP, trace))?;
         let caught = self.code.new_label();
         self.code.emit(|e| {
-            e.str_uoff(TMP3, C_P, 40)?;
-            e.str_uoff(TMP2, C_P, 48)?;
-            e.str_uoff(TMP, C_P, 56)?;
-            e.ldr_uoff(Gpr::x(0), C_P, 64)
+            e.str_uoff(TMP3, C_P, process::FREASON as u32)?;
+            e.str_uoff(TMP2, C_P, process::FVALUE as u32)?;
+            e.str_uoff(TMP, C_P, process::FTRACE as u32)?;
+            e.ldr_uoff(Gpr::x(0), C_P, process::CATCHES as u32)
         })?;
         self.code.cbnz(Gpr::x(0), caught)?;
         self.code.emit(|e| {
@@ -378,9 +381,9 @@ impl BeamModuleAssembler {
         self.code.bind(caught)?;
         self.code.emit(|e| {
             // Port of erts/emulator/beam/beam_common.c:541-544 (handle_error), OTP-29.1.1.
-            e.ldr_uoff(XREGS[3], C_P, 40)?;
-            e.ldr_uoff(XREGS[1], C_P, 48)?;
-            e.ldr_uoff(XREGS[2], C_P, 56)?;
+            e.ldr_uoff(XREGS[3], C_P, process::FREASON as u32)?;
+            e.ldr_uoff(XREGS[1], C_P, process::FVALUE as u32)?;
+            e.ldr_uoff(XREGS[2], C_P, process::FTRACE as u32)?;
             e.mov_const(XREGS[0], arinsal_term::THE_NON_VALUE)?;
             e.ldr_uoff(E, Gpr::x(0), 24)?;
             e.ldr_uoff(Gpr::x(17), Gpr::x(0), 8)?;
@@ -415,9 +418,9 @@ impl BeamModuleAssembler {
         let update = crate::Update::HEAP_ALLOC.union(crate::Update::X_REGS);
         crate::emit_enter_runtime(&mut self.code, 6, update)?;
         self.code.emit(|e| {
-            e.str_uoff(class, C_P, 40)?;
-            e.str_uoff(value, C_P, 48)?;
-            e.str_uoff(trace, C_P, 56)?;
+            e.str_uoff(class, C_P, process::FREASON as u32)?;
+            e.str_uoff(value, C_P, process::FVALUE as u32)?;
+            e.str_uoff(trace, C_P, process::FTRACE as u32)?;
             e.mov_reg(Gpr::x(0), C_P)?;
             e.ldr_uoff(
                 Gpr::x(1),
@@ -448,7 +451,7 @@ impl BeamModuleAssembler {
         })?;
         self.code.bind(caught)?;
         self.code.emit(|e| {
-            e.ldr_uoff(E, C_P, 8)?;
+            e.ldr_uoff(E, C_P, process::STOP as u32)?;
             e.br(Gpr::x(0))
         })?;
         Ok(())
@@ -504,7 +507,7 @@ impl BeamModuleAssembler {
         let value = self.source_reg(reason)?;
         self.code.emit(|e| {
             e.mov_const(TMP3, freason)?;
-            e.stp(TMP3, value, C_P, 40)
+            e.stp(TMP3, value, C_P, process::FREASON as i16)
         })?;
         self.branch_error()
     }

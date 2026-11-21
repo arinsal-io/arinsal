@@ -108,10 +108,10 @@ pub const fn exc_class(freason: u64) -> u64 {
     freason & EXC_CLASSBITS
 }
 
-/// The failure state of a process: `freason` (an `EXC_*` code or `TRAP`), `fvalue` (the reason,
-/// or the exit or thrown term) and `ftrace` (a saved stacktrace). Three adjacent words, like
-/// the `Process` fields of the same names, at offsets 0x28, 0x30 and 0x38 of the BeamAsm
-/// process header.
+/// `c_p->freason` and `c_p->fvalue`: adjacent in erts `struct process` (erl_process.h)
+/// so ARM BeamAsm can `stp` them. `ftrace` is later in the process (`offsetof` 288 on
+/// x86_64), not packed here.
+// Port of erts/emulator/beam/erl_process.h (`freason`, `fvalue`), OTP-29.1.1.
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct ExcFields {
@@ -119,6 +119,4 @@ pub struct ExcFields {
     pub freason: u64,
     /// Exception value term.
     pub fvalue: u64,
-    /// Saved stacktrace term word.
-    pub ftrace: u64,
 }

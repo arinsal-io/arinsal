@@ -4183,7 +4183,8 @@ fn output_command(
                 drv_port.outputv_trace_segments(&pieces),
             );
         }
-        if drv_port.output(&pieces, packed_pid(from)) {
+        let output = drv_port.output(&pieces, packed_pid(from));
+        if output {
             handle.add_bytes_out(bytes_out);
         } else if runtime.ports.contains(id) {
             signal_badsig(handle, id);
@@ -4241,9 +4242,25 @@ pub(crate) fn nif_port_command(
     if handle.state.lock().exit_complete {
         return false;
     }
-    // Port of erts/emulator/beam/io.c:1603-1605 (erts_port_output_async): data that is not
-    // iodata is refused (`bad_value`, result 0) without signalling the port.
+    if let Some(drv_port) = handle.drv_port() {
+        if drv_sig::output_async(from, &handle, &drv_port, data).is_some() {
+            return true;
+        }
+        crate::utils::send_error_to_logger_nogl(
+            runtime,
+            None,
+            &format!("Bad value on output port '{}'\n", handle.port_name()),
+        );
+        return false;
+    }
+    // The in-tree ram_file port has no driver record; validate the iodata before its port
+    // command, as erts_port_output_async does before creating the output task.
     if io_pieces(data, &mut Vec::new()).is_none() {
+        crate::utils::send_error_to_logger_nogl(
+            runtime,
+            None,
+            &format!("Bad value on output port '{}'\n", handle.port_name()),
+        );
         return false;
     }
     output_command(runtime, &handle, id, from, data, None);

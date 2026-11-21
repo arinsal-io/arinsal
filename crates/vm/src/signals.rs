@@ -1455,7 +1455,6 @@ fn fail_sys_task(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>, ta
 
 /// Reply `false` / `undefined` / `badarg` for requests this process will never run.
 pub(crate) fn process_exiting(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>) {
-    crate::natives::sys::release_multi_scheduling_blocks(process, ctx.pid());
     // OTP destroys the trapped BIF state together with the exiting process.
     // Persistent get/0's snapshot retains a table generation and its literals.
     if let Some(cold) = process.cold.as_mut() {

@@ -20,9 +20,9 @@ const SCHEDULER_REGS: Gpr = Gpr::x(19);
 const ARG2: Gpr = Gpr::x(1);
 const ARG3: Gpr = Gpr::x(2);
 const TMP2: Gpr = Gpr::x(9);
-const PROCESS_I: u32 = 72;
-const PROCESS_ARITY: u16 = 80;
-const PROCESS_CURRENT: u32 = 88;
+const PROCESS_I: u32 = crate::common::process::I as u32;
+const PROCESS_ARITY: u16 = crate::common::process::ARITY as u16;
+const PROCESS_CURRENT: u32 = crate::common::process::CURRENT as u32;
 const CODE_MFA_BYTES: u16 = 24;
 const CODE_MFA_ARITY: u32 = 16;
 

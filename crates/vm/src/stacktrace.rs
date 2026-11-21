@@ -547,7 +547,7 @@ pub(super) fn save_stacktrace(
         );
         digits[3] = stacktrace_depth_word(depth, max_depth);
     });
-    p.heap.abi.exc.ftrace = crate::native_hooks::raw(ftrace);
+    p.heap.abi.ftrace = crate::native_hooks::raw(ftrace);
     ftrace
 }
 
@@ -699,7 +699,7 @@ pub(super) fn save_explicit(p: &mut Process, class: Class, trace: Term) -> Resul
         }
         .allocate(&mut heap)
     };
-    p.heap.abi.exc.ftrace = crate::native_hooks::raw(ftrace);
+    p.heap.abi.ftrace = crate::native_hooks::raw(ftrace);
     Ok(ftrace)
 }
 

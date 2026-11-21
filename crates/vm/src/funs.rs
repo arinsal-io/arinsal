@@ -2,7 +2,6 @@
 
 use crate::code_ix::{code_tables, erts_active_code_ix};
 use crate::{EvalResult, ImportOutcome, Process, Vm, VmError, exceptions};
-use arinsal_bifs::{BifError, Ctx, ProcessHeapHandle};
 use arinsal_loader::Module;
 use arinsal_sched::RunCtx;
 use arinsal_term::{Term, TermBuilder, TermKind, global_atoms};
@@ -674,26 +673,6 @@ impl Vm {
             };
             self.x_regs()?[0] = result?;
             return Ok(Self::return_value_after_dirty(p, self.x_regs()?[0]));
-        }
-        // elixir_loop1: dynamic apply must see static NIFs such as re:import/1.
-        if let Some(bif) = arity8
-            .and_then(|arity| crate::natives::plain_static_nif_lookup(module, function, arity))
-        {
-            let result = {
-                let mut heap = ProcessHeapHandle(&mut p.heap);
-                let mut state = arinsal_bifs::BifState::default();
-                let mut bif_ctx = Ctx::with_fcalls(&mut heap, &mut state);
-                bif(&mut bif_ctx, &self.x_regs()?[..arity])
-            };
-            let mut bif_args = self.x_regs()?[..arity].to_vec();
-            let mut result = result;
-            crate::calls::gc_after_bif(p, &mut bif_args, &mut result)?;
-            let result = result.map_err(|error| match error {
-                BifError::Unsupported(reason) => VmError::Unsupported(reason.into()),
-                error => exceptions::bif_error(p, module, function, &bif_args, error),
-            })?;
-            self.x_regs()?[0] = result;
-            return Ok(Self::return_value(p, self.x_regs()?[0]));
         }
         if arity8.is_some_and(|arity| arinsal_spec::bif_lookup(module, function, arity).is_some()) {
             return Err(VmError::Unsupported(format!(

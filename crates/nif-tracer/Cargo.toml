@@ -1,0 +1,17 @@
+[package]
+name = "arinsal-nif-tracer"
+description = "OTP 29.1.1 erl_tracer NIF library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arinsal-nif.workspace = true
+arinsal-term.workspace = true
+
+[dev-dependencies]
+similar-asserts = "2"

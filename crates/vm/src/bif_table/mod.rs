@@ -244,7 +244,7 @@ pub(crate) fn call_from_executor(
     let (module, function, arity) = named.unwrap_or((module, function, arity));
     let args = reg[..arity].to_vec();
     Some(Err(
-        match crate::native_helpers::decode_failure(&mut process.heap.abi.exc) {
+        match crate::native_helpers::decode_failure(&mut process.heap.abi) {
             Some(error) => crate::exceptions::bif_error(process, module, function, &args, error),
             // BIF_TRAP*: the executor makes the trap export's call next.
             None => match crate::bif_traps::take_export_trap(process) {
@@ -413,10 +413,16 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
             bif!(erl_bif_info::erts_internal_process_display_2)
         }
         ("erts_internal", "system_check", 1) => bif!(erl_bif_info::erts_internal_system_check_1),
-        ("erts_debug", "lcnt_clear", 0) => bif!(erl_bif_info::erts_debug_lcnt_clear_0),
-        ("erts_debug", "lcnt_collect", 0) => bif!(erl_bif_info::erts_debug_lcnt_collect_0),
+        ("erts_debug", "lcnt_clear", 0) => {
+            bif!(crate::natives::erl_dirty_bif_wrap::schedule_dirty_cpu_erts_debug_lcnt_clear_0)
+        }
+        ("erts_debug", "lcnt_collect", 0) => {
+            bif!(crate::natives::erl_dirty_bif_wrap::schedule_dirty_cpu_erts_debug_lcnt_collect_0)
+        }
         ("erts_debug", "lcnt_control", 1) => bif!(erl_bif_info::erts_debug_lcnt_control_1),
-        ("erts_debug", "lcnt_control", 2) => bif!(erl_bif_info::erts_debug_lcnt_control_2),
+        ("erts_debug", "lcnt_control", 2) => {
+            bif!(crate::natives::erl_dirty_bif_wrap::schedule_dirty_cpu_erts_debug_lcnt_control_2)
+        }
         ("error_logger", "warning_map", 0) => bif!(erl_bif_info::error_logger_warning_map_0),
         ("erts_debug", "get_internal_state", 1) => {
             bif!(erl_bif_info::erts_debug_get_internal_state_1)
@@ -626,8 +632,12 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
         ("erts_debug", "flat_size", 1) => bif!(crate::natives::erts_debug::flat_size_1),
         ("erts_debug", "same", 2) => bif!(crate::natives::erts_debug::same_2),
         ("erts_debug", "dirty", 3) => bif!(crate::natives::erts_debug::erts_debug_dirty_3),
-        ("erts_debug", "dirty_cpu", 2) => bif!(crate::natives::erts_debug::erts_debug_dirty_cpu_2),
-        ("erts_debug", "dirty_io", 2) => bif!(crate::natives::erts_debug::erts_debug_dirty_io_2),
+        ("erts_debug", "dirty_cpu", 2) => {
+            bif!(crate::natives::erl_dirty_bif_wrap::schedule_dirty_cpu_erts_debug_dirty_cpu_2)
+        }
+        ("erts_debug", "dirty_io", 2) => {
+            bif!(crate::natives::erl_dirty_bif_wrap::schedule_dirty_io_erts_debug_dirty_io_2)
+        }
         // beam_debug.c
         ("erts_debug", "size_shared", 1) => bif!(beam_debug::erts_debug_size_shared_1),
         ("erts_debug", "unaligned_bitstring", 2) => {
@@ -856,7 +866,7 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
             bif!(crate::natives::sys::erase_persistent_terms_0)
         }
         // bif.c
-        ("erlang", "hibernate", 3) => bif!(crate::natives::bif::erlang_hibernate_3),
+        ("erlang", "hibernate", 3) => bif!(crate::natives::bif::hibernate_3),
         ("erlang", "monitor", 2) => bif!(crate::natives::bif::monitor_2),
         ("erlang", "monitor", 3) => bif!(crate::natives::bif::monitor_3),
         ("erlang", "demonitor", 1) => bif!(crate::natives::bif::demonitor_1),
@@ -983,7 +993,9 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
         // bif.c
         ("erlang", "system_flag", 2) => bif!(crate::natives::sys::system_flag_2),
         ("erlang", "display", 1) => bif!(crate::natives::sys::display_1),
-        ("erlang", "display_string", 2) => bif!(crate::natives::sys::display_string_2),
+        ("erlang", "display_string", 2) => {
+            bif!(crate::natives::erl_dirty_bif_wrap::schedule_dirty_cpu_display_string_2)
+        }
         ("erts_internal", "term_to_string", 2) => bif!(crate::natives::sys::term_to_string_2),
         ("erts_internal", "scheduler_wall_time", 1) => {
             bif!(crate::natives::sys::scheduler_wall_time_1)

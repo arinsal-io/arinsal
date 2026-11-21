@@ -19,8 +19,10 @@ const RECORD_INSTANCE_DEFINITION: i32 = 8;
 const RECORD_DEFINITION_MODULE: i32 = 24;
 const RECORD_DEFINITION_NAME: i32 = 32;
 const RECORD_DEFINITION_IS_EXPORTED: i32 = 40;
-const TAG_HEADER_RECORD: i64 = 0x3c;
-const TAG_HEADER_MASK: i64 = 0xfc;
+// erl_term.h: _TAG_HEADER_RECORD = TAG_PRIMARY_HEADER | RECORD_SUBTAG (0x7 << 2);
+// _TAG_HEADER_MASK = 0x3F.
+const TAG_HEADER_RECORD: i64 = 0x1c;
+const TAG_HEADER_MASK: i64 = 0x3f;
 
 impl BeamModuleAssembler {
     /// Tests whether `src` has the native record header.

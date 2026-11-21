@@ -26,21 +26,6 @@ pub(crate) enum FlushSignals {
 }
 
 impl Process {
-    /// Handle the signals left in the middle queue without fetching.
-    pub(crate) fn handle_local_signals(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-    ) -> Result<(), VmError> {
-        loop {
-            let mut reds = CONTEXT_REDS;
-            let done = self.handle_incoming(ctx, &mut reds, CONTEXT_REDS, true)?;
-            Self::erts_bif_chk_exited(self, ctx)?;
-            if done {
-                return Ok(());
-            }
-        }
-    }
-
     /// Insert a flush signal and set `FS_FLUSHING_SIGS`.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:3520-3560
     // (`erts_proc_sig_init_flush_signals`), OTP-29.1.1.

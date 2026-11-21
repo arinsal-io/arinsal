@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -47,6 +48,7 @@ fn system_info_build_constants() {
     let (compiler, version) = c_compiler_used();
     println!("cargo:rustc-env=ARINSAL_C_COMPILER={compiler}");
     println!("cargo:rustc-env=ARINSAL_C_COMPILER_VERSION={version}");
+    glibc_version();
 }
 
 /// `ERLANG_ARCHITECTURE` describes the target passed to erts configure.
@@ -83,20 +85,53 @@ fn darwin_release() -> String {
         .to_owned()
 }
 
+/// `__GLIBC__` / `__GLIBC_MINOR__` of the C headers erts compiles `erts_allocator_options` against.
+// Port of erts/emulator/beam/erl_alloc.c:3029-3048 (`#if defined(__GLIBC__)`), OTP-29.1.1.
+fn glibc_version() {
+    let Some(macros) = cc_preprocessor_macros(Some("#include <features.h>\n")) else {
+        return;
+    };
+    let value = |name: &str| {
+        macros
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("#define {name} ")))
+            .map(str::trim)
+    };
+    let (Some(major), Some(minor)) = (value("__GLIBC__"), value("__GLIBC_MINOR__")) else {
+        return;
+    };
+    if major.bytes().all(|b| b.is_ascii_digit()) && minor.bytes().all(|b| b.is_ascii_digit()) {
+        println!("cargo:rustc-env=ARINSAL_GLIBC_MAJOR={major}");
+        println!("cargo:rustc-env=ARINSAL_GLIBC_MINOR={minor}");
+    }
+}
+
+fn cc_preprocessor_macros(source: Option<&str>) -> Option<String> {
+    let compiler = env::var("CC").unwrap_or_else(|_| "cc".into());
+    let mut child = Command::new(compiler)
+        .args(["-dM", "-E", "-x", "c", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take()
+        && let Some(source) = source
+    {
+        stdin.write_all(source.as_bytes()).ok()?;
+    }
+    let output = child.wait_with_output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 /// Match the compiler preprocessor macros that select the `c_compiler_used` tuple in erts.
 fn c_compiler_used() -> (String, String) {
-    let compiler = env::var("CC").unwrap_or_else(|_| "cc".into());
-    let Ok(output) = Command::new(compiler)
-        .args(["-dM", "-E", "-x", "c", "-"])
-        .stdin(Stdio::null())
-        .output()
-    else {
+    let Some(macros) = cc_preprocessor_macros(None) else {
         return ("undefined".into(), "undefined".into());
     };
-    if !output.status.success() {
-        return ("undefined".into(), "undefined".into());
-    }
-    let macros = String::from_utf8_lossy(&output.stdout);
     let value = |name: &str| {
         macros
             .lines()

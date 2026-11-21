@@ -38,10 +38,10 @@ pub(super) fn exit_reason_from(process: &mut Process, error: &VmError) -> Term {
         arinsal_term::from_owned(&raised.stack, &mut heap)
             .unwrap_or_else(|_| Term::atom(arinsal_term::atoms::SYSTEM_LIMIT))
     };
-    process.heap.abi.exc.ftrace = stacktrace.tagged_word();
+    process.heap.abi.ftrace = stacktrace.tagged_word();
     // Converting the detached stacktrace may collect, so reload rooted terms before building.
     let value = crate::native_hooks::from_raw(process.heap.abi.exc.fvalue);
-    let stacktrace = crate::native_hooks::from_raw(process.heap.abi.exc.ftrace);
+    let stacktrace = crate::native_hooks::from_raw(process.heap.abi.ftrace);
     process
         .tuple(&[value, stacktrace])
         .unwrap_or_else(|_| Term::atom(arinsal_term::atoms::SYSTEM_LIMIT))
@@ -151,6 +151,9 @@ impl Process {
         if resources & proc_flags::BIF_TIMERS != 0 {
             ctx.cancel_target_timers(ctx.pid());
         }
+        // Port of erts/emulator/beam/erl_process.c:14318-14353
+        // (ERTS_CONTINUE_EXIT_BLCKD_MSHED / ERTS_CONTINUE_EXIT_BLCKD_NMSHED), OTP-29.1.1.
+        crate::natives::sys::release_multi_scheduling_blocks(self);
         // g_proc_sched: a terminating suspender releases every suspend it acquired.
         // g_port_fix: close owned ports synchronously on the termination path.
         // Node monitors live in the process monitor tree; the global table is

@@ -179,7 +179,7 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
             .unwrap();
         process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_ERROR;
         process.heap.abi.exc.fvalue = Term::small(1).unwrap().tagged_word();
-        process.heap.abi.exc.ftrace = ftrace.tagged_word();
+        process.heap.abi.ftrace = ftrace.tagged_word();
     }
 
     let mut process = Process::new();
@@ -188,21 +188,21 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
     assert!(!process.references_code(7, |address| address == 0x4500));
     assert_eq!(process.heap.abi.exc.freason, 0);
     assert_eq!(process.heap.abi.exc.fvalue, 0);
-    assert_eq!(process.heap.abi.exc.ftrace, 0);
+    assert_eq!(process.heap.abi.ftrace, 0);
 
     install(&mut process, 0, 0x4600, &[]);
     assert!(!process.references_code(7, |address| address == 0x4600));
-    assert_eq!(process.heap.abi.exc.ftrace, 0);
+    assert_eq!(process.heap.abi.ftrace, 0);
 
     install(&mut process, 0, 0, &[0x4700]);
     assert!(!process.references_code(7, |address| address == 0x4700));
-    assert_eq!(process.heap.abi.exc.ftrace, 0);
+    assert_eq!(process.heap.abi.ftrace, 0);
 
     // A BIF `ErtsCodeMFA*` in `current` lives in the export table, not the purged module.
     install(&mut process, 0x4500, 0x100, &[0x4501]);
-    let other = process.heap.abi.exc.ftrace;
+    let other = process.heap.abi.ftrace;
     assert!(!process.references_code(7, |address| address == 0x9999));
-    assert_eq!(process.heap.abi.exc.ftrace, other);
+    assert_eq!(process.heap.abi.ftrace, other);
     assert_eq!(
         process.heap.abi.exc.freason,
         arinsal_beamasm::exc::EXC_ERROR
@@ -211,12 +211,12 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
     // The process itself is in the module (`rp->i`): erts returns before looking at ftrace.
     process.set_native_pc(Some(0x7000));
     install(&mut process, 0x4500, 0, &[]);
-    let live = process.heap.abi.exc.ftrace;
+    let live = process.heap.abi.ftrace;
     assert!(process.references_code(7, |address| address == 0x7000));
-    assert_eq!(process.heap.abi.exc.ftrace, live);
+    assert_eq!(process.heap.abi.ftrace, live);
 
     process.set_native_pc(None);
-    process.heap.abi.exc.ftrace = 0;
+    process.heap.abi.ftrace = 0;
     process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_ERROR;
     assert!(!process.references_code(7, |_| false));
     assert_eq!(
@@ -291,14 +291,45 @@ fn queued_event_stays_compact() {
     );
 }
 
+/// Live `Process` fields that native fragments still read past the 768-byte erts prefix.
+/// erts 29.1.1 x86_64: `def_arg_reg[5]` 184, `sig_qs.save` 328, `state` 624.
+#[test]
+fn live_process_fields_after_native_prefix_vs_erts() {
+    let mismatches = [
+        (
+            "def_arg_reg[5]",
+            184usize,
+            super::PROCESS_DEF_ARG_REG5_OFFSET,
+        ),
+        ("sig_qs.save", 328, super::PROCESS_SIGQ_SAVE_OFFSET),
+        ("state", 624, super::PROCESS_STATE_OFFSET),
+    ];
+    for (name, erts, ours) in mismatches {
+        eprintln!("{name}: erts={erts} arinsal={ours}");
+        assert_ne!(
+            ours, erts,
+            "{name} still lives after NativeAbi; expected mismatch with erts {erts}"
+        );
+        assert_eq!(ours % 4, 0);
+        assert!(ours <= 4095 * 8, "{name} at {ours:#x}");
+    }
+}
+
 /// The state word is past the native prefix and in reach of a 32-bit load with an unsigned
 /// scaled immediate from `c_p` (arm64 `ldr w, [c_p, #imm]`: up to 4095 * 4), as erts keeps
 /// `c_p->state` addressable by a single displacement.
 #[test]
 fn process_state_word_offset_is_a_single_load_from_c_p() {
     let offset = super::PROCESS_STATE_OFFSET;
-    eprintln!("PROCESS_STATE_OFFSET = {offset:#x}");
-    assert!(offset >= size_of::<arinsal_term::NativeAbi>());
+    eprintln!(
+        "PROCESS_STATE_OFFSET = {offset:#x} size_of Process = {:#x}",
+        std::mem::size_of::<crate::Process>()
+    );
+    assert!(
+        offset >= std::mem::size_of::<crate::Process>(),
+        "c_p->state is past the task, as erts offsetof(Process, state)"
+    );
+    assert!(offset >= std::mem::size_of::<arinsal_term::NativeAbi>());
     assert_eq!(offset % 4, 0);
     assert!(offset <= 4095 * 4, "state word at {offset:#x}");
 }

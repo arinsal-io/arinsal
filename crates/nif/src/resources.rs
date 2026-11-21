@@ -121,7 +121,13 @@ pub(crate) fn commit_opened(
     for entry in opened.into_iter().rev() {
         let ty = &entry.ty;
         if entry.op == 1 {
-            types().lock().unwrap().insert(entry.key, Arc::clone(ty));
+            // Port of erts/emulator/beam/erl_nif.c:2814-2820: CREATE inserts at the head of
+            // `resource_type_list`. Two types may share a name (`zstd_nif.c` registers both
+            // dict types as "ZstdCompressDict"); a map keyed by name would drop one.
+            types()
+                .lock()
+                .unwrap()
+                .insert(0, (entry.key, Arc::clone(ty)));
         } else {
             steal_resource_type(ty);
         }
@@ -141,18 +147,23 @@ pub(crate) fn commit_opened(
 pub(crate) fn unload_types(owner: &Arc<ResourceOwner>) {
     let removed: Vec<Arc<ResourceType>> = {
         let mut table = types().lock().unwrap();
-        let keys: Vec<String> = table
-            .iter()
-            .filter(|(_, ty)| {
-                ty.owner
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|t| Arc::ptr_eq(&t.owner, owner))
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-        keys.iter().filter_map(|key| table.remove(key)).collect()
+        let mut i = 0;
+        let mut removed = Vec::new();
+        while i < table.len() {
+            let owned = table[i]
+                .1
+                .owner
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(&t.owner, owner));
+            if owned {
+                removed.push(table.remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        removed
     };
     // The list reference goes away; a type without resources is freed here.
     drop(removed);
@@ -294,9 +305,12 @@ fn erts_resource_stop(bin: &MagicBin, event: i32, direct: bool) -> bool {
     };
     true
 }
-static TYPES: OnceLock<Mutex<HashMap<String, Arc<ResourceType>>>> = OnceLock::new();
-fn types() -> &'static Mutex<HashMap<String, Arc<ResourceType>>> {
-    TYPES.get_or_init(|| Mutex::new(HashMap::new()))
+/// `resource_type_list` (erl_nif.c): CREATE links every type, including two with the same
+/// name. `find_resource_type` walks from the head and returns the first match.
+type ResourceTypeList = Vec<(String, Arc<ResourceType>)>;
+static TYPES: OnceLock<Mutex<ResourceTypeList>> = OnceLock::new();
+fn types() -> &'static Mutex<ResourceTypeList> {
+    TYPES.get_or_init(|| Mutex::new(Vec::new()))
 }
 fn name(p: *const c_char) -> Option<String> {
     if p.is_null() {
@@ -325,6 +339,8 @@ pub extern "C" fn enif_open_resource_type(
     if e.is_null() {
         return ptr::null_mut();
     }
+    // Port of erts/emulator/beam/erl_nif.c:2713 (open_resource_type: name_am = enif_make_atom).
+    let _ = terms::enif_make_atom(e, kind);
     // SAFETY: the NIF load callback receives a live environment.
     let env = deref(e);
     let module = env.module.as_deref().unwrap_or_default();
@@ -333,7 +349,7 @@ pub extern "C" fn enif_open_resource_type(
         dtor,
         ..ErlNifResourceTypeInit::default()
     };
-    open_type(e, &key, &init, flags, tried)
+    open_type(e, kind, &key, &init, flags, tried)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_open_resource_type_x(
@@ -353,6 +369,8 @@ pub extern "C" fn enif_open_resource_type_x(
     if e.is_null() {
         return ptr::null_mut();
     }
+    // Port of erts/emulator/beam/erl_nif.c:2713 (open_resource_type: name_am = enif_make_atom).
+    let _ = terms::enif_make_atom(e, kind);
     // SAFETY: the NIF load callback receives a live environment.
     let env = deref(e);
     let module = env.module.as_deref().unwrap_or_default();
@@ -363,7 +381,14 @@ pub extern "C" fn enif_open_resource_type_x(
         members: 3,
         dyncall: None,
     };
-    open_type(e, &format!("{module}:{kind_name}"), &init, flags, tried)
+    open_type(
+        e,
+        kind,
+        &format!("{module}:{kind_name}"),
+        &init,
+        flags,
+        tried,
+    )
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_init_resource_type(
@@ -383,6 +408,8 @@ pub extern "C" fn enif_init_resource_type(
     if e.is_null() || !(0..=4).contains(&init.members) {
         return ptr::null_mut();
     }
+    // Port of erts/emulator/beam/erl_nif.c:2713 (open_resource_type: name_am = enif_make_atom).
+    let _ = terms::enif_make_atom(e, kind);
     // SAFETY: the NIF load callback receives a live environment.
     let env = deref(e);
     let module = env.module.as_deref().unwrap_or_default();
@@ -399,6 +426,7 @@ pub extern "C" fn enif_init_resource_type(
     };
     open_type(
         e,
+        kind,
         &format!("{module}:{kind_name}"),
         &callbacks,
         flags,
@@ -409,12 +437,19 @@ pub extern "C" fn enif_init_resource_type(
 /// always receives the operation that was attempted (`flags` when nothing matched).
 fn open_type(
     e: *mut ErlNifEnv,
+    name_str: *const c_char,
     key: &str,
     init: &ErlNifResourceTypeInit,
     flags: c_int,
     tried: *mut c_int,
 ) -> *mut c_void {
     // SAFETY: callers checked the load environment pointer.
+    let loading = deref(e).options.loading;
+    // Port of erts/emulator/beam/erl_nif.c:2712-2713: `name_am = enif_make_atom(env, name_str)`
+    // only while the NIF is loading.
+    if loading {
+        let _ = terms::enif_make_atom(e, name_str);
+    }
     let env = deref_mut(e);
     let (op, address) = open_type_op(env, key, init, flags);
     if !tried.is_null() {
@@ -432,7 +467,12 @@ fn open_type_op(
         return (flags, ptr::null_mut());
     }
     let library = env.library.clone();
-    let found = types().lock().unwrap().get(key).cloned();
+    let found = types()
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(candidate, _)| candidate == key)
+        .map(|(_, ty)| Arc::clone(ty));
     let (op, ty) = match found {
         None if flags & 1 != 0 => {
             let ty = Arc::new(ResourceType {
@@ -567,7 +607,13 @@ pub extern "C" fn enif_dynamic_resource_call(
         return 1;
     };
     let key = format!("{module}:{name}");
-    let Some(kind) = types().lock().unwrap().get(&key).cloned() else {
+    let Some(kind) = types()
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(candidate, _)| candidate == &key)
+        .map(|(_, ty)| Arc::clone(ty))
+    else {
         return 1;
     };
     let kind = type_address(&kind);

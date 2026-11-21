@@ -811,23 +811,23 @@ impl BeamModuleAssembler {
                 if need_rem {
                     self.asm.emit(|e| e.mov_rr(enc::RDX, enc::RAX))?;
                 }
-                if need_div {
-                    if divisor == 2 {
-                        self.asm.emit(|e| e.mov_rr(ARG1, enc::RAX))?;
-                        self.asm.emit(|e| e.shr_ri(ARG1, 63))?;
-                        self.asm.emit(|e| e.add_rr(enc::RAX, ARG1))?;
-                    } else {
-                        if fits_i32(offset) {
-                            self.asm
-                                .emit(|e| e.lea(ARG1, qword_ptr(enc::RAX, offset as i32)))?;
-                        } else {
-                            self.asm.mov_imm(ARG1, offset as u64)?;
-                            self.asm.emit(|e| e.add_rr(ARG1, enc::RAX))?;
-                        }
-                        self.asm.emit(|e| e.test_rr(enc::RAX, enc::RAX))?;
+                // The bias toward zero feeds both results: the remainder is the
+                // dividend minus the biased, masked quotient.
+                if divisor == 2 {
+                    self.asm.emit(|e| e.mov_rr(ARG1, enc::RAX))?;
+                    self.asm.emit(|e| e.shr_ri(ARG1, 63))?;
+                    self.asm.emit(|e| e.add_rr(enc::RAX, ARG1))?;
+                } else {
+                    if fits_i32(offset) {
                         self.asm
-                            .emit(|e| e.cmovcc_rr(CondCode::S, enc::RAX, ARG1))?;
+                            .emit(|e| e.lea(ARG1, qword_ptr(enc::RAX, offset as i32)))?;
+                    } else {
+                        self.asm.mov_imm(ARG1, offset as u64)?;
+                        self.asm.emit(|e| e.add_rr(ARG1, enc::RAX))?;
                     }
+                    self.asm.emit(|e| e.test_rr(enc::RAX, enc::RAX))?;
+                    self.asm
+                        .emit(|e| e.cmovcc_rr(CondCode::S, enc::RAX, ARG1))?;
                 }
                 if need_rem {
                     let mask = u64::MAX << (shift + TAG_IMMED1_SIZE);

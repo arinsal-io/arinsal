@@ -62,8 +62,8 @@ pub extern "C" fn copy_out_registers(c_p: *mut ProcessHeader, reg: *mut u64) {
     crate::beam_common::copy_out_registers(process, &registers.x_reg_array);
 }
 
-/// Starts the hibernate scheduler handoff for the live register range.
-// Port of erts/emulator/beam/beam_common.c:1568-1600 (`erts_hibernate`), OTP-29.1.1.
+/// `void erts_hibernate(Process *c_p, Eterm *regs, int arity)`.
+// Port of erts/emulator/beam/beam_common.c:1568-1602 (`erts_hibernate`), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_hibernate(c_p: *mut ProcessHeader, regs: *mut u64, arity: i32) {
     let (Ok(arity), Some((process, registers))) = (
@@ -72,10 +72,7 @@ pub extern "C" fn erts_hibernate(c_p: *mut ProcessHeader, regs: *mut u64, arity:
     ) else {
         return;
     };
-    let Some(live_registers) = registers.x_reg_array.get(..arity) else {
-        return;
-    };
-    crate::process::begin_hibernate(process, live_registers, true);
+    crate::beam_common::erts_hibernate(process, &mut registers.x_reg_array, arity);
 }
 
 /// Implements the x86 BeamAsm `apply` C ABI through the shared apply resolver.

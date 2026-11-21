@@ -8,8 +8,9 @@
 use super::*;
 use arinsal_drv::DriverPort;
 use arinsal_drv::port_task::{
-    ImmFail, PT_FLG_ASYNC_NOSUSPEND, PT_FLG_NOSUSPEND, PT_FLG_WAIT_BUSY, PTS_FLG_BUSY_PORT,
-    PTS_FLG_EXIT, PTS_FLG_PARALLELISM, PTS_FLGS_BUSY, PTS_FLGS_FORCE_SCHEDULE_OP, ProcSig, SigOp,
+    INVALID_CALLER, ImmFail, PT_FLG_ASYNC_NOSUSPEND, PT_FLG_NOSUSPEND, PT_FLG_WAIT_BUSY,
+    PTS_FLG_BUSY_PORT, PTS_FLG_EXIT, PTS_FLG_PARALLELISM, PTS_FLGS_BUSY,
+    PTS_FLGS_FORCE_SCHEDULE_OP, ProcSig, SigOp,
 };
 use arinsal_sched::RunCtx;
 
@@ -158,7 +159,7 @@ fn call_driver_output(
     handle: &PortHandle,
     drv: &DriverPort,
     bang: bool,
-    caller: Pid,
+    caller: Option<Pid>,
     from: Pid,
     data: CommandData,
 ) {
@@ -167,14 +168,47 @@ fn call_driver_output(
         return;
     }
     let size = data.size();
+    let caller_data = caller.map_or(INVALID_CALLER, caller_data);
     let done = match data {
-        CommandData::Flat(bytes) => drv.output_owned(bytes, caller_data(caller)),
-        CommandData::Iov(pieces) => drv.outputv_owned(pieces, caller_data(caller)),
-        CommandData::Pieces(pieces) => drv.output(&io_views(&pieces), caller_data(caller)),
+        CommandData::Flat(bytes) => drv.output_owned(bytes, caller_data),
+        CommandData::Iov(pieces) => drv.outputv_owned(pieces, caller_data),
+        CommandData::Pieces(pieces) => drv.output(&io_views(&pieces), caller_data),
     };
     if done {
         handle.add_bytes_out(size);
     }
+}
+
+/// Queue an NIF port command as a port task, including when the port is currently idle.
+// Port of erts/emulator/beam/io.c:1578-1690 (erts_port_output_async), OTP-29.1.1.
+pub(crate) fn output_async(
+    from: Pid,
+    handle: &Arc<PortHandle>,
+    drv: &DriverPort,
+    data: Term,
+) -> Option<()> {
+    let command = if drv.driver().has_outputv() {
+        let pieces = super::command_pieces(data)?;
+        CommandData::Iov(pieces)
+    } else {
+        CommandData::Flat(super::iodata(data)?)
+    };
+    let size = command.size();
+    let task_handle = Arc::clone(handle);
+    let task_drv = drv.arc();
+    let _ = drv.schedule_signal(ProcSig {
+        caller: INVALID_CALLER,
+        flags: 0,
+        size,
+        deadline: None,
+        callback: Box::new(move |op| {
+            if op == SigOp::Exec {
+                call_driver_output(&task_handle, &task_drv, false, None, from, command);
+            }
+            REDS_CMD_OUTPUT
+        }),
+    });
+    Some(())
 }
 
 /// Port of erts/emulator/beam/io.c:1715 (erts_port_output). `want_ref` is a synchronous
@@ -267,7 +301,7 @@ pub(crate) fn output(
                 // Port of erts/emulator/beam/io.c:1005-1055 (try_imm_drv_call and
                 // finalize_imm_drv_call), OTP-29.1.1.
                 trace_immediate_process(process, caller, "out");
-                call_driver_output(handle, drv, flags.bang, caller, from, command);
+                call_driver_output(handle, drv, flags.bang, Some(caller), from, command);
                 let reductions_used = imm.reductions_used();
                 drop(imm);
                 trace_immediate_process(process, caller, "in");
@@ -329,7 +363,7 @@ pub(crate) fn output(
         // Port of erts/emulator/beam/io.c:1531 (port_sig_output), OTP-29.1.1.
         let result = match op {
             SigOp::Exec => {
-                call_driver_output(&task_handle, &task_drv, bang, caller, from, command);
+                call_driver_output(&task_handle, &task_drv, bang, Some(caller), from, command);
                 "true"
             }
             SigOp::AbortNosuspend => "false",

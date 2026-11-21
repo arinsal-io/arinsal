@@ -218,7 +218,6 @@ impl Vm {
         args: &[Term],
     ) -> Result<crate::EvalResult, VmError> {
         let direct = arinsal_bifs::lookup(module, function, args.len() as u8).is_some()
-            || crate::natives::static_nif_lookup(module, function, args.len() as u8).is_some()
             || module == "erlang"
                 && matches!(
                     (function, args.len()),
@@ -674,15 +673,6 @@ fn decode_carrier_reply(reply: arinsal_etf::OwnedTerm) -> Result<ScheduledResult
         reason: first,
         stack,
     })))
-}
-
-/// Scheduler class of a scheduler type, for matching rescheduled NIF calls.
-pub(super) fn scheduler_class(kind: arinsal_sched::SchedulerType) -> arinsal_bifs::SchedulerClass {
-    match kind {
-        arinsal_sched::SchedulerType::Normal => arinsal_bifs::SchedulerClass::Normal,
-        arinsal_sched::SchedulerType::DirtyCpu => arinsal_bifs::SchedulerClass::DirtyCpu,
-        arinsal_sched::SchedulerType::DirtyIo => arinsal_bifs::SchedulerClass::DirtyIo,
-    }
 }
 
 /// `p->u.initial` for a system or spawned MFA given by name (atoms, as erts keeps them).

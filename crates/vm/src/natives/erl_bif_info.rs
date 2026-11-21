@@ -320,6 +320,22 @@ fn system_info_light_name(key: Term) -> Option<&'static str> {
     .then_some(name)
 }
 
+/// JIT tag of `erts_system_version`: `NATIVE_ERLANG_STACK` prints `[jit:ns%s]`, ARM `[jit%s]`.
+/// `%s` is `:fp` when `erts_frame_layout == ERTS_FRAME_LAYOUT_FP_RA`.
+// Port of erts/emulator/beam/erl_bif_info.c:115-120 and :521, OTP-29.1.1.
+fn system_version_jit_tag() -> &'static str {
+    // x86-64 erts defines `NATIVE_ERLANG_STACK` and emits `RA` frames without `+JPperf fp`.
+    // ARM erts does not define `NATIVE_ERLANG_STACK` (16-byte SP alignment).
+    #[cfg(target_arch = "x86_64")]
+    {
+        "jit:ns"
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        "jit"
+    }
+}
+
 fn system_info_result(process: &mut Process, key: &str) -> Result<Term, VmError> {
     // Port of HAllocX/erts_heap_alloc: BIF heap allocation moves to a heap fragment if the
     // young heap cannot fit the next object.
@@ -337,11 +353,12 @@ fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Resu
         "system_version" => string(
             heap,
             &format!(
-                "Erlang/OTP {} [erts-{}] [arinsal {}] [{}-bit] [smp:{cpus}:{online}] [ds:{cpus}:{online}:10] [async-threads:1] [jit]\n",
+                "Erlang/OTP {} [erts-{}] [arinsal {}] [{}-bit] [smp:{cpus}:{online}] [ds:{cpus}:{online}:10] [async-threads:1] [{jit}]\n",
                 env!("ARINSAL_OTP_RELEASE"),
                 env!("ARINSAL_ERTS_VERSION"),
                 env!("CARGO_PKG_VERSION"),
-                std::mem::size_of::<usize>() * 8
+                std::mem::size_of::<usize>() * 8,
+                jit = system_version_jit_tag()
             ),
         ),
         "wordsize" => integer(heap, std::mem::size_of::<usize>() as u64),
