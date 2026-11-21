@@ -494,8 +494,29 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:275-355
     // (BeamModuleAssembler::BeamModuleAssembler, the unnamed-label branch), OTP-29.1.1.
     pub fn new(num_labels: u32) -> Self {
+        Self::new_with_label_names(num_labels, false, None)
+    }
+
+    fn new_with_label_names(
+        num_labels: u32,
+        logger_enabled: bool,
+        named_labels: Option<&HashMap<u32, String>>,
+    ) -> Self {
         let mut asm = BeamAssembler::new();
-        let raw_labels = (1..num_labels).map(|i| (i, asm.new_label())).collect();
+        let raw_labels = (1..num_labels)
+            .map(|i| {
+                let label = if logger_enabled {
+                    let name = named_labels
+                        .and_then(|names| names.get(&i))
+                        .cloned()
+                        .unwrap_or_else(|| format!("label_{i}"));
+                    asm.a.new_named_label(name)
+                } else {
+                    asm.new_label()
+                };
+                (i, label)
+            })
+            .collect();
         Self {
             asm,
             raw_labels,
@@ -563,7 +584,40 @@ impl BeamModuleAssembler {
         lambdas: impl IntoIterator<Item = (u32, u32, u32)>,
         module: Option<Atom>,
     ) -> Result<Self, AsmError> {
-        let mut m = Self::with_fragment_addresses(num_labels, ga.ptrs().to_vec());
+        Self::new_module_with_logger(
+            ga,
+            num_labels,
+            num_functions,
+            beam_types,
+            lambdas,
+            module,
+            None,
+            None,
+        )
+    }
+
+    /// Builds a module assembler and attaches its logger before emitting the code header.
+    // Port of erts/emulator/beam/jit/x86/beam_asm_module.cpp:83-95, OTP-29.1.1.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_module_with_logger(
+        ga: &BeamGlobalAssembler,
+        num_labels: u32,
+        num_functions: usize,
+        beam_types: Vec<ArgType>,
+        lambdas: impl IntoIterator<Item = (u32, u32, u32)>,
+        module: Option<Atom>,
+        logger_file: Option<&str>,
+        named_labels: Option<&HashMap<u32, String>>,
+    ) -> Result<Self, AsmError> {
+        let mut m = Self::with_fragment_addresses_named(
+            num_labels,
+            ga.ptrs().to_vec(),
+            logger_file.is_some(),
+            named_labels,
+        );
+        if let Some(path) = logger_file {
+            m.asm.set_logger_file(path);
+        }
         m.offsets = ga.offsets;
         m.beam_types = beam_types;
         for (index, label, num_free) in lambdas {
@@ -654,7 +708,16 @@ impl BeamModuleAssembler {
     /// A module assembler whose `ga->get_<fragment>()` is `addresses[fragment]`, indexed by
     /// [`GlobalLabels`].
     pub fn with_fragment_addresses(num_labels: u32, addresses: Vec<Option<usize>>) -> Self {
-        let mut m = Self::new(num_labels);
+        Self::with_fragment_addresses_named(num_labels, addresses, false, None)
+    }
+
+    fn with_fragment_addresses_named(
+        num_labels: u32,
+        addresses: Vec<Option<usize>>,
+        logger_enabled: bool,
+        named_labels: Option<&HashMap<u32, String>>,
+    ) -> Self {
+        let mut m = Self::new_with_label_names(num_labels, logger_enabled, named_labels);
         m.ga = addresses;
         m
     }
@@ -1706,6 +1769,7 @@ impl BeamModuleAssembler {
 mod tests {
     use super::*;
     use crate::x86::beam_asm::register::{ARG1, ARG4};
+    use similar_asserts::assert_eq;
 
     #[test]
     fn labels_cover_beam_labels() {
@@ -1713,6 +1777,37 @@ mod tests {
         assert!(m.resolve_beam_label(0).is_none());
         assert!(m.resolve_beam_label(4).is_some());
         assert!(m.resolve_beam_label(5).is_none());
+    }
+
+    #[test]
+    fn module_logger_uses_module_label_names() {
+        let output_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/jdump_generated");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let output_path = output_dir.join("sample.asm");
+        let output_path = output_path.to_str().unwrap();
+        let names = HashMap::from([(1, "sample/0".to_owned())]);
+        let ga = BeamGlobalAssembler::declare_labels(
+            crate::common::process_offsets::ProcessOffsets::ERTS_X86_64,
+        );
+        let mut module = BeamModuleAssembler::new_module_with_logger(
+            &ga,
+            2,
+            0,
+            vec![ArgType::ANY],
+            [],
+            None,
+            Some(output_path),
+            Some(&names),
+        )
+        .unwrap();
+        let label = module.resolve_beam_label(1).unwrap();
+        module.asm.bind(label).unwrap();
+        module.asm.emit(|e| e.ret()).unwrap();
+        module.asm.codegen().unwrap();
+        let dump = std::fs::read_to_string(output_path).unwrap();
+        assert!(dump.contains("sample/0:\n"));
+        assert!(dump.contains("    ret\n"));
     }
 
     #[test]

@@ -187,10 +187,10 @@ pub trait ModuleEnv {
     fn compare_shared(&self) -> CompareShared {
         CompareShared::default()
     }
-    /// Dispatches an OTP BIF function body using the current X registers.
-    fn bif_mfa_helper(&self) -> BifMfaHelper;
-    /// Return a dispatch slot that calls the BIF itself (never its module's stub body) through
-    /// the export trampoline, for `call_bif_mfa`.
+    /// The process-wide `call_bif_shared` fragment, which `call_bif_mfa` branches to.
+    fn call_bif_shared_fragment(&self) -> usize;
+    /// The active export of the BIF `module:function/arity`, whose
+    /// `bif_table[e->bif_number].f` `call_bif_mfa` calls.
     fn bif_mfa_entry(&self, _module: &str, _function: &str, _arity: u8) -> Result<usize, String> {
         Err("module environment has no BIF dispatch slots".into())
     }
@@ -363,9 +363,6 @@ extern "C" fn unused_fun_resolver(
 ) -> usize {
     0
 }
-
-/// Runtime dispatcher for BIF entry functions.
-pub type BifMfaHelper = unsafe extern "C" fn(*mut ProcessHeader, *mut u64, u64, u64, u64) -> u64;
 
 /// The one authoritative table of specific operations currently emitted here.
 #[derive(Clone, Copy, Debug)]
@@ -3502,51 +3499,21 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         },
         EmitterKind::BifMfa => {
             count(3)?;
-            // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:819-839, OTP-29.1.1:
-            // the stub body tail-calls the BIF through the shared BIF call path.
+            // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:820-838 (emit_call_bif_mfa),
+            // OTP-29.1.1: `bif_table[e->bif_number].f` of the active export, called through
+            // `call_bif_shared` with this function's MFA.
             let name = |at: usize| match args.get(at) {
                 Some(SpecificOperand::Atom(index)) => beamops::atom_name(*index),
                 _ => None,
             };
-            if let (Some(module), Some(function)) = (name(0), name(1))
-                && let Ok(arity) = u8::try_from(n(2)?)
-                && let Ok(entry) = env.bif_mfa_entry(module, function, arity)
-            {
-                return assembler
-                    .dispatch_export(entry, true)
-                    .map_err(EmitError::from);
-            }
-            let arity = n(2)?;
-            let helper = env.bif_mfa_helper();
-            assembler.mov_arg_to_reg(arinsal_a64::enc::Gpr::x(12), value(0)?)?;
-            assembler.mov_arg_to_reg(arinsal_a64::enc::Gpr::x(13), value(1)?)?;
-            assembler.emit_raw(|encoder| {
-                use arinsal_a64::enc::Gpr;
-                encoder.str_uoff(Gpr::x(20), Gpr::x(21), 8)?;
-                encoder.str_uoff(Gpr::x(23), Gpr::x(21), 0)?;
-                encoder.str_uoff(Gpr::w(22), Gpr::x(21), 32)?;
-                for (index, reg) in [25, 26, 27, 28, 15, 16].into_iter().enumerate() {
-                    encoder.str_uoff(Gpr::x(reg), Gpr::x(19), (index as u32) * 8)?;
-                }
-                encoder.mov_reg(Gpr::x(0), Gpr::x(21))?;
-                encoder.mov_reg(Gpr::x(1), Gpr::x(19))?;
-                encoder.mov_reg(Gpr::x(2), Gpr::x(12))?;
-                encoder.mov_reg(Gpr::x(3), Gpr::x(13))?;
-                encoder.mov_const(Gpr::x(4), u64::from(arity))?;
-                encoder.mov_const(Gpr::x(17), helper as usize as u64)?;
-                encoder.str_uoff(Gpr::x(30), Gpr::x(21), 72)?;
-                encoder.blr(Gpr::x(17))?;
-                encoder.mov_reg(Gpr::x(14), Gpr::x(0))?;
-                encoder.ldr_uoff(Gpr::x(20), Gpr::x(21), 8)?;
-                encoder.ldr_uoff(Gpr::x(23), Gpr::x(21), 0)?;
-                encoder.ldr_uoff(Gpr::w(22), Gpr::x(21), 32)?;
-                encoder.ldr_uoff(Gpr::x(30), Gpr::x(21), 72)?;
-                for (index, reg) in [25, 26, 27, 28, 15, 16].into_iter().enumerate() {
-                    encoder.ldr_uoff(Gpr::x(reg), Gpr::x(19), (index as u32) * 8)?;
-                }
-                encoder.mov_reg(Gpr::x(25), Gpr::x(14))
-            })?;
-            assembler.return_()
+            let (Some(module), Some(function)) = (name(0), name(1)) else {
+                return Err(EmitError::Operand("call_bif_mfa operands".to_owned()));
+            };
+            let arity = u8::try_from(n(2)?)
+                .map_err(|_| EmitError::Operand("call_bif_mfa arity".to_owned()))?;
+            let func = crate::beam_asm::LoaderEnv::bif_mfa_function(env, module, function, arity)
+                .map_err(EmitError::Operand)?;
+            assembler.emit_call_bif_mfa(func as usize, env.call_bif_shared_fragment())
         }
         EmitterKind::Construct => match GENERIC {
             erts_tables::GENOP_PUT_LIST_3 => {
@@ -3743,33 +3710,25 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 // turns these BIF calls into instructions. They keep their scheduler-visible
                 // behaviour by calling the BIF's export, whose import the module still carries.
                 count(0)?;
-                let (module, function, arity) = match GENERIC {
+                let (module, function, arity): (&str, &str, u32) = match GENERIC {
                     erts_tables::GENOP_I_HIBERNATE_0 => ("erlang", "hibernate", 0),
                     _ => ("erlang", "call_on_load_function", 1),
                 };
-                // The export of these BIFs names their own stub body in `erlang` once
-                // that module is native, so enter the BIF itself like `call_bif_mfa` does.
-                let entry = match env.bif_mfa_entry(module, function, arity) {
-                    Ok(entry) => entry,
-                    Err(_) => {
-                        let import = beam
-                            .imports
-                            .iter()
-                            .position(|import| {
-                                import.arity == u32::from(arity)
-                                    && beam.atom(import.module_atom) == Some(module)
-                                    && beam.atom(import.function_atom) == Some(function)
-                            })
-                            .ok_or_else(|| {
-                                EmitError::Operand(format!(
-                                    "import {module}:{function}/{arity} is missing"
-                                ))
-                            })?;
-                        let import = u32::try_from(import)
-                            .map_err(|_| EmitError::Operand("import index overflow".to_owned()))?;
-                        env.export_entry(beam, import).map_err(EmitError::Operand)?
-                    }
-                };
+                // The export enters `erlang`'s stub body, whose `call_bif_mfa` calls the BIF.
+                let import = beam
+                    .imports
+                    .iter()
+                    .position(|import| {
+                        import.arity == arity
+                            && beam.atom(import.module_atom) == Some(module)
+                            && beam.atom(import.function_atom) == Some(function)
+                    })
+                    .ok_or_else(|| {
+                        EmitError::Operand(format!("import {module}:{function}/{arity} is missing"))
+                    })?;
+                let import = u32::try_from(import)
+                    .map_err(|_| EmitError::Operand("import index overflow".to_owned()))?;
+                let entry = env.export_entry(beam, import).map_err(EmitError::Operand)?;
                 assembler.dispatch_export(entry, false)
             }
             erts_tables::GENOP_CALL_LIGHT_BIF_1 | erts_tables::GENOP_CALL_LIGHT_BIF_2 => {

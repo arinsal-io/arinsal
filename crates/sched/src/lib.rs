@@ -1572,12 +1572,26 @@ pub trait Task: Send + 'static {
     ///
     /// Port of erts/emulator/beam/erl_nif.c:468 and bif.c:5803 (`erts_call_dirty_nif` and
     /// `erts_call_dirty_bif` release the main process lock around the call), OTP-29.1.1.
-    fn take_dirty_job(&mut self, _kind: DirtyKind) -> Option<DirtyJob> {
+    ///
+    /// `esdp` is the dirty scheduler's [`Task::SchedulerData`], which holds its
+    /// `dirty_shadow_process`.
+    fn take_dirty_job(
+        &mut self,
+        _kind: DirtyKind,
+        _esdp: &Self::SchedulerData,
+    ) -> Option<DirtyJob> {
         None
     }
     /// Hand the result of a job from [`Task::take_dirty_job`] back to the task, with
     /// its task cell locked again.
-    fn finish_dirty_job(&mut self, _result: Box<dyn std::any::Any>) {}
+    fn finish_dirty_job(&mut self, _result: Box<dyn std::any::Any>, _esdp: &Self::SchedulerData) {}
+    /// The [`Task::SchedulerData`] of a dirty scheduler.
+    ///
+    /// Port of erts/emulator/beam/erl_process.c:6032 (init_scheduler_data: a dirty
+    /// scheduler's data gets its `dirty_shadow_process`), OTP-29.1.1.
+    fn dirty_scheduler_data() -> Self::SchedulerData {
+        Self::SchedulerData::default()
+    }
 }
 
 /// A dirty job executed without the task cell, on the dirty scheduler thread that took it;
@@ -10924,13 +10938,13 @@ fn run_slice<T: Task>(esdp: &ErtsSchedulerData<T>, process: &ProcRef<T>) -> u32 
         Ordering::AcqRel,
     );
     let mut cell = lock_cell(process);
-    if let Some(job) = cell.task_mut().take_dirty_job(kind) {
+    if let Some(job) = cell.task_mut().take_dirty_job(kind, &esdp.registers) {
         // Port of erts/emulator/beam/erl_nif.c:468-499 (erts_call_dirty_nif), OTP-29.1.1:
         // the job runs without the main lock, so a dirty signal handler can take it.
         drop(cell);
         let result = job();
         cell = lock_cell(process);
-        cell.task_mut().finish_dirty_job(result);
+        cell.task_mut().finish_dirty_job(result, &esdp.registers);
     }
     let calls = {
         let mut c_p = CP::new(process, &mut cell);
@@ -12703,7 +12717,7 @@ fn dirty_scheduler_loop<T: Task>(inner: Arc<Inner<T>>, kind: DirtyKind, index: u
         ssi_aux_work_spin_count,
         dirty_no: Some((kind, index)),
         run_queue: inner,
-        registers: T::SchedulerData::default(),
+        registers: T::dirty_scheduler_data(),
         #[cfg(target_os = "linux")]
         cpu_id: Cell::new(None),
     };

@@ -110,6 +110,9 @@ pub struct SchedulerData {
     /// native entries of one slice (`Task::run_step`).
     #[cfg(target_arch = "x86_64")]
     pub(super) slice: std::cell::Cell<Option<super::executor_run::Slice>>,
+    /// `esdp->dirty_shadow_process` of a dirty scheduler (`None` on a normal one, and while a
+    /// dirty job runs on it).
+    pub(crate) dirty_shadow_process: std::cell::Cell<Option<Box<crate::Process>>>,
 }
 
 impl Default for SchedulerData {
@@ -129,6 +132,7 @@ impl Default for SchedulerData {
             alloc_ix: std::cell::Cell::new(None),
             #[cfg(target_arch = "x86_64")]
             slice: std::cell::Cell::new(None),
+            dirty_shadow_process: std::cell::Cell::new(None),
         }
     }
 }
@@ -192,7 +196,6 @@ pub(super) fn fast_entry_ok_before_signals(
 ) -> bool {
     process.slice_is_plain()
         && !process.hibernate_sched()
-        && !process.dirty_bif_completed()
         && process.x.reds_in() > 0
         && ctx.fast_slice_ok_before_signals(sys_task_run)
         && !crate::suspend::ctx_suspended(ctx)
@@ -246,12 +249,6 @@ pub(super) fn process_main_dispatch(
                 crate::beamasm_integration::count_native_call();
                 process.native_transfer = false;
                 process.set_native_pc(None);
-                if crate::code_ix::take_code_barrier() {
-                    ctx.block_thread_progress(std::time::Duration::ZERO);
-                }
-                reg.active_code_ix = crate::code_ix::global()
-                    .process_code_ix(crate::trace::saves_calls(process))
-                    as u64;
                 match crate::native_bridge::native_prepare(process, &mut *reg, code_ptr) {
                     Ok(entry) => return Some(slice.enter(entry)),
                     Err(error) => (Err(error), code_ptr),

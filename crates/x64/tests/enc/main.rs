@@ -2,6 +2,7 @@
 //! (`docs/design/x86_encoder_api.md`).
 
 mod golden;
+mod logger;
 
 mod alu;
 mod asmjit_oracle;

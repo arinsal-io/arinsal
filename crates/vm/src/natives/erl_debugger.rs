@@ -1,11 +1,13 @@
 //! OTP debugger BIFs and debugger event delivery.
 
-use crate::code_ix::{code_tables, erts_active_code_ix};
+use crate::code_ix::{ErtsCodeBarrier, code_tables, erts_active_code_ix};
+use crate::process::Runtime;
 use crate::{Process, Vm, VmError};
 use arinsal_etf::OwnedTerm as O;
 use arinsal_sched::{Pid, RunCtx};
 use arinsal_term::{Term, TermKind, from_owned, global_atoms, size_object, to_owned};
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] = &[
     ("erl_debugger", "supported", 0),
@@ -90,7 +92,7 @@ fn call_impl(
         ("erl_debugger", "unregister", [pid, session]) => unregister(process, *pid, *session),
         ("erl_debugger", "whereis", []) => whereis(process),
         ("erl_debugger", "breakpoint", [module, line, enable]) => {
-            breakpoint(process, *module, *line, *enable)
+            breakpoint(process, ctx, *module, *line, *enable)
         }
         ("erl_debugger", "breakpoints", [module]) => breakpoints(process, *module, None),
         ("erl_debugger", "breakpoints", [module, function, arity]) => {
@@ -108,7 +110,7 @@ fn call_impl(
             notify_breakpoint_hit(process, ctx, *mfa, *line, *resume)
         }
         ("erts_debug", "breakpoint", [pattern, enable]) => {
-            debug_breakpoint(vm, process, *pattern, *enable)
+            debug_breakpoint(vm, process, ctx, *pattern, *enable)
         }
         _ => Err(badarg()),
     }
@@ -197,9 +199,150 @@ fn whereis(process: &Process) -> Result<Term, VmError> {
     registration.pid.to_term().ok_or_else(badarg)
 }
 
+/// Port of erts/emulator/beam/erl_debugger.c:256-274 (`finish_line_bp`).
+struct FinishLineBpInner {
+    pid: Option<Pid>,
+    runtime: Option<&'static Runtime>,
+    runtime_id: usize,
+    module_id: usize,
+    module: String,
+    line: u32,
+    enable: bool,
+    stage: u32,
+}
+
+struct FinishLineBp {
+    barrier: ErtsCodeBarrier,
+    inner: Mutex<FinishLineBpInner>,
+}
+
+static FINISH_LINE_BP: FinishLineBp = FinishLineBp {
+    barrier: ErtsCodeBarrier::new(),
+    inner: Mutex::new(FinishLineBpInner {
+        pid: None,
+        runtime: None,
+        runtime_id: 0,
+        module_id: 0,
+        module: String::new(),
+        line: 0,
+        enable: false,
+        stage: 0,
+    }),
+};
+
+/// Port of erts/emulator/beam/beam_debug.c:197-204 (`finish_debug_bp`).
+struct FinishDebugBpInner {
+    pid: Option<Pid>,
+    runtime: Option<&'static Runtime>,
+    stage: u32,
+}
+
+struct FinishDebugBp {
+    barrier: ErtsCodeBarrier,
+    inner: Mutex<FinishDebugBpInner>,
+}
+
+static FINISH_DEBUG_BP: FinishDebugBp = FinishDebugBp {
+    barrier: ErtsCodeBarrier::new(),
+    inner: Mutex::new(FinishDebugBpInner {
+        pid: None,
+        runtime: None,
+        stage: 0,
+    }),
+};
+
+fn lock_line_bp() -> std::sync::MutexGuard<'static, FinishLineBpInner> {
+    FINISH_LINE_BP
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn lock_debug_bp() -> std::sync::MutexGuard<'static, FinishDebugBpInner> {
+    FINISH_DEBUG_BP
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn schedule_barrier(runtime: &'static Runtime, barrier: &ErtsCodeBarrier, finisher: fn(*mut ())) {
+    match runtime.scheduler() {
+        Ok(scheduler) => crate::code_ix::erts_schedule_code_barrier(
+            scheduler,
+            barrier,
+            finisher,
+            std::ptr::null_mut(),
+        ),
+        Err(_) => finisher(std::ptr::null_mut()),
+    }
+}
+
+fn yield_return(process: &mut Process, result: Term) -> Result<Term, VmError> {
+    Err(crate::natives::code::erts_bif_yield_return(process, result))
+}
+
+/// Port of erts/emulator/beam/erl_debugger.c:276-315 (`line_breakpoint_finisher`).
+fn line_breakpoint_finisher(_ignored: *mut ()) {
+    let mut inner = lock_line_bp();
+    if inner.stage == 0 {
+        inner.stage = 1;
+        crate::trace_bp::set_line_breakpoint_for(
+            inner.runtime_id,
+            inner.module_id,
+            inner.line,
+            inner.enable,
+        );
+        crate::beamasm_integration::patch_native_line_breakpoint(
+            &inner.module,
+            inner.line,
+            inner.enable,
+        );
+        let runtime = inner.runtime;
+        drop(inner);
+        if let Some(runtime) = runtime {
+            schedule_barrier(runtime, &FINISH_LINE_BP.barrier, line_breakpoint_finisher);
+        }
+        return;
+    }
+    let (runtime, pid) = (inner.runtime.take(), inner.pid.take());
+    drop(inner);
+    if let Some(runtime) = runtime {
+        crate::natives::code::release_code_mod_permission(runtime);
+        if let Some(pid) = pid {
+            crate::natives::code::resume_suspended(runtime, pid);
+        }
+    }
+}
+
+/// Port of erts/emulator/beam/beam_debug.c:206-266 (`debug_bp_finisher`).
+fn debug_bp_finisher(_ignored: *mut ()) {
+    let mut inner = lock_debug_bp();
+    let stage = inner.stage;
+    inner.stage = stage + 1;
+    let runtime = inner.runtime;
+    let pid = inner.pid;
+    drop(inner);
+    match stage {
+        0..=2 => {
+            if let Some(runtime) = runtime {
+                schedule_barrier(runtime, &FINISH_DEBUG_BP.barrier, debug_bp_finisher);
+            }
+        }
+        _ => {
+            if let Some(runtime) = runtime {
+                crate::natives::code::release_code_mod_permission(runtime);
+                if let Some(pid) = pid {
+                    crate::natives::code::resume_suspended(runtime, pid);
+                }
+            }
+        }
+    }
+}
+
 // Port of erts/emulator/beam/erl_debugger.c:318-403, OTP-29.1.1.
 fn breakpoint(
     process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
     module: Term,
     line: Term,
     enable: Term,
@@ -216,19 +359,35 @@ fn breakpoint(
     {
         return Err(badarg());
     }
+    let enable = enable == Term::atom(arinsal_term::atoms::TRUE);
+    let pid = ctx.pid();
+    let runtime = process.runtime;
+    if let Some(runtime) = runtime
+        && !crate::natives::code::try_seize_code_mod_permission(runtime, process, pid)
+    {
+        return Err(VmError::Yield);
+    }
+    let release_on_error = || {
+        if let Some(runtime) = runtime {
+            crate::natives::code::release_code_mod_permission(runtime);
+        }
+    };
     let Some(&id) = code_tables(erts_active_code_ix()).loaded.get(&module) else {
+        release_on_error();
         return result_error(
             process,
             O::Tuple(vec![O::Atom("badkey".into()), O::Atom(module)]),
         );
     };
     let Some(code) = code_tables(erts_active_code_ix()).modules.get(id) else {
+        release_on_error();
         return result_error(
             process,
             O::Tuple(vec![O::Atom("badkey".into()), O::Atom(module)]),
         );
     };
     if !code.line_breakpoints_supported {
+        release_on_error();
         return result_error(
             process,
             O::Tuple(vec![O::Atom("unsupported".into()), O::Atom(module)]),
@@ -240,6 +399,7 @@ fn breakpoint(
         .any(|(_, candidate, _)| *candidate == line)
     {
         let appears_in_source = crate::beamasm_integration::native_code_has_line(&module, line);
+        release_on_error();
         return result_error(
             process,
             O::Tuple(vec![
@@ -255,18 +415,30 @@ fn breakpoint(
             ]),
         );
     }
-    crate::trace_bp::set_line_breakpoint(
-        process,
-        id,
-        line,
-        enable == Term::atom(arinsal_term::atoms::TRUE),
+    let Some(runtime) = runtime else {
+        crate::trace_bp::set_line_breakpoint(process, id, line, enable);
+        crate::beamasm_integration::patch_native_line_breakpoint(&module, line, enable);
+        return Ok(Term::atom(arinsal_term::atoms::OK));
+    };
+    {
+        let mut inner = lock_line_bp();
+        inner.pid = Some(pid);
+        inner.runtime = Some(runtime);
+        inner.runtime_id = crate::trace_bp::runtime_id(process);
+        inner.module_id = id;
+        inner.module = module;
+        inner.line = line;
+        inner.enable = enable;
+        inner.stage = 0;
+    }
+    crate::suspend::suspend_self(process);
+    crate::code_ix::erts_schedule_code_barrier_from_ctx(
+        ctx,
+        &FINISH_LINE_BP.barrier,
+        line_breakpoint_finisher,
+        std::ptr::null_mut(),
     );
-    crate::beamasm_integration::patch_native_line_breakpoint(
-        &module,
-        line,
-        enable == Term::atom(arinsal_term::atoms::TRUE),
-    );
-    Ok(Term::atom(arinsal_term::atoms::OK))
+    yield_return(process, Term::atom(arinsal_term::atoms::OK))
 }
 
 // Port of erts/emulator/beam/erl_debugger.c:447-555, OTP-29.1.1.
@@ -791,6 +963,7 @@ fn notify_breakpoint_hit(
 fn debug_breakpoint(
     vm: &mut Vm,
     process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
     pattern: Term,
     enable: Term,
 ) -> Result<Term, VmError> {
@@ -825,6 +998,13 @@ fn debug_breakpoint(
             return Err(badarg());
         }
     }
+    let pid = ctx.pid();
+    let runtime = process.runtime;
+    if let Some(runtime) = runtime
+        && !crate::natives::code::try_seize_code_mod_permission(runtime, process, pid)
+    {
+        return Err(VmError::Yield);
+    }
     let matches = code_tables(erts_active_code_ix())
         .loaded
         .values()
@@ -851,7 +1031,24 @@ fn debug_breakpoint(
         enable == Term::atom(arinsal_term::atoms::TRUE),
     );
     vm.refresh_all_trace_breakpoints(process);
-    Term::small(matches as i64).ok_or_else(badarg)
+    let result = Term::small(matches as i64).ok_or_else(badarg)?;
+    let Some(runtime) = runtime else {
+        return Ok(result);
+    };
+    {
+        let mut inner = lock_debug_bp();
+        inner.pid = Some(pid);
+        inner.runtime = Some(runtime);
+        inner.stage = 0;
+    }
+    crate::suspend::suspend_self(process);
+    crate::code_ix::erts_schedule_code_barrier_from_ctx(
+        ctx,
+        &FINISH_DEBUG_BP.barrier,
+        debug_bp_finisher,
+        std::ptr::null_mut(),
+    );
+    yield_return(process, result)
 }
 
 fn atom_text(term: Term) -> Option<String> {

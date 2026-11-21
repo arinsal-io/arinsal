@@ -7,25 +7,6 @@ use arinsal_term::{Term, cmp, cmp_exact};
 use num_traits::ToPrimitive;
 use std::cmp::Ordering;
 
-/// Reject an unsupported dynamic BIF entry as an Erlang `undef` exception.
-///
-/// # Safety
-/// The pointers must refer to the active process header and scheduler registers.
-#[cfg(target_arch = "aarch64")]
-pub extern "C" fn arinsal_beamasm_bif_mfa(
-    header: *mut ProcessHeader,
-    _reg: *mut u64,
-    _module: u64,
-    _function: u64,
-    _arity: u64,
-) -> u64 {
-    let Some(process) = enter_runtime(header) else {
-        return 0;
-    };
-    set_error(process, "undef");
-    0
-}
-
 /// The process of a helper called from native code that reads no X register.
 // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:460-540 (emit_enter_runtime stores HTOP/E/
 // FCALLS into `c_p`), OTP-29.1.1. HTOP, E and FCALLS already live in `c_p` here

@@ -130,23 +130,33 @@ macro_rules! arith_family {
             $(
                 #[doc = concat!("`", $name, " dst, src` (asmjit `a.", $name, "(Gp, Gp)`).")]
                 pub fn $rr(&mut self, dst: Gp, src: Gp) -> Result<(), EncodeError> {
-                    self.arith_rr(Arith::$op, dst, src)
+                    super::emit_logged!(self, "", $name, [dst, src], |this| {
+                        this.arith_rr(Arith::$op, dst, src)
+                    })
                 }
                 #[doc = concat!("`", $name, " dst, imm` (asmjit `a.", $name, "(Gp, Imm)`): imm8 when it fits, short `rAX` form otherwise.")]
                 pub fn $ri(&mut self, dst: Gp, imm: i64) -> Result<(), EncodeError> {
-                    self.arith_ri(Arith::$op, dst, imm)
+                    super::emit_logged!(self, "", $name, [dst, imm], |this| {
+                        this.arith_ri(Arith::$op, dst, imm)
+                    })
                 }
                 #[doc = concat!("`", $name, " dst, [mem]` (asmjit `a.", $name, "(Gp, Mem)`).")]
                 pub fn $rm(&mut self, dst: Gp, src: Mem) -> Result<(), EncodeError> {
-                    self.arith_rm(Arith::$op, dst, &src)
+                    super::emit_logged!(self, "", $name, [dst, src], |this| {
+                        this.arith_rm(Arith::$op, dst, &src)
+                    })
                 }
                 #[doc = concat!("`", $name, " [mem], src` (asmjit `a.", $name, "(Mem, Gp)`).")]
                 pub fn $mr(&mut self, dst: Mem, src: Gp) -> Result<(), EncodeError> {
-                    self.arith_mr(Arith::$op, &dst, src)
+                    super::emit_logged!(self, "", $name, [dst, src], |this| {
+                        this.arith_mr(Arith::$op, &dst, src)
+                    })
                 }
                 #[doc = concat!("`", $name, " size ptr [mem], imm` (asmjit `a.", $name, "(Mem, Imm)`); `dst.size` is required.")]
                 pub fn $mi(&mut self, dst: Mem, imm: i64) -> Result<(), EncodeError> {
-                    self.arith_mi(Arith::$op, &dst, imm)
+                    super::emit_logged!(self, "", $name, [dst, imm], |this| {
+                        this.arith_mi(Arith::$op, &dst, imm)
+                    })
                 }
             )*
         }
@@ -167,53 +177,61 @@ arith_family! {
 impl Emitter {
     /// `test a, b` (asmjit `a.test(Gp, Gp)`): `84|85 /r` with `a` in ModRM.rm.
     pub fn test_rr(&mut self, a: Gp, b: Gp) -> Result<(), EncodeError> {
-        let size = Self::same_size(a, b)?;
-        let mut rex = ByteRex::default();
-        let rb = Self::gp_id(a, &mut rex)?;
-        let reg = Self::gp_id(b, &mut rex)?;
-        let opcode = Opcode::legacy(0x84).arith_by_size(size);
-        self.x86_rm(opcode, reg, Rm::Reg(rb), rex, Imm::NONE)
+        super::emit_logged!(self, "", "test", [a, b], |this| {
+            let size = Self::same_size(a, b)?;
+            let mut rex = ByteRex::default();
+            let rb = Self::gp_id(a, &mut rex)?;
+            let reg = Self::gp_id(b, &mut rex)?;
+            let opcode = Opcode::legacy(0x84).arith_by_size(size);
+            this.x86_rm(opcode, reg, Rm::Reg(rb), rex, Imm::NONE)
+        })
     }
 
     /// `test [mem], b` (asmjit `a.test(Mem, Gp)`).
     pub fn test_mr(&mut self, a: Mem, b: Gp) -> Result<(), EncodeError> {
-        let mut rex = ByteRex::default();
-        let reg = Self::gp_id(b, &mut rex)?;
-        let opcode = Opcode::legacy(0x84).arith_by_size(b.size());
-        self.x86_rm(opcode, reg, Rm::Mem(&a), rex, Imm::NONE)
+        super::emit_logged!(self, "", "test", [a, b], |this| {
+            let mut rex = ByteRex::default();
+            let reg = Self::gp_id(b, &mut rex)?;
+            let opcode = Opcode::legacy(0x84).arith_by_size(b.size());
+            this.x86_rm(opcode, reg, Rm::Mem(&a), rex, Imm::NONE)
+        })
     }
 
     /// `test a, imm` (asmjit `a.test(Gp, Imm)`): `F6|F7 /0` with a full-width immediate
     /// (32-bit for 64-bit registers), `A8|A9` for `rAX`. A 64-bit form needs an int32 immediate.
     pub fn test_ri(&mut self, a: Gp, imm: i64) -> Result<(), EncodeError> {
-        let mut rex = ByteRex::default();
-        let rb = Self::gp_id(a, &mut rex)?;
-        let size = a.size();
-        // asmjit writes the low `min(size, 4)` bytes without validating the value.
-        let imm = Imm::new(imm as u64, size.min(4));
-        let opcode = Opcode::legacy(0xF6).arith_by_size(size);
-        // Short form - AL, AX, EAX, RAX.
-        if rb == 0 {
-            let short = Opcode {
-                byte: 0xA8 + (size != 1) as u8,
-                ..opcode
-            };
-            return self.x86_op(short, imm);
-        }
-        self.x86_rm(opcode, 0, Rm::Reg(rb), rex, imm)
+        super::emit_logged!(self, "", "test", [a, imm], |this| {
+            let mut rex = ByteRex::default();
+            let rb = Self::gp_id(a, &mut rex)?;
+            let size = a.size();
+            // asmjit writes the low `min(size, 4)` bytes without validating the value.
+            let imm = Imm::new(imm as u64, size.min(4));
+            let opcode = Opcode::legacy(0xF6).arith_by_size(size);
+            // Short form - AL, AX, EAX, RAX.
+            if rb == 0 {
+                let short = Opcode {
+                    byte: 0xA8 + (size != 1) as u8,
+                    ..opcode
+                };
+                return this.x86_op(short, imm);
+            }
+            this.x86_rm(opcode, 0, Rm::Reg(rb), rex, imm)
+        })
     }
 
     /// `test size ptr [mem], imm` (asmjit `a.test(Mem, Imm)`); `a.size` is required.
     pub fn test_mi(&mut self, a: Mem, imm: i64) -> Result<(), EncodeError> {
-        let size = Self::mem_size(&a)?;
-        let opcode = Opcode::legacy(0xF6).arith_by_size(size);
-        self.x86_rm(
-            opcode,
-            0,
-            Rm::Mem(&a),
-            ByteRex::default(),
-            Imm::new(imm as u64, size.min(4)),
-        )
+        super::emit_logged!(self, "", "test", [a, imm], |this| {
+            let size = Self::mem_size(&a)?;
+            let opcode = Opcode::legacy(0xF6).arith_by_size(size);
+            this.x86_rm(
+                opcode,
+                0,
+                Rm::Mem(&a),
+                ByteRex::default(),
+                Imm::new(imm as u64, size.min(4)),
+            )
+        })
     }
 
     // kEncodingX86M_GPB / kEncodingX86IncDec (64-bit mode): `base /ext`, `+1` for non-byte.
@@ -232,34 +250,34 @@ impl Emitter {
 
     /// `neg reg` (asmjit `a.neg(Gp)`): `F6|F7 /3`.
     pub fn neg_r(&mut self, reg: Gp) -> Result<(), EncodeError> {
-        self.unary_r(0xF6, 3, reg)
+        super::emit_logged!(self, "", "neg", [reg], |this| this.unary_r(0xF6, 3, reg))
     }
     /// `neg size ptr [mem]` (asmjit `a.neg(Mem)`).
     pub fn neg_m(&mut self, mem: Mem) -> Result<(), EncodeError> {
-        self.unary_m(0xF6, 3, &mem)
+        super::emit_logged!(self, "", "neg", [mem], |this| this.unary_m(0xF6, 3, &mem))
     }
     /// `not reg` (asmjit `a.not_(Gp)`): `F6|F7 /2`.
     pub fn not_r(&mut self, reg: Gp) -> Result<(), EncodeError> {
-        self.unary_r(0xF6, 2, reg)
+        super::emit_logged!(self, "", "not", [reg], |this| this.unary_r(0xF6, 2, reg))
     }
     /// `not size ptr [mem]` (asmjit `a.not_(Mem)`).
     pub fn not_m(&mut self, mem: Mem) -> Result<(), EncodeError> {
-        self.unary_m(0xF6, 2, &mem)
+        super::emit_logged!(self, "", "not", [mem], |this| this.unary_m(0xF6, 2, &mem))
     }
     /// `inc reg` (asmjit `a.inc(Gp)`): `FE|FF /0` (the `40+r` form is a REX prefix in 64-bit mode).
     pub fn inc_r(&mut self, reg: Gp) -> Result<(), EncodeError> {
-        self.unary_r(0xFE, 0, reg)
+        super::emit_logged!(self, "", "inc", [reg], |this| this.unary_r(0xFE, 0, reg))
     }
     /// `inc size ptr [mem]` (asmjit `a.inc(Mem)`).
     pub fn inc_m(&mut self, mem: Mem) -> Result<(), EncodeError> {
-        self.unary_m(0xFE, 0, &mem)
+        super::emit_logged!(self, "", "inc", [mem], |this| this.unary_m(0xFE, 0, &mem))
     }
     /// `dec reg` (asmjit `a.dec(Gp)`): `FE|FF /1`.
     pub fn dec_r(&mut self, reg: Gp) -> Result<(), EncodeError> {
-        self.unary_r(0xFE, 1, reg)
+        super::emit_logged!(self, "", "dec", [reg], |this| this.unary_r(0xFE, 1, reg))
     }
     /// `dec size ptr [mem]` (asmjit `a.dec(Mem)`).
     pub fn dec_m(&mut self, mem: Mem) -> Result<(), EncodeError> {
-        self.unary_m(0xFE, 1, &mem)
+        super::emit_logged!(self, "", "dec", [mem], |this| this.unary_m(0xFE, 1, &mem))
     }
 }

@@ -20,8 +20,10 @@ unsafe extern "C" {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SysIOVec {
-    pub(crate) iov_base: *mut c_void,
-    pub(crate) iov_len: usize,
+    /// `iov_base`.
+    pub iov_base: *mut c_void,
+    /// `iov_len`.
+    pub iov_len: usize,
 }
 
 const ERL_NIF_IOVEC_SIZE: usize = 16;
@@ -44,6 +46,24 @@ pub struct ErlNifIOVec {
 const _: () = assert!(size_of::<ErlNifIOVec>() == 424);
 
 impl ErlNifIOVec {
+    /// Stack storage for `enif_inspect_iovec` (`ErlNifIOVec prealloc, *iovec = &prealloc`).
+    // Port of erts/emulator/nifs/common/zlib_nif.c:975 (zlib_enqueue_input), OTP-29.1.1.
+    pub fn prealloc() -> Self {
+        let empty = SysIOVec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        };
+        Self {
+            iovcnt: 0,
+            size: 0,
+            iov: std::ptr::null_mut(),
+            ref_bins: std::ptr::null_mut(),
+            flags: ERL_NIF_IOVEC_FLAGS_PREALLOC,
+            small_iov: [empty; ERL_NIF_IOVEC_SIZE],
+            small_ref_bin: [std::ptr::null_mut(); ERL_NIF_IOVEC_SIZE],
+        }
+    }
+
     /// An iovec of one entry on the stack (`enif_ioq_enq_binary`, erl_nif.c:4349-4358).
     pub(crate) fn single(base: *mut c_void, len: usize, bin: *mut c_void) -> Self {
         let empty = SysIOVec {
@@ -192,6 +212,12 @@ fn fill(env: *mut ErlNifEnv, slice: &Slice, iovec: &mut ErlNifIOVec) -> Option<V
         // ERTS_PIN_BITSTRING: a writable binary is shrunk in place, never reallocated.
         writable_finalize(binary);
         let (size, start, referenced) = describe(binary)?;
+        if size == 0 {
+            // Port of erts/emulator/beam/erl_nif.c:4154-4218 (marshal_iovec_binary,
+            // fill_iovec_with_slice): an empty binary adds no iovec entries.
+            cursor = tail;
+            continue;
+        }
         let (mut base, part, part_handle) = if referenced {
             let owner = binary_owner(binary)?;
             // SAFETY: `binary` is an argument of the running NIF call.

@@ -5,7 +5,7 @@
 //! branches to it with `(c_p, reg, I)`. `invoke_dispatch_bif` is not that pointer.
 
 mod raw;
-pub(crate) use raw::{bif_arg_vec, bif_args, set_bif_arg};
+pub(crate) use raw::{bif_arg_vec, bif_args, bif_at, set_bif_arg};
 
 use arinsal_beamasm::ProcessHeader;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,9 +24,8 @@ macro_rules! bif {
 }
 pub(crate) use bif;
 
-/// Number of `bif_table` entries: bif.tab plus the dirty continuation BIFs.
-// The five erts_internal:dirty_bif_* continuations follow bif.tab (spec DIRTY_CONTINUATION_BIFS).
-pub(crate) const BIF_SIZE: usize = arinsal_spec::BIFS.len() + 5;
+/// Number of `bif_table` entries (erl_bif_table.h `BIF_SIZE`): one per bif.tab line.
+pub(crate) const BIF_SIZE: usize = arinsal_spec::BIFS.len();
 
 /// `bif_table[bif_number].f`, indexed by `Export.bif_number`. Zero for a BIF whose body is not
 /// reached from native code yet (its export trampoline calls it).
@@ -34,12 +33,6 @@ pub(crate) const BIF_SIZE: usize = arinsal_spec::BIFS.len() + 5;
 // array from bif.tab at build time; here each entry is written by `install_bifs` once, as the
 // body each BIF reaches is still chosen per MFA (W2..Wn move bodies to their erts files).
 static BIF_TABLE: [AtomicUsize; BIF_SIZE] = [const { AtomicUsize::new(0) }; BIF_SIZE];
-
-/// Address of `bif_table`, which the call fragments index by `Export.bif_number`.
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn table_address() -> usize {
-    BIF_TABLE.as_ptr() as usize
-}
 
 /// `bif_table[bif_number].f`, or 0.
 pub(crate) fn function(bif_number: i32) -> usize {
@@ -84,6 +77,13 @@ pub(crate) fn current_export(header: *mut ProcessHeader) -> u64 {
 /// parks the call in the executor, whose named native runs it instead).
 // Port of erts/emulator/beam/beam_bp.c (erts_bif_trace: `(*bif)(p, args, I)` through the BIF
 // table), OTP-29.1.1.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn call_from_executor(
     process: &mut crate::Process,
     reg: &mut [arinsal_term::Term],
@@ -148,11 +148,25 @@ pub(crate) fn call_from_executor(
 }
 
 /// Whether `f` is a complete BIF body, not a light-call adapter that hands the call to the VM.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn is_body(f: usize) -> bool {
     f != 0 && f != bif!(crate::native_helpers::yield_executor_bif)
 }
 
 /// The [`Bif`] at `bif_table[index]`, unless it only handles a generated light call.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 fn function_at(index: usize) -> Option<Bif> {
     let address = BIF_TABLE.get(index)?.load(Ordering::Acquire);
     if !is_body(address) {
@@ -445,6 +459,9 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
         ("erts_debug", "copy_shared", 2) => bif!(beam_debug::erts_debug_copy_shared_2),
         ("erts_debug", "flat_size", 1) => bif!(crate::natives::erts_debug::flat_size_1),
         ("erts_debug", "same", 2) => bif!(crate::natives::erts_debug::same_2),
+        ("erts_debug", "dirty", 3) => bif!(crate::natives::erts_debug::erts_debug_dirty_3),
+        ("erts_debug", "dirty_cpu", 2) => bif!(crate::natives::erts_debug::erts_debug_dirty_cpu_2),
+        ("erts_debug", "dirty_io", 2) => bif!(crate::natives::erts_debug::erts_debug_dirty_io_2),
         // beam_debug.c
         ("erts_debug", "size_shared", 1) => bif!(beam_debug::erts_debug_size_shared_1),
         ("erts_debug", "unaligned_bitstring", 2) => {

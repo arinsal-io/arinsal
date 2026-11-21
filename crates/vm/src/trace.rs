@@ -615,6 +615,13 @@ fn is_sensitive_scoped(owner: usize, pid: Pid) -> bool {
 // Port of erts/emulator/beam/erl_trace.c:70 (exp_send, exp_receive, exp_timeout), OTP-29.1.1.
 #[derive(Clone, Copy)]
 pub(crate) enum SavedCall {
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     Mfa(arinsal_term::Atom, arinsal_term::Atom, u32),
     Export(usize),
     Send,
@@ -2060,6 +2067,13 @@ pub(crate) fn call_event(
 // Port of erts/emulator/beam/emu/bif_instrs.tab:237 (is_bif_traced), OTP-29.1.1: a traced BIF
 // dispatches through the export trampoline and then the BIF stub's code, so both global and
 // local breakpoints fire.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn bif_call_event(
     vm: &mut Vm,
     process: &mut Process,
@@ -2588,6 +2602,13 @@ pub(crate) enum StackScan {
     Top,
     /// The current function's frame is dropped by the tail call: the run of trace frames
     /// below it.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     AfterFrame,
 }
 
@@ -2894,6 +2915,13 @@ fn current_stacktraces(process: &mut Process) -> Result<Vec<(VecHeap, Term)>, Vm
 
 /// Runs a native entry breakpoint with the scheduler context that owns its trace callbacks.
 // Port of erts/emulator/beam/beam_bp.c (erts_generic_breakpoint), OTP-29.1.1.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn executor_native_call_event(
     vm: &mut Vm,
     process: &mut Process,
@@ -3217,6 +3245,13 @@ fn native_return_event_inner(
 // Port of erts/emulator/beam/emu/trace_instrs.tab:25-70 (return_trace), applied to BIFs as in
 // erts/emulator/beam/beam_bp.c:321-330 (erts_export_is_bif_traced), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)] // The BIF identity and outcome stay explicit.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn bif_return_events(
     vm: &mut Vm,
     process: &mut Process,
@@ -3300,6 +3335,13 @@ pub(crate) fn bif_return_events(
 
 /// The function a traced BIF call returns to: the one that holds the native call site, else
 /// the one of the return address on the stack top (erts `erts_lookup_function_info` on the CP).
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 fn caller_mfa_name(
     process: &Process,
     site: Option<(usize, usize)>,
@@ -4109,7 +4151,6 @@ pub(crate) fn running_mfa(process: &mut Process, subject: Pid) -> Result<Option<
             .map_err(|error| VmError::Unsupported(format!("running MFA: {error:?}")))?;
         return Ok(Some(tuple));
     }
-    let dirty_bif = process.cold.as_ref().and_then(|cold| cold.dirty_bif_mfa);
     // A process at a wrapper trampoline runs the function the wrapper scheduled.
     let dirty_finalizer = crate::erl_nfunc_sched::trampoline_mfa(process);
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:944-946 (c_p->current is set when a
@@ -4119,8 +4160,6 @@ pub(crate) fn running_mfa(process: &mut Process, subject: Pid) -> Result<Option<
         .and_then(crate::native_bridge::native_function_at);
     let (module, function, arity) = if let Some(finalizer) = dirty_finalizer {
         finalizer
-    } else if let Some(bif) = dirty_bif {
-        (bif.0, bif.1, u32::from(bif.2))
     } else if let Some(continuation) = continuation {
         (continuation.0, continuation.1, u32::from(continuation.2))
     } else if let Some(native) = native.as_ref() {

@@ -2017,10 +2017,9 @@ fn resolve_mfa_atoms(vm: Option<&Vm>, process: &Process) -> Result<(Atom, Atom, 
         return Ok((module, function, u32::from(arity)));
     }
     let intern = |name: &str| global_atoms().intern(name).map_err(|_| badarg());
-    if let Some((module, function, arity)) =
-        process.cold.as_ref().and_then(|cold| cold.dirty_bif_mfa)
-    {
-        return Ok((intern(module)?, intern(function)?, u32::from(arity)));
+    // A process at a wrapper trampoline runs the function the wrapper scheduled.
+    if let Some((module, function, arity)) = crate::erl_nfunc_sched::trampoline_mfa(process) {
+        return Ok((intern(module)?, intern(function)?, arity));
     }
     if let Some((module, rest)) = process
         .cold
@@ -2069,10 +2068,8 @@ fn resolve_mfa(vm: Option<&Vm>, process: &Process) -> Result<(String, String, u3
         let text = |atom: Atom| global_atoms().text(atom).unwrap_or_default().to_owned();
         return Ok((text(module), text(function), u32::from(arity)));
     }
-    if let Some((module, function, arity)) =
-        process.cold.as_ref().and_then(|cold| cold.dirty_bif_mfa)
-    {
-        return Ok((module.to_owned(), function.to_owned(), u32::from(arity)));
+    if let Some((module, function, arity)) = crate::erl_nfunc_sched::trampoline_mfa(process) {
+        return Ok((module.to_owned(), function.to_owned(), arity));
     }
     // A trapped BIF reports its continuation export, as erts does.
     if let Some((module, rest)) = process
@@ -2158,11 +2155,7 @@ fn backtrace_with(process: &Process) -> Vec<u8> {
             let pc = process.native_call_pc;
             (pc != 0 && crate::native_bridge::is_native_function_at(pc)).then_some(pc)
         });
-    let dirty_continuation = process
-        .cold
-        .as_ref()
-        .and_then(|cold| cold.dirty_bif_mfa)
-        .filter(|(_, function, _)| function.starts_with("dirty_bif_"));
+    let dirty_continuation = crate::erl_nfunc_sched::trampoline_mfa(process);
     // Port of erts/emulator/beam/erl_process.c:14956 (print_function_from_pc), OTP-29.1.1.
     let (address, description) = if let Some((module, function, arity)) = dirty_continuation {
         // erts has already set p->i to the scheduled dirty continuation while it waits to run;
@@ -4638,12 +4631,11 @@ pub(crate) fn with_code_mod_permission(
     result
 }
 
-/// Waits for a code barrier: the caller is suspended until every scheduler passed thread
-/// progress, without blocking this scheduler. Returns false when the wait already happened
-/// (no runtime to resume the caller, so it blocks).
-// Port of erts/emulator/beam/code_ix.c:556 (erts_schedule_code_barrier) with the caller
-// suspended like erl_bif_trace.c:509-516 (trace_pattern) and resumed like :575-581
-// (smp_bp_finisher), OTP-29.1.1.
+/// Waits for a code barrier: the caller is suspended until every scheduler passed
+/// `erts_schedule_code_barrier`. Returns false when the wait already happened (no runtime
+/// to resume the caller, so it blocks).
+// Port of erts/emulator/beam/erl_bif_trace.c:509-516 (`erts_schedule_code_barrier` of
+// `finish_bp.barrier`, then suspend) and :535-581 (`smp_bp_finisher` resume), OTP-29.1.1.
 fn suspend_for_code_barrier(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>) -> bool {
     let Some(runtime) = process.runtime else {
         ctx.block_thread_progress(std::time::Duration::ZERO);
@@ -4658,10 +4650,12 @@ fn suspend_for_code_barrier(process: &mut Process, ctx: &mut RunCtx<'_, crate::P
         .expect("code-barrier wait parks TraceFinish first");
     finish.resume_runtime = Some(runtime);
     finish.resume_pid = pid;
-    ctx.erts_schedule_thr_prgr_later_op(
+    let later_data = std::ptr::from_ref(&**finish).cast_mut().cast();
+    crate::code_ix::erts_schedule_code_barrier_from_ctx(
+        ctx,
+        &finish.barrier,
         resume_trace_finish,
-        std::ptr::from_mut(&mut **finish).cast(),
-        finish.later_op.as_list_node(),
+        later_data,
     );
     true
 }

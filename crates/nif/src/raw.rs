@@ -237,7 +237,11 @@ pub(crate) fn cstr<'a>(p: *const c_char) -> &'a CStr {
 
 /// The `n` elements at `p` that the caller keeps readable for the returned borrow.
 pub(crate) fn slice<'a, T>(p: *const T, n: usize) -> &'a [T] {
+    if n == 0 {
+        return &[];
+    }
     // SAFETY: callers pass `n` readable elements that remain live for the returned borrow.
+    // `n == 0` is handled above: C NIFs pass NULL with a zero count (`enif_make_list(env, 0)`).
     unsafe { std::slice::from_raw_parts(p, n) }
 }
 

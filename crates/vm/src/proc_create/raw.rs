@@ -42,6 +42,19 @@ pub(crate) struct ErtsPSD {
     data: [*mut c_void; ERTS_PSD_SIZE],
 }
 
+/// The raw slot pointer `erts_psd_get` returns, or null when the process has no PSD.
+// Port of erts/emulator/beam/erl_process.h:2307-2325, OTP-29.1.1.
+pub(crate) fn erts_psd_get_ptr(process_psd: &AtomicPtr<ErtsPSD>, ix: usize) -> *mut c_void {
+    debug_assert!(ix < ERTS_PSD_SIZE);
+    let psd = process_psd.load(Ordering::Acquire);
+    if psd.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the published PSD allocation lives until Process drop; `data[ix]` is the slot
+    // erts returns as `void *`.
+    unsafe { (*psd).data[ix] }
+}
+
 /// Read one process-specific pointer (`erts_psd_get`).
 // Port of erts/emulator/beam/erl_process.h:2307-2325, OTP-29.1.1.
 pub(crate) fn erts_psd_get<T>(process_psd: &AtomicPtr<ErtsPSD>, ix: usize) -> Option<&T> {
@@ -407,5 +420,24 @@ mod psd_tests {
         assert_eq!(erts_psd_get_word(&process.psd, ERTS_PSD_SCHED_ID), 3);
         assert_eq!(erts_psd_set_word(&mut process.psd, ERTS_PSD_SCHED_ID, 7), 3);
         assert_eq!(erts_psd_get_word(&process.psd, ERTS_PSD_SCHED_ID), 7);
+    }
+
+    #[test]
+    fn get_ptr_is_null_until_the_slot_is_set() {
+        let mut process = Process::new();
+        assert!(erts_psd_get_ptr(&process.psd, ERTS_PSD_SAVED_CALLS_BUF).is_null());
+        let _ = erts_psd_set(
+            &mut process.psd,
+            ERTS_PSD_SAVED_CALLS_BUF,
+            Some(Box::new(11_u32)),
+        );
+        let ptr = erts_psd_get_ptr(&process.psd, ERTS_PSD_SAVED_CALLS_BUF);
+        assert!(!ptr.is_null());
+        similar_asserts::assert_eq!(
+            erts_psd_get(&process.psd, ERTS_PSD_SAVED_CALLS_BUF),
+            Some(&11)
+        );
+        let _ = erts_psd_set::<u32>(&mut process.psd, ERTS_PSD_SAVED_CALLS_BUF, None);
+        assert!(erts_psd_get_ptr(&process.psd, ERTS_PSD_SAVED_CALLS_BUF).is_null());
     }
 }

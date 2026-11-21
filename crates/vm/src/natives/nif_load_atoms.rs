@@ -7,10 +7,8 @@
 /// Atoms the static NIF library of `module` creates while loading, in creation order.
 pub(crate) fn load_atoms(module: &str) -> &'static [&'static str] {
     match module {
-        "zlib" => ZLIB,
         "zstd" => ZSTD,
         "erl_tracer" => ERL_TRACER,
-        "prim_buffer" => PRIM_BUFFER,
         "prim_tty" => PRIM_TTY,
         "prim_socket" => PRIM_SOCKET,
         "prim_net" => PRIM_NET,
@@ -18,27 +16,6 @@ pub(crate) fn load_atoms(module: &str) -> &'static [&'static str] {
     }
 }
 
-// Port of erts/emulator/nifs/common/zlib_nif.c:183 (load), OTP-29.1.1.
-const ZLIB: &[&str] = &[
-    "not_on_controlling_process",
-    "not_initialized",
-    "already_initialized",
-    "ok",
-    "error",
-    "continue",
-    "finished",
-    "not_supported",
-    "need_dictionary",
-    "empty",
-    "stream_end",
-    "stream_error",
-    "data_error",
-    "mem_error",
-    "buf_error",
-    "version_error",
-    "unknown_error",
-    "gc_zlib",
-];
 const ZSTD: &[&str] = &[
     "ZstdCompressContext",
     "ZstdDecompressContext",
@@ -82,18 +59,6 @@ const ERL_TRACER: &[&str] = &[
     "gc_minor_end",
     "gc_major_start",
     "gc_major_end",
-];
-// Port of erts/emulator/nifs/common/prim_buffer_nif.c:102 (load), OTP-29.1.1.
-const PRIM_BUFFER: &[&str] = &[
-    "ok",
-    "error",
-    "lock_order_violation",
-    "acquired",
-    "busy",
-    "continue",
-    "out_of_memory",
-    "not_found",
-    "gc_buffer",
 ];
 // Port of erts/emulator/nifs/common/prim_tty_nif.c:1255 (init), OTP-29.1.1: the `tty` resource type, then ATOMS.
 const PRIM_TTY: &[&str] = &[

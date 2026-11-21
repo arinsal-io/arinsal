@@ -134,6 +134,22 @@ impl CondCode {
     pub(crate) const fn nibble(self) -> u8 {
         self as u8
     }
+
+    const fn cmov_name(self) -> &'static str {
+        const NAMES: [&str; 16] = [
+            "cmovo", "cmovno", "cmovb", "cmovnb", "cmovz", "cmovnz", "cmovbe", "cmovnbe", "cmovs",
+            "cmovns", "cmovp", "cmovnp", "cmovl", "cmovnl", "cmovle", "cmovnle",
+        ];
+        NAMES[self as usize]
+    }
+
+    const fn set_name(self) -> &'static str {
+        const NAMES: [&str; 16] = [
+            "seto", "setno", "setb", "setnb", "setz", "setnz", "setbe", "setnbe", "sets", "setns",
+            "setp", "setnp", "setl", "setnl", "setle", "setnle",
+        ];
+        NAMES[self as usize]
+    }
 }
 
 impl Emitter {
@@ -141,25 +157,25 @@ impl Emitter {
     pub fn cmovcc_rr(&mut self, cc: CondCode, dst: Gp, src: Gp) -> Result<(), EncodeError> {
         let dst_id = raw_gp_id(dst)?;
         let src_id = raw_gp_id(src)?;
-        self.x86_rm(
+        super::emit_logged!(self, "", cc.cmov_name(), [dst, src], |this| this.x86_rm(
             cmov_opcode(cc, dst.size()),
             dst_id,
             Rm::Reg(src_id),
             ByteRex::default(),
             Imm::NONE,
-        )
+        ))
     }
 
     /// `cmovcc r, [mem]` (asmjit `a.cmov(cc, dst, src)`), sized from `dst`.
     pub fn cmovcc_rm(&mut self, cc: CondCode, dst: Gp, src: Mem) -> Result<(), EncodeError> {
         let dst_id = raw_gp_id(dst)?;
-        self.x86_rm(
+        super::emit_logged!(self, "", cc.cmov_name(), [dst, src], |this| this.x86_rm(
             cmov_opcode(cc, dst.size()),
             dst_id,
             Rm::Mem(&src),
             ByteRex::default(),
             Imm::NONE,
-        )
+        ))
     }
 
     /// `setcc r8` (asmjit `a.set(cc, dst)`). Asmjit fixes a general-purpose register id to its
@@ -176,18 +192,20 @@ impl Emitter {
         } else {
             byte_rex.force = dst_id >= 4;
         }
-        self.x86_rm(setcc_opcode(cc), 0, Rm::Reg(dst_id), byte_rex, Imm::NONE)
+        super::emit_logged!(self, "", cc.set_name(), [dst], |this| {
+            this.x86_rm(setcc_opcode(cc), 0, Rm::Reg(dst_id), byte_rex, Imm::NONE)
+        })
     }
 
     /// `setcc [mem]` (asmjit `a.set(cc, dst)`), encoded as an implicit byte store.
     pub fn setcc_m(&mut self, cc: CondCode, dst: Mem) -> Result<(), EncodeError> {
-        self.x86_rm(
+        super::emit_logged!(self, "", cc.set_name(), [dst], |this| this.x86_rm(
             setcc_opcode(cc),
             0,
             Rm::Mem(&dst),
             ByteRex::default(),
             Imm::NONE,
-        )
+        ))
     }
 }
 

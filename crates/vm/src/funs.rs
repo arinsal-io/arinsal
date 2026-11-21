@@ -17,6 +17,13 @@ pub(super) fn set_module_uniq(module: &mut Module, uniq: [u8; 16]) {
 }
 
 /// Build the Erlang exception reason before the exception handler formats it.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(super) fn call_error_reason(
     p: &mut Process,
     reg: &mut [Term],
@@ -55,6 +62,13 @@ pub(super) fn call_error_reason(
         .map_err(|e| VmError::Unsupported(format!("exception allocation {e:?}")))
 }
 
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(super) fn error_handler_module(process: &Process) -> String {
     crate::proc_create::raw::erts_psd_get_term(
         &process.psd,
@@ -64,17 +78,38 @@ pub(super) fn error_handler_module(process: &Process) -> String {
     .unwrap_or_else(|| "error_handler".to_owned())
 }
 
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(super) fn atom_name(term: Term) -> Option<String> {
     global_atoms()
         .text(term.as_atom()?)
         .map(|name| name.to_string())
 }
 
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(super) enum ArgumentError {
     Badarg,
     SystemLimit,
 }
 
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(super) fn argument_list(mut list: Term) -> Result<Vec<Term>, ArgumentError> {
     let mut args = Vec::new();
     while list.classify() == TermKind::List {
@@ -92,6 +127,13 @@ pub(super) fn argument_list(mut list: Term) -> Result<Vec<Term>, ArgumentError> 
 }
 
 // Port of erts/emulator/beam/beam_common.c:1462-1495 (nested apply loop), OTP-29.1.1.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(super) fn unwrap_nested_apply(
     mut module: Term,
     mut function: Term,
@@ -167,6 +209,13 @@ impl Vm {
     /// `error_handler:undefined_lambda/3` tries to load it.
     /// Port of erts/emulator/beam/beam_common.c:1677-1727 (call_fun), OTP-29.1.1.
     #[cold]
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(super) fn call_lambda_handler(
         &mut self,
         p: &mut Process,
@@ -224,6 +273,13 @@ impl Vm {
     }
 
     #[cold]
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(super) fn resolve_local_fun(
         &mut self,
         p: &mut Process,
@@ -270,6 +326,13 @@ impl Vm {
     }
 
     #[inline]
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(super) fn call_named(
         &mut self,
         p: &mut Process,
@@ -345,6 +408,13 @@ impl Vm {
     // Port of erts/emulator/beam/bif.h:316-326 (ERTS_BIF_PREP_TRAP: `c_p->i` =
     // beam_bif_export_trap) and jit/arm/instr_bif.cpp:515-536 (call_bif_shared: every
     // TRAP branches to context_switch_simplified), OTP-29.1.1.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     fn bif_trap_from_executor(
         &mut self,
         p: &mut Process,
@@ -366,6 +436,13 @@ impl Vm {
     }
 
     #[allow(clippy::too_many_arguments)] // Preserve the call metadata without rebuilding an MFA tuple.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(super) fn call_named_atoms(
         &mut self,
         p: &mut Process,
@@ -387,6 +464,13 @@ impl Vm {
     }
 
     #[allow(clippy::too_many_arguments)] // The optional atom identity accompanies the existing MFA fields.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     fn call_named_resolved(
         &mut self,
         p: &mut Process,
@@ -447,6 +531,13 @@ impl Vm {
     }
 
     #[allow(clippy::too_many_arguments)] // Same signature as `call_named_resolved`, which it backs.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     fn call_named_untraced(
         &mut self,
         p: &mut Process,
@@ -458,109 +549,6 @@ impl Vm {
     ) -> Result<ImportOutcome, VmError> {
         p.gc_live = arity;
         let arity8 = u8::try_from(arity).ok();
-        if module == "erts_internal" {
-            match (function, arity) {
-                ("dirty_bif_result", 1) => {
-                    // Port of erts/emulator/beam/bif.c:5605-5610 (dirty_bif_result):
-                    // restore the saved native call and return the dirty worker's value.
-                    p.take_dirty_bif_original();
-                    let x0 = self.x_regs()?[0];
-                    let mut args = [x0];
-                    let mut result = Ok(x0);
-                    crate::calls::gc_after_bif(p, &mut args, &mut result)?;
-                    let value = result.map_err(|error| {
-                        exceptions::bif_error(p, module, function, &args, error)
-                    })?;
-                    self.x_regs()?[0] = value;
-                    return Ok(Self::return_value(p, value));
-                }
-                ("dirty_bif_exception", 2) => {
-                    // Port of erts/emulator/beam/bif.c:5630-5640 (dirty_bif_exception):
-                    // restore the original call site and raise the dirty worker's failure.
-                    let mut args = self.x_regs()?[..2].to_vec();
-                    let Some(freason) = args[0].as_small() else {
-                        return Err(exceptions::bif_error(
-                            p,
-                            module,
-                            function,
-                            &args,
-                            BifError::BADARG,
-                        ));
-                    };
-                    let class = match (freason as u64) & 3 {
-                        2 => arinsal_bifs::Class::Exit,
-                        3 => arinsal_bifs::Class::Throw,
-                        _ => arinsal_bifs::Class::Error,
-                    };
-                    let mut result = Err(BifError::Raise {
-                        class,
-                        reason: args[1],
-                        stacktrace: None,
-                    });
-                    crate::calls::gc_after_bif(p, &mut args, &mut result)?;
-                    let Err(mut error) = result else {
-                        unreachable!("dirty exception continuation must raise")
-                    };
-                    if let Some(stacktrace) = p.take_dirty_bif_exception_trace()
-                        && let BifError::Raise {
-                            stacktrace: saved, ..
-                        } = &mut error
-                    {
-                        *saved = Some(stacktrace);
-                    }
-                    let call_pc = p.take_dirty_bif_call_pc();
-                    if let Some(((original_module, original_function, _), original_args)) =
-                        p.take_dirty_bif_original()
-                    {
-                        // Port of erts/emulator/beam/erl_nfunc_sched.h
-                        // (erts_nfunc_restore_error): raise at the original native call site.
-                        if let Some(call_pc) = call_pc {
-                            p.native_error_pc = call_pc;
-                        }
-                        return Err(exceptions::dirty_bif_exception(
-                            p,
-                            original_module,
-                            original_function,
-                            &original_args,
-                            error,
-                        )?);
-                    }
-                    return Err(exceptions::bif_error(p, module, function, &args, error));
-                }
-                ("dirty_bif_trap", 1..=3) => {
-                    // Port of erts/emulator/beam/bif.c:5612-5627 (dirty_bif_trap): restore the
-                    // native-function continuation and its scheduled argument registers.
-                    let Some(((target_module, target_function, target_arity), args)) =
-                        p.take_dirty_bif_trap_target()
-                    else {
-                        return Err(VmError::Unsupported(
-                            "dirty_bif_trap has no saved export continuation".into(),
-                        ));
-                    };
-                    p.take_dirty_bif_original();
-                    let target_arity = usize::from(target_arity);
-                    self.x_regs()?[..target_arity].copy_from_slice(&args);
-                    self.x_regs()?[target_arity] = Term::atom(
-                        global_atoms()
-                            .intern(target_module)
-                            .map_err(|_| VmError::Unsupported("dirty trap module atom".into()))?,
-                    );
-                    self.x_regs()?[target_arity + 1] =
-                        Term::atom(global_atoms().intern(target_function).map_err(|_| {
-                            VmError::Unsupported("dirty trap function atom".into())
-                        })?);
-                    p.gc_live = target_arity;
-                    return crate::beam_common::fixed_apply(
-                        p,
-                        self.x_regs()?,
-                        target_arity,
-                        self,
-                        ctx,
-                    );
-                }
-                _ => {}
-            }
-        }
         // Apply enters the active BIF export through its bif_table index, as a static call does.
         if let Some(arity8) = arity8
             && arinsal_spec::bif_lookup(module, function, arity8).is_some()
@@ -760,6 +748,13 @@ impl Vm {
         Ok(ImportOutcome::Dispatch)
     }
 
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     fn finish_apply_native_result(
         &mut self,
         p: &mut Process,
@@ -810,6 +805,13 @@ impl Vm {
 }
 
 /// `{badfun, Fun}` for a fun whose code is no longer loaded.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 fn badfun_reason(p: &mut Process, reg: &mut [Term], arity: usize) -> Result<Term, VmError> {
     p.ensure_objv(3, &mut reg[..arity + 1]);
     let fun = reg[arity];

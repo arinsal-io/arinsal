@@ -21,7 +21,7 @@ pub(super) fn header_current(header: *mut ProcessHeader) -> u64 {
 ///
 /// `address` must be non-zero and come from a `bif!` expression, which type-checks the function
 /// against [`Bif`]; every non-zero `bif_table` entry is stored that way by `install`.
-pub(super) fn bif_at(address: usize) -> Bif {
+pub(crate) fn bif_at(address: usize) -> Bif {
     debug_assert_ne!(address, 0);
     // SAFETY: per the contract above, `address` is a `Bif` function pointer cast to usize.
     unsafe { std::mem::transmute::<usize, Bif>(address) }

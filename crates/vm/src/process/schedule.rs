@@ -399,15 +399,25 @@ impl Task for Process {
     fn take_dirty_job(
         &mut self,
         kind: arinsal_sched::DirtyKind,
+        esdp: &SchedulerData,
     ) -> Option<arinsal_sched::DirtyJob> {
         if kind == arinsal_sched::DirtyKind::Cpu {
             self.slice_mut().dirty_pickup = Some(std::time::Instant::now());
         }
-        Process::take_dirty_job(self, kind)
+        Process::take_dirty_job(self, kind, esdp)
     }
 
-    fn finish_dirty_job(&mut self, result: Box<dyn std::any::Any>) {
-        Process::finish_dirty_job(self, result);
+    fn finish_dirty_job(&mut self, result: Box<dyn std::any::Any>, esdp: &SchedulerData) {
+        Process::finish_dirty_job(self, result, esdp);
+    }
+
+    // Port of erts/emulator/beam/erl_process.c:6032 (init_scheduler_data:
+    // `esdp->dirty_shadow_process = shadow_proc` on a dirty scheduler), OTP-29.1.1.
+    fn dirty_scheduler_data() -> SchedulerData {
+        let esdp = SchedulerData::default();
+        esdp.dirty_shadow_process
+            .set(Some(crate::erl_nfunc_sched::erts_init_dirty_shadow_proc()));
+        esdp
     }
 
     // Port of erts/emulator/beam/erl_process.c (delete_process), OTP-29.1.1: the heap,

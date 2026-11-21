@@ -57,6 +57,13 @@ pub(crate) fn active_export_entry(mfa: Mfa) -> Option<&'static Arc<ExportEntry>>
 /// `Export.is_bif_traced` of `module:function/arity` in the active export table: the one
 /// decision whether a BIF call enters the export's breakpoint.
 // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:391 (call_light_bif_shared), OTP-29.1.1.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn is_bif_traced(module: &str, function: &str, arity: u32) -> bool {
     let atoms = arinsal_term::global_atoms();
     let (Some(module), Some(function)) = (atoms.get(module), atoms.get(function)) else {

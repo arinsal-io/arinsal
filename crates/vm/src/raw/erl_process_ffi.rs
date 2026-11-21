@@ -27,6 +27,20 @@ pub extern "C" fn erts_schedule(
     arinsal_sched::erts_schedule_c_abi::<crate::proc_create::Process>(p.cast(), calls).cast()
 }
 
+/// `void *erts_psd_get(Process *p, int ix)`: the process-specific pointer at `ix`, or null.
+// Port of erts/emulator/beam/erl_process.h:2307-2325 (`erts_psd_get`), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn erts_psd_get(p: *mut ProcessHeader, ix: i32) -> *mut core::ffi::c_void {
+    let Some(process) = crate::native_hooks::process_from_header(p) else {
+        return core::ptr::null_mut();
+    };
+    debug_assert!(
+        ix >= 0 && (ix as usize) < crate::proc_create::raw::ERTS_PSD_SIZE,
+        "erts_psd_get: ix is ERTS_PSD_*"
+    );
+    crate::proc_create::raw::erts_psd_get_ptr(&process.psd, ix as usize)
+}
+
 /// `int arinsal_slice_step(Process *c_p, int resume)`: the Rust slice of the running `c_p`
 /// (`arinsal_sched::erts_slice_step_c_abi`); nonzero when process_main jumps to `c_p->i`,
 /// zero when the slice ended and process_main schedules `c_p` out.

@@ -297,3 +297,44 @@ fn barrier_enqueue_args(
         barrier.size,
     )
 }
+
+/// Port of erts/emulator/beam/code_ix.c:595 (`global_code_barrier_lop`), OTP-29.1.1.
+static GLOBAL_CODE_BARRIER_LOP: ErtsThrPrgrLaterOp = ErtsThrPrgrLaterOp::new();
+
+/// Port of erts/emulator/beam/code_ix.c:597 (`decrement_blocking_code_barriers`), OTP-29.1.1.
+fn decrement_blocking_code_barriers(_ignored: *mut ()) {
+    if arinsal_sched::outstanding_blocking_code_barriers().fetch_sub(1, Ordering::Relaxed) - 1 > 0 {
+        arinsal_sched::outstanding_blocking_code_barriers().store(1, Ordering::Relaxed);
+        let scheduled = arinsal_sched::erts_schedule_thr_prgr_later_op_current::<crate::Process>(
+            decrement_blocking_code_barriers,
+            std::ptr::null_mut(),
+            GLOBAL_CODE_BARRIER_LOP.as_list_node(),
+        );
+        debug_assert!(
+            scheduled,
+            "decrement_blocking_code_barriers runs on a normal scheduler"
+        );
+    }
+}
+
+/// Port of erts/emulator/beam/code_ix.c:612 (`schedule_blocking_code_barriers`), OTP-29.1.1.
+fn schedule_blocking_code_barriers(_ignored: *mut ()) {
+    arinsal_sched::erts_thr_instruction_barrier();
+    if arinsal_sched::outstanding_blocking_code_barriers().fetch_add(1, Ordering::Relaxed) + 1 == 1
+    {
+        let scheduled = arinsal_sched::erts_schedule_thr_prgr_later_op_current::<crate::Process>(
+            decrement_blocking_code_barriers,
+            std::ptr::null_mut(),
+            GLOBAL_CODE_BARRIER_LOP.as_list_node(),
+        );
+        debug_assert!(
+            scheduled,
+            "schedule_blocking_code_barriers runs with thread progress blocked on a scheduler"
+        );
+    }
+}
+
+/// Port of erts/emulator/beam/code_ix.c:629 (`erts_blocking_code_barrier`), OTP-29.1.1.
+pub(super) fn erts_blocking_code_barrier() {
+    schedule_blocking_code_barriers(std::ptr::null_mut());
+}

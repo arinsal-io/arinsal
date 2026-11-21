@@ -142,11 +142,12 @@ fn new_export_slot(
         export.set_bif_number(i32::from(bif.index));
     }
     // Port of erts/emulator/beam/bif.c (erts_init_trap_export: `bif_number = -1`,
-    // `trampoline.bif.address = bif`), OTP-29.1.1.
+    // `trampoline.common.op = op_call_bif_W`, `trampoline.bif.address = bif`), OTP-29.1.1.
     if let (Some(module), Some(function)) = (global_atoms().text(mfa.0), global_atoms().text(mfa.1))
         && let Ok(arity) = u8::try_from(mfa.2)
         && let Some(function) = crate::bif_table::trap_function(module, function, arity)
     {
+        export.set_trampoline_op(arinsal_term::OP_CALL_BIF_W);
         export.set_trampoline_address(function);
     }
     export
@@ -228,14 +229,10 @@ impl DispatchRegistry {
     ) -> &'static DispatchTarget {
         self.by_identity.entry(identity).or_insert_with(|| {
             let target: &'static DispatchTarget = Box::leak(Box::new(DispatchTarget::clone(entry)));
-            // Port of erts/emulator/beam/jit/beam_jit_main.cpp (install_bifs:
-            // `trampoline.bif.op = op_call_bif_W`), OTP-29.1.1: a BIF, or a native the runtime
-            // implements in place of Erlang code, is called by the trampoline; any other
-            // export's trampoline calls the error handler (export_init).
-            if target.slot.bif_number() != -1 || target.class != arinsal_loader::ImportClass::Remote
-            {
-                target.slot.set_trampoline_op(arinsal_term::OP_CALL_BIF_W);
-            }
+            // Port of erts/emulator/beam/jit/beam_jit_main.cpp:117-153 (install_bifs), OTP-29.1.1:
+            // a visible BIF export keeps the trampoline erts_activate_export_trampoline gave it
+            // (`op_call_error_handler`); only the hidden trap export (erts_init_trap_export)
+            // is `op_call_bif_W`.
             // Port of erts/emulator/beam/jit/beam_jit_main.cpp (install_bifs: `bif_table[i].f`
             // reached through `ep->bif_number = i`), OTP-29.1.1: the call fragments index the
             // table by the export's bif_number. An export outside bif.tab has no entry.

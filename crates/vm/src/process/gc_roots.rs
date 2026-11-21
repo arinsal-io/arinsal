@@ -221,13 +221,7 @@ impl Process {
                 roots.push_term(&mut state.result);
             }
             roots.push(&mut cold.apply_roots);
-            for root in crate::dirty::dirty_root_slots(
-                &mut cold.dirty_bif,
-                &mut cold.static_nif_done,
-                &mut cold.dirty_bif_trap_target,
-                &mut cold.dirty_bif_original,
-                &mut cold.dirty_bif_exception_trace,
-            ) {
+            for root in crate::dirty::dirty_result_slots(cold.static_nif_done.as_mut()) {
                 roots.push_term(root);
             }
         }

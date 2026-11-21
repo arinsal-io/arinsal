@@ -226,8 +226,12 @@ impl ModuleEnv for CorpusEnv {
             ..Default::default()
         }
     }
-    fn bif_mfa_helper(&self) -> arinsal_beamjit::BifMfaHelper {
-        bif_mfa
+    fn call_bif_shared_fragment(&self) -> usize {
+        // Compiled, never run.
+        0x0E00
+    }
+    fn bif_mfa_entry(&self, _module: &str, _function: &str, _arity: u8) -> Result<usize, String> {
+        Ok(0x0D00)
     }
     fn map_runtime(&self) -> arinsal_beamasm::map::MapRuntime {
         map_fragments().runtime()
@@ -251,9 +255,6 @@ impl ModuleEnv for CorpusEnv {
 
 /// `erts_garbage_collect_nobump` of the corpus: the modules are compiled, never run.
 extern "C" fn gc(_: *mut ProcessHeader, _: usize, _: *mut u64, _: i32, _: i32) -> i32 {
-    0
-}
-extern "C" fn bif_mfa(_: *mut ProcessHeader, _: *mut u64, _: u64, _: u64, _: u64) -> u64 {
     0
 }
 extern "C" fn exception(

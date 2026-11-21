@@ -4486,7 +4486,7 @@ impl BeamModuleAssembler {
                     self.asm.emit(|e| e.sub_ri(RETD, TAG_HEADER_HEAP_BITS))?;
                     self.asm.emit(|e| e.or_rr(RETD, ARG1D))?;
                 }
-                self.asm.short_jcc(CondCode::E, fail)?;
+                self.asm.jcc(CondCode::E, fail)?;
                 return self.asm.bind(next);
             }
             if literal_is_empty_map(literal) {
@@ -4975,7 +4975,7 @@ impl BeamModuleAssembler {
                 need_generic = false;
                 self.preserve_cache(&[], &[], |m| {
                     m.asm.emit(|e| e.test_ri(ARG1.r8(), 1))?;
-                    m.asm.short_jcc(CondCode::E, small_fail)
+                    m.asm.jcc(CondCode::E, small_fail)
                 })?;
             } else {
                 self.asm.emit(|e| e.test_ri(ARG1.r8(), 1))?;

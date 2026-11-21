@@ -1,11 +1,10 @@
 //! Introspection natives implemented by the emulator debug modules.
 
-use crate::dirty::{DirtyBifException, DirtyBifOutcome};
 use crate::process::Message;
 use crate::{Process, Vm, VmError, exceptions};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::{DirtyKind, Pid, RunCtx, SchedulerType};
+use arinsal_sched::{Pid, RunCtx, SchedulerType};
 use arinsal_term::{
     ProcessHeap, Term, TermBuilder, copy_term, from_owned, global_atoms, term_sequence, to_owned,
 };
@@ -664,13 +663,6 @@ fn monitor_busy_dist_port_one(
     }
 }
 
-/// Implemented `erts_debug` and `erts_internal` debug BIFs.
-pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] = &[
-    ("erts_debug", "dirty", 3),
-    ("erts_debug", "dirty_cpu", 2),
-    ("erts_debug", "dirty_io", 2),
-];
-
 fn badarg() -> VmError {
     VmError::Trap(exceptions::Trap::error(Term::atom(
         arinsal_term::atoms::BADARG,
@@ -865,230 +857,172 @@ fn dirty_test_body(
     }
 }
 
-/// Run `dirty_test` on the current scheduler; on a dirty one as a dirty job.
+/// `BIF_TRAP_EXPORT(bif)->info.mfa`.
+fn trap_export_mfa(function: &str, arity: u32) -> &'static arinsal_term::ErtsCodeMfa {
+    crate::beamasm_integration::bif_mfa_export("erts_debug", function, arity)
+        .expect("erts_debug dirty BIF export")
+        .mfa()
+}
+
+/// `BIF_ERROR(c_p, freason)` for the reason a `dirty_test` body failed with.
+fn dirty_test_error(c_p: *mut ProcessHeader, reason: &'static str) -> u64 {
+    use arinsal_term::exc;
+    let freason = match reason {
+        "notsup" => exc::EXC_NOTSUP,
+        "undef" => exc::EXC_UNDEF,
+        "badarith" => exc::EXC_BADARITH,
+        // error.h: EXC_NOPROC = (13 << EXC_OFFSET) | EXC_ERROR.
+        "noproc" => (13 << exc::EXC_OFFSET) | exc::EXC_ERROR,
+        "system_limit" => exc::EXC_SYSTEM_LIMIT,
+        _ => exc::EXC_BADARG,
+    };
+    crate::natives::bif::bif_error(c_p, freason)
+}
+
+/// erts_debug:dirty/3 executes on a normal scheduler.
+// Port of erts/emulator/beam/beam_debug.c:1190 (erts_debug_dirty_3), OTP-29.1.1.
+pub(crate) extern "C" fn erts_debug_dirty_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let [kind, arg1, arg2] = crate::bif_table::bif_args::<3>(reg);
+    let mfa = trap_export_mfa("dirty", 3);
+    let (sched_type, bif, function): (_, crate::bif_table::Bif, _) = match arg_name(kind).as_deref()
+    {
+        Some("normal") => return dirty_test(c_p, reg, "normal", arg1, arg2, i),
+        Some("dirty_cpu") => (SchedulerType::DirtyCpu, erts_debug_dirty_cpu_2, "dirty_cpu"),
+        Some("dirty_io") => (SchedulerType::DirtyIo, erts_debug_dirty_io_2, "dirty_io"),
+        _ => return crate::natives::bif::bif_badarg(c_p),
+    };
+    crate::natives::bif::erts_schedule_bif(
+        c_p,
+        reg,
+        &[arg1, arg2],
+        i,
+        mfa,
+        bif,
+        sched_type,
+        (
+            crate::atom_cache::put("erts_debug"),
+            crate::atom_cache::put(function),
+        ),
+        2,
+    )
+}
+
+/// `erts_debug:dirty_cpu/2`.
+// Port of erts/emulator/beam/beam_debug.c:1371 (erts_debug_dirty_cpu_2), OTP-29.1.1.
+pub(crate) extern "C" fn erts_debug_dirty_cpu_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    let [arg1, arg2] = crate::bif_table::bif_args::<2>(reg);
+    dirty_test(c_p, reg, "dirty_cpu", arg1, arg2, i)
+}
+
+/// `erts_debug:dirty_io/2`.
+// Port of erts/emulator/beam/beam_debug.c:1377 (erts_debug_dirty_io_2), OTP-29.1.1.
+pub(crate) extern "C" fn erts_debug_dirty_io_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    let [arg1, arg2] = crate::bif_table::bif_args::<2>(reg);
+    dirty_test(c_p, reg, "dirty_io", arg1, arg2, i)
+}
+
+/// Port of erts/emulator/beam/beam_debug.c:1230 (dirty_test), OTP-29.1.1. `c_p` is the process
+/// on a normal scheduler, the dirty shadow process on a dirty one.
 fn dirty_test(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    scheduler: &'static str,
-    operation: Term,
-    value: Term,
-    original_mfa: (&'static str, &'static str, u8),
-    original_args: &[Term],
-) -> Result<Term, VmError> {
-    let scheduler_handle = process
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    kind: &'static str,
+    arg1: Term,
+    arg2: Term,
+    i: u64,
+) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    if arg_name(arg1).as_deref() == Some("reschedule") {
+        // Reschedule operation after decrement of two until we reach zero. Switch between
+        // dirty scheduler types when 'n' is evenly divided by 4. If the initial value wasn't
+        // evenly dividable by 2, throw badarg exception.
+        let Some(n) = arg2.as_small().filter(|n| *n >= 0) else {
+            return crate::natives::bif::bif_badarg(c_p);
+        };
+        if n == 0 {
+            return crate::native_hooks::raw(Term::atom(arinsal_term::atoms::OK));
+        }
+        let eint = Term::small(n - 2).expect("reschedule count stays a small integer");
+        let next_type = if n % 4 != 0 {
+            kind
+        } else {
+            match kind {
+                "dirty_cpu" => "dirty_io",
+                "dirty_io" => "normal",
+                _ => "dirty_cpu",
+            }
+        };
+        let (argv, function, arity, bif, sched_type): (Vec<Term>, _, _, crate::bif_table::Bif, _) =
+            match next_type {
+                "dirty_io" => (
+                    vec![arg1, eint],
+                    "dirty_io",
+                    2,
+                    erts_debug_dirty_io_2,
+                    SchedulerType::DirtyIo,
+                ),
+                "dirty_cpu" => (
+                    vec![arg1, eint],
+                    "dirty_cpu",
+                    2,
+                    erts_debug_dirty_cpu_2,
+                    SchedulerType::DirtyCpu,
+                ),
+                _ => (
+                    vec![Term::atom(arinsal_term::atoms::NORMAL), arg1, eint],
+                    "dirty",
+                    3,
+                    erts_debug_dirty_3,
+                    SchedulerType::Normal,
+                ),
+            };
+        return crate::natives::bif::erts_schedule_bif(
+            c_p,
+            reg,
+            &argv,
+            i,
+            trap_export_mfa(function, arity),
+            bif,
+            sched_type,
+            (
+                crate::atom_cache::put("erts_debug"),
+                crate::atom_cache::put(function),
+            ),
+            arity as i32,
+        );
+    }
+    let scheduler = process
         .runtime
         .as_ref()
         .and_then(|runtime| runtime.scheduler_arc().ok());
-    if scheduler == "normal" && arg_name(operation).as_deref() == Some("reschedule") {
-        let mut scheduler = "normal";
-        let mut operation = operation;
-        let mut value = value;
-        loop {
-            match dirty_reschedule_step(scheduler, operation, value) {
-                DirtyBifOutcome::Complete(result) => {
-                    return result.map_err(|exception| {
-                        dirty_bif_error(process, original_mfa, original_args, exception)
-                    });
-                }
-                DirtyBifOutcome::Trap { target, args }
-                | DirtyBifOutcome::Reschedule { target, args } => {
-                    let next_scheduler = match (target.1, target.2) {
-                        ("dirty_cpu", 2) => "dirty_cpu",
-                        ("dirty_io", 2) => "dirty_io",
-                        ("dirty", 3) => "normal",
-                        _ => return Err(VmError::Unsupported("dirty BIF trap target".into())),
-                    };
-                    if next_scheduler == "normal" {
-                        scheduler = next_scheduler;
-                        operation = args[1];
-                        value = args[2];
-                        continue;
-                    }
-                    let kind = if next_scheduler == "dirty_cpu" {
-                        DirtyKind::Cpu
-                    } else {
-                        DirtyKind::Io
-                    };
-                    let next_operation = args[0];
-                    let next_value = args[1];
-                    process.set_dirty_bif_original(original_mfa, original_args);
-                    let result = process.dirty_bif(
-                        kind,
-                        target,
-                        &[next_operation, next_value],
-                        move |_, args| dirty_reschedule_step(next_scheduler, args[0], args[1]),
-                    )?;
-                    return match result {
-                        DirtyBifOutcome::Complete(result) => result.map_err(|exception| {
-                            dirty_bif_error(process, original_mfa, original_args, exception)
-                        }),
-                        DirtyBifOutcome::Trap { .. } | DirtyBifOutcome::Reschedule { .. } => {
-                            Err(VmError::Unsupported(
-                                "dirty BIF continuation escaped its scheduler".into(),
-                            ))
-                        }
-                    };
-                }
-            }
-        }
-    }
-    let busy = scheduler == "dirty_cpu";
-    let kind = match scheduler {
-        "dirty_cpu" => Some(DirtyKind::Cpu),
-        "dirty_io" => Some(DirtyKind::Io),
-        "normal" => None,
-        _ => return Err(badarg()),
+    // A dirty shadow process stands for its real process: its id, and the real process's
+    // exit flag (`ERTS_PROC_IS_EXITING(c_p->next)`).
+    let (pid, exiting) = match crate::erl_nfunc_sched::shadow_next(process) {
+        Some(next) => (next.id, next.exiting.unwrap_or_default()),
+        None => (process.self_pid(), std::sync::Arc::default()),
     };
-    let result = match kind {
-        None => {
-            let env = DirtyTestEnv {
-                pid: ctx.pid(),
-                scheduler: scheduler_handle,
-                exiting: std::sync::Arc::new(AtomicBool::new(false)),
-            };
-            DirtyBifOutcome::Complete(
-                dirty_test_body(&env, &mut process.heap, busy, operation, value)
-                    .map_err(dirty_bif_exception),
-            )
-        }
-        Some(kind) => {
-            let env = DirtyTestEnv {
-                pid: ctx.pid(),
-                scheduler: scheduler_handle,
-                exiting: process.dirty_exit_flag(),
-            };
-            let function = if busy { "dirty_cpu" } else { "dirty_io" };
-            process.set_dirty_bif_original(original_mfa, original_args);
-            // Port of erts/emulator/beam/beam_debug.c:1190 (erts_debug_dirty_3 passes
-            // `argv` to erts_schedule_bif): the body reads its arguments from the registers.
-            process.dirty_bif(
-                kind,
-                ("erts_debug", function, 2),
-                &[operation, value],
-                move |heap, args| {
-                    let (operation, value) = (args[0], args[1]);
-                    if arg_name(operation).as_deref() == Some("reschedule") {
-                        dirty_reschedule_step(scheduler, operation, value)
-                    } else {
-                        DirtyBifOutcome::Complete(
-                            dirty_test_body(&env, heap, busy, operation, value)
-                                .map_err(dirty_bif_exception),
-                        )
-                    }
-                },
-            )?
-        }
+    let Some(pid) = pid else {
+        return crate::natives::bif::bif_badarg(c_p);
     };
-    match result {
-        DirtyBifOutcome::Complete(result) => result
-            .map_err(|exception| dirty_bif_error(process, original_mfa, original_args, exception)),
-        DirtyBifOutcome::Trap { .. } | DirtyBifOutcome::Reschedule { .. } => Err(
-            VmError::Unsupported("dirty BIF continuation escaped its scheduler".into()),
-        ),
-    }
-}
-
-fn dirty_bif_exception(reason: &'static str) -> DirtyBifException {
-    DirtyBifException {
-        freason: arinsal_term::exc::EXC_ERROR,
-        reason: crate::atom_cache::put(reason),
-        stacktrace: None,
-    }
-}
-
-fn dirty_bif_error(
-    process: &mut Process,
-    mfa: (&'static str, &'static str, u8),
-    args: &[Term],
-    exception: DirtyBifException,
-) -> VmError {
-    let class = match exception.freason & 3 {
-        2 => arinsal_bifs::Class::Exit,
-        3 => arinsal_bifs::Class::Throw,
-        _ => arinsal_bifs::Class::Error,
-    };
-    exceptions::dirty_bif_exception(
-        process,
-        mfa.0,
-        mfa.1,
-        args,
-        arinsal_bifs::BifError::Raise {
-            class,
-            reason: exception.reason,
-            stacktrace: exception.stacktrace,
-        },
-    )
-    .unwrap_or_else(|error| error)
-}
-
-/// Port of erts/emulator/beam/beam_debug.c:1304-1369 (`reschedule`), OTP-29.1.1.
-fn dirty_reschedule_step(scheduler: &'static str, operation: Term, value: Term) -> DirtyBifOutcome {
-    let Some(rounds) = value.as_small().filter(|rounds| *rounds >= 0) else {
-        return DirtyBifOutcome::Complete(Err(dirty_bif_exception("badarg")));
-    };
-    if rounds % 2 != 0 {
-        return DirtyBifOutcome::Complete(Err(dirty_bif_exception("badarg")));
-    }
-    if rounds == 0 {
-        return DirtyBifOutcome::Complete(Ok(Term::atom(arinsal_term::atoms::OK)));
-    }
-    let next_scheduler = if rounds % 4 != 0 {
-        scheduler
-    } else {
-        match scheduler {
-            "dirty_cpu" => "dirty_io",
-            "dirty_io" => "normal",
-            "normal" => "dirty_cpu",
-            _ => return DirtyBifOutcome::Complete(Err(dirty_bif_exception("badarg"))),
-        }
-    };
-    let next_rounds = Term::small(rounds - 2).expect("reschedule count stays a small integer");
-    if next_scheduler == "normal" {
-        DirtyBifOutcome::Reschedule {
-            target: ("erts_debug", "dirty", 3),
-            args: vec![
-                Term::atom(arinsal_term::atoms::NORMAL),
-                operation,
-                next_rounds,
-            ],
-        }
-    } else {
-        DirtyBifOutcome::Reschedule {
-            target: (
-                "erts_debug",
-                if next_scheduler == "dirty_cpu" {
-                    "dirty_cpu"
-                } else {
-                    "dirty_io"
-                },
-                2,
-            ),
-            args: vec![operation, next_rounds],
-        }
-    }
-}
-
-/// Port of erts/emulator/beam/beam_debug.c:1190 (erts_debug_dirty_3), OTP-29.1.1.
-fn dirty(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    let scheduler = match arg_name(args[0]).as_deref() {
-        Some("normal") => "normal",
-        Some("dirty_cpu") => "dirty_cpu",
-        Some("dirty_io") => "dirty_io",
-        _ => return Err(badarg()),
-    };
-    dirty_test(
-        process,
-        ctx,
+    let env = DirtyTestEnv {
+        pid,
         scheduler,
-        args[1],
-        args[2],
-        ("erts_debug", "dirty", 3),
-        args,
-    )
+        exiting,
+    };
+    match dirty_test_body(&env, &mut process.heap, kind == "dirty_cpu", arg1, arg2) {
+        Ok(value) => crate::native_hooks::raw(value),
+        Err(reason) => dirty_test_error(c_p, reason),
+    }
 }
 
 /// `erts_debug:flat_size/1`.
@@ -1116,39 +1050,6 @@ pub(crate) extern "C" fn same_2(_c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
     } else {
         arinsal_term::atoms::FALSE
     }))
-}
-
-fn build(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-    module: &str,
-    function: &str,
-) -> Result<Term, VmError> {
-    let _ = vm;
-    match (module, function, args.len()) {
-        ("erts_debug", "dirty", 3) => dirty(process, ctx, args),
-        ("erts_debug", "dirty_cpu", 2) => dirty_test(
-            process,
-            ctx,
-            "dirty_cpu",
-            args[0],
-            args[1],
-            ("erts_debug", "dirty_cpu", 2),
-            args,
-        ),
-        ("erts_debug", "dirty_io", 2) => dirty_test(
-            process,
-            ctx,
-            "dirty_io",
-            args[0],
-            args[1],
-            ("erts_debug", "dirty_io", 2),
-            args,
-        ),
-        _ => Err(undef()),
-    }
 }
 
 /// Port of erts/emulator/beam/erl_bif_info.c:5678-5728, OTP-29.1.1.
@@ -3267,23 +3168,6 @@ pub(crate) fn system_monitor_set(process: &mut Process, args: &[Term]) -> Result
         let _ = runtime.publish_proc_flag(pid, arinsal_sched::proc_flags::SYS_MON);
     }
     Ok(return_term)
-}
-
-/// Native-family dispatcher.
-pub(crate) fn call(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    module: &str,
-    function: &str,
-    args: super::NativeArgs<'_>,
-) -> Option<Result<Term, VmError>> {
-    if !super::listed(IMPLEMENTED, module, function, args.len() as u8) {
-        return None;
-    }
-    Some(args.with_values(process, |process, values| {
-        build(vm, process, ctx, values, module, function)
-    }))
 }
 
 #[allow(dead_code)]

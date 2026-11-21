@@ -163,6 +163,13 @@ impl Process {
     /// Port of erts/emulator/beam/erl_gc.c:418 (`erts_gc_after_bif_call_lhf`), OTP-29.1.1:
     /// the BIF result is the only live register.
     #[inline]
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(crate) fn gc_after_bif(&mut self, result: Term) -> Term {
         // ERTS_IS_GC_AFTER_BIF_DESIRED: heap fragments or a virtual binary heap over its size;
         // `F_DISABLE_GC` returns before any collection (erl_gc.c:403-415).

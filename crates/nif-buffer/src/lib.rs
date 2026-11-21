@@ -1,423 +1,296 @@
-//! OTP 29.1.1 `prim_buffer` NIF operations.
+//! OTP 29.1.1 `prim_buffer` NIF library.
 //!
-//! Handles are local refs `[0x42554646, low32(id), high32(id)]`. The table
-//! keeps buffers alive for the VM lifetime; stage 4 must connect resource
-//! destruction to handle removal.
+//! Each buffer is an `enif` resource containing its binary accumulator, I/O queue, and lock.
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c, OTP-29.1.1.
 
-#![forbid(unsafe_code)]
+mod raw;
+#[cfg(test)]
+mod tests;
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::ffi::{CStr, c_int, c_void};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
-use arinsal_bifs::{BifError, BifFn, Ctx};
-use arinsal_etf::OwnedTerm as O;
-use arinsal_term::{HeapAlloc, Node, Term, from_owned, global_atoms, to_owned};
-use num_traits::ToPrimitive;
+use arinsal_nif::{ErlNifEntry, ErlNifEnv, ErlNifFunc};
+use arinsal_term::Term;
 
-const MAGIC: u32 = 0x4255_4646;
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-static HANDLES: OnceLock<Mutex<HashMap<u64, Arc<BufferHandle>>>> = OnceLock::new();
+static BUFFER_RESOURCE_TYPE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static AM_OK: AtomicU64 = AtomicU64::new(0);
+static AM_ERROR: AtomicU64 = AtomicU64::new(0);
+static AM_LOCK_ORDER_VIOLATION: AtomicU64 = AtomicU64::new(0);
+static AM_ACQUIRED: AtomicU64 = AtomicU64::new(0);
+static AM_BUSY: AtomicU64 = AtomicU64::new(0);
+static AM_CONTINUE: AtomicU64 = AtomicU64::new(0);
+static AM_OUT_OF_MEMORY: AtomicU64 = AtomicU64::new(0);
+static AM_NOT_FOUND: AtomicU64 = AtomicU64::new(0);
 
-struct BufferHandle {
-    state: Mutex<BufferState>,
-    locked: AtomicBool,
+/// `nif_funcs`.
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:65-75 (nif_funcs), OTP-29.1.1.
+static NIF_FUNCS: [ErlNifFunc; 9] = [
+    ErlNifFunc::new(c"new", 0, new_nif, 0),
+    ErlNifFunc::new(c"size", 1, size_nif, 0),
+    ErlNifFunc::new(c"peek_head", 1, peek_head_nif, 0),
+    ErlNifFunc::new(c"copying_read", 2, copying_read_nif, 0),
+    ErlNifFunc::new(c"write", 2, write_nif, 0),
+    ErlNifFunc::new(c"skip", 2, skip_nif, 0),
+    ErlNifFunc::new(c"find_byte_index", 2, find_nif, 0),
+    ErlNifFunc::new(c"try_lock", 1, trylock_nif, 0),
+    ErlNifFunc::new(c"unlock", 1, unlock_nif, 0),
+];
+
+/// `ERL_NIF_INIT(prim_buffer, nif_funcs, load, NULL, upgrade, unload)`.
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:77 (ERL_NIF_INIT), OTP-29.1.1.
+static ENTRY: ErlNifEntry = ErlNifEntry::new(
+    c"prim_buffer",
+    &NIF_FUNCS,
+    Some(load),
+    Some(upgrade),
+    Some(unload),
+);
+
+/// The entry of the statically linked `prim_buffer` library.
+pub fn prim_buffer_nif_init() -> &'static ErlNifEntry {
+    &ENTRY
 }
 
-#[derive(Default)]
-struct BufferState {
-    chunks: VecDeque<Vec<u8>>,
-    accumulator: Vec<u8>,
-    front_offset: usize,
-    size: u64,
-}
+const LOAD_ATOMS: [(&CStr, &AtomicU64); 8] = [
+    (c"ok", &AM_OK),
+    (c"error", &AM_ERROR),
+    (c"lock_order_violation", &AM_LOCK_ORDER_VIOLATION),
+    (c"acquired", &AM_ACQUIRED),
+    (c"busy", &AM_BUSY),
+    (c"continue", &AM_CONTINUE),
+    (c"out_of_memory", &AM_OUT_OF_MEMORY),
+    (c"not_found", &AM_NOT_FOUND),
+];
 
-fn handles() -> &'static Mutex<HashMap<u64, Arc<BufferHandle>>> {
-    HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-struct Heap<'a, H: HeapAlloc + ?Sized>(&'a mut H);
-impl<H: HeapAlloc + ?Sized> HeapAlloc for Heap<'_, H> {
-    fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        self.0.alloc(words)
-    }
-    fn retain_binary(&mut self, value: Arc<arinsal_term::RefcBinary>) {
-        self.0.retain_binary(value)
-    }
-    fn link_bin_ref(
-        &mut self,
-        bin_ref: *mut u64,
-        writable: bool,
-        overhead_words: u64,
-        owner: Option<arinsal_term::OwnedBinaryRef>,
-    ) {
-        HeapAlloc::link_bin_ref(self.0, bin_ref, writable, overhead_words, owner)
-    }
-    fn retain_writable_binary(&mut self, value: Arc<arinsal_term::WritableBinary>) {
-        self.0.retain_writable_binary(value)
-    }
-    fn supports_writable_binary(&self) -> bool {
-        self.0.supports_writable_binary()
-    }
-    fn add_bin_vheap(&mut self, words: u64) {
-        self.0.add_bin_vheap(words)
-    }
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        binary: Arc<arinsal_term::WritableBinary>,
-        apparent_size_bits: usize,
-    ) {
-        self.0
-            .retain_writable_binary_with_apparent_size(binary, apparent_size_bits)
-    }
-    fn update_writable_binary_overhead(
-        &mut self,
-        source: Term,
-        old_size_bits: usize,
-        new_size_bits: usize,
-    ) {
-        self.0
-            .update_writable_binary_overhead(source, old_size_bits, new_size_bits)
-    }
-    fn link_external_binary(
-        &mut self,
-        bin_ref: *mut u64,
-        binary: Arc<arinsal_term::ExternalBinary>,
-    ) {
-        self.0.link_external_binary(bin_ref, binary)
-    }
-    fn supports_external_binary(&self) -> bool {
-        self.0.supports_external_binary()
-    }
-    fn link_node(&mut self, thing: *mut u64, value: Node) {
-        self.0.link_node(thing, value)
-    }
-    fn link_magic_ref(&mut self, thing: *mut u64, owner: arinsal_term::MagicBin) {
-        self.0.link_magic_ref(thing, owner)
-    }
-    fn supports_magic(&self) -> bool {
-        self.0.supports_magic()
-    }
-}
-
-/// Return the native implementation for a `prim_buffer` NIF entry.
-pub fn lookup(module: &str, name: &str, arity: u8) -> Option<BifFn> {
-    if module != "prim_buffer" {
-        return None;
-    }
-    let f: BifFn = match (name, arity) {
-        ("new", 0) => new,
-        ("size", 1) => size,
-        ("peek_head", 1) => peek_head,
-        ("copying_read", 2) => copying_read,
-        ("write", 2) => write,
-        ("skip", 2) => skip,
-        ("find_byte_index", 2) => find_byte_index,
-        ("try_lock", 1) => try_lock,
-        ("unlock", 1) => unlock,
-        _ => return None,
-    };
-    Some(f)
-}
-
-type Outcome = Result<O, BifError>;
-fn call(
-    ctx: &mut Ctx<'_>,
-    args: &[Term],
-    op: impl FnOnce(&[O]) -> Outcome,
-) -> Result<Term, BifError> {
-    let args = args
-        .iter()
-        .map(|arg| to_owned(*arg).map_err(|_| BifError::BADARG))
-        .collect::<Result<Vec<_>, _>>()?;
-    let value = op(&args)?;
-    from_owned(&value, &mut Heap(&mut ctx.heap)).map_err(|_| BifError::SystemLimit)
-}
-
-fn atom(name: &str) -> O {
-    O::atom(name)
-}
-
-fn handle_id(value: &O) -> Result<u64, BifError> {
-    match value {
-        O::Ref {
-            node,
-            creation,
-            ids,
-        } if node == "nonode@nohost" && *creation == 0 && ids.len() == 3 && ids[0] == MAGIC => {
-            Ok(u64::from(ids[1]) | (u64::from(ids[2]) << 32))
-        }
-        _ => Err(BifError::BADARG),
-    }
-}
-
-fn handle(value: &O) -> Result<Arc<BufferHandle>, BifError> {
-    let id = handle_id(value)?;
-    handles()
-        .lock()
-        .unwrap()
-        .get(&id)
-        .cloned()
-        .ok_or(BifError::BADARG)
-}
-
-fn reference(id: u64) -> O {
-    O::Ref {
-        node: "nonode@nohost".into(),
-        creation: 0,
-        ids: vec![MAGIC, id as u32, (id >> 32) as u32],
-    }
-}
-
-fn new(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    call(ctx, args, |args| {
-        if !args.is_empty() {
-            return Err(BifError::BADARG);
-        }
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        handles().lock().unwrap().insert(
-            id,
-            Arc::new(BufferHandle {
-                state: Mutex::new(BufferState::default()),
-                locked: AtomicBool::new(false),
-            }),
+/// The atoms and `gc_buffer` resource type shared by the callbacks.
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:97-105 (load), OTP-29.1.1.
+extern "C" fn load(env: *mut ErlNifEnv, priv_data: *mut *mut c_void, _load_info: Term) -> c_int {
+    for (name, atom) in LOAD_ATOMS {
+        atom.store(
+            arinsal_nif::enif_make_atom(env, name.as_ptr()).word(),
+            Ordering::Relaxed,
         );
-        Ok(reference(id))
-    })
+    }
+    let mut tried = 0;
+    let resource_type = arinsal_nif::enif_open_resource_type(
+        env,
+        std::ptr::null(),
+        c"gc_buffer".as_ptr(),
+        Some(raw::gc_buffer),
+        1, // ERL_NIF_RT_CREATE
+        &mut tried,
+    );
+    BUFFER_RESOURCE_TYPE.store(resource_type, Ordering::Release);
+    raw::put_priv(priv_data, std::ptr::null_mut());
+    0
 }
 
-fn size(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    call(ctx, args, |args| {
-        let [buffer] = args else {
-            return Err(BifError::BADARG);
-        };
-        let buffer = handle(buffer)?;
-        let state = buffer.state.lock().unwrap();
-        Ok(integer(state.size))
-    })
+/// `prim_buffer` has no unload work.
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:108-111 (unload), OTP-29.1.1.
+extern "C" fn unload(_env: *mut ErlNifEnv, _priv_data: *mut c_void) {}
+
+/// A buffer resource type can only be reinitialized from empty private data.
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:114-129 (upgrade), OTP-29.1.1.
+extern "C" fn upgrade(
+    env: *mut ErlNifEnv,
+    priv_data: *mut *mut c_void,
+    old_priv_data: *mut *mut c_void,
+    load_info: Term,
+) -> c_int {
+    if !raw::get_priv(old_priv_data).is_null() || !raw::get_priv(priv_data).is_null() {
+        return -1;
+    }
+    if load(env, priv_data, load_info) != 0 {
+        return -1;
+    }
+    0
 }
 
-fn peek_head(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    call(ctx, args, |args| {
-        let [buffer] = args else {
-            return Err(BifError::BADARG);
-        };
-        let buffer = handle(buffer)?;
-        let mut state = buffer.state.lock().unwrap();
-        flush_accumulator(&mut state);
-        let chunk = state.chunks.front().ok_or(BifError::BADARG)?;
-        Ok(O::Binary(chunk[state.front_offset..].to_vec()))
-    })
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:252-276 (new_nif), OTP-29.1.1.
+extern "C" fn new_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    if !matches!(raw::args(argc, argv), Some([])) {
+        return arinsal_nif::enif_make_badarg(env);
+    }
+    let buffer = raw::new_buffer(BUFFER_RESOURCE_TYPE.load(Ordering::Acquire));
+    if raw::queue_is_null(buffer) {
+        let result = arinsal_nif::enif_raise_exception(env, raw::atom(&AM_OUT_OF_MEMORY));
+        arinsal_nif::enif_release_resource(buffer.cast());
+        return result;
+    }
+    let result = arinsal_nif::enif_make_resource(env, buffer.cast());
+    arinsal_nif::enif_release_resource(buffer.cast());
+    result
 }
 
-fn copying_read(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    call(ctx, args, |args| {
-        let [buffer, count] = args else {
-            return Err(BifError::BADARG);
-        };
-        let count = unsigned(count).ok_or(BifError::BADARG)?;
-        let buffer = handle(buffer)?;
-        let mut state = buffer.state.lock().unwrap();
-        flush_accumulator(&mut state);
-        if count > state.size {
-            return Err(BifError::BADARG);
-        }
-        let bytes = consume(&mut state, count, true);
-        Ok(O::Binary(bytes))
-    })
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:278-300 (size_nif), OTP-29.1.1.
+extern "C" fn size_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    let Some([term]) = raw::args(argc, argv) else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    let Some(buffer) = raw::get_buffer(env, *term, BUFFER_RESOURCE_TYPE.load(Ordering::Acquire))
+    else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    arinsal_nif::enif_make_uint64(env, raw::buffer_size(buffer) as u64)
 }
 
-fn write(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    call(ctx, args, |args| {
-        let [buffer, iovec] = args else {
-            return Err(BifError::BADARG);
-        };
-        let buffer = handle(buffer)?;
-        let chunks = iovec_chunks(iovec)?;
-        let mut state = buffer.state.lock().unwrap();
-        let write_size = chunks.iter().map(Vec::len).sum::<usize>();
-        if state.accumulator.len() + write_size >= 2048 && write_size >= 1024 {
-            flush_accumulator(&mut state);
-        } else if state.accumulator.len() + write_size >= 2048 {
-            flush_accumulator(&mut state);
-            for chunk in chunks {
-                state.accumulator.extend_from_slice(&chunk);
-            }
-            state.size = state
-                .size
-                .checked_add(write_size as u64)
-                .ok_or(BifError::SystemLimit)?;
-            return Ok(atom("ok"));
-        } else {
-            for chunk in chunks {
-                state.accumulator.extend_from_slice(&chunk);
-            }
-            state.size = state
-                .size
-                .checked_add(write_size as u64)
-                .ok_or(BifError::SystemLimit)?;
-            return Ok(atom("ok"));
-        }
-        for chunk in chunks {
-            if !chunk.is_empty() {
-                state.size = state
-                    .size
-                    .checked_add(chunk.len() as u64)
-                    .ok_or(BifError::SystemLimit)?;
-                state.chunks.push_back(chunk);
-            }
-        }
-        Ok(atom("ok"))
-    })
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:302-334 (copying_read_nif), OTP-29.1.1.
+extern "C" fn copying_read_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    let Some([term, size_term]) = raw::args(argc, argv) else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    let Some(size) = raw::get_uint64(env, *size_term) else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    let Some(buffer) = raw::get_buffer(env, *term, BUFFER_RESOURCE_TYPE.load(Ordering::Acquire))
+    else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    if !raw::enqueue_write_accumulator(buffer) {
+        return arinsal_nif::enif_raise_exception(env, raw::atom(&AM_OUT_OF_MEMORY));
+    }
+    if raw::queue_size(buffer) < size as usize {
+        return arinsal_nif::enif_make_badarg(env);
+    }
+    let (result, data) = raw::new_binary(env, size as usize);
+    if size > 0 {
+        raw::copy_from_queue(buffer, 0, 0, size as usize, data);
+        raw::dequeue(buffer, size as usize);
+    }
+    result
 }
 
-fn skip(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    call(ctx, args, |args| {
-        let [buffer, count] = args else {
-            return Err(BifError::BADARG);
-        };
-        let count = unsigned(count).ok_or(BifError::BADARG)?;
-        let buffer = handle(buffer)?;
-        let mut state = buffer.state.lock().unwrap();
-        flush_accumulator(&mut state);
-        if count > state.size {
-            return Err(BifError::BADARG);
-        }
-        consume(&mut state, count, false);
-        Ok(atom("ok"))
-    })
-}
-
-fn find_byte_index(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    call(ctx, args, |args| {
-        let [buffer, needle] = args else {
-            return Err(BifError::BADARG);
-        };
-        let O::Int(needle) = needle else {
-            return Err(BifError::BADARG);
-        };
-        let needle: u8 = (*needle).try_into().map_err(|_| BifError::BADARG)?;
-        let buffer = handle(buffer)?;
-        let mut state = buffer.state.lock().unwrap();
-        flush_accumulator(&mut state);
-        let mut offset = 0u64;
-        for (index, chunk) in state.chunks.iter().enumerate() {
-            let bytes = if index == 0 {
-                &chunk[state.front_offset..]
-            } else {
-                chunk
-            };
-            if let Some(found) = bytes.iter().position(|byte| *byte == needle) {
-                let result = offset + found as u64;
-                return Ok(O::Tuple(vec![atom("ok"), integer(result)]));
-            }
-            offset += bytes.len() as u64;
-        }
-        Ok(atom("not_found"))
-    })
-}
-
-fn try_lock(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    call(ctx, args, |args| {
-        let [buffer] = args else {
-            return Err(BifError::BADARG);
-        };
-        let buffer = handle(buffer)?;
-        Ok(atom(
-            if buffer
-                .locked
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                "acquired"
-            } else {
-                "busy"
-            },
-        ))
-    })
-}
-
-fn unlock(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    call(ctx, args, |args| {
-        let [buffer] = args else {
-            return Err(BifError::BADARG);
-        };
-        let buffer = handle(buffer)?;
-        if buffer
-            .locked
-            .compare_exchange(true, false, Ordering::Release, Ordering::Relaxed)
-            .is_err()
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:336-364 (write_nif), OTP-29.1.1.
+extern "C" fn write_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    let Some([term, iolist]) = raw::args(argc, argv) else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    let Some(buffer) = raw::get_buffer(env, *term, BUFFER_RESOURCE_TYPE.load(Ordering::Acquire))
+    else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    let Some(result) = raw::with_iovec(env, *iolist, |iovec, tail| {
+        if !raw::combine_small_writes(buffer, iovec)
+            && (!raw::enqueue_write_accumulator(buffer) || !raw::enqueue_iovec(buffer, iovec))
         {
-            let reason = Term::atom(
-                global_atoms()
-                    .intern("lock_order_violation")
-                    .expect("short atom"),
+            return arinsal_nif::enif_raise_exception(env, raw::atom(&AM_OUT_OF_MEMORY));
+        }
+        if tail != Term::NIL {
+            return raw::schedule_nif(env, c"write".as_ptr(), 0, write_nif, [*term, tail]);
+        }
+        raw::atom(&AM_OK)
+    }) else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    result
+}
+
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:366-388 (peek_head_nif), OTP-29.1.1.
+extern "C" fn peek_head_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    let Some([term]) = raw::args(argc, argv) else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    let Some(buffer) = raw::get_buffer(env, *term, BUFFER_RESOURCE_TYPE.load(Ordering::Acquire))
+    else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    if !raw::enqueue_write_accumulator(buffer) {
+        return arinsal_nif::enif_raise_exception(env, raw::atom(&AM_OUT_OF_MEMORY));
+    }
+    raw::peek_head(env, buffer).unwrap_or_else(|| arinsal_nif::enif_make_badarg(env))
+}
+
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:390-413 (skip_nif), OTP-29.1.1.
+extern "C" fn skip_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    let Some([term, size_term]) = raw::args(argc, argv) else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    let Some(size) = raw::get_uint64(env, *size_term) else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    let Some(buffer) = raw::get_buffer(env, *term, BUFFER_RESOURCE_TYPE.load(Ordering::Acquire))
+    else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    if !raw::enqueue_write_accumulator(buffer) {
+        return arinsal_nif::enif_raise_exception(env, raw::atom(&AM_OUT_OF_MEMORY));
+    }
+    if raw::queue_size(buffer) < size as usize {
+        return arinsal_nif::enif_make_badarg(env);
+    }
+    raw::dequeue(buffer, size as usize);
+    raw::atom(&AM_OK)
+}
+
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:415-487 (find_nif), OTP-29.1.1.
+extern "C" fn find_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    let Some([term, needle_term]) = raw::args(argc, argv) else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    let Some(needle) = raw::get_int(env, *needle_term) else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    let Some(buffer) = raw::get_buffer(env, *term, BUFFER_RESOURCE_TYPE.load(Ordering::Acquire))
+    else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    if !raw::enqueue_write_accumulator(buffer) {
+        return arinsal_nif::enif_raise_exception(env, raw::atom(&AM_OUT_OF_MEMORY));
+    }
+    if !(0..=255).contains(&needle) {
+        return arinsal_nif::enif_make_badarg(env);
+    }
+    let size = raw::queue_size(buffer);
+    if size > (1 << 20) / 100 && raw::thread_type() == 1 {
+        if size >= 1 << 20 {
+            return raw::schedule_nif(
+                env,
+                c"find".as_ptr(),
+                arinsal_nif::ERL_NIF_DIRTY_JOB_CPU_BOUND as c_int,
+                find_nif,
+                [*term, *needle_term],
             );
-            return Err(BifError::Error(reason));
         }
-        Ok(atom("ok"))
-    })
-}
-
-fn iovec_chunks(value: &O) -> Result<Vec<Vec<u8>>, BifError> {
-    let elems = match value {
-        O::Nil => return Ok(Vec::new()),
-        O::List { elems, tail } if **tail == O::Nil => elems,
-        O::Binary(bytes) => return Ok(vec![bytes.clone()]),
-        _ => return Err(BifError::BADARG),
-    };
-    elems
-        .iter()
-        .map(|elem| match elem {
-            O::Binary(bytes) => Ok(bytes.clone()),
-            _ => Err(BifError::BADARG),
-        })
-        .collect()
-}
-
-fn unsigned(value: &O) -> Option<u64> {
-    match value {
-        O::Int(n) => (*n).try_into().ok(),
-        O::BigInt(n) => n.to_u64(),
-        _ => None,
+        raw::consume_timeslice(env, ((size * 100) / (1 << 20)) as c_int);
+    }
+    match raw::find_byte(buffer, needle as u8) {
+        Some(index) => {
+            let values = [raw::atom(&AM_OK), arinsal_nif::enif_make_uint64(env, index)];
+            arinsal_nif::enif_make_tuple_from_array(env, values.as_ptr(), 2)
+        }
+        None => raw::atom(&AM_NOT_FOUND),
     }
 }
 
-fn integer(value: u64) -> O {
-    i64::try_from(value)
-        .map(O::Int)
-        .unwrap_or_else(|_| O::BigInt(value.into()))
-}
-
-fn consume(state: &mut BufferState, count: u64, copy: bool) -> Vec<u8> {
-    let mut remaining = count as usize;
-    let mut output = if copy {
-        Vec::with_capacity(remaining)
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:489-501 (trylock_nif), OTP-29.1.1.
+extern "C" fn trylock_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    let Some([term]) = raw::args(argc, argv) else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    let Some(buffer) = raw::get_buffer(env, *term, BUFFER_RESOURCE_TYPE.load(Ordering::Acquire))
+    else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    if raw::try_lock(buffer) {
+        raw::atom(&AM_ACQUIRED)
     } else {
-        Vec::new()
-    };
-    while remaining > 0 {
-        let chunk = state.chunks.front().expect("size invariant");
-        let available = chunk.len() - state.front_offset;
-        let take = remaining.min(available);
-        if copy {
-            output.extend_from_slice(&chunk[state.front_offset..state.front_offset + take]);
-        }
-        remaining -= take;
-        state.size -= take as u64;
-        state.front_offset += take;
-        if state.front_offset == chunk.len() {
-            state.chunks.pop_front();
-            state.front_offset = 0;
-        }
+        raw::atom(&AM_BUSY)
     }
-    output
 }
 
-fn flush_accumulator(state: &mut BufferState) {
-    if !state.accumulator.is_empty() {
-        state
-            .chunks
-            .push_back(std::mem::take(&mut state.accumulator));
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:503-515 (unlock_nif), OTP-29.1.1.
+extern "C" fn unlock_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
+    let Some([term]) = raw::args(argc, argv) else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    let Some(buffer) = raw::get_buffer(env, *term, BUFFER_RESOURCE_TYPE.load(Ordering::Acquire))
+    else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    if raw::unlock(buffer) {
+        raw::atom(&AM_OK)
+    } else {
+        arinsal_nif::enif_raise_exception(env, raw::atom(&AM_LOCK_ORDER_VIOLATION))
     }
 }

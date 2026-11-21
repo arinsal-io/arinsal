@@ -12,14 +12,24 @@ mod res_monitor;
 mod resources;
 mod terms;
 pub use terms::{
-    enif_has_pending_exception, enif_is_exception, enif_make_atom, enif_make_atom_len,
-    enif_make_badarg, enif_make_double, enif_make_int64, enif_make_list_from_array,
-    enif_make_new_binary, enif_make_tuple_from_array, enif_make_uint64, enif_raise_exception,
+    enif_alloc, enif_alloc_binary, enif_consume_timeslice, enif_free, enif_get_int,
+    enif_get_local_pid, enif_has_pending_exception, enif_inspect_iolist_as_binary,
+    enif_is_empty_list, enif_is_exception, enif_is_identical, enif_make_atom, enif_make_atom_len,
+    enif_make_badarg, enif_make_binary, enif_make_copy, enif_make_double, enif_make_int,
+    enif_make_int64, enif_make_list_from_array, enif_make_new_binary, enif_make_tuple_from_array,
+    enif_make_uint64, enif_make_ulong, enif_raise_exception, enif_realloc_binary,
+    enif_release_binary, enif_self,
 };
 
 pub use extras::{
-    SelectMessage, SelectRequest, SendHook, SentMessage, VmHooks, set_vm_hooks, take_test_messages,
+    SelectMessage, SelectRequest, SendHook, SentMessage, VmHooks, enif_alloc_env, enif_free_env,
+    set_vm_hooks, take_test_messages,
 };
+pub use ioq::{
+    ERL_NIF_IOQ_NORMAL, ErlNifIOQueue, enif_ioq_create, enif_ioq_deq, enif_ioq_destroy,
+    enif_ioq_enqv, enif_ioq_peek, enif_ioq_size,
+};
+pub use iovec::{ErlNifIOVec, SysIOVec, enif_inspect_iovec};
 pub use raw::MonitoredResourcePayload;
 pub use res_monitor::{
     DownFn, MonitorsOf, ResourceMonitor, ResourceMonitorCount, ResourceMonitors,

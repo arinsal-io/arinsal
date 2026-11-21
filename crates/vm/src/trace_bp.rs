@@ -780,8 +780,8 @@ pub(crate) enum FinishStage {
 /// A breakpoint update that a trace BIF caller, suspended between code barriers, finishes
 /// stage by stage (erts `finish_bp` and `trace_info_state`).
 pub(crate) struct TraceFinish {
-    /// `finish_bp.barrier` of erl_bif_trace.c: the later-op node of a code-barrier wait.
-    pub(crate) later_op: arinsal_sched::ErtsThrPrgrLaterOp,
+    /// `finish_bp.barrier` of erl_bif_trace.c.
+    pub(crate) barrier: crate::code_ix::ErtsCodeBarrier,
     pub(crate) resume_runtime: Option<&'static crate::process::Runtime>,
     pub(crate) resume_pid: arinsal_sched::Pid,
     pub(crate) functions: Vec<BpFunction>,
@@ -810,7 +810,7 @@ impl TraceFinish {
             FinishStage::Consolidate,
         ]);
         TraceFinish {
-            later_op: arinsal_sched::ErtsThrPrgrLaterOp::new(),
+            barrier: crate::code_ix::ErtsCodeBarrier::new(),
             resume_runtime: None,
             resume_pid: arinsal_sched::Pid::from_data(0),
             functions,
@@ -827,7 +827,7 @@ impl TraceFinish {
     /// Only waits for `barriers` code barriers.
     pub(crate) fn wait(barriers: usize, result: Option<i64>) -> Self {
         TraceFinish {
-            later_op: arinsal_sched::ErtsThrPrgrLaterOp::new(),
+            barrier: crate::code_ix::ErtsCodeBarrier::new(),
             resume_runtime: None,
             resume_pid: arinsal_sched::Pid::from_data(0),
             functions: Vec::new(),
@@ -844,7 +844,7 @@ impl TraceFinish {
     /// The three barrier phases of `trace_info_finisher` for active call counters.
     pub(crate) fn timem(function: BpFunction, session: u64) -> Self {
         TraceFinish {
-            later_op: arinsal_sched::ErtsThrPrgrLaterOp::new(),
+            barrier: crate::code_ix::ErtsCodeBarrier::new(),
             resume_runtime: None,
             resume_pid: arinsal_sched::Pid::from_data(0),
             functions: vec![function],
@@ -1486,7 +1486,7 @@ pub(crate) fn any_breakpoint(process: &Process, module: &str, function: &str, ar
     })
 }
 
-fn runtime_id(process: &Process) -> usize {
+pub(crate) fn runtime_id(process: &Process) -> usize {
     node_id(bp_node(process))
 }
 
@@ -1769,10 +1769,19 @@ pub(crate) fn unregister_debugger(process: &Process, pid: Pid, session: u64) -> 
 }
 
 pub(crate) fn set_line_breakpoint(process: &Process, module_id: usize, line: u32, enabled: bool) {
+    set_line_breakpoint_for(runtime_id(process), module_id, line, enabled);
+}
+
+pub(crate) fn set_line_breakpoint_for(
+    runtime_id: usize,
+    module_id: usize,
+    line: u32,
+    enabled: bool,
+) {
     line_breakpoints()
         .lock()
         .unwrap()
-        .insert((runtime_id(process), module_id, line), enabled);
+        .insert((runtime_id, module_id, line), enabled);
 }
 
 pub(crate) fn line_breakpoint_enabled(process: &Process, module_id: usize, line: u32) -> bool {

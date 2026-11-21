@@ -19,6 +19,13 @@ pub struct Trap {
 
 impl Trap {
     /// The trace of this exception is still to be saved from the raising BIF (`save_raw`).
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(super) fn is_raw_bif_failure(&self) -> bool {
         self.trace.is_none()
     }
@@ -224,32 +231,6 @@ pub(super) fn bif_error(
         return VmError::Unsupported(format!("exception function atom {function}"));
     };
     bif_error_with_atoms(p, module, function, module_atom, function_atom, args, error)
-}
-
-/// Restore the original dirty BIF frame before building its exception trace.
-// Port of erts/emulator/beam/bif.c:5630-5640 (dirty_bif_exception), OTP-29.1.1.
-pub(super) fn dirty_bif_exception(
-    p: &mut Process,
-    module: &str,
-    function: &str,
-    args: &[Term],
-    error: BifError,
-) -> Result<VmError, VmError> {
-    let mut result = bif_error(p, module, function, args, error);
-    let VmError::Trap(trap) = &mut result else {
-        return Ok(result);
-    };
-    trap.top = Some(stacktrace::TopFrame::Bif {
-        module: global_atoms()
-            .intern(module)
-            .map_err(|_| VmError::Unsupported(format!("exception module atom {module}")))?,
-        function: global_atoms()
-            .intern(function)
-            .map_err(|_| VmError::Unsupported(format!("exception function atom {function}")))?,
-        args: stacktrace::BifArgs::from_terms(args)?,
-        info: stacktrace::BifErrorInfo::Plain,
-    });
-    Ok(result)
 }
 
 pub(super) fn bif_error_with_atoms(

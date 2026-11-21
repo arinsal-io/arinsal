@@ -11,6 +11,7 @@
 use arinsal_x64::buf::{BufferError, CodeBuffer, FinalizedCode, Label};
 use arinsal_x64::enc::{self, CondCode, Emitter, EncodeError, Gp, Mem};
 use arinsal_x64::exec::CodeMemory;
+use std::path::{Path, PathBuf};
 
 use crate::common::args::{ArgVal, REG_MASK};
 use crate::{
@@ -338,12 +339,24 @@ pub struct BeamAssembler {
     code: Option<FinalizedCode>,
     /// `code.base_address()`: the executable address the code was relocated to.
     base_address: Option<usize>,
+    logger_file: Option<PathBuf>,
 }
 
 impl BeamAssembler {
     /// An empty assembler with the text section active.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Opens the named AsmJit dump file and attaches the text logger if the file is writable.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:198-215 (BeamAssemblerCommon logger),
+    // OTP-29.1.1.
+    pub fn set_logger_file(&mut self, path: impl AsRef<Path>) {
+        let path = path.as_ref();
+        if std::fs::File::create(path).is_ok() {
+            self.logger_file = Some(path.to_owned());
+            self.a.enable_logger();
+        }
     }
 
     /// Emits one asmjit instruction call into the active section.
@@ -362,6 +375,9 @@ impl BeamAssembler {
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:87-140 (BeamAssemblerCommon::codegen),
     // OTP-29.1.1.
     pub fn codegen(&mut self) -> Result<CodeMemory, AsmError> {
+        if let (Some(path), Some(text)) = (self.logger_file.as_ref(), self.a.take_logger_text()) {
+            let _ = std::fs::write(path, text);
+        }
         // `code.flatten()`, `code.resolve_cross_section_fixups()`; an unresolved label fails
         // here as erts' "Could not resolve all labels" assertion.
         let mut code = std::mem::take(&mut self.a).finish()?;

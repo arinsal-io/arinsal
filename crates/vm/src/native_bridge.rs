@@ -802,13 +802,14 @@ fn found_catch(
     // `found_catch` clears the catch word, then `c_p->stop = prev; c_p->stop += CP_SIZE`.
     process.heap.stack_set(found.index, Term::NIL);
     process.heap.release_stack(found.resume);
-    // x0 = non-value marker, x1 = reason, x2 = raw stacktrace, x3 = class.
-    reg[0] = Term::catch(0);
+    // Port of erts/emulator/beam/beam_common.c:541-544 (handle_error), OTP-29.1.1:
+    // x0 = THE_NON_VALUE, x1 = reason, x2 = raw stacktrace, x3 = class.
+    reg[0] = Term::NON_VALUE;
     reg[1] = reason;
     reg[2] = trace;
     reg[3] = exception_class_atom(class);
     // `handle_error` leaves PRIMARY_EXCEPTION in `c_p->freason` across `found_catch`; the catch
-    // code consumes it after the non-value marker in x0 (beam_common.c:517-525, :650-678).
+    // code consumes it after THE_NON_VALUE in x0 (beam_common.c:517-525, :650-678).
     process.heap.abi.exc.ftrace = 0;
 }
 

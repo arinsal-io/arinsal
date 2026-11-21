@@ -676,6 +676,13 @@ fn finish_demonitor_origin(
 
 /// Resolve a process-aware BIF from the atom identities carried by apply/3.
 /// The table is built once from the same load-time resolver used for imports.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn handler_atoms(
     module: Atom,
     function: Atom,
@@ -712,11 +719,25 @@ pub(crate) fn handler_atoms(
     handlers.get(&(module, function, arity)).copied()
 }
 
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 fn atom_id(name: &str) -> Option<Atom> {
     global_atoms().intern(name).ok()
 }
 
 /// Resolve a process BIF before the process-independent BIF table.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn call(
     _vm: &mut Vm,
     _process: &mut Process,

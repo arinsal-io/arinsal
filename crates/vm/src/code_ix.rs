@@ -76,12 +76,23 @@ pub(crate) fn erts_schedule_code_barrier(
     later_function: fn(*mut ()),
     later_data: *mut (),
 ) {
+    erts_schedule_code_barrier_cleanup(scheduler, barrier, later_function, later_data, 0);
+}
+
+/// Port of erts/emulator/beam/code_ix.c:564 (`erts_schedule_code_barrier_cleanup`), OTP-29.1.1.
+pub(crate) fn erts_schedule_code_barrier_cleanup(
+    scheduler: &Scheduler<Process>,
+    barrier: &ErtsCodeBarrier,
+    later_function: fn(*mut ()),
+    later_data: *mut (),
+    size: usize,
+) {
     raw::erts_schedule_code_barrier_cleanup_on_scheduler(
         scheduler,
         barrier,
         later_function,
         later_data,
-        0,
+        size,
     );
 }
 
@@ -92,7 +103,29 @@ pub(crate) fn erts_schedule_code_barrier_from_ctx(
     later_function: fn(*mut ()),
     later_data: *mut (),
 ) {
-    raw::erts_schedule_code_barrier_cleanup_from_ctx(ctx, barrier, later_function, later_data, 0);
+    erts_schedule_code_barrier_cleanup_from_ctx(ctx, barrier, later_function, later_data, 0);
+}
+
+/// [`erts_schedule_code_barrier_cleanup`] from a running process (`esdp` of `RunCtx`).
+pub(crate) fn erts_schedule_code_barrier_cleanup_from_ctx(
+    ctx: &mut RunCtx<'_, Process>,
+    barrier: &ErtsCodeBarrier,
+    later_function: fn(*mut ()),
+    later_data: *mut (),
+    size: usize,
+) {
+    raw::erts_schedule_code_barrier_cleanup_from_ctx(
+        ctx,
+        barrier,
+        later_function,
+        later_data,
+        size,
+    );
+}
+
+/// Port of erts/emulator/beam/code_ix.c:629 (`erts_blocking_code_barrier`), OTP-29.1.1.
+pub(crate) fn erts_blocking_code_barrier() {
+    raw::erts_blocking_code_barrier();
 }
 
 /// `erts_atomic32_t the_active_code_index` (code_ix.c): the code index every scheduler runs
@@ -375,9 +408,8 @@ impl CodeIndexes {
                 _ => {
                     // The thread that runs a queued process still waits here for the owner
                     // thread or for an ended staging area's commit, which its stager makes
-                    // only after its code barrier (block_thread_progress). The waiting thread
-                    // must not hold back that thread progress, and drops the permission lock
-                    // before re-entering it.
+                    // only after its code barrier. The waiting thread must not hold back that
+                    // thread progress, and drops the permission lock before re-entering it.
                     // Port of erts/emulator/beam/erl_thr_progress.c:884-913
                     // (erts_thr_progress_prepare_wait / finalize_wait), OTP-29.1.1.
                     // The wait deactivates this thread first, which can park it for a thread
@@ -478,7 +510,7 @@ impl CodeIndexes {
         // Commit under the lock: no thread may copy the active tables into a new staging
         // area before they are the committed ones.
         if let Some(tables) = tables {
-            self.commit_tables(tables, false);
+            self.commit_tables(tables);
         }
         drop(permission);
         self.released.notify_all();
@@ -486,15 +518,13 @@ impl CodeIndexes {
 
     /// Publishes `tables` as the staging code index's tables and makes that index active.
     // Port of erts/emulator/beam/code_ix.c:142-171 (erts_commit_staging_code_ix), OTP-29.1.1.
-    fn commit_tables(&self, mut tables: CodeTables, code_barrier_pending: bool) {
+    fn commit_tables(&self, mut tables: CodeTables) {
         crate::beam_catches::beam_catches_end_staging(self, true);
         self.end_staging_code_ranges();
         tables.generation = next_generation();
         let tables = Arc::new(tables);
         self.store_slot(self.staging(), Arc::clone(&tables));
-        // Ended staging commits from the thread-progress later operation, which already
-        // supplied this code change's barrier.
-        self.commit_with_barrier(code_barrier_pending);
+        self.commit_indexes();
         // The oldest code index is only read again once staging copies into it.
         self.store_slot(self.staging(), tables);
     }
@@ -741,20 +771,16 @@ impl CodeIndexes {
 
     /// Makes the staging index active and opens the next one for staging.
     // Port of erts/emulator/beam/code_ix.c:142-171 (erts_commit_staging_code_ix), OTP-29.1.1.
-    // The pending flag is consumed at the next native boundary, which blocks thread progress as
-    // erts_schedule_code_barrier / erts_blocking_code_barrier do in code_ix.c:558-631.
-    fn commit_with_barrier(&self, code_barrier_pending: bool) {
+    fn commit_indexes(&self) {
         let ix = self.staging();
         the_active_code_index.store(ix as u32, Ordering::Release);
         the_staging_code_index.store(((ix + 1) % ERTS_NUM_CODE_IX) as u32, Ordering::Release);
-        if code_barrier_pending && !CODE_BARRIER_PENDING.replace(true) && runs_native_slices() {
-            CODE_BARRIER_THREADS.fetch_add(1, Ordering::SeqCst);
-        }
     }
 
     /// The code index a process runs native code with: `ERTS_SAVE_CALLS_CODE_IX` while it
     /// saves calls, otherwise the active one.
-    // Port of erts/emulator/beam/jit/arm/process_main.cpp:235-247, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/process_main.cpp:236-247 and
+    // jit/x86/process_main.cpp:289-300, OTP-29.1.1.
     pub(crate) fn process_code_ix(&self, saves_calls: bool) -> usize {
         if saves_calls {
             ERTS_SAVE_CALLS_CODE_IX
@@ -875,61 +901,11 @@ impl Drop for Staging {
             }
         };
         if let Some(tables) = committed {
-            self.code.commit_tables(tables, true);
+            self.code.commit_tables(tables);
         }
         self.code.release();
     }
 }
-
-thread_local! {
-    /// Set by a commit on this thread until the scheduler runs the code barrier.
-    static CODE_BARRIER_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether this thread committed a code index since the last call, which owes a code
-/// barrier: processes that still run native code with the previous code index must be
-/// rescheduled before the committing process continues.
-// Port of erts/emulator/beam/code_ix.c:558-575 (erts_schedule_code_barrier) and beam_bif_load.c:551-560, OTP-29.1.1.
-pub(crate) fn take_code_barrier() -> bool {
-    // Every native entry asks; a process-wide count of threads owing a barrier keeps the
-    // common answer off the thread-local lookup.
-    if CODE_BARRIER_THREADS.load(Ordering::Relaxed) == 0 {
-        return false;
-    }
-    take_code_barrier_slow()
-}
-
-#[inline(never)] // Keeps the thread-local lookup out of the scheduler loop.
-fn take_code_barrier_slow() -> bool {
-    let pending = CODE_BARRIER_PENDING.replace(false);
-    if pending && runs_native_slices() {
-        CODE_BARRIER_THREADS.fetch_sub(1, Ordering::SeqCst);
-    }
-    pending
-}
-
-/// Whether the calling thread asks [`take_code_barrier`] between native slices, so a flag it
-/// sets is eventually taken. Other threads (boot, tests, helpers) never reach a native entry:
-/// counting them would pin [`CODE_BARRIER_THREADS`] above zero for the VM's life.
-fn runs_native_slices() -> bool {
-    #[cfg(test)]
-    if let Some(counted) = TEST_COUNTS_BARRIER.with(std::cell::Cell::get) {
-        return counted;
-    }
-    arinsal_sched::current_normal_scheduler().is_some()
-        || arinsal_sched::current_scheduler_type().is_dirty()
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Lets a test thread stand in for a scheduler thread (`Some(true)`) or for a thread that
-    /// never runs native slices (`Some(false)`).
-    static TEST_COUNTS_BARRIER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// Threads whose [`CODE_BARRIER_PENDING`] is set and which take it.
-static CODE_BARRIER_THREADS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
 
 /// `erts_active_code_ix()` (code_ix.h): one atomic load of [`the_active_code_index`].
 // Port of erts/emulator/beam/code_ix.h (erts_active_code_ix), OTP-29.1.1.
@@ -982,14 +958,22 @@ mod tests {
     fn commit_rotates_through_the_code_indexes() {
         let indexes = CodeIndexes::new();
         assert_eq!((indexes.active(), indexes.staging()), (0, 0));
-        indexes.commit_with_barrier(true);
+        indexes.commit_indexes();
         assert_eq!((indexes.active(), indexes.staging()), (0, 1));
-        indexes.commit_with_barrier(true);
+        indexes.commit_indexes();
         assert_eq!((indexes.active(), indexes.staging()), (1, 2));
-        indexes.commit_with_barrier(true);
+        indexes.commit_indexes();
         assert_eq!((indexes.active(), indexes.staging()), (2, 0));
         assert_eq!(indexes.process_code_ix(false), 2);
         assert_eq!(indexes.process_code_ix(true), ERTS_SAVE_CALLS_CODE_IX);
+    }
+
+    #[test]
+    fn save_calls_overrides_the_active_index_the_way_process_main_does() {
+        let indexes = CodeIndexes::new();
+        indexes.commit_indexes();
+        similar_asserts::assert_eq!(indexes.process_code_ix(false), indexes.active());
+        similar_asserts::assert_eq!(indexes.process_code_ix(true), ERTS_SAVE_CALLS_CODE_IX);
     }
 
     /// A fresh index set: these tests assert exact index and table state, which the process's
@@ -1056,36 +1040,18 @@ mod tests {
     }
 
     #[test]
-    fn ended_staging_committed_after_thread_progress_does_not_schedule_a_second_barrier() {
-        TEST_COUNTS_BARRIER.with(|counted| counted.set(Some(true)));
+    fn ended_staging_commit_then_immediate_commit_rotate_indexes() {
         let code = node();
         let staging = code.start_staging();
         staging.with(|tables| {
             tables.loaded.insert("barrier_mod", 11);
         });
         let ended = staging.end().unwrap();
-        assert!(!take_code_barrier());
         ended.commit();
         assert!(code.active_tables().loaded.contains_key("barrier_mod"));
-        assert!(!take_code_barrier());
-
+        let active = code.active();
         drop(code.start_staging());
-        assert!(take_code_barrier());
-    }
-
-    #[test]
-    fn code_barrier_count_returns_to_zero_once_the_scheduler_thread_takes_it() {
-        TEST_COUNTS_BARRIER.with(|counted| counted.set(Some(true)));
-        let code = node();
-        let before = CODE_BARRIER_THREADS.load(Ordering::SeqCst);
-        drop(code.start_staging());
-        assert_eq!(CODE_BARRIER_THREADS.load(Ordering::SeqCst), before + 1);
-        assert!(take_code_barrier());
-        assert_eq!(CODE_BARRIER_THREADS.load(Ordering::SeqCst), before);
-        // A thread that never runs native slices does not count.
-        TEST_COUNTS_BARRIER.with(|counted| counted.set(Some(false)));
-        drop(code.start_staging());
-        assert_eq!(CODE_BARRIER_THREADS.load(Ordering::SeqCst), before);
+        assert_ne!(code.active(), active);
     }
 
     #[test]

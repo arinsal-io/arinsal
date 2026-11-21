@@ -18,7 +18,9 @@ use arinsal_x64::enc::{CondCode, Mem, byte_ptr, dword_ptr, qword_ptr};
 use super::beam_asm::register::{
     ACTIVE_CODE_IX, ARG1, ARG1D, ARG2, ARG3, ARG3D, C_P, E, FCALLS, REGISTERS, RET, RETD,
 };
-use super::beam_asm::{AsmError, Update, get_scheduler_reg_ref, process, process_ref};
+use super::beam_asm::{
+    AsmError, ERTS_SAVE_CALLS_CODE_IX, Update, get_scheduler_reg_ref, process, process_ref,
+};
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::rt::addr;
 pub use super::rt::copy_out_registers;
@@ -37,6 +39,9 @@ const fn tmp_mem(index: usize) -> Mem {
 /// The exit kind `schedule_next` hands the slice: scheduled out through `context_switch*` or
 /// `do_schedule` (see the module documentation).
 const EXIT_SCHEDULED_OUT: i64 = 2;
+
+/// `ERTS_PSD_SAVED_CALLS_BUF` (erl_process.h).
+const ERTS_PSD_SAVED_CALLS_BUF: u64 = 1;
 
 impl BeamGlobalAssembler {
     /// `process_main(esdp)`: binds the `context_switch`, `context_switch_simplified` and
@@ -57,6 +62,7 @@ impl BeamGlobalAssembler {
         self.native_exit = Some(native_exit);
         let process_exit = self.label(GlobalLabels::ProcessExit);
         let dispatch_nif = self.label(GlobalLabels::DispatchNif);
+        let dispatch_bif = self.label(GlobalLabels::DispatchBif);
         let state = dword_ptr(C_P, self.offsets.state as i32);
         let def_arg_reg5 = qword_ptr(C_P, self.offsets.def_arg_reg5 as i32);
         let a = &mut self.asm;
@@ -177,6 +183,7 @@ impl BeamGlobalAssembler {
         // msacc cache update are the slice's (module documentation).
         {
             let not_nif = a.new_label();
+            let not_bif = a.new_label();
             a.mov_imm(ARG1, 0)?;
             a.emit(|e| e.mov_rr(ARG2, C_P))?;
             a.runtime_call(addr(super::rt::erts_schedule as *const ()))?;
@@ -198,19 +205,22 @@ impl BeamGlobalAssembler {
             a.emit(|e| e.test_rr(RETD, RETD))?;
             a.jcc(CondCode::E, slice_ended)?;
 
+            // Port of jit/x86/process_main.cpp:289-300, OTP-29.1.1: `erts_psd_get(c_p,
+            // ERTS_PSD_SAVED_CALLS_BUF)` then `the_active_code_index`, overridden with
+            // `ERTS_SAVE_CALLS_CODE_IX` when save_calls is on. `slice_continue` jumps to
+            // `enter` and keeps this register.
+            a.emit(|e| e.mov_rr(ARG1, C_P))?;
+            a.mov_imm(ARG2, ERTS_PSD_SAVED_CALLS_BUF)?;
+            a.runtime_call(addr(super::rt::erts_psd_get as *const ()))?;
+            a.emit(|e| e.test_rr(RET, RET))?;
+            a.mov_imm(ARG1, &raw const super::rt::the_active_code_index as u64)?;
+            a.mov_imm(ARG2, u64::from(ERTS_SAVE_CALLS_CODE_IX))?;
+            a.emit(|e| e.mov_rm(ACTIVE_CODE_IX.r32(), dword_ptr(ARG1, 0)))?;
+            a.emit(|e| e.cmovcc_rr(CondCode::NZ, ACTIVE_CODE_IX, ARG2))?;
+
             a.bind(enter)?;
-            // Setup reduction counting; the slice resolved the active code index (save_calls
-            // or the active one) into the register file.
+            // Setup reduction counting.
             a.emit(|e| e.mov_rm(FCALLS, process_ref(process::FCALLS, 4)))?;
-            a.emit(|e| {
-                e.mov_rm(
-                    ACTIVE_CODE_IX,
-                    get_scheduler_reg_ref(
-                        core::mem::offset_of!(SchedulerRegisters, active_code_ix),
-                        8,
-                    ),
-                )
-            })?;
             // Runtime error fragments leave through the native exit fragment.
             let exit_fragment = addr(super::rt::arinsal_enter_native_return as *const ());
             a.emit(|e| e.mov_ri(RET, exit_fragment as i64))?;
@@ -219,12 +229,18 @@ impl BeamGlobalAssembler {
             // Start executing the Erlang process.
             a.emit_leave_runtime(Update::STACK.union(Update::HEAP))?;
 
-            // Returning from a dirty nif call: continue in dispatch_nif.
+            // Returning from a dirty nif/bif call: continue in dispatch_nif or dispatch_bif
+            // (process_main.cpp:307-312).
             a.emit(|e| e.mov_rm(ARG3, process_ref(process::I, 8)))?;
             a.emit(|e| e.cmp_mi(qword_ptr(ARG3, 0), arinsal_term::OP_CALL_NIF_WWW as i64))?;
             a.short_jcc(CondCode::NE, not_nif)?;
             a.a.emit_rip_label(dispatch_nif, |e| e.lea(ARG3, Mem::rip(0, 8)))?;
+            a.short_jmp(not_bif)?;
             a.bind(not_nif)?;
+            a.emit(|e| e.cmp_mi(qword_ptr(ARG3, 0), arinsal_term::OP_CALL_BIF_W as i64))?;
+            a.short_jcc(CondCode::NE, not_bif)?;
+            a.a.emit_rip_label(dispatch_bif, |e| e.lea(ARG3, Mem::rip(0, 8)))?;
+            a.bind(not_bif)?;
             // A scheduler re-entry can target a BIF continuation, whose result is in RET.
             a.emit(|e| e.mov_rm(RET, qword_ptr(REGISTERS, 0)))?;
             a.emit(|e| e.jmp_r(ARG3))?;

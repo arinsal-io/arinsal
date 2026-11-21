@@ -153,14 +153,7 @@ fn bind_import_targets_of(
 pub(crate) fn static_nif_module(name: &str) -> bool {
     matches!(
         name,
-        "prim_file"
-            | "prim_buffer"
-            | "zlib"
-            | "zstd"
-            | "prim_tty"
-            | "prim_socket"
-            | "prim_net"
-            | "erts_debug"
+        "prim_file" | "zlib" | "zstd" | "prim_tty" | "prim_socket" | "prim_net" | "erts_debug"
     )
 }
 
@@ -198,6 +191,13 @@ pub(crate) struct CodeMeta {
     pub(crate) debug_table: Option<Vec<arinsal_etf::OwnedTerm>>,
 }
 /// Generation of the active code tables; interpreter caches are valid only within it.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn code_generation() -> u64 {
     code_tables(erts_active_code_ix()).generation
 }
@@ -286,18 +286,6 @@ impl ExportIndex {
             if let Some((module, function, arity)) = parse_bif_mfa(line) {
                 index.put_builtin(&module, &function, u32::from(arity));
             }
-        }
-        // Port of erts/emulator/beam/bif.c (dirty_bif_result, dirty_bif_exception,
-        // dirty_bif_trap), OTP-29.1.1: these scheduler continuations are registered BIF
-        // exports even though OTP keeps them out of the generated bif.tab snapshot.
-        for (function, arity) in [
-            ("dirty_bif_result", 1),
-            ("dirty_bif_exception", 2),
-            ("dirty_bif_trap", 1),
-            ("dirty_bif_trap", 2),
-            ("dirty_bif_trap", 3),
-        ] {
-            index.put_builtin("erts_internal", function, arity);
         }
         // Port of erts/emulator/beam/erl_bif_re.c:222 (erts_init_bif_re) and
         // erts/emulator/beam/erl_unicode.c:103 (erts_init_unicode), OTP-29.1.1.

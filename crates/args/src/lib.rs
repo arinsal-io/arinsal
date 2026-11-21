@@ -241,6 +241,8 @@ pub fn active_allocator_options() -> ActiveAllocatorOptions {
 /// Parsed emulator options; `None` means the emulator keeps its default.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EmulatorFlags {
+    /// `+JDdump` writes AsmJit-format x86 emitter output beside loaded modules.
+    pub jit_asm_dump: bool,
     /// `+D` enables the debugger BIFs.
     pub debugger_support: bool,
     /// `+Dibpl` selects line breakpoint instrumentation for subsequently loaded modules.
@@ -1386,6 +1388,19 @@ fn parse_emulator_flag(
             }
             out.debugger_support = true;
         }
+        // Port of erts/emulator/beam/erl_init.c:1715-1726 (+JDdump), OTP-29.1.1.
+        "+JDdump" => {
+            let value = value(true, &mut consumed)?.unwrap();
+            out.jit_asm_dump = match value.as_str() {
+                "true" => true,
+                "false" => false,
+                _ => {
+                    return Err(ArgsError::ErlDiagnostic(format!(
+                        "bad +JDdump flag {value}"
+                    )));
+                }
+            };
+        }
         "+Dibpl" => {
             let v = value(true, &mut consumed)?.unwrap();
             out.debugger_line_breakpoints = Some(match v.as_str() {
@@ -1712,9 +1727,9 @@ fn split_emulator_flag(token: &str) -> (&str, Option<&str>) {
         }
     }
     const PREFIXES: &[&str] = &[
-        "+SDPcpu", "+SDcpu", "+SDio", "+Spool", "+zhft", "+zdbbl", "+hmbs", "+hms", "+Dibpl", "+D",
-        "+T", "+s", "+h", "+M", "+JP", "+fn", "+pc", "+pa", "+SP", "+S", "+P", "+Q", "+t", "+C",
-        "+c",
+        "+SDPcpu", "+SDcpu", "+SDio", "+Spool", "+zhft", "+zdbbl", "+hmbs", "+hms", "+Dibpl",
+        "+JDdump", "+D", "+T", "+s", "+h", "+M", "+JP", "+fn", "+pc", "+pa", "+SP", "+S", "+P",
+        "+Q", "+t", "+C", "+c",
     ];
     for prefix in PREFIXES {
         if let Some(rest) = token.strip_prefix(prefix) {
@@ -1812,7 +1827,7 @@ fn ignored_kind(name: &str) -> Option<bool> {
     }
     if matches!(
         name,
-        "+JPperf" | "+JPperfdirectory" | "+JPcover" | "+JMsingle" | "+JDdump"
+        "+JPperf" | "+JPperfdirectory" | "+JPcover" | "+JMsingle"
     ) {
         return Some(true);
     }

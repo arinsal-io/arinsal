@@ -109,12 +109,26 @@ pub(crate) mod raw;
 #[derive(Clone, Copy)]
 pub(crate) enum NativeArgs<'a> {
     /// `reg[..arity]`: the address of the register array (`esdp->registers`) and the arity.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     Registers(usize, usize),
     Slice(&'a [Term]),
 }
 
 impl NativeArgs<'_> {
     /// The first `arity` registers of the scheduler's register array `reg`.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     pub(crate) fn registers(reg: &mut [Term], arity: usize) -> Self {
         Self::Registers(reg.as_mut_ptr() as usize, arity)
     }
@@ -176,7 +190,6 @@ pub fn implemented_natives() -> &'static [(&'static str, &'static str, u8)] {
         for table in [
             code::IMPLEMENTED,
             erl_debugger::IMPLEMENTED,
-            erts_debug::IMPLEMENTED,
             dist::IMPLEMENTED,
             nif::IMPLEMENTED,
             proc::IMPLEMENTED,
@@ -198,7 +211,6 @@ pub fn implemented_natives() -> &'static [(&'static str, &'static str, u8)] {
 #[cfg_attr(not(test), allow(dead_code))]
 fn family_dispatches(module: &str, function: &str, arity: u8) -> bool {
     listed(erl_debugger::IMPLEMENTED, module, function, arity)
-        || listed(erts_debug::IMPLEMENTED, module, function, arity)
         || code::recognizes(module, function, arity)
         || dist::recognizes(module, function, arity)
         || nif::recognizes(module, function, arity)
@@ -221,7 +233,6 @@ fn handler_agrees(module: &str, function: &str, arity: u8) -> bool {
         return arinsal_nif_tty::lookup(module, function, arity).is_some();
     }
     if code::recognizes(module, function, arity)
-        || listed(erts_debug::IMPLEMENTED, module, function, arity)
         || dist::recognizes(module, function, arity)
         || proc::recognizes(module, function, arity)
         || crate::signals::recognizes(module, function, arity)
@@ -256,6 +267,13 @@ pub(crate) enum NativeEntry {
     /// Family-specific entry resolved once for this import at load time.
     DirectFamily(NativeFamily),
     /// Entry selected for one import at load time; no MFA is passed at runtime.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        allow(
+            dead_code,
+            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+        )
+    )]
     Resolved(ResolvedNative),
 }
 
@@ -281,6 +299,13 @@ pub(crate) fn pack_native(entry: NativeEntry) -> usize {
 }
 
 /// Inverse of [`pack_native`].
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn unpack_native(bits: usize) -> Option<NativeEntry> {
     if bits == 0 {
         return None;
@@ -331,6 +356,13 @@ fn native_table() -> &'static [(arinsal_loader::ImportClass, usize)] {
 
 /// The native entry of `module:function/arity`: the BIF table's when it is a BIF, else the
 /// classification of a NIF or Erlang function the runtime implements.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
+    )
+)]
 pub(crate) fn native_entry(
     module: &str,
     function: &str,
@@ -420,9 +452,6 @@ fn proc_claims(module: &str, function: &str, arity: u8) -> bool {
 fn resolve(module: &str, function: &str, arity: u8) -> Option<NativeEntry> {
     if listed(erl_debugger::IMPLEMENTED, module, function, arity) {
         return Some(NativeEntry::DirectFamily(erl_debugger::call));
-    }
-    if listed(erts_debug::IMPLEMENTED, module, function, arity) {
-        return Some(NativeEntry::DirectFamily(erts_debug::call));
     }
     if module == "erlang" {
         match (function, arity) {

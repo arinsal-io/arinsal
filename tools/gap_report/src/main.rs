@@ -236,9 +236,9 @@ fn bif_tab_missing(root: &Path) -> Result<()> {
 }
 
 fn static_nif(module: &str, name: &str, arity: u8) -> bool {
-    arinsal_nif_file::lookup(module, name, arity).is_some()
+    // Static ErlNifEntry libraries (erts_static_nif_tab) export every function of the module.
+    matches!(module, "prim_file" | "prim_buffer" | "zlib")
         || arinsal_nif_tty::lookup(module, name, arity).is_some()
-        || arinsal_nif_buffer::lookup(module, name, arity).is_some()
         || arinsal_nif_zlib::lookup(module, name, arity).is_some()
         || arinsal_nif_socket::lookup(module, name, arity).is_some()
         || arinsal_re::lookup(module, name, arity).is_some()

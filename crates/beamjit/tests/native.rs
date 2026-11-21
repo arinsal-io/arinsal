@@ -150,8 +150,13 @@ impl ModuleEnv for TestEnv {
         0x0F00
     }
 
-    fn bif_mfa_helper(&self) -> arinsal_beamjit::BifMfaHelper {
-        bif_mfa_helper
+    fn call_bif_shared_fragment(&self) -> usize {
+        // Like the import exports: compiled, never run.
+        0x0E00
+    }
+
+    fn bif_mfa_entry(&self, _module: &str, _function: &str, _arity: u8) -> Result<usize, String> {
+        Ok(0x0D00)
     }
 
     fn map_runtime(&self) -> arinsal_beamasm::map::MapRuntime {
@@ -182,16 +187,6 @@ extern "C" fn fun_resolver(
     _arity: u32,
     _reg: *mut u64,
 ) -> usize {
-    0
-}
-
-extern "C" fn bif_mfa_helper(
-    _process: *mut ProcessHeader,
-    _registers: *mut u64,
-    _module: u64,
-    _function: u64,
-    _arity: u64,
-) -> u64 {
     0
 }
 
