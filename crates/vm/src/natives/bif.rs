@@ -141,6 +141,50 @@ pub(crate) fn erts_bif_yield(process: &mut Process, bif_number: usize, args: &[T
     ))
 }
 
+/// `hibernate/3` discards the Erlang frame and schedules out with its arguments live.
+// Port of erts/emulator/beam/bif.c:1366-1427 (`hibernate_3`), OTP-29.1.1.
+pub(crate) extern "C" fn erlang_hibernate_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    _i: u64,
+) -> u64 {
+    let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(c_p, reg) else {
+        return 0;
+    };
+    let [module, function, args] = crate::bif_table::bif_args::<3>(reg);
+    if module.as_atom().is_none() || function.as_atom().is_none() {
+        return bif_badarg(c_p);
+    }
+    let mut arity = 0u32;
+    let mut rest = args;
+    while rest.classify() == TermKind::List && arity <= 255 {
+        // SAFETY: the argument list remains rooted in the caller's live X registers.
+        let Some((_, tail)) = (unsafe { rest.cons_ref() }) else {
+            break;
+        };
+        rest = tail;
+        arity += 1;
+    }
+    if rest != Term::NIL {
+        if arity > 255 {
+            return bif_system_limit(c_p);
+        }
+        return bif_badarg(c_p);
+    }
+    if process.runtime.is_none() {
+        return bif_error(c_p, arinsal_term::exc::EXC_UNDEF);
+    }
+    let keep = usize::from(cfg!(target_arch = "x86_64"));
+    process
+        .heap
+        .release_stack(process.heap.stack_words().saturating_sub(keep));
+    process.return_trace_frames = 0;
+    process.heap.abi.catches = 0;
+    crate::process::begin_hibernate(process, &registers.x_reg_array[..3], false);
+    process.heap.abi.exc.freason = arinsal_term::exc::TRAP;
+    arinsal_term::THE_NON_VALUE
+}
+
 /// `BIF_ERROR(c_p, freason)`: only `freason` (a cause is already in `fvalue`); `handle_error`
 /// names the BIF from `c_p->current` and its arguments from the register array the BIF was
 /// called with.
@@ -1053,6 +1097,7 @@ fn remote_send(
                 );
                 Ok(Sent::YieldContinue(send_ctx))
             }
+            RemoteSendOutcome::Yield => Ok(Sent::YieldReturn),
             RemoteSendOutcome::NotConnected => Ok(Sent::NoConnect),
             RemoteSendOutcome::WouldSuspend => Ok(Sent::Yield),
             RemoteSendOutcome::NotRemote => Err(badarg()),

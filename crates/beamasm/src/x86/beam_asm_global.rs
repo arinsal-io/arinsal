@@ -1273,9 +1273,10 @@ mod tests {
     }
 
     /// The schedule-out half of erts' `process_main` text, from `do_schedule_local` to the
-    /// `copy_out_registers` call and the FCALLS store that follows in this port
-    /// (`schedule_out`; erts computes `reds_used` there instead, see `x86::process_main`).
-    /// `fill` is the byte the displacements to code elsewhere are written with.
+    /// `copy_out_registers` call and the restore of reds_used that follows. erts'
+    /// `do_schedule_local` computes reds_used and jumps to `schedule_next`; the port jumps to
+    /// the `not_exiting` tail instead (see `x86::process_main`). `fill` is the byte the
+    /// displacements to code elsewhere are written with.
     fn schedule_out_text(dump: &str, fill: u8) -> Vec<String> {
         let main = fragment_lines(dump, "process_main");
         let from = |text: &str| main.iter().position(|l| *l == text).unwrap();
@@ -1284,10 +1285,14 @@ mod tests {
         let local = from("movzx edi, byte ptr [rdx-8]") - 1;
         let exiting = from("mov qword ptr [r13+464], 0");
         let do_schedule_local = main[exiting + 1].strip_prefix("short jmp ").unwrap();
+        let not_exiting = main[local..]
+            .iter()
+            .find_map(|l| l.strip_prefix("short jz "))
+            .unwrap();
         let fill_disp = if fill == 0 { "rip+0" } else { "rip-1" };
         let mut text = vec![
             format!("{do_schedule_local}:"),
-            "{disp32} jmp Lsched".into(),
+            format!("{{disp32}} jmp {not_exiting}"),
         ];
         for i in local..=exiting + 1 {
             let line = at(i);
@@ -1296,38 +1301,21 @@ mod tests {
                 _ => line,
             });
         }
-        let not_exiting = main[local..]
-            .iter()
-            .find_map(|l| l.strip_prefix("short jz "))
-            .unwrap();
-        // reds_used and copy_out_registers run at slice_ended (`slice_ended_text`).
-        text.push(format!("{not_exiting}:"));
-        text.push("Lsched:".into());
-        text.push(crate::x86::jdump::erts_to_arinsal(
-            "mov dword ptr [r13+120], r14d",
-        ));
-        text
-    }
-
-    /// erts' reds_used + `copy_out_registers` tail of `not_exiting` (L219), which the port
-    /// runs at `slice_ended`; the call's displacement is `fill`.
-    fn slice_ended_text(dump: &str, fill: u8) -> Vec<String> {
-        let main = fragment_lines(dump, "process_main");
-        // The second load of def_arg_reg[5]; the first is do_schedule_local's.
-        let from = main
-            .iter()
-            .rposition(|l| *l == "mov rdx, qword ptr [r13+184]")
-            .unwrap();
-        let call = from + 5;
+        // The not_exiting tail: reds_used, copy_out_registers, the restore of reds_used.
+        let tail = exiting + 3;
+        assert_eq!(main[tail - 1], format!("{not_exiting}:"));
+        let call = tail + 5;
         assert!(main[call].starts_with("call "), "{}", main[call]);
-        let mut text: Vec<String> = main[from..call]
-            .iter()
-            .map(|l| crate::x86::jdump::erts_to_arinsal(l))
-            .collect();
+        text.push(format!("{not_exiting}:"));
+        text.extend(
+            main[tail..call]
+                .iter()
+                .map(|l| crate::x86::jdump::erts_to_arinsal(l)),
+        );
         text.push(format!(
             ".byte 0x40, 0xe8, {fill:#04x}, {fill:#04x}, {fill:#04x}, {fill:#04x}"
         ));
-        text.push(crate::x86::jdump::erts_to_arinsal(main[call + 1]));
+        text.push(at(call + 1));
         text
     }
 
@@ -1361,12 +1349,10 @@ mod tests {
                     .replace("rsp+64", &format!("rsp+{}", crate::X_REG_ARRAY_OFFSET))
             })
             .collect::<Vec<_>>();
-        let (Some(prologue), Some(zeros), Some(ones), Some(tail_zeros), Some(tail_ones)) = (
+        let (Some(prologue), Some(zeros), Some(ones)) = (
             crate::x86::jdump::gnu_as(&prologue),
             crate::x86::jdump::gnu_as(&schedule_out_text(&dump, 0)),
             crate::x86::jdump::gnu_as(&schedule_out_text(&dump, 0xff)),
-            crate::x86::jdump::gnu_as(&slice_ended_text(&dump, 0)),
-            crate::x86::jdump::gnu_as(&slice_ended_text(&dump, 0xff)),
         ) else {
             eprintln!("skipping byte comparison: GNU binutils unavailable");
             return;
@@ -1384,12 +1370,6 @@ mod tests {
             find_masked(ours, &zeros, &ones).is_some(),
             "{:02x?}\nnot in\n{:02x?}",
             zeros,
-            ours
-        );
-        assert!(
-            find_masked(ours, &tail_zeros, &tail_ones).is_some(),
-            "{:02x?}\nnot in\n{:02x?}",
-            tail_zeros,
             ours
         );
         let main = ga.asm.a.label_location(ga.label(GlobalLabels::ProcessMain));

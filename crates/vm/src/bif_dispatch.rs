@@ -89,7 +89,7 @@ impl Vm {
         &mut self,
         p: &mut Process,
         ctx: &mut arinsal_sched::RunCtx<'_, crate::Process>,
-        args: natives::NativeArgs<'_>,
+        args: natives::NativeArgs,
         entry: natives::NativeEntry,
     ) -> Option<Result<Term, VmError>> {
         match entry {
@@ -115,7 +115,7 @@ impl Vm {
         module: &str,
         function: &str,
         resolved: (ImportClass, usize),
-        args: natives::NativeArgs<'_>,
+        args: natives::NativeArgs,
     ) -> Option<Result<Term, VmError>> {
         let (class, bits) = resolved;
         let arity = args.len();

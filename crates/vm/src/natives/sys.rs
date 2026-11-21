@@ -5481,16 +5481,27 @@ fn check_io_info(process: &mut Process) -> Result<Term, VmError> {
         ),
     ];
     // Linux layout of OTP 29.1.1 (poll fallback set, epoll set, epoll scheduler set).
+    // Fallback `memory_size` is `erts_poll_info`: sizeof(ErtsPollSet) + grown arrays.
+    #[cfg(not(target_os = "macos"))]
+    let fallback_memory = crate::erl_poll::fallback_poll_memory_size();
     #[cfg(not(target_os = "macos"))]
     let entries = [
         (
-            "poll", "false", 25_248, "true", "false", "false", "true", 0, 1,
+            "poll",
+            "false",
+            fallback_memory,
+            "true",
+            "false",
+            "false",
+            "true",
+            0,
+            1,
         ),
         (
-            "epoll", "epoll", 56, "false", "false", "true", "false", 0, 1,
+            "epoll", "epoll", 56u64, "false", "false", "true", "false", 0, 1,
         ),
         (
-            "epoll", "epoll", 65_592, "false", "false", "true", "false", 1, 2,
+            "epoll", "epoll", 65_592u64, "false", "false", "true", "false", 1, 2,
         ),
     ];
     let mut sets = Vec::with_capacity(entries.len());

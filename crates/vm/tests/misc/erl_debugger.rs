@@ -21,7 +21,7 @@ fn erl_debugger_supported_matches_otp_without_debug_flag() {
     let beam = reference
         .compile_named(
             "erl_debugger_supported_fixture",
-            "-module(erl_debugger_supported_fixture). -export([run/0]). run() -> erl_debugger:supported().",
+            "-module(erl_debugger_supported_fixture). -export([run/0]). run() -> Supported = erl_debugger:supported(), Instrumentations = try erl_debugger:instrumentations() of Value -> {ok, Value} catch error:undef -> undef end, {Supported, Instrumentations}.",
             &[],
         )
         .expect("compile debugger support fixture");
@@ -181,6 +181,8 @@ run() ->
     EmptyToggle = erl_debugger:instrumentations(),
     ok = erl_debugger:toggle_instrumentations(#{line_breakpoint => true}),
     Enabled = erl_debugger:instrumentations(),
+    DebugBreakpoint = erts_debug:breakpoint(
+        {erl_debugger_bifs_fixture, missing_function, 0}, false),
     Where0 = erl_debugger:whereis(),
     Dead = spawn(fun() -> ok end),
     Monitor = erlang:monitor(process, Dead),
@@ -249,6 +251,7 @@ run() ->
     ],
     #{supported => Supported, initial => Initial, disabled => Disabled,
       empty_toggle => EmptyToggle, enabled => Enabled, where0 => Where0,
+      debug_breakpoint => DebugBreakpoint,
       dead_registration => DeadRegistration, registration => Registration,
       duplicate => Duplicate, wrong_session => WrongSession,
       duplicate_other => DuplicateOther,

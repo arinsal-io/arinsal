@@ -289,22 +289,27 @@ pub(super) fn process_main_dispatch(
         }
         #[cfg(target_arch = "aarch64")]
         crate::beamasm_integration::count_native_yield();
-        // Port of erts/emulator/beam/jit/arm/process_main.cpp and x86/process_main.cpp
-        // (do_schedule), OTP-29.1.1: the slice ends from what it left in `p->state`. A
-        // receive's wait cleared ERTS_PSFLG_ACTIVE (beam_jit_wait_locked); dirty work set
-        // ERTS_PSFLG_DIRTY_*_PROC (static_schedule_dirty_nif / enif_schedule_nif); anything
-        // else is a context switch.
-        let state = ctx.proc_state().load(std::sync::atomic::Ordering::Acquire);
-        if state & arinsal_sched::psflg::ACTIVE == 0 {
-            return Some(SliceStep::End(Ok(RunState::Wait)));
-        }
-        if !ctx.scheduler_type().is_dirty()
-            && let Some(kind) = super::executor_run::dirty_proc_kind(ctx.proc_state())
-        {
-            return Some(SliceStep::End(Err(VmError::Dirty(kind))));
-        }
-        return Some(SliceStep::End(Ok(RunState::Yield)));
+        return Some(SliceStep::End(do_schedule_outcome(ctx)));
     }
+}
+
+/// The outcome of a slice whose native code went to `context_switch*` / `do_schedule`, as
+/// `schedule_out_process` reads it from `p->state`: a receive's wait cleared
+/// ERTS_PSFLG_ACTIVE (beam_jit_wait_locked); dirty work set ERTS_PSFLG_DIRTY_*_PROC
+/// (static_schedule_dirty_nif / enif_schedule_nif); anything else is a context switch.
+// Port of erts/emulator/beam/erl_process.c:6695-6840 (schedule_out_process: `state & (ACTIVE
+// | DIRTY_*)`), OTP-29.1.1.
+pub(super) fn do_schedule_outcome(ctx: &RunCtx<'_, crate::Process>) -> Result<RunState, VmError> {
+    let state = ctx.proc_state().load(std::sync::atomic::Ordering::Acquire);
+    if state & arinsal_sched::psflg::ACTIVE == 0 {
+        return Ok(RunState::Wait);
+    }
+    if !ctx.scheduler_type().is_dirty()
+        && let Some(kind) = super::executor_run::dirty_proc_kind(ctx.proc_state())
+    {
+        return Err(VmError::Dirty(kind));
+    }
+    Ok(RunState::Yield)
 }
 
 // g_proc_sched. A hibernating process waits until the inbox is non-empty, then continues

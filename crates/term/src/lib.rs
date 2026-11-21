@@ -6,6 +6,7 @@ mod bits;
 mod copy;
 pub mod erl_bits;
 mod erl_init;
+mod erl_init_nif_atoms;
 pub mod erl_iolist;
 pub mod exc;
 mod fun;
@@ -54,6 +55,8 @@ pub use copy::{
     copy_struct_litopt, copy_term, copy_term_litopt, copy_term_preserving_sharing,
     copy_term_preserving_sharing_with_cache, shallow_copyable,
 };
+pub use erl_init::{intern_erl_init_atoms, intern_erl_init_atoms_into};
+pub use erl_init_nif_atoms::{intern_erl_init_on_load_atoms, intern_erl_init_on_load_atoms_into};
 pub use fun::{
     ERTS_ADDRESSV_SIZE, ERTS_NUM_CODE_IX, ERTS_SAVE_CALLS_CODE_IX, EXPORT_INFO_OFFSET,
     EXPORT_MFA_OFFSET, EXPORT_TRAMPOLINE_OP_OFFSET, ErtsCodeInfo, ErtsCodeMfa, ErtsDispatchable,

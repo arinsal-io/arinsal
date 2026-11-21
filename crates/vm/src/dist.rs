@@ -5,7 +5,7 @@
 
 use crate::node_tables::{self, DistState};
 use crate::process::Message;
-use crate::{Process, Vm, VmError};
+use crate::{Process, VmError};
 use arinsal_etf::{DistributionHeader, OwnedTerm};
 use arinsal_external::dist::{
     DistHeaderFinalize, DsigEncode, DsigEncodeResult, ErtsDistOutputBuf,
@@ -24,7 +24,7 @@ pub(crate) use elink::{
 };
 pub(crate) use emon::{
     demonitor_remote, handle_dist_demonitor, insert_spawn_child_monitor, proc_exit_handle_target,
-    release_origin, remote_object,
+    release_origin, remote_object, send_monitor_down_noconnection,
 };
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1 << 40);
@@ -37,43 +37,6 @@ static PROXIES_CREATED: AtomicBool = AtomicBool::new(false);
 /// Whether `pid` may be a scheduler proxy for a remote pid.
 fn may_be_proxy() -> bool {
     PROXIES_CREATED.load(Ordering::Acquire)
-}
-
-/// The process-spawn distribution BIF stays on the executor.
-pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] = &[("erts_internal", "dist_spawn_request", 4)];
-
-pub(crate) fn recognizes(module: &str, function: &str, arity: u8) -> bool {
-    crate::natives::listed(IMPLEMENTED, module, function, arity)
-}
-
-pub(crate) fn call(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    module: &str,
-    function: &str,
-    args: crate::natives::NativeArgs<'_>,
-) -> Option<Result<Term, VmError>> {
-    if !recognizes(module, function, args.len() as u8) {
-        return None;
-    }
-    Some(args.with_values(process, |process, values| {
-        dispatch(vm, process, ctx, module, function, values)
-    }))
-}
-
-fn dispatch(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    module: &str,
-    function: &str,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    match (module, function, args.len()) {
-        ("erts_internal", "dist_spawn_request", 4) => dist_spawn_request(vm, process, ctx, args),
-        _ => Err(badarg()),
-    }
 }
 
 /// Build the `erts_dflags` global literal.
@@ -1361,7 +1324,7 @@ pub(crate) fn queue_outgoing(
     match queue_outgoing_with_options(
         process, ctx, node, control, message, true, true, false, None,
     )? {
-        DistSendResult::Queued => Ok(()),
+        DistSendResult::Queued | DistSendResult::Yield => Ok(()),
         DistSendResult::NotConnected | DistSendResult::WouldSuspend => Err(badarg()),
         DistSendResult::Continue(_) => unreachable!("a no_trap send never leaves fragments"),
     }
@@ -1378,6 +1341,8 @@ pub(crate) enum DsigPrepare {
     Connected {
         connection_id: u32,
         mld: std::sync::Arc<crate::monitor_link::MonLnkDist>,
+        connected: bool,
+        dflags: u64,
     },
 }
 
@@ -1411,6 +1376,8 @@ pub(crate) fn dsig_prepare(
                         Some(mld) => DsigPrepare::Connected {
                             connection_id: entry.connection_id,
                             mld,
+                            connected: entry.state == node_tables::ConnState::Connected,
+                            dflags: entry.dflags(),
                         },
                         None => DsigPrepare::NotConnected,
                     });
@@ -1451,15 +1418,16 @@ pub(crate) fn queue_outgoing_on(
         false,
         Some(connection_id),
     )? {
-        DistSendResult::Queued | DistSendResult::NotConnected => Ok(()),
+        DistSendResult::Queued | DistSendResult::Yield | DistSendResult::NotConnected => Ok(()),
         DistSendResult::WouldSuspend => Err(badarg()),
         DistSendResult::Continue(_) => unreachable!("a no_trap send never leaves fragments"),
     }
 }
 
 #[derive(Debug)]
-enum DistSendResult {
+pub(crate) enum DistSendResult {
     Queued,
+    Yield,
     NotConnected,
     WouldSuspend,
     /// `ERTS_DSIG_SEND_CONTINUE`: the context holds the fragments still to send.
@@ -1468,7 +1436,7 @@ enum DistSendResult {
 
 // Port of erts/emulator/beam/dist.c:3216-3280 (erts_dsig_prepare), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)]
-fn queue_outgoing_with_options(
+pub(crate) fn queue_outgoing_with_options(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     node: &str,
@@ -1569,7 +1537,8 @@ fn queue_outgoing_with_options(
         dsig_bump_reds(process, initial_reds, reds);
         return Ok(match dsig_send(process, &mut send_ctx, ctx.pid(), !trap)? {
             DsigSend::Continue => DistSendResult::Continue(send_ctx),
-            DsigSend::Ok | DsigSend::Yield => DistSendResult::Queued,
+            DsigSend::Ok => DistSendResult::Queued,
+            DsigSend::Yield => DistSendResult::Yield,
         });
     }
 
@@ -2038,254 +2007,6 @@ pub(crate) fn send_nodes_monitor_events(
             .map_err(|error| VmError::Unsupported(format!("node monitor delivery: {error}")))?;
     }
     Ok(())
-}
-
-fn dist_spawn_request(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    // Port of erts/emulator/beam/dist.c:5827 (erts_internal_dist_spawn_request_4), OTP-29.1.1.
-    let Some(node) = atom_name(args[0]) else {
-        return fallback_dist_spawn(vm, process, ctx, args);
-    };
-    let (local, alive) = {
-        (
-            crate::node_tables::this_node().0.to_owned(),
-            node_tables::is_alive(),
-        )
-    };
-    if node == local || node == "nonode@nohost" || !alive {
-        return fallback_dist_spawn(vm, process, ctx, args);
-    }
-    // dist.c erts_internal_dist_spawn_request_4: ERTS_DSIG_PREP_NOT_ALIVE and
-    // ERTS_DSIG_PREP_NOT_CONNECTED reply `{error, noconnection}` at once.
-    let (connection_id, mld) = match dsig_prepare(process, ctx, &node)? {
-        DsigPrepare::Connected { connection_id, mld } => (connection_id, mld),
-        DsigPrepare::NotAlive | DsigPrepare::NotConnected => {
-            return fallback_dist_spawn(vm, process, ctx, args);
-        }
-    };
-    let mfa = owned(args[1])?;
-    let OwnedTerm::Tuple(values) = &mfa else {
-        return Err(badarg());
-    };
-    if values.len() != 3
-        || !matches!(&values[0], OwnedTerm::Atom(_))
-        || !matches!(&values[1], OwnedTerm::Atom(_))
-        || !matches!(&values[2], OwnedTerm::List { .. } | OwnedTerm::Nil)
-    {
-        return Err(badarg());
-    }
-    let options = owned(args[2])?;
-    let option_terms = crate::signals::list(args[2]).ok_or_else(badarg)?;
-    let kind = atom_name(args[3]).ok_or_else(badarg)?;
-    let id = arinsal_sched::unique::next_ref_id();
-    let reference = crate::signals::reference(process, id)?;
-    let mut tag = Term::atom(arinsal_term::atoms::SPAWN_REPLY);
-    let mut monitor_tag = None;
-    let mut monitor = false;
-    let mut monitor_priority = false;
-    let mut link = false;
-    let mut link_priority = false;
-    let mut no_success_msg = false;
-    let mut no_error_msg = false;
-    let mut wire_opts = Vec::new();
-    match &options {
-        OwnedTerm::Nil => {}
-        OwnedTerm::List { elems, tail } if **tail == OwnedTerm::Nil => {
-            for (option, original) in elems.iter().zip(option_terms.iter().copied()) {
-                match option {
-                    OwnedTerm::Atom(name) if name == "monitor" => {
-                        monitor = true;
-                        wire_opts.push(option.clone());
-                    }
-                    OwnedTerm::Atom(name) if name == "link" => {
-                        // dist.c:5887 (monitor_oflags |= ERTS_ML_FLG_SPAWN_LINK).
-                        link = true;
-                        wire_opts.push(option.clone());
-                    }
-                    OwnedTerm::Tuple(pair) if pair.len() == 2 => match &pair[0] {
-                        OwnedTerm::Atom(name) if name == "reply_tag" => {
-                            if kind != "spawn_request" {
-                                return Err(badarg());
-                            }
-                            tag = crate::natives::proc::tuple2(original).ok_or_else(badarg)?.1;
-                        }
-                        OwnedTerm::Atom(name) if name == "reply" => match &pair[1] {
-                            // dist.c:5900-5920: ERTS_ML_FLG_SPAWN_NO_SMSG / _NO_EMSG.
-                            OwnedTerm::Atom(v) if v == "error_only" => {
-                                no_success_msg = true;
-                                no_error_msg = false;
-                            }
-                            OwnedTerm::Atom(v) if v == "no" => {
-                                no_success_msg = true;
-                                no_error_msg = true;
-                            }
-                            OwnedTerm::Atom(v) if v == "success_only" => {
-                                no_success_msg = false;
-                                no_error_msg = true;
-                            }
-                            OwnedTerm::Atom(v) if v == "yes" => {
-                                no_success_msg = false;
-                                no_error_msg = false;
-                            }
-                            _ => return Err(badarg()),
-                        },
-                        OwnedTerm::Atom(name) if name == "monitor" => {
-                            monitor = true;
-                            let (down_tag, _, priority) = crate::signals::spawn_monitor_options(
-                                crate::natives::proc::tuple2(original).ok_or_else(badarg)?.1,
-                            )
-                            .ok_or_else(badarg)?;
-                            monitor_tag = down_tag;
-                            monitor_priority = priority;
-                            wire_opts.push(OwnedTerm::Atom("monitor".into()));
-                        }
-                        // dist.c:5954-5956: `{link, Prio}` sets SPAWN_LINK and optionally
-                        // SPAWN_LINK_PRIO; the peer receives the normalized `link` option.
-                        OwnedTerm::Atom(name) if name == "link" => {
-                            let priority = crate::natives::bif::erts_link_opts(
-                                crate::natives::proc::tuple2(original).ok_or_else(badarg)?.1,
-                            )
-                            .ok_or_else(badarg)?;
-                            link = true;
-                            link_priority |= priority;
-                            wire_opts.push(OwnedTerm::Atom("link".into()));
-                        }
-                        _ => wire_opts.push(option.clone()),
-                    },
-                    _ => wire_opts.push(option.clone()),
-                }
-            }
-        }
-        _ => return Err(badarg()),
-    }
-    let wire_options = if wire_opts.is_empty() {
-        OwnedTerm::Nil
-    } else {
-        OwnedTerm::List {
-            elems: wire_opts,
-            tail: Box::new(OwnedTerm::Nil),
-        }
-    };
-    let mfa_control = OwnedTerm::tuple(vec![
-        values[0].clone(),
-        values[1].clone(),
-        OwnedTerm::Int(list_owned_len(&values[2]).ok_or_else(badarg)? as i64),
-    ]);
-    // dist.c dsig_send_spawn_request: {DOP_SPAWN_REQUEST, Ref, From, GL, {M,F,A}, Opts}
-    // with the argument list as the payload.
-    // dist.c erts_internal_dist_spawn_request_4: `dsig_send_spawn_request(&ctx, ref,
-    // BIF_P->common.id, BIF_P->group_leader, ...)`, the caller's group leader.
-    let me = ctx.pid();
-    let leader = process.group_leader_pid(me);
-    let group_leader = match remote_pid_term(process, leader)? {
-        Some(remote) => remote,
-        None => local_pid_term(leader),
-    };
-    let mut ctl = CtlHeap::new();
-    let fields = [
-        reference,
-        local_pid_term(me),
-        group_leader,
-        ctl.owned(&mfa_control)?,
-        ctl.owned(&wire_options)?,
-    ];
-    let control = ctl.control(29, &fields)?;
-    let spawn_args = ctl.owned(&values[2])?;
-    // Port of erts/emulator/beam/dist.c:6112-6125 (erts_internal_dist_spawn_request_4),
-    // OTP-29.1.1: the pending-spawn monitor of the request. Its origin half, with `am_pending`
-    // as other item and the reply tag in the monitor, goes into the caller's monitor tree;
-    // its target half into the connection.
-    use crate::monitor_link::node_flag;
-    let mut oflags = node_flag::SPAWN_PENDING;
-    for (set, flag) in [
-        (monitor, node_flag::SPAWN_MONITOR),
-        (link, node_flag::SPAWN_LINK),
-        (link_priority, node_flag::SPAWN_LINK_PRIO),
-        (no_success_msg, node_flag::SPAWN_NO_SMSG),
-        (no_error_msg, node_flag::SPAWN_NO_EMSG),
-        (monitor_priority, node_flag::PRIO_ML),
-    ] {
-        if set {
-            oflags |= flag;
-        }
-    }
-    let info = crate::proc_create::MonitorInfo::new(monitor_tag, None).with_dist_target(
-        crate::proc_create::DistTarget::spawn_pending(reference, tag, mld.clone()),
-    );
-    let (mut origin, target) = crate::monitor_link::Monitor::create(
-        crate::monitor_link::node_type::MONITOR_DIST_PROC,
-        crate::monitor_link::MonitorReference::ordinary(id),
-        me.data(),
-        0,
-        0,
-        info,
-        crate::proc_create::OriginMonitor::Distributed,
-    );
-    origin.add_flags(oflags);
-    process.monitors.insert(origin);
-    if let Err(target) = mld.monitor_insert(target) {
-        // The connection went down after dsig_prepare: its monitor-down reaches this
-        // request as if the target half had been in it.
-        drop(target);
-        emon::send_monitor_down_noconnection(
-            process.runtime.as_ref().ok_or_else(badarg)?.scheduler()?,
-            me,
-            id,
-        );
-    }
-    if monitor_priority {
-        process.prio_item_added(crate::receive::PrioItemType::Monitor);
-    }
-    if let Err(error) = queue_outgoing_on(
-        process,
-        ctx,
-        &node,
-        connection_id,
-        control,
-        Some(spawn_args),
-    ) {
-        if let Some(origin) = process.monitors.remove(id) {
-            if origin.view().prio_ml() {
-                process.prio_item_deleted(crate::receive::PrioItemType::Monitor);
-            }
-            emon::release_origin(origin);
-        }
-        return Err(error);
-    }
-    if kind == "spawn_opt" {
-        // Port of erts/emulator/beam/dist.c:6076 (ok_result = {Ref, SpawnsMonitor}), OTP-29.1.1.
-        return tuple(process, vec![reference, boolean(monitor)]);
-    }
-    Ok(reference)
-}
-
-fn fallback_dist_spawn(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    crate::natives::proc::call(
-        vm,
-        process,
-        ctx,
-        "erts_internal",
-        "dist_spawn_request",
-        crate::natives::NativeArgs::Slice(args),
-    )
-    .ok_or_else(badarg)?
-}
-
-fn list_owned_len(term: &OwnedTerm) -> Option<usize> {
-    match term {
-        OwnedTerm::Nil => Some(0),
-        OwnedTerm::List { elems, tail } if **tail == OwnedTerm::Nil => Some(elems.len()),
-        _ => None,
-    }
 }
 
 /// `ERTS_DIST_SPAWN_FLAG_LINK` (dist.h:185) in the flags of DOP_SPAWN_REPLY.
@@ -3506,6 +3227,8 @@ pub(crate) fn try_remote_send(
 pub(crate) enum RemoteSendOutcome {
     NotRemote,
     Sent,
+    /// `ERTS_DSIG_SEND_YIELD`: the fragments were queued and the sender was suspended.
+    Yield,
     NotConnected,
     WouldSuspend,
     /// `SEND_YIELD_CONTINUE`: the send traps to `dsend_continue_trap/1` with this context.
@@ -3531,6 +3254,7 @@ fn queue_remote_send(
             process, ctx, node, control, message, connect, suspend, trap, None,
         )? {
             DistSendResult::Queued => RemoteSendOutcome::Sent,
+            DistSendResult::Yield => RemoteSendOutcome::Yield,
             DistSendResult::NotConnected => RemoteSendOutcome::NotConnected,
             DistSendResult::WouldSuspend => RemoteSendOutcome::WouldSuspend,
             DistSendResult::Continue(send_ctx) => RemoteSendOutcome::Continue(send_ctx),
@@ -4459,6 +4183,14 @@ fn with_dhandle_input<R>(
 
 fn owned(term: Term) -> Result<OwnedTerm, VmError> {
     to_owned(term).map_err(|_| badarg())
+}
+
+fn list_owned_len(term: &OwnedTerm) -> Option<usize> {
+    match term {
+        OwnedTerm::Nil => Some(0),
+        OwnedTerm::List { elems, tail } if **tail == OwnedTerm::Nil => Some(elems.len()),
+        _ => None,
+    }
 }
 
 fn tuple(process: &mut Process, values: Vec<Term>) -> Result<Term, VmError> {

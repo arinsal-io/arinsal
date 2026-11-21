@@ -174,6 +174,8 @@ pub(crate) fn encode_no_trap(
 /// gets when a send auto-connects it (dist.c erts_dsig_prepare).
 pub(crate) const DFLAG_PENDING_DFLAGS: u64 =
     DFLAG_DIST_MANDATORY | DFLAG_DIST_HOPEFULLY | DFLAG_PENDING_CONNECT;
+/// `DFLAG_SPAWN` in erts/emulator/beam/dist.h:64.
+pub(crate) const DFLAG_SPAWN: u64 = 1 << 32;
 
 impl NodeEntry {
     /// `dep->dflags`: the set-up connection's flags, else those of a pending connection.

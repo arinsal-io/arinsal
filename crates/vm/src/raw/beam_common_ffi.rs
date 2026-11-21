@@ -75,15 +75,7 @@ pub extern "C" fn erts_hibernate(c_p: *mut ProcessHeader, regs: *mut u64, arity:
     let Some(live_registers) = registers.x_reg_array.get(..arity) else {
         return;
     };
-    let current_mfa =
-        code_mfa(process.heap.abi.current as usize as u64).and_then(|(module, function, arity)| {
-            Some((
-                arinsal_term::global_atoms().text(module)?.to_owned(),
-                arinsal_term::global_atoms().text(function)?.to_owned(),
-                arity,
-            ))
-        });
-    crate::process::begin_hibernate(process, live_registers, true, current_mfa);
+    crate::process::begin_hibernate(process, live_registers, true);
 }
 
 /// Implements the x86 BeamAsm `apply` C ABI through the shared apply resolver.

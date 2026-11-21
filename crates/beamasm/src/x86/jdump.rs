@@ -230,10 +230,24 @@ pub(crate) fn generated_misc_emitters_dump() -> Option<String> {
 }
 
 /// An asmjit `# <specific-op>` header: the `opc[].name` comment `BeamModuleAssembler::emit`
-/// writes (letters, digits, underscore).
+/// writes. Interior `a.comment("done")` / `comment("get_tail")` / `comment("yield")` lines are
+/// the same `# word` shape but are not opcodes (erts/emulator/beam/jit/x86/instr_bs.cpp,
+/// instr_bif.cpp).
 pub(crate) fn is_op_header(line: &str) -> bool {
-    line.strip_prefix("# ").is_some_and(|name| {
-        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    let Some(name) = line.strip_prefix("# ") else {
+        return false;
+    };
+    specific_opc_names().contains(name)
+}
+
+/// `opc[].name` of the x86 JIT (`beam_opcodes.c`), including the operand-type suffix.
+fn specific_opc_names() -> &'static std::collections::HashSet<&'static str> {
+    static NAMES: OnceLock<std::collections::HashSet<&'static str>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        (0..arinsal_beamops::specific_op_count() as u16)
+            .filter_map(arinsal_beamops::specific_op_info)
+            .map(|op| op.name)
+            .collect()
     })
 }
 
@@ -698,6 +712,10 @@ pub(crate) fn erts_to_arinsal(line: &str) -> String {
     // A short jump to a local label: GNU `as` picks rel8 itself for a label in reach.
     if line.starts_with("short j") && !line.contains("global::") {
         line = line.trim_start_matches("short ").to_string();
+    } else if let Some(jcc) = line.strip_prefix("long j") {
+        // asmjit's `a.long_().jcc` dumps as `long jcc Lnnn`; GNU `as` has no `long` prefix.
+        // Port of the placeholder in dump_first_mismatch (same rewrite as `{disp32} jcc`).
+        line = format!("{{disp32}} j{jcc}");
     } else if line.starts_with('j')
         && !line.starts_with("jmp r")
         && (line.contains(" L") || line.contains(" label_") || line.contains('/'))
@@ -1510,6 +1528,43 @@ mod tests {
             0xf6, 0x03, 0x02, 0x0f, 0x85, 0x01, 0x00, 0x00, 0x00, 0x90, 0xc3,
         ];
         similar_asserts::assert_eq!(matches_with_global_jumps(&lines, &ours, &[]), Some(true));
+    }
+
+    #[test]
+    fn dump_functions_keeps_bs_interior_comments_in_the_op() {
+        let dump = "\
+# i_func_info_IaaI
+# m:f/0
+    nop
+# i_bs_match_fS
+    mov rax, 1
+# get_tail
+    mov rax, 2
+# i_bs_create_bin_jItd
+    mov rax, 3
+# done
+    mov rax, 4
+# i_move_sd
+    ret
+";
+        let functions = dump_functions(dump);
+        assert_eq!(functions.len(), 1);
+        let names: Vec<&str> = functions[0]
+            .ops
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        similar_asserts::assert_eq!(
+            names,
+            [
+                "i_func_info_IaaI",
+                "i_bs_match_fS",
+                "i_bs_create_bin_jItd",
+                "i_move_sd"
+            ]
+        );
+        similar_asserts::assert_eq!(functions[0].ops[1].1, ["mov rax, 1", "mov rax, 2"]);
+        similar_asserts::assert_eq!(functions[0].ops[2].1, ["mov rax, 3", "mov rax, 4"]);
     }
 
     #[test]

@@ -8,9 +8,6 @@ pub(crate) struct HibernateCont {
     pub stop: bool,
     /// elixir_loop1: `hibernate/0` resumes at its call site with the stack intact.
     pub resume_in_place: bool,
-    /// `Process.current` survives `i_hibernate/0` in erts; retain that MFA across the scheduler
-    /// handoff because Arinsal's interpreter position can point at its spawn trampoline.
-    pub current_mfa: Option<(String, String, u32)>,
 }
 
 /// Records the live arguments and scheduler handoff for `erts_hibernate`.
@@ -19,7 +16,6 @@ pub(crate) fn begin_hibernate(
     process: &mut Process,
     live_registers: &[arinsal_term::Term],
     resume_in_place: bool,
-    current_mfa: Option<(String, String, u32)>,
 ) {
     process.gc_live = live_registers.len();
     process.heap.abi.arity = live_registers.len() as u8;
@@ -29,7 +25,6 @@ pub(crate) fn begin_hibernate(
     process.cold_mut().hibernate = Some(HibernateCont {
         stop: true,
         resume_in_place,
-        current_mfa,
     });
     process.set_hibernate_sched(true);
 }

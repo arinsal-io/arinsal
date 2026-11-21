@@ -217,7 +217,7 @@ pub(super) fn slice_step(
         slice.phase = if at_beam_exit(process) {
             // process_main: `jmp c_p->i` enters beam_exit.
             let result = error_action_code(process, reg);
-            return slice_end(process, ctx, slice, result);
+            return SliceStep::End(slice_end(process, ctx, slice, result));
         } else if fast_entry_ok(process, ctx, slice.sys_task_run) {
             Phase::Fast { first: true }
         } else {
@@ -226,15 +226,17 @@ pub(super) fn slice_step(
     }
     if let Phase::Fast { .. } = slice.phase {
         match process_main_dispatch(process, ctx, reg, slice, native.take()) {
-            Some(SliceStep::End(result)) => return slice_end(process, ctx, slice, result),
+            Some(SliceStep::End(result)) => {
+                return SliceStep::End(slice_end(process, ctx, slice, result));
+            }
             Some(step) => return step,
             None => slice.phase = Phase::Full { first: true },
         }
     }
     match full_loop(process, ctx, reg, slice, native) {
-        Ok(SliceStep::End(result)) => slice_end(process, ctx, slice, result),
+        Ok(SliceStep::End(result)) => SliceStep::End(slice_end(process, ctx, slice, result)),
         Ok(step) => step,
-        Err(error) => slice_end(process, ctx, slice, Err(error)),
+        Err(error) => SliceStep::End(slice_end(process, ctx, slice, Err(error))),
     }
 }
 
@@ -644,7 +646,7 @@ fn slice_end(
     ctx: &mut RunCtx<'_, crate::Process>,
     slice: &mut Slice,
     result: Result<RunState, VmError>,
-) -> SliceStep {
+) -> Result<RunState, VmError> {
     let schedule_started = slice.schedule_started;
     // erts keeps a process whose middle queue holds unhandled signals (ERTS_PSFLG_SIG_Q)
     // scheduled for signal handling even when it waits (erl_process.c:10318-10351, with
@@ -714,7 +716,29 @@ fn slice_end(
             schedule_started.elapsed().as_nanos() as u64,
         );
     }
-    SliceStep::End(result)
+    result
+}
+
+/// The schedule-out of a slice whose native code went to `context_switch*` / `do_schedule`
+/// (x86 generated process_main), run by `erts_schedule` before its state transition: the
+/// native exit at `c_p->i`, then the outcome read from `p->state`.
+// Port of erts/emulator/beam/erl_process.c:9660-9760 (erts_schedule: the schedule-out of `p`,
+// schedule_out_process reading `p->state`), OTP-29.1.1.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn schedule_out_native(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    reg: &mut SchedulerRegisters,
+    mut slice: Slice,
+) -> Result<RunState, VmError> {
+    let pending = slice
+        .pending
+        .take()
+        .expect("a native schedule-out follows the entry the slice handed out");
+    let exit = arinsal_beamasm::ExitReason::Yield;
+    let result = crate::native_bridge::native_exit(process, reg, pending.entry, exit)
+        .and_then(|_| super::executor::do_schedule_outcome(ctx));
+    slice_end(process, ctx, &mut slice, result)
 }
 
 /// The `ERTS_PSFLG_RUNNING_SYS` part of a normal scheduler's `erts_schedule` schedule-in,

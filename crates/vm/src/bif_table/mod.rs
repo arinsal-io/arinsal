@@ -308,6 +308,53 @@ use crate::natives::{
 /// `yield_executor_bif` is the pointer until that BIF is moved to its erts file.
 pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> {
     let func = match (module, function, arity) {
+        // beam_debug.c
+        ("erts_debug", "breakpoint", 2) => {
+            bif!(crate::natives::erl_debugger::erts_debug_breakpoint_2)
+        }
+        // erl_debugger.c
+        ("erl_debugger", "supported", 0) => {
+            bif!(crate::natives::erl_debugger::erl_debugger_supported_0)
+        }
+        ("erl_debugger", "instrumentations", 0) => {
+            bif!(crate::natives::erl_debugger::erl_debugger_instrumentations_0)
+        }
+        ("erl_debugger", "toggle_instrumentations", 1) => {
+            bif!(crate::natives::erl_debugger::erl_debugger_toggle_instrumentations_1)
+        }
+        ("erl_debugger", "register", 1) => {
+            bif!(crate::natives::erl_debugger::erl_debugger_register_1)
+        }
+        ("erl_debugger", "unregister", 2) => {
+            bif!(crate::natives::erl_debugger::erl_debugger_unregister_2)
+        }
+        ("erl_debugger", "whereis", 0) => {
+            bif!(crate::natives::erl_debugger::erl_debugger_whereis_0)
+        }
+        ("erl_debugger", "breakpoint", 3) => {
+            bif!(crate::natives::erl_debugger::erl_debugger_breakpoint_3)
+        }
+        ("erl_debugger", "breakpoints", 1) => {
+            bif!(crate::natives::erl_debugger::erl_debugger_breakpoints_1)
+        }
+        ("erl_debugger", "breakpoints", 3) => {
+            bif!(crate::natives::erl_debugger::erl_debugger_breakpoints_3)
+        }
+        ("erl_debugger", "stack_frames", 2) => {
+            bif!(crate::natives::erl_debugger::erl_debugger_stack_frames_2)
+        }
+        ("erl_debugger", "peek_stack_frame_slot", 4) => {
+            bif!(crate::natives::erl_debugger::erl_debugger_peek_stack_frame_slot_4)
+        }
+        ("erl_debugger", "xregs_count", 1) => {
+            bif!(crate::natives::erl_debugger::erl_debugger_xregs_count_1)
+        }
+        ("erl_debugger", "peek_xreg", 3) => {
+            bif!(crate::natives::erl_debugger::erl_debugger_peek_xreg_3)
+        }
+        ("erts_internal", "notify_breakpoint_hit", 3) => {
+            bif!(crate::natives::erl_debugger::erts_internal_notify_breakpoint_hit_3)
+        }
         // erl_bif_re.c
         ("re", "run", 2) => bif!(erl_bif_re::re_run_2),
         ("re", "run", 3) => bif!(erl_bif_re::re_run_3),
@@ -809,6 +856,7 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
             bif!(crate::natives::sys::erase_persistent_terms_0)
         }
         // bif.c
+        ("erlang", "hibernate", 3) => bif!(crate::natives::bif::erlang_hibernate_3),
         ("erlang", "monitor", 2) => bif!(crate::natives::bif::monitor_2),
         ("erlang", "monitor", 3) => bif!(crate::natives::bif::monitor_3),
         ("erlang", "demonitor", 1) => bif!(crate::natives::bif::demonitor_1),
@@ -847,6 +895,9 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
         ("erlang", "pre_loaded", 0) => bif!(crate::natives::beam_bif_load::pre_loaded_0),
         ("erlang", "module_loaded", 1) => bif!(crate::natives::beam_bif_load::module_loaded_1),
         ("erlang", "check_old_code", 1) => bif!(crate::natives::beam_bif_load::check_old_code_1),
+        ("erlang", "call_on_load_function", 1) => {
+            bif!(crate::natives::beam_bif_load::call_on_load_function_1)
+        }
         ("erlang", "function_exported", 3) => bif!(crate::natives::bif::function_exported_3),
         ("erlang", "list_to_pid", 1) => bif!(crate::natives::bif::list_to_pid_1),
         ("erts_internal", "garbage_collect", 1) => {
@@ -984,6 +1035,9 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
             bif!(crate::natives::erl_process::erts_internal_request_system_task_4)
         }
         // dist.c
+        ("erts_internal", "dist_spawn_request", 4) => {
+            bif!(crate::natives::erl_bif_dist::erts_internal_dist_spawn_request_4)
+        }
         ("erlang", "nodes", 1) => bif!(crate::natives::node::nodes_1),
         ("erlang", "setnode", 2) => bif!(crate::natives::node::setnode_2),
         ("erlang", "monitor_node", 2) => bif!(crate::natives::node::monitor_node_2),
@@ -1683,10 +1737,7 @@ mod tests {
             assert!(super::is_body(expected));
             assert!(super::has_function(module, function, arity));
         }
-        assert!(
-            special("erlang", "call_on_load_function", 1).is_none(),
-            "call_on_load_function/1 is i_call_on_load_function, not a table body"
-        );
+        assert!(special("erlang", "call_on_load_function", 1).is_some());
     }
 
     #[test]

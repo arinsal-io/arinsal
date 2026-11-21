@@ -455,7 +455,8 @@ fn frame_in(
     let file_term = file.and_then(|file| file.file_term);
     let location =
         loc.and_then(|location| file_term.map(|file| (file, u64::from(location & 0x00ff_ffff))));
-    debug_assert_eq!(info.needed, if location.is_some() { 15 } else { 5 });
+    // erts `lookup_loc` sets `needed` from a non-zero `loc`, before fname resolution.
+    debug_assert_eq!(info.needed, if loc.is_some() { 15 } else { 5 });
     Some(NativeStackFrame {
         module_atom: function.module_atom,
         function_atom: function.function_atom,

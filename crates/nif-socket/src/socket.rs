@@ -642,43 +642,105 @@ fn tuple_ip(value: &O) -> Option<IpAddr> {
         _ => None,
     }
 }
-pub(super) fn to_addr(value: &O) -> Option<SocketAddr> {
-    // Port of erts/emulator/nifs/common/socket_util.c:484 (esock_decode_sockaddr), OTP-29.1.1.
-    let family = name(field(value, "family")?)?;
-    let unspecified = || match family {
-        "inet" => Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-        "inet6" => Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+/// `enif_get_int`.
+fn get_int(value: &O) -> Option<i32> {
+    number(value).and_then(|n| i32::try_from(n).ok())
+}
+
+/// `enif_get_uint`.
+fn get_uint(value: &O) -> Option<u32> {
+    number(value).and_then(|n| u32::try_from(n).ok())
+}
+
+/// `enif_get_ulong` for values that fit `i64` (ioctl request codes do).
+fn get_ulong(value: &O) -> Option<u64> {
+    number(value).and_then(|n| u64::try_from(n).ok())
+}
+
+/// Port of erts/emulator/nifs/common/socket_util.c:1769 (esock_decode_in_addr), OTP-29.1.1.
+fn decode_in_addr(value: &O) -> Option<Ipv4Addr> {
+    match value {
+        O::Atom(s) if s == "loopback" => Some(Ipv4Addr::LOCALHOST),
+        O::Atom(s) if s == "any" => Some(Ipv4Addr::UNSPECIFIED),
+        O::Atom(s) if s == "broadcast" => Some(Ipv4Addr::BROADCAST),
+        O::Tuple(parts) if parts.len() == 4 => {
+            let oct = |v: &O| {
+                let n = get_int(v)?;
+                (0..=255).contains(&n).then_some(n as u8)
+            };
+            Some(Ipv4Addr::new(
+                oct(&parts[0])?,
+                oct(&parts[1])?,
+                oct(&parts[2])?,
+                oct(&parts[3])?,
+            ))
+        }
         _ => None,
-    };
-    let addr = match field(value, "addr") {
-        None => unspecified()?,
-        Some(O::Atom(s)) if s == "any" => unspecified()?,
-        Some(O::Atom(s)) if s == "loopback" => match family {
-            "inet" => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            "inet6" => IpAddr::V6(Ipv6Addr::LOCALHOST),
-            _ => return None,
-        },
-        Some(O::Atom(s)) if s == "broadcast" && family == "inet" => IpAddr::V4(Ipv4Addr::BROADCAST),
-        Some(value) => tuple_ip(value)?,
-    };
-    let port = match field(value, "port") {
-        Some(value) => u16_value(value)?,
-        None => 0,
-    };
-    match (family, addr) {
-        ("inet", IpAddr::V4(ip)) => Some(SocketAddr::new(ip.into(), port)),
-        ("inet6", IpAddr::V6(ip)) => Some(SocketAddr::V6(SocketAddrV6::new(
-            ip,
-            port,
-            match field(value, "flowinfo") {
-                Some(v) => u32::try_from(number(v)?).ok()?,
-                None => 0,
-            },
-            match field(value, "scope_id") {
-                Some(v) => u32::try_from(number(v)?).ok()?,
-                None => 0,
-            },
-        ))),
+    }
+}
+
+/// Port of erts/emulator/nifs/common/socket_util.c:1881 (esock_decode_in6_addr), OTP-29.1.1.
+fn decode_in6_addr(value: &O) -> Option<Ipv6Addr> {
+    match value {
+        O::Atom(s) if s == "loopback" => Some(Ipv6Addr::LOCALHOST),
+        O::Atom(s) if s == "any" => Some(Ipv6Addr::UNSPECIFIED),
+        O::Tuple(parts) if parts.len() == 8 => {
+            let seg = |v: &O| {
+                let n = get_int(v)?;
+                (0..=65535).contains(&n).then_some(n as u16)
+            };
+            Some(Ipv6Addr::new(
+                seg(&parts[0])?,
+                seg(&parts[1])?,
+                seg(&parts[2])?,
+                seg(&parts[3])?,
+                seg(&parts[4])?,
+                seg(&parts[5])?,
+                seg(&parts[6])?,
+                seg(&parts[7])?,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Port of erts/emulator/nifs/common/socket_util.c:2163 (esock_decode_domain), OTP-29.1.1.
+enum DomainDecode {
+    Inet,
+    Inet6,
+    Local,
+    Unspec,
+    Native(i32),
+}
+
+fn decode_domain(value: &O) -> Option<DomainDecode> {
+    match name(value) {
+        Some("inet") => Some(DomainDecode::Inet),
+        Some("inet6") => Some(DomainDecode::Inet6),
+        Some("local") => Some(DomainDecode::Local),
+        Some("unspec") => Some(DomainDecode::Unspec),
+        _ => Some(DomainDecode::Native(get_int(value)?)),
+    }
+}
+
+/// Port of erts/emulator/nifs/common/socket_util.c:484 (esock_decode_sockaddr) for
+/// `AF_INET` / `AF_INET6`, OTP-29.1.1. `port` is `GET_INT` then `htons` (truncates to u16).
+pub(super) fn to_addr(value: &O) -> Option<SocketAddr> {
+    match decode_domain(field(value, "family")?)? {
+        DomainDecode::Inet => {
+            let port = get_int(field(value, "port")?)? as u16;
+            let ip = decode_in_addr(field(value, "addr")?)?;
+            Some(SocketAddr::new(ip.into(), port))
+        }
+        DomainDecode::Inet6 => {
+            let port = get_int(field(value, "port")?)? as u16;
+            let flowinfo = get_uint(field(value, "flowinfo")?)?;
+            let scope_id = get_uint(field(value, "scope_id")?)?;
+            let ip = decode_in6_addr(field(value, "addr")?)?;
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                ip, port, flowinfo, scope_id,
+            )))
+        }
         _ => None,
     }
 }
@@ -704,14 +766,28 @@ pub(super) fn from_addr(addr: SocketAddr) -> O {
         ]),
     }
 }
+/// Port of erts/emulator/nifs/common/socket_util.c:484 (esock_decode_sockaddr), OTP-29.1.1.
 fn to_sock_addr(value: &O) -> Option<SockAddr> {
-    if name(field(value, "family")?) == Some("local") {
-        let O::Binary(bytes) = field(value, "path")? else {
-            return None;
-        };
-        SockAddr::unix(std::path::Path::new(std::ffi::OsStr::from_bytes(bytes))).ok()
-    } else {
-        to_addr(value).map(SockAddr::from)
+    match decode_domain(field(value, "family")?)? {
+        DomainDecode::Local => {
+            let O::Binary(bytes) = field(value, "path")? else {
+                return None;
+            };
+            raw::decode_sockaddr_un(bytes)
+        }
+        DomainDecode::Unspec => {
+            let O::Binary(bytes) = field(value, "addr")? else {
+                return None;
+            };
+            raw::decode_sockaddr_native(libc::AF_UNSPEC, bytes)
+        }
+        DomainDecode::Native(family) => {
+            let O::Binary(bytes) = field(value, "addr")? else {
+                return None;
+            };
+            raw::decode_sockaddr_native(family, bytes)
+        }
+        DomainDecode::Inet | DomainDecode::Inet6 => to_addr(value).map(SockAddr::from),
     }
 }
 fn from_sock_addr(value: &SockAddr) -> Option<O> {
@@ -2730,9 +2806,7 @@ fn ioctl_gifconf(request: u64, call: &dyn Fn(u64, *mut libc::c_void) -> io::Resu
 // erts/emulator/nifs/unix/unix_socket_syncio.c:5364,5431,5540 (essio_ioctl2/3/4), OTP-29.1.1.
 fn ioctl(args: &[O]) -> Result<O, BifError> {
     let h = handle(&args[0])?;
-    let request = number(&args[1])
-        .and_then(|n| u64::try_from(n).ok())
-        .ok_or(BifError::BADARG)?;
+    let request = get_ulong(&args[1]).ok_or(BifError::BADARG)?;
     let st = h.lock_read();
     let Some(fd) = st.open_sock(st.read_state()) else {
         return Ok(error("closed"));
@@ -3322,7 +3396,7 @@ mod tests {
         ))
     }
     fn addr(family: &str, port: i64) -> O {
-        map(&[
+        let mut entries = vec![
             ("family", atom(family)),
             (
                 "addr",
@@ -3342,7 +3416,12 @@ mod tests {
                 },
             ),
             ("port", O::Int(port)),
-        ])
+        ];
+        if family == "inet6" {
+            entries.push(("flowinfo", O::Int(0)));
+            entries.push(("scope_id", O::Int(0)));
+        }
+        map(&entries)
     }
     fn io_round_trip(family: &str) {
         let listener = open_socket(family, "stream", 6);
@@ -5129,17 +5208,38 @@ mod tests {
         let expected = arinsal_etf::decode(&std::fs::read(&path).unwrap()).unwrap();
         std::fs::remove_file(path).unwrap();
         let input = [
-            map(&[("family", atom("inet")), ("addr", atom("any"))]),
-            map(&[("family", atom("inet")), ("addr", atom("loopback"))]),
+            map(&[
+                ("family", atom("inet")),
+                ("addr", atom("any")),
+                ("port", O::Int(0)),
+            ]),
+            map(&[
+                ("family", atom("inet")),
+                ("addr", atom("loopback")),
+                ("port", O::Int(0)),
+            ]),
             map(&[
                 ("family", atom("inet")),
                 (
                     "addr",
                     O::tuple(vec![O::Int(127), O::Int(0), O::Int(0), O::Int(1)]),
                 ),
+                ("port", O::Int(0)),
             ]),
-            map(&[("family", atom("inet6")), ("addr", atom("any"))]),
-            map(&[("family", atom("inet6")), ("addr", atom("loopback"))]),
+            map(&[
+                ("family", atom("inet6")),
+                ("addr", atom("any")),
+                ("port", O::Int(0)),
+                ("flowinfo", O::Int(0)),
+                ("scope_id", O::Int(0)),
+            ]),
+            map(&[
+                ("family", atom("inet6")),
+                ("addr", atom("loopback")),
+                ("port", O::Int(0)),
+                ("flowinfo", O::Int(0)),
+                ("scope_id", O::Int(0)),
+            ]),
             map(&[
                 ("family", atom("inet6")),
                 (
@@ -5155,6 +5255,9 @@ mod tests {
                         O::Int(1),
                     ]),
                 ),
+                ("port", O::Int(0)),
+                ("flowinfo", O::Int(0)),
+                ("scope_id", O::Int(0)),
             ]),
         ];
         for (address, expected) in input.iter().zip(list(&expected).unwrap()) {
