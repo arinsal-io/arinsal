@@ -557,9 +557,8 @@ pub(super) fn materialize(p: &mut Process, trace: Term) -> Result<Term, VmError>
     if empty_trace_class(trace).is_some() {
         return Ok(Term::NIL);
     }
-    if let Some(args) = stacktrace::raised_args(trace) {
-        return Ok(args);
-    }
+    // `build_stacktrace` returns the supplied args of a raised (negative bignum) trace itself,
+    // as erts does after `is_raised_exc`.
     // The saved trace stays behind the term: the same one can be rebuilt by a later raise.
     // A plain raw bignum is built from one temporary frame array and one heap block.
     stacktrace::build_stacktrace(p, trace)

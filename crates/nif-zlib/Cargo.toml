@@ -18,4 +18,5 @@ zstd-sys = { version = "=2.1.0", default-features = false, features = ["experime
 [dev-dependencies]
 arinsal-difftest.workspace = true
 arinsal-etf.workspace = true
+arinsal-vm = { path = "../vm" }
 similar-asserts = "2"

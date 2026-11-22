@@ -1,10 +1,83 @@
 //! Checked raw-term access needed by native BIF bodies.
 //!
-//! Port of erts/emulator/beam/erl_term.h (typed term accessors), OTP-29.1.1. Heap terms passed
+//! Port of erts/emulator/beam/erl_term.h (typed term accessors) and
+//! erts/emulator/beam/erl_bif_lists.c (append/reverse heap loops), OTP-29.1.1. Heap terms passed
 //! here are live in the running process and stay unmoved until the accessor returns.
 
-use arinsal_term::Term;
+use arinsal_term::{Term, raw::Cons};
 use num_bigint::BigInt;
+
+/// `lists_append_onheap` / `lists_append_alloc`: copy one bounded list chunk and advance
+/// `result_cdr` exactly as the C loop does.
+// Port of erts/emulator/beam/erl_bif_lists.c (lists_append_onheap, lists_append_alloc), OTP-29.1.1.
+pub(crate) fn append_copy_cells(
+    result_cdr: &mut usize,
+    iterator: &mut Term,
+    destination: *mut u64,
+    max_cells: usize,
+) -> usize {
+    // SAFETY: callers pass a live HAlloc region or a bounded unused process-heap window with
+    // at least `2 * max_cells` words; `result_cdr` points to the result field or a CDR slot
+    // already allocated by this BIF. The source list remains live for the duration of the call.
+    let end = unsafe { destination.add(max_cells * 2) };
+    let mut alloc_top = destination;
+    let mut copied = 0;
+    while alloc_top < end {
+        let Ok(cons) = Cons::try_from(*iterator) else {
+            break;
+        };
+        let head = cons.head();
+        let next = cons.tail();
+        // SAFETY: the span and open result CDR are covered by the function contract above.
+        unsafe {
+            (*(*result_cdr as *mut u64)) = alloc_top as u64 | 1;
+            *result_cdr = alloc_top.add(1) as usize;
+            alloc_top.write(head.tagged_word());
+            alloc_top = alloc_top.add(2);
+        }
+        *iterator = next;
+        copied += 1;
+    }
+    copied
+}
+
+/// Terminate the partial list or attach its final tail through the current `result_cdr`.
+// Port of erts/emulator/beam/erl_bif_lists.c (lists_append_onheap, lists_append_alloc), OTP-29.1.1.
+pub(crate) fn append_finish(result_cdr: &mut usize, tail: Term) {
+    // SAFETY: `result_cdr` points to the result field or a CDR slot in the live partial list.
+    unsafe { (*(*result_cdr as *mut u64)) = tail.tagged_word() };
+}
+
+/// Copy a bounded chunk of the input list onto the reverse tail.
+// Port of erts/emulator/beam/erl_bif_lists.c (lists_reverse_onheap, lists_reverse_alloc), OTP-29.1.1.
+pub(crate) fn lists_reverse_copy(
+    mut list: Term,
+    mut tail: u64,
+    destination: *mut u64,
+    max_cells: usize,
+) -> (Term, u64, usize) {
+    // SAFETY: callers pass a live HAlloc region or an unused process-heap window with at least
+    // `2 * max_cells` words. The source list and tail remain live and unmoved during the copy.
+    let end = unsafe { destination.add(max_cells * 2) };
+    let mut alloc_top = destination;
+    let mut copied = 0;
+    while alloc_top < end {
+        let Ok(cons) = Cons::try_from(list) else {
+            break;
+        };
+        let head = cons.head();
+        list = cons.tail();
+        // SAFETY: `alloc_top` and its second word lie in the reserved destination span.
+        unsafe {
+            alloc_top.write(head.tagged_word());
+            alloc_top.add(1).write(tail);
+            tail = (alloc_top as u64) | 1;
+            alloc_top = alloc_top.add(2);
+        }
+        copied += 1;
+    }
+    (list, tail, copied)
+}
 
 /// Read an Erlang term pointer passed through the NIF C ABI.
 pub(crate) fn nif_term(term: *const Term) -> Option<Term> {

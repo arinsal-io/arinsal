@@ -7,6 +7,7 @@ use arinsal_term::{ProcessHeap, Term, from_owned, to_owned};
 use std::process::Command;
 
 fn library() -> &'static NifLibrary {
+    arinsal_vm::ensure_nif_exports();
     static LIBRARY: OnceLock<NifLibrary> = OnceLock::new();
     LIBRARY.get_or_init(|| {
         let image =

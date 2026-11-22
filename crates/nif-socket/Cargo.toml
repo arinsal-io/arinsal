@@ -23,4 +23,5 @@ socket2 = { version = "0.6.0", features = ["all"] }
 
 [dev-dependencies]
 arinsal-difftest.workspace = true
+arinsal-vm = { path = "../vm" }
 similar-asserts = "2"

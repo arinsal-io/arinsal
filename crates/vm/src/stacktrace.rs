@@ -859,15 +859,16 @@ fn digits_in_area(digits: &[u64], in_native: &impl Fn(usize) -> bool) -> bool {
         .any(|word| in_area(*word))
 }
 
+/// `tuple_val(exc)[1..3]` of `get_trace_from_exc`, `get_args_from_exc` and
+/// `get_error_info_from_exc`: the three fields read in place, nothing copied.
+// Port of erts/emulator/beam/beam_common.c:1075-1115 (get_trace_from_exc and friends),
+// OTP-29.1.1.
 fn ftrace_parts(term: Term) -> Option<(Term, Term, Term)> {
-    let fields = arinsal_term::term_sequence_small(term)?;
-    (fields.len() == 3).then_some((fields[0], fields[1], fields[2]))
-}
-
-/// Args carried by the negative StackTrace used for an explicit `raise/3` trace.
-pub(super) fn raised_args(term: Term) -> Option<Term> {
-    let (stack, args, _) = ftrace_parts(term)?;
-    stack.is_negative_bignum().then_some(args)
+    let tuple = arinsal_term::raw::Tuple::try_from(term).ok()?;
+    if tuple.arity() != 3 {
+        return None;
+    }
+    Some((tuple.get(0)?, tuple.get(1)?, tuple.get(2)?))
 }
 
 /// True when `term` is a saved raw trace.
@@ -971,7 +972,9 @@ fn lookup_function_info(p: &Process, pc: usize) -> FunctionInfo {
         return FunctionInfo::empty();
     }
     let frame = if let Some(runtime) = p.runtime {
-        runtime.with_active_code(|ranges, _| crate::native_bridge::stack_frame_in(Some(ranges), pc))
+        runtime.code_indexes().with_active_code_ranges(|ranges| {
+            crate::native_bridge::stack_frame_in(Some(ranges), pc)
+        })
     } else {
         crate::native_bridge::stack_frame_in(None, pc)
     };
@@ -1108,18 +1111,8 @@ pub(super) fn build_stacktrace(p: &mut Process, exc: Term) -> Result<Term, VmErr
         }
     }
     let mut heap = TraceHeap::with_block(&mut p.heap, heap_size);
-    let mut res = Term::NIL;
-    for info in stk.as_slice().iter().rev() {
-        let mfa = erts_build_mfa_item(
-            &mut heap,
-            info,
-            Term::atom(arinsal_term::atoms::TRUE),
-            Term::NIL,
-        )?;
-        res = TermBuilder::new(&mut heap)
-            .cons(mfa, res)
-            .map_err(|error| VmError::Unsupported(format!("stacktrace {error:?}")))?;
-    }
+    // `erts_build_mfa_item(stkp, hp, am_true, &mfa, NIL)` and its `CONS`, one frame at a time.
+    let mut res = cons_process_info_frames(&mut heap, stk.as_slice(), Term::NIL)?;
     if fi.present {
         let mfa = erts_build_mfa_item(&mut heap, &fi, args, error_info)?;
         res = TermBuilder::new(&mut heap)
@@ -1186,17 +1179,18 @@ fn erts_build_stacktrace(
         return Ok(list);
     }
     if let Some(heap) = temporary_heap {
-        return cons_process_info_frames(heap, stk.as_slice());
+        return cons_process_info_frames(heap, stk.as_slice(), Term::NIL);
     }
     let mut heap = TraceHeap::with_block(&mut p.heap, heap_size);
-    cons_process_info_frames(&mut heap, stk.as_slice())
+    cons_process_info_frames(&mut heap, stk.as_slice(), Term::NIL)
 }
 
+/// Conses the frames of `stk`, last to first, onto `list`.
 fn cons_process_info_frames(
     heap: &mut impl HeapAlloc,
     stk: &[FunctionInfo],
+    mut list: Term,
 ) -> Result<Term, VmError> {
-    let mut list = Term::NIL;
     let file_atom = Term::atom(trace_atoms().file);
     let line_atom = Term::atom(trace_atoms().line);
     let mut builder = TermBuilder::new(heap);

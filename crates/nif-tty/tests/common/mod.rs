@@ -14,6 +14,7 @@ pub struct Badarg;
 
 /// The loaded static `prim_tty` library.
 pub fn library() -> &'static NifLibrary {
+    arinsal_vm::ensure_nif_exports();
     static LIBRARY: OnceLock<NifLibrary> = OnceLock::new();
     LIBRARY.get_or_init(|| {
         let image = arinsal_nif::static_nif_image(arinsal_nif_tty::prim_tty_nif_init(), "prim_tty")

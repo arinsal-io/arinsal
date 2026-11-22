@@ -10,8 +10,8 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_bifs::ProcessHeapHandle;
 use arinsal_term::raw::{Cons, Tuple, UninitTermArray};
 use arinsal_term::{
-    ConsHeapBuilder, ConsHeapChain, ConsHeapSegment, MagicBin, Term, TermBuilder, TermError, atoms,
-    exact_eq_after_word_mismatch, loose_eq,
+    ConsHeapChain, MagicBin, Term, TermBuilder, TermError, atoms, exact_eq_after_word_mismatch,
+    loose_eq,
 };
 
 /// `sizeof(ErtsAppendContext)` on a 64-bit build.
@@ -92,30 +92,31 @@ where
         })
 }
 
-/// The native context has the same fields and size as `ErtsAppendContext`.
+/// `ErtsAppendContext`; `result_cdr` stores the address of its current tail slot.
 // Port of erts/emulator/beam/erl_bif_lists.c (ErtsAppendContext), OTP-29.1.1.
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct AppendContext {
     lhs_original: Term,
     rhs_original: Term,
     iterator: Term,
-    result: ConsHeapChain,
+    result: Term,
+    result_cdr: usize,
 }
 
 impl AppendContext {
-    fn new(lhs: Term, rhs: Term) -> Self {
+    fn new() -> Self {
         Self {
-            lhs_original: lhs,
-            rhs_original: rhs,
-            iterator: lhs,
-            result: ConsHeapChain::new(),
+            lhs_original: Term::NIL,
+            rhs_original: Term::NIL,
+            iterator: Term::NIL,
+            result: Term::NIL,
+            result_cdr: 0,
         }
     }
 }
 
-#[inline(always)]
-fn append_result(context: &mut AppendContext, tail: Term) -> Term {
-    std::mem::replace(&mut context.result, ConsHeapChain::new()).finish(tail)
-}
+const _: () = assert!(std::mem::size_of::<AppendContext>() == ERTS_APPEND_CONTEXT_SIZE);
 
 /// `erlang:'++'/2`.
 // Port of erts/emulator/beam/erl_bif_lists.c (ebif_plusplus_2), OTP-29.1.1.
@@ -142,12 +143,14 @@ fn append(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_number: usize) -> 
     }
     if is_list(lhs) {
         // The context starts on the stack in the hope that the call does not trap.
-        let mut context = AppendContext::new(lhs, rhs);
-        return match append_continue(process, &mut context) {
-            Ok(Some(value)) => crate::native_hooks::raw(value),
-            Ok(None) => append_trap(c_p, i, process, context, bif_number),
-            Err(TermError::BadArg) => bif_badarg(c_p),
-            Err(_) => bif_system_limit(c_p),
+        let mut context = AppendContext::new();
+        let result = append_start(process, lhs, rhs, &mut context);
+        return if result == 0 {
+            append_trap(c_p, i, process, &context, bif_number)
+        } else if result < 0 {
+            bif_badarg(c_p)
+        } else {
+            crate::native_hooks::raw(context.result)
         };
     }
     append_resume(c_p, reg, i, process, lhs, bif_number)
@@ -167,32 +170,29 @@ fn append_resume(
     let resumed = lhs.with_magic_payload_mut::<TrapContext<AppendContext>, _>(|context| {
         let context = &mut context.0;
         let originals = (context.lhs_original, context.rhs_original);
-        (append_continue(process, context), originals)
+        let result = append_continue(process, context);
+        (result, originals, context.result)
     });
-    let Some((result, (lhs_original, rhs_original))) = resumed else {
+    let Some((result, (lhs_original, rhs_original), value)) = resumed else {
         return bif_badarg(c_p);
     };
     match result {
-        Ok(Some(value)) => {
+        1 => {
             process.set_gc_enabled(true);
             crate::native_hooks::raw(value)
         }
-        Ok(None) => {
+        0 => {
             let trap = bif_trap(
                 crate::bif_table::trap_export(bif_number),
                 vec![lhs, Term::NIL],
             );
             bif_ret(c_p, i, Err(trap))
         }
-        Err(TermError::BadArg) => {
+        _ => {
             process.set_gc_enabled(true);
             crate::bif_table::set_bif_arg(reg, 0, lhs_original);
             crate::bif_table::set_bif_arg(reg, 1, rhs_original);
             bif_badarg(c_p)
-        }
-        Err(_) => {
-            process.set_gc_enabled(true);
-            bif_system_limit(c_p)
         }
     }
 }
@@ -205,10 +205,10 @@ fn append_trap(
     c_p: *mut ProcessHeader,
     i: u64,
     process: &mut crate::Process,
-    context: AppendContext,
+    context: &AppendContext,
     bif_number: usize,
 ) -> u64 {
-    let state_mref = match create_trap_state(process, context, ERTS_APPEND_CONTEXT_SIZE) {
+    let state_mref = match create_append_trap_state(process, context) {
         Ok(state_mref) => state_mref,
         Err(error) => return bif_ret(c_p, i, Err(error)),
     };
@@ -220,13 +220,48 @@ fn append_trap(
     bif_ret(c_p, i, Err(trap))
 }
 
+/// Copy `ErtsAppendContext` into the magic binary and rebase its self-referential result slot.
+// Port of erts/emulator/beam/erl_bif_lists.c (append_create_trap_state), OTP-29.1.1.
+fn create_append_trap_state(
+    process: &mut crate::Process,
+    context: &AppendContext,
+) -> Result<Term, VmError> {
+    let stack_result = std::ptr::addr_of!(context.result) as usize;
+    let state = create_trap_state(process, *context, ERTS_APPEND_CONTEXT_SIZE)?;
+    let rebased = state.with_magic_payload_mut::<TrapContext<AppendContext>, _>(|payload| {
+        if payload.0.result_cdr == stack_result {
+            payload.0.result_cdr = std::ptr::addr_of_mut!(payload.0.result) as usize;
+        }
+    });
+    if rebased.is_none() {
+        return Err(VmError::Trap(crate::exceptions::Trap::error(Term::atom(
+            atoms::SYSTEM_LIMIT,
+        ))));
+    }
+    Ok(state)
+}
+
+/// Initialize the stack context and continue the append.
+// Port of erts/emulator/beam/erl_bif_lists.c (append_start), OTP-29.1.1.
+#[inline(always)]
+fn append_start(
+    process: &mut crate::Process,
+    lhs: Term,
+    rhs: Term,
+    context: &mut AppendContext,
+) -> i32 {
+    context.lhs_original = lhs;
+    context.rhs_original = rhs;
+    context.result_cdr = std::ptr::addr_of_mut!(context.result) as usize;
+    context.result = Term::NIL;
+    context.iterator = lhs;
+    append_continue(process, context)
+}
+
 /// `append_continue`: nil-RHS scan, young-heap copy, or exact alloc chunk.
 // Port of erts/emulator/beam/erl_bif_lists.c (append_continue), OTP-29.1.1.
 #[inline(always)]
-fn append_continue(
-    process: &mut crate::Process,
-    context: &mut AppendContext,
-) -> Result<Option<Term>, TermError> {
+fn append_continue(process: &mut crate::Process, context: &mut AppendContext) -> i32 {
     // Fast lane when the rhs is nil: return lhs.
     if context.rhs_original == Term::NIL {
         return append_empty_rhs(process, context);
@@ -239,10 +274,7 @@ fn append_continue(
 /// Walk `lhs` to check that it is a proper list; the result is `lhs` itself.
 // Port of erts/emulator/beam/erl_bif_lists.c (append_empty_rhs), OTP-29.1.1.
 #[inline(never)]
-fn append_empty_rhs(
-    process: &mut crate::Process,
-    context: &mut AppendContext,
-) -> Result<Option<Term>, TermError> {
+fn append_empty_rhs(process: &mut crate::Process, context: &mut AppendContext) -> i32 {
     let budget = bif_reds_left(process).saturating_mul(APPEND_EMPTY_PER_RED);
     let mut count = 0;
     while count < budget {
@@ -254,21 +286,19 @@ fn append_empty_rhs(
     }
     bump_reds(process, count / APPEND_EMPTY_PER_RED);
     if context.iterator == Term::NIL {
-        return Ok(Some(context.lhs_original));
+        context.result = context.lhs_original;
+        return 1;
     }
     if !is_list(context.iterator) {
-        return Err(TermError::BadArg);
+        return -1;
     }
-    Ok(None)
+    0
 }
 
 /// Copy `lhs` into `[HEAP_TOP, HEAP_LIMIT - 2)` for at most the cells the reductions allow.
 // Port of erts/emulator/beam/erl_bif_lists.c (lists_append_onheap), OTP-29.1.1.
 #[inline(always)]
-fn lists_append_onheap(
-    process: &mut crate::Process,
-    context: &mut AppendContext,
-) -> Result<Option<Term>, TermError> {
+fn lists_append_onheap(process: &mut crate::Process, context: &mut AppendContext) -> i32 {
     let max_cells = bif_reds_left(process).saturating_mul(APPEND_ONHEAP_PER_RED);
     // The window is `[HEAP_TOP, HEAP_LIMIT)`: its length is `HeapWordsLeft(p)`.
     let Some(window) = process
@@ -280,44 +310,37 @@ fn lists_append_onheap(
     };
     // alloc_end = MIN(alloc_top + 2 * cells_left, HEAP_LIMIT - 2); each CDR names the next cell.
     let onheap_max = max_cells.min(window.len().saturating_sub(2) / 2);
-    let cells = &mut window.as_chunks_mut::<2>().0[..onheap_max];
-    let mut count = 0;
-    for cell in cells.iter_mut() {
-        let Some((head, tail)) = cons_cell(context.iterator) else {
-            break;
-        };
-        cell[0] = head.tagged_word();
-        cell[1] = (cell.as_ptr() as u64).wrapping_add(16) | 1;
-        context.iterator = tail;
-        count += 1;
-    }
-    if let Some(segment) = ConsHeapSegment::from_window_cells(&mut cells[..count]) {
-        context.result.append_segment(segment);
-    }
+    let count = crate::natives::raw::append_copy_cells(
+        &mut context.result_cdr,
+        &mut context.iterator,
+        window.as_mut_ptr(),
+        onheap_max,
+    );
     process.heap.commit_window(count * 2);
     let cells_left = max_cells.saturating_sub(count);
     bump_reds(process, count / APPEND_ONHEAP_PER_RED);
     if context.iterator == Term::NIL {
-        return Ok(Some(append_result(context, context.rhs_original)));
+        crate::natives::raw::append_finish(&mut context.result_cdr, context.rhs_original);
+        if context.rhs_original == Term::NIL {
+            context.result = context.lhs_original;
+        }
+        return 1;
     }
     if !is_list(context.iterator) {
-        context.result.suspend();
-        return Err(TermError::BadArg);
+        crate::natives::raw::append_finish(&mut context.result_cdr, Term::NIL);
+        return -1;
     }
     if cells_left > APPEND_ONHEAP_PER_RED {
         return lists_append_alloc(process, context);
     }
-    context.result.suspend();
-    Ok(None)
+    crate::natives::raw::append_finish(&mut context.result_cdr, Term::NIL);
+    0
 }
 
 /// Count the cells the reductions allow, then copy them into one `HAlloc`.
 // Port of erts/emulator/beam/erl_bif_lists.c (lists_append_alloc), OTP-29.1.1.
 #[inline(never)]
-fn lists_append_alloc(
-    process: &mut crate::Process,
-    context: &mut AppendContext,
-) -> Result<Option<Term>, TermError> {
+fn lists_append_alloc(process: &mut crate::Process, context: &mut AppendContext) -> i32 {
     let max_cells = bif_reds_left(process).saturating_mul(APPEND_ALLOC_PER_RED);
     let mut lookahead = context.iterator;
     let mut count = 0;
@@ -330,25 +353,26 @@ fn lists_append_alloc(
     }
     bump_reds(process, count / APPEND_ALLOC_PER_RED);
     if lookahead != Term::NIL && !is_list(lookahead) {
-        context.result.suspend();
-        return Err(TermError::BadArg);
+        crate::natives::raw::append_finish(&mut context.result_cdr, Term::NIL);
+        return -1;
     }
 
-    let mut heap = ProcessHeapHandle(&mut process.heap);
-    let mut builder = ConsHeapBuilder::new(&mut heap, count)?;
-    for _ in 0..count {
-        let (head, tail) = cons_cell(context.iterator).ok_or(TermError::BadArg)?;
-        builder.push(head)?;
-        context.iterator = tail;
-    }
-    if let Some(segment) = builder.finish_open() {
-        context.result.append_segment(segment);
-    }
+    let allocation = process.heap.alloc_halloc(count * 2);
+    crate::natives::raw::append_copy_cells(
+        &mut context.result_cdr,
+        &mut context.iterator,
+        allocation,
+        count,
+    );
     if context.iterator == Term::NIL {
-        Ok(Some(append_result(context, context.rhs_original)))
+        crate::natives::raw::append_finish(&mut context.result_cdr, context.rhs_original);
+        if context.rhs_original == Term::NIL {
+            context.result = context.lhs_original;
+        }
+        1
     } else {
-        context.result.suspend();
-        Ok(None)
+        crate::natives::raw::append_finish(&mut context.result_cdr, Term::NIL);
+        0
     }
 }
 
@@ -855,21 +879,14 @@ fn lists_reverse_onheap(
     };
     // alloc_end = MIN(alloc_top + 2 * cells_left, HEAP_LIMIT - 2).
     let available = max_cells.min(window.len().saturating_sub(2) / 2);
-    let mut tail_bits = tail.tagged_word();
-    let mut cells = 0usize;
-    for cell in &mut window.as_chunks_mut::<2>().0[..available] {
-        let Some((head, next)) = cons_cell(list) else {
-            break;
-        };
-        cell[0] = head.tagged_word();
-        cell[1] = tail_bits;
-        tail_bits = cell.as_ptr() as u64 | 1;
-        list = next;
-        cells += 1;
-    }
-    if cells != 0 {
-        tail = process.heap.window_list_term((cells - 1) * 2);
-    }
+    let (remaining, reversed, cells) = crate::natives::raw::lists_reverse_copy(
+        list,
+        tail.tagged_word(),
+        window.as_mut_ptr(),
+        available,
+    );
+    list = remaining;
+    tail = crate::native_hooks::from_raw(reversed);
     process.heap.commit_window(cells * 2);
     let cells_left = max_cells.saturating_sub(cells);
     bump_reds(process, cells / REVERSE_ONHEAP_PER_RED);
@@ -910,29 +927,11 @@ fn lists_reverse_alloc(
     if lookahead != Term::NIL && !is_list(lookahead) {
         return bif_badarg(c_p);
     }
-    let built = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .reserve_cons_list(cells)
-        .and_then(|builder| {
-            let mut values = list;
-            let reversed = builder.prepend_exact_with_tail(
-                std::iter::from_fn(|| {
-                    let (head, next) = cons_cell(values)?;
-                    values = next;
-                    Some(head)
-                })
-                .take(cells),
-                tail,
-            )?;
-            Ok((reversed, values))
-        });
-    match built {
-        Ok((reversed, rest)) => {
-            tail = reversed;
-            list = rest;
-        }
-        Err(TermError::BadArg) => return bif_badarg(c_p),
-        Err(_) => return bif_system_limit(c_p),
-    }
+    let allocation = process.heap.alloc_halloc(cells * 2);
+    let (remaining, reversed, _) =
+        crate::natives::raw::lists_reverse_copy(list, tail.tagged_word(), allocation, cells);
+    list = remaining;
+    tail = crate::native_hooks::from_raw(reversed);
     if list == Term::NIL {
         return crate::native_hooks::raw(tail);
     }

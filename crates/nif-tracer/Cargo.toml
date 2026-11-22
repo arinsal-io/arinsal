@@ -14,4 +14,5 @@ arinsal-nif.workspace = true
 arinsal-term.workspace = true
 
 [dev-dependencies]
+arinsal-vm = { path = "../vm" }
 similar-asserts = "2"

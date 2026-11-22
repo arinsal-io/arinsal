@@ -2491,6 +2491,18 @@ impl ProcessHeap {
     pub fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
         self.alloc_halloc_with_extra(words, 0)
     }
+    /// Build a two-element tuple with the process-heap `HAlloc(3)` path.
+    ///
+    /// Port of `HAlloc` in erts/emulator/beam/erl_vm.h and `TUPLE2` in
+    /// erts/emulator/beam/erl_term.h, OTP-29.1.1.
+    #[inline(always)]
+    pub fn halloc_tuple2(&mut self, first: Term, second: Term) -> Term {
+        let hp = self.alloc_halloc(3);
+        store(hp, (2 << 6) | ARITY);
+        store(hp.wrapping_add(1), first.bits());
+        store(hp.wrapping_add(2), second.bits());
+        Term::from_ptr(hp, 2)
+    }
     /// The tail of `setelement/3` after its argument checks: one `HAlloc` of `arity + 1`
     /// words, the copy of the tuple, then `resp[ix] = value` (`ix` is 1-based, `<= arity`).
     // Port of erts/emulator/beam/bif.c (setelement_3), OTP-29.1.1.
@@ -2599,9 +2611,10 @@ impl ProcessHeap {
         let words = len + 1;
         let hp = self.alloc_halloc(words);
         store(hp, ((len as u64) << 6) | ARITY);
-        for at in 0..len {
-            let cons = crate::raw::Cons::try_from(list).unwrap();
-            store(hp.wrapping_add(at + 1), cons.head().bits());
+        let mut dst = hp.wrapping_add(1);
+        while let Ok(cons) = crate::raw::Cons::try_from(list) {
+            store(dst, cons.head().bits());
+            dst = dst.wrapping_add(1);
             list = cons.tail();
         }
         Term::from_ptr(hp, 2)

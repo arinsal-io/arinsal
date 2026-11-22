@@ -612,18 +612,22 @@ fn pid_generation() {
 #[test]
 fn timer_firing() {
     let counter = Arc::new(AtomicUsize::new(0));
-    let sched = start_scheduler(Config {
+    let sched = Arc::new(start_scheduler(Config {
         workers: 1,
         max_processes: 2,
         ..Config::default()
-    });
+    }));
     let pid = sched.spawn(CountTask(counter.clone(), 0)).unwrap();
-    let cancelled = sched.start_timer(pid, 60_000, ()).unwrap();
+    let cancelled = common::on_scheduler(&sched, 1, move |sched| {
+        sched.start_timer(pid, 60_000, ()).unwrap()
+    });
     let (reply, answer) = std::sync::mpsc::channel();
     sched.cancel_timer_async(cancelled, reply);
     let remaining = answer.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(matches!(remaining, Some(ms) if ms <= 60_000));
-    sched.start_timer(pid, 10, ()).unwrap();
+    common::on_scheduler(&sched, 1, move |sched| {
+        sched.start_timer(pid, 10, ()).unwrap();
+    });
     let deadline = Instant::now() + Duration::from_secs(10);
     while counter.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
@@ -634,15 +638,18 @@ fn timer_firing() {
 #[test]
 fn threaded_timer_wakes_its_assigned_worker() {
     let count = Arc::new(AtomicUsize::new(0));
-    let sched = start_scheduler(Config {
+    let sched = Arc::new(start_scheduler(Config {
         workers: 4,
         max_processes: 4,
         ..Config::default()
-    });
+    }));
     let pids: Vec<_> = (0..4)
         .map(|_| sched.spawn(CountTask(count.clone(), 0)).unwrap())
         .collect();
-    sched.start_timer(pids[3], 20, ()).unwrap();
+    let target = pids[3];
+    common::on_scheduler(&sched, 4, move |sched| {
+        sched.start_timer(target, 20, ()).unwrap();
+    });
     let deadline = Instant::now() + Duration::from_secs(5);
     while count.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));

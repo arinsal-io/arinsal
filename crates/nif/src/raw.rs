@@ -20,8 +20,14 @@ unsafe extern "Rust" {
         id: u64,
         monitor: Arc<crate::res_monitor::ResourceMonitor>,
     ) -> bool;
-    fn erts_proc_sig_send_demonitor(target: Term, id: u64);
+    #[link_name = "erts_proc_sig_send_demonitor"]
+    fn c_erts_proc_sig_send_demonitor(target: Term, id: u64);
 }
+
+// Unit tests run without a scheduler, so their process demonitor signals have no receiver.
+#[cfg(test)]
+#[unsafe(no_mangle)]
+pub(crate) extern "Rust" fn erts_proc_sig_send_demonitor(_target: Term, _id: u64) {}
 
 /// Send the target half of a resource monitor through the emulator signal path.
 pub(crate) fn send_resource_monitor(
@@ -38,7 +44,7 @@ pub(crate) fn send_resource_monitor(
 pub(crate) fn send_resource_demonitor(target: Term, id: u64) {
     // SAFETY: the VM executable defines this symbol with the matching Rust ABI and owns the
     // process signal path.
-    unsafe { erts_proc_sig_send_demonitor(target, id) }
+    unsafe { c_erts_proc_sig_send_demonitor(target, id) }
 }
 
 /// A magic payload whose destructor defers payload destruction until its monitor state reaches

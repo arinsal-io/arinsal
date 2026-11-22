@@ -12,6 +12,11 @@ use std::os::fd::{BorrowedFd, RawFd};
 use std::ptr;
 use std::sync::atomic::{AtomicI32, AtomicI64};
 
+// SAFETY: the Linux epoll event buffer only carries opaque numeric descriptor tokens; no event
+// contains a pointer that is dereferenced after the buffer moves to its dedicated poll thread.
+#[cfg(target_os = "linux")]
+unsafe impl Send for super::PollWaitBuffer {}
+
 /// Add or rearm one descriptor in the Linux poll set.
 // Port of erts/emulator/sys/common/erl_poll.c (`concurrent_update_pollset`), OTP-29.1.1.
 #[cfg(target_os = "linux")]

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TOOLS = ROOT / "tools/otp_suites"
@@ -436,7 +437,19 @@ def main() -> int:
                 extra += partial_filter
                 with tempfile.TemporaryDirectory(prefix=f"otp-{name}-arinsal-") as ad:
                     arin_dir = pathlib.Path(ad)
+                    started = time.time()
                     arc, aout = run_one(arinsal, name, arin_dir, build, args.timeout, args.beamasm, extra)
+                    if arc < 0:
+                        # A crash must never go unnoticed: name the crash reports this run produced.
+                        reports = sorted(
+                            p for p in (pathlib.Path.home() / "Library/Logs/DiagnosticReports").glob("arinsal*.ips")
+                            if p.stat().st_mtime >= started
+                        )
+                        print(f"CRASH {name}_SUITE rc={arc} reports={[str(p) for p in reports] or 'none'}", flush=True)
+                        crash_dir = ROOT / "tmp/otp_cases"
+                        crash_dir.mkdir(parents=True, exist_ok=True)
+                        with open(crash_dir / f"{name}.crash.txt", "a", encoding="utf-8") as out:
+                            out.write(f"{time.strftime('%F %T')} rc={arc} filter={extra[-200:]!r} reports={[str(p) for p in reports]}\n")
                     acases, ameta = parse_results(arin_dir, name)
                     if partial:
                         for c in sorted(acases):
@@ -451,6 +464,14 @@ def main() -> int:
                     if not args.fast:  # fastrel runs are for iteration; only release runs update the table
                         with tempfile.TemporaryDirectory(prefix=f"otp-{name}-erl-") as ed:
                             update_table(name, ecases, acases, emeta, ameta, erc, arc, pathlib.Path(ed), arin_dir, results_path)
+                    # Per-case results, so failing case names survive the temporary log dirs.
+                    cases_dir = ROOT / "tmp/otp_cases"
+                    cases_dir.mkdir(parents=True, exist_ok=True)
+                    with open(cases_dir / f"{name}.tsv", "w", encoding="utf-8") as out:
+                        for c in sorted(set(ecases) | set(acases)):
+                            e, a = ecases.get(c, ("missing", "")), acases.get(c, ("missing", ""))
+                            reason = a[1][:300].replace("\t", " ").replace("\n", " ")
+                            out.write(f"{c}\t{e[0]}\t{a[0]}\t{reason}\n")
                     epass = sum(s == "ok" for s, _ in ecases.values())
                     apass = sum(s == "ok" for s, _ in acases.values())
                     print(f"{name}_SUITE: erl={epass}/{len(ecases)} rc={erc}; arinsal={apass}/{len(acases)} rc={arc}", flush=True)

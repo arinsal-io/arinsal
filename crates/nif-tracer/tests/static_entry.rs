@@ -2,6 +2,7 @@ use arinsal_nif::static_nif_image;
 
 #[test]
 fn entry_matches_the_otp_static_nif_table() {
+    arinsal_vm::ensure_nif_exports();
     let entry = arinsal_nif_tracer::erl_tracer_nif_init();
     similar_asserts::assert_eq!(entry.name().to_bytes(), b"erl_tracer");
     assert!(entry.has_function("enabled", 3));

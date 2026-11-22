@@ -25,8 +25,6 @@ use std::io;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::fd::RawFd;
-use std::sync::Arc;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 /// No poll events are enabled.
@@ -62,26 +60,31 @@ pub(crate) struct ErtsPollEvent {
 
 /// Poll state owned by the single ERTS-style poll thread.
 pub(crate) struct ErtsPollSet {
-    #[cfg(target_os = "linux")]
-    control: Arc<PollControl>,
-    #[cfg(not(target_os = "linux"))]
-    poll: Poll,
-    #[cfg(not(target_os = "linux"))]
-    events: Events,
+    control: PollControl,
 }
 
 /// Reusable event storage owned by the thread that calls `erts_poll_wait`.
 pub(crate) struct PollWaitBuffer {
     #[cfg(target_os = "linux")]
     events: Vec<epoll::Event>,
+    #[cfg(not(target_os = "linux"))]
+    poll: Poll,
+    #[cfg(not(target_os = "linux"))]
+    events: Events,
 }
 
-impl PollWaitBuffer {
-    pub(crate) fn new() -> Self {
-        Self {
-            #[cfg(target_os = "linux")]
-            events: Vec::with_capacity(EVENT_CAPACITY),
-        }
+/// Initialize the `select(2)` fallback pollset before the I/O threads start.
+// Port of erts/emulator/sys/common/erl_check_io.c (erts_init_check_io), OTP-29.1.1.
+pub(crate) fn erts_poll_init_flbk() {
+    fallback::init();
+}
+
+/// Apply a control operation to the `select(2)` fallback pollset.
+// Port of erts/emulator/sys/common/erl_poll.c (erts_poll_control_flbk), OTP-29.1.1.
+pub(crate) fn erts_poll_control_flbk(fd: RawFd, op: ErtsPollOp, events: u32) -> u32 {
+    match fallback::control(fd, op, events) {
+        Ok(()) => ERTS_POLL_EV_NONE,
+        Err(_) => ERTS_POLL_EV_NVAL,
     }
 }
 
@@ -98,29 +101,6 @@ struct PollControl {
     waker: Waker,
 }
 
-/// Which poll set an operation addresses: the one the poll thread waits on, or the scheduler
-/// pollset the schedulers poll themselves.
-// Port of erts/emulator/sys/common/erl_check_io.c (pollsetv, sched_pollset), OTP-29.1.1.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PollSetKind {
-    Main,
-    Scheduler,
-    /// The `select(2)` fallback set (`ps->fallback`): descriptors the kernel poller cannot
-    /// take, and fds 0-2.
-    Fallback,
-}
-
-impl PollSetKind {
-    fn index(self) -> usize {
-        match self {
-            Self::Main => 0,
-            Self::Scheduler => 1,
-            Self::Fallback => unreachable!("the fallback set has no kernel poller"),
-        }
-    }
-}
-
-static POLL_CONTROL: [OnceLock<Arc<PollControl>>; 2] = [OnceLock::new(), OnceLock::new()];
 const EVENT_CAPACITY: usize = 512;
 
 /// Return the descriptor limit used to size `drv_ev_state`.
@@ -135,9 +115,9 @@ pub(crate) fn erts_poll_max_fds() -> usize {
         .max(1)
 }
 
-/// Initialize the sole poll set and its out-of-band interrupt.
+/// Initialize a poll set and its thread-owned result buffer.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_init), OTP-29.1.1.
-pub(crate) fn erts_poll_init(kind: PollSetKind) -> io::Result<ErtsPollSet> {
+pub(crate) fn erts_poll_init() -> io::Result<(ErtsPollSet, PollWaitBuffer)> {
     #[cfg(target_os = "linux")]
     {
         // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_create_pollset /
@@ -151,17 +131,17 @@ pub(crate) fn erts_poll_init(kind: PollSetKind) -> io::Result<ErtsPollSet> {
             wake_read.as_raw_fd() as u64,
             epoll::EventFlags::IN | epoll::EventFlags::ONESHOT,
         )?;
-        let control = Arc::new(PollControl {
+        let control = PollControl {
             epoll,
             wake_read,
             wake_write,
-        });
-        POLL_CONTROL[kind.index()]
-            .set(Arc::clone(&control))
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::AlreadyExists, "ERTS poll set initialized")
-            })?;
-        Ok(ErtsPollSet { control })
+        };
+        Ok((
+            ErtsPollSet { control },
+            PollWaitBuffer {
+                events: Vec::with_capacity(EVENT_CAPACITY),
+            },
+        ))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -169,15 +149,15 @@ pub(crate) fn erts_poll_init(kind: PollSetKind) -> io::Result<ErtsPollSet> {
         let poll = Poll::new()?;
         let registry = poll.registry().try_clone()?;
         let waker = Waker::new(&registry, Token(WAKE_TOKEN))?;
-        POLL_CONTROL[kind.index()]
-            .set(Arc::new(PollControl { registry, waker }))
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::AlreadyExists, "ERTS poll set initialized")
-            })?;
-        Ok(ErtsPollSet {
-            poll,
-            events: Events::with_capacity(EVENT_CAPACITY),
-        })
+        Ok((
+            ErtsPollSet {
+                control: PollControl { registry, waker },
+            },
+            PollWaitBuffer {
+                poll,
+                events: Events::with_capacity(EVENT_CAPACITY),
+            },
+        ))
     }
 }
 
@@ -188,13 +168,17 @@ pub(crate) fn erts_poll_init(kind: PollSetKind) -> io::Result<ErtsPollSet> {
 /// native Mio registration path. Successful control changes interrupt the poll thread, matching
 /// the `wake_poller` path in ERTS.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_control), OTP-29.1.1.
-pub(crate) fn erts_poll_control(kind: PollSetKind, fd: RawFd, op: ErtsPollOp, events: u32) -> u32 {
-    match erts_poll_control_inner(kind, fd, op, events) {
+pub(crate) fn erts_poll_control(
+    pollset: &ErtsPollSet,
+    fd: RawFd,
+    op: ErtsPollOp,
+    events: u32,
+    wake_poller: bool,
+) -> u32 {
+    match erts_poll_control_inner(pollset, fd, op, events) {
         Ok(()) => {
-            // kqueue and epoll take changes while a thread waits (`concurrent_updates`), so
-            // only the dedicated poll thread's set is interrupted, as before.
-            if kind == PollSetKind::Main {
-                let _ = erts_poll_interrupt(kind);
+            if wake_poller {
+                let _ = erts_poll_interrupt(pollset);
             }
             ERTS_POLL_EV_NONE
         }
@@ -203,14 +187,11 @@ pub(crate) fn erts_poll_control(kind: PollSetKind, fd: RawFd, op: ErtsPollOp, ev
 }
 
 fn erts_poll_control_inner(
-    kind: PollSetKind,
+    pollset: &ErtsPollSet,
     fd: RawFd,
     op: ErtsPollOp,
     events: u32,
 ) -> io::Result<()> {
-    if kind == PollSetKind::Fallback {
-        return fallback::control(fd, op, events);
-    }
     if fd < 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -219,9 +200,7 @@ fn erts_poll_control_inner(
     }
     #[cfg(target_os = "linux")]
     {
-        let control = POLL_CONTROL[kind.index()].get().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotConnected, "ERTS poll set not initialized")
-        })?;
+        let control = &pollset.control;
         let data = epoll::EventData::new_u64(fd as u64);
         let mut flags = epoll::EventFlags::ONESHOT;
         if events & ERTS_POLL_EV_IN != 0 {
@@ -248,9 +227,7 @@ fn erts_poll_control_inner(
 
     #[cfg(not(target_os = "linux"))]
     {
-        let control = POLL_CONTROL[kind.index()].get().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotConnected, "ERTS poll set not initialized")
-        })?;
+        let control = &pollset.control;
         let token = fd_token(fd)?;
         let mut source = SourceFd(&fd);
         let interest = interest(events)?;
@@ -296,7 +273,7 @@ fn erts_poll_control_inner(
 /// Wait for native readiness and copy the batch into a reusable result buffer.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_wait), OTP-29.1.1.
 pub(crate) fn erts_poll_wait(
-    pollset: &mut ErtsPollSet,
+    pollset: &ErtsPollSet,
     wait_buffer: &mut PollWaitBuffer,
     timeout: Option<Duration>,
     results: &mut Vec<ErtsPollEvent>,
@@ -361,8 +338,8 @@ pub(crate) fn erts_poll_wait(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = wait_buffer;
-        pollset.poll.poll(&mut pollset.events, timeout)?;
-        for event in &pollset.events {
+        wait_buffer.poll.poll(&mut wait_buffer.events, timeout)?;
+        for event in &wait_buffer.events {
             let token = event.token();
             if token == Token(WAKE_TOKEN) {
                 results.push(ErtsPollEvent {
@@ -397,10 +374,8 @@ pub(crate) fn erts_poll_wait(
 
 /// Interrupt a thread blocked in [`erts_poll_wait`].
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_interrupt), OTP-29.1.1.
-pub(crate) fn erts_poll_interrupt(kind: PollSetKind) -> io::Result<()> {
-    let control = POLL_CONTROL[kind.index()].get().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotConnected, "ERTS poll set not initialized")
-    })?;
+pub(crate) fn erts_poll_interrupt(pollset: &ErtsPollSet) -> io::Result<()> {
+    let control = &pollset.control;
     #[cfg(target_os = "linux")]
     {
         loop {
@@ -507,7 +482,7 @@ mod fallback {
     use std::sync::OnceLock;
     use std::sync::atomic::Ordering;
 
-    static SET: OnceLock<Box<FallbackSet>> = OnceLock::new();
+    static FLBK_POLLSET: OnceLock<Box<FallbackSet>> = OnceLock::new();
 
     const ERTS_POLL_FD_FLG_INURQ: u16 = 1;
     const ERTS_POLL_FD_FLG_RST: u16 = 2;
@@ -515,7 +490,16 @@ mod fallback {
     const ERTS_FD_TABLE_EXP_THRESHOLD: i32 = 2048 * 1024;
 
     fn set() -> &'static FallbackSet {
-        SET.get_or_init(create)
+        FLBK_POLLSET
+            .get()
+            .expect("erts_init_check_io has not initialized flbk_pollset")
+    }
+
+    pub(super) fn init() {
+        assert!(
+            FLBK_POLLSET.set(create()).is_ok(),
+            "flbk_pollset initialized twice"
+        );
     }
 
     fn create() -> Box<FallbackSet> {
@@ -990,6 +974,7 @@ mod tests {
 
     #[test]
     fn fallback_memory_size_is_erts_poll_info() {
+        erts_poll_init_flbk();
         let size = fallback_poll_memory_size();
         let pollset = fallback::pollset_sizeof() as u64;
         let arrays =

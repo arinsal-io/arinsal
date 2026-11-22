@@ -9,9 +9,7 @@ use crate::{MEM_COUNTER_ID, NITEMS_COUNTER_ID};
 use arc_swap::ArcSwap;
 use arinsal_term::{TermBuilder, VecHeap};
 use std::cmp::Ordering;
-use std::sync::atomic::{
-    AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering as AtomicOrdering,
-};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
 const LOCK_FAILURE_CONTRIBUTION: i64 = 250;
@@ -204,10 +202,6 @@ pub(crate) struct CATree {
     frequent_read: bool,
     routes: ArcSwap<RouteSnapshot>,
     adaptation: Mutex<()>,
-    split_count: AtomicUsize,
-    join_count: AtomicUsize,
-    low_stat_join_count: AtomicUsize,
-    gravity_join_count: AtomicUsize,
     force_split: AtomicBool,
     debug_random_split_join: AtomicBool,
     /// `tb->common.counters`: the object count and the object memory of the whole table.
@@ -239,10 +233,6 @@ impl CATree {
                 base: BaseNode::new(TreeRoot::base(), frequent_read),
             }])),
             adaptation: Mutex::new(()),
-            split_count: AtomicUsize::new(0),
-            join_count: AtomicUsize::new(0),
-            low_stat_join_count: AtomicUsize::new(0),
-            gravity_join_count: AtomicUsize::new(0),
             force_split: AtomicBool::new(false),
             debug_random_split_join: AtomicBool::new(false),
             counters: FlxCtr::new(decentralized_counters, 2),
@@ -461,13 +451,6 @@ impl CATree {
         }
     }
 
-    /// Port of erts/emulator/beam/erl_db_catree.c (db_put_catree), OTP-29.1.1.
-    pub(crate) fn insert_many(&self, objects: Vec<TreeDbTerm>) {
-        for object in objects {
-            self.insert(object);
-        }
-    }
-
     /// Port of erts/emulator/beam/erl_db_catree.c (db_get_binary_info_catree), OTP-29.1.1.
     /// Reads the stored term in place so the reference counts are not inflated by a copy.
     pub(crate) fn binary_info<H: HeapAlloc>(
@@ -541,11 +524,6 @@ impl CATree {
             self.random_join();
             return result;
         }
-    }
-
-    /// Port of erts/emulator/beam/erl_db_catree.c (db_member_catree), OTP-29.1.1.
-    pub(crate) fn member(&self, key: Term) -> bool {
-        self.member_at(key, arinsal_term::current_reader_group())
     }
 
     /// `member` in reader group `group`.
@@ -1031,7 +1009,7 @@ impl CATree {
         if stat > HIGH_CONTENTION_LIMIT {
             self.split_locked(base, index, routes, root);
         } else {
-            self.join_locked(base, index, routes, root, JoinCause::LowStatistic);
+            self.join_locked(base, index, routes, root);
         }
     }
 
@@ -1078,7 +1056,6 @@ impl CATree {
             },
         );
         self.routes.store(Arc::new(RouteSnapshot::new(updated)));
-        self.split_count.fetch_add(1, AtomicOrdering::Relaxed);
     }
 
     /// Port of erts/emulator/beam/erl_db_catree.c (join_catree), OTP-29.1.1.
@@ -1088,7 +1065,6 @@ impl CATree {
         index: usize,
         routes: Arc<RouteSnapshot>,
         mut root: RwMtxWriteGuard<'_, TreeRoot>,
-        cause: JoinCause,
     ) {
         if routes.len() < 2 {
             base.lock_statistics.store(0, AtomicOrdering::Relaxed);
@@ -1138,17 +1114,6 @@ impl CATree {
         updated[left_index].base = Arc::clone(&joined);
         updated.remove(right_index);
         self.routes.store(Arc::new(RouteSnapshot::new(updated)));
-        self.join_count.fetch_add(1, AtomicOrdering::Relaxed);
-        match cause {
-            JoinCause::LowStatistic => {
-                self.low_stat_join_count
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-            }
-            JoinCause::RandomGravity => {
-                self.gravity_join_count
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-            }
-        }
         drop(root);
         drop(neighbor_root);
     }
@@ -1198,11 +1163,10 @@ impl CATree {
             },
         );
         self.routes.store(Arc::new(RouteSnapshot::new(updated)));
-        self.split_count.fetch_add(1, AtomicOrdering::Relaxed);
     }
 
     /// Port of erts/emulator/beam/erl_db_catree.c (join_catree), OTP-29.1.1.
-    fn join(&self, base: &Arc<BaseNode>, cause: JoinCause) {
+    fn join(&self, base: &Arc<BaseNode>) {
         let routes = self.routes.load_full();
         let Some(index) = routes
             .iter()
@@ -1245,17 +1209,6 @@ impl CATree {
         updated[left_index].base = Arc::clone(&joined);
         updated.remove(right_index);
         self.routes.store(Arc::new(RouteSnapshot::new(updated)));
-        self.join_count.fetch_add(1, AtomicOrdering::Relaxed);
-        match cause {
-            JoinCause::LowStatistic => {
-                self.low_stat_join_count
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-            }
-            JoinCause::RandomGravity => {
-                self.gravity_join_count
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-            }
-        }
     }
 
     pub(crate) fn base_count(&self) -> usize {
@@ -1277,20 +1230,6 @@ impl CATree {
     pub(crate) fn debug_random_split_join(&self, on: bool) {
         self.debug_random_split_join
             .store(on, AtomicOrdering::Relaxed);
-    }
-
-    pub(crate) fn adaptation_counts(&self) -> (usize, usize, usize, usize, Vec<i64>) {
-        let routes = self.routes.load();
-        (
-            self.split_count.load(AtomicOrdering::Relaxed),
-            self.join_count.load(AtomicOrdering::Relaxed),
-            self.low_stat_join_count.load(AtomicOrdering::Relaxed),
-            self.gravity_join_count.load(AtomicOrdering::Relaxed),
-            routes
-                .iter()
-                .map(|route| route.base.lock_statistics.load(AtomicOrdering::Relaxed))
-                .collect(),
-        )
     }
 
     /// Port of erts/emulator/beam/erl_db_catree.c (do_random_join_with_low_probability), OTP-29.1.1.
@@ -1320,10 +1259,10 @@ impl CATree {
             return;
         }
         drop(root);
-        self.adapt_with_cause(&base, stat, JoinCause::RandomGravity);
+        self.adapt_with_cause(&base, stat);
     }
 
-    fn adapt_with_cause(&self, base: &Arc<BaseNode>, stat: i64, cause: JoinCause) {
+    fn adapt_with_cause(&self, base: &Arc<BaseNode>, stat: i64) {
         if (LOW_CONTENTION_LIMIT..=HIGH_CONTENTION_LIMIT).contains(&stat) {
             return;
         }
@@ -1331,7 +1270,7 @@ impl CATree {
         if stat > HIGH_CONTENTION_LIMIT {
             self.split(base);
         } else {
-            self.join(base, cause);
+            self.join(base);
         }
     }
 
@@ -1344,12 +1283,6 @@ impl CATree {
         drop(routes);
         self.adapt(&base, stat);
     }
-}
-
-#[derive(Clone, Copy)]
-enum JoinCause {
-    LowStatistic,
-    RandomGravity,
 }
 
 /// Port of erts/emulator/beam/erl_db_catree.c (join_trees), OTP-29.1.1.

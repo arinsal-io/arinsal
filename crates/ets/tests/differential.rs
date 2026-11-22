@@ -1,7 +1,7 @@
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_ets::{
-    BigCounterOp, ConcurrentTable, CounterOp, Protection, Registry, Table, TableOptions, TableType,
+    BigCounterOp, CounterOp, Protection, Registry, Table, TableOptions, TableType,
     WriteConcurrency,
     match_spec::{MatchContext, MatchDialect, MatchProgram, match_spec_test},
 };
@@ -637,12 +637,14 @@ fn table_memory_counter_tracks_concurrent_writes_like_otp() {
 }
 
 #[test]
-fn concurrent_immediate_overwrite_owns_its_storage() {
-    let table = ConcurrentTable::new(options(TableType::Set), 4).unwrap();
+fn set_overwrite_owns_its_storage() {
+    let mut registry = Registry::new();
+    let tid = registry.create(options(TableType::Set)).unwrap();
+    let mut table = registry.get_mut(tid).unwrap();
     for value in 0..100 {
         let mut source = VecHeap::new();
         let object = from_owned(&tuple(vec![int(1), int(value)]), &mut source).unwrap();
-        table.insert_one(object).unwrap();
+        table.insert(&[object]).unwrap();
     }
     let mut output = VecHeap::new();
     let result = table.lookup(Term::small(1).unwrap(), &mut output).unwrap();
@@ -651,7 +653,7 @@ fn concurrent_immediate_overwrite_owns_its_storage() {
 }
 
 #[test]
-fn concurrent_pair_transitions_against_otp_29() {
+fn set_transitions_against_otp_29() {
     let Some(erl) = reference() else {
         return;
     };
@@ -673,7 +675,9 @@ fn concurrent_pair_transitions_against_otp_29() {
         tuple(vec![atom("lookup"), int(1)]),
     ];
     let expected = erl.call("ets_ops", "run", &[atom("set"), list(ops.clone())]);
-    let table = ConcurrentTable::new(options(TableType::Set), 4).unwrap();
+    let mut registry = Registry::new();
+    let tid = registry.create(options(TableType::Set)).unwrap();
+    let mut table = registry.get_mut(tid).unwrap();
     let mut actual = Vec::new();
     for op in ops {
         let OwnedTerm::Tuple(parts) = &op else {
@@ -687,7 +691,7 @@ fn concurrent_pair_transitions_against_otp_29() {
         let mut output = VecHeap::new();
         let result = match name.as_str() {
             "insert" => {
-                table.insert_one(argument).unwrap();
+                table.insert(&[argument]).unwrap();
                 atom("true")
             }
             "lookup" => list(
@@ -715,8 +719,10 @@ fn concurrent_pair_transitions_against_otp_29() {
 }
 
 #[test]
-fn concurrent_pair_collisions_fall_back_without_losing_keys() {
-    let table = ConcurrentTable::new(options(TableType::Set), 64).unwrap();
+fn set_key_roundtrip_after_delete_and_reinsert() {
+    let mut registry = Registry::new();
+    let tid = registry.create(options(TableType::Set)).unwrap();
+    let mut table = registry.get_mut(tid).unwrap();
     let mut keys = Vec::new();
     for candidate in 0..10_000_i64 {
         let hash = (candidate as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -733,7 +739,7 @@ fn concurrent_pair_collisions_fall_back_without_losing_keys() {
         let object = arinsal_term::TermBuilder::new(&mut source)
             .tuple(&[Term::small(key).unwrap(), Term::small(key + 1).unwrap()])
             .unwrap();
-        table.insert_one(object).unwrap();
+        table.insert(&[object]).unwrap();
     }
     assert_eq!(table.len(), 40);
     for &key in &keys {
@@ -752,38 +758,42 @@ fn concurrent_pair_collisions_fall_back_without_losing_keys() {
     let object = arinsal_term::TermBuilder::new(&mut source)
         .tuple(&[Term::small(keys[0]).unwrap(), Term::small(99).unwrap()])
         .unwrap();
-    table.insert_one(object).unwrap();
+    table.insert(&[object]).unwrap();
     assert_eq!(table.len(), 40);
 }
 
 #[test]
-fn concurrent_pair_readers_observe_whole_objects() {
-    let table = std::sync::Arc::new(ConcurrentTable::new(options(TableType::Set), 4).unwrap());
+fn concurrent_hash_readers_observe_whole_objects() {
+    let mut settings = options(TableType::Set);
+    settings.write_concurrency = WriteConcurrency::Enabled;
+    let mut registry = Registry::new();
+    let tid = registry.create(settings).unwrap();
+    let table = registry.shared(tid).unwrap().clone();
     let key = Term::small(7).unwrap();
     let mut initial = VecHeap::new();
     let object = arinsal_term::TermBuilder::new(&mut initial)
         .tuple(&[key, Term::small(0).unwrap()])
         .unwrap();
-    table.insert_one(object).unwrap();
+    table.write().insert(&[object]).unwrap();
     let iterations = if cfg!(miri) { 20 } else { 10_000 };
     std::thread::scope(|scope| {
         for worker in 0..2 {
-            let table = &table;
+            let table = table.clone();
             scope.spawn(move || {
                 for index in 0..iterations {
                     let mut source = VecHeap::new();
                     let object = arinsal_term::TermBuilder::new(&mut source)
                         .tuple(&[key, Term::small(index * 2 + worker).unwrap()])
                         .unwrap();
-                    table.insert_one(object).unwrap();
+                    table.read().insert_term_shared(object, false).unwrap();
                 }
             });
         }
-        let table = &table;
+        let table = table.clone();
         scope.spawn(move || {
             for _ in 0..iterations {
                 let mut output = VecHeap::new();
-                let rows = table.lookup(key, &mut output).unwrap();
+                let rows = table.read().lookup(key, &mut output).unwrap();
                 assert_eq!(rows.len(), 1);
                 let owned = to_owned(rows[0]).unwrap();
                 let OwnedTerm::Tuple(parts) = &owned else {
@@ -794,20 +804,22 @@ fn concurrent_pair_readers_observe_whole_objects() {
             }
         });
     });
-    assert_eq!(table.len(), 1);
+    assert_eq!(table.read().len(), 1);
 }
 
 #[test]
-fn concurrent_pair_respects_second_key_position() {
+fn set_respects_second_key_position() {
     let mut settings = options(TableType::Set);
     settings.keypos = 2;
-    let table = ConcurrentTable::new(settings, 4).unwrap();
+    let mut registry = Registry::new();
+    let tid = registry.create(settings).unwrap();
+    let mut table = registry.get_mut(tid).unwrap();
     for value in [10, 11] {
         let mut source = VecHeap::new();
         let object = arinsal_term::TermBuilder::new(&mut source)
             .tuple(&[Term::small(value).unwrap(), Term::small(1).unwrap()])
             .unwrap();
-        table.insert_one(object).unwrap();
+        table.insert(&[object]).unwrap();
     }
     let mut output = VecHeap::new();
     let rows = table.lookup(Term::small(1).unwrap(), &mut output).unwrap();
@@ -1635,10 +1647,12 @@ fn guard_bif_table_against_otp_29() {
 }
 
 #[test]
-fn concurrent_ordered_writers_and_loose_numeric_keys() {
+fn concurrent_catree_writers_and_loose_numeric_keys() {
     let mut settings = options(TableType::OrderedSet);
     settings.write_concurrency = WriteConcurrency::Enabled;
-    let table = std::sync::Arc::new(ConcurrentTable::new(settings, 64).unwrap());
+    let mut registry = Registry::new();
+    let tid = registry.create(settings).unwrap();
+    let table = registry.shared(tid).unwrap().clone();
     let per_worker = if cfg!(miri) { 50 } else { 5000 };
     let workers: Vec<_> = (0..4)
         .map(|worker| {
@@ -1653,7 +1667,7 @@ fn concurrent_ordered_writers_and_loose_numeric_keys() {
                     let object = arinsal_term::TermBuilder::new(&mut heap)
                         .tuple(&[key, key])
                         .unwrap();
-                    table.insert_one(object).unwrap();
+                    table.read().insert_term_shared(object, false).unwrap();
                 }
             })
         })
@@ -1661,7 +1675,7 @@ fn concurrent_ordered_writers_and_loose_numeric_keys() {
     for worker in workers {
         worker.join().unwrap();
     }
-    assert_eq!(table.len(), per_worker * 4);
+    assert_eq!(table.read().len(), per_worker * 4);
     let mut heap = VecHeap::new();
     let numeric_key = arinsal_term::TermBuilder::new(&mut heap)
         .float(42.0)
@@ -1669,10 +1683,16 @@ fn concurrent_ordered_writers_and_loose_numeric_keys() {
     let numeric_object = arinsal_term::TermBuilder::new(&mut heap)
         .tuple(&[numeric_key, Term::small(99).unwrap()])
         .unwrap();
-    table.insert_one(numeric_object).unwrap();
-    assert_eq!(table.len(), per_worker * 4);
+    table
+        .read()
+        .insert_term_shared(numeric_object, false)
+        .unwrap();
+    assert_eq!(table.read().len(), per_worker * 4);
     let mut output = VecHeap::new();
-    let found = table.lookup(Term::small(42).unwrap(), &mut output).unwrap();
+    let found = table
+        .read()
+        .lookup(Term::small(42).unwrap(), &mut output)
+        .unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(
         to_owned(found[0]).unwrap(),
