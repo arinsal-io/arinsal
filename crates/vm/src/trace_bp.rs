@@ -1764,13 +1764,17 @@ pub(crate) fn on_load_pattern(process: &Process, session: u64) -> Option<OnLoadP
 
 /// The on_load patterns of all sessions of this runtime.
 pub(crate) fn on_load_patterns_of(process: &Process) -> Vec<(u64, OnLoadPattern)> {
-    crate::trace::sessions_for_process(process)
-        .into_iter()
-        .filter_map(|session| {
+    let mut patterns = Vec::new();
+    if let Some(runtime) = process.runtime.as_ref() {
+        crate::trace::walk_sessions(runtime, |session| {
             let pattern = session.on_load.read().unwrap().clone();
-            pattern.is_on.then_some((session.key(), pattern))
-        })
-        .collect()
+            if pattern.is_on {
+                patterns.push((session.key(), pattern));
+            }
+            true
+        });
+    }
+    patterns
 }
 
 static DEBUGGER_SUPPORT: AtomicBool = AtomicBool::new(false);

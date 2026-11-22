@@ -263,6 +263,8 @@ pub struct EmulatorFlags {
     pub port_limit: Option<Limit>,
     /// `+t`.
     pub atom_limit: Option<u64>,
+    /// `+T`: the modified timing profile, `0..=9`.
+    pub modified_timing_level: Option<u8>,
     /// `+hms`.
     pub min_heap_size: Option<u64>,
     /// `+hmbs`.
@@ -398,7 +400,7 @@ impl EmulatorFlags {
 }
 
 fn silent_emulator_flag(name: &str) -> bool {
-    matches!(name, "+A" | "+sbwt" | "+sbwtdcpu" | "+sbwtdio") || name.starts_with("+M")
+    matches!(name, "+A" | "+T" | "+sbwt" | "+sbwtdcpu" | "+sbwtdio") || name.starts_with("+M")
 }
 
 /// Fully prepared launch data for the VM and `init`.
@@ -1574,6 +1576,7 @@ fn parse_emulator_flag(
                         v.as_deref().unwrap_or("")
                     )));
                 }
+                out.modified_timing_level = level.map(|level| level as u8);
             } else if name == "+zhft" {
                 // Port of erts/emulator/beam/erl_init.c:2435-2448, OTP-29.1.1.
                 let arg = v.as_deref().unwrap_or("");

@@ -249,9 +249,9 @@ fn worker_panic_is_not_recovered() {
 
 #[test]
 fn idle_process_layout_stays_compact() {
-    // Handle to `c_p->sig_qs` in the 768-byte prefix (pointer plus a test-only box).
+    // Handle to `c_p->sig_qs` in the 768-byte prefix: one pointer.
     // The erts `first`/`last`/`save`/`mq_len`/`flags` words live in `NativeAbi.sig_qs`.
-    assert_eq!(std::mem::size_of::<super::MessageQueue>(), 2 * 8);
+    assert_eq!(std::mem::size_of::<super::MessageQueue>(), 8);
     // Before `MessageHeapBlock`, the enum was the same size as its 240-byte ProcessHeap
     // payload; the NodeFragment variant needed no extra discriminant space.
     // The native ABI words (erts c_p htop/stop/heap/hend/fcalls/freason) moved into the heap.
@@ -340,7 +340,9 @@ fn process_state_word_offset_is_a_single_load_from_c_p() {
 /// `ldr x, [c_p, #imm]` (unsigned scaled immediate: up to 4095 * 8).
 #[test]
 fn sig_qs_fields_are_at_their_exported_offsets() {
+    let mut qs = Box::<arinsal_term::ErtsSignalPrivQueues>::default();
     let mut queue = super::MessageQueue::default();
+    queue.entries.bind(&mut qs);
     queue.init_in_place();
     let term = Term::small(42).expect("small");
     queue.push_back(term);

@@ -1,8 +1,9 @@
 //! BEAM exception tags, handlers, and exception terms.
 
 use crate::{Process, Vm, VmError, stacktrace};
-use arinsal_bifs::{BifError, Class, ProcessHeapHandle};
 use arinsal_etf::OwnedTerm;
+use arinsal_term::ProcessHeapHandle;
+use arinsal_term::exc::Class;
 use arinsal_term::{Atom, Term, TermBuilder, global_atoms, to_owned};
 use std::fmt;
 
@@ -214,86 +215,6 @@ pub(super) fn empty_trace_class(term: Term) -> Option<Class> {
     [Class::Error, Class::Exit, Class::Throw]
         .into_iter()
         .find(|&class| term == empty_trace_handle(class))
-}
-
-/// Preserve BIF exception classes and terms across interpreter dispatch.
-pub(super) fn bif_error(module: &str, function: &str, args: &[Term], error: BifError) -> VmError {
-    let Ok(module_atom) = global_atoms().intern(module) else {
-        return VmError::Unsupported(format!("exception module atom {module}"));
-    };
-    let Ok(function_atom) = global_atoms().intern(function) else {
-        return VmError::Unsupported(format!("exception function atom {function}"));
-    };
-    bif_error_with_atoms(module, function, module_atom, function_atom, args, error)
-}
-
-pub(super) fn bif_error_with_atoms(
-    module: &str,
-    function: &str,
-    module_atom: Atom,
-    function_atom: Atom,
-    args: &[Term],
-    error: BifError,
-) -> VmError {
-    if let BifError::Unsupported(reason) = error {
-        return VmError::Unsupported(reason.into());
-    }
-    let trap = (|| -> Result<Trap, VmError> {
-        if let BifError::Raise {
-            class,
-            reason,
-            stacktrace,
-        } = error
-        {
-            let top = if module == "erlang" && function == "error" && args.len() > 1 {
-                // Port of erts/emulator/beam/bif.c (error_2), OTP-29.1.1: the supplied
-                // argument term is kept verbatim in the exception's stack-frame data.
-                let frame_args = Some(args[1]);
-                match args.get(2).and_then(|options| error_info_term(*options)) {
-                    Some(info) => Some(stacktrace::TopFrame::CurrentArgsInfoTerm(frame_args, info)),
-                    None => frame_args.map(stacktrace::TopFrame::CurrentArgs),
-                }
-            } else {
-                None
-            };
-            return Ok(Trap {
-                class,
-                reason,
-                trace: stacktrace,
-                top,
-                raw_rethrow: false,
-                untrappable: false,
-            });
-        }
-        let info = match error {
-            BifError::Badarg { cause: Some(cause) } => stacktrace::BifErrorInfo::Cause(cause),
-            _ => stacktrace::BifErrorInfo::Plain,
-        };
-        let reason = match error {
-            BifError::Badarg { .. } => atom("badarg")?,
-            BifError::Badarith => atom("badarith")?,
-            BifError::SystemLimit => atom("system_limit")?,
-            BifError::Error(value) => value,
-            BifError::Raise { .. } | BifError::Unsupported(_) => unreachable!(),
-        };
-        Ok(Trap {
-            class: Class::Error,
-            reason,
-            trace: None,
-            top: Some(stacktrace::TopFrame::Bif {
-                module: module_atom,
-                function: function_atom,
-                args: stacktrace::BifArgs::from_terms(args)?,
-                info,
-            }),
-            raw_rethrow: false,
-            untrappable: false,
-        })
-    })();
-    match trap {
-        Ok(trap) => VmError::Trap(trap),
-        Err(error) => error,
-    }
 }
 
 /// The last `{error_info, Map}` map of a proper, non-empty option list, kept as a heap term.
@@ -550,9 +471,9 @@ pub extern "C" fn raw_raise(
     };
     let class_term = crate::native_hooks::from_raw(class_raw);
     let class = match class_term.as_atom() {
-        Some(atom) if atom == arinsal_term::atoms::ERROR => arinsal_bifs::Class::Error,
-        Some(atom) if atom == arinsal_term::atoms::EXIT => arinsal_bifs::Class::Exit,
-        Some(atom) if atom == arinsal_term::atoms::THROW => arinsal_bifs::Class::Throw,
+        Some(atom) if atom == arinsal_term::atoms::ERROR => arinsal_term::exc::Class::Error,
+        Some(atom) if atom == arinsal_term::atoms::EXIT => arinsal_term::exc::Class::Exit,
+        Some(atom) if atom == arinsal_term::atoms::THROW => arinsal_term::exc::Class::Throw,
         _ => return 1,
     };
     let trace = crate::native_hooks::from_raw(trace_raw);

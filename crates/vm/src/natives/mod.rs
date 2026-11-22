@@ -315,6 +315,15 @@ fn native_table() -> &'static [(arinsal_loader::ImportClass, usize)] {
     })
 }
 
+/// `bif_number`-indexed native classification for an import whose export is already present.
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp (`install_bifs`): the export's BIF index
+// selects the corresponding BIF table row.
+pub(crate) fn bif_classification(bif_number: i32) -> Option<(arinsal_loader::ImportClass, usize)> {
+    usize::try_from(bif_number)
+        .ok()
+        .and_then(|index| native_table().get(index).copied())
+}
+
 /// The native entry of `module:function/arity`: the BIF table's when it is a BIF, else the
 /// classification of a NIF or Erlang function the runtime implements.
 #[cfg_attr(

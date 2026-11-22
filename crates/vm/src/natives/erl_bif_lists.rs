@@ -7,7 +7,7 @@ use crate::VmError;
 use crate::bif_traps::TrapContext;
 use crate::natives::bif::{bif_badarg, bif_ret, bif_system_limit};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::ProcessHeapHandle;
+use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::{Cons, Tuple, UninitTermArray};
 use arinsal_term::{
     ConsHeapChain, MagicBin, Term, TermBuilder, TermError, atoms, exact_eq_after_word_mismatch,

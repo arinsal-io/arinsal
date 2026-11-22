@@ -51,7 +51,6 @@ impl Fail {
     pub const BADARG: Fail = Fail::Badarg;
 }
 
-pub(crate) type BifError = Fail;
 use esock_descriptor::{ESOCK_DESCRIPTOR_SIZE, ESockDescriptor, INVALID_SOCKET};
 pub(crate) use esock_descriptor::{
     RECV_BUFFER_SIZE_DEFAULT, RECV_CTRL_BUFFER_SIZE_DEFAULT, SEND_CTRL_BUFFER_SIZE_DEFAULT,
@@ -206,10 +205,10 @@ fn owner_of(value: &O) -> Option<MagicBin> {
     arinsal_term::magic_handle_owner(handle)
 }
 /// `enif_get_resource`: the descriptor behind a socket reference.
-fn handle(value: &O) -> Result<Sock, BifError> {
-    let magic = owner_of(value).ok_or(BifError::BADARG)?;
+fn handle(value: &O) -> Result<Sock, Fail> {
+    let magic = owner_of(value).ok_or(Fail::BADARG)?;
     if magic.downcast_ref::<Handle>().is_none() {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     }
     Ok(Sock(magic))
 }
@@ -389,9 +388,9 @@ pub(super) fn load_info(info: &O) {
         Ordering::Relaxed,
     );
 }
-pub(super) fn set_owner(value: &O, pid: O) -> Result<(), BifError> {
+pub(super) fn set_owner(value: &O, pid: O) -> Result<(), Fail> {
     if !matches!(pid, O::Pid { .. }) {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     }
     let h = handle(value)?;
     let mut st = h.lock_both();
@@ -483,7 +482,7 @@ pub(crate) fn cancel_write_select(fd: i32, reference: &O) -> O {
     cancel_mode_select(fd, false, reference)
 }
 /// The exception `{Tag, Sres}` raised when a select fails (`select_read`, `select_write`).
-pub(crate) fn raise_select(tag: &str, sres: i32) -> BifError {
+pub(crate) fn raise_select(tag: &str, sres: i32) -> Fail {
     crate::raise(pair(atom(tag), O::Int(sres.into())))
 }
 /// `esock_make_error_invalid`: `{error, {invalid, What}}`.
@@ -491,7 +490,7 @@ pub(crate) fn error_invalid(what: &str) -> O {
     pair(atom("error"), invalid(what))
 }
 /// `esock_raise_invalid`: raise `{invalid, What}`.
-pub(crate) fn raise_invalid(what: &str) -> BifError {
+pub(crate) fn raise_invalid(what: &str) -> Fail {
     crate::raise(invalid(what))
 }
 /// `esock_send_abort_msg`: `{'$socket', Socket, abort, {Ref, Reason}}` to the requestor.
@@ -612,10 +611,10 @@ fn io_result(result: io::Result<()>) -> O {
 fn invalid(what: &str) -> O {
     pair(atom("invalid"), atom(what))
 }
-fn integer(value: &O) -> Result<i32, BifError> {
+fn integer(value: &O) -> Result<i32, Fail> {
     number(value)
         .and_then(|n| i32::try_from(n).ok())
-        .ok_or(BifError::BADARG)
+        .ok_or(Fail::BADARG)
 }
 fn u16_value(value: &O) -> Option<u16> {
     number(value).and_then(|n| u16::try_from(n).ok())
@@ -814,7 +813,7 @@ fn from_sock_addr(value: &SockAddr) -> Option<O> {
     })
 }
 
-fn open(args: &[O]) -> Result<O, BifError> {
+fn open(args: &[O]) -> Result<O, Fail> {
     // Port of erts/emulator/nifs/common/prim_socket_nif.c:5733 (nif_open), OTP-29.1.1.
     let owner = self_pid();
     let (domain, kind, protocol) = if args.len() == 4 {
@@ -833,7 +832,7 @@ fn open(args: &[O]) -> Result<O, BifError> {
         };
         let protocol = integer(&args[2])?;
         if !matches!(args[3], O::Map(_)) {
-            return Err(BifError::BADARG);
+            return Err(Fail::BADARG);
         }
         (domain, kind, protocol)
     } else {
@@ -932,7 +931,7 @@ fn open(args: &[O]) -> Result<O, BifError> {
     }
 }
 
-fn bind(args: &[O]) -> Result<O, BifError> {
+fn bind(args: &[O]) -> Result<O, Fail> {
     if args.len() == 3 {
         return Err(crate::notsup());
     }
@@ -952,11 +951,11 @@ fn bind(args: &[O]) -> Result<O, BifError> {
         None => error("closed"),
     })
 }
-fn connect(args: &[O]) -> Result<O, BifError> {
+fn connect(args: &[O]) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     let target = if args.len() == 3 {
         if !matches!(args[1], O::Ref { .. }) {
-            return Err(BifError::BADARG);
+            return Err(Fail::BADARG);
         }
         Some(to_sock_addr(&args[2]))
     } else {
@@ -967,7 +966,7 @@ fn connect(args: &[O]) -> Result<O, BifError> {
         return Ok(error("closed"));
     };
     let Some(me) = self_pid() else {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     };
     if st.current_writer().is_some() {
         return Ok(error_invalid("state"));
@@ -1042,7 +1041,7 @@ fn verify_is_connected(fd: i32) -> O {
 fn is_would_block(e: &io::Error) -> bool {
     e.raw_os_error() == Some(libc::EAGAIN)
 }
-fn listen(args: &[O]) -> Result<O, BifError> {
+fn listen(args: &[O]) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     let backlog = match integer(&args[1]) {
         Ok(backlog) => backlog,
@@ -1066,14 +1065,14 @@ fn listen(args: &[O]) -> Result<O, BifError> {
 fn invalid_integer_range(value: i64) -> O {
     pair(atom("invalid"), pair(atom("integer_range"), O::Int(value)))
 }
-fn accept(args: &[O]) -> Result<O, BifError> {
+fn accept(args: &[O]) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     let mut st = h.lock_both();
     let Some(fd) = st.open_sock(st.read_state()) else {
         return Ok(error("closed"));
     };
     let Some(caller) = self_pid() else {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     };
     if st.current_reader().is_some() {
         return Ok(error_invalid("state"));
@@ -1106,7 +1105,7 @@ fn accept_listening_error(
     reference: &O,
     caller: &O,
     e: &io::Error,
-) -> Result<O, BifError> {
+) -> Result<O, Fail> {
     if !is_would_block(e) {
         st.add_acc_fails(1);
         return Ok(fail(e));
@@ -1128,7 +1127,7 @@ fn accept_busy_retry(
     fd: i32,
     reference: &O,
     pid: Option<&O>,
-) -> Result<O, BifError> {
+) -> Result<O, Fail> {
     let sres = select_read(h, fd, pid, reference);
     if sres < 0 {
         if let Some(current) = st.current_acceptor() {
@@ -1143,17 +1142,12 @@ fn accept_busy_retry(
     st.or_read_state(state_bits::ACCEPTING | state_bits::SELECTED);
     Ok(atom("select"))
 }
-fn accept_accepting_current(
-    h: &Sock,
-    st: &mut State,
-    fd: i32,
-    reference: &O,
-) -> Result<O, BifError> {
+fn accept_accepting_current(h: &Sock, st: &mut State, fd: i32, reference: &O) -> Result<O, Fail> {
     st.add_acc_tries(1);
     match raw::with_sock(fd, |s| s.accept()) {
         Ok((socket, _)) => {
             let Some(current) = st.current_acceptor() else {
-                return Err(BifError::BADARG);
+                return Err(Fail::BADARG);
             };
             let result = accepted(h, st, socket.into_raw_fd(), &current.pid);
             demonitor_process(h, &current.pid, current.mon);
@@ -1166,7 +1160,7 @@ fn accept_accepting_current(
         Err(e) if is_would_block(&e) => {
             st.add_acc_waits(1);
             let Some(current) = st.current_acceptor() else {
-                return Err(BifError::BADARG);
+                return Err(Fail::BADARG);
             };
             let result = cancel_read_select(fd, &current.reference);
             if result != atom("ok") {
@@ -1239,7 +1233,7 @@ fn integer_range(value: &O) -> O {
     pair(atom("invalid"), pair(atom("integer_range"), value.clone()))
 }
 /// `GET_INT` with the `integer_range` / `badarg` fallbacks of the send NIFs.
-fn int_arg(value: &O) -> Result<i32, Result<O, BifError>> {
+fn int_arg(value: &O) -> Result<i32, Result<O, Fail>> {
     match integer(value) {
         Ok(number) => Ok(number),
         Err(error) => match value {
@@ -1248,7 +1242,7 @@ fn int_arg(value: &O) -> Result<i32, Result<O, BifError>> {
         },
     }
 }
-fn nif_send(args: &[O], destination: Option<&O>) -> Result<O, BifError> {
+fn nif_send(args: &[O], destination: Option<&O>) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     let (flags, reference) = if destination.is_some() {
         (&args[3], &args[4])
@@ -1256,10 +1250,10 @@ fn nif_send(args: &[O], destination: Option<&O>) -> Result<O, BifError> {
         (&args[2], &args[3])
     };
     let O::Binary(data) = &args[1] else {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     };
     if !matches!(reference, O::Ref { .. }) {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     }
     let flags = match int_arg(flags) {
         Ok(flags) => flags,
@@ -1281,7 +1275,7 @@ fn essio_send(
     data: &[u8],
     flags: i32,
     to: Option<&SockAddr>,
-) -> Result<O, BifError> {
+) -> Result<O, Fail> {
     let mut st = h.lock_write();
     let Some(fd) = st.open_sock(st.write_state()) else {
         return Ok(error("closed"));
@@ -1376,15 +1370,15 @@ fn iovec_data_size(h: &Handle, iovec: &mut IoVec<'_>, data_in_tail: bool) -> Res
     }
     Ok(size)
 }
-fn nif_sendv(args: &[O]) -> Result<O, BifError> {
+fn nif_sendv(args: &[O]) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     if !matches!(args[2], O::Ref { .. }) {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     }
     essio_sendv(&h, &args[2], &args[1])
 }
 /// `essio_sendv`.
-fn essio_sendv(h: &Sock, send_ref: &O, iov: &O) -> Result<O, BifError> {
+fn essio_sendv(h: &Sock, send_ref: &O, iov: &O) -> Result<O, Fail> {
     let mut st = h.lock_write();
     let Some(fd) = st.open_sock(st.write_state()) else {
         return Ok(error("closed"));
@@ -1409,11 +1403,11 @@ fn essio_sendv(h: &Sock, send_ref: &O, iov: &O) -> Result<O, BifError> {
     });
     send_check_result(h, &mut st, fd, result, size, data_in_tail, send_ref)
 }
-fn nif_sendmsg(args: &[O]) -> Result<O, BifError> {
+fn nif_sendmsg(args: &[O]) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     let (message, reference, iov) = (&args[1], &args[3], &args[4]);
     if !matches!(reference, O::Ref { .. }) || !matches!(message, O::Map(_)) {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     }
     let flags = match int_arg(&args[2]) {
         Ok(flags) => flags,
@@ -1422,7 +1416,7 @@ fn nif_sendmsg(args: &[O]) -> Result<O, BifError> {
     essio_sendmsg(&h, reference, message, flags, iov)
 }
 /// `essio_sendmsg`.
-fn essio_sendmsg(h: &Sock, send_ref: &O, message: &O, flags: i32, iov: &O) -> Result<O, BifError> {
+fn essio_sendmsg(h: &Sock, send_ref: &O, message: &O, flags: i32, iov: &O) -> Result<O, Fail> {
     let mut st = h.lock_write();
     let Some(fd) = st.open_sock(st.write_state()) else {
         return Ok(error("closed"));
@@ -1473,12 +1467,12 @@ fn essio_sendmsg(h: &Sock, send_ref: &O, message: &O, flags: i32, iov: &O) -> Re
 }
 /// `send_check_writer`: `Some` is the result to return, `None` means this
 /// process is the current writer or there is none.
-fn send_check_writer(h: &Sock, st: &mut State, reference: &O) -> Result<Option<O>, BifError> {
+fn send_check_writer(h: &Sock, st: &mut State, reference: &O) -> Result<Option<O>, Fail> {
     let Some(current) = st.current_writer() else {
         return Ok(None);
     };
     let Some(caller) = self_pid() else {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     };
     if current.pid == caller {
         return Ok(None);
@@ -1498,7 +1492,7 @@ fn send_check_result(
     data_size: usize,
     data_in_tail: bool,
     send_ref: &O,
-) -> Result<O, BifError> {
+) -> Result<O, Fail> {
     match result {
         Err(e) => {
             let err = e.raw_os_error().unwrap_or(libc::EINVAL);
@@ -1561,7 +1555,7 @@ fn send_check_retry(
     fd: i32,
     written: Option<usize>,
     send_ref: &O,
-) -> Result<O, BifError> {
+) -> Result<O, Fail> {
     if let Some(written) = written {
         st.add_write_pkg_max_cnt(written as u64);
         if !is_stream(h) {
@@ -1580,7 +1574,7 @@ fn send_check_retry(
     match st.current_writer() {
         None => {
             let Some(pid) = self_pid() else {
-                return Err(BifError::BADARG);
+                return Err(Fail::BADARG);
             };
             let mon = monitor_process(h, &pid);
             st.set_current(
@@ -1646,7 +1640,7 @@ fn sendfile_once(file: i32, socket: i32, offset: i64, count: usize) -> (i32, usi
     let sent = unsafe { libc::sendfile(socket, file, &mut offset, count) };
     (if sent < 0 { -1 } else { 0 }, sent.max(0) as usize)
 }
-fn sendfile(args: &[O]) -> Result<O, BifError> {
+fn sendfile(args: &[O]) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     if args.len() == 1 {
         let mut st = h.lock_write();
@@ -1659,12 +1653,12 @@ fn sendfile(args: &[O]) -> Result<O, BifError> {
     }
     let reference = &args[1];
     if !matches!(reference, O::Ref { .. }) {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     }
-    let offset = number(&args[2]).ok_or(BifError::BADARG)?;
+    let offset = number(&args[2]).ok_or(Fail::BADARG)?;
     let requested = number(&args[3])
         .and_then(|n| usize::try_from(n).ok())
-        .ok_or(BifError::BADARG)?;
+        .ok_or(Fail::BADARG)?;
     let mut st = h.lock_write();
     let Some(socket) = st.open_sock(st.write_state()) else {
         return Ok(error("closed"));
@@ -1725,7 +1719,7 @@ fn sendfile(args: &[O]) -> Result<O, BifError> {
 }
 const RECV_BUFFER_SIZE_MAX: usize = 16 * 1024 * 1024;
 
-type Early = Result<O, BifError>;
+type Early = Result<O, Fail>;
 
 /// `esock_make_error_integer_range`.
 fn integer_range_error(value: &O) -> O {
@@ -1739,7 +1733,7 @@ fn recv_size(value: &O) -> Result<usize, Early> {
     match value {
         O::Int(n) if *n >= 0 => Ok(*n as usize),
         O::Int(_) | O::BigInt(_) => Err(Ok(integer_range_error(value))),
-        _ => Err(Err(BifError::BADARG)),
+        _ => Err(Err(Fail::BADARG)),
     }
 }
 /// `GET_INT`, else `{invalid, {integer_range, Value}}`.
@@ -1747,7 +1741,7 @@ fn recv_flags(value: &O) -> Result<i32, Early> {
     match value {
         O::Int(n) => i32::try_from(*n).map_err(|_| Ok(integer_range_error(value))),
         O::BigInt(_) => Err(Ok(integer_range_error(value))),
-        _ => Err(Err(BifError::BADARG)),
+        _ => Err(Err(Fail::BADARG)),
     }
 }
 /// The buffer size, the ctrl size and the flags of `nif_recv`, `nif_recvfrom` and
@@ -1760,7 +1754,7 @@ fn recv_args(args: &[O], msg: bool) -> Result<(usize, usize, i32), Early> {
         Ok((buf, ctrl, flags))
     } else {
         if !is_integer(&args[1]) || !is_integer(&args[2]) {
-            return Err(Err(BifError::BADARG));
+            return Err(Err(Fail::BADARG));
         }
         let len = recv_size(&args[1])?;
         let flags = recv_flags(&args[2])?;
@@ -1792,19 +1786,19 @@ struct Receiver<'a> {
     config: RecvConfig,
 }
 
-fn recv(args: &[O], from: bool, msg: bool) -> Result<O, BifError> {
+fn recv(args: &[O], from: bool, msg: bool) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     let reference = if msg { &args[4] } else { &args[3] };
     let zero = name(reference) == Some("zero");
     if !matches!(reference, O::Ref { .. }) && !zero {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     }
     let (len, ctrl_len, flags) = match recv_args(args, msg) {
         Ok(decoded) => decoded,
         Err(early) => return early,
     };
     let Some(caller) = self_pid() else {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     };
     let mut st = h.lock_read();
     let config = recv_config(&st);
@@ -2241,7 +2235,7 @@ fn sockaddr_storage_to_term(storage: &libc::sockaddr_storage) -> Option<O> {
         _ => None,
     }
 }
-fn shutdown(args: &[O]) -> Result<O, BifError> {
+fn shutdown(args: &[O]) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     let how = match name(&args[1]) {
         Some("read") => std::net::Shutdown::Read,
@@ -2376,11 +2370,11 @@ fn ioctl_request_name(request: u64) -> Option<String> {
 
 // Port of erts/emulator/nifs/common/socket_util.c:2917 (esock_decode_string) and
 // erts/emulator/nifs/unix/unix_socket_syncio.c:5912-5919 (IOCTL_GET_REQUEST3_DECL), OTP-29.1.1.
-fn ioctl_ifname(value: &O) -> Result<[libc::c_char; IFNAMSIZ], BifError> {
-    let chars = list(value).ok_or(BifError::BADARG)?;
+fn ioctl_ifname(value: &O) -> Result<[libc::c_char; IFNAMSIZ], Fail> {
+    let chars = list(value).ok_or(Fail::BADARG)?;
     let mut result = [0; IFNAMSIZ];
     for (length, ch) in chars.iter().enumerate() {
-        let ch = u8::try_from(number(ch).ok_or(BifError::BADARG)?).map_err(|_| BifError::BADARG)?;
+        let ch = u8::try_from(number(ch).ok_or(Fail::BADARG)?).map_err(|_| Fail::BADARG)?;
         if ch == 0 || length == IFNAMSIZ - 1 {
             break;
         }
@@ -2692,15 +2686,15 @@ fn ioctl_flags_term(flags: i16) -> O {
 }
 
 // Port of erts/emulator/nifs/unix/unix_socket_syncio.c:6623 (decode_ioctl_flags), OTP-29.1.1.
-fn ioctl_flags_value(value: &O, current: i16) -> Result<i16, BifError> {
+fn ioctl_flags_value(value: &O, current: i16) -> Result<i16, Fail> {
     let O::Map(entries) = value else {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     };
     let mut flags = i32::from(current);
     for (key, set) in entries {
         let flag = number(key)
             .and_then(|value| i32::try_from(value).ok())
-            .ok_or(BifError::BADARG)?;
+            .ok_or(Fail::BADARG)?;
         if name(set) == Some("true") {
             flags |= flag;
         } else {
@@ -2804,9 +2798,9 @@ fn ioctl_gifconf(request: u64, call: &dyn Fn(u64, *mut libc::c_void) -> io::Resu
 // Port of erts/emulator/nifs/unix/unix_socket_syncio.c (essio_ioctl2/3/4), OTP-29.1.1.
 // Port of erts/emulator/nifs/common/prim_socket_nif.c:13794 (nif_ioctl) and
 // erts/emulator/nifs/unix/unix_socket_syncio.c:5364,5431,5540 (essio_ioctl2/3/4), OTP-29.1.1.
-fn ioctl(args: &[O]) -> Result<O, BifError> {
+fn ioctl(args: &[O]) -> Result<O, Fail> {
     let h = handle(&args[0])?;
-    let request = get_ulong(&args[1]).ok_or(BifError::BADARG)?;
+    let request = get_ulong(&args[1]).ok_or(Fail::BADARG)?;
     let st = h.lock_read();
     let Some(fd) = st.open_sock(st.read_state()) else {
         return Ok(error("closed"));
@@ -3128,7 +3122,7 @@ pub(crate) fn supports(key: Option<&O>) -> O {
         _ => O::Nil,
     }
 }
-pub(super) fn dispatch(name: &str, args: &[O]) -> Result<O, BifError> {
+pub(super) fn dispatch(name: &str, args: &[O]) -> Result<O, Fail> {
     match (name, args.len()) {
         ("nif_open", 2 | 4) => open(args),
         ("nif_bind", 2 | 3) => bind(args),
@@ -3181,7 +3175,7 @@ pub(super) fn dispatch(name: &str, args: &[O]) -> Result<O, BifError> {
         ) => Err(crate::notsup()),
         ("nif_ioctl", 2..=4) => ioctl(args),
         ("nif_sendfile", 1 | 4 | 5) => sendfile(args),
-        _ => Err(BifError::BADARG),
+        _ => Err(Fail::BADARG),
     }
 }
 
@@ -3771,7 +3765,7 @@ mod tests {
         assert_eq!(parts[0], atom("select"), "{first:?}");
         number(&parts[1]).unwrap() as usize
     }
-    fn small_send(client: &O, reference: u32) -> Result<O, BifError> {
+    fn small_send(client: &O, reference: u32) -> Result<O, Fail> {
         dispatch(
             "nif_send",
             &[

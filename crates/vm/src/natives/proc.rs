@@ -73,14 +73,14 @@ fn make_list(
     process: &mut Process,
     values: impl IntoIterator<Item = Term>,
 ) -> Result<Term, VmError> {
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
         .list_from_iter(values)
         .map_err(|error| VmError::Unsupported(format!("process list allocation: {error:?}")))
 }
 
 pub(crate) fn make_tuple(process: &mut Process, values: &[Term]) -> Result<Term, VmError> {
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
         .tuple(values)
         .map_err(|error| VmError::Unsupported(format!("process tuple allocation: {error:?}")))
@@ -1141,7 +1141,7 @@ fn process_info_aux(
                     .to_term()
                     .unwrap_or_else(|| Term::atom(arinsal_term::atoms::UNDEFINED)),
                 (None, Some(external)) => {
-                    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+                    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
                     arinsal_term::from_owned(&external, &mut heap).map_err(|_| badarg())?
                 }
                 (None, None) => Term::atom(arinsal_term::atoms::UNDEFINED),
@@ -1304,7 +1304,7 @@ fn process_info_item_monitors(process: &mut Process, pid: Pid) -> Result<Term, V
                 let object = match object {
                     Ok(pid) => pid,
                     Err(remote) => remote
-                        .build(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+                        .build(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
                         .map_err(|error| {
                             VmError::Unsupported(format!("monitor object: {error:?}"))
                         })?,
@@ -1340,7 +1340,7 @@ fn process_info_item_monitors(process: &mut Process, pid: Pid) -> Result<Term, V
             objects.reverse();
             objects
         };
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         let vals = vals
             .into_iter()
             .chain(port_monitors.into_iter().filter_map(|object| {
@@ -1397,7 +1397,7 @@ fn process_info_item_monitored_by(process: &mut Process, pid: Pid) -> Result<Ter
             })
             .unwrap_or_default();
         for magic in resources {
-            let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             vals.push(
                 TermBuilder::new(&mut heap)
                     .magic_ref(magic)
@@ -1412,7 +1412,7 @@ fn process_info_item_monitored_by(process: &mut Process, pid: Pid) -> Result<Ter
 fn process_info_item_backtrace(process: &mut Process) -> Result<Term, VmError> {
     Ok({
         let text = backtrace_text(process)?;
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         TermBuilder::new(&mut heap)
             .binary(&text)
             .map_err(|e| VmError::Unsupported(format!("backtrace binary: {e:?}")))?
@@ -1981,7 +1981,7 @@ pub(crate) fn term2list_dsprintf(process: &mut Process, term: Term) -> Result<Te
     let bytes = super::sys::printf_t(term, -1)
         .into_iter()
         .map(|byte| Term::small(i64::from(byte)).unwrap());
-    TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .list_from_iter(bytes)
         .map_err(|error| VmError::Unsupported(format!("term2list_dsprintf allocation: {error:?}")))
 }
@@ -2119,7 +2119,7 @@ pub(crate) fn list_to_ref(process: &mut Process, chars: Term) -> Result<Term, Vm
     for (slot, value) in ints[1..].iter().rev().enumerate() {
         refn[slot] = *value;
     }
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     // erts_magic_ref_lookup_bin: numbers of a saved magic reference give that reference.
     let saved = ((refn[1] & (1 << 17)) != 0)
         .then(|| arinsal_term::MagicBin::lookup_saved_numbers(refn))
@@ -3072,7 +3072,7 @@ fn suspend_core(
         let id = arinsal_sched::unique::next_ref_id();
         Some(
             Term::local_ref(
-                &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+                &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
                 arinsal_sched::unique::ordinary_ref_words(id),
             )
             .map_err(|error| VmError::Unsupported(format!("suspend reference: {error:?}")))?,
@@ -3635,9 +3635,9 @@ pub(crate) fn trace_session_create(
         return Err(badarg());
     };
     let name = atom_name(name).ok_or_else(badarg)?;
-    let (id, weak_id) = crate::trace::create_session(process, name.clone(), tracer);
-    let handle = crate::trace::session_handle(process, id);
-    let reference = TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+    let (session, weak_id) = crate::trace::create_session(process, name.clone(), tracer);
+    let handle = crate::trace::session_handle(process, session);
+    let reference = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .magic_ref(handle)
         .map_err(|_| badarg())?;
     let name = Term::atom(global_atoms().intern(&name).map_err(|_| badarg())?);
@@ -3717,7 +3717,7 @@ fn trace_tracer_term(process: &mut Process, tracer: crate::trace::Tracer) -> Res
             let module = Term::atom(global_atoms().intern(&module).map_err(|_| badarg())?);
             let state = arinsal_term::from_owned(
                 &state,
-                &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+                &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
             )
             .map_err(|_| badarg())?;
             make_tuple(process, &[module, state])?
@@ -3769,7 +3769,7 @@ pub(crate) fn trace_session_info(
         });
         let options = arinsal_term::from_owned(
             &arinsal_etf::OwnedTerm::list(options),
-            &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
         )
         .map_err(|_| badarg())?;
         return make_tuple(process, &[spec, options]);
@@ -3802,7 +3802,7 @@ pub(crate) fn trace_session_info(
         } else if let Some(match_spec) = match_spec {
             arinsal_term::from_owned(
                 &match_spec,
-                &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+                &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
             )
             .map_err(|_| badarg())?
         } else {
@@ -3948,7 +3948,7 @@ pub(crate) fn trace_session_info(
                             Term::atom(global_atoms().intern(&module).expect("tracer module atom"));
                         let state = arinsal_term::from_owned(
                             &state,
-                            &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+                            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
                         )
                         .unwrap_or_else(|_| Term::atom(arinsal_term::atoms::UNDEFINED));
                         make_tuple(process, &[module, state])
@@ -3983,7 +3983,7 @@ pub(crate) fn trace_info(
         } else if let Some(match_spec) = match_spec {
             arinsal_term::from_owned(
                 &match_spec,
-                &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+                &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
             )
             .map_err(|_| badarg())?
         } else {
@@ -4096,7 +4096,7 @@ pub(crate) fn trace_info(
                         Term::atom(global_atoms().intern(&module).expect("tracer module atom"));
                     let state = arinsal_term::from_owned(
                         &state,
-                        &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+                        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
                     )
                     .unwrap_or_else(|_| Term::atom(arinsal_term::atoms::UNDEFINED));
                     make_tuple(process, &[module, state])
@@ -4234,7 +4234,7 @@ fn trace_info_function(
     let owned = |process: &mut Process, term: &arinsal_etf::OwnedTerm| {
         arinsal_term::from_owned(
             term,
-            &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
         )
         .map_err(|_| badarg())
     };
@@ -4268,7 +4268,7 @@ fn trace_info_function(
         if info.got & GOT_COUNT == 0 {
             return Ok(Term::atom(arinsal_term::atoms::FALSE));
         }
-        arinsal_term::TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+        arinsal_term::TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
             .int_from_i64(info.count as i64)
             .map_err(|_| badarg())
     };
@@ -4299,7 +4299,7 @@ fn trace_info_function(
         };
         let mut tuples = Vec::new();
         for (pid, count, words) in entries {
-            let words = arinsal_term::TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(
+            let words = arinsal_term::TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(
                 &mut process.heap,
             ))
             .int_from_i64(*words)
@@ -4436,7 +4436,7 @@ fn trace_info_on_load(process: &mut Process, session: u64, item: Term) -> Result
     let owned = |process: &mut Process, term: &Option<arinsal_etf::OwnedTerm>| match term {
         Some(term) => arinsal_term::from_owned(
             term,
-            &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
         )
         .map_err(|_| badarg()),
         None => Ok(Term::NIL),

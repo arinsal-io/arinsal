@@ -25,7 +25,6 @@ static TEST_LONG_GC_SLEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 static UNIQUE_MONOTONIC_INTEGER_STATE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(u64::MAX);
 static BINARY_LOOP_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static RE_LOOP_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(64_000);
 static UNICODE_LOOP_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(40_000);
 
 /// The `unicode_loop_limit` debug state (`max_loop_limit` of erl_unicode.c).
@@ -296,7 +295,7 @@ fn send_system_monitor_event(
     ]);
     if let Ok(term) = from_owned(
         &event,
-        &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     ) && let Ok(message) = Message::copy_from(term)
     {
         enqueue_sysmon(runtime, pid, receiver, message);
@@ -613,7 +612,7 @@ fn after_message_queue_change_one(process: &mut Process, state: &SystemMonitorSt
     ]);
     if let Ok(term) = from_owned(
         &event,
-        &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     ) && let Ok(message) = Message::copy_from(term)
     {
         enqueue_sysmon(runtime, pid, receiver, message);
@@ -751,7 +750,7 @@ fn monitor_busy_dist_port_one(
             },
         },
     ]);
-    if let Ok(term) = from_owned(&event, &mut arinsal_bifs::ProcessHeapHandle(&mut heap))
+    if let Ok(term) = from_owned(&event, &mut arinsal_term::ProcessHeapHandle(&mut heap))
         && let Ok(message) = Message::copy_from(term)
     {
         enqueue_sysmon(runtime, sender, receiver, message);
@@ -777,19 +776,19 @@ fn arg_name(term: Term) -> Option<String> {
 }
 
 fn int(process: &mut Process, value: usize) -> Result<Term, VmError> {
-    TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .int_from_i128(value as i128)
         .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
 }
 
 fn list(process: &mut Process, values: &[Term]) -> Result<Term, VmError> {
-    TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .list_from_iter(values.iter().copied())
         .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
 }
 
 fn tuple(process: &mut Process, values: &[Term]) -> Result<Term, VmError> {
-    TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .tuple(values)
         .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
 }
@@ -835,7 +834,7 @@ fn dirty_send_message(env: &DirtyTestEnv, heap: &mut ProcessHeap, to: Term, tag:
         return;
     };
     let Ok(message) =
-        TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(heap)).tuple(&[tag, me])
+        TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(heap)).tuple(&[tag, me])
     else {
         return;
     };
@@ -869,11 +868,11 @@ fn dirty_test_body(
             let mut copies = Vec::with_capacity(1000);
             for _ in 0..1000 {
                 copies.push(
-                    copy_term(value, &mut arinsal_bifs::ProcessHeapHandle(heap))
+                    copy_term(value, &mut arinsal_term::ProcessHeapHandle(heap))
                         .map_err(system_limit)?,
                 );
             }
-            TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(heap))
+            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(heap))
                 .list_from_iter(copies.iter().copied())
                 .map_err(system_limit)
         }
@@ -928,10 +927,10 @@ fn dirty_test_body(
             }
             let big = from_owned(
                 &OwnedTerm::BigInt(big),
-                &mut arinsal_bifs::ProcessHeapHandle(heap),
+                &mut arinsal_term::ProcessHeapHandle(heap),
             )
             .map_err(system_limit)?;
-            TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(heap))
+            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(heap))
                 .tuple(&[Term::atom(arinsal_term::atoms::OK), big])
                 .map_err(system_limit)
         }
@@ -1112,7 +1111,7 @@ pub(crate) extern "C" fn flat_size_1(c_p: *mut ProcessHeader, reg: *mut u64, _i:
     };
     process.heap.note_bif_entry();
     let [term] = crate::bif_table::bif_args::<1>(reg);
-    match TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+    match TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .int_from_u64(arinsal_term::flat_size(term) as u64)
     {
         Ok(result) => crate::native_hooks::raw(result),
@@ -1179,7 +1178,7 @@ pub(crate) fn gather_allocator_info(
     };
     let reference = from_owned(
         &fields[5],
-        &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     )
     .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
     let message = if carrier {
@@ -1237,7 +1236,7 @@ fn internal_state_tuple_get(
         let hash = OwnedTerm::BigInt(BigInt::from(arinsal_term::internal_hash(*value)));
         return from_owned(
             &hash,
-            &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
         )
         .map(Some)
         .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
@@ -1281,7 +1280,7 @@ fn internal_state_tuple_get(
         ));
         return from_owned(
             &OwnedTerm::BigInt(value),
-            &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
         )
         .map(Some)
         .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
@@ -1325,14 +1324,14 @@ fn internal_state_tuple_get(
         ("internal_hash", value) => {
             let value = from_owned(
                 value,
-                &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+                &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
             )
             .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
             let hash = arinsal_term::internal_hash(value);
             let result = OwnedTerm::BigInt(hash.into());
             from_owned(
                 &result,
-                &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+                &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
             )
             .map(Some)
             .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
@@ -1934,7 +1933,7 @@ fn monitor_extra_term(process: &mut Process, extra: Option<&OwnedTerm>) -> Resul
         .map(|extra| {
             from_owned(
                 extra,
-                &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+                &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
             )
             .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
         })
@@ -2053,12 +2052,12 @@ pub(crate) fn internal_state_get(
             } else {
                 erts_check_stack_recursion_upwards(c, c)
             };
-            TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
                 .int_from_i128(size as i128)
                 .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
         }
         Some("unique_monotonic_integer_state") => {
-            TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
                 .int_from_i128(UNIQUE_MONOTONIC_INTEGER_STATE.load(Ordering::Relaxed) as i128)
                 .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
         }
@@ -2066,12 +2065,12 @@ pub(crate) fn internal_state_get(
             let map = OwnedTerm::Map(vec![(OwnedTerm::atom("table"), OwnedTerm::Int(64))]);
             from_owned(
                 &map,
-                &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+                &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
             )
             .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
         }
         Some("min_unique_monotonic_integer" | "min_unique_integer") => {
-            TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
                 .int_from_i128(-576_460_752_303_423_488)
                 .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
         }
@@ -2083,7 +2082,7 @@ pub(crate) fn internal_state_get(
                 .as_ref()
                 .and_then(|runtime| runtime.scheduler().ok())
                 .map_or(0, |scheduler| scheduler.balance_checks());
-            TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
                 .int_from_i128(i128::from(checks))
                 .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
         }
@@ -2168,7 +2167,7 @@ pub(crate) fn internal_state_get(
                 .map(|scheduler| scheduler.test_next_process_id(false, 0));
             match next {
                 Some(next) => {
-                    TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+                    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
                         .int_from_i128(i128::from(next))
                         .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
                 }
@@ -2182,7 +2181,7 @@ pub(crate) fn internal_state_get(
                 .and_then(|runtime| crate::port::test_next_port_id(runtime, false, 0));
             match next {
                 Some(next) => {
-                    TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+                    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
                         .int_from_i128(next as i128)
                         .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
                 }
@@ -2456,7 +2455,7 @@ pub(crate) fn internal_state_set(
             };
             return match result {
                 Some(result) => {
-                    TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+                    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
                         .int_from_i128(result)
                         .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
                 }
@@ -2493,11 +2492,25 @@ pub(crate) fn internal_state_set(
             UNIQUE_MONOTONIC_INTEGER_STATE.store(state, Ordering::Relaxed);
             return Ok(Term::atom(arinsal_term::atoms::TRUE));
         }
-        Some("binary_loop_limit" | "re_loop_limit" | "unicode_loop_limit") => {
-            let (limit, default) = match arg_name(selector).as_deref() {
-                Some("binary_loop_limit") => (&BINARY_LOOP_LIMIT, 0),
-                Some("re_loop_limit") => (&RE_LOOP_LIMIT, 64_000),
-                _ => (&UNICODE_LOOP_LIMIT, 40_000),
+        Some("re_loop_limit") => {
+            let next = if value == Term::atom(arinsal_term::atoms::DEFAULT) {
+                0
+            } else {
+                let Some(value) = to_owned(value).ok().and_then(|term| owned_uint(&term)) else {
+                    return Err(badarg());
+                };
+                value
+            };
+            // Port of erts_debug_set_internal_state_2 in erts/emulator/beam/erl_bif_info.c:
+            // `erts_re_set_loop_limit` owns the process-wide limit used by re_run/re_exec_trap.
+            let previous = arinsal_re::set_max_loop_limit(next);
+            return int(process, previous as usize);
+        }
+        Some("binary_loop_limit" | "unicode_loop_limit") => {
+            let (limit, default) = if arg_name(selector).as_deref() == Some("binary_loop_limit") {
+                (&BINARY_LOOP_LIMIT, 0)
+            } else {
+                (&UNICODE_LOOP_LIMIT, 40_000)
             };
             let next = if value == Term::atom(arinsal_term::atoms::DEFAULT) {
                 default
@@ -2720,7 +2733,7 @@ pub(crate) fn internal_state_set(
             let reference = TermBuilder::new(&mut process.heap)
                 .magic_ref(owner)
                 .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
-            let address = TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+            let address = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
                 .int_from_i128(address as i128)
                 .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
             return tuple(process, &[reference, address]);
@@ -2737,7 +2750,7 @@ pub(crate) fn internal_state_set(
                 return Ok(Term::atom(arinsal_term::atoms::FALSE));
             }
             bytes.resize(size, 0);
-            return TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+            return TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
                 .binary(&bytes)
                 .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
         }
@@ -2856,7 +2869,7 @@ pub(crate) fn system_monitor_get(process: &mut Process, session: Term) -> Result
     ]);
     from_owned(
         &owned,
-        &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     )
     .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
 }
@@ -3023,7 +3036,7 @@ pub(crate) fn system_monitor_set(process: &mut Process, args: &[Term]) -> Result
                         state.receiver,
                         OwnedTerm::list(monitor_options_for_trace_info(&state.options)),
                     ]),
-                    &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+                    &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
                 )
                 .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?,
                 None => Term::atom(arinsal_term::atoms::UNDEFINED),
@@ -3221,7 +3234,9 @@ fn test_multizero_timeout_in_timeout3(vproc: usize) {
     else {
         return;
     };
-    // erts_queue_message(proc, 0, mp, AM_multizero_timeout_in_timeout_done, am_system).
-    let _ =
-        arinsal_sched::native_send::<Message>(Term::atom(arinsal_term::atoms::SYSTEM), pid, done);
+    // erts_queue_message(proc, 0, mp, AM_multizero_timeout_in_timeout_done, am_system): the
+    // timer callback runs on the scheduler whose wheel fired it.
+    let _ = arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+        arinsal_sched::erts_send_message(esdp, Term::atom(arinsal_term::atoms::SYSTEM), pid, done)
+    });
 }

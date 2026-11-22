@@ -1,4 +1,6 @@
 //! VM-independent ETS storage. The VM owns access checks and process lifecycle.
+#[cfg(test)]
+use arinsal_term_test_symbols as _;
 
 /// The counters of an `ets:info` snapshot: `ERTS_DB_TABLE_NITEMS_COUNTER_ID` and the memory of
 /// the table in words (`ERTS_DB_TABLE_MEM_COUNTER_ID` counts the stored objects here, the table
@@ -7064,6 +7066,3 @@ mod stored_size_tests {
         similar_asserts::assert_eq!(arinsal_alloc::typed::ets_allocation_bytes(), before);
     }
 }
-
-#[cfg(test)]
-use arinsal_term_test_symbols as _;

@@ -4,6 +4,19 @@
 //! (`EXTAG_*`), the flags above it (`EXF_*`), and the index into the short-hand error table
 //! from bit 10 (`GET_EXC_INDEX`).
 
+/// The primary exception class stored in `freason`.
+// Port of the `EXC_ERROR`, `EXC_EXIT`, and `EXC_THROWN` classes in erts/emulator/beam/error.h,
+// OTP-29.1.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// `error` (`EXTAG_ERROR`).
+    Error,
+    /// `exit` (`EXTAG_EXIT`).
+    Exit,
+    /// `throw` (`EXTAG_THROWN`).
+    Throw,
+}
+
 /// Class tag: `error`.
 pub const EXTAG_ERROR: u64 = 0;
 /// Class tag: `exit`.

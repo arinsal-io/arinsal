@@ -8,7 +8,7 @@ use crate::bif_table::bif_args;
 use crate::natives::bif::{badarg, bif_ret};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::ProcessHeapHandle;
+use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, atoms};
 
 /// `erlang:make_ref/0`.

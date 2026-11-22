@@ -143,6 +143,11 @@ struct CarrierLayout {
 }
 
 const CARRIER_ALLCTR_WORD: usize = std::mem::offset_of!(CarrierLayout, allocator) / WORD;
+const CRR_NEXT_BYTE: usize = std::mem::offset_of!(CarrierLayout, next);
+const CRR_PREV_BYTE: usize = std::mem::offset_of!(CarrierLayout, prev);
+const CPOOL_ORIG_ALLCTR_BYTE: usize = std::mem::offset_of!(CarrierLayout, cpool.original_allocator);
+const CPOOL_BLOCKS_BYTE: usize = std::mem::offset_of!(CarrierLayout, cpool.blocks);
+const CPOOL_BLOCKS_SIZE_BYTE: usize = std::mem::offset_of!(CarrierLayout, cpool.blocks_size);
 const AOFF_ROOT_WORD: usize = (std::mem::offset_of!(CarrierLayout, root)) / WORD;
 const AOFF_BLK_ORDER_WORD: usize = (std::mem::offset_of!(CarrierLayout, blk_order)) / WORD;
 const AOFF_ROOT_BYTE: usize = AOFF_ROOT_WORD * WORD;
@@ -479,7 +484,6 @@ pub struct CarrierPoolStats {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Block {
-    carrier: usize,
     offset: usize,
     size: usize,
     allocated: bool,
@@ -621,15 +625,116 @@ impl CarrierRef {
             && addr + WORD <= self.start() + self.size()
     }
 
+    /// `IS_MSEG_CARRIER`, erl_alloc_util.c, OTP-29.1.1.
+    #[inline(always)]
+    fn is_mseg(self) -> bool {
+        self.load(self.start()) & MSEG_CARRIER != 0
+    }
+
+    /// `crr->next` of the carrier list (`mbc_list` / `sbc_list`); 0 is NULL.
+    #[inline(always)]
+    fn next(self) -> usize {
+        self.load(self.start() + CRR_NEXT_BYTE)
+    }
+
+    #[inline(always)]
+    fn set_next(self, next: usize) {
+        self.store(self.start() + CRR_NEXT_BYTE, next);
+    }
+
+    /// `crr->prev` of the carrier list; 0 is NULL.
+    #[inline(always)]
+    fn prev(self) -> usize {
+        self.load(self.start() + CRR_PREV_BYTE)
+    }
+
+    #[inline(always)]
+    fn set_prev(self, prev: usize) {
+        self.store(self.start() + CRR_PREV_BYTE, prev);
+    }
+
+    /// `crr->cpool.orig_allctr`: the instance that created the multiblock carrier.
+    #[inline(always)]
+    fn orig_allctr(self) -> usize {
+        self.load(self.start() + CPOOL_ORIG_ALLCTR_BYTE)
+    }
+
     /// `crr->cpool.total_blocks_size`: the sum of the carrier's allocated block sizes.
     #[inline(always)]
     fn blocks_size(self) -> usize {
         self.load(self.start() + CPOOL_TOTAL_BLOCKS_SIZE_BYTE)
     }
 
+    /// `crr->cpool.blocks[ix]` and `crr->cpool.blocks_size[ix]` of this allocator. A carrier
+    /// pool here serves the instances of one allocator, so every block of a carrier has the
+    /// same allocator number and slot 0 stands for `alloc_no - ERTS_ALC_A_MIN`.
     #[inline(always)]
-    fn set_blocks_size(self, size: usize) {
-        self.store(self.start() + CPOOL_TOTAL_BLOCKS_SIZE_BYTE, size);
+    fn blocks_stat(self) -> (usize, usize) {
+        (
+            self.load(self.start() + CPOOL_BLOCKS_BYTE),
+            self.load(self.start() + CPOOL_BLOCKS_SIZE_BYTE),
+        )
+    }
+
+    /// Port of STAT_MBC_BLK_ALLOC's carrier half, erl_alloc_util.c, OTP-29.1.1.
+    #[inline(always)]
+    fn stat_blk_alloc(self, size: usize) {
+        let start = self.start();
+        self.store(
+            start + CPOOL_BLOCKS_BYTE,
+            self.load(start + CPOOL_BLOCKS_BYTE) + 1,
+        );
+        self.store(
+            start + CPOOL_BLOCKS_SIZE_BYTE,
+            self.load(start + CPOOL_BLOCKS_SIZE_BYTE) + size,
+        );
+        self.store(
+            start + CPOOL_TOTAL_BLOCKS_SIZE_BYTE,
+            self.load(start + CPOOL_TOTAL_BLOCKS_SIZE_BYTE) + size,
+        );
+    }
+
+    /// Port of STAT_MBC_BLK_FREE's carrier half, erl_alloc_util.c, OTP-29.1.1.
+    #[inline(always)]
+    fn stat_blk_free(self, size: usize) {
+        let start = self.start();
+        self.store(
+            start + CPOOL_BLOCKS_BYTE,
+            self.load(start + CPOOL_BLOCKS_BYTE) - 1,
+        );
+        self.store(
+            start + CPOOL_BLOCKS_SIZE_BYTE,
+            self.load(start + CPOOL_BLOCKS_SIZE_BYTE) - size,
+        );
+        self.store(
+            start + CPOOL_TOTAL_BLOCKS_SIZE_BYTE,
+            self.load(start + CPOOL_TOTAL_BLOCKS_SIZE_BYTE) - size,
+        );
+    }
+
+    /// An in-place block resize: STAT_MBC_BLK_FREE of `old` then STAT_MBC_BLK_ALLOC of `new`.
+    #[inline(always)]
+    fn stat_blk_resize(self, old: usize, new: usize) {
+        let start = self.start();
+        self.store(
+            start + CPOOL_BLOCKS_SIZE_BYTE,
+            self.load(start + CPOOL_BLOCKS_SIZE_BYTE) - old + new,
+        );
+        self.store(
+            start + CPOOL_TOTAL_BLOCKS_SIZE_BYTE,
+            self.load(start + CPOOL_TOTAL_BLOCKS_SIZE_BYTE) - old + new,
+        );
+    }
+
+    /// The first block of the carrier (`MBC_TO_FIRST_BLK` / `SBC2BLK`).
+    #[inline(always)]
+    fn first_blk(self, mbc_header: usize) -> usize {
+        self.start()
+            + if self.is_sbc() {
+                SBC_HEADER
+            } else {
+                mbc_header
+            }
     }
 
     /// `crr->cpool.abandon_limit`, fixed when the carrier is created.
@@ -674,17 +779,6 @@ impl CarrierRef {
     }
 }
 
-struct Carrier {
-    memory: CarrierMemory,
-    sbc: bool,
-    mseg: bool,
-    in_aoff_tree: bool,
-    origin_instance: usize,
-    key_base: usize,
-    start: usize,
-    size: usize,
-}
-
 /// Port of cpoll_init_carrier_limit and allctr_abandon_limit, erl_alloc_util.c, OTP-29.1.1.
 fn percent_limit(size: usize, percent: usize) -> usize {
     let limit = size.wrapping_mul(percent);
@@ -695,21 +789,46 @@ fn percent_limit(size: usize, percent: usize) -> usize {
     }
 }
 
+/// `CarrierList_t`, erl_alloc_util.h, OTP-29.1.1: a doubly linked list of carriers through
+/// their `crr->next` / `crr->prev` header words; 0 is NULL.
+#[derive(Clone, Copy, Default)]
+struct CarrierList {
+    first: usize,
+    last: usize,
+}
+
+/// An abandoned multiblock carrier on its way to the pool or home. Everything about it is in
+/// its header, as for the `Carrier_t *` erts links into the pool; dropping it unmaps it.
 pub(crate) struct CarrierTransfer {
-    pub(crate) origin_instance: usize,
-    carrier: Carrier,
-    blocks: Vec<Block>,
-    allocations: Vec<(Allocation, usize)>,
+    crr: CarrierRef,
 }
 
 impl CarrierTransfer {
+    /// Addresses of the allocated blocks, walked through the block headers.
     #[cfg(test)]
-    pub(crate) fn allocations(&self) -> &[(Allocation, usize)] {
-        &self.allocations
+    pub(crate) fn allocated_blocks(&self) -> Vec<u64> {
+        let mut blocks = Vec::new();
+        let mut blk = self.crr.start() + AOFF_MBC_HEADER;
+        loop {
+            let header = self.crr.load(blk);
+            let (size, free) = if header & FREE != 0 {
+                (header & MBC_FBLK_SZ_MASK, true)
+            } else {
+                (header & MBC_ABLK_SZ_MASK, false)
+            };
+            if !free {
+                blocks.push(blk as u64);
+            }
+            if header & LAST != 0 {
+                return blocks;
+            }
+            blk += size;
+        }
     }
 
+    /// `crr->cpool.orig_allctr`.
     pub(crate) fn origin_instance(&self) -> usize {
-        self.origin_instance
+        self.crr.orig_allctr()
     }
 
     /// Marks the carrier as inserted in the pool: its owner word names the origin instance with
@@ -719,42 +838,58 @@ impl CarrierTransfer {
     /// the pool (or homecoming) lock and has already inserted the carrier, so a thread that reads
     /// IN_POOL and then takes that lock finds the carrier there.
     pub(crate) fn set_in_pool(&self, abandoner: usize) {
-        let flags = if self.origin_instance == abandoner {
+        let origin = self.origin_instance();
+        let flags = if origin == abandoner {
             CRR_ALCTR_FLG_IN_POOL
         } else {
             CRR_ALCTR_FLG_IN_POOL | CRR_ALCTR_FLG_HOMECOMING
         };
-        self.carrier.memory.words().atomic_store(
+        WordView::new(self.crr.start() as *mut u64, CARRIER_ALLCTR_WORD + 1).atomic_store(
             CARRIER_ALLCTR_WORD,
-            crr_allctr_word(self.origin_instance, flags),
+            crr_allctr_word(origin, flags),
             Ordering::Release,
         );
     }
 
-    /// The largest free block of the carrier (`crr->cpool.max_size`).
+    /// The largest free block of the carrier (`crr->cpool.max_size`): the size word of its
+    /// carrier tree node, which `aoff_remove_mbc` leaves in place.
     fn largest_free(&self) -> usize {
-        self.blocks
-            .iter()
-            .filter(|block| !block.allocated)
-            .map(|block| block.size)
-            .max()
-            .unwrap_or(0)
+        self.crr.load(self.crr.aoff_tree_node()) & MBC_FBLK_SZ_MASK
     }
 
     /// Address of the carrier, as `get_used_allctr` finds it from a block.
     pub(crate) fn carrier_address(&self) -> usize {
-        self.carrier.key_base
+        self.crr.start()
     }
 
+    /// `(CARRIER_SZ, cpool.blocks[ix], cpool.blocks_size[ix])` for `mbcs_pool` info.
     pub(crate) fn pool_summary(&self) -> (usize, usize, usize) {
-        let (blocks, blocks_size) = self
-            .allocations
-            .iter()
-            .fold((0, 0), |(count, size), (allocation, _)| {
-                (count + 1, size + allocation.size)
-            });
-        (self.carrier.size, blocks, blocks_size)
+        let (blocks, blocks_size) = self.crr.blocks_stat();
+        (self.crr.size(), blocks, blocks_size)
     }
+
+    /// The carrier, now owned by the caller.
+    fn into_crr(self) -> CarrierRef {
+        std::mem::ManuallyDrop::new(self).crr
+    }
+}
+
+impl Drop for CarrierTransfer {
+    /// A carrier still in a pool or a homecoming list when the allocators are torn down.
+    fn drop(&mut self) {
+        drop(carrier_region(self.crr));
+    }
+}
+
+/// The mapping of carrier `crr`, rebuilt from its header (`CARRIER_SZ`) to be released, as erts
+/// frees a carrier from its address and size (`erts_mseg_dealloc(crr, CARRIER_SZ(crr))`,
+/// `sys_dealloc`).
+#[allow(unsafe_code)]
+fn carrier_region(crr: CarrierRef) -> RawRegion {
+    // SAFETY: the caller releases carrier `crr`: it was mapped as one region of `crr.size()`
+    // bytes at `crr.start()` (the header records the length the mapping was created with), it
+    // is unlinked from every list, tree and transfer, and no other owner of the mapping exists.
+    unsafe { RawRegion::from_raw_parts(crr.start(), crr.size()) }
 }
 
 /// The carrier pool shared by the instances of one allocator, which each point to it.
@@ -818,65 +953,18 @@ enum CarrierMemory {
 }
 
 impl CarrierMemory {
-    #[inline(always)]
     fn len(&self) -> usize {
         match self {
-            Self::Mapped(region) => region.len(),
-            Self::Arena(region) => region.len(),
+            Self::Mapped(region) | Self::Arena(region) => region.len(),
             Self::Segmented(segment) => segment.len(),
         }
     }
-    #[inline(always)]
-    fn as_ptr(&self) -> *mut u8 {
+
+    /// Hands the mapping over to the carrier header: `(address, length)`.
+    fn into_raw_parts(self) -> (usize, usize) {
         match self {
-            Self::Mapped(region) => region.as_ptr(),
-            Self::Arena(region) => region.as_ptr(),
-            Self::Segmented(segment) => segment.as_ptr(),
-        }
-    }
-    /// The carrier as words. Carriers are mapped read-write for their whole life (no
-    /// carrier is ever re-protected), so the word view needs no protection check.
-    #[inline(always)]
-    fn words(&self) -> WordView {
-        WordView::new(self.as_ptr().cast(), self.len() / WORD)
-    }
-    #[inline(always)]
-    fn read_word(&self, offset: usize) -> Option<usize> {
-        if !offset.is_multiple_of(WORD) {
-            return None;
-        }
-        self.words()
-            .read_word(offset / WORD)
-            .map(|word| word as usize)
-    }
-    #[inline(always)]
-    fn write_word(&mut self, offset: usize, value: usize) -> bool {
-        if !offset.is_multiple_of(WORD) {
-            return false;
-        }
-        // Port of the direct block header stores in erts/emulator/beam/erl_alloc_util.c:302-314,
-        // OTP-29.1.1; the bounded raw view avoids constructing a slice per word.
-        self.words().write_word(offset / WORD, value as u64)
-    }
-    fn bytes(&self) -> Option<&[u8]> {
-        match self {
-            Self::Mapped(region) => region.bytes(),
-            Self::Arena(region) => region.bytes(),
-            Self::Segmented(segment) => segment.bytes(),
-        }
-    }
-    fn bytes_mut(&mut self) -> Option<&mut [u8]> {
-        match self {
-            Self::Mapped(region) => region.bytes_mut(),
-            Self::Arena(region) => region.bytes_mut(),
-            Self::Segmented(segment) => segment.bytes_mut(),
-        }
-    }
-    fn advise_range(&mut self, offset: usize, len: usize, advice: i32) -> Result<(), MapError> {
-        match self {
-            Self::Mapped(region) => region.advise_range(offset, len, advice),
-            Self::Arena(region) => region.advise_range(offset, len, advice),
-            Self::Segmented(segment) => segment.advise_range(offset, len, advice),
+            Self::Mapped(region) | Self::Arena(region) => region.into_raw_parts(),
+            Self::Segmented(segment) => segment.into_region().into_raw_parts(),
         }
     }
 }
@@ -999,8 +1087,6 @@ pub struct AllocUtil {
     #[cfg(test)]
     verify_abandon_by_walk: bool,
     instance_index: usize,
-    /// Number of live multiblock carriers.
-    mbc_count: usize,
     /// Dynamic `sbct`, shared with the instance registry so another thread can set it without
     /// reaching into the allocator (`sbc_threshold` word of erl_alloc_util.c, OTP-29.1.1).
     dyn_sbct: Arc<AtomicUsize>,
@@ -1013,18 +1099,15 @@ pub struct AllocUtil {
     main_carrier: usize,
     free_root: usize,
     aoff_carrier_root: usize,
-    carriers: Vec<Option<Carrier>>,
-    /// `(start, end, index)` of every live carrier sorted by address, for the operations that
-    /// take a carrier-table index (realloc, the validator and carrier transfer); the alloc and
-    /// free paths reach the carrier through the block header instead (`ABLK_TO_MBC`).
-    carrier_ranges: Vec<(usize, usize, usize)>,
+    /// `allctr->mbc_list` and `allctr->sbc_list`: every carrier of the instance, linked through
+    /// its header.
+    mbc_list: CarrierList,
+    sbc_list: CarrierList,
     pending_carriers: Vec<CarrierTransfer>,
     options: AllocUtilOptions,
     stats: AllocStats,
     class_stats: [ClassStats; 2],
     allocation_type: &'static str,
-    /// Vacated `carriers` slots, reused so churn does not grow the table.
-    free_carrier_slots: Vec<usize>,
     /// Bucket list heads (`buckets` in erl_goodfit_alloc.c); 0 is an empty bucket.
     goodfit_heads: Vec<usize>,
     /// Bit per non-empty goodfit bucket, like `bucket_mask` in erl_goodfit_alloc.c.
@@ -1084,10 +1167,8 @@ impl AllocUtil {
             carrier_walks: std::cell::Cell::new(0),
             #[cfg(test)]
             verify_abandon_by_walk: true,
-            carriers: Vec::new(),
-            free_carrier_slots: Vec::new(),
-            mbc_count: 0,
-            carrier_ranges: Vec::new(),
+            mbc_list: CarrierList::default(),
+            sbc_list: CarrierList::default(),
             main_carrier: 0,
             free_root: 0,
             aoff_carrier_root: 0,
@@ -1218,7 +1299,7 @@ impl AllocUtil {
         let used = self.mbc_alloc(crr, blk, block_size)?;
         self.block_added(false, used);
         // Port of STAT_MBC_BLK_ALLOC, erl_alloc_util.c, OTP-29.1.1.
-        crr.set_blocks_size(crr.blocks_size() + used);
+        crr.stat_blk_alloc(used);
         Ok(blk)
     }
 
@@ -1290,9 +1371,8 @@ impl AllocUtil {
                 .choose_aoff_block(block_size)
                 .ok_or(AllocError::Corrupt);
         }
-        let ci = self.add_mbc(block_size)?;
-        let carrier = self.carriers[ci].as_ref().ok_or(AllocError::Corrupt)?;
-        Ok((carrier.start, self.crr(carrier.key_base)))
+        let crr = self.add_mbc(block_size)?;
+        Ok((crr.first_blk(self.mbc_header_size()), crr))
     }
 
     /// Frees a live allocation and merges adjacent free MBC blocks.
@@ -1328,7 +1408,7 @@ impl AllocUtil {
         let mut start = blk;
         let mut size = header & MBC_ABLK_SZ_MASK;
         // Port of STAT_MBC_BLK_FREE, erl_alloc_util.c, OTP-29.1.1.
-        crr.set_blocks_size(crr.blocks_size() - size);
+        crr.stat_blk_free(size);
         let mut last = header & LAST;
         if header & PREV_FREE != 0 {
             let footer = crr.load(blk - WORD);
@@ -1381,7 +1461,7 @@ impl AllocUtil {
             && start == crr.start() + self.mbc_header_size()
             && crr.start() != self.main_carrier
         {
-            return self.remove_carrier(self.carrier_index(crr)?);
+            return self.remove_carrier(crr);
         }
         self.link_free_in(crr, start, size)?;
         self.check_abandon_carrier(crr)
@@ -1399,7 +1479,7 @@ impl AllocUtil {
             return Err(AllocError::InvalidAllocation);
         }
         self.block_removed(true, size);
-        self.remove_carrier(self.carrier_index(crr)?)
+        self.remove_carrier(crr)
     }
 
     /// Returns the stable payload address while `allocation` remains allocated.
@@ -1413,25 +1493,11 @@ impl AllocUtil {
         &mut self,
         allocation: Allocation,
     ) -> Result<&mut [u8], AllocError> {
-        let block = self.live_block(allocation.id as usize)?;
-        let carrier = self
-            .carriers
-            .get_mut(block.carrier)
-            .and_then(Option::as_mut)
-            .ok_or(AllocError::Corrupt)?;
-        let start = block
-            .offset
-            .checked_sub(carrier.key_base)
-            .and_then(|offset| offset.checked_add(BLOCK_HEADER))
-            .ok_or(AllocError::Corrupt)?;
-        let end = start
-            .checked_add(allocation.size)
-            .ok_or(AllocError::Overflow)?;
-        carrier
-            .memory
-            .bytes_mut()
-            .and_then(|bytes| bytes.get_mut(start..end))
-            .ok_or(AllocError::Corrupt)
+        let (crr, block) = self.live_block(allocation.id as usize)?;
+        if allocation.size > block.size - BLOCK_HEADER {
+            return Err(AllocError::Corrupt);
+        }
+        Ok(crr.bytes_mut(block.offset + BLOCK_HEADER, allocation.size))
     }
 
     /// Payload address of an allocation this instance returned and has not freed.
@@ -1442,34 +1508,70 @@ impl AllocUtil {
         (allocation.id as usize + BLOCK_HEADER) as *mut u64
     }
 
-    /// Carrier index containing the address `key`.
-    #[inline]
-    fn carrier_of(&self, key: usize) -> Option<usize> {
-        let index = self
-            .carrier_ranges
-            .partition_point(|&(start, _, _)| start <= key)
-            .checked_sub(1)?;
-        let (start, end, carrier) = self.carrier_ranges[index];
-        (key >= start && key < end).then_some(carrier)
+    /// The carriers of `list` in list order, for the cold paths that walk every carrier (info,
+    /// the validator, teardown), as erts walks `mbc_list` / `sbc_list`.
+    fn carriers_of(&self, list: CarrierList) -> Vec<CarrierRef> {
+        let mut carriers = Vec::new();
+        let mut next = list.first;
+        while next != 0 {
+            let crr = self.crr(next);
+            carriers.push(crr);
+            next = crr.next();
+        }
+        carriers
+    }
+
+    /// Every carrier of the instance, multiblock carriers first.
+    fn all_carriers(&self) -> Vec<CarrierRef> {
+        let mut carriers = self.carriers_of(self.mbc_list);
+        carriers.extend(self.carriers_of(self.sbc_list));
+        carriers
+    }
+
+    /// Whether `start` is a carrier of this instance, by a walk of both carrier lists; only
+    /// for debug checks and the validator.
+    fn is_own_carrier(&self, start: usize) -> bool {
+        [self.mbc_list, self.sbc_list].iter().any(|list| {
+            let mut next = list.first;
+            while next != 0 {
+                if next == start {
+                    return true;
+                }
+                next = WordView::new((next + CRR_NEXT_BYTE) as *mut u64, 1)
+                    .read_word(0)
+                    .expect("carrier next word") as usize;
+            }
+            false
+        })
+    }
+
+    /// The carrier of this instance holding the word at `key`, by a walk of both carrier
+    /// lists; only for the validator.
+    fn carrier_of(&self, key: usize) -> Option<CarrierRef> {
+        self.all_carriers()
+            .into_iter()
+            .find(|crr| key >= crr.start() && key < crr.start() + crr.size())
     }
 
     /// The carrier at address `start`, which the caller derived from a block header
     /// (`ABLK_TO_MBC`, `BLK_TO_SBC`), a free block's carrier word (`FBLK_TO_MBC`), a carrier tree
-    /// node or the carrier table.
+    /// node or a carrier list link.
+    #[inline(always)]
+    fn crr(&self, start: usize) -> CarrierRef {
+        debug_assert!(self.is_own_carrier(start), "carrier {start:#x}");
+        Self::crr_unlinked(start)
+    }
+
+    /// `crr` without the debug check of list membership, for a carrier being linked, unlinked
+    /// or moved, whose header word 0 is already written.
     #[inline(always)]
     #[allow(unsafe_code)]
-    fn crr(&self, start: usize) -> CarrierRef {
-        debug_assert!(
-            self.carriers
-                .iter()
-                .flatten()
-                .any(|carrier| carrier.key_base == start),
-            "carrier {start:#x}"
-        );
+    fn crr_unlinked(start: usize) -> CarrierRef {
         // SAFETY: every caller passes the address of a live carrier of this allocator: block
-        // headers, carrier words and carrier tree nodes are written by the allocator for its own
-        // carriers, and a carrier is unlinked from the free index and the carrier tree before it
-        // is released. Addresses later loaded through the result are derived the same way.
+        // headers, carrier words, carrier tree nodes and carrier list links are written by the
+        // allocator for its own carriers, and a carrier is unlinked from the free index, the
+        // carrier tree and its carrier list before it is released. Addresses later loaded
+        // through the result are derived the same way.
         unsafe { CarrierRef::at(start) }
     }
 
@@ -1483,46 +1585,10 @@ impl AllocUtil {
         self.crr(carrier as usize)
     }
 
-    /// The carrier-table index of the carrier `crr`, for the carrier-table operations.
-    #[inline(never)]
-    fn carrier_index(&self, crr: CarrierRef) -> Result<usize, AllocError> {
-        self.carrier_of(crr.start()).ok_or(AllocError::Corrupt)
-    }
-
-    /// The carrier of carrier-table entry `index`, indexed or about to be indexed.
-    fn crr_of_index(&self, index: usize) -> Result<CarrierRef, AllocError> {
-        let carrier = self
-            .carriers
-            .get(index)
-            .and_then(Option::as_ref)
-            .ok_or(AllocError::Corrupt)?;
-        Ok(self.crr(carrier.key_base))
-    }
-
-    fn index_carrier(&mut self, index: usize) {
-        let Some(carrier) = self.carriers[index].as_ref() else {
-            return;
-        };
-        let range = (
-            carrier.key_base,
-            carrier.key_base + carrier.memory.len(),
-            index,
-        );
-        let at = self
-            .carrier_ranges
-            .partition_point(|&(start, _, _)| start < range.0);
-        self.carrier_ranges.insert(at, range);
-    }
-
-    fn unindex_carrier(&mut self, index: usize) {
-        self.carrier_ranges
-            .retain(|&(_, _, carrier)| carrier != index);
-    }
-
     /// Reads word `word` of the block or carrier node at address `key`, checked against the
-    /// carrier holding it, for the validator and the carrier-table operations.
+    /// carrier holding it, for the validator.
     fn word_at(&self, key: usize, word: usize) -> Result<usize, AllocError> {
-        let crr = self.crr_of_index(self.carrier_of(key).ok_or(AllocError::Corrupt)?)?;
+        let crr = self.carrier_of(key).ok_or(AllocError::Corrupt)?;
         let addr = key + word * WORD;
         if !crr.holds(addr) {
             return Err(AllocError::Corrupt);
@@ -1530,23 +1596,15 @@ impl AllocUtil {
         Ok(crr.load(addr))
     }
 
-    /// Decodes the block header at `key`; SBC blocks carry all three flags like erts' SBC_BLK_HDR.
-    fn blk(&self, key: usize) -> Result<Block, AllocError> {
-        let index = self.carrier_of(key).ok_or(AllocError::Corrupt)?;
-        self.blk_in(index, key)
-    }
-
-    /// Like `blk` for a block known to live in carrier `index`, which may be outside the address
-    /// index (one being resized or imported).
-    fn blk_in(&self, index: usize, key: usize) -> Result<Block, AllocError> {
-        let crr = self.crr_of_index(index)?;
+    /// Decodes the block header at `key` of carrier `crr`; SBC blocks carry all three flags like
+    /// erts' SBC_BLK_HDR.
+    fn blk_in(&self, crr: CarrierRef, key: usize) -> Result<Block, AllocError> {
         if !crr.holds(key) {
             return Err(AllocError::Corrupt);
         }
         let header = crr.load(key);
         if crr.is_sbc() {
             return Ok(Block {
-                carrier: index,
                 offset: key,
                 size: header & SBC_BLK_SZ_MASK,
                 allocated: true,
@@ -1561,7 +1619,6 @@ impl AllocUtil {
             header & MBC_FBLK_SZ_MASK
         };
         Ok(Block {
-            carrier: index,
             offset: key,
             size,
             allocated,
@@ -1570,33 +1627,37 @@ impl AllocUtil {
         })
     }
 
-    /// Validates a caller-supplied allocation address.
+    /// The carrier and block of a live allocation, from its block header (`UMEM2BLK`,
+    /// `IS_SBC_BLK`, `BLK_TO_SBC`, `ABLK_TO_MBC`), as erts trusts the pointer it is given.
     #[inline(always)]
-    fn live_block(&self, key: usize) -> Result<Block, AllocError> {
-        let index = self.carrier_of(key).ok_or(AllocError::InvalidAllocation)?;
-        let carrier = self.carriers[index]
-            .as_ref()
-            .ok_or(AllocError::InvalidAllocation)?;
-        if key < carrier.start || (carrier.sbc && key != carrier.start) {
-            return Err(AllocError::InvalidAllocation);
-        }
-        let block = self.blk_in(index, key)?;
+    fn live_block(&self, key: usize) -> Result<(CarrierRef, Block), AllocError> {
+        let header = WordView::new(key as *mut u64, 1)
+            .read_word(0)
+            .ok_or(AllocError::InvalidAllocation)? as usize;
+        let crr = if is_sbc_blk_hdr(header) {
+            self.crr(blk_to_sbc(key))
+        } else {
+            if header & FREE != 0 {
+                return Err(AllocError::InvalidAllocation);
+            }
+            self.crr(ablk_to_mbc(key, header))
+        };
+        let block = self.blk_in(crr, key)?;
         if !block.allocated || block.size == 0 {
             return Err(AllocError::InvalidAllocation);
         }
-        Ok(block)
+        Ok((crr, block))
     }
 
     /// Blocks of one carrier in address order, walked through their headers.
-    fn carrier_blocks(&self, index: usize) -> Result<Vec<Block>, AllocError> {
+    fn carrier_blocks(&self, crr: CarrierRef) -> Result<Vec<Block>, AllocError> {
         #[cfg(test)]
         self.carrier_walks.set(self.carrier_walks.get() + 1);
-        let carrier = self.carriers[index].as_ref().ok_or(AllocError::Corrupt)?;
-        let end = carrier.key_base + carrier.size;
+        let end = crr.start() + crr.size();
         let mut blocks = Vec::new();
-        let mut pos = carrier.start;
+        let mut pos = crr.first_blk(self.mbc_header_size());
         loop {
-            let block = self.blk(pos)?;
+            let block = self.blk_in(crr, pos)?;
             if block.size == 0 || pos + block.size > end {
                 return Err(AllocError::Corrupt);
             }
@@ -1609,57 +1670,28 @@ impl AllocUtil {
         }
     }
 
-    /// Copies `len` payload bytes between two live blocks, possibly in different carriers.
-    fn copy_payload(&mut self, from: usize, to: usize, len: usize) -> Result<(), AllocError> {
-        let source_index = self.carrier_of(from).ok_or(AllocError::Corrupt)?;
-        let target_index = self.carrier_of(to).ok_or(AllocError::Corrupt)?;
-        if source_index == target_index {
-            let carrier = self.carriers[source_index]
-                .as_mut()
-                .ok_or(AllocError::Corrupt)?;
-            let source = from - carrier.key_base + BLOCK_HEADER;
-            let target = to - carrier.key_base + BLOCK_HEADER;
-            let bytes = carrier.memory.bytes_mut().ok_or(AllocError::Corrupt)?;
-            if source.max(target) + len > bytes.len() {
-                return Err(AllocError::Corrupt);
-            }
-            bytes.copy_within(source..source + len, target);
-            return Ok(());
-        }
-        let [Some(source), Some(target)] = self
-            .carriers
-            .get_disjoint_mut([source_index, target_index])
-            .map_err(|_| AllocError::Corrupt)?
-        else {
-            return Err(AllocError::Corrupt);
-        };
-        let source_offset = from - source.key_base + BLOCK_HEADER;
-        let target_offset = to - target.key_base + BLOCK_HEADER;
-        let source_bytes = source
-            .memory
-            .bytes()
-            .and_then(|bytes| bytes.get(source_offset..source_offset + len))
-            .ok_or(AllocError::Corrupt)?;
-        target
-            .memory
-            .bytes_mut()
-            .and_then(|bytes| bytes.get_mut(target_offset..target_offset + len))
-            .ok_or(AllocError::Corrupt)?
-            .copy_from_slice(source_bytes);
-        Ok(())
-    }
-
-    /// In-place block resize: the net change of STAT_MBC_BLK_FREE plus STAT_MBC_BLK_ALLOC.
-    #[inline(always)]
-    fn carrier_blk_resize(
+    /// Copies `len` payload bytes from the block `from` of carrier `from_crr` to the block `to`
+    /// of carrier `to_crr`; the ranges may overlap inside one carrier (`sys_memmove`).
+    fn copy_payload(
         &mut self,
-        carrier: usize,
-        old: usize,
-        new: usize,
-    ) -> Result<(), AllocError> {
-        let crr = self.crr_of_index(carrier)?;
-        crr.set_blocks_size(crr.blocks_size() - old + new);
-        Ok(())
+        from_crr: CarrierRef,
+        from: usize,
+        to_crr: CarrierRef,
+        to: usize,
+        len: usize,
+    ) {
+        let (source, target) = (from + BLOCK_HEADER, to + BLOCK_HEADER);
+        if from_crr.start() == to_crr.start() {
+            let low = source.min(target);
+            let span = source.max(target) + len - low;
+            from_crr
+                .bytes_mut(low, span)
+                .copy_within(source - low..source - low + len, target - low);
+        } else {
+            to_crr
+                .bytes_mut(target, len)
+                .copy_from_slice(from_crr.bytes(source, len));
+        }
     }
 
     /// Port of aoff_largest_fblk_in_mbc, erl_ao_firstfit_alloc.c, OTP-29.1.1: the carrier tree
@@ -1675,15 +1707,15 @@ impl AllocUtil {
         let abandon = self.abandon_decision(crr);
         #[cfg(test)]
         if self.verify_abandon_by_walk {
-            let index = self.carrier_index(crr)?;
             assert_eq!(
                 abandon,
-                self.abandon_decision_by_walk(index),
-                "carrier {index}"
+                self.abandon_decision_by_walk(crr),
+                "carrier {:#x}",
+                crr.start()
             );
         }
         if abandon {
-            self.abandon_carrier(self.carrier_index(crr)?)?;
+            self.abandon_carrier(crr)?;
         }
         Ok(())
     }
@@ -1706,40 +1738,33 @@ impl AllocUtil {
 
     /// The same decision recomputed by walking every carrier, for the tests.
     #[cfg(test)]
-    fn abandon_decision_by_walk(&self, carrier_index: usize) -> bool {
+    fn abandon_decision_by_walk(&self, crr: CarrierRef) -> bool {
         let walks = self.carrier_walks.get();
-        let decision = self.abandon_decision_walk_inner(carrier_index);
+        let decision = self.abandon_decision_walk_inner(crr);
         self.carrier_walks.set(walks);
         decision
     }
 
     #[cfg(test)]
-    fn abandon_decision_walk_inner(&self, carrier_index: usize) -> bool {
+    fn abandon_decision_walk_inner(&self, crr: CarrierRef) -> bool {
         if !self.abandon || self.pending_carriers.len() >= self.options.acnl {
             return false;
         }
-        let Some(carrier) = self.carriers.get(carrier_index).and_then(Option::as_ref) else {
-            return false;
-        };
-        if carrier.sbc || carrier.key_base == self.main_carrier {
+        if crr.is_sbc() || crr.start() == self.main_carrier {
             return false;
         }
         let (mut mbc_allocated, mut mbc_size) = (0, 0);
-        for (index, entry) in self.carriers.iter().enumerate() {
-            let Some(entry) = entry else { continue };
-            if entry.sbc {
-                continue;
-            }
-            mbc_size += entry.size;
+        for entry in self.carriers_of(self.mbc_list) {
+            mbc_size += entry.size();
             mbc_allocated += self
-                .carrier_blocks(index)
+                .carrier_blocks(entry)
                 .unwrap()
                 .iter()
                 .filter(|block| block.allocated)
                 .map(|block| block.size)
                 .sum::<usize>();
         }
-        let blocks = self.carrier_blocks(carrier_index).unwrap();
+        let blocks = self.carrier_blocks(crr).unwrap();
         let allocated = blocks
             .iter()
             .filter(|block| block.allocated)
@@ -1752,100 +1777,74 @@ impl AllocUtil {
             .max()
             .unwrap_or(0);
         mbc_allocated <= percent_limit(mbc_size, self.options.acul)
-            && allocated <= percent_limit(carrier.size, self.options.acul)
+            && allocated <= percent_limit(crr.size(), self.options.acul)
             && largest_free >= self.options.acfml
     }
 
+    /// Port of abandon_carrier, erl_alloc_util.c, OTP-29.1.1: STAT_MBC_CPOOL_ABANDON,
+    /// `unlink_carrier(&allctr->mbc_list)`, `remove_mbc` (the carrier node only: the free blocks
+    /// stay in the carrier's own tree), `carrier_mem_discard_free_blocks`, then the pool insert.
     #[inline(never)]
-    fn abandon_carrier(&mut self, carrier_index: usize) -> Result<(), AllocError> {
-        self.discard_free_blocks(carrier_index)?;
-        self.detach_carrier(carrier_index)
+    fn abandon_carrier(&mut self, crr: CarrierRef) -> Result<(), AllocError> {
+        if crr.is_sbc() || crr.start() == self.main_carrier {
+            return Err(AllocError::Corrupt);
+        }
+        let size = crr.size();
+        let mseg = crr.is_mseg();
+        let (blocks, blocks_size) = crr.blocks_stat();
+        self.class_stats[0].blocks.current -= blocks;
+        self.set_blocks_size(false, self.blocks_size_current(false) - blocks_size);
+        if mseg {
+            self.mseg.release_transferred(size);
+        }
+        self.carrier_removed(false, mseg, size);
+        self.stats.carriers -= 1;
+        self.stats.carriers_size -= size;
+        if mseg {
+            self.stats.mseg_carriers -= 1;
+            self.stats.mseg_carriers_size -= size;
+        } else {
+            self.stats.sys_alloc_carriers -= 1;
+            self.stats.sys_alloc_carriers_size -= size;
+        }
+        // `remove_mbc` before `unlink_carrier` (erts: the reverse): the debug link checks of
+        // the carrier tree accept only nodes of listed carriers.
+        self.aoff_remove_mbc(crr);
+        self.unlink_carrier(false, crr);
+        self.discard_free_blocks(crr)?;
+        // erts inserts into the pool here (cpool_insert); the instance layer publishes the
+        // parked carrier after the operation (see Known gaps of alloc_carrier_list).
+        self.pending_carriers.push(CarrierTransfer { crr });
+        Ok(())
     }
 
-    fn discard_free_blocks(&mut self, carrier_index: usize) -> Result<(), AllocError> {
-        let carrier = self.carriers[carrier_index]
-            .as_ref()
-            .ok_or(AllocError::Corrupt)?;
-        let crr = self.crr(carrier.key_base);
+    /// Port of carrier_mem_discard_free_blocks, erl_alloc_util.c, OTP-29.1.1: whole pages of the
+    /// free blocks after their tree node go back to the OS.
+    fn discard_free_blocks(&mut self, crr: CarrierRef) -> Result<(), AllocError> {
         if self.options.acful == 0 || crr.blocks_size() > crr.discard_limit() {
             return Ok(());
         }
-        let blocks = self.carrier_blocks(carrier_index)?;
-        let base = carrier.key_base;
-        let memory_base = carrier.memory.as_ptr() as usize;
+        let blocks = self.carrier_blocks(crr)?;
+        let base = crr.start();
         let page = page_size();
+        // The mapping stays owned by the carrier header; the view only advises on it.
+        let mut region = std::mem::ManuallyDrop::new(carrier_region(crr));
         for block in blocks.iter().filter(|block| !block.allocated) {
             // Free-list links (header, carrier and tree words) stay intact: only whole pages after them go.
-            let payload = memory_base + block.offset - base + BF_NODE_SIZE;
-            let end = memory_base + block.offset - base + block.size - FOOTER;
+            let payload = block.offset + BF_NODE_SIZE;
+            let end = block.offset + block.size - FOOTER;
             let discard_start = payload.div_ceil(page) * page;
             let discard_end = end / page * page;
             if discard_end > discard_start {
-                self.carriers[carrier_index]
-                    .as_mut()
-                    .ok_or(AllocError::Corrupt)?
-                    .memory
+                region
                     .advise_range(
-                        discard_start - memory_base,
+                        discard_start - base,
                         discard_end - discard_start,
                         libc::MADV_FREE,
                     )
                     .map_err(AllocError::mapped)?;
             }
         }
-        Ok(())
-    }
-
-    fn detach_carrier(&mut self, carrier_index: usize) -> Result<(), AllocError> {
-        let carrier = self.carriers[carrier_index]
-            .as_ref()
-            .ok_or(AllocError::Corrupt)?;
-        if carrier.sbc || carrier.key_base == self.main_carrier {
-            return Err(AllocError::Corrupt);
-        }
-        let transfer_blocks = self.carrier_blocks(carrier_index)?;
-        let transfer_allocations = transfer_blocks
-            .iter()
-            .filter(|block| block.allocated)
-            .map(|block| {
-                (
-                    Allocation {
-                        id: block.offset as u64,
-                        size: block.size - BLOCK_HEADER,
-                    },
-                    block.offset,
-                )
-            })
-            .collect::<Vec<_>>();
-        for block in transfer_blocks.iter().filter(|block| !block.allocated) {
-            self.unlink_free(block.offset)?;
-        }
-        self.aoff_remove_carrier_node(carrier_index)?;
-        for block in transfer_blocks.iter().filter(|block| block.allocated) {
-            self.block_removed(false, block.size);
-        }
-        let carrier = self
-            .vacate_carrier(carrier_index)
-            .ok_or(AllocError::Corrupt)?;
-        if carrier.mseg {
-            self.mseg.release_transferred(carrier.size);
-        }
-        self.carrier_removed(false, carrier.mseg, carrier.size);
-        self.stats.carriers -= 1;
-        self.stats.carriers_size -= carrier.size;
-        if carrier.mseg {
-            self.stats.mseg_carriers -= 1;
-            self.stats.mseg_carriers_size -= carrier.size;
-        } else {
-            self.stats.sys_alloc_carriers -= 1;
-            self.stats.sys_alloc_carriers_size -= carrier.size;
-        }
-        self.pending_carriers.push(CarrierTransfer {
-            origin_instance: carrier.origin_instance,
-            carrier,
-            blocks: transfer_blocks,
-            allocations: transfer_allocations,
-        });
         Ok(())
     }
 
@@ -1907,54 +1906,49 @@ impl AllocUtil {
         self.options.acnl
     }
 
+    /// Takes over an abandoned carrier: its owner word names this instance, it is linked into
+    /// `mbc_list` and its carrier node into the carrier tree. Its blocks keep their addresses
+    /// and its free blocks their tree in the header.
+    ///
+    /// Port of the fetch half of cpool_fetch / cpool_delete and of `aoff_add_mbc`,
+    /// erl_alloc_util.c and erl_ao_firstfit_alloc.c, OTP-29.1.1, with STAT_MBC_CPOOL_FETCH.
     pub(crate) fn import_carrier_transfer(
         &mut self,
-        mut transfer: CarrierTransfer,
-    ) -> Result<Vec<(Allocation, Allocation)>, AllocError> {
-        if !is_aoff(self.strategy) || transfer.carrier.sbc {
+        transfer: CarrierTransfer,
+    ) -> Result<(), AllocError> {
+        if !is_aoff(self.strategy) || transfer.crr.is_sbc() {
             return Err(AllocError::Corrupt);
         }
-        transfer.carrier.in_aoff_tree = false;
-        let carrier_index = self.insert_carrier(transfer.carrier);
-        // The cpool fields travel with the carrier memory; the rest of the header is rewritten.
-        let crr = self.crr_of_index(carrier_index)?;
-        let cpool = (crr.blocks_size(), crr.abandon_limit(), crr.discard_limit());
-        self.write_carrier(carrier_index, cpool)?;
-        self.aoff_add_carrier_node(carrier_index)?;
-        // Blocks keep their addresses with the carrier memory, so allocations keep their identity.
-        let mut remapped = Vec::with_capacity(transfer.allocations.len());
-        for (old, offset) in transfer.allocations {
-            let size = self.blk(offset)?.size;
-            self.block_added(false, size);
-            remapped.push((old, old));
-        }
-        for block in transfer.blocks {
-            if !block.allocated {
-                let block = self.blk(block.offset)?;
-                self.write_block(&block)?;
-                self.link_free(block.offset)?;
-            }
-        }
-        let carrier = self.carriers[carrier_index]
-            .as_ref()
-            .ok_or(AllocError::Corrupt)?;
-        let carrier_size = carrier.size;
-        let mseg = carrier.mseg;
+        let crr = transfer.into_crr();
+        WordView::new(crr.start() as *mut u64, CARRIER_ALLCTR_WORD + 1).atomic_store(
+            CARRIER_ALLCTR_WORD,
+            crr_allctr_word(self.instance_index, 0),
+            Ordering::Release,
+        );
+        self.link_carrier(false, crr);
+        self.aoff_add_mbc(crr);
+        let size = crr.size();
+        let mseg = crr.is_mseg();
         if mseg {
-            self.mseg.adopt_existing(carrier_size);
+            self.mseg.adopt_existing(size);
         }
         self.stats.carriers += 1;
-        self.stats.carriers_size += carrier_size;
-        self.carrier_added(false, mseg, carrier_size);
+        self.stats.carriers_size += size;
+        self.carrier_added(false, mseg, size);
         if mseg {
             self.stats.mseg_carriers += 1;
-            self.stats.mseg_carriers_size += carrier_size;
+            self.stats.mseg_carriers_size += size;
         } else {
             self.stats.sys_alloc_carriers += 1;
-            self.stats.sys_alloc_carriers_size += carrier_size;
+            self.stats.sys_alloc_carriers_size += size;
         }
+        let (blocks, blocks_size) = crr.blocks_stat();
+        let class = &mut self.class_stats[0];
+        class.blocks.current += blocks;
+        Self::update_series(&mut class.blocks);
+        self.set_blocks_size(false, self.blocks_size_current(false) + blocks_size);
         self.update_carrier_peak();
-        Ok(remapped)
+        Ok(())
     }
 
     /// Resizes an allocation, preserving its prefix and moving only when needed.
@@ -1965,19 +1959,16 @@ impl AllocUtil {
         size: usize,
     ) -> Result<Allocation, AllocError> {
         self.stats.realloc_calls += 1;
-        let old = self.live_block(allocation.id as usize)?;
+        let (crr, old) = self.live_block(allocation.id as usize)?;
         let old_offset = old.offset;
         let same = Allocation {
             id: allocation.id,
             size,
         };
         let needed = block_size(size, self.strategy)?;
-        let old_sbc = self.carriers[old.carrier]
-            .as_ref()
-            .ok_or(AllocError::Corrupt)?
-            .sbc;
+        let old_sbc = crr.is_sbc();
         if old_sbc && needed >= self.sbct() {
-            match self.resize_sbc(old_offset, needed) {
+            match self.resize_sbc(crr, old, needed) {
                 Ok(moved) => {
                     return Ok(Allocation {
                         id: moved as u64,
@@ -1989,16 +1980,13 @@ impl AllocUtil {
             }
         }
         if old_sbc && needed < self.sbct() {
-            let carrier = self.carriers[old.carrier]
-                .as_ref()
-                .ok_or(AllocError::Corrupt)?;
             let used = SBC_HEADER
                 .checked_add(BLOCK_HEADER)
                 .and_then(|n| n.checked_add(size))
                 .ok_or(AllocError::Overflow)?;
-            let slack = carrier.size.saturating_sub(used);
-            if (slack as u128) * 100 < (self.options.rsbcmt as u128) * (carrier.size as u128) {
-                match self.resize_sbc(old_offset, needed) {
+            let slack = crr.size().saturating_sub(used);
+            if (slack as u128) * 100 < (self.options.rsbcmt as u128) * (crr.size() as u128) {
+                match self.resize_sbc(crr, old, needed) {
                     Ok(moved) => {
                         return Ok(Allocation {
                             id: moved as u64,
@@ -2013,7 +2001,7 @@ impl AllocUtil {
         let next_free = if old_sbc || old.last {
             None
         } else {
-            Some(self.blk(old_offset + old.size)?).filter(|block| !block.allocated)
+            Some(self.blk_in(crr, old_offset + old.size)?).filter(|block| !block.allocated)
         };
         let tiny_shrink_can_merge = next_free.is_some();
         if !old_sbc && needed == old.size
@@ -2032,15 +2020,15 @@ impl AllocUtil {
             let mut candidate_start = old_offset;
             let mut candidate_size = old.size;
             if old.prev_free {
-                candidate_start = self.previous_block(old_offset)?;
-                candidate_size += self.blk(candidate_start)?.size;
+                candidate_start = self.previous_block(crr, old_offset)?;
+                candidate_size += self.blk_in(crr, candidate_start)?.size;
             }
             if let Some(next) = next_free {
                 candidate_size += next.size;
             }
             let tree_better = match self.choose_free(needed)? {
                 Some(candidate) => {
-                    let candidate_block_size = self.blk(candidate)?.size;
+                    let candidate_block_size = self.fblk_size(candidate);
                     candidate_block_size < candidate_size
                         || (self.strategy == Strategy::AddressOrderBestFit
                             && candidate_block_size == candidate_size
@@ -2051,7 +2039,8 @@ impl AllocUtil {
             if large_shrink && tree_better {
                 let replacement = self.alloc(size)?;
                 let copy = size.min(old.size.saturating_sub(BLOCK_HEADER));
-                self.copy_payload(old_offset, replacement.id as usize, copy)?;
+                let (to_crr, _) = self.live_block(replacement.id as usize)?;
+                self.copy_payload(crr, old_offset, to_crr, replacement.id as usize, copy);
                 self.free(allocation)?;
                 self.stats.alloc_calls = self.stats.alloc_calls.saturating_sub(1);
                 self.stats.free_calls = self.stats.free_calls.saturating_sub(1);
@@ -2063,7 +2052,6 @@ impl AllocUtil {
             && (old.size - needed >= min_block_size(self.strategy) || tiny_shrink_can_merge)
         {
             let mut tail = Block {
-                carrier: old.carrier,
                 offset: old_offset + needed,
                 size: old.size - needed,
                 allocated: false,
@@ -2071,22 +2059,25 @@ impl AllocUtil {
                 last: old.last,
             };
             if let Some(next) = next_free {
-                self.unlink_free(next.offset)?;
+                self.unlink_free(crr, next.offset)?;
                 tail.size += next.size;
                 tail.last = next.last;
             }
-            self.write_block(&Block {
-                size: needed,
-                last: false,
-                ..old
-            })?;
-            self.write_block(&tail)?;
+            self.write_block(
+                crr,
+                &Block {
+                    size: needed,
+                    last: false,
+                    ..old
+                },
+            )?;
+            self.write_block(crr, &tail)?;
             if !tail.last {
-                self.set_next_prev_free(&tail, true)?;
+                self.set_next_prev_free(crr, &tail, true)?;
             }
-            self.link_free(tail.offset)?;
+            self.link_free(crr, tail.offset)?;
             self.block_resized(false, old.size, needed);
-            self.carrier_blk_resize(old.carrier, old.size, needed)?;
+            crr.stat_blk_resize(old.size, needed);
             return Ok(same);
         }
         if !old_sbc
@@ -2094,7 +2085,7 @@ impl AllocUtil {
             && let Some(next) = next_free
             && old.size + next.size >= needed
         {
-            self.unlink_free(next.offset)?;
+            self.unlink_free(crr, next.offset)?;
             let total = old.size + next.size;
             let grown = if total - needed >= min_block_size(self.strategy) {
                 let grown = Block {
@@ -2103,19 +2094,18 @@ impl AllocUtil {
                     ..old
                 };
                 let tail = Block {
-                    carrier: old.carrier,
                     offset: old_offset + needed,
                     size: total - needed,
                     allocated: false,
                     prev_free: false,
                     last: next.last,
                 };
-                self.write_block(&grown)?;
-                self.write_block(&tail)?;
+                self.write_block(crr, &grown)?;
+                self.write_block(crr, &tail)?;
                 if !tail.last {
-                    self.set_next_prev_free(&tail, true)?;
+                    self.set_next_prev_free(crr, &tail, true)?;
                 }
-                self.link_free(tail.offset)?;
+                self.link_free(crr, tail.offset)?;
                 grown
             } else {
                 let grown = Block {
@@ -2123,24 +2113,24 @@ impl AllocUtil {
                     last: next.last,
                     ..old
                 };
-                self.write_block(&grown)?;
+                self.write_block(crr, &grown)?;
                 if !grown.last {
-                    self.set_next_prev_free(&grown, false)?;
+                    self.set_next_prev_free(crr, &grown, false)?;
                 }
                 grown
             };
             self.block_resized(false, old.size, grown.size);
-            self.carrier_blk_resize(old.carrier, old.size, grown.size)?;
+            crr.stat_blk_resize(old.size, grown.size);
             return Ok(same);
         }
         if !old_sbc && old.prev_free && (needed > old.size || large_shrink) {
-            let previous = self.previous_block(old_offset)?;
-            let prev = self.blk(previous)?;
+            let previous = self.previous_block(crr, old_offset)?;
+            let prev = self.blk_in(crr, previous)?;
             let candidate_size = prev.size + old.size + next_free.map_or(0, |next| next.size);
             if candidate_size >= needed {
                 let external_is_better = match self.choose_free(needed)? {
                     Some(block) => {
-                        let block_size = self.blk(block)?.size;
+                        let block_size = self.fblk_size(block);
                         block_size < candidate_size
                             || (self.strategy == Strategy::AddressOrderBestFit
                                 && block_size == candidate_size
@@ -2149,9 +2139,9 @@ impl AllocUtil {
                     None => false,
                 };
                 if !external_is_better {
-                    self.unlink_free(previous)?;
+                    self.unlink_free(crr, previous)?;
                     if let Some(next) = next_free {
-                        self.unlink_free(next.offset)?;
+                        self.unlink_free(crr, next.offset)?;
                     }
                     let last = next_free.map_or(old.last, |next| next.last);
                     let remainder = candidate_size - needed;
@@ -2159,33 +2149,32 @@ impl AllocUtil {
                     let used = if split { needed } else { candidate_size };
                     // The payload moves down into the previous block; regions may overlap.
                     let copy = size.min(old.size - BLOCK_HEADER);
-                    self.copy_payload(old_offset, previous, copy)?;
+                    self.copy_payload(crr, old_offset, crr, previous, copy);
                     let moved = Block {
                         size: used,
                         allocated: true,
                         last: last && !split,
                         ..prev
                     };
-                    self.write_block(&moved)?;
+                    self.write_block(crr, &moved)?;
                     if split {
                         let tail = Block {
-                            carrier: prev.carrier,
                             offset: previous + needed,
                             size: remainder,
                             allocated: false,
                             prev_free: false,
                             last,
                         };
-                        self.write_block(&tail)?;
+                        self.write_block(crr, &tail)?;
                         if !last {
-                            self.set_next_prev_free(&tail, true)?;
+                            self.set_next_prev_free(crr, &tail, true)?;
                         }
-                        self.link_free(tail.offset)?;
+                        self.link_free(crr, tail.offset)?;
                     } else if !last {
-                        self.set_next_prev_free(&moved, false)?;
+                        self.set_next_prev_free(crr, &moved, false)?;
                     }
                     self.block_resized(false, old.size, used);
-                    self.carrier_blk_resize(old.carrier, old.size, used)?;
+                    crr.stat_blk_resize(old.size, used);
                     return Ok(Allocation {
                         id: previous as u64,
                         size,
@@ -2201,7 +2190,8 @@ impl AllocUtil {
             }
         };
         let copy = old.size.saturating_sub(BLOCK_HEADER).min(size);
-        self.copy_payload(old_offset, replacement.id as usize, copy)?;
+        let (to_crr, _) = self.live_block(replacement.id as usize)?;
+        self.copy_payload(crr, old_offset, to_crr, replacement.id as usize, copy);
         self.free(allocation)?;
         self.stats.alloc_calls = self.stats.alloc_calls.saturating_sub(1);
         self.stats.free_calls = self.stats.free_calls.saturating_sub(1);
@@ -2217,16 +2207,16 @@ impl AllocUtil {
     pub fn info(&self) -> AllocatorInfo {
         let mut mbcs = AllocatorClassInfo::default();
         let mut sbcs = AllocatorClassInfo::default();
-        for carrier in self.carriers.iter().flatten() {
-            let class = if carrier.sbc { &mut sbcs } else { &mut mbcs };
+        for crr in self.all_carriers() {
+            let class = if crr.is_sbc() { &mut sbcs } else { &mut mbcs };
             class.carriers += 1;
-            class.carriers_size += carrier.size;
-            if carrier.mseg {
+            class.carriers_size += crr.size();
+            if crr.is_mseg() {
                 class.mseg_alloc_carriers += 1;
-                class.mseg_alloc_carriers_size += carrier.size;
+                class.mseg_alloc_carriers_size += crr.size();
             } else {
                 class.sys_alloc_carriers += 1;
-                class.sys_alloc_carriers_size += carrier.size;
+                class.sys_alloc_carriers_size += crr.size();
             }
         }
         for (info, stats, sbc) in [
@@ -2286,20 +2276,12 @@ impl AllocUtil {
         offset: usize,
         bytes: &[u8],
     ) -> Result<(), AllocError> {
-        let block = self.live_block(allocation.id as usize)?;
-        let end = offset
+        let (crr, block) = self.live_block(allocation.id as usize)?;
+        offset
             .checked_add(bytes.len())
-            .filter(|end| *end <= allocation.size)
+            .filter(|end| *end <= allocation.size && *end <= block.size - BLOCK_HEADER)
             .ok_or(AllocError::OutOfBounds)?;
-        let carrier = self.carriers[block.carrier]
-            .as_mut()
-            .ok_or(AllocError::Corrupt)?;
-        let start = block.offset - carrier.key_base + BLOCK_HEADER;
-        carrier
-            .memory
-            .bytes_mut()
-            .and_then(|memory| memory.get_mut(start + offset..start + end))
-            .ok_or(AllocError::Corrupt)?
+        crr.bytes_mut(block.offset + BLOCK_HEADER + offset, bytes.len())
             .copy_from_slice(bytes);
         Ok(())
     }
@@ -2311,22 +2293,12 @@ impl AllocUtil {
         offset: usize,
         out: &mut [u8],
     ) -> Result<(), AllocError> {
-        let block = self.live_block(allocation.id as usize)?;
-        let end = offset
+        let (crr, block) = self.live_block(allocation.id as usize)?;
+        offset
             .checked_add(out.len())
-            .filter(|end| *end <= allocation.size)
+            .filter(|end| *end <= allocation.size && *end <= block.size - BLOCK_HEADER)
             .ok_or(AllocError::OutOfBounds)?;
-        let carrier = self.carriers[block.carrier]
-            .as_ref()
-            .ok_or(AllocError::Corrupt)?;
-        let start = block.offset - carrier.key_base + BLOCK_HEADER;
-        out.copy_from_slice(
-            carrier
-                .memory
-                .bytes()
-                .and_then(|memory| memory.get(start + offset..start + end))
-                .ok_or(AllocError::Corrupt)?,
-        );
+        out.copy_from_slice(crr.bytes(block.offset + BLOCK_HEADER + offset, out.len()));
         Ok(())
     }
 
@@ -2335,79 +2307,78 @@ impl AllocUtil {
         let mut free = HashSet::default();
         let mut count = [0usize; 2];
         let mut bytes = [0usize; 2];
-        for (ci, c) in self
-            .carriers
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| c.as_ref().map(|c| (i, c)))
-        {
-            let mut pos = c.start;
-            let end = c.key_base + c.size;
-            let carrier_header = c.memory.read_word(0).ok_or(AllocError::Corrupt)?;
-            let expected_carrier_flags =
-                (if c.sbc { SBC } else { 0 }) | (if c.mseg { MSEG_CARRIER } else { 0 });
-            if carrier_header & !CARRIER_FLAGS != c.size
-                || carrier_header & CARRIER_FLAGS != expected_carrier_flags
-                || (!c.sbc && (c.key_base & !SACRR_UNIT_MASK) != 0)
-                || c.memory.read_word(CARRIER_ALLCTR_WORD * WORD)
-                    != Some(crr_allctr_word(self.instance_index, 0) as usize)
-                || c.start - c.key_base
-                    != if c.sbc {
-                        SBC_HEADER
-                    } else {
-                        self.mbc_header_size()
-                    }
+        for (list, sbc) in [(self.mbc_list, false), (self.sbc_list, true)] {
+            let mut prev = 0;
+            for c in self.carriers_of(list) {
+                if c.prev() != prev || c.is_sbc() != sbc {
+                    return Err(AllocError::Corrupt);
+                }
+                prev = c.start();
+            }
+            if list.last != prev {
+                return Err(AllocError::Corrupt);
+            }
+        }
+        for c in self.all_carriers() {
+            let sbc = c.is_sbc();
+            let base = c.start();
+            let end = base + c.size();
+            let mut pos = c.first_blk(self.mbc_header_size());
+            if (!sbc && (base & !SACRR_UNIT_MASK) != 0)
+                || WordView::new(base as *mut u64, CARRIER_ALLCTR_WORD + 1)
+                    .read_word(CARRIER_ALLCTR_WORD)
+                    != Some(crr_allctr_word(self.instance_index, 0))
             {
                 return Err(AllocError::Corrupt);
             }
             let mut previous_free = false;
             let mut carrier_bytes = 0;
+            let mut carrier_blocks = 0;
             while pos < end {
-                let b = self.blk(pos)?;
-                if b.carrier != ci
-                    || b.offset != pos
-                    || b.size < min_block_size(self.strategy)
-                    || pos + b.size > end
-                {
+                let b = self.blk_in(c, pos)?;
+                if b.size < min_block_size(self.strategy) || pos + b.size > end {
                     return Err(AllocError::Corrupt);
                 }
-                let rel = pos - c.key_base;
-                let h = c.memory.read_word(rel).ok_or(AllocError::Corrupt)?;
-                if (c.sbc && h & SBC_BLK_HDR_FLG != SBC_BLK_HDR_FLG)
-                    || (!c.sbc && b.prev_free != previous_free)
-                    || (!c.sbc && previous_free && !b.allocated)
+                let h = c.load(pos);
+                if (sbc && h & SBC_BLK_HDR_FLG != SBC_BLK_HDR_FLG)
+                    || (!sbc && b.prev_free != previous_free)
+                    || (!sbc && previous_free && !b.allocated)
                 {
                     return Err(AllocError::Corrupt);
                 }
                 previous_free = !b.allocated;
-                if !b.allocated && !c.sbc {
+                if !b.allocated && !sbc {
                     free.insert(pos);
-                    if c.memory.read_word(rel + WORD) != Some(c.key_base) {
+                    if c.load(pos + WORD) != base {
                         return Err(AllocError::Corrupt);
                     }
-                    if !b.last && c.memory.read_word(rel + b.size - WORD) != Some(b.size) {
+                    if !b.last && c.load(pos + b.size - WORD) != b.size {
                         return Err(AllocError::Corrupt);
                     }
                 } else {
-                    if !c.sbc && ablk_to_mbc(pos, h) != c.key_base {
+                    if !sbc && ablk_to_mbc(pos, h) != base {
                         return Err(AllocError::Corrupt);
                     }
-                    count[usize::from(c.sbc)] += 1;
-                    bytes[usize::from(c.sbc)] += b.size;
+                    count[usize::from(sbc)] += 1;
+                    bytes[usize::from(sbc)] += b.size;
                     carrier_bytes += b.size;
+                    carrier_blocks += 1;
                 }
                 pos += b.size;
                 if b.last {
-                    if !c.sbc && pos != end {
+                    if !sbc && pos != end {
                         return Err(AllocError::Corrupt);
                     }
                     break;
                 }
             }
-            if !c.sbc && pos != end {
+            if !sbc && pos != end {
                 return Err(AllocError::Corrupt);
             }
-            if !c.sbc && carrier_bytes != self.crr(c.key_base).blocks_size() {
+            if !sbc
+                && (carrier_bytes != c.blocks_size()
+                    || (carrier_blocks, carrier_bytes) != c.blocks_stat())
+            {
                 return Err(AllocError::Corrupt);
             }
         }
@@ -2425,30 +2396,23 @@ impl AllocUtil {
             return Err(AllocError::Corrupt);
         }
         if is_aoff(self.strategy) {
-            for carrier in 0..self.carriers.len() {
-                let Some(entry) = self.carriers[carrier].as_ref() else {
-                    continue;
-                };
-                let root = if entry.sbc {
-                    0
-                } else {
-                    self.crr_of_index(carrier)?.aoff_root()
-                };
+            // A multiblock carrier is in the carrier tree exactly while it is in `mbc_list`.
+            let mut in_tree = HashSet::default();
+            self.carrier_tree_nodes(self.aoff_carrier_root, &mut in_tree)?;
+            let mbcs = self.carriers_of(self.mbc_list);
+            if in_tree.len() != mbcs.len() {
+                return Err(AllocError::Corrupt);
+            }
+            for crr in mbcs {
+                let root = crr.aoff_root();
                 self.validate_aoff_tree(root, 0, None, None, false)?;
-                let carrier_node = self.carrier_tree_node(carrier)?;
                 let largest = if root == 0 {
                     0
                 } else {
                     self.node_word(root, TREE_FLAGS_WORD)? >> 32
                 };
-                let in_tree = self.carriers[carrier]
-                    .as_ref()
-                    .is_some_and(|entry| entry.in_aoff_tree);
-                if in_tree
-                    == self.carriers[carrier]
-                        .as_ref()
-                        .is_some_and(|entry| entry.sbc)
-                    || (in_tree && self.tree_node_size(carrier_node)? != largest)
+                if !in_tree.contains(&crr.aoff_tree_node())
+                    || self.tree_node_size(crr.aoff_tree_node())? != largest
                 {
                     return Err(AllocError::Corrupt);
                 }
@@ -2458,13 +2422,16 @@ impl AllocUtil {
         Ok(())
     }
 
-    fn carrier_tree_node(&self, carrier: usize) -> Result<usize, AllocError> {
-        let entry = self
-            .carriers
-            .get(carrier)
-            .and_then(Option::as_ref)
-            .ok_or(AllocError::Corrupt)?;
-        Ok(entry.key_base + MBC_HEADER)
+    /// The nodes of the aoff carrier tree under `node`, for the validator.
+    fn carrier_tree_nodes(&self, node: usize, out: &mut HashSet<usize>) -> Result<(), AllocError> {
+        if node == 0 {
+            return Ok(());
+        }
+        if !out.insert(node) {
+            return Err(AllocError::Corrupt);
+        }
+        self.carrier_tree_nodes(self.node_word(node, TREE_LEFT_WORD)?, out)?;
+        self.carrier_tree_nodes(self.node_word(node, TREE_RIGHT_WORD)?, out)
     }
 
     fn validate_aoff_tree(
@@ -2478,7 +2445,7 @@ impl AllocUtil {
         if node == 0 {
             return Ok((1, 0));
         }
-        let node_carrier = self.aoff_carrier_index(node).is_some();
+        let node_carrier = self.is_aoff_carrier_node(node);
         let has_tree_flag = self.node_word(node, TREE_FLAGS_WORD)? as u32 & TREE_NODE as u32 != 0;
         let expected_tree_flag = self.strategy == Strategy::AoffCbf && !carrier_tree;
         if node_carrier != carrier_tree
@@ -2515,69 +2482,51 @@ impl AllocUtil {
         Ok((left_height + usize::from(!red), max_size))
     }
 
+    /// Port of the SBC branch of resize_carrier, erl_alloc_util.c, OTP-29.1.1: the carrier is
+    /// unlinked from `sbc_list`, its mapping resized (mseg_realloc / sys_realloc, which may move
+    /// it), and the result is linked again with a fresh header.
     fn resize_sbc(
         &mut self,
-        old_offset: usize,
+        crr: CarrierRef,
+        old: Block,
         new_block_size: usize,
     ) -> Result<usize, AllocError> {
-        let old = self.blk(old_offset)?;
-        let (old_carrier_size, is_mseg) = self.carriers[old.carrier]
-            .as_ref()
-            .map(|carrier| (carrier.size, carrier.mseg))
-            .ok_or(AllocError::Corrupt)?;
+        let old_carrier_size = crr.size();
+        let is_mseg = crr.is_mseg();
         let requested_size = SBC_HEADER
             .checked_add(new_block_size)
             .ok_or(AllocError::Overflow)?;
-        // The carrier may move; it is re-indexed by its new address below, also on failure.
-        self.unindex_carrier(old.carrier);
-        let resized = {
-            let carrier = self.carriers[old.carrier]
-                .as_mut()
-                .ok_or(AllocError::Corrupt)?;
-            if is_mseg {
-                self.stats.mseg_realloc_calls += 1;
-                let CarrierMemory::Segmented(segment) = &mut carrier.memory else {
-                    return Err(AllocError::Corrupt);
-                };
-                self.mseg
-                    .resize_carrier(
-                        segment,
-                        requested_size,
-                        SegmentFlags::PageAligned,
-                        MsegOptions {
-                            absolute_shrink_threshold: self.options.asbcst,
-                            relative_shrink_threshold: self.options.rsbcst,
-                            ..MsegOptions::default()
-                        },
-                    )
-                    .map_err(AllocError::mapped)
-            } else {
-                self.stats.sys_realloc_calls += 1;
-                let CarrierMemory::Mapped(region) = &mut carrier.memory else {
-                    return Err(AllocError::Corrupt);
-                };
-                region
-                    .resize_preserving(requested_size, page_size())
-                    .map_err(AllocError::mapped)
-            }
+        self.unlink_carrier(true, crr);
+        let region = carrier_region(crr);
+        let (resized, (new_base, new_carrier_size)) = if is_mseg {
+            self.stats.mseg_realloc_calls += 1;
+            let mut segment = Segment::from_region(region, SegmentFlags::PageAligned);
+            let resized = self
+                .mseg
+                .resize_carrier(
+                    &mut segment,
+                    requested_size,
+                    SegmentFlags::PageAligned,
+                    MsegOptions {
+                        absolute_shrink_threshold: self.options.asbcst,
+                        relative_shrink_threshold: self.options.rsbcst,
+                        ..MsegOptions::default()
+                    },
+                )
+                .map_err(AllocError::mapped);
+            (resized, segment.into_region().into_raw_parts())
+        } else {
+            self.stats.sys_realloc_calls += 1;
+            let mut region = region;
+            let resized = region
+                .resize_preserving(requested_size, page_size())
+                .map_err(AllocError::mapped);
+            (resized, region.into_raw_parts())
         };
-        self.index_carrier(old.carrier);
+        let flags = SBC | if is_mseg { MSEG_CARRIER } else { 0 };
+        let new_crr = self.new_carrier(new_base, new_carrier_size, flags, (0, 0, 0));
         resized?;
-        let (new_base, new_carrier_size) = self.carriers[old.carrier]
-            .as_ref()
-            .map(|carrier| (carrier.memory.as_ptr() as usize, carrier.memory.len()))
-            .ok_or(AllocError::Corrupt)?;
         let new_offset = new_base + SBC_HEADER;
-        {
-            let carrier = self.carriers[old.carrier]
-                .as_mut()
-                .ok_or(AllocError::Corrupt)?;
-            carrier.key_base = new_base;
-            carrier.start = new_offset;
-            carrier.size = new_carrier_size;
-        }
-        self.unindex_carrier(old.carrier);
-        self.index_carrier(old.carrier);
         self.block_resized(true, old.size, new_block_size);
         self.stats.carriers_size = self.stats.carriers_size - old_carrier_size + new_carrier_size;
         self.carrier_resized(true, is_mseg, old_carrier_size, new_carrier_size);
@@ -2588,19 +2537,12 @@ impl AllocUtil {
             self.stats.sys_alloc_carriers_size =
                 self.stats.sys_alloc_carriers_size - old_carrier_size + new_carrier_size;
         }
-        self.write_carrier(old.carrier, (0, 0, 0))?;
-        self.write_block(&Block {
-            carrier: old.carrier,
-            offset: new_offset,
-            size: new_block_size,
-            allocated: true,
-            prev_free: true,
-            last: true,
-        })?;
+        new_crr.store(new_offset, new_block_size | SBC_BLK_HDR_FLG);
         self.update_carrier_peak();
         Ok(new_offset)
     }
 
+    /// Port of create_carrier's SBC branch, erl_alloc_util.c, OTP-29.1.1.
     fn add_sbc(&mut self, size: usize) -> Result<usize, AllocError> {
         let total = align_up(SBC_HEADER + size)?;
         let (memory, mseg) = self.allocate_carrier(
@@ -2608,28 +2550,12 @@ impl AllocUtil {
             self.stats.mseg_carriers < self.options.mmsbc,
             SegmentFlags::PageAligned,
         )?;
-        let total = memory.len();
-        let key_base = memory.as_ptr() as usize;
-        let start = key_base + SBC_HEADER;
-        let ci = self.insert_carrier(Carrier {
-            memory,
-            sbc: true,
-            mseg,
-            in_aoff_tree: false,
-            origin_instance: self.instance_index,
-            key_base,
-            start,
-            size: total,
-        });
-        self.write_carrier(ci, (0, 0, 0))?;
-        self.write_block(&Block {
-            carrier: ci,
-            offset: start,
-            size,
-            allocated: true,
-            prev_free: true,
-            last: true,
-        })?;
+        let (base, total) = memory.into_raw_parts();
+        let flags = SBC | if mseg { MSEG_CARRIER } else { 0 };
+        let crr = self.new_carrier(base, total, flags, (0, 0, 0));
+        let start = base + SBC_HEADER;
+        // Port of SET_SBC_BLK_HDR, erl_alloc_util.c, OTP-29.1.1.
+        crr.store(start, size | SBC_BLK_HDR_FLG);
         self.stats.carriers += 1;
         self.stats.carriers_size += total;
         self.carrier_added(true, mseg, total);
@@ -2643,34 +2569,11 @@ impl AllocUtil {
         self.update_carrier_peak();
         Ok(start)
     }
-    fn insert_carrier(&mut self, carrier: Carrier) -> usize {
-        if !carrier.sbc {
-            self.mbc_count += 1;
-        }
-        let index = if let Some(index) = self.free_carrier_slots.pop() {
-            self.carriers[index] = Some(carrier);
-            index
-        } else {
-            self.carriers.push(Some(carrier));
-            self.carriers.len() - 1
-        };
-        self.index_carrier(index);
-        index
-    }
 
-    fn vacate_carrier(&mut self, index: usize) -> Option<Carrier> {
-        self.carriers[index].as_ref()?;
-        self.unindex_carrier(index);
-        let carrier = self.carriers[index].take()?;
-        if !carrier.sbc {
-            self.mbc_count -= 1;
-        }
-        self.free_carrier_slots.push(index);
-        Some(carrier)
-    }
-
-    fn add_mbc(&mut self, needed: usize) -> Result<usize, AllocError> {
-        let mbc_count = self.mbc_count;
+    /// Port of create_carrier's MBC branch, erl_alloc_util.c, OTP-29.1.1: the carrier header,
+    /// `link_carrier(&allctr->mbc_list)`, `creating_mbc` and the one free block.
+    fn add_mbc(&mut self, needed: usize) -> Result<CarrierRef, AllocError> {
+        let mbc_count = self.class_stats[0].carriers.current;
         let is_main = mbc_count == 0;
         let mut size = if is_main {
             self.options.mmbcs.max(self.mbc_header_size() + needed)
@@ -2699,43 +2602,28 @@ impl AllocUtil {
             !is_main && self.stats.mseg_carriers < self.options.mmmbc,
             SegmentFlags::PowerOfTwo,
         )?;
-        let size = memory.len();
-        if size > MBC_SZ_MAX_LIMIT {
+        if memory.len() > MBC_SZ_MAX_LIMIT {
             return Err(AllocError::Overflow);
         }
-        let key_base = memory.as_ptr() as usize;
-        let start = key_base + self.mbc_header_size();
-        let ci = self.insert_carrier(Carrier {
-            memory,
-            sbc: false,
-            mseg,
-            in_aoff_tree: false,
-            origin_instance: self.instance_index,
-            key_base,
-            start,
-            size,
-        });
-        if is_main {
-            self.main_carrier = key_base;
-        }
+        let (base, size) = memory.into_raw_parts();
         let cpool = (
             0,
             percent_limit(size, self.options.acul),
             percent_limit(size, self.options.acful),
         );
-        self.write_carrier(ci, cpool)?;
-        if is_aoff(self.strategy) {
-            self.aoff_add_carrier_node(ci)?;
+        let crr = self.new_carrier(base, size, if mseg { MSEG_CARRIER } else { 0 }, cpool);
+        if is_main {
+            self.main_carrier = base;
         }
-        self.write_block(&Block {
-            carrier: ci,
-            offset: start,
-            size: size - (start - key_base),
-            allocated: false,
-            prev_free: false,
-            last: true,
-        })?;
-        self.link_free(start)?;
+        if is_aoff(self.strategy) {
+            self.aoff_creating_mbc(crr);
+        }
+        let start = crr.first_blk(self.mbc_header_size());
+        let free_size = size - (start - base);
+        // Port of SET_MBC_FBLK_HDR, erl_alloc_util.c, OTP-29.1.1.
+        crr.store(start, free_size | FREE | LAST);
+        crr.store(start + WORD, base);
+        self.link_free_in(crr, start, free_size)?;
         self.stats.carriers += 1;
         self.stats.carriers_size += size;
         self.carrier_added(false, mseg, size);
@@ -2747,34 +2635,116 @@ impl AllocUtil {
             self.stats.sys_alloc_carriers_size += size;
         }
         self.update_carrier_peak();
-        Ok(ci)
+        Ok(crr)
     }
-    /// Writes the carrier header; a multiblock carrier gets the `cpool` fields
-    /// `(total_blocks_size, abandon_limit, discard_limit)`.
-    fn write_carrier(&mut self, ci: usize, cpool: (usize, usize, usize)) -> Result<(), AllocError> {
-        let mbc_header_size = self.mbc_header_size();
-        let instance_index = crr_allctr_word(self.instance_index, 0);
-        let c = self.carriers[ci].as_mut().unwrap();
-        let flags = (if c.sbc { SBC } else { 0 }) | (if c.mseg { MSEG_CARRIER } else { 0 });
-        let _ = c.memory.write_word(0, c.size | flags);
-        let _ = c.memory.write_word(WORD, 0);
-        let _ = c.memory.write_word(2 * WORD, 0);
-        // Port of SET_CARRIER_HDR, erl_alloc_util.c:445-447, OTP-29.1.1: publish owning instance
-        // in `crr->allctr` so `get_used_allctr` (`used_block_from_payload`) can read it atomically.
-        let _ =
-            c.memory
-                .words()
-                .atomic_store(CARRIER_ALLCTR_WORD, instance_index, Ordering::Release);
-        if !c.sbc {
-            for offset in (4 * WORD..mbc_header_size).step_by(WORD) {
-                let _ = c.memory.write_word(offset, 0);
-            }
-            let _ = c.memory.write_word(CPOOL_TOTAL_BLOCKS_SIZE_BYTE, cpool.0);
-            let _ = c.memory.write_word(CPOOL_ABANDON_LIMIT_BYTE, cpool.1);
-            let _ = c.memory.write_word(CPOOL_DISCARD_LIMIT_BYTE, cpool.2);
+
+    /// Writes the header of the carrier mapped at `base` (`size` bytes, `SBC` / `MSEG_CARRIER`
+    /// in `flags`) and links it into its carrier list; a multiblock carrier gets the `cpool`
+    /// fields `(total_blocks_size, abandon_limit, discard_limit)` and this instance as origin.
+    ///
+    /// Port of SET_CARRIER_HDR and link_carrier, erl_alloc_util.c, OTP-29.1.1.
+    fn new_carrier(
+        &mut self,
+        base: usize,
+        size: usize,
+        flags: usize,
+        cpool: (usize, usize, usize),
+    ) -> CarrierRef {
+        let sbc = flags & SBC != 0;
+        let header_size = if sbc {
+            SBC_HEADER
+        } else {
+            self.mbc_header_size()
+        };
+        let mut header = WordView::new(base as *mut u64, header_size / WORD);
+        for word in 0..header_size / WORD {
+            header.write_word(word, 0);
         }
-        Ok(())
+        header.write_word(0, (size | flags) as u64);
+        // Publish the owning instance in `crr->allctr` so `get_used_allctr` can read it.
+        header.atomic_store(
+            CARRIER_ALLCTR_WORD,
+            crr_allctr_word(self.instance_index, 0),
+            Ordering::Release,
+        );
+        let crr = Self::crr_unlinked(base);
+        if !sbc {
+            crr.store(base + CPOOL_ORIG_ALLCTR_BYTE, self.instance_index);
+            crr.store(base + CPOOL_TOTAL_BLOCKS_SIZE_BYTE, cpool.0);
+            crr.store(base + CPOOL_ABANDON_LIMIT_BYTE, cpool.1);
+            crr.store(base + CPOOL_DISCARD_LIMIT_BYTE, cpool.2);
+        }
+        self.link_carrier(sbc, crr);
+        crr
     }
+
+    /// Port of link_carrier, erl_alloc_util.c, OTP-29.1.1: appends `crr` to `mbc_list` or
+    /// `sbc_list` (`sbc`).
+    fn link_carrier(&mut self, sbc: bool, crr: CarrierRef) {
+        let list = if sbc {
+            &mut self.sbc_list
+        } else {
+            &mut self.mbc_list
+        };
+        crr.set_next(0);
+        if list.last == 0 {
+            debug_assert_eq!(list.first, 0);
+            list.first = crr.start();
+            list.last = crr.start();
+            crr.set_prev(0);
+        } else {
+            let last = Self::crr_unlinked(list.last);
+            debug_assert_eq!(last.next(), 0);
+            crr.set_prev(list.last);
+            last.set_next(crr.start());
+            list.last = crr.start();
+        }
+    }
+
+    /// Port of unlink_carrier, erl_alloc_util.c, OTP-29.1.1.
+    fn unlink_carrier(&mut self, sbc: bool, crr: CarrierRef) {
+        let list = if sbc {
+            &mut self.sbc_list
+        } else {
+            &mut self.mbc_list
+        };
+        if list.first == crr.start() {
+            debug_assert_eq!(crr.prev(), 0);
+            list.first = crr.next();
+        } else {
+            Self::crr_unlinked(crr.prev()).set_next(crr.next());
+        }
+        if list.last == crr.start() {
+            debug_assert_eq!(crr.next(), 0);
+            list.last = crr.prev();
+        } else {
+            Self::crr_unlinked(crr.next()).set_prev(crr.prev());
+        }
+    }
+
+    /// Releases the mapping of the unlinked carrier `crr` to the literal super-carrier, the
+    /// mseg cache or the OS.
+    ///
+    /// Port of the dealloc half of destroy_carrier, erl_alloc_util.c, OTP-29.1.1
+    /// (`erts_mseg_dealloc` with the carrier size, `sys_dealloc`, the mmapper of literal_alloc).
+    fn release_carrier(&mut self, crr: CarrierRef) {
+        let (sbc, mseg) = (crr.is_sbc(), crr.is_mseg());
+        let region = carrier_region(crr);
+        if let Some(arena) = &mut self.carrier_arena {
+            arena.release(region);
+        } else if mseg {
+            let flags = if sbc {
+                SegmentFlags::PageAligned
+            } else {
+                SegmentFlags::PowerOfTwo
+            };
+            self.mseg
+                .dealloc(Segment::from_region(region, flags), MsegOptions::default());
+        } else {
+            drop(region);
+        }
+    }
+
     fn allocate_carrier(
         &mut self,
         size: usize,
@@ -2811,16 +2781,14 @@ impl AllocUtil {
             Err(error) => Err(AllocError::mapped(error)),
         }
     }
-    /// Writes a block header (encoding the superaligned carrier offset for allocated MBC blocks),
-    /// plus the carrier word and size footer of a free MBC block.
+    /// Writes a block header of carrier `crr` (encoding the superaligned carrier offset for
+    /// allocated MBC blocks), plus the carrier word and size footer of a free MBC block.
     /// Port of SET_MBC_ABLK_HDR/SET_MBC_FBLK_HDR/SET_SBC_BLK_HDR/SET_BLK_SZ_FTR,
     /// erl_alloc_util.c:225-269,323-325, OTP-29.1.1.
     #[inline(always)]
-    fn write_block(&mut self, b: &Block) -> Result<(), AllocError> {
-        let c = self.carriers[b.carrier]
-            .as_mut()
-            .ok_or(AllocError::Corrupt)?;
-        let header = if c.sbc {
+    fn write_block(&mut self, crr: CarrierRef, b: &Block) -> Result<(), AllocError> {
+        let sbc = crr.is_sbc();
+        let header = if sbc {
             b.size | SBC_BLK_HDR_FLG
         } else if !b.allocated {
             let flags =
@@ -2828,41 +2796,41 @@ impl AllocUtil {
             b.size | flags
         } else {
             let flags = (if b.prev_free { PREV_FREE } else { 0 }) | (if b.last { LAST } else { 0 });
-            mbc_ablk_hdr(b.offset, c.key_base, b.size, flags)
+            mbc_ablk_hdr(b.offset, crr.start(), b.size, flags)
         };
-        let rel = b.offset - c.key_base;
-        if !c.memory.write_word(rel, header) {
+        if !crr.holds(b.offset) {
             return Err(AllocError::Corrupt);
         }
-        if !c.sbc && !b.allocated && !c.memory.write_word(rel + WORD, c.key_base) {
-            return Err(AllocError::Corrupt);
+        crr.store(b.offset, header);
+        if !sbc && !b.allocated {
+            crr.store(b.offset + WORD, crr.start());
         }
-        if !b.allocated && !b.last && !c.memory.write_word(rel + b.size - WORD, b.size) {
-            return Err(AllocError::Corrupt);
+        if !b.allocated && !b.last {
+            crr.store(b.offset + b.size - WORD, b.size);
         }
         Ok(())
     }
 
     /// Sets or clears PREV_FREE on the block following `b`.
-    #[inline(always)]
     /// Port of SET_PREV_BLK_FREE/SET_PREV_BLK_ALLOCED, erl_alloc_util.c:237-250, OTP-29.1.1:
     /// the allocator owns this carrier, so the flag update is an ordinary header-word RMW.
-    fn set_next_prev_free(&mut self, b: &Block, value: bool) -> Result<(), AllocError> {
+    #[inline(always)]
+    fn set_next_prev_free(
+        &mut self,
+        crr: CarrierRef,
+        b: &Block,
+        value: bool,
+    ) -> Result<(), AllocError> {
         if b.last {
             return Ok(());
         }
-        let crr = self.crr_of_index(b.carrier)?;
         let next = b.offset + b.size;
         debug_assert!(crr.holds(next));
-        let header = crr.load(next);
-        crr.store(
-            next,
-            if value {
-                header | PREV_FREE
-            } else {
-                header & !PREV_FREE
-            },
-        );
+        if value {
+            crr.set_prev_free(next);
+        } else {
+            crr.clear_prev_free(next);
+        }
         Ok(())
     }
 
@@ -2897,17 +2865,12 @@ impl AllocUtil {
         TNode { raw }
     }
 
-    /// Whether the `NODE_WORDS` words at `key` lie inside one indexed carrier, word aligned.
+    /// Whether the `NODE_WORDS` words at `key` lie inside one carrier of the instance, word
+    /// aligned; a walk of the carrier lists for debug checks.
     fn is_tree_node_address(&self, key: usize) -> bool {
-        let Some(index) = self
-            .carrier_ranges
-            .partition_point(|&(start, _, _)| start <= key)
-            .checked_sub(1)
-        else {
-            return false;
-        };
-        let (start, end, _) = self.carrier_ranges[index];
-        key.is_multiple_of(WORD) && key >= start && key + NODE_WORDS * WORD <= end
+        self.carrier_of(key).is_some_and(|crr| {
+            key.is_multiple_of(WORD) && key + NODE_WORDS * WORD <= crr.start() + crr.size()
+        })
     }
 
     /// Root of `tree`.
@@ -2941,15 +2904,12 @@ impl AllocUtil {
         self.word_at(node, self.tree_word(word))
     }
 
-    /// The carrier whose aoff carrier-tree node (`crr.cpool`-adjacent node) is `node`.
-    #[inline]
-    fn aoff_carrier_index(&self, node: usize) -> Option<usize> {
-        if !is_aoff(self.strategy) {
-            return None;
-        }
-        let index = self.carrier_of(node)?;
-        let crr = self.crr_of_index(index).ok()?;
-        (!crr.is_sbc() && node == crr.aoff_tree_node()).then_some(index)
+    /// Whether `node` is the carrier tree node of a multiblock carrier (`AOFF_Carrier_t.rbt_node`).
+    fn is_aoff_carrier_node(&self, node: usize) -> bool {
+        is_aoff(self.strategy)
+            && self
+                .carrier_of(node)
+                .is_some_and(|crr| !crr.is_sbc() && node == crr.aoff_tree_node())
     }
 
     #[inline(always)]
@@ -3016,55 +2976,52 @@ impl AllocUtil {
         self.lower_max_size(crr, 0)
     }
 
-    fn aoff_add_carrier_node(&mut self, carrier_index: usize) -> Result<(), AllocError> {
-        let node = {
-            let carrier = self.carriers[carrier_index]
-                .as_mut()
-                .ok_or(AllocError::Corrupt)?;
-            if carrier.sbc {
-                return Ok(());
-            }
-            carrier.in_aoff_tree = true;
-            carrier.key_base + MBC_HEADER
-        };
+    /// Port of aoff_creating_mbc, erl_ao_firstfit_alloc.c, OTP-29.1.1: the carrier node starts
+    /// with no free block, and the block order is stored in the header.
+    fn aoff_creating_mbc(&mut self, crr: CarrierRef) {
+        let node = crr.aoff_tree_node();
         self.tn::<true>(node).raw.set_word(0, 0);
-        let crr = self.crr_of_index(carrier_index)?;
-        // Port of aoff_creating_mbc (erl_ao_firstfit_alloc.c): the block order is stored in the header.
         let blk_order = match self.strategy {
             Strategy::AoffCaobf => 2,
             Strategy::AoffCbf => 3,
             _ => 1,
         };
         crr.store(crr.start() + AOFF_BLK_ORDER_WORD * WORD, blk_order);
+        crr.set_aoff_root(0);
         self.insert_tree_node::<true>(node, 0, crr);
-        Ok(())
     }
 
-    fn aoff_remove_carrier_node(&mut self, carrier_index: usize) -> Result<(), AllocError> {
-        let node = {
-            let carrier = self.carriers[carrier_index]
-                .as_mut()
-                .ok_or(AllocError::Corrupt)?;
-            if carrier.sbc || !carrier.in_aoff_tree {
-                return Ok(());
+    /// Port of aoff_add_mbc, erl_ao_firstfit_alloc.c, OTP-29.1.1: a fetched carrier's node goes
+    /// back into the carrier tree with the largest free block size it already holds.
+    fn aoff_add_mbc(&mut self, crr: CarrierRef) {
+        let node = crr.aoff_tree_node();
+        let size = self.tn::<true>(node).size();
+        debug_assert_eq!(
+            size,
+            match crr.aoff_root() {
+                0 => 0,
+                root => self.tn::<true>(root).max(),
             }
-            carrier.in_aoff_tree = false;
-            carrier.key_base + MBC_HEADER
-        };
-        self.delete_tree_node::<true>(TreeId::Carriers, node);
-        Ok(())
+        );
+        self.insert_tree_node::<true>(node, size, crr);
+    }
+
+    /// Port of aoff_remove_mbc, erl_ao_firstfit_alloc.c, OTP-29.1.1: only the carrier node
+    /// leaves the carrier tree; the carrier's free blocks stay in its own tree.
+    fn aoff_remove_mbc(&mut self, crr: CarrierRef) {
+        self.delete_tree_node::<true>(TreeId::Carriers, crr.aoff_tree_node());
     }
 
     /// Inserts the free block into the OTP intrusive bestfit tree/list.
     /// Port of `bf_link_free_block` and `aobf_link_free_block`, `erl_bestfit_alloc.c:592-818`, OTP-29.1.1.
-    fn link_free(&mut self, node: usize) -> Result<(), AllocError> {
-        let size = self.blk(node)?.size;
-        self.link_free_inner(node, size)
+    fn link_free(&mut self, crr: CarrierRef, node: usize) -> Result<(), AllocError> {
+        let size = self.blk_in(crr, node)?.size;
+        self.link_free_in(crr, node, size)
     }
 
-    fn unlink_free(&mut self, node: usize) -> Result<(), AllocError> {
-        let size = self.blk(node)?.size;
-        self.unlink_free_inner(node, size)
+    fn unlink_free(&mut self, crr: CarrierRef, node: usize) -> Result<(), AllocError> {
+        let size = self.blk_in(crr, node)?.size;
+        self.unlink_free_in(crr, node, size)
     }
 
     #[inline(always)]
@@ -3138,12 +3095,6 @@ impl AllocUtil {
             node = self.word_at(node, LIST_NEXT_WORD)?;
         }
         Ok(nodes)
-    }
-
-    #[inline(always)]
-    fn link_free_inner(&mut self, node: usize, size: usize) -> Result<(), AllocError> {
-        let crr = self.crr_of_index(self.carrier_of(node).ok_or(AllocError::Corrupt)?)?;
-        self.link_free_in(crr, node, size)
     }
 
     #[inline(always)]
@@ -3363,12 +3314,6 @@ impl AllocUtil {
 
     /// Removes a free block from its intrusive tree node or BF size list.
     /// Port of `bf_unlink_free_block` and `tree_delete`, `erl_bestfit_alloc.c:399-433,780-806`, OTP-29.1.1.
-    #[inline(always)]
-    fn unlink_free_inner(&mut self, node: usize, size: usize) -> Result<(), AllocError> {
-        let crr = self.crr_of_index(self.carrier_of(node).ok_or(AllocError::Corrupt)?)?;
-        self.unlink_free_in(crr, node, size)
-    }
-
     #[inline(always)]
     fn unlink_free_in(
         &mut self,
@@ -3837,15 +3782,10 @@ impl AllocUtil {
             _ => {}
         }
         let roots: Vec<usize> = if is_aoff(self.strategy) {
-            let mut roots = Vec::new();
-            for index in 0..self.carriers.len() {
-                if let Some(entry) = self.carriers[index].as_ref()
-                    && !entry.sbc
-                {
-                    roots.push(self.crr_of_index(index)?.aoff_root());
-                }
-            }
-            roots
+            self.carriers_of(self.mbc_list)
+                .into_iter()
+                .map(CarrierRef::aoff_root)
+                .collect()
         } else {
             vec![self.free_root]
         };
@@ -3857,48 +3797,47 @@ impl AllocUtil {
         }
         Ok(seen)
     }
+    /// The free block before the block at `offset` of carrier `crr`, found through its size
+    /// footer (`PREV_BLK_SZ`).
     #[inline(always)]
-    fn previous_block(&self, offset: usize) -> Result<usize, AllocError> {
-        let size = self.word_at(offset - WORD, 0)?;
+    fn previous_block(&self, crr: CarrierRef, offset: usize) -> Result<usize, AllocError> {
+        let size = crr.load(offset - WORD);
         let previous = offset.checked_sub(size).ok_or(AllocError::Corrupt)?;
-        let carrier = self
-            .carrier_of(offset)
-            .and_then(|index| self.carriers[index].as_ref())
-            .ok_or(AllocError::Corrupt)?;
-        if size == 0 || previous < carrier.start {
+        if size == 0 || previous < crr.first_blk(self.mbc_header_size()) {
             return Err(AllocError::Corrupt);
         }
         Ok(previous)
     }
 
+    /// Decodes the block header at `key` in whichever carrier holds it, for the validator.
+    fn blk(&self, key: usize) -> Result<Block, AllocError> {
+        let crr = self.carrier_of(key).ok_or(AllocError::Corrupt)?;
+        self.blk_in(crr, key)
+    }
+
     /// Destroys a carrier whose only block was just freed and never linked into a free index.
-    fn remove_carrier(&mut self, ci: usize) -> Result<(), AllocError> {
-        if is_aoff(self.strategy) {
-            self.aoff_remove_carrier_node(ci)?;
+    ///
+    /// Port of destroy_carrier, erl_alloc_util.c, OTP-29.1.1: `unlink_carrier`, `remove_mbc`,
+    /// the carrier statistics, then the mapping goes back.
+    fn remove_carrier(&mut self, crr: CarrierRef) -> Result<(), AllocError> {
+        let (sbc, mseg, size) = (crr.is_sbc(), crr.is_mseg(), crr.size());
+        if !sbc && is_aoff(self.strategy) {
+            self.aoff_remove_mbc(crr);
         }
-        if let Some(c) = self.vacate_carrier(ci) {
-            self.carrier_removed(c.sbc, c.mseg, c.size);
-            self.stats.carriers -= 1;
-            self.stats.carriers_size -= c.size;
-            if c.mseg {
-                self.stats.mseg_carriers -= 1;
-                self.stats.mseg_carriers_size -= c.size;
-                self.stats.mseg_dealloc_calls += 1;
-                if let CarrierMemory::Segmented(segment) = c.memory {
-                    self.mseg.dealloc(segment, MsegOptions::default());
-                }
-            } else {
-                self.stats.sys_alloc_carriers -= 1;
-                self.stats.sys_alloc_carriers_size -= c.size;
-                self.stats.sys_free_calls += 1;
-                if let CarrierMemory::Arena(region) = c.memory {
-                    self.carrier_arena
-                        .as_mut()
-                        .ok_or(AllocError::Corrupt)?
-                        .release(region);
-                }
-            }
+        self.unlink_carrier(sbc, crr);
+        self.carrier_removed(sbc, mseg, size);
+        self.stats.carriers -= 1;
+        self.stats.carriers_size -= size;
+        if mseg {
+            self.stats.mseg_carriers -= 1;
+            self.stats.mseg_carriers_size -= size;
+            self.stats.mseg_dealloc_calls += 1;
+        } else {
+            self.stats.sys_alloc_carriers -= 1;
+            self.stats.sys_alloc_carriers_size -= size;
+            self.stats.sys_free_calls += 1;
         }
+        self.release_carrier(crr);
         Ok(())
     }
     fn update_carrier_peak(&mut self) {
@@ -4025,6 +3964,16 @@ impl AllocUtil {
         };
         bytes.current = bytes.current - old_size + new_size;
         Self::update_series(bytes);
+    }
+}
+
+impl Drop for AllocUtil {
+    /// Port of the carrier destruction of erts_alcu_stop, erl_alloc_util.c, OTP-29.1.1: every
+    /// carrier still on `mbc_list` / `sbc_list` is unmapped.
+    fn drop(&mut self) {
+        for crr in self.all_carriers() {
+            drop(carrier_region(crr));
+        }
     }
 }
 
@@ -4174,8 +4123,8 @@ mod tests {
             let mut a = AllocUtil::new(strategy, AllocUtilOptions::default());
             let first = a.alloc(64).unwrap();
             let second = a.alloc(64).unwrap();
-            let carrier = a.carriers.iter().flatten().find(|c| !c.sbc).unwrap();
-            let read = |word: usize| carrier.memory.read_word(word * WORD).unwrap();
+            let carrier = a.carriers_of(a.mbc_list)[0];
+            let read = |word: usize| carrier.load(carrier.start() + word * WORD);
             assert_eq!(read(AOFF_BLK_ORDER_WORD), order);
             assert_ne!(read(AOFF_ROOT_WORD), 0);
             a.free(first).unwrap();
@@ -4645,9 +4594,8 @@ mod tests {
     ) {
         for transfer in allocator.take_pending_carriers() {
             *abandoned += 1;
-            for (gone, _) in transfer.allocations() {
-                live.retain(|allocation| allocation.id != gone.id);
-            }
+            let gone = transfer.allocated_blocks();
+            live.retain(|allocation| !gone.contains(&allocation.id));
         }
     }
 
@@ -4754,13 +4702,10 @@ mod tests {
             blocks.push(allocator.alloc(100).unwrap());
         }
         for (index, allocation) in blocks.iter().enumerate() {
-            let Ok(block) = allocator.live_block(allocation.id as usize) else {
+            let Ok((crr, _)) = allocator.live_block(allocation.id as usize) else {
                 continue;
             };
-            if index % 4 == 1
-                && allocator.carriers[block.carrier].as_ref().unwrap().key_base
-                    != allocator.main_carrier
-            {
+            if index % 4 == 1 && crr.start() != allocator.main_carrier {
                 allocator.free(*allocation).unwrap();
             }
         }
@@ -4778,7 +4723,7 @@ mod tests {
         eprintln!(
             "abandon check: {:.1} ns per alloc+free pair, {} carriers, {} walks, {} pending",
             nanos / cycles as f64,
-            allocator.mbc_count,
+            allocator.class_stats[0].carriers.current,
             allocator.carrier_walks.get(),
             allocator.pending_carriers.len()
         );
@@ -5040,9 +4985,8 @@ mod tests {
         );
         let mut imported = Vec::new();
         for transfer in transfers.drain(..) {
-            for (_, new) in b.import_carrier_transfer(transfer).unwrap() {
-                imported.push(new);
-            }
+            imported.extend(transfer_allocations(&transfer));
+            b.import_carrier_transfer(transfer).unwrap();
         }
         assert!(imported.iter().any(|al| al.id() == survivor.id()));
         // After import into instance 7, crr->allctr names instance 7.
@@ -5058,14 +5002,16 @@ mod tests {
         for homecoming in b.take_pending_carriers() {
             // While homecoming, crr->allctr names origin instance 3 with IN_POOL and HOMECOMING.
             homecoming.set_in_pool(7);
-            if let Some(&(al, _)) = homecoming.allocations().first() {
+            let returned = transfer_allocations(&homecoming);
+            if let Some(&al) = returned.first() {
                 let used = get_used_allctr(al.payload_address());
                 similar_asserts::assert_eq!(
                     (used.instance, used.flags, used.blk),
                     (3, CRR_ALCTR_FLG_IN_POOL | CRR_ALCTR_FLG_HOMECOMING, al.id())
                 );
             }
-            for (_, returned) in a.import_carrier_transfer(homecoming).unwrap() {
+            a.import_carrier_transfer(homecoming).unwrap();
+            for returned in returned {
                 let (ret_inst, ret_id, _) = used_block_from_payload(returned.payload_address());
                 similar_asserts::assert_eq!((ret_inst, ret_id), (3, returned.id()));
                 blocks.push(returned);
@@ -5078,6 +5024,18 @@ mod tests {
         }
         a.validate().unwrap();
         b.validate().unwrap();
+    }
+
+    /// The live allocations of a carrier in transfer, read back from their block headers.
+    fn transfer_allocations(transfer: &CarrierTransfer) -> Vec<Allocation> {
+        transfer
+            .allocated_blocks()
+            .into_iter()
+            .map(|blk| Allocation {
+                id: blk,
+                size: get_used_allctr(blk as usize + BLOCK_HEADER).size,
+            })
+            .collect()
     }
 
     #[test]

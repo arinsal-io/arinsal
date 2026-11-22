@@ -369,7 +369,7 @@ pub(crate) fn erl_create_process(
             so.link,
         );
     })?;
-    if crate::trace::spawn_interested(parent, parent_pid, pid) {
+    if crate::trace::spawn_interested(parent, parent_pid, &spawned) {
         trace_spawn(parent, reg, pid, (module, function, args), so.link)?;
     }
     let mut seq_reply_token = None;
@@ -388,10 +388,12 @@ pub(crate) fn erl_create_process(
     if so.r#async && !so.no_smsg {
         erts_send_local_spawn_reply(parent, parent_pid, pid, so.tag, spawn_ref, seq_reply_token)?;
     }
-    // add2runq on the parent's run queue: the calling scheduler's.
-    arinsal_sched::native_schedule_spawned(spawned)
-        .map_err(|_| VmError::Unsupported("spawn outside a normal scheduler".into()))?
-        .map_err(|error| VmError::Unsupported(format!("schedule spawn: {error}")))?;
+    // add2runq on the parent's run queue: `erts_proc_sched_data(parent)`.
+    arinsal_sched::erts_proc_sched_data(parent, |_, esdp| {
+        arinsal_sched::erts_schedule_spawned(esdp, spawned)
+    })
+    .ok_or_else(|| VmError::Unsupported("spawn outside a normal scheduler".into()))?
+    .map_err(|error| VmError::Unsupported(format!("schedule spawn: {error}")))?;
     Ok(pid_term)
 }
 
@@ -408,7 +410,7 @@ fn trace_spawn(
 ) -> Result<(), VmError> {
     let (module, function, args) = mfa;
     let mfa = {
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut parent.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut parent.heap);
         let arg_list = TermBuilder::new(&mut heap)
             .list_from_iter(crate::signals::list(args).unwrap_or_default())
             .map_err(|error| VmError::Unsupported(format!("spawn trace args: {error:?}")))?;
@@ -495,7 +497,7 @@ fn erts_send_local_spawn_reply(
         .to_term()
         .ok_or_else(|| VmError::Unsupported("pid limit".into()))?;
     let message = {
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut parent.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut parent.heap);
         TermBuilder::new(&mut heap)
             .tuple(&[tag, reference, Term::atom(atoms::OK), pid_term])
             .map_err(|error| VmError::Unsupported(format!("spawn reply: {error:?}")))?
@@ -598,7 +600,7 @@ fn create_child(
         // `args` is copied with copy_struct_litopt and the three arg registers take mod, func
         // and the copy.
         let copied_args = {
-            let mut heap = arinsal_bifs::ProcessHeapHandle(&mut child.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut child.heap);
             arinsal_term::copy_struct_litopt(args, &mut heap, arg_size.get(), &literals)
                 .map_err(|error| VmError::Unsupported(format!("spawn arguments: {error:?}")))?
         };
@@ -837,7 +839,7 @@ pub(crate) extern "C" fn erts_internal_request_system_task_4(
 }
 
 fn task_tuple(process: &mut Process, values: &[Term]) -> Result<Term, VmError> {
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     Ok(TermBuilder::new(&mut heap).tuple(values).expect("HAlloc"))
 }
 

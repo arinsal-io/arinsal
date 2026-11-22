@@ -16,7 +16,7 @@ use crate::natives::erl_iolist_generic::{
     CopyState, IolistAction, IolistState, NO_VEC, generic_iolist_copy, generic_iolist_size,
 };
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::{BifCall, BifError, Ctx, ProcessHeapHandle};
+use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::{BinRef, Cons, UninitBitstring};
 use arinsal_term::{MagicBin, Term, TermBuilder};
 
@@ -104,7 +104,8 @@ struct L2bState {
     copy: CopyState,
     result: Term,
     arg: Term,
-    bif: &'static str,
+    /// `ErtsL2BState.bif`: the BIF export whose error frame a resumed walk restores.
+    bif: &'static arinsal_term::ExportEntry,
     /// 8 for `list_to_binary` and friends, 1 for `list_to_bitstring`: selects the
     /// `iolist_to_buf_size` and `iolist_to_buf` pair.
     unit: usize,
@@ -123,10 +124,12 @@ type VecHolder = TrapContext<Option<VecState>>;
 
 /// `BUMP_REDS(c_p, reds)`.
 pub(crate) fn charge(process: &mut crate::Process, reds: usize) {
-    let mut heap = ProcessHeapHandle(&mut process.heap);
-    let mut call = BifCall::default();
-    let mut ctx = Ctx::with_fcalls(&mut heap, &mut call);
-    ctx.charge_reductions(reds);
+    process.heap.abi.fcalls = process
+        .heap
+        .abi
+        .fcalls
+        .saturating_sub(i32::try_from(reds).unwrap_or(i32::MAX))
+        .max(0);
 }
 
 /// `erts_set_gc_state(c_p, 1)`: whether delayed GC tasks were moved back to the system queue.
@@ -162,19 +165,15 @@ fn fail(
     reg: *mut u64,
     i: u64,
     process: &mut crate::Process,
-    bif: &'static str,
     arg: Term,
-    error: BifError,
+    freason: u64,
     gc_disabled: bool,
 ) -> u64 {
     if gc_disabled && gc_enable(process) {
         crate::bif_traps::vbump_all_reds(process);
     }
     crate::bif_table::set_bif_arg(reg, 0, arg);
-    let (module, rest) = bif.split_once(':').unwrap_or(("erlang", bif));
-    let function = rest.split_once('/').map_or(rest, |(function, _)| function);
-    let error = crate::exceptions::bif_error(module, function, &[arg], error);
-    bif_ret(c_p, i, Err(error))
+    bif_ret(c_p, i, Err(crate::VmError::Freason(freason)))
 }
 
 /// `BIF_TRAP1(&<continue>_export, c_p, mref)`.
@@ -236,32 +235,34 @@ fn iolist_size_accumulate(
     process: &mut crate::Process,
     state: &mut SizeState,
     size_in_bytes: usize,
-) -> Result<(), BifError> {
+) -> Result<(), u64> {
     let mut heap = ProcessHeapHandle(&mut process.heap);
     let mut builder = TermBuilder::new(&mut heap);
-    let size = u64::try_from(size_in_bytes).map_err(|_| BifError::SystemLimit)?;
+    let size = u64::try_from(size_in_bytes).map_err(|_| arinsal_term::exc::EXC_SYSTEM_LIMIT)?;
     let accumulated = match state.accumulator {
         None => builder.int_from_u64(size),
         Some(acc) if acc.as_small().is_some() => {
             let total = size
                 .checked_add(acc.as_small().map_or(0, |small| small as u64))
-                .ok_or(BifError::SystemLimit)?;
+                .ok_or(arinsal_term::exc::EXC_SYSTEM_LIMIT)?;
             builder.int_from_u64(total)
         }
         Some(acc) => {
             let guessed = acc.bignum_digit_count().map_or(0, |digits| digits + 2);
             if guessed > IOLIST_SIZE_MAX_BIGNUM_ARITY {
-                return Err(BifError::SystemLimit);
+                return Err(arinsal_term::exc::EXC_SYSTEM_LIMIT);
             }
             let small = builder
                 .int_from_u64(size)
-                .map_err(|_| BifError::SystemLimit)?;
-            state.accumulator =
-                Some(arinsal_arith::add(acc, small, &mut heap).map_err(|_| BifError::SystemLimit)?);
+                .map_err(|_| arinsal_term::exc::EXC_SYSTEM_LIMIT)?;
+            state.accumulator = Some(
+                arinsal_arith::add(acc, small, &mut heap)
+                    .map_err(|_| arinsal_term::exc::EXC_SYSTEM_LIMIT)?,
+            );
             return Ok(());
         }
     };
-    state.accumulator = Some(accumulated.map_err(|_| BifError::SystemLimit)?);
+    state.accumulator = Some(accumulated.map_err(|_| arinsal_term::exc::EXC_SYSTEM_LIMIT)?);
     Ok(())
 }
 
@@ -277,7 +278,6 @@ fn iolist_size_dispatch(
     mut state: SizeState,
     mref: Option<Term>,
 ) -> u64 {
-    const BIF: &str = "erlang:iolist_size/1";
     let gc_disabled = mref.is_some();
     let error = loop {
         match generic_iolist_size::<8>(&mut state.iolist, process, NO_VEC) {
@@ -303,9 +303,8 @@ fn iolist_size_dispatch(
                                     reg,
                                     i,
                                     process,
-                                    BIF,
                                     arg,
-                                    BifError::SystemLimit,
+                                    arinsal_term::exc::EXC_SYSTEM_LIMIT,
                                     false,
                                 );
                             }
@@ -336,10 +335,10 @@ fn iolist_size_dispatch(
                     break error;
                 }
             }
-            IolistAction::Type => break BifError::BADARG,
+            IolistAction::Type => break arinsal_term::exc::EXC_BADARG,
         }
     };
-    fail(c_p, reg, i, process, BIF, state.arg, error, gc_disabled)
+    fail(c_p, reg, i, process, state.arg, error, gc_disabled)
 }
 
 // ---- list_to_bitstring family ------------------------------------------------------------
@@ -355,7 +354,6 @@ pub(crate) extern "C" fn binary_list_to_bin_1(
         c_p,
         reg,
         i,
-        "binary:list_to_bin/1",
         crate::bif_table::BIF_BINARY_LIST_TO_BIN_1,
         8,
         false,
@@ -369,7 +367,6 @@ pub(crate) extern "C" fn list_to_binary_1(c_p: *mut ProcessHeader, reg: *mut u64
         c_p,
         reg,
         i,
-        "erlang:list_to_binary/1",
         crate::bif_table::BIF_ERLANG_LIST_TO_BINARY_1,
         8,
         false,
@@ -383,7 +380,6 @@ pub(crate) extern "C" fn iolist_to_binary_1(c_p: *mut ProcessHeader, reg: *mut u
         c_p,
         reg,
         i,
-        "erlang:iolist_to_binary/1",
         crate::bif_table::BIF_ERLANG_IOLIST_TO_BINARY_1,
         8,
         true,
@@ -401,7 +397,6 @@ pub(crate) extern "C" fn list_to_bitstring_1(
         c_p,
         reg,
         i,
-        "erlang:list_to_bitstring/1",
         crate::bif_table::BIF_ERLANG_LIST_TO_BITSTRING_1,
         1,
         false,
@@ -415,7 +410,6 @@ fn list_to_bitstring_bif(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
     i: u64,
-    bif: &'static str,
     bif_number: usize,
     unit: usize,
     iolist_to_binary: bool,
@@ -453,7 +447,15 @@ fn list_to_bitstring_bif(
         };
         return match built {
             Ok(value) => crate::native_hooks::raw(value),
-            Err(_) => fail(c_p, reg, i, process, bif, arg, BifError::SystemLimit, false),
+            Err(_) => fail(
+                c_p,
+                reg,
+                i,
+                process,
+                arg,
+                arinsal_term::exc::EXC_SYSTEM_LIMIT,
+                false,
+            ),
         };
     }
     let Ok(cons) = Cons::try_from(arg) else {
@@ -471,7 +473,7 @@ fn list_to_bitstring_bif(
         copy: CopyState::new(arg),
         result: Term::NIL,
         arg,
-        bif,
+        bif: crate::bif_table::trap_export(bif_number),
         unit,
     };
     state.copy.iolist.reds_left = reds_left;
@@ -550,7 +552,7 @@ fn list_to_bitstring_dispatch(
     mref: Option<Term>,
 ) -> u64 {
     let gc_disabled = mref.is_some();
-    let (bif, arg) = (state.bif, state.arg);
+    let arg = state.arg;
     match list_to_bitstring_engine(&mut state, process) {
         IolistAction::Ok => {
             if gc_disabled {
@@ -575,9 +577,8 @@ fn list_to_bitstring_dispatch(
                                 reg,
                                 i,
                                 process,
-                                bif,
                                 arg,
-                                BifError::SystemLimit,
+                                arinsal_term::exc::EXC_SYSTEM_LIMIT,
                                 false,
                             );
                         }
@@ -588,11 +589,14 @@ fn list_to_bitstring_dispatch(
         }
         action => {
             let error = if action == IolistAction::Overflow {
-                BifError::SystemLimit
+                arinsal_term::exc::EXC_SYSTEM_LIMIT
             } else {
-                BifError::BADARG
+                arinsal_term::exc::EXC_BADARG
             };
-            fail(c_p, reg, i, process, bif, arg, error, gc_disabled)
+            if gc_disabled && gc_enable(process) {
+                crate::bif_traps::vbump_all_reds(process);
+            }
+            crate::natives::bif::bif_error_trapped(process, reg, state.bif, &[state.arg], error)
         }
     }
 }
@@ -602,7 +606,6 @@ fn list_to_bitstring_dispatch(
 /// `erlang:iolist_to_iovec/1`.
 // Port of erts/emulator/beam/erl_iolist.c (iolist_to_iovec_1), OTP-29.1.1.
 pub(crate) extern "C" fn iolist_to_iovec_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    const BIF: &str = "erlang:iolist_to_iovec/1";
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
@@ -638,7 +641,15 @@ pub(crate) extern "C" fn iolist_to_iovec_1(c_p: *mut ProcessHeader, reg: *mut u6
             TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).list_from_iter([bin]);
         return match cell {
             Ok(value) => crate::native_hooks::raw(value),
-            Err(_) => fail(c_p, reg, i, process, BIF, arg, BifError::SystemLimit, false),
+            Err(_) => fail(
+                c_p,
+                reg,
+                i,
+                process,
+                arg,
+                arinsal_term::exc::EXC_SYSTEM_LIMIT,
+                false,
+            ),
         };
     }
     let mut state = VecState {
@@ -721,7 +732,6 @@ fn iolist_to_iovec_dispatch(
     mut state: VecState,
     mref: Option<Term>,
 ) -> u64 {
-    const BIF: &str = "erlang:iolist_to_iovec/1";
     let gc_disabled = mref.is_some();
     let arg = state.arg;
     match iolist_to_iovec_engine(&mut state, process) {
@@ -752,9 +762,8 @@ fn iolist_to_iovec_dispatch(
                                 reg,
                                 i,
                                 process,
-                                BIF,
                                 arg,
-                                BifError::SystemLimit,
+                                arinsal_term::exc::EXC_SYSTEM_LIMIT,
                                 false,
                             );
                         }
@@ -765,11 +774,11 @@ fn iolist_to_iovec_dispatch(
         }
         action => {
             let error = if action == IolistAction::Overflow {
-                BifError::SystemLimit
+                arinsal_term::exc::EXC_SYSTEM_LIMIT
             } else {
-                BifError::BADARG
+                arinsal_term::exc::EXC_BADARG
             };
-            fail(c_p, reg, i, process, BIF, arg, error, gc_disabled)
+            fail(c_p, reg, i, process, arg, error, gc_disabled)
         }
     }
 }

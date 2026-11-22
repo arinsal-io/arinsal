@@ -93,22 +93,11 @@ impl Task for Process {
             // Port of erts/emulator/beam/erl_process.c:10292 (erts_schedule: `if
             // (ERTS_IS_P_TRACED_FL(p, F_TRACE_SCHED...) || exiting) trace_schedule_in(p,
             // state)`), OTP-29.1.1.
+            // `ERTS_TRACE_FLAGS(p)` is read once, from the process struct.
             let exiting = process.has_exit_cont();
-            if process.runtime.is_some()
-                && !process.dirty_exiting()
-                && (exiting || ctx.erts_trace_flags() != 0)
-            {
-                Process::trace_schedule_in(process, ctx, exiting);
-            }
-            // Port of erts/emulator/beam/erl_trace.c:704-716 (trace_sched), OTP-29.1.1.
-            if crate::trace::is_traced_fl(process, ctx.pid(), crate::trace::RUNNING_PROCS) {
-                crate::trace::emit_process(
-                    process,
-                    ctx.pid(),
-                    crate::trace::RUNNING_PROCS,
-                    "in",
-                    &[],
-                );
+            let trace_flags = ctx.erts_trace_flags();
+            if trace_flags != 0 || exiting {
+                trace_schedule_in_procs(process, ctx, trace_flags, exiting);
             }
             // The light BIF path has no scheduler context. A probe is the process-side
             // `sig_inq` flag (`ERTS_PSFLG_MSG_SIG_IN_Q`) it checks before collecting.
@@ -225,22 +214,11 @@ impl Task for Process {
     // finished its exit is freed (ERTS_PSFLG_FREE) and has reported `out_exited` itself.
     fn trace_schedule_out(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData) {
         esdp.with_ctx(c_p, |process, ctx| {
-            if crate::trace::is_traced_fl(process, ctx.pid(), crate::trace::RUNNING_PROCS) {
-                crate::trace::emit_process(
-                    process,
-                    ctx.pid(),
-                    crate::trace::RUNNING_PROCS,
-                    "out",
-                    &[],
-                );
-            }
-            if process.runtime.is_some()
-                && ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::FREE == 0
-            {
-                let exiting = process.has_exit_cont();
-                if exiting || ctx.erts_trace_flags() != 0 {
-                    Process::trace_schedule_out(process, ctx, exiting);
-                }
+            // `ERTS_TRACE_FLAGS(p)` is read once, from the process struct.
+            let trace_flags = ctx.erts_trace_flags();
+            let exiting = process.has_exit_cont();
+            if trace_flags != 0 || exiting {
+                trace_schedule_out_procs(process, ctx, trace_flags, exiting);
             }
         })
     }
@@ -769,7 +747,8 @@ impl Process {
     // Port of erts/emulator/beam/beam_common.c:685-725 (terminate_proc), OTP-29.1.1.
     pub(crate) fn terminate_proc(&mut self, ctx: &mut RunCtx<'_, crate::Process>, error: VmError) {
         let reason = exit_reason_from(self, &error);
-        if matches!(&error, VmError::Raised(raised) if raised.class == arinsal_bifs::Class::Error) {
+        if matches!(&error, VmError::Raised(raised) if raised.class == arinsal_term::exc::Class::Error)
+        {
             report_process_error(self, ctx, reason);
         }
         crate::signals::process_exiting(self, ctx);
@@ -778,5 +757,53 @@ impl Process {
         }
         // erl_process.c:14173 (erts_do_exit_process: `p->arity = 0`) runs inside.
         self.erts_do_exit_process(&mut Vm {}, ctx, reason);
+    }
+}
+
+/// The schedule-in trace events of a process whose `ERTS_TRACE_FLAGS(p)` is `trace_flags`
+/// (nonzero) or that resumes its exit: `in`/`in_exiting` and the `running_procs` event.
+// Port of erts/emulator/beam/erl_process.c:10292 (erts_schedule: `if (ERTS_IS_P_TRACED_FL(p,
+// ...)) trace_schedule_in(p, state)`) and erl_trace.c:704-716 (trace_sched), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn trace_schedule_in_procs(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    trace_flags: u32,
+    exiting: bool,
+) {
+    if process.runtime.is_some() && !process.dirty_exiting() {
+        Process::trace_schedule_in(process, ctx, exiting);
+    }
+    if trace_flags & crate::trace::F_SENSITIVE == 0
+        && u64::from(trace_flags) & crate::trace::RUNNING_PROCS != 0
+    {
+        crate::trace::emit_process(process, ctx.pid(), crate::trace::RUNNING_PROCS, "in", &[]);
+    }
+}
+
+/// The schedule-out trace events of a process whose `ERTS_TRACE_FLAGS(p)` is `trace_flags`
+/// (nonzero) or that yields in its exit: the `running_procs` event, then `out`/`out_exiting`
+/// unless the process finished its exit (ERTS_PSFLG_FREE: it reported `out_exited` itself).
+// Port of erts/emulator/beam/erl_process.c:9715-9718 (erts_schedule: `if
+// (ERTS_IS_P_TRACED_FL(p, F_TRACE_CALLS | F_TRACE_SCHED_EXIT | F_TRACE_SCHED |
+// F_TRACE_SCHED_PROCS)) trace_schedule_out(p, state)`), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn trace_schedule_out_procs(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    trace_flags: u32,
+    exiting: bool,
+) {
+    if trace_flags & crate::trace::F_SENSITIVE == 0
+        && u64::from(trace_flags) & crate::trace::RUNNING_PROCS != 0
+    {
+        crate::trace::emit_process(process, ctx.pid(), crate::trace::RUNNING_PROCS, "out", &[]);
+    }
+    if process.runtime.is_some()
+        && ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::FREE == 0
+    {
+        Process::trace_schedule_out(process, ctx, exiting);
     }
 }

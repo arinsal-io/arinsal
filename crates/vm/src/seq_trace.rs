@@ -211,7 +211,7 @@ pub(crate) fn set_system_tracer(process: &mut Process, value: Term) -> Result<Te
         .map_or_else(|| OwnedTerm::atom("false"), |tracer| (*tracer).clone());
     from_owned(
         &old,
-        &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     )
     .map_err(|e| VmError::Unsupported(format!("seq tracer: {e:?}")))
 }
@@ -222,7 +222,7 @@ pub(crate) fn system_tracer_info(process: &mut Process) -> Result<Term, VmError>
         .map_or_else(|| OwnedTerm::atom("false"), |tracer| (*tracer).clone());
     let value = from_owned(
         &value,
-        &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     )
     .map_err(|e| VmError::Unsupported(format!("seq tracer info: {e:?}")))?;
     TermBuilder::new(&mut process.heap)
@@ -250,7 +250,7 @@ fn token_term(process: &mut Process, token: Option<&Token>) -> Result<Term, VmEr
         return Ok(Term::NIL);
     };
     token
-        .build_on(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+        .build_on(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .map_err(|e| VmError::Unsupported(format!("seq token: {e:?}")))
 }
 
@@ -569,7 +569,7 @@ pub(crate) fn clear_all() {
 fn term(process: &mut Process, owned: &OwnedTerm) -> Result<Term, VmError> {
     from_owned(
         owned,
-        &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     )
     .map_err(|e| VmError::Unsupported(format!("seq_trace term: {e:?}")))
 }
@@ -770,7 +770,7 @@ impl Local {
             if let Some(token) = process.seq_trace_token.as_deref()
                 && !process.seq_token_root.is_pointer()
                 && let Ok(root) =
-                    token.build_on(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+                    token.build_on(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
             {
                 process.seq_token_root = root;
             }
@@ -887,7 +887,7 @@ pub(crate) fn set_component(
     local.commit(process);
     from_owned(
         &old,
-        &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     )
     .map_err(|e| VmError::Unsupported(format!("seq token result: {e:?}")))
 }
@@ -928,7 +928,7 @@ pub(crate) fn info(process: &mut Process, _pid: Pid, component: Term) -> Result<
     };
     let value = from_owned(
         &value,
-        &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     )
     .map_err(|e| VmError::Unsupported(format!("seq info: {e:?}")))?;
     let key = term(process, &OwnedTerm::Atom(name))?;

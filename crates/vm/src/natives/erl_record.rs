@@ -8,7 +8,7 @@
 use crate::Process;
 use crate::natives::bif::{bif_badarg, bif_system_limit};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::ProcessHeapHandle;
+use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{
     Atom, HeapReservation, Term, TermBuilder, TermKind, atoms, find_record_definition,
     record_map_pairs, term_sequence,

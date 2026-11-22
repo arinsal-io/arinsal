@@ -63,7 +63,7 @@ pub(crate) fn profile_get(process: &mut Process) -> Result<Term, VmError> {
             tail: Box::new(O::Nil),
         },
     ]);
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     from_owned(&result, &mut heap).map_err(|_| badarg())
 }
 
@@ -183,7 +183,7 @@ pub(crate) fn profile_port_event(port_id: u64, active: bool) {
         timestamp,
     ]);
     let mut heap = arinsal_term::ProcessHeap::new();
-    let Ok(message) = from_owned(&message, &mut arinsal_bifs::ProcessHeapHandle(&mut heap)) else {
+    let Ok(message) = from_owned(&message, &mut arinsal_term::ProcessHeapHandle(&mut heap)) else {
         return;
     };
     if let Ok(message) = Message::copy_from(message)
@@ -281,7 +281,7 @@ pub(crate) fn profile_process_event(
     ]);
     let Ok(message) = from_owned(
         &message,
-        &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     ) else {
         return;
     };
@@ -396,7 +396,7 @@ pub(crate) fn string_list_to_float(process: &mut Process, term: Term) -> Result<
     };
     let rest = O::list(bytes[end..].iter().map(|b| O::Int(i64::from(*b))).collect());
     let (rest, float) = {
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         let rest = from_owned(&rest, &mut heap).map_err(|_| badarg())?;
         let float = TermBuilder::new(&mut heap)
             .float(number)
@@ -497,7 +497,7 @@ fn scan_string_float(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
 }
 
 fn tuple(process: &mut Process, items: &[Term]) -> Result<Term, VmError> {
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
         .tuple(items)
         .map_err(|_| badarg())

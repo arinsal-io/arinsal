@@ -69,6 +69,16 @@ pub struct Segment {
 }
 
 impl Segment {
+    /// The segment made of `region`, mapped with `flags` (`ERTS_MSEG_FLG_2POW` or none).
+    pub(crate) fn from_region(region: RawRegion, flags: SegmentFlags) -> Self {
+        Self { region, flags }
+    }
+
+    /// The mapping of the segment.
+    pub(crate) fn into_region(self) -> RawRegion {
+        self.region
+    }
+
     /// Segment base address.
     pub fn as_ptr(&self) -> *mut u8 {
         self.region.as_ptr()

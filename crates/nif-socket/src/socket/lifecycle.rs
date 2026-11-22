@@ -9,14 +9,14 @@ use super::esock_descriptor::PATTERN_DTOR;
 use super::*;
 
 /// `essio_close`.
-pub(super) fn close(value: &O) -> Result<O, BifError> {
+pub(super) fn close(value: &O) -> Result<O, Fail> {
     let h = handle(value)?;
     let mut st = h.lock_both();
     if !state_bits::is_open(st.read_state()) {
         return Ok(error("closed"));
     }
     let Some(me) = self_pid() else {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     };
     st.set_closer(Some(&me));
     if st.ctrl_pid().as_ref() != Some(&me) {
@@ -123,11 +123,11 @@ fn close_socket_fd(h: &Sock, fd: Option<i32>, sendfile: Option<i32>, registered:
 }
 
 /// `essio_fin_close`.
-pub(super) fn finalize_close(value: &O) -> Result<O, BifError> {
+pub(super) fn finalize_close(value: &O) -> Result<O, Fail> {
     let h = handle(value)?;
     let mut st = h.lock_both();
     let Some(me) = self_pid() else {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     };
     if state_bits::is_closed(st.read_state()) {
         return Ok(error("closed"));
@@ -327,13 +327,13 @@ pub(super) fn dtor(h: &mut Handle) {
 }
 
 /// `esock_cancel`: only the requestor that selected can cancel its operation.
-pub(super) fn cancel(args: &[O]) -> Result<O, BifError> {
+pub(super) fn cancel(args: &[O]) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     let Some(op) = name(&args[1]) else {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     };
     if !matches!(args[2], O::Ref { .. }) {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     }
     match op {
         "connect" => cancel_connect(&h, &args[2]),
@@ -347,7 +347,7 @@ pub(super) fn cancel(args: &[O]) -> Result<O, BifError> {
         _ => {
             let st = h.lock_read();
             if state_bits::is_open(st.read_state()) {
-                Err(BifError::BADARG)
+                Err(Fail::BADARG)
             } else {
                 Ok(error("closed"))
             }
@@ -356,10 +356,10 @@ pub(super) fn cancel(args: &[O]) -> Result<O, BifError> {
 }
 
 /// `essio_cancel_connect`.
-fn cancel_connect(h: &Sock, op_ref: &O) -> Result<O, BifError> {
+fn cancel_connect(h: &Sock, op_ref: &O) -> Result<O, Fail> {
     let mut st = h.lock_write();
     let Some(me) = self_pid() else {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     };
     if !state_bits::is_open(st.write_state()) {
         return Ok(error("closed"));
@@ -380,7 +380,7 @@ fn cancel_connect(h: &Sock, op_ref: &O) -> Result<O, BifError> {
 }
 
 /// `essio_cancel_accept`, `essio_cancel_recv` and `essio_cancel_send`.
-fn cancel_requestor(h: &Sock, kind: Kind, op_ref: &O) -> Result<O, BifError> {
+fn cancel_requestor(h: &Sock, kind: Kind, op_ref: &O) -> Result<O, Fail> {
     let mut st = if kind == Kind::Writer {
         h.lock_write()
     } else {
@@ -398,7 +398,7 @@ fn cancel_requestor(h: &Sock, kind: Kind, op_ref: &O) -> Result<O, BifError> {
         return Ok(atom("not_found"));
     };
     let Some(me) = self_pid() else {
-        return Err(BifError::BADARG);
+        return Err(Fail::BADARG);
     };
     if me != current.pid {
         return Ok(if st.unqueue(h, kind, Some(op_ref), &me) {

@@ -504,7 +504,7 @@ impl Message {
             // Port of erts/emulator/beam/erl_message.c:943 (copy_message), OTP-29.1.1.
             // The receiver owns its process lock while draining, so queued terms
             // can be copied directly into its managed heap.
-            let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             let term = if self
                 .fragment()
                 .is_some_and(|fragment| fragment.heap.is_some())

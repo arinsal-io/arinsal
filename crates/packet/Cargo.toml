@@ -6,7 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-arinsal-bifs.workspace = true
 arinsal-etf.workspace = true
 arinsal-term.workspace = true
 

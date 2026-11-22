@@ -428,7 +428,7 @@ pub struct Process {
     /// Class of the exception currently being handled. `raise/2` re-raises
     /// this after an `after` block, because that block may clobber X registers.
     /// mix_loop1. Port of the freason kept across `i_raise` (beam_emu), OTP-29.1.1.
-    pub(crate) exc_class: Option<arinsal_bifs::Class>,
+    pub(crate) exc_class: Option<arinsal_term::exc::Class>,
     /// The next native entry resumes a raw continuation already on the stack.
     pub(crate) native_continuation_resume: bool,
     /// `header.arity` already holds the live X register count of the resumed native
@@ -1488,8 +1488,6 @@ pub(crate) struct ProcessCold {
     pub(crate) hibernate: Option<crate::process::HibernateCont>,
     /// `p->max_heap_size` (erts erl_process.h:1034): the limit and its flags.
     pub(crate) max_heap: crate::process::MaxHeap,
-    /// Shared copy of `dirty_exited` for a dirty job running without the process.
-    pub(crate) dirty_exit_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// `next` of a dirty shadow process (`None` on a real process).
     pub(crate) next: Option<crate::raw::dirty_shadow::ProcessLink>,
     /// The traced function (by pc), actions and return value of a native trace frame whose

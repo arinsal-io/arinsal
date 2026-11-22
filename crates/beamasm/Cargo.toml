@@ -14,7 +14,6 @@ workspace = true
 
 [dependencies]
 arinsal-a64 = { path = "../a64" }
-arinsal-bifs = { path = "../bifs" }
 arinsal-term = { path = "../term" }
 arinsal-x64 = { path = "../x64" }
 

@@ -10,7 +10,6 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-arinsal-bifs.workspace = true
 arinsal-drv.workspace = true
 arinsal-etf.workspace = true
 arinsal-nif-file.workspace = true

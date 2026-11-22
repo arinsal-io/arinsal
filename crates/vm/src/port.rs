@@ -1899,7 +1899,7 @@ fn open_driver_port(
     if let Some(reference) = reference {
         // Port of erts/emulator/beam/erl_bif_port.c:102: the opener gets a
         // reference and the port, or the error, in `{Ref, Result}` from `erl_drv_init_ack`.
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         return Ok(TermBuilder::new(&mut heap)
             .local_ref(arinsal_sched::unique::ordinary_ref_words(reference))
             .expect("HAlloc"));
@@ -3037,7 +3037,7 @@ pub(crate) fn port_get_data(process: &mut Process, port: Term) -> Result<Term, V
     runtime
         .ports
         .with_from(id, managed, |handle| {
-            let mut heap = arinsal_bifs::ProcessHeapHandle(heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(heap);
             handle.data.copy_term(&mut heap).map_err(|_| badarg())
         })
         .ok_or_else(badarg)?
@@ -3131,7 +3131,7 @@ pub(crate) fn port_call(
         let Ok((term, _)) = arinsal_etf::decode_prefix(&reply) else {
             return Ok(Term::atom(arinsal_term::atoms::BADARG));
         };
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         let term = from_owned(&term, &mut heap).map_err(|_| badarg())?;
         return TermBuilder::new(&mut heap)
             .tuple(&[Term::atom(arinsal_term::atoms::OK), term])
@@ -4409,19 +4409,19 @@ pub(crate) fn trace_command(process: &mut Process, port: Term, event: Term) -> R
     // become the binary of the `{command, Bin}` message.
     let encoded = {
         let bytes = arinsal_external::encode_term_to_binary(event).map_err(|_| badarg())?;
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         TermBuilder::new(&mut heap)
             .binary(&bytes)
             .map_err(|_| badarg())?
     };
     let command = {
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         TermBuilder::new(&mut heap)
             .tuple(&[Term::atom(arinsal_term::atoms::COMMAND), encoded])
             .map_err(|_| badarg())?
     };
     let envelope = {
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         TermBuilder::new(&mut heap)
             .tuple(&[owner.to_term().ok_or_else(badarg)?, command])
             .map_err(|_| badarg())?
@@ -4457,7 +4457,7 @@ pub(crate) fn port_info(
     let Some(handle) = process.runtime.as_ref().and_then(|r| r.ports.get(id)) else {
         return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
     };
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     let name = TermBuilder::new(&mut heap)
         .string_to_list(&handle.name)
         .map_err(|e| VmError::Unsupported(format!("port info name: {e:?}")))?;

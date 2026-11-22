@@ -74,7 +74,7 @@ pub(crate) extern "C" fn get_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64)
     };
     let len = dictionary.len();
     let entries = dictionary.entries();
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     let built = TermBuilder::new(&mut heap).tuple2_list_from_iter_reversed(len, entries);
     heap_result(process, built)
 }
@@ -105,7 +105,7 @@ pub(crate) extern "C" fn get_keys_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i:
                 .map(|(key, _)| key)
                 .collect()
         });
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     let built = TermBuilder::new(&mut heap).list_from_iter(keys);
     heap_result(process, built)
 }
@@ -127,7 +127,7 @@ pub(crate) extern "C" fn get_keys_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
                 .filter_map(|(key, stored)| arinsal_term::exact_eq(stored, value).then_some(key))
                 .collect()
         });
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     let built = TermBuilder::new(&mut heap).list_from_iter(keys);
     heap_result(process, built)
 }
@@ -159,7 +159,7 @@ pub(crate) extern "C" fn erase_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u6
     };
     let len = dictionary.len();
     let entries = dictionary.entries();
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     let built = TermBuilder::new(&mut heap).tuple2_list_from_iter_reversed(len, entries);
     heap_result(process, built)
 }

@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 arinsal-alloc = { path = "../alloc" }
-arinsal-bifs.workspace = true
 arinsal-term.workspace = true
 arinsal-sched.workspace = true
 arinsal-etf.workspace = true

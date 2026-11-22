@@ -2,19 +2,19 @@
 //!
 //! PCRE2's loop counter is retained in `ar_re_match`; matching resumes there
 //! synchronously until scheduler support can pass a reduction budget.
+#[cfg(test)]
+use arinsal_term_test_symbols as _;
 
-use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use arinsal_bifs::{BifError, BifFn, Ctx};
 use arinsal_etf::OwnedTerm as O;
 use arinsal_term::erl_bits::with_binary_bytes;
 use arinsal_term::erl_iolist::{IolistCopyWalk, IolistError, IolistSizeWalk};
 use arinsal_term::{
-    BinaryOwner, HeapAlloc, MagicBin, Node, Term, TermBuilder, TermKind, from_owned, global_atoms,
-    to_owned,
+    BinaryOwner, HeapAlloc, MagicBin, ProcessHeapHandle, Term, TermBuilder, TermError, TermKind,
+    from_owned, global_atoms, to_owned,
 };
 use num_traits::ToPrimitive;
 
@@ -29,25 +29,25 @@ const INFO_NAME_SIZE: u32 = 18;
 const INFO_NAME_TABLE: u32 = 19;
 const INFO_NEWLINE: u32 = 20;
 const UNSET: usize = usize::MAX;
-thread_local! {
-    static LOOP_BUDGET: Cell<i32> = const { Cell::new(1_000_000) };
-    static LAST_LOOP_COUNT: Cell<u64> = const { Cell::new(0) };
-}
+const DEFAULT_LOOP_LIMIT: u64 = 64_000;
+static MAX_LOOP_LIMIT: AtomicU64 = AtomicU64::new(DEFAULT_LOOP_LIMIT);
 
-/// Set the PCRE2 loop budget used between synchronous restarts.
+/// Set the process-wide PCRE2 loop limit and return its previous value.
 ///
-/// A scheduler can use this knob with the patched engine until BIF yielding is available.
-pub fn set_loop_budget(limit: i32) -> Result<(), BifError> {
-    if limit <= 0 {
-        return Err(BifError::BADARG);
-    }
-    LOOP_BUDGET.with(|budget| budget.set(limit));
-    Ok(())
+/// Port of `erts_re_set_loop_limit` in `erts/emulator/beam/erl_bif_re.c`, OTP-29.1.1.
+pub fn set_max_loop_limit(limit: u64) -> u64 {
+    let limit = if limit == 0 {
+        DEFAULT_LOOP_LIMIT
+    } else {
+        limit
+    };
+    MAX_LOOP_LIMIT.swap(limit, Ordering::Relaxed)
 }
 
-/// PCRE2 loop iterations consumed by the last match on this thread.
-pub fn last_loop_count() -> u64 {
-    LAST_LOOP_COUNT.with(Cell::get)
+/// The process-wide PCRE2 loop limit set by `erts_re_set_loop_limit`.
+#[inline]
+pub fn max_loop_limit() -> u64 {
+    MAX_LOOP_LIMIT.load(Ordering::Relaxed)
 }
 
 #[repr(C)]
@@ -133,13 +133,13 @@ impl Code {
         assert_eq!(rc, 0, "PCRE2 pattern info");
         value
     }
-    fn serialize(&self) -> Result<Vec<u8>, BifError> {
+    fn serialize(&self) -> Result<Vec<u8>, TermError> {
         let mut data = ptr::null_mut();
         let mut len = 0;
         // SAFETY: the output pointers are writable and PCRE2 owns the returned buffer.
         let rc = unsafe { ar_re_serialize(self.0, &mut data, &mut len) };
         if rc != 1 {
-            return Err(BifError::SystemLimit);
+            return Err(TermError::SystemLimit);
         }
         // SAFETY: successful serialization returned `len` initialized bytes.
         let bytes = unsafe { std::slice::from_raw_parts(data, len).to_vec() };
@@ -171,98 +171,17 @@ impl Code {
     }
 }
 
-/// Return the native implementation of an OTP `re` BIF.
-pub fn lookup(module: &str, name: &str, arity: u8) -> Option<BifFn> {
-    if module != "re" {
-        return None;
-    }
-    Some(match (name, arity) {
-        ("version", 0) => version,
-        ("compile", 1) => compile_1,
-        ("compile", 2) => compile_2,
-        ("run", 2) => run_2,
-        ("run", 3) => run_3,
-        ("internal_run", 4) => internal_run_4,
-        ("inspect", 2) => inspect,
-        ("import", 1) => import,
-        _ => return None,
-    })
-}
-
-struct Heap<'a, H: HeapAlloc + ?Sized>(&'a mut H);
-impl<H: HeapAlloc + ?Sized> HeapAlloc for Heap<'_, H> {
-    fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        self.0.alloc(words)
-    }
-    fn retain_binary(&mut self, value: Arc<arinsal_term::RefcBinary>) {
-        self.0.retain_binary(value)
-    }
-    fn link_bin_ref(
-        &mut self,
-        bin_ref: *mut u64,
-        writable: bool,
-        overhead_words: u64,
-        owner: Option<arinsal_term::OwnedBinaryRef>,
-    ) {
-        HeapAlloc::link_bin_ref(self.0, bin_ref, writable, overhead_words, owner)
-    }
-    fn retain_writable_binary(&mut self, value: Arc<arinsal_term::WritableBinary>) {
-        self.0.retain_writable_binary(value)
-    }
-    fn supports_writable_binary(&self) -> bool {
-        self.0.supports_writable_binary()
-    }
-    fn link_magic_ref(&mut self, thing: *mut u64, value: MagicBin) {
-        self.0.link_magic_ref(thing, value)
-    }
-    fn supports_magic(&self) -> bool {
-        self.0.supports_magic()
-    }
-    fn add_bin_vheap(&mut self, words: u64) {
-        self.0.add_bin_vheap(words)
-    }
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        binary: Arc<arinsal_term::WritableBinary>,
-        apparent_size_bits: usize,
-    ) {
-        self.0
-            .retain_writable_binary_with_apparent_size(binary, apparent_size_bits)
-    }
-    fn update_writable_binary_overhead(
-        &mut self,
-        source: Term,
-        old_size_bits: usize,
-        new_size_bits: usize,
-    ) {
-        self.0
-            .update_writable_binary_overhead(source, old_size_bits, new_size_bits)
-    }
-    fn link_external_binary(
-        &mut self,
-        bin_ref: *mut u64,
-        binary: Arc<arinsal_term::ExternalBinary>,
-    ) {
-        self.0.link_external_binary(bin_ref, binary)
-    }
-    fn supports_external_binary(&self) -> bool {
-        self.0.supports_external_binary()
-    }
-    fn link_node(&mut self, thing: *mut u64, value: Node) {
-        self.0.link_node(thing, value)
-    }
-}
 fn call(
-    ctx: &mut Ctx<'_>,
+    heap: &mut ProcessHeapHandle<'_>,
     args: &[Term],
-    op: impl FnOnce(&[O]) -> Result<O, BifError>,
-) -> Result<Term, BifError> {
+    op: impl FnOnce(&[O]) -> Result<O, TermError>,
+) -> Result<Term, TermError> {
     let args = args
         .iter()
-        .map(|term| to_owned(*term).map_err(|_| BifError::BADARG))
+        .map(|term| to_owned(*term).map_err(|_| TermError::BadArg))
         .collect::<Result<Vec<_>, _>>()?;
     let result = op(&args)?;
-    from_owned(&result, &mut Heap(&mut ctx.heap)).map_err(|_| BifError::SystemLimit)
+    from_owned(&result, heap).map_err(|_| TermError::SystemLimit)
 }
 fn atom(name: &str) -> O {
     O::atom(name)
@@ -291,23 +210,19 @@ fn number(value: &O) -> Option<i64> {
     }
 }
 // Port of erts/emulator/beam/erl_bif_re.c (re_compile, re_run), OTP-29.1.1.
-fn badopt_error() -> BifError {
-    global_atoms()
-        .intern("badopt")
-        .map(Term::atom)
-        .map(|cause| BifError::Badarg { cause: Some(cause) })
-        .unwrap_or(BifError::SystemLimit)
+fn badopt_error() -> TermError {
+    TermError::BadArg
 }
-fn list(value: &O) -> Result<&[O], BifError> {
+fn list(value: &O) -> Result<&[O], TermError> {
     match value {
         O::Nil => Ok(&[]),
         O::List { elems, tail } if **tail == O::Nil => Ok(elems),
-        _ => Err(BifError::BADARG),
+        _ => Err(TermError::BadArg),
     }
 }
-fn iodata(value: &O, unicode: bool) -> Result<Vec<u8>, BifError> {
+fn iodata(value: &O, unicode: bool) -> Result<Vec<u8>, TermError> {
     let mut out = Vec::new();
-    fn append_element(value: &O, unicode: bool, out: &mut Vec<u8>) -> Result<(), BifError> {
+    fn append_element(value: &O, unicode: bool, out: &mut Vec<u8>) -> Result<(), TermError> {
         match value {
             O::Binary(bytes) => out.extend(bytes),
             O::Nil => (),
@@ -317,18 +232,18 @@ fn iodata(value: &O, unicode: bool) -> Result<Vec<u8>, BifError> {
                     let ch = u32::try_from(*n)
                         .ok()
                         .and_then(char::from_u32)
-                        .ok_or(BifError::BADARG)?;
+                        .ok_or(TermError::BadArg)?;
                     let mut buf = [0; 4];
                     out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                 } else {
-                    out.push(u8::try_from(*n).map_err(|_| BifError::BADARG)?);
+                    out.push(u8::try_from(*n).map_err(|_| TermError::BadArg)?);
                 }
             }
-            _ => return Err(BifError::BADARG),
+            _ => return Err(TermError::BadArg),
         }
         Ok(())
     }
-    fn append_list(value: &O, unicode: bool, out: &mut Vec<u8>) -> Result<(), BifError> {
+    fn append_list(value: &O, unicode: bool, out: &mut Vec<u8>) -> Result<(), TermError> {
         let O::List { elems, tail } = value else {
             return append_element(value, unicode, out);
         };
@@ -342,52 +257,52 @@ fn iodata(value: &O, unicode: bool) -> Result<Vec<u8>, BifError> {
                 Ok(())
             }
             O::List { .. } => append_list(tail, unicode, out),
-            _ => Err(BifError::BADARG),
+            _ => Err(TermError::BadArg),
         }
     }
     match value {
         O::Binary(bytes) => out.extend(bytes),
         O::Nil => (),
         O::List { .. } => append_list(value, unicode, &mut out)?,
-        _ => return Err(BifError::BADARG),
+        _ => return Err(TermError::BadArg),
     }
     Ok(out)
 }
 
-fn iolist_error(error: IolistError) -> BifError {
+fn iolist_error(error: IolistError) -> TermError {
     match error {
-        IolistError::BadArg => BifError::BADARG,
-        IolistError::SystemLimit => BifError::SystemLimit,
+        IolistError::BadArg => TermError::BadArg,
+        IolistError::SystemLimit => TermError::SystemLimit,
     }
 }
 
 // Port of erts_iolist_size and erts_iolist_to_buf used by erl_bif_re.c, OTP-29.1.1.
-fn term_iodata(value: Term) -> Result<Vec<u8>, BifError> {
+fn term_iodata(value: Term) -> Result<Vec<u8>, TermError> {
     let mut size = IolistSizeWalk::new(value);
     let (complete, _) = size
         .step(usize::MAX)
         .map_err(|(error, _)| iolist_error(error))?;
     if !complete {
-        return Err(BifError::SystemLimit);
+        return Err(TermError::SystemLimit);
     }
     let mut bytes = Vec::new();
     let length = size.take_size();
     bytes
         .try_reserve_exact(length)
-        .map_err(|_| BifError::SystemLimit)?;
+        .map_err(|_| TermError::SystemLimit)?;
     bytes.resize(length, 0);
     let mut copy = IolistCopyWalk::new(value);
     let (complete, _) = copy
         .step(&mut bytes, usize::MAX)
         .map_err(|(error, _)| iolist_error(error))?;
     if !complete {
-        return Err(BifError::SystemLimit);
+        return Err(TermError::SystemLimit);
     }
     Ok(bytes)
 }
 
-#[derive(Default)]
-struct Options {
+#[derive(Clone, Default)]
+pub struct Options {
     compile: u32,
     match_flags: u32,
     newline: u32,
@@ -414,7 +329,7 @@ enum CaptureType {
     List,
     Binary,
 }
-fn options(value: &O) -> Result<Options, BifError> {
+fn options(value: &O) -> Result<Options, TermError> {
     // Port of erts/emulator/beam/erl_bif_re.c:310-530 (parse_options), OTP-29.1.1.
     let mut result = Options {
         match_limit: -1,
@@ -528,7 +443,7 @@ fn options(value: &O) -> Result<Options, BifError> {
 }
 
 // Port of erts/emulator/beam/erl_bif_re.c:350-530 (parse_options), OTP-29.1.1.
-fn options_term(value: Term) -> Result<Options, BifError> {
+pub fn parse_options_term(value: Term) -> Result<Options, TermError> {
     let mut result = Options {
         match_limit: -1,
         depth_limit: -1,
@@ -707,7 +622,7 @@ fn compile_error(err: i32, offset: usize, run: bool) -> O {
         error(detail)
     }
 }
-fn compiled_tuple(code: &Code, unicode: bool) -> Result<O, BifError> {
+fn compiled_tuple(code: &Code, unicode: bool) -> Result<O, TermError> {
     let newline = code.info(INFO_NEWLINE);
     Ok(O::Tuple(vec![
         atom("re_pattern"),
@@ -717,28 +632,12 @@ fn compiled_tuple(code: &Code, unicode: bool) -> Result<O, BifError> {
         O::Binary(code.serialize()?),
     ]))
 }
-fn compile_owned(args: &[O]) -> Result<O, BifError> {
-    let opts = options(args.get(1).unwrap_or(&O::Nil))?;
-    if opts.unique_exec {
-        return Err(badopt_error());
-    }
-    let pattern = iodata(&args[0], opts.unicode)?;
-    let code = match compile_code(&pattern, &opts) {
-        Ok(c) => c,
-        Err((e, p)) => return Ok(compile_error(e, p, false)),
-    };
-    if opts.export {
-        return exported_pattern(&pattern, args.get(1).unwrap_or(&O::Nil), &opts, &code);
-    }
-    Ok(success(compiled_tuple(&code, opts.unicode)?))
-}
-
 fn exported_pattern(
     pattern: &[u8],
     original_options: &O,
     opts: &Options,
     code: &Code,
-) -> Result<O, BifError> {
+) -> Result<O, TermError> {
     let bytes = code.serialize()?;
     let checksum = crc32(&bytes);
     let mut header = b"re-PCRE2".to_vec();
@@ -762,79 +661,63 @@ fn crc32(bytes: &[u8]) -> u32 {
     }
     !crc
 }
-fn decode(value: &O) -> Result<(Code, bool), BifError> {
+fn decode(value: &O) -> Result<(Code, bool), TermError> {
     let O::Tuple(fields) = value else {
-        return Err(BifError::BADARG);
+        return Err(TermError::BadArg);
     };
     if fields.len() != 5 || atom_name(&fields[0]) != Some("re_pattern") {
-        return Err(BifError::BADARG);
+        return Err(TermError::BadArg);
     }
-    let count = number(&fields[1]).ok_or(BifError::BADARG)?;
-    let unicode = number(&fields[2]).ok_or(BifError::BADARG)? != 0;
-    number(&fields[3]).ok_or(BifError::BADARG)?;
+    let count = number(&fields[1]).ok_or(TermError::BadArg)?;
+    let unicode = number(&fields[2]).ok_or(TermError::BadArg)? != 0;
+    number(&fields[3]).ok_or(TermError::BadArg)?;
     let O::Binary(bytes) = &fields[4] else {
-        return Err(BifError::BADARG);
+        return Err(TermError::BadArg);
     };
     if bytes.len() < 32 {
-        return Err(BifError::BADARG);
+        return Err(TermError::BadArg);
     }
     let mut code = ptr::null_mut();
     // SAFETY: serialized data was produced by the vendored PCRE2 encoder.
     let rc = unsafe { ar_re_deserialize(bytes.as_ptr(), bytes.len(), &mut code) };
     if rc != 1 || code.is_null() {
-        return Err(BifError::BADARG);
+        return Err(TermError::BadArg);
     }
     let code = Code(code);
     if count != i64::from(code.info(INFO_CAPTURES)) {
-        return Err(BifError::BADARG);
+        return Err(TermError::BadArg);
     }
     Ok((code, unicode))
 }
-fn version(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    call(ctx, args, |_| {
+pub fn version(heap: &mut ProcessHeapHandle<'_>) -> Result<Term, TermError> {
+    call(heap, &[], |_| {
         let mut bytes = [0; 32];
         // SAFETY: PCRE2 writes a version string shorter than this buffer.
         let size = unsafe { ar_re_version(bytes.as_mut_ptr()) };
         Ok(O::Binary(bytes[..(size - 1) as usize].to_vec()))
     })
 }
-fn compile_1(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    call(ctx, args, compile_owned)
-}
-fn compile_2(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    call(ctx, args, compile_owned)
-}
-fn run_2(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    run_direct(ctx, "run", args)
-}
-fn run_3(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    run_direct(ctx, "run", args)
-}
-fn internal_run_4(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    run_direct(ctx, "internal_run", args)
+pub fn compile(
+    heap: &mut ProcessHeapHandle<'_>,
+    args: &[Term],
+    options: Options,
+) -> Result<Term, TermError> {
+    compile_magic(heap, args, options)
 }
 
-// Port of erts/emulator/beam/erl_bif_re.c (re_run), OTP-29.1.1.
-fn run_direct(ctx: &mut Ctx<'_>, name: &str, args: &[Term]) -> Result<Term, BifError> {
-    let mut state = None;
-    let mut total = 0;
-    loop {
-        let (progress, loops) =
-            run_slice(ctx, name, args, state.take(), LOOP_BUDGET.with(Cell::get))?;
-        total += loops;
-        match progress {
-            Progress::Done(value) => {
-                LAST_LOOP_COUNT.with(|count| count.set(total));
-                return Ok(value);
-            }
-            Progress::Yield(next) => state = Some(next),
-        }
+pub fn inspect(heap: &mut ProcessHeapHandle<'_>, args: &[Term]) -> Result<Term, TermError> {
+    if args.len() == 2
+        && let Some(compiled) = magic_code(args[0])?
+    {
+        return inspect_magic(heap, compiled, args[1]);
     }
+    inspect_serialized(heap, args)
 }
-fn inspect(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    call(ctx, args, |a| {
+
+fn inspect_serialized(heap: &mut ProcessHeapHandle<'_>, args: &[Term]) -> Result<Term, TermError> {
+    call(heap, args, |a| {
         if atom_name(&a[1]) != Some("namelist") {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         }
         let (code, _) = decode(&a[0])?;
         let mut names = code
@@ -846,28 +729,28 @@ fn inspect(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
         Ok(pair(atom("namelist"), O::list(names)))
     })
 }
-fn import(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    call(ctx, args, |a| {
+pub fn import(heap: &mut ProcessHeapHandle<'_>, args: &[Term]) -> Result<Term, TermError> {
+    let result = call(heap, args, |a| {
         let O::Tuple(fields) = &a[0] else {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         };
         if fields.len() != 5 || atom_name(&fields[0]) != Some("re_exported_pattern") {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         }
         let O::Binary(header) = &fields[1] else {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         };
         if header.len() < 14 || &header[..8] != b"re-PCRE2" {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         }
         if header[12] == 1 {
             let O::Binary(bytes) = &fields[4] else {
-                return Err(BifError::BADARG);
+                return Err(TermError::BadArg);
             };
             if bytes.len() < 32
                 || crc32(bytes) != u32::from_be_bytes(header[8..12].try_into().unwrap())
             {
-                return Err(BifError::BADARG);
+                return Err(TermError::BadArg);
             }
             let mut code = ptr::null_mut();
             // SAFETY: CRC and header identify a serialized PCRE2 pattern.
@@ -876,49 +759,28 @@ fn import(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
                 return compiled_tuple(&Code(code), header[13] != 0);
             }
             if rc != -32 && rc != -31 {
-                return Err(BifError::BADARG);
+                return Err(TermError::BadArg);
             }
         }
         let O::Binary(pattern) = &fields[2] else {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         };
         let opts = options(&fields[3])?;
-        let code = compile_code(pattern, &opts).map_err(|_| BifError::BADARG)?;
+        let code = compile_code(pattern, &opts).map_err(|_| TermError::BadArg)?;
         compiled_tuple(&code, opts.unicode)
-    })
+    })?;
+    magic_compile_result(heap, result)
 }
 
 /// Whether `re:compile` must `BIF_TRAP2` to `re:ucompile/2`.
 ///
 /// Port of erts/emulator/beam/erl_bif_re.c (re_compile: parse_options, then
 /// `unicode && !is_bitstring`), OTP-29.1.1.
-pub fn compile_traps_to_ucompile(re_arg: Term, opts_arg: Term) -> Result<bool, BifError> {
-    let opts = options_term(opts_arg)?;
+pub fn compile_traps_to_ucompile(re_arg: Term, opts: &Options) -> Result<bool, TermError> {
     if opts.unique_exec {
         return Err(badopt_error());
     }
     Ok(opts.unicode && re_arg.classify() != TermKind::Bitstring)
-}
-
-/// Dispatch an OTP `re` BIF while representing compiled patterns with an
-/// opaque magic reference, as ERTS does. The serialized PCRE2 code is retained
-/// by the reference so copied BEAM terms remain valid for their heap lifetime.
-pub fn invoke(ctx: &mut Ctx<'_>, name: &str, args: &[Term]) -> Result<Term, BifError> {
-    if name == "compile" && matches!(args.len(), 1 | 2) {
-        return compile_magic(ctx, args);
-    }
-    let bif = lookup("re", name, args.len() as u8).ok_or(BifError::BADARG)?;
-    if name == "inspect"
-        && args.len() == 2
-        && let Some(compiled) = magic_code(args[0])?
-    {
-        return inspect_magic(ctx, compiled, args[1]);
-    }
-    let result = bif(ctx, args)?;
-    if name == "import" {
-        return magic_compile_result(ctx, result);
-    }
-    Ok(result)
 }
 
 struct CompiledCode {
@@ -929,33 +791,33 @@ struct CompiledCode {
 }
 
 // Port of erts/emulator/beam/erl_bif_re.c:1568-1592 (precompiled pattern validation), OTP-29.1.1.
-fn magic_code(term: Term) -> Result<Option<CompiledCode>, BifError> {
+fn magic_code(term: Term) -> Result<Option<CompiledCode>, TermError> {
     if arinsal_term::erl_term::tuple_arity(term) != Some(5) {
         return Ok(None);
     }
-    if term_atom_name(arinsal_term::erl_term::tuple_element(term, 0).ok_or(BifError::BADARG)?)
+    if term_atom_name(arinsal_term::erl_term::tuple_element(term, 0).ok_or(TermError::BadArg)?)
         != Some("re_pattern")
     {
         return Ok(None);
     }
     let capture_count = arinsal_term::erl_term::tuple_element(term, 1)
-        .ok_or(BifError::BADARG)?
+        .ok_or(TermError::BadArg)?
         .as_small()
         .and_then(|n| u32::try_from(n).ok())
-        .ok_or(BifError::BADARG)?;
+        .ok_or(TermError::BadArg)?;
     let unicode = arinsal_term::erl_term::tuple_element(term, 2)
-        .ok_or(BifError::BADARG)?
+        .ok_or(TermError::BadArg)?
         .as_small()
-        .ok_or(BifError::BADARG)?
+        .ok_or(TermError::BadArg)?
         != 0;
     if arinsal_term::erl_term::tuple_element(term, 3)
-        .ok_or(BifError::BADARG)?
+        .ok_or(TermError::BadArg)?
         .as_small()
         .is_none()
     {
-        return Err(BifError::BADARG);
+        return Err(TermError::BadArg);
     }
-    let reference = arinsal_term::erl_term::tuple_element(term, 4).ok_or(BifError::BADARG)?;
+    let reference = arinsal_term::erl_term::tuple_element(term, 4).ok_or(TermError::BadArg)?;
     let Some(owner) = reference.magic_owner() else {
         return Ok(None);
     };
@@ -981,15 +843,18 @@ impl Drop for RegexHandle {
 }
 
 // Port of erts/emulator/beam/erl_bif_re.c:544-574 and :591-612 (compile and build_compile_result), OTP-29.1.1.
-fn compile_magic(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
+fn compile_magic(
+    heap: &mut ProcessHeapHandle<'_>,
+    args: &[Term],
+    opts: Options,
+) -> Result<Term, TermError> {
     let options_arg = args.get(1).copied().unwrap_or(Term::NIL);
-    let opts = options_term(options_arg)?;
     if opts.unique_exec {
         return Err(badopt_error());
     }
     let (pattern, result) = if opts.export || args[0].classify() != TermKind::Bitstring {
         let pattern = if opts.unicode && args[0].classify() == TermKind::List {
-            iodata(&to_owned(args[0]).map_err(|_| BifError::BADARG)?, true)?
+            iodata(&to_owned(args[0]).map_err(|_| TermError::BadArg)?, true)?
         } else {
             term_iodata(args[0])?
         };
@@ -1005,38 +870,34 @@ fn compile_magic(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
             let pattern = view.bytes().get(start..end)?;
             Some(compile_code(pattern, &opts))
         })
-        .ok_or(BifError::BADARG)?
-        .ok_or(BifError::BADARG)?;
+        .ok_or(TermError::BadArg)?
+        .ok_or(TermError::BadArg)?;
         (None, result)
     };
     let code = match result {
         Ok(code) => code,
         Err((error, offset)) => {
-            return from_owned(
-                &compile_error(error, offset, false),
-                &mut Heap(&mut ctx.heap),
-            )
-            .map_err(|_| BifError::SystemLimit);
+            return from_owned(&compile_error(error, offset, false), heap)
+                .map_err(|_| TermError::SystemLimit);
         }
     };
     if opts.export {
-        let pattern = pattern.as_deref().ok_or(BifError::BADARG)?;
-        let options_owned = to_owned(options_arg).map_err(|_| BifError::BADARG)?;
+        let pattern = pattern.as_deref().ok_or(TermError::BadArg)?;
+        let options_owned = to_owned(options_arg).map_err(|_| TermError::BadArg)?;
         let result = exported_pattern(pattern, &options_owned, &opts, &code)?;
-        return from_owned(&result, &mut Heap(&mut ctx.heap)).map_err(|_| BifError::SystemLimit);
+        return from_owned(&result, heap).map_err(|_| TermError::SystemLimit);
     }
-    compiled_magic_term(ctx, code, opts.unicode, true)
+    compiled_magic_term(heap, code, opts.unicode, true)
 }
 
 fn compiled_magic_term(
-    ctx: &mut Ctx<'_>,
+    heap: &mut ProcessHeapHandle<'_>,
     code: Code,
     unicode: bool,
     with_ok: bool,
-) -> Result<Term, BifError> {
+) -> Result<Term, TermError> {
     let captures = code.info(INFO_CAPTURES);
     let newline = code.info(INFO_NEWLINE);
-    let mut heap = Heap(&mut ctx.heap);
     let captures = i64::from(captures);
     let owner = MagicBin::with_erts_payload_size_and_refn(
         RegexHandle(code.into_raw()),
@@ -1048,18 +909,18 @@ fn compiled_magic_term(
         small_term(captures)?,
         small_term(i64::from(unicode))?,
         small_term(i64::from(matches!(newline, 3..=5)))?,
-        TermBuilder::new(&mut heap)
+        TermBuilder::new(heap)
             .magic_ref(owner)
-            .map_err(|_| BifError::SystemLimit)?,
+            .map_err(|_| TermError::SystemLimit)?,
     ];
-    let compiled = TermBuilder::new(&mut heap)
+    let compiled = TermBuilder::new(heap)
         .tuple(&fields)
-        .map_err(|_| BifError::SystemLimit)?;
+        .map_err(|_| TermError::SystemLimit)?;
     if with_ok {
         let ok = atom_term("ok")?;
-        TermBuilder::new(&mut heap)
+        TermBuilder::new(heap)
             .tuple(&[ok, compiled])
-            .map_err(|_| BifError::SystemLimit)
+            .map_err(|_| TermError::SystemLimit)
     } else {
         Ok(compiled)
     }
@@ -1067,12 +928,12 @@ fn compiled_magic_term(
 
 // Port of erts/emulator/beam/erl_bif_re.c:1920-1976 (re_inspect_2), OTP-29.1.1.
 fn inspect_magic(
-    ctx: &mut Ctx<'_>,
+    heap: &mut ProcessHeapHandle<'_>,
     compiled: CompiledCode,
     option: Term,
-) -> Result<Term, BifError> {
-    if atom_name(&to_owned(option).map_err(|_| BifError::BADARG)?) != Some("namelist") {
-        return Err(BifError::BADARG);
+) -> Result<Term, TermError> {
+    if atom_name(&to_owned(option).map_err(|_| TermError::BadArg)?) != Some("namelist") {
+        return Err(TermError::BadArg);
     }
     let code = std::mem::ManuallyDrop::new(Code(compiled.code as *mut c_void));
     let mut names = code
@@ -1081,15 +942,11 @@ fn inspect_magic(
         .map(|(name, _)| O::Binary(name))
         .collect::<Vec<_>>();
     names.dedup();
-    from_owned(
-        &pair(atom("namelist"), O::list(names)),
-        &mut Heap(&mut ctx.heap),
-    )
-    .map_err(|_| BifError::SystemLimit)
+    from_owned(&pair(atom("namelist"), O::list(names)), heap).map_err(|_| TermError::SystemLimit)
 }
 
-fn magic_compile_result(ctx: &mut Ctx<'_>, result: Term) -> Result<Term, BifError> {
-    let owned = to_owned(result).map_err(|_| BifError::SystemLimit)?;
+fn magic_compile_result(heap: &mut ProcessHeapHandle<'_>, result: Term) -> Result<Term, TermError> {
+    let owned = to_owned(result).map_err(|_| TermError::SystemLimit)?;
     let O::Tuple(outer) = &owned else {
         return Ok(result);
     };
@@ -1107,28 +964,27 @@ fn magic_compile_result(ctx: &mut Ctx<'_>, result: Term) -> Result<Term, BifErro
         return Ok(result);
     }
     let (code, _) = decode(pattern_term)?;
-    let mut heap = Heap(&mut ctx.heap);
     let mut terms = pattern[..4]
         .iter()
-        .map(|item| from_owned(item, &mut heap).map_err(|_| BifError::SystemLimit))
+        .map(|item| from_owned(item, heap).map_err(|_| TermError::SystemLimit))
         .collect::<Result<Vec<_>, _>>()?;
     // Port of erts/emulator/beam/erl_bif_re.c (struct regex_magic_indirect): one code pointer.
-    let reference = TermBuilder::new(&mut heap)
+    let reference = TermBuilder::new(heap)
         .magic_ref(MagicBin::with_erts_payload_size_and_refn(
             RegexHandle(code.into_raw()),
             8,
             arinsal_sched::unique::next_ref_words(),
         ))
-        .map_err(|_| BifError::SystemLimit)?;
+        .map_err(|_| TermError::SystemLimit)?;
     terms.push(reference);
-    let compiled = TermBuilder::new(&mut heap)
+    let compiled = TermBuilder::new(heap)
         .tuple(&terms)
-        .map_err(|_| BifError::SystemLimit)?;
+        .map_err(|_| TermError::SystemLimit)?;
     if let Some(ok) = wrapper {
-        let ok = from_owned(ok, &mut heap).map_err(|_| BifError::SystemLimit)?;
-        TermBuilder::new(&mut heap)
+        let ok = from_owned(ok, heap).map_err(|_| TermError::SystemLimit)?;
+        TermBuilder::new(heap)
             .tuple(&[ok, compiled])
-            .map_err(|_| BifError::SystemLimit)
+            .map_err(|_| TermError::SystemLimit)
     } else {
         Ok(compiled)
     }
@@ -1149,7 +1005,7 @@ enum CaptureKey {
 fn selection(
     code: &Code,
     spec: Option<&(CaptureSpec, CaptureType)>,
-) -> Result<(Selection, CaptureType), BifError> {
+) -> Result<(Selection, CaptureType), TermError> {
     let Some((value, kind)) = spec else {
         return Ok((Selection::All, CaptureType::Index));
     };
@@ -1160,7 +1016,7 @@ fn selection(
     Ok((chosen, *kind))
 }
 
-fn selection_owned(code: &Code, value: &O) -> Result<Selection, BifError> {
+fn selection_owned(code: &Code, value: &O) -> Result<Selection, TermError> {
     let chosen = match atom_name(value) {
         Some("all") => Selection::All,
         Some("all_but_first") => Selection::AllButFirst,
@@ -1175,13 +1031,13 @@ fn selection_owned(code: &Code, value: &O) -> Result<Selection, BifError> {
                 Selection::Specific(names.into_iter().map(CaptureKey::Name).collect())
             }
         }
-        Some(_) => return Err(BifError::BADARG),
+        Some(_) => return Err(TermError::BadArg),
         None => {
             let mut keys = Vec::new();
             for item in list(value)? {
                 if let Some(n) = number(item) {
                     keys.push(CaptureKey::Number(
-                        i32::try_from(n).map_err(|_| BifError::BADARG)?,
+                        i32::try_from(n).map_err(|_| TermError::BadArg)?,
                     ));
                 } else if let Some(name) = atom_name(item) {
                     keys.push(CaptureKey::Name(name.as_bytes().to_vec()));
@@ -1199,20 +1055,20 @@ fn selection_owned(code: &Code, value: &O) -> Result<Selection, BifError> {
     Ok(chosen)
 }
 
-fn selection_term(code: &Code, value: Term) -> Result<Selection, BifError> {
+fn selection_term(code: &Code, value: Term) -> Result<Selection, TermError> {
     let chosen = match term_atom_name(value) {
         Some("all") => Selection::All,
         Some("all_but_first") => Selection::AllButFirst,
         Some("first") => Selection::Specific(vec![CaptureKey::Number(0)]),
         Some("none") => Selection::None,
         Some("all_names") => all_names_selection(code),
-        Some(_) => return Err(BifError::BADARG),
+        Some(_) => return Err(TermError::BadArg),
         None => {
             let mut keys = Vec::new();
             arinsal_term::erl_term::for_each_list_term(value, |item| {
                 if let Some(number) = term_number(item) {
                     keys.push(CaptureKey::Number(
-                        i32::try_from(number).map_err(|_| BifError::BADARG)?,
+                        i32::try_from(number).map_err(|_| TermError::BadArg)?,
                     ));
                 } else if let Some(name) = term_atom_name(item) {
                     keys.push(CaptureKey::Name(name.as_bytes().to_vec()));
@@ -1222,7 +1078,7 @@ fn selection_term(code: &Code, value: Term) -> Result<Selection, BifError> {
                 Ok(())
             })
             .map_err(|error| match error {
-                arinsal_term::erl_term::ListWalkError::Improper => BifError::BADARG,
+                arinsal_term::erl_term::ListWalkError::Improper => TermError::BadArg,
                 arinsal_term::erl_term::ListWalkError::Visit(error) => error,
             })?;
             if keys.is_empty() {
@@ -1291,8 +1147,8 @@ fn for_each_selected_index(
     selection: &Selection,
     capture_count: usize,
     ovector: &[usize],
-    mut visit: impl FnMut(Option<usize>) -> Result<(), BifError>,
-) -> Result<(), BifError> {
+    mut visit: impl FnMut(Option<usize>) -> Result<(), TermError>,
+) -> Result<(), TermError> {
     match selection {
         Selection::None => Ok(()),
         Selection::All => (0..capture_count).try_for_each(|index| visit(Some(index))),
@@ -1363,7 +1219,7 @@ impl Subject {
 }
 
 // Port of erts/emulator/beam/erl_bif_re.c:1660-1687 (pin bitstring subjects), OTP-29.1.1.
-fn prepared_subject(term: Term) -> Result<Option<Subject>, BifError> {
+fn prepared_subject(term: Term) -> Result<Option<Subject>, TermError> {
     if term.classify() != TermKind::Bitstring {
         return Ok(None);
     }
@@ -1615,7 +1471,7 @@ fn advance(
     subject: Option<Term>,
     budget: i32,
     loops: &mut u64,
-) -> Result<Step, BifError> {
+) -> Result<Step, TermError> {
     // The options live in the state; the matcher borrows the state mutably.
     let opts = std::mem::take(&mut state.opts);
     let result = advance_with(state, subject, &opts, budget, loops);
@@ -1629,7 +1485,7 @@ fn advance_with(
     opts: &Options,
     budget: i32,
     loops: &mut u64,
-) -> Result<Step, BifError> {
+) -> Result<Step, TermError> {
     loop {
         match state.phase {
             Phase::Main => {
@@ -1641,7 +1497,7 @@ fn advance_with(
                     Ok(Slice::Yield) => return Ok(Step::Yield),
                     Ok(Slice::Done(found)) => found,
                     Err(MatchFailure::Limit(reason)) => return Ok(Step::Done(error(atom(reason)))),
-                    Err(MatchFailure::Badarg) => return Err(BifError::BADARG),
+                    Err(MatchFailure::Badarg) => return Err(TermError::BadArg),
                 };
                 let Some(rc) = found else {
                     break;
@@ -1684,7 +1540,7 @@ fn advance_with(
                     Ok(Slice::Yield) => return Ok(Step::Yield),
                     Ok(Slice::Done(found)) => found,
                     Err(MatchFailure::Limit(reason)) => return Ok(Step::Done(error(atom(reason)))),
-                    Err(MatchFailure::Badarg) => return Err(BifError::BADARG),
+                    Err(MatchFailure::Badarg) => return Err(TermError::BadArg),
                 };
                 if let Some(retry_rc) = retry
                     && (state.ovector[0], state.ovector[1]) != (start, start)
@@ -1798,11 +1654,11 @@ pub enum RunDispatch {
 /// Prepare the `re:grun/3` export trap for a global `re:run` call.
 // Port of erts/emulator/beam/erl_bif_re.c:1542-1603 (global branches of re_run), OTP-29.1.1.
 fn prepare_global_run(
-    ctx: &mut Ctx<'_>,
+    heap: &mut ProcessHeapHandle<'_>,
     name: &str,
     args: &[Term],
     opts: &Options,
-) -> Result<GlobalRun, BifError> {
+) -> Result<GlobalRun, TermError> {
     let options_term = args.get(2).copied().unwrap_or(Term::NIL);
     if opts.export {
         return Err(badopt_error());
@@ -1811,35 +1667,34 @@ fn prepare_global_run(
     if name == "internal_run" {
         match args.get(3).and_then(|first| term_atom_name(*first)) {
             Some("true" | "false") => (),
-            _ => return Err(BifError::BADARG),
+            _ => return Err(TermError::BadArg),
         }
     }
 
-    let subject = *args.first().ok_or(BifError::BADARG)?;
-    let pattern_term = *args.get(1).ok_or(BifError::BADARG)?;
+    let subject = *args.first().ok_or(TermError::BadArg)?;
+    let pattern_term = *args.get(1).ok_or(TermError::BadArg)?;
     let precompiled = arinsal_term::erl_term::tuple_arity(pattern_term) == Some(5);
     let (pattern, trap_options) = if precompiled {
         if opts.unique_compile {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         }
         let Some(compiled) = magic_code(pattern_term)? else {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         };
         if compiled.unicode && subject.classify() != TermKind::Bitstring {
             return Ok(GlobalRun::UnicodeTrap);
         }
         let code = std::mem::ManuallyDrop::new(Code(compiled.code as *mut c_void));
         if opts.newline != 0 && opts.newline != code.info(INFO_NEWLINE) {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         }
         if opts.bsr != 0 && opts.bsr != code.info(INFO_BSR) {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         }
-        let no_clean = from_owned(&atom("false"), &mut Heap(&mut ctx.heap))
-            .map_err(|_| BifError::SystemLimit)?;
-        let options = TermBuilder::new(&mut Heap(&mut ctx.heap))
+        let no_clean = from_owned(&atom("false"), heap).map_err(|_| TermError::SystemLimit)?;
+        let options = TermBuilder::new(heap)
             .tuple(&[options_term, no_clean])
-            .map_err(|_| BifError::SystemLimit)?;
+            .map_err(|_| TermError::SystemLimit)?;
         (pattern_term, options)
     } else {
         if opts.unicode
@@ -1852,24 +1707,21 @@ fn prepare_global_run(
         let code = match compile_code(&pattern_bytes, opts) {
             Ok(code) => code,
             Err((error, offset)) if opts.report_errors => {
-                let value = from_owned(
-                    &compile_error(error, offset, true),
-                    &mut Heap(&mut ctx.heap),
-                )
-                .map_err(|_| BifError::SystemLimit)?;
+                let value = from_owned(&compile_error(error, offset, true), heap)
+                    .map_err(|_| TermError::SystemLimit)?;
                 return Ok(GlobalRun::Return(value));
             }
-            Err(_) => return Err(BifError::BADARG),
+            Err(_) => return Err(TermError::BadArg),
         };
-        let compiled = compiled_magic_term(ctx, code, opts.unicode, false)?;
+        let compiled = compiled_magic_term(heap, code, opts.unicode, false)?;
         let need_clean = from_owned(
             &atom(if opts.unique_compile { "true" } else { "false" }),
-            &mut Heap(&mut ctx.heap),
+            heap,
         )
-        .map_err(|_| BifError::SystemLimit)?;
-        let options = TermBuilder::new(&mut Heap(&mut ctx.heap))
+        .map_err(|_| TermError::SystemLimit)?;
+        let options = TermBuilder::new(heap)
             .tuple(&[options_term, need_clean, pattern_term])
-            .map_err(|_| BifError::SystemLimit)?;
+            .map_err(|_| TermError::SystemLimit)?;
         (compiled, options)
     };
 
@@ -1877,6 +1729,16 @@ fn prepare_global_run(
         pattern,
         options: trap_options,
     })
+}
+
+/// PCRE2 loops available in one BIF slice.
+///
+/// Port of the `MIN(reds_initial * LOOP_FACTOR, max_loop_limit)` in `re_run` and
+/// `re_exec_trap`, `erts/emulator/beam/erl_bif_re.c`, OTP-29.1.1.
+#[inline]
+pub fn loop_limit_for_reductions(reds_initial: i32) -> i32 {
+    let reductions_limit = reds_initial.saturating_mul(LOOP_FACTOR);
+    reductions_limit.min(max_loop_limit().min(i32::MAX as u64) as i32)
 }
 
 /// Loops PCRE2 runs per reduction (`LOOP_FACTOR`, erl_bif_re.c:42).
@@ -1889,48 +1751,48 @@ pub const LOOP_FACTOR: i32 = 16;
 /// Port of erts/emulator/beam/erl_bif_re.c:1495-1795 (re_run) and :1841-1900 (re_exec_trap),
 /// OTP-29.1.1.
 pub fn run_slice(
-    ctx: &mut Ctx<'_>,
+    heap: &mut ProcessHeapHandle<'_>,
     name: &str,
     args: &[Term],
     state: Option<Box<RunState>>,
     loop_budget: i32,
-) -> Result<(Progress, u64), BifError> {
-    run_slice_inner(ctx, name, args, state, loop_budget, None)
+) -> Result<(Progress, u64), TermError> {
+    run_slice_inner(heap, name, args, state, loop_budget, None)
 }
 
 /// Run one slice, or prepare the OTP `re:grun/3` continuation for a global call.
 ///
 /// Port of erts/emulator/beam/erl_bif_re.c:1542-1603 (global branches of re_run), OTP-29.1.1.
 pub fn run_slice_or_global(
-    ctx: &mut Ctx<'_>,
-    name: &str,
-    args: &[Term],
-    state: Option<Box<RunState>>,
-    loop_budget: i32,
-) -> Result<RunDispatch, BifError> {
-    let Some(state) = state else {
-        let options_arg = args.get(2).copied().unwrap_or(Term::NIL);
-        let opts = options_term(options_arg)?;
-        if opts.global {
-            return Ok(RunDispatch::Global(prepare_global_run(
-                ctx, name, args, &opts,
-            )?));
-        }
-        let (progress, loops) = run_slice_inner(ctx, name, args, None, loop_budget, Some(opts))?;
-        return Ok(RunDispatch::Run { progress, loops });
-    };
-    let (progress, loops) = run_slice_inner(ctx, name, args, Some(state), loop_budget, None)?;
-    Ok(RunDispatch::Run { progress, loops })
-}
-
-fn run_slice_inner(
-    ctx: &mut Ctx<'_>,
+    heap: &mut ProcessHeapHandle<'_>,
     name: &str,
     args: &[Term],
     state: Option<Box<RunState>>,
     loop_budget: i32,
     initial_options: Option<Options>,
-) -> Result<(Progress, u64), BifError> {
+) -> Result<RunDispatch, TermError> {
+    let Some(state) = state else {
+        let opts = initial_options.ok_or(TermError::BadArg)?;
+        if opts.global {
+            return Ok(RunDispatch::Global(prepare_global_run(
+                heap, name, args, &opts,
+            )?));
+        }
+        let (progress, loops) = run_slice_inner(heap, name, args, None, loop_budget, Some(opts))?;
+        return Ok(RunDispatch::Run { progress, loops });
+    };
+    let (progress, loops) = run_slice_inner(heap, name, args, Some(state), loop_budget, None)?;
+    Ok(RunDispatch::Run { progress, loops })
+}
+
+fn run_slice_inner(
+    heap: &mut ProcessHeapHandle<'_>,
+    name: &str,
+    args: &[Term],
+    state: Option<Box<RunState>>,
+    loop_budget: i32,
+    initial_options: Option<Options>,
+) -> Result<(Progress, u64), TermError> {
     let compiled = if state.is_none() {
         args.get(1)
             .map(|pattern| magic_code(*pattern))
@@ -1945,7 +1807,7 @@ fn run_slice_inner(
     } else {
         let parsed_options = match initial_options {
             Some(options) => options,
-            None => options_term(args.get(2).copied().unwrap_or(Term::NIL))?,
+            None => parse_options_term(args.get(2).copied().unwrap_or(Term::NIL))?,
         };
         let subject = match (compiled.is_some(), args.first()) {
             (true, Some(term)) => prepared_subject(*term)?,
@@ -1956,22 +1818,22 @@ fn run_slice_inner(
             ("internal_run", 4) => match term_atom_name(args[3]) {
                 Some("true") => true,
                 Some("false") => false,
-                _ => return Err(BifError::BADARG),
+                _ => return Err(TermError::BadArg),
             },
-            _ => return Err(BifError::BADARG),
+            _ => return Err(TermError::BadArg),
         };
         let owned = if compiled.is_some() {
             if subject.is_some() {
                 Vec::new()
             } else {
                 vec![
-                    to_owned(*args.first().ok_or(BifError::BADARG)?)
-                        .map_err(|_| BifError::BADARG)?,
+                    to_owned(*args.first().ok_or(TermError::BadArg)?)
+                        .map_err(|_| TermError::BadArg)?,
                 ]
             }
         } else {
             args.iter()
-                .map(|term| to_owned(*term).map_err(|_| BifError::BADARG))
+                .map(|term| to_owned(*term).map_err(|_| TermError::BadArg))
                 .collect::<Result<Vec<_>, _>>()?
         };
         (owned, first, Some(parsed_options), subject)
@@ -1990,11 +1852,10 @@ fn run_slice_inner(
     )?;
     match step {
         (Step::Done(result), state) => {
-            let heap = &mut Heap(&mut ctx.heap);
             let value = match atom_name(&result) {
                 Some("match") => build_exec_return(state.as_ref(), args.first().copied(), heap)?,
                 Some("nomatch") => atom_term("nomatch")?,
-                _ => from_owned(&result, heap).map_err(|_| BifError::SystemLimit)?,
+                _ => from_owned(&result, heap).map_err(|_| TermError::SystemLimit)?,
             };
             Ok((Progress::Done(value), loops))
         }
@@ -2002,15 +1863,15 @@ fn run_slice_inner(
     }
 }
 
-fn atom_term(name: &str) -> Result<Term, BifError> {
+fn atom_term(name: &str) -> Result<Term, TermError> {
     global_atoms()
         .intern(name)
         .map(Term::atom)
-        .map_err(|_| BifError::SystemLimit)
+        .map_err(|_| TermError::SystemLimit)
 }
 
-fn small_term(value: i64) -> Result<Term, BifError> {
-    Term::small(value).ok_or(BifError::SystemLimit)
+fn small_term(value: i64) -> Result<Term, TermError> {
+    Term::small(value).ok_or(TermError::SystemLimit)
 }
 
 // Port of erts/emulator/beam/erl_bif_re.c:1030-1262 (build_exec_return), OTP-29.1.1.
@@ -2018,7 +1879,7 @@ fn build_exec_return<H: HeapAlloc + ?Sized>(
     state: &RunState,
     subject: Option<Term>,
     heap: &mut H,
-) -> Result<Term, BifError> {
+) -> Result<Term, TermError> {
     let tag = atom_term("match")?;
     if matches!(state.selection, Selection::None) {
         return Ok(tag);
@@ -2041,13 +1902,13 @@ fn build_exec_return<H: HeapAlloc + ?Sized>(
         }
         TermBuilder::new(&mut *heap)
             .list_from_slice(&matches)
-            .map_err(|_| BifError::SystemLimit)?
+            .map_err(|_| TermError::SystemLimit)?
     } else {
         build_capture_current(state, subject, can_reference, heap)?
     };
     TermBuilder::new(&mut *heap)
         .tuple(&[tag, captures])
-        .map_err(|_| BifError::SystemLimit)
+        .map_err(|_| TermError::SystemLimit)
 }
 
 // Port of erts/emulator/beam/erl_bif_re.c:1120-1258 (capture result construction), OTP-29.1.1.
@@ -2057,7 +1918,7 @@ fn build_capture_row<H: HeapAlloc + ?Sized>(
     subject: Option<Term>,
     can_reference: bool,
     heap: &mut H,
-) -> Result<Term, BifError> {
+) -> Result<Term, TermError> {
     let mut captures = Vec::with_capacity(ranges.len());
     for range in ranges.iter().copied() {
         captures.push(build_capture_value(
@@ -2070,7 +1931,7 @@ fn build_capture_row<H: HeapAlloc + ?Sized>(
     }
     TermBuilder::new(&mut *heap)
         .list_from_slice(&captures)
-        .map_err(|_| BifError::SystemLimit)
+        .map_err(|_| TermError::SystemLimit)
 }
 
 fn build_capture_current<H: HeapAlloc + ?Sized>(
@@ -2078,7 +1939,7 @@ fn build_capture_current<H: HeapAlloc + ?Sized>(
     subject: Option<Term>,
     can_reference: bool,
     heap: &mut H,
-) -> Result<Term, BifError> {
+) -> Result<Term, TermError> {
     let code = state.code();
     let rc = state.match_rc.max(0) as usize;
     let mut captures = Vec::new();
@@ -2102,7 +1963,7 @@ fn build_capture_current<H: HeapAlloc + ?Sized>(
     })?;
     TermBuilder::new(&mut *heap)
         .list_from_slice(&captures)
-        .map_err(|_| BifError::SystemLimit)
+        .map_err(|_| TermError::SystemLimit)
 }
 
 fn build_capture_value<H: HeapAlloc + ?Sized>(
@@ -2111,32 +1972,32 @@ fn build_capture_value<H: HeapAlloc + ?Sized>(
     subject: Option<Term>,
     can_reference: bool,
     heap: &mut H,
-) -> Result<Term, BifError> {
+) -> Result<Term, TermError> {
     match (state.capture_type, range) {
         (CaptureType::Index, None) => TermBuilder::new(&mut *heap)
             .tuple(&[small_term(-1)?, small_term(0)?])
-            .map_err(|_| BifError::SystemLimit),
+            .map_err(|_| TermError::SystemLimit),
         (CaptureType::Index, Some((start, length))) => {
-            let start = i64::try_from(start).map_err(|_| BifError::SystemLimit)?;
-            let length = i64::try_from(length).map_err(|_| BifError::SystemLimit)?;
+            let start = i64::try_from(start).map_err(|_| TermError::SystemLimit)?;
+            let length = i64::try_from(length).map_err(|_| TermError::SystemLimit)?;
             TermBuilder::new(&mut *heap)
                 .tuple(&[small_term(start)?, small_term(length)?])
-                .map_err(|_| BifError::SystemLimit)
+                .map_err(|_| TermError::SystemLimit)
         }
         (CaptureType::Binary, None) => TermBuilder::new(&mut *heap)
             .binary(&[])
-            .map_err(|_| BifError::SystemLimit),
+            .map_err(|_| TermError::SystemLimit),
         (CaptureType::Binary, Some((start, length))) if can_reference => {
-            let subject = subject.ok_or(BifError::BADARG)?;
+            let subject = subject.ok_or(TermError::BadArg)?;
             TermBuilder::new(&mut *heap)
                 .sub_binary_bif(subject, start * 8, length * 8)
-                .map_err(|_| BifError::SystemLimit)
+                .map_err(|_| TermError::SystemLimit)
         }
         (CaptureType::Binary, Some((start, length))) => {
             with_subject_range(state, subject, start, length, |bytes| {
                 TermBuilder::new(&mut *heap)
                     .binary(bytes)
-                    .map_err(|_| BifError::SystemLimit)
+                    .map_err(|_| TermError::SystemLimit)
             })
         }
         (CaptureType::List, None) => Ok(Term::NIL),
@@ -2156,16 +2017,16 @@ fn build_capture_value<H: HeapAlloc + ?Sized>(
                             let valid = build_charlist(valid, heap)?;
                             let rest = TermBuilder::new(&mut *heap)
                                 .binary(&bytes[error.valid_up_to()..])
-                                .map_err(|_| BifError::SystemLimit)?;
+                                .map_err(|_| TermError::SystemLimit)?;
                             TermBuilder::new(&mut *heap)
                                 .tuple(&[tag, valid, rest])
-                                .map_err(|_| BifError::SystemLimit)?
+                                .map_err(|_| TermError::SystemLimit)?
                         }
                     }
                 } else {
                     TermBuilder::new(&mut *heap)
                         .bytes_to_list(bytes)
-                        .map_err(|_| BifError::SystemLimit)?
+                        .map_err(|_| TermError::SystemLimit)?
                 };
                 Ok(capture)
             })
@@ -2179,37 +2040,37 @@ fn with_subject_range<T>(
     subject: Option<Term>,
     start: usize,
     length: usize,
-    f: impl FnOnce(&[u8]) -> Result<T, BifError>,
-) -> Result<T, BifError> {
-    let end = start.checked_add(length).ok_or(BifError::BADARG)?;
+    f: impl FnOnce(&[u8]) -> Result<T, TermError>,
+) -> Result<T, TermError> {
+    let end = start.checked_add(length).ok_or(TermError::BadArg)?;
     if let Some(bytes) = state.subject.as_slice() {
-        return f(bytes.get(start..end).ok_or(BifError::BADARG)?);
+        return f(bytes.get(start..end).ok_or(TermError::BadArg)?);
     }
-    let subject = subject.ok_or(BifError::BADARG)?;
+    let subject = subject.ok_or(TermError::BadArg)?;
     with_binary_bytes(subject, |view| {
         if !view.start_bit().is_multiple_of(8)
             || !view.bit_len().is_multiple_of(8)
             || end > view.bit_len() / 8
         {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         }
         let start = (view.start_bit() / 8)
             .checked_add(start)
-            .ok_or(BifError::BADARG)?;
-        let end = start.checked_add(length).ok_or(BifError::BADARG)?;
-        f(view.bytes().get(start..end).ok_or(BifError::BADARG)?)
+            .ok_or(TermError::BadArg)?;
+        let end = start.checked_add(length).ok_or(TermError::BadArg)?;
+        f(view.bytes().get(start..end).ok_or(TermError::BadArg)?)
     })
-    .ok_or(BifError::BADARG)?
+    .ok_or(TermError::BadArg)?
 }
 
-fn build_charlist<H: HeapAlloc + ?Sized>(text: &str, heap: &mut H) -> Result<Term, BifError> {
+fn build_charlist<H: HeapAlloc + ?Sized>(text: &str, heap: &mut H) -> Result<Term, TermError> {
     let values = text
         .chars()
         .map(|ch| small_term(i64::from(u32::from(ch))))
         .collect::<Result<Vec<_>, _>>()?;
     TermBuilder::new(heap)
         .list_from_slice(&values)
-        .map_err(|_| BifError::SystemLimit)
+        .map_err(|_| TermError::SystemLimit)
 }
 
 // Port of erts/emulator/beam/erl_bif_re.c:1495-1795 (re_run), OTP-29.1.1.
@@ -2221,7 +2082,7 @@ fn run_owned_slice(
     compiled_code: Option<CompiledCode>,
     parsed_options: Option<Options>,
     run_subject: RunSubject,
-) -> Result<((Step, RunExecState), u64), BifError> {
+) -> Result<((Step, RunExecState), u64), TermError> {
     let RunSubject {
         prepared: prepared_subject,
         original: subject_term,
@@ -2229,7 +2090,7 @@ fn run_owned_slice(
     let mut state = match state {
         Some(state) => RunExecState::Trapped(state),
         None => {
-            let opts = parsed_options.ok_or(BifError::BADARG)?;
+            let opts = parsed_options.ok_or(TermError::BadArg)?;
             if opts.export {
                 return Err(badopt_error());
             }
@@ -2237,7 +2098,7 @@ fn run_owned_slice(
                 && matches!(args.get(1), Some(O::Tuple(fields)) if fields.len() == 5);
             let (code, capture_count, code_owner, unicode) = if let Some(compiled) = compiled_code {
                 if opts.unique_compile {
-                    return Err(BifError::BADARG);
+                    return Err(TermError::BadArg);
                 }
                 let CompiledCode {
                     code,
@@ -2247,22 +2108,22 @@ fn run_owned_slice(
                 } = compiled;
                 let code_info = std::mem::ManuallyDrop::new(Code(code as *mut c_void));
                 if opts.newline != 0 && opts.newline != code_info.info(INFO_NEWLINE) {
-                    return Err(BifError::BADARG);
+                    return Err(TermError::BadArg);
                 }
                 if opts.bsr != 0 && opts.bsr != code_info.info(INFO_BSR) {
-                    return Err(BifError::BADARG);
+                    return Err(TermError::BadArg);
                 }
                 (code, capture_count as usize, Some(owner), unicode)
             } else if compiled {
                 if opts.unique_compile {
-                    return Err(BifError::BADARG);
+                    return Err(TermError::BadArg);
                 }
                 let (code, unicode) = decode(&args[1])?;
                 if opts.newline != 0 && opts.newline != code.info(INFO_NEWLINE) {
-                    return Err(BifError::BADARG);
+                    return Err(TermError::BadArg);
                 }
                 if opts.bsr != 0 && opts.bsr != code.info(INFO_BSR) {
-                    return Err(BifError::BADARG);
+                    return Err(TermError::BadArg);
                 }
                 let capture_count = code.info(INFO_CAPTURES) as usize;
                 (code.into_raw(), capture_count, None, unicode)
@@ -2282,7 +2143,7 @@ fn run_owned_slice(
                             0,
                         ));
                     }
-                    Err(_) => return Err(BifError::BADARG),
+                    Err(_) => return Err(TermError::BadArg),
                 }
             };
             let subject = match prepared_subject {
@@ -2301,7 +2162,7 @@ fn run_owned_slice(
                 if code_owner.is_none() {
                     drop(Code(code as *mut c_void));
                 }
-                return Err(BifError::BADARG);
+                return Err(TermError::BadArg);
             }
             let code_info = std::mem::ManuallyDrop::new(Code(code as *mut c_void));
             let (selection, capture_type) = match selection(&code_info, opts.capture.as_ref()) {
@@ -2366,6 +2227,3 @@ impl RunState {
         }
     }
 }
-
-#[cfg(test)]
-use arinsal_term_test_symbols as _;

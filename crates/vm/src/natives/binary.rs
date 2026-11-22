@@ -11,7 +11,7 @@ use crate::bif_traps::TrapContext;
 use crate::natives::bif::{bif_badarg, bif_ret, bump_reds, erts_bif_yield};
 use crate::natives::erl_bif_lists::{bif_reds_left, bif_trap, create_trap_state};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::ProcessHeapHandle;
+use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::BinRef;
 use arinsal_term::{
     Term, TermBuilder, cons_at, erts_bin_bytes_to_list, heap_bits_size, write_heap_bitstring,

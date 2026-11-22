@@ -474,7 +474,7 @@ impl MessageQueue {
                 words_copied.saturating_add(arinsal_term::size_object(queued(&node).term));
             match copy_term_preserving_sharing_with_cache(
                 queued(&node).term,
-                &mut arinsal_bifs::ProcessHeapHandle(heap),
+                &mut arinsal_term::ProcessHeapHandle(heap),
                 &mut shared_copy,
             ) {
                 Ok(updated) => {
@@ -536,7 +536,7 @@ impl MessageQueue {
 
     /// Return terms copied out of queue-owned storage for `process_info(messages)`.
     pub(crate) fn copied_terms(&self, heap: &mut ProcessHeap) -> Result<Vec<Term>, VmError> {
-        let mut target = arinsal_bifs::ProcessHeapHandle(heap);
+        let mut target = arinsal_term::ProcessHeapHandle(heap);
         self.entries
             .iter()
             .map(|entry| {

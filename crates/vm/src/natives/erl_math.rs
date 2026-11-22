@@ -39,7 +39,7 @@ fn float_result(process: &mut Process, value: f64) -> Result<Term, VmError> {
         return Err(badarith());
     }
     // erts HAlloc: the process heap, or a heap fragment when it is full.
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
         .float(value)
         .map_err(|_| crate::natives::erl_process::system_limit())
@@ -186,7 +186,7 @@ binary_bifs! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arinsal_bifs::ProcessHeapHandle;
+    use arinsal_term::ProcessHeapHandle;
 
     type UnaryBif = extern "C" fn(*mut ProcessHeader, *mut u64, u64) -> u64;
 

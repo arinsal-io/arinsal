@@ -490,7 +490,7 @@ fn live_table_terms(
     registry: &arinsal_ets::Registry,
     heap: &mut ProcessHeap,
 ) -> Result<Vec<Term>, VmError> {
-    let mut heap = arinsal_bifs::ProcessHeapHandle(heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(heap);
     registry
         .all()
         .into_iter()
@@ -731,7 +731,7 @@ fn direct_lookup_named(process: &mut Process, args: &[Term]) -> Option<Term> {
             } else {
                 0
             };
-            let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             table.lookup_list_at(args[1], group, &mut heap).ok()
         })
         .flatten()
@@ -751,7 +751,7 @@ fn direct_lookup_cached(process: &mut Process, args: &[Term]) -> Option<Term> {
         } else {
             0
         };
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         // Port of erts/emulator/beam/erl_db_hash.c (db_get_hash) and
         // erl_db_tree.c (db_get_tree), OTP-29.1.1: a set holds at most one object,
         // consed straight onto the process heap.
@@ -819,7 +819,7 @@ fn direct_lookup_element_hit(process: &mut Process, args: &[Term]) -> Option<Ter
         {
             return None;
         }
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         table
             .lookup_element_one_at(key, position, group, &mut heap)
             .ok()
@@ -839,7 +839,7 @@ fn direct_lookup_element_cached(
             if table.is_detached() || table.is_busy() {
                 return None;
             }
-            let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             Some(lookup_element_locked(
                 &table, group, caller, key, position, default, &mut heap,
             ))
@@ -854,7 +854,7 @@ fn direct_lookup_element_cached(
             if table.is_busy() {
                 return None;
             }
-            let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             Some(lookup_element_locked(
                 &table, group, caller, key, position, default, &mut heap,
             ))
@@ -1100,7 +1100,7 @@ fn direct_update_counter_from_shared(
             Err(error) => return Some(Err(error)),
         };
         let values = table.update_counter_in_place_shared(request.0, &request.1)?;
-        let mut process_heap = arinsal_bifs::ProcessHeapHandle(heap);
+        let mut process_heap = arinsal_term::ProcessHeapHandle(heap);
         return Some(counter_results(&mut process_heap, &values, request.2));
     }
 
@@ -1125,7 +1125,7 @@ fn direct_update_counter_from_shared(
         Err(error) => return Some(Err(error)),
     };
     let values = table.update_counter_in_place(request.0, &request.1)?;
-    let mut process_heap = arinsal_bifs::ProcessHeapHandle(heap);
+    let mut process_heap = arinsal_term::ProcessHeapHandle(heap);
     Some(counter_results(&mut process_heap, &values, request.2))
 }
 
@@ -1551,7 +1551,7 @@ fn lookup_args(
         if member {
             return Ok(boolean_term(table.member_at(key, group)));
         }
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         table
             .lookup_list_at(key, group, &mut heap)
             .map_err(|error| err(&mut *heap.0, error))
@@ -1586,7 +1586,7 @@ fn lookup_element_locked(
     key: Term,
     position: Term,
     default: Option<Term>,
-    heap: &mut arinsal_bifs::ProcessHeapHandle<'_>,
+    heap: &mut arinsal_term::ProcessHeapHandle<'_>,
 ) -> Result<Term, VmError> {
     let super_user = heap.0.has_flag(arinsal_term::pflags::F_ETS_SUPER_USER);
     if !allowed(table, caller, super_user, false) {
@@ -1843,7 +1843,7 @@ fn delete_or_clear(
         registry
             .tid_term(
                 &tid,
-                &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+                &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
             )
             .map_err(|error| err(&mut process.heap, error))?
     } else {
@@ -1851,7 +1851,7 @@ fn delete_or_clear(
     };
     drop(table);
     drop(registry);
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     let holder = TermBuilder::new(&mut heap)
         .int_from_i128(nitems as i128)
         .map_err(|_| badarg())?;
@@ -1870,7 +1870,7 @@ fn delete_or_clear(
 ///
 /// Port of erts/emulator/beam/erl_db.c, fix_table_locked, OTP-29.1.1.
 fn fix_table(
-    heap: &mut arinsal_bifs::ProcessHeapHandle<'_>,
+    heap: &mut arinsal_term::ProcessHeapHandle<'_>,
     table: &Table,
     caller: Term,
     process_fixations: &mut arinsal_ets::raw::ProcessFixations,
@@ -2199,7 +2199,7 @@ fn hash_select(
                         if chunk == 0 {
                             return Ok(None);
                         }
-                        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+                        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
                         let rows = table
                             .select_limit(program, false, usize::MAX, &mut heap)
                             .map_err(|error| err(&mut *heap.0, error))?;
@@ -2246,7 +2246,7 @@ fn hash_select(
         };
         // The results are built on the process heap in both modes; a direct call that has to
         // trap declines afterwards, and the scheduler path redoes the cycle.
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         let program = select_chunk::match_program(&start.program_owner).ok_or_else(badarg)?;
         let cycle = select_cycle(&table, &start.plan, program, shape, &mut heap);
         (start, hash, cycle)
@@ -2297,7 +2297,7 @@ fn hash_select(
                 .get_mut(&tid)
                 .map_err(|error| err(&mut process.heap, error))?;
             with_current_fixed_tables(process, |process_fixations, process| {
-                let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+                let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
                 fix_table(&mut heap, &table, caller, process_fixations)
             })?;
             fixed_now = true;
@@ -2315,7 +2315,7 @@ fn hash_select(
             // A hash traversal charges all the reductions it has left (BUMP_ALL_REDS), an
             // ordered one the objects it visited.
             bump_direct(process, if tree { used } else { isize::MAX });
-            let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             let tid_term = rt
                 .ets
                 .read()
@@ -2383,7 +2383,7 @@ fn hash_select(
                 _ => None,
             };
             bump_direct(process, used);
-            let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             let tid_term = rt
                 .ets
                 .read()
@@ -2421,14 +2421,14 @@ fn hash_select(
         if unfix {
             unfix_table(process, rt, tid, caller);
         }
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         return TermBuilder::new(&mut heap)
             .int_from_i128((got + cycle.counted) as i128)
             .map(Some)
             .map_err(|_| badarg());
     }
     let result = {
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         if chunk == 0 && hash {
             cycle.matches
         } else if chunk == 0 {
@@ -2618,7 +2618,7 @@ fn thr_prg_wake_up_and_count(data: *mut ()) {
 
 /// `erts_make_integer`.
 fn make_integer(process: &mut Process, value: i128) -> Result<Term, VmError> {
-    TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .int_from_i128(value)
         .map_err(|_| badarg())
 }
@@ -2732,7 +2732,7 @@ fn info_counters(
         drop(registry);
         let state_term = match &kind {
             TrapKind::Snapshot(bin) => Some(
-                TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+                TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
                     .magic_ref(bin.clone())
                     .map_err(|_| badarg())?,
             ),
@@ -2747,7 +2747,7 @@ fn info_counters(
         let trap_args = if args.len() == 2 {
             vec![state_term.unwrap_or(args[0]), args[1]]
         } else if let Some(state) = state_term {
-            let tuple = TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+            let tuple = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
                 .tuple(&[state, table_arg])
                 .map_err(|_| badarg())?;
             vec![tuple]
@@ -2765,7 +2765,7 @@ fn info_counters(
         )));
     }
     let counters = snapshot.expect("the snapshot is complete");
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     let node = Term::atom(arinsal_term::atoms::NONAME);
     let value = match key {
         Some(key) => {
@@ -2805,7 +2805,7 @@ fn call_inner(
         let trace_control_word =
             Term::small(crate::natives::sys::trace_control_word_value(process))
                 .ok_or_else(badarg)?;
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         return arinsal_ets::match_spec::match_spec_test(
             *against,
             *specification,
@@ -2890,7 +2890,7 @@ fn call_inner(
         .then(|| arinsal_sched::unique::ordinary_ref_words(process.next_ref()));
     let match_program_refn = (function == EtsBif::MatchSpecCompile)
         .then(|| arinsal_sched::unique::ordinary_ref_words(process.next_ref()));
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     match (function, args) {
         (EtsBif::New, [name, options]) => {
             // Port of erts/emulator/beam/erl_db.c (ets_new_2 option state), OTP-29.1.1.

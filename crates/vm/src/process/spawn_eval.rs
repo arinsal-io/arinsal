@@ -52,7 +52,7 @@ impl Runtime {
         } else {
             arinsal_term::from_owned(
                 &owned_args,
-                &mut arinsal_bifs::ProcessHeapHandle(&mut decoded),
+                &mut arinsal_term::ProcessHeapHandle(&mut decoded),
             )
             .map_err(|_| VmError::Unsupported("spawn argument decode failed".into()))?
         };
@@ -78,7 +78,7 @@ impl Runtime {
         }
         let copied_args = arinsal_term::copy_struct_litopt(
             decoded_args,
-            &mut arinsal_bifs::ProcessHeapHandle(&mut child.heap),
+            &mut arinsal_term::ProcessHeapHandle(&mut child.heap),
             arg_size,
             &literals,
         )
@@ -148,7 +148,7 @@ impl Vm {
         let literals = arinsal_term::LiteralAreas::current();
         let mut copied = Vec::with_capacity(args.len());
         for &arg in args {
-            let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             copied.push(
                 arinsal_term::copy_term_litopt(arg, &mut heap, &literals).map_err(|error| {
                     VmError::Load(format!("system process {module} arguments: {error:?}"))
@@ -245,7 +245,7 @@ impl Vm {
         let scheduled = self.eval_scheduled(module, function, args, 1)?;
         let mut process = Process::new();
         let term = {
-            let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             arinsal_term::from_owned(&scheduled.term, &mut heap)
                 .map_err(|error| VmError::Unsupported(format!("eval result: {error:?}")))?
         };
@@ -383,6 +383,8 @@ impl Runtime {
         let port_ids = PtabIdRing::new(port_layout.max());
         let named_ets = Arc::new(arinsal_ets::NamedTableIndex::new());
         let erts_trace_session_0 = crate::trace::ErtsTraceSession::legacy();
+        let trace_session_list = crate::trace::raw::TraceSessionList::new();
+        let trace_cleaner_lists = crate::trace::raw::TraceCleanerLists::new();
         Box::leak(Box::new(Runtime {
             statistics: crate::natives::sys::StatisticsState::new(
                 crate::natives::sys::erts_statistics_origins(),
@@ -397,10 +399,10 @@ impl Runtime {
             reg: crate::register::RegisterTable::new(),
             next_trace_weak_id: AtomicU64::new(0),
             erts_trace_session_0,
-            trace_session_list_lock: RwLock::new(()),
-            trace_cleaner_wait_list: Mutex::new(None),
-            trace_cleaner_do_list: Mutex::new(None),
-            trace_cleaner_lock: Mutex::new(()),
+            trace_session_list,
+            erts_new_procs_trace_cnt: AtomicU64::new(0),
+            erts_new_ports_trace_cnt: AtomicU64::new(0),
+            trace_cleaner_lists,
             ports: crate::port::PortTable::new(port_layout),
             forker_port: OnceLock::new(),
             system_monitor: Mutex::new(None),
@@ -433,8 +435,9 @@ impl Runtime {
         let scheduler_options = arinsal_args::active_scheduler_options().0;
         let config = Config {
             workers,
-            // CONTEXT_REDS (erl_vm.h).
-            reductions: 4_000,
+            // Port of erl_process.c:9633-9638 (erts_schedule's selected context_reds),
+            // OTP-29.1.1.
+            reductions: crate::erl_init::modified_timing_context_reds().unwrap_or(4_000),
             dirty_cpu_schedulers,
             dirty_io_schedulers,
             compact_load: scheduler_options.compact_load.unwrap_or(true),
@@ -678,9 +681,9 @@ fn decode_carrier_reply(reply: arinsal_etf::OwnedTerm) -> Result<ScheduledResult
                 stats,
             });
         }
-        "error" => arinsal_bifs::Class::Error,
-        "exit" => arinsal_bifs::Class::Exit,
-        "throw" => arinsal_bifs::Class::Throw,
+        "error" => arinsal_term::exc::Class::Error,
+        "exit" => arinsal_term::exc::Class::Exit,
+        "throw" => arinsal_term::exc::Class::Throw,
         _ => return Err(shape()),
     };
     let [stack] = rest else {

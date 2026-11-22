@@ -2,6 +2,8 @@
 // Port of erts/emulator/beam/erl_arith.c, OTP-29.1.1.
 
 #![forbid(unsafe_code)]
+#[cfg(test)]
+use arinsal_term_test_symbols as _;
 
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{
@@ -964,6 +966,3 @@ mod arithmetic_reduction_tests {
         assert_eq!(reduction_charge("div", &[left, right]), 4_000);
     }
 }
-
-#[cfg(test)]
-use arinsal_term_test_symbols as _;

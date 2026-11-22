@@ -6,6 +6,8 @@
 //! single public facade.
 
 #![deny(unsafe_code)]
+#[cfg(test)]
+use arinsal_term_test_symbols as _;
 
 pub mod common;
 pub use arinsal_term::exc;
@@ -251,6 +253,3 @@ const _: () = {
     assert!(core::mem::offset_of!(SchedulerRegisters, start_time_i) == 16512);
     assert!(core::mem::offset_of!(SchedulerRegisters, start_time) == 16520);
 };
-
-#[cfg(test)]
-use arinsal_term_test_symbols as _;

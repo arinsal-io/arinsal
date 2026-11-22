@@ -9,12 +9,13 @@
 //!
 //! `prim_net` still binds through the name-matched `lookup` path until its own static
 //! library lands.
+#[cfg(test)]
+use arinsal_term_test_symbols as _;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use arinsal_bifs::BifError;
 use arinsal_etf::OwnedTerm as O;
 use arinsal_term::MagicBin;
 
@@ -310,8 +311,8 @@ pub fn set_reactor(reactor: Option<Arc<dyn Reactor>>) {
 }
 
 /// Associate a resource with its controlling process.
-pub fn set_owner(handle: &O, pid: O) -> Result<(), BifError> {
-    socket::set_owner(handle, pid).map_err(|_| BifError::BADARG)
+pub fn set_owner(handle: &O, pid: O) -> bool {
+    socket::set_owner(handle, pid).is_ok()
 }
 
 /// The resource down callback: the process `pid`, monitored through
@@ -418,6 +419,3 @@ pub(crate) fn last_error() -> O {
 pub(crate) fn notsup() -> socket::Fail {
     socket::Fail::Raise(atom("notsup"))
 }
-
-#[cfg(test)]
-use arinsal_term_test_symbols as _;

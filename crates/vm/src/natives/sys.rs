@@ -19,6 +19,7 @@ use std::time::Instant;
 
 static BIF_RETURN_TRAP_EXPORT: OnceLock<arinsal_term::ExportEntry> = OnceLock::new();
 static BIF_HANDLE_SIGNALS_RETURN_EXPORT: OnceLock<arinsal_term::ExportEntry> = OnceLock::new();
+static DELAY_TRAP_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> = OnceLock::new();
 static SYSTEM_FLAG_SCHEDULER_WALL_TIME_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> =
     OnceLock::new();
 static GATHER_SCHED_WALL_TIME_RESULT_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> =
@@ -48,6 +49,9 @@ pub(crate) fn init_trap_exports() {
         2,
         crate::bif_table::bif!(bif_handle_signals_return_2),
     );
+    // Port of erts/emulator/beam/erl_init.c:319 (`erts_export_put(erlang, delay_trap, 2)`),
+    // OTP-29.1.1. This is the preloaded Erlang trap target, not a native BIF export.
+    crate::bif_traps::init_export_ref(&DELAY_TRAP_EXPORT, "erlang", "delay_trap", 2);
     crate::bif_traps::init_export_ref(
         &SYSTEM_FLAG_SCHEDULER_WALL_TIME_EXPORT,
         "erts_internal",
@@ -79,6 +83,14 @@ pub(crate) fn init_trap_exports() {
         2,
     );
     crate::bif_traps::init_export_ref(&AWAIT_RESULT_EXPORT, "erts_internal", "await_result", 1);
+}
+
+/// The `Export *erts_delay_trap` target installed by `erts_export_put`.
+pub(crate) fn delay_trap_export() -> &'static arinsal_term::ExportEntry {
+    DELAY_TRAP_EXPORT
+        .get()
+        .copied()
+        .expect("delay_trap export initialized by erl_init")
 }
 
 pub(crate) fn bif_return_trap_export() -> &'static arinsal_term::ExportEntry {
@@ -849,7 +861,7 @@ pub(crate) extern "C" fn persistent_term_info_0(
 
 fn persistent_term_info(process: &mut Process) -> Result<Term, VmError> {
     let (count, memory) = process.persistent_terms().info();
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     (|| {
         let count = TermBuilder::new(&mut heap)
             .int_from_i128(count as i128)
@@ -985,7 +997,7 @@ fn get_all_step(process: &mut Process) -> Result<Term, VmError> {
         let (next_cursor, (key, value)) = next_entry
             .ok_or_else(|| VmError::Unsupported("persistent get/0 snapshot entry".into()))?;
         let result = (|| {
-            let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             let key = copy_term(key, &mut heap).map_err(|_| {
                 VmError::Trap(crate::exceptions::Trap::error(Term::atom(
                     arinsal_term::atoms::SYSTEM_LIMIT,
@@ -1096,7 +1108,7 @@ fn term_to_string(process: &mut Process, args: &[Term]) -> Result<Term, VmError>
     let bytes = rendered
         .iter()
         .map(|byte| Term::small(i64::from(*byte)).unwrap());
-    TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .list_from_iter(bytes)
         .map_err(|error| VmError::Unsupported(format!("term_to_string allocation: {error:?}")))
 }
@@ -1217,13 +1229,8 @@ pub(crate) fn system_info_process_item(
             CpuGroupsKind::DecentralizedCounter,
         )),
         Some("dist_ctrl") => Some(dist_ctrl_info(process)),
-        Some("modified_timing_level") => Some(Ok(arinsal_args::active_emulator_flags()
-            .ignored
-            .iter()
-            .find(|flag| flag.name == "+T")
-            .and_then(|flag| flag.value.as_deref())
-            .and_then(|level| level.parse::<i64>().ok())
-            .and_then(Term::small)
+        Some("modified_timing_level") => Some(Ok(crate::erl_init::modified_timing_level()
+            .and_then(|level| Term::small(i64::from(level)))
             .unwrap_or_else(|| crate::atom_cache::put("undefined")))),
         Some("halt_flush_timeout") => Some(Ok(arinsal_args::active_emulator_flags()
             .ignored
@@ -2697,7 +2704,7 @@ fn owned_system_info(
 ) -> Result<Term, VmError> {
     arinsal_term::from_owned(
         &value,
-        &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     )
     .map_err(|_| badarg())
 }
@@ -2705,7 +2712,7 @@ fn owned_system_info(
 fn max_integer(process: &mut Process) -> Result<Term, VmError> {
     const MAX_BIG_BITS: usize = 65_535 * 64;
     let value = (num_bigint::BigInt::from(1_u8) << MAX_BIG_BITS) - 1;
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
         .int_from_bigint(&value)
         .map_err(|_| badarg())
@@ -2870,7 +2877,7 @@ fn ethread_info(process: &mut Process) -> Result<Term, VmError> {
     };
     arinsal_term::from_owned(
         &list(entries),
-        &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     )
     .map_err(|error| VmError::Unsupported(format!("ethread_info result: {error:?}")))
 }
@@ -4720,7 +4727,7 @@ fn max_heap_map(process: &mut Process, limit: crate::process::MaxHeap) -> Result
         ),
         (Term::atom(arinsal_term::atoms::SIZE), size),
     ];
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
         .flatmap_from_pairs(&pairs)
         .map_err(|error| VmError::Unsupported(format!("max_heap_size map: {error:?}")))
@@ -4860,7 +4867,7 @@ fn rewrite_root(
     if !references_retired(process, term, areas, index) {
         return Ok((term, false));
     }
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     let copied = copy_term_preserving_sharing_with_cache(term, &mut heap, shared_copy)
         .map_err(|error| VmError::Unsupported(format!("literal copy {error:?}")))?;
     Ok((copied, true))
@@ -5281,7 +5288,7 @@ pub(crate) fn non_neg(process: &mut Process, value: u64) -> Result<Term, VmError
     {
         return Ok(term);
     }
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
         .int_from_bigint(&num_bigint::BigInt::from(value))
         .map_err(|_| badarg())
@@ -5306,7 +5313,7 @@ fn tagged(process: &mut Process, name: &str, value: u64) -> Result<Term, VmError
 }
 
 fn tuple(process: &mut Process, terms: &[Term]) -> Result<Term, VmError> {
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
         .tuple(terms)
         .map_err(|_| badarg())
@@ -5315,7 +5322,7 @@ fn tuple(process: &mut Process, terms: &[Term]) -> Result<Term, VmError> {
 fn cons_list(process: &mut Process, terms: &[Term]) -> Result<Term, VmError> {
     let mut list = Term::NIL;
     for term in terms.iter().rev() {
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         list = TermBuilder::new(&mut heap)
             .cons(*term, list)
             .map_err(|_| badarg())?;
@@ -5785,7 +5792,7 @@ mod tests {
             process.set_runtime(Some(crate::erl_init::erts_runtime().unwrap()));
             let input = from_owned(
                 selector,
-                &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+                &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
             )
             .unwrap();
             vm.eval_scheduled("erlang", "system_info", &[input], 0)

@@ -54,7 +54,7 @@ pub(crate) fn system_info(process: &mut Process, selector: Term) -> Option<Resul
         // the two-element form traps to `erlang:alloc_sizes/1`, which asks every scheduler.
         let argument = arinsal_term::from_owned(
             allocators,
-            &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
         )
         .map_err(|_| badarg());
         return Some(argument.and_then(|argument| {

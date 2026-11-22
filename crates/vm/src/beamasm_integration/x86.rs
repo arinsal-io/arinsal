@@ -16,8 +16,9 @@ use arinsal_beamjit::LoaderEnv;
 use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, global_atoms};
 use num_bigint::BigInt;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, PoisonError, Weak};
+use std::sync::{Mutex, OnceLock, PoisonError, RwLock, Weak};
 
 /// `ERTS_DEBUGGER_LINE_BREAKPOINTS`.
 // Port of erts/emulator/beam/erl_debugger.h:27, OTP-29.1.1.
@@ -199,7 +200,7 @@ impl LoaderEnv for X86LoaderEnv<'_> {
     // `BIF_TRAP_EXPORT(BIF_send_2)` and `send_2`, which the emitted call passes to the shared
     // BIF call fragment.
     fn send_target(&self) -> Result<(u64, u64), String> {
-        let export = Arc::as_ptr(make_export((
+        let export = Arc::as_ptr(crate::export::export_entry_or_stub((
             arinsal_term::atoms::ERLANG,
             arinsal_term::atoms::SEND,
             2,
@@ -231,8 +232,6 @@ pub(crate) struct CompiledVersion {
     installed: AtomicBool,
     /// `inst_p->catches`.
     catch_head: AtomicU32,
-    /// The export entry of each import, patched into the code at the finalize.
-    import_bindings: Vec<(Mfa, &'static Arc<arinsal_term::ExportEntry>)>,
     /// `beamasm_get_code(ba, entry->label)` of every export.
     export_addresses: Vec<(Mfa, usize)>,
     /// Each lambda's fun entry and `beamasm_get_lambda` code.
@@ -467,10 +466,6 @@ impl CompiledVersion {
             // inst_p->catches = beamasm_patch_catches(stp->ba, stp->writable_region).
             let catches = arinsal_beamjit::beamasm_patch_catches(&ba, rw)?;
             self.catch_head.store(catches, Ordering::Relaxed);
-            for (index, (_, entry)) in self.import_bindings.iter().enumerate() {
-                let import = Arc::as_ptr(entry) as usize;
-                arinsal_beamjit::beamasm_patch_import(&ba, rw, index as u32, import)?;
-            }
             for (index, entry, _) in &self.lambda_targets {
                 let fe = Arc::as_ptr(entry) as usize;
                 arinsal_beamjit::beamasm_patch_lambda(&ba, rw, *index, fe)?;
@@ -489,12 +484,15 @@ impl CompiledVersion {
             versions.push(Arc::downgrade(self));
         }
         self.installed.store(true, Ordering::Release);
-        publish_module(
-            module,
-            &self.export_addresses,
-            &self.import_bindings,
-            deferred,
-        );
+        publish_module(module, &self.export_addresses, deferred, |imports| {
+            self.with_memory(|rw| {
+                for (index, import) in imports.iter().enumerate() {
+                    let import = Arc::as_ptr(import) as usize;
+                    arinsal_beamjit::beamasm_patch_import(&ba, rw, index as u32, import)
+                        .expect("import slot is inside the module's code");
+                }
+            });
+        });
         true
     }
 
@@ -875,13 +873,7 @@ pub(crate) fn compile(
     failure: &mut Option<arinsal_beamjit::CompileError>,
 ) -> Option<Arc<CompiledVersion>> {
     arinsal_loader::file_atoms(beam).ok()?;
-    let (_, import_bindings) = import_entries(module)?;
-    let bif_imports = import_bindings
-        .iter()
-        .map(|(_, entry)| {
-            crate::bif_table::function(entry.bif_number.load(std::sync::atomic::Ordering::Relaxed))
-        })
-        .collect();
+    let bif_imports = bif_imports(module);
     let mut literal_heap = Box::new(VecHeap::new_literal());
     let env = X86LoaderEnv::new(beam, module, &mut literal_heap, bif_imports).ok()?;
     let debugger_flags = if line_breakpoints {
@@ -1247,7 +1239,6 @@ pub(crate) fn compile(
         code_end,
         installed: AtomicBool::new(false),
         catch_head: AtomicU32::new(crate::beam_catches::BEAM_CATCHES_NIL),
-        import_bindings,
         export_addresses,
         lambda_targets,
         lambda_entries,

@@ -30,6 +30,7 @@ mod node_table;
 mod ops;
 mod owned;
 pub mod printf_term;
+mod process_heap;
 pub mod ptab;
 pub mod raw;
 mod record;
@@ -126,6 +127,7 @@ pub use ops::{
     size_object_preserving_sharing_after, size_shared, small_add, small_mul, small_sub,
 };
 pub use owned::{from_owned, to_owned};
+pub use process_heap::{ProcessHeapCursor, ProcessHeapHandle};
 pub use raw::erts_bin_bytes_to_list;
 pub use raw::magic_bin::{
     ExclusiveMagicPayload, MAGIC_BIN_DATA_OFFSET, MagicBin, MagicDestructor, MagicPayload,

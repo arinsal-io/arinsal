@@ -29,27 +29,11 @@ enum NativeTopRoots {
     BifArgs { start: usize, len: usize },
     BifRegisters { start: usize, len: usize },
     CurrentArgs(usize),
-    CurrentArgsInfoTerms { args: Option<usize>, info: usize },
 }
 
 #[inline]
 pub(crate) fn trace_boot_enabled() -> bool {
     crate::debug_env::slice::get() & crate::debug_env::slice::TRACE_BOOT != 0
-}
-
-/// Invoke a resolved pure BIF or static NIF on the process heap.
-///
-/// `args` views the caller's X registers, and BIF reductions mutate `fcalls` directly.
-#[inline(always)]
-pub fn call_bif(
-    heap: &mut arinsal_term::ProcessHeap,
-    target: arinsal_bifs::BifFn,
-    args: &[arinsal_term::Term],
-) -> Result<arinsal_term::Term, arinsal_bifs::BifError> {
-    let mut fragment = arinsal_bifs::ProcessHeapHandle(heap);
-    let mut state = arinsal_bifs::BifCall::default();
-    let mut ctx = arinsal_bifs::Ctx::with_fcalls(&mut fragment, &mut state);
-    target(&mut ctx, args)
 }
 
 /// Apply the native BIF epilogue, preserving error arguments when needed.
@@ -120,26 +104,11 @@ pub(crate) fn gc_after_native_parts(
                 let len = (*arity).min(arguments.len());
                 Some(NativeTopRoots::BifRegisters { start: 0, len })
             }
-            crate::stacktrace::TopFrame::CurrentArgs(args) => {
-                roots.push(*args);
-                Some(NativeTopRoots::CurrentArgs(roots.len() - 1))
-            }
             crate::stacktrace::TopFrame::CurrentArgsWithInfo(Some(args), _) => {
                 roots.push(*args);
                 Some(NativeTopRoots::CurrentArgs(roots.len() - 1))
             }
             crate::stacktrace::TopFrame::CurrentArgsWithInfo(None, _) => None,
-            crate::stacktrace::TopFrame::CurrentArgsInfoTerm(args, info) => {
-                let args = args.map(|args| {
-                    roots.push(args);
-                    roots.len() - 1
-                });
-                roots.push(*info);
-                Some(NativeTopRoots::CurrentArgsInfoTerms {
-                    args,
-                    info: roots.len() - 1,
-                })
-            }
         });
         Some(NativeErrorRoots::Trap { reason, trace, top })
     } else {
@@ -167,35 +136,16 @@ pub(crate) fn gc_after_native_parts(
                     NativeTopRoots::CurrentArgs(_) => {
                         unreachable!("BIF argument storage remains stable across GC")
                     }
-                    NativeTopRoots::CurrentArgsInfoTerms { .. } => {
-                        unreachable!("BIF argument storage remains stable across GC")
-                    }
                 },
                 Some(crate::stacktrace::TopFrame::BifRegisters { .. }) => {
                     if let NativeTopRoots::BifRegisters { start, len } = top_roots {
                         arguments[..len].copy_from_slice(&roots[start..start + len]);
                     }
                 }
-                Some(crate::stacktrace::TopFrame::CurrentArgs(args))
-                    if let NativeTopRoots::CurrentArgs(index) = top_roots =>
-                {
-                    *args = roots[index]
-                }
                 Some(crate::stacktrace::TopFrame::CurrentArgsWithInfo(Some(args), _))
                     if let NativeTopRoots::CurrentArgs(index) = top_roots =>
                 {
                     *args = roots[index]
-                }
-                Some(crate::stacktrace::TopFrame::CurrentArgsInfoTerm(args, info))
-                    if let NativeTopRoots::CurrentArgsInfoTerms {
-                        args: args_root,
-                        info: info_root,
-                    } = top_roots =>
-                {
-                    if let (Some(args), Some(args_root)) = (args, args_root) {
-                        *args = roots[args_root];
-                    }
-                    *info = roots[info_root];
                 }
                 _ => unreachable!("trapped top-frame metadata remains stable across GC"),
             }

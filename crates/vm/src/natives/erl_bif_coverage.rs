@@ -10,8 +10,8 @@ use crate::load::native_code_version;
 use crate::natives::bif::{bif_badarg, bif_ret, bif_system_limit};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::ProcessHeapHandle;
 use arinsal_loader::CoverageMode;
+use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, atoms, global_atoms};
 
 /// `MAX_SMALL` used by coverage counters.

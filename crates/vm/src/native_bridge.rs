@@ -626,7 +626,7 @@ fn scan_catch(heap: &arinsal_term::ProcessHeap, code: &crate::code_ix::CodeIndex
 pub(crate) fn native_found_catch(
     process: &mut Process,
     reg: &mut [Term],
-    class: arinsal_bifs::Class,
+    class: arinsal_term::exc::Class,
     reason: Term,
     trace: Term,
 ) -> Option<usize> {
@@ -659,7 +659,7 @@ pub(crate) fn native_found_catch(
 #[inline(never)]
 fn next_catch_trace(
     process: &mut Process,
-    class: arinsal_bifs::Class,
+    class: arinsal_term::exc::Class,
     reason: Term,
     found: Option<LocatedCatch>,
 ) {
@@ -726,13 +726,13 @@ fn next_catch_trace(
     .expect("next_catch: exception trace event");
 }
 
-fn exception_class_atom(class: arinsal_bifs::Class) -> Term {
+fn exception_class_atom(class: arinsal_term::exc::Class) -> Term {
     // erts `exception_tag[]` (beam_common.c). These atoms are predefined; interning them
     // on every throw is not part of the catch path.
     let atom = match class {
-        arinsal_bifs::Class::Error => arinsal_term::atoms::ERROR,
-        arinsal_bifs::Class::Exit => arinsal_term::atoms::EXIT,
-        arinsal_bifs::Class::Throw => arinsal_term::atoms::THROW,
+        arinsal_term::exc::Class::Error => arinsal_term::atoms::ERROR,
+        arinsal_term::exc::Class::Exit => arinsal_term::atoms::EXIT,
+        arinsal_term::exc::Class::Throw => arinsal_term::atoms::THROW,
     };
     Term::atom(atom)
 }
@@ -740,7 +740,7 @@ fn exception_class_atom(class: arinsal_bifs::Class) -> Term {
 pub(crate) fn next_catch(
     process: &mut Process,
     reg: &mut [Term],
-    class: arinsal_bifs::Class,
+    class: arinsal_term::exc::Class,
     reason: Term,
     trace: Term,
 ) -> Option<usize> {
@@ -765,7 +765,7 @@ fn found_catch(
     process: &mut Process,
     reg: &mut [Term],
     found: LocatedCatch,
-    class: arinsal_bifs::Class,
+    class: arinsal_term::exc::Class,
     reason: Term,
     trace: Term,
 ) {

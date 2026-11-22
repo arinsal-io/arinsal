@@ -1,12 +1,14 @@
 //! `re:run` yields between PCRE2 loop budgets, so a process stuck in a long match can be killed.
 
 use arinsal_difftest::{CallResult, RefErl};
+use arinsal_etf::OwnedTerm;
 
 const MODULE: &str = "re_run_yield";
 const SOURCE: &str = r#"
 -module(re_run_yield).
 -export([kill/0, same_result/0, kill_internal/0, internal_result/0, edge_cases/0,
-         sub_binaries/0, sub_binary_fallbacks/0, unicode_global/0, trapping_result/0]).
+         sub_binaries/0, sub_binary_fallbacks/0, unicode_global/0, trapping_result/0,
+         configured_budget/0]).
 kill() ->
     Subject = binary:copy(<<"hejsan">>, 100000),
     {ok, Compiled} = re:compile(<<"\\w+\\d">>, []),
@@ -59,6 +61,45 @@ unicode_global() ->
 trapping_result() ->
     Subject = binary:copy(<<"a">>, 1000000),
     re:run(Subject, <<"^a+$">>, [{capture, none}]).
+configured_budget() ->
+    _ = erts_debug:set_internal_state(available_internal_state, true),
+    Previous = erts_debug:set_internal_state(re_loop_limit, 512),
+    try
+        Limited = measure(fun() ->
+            re:run(binary:copy(<<"a">>, 32768), <<"^a+$">>, [{capture, none}])
+        end),
+        _ = erts_debug:set_internal_state(re_loop_limit, default),
+        Default = measure(fun() ->
+            re:run(binary:copy(<<"a">>, 32768), <<"^a+$">>, [{capture, none}])
+        end),
+        {Limited, Default}
+    after
+        erts_debug:set_internal_state(re_loop_limit, Previous)
+    end.
+measure(Fun) ->
+    Parent = self(),
+    Pid = spawn(fun() ->
+        Parent ! {ready, self()},
+        receive go -> ok end,
+        erlang:yield(),
+        {reductions, R0} = process_info(self(), reductions),
+        Result = Fun(),
+        {reductions, R1} = process_info(self(), reductions),
+        Parent ! {measured, Result, R1 - R0}
+    end),
+    receive {ready, Pid} -> ok end,
+    1 = erlang:trace(Pid, true, [running, {tracer, Parent}]),
+    Pid ! go,
+    receive
+        {measured, Result, Reds} -> {Result, Reds, schedule_ins(Pid, 0)}
+    after 10000 -> timeout
+    end.
+schedule_ins(Pid, Count) ->
+    receive
+        {trace, Pid, in, _} -> schedule_ins(Pid, Count + 1);
+        {trace, Pid, _, _} -> schedule_ins(Pid, Count)
+    after 200 -> Count
+    end.
 "#;
 
 fn both(function: &str) -> (CallResult, CallResult) {
@@ -119,4 +160,43 @@ fn binary_captures_keep_or_copy_the_subject_as_erts_does() {
 fn a_large_match_resumes_through_the_hidden_trap_export() {
     let (expected, actual) = both("trapping_result");
     similar_asserts::assert_eq!(expected, actual);
+}
+
+#[test]
+fn configured_loop_limit_controls_regex_reductions() {
+    let (expected, actual) = both("configured_budget");
+    let measurements = |label: &str, result: &CallResult| {
+        let CallResult::Ok(OwnedTerm::Tuple(pairs)) = result else {
+            panic!("{label}: expected measurements, got {result:?}");
+        };
+        assert_eq!(pairs.len(), 2, "{label}");
+        pairs
+            .iter()
+            .map(|pair| {
+                let OwnedTerm::Tuple(values) = pair else {
+                    panic!("{label}: expected measurement tuple, got {pair:?}");
+                };
+                let [
+                    result,
+                    OwnedTerm::Int(reductions),
+                    OwnedTerm::Int(schedules),
+                ] = values.as_slice()
+                else {
+                    panic!("{label}: malformed measurement {pair:?}");
+                };
+                similar_asserts::assert_eq!(result, &OwnedTerm::atom("match"));
+                (*reductions, *schedules)
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = measurements("OTP", &expected);
+    let actual = measurements("Arinsal", &actual);
+    for (label, measurements) in [("OTP", &expected), ("Arinsal", &actual)] {
+        assert!(
+            measurements[0].1 > measurements[1].1,
+            "{label}: configured limit did not add trap slices: {measurements:?}"
+        );
+    }
+    similar_asserts::assert_eq!(expected[0].0, actual[0].0);
+    similar_asserts::assert_eq!(expected[1].0, actual[1].0);
 }

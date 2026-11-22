@@ -42,7 +42,7 @@ pub(crate) extern "C" fn atom_to_binary_2(c_p: *mut ProcessHeader, reg: *mut u64
             let Some(bytes) = table.latin1_bytes(atom) else {
                 return bif_badarg(c_p);
             };
-            match TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+            match TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
                 .binary(&bytes)
             {
                 Ok(result) => crate::native_hooks::raw(result),

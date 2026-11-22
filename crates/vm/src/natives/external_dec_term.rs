@@ -8,11 +8,10 @@ mod raw;
 
 use super::external_dec::{B2T_MEMCPY_FACTOR, B2tState};
 use super::external_dec_size::ValidatedBytes;
-use arinsal_bifs::BifError;
 use arinsal_term::raw::{HeapSlotPtr, copy_to_binary_payload, term_from_bits};
 use arinsal_term::{
     Atom, AtomEncoding, FunEntry, HeapAlloc, HeapFactory, HeapReservation, HxNode, Node,
-    RefcBinary, Term, TermBuilder, TermKind, global_atoms, hashmap_from_unsorted_array,
+    RefcBinary, Term, TermBuilder, TermError, TermKind, global_atoms, hashmap_from_unsorted_array,
     hashmap_key_hash,
 };
 use num_bigint::{BigInt, Sign};
@@ -43,33 +42,33 @@ impl Reader<'_> {
     pub(super) fn cur_back(&mut self, n: usize) {
         self.cur.back(n);
     }
-    pub(super) fn take(&mut self, n: usize) -> Result<&[u8], BifError> {
+    pub(super) fn take(&mut self, n: usize) -> Result<&[u8], TermError> {
         Ok(self.cur.take(n))
     }
-    pub(super) fn u8(&mut self) -> Result<u8, BifError> {
+    pub(super) fn u8(&mut self) -> Result<u8, TermError> {
         Ok(self.cur.u8())
     }
-    pub(super) fn u16(&mut self) -> Result<u16, BifError> {
+    pub(super) fn u16(&mut self) -> Result<u16, TermError> {
         Ok(self.cur.u16())
     }
-    pub(super) fn u32(&mut self) -> Result<u32, BifError> {
+    pub(super) fn u32(&mut self) -> Result<u32, TermError> {
         Ok(self.cur.u32())
     }
-    pub(super) fn u64(&mut self) -> Result<u64, BifError> {
+    pub(super) fn u64(&mut self) -> Result<u64, TermError> {
         Ok(self.cur.u64())
     }
     pub(super) fn atom(
         &mut self,
         safe: bool,
         has_heap: bool,
-    ) -> Result<(Term, Option<String>), BifError> {
+    ) -> Result<(Term, Option<String>), TermError> {
         let tag = self.u8()?;
         let (len, utf8) = match tag {
             100 => (self.u16()? as usize, false),
             115 => (self.u8()? as usize, false),
             118 => (self.u16()? as usize, true),
             119 => (self.u8()? as usize, true),
-            _ => return Err(BifError::BADARG),
+            _ => return Err(TermError::BadArg),
         };
         let raw = self.take(len)?;
         let encoding = if utf8 {
@@ -80,7 +79,7 @@ impl Reader<'_> {
         let atoms = global_atoms();
         let found = atoms.existing(raw, encoding);
         if safe && found.is_none() {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         }
         let (atom, unknown) = if let Some(atom) = found {
             (atom, None)
@@ -88,23 +87,23 @@ impl Reader<'_> {
             let atom = atoms
                 .put(raw, encoding, false)
                 .map_err(|error| match error {
-                    arinsal_term::AtomError::SystemLimit => BifError::SystemLimit,
+                    arinsal_term::AtomError::SystemLimit => TermError::SystemLimit,
                     arinsal_term::AtomError::TooLong | arinsal_term::AtomError::BadEncoding => {
-                        BifError::BADARG
+                        TermError::BadArg
                     }
                 })?;
             (atom, None)
         } else {
             let name = match encoding {
                 AtomEncoding::Ascii | AtomEncoding::Utf8 => std::str::from_utf8(raw)
-                    .map_err(|_| BifError::BADARG)?
+                    .map_err(|_| TermError::BadArg)?
                     .to_owned(),
                 AtomEncoding::Latin1 => {
                     raw.iter().map(|byte| char::from(*byte)).collect::<String>()
                 }
             };
             if name.chars().count() > 255 {
-                return Err(BifError::BADARG);
+                return Err(TermError::BadArg);
             }
             (arinsal_term::atoms::NONAME, Some(name))
         };
@@ -116,15 +115,15 @@ impl<'a> Reader<'a> {
     /// `dec_atom(edep, ep, objp)`: an atom tag, or `ATOM_CACHE_REF` looked up in
     /// `edep->attab` (an error without a translation table or past its size).
     // Port of erts/emulator/beam/external.c (dec_atom), OTP-29.1.1.
-    pub(super) fn dec_atom(&mut self, flags: &DecFlags<'_>) -> Result<Term, BifError> {
+    pub(super) fn dec_atom(&mut self, flags: &DecFlags<'_>) -> Result<Term, TermError> {
         if self.cur_peek() == ATOM_CACHE_REF {
             self.cur_skip(1);
             let n = self.u8()? as usize;
-            let attab = flags.attab.ok_or(BifError::BADARG)?;
+            let attab = flags.attab.ok_or(TermError::BadArg)?;
             return attab
                 .get(n)
                 .map(|atom| Term::atom(*atom))
-                .ok_or(BifError::BADARG);
+                .ok_or(TermError::BadArg);
         }
         Ok(self.atom(flags.safe, true)?.0)
     }
@@ -182,10 +181,10 @@ pub(crate) struct DecCtx<'c> {
     pub(crate) dc: &'c mut B2tDecodeContext,
 }
 
-pub(super) fn map_term_build_error(error: arinsal_term::TermError) -> BifError {
+pub(super) fn map_term_build_error(error: arinsal_term::TermError) -> TermError {
     match error {
-        arinsal_term::TermError::SystemLimit => BifError::SystemLimit,
-        _ => BifError::BADARG,
+        arinsal_term::TermError::SystemLimit => TermError::SystemLimit,
+        _ => TermError::BadArg,
     }
 }
 
@@ -208,10 +207,10 @@ fn link(next: Option<HeapSlotPtr>) -> u64 {
 fn produce<H: HeapAlloc + ?Sized>(
     fac: &mut HeapReservation<'_, H>,
     words: usize,
-) -> Result<HeapSlotPtr, BifError> {
+) -> Result<HeapSlotPtr, TermError> {
     fac.alloc(words)
         .and_then(HeapSlotPtr::from_ptr)
-        .ok_or(BifError::SystemLimit)
+        .ok_or(TermError::SystemLimit)
 }
 
 /// Advance `dec_term`'s local `hp` through its preallocated block.
@@ -225,12 +224,12 @@ fn alloc_from_hp(hp: &mut HeapSlotPtr, words: usize) -> HeapSlotPtr {
 
 /// `dec_sysname`: a node name atom, or `NIL_EXT` for this node under `LOCAL_EXT`.
 // Port of erts/emulator/beam/external.c (dec_sysname), OTP-29.1.1.
-fn dec_sysname(r: &mut Reader<'_>, flags: &DecFlags<'_>) -> Result<(Atom, bool), BifError> {
+fn dec_sysname(r: &mut Reader<'_>, flags: &DecFlags<'_>) -> Result<(Atom, bool), TermError> {
     if flags.internal_nc && r.at() < r.validated.as_slice().len() && r.cur_peek() == 106 {
         r.cur_skip(1);
         return Ok((flags.this_node.0, true));
     }
-    let node = r.dec_atom(flags)?.as_atom().ok_or(BifError::BADARG)?;
+    let node = r.dec_atom(flags)?.as_atom().ok_or(TermError::BadArg)?;
     Ok((node, false))
 }
 
@@ -248,21 +247,21 @@ fn dec_pid<H: HeapAlloc + ?Sized>(
     fac: &mut HeapReservation<'_, H>,
     tag: u8,
     flags: &DecFlags<'_>,
-) -> Result<Term, BifError> {
+) -> Result<Term, TermError> {
     let sysname = dec_sysname(r, flags)?;
     let num = r.u32()?;
     let ser = r.u32()?;
     let cre = if tag == 103 {
         let cre = r.u8()? as u32;
         if cre > 3 {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         }
         cre
     } else {
         r.u32()?
     };
     if dec_is_this_node(flags, sysname, cre) {
-        Term::pid(num, ser).ok_or(BifError::BADARG)
+        Term::pid(num, ser).ok_or(TermError::BadArg)
     } else {
         TermBuilder::new(fac)
             .external_pid(Node::new(sysname.0, cre), num, ser)
@@ -281,7 +280,7 @@ pub(crate) fn dec_term<H: HeapAlloc + ?Sized>(
     objp: Option<HeapSlotPtr>,
     ctx: Option<DecCtx<'_>>,
     flags: &mut DecFlags<'_>,
-) -> Result<Option<usize>, BifError> {
+) -> Result<Option<usize>, TermError> {
     match ctx {
         Some(mut ctx) => {
             let mut reds = *ctx.reds;
@@ -307,7 +306,7 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
     flags: &mut DecFlags<'_>,
     objp: HeapSlotPtr,
     mut next: Option<HeapSlotPtr>,
-) -> Result<(usize, Option<HeapSlotPtr>), BifError> {
+) -> Result<(usize, Option<HeapSlotPtr>), TermError> {
     match tag {
         110 | 111 => {
             let n = if tag == 110 {
@@ -339,7 +338,7 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
             let value = if tag == 70 {
                 let value = f64::from_bits(r.u64()?);
                 if !value.is_finite() {
-                    return Err(BifError::BADARG);
+                    return Err(TermError::BadArg);
                 }
                 value
             } else {
@@ -347,12 +346,12 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
                 let raw = r.take(31)?;
                 let end = raw.iter().position(|byte| *byte == 0).unwrap_or(31);
                 let value = std::str::from_utf8(&raw[..end])
-                    .map_err(|_| BifError::BADARG)?
+                    .map_err(|_| TermError::BadArg)?
                     .trim()
                     .parse::<f64>()
-                    .map_err(|_| BifError::BADARG)?;
+                    .map_err(|_| TermError::BadArg)?;
                 if !value.is_finite() {
-                    return Err(BifError::BADARG);
+                    return Err(TermError::BadArg);
                 }
                 value
             };
@@ -371,17 +370,17 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
             objp.store(dec_port_or_ref(&mut r, fac, tag, flags)?.word());
         }
         113 => {
-            let module = r.dec_atom(flags)?.as_atom().ok_or(BifError::BADARG)?;
-            let name = r.dec_atom(flags)?.as_atom().ok_or(BifError::BADARG)?;
+            let module = r.dec_atom(flags)?.as_atom().ok_or(TermError::BadArg)?;
+            let name = r.dec_atom(flags)?.as_atom().ok_or(TermError::BadArg)?;
             let temp = dec_sub_term(fac, &mut r, flags)?;
-            let arity = temp.as_small().ok_or(BifError::BADARG)?;
+            let arity = temp.as_small().ok_or(TermError::BadArg)?;
             if arity < 0 {
-                return Err(BifError::BADARG);
+                return Err(TermError::BadArg);
             }
             let arity = arity as u32;
             let mfa = (module, name, arity);
             if flags.safe && crate::export::active_export_entry(mfa).is_none() {
-                return Err(BifError::BADARG);
+                return Err(TermError::BadArg);
             }
             objp.store(
                 TermBuilder::new(&mut *fac)
@@ -393,22 +392,22 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
         112 => {
             r.take(4)?; // Skip total size in bytes
             let arity = r.u8()?;
-            let uniq: [u8; 16] = r.take(16)?.try_into().map_err(|_| BifError::BADARG)?;
+            let uniq: [u8; 16] = r.take(16)?.try_into().map_err(|_| TermError::BadArg)?;
             let index = r.u32()?;
             let num_free = r.u32()? as usize;
             let funp = produce(fac, ERL_FUN_SIZE + num_free)?;
-            let module = r.dec_atom(flags)?.as_atom().ok_or(BifError::BADARG)?;
+            let module = r.dec_atom(flags)?.as_atom().ok_or(TermError::BadArg)?;
             let old_index = dec_sub_term(fac, &mut r, flags)?
                 .as_small()
                 .and_then(|n| u32::try_from(n).ok())
-                .ok_or(BifError::BADARG)?;
+                .ok_or(TermError::BadArg)?;
             let old_uniq = dec_sub_term(fac, &mut r, flags)?
                 .as_small()
                 .and_then(|n| u32::try_from(n).ok())
-                .ok_or(BifError::BADARG)?;
+                .ok_or(TermError::BadArg)?;
             let pid = dec_sub_term(fac, &mut r, flags)?;
             if pid.classify() != TermKind::Pid {
-                return Err(BifError::BADARG);
+                return Err(TermError::BadArg);
             }
             let entry = Arc::new(FunEntry {
                 dispatch_target: Default::default(),
@@ -442,7 +441,7 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
             };
             let atom = Atom(n);
             if global_atoms().text(atom).is_none() {
-                return Err(BifError::BADARG);
+                return Err(TermError::BadArg);
             }
             objp.store(Term::atom(atom).word());
         }
@@ -452,13 +451,13 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
                 0 => false,
                 1 => true,
                 // The other bits in this byte are reserved and must be zero.
-                _ => return Err(BifError::BADARG),
+                _ => return Err(TermError::BadArg),
             };
-            let module = r.dec_atom(flags)?.as_atom().ok_or(BifError::BADARG)?;
-            let name = r.dec_atom(flags)?.as_atom().ok_or(BifError::BADARG)?;
+            let module = r.dec_atom(flags)?.as_atom().ok_or(TermError::BadArg)?;
+            let name = r.dec_atom(flags)?.as_atom().ok_or(TermError::BadArg)?;
             let mut keys = SmallVec::<[Atom; 8]>::new();
             for _ in 0..num_fields {
-                keys.push(r.dec_atom(flags)?.as_atom().ok_or(BifError::BADARG)?);
+                keys.push(r.dec_atom(flags)?.as_atom().ok_or(TermError::BadArg)?);
             }
             let (instance, values) = TermBuilder::new(&mut *fac)
                 .decoded_native_record(module, name, exported, &keys)
@@ -469,7 +468,7 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
             }
             objp.store(instance.word());
         }
-        _ => return Err(BifError::BADARG),
+        _ => return Err(TermError::BadArg),
     }
     Ok((r.at(), next))
 }
@@ -483,13 +482,13 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
     mut ctx: Option<&mut DecCtx<'_>>,
     flags: &mut DecFlags<'_>,
     reds: &mut i64,
-) -> Result<Option<usize>, BifError> {
+) -> Result<Option<usize>, TermError> {
     // `reds` lives in a local so it stays in a register; it is stored back where `dec_term`
     // returns to its caller, as erts keeps `reds` in a local and writes `ctx->reds` on exit.
     let mut reds_l = *reds;
     let mut r = Reader::new(validated, ep);
     let mut next: Option<HeapSlotPtr>;
-    let mut hp = HeapSlotPtr::from_ptr(fac.cursor()).ok_or(BifError::BADARG)?;
+    let mut hp = HeapSlotPtr::from_ptr(fac.cursor()).ok_or(TermError::BadArg)?;
     let mut map_default = raw::PStackDefault::<DecTermMap, 10>::new();
     let mut map_array = raw::PStack::declare(&mut map_default);
     if let Some(c) = ctx.as_deref_mut() {
@@ -513,17 +512,17 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
             }
             match *c.state {
                 B2tState::DecodeList => {
-                    let mut o = next.ok_or(BifError::BADARG)?.back(2);
+                    let mut o = next.ok_or(TermError::BadArg)?.back(2);
                     while n > 0 {
                         o.store(link(next));
-                        o.offset(1).store(make_list(next.ok_or(BifError::BADARG)?));
+                        o.offset(1).store(make_list(next.ok_or(TermError::BadArg)?));
                         next = Some(o);
                         o = o.back(2);
                         n -= 1;
                     }
                 }
                 B2tState::DecodeTuple => {
-                    let mut o = next.ok_or(BifError::BADARG)?.back(1);
+                    let mut o = next.ok_or(TermError::BadArg)?.back(1);
                     while n > 0 {
                         o.store(link(next));
                         next = Some(o);
@@ -550,7 +549,7 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                     copy_to_binary_payload(c.dc.remaining_bytes, src);
                     c.dc.remaining_bytes += n as usize;
                 }
-                _ => return Err(BifError::BADARG),
+                _ => return Err(TermError::BadArg),
             }
             if c.dc.remaining_n == 0 {
                 *c.state = B2tState::Decode;
@@ -637,7 +636,7 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                             reds_l -= nu;
                         }
                         while nu > 0 {
-                            let n = next.ok_or(BifError::BADARG)?;
+                            let n = next.ok_or(TermError::BadArg)?;
                             o.store(n.address());
                             o.offset(1).store(make_list(n));
                             next = Some(o);
@@ -673,11 +672,11 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                 }
                 109 | 77 => {
                     let mut nu = r.u32()? as usize;
-                    let mut size_in_bits = nu.checked_mul(8).ok_or(BifError::BADARG)?;
+                    let mut size_in_bits = nu.checked_mul(8).ok_or(TermError::BadArg)?;
                     if tag == 77 {
                         let trailing_bits = r.u8()? as usize;
                         if !(1..=8).contains(&trailing_bits) || size_in_bits < 8 {
-                            return Err(BifError::BADARG);
+                            return Err(TermError::BadArg);
                         }
                         size_in_bits -= 8 - trailing_bits;
                     }
@@ -696,7 +695,7 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                         objp.store(make_boxed(hb));
                     } else {
                         let mut binary = RefcBinary::new_uninit(size_in_bits.div_ceil(8));
-                        let data = binary.bytes_mut_unique().ok_or(BifError::BADARG)?;
+                        let data = binary.bytes_mut_unique().ok_or(TermError::BadArg)?;
                         let data_addr = data.as_mut_ptr() as usize;
                         if let Some(c) = ctx.as_deref_mut() {
                             let n_limit = reds_l.max(0) as usize * B2T_MEMCPY_FACTOR;
@@ -715,7 +714,7 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                         let term = TermBuilder::new(&mut *fac)
                             .refc_binary(binary, size_in_bits)
                             .map_err(map_term_build_error)?;
-                        hp = HeapSlotPtr::from_ptr(fac.cursor()).ok_or(BifError::BADARG)?;
+                        hp = HeapSlotPtr::from_ptr(fac.cursor()).ok_or(TermError::BadArg)?;
                         objp.store(term.word());
                     }
                 }
@@ -776,7 +775,7 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                 _ => {
                     fac.set_cursor(hp.as_ptr());
                     let (at, rest) = dec_rare(tag, r, fac, flags, objp, next)?;
-                    hp = HeapSlotPtr::from_ptr(fac.cursor()).ok_or(BifError::BADARG)?;
+                    hp = HeapSlotPtr::from_ptr(fac.cursor()).ok_or(TermError::BadArg)?;
                     r.set_at(at);
                     next = rest;
                 }
@@ -822,14 +821,14 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                 }
                 let built = hashmap_from_unsorted_array(&mut hxns, true, &mut *fac)
                     .map_err(map_term_build_error)?
-                    .ok_or(BifError::BADARG)?;
+                    .ok_or(TermError::BadArg)?;
                 objp.store(built.word());
             }
             None => {
                 if !arinsal_term::raw::validate_and_sort_flatmap(term_from_bits(make_boxed(
                     map.ptr,
                 ))) {
-                    return Err(BifError::BADARG);
+                    return Err(TermError::BadArg);
                 }
             }
         }
@@ -849,11 +848,11 @@ fn dec_sub_term<H: HeapAlloc + ?Sized>(
     fac: &mut HeapReservation<'_, H>,
     r: &mut Reader<'_>,
     flags: &mut DecFlags<'_>,
-) -> Result<Term, BifError> {
+) -> Result<Term, TermError> {
     let mut temp: u64 = 0;
-    let slot = HeapSlotPtr::from_ptr(&mut temp).ok_or(BifError::BADARG)?;
+    let slot = HeapSlotPtr::from_ptr(&mut temp).ok_or(TermError::BadArg)?;
     let at =
-        dec_term(fac, r.validated, r.at(), Some(slot), None, flags)?.ok_or(BifError::BADARG)?;
+        dec_term(fac, r.validated, r.at(), Some(slot), None, flags)?.ok_or(TermError::BadArg)?;
     r.set_at(at);
     Ok(term_from_bits(temp))
 }
@@ -881,7 +880,7 @@ fn dec_port_or_ref<H: HeapAlloc + ?Sized>(
     fac: &mut HeapReservation<'_, H>,
     tag: u8,
     flags: &DecFlags<'_>,
-) -> Result<Term, BifError> {
+) -> Result<Term, TermError> {
     if matches!(tag, 102 | 89 | 120) {
         let sysname = dec_sysname(r, flags)?;
         let num = if tag == 120 {
@@ -892,14 +891,14 @@ fn dec_port_or_ref<H: HeapAlloc + ?Sized>(
         let cre = if tag == 102 {
             let cre = r.u8()? as u32;
             if cre > 3 {
-                return Err(BifError::BADARG);
+                return Err(TermError::BadArg);
             }
             cre
         } else {
             r.u32()?
         };
         return if dec_is_this_node(flags, sysname, cre) {
-            Term::port(num).ok_or(BifError::BADARG)
+            Term::port(num).ok_or(TermError::BadArg)
         } else {
             TermBuilder::new(fac)
                 .external_port(Node::new(sysname.0, cre), num)
@@ -911,11 +910,11 @@ fn dec_port_or_ref<H: HeapAlloc + ?Sized>(
             let sysname = dec_sysname(r, flags)?;
             let r0 = r.u32()?;
             if r0 >= MAX_REFERENCE {
-                return Err(BifError::BADARG);
+                return Err(TermError::BadArg);
             }
             let cre = r.u8()? as u32;
             if cre > 3 {
-                return Err(BifError::BADARG);
+                return Err(TermError::BadArg);
             }
             (sysname, cre, 1, r0)
         }
@@ -924,11 +923,11 @@ fn dec_port_or_ref<H: HeapAlloc + ?Sized>(
             let sysname = dec_sysname(r, flags)?;
             let cre = r.u8()? as u32;
             if cre > 3 {
-                return Err(BifError::BADARG);
+                return Err(TermError::BadArg);
             }
             let r0 = r.u32()?;
             if r0 >= MAX_REFERENCE {
-                return Err(BifError::BADARG);
+                return Err(TermError::BadArg);
             }
             (sysname, cre, ref_words, r0)
         }
@@ -941,7 +940,7 @@ fn dec_port_or_ref<H: HeapAlloc + ?Sized>(
         }
     };
     if ref_words > ERTS_MAX_REF_NUMBERS {
-        return Err(BifError::BADARG);
+        return Err(TermError::BadArg);
     }
     let mut ref_num = [0u32; ERTS_MAX_REF_NUMBERS];
     ref_num[0] = r0;
@@ -956,7 +955,7 @@ fn dec_port_or_ref<H: HeapAlloc + ?Sized>(
     if r0 >= MAX_REFERENCE {
         // Local refs with more than 18 bits in the first word are rejected: the magic ref
         // table relies on it.
-        return Err(BifError::BADARG);
+        return Err(TermError::BadArg);
     }
     let mut local_ids = [0; 3];
     local_ids.copy_from_slice(&ref_num[..3]);

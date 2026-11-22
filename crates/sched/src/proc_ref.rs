@@ -311,33 +311,54 @@ unsafe impl Send for ErasedProcRef {}
 // SAFETY: shared access exposes nothing of the process.
 unsafe impl Sync for ErasedProcRef {}
 
-impl ErasedProcRef {
-    /// Run `f` on the reference if the process type is `T`.
+impl Drop for ErasedProcRef {
+    fn drop(&mut self) {
+        (self.release)(self.raw);
+    }
+}
+
+/// A [`ProcPtr`] whose process type is not named: the `Process *` an unscheduled child's
+/// creator holds, with no reference of its own.
+pub(crate) struct ErasedProcPtr {
+    raw: *mut (),
+    type_id: TypeId,
+}
+
+// SAFETY: it is a bare `Process<T>` address with `Process<T>: Send + Sync` (see `ProcPtr`);
+// it is only turned back into a `ProcPtr<T>` of the same type.
+unsafe impl Send for ErasedProcPtr {}
+// SAFETY: shared access exposes nothing of the process.
+unsafe impl Sync for ErasedProcPtr {}
+
+impl ErasedProcPtr {
+    /// Erase the type of `process`; no reference is taken or given.
+    pub(crate) fn of<T: Task>(process: ProcPtr<T>) -> Self {
+        Self {
+            raw: process.into_raw(),
+            type_id: TypeId::of::<T>(),
+        }
+    }
+
+    /// Run `f` on the process if its type is `T`. The creator holds the child's main lock, so
+    /// the child has not exited and the process table's reference keeps the block alive.
     pub(crate) fn with_typed<T: Task, R>(&self, f: impl FnOnce(&ProcRef<T>) -> R) -> Option<R> {
         if self.type_id != TypeId::of::<T>() {
             return None;
         }
-        // SAFETY: the type matches, and this value owns a counted reference that keeps the
-        // block alive for the call.
+        // SAFETY: the type matches, and the table's reference outlives the creator's use (the
+        // child cannot exit while the creator holds its main lock, or before it schedules it).
         Some(unsafe { ProcRef::with_borrowed(self.raw, f) })
     }
 
-    /// The reference as a `ProcRef<T>`, if the process type is `T`.
-    pub(crate) fn downcast<T: Task>(self) -> Option<ProcRef<T>> {
+    /// The pointer as a `ProcPtr<T>`, if the process type is `T`.
+    pub(crate) fn downcast<T: Task>(&self) -> Option<ProcPtr<T>> {
         if self.type_id != TypeId::of::<T>() {
             return None;
         }
-        let raw = self.raw;
-        std::mem::forget(self);
-        // SAFETY: the type matches and the reference moves out of this value, which is
-        // forgotten so it does not release it.
-        Some(unsafe { ProcRef::from_raw(raw) })
-    }
-}
-
-impl Drop for ErasedProcRef {
-    fn drop(&mut self) {
-        (self.release)(self.raw);
+        Some(ProcPtr {
+            // SAFETY: `of` stored a non-null block address of this type.
+            block: unsafe { NonNull::new_unchecked(self.raw.cast()) },
+        })
     }
 }
 

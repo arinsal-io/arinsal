@@ -335,7 +335,7 @@ impl Process {
         // The DOWN tag lives in the shared monitor data of every monitor type, ports included
         // (erts_monitor_create(.., tag); convert_to_down_message reads `mdep->heap`).
         let tag = if let Some(tag) = entry.as_ref().and_then(|entry| entry.view().info().tag()) {
-            let mut heap = arinsal_bifs::ProcessHeapHandle(&mut self.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut self.heap);
             arinsal_term::copy_term(tag, &mut heap)
                 .map_err(|error| VmError::Unsupported(format!("monitor tag: {error:?}")))?
         } else {
@@ -352,7 +352,7 @@ impl Process {
         let (from_type, from) = if let Some(object) = port_object {
             // Port of erts/emulator/beam/erl_proc_sig_queue.c:4838-5056
             // (convert_to_down_message), OTP-29.1.1.
-            let mut heap = arinsal_bifs::ProcessHeapHandle(&mut self.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut self.heap);
             let object = match object {
                 PortObject::Local(port_id, name) => {
                     crate::signals::port_monitor_object(&mut heap, port_id, name)?
@@ -368,7 +368,7 @@ impl Process {
             // Port of erts/emulator/beam/erl_proc_sig_queue.c (convert_to_down_message and
             // erts_proc_sig_send_dist_monitor_down), OTP-29.1.1: the external pid, or
             // `{Name, Node}` for a monitor by name.
-            let mut heap = arinsal_bifs::ProcessHeapHandle(&mut self.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut self.heap);
             let object = object
                 .build(&mut heap)
                 .map_err(|error| VmError::Unsupported(format!("monitor object: {error:?}")))?;
@@ -415,7 +415,7 @@ pub(crate) fn down_message_on_sender(
 ) -> Result<Message, VmError> {
     let tag = match data.tag() {
         Some(tag) => {
-            let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             arinsal_term::copy_term(tag, &mut heap)
                 .map_err(|error| VmError::Unsupported(format!("monitor tag: {error:?}")))?
         }
@@ -430,7 +430,7 @@ pub(crate) fn down_message_on_sender(
         .ok_or_else(|| VmError::Unsupported("invalid monitor target pid".into()))?;
     let object = crate::signals::monitor_object(process, data.name(), from)?;
     let tuple = {
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         arinsal_term::TermBuilder::new(&mut heap)
             .tuple(&[
                 tag,

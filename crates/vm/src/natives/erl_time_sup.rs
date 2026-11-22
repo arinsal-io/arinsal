@@ -22,7 +22,7 @@ fn convert_time_unit_export() -> &'static arinsal_term::ExportEntry {
         .expect("convert_time_unit export initialized by erl_init")
 }
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::ProcessHeapHandle;
+use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, atoms, global_atoms};
 use libc::{time_t, tm};
 use num_bigint::{BigInt, Sign};

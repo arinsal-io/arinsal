@@ -247,7 +247,7 @@ fn static_nif(module: &str, name: &str, arity: u8) -> bool {
         }
         "prim_net" => arinsal_nif_socket::prim_net_nif_init().has_function(name, u32::from(arity)),
         "zstd" => arinsal_nif_zlib::zstd_nif_init().has_function(name, u32::from(arity)),
-        _ => arinsal_re::lookup(module, name, arity).is_some(),
+        _ => arinsal_vm::bif_table_has_function(module, name, arity),
     }
 }
 

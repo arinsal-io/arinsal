@@ -1,4 +1,6 @@
 //! The `term_to_binary` encoder: size pass, encoding pass, compression and iovec splits.
+#[cfg(test)]
+use arinsal_term_test_symbols as _;
 // Port of erts/emulator/beam/external.c (erts_encode_ext_size, encode_size_struct_int,
 // enc_term_int, erts_term_to_binary_int), OTP-29.1.1.
 
@@ -2628,6 +2630,3 @@ mod map_sort_tests {
         assert_eq!(keys, (0..33).collect::<Vec<_>>());
     }
 }
-
-#[cfg(test)]
-use arinsal_term_test_symbols as _;

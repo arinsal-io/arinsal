@@ -3,10 +3,9 @@
 //! Port of erts/emulator/beam/erl_map.c (maps_from_list_1_helper,
 //! hashmap_from_validated_list), OTP-29.1.1.
 
-use arinsal_bifs::ProcessHeapHandle;
 use arinsal_maps::{HashmapFromPairs, MapError};
-use arinsal_term::Term;
 use arinsal_term::raw::{Cons, Tuple2};
+use arinsal_term::{ProcessHeapHandle, Term};
 
 /// Continuation locals for the two validated-list passes and the yielding HAMT builder.
 pub(super) struct MapBuildWalk {

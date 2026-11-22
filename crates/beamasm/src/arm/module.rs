@@ -125,6 +125,11 @@ pub struct FinalizedModule {
     pub line_breakpoint_returns: Vec<(usize, usize)>,
     /// Literal patch sites in `literals[index].patches` order.
     literal_patches: std::collections::HashMap<i64, Vec<usize>>,
+    /// `imports[index].patches`: the code-memory offsets of the literal-pool words holding the
+    /// `Export` of each import-table entry, which the loader patches at the finalize
+    /// (`patchImport`).
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:533-543 (patchImport), OTP-29.1.1.
+    pub import_patches: std::collections::HashMap<u32, Vec<usize>>,
 }
 
 /// Where an embedded literal word lives (`literals[index].patches` of a data word).
@@ -253,6 +258,8 @@ pub struct BeamModuleAssembler {
     pub(super) rodata_pointer_patches: Vec<(usize, usize)>,
     /// `literals[index].patches`: literal table index to literal-pool relocation IDs.
     pub(super) literals: std::collections::HashMap<i64, Vec<usize>>,
+    /// `imports[index].patches`: import table index to literal-pool relocation IDs.
+    pub(super) imports: std::collections::HashMap<u32, Vec<usize>>,
     /// `literals[index].patches` entries that are embedded data words rather than literal-pool
     /// loads: inline text data (byte offset) or read-only words (word index).
     literal_data_patches: Vec<(i64, LiteralDataSite)>,
@@ -583,6 +590,7 @@ impl BeamModuleAssembler {
             rodata_label_patches: Vec::new(),
             rodata_pointer_patches: Vec::new(),
             literals: std::collections::HashMap::new(),
+            imports: std::collections::HashMap::new(),
             literal_data_patches: Vec::new(),
             beam_literals: Vec::new(),
             dynamic_literals: Vec::new(),
@@ -1313,7 +1321,17 @@ impl BeamModuleAssembler {
         Ok(())
     }
 
-    /// Dispatches through the VM-owned native address word for an export.
+    /// Loads the `Export` of the import-table entry `index` through a patch slot the finalize
+    /// fills.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:971 (`imports[index].patches`
+    // of a moved import), OTP-29.1.1.
+    fn load_import(&mut self, dst: Gpr, index: u32) -> Result<(), ModuleError> {
+        let relocation = self.code.ldr_literal_reloc(dst)?;
+        self.imports.entry(index).or_default().push(relocation);
+        Ok(())
+    }
+
+    /// Dispatches through the address word of the `Export` of import `index`.
     ///
     /// Port of erts/emulator/beam/jit/arm/instr_call.cpp:150-164 (emit_i_call_ext,
     /// emit_i_call_ext_only), OTP-29.1.1: the export is loaded into ARG1 (`x0`), its address
@@ -1321,11 +1339,11 @@ impl BeamModuleAssembler {
     /// export trampoline and the other fragments between caller and callee take what they need
     /// from `x30`, which for a non-tail call is the return address (erts keeps it in the stack
     /// frame pushed by the trampoline) and for a tail call the caller's continuation.
-    pub fn dispatch_export(&mut self, entry: usize, tail: bool) -> Result<(), ModuleError> {
+    pub fn dispatch_import(&mut self, import: u32, tail: bool) -> Result<(), ModuleError> {
         if tail {
             self.emit_leave_frame()?;
         }
-        self.code.ldr_literal(Gpr::x(0), entry as u64)?;
+        self.load_import(Gpr::x(0), import)?;
         self.code.emit(|e| {
             // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:388-403
             // (emit_setup_dispatchable_call), OTP-29.1.1.
@@ -1345,18 +1363,41 @@ impl BeamModuleAssembler {
     /// The reduction check, the error pc and the trap continuation live in the shared
     /// fragment, the same place as `call_light_bif_shared`. ARG3 is the entry, ARG4 the
     /// export and ARG8 the BIF (`bif`, or zero for an export the helper dispatches, which
-    /// calls the fragment that does not read it).
+    /// calls the fragment that does not read it). The export is the one of import `import`.
     pub fn dispatch_light_bif(
         &mut self,
         fragment: usize,
-        identity: usize,
+        import: u32,
         bif: usize,
+    ) -> Result<(), ModuleError> {
+        self.light_bif_call(fragment, bif, |this| this.load_import(Gpr::x(3), import))
+    }
+
+    /// `dispatch_light_bif` for a call whose export is a fixed address, not an import
+    /// (`BIF_TRAP_EXPORT(BIF_send_2)` of `send`).
+    pub(super) fn dispatch_light_bif_export(
+        &mut self,
+        fragment: usize,
+        export: usize,
+        bif: usize,
+    ) -> Result<(), ModuleError> {
+        self.light_bif_call(fragment, bif, |this| {
+            this.code.ldr_literal(Gpr::x(3), export as u64)?;
+            Ok(())
+        })
+    }
+
+    fn light_bif_call(
+        &mut self,
+        fragment: usize,
+        bif: usize,
+        load_export: impl FnOnce(&mut Self) -> Result<(), ModuleError>,
     ) -> Result<(), ModuleError> {
         let entry = self.code.new_label();
         self.code.bind(entry)?;
-        // ARG4 = export and ARG8 = BIF, both from the literal pool. ARG3 = this entry (the
-        // address a yield resumes at).
-        self.code.ldr_literal(Gpr::x(3), identity as u64)?;
+        // ARG4 = export and ARG8 = BIF, from the literal pool. ARG3 = this entry (the address
+        // a yield resumes at).
+        load_export(self)?;
         if bif != 0 {
             self.code.ldr_literal(Gpr::x(7), bif as u64)?;
         }
@@ -2757,6 +2798,19 @@ impl BeamModuleAssembler {
                 )
             })
             .collect();
+        let import_patches = self
+            .imports
+            .into_iter()
+            .map(|(index, relocations)| {
+                (
+                    index,
+                    relocations
+                        .into_iter()
+                        .map(|relocation| offset + literal_relocations[relocation])
+                        .collect(),
+                )
+            })
+            .collect();
         for (index, site) in self.literal_data_patches {
             let site = match site {
                 LiteralDataSite::Text(site) => site,
@@ -2785,6 +2839,7 @@ impl BeamModuleAssembler {
             line_breakpoints,
             line_breakpoint_returns: self.line_breakpoint_returns,
             literal_patches,
+            import_patches,
         })
     }
 }
