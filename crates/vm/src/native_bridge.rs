@@ -358,9 +358,51 @@ pub(crate) fn find_range_with<'a>(
     None
 }
 
-/// `erts_lookup_function_info` over the ranges published with the active code index.
+/// `erts_lookup_function_info` over the active code index's ranges.
 // Port of erts/emulator/beam/beam_ranges.c:245-280 and :307-327, OTP-29.1.1.
 fn frame_in(
+    ranges: &[ModuleRange],
+    address: usize,
+    hint: &AtomicUsize,
+    output: &mut crate::stacktrace::FunctionInfo,
+) -> bool {
+    let Some(range) = find_range_with(ranges, address, hint) else {
+        return false;
+    };
+    let starts = &*range.function_starts;
+    let (mut low, mut high) = (0usize, range.functions.len());
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if address < starts[mid] {
+            high = mid;
+        } else if address < starts[mid + 1] {
+            let function = &range.functions[mid];
+            output.module = Term::atom(function.module_atom);
+            output.function = Term::atom(function.function_atom);
+            output.arity = usize::from(function.arity);
+            output.present = true;
+            if let Some(location) = function.line_table.find(address) {
+                output.loc = location.location;
+                if location.location != 0 {
+                    output.needed += 3 + 2 + 3 + 2;
+                    output.file = function
+                        .line_table
+                        .files
+                        .as_deref()
+                        .and_then(|files| files.get((location.location >> 24) as usize))
+                        .and_then(|file| file.file_term)
+                        .unwrap_or(Term::NIL);
+                }
+            }
+            return true;
+        } else {
+            low = mid + 1;
+        }
+    }
+    false
+}
+
+fn native_frame_in(
     ranges: &[ModuleRange],
     address: usize,
     hint: &AtomicUsize,
@@ -397,9 +439,18 @@ pub(crate) fn stack_frame_in(
         }
         return native_frame_at(address);
     };
-    // Code-index ranges carry the owning module's cached file term on each line entry, like
-    // erts' BeamCodeLineTab.
-    frame_in(ranges, address, hint)
+    native_frame_in(ranges, address, hint)
+}
+
+/// Fill the caller's `FunctionInfo` from the active code index, as `erts_lookup_function_info`
+/// does from the active `BeamCodeHeader`.
+// Port of erts/emulator/beam/beam_ranges.c:245-280, OTP-29.1.1.
+pub(crate) fn stacktrace_frame_in(
+    address: usize,
+    output: &mut crate::stacktrace::FunctionInfo,
+) -> bool {
+    crate::code_ix::global()
+        .with_active_code_ranges(|ranges, hint| frame_in(ranges, address, hint, output))
 }
 
 /// Runs `visit` on the function of a registered native module that contains `address`.
@@ -549,16 +600,14 @@ fn scan_catch(heap: &arinsal_term::ProcessHeap, code: &crate::code_ix::CodeIndex
                 previous_cp = index;
                 seen_cp = true;
                 for _ in 0..kind.data_words() {
-                    if stack.next().is_none() {
-                        break;
-                    }
+                    let _ = stack.next();
                 }
                 continue;
             }
             previous_cp = index;
             seen_cp = true;
             for _ in 0..arinsal_term::CP_WORDS.saturating_sub(1) {
-                stack.next();
+                let _ = stack.next();
             }
         }
     }
@@ -901,7 +950,8 @@ fn native_frame_at(address: usize) -> Option<NativeStackFrame> {
     if !arinsal_term::may_be_native_code_pointer(address) {
         return None;
     }
-    crate::code_ix::global().with_active_code_ranges(|ranges, hint| frame_in(ranges, address, hint))
+    crate::code_ix::global()
+        .with_active_code_ranges(|ranges, hint| native_frame_in(ranges, address, hint))
 }
 
 /// The native entry [`native_prepare`] set up: what [`native_exit`] needs once the native

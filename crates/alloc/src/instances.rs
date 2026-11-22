@@ -1,8 +1,9 @@
 //! Scheduler-local allocator instances, delayed frees, and shared MBC carriers.
 
 use crate::alloc_util::{
-    AllocError, AllocUtil, AllocUtilOptions, Allocation, AllocatorInfo, CRR_ALCTR_FLG_IN_POOL,
-    CarrierPoolStats, CarrierTransfer, Strategy, get_used_allctr, set_dyn_sbct,
+    AllocError, AllocUtil, AllocUtilOptions, Allocation, AllocatorInfo, BLOCK_HEADER,
+    CRR_ALCTR_FLG_IN_POOL, CarrierPoolStats, CarrierTransfer, Strategy, get_used_allctr,
+    set_dyn_sbct,
 };
 use crate::ddq::{DdHead, DdStatus, DdTail, node_info};
 use crate::raw::WordView;
@@ -539,11 +540,24 @@ impl ThreadSpecificAllocators {
     ///
     /// `ix` must be the index of the calling thread; any other value allocates on an instance the
     /// caller does not own, which a debug build rejects.
+    #[inline(always)]
     pub fn alloc_with_ptr_at(
         &self,
         ix: usize,
         size: usize,
     ) -> Result<(InstanceAllocation, *mut u64), AllocError> {
+        let ptr = self.alloc_thr_spec(ix, size)?;
+        let handle = InstanceAllocation::from_payload(self.instance_for(ix), ptr, size);
+        Ok((handle, ptr))
+    }
+
+    /// Allocates `size` bytes on the instance of the calling thread, whose allocator index is
+    /// `ix`, and returns the payload pointer, one word like the `void *` of erts.
+    ///
+    /// Port of `erts_alcu_alloc_thr_spec` / `erts_alcu_alloc_thr_pref` (erl_alloc_util.c),
+    /// OTP-29.1.1. `ix` must be the index of the calling thread; a debug build rejects others.
+    #[inline]
+    pub fn alloc_thr_spec(&self, ix: usize, size: usize) -> Result<*mut u64, AllocError> {
         let instance = self.instance_for(ix);
         debug_assert_eq!(instance, self.current_instance());
         let mut state = self.lock_instance(instance);
@@ -554,15 +568,8 @@ impl ThreadSpecificAllocators {
         if self.pooled.load(Ordering::Acquire) != 0 && state.allocator.needs_carrier(size)? {
             self.fetch_for_size(&mut state, size)?;
         }
-        let allocation = state.allocator.alloc(size)?;
-        let ptr = state.allocator.payload_address(allocation);
-        Ok((
-            InstanceAllocation {
-                instance,
-                allocation,
-            },
-            ptr,
-        ))
+        let blk = state.allocator.alloc_blk(size)?;
+        Ok((blk + BLOCK_HEADER) as *mut u64)
     }
 
     /// Resizes an allocation on its current carrier-owning instance.
@@ -2732,7 +2739,7 @@ mod tests {
         similar_asserts::assert_eq!(
             sites,
             [
-                "alloc_with_ptr_at",
+                "alloc_thr_spec",
                 "realloc_with_ptr",
                 "free_thr_pref",
                 "handle_owner_work",

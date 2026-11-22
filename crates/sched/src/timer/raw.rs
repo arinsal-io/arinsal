@@ -173,9 +173,8 @@ impl PortTimerReceiver {
 /// Accesses the timer service embedded in its scheduler data.
 ///
 /// Port of erts/emulator/beam/erl_process.h (`ErtsSchedulerData.timer_wheel`), OTP-29.1.1.
-/// The scheduler thread is the sole owner. Timer callbacks that re-enter timer insertion use
-/// the wheel and service-data pointers supplied by the active wheel walk instead of acquiring
-/// this pointer again.
+/// The scheduler thread is the sole owner. Timer callbacks that create a timer reach the
+/// wheel through [`TimerWalk`] instead of acquiring this pointer again.
 pub(crate) fn with_scheduler_timer_service<M: SignalMessage, R>(
     service: &UnsafeCell<crate::TimerService<M>>,
     f: impl FnOnce(&mut crate::TimerService<M>) -> R,
@@ -183,8 +182,62 @@ pub(crate) fn with_scheduler_timer_service<M: SignalMessage, R>(
     let service_ptr = service.get();
     // SAFETY: the cell is embedded in the owning scheduler's data, accessed only by that
     // scheduler thread. The scheduler does not re-enter this accessor while a service borrow is
-    // live; callbacks re-enter the wheel through the exclusive pointers passed by bump_timers.
+    // live; callbacks reach the wheel through the `TimerWalk` pointers lent by bump_timers.
     f(unsafe { &mut *service_ptr })
+}
+
+/// The wheel `erts_bump_timers` is walking on this scheduler, for a timeout callback that
+/// creates a timer (`erts_start_timer_callback` from `tw_callback_timeout`): erts reaches
+/// `esdp->timer_wheel` again, here the walk lends its exclusive borrow for the callback.
+// Port of erts/emulator/beam/time.c:784 (erts_bump_timers: a timeout may set timers on the
+// wheel being bumped) and erl_hl_timer.c:877 (create_tw_timer on esdp->timer_wheel),
+// OTP-29.1.1.
+pub(crate) struct TimerWalk<M: SignalMessage> {
+    wheel: Cell<Option<LentWheel<M>>>,
+}
+
+/// `esdp->timer_wheel` split as the walk holds it: the wheel and the service data.
+type LentWheel<M> = (
+    NonNull<crate::twheel::TimerWheel>,
+    NonNull<super::WheelData<M>>,
+);
+
+impl<M: SignalMessage> TimerWalk<M> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            wheel: Cell::new(None),
+        }
+    }
+
+    /// Runs one timeout with the walk's wheel lent to it.
+    pub(crate) fn enter<R>(
+        &self,
+        tw: &mut crate::twheel::TimerWheel,
+        data: &mut super::WheelData<M>,
+        timeout: impl FnOnce() -> R,
+    ) -> R {
+        let previous = self
+            .wheel
+            .replace(Some((NonNull::from(tw), NonNull::from(data))));
+        let result = timeout();
+        self.wheel.set(previous);
+        result
+    }
+
+    /// The wheel lent by the walk in progress; `None` outside a walk.
+    pub(crate) fn with<R>(
+        &self,
+        f: impl FnOnce(&mut crate::twheel::TimerWheel, &mut super::WheelData<M>) -> R,
+    ) -> Option<R> {
+        let (mut tw, mut data) = self.wheel.take()?;
+        // SAFETY: `enter` derived both pointers from the walk's live exclusive borrows, which
+        // the walk does not use until `timeout` returns; the cell is per scheduler thread, and
+        // taking the pointers out keeps a nested access from making a second borrow.
+        let (wheel, service) = unsafe { (tw.as_mut(), data.as_mut()) };
+        let result = f(wheel, service);
+        self.wheel.set(Some((tw, data)));
+        Some(result)
+    }
 }
 
 // TimerRef's Arinsal marker travels with the scheduler word while the tree key is `refn[3]`.

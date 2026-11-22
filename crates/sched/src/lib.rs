@@ -170,11 +170,9 @@ pub(crate) mod timer_test_support {
     }
 }
 use timer::{
-    BifTimerOwner, BifTimerTree, CanceledTimer, TimerEvent, TimerPayload, Wheel,
+    BifTimerOwner, BifTimerTree, CanceledTimer, TimerEvent, TimerPayload, TimerWalk, Wheel,
     with_scheduler_timer_service,
 };
-
-type TimerInsert<'a, M> = dyn FnMut(usize, u64, TimerPayload<M>) + 'a;
 
 /// The scheduler pollset of `erl_check_io.c` (`ERTS_POLL_USE_SCHEDULER_POLLING`): frequently
 /// re-enabled read descriptors are polled by the schedulers themselves.
@@ -3652,6 +3650,7 @@ impl<T: Task> LocalInit<T> {
             last_process: Cell::new(self.last_process),
             wakeup_other: Cell::new(0),
             wakeup_other_reds: Cell::new(0),
+            timer_walk: TimerWalk::new(),
             _task: std::marker::PhantomData,
         }
     }
@@ -4817,11 +4816,9 @@ impl<T: Task> Inner<T> {
 
     fn begin_halt(
         &self,
-        pid: Pid,
         code: i32,
-        timeout: Option<(u64, TimerCallback<T::Message>)>,
+        timeout: Option<(u64, TimerCallback)>,
         actions: HaltActions,
-        local: Option<&Local<T>>,
     ) -> bool {
         if self
             .halt_started
@@ -4841,9 +4838,9 @@ impl<T: Task> Inner<T> {
             reap: Mutex::new(Some(reap)),
             complete: Mutex::new(Some(complete)),
         }));
+        // erts_halt: erts_start_timer_callback(tmo, erts_halt_flush_timeout_callback, NULL).
         if let Some((ms, callback)) = timeout {
-            let _ =
-                self.start_callback_timer(pid, ms, TimerPayload::Callback(pid, callback), local);
+            self.erts_start_timer_callback(ms, callback, 0);
         }
         self.halt_requested.store(true, Ordering::Release);
         start();
@@ -5084,20 +5081,12 @@ impl<T: Task> Inner<T> {
     /// The aux work timer expired on scheduler `worker`: set each thread's requested flags,
     /// then run again unless nobody asks any more.
     // Port of erts/emulator/beam/erl_process.c:2851 (aux_work_timeout), OTP-29.1.1.
-    fn aux_work_timeout(
-        &self,
-        worker: usize,
-        timer_insert: Option<&mut TimerInsert<'_, T::Message>>,
-    ) {
+    fn aux_work_timeout(&self) {
         for (tid, type_) in aux_work_tmo::aux_work_timeout_types(self.ssi.len()) {
             self.set_aux_work_flags_wakeup_tid(tid, type_);
         }
         if aux_work_tmo::aux_work_timeout_rearm() {
-            if let Some(insert) = timer_insert {
-                insert(worker, 1000, TimerPayload::AuxWorkTimeout);
-            } else {
-                self.start_aux_work_timer();
-            }
+            self.start_aux_work_timer();
         }
     }
 
@@ -6407,20 +6396,9 @@ impl<T: Task> Inner<T> {
         with_scheduler_timer_service(service, |service| {
             service.wheel.bump_timers(now, &mut |id, event, tw, data| {
                 let tmr = event.timer;
-                let proc_handle_taken = {
-                    let mut timer_insert = |_worker, ms, payload| {
-                        let id = self.timer_id(&payload);
-                        let deadline = self.clock.timer_position(ms).1;
-                        data.insert_on(tw, id, deadline, payload);
-                    };
-                    self.fire_timer(
-                        local.worker_id,
-                        id,
-                        event,
-                        Some(local),
-                        Some(&mut timer_insert),
-                    )
-                };
+                let proc_handle_taken = local
+                    .timer_walk
+                    .enter(tw, data, || self.fire_timer(id, event, Some(local)));
                 if proc_handle_taken {
                     data.release_ptimer_handle(tmr);
                 }
@@ -6441,14 +6419,7 @@ impl<T: Task> Inner<T> {
     /// reference is then the timeout's to drop (`tw_proc_timeout`).
     // Port of erts/emulator/beam/erl_hl_timer.c (bif_timer_timeout), OTP-29.1.1: the
     // scheduler removes timer links before publishing the prepared message to the receiver.
-    fn fire_timer<'a>(
-        &'a self,
-        worker: usize,
-        id: u64,
-        event: TimerEvent<T::Message>,
-        local: Option<&'a Local<T>>,
-        timer_insert: Option<&'a mut TimerInsert<'a, T::Message>>,
-    ) -> bool {
+    fn fire_timer(&self, id: u64, event: TimerEvent<T::Message>, local: Option<&Local<T>>) -> bool {
         let TimerEvent {
             timer: tmr,
             payload: event,
@@ -6475,18 +6446,10 @@ impl<T: Task> Inner<T> {
                     local,
                 );
             }
-            TimerPayload::Callback(pid, callback) => {
-                let mut ctx = CallbackCtx {
-                    inner: self,
-                    pid,
-                    worker,
-                    local,
-                    timer_insert,
-                };
-                callback(&mut ctx);
-            }
+            // tw_callback_timeout / hlt_timeout: `(*callback)(arg)`.
+            TimerPayload::Callback(callback, arg) => callback(arg),
             TimerPayload::Port => unreachable!("ErtsTmrHead dispatches port receivers"),
-            TimerPayload::AuxWorkTimeout => self.aux_work_timeout(worker, timer_insert),
+            TimerPayload::AuxWorkTimeout => self.aux_work_timeout(),
             TimerPayload::ResolvedMessage(resolve, message, wrapped) => {
                 if let Some(pid) = resolve() {
                     let payload = if wrapped {
@@ -6526,16 +6489,18 @@ impl<T: Task> Inner<T> {
             .map(|timer| timer.expect("a BIF timer is created on the calling scheduler"))
     }
 
-    /// `erts_start_timer_callback`: no handle, as erts returns none.
-    fn start_callback_timer(
-        &self,
-        pid: Pid,
-        ms: u64,
-        payload: TimerPayload<T::Message>,
-        local: Option<&Local<T>>,
-    ) -> Result<(), Error> {
-        self.start_timer_payload(pid, ms, payload, local, None)
-            .map(|_| ())
+    /// `erts_start_timer_callback(tmo, callback, arg)`: a callback timer on the calling
+    /// scheduler's wheel, or scheduler 1's when the caller is no normal scheduler. No handle
+    /// is returned, and a zero timeout is a timer too: the callback runs from the next bump.
+    // Port of erts/emulator/beam/erl_hl_timer.c:2718 (erts_start_timer_callback) and :2679
+    // (start_callback_timer), OTP-29.1.1.
+    fn erts_start_timer_callback(&self, ms: u64, callback: TimerCallback, arg: usize) {
+        let payload = TimerPayload::Callback(callback, arg);
+        if self.current_worker().is_some() {
+            let _ = self.create_timer(0, payload, ms);
+        } else {
+            self.start_callback_timer_request(ms, payload);
+        }
     }
 
     fn start_resolved_timer(
@@ -6594,17 +6559,9 @@ impl<T: Task> Inner<T> {
         if caller.is_none() && self.table.lookup_from(pid, managed).is_none() {
             return Err(Error::NoProcess);
         }
-        let Some(worker) = self.current_worker() else {
-            assert!(
-                matches!(
-                    payload,
-                    TimerPayload::Callback(..) | TimerPayload::AuxWorkTimeout
-                ),
-                "a BIF timer is set by a process on a normal scheduler (setup_bif_timer)"
-            );
-            self.start_callback_timer_request(ms, payload);
-            return Ok(None);
-        };
+        let worker = self
+            .current_worker()
+            .expect("a BIF timer is set by a process on a normal scheduler (setup_bif_timer)");
         let id = self.timer_id(&payload);
         // erts_sched_make_ref_in_buffer(esdp): the reference names the creating scheduler.
         debug_assert!(
@@ -6615,7 +6572,6 @@ impl<T: Task> Inner<T> {
         if ms == 0 {
             // A zero timeout creates no timer; no receive timer comes here.
             let _ = self.fire_timer(
-                worker,
                 id,
                 TimerEvent {
                     timer: 0,
@@ -6623,7 +6579,6 @@ impl<T: Task> Inner<T> {
                     port_receiver: None,
                 },
                 local,
-                None,
             );
             return Ok(Some(TimerRef { worker, id }));
         }
@@ -6638,10 +6593,31 @@ impl<T: Task> Inner<T> {
             .current_worker()
             .expect("a timer is created on a normal scheduler");
         let (_, deadline) = self.clock.timer_position(ms);
-        self.with_owner_timer_service(worker, |service| {
-            self.insert_timer_on_wheel(&mut service.wheel, id, deadline, payload)
+        let mut payload = Some(payload);
+        // A timeout creating a timer reaches the wheel being bumped through the walk.
+        let created_in_walk = erts_get_scheduler_data::<T, _>(|esdp| {
+            let local = esdp.local.as_deref()?;
+            if esdp.worker != Some(worker) || !std::ptr::eq(Arc::as_ptr(&esdp.run_queue), self) {
+                return None;
+            }
+            local.timer_walk.with(|tw, data| {
+                let payload = payload.take().expect("payload present");
+                debug_assert!(
+                    payload_message_target(&payload).is_none(),
+                    "a BIF timer is set by a process, never from a timeout"
+                );
+                data.insert_on(tw, id, deadline, payload);
+            })
         })
-        .expect("the current scheduler owns its timer service");
+        .flatten()
+        .is_some();
+        if !created_in_walk {
+            let payload = payload.take().expect("payload present");
+            self.with_owner_timer_service(worker, |service| {
+                self.insert_timer_on_wheel(&mut service.wheel, id, deadline, payload)
+            })
+            .expect("the current scheduler owns its timer service");
+        }
         TimerRef { worker, id }
     }
 
@@ -6700,10 +6676,7 @@ impl<T: Task> Inner<T> {
         deadline: u64,
         payload: TimerPayload<T::Message>,
     ) {
-        let target = match &payload {
-            TimerPayload::Message(target, _, _) => Some(*target),
-            _ => None,
-        };
+        let target = payload_message_target(&payload);
         wheel.insert(id, deadline, payload);
         let Some(target) = target else {
             return;
@@ -6897,6 +6870,8 @@ struct Local<T: Task> {
     /// `wakeup_other_reds`), OTP-29.1.1.
     wakeup_other: Cell<i64>,
     wakeup_other_reds: Cell<i64>,
+    /// The wheel this scheduler's `erts_bump_timers` is walking.
+    timer_walk: TimerWalk<T::Message>,
     _task: std::marker::PhantomData<T>,
 }
 impl<T: Task> Local<T> {
@@ -6984,8 +6959,9 @@ mod process_queue_mask_tests {
 }
 
 /// Context passed to one invocation of `Task::run`.
-/// A runtime timer callback; it runs on a scheduler thread when the timer expires.
-pub type TimerCallback<M> = Box<dyn FnOnce(&mut dyn TimerCallbackCtx<M>) + Send>;
+/// `void (*callback)(void *)` of `erts_start_timer_callback`: called with its `arg` on the
+/// scheduler thread whose wheel the timer expires on.
+pub type TimerCallback = fn(usize);
 
 type HaltReap = Arc<dyn Fn(HaltProgress) + Send + Sync + 'static>;
 type HaltStart = Box<dyn FnOnce() + Send + 'static>;
@@ -7035,42 +7011,6 @@ impl HaltProgress {
             }
             self.port_finished();
         }
-    }
-}
-
-/// What a [`TimerCallback`] may do for the process that started it.
-pub trait TimerCallbackCtx<M> {
-    /// Start another callback timer for the same process.
-    fn start_timer_callback(&mut self, ms: u64, callback: TimerCallback<M>);
-    /// Queue a plain message to the process.
-    fn send(&mut self, msg: M);
-}
-
-struct CallbackCtx<'a, T: Task> {
-    inner: &'a Inner<T>,
-    pid: Pid,
-    worker: usize,
-    local: Option<&'a Local<T>>,
-    timer_insert: Option<&'a mut TimerInsert<'a, T::Message>>,
-}
-
-impl<T: Task> TimerCallbackCtx<T::Message> for CallbackCtx<'_, T> {
-    fn start_timer_callback(&mut self, ms: u64, callback: TimerCallback<T::Message>) {
-        if let Some(insert) = self.timer_insert.as_deref_mut() {
-            insert(self.worker, ms, TimerPayload::Callback(self.pid, callback));
-        } else {
-            let _ = self.inner.start_callback_timer(
-                self.pid,
-                ms,
-                TimerPayload::Callback(self.pid, callback),
-                self.local,
-            );
-        }
-    }
-    fn send(&mut self, msg: T::Message) {
-        let _ = self
-            .inner
-            .deliver(self.pid.into(), self.pid, Payload::Message(msg), self.local);
     }
 }
 
@@ -7580,7 +7520,7 @@ impl<T: Task> RunCtx<'_, T> {
     pub fn begin_halt(
         &mut self,
         code: i32,
-        timeout: Option<(u64, TimerCallback<T::Message>)>,
+        timeout: Option<(u64, TimerCallback)>,
         reap: impl Fn(HaltProgress) + Send + Sync + 'static,
         complete: impl FnOnce(i32) + Send + 'static,
     ) -> bool {
@@ -7593,14 +7533,13 @@ impl<T: Task> RunCtx<'_, T> {
     pub fn begin_halt_with_start(
         &mut self,
         code: i32,
-        timeout: Option<(u64, TimerCallback<T::Message>)>,
+        timeout: Option<(u64, TimerCallback)>,
         start: impl FnOnce() + Send + 'static,
         reap: impl Fn(HaltProgress) + Send + Sync + 'static,
         complete: impl FnOnce(i32) + Send + 'static,
     ) -> bool {
         erts_halt(
             self.esdp,
-            self.proc.pid(),
             code,
             timeout,
             HaltActions {
@@ -8112,16 +8051,6 @@ impl<T: Task> RunCtx<'_, T> {
     pub fn send_after(&mut self, ms: u64, msg: T::Message) -> Result<TimerRef, Error> {
         erts_proc_sig_send_pending(self.esdp);
         setup_bif_timer(self.esdp, self.proc, self.proc.pid(), ms, msg, false)
-    }
-    /// Start a runtime timer callback owned by this process.
-    /// Port of erts/emulator/beam/erl_hl_timer.c (erts_start_timer_callback), OTP-29.1.1.
-    pub fn start_timer_callback(
-        &mut self,
-        ms: u64,
-        callback: TimerCallback<T::Message>,
-    ) -> Result<(), Error> {
-        erts_proc_sig_send_pending(self.esdp);
-        erts_start_timer_callback(self.esdp, self.proc.pid(), ms, callback)
     }
     /// Schedule a timer for a pid using this task's current scheduler worker.
     pub fn start_timer_to(
@@ -8728,14 +8657,11 @@ pub(crate) fn erts_schedule_multi_misc_aux_work<T: Task>(
 
 pub(crate) fn erts_halt<T: Task>(
     esdp: &ErtsSchedulerData<T>,
-    pid: Pid,
     code: i32,
-    timeout: Option<(u64, TimerCallback<T::Message>)>,
+    timeout: Option<(u64, TimerCallback)>,
     actions: HaltActions,
 ) -> bool {
-    let rq = &*esdp.run_queue;
-    let local = esdp.local.as_deref();
-    rq.begin_halt(pid, code, timeout, actions, local)
+    esdp.run_queue.begin_halt(code, timeout, actions)
 }
 
 /// Cancel the exiting process's BIF timers by destroying its intrusive tree in place.
@@ -9036,16 +8962,24 @@ pub(crate) fn setup_bif_timer<T: Task>(
     )
     .map(|timer| timer.expect("setup_bif_timer runs on the caller's scheduler"))
 }
-/// Start a timer that runs `callback` (`erts_start_timer_callback`, erl_hl_timer.c).
-pub fn erts_start_timer_callback<T: Task>(
-    esdp: &ErtsSchedulerData<T>,
-    pid: Pid,
-    ms: u64,
-    callback: TimerCallback<T::Message>,
-) -> Result<(), Error> {
-    let rq = &*esdp.run_queue;
-    let local = esdp.local.as_deref();
-    rq.start_callback_timer(pid, ms, TimerPayload::Callback(pid, callback), local)
+/// `erts_start_timer_callback(tmo, callback, arg)`: `callback(arg)` runs on a scheduler
+/// thread once `ms` milliseconds have passed.
+// Port of erts/emulator/beam/erl_hl_timer.c:2718 (erts_start_timer_callback), OTP-29.1.1.
+/// The calling thread's scheduler data is `erts_get_scheduler_data()`; a dirty scheduler asks
+/// scheduler 1 to create the timer.
+pub fn erts_start_timer_callback<T: Task>(ms: u64, callback: TimerCallback, arg: usize) {
+    erts_get_scheduler_data::<T, _>(|esdp| {
+        esdp.run_queue.erts_start_timer_callback(ms, callback, arg)
+    })
+    .expect("erts_start_timer_callback runs on a scheduler thread");
+}
+
+/// The receiver of a BIF timer's message, whose BTM tree links the timer.
+fn payload_message_target<M>(payload: &TimerPayload<M>) -> Option<Pid> {
+    match payload {
+        TimerPayload::Message(target, _, _) => Some(*target),
+        _ => None,
+    }
 }
 /// Start a BIF timer of `pid` delivering to itself (`setup_bif_timer`, erl_hl_timer.c).
 pub(crate) fn setup_bif_timer_self<T: Task>(

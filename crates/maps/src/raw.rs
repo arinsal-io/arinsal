@@ -159,29 +159,34 @@ impl HamtCursor {
 /// The fixed sixteen-child output array in one `hashmap_merge` frame.
 // Port of erts/emulator/beam/erl_map.c:1467-1476 (HashmapMergePStackType), OTP-29.1.1.
 #[derive(Clone, Copy)]
-pub(crate) struct HamtChildren([u64; 16]);
+pub(crate) struct HamtChildren([std::mem::MaybeUninit<u64>; 16]);
 
 impl HamtChildren {
     pub(crate) const fn new() -> Self {
-        Self([0; 16])
+        Self([const { std::mem::MaybeUninit::uninit() }; 16])
     }
 
     /// Store one child selected by the frame's pending bitmap.
     #[inline(always)]
-    pub(crate) fn write(&mut self, index: usize, value: u64) {
-        debug_assert!(index < self.0.len());
+    pub(crate) fn write(&mut self, index: &mut usize, value: u64) {
         // SAFETY: `hashmap_merge` consumes at most the sixteen bits in a HAMT bitmap, so
-        // every output index is within this frame's fixed child array.
-        unsafe { self.0.as_mut_ptr().add(index).write(value) };
+        // every output index is within this frame's fixed child array. erts' `ix++` shares this
+        // operation with the child store.
+        unsafe {
+            self.0
+                .as_mut_ptr()
+                .add(*index)
+                .write(std::mem::MaybeUninit::new(value));
+        }
+        *index += 1;
     }
 
     /// Borrow the initialized prefix copied into a newly allocated HAMT node.
     #[inline(always)]
     pub(crate) fn prefix(&self, len: usize) -> &[u64] {
-        debug_assert!(len <= self.0.len());
         // SAFETY: the merge loop writes every slot in the prefix before node allocation,
         // and the bitmap bounds `len` to the sixteen-element array.
-        unsafe { std::slice::from_raw_parts(self.0.as_ptr(), len) }
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast::<u64>(), len) }
     }
 }
 

@@ -475,7 +475,7 @@ fn halt(
     let timeout = timeout.map(|ms| {
         (
             ms,
-            Box::new(halt_flush_timeout_callback) as arinsal_sched::TimerCallback<Message>,
+            halt_flush_timeout_callback as arinsal_sched::TimerCallback,
         )
     });
     let _ = ctx.begin_halt_with_start(
@@ -567,7 +567,8 @@ fn combined_flush_timeout(option: Option<u32>) -> Option<u64> {
         .min()
 }
 
-fn halt_flush_timeout_callback(_ctx: &mut dyn arinsal_sched::TimerCallbackCtx<Message>) {
+/// `erts_halt_flush_timeout_callback(arg)`.
+fn halt_flush_timeout_callback(_arg: usize) {
     // Port of erts/emulator/beam/erl_init.c:2771 (flush-timeout exit), OTP-29.1.1.
     crate::erts_exit(255);
 }

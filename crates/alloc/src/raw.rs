@@ -106,35 +106,76 @@ impl NodeRef {
     }
 }
 
-/// The header of an aoff main block carrier, read through the carrier's address like
-/// `AOFF_Carrier_t` in erl_ao_firstfit_alloc.c: the carrier tree links carrier header to carrier
-/// header, and the chosen carrier's block tree root and size are fields of that header.
+/// A carrier of the calling allocator by its address: the `Carrier_t *` that erts reaches from a
+/// block header (`ABLK_TO_MBC`, `FBLK_TO_MBC`), from a carrier tree node or from its own carrier
+/// list, then dereferences for header fields, block headers, size footers and free block fields.
+///
+/// Port of the `Carrier_t` pointer use of erts/emulator/beam/erl_alloc_util.c, OTP-29.1.1.
 #[derive(Clone, Copy)]
-pub(crate) struct CarrierHeaderRef {
-    ptr: usize,
+pub(crate) struct CarrierRef {
+    start: usize,
 }
 
-impl CarrierHeaderRef {
-    /// The header of the carrier starting at `start`, without any check.
+impl CarrierRef {
+    /// The carrier starting at `start`, without any check.
     ///
     /// # Safety
     ///
-    /// `start` must be the first address of a live main block carrier of the calling allocator
-    /// whose header is longer than every offset passed to `word`, so each word read through the
-    /// result lies inside that carrier, and `start` must be word aligned. The carrier tree of the allocator links
-    /// only such carriers: a carrier is removed from the tree before it is released.
+    /// `start` must be the first address of a live carrier of the calling allocator, word
+    /// aligned, and the carrier must stay mapped while the result is used. Every address later
+    /// passed to `load` or `store` must be word aligned and lie inside that carrier: the allocator
+    /// derives them from the header words and size footers it wrote itself (block address plus
+    /// block size, minus a footer size) and from the links of its own free index.
     #[inline(always)]
     pub(crate) unsafe fn at(start: usize) -> Self {
-        Self { ptr: start }
+        Self { start }
     }
 
-    /// The word at byte offset `byte` of the header.
+    /// The address of the carrier (`Carrier_t *`).
     #[inline(always)]
-    pub(crate) fn word(self, byte: usize) -> usize {
-        // SAFETY: `at` requires that the whole header lie inside a live carrier and callers pass
-        // an offset inside the header; the carrier is not accessed from another thread while the
-        // allocator is borrowed.
-        unsafe { (self.ptr as *const usize).byte_add(byte).read() }
+    pub(crate) fn start(self) -> usize {
+        self.start
+    }
+
+    /// Whether `addr` is a word aligned address inside the carrier, for debug checks. Word 0 of
+    /// a carrier is its size with flag bits below the 8-byte alignment (`CARRIER_SZ`).
+    fn contains(self, addr: usize) -> bool {
+        let size = self.read(self.start) & !7;
+        addr.is_multiple_of(WORD_BYTES)
+            && addr >= self.start
+            && addr + WORD_BYTES <= self.start + size
+    }
+
+    /// The word at address `addr` of the carrier, as one plain load like the pointer
+    /// dereference of the C code.
+    #[inline(always)]
+    pub(crate) fn load(self, addr: usize) -> usize {
+        debug_assert!(
+            self.contains(addr),
+            "word {addr:#x} outside {:#x}",
+            self.start
+        );
+        self.read(addr)
+    }
+
+    #[inline(always)]
+    fn read(self, addr: usize) -> usize {
+        // SAFETY: `at` requires that `addr` be word aligned and inside the live carrier; the
+        // carrier's first word, its header word, is inside it too.
+        unsafe { (addr as *const usize).read() }
+    }
+
+    /// Stores `value` into the word at address `addr` of the carrier; see `load`.
+    #[inline(always)]
+    pub(crate) fn store(self, addr: usize, value: usize) {
+        debug_assert!(
+            self.contains(addr),
+            "word {addr:#x} outside {:#x}",
+            self.start
+        );
+        // SAFETY: as in `load`; the allocator owns its carriers exclusively while it is borrowed
+        // mutably, and every caller of `store` holds `&mut AllocUtil`.
+        unsafe { (addr as *mut usize).write(value) }
     }
 }
 

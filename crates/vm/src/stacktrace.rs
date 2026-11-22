@@ -7,9 +7,10 @@ use crate::{Process, VmError};
 use arinsal_bifs::{Class, ProcessHeapHandle};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{
-    Atom, ErtsCodeMfa, ExternalBinary, HeapAlloc, HeapReservation, MagicBin, Node, ProcessHeap,
-    TemporaryHeapFactory, Term, TermBuilder, TermKind, WritableBinary, from_owned, global_atoms,
-    to_owned,
+    Atom, ErtsCodeMfa, ExternalBinary, HeapAlloc, MagicBin, Node, ProcessHeap,
+    TemporaryHeapFactory, Term, TermBuilder, TermKind, WritableBinary, cons_at, from_owned,
+    global_atoms, neg_bignum_prefix_at, pos_bignum_prefix_at, release_halloc_tail, to_owned,
+    tuple2_at, tuple3_at, tuple4_at,
 };
 use std::sync::{Arc, OnceLock};
 
@@ -166,27 +167,11 @@ struct StackTraceFields<'a> {
 }
 
 /// One bignum allocation laid out as `struct StackTrace` after its bignum header.
+#[cfg(test)]
 struct StackTrace;
 
+#[cfg(test)]
 impl StackTrace {
-    /// Port of `HAlloc` and `struct StackTrace` stores in beam_common.c:880-893.
-    fn reserve(
-        heap: &mut impl HeapAlloc,
-        max_depth: usize,
-        freason: u64,
-        pc: u64,
-        current: u64,
-    ) -> Term {
-        let digits = STACKTRACE_HEADER_WORDS + max_depth;
-        halloc(
-            TermBuilder::new(heap).pos_bignum_prefix(
-                digits,
-                [freason, pc, current, stacktrace_depth_word(0, max_depth)],
-            ),
-            "stacktrace",
-        )
-    }
-
     /// Port of `HAlloc` and `struct StackTrace` stores in beam_common.c:880-893.
     #[cfg(test)]
     fn allocate(heap: &mut impl HeapAlloc, fields: StackTraceFields<'_>) -> Result<Term, VmError> {
@@ -213,22 +198,6 @@ impl StackTrace {
                     .unwrap_or(0),
             })
             .map_err(|error| VmError::Unsupported(format!("stacktrace allocation {error:?}")))
-    }
-}
-
-/// The `ftrace` value stored by `save_stacktrace`: `{StackTrace, Args, ErrorInfo}`.
-struct Ftrace {
-    stack_trace: Term,
-    args: Term,
-    error_info: Term,
-}
-
-impl Ftrace {
-    fn allocate(self, heap: &mut impl HeapAlloc) -> Term {
-        halloc(
-            TermBuilder::new(heap).tuple3(self.stack_trace, self.args, self.error_info),
-            "ftrace tuple",
-        )
     }
 }
 
@@ -360,11 +329,13 @@ pub(super) enum TopFrame {
 // Port of erts/emulator/beam/beam_common.c:1186 (make_arglist), OTP-29.1.1.
 pub(crate) fn make_arglist(p: &mut Process, registers: &[Term], arity: usize) -> Term {
     let values = &registers[..arity.min(registers.len())];
-    let mut heap = TraceHeap::new(&mut p.heap);
-    halloc(
-        TermBuilder::new(&mut heap).list_from_slice(values),
-        "make_arglist",
-    )
+    let mut hp = p.heap.alloc_halloc(values.len() * 2);
+    let mut args = Term::NIL;
+    for value in values.iter().rev() {
+        args = cons_at(hp, *value, args);
+        hp = hp.wrapping_add(2);
+    }
+    args
 }
 
 /// Port of erts/emulator/beam/beam_common.c:782 (gather_stacktrace), OTP-29.1.1.
@@ -462,6 +433,13 @@ pub(super) fn save_stacktrace(
     }
     let max_depth = crate::erl_init::erts_backtrace_depth().saturating_sub(1);
     let freason = p.heap.abi.exc.freason;
+    let digits = STACKTRACE_HEADER_WORDS + max_depth;
+    let stack_start = p.heap.alloc_halloc(digits + 1);
+    let stack_trace = pos_bignum_prefix_at(
+        stack_start,
+        digits,
+        [freason, 0, 0, stacktrace_depth_word(0, max_depth)],
+    );
     let mut error_info = Term::NON_VALUE;
     let mut s_pc = pc as u64;
     let mut s_current = p.heap.abi.current as u64;
@@ -507,19 +485,21 @@ pub(super) fn save_stacktrace(
         error_info = crate::native_hooks::from_raw(p.heap.abi.exc.fvalue);
     }
 
-    let (stack_trace, ftrace) = {
-        let mut heap = TraceHeap::new(&mut p.heap);
-        let stack_trace = StackTrace::reserve(&mut heap, max_depth, freason, s_pc, s_current);
-        let error_info = package_error_info(&mut heap, error_info);
-        let ftrace = Ftrace {
-            stack_trace,
-            args,
-            error_info,
-        }
-        .allocate(&mut heap);
-        (stack_trace, ftrace)
+    let package_words = 4 + if error_info.is_non_value() { 0 } else { 5 };
+    let mut hp = p.heap.alloc_halloc(package_words);
+    let error_info = if error_info.is_non_value() {
+        Term::NIL
+    } else {
+        let entry = tuple2_at(hp, Term::atom(trace_atoms().error_info), error_info);
+        hp = hp.wrapping_add(3);
+        let list = cons_at(hp, entry, Term::NIL);
+        hp = hp.wrapping_add(2);
+        list
     };
+    let ftrace = tuple3_at(hp, stack_trace, args, error_info);
     stack_trace.with_bignum_digits_mut(|digits| {
+        digits[1] = s_pc;
+        digits[2] = s_current;
         let mut depth = 0usize;
         if let Some(pc) = first_trace {
             digits[STACKTRACE_HEADER_WORDS] = pc;
@@ -563,20 +543,6 @@ fn bif_format_error_info(p: &mut Process, format_module: Atom) -> Term {
             "BIF error_info map",
         )
     }
-}
-
-fn package_error_info(heap: &mut impl HeapAlloc, error_info: Term) -> Term {
-    if error_info.is_non_value() {
-        return Term::NIL;
-    }
-    let entry = halloc(
-        TermBuilder::new(heap).tuple(&[Term::atom(trace_atoms().error_info), error_info]),
-        "error_info tuple",
-    );
-    halloc(
-        TermBuilder::new(heap).cons(entry, Term::NIL),
-        "error_info list",
-    )
 }
 
 /// Convert a live `TopFrame` into erts' `save_stacktrace` arguments.
@@ -738,48 +704,42 @@ pub(super) fn raise_3_store(p: &mut Process, reason: u64, stacktrace: Term) -> O
     // `sz` is the `struct StackTrace` through `trace` (bignum header + four fields).
     const SZ: usize = 1 + STACKTRACE_HEADER_WORDS;
     let alloc_size = SZ + 4 + 8 * (cnt + 1);
-    let ftrace = {
-        let mut hp = halloc(HeapReservation::new(&mut p.heap, alloc_size), "raise_3");
-        let mut builder = TermBuilder::new(&mut hp);
-        let s =
-            halloc(
-                builder.neg_bignum_fill(STACKTRACE_HEADER_WORDS, |index| {
-                    if index == 0 { reason } else { 0 }
-                }),
-                "raised stacktrace",
-            );
-        if must_copy {
-            let mut last: Option<Cons<'_>> = None;
-            let mut l = stacktrace;
-            for _ in 0..depth {
-                let cons = Cons::try_from(l).ok()?;
-                let t0 = cons.head();
-                let tp = Tuple::try_from(t0).ok()?;
-                let arity = tp.arity();
-                let t = if arity == 2 {
-                    halloc(
-                        builder.tuple3(tp.get(0)?, tp.get(1)?, Term::NIL),
-                        "raise {Fun,Args,[]}",
-                    )
-                } else if arity == 3 && tp.get(0).is_some_and(|term| term.as_atom().is_some()) {
-                    halloc(
-                        builder.tuple(&[tp.get(0)?, tp.get(1)?, tp.get(2)?, Term::NIL]),
-                        "raise {M,F,A,[]}",
-                    )
-                } else {
-                    t0
-                };
-                let cell = halloc(builder.cons(t, Term::NIL), "raise cons");
-                match last {
-                    None => args = cell,
-                    Some(prev) => prev.set_tail(cell),
-                }
-                last = Cons::try_from(cell).ok();
-                l = cons.tail();
+    let mut hp = p.heap.alloc_halloc(alloc_size);
+    let hp_end = hp.wrapping_add(alloc_size);
+    let stack = neg_bignum_prefix_at(hp, STACKTRACE_HEADER_WORDS, [reason, 0, 0, 0]);
+    hp = hp.wrapping_add(SZ);
+    if must_copy {
+        let mut last: Option<Cons<'_>> = None;
+        let mut l = stacktrace;
+        for _ in 0..depth {
+            let cons = Cons::try_from(l).ok()?;
+            let original = cons.head();
+            let tp = Tuple::try_from(original).ok()?;
+            let arity = tp.arity();
+            let frame = if arity == 2 {
+                let frame = tuple3_at(hp, tp.get(0)?, tp.get(1)?, Term::NIL);
+                hp = hp.wrapping_add(4);
+                frame
+            } else if arity == 3 && tp.get(0).is_some_and(|term| term.as_atom().is_some()) {
+                let frame = tuple4_at(hp, tp.get(0)?, tp.get(1)?, tp.get(2)?, Term::NIL);
+                hp = hp.wrapping_add(5);
+                frame
+            } else {
+                original
+            };
+            let cell = cons_at(hp, frame, Term::NIL);
+            hp = hp.wrapping_add(2);
+            match last {
+                None => args = cell,
+                Some(prev) => prev.set_tail(cell),
             }
+            last = Cons::try_from(cell).ok();
+            l = cons.tail();
         }
-        halloc(builder.tuple3(s, args, Term::NIL), "raise ftrace")
-    };
+    }
+    let ftrace = tuple3_at(hp, stack, args, Term::NIL);
+    hp = hp.wrapping_add(4);
+    release_halloc_tail(&mut p.heap, hp_end, hp);
     p.heap.abi.ftrace = crate::native_hooks::raw(ftrace);
     Some(ftrace)
 }
@@ -945,52 +905,35 @@ fn trace_atoms() -> &'static TraceAtoms {
 
 /// `FunctionInfo` filled by `erts_lookup_function_info` / `erts_set_current_function`.
 // Port of erts/emulator/beam/global.h:964-973 (`FunctionInfo`), OTP-29.1.1.
-struct FunctionInfo {
-    module: Term,
-    function: Term,
-    arity: usize,
-    needed: usize,
-    loc: Option<(Term, u64)>,
-    present: bool,
+pub(crate) struct FunctionInfo {
+    pub(crate) module: Term,
+    pub(crate) function: Term,
+    pub(crate) arity: usize,
+    pub(crate) needed: usize,
+    /// Encoded file and line fields from `FunctionInfo.loc`; zero means no location.
+    pub(crate) loc: u32,
+    pub(crate) file: Term,
+    pub(crate) present: bool,
 }
 
 impl FunctionInfo {
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             module: Term::NIL,
             function: Term::NIL,
             arity: 0,
             needed: 5,
-            loc: None,
+            loc: 0,
+            file: Term::NIL,
             present: false,
         }
     }
 }
 
-fn lookup_function_info(p: &Process, pc: usize) -> FunctionInfo {
-    if pc == 0 {
-        return FunctionInfo::empty();
-    }
-    let frame = if let Some(runtime) = p.runtime {
-        runtime
-            .code_indexes()
-            .with_active_code_ranges(|ranges, hint| {
-                crate::native_bridge::stack_frame_in(Some((ranges, hint)), pc)
-            })
-    } else {
-        crate::native_bridge::stack_frame_in(None, pc)
-    };
-    match frame {
-        Some(frame) => FunctionInfo {
-            module: Term::atom(frame.module_atom),
-            function: Term::atom(frame.function_atom),
-            arity: usize::from(frame.arity),
-            needed: if frame.location.is_some() { 15 } else { 5 },
-            loc: frame.location,
-            present: true,
-        },
-        None => FunctionInfo::empty(),
-    }
+fn lookup_function_info(pc: usize) -> FunctionInfo {
+    let mut info = FunctionInfo::empty();
+    crate::native_bridge::stacktrace_frame_in(pc, &mut info);
+    info
 }
 
 /// Port of erts/emulator/beam/beam_ranges.c:288 (`erts_set_current_function`), OTP-29.1.1.
@@ -1004,7 +947,8 @@ fn erts_set_current_function(mfa: *const ErtsCodeMfa) -> FunctionInfo {
         function: crate::native_hooks::from_raw(mfa.function),
         arity: mfa.arity,
         needed: 5,
-        loc: None,
+        loc: 0,
+        file: Term::NIL,
         present: true,
     }
 }
@@ -1018,7 +962,8 @@ fn initial_function(p: &Process) -> FunctionInfo {
         function: Term::atom(function),
         arity: usize::from(arity),
         needed: 5,
-        loc: None,
+        loc: 0,
+        file: Term::NIL,
         present: true,
     }
 }
@@ -1028,33 +973,31 @@ fn erts_build_mfa_item(
     heap: &mut impl HeapAlloc,
     fi: &FunctionInfo,
     args: Term,
-    mut loc: Term,
+    location_tail: Term,
+    stack_tail: Term,
 ) -> Result<Term, VmError> {
     let atoms = trace_atoms();
-    let mut builder = TermBuilder::new(heap);
-    if let Some((file, line)) = fi.loc {
-        let line_term = Term::small(line as i64)
-            .ok_or_else(|| VmError::Unsupported("source line number".into()))?;
-        let line_tuple = builder
-            .tuple(&[Term::atom(atoms.line), line_term])
-            .map_err(|error| VmError::Unsupported(format!("stack line {error:?}")))?;
-        loc = builder
-            .cons(line_tuple, loc)
-            .map_err(|error| VmError::Unsupported(format!("stack line {error:?}")))?;
-        let file_tuple = builder
-            .tuple(&[Term::atom(atoms.file), file])
-            .map_err(|error| VmError::Unsupported(format!("stack file {error:?}")))?;
-        loc = builder
-            .cons(file_tuple, loc)
-            .map_err(|error| VmError::Unsupported(format!("stack file {error:?}")))?;
-    }
+    let location = (fi.loc != 0).then_some(arinsal_term::MfaLocation {
+        file_atom: Term::atom(atoms.file),
+        file: fi.file,
+        line_atom: Term::atom(atoms.line),
+        line: Term::small(i64::from(fi.loc & 0x00ff_ffff))
+            .expect("line number fits a small integer"),
+    });
     let arity_or_args = if matches!(args.classify(), TermKind::List | TermKind::Nil) {
         args
     } else {
         Term::small(fi.arity as i64).ok_or_else(|| VmError::Unsupported("function arity".into()))?
     };
-    builder
-        .tuple(&[fi.module, fi.function, arity_or_args, loc])
+    TermBuilder::new(heap)
+        .cons_mfa_frame(
+            fi.module,
+            fi.function,
+            arity_or_args,
+            location,
+            location_tail,
+            stack_tail,
+        )
         .map_err(|error| VmError::Unsupported(format!("stack frame {error:?}")))
 }
 
@@ -1089,9 +1032,9 @@ pub(super) fn build_stacktrace(p: &mut Process, exc: Term) -> Result<Term, VmErr
         return Ok(Term::NIL);
     };
     let mut fi = if pc != 0 {
-        lookup_function_info(p, pc)
+        lookup_function_info(pc)
     } else if is_function_clause(freason) {
-        lookup_function_info(p, erts_codemfa_to_code(current))
+        lookup_function_info(erts_codemfa_to_code(current))
     } else {
         erts_set_current_function(current)
     };
@@ -1106,7 +1049,7 @@ pub(super) fn build_stacktrace(p: &mut Process, exc: Term) -> Result<Term, VmErr
     let mut stk = crate::raw::tmp::TmpBuf::with_capacity(depth);
     let mut heap_size = if fi.present { fi.needed + 2 } else { 0 };
     for index in 0..depth {
-        let info = lookup_function_info(p, trace.get(index) as usize);
+        let info = lookup_function_info(trace.get(index) as usize);
         if info.present {
             heap_size += info.needed + 2;
             stk.push(info);
@@ -1116,10 +1059,7 @@ pub(super) fn build_stacktrace(p: &mut Process, exc: Term) -> Result<Term, VmErr
     // `erts_build_mfa_item(stkp, hp, am_true, &mfa, NIL)` and its `CONS`, one frame at a time.
     let mut res = cons_process_info_frames(&mut heap, stk.as_slice(), Term::NIL)?;
     if fi.present {
-        let mfa = erts_build_mfa_item(&mut heap, &fi, args, error_info)?;
-        res = TermBuilder::new(&mut heap)
-            .cons(mfa, res)
-            .map_err(|error| VmError::Unsupported(format!("stacktrace {error:?}")))?;
+        res = erts_build_mfa_item(&mut heap, &fi, args, error_info, res)?;
     }
     Ok(res)
 }
@@ -1145,7 +1085,7 @@ fn erts_build_stacktrace(
     let mut stk = crate::raw::tmp::TmpBuf::with_capacity(depth);
     let mut heap_size = 3;
     for &pc in &trace.as_slice()[..depth] {
-        let info = lookup_function_info(p, pc as usize);
+        let info = lookup_function_info(pc as usize);
         if info.present {
             heap_size += info.needed + 2;
             stk.push(info);
@@ -1162,11 +1102,12 @@ fn erts_build_stacktrace(
                 .map_err(|error| {
                 VmError::Unsupported(format!("stacktrace allocation: {error:?}"))
             })?;
-            let location = info.loc.map(|(file, number)| arinsal_term::MfaLocation {
+            let location = (info.loc != 0).then_some(arinsal_term::MfaLocation {
                 file_atom: Term::atom(trace_atoms().file),
-                file,
+                file: info.file,
                 line_atom: Term::atom(trace_atoms().line),
-                line: Term::small(number as i64).expect("source line is a small"),
+                line: Term::small(i64::from(info.loc & 0x00ff_ffff))
+                    .expect("line number fits a small integer"),
             });
             list = TermBuilder::new(&mut block)
                 .cons_mfa_frame(
@@ -1174,6 +1115,7 @@ fn erts_build_stacktrace(
                     info.function,
                     Term::small(info.arity as i64).expect("arity is small"),
                     location,
+                    Term::NIL,
                     list,
                 )
                 .map_err(|error| VmError::Unsupported(format!("stacktrace {error:?}")))?;
@@ -1197,11 +1139,12 @@ fn cons_process_info_frames(
     let line_atom = Term::atom(trace_atoms().line);
     let mut builder = TermBuilder::new(heap);
     for info in stk.iter().rev() {
-        let location = info.loc.map(|(file, number)| arinsal_term::MfaLocation {
+        let location = (info.loc != 0).then_some(arinsal_term::MfaLocation {
             file_atom,
-            file,
+            file: info.file,
             line_atom,
-            line: Term::small(number as i64).expect("source line is a small"),
+            line: Term::small(i64::from(info.loc & 0x00ff_ffff))
+                .expect("line number fits a small integer"),
         });
         list = builder
             .cons_mfa_frame(
@@ -1209,6 +1152,7 @@ fn cons_process_info_frames(
                 info.function,
                 Term::small(info.arity as i64).expect("arity is small"),
                 location,
+                Term::NIL,
                 list,
             )
             .map_err(|error| VmError::Unsupported(format!("stacktrace {error:?}")))?;
@@ -1301,12 +1245,12 @@ mod tests {
         });
         assert!(layout_matches);
 
-        let ftrace = Ftrace {
-            stack_trace: trace,
-            args: Term::small(7).unwrap(),
-            error_info: Term::NIL,
-        }
-        .allocate(&mut heap);
+        let ftrace = tuple3_at(
+            heap.alloc(4).unwrap(),
+            trace,
+            Term::small(7).unwrap(),
+            Term::NIL,
+        );
         let owned = to_owned(ftrace).unwrap();
         assert!(matches!(&owned, OwnedTerm::Tuple(fields)
             if fields.len() == 3 && matches!(fields.first(), Some(OwnedTerm::BigInt(_)))));

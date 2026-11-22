@@ -20,8 +20,8 @@ pub(crate) use raw::BifTimerYieldCursor;
 pub use raw::BifTimerYieldState;
 use raw::BtmTree;
 pub use raw::PortTimerReceiver;
-pub(crate) use raw::with_scheduler_timer_service;
 pub(crate) use raw::{BifTimerOwner, BifTimerTree};
+pub(crate) use raw::{TimerWalk, with_scheduler_timer_service};
 
 const NIL: u32 = u32::MAX;
 
@@ -493,8 +493,9 @@ pub(crate) enum TimerPayload<M> {
     Message(Pid, M, bool),
     ResolvedMessage(Arc<dyn Fn() -> Option<Pid> + Send + Sync>, M, bool),
     Wake(Pid),
-    /// Runtime callback owned by a process (erts `erts_start_timer_callback`).
-    Callback(Pid, crate::TimerCallback<M>),
+    /// `ERTS_TMR_CALLBACK`: `head.receiver.callback` called with `head.u.arg`
+    /// (`erts_start_timer_callback`).
+    Callback(crate::TimerCallback, usize),
     /// A port timeout's `ErtsTmrHead` carries its receiver pointer separately.
     Port,
     /// The aux work timer (`start_aux_work_timer`): its callback is `aux_work_timeout`.

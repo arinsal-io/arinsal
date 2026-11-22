@@ -1,28 +1,26 @@
 //! Safe syscall adapter for the ERTS poll API.
 //!
 //! The event state and one-shot policy live in `check_io`; Linux poll uses epoll,
-//! other Unix targets use mio, and the fallback set is the nkp `ErtsPollSet` from `erl_poll.c`.
+//! macOS poll uses kqueue, and the fallback set is the nkp `ErtsPollSet` from `erl_poll.c`.
 
 mod raw;
 
-#[cfg(not(target_os = "linux"))]
-use mio::unix::SourceFd;
-#[cfg(not(target_os = "linux"))]
-use mio::{Events, Interest, Poll, Registry, Token, Waker};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use rustix::buffer::spare_capacity;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use rustix::event::Timespec;
 #[cfg(target_os = "linux")]
 use rustix::event::epoll;
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+use rustix::event::kqueue;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use rustix::fd::OwnedFd;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use rustix::io::{Errno, read as read_fd, write as write_fd};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use rustix::pipe::{PipeFlags, pipe_with};
 use std::io;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;
 use std::os::fd::RawFd;
 use std::time::Duration;
@@ -67,10 +65,8 @@ pub(crate) struct ErtsPollSet {
 pub(crate) struct PollWaitBuffer {
     #[cfg(target_os = "linux")]
     events: Vec<epoll::Event>,
-    #[cfg(not(target_os = "linux"))]
-    poll: Poll,
-    #[cfg(not(target_os = "linux"))]
-    events: Events,
+    #[cfg(target_os = "macos")]
+    events: Vec<kqueue::Event>,
 }
 
 /// Initialize the `select(2)` fallback pollset before the I/O threads start.
@@ -88,17 +84,21 @@ pub(crate) fn erts_poll_control_flbk(fd: RawFd, op: ErtsPollOp, events: u32) -> 
     }
 }
 
-#[cfg(target_os = "linux")]
 struct PollControl {
+    #[cfg(target_os = "linux")]
     epoll: OwnedFd,
+    #[cfg(target_os = "linux")]
     wake_read: OwnedFd,
+    #[cfg(target_os = "linux")]
     wake_write: OwnedFd,
-}
-
-#[cfg(not(target_os = "linux"))]
-struct PollControl {
-    registry: Registry,
-    waker: Waker,
+    #[cfg(target_os = "macos")]
+    kqueue: OwnedFd,
+    #[cfg(target_os = "macos")]
+    wake_read: Option<OwnedFd>,
+    #[cfg(target_os = "macos")]
+    wake_write: Option<OwnedFd>,
+    #[cfg(target_os = "macos")]
+    oneshot: bool,
 }
 
 const EVENT_CAPACITY: usize = 512;
@@ -117,9 +117,10 @@ pub(crate) fn erts_poll_max_fds() -> usize {
 
 /// Initialize a poll set and its thread-owned result buffer.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_init), OTP-29.1.1.
-pub(crate) fn erts_poll_init() -> io::Result<(ErtsPollSet, PollWaitBuffer)> {
+pub(crate) fn erts_poll_init(id: i32) -> io::Result<(ErtsPollSet, PollWaitBuffer)> {
     #[cfg(target_os = "linux")]
     {
+        let _ = id;
         // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_create_pollset /
         // concurrent_update_pollset): the
         // Linux poll set uses level-triggered EPOLLONESHOT and explicitly re-arms each fd.
@@ -144,18 +145,36 @@ pub(crate) fn erts_poll_init() -> io::Result<(ErtsPollSet, PollWaitBuffer)> {
         ))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        let poll = Poll::new()?;
-        let registry = poll.registry().try_clone()?;
-        let waker = Waker::new(&registry, Token(WAKE_TOKEN))?;
+        // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_create_pollset): ordinary sets
+        // have nonnegative IDs, while the scheduler set uses -1 and owns the wakeup pipe.
+        let kqueue = kqueue::kqueue()?;
+        let (wake_read, wake_write) = if id < 0 {
+            let (read, write) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?;
+            (Some(read), Some(write))
+        } else {
+            (None, None)
+        };
+        let control = PollControl {
+            kqueue,
+            wake_read,
+            wake_write,
+            oneshot: id != -1,
+        };
+        let pollset = ErtsPollSet { control };
+        if let Some(wake_read) = &pollset.control.wake_read {
+            erts_poll_control_inner(
+                &pollset,
+                wake_read.as_raw_fd(),
+                ErtsPollOp::Add,
+                ERTS_POLL_EV_IN,
+            )?;
+        }
         Ok((
-            ErtsPollSet {
-                control: PollControl { registry, waker },
-            },
+            pollset,
             PollWaitBuffer {
-                poll,
-                events: Events::with_capacity(EVENT_CAPACITY),
+                events: Vec::with_capacity(EVENT_CAPACITY),
             },
         ))
     }
@@ -163,10 +182,9 @@ pub(crate) fn erts_poll_init() -> io::Result<(ErtsPollSet, PollWaitBuffer)> {
 
 /// Apply `op` directly to the shared native poll set from the calling thread.
 ///
-/// Linux uses the same level-triggered `EPOLLONESHOT` operations as OTP, so a rearm reports
-/// readiness that remained pending after the previous callback. Other Unix targets retain the
-/// native Mio registration path. Successful control changes interrupt the poll thread, matching
-/// the `wake_poller` path in ERTS.
+/// Linux uses the same level-triggered `EPOLLONESHOT` operations as OTP. macOS uses paired
+/// kqueue read/write filters and `EV_DISPATCH` for normal pollsets. Successful control changes
+/// interrupt the poll thread, matching the `wake_poller` path in ERTS.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_control), OTP-29.1.1.
 pub(crate) fn erts_poll_control(
     pollset: &ErtsPollSet,
@@ -225,48 +243,10 @@ fn erts_poll_control_inner(
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
         let control = &pollset.control;
-        let token = fd_token(fd)?;
-        let mut source = SourceFd(&fd);
-        let interest = interest(events)?;
-        match op {
-            ErtsPollOp::Add => match interest {
-                Some(interest) => match control.registry.register(&mut source, token, interest) {
-                    Ok(()) => Ok(()),
-                    // kqueue EV_ADD also modifies an existing filter; epoll ADD is
-                    // only used for a new one. Preserve the common ERTS operation.
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        control.registry.reregister(&mut source, token, interest)
-                    }
-                    Err(error) => Err(error),
-                },
-                None => Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "cannot add a descriptor without interests",
-                )),
-            },
-            ErtsPollOp::Mod => match interest {
-                Some(interest) => match control.registry.reregister(&mut source, token, interest) {
-                    Ok(()) => Ok(()),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        control.registry.register(&mut source, token, interest)
-                    }
-                    Err(error) => Err(error),
-                },
-                None => match control.registry.deregister(&mut source) {
-                    Ok(()) => Ok(()),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                    Err(error) => Err(error),
-                },
-            },
-            ErtsPollOp::Del => match control.registry.deregister(&mut source) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error),
-            },
-        }
+        raw::kqueue_update(&control.kqueue, fd, op, events, control.oneshot)
     }
 }
 
@@ -335,37 +315,40 @@ pub(crate) fn erts_poll_wait(
         Ok(())
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = wait_buffer;
-        wait_buffer.poll.poll(&mut wait_buffer.events, timeout)?;
-        for event in &wait_buffer.events {
-            let token = event.token();
-            if token == Token(WAKE_TOKEN) {
-                results.push(ErtsPollEvent {
-                    fd: None,
-                    events: ERTS_POLL_EV_NONE,
-                    closed: false,
-                    error: false,
-                });
-                continue;
+        let timeout = timeout
+            .map(Timespec::try_from)
+            .transpose()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "poll timeout overflow"))?;
+        raw::kqueue_wait(
+            &pollset.control.kqueue,
+            &mut wait_buffer.events,
+            timeout.as_ref(),
+        )?;
+        for event in wait_buffer.events.drain(..) {
+            let fd = match event.filter() {
+                kqueue::EventFilter::Read(fd) | kqueue::EventFilter::Write(fd) => fd,
+                _ => continue,
+            };
+            if let Some(wake_read) = &pollset.control.wake_read {
+                if wake_read.as_raw_fd() == fd {
+                    drain_wake(wake_read)?;
+                    results.push(ErtsPollEvent {
+                        fd: None,
+                        events: ERTS_POLL_EV_NONE,
+                        closed: false,
+                        error: false,
+                    });
+                    continue;
+                }
             }
-            let fd = token_fd(token)?;
-            let mut flags = ERTS_POLL_EV_NONE;
-            if event.is_readable() {
-                flags |= ERTS_POLL_EV_IN;
-            }
-            if event.is_writable() {
-                flags |= ERTS_POLL_EV_OUT;
-            }
-            if event.is_error() || event.is_read_closed() || event.is_write_closed() {
-                flags |= ERTS_POLL_EV_ERR;
-            }
+            let event_flags = event.flags();
             results.push(ErtsPollEvent {
                 fd: Some(fd),
-                events: flags,
-                closed: event.is_read_closed() || event.is_write_closed(),
-                error: event.is_error(),
+                events: event.udata() as usize as u32,
+                closed: event_flags.contains(kqueue::EventFlags::EOF),
+                error: event_flags.contains(kqueue::EventFlags::ERROR),
             });
         }
         Ok(())
@@ -388,11 +371,23 @@ pub(crate) fn erts_poll_interrupt(pollset: &ErtsPollSet) -> io::Result<()> {
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    control.waker.wake()
+    #[cfg(target_os = "macos")]
+    {
+        let Some(wake_write) = &control.wake_write else {
+            return Ok(());
+        };
+        loop {
+            match write_fd(wake_write, &[1]) {
+                Ok(_) => return Ok(()),
+                Err(Errno::INTR) => continue,
+                Err(Errno::AGAIN) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn drain_wake(fd: &OwnedFd) -> io::Result<()> {
     let mut bytes = [0u8; 128];
     loop {
@@ -404,43 +399,6 @@ fn drain_wake(fd: &OwnedFd) -> io::Result<()> {
             Err(error) => return Err(error.into()),
         }
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn fd_token(fd: RawFd) -> io::Result<Token> {
-    let token = usize::try_from(fd)
-        .ok()
-        .and_then(|fd| fd.checked_add(1))
-        .filter(|token| *token != WAKE_TOKEN)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "descriptor token overflow"))?;
-    Ok(Token(token))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn token_fd(token: Token) -> io::Result<RawFd> {
-    token
-        .0
-        .checked_sub(1)
-        .and_then(|fd| i32::try_from(fd).ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid descriptor token"))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn interest(events: u32) -> io::Result<Option<Interest>> {
-    let readable = events & ERTS_POLL_EV_IN != 0;
-    let writable = events & ERTS_POLL_EV_OUT != 0;
-    Ok(match (readable, writable) {
-        (true, true) => Some(Interest::READABLE.add(Interest::WRITABLE)),
-        (true, false) => Some(Interest::READABLE),
-        (false, true) => Some(Interest::WRITABLE),
-        (false, false) if events & !(ERTS_POLL_EV_ERR | ERTS_POLL_EV_NVAL) == 0 => None,
-        (false, false) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unsupported ERTS poll events",
-            ));
-        }
-    })
 }
 
 /// `erts_poll_wait` on the fallback pollset: wait up to `timeout` (`None` waits for an event
