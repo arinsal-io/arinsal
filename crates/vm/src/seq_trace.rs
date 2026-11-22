@@ -1,4 +1,6 @@
-//! Sequential trace tokens carried with ordinary process messages.
+//! Port of erts/emulator/beam/erl_trace.c and erl_bif_trace.c sequential tracing state.
+//!
+//! Sequential trace tokens are carried with ordinary process messages.
 
 use crate::process::Message;
 use crate::{Process, VmError};
@@ -6,7 +8,6 @@ use arinsal_etf::OwnedTerm;
 use arinsal_sched::{Pid, RunCtx};
 use arinsal_term::{Term, TermBuilder, from_owned, to_owned};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 const SEND: u64 = 1;
 const RECEIVE: u64 = 2;
@@ -66,14 +67,6 @@ pub(crate) fn has_token(process: &Process) -> bool {
 fn epoch() -> &'static AtomicU64 {
     static EPOCH: AtomicU64 = AtomicU64::new(0);
     &EPOCH
-}
-fn unique() -> &'static AtomicU64 {
-    static UNIQUE: AtomicU64 = AtomicU64::new(0);
-    &UNIQUE
-}
-fn tracer() -> &'static Mutex<OwnedTerm> {
-    static TRACER: OnceLock<Mutex<OwnedTerm>> = OnceLock::new();
-    TRACER.get_or_init(|| Mutex::new(OwnedTerm::atom("false")))
 }
 fn badarg() -> VmError {
     VmError::Trap(crate::exceptions::Trap::error(Term::atom(
@@ -135,8 +128,8 @@ fn put(process: &mut Process, value: Option<Token>) {
 /// port tracer that is dead, or is the tracee itself, discards. A module tracer is asked when
 /// the event is delivered. `None` means no system tracer is set.
 fn tracer_enabled(process: &Process, tracee: Pid) -> Option<bool> {
-    let tracer = tracer().lock().unwrap().clone();
-    match tracer {
+    let tracer = crate::erl_trace::get_system_seq_tracer()?;
+    match tracer.as_ref() {
         OwnedTerm::Pid { .. } => {
             let pid = to_pid_term(&tracer)?;
             Some(
@@ -178,7 +171,7 @@ fn update_serial(process: &mut Process, pid: Pid) -> Option<Token> {
     Some(token)
 }
 
-// Port of erts/emulator/beam/erl_trace.c:449-489 (system sequential tracer), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_trace.c (`erts_set_system_seq_tracer`), OTP-29.1.1.
 pub(crate) fn set_system_tracer(process: &mut Process, value: Term) -> Result<Term, VmError> {
     let module_state = if value.classify() == arinsal_term::TermKind::Tuple {
         let (module, _) = crate::natives::proc::tuple2(value).ok_or_else(badarg)?;
@@ -210,12 +203,12 @@ pub(crate) fn set_system_tracer(process: &mut Process, value: Term) -> Result<Te
         return Err(badarg());
     }
     let next = if value == Term::atom(arinsal_term::atoms::FALSE) {
-        OwnedTerm::atom("false")
+        None
     } else {
-        to_owned(value).map_err(|_| badarg())?
+        Some(std::sync::Arc::new(to_owned(value).map_err(|_| badarg())?))
     };
-    let mut current = tracer().lock().unwrap();
-    let old = std::mem::replace(&mut *current, next);
+    let old = crate::erl_trace::set_system_seq_tracer(next)
+        .map_or_else(|| OwnedTerm::atom("false"), |tracer| (*tracer).clone());
     from_owned(
         &old,
         &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
@@ -223,8 +216,10 @@ pub(crate) fn set_system_tracer(process: &mut Process, value: Term) -> Result<Te
     .map_err(|e| VmError::Unsupported(format!("seq tracer: {e:?}")))
 }
 
+// Port of erts/emulator/beam/erl_trace.c (`erts_get_system_seq_tracer`), OTP-29.1.1.
 pub(crate) fn system_tracer_info(process: &mut Process) -> Result<Term, VmError> {
-    let value = tracer().lock().unwrap().clone();
+    let value = crate::erl_trace::get_system_seq_tracer()
+        .map_or_else(|| OwnedTerm::atom("false"), |tracer| (*tracer).clone());
     let value = from_owned(
         &value,
         &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
@@ -602,7 +597,9 @@ fn emit(
     if tracer_enabled(process, tracee) == Some(false) {
         return;
     }
-    let target = tracer().lock().unwrap().clone();
+    let Some(target) = crate::erl_trace::get_system_seq_tracer() else {
+        return;
+    };
     let mut scratch = arinsal_term::VecHeap::new();
     let Some(target_term) = from_owned(&target, &mut scratch).ok() else {
         return;
@@ -642,39 +639,11 @@ fn emit(
         return;
     };
     values[1] = label;
-    if token.flags & TIMESTAMP != 0 {
-        let micros = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros();
-        let stamp = [
-            micros / 1_000_000 / 1_000_000,
-            micros / 1_000_000 % 1_000_000,
-            micros % 1_000_000,
-        ]
-        .map(|n| Term::small(n as i64).unwrap_or(Term::NIL));
-        if let Ok(stamp) = TermBuilder::new(&mut scratch).tuple(&stamp) {
-            values.push(stamp);
-        }
-    } else if token.flags & STRICT_MONOTONIC != 0 {
-        static START: OnceLock<std::time::Instant> = OnceLock::new();
-        let nanos = START
-            .get_or_init(std::time::Instant::now)
-            .elapsed()
-            .as_nanos();
-        let time = Term::small(i64::try_from(nanos).unwrap_or(i64::MAX)).unwrap_or(Term::NIL);
-        let serial =
-            Term::small(unique().fetch_add(1, Ordering::Relaxed) as i64).unwrap_or(Term::NIL);
-        if let Ok(stamp) = TermBuilder::new(&mut scratch).tuple(&[time, serial]) {
-            values.push(stamp);
-        }
-    } else if token.flags & MONOTONIC != 0 {
-        static START: OnceLock<std::time::Instant> = OnceLock::new();
-        let nanos = START
-            .get_or_init(std::time::Instant::now)
-            .elapsed()
-            .as_nanos();
-        values.push(Term::small(i64::try_from(nanos).unwrap_or(i64::MAX)).unwrap_or(Term::NIL));
+    if token.flags & (TIMESTAMP | STRICT_MONOTONIC | MONOTONIC) != 0 {
+        let Some(timestamp) = trace_timestamp(&mut scratch, token.flags) else {
+            return;
+        };
+        values.push(timestamp);
     }
     let Ok(event) = TermBuilder::new(&mut scratch).tuple(&values) else {
         return;
@@ -691,7 +660,7 @@ fn emit(
         }
     } else if target_term.as_port().is_some() {
         let _ = crate::port::trace_command(process, target_term, event);
-    } else if let OwnedTerm::Tuple(parts) = &target
+    } else if let OwnedTerm::Tuple(parts) = &*target
         && parts.len() == 2
         && let OwnedTerm::Atom(module) = &parts[0]
         && let Some(state) = from_owned(&parts[1], &mut scratch).ok()
@@ -741,6 +710,34 @@ fn emit(
             &[tag, state, label, detail, opts],
         );
     }
+}
+
+/// Capture the timestamp used by erts trace message construction.
+// Port of erts/emulator/beam/erl_trace.c (`take_timestamp`, `write_timestamp`), OTP-29.1.1.
+fn trace_timestamp(heap: &mut arinsal_term::VecHeap, flags: u64) -> Option<Term> {
+    if flags & TIMESTAMP != 0 {
+        let micros = arinsal_sched::erl_time_sup::next_now_micros()?;
+        let seconds = micros.div_euclid(1_000_000);
+        let stamp = [
+            seconds.div_euclid(1_000_000),
+            seconds.rem_euclid(1_000_000),
+            micros.rem_euclid(1_000_000),
+        ]
+        .map(Term::small);
+        let stamp = [stamp[0]?, stamp[1]?, stamp[2]?];
+        return TermBuilder::new(heap).tuple(&stamp).ok();
+    }
+
+    let monotonic = TermBuilder::new(heap)
+        .int_from_i128(arinsal_sched::erl_time_sup::monotonic_time_nanos())
+        .ok()?;
+    if flags & STRICT_MONOTONIC != 0 {
+        let unique = TermBuilder::new(heap)
+            .int_from_i128(arinsal_sched::unique::next_unique_monotonic())
+            .ok()?;
+        return TermBuilder::new(heap).tuple(&[monotonic, unique]).ok();
+    }
+    Some(monotonic)
 }
 
 /// A working copy of a process's sequential trace state, for code that sets components
@@ -977,14 +974,9 @@ pub(crate) fn print(
 mod tests {
     use super::*;
     use arinsal_difftest::{CallResult, RefErl};
-    fn test_lock() -> &'static Mutex<()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        &LOCK
-    }
 
     #[test]
     fn seq_trace_label_flags_and_serial_are_mutable() {
-        let _guard = test_lock().lock().unwrap();
         let mut process = Process::new();
         let pid = Pid::new(8101, 1);
         let label = Term::small(99).unwrap();
@@ -1008,7 +1000,6 @@ mod tests {
 
     #[test]
     fn seq_trace_reset_clears_active_tokens() {
-        let _guard = test_lock().lock().unwrap();
         let mut process = Process::new();
         let pid = Pid::new(8102, 1);
         set_component(
@@ -1025,7 +1016,6 @@ mod tests {
 
     #[test]
     fn seq_trace_three_process_chain_matches_otp() {
-        let _guard = test_lock().lock().unwrap();
         let Ok(reference) = RefErl::start() else {
             eprintln!("erl unavailable; skipping sequential trace differential test");
             return;
@@ -1058,8 +1048,65 @@ msg_tag(Tag) -> Tag."#;
     }
 
     #[test]
+    fn seq_trace_timestamps_use_runtime_clock_match_otp() {
+        let Ok(reference) = RefErl::start() else {
+            eprintln!("erl unavailable; skipping sequential trace timestamp differential test");
+            return;
+        };
+        let source = r#"-module(seq_trace_timestamps). -export([run/0]).
+run() ->
+  Parent=self(), Tracer=spawn(fun() -> tracer(Parent) end),
+  seq_trace:set_system_tracer(Tracer), seq_trace:set_token(label,1),
+  Result={check(timestamp),check(monotonic_timestamp),check(strict_monotonic_timestamp)},
+  seq_trace:set_system_tracer(false), Tracer ! stop, Result.
+tracer(Parent) ->
+  receive
+    {seq_trace,1,{print,_,_,_,Mode},Stamp} ->
+      Parent ! {seq_trace_stamp,Mode,Stamp}, tracer(Parent);
+    stop -> ok
+  end.
+clear_timestamps() ->
+  seq_trace:set_token(timestamp,false),
+  seq_trace:set_token(monotonic_timestamp,false),
+  seq_trace:set_token(strict_monotonic_timestamp,false).
+check(timestamp) ->
+  clear_timestamps(), seq_trace:set_token(timestamp,true),
+  ok=seq_trace:print(timestamp),
+  receive
+    {seq_trace_stamp,timestamp,{Mega,Seconds,Micros}} ->
+      is_integer(Mega) andalso is_integer(Seconds) andalso is_integer(Micros)
+  after 1000 -> false end;
+check(monotonic_timestamp) ->
+  clear_timestamps(), seq_trace:set_token(monotonic_timestamp,true),
+  Before=erlang:monotonic_time(nanosecond), ok=seq_trace:print(monotonic_timestamp),
+  After=erlang:monotonic_time(nanosecond),
+  receive
+    {seq_trace_stamp,monotonic_timestamp,Stamp} ->
+      is_integer(Stamp) andalso Before =< Stamp andalso Stamp =< After
+  after 1000 -> false end;
+check(strict_monotonic_timestamp) ->
+  clear_timestamps(), seq_trace:set_token(strict_monotonic_timestamp,true),
+  Before=erlang:monotonic_time(nanosecond), ok=seq_trace:print(strict_monotonic_timestamp),
+  After=erlang:monotonic_time(nanosecond),
+  receive
+    {seq_trace_stamp,strict_monotonic_timestamp,{Stamp,Unique}} ->
+      is_integer(Unique) andalso is_integer(Stamp) andalso Before =< Stamp andalso Stamp =< After
+  after 1000 -> false end."#;
+        let beam = reference
+            .compile_named("seq_trace_timestamps", source, &[])
+            .unwrap();
+        reference.load("seq_trace_timestamps", &beam).unwrap();
+        let expected = reference.call("seq_trace_timestamps", "run", &[]);
+        let mut vm = crate::boot::test_node();
+        vm.load_bytes(&beam).unwrap();
+        let actual = vm
+            .eval_scheduled("seq_trace_timestamps", "run", &[], 2)
+            .unwrap();
+        similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
+    }
+
+    #[test]
     fn seq_trace_link_exit_uses_receiver_sensitivity() {
-        let _guard = test_lock().lock().unwrap();
         let Ok(reference) = RefErl::start() else {
             eprintln!("erl unavailable; skipping sequential trace exit differential test");
             return;

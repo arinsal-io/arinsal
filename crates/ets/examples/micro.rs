@@ -20,7 +20,7 @@ fn main() {
             compressed: false,
         })
         .unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let key = Term::small(1).unwrap();
     let mut heap = VecHeap::new();
     let object = TermBuilder::new(&mut heap)

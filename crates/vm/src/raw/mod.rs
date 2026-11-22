@@ -6,6 +6,7 @@ pub(crate) mod bif_regs;
 pub(crate) mod dirty_shadow;
 pub(crate) mod erl_bits;
 pub(crate) mod erl_process_ffi;
+pub(crate) mod ets;
 pub(crate) mod gc_ffi;
 pub(crate) mod jit_ffi;
 pub(crate) mod line_breakpoint;

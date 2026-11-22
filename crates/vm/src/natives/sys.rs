@@ -939,12 +939,7 @@ pub(crate) fn wake_literal_collector(
         process.self_pid(),
         Message::copy_from(Term::atom(arinsal_term::atoms::COPY_LITERALS)),
     ) {
-        let _ = arinsal_sched::proc_queue_payload(
-            esdp,
-            from,
-            pid,
-            arinsal_sched::Payload::Message(message),
-        );
+        let _ = arinsal_sched::erts_send_message(esdp, from, pid, message);
     }
 }
 
@@ -2820,14 +2815,38 @@ fn ethread_info(process: &mut Process) -> Result<Term, VmError> {
             "or_retold_acqb",
             "or_retold_relb",
         ];
-        const GCC_SU_DW_OPS: &[&str] = &[
-            "cmpxchg",
-            "cmpxchg_acqb",
-            "set",
-            "set_relb",
-            "read",
-            "read_acqb",
-        ];
+        // `ethread_header_config.h` (configure) probe results, as masks of the operand sizes
+        // (4|8|16) the builtin compiles and links for. Apple clang inlines the 16-byte `__atomic`
+        // ops; gcc on aarch64 turns them into libatomic calls, so its probe fails and only the
+        // `__sync` compare-and-swap covers the double word.
+        const APPLE: bool = cfg!(target_vendor = "apple");
+        const HAVE_ATOMIC_BUILTINS: u8 = if APPLE { 28 } else { 12 };
+        const HAVE_SYNC_VAL_CAS: u8 = 28;
+        // gcc/ethread.h: ETHR_GCC_MB_MOD_VERSIONS__ = MASK & ~ETHR_HAVE___atomic_compare_exchange_n.
+        const MB_MOD_VERSIONS: u8 = 28 & !HAVE_ATOMIC_BUILTINS;
+        const DW: u8 = 16; // 2 * ETHR_SIZEOF_PTR
+        let have_atomic_dw = HAVE_ATOMIC_BUILTINS & DW != 0;
+        let have_sync_dw = HAVE_SYNC_VAL_CAS & DW != 0;
+        // gcc/ethr_dw_atomic.h: ETHR_NATIVE_DW_ATOMIC_IMPL.
+        let dw_impl = match (have_sync_dw, have_atomic_dw) {
+            (true, true) => "gcc_atomic_and_sync_builtins",
+            (false, true) => "gcc_atomic_builtins",
+            _ => "gcc_sync_builtins",
+        };
+        // `native_su_dw_atomic_ops` order of `ethr_atomics.c`.
+        let mut su_dw_ops: Vec<&str> = Vec::new();
+        if have_atomic_dw {
+            su_dw_ops.extend(["cmpxchg", "cmpxchg_acqb"]);
+        }
+        if have_sync_dw && MB_MOD_VERSIONS & DW != 0 {
+            su_dw_ops.push("cmpxchg_mb");
+        }
+        if have_atomic_dw {
+            su_dw_ops.extend(["set", "set_relb", "read", "read_acqb"]);
+        }
+        // ethr_optimized_fallbacks.h: ETHR_HAVE_PTHREAD_SPIN_LOCK (absent on Apple) selects
+        // "pthread" before the native-atomics spinlock.
+        let spinlock_impl = if APPLE { "native-atomics" } else { "pthread" };
         vec![
             atomic_entry(
                 "32-bit native atomics",
@@ -2843,10 +2862,10 @@ fn ethread_info(process: &mut Process) -> Result<Term, VmError> {
             ),
             O::Tuple(vec![
                 string("Double word native atomics"),
-                string("gcc_atomic_and_sync_builtins"),
-                ops_list("ethr_native_su_dw_atomic_", GCC_SU_DW_OPS),
+                string(dw_impl),
+                ops_list("ethr_native_su_dw_atomic_", &su_dw_ops),
             ]),
-            O::Tuple(vec![string("Native spinlocks"), string("native-atomics")]),
+            O::Tuple(vec![string("Native spinlocks"), string(spinlock_impl)]),
             O::Tuple(vec![
                 string("Native rw-spinlocks"),
                 string("native-atomics"),
@@ -5458,6 +5477,7 @@ mod tests {
             eprintln!("erl unavailable; skipping garbage_collect differential test");
             return;
         };
+        let _node = crate::boot::test_node();
         for mode in ["major", "minor"] {
             let expected =
                 reference.call("erts_internal", "garbage_collect", &[OwnedTerm::atom(mode)]);
@@ -6083,6 +6103,7 @@ mod tests {
 
     #[test]
     fn sched_acct_run_queue_totals_equal_scheduler_slots() {
+        let _node = crate::boot::test_node();
         let mut process = Process::new();
         process.set_runtime(Some(crate::erl_init::erts_runtime().unwrap()));
         let lengths = queue_counts(&process, None, false, false);

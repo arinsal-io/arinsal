@@ -799,12 +799,6 @@ impl TryFrom<Term> for Tuple2<'_> {
 }
 
 impl Tuple2<'_> {
-    /// The validated tuple term.
-    #[inline(always)]
-    pub fn term(self) -> Term {
-        Term(self.word)
-    }
-
     /// Loads the first two tuple elements without further tag, header, or arity checks.
     #[inline(always)]
     pub fn pair(self) -> (Term, Term) {
@@ -813,129 +807,21 @@ impl Tuple2<'_> {
             Term(read_tagged(self.word, 14)),
         )
     }
-}
 
-/// Incremental shape validation for a proper list of two-tuples.
-///
-/// The caller keeps the source heap live and unmoved while validation and the resulting
-/// [`ValidatedMapList`] are in use.
-///
-/// Port of `maps_from_list_1_helper` in erts/emulator/beam/erl_map.c:321-366, OTP-29.1.1.
-pub struct MapListValidator<'h> {
-    root: Term,
-    cursor: Term,
-    heap: PhantomData<&'h ()>,
-}
-
-/// A current validated-list cursor that can advance only its originating validator.
-pub struct CurrentMapListCell<'v, 'h> {
-    validator: &'v mut MapListValidator<'h>,
-    cons: Cons<'h>,
-}
-
-impl CurrentMapListCell<'_, '_> {
-    /// Validate this cell's head as a two-tuple and move its validator to the tail.
+    /// Creates a tuple view after the caller validated its exact arity.
     ///
-    /// Port of the tuple check and `CDR` advance in `maps_from_list_1_helper`, OTP-29.1.1.
+    /// Port of the unchecked `tuple_val` reads in `maps_from_list_1_helper`,
+    /// erts/emulator/beam/erl_map.c:321-366, OTP-29.1.1.
+    ///
+    /// # Safety
+    /// `term` must still point to the same live two-tuple validated earlier, and its heap must
+    /// not have moved since that validation.
     #[inline(always)]
-    pub fn advance(self) -> Result<(), WrongShape> {
-        let _tuple = Tuple2::try_from(self.cons.head())?;
-        self.validator.cursor = self.cons.tail();
-        Ok(())
-    }
-}
-
-impl<'h> MapListValidator<'h> {
-    /// Start validating `maps:from_list/1` input.
-    #[inline(always)]
-    pub fn new(list: Term) -> Self {
+    pub unsafe fn from_validated(term: Term) -> Self {
         Self {
-            root: list,
-            cursor: list,
+            word: term.0,
             heap: PhantomData,
         }
-    }
-
-    /// The current cons cell, or `None` at nil; an improper tail is an error.
-    ///
-    /// Port of the `is_list` validation in `maps_from_list_1_helper`, OTP-29.1.1.
-    #[inline(always)]
-    pub fn current(&mut self) -> Result<Option<CurrentMapListCell<'_, 'h>>, WrongShape> {
-        if self.cursor == Term::NIL {
-            Ok(None)
-        } else {
-            Cons::try_from(self.cursor).map(|cons| {
-                Some(CurrentMapListCell {
-                    validator: self,
-                    cons,
-                })
-            })
-        }
-    }
-
-    /// Finish after the cursor reaches nil.
-    ///
-    /// Port of the validated-list handoff to `flatmap_from_validated_list`, OTP-29.1.1.
-    #[inline(always)]
-    pub fn finish(self) -> Result<ValidatedMapList<'h>, WrongShape> {
-        if self.cursor != Term::NIL {
-            return Err(WrongShape);
-        }
-        Ok(ValidatedMapList {
-            root: self.root,
-            heap: PhantomData,
-        })
-    }
-}
-
-/// A proper list whose every head has already been validated as a two-tuple.
-#[derive(Clone, Copy)]
-pub struct ValidatedMapList<'h> {
-    root: Term,
-    heap: PhantomData<&'h ()>,
-}
-
-impl<'h> ValidatedMapList<'h> {
-    /// Rewalk the validated list with erts-shaped CAR/CDR and tuple element loads.
-    ///
-    /// Port of the second pass in `flatmap_from_validated_list`, OTP-29.1.1.
-    #[inline(always)]
-    pub fn pairs(self) -> ValidatedMapPairs<'h> {
-        ValidatedMapPairs {
-            cursor: self.root,
-            heap: PhantomData,
-        }
-    }
-}
-
-/// Iterator over a [`ValidatedMapList`], with no per-cell or per-tuple shape checks.
-pub struct ValidatedMapPairs<'h> {
-    cursor: Term,
-    heap: PhantomData<&'h ()>,
-}
-
-impl Iterator for ValidatedMapPairs<'_> {
-    type Item = (Term, Term);
-
-    #[inline(always)]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.cursor == Term::NIL {
-            return None;
-        }
-        let cons = Cons {
-            word: self.cursor.0,
-            heap: PhantomData,
-        };
-        let tuple = Tuple2 {
-            word: cons.head().0,
-            heap: PhantomData,
-        };
-        self.cursor = cons.tail();
-        Some(tuple.pair())
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, None)
     }
 }
 

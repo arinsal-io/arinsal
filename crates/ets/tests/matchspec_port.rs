@@ -53,7 +53,7 @@ fn options(table_type: TableType) -> TableOptions {
 fn local_select(table_type: TableType, spec: &OwnedTerm) -> OwnedTerm {
     let mut registry = Registry::new();
     let tid = registry.create(options(table_type)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut heap = VecHeap::new();
     for (key, value) in [(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")] {
         let object = from_owned(&tuple(vec![int(key), atom(value)]), &mut heap).unwrap();
@@ -374,7 +374,7 @@ fn select_replace_vs_erl() {
     let expected = erl.call("ms_replace_fixture", "replace", &[]);
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::OrderedSet)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut heap = VecHeap::new();
     for (key, value) in [(1, "a"), (2, "b"), (3, "c")] {
         let object = from_owned(&tuple(vec![int(key), atom(value)]), &mut heap).unwrap();

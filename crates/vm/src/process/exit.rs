@@ -195,14 +195,14 @@ impl Process {
                 ctx,
                 me,
                 arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
-                |first| *first,
+                |first| first.clone(),
             )
             .expect("an exiting process is in the process table until its ptab delete") else {
                 break;
             };
             let info = {
                 let registry = runtime.ets.read().unwrap();
-                registry.get(tid).ok().map(|table| {
+                registry.get(&tid).ok().map(|table| {
                     (
                         table.options.named_table.then_some(table.options.name),
                         table.options.heir,
@@ -225,14 +225,13 @@ impl Process {
                         scheduler.started_interval(pid) == Some(heir.started_interval)
                     });
                     if alive
-                        && runtime.publish_proc_flag(pid, proc_flags::USING_DB)
                         && crate::natives::ets::move_owned_table(
+                            runtime,
                             ctx,
                             &mut runtime.ets.write().unwrap(),
-                            tid,
-                            me,
-                            arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
-                            pid,
+                            &tid,
+                            (me, arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X),
+                            (pid, None),
                         )
                         .is_ok()
                     {
@@ -253,7 +252,7 @@ impl Process {
                             .ets
                             .read()
                             .unwrap()
-                            .tid_term(tid, &mut heap)
+                            .tid_term(&tid, &mut heap)
                             .map_err(|_| arinsal_term::TermError::BadArg),
                     };
                     let message_term = tab.and_then(|tab| {
@@ -270,51 +269,52 @@ impl Process {
                     {
                         let mut registry = runtime.ets.write().unwrap();
                         // erl_db.c:4914: the heir's F_USING_DB bit, so its exit releases the table.
-                        if runtime.publish_proc_flag(pid, proc_flags::USING_DB)
-                            && crate::natives::ets::move_owned_table(
-                                ctx,
-                                &mut registry,
-                                tid,
-                                me,
-                                arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
-                                pid,
-                            )
-                            .is_ok()
+                        if crate::natives::ets::move_owned_table(
+                            runtime,
+                            ctx,
+                            &mut registry,
+                            &tid,
+                            (me, arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X),
+                            (pid, Some(message)),
+                        )
+                        .is_ok()
                         {
-                            drop(registry);
-                            if ctx.send(pid, message).is_ok() {
-                                continue;
-                            }
+                            continue;
                         }
                     }
                 }
             }
             // FREE_OWNED_TABLE: delete_owned_table, then the release.
-            let (mut garbage, fixations) = {
+            let (mut garbage, fixations, fixation_nodes) = {
                 let mut registry = runtime.ets.write().unwrap();
                 crate::natives::ets::with_owned_tables(
                     ctx,
                     me,
                     arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
-                    |first| registry.delete_owned_table(first, tid),
+                    |first| registry.delete_owned_table(first, &tid),
                 )
                 .expect("an exiting process is in the process table until its ptab delete")
                 .expect("an owned table is in the ETS registry");
                 registry
-                    .detach(tid)
+                    .detach(&tid)
                     .expect("an owned table is in the ETS registry")
             };
+            let fixation_work =
+                crate::natives::ets::free_table_fixations(self, ctx, me, fixation_nodes)
+                    .expect("ETS fixation system task scheduling");
+            debug_assert_eq!(fixation_work, fixations);
             // FREE_OWNED_TABLE
-            *reds -= fixations as isize;
+            *reds -= fixation_work as isize;
             if !garbage.step(reds) {
                 *interrupted = Some(garbage);
                 return false;
             }
         }
         // UNFIX_TABLES
-        if runtime.ets.read().unwrap().has_fixations(owner) {
-            runtime.ets.write().unwrap().release_fixations(owner);
-        }
+        let fixation_work = crate::natives::ets::with_current_fixed_tables(self, |fixations, _| {
+            runtime.ets.write().unwrap().release_fixations(fixations)
+        });
+        *reds -= fixation_work as isize;
         true
     }
 

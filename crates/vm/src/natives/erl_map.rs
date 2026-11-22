@@ -17,8 +17,11 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_bifs::BifError;
 use arinsal_bifs::ProcessHeapHandle;
 use arinsal_maps::{HashmapMergeContext, MAP_MERGE_LOOP_FACTOR, MapError};
-use arinsal_term::raw::{Cons, MapListValidator, Tuple, ValidatedMapPairs};
 use arinsal_term::{MagicBin, Term, TermBuilder, TermKind, atoms, hashmap_node_children};
+
+#[path = "erl_map/raw.rs"]
+mod raw;
+use raw::MapBuildWalk;
 
 static MAPS_MERGE_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
@@ -85,27 +88,13 @@ pub(crate) extern "C" fn maps_from_keys_2(c_p: *mut ProcessHeader, reg: *mut u64
 /// `maps:keys/1`.
 // Port of erts/emulator/beam/erl_map.c (maps_keys_1), OTP-29.1.1.
 pub(crate) extern "C" fn maps_keys_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    maps_projection(
-        c_p,
-        reg,
-        i,
-        "maps:keys/1",
-        crate::bif_table::BIF_MAPS_KEYS_1,
-        true,
-    )
+    maps_projection(c_p, reg, i, true)
 }
 
 /// `maps:values/1`.
 // Port of erts/emulator/beam/erl_map.c (maps_values_1), OTP-29.1.1.
 pub(crate) extern "C" fn maps_values_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    maps_projection(
-        c_p,
-        reg,
-        i,
-        "maps:values/1",
-        crate::bif_table::BIF_MAPS_VALUES_1,
-        false,
-    )
+    maps_projection(c_p, reg, i, false)
 }
 
 /// `map_size/1`.
@@ -162,14 +151,14 @@ pub(crate) extern "C" fn is_map_key_2(c_p: *mut ProcessHeader, reg: *mut u64, _i
 /// `const long reds = iterations_per_red * ERTS_BIF_REDS_LEFT(p)`.
 #[inline(always)]
 fn ycf_reds(process: &crate::Process, iterations_per_red: i64) -> i64 {
-    i64::from(process.heap.abi.fcalls.max(0)) * iterations_per_red
+    i64::from(process.heap.abi.fcalls) * iterations_per_red
 }
 
 /// `BUMP_REDS(p, (init_reds - nr_of_reductions) / iterations_per_red)`.
 // Port of erts/emulator/beam/utils.c (erts_ycf_trap_driver) and bif.h (BUMP_REDS), OTP-29.1.1.
 #[inline(always)]
 fn ycf_bump_reds(process: &mut crate::Process, init: i64, left: i64, iterations_per_red: i64) {
-    let used = ((init - left) / iterations_per_red).clamp(0, i64::from(i32::MAX));
+    let used = (init - left) / iterations_per_red;
     let fcalls = i64::from(process.heap.abi.fcalls) - used;
     process.heap.abi.fcalls = fcalls.max(0) as i32;
 }
@@ -264,309 +253,6 @@ impl MapProjectionWalk {
         self.output
             .finish(Term::NIL)
             .expect("all hashmap entries were projected")
-    }
-}
-
-#[derive(Clone, Copy)]
-enum MapBuildPhase {
-    Validate,
-    ValidateBody,
-    Leaves,
-    LeavesBody,
-    Build,
-}
-
-/// Resumable validation, leaf construction and HAMT building for map constructors.
-// Port of erts/emulator/beam/erl_map.c:278-366 and :482-591, OTP-29.1.1.
-struct MapBuildWalk {
-    list: Term,
-    fill: Option<Term>,
-    phase: MapBuildPhase,
-    cursor: Term,
-    size: usize,
-    validator: Option<MapListValidator<'static>>,
-    pairs: Option<ValidatedMapPairs<'static>>,
-    leaves_written: usize,
-    build: Option<arinsal_maps::HashmapFromPairs>,
-}
-
-impl MapBuildWalk {
-    // Port of erts/emulator/beam/erl_map.c:321-366 (maps_from_list_1_helper), OTP-29.1.1.
-    fn from_list(list: Term) -> Self {
-        Self::new(list, None)
-    }
-
-    // Port of erts/emulator/beam/erl_map.c:279-309 (maps_from_keys_2_helper), OTP-29.1.1.
-    fn from_keys(list: Term, value: Term) -> Self {
-        Self::new(list, Some(value))
-    }
-
-    // Port of erts/emulator/beam/erl_map.c:279-366 (constructor state), OTP-29.1.1.
-    fn new(list: Term, fill: Option<Term>) -> Self {
-        Self {
-            list,
-            fill,
-            phase: MapBuildPhase::Validate,
-            cursor: list,
-            size: 0,
-            validator: fill.is_none().then(|| MapListValidator::new(list)),
-            pairs: None,
-            leaves_written: 0,
-            build: None,
-        }
-    }
-
-    fn badarg() -> MapError {
-        MapError::Badarg(Term::NIL)
-    }
-
-    fn cell(cursor: Term) -> Result<(Term, Term), MapError> {
-        Cons::try_from(cursor)
-            .map(Cons::pair)
-            .map_err(|_| Self::badarg())
-    }
-
-    fn element(fill: Option<Term>, item: Term) -> Result<(Term, Term), MapError> {
-        if let Some(value) = fill {
-            return Ok((item, value));
-        }
-        let tuple = Tuple::try_from(item).map_err(|_| Self::badarg())?;
-        if tuple.arity() != 2 {
-            return Err(Self::badarg());
-        }
-        let mut fields = tuple.elements();
-        Ok((
-            fields.next().ok_or_else(Self::badarg)?,
-            fields.next().ok_or_else(Self::badarg)?,
-        ))
-    }
-
-    /// Continue the two YCF list loops and the HAMT builder with the current reduction budget.
-    // Port of erts/emulator/beam/erl_map.c:279-366 and :482-591 (YCF helper loops), OTP-29.1.1.
-    fn step(
-        &mut self,
-        heap: &mut ProcessHeapHandle<'_>,
-        reds: &mut i64,
-    ) -> Result<Option<Term>, MapError> {
-        loop {
-            if matches!(self.phase, MapBuildPhase::Validate) {
-                let mut cursor = self.cursor;
-                let mut size = self.size;
-                let mut remaining_reds = *reds;
-                if self.fill.is_some() {
-                    while let Ok(cons) = Cons::try_from(cursor) {
-                        remaining_reds -= 1;
-                        if remaining_reds <= 0 {
-                            self.phase = MapBuildPhase::ValidateBody;
-                            self.cursor = cursor;
-                            self.size = size;
-                            *reds = remaining_reds;
-                            return Ok(None);
-                        }
-                        size += 1;
-                        cursor = cons.tail();
-                    }
-                } else {
-                    loop {
-                        let cons = self
-                            .validator
-                            .as_mut()
-                            .expect("from_list validation state")
-                            .current()
-                            .map_err(|_| Self::badarg())?;
-                        let Some(cons) = cons else { break };
-                        remaining_reds -= 1;
-                        if remaining_reds <= 0 {
-                            self.phase = MapBuildPhase::ValidateBody;
-                            self.cursor = cursor;
-                            self.size = size;
-                            *reds = remaining_reds;
-                            return Ok(None);
-                        }
-                        cons.advance().map_err(|_| Self::badarg())?;
-                        size += 1;
-                    }
-                }
-                self.cursor = cursor;
-                self.size = size;
-                *reds = remaining_reds;
-                let validated = if self.fill.is_none() {
-                    Some(
-                        self.validator
-                            .take()
-                            .expect("from_list validation state")
-                            .finish()
-                            .map_err(|_| Self::badarg())?,
-                    )
-                } else {
-                    if self.cursor != Term::NIL {
-                        return Err(Self::badarg());
-                    }
-                    None
-                };
-                if self.size <= 32 {
-                    let pairs = if let Some(validated) = validated {
-                        validated.pairs()
-                    } else {
-                        let fill = self.fill;
-                        let mut cursor = self.list;
-                        let pairs = std::iter::from_fn(|| {
-                            let (head, tail) = Self::cell(cursor).ok()?;
-                            cursor = tail;
-                            Self::element(fill, head).ok()
-                        });
-                        return arinsal_maps::from_small_pairs(self.size, pairs, heap)
-                            .map(Some)
-                            .map_err(|_| Self::badarg());
-                    };
-                    return arinsal_maps::from_small_pairs(self.size, pairs, heap)
-                        .map(Some)
-                        .map_err(|_| Self::badarg());
-                }
-                self.cursor = self.list;
-                if let Some(validated) = validated {
-                    self.pairs = Some(validated.pairs());
-                }
-                self.build = Some(
-                    arinsal_maps::HashmapFromPairs::new(self.size, heap)
-                        .map_err(|_| Self::badarg())?,
-                );
-                self.phase = MapBuildPhase::Leaves;
-            }
-
-            if matches!(
-                self.phase,
-                MapBuildPhase::Leaves | MapBuildPhase::LeavesBody
-            ) {
-                let mut resumed_body = matches!(self.phase, MapBuildPhase::LeavesBody);
-                loop {
-                    if self.fill.is_none() {
-                        if resumed_body {
-                            let (key, value) = self
-                                .pairs
-                                .as_mut()
-                                .expect("validated pair iterator")
-                                .next()
-                                .expect("remaining validated map pair");
-                            self.build
-                                .as_mut()
-                                .expect("hashmap leaf builder")
-                                .push(key, value)
-                                .map_err(|_| Self::badarg())?;
-                            self.leaves_written += 1;
-                            self.phase = MapBuildPhase::Leaves;
-                            resumed_body = false;
-                            continue;
-                        }
-                        if self.leaves_written < self.size {
-                            *reds -= 1;
-                            if *reds <= 0 {
-                                self.phase = MapBuildPhase::LeavesBody;
-                                return Ok(None);
-                            }
-                            let count = (self.size - self.leaves_written).min(*reds as usize);
-                            self.build
-                                .as_mut()
-                                .expect("hashmap leaf builder")
-                                .push_chunk(
-                                    count,
-                                    self.pairs
-                                        .as_mut()
-                                        .expect("validated pair iterator")
-                                        .by_ref(),
-                                )
-                                .map_err(|_| Self::badarg())?;
-                            self.leaves_written += count;
-                            *reds -= count.saturating_sub(1) as i64;
-                            continue;
-                        }
-                        self.build
-                            .as_mut()
-                            .expect("hashmap leaf builder")
-                            .finish_leaves();
-                        self.pairs = None;
-                        self.phase = MapBuildPhase::Build;
-                        break;
-                    }
-                    if resumed_body {
-                        let (head, tail) = Self::cell(self.cursor)?;
-                        let (key, value) = Self::element(self.fill, head)?;
-                        self.build
-                            .as_mut()
-                            .expect("hashmap leaf builder")
-                            .push(key, value)
-                            .map_err(|_| Self::badarg())?;
-                        self.cursor = tail;
-                        self.leaves_written += 1;
-                        self.phase = MapBuildPhase::Leaves;
-                        resumed_body = false;
-                        continue;
-                    }
-                    if let Ok(cons) = Cons::try_from(self.cursor) {
-                        *reds -= 1;
-                        if *reds <= 0 {
-                            self.phase = MapBuildPhase::LeavesBody;
-                            return Ok(None);
-                        }
-                        let count = (self.size - self.leaves_written).min(*reds as usize);
-                        let fill = self.fill;
-                        let (head, mut cursor) = cons.pair();
-                        let first = Self::element(fill, head)?;
-                        let rest = std::iter::from_fn(|| {
-                            let (head, tail) = Self::cell(cursor).ok()?;
-                            cursor = tail;
-                            Self::element(fill, head).ok()
-                        });
-                        self.build
-                            .as_mut()
-                            .expect("hashmap leaf builder")
-                            .push_chunk(count, std::iter::once(first).chain(rest))
-                            .map_err(|_| Self::badarg())?;
-                        self.cursor = cursor;
-                        self.leaves_written += count;
-                        *reds -= count.saturating_sub(1) as i64;
-                        continue;
-                    }
-                    self.build
-                        .as_mut()
-                        .expect("hashmap leaf builder")
-                        .finish_leaves();
-                    self.phase = MapBuildPhase::Build;
-                    break;
-                }
-            }
-
-            match self.phase {
-                MapBuildPhase::Validate => unreachable!("validation loop handles this phase"),
-                MapBuildPhase::ValidateBody => {
-                    if self.fill.is_some() {
-                        self.cursor = Self::cell(self.cursor)?.1;
-                    } else {
-                        self.validator
-                            .as_mut()
-                            .expect("from_list validation state")
-                            .current()
-                            .map_err(|_| Self::badarg())?
-                            .expect("validation body has current cell")
-                            .advance()
-                            .map_err(|_| Self::badarg())?;
-                    }
-                    self.size += 1;
-                    self.phase = MapBuildPhase::Validate;
-                }
-                MapBuildPhase::Leaves | MapBuildPhase::LeavesBody => {
-                    unreachable!("leaf loop handles these phases")
-                }
-                MapBuildPhase::Build => {
-                    return self
-                        .build
-                        .as_mut()
-                        .expect("hashmap builder")
-                        .step(reds, heap)
-                        .map_err(|_| Self::badarg());
-                }
-            }
-        }
     }
 }
 
@@ -772,35 +458,36 @@ fn build_first_trap(
 // Port of erts/emulator/beam/utils.c (erts_ycf_trap_driver) and erl_map.c (maps_keys_1_helper,
 // maps_values_1_helper, hashmap_keys, hashmap_values), OTP-29.1.1.
 #[inline(always)]
-fn maps_projection(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-    export: &'static str,
-    bif_number: usize,
-    keys: bool,
-) -> u64 {
+fn maps_projection(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, keys: bool) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     process.heap.note_bif_entry();
+    let export = if keys { "maps:keys/1" } else { "maps:values/1" };
     let [map] = crate::bif_table::bif_args::<1>(reg);
+    let init = ycf_reds(process, PROJECTION_ITERATIONS_PER_RED);
     // `is_internal_magic_ref(bif_args[0])` with the driver's destructor: continue a trapped
     // call before looking at the argument as a map.
     if is_boxed(map)
         && map.with_magic_payload_mut::<ProjectionState, _>(|state| state.0.is_some()) == Some(true)
     {
-        return projection_resume(c_p, reg, i, process, export, bif_number, map);
+        return projection_resume(c_p, reg, i, process, keys, map, init);
     }
-    // The flatmap arm runs without consuming YCF reductions and never yields.
+    // `erts_ycf_trap_driver` also runs and accounts for the flatmap helper's entry.
     let flat = {
         let mut heap = ProcessHeapHandle(&mut process.heap);
         MapProjectionWalk::start_flat(map, keys, &mut heap)
     };
     match flat {
-        Ok(Some(value)) => crate::native_hooks::raw(value),
-        Ok(None) => projection_hashmap(c_p, reg, i, process, export, keys, map),
-        Err(error) => map_error(c_p, reg, i, process, export, 1, error),
+        Ok(Some(value)) => {
+            ycf_bump_reds(process, init, init, PROJECTION_ITERATIONS_PER_RED);
+            crate::native_hooks::raw(value)
+        }
+        Ok(None) => projection_hashmap(c_p, reg, i, process, keys, map, init),
+        Err(error) => {
+            ycf_bump_reds(process, init, init, PROJECTION_ITERATIONS_PER_RED);
+            map_error(c_p, reg, i, process, export, 1, error)
+        }
     }
 }
 
@@ -811,16 +498,16 @@ fn projection_hashmap(
     reg: *mut u64,
     i: u64,
     process: &mut crate::Process,
-    export: &'static str,
     keys: bool,
     map: Term,
+    init: i64,
 ) -> u64 {
+    let export = if keys { "maps:keys/1" } else { "maps:values/1" };
     let bif_number = if keys {
         crate::bif_table::BIF_MAPS_KEYS_1
     } else {
         crate::bif_table::BIF_MAPS_VALUES_1
     };
-    let init = ycf_reds(process, PROJECTION_ITERATIONS_PER_RED);
     let mut reds = init;
     let started = {
         let mut heap = ProcessHeapHandle(&mut process.heap);
@@ -828,11 +515,17 @@ fn projection_hashmap(
     };
     let mut walk = match started {
         Ok(walk) => walk,
-        Err(error) => return map_error(c_p, reg, i, process, export, 1, error),
+        Err(error) => {
+            ycf_bump_reds(process, init, reds, PROJECTION_ITERATIONS_PER_RED);
+            return map_error(c_p, reg, i, process, export, 1, error);
+        }
     };
     let done = match walk.step(&mut reds) {
         Ok(done) => done,
-        Err(error) => return map_error(c_p, reg, i, process, export, 1, error),
+        Err(error) => {
+            ycf_bump_reds(process, init, reds, PROJECTION_ITERATIONS_PER_RED);
+            return map_error(c_p, reg, i, process, export, 1, error);
+        }
     };
     ycf_bump_reds(process, init, reds, PROJECTION_ITERATIONS_PER_RED);
     if done {
@@ -860,12 +553,18 @@ fn projection_resume(
     reg: *mut u64,
     i: u64,
     process: &mut crate::Process,
-    export: &'static str,
-    bif_number: usize,
+    keys: bool,
     state_mref: Term,
+    init: i64,
 ) -> u64 {
-    let init = ycf_reds(process, PROJECTION_ITERATIONS_PER_RED);
+    let (bif_number, export) = if keys {
+        (crate::bif_table::BIF_MAPS_KEYS_1, "maps:keys/1")
+    } else {
+        (crate::bif_table::BIF_MAPS_VALUES_1, "maps:values/1")
+    };
     let mut reds = init;
+    // erts_set_gc_state(p, 1) precedes ycf_continue in erts_ycf_trap_driver.
+    process.set_gc_enabled(true);
     let resumed = state_mref.with_magic_payload_mut::<ProjectionState, _>(|state| {
         let guard = &mut state.0;
         let walk = guard.as_mut()?;
@@ -881,8 +580,6 @@ fn projection_resume(
     let Some(Some(result)) = resumed else {
         unreachable!("the caller checked the trap state");
     };
-    // erts_set_gc_state(p, 1) before ycf_continue; BUMP_REDS after it.
-    process.set_gc_enabled(true);
     ycf_bump_reds(process, init, reds, PROJECTION_ITERATIONS_PER_RED);
     match result {
         Ok(Some(value)) => crate::native_hooks::raw(value),

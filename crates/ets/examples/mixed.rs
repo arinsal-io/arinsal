@@ -25,7 +25,7 @@ fn main() {
             compressed: false,
         })
         .unwrap();
-    let table = registry.shared(tid).unwrap().clone();
+    let table = registry.shared(&tid).unwrap().clone();
     let mut initial = VecHeap::new();
     for key in 0..1000 {
         let object = TermBuilder::new(&mut initial)

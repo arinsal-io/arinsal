@@ -1,11 +1,12 @@
 use arinsal_difftest::{CallResult, RefErl};
+use similar_asserts::assert_eq;
 
 const SOURCE: &str = r#"
 -module(ets_sweep_probe).
 -compile({parse_transform,ms_transform}).
 -export([case01/0,case02/0,case03/0,case04/0,case05/0,case06/0,case07/0,case08/0,case09/0,case10/0,
          case11/0,case12/0,case13/0,case14/0,case15/0,case16/0,case17/0,case18/0,case19/0,case20/0,
-         case21/0,case22/0,case23/0,case24/0,case25/0,case26/0,case27/0,case28/0,case29/0,case30/0,case31/0,case32/0,case33/0,case34/0,case35/0,case36/0,case37/0,case38/0]).
+         case21/0,case22/0,case23/0,case24/0,case25/0,case26/0,case27/0,case28/0,case29/0,case30/0,case31/0,case32/0,case33/0,case34/0,case35/0,case36/0,case37/0,case38/0,case39/0]).
 
 case01() -> options([set,protected]).
 case02() -> options([ordered_set,public,{write_concurrency,auto}]).
@@ -65,6 +66,7 @@ memory_probe(Type,Compressed) -> Opts=[Type]++case Compressed of true->[compress
 case36() -> T=ets:new(ets_sweep_hash_growth,[set]), true=ets:insert(T,[{I,I}||I<-lists:seq(1,257)]), {ets:info(T,memory),ets:info(T,size)}.
 case37() -> T=ets:new(ets_sweep_identity_compressed,[set,compressed]), R=make_ref(), true=ets:insert(T,{k,{self(),R}}), [{k,{P,R2}}]=ets:lookup(T,k), {is_pid(P),is_reference(R2),R=:=R2,P=:=self(),ets:info(T,memory)}.
 case38() -> T=ets:new(ets_sweep_compressed_mutation,[ordered_set,compressed]), true=ets:insert(T,{k,{nested,[a,b]},4}), Before=ets:lookup_element(T,k,2), true=ets:update_element(T,k,{2,{changed,[c]}}), MS=[{{k,'$1','$2'},[],['$_']}], {Before,ets:select(T,MS),ets:select_replace(T,[{{k,'$1','$2'},[],[{{k,done,'$2'}}]}]),ets:lookup(T,k)}.
+case39() -> T=ets:new(ets_sweep_stale_tid,[set]), true=ets:delete(T), {is_reference(T),caught(fun()->ets:lookup(T,k) end),ets:info(T)}.
 "#;
 
 fn assert_case(function: &str) {
@@ -129,3 +131,4 @@ sweep_test!(ets_sweep_35_compressed_memory_formula, "case35");
 sweep_test!(ets_sweep_36_hash_segment_memory, "case36");
 sweep_test!(ets_sweep_37_compressed_identity_roundtrip, "case37");
 sweep_test!(ets_sweep_38_compressed_update_select, "case38");
+sweep_test!(ets_sweep_39_stale_tid, "case39");

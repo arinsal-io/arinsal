@@ -221,7 +221,6 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
         ("ROOTDIR".to_owned(), launch.root_dir.clone()),
     ];
     seeded.extend(launch.set_env.iter().map(|(k, v)| (k.clone(), v.clone())));
-    arinsal_vm::boot::seed_environment(&seeded);
     let root = PathBuf::from(&launch.root_dir);
     // erl_main.c: `erl_start(argc, argv)` on the main thread, which ends in
     // `erts_sys_main_thread` and never returns; the node ends through `erts_exit`.
@@ -232,6 +231,7 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
         launch.emulator.debugger_support,
         launch.emulator.debugger_line_breakpoints.unwrap_or(true),
         launch.emulator.distribution_buffer_busy_limit,
+        &seeded,
     );
     eprintln!("arinsal: {error}");
     std::process::exit(1)

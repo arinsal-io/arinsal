@@ -8,12 +8,13 @@
 use crate::Process;
 use crate::natives::sys::{printf_t, reset_system_logger};
 use crate::process::{Message, Runtime};
+use arinsal_etf::OwnedTerm;
 use arinsal_sched::{Pid, Scheduler};
 use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{Term, atoms};
 use std::collections::VecDeque;
 use std::io::Write as _;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 /// `SYS_MSG_TYPE_*`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,6 +44,46 @@ struct SysMessageQueue {
     queue: Mutex<VecDeque<SysMsgQ>>,
     cnd: Condvar,
     node: OnceLock<NodeHandle>,
+}
+
+/// `system_seq_tracer` and `system_profile`, protected by `sys_trace_rwmtx`.
+struct SystemTraceGlobals {
+    system_seq_tracer: Option<Arc<OwnedTerm>>,
+    system_profile: Option<OwnedTerm>,
+}
+
+static SYSTEM_TRACE_GLOBALS: RwLock<SystemTraceGlobals> = RwLock::new(SystemTraceGlobals {
+    system_seq_tracer: None,
+    system_profile: None,
+});
+
+/// Replace the system sequential tracer and return its previous value.
+// Port of erts/emulator/beam/erl_trace.c (`erts_set_system_seq_tracer`), OTP-29.1.1.
+pub(crate) fn set_system_seq_tracer(tracer: Option<Arc<OwnedTerm>>) -> Option<Arc<OwnedTerm>> {
+    let mut globals = SYSTEM_TRACE_GLOBALS.write().unwrap();
+    std::mem::replace(&mut globals.system_seq_tracer, tracer)
+}
+
+/// Read a reference-counted system sequential tracer.
+// Port of erts/emulator/beam/erl_trace.c (`erts_get_system_seq_tracer`), OTP-29.1.1.
+pub(crate) fn get_system_seq_tracer() -> Option<Arc<OwnedTerm>> {
+    SYSTEM_TRACE_GLOBALS
+        .read()
+        .unwrap()
+        .system_seq_tracer
+        .clone()
+}
+
+/// Replace the process-wide system profiler destination.
+// Port of erts/emulator/beam/erl_trace.c (`erts_set_system_profile`), OTP-29.1.1.
+pub(crate) fn set_system_profile(profile: Option<OwnedTerm>) {
+    SYSTEM_TRACE_GLOBALS.write().unwrap().system_profile = profile;
+}
+
+/// Read the process-wide system profiler destination.
+// Port of erts/emulator/beam/erl_trace.c (`erts_get_system_profile`), OTP-29.1.1.
+pub(crate) fn get_system_profile() -> Option<OwnedTerm> {
+    SYSTEM_TRACE_GLOBALS.read().unwrap().system_profile.clone()
 }
 
 /// Port of erl_trace.c `init_sys_msg_dispatcher`, called from `erts_init_trace` at node start.

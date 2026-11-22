@@ -87,7 +87,7 @@ fn op(name: &str, argument: OwnedTerm) -> OwnedTerm {
 #[test]
 fn split_under_contention() {
     let (registry, tid) = table(WriteConcurrency::Enabled);
-    let mut stored = registry.get_mut(tid).unwrap();
+    let mut stored = registry.get_mut(&tid).unwrap();
     insert_range(&mut stored, 0, 512);
     assert_eq!(stored.catree_debug_base_count(), Some(1));
     force_split(&stored, 0);
@@ -100,7 +100,7 @@ fn split_under_contention() {
 #[test]
 fn uncontended_writes_never_split() {
     let (registry, tid) = table(WriteConcurrency::Enabled);
-    let mut stored = registry.get_mut(tid).unwrap();
+    let mut stored = registry.get_mut(&tid).unwrap();
     insert_range(&mut stored, 0, 3000);
     assert_eq!(stored.catree_debug_base_count(), Some(1));
     assert_eq!(stored.len(), 3000);
@@ -109,7 +109,7 @@ fn uncontended_writes_never_split() {
 #[test]
 fn join_when_quiet() {
     let (registry, tid) = table(WriteConcurrency::Enabled);
-    let mut stored = registry.get_mut(tid).unwrap();
+    let mut stored = registry.get_mut(&tid).unwrap();
     insert_range(&mut stored, 0, 512);
     force_split(&stored, 0);
     assert!(stored.catree_debug_adjust_contention(Term::small(0).unwrap(), -1500));
@@ -136,7 +136,7 @@ fn reference() -> Option<RefErl> {
 #[test]
 fn range_select_across_bases_vs_erl() {
     let (registry, tid) = table(WriteConcurrency::Enabled);
-    let mut stored = registry.get_mut(tid).unwrap();
+    let mut stored = registry.get_mut(&tid).unwrap();
     insert_range(&mut stored, 0, 1000);
     force_split(&stored, 0);
 
@@ -183,7 +183,7 @@ fn range_select_across_bases_vs_erl() {
 fn concurrent_mixed_ops_8_threads() {
     let mut registry = Registry::new();
     let tid = registry.create(options(WriteConcurrency::Enabled)).unwrap();
-    let table = registry.shared(tid).unwrap().clone();
+    let table = registry.shared(&tid).unwrap().clone();
     let workers = (0..8)
         .map(|worker| {
             let table = table.clone();
@@ -214,8 +214,8 @@ fn concurrent_mixed_ops_8_threads() {
 fn order_matches_avl() {
     let (avl_registry, avl_tid) = table(WriteConcurrency::Disabled);
     let (ca_registry, ca_tid) = table(WriteConcurrency::Enabled);
-    let mut avl = avl_registry.get_mut(avl_tid).unwrap();
-    let mut ca = ca_registry.get_mut(ca_tid).unwrap();
+    let mut avl = avl_registry.get_mut(&avl_tid).unwrap();
+    let mut ca = ca_registry.get_mut(&ca_tid).unwrap();
     let mut heap = VecHeap::new();
     for key in (0..4096).rev() {
         if key % 128 == 0 {
@@ -250,7 +250,7 @@ fn order_matches_avl() {
 fn next_prev_across_several_bases_vs_erl() {
     let erl = reference().expect("reference Erlang node");
     let (registry, tid) = table(WriteConcurrency::Enabled);
-    let mut stored = registry.get_mut(tid).unwrap();
+    let mut stored = registry.get_mut(&tid).unwrap();
     insert_range(&mut stored, 0, 1024);
 
     force_split(&stored, 0);
@@ -381,8 +381,8 @@ fn next_prev_across_several_bases_vs_erl() {
 fn slot_walk_across_bases_matches_avl() {
     let (avl_registry, avl_tid) = table(WriteConcurrency::Disabled);
     let (ca_registry, ca_tid) = table(WriteConcurrency::Enabled);
-    let mut avl = avl_registry.get_mut(avl_tid).unwrap();
-    let mut ca = ca_registry.get_mut(ca_tid).unwrap();
+    let mut avl = avl_registry.get_mut(&avl_tid).unwrap();
+    let mut ca = ca_registry.get_mut(&ca_tid).unwrap();
     insert_range(&mut avl, 0, 300);
     insert_range(&mut ca, 0, 300);
     force_split(&ca, 0);
@@ -427,6 +427,7 @@ fn concurrent_insert_term_and_delete_do_not_deadlock() {
         .map(|worker| {
             let registry = Arc::clone(&registry);
             let done = Arc::clone(&done);
+            let tid = tid.clone();
             thread::spawn(move || {
                 let mut heap = VecHeap::new();
                 for offset in 0..20_000u64 {
@@ -436,7 +437,7 @@ fn concurrent_insert_term_and_delete_do_not_deadlock() {
                     let raw = ((worker * 7919 + offset * 31) % 1000) as i64;
                     let key = Term::small(raw).unwrap();
                     let object = TermBuilder::new(&mut heap).tuple(&[key, key]).unwrap();
-                    let table = registry.get_shared(tid).unwrap();
+                    let table = registry.get_shared(&tid).unwrap();
                     match offset % 3 {
                         0 => {
                             table.insert_term_shared(object, false).unwrap();

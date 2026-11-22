@@ -2653,6 +2653,9 @@ pub(crate) fn fulfill_request(
         crate::signals::RemoteOp::PrioSig => Err(VmError::Unsupported(
             "priority signal task has no reply".into(),
         )),
+        crate::signals::RemoteOp::FreeEtsFixation { .. } => {
+            unreachable!("ETS fixation system tasks do not request replies")
+        }
         crate::signals::RemoteOp::CheckProcessCode {
             module,
             async_request,
@@ -2707,6 +2710,9 @@ pub(crate) fn failure_reply(
         crate::signals::RemoteOp::PrioSig => Err(VmError::Unsupported(
             "priority signal task has no reply".into(),
         )),
+        crate::signals::RemoteOp::FreeEtsFixation { .. } => {
+            unreachable!("ETS fixation system tasks have no failure reply")
+        }
         crate::signals::RemoteOp::Collect { request_id, .. } => {
             let request_id = request_id.decode_into(process)?;
             gc_message(process, request_id, false)

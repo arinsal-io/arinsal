@@ -25,7 +25,7 @@ fn main() {
             compressed: false,
         })
         .unwrap();
-    let table = registry.shared(tid).unwrap().clone();
+    let table = registry.shared(&tid).unwrap().clone();
     let started = Instant::now();
     let workers: Vec<_> = (0..4)
         .map(|worker| {

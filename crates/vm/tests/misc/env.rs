@@ -3,8 +3,9 @@ use arinsal_etf::OwnedTerm;
 
 const SOURCE: &str = r#"
 -module(env_diff).
--export([set_get/0, unset_get/0, list_has/0, invalid/0, child/0, child_opts/0,
+-export([initial_env/0, set_get/0, unset_get/0, list_has/0, invalid/0, child/0, child_spawn/0, child_opts/0,
          order/0, unicode/0, empty_key/0, getenv_badarg_info/0, signal_badopt_info/0, signal/0]).
+initial_env() -> os:getenv("HOME").
 set_get() -> true = os:putenv("ARINSAL_ENV_TEST", "changed"), os:getenv("ARINSAL_ENV_TEST").
 unset_get() -> true = os:unsetenv("ARINSAL_ENV_TEST"), os:getenv("ARINSAL_ENV_TEST").
 list_has() -> true = os:putenv("ARINSAL_ENV_TEST", "listed"),
@@ -20,6 +21,11 @@ child() ->
     true = os:putenv("ARINSAL_ENV_TEST", "child-value"),
     P = open_port({spawn_executable, "/usr/bin/printenv"}, [{args, ["ARINSAL_ENV_TEST"]}, binary]),
     receive {P,{data,<<"child-value\n">>}} -> catch port_close(P), ok after 5000 -> timeout end.
+child_spawn() ->
+    true = os:putenv("ARINSAL_ENV_SPAWN", "spawn-value"),
+    P = open_port({spawn, "test \"$ARINSAL_ENV_SPAWN\" = spawn-value"}, [exit_status]),
+    receive {P, {exit_status, 0}} -> ok; {P, {exit_status, S}} -> {status, S}
+    after 5000 -> timeout end.
 child_opts() ->
     true = os:putenv("ARINSAL_ENV_OPT_BASE", "base"),
     true = os:putenv("ARINSAL_ENV_OPT_UNSET", "remove"),
@@ -100,11 +106,13 @@ fn getenv_environment_and_signal_bifs_match_otp() {
     reference.load("env_diff", &beam).unwrap();
     reference.call("os", "unsetenv", &[OwnedTerm::charlist("ARINSAL_ENV_TEST")]);
     for function in [
+        "initial_env",
         "set_get",
         "list_has",
         "unset_get",
         "invalid",
         "child",
+        "child_spawn",
         "child_opts",
         "order",
         "unicode",

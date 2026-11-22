@@ -12,7 +12,7 @@ pub fn run(
     boot_args: &[String],
     workers: usize,
 ) -> Result<std::convert::Infallible, VmError> {
-    run_with_debugger_flags(root, boot_args, workers, false, true, None)
+    run_with_debugger_flags(root, boot_args, workers, false, true, None, &[])
 }
 
 /// Creates the eval carrier's pipes and returns the boot arguments that start it on the node
@@ -22,11 +22,6 @@ pub fn run(
 /// receives results over that port. Callable once per OS process.
 pub fn eval_carrier_args(code_dir: &Path) -> Result<Vec<String>, VmError> {
     crate::process::eval_carrier_args(code_dir)
-}
-
-/// Seed the VM's OS environment table (erlexec `set_env` for PATH and `-env`).
-pub fn seed_environment(vars: &[(String, String)]) {
-    crate::erl_osenv::seed(vars);
 }
 
 /// [`run`] with the emulator's debugger startup flags.
@@ -39,6 +34,7 @@ pub fn run_with_debugger_flags(
     debugger_support: bool,
     line_breakpoints: bool,
     distribution_buffer_busy_limit_kb: Option<u64>,
+    initial_env: &[(String, String)],
 ) -> Result<std::convert::Infallible, VmError> {
     let _vm = erl_start(
         root,
@@ -47,6 +43,7 @@ pub fn run_with_debugger_flags(
         debugger_support,
         line_breakpoints,
         distribution_buffer_busy_limit_kb,
+        initial_env,
     )?;
     crate::sys_signals::erts_sys_main_thread()
 }
@@ -64,7 +61,10 @@ pub fn erl_start(
     debugger_support: bool,
     line_breakpoints: bool,
     distribution_buffer_busy_limit_kb: Option<u64>,
+    initial_env: &[(String, String)],
 ) -> Result<Vm, VmError> {
+    // erts_sys_env_init runs from erl_sys_args after erts_sys_pre_init and before erl_sys_init.
+    crate::erl_osenv::erts_sys_env_init(initial_env);
     // Port of erts/emulator/sys/common/erl_sys_common_misc.c (erts_init_sys_common_misc):
     // the locale is read once at boot and decides the native file name encoding.
     crate::natives::erl_unicode::set_locale_utf8(arinsal_nif_tty::locale_is_utf8());
@@ -324,10 +324,6 @@ pub(crate) fn test_node() -> std::sync::MutexGuard<'static, Vm> {
     NODE.get_or_init(|| {
         let root = arinsal_difftest::reference::otp_root().expect("OTP root (erl on PATH)");
         let bindir = test_bindir();
-        seed_environment(&[
-            ("BINDIR".into(), bindir.display().to_string()),
-            ("ERL_ROOTDIR".into(), root.display().to_string()),
-        ]);
         let mut env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
         env.insert("ERL_ROOTDIR".into(), root.display().to_string());
         env.insert("BINDIR".into(), bindir.display().to_string());
@@ -337,6 +333,13 @@ pub(crate) fn test_node() -> std::sync::MutexGuard<'static, Vm> {
         argv.extend(eval_carrier_args(Path::new(carrier)).expect("eval carrier"));
         let launch = arinsal_args::parse(&argv, &env)
             .unwrap_or_else(|error| panic!("test node arguments: {error:?}"));
+        let initial_env = [
+            ("ROOTDIR".into(), launch.root_dir.clone()),
+            ("BINDIR".into(), launch.bin_dir.clone()),
+            ("EMU".into(), "beam".into()),
+            ("PROGNAME".into(), "erl".into()),
+            ("PATH".into(), launch.path.clone()),
+        ];
         arinsal_args::configure_emulator_flags(launch.emulator.clone());
         let workers = workers_from_emulator_flags(&launch.emulator);
         let mut vm = erl_start(
@@ -346,6 +349,7 @@ pub(crate) fn test_node() -> std::sync::MutexGuard<'static, Vm> {
             false,
             true,
             None,
+            &initial_env,
         )
         .expect("start test node");
         let init = Term::atom(global_atoms().intern("init").expect("intern init"));

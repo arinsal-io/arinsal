@@ -812,6 +812,15 @@ pub(crate) fn thing_block<'a>(word: u64) -> &'a MagicRef {
 }
 
 impl crate::Term {
+    /// Retain the magic binary referenced by this live magic reference thing.
+    // Port of erts/emulator/beam/erl_bif_unique.c (`erts_magic_ref2bin`), OTP-29.1.1.
+    pub fn magic_bin(self) -> Option<MagicBin> {
+        let word = self.magic_word()?;
+        let block = NonNull::new(word as *mut MagicRef)?;
+        // SAFETY: the live reference thing retains this block for the duration of the call.
+        unsafe { retain_unless_dead(block) }
+    }
+
     /// Mutates the inline payload of a process-local trap reference.
     ///
     /// `None` means the term is not a magic reference or its payload is not `T`. The caller

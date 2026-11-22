@@ -24,7 +24,7 @@ fn options(write_concurrency: WriteConcurrency) -> TableOptions {
 fn build_table(size: usize, write_concurrency: WriteConcurrency) -> (Registry, arinsal_ets::Tid) {
     let mut registry = Registry::new();
     let tid = registry.create(options(write_concurrency)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut heap = VecHeap::new();
     for index in 0..size {
         if index % 1024 == 0 {
@@ -85,7 +85,7 @@ fn main() {
             ("write_concurrency", WriteConcurrency::Enabled),
         ] {
             let (registry, tid) = build_table(size, concurrency);
-            let table = registry.get(tid).unwrap();
+            let table = registry.get(&tid).unwrap();
             let repetitions = (TARGET_CALLS / size).max(1);
             let calls = size * repetitions;
             for (direction, reverse) in [("next", false), ("prev", true)] {

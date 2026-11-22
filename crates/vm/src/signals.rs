@@ -905,6 +905,8 @@ pub(crate) enum RemoteOp {
     /// `ERTS_PSTT_PRIO_SIG`: a system task without reply whose only purpose is to elevate
     /// the target's priority until it has handled its incoming signals.
     PrioSig,
+    /// `ERTS_PSTT_ETS_FREE_FIXATION`: remove a detached `DbFixation` from the target PSD list.
+    FreeEtsFixation { address: usize },
 }
 
 pub(crate) enum Submit {
@@ -1078,6 +1080,33 @@ pub(crate) fn submit_sys_task(
     }
 }
 
+/// Queue `ERTS_PSTT_ETS_FREE_FIXATION` on the process that owns the PSD node.
+// Port of erts/emulator/beam/erl_process.c (`erts_schedule_ets_free_fixation`), OTP-29.1.1.
+pub(crate) fn submit_ets_free_fixation(
+    ctx: &mut RunCtx<'_, crate::Process>,
+    target: Pid,
+    address: usize,
+) -> Result<(), VmError> {
+    let Some(priority) = ctx.process_priority(target) else {
+        return Ok(());
+    };
+    let task = Pending {
+        id: 0,
+        from: ctx.pid(),
+        op: RemoteOp::FreeEtsFixation { address },
+    };
+    match ctx.signal_sys_task(
+        target,
+        sys_task_signal(sys_index(priority), Some(task)),
+        priority,
+    ) {
+        Ok(()) | Err(arinsal_sched::Error::NoProcess) => Ok(()),
+        Err(error) => Err(VmError::Unsupported(format!(
+            "ETS fixation signal: {error}"
+        ))),
+    }
+}
+
 /// Raise `target`'s priority to the caller's user priority while it handles incoming signals.
 ///
 /// Port of erts/emulator/beam/erl_proc_sig_queue.c:1275 (maybe_elevate_sig_handling_prio) and
@@ -1183,6 +1212,13 @@ fn run_request(
     index: usize,
     pending: Pending,
 ) -> Result<(), VmError> {
+    if let RemoteOp::FreeEtsFixation { address } = &pending.op {
+        crate::natives::ets::with_current_fixed_tables(process, |fixations, _| {
+            fixations.remove_address(*address);
+        });
+        crate::natives::ets::bump_direct(process, 1);
+        return Ok(());
+    }
     // Port of erts/emulator/beam/erl_process.c:10829-10833 and 10878-10895 (execute_sys_tasks,
     // F_DISABLE_GC with ERTS_PSTT_GC_MAJOR/MINOR/CLA), OTP-29.1.1: the task waits (reply
     // included) in the delayed queue until `erts_set_gc_state(1)` moves it back.
@@ -1442,6 +1478,7 @@ pub(crate) fn sys_task_signal_failed(
 fn fail_sys_task(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>, task: Pending) {
     match task.op {
         RemoteOp::PrioSig => {}
+        RemoteOp::FreeEtsFixation { .. } => {}
         // ERTS_PSTT_CLA of an exiting process answers `ok`.
         RemoteOp::CopyLiteralArea { request, .. } => {
             let _ =
