@@ -67,7 +67,9 @@ fn on_heap_message_is_a_gc_root_in_the_process_heap() {
 /// the new heap against the old base.
 #[test]
 fn collection_publishes_the_new_heap_to_the_native_header() {
+    let _node = crate::boot::test_node();
     let mut process = Process::new();
+    process.runtime = crate::erl_init::erts_runtime();
     arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
     let before = (process.heap.abi.heap, process.heap.abi.hend);
     // Force a collection that grows the young heap.

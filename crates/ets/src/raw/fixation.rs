@@ -1,0 +1,601 @@
+//! `DbFixation` intrusive table tree and process list.
+
+use arinsal_term::{MagicBin, MagicWeak, Term, cmp};
+
+use crate::Tid;
+
+/// One `DbFixation`, linked in a table's `fixing_procs` tree and a process's PSD list.
+struct DbFixation {
+    pid: Term,
+    table: MagicBin,
+    count: usize,
+    parent: *mut DbFixation,
+    left: *mut DbFixation,
+    right: *mut DbFixation,
+    red: bool,
+    tabs_prev: *mut DbFixation,
+    tabs_next: *mut DbFixation,
+}
+
+/// The first fixation node in `ERTS_PSD_ETS_FIXED_TABLES`.
+pub struct ProcessFixations(*mut DbFixation);
+
+impl ProcessFixations {
+    /// An empty PSD slot.
+    pub const fn new() -> Self {
+        Self(std::ptr::null_mut())
+    }
+
+    /// Reconstitute the PSD's intrusive-list head.
+    ///
+    /// # Safety
+    /// A nonzero word must be a live `DbFixation` node protected by the process main lock.
+    pub unsafe fn from_word(word: usize) -> Self {
+        Self(word as *mut DbFixation)
+    }
+
+    /// The pointer word written back to `ERTS_PSD_ETS_FIXED_TABLES`.
+    pub fn word(&self) -> usize {
+        self.0 as usize
+    }
+
+    /// Insert a new node into the process's circular fixation list.
+    fn insert(&mut self, node: *mut DbFixation) {
+        // SAFETY: `node` is a live Box allocation and the PSD head is protected by its main lock.
+        unsafe {
+            if self.0.is_null() {
+                (*node).tabs_prev = node;
+                (*node).tabs_next = node;
+                self.0 = node;
+            } else {
+                let first = self.0;
+                let last = (*first).tabs_prev;
+                (*node).tabs_prev = last;
+                (*node).tabs_next = first;
+                (*last).tabs_next = node;
+                (*first).tabs_prev = node;
+            }
+        }
+    }
+
+    /// Remove and free one node by its table identity; a concurrent exit may already have done it.
+    pub fn remove_table(&mut self, tid: &Tid) -> bool {
+        // SAFETY: the process main lock protects every link; each linked node remains allocated
+        // until it is removed from this list.
+        unsafe {
+            let mut node = self.0;
+            if node.is_null() {
+                return false;
+            }
+            loop {
+                let next = (*node).tabs_next;
+                let same_table = MagicBin::ptr_eq(&(*node).table, &tid.0.0);
+                if same_table {
+                    self.remove_node(node);
+                    return true;
+                }
+                if next == self.0 {
+                    return false;
+                }
+                node = next;
+            }
+        }
+    }
+
+    /// Remove one node from the process list and release its allocation.
+    pub fn remove_first(&mut self) {
+        assert!(!self.0.is_null());
+        // SAFETY: the process main lock protects the head and its links.
+        unsafe { self.remove_node(self.0) };
+    }
+
+    /// Unlink the first process node while leaving its allocation for table cleanup.
+    pub(crate) fn take_first(&mut self) -> Option<FixationInfo> {
+        if self.0.is_null() {
+            return None;
+        }
+        // SAFETY: the process main lock protects the list and its linked allocations.
+        unsafe {
+            let node = self.0;
+            let info = FixationInfo {
+                table: (*node).table.clone(),
+                address: node as usize,
+            };
+            self.unlink_node(node);
+            Some(info)
+        }
+    }
+
+    unsafe fn remove_node(&mut self, node: *mut DbFixation) {
+        // SAFETY: the caller holds the process main lock and `node` is linked in this list.
+        unsafe {
+            self.unlink_node(node);
+            drop(Box::from_raw(node));
+        }
+    }
+
+    unsafe fn unlink_node(&mut self, node: *mut DbFixation) {
+        // SAFETY: caller holds the process main lock and `node` is in this list.
+        unsafe {
+            let next = (*node).tabs_next;
+            let prev = (*node).tabs_prev;
+            if next == node {
+                debug_assert_eq!(prev, node);
+                self.0 = std::ptr::null_mut();
+            } else {
+                (*prev).tabs_next = next;
+                (*next).tabs_prev = prev;
+                if self.0 == node {
+                    self.0 = next;
+                }
+            }
+            (*node).tabs_prev = std::ptr::null_mut();
+            (*node).tabs_next = std::ptr::null_mut();
+        }
+    }
+
+    /// Remove a detached table node by the pointer carried in its ETS free-fixation task.
+    pub fn remove_address(&mut self, address: usize) -> bool {
+        // SAFETY: the task carries an address formerly linked in this process list. We compare
+        // the address before dereferencing, so process-exit cleanup may already have freed it.
+        unsafe {
+            let mut node = self.0;
+            if node.is_null() {
+                return false;
+            }
+            loop {
+                let next = (*node).tabs_next;
+                if node as usize == address {
+                    self.remove_node(node);
+                    return true;
+                }
+                if next == self.0 {
+                    return false;
+                }
+                node = next;
+            }
+        }
+    }
+}
+
+impl Default for ProcessFixations {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The process-side view of the first `DbFixation` node.
+pub(crate) struct FixationInfo {
+    pub(crate) table: MagicBin,
+    pub(crate) address: usize,
+}
+
+/// A table deletion work item equivalent to the pointer in `ERTS_PSTT_ETS_FREE_FIXATION`.
+#[derive(Clone, Copy)]
+pub struct DetachedFixation {
+    pub pid: Term,
+    pub address: usize,
+}
+
+/// The root of a table's `fixing_procs` red-black tree.
+pub(crate) struct FixingProcs {
+    root: *mut DbFixation,
+}
+
+// SAFETY: the only owner is one table, and every tree access is under that table's rwlock.
+unsafe impl Send for FixingProcs {}
+// SAFETY: shared references expose no tree operations; callers need the table write guard.
+unsafe impl Sync for FixingProcs {}
+
+impl FixingProcs {
+    pub(crate) const fn new() -> Self {
+        Self {
+            root: std::ptr::null_mut(),
+        }
+    }
+
+    /// Increment the process's fixation, inserting its `DbFixation` on first use.
+    pub(crate) fn fix(&mut self, pid: Term, table: &MagicWeak, process: &mut ProcessFixations) {
+        if let Some(node) = self.lookup(pid) {
+            // SAFETY: the tree root and node links are protected by the table lock.
+            unsafe { (*node).count += 1 };
+            return;
+        }
+        let node = Box::into_raw(Box::new(DbFixation {
+            pid,
+            table: table
+                .upgrade()
+                .expect("a live table's btid has a strong reference"),
+            count: 1,
+            parent: std::ptr::null_mut(),
+            left: std::ptr::null_mut(),
+            right: std::ptr::null_mut(),
+            red: true,
+            tabs_prev: std::ptr::null_mut(),
+            tabs_next: std::ptr::null_mut(),
+        }));
+        self.insert_node(node);
+        process.insert(node);
+    }
+
+    /// Decrement one fixation and unlink the process node when its count reaches zero.
+    pub(crate) fn unfix(&mut self, pid: Term, process: &mut ProcessFixations) -> bool {
+        let Some(node) = self.lookup(pid) else {
+            return false;
+        };
+        // SAFETY: the table lock protects the tree and the process main lock protects its list.
+        unsafe {
+            (*node).count -= 1;
+            if (*node).count == 0 {
+                self.delete_node(node);
+                process.remove_node(node);
+            }
+        }
+        true
+    }
+
+    /// Drop every table-side node while leaving zero-count nodes for their process cleanup.
+    pub(crate) fn detach_all(&mut self) -> Vec<DetachedFixation> {
+        let mut detached = Vec::new();
+        while !self.root.is_null() {
+            let node = self.root;
+            // SAFETY: the table lock protects this node; its process-list links stay allocated.
+            unsafe {
+                detached.push(DetachedFixation {
+                    pid: (*node).pid,
+                    address: node as usize,
+                });
+                self.delete_node(node);
+                (*node).count = 0;
+            }
+        }
+        detached
+    }
+
+    /// Find a process node in the table's tree.
+    fn lookup(&self, pid: Term) -> Option<*mut DbFixation> {
+        // SAFETY: the table lock protects every node reached from the root.
+        unsafe {
+            let mut node = self.root;
+            while !node.is_null() {
+                match cmp(pid, (*node).pid) {
+                    std::cmp::Ordering::Less => node = (*node).left,
+                    std::cmp::Ordering::Greater => node = (*node).right,
+                    std::cmp::Ordering::Equal => return Some(node),
+                }
+            }
+        }
+        None
+    }
+
+    /// Remove a process-exit node from the tree after its PSD link was cleared.
+    pub(crate) fn cleanup_exit(&mut self, address: usize) -> usize {
+        // SAFETY: the caller holds the table lock; a live tree node remains allocated until this
+        // operation removes it.
+        unsafe {
+            let node = address as *mut DbFixation;
+            let count = (*node).count;
+            self.delete_node(node);
+            drop(Box::from_raw(node));
+            count
+        }
+    }
+
+    /// Free a node removed from the table tree by `detach_all`.
+    pub(crate) fn free_detached(address: usize) {
+        // SAFETY: `detach_all` removed this allocation from the table tree and exactly one
+        // process cleanup or free-fixation task owns its deallocation.
+        unsafe { drop(Box::from_raw(address as *mut DbFixation)) };
+    }
+
+    /// List `(pid, count)` entries in process-key order for `ets:info/2`.
+    pub(crate) fn snapshot(&self) -> Vec<(Term, usize)> {
+        let mut pending = Vec::new();
+        let mut rows = Vec::new();
+        let mut node = self.root;
+        // SAFETY: the table lock protects the tree during this in-order walk.
+        unsafe {
+            while !node.is_null() || !pending.is_empty() {
+                while !node.is_null() {
+                    pending.push(node);
+                    node = (*node).left;
+                }
+                node = pending.pop().expect("non-empty fixation walk");
+                rows.push(((*node).pid, (*node).count));
+                node = (*node).right;
+            }
+        }
+        rows
+    }
+
+    /// Count the live `DbFixation` nodes without allocating a snapshot.
+    pub(crate) fn len(&self) -> usize {
+        fn count(node: *mut DbFixation) -> usize {
+            if node.is_null() {
+                return 0;
+            }
+            // SAFETY: callers hold the owning table lock while the tree links are read.
+            let (left, right) = unsafe { ((*node).left, (*node).right) };
+            1 + count(left) + count(right)
+        }
+        count(self.root)
+    }
+
+    fn insert_node(&mut self, node: *mut DbFixation) {
+        // SAFETY: the table lock protects the root, and `node` is a fresh Box allocation.
+        unsafe {
+            let mut parent = std::ptr::null_mut();
+            let mut cursor = self.root;
+            while !cursor.is_null() {
+                parent = cursor;
+                cursor = if cmp((*node).pid, (*cursor).pid) == std::cmp::Ordering::Less {
+                    (*cursor).left
+                } else {
+                    (*cursor).right
+                };
+            }
+            (*node).parent = parent;
+            if parent.is_null() {
+                self.root = node;
+            } else if cmp((*node).pid, (*parent).pid) == std::cmp::Ordering::Less {
+                (*parent).left = node;
+            } else {
+                (*parent).right = node;
+            }
+            self.insert_fixup(node);
+        }
+    }
+
+    unsafe fn insert_fixup(&mut self, mut node: *mut DbFixation) {
+        // SAFETY: all pointers belong to this table's locked red-black tree.
+        unsafe {
+            while !(*node).parent.is_null() && (*(*node).parent).red {
+                let parent = (*node).parent;
+                let grand = (*parent).parent;
+                if parent == (*grand).left {
+                    let uncle = (*grand).right;
+                    if !uncle.is_null() && (*uncle).red {
+                        (*parent).red = false;
+                        (*uncle).red = false;
+                        (*grand).red = true;
+                        node = grand;
+                    } else {
+                        if node == (*parent).right {
+                            node = parent;
+                            self.rotate_left(node);
+                        }
+                        let parent = (*node).parent;
+                        let grand = (*parent).parent;
+                        (*parent).red = false;
+                        (*grand).red = true;
+                        self.rotate_right(grand);
+                    }
+                } else {
+                    let uncle = (*grand).left;
+                    if !uncle.is_null() && (*uncle).red {
+                        (*parent).red = false;
+                        (*uncle).red = false;
+                        (*grand).red = true;
+                        node = grand;
+                    } else {
+                        if node == (*parent).left {
+                            node = parent;
+                            self.rotate_right(node);
+                        }
+                        let parent = (*node).parent;
+                        let grand = (*parent).parent;
+                        (*parent).red = false;
+                        (*grand).red = true;
+                        self.rotate_left(grand);
+                    }
+                }
+            }
+            if !self.root.is_null() {
+                (*self.root).red = false;
+            }
+        }
+    }
+
+    unsafe fn delete_node(&mut self, node: *mut DbFixation) {
+        // SAFETY: `node` is in this table's locked red-black tree.
+        unsafe {
+            let mut moved = node;
+            let mut moved_was_red = (*moved).red;
+            let child;
+            let child_parent;
+            if (*node).left.is_null() {
+                child = (*node).right;
+                child_parent = (*node).parent;
+                self.transplant(node, (*node).right);
+            } else if (*node).right.is_null() {
+                child = (*node).left;
+                child_parent = (*node).parent;
+                self.transplant(node, (*node).left);
+            } else {
+                moved = self.minimum((*node).right);
+                moved_was_red = (*moved).red;
+                child = (*moved).right;
+                if (*moved).parent == node {
+                    child_parent = moved;
+                    if !child.is_null() {
+                        (*child).parent = moved;
+                    }
+                } else {
+                    child_parent = (*moved).parent;
+                    self.transplant(moved, (*moved).right);
+                    (*moved).right = (*node).right;
+                    (*(*moved).right).parent = moved;
+                }
+                self.transplant(node, moved);
+                (*moved).left = (*node).left;
+                (*(*moved).left).parent = moved;
+                (*moved).red = (*node).red;
+            }
+            if !moved_was_red {
+                self.delete_fixup(child, child_parent);
+            }
+            (*node).parent = std::ptr::null_mut();
+            (*node).left = std::ptr::null_mut();
+            (*node).right = std::ptr::null_mut();
+        }
+    }
+
+    unsafe fn delete_fixup(&mut self, mut node: *mut DbFixation, mut parent: *mut DbFixation) {
+        // SAFETY: the table lock protects this red-black tree; null children are black sentinels.
+        unsafe {
+            while node != self.root && (node.is_null() || !(*node).red) {
+                if parent.is_null() {
+                    break;
+                }
+                if node == (*parent).left {
+                    let mut sibling = (*parent).right;
+                    if !sibling.is_null() && (*sibling).red {
+                        (*sibling).red = false;
+                        (*parent).red = true;
+                        self.rotate_left(parent);
+                        sibling = (*parent).right;
+                    }
+                    if sibling.is_null()
+                        || ((*sibling).left.is_null() || !(*(*sibling).left).red)
+                            && ((*sibling).right.is_null() || !(*(*sibling).right).red)
+                    {
+                        if !sibling.is_null() {
+                            (*sibling).red = true;
+                        }
+                        node = parent;
+                        parent = (*node).parent;
+                    } else {
+                        if (*sibling).right.is_null() || !(*(*sibling).right).red {
+                            if !(*sibling).left.is_null() {
+                                (*(*sibling).left).red = false;
+                            }
+                            (*sibling).red = true;
+                            self.rotate_right(sibling);
+                            sibling = (*parent).right;
+                        }
+                        (*sibling).red = (*parent).red;
+                        (*parent).red = false;
+                        if !(*sibling).right.is_null() {
+                            (*(*sibling).right).red = false;
+                        }
+                        self.rotate_left(parent);
+                        node = self.root;
+                        parent = std::ptr::null_mut();
+                    }
+                } else {
+                    let mut sibling = (*parent).left;
+                    if !sibling.is_null() && (*sibling).red {
+                        (*sibling).red = false;
+                        (*parent).red = true;
+                        self.rotate_right(parent);
+                        sibling = (*parent).left;
+                    }
+                    if sibling.is_null()
+                        || ((*sibling).right.is_null() || !(*(*sibling).right).red)
+                            && ((*sibling).left.is_null() || !(*(*sibling).left).red)
+                    {
+                        if !sibling.is_null() {
+                            (*sibling).red = true;
+                        }
+                        node = parent;
+                        parent = (*node).parent;
+                    } else {
+                        if (*sibling).left.is_null() || !(*(*sibling).left).red {
+                            if !(*sibling).right.is_null() {
+                                (*(*sibling).right).red = false;
+                            }
+                            (*sibling).red = true;
+                            self.rotate_left(sibling);
+                            sibling = (*parent).left;
+                        }
+                        (*sibling).red = (*parent).red;
+                        (*parent).red = false;
+                        if !(*sibling).left.is_null() {
+                            (*(*sibling).left).red = false;
+                        }
+                        self.rotate_right(parent);
+                        node = self.root;
+                        parent = std::ptr::null_mut();
+                    }
+                }
+            }
+            if !node.is_null() {
+                (*node).red = false;
+            }
+        }
+    }
+
+    unsafe fn transplant(&mut self, from: *mut DbFixation, to: *mut DbFixation) {
+        // SAFETY: both nodes are in this table's locked tree and `to` may be null.
+        unsafe {
+            if (*from).parent.is_null() {
+                self.root = to;
+            } else if from == (*(*from).parent).left {
+                (*(*from).parent).left = to;
+            } else {
+                (*(*from).parent).right = to;
+            }
+            if !to.is_null() {
+                (*to).parent = (*from).parent;
+            }
+        }
+    }
+
+    unsafe fn minimum(&self, mut node: *mut DbFixation) -> *mut DbFixation {
+        // SAFETY: `node` is non-null and belongs to the locked tree.
+        unsafe {
+            while !(*node).left.is_null() {
+                node = (*node).left;
+            }
+            node
+        }
+    }
+
+    unsafe fn rotate_left(&mut self, node: *mut DbFixation) {
+        // SAFETY: `node` and its right child belong to the locked tree.
+        unsafe {
+            let pivot = (*node).right;
+            (*node).right = (*pivot).left;
+            if !(*pivot).left.is_null() {
+                (*(*pivot).left).parent = node;
+            }
+            (*pivot).parent = (*node).parent;
+            if (*node).parent.is_null() {
+                self.root = pivot;
+            } else if node == (*(*node).parent).left {
+                (*(*node).parent).left = pivot;
+            } else {
+                (*(*node).parent).right = pivot;
+            }
+            (*pivot).left = node;
+            (*node).parent = pivot;
+        }
+    }
+
+    unsafe fn rotate_right(&mut self, node: *mut DbFixation) {
+        // SAFETY: `node` and its left child belong to the locked tree.
+        unsafe {
+            let pivot = (*node).left;
+            (*node).left = (*pivot).right;
+            if !(*pivot).right.is_null() {
+                (*(*pivot).right).parent = node;
+            }
+            (*pivot).parent = (*node).parent;
+            if (*node).parent.is_null() {
+                self.root = pivot;
+            } else if node == (*(*node).parent).right {
+                (*(*node).parent).right = pivot;
+            } else {
+                (*(*node).parent).left = pivot;
+            }
+            (*pivot).right = node;
+            (*node).parent = pivot;
+        }
+    }
+}
+
+impl Default for FixingProcs {
+    fn default() -> Self {
+        Self::new()
+    }
+}

@@ -2605,7 +2605,7 @@ pub(crate) fn internal_state_set(
                     .ets
                     .read()
                     .unwrap()
-                    .debug_set_catree_mode(tid, random, enabled)
+                    .debug_set_catree_mode(&tid, random, enabled)
             });
             return if changed {
                 Ok(Term::atom(arinsal_term::atoms::OK))

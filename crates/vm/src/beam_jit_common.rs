@@ -533,7 +533,9 @@ mod tests {
 
     #[test]
     fn beam_jit_call_bif_runs_the_body_and_gc_epilogue() {
+        let _node = crate::boot::test_node();
         let mut process = crate::Process::new();
+        process.runtime = crate::erl_init::erts_runtime();
         let value =
             arinsal_term::TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap))
                 .tuple(&[

@@ -114,7 +114,9 @@ mod boot_loop1_shared_tests {
 
     #[test]
     fn collection_roots_only_the_live_registers() {
+        let _node = crate::boot::test_node();
         let mut process = Process::new();
+        process.runtime = crate::erl_init::erts_runtime();
         // `reg`, the register array the caller holds.
         let mut reg = [Term::NIL; 2];
         process.ensure_objv(2, &mut reg[..0]);

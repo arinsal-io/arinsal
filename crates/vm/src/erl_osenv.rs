@@ -2,7 +2,7 @@
 //! The process-wide OS environment and the per-port merged environment.
 
 use std::ffi::OsString;
-use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 type Index = usize;
 const NIL: Index = Index::MAX;
@@ -27,7 +27,7 @@ pub(crate) struct ErlOsEnv {
 
 impl ErlOsEnv {
     /// Port of `erts_osenv_init`.
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             nodes: Vec::new(),
             free: Vec::new(),
@@ -459,28 +459,30 @@ impl<'a> Iterator for EnvIter<'a> {
     }
 }
 
-static GLOBAL_ENV: OnceLock<RwLock<ErlOsEnv>> = OnceLock::new();
+static GLOBAL_ENV: RwLock<ErlOsEnv> = RwLock::new(ErlOsEnv::new());
 
-/// Port of `erts_sys_env_init` and `import_initial_env`: import the host environment once.
-fn global() -> &'static RwLock<ErlOsEnv> {
-    GLOBAL_ENV.get_or_init(|| {
-        use std::os::unix::ffi::OsStrExt;
-        let mut env = ErlOsEnv::new();
-        for (key, value) in std::env::vars_os() {
-            env.put(key.as_os_str().as_bytes(), value.as_os_str().as_bytes());
-        }
-        RwLock::new(env)
-    })
+/// Port of `erts_sys_env_init` and `import_initial_env`: import `environ` during emulator boot.
+// Port of erts/emulator/sys/unix/sys_env.c (`erts_sys_env_init`, `import_initial_env`), OTP-29.1.1.
+pub(crate) fn erts_sys_env_init(initial_env: &[(String, String)]) {
+    use std::os::unix::ffi::OsStrExt;
+    let mut env = GLOBAL_ENV.write().unwrap();
+    *env = ErlOsEnv::new();
+    for (key, value) in std::env::vars_os() {
+        env.put(key.as_os_str().as_bytes(), value.as_os_str().as_bytes());
+    }
+    for (key, value) in initial_env {
+        env.put(key.as_bytes(), value.as_bytes());
+    }
 }
 
 /// Port of `erts_sys_rlock_global_osenv`.
 pub(crate) fn read() -> RwLockReadGuard<'static, ErlOsEnv> {
-    global().read().unwrap()
+    GLOBAL_ENV.read().unwrap()
 }
 
 /// Port of `erts_sys_rwlock_global_osenv`.
 pub(crate) fn write() -> RwLockWriteGuard<'static, ErlOsEnv> {
-    global().write().unwrap()
+    GLOBAL_ENV.write().unwrap()
 }
 
 /// Port of `erts_sys_explicit_8bit_getenv`, used by driver-facing VM code.
@@ -491,14 +493,6 @@ pub(crate) fn get(key: &[u8]) -> Option<Vec<u8>> {
 /// Port of `erts_sys_explicit_8bit_putenv`, used by driver-facing VM code.
 pub(crate) fn put(key: &[u8], value: &[u8]) {
     write().put(key, value);
-}
-
-/// Add boot-provided variables to the imported environment.
-pub(crate) fn seed(vars: &[(String, String)]) {
-    let mut env = write();
-    for (key, value) in vars {
-        env.put(key.as_bytes(), value.as_bytes());
-    }
 }
 
 /// Merge the global tree with port options, in the same source-tree walk order as erts.

@@ -235,10 +235,6 @@ pub(crate) fn node() -> std::sync::MutexGuard<'static, arinsal_vm::Vm> {
     NODE.get_or_init(|| {
         let root = arinsal_difftest::reference::otp_root().expect("OTP root (erl on PATH)");
         let bindir = test_bindir();
-        arinsal_vm::boot::seed_environment(&[
-            ("BINDIR".into(), bindir.display().to_string()),
-            ("ERL_ROOTDIR".into(), root.display().to_string()),
-        ]);
         let mut env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
         env.insert("ERL_ROOTDIR".into(), root.display().to_string());
         env.insert("BINDIR".into(), bindir.display().to_string());
@@ -251,6 +247,13 @@ pub(crate) fn node() -> std::sync::MutexGuard<'static, arinsal_vm::Vm> {
         );
         let launch = arinsal_args::parse(&argv, &env)
             .unwrap_or_else(|error| panic!("test node arguments: {error:?}"));
+        let initial_env = [
+            ("ROOTDIR".into(), launch.root_dir.clone()),
+            ("BINDIR".into(), launch.bin_dir.clone()),
+            ("EMU".into(), "beam".into()),
+            ("PROGNAME".into(), "erl".into()),
+            ("PATH".into(), launch.path.clone()),
+        ];
         arinsal_args::configure_emulator_flags(launch.emulator.clone());
         let workers = arinsal_vm::boot::workers_from_emulator_flags(&launch.emulator);
         let mut vm = arinsal_vm::boot::erl_start(
@@ -260,6 +263,7 @@ pub(crate) fn node() -> std::sync::MutexGuard<'static, arinsal_vm::Vm> {
             false,
             true,
             None,
+            &initial_env,
         )
         .expect("start test node");
         // `init:get_status/0` calls the registered `init`, which `init:boot/1` registers first.

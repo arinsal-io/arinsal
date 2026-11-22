@@ -437,7 +437,8 @@ fn is_echild(error: &io::Error) -> bool {
 }
 
 fn spawn(ebin: &std::path::Path, erl_args: &[String]) -> Result<Process, Error> {
-    let mut command = Command::new("erl");
+    let mut command =
+        crate::reference::erl().ok_or_else(|| Error::Protocol("OTP erlexec unavailable".into()))?;
     command
         .args(erl_args)
         .args(["-noshell", "-pa"])

@@ -35,7 +35,7 @@ fn insert_range(table: &SharedTable, start: i64, count: i64) {
 fn shared_table(options: TableOptions) -> SharedTable {
     let mut registry = Registry::new();
     let tid = registry.create(options).unwrap();
-    registry.shared(tid).unwrap().clone()
+    registry.shared(&tid).unwrap().clone()
 }
 
 fn main() {
@@ -50,7 +50,7 @@ fn main() {
         let mut registry = Registry::new();
         let table = registry.create(options()).unwrap();
 
-        let mut table = registry.get_mut(table).unwrap();
+        let mut table = registry.get_mut(&table).unwrap();
         let mut heap = VecHeap::new();
         let start = Instant::now();
         for i in 0..N {

@@ -1,7 +1,9 @@
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
+use arinsal_ets::raw::ProcessFixations;
 use arinsal_ets::{Protection, Registry, TableOptions, TableType, WriteConcurrency};
 use arinsal_term::{Term, TermBuilder, VecHeap, global_atoms, to_owned};
+use similar_asserts::assert_eq;
 use std::thread;
 
 fn options(table_type: TableType, write_concurrency: WriteConcurrency) -> TableOptions {
@@ -29,7 +31,7 @@ fn object(heap: &mut VecHeap, key: i64, value: i64) -> Term {
 fn lookup_values(registry: &Registry, tid: arinsal_ets::Tid, key: i64) -> Vec<OwnedTerm> {
     let mut heap = VecHeap::new();
     registry
-        .get(tid)
+        .get(&tid)
         .unwrap()
         .lookup(Term::small(key).unwrap(), &mut heap)
         .unwrap()
@@ -50,30 +52,30 @@ fn grow_and_shrink() {
             heap = VecHeap::new();
         }
         let item = object(&mut heap, key, key);
-        registry.get_mut(tid).unwrap().insert(&[item]).unwrap();
+        registry.get_mut(&tid).unwrap().insert(&[item]).unwrap();
     }
     assert!(
         registry
-            .get(tid)
+            .get(&tid)
             .unwrap()
             .slot(5000, &mut VecHeap::new())
             .is_ok()
     );
-    assert_eq!(registry.get(tid).unwrap().len(), 6000);
+    assert_eq!(registry.get(&tid).unwrap().len(), 6000);
     for key in 0..5900 {
         registry
-            .get_mut(tid)
+            .get_mut(&tid)
             .unwrap()
             .delete_key(Term::small(key).unwrap());
     }
     assert!(
         registry
-            .get(tid)
+            .get(&tid)
             .unwrap()
             .slot(3000, &mut VecHeap::new())
             .is_err()
     );
-    assert_eq!(registry.get(tid).unwrap().len(), 100);
+    assert_eq!(registry.get(&tid).unwrap().len(), 100);
 }
 
 #[test]
@@ -91,9 +93,9 @@ fn bag_semantics_vs_erl() {
     let mut heap = VecHeap::new();
     for value in [10, 10, 20] {
         let item = object(&mut heap, 1, value);
-        registry.get_mut(tid).unwrap().insert(&[item]).unwrap();
+        registry.get_mut(&tid).unwrap().insert(&[item]).unwrap();
     }
-    assert_eq!(lookup_values(&registry, tid, 1), expected);
+    assert_eq!(lookup_values(&registry, tid.clone(), 1), expected);
 }
 
 #[test]
@@ -112,9 +114,9 @@ fn duplicate_bag_semantics_vs_erl() {
     let mut heap = VecHeap::new();
     for value in [10, 10, 20] {
         let item = object(&mut heap, 1, value);
-        registry.get_mut(tid).unwrap().insert(&[item]).unwrap();
+        registry.get_mut(&tid).unwrap().insert(&[item]).unwrap();
     }
-    assert_eq!(lookup_values(&registry, tid, 1), expected);
+    assert_eq!(lookup_values(&registry, tid.clone(), 1), expected);
 }
 
 #[test]
@@ -152,10 +154,10 @@ fn iteration_order_vs_erl() {
                     .unwrap(),
             };
             let object = TermBuilder::new(&mut heap).tuple(&[key, value]).unwrap();
-            registry.get_mut(tid).unwrap().insert(&[object]).unwrap();
+            registry.get_mut(&tid).unwrap().insert(&[object]).unwrap();
         }
         let actual = registry
-            .get(tid)
+            .get(&tid)
             .unwrap()
             .tab2list(&mut VecHeap::new())
             .unwrap()
@@ -185,16 +187,22 @@ fn safe_fixtable_iteration() {
     let mut heap = VecHeap::new();
     for key in 0..16 {
         let item = object(&mut heap, key, key);
-        registry.get_mut(tid).unwrap().insert(&[item]).unwrap();
+        registry.get_mut(&tid).unwrap().insert(&[item]).unwrap();
     }
-    let mut table = registry.get_mut(tid).unwrap();
-    table.safe_fixtable(true).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
+    let mut process_fixations = ProcessFixations::new();
+    let pid = Term::pid(1, 0).unwrap();
+    table
+        .safe_fixtable_for_at(pid, true, Term::NIL, Term::NIL, &mut process_fixations)
+        .unwrap();
     for key in 0..16 {
         let key = Term::small(key).unwrap();
         table.delete_key(key);
         let _ = table.next(key, &mut VecHeap::new()).unwrap();
     }
-    table.safe_fixtable(false).unwrap();
+    table
+        .safe_fixtable_for_at(pid, false, Term::NIL, Term::NIL, &mut process_fixations)
+        .unwrap();
     assert_eq!(table.len(), 0);
 }
 
@@ -204,7 +212,7 @@ fn concurrent_insert_lookup() {
     let tid = registry
         .create(options(TableType::Set, WriteConcurrency::Enabled))
         .unwrap();
-    let table = registry.shared(tid).unwrap().clone();
+    let table = registry.shared(&tid).unwrap().clone();
     let mut workers = Vec::new();
     for worker in 0..8_i64 {
         let table = table.clone();
@@ -263,10 +271,10 @@ fn lookup_list_matches_lookup_order() {
         let mut heap = VecHeap::new();
         for (key, value) in [(1, 10), (1, 11), (1, 10), (2, 20), (3, 30), (1, 12)] {
             let item = object(&mut heap, key, value);
-            registry.get_mut(tid).unwrap().insert(&[item]).unwrap();
+            registry.get_mut(&tid).unwrap().insert(&[item]).unwrap();
         }
         for key in [1, 2, 4] {
-            let table = registry.get(tid).unwrap();
+            let table = registry.get(&tid).unwrap();
             let mut out = VecHeap::new();
             let expected = table.lookup(Term::small(key).unwrap(), &mut out).unwrap();
             let expected: Vec<_> = expected.into_iter().map(|t| to_owned(t).unwrap()).collect();
@@ -297,9 +305,9 @@ fn lookup_element_list_matches_lookup_element_order() {
         let mut heap = VecHeap::new();
         for (key, value) in [(1, 10), (1, 11), (1, 10), (2, 20), (1, 12)] {
             let item = object(&mut heap, key, value);
-            registry.get_mut(tid).unwrap().insert(&[item]).unwrap();
+            registry.get_mut(&tid).unwrap().insert(&[item]).unwrap();
         }
-        let table = registry.get(tid).unwrap();
+        let table = registry.get(&tid).unwrap();
         let mut out = VecHeap::new();
         let key = Term::small(1).unwrap();
         let expected: Vec<_> = table
@@ -336,12 +344,12 @@ fn tid_term_is_the_tables_magic_reference() {
         .create(options(TableType::Set, WriteConcurrency::Disabled))
         .unwrap();
     let mut heap = VecHeap::new();
-    let first = registry.tid_term(tid, &mut heap).unwrap();
-    let again = registry.tid_term(tid, &mut heap).unwrap();
-    let second = registry.tid_term(other, &mut heap).unwrap();
+    let first = registry.tid_term(&tid, &mut heap).unwrap();
+    let again = registry.tid_term(&tid, &mut heap).unwrap();
+    let second = registry.tid_term(&other, &mut heap).unwrap();
     assert!(first.is_magic_ref());
     // The reference resolves to its table without a registry lookup.
-    assert_eq!(arinsal_ets::Tid::from_term(first), Some(tid));
+    assert_eq!(arinsal_ets::Tid::from_term(first), Some(tid.clone()));
     assert_eq!(arinsal_ets::Tid::from_term(second), Some(other));
     // Every handle of one table is the same reference; tables differ.
     assert!(arinsal_term::exact_eq(first, again));
@@ -351,7 +359,7 @@ fn tid_term_is_the_tables_magic_reference() {
     assert_eq!(arinsal_ets::Tid::from_term(plain), None);
     assert_eq!(arinsal_ets::Tid::from_term(Term::small(1).unwrap()), None);
     // A deleted table's reference still names its identity, but the registry no longer has it.
-    registry.delete(tid).unwrap();
-    assert_eq!(arinsal_ets::Tid::from_term(first), Some(tid));
-    assert!(registry.shared(tid).is_err());
+    registry.delete(&tid).unwrap();
+    assert_eq!(arinsal_ets::Tid::from_term(first), Some(tid.clone()));
+    assert!(registry.shared(&tid).is_err());
 }

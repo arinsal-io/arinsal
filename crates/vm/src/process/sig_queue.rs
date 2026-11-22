@@ -1178,7 +1178,7 @@ impl Process {
                 crate::proc_create::OriginMonitor,
                 Event<Message>,
             >(ctx.pid());
-            let _ = ctx.send_node(from, ack);
+            let _ = ctx.signal_node(from, ack);
         } else {
             let _ = ctx.signal(from, arinsal_sched::Signal::UnlinkAckSignal(id));
         }

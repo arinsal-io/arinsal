@@ -1,3 +1,5 @@
+//! Port of erts/emulator/beam/erl_bif_trace.c and erl_trace.c profile helpers.
+//!
 //! Miscellaneous OTP 29.1.1 BIFs whose state belongs to the VM process layer.
 
 use crate::process::Message;
@@ -5,16 +7,7 @@ use crate::{Process, VmError};
 use arinsal_etf::OwnedTerm as O;
 use arinsal_sched::RunCtx;
 use arinsal_term::{Term, TermBuilder, from_owned, to_owned};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-#[derive(Clone, Default)]
-struct Profile {
-    target: Option<O>,
-    flags: Vec<String>,
-    timestamp: Timestamp,
-}
+use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Clone, Copy, Default)]
 enum Timestamp {
@@ -27,32 +20,40 @@ enum Timestamp {
 const PROFILE_RUNNABLE_PROCS: u8 = 1;
 const PROFILE_SCHEDULER: u8 = 1 << 1;
 const PROFILE_RUNNABLE_PORTS: u8 = 1 << 2;
+const PROFILE_EXCLUSIVE: u8 = 1 << 3;
+// Port of erts/emulator/beam/erl_process.c (`erts_system_profile_flags`), OTP-29.1.1.
 static PROFILE_FLAGS: AtomicU8 = AtomicU8::new(0);
-static PROFILE_UNIQUE: AtomicU64 = AtomicU64::new(0);
-
-fn profile() -> &'static Mutex<Profile> {
-    static PROFILE: OnceLock<Mutex<Profile>> = OnceLock::new();
-    PROFILE.get_or_init(|| Mutex::new(Profile::default()))
-}
+// Port of erl_trace.h (`ERTS_TRACE_FLG_*_TIMESTAMP`) and erl_process.c
+// (`erts_system_profile_ts_type`), OTP-29.1.1.
+const PROFILE_TIMESTAMP_NOW: u8 = 1 << 0;
+const PROFILE_TIMESTAMP_STRICT_MONOTONIC: u8 = 1 << 1;
+const PROFILE_TIMESTAMP_MONOTONIC: u8 = 1 << 2;
+static PROFILE_TIMESTAMP: AtomicU8 = AtomicU8::new(PROFILE_TIMESTAMP_NOW);
 
 /// `erts_system_profile_clear`.
 // Port of erts/emulator/beam/erl_trace.c (erts_system_profile_clear), OTP-29.1.1.
 pub(crate) fn system_profile_clear() {
+    crate::erl_trace::set_system_profile(None);
     PROFILE_FLAGS.store(0, Ordering::Relaxed);
-    *profile().lock().unwrap() = Profile::default();
 }
 
 /// `system_profile_get`.
 // Port of erts/emulator/beam/erl_bif_trace.c:3725 (system_profile_get), OTP-29.1.1.
 pub(crate) fn profile_get(process: &mut Process) -> Result<Term, VmError> {
     // Port of erts/emulator/beam/erl_bif_trace.c:3725 (system_profile_get), OTP-29.1.1.
-    let p = profile().lock().unwrap().clone();
-    let Some(target) = p.target else {
+    let Some(target) = crate::erl_trace::get_system_profile() else {
         return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
     };
+    let enabled = PROFILE_FLAGS.load(Ordering::Relaxed);
     let flags = ["exclusive", "scheduler", "runnable_procs", "runnable_ports"]
         .into_iter()
-        .filter(|name| p.flags.iter().any(|flag| flag == name))
+        .filter(|name| match *name {
+            "exclusive" => enabled & PROFILE_EXCLUSIVE != 0,
+            "scheduler" => enabled & PROFILE_SCHEDULER != 0,
+            "runnable_procs" => enabled & PROFILE_RUNNABLE_PROCS != 0,
+            "runnable_ports" => enabled & PROFILE_RUNNABLE_PORTS != 0,
+            _ => false,
+        })
         .map(|name| O::Atom(name.to_owned()))
         .collect();
     let result = O::Tuple(vec![
@@ -74,8 +75,7 @@ pub(crate) fn profile_set(process: &mut Process, args: &[Term]) -> Result<Term, 
     let options = to_owned(args[1]).map_err(|_| badarg())?;
     if target == O::Atom("undefined".into()) || options == O::Nil {
         let previous = profile_get(process)?;
-        PROFILE_FLAGS.store(0, Ordering::Relaxed);
-        *profile().lock().unwrap() = Profile::default();
+        system_profile_clear();
         return Ok(previous);
     }
     let O::List { elems, tail } = &options else {
@@ -93,7 +93,7 @@ pub(crate) fn profile_set(process: &mut Process, args: &[Term]) -> Result<Term, 
         "strict_monotonic_timestamp",
         "monotonic_timestamp",
     ];
-    let mut flags: Vec<String> = Vec::new();
+    let mut enabled = 0;
     let mut timestamp = Timestamp::Now;
     for option in elems {
         let O::Atom(name) = option else {
@@ -102,12 +102,11 @@ pub(crate) fn profile_set(process: &mut Process, args: &[Term]) -> Result<Term, 
         if !allowed.contains(&name.as_str()) {
             return Err(badarg());
         }
-        if ["scheduler", "runnable_procs", "runnable_ports", "exclusive"].contains(&name.as_str())
-            && !flags.contains(name)
-        {
-            flags.push(name.clone())
-        }
         match name.as_str() {
+            "scheduler" => enabled |= PROFILE_SCHEDULER,
+            "runnable_procs" => enabled |= PROFILE_RUNNABLE_PROCS,
+            "runnable_ports" => enabled |= PROFILE_RUNNABLE_PORTS,
+            "exclusive" => enabled |= PROFILE_EXCLUSIVE,
             "timestamp" => timestamp = Timestamp::Now,
             "monotonic_timestamp" => timestamp = Timestamp::Monotonic,
             "strict_monotonic_timestamp" => timestamp = Timestamp::StrictMonotonic,
@@ -115,22 +114,9 @@ pub(crate) fn profile_set(process: &mut Process, args: &[Term]) -> Result<Term, 
         }
     }
     let previous = profile_get(process)?;
-    let mut enabled = 0;
-    if flags.iter().any(|flag| flag == "runnable_procs") {
-        enabled |= PROFILE_RUNNABLE_PROCS;
-    }
-    if flags.iter().any(|flag| flag == "scheduler") {
-        enabled |= PROFILE_SCHEDULER;
-    }
-    if flags.iter().any(|flag| flag == "runnable_ports") {
-        enabled |= PROFILE_RUNNABLE_PORTS;
-    }
-    *profile().lock().unwrap() = Profile {
-        target: Some(target),
-        flags,
-        timestamp,
-    };
+    crate::erl_trace::set_system_profile(Some(target));
     PROFILE_FLAGS.store(enabled, Ordering::Relaxed);
+    PROFILE_TIMESTAMP.store(timestamp_flag(timestamp), Ordering::Relaxed);
     Ok(previous)
 }
 
@@ -143,8 +129,13 @@ pub(crate) fn profile_scheduler_event(scheduler_id: u32, active: bool, active_sc
     if flags & PROFILE_SCHEDULER == 0 {
         return;
     }
-    let profile = profile().lock().unwrap().clone();
+    let Some(profile) = crate::erl_trace::get_system_profile() else {
+        return;
+    };
     let Some(target) = profile_target(&profile).and_then(arinsal_sched::Pid::to_term) else {
+        return;
+    };
+    let Some(timestamp) = profile_timestamp(profile_timestamp_mode()) else {
         return;
     };
     let Ok(message) = Message::from_owned(&O::Tuple(vec![
@@ -153,7 +144,7 @@ pub(crate) fn profile_scheduler_event(scheduler_id: u32, active: bool, active_sc
         O::Int(scheduler_id as i64),
         O::Atom(if active { "active" } else { "inactive" }.into()),
         O::Int(active_schedulers as i64),
-        profile_timestamp(profile.timestamp),
+        timestamp,
     ])) else {
         return;
     };
@@ -171,8 +162,13 @@ pub(crate) fn profile_port_event(port_id: u64, active: bool) {
     if PROFILE_FLAGS.load(Ordering::Relaxed) & PROFILE_RUNNABLE_PORTS == 0 {
         return;
     }
-    let profile = profile().lock().unwrap().clone();
+    let Some(profile) = crate::erl_trace::get_system_profile() else {
+        return;
+    };
     let Some(target) = profile_target(&profile) else {
+        return;
+    };
+    let Some(timestamp) = profile_timestamp(profile_timestamp_mode()) else {
         return;
     };
     let message = O::Tuple(vec![
@@ -184,7 +180,7 @@ pub(crate) fn profile_port_event(port_id: u64, active: bool) {
         },
         O::Atom(if active { "active" } else { "inactive" }.into()),
         O::Int(0),
-        profile_timestamp(profile.timestamp),
+        timestamp,
     ]);
     let mut heap = arinsal_term::ProcessHeap::new();
     let Ok(message) = from_owned(&message, &mut arinsal_bifs::ProcessHeapHandle(&mut heap)) else {
@@ -203,13 +199,13 @@ pub(crate) fn profile_port_event(port_id: u64, active: bool) {
     }
 }
 
-fn profile_target(profile: &Profile) -> Option<arinsal_sched::Pid> {
-    let Some(O::Pid {
+fn profile_target(profile: &O) -> Option<arinsal_sched::Pid> {
+    let O::Pid {
         node,
         id,
         serial,
         creation,
-    }) = profile.target.as_ref()
+    } = profile
     else {
         return None;
     };
@@ -236,13 +232,15 @@ pub(crate) fn profile_process_event(
     if flags & PROFILE_RUNNABLE_PROCS == 0 {
         return;
     }
-    let profile = profile().lock().unwrap().clone();
-    let Some(O::Pid {
+    let Some(profile) = crate::erl_trace::get_system_profile() else {
+        return;
+    };
+    let O::Pid {
         node,
         id,
         serial,
         creation,
-    }) = profile.target.as_ref()
+    } = &profile
     else {
         return;
     };
@@ -271,12 +269,15 @@ pub(crate) fn profile_process_event(
                 O::Int(i64::from(function.arity)),
             ])
         });
+    let Some(timestamp) = profile_timestamp(profile_timestamp_mode()) else {
+        return;
+    };
     let message = O::Tuple(vec![
         O::Atom("profile".into()),
         pid,
         O::Atom(if active { "active" } else { "inactive" }.into()),
         where_mfa,
-        profile_timestamp(profile.timestamp),
+        timestamp,
     ]);
     let Ok(message) = from_owned(
         &message,
@@ -297,32 +298,48 @@ pub(crate) fn profile_process_event(
     }
 }
 
-fn profile_timestamp(timestamp: Timestamp) -> O {
+fn timestamp_flag(timestamp: Timestamp) -> u8 {
+    match timestamp {
+        Timestamp::Now => PROFILE_TIMESTAMP_NOW,
+        Timestamp::Monotonic => PROFILE_TIMESTAMP_MONOTONIC,
+        Timestamp::StrictMonotonic => PROFILE_TIMESTAMP_STRICT_MONOTONIC,
+    }
+}
+
+fn profile_timestamp_mode() -> Timestamp {
+    match PROFILE_TIMESTAMP.load(Ordering::Relaxed) {
+        PROFILE_TIMESTAMP_MONOTONIC => Timestamp::Monotonic,
+        PROFILE_TIMESTAMP_STRICT_MONOTONIC => Timestamp::StrictMonotonic,
+        PROFILE_TIMESTAMP_NOW => Timestamp::Now,
+        _ => unreachable!("invalid erts_system_profile_ts_type"),
+    }
+}
+
+/// Capture the system profile timestamp using the VM-wide Erlang clock.
+// Port of erts/emulator/beam/erl_trace.c (`take_timestamp`, `write_timestamp`), OTP-29.1.1.
+fn profile_timestamp(timestamp: Timestamp) -> Option<O> {
     match timestamp {
         Timestamp::Now => {
-            let micros = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_micros();
-            O::Tuple(vec![
-                O::Int((micros / 1_000_000_000_000) as i64),
-                O::Int(((micros / 1_000_000) % 1_000_000) as i64),
-                O::Int((micros % 1_000_000) as i64),
-            ])
+            let micros = arinsal_sched::erl_time_sup::next_now_micros()?;
+            let seconds = micros.div_euclid(1_000_000);
+            Some(O::Tuple(vec![
+                O::Int(seconds.div_euclid(1_000_000)),
+                O::Int(seconds.rem_euclid(1_000_000)),
+                O::Int(micros.rem_euclid(1_000_000)),
+            ]))
         }
-        Timestamp::Monotonic | Timestamp::StrictMonotonic => {
-            static START: OnceLock<Instant> = OnceLock::new();
-            let nanos = START.get_or_init(Instant::now).elapsed().as_nanos() as i64;
-            if matches!(timestamp, Timestamp::Monotonic) {
-                O::Int(nanos)
-            } else {
-                O::Tuple(vec![
-                    O::Int(nanos),
-                    O::Int(PROFILE_UNIQUE.fetch_add(1, Ordering::Relaxed) as i64),
-                ])
-            }
-        }
+        Timestamp::Monotonic => Some(owned_integer(
+            arinsal_sched::erl_time_sup::monotonic_time_nanos(),
+        )),
+        Timestamp::StrictMonotonic => Some(O::Tuple(vec![
+            owned_integer(arinsal_sched::erl_time_sup::monotonic_time_nanos()),
+            owned_integer(arinsal_sched::unique::next_unique_monotonic()),
+        ])),
     }
+}
+
+fn owned_integer(value: i128) -> O {
+    i64::try_from(value).map_or_else(|_| O::BigInt(num_bigint::BigInt::from(value)), O::Int)
 }
 
 pub(crate) fn string_list_to_float(process: &mut Process, term: Term) -> Result<Term, VmError> {

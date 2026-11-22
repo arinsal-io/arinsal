@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 // the struct and its slot lock table live with the process locks in the scheduler.
 pub(crate) use arinsal_sched::erl_process_psd::{
     ERTS_PSD_CALL_MEMORY_BP, ERTS_PSD_CALL_TIME_BP, ERTS_PSD_DELAYED_GC_TASK_QS,
-    ERTS_PSD_DIST_ENTRY, ERTS_PSD_ERROR_HANDLER, ERTS_PSD_ETS_OWNED_TABLES,
-    ERTS_PSD_NFUNC_TRAP_WRAPPER, ERTS_PSD_PRIO_Q_INFO, ERTS_PSD_SAVED_CALLS_BUF, ERTS_PSD_SCHED_ID,
-    ERTS_PSD_SIZE, ErtsPSD,
+    ERTS_PSD_DIST_ENTRY, ERTS_PSD_ERROR_HANDLER, ERTS_PSD_ETS_FIXED_TABLES,
+    ERTS_PSD_ETS_OWNED_TABLES, ERTS_PSD_NFUNC_TRAP_WRAPPER, ERTS_PSD_PRIO_Q_INFO,
+    ERTS_PSD_SAVED_CALLS_BUF, ERTS_PSD_SCHED_ID, ERTS_PSD_SIZE, ErtsPSD,
 };
 
 /// The raw slot pointer `erts_psd_get` returns, or null when the process has no PSD.

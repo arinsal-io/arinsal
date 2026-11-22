@@ -1,5 +1,6 @@
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
+use arinsal_ets::raw::ProcessFixations;
 use arinsal_ets::{
     BigCounterOp, CounterOp, Protection, Registry, Table, TableOptions, TableType,
     WriteConcurrency,
@@ -11,6 +12,19 @@ use similar_asserts::assert_eq;
 fn atom(name: &str) -> OwnedTerm {
     OwnedTerm::atom(name)
 }
+
+fn safe_fix(table: &mut Table, process: &mut ProcessFixations, fixed: bool) {
+    table
+        .safe_fixtable_for_at(
+            Term::pid(1, 0).unwrap(),
+            fixed,
+            Term::NIL,
+            Term::NIL,
+            process,
+        )
+        .unwrap();
+}
+
 fn int(value: i64) -> OwnedTerm {
     OwnedTerm::Int(value)
 }
@@ -210,7 +224,8 @@ fn five_thousand_short_sequences_per_type_against_otp_29() {
 fn run_local(kind: TableType, operations: &[OwnedTerm]) -> Vec<OwnedTerm> {
     let mut registry = Registry::new();
     let tid = registry.create(options(kind)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
+    let mut process_fixations = ProcessFixations::new();
     let mut results = Vec::new();
     for op in operations {
         let OwnedTerm::Tuple(parts) = op else {
@@ -409,7 +424,15 @@ fn run_local(kind: TableType, operations: &[OwnedTerm]) -> Vec<OwnedTerm> {
                 }
             }
             "fix" | "unfix" => {
-                table.safe_fixtable(name == "fix").unwrap();
+                table
+                    .safe_fixtable_for_at(
+                        options(kind).owner,
+                        name == "fix",
+                        Term::NIL,
+                        Term::NIL,
+                        &mut process_fixations,
+                    )
+                    .unwrap();
                 atom("true")
             }
             _ => unreachable!(),
@@ -491,7 +514,7 @@ fn table_memory_concurrency_options_match_otp() {
                     };
                     let mut registry = Registry::new();
                     let tid = registry.create(settings).unwrap();
-                    let table = registry.get(tid).unwrap();
+                    let table = registry.get(&tid).unwrap();
                     let mut actual = vec![table.memory_words_for_schedulers(schedulers)];
                     drop(table);
                     for key in 1..=8 {
@@ -499,23 +522,23 @@ fn table_memory_concurrency_options_match_otp() {
                         let object = arinsal_term::TermBuilder::new(&mut heap)
                             .tuple(&[Term::small(key).unwrap(), Term::small(key).unwrap()])
                             .unwrap();
-                        registry.get_mut(tid).unwrap().insert(&[object]).unwrap();
+                        registry.get_mut(&tid).unwrap().insert(&[object]).unwrap();
                     }
                     actual.push(
                         registry
-                            .get(tid)
+                            .get(&tid)
                             .unwrap()
                             .memory_words_for_schedulers(schedulers),
                     );
                     for key in [2, 4] {
                         registry
-                            .get_mut(tid)
+                            .get_mut(&tid)
                             .unwrap()
                             .delete_key(Term::small(key).unwrap());
                     }
                     actual.push(
                         registry
-                            .get(tid)
+                            .get(&tid)
                             .unwrap()
                             .memory_words_for_schedulers(schedulers),
                     );
@@ -548,7 +571,7 @@ fn table_memory_concurrency_options_match_otp() {
     settings.decentralized_counters = true;
     let mut registry = Registry::new();
     let tid = registry.create(settings).unwrap();
-    let table = registry.get(tid).unwrap();
+    let table = registry.get(&tid).unwrap();
     let mut actual = vec![table.memory_words_for_schedulers(schedulers)];
     drop(table);
     for key in 1..=8 {
@@ -556,23 +579,23 @@ fn table_memory_concurrency_options_match_otp() {
         let object = arinsal_term::TermBuilder::new(&mut heap)
             .tuple(&[Term::small(key).unwrap(), Term::small(key).unwrap()])
             .unwrap();
-        registry.get_mut(tid).unwrap().insert(&[object]).unwrap();
+        registry.get_mut(&tid).unwrap().insert(&[object]).unwrap();
     }
     actual.push(
         registry
-            .get(tid)
+            .get(&tid)
             .unwrap()
             .memory_words_for_schedulers(schedulers),
     );
     for key in [2, 4] {
         registry
-            .get_mut(tid)
+            .get_mut(&tid)
             .unwrap()
             .delete_key(Term::small(key).unwrap());
     }
     actual.push(
         registry
-            .get(tid)
+            .get(&tid)
             .unwrap()
             .memory_words_for_schedulers(schedulers),
     );
@@ -601,7 +624,7 @@ fn fixed_hash_deletion_memory_matches_otp_after_purge() {
     settings.protection = Protection::Public;
     let mut registry = Registry::new();
     let tid = registry.create(settings).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut source = VecHeap::new();
     let mut objects = Vec::with_capacity(100);
     for key in 1..=100 {
@@ -613,12 +636,13 @@ fn fixed_hash_deletion_memory_matches_otp_after_purge() {
     }
     table.insert(&objects).unwrap();
     let before = table.memory_words_for_schedulers(schedulers);
-    table.safe_fixtable(true).unwrap();
+    let mut process = ProcessFixations::new();
+    safe_fix(&mut table, &mut process, true);
     for key in 1..=100 {
         table.delete_key(Term::small(key).unwrap());
     }
     let during = table.memory_words_for_schedulers(schedulers);
-    table.safe_fixtable(false).unwrap();
+    safe_fix(&mut table, &mut process, false);
     let after = table.memory_words_for_schedulers(schedulers);
     assert_eq!(
         expected,
@@ -638,7 +662,7 @@ fn fixed_hash_lock_info_reports_rounded_count_against_otp() {
     settings.decentralized_counters = true;
     let mut registry = Registry::new();
     let tid = registry.create(settings).unwrap();
-    let table = registry.get(tid).unwrap();
+    let table = registry.get(&tid).unwrap();
     let mut output = VecHeap::new();
     let node = Term::atom(global_atoms().intern("nonode@nohost").unwrap());
     let actual = to_owned(
@@ -664,7 +688,7 @@ fn fixed_hash_select_delete_and_delete_all_match_otp() {
     settings.protection = Protection::Public;
     let mut registry = Registry::new();
     let tid = registry.create(settings).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut source = VecHeap::new();
     let objects: Vec<_> = (1..=20)
         .map(|key| {
@@ -674,7 +698,8 @@ fn fixed_hash_select_delete_and_delete_all_match_otp() {
         })
         .collect();
     table.insert(&objects).unwrap();
-    table.safe_fixtable(true).unwrap();
+    let mut process = ProcessFixations::new();
+    safe_fix(&mut table, &mut process, true);
     let spec = list(vec![tuple(vec![
         tuple(vec![atom("$1"), atom("$2")]),
         list(vec![tuple(vec![atom(">"), atom("$1"), int(10)])]),
@@ -685,7 +710,7 @@ fn fixed_hash_select_delete_and_delete_all_match_otp() {
     let removed = table.select_delete(&program).unwrap();
     let during = table.memory_words_for_schedulers(schedulers);
     let size = table.len();
-    table.safe_fixtable(false).unwrap();
+    safe_fix(&mut table, &mut process, false);
     let after = table.memory_words_for_schedulers(schedulers);
     assert_eq!(
         expected_select,
@@ -704,7 +729,7 @@ fn fixed_hash_select_delete_and_delete_all_match_otp() {
     settings.protection = Protection::Public;
     let mut registry = Registry::new();
     let tid = registry.create(settings).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut source = VecHeap::new();
     let objects: Vec<_> = (1..=20)
         .map(|key| {
@@ -714,11 +739,12 @@ fn fixed_hash_select_delete_and_delete_all_match_otp() {
         })
         .collect();
     table.insert(&objects).unwrap();
-    table.safe_fixtable(true).unwrap();
+    let mut process = ProcessFixations::new();
+    safe_fix(&mut table, &mut process, true);
     table.delete_all_objects();
     let during = table.memory_words_for_schedulers(schedulers);
     let size = table.len();
-    table.safe_fixtable(false).unwrap();
+    safe_fix(&mut table, &mut process, false);
     let after = table.memory_words_for_schedulers(schedulers);
     assert_eq!(
         expected_all,
@@ -740,19 +766,20 @@ fn fixed_hash_delete_object_and_take_match_otp() {
     settings.protection = Protection::Public;
     let mut registry = Registry::new();
     let tid = registry.create(settings).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut source = VecHeap::new();
     let objects = [
         from_owned(&tuple(vec![int(1), int(10)]), &mut source).unwrap(),
         from_owned(&tuple(vec![int(1), int(20)]), &mut source).unwrap(),
     ];
     table.insert(&objects).unwrap();
-    table.safe_fixtable(true).unwrap();
+    let mut process = ProcessFixations::new();
+    safe_fix(&mut table, &mut process, true);
     let object = from_owned(&tuple(vec![int(1), int(10)]), &mut source).unwrap();
     table.delete_object(object).unwrap();
     let during = table.memory_words_for_schedulers(schedulers);
     let size = table.len();
-    table.safe_fixtable(false).unwrap();
+    safe_fix(&mut table, &mut process, false);
     let after = table.memory_words_for_schedulers(schedulers);
     assert_eq!(
         expected_delete_object,
@@ -766,14 +793,15 @@ fn fixed_hash_delete_object_and_take_match_otp() {
     settings.protection = Protection::Public;
     let mut registry = Registry::new();
     let tid = registry.create(settings).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut source = VecHeap::new();
     let objects = [
         from_owned(&tuple(vec![int(1), int(10)]), &mut source).unwrap(),
         from_owned(&tuple(vec![int(1), int(20)]), &mut source).unwrap(),
     ];
     table.insert(&objects).unwrap();
-    table.safe_fixtable(true).unwrap();
+    let mut process = ProcessFixations::new();
+    safe_fix(&mut table, &mut process, true);
     let mut output = VecHeap::new();
     let taken = table.take(Term::small(1).unwrap(), &mut output).unwrap();
     let taken = list(
@@ -784,7 +812,7 @@ fn fixed_hash_delete_object_and_take_match_otp() {
     );
     let during = table.memory_words_for_schedulers(schedulers);
     let size = table.len();
-    table.safe_fixtable(false).unwrap();
+    safe_fix(&mut table, &mut process, false);
     let after = table.memory_words_for_schedulers(schedulers);
     assert_eq!(
         expected_take,
@@ -821,7 +849,7 @@ fn table_memory_counter_tracks_concurrent_writes_like_otp() {
         settings.write_concurrency = WriteConcurrency::Enabled;
         let mut registry = Registry::new();
         let tid = registry.create(settings).unwrap();
-        let shared = registry.shared(tid).unwrap().clone();
+        let shared = registry.shared(&tid).unwrap().clone();
         std::thread::scope(|scope| {
             for worker in 0..WORKERS {
                 let shared = shared.clone();
@@ -840,7 +868,7 @@ fn table_memory_counter_tracks_concurrent_writes_like_otp() {
             }
         });
         let actual = registry
-            .get(tid)
+            .get(&tid)
             .unwrap()
             .memory_words_for_schedulers(schedulers);
         assert_eq!(expected, OwnedTerm::Int(actual as i64), "{name}");
@@ -851,7 +879,7 @@ fn table_memory_counter_tracks_concurrent_writes_like_otp() {
 fn set_overwrite_owns_its_storage() {
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::Set)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     for value in 0..100 {
         let mut source = VecHeap::new();
         let object = from_owned(&tuple(vec![int(1), int(value)]), &mut source).unwrap();
@@ -888,7 +916,7 @@ fn set_transitions_against_otp_29() {
     let expected = erl.call("ets_ops", "run", &[atom("set"), list(ops.clone())]);
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::Set)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut actual = Vec::new();
     for op in ops {
         let OwnedTerm::Tuple(parts) = &op else {
@@ -933,7 +961,7 @@ fn set_transitions_against_otp_29() {
 fn set_key_roundtrip_after_delete_and_reinsert() {
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::Set)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut keys = Vec::new();
     for candidate in 0..10_000_i64 {
         let hash = (candidate as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -979,7 +1007,7 @@ fn concurrent_hash_readers_observe_whole_objects() {
     settings.write_concurrency = WriteConcurrency::Enabled;
     let mut registry = Registry::new();
     let tid = registry.create(settings).unwrap();
-    let table = registry.shared(tid).unwrap().clone();
+    let table = registry.shared(&tid).unwrap().clone();
     let key = Term::small(7).unwrap();
     let mut initial = VecHeap::new();
     let object = arinsal_term::TermBuilder::new(&mut initial)
@@ -1024,7 +1052,7 @@ fn set_respects_second_key_position() {
     settings.keypos = 2;
     let mut registry = Registry::new();
     let tid = registry.create(settings).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     for value in [10, 11] {
         let mut source = VecHeap::new();
         let object = arinsal_term::TermBuilder::new(&mut source)
@@ -1061,7 +1089,7 @@ fn match_context_supplies_self() {
     assert_eq!(result, Term::pid(7, 0));
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::Set)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let object = arinsal_term::TermBuilder::new(&mut source)
         .tuple(&[Term::small(1).unwrap()])
         .unwrap();
@@ -1146,7 +1174,7 @@ fn ordered_slots_and_guard_ranges_against_otp_29() {
     };
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::OrderedSet)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut input = VecHeap::new();
     for index in 1..=1000 {
         let object = from_owned(&tuple(vec![int(index), int(index * 2)]), &mut input).unwrap();
@@ -1246,7 +1274,7 @@ fn lookup_element_preserves_bag_insertion_order_against_otp_29() {
         ("duplicate_bag", TableType::DuplicateBag),
     ] {
         let tid = registry.create(options(kind)).unwrap();
-        let mut table = registry.get_mut(tid).unwrap();
+        let mut table = registry.get_mut(&tid).unwrap();
         let objects = [first, second].map(|value| {
             arinsal_term::TermBuilder::new(&mut source)
                 .tuple(&[key, value])
@@ -1265,7 +1293,7 @@ fn lookup_element_preserves_bag_insertion_order_against_otp_29() {
         assert_eq!(expected, CallResult::Ok(actual.clone()));
         assert_eq!(actual, list(vec![atom("first"), atom("second")]));
         drop(table);
-        registry.delete(tid).unwrap();
+        registry.delete(&tid).unwrap();
     }
 }
 
@@ -1276,7 +1304,7 @@ fn counter_variants_against_otp_29() {
     };
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::Set)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut seed = 0x8f15_75aa_0083_d78d_u64;
     let mut queries = Vec::new();
     let mut local = Vec::new();
@@ -1355,7 +1383,7 @@ fn count_and_delete_only_true_results() {
     let expected = erl.call("ets_ops", "run_count_delete", &[]);
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::OrderedSet)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut source = VecHeap::new();
     for key in 1..=10 {
         let object = from_owned(&tuple(vec![int(key), int(key * 2)]), &mut source).unwrap();
@@ -1402,7 +1430,7 @@ fn select_replace_against_otp_29() {
     let expected = erl.call("ets_ops", "run_replace", &[]);
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::OrderedSet)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut source = VecHeap::new();
     for key in 1..=10 {
         let object = from_owned(&tuple(vec![int(key), atom("old")]), &mut source).unwrap();
@@ -1437,7 +1465,7 @@ fn match_and_match_object_against_otp_29() {
     let expected = erl.call("ets_ops", "run_match", &[]);
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::OrderedSet)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut source = VecHeap::new();
     for key in 1..=10 {
         let object = from_owned(&tuple(vec![int(key), int(key % 3)]), &mut source).unwrap();
@@ -1478,7 +1506,7 @@ fn hash_traversal_against_otp_29() {
             let expected = erl.call("ets_ops", "run_hash_traversal", &[atom(name), int(count)]);
             let mut registry = Registry::new();
             let tid = registry.create(options(kind)).unwrap();
-            let mut table = registry.get_mut(tid).unwrap();
+            let mut table = registry.get_mut(&tid).unwrap();
             let mut source = VecHeap::new();
             for key in 1..=count {
                 let object = from_owned(&tuple(vec![int(key), int(key)]), &mut source).unwrap();
@@ -1544,19 +1572,36 @@ fn fixed_hash_deleted_key_against_otp_29() {
     let expected = erl.call("ets_ops", "run_fixed", &[]);
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::Set)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
+    let mut process_fixations = ProcessFixations::new();
     let mut source = VecHeap::new();
     for key in 1..=255 {
         let object = from_owned(&tuple(vec![int(key), int(key)]), &mut source).unwrap();
         table.insert(&[object]).unwrap();
     }
-    table.safe_fixtable(true).unwrap();
+    table
+        .safe_fixtable_for_at(
+            Term::pid(1, 0).unwrap(),
+            true,
+            Term::NIL,
+            Term::NIL,
+            &mut process_fixations,
+        )
+        .unwrap();
     let mut output = VecHeap::new();
     let first = table.edge(false, &mut output).unwrap().unwrap();
     table.delete_key(first);
     let next = table.next(first, &mut output).unwrap().unwrap();
     let slot = table.slot(0, &mut output).unwrap().unwrap();
-    table.safe_fixtable(false).unwrap();
+    table
+        .safe_fixtable_for_at(
+            Term::pid(1, 0).unwrap(),
+            false,
+            Term::NIL,
+            Term::NIL,
+            &mut process_fixations,
+        )
+        .unwrap();
     assert_eq!(
         table.next(first, &mut output),
         Err(arinsal_ets::EtsError::BadArg)
@@ -1596,7 +1641,7 @@ fn hash_bag_history_against_otp_29() {
         );
         let mut registry = Registry::new();
         let tid = registry.create(options(kind)).unwrap();
-        let mut table = registry.get_mut(tid).unwrap();
+        let mut table = registry.get_mut(&tid).unwrap();
         let mut source = VecHeap::new();
         for object in &objects {
             let value = from_owned(object, &mut source).unwrap();
@@ -1863,7 +1908,7 @@ fn concurrent_catree_writers_and_loose_numeric_keys() {
     settings.write_concurrency = WriteConcurrency::Enabled;
     let mut registry = Registry::new();
     let tid = registry.create(settings).unwrap();
-    let table = registry.shared(tid).unwrap().clone();
+    let table = registry.shared(&tid).unwrap().clone();
     let per_worker = if cfg!(miri) { 50 } else { 5000 };
     let workers: Vec<_> = (0..4)
         .map(|worker| {
@@ -1919,7 +1964,7 @@ fn bignum_counters_against_otp_29() {
     let expected = erl.call("ets_ops", "run_big_counters", &[]);
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::Set)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut input = VecHeap::new();
     let key = from_owned(&atom("k"), &mut input).unwrap();
     let big = arinsal_term::TermBuilder::new(&mut input)
@@ -1989,7 +2034,7 @@ fn bignum_counter_operands_and_default_key_against_otp_29() {
     let expected = erl.call("ets_ops", "run_big_counter_operands", &[]);
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::Set)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut input = VecHeap::new();
     let wanted = from_owned(&atom("wanted"), &mut input).unwrap();
     let other = from_owned(&atom("other"), &mut input).unwrap();
@@ -2104,7 +2149,7 @@ fn large_hash_shrink_against_otp_29() {
     let expected = erl.call("ets_ops", "run_shrink", &[]);
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::Set)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut input = VecHeap::new();
     for key in 1..=5000 {
         let value = Term::small(key).unwrap();
@@ -2182,7 +2227,7 @@ fn deterministic_info_keys_against_otp_29() {
         settings.name = global_atoms().intern("info_probe").unwrap();
         let mut registry = Registry::new();
         let tid = registry.create(settings).unwrap();
-        let table = registry.get(tid).unwrap();
+        let table = registry.get(&tid).unwrap();
         let node = Term::atom(global_atoms().intern("nonode@nohost").unwrap());
         let keys = [
             "name",
@@ -2230,9 +2275,11 @@ fn deterministic_info_keys_against_otp_29() {
 fn fixed_info_uses_vm_time_and_per_process_counts() {
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::Set)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let owner = Term::pid(1, 0).unwrap();
     let other = Term::pid(2, 0).unwrap();
+    let mut owner_fixations = ProcessFixations::new();
+    let mut other_fixations = ProcessFixations::new();
     let mut input = VecHeap::new();
     let system_time = arinsal_term::TermBuilder::new(&mut input)
         .tuple(&[
@@ -2245,13 +2292,19 @@ fn fixed_info_uses_vm_time_and_per_process_counts() {
         .int_from_i128(-576460751842834667)
         .unwrap();
     table
-        .safe_fixtable_for_at(owner, true, system_time, monotonic_time)
+        .safe_fixtable_for_at(
+            owner,
+            true,
+            system_time,
+            monotonic_time,
+            &mut owner_fixations,
+        )
         .unwrap();
     table
-        .safe_fixtable_for_at(other, true, Term::NIL, Term::NIL)
+        .safe_fixtable_for_at(other, true, Term::NIL, Term::NIL, &mut other_fixations)
         .unwrap();
     table
-        .safe_fixtable_for_at(owner, true, Term::NIL, Term::NIL)
+        .safe_fixtable_for_at(owner, true, Term::NIL, Term::NIL, &mut owner_fixations)
         .unwrap();
     let node = Term::atom(global_atoms().intern("nonode@nohost").unwrap());
     let mut output = VecHeap::new();
@@ -2272,10 +2325,16 @@ fn fixed_info_uses_vm_time_and_per_process_counts() {
             tuple(vec![time, expected_counts.clone()])
         );
     }
-    table.safe_fixtable_for(owner, false).unwrap();
-    table.safe_fixtable_for(other, false).unwrap();
+    table
+        .safe_fixtable_for_at(owner, false, Term::NIL, Term::NIL, &mut owner_fixations)
+        .unwrap();
+    table
+        .safe_fixtable_for_at(other, false, Term::NIL, Term::NIL, &mut other_fixations)
+        .unwrap();
     assert_eq!(table.fixation_count(), 1);
-    table.safe_fixtable_for(owner, false).unwrap();
+    table
+        .safe_fixtable_for_at(owner, false, Term::NIL, Term::NIL, &mut owner_fixations)
+        .unwrap();
     assert_eq!(
         to_owned(table.info_item("safe_fixed", node, &mut output).unwrap()).unwrap(),
         atom("false")
@@ -2314,11 +2373,18 @@ fn fixed_info_against_otp_29() {
     settings.owner = pid;
     let mut registry = Registry::new();
     let tid = registry.create(settings).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
+    let mut process_fixations = ProcessFixations::new();
     let node = Term::atom(global_atoms().intern("nonode@nohost").unwrap());
     let mut output = VecHeap::new();
     table
-        .safe_fixtable_for_at(pid, true, system_time, monotonic_time)
+        .safe_fixtable_for_at(
+            pid,
+            true,
+            system_time,
+            monotonic_time,
+            &mut process_fixations,
+        )
         .unwrap();
     let first_actual = to_owned(table.info_item("safe_fixed", node, &mut output).unwrap()).unwrap();
     let monotonic_actual = to_owned(
@@ -2327,12 +2393,18 @@ fn fixed_info_against_otp_29() {
             .unwrap(),
     )
     .unwrap();
-    table.safe_fixtable_for(pid, true).unwrap();
+    table
+        .safe_fixtable_for_at(pid, true, Term::NIL, Term::NIL, &mut process_fixations)
+        .unwrap();
     let second_actual =
         to_owned(table.info_item("safe_fixed", node, &mut output).unwrap()).unwrap();
-    table.safe_fixtable_for(pid, false).unwrap();
+    table
+        .safe_fixtable_for_at(pid, false, Term::NIL, Term::NIL, &mut process_fixations)
+        .unwrap();
     let third_actual = to_owned(table.info_item("safe_fixed", node, &mut output).unwrap()).unwrap();
-    table.safe_fixtable_for(pid, false).unwrap();
+    table
+        .safe_fixtable_for_at(pid, false, Term::NIL, Term::NIL, &mut process_fixations)
+        .unwrap();
     let final_actual = to_owned(table.info_item("safe_fixed", node, &mut output).unwrap()).unwrap();
     assert_eq!(
         expected,
@@ -2354,7 +2426,7 @@ fn update_element_default_against_otp_29() {
     let expected = erl.call("ets_ops", "run_element_default", &[]);
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::Set)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut input = VecHeap::new();
     let key = from_owned(&atom("wanted"), &mut input).unwrap();
     let other = from_owned(&atom("other"), &mut input).unwrap();
@@ -2605,7 +2677,8 @@ fn trace_operations_are_validated_and_dispatched() {
 fn miri_heap_paths() {
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::Set)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
+    let mut process_fixations = ProcessFixations::new();
     let mut input = VecHeap::new();
     let binary = arinsal_term::TermBuilder::new(&mut input)
         .binary(&[1, 2, 3])
@@ -2614,7 +2687,15 @@ fn miri_heap_paths() {
         .tuple(&[Term::small(1).unwrap(), binary])
         .unwrap();
     table.insert(&[object]).unwrap();
-    table.safe_fixtable(true).unwrap();
+    table
+        .safe_fixtable_for_at(
+            Term::pid(1, 0).unwrap(),
+            true,
+            Term::NIL,
+            Term::NIL,
+            &mut process_fixations,
+        )
+        .unwrap();
     let spec = list(vec![tuple(vec![
         tuple(vec![atom("$1"), atom("$2")]),
         list(vec![]),
@@ -2636,7 +2717,15 @@ fn miri_heap_paths() {
     let found = table.lookup(Term::small(1).unwrap(), &mut output).unwrap();
     assert_eq!(found.len(), 1);
     table.delete_key(Term::small(1).unwrap());
-    table.safe_fixtable(false).unwrap();
+    table
+        .safe_fixtable_for_at(
+            Term::pid(1, 0).unwrap(),
+            false,
+            Term::NIL,
+            Term::NIL,
+            &mut process_fixations,
+        )
+        .unwrap();
 }
 
 #[test]
@@ -2658,7 +2747,8 @@ fn continuations_across_mutation_against_otp_29() {
             );
             let mut registry = Registry::new();
             let tid = registry.create(options(kind)).unwrap();
-            let mut table = registry.get_mut(tid).unwrap();
+            let mut table = registry.get_mut(&tid).unwrap();
+            let mut process_fixations = ProcessFixations::new();
             let mut input = VecHeap::new();
             for key in 1..=50 {
                 let value = Term::small(key).unwrap();
@@ -2667,7 +2757,15 @@ fn continuations_across_mutation_against_otp_29() {
                     .unwrap();
                 table.insert(&[object]).unwrap();
             }
-            table.safe_fixtable(fixed).unwrap();
+            table
+                .safe_fixtable_for_at(
+                    Term::pid(1, 0).unwrap(),
+                    fixed,
+                    Term::NIL,
+                    Term::NIL,
+                    &mut process_fixations,
+                )
+                .unwrap();
             let spec = list(vec![tuple(vec![
                 tuple(vec![atom("$1"), atom("$2")]),
                 list(vec![]),
@@ -2703,7 +2801,15 @@ fn continuations_across_mutation_against_otp_29() {
                     .select_chunk_continue(&program, continuation, &mut output)
                     .unwrap();
             }
-            table.safe_fixtable(false).unwrap();
+            table
+                .safe_fixtable_for_at(
+                    Term::pid(1, 0).unwrap(),
+                    false,
+                    Term::NIL,
+                    Term::NIL,
+                    &mut process_fixations,
+                )
+                .unwrap();
             assert_eq!(
                 expected,
                 CallResult::Ok(list(pages)),
@@ -2727,7 +2833,7 @@ fn select_count_continuations_against_otp_29() {
         let expected = erl.call("ets_ops", "run_count_simple", &[atom(name)]);
         let mut registry = Registry::new();
         let tid = registry.create(options(kind)).unwrap();
-        let mut table = registry.get_mut(tid).unwrap();
+        let mut table = registry.get_mut(&tid).unwrap();
         let mut input = VecHeap::new();
         for key in 1..=100 {
             let value = Term::small(key).unwrap();
@@ -2767,7 +2873,7 @@ fn hash_terminal_continuation_slot_against_otp_29() {
     let expected = erl.call("ets_ops", "run_continuation_slot", &[]);
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::Bag)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut input = VecHeap::new();
     for value in 1..=5 {
         let object = arinsal_term::TermBuilder::new(&mut input)
@@ -3014,11 +3120,11 @@ fn in_place_counter_update_matches_general_path() {
                 from_owned(&tuple(elements), &mut input).unwrap()
             };
             registry
-                .get_mut(slow_tid)
+                .get_mut(&slow_tid)
                 .unwrap()
                 .insert(&[object])
                 .unwrap();
-            let mut fast = registry.get_mut(fast_tid).unwrap();
+            let mut fast = registry.get_mut(&fast_tid).unwrap();
             fast.insert(&[object]).unwrap();
             let mut output = VecHeap::new();
             let before = fast.lookup(key, &mut output).unwrap();
@@ -3035,7 +3141,7 @@ fn in_place_counter_update_matches_general_path() {
                         applicable,
                         "{kind:?} pair={pair} {operations:?} applied in place"
                     );
-                    let mut slow = registry.get_mut(slow_tid).unwrap();
+                    let mut slow = registry.get_mut(&slow_tid).unwrap();
                     let mut counter_heap = VecHeap::new();
                     let expected = slow
                         .update_counter(key, operations, None, &mut counter_heap)
@@ -3053,7 +3159,7 @@ fn in_place_counter_update_matches_general_path() {
     }
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::Bag)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut input = VecHeap::new();
     let key = from_owned(&atom("k"), &mut input).unwrap();
     let object = from_owned(&tuple(vec![atom("k"), int(1)]), &mut input).unwrap();
@@ -3066,7 +3172,7 @@ fn in_place_counter_update_matches_general_path() {
     drop(table);
     let missing = from_owned(&atom("missing"), &mut input).unwrap();
     let set = registry.create(options(TableType::Set)).unwrap();
-    let mut table = registry.get_mut(set).unwrap();
+    let mut table = registry.get_mut(&set).unwrap();
     assert!(
         table
             .update_counter_in_place(missing, &[op(2, 1, None)])
@@ -3084,23 +3190,23 @@ fn single_counter_increment_matches_general_path() {
         let key = from_owned(&atom("k"), &mut input).unwrap();
         let object = from_owned(&tuple(vec![atom("k"), int(10)]), &mut input).unwrap();
         registry
-            .get_mut(fast_tid)
+            .get_mut(&fast_tid)
             .unwrap()
             .insert(&[object])
             .unwrap();
         registry
-            .get_mut(slow_tid)
+            .get_mut(&slow_tid)
             .unwrap()
             .insert(&[object])
             .unwrap();
         let actual = registry
-            .get_mut(fast_tid)
+            .get_mut(&fast_tid)
             .unwrap()
             .update_counter_one_in_place(key, -2)
             .unwrap();
         let mut counter_heap = VecHeap::new();
         let expected = registry
-            .get_mut(slow_tid)
+            .get_mut(&slow_tid)
             .unwrap()
             .update_counter(
                 key,
@@ -3123,7 +3229,7 @@ fn single_counter_increment_matches_general_path() {
 fn raw_next_on_a_missing_tree_key_returns_the_successor() {
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::OrderedSet)).unwrap();
-    let mut table = registry.get_mut(tid).unwrap();
+    let mut table = registry.get_mut(&tid).unwrap();
     let mut input = VecHeap::new();
     let one = from_owned(&tuple(vec![int(1), atom("a")]), &mut input).unwrap();
     let three = from_owned(&tuple(vec![int(3), atom("b")]), &mut input).unwrap();
