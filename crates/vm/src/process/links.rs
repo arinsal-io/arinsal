@@ -23,16 +23,6 @@ impl Process {
         }
     }
 
-    pub(super) fn insert_target_process_monitor(
-        &mut self,
-        shared: arinsal_alloc::typed::FixAllocArc<crate::proc_create::ProcessMonitorData>,
-    ) {
-        let Some(target) = crate::proc_create::ProcessMonitorData::take_half(shared, true) else {
-            return;
-        };
-        self.insert_target_process_monitor_half(target);
-    }
-
     pub(super) fn insert_spawn_origin_monitor(
         &mut self,
         reference: u64,
@@ -67,16 +57,6 @@ impl Process {
     /// reached through the data they share (erl_proc_sig_queue.c erts_proc_sig_handle_incoming,
     /// ERTS_SIG_Q_OP_DEMONITOR): both are released.
     /// True when the target half was still in the table and both halves were released.
-    pub(super) fn remove_demonitored_target(
-        &mut self,
-        data: arinsal_alloc::typed::FixAllocArc<crate::proc_create::ProcessMonitorData>,
-    ) -> bool {
-        let Some(origin) = crate::proc_create::ProcessMonitorData::take_half(data, false) else {
-            return false;
-        };
-        self.remove_demonitored_target_half(origin)
-    }
-
     /// True when the target half was still in the table and both halves were released.
     pub(super) fn remove_demonitored_target_half(
         &mut self,
@@ -127,20 +107,17 @@ impl Process {
                 },
             };
             match payload {
-                Payload::Signal(Signal::Monitor { reference, shared }) => {
+                Payload::Signal(Signal::Monitor { half }) => {
                     // Port of erl_proc_sig_queue.c:7426 (erts_proc_exit_handle_signal),
                     // OTP-29.1.1: a monitor arriving after exit has begun is answered as noproc.
                     // A driver port's monitor (`ERTS_MON_TYPE_PORT`) fires at once instead
                     // (erts_proc_exit_handle_monitor).
-                    let half = crate::proc_create::ProcessMonitorData::take_half(shared, true);
-                    let kind = half.as_ref().map(|half| half.view().kind());
-                    if kind == Some(crate::monitor_link::node_type::MONITOR_PORT) {
-                        if let (Some(runtime), Some(half)) = (self.runtime.as_ref(), half) {
+                    let reference = half.view().reference();
+                    if half.view().kind() == crate::monitor_link::node_type::MONITOR_PORT {
+                        if let Some(runtime) = self.runtime.as_ref() {
                             crate::port::fire_port_monitor(runtime, half.view().other(), reference);
                         }
-                    } else if let Some(half) =
-                        half.filter(|half| half.view().info().external_origin().is_some())
-                    {
+                    } else if half.view().info().external_origin().is_some() {
                         crate::dist::proc_exit_handle_target(
                             self.runtime,
                             ctx.pid(),
@@ -148,7 +125,7 @@ impl Process {
                             Term::atom(arinsal_term::atoms::NOPROC),
                         );
                     } else {
-                        let _ = ctx.signal(from, Signal::MonitorNoproc(reference));
+                        let _ = ctx.signal(from, Signal::MonitorDownHalf { half });
                     }
                 }
                 Payload::Signal(Signal::Demonitor(reference)) => {
@@ -157,8 +134,8 @@ impl Process {
                 Payload::Signal(Signal::DistDemonitor(reference)) => {
                     crate::dist::handle_dist_demonitor(self, reference);
                 }
-                Payload::Signal(Signal::DemonitorOrigin(shared)) => {
-                    self.remove_demonitored_target(shared);
+                Payload::Signal(Signal::DemonitorOrigin(origin)) => {
+                    self.remove_demonitored_target_half(origin);
                 }
                 // Port of erl_proc_sig_queue.c (erts_proc_exit_handle_signal,
                 // ERTS_SIG_Q_OP_LINK and ERTS_SIG_Q_OP_UNLINK with a remote origin).
@@ -440,7 +417,7 @@ impl Process {
 /// Builds the DOWN message on the sender for a non-immediate reason (erts
 /// erl_proc_sig_queue.c:2880-2900, the `else` branch of erts_proc_sig_send_monitor_down): the tuple
 /// `{Tag, Ref, process, Object, Reason}` is built on the exiting process and copied once.
-pub(super) fn down_message_on_sender(
+pub(crate) fn down_message_on_sender(
     process: &mut Process,
     reference: u64,
     reference_creator: Option<u64>,

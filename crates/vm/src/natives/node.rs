@@ -1,4 +1,6 @@
 //! Halt and non-distributed node identity BIFs.
+// Port of erts/emulator/beam/bif.c (halt_2) and dist.c (nodes_0/1/2, setnode_2,
+// monitor_node_2/3), OTP-29.1.1.
 
 use crate::process::Message;
 use crate::{Process, Vm, VmError};
@@ -316,7 +318,7 @@ fn monitor_node(
     monitor_options(options)?;
     let mut tables = node_tables::lock();
     if name != "nonode@nohost" && !node_tables::is_alive() {
-        return Err(error("notalive"));
+        return Err(notalive());
     }
     let immediate = tables.monitor(ctx.pid(), name.clone(), enabled);
     if enabled {
@@ -413,10 +415,9 @@ pub(crate) extern "C" fn monitor_node_3(c_p: *mut ProcessHeader, reg: *mut u64, 
     })
 }
 
-fn error(reason: &str) -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(crate::atom_cache::put(
-        reason,
-    )))
+fn notalive() -> VmError {
+    // Port of erts/emulator/beam/dist.c:6512 (monitor_node) and error.h:158 (EXC_NOTALIVE).
+    VmError::Freason((14 << arinsal_term::exc::EXC_OFFSET) | arinsal_term::exc::EXC_ERROR)
 }
 
 fn halt(
@@ -426,7 +427,7 @@ fn halt(
     options: Term,
 ) -> Result<Term, VmError> {
     // Port of erts/emulator/beam/bif.c:4309 (halt/2), OTP-29.1.1.
-    let (flush, flush_timeout) = halt_options(options)?;
+    let (flush, flush_timeout) = halt_options(process, options)?;
     let code = owned(code)?;
     let mut message = None;
     let status = match &code {
@@ -501,24 +502,24 @@ fn halt(
     ))
 }
 
-fn halt_options(options: Term) -> Result<(bool, Option<u32>), VmError> {
+fn halt_options(process: &mut Process, options: Term) -> Result<(bool, Option<u32>), VmError> {
     let options = owned(options)?;
     let (elems, tail) = match &options {
         OwnedTerm::Nil => return Ok((true, None)),
         OwnedTerm::List { elems, tail } => (elems, tail),
-        _ => return Err(badopt()),
+        _ => return Err(badopt(process)),
     };
     if **tail != OwnedTerm::Nil {
-        return Err(badopt());
+        return Err(badopt(process));
     }
     let mut flush = true;
     let mut flush_timeout = None;
     for option in elems {
         let OwnedTerm::Tuple(parts) = option else {
-            return Err(badopt());
+            return Err(badopt(process));
         };
         if parts.len() != 2 {
-            return Err(badopt());
+            return Err(badopt(process));
         }
         match (&parts[0], &parts[1]) {
             (OwnedTerm::Atom(name), OwnedTerm::Atom(value))
@@ -543,7 +544,7 @@ fn halt_options(options: Term) -> Result<(bool, Option<u32>), VmError> {
             {
                 flush_timeout = Some(value.to_u32_digits().1.first().copied().unwrap_or(0))
             }
-            _ => return Err(badopt()),
+            _ => return Err(badopt(process)),
         }
     }
     Ok((flush, flush_timeout))
@@ -607,14 +608,16 @@ fn flush_stdio() {
 }
 
 fn badarg() -> VmError {
-    let reason = Term::atom(global_atoms().intern("badarg").unwrap());
-    VmError::Trap(crate::exceptions::Trap::error(reason))
+    // Port of erts/emulator/beam/dist.c (setnode_2, monitor_node) and bif.c (halt_2):
+    // BIF_ERROR(BIF_P, BADARG).
+    VmError::Freason(arinsal_term::exc::EXC_BADARG)
 }
 
-fn badopt() -> VmError {
-    // `halt/2` reports an argument error with the `badopt` error-info cause.
-    // Trap dispatch currently retains only the reason term in this native path.
-    badarg()
+fn badopt(process: &mut Process) -> VmError {
+    // Port of erts/emulator/beam/bif.c:4395 (halt_2): p->fvalue = am_badopt;
+    // BIF_ERROR(p, BADARG | EXF_HAS_EXT_INFO).
+    process.heap.abi.exc.fvalue = crate::native_hooks::raw(Term::atom(arinsal_term::atoms::BADOPT));
+    VmError::Freason(arinsal_term::exc::EXC_BADARG | arinsal_term::exc::EXF_HAS_EXT_INFO)
 }
 
 #[cfg(test)]
@@ -636,11 +639,15 @@ run() ->
      badarg(fun() -> nodes(visible, #{bad => true}) end),
      badarg(fun() -> erlang:halt(-1) end),
      badarg(fun() -> erlang:halt(3, [{unknown, true}]) end),
+     badarg(fun() -> erlang:setnode(make_ref(), 0) end),
+     badarg(fun() -> erlang:monitor_node(make_ref(), true) end),
+     caught(fun() -> erlang:monitor_node('remote@node', true) end),
      badarg(fun() -> erlang:set_cookie(node(), abc) end),
      badarg(fun() -> node(foo) end)}.
 port_node() -> P = open_port({spawn, "true"}, []), N = node(P), port_close(P), N.
 safe(F) -> try F() catch error:badarg -> badarg end.
 badarg(F) -> try F() of _ -> unexpected catch error:badarg -> badarg end.
+caught(F) -> try F() of V -> {ok, V} catch error:R -> {error, R} end.
 "#;
 
     #[test]
@@ -677,7 +684,7 @@ badarg(F) -> try F() of _ -> unexpected catch error:badarg -> badarg end.
         let actual = vm
             .eval_scheduled("node_native_diff", "run", &[], 2)
             .unwrap();
-        assert_eq!(expected, CallResult::Ok(actual.term));
+        similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
     }
 
     #[test]

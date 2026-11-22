@@ -159,10 +159,7 @@ impl Task for Process {
                             process.reductions_used.saturating_add(u64::from(used));
                         None
                     }
-                    Ok(false) => Some(
-                        crate::signals::reschedule_deferred_sys_tasks(process, ctx)
-                            .map(|()| RunState::Yield),
-                    ),
+                    Ok(false) => Some(Ok(RunState::Yield)),
                     Err(error) => Some(Err(error)),
                 };
                 if let Some(outcome) = outcome {
@@ -271,6 +268,19 @@ impl Task for Process {
         })
     }
 
+    // Port of erts/emulator/beam/erl_process.c:6809-6818 (schedule_out_process:
+    // `profile_runnable_proc(p, am_inactive)`), OTP-29.1.1. `profile_active` pairs it with the
+    // `active` the next schedule-in reports.
+    fn profile_runnable_proc(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData, active: bool) {
+        if !crate::natives::misc::profile_runnable_procs() {
+            return;
+        }
+        esdp.with_ctx(c_p, |process, ctx| {
+            crate::natives::misc::profile_process_event(process, ctx, active);
+            process.slice_mut().profile_active = active;
+        })
+    }
+
     fn scheduler_shutdown(&mut self) {
         // The probe holds a reference to this process's own struct.
         self.set_signal_probe(None);
@@ -354,8 +364,8 @@ impl Task for Process {
         let mut literal_replies = Vec::new();
         for event in events {
             match event.payload {
-                Payload::Signal(Signal::Monitor { reference, .. }) => {
-                    monitors.push((reference, event.from));
+                Payload::Signal(Signal::Monitor { half }) => {
+                    monitors.push((half.view().reference(), event.from));
                 }
                 Payload::Signal(Signal::MonitorOpaque { reference, shared }) => {
                     if shared
@@ -403,8 +413,8 @@ impl Task for Process {
                 ) => {
                     monitors.retain(|(id, _)| *id != reference);
                 }
-                Payload::Signal(Signal::DemonitorOrigin(shared)) => {
-                    let reference = shared.reference();
+                Payload::Signal(Signal::DemonitorOrigin(origin)) => {
+                    let reference = origin.view().reference();
                     monitors.retain(|(id, _)| *id != reference);
                 }
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:7426 (erts_proc_exit_handle_signal),
@@ -665,25 +675,8 @@ impl Process {
     fn slice_out(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
-        mut result: Result<RunState, VmError>,
+        result: Result<RunState, VmError>,
     ) {
-        if matches!(result, Ok(RunState::Yield | RunState::Wait))
-            && let Err(error) = crate::signals::reschedule_deferred_sys_tasks(self, ctx)
-        {
-            result = Err(error);
-        }
-        if self
-            .cold
-            .as_ref()
-            .and_then(|cold| cold.debug_wait_completion.as_ref())
-            .is_some_and(|completed| !completed.load(Ordering::Acquire))
-        {
-            result = Ok(if ctx.clear_active_unless_queued() {
-                RunState::Wait
-            } else {
-                RunState::Yield
-            });
-        }
         if self.has_exit_cont()
             || ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::FREE != 0
         {
@@ -709,12 +702,6 @@ impl Process {
         ctx: &mut RunCtx<'_, crate::Process>,
         result: Result<RunState, VmError>,
     ) {
-        if matches!(&result, Ok(RunState::Wait | RunState::Done(_)))
-            && self.slice().is_some_and(|work| work.profile_active)
-        {
-            crate::natives::misc::profile_process_event(self, ctx, false);
-            self.slice_mut().profile_active = false;
-        }
         match result {
             // Port of erts/emulator/beam/erl_process.c:6695-6840 (schedule_out_process),
             // OTP-29.1.1: a process with ERTS_PSFLG_DIRTY_ACTIVE_SYS is enqueued on the dirty

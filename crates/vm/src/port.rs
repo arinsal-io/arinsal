@@ -2289,10 +2289,7 @@ impl arinsal_drv::PortHost for DrvHost {
         let sent = handle.scheduler.signal(
             owner,
             target,
-            arinsal_sched::Signal::Monitor {
-                reference: monitor,
-                shared: target_half.into_shared(),
-            },
+            arinsal_sched::Signal::Monitor { half: target_half },
         );
         if sent.is_err() {
             handle.monitors.lock().remove(monitor);
@@ -2310,7 +2307,7 @@ impl arinsal_drv::PortHost for DrvHost {
                 let _ = handle.scheduler.signal(
                     handle.owner_pid(),
                     pid,
-                    arinsal_sched::Signal::DemonitorOrigin(origin.into_shared()),
+                    arinsal_sched::Signal::DemonitorOrigin(origin),
                 );
             }
         }
@@ -2620,11 +2617,7 @@ fn notify_links_monitors(
     let mut origins = handle.monitors.lock();
     for origin in origins.drain() {
         let target = Pid::from_data(origin.view().other());
-        let _ = scheduler.signal(
-            from,
-            target,
-            arinsal_sched::Signal::DemonitorOrigin(origin.into_shared()),
-        );
+        let _ = scheduler.signal(from, target, arinsal_sched::Signal::DemonitorOrigin(origin));
     }
     drop(origins);
 

@@ -443,34 +443,29 @@ fn monitor_process(
             OriginMonitor::Process(crate::proc_create::OriginHalf),
         );
         process.monitors.insert(origin);
-        let signal = arinsal_sched::Signal::Monitor {
-            reference: id,
-            shared: target_half.into_shared(),
-        };
+        let signal = arinsal_sched::Signal::Monitor { half: target_half };
         let sent = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
             arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.signal(pid, signal))
         })
         .flatten()
         .ok_or_else(|| VmError::Unsupported("monitor: no scheduler data".into()))?;
-        if let Err(error) = sent {
-            process.monitors.remove(id);
-            if error != arinsal_sched::Error::NoProcess {
-                return Err(VmError::Unsupported(format!("monitor: {error}")));
+        match sent {
+            Ok(()) => {
+                if priority {
+                    // bif.c monitor `done:` (add_oflags & ERTS_ML_FLG_PRIO_ML).
+                    process.prio_item_added(crate::receive::PrioItemType::Monitor);
+                }
             }
-            crate::signals::send_noproc_down(
-                process,
-                me,
-                id,
-                name,
-                Some(pid),
-                target,
-                tag,
-                alias_mode,
-                priority,
-            )?;
-        } else if priority {
-            // bif.c monitor `done:` (add_oflags & ERTS_ML_FLG_PRIO_ML).
-            process.prio_item_added(crate::receive::PrioItemType::Monitor);
+            Err(error) => {
+                let (cause, signal) = error.into_parts();
+                if cause != arinsal_sched::Error::NoProcess {
+                    return Err(VmError::Unsupported(format!("monitor: {cause}")));
+                }
+                let arinsal_sched::Signal::Monitor { half } = signal else {
+                    unreachable!("rejected monitor send returns its target half");
+                };
+                crate::signals::send_noproc_down_half(process, me, pid, half)?;
+            }
         }
     } else {
         crate::signals::send_noproc_down(
@@ -537,7 +532,7 @@ fn demonitor(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
         // (erts_proc_sig_send_demonitor).
         OriginDemonitor::Process(origin) => {
             let target = Pid::from_data(origin.view().other());
-            let signal = arinsal_sched::Signal::DemonitorOrigin(origin.into_shared());
+            let signal = arinsal_sched::Signal::DemonitorOrigin(origin);
             let sent = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
                 arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.signal(target, signal))
             })
@@ -1258,24 +1253,21 @@ fn send_options(list: Term) -> Option<SendOptions> {
 /// names (`c_p->i` at the call) is recorded first.
 // Port of erts/emulator/beam/erl_process.h (erts_proc_sched_data), OTP-29.1.1.
 pub(crate) fn with_sched<R>(
-    process: &mut Process,
+    c_p: &mut Process,
     reg: *mut u64,
     f: impl FnOnce(&mut Vm, &mut Process, &mut RunCtx<'_, crate::Process>) -> R,
 ) -> Result<R, VmError> {
-    crate::native_hooks::note_call_site(process, reg);
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        // erts_proc_sched_data returns `c_p->scheduler_data`; the BIF already has `c_p`.
-        // The process's signal probe is that `Process *` for sig_inq/state/xstate, so do
-        // not look up `esdp->current_process` (a second process reference erts does not take).
-        if let Some(probe) = process.signal_probe().copied() {
-            Some(esdp.with_c_p(&probe, process, |process, ctx| f(&mut Vm {}, process, ctx)))
-        } else {
-            arinsal_sched::RunCtx::with_current(esdp, |ctx| f(&mut Vm {}, process, ctx))
-        }
+    crate::native_hooks::note_call_site(c_p, reg);
+    let result = arinsal_sched::erts_proc_sched_data(c_p, |c_p, esdp| {
+        // OTP BIFs pass their `c_p` directly to signal and RPC operations. Its saved probe
+        // names that same process; selecting `esdp.current_process` would replace the caller.
+        c_p.signal_probe()
+            .copied()
+            .map(|probe| esdp.with_c_p(&probe, c_p, |c_p, ctx| f(&mut Vm {}, c_p, ctx)))
     })
     .flatten()
-    .ok_or_else(|| VmError::Unsupported("BIF: no scheduler data".into()));
-    process.native_call_pc = 0;
+    .ok_or_else(|| VmError::Unsupported("BIF: c_p has no scheduler process context".into()));
+    c_p.native_call_pc = 0;
     result
 }
 
@@ -1435,17 +1427,18 @@ fn link_opt(
             Ok(()) => {}
             // erts_proc_sig_send_link_exit(NULL, other, rlnk, am_noproc, NIL): the target is
             // gone; a `noproc` link exit from it dissolves the link.
-            Err(arinsal_sched::Error::NoProcess) => {
+            Err(error) if error.error() == arinsal_sched::Error::NoProcess => {
                 let reason = Message::copy_from(Term::atom(atoms::NOPROC))?;
                 scheduler
                     .signal(pid, me, arinsal_sched::Signal::ExitLinked(Box::new(reason)))
                     .map_err(|_| badarg())?;
             }
-            Err(arinsal_sched::Error::Capacity) => {
+            Err(error) if error.error() == arinsal_sched::Error::Capacity => {
                 return Err(VmError::Trap(crate::exceptions::Trap::error(Term::atom(
                     atoms::SYSTEM_LIMIT,
                 ))));
             }
+            Err(error) => return Err(VmError::Unsupported(format!("link signal: {error}"))),
         }
         return ok;
     }

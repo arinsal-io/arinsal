@@ -474,8 +474,7 @@ impl Process {
             match monitor.state() {
                 Some(crate::proc_create::OriginMonitor::Process(_)) => {
                     let target = Pid::from_data(monitor.view().other());
-                    let shared = monitor.into_shared();
-                    let _ = ctx.signal(target, arinsal_sched::Signal::DemonitorOrigin(shared));
+                    let _ = ctx.signal(target, arinsal_sched::Signal::DemonitorOrigin(monitor));
                 }
                 Some(crate::proc_create::OriginMonitor::Port {
                     port_id: Some(port_id),

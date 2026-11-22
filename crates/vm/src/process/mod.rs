@@ -46,7 +46,7 @@ pub(crate) use self::executor::*;
 pub(crate) use self::executor_run::beam_exit_address;
 use self::exit::*;
 pub(crate) use self::gc::*;
-use self::links::*;
+pub(crate) use self::links::down_message_on_sender;
 pub(crate) use self::max_heap::*;
 pub(crate) use self::message::*;
 pub(crate) use self::message_queue::*;

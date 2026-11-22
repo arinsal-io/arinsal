@@ -24,6 +24,14 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:985-1008 (get_on_load_address), OTP-29.1.1.
+// The VM exports this static erts helper's C symbol to generated code, as on x86.
+unsafe extern "C" {
+    /// `ErtsCodePtr get_on_load_address(Process *, Eterm)`: the module's on_load code, or
+    /// null with `freason` BADARG.
+    pub fn get_on_load_address(c_p: *mut ProcessHeader, module: u64) -> usize;
+}
+
 // Port of erts/emulator/beam/jit/arm/instr_common.cpp and instr_guard_bifs.cpp (`extern "C"
 // { #include "erl_bif_op.h" #include "erl_map.h" }`), OTP-29.1.1: the runtime functions
 // the guard emitters call by address (`runtime_call`). The VM defines them with these erts
@@ -352,6 +360,11 @@ mod test_stubs {
 
     #[unsafe(no_mangle)]
     extern "C" fn beam_jit_load_nif(_: *mut ProcessHeader, _: usize, _: *mut u64) -> i32 {
+        unreachable!("byte-test fixture")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn get_on_load_address(_: *mut ProcessHeader, _: u64) -> usize {
         unreachable!("byte-test fixture")
     }
 

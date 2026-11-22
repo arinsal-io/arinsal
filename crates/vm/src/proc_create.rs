@@ -1419,17 +1419,12 @@ pub(crate) struct SliceWork {
     /// job may access any term on the heap, literals included, until it stops
     /// (`trap_state->block_rla_ref`, erl_process.c:14374).
     pub(crate) rla_block: Option<arinsal_pterm::RlaBlock>,
-    /// Completion latch for `erts_debug:set_internal_state(wait, ...)`.
-    pub(crate) debug_wait_completion: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Whether this process currently has a runnable profile activation.
     pub(crate) profile_active: bool,
     /// Call site (module, ip) of a traced native BIF whose call event was emitted and which
     /// yielded before finishing, with the trace actions its return events still need.
     /// Receive-timeout pause of the active suspends (erts `common.timer` as `ErtsPausedProcTimer`).
     pub(crate) timer_pause: Option<crate::process::TimerPause>,
-    /// A system task woke the process while it was executing; it runs at the next scheduling
-    /// point instead.
-    pub(crate) sys_tasks_deferred: bool,
     /// When the dirty CPU scheduler picked the process (`start_time` of
     /// erts_dirty_process_main); the time until it schedules again is the charge.
     pub(crate) dirty_pickup: Option<std::time::Instant>,
@@ -1450,8 +1445,6 @@ impl SliceWork {
     #[inline]
     pub(crate) fn any(&self) -> bool {
         self.timer_pause.is_some()
-            || self.debug_wait_completion.is_some()
-            || self.sys_tasks_deferred
             || self.profile_active
             || self.dirty_exited
             || self.rla_block.is_some()
@@ -2085,9 +2078,11 @@ impl Process {
         self.inbox.entries.append(&mut self.sig_cont);
         self.set_slow(Self::SLOW_SIG_CONT, false);
     }
-    /// Moves the whole outer queue to the middle queue through the signal probe.
+    /// Moves the whole outer queue to the middle queue through the signal probe
+    /// ([`arinsal_sched::SignalProbe::fetch_signals`]). Returns whether a probe and a started
+    /// scheduler were there to fetch with.
     #[inline(always)]
-    pub(crate) fn probe_fetch_all(&mut self) -> bool {
+    pub(crate) fn probe_fetch_signals(&mut self, recv_traced: bool) -> bool {
         let Some(probe) = self.signal_probe.as_ref() else {
             return false;
         };
@@ -2098,7 +2093,7 @@ impl Process {
             return false;
         };
         // The fetch sets `ERTS_PSFLG_SIG_Q` itself when it leaves signals to handle.
-        probe.fetch_all(scheduler, &mut self.sig_cont);
+        probe.fetch_signals(scheduler, &mut self.sig_cont, recv_traced);
         let busy = !self.sig_cont.is_empty();
         self.set_slow(Self::SLOW_SIG_CONT, busy);
         true

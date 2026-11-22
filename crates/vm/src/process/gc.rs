@@ -130,9 +130,9 @@ impl Process {
         previous
     }
 
-    /// `erts_set_gc_state(c_p, 1)`: clear `F_DISABLE_GC` and move the delayed GC tasks back in
-    /// front of the system task queues, with `ERTS_PSFLG_ACTIVE_SYS` set at the next
-    /// scheduling point (`sys_tasks_deferred`). Returns whether tasks were moved.
+    /// `erts_set_gc_state(c_p, 1)`: clear `F_DISABLE_GC`, move the delayed GC tasks back in
+    /// front of the system task queues and set `ERTS_PSFLG_ACTIVE_SYS | ERTS_PSFLG_SYS_TASKS`
+    /// in `c_p->state`. Returns whether tasks were moved.
     // Port of erts/emulator/beam/erl_process.c:11823-11935 (erts_set_gc_state), OTP-29.1.1.
     pub(crate) fn erts_set_gc_state_enable(&mut self) -> bool {
         self.heap.set_gc_enabled(true);
@@ -153,8 +153,17 @@ impl Process {
             crate::proc_create::raw::ERTS_PSD_DELAYED_GC_TASK_QS,
             None,
         );
-        self.cold_mut().sys_tasks.push_delayed_front(delayed);
-        self.slice_mut().sys_tasks_deferred = true;
+        let sys_tasks = &mut self.cold_mut().sys_tasks;
+        sys_tasks.push_delayed_front(delayed);
+        let priority = sys_tasks.highest_priority();
+        // erl_process.c:11921-11927: `erts_atomic32_read_bset_nob(&c_p->state,
+        // DELAYED_SYS | ACTIVE_SYS | SYS_TASKS, ACTIVE_SYS | SYS_TASKS)` on `c_p` itself, at
+        // the task priority the delayed queue kept elevated.
+        if let Some(priority) = priority {
+            arinsal_sched::erts_proc_sched_data_ref(self, |esdp| {
+                arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.set_active_sys(priority))
+            });
+        }
         true
     }
 
@@ -289,18 +298,28 @@ impl Process {
 
     /// Fetch the outer signal queue before an on-heap collection: messages a sender
     /// installed on this heap while the process was not running are queued there and must
-    /// be roots. Like `erts_proc_sig_fetch`, an outer queue of ordinary messages joins the
-    /// middle queue without handling aliases, priority messages, or other incoming signals.
-    // Port of erts/emulator/beam/erl_gc.c:987-990 (`erts_garbage_collect` fetches when
-    // `FS_ON_HEAP_MSGQ`) and erl_proc_sig_queue.h:1997 / .c:1332 (`erts_proc_sig_fetch` is
-    // only the outer-to-middle/private-queue splice), OTP-29.1.1.
+    /// be roots, and an attached message the fetch puts on the message queue is moved onto
+    /// the heap by the collection (`move_msgs_to_heap`). The fetch is `erts_proc_sig_fetch`,
+    /// the same as a receive's: an outer queue of ordinary messages joins the message queue
+    /// when the middle queue is empty and receive tracing is off, otherwise the middle queue;
+    /// no signal is handled.
+    // Port of erts/emulator/beam/erl_gc.c:967-976 / 987-990 (erts_garbage_collect_nobump,
+    // erts_garbage_collect: erts_proc_sig_fetch when `FS_ON_HEAP_MSGQ`) and
+    // erl_proc_sig_queue.h:1997 / .c:1332 (erts_proc_sig_fetch, erts_proc_sig_fetch__),
+    // OTP-29.1.1.
     pub(super) fn fetch_outer_queue_for_gc(&mut self) {
         if self.message_queue_data() != MessageQueueData::OnHeap {
             return;
         }
-        // GC has no ErtsSchedulerData and erts_proc_sig_fetch needs only the process and
-        // MSGQ lock. In particular, altact handling belongs to handle_incoming after GC.
-        self.probe_fetch_all();
+        let cont = !self.sig_cont_empty();
+        let start = self.sig_cont().len();
+        let recv_traced = crate::trace::active()
+            && self
+                .self_pid()
+                .is_some_and(|pid| crate::trace::flags(self, pid) & crate::trace::RECEIVE != 0);
+        if self.probe_fetch_signals(recv_traced) {
+            self.fetched(cont, start, recv_traced);
+        }
     }
 
     pub(super) fn sig_cont_message_mut(payload: &mut Payload<Message>) -> Option<&mut Message> {

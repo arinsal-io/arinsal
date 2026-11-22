@@ -3671,28 +3671,10 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 assembler.emit_i_hibernate()
             }
             erts_tables::GENOP_I_CALL_ON_LOAD_FUNCTION_0 => {
-                // Port of erts/emulator/beam/jit/arm/ops.tab:612-641, OTP-29.1.1: the loader
-                // turns this BIF call into an instruction. It keeps its scheduler-visible
-                // behaviour by calling the BIF's export, whose import the module still carries.
+                // Port of erts/emulator/beam/jit/arm/ops.tab:630-638, OTP-29.1.1: the loader
+                // turns the call_on_load_function/1 call into this instruction.
                 count(0)?;
-                let (module, function, arity): (&str, &str, u32) =
-                    ("erlang", "call_on_load_function", 1);
-                // The export enters `erlang`'s stub body, whose `call_bif_mfa` calls the BIF.
-                let import = beam
-                    .imports
-                    .iter()
-                    .position(|import| {
-                        import.arity == arity
-                            && beam.atom(import.module_atom) == Some(module)
-                            && beam.atom(import.function_atom) == Some(function)
-                    })
-                    .ok_or_else(|| {
-                        EmitError::Operand(format!("import {module}:{function}/{arity} is missing"))
-                    })?;
-                let import = u32::try_from(import)
-                    .map_err(|_| EmitError::Operand("import index overflow".to_owned()))?;
-                let entry = env.export_entry(beam, import).map_err(EmitError::Operand)?;
-                assembler.dispatch_export(entry, false)
+                assembler.emit_i_call_on_load_function()
             }
             erts_tables::GENOP_CALL_LIGHT_BIF_1 | erts_tables::GENOP_CALL_LIGHT_BIF_2 => {
                 count(2)?;

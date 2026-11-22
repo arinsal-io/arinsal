@@ -359,18 +359,29 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         self.state().fetch_or(set, Ordering::SeqCst) | set
     }
 
-    /// Account signals taken from the queue and leave the in-queue bits of what is still
-    /// queued (signals racing into the buffers).
+    /// Account signals taken from the queue, move handled signals into `SIG_Q`, and leave the
+    /// in-queue bits of signals racing into the buffers.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:1336-1495 (erts_proc_sig_fetch__
-    // clear_flags, then re-set for racing buffer inserts), OTP-29.1.1.
-    fn dequeued(&self, queue: &SignalQueue<T>) {
+    // clears `clear_flags` and sets `set_flags` in one RMW, then re-sets flags for racing buffer
+    // inserts), OTP-29.1.1.
+    fn dequeued(&self, queue: &SignalQueue<T>, set: u32) {
         let keep = self.in_queue_bits(queue);
         let clear = psflg::SIG_IN_Q & !keep;
-        // `erts_atomic32_read_band_nob`.
-        // No read first: the word was just written by a sender, so a load would cost a second
-        // coherence transfer before the read-modify-write.
+        if set == 0 {
+            // `erts_atomic32_read_band_nob`.
+            if clear != 0 {
+                self.state().fetch_and(!clear, Ordering::SeqCst);
+            }
+        } else {
+            // `erts_atomic32_read_bset_nob`: `SIG_Q` becomes visible in the same transition
+            // that clears the signals moved out of the in-queue.
+            let _ = self
+                .state()
+                .fetch_update(Ordering::SeqCst, Ordering::Relaxed, |word| {
+                    Some(word & !clear | set)
+                });
+        }
         if clear != 0 {
-            self.state().fetch_and(!clear, Ordering::SeqCst);
             // A sender buffer insert that counted itself after the counters were read above
             // sets its bits after the clear, so only one that counted before the read can
             // have lost them: set those again.
@@ -834,6 +845,21 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         Ok(())
     }
 
+    /// The enqueue side of `ERTS_PSFLG_FREE`: close the queue under the msgq lock so every
+    /// later enqueue fails, as `proc_queue_signal` fails on a FREE receiver, and flush and
+    /// remove the sender buffers so their signals join the queue the exit handling fetches.
+    /// What is queued stays for that fetch.
+    // Port of erts/emulator/beam/erl_process.c:14466 (ERTS_CONTINUE_EXIT_FREE:
+    // `erts_atomic32_read_bor_relb(&p->state, ERTS_PSFLG_FREE)` with ERTS_PROC_LOCK_MSGQ held)
+    // and :14532-14537 (ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS_AFTER:
+    // erts_proc_sig_queue_flush_and_deinstall_buffers), erl_proc_sig_queue.c:1221
+    // (proc_queue_signal: `if (ERTS_PSFLG_FREE & state) res = 0`), OTP-29.1.1.
+    pub(crate) fn close_free(&self) -> Option<thr_progress_raw::LaterOpArgs> {
+        let mut queue = self.msgq.lock();
+        self.closed.store(true, Ordering::Relaxed);
+        self.uninstall_buffers_locked(&mut queue)
+    }
+
     /// Close the queue for an exited receiver and move every signal still queued, buffered
     /// ones included, to `into`; enqueues after this fail.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_exit takes the
@@ -848,7 +874,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         let count = queue.len();
         if count != 0 {
             into.append(&mut queue);
-            self.dequeued(&queue);
+            self.dequeued(&queue, 0);
         }
         (count, later_op)
     }
@@ -961,22 +987,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
             0
         };
         into.append(queue);
-        if buffers {
-            self.dequeued(queue);
-            if set != 0 {
-                self.state().fetch_or(set, Ordering::SeqCst);
-            }
-        } else if set == 0 {
-            // `erts_atomic32_read_band_nob(&state, ~clear_flags)`.
-            self.state().fetch_and(!psflg::SIG_IN_Q, Ordering::SeqCst);
-        } else {
-            // `erts_atomic32_read_bset_nob(&state, set_flags | clear_flags, set_flags)`.
-            let _ = self
-                .state()
-                .fetch_update(Ordering::SeqCst, Ordering::Relaxed, |word| {
-                    Some(word & !psflg::SIG_IN_Q | set)
-                });
-        }
+        self.dequeued(queue, set);
         later_op
     }
 
@@ -1005,7 +1016,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         into(&mut queue);
         debug_assert!(queue.is_empty(), "the target took the whole queue");
         // `accept` took only messages.
-        self.dequeued(&queue);
+        self.dequeued(&queue, 0);
         drop(queue);
         (count, later_op)
     }
@@ -1034,7 +1045,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         let Some(signal) = queue.pop_front_signal() else {
             return (None, later_op);
         };
-        self.dequeued(&queue);
+        self.dequeued(&queue, 0);
         drop(queue);
         (Some(signal.into_value()), later_op)
     }
