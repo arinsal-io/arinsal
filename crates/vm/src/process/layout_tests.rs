@@ -19,7 +19,7 @@ fn off_heap_message_fragment_stays_outside_gc_roots_until_removed() {
 
     assert!(process.inbox.gc_root_snapshot().1.is_empty());
     assert_eq!(process.heap.total_heap_size_words(), heap_words);
-    process.collect_heap_roots_objv(&mut [], &mut [], 0);
+    process.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], &mut [], 0);
     let term = process
         .inbox
         .remove_to_heap(&mut process.heap)
@@ -41,7 +41,7 @@ fn on_heap_message_is_a_gc_root_in_the_process_heap() {
     // The fetched message keeps its fragment until a collection moves it onto the heap.
     assert!(process.inbox.gc_root_snapshot().1.is_empty());
     assert!(!process.inbox.is_on_heap_at_save());
-    process.collect_heap_roots_objv(&mut [], &mut [], 0);
+    process.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], &mut [], 0);
     assert_eq!(process.inbox.gc_root_snapshot().1.len(), 1);
     assert_eq!(process.inbox.entries.len(), 1);
     assert!(
@@ -49,7 +49,7 @@ fn on_heap_message_is_a_gc_root_in_the_process_heap() {
             .data
             .is_none()
     );
-    process.collect_heap_roots_objv(&mut [], &mut [], 0);
+    process.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], &mut [], 0);
     let term = process
         .inbox
         .remove_to_heap(&mut process.heap)
@@ -111,7 +111,12 @@ fn post_bif_result_root_survives_collection_in_the_fast_arm() {
         .unwrap();
     let expected = arinsal_term::to_owned(result).unwrap();
     let mut roots = [result];
-    let stats = process.collect_heap_roots_objv(&mut [], &mut roots, 0);
+    let stats = process.collect_heap_roots_objv(
+        arinsal_term::raw::INVALID_HFRAG_PTR,
+        &mut [],
+        &mut roots,
+        0,
+    );
     assert_eq!(stats.collections, 1);
     assert_ne!(roots[0], result);
     assert_eq!(arinsal_term::to_owned(roots[0]).unwrap(), expected);

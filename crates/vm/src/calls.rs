@@ -92,7 +92,8 @@ pub(crate) fn gc_after_native_parts(
     }
     if let Some(value) = value {
         let mut roots = [*value];
-        let stats = process.collect_heap_roots_objv(&mut [], &mut roots, 0);
+        let live_hf_end = process.heap.bif_live_hf_end();
+        let stats = process.collect_heap_roots_objv(live_hf_end, &mut [], &mut roots, 0);
         *value = roots[0];
         // Port of erl_gc.c:922-932 (`garbage_collect` records scheduler GC statistics), OTP-29.1.1.
         crate::natives::sys::after_collection(process, stats.collections, stats.words_reclaimed);
@@ -146,7 +147,8 @@ pub(crate) fn gc_after_native_parts(
     };
     // The arguments are rooted in `roots` (copied from the caller's registers, which it
     // writes back), so the collection takes no other register roots.
-    let stats = process.collect_heap_roots_objv(&mut [], &mut roots, 0);
+    let live_hf_end = process.heap.bif_live_hf_end();
+    let stats = process.collect_heap_roots_objv(live_hf_end, &mut [], &mut roots, 0);
     arguments.copy_from_slice(&roots[..arguments.len()]);
     if let Some(NativeErrorRoots::Trap { reason, trace, top }) = error_roots
         && let Some(trap) = raised

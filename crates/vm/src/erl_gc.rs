@@ -17,15 +17,14 @@ pub(crate) fn erts_gc_after_bif_call_lhf(
     arity: usize,
 ) -> u64 {
     // `if (!p->mbuf) live_hf_end = ERTS_INVALID_HFRAG_PTR` is applied where the collection
-    // takes the mark (ProcessHeap::take_live_hf_end).
-    p.heap.set_live_hf_end(live_hf_end);
+    // takes the mark (ProcessHeap::gc_live_hf_end).
     // Port of erl_gc.c:428-445: `if (p->flags & (F_HIBERNATE_SCHED | F_DISABLE_GC))`.
     // Hibernate must not be followed by an ordinary GC; F_DISABLE_GC still books live_hf_end
     // on the first trap.
     let gc_disabled = !p.heap.gc_enabled();
     if p.hibernate_sched() || gc_disabled {
         if gc_disabled && result == THE_NON_VALUE && p.heap.abi.exc.freason == exc::TRAP {
-            p.heap.save_live_frags_mark();
+            p.heap.save_live_frags_mark(live_hf_end);
         }
         return result;
     }
@@ -36,12 +35,12 @@ pub(crate) fn erts_gc_after_bif_call_lhf(
             arity
         };
         (
-            p.collect_heap_roots_objv(&mut regs[..live], &mut [], 0),
+            p.collect_heap_roots_objv(live_hf_end, &mut regs[..live], &mut [], 0),
             THE_NON_VALUE,
         )
     } else {
         let mut val = [crate::native_hooks::from_raw(result)];
-        let stats = p.collect_heap_roots_objv(&mut [], &mut val, 0);
+        let stats = p.collect_heap_roots_objv(live_hf_end, &mut [], &mut val, 0);
         (stats, crate::native_hooks::raw(val[0]))
     };
     // BUMP_REDS(p, cost), and the scheduler's collection statistics

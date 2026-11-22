@@ -5833,23 +5833,12 @@ impl<T: Task> Inner<T> {
         });
     }
 
-    /// The timers of `pid` that `worker`'s wheel holds, from the receiver's tree.
-    fn bif_timer_ids(&self, pid: Pid) -> Vec<Vec<u64>> {
-        let mut by_worker = (0..self.canceled_timers.len())
-            .map(|_| Vec::new())
-            .collect::<Vec<_>>();
-        self.table.with_live(pid, |process| {
-            process.btm.lock().tree.for_each(|id, worker| {
-                by_worker[worker].push(id);
-            });
-        });
-        by_worker
-    }
-
-    /// Ask every timer wheel to pause or resume the timers aimed at `pid`.
+    /// Pause (`erts_pause_bif_timers`) or resume (`erts_resume_paused_bif_timers`) the BIF
+    /// timers aimed at `pid`. The pause cancels each timer through the receiver's own tree
+    /// under its BTM lock, whichever scheduler's wheel holds it, and keeps its message and time
+    /// left in the receiver's paused list; nested pauses only count.
     // Port of erts/emulator/beam/erl_hl_timer.c:2874 (erts_pause_bif_timers) and :2949
-    // (erts_resume_paused_bif_timers), OTP-29.1.1: the paused list and its count belong to the
-    // process; nested pauses only count.
+    // (erts_resume_paused_bif_timers), OTP-29.1.1.
     fn broadcast_target_timers(&self, pid: Pid, pause: bool) {
         let Some(process) = self.table.lookup(pid) else {
             return;
@@ -5858,42 +5847,32 @@ impl<T: Task> Inner<T> {
             self.resume_bif_timers(pid, &process);
             return;
         }
-        {
-            let mut btm = process.btm.lock();
-            if let Some(paused) = btm.paused.as_mut() {
-                paused.count += 1;
-                return;
-            }
-            btm.paused = Some(PausedBifTimers {
-                count: 1,
-                list: Vec::new(),
-            });
-        }
         // Exit has to destroy the paused list (erts_destroy_paused_bif_timers).
         proc_flags::publish(&process.exit_flags, proc_flags::BIF_TIMERS);
-        for (worker, ids) in self.bif_timer_ids(pid).into_iter().enumerate() {
-            if ids.is_empty() {
-                continue;
-            }
-            let request = TimerPauseRequest { pid, ids };
-            if self.current_worker() == Some(worker) {
-                let applied = self.with_owner_timer_service(worker, |service| {
-                    for (remaining, payload) in service
-                        .wheel
-                        .pause_target(&request.ids, self.clock.time_left_now_ms())
-                    {
-                        self.stash_paused(&mut service.wheel, request.pid, remaining, payload);
-                    }
-                });
-                debug_assert!(applied.is_some());
+        let current = self.current_worker();
+        let mut btm = process.btm.lock();
+        if let Some(paused) = btm.paused.as_mut() {
+            paused.count += 1;
+            return;
+        }
+        let taken = btm.tree.pause_all(self.clock.time_left_now_ms());
+        let mut list = Vec::with_capacity(taken.len());
+        for timer in taken {
+            list.push((timer.remaining, timer.payload));
+            // access_btm after a won cancel: the owner removes the timer from its service at
+            // once (`sid == esdp->no`), any other scheduler's timer goes on its owner's
+            // canceled-timer queue (queue_canceled_timer).
+            if current == Some(timer.worker) {
+                self.with_owner_timer_service(timer.worker, |service| {
+                    service.wheel.cancel_marked(timer.id)
+                })
+                .expect("the current scheduler owns its timer service");
             } else {
-                self.erts_schedule_misc_aux_work_raw(
-                    worker + 1,
-                    pause_bif_timers_request::<T>,
-                    misc_aux_work::boxed_arg(request),
-                );
+                self.canceled_timers[timer.worker].push(CanceledTimer { id: timer.id });
+                self.erts_notify_canceled_timer(timer.worker + 1);
             }
         }
+        btm.paused = Some(PausedBifTimers { count: 1, list });
     }
 
     /// The last resume re-arms the held timers with the time they had left, each with a fresh
@@ -6686,11 +6665,6 @@ struct PortTimerInsertRequest {
     receiver: PortTimerReceiver,
 }
 
-struct TimerPauseRequest {
-    pid: Pid,
-    ids: Vec<u64>,
-}
-
 struct BifTimerAccessRequest {
     reference: TimerRef,
     cancel: bool,
@@ -6768,36 +6742,6 @@ fn port_timer_insert_request<T: Task>(
         });
     })
     .expect("port timer creation request runs on a scheduler thread");
-}
-
-/// Apply one receiver's pause list on this scheduler's timer service.
-// Port of erts/emulator/beam/erl_hl_timer.c (erts_pause_bif_timers + access_btm), OTP-29.1.1.
-fn pause_bif_timers_request<T: Task>(
-    local: Option<&Local<T>>,
-    worker: usize,
-    arg: misc_aux_work::Argument,
-) {
-    let Some(local) = local else {
-        return;
-    };
-    let request = misc_aux_work::take_boxed_arg::<TimerPauseRequest>(arg);
-    debug_assert_eq!(local.worker_id, worker);
-    erts_get_scheduler_data::<T, _>(|esdp| {
-        let service = esdp
-            .timer_wheel
-            .as_ref()
-            .expect("timer pause request runs on a scheduler");
-        let rq = &*esdp.run_queue;
-        with_scheduler_timer_service(service, |service| {
-            for (remaining, payload) in service
-                .wheel
-                .pause_target(&request.ids, rq.clock.time_left_now_ms())
-            {
-                rq.stash_paused(&mut service.wheel, request.pid, remaining, payload);
-            }
-        });
-    })
-    .expect("timer pause request runs on a scheduler thread");
 }
 
 /// `bif_timer_access_request(req)`: the owner scheduler performs the concrete timer access and
@@ -8711,7 +8655,14 @@ pub fn erts_cancel_bif_timers<T: Task>(
             .foreach_destroy_yielding(&mut cursor, *reds, |mut node, _reds| {
                 let (id, worker, canceled) = node.as_mut().exit_cancel();
                 let last_reference = node.as_ref().get_ref().release_timer_btm_reference();
-                if canceled || last_reference {
+                if last_reference {
+                    // The wheel already let the timer go (it timed out, or it left the wheel
+                    // after a cancel): `tw_timer_dec_refc` / `hl_timer_dec_refc` reaching zero
+                    // on this scheduler schedules the destroy on this scheduler.
+                    node.destroy_released_timer(
+                        erts_schedule_thr_prgr_later_cleanup_op_current::<T>,
+                    );
+                } else if canceled {
                     if esdp.worker == Some(worker) {
                         rq.with_owner_timer_service(worker, |service| {
                             service.wheel.cancel_marked(id)
@@ -12093,12 +12044,13 @@ fn check_canceled_queue<T: Task>(esdp: &ErtsSchedulerData<T>) {
     let Some(service) = esdp.timer_wheel.as_ref() else {
         return;
     };
-    let inner = &esdp.run_queue;
-    let now = inner.clock.time_left_now_ms();
+    // handle_canceled_queue -> cleanup_sched_local_canceled_timer: the queued timers are
+    // already canceled (their `btm.state` CAS was won by the canceller), so the owner only
+    // retires them, the same cleanup as `erts_handle_canceled_timers`.
     with_scheduler_timer_service(service, |service| {
         let queue = Arc::clone(&service.canceled);
         while let Some(canceled) = queue.pop() {
-            service.wheel.cancel_at(canceled.id, now);
+            service.wheel.cancel_marked(canceled.id);
         }
     });
 }
@@ -13670,7 +13622,11 @@ fn worker_loop<T: Task>(inner: Arc<Inner<T>>, id: usize, local: Local<T>) {
     // Port of erts/emulator/beam/erl_process.c (sched_thread_func: erts_sched_init_time_sup
     // creates the timer wheel and the timer service on the scheduler thread), OTP-29.1.1.
     let timer_wheel = UnsafeCell::new(TimerService {
-        wheel: Wheel::new(inner.clock.now_ms()).for_worker(id),
+        wheel: Wheel::new(
+            inner.clock.now_ms(),
+            erts_schedule_thr_prgr_later_cleanup_op_current::<T>,
+        )
+        .for_worker(id),
         canceled: Arc::clone(&inner.canceled_timers[id]),
     });
     let local_cell = Rc::new(local);

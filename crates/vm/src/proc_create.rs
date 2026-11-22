@@ -396,6 +396,9 @@ pub struct Process {
     /// Reached through `sig_cont`/`sig_cont_mut`; the collector's root walk also borrows it
     /// field-wise (updating message words never changes whether the queue is empty).
     pub(crate) sig_cont: arinsal_sched::SignalQueue<arinsal_sched::Event<crate::process::Message>>,
+    /// Rust owner for `sig_qs.recv_mrk_blk`; its allocation is the block erts stores there.
+    /// Declared after both queues so their marker nodes are unlinked before the block is freed.
+    pub(crate) receive_marker_block: Option<Box<receive::ReceiveMarkers>>,
     pub(crate) receive_timeout_pos: Option<u64>,
     /// `def_arg_reg[0]` of a receive with a timer: where the process continues when it is
     /// scheduled in timed out: a native code address, 0 when unset.
@@ -1506,8 +1509,6 @@ pub(crate) struct ProcessCold {
     pub(crate) group_leader: Option<arinsal_sched::Pid>,
     /// `p->parent` when the spawning process is external (a distributed spawn request).
     pub(crate) parent_external: Option<Box<arinsal_etf::OwnedTerm>>,
-    pub(crate) receive_markers: Option<Box<receive::ReceiveMarkers>>,
-    pub(crate) receive_marker_uniq: i64,
     /// Remote-process monitors. `demonitor` of any other ref does not take the
     /// node-table lock: erts finds `ERTS_MON_TYPE_DIST_PROC` in this process's
     /// own monitor tree (`bif.c` `demonitor`), not in a global scan.
@@ -2226,6 +2227,7 @@ impl Process {
             native_resume_after_call: None,
             inbox: process::MessageQueue::default(),
             sig_cont: arinsal_sched::SignalQueue::default(),
+            receive_marker_block: None,
             receive_timeout_pos: None,
             receive_timeout_next: 0,
             receive_infinity: false,
@@ -2346,7 +2348,12 @@ impl Process {
         }
         // Port of erts/emulator/beam/jit/arm/instr_common.cpp:94-99, OTP-29.1.1:
         // the native heap check uses S_RESERVED, but GC receives the raw `need`.
-        let gc = self.collect_heap_roots_objv(objv, &mut [], words);
+        let gc = self.collect_heap_roots_objv(
+            arinsal_term::raw::INVALID_HFRAG_PTR,
+            objv,
+            &mut [],
+            words,
+        );
         // Port of erl_gc.c:501-513 (`delay_garbage_collection`): a zero-need
         // delayed collection forces rescheduling without manufacturing heap space.
         if words == 0 && gc.collections == 0 {

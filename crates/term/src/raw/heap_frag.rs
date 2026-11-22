@@ -53,7 +53,7 @@ const USED_SIZE: usize = std::mem::offset_of!(ErlHeapFragment, used_size);
 
 /// `ERTS_INVALID_HFRAG_PTR` (erl_gc.h): `((ErlHeapFragment *) ~((UWord) 7))`, the value of
 /// `live_hf_end` that names no fragment, as an address.
-pub(crate) const INVALID_HFRAG_PTR: usize = !7;
+pub const INVALID_HFRAG_PTR: usize = !7;
 
 /// One live heap fragment. The handle does not own the block: the list it is on does, and
 /// [`free_message_buffer`] frees it.

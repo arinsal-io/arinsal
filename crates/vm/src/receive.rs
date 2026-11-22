@@ -8,7 +8,8 @@ use arinsal_sched::{
     Event, RECV_MARKER_TYPE_PRIO_Q_CONT, RECV_MARKER_TYPE_PRIO_Q_END, RECV_MARKER_TYPE_RECV,
     RECV_MARKER_TYPE_YIELD, RecvMarker,
 };
-use arinsal_term::Term;
+use arinsal_term::{Term, TermBuilder};
+use num_traits::ToPrimitive;
 use std::sync::atomic::Ordering;
 
 // Port of erts/emulator/beam/erl_message.h:322 (ERTS_RECV_MARKER_BLOCK_SIZE)
@@ -18,31 +19,24 @@ const MARKER_PASS_MAX: i8 = 4;
 
 type Marker = RecvMarker<Event<Message>>;
 
-/// `blkp->ref[ix]`: what a marker of the block is bound to.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum MarkerRef {
-    /// `am_free`: the marker is on the free list.
-    Free,
-    /// `am_undefined`: cleared or bound to a non-reference; reused first.
-    Undefined,
-    /// `NIL`: the marker of `erts_msgq_recv_marker_create_insert_set_save`.
-    Nil,
-    /// The small integer `recv_marker_reserve` returned.
-    Id(i64),
-    /// The ordinary reference the marker was bound to (its key).
-    Ref(u64),
-}
-
 /// A marker node never becomes a signal value: the queues hand marker nodes back to the
 /// block (`ERTS_SIG_Q_OP_RECV_MARK` is handled on the node itself).
 fn marker_value(_: std::ptr::NonNull<u8>) -> Event<Message> {
     unreachable!("a receive marker node has no signal value")
 }
 
+/// Decode the small or bignum integer held in `ErtsRecvMarkerBlock.ref`.
+// Port of erts/emulator/beam/erl_proc_sig_queue.h (erts_msgq_eq_recv_mark_id__), OTP-29.1.1.
+fn marker_id(term: Term) -> Option<i64> {
+    term.as_small()
+        .or_else(|| arinsal_term::raw::big_value(term).and_then(|value| value.to_i64()))
+}
+
 /// `ErtsRecvMarkerBlock`: the receive markers of a process, allocated when the first is.
 // Port of erts/emulator/beam/erl_message.h:324-332 (ErtsRecvMarkerBlock), OTP-29.1.1.
+#[repr(C)]
 pub(crate) struct ReceiveMarkers {
-    refs: [MarkerRef; MARKER_SLOTS],
+    refs: [Term; MARKER_SLOTS],
     marker: [Marker; MARKER_SLOTS],
     free_ix: i8,
     used_ix: i8,
@@ -52,12 +46,12 @@ pub(crate) struct ReceiveMarkers {
 }
 
 impl ReceiveMarkers {
-    /// A block with marker 0 allocated for `uniq` and the rest on the free list.
+    /// A block with marker 0 available and the rest on the free list.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:4102 (recv_marker_alloc_block),
     // OTP-29.1.1.
-    fn new_block(uniq: MarkerRef) -> Box<Self> {
+    fn new_block() -> Box<Self> {
         let mut blk = Box::new(Self {
-            refs: [MarkerRef::Free; MARKER_SLOTS],
+            refs: [Term::atom(arinsal_term::atoms::FREE); MARKER_SLOTS],
             marker: Default::default(),
             free_ix: 1,
             used_ix: 0,
@@ -65,7 +59,6 @@ impl ReceiveMarkers {
             pending_set_save_ix: -1,
             set_save_ix: -1,
         });
-        blk.refs[0] = uniq;
         blk.marker[0].next_ix = 0;
         blk.marker[0].prev_ix = 0;
         for ix in 1..MARKER_SLOTS {
@@ -86,8 +79,17 @@ impl ReceiveMarkers {
         ix
     }
 
-    fn find(&self, id: MarkerRef) -> Option<usize> {
-        self.refs.iter().position(|&r| r == id)
+    // Port of erts/emulator/beam/erl_proc_sig_queue.h (erts_msgq_eq_recv_mark_id__), OTP-29.1.1.
+    fn find(&self, id: Term) -> Option<usize> {
+        self.refs
+            .iter()
+            .position(|&term| arinsal_term::exact_eq(term, id))
+    }
+
+    /// Add the `ref[0..ERTS_RECV_MARKER_BLOCK_SIZE]` range to the collector's root set.
+    // Port of erts/emulator/beam/erl_gc.c (setup_rootset, offset_rootset), OTP-29.1.1.
+    pub(crate) fn append_gc_root_slots<'a>(&'a mut self, roots: &mut arinsal_term::GcRootSet<'a>) {
+        roots.push(&mut self.refs);
     }
 
     /// `ERTS_PROC_SIG_RECV_MARK_CLEAR_PENDING_SET_SAVE__`.
@@ -111,7 +113,7 @@ impl ReceiveMarkers {
             return true;
         }
         let pix = self.marker[ix].prev_ix;
-        if self.refs[ix] == MarkerRef::Undefined {
+        if self.refs[ix] == Term::atom(arinsal_term::atoms::UNDEFINED) {
             self.unused -= 1;
         }
         self.marker[pix as usize].next_ix = nix;
@@ -121,7 +123,7 @@ impl ReceiveMarkers {
         }
         self.marker[ix].next_ix = self.free_ix;
         self.free_ix = ix as i8;
-        self.refs[ix] = MarkerRef::Free;
+        self.refs[ix] = Term::atom(arinsal_term::atoms::FREE);
         false
     }
 
@@ -129,7 +131,10 @@ impl ReceiveMarkers {
     pub(crate) fn len(&self) -> usize {
         self.refs
             .iter()
-            .filter(|r| !matches!(r, MarkerRef::Free | MarkerRef::Undefined))
+            .filter(|&&term| {
+                term != Term::atom(arinsal_term::atoms::FREE)
+                    && term != Term::atom(arinsal_term::atoms::UNDEFINED)
+            })
             .count()
     }
 }
@@ -268,17 +273,17 @@ fn contains_reference(term: &arinsal_etf::OwnedTerm, reference: u64) -> bool {
 
 impl Process {
     fn take_markers(&mut self) -> Markers {
-        let blk = self
-            .cold
-            .as_mut()
-            .and_then(|cold| cold.receive_markers.take());
+        let blk = self.receive_marker_block.take();
         Markers { blk }
     }
 
     fn put_markers(&mut self, markers: Markers) {
-        if markers.blk.is_some() || self.cold.is_some() {
-            self.cold_mut().receive_markers = markers.blk;
-        }
+        let block = markers.blk;
+        let block_ptr = block
+            .as_deref()
+            .map_or(0, |block| std::ptr::from_ref(block) as usize);
+        self.receive_marker_block = block;
+        self.heap.abi.sig_qs.recv_mrk_blk = block_ptr;
     }
 
     /// Run `f` with the receive marker block taken out; the prio queue stays in the PSD.
@@ -399,6 +404,7 @@ impl Process {
                             marker.in_msgq = 0;
                             marker.in_sigq = 0;
                             if b.deallocate(ix) {
+                                self.heap.abi.sig_qs.recv_mrk_blk = 0;
                                 markers.blk = None;
                             }
                         }
@@ -488,11 +494,7 @@ impl Process {
     // erl_proc_sig_queue.c:4591 (erts_msgq_remove_leading_recv_markers_set_save_first),
     // OTP-29.1.1.
     pub(crate) fn msgq_set_save_first(&mut self) {
-        if let Some(blk) = self
-            .cold
-            .as_mut()
-            .and_then(|cold| cold.receive_markers.as_mut())
-        {
+        if let Some(blk) = self.receive_marker_block.as_mut() {
             blk.clear_pending_set_save();
         }
         if *self.inbox.flags_mut() & FS_PRIO_MQ_END_MARK != 0 {
@@ -547,7 +549,7 @@ impl Process {
                 if empty_prio_q {
                     blk.marker[ix].in_prioq = 0;
                 }
-                if let MarkerRef::Ref(reference) = blk.refs[ix]
+                if let Some(reference) = crate::signals::ref_id(blk.refs[ix])
                     && blk.marker[ix].in_sigq != 0
                     && blk.marker[ix].in_prioq == 0
                 {
@@ -694,13 +696,11 @@ impl Process {
     /// middle queue.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:4148 (recv_marker_reuse) and 4243
     // (recv_marker_alloc), OTP-29.1.1.
-    fn recv_marker_alloc(
-        &mut self,
-        blk: &mut Option<Box<ReceiveMarkers>>,
-        uniq: MarkerRef,
-    ) -> Option<usize> {
+    fn recv_marker_alloc(&mut self, blk: &mut Option<Box<ReceiveMarkers>>) -> Option<usize> {
         let Some(b) = blk.as_mut() else {
-            *blk = Some(ReceiveMarkers::new_block(uniq));
+            let block = ReceiveMarkers::new_block();
+            self.heap.abi.sig_qs.recv_mrk_blk = std::ptr::from_ref(block.as_ref()) as usize;
+            *blk = Some(block);
             return Some(0);
         };
         let ix = if b.free_ix >= 0 {
@@ -718,8 +718,9 @@ impl Process {
             if b.marker[used_ix].in_msgq == 0 {
                 return None;
             }
-            let ix = if b.unused == 0 || b.refs[used_ix] == MarkerRef::Undefined {
-                if b.refs[used_ix] == MarkerRef::Undefined {
+            let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
+            let ix = if b.unused == 0 || b.refs[used_ix] == undefined {
+                if b.refs[used_ix] == undefined {
                     b.unused -= 1;
                 }
                 b.used_ix = b.marker[used_ix].next_ix;
@@ -730,7 +731,7 @@ impl Process {
                     if b.marker[ix].in_msgq == 0 {
                         break None;
                     }
-                    if b.refs[ix] == MarkerRef::Undefined {
+                    if b.refs[ix] == undefined {
                         b.unused -= 1;
                         break Some(ix);
                     }
@@ -764,7 +765,6 @@ impl Process {
             marker.in_sigq = 0;
             ix
         };
-        b.refs[ix] = uniq;
         Some(ix)
     }
 
@@ -806,24 +806,20 @@ impl Process {
             return Ok(undefined);
         }
         // Port of erts/emulator/beam/erl_proc_sig_queue.c:4084 (recv_marker_uniq), OTP-29.1.1.
-        let uniq = self
-            .cold
-            .as_ref()
-            .map_or(0, |cold| cold.receive_marker_uniq);
-        let id = arinsal_term::MIN_SMALL
-            .checked_add(uniq)
-            .filter(|id| Term::small(*id).is_some())
-            .ok_or_else(|| VmError::Unsupported("receive marker id exceeds small range".into()))?;
-        let inserted = self.with_marker_block(|process, blk| {
-            let ix = process.recv_marker_alloc(blk, MarkerRef::Id(id))?;
+        let id = arinsal_term::MIN_SMALL.wrapping_add(self.uniq_counter);
+        let inserted = self.with_marker_block(|process, blk| -> Result<Option<Term>, VmError> {
+            let Some(ix) = process.recv_marker_alloc(blk) else {
+                return Ok(None);
+            };
+            let id_term = TermBuilder::new(&mut process.heap)
+                .int_from_i64(id)
+                .map_err(|_| crate::natives::erl_process::system_limit())?;
+            process.uniq_counter = process.uniq_counter.wrapping_add(1);
+            blk.as_mut().expect("allocated").refs[ix] = id_term;
             process.recv_marker_insert(blk.as_mut().expect("allocated"), ix, false);
-            Some(())
-        });
-        if inserted.is_none() {
-            return Ok(undefined);
-        }
-        self.cold_mut().receive_marker_uniq += 1;
-        Ok(Term::small(id).expect("checked receive marker id"))
+            Ok(Some(id_term))
+        })?;
+        Ok(inserted.unwrap_or(undefined))
     }
 
     /// Insert a marker into the middle queue that sets the save pointer when it enters the
@@ -832,9 +828,10 @@ impl Process {
     // (erts_msgq_recv_marker_create_insert_set_save), OTP-29.1.1.
     pub(crate) fn recv_marker_create_insert_set_save(&mut self) {
         self.with_markers(|process, markers| {
-            let Some(ix) = process.recv_marker_alloc(&mut markers.blk, MarkerRef::Nil) else {
+            let Some(ix) = process.recv_marker_alloc(&mut markers.blk) else {
                 return;
             };
+            markers.blk.as_mut().expect("allocated").refs[ix] = Term::NIL;
             process.recv_marker_insert(markers.blk.as_mut().expect("allocated"), ix, true);
             process.recv_marker_set_save(markers, ix);
             let b = markers.blk.as_mut().expect("allocated");
@@ -872,6 +869,7 @@ impl Process {
                 marker.in_sigq = 0;
                 marker.set_save = 0;
                 if b.deallocate(ix) {
+                    process.heap.abi.sig_qs.recv_mrk_blk = 0;
                     *blk = None;
                 }
             } else {
@@ -892,18 +890,15 @@ impl Process {
     /// `erts_msgq_recv_marker_bind`: a non-reference leaves the marker unused.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:2238, OTP-29.1.1.
     pub(crate) fn bind_receive_marker(&mut self, marker: Term, reference: Term) {
-        if let Some(id) = marker.as_small()
-            && let Some(blk) = self
-                .cold
-                .as_mut()
-                .and_then(|cold| cold.receive_markers.as_mut())
-            && let Some(ix) = blk.find(MarkerRef::Id(id))
+        if marker_id(marker).is_some()
+            && let Some(blk) = self.receive_marker_block.as_mut()
+            && let Some(ix) = blk.find(marker)
         {
             match crate::signals::ref_id(reference) {
-                Some(key) => blk.refs[ix] = MarkerRef::Ref(key),
+                Some(_) => blk.refs[ix] = reference,
                 None => {
                     blk.unused += 1;
-                    blk.refs[ix] = MarkerRef::Undefined;
+                    blk.refs[ix] = Term::atom(arinsal_term::atoms::UNDEFINED);
                     blk.marker[ix].pass = MARKER_PASS_MAX;
                 }
             }
@@ -913,21 +908,14 @@ impl Process {
     /// `erts_msgq_recv_marker_clear`.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:2203, OTP-29.1.1.
     pub(crate) fn clear_receive_marker(&mut self, term: Term) {
-        let id = match crate::signals::ref_id(term) {
-            Some(key) => MarkerRef::Ref(key),
-            None => match term.as_small() {
-                Some(id) => MarkerRef::Id(id),
-                None => return,
-            },
-        };
-        if let Some(blk) = self
-            .cold
-            .as_mut()
-            .and_then(|cold| cold.receive_markers.as_mut())
-            && let Some(ix) = blk.find(id)
+        if marker_id(term).is_none() && crate::signals::ref_id(term).is_none() {
+            return;
+        }
+        if let Some(blk) = self.receive_marker_block.as_mut()
+            && let Some(ix) = blk.find(term)
         {
             blk.unused += 1;
-            blk.refs[ix] = MarkerRef::Undefined;
+            blk.refs[ix] = Term::atom(arinsal_term::atoms::UNDEFINED);
             blk.marker[ix].pass = MARKER_PASS_MAX;
         }
     }
@@ -983,15 +971,11 @@ impl Process {
     /// `reference`.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:2281, OTP-29.1.1.
     pub(crate) fn use_receive_marker(&mut self, term: Term) {
-        let Some(key) = crate::signals::ref_id(term) else {
+        if crate::signals::ref_id(term).is_none() {
             return;
-        };
+        }
         self.with_markers(|process, markers| {
-            let Some(ix) = markers
-                .blk
-                .as_ref()
-                .and_then(|blk| blk.find(MarkerRef::Ref(key)))
-            else {
+            let Some(ix) = markers.blk.as_ref().and_then(|blk| blk.find(term)) else {
                 return;
             };
             process.recv_marker_set_save(markers, ix);
@@ -1013,10 +997,7 @@ impl Process {
     pub(crate) fn remove_first_message(&mut self) -> Result<bool, VmError> {
         if !self.inbox.entries.save_is_first()
             || *self.inbox.flags_mut() & FS_PRIO_MQ_END_MARK != 0
-            || self
-                .cold
-                .as_ref()
-                .is_some_and(|cold| cold.receive_markers.is_some())
+            || self.receive_marker_block.is_some()
             || crate::proc_create::raw::erts_psd_get::<Vec<crate::trace_bp::ProcBpTrace>>(
                 &self.psd,
                 crate::proc_create::raw::ERTS_PSD_CALL_MEMORY_BP,
@@ -1329,6 +1310,7 @@ pub extern "C" fn erts_msgq_set_save_next(header: *mut arinsal_beamasm::ProcessH
 #[cfg(test)]
 mod tests {
     use super::{MARKER_SLOTS, Process, Term};
+    use num_traits::ToPrimitive;
 
     #[test]
     fn marker_block_is_allocated_only_for_a_nonempty_mailbox() {
@@ -1339,37 +1321,38 @@ mod tests {
             Term::atom(arinsal_term::atoms::UNDEFINED)
         );
         assert!(process.cold.is_none());
+        assert_eq!(process.heap.abi.sig_qs.recv_mrk_blk, 0);
         process.inbox.push_back(Term::small(7).unwrap());
         let first = process.reserve_receive_marker().unwrap();
         assert_eq!(first, Term::small(arinsal_term::MIN_SMALL).unwrap());
-        assert!(
-            process
-                .cold
-                .as_ref()
-                .is_some_and(|cold| cold.receive_markers.is_some())
+        let block = process.receive_marker_block.as_deref().unwrap();
+        assert_eq!(
+            process.heap.abi.sig_qs.recv_mrk_blk,
+            std::ptr::from_ref(block) as usize
         );
         process.remove_message(None).unwrap();
-        assert!(
-            process
-                .cold
-                .as_ref()
-                .is_some_and(|cold| cold.receive_markers.is_none())
-        );
+        assert!(process.receive_marker_block.is_none());
+        assert_eq!(process.heap.abi.sig_qs.recv_mrk_blk, 0);
         process.inbox.push_back(Term::small(8).unwrap());
         assert_ne!(first, process.reserve_receive_marker().unwrap());
     }
 
     #[test]
-    fn exhausted_small_marker_ids_return_a_typed_error() {
+    fn marker_ids_continue_as_bignums_past_the_small_range() {
         let mut process = Process::new();
         arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
         process.inbox.push_back(Term::small(7).unwrap());
-        process.cold_mut().receive_marker_uniq =
-            arinsal_term::MAX_SMALL - arinsal_term::MIN_SMALL + 1;
-        assert!(matches!(
-            process.reserve_receive_marker(),
-            Err(super::VmError::Unsupported(_))
-        ));
+        process.uniq_counter = arinsal_term::MAX_SMALL - arinsal_term::MIN_SMALL + 1;
+        let marker = process.reserve_receive_marker().unwrap();
+        assert_eq!(marker.as_small(), None);
+        assert_eq!(
+            arinsal_term::raw::big_value(marker).and_then(|value| value.to_i64()),
+            Some(arinsal_term::MAX_SMALL + 1)
+        );
+        assert_eq!(
+            process.uniq_counter,
+            arinsal_term::MAX_SMALL - arinsal_term::MIN_SMALL + 2
+        );
     }
 
     #[test]
@@ -1382,20 +1365,15 @@ mod tests {
             // Bound to a non-reference: the marker is unused and reused first.
             process.bind_receive_marker(marker, Term::atom(arinsal_term::atoms::UNDEFINED));
             let live = process
-                .cold
+                .receive_marker_block
                 .as_ref()
-                .and_then(|cold| cold.receive_markers.as_ref())
                 .map_or(0, |markers| markers.len());
             assert!(live <= MARKER_SLOTS);
             process.remove_message(None).unwrap();
         }
         // The leading markers went with the last message.
-        assert!(
-            process
-                .cold
-                .as_ref()
-                .is_none_or(|cold| cold.receive_markers.is_none())
-        );
+        assert!(process.receive_marker_block.is_none());
+        assert_eq!(process.heap.abi.sig_qs.recv_mrk_blk, 0);
         assert!(process.inbox.is_empty());
     }
 

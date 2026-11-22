@@ -110,6 +110,12 @@ pub(crate) extern "C" fn erts_debug_unaligned_bitstring_2(
 
 /// `erts_debug:instructions/0`.
 // Port of erts/emulator/beam/beam_debug.c (erts_debug_instructions_0), OTP-29.1.1.
+// OTP's beam_makeops emits `opc[]` for the target JIT; the list differs by architecture.
+#[cfg(target_arch = "aarch64")]
+const INSTRUCTION_NAMES: &str = include_str!("erts_debug_instructions.txt");
+#[cfg(target_arch = "x86_64")]
+const INSTRUCTION_NAMES: &str = include_str!("erts_debug_instructions_x86_64.txt");
+
 pub(crate) extern "C" fn erts_debug_instructions_0(
     c_p: *mut ProcessHeader,
     _reg: *mut u64,
@@ -122,7 +128,7 @@ pub(crate) extern "C" fn erts_debug_instructions_0(
     let mut heap = ProcessHeapHandle(&mut process.heap);
     let mut builder = TermBuilder::new(&mut heap);
     let mut names = Vec::new();
-    for name in include_str!("erts_debug_instructions.txt").lines() {
+    for name in INSTRUCTION_NAMES.lines() {
         let bytes = name
             .bytes()
             .map(|byte| Term::small(i64::from(byte)).expect("instruction name byte"));

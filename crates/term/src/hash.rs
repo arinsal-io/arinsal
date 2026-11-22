@@ -641,10 +641,7 @@ impl Hash2Run {
                             }
                         }
                         FLOAT => {
-                            // SAFETY: the float header determines the object words.
-                            let p = unsafe { term.raw_ptr() };
-                            // SAFETY: a float has one payload word.
-                            let mut bits = unsafe { *p.add(1) };
+                            let mut bits = crate::raw::float_value(term).unwrap().to_bits();
                             if f64::from_bits(bits) == 0.0 {
                                 bits = 0;
                             }

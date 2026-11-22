@@ -13,7 +13,6 @@ use arinsal_ets::match_spec::MatchProgram;
 use arinsal_ets::{IterSafety, SavedKey, ScanPosition};
 use arinsal_term::raw::Cons;
 use arinsal_term::{HeapAlloc, MagicBin, Term, TermBuilder, copy_term};
-use std::sync::Arc;
 
 /// What a call starts from: a continuation the caller handed in.
 pub(super) struct Run {
@@ -23,7 +22,6 @@ pub(super) struct Run {
     pub(super) got: usize,
     /// The iteration safety a trap continuation carries; a chunk continuation has none.
     pub(super) safety: Option<IterSafety>,
-    pub(super) program: Arc<MatchProgram>,
     pub(super) program_owner: MagicBin,
     pub(super) chunk: usize,
     pub(super) backwards: bool,
@@ -33,16 +31,19 @@ pub(super) struct Run {
     pub(super) accum: (Term, usize),
 }
 
+impl Run {
+    pub(super) fn program(&self) -> Result<&MatchProgram, VmError> {
+        match_program(&self.program_owner).ok_or_else(badarg)
+    }
+}
+
 fn small(term: Term) -> Option<i64> {
     term.as_small()
 }
 
 /// Decode the continuation of a hash table: a 6-tuple, or a 7-tuple trap continuation.
 // Port of erts/emulator/beam/erl_db_hash.c, db_select_continue_hash, OTP-29.1.1.
-pub(super) fn decode_hash(
-    registry: &arinsal_ets::Registry,
-    items: &[Term],
-) -> Result<Run, VmError> {
+pub(super) fn decode_hash(items: &[Term]) -> Result<Run, VmError> {
     let arity = items.len();
     if !(arity == 6 || (arity == 7 && small(items[6]).is_some())) {
         return Err(badarg());
@@ -54,11 +55,7 @@ pub(super) fn decode_hash(
         return Err(badarg());
     }
     let accum = accumulator(items[4], got as usize)?;
-    let program = registry
-        .match_program(items[3])
-        .or_else(|| super::compiled_match_program(items[3]))
-        .ok_or_else(badarg)?;
-    let program_owner = match_program_owner(items[3], &program);
+    let program_owner = match_program_from_reference(items[3]).ok_or_else(badarg)?;
     let safety = match items.get(6) {
         Some(&safety) => Some(decode_safety(safety)?),
         None => None,
@@ -67,7 +64,6 @@ pub(super) fn decode_hash(
         count: false,
         got: 0,
         safety,
-        program,
         program_owner,
         chunk: chunk as usize,
         backwards: false,
@@ -104,11 +100,7 @@ fn encode_safety(safety: IterSafety) -> i64 {
 /// Decode the continuation `ets:count_trap/1` receives: `{Tid, Slot|Key, MatchProgram, Got,
 /// Safety}`.
 // Port of erts/emulator/beam/erl_db_hash.c (unpack_simple_continuation), OTP-29.1.1.
-pub(super) fn decode_count(
-    registry: &arinsal_ets::Registry,
-    hash: bool,
-    items: &[Term],
-) -> Result<Run, VmError> {
+pub(super) fn decode_count(hash: bool, items: &[Term]) -> Result<Run, VmError> {
     if items.len() != 5 {
         return Err(badarg());
     }
@@ -117,11 +109,7 @@ pub(super) fn decode_count(
         return Err(badarg());
     }
     let safety = decode_safety(items[4])?;
-    let program = registry
-        .match_program(items[2])
-        .or_else(|| super::compiled_match_program(items[2]))
-        .ok_or_else(badarg)?;
-    let program_owner = match_program_owner(items[2], &program);
+    let program_owner = match_program_from_reference(items[2]).ok_or_else(badarg)?;
     let position = if hash {
         let slot = small(items[1]).ok_or_else(badarg)?;
         ScanPosition::Slot(if slot < 0 { usize::MAX } else { slot as usize })
@@ -132,7 +120,6 @@ pub(super) fn decode_count(
         count: true,
         got: got as usize,
         safety: Some(safety),
-        program,
         program_owner,
         chunk: 0,
         backwards: false,
@@ -143,21 +130,14 @@ pub(super) fn decode_count(
 
 /// Decode the continuation of an ordered table: an 8-tuple.
 // Port of erts/emulator/beam/erl_db_tree.c, db_select_continue_tree_common, OTP-29.1.1.
-pub(super) fn decode_tree(
-    registry: &arinsal_ets::Registry,
-    items: &[Term],
-) -> Result<Run, VmError> {
+pub(super) fn decode_tree(items: &[Term]) -> Result<Run, VmError> {
     if items.len() != 8 {
         return Err(badarg());
     }
     let chunk = small(items[3]).ok_or_else(badarg)?;
     let reverse = small(items[6]).ok_or_else(badarg)?;
     let got = small(items[7]).ok_or_else(badarg)?;
-    let program = registry
-        .match_program(items[4])
-        .or_else(|| super::compiled_match_program(items[4]))
-        .ok_or_else(badarg)?;
-    let program_owner = match_program_owner(items[4], &program);
+    let program_owner = match_program_from_reference(items[4]).ok_or_else(badarg)?;
     if chunk < 0 || got < 0 {
         return Err(badarg());
     }
@@ -167,7 +147,6 @@ pub(super) fn decode_tree(
         count: false,
         got: 0,
         safety: None,
-        program,
         program_owner,
         chunk: chunk as usize,
         backwards: reverse != 0,
@@ -284,26 +263,34 @@ pub(super) fn tree_continuation<H: HeapAlloc>(
 }
 
 /// The data of a compiled match specification's magic binary.
-pub(crate) struct MatchProgRef(pub(crate) Arc<MatchProgram>);
-// erl_db_util.c: erts_db_match_prog_destructor.
+pub(crate) struct MatchProgRef(pub(crate) MatchProgram);
+// Port of erts/emulator/beam/erl_db_util.c (erts_db_match_prog_destructor), OTP-29.1.1.
 arinsal_term::magic_payload!(MatchProgRef => erts_db_match_prog_destructor);
 
-/// Keep the match program alive through every continuation term that names it.
-// Port of erts/emulator/beam/erl_db_util.h (erts_db_make_match_prog_ref), OTP-29.1.1.
-fn match_program_owner(reference: Term, program: &Arc<MatchProgram>) -> MagicBin {
-    reference
-        .magic_owner()
-        .filter(|owner| owner.downcast_ref::<MatchProgRef>().is_some())
-        .unwrap_or_else(|| new_match_program_owner(program))
+/// Resolve the match-program Binary carried by an ETS continuation reference.
+// Port of erts/emulator/beam/erl_db_util.h (erts_db_get_match_prog_binary), OTP-29.1.1.
+pub(super) fn match_program_from_reference(reference: Term) -> Option<MagicBin> {
+    let owner = reference.magic_owner()?;
+    match_program(&owner)?;
+    Some(owner)
 }
 
-/// Create the binary owner used by the first continuation for a match program.
-pub(super) fn new_match_program_owner(program: &Arc<MatchProgram>) -> MagicBin {
-    MagicBin::with_erts_payload_size_and_refn(
-        MatchProgRef(Arc::clone(program)),
-        program.erts_magic_payload_size(),
-        arinsal_sched::unique::next_ref_words(),
-    )
+pub(super) fn match_program(owner: &MagicBin) -> Option<&MatchProgram> {
+    owner
+        .downcast_ref::<MatchProgRef>()
+        .map(|program| &program.0)
+}
+
+/// Build the magic binary and reference returned for a compiled match specification.
+// Port of erts/emulator/beam/erl_db_util.h (erts_db_make_match_prog_ref), OTP-29.1.1.
+pub(super) fn make_match_program_owner(program: MatchProgram, refn: [u32; 3]) -> MagicBin {
+    let payload_size = program.erts_magic_payload_size();
+    MagicBin::with_erts_payload_size_and_refn(MatchProgRef(program), payload_size, refn)
+}
+
+/// Allocate the magic reference owned by a table traversal.
+pub(super) fn new_match_program_owner(program: MatchProgram) -> MagicBin {
+    make_match_program_owner(program, arinsal_sched::unique::next_ref_words())
 }
 
 /// Build a continuation reference with the same identity as its predecessor.

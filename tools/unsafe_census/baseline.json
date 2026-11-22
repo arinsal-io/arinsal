@@ -30,11 +30,12 @@
     "packet": 0,
     "pterm": 3,
     "re": 18,
-    "sched": 291,
+    "sched": 300,
     "spec": 0,
-    "term": 419,
-    "vm": 596,
+    "term": 418,
+    "vm": 601,
     "x64": 15,
-    "drv": 95
+    "drv": 95,
+    "zlib-sys": 3
   }
 }

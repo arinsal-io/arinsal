@@ -5852,7 +5852,6 @@ pub struct Registry {
     named_tables: Arc<NamedTableIndex>,
     /// Tables each process has fixed (erts `ERTS_P_FIXED_TABLES`).
     fixed_tables: HashMap<Term, HashSet<Tid>>,
-    match_programs: std::sync::RwLock<HashMap<u64, Arc<match_spec::MatchProgram>>>,
 }
 
 struct TableSlot {
@@ -6128,7 +6127,6 @@ impl Registry {
             free_slots: Vec::new(),
             named_tables,
             fixed_tables: HashMap::new(),
-            match_programs: std::sync::RwLock::new(HashMap::new()),
         }
     }
 
@@ -6166,17 +6164,6 @@ impl Registry {
                 for object in objects {
                     count_external_identities(object, &mut counts);
                 }
-            }
-        }
-        counts
-    }
-
-    /// Count external identities retained by compiled match programs.
-    pub fn match_program_identity_counts(&self) -> HashMap<(Atom, u32), usize> {
-        let mut counts = HashMap::new();
-        for program in self.match_programs.read().unwrap().values() {
-            for (node, count) in program.external_identity_counts() {
-                *counts.entry(node).or_default() += count;
             }
         }
         counts
@@ -6306,37 +6293,6 @@ impl Registry {
             .iter()
             .filter_map(|slot| slot.table.as_ref().map(|table| table.read().tid))
             .collect()
-    }
-
-    /// Retain a compiled match program while a user continuation may refer to it.
-    pub fn retain_match_program(&self, program: match_spec::MatchProgram) {
-        self.match_programs
-            .write()
-            .unwrap()
-            .insert(program.id(), Arc::new(program));
-    }
-
-    /// Keep a compiled program that a continuation returned to the caller refers to.
-    pub fn retain_shared_match_program(&self, program: Arc<match_spec::MatchProgram>) {
-        self.match_programs
-            .write()
-            .unwrap()
-            .insert(program.id(), program);
-    }
-
-    /// Resolve a compiled program from an ETS continuation reference.
-    pub fn match_program(&self, reference: Term) -> Option<Arc<match_spec::MatchProgram>> {
-        self.match_programs
-            .read()
-            .unwrap()
-            .get(&match_spec::MatchProgram::reference_id(reference)?)
-            .cloned()
-    }
-
-    /// Release a compiled match program after its last continuation is consumed.
-    pub fn release_match_program(&self, reference: Term) -> bool {
-        match_spec::MatchProgram::reference_id(reference)
-            .is_some_and(|id| self.match_programs.write().unwrap().remove(&id).is_some())
     }
 
     /// Remove a table from the registry.

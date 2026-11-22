@@ -13,10 +13,10 @@ fn atom_name(term: Term) -> Option<String> {
     Some(global_atoms().text(term.as_atom()?)?.to_string())
 }
 
+/// The BIF body returns `THE_NON_VALUE` with `freason = BADARG`.
+// Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
 fn badarg() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::BADARG,
-    )))
+    VmError::Freason(arinsal_term::exc::EXC_BADARG)
 }
 
 fn flag_value(process: &Process, name: &str) -> Option<Term> {
@@ -654,7 +654,7 @@ pub(crate) fn flag(process: &mut Process, name: Atom, value: Term) -> Result<Ter
             })
         }
         arinsal_term::atoms::SAVE_CALLS => {
-            return save_calls_flag(process, value).map_err(VmError::Trap);
+            return save_calls_flag(process, value);
         }
         arinsal_term::atoms::FULLSWEEP_AFTER
         | arinsal_term::atoms::MIN_HEAP_SIZE
@@ -1735,6 +1735,65 @@ pub(crate) fn monitor_heap_sizes(process: &Process) -> [(&'static str, usize); 6
     ]
 }
 
+/// The sizing pass of `erts_process_gc_info(p, &sz, NULL, ...)`: words of the info list.
+// Port of erts/emulator/beam/erl_gc.c:3650-3728 (`erts_process_gc_info`) and
+// erts/emulator/beam/utils.c:691-721 (`erts_bld_atom_uword_2tup_list`), OTP-29.1.1.
+pub(crate) fn process_gc_info_words(
+    process: &Process,
+    extra_heap_size: usize,
+    extra_old_heap_size: usize,
+) -> usize {
+    let sized = process.heap.gc_info_words();
+    gc_info_entries(
+        process,
+        sized.old_heap_block_size + extra_old_heap_size,
+        sized.heap_block_size + extra_heap_size,
+        sized.mbuf_size,
+        sized.recent_size,
+        sized.old_heap_size,
+        sized.heap_size,
+    )
+    .iter()
+    .map(|(_, value)| 5 + uint_words(*value))
+    .sum()
+}
+
+/// The build pass of `erts_process_gc_info(p, NULL, &hp, ...)`: `hp` is a block of at least
+/// [`process_gc_info_words`] words. The rows are consed last to first, each tuple immediately
+/// followed by its cell, as `erts_bld_atom_uword_2tup_list` lays them out.
+// Port of erts/emulator/beam/erl_gc.c:3650-3728 (`erts_process_gc_info`) and
+// erts/emulator/beam/utils.c:691-721 (`erts_bld_atom_uword_2tup_list`), OTP-29.1.1.
+pub(crate) fn build_process_gc_info(
+    builder: &mut TermBuilder<'_, TemporaryTermBuffer>,
+    process: &Process,
+    extra_heap_size: usize,
+    extra_old_heap_size: usize,
+) -> Term {
+    let sized = process.heap.gc_info_words();
+    let entries = gc_info_entries(
+        process,
+        sized.old_heap_block_size + extra_old_heap_size,
+        sized.heap_block_size + extra_heap_size,
+        sized.mbuf_size,
+        sized.recent_size,
+        sized.old_heap_size,
+        sized.heap_size,
+    );
+    let mut res = Term::NIL;
+    for (name, value) in entries.into_iter().rev() {
+        let value = builder
+            .int_from_u64(value as u64)
+            .expect("erts_process_gc_info integer allocation");
+        let tuple = builder
+            .tuple2(gc_info_atom(name), value)
+            .expect("erts_process_gc_info tuple allocation");
+        res = builder
+            .cons(tuple, res)
+            .expect("erts_process_gc_info list allocation");
+    }
+    res
+}
+
 /// `erts_process_gc_info` for `reached_max_heap_size`; its term lives in an ERTS_ALC_T_TMP
 /// allocation until both the GC trace event and logger message have copied it.
 // Port of erts/emulator/beam/erl_gc.c:3650-3728 (`erts_process_gc_info`), OTP-29.1.1.
@@ -1743,46 +1802,14 @@ pub(crate) fn process_gc_info(
     extra_heap_size: usize,
     extra_old_heap_size: usize,
 ) -> (TemporaryTermBuffer, Term) {
-    let sized = process.heap.gc_info_words();
-    let old_heap_block_size = sized.old_heap_block_size + extra_old_heap_size;
-    let heap_block_size = sized.heap_block_size + extra_heap_size;
-    let words = gc_info_entries(
-        process,
-        old_heap_block_size,
-        heap_block_size,
-        sized.mbuf_size,
-        sized.recent_size,
-        sized.old_heap_size,
-        sized.heap_size,
-    )
-    .iter()
-    .map(|(_, value)| 5 + uint_words(*value))
-    .sum();
+    let words = process_gc_info_words(process, extra_heap_size, extra_old_heap_size);
     let mut heap = TemporaryTermBuffer::new(words).expect("erts_alloc ERTS_ALC_T_TMP");
-    let entries = gc_info_entries(
+    let message = build_process_gc_info(
+        &mut TermBuilder::new(&mut heap),
         process,
-        old_heap_block_size,
-        heap_block_size,
-        sized.mbuf_size,
-        sized.recent_size,
-        sized.old_heap_size,
-        sized.heap_size,
+        extra_heap_size,
+        extra_old_heap_size,
     );
-    let message = {
-        let mut builder = TermBuilder::new(&mut heap);
-        let mut rows = [Term::NIL; 11];
-        for (row, (name, value)) in rows.iter_mut().zip(entries) {
-            let value = builder
-                .int_from_u64(value as u64)
-                .expect("erts_process_gc_info integer allocation");
-            *row = builder
-                .tuple(&[gc_info_atom(name), value])
-                .expect("erts_process_gc_info tuple allocation");
-        }
-        builder
-            .list_from_slice(&rows)
-            .expect("erts_process_gc_info list allocation")
-    };
     (heap, message)
 }
 
@@ -2086,17 +2113,10 @@ pub(crate) fn list_to_ref(process: &mut Process, chars: Term) -> Result<Term, Vm
     if let Some(owner) = saved {
         return arinsal_term::TermBuilder::new(&mut heap)
             .magic_ref(owner)
-            .map_err(|_| {
-                VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-                    arinsal_term::atoms::SYSTEM_LIMIT,
-                )))
-            });
+            .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
     }
-    Term::local_ref(&mut heap, refn).map_err(|_| {
-        VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-            arinsal_term::atoms::SYSTEM_LIMIT,
-        )))
-    })
+    Term::local_ref(&mut heap, refn)
+        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
 }
 
 /// Process and dictionary BIF entry points for `erlang` and `erts_internal`.
@@ -2451,9 +2471,9 @@ pub(crate) fn process_info_call(
         Err(error) if error.error() == arinsal_sched::Error::NoProcess => {
             Ok(Term::atom(arinsal_term::atoms::UNDEFINED))
         }
-        Err(error) if error.error() == arinsal_sched::Error::Capacity => Err(VmError::Trap(
-            crate::exceptions::Trap::error(Term::atom(arinsal_term::atoms::SYSTEM_LIMIT)),
-        )),
+        Err(error) if error.error() == arinsal_sched::Error::Capacity => {
+            Err(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
+        }
         Err(error) => Err(VmError::Unsupported(format!(
             "process_info request: {error}"
         ))),
@@ -2933,14 +2953,16 @@ fn call_values(
 
 /// Replaces the saved-call buffer and returns the previous size.
 // Port of erts/emulator/beam/bif.c:1907-1950 (process_flag save_calls), OTP-29.1.1.
-pub(crate) fn save_calls_flag(
-    process: &mut Process,
-    value: Term,
-) -> Result<Term, crate::exceptions::Trap> {
+pub(crate) fn save_calls_flag(process: &mut Process, value: Term) -> Result<Term, VmError> {
+    // `process_flag_aux` sets this before validating `save_calls`; process_flag/2 then raises
+    // BADARG with the value as error_info.
+    process.heap.abi.exc.fvalue = crate::native_hooks::raw(Term::atom(arinsal_term::atoms::NONE));
     let n = value
         .as_small()
         .filter(|n| (0..=10_000).contains(n))
-        .ok_or_else(|| crate::exceptions::Trap::error(Term::atom(arinsal_term::atoms::BADARG)))?;
+        .ok_or(VmError::Freason(
+            arinsal_term::exc::EXC_BADARG | arinsal_term::exc::EXF_HAS_EXT_INFO,
+        ))?;
     let old = crate::trace::set_save_calls(process, n as usize);
     set_flag(
         process,
@@ -4370,9 +4392,7 @@ fn compile_trace_pattern(pattern: Term, event: Option<bool>) -> Result<(), VmErr
     match compiled {
         Ok(_) => Ok(()),
         Err(arinsal_ets::EtsError::Term(arinsal_term::TermError::SystemLimit)) => {
-            Err(VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-                arinsal_term::atoms::SYSTEM_LIMIT,
-            ))))
+            Err(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
         }
         Err(_) => Err(badarg()),
     }
