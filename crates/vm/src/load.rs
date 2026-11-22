@@ -569,7 +569,7 @@ impl CodeTables {
         // `erts_finish_loading`), OTP-29.1.1: the name gets its IndexTable slot before
         // the instance is installed as curr or on_load.
         self.loaded.put_module(&module.name);
-        let id = alloc_slot(
+        alloc_slot(
             &mut SlotTable {
                 modules: &mut self.modules,
                 code_meta: &mut self.code_meta,
@@ -578,9 +578,7 @@ impl CodeTables {
             },
             module,
             meta,
-        );
-        crate::trace_bp::clear_module_line_breakpoints(id);
-        id
+        )
     }
 
     /// Makes instance `id` the current code of `name` and returns the instance it replaces.
@@ -608,7 +606,6 @@ impl CodeTables {
             .get(id)
             .and_then(Option::as_ref)
             .and_then(|meta| meta.beamasm.clone());
-        crate::trace_bp::clear_module_line_breakpoints(id);
         // Port of erts/emulator/beam/erl_nif.c (erts_unload_nif on purge), OTP-29.1.1: a NIF
         // library belongs to its code instance, so purging it lets a later load bind again.
         if self.module_live.get(id).copied() == Some(true)
@@ -1195,36 +1192,6 @@ impl Vm {
         for (module_id, functions) in targets {
             self.patch_trace_functions(module_id, &functions, process);
         }
-    }
-}
-
-/// Refresh every loaded export after `erts_debug:breakpoint/2` changes the global matcher.
-// Port of erts/emulator/beam/beam_debug.c:269-335 (`erts_debug_breakpoint_2`), OTP-29.1.1.
-pub(crate) fn refresh_all_trace_breakpoints(process: &Process) {
-    let targets = code_tables(erts_active_code_ix())
-        .modules
-        .iter()
-        .enumerate()
-        .map(|(module_id, module)| {
-            let functions = module
-                .functions
-                .iter()
-                .map(|(start, function, arity)| (start + 1, *function, *arity))
-                .collect::<Vec<_>>();
-            (module_id, functions)
-        })
-        .collect::<Vec<_>>();
-    for (module_id, functions) in targets {
-        Vm::patch_trace_functions_with(
-            module_id,
-            &functions,
-            &|module, function, arity| {
-                crate::trace_bp::breakpoint_kinds(process, module, function, arity)
-            },
-            &|module, function, arity| {
-                crate::trace_bp::any_breakpoint(process, module, function, arity)
-            },
-        );
     }
 }
 

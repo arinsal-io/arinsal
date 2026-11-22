@@ -2334,16 +2334,15 @@ pub(super) fn is_process_alive(caller: Term, target: Term) -> bool {
 // or process-independent env (an `enif_alloc_env` env has `proc->common.id == ERTS_INVALID_PID`),
 // so `from = c_p ? c_p->common.id : am_undefined`. The receiver is looked up against the
 // process table (`erts_proc_lookup` on a normal scheduler, `erts_pid2proc_opt` elsewhere),
-// not against the caller's scheduler. Arinsal's hook receives the caller pid (or `None`)
-// from `enif_send` and resolves the target's runtime with `hub_for_pid`; it never attributes
-// the send to the `GLOBAL_HUB` process.
+// not against the caller's scheduler. Arinsal's hook carries that `undefined` sender term into
+// the message and resolves the target's runtime with `hub_for_pid`; it never attributes the
+// send to the `GLOBAL_HUB` process.
 pub(super) fn send_message(caller: Option<Term>, target: Term, message: Term) -> bool {
     let Some(pid) = Pid::from_term(target) else {
         return false;
     };
-    let sender = caller
-        .and_then(Pid::from_term)
-        .unwrap_or(arinsal_sched::UNDEFINED_PID);
+    let sender = caller.unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED));
+    let sender_pid = caller.and_then(Pid::from_term);
     let Some(hub) = hub_for_pid(pid) else {
         return false;
     };
@@ -2358,21 +2357,17 @@ pub(super) fn send_message(caller: Option<Term>, target: Term, message: Term) ->
     let Ok(message) = Message::copy_from(message) else {
         return false;
     };
-    if !sender.is_undefined()
-        && crate::trace::is_pid_traced_fl(hub.runtime, sender, crate::trace::SEND)
+    if let Some(sender_pid) = sender_pid
+        && crate::trace::is_pid_traced_fl(hub.runtime, sender_pid, crate::trace::SEND)
     {
         // Port of erts/emulator/beam/erl_nif.c:998-1007 (trace_send), OTP-29.1.1: only a
         // resolved caller (`c_p`) is traced. A `NULL` or process-independent env has no
         // process, so the send is not a traced `send` from `GLOBAL_HUB`'s pid either.
         let _ = with_dirty_trace_emission(|| {
-            crate::trace::emit_dirty_send(hub.runtime, sender, target, trace_message)
+            crate::trace::emit_dirty_send(hub.runtime, sender_pid, target, trace_message)
         });
     }
-    let sent = scheduler.send(sender, pid, message).is_ok();
-    if crate::debug_env::literal_trace() {
-        eprintln!("resource_send from={:?} to={:?} sent={sent}", sender, pid);
-    }
-    sent
+    scheduler.send(sender, pid, message).is_ok()
 }
 
 /// Charge the message copy against the process that entered `enif_send`.

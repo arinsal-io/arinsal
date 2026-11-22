@@ -338,7 +338,7 @@ impl Process {
                 .scheduler_id()
                 .expect("literal release runs on a normal scheduler")
                 - 1;
-            let block = self.persistent_terms.block_release(sched_ix);
+            let block = self.persistent_terms().block_release(sched_ix);
             self.slice_mut().rla_block = Some(block);
         }
         // delete_all_trace_refs (erl_trace.c:3774) is a no-op when first_ref is NULL.
@@ -887,7 +887,7 @@ impl Process {
         }
         // erts finishes a suspended updater's table_updater even when the process is killed,
         // which releases the permission; the update is already published here.
-        self.persistent_terms
+        self.persistent_terms()
             .release_update_permission(crate::natives::sys::persistent_owner(ctx.pid()));
         // ERTS_CONTINUE_EXIT_FREE / ERTS_CONTINUE_EXIT_DONE: FREE in `p->state`, then
         // delete_process.

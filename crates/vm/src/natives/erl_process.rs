@@ -96,7 +96,7 @@ pub(crate) fn system_limit() -> VmError {
 impl ErlSpawnOpts {
     /// `ERTS_SET_DEFAULT_SPAWN_OPTS(&so)`: `erts_default_spo_flags`, no options, `spawn_reply`.
     // Port of erts/emulator/beam/erl_process.h (ERTS_SET_DEFAULT_SPAWN_OPTS), OTP-29.1.1.
-    pub(crate) fn new(runtime: Option<&Runtime>) -> Self {
+    pub(crate) fn new(runtime: &Runtime) -> Self {
         let defaults = crate::natives::sys::gc_defaults(runtime);
         Self {
             link: false,
@@ -136,7 +136,7 @@ pub(crate) enum ParseResult {
 // Port of erts/emulator/beam/erl_process.c:12222 (erts_parse_spawn_opts), OTP-29.1.1.
 pub(crate) fn erts_parse_spawn_opts(
     sop: &mut ErlSpawnOpts,
-    runtime: Option<&Runtime>,
+    runtime: &Runtime,
     opts_list: Term,
     mut tag: Option<&mut Term>,
     message_opt: bool,
@@ -185,7 +185,7 @@ pub(crate) fn erts_parse_spawn_opts(
 /// One `{Key, Value}` option of `erts_parse_spawn_opts`; `false` is `result = -1`.
 fn parse_tuple_option(
     sop: &mut ErlSpawnOpts,
-    runtime: Option<&Runtime>,
+    runtime: &Runtime,
     arg: Term,
     val: Term,
     tag: Option<&mut Term>,
@@ -249,7 +249,8 @@ fn parse_tuple_option(
         sop.use_args = true;
         let scheduler = val.as_small().unwrap_or(-1);
         let schedulers = runtime
-            .and_then(|runtime| runtime.scheduler().ok())
+            .scheduler()
+            .ok()
             .map_or(0, |scheduler| scheduler.scheduler_count());
         if scheduler < 0 || schedulers < scheduler as usize {
             return false;
@@ -532,7 +533,7 @@ fn create_child(
         .runtime
         .ok_or_else(|| VmError::Unsupported("spawn requires a scheduler".into()))?;
     let scheduler = runtime.scheduler()?;
-    let defaults = crate::natives::sys::gc_spawn_defaults(Some(runtime));
+    let defaults = crate::natives::sys::gc_spawn_defaults(runtime);
     // `SPO_USE_ARGS`: the parsed values; otherwise H_MIN_SIZE, BIN_VH_MIN_SIZE, H_MAX_SIZE and
     // erts_max_gen_gcs.
     let (min_heap, min_bin_vheap, fullsweep_after, max_heap, priority, bound) = if so.use_args {
@@ -546,7 +547,7 @@ fn create_child(
         )
     } else {
         (
-            crate::natives::sys::normalize_spawn_heap_minimum(Some(runtime), None, false),
+            crate::natives::sys::normalize_spawn_heap_minimum(runtime, None, false),
             defaults.min_bin_vheap_size as usize,
             defaults.fullsweep_after,
             defaults.max_heap_size,

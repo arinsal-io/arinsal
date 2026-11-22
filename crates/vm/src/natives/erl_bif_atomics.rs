@@ -327,7 +327,9 @@ fn counters_new(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
     if count == 0 {
         return Err(badarg());
     }
-    let slots = schedulers_total().checked_add(1).ok_or_else(system_limit)?;
+    let slots = schedulers_total(process.runtime())
+        .checked_add(1)
+        .ok_or_else(system_limit)?;
     if count > usize::MAX / (ERTS_ATOMIC64_SIZE * 2 * slots) {
         return Err(system_limit());
     }

@@ -1,43 +1,63 @@
 //! Raw heap layout operations ported from `erts/emulator/beam/erl_map.c`.
 
 use crate::{MAP_HEADER_FLATMAP, bits, boxed, key_cmp, term};
-use arinsal_term::{HeapAlloc, Term, TermError, exact_eq};
+use arinsal_term::{HeapAlloc, Term, TermError, exact_eq, internal_hash};
 use std::cmp::Ordering;
 
 /// Returns the address of a value in a live flatmap or HAMT.
-// Port of erts/emulator/beam/erl_map.c:186-217 (erts_maps_get), OTP-29.1.1.
-pub(crate) fn get_ptr(map: Term, key: Term, mut hash: u64) -> Option<*const u64> {
-    // SAFETY: callers checked that `map` is a live map; its nodes and value slots remain
+// Port of erts/emulator/beam/erl_map.c:186-217 (erts_maps_get), OTP-29.1.1: only the HAMT arm
+// hashes the key (`hashmap_make_hash`); the flatmap arm compares keys without hashing.
+pub(crate) fn get_ptr(map: Term, key: Term) -> Option<*const u64> {
+    // SAFETY: callers checked that `map` is a live map.
+    let header = unsafe { map.raw_ptr().read() };
+    if header & 0xc0 == 0 {
+        flatmap_get_ptr(map, key)
+    } else {
+        hashmap_get_ptr(map, key, internal_hash(key))
+    }
+}
+
+/// The flatmap arm of `erts_maps_get`: a word compare for an immediate key, `EQ` otherwise.
+// Port of erts/emulator/beam/erl_map.c:189-217 (erts_maps_get), OTP-29.1.1.
+#[inline(never)]
+pub(crate) fn flatmap_get_ptr(map: Term, key: Term) -> Option<*const u64> {
+    // SAFETY: callers checked that `map` is a live flatmap; its key tuple and value slots remain
     // allocated until the owning process performs a moving collection.
     unsafe {
         let ptr = map.raw_ptr();
-        let header = ptr.read();
-        if header & 0xc0 == 0 {
-            let n = *ptr.add(1) as usize;
-            if n == 0 {
-                return None;
-            }
-            let keys = term(*ptr.add(2)).raw_ptr().add(1);
-            let values = ptr.add(3);
-            if key.is_immed() {
-                let key = key.raw_bits();
-                for index in 0..n {
-                    if *keys.add(index) == key {
-                        return Some(values.add(index));
-                    }
-                }
-            } else {
-                for index in 0..n {
-                    if exact_eq(term(*keys.add(index)), key) {
-                        return Some(values.add(index));
-                    }
-                }
-            }
+        let n = *ptr.add(1) as usize;
+        if n == 0 {
             return None;
         }
+        let keys = term(*ptr.add(2)).raw_ptr().add(1);
+        let values = ptr.add(3);
+        if key.is_immed() {
+            let key = key.raw_bits();
+            for index in 0..n {
+                if *keys.add(index) == key {
+                    return Some(values.add(index));
+                }
+            }
+        } else {
+            for index in 0..n {
+                if exact_eq(term(*keys.add(index)), key) {
+                    return Some(values.add(index));
+                }
+            }
+        }
+        None
+    }
+}
 
+/// The HAMT arm of `erts_maps_get` with the key's hash already computed.
+// Port of erts/emulator/beam/erl_map.c:2424-2474 (erts_hashmap_get), OTP-29.1.1.
+pub(crate) fn hashmap_get_ptr(map: Term, key: Term, mut hash: u64) -> Option<*const u64> {
+    // SAFETY: callers checked that `map` is a live HAMT; its nodes remain allocated until the
+    // owning process performs a moving collection.
+    unsafe {
+        let ptr = map.raw_ptr();
         let mut node_ptr = ptr.add(1);
-        let mut node_header = header;
+        let mut node_header = ptr.read();
         loop {
             let bitmap = ((node_header >> 16) & 0xffff) as u16;
             let mut index = (hash & 0xf) as usize;

@@ -375,9 +375,7 @@ fn whereis(process: &Process) -> Result<Term, VmError> {
 struct FinishLineBpInner {
     pid: Option<Pid>,
     runtime: Option<&'static Runtime>,
-    runtime_id: usize,
     module_id: usize,
-    module: String,
     line: u32,
     enable: bool,
     stage: u32,
@@ -393,9 +391,7 @@ static FINISH_LINE_BP: FinishLineBp = FinishLineBp {
     inner: Mutex::new(FinishLineBpInner {
         pid: None,
         runtime: None,
-        runtime_id: 0,
         module_id: 0,
-        module: String::new(),
         line: 0,
         enable: false,
         stage: 0,
@@ -406,6 +402,8 @@ static FINISH_LINE_BP: FinishLineBp = FinishLineBp {
 struct FinishDebugBpInner {
     pid: Option<Pid>,
     runtime: Option<&'static Runtime>,
+    functions: Vec<crate::trace_bp::BpFunction>,
+    enabled: bool,
     stage: u32,
 }
 
@@ -419,6 +417,8 @@ static FINISH_DEBUG_BP: FinishDebugBp = FinishDebugBp {
     inner: Mutex::new(FinishDebugBpInner {
         pid: None,
         runtime: None,
+        functions: Vec::new(),
+        enabled: false,
         stage: 0,
     }),
 };
@@ -458,14 +458,9 @@ fn line_breakpoint_finisher(_ignored: *mut ()) {
     let mut inner = lock_line_bp();
     if inner.stage == 0 {
         inner.stage = 1;
-        crate::trace_bp::set_line_breakpoint_for(
-            inner.runtime_id,
-            inner.module_id,
-            inner.line,
-            inner.enable,
-        );
         crate::beamasm_integration::patch_native_line_breakpoint(
-            &inner.module,
+            inner.runtime,
+            inner.module_id,
             inner.line,
             inner.enable,
         );
@@ -488,12 +483,35 @@ fn line_breakpoint_finisher(_ignored: *mut ()) {
 
 /// Port of erts/emulator/beam/beam_debug.c:206-266 (`debug_bp_finisher`).
 fn debug_bp_finisher(_ignored: *mut ()) {
-    let mut inner = lock_debug_bp();
-    let stage = inner.stage;
-    inner.stage = stage + 1;
-    let runtime = inner.runtime;
-    let pid = inner.pid;
-    drop(inner);
+    let (stage, runtime) = {
+        let mut inner = lock_debug_bp();
+        let stage = inner.stage;
+        inner.stage += 1;
+        match stage {
+            0 if inner.enabled => crate::trace_bp::with_install_view(|| {
+                crate::Vm {}.refresh_trace_functions_runtime(
+                    inner.runtime.expect("debug breakpoint finisher runtime"),
+                    &inner.functions,
+                );
+            }),
+            0 => crate::trace_bp::commit_staged_runtime(
+                inner.runtime.expect("debug breakpoint finisher runtime"),
+            ),
+            1 if inner.enabled => crate::trace_bp::commit_staged_runtime(
+                inner.runtime.expect("debug breakpoint finisher runtime"),
+            ),
+            1 => crate::Vm {}.refresh_trace_functions_runtime(
+                inner.runtime.expect("debug breakpoint finisher runtime"),
+                &inner.functions,
+            ),
+            2 => crate::trace_bp::consolidate_staged_runtime(
+                inner.runtime.expect("debug breakpoint finisher runtime"),
+                &inner.functions,
+            ),
+            _ => {}
+        }
+        (stage, inner.runtime)
+    };
     match stage {
         0..=2 => {
             if let Some(runtime) = runtime {
@@ -501,6 +519,13 @@ fn debug_bp_finisher(_ignored: *mut ()) {
             }
         }
         _ => {
+            let (runtime, pid) = {
+                let mut inner = lock_debug_bp();
+                inner.functions.clear();
+                inner.stage = 0;
+                inner.enabled = false;
+                (inner.runtime.take(), inner.pid.take())
+            };
             if let Some(runtime) = runtime {
                 crate::natives::code::release_code_mod_permission(runtime);
                 if let Some(pid) = pid {
@@ -575,7 +600,7 @@ fn breakpoint(
         .iter()
         .any(|(_, candidate, _)| *candidate == line)
     {
-        let appears_in_source = crate::beamasm_integration::native_code_has_line(&module, line);
+        let appears_in_source = crate::beamasm_integration::native_code_has_line(runtime, id, line);
         release_on_error();
         return result_error(
             process,
@@ -593,17 +618,14 @@ fn breakpoint(
         );
     }
     let Some(runtime) = runtime else {
-        crate::trace_bp::set_line_breakpoint(process, id, line, enable);
-        crate::beamasm_integration::patch_native_line_breakpoint(&module, line, enable);
+        crate::beamasm_integration::patch_native_line_breakpoint(None, id, line, enable);
         return Ok(Term::atom(arinsal_term::atoms::OK));
     };
     {
         let mut inner = lock_line_bp();
         inner.pid = Some(pid);
         inner.runtime = Some(runtime);
-        inner.runtime_id = crate::trace_bp::runtime_id(process);
         inner.module_id = id;
-        inner.module = module;
         inner.line = line;
         inner.enable = enable;
         inner.stage = 0;
@@ -1187,40 +1209,39 @@ fn debug_breakpoint(
             &trap_args,
         ));
     }
-    let matches = code_tables(erts_active_code_ix())
-        .loaded
-        .values()
-        .copied()
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
-        .filter_map(|id| code_tables(erts_active_code_ix()).modules.get(id))
-        .flat_map(|code| {
-            code.functions
-                .iter()
-                .filter_map(|(_, name, candidate_arity)| {
-                    ((module == "_" || module == &code.name)
-                        && (function == "_" || function == name)
-                        && arity.is_none_or(|a| a == i64::from(*candidate_arity)))
-                    .then_some(())
-                })
-        })
-        .count();
-    crate::trace_bp::set_debug_breakpoint(
-        process,
-        module.clone(),
-        function.clone(),
-        arity,
-        enable == Term::atom(arinsal_term::atoms::TRUE),
-    );
-    crate::load::refresh_all_trace_breakpoints(process);
+    let mut functions = match arity {
+        Some(arity) => u8::try_from(arity)
+            .ok()
+            .map(|arity| crate::natives::proc::bp_functions(module, function, Some(arity)))
+            .unwrap_or_default(),
+        None => crate::natives::proc::bp_functions(module, function, None),
+    };
+    functions.retain(|candidate| {
+        arinsal_spec::bif_lookup(&candidate.module, &candidate.function, candidate.arity).is_none()
+    });
+    let matches = functions.len();
+    let enabled = enable == Term::atom(arinsal_term::atoms::TRUE);
+    crate::trace_bp::stage_debug_breakpoints(process, &functions, enabled);
     let result = Term::small(matches as i64).ok_or_else(badarg)?;
     let Some(runtime) = runtime else {
+        if enabled {
+            crate::trace_bp::with_install_view(|| {
+                crate::Vm {}.refresh_trace_functions(process, &functions)
+            });
+            crate::trace_bp::commit_staged(process);
+        } else {
+            crate::trace_bp::commit_staged(process);
+            crate::Vm {}.refresh_trace_functions(process, &functions);
+        }
+        crate::trace_bp::consolidate_staged(process, &functions);
         return Ok(result);
     };
     {
         let mut inner = lock_debug_bp();
         inner.pid = Some(pid);
         inner.runtime = Some(runtime);
+        inner.functions = functions;
+        inner.enabled = enabled;
         inner.stage = 0;
     }
     crate::code_ix::erts_schedule_code_barrier_from_ctx(

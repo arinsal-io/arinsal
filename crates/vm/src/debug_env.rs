@@ -6,17 +6,8 @@
 
 #[cfg(target_arch = "aarch64")]
 use std::ffi::{OsStr, OsString};
+#[cfg(target_arch = "aarch64")]
 use std::sync::OnceLock;
-
-fn presence(cell: &'static OnceLock<bool>, name: &str) -> bool {
-    *cell.get_or_init(|| std::env::var_os(name).is_some())
-}
-
-/// `ARINSAL_LITERAL_TRACE`: log literal-area and resource lifetime events.
-pub(crate) fn literal_trace() -> bool {
-    static FLAG: OnceLock<bool> = OnceLock::new();
-    presence(&FLAG, "ARINSAL_LITERAL_TRACE")
-}
 
 /// `ARINSAL_DIFFTEST_UNSCHEDULED`: run difftest calls without the scheduler.
 #[cfg(feature = "difftest")]

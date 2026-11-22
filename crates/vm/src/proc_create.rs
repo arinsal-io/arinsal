@@ -425,10 +425,6 @@ pub struct Process {
     /// `ProcessCold.apply_roots`.
     pub(crate) apply_inline: [Term; 3],
     pub(crate) apply_inline_len: u8,
-    // Retired persistent-term areas are copied out and acknowledged in
-    // `natives::sys::after_collection` on every collection.
-    /// The persistent-term store of the node this process runs in.
-    pub(crate) persistent_terms: &'static arinsal_pterm::Store,
     /// Class of the exception currently being handled. `raise/2` re-raises
     /// this after an `after` block, because that block may clobber X registers.
     /// mix_loop1. Port of the freason kept across `i_raise` (beam_emu), OTP-29.1.1.
@@ -1481,8 +1477,6 @@ pub(crate) struct ProcessCold {
         )
     )]
     pub(crate) traced_native_call: Option<TracedNativeCall>,
-    /// Meta tracers named by return frames on the stack, one entry per frame.
-    pub(crate) meta_frames: Vec<std::sync::Arc<crate::trace_bp::MetaTracer>>,
     /// `message_queue_data` is `off_heap` (erts `FS_OFF_HEAP_MSGQ` in `sig_qs.flags`).
     pub(crate) off_heap_msgq: bool,
     /// Stable snapshot and cursor for a trapped `persistent_term:get/0` call.
@@ -1756,11 +1750,16 @@ impl Process {
         Ok(())
     }
 
+    /// Runtime state owned by this process in erts.
+    pub(crate) fn runtime(&self) -> &'static crate::process::Runtime {
+        self.runtime.expect("process belongs to a runtime")
+    }
+
     /// Attaches the process to its node and registers it with the node's persistent-term
     /// store (its literal-area collector handshake).
     pub(crate) fn set_runtime(&mut self, runtime: Option<&'static crate::process::Runtime>) {
         let min_bin_vheap_size = runtime.map(|runtime| {
-            crate::natives::sys::gc_spawn_defaults(Some(runtime)).min_bin_vheap_size as u64
+            crate::natives::sys::gc_spawn_defaults(runtime).min_bin_vheap_size as u64
         });
         self.set_runtime_inner(runtime, min_bin_vheap_size);
     }
@@ -1779,14 +1778,17 @@ impl Process {
         runtime: Option<&'static crate::process::Runtime>,
         min_bin_vheap_size: Option<u64>,
     ) {
-        let store = runtime.map_or_else(arinsal_pterm::global_store, |runtime| {
-            runtime.persistent_terms
-        });
         if let Some(min_bin_vheap_size) = min_bin_vheap_size {
             self.heap.set_min_bin_vheap_size(min_bin_vheap_size);
         }
         self.runtime = runtime;
-        self.persistent_terms = store;
+    }
+
+    /// Read the node-wide persistent-term table, as persistent-term BIFs do in erts.
+    // Port of erts/emulator/beam/erl_bif_persistent.c (persistent_term_get_1), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn persistent_terms(&self) -> &'static arinsal_pterm::Store {
+        arinsal_pterm::global_store()
     }
 
     /// Select a registered native function as the process's next entry point.
@@ -2173,9 +2175,6 @@ impl Process {
         // Float-heavy BEAM code allocates short-lived boxes between tests.
         // Keeping a modest young generation avoids collecting every few instructions.
         heap.set_min_heap_size(min_heap);
-        heap.set_min_bin_vheap_size(
-            crate::natives::sys::gc_spawn_defaults(None).min_bin_vheap_size as u64,
-        );
         heap
     }
     fn with_registers_and_heap(x_registers: usize, heap: ProcessHeap) -> Self {
@@ -2240,7 +2239,6 @@ impl Process {
             exit_cont: None,
             apply_inline: [Term::NIL, Term::NIL, Term::NIL],
             apply_inline_len: 0,
-            persistent_terms: arinsal_pterm::global_store(),
             exc_class: None,
             native_continuation_resume: false,
             native_arity_set: false,

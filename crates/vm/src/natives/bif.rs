@@ -1807,7 +1807,7 @@ pub(crate) extern "C" fn spawn_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64)
         return 0;
     };
     let [module, function, args] = crate::bif_table::bif_args::<3>(reg);
-    let mut so = ErlSpawnOpts::new(process.runtime);
+    let mut so = ErlSpawnOpts::new(process.runtime());
     let result = erl_create_process(process, reg, module, function, args, &mut so)
         .map_err(CreateError::into_bif_error);
     bif_ret(c_p, i, result)
@@ -1820,7 +1820,7 @@ pub(crate) extern "C" fn spawn_link_3(c_p: *mut ProcessHeader, reg: *mut u64, i:
         return 0;
     };
     let [module, function, args] = crate::bif_table::bif_args::<3>(reg);
-    let mut so = ErlSpawnOpts::new(process.runtime);
+    let mut so = ErlSpawnOpts::new(process.runtime());
     so.link = true;
     // `so.opts = CONS(&tmp_heap[0], am_link, so.opts)`: only seq_trace reads it.
     if crate::seq_trace::has_token(process) {
@@ -1855,8 +1855,8 @@ fn spawn_opt(
     args: Term,
     opts: Term,
 ) -> Result<Term, VmError> {
-    let mut so = ErlSpawnOpts::new(process.runtime);
-    if erts_parse_spawn_opts(&mut so, process.runtime, opts, None, false) != ParseResult::Ok {
+    let mut so = ErlSpawnOpts::new(process.runtime());
+    if erts_parse_spawn_opts(&mut so, process.runtime(), opts, None, false) != ParseResult::Ok {
         // The arity cannot exceed MAX_SMALL here, so every failure is BADARG with badopt.
         return Err(badarg_ext(
             atoms::ERLANG,
@@ -1909,9 +1909,10 @@ fn spawn_request(
     let Some(arity) = crate::signals::list_length(args) else {
         return badarg_atom;
     };
-    let mut so = ErlSpawnOpts::new(process.runtime);
+    let mut so = ErlSpawnOpts::new(process.runtime());
     let mut tag = Term::NIL;
-    let error = match erts_parse_spawn_opts(&mut so, process.runtime, opts, Some(&mut tag), true) {
+    let error = match erts_parse_spawn_opts(&mut so, process.runtime(), opts, Some(&mut tag), true)
+    {
         ParseResult::NotList => return Ok(Term::atom(atoms::BADOPT)),
         ParseResult::BadOpt => atoms::BADOPT,
         ParseResult::Ok => {

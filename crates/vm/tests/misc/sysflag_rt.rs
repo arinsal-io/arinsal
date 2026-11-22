@@ -184,10 +184,16 @@ allocator() ->
                   ets_alloc, fix_alloc, literal_alloc, binary_alloc,
                   driver_alloc, sys_alloc, test_alloc, mseg_alloc,
                   unknown_alloc],
-    { [{Allocator,
+    Results = [{Allocator,
         outcome(fun() -> erlang:system_flag(erts_alloc,
                                             {Allocator, sbct, 123}) end)}
        || Allocator <- Allocators],
+    Dynamic = erlang:system_flag(erts_alloc, {eheap_alloc, sbct, 123456}),
+    Instances = erlang:system_info({allocator, eheap_alloc}),
+    DynamicThresholds = [proplists:get_value(sbct,
+                         proplists:get_value(options, Options))
+                         || {instance, _, Options} <- Instances],
+    {Results, {Dynamic, DynamicThresholds},
       outcome(fun() -> erlang:system_flag(erts_alloc,
                                           {temp_alloc, other, 123}) end),
       outcome(fun() -> erlang:system_flag(erts_alloc,

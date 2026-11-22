@@ -675,14 +675,14 @@ pub(crate) fn flag(process: &mut Process, name: Atom, value: Term) -> Result<Ter
                 arinsal_term::atoms::FULLSWEEP_AFTER => n.min(u16::MAX as i64),
                 arinsal_term::atoms::MIN_HEAP_SIZE => {
                     crate::natives::sys::normalize_spawn_heap_minimum(
-                        process.runtime,
+                        process.runtime(),
                         Some(n as usize),
                         false,
                     ) as i64
                 }
                 arinsal_term::atoms::MIN_BIN_VHEAP_SIZE => {
                     crate::natives::sys::normalize_spawn_heap_minimum(
-                        process.runtime,
+                        process.runtime(),
                         Some(n as usize),
                         true,
                     ) as i64
@@ -1506,7 +1506,10 @@ fn pi_lookup_function_info(p: &Process, pc: usize, full_info: bool) -> PiFunctio
     }
     let frame = match p.runtime {
         Some(runtime) => runtime
-            .with_active_code(|ranges, _| crate::native_bridge::stack_frame_in(Some(ranges), pc)),
+            .code_indexes()
+            .with_active_code_ranges(|ranges, hint| {
+                crate::native_bridge::stack_frame_in(Some((ranges, hint)), pc)
+            }),
         None => crate::native_bridge::stack_frame_in(None, pc),
     };
     let Some(frame) = frame else {

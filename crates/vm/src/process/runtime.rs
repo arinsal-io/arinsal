@@ -3,6 +3,7 @@ use super::*;
 /// Shared interpreter and scheduler handles for a set of local processes.
 pub(crate) struct Runtime {
     pub(crate) statistics: crate::natives::sys::StatisticsState,
+    pub(crate) cpu_topology: crate::natives::erl_cpu_topology::CpuTopologyState,
     /// The node's code indexes and their code tables.
     pub(crate) code: Arc<crate::code_ix::CodeIndexes>,
     pub(crate) dirty_signal_handlers: Mutex<std::collections::HashSet<Pid>>,

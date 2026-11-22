@@ -390,10 +390,9 @@ pub(super) fn resume(
                     crate::trace::TraceFrame::Return {
                         exception: true,
                         function_pc,
+                        tracer,
                         session,
                     } => {
-                        let session =
-                            crate::trace::session_id_from_frame_term(p, session).unwrap_or(0);
                         if let Some(trace_ctx) = ctx.as_deref_mut() {
                             let class_reason = trace_class_reason(p, trap.class, trap.reason)?;
                             crate::trace::native_return_event(
@@ -401,18 +400,17 @@ pub(super) fn resume(
                                 p,
                                 trace_ctx,
                                 function_pc,
+                                tracer,
                                 session,
                                 class_reason,
                                 true,
                             )?;
                         } else {
-                            crate::trace::release_return_frame(p, session);
+                            crate::trace::release_return_frame(p);
                         }
                     }
-                    crate::trace::TraceFrame::Return { session, .. } => {
-                        let session =
-                            crate::trace::session_id_from_frame_term(p, session).unwrap_or(0);
-                        crate::trace::release_return_frame(p, session);
+                    crate::trace::TraceFrame::Return { .. } => {
+                        crate::trace::release_return_frame(p);
                     }
                     crate::trace::TraceFrame::ReturnTo { session } => {
                         return_to_sessions.push(

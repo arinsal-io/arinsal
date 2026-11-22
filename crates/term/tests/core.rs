@@ -1306,3 +1306,34 @@ fn magic_binary_block_refc_destructor_and_weak() {
 struct TestU32(#[allow(dead_code)] u32);
 struct TestUnit;
 arinsal_term::magic_payload!(TestU32 => destroy_test_u32, TestUnit => destroy_test_unit);
+
+#[test]
+fn bitstring_equality_compares_sizes_before_bits() {
+    arinsal_term::init_global_literals();
+    let mut heap = VecHeap::new();
+    let mut builder = TermBuilder::new(&mut heap);
+    let four = builder.binary(&[1, 2, 3, 4]).unwrap();
+    let same = builder.binary(&[1, 2, 3, 4]).unwrap();
+    let other = builder.binary(&[1, 2, 3, 5]).unwrap();
+    let longer = builder.binary(&[1, 2, 3, 4, 0]).unwrap();
+    // A byte-aligned sub-binary of equal bits is equal; a longer binary with the same prefix is not.
+    let backing = builder.binary(&[9, 1, 2, 3, 4, 9]).unwrap();
+    let aligned_slice = builder.sub_binary(backing, 8, 32).unwrap();
+    // The same 32 bits at bit offset 3 exercise the unaligned comparison.
+    let mut bits = [0_u8; 6];
+    for bit_index in 0..32 {
+        let bit = ([1_u8, 2, 3, 4][bit_index / 8] >> (7 - bit_index % 8)) & 1;
+        let target = bit_index + 3;
+        bits[target / 8] |= bit << (7 - target % 8);
+    }
+    let bits = builder.binary(&bits).unwrap();
+    let unaligned_slice = builder.sub_binary(bits, 3, 32).unwrap();
+    assert!(exact_eq(four, same));
+    assert!(exact_eq(four, aligned_slice));
+    assert!(exact_eq(four, unaligned_slice));
+    assert!(exact_eq(aligned_slice, unaligned_slice));
+    assert!(!exact_eq(four, other));
+    assert!(!exact_eq(four, longer));
+    assert!(!exact_eq(longer, four));
+    assert!(!exact_eq(unaligned_slice, other));
+}

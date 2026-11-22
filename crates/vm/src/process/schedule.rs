@@ -262,7 +262,7 @@ impl Task for Process {
         // The probe holds a reference to this process's own struct.
         self.set_signal_probe(None);
         if let Some(pid) = self.self_pid() {
-            self.persistent_terms
+            self.persistent_terms()
                 .release_update_permission(crate::natives::sys::persistent_owner(pid));
         }
     }

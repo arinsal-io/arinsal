@@ -972,9 +972,11 @@ fn lookup_function_info(p: &Process, pc: usize) -> FunctionInfo {
         return FunctionInfo::empty();
     }
     let frame = if let Some(runtime) = p.runtime {
-        runtime.code_indexes().with_active_code_ranges(|ranges| {
-            crate::native_bridge::stack_frame_in(Some(ranges), pc)
-        })
+        runtime
+            .code_indexes()
+            .with_active_code_ranges(|ranges, hint| {
+                crate::native_bridge::stack_frame_in(Some((ranges, hint)), pc)
+            })
     } else {
         crate::native_bridge::stack_frame_in(None, pc)
     };

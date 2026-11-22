@@ -1473,7 +1473,7 @@ impl Process {
         let Some(block) = self.take_work(|work| work.rla_block.take()) else {
             return;
         };
-        if self.persistent_terms.unblock_release(block) {
+        if self.persistent_terms().unblock_release(block) {
             let runtime = self
                 .runtime
                 .expect("a literal-release blocker belongs to a runtime process");

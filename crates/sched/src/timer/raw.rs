@@ -394,8 +394,9 @@ impl<M: SignalMessage> BifTimerNode<M> {
     }
 }
 
+/// Test port receiver: the run-queue port and the `PortTimerReceiver` naming it.
 #[cfg(test)]
-mod port_timer_receiver_tests {
+pub(crate) mod port_timer_receiver_tests {
     use super::PortTimerReceiver;
     use crate::{PortExecution, PortRunQueue, RunPort};
     use std::sync::Arc;
@@ -412,19 +413,22 @@ mod port_timer_receiver_tests {
         }
     }
 
+    /// A receiver for a fresh test port and the port header address it names.
+    pub(crate) fn test_port_receiver(epoch: u64) -> (PortTimerReceiver, usize) {
+        let port = Arc::new(TestPort(PortRunQueue::new(0)));
+        let pointer = Arc::as_ptr(&port).cast_mut().cast::<()>();
+        // SAFETY: the test symbol records the pointer without dereferencing it, and the
+        // receiver strongly owns `port` until its timeout returns or it is dropped.
+        let receiver = unsafe { PortTimerReceiver::new(pointer, epoch, port) };
+        (receiver, pointer.addr())
+    }
+
     #[test]
     fn timeout_calls_the_fixed_erts_port_symbol() {
         crate::timer_test_support::reset_port_timeout();
-        let port = Arc::new(TestPort(PortRunQueue::new(0)));
-        let pointer = Arc::as_ptr(&port).cast_mut().cast::<()>();
-        // SAFETY: the test symbol records the pointer without dereferencing it, and `port`
-        // remains strongly owned until after `timeout` returns.
-        let receiver = unsafe { PortTimerReceiver::new(pointer, 73, port) };
+        let (receiver, pointer) = test_port_receiver(73);
         assert!(receiver.timeout(0));
-        similar_asserts::assert_eq!(
-            crate::timer_test_support::port_timeout(),
-            (pointer.addr(), 73)
-        );
+        similar_asserts::assert_eq!(crate::timer_test_support::port_timeout(), (pointer, 73));
     }
 }
 
@@ -588,7 +592,6 @@ pub(super) struct Entry<M: SignalMessage> {
     cleanup: UnsafeCell<ErtsThrPrgrLaterOp>,
     payload: UnsafeCell<Option<TimerPayload<M>>>,
     port_owner: Option<Arc<dyn crate::RunPort>>,
-    triggered: Cell<bool>,
     _pinned: PhantomPinned,
 }
 
@@ -611,7 +614,6 @@ impl<M: SignalMessage> Entry<M> {
             cleanup: UnsafeCell::new(ErtsThrPrgrLaterOp::new()),
             payload: UnsafeCell::new(None),
             port_owner: None,
-            triggered: Cell::new(false),
             _pinned: PhantomPinned,
         })
     }
@@ -633,7 +635,6 @@ impl<M: SignalMessage> Entry<M> {
         this.tree_node.set(u32::MAX);
         this.tree_prev.set(std::ptr::null_mut());
         this.tree_next.set(std::ptr::null_mut());
-        this.triggered.set(false);
         debug_assert!(sid as u32 <= ERTS_TMR_ROFLG_SID_MASK);
         // create_tw_timer / create_hl_timer: `roflgs = esdp->no` plus the type flags; refc 1
         // for the wheel and 1 more for a process or port receiver's `common.timer` handle.
@@ -720,14 +721,6 @@ impl<M: SignalMessage> Entry<M> {
 
     pub(super) fn set_tree_next(&self, value: Option<TimerPtr<M>>) {
         self.tree_next.set(TimerPtr::link(value));
-    }
-
-    pub(super) fn triggered(&self) -> bool {
-        self.triggered.get()
-    }
-
-    pub(super) fn set_triggered(&self, value: bool) {
-        self.triggered.set(value);
     }
 
     pub(super) fn tw(self: Pin<&Self>) -> Pin<&TWheelTimer> {
