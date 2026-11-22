@@ -1390,7 +1390,6 @@ fn event_message(
 }
 
 fn connected_message(
-    runtime: &crate::process::Runtime,
     scheduler: &Scheduler<Process>,
     owner: Pid,
     port_id: u64,
@@ -1411,19 +1410,11 @@ fn connected_message(
     if !deliver {
         return;
     }
-    let traced = crate::trace::emit_external_process_event(
-        runtime,
-        owner,
-        crate::trace::RECEIVE,
-        "receive",
-        &[message],
-    );
-    let Ok(mut envelope) = Message::copy_from(message) else {
+    // The receiver traces `receive` when it moves the message into its queue
+    // (erl_proc_sig_queue.c handle_msg_tracing).
+    let Ok(envelope) = Message::copy_from(message) else {
         return;
     };
-    if traced {
-        envelope = envelope.with_receive_traced();
-    }
     let _ = scheduler.send(owner, owner, envelope);
 }
 
@@ -2235,15 +2226,6 @@ impl arinsal_drv::PortHost for DrvHost {
             return;
         };
         crate::natives::misc::profile_port_event(port.id(), active);
-    }
-
-    // Port of erts/emulator/beam/erl_process.c:9413 (erts_resume_processes), OTP-29.1.1.
-    fn schedule_async_ready(&self, sched_id: usize, ready: Box<dyn FnOnce() + Send>) {
-        match self.runtime.scheduler() {
-            Ok(scheduler) => scheduler.erts_schedule_misc_aux_work(sched_id + 1, ready),
-            // Without schedulers the job is completed here so its data is released.
-            _ => ready(),
-        }
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c:3031 (erts_set_port_timer), OTP-29.1.1.
@@ -3809,27 +3791,30 @@ pub(crate) fn connect(
     if !runtime.scheduler()?.lookup(pid) {
         return Err(badarg());
     }
-    let old_owner = handle.owner_pid();
-    let _ = handle
-        .links
-        .lock()
-        .lookup_insert(crate::proc_create::port_peer_link(pid));
-    handle.owner.set(pid);
-    let _ = runtime
-        .scheduler()?
-        .signal(pid, pid, arinsal_sched::Signal::PortLink(id));
+    // Port of erts/emulator/beam/io.c (set_port_connected), OTP-29.1.1: only `port_connect/2`
+    // links the new owner; a new link sends it the link signal (the receiver traces
+    // getting_linked when it handles it) and the port traces getting_linked.
     if notify.is_none()
-        && old_owner != pid
-        && let Some(pid_term) = pid.to_term()
+        && handle
+            .links
+            .lock()
+            .lookup_insert(crate::proc_create::port_peer_link(pid))
+            .is_ok()
     {
-        crate::trace::emit_port_event(
-            runtime,
-            id,
-            crate::trace::PORTS,
-            "getting_linked",
-            &[pid_term],
-        );
+        let _ = runtime
+            .scheduler()?
+            .signal(pid, pid, arinsal_sched::Signal::PortLink(id));
+        if let Some(pid_term) = pid.to_term() {
+            crate::trace::emit_port_event(
+                runtime,
+                id,
+                crate::trace::PORTS,
+                "getting_linked",
+                &[pid_term],
+            );
+        }
     }
+    handle.owner.set(pid);
     if notify.is_none()
         && let Some(from) = process.self_pid()
         && let Some(target) = pid.to_term()
@@ -3846,26 +3831,7 @@ pub(crate) fn connect(
         // Port of erts/emulator/beam/io.c:2324-2351 and 3304-3332 (set_port_connected,
         // deliver_result), OTP-29.1.1. `port_connect/2` traces the result but only
         // `! {connect, ...}` queues it.
-        connected_message(
-            runtime,
-            scheduler,
-            from,
-            id,
-            handle.trace_scope(),
-            notify.is_some(),
-        );
-    }
-    if notify.is_none()
-        && old_owner != pid
-        && let Some(port) = Term::port(id)
-    {
-        crate::trace::emit_external_process_event(
-            runtime,
-            pid,
-            crate::trace::PROCS,
-            "getting_linked",
-            &[port],
-        );
+        connected_message(scheduler, from, id, handle.trace_scope(), notify.is_some());
     }
     Ok(Term::atom(arinsal_term::atoms::TRUE))
 }
@@ -3945,14 +3911,6 @@ pub(crate) fn link(
         return Ok(!linked);
     };
     if !linked {
-        // The unlinking process traces `unlink` when it sends the signal (bif.c unlink_1).
-        crate::trace::emit_external_process_event(
-            runtime,
-            pid,
-            crate::trace::PROCS,
-            "unlink",
-            &[port],
-        );
         let key = crate::proc_create::port_link_key(id);
         match process.links.get(key) {
             Some(link) if link.unlinking() == 0 => {}

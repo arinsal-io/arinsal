@@ -112,7 +112,6 @@ pub(crate) extern "C" fn re_run_trap_3(c_p: *mut ProcessHeader, reg: *mut u64, i
         return fail(
             c_p,
             i,
-            process,
             ("erlang", "re_run_trap"),
             &[subject, pattern, restart],
             BifError::BADARG,
@@ -158,7 +157,7 @@ fn run(
             } else {
                 ("re", "run")
             };
-            return fail(c_p, i, process, (module, function), args, error);
+            return fail(c_p, i, (module, function), args, error);
         }
     };
 
@@ -180,14 +179,7 @@ fn run(
                             .flatten()
                             .is_none()
                         {
-                            return fail(
-                                c_p,
-                                i,
-                                process,
-                                ("erlang", "re_run_trap"),
-                                args,
-                                BifError::BADARG,
-                            );
+                            return fail(c_p, i, ("erlang", "re_run_trap"), args, BifError::BADARG);
                         }
                         crate::bif_traps::vbump_all_reds(process);
                         restart
@@ -203,14 +195,7 @@ fn run(
                         {
                             Ok(restart) => restart,
                             Err(_) => {
-                                return fail(
-                                    c_p,
-                                    i,
-                                    process,
-                                    ("re", "run"),
-                                    args,
-                                    BifError::SystemLimit,
-                                );
+                                return fail(c_p, i, ("re", "run"), args, BifError::SystemLimit);
                             }
                         }
                     };
@@ -251,12 +236,11 @@ fn bump_reds(process: &mut Process, reductions: u32) {
 fn fail(
     c_p: *mut ProcessHeader,
     i: u64,
-    process: &mut Process,
     (module, function): (&str, &str),
     args: &[Term],
     error: BifError,
 ) -> u64 {
-    let error = crate::exceptions::bif_error(process, module, function, args, error);
+    let error = crate::exceptions::bif_error(module, function, args, error);
     bif_ret(c_p, i, Err(error))
 }
 
@@ -303,14 +287,7 @@ fn compile(c_p: *mut ProcessHeader, i: u64, pattern: Term, options: Term) -> u64
             bif_ret(c_p, i, Err(VmError::TrapExport(trap)))
         }
         Ok(false) => invoke(c_p, i, process, "compile", &[pattern, options]),
-        Err(error) => fail(
-            c_p,
-            i,
-            process,
-            ("re", "compile"),
-            &[pattern, options],
-            error,
-        ),
+        Err(error) => fail(c_p, i, ("re", "compile"), &[pattern, options], error),
     }
 }
 
@@ -329,7 +306,7 @@ fn invoke_named(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, name: &str, arit
             let [a, b] = bif_args::<2>(reg);
             vec![a, b]
         }
-        _ => return fail(c_p, i, process, ("re", name), &[], BifError::BADARG),
+        _ => return fail(c_p, i, ("re", name), &[], BifError::BADARG),
     };
     invoke(c_p, i, process, name, &args)
 }
@@ -349,6 +326,6 @@ fn invoke(
     };
     match result {
         Ok(value) => crate::native_hooks::raw(value),
-        Err(error) => fail(c_p, i, process, ("re", name), args, error),
+        Err(error) => fail(c_p, i, ("re", name), args, error),
     }
 }

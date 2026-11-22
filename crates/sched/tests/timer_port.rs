@@ -3,9 +3,13 @@ use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-struct Sink(Arc<Mutex<Vec<u64>>>);
+struct Sink(Arc<Mutex<Vec<u64>>>, u64);
 
 impl Task for Sink {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, 1);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.1
+    }
     type Message = u64;
     type SchedulerData = ();
 
@@ -37,7 +41,7 @@ fn sink() -> (Scheduler<Sink>, arinsal_sched::Pid, Arc<Mutex<Vec<u64>>>) {
         ..Config::default()
     });
     let output = Arc::new(Mutex::new(Vec::new()));
-    let pid = scheduler.spawn(Sink(output.clone())).unwrap();
+    let pid = scheduler.spawn(Sink(output.clone(), 0)).unwrap();
     (scheduler, pid, output)
 }
 
@@ -101,9 +105,9 @@ fn cross_scheduler_cancel_via_owner_queue() {
     });
     let output = Arc::new(Mutex::new(Vec::new()));
     scheduler
-        .spawn(Sink(Arc::new(Mutex::new(Vec::new()))))
+        .spawn(Sink(Arc::new(Mutex::new(Vec::new())), 0))
         .unwrap();
-    let owner_one_pid = scheduler.spawn(Sink(output)).unwrap();
+    let owner_one_pid = scheduler.spawn(Sink(output, 0)).unwrap();
     assert_eq!(owner_one_pid.number(), 1);
     let timer = scheduler.start_timer(owner_one_pid, 30_000, 17).unwrap();
 
@@ -115,11 +119,16 @@ fn cross_scheduler_cancel_via_owner_queue() {
 }
 
 struct ReentrantTimerTask {
+    id: u64,
     scheduler: Arc<OnceLock<Weak<Scheduler<ReentrantTimerTask>>>>,
     result: mpsc::SyncSender<(Option<u64>, Option<u64>, Option<u64>)>,
 }
 
 impl Task for ReentrantTimerTask {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.id
+    }
     type Message = u64;
     type SchedulerData = ();
 
@@ -164,6 +173,7 @@ fn owner_worker_timer_facade_is_reentrant() {
     let (sender, receiver) = mpsc::sync_channel(1);
     scheduler
         .spawn(ReentrantTimerTask {
+            id: 0,
             scheduler: scheduler_ref,
             result: sender,
         })
@@ -178,6 +188,7 @@ type TimerSlots = Arc<Mutex<[Option<arinsal_sched::TimerRef>; 2]>>;
 
 /// Cancels the timer of the task bound to the other worker while that task does the same.
 struct CrossCancelTask {
+    id: u64,
     scheduler: Arc<OnceLock<Weak<Scheduler<CrossCancelTask>>>>,
     slots: TimerSlots,
     me: usize,
@@ -185,6 +196,10 @@ struct CrossCancelTask {
 }
 
 impl Task for CrossCancelTask {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.id
+    }
     type Message = u64;
     type SchedulerData = ();
 
@@ -251,6 +266,7 @@ fn cross_scheduler_requests_do_not_deadlock() {
         let spawned = scheduler
             .spawn_unscheduled_on_handle(
                 CrossCancelTask {
+                    id: 0,
                     scheduler: scheduler_ref.clone(),
                     slots: slots.clone(),
                     me,
@@ -278,7 +294,7 @@ fn foreign_thread_insert_is_visible_to_later_requests() {
         ..Config::default()
     });
     let pid = scheduler
-        .spawn(Sink(Arc::new(Mutex::new(Vec::new()))))
+        .spawn(Sink(Arc::new(Mutex::new(Vec::new())), 0))
         .unwrap();
     // Inserted asynchronously on the owning worker; the queued request order keeps
     // the following read and cancel behind the insertion.
@@ -291,12 +307,17 @@ fn foreign_thread_insert_is_visible_to_later_requests() {
 /// Starts a timer to itself, then on a message cancels the timers aimed at it and exits,
 /// like the VM's exit path.
 struct Victim {
+    id: u64,
     own: mpsc::Sender<arinsal_sched::TimerRef>,
     done: mpsc::Sender<()>,
     started: bool,
 }
 
 impl Task for Victim {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.id
+    }
     type Message = u64;
     type SchedulerData = ();
 
@@ -312,7 +333,9 @@ impl Task for Victim {
                 this.own.send(ctx.start_timer(60_000, 1).unwrap()).unwrap();
             }
             if ctx.receive().is_some() {
-                ctx.cancel_target_timers(ctx.pid());
+                let mut reds = isize::MAX;
+                let mut yield_state = None;
+                assert!(ctx.cancel_target_timers(ctx.pid(), &mut reds, &mut yield_state));
                 this.done.send(()).unwrap();
                 return {
                     ctx.erts_proc_exit_free(this);
@@ -338,6 +361,7 @@ fn exit_cancels_target_timers_on_every_wheel() {
     let (done_tx, done_rx) = mpsc::channel();
     let pid = scheduler
         .spawn(Victim {
+            id: 0,
             own: own_tx,
             done: done_tx,
             started: false,

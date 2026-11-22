@@ -13,9 +13,15 @@ use similar_asserts::assert_eq;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-struct Idle;
+struct Idle {
+    id: u64,
+}
 
 impl Task for Idle {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.id
+    }
     type Message = ();
     type SchedulerData = ();
     fn run(

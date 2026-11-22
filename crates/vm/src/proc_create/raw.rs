@@ -377,9 +377,9 @@ fn process_fields_are_initialized(process: Process) {
 // Port of erts/emulator/beam/jit/x86/process_main.cpp (`def_arg_reg[5] = REDS_IN`), OTP-29.1.1:
 // erts stores the raw reduction count in the register slot.
 pub(super) fn reds_in_word(reds: i32) -> Term {
-    // SAFETY: the slot holds REDS_IN only while the X file is attached or past the saved arity;
-    // no reader takes a term from it then (Deref, GC roots and copies see `len` registers),
-    // and `detach_save` / `grow_owned` overwrite it before it becomes a register again.
+    // SAFETY: the slot holds REDS_IN only while the process runs or past the saved arity; no
+    // reader takes a term from it then (Deref, GC roots and copies see `len` registers), and
+    // `copy_out` / `grow_owned` overwrite it before it becomes a register again.
     unsafe { Term::from_raw_bits(u64::from(reds as u32)) }
 }
 

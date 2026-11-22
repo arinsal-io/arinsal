@@ -150,13 +150,8 @@ fn term_to_binary_start(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_ix: 
     let mut context = match TtbContext::new(&args[..arity]) {
         Ok(context) => context,
         Err(error) => {
-            let error = crate::exceptions::bif_error(
-                process,
-                "erlang",
-                name,
-                &args[..arity],
-                error.to_bif(),
-            );
+            let error =
+                crate::exceptions::bif_error("erlang", name, &args[..arity], error.to_bif());
             return bif_ret(c_p, i, Err(error));
         }
     };
@@ -245,8 +240,7 @@ fn erts_term_to_binary_int(
             let args = [term, opts];
             crate::bif_table::set_bif_arg(reg, 0, term);
             crate::bif_table::set_bif_arg(reg, 1, opts);
-            let error =
-                crate::exceptions::bif_error(process, "erlang", name, &args[..arity], error);
+            let error = crate::exceptions::bif_error("erlang", name, &args[..arity], error);
             bif_ret(c_p, i, Err(error))
         }
     }
@@ -397,13 +391,8 @@ fn external_size(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, arity: usize) -
     match result {
         Ok(value) => crate::native_hooks::raw(value),
         Err(error) => {
-            let error = crate::exceptions::bif_error(
-                process,
-                "erlang",
-                "external_size",
-                &args[..arity],
-                error,
-            );
+            let error =
+                crate::exceptions::bif_error("erlang", "external_size", &args[..arity], error);
             bif_ret(c_p, i, Err(error))
         }
     }
@@ -471,7 +460,7 @@ fn b2t_error(
     if args.len() > 1 {
         crate::bif_table::set_bif_arg(reg, 1, args[1]);
     }
-    let error = crate::exceptions::bif_error(process, "erlang", "binary_to_term", args, error);
+    let error = crate::exceptions::bif_error("erlang", "binary_to_term", args, error);
     bif_ret(c_p, i, Err(error))
 }
 

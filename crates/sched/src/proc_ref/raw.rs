@@ -18,9 +18,45 @@ impl<T: Task> TaskCell<T> {
         let slot = self.task.as_mut_ptr();
         let task = init(&mut self.task);
         assert!(std::ptr::eq(slot, task));
+        set_common_id(task, pid);
         task.init_in_place(pid);
         self.initialized = true;
     }
+}
+
+/// Write `p->common.id` of the task just written into its process block, before anything
+/// can reach the process.
+///
+/// Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element: `ptab_el->id = ...` before
+/// the init callback runs), OTP-29.1.1.
+pub(crate) fn set_common_id<T: Task>(task: &mut T, pid: crate::Pid) {
+    let base = std::ptr::from_mut(task).cast::<u8>();
+    let id = task.common_id_mut();
+    // `common_id` reads this word at `T::COMMON_ID_OFFSET`: the task's field must be there.
+    assert!(std::ptr::eq(
+        std::ptr::from_mut(id).cast::<u8>(),
+        base.wrapping_add(T::COMMON_ID_OFFSET)
+    ));
+    *id = pid.to_term().map_or(0, arinsal_term::Term::tagged_word);
+}
+
+/// `p->common.id`: the tagged pid word at `T::COMMON_ID_OFFSET` from `c_p`, which is the
+/// start of the process struct.
+///
+/// Port of erts/emulator/beam/erl_ptab.h (`ErtsPTabElementCommon.id`, read by
+/// erts_ptab_pix2intptr_* lookups without the process lock), OTP-29.1.1.
+pub(crate) fn common_id<T: Task>(process: &crate::Process<T>) -> u64 {
+    const { assert!(crate::Process::<T>::TASK_OFFSET == 0) };
+    let id = std::ptr::from_ref(process)
+        .cast::<u8>()
+        .wrapping_add(T::COMMON_ID_OFFSET)
+        .cast::<u64>();
+    // SAFETY: the task is the first member of the process struct (asserted above) and was
+    // written before the process became reachable (a `Process<T>` reference exists only for
+    // a published or an initializing block); `set_common_id` checked that the task's `u64`
+    // field sits at `COMMON_ID_OFFSET` and wrote it once before publication, after which no
+    // one writes it, so this read races with no write.
+    unsafe { id.read() }
 }
 
 /// The process main lock and the data it protects, data first.
@@ -113,6 +149,31 @@ impl<C> ProcLock<C> {
     }
 }
 
+impl<C> ProcLock<C> {
+    /// `erts_proc_unlock(c_p, ERTS_PROC_LOCK_MAIN)` inside erts_proc_safelock: release the main
+    /// lock `c_p` holds without a guard here (the slice's [`HeldMainLock`], or the guard of a
+    /// caller acting as `c_p`), so the other process's locks are taken in lock order. The
+    /// caller retakes it with [`Self::safelock_relock`] before it returns to `c_p`'s code.
+    // Port of erts/emulator/beam/erl_process_lock.c:690-711 (proc_safelock: unlock the locks
+    // in the range that must be retaken in order), OTP-29.1.1.
+    pub(crate) fn safelock_unlock(&self) {
+        use parking_lot::lock_api::RawMutex as _;
+        assert!(self.raw.is_locked(), "safelock: c_p holds its main lock");
+        // SAFETY: the lock is held (asserted) by this thread: `RunCtx::c_p_have_locks` has
+        // ERTS_PROC_LOCK_MAIN only while the thread's slice (or a caller acting as `c_p`) holds
+        // it. Until `safelock_relock` this thread reads no data through the lock: it is blocked
+        // in proc_safelock, as erts' thread is, and another locker sees the struct erts would.
+        unsafe { self.raw.unlock() };
+    }
+
+    /// `erts_proc_lock(c_p, ERTS_PROC_LOCK_MAIN)` inside erts_proc_safelock: retake the main
+    /// lock [`Self::safelock_unlock`] released, leaving it held without a guard as before.
+    pub(crate) fn safelock_relock(&self) {
+        use parking_lot::lock_api::RawMutex as _;
+        self.raw.lock();
+    }
+}
+
 impl<C> std::ops::Deref for ProcLockGuard<'_, C> {
     type Target = C;
     fn deref(&self) -> &C {
@@ -181,12 +242,15 @@ pub(crate) fn later_op_node<T: crate::Task>(
     unsafe { &raw mut (*block.cast::<super::ProcessBlock<T>>()).later_op }
 }
 
-/// `release_process`: drop the table's reference after thread progress.
+/// `erts_proc_dec_refc` as the later op of ERTS_CONTINUE_EXIT_DONE: drop the reference the
+/// process table held until the ptab delete, after thread progress.
 ///
-/// Port of erts/emulator/beam/erl_process.c (`release_process` via
-/// `erts_schedule_thr_prgr_later_cleanup_op`), OTP-29.1.1.
+/// Port of erts/emulator/beam/erl_process.c:14762-14766 (erts_continue_exit_process:
+/// `erts_schedule_thr_prgr_later_cleanup_op(erts_proc_dec_refc, &p->common, ...)`),
+/// OTP-29.1.1.
 pub(crate) fn release_process<T: crate::Task>(data: *mut ()) {
-    // SAFETY: `data` is `ProcRef::into_raw` of the table slot's reference; this later op runs
-    // once, after every managed thread passed a progress point.
+    // SAFETY: `data` is the block address of the table slot's reference, which the ptab
+    // delete left with the process and erts_proc_exit_free hands over once; this later op
+    // runs once, after every managed thread passed a progress point.
     drop(unsafe { super::ProcRef::<T>::from_raw(data) });
 }

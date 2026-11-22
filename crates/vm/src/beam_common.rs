@@ -9,12 +9,27 @@ use arinsal_maps::MapError;
 use arinsal_sched::RunCtx;
 use arinsal_term::{FunRef, Term, TermBuilder, exc, global_atoms};
 
-/// Load the `c_p->arity` saved argument registers into the scheduler's register array and make
-/// it the process's X file for the slice.
-// Port of erts/emulator/beam/beam_common.c:336 (copy_in_registers), OTP-29.1.1: `reg` is
-// `esdp->registers`; the X file stays the array until copy_out_registers.
-pub(crate) fn copy_in_registers(c_p: &mut Process, reg: &mut arinsal_beamasm::SchedulerRegisters) {
-    crate::raw::beam_common_ffi::attach_process_registers(c_p, reg);
+/// Load the `c_p->arity` saved argument registers into `reg`, the scheduler's register array
+/// the slice runs on.
+// Port of erts/emulator/beam/beam_common.c:336 (copy_in_registers), OTP-29.1.1.
+pub(crate) fn copy_in_registers(c_p: &Process, reg: &mut [Term]) {
+    c_p.x.copy_in(reg);
+}
+
+/// `erts_proc_sched_data(c_p)->registers->x_reg_array`: the X register array of the scheduler
+/// running `c_p`, which `BIF_TRAPn` and `ERTS_BIF_PREP_TRAPn` write while the process runs.
+// Port of erts/emulator/beam/bif.h:343-434 (ERTS_BIF_PREP_TRAP1..4, BIF_TRAP1..4: `Eterm* reg =
+// erts_proc_sched_data((p))->registers->x_reg_array.d`), OTP-29.1.1.
+pub(crate) fn erts_proc_sched_x_reg_array<'a>(c_p: &Process) -> &'a mut [Term] {
+    let registers = arinsal_sched::erts_proc_sched_data_ref(c_p, |esdp| {
+        arinsal_sched::erts_sched_registers(esdp)
+            .registers_addr
+            .get()
+    })
+    .unwrap_or(0);
+    &mut crate::native_hooks::registers_at(registers as *mut arinsal_beamasm::SchedulerRegisters)
+        .expect("a running process has esdp->registers")
+        .x_reg_array[..]
 }
 
 /// Save the `c_p->arity` live registers from `reg` (the scheduler's `x_reg_array`) into the
@@ -88,7 +103,7 @@ pub(crate) fn call_fun(
     vm: &mut Vm,
     ctx: Option<&mut RunCtx<'_, crate::Process>>,
 ) -> Result<ImportOutcome, VmError> {
-    if arity >= crate::proc_create::ATTACHED_X_REGS {
+    if arity >= crate::proc_create::MAX_REG {
         return Err(VmError::Unsupported("fun arity exceeds X registers".into()));
     }
     let fun = reg[arity];
@@ -127,7 +142,7 @@ pub(crate) fn call_fun(
                 return vm.call_lambda_handler(c_p, entry.module, arity, true, ctx);
             }
             let need = arity + free_vars.len();
-            if need > crate::proc_create::ATTACHED_X_REGS {
+            if need > crate::proc_create::MAX_REG {
                 return Err(VmError::Unsupported(
                     "closure environment exceeds X registers".into(),
                 ));
@@ -177,7 +192,7 @@ pub(crate) fn fixed_apply(
     vm: &mut Vm,
     ctx: Option<&mut RunCtx<'_, crate::Process>>,
 ) -> Result<ImportOutcome, VmError> {
-    if arity + 1 >= crate::proc_create::ATTACHED_X_REGS {
+    if arity + 1 >= crate::proc_create::MAX_REG {
         return Err(vm.exception(c_p, "system_limit"));
     }
     if reg[arity].as_atom().is_none() || reg[arity + 1].as_atom().is_none() {
@@ -191,7 +206,6 @@ pub(crate) fn fixed_apply(
             .list_from_iter(reg[..arity].iter().copied())
             .map_err(|error| VmError::Unsupported(format!("apply args {error:?}")))?;
         return Err(crate::exceptions::bif_error(
-            c_p,
             "erlang",
             "apply",
             &[module_term, function_term, arguments],
@@ -251,7 +265,6 @@ pub(crate) fn apply(
         (Some(module), Some(function)) => Some((module, function)),
         _ => {
             return Err(crate::exceptions::bif_error(
-                c_p,
                 "erlang",
                 "apply",
                 &[module_term, function_term, arguments_term],
@@ -262,7 +275,6 @@ pub(crate) fn apply(
     let bif_args = vec![module_term, function_term, arguments_term];
     let args = crate::funs::argument_list(arguments_term).map_err(|error| {
         crate::exceptions::bif_error(
-            c_p,
             "erlang",
             "apply",
             &bif_args,
@@ -272,9 +284,8 @@ pub(crate) fn apply(
             },
         )
     })?;
-    if args.len() >= crate::proc_create::ATTACHED_X_REGS {
+    if args.len() >= crate::proc_create::MAX_REG {
         return Err(crate::exceptions::bif_error(
-            c_p,
             "erlang",
             "apply",
             &bif_args,
@@ -367,7 +378,6 @@ pub(crate) fn apply_fun(
     let original_operands = [fun, arguments_term];
     let args = crate::funs::argument_list(arguments_term).map_err(|error| {
         crate::exceptions::bif_error(
-            c_p,
             "erlang",
             "apply",
             &original_operands,
@@ -377,9 +387,8 @@ pub(crate) fn apply_fun(
             },
         )
     })?;
-    if args.len() >= crate::proc_create::ATTACHED_X_REGS {
+    if args.len() >= crate::proc_create::MAX_REG {
         return Err(crate::exceptions::bif_error(
-            c_p,
             "erlang",
             "apply",
             &original_operands,

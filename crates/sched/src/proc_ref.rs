@@ -362,6 +362,10 @@ pub struct SignalProbe<M: SignalMessage> {
     /// The process struct itself, for the scheduling fields its own BIFs change
     /// (`process_flag(priority | scheduler | message_queue_data, _)` on `c_p`).
     shared: NonNull<crate::ProcShared<M>>,
+    /// `c_p`: the process struct, whose task prefix holds `p->common.id`, and the type of
+    /// its task, checked when the struct is named again ([`SignalProbe::process`]).
+    process: NonNull<()>,
+    type_id: TypeId,
 }
 
 impl<M: SignalMessage> Copy for SignalProbe<M> {}
@@ -380,14 +384,25 @@ unsafe impl<M: SignalMessage> Sync for SignalProbe<M> {}
 
 impl<M: SignalMessage> SignalProbe<M> {
     /// The probe of `process`, whose runtime's progress domain is `progress`.
-    pub(crate) fn of(process: &crate::ProcShared<M>, progress: &Progress) -> Self {
+    pub(crate) fn of<T: Task<Message = M>>(process: &Process<T>, progress: &Progress) -> Self {
         Self {
             input: NonNull::from(&process.input),
             flags: NonNull::from(&process.exit_flags),
             timer: NonNull::from(&process.rtimer),
             progress: NonNull::from(progress),
-            shared: NonNull::from(process),
+            shared: NonNull::from(&process.shared),
+            process: NonNull::from(process).cast(),
+            type_id: TypeId::of::<T>(),
         }
+    }
+
+    /// The process struct (`c_p`) this probe points into; its task type is `T`.
+    pub(crate) fn process<T: Task<Message = M>>(&self) -> &Process<T> {
+        assert!(
+            self.type_id == TypeId::of::<T>(),
+            "a probe names the process type it was made from"
+        );
+        self.field(self.process.cast())
     }
 
     /// Sets the process's user priority; it takes effect when the process is next queued.
@@ -508,10 +523,16 @@ impl<'a, T: Task> CP<'a, T> {
         &self.p.shared
     }
 
+    /// The process struct (`c_p`).
+    #[inline(always)]
+    pub(crate) fn process(&self) -> &'a Process<T> {
+        self.p
+    }
+
     /// `c_p->common.id`.
     #[inline(always)]
     pub fn pid(&self) -> Pid {
-        self.shared().pid
+        self.p.pid()
     }
 
     /// `c_p->state` ([`crate::psflg`]).
@@ -557,7 +578,9 @@ impl<T: Task> TaskCell<T> {
         init: impl FnOnce() -> Result<T, E>,
     ) -> Result<(), E> {
         assert!(!self.initialized, "a task is written once");
-        self.task.write(init()?).init_in_place(pid);
+        let task = self.task.write(init()?);
+        raw::set_common_id(task, pid);
+        task.init_in_place(pid);
         self.initialized = true;
         Ok(())
     }

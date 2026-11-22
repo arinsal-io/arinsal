@@ -588,7 +588,7 @@ fn map_error(
         MapError::Badarg(_) => BifError::BADARG,
         MapError::Allocation => BifError::SystemLimit,
     };
-    ycf_error(c_p, reg, i, process, export, arity, error)
+    ycf_error(c_p, reg, i, export, arity, error)
 }
 
 /// Construct `fvalue` for `BIF_ERROR(p, BADMAP|BADKEY)`, then raise it with the BIF frame.
@@ -612,7 +612,6 @@ fn ycf_error(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
     i: u64,
-    process: &mut crate::Process,
     export: &'static str,
     arity: usize,
     error: BifError,
@@ -620,7 +619,7 @@ fn ycf_error(
     let (module, rest) = export.split_once(':').unwrap_or(("maps", export));
     let function = rest.split_once('/').map_or(rest, |(function, _)| function);
     let args = crate::bif_table::bif_arg_vec(reg, arity);
-    let error = crate::exceptions::bif_error(process, module, function, &args, error);
+    let error = crate::exceptions::bif_error(module, function, &args, error);
     bif_ret(c_p, i, Err(error))
 }
 
@@ -1020,7 +1019,6 @@ pub(crate) extern "C" fn maps_merge_trap_1(c_p: *mut ProcessHeader, reg: *mut u6
             c_p,
             reg,
             i,
-            process,
             "maps:merge_trap/1",
             1,
             arinsal_bifs::BifError::BADARG,
@@ -1090,7 +1088,6 @@ fn hashmap_merge(
             c_p,
             reg,
             i,
-            process,
             "maps:merge/2",
             2,
             arinsal_bifs::BifError::SystemLimit,
@@ -1168,7 +1165,6 @@ fn map_failure(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
     i: u64,
-    process: &mut crate::Process,
     export: &'static str,
     arity: usize,
     error: arinsal_maps::MapError,
@@ -1178,7 +1174,7 @@ fn map_failure(
         MapError::Badmap(map) => bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map),
         MapError::Badkey(key) => bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADKEY, key),
         MapError::Allocation => system_limit(c_p, i),
-        _ => ycf_error(c_p, reg, i, process, export, arity, BifError::BADARG),
+        _ => ycf_error(c_p, reg, i, export, arity, BifError::BADARG),
     }
 }
 
@@ -1196,7 +1192,7 @@ pub(crate) extern "C" fn maps_put_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u
     };
     match result {
         Ok(res) => crate::native_hooks::raw(res),
-        Err(error) => map_failure(c_p, reg, i, process, "maps:put/3", 3, error),
+        Err(error) => map_failure(c_p, reg, i, "maps:put/3", 3, error),
     }
 }
 
@@ -1214,7 +1210,7 @@ pub(crate) extern "C" fn maps_update_3(c_p: *mut ProcessHeader, reg: *mut u64, i
     };
     match result {
         Ok(res) => crate::native_hooks::raw(res),
-        Err(error) => map_failure(c_p, reg, i, process, "maps:update/3", 3, error),
+        Err(error) => map_failure(c_p, reg, i, "maps:update/3", 3, error),
     }
 }
 
@@ -1232,7 +1228,7 @@ pub(crate) extern "C" fn maps_remove_2(c_p: *mut ProcessHeader, reg: *mut u64, i
     };
     match result {
         Ok(res) => crate::native_hooks::raw(res),
-        Err(error) => map_failure(c_p, reg, i, process, "maps:remove/2", 2, error),
+        Err(error) => map_failure(c_p, reg, i, "maps:remove/2", 2, error),
     }
 }
 
@@ -1255,7 +1251,7 @@ pub(crate) extern "C" fn maps_take_2(c_p: *mut ProcessHeader, reg: *mut u64, i: 
     match result {
         Ok(Some(res)) => crate::native_hooks::raw(res),
         Ok(None) => crate::native_hooks::raw(Term::atom(atoms::ERROR)),
-        Err(error) => map_failure(c_p, reg, i, process, "maps:take/2", 2, error),
+        Err(error) => map_failure(c_p, reg, i, "maps:take/2", 2, error),
     }
 }
 

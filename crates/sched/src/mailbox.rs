@@ -410,6 +410,21 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         queue
     }
 
+    /// `erts_proc_lock(p, ERTS_PROC_LOCK_MSGQ)` of a process lock set: the msgq lock as
+    /// [`Self::lock_msgq`] takes it.
+    // Port of erts/emulator/beam/erl_process_lock.h (erts_proc_lock with ERTS_PROC_LOCK_MSGQ),
+    // OTP-29.1.1.
+    pub(crate) fn erts_proc_lock_msgq(&self) -> parking_lot::MutexGuard<'_, SignalQueue<T>> {
+        self.lock_msgq()
+    }
+
+    /// `erts_proc_raw_trylock__` of ERTS_PROC_LOCK_MSGQ.
+    pub(crate) fn erts_proc_trylock_msgq(
+        &self,
+    ) -> Option<parking_lot::MutexGuard<'_, SignalQueue<T>>> {
+        self.msgq.try_lock()
+    }
+
     /// Spin on the lock word, yielding every `LOCK_SPIN_UNTIL_YIELD` rounds, and sleep for the
     /// lock when the spin count runs out.
     // Port of erts/emulator/beam/erl_process_lock.c (erts_proc_lock_failed), OTP-29.1.1: a normal

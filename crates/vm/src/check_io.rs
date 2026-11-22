@@ -111,17 +111,32 @@ struct Poller {
 
 static POLLER: OnceLock<Poller> = OnceLock::new();
 
-/// A fallback-set descriptor became ready (erl_poll.c `erts_poll_wait__fallback` results go
-/// through the same `erts_check_io` event handling).
-fn fallback_event(fd: RawFd, events: u32) {
-    if let Some(poller) = POLLER.get() {
-        let event = ErtsPollEvent {
-            fd: Some(fd),
-            events,
-            closed: false,
-            error: false,
+/// The fallback pollset as the standard aux thread's `ssi->psi`.
+struct FlbkPollHook;
+
+impl arinsal_sched::SchedPoll for FlbkPollHook {
+    // Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io on the fallback pollset
+    // thread data `erts_create_pollset_thread(-2, tpd)`), OTP-29.1.1: ready descriptors go
+    // through the same event handling as the other pollsets.
+    fn poll(&self, timeout: Option<Duration>) {
+        let ready = crate::erl_poll::erts_poll_wait_flbk(timeout);
+        let Some(poller) = POLLER.get() else {
+            return;
         };
-        check_event(&poller.states, fd, event, PollSetKind::Main);
+        for (fd, events) in ready {
+            let event = ErtsPollEvent {
+                fd: Some(fd),
+                events,
+                closed: false,
+                error: false,
+            };
+            check_event(&poller.states, fd, event, PollSetKind::Main);
+        }
+    }
+
+    // Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io_interrupt), OTP-29.1.1.
+    fn interrupt(&self) {
+        crate::erl_poll::erts_poll_interrupt_flbk();
     }
 }
 
@@ -129,7 +144,6 @@ fn poller() -> &'static Poller {
     POLLER.get_or_init(|| {
         let poll = erts_poll_init(PollSetKind::Main).expect("create shared ERTS poll set");
 
-        crate::erl_poll::erts_poll_fallback_sink(fallback_event);
         let states = Arc::new(FdStateTable::default());
         let worker_states = Arc::clone(&states);
         let (started, ready) = std::sync::mpsc::channel();
@@ -161,9 +175,12 @@ pub(crate) fn sched_poll_enabled() -> bool {
 /// The scheduler pollset; only the scheduler that owns `doing_sys_schedule` waits on it.
 static SCHED_POLLSET: OnceLock<Mutex<ErtsPollSet>> = OnceLock::new();
 
-/// Install the scheduler pollset with the scheduler loop. The poll thread is started with the
-/// first selection; the scheduler pollset is created with it.
+/// Install the pollsets with the scheduler loop: the poll thread's pollset, the scheduler
+/// pollset (`+IOs`), and the fallback pollset of the standard aux thread.
+// Port of erts/emulator/sys/common/erl_check_io.c (erts_init_check_io), OTP-29.1.1.
 pub(crate) fn install_scheduler_polling() {
+    let _ = poller();
+    arinsal_sched::set_aux_poll(Box::new(FlbkPollHook));
     if sched_poll_enabled() {
         let _ = poller();
         static CREATE: std::sync::Once = std::sync::Once::new();

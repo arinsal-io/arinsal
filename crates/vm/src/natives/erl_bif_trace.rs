@@ -140,8 +140,8 @@ pub(crate) extern "C" fn erts_internal_trace_3(
         reg,
         i,
         crate::bif_table::BIF_ERTS_INTERNAL_TRACE_3,
-        |vm, process, ctx, [spec, how, flags]| {
-            crate::natives::proc::trace(vm, process, ctx, 0, spec, how, flags)
+        |_, process, ctx, [spec, how, flags]| {
+            crate::natives::proc::trace(process, ctx, 0, spec, how, flags)
         },
     )
 }
@@ -158,10 +158,10 @@ pub(crate) extern "C" fn erts_internal_trace_4(
         reg,
         i,
         crate::bif_table::BIF_ERTS_INTERNAL_TRACE_4,
-        |vm, process, ctx, [session, spec, how, flags]| {
+        |_, process, ctx, [session, spec, how, flags]| {
             let session =
                 crate::natives::proc::trace_session_id(process, session).ok_or_else(badarg)?;
-            crate::natives::proc::trace(vm, process, ctx, session, spec, how, flags)
+            crate::natives::proc::trace(process, ctx, session, spec, how, flags)
         },
     )
 }

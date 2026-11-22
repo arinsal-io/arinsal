@@ -79,17 +79,18 @@ pub fn erl_start(
         .max(1) as usize;
     // Port of erts/emulator/beam/erl_init.c:925, 1162-1163 (+A), OTP-29.1.1.
     arinsal_drv::set_async_threads(async_threads);
-    arinsal_drv::init_async_pool();
+    // Port of erts/emulator/beam/erl_init.c (erl_init -> erts_init_async after
+    // erts_init_scheduling): one ready queue per normal scheduler.
+    arinsal_drv::erts_init_async(workers);
     // Port of erts/emulator/beam/erl_init.c:303 (erl_init -> erts_init_node_tables), OTP-29.1.1.
     crate::node_tables::init_node_tab_delete_delay(
         arinsal_args::active_emulator_flags().delayed_node_table_gc,
     );
-    // Port of erts/emulator/beam/erl_init.c (erl_start): `if (ignore_break) erts_set_ignore_break()`.
-    // Restart will not reinstall the break handler.
+    // Port of erts/emulator/sys/unix/sys.c (erl_sys_init): the boot tty mode, which the break
+    // handler restores while its menu runs. The SIGINT disposition (or `+Bi` ignore) is set in
+    // sys_signals::install_boot_signals.
+    crate::natives::tty::erl_sys_init_tty_mode();
     let flags = arinsal_args::active_emulator_flags();
-    if !flags.ignore_break && !flags.no_break_handler {
-        crate::natives::tty::start_break_menu();
-    }
     if flags.replace_intr {
         crate::natives::tty::replace_intr();
     }
@@ -132,6 +133,10 @@ pub fn erl_start(
         .map_err(|error| VmError::Load(format!("cannot intern init: {error:?}")))?;
     vm.erl_first_process_otp(runtime, Term::atom(init), boot_list)?;
     vm.erl_system_processes_otp(runtime)?;
+    // Port of erts/emulator/beam/erl_init.c (erl_init -> erts_init_io -> erts_init_check_io),
+    // OTP-29.1.1: the pollsets and the poll thread exist before the schedulers start, so the
+    // standard aux thread sleeps in the fallback pollset from its first wait.
+    crate::port::install_poll_backend();
     runtime.erts_start_schedulers()?;
     Ok(vm)
 }

@@ -69,7 +69,6 @@ fn message_on_receiver_heap(
         term,
         data: None,
         priority: false,
-        receive_traced: false,
         seq_nil: false,
         alias: 0,
         combined: false,

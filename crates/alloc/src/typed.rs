@@ -25,7 +25,7 @@ impl std::fmt::Debug for ErtsAlcType {
 
 /// Name and serving allocator (index in `ALLOCATOR_NAMES`, mapped like erl_alloc.types) of each
 /// type, indexed by the type number.
-const ALC_TYPES: [(&str, u8); 30] = [
+const ALC_TYPES: [(&str, u8); 31] = [
     ("HEAP", 4),
     ("OLD_HEAP", 4),
     ("HEAP_FRAG", 4),
@@ -56,6 +56,7 @@ const ALC_TYPES: [(&str, u8); 30] = [
     ("NODE_TABLE", 2),
     ("NODE_ENTRY", 2),
     ("MSACC", 9),
+    ("BTM_YIELD_STATE", 1),
 ];
 
 impl ErtsAlcType {
@@ -119,6 +120,8 @@ impl ErtsAlcType {
     pub const NODE_ENTRY: Self = Self(28);
     /// Per-thread microstate accounting records (`ERTS_ALC_T_MSACC`).
     pub const MSACC: Self = Self(29);
+    /// BIF timer tree yield continuations (`ERTS_ALC_T_BTM_YIELD_STATE`).
+    pub const BTM_YIELD_STATE: Self = Self(30);
 
     /// Name generated from `erl_alloc.types`.
     pub const fn name(self) -> &'static str {

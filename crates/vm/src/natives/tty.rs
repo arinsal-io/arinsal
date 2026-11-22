@@ -2,48 +2,70 @@
 //!
 //! `prim_tty` itself is a static NIF library (`prim_tty_nif_init` in `erts_static_nif_tab`).
 //! Select delivery is `enif_select` through `erl_check_io`. This module keeps the Ctrl-C
-//! break menu that erts runs in `sys.c` / `break.c`.
-// Port of erts/emulator/sys/unix/sys.c (`request_break`, `erts_replace_intr`) and
-// erts/emulator/beam/break.c (`do_break`), OTP-29.1.1.
+//! break handling that erts runs in `sys.c` / `break.c`: the signal dispatcher only records
+//! the request and pokes the standard aux thread, which runs the menu with thread progress
+//! blocked.
+// Port of erts/emulator/sys/unix/sys.c (`break_requested`, `erts_do_break_handling`,
+// `erts_replace_intr`, `erl_sys_initial_tty_mode`) and erts/emulator/beam/break.c
+// (`do_break`), OTP-29.1.1.
 
-use std::os::fd::{IntoRawFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::thread;
+use rustix::termios::Termios;
+use std::os::fd::RawFd;
+use std::sync::OnceLock;
 
-/// First Ctrl-C is being handled. A second one aborts, as in `break_requested`.
-static BREAKING: AtomicBool = AtomicBool::new(false);
-static BREAK_WRITE: AtomicI32 = AtomicI32::new(-1);
+/// `erl_sys_initial_tty_mode`: the tty mode at boot, restored while the break menu runs.
+static ERL_SYS_INITIAL_TTY_MODE: OnceLock<Termios> = OnceLock::new();
 
-/// Port of erts/emulator/sys/unix/sys.c:626 (`request_break`) and
-/// erts/emulator/beam/break.c:571 (`do_break`), OTP-29.1.1.
-/// The signal dispatcher records the request; the menu runs on `arinsal-break`.
-pub(crate) fn request_break() {
-    if BREAKING.swap(true, Ordering::SeqCst) {
-        // SAFETY: a second Ctrl-C must leave immediately, without running destructors.
-        unsafe { libc::_exit(0) };
-    }
-    let fd = BREAK_WRITE.load(Ordering::Relaxed);
-    if fd >= 0 {
-        let byte = 1u8;
-        // SAFETY: the break pipe write end stays open and one byte is in-bounds.
-        unsafe {
-            libc::write(fd, std::ptr::from_ref(&byte).cast(), 1);
-        }
+/// Save the tty mode of stdin at boot so the break handler can set and reset it.
+// Port of erts/emulator/sys/unix/sys.c:429-432 (erl_sys_init: tcgetattr(0,
+// &erl_sys_initial_tty_mode)), OTP-29.1.1.
+pub(crate) fn erl_sys_init_tty_mode() {
+    use std::io::IsTerminal;
+    let stdin = std::io::stdin();
+    if stdin.is_terminal()
+        && let Ok(mode) = rustix::termios::tcgetattr(&stdin)
+    {
+        let _ = ERL_SYS_INITIAL_TTY_MODE.set(mode);
     }
 }
 
-/// Initialize the break menu's wake pipe. `sys_signals` installs the disposition after the
-/// node runtime exists, and its dispatcher calls [`request_break`].
-pub(crate) fn start_break_menu() {
-    let Ok((read_fd, write_fd)) = crate::port::pipe_cloexec() else {
+/// A SIGINT reached the signal dispatcher: set the break flag and wake the aux thread to
+/// handle it. A second request before the first one is handled ends the node.
+// Port of erts/emulator/sys/unix/sys.c:612 (break_requested), OTP-29.1.1.
+pub(crate) fn break_requested() {
+    if arinsal_sched::erts_break_requested() {
+        // erts_exit(ERTS_INTR_EXIT, ""): erl_init.c:2736 exits with status 0.
+        crate::erts_exit(0);
+    }
+    arinsal_sched::erts_set_break_requested(true);
+    arinsal_sched::erts_aux_thread_poke();
+}
+
+/// Run the break menu with every other managed thread blocked and the boot tty mode in
+/// effect, then clear the request. Runs on the standard aux thread.
+// Port of erts/emulator/sys/unix/sys.c:887 (erts_do_break_handling), OTP-29.1.1.
+pub(crate) fn erts_do_break_handling() {
+    let Some(scheduler) = crate::erl_init::erts_runtime().and_then(|rt| rt.scheduler().ok()) else {
+        arinsal_sched::erts_set_break_requested(false);
         return;
     };
-    BREAK_WRITE.store(write_fd.into_raw_fd(), Ordering::Relaxed);
-    let read = read_fd.into_raw_fd();
-    thread::Builder::new()
-        .name("arinsal-break".into())
-        .spawn(move || break_loop(read))
-        .expect("break thread");
+    scheduler.with_thread_progress_blocked(|| {
+        use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
+        let stdin = std::io::stdin();
+        let saved = match ERL_SYS_INITIAL_TTY_MODE.get() {
+            Some(initial) => {
+                let saved = tcgetattr(&stdin).ok();
+                let _ = tcsetattr(&stdin, OptionalActions::Now, initial);
+                saved
+            }
+            None => None,
+        };
+        do_break();
+        arinsal_sched::erts_set_break_requested(false);
+        if let Some(saved) = saved {
+            let _ = tcsetattr(&stdin, OptionalActions::Now, &saved);
+        }
+    });
 }
 
 /// Port of erts/emulator/sys/unix/sys.c (erts_replace_intr), OTP-29.1.1: Ctrl-C is disabled on
@@ -73,55 +95,49 @@ fn abort_break(code: i32) -> ! {
     unsafe { libc::_exit(code) }
 }
 
-fn break_loop(read_fd: RawFd) {
+/// The break menu: print the options and act on one choice; `c` (and the commands that
+/// only print) return to the node.
+// Port of erts/emulator/beam/break.c:571 (do_break), OTP-29.1.1.
+fn do_break() {
     const HELP: &str = "BREAK: (a)bort (A)bort with dump (c)ontinue (p)roc info (i)nfo\n       (l)oaded (v)ersion (k)ill (D)b-tables (d)istribution\n";
-    let mut buf = [0u8; 16];
+    // Port of erts/emulator/beam/break.c (do_break): clear the screen only when stdin and
+    // stdout are ttys; erts_printf adds a CR to every LF on stdout (sys.c).
+    use std::io::IsTerminal;
+    let on_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let clear = if on_tty { "\u{1b}[J" } else { "" };
+    tty_write(
+        1,
+        format!("\n{clear}{HELP}").replace('\n', "\r\n").as_bytes(),
+    );
     loop {
-        // SAFETY: buf is writable and the break read end stays open.
-        let n = unsafe { libc::read(read_fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n <= 0 {
-            continue;
+        let mut key = [0u8; 1];
+        // SAFETY: one-byte stack buffer and stdin stays open.
+        let got = unsafe { libc::read(0, key.as_mut_ptr().cast(), 1) };
+        if got <= 0 {
+            abort_break(0);
         }
-        // Port of erts/emulator/beam/break.c (do_break): clear the screen only when stdin and
-        // stdout are ttys; erts_printf adds a CR to every LF on stdout (sys.c).
-        use std::io::IsTerminal;
-        let on_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-        let clear = if on_tty { "\u{1b}[J" } else { "" };
-        tty_write(
-            1,
-            format!("\n{clear}{HELP}").replace('\n', "\r\n").as_bytes(),
-        );
-        loop {
-            let mut key = [0u8; 1];
-            // SAFETY: one-byte stack buffer and stdin stays open.
-            let got = unsafe { libc::read(0, key.as_mut_ptr().cast(), 1) };
-            if got <= 0 {
-                abort_break(0);
+        match key[0] {
+            b'a' | b'q' | b'*' => abort_break(0),
+            b'A' => {
+                tty_write(2, b"Crash dump requested by user\n");
+                abort_break(1);
             }
-            match key[0] {
-                b'a' | b'q' | b'*' => abort_break(0),
-                b'A' => {
-                    tty_write(2, b"Crash dump requested by user\n");
-                    abort_break(1);
-                }
-                b'c' => break,
-                b'v' => {
-                    tty_write(1, b"Erlang/OTP 29 [erts-17.1] [arinsal 0.0.1]\n");
-                    break;
-                }
-                b'\n' | b'\r' => continue,
-                other => {
-                    tty_write(
-                        1,
-                        format!(
-                            "Invalid option '{}'. Please enter one of the following:\n{HELP}",
-                            other as char
-                        )
-                        .as_bytes(),
-                    );
-                }
+            b'c' => return,
+            b'v' => {
+                tty_write(1, b"Erlang/OTP 29 [erts-17.1] [arinsal 0.0.1]\n");
+                return;
+            }
+            b'\n' | b'\r' => continue,
+            other => {
+                tty_write(
+                    1,
+                    format!(
+                        "Invalid option '{}'. Please enter one of the following:\n{HELP}",
+                        other as char
+                    )
+                    .as_bytes(),
+                );
             }
         }
-        BREAKING.store(false, Ordering::SeqCst);
     }
 }

@@ -286,8 +286,7 @@ impl Process {
     ) -> Result<bool, VmError> {
         let from = node.from;
         if let Payload::Message(message) = &mut node.payload {
-            let (alias, receive_traced, mut priority) =
-                (message.alias, message.receive_traced, message.is_priority());
+            let (alias, mut priority) = (message.alias, message.is_priority());
             {
                 let Some((alias_priority, prio_alias_deactivated)) =
                     self.alias_message_accepted(ctx, alias)?
@@ -301,8 +300,7 @@ impl Process {
                     priority = false;
                 }
                 let sender = from;
-                let traced = !receive_traced
-                    && crate::trace::flags(self, ctx.pid()) & crate::trace::RECEIVE != 0;
+                let traced = crate::trace::flags(self, ctx.pid()) & crate::trace::RECEIVE != 0;
                 // erl_proc_sig_queue.c:6191-6196 (a priority message) and 9464-9474 (receive
                 // tracing): the payload is decoded before the message is inserted or traced;
                 // a bad dist message is dropped.

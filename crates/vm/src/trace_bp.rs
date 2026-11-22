@@ -801,8 +801,9 @@ pub(crate) enum FinishStage {
 pub(crate) struct TraceFinish {
     /// `finish_bp.barrier` of erl_bif_trace.c.
     pub(crate) barrier: crate::code_ix::ErtsCodeBarrier,
-    pub(crate) resume_runtime: Option<&'static crate::process::Runtime>,
     pub(crate) resume_pid: arinsal_sched::Pid,
+    /// `trace_info_trap_destructor` sets its active marker false when the caller exits.
+    pub(crate) caller_exiting: bool,
     pub(crate) functions: Vec<BpFunction>,
     pub(crate) stages: std::collections::VecDeque<FinishStage>,
     /// Session whose active call counters are being collected by a trace-info barrier.
@@ -830,8 +831,8 @@ impl TraceFinish {
         ]);
         TraceFinish {
             barrier: crate::code_ix::ErtsCodeBarrier::new(),
-            resume_runtime: None,
             resume_pid: arinsal_sched::Pid::from_data(0),
+            caller_exiting: false,
             functions,
             stages,
             timem_session: None,
@@ -847,8 +848,8 @@ impl TraceFinish {
     pub(crate) fn wait(barriers: usize, result: Option<i64>) -> Self {
         TraceFinish {
             barrier: crate::code_ix::ErtsCodeBarrier::new(),
-            resume_runtime: None,
             resume_pid: arinsal_sched::Pid::from_data(0),
+            caller_exiting: false,
             functions: Vec::new(),
             stages: std::iter::repeat_n(FinishStage::Wait, barriers.saturating_sub(1)).collect(),
             timem_session: None,
@@ -864,8 +865,8 @@ impl TraceFinish {
     pub(crate) fn timem(function: BpFunction, session: u64) -> Self {
         TraceFinish {
             barrier: crate::code_ix::ErtsCodeBarrier::new(),
-            resume_runtime: None,
             resume_pid: arinsal_sched::Pid::from_data(0),
+            caller_exiting: false,
             functions: vec![function],
             stages: [
                 FinishStage::Commit,
@@ -1219,12 +1220,6 @@ pub(crate) fn with_breakpoints(process: &Process, functions: Vec<BpFunction>) ->
         .collect()
 }
 
-/// True while some runtime holds a function breakpoint; keeps untraced BIF calls on the fast path.
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn any_pattern() -> bool {
-    ACTIVE_NODES.load(Ordering::Relaxed) != 0
-}
-
 /// What `trace_info` reports about one function of one session.
 pub(crate) struct FunctionInfo {
     /// Breakpoint flags of the session restricted to the ones the key asks for.
@@ -1548,7 +1543,6 @@ pub(crate) fn breakpoint_kinds(
     breakpoint_kinds_on(
         bp_node(process),
         runtime_id(process),
-        crate::trace::return_to_enabled(process),
         debug_breakpoint_enabled(process, module, function, arity),
         module,
         function,
@@ -1567,7 +1561,6 @@ pub(crate) fn breakpoint_kinds_runtime(
     breakpoint_kinds_on(
         node,
         node_id(node),
-        crate::trace::return_to_enabled_runtime(runtime),
         debug_breakpoint_enabled_on(node_id(node), module, function, arity),
         module,
         function,
@@ -1578,13 +1571,15 @@ pub(crate) fn breakpoint_kinds_runtime(
 fn breakpoint_kinds_on(
     node: &BpNode,
     runtime: usize,
-    mut local: bool,
     debug: bool,
     module: &str,
     function: &str,
     arity: u8,
 ) -> (bool, bool) {
-    local |= debug;
+    // Only the function's GenericBp flags (and the debugger) decide what is installed; the
+    // `return_to` process flag is read when a breakpoint is hit (beam_bp.c do_call_trace,
+    // erl_trace.c erts_call_trace), never when breakpoints are installed.
+    let mut local = debug;
     let mut global = false;
     let (ix, staging) = (node.active_bp_ix(), node.staging_bp_ix());
     let install = INSTALL_VIEW.with(std::cell::Cell::get);

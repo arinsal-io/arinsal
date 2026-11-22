@@ -53,9 +53,15 @@ impl RunPort for TestPort {
     }
 }
 
-struct Idle;
+struct Idle {
+    id: u64,
+}
 
 impl Task for Idle {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.id
+    }
     type Message = ();
     type SchedulerData = ();
     fn run(
@@ -71,9 +77,13 @@ impl Task for Idle {
 }
 
 /// Burns its budget until stopped.
-struct Busy(Arc<AtomicBool>, Arc<AtomicUsize>);
+struct Busy(Arc<AtomicBool>, Arc<AtomicUsize>, u64);
 
 impl Task for Busy {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, 2);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.2
+    }
     type Message = ();
     type SchedulerData = ();
     fn run(
@@ -162,7 +172,7 @@ fn offline_run_queue_evacuates_its_ports() {
     let stop = Arc::new(AtomicBool::new(false));
     let seen = Arc::new(AtomicUsize::new(usize::MAX));
     scheduler
-        .spawn(Busy(stop.clone(), seen.clone()))
+        .spawn(Busy(stop.clone(), seen.clone(), 0))
         .expect("spawn");
     let port = TestPort::new(1, 3);
     scheduler.enqueue_port(port.clone());

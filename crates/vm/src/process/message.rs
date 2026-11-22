@@ -11,8 +11,6 @@ pub struct Message {
     /// When set, the receiver inserts this into the priority section of its
     /// private message queue (OTP 28+ priority messages).
     pub(super) priority: bool,
-    /// The port connected handshake traces receipt before unblocking the recipient.
-    pub(super) receive_traced: bool,
     /// Sent by a process without a seq_trace token (`ERL_MESSAGE_TOKEN == NIL`).
     pub(super) seq_nil: bool,
     /// The alias the message was sent through, 0 for none (checked when it is handled).
@@ -253,7 +251,6 @@ impl Message {
                 },
             )),
             priority: false,
-            receive_traced: false,
             seq_nil: false,
             alias: 0,
             combined: false,
@@ -353,7 +350,6 @@ impl Message {
             term,
             data: None,
             priority: false,
-            receive_traced: false,
             seq_nil: false,
             alias: 0,
             combined: false,
@@ -414,7 +410,6 @@ impl Message {
                 dist_ext: None,
             }))),
             priority: false,
-            receive_traced: false,
             seq_nil: false,
             alias: 0,
             combined: false,
@@ -444,11 +439,6 @@ impl Message {
     /// Mark this envelope for priority insertion at the receiver.
     pub(crate) fn with_priority(mut self) -> Self {
         self.priority = true;
-        self
-    }
-
-    pub(crate) fn with_receive_traced(mut self) -> Self {
-        self.receive_traced = true;
         self
     }
 

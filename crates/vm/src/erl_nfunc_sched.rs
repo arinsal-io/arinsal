@@ -216,6 +216,17 @@ pub(crate) fn i_is_call_nif(p: &Process) -> bool {
         && code_word(i) == arinsal_term::OP_CALL_NIF_WWW
 }
 
+/// `erts_code_to_codemfa(c_p->i)` for `c_p->i` at the trampoline of the wrapper in use: the
+/// trampoline's own `info.mfa`, which a later erts_nfunc_schedule rewrites in place.
+pub(crate) fn trampoline_codemfa(p: &Process) -> Option<*const ErtsCodeMfa> {
+    if !i_is_call_nif(p) && !i_is_call_bif(p) {
+        return None;
+    }
+    Some(std::ptr::from_ref(
+        &nfunc_trap_wrapper(p)?.get().trampoline.info.mfa,
+    ))
+}
+
 /// Whether `c_p->i` is the trampoline of the process's wrapper in use:
 /// `BeamIsOpCode(*c_p->i, op_call_bif_W)` for the dirty scheduler loop.
 pub(crate) fn i_is_call_bif(p: &Process) -> bool {

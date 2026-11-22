@@ -4,11 +4,22 @@ use super::*;
 impl Task for Process {
     type Message = Message;
     type SchedulerData = SchedulerData;
+    const COMMON_ID_OFFSET: usize =
+        std::mem::offset_of!(Process, heap) + arinsal_term::ProcessHeap::COMMON_ID_OFFSET;
+
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.heap.abi.self_pid
+    }
+
     const STATE_IN_PREFIX: bool = true;
     const STATE_WORD_OFFSET: usize = arinsal_term::ProcessHeap::STATE_OFFSET;
 
     fn state_word(&self) -> Option<&std::sync::atomic::AtomicU32> {
         Some(&self.heap.abi.state)
+    }
+
+    fn suspend_internal(&mut self) {
+        crate::suspend::suspend_self(self);
     }
 
     fn resume_internal_suspend(&mut self) -> bool {
@@ -21,10 +32,8 @@ impl Task for Process {
     }
 
     // Port of erts/emulator/beam/erl_process.c:12723-12727 (erl_create_process), OTP-29.1.1.
-    // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element: `p->common.id`), OTP-29.1.1:
-    // the process knows its own identifier from its creation on.
-    fn init_in_place(&mut self, pid: Pid) {
-        self.heap.abi.self_pid = pid.to_term().expect("valid pid").tagged_word();
+    // `p->common.id` is already written by the process table (erts_ptab_new_element).
+    fn init_in_place(&mut self, _pid: Pid) {
         self.bind_erts_prefix();
         self.inbox.init_in_place();
     }
@@ -34,7 +43,7 @@ impl Task for Process {
         let process = c_p.task();
         if process.runtime.is_some() {
             reg.registers
-                .with(|reg| crate::beam_common::copy_in_registers(process, reg));
+                .with(|reg| crate::beam_common::copy_in_registers(process, &mut reg.x_reg_array));
         }
     }
 
@@ -185,9 +194,13 @@ impl Task for Process {
     #[inline(always)]
     fn run(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData, _budget: u32, calls: &mut u32) {
         esdp.with_ctx(c_p, |process, ctx| {
-            // Port of jit/arm/process_main.cpp and jit/x86/process_main.cpp (`REDS_IN =
-            // FCALLS` after erts_schedule returns), OTP-29.1.1.
-            process.x.set_reds_in(process.heap.abi.fcalls);
+            // Port of jit/arm/process_main.cpp (`REDS_IN = FCALLS` after copy_in_registers),
+            // OTP-29.1.1: only process_main stores REDS_IN. erts_dirty_process_main
+            // (beam_common.c:179-300) never does: its DIRTY_RUNNING_SYS task runs on the
+            // switched-out process, whose saved `arg_reg` includes `def_arg_reg[5]`.
+            if ctx.scheduler_type() == arinsal_sched::SchedulerType::Normal {
+                process.x.set_reds_in(process.heap.abi.fcalls);
+            }
             // Port of erts/emulator/beam/beam_common.c (erts_dirty_process_main: `start_time`),
             // OTP-29.1.1: a dirty CPU scheduler charges the time from picking the process up.
             let dirty_start = (ctx.scheduler_type() == arinsal_sched::SchedulerType::DirtyCpu)
@@ -269,6 +282,18 @@ impl Task for Process {
 
     fn scheduler_profile_event(scheduler_id: u32, active: bool, active_schedulers: u32) {
         crate::natives::misc::profile_scheduler_event(scheduler_id, active, active_schedulers)
+    }
+
+    fn erts_check_async_ready(sched_id: usize) -> bool {
+        arinsal_drv::erts_check_async_ready(sched_id)
+    }
+
+    fn erts_async_ready_clean(sched_id: usize) -> arinsal_sched::AsyncReadyClean {
+        arinsal_drv::erts_async_ready_clean(sched_id)
+    }
+
+    fn erts_do_break_handling() {
+        crate::natives::tty::erts_do_break_handling()
     }
 
     fn take_dirty_job(
@@ -642,16 +667,6 @@ impl Process {
         ctx: &mut RunCtx<'_, crate::Process>,
         mut result: Result<RunState, VmError>,
     ) {
-        // BIF_TRAP context-switches to beam_bif_export_trap. The continuation is an export
-        // call, so the caller's CP stays on the stack and the backtrace PC is that trap. On
-        // x86 the BIF return site does it (erts_bif_prep_trap, emit_bif_nif_epilogue); only
-        // the arm Rust process_main still completes a trap through `install_export_trap`.
-        #[cfg(target_arch = "aarch64")]
-        if matches!(result, Ok(RunState::Yield))
-            && self.slice().is_some_and(|work| work.bif_trap.is_some())
-        {
-            crate::bif_traps::note_export_trap(self);
-        }
         if matches!(result, Ok(RunState::Yield | RunState::Wait))
             && let Err(error) = crate::signals::reschedule_deferred_sys_tasks(self, ctx)
         {

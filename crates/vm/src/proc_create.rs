@@ -45,11 +45,9 @@ impl ProcessStats {
     }
 }
 
-/// Number of X registers a scheduler array holds (`ERTS_X_REGS_ALLOCATED`, erl_vm.h).
-pub const ATTACHED_X_REGS: usize = 1024;
-
-/// `esdp->registers->f_reg_array` length.
-pub const ATTACHED_F_REGS: usize = 1024;
+/// Number of X registers code may use (`MAX_REG`, erl_vm.h); the scheduler array holds three
+/// more (`ERTS_X_REGS_ALLOCATED`).
+pub const MAX_REG: usize = 1024;
 
 /// Initial inline register block. A named constant is copied from read-only data; the array
 /// repeat expression compiles to a `memset_pattern16` library call, since NIL is not zero.
@@ -62,20 +60,13 @@ const NIL_REGS: [Term; 6] = [
     Term::NIL,
 ];
 
-/// X registers, in one of two representations.
+/// The saved argument registers of a switched-out process (`p->arg_reg`, `p->arity`).
 ///
-/// Owned (scheduled out): the saved arguments. The first six live in the process, like
-/// `def_arg_reg[6]` (erl_process.h:1079); a longer file is a separate block, like `arg_reg`
-/// when `max_arg_reg` exceeds `sizeof(def_arg_reg)`. The slice is `arity` registers long.
-///
-/// Attached (running): a pointer to the scheduler's single X register array
-/// (`esdp->registers->x_reg_array`), `ATTACHED_X_REGS` long. The owned storage and its
-/// `arity` are kept untouched until `detach_save` copies the live registers back, like
-/// `copy_out_registers` at schedule-out.
-///
-/// An attached file also carries the address of `esdp->registers->f_reg_array`. erts saves no
-/// float register across a scheduling point (they are dead there), so that array is the float
-/// file for the slice and nothing is copied in or out.
+/// The first six live in the process, like `def_arg_reg[6]` (erl_process.h:1079); a longer
+/// file is a separate block, like `arg_reg` when `max_arg_reg` exceeds `sizeof(def_arg_reg)`.
+/// The slice is `arity` registers long. Running code never reaches this file: it uses the
+/// scheduler's `reg` (`esdp->registers->x_reg_array`), which `copy_in_registers` fills from
+/// here at schedule-in and `copy_out_registers` saves back at schedule-out.
 pub struct ArgRegs {
     /// `p->def_arg_reg`, bound once the process sits in its block.
     def: *mut Term,
@@ -83,11 +74,6 @@ pub struct ArgRegs {
     def_owner: Option<Box<[Term; 6]>>,
     extra: Box<[Term]>,
     len: usize,
-    /// Address of the scheduler array while attached, zero otherwise. An address and not a
-    /// pointer so `Process` stays `Sync` without an `unsafe impl`.
-    attached: usize,
-    /// Address of the scheduler's float register array while attached, zero otherwise.
-    f_attached: usize,
 }
 
 impl ArgRegs {
@@ -101,8 +87,6 @@ impl ArgRegs {
                 def_owner: Some(owner),
                 extra: Box::from([]),
                 len,
-                attached: 0,
-                f_attached: 0,
             }
         } else {
             Self {
@@ -110,8 +94,6 @@ impl ArgRegs {
                 def_owner: Some(owner),
                 extra: vec![Term::NIL; len].into_boxed_slice(),
                 len,
-                attached: 0,
-                f_attached: 0,
             }
         }
     }
@@ -126,8 +108,6 @@ impl ArgRegs {
                 def_owner: None,
                 extra: Box::from([]),
                 len,
-                attached: 0,
-                f_attached: 0,
             }
         } else {
             Self {
@@ -135,8 +115,6 @@ impl ArgRegs {
                 def_owner: None,
                 extra: vec![Term::NIL; len].into_boxed_slice(),
                 len,
-                attached: 0,
-                f_attached: 0,
             }
         }
     }
@@ -155,14 +133,7 @@ impl ArgRegs {
         Self::new(0)
     }
 
-    /// True while the registers are the scheduler's array.
-    #[inline]
-    pub fn is_attached(&self) -> bool {
-        self.attached != 0
-    }
-
-    /// The saved argument count (`c_p->arity`): the length of the owned file, which an
-    /// attached file keeps until `detach_save`.
+    /// The saved argument count (`c_p->arity` at the last `copy_out_registers`).
     #[inline]
     pub fn saved_arity(&self) -> usize {
         self.len
@@ -188,42 +159,27 @@ impl ArgRegs {
         }
     }
 
-    /// Schedule-in (`copy_in_registers`): copy the `saved_arity` saved registers into
-    /// `registers.x_reg_array` and make it the X file. The saved storage and `saved_arity`
-    /// stay untouched until `detach_save`.
-    ///
-    /// # Safety
-    /// `registers` must stay alive and at the same address until the matching `detach_save`,
-    /// and nothing else may reach `registers.x_reg_array` through a reference that is live
-    /// across a use of this file.
-    pub unsafe fn attach(&mut self, registers: &mut arinsal_beamasm::SchedulerRegisters) {
-        assert!(self.attached == 0, "X registers are already attached");
-        assert!(
-            self.len <= ATTACHED_X_REGS,
-            "saved arity {} exceeds the X array",
-            self.len
-        );
+    /// Schedule-in (`copy_in_registers`): copy the `saved_arity` saved registers into `reg`
+    /// (the scheduler's `x_reg_array`). The saved file stays as it is: running code uses `reg`.
+    // Port of erts/emulator/beam/beam_common.c:336 (copy_in_registers), OTP-29.1.1.
+    pub fn copy_in(&self, reg: &mut [Term]) {
         let len = self.len;
+        assert!(len <= reg.len(), "saved arity {len} exceeds the X array");
         let saved: &[Term] = if len <= 6 {
             &self.def_regs()[..len]
         } else {
             &self.extra[..len]
         };
-        registers.x_reg_array[..len].copy_from_slice(saved);
-        self.attached = registers.x_reg_array.as_mut_ptr() as usize;
-        self.f_attached = registers.f_reg_array.as_mut_ptr() as usize;
+        reg[..len].copy_from_slice(saved);
     }
 
     /// Schedule-out (`copy_out_registers`): copy the first `arity` registers of `reg` (the
-    /// scheduler's `x_reg_array`) into the owned file, growing it past six like `arg_reg`,
-    /// record `arity`, and drop the attachment. A pure copy as erts': a second call with the
-    /// same `reg` stores the same words.
+    /// scheduler's `x_reg_array`) into the saved file, growing it past six like `arg_reg`,
+    /// and record `arity`. A pure copy as erts': a second call with the same `reg` stores the
+    /// same words.
     // Port of erts/emulator/beam/beam_common.c:306-334 (copy_out_registers), OTP-29.1.1.
     pub fn copy_out(&mut self, reg: &[Term], arity: usize) {
-        assert!(
-            arity <= ATTACHED_X_REGS && arity <= reg.len(),
-            "arity {arity} exceeds the X array"
-        );
+        assert!(arity <= reg.len(), "arity {arity} exceeds the X array");
         if arity <= 6 {
             // Only the `arity` live registers move; zero live registers is a length store.
             self.def_regs_mut()[..arity].copy_from_slice(&reg[..arity]);
@@ -236,20 +192,11 @@ impl ArgRegs {
             self.extra = block;
         }
         self.len = arity;
-        self.attached = 0;
-        self.f_attached = 0;
-    }
-
-    /// [`Self::copy_out`] from the attached array itself (`reg` = the array `attach` took).
-    pub fn detach_save(&mut self, arity: usize) {
-        assert!(self.attached != 0, "X registers are not attached");
-        let saved = self[..arity].to_vec();
-        self.copy_out(&saved, arity);
     }
 
     /// `REDS_IN` (`c_p->def_arg_reg[5]`): FCALLS at the start of the running slice. The slot
-    /// is free while the X file is attached, since `copy_in_registers` moved the saved
-    /// registers out; `copy_out_registers` overwrites it when the arity reaches six.
+    /// is free while the process runs, since `copy_in_registers` copied the saved registers
+    /// to `reg`; `copy_out_registers` overwrites it when the arity reaches six.
     // Port of erts/emulator/beam/jit/x86/process_main.cpp and jit/arm/process_main.cpp
     // (`def_arg_reg[5] = REDS_IN = FCALLS` after copy_in_registers), OTP-29.1.1.
     #[inline]
@@ -271,46 +218,10 @@ impl ArgRegs {
         raw::def_regs_mut(self.def)
     }
 
-    /// The scheduler register file the X array belongs to while attached, null otherwise.
-    /// Port of `esdp->registers` (erts reaches it through `esdp`, not `c_p`).
-    #[inline]
-    pub fn scheduler_registers(&self) -> *mut arinsal_beamasm::SchedulerRegisters {
-        if self.attached == 0 {
-            return std::ptr::null_mut();
-        }
-        arinsal_beamasm::SchedulerRegisters::from_reg(self.attached as *mut u64)
-    }
-
-    /// The scheduler's float register array while attached (`f_reg_array`, 1024 long), or
-    /// null.
-    #[inline]
-    pub fn float_ptr(&self) -> *mut f64 {
-        self.f_attached as *mut f64
-    }
-
-    /// The attached float register array, or `None` while the registers are owned.
-    #[inline]
-    pub fn attached_floats(&mut self) -> Option<&mut [f64]> {
-        if self.f_attached == 0 {
-            return None;
-        }
-        // SAFETY: `attach` took the address from the scheduler's live `f_reg_array`, which stays
-        // alive and in place until `detach_save`; `&mut self` makes this the only access to it
-        // through the process.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(self.f_attached as *mut f64, ATTACHED_F_REGS)
-        })
-    }
-
-    /// Make at least `n` registers addressable. Owned: grow, keeping the registers and
-    /// filling the new ones with `NIL`. Attached: nothing to do, the array has
-    /// `ATTACHED_X_REGS` registers.
+    /// Make at least `n` saved registers addressable: grow, keeping the registers and
+    /// filling the new ones with `NIL`.
     #[inline]
     pub fn ensure_x(&mut self, n: usize) {
-        if self.attached != 0 {
-            debug_assert!(n <= ATTACHED_X_REGS);
-            return;
-        }
         if n > self.len {
             self.grow_owned(n);
         }
@@ -367,8 +278,6 @@ impl From<Vec<Term>> for ArgRegs {
                 def_owner: Some(owner),
                 extra: Box::from([]),
                 len,
-                attached: 0,
-                f_attached: 0,
             }
         } else {
             Self {
@@ -376,8 +285,6 @@ impl From<Vec<Term>> for ArgRegs {
                 def_owner: Some(owner),
                 extra: values.into_boxed_slice(),
                 len,
-                attached: 0,
-                f_attached: 0,
             }
         }
     }
@@ -388,13 +295,6 @@ impl std::ops::Deref for ArgRegs {
 
     #[inline]
     fn deref(&self) -> &[Term] {
-        if self.attached != 0 {
-            // SAFETY: `attach` took the address from a live `[Term; ATTACHED_X_REGS]` that the
-            // scheduler keeps alive and in place until `detach_save`.
-            return unsafe {
-                std::slice::from_raw_parts(self.attached as *const Term, ATTACHED_X_REGS)
-            };
-        }
         if self.len <= 6 {
             &self.def_regs()[..self.len]
         } else {
@@ -406,13 +306,6 @@ impl std::ops::Deref for ArgRegs {
 impl std::ops::DerefMut for ArgRegs {
     #[inline]
     fn deref_mut(&mut self) -> &mut [Term] {
-        if self.attached != 0 {
-            // SAFETY: as in `deref`; `&mut self` makes this the only access to the array
-            // through the process.
-            return unsafe {
-                std::slice::from_raw_parts_mut(self.attached as *mut Term, ATTACHED_X_REGS)
-            };
-        }
         let len = self.len;
         if len <= 6 {
             &mut self.def_regs_mut()[..len]
@@ -427,7 +320,8 @@ impl std::ops::DerefMut for ArgRegs {
 pub struct Process {
     /// The first member of the process is the fixed native ABI prefix.
     pub heap: ProcessHeap,
-    /// X registers. Inline for the erts default of six (`def_arg_reg`).
+    /// Saved argument registers (`p->arg_reg`): inline for the erts default of six
+    /// (`def_arg_reg`). Only touched at a swap or while the process is switched out.
     pub x: ArgRegs,
     /// Nullable `p->psd` (`ErtsPSD *`), allocated when a non-null PSD value is first stored.
     // Port of erts/emulator/beam/erl_process.h (`Process.psd`), OTP-29.1.1.
@@ -1123,9 +1017,9 @@ struct SpawnPending {
     /// (handle_dist_spawn_reply) or under `dist->mtx` (dist_pend_spawn_exit_save_child_result,
     /// erts_dist_pend_spawn_exit_parent_setup).
     item: std::sync::OnceLock<(HeapFrag, Term)>,
-    /// `u.target.other.ptr`: the suspended exiting parent; dropping it is `erts_resume`.
+    /// `u.target.other.ptr`: the suspended exiting parent, resumed by whoever takes it.
     /// Written and taken under `dist->mtx`.
-    waiter: std::sync::Mutex<Option<arinsal_sched::ExitWaiter<crate::Process>>>,
+    waiter: std::sync::Mutex<Option<arinsal_sched::SuspendedProcess<crate::Process>>>,
 }
 
 impl std::fmt::Debug for SpawnPending {
@@ -1133,20 +1027,6 @@ impl std::fmt::Debug for SpawnPending {
         f.debug_struct("SpawnPending")
             .field("resolved", &self.item.get().is_some())
             .finish_non_exhaustive()
-    }
-}
-
-impl Drop for SpawnPending {
-    // erts_monitor_release never resumes the process `u.target.other.ptr` points to.
-    fn drop(&mut self) {
-        if let Some(waiter) = self
-            .waiter
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            waiter.cancel();
-        }
     }
 }
 
@@ -1223,8 +1103,8 @@ impl DistTarget {
     /// `mdp->u.target.other.ptr`: set (`Some`) or take (`None`) the waiting exiting parent.
     pub(crate) fn swap_waiter(
         &self,
-        waiter: Option<arinsal_sched::ExitWaiter<crate::Process>>,
-    ) -> Option<arinsal_sched::ExitWaiter<crate::Process>> {
+        waiter: Option<arinsal_sched::SuspendedProcess<crate::Process>>,
+    ) -> Option<arinsal_sched::SuspendedProcess<crate::Process>> {
         let spawn = self.spawn.as_ref()?;
         let mut slot = spawn
             .waiter
@@ -1550,20 +1430,9 @@ pub(crate) struct SliceWork {
     /// A system task woke the process while it was executing; it runs at the next scheduling
     /// point instead.
     pub(crate) sys_tasks_deferred: bool,
-    /// A process-local BIF trap waiting for its private continuation export.
-    pub(crate) bif_trap: Option<BifTrapPending>,
     /// When the dirty CPU scheduler picked the process (`start_time` of
     /// erts_dirty_process_main); the time until it schedules again is the charge.
     pub(crate) dirty_pickup: Option<std::time::Instant>,
-}
-
-impl ProcessCold {
-    /// The pending BIF trap, for a change that leaves it pending.
-    #[inline(always)]
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) fn bif_trap_mut(&mut self) -> Option<&mut BifTrapPending> {
-        self.work.bif_trap.as_mut()
-    }
 }
 
 /// Read access to the slice work through the cold part; writes go through
@@ -1581,7 +1450,6 @@ impl SliceWork {
     #[inline]
     pub(crate) fn any(&self) -> bool {
         self.timer_pause.is_some()
-            || self.bif_trap.is_some()
             || self.debug_wait_completion.is_some()
             || self.sys_tasks_deferred
             || self.profile_active
@@ -1627,7 +1495,7 @@ pub(crate) struct ProcessCold {
             reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
         )
     )]
-    pub(crate) traced_native_call: Option<(usize, usize, Vec<crate::trace::CallActions>)>,
+    pub(crate) traced_native_call: Option<TracedNativeCall>,
     /// The trace flags of the process per session as of trace epoch `.0` (erts reaches them
     /// through the process's tracer reference list, `get_tracer_ref`).
     pub(crate) trace_flags: (u64, Vec<(u64, u64)>),
@@ -1637,9 +1505,6 @@ pub(crate) struct ProcessCold {
     pub(crate) off_heap_msgq: bool,
     /// Stable snapshot and cursor for a trapped `persistent_term:get/0` call.
     pub(crate) persistent_get_all: Option<Box<PersistentGetAll>>,
-    /// Breakpoint update a trace BIF caller finishes between code barriers while it holds
-    /// the code modification permission.
-    pub(crate) trace_finish: Option<Box<crate::trace_bp::TraceFinish>>,
     /// Operand registers of `apply` calls in progress. A callee may collect before it
     /// yields back to re-execute the apply, so these stay GC roots until it returns.
     pub(crate) apply_roots: Vec<Term>,
@@ -1718,29 +1583,15 @@ pub(crate) const TAIL_APPLY: u8 = 1;
 )]
 pub(crate) const TAIL_FUN_CALL: u8 = 2;
 
-/// The resumable part of an interrupted BIF call.
-pub(crate) struct BifTrapPending {
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) caller_module: usize,
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) caller_ip: usize,
-    /// Set by a light BIF call that trapped: the scheduler still has to context-switch
-    /// (erts `context_switch_simplified`) and bind the trap to its native call site.
-    pub(crate) schedule_out: bool,
-    pub(crate) import: usize,
-    /// The continuation export named by the BIF's `BIF_TRAP` call site.
-    pub(crate) export: &'static arinsal_term::ExportEntry,
-    pub(crate) gc_was_enabled: bool,
-    /// The call's arguments, kept with the trap state like the arguments of a BIF_TRAP export:
-    /// a retry never reads them back from the X registers.
-    pub(crate) args: [Term; 4],
-    /// Number of meaningful entries in `args`.
-    pub(crate) arity: usize,
-    /// The trapped BIF's module and function: an `apply` that trapped is redone as
-    /// `apply(Module, Function, Args)` built from the trap state.
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) callee: (arinsal_term::Atom, arinsal_term::Atom),
-}
+/// A traced native BIF whose call event is out: its call site (module, ip), the trace actions
+/// its return events still need, and its own MFA, which erts keeps in the return_trace frame
+/// (beam_bp.c do_call_trace: `E[0] = make_cp(&info->mfa.module)`).
+pub(crate) type TracedNativeCall = (
+    usize,
+    usize,
+    Vec<crate::trace::CallActions>,
+    (String, String, usize),
+);
 
 /// `ERTS_STC_FLG_SYSTEM_PROC` (erl_process.h): a process spawned by `erl_spawn_system_process`
 /// (`SPO_SYSTEM_PROC`); its termination brings the node down (erl_process.c:14186).
@@ -1782,15 +1633,6 @@ impl Process {
                 arinsal_term::ptab::process_table_layout().pixdata2data(word >> 4),
             )
         })
-    }
-
-    /// The call site a pending BIF trap belongs to: the interpreter's position. The JIT flavor
-    /// has no such position (its native code never keeps one), so every site is the same one
-    /// and the trapped import alone names the call.
-    #[inline]
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) fn trap_site(&self) -> (usize, usize) {
-        (0, 0)
     }
 
     /// Where the process stands, to tell whether a call moved it: its code address (`c_p->i`).
@@ -1903,7 +1745,9 @@ impl Process {
         &mut self.heap.abi
     }
 
-    /// Push a registered native return address onto the Erlang stack.
+    /// Push a registered native return address onto the Erlang stack. Like any CP push in erts
+    /// it leaves `c_p->i`, `c_p->arity` and `c_p->current` as they are: a trapped BIF's
+    /// `beam_bif_export_trap` still reads its export from `c_p->current`.
     pub fn push_native_continuation(&mut self, address: usize) -> Result<(), &'static str> {
         if native_function_at(address).is_none() {
             return Err("native continuation is not registered");
@@ -1915,7 +1759,6 @@ impl Process {
         if !self.heap.stack_set(0, continuation) {
             return Err("process stack update failed");
         }
-        self.clear_native_resume();
         Ok(())
     }
 
@@ -2220,12 +2063,6 @@ impl Process {
         let busy = cold.work.any();
         self.set_slow(Self::SLOW_COLD, busy);
         taken
-    }
-    /// The pending BIF trap, for a change that leaves it pending.
-    #[inline(always)]
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) fn bif_trap_mut(&mut self) -> Option<&mut BifTrapPending> {
-        self.cold.as_deref_mut()?.bif_trap_mut()
     }
     /// The timer pause, for a change that leaves it in place.
     #[inline(always)]
@@ -2646,14 +2483,15 @@ impl Drop for SliceWorkMut<'_> {
 /// OTP-29.1.1: the part of process exit that is resumed after a yield.
 pub(crate) struct ExitCont {
     pub(crate) reason: arinsal_term::Term,
+    /// The `ERTS_CONTINUE_EXIT_TIMERS` phase completed its destructive BTM traversal.
+    pub(crate) timers_done: bool,
+    /// `proc_btm_rbt_yield_state_t` for a suspended timer-tree destruction.
+    pub(crate) timer_yield_state: Option<arinsal_sched::BifTimerYieldState>,
     /// Storage of the owned table whose release was interrupted (`FREE_OWNED_TABLE`).
     pub(crate) garbage: Option<arinsal_ets::Garbage>,
     /// The phases up to ERTS_CONTINUE_EXIT_DIST_MONITORS are done; the exit continues at
     /// ERTS_CONTINUE_EXIT_DIST_PEND_SPAWN_MONITORS (erl_process.c:14674), OTP-29.1.1.
     pub(crate) pend_spawn: bool,
-    /// This process, retained before its pid left the process table, for the suspend of
-    /// erts_dist_pend_spawn_exit_parent_wait (dist.c:758-790).
-    pub(crate) waiter: Option<arinsal_sched::ExitWaiter<Process>>,
     /// `pend_spawn_monitors` of `ErtsProcExitContext`: the pending-spawn origin monitors the
     /// MONITORS phase moved aside (erl_process.c erts_proc_exit_handle_monitor).
     pub(crate) pend_spawn_monitors: MonitorTree,
@@ -2720,7 +2558,6 @@ mod procdict_tests {
 pub(crate) struct ProcFlags {
     pub(crate) priority: Option<Term>,
     pub(crate) message_queue_data: Option<Term>,
-    pub(crate) sensitive: Option<Term>,
     pub(crate) priority_messages: Option<Term>,
     pub(crate) save_calls: Option<Term>,
     pub(crate) group_leader: Option<Term>,
@@ -2734,7 +2571,6 @@ impl ProcFlags {
         match name {
             "priority" => &mut self.priority,
             "message_queue_data" => &mut self.message_queue_data,
-            "sensitive" => &mut self.sensitive,
             "priority_messages" => &mut self.priority_messages,
             "save_calls" => &mut self.save_calls,
             "group_leader" => &mut self.group_leader,
@@ -2750,7 +2586,6 @@ impl ProcFlags {
         match name {
             "priority" => self.priority,
             "message_queue_data" => self.message_queue_data,
-            "sensitive" => self.sensitive,
             "priority_messages" => self.priority_messages,
             "save_calls" => self.save_calls,
             "group_leader" => self.group_leader,
@@ -2769,7 +2604,7 @@ impl ProcFlags {
 
 #[cfg(test)]
 mod arg_regs_tests {
-    use super::{ATTACHED_X_REGS, ArgRegs};
+    use super::ArgRegs;
     use arinsal_beamasm::SchedulerRegisters;
     use arinsal_term::Term;
 
@@ -2781,11 +2616,6 @@ mod arg_regs_tests {
         Box::<SchedulerRegisters>::default()
     }
 
-    fn attach(regs: &mut ArgRegs, sched: &mut SchedulerRegisters) {
-        // SAFETY: every test keeps `sched` alive and in place until it detaches or drops `regs`.
-        unsafe { regs.attach(sched) }
-    }
-
     fn owned(values: &[i64]) -> ArgRegs {
         ArgRegs::from(values.iter().map(|&n| int(n)).collect::<Vec<_>>())
     }
@@ -2793,7 +2623,6 @@ mod arg_regs_tests {
     #[test]
     fn owned_len_is_the_arity() {
         let regs = owned(&[1, 2, 3]);
-        assert!(!regs.is_attached());
         assert_eq!(regs.len(), 3);
         assert_eq!(regs.saved_arity(), 3);
         let wide = owned(&[1, 2, 3, 4, 5, 6, 7, 8]);
@@ -2802,124 +2631,83 @@ mod arg_regs_tests {
     }
 
     #[test]
-    fn attached_floats_are_the_scheduler_float_array_and_nothing_is_saved() {
-        let mut sched = registers();
-        sched.f_reg_array[5] = 2.5;
-        let mut regs = owned(&[1]);
-        assert!(regs.attached_floats().is_none());
-        assert!(regs.float_ptr().is_null());
-        attach(&mut regs, &mut sched);
-        assert_eq!(regs.float_ptr(), sched.f_reg_array.as_mut_ptr());
-        let file = regs.attached_floats().expect("attached float file");
-        assert_eq!(file.len(), super::ATTACHED_F_REGS);
-        assert_eq!(file[5], 2.5);
-        file[7] = -1.5;
-        assert_eq!(sched.f_reg_array[7], -1.5);
-        regs.detach_save(1);
-        assert!(regs.attached_floats().is_none());
-        assert!(regs.float_ptr().is_null());
-        assert_eq!(sched.f_reg_array[7], -1.5);
-    }
-
-    #[test]
-    fn attached_deref_is_the_whole_scheduler_array() {
-        let mut sched = registers();
-        sched.x_reg_array[3] = int(33);
-        let mut regs = owned(&[1, 2]);
-        attach(&mut regs, &mut sched);
-        assert!(regs.is_attached());
-        assert_eq!(regs.len(), ATTACHED_X_REGS);
-        assert_eq!(regs.saved_arity(), 2);
-        assert_eq!(regs[3], int(33));
-        regs[1000] = int(7);
-        regs.detach_save(0);
-        assert_eq!(sched.x_reg_array[1000], int(7));
-    }
-
-    #[test]
-    fn attach_copies_exactly_the_saved_registers_into_the_array() {
+    fn copy_in_copies_exactly_the_saved_registers_and_keeps_the_saved_file() {
         let mut sched = registers();
         sched.x_reg_array[0] = int(77);
         sched.x_reg_array[2] = int(78);
         sched.x_reg_array[8] = int(79);
-        let mut regs = owned(&[1, 2, 3, 4, 5, 6, 7, 8]);
-        attach(&mut regs, &mut sched);
+        let regs = owned(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        regs.copy_in(&mut sched.x_reg_array);
         assert_eq!(sched.x_reg_array[7], int(8));
         assert_eq!(sched.x_reg_array[0], int(1));
         assert_eq!(sched.x_reg_array[8], int(79));
-        regs.detach_save(0);
+        assert_eq!(regs.len(), 8);
+        sched.x_reg_array[0] = int(5);
+        assert_eq!(regs[0], int(1));
     }
 
     #[test]
-    fn attached_writes_land_in_the_array_and_detach_saves_arity_registers() {
+    fn copy_out_saves_arity_registers_of_the_array() {
         let mut sched = registers();
         let mut regs = owned(&[9]);
-        attach(&mut regs, &mut sched);
+        regs.copy_in(&mut sched.x_reg_array);
         for i in 0..4 {
-            regs[i] = int(10 + i as i64);
+            sched.x_reg_array[i] = int(10 + i as i64);
         }
-        assert_eq!(sched.x_reg_array[2], int(12));
-        regs.detach_save(3);
-        assert!(!regs.is_attached());
+        regs.copy_out(&sched.x_reg_array, 3);
         assert_eq!(regs.len(), 3);
         assert_eq!(regs.saved_arity(), 3);
         assert_eq!(&regs[..], &[int(10), int(11), int(12)]);
     }
 
     #[test]
-    fn detach_save_grows_past_the_inline_registers() {
+    fn copy_out_grows_past_the_inline_registers() {
         let mut sched = registers();
         let mut regs = owned(&[1]);
-        attach(&mut regs, &mut sched);
         for i in 0..9 {
-            regs[i] = int(100 + i as i64);
+            sched.x_reg_array[i] = int(100 + i as i64);
         }
-        regs.detach_save(9);
+        regs.copy_out(&sched.x_reg_array, 9);
         assert_eq!(regs.len(), 9);
         let expect: Vec<Term> = (0..9).map(|i| int(100 + i)).collect();
         assert_eq!(&regs[..], &expect[..]);
 
-        attach(&mut regs, &mut sched);
-        regs.detach_save(2);
+        regs.copy_in(&mut sched.x_reg_array);
+        regs.copy_out(&sched.x_reg_array, 2);
         assert_eq!(&regs[..], &expect[..2]);
-        attach(&mut regs, &mut sched);
-        regs.detach_save(7);
+        regs.copy_out(&sched.x_reg_array, 7);
         assert_eq!(&regs[..], &expect[..7]);
     }
 
     #[test]
     fn process_memory_counts_the_saved_registers_only_past_the_inline_default() {
-        let mut sched = registers();
+        let sched = registers();
         let mut regs = owned(&[1, 2, 3]);
         assert!(regs.is_def_arg_reg());
         assert_eq!(regs.arg_reg_bytes(), 0);
-        attach(&mut regs, &mut sched);
-        regs.detach_save(6);
+        regs.copy_out(&sched.x_reg_array, 6);
         assert_eq!(regs.arg_reg_bytes(), 0);
-        attach(&mut regs, &mut sched);
-        regs.detach_save(9);
+        regs.copy_out(&sched.x_reg_array, 9);
         assert!(!regs.is_def_arg_reg());
         assert_eq!(regs.arg_reg_bytes(), 9 * std::mem::size_of::<Term>());
-        attach(&mut regs, &mut sched);
-        regs.detach_save(2);
+        regs.copy_out(&sched.x_reg_array, 2);
         assert!(!regs.is_def_arg_reg());
         assert_eq!(regs.arg_reg_bytes(), 2 * std::mem::size_of::<Term>());
     }
 
     #[test]
-    fn detach_save_is_isolated_from_later_array_changes() {
+    fn copy_out_is_isolated_from_later_array_changes() {
         let mut sched = registers();
         let mut regs = owned(&[]);
-        attach(&mut regs, &mut sched);
-        regs[0] = int(1);
-        regs[1] = int(2);
-        regs.detach_save(2);
+        sched.x_reg_array[0] = int(1);
+        sched.x_reg_array[1] = int(2);
+        regs.copy_out(&sched.x_reg_array, 2);
         sched.x_reg_array[0] = int(99);
         assert_eq!(&regs[..], &[int(1), int(2)]);
     }
 
     #[test]
-    fn ensure_x_grows_an_owned_file_and_keeps_registers() {
+    fn ensure_x_grows_the_saved_file_and_keeps_registers() {
         let mut regs = owned(&[1, 2]);
         regs.ensure_x(1);
         assert_eq!(regs.len(), 2);
@@ -2942,36 +2730,16 @@ mod arg_regs_tests {
     fn ensure_x_after_a_smaller_save_does_not_resurrect_stale_registers() {
         let mut sched = registers();
         let mut regs = owned(&[]);
-        attach(&mut regs, &mut sched);
         for i in 0..8 {
-            regs[i] = int(50 + i as i64);
+            sched.x_reg_array[i] = int(50 + i as i64);
         }
-        regs.detach_save(8);
-        attach(&mut regs, &mut sched);
-        regs.detach_save(2);
+        regs.copy_out(&sched.x_reg_array, 8);
+        regs.copy_out(&sched.x_reg_array, 2);
         regs.ensure_x(4);
         assert_eq!(&regs[..], &[int(50), int(51), Term::NIL, Term::NIL]);
         regs.ensure_x(8);
         assert_eq!(regs.len(), 8);
         assert_eq!(&regs[2..], &[Term::NIL; 6]);
-    }
-
-    #[test]
-    fn ensure_x_is_a_no_op_while_attached() {
-        let mut sched = registers();
-        let mut regs = owned(&[1]);
-        attach(&mut regs, &mut sched);
-        regs.ensure_x(500);
-        assert_eq!(regs.len(), ATTACHED_X_REGS);
-        assert_eq!(regs.saved_arity(), 1);
-        regs.detach_save(1);
-        assert_eq!(regs.len(), 1);
-    }
-
-    #[test]
-    #[should_panic(expected = "not attached")]
-    fn detach_without_attach_panics() {
-        owned(&[1]).detach_save(1);
     }
 }
 
@@ -3159,13 +2927,9 @@ mod layout_report {
         }
         field!("hibernate", Option<crate::process::HibernateCont>);
         field!("max_heap", crate::process::MaxHeap);
-        field!(
-            "traced_native_call",
-            Option<(usize, usize, Vec<crate::trace::CallActions>)>
-        );
+        field!("traced_native_call", Option<TracedNativeCall>);
         field!("trace_flags", (u64, Vec<(u64, u64)>));
         field!("timer_pause", Option<crate::process::TimerPause>);
-        field!("bif_trap", Option<BifTrapPending>);
         field!("dirty_gc", Option<DirtyGc>);
         field!("flags", ProcFlags);
         field!("btreeset", std::collections::BTreeSet<u64>);

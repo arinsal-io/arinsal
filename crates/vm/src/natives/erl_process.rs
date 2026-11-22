@@ -356,7 +356,8 @@ pub(crate) fn erl_create_process(
     )?;
     let pid = spawned.pid();
     let pid_term = pid.to_term().ok_or(CreateError::SystemLimit)?;
-    if crate::trace::spawn_interested(parent, parent_pid) {
+    crate::trace::erl_create_process_tracer_refs(parent, parent_pid, pid, so.link);
+    if crate::trace::spawn_interested(parent, parent_pid, pid) {
         trace_spawn(parent, reg, pid, (module, function, args), so.link)?;
     }
     let mut seq_reply_token = None;

@@ -281,9 +281,18 @@ fn interest(events: u32) -> io::Result<Option<Interest>> {
     })
 }
 
-/// Install the receiver of fallback events; the select thread starts with the first fd.
-pub(crate) fn erts_poll_fallback_sink(sink: fn(RawFd, u32)) {
-    fallback::SINK.get_or_init(|| sink);
+/// `erts_poll_wait` on the fallback pollset: wait up to `timeout` (`None` waits for an event
+/// or an interrupt) and return the ready descriptors with their events. Called by the
+/// standard aux thread, which sleeps in it.
+// Port of erts/emulator/sys/common/erl_poll.c (erts_poll_wait_flbk), OTP-29.1.1.
+pub(crate) fn erts_poll_wait_flbk(timeout: Option<Duration>) -> Vec<(RawFd, u32)> {
+    fallback::wait(timeout)
+}
+
+/// Interrupt the thread waiting in [`erts_poll_wait_flbk`].
+// Port of erts/emulator/sys/common/erl_poll.c (erts_poll_interrupt_flbk), OTP-29.1.1.
+pub(crate) fn erts_poll_interrupt_flbk() {
+    fallback::interrupt();
 }
 
 /// `erts_poll_info` `memory_size` of the nkp/poll fallback set.
@@ -309,11 +318,9 @@ mod fallback {
     use std::os::fd::{IntoRawFd, RawFd};
     use std::ptr;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
-    pub(super) static SINK: OnceLock<fn(RawFd, u32)> = OnceLock::new();
     static SET: OnceLock<Box<FallbackSet>> = OnceLock::new();
-    static STARTED: AtomicBool = AtomicBool::new(false);
 
     const ERTS_POLL_FD_FLG_INURQ: u16 = 1;
     const ERTS_POLL_FD_FLG_RST: u16 = 2;
@@ -321,14 +328,7 @@ mod fallback {
     const ERTS_FD_TABLE_EXP_THRESHOLD: i32 = 2048 * 1024;
 
     fn set() -> &'static FallbackSet {
-        let set = SET.get_or_init(create);
-        if !STARTED.swap(true, Ordering::SeqCst) {
-            let spawned = std::thread::Builder::new()
-                .name("arinsal-poll-fallback".into())
-                .spawn(run);
-            spawned.expect("start fallback poll thread");
-        }
-        set
+        SET.get_or_init(create)
     }
 
     fn create() -> Box<FallbackSet> {
@@ -721,31 +721,36 @@ mod fallback {
         ps(set).next_poll_fds_ix = i;
     }
 
-    fn run() {
-        let set = SET.get().expect("fallback poll set");
-        loop {
-            let mut ready = Vec::new();
-            lock(set);
-            if ps(set).have_update_requests.load(Ordering::Relaxed) != 0 {
-                handle_update_requests(set, &mut ready);
-            }
-            let fds = ps(set).poll_fds;
-            let nfds = ps(set).no_poll_fds.max(0) as libc::nfds_t;
-            unlock(set);
-            let n = raw::poll(fds, nfds, -1);
-            if n < 0 {
-                std::thread::sleep(std::time::Duration::from_millis(2));
-                continue;
-            }
+    // Port of erts_poll_wait (poll) in erts/emulator/sys/common/erl_poll.c, OTP-29.1.1:
+    // apply queued updates, poll(2), then collect the results; an interrupted poll returns
+    // no events and the caller (the aux thread loop) checks its work and polls again.
+    pub(super) fn wait(timeout: Option<std::time::Duration>) -> Vec<(RawFd, u32)> {
+        let set = set();
+        let mut ready = Vec::new();
+        lock(set);
+        if ps(set).have_update_requests.load(Ordering::Relaxed) != 0 {
+            handle_update_requests(set, &mut ready);
+        }
+        let fds = ps(set).poll_fds;
+        let nfds = ps(set).no_poll_fds.max(0) as libc::nfds_t;
+        unlock(set);
+        let timeout = timeout.map_or(-1, |t| i32::try_from(t.as_millis()).unwrap_or(i32::MAX));
+        if raw::poll(fds, nfds, timeout) > 0 {
             lock(set);
             save_result(set, &mut ready);
             unlock(set);
-            for (fd, events) in ready {
-                if let Some(sink) = SINK.get() {
-                    sink(fd, events);
-                }
-            }
         }
+        ready
+    }
+
+    // Port of erts_poll_interrupt (poll) in erts/emulator/sys/common/erl_poll.c, OTP-29.1.1:
+    // write to the wakeup pipe.
+    pub(super) fn interrupt() {
+        let set = set();
+        lock(set);
+        let wake = ps(set).wake_fds[1];
+        unlock(set);
+        raw::wake_write(wake);
     }
 
     // Port of erts_poll_info in erts/emulator/sys/common/erl_poll.c, OTP-29.1.1.

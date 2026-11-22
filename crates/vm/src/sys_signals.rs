@@ -118,7 +118,7 @@ pub(super) fn dispatch_signal(runtime: &'static Runtime, signum: i32) -> bool {
         return true;
     }
     if signum == libc::SIGINT {
-        crate::natives::tty::request_break();
+        crate::natives::tty::break_requested();
     } else if let Some(name) = signum_to_signal_name(signum) {
         signal_notify_requested(runtime, name);
     } else {

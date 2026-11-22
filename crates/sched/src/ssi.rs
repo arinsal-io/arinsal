@@ -31,15 +31,25 @@ pub(crate) struct ErtsSchedulerSleepInfo {
     /// `ssi->event`: the erts_tse the scheduler sleeps on.
     pub(crate) event: ThreadEvent,
     pub(crate) aux_work: AtomicU32,
+    /// `erts_check_io_interrupt(ssi->psi, 1)`: interrupt the pollset this thread poll-sleeps
+    /// in (the scheduler pollset for a normal scheduler, the fallback pollset for the standard
+    /// aux thread; never called for a thread that only TSE-sleeps).
+    psi: fn(),
 }
 
 impl ErtsSchedulerSleepInfo {
-    pub(crate) fn new(flags: u32) -> Self {
+    pub(crate) fn new(flags: u32, psi: fn()) -> Self {
         Self {
             flags: AtomicU32::new(flags),
             event: ThreadEvent::new(),
             aux_work: AtomicU32::new(0),
+            psi,
         }
+    }
+
+    /// `erts_check_io_interrupt(ssi->psi, 1)`.
+    pub(crate) fn erts_check_io_interrupt(&self) {
+        (self.psi)()
     }
 
     /// Whether the scheduler published that it is about to sleep or sleeps.

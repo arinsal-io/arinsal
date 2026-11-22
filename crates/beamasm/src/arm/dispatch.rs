@@ -46,6 +46,7 @@ pub struct DispatchFragments {
     call_nif_yield_helper_offset: usize,
     call_bif_shared_offset: usize,
     dispatch_bif_offset: usize,
+    bif_export_trap_offset: usize,
 }
 
 /// C functions called by the comparison fragments (`eq`, `erts_cmp_atoms`, `erts_cmp_compound`).
@@ -265,6 +266,7 @@ impl DispatchFragments {
         let eq_exact_list = code.new_label();
         let arith_compare = code.new_label();
         let bif_element_guard = code.new_label();
+        let bif_export_trap = code.new_label();
         let nif = NifFragmentLabels {
             call_nif_early: code.new_label(),
             call_nif_shared: code.new_label(),
@@ -279,6 +281,7 @@ impl DispatchFragments {
             &mut code,
             export_helper,
             call_error_handler,
+            erts_generic_breakpoint,
             nif.call_bif_shared,
             raise_exception,
         )
@@ -386,6 +389,10 @@ impl DispatchFragments {
             .map_err(|_| ExecError::InvalidSize("dispatch fragment"))?;
         emit_bif_element_guard_shared(&mut code)
             .map_err(|_| ExecError::InvalidSize("bif_element fragment"))?;
+        code.bind(bif_export_trap)
+            .map_err(|_| ExecError::InvalidSize("dispatch fragment"))?;
+        emit_bif_export_trap(&mut code)
+            .map_err(|_| ExecError::InvalidSize("bif_export_trap fragment"))?;
         let (words, labels) = code
             .finish_with_labels()
             .map_err(|_| ExecError::InvalidSize("dispatch fragment"))?;
@@ -449,7 +456,14 @@ impl DispatchFragments {
             call_nif_yield_helper_offset: labels[&nif.call_nif_yield_helper],
             call_bif_shared_offset: labels[&nif.call_bif_shared],
             dispatch_bif_offset: labels[&nif.dispatch_bif],
+            bif_export_trap_offset: labels[&bif_export_trap],
         })
+    }
+
+    /// `beam_bif_export_trap`: where `ERTS_BIF_PREP_TRAP` leaves `c_p->i`. Entered on
+    /// schedule-in with the trapping call's CP on top of the stack.
+    pub fn bif_export_trap(&self) -> usize {
+        self.memory.ptr_at(self.bif_export_trap_offset) as usize
     }
 
     /// Shared export-entry trampoline address.
@@ -967,10 +981,31 @@ fn emit_export_fragment(
     code: &mut CodeBuffer,
     helper: usize,
     error_handler_helper: usize,
+    generic_breakpoint: usize,
     call_bif_shared: arinsal_a64::buf::Label,
     raise_exception: arinsal_a64::buf::Label,
 ) -> Result<(), BufferError> {
     let interpreted = code.new_label();
+    // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:166-173 (emit_export_trampoline),
+    // OTP-29.1.1: the generic breakpoint is tested first, as it is the one most likely hit in
+    // a loop; a traced export (a traced BIF included, via call_light_bif_shared's `trace`
+    // label) enters `generic_bp_global`.
+    let generic_bp_global = code.new_label();
+    if generic_breakpoint != 0 {
+        code.emit(|encoder| {
+            encoder.ldr_uoff(
+                Gpr::x(9),
+                Gpr::x(0),
+                arinsal_term::EXPORT_TRAMPOLINE_OP_OFFSET,
+            )?;
+            encoder.cmp_imm(
+                Gpr::x(9),
+                arinsal_term::OP_I_GENERIC_BREAKPOINT as u16,
+                false,
+            )
+        })?;
+        code.b_cond(Cond::Eq, generic_bp_global)?;
+    }
     if error_handler_helper != 0 {
         // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:157-232
         // (emit_export_trampoline, `error_handler`), OTP-29.1.1: a stub calls
@@ -1124,6 +1159,38 @@ fn emit_export_fragment(
         encoder.mov_const(Gpr::x(17), arinsal_enter_native_return as *const () as u64)?;
         encoder.br(Gpr::x(17))
     })?;
+    // Port of erts/emulator/beam/jit/arm/instr_trace.cpp:35-58 (emit_generic_bp_global),
+    // OTP-29.1.1: enter an Erlang frame so the stack looks like a local breakpoint's, call
+    // `erts_generic_breakpoint(c_p, &ep->info, reg)`, leave the Erlang frame (it may be the
+    // return_trace frame erts_generic_breakpoint pushed, not ours) and tail-jump to the
+    // address it returned (`trampoline.breakpoint.address`).
+    code.bind(generic_bp_global)?;
+    if generic_breakpoint != 0 {
+        const UPDATE: Update = Update::HEAP_ALLOC
+            .union(Update::REDUCTIONS)
+            .union(Update::X_REGS);
+        code.emit(|encoder| {
+            encoder.str_pre(Gpr::x(30), Gpr::x(20), -8)?;
+            encoder.add_imm(
+                Gpr::x(1),
+                Gpr::x(0),
+                arinsal_term::EXPORT_INFO_OFFSET as u16,
+                false,
+            )
+        })?;
+        emit_enter_runtime(code, 6, UPDATE)?;
+        code.emit(|encoder| {
+            encoder.mov_reg(Gpr::x(0), Gpr::x(21))?;
+            crate::arm::beam_asm::load_x_reg_array(encoder, Gpr::x(2))?;
+            encoder.mov_const(Gpr::x(17), generic_breakpoint as u64)?;
+            encoder.blr(Gpr::x(17))
+        })?;
+        emit_leave_runtime(code, 6, UPDATE)?;
+        code.emit(|encoder| {
+            encoder.ldr_post(Gpr::x(30), Gpr::x(20), 8)?;
+            encoder.br(Gpr::x(0))
+        })?;
+    }
     Ok(())
 }
 
@@ -1677,6 +1744,25 @@ fn emit_breakpoint_shared(
         encoder.mov_const(Gpr::x(3), 0)?;
         encoder.mov_const(Gpr::x(17), runtime.raise_exception_shared as u64)?;
         encoder.br(Gpr::x(17))
+    })
+}
+
+/// `bif_export_trap`: calls the export `c_p->current` points into, as a `call_ext` would, with
+/// the CP the trapping BIF call left on the stack popped into LR. The callee's prologue pushes
+/// it back, so the frame is the one the trapping call had.
+// Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:136-155 (emit_bif_export_trap),
+// OTP-29.1.1.
+fn emit_bif_export_trap(code: &mut CodeBuffer) -> Result<(), BufferError> {
+    const ARG1: Gpr = Gpr::x(0);
+    const ACTIVE_CODE_IX: Gpr = Gpr::x(24);
+    code.emit(|encoder| {
+        encoder.ldr_uoff(ARG1, Gpr::x(21), process::CURRENT as u32)?;
+        encoder.sub_imm(ARG1, ARG1, arinsal_term::EXPORT_MFA_OFFSET as u16, false)?;
+        // emit_leave_erlang_frame.
+        encoder.ldr_post(Gpr::x(30), Gpr::x(20), 8)?;
+        // branch(emit_setup_dispatchable_call(ARG1)): `addresses[active_code_ix]`.
+        encoder.ldr_regoff(Gpr::x(8), ARG1, ACTIVE_CODE_IX, 3)?;
+        encoder.br(Gpr::x(8))
     })
 }
 

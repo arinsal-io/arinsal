@@ -1,11 +1,4 @@
-//! Scheduler-path prim_tty checks against OTP 29.1.1.
-//!
-//! Exported calls (`isatty/1`, `sizeof_wchar/0`, `wcswidth/1`, `window_size/1`,
-//! `unicode/1`, termcap wrappers) run on both sides. `tty_create`, `tty_init`,
-//! `tty_select`, `write_nif`, and `read_nif` are not exported; erts reaches them
-//! from inside `prim_tty`. Those are invoked here on the scheduler and compared
-//! to the bytes, error terms, and `{select, _, _, ready_input}` shape erts
-//! produces through the exported wrappers.
+//! Public `prim_tty` API checks against OTP 29.1.1.
 
 use std::fs;
 use std::io::Write;
@@ -15,7 +8,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use arinsal_difftest::RefErl;
 use arinsal_etf::{OwnedTerm, decode};
 
 static STDIO: Mutex<()> = Mutex::new(());
@@ -27,9 +19,9 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 
 const SOURCE: &str = r#"
 -module(tty_diff).
--export([pipes/0, window/0, init_modes/0, create/0, write_ok/1, write_big/1,
-         select_read/0, chars/0, locale/0, termcap/0, bad/0, closed/0,
-         encoding/0, plain_bifs/0]).
+-export([pipes/0, window/0, init_raw/0, init_cooked/0, init_disabled/0,
+         write_ok/0, write_big/0, select_read/0, chars/0, termcap/0,
+         bad/0, closed/0, plain_bifs/0]).
 plain_bifs() ->
     F = fun(M, Fun, Args) -> apply(M, Fun, Args) end,
     [a, b] = F(erlang, '++', [[a], [b]]),
@@ -41,43 +33,67 @@ pipes() ->
     ok = prim_tty:load(),
     {prim_tty:isatty(stdin), prim_tty:isatty(stdout), prim_tty:isatty(stderr)}.
 window() ->
-    {ok, T} = prim_tty:tty_create(stdout),
-    prim_tty:tty_window_size(T).
-init_modes() ->
-    {ok, T} = prim_tty:tty_create(stdout),
-    {prim_tty:tty_init(T, #{input => raw}),
-     prim_tty:tty_init(T, #{input => cooked}),
-     prim_tty:tty_init(T, #{input => false}),
-     try prim_tty:tty_init(T, #{}) catch error:R1 -> {error, R1} end,
-     try prim_tty:tty_init(not_a_tty, #{input => cooked}) catch error:R2 -> {error, R2} end}.
-create() ->
-    {ok, T} = prim_tty:tty_create(stdout),
-    T.
-write_ok(T) ->
-    prim_tty:write_nif(T, [<<"a">>, 10, <<"b\n">>]).
-write_big(T) ->
-    prim_tty:write_nif(T, [binary:copy(<<16#5a>>, 131072)]).
+    ok = prim_tty:load(),
+    register(tty_parent, self()),
+    State = prim_tty:init(#{input => disabled, output => raw}),
+    prim_tty:window_size(State).
+init_raw() ->
+    ok = prim_tty:load(),
+    register(tty_parent, self()),
+    try prim_tty:init(#{input => raw, output => raw}) of
+        State -> {ok, prim_tty:unicode(State), prim_tty:output_mode(State)}
+    catch error:Reason -> {error, Reason}
+    end.
+init_cooked() ->
+    ok = prim_tty:load(),
+    register(tty_parent, self()),
+    State = prim_tty:init(#{input => cooked, output => raw}),
+    {ok, prim_tty:unicode(State), prim_tty:output_mode(State),
+     maps:get(read, prim_tty:handles(State)) =/= undefined}.
+init_disabled() ->
+    ok = prim_tty:load(),
+    register(tty_parent, self()),
+    State = prim_tty:init(#{input => disabled, output => raw}),
+    {ok, prim_tty:unicode(State), prim_tty:output_mode(State),
+     maps:get(read, prim_tty:handles(State)) =:= undefined}.
+write_ok() ->
+    ok = prim_tty:load(),
+    register(tty_parent, self()),
+    State = prim_tty:init(#{input => disabled, output => raw}),
+    write_complete(State, [<<"a">>, 10, <<"b\n">>]).
+write_big() ->
+    ok = prim_tty:load(),
+    register(tty_parent, self()),
+    State = prim_tty:init(#{input => disabled, output => raw}),
+    write_complete(State, [binary:copy(<<16#5a>>, 131072)]).
+write_complete(State, Chars) ->
+    #{write := WriterRef} = prim_tty:handles(State),
+    {ok, _MonitorRef} = prim_tty:write(State, Chars, self()),
+    receive
+        {WriterRef, ok} -> ok
+    after 10000 -> timeout
+    end.
 select_read() ->
-    {ok, T} = prim_tty:tty_create(stdout),
-    Ref = make_ref(),
-    ok = prim_tty:tty_select(T, Ref),
-    Shape = receive
-        {select, Tty, R, ready_input} -> {select, Tty =:= T, R =:= Ref, ready_input}
+    ok = prim_tty:load(),
+    register(tty_parent, self()),
+    State = prim_tty:init(#{input => cooked, output => raw}),
+    #{read := ReaderRef} = prim_tty:handles(State),
+    ok = prim_tty:read(State),
+    receive
+        {ReaderRef, {data, Bin}} -> {ok, Bin}
     after 3000 -> timeout
-    end,
-    {Shape, prim_tty:read_nif(T, Ref, 64)}.
+    end.
 chars() ->
-    _ = prim_tty:setlocale(stdin),
+    ok = prim_tty:load(),
+    register(tty_parent, self()),
+    State = prim_tty:init(#{input => disabled, output => raw}),
     {prim_tty:sizeof_wchar(),
-     [prim_tty:wcswidth(<<C:32/native-signed>>) || C <- [65, 10, 16#1F600, 0]],
-     [prim_tty:wcwidth(C) || C <- [65, 10, 16#1F600]],
-     [prim_tty:isprint(C) || C <- [0, 10, 32, 65, 127, 255]]}.
-locale() ->
-    prim_tty:setlocale(stdin).
-encoding() ->
-    prim_tty:tty_encoding(stdin).
+     [prim_tty:wcswidth(Text) || Text <- [<<"A">>, <<"\n">>, <<"😀">>]],
+     prim_tty:unicode(State)}.
 termcap() ->
-    ok = prim_tty:setupterm_nif(),
+    ok = prim_tty:load(),
+    register(tty_parent, self()),
+    _State = prim_tty:init(#{input => disabled, output => raw}),
     Nums = [prim_tty:tigetnum(C) || C <- ["co", "li", "zz"]],
     Flags = [prim_tty:tigetflag(C) || C <- ["am", "xn", "zz"]],
     Strs = [prim_tty:tigetstr(C) || C <- ["clear", "cup"]],
@@ -86,17 +102,18 @@ termcap() ->
     {Nums, Flags, Strs, Puts, Info}.
 bad() ->
     {try prim_tty:isatty(other) catch error:R1 -> {error, R1} end,
-     try prim_tty:tty_create(stdin) catch error:R2 -> {error, R2} end,
-     try prim_tty:tty_select(x, x) catch error:R3 -> {error, R3} end,
-     try prim_tty:write_nif(x, <<"a">>) catch error:R4 -> {error, R4} end,
-     try prim_tty:read_nif(x, x, 1) catch error:R5 -> {error, R5} end,
-     try prim_tty:tty_window_size(x) catch error:R6 -> {error, R6} end,
-     try prim_tty:tty_is_open(x, stdin) catch error:R7 -> {error, R7} end,
-     try prim_tty:wcwidth(not_int) catch error:R8 -> {error, R8} end,
-     try prim_tty:isprint(not_int) catch error:R9 -> {error, R9} end}.
+     try prim_tty:wcswidth(not_binary) catch error:R2 -> {error, R2} end,
+     try prim_tty:tty_is_open(x, stdin) catch error:R3 -> {error, R3} end}.
 closed() ->
-    {ok, T} = prim_tty:tty_create(stdout),
-    prim_tty:read_nif(T, make_ref(), 8).
+    ok = prim_tty:load(),
+    register(tty_parent, self()),
+    State = prim_tty:init(#{input => cooked, output => raw}),
+    #{read := ReaderRef} = prim_tty:handles(State),
+    ok = prim_tty:read(State),
+    receive
+        {ReaderRef, eof} -> eof
+    after 3000 -> timeout
+    end.
 "#;
 
 fn beam() -> &'static [u8] {
@@ -110,7 +127,9 @@ fn beam() -> &'static [u8] {
         fs::create_dir_all(&dir).unwrap();
         let source = dir.join("tty_diff.erl");
         fs::write(&source, SOURCE).unwrap();
-        let output = Command::new("erlc")
+        let output = Command::new("timeout")
+            .arg("30")
+            .arg("erlc")
             .arg("-o")
             .arg(&dir)
             .arg(&source)
@@ -126,23 +145,13 @@ fn beam() -> &'static [u8] {
 }
 
 fn scheduled(function: &str) -> OwnedTerm {
-    scheduled_args(function, &[])
-}
-
-fn scheduled_args(function: &str, args: &[arinsal_term::Term]) -> OwnedTerm {
     // erlc runs before the node boots: the node ignores SIGCHLD (erts sys.c).
     let beam = beam();
     let mut vm = crate::common::node();
     vm.load_bytes(beam).unwrap();
-    vm.eval_scheduled("tty_diff", function, args, 1)
+    vm.eval_scheduled("tty_diff", function, &[], 1)
         .unwrap_or_else(|error| panic!("{function}: {error}"))
         .term
-}
-
-fn call_with(function: &str, arg: &OwnedTerm) -> OwnedTerm {
-    let mut heap = arinsal_term::VecHeap::new();
-    let term = arinsal_term::from_owned(arg, &mut heap).expect("tty term");
-    scheduled_args(function, &[term])
 }
 
 struct SavedFd {
@@ -202,8 +211,8 @@ fn erl_term(stdin: &[u8], body: &str) -> OwnedTerm {
         "R = ({body}), ok = file:write_file(\"{}\", term_to_binary(R)), halt().",
         path.display()
     );
-    let mut child = Command::new("erl")
-        .args(["-noshell", "-noinput", "-eval", &eval])
+    let mut child = Command::new("timeout")
+        .args(["30", "erl", "-noshell", "-noinput", "-eval", &eval])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -224,8 +233,8 @@ fn erl_term(stdin: &[u8], body: &str) -> OwnedTerm {
 }
 
 fn erl_stdout(stdin: &[u8], body: &str) -> Vec<u8> {
-    let mut child = Command::new("erl")
-        .args(["-noshell", "-noinput", "-eval", body])
+    let mut child = Command::new("timeout")
+        .args(["30", "erl", "-noshell", "-noinput", "-eval", body])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -240,17 +249,6 @@ fn erl_stdout(stdin: &[u8], body: &str) -> Vec<u8> {
         String::from_utf8_lossy(&output.stderr)
     );
     output.stdout
-}
-
-fn discard_ready(fd: RawFd) {
-    let mut buf = [0u8; 256];
-    loop {
-        // SAFETY: buf is writable and fd is the nonblocking pipe read end.
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n <= 0 {
-            break;
-        }
-    }
 }
 
 fn read_available(fd: RawFd, exact: usize) -> Vec<u8> {
@@ -287,10 +285,14 @@ fn read_available(fd: RawFd, exact: usize) -> Vec<u8> {
 #[test]
 fn plain_bifs_run_on_the_scheduler() {
     let _lock = stdio();
+    let expected = erl_term(
+        &[],
+        "begin F = fun(M, Fun, Args) -> apply(M, Fun, Args) end, [a, b] = F(erlang, '++', [[a], [b]]), \"abc\" = F(erlang, atom_to_list, [abc]), abc = F(erlang, list_to_atom, [\"abc\"]), [a, b] = [a] ++ [b], ok end",
+    );
     beam();
     drop(crate::common::node());
     let result = scheduled("plain_bifs");
-    similar_asserts::assert_eq!(result, atom("ok"));
+    similar_asserts::assert_eq!(result, expected);
 }
 
 #[test]
@@ -301,8 +303,8 @@ fn isatty_on_pipes_matches_erl() {
         "R = begin ok = prim_tty:load(), {{prim_tty:isatty(stdin), prim_tty:isatty(stdout), prim_tty:isatty(stderr)}} end, ok = file:write_file(\"{}\", term_to_binary(R)), halt().",
         path.display()
     );
-    let output = Command::new("erl")
-        .args(["-noshell", "-noinput", "-eval", &eval])
+    let output = Command::new("timeout")
+        .args(["30", "erl", "-noshell", "-noinput", "-eval", &eval])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -344,33 +346,48 @@ fn window_size_error_on_non_tty_matches_erl() {
 }
 
 #[test]
-fn tty_init_on_pipe_matches_erts_non_tty_rules() {
+fn tty_init_raw_on_pipe_matches_erts() {
     let _lock = stdio();
-    let enotsup = erl_term(
+    let expected = erl_term(
         &[],
-        "begin ok = prim_tty:load(), register(tty_parent, self()), S = prim_tty:init(#{input => disabled, output => raw}), prim_tty:window_size(S) end",
-    );
-    let ok = erl_term(&[], "ok");
-    let badarg = erl_term(
-        &[],
-        "begin ok = prim_tty:load(), try prim_tty:isatty(other) catch error:Reason -> {error, Reason} end end",
+        "begin ok = prim_tty:load(), register(tty_parent, self()), try S = prim_tty:init(#{input => raw, output => raw}), {ok, prim_tty:unicode(S), prim_tty:output_mode(S)} catch error:Reason -> {error, Reason} end end",
     );
     let (_read, write) = pipe();
     let actual = {
         let _saved = redirect(1, write.as_raw_fd());
-        scheduled("init_modes")
+        scheduled("init_raw")
     };
-    similar_asserts::assert_eq!(
-        actual,
-        OwnedTerm::Tuple(vec![
-            enotsup.clone(),
-            ok.clone(),
-            ok,
-            badarg.clone(),
-            badarg,
-        ])
+    similar_asserts::assert_eq!(actual, expected);
+}
+
+#[test]
+fn tty_init_cooked_on_pipe_matches_erts() {
+    let _lock = stdio();
+    let expected = erl_term(
+        &[],
+        "begin ok = prim_tty:load(), register(tty_parent, self()), S = prim_tty:init(#{input => cooked, output => raw}), {ok, prim_tty:unicode(S), prim_tty:output_mode(S), maps:get(read, prim_tty:handles(S)) =/= undefined} end",
     );
-    similar_asserts::assert_eq!(enotsup, tuple(&atom("error"), &atom("enotsup")));
+    let (_read, write) = pipe();
+    let actual = {
+        let _saved = redirect(1, write.as_raw_fd());
+        scheduled("init_cooked")
+    };
+    similar_asserts::assert_eq!(actual, expected);
+}
+
+#[test]
+fn tty_init_disabled_on_pipe_matches_erts() {
+    let _lock = stdio();
+    let expected = erl_term(
+        &[],
+        "begin ok = prim_tty:load(), register(tty_parent, self()), S = prim_tty:init(#{input => disabled, output => raw}), {ok, prim_tty:unicode(S), prim_tty:output_mode(S), maps:get(read, prim_tty:handles(S)) =:= undefined} end",
+    );
+    let (_read, write) = pipe();
+    let actual = {
+        let _saved = redirect(1, write.as_raw_fd());
+        scheduled("init_disabled")
+    };
+    similar_asserts::assert_eq!(actual, expected);
 }
 
 #[test]
@@ -378,19 +395,16 @@ fn write_iodata_to_a_pipe_matches_erl_bytes() {
     let _lock = stdio();
     let expected_bytes = erl_stdout(
         &[],
-        "ok = prim_tty:load(), register(tty_parent, self()), S = prim_tty:init(#{input => disabled, output => raw}), prim_tty:write(S, [<<\"a\">>, 10, <<\"b\\n\">>]), receive after 1000 -> ok end, halt().",
+        "ok = prim_tty:load(), register(tty_parent, self()), S = prim_tty:init(#{input => disabled, output => raw}), #{write := WriterRef} = prim_tty:handles(S), {ok, _} = prim_tty:write(S, [<<\"a\">>, 10, <<\"b\\n\">>], self()), receive {WriterRef, ok} -> ok after 10000 -> timeout end, halt().",
     );
-    let ok = erl_term(&[], "ok");
     let (read, write) = pipe();
     set_nonblock(read.as_raw_fd());
-    let tty = {
+    let actual = {
         let _saved = redirect(1, write.as_raw_fd());
-        scheduled("create")
+        scheduled("write_ok")
     };
-    discard_ready(read.as_raw_fd());
-    let actual = call_with("write_ok", &tty);
     let got = read_available(read.as_raw_fd(), expected_bytes.len());
-    similar_asserts::assert_eq!(actual, ok);
+    similar_asserts::assert_eq!(actual, atom("ok"));
     similar_asserts::assert_eq!(got, expected_bytes);
 }
 
@@ -400,31 +414,29 @@ fn write_finishes_after_partial_nonblocking_pipe() {
     let (read, write) = pipe();
     set_nonblock(read.as_raw_fd());
     set_nonblock(write.as_raw_fd());
-    let expected_len = 131_072;
-    // erl runs before the node boots: the node ignores SIGCHLD (erts sys.c).
-    let expected = erl_term(&[], "ok");
-    let tty = {
-        let _saved = redirect(1, write.as_raw_fd());
-        scheduled("create")
-    };
-    discard_ready(read.as_raw_fd());
+    let expected = erl_stdout(
+        &[],
+        "ok = prim_tty:load(), register(tty_parent, self()), S = prim_tty:init(#{input => disabled, output => raw}), #{write := WriterRef} = prim_tty:handles(S), {ok, _} = prim_tty:write(S, [binary:copy(<<16#5a>>, 131072)], self()), receive {WriterRef, ok} -> ok after 10000 -> timeout end, halt().",
+    );
+    let expected_len = expected.len();
     let read_fd = read.as_raw_fd();
     let reader = std::thread::spawn(move || read_available(read_fd, expected_len));
-    let actual = call_with("write_big", &tty);
+    let actual = {
+        let _saved = redirect(1, write.as_raw_fd());
+        scheduled("write_big")
+    };
     let got = reader.join().unwrap();
-    similar_asserts::assert_eq!(actual, expected);
-    similar_asserts::assert_eq!(got.len(), expected_len);
-    assert!(got.iter().all(|byte| *byte == 0x5a));
+    similar_asserts::assert_eq!(actual, atom("ok"));
+    similar_asserts::assert_eq!(got, expected);
 }
 
 #[test]
 fn select_and_read_from_a_pipe_deliver_message_and_data() {
     let _lock = stdio();
-    let expected_read = erl_term(
+    let expected = erl_term(
         b"hello",
-        "begin ok = prim_tty:load(), register(tty_parent, self()), S = prim_tty:init(#{input => cooked, output => raw}), ok = prim_tty:read(S), receive {_, {data, Bin}} -> {ok, Bin} after 2000 -> timeout end end",
+        "begin ok = prim_tty:load(), register(tty_parent, self()), S = prim_tty:init(#{input => cooked, output => raw}), #{read := ReaderRef} = prim_tty:handles(S), ok = prim_tty:read(S), receive {ReaderRef, {data, Bin}} -> {ok, Bin} after 3000 -> timeout end end",
     );
-    let expected_shape = erl_term(&[], "{select, true, true, ready_input}");
     let (read, write) = pipe();
     similar_asserts::assert_eq!(
         // SAFETY: the write end is open and the five bytes remain borrowed for the call.
@@ -435,18 +447,16 @@ fn select_and_read_from_a_pipe_deliver_message_and_data() {
         let _saved = redirect(0, read.as_raw_fd());
         scheduled("select_read")
     };
-    let OwnedTerm::Tuple(ref parts) = actual else {
-        panic!("select result {actual}");
-    };
-    similar_asserts::assert_eq!(parts.len(), 2);
-    similar_asserts::assert_eq!(parts[0], expected_shape);
-    similar_asserts::assert_eq!(parts[1], expected_read);
+    similar_asserts::assert_eq!(actual, expected);
 }
 
 #[test]
-fn read_on_closed_pipe_matches_closed_error() {
+fn read_on_closed_pipe_matches_public_eof() {
     let _lock = stdio();
-    let expected = erl_term(&[], "{error, closed}");
+    let expected = erl_term(
+        &[],
+        "begin ok = prim_tty:load(), register(tty_parent, self()), S = prim_tty:init(#{input => cooked, output => raw}), #{read := ReaderRef} = prim_tty:handles(S), ok = prim_tty:read(S), receive {ReaderRef, eof} -> eof after 3000 -> timeout end end",
+    );
     let (read, write) = pipe();
     drop(write);
     let actual = {
@@ -457,62 +467,18 @@ fn read_on_closed_pipe_matches_closed_error() {
 }
 
 #[test]
-fn width_locale_and_badarg_match_erl() {
+fn public_width_and_badarg_match_erl() {
     let _lock = stdio();
     let chars = erl_term(
         &[],
-        "begin ok = prim_tty:load(), {prim_tty:sizeof_wchar(), [prim_tty:wcswidth(<<C:32/native-signed>>) || C <- [65, 10, 16#1F600, 0]]} end",
+        "begin ok = prim_tty:load(), register(tty_parent, self()), S = prim_tty:init(#{input => disabled, output => raw}), {prim_tty:sizeof_wchar(), [prim_tty:wcswidth(Text) || Text <- [<<\"A\">>, <<\"\\n\">>, <<\"😀\">>]], prim_tty:unicode(S)} end",
     );
-    // Every erl reference runs before the node boots: the node ignores SIGCHLD (erts sys.c).
-    let locale = erl_term(
+    let bad = erl_term(
         &[],
-        "begin ok = prim_tty:load(), register(tty_locale, self()), S = prim_tty:init(#{input => disabled, output => raw}), prim_tty:unicode(S) end",
+        "begin ok = prim_tty:load(), {try prim_tty:isatty(other) catch error:Reason -> {error, Reason} end, try prim_tty:wcswidth(not_binary) catch error:Reason -> {error, Reason} end, try prim_tty:tty_is_open(x, stdin) catch error:Reason -> {error, Reason} end} end",
     );
-    let encoding = erl_term(&[], "utf8");
-    let badarg = erl_term(
-        &[],
-        "begin ok = prim_tty:load(), try prim_tty:isatty(other) catch error:Reason -> {error, Reason} end end",
-    );
-    let reference = RefErl::start().expect("erl");
-    let open_bad = reference.call(
-        "prim_tty",
-        "tty_is_open",
-        &[OwnedTerm::atom("x"), OwnedTerm::atom("stdin")],
-    );
-    drop(reference);
-    let actual = scheduled("chars");
-    let OwnedTerm::Tuple(parts) = &actual else {
-        panic!("chars {actual}");
-    };
-    let OwnedTerm::Tuple(ref expected_parts) = chars else {
-        panic!("erl chars");
-    };
-    similar_asserts::assert_eq!(parts[0], expected_parts[0]);
-    similar_asserts::assert_eq!(parts[1], expected_parts[1]);
-    let OwnedTerm::List { elems: widths, .. } = &parts[1] else {
-        panic!("widths");
-    };
-    let OwnedTerm::List { elems: wc, .. } = &parts[2] else {
-        panic!("wcwidth");
-    };
-    for (wide, one) in widths.iter().zip(wc) {
-        let wide = match wide {
-            OwnedTerm::Tuple(v) if v.len() == 2 && v[0] == OwnedTerm::Atom("ok".into()) => &v[1],
-            other => other,
-        };
-        similar_asserts::assert_eq!(one, wide);
-    }
-    similar_asserts::assert_eq!(scheduled("locale"), locale);
-    similar_asserts::assert_eq!(scheduled("encoding"), encoding);
-    let OwnedTerm::Tuple(ref bad) = scheduled("bad") else {
-        panic!("bad");
-    };
-    assert!(bad.iter().all(|term| term == &badarg));
-    let arinsal_difftest::CallResult::Exception { class, reason, .. } = open_bad else {
-        panic!("erl tty_is_open should fail: {open_bad:?}");
-    };
-    similar_asserts::assert_eq!(class, "error");
-    similar_asserts::assert_eq!(reason, OwnedTerm::Atom("badarg".into()));
+    similar_asserts::assert_eq!(scheduled("chars"), chars);
+    similar_asserts::assert_eq!(scheduled("bad"), bad);
 }
 
 #[test]
@@ -521,11 +487,11 @@ fn termcap_wrappers_match_erl() {
     let term = "xterm-256color";
     let path = temp_path();
     let eval = format!(
-        "R = begin ok = prim_tty:load(), Nums = [prim_tty:tigetnum(C) || C <- [\"co\",\"li\",\"zz\"]], Flags = [prim_tty:tigetflag(C) || C <- [\"am\",\"xn\",\"zz\"]], Strs = [prim_tty:tigetstr(C) || C <- [\"clear\",\"cup\"]], Puts = prim_tty:tputs(\"\\e[H\", []), Info = prim_tty:tinfo(), {{Nums, Flags, Strs, Puts, Info}} end, ok = file:write_file(\"{}\", term_to_binary(R)), halt().",
+        "R = begin ok = prim_tty:load(), register(tty_parent, self()), _ = prim_tty:init(#{{input => disabled, output => raw}}), Nums = [prim_tty:tigetnum(C) || C <- [\"co\",\"li\",\"zz\"]], Flags = [prim_tty:tigetflag(C) || C <- [\"am\",\"xn\",\"zz\"]], Strs = [prim_tty:tigetstr(C) || C <- [\"clear\",\"cup\"]], Puts = prim_tty:tputs(\"\\e[H\", []), Info = prim_tty:tinfo(), {{Nums, Flags, Strs, Puts, Info}} end, ok = file:write_file(\"{}\", term_to_binary(R)), halt().",
         path.display()
     );
-    let output = Command::new("erl")
-        .args(["-noshell", "-noinput", "-eval", &eval])
+    let output = Command::new("timeout")
+        .args(["30", "erl", "-noshell", "-noinput", "-eval", &eval])
         .env("TERM", term)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -567,10 +533,6 @@ fn normalize(term: &OwnedTerm) -> OwnedTerm {
 
 fn atom(name: &str) -> OwnedTerm {
     OwnedTerm::Atom(name.into())
-}
-
-fn tuple(a: &OwnedTerm, b: &OwnedTerm) -> OwnedTerm {
-    OwnedTerm::Tuple(vec![a.clone(), b.clone()])
 }
 
 type RawFd = std::os::fd::RawFd;

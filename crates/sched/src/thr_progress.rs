@@ -430,7 +430,7 @@ impl ThrProgress {
     pub(crate) fn new(managed: usize) -> Self {
         Self::new_with_callbacks(
             (0..managed)
-                .map(|_| Arc::new(ErtsSchedulerSleepInfo::new(0)))
+                .map(|_| Arc::new(ErtsSchedulerSleepInfo::new(0, crate::sched_poll_interrupt)))
                 .collect(),
             0,
         )
@@ -475,7 +475,8 @@ impl ThrProgress {
     // Port of erts/emulator/beam/erl_process.c:3121 (thr_prgr_wakeup: erts_sched_poke),
     // OTP-29.1.1.
     fn wakeup_managed(&self, id: usize) {
-        ssi::erts_sched_poke(&self.callbacks[id], crate::sched_poll_interrupt);
+        let ssi = &self.callbacks[id];
+        ssi::erts_sched_poke(ssi, || ssi.erts_check_io_interrupt());
     }
 
     // Port of erl_thr_progress.c:276 (wakeup_unmanaged), OTP-29.1.1.
@@ -1877,7 +1878,11 @@ mod tests {
     #[test]
     fn unmanaged_registration_uses_erts_wakeup_bitmap() {
         let progress = Arc::new(ThrProgress::new_with_callbacks(
-            vec![Arc::new(ErtsSchedulerSleepInfo::new(0))].into(),
+            vec![Arc::new(ErtsSchedulerSleepInfo::new(
+                0,
+                crate::sched_poll_interrupt,
+            ))]
+            .into(),
             1,
         ));
         let woke = Arc::new(AtomicBool::new(false));

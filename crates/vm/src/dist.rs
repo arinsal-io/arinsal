@@ -2325,7 +2325,9 @@ fn dist_pend_spawn_exit_save_child_result(
         drop(origin);
         new_mdp = Some(target);
     }
-    drop(resume);
+    if let Some(proc) = resume {
+        proc.erts_resume();
+    }
     drop(new_mdp);
 }
 
@@ -2460,10 +2462,6 @@ pub(crate) fn handle_dist_spawn_reply_exiting(
     let flags = omon.view().flags();
     // `None`: the connection closed or is closing.
     let target = dist_pend_spawn_exit_delete(&omon);
-    if let Some(waiter) = spawn_target(omon.view()).swap_waiter(None) {
-        // The parent runs this itself; it is not suspended on the request.
-        waiter.cancel();
-    }
     if data.is_success() {
         if flags & node_flag::SPAWN_MONITOR != 0 && target.is_some() {
             // erts_proc_exit_dist_demonitor on the connection the monitor was made on.
@@ -2531,9 +2529,7 @@ pub(crate) fn pend_spawn_exit_parent_setup(origin: &crate::proc_create::ProcessM
     let mut target_half = Some(target_half);
     loop {
         // `mdp->u.target.other.ptr = NULL`
-        if let Some(waiter) = target.swap_waiter(None) {
-            waiter.cancel();
-        }
+        drop(target.swap_waiter(None));
         let found = dist.with_pend_spawn_exit(|tree: &mut crate::proc_create::MonitorTree| {
             let found = tree.remove(id);
             if found.is_none()
@@ -2552,10 +2548,12 @@ pub(crate) fn pend_spawn_exit_parent_setup(origin: &crate::proc_create::ProcessM
             Some(None) => return true,
             Some(Some(record)) => {
                 // The child had responded: copy its pid, then store the original target end.
+                // `item` lives in the record's heap fragment: it is copied before
+                // erts_monitor_release(tmp_mon) frees it.
                 let item = spawn_target(record.view()).target();
-                drop(record);
                 if item.as_atom().is_some() {
                     // The spawn failed; drop it.
+                    drop(record);
                     drop(target_half);
                     return false;
                 }
@@ -2563,6 +2561,7 @@ pub(crate) fn pend_spawn_exit_parent_setup(origin: &crate::proc_create::ProcessM
                 if is_pending(target.target()) {
                     target.set_item(item);
                 }
+                drop(record);
             }
         }
     }
@@ -2578,8 +2577,9 @@ pub(crate) enum PendSpawnExit {
 
 /// Handle the pending-spawn monitors of exiting `parent`, in tree order: drop those without
 /// link, send the link exit to every child whose pid is known, and suspend on `waiter` at the
-/// first one still pending. Without a waiter (a synchronous exit that cannot suspend) a
-/// pending one is dropped.
+/// first one still pending (`suspend` is `erts_suspend(c_p)`). Without `suspend` (the
+/// Arinsal-only exit of a process whose dirty job still runs, `notify_exit`) a pending one is
+/// dropped.
 ///
 /// Port of erts/emulator/beam/erl_process.c:13647-13780 (proc_exit_handle_pend_spawn_monitors)
 /// with dist.c:641 (erts_dist_pend_spawn_exit_delete) and dist.c:758-790
@@ -2590,7 +2590,7 @@ pub(crate) fn pend_spawn_exit(
     runtime: &crate::process::Runtime,
     parent: Pid,
     reason: Term,
-    waiter: Option<&arinsal_sched::ExitWaiter<Process>>,
+    mut suspend: Option<&mut dyn FnMut() -> arinsal_sched::SuspendedProcess<Process>>,
     pend_spawn_monitors: &mut crate::proc_create::MonitorTree,
 ) -> PendSpawnExit {
     use crate::monitor_link::node_flag;
@@ -2617,14 +2617,12 @@ pub(crate) fn pend_spawn_exit(
         let code = dist.with_pend_spawn_exit(|tree: &mut crate::proc_create::MonitorTree| {
             if !is_pending(target.target()) {
                 Ok(tree.remove(id))
-            } else if let Some(waiter) = waiter {
-                // `mdp->u.target.other.ptr = c_p` plus `erts_suspend`.
-                if let Some(old) = target.swap_waiter(Some(waiter.clone())) {
-                    old.cancel();
-                }
+            } else if let Some(suspend) = suspend.as_mut() {
+                // `mdp->u.target.other.ptr = c_p; erts_suspend(c_p, ...)`.
+                let old = target.swap_waiter(Some(suspend()));
+                debug_assert!(old.is_none(), "one suspend per pending-spawn wait");
                 Err(())
             } else {
-                // A synchronous exit cannot suspend: drop it.
                 Ok(tree.remove(id))
             }
         });

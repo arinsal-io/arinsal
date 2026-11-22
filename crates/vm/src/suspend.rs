@@ -62,17 +62,19 @@ impl SuspendMonitor {
     }
 }
 
-/// Sets or clears the `SUSPENDED` state bit of `pid` (erts `ERTS_PSFLG_SUSPENDED`), written only by
-/// the suspendee itself.
-fn mirror_bit(runtime: &Runtime, pid: Pid, on: bool) {
-    if let Ok(scheduler) = runtime.scheduler() {
-        scheduler.with_proc_state(pid, |state| {
-            if on {
-                state.fetch_or(psflg::SUSPENDED, Ordering::AcqRel);
-            } else {
-                state.fetch_and(!psflg::SUSPENDED, Ordering::AcqRel);
-            }
-        });
+/// Sets or clears the `SUSPENDED` bit of the process's own state word (erts
+/// `ERTS_PSFLG_SUSPENDED` in `p->state`), written only by the suspendee itself or under its
+/// main lock. The word is reached through the process, not its process-table entry, so an
+/// exiting process that has left the table suspends as erts' does after
+/// ERTS_CONTINUE_EXIT_FREE.
+// Port of erts/emulator/beam/erl_process.c:7235 (suspend_process: `erts_atomic32_read_bor_relb(
+// &p->state, ERTS_PSFLG_SUSPENDED)`), OTP-29.1.1.
+fn mirror_bit(process: &Process, on: bool) {
+    let state = &process.heap.abi.state;
+    if on {
+        state.fetch_or(psflg::SUSPENDED, Ordering::AcqRel);
+    } else {
+        state.fetch_and(!psflg::SUSPENDED, Ordering::AcqRel);
     }
 }
 
@@ -371,12 +373,10 @@ pub(crate) fn activate(process: &mut Process, pid: Pid, origin: Pid, shared: Sha
     let cold = process.cold_mut();
     cold.suspended_by.insert(origin, monitor);
     cold.suspend_count += 1;
-    let first = cold.suspend_count == 1;
-    let runtime = process.runtime;
-    if let Some(runtime) = runtime {
-        if first {
-            mirror_bit(runtime, pid, true);
-        }
+    if cold.suspend_count == 1 {
+        mirror_bit(process, true);
+    }
+    if let Some(runtime) = process.runtime {
         runtime.erts_pause_proc_timer(process, pid);
     }
 }
@@ -397,12 +397,10 @@ pub(crate) fn release(process: &mut Process, pid: Pid, origin: Pid, shared: Shar
     cold.suspended_by.remove(&origin);
     monitor.set_active(false);
     cold.suspend_count = cold.suspend_count.saturating_sub(1);
-    let last = cold.suspend_count == 0;
-    let runtime = process.runtime;
-    if let Some(runtime) = runtime {
-        if last {
-            mirror_bit(runtime, pid, false);
-        }
+    if cold.suspend_count == 0 {
+        mirror_bit(process, false);
+    }
+    if let Some(runtime) = process.runtime {
         runtime.erts_resume_proc_timer(process, pid);
     }
 }
@@ -412,9 +410,8 @@ pub(crate) fn release(process: &mut Process, pid: Pid, origin: Pid, shared: Shar
 pub(crate) fn suspend_self(process: &mut Process) {
     let cold = process.cold_mut();
     cold.suspend_count += 1;
-    let first = cold.suspend_count == 1;
-    if let (Some(runtime), Some(pid), true) = (process.runtime, process.self_pid(), first) {
-        mirror_bit(runtime, pid, true);
+    if cold.suspend_count == 1 {
+        mirror_bit(process, true);
     }
 }
 
@@ -434,8 +431,8 @@ pub(crate) fn resume_self(process: &mut Process) -> bool {
     }
     cold.suspend_count -= 1;
     let resumed = cold.suspend_count == 0;
-    if let (true, Some(runtime), Some(pid)) = (resumed, process.runtime, process.self_pid()) {
-        mirror_bit(runtime, pid, false);
+    if resumed {
+        mirror_bit(process, false);
     }
     resumed
 }

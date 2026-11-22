@@ -10,27 +10,36 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
-/// FIFO queue with a lock-free emptiness check.
-pub(crate) struct ThrQueue<T> {
+/// FIFO queue with a lock-free emptiness check (`ErtsThrQ_t`).
+pub struct ThrQueue<T> {
     items: Mutex<VecDeque<T>>,
     len: AtomicUsize,
 }
 
+impl<T> Default for ThrQueue<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T> ThrQueue<T> {
-    pub(crate) fn new() -> Self {
+    /// An empty queue.
+    pub fn new() -> Self {
         Self {
             items: Mutex::new(VecDeque::new()),
             len: AtomicUsize::new(0),
         }
     }
 
-    pub(crate) fn push(&self, item: T) {
+    /// Enqueue `item` at the tail.
+    pub fn push(&self, item: T) {
         let mut items = self.items.lock();
         items.push_back(item);
         self.len.fetch_add(1, Ordering::Release);
     }
 
-    pub(crate) fn pop(&self) -> Option<T> {
+    /// Dequeue the head, if any.
+    pub fn pop(&self) -> Option<T> {
         if self.is_empty() {
             return None;
         }
@@ -42,7 +51,8 @@ impl<T> ThrQueue<T> {
         item
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    /// Whether the queue is empty, without taking the lock.
+    pub fn is_empty(&self) -> bool {
         self.len.load(Ordering::Acquire) == 0
     }
 }

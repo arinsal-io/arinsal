@@ -400,6 +400,7 @@ impl Runtime {
             named_ets: Arc::clone(&named_ets),
             ets: std::sync::RwLock::new(arinsal_ets::Registry::new_with_named_index(named_ets)),
             code_mod_permission: Mutex::new(crate::natives::code::CodeModPermission::default()),
+            trace_finish: Mutex::new(None),
             breakpoints: Arc::new(crate::trace_bp::BpNode::new()),
             debug_wait_active: AtomicBool::new(false),
             system_flags: Mutex::new(crate::natives::sys::SystemFlags::boot()),

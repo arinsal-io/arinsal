@@ -7,12 +7,17 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 struct Slice {
+    id: u64,
     consumed: u32,
     virtual_reds: u32,
     done: mpsc::Sender<()>,
 }
 
 impl Task for Slice {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.id
+    }
     type Message = ();
     type SchedulerData = ();
     fn run(
@@ -41,6 +46,7 @@ fn reductions_of(consumed: u32, virtual_reds: u32) -> u64 {
     let (done, finished) = mpsc::channel();
     scheduler
         .spawn(Slice {
+            id: 0,
             consumed,
             virtual_reds,
             done,

@@ -173,7 +173,7 @@ fn fail(
     crate::bif_table::set_bif_arg(reg, 0, arg);
     let (module, rest) = bif.split_once(':').unwrap_or(("erlang", bif));
     let function = rest.split_once('/').map_or(rest, |(function, _)| function);
-    let error = crate::exceptions::bif_error(process, module, function, &[arg], error);
+    let error = crate::exceptions::bif_error(module, function, &[arg], error);
     bif_ret(c_p, i, Err(error))
 }
 

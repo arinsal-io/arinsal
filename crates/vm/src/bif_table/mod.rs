@@ -244,9 +244,9 @@ pub(crate) fn call_from_executor(
     let args = reg[..arity].to_vec();
     Some(Err(
         match crate::native_helpers::decode_failure(&mut process.heap.abi) {
-            Some(error) => crate::exceptions::bif_error(process, module, function, &args, error),
+            Some(error) => crate::exceptions::bif_error(module, function, &args, error),
             // BIF_TRAP*: the executor makes the trap export's call next.
-            None => match crate::bif_traps::take_export_trap(process) {
+            None => match crate::bif_traps::take_export_trap(process, reg) {
                 Some(trap) => crate::VmError::TrapExport(trap),
                 // An outcome only the scheduler completes (ERTS_BIF_YIELD): the call finishes
                 // with it, as `executor_after_native` finishes a native call.

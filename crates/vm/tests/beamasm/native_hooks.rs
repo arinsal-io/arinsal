@@ -31,18 +31,18 @@ fn run(
     .unwrap();
     let module = asm.finalize().unwrap();
     let saved = process.x.saved_arity();
+    // copy_in_registers / copy_out_registers around the slice, as process_main does.
+    process.x.copy_in(&mut registers.x_reg_array);
     // SAFETY: The code follows the BeamAsm ABI and the process plus register
-    // storage remain exclusively borrowed for this synchronous native call, and
-    // `detach_save` below ends the attachment of `registers`.
+    // storage remain exclusively borrowed for this synchronous native call.
     let result = unsafe {
-        process.x.attach(registers);
         enter_native_raw(
             process.native_header(),
             registers,
             module.entries[&1].cast(),
         )
     };
-    process.x.detach_save(saved);
+    process.x.copy_out(&registers.x_reg_array, saved);
     result
 }
 
