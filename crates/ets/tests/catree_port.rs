@@ -1,7 +1,7 @@
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_ets::{
-    ConcurrentTable, Protection, Registry, Table, TableOptions, TableType, WriteConcurrency,
+    Protection, Registry, Table, TableOptions, TableType, WriteConcurrency,
     match_spec::MatchProgram,
 };
 use arinsal_term::{Term, TermBuilder, VecHeap, cmp, from_owned, global_atoms, to_owned};
@@ -181,10 +181,12 @@ fn range_select_across_bases_vs_erl() {
 
 #[test]
 fn concurrent_mixed_ops_8_threads() {
-    let table = Arc::new(ConcurrentTable::new(options(WriteConcurrency::Enabled), 1).unwrap());
+    let mut registry = Registry::new();
+    let tid = registry.create(options(WriteConcurrency::Enabled)).unwrap();
+    let table = registry.shared(tid).unwrap().clone();
     let workers = (0..8)
         .map(|worker| {
-            let table = Arc::clone(&table);
+            let table = table.clone();
             thread::spawn(move || {
                 let mut heap = VecHeap::new();
                 for offset in 0..12_000 {
@@ -194,10 +196,10 @@ fn concurrent_mixed_ops_8_threads() {
                     let raw = (worker * 12_000 + offset) as i64;
                     let key = Term::small(raw).unwrap();
                     let object = TermBuilder::new(&mut heap).tuple(&[key, key]).unwrap();
-                    table.insert_one(object).unwrap();
-                    assert!(table.member(key));
+                    table.read().insert_term_shared(object, false).unwrap();
+                    assert!(table.read().member(key));
                     let mut out = VecHeap::new();
-                    assert_eq!(table.lookup(key, &mut out).unwrap().len(), 1);
+                    assert_eq!(table.read().lookup(key, &mut out).unwrap().len(), 1);
                 }
             })
         })
@@ -205,7 +207,7 @@ fn concurrent_mixed_ops_8_threads() {
     for worker in workers {
         worker.join().unwrap();
     }
-    assert_eq!(table.len(), 96_000);
+    assert_eq!(table.read().len(), 96_000);
 }
 
 #[test]

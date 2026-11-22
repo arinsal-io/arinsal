@@ -1,10 +1,7 @@
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
-use arinsal_ets::{
-    ConcurrentTable, Protection, Registry, TableOptions, TableType, WriteConcurrency,
-};
+use arinsal_ets::{Protection, Registry, TableOptions, TableType, WriteConcurrency};
 use arinsal_term::{Term, TermBuilder, VecHeap, global_atoms, to_owned};
-use std::sync::Arc;
 use std::thread;
 
 fn options(table_type: TableType, write_concurrency: WriteConcurrency) -> TableOptions {
@@ -203,18 +200,20 @@ fn safe_fixtable_iteration() {
 
 #[test]
 fn concurrent_insert_lookup() {
-    let table = Arc::new(
-        ConcurrentTable::new(options(TableType::Set, WriteConcurrency::Enabled), 8).unwrap(),
-    );
+    let mut registry = Registry::new();
+    let tid = registry
+        .create(options(TableType::Set, WriteConcurrency::Enabled))
+        .unwrap();
+    let table = registry.shared(tid).unwrap().clone();
     let mut workers = Vec::new();
     for worker in 0..8_i64 {
-        let table = Arc::clone(&table);
+        let table = table.clone();
         workers.push(thread::spawn(move || {
             let mut heap = VecHeap::new();
             for offset in 0..1000_i64 {
                 let key = worker * 1000 + offset;
                 let item = object(&mut heap, key, key * 2);
-                table.insert_one(item).unwrap();
+                table.read().insert_term_shared(item, false).unwrap();
             }
         }));
     }
@@ -223,6 +222,7 @@ fn concurrent_insert_lookup() {
     }
     for key in 0..8000_i64 {
         let found = table
+            .read()
             .lookup(Term::small(key).unwrap(), &mut VecHeap::new())
             .unwrap();
         assert_eq!(found.len(), 1, "missing key {key}");

@@ -1,5 +1,7 @@
 pub mod common;
 
+use common::on_scheduler;
+
 use arinsal_sched::{Config, Payload, Priority, Scheduler, Task};
 use similar_asserts::assert_eq;
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
@@ -37,12 +39,18 @@ impl Task for Sink {
     }
 }
 
-fn sink() -> (Scheduler<Sink>, arinsal_sched::Pid, Arc<Mutex<Vec<u64>>>) {
-    let scheduler = start_scheduler(Config {
+type SinkRuntime = (
+    Arc<Scheduler<Sink>>,
+    arinsal_sched::Pid,
+    Arc<Mutex<Vec<u64>>>,
+);
+
+fn sink() -> SinkRuntime {
+    let scheduler = Arc::new(start_scheduler(Config {
         workers: 1,
         max_processes: 1,
         ..Config::default()
-    });
+    }));
     let output = Arc::new(Mutex::new(Vec::new()));
     let pid = scheduler.spawn(Sink(output.clone(), 0)).unwrap();
     (scheduler, pid, output)
@@ -58,9 +66,11 @@ fn wait_for_len(output: &Mutex<Vec<u64>>, len: usize) {
 #[test]
 fn soon_wheel_expiry_order() {
     let (scheduler, pid, output) = sink();
-    scheduler.start_timer(pid, 90, 3).unwrap();
-    scheduler.start_timer(pid, 30, 1).unwrap();
-    scheduler.start_timer(pid, 60, 2).unwrap();
+    on_scheduler(&scheduler, 1, move |scheduler| {
+        scheduler.start_timer(pid, 90, 3).unwrap();
+        scheduler.start_timer(pid, 30, 1).unwrap();
+        scheduler.start_timer(pid, 60, 2).unwrap();
+    });
     wait_for_len(&output, 3);
     assert_eq!(*output.lock().unwrap(), [1, 2, 3]);
 }
@@ -68,7 +78,9 @@ fn soon_wheel_expiry_order() {
 #[test]
 fn cancel_returns_remaining_ms_like_erts() {
     let (scheduler, pid, _) = sink();
-    let timer = scheduler.start_timer(pid, 60_000, 1).unwrap();
+    let timer = on_scheduler(&scheduler, 1, move |scheduler| {
+        scheduler.start_timer(pid, 60_000, 1).unwrap()
+    });
     assert!(matches!(read_timer(&scheduler, timer), Some(ms) if (59_000..=60_000).contains(&ms)));
     assert!(matches!(cancel_timer(&scheduler, timer), Some(ms) if (59_000..=60_000).contains(&ms)));
     assert_eq!(read_timer(&scheduler, timer), None);
@@ -77,9 +89,11 @@ fn cancel_returns_remaining_ms_like_erts() {
 #[test]
 fn bump_yields_after_limit() {
     let (scheduler, pid, output) = sink();
-    for value in 0..20_050 {
-        scheduler.start_timer(pid, 1, value).unwrap();
-    }
+    on_scheduler(&scheduler, 1, move |scheduler| {
+        for value in 0..20_050 {
+            scheduler.start_timer(pid, 1, value).unwrap();
+        }
+    });
     wait_for_len(&output, 20_050);
     assert_eq!(output.lock().unwrap().len(), 20_050);
 }
@@ -87,12 +101,15 @@ fn bump_yields_after_limit() {
 #[test]
 fn one_million_timers_insert_cancel() {
     let (scheduler, pid, _) = sink();
-    let start = Instant::now();
-    for _ in 0..1_000_000 {
-        let timer = scheduler.start_timer(pid, 60_000, 1).unwrap();
-        assert!(matches!(cancel_timer(&scheduler, timer), Some(ms) if ms <= 60_000));
-    }
-    let ns_per_op = start.elapsed().as_nanos() / 1_000_000;
+    // The owner sets and cancels on its own wheel (access_sched_local_btm).
+    let ns_per_op = on_scheduler(&scheduler, 1, move |scheduler| {
+        let start = Instant::now();
+        for _ in 0..1_000_000 {
+            let timer = scheduler.start_timer(pid, 60_000, 1).unwrap();
+            assert!(matches!(cancel_timer(scheduler, timer), Some(ms) if ms <= 60_000));
+        }
+        start.elapsed().as_nanos() / 1_000_000
+    });
     println!("timer set+cancel: {ns_per_op} ns/op");
     if !cfg!(debug_assertions) {
         assert!(ns_per_op <= 200, "timer set+cancel took {ns_per_op} ns/op");
@@ -101,18 +118,20 @@ fn one_million_timers_insert_cancel() {
 
 #[test]
 fn cross_scheduler_cancel_via_owner_queue() {
-    let scheduler = start_scheduler(Config {
+    let scheduler = Arc::new(start_scheduler(Config {
         workers: 2,
         max_processes: 4,
         ..Config::default()
-    });
+    }));
     let output = Arc::new(Mutex::new(Vec::new()));
     scheduler
         .spawn(Sink(Arc::new(Mutex::new(Vec::new())), 0))
         .unwrap();
     let owner_one_pid = scheduler.spawn(Sink(output, 0)).unwrap();
     assert_eq!(owner_one_pid.number(), 1);
-    let timer = scheduler.start_timer(owner_one_pid, 30_000, 17).unwrap();
+    let timer = on_scheduler(&scheduler, 2, move |scheduler| {
+        scheduler.start_timer(owner_one_pid, 30_000, 17).unwrap()
+    });
 
     thread::scope(|scope| {
         let canceler = scope.spawn(|| cancel_timer(&scheduler, timer));
@@ -292,24 +311,6 @@ fn cross_scheduler_requests_do_not_deadlock() {
     }
 }
 
-#[test]
-fn foreign_thread_insert_is_visible_to_later_requests() {
-    let scheduler = start_scheduler(Config {
-        workers: 2,
-        max_processes: 4,
-        ..Config::default()
-    });
-    let pid = scheduler
-        .spawn(Sink(Arc::new(Mutex::new(Vec::new())), 0))
-        .unwrap();
-    // Inserted asynchronously on the owning worker; the queued request order keeps
-    // the following read and cancel behind the insertion.
-    let timer = scheduler.start_timer(pid, 30_000, 5).unwrap();
-    assert!(matches!(read_timer(&scheduler, timer), Some(ms) if ms <= 30_000));
-    assert!(matches!(cancel_timer(&scheduler, timer), Some(ms) if ms <= 30_000));
-    assert_eq!(cancel_timer(&scheduler, timer), None);
-}
-
 /// Starts a timer to itself, then on a message cancels the timers aimed at it and exits,
 /// like the VM's exit path.
 struct Victim {
@@ -358,11 +359,11 @@ impl Task for Victim {
 // cancels the receiver's timers on its own wheel and on other schedulers' wheels.
 #[test]
 fn exit_cancels_target_timers_on_every_wheel() {
-    let scheduler = start_scheduler::<Victim>(Config {
+    let scheduler = Arc::new(start_scheduler::<Victim>(Config {
         workers: 4,
         max_processes: 16,
         ..Config::default()
-    });
+    }));
     let (own_tx, own_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
     let pid = scheduler
@@ -374,7 +375,11 @@ fn exit_cancels_target_timers_on_every_wheel() {
         })
         .unwrap();
     let own = own_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    let remote = scheduler.start_timer(pid, 60_000, 2).unwrap();
+    let other = if own.worker_id() == 1 { 2 } else { 1 };
+    let remote = on_scheduler(&scheduler, other, move |scheduler| {
+        scheduler.start_timer(pid, 60_000, 2).unwrap()
+    });
+    assert_ne!(own.worker_id(), remote.worker_id());
     assert!(read_timer(&scheduler, own).is_some());
     assert!(read_timer(&scheduler, remote).is_some());
     scheduler.send(pid, pid, 0).unwrap();

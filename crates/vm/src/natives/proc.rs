@@ -126,7 +126,8 @@ const MAX_HEAP_SIZE_MAP_WORDS: usize = 2 * 4 + 1 + 3;
 const GC_INFO_MAX_WORDS: usize = 11 * (2 + 3 + 2);
 
 const PROCESS_INFO_ARG_COUNT: usize = 41;
-const PROCESS_INFO_INLINE: usize = PROCESS_INFO_ARG_COUNT;
+// Port of ERTS_PI_DEF_ARR_SZ in erl_bif_info.c, OTP-29.1.1.
+const PROCESS_INFO_INLINE: usize = 2;
 
 // Port of erts/emulator/beam/erl_process.h:2165-2171 (ERTS_PI_FLAG_*), OTP-29.1.1.
 const ERTS_PI_FLAG_SINGELTON: u32 = 1 << 0;
@@ -397,6 +398,20 @@ impl ProcessInfoArgs {
         }
     }
 
+    fn singleton_item(index: u8, extra: Option<Term>, flags: u32) -> Self {
+        let mut args = Self::new(flags | ERTS_PI_FLAG_SINGELTON);
+        args.items.inline[0] = index;
+        args.items.len = 1;
+        args.flags |= PI_IX_FLAGS[index as usize];
+        args.reserve_size = info_reserve_words(usize::from(index)) + 3;
+        if let Some(extra) = extra {
+            let mut extras = ProcessInfoExtras::new(&args.items);
+            extras.set(0, extra);
+            args.extras = Some(extras);
+        }
+        args
+    }
+
     #[inline(always)]
     fn singleton(&self) -> bool {
         self.flags & ERTS_PI_FLAG_SINGELTON != 0
@@ -446,16 +461,14 @@ impl ProcessInfoArgs {
 
         if item.as_atom().is_some() {
             let (index, extra) = info_arg_index(item).ok_or_else(badarg)?;
-            let mut args = Self::new(ERTS_PI_FLAG_SINGELTON);
-            args.push(index, extra);
-            args.reserve_size += 3;
-            return Ok(args);
+            return Ok(Self::singleton_item(index, extra, 0));
         }
         if let Some((key, _)) = dictionary_lookup(item) {
-            let mut args = Self::new(ERTS_PI_FLAG_SINGELTON | ERTS_PI_FLAG_ALWAYS_WRAP);
-            args.push(38, Some(key));
-            args.reserve_size += 3;
-            return Ok(args);
+            return Ok(Self::singleton_item(
+                38,
+                Some(key),
+                ERTS_PI_FLAG_ALWAYS_WRAP,
+            ));
         }
         if item != Term::NIL && item.classify() != TermKind::List {
             return Err(badarg());
@@ -504,52 +517,50 @@ impl ProcessInfoArgs {
     }
 }
 
+// Port of erts/emulator/beam/erl_bif_info.c:908 (`pi_arg2ix`), OTP-29.1.1.
 fn info_arg_index(selector: Term) -> Option<(u8, Option<Term>)> {
-    if let Some((key, _)) = dictionary_lookup(selector) {
-        return Some((38, Some(key)));
-    }
-    let index = match selector.as_atom()? {
-        arinsal_term::atoms::REGISTERED_NAME => 0,
-        arinsal_term::atoms::CURRENT_FUNCTION => 1,
-        arinsal_term::atoms::INITIAL_CALL => 2,
-        arinsal_term::atoms::STATUS => 3,
-        arinsal_term::atoms::MESSAGES => 4,
-        arinsal_term::atoms::MESSAGE_QUEUE_LEN => 5,
-        arinsal_term::atoms::LINKS => 6,
-        arinsal_term::atoms::MONITORS => 7,
-        arinsal_term::atoms::MONITORED_BY => 8,
-        arinsal_term::atoms::DICTIONARY => 9,
-        arinsal_term::atoms::TRAP_EXIT => 10,
-        arinsal_term::atoms::ERROR_HANDLER => 11,
-        arinsal_term::atoms::HEAP_SIZE => 12,
-        arinsal_term::atoms::STACK_SIZE => 13,
-        arinsal_term::atoms::MEMORY => 14,
-        arinsal_term::atoms::GARBAGE_COLLECTION => 15,
-        arinsal_term::atoms::GROUP_LEADER => 16,
-        arinsal_term::atoms::REDUCTIONS => 17,
-        arinsal_term::atoms::PRIORITY => 18,
-        arinsal_term::atoms::TRACE => 19,
-        arinsal_term::atoms::BINARY => 20,
-        arinsal_term::atoms::SEQUENTIAL_TRACE_TOKEN => 21,
-        arinsal_term::atoms::CATCHLEVEL => 22,
-        arinsal_term::atoms::BACKTRACE => 23,
-        arinsal_term::atoms::LAST_CALLS => 24,
-        arinsal_term::atoms::TOTAL_HEAP_SIZE => 25,
-        arinsal_term::atoms::SUSPENDING => 26,
-        arinsal_term::atoms::MIN_HEAP_SIZE => 27,
-        arinsal_term::atoms::MIN_BIN_VHEAP_SIZE => 28,
-        arinsal_term::atoms::MAX_HEAP_SIZE => 29,
-        arinsal_term::atoms::CURRENT_LOCATION => 30,
-        arinsal_term::atoms::CURRENT_STACKTRACE => 31,
-        arinsal_term::atoms::MESSAGE_QUEUE_DATA => 32,
-        arinsal_term::atoms::GARBAGE_COLLECTION_INFO => 33,
-        arinsal_term::atoms::MAGIC_REF => 34,
-        arinsal_term::atoms::FULLSWEEP_AFTER => 35,
-        arinsal_term::atoms::PARENT => 36,
-        arinsal_term::atoms::ASYNC_DIST => 37,
-        arinsal_term::atoms::LABEL => 39,
-        arinsal_term::atoms::PRIORITY_MESSAGES => 40,
-        _ => return None,
+    let index = match selector.as_atom() {
+        Some(arinsal_term::atoms::REGISTERED_NAME) => 0,
+        Some(arinsal_term::atoms::CURRENT_FUNCTION) => 1,
+        Some(arinsal_term::atoms::INITIAL_CALL) => 2,
+        Some(arinsal_term::atoms::STATUS) => 3,
+        Some(arinsal_term::atoms::MESSAGES) => 4,
+        Some(arinsal_term::atoms::MESSAGE_QUEUE_LEN) => 5,
+        Some(arinsal_term::atoms::LINKS) => 6,
+        Some(arinsal_term::atoms::MONITORS) => 7,
+        Some(arinsal_term::atoms::MONITORED_BY) => 8,
+        Some(arinsal_term::atoms::DICTIONARY) => 9,
+        Some(arinsal_term::atoms::TRAP_EXIT) => 10,
+        Some(arinsal_term::atoms::ERROR_HANDLER) => 11,
+        Some(arinsal_term::atoms::HEAP_SIZE) => 12,
+        Some(arinsal_term::atoms::STACK_SIZE) => 13,
+        Some(arinsal_term::atoms::MEMORY) => 14,
+        Some(arinsal_term::atoms::GARBAGE_COLLECTION) => 15,
+        Some(arinsal_term::atoms::GROUP_LEADER) => 16,
+        Some(arinsal_term::atoms::REDUCTIONS) => 17,
+        Some(arinsal_term::atoms::PRIORITY) => 18,
+        Some(arinsal_term::atoms::TRACE) => 19,
+        Some(arinsal_term::atoms::BINARY) => 20,
+        Some(arinsal_term::atoms::SEQUENTIAL_TRACE_TOKEN) => 21,
+        Some(arinsal_term::atoms::CATCHLEVEL) => 22,
+        Some(arinsal_term::atoms::BACKTRACE) => 23,
+        Some(arinsal_term::atoms::LAST_CALLS) => 24,
+        Some(arinsal_term::atoms::TOTAL_HEAP_SIZE) => 25,
+        Some(arinsal_term::atoms::SUSPENDING) => 26,
+        Some(arinsal_term::atoms::MIN_HEAP_SIZE) => 27,
+        Some(arinsal_term::atoms::MIN_BIN_VHEAP_SIZE) => 28,
+        Some(arinsal_term::atoms::MAX_HEAP_SIZE) => 29,
+        Some(arinsal_term::atoms::CURRENT_LOCATION) => 30,
+        Some(arinsal_term::atoms::CURRENT_STACKTRACE) => 31,
+        Some(arinsal_term::atoms::MESSAGE_QUEUE_DATA) => 32,
+        Some(arinsal_term::atoms::GARBAGE_COLLECTION_INFO) => 33,
+        Some(arinsal_term::atoms::MAGIC_REF) => 34,
+        Some(arinsal_term::atoms::FULLSWEEP_AFTER) => 35,
+        Some(arinsal_term::atoms::PARENT) => 36,
+        Some(arinsal_term::atoms::ASYNC_DIST) => 37,
+        Some(arinsal_term::atoms::LABEL) => 39,
+        Some(arinsal_term::atoms::PRIORITY_MESSAGES) => 40,
+        _ => return dictionary_lookup(selector).map(|(key, _)| (38, Some(key))),
     };
     Some((index, None))
 }

@@ -15,6 +15,7 @@ fn atom(value: &str) -> O {
 }
 
 fn library() -> &'static NifLibrary {
+    arinsal_vm::ensure_nif_exports();
     static LIBRARY: OnceLock<NifLibrary> = OnceLock::new();
     LIBRARY.get_or_init(|| {
         let image = arinsal_nif::static_nif_image(prim_buffer_nif_init(), "prim_buffer").unwrap();

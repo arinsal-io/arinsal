@@ -16,4 +16,5 @@ arinsal-term.workspace = true
 [dev-dependencies]
 arinsal-difftest.workspace = true
 arinsal-etf.workspace = true
+arinsal-vm = { path = "../vm" }
 similar-asserts = "2"

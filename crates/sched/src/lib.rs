@@ -344,6 +344,16 @@ impl ErtsAuxWorkData {
         }
     }
 
+    /// Whether the thread progress value `handle_delayed_dealloc` asked for has been reached, so
+    /// the owner has to run `ERTS_SSI_AUX_WORK_DD_THR_PRGR` again. erts keeps that flag set in
+    /// the SSI until then; here the handler clears it and every place that looks at
+    /// `later_op_ready` looks at this too.
+    fn dd_thr_prgr_ready(&self, progress: &thr_progress::ThrProgress) -> bool {
+        self.dd_thr_prgr
+            .get()
+            .is_some_and(|target| thr_progress::erts_thr_progress_has_reached(progress, target))
+    }
+
     fn later_mut(&self) -> &mut thr_progress::AuxWorkLater {
         // Owning scheduler thread only; erts mutates `awdp` through that pointer.
         thr_progress::raw::aux_work_later_mut(&self.later)
@@ -4725,7 +4735,8 @@ impl<T: Task> Inner<T> {
             complete: Mutex::new(Some(complete)),
         }));
         if let Some((ms, callback)) = timeout {
-            let _ = self.start_timer(pid, ms, TimerPayload::Callback(pid, callback), local, None);
+            let _ =
+                self.start_callback_timer(pid, ms, TimerPayload::Callback(pid, callback), local);
         }
         self.halt_requested.store(true, Ordering::Release);
         start();
@@ -4872,7 +4883,7 @@ impl<T: Task> Inner<T> {
             // Port of erl_process.c:2657 (handle_setup_aux_work_timer), OTP-29.1.1: only
             // scheduler 1 gets SET_TMO, and it has a timer wheel.
             self.unset_aux_work_flags_tid(tid, ssi_aux_work_flags::ERTS_SSI_AUX_WORK_SET_TMO);
-            self.start_aux_work_timer(tid - 1);
+            self.start_aux_work_timer();
             aux_work &= !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_SET_TMO;
             if aux_work & !ignore == 0 {
                 return;
@@ -4959,9 +4970,9 @@ impl<T: Task> Inner<T> {
 
     /// Arms the aux work timer one second ahead on scheduler `worker`'s wheel.
     // Port of erts/emulator/beam/erl_process.c:2776 (start_aux_work_timer), OTP-29.1.1.
-    fn start_aux_work_timer(&self, worker: usize) {
+    fn start_aux_work_timer(&self) {
         let id = self.next_timer.fetch_add(1, Ordering::Relaxed);
-        let _ = self.insert_timer(worker, id, TimerPayload::AuxWorkTimeout, 1000);
+        let _ = self.create_timer(id, TimerPayload::AuxWorkTimeout, 1000);
     }
 
     /// The aux work timer expired on scheduler `worker`: set each thread's requested flags,
@@ -4979,7 +4990,7 @@ impl<T: Task> Inner<T> {
             if let Some(insert) = timer_insert {
                 insert(worker, 1000, TimerPayload::AuxWorkTimeout);
             } else {
-                self.start_aux_work_timer(worker);
+                self.start_aux_work_timer();
             }
         }
     }
@@ -4989,7 +5000,7 @@ impl<T: Task> Inner<T> {
     // Port of erts/emulator/beam/erl_process.c:2882 (setup_aux_work_timer), OTP-29.1.1.
     fn setup_aux_work_timer(&self, esdp: &ErtsSchedulerData<T>) {
         match esdp.worker.filter(|_| esdp.timer_wheel.is_some()) {
-            Some(worker) => self.start_aux_work_timer(worker),
+            Some(_) => self.start_aux_work_timer(),
             None => {
                 self.set_aux_work_flags_wakeup_tid(1, ssi_aux_work_flags::ERTS_SSI_AUX_WORK_SET_TMO)
             }
@@ -5844,7 +5855,7 @@ impl<T: Task> Inner<T> {
             return;
         };
         if !pause {
-            self.resume_bif_timers(pid, &process);
+            self.resume_bif_timers(&process);
             return;
         }
         // Exit has to destroy the paused list (erts_destroy_paused_bif_timers).
@@ -5877,7 +5888,7 @@ impl<T: Task> Inner<T> {
 
     /// The last resume re-arms the held timers with the time they had left, each with a fresh
     /// identity, on the resuming scheduler's wheel.
-    fn resume_bif_timers(&self, pid: Pid, process: &Process<T>) {
+    fn resume_bif_timers(&self, process: &Process<T>) {
         let list = {
             let mut btm = process.btm.lock();
             let Some(held) = btm.paused.as_mut() else {
@@ -5889,13 +5900,11 @@ impl<T: Task> Inner<T> {
             }
             btm.paused.take().map(|held| held.list).unwrap_or_default()
         };
-        let worker = self
-            .current_worker()
-            .filter(|worker| *worker < self.canceled_timers.len())
-            .unwrap_or(pid.number() as usize % self.canceled_timers.len());
+        // create_paused_bif_timer on erts_proc_sched_data(c_p): the resuming process's
+        // scheduler.
         for (remaining, payload) in list {
             let id = self.next_timer.fetch_add(1, Ordering::Relaxed);
-            let _ = self.insert_timer(worker, id, payload, remaining);
+            let _ = self.create_timer(id, payload, remaining);
         }
     }
 
@@ -6434,9 +6443,21 @@ impl<T: Task> Inner<T> {
         ms: u64,
         payload: TimerPayload<T::Message>,
         local: Option<&Local<T>>,
-        owner: Option<usize>,
     ) -> Result<TimerRef, Error> {
-        self.start_timer_payload(pid, ms, payload, local, owner, None)
+        self.start_timer_payload(pid, ms, payload, local, None)
+            .map(|timer| timer.expect("a BIF timer is created on the calling scheduler"))
+    }
+
+    /// `erts_start_timer_callback`: no handle, as erts returns none.
+    fn start_callback_timer(
+        &self,
+        pid: Pid,
+        ms: u64,
+        payload: TimerPayload<T::Message>,
+        local: Option<&Local<T>>,
+    ) -> Result<(), Error> {
+        self.start_timer_payload(pid, ms, payload, local, None)
+            .map(|_| ())
     }
 
     fn start_resolved_timer(
@@ -6454,56 +6475,59 @@ impl<T: Task> Inner<T> {
             TimerPayload::ResolvedMessage(resolve, message, wrapped),
             local,
             None,
-            None,
         )
+        .map(|timer| timer.expect("a BIF timer is created on the calling scheduler"))
     }
 
+    /// `erts_set_port_timer`: the timer goes on the wheel of the scheduler running the port.
+    // Port of erts/emulator/beam/erl_hl_timer.c:3031 (erts_set_port_timer ->
+    // create_tw_timer / create_hl_timer with erts_get_scheduler_data()), OTP-29.1.1.
     fn start_port_timer(&self, ms: u64, receiver: PortTimerReceiver) -> Result<TimerRef, Error> {
-        let wheels = self.canceled_timers.len().max(1);
-        let id = self.next_timer.fetch_add(1, Ordering::Relaxed);
         let worker = self
             .current_worker()
-            .filter(|worker| *worker < wheels)
-            .unwrap_or(id as usize % wheels);
+            .expect("a port timer is set by the scheduler executing the port");
+        let id = self.next_timer.fetch_add(1, Ordering::Relaxed);
         if ms == 0 {
             receiver.timeout();
             return Ok(TimerRef { worker, id });
         }
         let (_, deadline) = self.clock.timer_position(ms);
-        if self.current_worker() == Some(worker) {
-            let inserted = self.with_owner_timer_service(worker, |service| {
-                service.wheel.insert_port(id, deadline, receiver)
-            });
-            debug_assert!(inserted.is_some());
-        } else {
-            self.erts_schedule_misc_aux_work_raw(
-                worker + 1,
-                port_timer_insert_request::<T>,
-                misc_aux_work::boxed_arg(PortTimerInsertRequest {
-                    id,
-                    deadline,
-                    receiver,
-                }),
-            );
-        }
+        self.with_owner_timer_service(worker, |service| {
+            service.wheel.insert_port(id, deadline, receiver)
+        })
+        .expect("the current scheduler owns its timer service");
         Ok(TimerRef { worker, id })
     }
 
+    /// `setup_bif_timer` / `erts_start_timer_callback`: the timer is created on the calling
+    /// scheduler's service. Only a callback timer may be started off a normal scheduler; erts
+    /// then asks scheduler 1 to create it and returns no handle.
+    // Port of erts/emulator/beam/erl_hl_timer.c:1804 (setup_bif_timer: esdp =
+    // erts_proc_sched_data(c_p)) and :2718 (erts_start_timer_callback), OTP-29.1.1.
     fn start_timer_payload(
         &self,
         pid: Pid,
         ms: u64,
         payload: TimerPayload<T::Message>,
         local: Option<&Local<T>>,
-        owner: Option<usize>,
         caller: Option<&ProcShared<T::Message>>,
-    ) -> Result<TimerRef, Error> {
+    ) -> Result<Option<TimerRef>, Error> {
         // erts_proc_lookup_raw in `setup_bif_timer`: a managed thread reads the slot alone.
         let managed = thr_progress::is_managed_thread_of(&self.progress);
         if caller.is_none() && self.table.lookup_from(pid, managed).is_none() {
             return Err(Error::NoProcess);
         }
-        let fallback = pid.number() as usize % self.canceled_timers.len();
+        let Some(worker) = self.current_worker() else {
+            assert!(
+                matches!(
+                    payload,
+                    TimerPayload::Callback(..) | TimerPayload::AuxWorkTimeout
+                ),
+                "a BIF timer is set by a process on a normal scheduler (setup_bif_timer)"
+            );
+            self.start_callback_timer_request(ms, payload);
+            return Ok(None);
+        };
         let forced = match &payload {
             TimerPayload::Message(_, message, _) | TimerPayload::ResolvedMessage(_, message, _) => {
                 message.timer_ref_key()
@@ -6511,12 +6535,8 @@ impl<T: Task> Inner<T> {
             _ => None,
         }
         .map(|key| TimerRef::from_ref_key(key, self.canceled_timers.len()));
-        let worker = forced
-            .map(|forced| forced.worker)
-            .or(owner)
-            .or_else(|| local.map(|local| local.worker_id))
-            .filter(|worker| *worker < self.canceled_timers.len())
-            .unwrap_or(fallback);
+        // erts_sched_make_ref_in_buffer(esdp): the reference names the creating scheduler.
+        debug_assert!(forced.is_none_or(|forced| forced.worker == worker));
         let id = forced.map_or_else(|| self.next_timer.fetch_add(1, Ordering::Relaxed), |f| f.id);
         if ms == 0 {
             self.fire_timer(
@@ -6529,43 +6549,40 @@ impl<T: Task> Inner<T> {
                 local,
                 None,
             );
-            return Ok(TimerRef { worker, id });
+            return Ok(Some(TimerRef { worker, id }));
         }
-        self.insert_timer(worker, id, payload, ms)
+        Ok(Some(self.create_timer(id, payload, ms)))
     }
 
-    /// Puts a timer with identity `id` on the wheel of `worker`: directly when the caller owns
-    /// the wheel, as misc aux work on the owner otherwise.
-    // Port of erts/emulator/beam/erl_hl_timer.c:2661-2695 (create_tw_timer / create_hl_timer)
-    // and :2731 (erts_start_timer_callback schedules the creation on a scheduler), OTP-29.1.1.
-    fn insert_timer(
-        &self,
-        worker: usize,
-        id: u64,
-        payload: TimerPayload<T::Message>,
-        ms: u64,
-    ) -> Result<TimerRef, Error> {
-        if worker >= self.canceled_timers.len() {
-            return Err(Error::NoProcess);
-        }
+    /// `create_tw_timer` / `create_hl_timer` on `esdp->timer_wheel` of the calling scheduler.
+    // Port of erts/emulator/beam/erl_hl_timer.c:877 (create_tw_timer) and :1219
+    // (create_hl_timer), OTP-29.1.1.
+    fn create_timer(&self, id: u64, payload: TimerPayload<T::Message>, ms: u64) -> TimerRef {
+        let worker = self
+            .current_worker()
+            .expect("a timer is created on a normal scheduler");
         let (_, deadline) = self.clock.timer_position(ms);
-        if self.current_worker() == Some(worker) {
-            let inserted = self.with_owner_timer_service(worker, |service| {
-                self.insert_timer_on_wheel(&mut service.wheel, id, deadline, payload)
-            });
-            debug_assert!(inserted.is_some());
-        } else {
-            self.erts_schedule_misc_aux_work_raw(
-                worker + 1,
-                timer_insert_request::<T>,
-                misc_aux_work::boxed_arg(TimerInsertRequest {
-                    id,
-                    deadline,
-                    payload,
-                }),
-            );
-        }
-        Ok(TimerRef { worker, id })
+        self.with_owner_timer_service(worker, |service| {
+            self.insert_timer_on_wheel(&mut service.wheel, id, deadline, payload)
+        })
+        .expect("the current scheduler owns its timer service");
+        TimerRef { worker, id }
+    }
+
+    /// `erts_start_timer_callback` off a normal scheduler: scheduler 1 creates the timer from
+    /// its misc aux work.
+    // Port of erts/emulator/beam/erl_hl_timer.c:2700-2750 (ErtsStartCallbackTimerRequest,
+    // erts_schedule_misc_aux_work(1, scheduled_start_callback_timer)), OTP-29.1.1.
+    fn start_callback_timer_request(&self, ms: u64, payload: TimerPayload<T::Message>) {
+        let (_, timeout_pos) = self.clock.timer_position(ms);
+        self.erts_schedule_misc_aux_work_raw(
+            1,
+            scheduled_start_callback_timer::<T>,
+            misc_aux_work::boxed_arg(StartCallbackTimerRequest {
+                timeout_pos,
+                payload,
+            }),
+        );
     }
 
     fn insert_timer_on_wheel(
@@ -6653,16 +6670,11 @@ impl<T: Task> Inner<T> {
     }
 }
 
-struct TimerInsertRequest<M: SignalMessage> {
-    id: u64,
-    deadline: u64,
+/// `ErtsStartCallbackTimerRequest`: the timeout position is taken by the requester.
+// Port of erts/emulator/beam/erl_hl_timer.c:2693 (ErtsStartCallbackTimerRequest), OTP-29.1.1.
+struct StartCallbackTimerRequest<M: SignalMessage> {
+    timeout_pos: u64,
     payload: TimerPayload<M>,
-}
-
-struct PortTimerInsertRequest {
-    id: u64,
-    deadline: u64,
-    receiver: PortTimerReceiver,
 }
 
 struct BifTimerAccessRequest {
@@ -6687,10 +6699,10 @@ impl TimerAccessReply {
     }
 }
 
-/// `scheduled_start_callback_timer`'s request shape: the owner scheduler creates the timer from
-/// concrete fields instead of receiving a captured wheel operation.
-// Port of erts/emulator/beam/erl_hl_timer.c:2700-2750 (ErtsStartCallbackTimerRequest), OTP-29.1.1.
-fn timer_insert_request<T: Task>(
+/// `scheduled_start_callback_timer(req)`: scheduler 1 creates the requested callback timer on
+/// its own service.
+// Port of erts/emulator/beam/erl_hl_timer.c:2700 (scheduled_start_callback_timer), OTP-29.1.1.
+fn scheduled_start_callback_timer<T: Task>(
     local: Option<&Local<T>>,
     worker: usize,
     arg: misc_aux_work::Argument,
@@ -6698,50 +6710,20 @@ fn timer_insert_request<T: Task>(
     let Some(local) = local else {
         return;
     };
-    let request = misc_aux_work::take_boxed_arg::<TimerInsertRequest<T::Message>>(arg);
+    let request = misc_aux_work::take_boxed_arg::<StartCallbackTimerRequest<T::Message>>(arg);
     debug_assert_eq!(local.worker_id, worker);
     erts_get_scheduler_data::<T, _>(|esdp| {
         let service = esdp
             .timer_wheel
             .as_ref()
-            .expect("timer creation request runs on a scheduler");
+            .expect("scheduler 1 has a timer wheel");
         let rq = &*esdp.run_queue;
+        let id = rq.next_timer.fetch_add(1, Ordering::Relaxed);
         with_scheduler_timer_service(service, |service| {
-            rq.insert_timer_on_wheel(
-                &mut service.wheel,
-                request.id,
-                request.deadline,
-                request.payload,
-            );
+            rq.insert_timer_on_wheel(&mut service.wheel, id, request.timeout_pos, request.payload);
         });
     })
-    .expect("timer creation request runs on a scheduler thread");
-}
-
-/// Create a port timer on the scheduler named by the opaque misc-aux-work request.
-// Port of erts/emulator/beam/erl_hl_timer.c (create_tw_timer, create_hl_timer), OTP-29.1.1.
-fn port_timer_insert_request<T: Task>(
-    local: Option<&Local<T>>,
-    worker: usize,
-    arg: misc_aux_work::Argument,
-) {
-    let Some(local) = local else {
-        return;
-    };
-    let request = misc_aux_work::take_boxed_arg::<PortTimerInsertRequest>(arg);
-    debug_assert_eq!(local.worker_id, worker);
-    erts_get_scheduler_data::<T, _>(|esdp| {
-        let service = esdp
-            .timer_wheel
-            .as_ref()
-            .expect("port timer creation request runs on a scheduler");
-        with_scheduler_timer_service(service, |service| {
-            service
-                .wheel
-                .insert_port(request.id, request.deadline, request.receiver);
-        });
-    })
-    .expect("port timer creation request runs on a scheduler thread");
+    .expect("a callback timer request runs on scheduler 1");
 }
 
 /// `bif_timer_access_request(req)`: the owner scheduler performs the concrete timer access and
@@ -7009,12 +6991,11 @@ impl<T: Task> TimerCallbackCtx<T::Message> for CallbackCtx<'_, T> {
         if let Some(insert) = self.timer_insert.as_deref_mut() {
             insert(self.worker, ms, TimerPayload::Callback(self.pid, callback));
         } else {
-            let _ = self.inner.start_timer(
+            let _ = self.inner.start_callback_timer(
                 self.pid,
                 ms,
                 TimerPayload::Callback(self.pid, callback),
                 self.local,
-                Some(self.worker),
             );
         }
     }
@@ -8072,7 +8053,7 @@ impl<T: Task> RunCtx<'_, T> {
         &mut self,
         ms: u64,
         callback: TimerCallback<T::Message>,
-    ) -> Result<TimerRef, Error> {
+    ) -> Result<(), Error> {
         erts_proc_sig_send_pending(self.esdp);
         erts_start_timer_callback(self.esdp, self.proc.pid(), ms, callback)
     }
@@ -8934,9 +8915,9 @@ pub(crate) fn setup_bif_timer<T: Task>(
         ms,
         TimerPayload::Message(target, msg, wrapped),
         local,
-        None,
         Some(caller),
     )
+    .map(|timer| timer.expect("setup_bif_timer runs on the caller's scheduler"))
 }
 /// Start a timer that runs `callback` (`erts_start_timer_callback`, erl_hl_timer.c).
 pub fn erts_start_timer_callback<T: Task>(
@@ -8944,10 +8925,10 @@ pub fn erts_start_timer_callback<T: Task>(
     pid: Pid,
     ms: u64,
     callback: TimerCallback<T::Message>,
-) -> Result<TimerRef, Error> {
+) -> Result<(), Error> {
     let rq = &*esdp.run_queue;
     let local = esdp.local.as_deref();
-    rq.start_timer(pid, ms, TimerPayload::Callback(pid, callback), local, None)
+    rq.start_callback_timer(pid, ms, TimerPayload::Callback(pid, callback), local)
 }
 /// Start a BIF timer of `pid` delivering to itself (`setup_bif_timer`, erl_hl_timer.c).
 pub(crate) fn setup_bif_timer_self<T: Task>(
@@ -8959,13 +8940,7 @@ pub(crate) fn setup_bif_timer_self<T: Task>(
 ) -> Result<TimerRef, Error> {
     let rq = &*esdp.run_queue;
     let local = esdp.local.as_deref();
-    rq.start_timer(
-        pid,
-        ms,
-        TimerPayload::Message(pid, msg, wrapped),
-        local,
-        None,
-    )
+    rq.start_timer(pid, ms, TimerPayload::Message(pid, msg, wrapped), local)
 }
 
 /// Scheduler facade. Dropping it stops and joins worker threads.
@@ -10597,9 +10572,8 @@ impl<T: Task> Scheduler<T> {
             .is_ok()
     }
 
-    /// Start a port timer on the timer wheel of the calling scheduler (or of a wheel picked by
-    /// timer id from any other thread); `callback` runs on the wheel's scheduler when it
-    /// expires.
+    /// Start a port timer on the timer wheel of the scheduler executing the port; `callback`
+    /// runs on that scheduler when it expires.
     ///
     /// Port of erts/emulator/beam/erl_hl_timer.c:3031 (erts_set_port_timer), OTP-29.1.1.
     pub fn start_port_timer(
@@ -10618,15 +10592,17 @@ impl<T: Task> Scheduler<T> {
         self.inner.access_bif_timer(reference, true, None);
     }
 
-    /// Schedule an opaque envelope for future delivery.
+    /// Schedule an opaque envelope for future delivery. Called on a normal scheduler of this
+    /// runtime, whose wheel gets the timer (setup_bif_timer, erl_hl_timer.c).
     pub fn start_timer(&self, pid: Pid, ms: u64, msg: T::Message) -> Result<TimerRef, Error> {
         self.inner
-            .start_timer(pid, ms, TimerPayload::Message(pid, msg, true), None, None)
+            .start_timer(pid, ms, TimerPayload::Message(pid, msg, true), None)
     }
-    /// Schedule a plain message, as `send_after` does in OTP.
+    /// Schedule a plain message, as `send_after` does in OTP; on a normal scheduler, as
+    /// [`Scheduler::start_timer`].
     pub fn send_after(&self, pid: Pid, ms: u64, msg: T::Message) -> Result<TimerRef, Error> {
         self.inner
-            .start_timer(pid, ms, TimerPayload::Message(pid, msg, false), None, None)
+            .start_timer(pid, ms, TimerPayload::Message(pid, msg, false), None)
     }
     /// Maps the messages of every BIF timer through `f`, one result per timer.
     ///
@@ -12079,31 +12055,18 @@ pub fn erts_set_proc_timer_term<T: Task>(
     check_canceled_queue(esdp);
     let inner: &Inner<T> = &esdp.run_queue;
     let id = inner.next_timer.fetch_add(1, Ordering::Relaxed);
-    if let (Some(worker), Some(service)) = (esdp.worker, esdp.timer_wheel.as_ref()) {
-        timer.worker.store(worker, Ordering::Relaxed);
-        timer.word.store(id, Ordering::Release);
-        with_scheduler_timer_service(service, |service| {
-            service
-                .wheel
-                .insert(id, timeout_pos, TimerPayload::Wake(pid));
-        });
-        return;
-    }
-    // A dirty scheduler has no timer wheel: the timer is created on a normal scheduler's
-    // wheel from its misc aux work, as erts_start_timer_callback does.
-    let wheels = inner.canceled_timers.len().max(1);
-    let owner = pid.number() as usize % wheels;
-    timer.worker.store(owner, Ordering::Relaxed);
+    // set_proc_timer_common: `esdp = erts_proc_sched_data(c_p)`, a normal scheduler; a
+    // process never waits on a dirty scheduler.
+    let (Some(worker), Some(service)) = (esdp.worker, esdp.timer_wheel.as_ref()) else {
+        panic!("a receive timer is set on a normal scheduler (set_proc_timer_common)");
+    };
+    timer.worker.store(worker, Ordering::Relaxed);
     timer.word.store(id, Ordering::Release);
-    let rel = timeout_pos.saturating_sub(inner.clock.now_ms()).max(1);
-    if inner
-        .insert_timer(owner, id, TimerPayload::Wake(pid), rel)
-        .is_err()
-    {
-        let _ = timer
-            .word
-            .compare_exchange(id, 0, Ordering::AcqRel, Ordering::Relaxed);
-    }
+    with_scheduler_timer_service(service, |service| {
+        service
+            .wheel
+            .insert(id, timeout_pos, TimerPayload::Wake(pid));
+    });
 }
 
 /// `erts_set_proc_timer_uword(c_p, tmo)` when the last suspend releases a receive timer.
@@ -12549,7 +12512,6 @@ impl<T: Task> NativeSend<T::Message> for WorkerSender<T> {
                 ms,
                 TimerPayload::Message(target, msg, wrapped),
                 Some(local),
-                None,
             ))
         })
         .flatten()
@@ -12852,16 +12814,17 @@ fn notify_alloc_owner_flags(instance: usize, flags: u32) {
     }
 }
 
-/// Registers a scheduler as the waker of its allocator instance for the life of its thread.
+/// Registers a thread as the waker of the allocator instance it handles delayed frees for, for
+/// the life of its thread: normal scheduler `no` for instance `no`, the standard aux thread for
+/// instance 0 (`ERTS_SCHED_SLEEP_INFO_IX(ix - 1)` is the aux thread's SSI for `ix == 0`).
 struct AllocOwnerWaker(usize);
 
 impl AllocOwnerWaker {
-    fn install<T: Task>(inner: &Arc<Inner<T>>, worker: usize) -> Self {
-        let instance = worker + 1;
+    fn install<T: Task>(inner: &Arc<Inner<T>>, instance: usize) -> Self {
         let weak = Arc::downgrade(inner);
         let wake: OwnerWaker = Box::new(move |flags| {
             if let Some(inner) = weak.upgrade() {
-                inner.set_aux_work_flags_wakeup(worker, flags);
+                inner.set_aux_work_flags_wakeup_tid(instance, flags);
             }
         });
         ALLOC_OWNER_WAKERS
@@ -13047,12 +13010,7 @@ fn check_activities_to_run<T: Task>(
         inner
             .set_aux_work_flags_wakeup(id, ssi_aux_work_flags::ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP);
     }
-    if esdp
-        .aux_work_data
-        .dd_thr_prgr
-        .get()
-        .is_some_and(|target| thr_progress::erts_thr_progress_has_reached(&inner.progress, target))
-    {
+    if esdp.aux_work_data.dd_thr_prgr_ready(&inner.progress) {
         inner.set_aux_work_flags_wakeup(id, ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD_THR_PRGR);
     }
     if halting() {
@@ -13115,6 +13073,7 @@ fn check_activities_to_run<T: Task>(
                 esdp.aux_work_data.later_ref(),
                 inner.progress.current_value(),
             )
+            || esdp.aux_work_data.dd_thr_prgr_ready(&inner.progress)
         {
             ssi::sched_wait_clear(ssi, ssi.flags.load(Ordering::Acquire));
             return None;
@@ -13372,6 +13331,7 @@ fn check_activities_to_run<T: Task>(
                 esdp.aux_work_data.later_ref(),
                 inner.progress.current_value(),
             )
+            || esdp.aux_work_data.dd_thr_prgr_ready(&inner.progress)
         {
             break ssi.flags.load(Ordering::Acquire);
         }
@@ -13607,7 +13567,7 @@ fn worker_loop<T: Task>(inner: Arc<Inner<T>>, id: usize, local: Local<T>) {
     // instance 0, which is correct for a second runtime in the same process.
     let _owner_waker =
         match arinsal_alloc::register_thread(arinsal_alloc::ThreadKind::Scheduler(id + 1)) {
-            Ok(instance) if instance == id + 1 => Some(AllocOwnerWaker::install(&inner, id)),
+            Ok(instance) if instance == id + 1 => Some(AllocOwnerWaker::install(&inner, instance)),
             _ => None,
         };
     arinsal_term::set_reader_group(id);
@@ -13669,7 +13629,7 @@ fn worker_loop<T: Task>(inner: Arc<Inner<T>>, id: usize, local: Local<T>) {
     // Port of erts/emulator/beam/erl_process.c:8746 (sched_thread_func: `if (no == 1)
     // erts_aux_work_timeout_late_init(esdp)`) and :2843, OTP-29.1.1.
     if id == 0 && aux_work_tmo::erts_aux_work_timeout_late_init() {
-        esdp.run_queue.start_aux_work_timer(id);
+        esdp.run_queue.start_aux_work_timer();
     }
     T::process_main(&esdp)
 }
@@ -13789,6 +13749,9 @@ fn aux_thread_loop<T: Task>(inner: Arc<Inner<T>>) -> ! {
     // Port of erl_process.c:3180,3207 (aux_thread: id = ix==0 ? 1 : …).
     erts_msacc_init_thread("aux", 1, true);
     crate::msacc::erts_msacc_set_state(MsaccState::Other);
+    // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_register_delayed_dealloc_handler_thread
+    // with ix 0, called from aux_thread): the aux thread handles the delayed frees of instance 0.
+    let _owner_waker = AllocOwnerWaker::install(&inner, 0);
     let ssi = &*inner.aux_ssi;
     *AUX_THREAD_SSI.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&inner.aux_ssi);
     let aux_work_data = ErtsAuxWorkData::new(0);
@@ -13802,6 +13765,15 @@ fn aux_thread_loop<T: Task>(inner: Arc<Inner<T>>) -> ! {
             inner.set_aux_work_flags_wakeup_tid(
                 0,
                 ssi_aux_work_flags::ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP,
+            );
+        }
+        // The delayed frees of instance 0 wait for the thread progress value
+        // `handle_delayed_dealloc` asked for (erl_process.c, ERTS_SSI_AUX_WORK_DD_THR_PRGR); the
+        // flag is raised again once it is reached, as a normal scheduler does between processes.
+        if aux_work_data.dd_thr_prgr_ready(&inner.progress) {
+            inner.set_aux_work_flags_wakeup_tid(
+                0,
+                ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD_THR_PRGR,
             );
         }
         // Port of erl_process.c:3239 (aux_thread: handle_aux_work when ssi->aux_work is

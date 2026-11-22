@@ -1,8 +1,5 @@
-use arinsal_ets::{
-    ConcurrentTable, Protection, Registry, TableOptions, TableType, WriteConcurrency,
-};
+use arinsal_ets::{Protection, Registry, SharedTable, TableOptions, TableType, WriteConcurrency};
 use arinsal_term::{Term, TermBuilder, VecHeap, global_atoms};
-use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
@@ -22,7 +19,7 @@ fn options() -> TableOptions {
     }
 }
 
-fn insert_range(table: &ConcurrentTable, start: i64, count: i64) {
+fn insert_range(table: &SharedTable, start: i64, count: i64) {
     let mut heap = VecHeap::new();
     for offset in 0..count {
         if offset % 4096 == 0 {
@@ -31,8 +28,14 @@ fn insert_range(table: &ConcurrentTable, start: i64, count: i64) {
         let key = start + offset;
         let value = Term::small(key).unwrap();
         let object = TermBuilder::new(&mut heap).tuple(&[value, value]).unwrap();
-        table.insert_one(object).unwrap();
+        table.read().insert_term_shared(object, false).unwrap();
     }
+}
+
+fn shared_table(options: TableOptions) -> SharedTable {
+    let mut registry = Registry::new();
+    let tid = registry.create(options).unwrap();
+    registry.shared(tid).unwrap().clone()
 }
 
 fn main() {
@@ -102,16 +105,16 @@ fn main() {
     for run in 0..5 {
         let mut concurrent_options = options();
         concurrent_options.write_concurrency = WriteConcurrency::Enabled;
-        let single_table = ConcurrentTable::new(concurrent_options, 1).unwrap();
+        let single_table = shared_table(concurrent_options);
         let start = Instant::now();
         insert_range(&single_table, 0, SCALE_OPS);
         single_ns = single_ns.min(start.elapsed().as_nanos() as f64 / SCALE_OPS as f64);
 
-        let parallel_table = Arc::new(ConcurrentTable::new(concurrent_options, 8).unwrap());
+        let parallel_table = shared_table(concurrent_options);
         let start = Instant::now();
         let mut workers = Vec::with_capacity(8);
         for worker in 0..8_i64 {
-            let table = Arc::clone(&parallel_table);
+            let table = parallel_table.clone();
             workers.push(thread::spawn(move || {
                 insert_range(&table, worker * (SCALE_OPS / 8), SCALE_OPS / 8);
             }));

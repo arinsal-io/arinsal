@@ -30,6 +30,7 @@ fn reactor_for(caller: u32) -> (std::sync::MutexGuard<'static, ()>, Arc<Blocking
 }
 
 fn call(op: &str, args: &[O]) -> O {
+    arinsal_vm::ensure_nif_exports();
     dispatch(op, args).unwrap_or_else(|error| panic!("{op} {args:?}: {error:?}"))
 }
 

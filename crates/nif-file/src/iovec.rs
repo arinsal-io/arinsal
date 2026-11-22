@@ -260,6 +260,7 @@ mod tests {
     use arinsal_term::{ProcessHeap, TermBuilder};
 
     fn list(heap: &mut ProcessHeap, items: &[Term]) -> Term {
+        arinsal_vm::ensure_nif_exports();
         let mut list = Term::NIL;
         for item in items.iter().rev() {
             list = TermBuilder::new(heap).cons(*item, list).unwrap();

@@ -17,4 +17,5 @@ libc = "0.2.175"
 num-traits.workspace = true
 
 [dev-dependencies]
+arinsal-vm = { path = "../vm" }
 similar-asserts = "2"

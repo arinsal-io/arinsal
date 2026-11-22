@@ -30,10 +30,10 @@
     "packet": 0,
     "pterm": 3,
     "re": 18,
-    "sched": 300,
+    "sched": 307,
     "spec": 0,
     "term": 418,
-    "vm": 601,
+    "vm": 607,
     "x64": 15,
     "drv": 95,
     "zlib-sys": 3

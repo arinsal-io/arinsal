@@ -20,5 +20,6 @@ rustix = { version = "1.1.5", features = ["fs", "process"] }
 
 [dev-dependencies]
 arinsal-difftest.workspace = true
+arinsal-vm = { path = "../vm" }
 similar-asserts = "2"
 tempfile = "3.27.0"

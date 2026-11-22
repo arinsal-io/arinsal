@@ -963,9 +963,6 @@ pub(crate) fn with_native_function_at<R>(
 // without location, then `fi.mfa`), OTP-29.1.1.
 pub(crate) fn erts_find_function_from_pc(pc: usize) -> Option<*const arinsal_term::ErtsCodeMfa> {
     static HINT: AtomicUsize = AtomicUsize::new(0);
-    if !arinsal_term::may_be_native_code_pointer(pc) {
-        return None;
-    }
     crate::code_ix::global().with_active_code_ranges(|ranges| {
         let function = function_in(find_range_with(ranges, pc, &HINT)?, pc)?;
         // The `ErtsCodeInfo` header of a module function sits right before its first

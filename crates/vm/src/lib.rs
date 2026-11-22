@@ -283,6 +283,7 @@ fn cli_help_non_pollable_registration_fires_once() {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    let _node = boot::test_node();
     let input = std::fs::File::open("/dev/null").unwrap();
     let (tx, rx) = mpsc::channel();
     let registration = check_io::register(

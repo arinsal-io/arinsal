@@ -1,11 +1,12 @@
-use arinsal_ets::{ConcurrentTable, Protection, TableOptions, TableType, WriteConcurrency};
+use arinsal_ets::{Protection, Registry, TableOptions, TableType, WriteConcurrency};
 use arinsal_term::{Term, TermBuilder, VecHeap, global_atoms};
 use std::time::Instant;
 
 fn main() {
     let iterations = 2_000_000;
-    let table = ConcurrentTable::new(
-        TableOptions {
+    let mut registry = Registry::new();
+    let tid = registry
+        .create(TableOptions {
             name: global_atoms().intern("ets_micro").unwrap(),
             named_table: false,
             table_type: TableType::Set,
@@ -17,16 +18,15 @@ fn main() {
             write_concurrency: WriteConcurrency::Enabled,
             decentralized_counters: false,
             compressed: false,
-        },
-        64,
-    )
-    .unwrap();
+        })
+        .unwrap();
+    let mut table = registry.get_mut(tid).unwrap();
     let key = Term::small(1).unwrap();
     let mut heap = VecHeap::new();
     let object = TermBuilder::new(&mut heap)
         .tuple(&[key, Term::small(0).unwrap()])
         .unwrap();
-    table.insert_one(object).unwrap();
+    table.insert(&[object]).unwrap();
 
     let start = Instant::now();
     for index in 0..iterations {
@@ -36,7 +36,7 @@ fn main() {
         let object = TermBuilder::new(&mut heap)
             .tuple(&[key, Term::small(index).unwrap()])
             .unwrap();
-        table.insert_one(object).unwrap();
+        table.insert(&[object]).unwrap();
     }
     println!(
         "single-thread overwrite: {:.1} ns/op",
