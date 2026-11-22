@@ -443,9 +443,13 @@ fn monitor_process(
             OriginMonitor::Process(crate::proc_create::OriginHalf),
         );
         process.monitors.insert(origin);
-        let signal = arinsal_sched::Signal::Monitor { half: target_half };
+        // The target half is the signal node itself.
+        let node = crate::proc_create::ProcessMonitorData::half_signal(
+            target_half,
+            arinsal_sched::lazy_meta(me, true),
+        );
         let sent = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
-            arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.signal(pid, signal))
+            arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.signal_node(pid, node))
         })
         .flatten()
         .ok_or_else(|| VmError::Unsupported("monitor: no scheduler data".into()))?;
@@ -532,9 +536,12 @@ fn demonitor(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
         // (erts_proc_sig_send_demonitor).
         OriginDemonitor::Process(origin) => {
             let target = Pid::from_data(origin.view().other());
-            let signal = arinsal_sched::Signal::DemonitorOrigin(origin);
+            let node = crate::proc_create::ProcessMonitorData::half_signal(
+                origin,
+                arinsal_sched::lazy_meta(me, false),
+            );
             let sent = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
-                arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.signal(target, signal))
+                arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.signal_node(target, node))
             })
             .flatten()
             .ok_or_else(|| VmError::Unsupported("demonitor: no scheduler data".into()))?;
@@ -1420,7 +1427,7 @@ fn link_opt(
             return ok;
         }
         if crate::trace::is_traced_fl(process, me, crate::trace::SET_ON_LINK) {
-            send_link_trace_changes(process, me, pid);
+            send_link_trace_changes(process, reg, me, pid);
         }
         let sent = scheduler.signal_ordered(me, pid, arinsal_sched::Signal::Link);
         match sent {
@@ -1558,11 +1565,16 @@ fn trace_procs(process: &mut Process, reg: *mut u64, me: Pid, event: &str, other
 /// The `set_on_link` / `set_on_first_link` trace flags the new link passes to the target.
 #[cold]
 #[inline(never)]
-fn send_link_trace_changes(process: &mut Process, me: Pid, pid: Pid) {
+fn send_link_trace_changes(process: &mut Process, reg: *mut u64, me: Pid, pid: Pid) {
     let Some(scheduler) = process.runtime.and_then(|runtime| runtime.scheduler().ok()) else {
         return;
     };
-    for change in crate::trace::linked(process, me) {
+    let Ok(changes) = with_sched(process, reg, |_, process, ctx| {
+        crate::trace::linked(process, ctx, me)
+    }) else {
+        return;
+    };
+    for change in changes {
         let signal = arinsal_sched::Signal::TraceChangeState(arinsal_sched::SharedPayload(
             std::sync::Arc::new(change),
         ));

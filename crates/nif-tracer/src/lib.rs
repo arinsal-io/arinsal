@@ -145,11 +145,11 @@ extern "C" fn enabled(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Te
     let mut to_pid = Term::NIL;
     let mut to_port = Term::NIL;
     if arinsal_nif::enif_get_local_pid(env, argv[1], &mut to_pid) != 0 {
-        if arinsal_nif::enif_is_process_alive(env, &to_pid) == 0 {
+        if raw::is_process_alive(env, &to_pid) == 0 {
             return ret;
         }
     } else if arinsal_nif::enif_get_local_port(env, argv[1], &mut to_port) != 0 {
-        if arinsal_nif::enif_is_port_alive(env, &to_port) == 0 {
+        if raw::is_port_alive(env, &to_port) == 0 {
             return ret;
         }
     } else {
@@ -278,11 +278,11 @@ extern "C" fn trace(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term
         let encoded = arinsal_nif::enif_term_to_binary(env, message, &mut binary);
         if encoded != 0 {
             let message = arinsal_nif::enif_make_binary(env, &mut binary);
-            arinsal_nif::enif_port_command(env, &to_port, std::ptr::null_mut(), message);
+            raw::port_command(env, &to_port, std::ptr::null_mut(), message);
             arinsal_nif::enif_release_binary(&mut binary);
         }
     } else {
-        arinsal_nif::enif_send(env, &to_pid, std::ptr::null_mut(), message);
+        raw::send(env, &to_pid, std::ptr::null_mut(), message);
     }
     atom(&ATOM_OK)
 }

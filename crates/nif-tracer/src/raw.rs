@@ -3,7 +3,58 @@
 
 use std::ffi::{c_int, c_void};
 
+use arinsal_nif::ErlNifEnv;
 use arinsal_term::Term;
+
+unsafe extern "C" {
+    #[link_name = "enif_is_process_alive"]
+    fn c_enif_is_process_alive(env: *mut c_void, pid: *const Term) -> c_int;
+    #[link_name = "enif_is_port_alive"]
+    fn c_enif_is_port_alive(env: *mut c_void, port: *const Term) -> c_int;
+    #[link_name = "enif_port_command"]
+    fn c_enif_port_command(
+        env: *mut c_void,
+        port: *const Term,
+        msg_env: *mut c_void,
+        msg: Term,
+    ) -> c_int;
+    #[link_name = "enif_send"]
+    fn c_enif_send(env: *mut c_void, pid: *const Term, msg_env: *mut c_void, msg: Term) -> c_int;
+}
+
+/// Query a process through the emulator's `enif_is_process_alive` export.
+pub(crate) fn is_process_alive(env: *mut ErlNifEnv, pid: *const Term) -> c_int {
+    // SAFETY: the VM exports the OTP C ABI symbol and the pointer arguments are live.
+    unsafe { c_enif_is_process_alive(env.cast(), pid) }
+}
+
+/// Query a port through the emulator's `enif_is_port_alive` export.
+pub(crate) fn is_port_alive(env: *mut ErlNifEnv, port: *const Term) -> c_int {
+    // SAFETY: the VM exports the OTP C ABI symbol and the pointer arguments are live.
+    unsafe { c_enif_is_port_alive(env.cast(), port) }
+}
+
+/// Send data through the emulator's `enif_port_command` export.
+pub(crate) fn port_command(
+    env: *mut ErlNifEnv,
+    port: *const Term,
+    msg_env: *mut ErlNifEnv,
+    msg: Term,
+) -> c_int {
+    // SAFETY: the VM exports the OTP C ABI symbol and the pointer arguments are live.
+    unsafe { c_enif_port_command(env.cast(), port, msg_env.cast(), msg) }
+}
+
+/// Send a message through the emulator's `enif_send` export.
+pub(crate) fn send(
+    env: *mut ErlNifEnv,
+    pid: *const Term,
+    msg_env: *mut ErlNifEnv,
+    msg: Term,
+) -> c_int {
+    // SAFETY: the VM exports the OTP C ABI symbol and the pointer arguments are live.
+    unsafe { c_enif_send(env.cast(), pid, msg_env.cast(), msg) }
+}
 
 /// The arguments supplied to one NIF entry point.
 pub(crate) fn args<'a>(argc: c_int, argv: *const Term) -> &'a [Term] {

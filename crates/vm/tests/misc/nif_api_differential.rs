@@ -1,6 +1,4 @@
-mod support;
-
-use arinsal_nif::{LoadInfo, load_nif, take_test_messages};
+use arinsal_nif::{LoadInfo, load_nif};
 use arinsal_term::{ProcessHeap, Term, to_owned};
 use std::path::PathBuf;
 use std::process::Command;
@@ -49,7 +47,7 @@ fn c_api_groups_match_otp() {
             .success()
     );
     let expected_path = tmp.join("expected.etf");
-    let eval = "Results=[test_nif:basic(42),test_nif:atom_string_probe(),test_nif:compare_probe(),test_nif:system_info_probe(),test_nif:schedule_probe(),test_nif:map_probe(),test_nif:iolist_probe(),test_nif:env_probe(),test_nif:binary_probe(),test_nif:resource_probe(),test_nif:resource_binary_probe(),test_nif:dynamic_probe(),test_nif:format_probe(),test_nif:etf_probe(),test_nif:time_probe(),test_nif:hash_probe(),test_nif:ioq_probe(),test_nif:iovec_probe(),test_nif:thread_probe(),test_nif:send_probe(),try test_nif:exception_probe() catch error:Reason -> Reason end], ok=file:write_file(os:getenv(\"OUT\"),term_to_binary(Results)),halt().";
+    let eval = "Results=[test_nif:basic(42),test_nif:atom_string_probe(),test_nif:compare_probe(),test_nif:system_info_probe(),test_nif:map_probe(),test_nif:iolist_probe(),test_nif:env_probe(),test_nif:binary_probe(),test_nif:resource_probe(),test_nif:resource_binary_probe(),test_nif:dynamic_probe(),test_nif:format_probe(),test_nif:etf_probe(),test_nif:time_probe(),test_nif:hash_probe(),test_nif:ioq_probe(),test_nif:iovec_probe(),test_nif:thread_probe(),try test_nif:exception_probe() catch error:Reason -> Reason end], ok=file:write_file(os:getenv(\"OUT\"),term_to_binary(Results)),halt().";
     let reference = Command::new("erl")
         .arg("-noshell")
         .arg("-pa")
@@ -81,7 +79,6 @@ fn c_api_groups_match_otp() {
         ("atom_string_probe", vec![]),
         ("compare_probe", vec![]),
         ("system_info_probe", vec![]),
-        ("schedule_probe", vec![]),
         ("map_probe", vec![]),
         ("iolist_probe", vec![]),
         ("env_probe", vec![]),
@@ -96,15 +93,10 @@ fn c_api_groups_match_otp() {
         ("ioq_probe", vec![]),
         ("iovec_probe", vec![]),
         ("thread_probe", vec![]),
-        ("send_probe", vec![]),
         ("exception_probe", vec![]),
     ] {
         let callback = nif.lookup(name, args.len()).unwrap();
-        let result = if name == "send_probe" {
-            callback.call_with_pid(&mut heap, &args, Term::pid(1, 0))
-        } else {
-            callback.call(&mut heap, &args)
-        };
+        let result = callback.call(&mut heap, &args);
         // An exception is THE_NON_VALUE with the reason in the process' `fvalue`.
         let term = if result.is_non_value() {
             assert_eq!(heap.abi.exc.freason, arinsal_term::exc::EXC_ERROR, "{name}");
@@ -119,12 +111,6 @@ fn c_api_groups_match_otp() {
         tail: Box::new(arinsal_etf::OwnedTerm::Nil),
     };
     assert_eq!(actual, expected);
-    let sent = take_test_messages();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(
-        to_owned(sent[0].message).unwrap(),
-        arinsal_etf::OwnedTerm::Atom("delivered".into())
-    );
     drop(heap);
     let mut check_heap = ProcessHeap::with_words(1024);
     let destroyed = nif

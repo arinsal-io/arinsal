@@ -258,7 +258,9 @@ pub fn resource_stop(reference: Term, event: i32, direct: bool) -> bool {
     erts_resource_stop(&bin, event, direct)
 }
 /// The resource at `data` as a magic reference term on `heap`.
-pub(crate) fn resource_term(data: *mut c_void, heap: &mut arinsal_term::VecHeap) -> Option<Term> {
+/// Build the term for a live resource in the private heap used by `enif_select`.
+// Port of erts/emulator/sys/common/erl_check_io.c (prepare_select_msg), OTP-29.1.1.
+pub fn resource_term(data: *mut c_void, heap: &mut arinsal_term::VecHeap) -> Option<Term> {
     crate::raw::with_resource(data, |bin| {
         TermBuilder::new(heap).magic_ref(bin.clone()).ok()
     })

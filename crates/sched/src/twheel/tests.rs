@@ -1,5 +1,4 @@
 use super::*;
-use std::any::Any;
 use std::cell::{Cell, RefCell};
 
 thread_local! {
@@ -14,7 +13,7 @@ fn clock() -> i64 {
     CLOCK.with(Cell::get)
 }
 
-fn record(_wheel: &mut TimerWheel, _esdp: &mut dyn Any, arg: *mut ()) {
+fn record(_wheel: &mut TimerWheel, _esdp: &mut dyn TimeoutContext, arg: *mut ()) {
     let now = NOW.with(Cell::get);
     FIRED.with(|f| f.borrow_mut().push((arg.addr(), now)));
 }
@@ -203,14 +202,14 @@ fn bump_yields_after_the_limit_and_resumes_in_the_same_slot() {
     assert_eq!(first + take_fired().len(), n);
 }
 
-fn set_at_once(wheel: &mut TimerWheel, esdp: &mut dyn Any, arg: *mut ()) {
+fn set_at_once(wheel: &mut TimerWheel, esdp: &mut dyn TimeoutContext, arg: *mut ()) {
     record(wheel, esdp, arg);
     let target = SET_TARGET.with(Cell::take).expect("target");
     let pos = NOW.with(Cell::get);
     wheel.set_timer(target, record, id(100), pos);
 }
 
-fn cancel_other(wheel: &mut TimerWheel, esdp: &mut dyn Any, arg: *mut ()) {
+fn cancel_other(wheel: &mut TimerWheel, esdp: &mut dyn TimeoutContext, arg: *mut ()) {
     record(wheel, esdp, arg);
     if let Some(target) = CANCEL_TARGET.with(Cell::take) {
         wheel.cancel_timer(target);

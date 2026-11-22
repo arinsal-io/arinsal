@@ -6,6 +6,7 @@ use arinsal_nif::{LoadInfo, load_nif};
 use arinsal_term::{ProcessHeap, Term, TermBuilder, VecHeap, global_atoms};
 
 fn main() {
+    arinsal_vm::ensure_nif_exports();
     let path = std::env::args().nth(1).expect("NIF path");
     let module = std::env::args().nth(2).unwrap_or_else(|| "nb".into());
     let mut heap = VecHeap::new();

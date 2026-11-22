@@ -8,7 +8,6 @@
 //! the resource: when the last reference to the resource goes away its monitors are removed
 //! (demonitor signals) before the destructor runs.
 use crate::ErlNifEnv;
-use crate::extras::hooks;
 use crate::raw::MonitoredResourcePayload;
 use crate::resources::{self, Resource};
 use arinsal_term::raw::magic_bin::MagicMonitor;
@@ -257,7 +256,6 @@ pub extern "C" fn enif_monitor_process(
             // The NIF passes a writable monitor buffer when it is non-NULL.
             *crate::raw::deref_mut(monitor) = handle(id);
         }
-        let send = hooks().lock().unwrap().resource_monitor;
         let count = rm.add(target, id, bin);
         let monitor = Arc::new(ResourceMonitor::new::<Resource>(
             id,
@@ -267,7 +265,7 @@ pub extern "C" fn enif_monitor_process(
         ));
         // erts_proc_sig_send_monitor: a process that cannot receive the signal is not alive;
         // the undelivered target half gives its monitor count back when it is dropped.
-        if send.is_some_and(|send| send(target, id, monitor)) {
+        if crate::raw::send_resource_monitor(target, id, monitor) {
             0
         } else {
             rm.remove(id);
@@ -305,8 +303,5 @@ pub extern "C" fn enif_demonitor_process(
 
 /// `erts_proc_sig_send_demonitor` for the target half `id` in process `target`.
 pub(crate) fn send_demonitor(target: Term, id: u64) {
-    let send = hooks().lock().unwrap().resource_demonitor;
-    if let Some(send) = send {
-        send(target, id);
-    }
+    crate::raw::send_resource_demonitor(target, id);
 }

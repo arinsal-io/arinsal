@@ -520,7 +520,7 @@ fn read_allowed(table: &arinsal_ets::Table, pid: arinsal_sched::Pid, super_user:
 
 /// The reader group of the calling scheduler: `erts_get_scheduler_id() - 1`.
 #[inline]
-fn reader_group(_process: &Process) -> usize {
+fn reader_group() -> usize {
     arinsal_term::current_reader_group()
 }
 
@@ -571,11 +571,10 @@ fn direct_lookup_named(process: &mut Process, args: &[Term]) -> Option<Term> {
     let super_user = ets_super_user(process);
     let name = args[0].as_atom()?;
     let pid = process.self_pid()?;
-    let group = reader_group(process);
     let rt = process.runtime.as_ref()?;
     rt.named_ets
         .with_table(name, |shared| {
-            let table = shared.read_at(group);
+            let table = shared.read();
             if table.is_detached()
                 || !table.options.named_table
                 || table.options.name != name
@@ -584,6 +583,11 @@ fn direct_lookup_named(process: &mut Process, args: &[Term]) -> Option<Term> {
             {
                 return None;
             }
+            let group = if table.options.write_concurrency != WriteConcurrency::Disabled {
+                reader_group()
+            } else {
+                0
+            };
             let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
             table.lookup_list_at(args[1], group, &mut heap).ok()
         })
@@ -594,12 +598,16 @@ fn direct_lookup_cached(process: &mut Process, args: &[Term]) -> Option<Term> {
     let super_user = ets_super_user(process);
     let pid = process.self_pid()?;
     let key = args[1];
-    let group = reader_group(process);
     with_cached_table(process, args[0], |shared, _options, process| {
-        let table = shared.read_at(group);
+        let table = shared.read();
         if table.is_detached() || table.is_busy() || !read_allowed(&table, pid, super_user) {
             return None;
         }
+        let group = if table.options.write_concurrency != WriteConcurrency::Disabled {
+            reader_group()
+        } else {
+            0
+        };
         let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
         // Port of erts/emulator/beam/erl_db_hash.c (db_get_hash) and
         // erl_db_tree.c (db_get_tree), OTP-29.1.1: a set holds at most one object,
@@ -623,7 +631,7 @@ fn direct_member_cached(process: &mut Process, args: &[Term]) -> Option<Term> {
     let super_user = ets_super_user(process);
     let pid = process.self_pid()?;
     let key = args[1];
-    let group = reader_group(process);
+    let group = reader_group();
     with_cached_table(process, args[0], |shared, _options, _| {
         let table = shared.read_at(group);
         if table.is_detached() || table.is_busy() || !read_allowed(&table, pid, super_user) {
@@ -655,7 +663,7 @@ fn direct_lookup_element_hit(process: &mut Process, args: &[Term]) -> Option<Ter
     }
     let pid = process.self_pid()?;
     let (key, position) = (args[1], usize::try_from(args[2].as_small()?).ok()?);
-    let group = reader_group(process);
+    let group = reader_group();
     with_cached_table(process, args[0], |shared, _, process| {
         let table = shared.read_at(group);
         if table.is_detached()
@@ -680,7 +688,7 @@ fn direct_lookup_element_cached(
     args: &[Term],
 ) -> Option<Result<Term, VmError>> {
     let caller = direct_caller(process)?;
-    let group = reader_group(process);
+    let group = reader_group();
     let (target, key, position, default) = (args[0], args[1], args[2], args.get(3).copied());
     if target.is_magic_ref() {
         with_cached_table(process, target, |shared, _, process| {
@@ -728,12 +736,11 @@ pub(crate) fn ets_delete_2(process: &mut Process, args: &[Term]) -> Result<Term,
 fn direct_delete_cached(process: &mut Process, args: &[Term]) -> Option<Term> {
     let super_user = ets_super_user(process);
     let caller = direct_caller(process)?;
-    let group = reader_group(process);
     let target = args[0];
     let key = args[1];
     if target.is_magic_ref() {
         with_cached_table(process, target, |shared, options, _| {
-            direct_delete_from_shared(shared, group, options, caller, super_user, key, None)
+            direct_delete_from_shared(shared, options, caller, super_user, key, None)
         })
     } else if let Some(name) = target.as_atom() {
         let rt = process.runtime.as_ref()?;
@@ -741,7 +748,6 @@ fn direct_delete_cached(process: &mut Process, args: &[Term]) -> Option<Term> {
             .with_table(name, |shared| {
                 direct_delete_from_shared(
                     shared,
-                    group,
                     shared.options(),
                     caller,
                     super_user,
@@ -757,7 +763,6 @@ fn direct_delete_cached(process: &mut Process, args: &[Term]) -> Option<Term> {
 
 fn direct_delete_from_shared(
     shared: &arinsal_ets::TableLock,
-    group: usize,
     options: &TableOptions,
     caller: Term,
     super_user: bool,
@@ -765,7 +770,7 @@ fn direct_delete_from_shared(
     name: Option<arinsal_term::Atom>,
 ) -> Option<Term> {
     if options.write_concurrency != WriteConcurrency::Disabled {
-        let table = shared.read_at(group);
+        let table = shared.read_at(reader_group());
         if table.is_detached()
             || name.is_some_and(|name| !table.options.named_table || table.options.name != name)
             || table.is_busy()
@@ -835,13 +840,12 @@ fn insert_one<const NEW: bool>(process: &mut Process, args: &[Term]) -> Option<T
         return None;
     }
     let caller = direct_caller(process)?;
-    let group = reader_group(process);
     let object = args[1];
     let target = args[0];
     let insert = |shared: &arinsal_ets::TableLock, name: Option<arinsal_term::Atom>| {
         let options = shared.options();
         if options.write_concurrency != WriteConcurrency::Disabled {
-            let table = shared.read_at(group);
+            let table = shared.read_at(reader_group());
             if table.is_detached()
                 || name.is_some_and(|name| !table.options.named_table || table.options.name != name)
                 || table.is_busy()
@@ -891,13 +895,11 @@ fn direct_update_counter_cached(
     args: &[Term],
 ) -> Option<Result<Term, VmError>> {
     let caller = direct_caller(process)?;
-    let group = reader_group(process);
     let target = args[0];
     if target.is_magic_ref() {
         with_cached_table(process, target, |shared, options, process| {
             direct_update_counter_from_shared(
                 shared,
-                group,
                 options,
                 caller,
                 None,
@@ -910,7 +912,6 @@ fn direct_update_counter_cached(
         match rt.named_ets.with_table(name, |shared| {
             direct_update_counter_from_shared(
                 shared,
-                group,
                 shared.options(),
                 caller,
                 Some(name),
@@ -928,7 +929,6 @@ fn direct_update_counter_cached(
 
 fn direct_update_counter_from_shared(
     shared: &arinsal_ets::TableLock,
-    group: usize,
     options: &TableOptions,
     caller: Term,
     name: Option<arinsal_term::Atom>,
@@ -937,7 +937,7 @@ fn direct_update_counter_from_shared(
 ) -> Option<Result<Term, VmError>> {
     let super_user = heap.has_flag(arinsal_term::pflags::F_ETS_SUPER_USER);
     if options.write_concurrency != WriteConcurrency::Disabled {
-        let table = shared.read_at(group);
+        let table = shared.read_at(reader_group());
         if table.is_detached()
             || name.is_some_and(|name| !table.options.named_table || table.options.name != name)
             || table.is_busy()
@@ -1049,7 +1049,7 @@ pub(crate) fn insert_args(
     };
     let single = object.is_some();
     let object = object.unwrap_or(objects);
-    let group = reader_group(process);
+    let group = reader_group();
     let heap = &mut process.heap;
     let rt = process.runtime.as_ref().ok_or_else(badarg)?;
     let mut insert = |shared: &arinsal_ets::TableLock,
@@ -1379,7 +1379,7 @@ fn lookup_args(
     key: Term,
 ) -> Result<Term, VmError> {
     let super_user = ets_super_user(process);
-    let group = reader_group(process);
+    let group = reader_group();
     let rt = process.runtime.as_ref().ok_or_else(badarg)?;
     let mut lookup = |shared: &arinsal_ets::TableLock,
                       name: Option<arinsal_term::Atom>|

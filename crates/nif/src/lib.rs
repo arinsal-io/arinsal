@@ -27,10 +27,8 @@ pub use terms::{
 };
 
 pub use extras::{
-    SelectMessage, SelectRequest, SendHook, SentMessage, VmHooks, enif_alloc_env, enif_clear_env,
-    enif_cpu_time, enif_free_env, enif_is_port_alive, enif_is_process_alive,
-    enif_make_unique_integer, enif_monotonic_time, enif_now_time, enif_port_command, enif_select,
-    enif_send, enif_term_to_binary, set_vm_hooks, take_test_messages,
+    enif_alloc_env, enif_clear_env, enif_cpu_time, enif_free_env, enif_make_unique_integer,
+    enif_monotonic_time, enif_now_time, enif_term_to_binary,
 };
 pub use ioq::{
     ERL_NIF_IOQ_NORMAL, ErlNifIOQueue, enif_ioq_create, enif_ioq_deq, enif_ioq_destroy,
@@ -40,13 +38,13 @@ pub use iovec::{ErlNifIOVec, SysIOVec, enif_inspect_iovec};
 pub use raw::MonitoredResourcePayload;
 pub use res_monitor::{
     DownFn, MonitorsOf, ResourceMonitor, ResourceMonitorCount, ResourceMonitors,
-    enif_monitor_process,
+    enif_demonitor_process, enif_monitor_process,
 };
 pub use resources::{
     LibraryRefs, enif_alloc_resource, enif_get_resource, enif_init_resource_type,
     enif_keep_resource, enif_make_resource, enif_open_resource_type, enif_open_resource_type_x,
     enif_release_resource, resource_down, resource_magic_orig_size, resource_stop,
-    resource_stop_data, resource_type_name,
+    resource_stop_data, resource_term, resource_type_name,
 };
 
 // C ABI entry points implemented by shim.c and resolved by dynamically loaded NIFs.
@@ -586,6 +584,10 @@ pub struct ErlNifEnv {
     tmp_handles: Vec<usize>,
 }
 impl ErlNifEnv {
+    /// Process identifier associated with this environment, if it belongs to a process call.
+    pub fn process_pid(&self) -> Option<Term> {
+        self.pid
+    }
     fn with_heap(heap: EnvHeap, pid: Option<Term>, independent: bool) -> Self {
         Self {
             heap,
@@ -643,6 +645,12 @@ impl ErlNifEnv {
         }
         self.exception_thrown
     }
+}
+
+/// Return the process identifier associated with a live NIF environment.
+pub fn env_pid(env: *mut ErlNifEnv) -> Option<Term> {
+    // SAFETY: the NIF ABI requires a non-null environment to remain live for the call.
+    unsafe { env.as_ref() }.and_then(ErlNifEnv::process_pid)
 }
 impl Drop for ErlNifEnv {
     fn drop(&mut self) {

@@ -983,12 +983,6 @@ pub(crate) fn special(module: &str, function: &str, arity: u8) -> Option<usize> 
         ("erlang", "nodes", 0) => bif!(crate::natives::node::nodes_0),
         ("erlang", "nodes", 2) => bif!(crate::natives::node::nodes_2),
         ("erlang", "halt", 2) => bif!(crate::natives::node::halt_2),
-        ("erlang", "bif_return_trap", 2) => {
-            bif!(crate::natives::sys::bif_return_trap_2)
-        }
-        ("erlang", "bif_handle_signals_return", 2) => {
-            bif!(crate::natives::sys::bif_handle_signals_return_2)
-        }
         // bif.c
         ("erlang", "system_flag", 2) => bif!(crate::natives::sys::system_flag_2),
         ("erlang", "display", 1) => bif!(crate::natives::sys::display_1),
@@ -1199,6 +1193,15 @@ pub(crate) fn trap_function(module: &str, function: &str, arity: u8) -> Option<u
 mod tests {
     use super::special;
     use crate::natives::external;
+
+    #[test]
+    fn return_and_signal_continuations_are_hidden_trap_functions() {
+        for function in ["bif_return_trap", "bif_handle_signals_return"] {
+            similar_asserts::assert_eq!(special("erlang", function, 2), None);
+            assert!(!super::has_function("erlang", function, 2));
+            assert!(super::trap_function("erlang", function, 2).is_some());
+        }
+    }
 
     // install_bifs fills `bif_table[ep->bif_number]`; the export itself carries no function.
     #[test]

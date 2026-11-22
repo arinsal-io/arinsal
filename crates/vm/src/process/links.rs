@@ -23,18 +23,6 @@ impl Process {
         }
     }
 
-    pub(super) fn insert_spawn_origin_monitor(
-        &mut self,
-        reference: u64,
-        shared: arinsal_alloc::typed::FixAllocArc<crate::proc_create::ProcessMonitorData>,
-    ) {
-        let Some(origin) = crate::proc_create::ProcessMonitorData::take_half(shared, false) else {
-            return;
-        };
-        self.cold_mut().dist_monitors.insert(reference);
-        self.monitors.insert(origin);
-    }
-
     pub(super) fn insert_target_process_monitor_half(
         &mut self,
         target: crate::proc_create::ProcessMonitor,
@@ -46,11 +34,11 @@ impl Process {
         }
     }
 
-    /// A demonitor by reference of a NIF resource.
-    pub(super) fn remove_target_monitor(&mut self, reference: u64) {
-        if let Some(cold) = self.cold.as_deref_mut() {
-            cold.resource_monitors.remove(&reference);
-        }
+    /// A demonitor by reference of a NIF resource; true when the target half was still there.
+    pub(super) fn remove_target_monitor(&mut self, reference: u64) -> bool {
+        self.cold
+            .as_deref_mut()
+            .is_some_and(|cold| cold.resource_monitors.remove(&reference).is_some())
     }
 
     /// The demonitor signal of a local monitor carries its origin half; the target half is

@@ -10,6 +10,36 @@ use arinsal_term::{
     Term, TermBuilder, TupleRef,
 };
 use std::ffi::{CStr, c_char, c_uint, c_void};
+use std::sync::Arc;
+
+// `erl_nif.c` calls these emulator functions through declarations in its headers. The NIF
+// crate uses the same link-time contract for the two process-signal operations it owns.
+unsafe extern "Rust" {
+    fn erts_proc_sig_send_monitor(
+        target: Term,
+        id: u64,
+        monitor: Arc<crate::res_monitor::ResourceMonitor>,
+    ) -> bool;
+    fn erts_proc_sig_send_demonitor(target: Term, id: u64);
+}
+
+/// Send the target half of a resource monitor through the emulator signal path.
+pub(crate) fn send_resource_monitor(
+    target: Term,
+    id: u64,
+    monitor: Arc<crate::res_monitor::ResourceMonitor>,
+) -> bool {
+    // SAFETY: the VM executable defines this symbol with the matching Rust ABI and owns the
+    // process signal path; the Arc transfers the target half to that path.
+    unsafe { erts_proc_sig_send_monitor(target, id, monitor) }
+}
+
+/// Send the demonitor signal through the emulator signal path.
+pub(crate) fn send_resource_demonitor(target: Term, id: u64) {
+    // SAFETY: the VM executable defines this symbol with the matching Rust ABI and owns the
+    // process signal path.
+    unsafe { erts_proc_sig_send_demonitor(target, id) }
+}
 
 /// A magic payload whose destructor defers payload destruction until its monitor state reaches
 /// zero, and whose monitor state stays at a stable address inside the payload.

@@ -1,0 +1,318 @@
+// Port of erts/emulator/beam/erl_nif.c and erts/emulator/sys/common/erl_check_io.c.
+//! NIF entry points that call directly into emulator process, port, and poll structures.
+
+use arinsal_term::{Term, TermBuilder, VecHeap, copy_term, size_object};
+use std::ffi::{c_int, c_void};
+use std::hint::black_box;
+use std::sync::Arc;
+
+const ERL_NIF_THR_UNDEFINED: c_int = 0;
+const ERL_NIF_THR_NORMAL_SCHEDULER: c_int = 1;
+const SELECT_READ: c_int = 1;
+const SELECT_WRITE: c_int = 1 << 1;
+const SELECT_STOP: c_int = 1 << 2;
+const SELECT_CANCEL: c_int = 1 << 3;
+const SELECT_CUSTOM_MSG: c_int = 1 << 4;
+const SELECT_FAILED: c_int = 1 << 3;
+
+/// Keep the VM's NIF entry points in the executable symbol table for `dlopen` resolution.
+pub(crate) fn retain_exports() {
+    let exports: &[usize] = &[
+        enif_send as *const () as usize,
+        enif_whereis_pid as *const () as usize,
+        enif_whereis_port as *const () as usize,
+        enif_is_process_alive as *const () as usize,
+        enif_is_port_alive as *const () as usize,
+        enif_is_current_process_alive as *const () as usize,
+        enif_port_command as *const () as usize,
+        enif_select as *const () as usize,
+        enif_select_x as *const () as usize,
+        enif_thread_type as *const () as usize,
+        super::nif::erts_proc_sig_send_monitor as *const () as usize,
+        super::nif::erts_proc_sig_send_demonitor as *const () as usize,
+    ];
+    black_box(exports);
+}
+
+/// `enif_send`: resolve the caller and receiver, enqueue the signal, then consume `msg_env`.
+// Port of erts/emulator/beam/erl_nif.c (execution_state, enif_send), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn enif_send(
+    env: *mut arinsal_nif::ErlNifEnv,
+    pid: *const Term,
+    msg_env: *mut arinsal_nif::ErlNifEnv,
+    msg: Term,
+) -> c_int {
+    let Some(target) = crate::natives::raw::nif_term(pid) else {
+        return 0;
+    };
+    let caller = arinsal_nif::env_pid(env);
+    let scheduler = enif_thread_type();
+    if caller.is_some()
+        && scheduler != ERL_NIF_THR_NORMAL_SCHEDULER
+        && crate::dirty::current_process_exiting()
+    {
+        return 0;
+    }
+    if !super::nif::send_message(caller, target, msg) {
+        return 0;
+    }
+    if !msg_env.is_null() {
+        arinsal_nif::enif_clear_env(msg_env);
+    } else if caller.is_some() && !env.is_null() && scheduler > 0 {
+        super::nif::charge_send_copy(size_object(msg));
+    }
+    1
+}
+
+/// Resolve a registered process name in the calling runtime.
+// Port of erts/emulator/beam/erl_nif.c (call_whereis, enif_whereis_pid), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn enif_whereis_pid(
+    _env: *mut arinsal_nif::ErlNifEnv,
+    name: Term,
+    out: *mut Term,
+) -> c_int {
+    let Some(pid) = super::nif::whereis_pid(name) else {
+        return 0;
+    };
+    crate::natives::raw::put_nif_term(out, pid);
+    1
+}
+
+/// Resolve a registered port name in the calling runtime.
+// Port of erts/emulator/beam/erl_nif.c (call_whereis, enif_whereis_port), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn enif_whereis_port(
+    _env: *mut arinsal_nif::ErlNifEnv,
+    name: Term,
+    out: *mut Term,
+) -> c_int {
+    let Some(port) = super::nif::whereis_port(name) else {
+        return 0;
+    };
+    crate::natives::raw::put_nif_term(out, port);
+    1
+}
+
+/// Test whether a process is present in the caller's runtime.
+// Port of erts/emulator/beam/erl_nif.c (enif_is_process_alive), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn enif_is_process_alive(
+    env: *mut arinsal_nif::ErlNifEnv,
+    pid: *const Term,
+) -> c_int {
+    let (Some(caller), Some(target)) = (
+        arinsal_nif::env_pid(env),
+        crate::natives::raw::nif_term(pid),
+    ) else {
+        return 0;
+    };
+    c_int::from(super::nif::is_process_alive(caller, target))
+}
+
+/// Test whether a local port is present in the caller's runtime.
+// Port of erts/emulator/beam/erl_nif.c (enif_is_port_alive), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn enif_is_port_alive(
+    _env: *mut arinsal_nif::ErlNifEnv,
+    port: *const Term,
+) -> c_int {
+    crate::natives::raw::nif_term(port).map_or(0, |port| c_int::from(super::nif::port_alive(port)))
+}
+
+/// Test whether the process executing this NIF is exiting.
+// Port of erts/emulator/beam/erl_nif.c (enif_is_current_process_alive), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn enif_is_current_process_alive(env: *mut arinsal_nif::ErlNifEnv) -> c_int {
+    if env.is_null()
+        || arinsal_nif::env_pid(env).is_none()
+        || enif_thread_type() == ERL_NIF_THR_UNDEFINED
+    {
+        return 0;
+    }
+    c_int::from(!crate::dirty::current_process_exiting())
+}
+
+/// Send data to a port through `erts_port_output_async`.
+// Port of erts/emulator/beam/erl_nif.c (enif_port_command), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn enif_port_command(
+    env: *mut arinsal_nif::ErlNifEnv,
+    port: *const Term,
+    _msg_env: *mut arinsal_nif::ErlNifEnv,
+    msg: Term,
+) -> c_int {
+    let Some(port) = crate::natives::raw::nif_term(port) else {
+        return 0;
+    };
+    c_int::from(super::nif::port_command(
+        arinsal_nif::env_pid(env),
+        port,
+        msg,
+    ))
+}
+
+/// The message and its private heap prepared for a read or write selection.
+struct PreparedSelectMessage {
+    recipient: Term,
+    message: Term,
+    _heap: VecHeap,
+}
+
+/// Build the event message owned by one check-io selection.
+// Port of erts/emulator/sys/common/erl_check_io.c (prepare_select_msg), OTP-29.1.1.
+fn prepare_select_msg(
+    recipient: Term,
+    flags: c_int,
+    resource: *mut c_void,
+    msg: Term,
+    event: &str,
+) -> Option<PreparedSelectMessage> {
+    let mut heap = VecHeap::new();
+    let message = if flags & SELECT_CUSTOM_MSG != 0 {
+        copy_term(msg, &mut heap).ok()?
+    } else {
+        let resource = arinsal_nif::resource_term(resource, &mut heap)?;
+        let reference = copy_term(msg, &mut heap).ok()?;
+        let atoms = arinsal_term::global_atoms();
+        let tag = Term::atom(atoms.intern("select").ok()?);
+        let event = Term::atom(atoms.intern(event).ok()?);
+        TermBuilder::new(&mut heap)
+            .tuple(&[tag, resource, reference, event])
+            .ok()?
+    };
+    Some(PreparedSelectMessage {
+        recipient,
+        message,
+        _heap: heap,
+    })
+}
+
+/// A resource retained by the shared descriptor table for an `enif_select_x` registration.
+struct SelectedResource {
+    data: usize,
+    runtime: &'static crate::process::Runtime,
+}
+
+impl arinsal_drv::NifSelectResource for SelectedResource {
+    fn id(&self) -> usize {
+        self.data
+    }
+
+    fn type_name(&self) -> String {
+        arinsal_nif::resource_type_name(self.data)
+    }
+
+    fn keep(&self) {
+        arinsal_nif::enif_keep_resource(self.data as *mut c_void);
+    }
+
+    fn release(&self) {
+        arinsal_nif::enif_release_resource(self.data as *mut c_void);
+    }
+
+    fn stop(&self, fd: i32, direct: bool) {
+        arinsal_nif::resource_stop_data(self.data, fd, direct);
+    }
+
+    fn log_error(&self, text: &str) {
+        crate::port::log_error_for(self.runtime, text);
+    }
+}
+
+/// Deliver a selected event through the target process's message queue.
+struct SelectEvent {
+    hub: super::nif::Hub,
+    recipient: arinsal_sched::Pid,
+    message: PreparedSelectMessage,
+}
+
+impl arinsal_drv::NifSelectMessage for SelectEvent {
+    fn deliver(self: Box<Self>) {
+        let Some(scheduler) = self.hub.scheduler.upgrade() else {
+            return;
+        };
+        let Ok(message) = crate::process::Message::copy_from(self.message.message) else {
+            return;
+        };
+        let _ = scheduler.send(self.hub.pid, self.recipient, message);
+    }
+
+    fn recipient(&self) -> String {
+        format!("{:?}", self.recipient)
+    }
+}
+
+/// Select an event in the shared check-io table.
+// Port of erts/emulator/sys/common/erl_check_io.c (enif_select_x), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn enif_select_x(
+    env: *mut arinsal_nif::ErlNifEnv,
+    event: c_int,
+    flags: c_int,
+    obj: *mut c_void,
+    pid: *const Term,
+    msg: Term,
+    _msg_env: *mut arinsal_nif::ErlNifEnv,
+) -> c_int {
+    let Some(hub) = super::nif::current_hub() else {
+        return i32::MIN | 8;
+    };
+    let mut messages: [Option<Box<dyn arinsal_drv::NifSelectMessage>>; 2] = [None, None];
+    if flags & (SELECT_STOP | SELECT_CANCEL) == 0 {
+        let recipient = if pid.is_null() {
+            arinsal_nif::env_pid(env)
+        } else {
+            crate::natives::raw::nif_term(pid)
+        };
+        let Some(recipient) = recipient else {
+            return i32::MIN | SELECT_FAILED;
+        };
+        for (slot, (bit, name)) in messages
+            .iter_mut()
+            .zip([(SELECT_READ, "ready_input"), (SELECT_WRITE, "ready_output")])
+        {
+            if flags & bit != 0 {
+                let Some(message) = prepare_select_msg(recipient, flags, obj, msg, name) else {
+                    return i32::MIN | SELECT_FAILED;
+                };
+                let Some(recipient) = arinsal_sched::Pid::from_term(message.recipient) else {
+                    return i32::MIN | SELECT_FAILED;
+                };
+                *slot = Some(Box::new(SelectEvent {
+                    hub: hub.clone(),
+                    recipient,
+                    message,
+                }));
+            }
+        }
+    }
+    crate::port::install_poll_backend();
+    let resource = Arc::new(SelectedResource {
+        data: obj as usize,
+        runtime: hub.runtime,
+    });
+    arinsal_drv::nif_select(resource, event, flags, messages)
+}
+
+/// Select an event without an independent message environment.
+// Port of erts/emulator/sys/common/erl_check_io.c:1231 (enif_select), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn enif_select(
+    env: *mut arinsal_nif::ErlNifEnv,
+    event: c_int,
+    flags: c_int,
+    obj: *mut c_void,
+    pid: *const Term,
+    msg: Term,
+) -> c_int {
+    enif_select_x(env, event, flags, obj, pid, msg, std::ptr::null_mut())
+}
+
+/// The scheduler type of the calling thread.
+// Port of erts/emulator/beam/erl_nif.c (enif_thread_type), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn enif_thread_type() -> c_int {
+    super::nif::thread_type()
+}
