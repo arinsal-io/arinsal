@@ -1,6 +1,7 @@
 //! Ports on the normal run queues: execution between processes, re-enqueue while active,
 //! reduction accounting, stealing by idle schedulers and evacuation of offline run queues
 //! (erl_port_task.c erts_port_task_execute, erl_process.c schedule/try_steal_task).
+use arinsal_term_test_symbols as _;
 pub mod common;
 use similar_asserts::assert_eq;
 

@@ -1,5 +1,6 @@
 use arinsal_arith::{self as arith, ArithError};
 use arinsal_term::{MAX_SMALL, ProcessHeap, Term, TermBuilder, VecHeap, from_owned, to_owned};
+use arinsal_term_test_symbols as _;
 use num_bigint::BigInt;
 
 fn small(n: i64) -> Term {

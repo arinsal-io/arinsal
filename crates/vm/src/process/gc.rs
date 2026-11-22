@@ -167,31 +167,6 @@ impl Process {
         true
     }
 
-    /// Collect after a BIF whose heap fragments outgrew the free young area.
-    /// Port of erts/emulator/beam/erl_gc.c:418 (`erts_gc_after_bif_call_lhf`), OTP-29.1.1:
-    /// the BIF result is the only live register.
-    #[inline]
-    #[cfg_attr(
-        target_arch = "x86_64",
-        allow(
-            dead_code,
-            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-        )
-    )]
-    pub(crate) fn gc_after_bif(&mut self, result: Term) -> Term {
-        // ERTS_IS_GC_AFTER_BIF_DESIRED: heap fragments or a virtual binary heap over its size;
-        // `F_DISABLE_GC` returns before any collection (erl_gc.c:403-415).
-        if !self.heap.gc_after_bif_desired() {
-            return result;
-        }
-        let mut roots = [result];
-        let live_hf_end = self.heap.bif_live_hf_end();
-        let gc = self.collect_heap_roots_objv(live_hf_end, &mut [], &mut roots, 0);
-        crate::natives::sys::after_collection(self, gc.collections, gc.words_reclaimed);
-        self.charge_gc_stats(&gc);
-        roots[0]
-    }
-
     /// Force collection with the current BEAM live-register count.
     // Port of erts/emulator/beam/erl_gc.c:1136 (`erts_garbage_collect_literals`), OTP-29.1.1.
     pub(crate) fn force_gc_live(&mut self, live: usize) {

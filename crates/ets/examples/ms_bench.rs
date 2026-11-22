@@ -2,6 +2,7 @@ use arinsal_etf::OwnedTerm;
 use arinsal_ets::match_spec::MatchProgram;
 use arinsal_ets::{Protection, Registry, TableOptions, TableType, WriteConcurrency};
 use arinsal_term::{Term, VecHeap, from_owned, global_atoms};
+use arinsal_term_test_symbols as _;
 use std::hint::black_box;
 use std::time::Instant;
 

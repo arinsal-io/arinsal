@@ -286,3 +286,6 @@ extern "C" fn trace(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term
     }
     atom(&ATOM_OK)
 }
+
+#[cfg(test)]
+use arinsal_term_test_symbols as _;

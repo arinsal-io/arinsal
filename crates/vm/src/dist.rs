@@ -111,15 +111,13 @@ fn abort_pending_connection(process: &Process, node: Term, dhandle: Term) -> Res
         let mut tables = node_tables::lock();
         // The pending connection's spawn-pending monitors are cleaned up with it
         // (dist.c:5681 abort_pending_connection: schedule_con_monitor_link_seq_cleanup).
-        let aborts = tables
-            .entries
-            .get(name.as_str())
-            .map(|dep| dep.lock())
-            .is_some_and(|entry| {
-                entry.entry_ref == entry_ref
-                    && entry.connection_id == conn_id
-                    && entry.state == node_tables::ConnState::Pending
-            });
+        let dep = node_tables::find_dist_entry(name);
+        let aborts = dep.as_ref().is_some_and(|dep| {
+            let entry = dep.lock();
+            entry.entry_ref == entry_ref
+                && entry.connection_id == conn_id
+                && entry.state == node_tables::ConnState::Pending
+        });
         let mld = if aborts { tables.take_mld(name) } else { None };
         let result = tables
             .abort_pending(name, conn_id, entry_ref)
@@ -154,7 +152,7 @@ fn parse_dhandle(term: Term) -> Result<(u32, u64), VmError> {
 /// The argument of `setup_connection_distctrl`.
 // Port of erts/emulator/beam/dist.c:5108 (ErtsSetupConnDistCtrl), OTP-29.1.1.
 struct SetupConnDistCtrl {
-    dep: Arc<node_tables::DistEntry>,
+    dep: node_tables::DistEntryRef,
     node: Term,
     dflags: u64,
     creation: u32,
@@ -208,10 +206,10 @@ fn create_channel(
         if node == crate::node_tables::this_node().0 {
             return badarg_res;
         }
-        if !tables.entries.contains_key(node.as_str()) {
+        if node_tables::find_dist_entry(node).is_none() {
             let _ = tables.new_connection(node);
         }
-        match tables.entries.get(node.as_str()).cloned() {
+        match node_tables::find_dist_entry(node) {
             Some(dep) => dep,
             None => return Ok(Term::atom(arinsal_term::atoms::SYSTEM_LIMIT)),
         }
@@ -434,10 +432,10 @@ fn setup_connection_distctrl(
     }
     c_p.heap
         .set_flag(arinsal_term::pflags::F_DISTRIBUTION, true);
-    crate::proc_create::raw::erts_psd_set_arc(
+    crate::proc_create::raw::erts_psd_set_dist_entry(
         &mut c_p.psd,
         crate::proc_create::raw::ERTS_PSD_DIST_ENTRY,
-        Some(Arc::clone(&scdcp.dep)),
+        Some(scdcp.dep.clone()),
     );
     if let Some(redsp) = redsp {
         *redsp = 5;
@@ -458,7 +456,7 @@ fn setup_connection_distctrl(
     if !matches!(connected, Ok(true)) {
         c_p.heap
             .set_flag(arinsal_term::pflags::F_DISTRIBUTION, false);
-        crate::proc_create::raw::erts_psd_set_arc::<node_tables::DistEntry>(
+        crate::proc_create::raw::erts_psd_set_dist_entry(
             &mut c_p.psd,
             crate::proc_create::raw::ERTS_PSD_DIST_ENTRY,
             None,
@@ -1286,12 +1284,12 @@ pub(crate) fn remote_pid_term<H: arinsal_term::HeapAlloc>(
         return Ok(None);
     }
     let remote = {
-        let tables = node_tables::lock();
-        tables
-            .entries
-            .values()
-            .map(|dep| dep.lock())
-            .find_map(|entry| entry.dist.as_ref()?.proxy_to_remote.get(&proxy).cloned())
+        node_tables::dist_entries()
+            .into_iter()
+            .find_map(|(_, dep)| {
+                let entry = dep.lock();
+                entry.dist.as_ref()?.proxy_to_remote.get(&proxy).cloned()
+            })
     };
     remote
         .map(|pid| from_owned(&pid, heap).map_err(|_| badarg()))
@@ -1482,7 +1480,7 @@ pub(crate) fn queue_outgoing_with_options(
     if was_idle {
         let mut tables = node_tables::lock();
         conn = Some(tables.new_connection(node).ok_or_else(badarg)?);
-        dep = tables.entries.get(node).cloned();
+        dep = node_tables::find_dist_entry(node);
     }
     let dep = dep.ok_or_else(badarg)?;
     let mut entry = dep.lock();
@@ -1603,15 +1601,13 @@ fn abort_pending_connection_locally(
 ) -> Result<(), VmError> {
     let mld = {
         let mut tables = node_tables::lock();
-        let aborts = tables
-            .entries
-            .get(node)
-            .map(|dep| dep.lock())
-            .is_some_and(|entry| {
-                entry.entry_ref == entry_ref
-                    && entry.connection_id == conn_id
-                    && entry.state == node_tables::ConnState::Pending
-            });
+        let dep = node_tables::find_dist_entry(node);
+        let aborts = dep.as_ref().is_some_and(|dep| {
+            let entry = dep.lock();
+            entry.entry_ref == entry_ref
+                && entry.connection_id == conn_id
+                && entry.state == node_tables::ConnState::Pending
+        });
         let mld = if aborts { tables.take_mld(node) } else { None };
         let _ = tables.abort_pending(node, conn_id, entry_ref);
         mld
@@ -1639,13 +1635,12 @@ pub(crate) fn net_kernel_exited(
     };
     // The controllers of the visible and hidden (connected or exiting) entries.
     let (dist_ctrl, pending) = {
-        let tables = node_tables::lock();
         let mut dist_ctrl = Vec::new();
         let mut pending = Vec::new();
-        for (name, dep) in &tables.entries {
+        for (_, dep) in node_tables::dist_entries() {
             let entry = dep.lock();
             if entry.state == node_tables::ConnState::Pending {
-                pending.push((name.clone(), entry.connection_id, entry.entry_ref));
+                pending.push((entry.name.clone(), entry.connection_id, entry.entry_ref));
             } else if entry.connected
                 && let Some(state) = entry.dist.as_ref()
             {
@@ -1717,13 +1712,15 @@ pub(crate) fn ingest_port_data(
     };
     match packet {
         Some(Ok(Some(packet))) => {
-            erts_net_message(runtime, handle, &dep.sysname, connection_id, packet);
+            let sysname = node_tables::dist_entry_name_text(dep.sysname);
+            erts_net_message(runtime, handle, &sysname, connection_id, packet);
         }
         // A fragment of a signal still being reassembled.
         Some(Ok(None)) => {}
         // dist.c erts_net_message `data_error`: erts_kill_dist_connection.
         Some(Err(_)) | None => {
-            let _ = kill_connection(runtime, &dep.sysname, connection_id);
+            let sysname = node_tables::dist_entry_name_text(dep.sysname);
+            let _ = kill_connection(runtime, &sysname, connection_id);
         }
     }
     Ok(())
@@ -1807,11 +1804,11 @@ fn reassemble_fragment(
 pub(crate) fn erts_do_net_exits(
     process: &mut Process,
     runtime: &'static crate::process::Runtime,
-    dep: &Arc<node_tables::DistEntry>,
+    dep: &node_tables::DistEntryRef,
     pid: Pid,
     reason: Term,
 ) -> Result<(), VmError> {
-    if node_tables::erts_this_dist_entry().is_some_and(|this| Arc::ptr_eq(&this, dep)) {
+    if node_tables::erts_this_dist_entry().is_some_and(|this| this.ptr_eq(dep)) {
         net_kernel_exited(process, runtime, reason)
     } else {
         erts_do_net_exits_ctrl(
@@ -1832,7 +1829,7 @@ pub(crate) fn erts_do_net_exits(
 // controller (port/process)"), OTP-29.1.1.
 pub(crate) fn erts_do_net_exits_ctrl(
     runtime: &crate::process::Runtime,
-    dep: &Arc<node_tables::DistEntry>,
+    dep: &node_tables::DistEntryRef,
     cid: crate::natives::erts_debug::DistCid,
     mut reason: Term,
 ) -> Result<(), VmError> {
@@ -1851,7 +1848,7 @@ pub(crate) fn erts_do_net_exits_ctrl(
     } else {
         owned(reason)?
     };
-    let node = dep.sysname.clone();
+    let node = node_tables::dist_entry_name_text(dep.sysname);
     if let DistCid::Port(port_id) = cid {
         // A scheduled dist command task is aborted (erts_port_task_abort(&dep->dist_cmd));
         // `dist_cmd_scheduled` stays set so none is scheduled again.
@@ -1923,10 +1920,10 @@ pub(crate) fn kill_connection(
     node: &str,
     connection_id: u32,
 ) -> Result<bool, VmError> {
-    let tables = node_tables::lock();
-    let Some(mut entry) = tables.entries.get(node).map(|dep| dep.lock()) else {
+    let Some(dep) = node_tables::find_dist_entry(node) else {
         return Ok(false);
     };
+    let mut entry = dep.lock();
     if !entry.connected
         || entry.connection_id != connection_id
         || entry.state != node_tables::ConnState::Connected
@@ -1939,7 +1936,7 @@ pub(crate) fn kill_connection(
         .as_ref()
         .map(|state| (state.port_id, state.owner));
     drop(entry);
-    drop(tables);
+    drop(dep);
     match cid {
         Some((Some(port_id), _)) => flush_port_output(runtime, port_id)?,
         Some((None, pid)) => schedule_kill_dist_ctrl_proc(runtime, pid)?,
@@ -2080,18 +2077,16 @@ fn dist_spawn_reply(
     parts: &[Term],
 ) -> Result<(), VmError> {
     let node = {
-        let tables = node_tables::lock();
-        tables
-            .entries
-            .values()
-            .map(|dep| dep.lock())
-            .find(|entry| {
+        node_tables::dist_entries()
+            .into_iter()
+            .find_map(|(_, dep)| {
+                let entry = dep.lock();
                 entry
                     .dist
                     .as_ref()
                     .is_some_and(|state| state.handle == handle)
+                    .then(|| entry.name.clone())
             })
-            .map(|entry| entry.name.clone())
     };
     let Some(_node) = node else {
         // The connection went down while the reply was routed.
@@ -2884,15 +2879,19 @@ pub(crate) fn forward_link_exit_if_proxy(
         return false;
     }
     let (remote_watcher, handle, exit_payload) = {
-        let tables = node_tables::lock();
-        let Some(mut entry) = tables.entries.values().map(|dep| dep.lock()).find(|entry| {
-            entry
-                .dist
-                .as_ref()
-                .is_some_and(|state| state.proxy_to_remote.contains_key(&watcher))
-        }) else {
+        let dep = node_tables::dist_entries()
+            .into_iter()
+            .map(|(_, dep)| dep)
+            .find(|dep| {
+                dep.lock()
+                    .dist
+                    .as_ref()
+                    .is_some_and(|state| state.proxy_to_remote.contains_key(&watcher))
+            });
+        let Some(dep) = dep else {
             return false;
         };
+        let mut entry = dep.lock();
         let state = entry.dist.as_mut().unwrap();
         let Some(remote_watcher) = state.proxy_to_remote.get(&watcher).cloned() else {
             return false;
@@ -3390,7 +3389,7 @@ fn atom_term(name: &str) -> Result<Term, VmError> {
 // no_suspend), OTP-29.1.1.
 pub(crate) struct DsigSendContext {
     /// `ctx->dep`, kept referenced while the send is parked.
-    dep: Arc<node_tables::DistEntry>,
+    dep: node_tables::DistEntryRef,
     /// `ctx->connection_id`: the connection the signal was encoded for.
     connection_id: u32,
     /// The encode phases while the send is in `ERTS_DSIG_SEND_PHASE_MSG_SIZE` ..
@@ -4186,7 +4185,8 @@ fn with_dhandle_input<R>(
     if state.input_handler != caller {
         return Err(badarg());
     }
-    f(state, &dep.sysname, conn_id)
+    let sysname = node_tables::dist_entry_name_text(dep.sysname);
+    f(state, &sysname, conn_id)
 }
 
 fn owned(term: Term) -> Result<OwnedTerm, VmError> {

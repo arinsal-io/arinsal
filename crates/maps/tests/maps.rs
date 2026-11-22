@@ -1,5 +1,6 @@
 use arinsal_maps::{MapError, from_pairs, get, iter, merge, put, put_many, remove, size, update};
 use arinsal_term::{LiteralArea, Term, VecHeap};
+use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 use std::process::Command;
 

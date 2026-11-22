@@ -1,3 +1,4 @@
+use arinsal_term_test_symbols as _;
 use std::path::{Path, PathBuf};
 
 fn beams(root: &Path, files: &mut Vec<PathBuf>) {

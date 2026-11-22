@@ -950,6 +950,28 @@ impl std::fmt::Debug for HeapFrag {
 #[derive(Debug, Default)]
 pub struct MonitorInfo(Option<Box<MonitorExtension>>);
 
+impl crate::monitor_link::MonitorDataPart for MonitorInfo {
+    fn release(&mut self) {
+        drop(self.0.take());
+    }
+
+    #[inline(always)]
+    fn monitor_flags(&self) -> u32 {
+        let Some(extension) = self.0.as_ref() else {
+            return 0;
+        };
+        let mut flags = if extension.tag.is_some() {
+            crate::monitor_link::node_flag::TAG
+        } else {
+            0
+        };
+        if extension.name.is_some() || extension.port_name.is_some() {
+            flags |= crate::monitor_link::node_flag::NAME;
+        }
+        flags
+    }
+}
+
 #[derive(Debug)]
 struct MonitorExtension {
     /// `ErtsMonitorDataTagHeap`: the DOWN tag, copied into `tag_heap`.
@@ -1329,12 +1351,26 @@ pub enum OriginMonitor {
     DistPort {
         /// Boxed so the common origin entries stay small: the monitor tree allocates a node
         /// per entry sized by its largest variant.
-        object: Box<arinsal_etf::OwnedTerm>,
+        object: std::mem::ManuallyDrop<Box<arinsal_etf::OwnedTerm>>,
     },
     Alias,
     /// `ERTS_MON_TYPE_PORT` with a port as the origin (`driver_monitor_process`): the process
     /// holds the target half.
     PortOrigin,
+}
+
+impl crate::monitor_link::MonitorDataPart for OriginMonitor {
+    fn release(&mut self) {
+        if let Self::DistPort { object } = self {
+            raw::drop_dist_port_monitor_object(object);
+        }
+    }
+}
+
+impl Drop for OriginMonitor {
+    fn drop(&mut self) {
+        crate::monitor_link::MonitorDataPart::release(self);
+    }
 }
 
 impl OriginMonitor {

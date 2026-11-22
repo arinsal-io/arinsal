@@ -2,6 +2,7 @@ use arinsal_sched::{
     Config, ErtsThrPrgrLaterOp, Event, Payload, Pid, Scheduler, Signal, Task,
     erts_schedule_thr_prgr_later_cleanup_op_current,
 };
+use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 pub mod common;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

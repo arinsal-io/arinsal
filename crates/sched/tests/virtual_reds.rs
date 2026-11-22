@@ -1,4 +1,5 @@
 //! Virtual reductions end a slice but are not work: no scheduler counter sees them.
+use arinsal_term_test_symbols as _;
 pub mod common;
 use similar_asserts::assert_eq;
 // Port of erts/emulator/beam/erl_process.c:9678 (`reds = actual_reds = calls -

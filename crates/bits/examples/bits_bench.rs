@@ -3,6 +3,7 @@ use arinsal_bits::{
     private_append, start_match,
 };
 use arinsal_term::{Term, TermBuilder, VecHeap};
+use arinsal_term_test_symbols as _;
 use std::hint::black_box;
 use std::time::Instant;
 

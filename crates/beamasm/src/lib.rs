@@ -251,3 +251,6 @@ const _: () = {
     assert!(core::mem::offset_of!(SchedulerRegisters, start_time_i) == 16512);
     assert!(core::mem::offset_of!(SchedulerRegisters, start_time) == 16520);
 };
+
+#[cfg(test)]
+use arinsal_term_test_symbols as _;

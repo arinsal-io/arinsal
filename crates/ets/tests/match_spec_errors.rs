@@ -1,6 +1,7 @@
 //! Differential tests of the match-spec compiler's error reporting against OTP 29.1.1:
 //! `erlang:match_spec_test/3` results, error lists included, for valid and invalid
 //! specifications of both dialects.
+use arinsal_term_test_symbols as _;
 
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;

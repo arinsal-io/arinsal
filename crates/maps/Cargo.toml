@@ -14,6 +14,7 @@ arinsal-term.workspace = true
 smallvec = "1.15.1"
 
 [dev-dependencies]
+arinsal-term-test-symbols = { path = "../term_test_symbols" }
 arinsal-etf.workspace = true
 arinsal-difftest.workspace = true
 proptest.workspace = true

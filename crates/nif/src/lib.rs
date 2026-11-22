@@ -1353,3 +1353,6 @@ pub(crate) fn bits(term: Term) -> u64 {
     // SAFETY: the term remains on a live heap during the call.
     unsafe { term.raw_bits() }
 }
+
+#[cfg(test)]
+use arinsal_term_test_symbols as _;

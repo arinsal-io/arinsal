@@ -1616,3 +1616,6 @@ mod layout_tests {
         );
     }
 }
+
+#[cfg(test)]
+use arinsal_term_test_symbols as _;

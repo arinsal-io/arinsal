@@ -1,4 +1,5 @@
 //! Release-mode dummy-task benchmarks: `cargo run -r -p arinsal-sched --example bench -- all`.
+use arinsal_term_test_symbols as _;
 
 #[path = "../tests/common/mod.rs"]
 pub mod common;

@@ -374,3 +374,6 @@ fn uri_term(uri: HttpUri, binary: bool) -> O {
         ]),
     }
 }
+
+#[cfg(test)]
+use arinsal_term_test_symbols as _;

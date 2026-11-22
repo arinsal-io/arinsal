@@ -2,6 +2,7 @@ use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_maps::{MapError, from_list, merge};
 use arinsal_term::{Term, VecHeap, to_owned};
+use arinsal_term_test_symbols as _;
 
 #[test]
 fn merge_badmap_argument_order_matches_otp() {

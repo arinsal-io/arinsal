@@ -1,6 +1,9 @@
 //! Release micro gate for `=:=`, `==` and `<` on the shapes the compiler compares most.
 //! Run with `cargo test -p arinsal-term --release --test eq_shapes_perf -- --ignored --nocapture`.
 
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use arinsal_term::{
     HeapAlloc, ProcessHeap, Term, TermBuilder, cmp, exact_eq, global_atoms, loose_eq,
 };

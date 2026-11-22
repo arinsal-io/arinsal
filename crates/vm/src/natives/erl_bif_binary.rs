@@ -2179,17 +2179,18 @@ fn do_binary_copy(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, arity: usize) 
     let target_bits = bits * count;
     let max_copy_bits = copy_reds(process);
     // `erts_new_bitstring(p, cbs.target_size, &cbs.target_bytes)`.
-    let Ok(mut output) = arinsal_term::raw::UninitBitstring::allocate_bits(
-        &mut ProcessHeapHandle(&mut process.heap),
-        target_bits,
-    ) else {
-        return bif_system_limit(c_p);
-    };
-    let result = output.term();
-    let Some(copied) = output.with_bytes_mut(|destination| {
-        binary_copy_loop(view, destination, 0, max_copy_bits.min(target_bits))
-    }) else {
-        return bif_badarg(c_p);
+    let (result, copied) = {
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let Ok(mut output) =
+            arinsal_term::raw::UninitBitstringWithAddress::allocate_bits(&mut heap, target_bits)
+        else {
+            return bif_system_limit(c_p);
+        };
+        let result = output.term();
+        let copied = output.with_bytes_mut(|destination| {
+            binary_copy_loop(view, destination, 0, max_copy_bits.min(target_bits))
+        });
+        (result, copied)
     };
     if copied < target_bits {
         // `ERTS_BIF_YIELD3(binary_copy_trap_export, bin, result, copied_bits)`.

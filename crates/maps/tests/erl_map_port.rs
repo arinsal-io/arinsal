@@ -3,6 +3,7 @@ use arinsal_maps::{
     flatmap_next, from_list, from_pairs, get, iter, merge, put, remove, take, update,
 };
 use arinsal_term::{Term, VecHeap, internal_hash};
+use arinsal_term_test_symbols as _;
 use std::process::Command;
 
 fn small(value: i64) -> Term {

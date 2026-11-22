@@ -1,5 +1,6 @@
 use arinsal_beam::parse;
 use arinsal_beamops::{SPECIFIC_OP_NAMES, SpecificOp, SpecificOperand, transform_module};
+use arinsal_term_test_symbols as _;
 use std::{collections::HashMap, fs, process::Command, sync::OnceLock};
 
 #[test]

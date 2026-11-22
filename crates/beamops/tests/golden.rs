@@ -5,6 +5,7 @@
 //!
 //! `BEAMOPS_GOLDEN_WRITE=1 cargo test --release -p arinsal-beamops --test golden` rewrites the
 //! fixtures from the current engine.
+use arinsal_term_test_symbols as _;
 
 use arinsal_beam::parse;
 use arinsal_beamops::{transform_module_typed, transform_module_with_line_breakpoints};

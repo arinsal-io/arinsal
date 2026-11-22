@@ -16,6 +16,7 @@ arinsal-maps.workspace = true
 crossbeam-epoch = "0.9.18"
 
 [dev-dependencies]
+arinsal-term-test-symbols = { path = "../term_test_symbols" }
 arinsal-difftest.workspace = true
 arinsal-etf.workspace = true
 similar-asserts = "2"

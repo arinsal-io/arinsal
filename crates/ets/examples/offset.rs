@@ -2,6 +2,7 @@ use arinsal_ets::{
     Protection, Registry, TableOptions, TableType, WriteConcurrency, match_spec::MatchProgram,
 };
 use arinsal_term::{Term, TermBuilder, VecHeap, global_atoms};
+use arinsal_term_test_symbols as _;
 use std::time::Instant;
 
 fn atom(name: &str) -> Term {

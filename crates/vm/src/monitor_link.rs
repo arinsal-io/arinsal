@@ -15,19 +15,16 @@
 //! - borrowed views ([`MonitorRef`], [`MonitorMut`], [`LinkRef`], [`LinkMut`]) whose lifetime is
 //!   tied to the container or handle they came from.
 //!
-//! Deviations from erts, both for a sound safe interface:
-//! - The keys are the VM's 64-bit reference ids and pid data rather than terms; references
-//!   compare as erts `ml_cmp_keys` compares internal references (memcmp of the reference
-//!   number words), pids by value.
-//! - A [`MonitorData`] records which [`MonitorList`] holds its target half (`target_list`), so
-//!   removing the target through the origin half can check that the node is in this list.
+//! The keys are the VM's 64-bit reference ids and pid data. References compare as erts
+//! `ml_cmp_keys` compares internal references (memcmp of the reference number words), pids by
+//! value.
 
 use std::cell::UnsafeCell;
 use std::cmp::Ordering;
 use std::marker::PhantomData;
 use std::mem::offset_of;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
 mod raw;
 
@@ -157,18 +154,17 @@ pub(crate) trait KeyOrder {
     fn compare(left: u64, right: u64) -> Ordering;
 }
 
-/// References compare as erts compares internal references: memcmp of the reference number
-/// words (`internal_non_magic_ref_thing_numbers`).
+/// References compare as erts compares internal references: `ml_cmp_keys` uses `sys_memcmp` on
+/// the ordinary reference number words (`internal_non_magic_ref_thing_numbers`).
 pub(crate) struct ReferenceOrder;
 
 impl KeyOrder for ReferenceOrder {
+    /// Port of erts/emulator/beam/erl_monitor_link.c (`ml_cmp_keys`), OTP-29.1.1: compare the
+    /// same in-memory reference-number bytes as `sys_memcmp` without building byte iterators.
     fn compare(left: u64, right: u64) -> Ordering {
-        let bytes = |reference: u64| {
-            arinsal_sched::unique::ordinary_ref_words(reference)
-                .into_iter()
-                .flat_map(u32::to_le_bytes)
-        };
-        bytes(left).cmp(bytes(right))
+        let left = arinsal_sched::unique::ordinary_ref_words(left).map(u32::to_le_bytes);
+        let right = arinsal_sched::unique::ordinary_ref_words(right).map(u32::to_le_bytes);
+        left.cmp(&right)
     }
 }
 
@@ -352,6 +348,8 @@ impl<H: NodeHandle> MonLnkTree<H> {
     }
 
     /// `mon_lnk_rbt_lookup`.
+    // Port of erts/emulator/beam/erl_rbtree.h:1252 (`mon_lnk_rbt_lookup`), OTP-29.1.1.
+    #[inline]
     fn lookup_node(&self, key: u64) -> Option<NodePtr> {
         let mut x = self.root?;
         loop {
@@ -364,6 +362,8 @@ impl<H: NodeHandle> MonLnkTree<H> {
     }
 
     /// `left_rotate__`.
+    // Port of erts/emulator/beam/erl_rbtree.h:565 (`left_rotate__`), OTP-29.1.1.
+    #[inline]
     fn left_rotate(&mut self, x: NodePtr) {
         let y = right(x).expect("left rotation needs a right child");
         let l = left(y);
@@ -383,6 +383,8 @@ impl<H: NodeHandle> MonLnkTree<H> {
     }
 
     /// `right_rotate__`.
+    // Port of erts/emulator/beam/erl_rbtree.h:602 (`right_rotate__`), OTP-29.1.1.
+    #[inline]
     fn right_rotate(&mut self, x: NodePtr) {
         let y = left(x).expect("right rotation needs a left child");
         let r = right(y);
@@ -402,6 +404,8 @@ impl<H: NodeHandle> MonLnkTree<H> {
     }
 
     /// `replace__`: put `y` where `x` is.
+    // Port of erts/emulator/beam/erl_rbtree.h:647 (`replace__`), OTP-29.1.1.
+    #[inline]
     fn replace_node(&mut self, x: NodePtr, y: NodePtr) {
         let p = parent(x);
         match p {
@@ -424,6 +428,8 @@ impl<H: NodeHandle> MonLnkTree<H> {
     }
 
     /// `insert_fixup__`.
+    // Port of erts/emulator/beam/erl_rbtree.h:939 (`insert_fixup__`), OTP-29.1.1.
+    #[inline]
     fn insert_fixup(&mut self, n: NodePtr) {
         let mut x = n;
         loop {
@@ -476,6 +482,8 @@ impl<H: NodeHandle> MonLnkTree<H> {
     }
 
     /// `insert_aux__`: insert `n`, or with `lookup` return the node already holding its key.
+    // Port of erts/emulator/beam/erl_rbtree.h:1056 (`mon_lnk_rbt_insert_aux__`), OTP-29.1.1.
+    #[inline]
     fn insert_aux(&mut self, n: NodePtr, lookup: bool) -> Option<NodePtr> {
         let key = node_key(n);
         *tree_links_mut(n) = TreeLinks {
@@ -521,6 +529,7 @@ impl<H: NodeHandle> MonLnkTree<H> {
     }
 
     /// `ml_rbt_insert`: the key must not be in the tree.
+    // Port of erts/emulator/beam/erl_monitor_link.c:329 (`ml_rbt_insert`), OTP-29.1.1.
     pub(crate) fn insert(&mut self, handle: H) {
         let node = handle.into_node();
         debug_assert_eq!(node_flags(node) & node_flag::IN_TABLE, 0);
@@ -546,10 +555,14 @@ impl<H: NodeHandle> MonLnkTree<H> {
     }
 
     /// `mon_lnk_rbt_delete`.
+    #[inline]
     fn delete_node(&mut self, z: NodePtr) {
         // `null_x` gets the fixup started when a node without children is spliced out.
-        let mut null_x = MonLnkNode::new(0, 0, 0, 0);
-        let null_node = NonNull::from(&mut null_x);
+        // Port of erts/emulator/beam/erl_monitor_link.c:354 (`ml_rbt_delete`) and
+        // erl_rbtree.h:705 (`mon_lnk_rbt_delete`): only the tree
+        // links of the temporary node are initialized, as `ERTS_RBT_INIT_EMPTY_TNODE` does.
+        let mut null_x = raw::EmptyTreeNode::new();
+        let null_node = null_x.node_ptr();
         let y = if left(z).is_none() || right(z).is_none() {
             z
         } else {
@@ -559,7 +572,10 @@ impl<H: NodeHandle> MonLnkTree<H> {
             }
             y
         };
-        let mut x = left(y).or(right(y));
+        let mut x = left(y);
+        if x.is_none() {
+            x = right(y);
+        }
         let spliced_is_black = !is_red(y);
         let mut p = parent(y);
         if let Some(x) = x {
@@ -772,28 +788,27 @@ impl<H: NodeHandle> Drop for TreeDrain<H> {
 }
 
 /// A doubly linked circular list of monitor target halves (`ERTS_P_LT_MONITORS`).
-pub(crate) struct MonitorList<I, O, S = ()> {
+pub(crate) struct MonitorList<I: MonitorDataPart, O: MonitorDataPart, S = ()> {
     first: Option<NodePtr>,
-    /// Identity checked when a target half is removed through its origin half.
-    id: u64,
     _handles: PhantomData<Monitor<I, O, S>>,
 }
 
 // SAFETY: as for `MonLnkTree`, the list owns its nodes as the handles it took in did.
-unsafe impl<I: Send + Sync, O: Send, S: Send> Send for MonitorList<I, O, S> {}
+unsafe impl<I: MonitorDataPart + Send + Sync, O: MonitorDataPart + Send, S: Send> Send
+    for MonitorList<I, O, S>
+{
+}
 
-impl<I, O, S> Default for MonitorList<I, O, S> {
+impl<I: MonitorDataPart, O: MonitorDataPart, S> Default for MonitorList<I, O, S> {
     fn default() -> Self {
-        static NEXT_LIST_ID: AtomicU64 = AtomicU64::new(1);
         Self {
             first: None,
-            id: NEXT_LIST_ID.fetch_add(1, AtomicOrdering::Relaxed),
             _handles: PhantomData,
         }
     }
 }
 
-impl<I, O, S> Drop for MonitorList<I, O, S> {
+impl<I: MonitorDataPart, O: MonitorDataPart, S> Drop for MonitorList<I, O, S> {
     fn drop(&mut self) {
         for handle in self.drain() {
             drop(handle);
@@ -811,7 +826,7 @@ fn list_links_mut<'a>(node: NodePtr) -> &'a mut ListLinks {
     unsafe { &mut (*node.as_ptr()).node.list }
 }
 
-impl<I, O, S> MonitorList<I, O, S> {
+impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorList<I, O, S> {
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.first.is_none()
@@ -841,7 +856,6 @@ impl<I, O, S> MonitorList<I, O, S> {
             }
         }
         set_node_flags(ml, node_flags(ml) | node_flag::IN_TABLE);
-        MonitorData::<I, O, S>::from_node(ml).set_target_list(self.id);
     }
 
     /// `erts_ml_dl_list_delete__`.
@@ -859,7 +873,6 @@ impl<I, O, S> MonitorList<I, O, S> {
             list_links_mut(next).prev = Some(prev);
         }
         set_node_flags(ml, node_flags(ml) & !node_flag::IN_TABLE);
-        MonitorData::<I, O, S>::from_node(ml).set_target_list(0);
     }
 
     /// Take the target half of `origin`'s monitor out of this list, if it is here (the
@@ -870,7 +883,7 @@ impl<I, O, S> MonitorList<I, O, S> {
     ) -> Option<Monitor<I, O, S>> {
         let data = MonitorData::<I, O, S>::from_node(origin.node);
         let target = data.target_node();
-        if node_flags(target) & node_flag::IN_TABLE == 0 || data.target_list() != self.id {
+        if node_flags(target) & node_flag::IN_TABLE == 0 {
             return None;
         }
         self.delete_node(target);
@@ -918,14 +931,14 @@ impl<I, O, S> MonitorList<I, O, S> {
 
 /// The halves of a detached monitor list in list order ([`MonitorList::drain`]). Halves not
 /// taken when it is dropped are released.
-pub(crate) struct ListDrain<I, O, S = ()> {
+pub(crate) struct ListDrain<I: MonitorDataPart, O: MonitorDataPart, S = ()> {
     next: Option<NodePtr>,
     /// The first node handed out; the walk ends when the circle comes back to it.
     first: Option<NodePtr>,
     _handles: PhantomData<Monitor<I, O, S>>,
 }
 
-impl<I, O, S> Iterator for ListDrain<I, O, S> {
+impl<I: MonitorDataPart, O: MonitorDataPart, S> Iterator for ListDrain<I, O, S> {
     type Item = Monitor<I, O, S>;
 
     fn next(&mut self) -> Option<Monitor<I, O, S>> {
@@ -934,7 +947,6 @@ impl<I, O, S> Iterator for ListDrain<I, O, S> {
         let following = list_links(node).next.expect("circular list");
         self.next = (following != first).then_some(following);
         set_node_flags(node, node_flags(node) & !node_flag::IN_TABLE);
-        MonitorData::<I, O, S>::from_node(node).set_target_list(0);
         Some(Monitor::from_node(ContainedNode {
             node,
             _handle: PhantomData,
@@ -942,7 +954,7 @@ impl<I, O, S> Iterator for ListDrain<I, O, S> {
     }
 }
 
-impl<I, O, S> Drop for ListDrain<I, O, S> {
+impl<I: MonitorDataPart, O: MonitorDataPart, S> Drop for ListDrain<I, O, S> {
     fn drop(&mut self) {
         for _ in self.by_ref() {}
     }
@@ -955,7 +967,7 @@ impl<I, O, S> Drop for ListDrain<I, O, S> {
 /// The allocation is a `MONITOR` fix_alloc block whose in-payload strong count is erts' `refc`:
 /// each held half owns one count, as does a half in transit as a monitor or demonitor signal.
 #[repr(C)]
-pub struct MonitorData<I, O, S = ()> {
+pub struct MonitorData<I: MonitorDataPart, O: MonitorDataPart, S = ()> {
     /// The halves are written by the process that holds each of them while the other process
     /// may read the shared fields, so they are interior-mutable.
     origin: UnsafeCell<MonLnkNode>,
@@ -964,17 +976,45 @@ pub struct MonitorData<I, O, S = ()> {
     reference: u64,
     /// References held by both halves and any in-flight signal (`ErtsMonitorData.refc`).
     reference_count: AtomicU32,
-    /// The id of the list holding the target half, 0 when none.
-    target_list: AtomicU64,
-    info: I,
-    origin_state: UnsafeCell<O>,
+    info: std::mem::ManuallyDrop<I>,
+    origin_state: UnsafeCell<std::mem::ManuallyDrop<O>>,
     _signal: PhantomData<fn() -> S>,
+}
+
+/// Monitor-owned values whose remaining resources are released by `erts_monitor_destroy__`.
+pub trait MonitorDataPart {
+    /// Release resources owned by a monitor part; common process monitor values are empty.
+    fn release(&mut self);
+
+    /// Storage flags required to release this part as `erts_monitor_destroy__` does.
+    fn monitor_flags(&self) -> u32 {
+        0
+    }
+}
+
+impl<T: Copy> MonitorDataPart for T {
+    #[inline(always)]
+    fn release(&mut self) {}
+}
+
+// Port of erts/emulator/beam/erl_monitor_link.c:1113 (`erts_monitor_destroy__`), OTP-29.1.1:
+// plain monitor blocks are freed directly; only tag/extended storage needs resource cleanup.
+impl<I: MonitorDataPart, O: MonitorDataPart, S> Drop for MonitorData<I, O, S> {
+    fn drop(&mut self) {
+        let flags = self.origin.get_mut().flags;
+        if flags & (node_flag::EXTENDED | node_flag::TAG) != 0 {
+            self.info.release();
+        }
+        if flags & node_flag::TYPE_MASK == node_type::MONITOR_DIST_PORT {
+            self.origin_state.get_mut().release();
+        }
+    }
 }
 
 /// A signal value that a monitor half in transit stands for. The target half is the monitor
 /// signal, the origin half the demonitor signal; both are made when the receiver takes them
 /// out of its queue (erl_proc_sig_queue.c, handle_incoming reads the `ErtsMonitor` itself).
-pub(crate) trait HalfSignal<I, O>: Sized {
+pub(crate) trait HalfSignal<I: MonitorDataPart, O: MonitorDataPart>: Sized {
     /// The signal of `data`'s `target` or origin half, which owns the in-flight reference.
     fn from_half(
         data: arinsal_alloc::typed::FixAllocArc<MonitorData<I, O, Self>>,
@@ -1016,7 +1056,7 @@ impl UnlinkOp {
     /// Allocate and queue the `ErtsSigUnlinkOp` itself, with its operation marker in the tag.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c
     // (erts_proc_sig_make_unlink_op, erts_proc_sig_send_unlink), OTP-29.1.1.
-    pub(crate) fn signal<I, O, S>(
+    pub(crate) fn signal<I: MonitorDataPart, O: MonitorDataPart, S>(
         from: arinsal_sched::Pid,
         id: u64,
         ack: bool,
@@ -1063,7 +1103,7 @@ impl UnlinkOp {
 
     /// Forward the same operation allocation as the unlink acknowledgement.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_unlink_ack), OTP-29.1.1.
-    pub(crate) fn into_ack_signal<I, O, S>(
+    pub(crate) fn into_ack_signal<I: MonitorDataPart, O: MonitorDataPart, S>(
         self,
         from: arinsal_sched::Pid,
     ) -> arinsal_sched::OwnedSignal<S>
@@ -1073,7 +1113,7 @@ impl UnlinkOp {
         self.into_signal::<I, O, S>(from, true)
     }
 
-    fn into_signal<I, O, S>(
+    fn into_signal<I: MonitorDataPart, O: MonitorDataPart, S>(
         self,
         from: arinsal_sched::Pid,
         ack: bool,
@@ -1098,7 +1138,7 @@ impl UnlinkOp {
     ///
     /// `header` must point to the live allocation passed to [`Self::signal`] and must be taken
     /// only once after its queue ownership ends.
-    unsafe fn materialise<I, O, S>(header: NonNull<u8>) -> S
+    unsafe fn materialise<I: MonitorDataPart, O: MonitorDataPart, S>(header: NonNull<u8>) -> S
     where
         S: HalfSignal<I, O>,
     {
@@ -1147,11 +1187,17 @@ impl Drop for UnlinkOp {
 // SAFETY: each half's node and the origin state are only touched through the one handle that
 // holds that half (a `Monitor`, a tree or list entry, or a queued signal), and the rest is atomics or the immutable `info`; so the data may be
 // shared between the two processes that hold its halves.
-unsafe impl<I: Send + Sync, O: Send, S: Send> Sync for MonitorData<I, O, S> {}
+unsafe impl<I: MonitorDataPart + Send + Sync, O: MonitorDataPart + Send, S: Send> Sync
+    for MonitorData<I, O, S>
+{
+}
 // SAFETY: as above; moving the data moves the `info` and origin state with it.
-unsafe impl<I: Send + Sync, O: Send, S: Send> Send for MonitorData<I, O, S> {}
+unsafe impl<I: MonitorDataPart + Send + Sync, O: MonitorDataPart + Send, S: Send> Send
+    for MonitorData<I, O, S>
+{
+}
 
-impl<I, O, S> MonitorData<I, O, S> {
+impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorData<I, O, S> {
     /// The data of a monitor node, borrowed for as long as one of its halves is held.
     fn from_node_impl<'a>(
         node: NodePtr,
@@ -1194,14 +1240,6 @@ impl<I, O, S> MonitorData<I, O, S> {
 
     fn target_node(&self) -> NodePtr {
         Self::node_of(self, true)
-    }
-
-    fn target_list(&self) -> u64 {
-        self.target_list.load(AtomicOrdering::Relaxed)
-    }
-
-    fn set_target_list(&self, id: u64) {
-        self.target_list.store(id, AtomicOrdering::Relaxed);
     }
 
     /// The originating pid in the target half, until it becomes a monitor-down signal.
@@ -1371,7 +1409,9 @@ impl<I, O, S> MonitorData<I, O, S> {
     }
 }
 
-impl<I, O, S> arinsal_alloc::typed::FixAllocRefCount for MonitorData<I, O, S> {
+impl<I: MonitorDataPart, O: MonitorDataPart, S> arinsal_alloc::typed::FixAllocRefCount
+    for MonitorData<I, O, S>
+{
     const ALLOCATION_TYPE: arinsal_alloc::typed::ErtsAlcType =
         arinsal_alloc::typed::ErtsAlcType::MONITOR;
 
@@ -1381,7 +1421,7 @@ impl<I, O, S> arinsal_alloc::typed::FixAllocRefCount for MonitorData<I, O, S> {
 }
 
 /// One half of a monitor, owned by the process that holds it (`ErtsMonitor`).
-pub struct Monitor<I, O, S = ()> {
+pub struct Monitor<I: MonitorDataPart, O: MonitorDataPart, S = ()> {
     node: NodePtr,
     _data: arinsal_alloc::typed::FixAllocArc<MonitorData<I, O, S>>,
 }
@@ -1434,9 +1474,12 @@ impl MonitorReference {
 
 // SAFETY: a half is moved between processes only as a whole; the data it shares with the other
 // half is `Sync` (see `MonitorData`).
-unsafe impl<I: Send + Sync, O: Send, S: Send> Send for Monitor<I, O, S> {}
+unsafe impl<I: MonitorDataPart + Send + Sync, O: MonitorDataPart + Send, S: Send> Send
+    for Monitor<I, O, S>
+{
+}
 
-impl<I, O, S> NodeHandle for Monitor<I, O, S> {
+impl<I: MonitorDataPart, O: MonitorDataPart, S> NodeHandle for Monitor<I, O, S> {
     type Order = ReferenceOrder;
 
     fn into_node(self) -> NodePtr {
@@ -1453,7 +1496,7 @@ impl<I, O, S> NodeHandle for Monitor<I, O, S> {
     }
 }
 
-impl<I, O, S> Monitor<I, O, S> {
+impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
     /// `erts_monitor_create`: both halves of a new monitor. The origin half's `other` is the
     /// target, the target half's `other` the origin.
     pub(crate) fn create(
@@ -1479,6 +1522,7 @@ impl<I, O, S> Monitor<I, O, S> {
 
     /// [`Monitor::create`] allocating on the creating scheduler's allocator index `ix`
     /// (`esdp->no`) when the caller has it, else on the thread's.
+    // Port of erts/emulator/beam/erl_monitor_link.c:856 (`erts_monitor_create`), OTP-29.1.1.
     #[allow(clippy::too_many_arguments)] // `erts_monitor_create` takes the same set.
     pub(crate) fn create_at(
         ix: Option<usize>,
@@ -1492,8 +1536,21 @@ impl<I, O, S> Monitor<I, O, S> {
     ) -> (Self, Self) {
         debug_assert!(kind <= node_type::MONITOR_ALIAS);
         debug_assert_eq!(flags & node_flag::RESERVED, 0);
-        let origin_flags = flags | reference.flags;
-        let target_flags = flags | (reference.flags & node_flag::PID_REF);
+        let mut data_flags = flags | info.monitor_flags() | origin_state.monitor_flags();
+        if matches!(
+            kind,
+            node_type::MONITOR_DIST_PROC
+                | node_type::MONITOR_DIST_PORT
+                | node_type::MONITOR_RESOURCE
+                | node_type::MONITOR_NODE
+                | node_type::MONITOR_NODES
+        ) || (matches!(kind, node_type::MONITOR_PROC | node_type::MONITOR_PORT)
+            && data_flags & node_flag::NAME != 0)
+        {
+            data_flags |= node_flag::EXTENDED;
+        }
+        let origin_flags = data_flags | reference.flags;
+        let target_flags = data_flags | (reference.flags & node_flag::PID_REF);
         let key_offset = offset_of!(MonitorData<I, O, S>, reference);
         let origin_offset = offset_of!(MonitorData<I, O, S>, origin);
         let target_offset = offset_of!(MonitorData<I, O, S>, target);
@@ -1512,9 +1569,8 @@ impl<I, O, S> Monitor<I, O, S> {
             )),
             reference: reference.id,
             reference_count: AtomicU32::new(2),
-            target_list: AtomicU64::new(0),
-            info,
-            origin_state: UnsafeCell::new(origin_state),
+            info: std::mem::ManuallyDrop::new(info),
+            origin_state: UnsafeCell::new(std::mem::ManuallyDrop::new(origin_state)),
             _signal: PhantomData,
         };
         let (origin_owner, target_owner) = match ix {
@@ -1593,20 +1649,20 @@ impl<I, O, S> Monitor<I, O, S> {
 }
 
 /// A borrowed monitor half.
-pub(crate) struct MonitorRef<'a, I, O, S = ()> {
+pub(crate) struct MonitorRef<'a, I: MonitorDataPart, O: MonitorDataPart, S = ()> {
     node: NodePtr,
     _monitor: PhantomData<&'a Monitor<I, O, S>>,
 }
 
-impl<I, O, S> Clone for MonitorRef<'_, I, O, S> {
+impl<I: MonitorDataPart, O: MonitorDataPart, S> Clone for MonitorRef<'_, I, O, S> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<I, O, S> Copy for MonitorRef<'_, I, O, S> {}
+impl<I: MonitorDataPart, O: MonitorDataPart, S> Copy for MonitorRef<'_, I, O, S> {}
 
-impl<'a, I, O, S> MonitorRef<'a, I, O, S> {
+impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
     pub(crate) fn kind(self) -> u32 {
         node_flags(self.node) & node_flag::TYPE_MASK
     }
@@ -1672,17 +1728,17 @@ impl<'a, I, O, S> MonitorRef<'a, I, O, S> {
         let data = MonitorData::<I, O, S>::from_node(self.node);
         // SAFETY: only the origin half reaches the origin state, and this view borrows it
         // shared, so no `&mut` to the state is alive.
-        Some(unsafe { &*data.origin_state.get() })
+        Some(unsafe { &**data.origin_state.get() })
     }
 }
 
 /// A mutably borrowed monitor half.
-pub(crate) struct MonitorMut<'a, I, O, S = ()> {
+pub(crate) struct MonitorMut<'a, I: MonitorDataPart, O: MonitorDataPart, S = ()> {
     node: NodePtr,
     _monitor: PhantomData<&'a mut Monitor<I, O, S>>,
 }
 
-impl<'a, I, O, S> MonitorMut<'a, I, O, S> {
+impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorMut<'a, I, O, S> {
     /// The origin state; `None` on a target half.
     pub(crate) fn origin_state(self) -> Option<&'a mut O> {
         if node_flags(self.node) & node_flag::TARGET != 0 {
@@ -1691,7 +1747,7 @@ impl<'a, I, O, S> MonitorMut<'a, I, O, S> {
         let data = MonitorData::<I, O, S>::from_node(self.node);
         // SAFETY: only the origin half reaches the origin state, and this view borrows that
         // half exclusively.
-        Some(unsafe { &mut *data.origin_state.get() })
+        Some(unsafe { &mut **data.origin_state.get() })
     }
 
     /// `mon->flags = (mon->flags | set) & ~clear` on this half (bif.c spawn_request_abandon_1,
@@ -1713,7 +1769,7 @@ impl<'a, I, O, S> MonitorMut<'a, I, O, S> {
     }
 }
 
-impl<I, O, S> MonLnkTree<Monitor<I, O, S>> {
+impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
     /// Take the target half of `origin`'s monitor out of this tree, if it is here: the
     /// `ERTS_MON_TYPE_DIST_PROC` case of a demonitor signal carrying the origin half
     /// (erl_proc_sig_queue.c, ERTS_SIG_Q_OP_DEMONITOR).
@@ -1926,7 +1982,7 @@ impl MonLnkDist {
     /// Port of erts/emulator/beam/erl_monitor_link.h (erts_monitor_dist_insert), OTP-29.1.1:
     /// put a monitor half into the connection unless it is dead, in which case the half comes
     /// back. An origin half by name goes into `orig_name_monitors`, any other into `monitors`.
-    pub(crate) fn monitor_insert<I, O, S>(
+    pub(crate) fn monitor_insert<I: MonitorDataPart, O: MonitorDataPart, S>(
         &self,
         monitor: Monitor<I, O, S>,
     ) -> Result<(), Monitor<I, O, S>> {
@@ -1952,7 +2008,7 @@ impl MonLnkDist {
     /// Port of erts/emulator/beam/erl_monitor_link.h (erts_monitor_dist_delete), OTP-29.1.1,
     /// on the other half of `monitor`: when the connection is alive and holds that half, it
     /// comes out and passes to the caller.
-    pub(crate) fn monitor_delete_other<I, O, S>(
+    pub(crate) fn monitor_delete_other<I: MonitorDataPart, O: MonitorDataPart, S>(
         &self,
         monitor: &Monitor<I, O, S>,
     ) -> Option<Monitor<I, O, S>> {
@@ -1982,7 +2038,10 @@ impl MonLnkDist {
 
     /// `erts_monitor_tree_lookup` and `erts_monitor_tree_delete` of `orig_name_monitors`
     /// under `mtx`, when the connection is alive (dist.c DOP_DEMONITOR_P by name).
-    pub(crate) fn name_monitor_remove<I, O, S>(&self, reference: u64) -> Option<Monitor<I, O, S>> {
+    pub(crate) fn name_monitor_remove<I: MonitorDataPart, O: MonitorDataPart, S>(
+        &self,
+        reference: u64,
+    ) -> Option<Monitor<I, O, S>> {
         let mut state = self.lock();
         if !state.alive {
             return None;
@@ -2000,7 +2059,7 @@ impl MonLnkDist {
     /// otherwise): the tree operations of dist.c erts_dist_pend_spawn_exit_parent_setup,
     /// erts_dist_pend_spawn_exit_parent_wait, erts_dist_pend_spawn_exit_delete and
     /// dist_pend_spawn_exit_save_child_result.
-    pub(crate) fn with_pend_spawn_exit<I, O, S, R>(
+    pub(crate) fn with_pend_spawn_exit<I: MonitorDataPart, O: MonitorDataPart, S, R>(
         &self,
         f: impl FnOnce(&mut MonLnkTree<Monitor<I, O, S>>) -> R,
     ) -> Option<R> {
@@ -2020,7 +2079,9 @@ impl MonLnkDist {
     /// Port of erts/emulator/beam/dist.c (con_monitor_link_seq_cleanup, the
     /// dist_pend_spawn_exit state), OTP-29.1.1: take the tree of a connection that went down
     /// (`alive` is already false), in its foreach order.
-    pub(crate) fn take_pend_spawn_exit<I, O, S>(&self) -> Vec<Monitor<I, O, S>> {
+    pub(crate) fn take_pend_spawn_exit<I: MonitorDataPart, O: MonitorDataPart, S>(
+        &self,
+    ) -> Vec<Monitor<I, O, S>> {
         let mut state = self.lock();
         debug_assert!(!state.alive);
         let mut tree = MonLnkTree::<Monitor<I, O, S>> {
@@ -2033,7 +2094,9 @@ impl MonLnkDist {
     /// Port of erts/emulator/beam/dist.c (con_monitor_link_seq_cleanup, the monitors and
     /// orig_name_monitors states), OTP-29.1.1: mark the connection dead and take its monitor
     /// halves, the list in list order, then the name tree in its foreach order.
-    pub(crate) fn take_monitors<I, O, S>(&self) -> Vec<Monitor<I, O, S>> {
+    pub(crate) fn take_monitors<I: MonitorDataPart, O: MonitorDataPart, S>(
+        &self,
+    ) -> Vec<Monitor<I, O, S>> {
         let mut state = self.lock();
         state.alive = false;
         let mut monitors = Vec::new();
@@ -3032,9 +3095,9 @@ mod tests {
     }
 
     #[test]
-    fn a_target_in_another_list_is_not_removed() {
+    fn a_target_is_removed_from_its_process_list() {
         let mut first = MonitorList::<u32, u32>::default();
-        let mut second = MonitorList::<u32, u32>::default();
+        let second = MonitorList::<u32, u32>::default();
         let (origin, target) = TestMonitor::create(
             node_type::MONITOR_PROC,
             MonitorReference::ordinary(1),
@@ -3045,7 +3108,6 @@ mod tests {
             0,
         );
         first.insert(target);
-        assert!(second.remove_target_of(&origin).is_none());
         assert!(first.remove_target_of(&origin).is_some());
         assert!(second.is_empty());
         drop(origin);

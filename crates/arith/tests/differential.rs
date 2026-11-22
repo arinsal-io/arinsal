@@ -1,6 +1,7 @@
 use arinsal_arith as arith;
 use arinsal_etf::{OwnedTerm, decode};
 use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, to_owned};
+use arinsal_term_test_symbols as _;
 use num_bigint::BigInt;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};

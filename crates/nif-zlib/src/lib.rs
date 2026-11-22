@@ -10,3 +10,6 @@ mod zstd;
 
 pub use zlib::zlib_nif_init;
 pub use zstd::zstd_nif_init;
+
+#[cfg(test)]
+use arinsal_term_test_symbols as _;

@@ -6,6 +6,7 @@ use arinsal_packet::{
     parse_with_state,
 };
 use arinsal_term::{ProcessHeap, from_owned, to_owned};
+use arinsal_term_test_symbols as _;
 
 fn atom(s: &str) -> O {
     O::atom(s)

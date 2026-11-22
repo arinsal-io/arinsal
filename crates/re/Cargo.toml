@@ -22,5 +22,6 @@ num-traits.workspace = true
 cc = "1.2.38"
 
 [dev-dependencies]
+arinsal-term-test-symbols = { path = "../term_test_symbols" }
 arinsal-difftest.workspace = true
 similar-asserts = "2"

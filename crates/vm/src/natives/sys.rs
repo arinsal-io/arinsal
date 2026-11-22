@@ -1586,16 +1586,13 @@ pub(crate) fn system_info_dump(process: &mut Process, selector: &str) -> Result<
             dump
         }
         "dist" => {
-            let tables = crate::node_tables::lock();
             let mut dump = String::new();
-            for entry in tables
-                .entries
-                .values()
-                .map(|dep| dep.lock())
-                .filter(|entry| entry.connected)
-            {
-                use std::fmt::Write as _;
-                let _ = writeln!(dump, "{} ({})", entry.name, entry.connection_id);
+            for (_, dep) in crate::node_tables::dist_entries() {
+                let entry = dep.lock();
+                if entry.connected {
+                    use std::fmt::Write as _;
+                    let _ = writeln!(dump, "{} ({})", entry.name, entry.connection_id);
+                }
             }
             dump
         }
@@ -2669,11 +2666,10 @@ fn tagged_text(name: &str, text: &str) -> arinsal_etf::OwnedTerm {
 fn dist_ctrl_info(process: &mut Process) -> Result<Term, VmError> {
     // Port of erts/emulator/beam/erl_bif_info.c (system_info_1 dist_ctrl), OTP-29.1.1:
     // enumerate the distribution table under its membership lock, then read each entry.
-    let entries = crate::node_tables::lock()
-        .entries
-        .values()
-        .filter_map(|entry| {
-            let entry = entry.lock();
+    let entries = crate::node_tables::dist_entries()
+        .into_iter()
+        .filter_map(|(_, dep)| {
+            let entry = dep.lock();
             // `{dep->sysname, dep->cid}`: the controlling port or process.
             let cid = entry
                 .dist

@@ -2,6 +2,7 @@ use arinsal_arith::mul;
 use arinsal_difftest::RefErl;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, to_owned};
+use arinsal_term_test_symbols as _;
 use num_bigint::BigInt;
 
 #[test]

@@ -1,3 +1,6 @@
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use arinsal_term::{ExternalBinary, MagicBin, MagicRef, TermBuilder, VecHeap};
 
 struct Payload;

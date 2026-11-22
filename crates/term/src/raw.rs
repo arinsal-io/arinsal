@@ -13,6 +13,45 @@ use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
 use std::ptr::NonNull;
 
+use crate::Atom;
+
+unsafe extern "Rust" {
+    #[link_name = "erts_start_timer_callback"]
+    fn start_timer_callback_ffi(timeout_ms: u64, callback: fn(usize), arg: usize);
+    #[link_name = "erts_find_or_insert_dist_entry"]
+    fn find_or_insert_dist_entry_ffi(sysname: u64) -> *mut std::ffi::c_void;
+    #[link_name = "erts_deref_dist_entry"]
+    fn deref_dist_entry_ffi(dep: *mut std::ffi::c_void);
+    #[link_name = "erts_ref_dist_entry"]
+    fn ref_dist_entry_ffi(dep: *mut std::ffi::c_void);
+}
+
+/// Start the erts timer callback for a node-table entry.
+pub(crate) fn start_timer_callback(timeout_ms: u64, callback: fn(usize), arg: usize) {
+    // SAFETY: the VM defines the matching scheduler callback ABI, and the node table keeps the
+    // entry linked until the callback's refcount recheck.
+    unsafe { start_timer_callback_ffi(timeout_ms, callback, arg) }
+}
+
+/// Find or create the distribution entry whose atom is stored in an `ErlNode`.
+pub(crate) fn find_or_insert_dist_entry(sysname: Atom) -> usize {
+    // SAFETY: the VM defines the erts-shaped table operation and returns one owned reference.
+    unsafe { find_or_insert_dist_entry_ffi(crate::Term::atom(sysname).tagged_word()) as usize }
+}
+
+/// Release the `DistEntry` reference owned by an `ErlNode`.
+pub(crate) fn deref_dist_entry(dep: usize) {
+    // SAFETY: `dep` was returned by `erts_find_or_insert_dist_entry` and remains owned by this
+    // `ErlNode` until `node_table_free`.
+    unsafe { deref_dist_entry_ffi(dep as *mut std::ffi::c_void) }
+}
+
+/// Take the `erts_this_dist_entry` reference for the current ErlNode.
+pub(crate) fn ref_dist_entry(dep: usize) {
+    // SAFETY: `dep` is the live DistEntry pointer stored in the counted current ErlNode.
+    unsafe { ref_dist_entry_ffi(dep as *mut std::ffi::c_void) }
+}
+
 // The VM owns the staged tables. Term construction crosses this link-time boundary just as
 // erts' external.c calls the fun/export table functions directly.
 unsafe extern "Rust" {
@@ -229,6 +268,18 @@ impl<const N: usize> UninitTermArray<N> {
             unsafe { self.words.get_unchecked_mut(self.len).write(value) };
             self.len += 1;
         }
+        true
+    }
+
+    /// Appends one term when the fixed array has a free slot.
+    #[inline(always)]
+    pub fn push(&mut self, value: Term) -> bool {
+        if self.len == N {
+            return false;
+        }
+        // SAFETY: the capacity check above proves this slot is in the backing array.
+        unsafe { self.words.get_unchecked_mut(self.len).write(value) };
+        self.len += 1;
         true
     }
 
@@ -595,6 +646,18 @@ impl TryFrom<Term> for Cons<'_> {
 }
 
 impl Cons<'_> {
+    /// The list cell after an `is_list` check; the assertion keeps this safe API valid for other
+    /// callers and is redundant inside the tag-conditioned loops in the list BIFs.
+    // Port of `list_val` in erts/emulator/beam/erl_term.h, OTP-29.1.1.
+    #[inline(always)]
+    pub fn expect_list(term: Term) -> Self {
+        assert!(term.0 & 3 == 1, "list term required");
+        Self {
+            word: term.0,
+            heap: PhantomData,
+        }
+    }
+
     /// The list term of this cell.
     #[inline(always)]
     pub fn term(self) -> Term {
@@ -1268,6 +1331,45 @@ pub(crate) fn node_entry<'a>(addr: usize) -> &'a crate::node_table::ErlNode {
     unsafe { &*(addr as *const crate::node_table::ErlNode) }
 }
 
+/// The `ExternalThing.node` pointer and data words of an external pid or port.
+pub(crate) fn external_thing_identity(term: Term) -> Option<(u64, usize, [u64; 1])> {
+    let header = term.header()?;
+    if !matches!(header & 63, crate::EXTERNAL_PID | crate::EXTERNAL_PORT) {
+        return None;
+    }
+    // SAFETY: the tagged header identifies a live four-word ExternalThing.
+    let ptr = unsafe { term.raw_ptr() };
+    // SAFETY: pid and port ExternalThings store the node word followed by two data words.
+    Some(unsafe { (*ptr, *ptr.add(1) as usize, [*ptr.add(3)]) })
+}
+
+/// The node pointer and normalized reference numbers of an external reference.
+pub(crate) fn external_ref_identity(term: Term) -> Option<(usize, [u32; 5], usize)> {
+    let header = term.header()?;
+    if header & 63 != crate::EXTERNAL_REF {
+        return None;
+    }
+    // SAFETY: a live external ref's header identifies its initialized payload.
+    let ptr = unsafe { term.raw_ptr() };
+    let mut ids = [0; 5];
+    // SAFETY: the external ref header bounds its count and packed id words.
+    let len = unsafe {
+        let count = (*ptr.add(3) as u32) as usize;
+        for (i, id) in ids.iter_mut().enumerate().take(count) {
+            let index = i + 1;
+            let word = *ptr.add(3 + index / 2);
+            *id = if index % 2 == 0 {
+                word as u32
+            } else {
+                (word >> 32) as u32
+            };
+        }
+        count
+    };
+    // SAFETY: `ptr` is a live ExternalThing and its second word is `ErlNode *`.
+    Some((unsafe { *ptr.add(1) as usize }, ids, len))
+}
+
 /// `DEF_WSTACK_SIZE` (global.h): the `DECLARE_WSTACK` default array length.
 pub const DEF_WSTACK_SIZE: usize = 16;
 
@@ -1680,6 +1782,49 @@ pub fn with_iolist_binary_output<R>(term: Term, f: impl FnOnce(&mut [u8]) -> R) 
 }
 
 pub use crate::bits::UninitBitstring;
+
+/// A newly allocated bitstring whose payload stays borrowed at the returned allocation address.
+///
+/// The heap borrow prevents collection or resize until the caller finishes filling the payload.
+// Port of erts/emulator/beam/erl_bits.c (`erts_new_bitstring`), OTP-29.1.1.
+pub struct UninitBitstringWithAddress<'heap> {
+    term: Term,
+    payload: &'heap mut [u8],
+}
+
+impl<'heap> UninitBitstringWithAddress<'heap> {
+    /// Allocates the term and retains the payload pointer returned by `erts_new_bitstring`.
+    pub fn allocate_bits<H: HeapAlloc + ?Sized>(
+        heap: &'heap mut H,
+        bit_len: usize,
+    ) -> Result<Self, TermError> {
+        let (term, address) = crate::TermBuilder::new(heap).bitstring_with_address(bit_len)?;
+        let byte_len = bit_len.div_ceil(8);
+        let pointer = NonNull::new(address as *mut u8).unwrap_or_else(NonNull::dangling);
+        // SAFETY: `bitstring_with_address` returns a payload covering `byte_len`; the mutable
+        // heap borrow prevents a collection or resize until this view is dropped. The term
+        // retains the off-heap owner for the same interval.
+        let payload = unsafe { std::slice::from_raw_parts_mut(pointer.as_ptr(), byte_len) };
+        if !bit_len.is_multiple_of(8)
+            && let Some(last) = payload.last_mut()
+        {
+            *last = 0;
+        }
+        Ok(Self { term, payload })
+    }
+
+    /// The allocated bitstring term.
+    #[inline(always)]
+    pub fn term(&self) -> Term {
+        self.term
+    }
+
+    /// Fills the allocation through the address returned at allocation time.
+    #[inline(always)]
+    pub fn with_bytes_mut<R>(&mut self, body: impl FnOnce(&mut [u8]) -> R) -> R {
+        body(self.payload)
+    }
+}
 
 /// End the unique writer before the completed binary is shared with Erlang code.
 pub fn finish_iolist_binary_output(term: Term) {

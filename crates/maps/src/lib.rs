@@ -2103,6 +2103,9 @@ pub fn next_term<H: HeapAlloc + ?Sized>(iterator: Term, heap: &mut H) -> MapResu
 }
 
 #[cfg(test)]
+use arinsal_term_test_symbols as _;
+
+#[cfg(test)]
 mod key_order_tests {
     use super::*;
     use std::process::Command;

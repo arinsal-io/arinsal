@@ -1,6 +1,9 @@
 //! Atom-table hash against OTP 29.1.1.
 //! `phash2(Term, 1 bsl 32)` is `make_hash2`: the low 32 bits of `atom_hash`.
 
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use std::process::Command;
 
 use arinsal_term::{

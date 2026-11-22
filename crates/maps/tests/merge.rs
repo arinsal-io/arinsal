@@ -1,6 +1,7 @@
 //! Differential tests of `maps:merge/2`, `maps:from_list/1` and `maps:from_keys/2`
 //! against `erl`: iteration order, flat size and structural sharing
 //! (`erts_debug:size/1` of the inputs and the result together).
+use arinsal_term_test_symbols as _;
 
 use arinsal_maps::{
     HashmapMergeContext, MapError, from_keys, from_list, hashmap_merge, merge, put,

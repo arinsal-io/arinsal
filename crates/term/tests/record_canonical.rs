@@ -1,5 +1,8 @@
 //! Canonical native record definitions: `erts_record_put` and `erts_canonical_record_def`.
 
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use arinsal_term::{
     Atom, LiteralArea, ProcessHeap, Term, TermBuilder, delete_module_record_definitions,
     global_atoms, put_record_definition,

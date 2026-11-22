@@ -1,3 +1,4 @@
+use arinsal_term_test_symbols as _;
 mod common;
 use arinsal_difftest::{CallResult, Error as RefError, RefErl};
 use arinsal_etf::OwnedTerm as O;

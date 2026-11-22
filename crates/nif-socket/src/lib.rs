@@ -418,3 +418,6 @@ pub(crate) fn last_error() -> O {
 pub(crate) fn notsup() -> socket::Fail {
     socket::Fail::Raise(atom("notsup"))
 }
+
+#[cfg(test)]
+use arinsal_term_test_symbols as _;

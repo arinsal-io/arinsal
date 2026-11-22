@@ -1,4 +1,5 @@
 #![cfg(target_arch = "aarch64")]
+use arinsal_term_test_symbols as _;
 
 use arinsal_beamasm::{
     ExitReason, ProcessHeader, SchedulerRegisters, enter_native,

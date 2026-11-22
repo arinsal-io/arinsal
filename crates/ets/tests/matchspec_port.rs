@@ -3,6 +3,7 @@ use arinsal_etf::OwnedTerm;
 use arinsal_ets::match_spec::{MatchDialect, MatchProgram, match_spec_test};
 use arinsal_ets::{Protection, Registry, TableOptions, TableType, WriteConcurrency};
 use arinsal_term::{Term, VecHeap, from_owned, global_atoms, to_owned};
+use arinsal_term_test_symbols as _;
 
 fn atom(name: &str) -> OwnedTerm {
     OwnedTerm::atom(name)

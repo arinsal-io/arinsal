@@ -1,6 +1,9 @@
 //! Differential test of the `%T` printer against `erts_internal:term_to_string/2` of the
 //! reference `erl` (the printer behind `erlang:display/1`), with several print budgets.
 
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use arinsal_etf::decode;
 use arinsal_term::printf_term::erts_printf_t;
 use arinsal_term::{VecHeap, from_owned, global_atoms};

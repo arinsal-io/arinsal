@@ -21,7 +21,7 @@ use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use crate::rwmutex::{FrequentReadGuard, FrequentReadRwLock, FrequentWriteGuard};
 
 /// `HashValue` of this 64-bit build.
-pub(crate) type HashValue = u64;
+pub type HashValue = u64;
 
 const MAX_SHIFT: i32 = 64; // ERTS_SIZEOF_TERM * 8
 const FIBONACCI: u64 = 11_400_714_819_323_198_485;
@@ -36,14 +36,15 @@ const WORD: usize = std::mem::size_of::<u64>();
 /// the next entry. Both fields change only under the write lock; they are atomics because lock-free
 /// readers hold shared references to the entries meanwhile.
 #[repr(C)]
-pub(crate) struct HashBucket {
+#[derive(Debug)]
+pub struct HashBucket {
     next: AtomicUsize,
     hvalue: AtomicU64,
 }
 
 impl HashBucket {
     /// A bucket not yet linked, as `atom_alloc` leaves it before `hash_put` fills it in.
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             next: AtomicUsize::new(0),
             hvalue: AtomicU64::new(0),
@@ -54,6 +55,12 @@ impl HashBucket {
     #[inline(always)]
     pub(crate) fn hvalue(&self) -> HashValue {
         self.hvalue.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for HashBucket {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -88,7 +95,7 @@ impl IndexSlot {
 
 /// An object stored in a [`Hash`]: `#[repr(C)]` with a [`HashBucket`] as its first field (directly
 /// or through an [`IndexSlot`]), so the address of the entry is the address of its bucket.
-pub(crate) trait HashEntry {}
+pub trait HashEntry {}
 
 /// An object stored in an [`IndexTable`]: `#[repr(C)]` with an [`IndexSlot`] as its first field.
 pub(crate) trait IndexEntry: HashEntry {
@@ -98,7 +105,7 @@ pub(crate) trait IndexEntry: HashEntry {
 
 /// `HashFunctions` (hash.h), minus the meta allocator callbacks: the table allocates its own
 /// bucket arrays and segments from [`IndexTable::new`]'s type.
-pub(crate) trait HashFunctions {
+pub trait HashFunctions {
     /// The stored object.
     type Entry: HashEntry;
     /// What a lookup is keyed by (`tmpl`).
@@ -107,11 +114,10 @@ pub(crate) trait HashFunctions {
     fn hash(&self, tmpl: &Self::Template<'_>) -> HashValue;
     /// `HashFunctions.cmp`; true when `obj` matches `tmpl` (the C function returns 0).
     fn cmp(&self, tmpl: &Self::Template<'_>, obj: &Self::Entry) -> bool;
-    /// `HashFunctions.alloc`: a new entry with `index == -1`, never freed while the table lives.
+    /// `HashFunctions.alloc`: a new pointer-stable entry for the hash table.
     fn alloc(&self, tmpl: &Self::Template<'_>) -> *mut Self::Entry;
-    /// `HashFunctions.free`, called by `hash_erase` under the table's write lock. The atom
-    /// table's is empty: entries seen by lock-free readers are never released.
-    fn free(&self, obj: &Self::Entry);
+    /// `HashFunctions.free`, called for an unlinked entry under the table's write lock.
+    fn free(&self, addr: usize);
 }
 
 /// `hash_get_info` result.
@@ -124,7 +130,7 @@ pub(crate) struct HashStats {
 
 /// `Hash` (hash.h). `bucket` is the address of `1 << (MAX_SHIFT - shift)` chain-head addresses
 /// allocated from `ty`.
-pub(crate) struct Hash {
+pub struct Hash {
     ty: ErtsAlcType,
     shift: i32,
     max_shift: i32,
@@ -156,7 +162,7 @@ impl Hash {
     }
 
     /// Port of hash.c:121 (hash_init), without the `is_allocated` / meta allocator parts.
-    pub(crate) fn init(ty: ErtsAlcType, size: i32) -> Self {
+    pub fn init(ty: ErtsAlcType, size: i32) -> Self {
         let mut shift = 1;
         while (1_i64 << shift) < i64::from(size) {
             shift += 1;
@@ -225,7 +231,7 @@ impl Hash {
     }
 
     /// Port of hash.c:300 (hash_foreach): `f` on every object.
-    pub(crate) fn foreach<E: HashEntry>(&self, mut f: impl FnMut(&E)) {
+    pub fn foreach<E: HashEntry>(&self, mut f: impl FnMut(&E)) {
         for ix in 0..self.slots() {
             let mut b = self.head(ix);
             while b != 0 {
@@ -272,11 +278,7 @@ impl Hash {
 
     /// Port of hash.h:133 (hash_fetch) / hash.c:226 (hash_get).
     #[inline]
-    pub(crate) fn get<F: HashFunctions>(
-        &self,
-        fun: &F,
-        tmpl: &F::Template<'_>,
-    ) -> Option<&F::Entry> {
+    pub fn get<F: HashFunctions>(&self, fun: &F, tmpl: &F::Template<'_>) -> Option<&F::Entry> {
         let hval = fun.hash(tmpl);
         let mut b = self.head(self.slot_of(hval));
         while b != 0 {
@@ -293,7 +295,7 @@ impl Hash {
     }
 
     /// Port of hash.c:235 (hash_put).
-    pub(crate) fn put<F: HashFunctions>(&mut self, fun: &F, tmpl: &F::Template<'_>) -> usize {
+    pub fn put<F: HashFunctions>(&mut self, fun: &F, tmpl: &F::Template<'_>) -> usize {
         let hval = fun.hash(tmpl);
         let ix = self.slot_of(hval);
         let mut b = self.head(ix);
@@ -318,7 +320,7 @@ impl Hash {
 
     /// Port of hash.c:262 (hash_erase). The entry is its own template: the object is found by
     /// address, which is what `cmp(obj, obj)` establishes for unique keys.
-    pub(crate) fn erase<F: HashFunctions>(&mut self, fun: &F, addr: usize) {
+    pub fn erase<F: HashFunctions>(&mut self, fun: &F, addr: usize) {
         let bucket = bucket_ref(addr);
         let ix = self.slot_of(bucket.hvalue());
         let mut b = self.head(ix);
@@ -331,7 +333,7 @@ impl Hash {
                 } else {
                     self.set_head(ix, next);
                 }
-                fun.free(entry_ref::<F::Entry>(b));
+                fun.free(b);
                 self.nobjs -= 1;
                 if self.nobjs < self.shrink_threshold {
                     self.rehash(false);

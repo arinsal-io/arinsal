@@ -3,6 +3,7 @@ use arinsal_etf::OwnedTerm;
 use arinsal_ets::raw::ProcessFixations;
 use arinsal_ets::{Protection, Registry, TableOptions, TableType, WriteConcurrency};
 use arinsal_term::{Term, TermBuilder, VecHeap, global_atoms, to_owned};
+use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 use std::thread;
 

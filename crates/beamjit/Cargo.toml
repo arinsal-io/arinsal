@@ -25,6 +25,7 @@ smallvec = "1.15.1"
 arinsal-beamops = { path = "../beamops" }
 
 [dev-dependencies]
+arinsal-term-test-symbols = { path = "../term_test_symbols" }
 arinsal-spec.workspace = true
 similar-asserts = "2"
 arinsal-beamasm = { path = "../beamasm", features = ["test-runtime-stubs"] }

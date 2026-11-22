@@ -1050,3 +1050,6 @@ pub(crate) fn build_record_defs(
     }
     Ok(record_defs)
 }
+
+#[cfg(test)]
+use arinsal_term_test_symbols as _;

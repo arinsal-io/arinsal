@@ -109,7 +109,7 @@ fn setnode(
             // F_DISTRIBUTION: the exit of net_kernel runs erts_do_net_exits (dist.c:5045) on
             // its dist entry, the new erts_this_dist_entry.
             target.heap.set_flag(pflags::F_DISTRIBUTION, true);
-            crate::proc_create::raw::erts_psd_set_arc(
+            crate::proc_create::raw::erts_psd_set_dist_entry(
                 &mut target.psd,
                 crate::proc_create::raw::ERTS_PSD_DIST_ENTRY,
                 node_tables::erts_this_dist_entry(),
@@ -214,7 +214,8 @@ fn nodes(process: &mut Process, types: Term, options: Option<Term>) -> Result<Te
     // erts allocates one temporary ErtsNodeInfo array after counting the matching entries.
     // The local node table does not keep per-kind counters, so reserve its maximum scan size
     // before the single pass instead of growing the temporary array as matches are found.
-    let mut entries = Vec::with_capacity(tables.entries.len() + usize::from(want_this));
+    let dist_entries = node_tables::dist_entries();
+    let mut entries = Vec::with_capacity(dist_entries.len() + usize::from(want_this));
     if want_this {
         entries.push((
             crate::node_tables::this_node().0.to_owned(),
@@ -222,7 +223,8 @@ fn nodes(process: &mut Process, types: Term, options: Option<Term>) -> Result<Te
             None,
         ));
     }
-    for entry in tables.entries.values().map(|dep| dep.lock()) {
+    for (_, dep) in dist_entries {
+        let entry = dep.lock();
         if entry.name == crate::node_tables::this_node().0 {
             continue;
         }

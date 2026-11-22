@@ -2,6 +2,7 @@ use arinsal_bifs::{BifError, Ctx, ProcessHeapHandle};
 use arinsal_difftest::{CallResult, Error as RefError, RefErl};
 use arinsal_etf::OwnedTerm as O;
 use arinsal_term::{ProcessHeap, from_owned, to_owned};
+use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 
 fn atom(name: &str) -> O {

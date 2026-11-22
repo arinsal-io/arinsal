@@ -1,6 +1,7 @@
 //! The transformation programs that the build generator compiles from `tab/*.tab` equal the ones
 //! `beam_makeops` of OTP 29.1.1 holds after `group_tr` (dumped by a patched copy of the script run
 //! with the JIT arguments for each architecture; `tests/fixtures/<arch>/erts_transform_programs.txt`).
+use arinsal_term_test_symbols as _;
 
 #[test]
 fn transform_programs_equal_the_ones_beam_makeops_compiles() {

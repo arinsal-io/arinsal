@@ -3,6 +3,7 @@ use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
 use arinsal_etf::OwnedTerm;
 use arinsal_pterm::{Store, lookup, lookup_in};
 use arinsal_term::{ProcessHeap, from_owned, to_owned};
+use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 
 fn local(store: &Store, name: &str, args: &[OwnedTerm]) -> CallResult {

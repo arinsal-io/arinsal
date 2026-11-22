@@ -736,3 +736,6 @@ extern "C" fn tty_tputs_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term)
         }
     })
 }
+
+#[cfg(test)]
+use arinsal_term_test_symbols as _;

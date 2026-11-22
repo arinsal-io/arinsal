@@ -4,7 +4,7 @@ use crate::process::Message;
 use crate::{Process, Vm, VmError};
 use arinsal_sched::{Pid, Priority, RunCtx, Signal};
 use arinsal_term::{Atom, Term, TermBuilder, TermKind, global_atoms, to_owned};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 
 static FLUSH_MONITOR_MESSAGES_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> =
@@ -527,25 +527,6 @@ pub(crate) fn dirty_process_handle_signals(
     }))
 }
 
-/// Process BIFs resolved before the process-independent BIF table.
-///
-/// [`call`] admits every `erlang` function name in this table at any arity.
-pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] = &[
-    ("erlang", "monitor", 2),
-    ("erlang", "monitor", 3),
-    ("erlang", "demonitor", 1),
-    ("erlang", "demonitor", 2),
-];
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn recognizes(module: &str, function: &str, arity: u8) -> bool {
-    IMPLEMENTED
-        .iter()
-        .any(|&(item_module, item_function, item_arity)| {
-            item_module == module && item_function == function && item_arity == arity
-        })
-}
-
 /// Clear alias state from this process's monitor tree, retaining an active monitor when present.
 // Port of erts/emulator/beam/bif.c (unalias_1), OTP-29.1.1.
 pub(crate) fn unalias_origin(process: &mut Process, id: u64) -> bool {
@@ -684,62 +665,6 @@ fn finish_demonitor_origin(
     }
 }
 
-/// Resolve a process-aware BIF from the atom identities carried by apply/3.
-/// The table is built once from the same load-time resolver used for imports.
-#[cfg_attr(
-    target_arch = "x86_64",
-    allow(
-        dead_code,
-        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-    )
-)]
-pub(crate) fn handler_atoms(
-    module: Atom,
-    function: Atom,
-    arity: u8,
-) -> Option<crate::natives::NativeEntry> {
-    static HANDLERS: OnceLock<HashMap<(Atom, Atom, u8), crate::natives::NativeEntry>> =
-        OnceLock::new();
-    let handlers = HANDLERS.get_or_init(|| {
-        let handlers: HashMap<_, _> = IMPLEMENTED
-            .iter()
-            .filter_map(|&(module, function, arity)| {
-                let module = global_atoms().intern(module).ok()?;
-                let function = global_atoms().intern(function).ok()?;
-                let entry = match (module, function, arity) {
-                    (m, f, 2) if m == arinsal_term::atoms::ERLANG && f == atom_id("monitor")? => {
-                        crate::natives::NativeEntry::Direct(crate::natives::bif::monitor_executor)
-                    }
-                    (m, f, 3) if m == arinsal_term::atoms::ERLANG && f == atom_id("monitor")? => {
-                        crate::natives::NativeEntry::Direct(crate::natives::bif::monitor_executor)
-                    }
-                    (m, f, 1) if m == arinsal_term::atoms::ERLANG && f == atom_id("demonitor")? => {
-                        crate::natives::NativeEntry::Direct(crate::natives::bif::demonitor_executor)
-                    }
-                    (m, f, 2) if m == arinsal_term::atoms::ERLANG && f == atom_id("demonitor")? => {
-                        crate::natives::NativeEntry::Direct(crate::natives::bif::demonitor_executor)
-                    }
-                    _ => return None,
-                };
-                Some(((module, function, arity), entry))
-            })
-            .collect();
-        handlers
-    });
-    handlers.get(&(module, function, arity)).copied()
-}
-
-#[cfg_attr(
-    target_arch = "x86_64",
-    allow(
-        dead_code,
-        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-    )
-)]
-fn atom_id(name: &str) -> Option<Atom> {
-    global_atoms().intern(name).ok()
-}
-
 /// Resolve a process BIF before the process-independent BIF table.
 #[cfg_attr(
     target_arch = "x86_64",
@@ -798,7 +723,7 @@ pub(crate) fn monitor_port(
             0,
             monitor_info_for(tag, None)?,
             crate::proc_create::OriginMonitor::DistPort {
-                object: Box::new(object),
+                object: std::mem::ManuallyDrop::new(Box::new(object)),
             },
         );
         process.monitors.insert(origin);

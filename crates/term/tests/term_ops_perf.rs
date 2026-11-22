@@ -1,3 +1,6 @@
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use arinsal_term::{
     ProcessHeap, Term, TermBuilder, VecHeap, build_hamt_from_unique, cmp_exact, copy_term,
     exact_eq, global_atoms, loose_eq, size_object,

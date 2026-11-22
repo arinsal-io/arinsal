@@ -17,6 +17,7 @@ num-bigint.workspace = true
 num-traits.workspace = true
 
 [dev-dependencies]
+arinsal-term-test-symbols = { path = "../term_test_symbols" }
 arinsal-etf.workspace = true
 arinsal-difftest.workspace = true
 proptest.workspace = true

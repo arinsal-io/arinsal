@@ -1,5 +1,6 @@
 use arinsal_maps::{from_pairs, get, put};
 use arinsal_term::{Term, VecHeap};
+use arinsal_term_test_symbols as _;
 use std::time::Instant;
 
 fn main() {

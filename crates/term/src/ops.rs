@@ -2213,12 +2213,10 @@ fn exact_number_eq(a: Term, b: Term) -> bool {
 }
 fn exact_ref_eq(a: Term, b: Term) -> bool {
     // Port of erts/emulator/beam/utils.c:1325-1355 (reference equality), OTP-29.1.1.
-    fn fields(term: Term) -> (crate::Atom, u32, [u32; 5], usize) {
+    fn fields(term: Term) -> (Option<usize>, [u32; 5], usize) {
         let header = term.header().unwrap();
-        // SAFETY: a live reference's header identifies its initialized words.
-        let ptr = unsafe { term.raw_ptr() };
         let mut ids = [0; 5];
-        let (node, creation, len) = match header & 63 {
+        let (node, len) = match header & 63 {
             crate::REF => {
                 // Ordinary and magic refs share the header; internal_ref_numbers picks the
                 // ErtsORefThing numbers or the magic binary's refn.
@@ -2227,40 +2225,37 @@ fn exact_ref_eq(a: Term, b: Term) -> bool {
                     .or_else(|| term.magic_ref_numbers())
                     .unwrap();
                 ids[..3].copy_from_slice(&numbers);
-                (crate::atoms::NONAME, 0, 3)
+                (None, 3)
             }
             crate::EXTERNAL_REF => {
-                // SAFETY: a live external thing's node word names a referenced `ErlNode`.
-                let node = crate::raw::node_entry(unsafe { *ptr.add(1) } as usize);
-                // SAFETY: the live reference header bounds its count and packed ids.
-                let count = unsafe {
-                    let count = (*ptr.add(3) as u32) as usize;
-                    for (i, id) in ids.iter_mut().enumerate().take(count) {
-                        let index = i + 1;
-                        let word = *ptr.add(3 + index / 2);
-                        *id = if index % 2 == 0 {
-                            word as u32
-                        } else {
-                            (word >> 32) as u32
-                        };
-                    }
-                    count
-                };
-                (node.sysname(), node.creation(), count)
+                let (node, numbers, count) = crate::raw::external_ref_identity(term).unwrap();
+                ids = numbers;
+                (Some(node), count)
             }
             _ => unreachable!(),
         };
-        (node, creation, ids, len)
+        (node, ids, len)
     }
-    let (an, ac, ai, mut al) = fields(a);
-    let (bn, bc, bi, mut bl) = fields(b);
+    let (an, ai, mut al) = fields(a);
+    let (bn, bi, mut bl) = fields(b);
     while al > 1 && ai[al - 1] == 0 {
         al -= 1;
     }
     while bl > 1 && bi[bl - 1] == 0 {
         bl -= 1;
     }
-    node_order(an, bn) == Ordering::Equal && ac == bc && ai[..al] == bi[..bl]
+    an == bn && ai[..al] == bi[..bl]
+}
+
+/// `eq` compares external pid and port `ExternalThing.node` pointers (`utils.c:1279-1324`).
+fn exact_external_pid_port_eq(a: Term, b: Term) -> bool {
+    match (
+        crate::raw::external_thing_identity(a),
+        crate::raw::external_thing_identity(b),
+    ) {
+        (Some((ah, an, adata)), Some((bh, bn, bdata))) => ah == bh && an == bn && adata == bdata,
+        _ => false,
+    }
 }
 /// Erlang `=:=` for implemented types. Signed zero compares by bit pattern.
 #[inline]
@@ -2527,9 +2522,7 @@ fn eq(a: Term, b: Term) -> bool {
                         }
                     }
                     TermKind::Pid | TermKind::Port => {
-                        if identity_cmp(a.identity().unwrap(), b.identity().unwrap())
-                            != Ordering::Equal
-                        {
+                        if !exact_external_pid_port_eq(a, b) {
                             return false;
                         }
                     }

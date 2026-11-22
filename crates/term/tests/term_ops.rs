@@ -1,3 +1,6 @@
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use arinsal_etf::{EncodeOptions, decode, encode};
 use arinsal_term::{
     Term, TermBuilder, VecHeap, build_hamt_from_unique, cmp, copy_term, exact_eq, from_owned,

@@ -184,12 +184,20 @@ struct EncodeOpts {
     dist: bool,
 }
 
+/// `TERM_TO_BINARY_DFLAGS` as the encoder's options: minor version 2, no compression.
+// Port of erts/emulator/beam/dist.h (TERM_TO_BINARY_DFLAGS), OTP-29.1.1.
+const TERM_TO_BINARY_DFLAGS: EncodeOpts = EncodeOpts {
+    minor: 2,
+    compressed: None,
+    deterministic: false,
+    local: false,
+    local_node: None,
+    dist: false,
+};
+
 // Port of erts/emulator/beam/external.c:1480-1535 (parse_t2b_opts), OTP-29.1.1.
 fn options(term: Option<Term>) -> Result<EncodeOpts, EncodeError> {
-    let mut opts = EncodeOpts {
-        minor: 2,
-        ..EncodeOpts::default()
-    };
+    let mut opts = TERM_TO_BINARY_DFLAGS;
     let Some(mut tail) = term else {
         return Ok(opts);
     };
@@ -1629,7 +1637,13 @@ impl TtbContext {
     /// Begin encoding a `term_to_binary/1,2` argument vector.
     #[inline]
     pub fn new(args: &[Term]) -> Result<Self, EncodeError> {
-        let opts = options(args.get(1).copied())?;
+        // Port of erts/emulator/beam/external.c (term_to_binary_1, term_to_iovec_1), OTP-29.1.1:
+        // the one-argument BIFs pass the constant TERM_TO_BINARY_DFLAGS; only the two-argument
+        // ones run parse_t2b_opts.
+        let opts = match args.get(1) {
+            None => TERM_TO_BINARY_DFLAGS,
+            Some(list) => options(Some(*list))?,
+        };
         Ok(Self::start(args[0], opts))
     }
 
@@ -2614,3 +2628,6 @@ mod map_sort_tests {
         assert_eq!(keys, (0..33).collect::<Vec<_>>());
     }
 }
+
+#[cfg(test)]
+use arinsal_term_test_symbols as _;

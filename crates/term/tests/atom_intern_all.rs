@@ -1,5 +1,8 @@
 //! `AtomTable::intern_all` gives the atoms `intern` gives, and puts the new ones in order.
 
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use arinsal_term::AtomTable;
 
 #[test]

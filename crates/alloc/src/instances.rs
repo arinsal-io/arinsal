@@ -2,8 +2,8 @@
 
 use crate::alloc_util::{
     AllocError, AllocUtil, AllocUtilOptions, Allocation, AllocatorInfo, BLOCK_HEADER,
-    CRR_ALCTR_FLG_IN_POOL, CarrierPoolStats, CarrierTransfer, Strategy, get_used_allctr,
-    set_dyn_sbct,
+    CRR_ALCTR_FLG_IN_POOL, CarrierPool, CarrierPoolStats, CarrierTransfer, Strategy,
+    get_used_allctr, set_dyn_sbct,
 };
 use crate::ddq::{DdHead, DdStatus, DdTail, node_info};
 use crate::raw::WordView;
@@ -345,10 +345,6 @@ impl InstanceAllocation {
     }
 }
 
-struct PooledCarrier {
-    transfer: CarrierTransfer,
-}
-
 struct HomecomingCarrier {
     id: u64,
     transfer: CarrierTransfer,
@@ -376,12 +372,10 @@ pub struct ThreadSpecificAllocators {
     /// Never resized: a queue's marker address is its empty value.
     ddq: Vec<DdTail>,
     shared: Vec<Shared>,
-    carrier_pool: Mutex<Vec<PooledCarrier>>,
-    /// Number of pooled carriers, read without the pool lock on every allocation.
-    pooled: AtomicUsize,
+    /// The carrier pool every instance points to (`allctr->cpool.sentinel`).
+    cpool: Arc<CarrierPool>,
     homecomings: Mutex<Vec<HomecomingCarrier>>,
     next_pool_id: Mutex<u64>,
-    pool_stats: Mutex<CarrierPoolStats>,
     thread_specific: bool,
 }
 
@@ -431,6 +425,7 @@ impl ThreadSpecificAllocators {
         allocation_type: &'static str,
     ) -> Self {
         let count = instance_count.max(1);
+        let cpool = Arc::new(CarrierPool::default());
         let allocators: Vec<AllocUtil> = (0..count)
             .map(|instance| {
                 let mut allocator = AllocUtil::new_for_instance(
@@ -442,7 +437,7 @@ impl ThreadSpecificAllocators {
                     options,
                     allocation_type,
                     instance,
-                    true,
+                    Some(Arc::clone(&cpool)),
                 );
                 // Port of the `ix != 0 || init->mmbc0` condition in `erts_alcu_start`,
                 // erl_alloc_util.c:6927-6944, OTP-29.1.1. `mmbc0` defaults on in
@@ -502,11 +497,9 @@ impl ThreadSpecificAllocators {
             homecoming_ids: (0..count).map(|_| Mutex::new(Vec::new())).collect(),
             homecoming_count: (0..count).map(|_| AtomicUsize::new(0)).collect(),
             ddq,
-            carrier_pool: Mutex::new(Vec::new()),
-            pooled: AtomicUsize::new(0),
+            cpool,
             homecomings: Mutex::new(Vec::new()),
             next_pool_id: Mutex::new(1),
-            pool_stats: Mutex::new(CarrierPoolStats::default()),
             thread_specific,
         }
     }
@@ -565,9 +558,6 @@ impl ThreadSpecificAllocators {
             self.drain_delayed_and_publish(instance, &mut state)?;
         }
         debug_assert!(!state.allocator.has_pending_carriers());
-        if self.pooled.load(Ordering::Acquire) != 0 && state.allocator.needs_carrier(size)? {
-            self.fetch_for_size(&mut state, size)?;
-        }
         let blk = state.allocator.alloc_blk(size)?;
         Ok((blk + BLOCK_HEADER) as *mut u64)
     }
@@ -958,9 +948,6 @@ impl ThreadSpecificAllocators {
                 allocation.payload_address() as *mut u64,
             ));
         }
-        if self.pooled.load(Ordering::Acquire) != 0 && state.allocator.needs_carrier(size)? {
-            self.fetch_for_size(&mut state, size)?;
-        }
         let allocation = state.allocator.alloc(size)?;
         let ptr = state.allocator.payload_address(allocation);
         if listed {
@@ -1005,9 +992,6 @@ impl ThreadSpecificAllocators {
             fix.used += 1;
             fix_check_shrink(&mut state, fix_ix)?;
             return Ok(payload as *mut u64);
-        }
-        if self.pooled.load(Ordering::Acquire) != 0 && state.allocator.needs_carrier(size)? {
-            self.fetch_for_size(&mut state, size)?;
         }
         let allocation = state.allocator.alloc(size)?;
         let payload = state.allocator.payload_address(allocation);
@@ -1128,7 +1112,8 @@ impl ThreadSpecificAllocators {
 
     #[cfg(test)]
     fn pooled_carrier_count(&self) -> usize {
-        self.carrier_pool
+        self.cpool
+            .carriers
             .lock()
             .expect("carrier-pool lock poisoned")
             .len()
@@ -1194,15 +1179,15 @@ impl ThreadSpecificAllocators {
 
     /// Returns current shared-pool totals and its operation counters.
     pub fn carrier_pool_stats(&self) -> CarrierPoolStats {
-        let mut stats = *self.pool_stats.lock().expect("pool-stats lock poisoned");
+        let mut stats = *self.cpool.stats.lock().expect("pool-stats lock poisoned");
         let pool = self
-            .carrier_pool
+            .cpool
+            .carriers
             .lock()
             .expect("carrier-pool lock poisoned");
         let homecomings = self.homecomings.lock().expect("homecoming lock poisoned");
         for transfer in pool
             .iter()
-            .map(|entry| &entry.transfer)
             .chain(homecomings.iter().map(|entry| &entry.transfer))
         {
             let (carrier_size, blocks, blocks_size) = transfer.pool_summary();
@@ -1308,20 +1293,22 @@ impl ThreadSpecificAllocators {
     #[cold]
     fn take_back_carrier(&self, state: &mut Instance, carrier: usize) -> Result<(), AllocError> {
         let mut pool = self
-            .carrier_pool
+            .cpool
+            .carriers
             .lock()
             .expect("carrier-pool lock poisoned");
         if let Some(index) = pool
             .iter()
-            .position(|entry| entry.transfer.carrier_address() == carrier)
+            .position(|transfer| transfer.carrier_address() == carrier)
         {
-            self.pooled.fetch_sub(1, Ordering::AcqRel);
-            let transfer = pool.swap_remove(index).transfer;
+            self.cpool.pooled.fetch_sub(1, Ordering::AcqRel);
+            let transfer = pool.swap_remove(index);
             // Imported under the pool lock, so the new owner word is in place before another
             // thread can look for the carrier.
             state.allocator.import_carrier_transfer(transfer)?;
             drop(pool);
-            self.pool_stats
+            self.cpool
+                .stats
                 .lock()
                 .expect("pool-stats lock poisoned")
                 .fetch
@@ -1366,43 +1353,6 @@ impl ThreadSpecificAllocators {
         Ok(())
     }
 
-    fn fetch_for_size(&self, state: &mut Instance, size: usize) -> Result<(), AllocError> {
-        let Some(need) = state.allocator.required_block_size(size)? else {
-            return Ok(());
-        };
-        let mut pool = self
-            .carrier_pool
-            .lock()
-            .expect("carrier-pool lock poisoned");
-        let mut skipped_small = 0;
-        let index = pool.iter().position(|entry| {
-            let fits = state.allocator.transfer_largest_free(&entry.transfer) >= need;
-            if !fits {
-                skipped_small += 1;
-            }
-            fits
-        });
-        if skipped_small != 0 {
-            let mut stats = self.pool_stats.lock().expect("pool-stats lock poisoned");
-            for _ in 0..skipped_small {
-                stats.skip_size.inc();
-            }
-        }
-        let Some(index) = index else {
-            return Ok(());
-        };
-        let entry = pool.swap_remove(index);
-        self.pooled.fetch_sub(1, Ordering::AcqRel);
-        state.allocator.import_carrier_transfer(entry.transfer)?;
-        drop(pool);
-        self.pool_stats
-            .lock()
-            .expect("pool-stats lock poisoned")
-            .fetch
-            .inc();
-        Ok(())
-    }
-
     #[inline(always)]
     fn publish_transfers(&self, instance: usize, state: &mut Instance) -> Result<(), AllocError> {
         if !state.allocator.has_pending_carriers() {
@@ -1420,7 +1370,8 @@ impl ThreadSpecificAllocators {
         let transfers = state.allocator.take_pending_carriers();
         let mut sent_home = Vec::new();
         let mut pool = self
-            .carrier_pool
+            .cpool
+            .carriers
             .lock()
             .expect("carrier-pool lock poisoned");
         for transfer in transfers {
@@ -1431,12 +1382,9 @@ impl ThreadSpecificAllocators {
                 continue;
             }
             if transfer.origin_instance() == instance {
-                pool.push(PooledCarrier { transfer });
-                pool.last()
-                    .expect("just pushed")
-                    .transfer
-                    .set_in_pool(instance);
-                self.pooled.fetch_add(1, Ordering::AcqRel);
+                pool.push(transfer);
+                pool.last().expect("just pushed").set_in_pool(instance);
+                self.cpool.pooled.fetch_add(1, Ordering::AcqRel);
             } else {
                 let id = {
                     let mut next = self.next_pool_id.lock().expect("pool-id lock poisoned");

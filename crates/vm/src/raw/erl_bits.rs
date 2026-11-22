@@ -397,6 +397,14 @@ pub extern "C" fn erts_bs_start_match_3(c_p: *mut ProcessHeader, value: u64) -> 
     }
 }
 
+fn set_bs_append_error(process: &mut crate::Process, detail: &str, reason: &str) {
+    process.heap.abi.exc.freason = match reason {
+        "system_limit" => arinsal_beamasm::exc::EXC_SYSTEM_LIMIT,
+        _ => arinsal_beamasm::exc::EXC_BADARG,
+    };
+    process.heap.abi.exc.fvalue = crate::native_hooks::raw(crate::atom_cache::put(detail));
+}
+
 /// `erts_bs_append_checked` uses the scheduler bit state associated with `reg`.
 // Port of erts/emulator/beam/erl_bits.c:1725-1917 (erts_bs_append_checked), OTP-29.1.1.
 #[unsafe(no_mangle)]
@@ -409,15 +417,151 @@ pub extern "C" fn erts_bs_append_checked(
     unit: u64,
 ) -> u64 {
     let Some(result) = with_registers(reg, |registers| {
-        crate::native_helpers::bs_append_checked(
-            c_p,
-            &mut registers.erl_bits_state,
-            &mut registers.x_reg_array,
+        let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+            return 0;
+        };
+        let ebs = &mut registers.erl_bits_state;
+        let x = &mut registers.x_reg_array;
+        let build_size_in_bits = build_size_in_bits as usize;
+        let unit = unit as usize;
+        let live = live as usize;
+        let extra_words = extra_words as usize;
+        arinsal_term::validate::check_heap_bits_if_active(&process.heap, "bs_append_checked entry");
+        let source = x[live];
+        if source.classify() != arinsal_term::TermKind::Bitstring {
+            set_bs_append_error(process, "type", "badarg");
+            return 0;
+        }
+
+        match TermBuilder::writable_append_update(
+            &mut process.heap,
+            source,
             build_size_in_bits,
             unit,
-            live,
-            extra_words,
-        )
+        ) {
+            Ok(Some((_bin_ref, _data_address, _new_bits, _grew))) if build_size_in_bits == 0 => {
+                if process.heap.reserve_native_halloc(0, extra_words).is_none() {
+                    process.ensure_native_roots(extra_words, &mut x[..live + 1]);
+                    if process.erts_c_p_state_exiting() {
+                        return crate::native_hooks::raw(Term::NON_VALUE);
+                    }
+                }
+                *ebs = [0, 5];
+                crate::native_hooks::raw(x[live])
+            }
+            Ok(Some((bin_ref, data_address, new_bits, grew))) => {
+                x[live] = bin_ref;
+                let used_words = 5usize;
+                let heap_need = used_words.wrapping_add(extra_words);
+                let reservation = match process.heap.reserve_native_halloc(used_words, extra_words)
+                {
+                    Some(reservation) => reservation,
+                    None => {
+                        process.ensure_native_roots(heap_need, &mut x[..live + 1]);
+                        if process.erts_c_p_state_exiting() {
+                            return crate::native_hooks::raw(Term::NON_VALUE);
+                        }
+                        process
+                            .heap
+                            .reserve_native_halloc(used_words, extra_words)
+                            .expect("GC leaves the requested HeapWordsLeft reservation")
+                    }
+                };
+                let owner = x[live];
+                let term = {
+                    let p = reservation.allocate();
+                    let adjustment = data_address & 3;
+                    let flags = ERTS_SUB_BITS_FLAG_MUTABLE | ERTS_SUB_BITS_FLAG_VOLATILE;
+                    // SAFETY: `reservation` covers five words; the payload belongs to the
+                    // rooted writable BinRef and remains stable while the new sub-bits term is
+                    // initialized.
+                    unsafe {
+                        p.write(ERTS_SUB_BITS_HEADER);
+                        p.add(1).write((data_address as u64 & !3) | flags);
+                        p.add(2).write((adjustment * 8) as u64);
+                        p.add(3).write((new_bits + adjustment * 8) as u64);
+                        p.add(4).write(owner.tagged_word());
+                    }
+                    crate::native_hooks::from_raw(p as u64 | ERTS_BOXED_TAG)
+                };
+                let offset_bits = new_bits - build_size_in_bits;
+                *ebs = [data_address as u64, offset_bits as u64];
+                arinsal_term::validate::check_heap_bits_if_active(
+                    &process.heap,
+                    "bs_append_checked writable exit",
+                );
+                let reds = ((if grew { offset_bits } else { 0 }) / (8 * 1024)) as i32;
+                process.heap.abi.fcalls = process.heap.abi.fcalls.wrapping_sub(reds).max(0);
+                crate::native_hooks::raw(term)
+            }
+            Ok(None) => {
+                let reservation = match process.heap.reserve_native_halloc(8, extra_words) {
+                    Some(reservation) => Some(reservation),
+                    None => {
+                        let fresh_request = 8_usize.wrapping_add(extra_words);
+                        process.ensure_native_roots(fresh_request, &mut x[..live + 1]);
+                        if process.erts_c_p_state_exiting() {
+                            return crate::native_hooks::raw(Term::NON_VALUE);
+                        }
+                        None
+                    }
+                };
+                let source = x[live];
+                if build_size_in_bits == 0 {
+                    let bits = arinsal_term::raw::BinRef::try_from(source)
+                        .map(arinsal_term::raw::BinRef::bit_len)
+                        .unwrap_or(0);
+                    if unit > 1 && !bits.is_multiple_of(unit) {
+                        set_bs_append_error(process, "unit", "badarg");
+                        return 0;
+                    }
+                    *ebs = [0, 5];
+                    return crate::native_hooks::raw(source);
+                }
+                let reservation = match reservation {
+                    Some(reservation) => reservation,
+                    None => process
+                        .heap
+                        .reserve_native_halloc(8, extra_words)
+                        .expect("GC leaves the requested HeapWordsLeft reservation"),
+                };
+                match TermBuilder::<arinsal_term::ProcessHeap>::append_nonwritable(
+                    reservation,
+                    source,
+                    build_size_in_bits,
+                    unit,
+                ) {
+                    Ok((term, data_address, offset_bits)) => {
+                        *ebs = [data_address as u64, offset_bits as u64];
+                        let reds = (offset_bits / (8 * 1024)) as i32;
+                        process.heap.abi.fcalls = process.heap.abi.fcalls.wrapping_sub(reds).max(0);
+                        crate::native_hooks::raw(term)
+                    }
+                    Err(error) => {
+                        let (detail, reason) = if error == arinsal_term::TermError::SystemLimit {
+                            ("size", "system_limit")
+                        } else if unit > 1 {
+                            ("unit", "badarg")
+                        } else {
+                            ("type", "badarg")
+                        };
+                        set_bs_append_error(process, detail, reason);
+                        0
+                    }
+                }
+            }
+            Err(error) => {
+                let (detail, reason) = if error == arinsal_term::TermError::SystemLimit {
+                    ("size", "system_limit")
+                } else if unit > 1 {
+                    ("unit", "badarg")
+                } else {
+                    ("type", "badarg")
+                };
+                set_bs_append_error(process, detail, reason);
+                0
+            }
+        }
     }) else {
         return 0;
     };

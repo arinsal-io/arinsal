@@ -4,6 +4,7 @@ use arinsal_ets::{
     Protection, Registry, TableOptions, TableType, WriteConcurrency, match_spec::MatchProgram,
 };
 use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, global_atoms, to_owned};
+use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 
 fn options() -> TableOptions {

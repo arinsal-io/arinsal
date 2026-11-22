@@ -1,5 +1,6 @@
 use arinsal_beam::parse;
 use arinsal_beamops::{transform_module, transform_module_with_line_breakpoints};
+use arinsal_term_test_symbols as _;
 use std::{fs, process::Command};
 
 #[test]

@@ -2,6 +2,9 @@
 //! Kept in its own test binary: it allocates refc binaries for several seconds and
 //! `gc.rs` asserts on the process-global binary byte counter.
 
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use arinsal_term::{ProcessHeap, Term, TermBuilder};
 
 #[test]
