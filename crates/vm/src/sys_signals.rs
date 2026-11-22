@@ -127,7 +127,10 @@ pub(super) fn dispatch_signal(runtime: &'static Runtime, signum: i32) -> bool {
     true
 }
 
-// Port of `signal_notify_requested` in erts/emulator/sys/unix/sys.c.
+// Port of `signal_notify_requested` in erts/emulator/sys/unix/sys.c: the message is queued
+// straight into the receiver as `erts_queue_message(.., am_system)` (erl_message.c), from the
+// signal dispatcher thread; as the sender is no process, the receiver's own pid is not a self
+// sender (no `ERTS_PXSFLG_MAYBE_SELF_SIGS`).
 fn signal_notify_requested(runtime: &Runtime, signal: &str) {
     let Some(pid) = runtime.reg.whereis_proc_str("erl_signal_server") else {
         return;
@@ -144,7 +147,7 @@ fn signal_notify_requested(runtime: &Runtime, signal: &str) {
         .ok()
         .and_then(|term| Message::copy_from(term).ok());
     if let Some(message) = message {
-        let _ = scheduler.send(pid, pid, message);
+        let _ = scheduler.send(Term::atom(arinsal_term::atoms::SYSTEM), pid, message);
     }
 }
 

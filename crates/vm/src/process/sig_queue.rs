@@ -40,20 +40,11 @@ impl Process {
                 & (crate::receive::FS_FLUSHING_SIGS | crate::receive::FS_FLUSHED_SIGS)
                 == 0
         );
-        let (from_pid, force_flush, slot) = match flags {
-            ERTS_PROC_SIG_FLUSH_FLG_FROM_ALL => (ctx.pid(), true, None),
-            ERTS_PROC_SIG_FLUSH_FLG_FROM_ID => {
-                if let Some(pid) = Pid::from_term(from) {
-                    (pid, false, None)
-                } else {
-                    // Port identifier: hash the port term for the sender buffer slot.
-                    (
-                        ctx.pid(),
-                        false,
-                        Some(arinsal_term::internal_hash(from) as usize),
-                    )
-                }
-            }
+        // `proc_queue_signal(NULL, id, ..)`: the flush is queued as sent by `id` (a pid or a
+        // port), which selects the outer-queue buffer slot.
+        let (from_id, force_flush, slot) = match flags {
+            ERTS_PROC_SIG_FLUSH_FLG_FROM_ALL => (Term::from(ctx.pid()), true, None),
+            ERTS_PROC_SIG_FLUSH_FLG_FROM_ID => (from, false, None),
             _ => {
                 self.set_gc_enabled(false);
                 let _ = self.fetch_signals(ctx);
@@ -61,7 +52,7 @@ impl Process {
                 return;
             }
         };
-        ctx.queue_self_flush(from_pid, force_flush, slot)
+        ctx.queue_self_flush(from_id, force_flush, slot)
             .expect("Failed to send flush signal to ourselves");
         self.set_gc_enabled(false);
         let _ = self.fetch_signals(ctx);
@@ -490,23 +481,24 @@ impl Process {
             }
             let Event { from, payload } = &*node;
             if let Payload::Signal(Signal::Unlink(id)) = payload {
-                let cost = self.handle_unlink_signal(ctx, *from, *id, None)?;
+                let cost = self.handle_unlink_signal(ctx, sender_pid(*from), *id, None)?;
                 cnt += cost + 1;
                 continue;
             }
             if let Payload::Signal(Signal::Link) = payload {
                 if let Err(duplicate) = self
                     .links
-                    .lookup_insert(crate::proc_create::process_link(*from, false))
+                    .lookup_insert(crate::proc_create::process_link(sender_pid(*from), false))
                 {
                     drop(duplicate);
                 } else {
-                    self.trace_getting_linked(ctx, *from);
+                    self.trace_getting_linked(ctx, sender_pid(*from));
                 }
                 cnt += 1;
                 continue;
             }
             let Event { from, payload } = node.into_value();
+            let from = sender_pid(from);
             if let Payload::Signal(Signal::Rpc(rpc)) = payload {
                 // ERTS_SIG_Q_OP_RPC: `cnt += handle_rpc(c_p, sig, cnt, limit, &yield)`.
                 match self.handle_rpc(ctx, from, *rpc, cnt, limit, &mut yield_) {

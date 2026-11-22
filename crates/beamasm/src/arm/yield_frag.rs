@@ -44,6 +44,7 @@ pub struct YieldFragments {
     context_switch_offset: usize,
     do_schedule_offset: usize,
     garbage_collect_offset: usize,
+    bs_init_bits_shared_offset: usize,
 }
 
 /// Addresses a module assembler calls in [`YieldFragments`] (`ga->get_*()`).
@@ -57,6 +58,10 @@ pub struct YieldEntries {
     pub context_switch: usize,
     /// `garbage_collect`.
     pub garbage_collect: usize,
+    /// `do_schedule`, used when a runtime helper exits the current process.
+    pub do_schedule: usize,
+    /// `bs_init_bits_shared`, including the exiting-state handoff.
+    pub bs_init_bits_shared: usize,
 }
 
 impl YieldFragments {
@@ -79,6 +84,7 @@ impl YieldFragments {
         let test_yield = code.new_label();
         let do_schedule = code.new_label();
         let garbage_collect = code.new_label();
+        let bs_init_bits_shared = code.new_label();
 
         // ARG3 = HTOP + S_RESERVED + bytes needed, ARG4 = live X registers.
         code.bind(garbage_collect).map_err(fail)?;
@@ -109,6 +115,49 @@ impl YieldFragments {
         crate::emit_leave_runtime(&mut code, 6, update).map_err(fail)?;
         code.emit(|e| {
             // emit_leave_runtime_frame.
+            e.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 16)?;
+            e.ldr_uoff(TMP1, C_P, process_state)?;
+            e.tst_imm(
+                TMP1,
+                u64::from(crate::common::process_offsets::ERTS_PSFLG_EXITING),
+            )
+        })
+        .map_err(fail)?;
+        code.b_cond(Cond::Ne, do_schedule).map_err(fail)?;
+        code.emit(|e| e.ret(Gpr::x(30))).map_err(fail)?;
+
+        // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1389-1434
+        // (`emit_bs_init_bits_shared`), OTP-29.1.1.
+        code.bind(bs_init_bits_shared).map_err(fail)?;
+        code.emit(|e| {
+            e.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -16)?;
+            e.mov_reg(Gpr::x(29), Gpr::sp())?;
+            e.mov_reg(ARG1, C_P)?;
+            crate::arm::beam_asm::load_x_reg_array(e, ARG2)?;
+            e.add_imm(
+                Gpr::x(2),
+                SCHEDULER_REGS,
+                crate::arm::beam_asm::ERL_BITS_STATE_REF as u16,
+                false,
+            )?;
+            e.str_uoff(Gpr::x(30), C_P, PROCESS_I)
+        })
+        .map_err(fail)?;
+        let update = Update::HEAP_ALLOC
+            .union(Update::X_REGS)
+            .union(Update::REDUCTIONS);
+        emit_enter_runtime(&mut code, 6, update).map_err(fail)?;
+        code.emit(|e| {
+            e.mov_const(
+                SUPER_TMP,
+                crate::raw::beam_jit_bs_init_bits as *const () as usize as u64,
+            )?;
+            e.blr(SUPER_TMP)
+        })
+        .map_err(fail)?;
+        crate::emit_leave_runtime(&mut code, 6, update).map_err(fail)?;
+        code.emit(|e| {
+            e.mov_reg(Gpr::sp(), Gpr::x(29))?;
             e.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 16)?;
             e.ldr_uoff(TMP1, C_P, process_state)?;
             e.tst_imm(
@@ -191,6 +240,7 @@ impl YieldFragments {
             context_switch_offset: labels[&context_switch],
             do_schedule_offset: labels[&do_schedule],
             garbage_collect_offset: labels[&garbage_collect],
+            bs_init_bits_shared_offset: labels[&bs_init_bits_shared],
         })
     }
 
@@ -201,6 +251,8 @@ impl YieldFragments {
             i_test_yield_shared: self.i_test_yield_shared(),
             context_switch: self.context_switch(),
             garbage_collect: self.garbage_collect(),
+            do_schedule: self.do_schedule(),
+            bs_init_bits_shared: self.bs_init_bits_shared(),
         }
     }
 
@@ -214,6 +266,12 @@ impl YieldFragments {
     /// made the process exit.
     pub fn garbage_collect(&self) -> usize {
         self.memory.ptr_at(self.garbage_collect_offset) as usize
+    }
+
+    /// Entry of `bs_init_bits_shared`: caller supplies size, extra words, and live X count in
+    /// x3-x5. It returns the new binary or schedules an exiting process.
+    pub fn bs_init_bits_shared(&self) -> usize {
+        self.memory.ptr_at(self.bs_init_bits_shared_offset) as usize
     }
 
     /// Entry of `context_switch_simplified`: ARG3 is stored in `c_p->i`; live X count is in

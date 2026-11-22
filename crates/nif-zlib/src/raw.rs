@@ -8,7 +8,7 @@ use std::ptr;
 
 use arinsal_nif::{ErlNifBinary, ErlNifEnv, ErlNifIOQueue, SysIOVec};
 use arinsal_term::Term;
-use libz_sys as z;
+use arinsal_zlib_sys as z;
 use zstd_sys as zstd;
 
 /// `zlib_state_t`.

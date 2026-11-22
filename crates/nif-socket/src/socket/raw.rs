@@ -5,13 +5,14 @@
 
 use super::Requestor;
 use super::esock_descriptor::{
-    ESockDescriptor, ESockMonitor, ESockRequestQueue, ESockRequestQueueElement, ESockRequestor,
-    ErlNifBinary, ErlNifMonitor, ErlNifPid, INVALID_SOCKET, Socket,
+    ESockDescriptor, ESockMeta, ESockMonitor, ESockRequestQueue, ESockRequestQueueElement,
+    ESockRequestor, ErlNifBinary, ErlNifMonitor, ErlNifPid, INVALID_SOCKET, Socket,
 };
 use arinsal_etf::OwnedTerm as O;
 use arinsal_nif::{ErlNifEnv, MonitoredResourcePayload, ResourceMonitors};
 use arinsal_term::{Term, to_owned};
 use socket2::{SockAddr, SockRef};
+use std::cell::UnsafeCell;
 use std::ffi::{c_int, c_void};
 use std::mem::size_of;
 use std::os::fd::BorrowedFd;
@@ -59,41 +60,50 @@ pub(crate) fn destroy_mutexes(desc: &mut ESockDescriptor) {
     }
 }
 
-pub(crate) fn read_u32(field: &u32) -> u32 {
-    // SAFETY: the caller holds the erts mutex that covers this field.
-    unsafe { ptr::from_ref(field).read() }
+// Every field erts mutates in place under `readMtx`/`writeMtx` is an `UnsafeCell` in
+// `ESockDescriptor`. `view` and `update` are the only accesses to those cells: the reference
+// they form lives for the closure only, and the closures never reach the same field again.
+
+/// A shared view of a descriptor field the caller has locked.
+fn view<T, R>(field: &UnsafeCell<T>, f: impl FnOnce(&T) -> R) -> R {
+    // SAFETY: the caller holds the erts mutex (`readMtx`/`writeMtx`) covering this field, so no
+    // thread writes it while the shared reference lives.
+    f(unsafe { &*field.get() })
 }
-pub(crate) fn write_u32(field: &u32, value: u32) {
-    // SAFETY: the caller holds the erts mutex that covers this field exclusively.
-    unsafe { ptr::from_ref(field).cast_mut().write(value) }
+
+/// An in-place update of a descriptor field the caller has locked exclusively.
+fn update<T, R>(field: &UnsafeCell<T>, f: impl FnOnce(&mut T) -> R) -> R {
+    // SAFETY: the caller holds the erts mutex covering this field exclusively (both mutexes for
+    // `closerPid`/`ctrlPid`/`sock`), so this is the only reference to it while `f` runs.
+    f(unsafe { &mut *field.get() })
 }
-pub(crate) fn read_i32(field: &i32) -> i32 {
-    // SAFETY: the caller holds the erts mutex that covers this field, or the field is
-    // constant after `esock_alloc_descriptor`.
-    unsafe { ptr::from_ref(field).read() }
+
+pub(crate) fn read_u32(field: &UnsafeCell<u32>) -> u32 {
+    view(field, |v| *v)
 }
-pub(crate) fn write_i32(field: &i32, value: i32) {
-    // SAFETY: the caller holds the erts mutex that covers this field exclusively.
-    unsafe { ptr::from_ref(field).cast_mut().write(value) }
+pub(crate) fn write_u32(field: &UnsafeCell<u32>, value: u32) {
+    update(field, |v| *v = value);
 }
-pub(crate) fn read_u64(field: &u64) -> u64 {
-    // SAFETY: the caller holds the erts mutex that covers this field.
-    unsafe { ptr::from_ref(field).read() }
+pub(crate) fn read_i32(field: &UnsafeCell<i32>) -> i32 {
+    view(field, |v| *v)
 }
-pub(crate) fn write_u64(field: &u64, value: u64) {
-    // SAFETY: the caller holds the erts mutex that covers this field exclusively.
-    unsafe { ptr::from_ref(field).cast_mut().write(value) }
+pub(crate) fn write_i32(field: &UnsafeCell<i32>, value: i32) {
+    update(field, |v| *v = value);
 }
-pub(crate) fn add_u64(field: &u64, n: u64) {
-    write_u64(field, read_u64(field) + n);
+pub(crate) fn read_u64(field: &UnsafeCell<u64>) -> u64 {
+    view(field, |v| *v)
 }
-pub(crate) fn read_usize(field: &usize) -> usize {
-    // SAFETY: the caller holds the erts mutex that covers this field.
-    unsafe { ptr::from_ref(field).read() }
+pub(crate) fn write_u64(field: &UnsafeCell<u64>, value: u64) {
+    update(field, |v| *v = value);
 }
-pub(crate) fn write_usize(field: &usize, value: usize) {
-    // SAFETY: the caller holds the erts mutex that covers this field exclusively.
-    unsafe { ptr::from_ref(field).cast_mut().write(value) }
+pub(crate) fn add_u64(field: &UnsafeCell<u64>, n: u64) {
+    update(field, |v| *v += n);
+}
+pub(crate) fn read_usize(field: &UnsafeCell<usize>) -> usize {
+    view(field, |v| *v)
+}
+pub(crate) fn write_usize(field: &UnsafeCell<usize>, value: usize) {
+    update(field, |v| *v = value);
 }
 
 pub(crate) fn monitor_init() -> ESockMonitor {
@@ -117,13 +127,16 @@ pub(crate) fn requestor_init() -> ESockRequestor {
     }
 }
 
-pub(crate) fn store_pid(slot: &ErlNifPid, pid: Option<&O>) {
-    let word = pid.map(pid_word).unwrap_or(0);
-    write_usize(&slot.pid, word);
+pub(crate) fn store_pid(slot: &UnsafeCell<ErlNifPid>, pid: Option<&O>) {
+    update(slot, |slot| set_pid(slot, pid));
 }
 
-pub(crate) fn load_pid(slot: ErlNifPid) -> Option<O> {
-    pid_from_word(slot.pid)
+pub(crate) fn load_pid(slot: &UnsafeCell<ErlNifPid>) -> Option<O> {
+    pid_from_word(view(slot, |slot| slot.pid))
+}
+
+fn set_pid(slot: &mut ErlNifPid, pid: Option<&O>) {
+    slot.pid = pid.map(pid_word).unwrap_or(0);
 }
 
 fn pid_word(pid: &O) -> usize {
@@ -143,21 +156,28 @@ fn pid_from_word(word: usize) -> Option<O> {
     to_owned(unsafe { Term::from_raw_bits(word as u64) }).ok()
 }
 
-pub(crate) fn store_monitor(slot: &ESockMonitor, mon: Option<u64>) {
-    let data = slot.mon.data.as_ptr().cast_mut();
-    // SAFETY: `ErlNifMonitor` is 32 bytes of opaque storage; the first 8 hold the handle.
-    unsafe {
-        data.cast::<u64>().write(mon.unwrap_or(0));
-    }
-    write_i32(&slot.is_active, i32::from(mon.is_some()));
+pub(crate) fn store_monitor(slot: &UnsafeCell<ESockMonitor>, mon: Option<u64>) {
+    update(slot, |slot| set_monitor(slot, mon));
 }
 
-pub(crate) fn load_monitor(slot: &ESockMonitor) -> Option<u64> {
-    if read_i32(&slot.is_active) == 0 {
+pub(crate) fn load_monitor(slot: &UnsafeCell<ESockMonitor>) -> Option<u64> {
+    view(slot, get_monitor)
+}
+
+fn set_monitor(slot: &mut ESockMonitor, mon: Option<u64>) {
+    let id = mon.unwrap_or(0).to_ne_bytes();
+    // `ErlNifMonitor` is 32 bytes of opaque storage; the first 8 hold the handle.
+    slot.mon.data[..id.len()].copy_from_slice(&id);
+    slot.is_active = i32::from(mon.is_some());
+}
+
+fn get_monitor(slot: &ESockMonitor) -> Option<u64> {
+    if slot.is_active == 0 {
         return None;
     }
-    // SAFETY: `isActive` is set only together with a monitor id in the first 8 bytes.
-    let id = unsafe { slot.mon.data.as_ptr().cast::<u64>().read() };
+    let mut id = [0u8; 8];
+    id.copy_from_slice(&slot.mon.data[..8]);
+    let id = u64::from_ne_bytes(id);
     (id != 0).then_some(id)
 }
 
@@ -165,21 +185,37 @@ struct TermEnv {
     term: O,
 }
 
-pub(crate) fn store_env_term(env: &*mut c_void, term: Option<&O>) {
+pub(crate) fn store_env_term(env: &UnsafeCell<*mut c_void>, term: Option<&O>) {
+    update(env, |env| set_env_term(env, term));
+}
+
+pub(crate) fn load_env_term(env: &UnsafeCell<*mut c_void>) -> Option<O> {
+    get_env_term(view(env, |env| *env))
+}
+
+/// `descP->meta.env`, covered by `writeMtx`.
+pub(crate) fn store_meta_env(meta: &UnsafeCell<ESockMeta>, term: Option<&O>) {
+    update(meta, |meta| set_env_term(&mut meta.env, term));
+}
+
+/// `descP->meta.env`, covered by `writeMtx`.
+pub(crate) fn load_meta_env(meta: &UnsafeCell<ESockMeta>) -> Option<O> {
+    get_env_term(view(meta, |meta| meta.env))
+}
+
+fn set_env_term(env: &mut *mut c_void, term: Option<&O>) {
     free_env(*env);
-    let ptr = match term {
+    *env = match term {
         Some(term) => Box::into_raw(Box::new(TermEnv { term: term.clone() })).cast(),
         None => ptr::null_mut(),
     };
-    // SAFETY: `env` is an `ErlNifEnv*` field covered by the caller's descriptor mutex.
-    unsafe { ptr::from_ref(env).cast_mut().write(ptr) }
 }
 
-pub(crate) fn load_env_term(env: *mut c_void) -> Option<O> {
+fn get_env_term(env: *mut c_void) -> Option<O> {
     if env.is_null() {
         return None;
     }
-    // SAFETY: `env` is a `TermEnv` allocated by `store_env_term` and still owned by the field.
+    // SAFETY: `env` is a `TermEnv` allocated by `set_env_term` and still owned by the field.
     Some(unsafe { &*env.cast::<TermEnv>() }.term.clone())
 }
 
@@ -192,9 +228,9 @@ pub(crate) fn free_env(env: *mut c_void) {
 }
 
 fn store_requestor(dst: &mut ESockRequestor, req: Requestor, sock: Socket) {
-    store_pid(&dst.pid, Some(&req.pid));
-    store_monitor(&dst.mon, req.mon);
-    store_env_term(&dst.env, Some(&req.reference));
+    set_pid(&mut dst.pid, Some(&req.pid));
+    set_monitor(&mut dst.mon, req.mon);
+    set_env_term(&mut dst.env, Some(&req.reference));
     dst.r#ref = 0;
     dst.sock = sock;
     dst.data_p = ptr::null_mut();
@@ -205,9 +241,9 @@ fn load_requestor(src: &ESockRequestor) -> Option<Requestor> {
         return None;
     }
     Some(Requestor {
-        pid: load_pid(src.pid)?,
-        reference: load_env_term(src.env)?,
-        mon: load_monitor(&src.mon),
+        pid: pid_from_word(src.pid.pid)?,
+        reference: get_env_term(src.env)?,
+        mon: get_monitor(&src.mon),
     })
 }
 
@@ -217,41 +253,33 @@ fn release_requestor(dst: &mut ESockRequestor) {
 }
 
 pub(crate) fn load_current(
-    requestor: &ESockRequestor,
-    pointer: *mut ESockRequestor,
+    requestor: &UnsafeCell<ESockRequestor>,
+    pointer: &UnsafeCell<*mut ESockRequestor>,
 ) -> Option<Requestor> {
-    if pointer.is_null() {
+    if view(pointer, |p| p.is_null()) {
         return None;
     }
-    load_requestor(requestor)
+    view(requestor, load_requestor)
 }
 
 pub(crate) fn store_current(
-    requestor: &ESockRequestor,
-    pointer: &*mut ESockRequestor,
+    requestor: &UnsafeCell<ESockRequestor>,
+    pointer: &UnsafeCell<*mut ESockRequestor>,
     value: Option<Requestor>,
     sock: Socket,
 ) {
-    let dst = ptr::from_ref(requestor).cast_mut();
-    // SAFETY: the caller holds the mutex covering this requestor; the pointer is either null
-    // or `&current*` of this same descriptor. Fields are updated with `ptr::write` so a
-    // `&mut ESockRequestor` is never formed from the shared `requestor` borrow.
-    unsafe {
-        match value {
-            Some(req) => {
-                let mut slot = dst.read();
-                store_requestor(&mut slot, req, sock);
-                dst.write(slot);
-                ptr::from_ref(pointer).cast_mut().write(dst);
-            }
-            None => {
-                let mut slot = dst.read();
-                release_requestor(&mut slot);
-                dst.write(slot);
-                ptr::from_ref(pointer).cast_mut().write(ptr::null_mut());
-            }
+    // erts `currentWriterP = &currentWriter` (or NULL) beside the requestor it points at.
+    let target = match value {
+        Some(req) => {
+            update(requestor, |slot| store_requestor(slot, req, sock));
+            requestor.get()
         }
-    }
+        None => {
+            update(requestor, release_requestor);
+            ptr::null_mut()
+        }
+    };
+    update(pointer, |p| *p = target);
 }
 
 pub(crate) fn queue_len(queue: *mut ESockRequestQueue) -> usize {
@@ -367,50 +395,52 @@ pub(crate) fn free_queue(queue: *mut ESockRequestQueue) {
     let _ = queue_drain(queue);
 }
 
-pub(crate) fn recv_alloc_buf(buf: &ErlNifBinary, size: usize) {
-    let data = buf.data;
-    let old = read_usize(&buf.size);
-    if data.is_null() {
+/// `esock_recv_alloc_buf` on `descP->buf`; the caller holds `readMtx`.
+pub(crate) fn recv_alloc_buf(buf: &UnsafeCell<ErlNifBinary>, size: usize) {
+    update(buf, |buf| alloc_buf(buf, size));
+}
+
+/// `descP->buf` data and size; the caller holds `readMtx`.
+pub(crate) fn recv_buf_ptr(buf: &UnsafeCell<ErlNifBinary>) -> (*mut u8, usize) {
+    view(buf, |buf| (buf.data, buf.size))
+}
+
+/// `esock_recv_create_bin` from `descP->buf`; the caller holds `readMtx`.
+pub(crate) fn recv_create_bin(buf: &UnsafeCell<ErlNifBinary>, size: usize) -> Vec<u8> {
+    update(buf, |buf| create_bin(buf, size))
+}
+
+fn alloc_buf(buf: &mut ErlNifBinary, size: usize) {
+    let old = buf.size;
+    if buf.data.is_null() {
         let mut storage = vec![0u8; size];
-        let ptr = storage.as_mut_ptr();
+        buf.data = storage.as_mut_ptr();
         std::mem::forget(storage);
-        write_ptr(&buf.data, ptr);
-        write_usize(&buf.size, size);
+        buf.size = size;
         return;
     }
     if old == size {
         return;
     }
     // SAFETY: `data` is the unique receive buffer allocated here.
-    let mut storage = unsafe { Vec::from_raw_parts(data, old, old) };
+    let mut storage = unsafe { Vec::from_raw_parts(buf.data, old, old) };
     storage.resize(size, 0);
     storage.shrink_to_fit();
-    let ptr = storage.as_mut_ptr();
-    let len = storage.len();
+    buf.data = storage.as_mut_ptr();
+    buf.size = storage.len();
     std::mem::forget(storage);
-    write_ptr(&buf.data, ptr);
-    write_usize(&buf.size, len);
 }
 
-fn write_ptr(field: &*mut u8, value: *mut u8) {
-    // SAFETY: the caller holds `readMtx` covering `descP->buf`.
-    unsafe { ptr::from_ref(field).cast_mut().write(value) }
-}
-
-pub(crate) fn recv_buf_ptr(buf: &ErlNifBinary) -> (*mut u8, usize) {
-    (buf.data, read_usize(&buf.size))
-}
-
-pub(crate) fn recv_create_bin(buf: &ErlNifBinary, size: usize) -> Vec<u8> {
-    let (data, buffer_size) = recv_buf_ptr(buf);
+fn create_bin(buf: &mut ErlNifBinary, size: usize) -> Vec<u8> {
+    let (data, buffer_size) = (buf.data, buf.size);
     if data.is_null() {
         return vec![0u8; size];
     }
     if size >= (buffer_size & !4095) || size >= (buffer_size >> 1) + (buffer_size >> 2) {
         // SAFETY: hand off the unique receive allocation.
         let mut binary = unsafe { Vec::from_raw_parts(data, buffer_size, buffer_size) };
-        write_ptr(&buf.data, ptr::null_mut());
-        write_usize(&buf.size, 0);
+        buf.data = ptr::null_mut();
+        buf.size = 0;
         binary.truncate(size);
         binary.shrink_to_fit();
         binary
@@ -420,15 +450,15 @@ pub(crate) fn recv_create_bin(buf: &ErlNifBinary, size: usize) -> Vec<u8> {
     }
 }
 
-pub(crate) fn free_buf(buf: &ErlNifBinary) {
+fn free_buf(buf: &mut ErlNifBinary) {
     if buf.data.is_null() {
         return;
     }
-    let size = read_usize(&buf.size);
+    let size = buf.size;
     // SAFETY: destructor owns the receive allocation.
     drop(unsafe { Vec::from_raw_parts(buf.data, size, size) });
-    write_ptr(&buf.data, ptr::null_mut());
-    write_usize(&buf.size, 0);
+    buf.data = ptr::null_mut();
+    buf.size = 0;
 }
 
 /// `sock_close`: the errno of `close(2)`, or 0.
@@ -463,31 +493,30 @@ pub(crate) fn with_sock<R>(fd: i32, f: impl FnOnce(SockRef<'_>) -> R) -> R {
 
 /// `essio_dtor` resource cleanup of pointer fields after requestors are demonitored.
 pub(crate) fn free_descriptor_storage(desc: &mut ESockDescriptor) {
-    free_buf(&desc.buf);
-    release_requestor(&mut desc.current_reader);
-    desc.current_reader_p = ptr::null_mut();
-    release_requestor(&mut desc.current_writer);
-    desc.current_writer_p = ptr::null_mut();
-    release_requestor(&mut desc.current_acceptor);
-    desc.current_acceptor_p = ptr::null_mut();
-    release_requestor(&mut desc.connector);
-    desc.connector_p = ptr::null_mut();
-    free_queue(&mut desc.readers_q);
-    free_queue(&mut desc.writers_q);
-    free_queue(&mut desc.acceptors_q);
+    free_buf(desc.buf.get_mut());
+    release_requestor(desc.current_reader.get_mut());
+    *desc.current_reader_p.get_mut() = ptr::null_mut();
+    release_requestor(desc.current_writer.get_mut());
+    *desc.current_writer_p.get_mut() = ptr::null_mut();
+    release_requestor(desc.current_acceptor.get_mut());
+    *desc.current_acceptor_p.get_mut() = ptr::null_mut();
+    release_requestor(desc.connector.get_mut());
+    *desc.connector_p.get_mut() = ptr::null_mut();
+    free_queue(desc.readers_q.get());
+    free_queue(desc.writers_q.get());
+    free_queue(desc.acceptors_q.get());
     if !desc.sendfile_counters_p.is_null() {
         // SAFETY: unique sendfile counter block allocated with the descriptor.
         drop(unsafe { Box::from_raw(desc.sendfile_counters_p) });
         desc.sendfile_counters_p = ptr::null_mut();
     }
-    if desc.sendfile_handle != INVALID_SOCKET {
-        close_fd(desc.sendfile_handle);
-        desc.sendfile_handle = INVALID_SOCKET;
+    let sendfile = desc.sendfile_handle.get_mut();
+    if *sendfile != INVALID_SOCKET {
+        close_fd(*sendfile);
+        *sendfile = INVALID_SOCKET;
     }
-    free_env(desc.close_env);
-    desc.close_env = ptr::null_mut();
-    free_env(desc.meta.env);
-    desc.meta.env = ptr::null_mut();
+    set_env_term(desc.close_env.get_mut(), None);
+    set_env_term(&mut desc.meta.get_mut().env, None);
 }
 
 /// `argv[0..argc]` of a NIF call.

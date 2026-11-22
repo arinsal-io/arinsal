@@ -430,7 +430,13 @@ impl SubtractContext {
                         && self.lhs_remaining <= 16
                         && is_list(self.rhs_original)
                     {
-                        let mut elements = UninitTermArray::new();
+                        // `ctx->u.lhs.array` is filled where it lives; a local array moved into the
+                        // enum is a 136-byte memcpy that reads back just-written 8-byte stores.
+                        self.result = None;
+                        self.scratch = SubtractScratch::Lhs(UninitTermArray::new());
+                        let SubtractScratch::Lhs(elements) = &mut self.scratch else {
+                            unreachable!("scratch was just set to the LHS array")
+                        };
                         let mut iterator = self.lhs_original;
                         if !elements.fill_with(self.lhs_remaining, || {
                             let (head, tail) = cons_cell(iterator)?;
@@ -440,8 +446,6 @@ impl SubtractContext {
                             return Err(TermError::BadArg);
                         }
                         self.iterator = self.rhs_original;
-                        self.result = None;
-                        self.scratch = SubtractScratch::Lhs(elements);
                         self.stage = SubtractStage::NaiveLhs;
                     } else {
                         self.iterator = self.rhs_original;
@@ -464,7 +468,10 @@ impl SubtractContext {
                     self.iterator = self.lhs_original;
                     self.result = Some(ConsHeapChain::new());
                     if self.rhs_remaining <= 16 {
-                        let mut elements = UninitTermArray::new();
+                        self.scratch = SubtractScratch::Rhs(UninitTermArray::new());
+                        let SubtractScratch::Rhs(elements) = &mut self.scratch else {
+                            unreachable!("scratch was just set to the RHS array")
+                        };
                         let mut iterator = self.rhs_original;
                         if !elements.fill_with(self.rhs_remaining, || {
                             let (head, tail) = cons_cell(iterator)?;
@@ -473,7 +480,6 @@ impl SubtractContext {
                         }) {
                             return Err(TermError::BadArg);
                         }
-                        self.scratch = SubtractScratch::Rhs(elements);
                         self.stage = SubtractStage::NaiveRhs;
                     } else {
                         self.scratch =

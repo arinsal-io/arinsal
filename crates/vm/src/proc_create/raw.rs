@@ -3,44 +3,14 @@ use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-// Port of erts/emulator/beam/erl_process.h:889-908, OTP-29.1.1.
-pub(crate) const ERTS_PSD_ERROR_HANDLER: usize = 0;
-pub(crate) const ERTS_PSD_SAVED_CALLS_BUF: usize = 1;
-pub(crate) const ERTS_PSD_SCHED_ID: usize = 2;
-pub(crate) const ERTS_PSD_CALL_TIME_BP: usize = 3;
-pub(crate) const ERTS_PSD_DELAYED_GC_TASK_QS: usize = 4;
-pub(crate) const ERTS_PSD_NFUNC_TRAP_WRAPPER: usize = 5;
-pub(crate) const ERTS_PSD_ETS_OWNED_TABLES: usize = 6;
-pub(crate) const ERTS_PSD_ETS_FIXED_TABLES: usize = 7;
-pub(crate) const ERTS_PSD_DIST_ENTRY: usize = 8;
-pub(crate) const ERTS_PSD_CALL_MEMORY_BP: usize = 9;
-pub(crate) const ERTS_PSD_TS_EVENT: usize = 10;
-pub(crate) const ERTS_PSD_SYSMON_MSGQ_LEN_LOW: usize = 11;
-pub(crate) const ERTS_PSD_PRIO_Q_INFO: usize = 12;
-pub(crate) const ERTS_PSD_PENDING_SUSPEND: usize = 13;
-pub(crate) const ERTS_PSD_SIZE: usize = 14;
-const _: [usize; ERTS_PSD_SIZE] = [
-    ERTS_PSD_ERROR_HANDLER,
-    ERTS_PSD_SAVED_CALLS_BUF,
-    ERTS_PSD_SCHED_ID,
-    ERTS_PSD_CALL_TIME_BP,
-    ERTS_PSD_DELAYED_GC_TASK_QS,
-    ERTS_PSD_NFUNC_TRAP_WRAPPER,
-    ERTS_PSD_ETS_OWNED_TABLES,
-    ERTS_PSD_ETS_FIXED_TABLES,
-    ERTS_PSD_DIST_ENTRY,
-    ERTS_PSD_CALL_MEMORY_BP,
-    ERTS_PSD_TS_EVENT,
-    ERTS_PSD_SYSMON_MSGQ_LEN_LOW,
-    ERTS_PSD_PRIO_Q_INFO,
-    ERTS_PSD_PENDING_SUSPEND,
-];
-
-/// `ErtsPSD { void *data[ERTS_PSD_SIZE] }`.
-#[repr(C)]
-pub(crate) struct ErtsPSD {
-    data: [*mut c_void; ERTS_PSD_SIZE],
-}
+// Port of erts/emulator/beam/erl_process.h:883-908 (`ErtsPSD`, `ERTS_PSD_*`), OTP-29.1.1:
+// the struct and its slot lock table live with the process locks in the scheduler.
+pub(crate) use arinsal_sched::erl_process_psd::{
+    ERTS_PSD_CALL_MEMORY_BP, ERTS_PSD_CALL_TIME_BP, ERTS_PSD_DELAYED_GC_TASK_QS,
+    ERTS_PSD_DIST_ENTRY, ERTS_PSD_ERROR_HANDLER, ERTS_PSD_ETS_OWNED_TABLES,
+    ERTS_PSD_NFUNC_TRAP_WRAPPER, ERTS_PSD_PRIO_Q_INFO, ERTS_PSD_SAVED_CALLS_BUF, ERTS_PSD_SCHED_ID,
+    ERTS_PSD_SIZE, ErtsPSD,
+};
 
 /// The raw slot pointer `erts_psd_get` returns, or null when the process has no PSD.
 // Port of erts/emulator/beam/erl_process.h:2307-2325, OTP-29.1.1.
@@ -52,7 +22,7 @@ pub(crate) fn erts_psd_get_ptr(process_psd: &AtomicPtr<ErtsPSD>, ix: usize) -> *
     }
     // SAFETY: the published PSD allocation lives until Process drop; `data[ix]` is the slot
     // erts returns as `void *`.
-    unsafe { (*psd).data[ix] }
+    unsafe { (*psd).data[ix].load(Ordering::Acquire) }
 }
 
 /// Read one process-specific pointer (`erts_psd_get`).
@@ -65,7 +35,7 @@ pub(crate) fn erts_psd_get<T>(process_psd: &AtomicPtr<ErtsPSD>, ix: usize) -> Op
     }
     // SAFETY: the published PSD allocation lives until Process drop; the slot is only changed
     // under its owning process lock, and the shared borrow prevents a local writer.
-    unsafe { (*psd).data[ix].cast::<T>().as_ref() }
+    unsafe { (*psd).data[ix].load(Ordering::Acquire).cast::<T>().as_ref() }
 }
 
 /// Mutably read one process-specific pointer (`erts_psd_get`).
@@ -81,7 +51,7 @@ pub(crate) fn erts_psd_get_mut<T>(
     }
     // SAFETY: the published PSD allocation lives until Process drop; `&mut Process` excludes
     // other Rust access to this process and the returned reference is tied to that borrow.
-    unsafe { (*psd).data[ix].cast::<T>().as_mut() }
+    unsafe { (*psd).data[ix].load(Ordering::Acquire).cast::<T>().as_mut() }
 }
 
 /// Replace an owned PSD value, returning its previous allocation.
@@ -132,13 +102,13 @@ pub(crate) fn erts_psd_get_word(process_psd: &AtomicPtr<ErtsPSD>, ix: usize) -> 
         return 0;
     }
     // SAFETY: the PSD allocation is published and remains alive for the process lifetime.
-    unsafe { (*psd).data[ix] as usize }
+    unsafe { (*psd).data[ix].load(Ordering::Acquire) as usize }
 }
 
 /// Store an immediate in a PSD pointer slot and return its previous value.
 // Port of erts/emulator/beam/erl_process.h (`ERTS_PROC_SCHED_ID`), OTP-29.1.1.
 pub(crate) fn erts_psd_set_word(
-    process_psd: &mut AtomicPtr<ErtsPSD>,
+    process_psd: &AtomicPtr<ErtsPSD>,
     ix: usize,
     value: usize,
 ) -> usize {
@@ -174,20 +144,16 @@ pub(crate) fn erts_psd_set_term(
     })
 }
 
-fn erts_psd_set_ptr(
-    process_psd: &mut AtomicPtr<ErtsPSD>,
-    ix: usize,
-    data: *mut c_void,
-) -> *mut c_void {
+// Port of erts/emulator/beam/erl_process.h:2330-2363 (erts_psd_set) and erl_process.c:1552-1571
+// (erts_psd_set_init), OTP-29.1.1.
+fn erts_psd_set_ptr(process_psd: &AtomicPtr<ErtsPSD>, ix: usize, data: *mut c_void) -> *mut c_void {
     assert!(ix < ERTS_PSD_SIZE);
     let mut psd = process_psd.load(Ordering::Relaxed);
     if psd.is_null() {
         if data.is_null() {
             return std::ptr::null_mut();
         }
-        let new_psd = Box::into_raw(Box::new(ErtsPSD {
-            data: [std::ptr::null_mut(); ERTS_PSD_SIZE],
-        }));
+        let new_psd = Box::into_raw(Box::new(ErtsPSD::new()));
         match process_psd.compare_exchange(
             std::ptr::null_mut(),
             new_psd,
@@ -205,12 +171,7 @@ fn erts_psd_set_ptr(
     }
     // SAFETY: the PSD pointer is live until process drop. Slot writes are protected by the
     // lock required for this slot in erl_process.h:913-950; process construction has no readers.
-    unsafe {
-        let old = (*psd).data[ix];
-        std::sync::atomic::fence(Ordering::SeqCst);
-        (*psd).data[ix] = data;
-        old
-    }
+    unsafe { (*psd).data[ix].swap(data, Ordering::AcqRel) }
 }
 
 // Port of erts/emulator/beam/erl_process.c (`delete_process` PSD cleanup), OTP-29.1.1.
@@ -222,7 +183,7 @@ pub(crate) fn destroy_psd(process_psd: &mut AtomicPtr<ErtsPSD>) {
     // The PSD pointer slots below hold Box allocations created by their typed setters.
     unsafe fn drop_slot<T>(psd: *mut ErtsPSD, ix: usize) {
         // SAFETY: caller owns the unique PSD pointer and each slot is cleared exactly once.
-        let data = unsafe { std::mem::replace(&mut (*psd).data[ix], std::ptr::null_mut()) };
+        let data = unsafe { (*psd).data[ix].swap(std::ptr::null_mut(), Ordering::AcqRel) };
         if !data.is_null() {
             // SAFETY: this slot's setter installed the allocation as `Box<T>`.
             unsafe { drop(Box::from_raw(data.cast::<T>())) };
@@ -230,7 +191,7 @@ pub(crate) fn destroy_psd(process_psd: &mut AtomicPtr<ErtsPSD>) {
     }
     unsafe fn drop_arc_slot<T>(psd: *mut ErtsPSD, ix: usize) {
         // SAFETY: caller owns the unique PSD pointer and each slot is cleared exactly once.
-        let data = unsafe { std::mem::replace(&mut (*psd).data[ix], std::ptr::null_mut()) };
+        let data = unsafe { (*psd).data[ix].swap(std::ptr::null_mut(), Ordering::AcqRel) };
         if !data.is_null() {
             // SAFETY: this slot's setter transferred one strong `Arc<T>` reference into it.
             unsafe { drop(std::sync::Arc::from_raw(data.cast::<T>())) };
@@ -404,6 +365,7 @@ pub(super) fn def_regs_mut<'a>(def: *mut Term) -> &'a mut [Term; 6] {
 #[cfg(test)]
 mod psd_tests {
     use super::*;
+    use arinsal_sched::erl_process_psd::ERTS_PSD_TS_EVENT;
     use similar_asserts::assert_eq;
 
     #[test]
@@ -435,11 +397,11 @@ mod psd_tests {
 
     #[test]
     fn immediate_slots_store_and_return_the_previous_word() {
-        let mut process = Process::new();
+        let process = Process::new();
         assert_eq!(erts_psd_get_word(&process.psd, ERTS_PSD_SCHED_ID), 0);
-        assert_eq!(erts_psd_set_word(&mut process.psd, ERTS_PSD_SCHED_ID, 3), 0);
+        assert_eq!(erts_psd_set_word(&process.psd, ERTS_PSD_SCHED_ID, 3), 0);
         assert_eq!(erts_psd_get_word(&process.psd, ERTS_PSD_SCHED_ID), 3);
-        assert_eq!(erts_psd_set_word(&mut process.psd, ERTS_PSD_SCHED_ID, 7), 3);
+        assert_eq!(erts_psd_set_word(&process.psd, ERTS_PSD_SCHED_ID, 7), 3);
         assert_eq!(erts_psd_get_word(&process.psd, ERTS_PSD_SCHED_ID), 7);
     }
 

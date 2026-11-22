@@ -26,6 +26,7 @@ impl Task for Collector {
     ) {
         esdp.with_ctx(c_p, |this, ctx| {
             while let Some(Event { from, payload }) = ctx.receive() {
+                let from = Pid::from_term(from).expect("a pid sender");
                 let entry = match payload {
                     Payload::Message(n) => (ctx.pid(), from, n, false),
                     Payload::Signal(Signal::Unlink(n)) => (ctx.pid(), from, n as u32, true),
@@ -426,7 +427,10 @@ fn worker_blocks_preserve_sender_message_signal_order() {
                             Payload::Signal(Signal::Unlink(value)) => value as u32,
                             _ => panic!("unexpected event"),
                         };
-                        output.lock().unwrap().push((event.from, sequence));
+                        output
+                            .lock()
+                            .unwrap()
+                            .push((Pid::from_term(event.from).expect("a pid sender"), sequence));
                     }
                     {
                         let _ = ctx.clear_active_unless_queued();

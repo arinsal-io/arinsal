@@ -70,7 +70,7 @@ impl QueuedMessage {
         message.data = data;
         message.seq_nil = seq_nil;
         arinsal_sched::OwnedSignal::new(Event {
-            from: Pid::from_data(0),
+            from: Pid::from_data(0).into(),
             payload: Payload::Message(message),
         })
     }

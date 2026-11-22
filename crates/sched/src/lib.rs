@@ -71,6 +71,7 @@
 
 mod aux_work_tmo;
 mod balance;
+pub mod erl_process_psd;
 pub mod erl_time_sup;
 mod mailbox;
 mod misc_aux_work;
@@ -803,11 +804,16 @@ pub struct Pid {
     data: u64,
 }
 
-pub(crate) fn signal_buffer_slot(pid: Pid) -> usize {
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:10284, OTP-29.1.1.
-    pid.to_term()
-        .map(arinsal_term::internal_hash)
-        .unwrap_or(u64::from(pid.number())) as usize
+pub(crate) fn signal_buffer_slot(from: arinsal_term::Term) -> usize {
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:10284 (`erts_internal_hash(from)`),
+    // OTP-29.1.1.
+    arinsal_term::internal_hash(from) as usize
+}
+
+impl From<Pid> for arinsal_term::Term {
+    fn from(pid: Pid) -> Self {
+        Self::pid_from_data(pid.data)
+    }
 }
 
 impl Pid {
@@ -1181,8 +1187,9 @@ pub enum Payload<M: SignalMessage> {
 
 /// One message or signal, including its logical sender.
 pub struct Event<M: SignalMessage> {
-    /// Sender used by the VM for signal semantics.
-    pub from: Pid,
+    /// `Eterm from` of the erts signal or message: a pid, a port id, `am_system` or
+    /// `am_undefined` (erl_message.c erts_queue_message, erl_proc_sig_queue.c ErtsSignalCommon).
+    pub from: arinsal_term::Term,
     /// Opaque message or typed control signal.
     pub payload: Payload<M>,
 }
@@ -1211,7 +1218,7 @@ pub trait SignalMessage: Send + 'static {
     /// The queue node of a non-message signal sent by `from`. A signal may live in storage of
     /// its own, as erts queues a monitor's own node as the monitor signal
     /// (erl_proc_sig_queue.c, erts_proc_sig_send_monitor); the default allocates a node.
-    fn signal_node(from: Pid, signal: Signal<Self>) -> OwnedSignal<Event<Self>>
+    fn signal_node(from: arinsal_term::Term, signal: Signal<Self>) -> OwnedSignal<Event<Self>>
     where
         Self: Sized,
     {
@@ -1223,7 +1230,10 @@ pub trait SignalMessage: Send + 'static {
 }
 
 /// The queue node of `payload` sent by `from` (`erts_alloc_message` for a message).
-fn event_node<M: SignalMessage>(from: Pid, payload: Payload<M>) -> OwnedSignal<Event<M>> {
+fn event_node<M: SignalMessage>(
+    from: arinsal_term::Term,
+    payload: Payload<M>,
+) -> OwnedSignal<Event<M>> {
     match payload {
         Payload::Signal(signal) => M::signal_node(from, signal),
         payload => OwnedSignal::new(Event { from, payload }),
@@ -1363,7 +1373,7 @@ impl From<DirtyKind> for SchedulerType {
 /// sending process is scheduled out. Port of erts `esdp->pending_signal`
 /// (erl_proc_sig_queue.c:1102-1125, erts_proc_sig_send_pending), OTP-29.1.1.
 struct PendingProcMonitor {
-    from: Pid,
+    from: arinsal_term::Term,
     to: Pid,
     /// The monitor signal node itself, as erts holds the `ErtsMonitor` it would queue.
     node: sig_queue::HeldNode,
@@ -1538,6 +1548,12 @@ pub trait Task: Send + 'static {
     fn state_word(&self) -> Option<&std::sync::atomic::AtomicU32> {
         None
     }
+    /// Offset from `c_p` of `p->psd` (an `AtomicPtr<ErtsPSD>` field of the task), when the
+    /// task has process-specific data. Another thread reaches it there without the main lock,
+    /// under the lock its slot needs ([`RunCtx::erts_psd`]).
+    // Port of erts/emulator/beam/erl_process.h (`erts_atomic_t psd` in `struct process`),
+    // OTP-29.1.1.
+    const PSD_OFFSET: Option<usize> = None;
     /// Execute the process `c_p` cooperatively, consuming at most `budget` reductions
     /// (`p->fcalls = reds`), on the scheduler whose data is `esdp`, and store in `calls` the reductions the slice used
     /// (`REDS_IN - FCALLS` from `c_p->fcalls`, or the dirty scheduler's own count), which
@@ -2280,7 +2296,7 @@ impl<M: SignalMessage> SignalProbe<M> {
         self.send_self_node(
             pid,
             OwnedSignal::new(Event {
-                from: pid,
+                from: pid.into(),
                 payload: Payload::Message(msg),
             }),
         )
@@ -2290,7 +2306,7 @@ impl<M: SignalMessage> SignalProbe<M> {
     pub fn send_self_node(&self, pid: Pid, signal: OwnedSignal<Event<M>>) -> Result<(), Error> {
         self.shared().set_maybe_self_sigs();
         self.input()
-            .push_routed_node(self.progress(), || signal_buffer_slot(pid), signal)
+            .push_routed_node(self.progress(), || signal_buffer_slot(pid.into()), signal)
             .map_err(|_| Error::NoProcess)?;
         Ok(())
     }
@@ -2451,6 +2467,11 @@ struct ProcShared<M: SignalMessage> {
     /// process lock; this mutex is ERTS_PROC_LOCK_TRACE, taken alone, last in lock order.
     // Port of erts/emulator/beam/erl_ptab.h (`ErtsTracee.first_ref`), OTP-29.1.1.
     tracee: parking_lot::Mutex<Vec<ErtsTracerRef<M::Tracer>>>,
+    /// ERTS_PROC_LOCK_STATUS: the lock of the PSD slots erts guards with it
+    /// (`ERTS_PSD_ETS_OWNED_TABLES`, `ERTS_PSD_SCHED_ID`, erl_process.h:913-950), taken by
+    /// another process without the main lock (erl_db.c save_owned_table/delete_owned_table).
+    // Port of erts/emulator/beam/erl_process_lock.h (ERTS_PROC_LOCK_STATUS), OTP-29.1.1.
+    status: parking_lot::Mutex<()>,
     /// `begin_exit` removed the pid from the process table (erts deletes the ptab element at
     /// ERTS_CONTINUE_EXIT_FREE while the process keeps running its exit).
     ptab_deleted: AtomicBool,
@@ -3114,6 +3135,7 @@ impl<T: Task> ProcessTable<T> {
                     exit_flags: AtomicU32::new(0),
                     trace_flags: AtomicU32::new(0),
                     tracee: parking_lot::Mutex::new(Vec::new()),
+                    status: parking_lot::Mutex::new(()),
                     ptab_deleted: AtomicBool::new(false),
                     reg_atom: AtomicU32::new(u32::MAX),
                     rtimer: ReceiveTimer::default(),
@@ -4498,7 +4520,12 @@ impl<T: Task> Inner<T> {
             Priority::Normal | Priority::Low => handlers.normal,
         };
         if let Some(message) = (handlers.message)(process.pid()) {
-            let _ = self.deliver(process.pid(), handler, Payload::Message(message), None);
+            let _ = self.deliver(
+                process.pid().into(),
+                handler,
+                Payload::Message(message),
+                None,
+            );
         }
     }
 
@@ -5854,7 +5881,7 @@ impl<T: Task> Inner<T> {
     // (erts uses a proxy process struct for that second entry).
     fn deliver_sys_task(
         &self,
-        from: Pid,
+        from: arinsal_term::Term,
         to: Pid,
         payload: Payload<T::Message>,
         priority: Priority,
@@ -5898,7 +5925,7 @@ impl<T: Task> Inner<T> {
 
     fn deliver(
         &self,
-        from: Pid,
+        from: arinsal_term::Term,
         to: Pid,
         payload: Payload<T::Message>,
         local: Option<&Local<T>>,
@@ -6001,7 +6028,7 @@ impl<T: Task> Inner<T> {
     fn deliver_live(
         &self,
         process: &ProcRef<T>,
-        from: Pid,
+        from: arinsal_term::Term,
         payload: Payload<T::Message>,
         local: Option<&Local<T>>,
     ) -> Result<(), Error> {
@@ -6037,7 +6064,7 @@ impl<T: Task> Inner<T> {
         // No state load first: the closed in-queue rejects the signal, and the read-modify-write
         // that sets the in-queue bits returns the state word the wake decision works from.
         let from = node_from(&signal);
-        if from == process.pid() {
+        if from == arinsal_term::Term::from(process.pid()) {
             process.set_maybe_self_sigs();
         }
         let kind = signal_kind(&signal);
@@ -6342,7 +6369,7 @@ impl<T: Task> Inner<T> {
                     // OTP calls erts_queue_message only after timer-side bookkeeping is retired.
                     Payload::Message(message)
                 };
-                let _ = self.deliver(pid, pid, payload, local);
+                let _ = self.deliver(pid.into(), pid, payload, local);
             }
             TimerPayload::Callback(pid, callback) => {
                 let mut ctx = CallbackCtx {
@@ -6366,7 +6393,7 @@ impl<T: Task> Inner<T> {
                     } else {
                         Payload::Message(message)
                     };
-                    let _ = self.deliver(pid, pid, payload, local);
+                    let _ = self.deliver(pid.into(), pid, payload, local);
                 }
             }
             TimerPayload::Wake(pid) => {
@@ -6831,7 +6858,7 @@ impl<T: Task> TimerCallbackCtx<T::Message> for CallbackCtx<'_, T> {
     fn send(&mut self, msg: T::Message) {
         let _ = self
             .inner
-            .deliver(self.pid, self.pid, Payload::Message(msg), self.local);
+            .deliver(self.pid.into(), self.pid, Payload::Message(msg), self.local);
     }
 }
 
@@ -7467,7 +7494,12 @@ impl<T: Task> RunCtx<'_, T> {
             let make_reply = Arc::clone(&make_reply);
             schedule_inner.erts_schedule_misc_aux_work(tid, move |_| {
                 crate::msacc::erts_msacc_apply_current_managed(action);
-                let _ = inner.deliver(requester, requester, Payload::Message(make_reply()), None);
+                let _ = inner.deliver(
+                    requester.into(),
+                    requester,
+                    Payload::Message(make_reply()),
+                    None,
+                );
             });
         }
         crate::msacc::erts_msacc_request_unmanaged(action);
@@ -7503,7 +7535,7 @@ impl<T: Task> RunCtx<'_, T> {
             schedule_inner.erts_schedule_misc_aux_work(tid, move |_| {
                 let snapshot = crate::msacc::erts_msacc_gather_current_managed();
                 let _ = inner.deliver(
-                    requester,
+                    requester.into(),
                     requester,
                     Payload::Message(make_reply(snapshot)),
                     None,
@@ -7627,7 +7659,7 @@ impl<T: Task> RunCtx<'_, T> {
     ) -> Result<OnHeapSend, E> {
         let inner = &*self.esdp.run_queue;
         let local = self.esdp.local.as_deref();
-        let from = self.proc.pid();
+        let from = self.proc.pid().into();
         let send = |process: &ProcRef<T>| {
             if receiver_off_heap_msgq(process) {
                 return Ok(OnHeapSend::OffHeapMsgq);
@@ -7671,7 +7703,7 @@ impl<T: Task> RunCtx<'_, T> {
     pub fn send_self(&mut self, msg: T::Message) -> Result<(), Error> {
         let pid = self.proc.pid();
         self.send_self_node(OwnedSignal::new(Event {
-            from: pid,
+            from: pid.into(),
             payload: Payload::Message(msg),
         }))
     }
@@ -7683,7 +7715,7 @@ impl<T: Task> RunCtx<'_, T> {
             .input
             .push_routed_node(
                 &self.esdp.run_queue.progress_domain,
-                || signal_buffer_slot(pid),
+                || signal_buffer_slot(pid.into()),
                 signal,
             )
             .map_err(|_| Error::NoProcess)?;
@@ -7698,7 +7730,7 @@ impl<T: Task> RunCtx<'_, T> {
     // with enable_flag 0 and must not make a run-queue entry for the running process.
     pub fn queue_self_flush(
         &mut self,
-        from: Pid,
+        from: arinsal_term::Term,
         force_flush: bool,
         slot: Option<usize>,
     ) -> Result<(), Error> {
@@ -7789,7 +7821,7 @@ impl<T: Task> RunCtx<'_, T> {
         to: Pid,
         signal: Signal<T::Message>,
     ) -> Result<(), SignalSendError<T::Message>> {
-        let node = event_node(self.proc.pid(), Payload::Signal(signal));
+        let node = event_node(self.proc.pid().into(), Payload::Signal(signal));
         proc_queue_signal(&self.esdp.run_queue, Some(self.esdp), to, node)
             .map_err(SignalSendError::from_delivery)
     }
@@ -7950,16 +7982,16 @@ pub fn lazy_link_meta(from: Pid) -> u64 {
 }
 
 /// The sender of a node; a lazy node knows it without a value.
-fn node_from<M: SignalMessage>(signal: &OwnedSignal<Event<M>>) -> Pid {
+fn node_from<M: SignalMessage>(signal: &OwnedSignal<Event<M>>) -> arinsal_term::Term {
     match signal.lazy_meta() {
-        Some(meta) => Pid::from_data(meta & !(LAZY_MONITOR | LAZY_LINK | LAZY_UNLINK)),
+        Some(meta) => Pid::from_data(meta & !(LAZY_MONITOR | LAZY_LINK | LAZY_UNLINK)).into(),
         None => signal.from,
     }
 }
 
 fn take_lost_monitors<M: SignalMessage>(
     events: &mut Vec<OwnedSignal<Event<M>>>,
-) -> Vec<(Pid, Signal<M>)> {
+) -> Vec<(arinsal_term::Term, Signal<M>)> {
     events
         .drain(..)
         .filter_map(|event| {
@@ -8005,11 +8037,15 @@ pub(crate) fn bounce_pending_monitors<T: Task>(
     rq: &Inner<T>,
     esdp: Option<&ErtsSchedulerData<T>>,
     dead: Pid,
-    lost: Vec<(Pid, Signal<T::Message>)>,
+    lost: Vec<(arinsal_term::Term, Signal<T::Message>)>,
 ) {
     let local = esdp_local(esdp);
     for (watcher, signal) in lost {
-        let _ = rq.deliver(dead, watcher, Payload::Signal(signal), local);
+        // A non-pid watcher (am_system) has no process to tell, as in bounce_rejected_monitor.
+        let Some(watcher) = Pid::from_term(watcher) else {
+            continue;
+        };
+        let _ = rq.deliver(dead.into(), watcher, Payload::Signal(signal), local);
     }
 }
 /// `schedule_process(p, state, 0)` of a child whose creator released its main lock: set
@@ -8120,10 +8156,15 @@ pub(crate) fn send_held_monitor<T: Task>(
 fn bounce_rejected_monitor<T: Task>(
     rq: &Inner<T>,
     dead: Pid,
-    watcher: Pid,
+    watcher: arinsal_term::Term,
     event: Event<T::Message>,
     local: Option<&Local<T>>,
 ) {
+    // A monitor sent as a non-pid (am_system: a NIF resource monitor) has no process to tell:
+    // erts reports the failed erts_proc_sig_send_monitor to the sender synchronously.
+    let Some(watcher) = Pid::from_term(watcher) else {
+        return;
+    };
     let Event { payload, .. } = event;
     let signal = match payload {
         Payload::Signal(Signal::Monitor { half }) => Signal::MonitorDownHalf { half },
@@ -8132,7 +8173,7 @@ fn bounce_rejected_monitor<T: Task>(
         }
         _ => unreachable!("a pending monitor retains its monitor signal"),
     };
-    let _ = rq.deliver(dead, watcher, Payload::Signal(signal), local);
+    let _ = rq.deliver(dead.into(), watcher, Payload::Signal(signal), local);
 }
 
 /// Run `handle` on the task of `process`, whose cell the caller has locked, with a
@@ -8329,7 +8370,7 @@ pub(crate) fn erts_internal_dirty_process_handle_signals_1<T: Task>(
 /// (erts_proc_sig_send_* with a system task, erl_proc_sig_queue.c).
 pub fn proc_queue_sys_task_signal<T: Task>(
     esdp: &ErtsSchedulerData<T>,
-    from: Pid,
+    from: impl Into<arinsal_term::Term>,
     to: Pid,
     payload: Payload<T::Message>,
     priority: Priority,
@@ -8337,7 +8378,7 @@ pub fn proc_queue_sys_task_signal<T: Task>(
     let rq = &*esdp.run_queue;
     // Keep signal order: a monitor deferred for `to` goes first.
     send_pending_signal_to(rq, Some(esdp), to);
-    rq.deliver_sys_task(from, to, payload, priority)
+    rq.deliver_sys_task(from.into(), to, payload, priority)
 }
 /// Start a BIF timer whose receiver is resolved when it fires (a registered name;
 /// `setup_bif_timer`, erl_hl_timer.c).
@@ -8440,12 +8481,12 @@ pub fn erts_schedule_spawned<T: Task>(
 /// proc_queue_signal, erl_proc_sig_queue.c).
 pub fn proc_queue_payload<T: Task>(
     esdp: &ErtsSchedulerData<T>,
-    from: Pid,
+    from: impl Into<arinsal_term::Term>,
     to: Pid,
     payload: Payload<T::Message>,
 ) -> Result<(), Error> {
     let rq = &*esdp.run_queue;
-    proc_queue_signal(rq, Some(esdp), to, event_node(from, payload)).map_err(Into::into)
+    proc_queue_signal(rq, Some(esdp), to, event_node(from.into(), payload)).map_err(Into::into)
 }
 pub(crate) fn proc_queue_signal<T: Task>(
     rq: &Inner<T>,
@@ -8509,7 +8550,7 @@ pub(crate) fn proc_queue_signal<T: Task>(
     let deliver = |process: &ProcRef<T>| -> Result<(), DeliveryError<T::Message>> {
         let signal = signal.take().expect("signal is delivered once");
         // Port of erts/emulator/beam/erl_proc_sig_queue.c:1190-1192: `sender == rp`.
-        if from == to {
+        if from == arinsal_term::Term::from(to) {
             process.set_maybe_self_sigs();
         }
         // A lazy link still takes the immediate path: erts queues the link half itself.
@@ -9281,10 +9322,15 @@ impl<T: Task> Scheduler<T> {
         Ok(pid)
     }
     /// Queue a message from one logical sender.
-    pub fn send(&self, from: Pid, to: Pid, msg: T::Message) -> Result<(), Error> {
+    pub fn send(
+        &self,
+        from: impl Into<arinsal_term::Term>,
+        to: Pid,
+        msg: T::Message,
+    ) -> Result<(), Error> {
         self.inner.publish_held_monitor_for(to, None);
         self.inner
-            .deliver(from, to, Payload::Message(msg), None)
+            .deliver(from.into(), to, Payload::Message(msg), None)
             .map_err(Into::into)
     }
     /// [`Self::send`] of a message node the sender allocated.
@@ -9300,10 +9346,16 @@ impl<T: Task> Scheduler<T> {
     /// Port of erts/emulator/beam/erl_port_task.c (`erts_port_task_execute` runs port
     /// tasks to a scheduling boundary) and erl_proc_sig_queue.h
     /// (`erts_proc_notify_new_message`), OTP-29.1.1.
-    pub fn send_block(&self, from: Pid, to: Pid, messages: Vec<T::Message>) -> Result<(), Error> {
+    pub fn send_block(
+        &self,
+        from: impl Into<arinsal_term::Term>,
+        to: Pid,
+        messages: Vec<T::Message>,
+    ) -> Result<(), Error> {
         if messages.is_empty() {
             return Ok(());
         }
+        let from = from.into();
         self.send_node_block(
             to,
             messages
@@ -9337,7 +9389,12 @@ impl<T: Task> Scheduler<T> {
     ///
     /// Port of erts/emulator/beam/erl_process.c (add2runq on the calling scheduler's own run
     /// queue, reached from erts_proc_notify_new_message), OTP-29.1.1.
-    fn send_from_native(&self, from: Pid, to: Pid, msg: T::Message) -> Result<(), Error> {
+    fn send_from_native(
+        &self,
+        from: arinsal_term::Term,
+        to: Pid,
+        msg: T::Message,
+    ) -> Result<(), Error> {
         let inner = Arc::as_ptr(&self.inner) as usize;
         let mut msg = Some(msg);
         let mut sent = None;
@@ -9357,13 +9414,13 @@ impl<T: Task> Scheduler<T> {
     /// Queue a signal in the same ordered stream.
     pub fn signal(
         &self,
-        from: Pid,
+        from: impl Into<arinsal_term::Term>,
         to: Pid,
         signal: Signal<T::Message>,
     ) -> Result<(), SignalSendError<T::Message>> {
         self.inner.publish_held_monitor_for(to, None);
         self.inner
-            .deliver(from, to, Payload::Signal(signal), None)
+            .deliver(from.into(), to, Payload::Signal(signal), None)
             .map_err(SignalSendError::from_delivery)
     }
     /// Queue a signal as `proc_queue_signal(NULL, from, to, sig, 0, op)`: there is no sender,
@@ -9383,7 +9440,7 @@ impl<T: Task> Scheduler<T> {
             .deliver_null_sender(
                 to,
                 order_by_hash,
-                T::Message::signal_node(Pid::from_data(0), signal),
+                T::Message::signal_node(Pid::from_data(0).into(), signal),
                 None,
             )
             .map_err(SignalSendError::from_delivery)
@@ -9399,10 +9456,11 @@ impl<T: Task> Scheduler<T> {
     /// scheduler, so this shares the turn's delivery rules and needs no `RunCtx`.
     pub fn signal_ordered(
         &self,
-        from: Pid,
+        from: impl Into<arinsal_term::Term>,
         to: Pid,
         signal: Signal<T::Message>,
     ) -> Result<(), SignalSendError<T::Message>> {
+        let from = from.into();
         // proc_queue_signal: `is_normal_sched = esdp && esdp->type == ERTS_SCHED_NORMAL`.
         let is_normal_sched = self.inner.current_worker().is_some();
         // Port of erts_proc_sig_send_* in erl_proc_sig_queue.c, OTP-29.1.1:
@@ -9820,10 +9878,11 @@ impl<T: Task> Scheduler<T> {
     /// the main lock is held), OTP-29.1.1.
     pub fn try_send_on_heap<E>(
         &self,
-        from: Pid,
+        from: impl Into<arinsal_term::Term>,
         to: Pid,
         prepare: impl FnOnce(&mut T) -> Result<Option<T::Message>, E>,
     ) -> Result<OnHeapSend, E> {
+        let from = from.into();
         let Some(process) = self.inner.table.lookup(to) else {
             return Ok(OnHeapSend::Unavailable);
         };
@@ -10465,7 +10524,7 @@ mod in_signal_tests {
     #[test]
     fn priority_message_sets_nmsg_sig_in_q() {
         let input: Incoming<Event<Envelope>> = Incoming::default();
-        let from = Pid::new(1, 0);
+        let from = arinsal_term::Term::from(Pid::new(1, 0));
         input.push(Event {
             from,
             payload: Payload::Message(Envelope(false)),
@@ -12094,7 +12153,7 @@ trait NativeSend<M: SignalMessage> {
     /// Deliver `msg` from `from` to `to`; a receiver woken on this scheduler's run queue is
     /// enqueued there directly. Gives the message back when the scheduler-local state is
     /// not available.
-    fn send(&self, from: Pid, to: Pid, msg: M) -> Result<Result<(), Error>, M>;
+    fn send(&self, from: arinsal_term::Term, to: Pid, msg: M) -> Result<Result<(), Error>, M>;
     /// [`NativeSend::send`] of a message node the sender allocated.
     #[allow(clippy::type_complexity)] // The node comes back unchanged when it was not sent.
     fn send_node(
@@ -12146,7 +12205,12 @@ impl<T: Task> NativeSend<T::Message> for WorkerSender<T> {
         Arc::as_ptr(&self.inner) as usize == inner
     }
 
-    fn send(&self, from: Pid, to: Pid, msg: T::Message) -> Result<Result<(), Error>, T::Message> {
+    fn send(
+        &self,
+        from: arinsal_term::Term,
+        to: Pid,
+        msg: T::Message,
+    ) -> Result<Result<(), Error>, T::Message> {
         // Port of erts/emulator/beam/erl_message.c:698 (erts_send_message) and
         // erl_proc_sig_queue.h:2080 (erts_proc_notify_new_message -> erts_schedule_process),
         // OTP-29.1.1: the sender enqueues the woken receiver itself, on the run queue of the
@@ -12337,7 +12401,12 @@ pub fn native_send_node<M: SignalMessage>(
 ///
 /// Returns the message when this thread is no normal scheduler (dirty schedulers, other
 /// threads); the caller then sends it through [`Scheduler::send`].
-pub fn native_send<M: SignalMessage>(from: Pid, to: Pid, msg: M) -> Result<Result<(), Error>, M> {
+pub fn native_send<M: SignalMessage>(
+    from: impl Into<arinsal_term::Term>,
+    to: Pid,
+    msg: M,
+) -> Result<Result<(), Error>, M> {
+    let from = from.into();
     let mut msg = Some(msg);
     let sent = native_sender::with::<M, _>(|handle| {
         handle.send(from, to, msg.take().expect("message present"))

@@ -271,14 +271,14 @@ impl Message {
         let mut message = Self::immediate(term);
         if words == 0 {
             return Ok(arinsal_sched::OwnedSignal::new(Event {
-                from,
+                from: from.into(),
                 payload: Payload::Message(message),
             }));
         }
         message.combined = true;
         let mut node = arinsal_sched::OwnedSignal::with_heap_fragment(
             Event {
-                from,
+                from: from.into(),
                 payload: Payload::Message(message),
             },
             words,
@@ -314,7 +314,7 @@ impl Message {
             message.data = Some(MessageData::heap_frag(heap_frag));
         }
         Ok(arinsal_sched::OwnedSignal::new(Event {
-            from,
+            from: from.into(),
             payload: Payload::Message(message),
         }))
     }
@@ -332,13 +332,13 @@ impl Message {
         message.combined = words != 0;
         let mut node = arinsal_sched::OwnedSignal::with_heap_fragment(
             Event {
-                from: Pid::from_data(0),
+                from: Pid::from_data(0).into(),
                 payload: Payload::Message(message),
             },
             words,
         );
         let (to, term) = build(&mut node.heap_fragment()?)?;
-        node.from = to;
+        node.from = to.into();
         if let Payload::Message(message) = &mut node.payload {
             message.term = term;
         }
@@ -559,10 +559,18 @@ impl arinsal_sched::SignalMessage for Message {
     /// halves share (erl_proc_sig_queue.c, erts_proc_sig_send_monitor and
     /// erts_proc_sig_send_demonitor queue the `ErtsMonitor` itself), so they allocate nothing.
     fn signal_node(
-        from: Pid,
+        from_term: Term,
         signal: arinsal_sched::Signal<Self>,
     ) -> arinsal_sched::OwnedSignal<Event<Self>> {
         use crate::proc_create::ProcessMonitorData;
+        // Monitor, link and unlink halves are keyed by the sender's pid; a signal sent as
+        // `am_system` (a NIF resource monitor) or by a port is queued as an ordinary node.
+        let Some(from) = Pid::from_term(from_term) else {
+            return arinsal_sched::OwnedSignal::new(Event {
+                from: from_term,
+                payload: Payload::Signal(signal),
+            });
+        };
         if let arinsal_sched::Signal::Link = signal {
             return ProcessMonitorData::link_signal(
                 crate::proc_create::process_link(from, false),
@@ -592,7 +600,7 @@ impl arinsal_sched::SignalMessage for Message {
                 ) {
                     Ok(node) => node,
                     Err(half) => arinsal_sched::OwnedSignal::new(Event {
-                        from,
+                        from: from_term,
                         payload: Payload::Signal(arinsal_sched::Signal::MonitorDownHalf { half }),
                     }),
                 }
@@ -608,7 +616,7 @@ impl arinsal_sched::SignalMessage for Message {
                 ProcessMonitorData::half_signal(half, arinsal_sched::lazy_meta(from, false))
             }
             signal => arinsal_sched::OwnedSignal::new(Event {
-                from,
+                from: from_term,
                 payload: Payload::Signal(signal),
             }),
         }
@@ -636,7 +644,7 @@ impl
             arinsal_sched::Signal::DemonitorOrigin(half)
         };
         Event {
-            from,
+            from: from.into(),
             payload: Payload::Signal(signal),
         }
     }
@@ -647,14 +655,14 @@ impl
         let from = Pid::from_data(view.other());
         drop(link);
         Event {
-            from,
+            from: from.into(),
             payload: Payload::Signal(arinsal_sched::Signal::Link),
         }
     }
 
     fn from_unlink_signal(from: Pid, id: u64, ack: bool) -> Self {
         Event {
-            from,
+            from: from.into(),
             payload: Payload::Signal(if ack {
                 arinsal_sched::Signal::UnlinkAckSignal(id)
             } else {
@@ -713,7 +721,7 @@ pub(crate) fn erts_queue_dist_message(
         .send_node(
             rcvr,
             arinsal_sched::OwnedSignal::new(Event {
-                from,
+                from: from.into(),
                 payload: Payload::Message(Message::dist_external(dist_ext, token)),
             }),
         )
@@ -765,4 +773,12 @@ pub(crate) fn erts_proc_sig_decode_dist(
     fragment.heap = Some(arinsal_term::message::MessageHeap::Node(hfrag));
     msgp.term = msg;
     true
+}
+
+/// The process that sent a signal. A signal that acts on its sender (link, exit, unlink, rpc,
+/// reply requests) is only ever sent by a pid; one sent as `am_system` (a NIF resource monitor)
+/// or by a port carries no process, which erts represents as `ERTS_INVALID_PID` in the handlers
+/// that never use it (erl_proc_sig_queue.c, ErtsSignalCommon `from`).
+pub(crate) fn sender_pid(from: Term) -> Pid {
+    Pid::from_term(from).unwrap_or(Pid::from_data(arinsal_term::ptab::PTAB_INVALID_DATA))
 }

@@ -1663,6 +1663,7 @@ fn compile_parsed_module_with_options_in_arena(
 ) -> Result<CompiledModule, CompileError> {
     let fail = |error: String| CompileError::Assemble(format!("{}: {error}", beam.module));
     let mut assembler = BeamModuleAssembler::new();
+    assembler.set_beam_types(beam_types(beam));
     for index in 0..env.literal_count(beam) {
         let index = index as i64;
         let word = env.literal(beam, index).map_err(&fail)?;
@@ -1765,6 +1766,24 @@ fn compile_parsed_module_with_options_in_arena(
         on_load,
         native,
     })
+}
+
+/// `beam->types.entries`, or `init_fallback_type_table` when the module has no `Type` chunk.
+// Port of erts/emulator/beam/beam_file.c:607-705, OTP-29.1.1.
+fn beam_types(beam: &BeamFile) -> Vec<ArgType> {
+    match beam.types.as_ref() {
+        Some(table) => table
+            .entries
+            .iter()
+            .map(|entry| ArgType {
+                union_bits: entry.union_bits,
+                min: entry.lower_bound,
+                max: entry.upper_bound,
+                unit: entry.unit,
+            })
+            .collect(),
+        None => vec![ArgType::ANY],
+    }
 }
 
 /// FNV-1a over an operation name: the index is read once per instruction, and SipHash costs more

@@ -94,6 +94,7 @@ impl Process {
                     None => break,
                 },
             };
+            let from = sender_pid(from);
             match payload {
                 Payload::Signal(Signal::Monitor { half }) => {
                     // Port of erl_proc_sig_queue.c:7426 (erts_proc_exit_handle_signal),

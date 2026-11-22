@@ -2047,6 +2047,21 @@ pub(crate) fn tracer(process: &Process, pid: Pid) -> Option<Tracer> {
     process_tracer(process, 0, pid)
 }
 
+/// `delete_unalive_trace_refs` of the exiting process: references of destroyed sessions go
+/// before the exit continues, so no event is delivered to them from the exit path.
+// Port of erts/emulator/beam/erl_trace.c:3746 (delete_unalive_trace_refs), called from
+// erl_process.c:14433 (erts_continue_exit_process), OTP-29.1.1.
+pub(crate) fn delete_unalive_refs(ctx: &RunCtx<'_, crate::Process>, process: &Process) {
+    let owner = scope(process);
+    change_own_tracee(ctx, |refs| {
+        let sessions = sessions().lock().unwrap();
+        // erts_is_trace_session_alive: session 0 is the legacy always-alive session.
+        refs.retain(|tracer_ref| {
+            tracer_ref.session == 0 || sessions.contains_key(&(owner, tracer_ref.session))
+        });
+    });
+}
+
 /// `delete_all_trace_refs` of the exiting process the context acts as.
 // Port of erts/emulator/beam/erl_trace.c:3774 (delete_all_trace_refs), OTP-29.1.1.
 pub(crate) fn clear(ctx: &RunCtx<'_, crate::Process>) {

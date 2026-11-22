@@ -724,7 +724,8 @@ fn source(cases: &[Case]) -> String {
     }
     format!(
         r#"-module({MODULE}).
--export([{exports}, traced_target/1, prepare_prefixkeys/0, cleanup_prefixkeys/0]).
+-export([{exports}, traced_target/1, prepare_prefixkeys/0, cleanup_prefixkeys/0,
+         prepare_callees/0]).
 
 traced_target(X) -> X.
 
@@ -743,6 +744,13 @@ kv(N) -> [{{I, I}} || I <- lists:seq(1, N)].
 dupkeys(N) -> [I rem (N div 10) || I <- lists:seq(1, N)].
 
 dupkv(N) -> [{{K, I}} || {{K, I}} <- lists:zip(dupkeys(N), lists:seq(1, N))].
+
+% The lazy_import_* cases call into these modules: a call into a module that is not loaded
+% goes through the error handler and the code server, which the measurement would count.
+% Both nodes load them before measuring, so the cases compare the same loaded-module state.
+prepare_callees() ->
+    [{{module, M}} = code:ensure_loaded(M) || M <- [ordsets, queue, gb_sets, sets]],
+    ok.
 
 prepare_prefixkeys() ->
     persistent_term:put({{reds_overcharge_test, prefixkeys}},
@@ -899,6 +907,11 @@ fn check_with(cases: &[Case], erl_args: &[&str]) {
     let mut vm = crate::common::node();
     // The node is shared by every test of this binary, each loading its own `MODULE`.
     crate::common::load_fresh(&mut vm, &beam);
+    let CallResult::Ok(_) = reference.call(MODULE, "prepare_callees", &[]) else {
+        panic!("OTP callee setup failed");
+    };
+    vm.eval_scheduled(MODULE, "prepare_callees", &[], 1)
+        .expect("Arinsal callee setup failed");
     let filter = std::env::var("REDS_CASES").ok();
     let prefixkeys_ready = cases
         .iter()

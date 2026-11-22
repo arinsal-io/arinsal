@@ -283,7 +283,7 @@ impl Process {
         ctx: &mut RunCtx<'_, crate::Process>,
         mut node: MessageNode,
     ) -> Result<bool, VmError> {
-        let from = node.from;
+        let from = sender_pid(node.from);
         if let Payload::Message(message) = &mut node.payload {
             let (alias, mut priority) = (message.alias, message.is_priority());
             {
@@ -336,6 +336,7 @@ impl Process {
             return Ok(true);
         }
         let Event { from, payload } = node.into_value();
+        let from = sender_pid(from);
         match payload {
             Payload::Timer { reference, message } => {
                 let timer_id = message.timer_id();

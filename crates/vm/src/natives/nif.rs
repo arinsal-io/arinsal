@@ -667,10 +667,9 @@ impl arinsal_nif_socket::Reactor for NifSelectReactor {
         let target = owned_local_pid(pid)?;
         let hub = hub_for_pid(target)?;
         let scheduler = hub.scheduler.upgrade()?;
-        let sender = current_hub().map_or(hub.pid, |current| current.current_pid());
         scheduler
             .signal(
-                sender,
+                Term::atom(arinsal_term::atoms::SYSTEM),
                 target,
                 arinsal_sched::Signal::MonitorOpaque {
                     reference: id,
@@ -689,8 +688,11 @@ impl arinsal_nif_socket::Reactor for NifSelectReactor {
             return;
         };
         if let Some(scheduler) = hub.scheduler.upgrade() {
-            let sender = current_hub().map_or(hub.pid, |current| current.current_pid());
-            let _ = scheduler.signal(sender, target, arinsal_sched::Signal::Demonitor(monitor));
+            let _ = scheduler.signal(
+                Term::atom(arinsal_term::atoms::SYSTEM),
+                target,
+                arinsal_sched::Signal::Demonitor(monitor),
+            );
         }
     }
 
@@ -2236,9 +2238,11 @@ pub(crate) extern "Rust" fn erts_proc_sig_send_monitor(
     let Some(scheduler) = hub.scheduler.upgrade() else {
         return false;
     };
+    // erts_proc_sig_send_monitor of a resource monitor: the origin is no process, so the
+    // signal is sent as `am_system`.
     scheduler
         .signal(
-            hub.pid,
+            Term::atom(arinsal_term::atoms::SYSTEM),
             pid,
             arinsal_sched::Signal::MonitorOpaque {
                 reference: id,
@@ -2255,7 +2259,11 @@ pub(crate) extern "Rust" fn erts_proc_sig_send_demonitor(target: Term, id: u64) 
         return;
     };
     if let Some(scheduler) = hub.scheduler.upgrade() {
-        let _ = scheduler.signal(hub.pid, pid, arinsal_sched::Signal::Demonitor(id));
+        let _ = scheduler.signal(
+            Term::atom(arinsal_term::atoms::SYSTEM),
+            pid,
+            arinsal_sched::Signal::Demonitor(id),
+        );
     }
 }
 

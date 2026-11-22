@@ -1,6 +1,7 @@
 //! Port of erts/emulator/beam/erl_bif_chksum.c: raw term and zlib access for checksum BIFs.
 
 use arinsal_term::Term;
+use arinsal_zlib_sys as z;
 
 /// `CAR` and `CDR` of a live process term.
 // Port of erts/emulator/beam/erl_term.h (CAR, CDR), OTP-29.1.1.
@@ -21,9 +22,9 @@ pub(super) fn zlib_sum(
         // SAFETY: `chunk` remains readable through the call, and zlib does not retain its pointer.
         value = unsafe {
             if adler {
-                libz_sys::adler32(value, chunk.as_ptr(), chunk.len() as u32)
+                z::adler32(value, chunk.as_ptr(), chunk.len() as u32)
             } else {
-                libz_sys::crc32(value, chunk.as_ptr(), chunk.len() as u32)
+                z::crc32(value, chunk.as_ptr(), chunk.len() as u32)
             }
         };
     }
@@ -39,9 +40,9 @@ pub(super) fn zlib_combine(adler: bool, a: u32, b: u32, length: u32) -> std::ffi
     // SAFETY: zlib receives integer values only and retains no pointers.
     unsafe {
         if adler {
-            libz_sys::adler32_combine(a.into(), b.into(), length.into())
+            z::adler32_combine(a.into(), b.into(), length.into())
         } else {
-            libz_sys::crc32_combine(a.into(), b.into(), length.into())
+            z::crc32_combine(a.into(), b.into(), length.into())
         }
     }
 }

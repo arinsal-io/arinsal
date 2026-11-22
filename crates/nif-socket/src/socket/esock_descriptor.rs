@@ -11,6 +11,7 @@ use crate::{atom, pair};
 use arinsal_etf::OwnedTerm as O;
 use arinsal_nif::ResourceMonitors;
 use arinsal_term::MagicBin;
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 use std::sync::Mutex;
@@ -115,65 +116,65 @@ pub(crate) struct ESockSendfileCounters {
 /// `enif_select` keep sit outside the descriptor.
 #[repr(C)]
 pub struct ESockDescriptor {
-    pub(crate) pattern: u32,
+    pub(crate) pattern: UnsafeCell<u32>,
     pub(crate) domain: i32,
     pub(crate) type_: i32,
     pub(crate) protocol: i32,
     pub(crate) write_mtx: *mut Mutex<()>,
-    pub(crate) write_state: u32,
-    pub(crate) current_writer: ESockRequestor,
-    pub(crate) current_writer_p: *mut ESockRequestor,
-    pub(crate) writers_q: ESockRequestQueue,
-    pub(crate) write_pkg_cnt: ESockCounter,
-    pub(crate) write_pkg_max: ESockCounter,
-    pub(crate) write_pkg_max_cnt: ESockCounter,
-    pub(crate) write_byte_cnt: ESockCounter,
-    pub(crate) write_tries: ESockCounter,
-    pub(crate) write_waits: ESockCounter,
-    pub(crate) write_fails: ESockCounter,
-    pub(crate) sendfile_handle: Socket,
+    pub(crate) write_state: UnsafeCell<u32>,
+    pub(crate) current_writer: UnsafeCell<ESockRequestor>,
+    pub(crate) current_writer_p: UnsafeCell<*mut ESockRequestor>,
+    pub(crate) writers_q: UnsafeCell<ESockRequestQueue>,
+    pub(crate) write_pkg_cnt: UnsafeCell<ESockCounter>,
+    pub(crate) write_pkg_max: UnsafeCell<ESockCounter>,
+    pub(crate) write_pkg_max_cnt: UnsafeCell<ESockCounter>,
+    pub(crate) write_byte_cnt: UnsafeCell<ESockCounter>,
+    pub(crate) write_tries: UnsafeCell<ESockCounter>,
+    pub(crate) write_waits: UnsafeCell<ESockCounter>,
+    pub(crate) write_fails: UnsafeCell<ESockCounter>,
+    pub(crate) sendfile_handle: UnsafeCell<Socket>,
     pub(crate) sendfile_counters_p: *mut ESockSendfileCounters,
-    pub(crate) connector: ESockRequestor,
-    pub(crate) connector_p: *mut ESockRequestor,
-    pub(crate) w_ctrl_sz: usize,
-    pub(crate) meta: ESockMeta,
+    pub(crate) connector: UnsafeCell<ESockRequestor>,
+    pub(crate) connector_p: UnsafeCell<*mut ESockRequestor>,
+    pub(crate) w_ctrl_sz: UnsafeCell<usize>,
+    pub(crate) meta: UnsafeCell<ESockMeta>,
     pub(crate) read_mtx: *mut Mutex<()>,
-    pub(crate) read_state: u32,
-    pub(crate) current_reader: ESockRequestor,
-    pub(crate) current_reader_p: *mut ESockRequestor,
-    pub(crate) buf: ErlNifBinary,
-    pub(crate) readers_q: ESockRequestQueue,
-    pub(crate) read_pkg_cnt: ESockCounter,
-    pub(crate) read_pkg_max: ESockCounter,
-    pub(crate) read_pkg_max_cnt: ESockCounter,
-    pub(crate) read_byte_cnt: ESockCounter,
-    pub(crate) read_tries: ESockCounter,
-    pub(crate) read_waits: ESockCounter,
-    pub(crate) read_fails: ESockCounter,
-    pub(crate) current_acceptor: ESockRequestor,
-    pub(crate) current_acceptor_p: *mut ESockRequestor,
-    pub(crate) acceptors_q: ESockRequestQueue,
-    pub(crate) acc_success: ESockCounter,
-    pub(crate) acc_tries: ESockCounter,
-    pub(crate) acc_waits: ESockCounter,
-    pub(crate) acc_fails: ESockCounter,
-    pub(crate) r_buf_sz: usize,
-    pub(crate) r_num: u32,
-    pub(crate) r_num_cnt: u32,
-    pub(crate) r_ctrl_sz: usize,
-    pub(crate) closer_pid: ErlNifPid,
-    pub(crate) closer_mon: ESockMonitor,
-    pub(crate) close_env: *mut c_void,
+    pub(crate) read_state: UnsafeCell<u32>,
+    pub(crate) current_reader: UnsafeCell<ESockRequestor>,
+    pub(crate) current_reader_p: UnsafeCell<*mut ESockRequestor>,
+    pub(crate) buf: UnsafeCell<ErlNifBinary>,
+    pub(crate) readers_q: UnsafeCell<ESockRequestQueue>,
+    pub(crate) read_pkg_cnt: UnsafeCell<ESockCounter>,
+    pub(crate) read_pkg_max: UnsafeCell<ESockCounter>,
+    pub(crate) read_pkg_max_cnt: UnsafeCell<ESockCounter>,
+    pub(crate) read_byte_cnt: UnsafeCell<ESockCounter>,
+    pub(crate) read_tries: UnsafeCell<ESockCounter>,
+    pub(crate) read_waits: UnsafeCell<ESockCounter>,
+    pub(crate) read_fails: UnsafeCell<ESockCounter>,
+    pub(crate) current_acceptor: UnsafeCell<ESockRequestor>,
+    pub(crate) current_acceptor_p: UnsafeCell<*mut ESockRequestor>,
+    pub(crate) acceptors_q: UnsafeCell<ESockRequestQueue>,
+    pub(crate) acc_success: UnsafeCell<ESockCounter>,
+    pub(crate) acc_tries: UnsafeCell<ESockCounter>,
+    pub(crate) acc_waits: UnsafeCell<ESockCounter>,
+    pub(crate) acc_fails: UnsafeCell<ESockCounter>,
+    pub(crate) r_buf_sz: UnsafeCell<usize>,
+    pub(crate) r_num: UnsafeCell<u32>,
+    pub(crate) r_num_cnt: UnsafeCell<u32>,
+    pub(crate) r_ctrl_sz: UnsafeCell<usize>,
+    pub(crate) closer_pid: UnsafeCell<ErlNifPid>,
+    pub(crate) closer_mon: UnsafeCell<ESockMonitor>,
+    pub(crate) close_env: UnsafeCell<*mut c_void>,
     pub(crate) close_ref: usize,
-    pub(crate) iow: BooleanT,
-    pub(crate) ctrl_pid: ErlNifPid,
-    pub(crate) ctrl_mon: ESockMonitor,
-    pub(crate) sock: Socket,
+    pub(crate) iow: UnsafeCell<BooleanT>,
+    pub(crate) ctrl_pid: UnsafeCell<ErlNifPid>,
+    pub(crate) ctrl_mon: UnsafeCell<ESockMonitor>,
+    pub(crate) sock: UnsafeCell<Socket>,
     pub(crate) orig_fd: Socket,
     pub(crate) close_on_close: BooleanT,
-    pub(crate) select_read: BooleanT,
-    pub(crate) dbg: BooleanT,
-    pub(crate) use_reg: BooleanT,
+    pub(crate) select_read: UnsafeCell<BooleanT>,
+    pub(crate) dbg: UnsafeCell<BooleanT>,
+    pub(crate) use_reg: UnsafeCell<BooleanT>,
     /// `resource->monitors`: origin halves of `enif_monitor_process`.
     pub(crate) monitors: ResourceMonitors,
     /// The `enif_select` keep until `esock_stop`.
@@ -361,7 +362,7 @@ impl DescLock<'_> {
     }
 
     pub(crate) fn ctrl_pid(&self) -> Option<O> {
-        raw::load_pid(self.desc.ctrl_pid)
+        raw::load_pid(&self.desc.ctrl_pid)
     }
     pub(crate) fn set_ctrl_pid(&mut self, pid: Option<&O>) {
         debug_assert!(self.has_both());
@@ -381,7 +382,7 @@ impl DescLock<'_> {
     }
 
     pub(crate) fn closer(&self) -> Option<O> {
-        raw::load_pid(self.desc.closer_pid)
+        raw::load_pid(&self.desc.closer_pid)
     }
     pub(crate) fn set_closer(&mut self, pid: Option<&O>) {
         debug_assert!(self.has_both());
@@ -400,7 +401,7 @@ impl DescLock<'_> {
         mon
     }
     pub(crate) fn close_ref(&self) -> Option<O> {
-        raw::load_env_term(self.desc.close_env)
+        raw::load_env_term(&self.desc.close_env)
     }
     pub(crate) fn set_close_ref(&mut self, value: Option<&O>) {
         debug_assert!(self.has_both());
@@ -416,15 +417,15 @@ impl DescLock<'_> {
         match kind {
             Kind::Writer => {
                 debug_assert!(self.has_write());
-                raw::load_current(&self.desc.current_writer, self.desc.current_writer_p)
+                raw::load_current(&self.desc.current_writer, &self.desc.current_writer_p)
             }
             Kind::Reader => {
                 debug_assert!(self.has_read());
-                raw::load_current(&self.desc.current_reader, self.desc.current_reader_p)
+                raw::load_current(&self.desc.current_reader, &self.desc.current_reader_p)
             }
             Kind::Acceptor => {
                 debug_assert!(self.has_read());
-                raw::load_current(&self.desc.current_acceptor, self.desc.current_acceptor_p)
+                raw::load_current(&self.desc.current_acceptor, &self.desc.current_acceptor_p)
             }
         }
     }
@@ -436,7 +437,7 @@ impl DescLock<'_> {
                     &self.desc.current_writer,
                     &self.desc.current_writer_p,
                     requestor,
-                    self.desc.sock,
+                    raw::read_i32(&self.desc.sock),
                 );
             }
             Kind::Reader => {
@@ -445,7 +446,7 @@ impl DescLock<'_> {
                     &self.desc.current_reader,
                     &self.desc.current_reader_p,
                     requestor,
-                    self.desc.sock,
+                    raw::read_i32(&self.desc.sock),
                 );
             }
             Kind::Acceptor => {
@@ -454,7 +455,7 @@ impl DescLock<'_> {
                     &self.desc.current_acceptor,
                     &self.desc.current_acceptor_p,
                     requestor,
-                    self.desc.sock,
+                    raw::read_i32(&self.desc.sock),
                 );
             }
         }
@@ -475,7 +476,7 @@ impl DescLock<'_> {
     }
     pub(crate) fn connector(&self) -> Option<Requestor> {
         debug_assert!(self.has_write());
-        raw::load_current(&self.desc.connector, self.desc.connector_p)
+        raw::load_current(&self.desc.connector, &self.desc.connector_p)
     }
     pub(crate) fn set_connector(&mut self, requestor: Option<Requestor>) {
         debug_assert!(self.has_write());
@@ -483,7 +484,7 @@ impl DescLock<'_> {
             &self.desc.connector,
             &self.desc.connector_p,
             requestor,
-            self.desc.sock,
+            raw::read_i32(&self.desc.sock),
         );
     }
     pub(crate) fn take_connector(&mut self) -> Option<Requestor> {
@@ -496,15 +497,15 @@ impl DescLock<'_> {
         match kind {
             Kind::Writer => {
                 debug_assert!(self.has_write());
-                &self.desc.writers_q as *const _ as *mut _
+                self.desc.writers_q.get()
             }
             Kind::Reader => {
                 debug_assert!(self.has_read());
-                &self.desc.readers_q as *const _ as *mut _
+                self.desc.readers_q.get()
             }
             Kind::Acceptor => {
                 debug_assert!(self.has_read());
-                &self.desc.acceptors_q as *const _ as *mut _
+                self.desc.acceptors_q.get()
             }
         }
     }
@@ -530,7 +531,7 @@ impl DescLock<'_> {
                 reference: reference.clone(),
                 mon,
             },
-            self.desc.sock,
+            raw::read_i32(&self.desc.sock),
         );
     }
     /// `esock_requestor_pop`.
@@ -624,11 +625,11 @@ impl DescLock<'_> {
     }
     pub(crate) fn meta(&self) -> Option<O> {
         debug_assert!(self.has_write());
-        raw::load_env_term(self.desc.meta.env)
+        raw::load_meta_env(&self.desc.meta)
     }
     pub(crate) fn set_meta(&mut self, value: Option<&O>) {
         debug_assert!(self.has_write());
-        raw::store_env_term(&self.desc.meta.env, value);
+        raw::store_meta_env(&self.desc.meta, value);
     }
     pub(crate) fn clear_meta(&mut self) {
         self.set_meta(None);
@@ -644,7 +645,7 @@ impl DescLock<'_> {
     }
     pub(crate) fn recv_buf_len(&self) -> usize {
         debug_assert!(self.has_read());
-        raw::read_usize(&self.desc.buf.size)
+        raw::recv_buf_ptr(&self.desc.buf).1
     }
     pub(crate) fn recv_create_bin(&mut self, size: usize) -> Vec<u8> {
         debug_assert!(self.has_read());
@@ -861,82 +862,82 @@ pub(crate) fn alloc(
     use_reg: bool,
 ) -> ESockDescriptor {
     let desc = ESockDescriptor {
-        pattern: PATTERN_CREATED,
+        pattern: UnsafeCell::new(PATTERN_CREATED),
         domain,
         type_,
         protocol,
         write_mtx: raw::create_mutex(),
-        write_state: 0,
-        current_writer: raw::requestor_init(),
-        current_writer_p: std::ptr::null_mut(),
-        writers_q: ESockRequestQueue {
+        write_state: UnsafeCell::new(0),
+        current_writer: UnsafeCell::new(raw::requestor_init()),
+        current_writer_p: UnsafeCell::new(std::ptr::null_mut()),
+        writers_q: UnsafeCell::new(ESockRequestQueue {
             first: std::ptr::null_mut(),
             last: std::ptr::null_mut(),
-        },
-        write_pkg_cnt: 0,
-        write_pkg_max: 0,
-        write_pkg_max_cnt: 0,
-        write_byte_cnt: 0,
-        write_tries: 0,
-        write_waits: 0,
-        write_fails: 0,
-        sendfile_handle: INVALID_SOCKET,
+        }),
+        write_pkg_cnt: UnsafeCell::new(0),
+        write_pkg_max: UnsafeCell::new(0),
+        write_pkg_max_cnt: UnsafeCell::new(0),
+        write_byte_cnt: UnsafeCell::new(0),
+        write_tries: UnsafeCell::new(0),
+        write_waits: UnsafeCell::new(0),
+        write_fails: UnsafeCell::new(0),
+        sendfile_handle: UnsafeCell::new(INVALID_SOCKET),
         sendfile_counters_p: std::ptr::null_mut(),
-        connector: raw::requestor_init(),
-        connector_p: std::ptr::null_mut(),
-        w_ctrl_sz: SEND_CTRL_BUFFER_SIZE_DEFAULT,
-        meta: ESockMeta {
+        connector: UnsafeCell::new(raw::requestor_init()),
+        connector_p: UnsafeCell::new(std::ptr::null_mut()),
+        w_ctrl_sz: UnsafeCell::new(SEND_CTRL_BUFFER_SIZE_DEFAULT),
+        meta: UnsafeCell::new(ESockMeta {
             env: std::ptr::null_mut(),
             r#ref: 0,
-        },
+        }),
         read_mtx: raw::create_mutex(),
-        read_state: 0,
-        current_reader: raw::requestor_init(),
-        current_reader_p: std::ptr::null_mut(),
-        buf: ErlNifBinary {
+        read_state: UnsafeCell::new(0),
+        current_reader: UnsafeCell::new(raw::requestor_init()),
+        current_reader_p: UnsafeCell::new(std::ptr::null_mut()),
+        buf: UnsafeCell::new(ErlNifBinary {
             size: 0,
             data: std::ptr::null_mut(),
             ref_bin: std::ptr::null_mut(),
             spare: [std::ptr::null_mut(); 2],
-        },
-        readers_q: ESockRequestQueue {
+        }),
+        readers_q: UnsafeCell::new(ESockRequestQueue {
             first: std::ptr::null_mut(),
             last: std::ptr::null_mut(),
-        },
-        read_pkg_cnt: 0,
-        read_pkg_max: 0,
-        read_pkg_max_cnt: 0,
-        read_byte_cnt: 0,
-        read_tries: 0,
-        read_waits: 0,
-        read_fails: 0,
-        current_acceptor: raw::requestor_init(),
-        current_acceptor_p: std::ptr::null_mut(),
-        acceptors_q: ESockRequestQueue {
+        }),
+        read_pkg_cnt: UnsafeCell::new(0),
+        read_pkg_max: UnsafeCell::new(0),
+        read_pkg_max_cnt: UnsafeCell::new(0),
+        read_byte_cnt: UnsafeCell::new(0),
+        read_tries: UnsafeCell::new(0),
+        read_waits: UnsafeCell::new(0),
+        read_fails: UnsafeCell::new(0),
+        current_acceptor: UnsafeCell::new(raw::requestor_init()),
+        current_acceptor_p: UnsafeCell::new(std::ptr::null_mut()),
+        acceptors_q: UnsafeCell::new(ESockRequestQueue {
             first: std::ptr::null_mut(),
             last: std::ptr::null_mut(),
-        },
-        acc_success: 0,
-        acc_tries: 0,
-        acc_waits: 0,
-        acc_fails: 0,
-        r_buf_sz: RECV_BUFFER_SIZE_DEFAULT,
-        r_num: 0,
-        r_num_cnt: 0,
-        r_ctrl_sz: RECV_CTRL_BUFFER_SIZE_DEFAULT,
-        closer_pid: ErlNifPid { pid: 0 },
-        closer_mon: raw::monitor_init(),
-        close_env: std::ptr::null_mut(),
+        }),
+        acc_success: UnsafeCell::new(0),
+        acc_tries: UnsafeCell::new(0),
+        acc_waits: UnsafeCell::new(0),
+        acc_fails: UnsafeCell::new(0),
+        r_buf_sz: UnsafeCell::new(RECV_BUFFER_SIZE_DEFAULT),
+        r_num: UnsafeCell::new(0),
+        r_num_cnt: UnsafeCell::new(0),
+        r_ctrl_sz: UnsafeCell::new(RECV_CTRL_BUFFER_SIZE_DEFAULT),
+        closer_pid: UnsafeCell::new(ErlNifPid { pid: 0 }),
+        closer_mon: UnsafeCell::new(raw::monitor_init()),
+        close_env: UnsafeCell::new(std::ptr::null_mut()),
         close_ref: 0,
-        iow: 0,
-        ctrl_pid: ErlNifPid { pid: 0 },
-        ctrl_mon: raw::monitor_init(),
-        sock,
+        iow: UnsafeCell::new(0),
+        ctrl_pid: UnsafeCell::new(ErlNifPid { pid: 0 }),
+        ctrl_mon: UnsafeCell::new(raw::monitor_init()),
+        sock: UnsafeCell::new(sock),
         orig_fd,
         close_on_close: i32::from(close_on_close),
-        select_read: 0,
-        dbg: i32::from(dbg),
-        use_reg: i32::from(use_reg),
+        select_read: UnsafeCell::new(0),
+        dbg: UnsafeCell::new(i32::from(dbg)),
+        use_reg: UnsafeCell::new(i32::from(use_reg)),
         monitors: ResourceMonitors::new(),
         selector: Mutex::new(None),
     };

@@ -46,12 +46,9 @@ pub(crate) fn find_export_entry(
 }
 
 /// `erts_active_export_entry`: the export of `mfa` in the active export table.
-// Port of erts/emulator/beam/export.h (erts_active_export_entry), OTP-29.1.1.
+// Port of erts/emulator/beam/export.h:175-181 (erts_active_export_entry), OTP-29.1.1.
 pub(crate) fn active_export_entry(mfa: Mfa) -> Option<&'static Arc<ExportEntry>> {
-    crate::code_ix::global()
-        .active_tables()
-        .exports
-        .find_arc(mfa)
+    crate::code_ix::global().with_active_tables(|tables| tables.exports.find_arc(mfa))
 }
 
 /// `Export.is_bif_traced` of `module:function/arity` in the active export table: the one

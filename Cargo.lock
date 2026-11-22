@@ -361,7 +361,7 @@ dependencies = [
  "arinsal-etf",
  "arinsal-nif",
  "arinsal-term",
- "libz-sys",
+ "arinsal-zlib-sys",
  "similar-asserts",
  "zstd-sys",
 ]
@@ -469,9 +469,9 @@ dependencies = [
  "arinsal-sched",
  "arinsal-spec",
  "arinsal-term",
+ "arinsal-zlib-sys",
  "flate2",
  "libc",
- "libz-sys",
  "memchr",
  "mio",
  "nix",
@@ -493,6 +493,13 @@ version = "0.0.1"
 dependencies = [
  "rustix",
  "similar-asserts",
+]
+
+[[package]]
+name = "arinsal-zlib-sys"
+version = "0.0.1"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

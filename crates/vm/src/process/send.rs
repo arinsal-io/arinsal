@@ -389,7 +389,7 @@ impl Process {
     /// A message envelope in a node of its own.
     fn message_node(from: Pid, envelope: Message) -> MessageNode {
         arinsal_sched::OwnedSignal::new(Event {
-            from,
+            from: from.into(),
             payload: Payload::Message(envelope),
         })
     }
