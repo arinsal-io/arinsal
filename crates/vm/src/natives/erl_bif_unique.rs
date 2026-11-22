@@ -74,7 +74,22 @@ fn unique_value(process: &mut Process, positive: bool, monotonic: bool) -> Resul
 /// `erlang:unique_integer/0`.
 // Port of erts/emulator/beam/erl_bif_unique.c (unique_integer_0), OTP-29.1.1.
 pub(crate) extern "C" fn unique_integer_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
-    call_unique(c_p, std::ptr::null_mut(), i, false)
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let value =
+        arinsal_sched::erts_proc_sched_data_ref(process, |esdp| esdp.next_unique_integer(false))
+            .unwrap_or_else(|| arinsal_sched::unique::next_unique_integer(false));
+    if let Ok(value) = i64::try_from(value)
+        && let Some(term) = Term::small(value)
+    {
+        return crate::native_hooks::raw(term);
+    }
+    let result = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+        .int_from_i128(value)
+        .map_err(|_| system_limit());
+    bif_ret(c_p, i, result)
 }
 
 /// `erlang:unique_integer/1`.

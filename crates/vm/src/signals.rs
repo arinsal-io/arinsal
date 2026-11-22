@@ -1,6 +1,6 @@
 //! Process-aware BIFs. These use the running process and scheduler context.
 
-use crate::process::{Message, Runtime};
+use crate::process::Message;
 use crate::{Process, Vm, VmError};
 use arinsal_sched::{Pid, Priority, RunCtx, Signal};
 use arinsal_term::{Atom, Term, TermBuilder, TermKind, global_atoms, to_owned};
@@ -54,12 +54,6 @@ fn system_limit() -> VmError {
     VmError::Trap(crate::exceptions::Trap::error(Term::atom(
         arinsal_term::atoms::SYSTEM_LIMIT,
     )))
-}
-
-fn runtime(process: &Process) -> Result<&Runtime, VmError> {
-    process
-        .runtime
-        .ok_or_else(|| VmError::Unsupported("process BIF requires a scheduler".into()))
 }
 
 #[cfg(test)]
@@ -1342,6 +1336,10 @@ pub(crate) fn reply_request(
             pending.from,
         );
     }
+    if let RemoteOp::GroupLeader { leader } = pending.op {
+        let success = crate::natives::proc::set_group_leader(process, leader).is_ok();
+        return group_leader_reply(ctx, pending.from, pending.id, success);
+    }
     let message = if let RemoteOp::Collect { request_id, major } = pending.op {
         crate::natives::proc::fulfill_collect(process, ctx, request_id, major)?
     } else {
@@ -1359,6 +1357,34 @@ pub(crate) fn reply_request(
     match ctx.send(pending.from, message) {
         Ok(()) | Err(arinsal_sched::Error::NoProcess) => Ok(()),
         Err(error) => Err(VmError::Unsupported(format!("request reply: {error}"))),
+    }
+}
+
+/// Send the `{Ref, Result}` reply from `group_leader/3` to its requester.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:5261-5292 (group_leader_reply), OTP-29.1.1.
+pub(crate) fn group_leader_reply(
+    ctx: &mut RunCtx<'_, crate::Process>,
+    requester: Pid,
+    id: u64,
+    success: bool,
+) -> Result<(), VmError> {
+    let mut heap = arinsal_term::message::MessageHeapBlock::with_words(6);
+    let reference = Term::local_ref(&mut heap, arinsal_sched::unique::ordinary_ref_words(id))
+        .map_err(|error| VmError::Unsupported(format!("group leader reference: {error:?}")))?;
+    let reply = TermBuilder::new(&mut heap)
+        .tuple(&[
+            reference,
+            Term::atom(if success {
+                arinsal_term::atoms::TRUE
+            } else {
+                arinsal_term::atoms::BADARG
+            }),
+        ])
+        .map_err(|error| VmError::Unsupported(format!("group leader reply: {error:?}")))?;
+    let message = crate::process::Message::from_heap_block(reply, heap);
+    match ctx.send(requester, message) {
+        Ok(()) | Err(arinsal_sched::Error::NoProcess) => Ok(()),
+        Err(error) => Err(VmError::Unsupported(format!("group leader reply: {error}"))),
     }
 }
 
@@ -1380,6 +1406,9 @@ pub(crate) fn reply_failure(
     id: u64,
     op: RemoteOp,
 ) -> Result<(), VmError> {
+    if matches!(&op, RemoteOp::GroupLeader { .. }) {
+        return group_leader_reply(ctx, requester, id, false);
+    }
     let reply =
         crate::natives::proc::failure_reply(process, id, op).and_then(Message::copy_from)?;
     match ctx.send(requester, reply) {
@@ -1832,29 +1861,38 @@ pub(crate) fn trace_delivered(
 
 // Port of erts/emulator/beam/erl_bif_trace.c:650
 // (erts_trace_cleaner_send_trace_clean_signal_1), OTP-29.1.1.
-pub(crate) fn trace_cleaner_send(process: &Process, to: Term) -> Result<Term, VmError> {
-    let is_cleaner = process.runtime.as_ref().is_some_and(|runtime| {
-        runtime.reg.whereis_proc_str("erts_trace_cleaner") == process.self_pid()
-    });
+pub(crate) fn trace_cleaner_send(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    to: Term,
+) -> Result<Term, VmError> {
+    let Some(runtime) = process.runtime else {
+        return Err(badarg("send_trace_clean_signal/1"));
+    };
+    let is_cleaner = runtime.reg.whereis_proc_str("erts_trace_cleaner") == process.self_pid();
     if !is_cleaner {
         return Err(VmError::Trap(crate::exceptions::Trap::error(Term::atom(
             arinsal_term::atoms::NOTSUP,
         ))));
     }
-    if Pid::from_term(to).is_some() {
-        // No pending clear sessions in this build; a live target would return true.
-        return Ok(Term::atom(
-            if runtime(process)?
-                .scheduler()?
-                .lookup(Pid::from_term(to).expect("pid"))
-            {
-                arinsal_term::atoms::TRUE
-            } else {
-                arinsal_term::atoms::FALSE
-            },
-        ));
+    if let Some(pid) = Pid::from_term(to) {
+        let sent = crate::process::erts_proc_sig_send_rpc_request(
+            process,
+            ctx,
+            pid,
+            false,
+            crate::trace::handle_trace_clean_rpc,
+            None,
+        )?
+        .is_some();
+        return Ok(Term::atom(if sent {
+            arinsal_term::atoms::TRUE
+        } else {
+            arinsal_term::atoms::FALSE
+        }));
     }
-    if to.as_port().is_some() {
+    if let Some(port) = to.as_port() {
+        crate::trace::delete_unalive_port_refs(runtime, port);
         return Ok(Term::atom(arinsal_term::atoms::FALSE));
     }
     Err(badarg("send_trace_clean_signal/1"))

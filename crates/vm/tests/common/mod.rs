@@ -55,6 +55,8 @@ fn eval_once(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        // Diagnostic instrumentation for the literal-release counter arm rerun.
+        .env("ARINSAL_LITERAL_TRACE", "1")
         .args(["-s", "KILL", "120"])
         .arg(program)
         .args(flags)

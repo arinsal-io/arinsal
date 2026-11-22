@@ -15,6 +15,7 @@ use std::ptr::NonNull;
 
 pub mod estack;
 pub(crate) mod heap_frag;
+pub(crate) mod heap_words;
 pub mod magic_bin;
 
 /// Copy one self-contained table block word by word, offsetting its pointers and linking its

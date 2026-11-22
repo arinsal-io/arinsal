@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 use crate::task::call1;
 use crate::{DriverPort, REDS_TIMEOUT, WeakPortRef};
 
+mod raw;
+
 /// `c_p->common.timer` of a port (`ERTS_PTMR_NONE`, a timer, `ERTS_PTMR_TIMEDOUT`).
 #[derive(Clone, Copy, Default)]
 pub(crate) enum PortTimer {
@@ -138,15 +140,13 @@ impl DriverPort {
         };
         let pos = i64::try_from(pos).unwrap_or(i64::MAX);
         // erl_hl_timer.c:3031: the timer lives on a scheduler's timer wheel.
-        let weak = self.me.clone();
-        let handle = self.host.start_port_timer(
-            tmo.max(1) as u64,
-            Box::new(move || {
-                if let Some(port) = weak.upgrade() {
-                    port.timer_expired(epoch);
-                }
-            }),
-        );
+        let port = std::ptr::from_ref(self).cast_mut().cast::<()>();
+        let request = self
+            .me
+            .upgrade()
+            .map(|owner| crate::PortTimerRequest::new(port, epoch, owner));
+        let handle =
+            request.and_then(|request| self.host.start_port_timer(tmo.max(1) as u64, request));
         *timer = PortTimer::Armed { epoch, pos, handle };
         if handle.is_some() {
             return;
@@ -189,7 +189,7 @@ impl DriverPort {
     }
 
     /// The timer service saw timer `epoch` expire (`port_timeout_callback`).
-    fn timer_expired(&self, epoch: u64) {
+    pub(crate) fn timer_expired(&self, epoch: u64) {
         let mut timer = self.timer.lock();
         if matches!(*timer, PortTimer::Armed { epoch: g, .. } if g == epoch) {
             *timer = PortTimer::TimedOut { epoch };

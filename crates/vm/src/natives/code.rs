@@ -17,7 +17,28 @@ use arinsal_sched::{LiteralCopyHow, RunCtx, Signal};
 use arinsal_term::{MagicBin, Term, TermBuilder, atoms, from_owned, global_atoms, to_owned};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+static WAIT_RELEASE_LITERAL_AREA_SWITCH_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> =
+    OnceLock::new();
+
+/// Initialize the `erts_internal` continuation installed by `init_release_literal_areas`.
+// Port of erts/emulator/beam/beam_bif_load.c:1604 (`erts_export_put`), OTP-29.1.1.
+pub(crate) fn init_trap_exports() {
+    crate::bif_traps::init_export_ref(
+        &WAIT_RELEASE_LITERAL_AREA_SWITCH_EXPORT,
+        "erts_internal",
+        "wait_release_literal_area_switch",
+        1,
+    );
+}
+
+fn wait_release_literal_area_switch_export() -> &'static arinsal_term::ExportEntry {
+    WAIT_RELEASE_LITERAL_AREA_SWITCH_EXPORT
+        .get()
+        .copied()
+        .expect("wait_release_literal_area_switch export initialized by erl_init")
+}
 
 /// The code modification permission of a node.
 /// Port of erts/emulator/beam/code_ix.c:52-79 (`struct code_permission`,
@@ -26,13 +47,28 @@ use std::sync::{Arc, Mutex};
 pub(crate) struct CodeModPermission {
     seized: bool,
     owner: Option<Pid>,
-    /// Suspended processes waiting for the permission, first in line first.
-    queue: VecDeque<Pid>,
+    aux_owner: Option<usize>,
+    /// Processes and aux jobs waiting in code-permission queue order.
+    queue: VecDeque<CodePermissionWaiter>,
     /// `ERTS_PXSFLG_HANDOVER_CODE_MOD_PERM`: the waiter given the permission by a release
     /// while it was suspended; its retried BIF call finds it already seized.
     handover: Option<Pid>,
     /// `ERTS_PXSFLG_GC`: processes that are garbage collecting, which a release passes over.
     collecting: HashSet<Pid>,
+}
+
+enum CodePermissionWaiter {
+    Process(Pid),
+    Auxiliary {
+        key: usize,
+        work: Arc<dyn Fn() + Send + Sync>,
+    },
+}
+
+#[derive(Default)]
+struct CodePermissionRelease {
+    processes: Vec<Pid>,
+    auxiliary: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 fn lock(runtime: &Runtime) -> std::sync::MutexGuard<'_, CodeModPermission> {
@@ -61,19 +97,55 @@ pub(crate) fn try_seize_code_mod_permission(
     if !perm.seized {
         perm.seized = true;
         perm.owner = Some(pid);
+        perm.aux_owner = None;
         return true;
     }
     debug_assert_ne!(perm.owner, Some(pid));
-    perm.queue.push_back(pid);
+    if !perm
+        .queue
+        .iter()
+        .any(|waiter| matches!(waiter, CodePermissionWaiter::Process(waiting) if *waiting == pid))
+    {
+        perm.queue.push_back(CodePermissionWaiter::Process(pid));
+    }
     // erl_process.c:14215 visits the code-permission lock only when the handover
     // xstate bit is set. A queued waiter is the same kind of process-local mark:
     // exit removes it from this queue and otherwise skips the lock.
     if !runtime.publish_proc_flag(pid, arinsal_sched::proc_flags::CODE_PERM) {
-        perm.queue.retain(|waiter| *waiter != pid);
+        perm.queue.retain(
+            |waiter| !matches!(waiter, CodePermissionWaiter::Process(waiting) if *waiting == pid),
+        );
         return false;
     }
     if process.self_pid() == Some(pid) {
         crate::suspend::suspend_self(process);
+    }
+    false
+}
+
+/// Seizes code modification permission from an aux job, or queues that job like erts does.
+// Port of erts/emulator/beam/code_ix.c:363-369 (erts_try_seize_code_mod_permission_aux), OTP-29.1.1.
+pub(crate) fn try_seize_code_mod_permission_aux(
+    runtime: &Runtime,
+    key: usize,
+    work: Arc<dyn Fn() + Send + Sync>,
+) -> bool {
+    let mut permission = lock(runtime);
+    if permission.seized && permission.aux_owner == Some(key) {
+        return true;
+    }
+    if !permission.seized {
+        permission.seized = true;
+        permission.owner = None;
+        permission.aux_owner = Some(key);
+        return true;
+    }
+    if !permission.queue.iter().any(
+        |waiter| matches!(waiter, CodePermissionWaiter::Auxiliary { key: waiting, .. } if *waiting == key),
+    ) {
+        permission
+            .queue
+            .push_back(CodePermissionWaiter::Auxiliary { key, work });
     }
     false
 }
@@ -83,27 +155,47 @@ pub(crate) fn try_seize_code_mod_permission(
 // (erts_release_code_mod_permission), OTP-29.1.1.
 pub(crate) fn release_code_mod_permission(runtime: &Runtime) {
     let resume = lock(runtime).release();
-    resume_waiters(runtime, resume);
+    resume_waiters(runtime, resume.processes);
+    schedule_aux_code_permission_work(runtime, resume.auxiliary);
+}
+
+fn schedule_aux_code_permission_work(runtime: &Runtime, work: Option<Arc<dyn Fn() + Send + Sync>>) {
+    if let Some(work) = work
+        && let Ok(scheduler) = runtime.scheduler()
+    {
+        let scheduler_id = arinsal_sched::current_normal_scheduler().map_or(1, |id| id + 1);
+        scheduler.erts_schedule_misc_aux_work(scheduler_id, move || work());
+    }
 }
 
 impl CodeModPermission {
     /// Returns the waiters to resume: the new owner and the ones passed over while they
     /// garbage collect, which retry after the collection.
-    fn release(&mut self) -> Vec<Pid> {
+    fn release(&mut self) -> CodePermissionRelease {
         self.seized = false;
         self.owner = None;
-        let mut resume = Vec::new();
+        self.aux_owner = None;
+        let mut resume = CodePermissionRelease::default();
         while !self.seized
             && let Some(waiter) = self.queue.pop_front()
         {
             // Avoid processes doing a potentially long GC: resume them and let them retry
             // after the GC. This only happens when the suspended waiter got a GC signal.
-            if !self.collecting.contains(&waiter) {
-                self.seized = true;
-                self.owner = Some(waiter);
-                self.handover = Some(waiter);
+            match waiter {
+                CodePermissionWaiter::Process(waiter) => {
+                    if !self.collecting.contains(&waiter) {
+                        self.seized = true;
+                        self.owner = Some(waiter);
+                        self.handover = Some(waiter);
+                    }
+                    resume.processes.push(waiter);
+                }
+                CodePermissionWaiter::Auxiliary { key, work } => {
+                    self.seized = true;
+                    self.aux_owner = Some(key);
+                    resume.auxiliary = Some(work);
+                }
             }
-            resume.push(waiter);
         }
         resume
     }
@@ -173,14 +265,14 @@ fn commit_code_ix(data: *mut ()) {
 /// Gives up a permission handed to `pid` that it has not taken yet, so it goes to the next
 /// waiter.
 // Port of erts/emulator/beam/code_ix.c:430-445 (erts_reject_code_permissions), OTP-29.1.1.
-fn reject_code_permissions(perm: &mut CodeModPermission, pid: Pid) -> Vec<Pid> {
+fn reject_code_permissions(perm: &mut CodeModPermission, pid: Pid) -> CodePermissionRelease {
     if perm.handover == Some(pid) {
         perm.handover = None;
         // The process retries the BIF after GC (erl_gc.c:737). It is not put back on
         // the queue here; the retry queues itself if the permission is still held.
         perm.release()
     } else {
-        Vec::new()
+        CodePermissionRelease::default()
     }
 }
 
@@ -194,11 +286,14 @@ pub(crate) fn code_mod_permission_process_exit(process: &Process, pid: Pid) {
     };
     let resume = {
         let mut perm = lock(runtime);
-        perm.queue.retain(|waiter| *waiter != pid);
+        perm.queue.retain(
+            |waiter| !matches!(waiter, CodePermissionWaiter::Process(waiting) if *waiting == pid),
+        );
         perm.collecting.remove(&pid);
         reject_code_permissions(&mut perm, pid)
     };
-    resume_waiters(runtime, resume);
+    resume_waiters(runtime, resume.processes);
+    schedule_aux_code_permission_work(runtime, resume.auxiliary);
 }
 
 /// Marks `pid` as garbage collecting (`ERTS_PXSFLG_GC`) until [`code_mod_permission_after_gc`];
@@ -214,7 +309,8 @@ pub(crate) fn code_mod_permission_before_gc(process: &Process, pid: Pid) {
         perm.collecting.insert(pid);
         reject_code_permissions(&mut perm, pid)
     };
-    resume_waiters(runtime, resume);
+    resume_waiters(runtime, resume.processes);
+    schedule_aux_code_permission_work(runtime, resume.auxiliary);
 }
 
 /// Clears the `ERTS_PXSFLG_GC` mark of [`code_mod_permission_before_gc`].
@@ -1733,60 +1829,78 @@ fn release_area_switch(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
 ) -> Result<Term, VmError> {
-    let store = process.persistent_terms;
-    if store.collector_area_complete() {
-        // Port of beam_bif_load.c:1849-1938, OTP-29.1.1: wait for thread
-        // progress only after all processes have copied the active area.
-        ctx.block_thread_progress(std::time::Duration::ZERO);
-    }
-    let pid = ctx.pid();
-    if !literal_collector(process, pid) {
+    if !literal_collector(process, ctx.pid()) {
         return Err(notsup());
     }
-    let previous = store.collector_area();
-    let switched = match store.collector_switch(pid.data()) {
-        arinsal_pterm::RlaSwitch::Switched(switched) => switched,
-        arinsal_pterm::RlaSwitch::Wait => {
-            // Port of beam_bif_load.c:1880-1892 (ERTS_RLA_BLOCK_STATE_WAITING), OTP-29.1.1:
-            // the collector sleeps until the last blocker of the old area unblocks; the call
-            // is then repeated and continues in the waiting state.
-            return wait_release_area(process, pid, store);
+    match process.persistent_terms.collector_switch() {
+        arinsal_pterm::RlaSwitch::Done => Ok(Term::atom(arinsal_term::atoms::FALSE)),
+        arinsal_pterm::RlaSwitch::Publish { new_area } => {
+            // publish_new_info (beam_bif_load.c:1830-1861): resume after thread progress, so
+            // every scheduler has observed the new area and block index before scanning.
+            let runtime = process
+                .runtime
+                .expect("the literal area collector runs in a runtime");
+            ctx.erts_schedule_thr_prgr_later_op(
+                rla_resume,
+                runtime as *const Runtime as *mut (),
+                runtime.literal_area_switch_later_op.as_list_node(),
+            );
+            crate::suspend::suspend_self(process);
+            if new_area {
+                // `ERTS_BIF_YIELD_RETURN(BIF_P, am_true)`.
+                return Err(erts_bif_yield_return(
+                    process,
+                    Term::atom(arinsal_term::atoms::TRUE),
+                ));
+            }
+            // `ERTS_VBUMP_ALL_REDS` + `BIF_TRAP0` to this BIF.
+            Err(crate::natives::bif::erts_bif_yield(
+                process,
+                crate::bif_table::BIF_ERTS_LITERAL_AREA_COLLECTOR_RELEASE_AREA_SWITCH_0,
+                &[],
+            ))
         }
-    };
-    if switched && store.collector_area() != previous {
-        // Port of beam_bif_load.c:1830-1838 (publish_new_info), OTP-29.1.1: wait
-        // for thread progress so every scheduler's in-flight send or spawn has
-        // finished with the literal snapshot taken before the purge area was set.
-        ctx.block_thread_progress(std::time::Duration::ZERO);
+        // `BIF_TRAP1(wait_release_literal_area_switch, BIF_P, am_copy_literals)`.
+        arinsal_pterm::RlaSwitch::Wait => Err(VmError::TrapExport(crate::ExportTrap::new(
+            wait_release_literal_area_switch_export(),
+            vec![Term::atom(arinsal_term::atoms::COPY_LITERALS)],
+        ))),
     }
-    Ok(Term::atom(if switched {
-        arinsal_term::atoms::TRUE
-    } else {
-        arinsal_term::atoms::FALSE
-    }))
 }
 
-/// Suspend the collector until [`arinsal_pterm::Store::unblock_release`] wakes it, then yield so
-/// the BIF call is repeated (erts traps to `wait_release_literal_area_switch`).
-fn wait_release_area(
-    process: &mut Process,
-    pid: Pid,
-    store: &arinsal_pterm::Store,
-) -> Result<Term, VmError> {
-    crate::suspend::suspend_self(process);
-    // The last blocker may have unblocked before the suspend took effect: nobody resumes us
-    // then, unless the waiter registration is still ours to cancel.
-    if !store.release_blocked()
-        && store.take_release_waiter().is_some()
-        && let Some(runtime) = process.runtime
-    {
-        resume_suspended(runtime, pid);
-    }
-    Err(erts_bif_yield(
-        process,
-        crate::bif_table::BIF_ERTS_LITERAL_AREA_COLLECTOR_RELEASE_AREA_SWITCH_0,
-        &[],
-    ))
+/// Resume the collector when `publish_new_info` passes thread progress.
+// Port of erts/emulator/beam/beam_bif_load.c:1610 (`rla_resume`), OTP-29.1.1.
+fn rla_resume(data: *mut ()) {
+    let runtime = crate::code_ix::later_data::<Runtime>(data);
+    let pid = (*runtime
+        .literal_collector
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner))
+    .expect("thread progress is scheduled by the literal area collector");
+    resume_suspended(runtime, pid);
+}
+
+/// Wake the literal collector after the last blocker of an old block index exits.
+// Port of erts/emulator/beam/beam_bif_load.c:1684-1724 (wakeup_literal_area_collector), OTP-29.1.1.
+pub(crate) fn wakeup_literal_area_collector(runtime: &'static Runtime) {
+    let scheduler = runtime
+        .scheduler()
+        .expect("literal release unblocks after scheduler initialization");
+    let sched_id = arinsal_sched::current_normal_scheduler().map_or(1, |worker| worker + 1);
+    scheduler.erts_schedule_misc_aux_work(sched_id, move || {
+        let pid = (*runtime
+            .literal_collector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .expect("a zero release counter has a literal collector");
+        let message =
+            crate::process::Message::copy_from(Term::atom(arinsal_term::atoms::COPY_LITERALS))
+                .expect("copy_literals is an immediate message");
+        let scheduler = runtime
+            .scheduler()
+            .expect("literal collector wakeup runs after scheduler initialization");
+        let _ = scheduler.send(Term::NIL, pid, message);
+    });
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:1750

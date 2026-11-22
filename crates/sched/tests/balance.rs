@@ -1,5 +1,6 @@
 //! Run queue balancing and low priority scheduling, compared with the erts behaviour that
 //! scheduler_SUITE (equal, many_low, few_low) checks.
+pub mod common;
 
 use arinsal_sched::{Config, Priority, Scheduler, Task};
 use std::sync::Arc;

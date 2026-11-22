@@ -188,7 +188,17 @@ fn call(
 /// `erlang:monotonic_time/0`.
 // Port of erts/emulator/beam/erl_time_sup.c (monotonic_time_0), OTP-29.1.1.
 pub(crate) extern "C" fn monotonic_time_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
-    call(c_p, i, |process| integer(process, monotonic_nanos()))
+    let Some(process) = process(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let value = monotonic_nanos();
+    if let Ok(value) = i64::try_from(value)
+        && let Some(term) = Term::small(value)
+    {
+        return crate::native_hooks::raw(term);
+    }
+    bif_ret(c_p, i, integer(process, value))
 }
 
 /// `erlang:monotonic_time/1`.

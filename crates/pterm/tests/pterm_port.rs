@@ -60,7 +60,11 @@ fn get_is_lock_free_under_concurrent_put() {
                 start.wait();
                 while !finished.load(Ordering::Acquire) {
                     let (left, right) = pair(store.get(key).unwrap());
-                    assert_eq!(left, -right, "reader observed an incomplete publication");
+                    similar_asserts::assert_eq!(
+                        left,
+                        -right,
+                        "reader observed an incomplete publication"
+                    );
                 }
             });
         }
@@ -73,7 +77,7 @@ fn get_is_lock_free_under_concurrent_put() {
         }
         finished.store(true, Ordering::Release);
     });
-    assert_eq!(pair(store.get(key).unwrap()), (20_000, -20_000));
+    similar_asserts::assert_eq!(pair(store.get(key).unwrap()), (20_000, -20_000));
 }
 
 #[test]
@@ -88,15 +92,22 @@ fn erase_keeps_old_value_alive_for_readers() {
     let reader_value = store.get(key).unwrap();
 
     assert!(store.erase(key));
-    assert_eq!(pair(reader_value), (17, 23));
-    assert!(store.collector_switch_area());
+    similar_asserts::assert_eq!(pair(reader_value), (17, 23));
+    similar_asserts::assert_eq!(
+        store.collector_switch(),
+        RlaSwitch::Publish { new_area: true }
+    );
     let id = store.collector_area().unwrap();
     let retired = store.retired_area(id).unwrap();
     assert!(retired.contains(reader_value));
     drop(retired);
     assert!(store.acknowledge_copied(id, 1));
     assert!(store.has_retired());
-    assert!(!store.collector_switch_area());
+    similar_asserts::assert_eq!(
+        store.collector_switch(),
+        RlaSwitch::Publish { new_area: false }
+    );
+    similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Done);
     assert!(!store.has_retired());
 }
 
@@ -113,21 +124,79 @@ fn a_blocker_holds_the_release_of_the_active_area() {
         .unwrap();
     store.put(key, value).unwrap();
     assert!(store.erase(key));
-    assert_eq!(store.collector_switch(7), RlaSwitch::Switched(true));
+    similar_asserts::assert_eq!(
+        store.collector_switch(),
+        RlaSwitch::Publish { new_area: true }
+    );
     let id = store.collector_area().unwrap();
-    let block = store.block_release();
+    let block = store.block_release(0);
     assert!(store.acknowledge_copied(id, 0));
+    // The block index flips before the old counters are checked.
+    similar_asserts::assert_eq!(
+        store.collector_switch(),
+        RlaSwitch::Publish { new_area: false }
+    );
     // The area is held, nothing is left to work on: the collector waits.
-    assert_eq!(store.collector_switch(7), RlaSwitch::Wait);
-    assert!(store.release_blocked());
+    similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Wait);
     assert!(store.has_retired());
-    assert_eq!(store.freed_literal_areas(), 0);
-    // The last blocker wakes the collector, which then releases the area.
-    assert_eq!(store.unblock_release(block), Some(7));
-    assert!(!store.release_blocked());
-    assert_eq!(store.collector_switch(7), RlaSwitch::Switched(false));
+    similar_asserts::assert_eq!(store.freed_literal_areas(), 0);
+    // The last blocker sends `copy_literals`; the wait wrapper resumes the collector.
+    assert!(store.unblock_release(block));
+    similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Done);
     assert!(!store.has_retired());
-    assert_eq!(store.freed_literal_areas(), 1);
+    similar_asserts::assert_eq!(store.freed_literal_areas(), 1);
+}
+
+#[test]
+fn counters_are_per_scheduler_and_resume_at_the_waiting_scheduler() {
+    let store = Store::new_with_schedulers(2);
+    store.retire_module_area(Arc::new(VecHeap::new()));
+    similar_asserts::assert_eq!(
+        store.collector_switch(),
+        RlaSwitch::Publish { new_area: true }
+    );
+    let first = store.block_release(0);
+    let second = store.block_release(1);
+    similar_asserts::assert_eq!(
+        store.collector_switch(),
+        RlaSwitch::Publish { new_area: false }
+    );
+    similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Wait);
+    assert!(store.unblock_release(first));
+    similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Wait);
+    assert!(store.unblock_release(second));
+    similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Done);
+}
+
+#[test]
+fn queued_area_is_published_while_an_old_blocker_waits() {
+    let store = Store::new();
+    store.retire_module_area(Arc::new(VecHeap::new()));
+    similar_asserts::assert_eq!(
+        store.collector_switch(),
+        RlaSwitch::Publish { new_area: true }
+    );
+    let block = store.block_release(0);
+    similar_asserts::assert_eq!(
+        store.collector_switch(),
+        RlaSwitch::Publish { new_area: false }
+    );
+    similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Wait);
+    store.retire_module_area(Arc::new(VecHeap::new()));
+    similar_asserts::assert_eq!(
+        store.collector_switch(),
+        RlaSwitch::Publish { new_area: true }
+    );
+    similar_asserts::assert_eq!(store.freed_literal_areas(), 0);
+    similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Wait);
+    assert!(store.unblock_release(block));
+    similar_asserts::assert_eq!(
+        store.collector_switch(),
+        RlaSwitch::Publish { new_area: false }
+    );
+    similar_asserts::assert_eq!(store.freed_literal_areas(), 1);
+    similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Done);
+    similar_asserts::assert_eq!(store.freed_literal_areas(), 2);
 }
 
 #[test]
@@ -145,11 +214,11 @@ fn info_matches_erl() {
     );
     let actual = store.info();
     let expected = info_fields(reference.call("persistent_term", "info", &[]));
-    assert_eq!(
+    similar_asserts::assert_eq!(
         actual.0 as i64 - baseline.0 as i64,
         expected.0 - ref_baseline.0
     );
-    assert_eq!(
+    similar_asserts::assert_eq!(
         actual.1 as i64 - baseline.1 as i64,
         expected.1 - ref_baseline.1
     );
@@ -162,8 +231,8 @@ fn get_default_vs_erl() {
     let key = Term::small(93).unwrap();
     let default = Term::small(94).unwrap();
     let actual = store.get(key).unwrap_or(default);
-    assert_eq!(to_owned(actual).unwrap(), OwnedTerm::Int(94));
-    assert_eq!(
+    similar_asserts::assert_eq!(to_owned(actual).unwrap(), OwnedTerm::Int(94));
+    similar_asserts::assert_eq!(
         reference.call(
             "persistent_term",
             "get",
@@ -182,19 +251,19 @@ fn put_same_value_is_noop_like_erl() {
     store.put(key, value).unwrap();
     let after_first = store.info();
     store.put(key, value).unwrap();
-    assert_eq!(store.info(), after_first);
+    similar_asserts::assert_eq!(store.info(), after_first);
 
     let args = [OwnedTerm::Int(101), OwnedTerm::Int(102)];
-    assert_eq!(
+    similar_asserts::assert_eq!(
         reference.call("persistent_term", "put", &args),
         CallResult::Ok(OwnedTerm::atom("ok"))
     );
     let after_first = info_fields(reference.call("persistent_term", "info", &[]));
-    assert_eq!(
+    similar_asserts::assert_eq!(
         reference.call("persistent_term", "put", &args),
         CallResult::Ok(OwnedTerm::atom("ok"))
     );
-    assert_eq!(
+    similar_asserts::assert_eq!(
         info_fields(reference.call("persistent_term", "info", &[])),
         after_first
     );
@@ -219,7 +288,7 @@ fn release_get_10k_entries_reports_ns_per_op() {
     }
     let ns = started.elapsed().as_nanos() / u128::from(iterations);
     eprintln!("persistent_term get/1 (10k entries): {ns} ns/op");
-    assert_eq!(checksum, 10_001_000_i64 * 1_000);
+    similar_asserts::assert_eq!(checksum, 10_001_000_i64 * 1_000);
     if !cfg!(debug_assertions) {
         assert!(ns <= 30, "get latency {ns} ns/op exceeds 30 ns/op");
     }

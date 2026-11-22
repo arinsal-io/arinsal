@@ -13,8 +13,8 @@ pub(crate) use raw::{
     NativeFuncBox, NfuncPtr, code_word, container_func, i_beam_op_to_nfunc, nfunc_argv, nfunc_at,
 };
 pub(crate) use shadow::{
-    ShadowNext, erts_flush_dirty_shadow_proc, erts_init_dirty_shadow_proc,
-    erts_make_dirty_shadow_proc, shadow_next,
+    erts_flush_dirty_shadow_proc, erts_init_dirty_shadow_proc, erts_make_dirty_shadow_proc,
+    shadow_next,
 };
 
 /// `ErtsNativeFunc.trampoline`: laid out like the head of a `call_nif` sequence, so
@@ -131,7 +131,7 @@ pub(crate) fn erts_nfunc_schedule(
     reg: &mut [Term],
     (instr, dfunc, ifunc): (usize, usize, usize),
     (module, func): (Term, Term),
-    argv: &[Term],
+    argv: (*const Term, usize),
 ) {
     if nep.argc < 0 {
         // First schedule; save things that might need to be restored.
@@ -144,16 +144,13 @@ pub(crate) fn erts_nfunc_schedule(
         nep.argc = arity as i32;
         nep.m = 0;
     }
-    // Copy new arguments into the register array if necessary.
-    if reg.as_ptr() != argv.as_ptr() {
-        reg[..argv.len()].copy_from_slice(argv);
-    }
+    crate::raw::nfunc_schedule::copy_argv(reg, argv.0, argv.1);
     nep.trampoline.info.mfa.module = crate::native_hooks::raw(module);
     nep.trampoline.info.mfa.function = crate::native_hooks::raw(func);
-    nep.trampoline.info.mfa.arity = argv.len();
+    nep.trampoline.info.mfa.arity = argv.1;
     nep.trampoline.dfunc = dfunc;
     nep.func = ifunc;
-    *used_proc.arity = argv.len() as u8;
+    *used_proc.arity = argv.1 as u8;
     *used_proc.freason = arinsal_term::exc::TRAP;
     // call_bif || call_nif
     nep.trampoline.call_bif_nif[..std::mem::size_of::<usize>()]

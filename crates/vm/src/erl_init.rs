@@ -62,7 +62,9 @@ pub(crate) fn erl_init(
     // erts_init_trace -> init_sys_msg_dispatcher: the dispatcher thread exists from node start.
     crate::erl_trace::init_sys_msg_dispatcher();
     // erts_init_process, erts_ptab_init, init_register_table, init_db, erts_init_io.
-    let runtime = crate::process::Runtime::erl_init_tables();
+    let runtime = crate::process::Runtime::erl_init_tables(
+        workers.max(crate::natives::sys::schedulers_total()),
+    );
     ERTS_RUNTIME
         .set(runtime)
         .map_err(|_| VmError::Unsupported("erl_init: runtime set twice".into()))?;

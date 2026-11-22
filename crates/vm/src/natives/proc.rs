@@ -3102,15 +3102,13 @@ fn parse_suspend_options(options: Term) -> Option<SuspendOptions> {
 pub(crate) fn trace_session_id(process: &Process, session: Term) -> Option<u64> {
     let owned = arinsal_term::to_owned(session).ok()?;
     match &owned {
-        arinsal_etf::OwnedTerm::MagicRef(handle) => {
-            crate::trace::session_from_magic_ref(process, handle.id())
-        }
+        arinsal_etf::OwnedTerm::MagicRef(handle) => crate::trace::session_from_magic_ref(handle),
         arinsal_etf::OwnedTerm::Ref { ids, .. } if ids.len() >= 2 => {
             Some(ids[0] as u64 | (u64::from(ids[1]) << 32))
         }
         arinsal_etf::OwnedTerm::Tuple(fields) => match fields.as_slice() {
             [arinsal_etf::OwnedTerm::MagicRef(handle), _] => {
-                crate::trace::session_from_magic_ref(process, handle.id())
+                crate::trace::session_from_magic_ref(handle)
             }
             [arinsal_etf::OwnedTerm::Ref { ids, .. }, _] if ids.len() >= 2 => {
                 Some(ids[0] as u64 | (u64::from(ids[1]) << 32))
@@ -3123,6 +3121,13 @@ pub(crate) fn trace_session_id(process: &Process, session: Term) -> Option<u64> 
         },
         _ => None,
     }
+}
+
+pub(crate) fn trace_session_object(
+    process: &Process,
+    session: Term,
+) -> Option<std::sync::Arc<crate::trace::ErtsTraceSession>> {
+    crate::trace::session_object_from_term(process, session)
 }
 
 /// Whether `limit` is the default `max_heap_size` (the process keeps no field for it).
@@ -4148,7 +4153,7 @@ fn trace_info_function(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             pending
                 .take_if(|finish| {
-                    finish.resume_pid == ctx.pid()
+                    finish.resume_pid == Some(ctx.pid())
                         && finish.stages.is_empty()
                         && finish.result.is_none()
                 })
@@ -4498,7 +4503,7 @@ pub(crate) fn with_code_mod_permission(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         finish.as_ref().is_some_and(|finish| {
-            finish.resume_pid == pid && finish.stages.is_empty() && finish.result.is_none()
+            finish.resume_pid == Some(pid) && finish.stages.is_empty() && finish.result.is_none()
         })
     });
     if !skip_seize
@@ -4517,17 +4522,17 @@ pub(crate) fn with_code_mod_permission(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         finish
             .as_ref()
-            .filter(|finish| finish.resume_pid == pid)
-            .map(|finish| finish.result)
+            .filter(|finish| finish.resume_pid == Some(pid))
+            .map(|finish| (finish.result, finish.result_term))
     });
     let pending = pending_result.is_some();
     if matches!(result, Err(VmError::Yield)) && pending {
         // Port of erl_bif_trace.c:516 (`ERTS_BIF_YIELD_RETURN`) when `finish.result` is
         // the match count, else `ERTS_BIF_YIELDn` so `trace_info` rebuilds after resume.
-        if let Some(Some(n)) = pending_result {
+        if let Some((Some(n), result_term)) = pending_result {
             return Err(crate::natives::code::erts_bif_yield_return(
                 process,
-                Term::small(n).ok_or_else(badarg)?,
+                result_term.unwrap_or(Term::small(n).ok_or_else(badarg)?),
             ));
         }
         return Err(crate::natives::bif::erts_bif_yield(
@@ -4560,22 +4565,34 @@ fn resume_trace_finish(data: *mut ()) {
             return;
         }
     }
-    let (pid, yield_return, caller_exiting) = (
+    let (pid, yield_return, caller_exiting, destroy_session) = (
         finish.resume_pid,
         finish.result.is_some(),
         finish.caller_exiting,
+        finish.destroy_session.clone(),
     );
-    if yield_return || caller_exiting {
+    if yield_return || caller_exiting || destroy_session.is_some() {
         pending.take();
     }
     drop(pending);
+
+    if let Some(session) = destroy_session {
+        crate::trace::finish_destroy_session(runtime, &session);
+        crate::natives::code::release_code_mod_permission(runtime);
+        if let Some(pid) = pid
+            && !caller_exiting
+        {
+            crate::natives::code::resume_suspended(runtime, pid);
+        }
+        return;
+    }
 
     // `trace_info_trap_destructor` leaves the finisher alive until its last barrier, then
     // releases the permission instead of returning into a caller that exited in the meantime.
     if yield_return || caller_exiting {
         crate::natives::code::release_code_mod_permission(runtime);
     }
-    if !caller_exiting {
+    if !caller_exiting && let Some(pid) = pid {
         crate::natives::code::resume_suspended(runtime, pid);
     }
 }
@@ -4594,6 +4611,23 @@ fn schedule_smp_bp_finisher(
         resume_trace_finish,
         std::ptr::from_ref(runtime).cast_mut().cast(),
     );
+}
+
+/// Starts `smp_bp_finisher` for a destructor that has no process to suspend or resume.
+pub(crate) fn schedule_trace_finish_aux(
+    runtime: &'static crate::process::Runtime,
+    finish: crate::trace_bp::TraceFinish,
+) {
+    let mut pending = runtime
+        .trace_finish
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    debug_assert!(pending.is_none());
+    *pending = Some(Box::new(finish));
+    let finish = pending
+        .as_deref()
+        .expect("aux trace finisher was installed");
+    schedule_smp_bp_finisher(runtime, &finish.barrier);
 }
 
 /// [`advance_trace_finish`] for an update that only waits for code barriers.
@@ -4633,7 +4667,7 @@ fn park_trace_finish(
     mut finish: crate::trace_bp::TraceFinish,
 ) -> Result<crate::trace_bp::TraceFinish, VmError> {
     if let Some(runtime) = process.runtime {
-        finish.resume_pid = ctx.pid();
+        finish.resume_pid = Some(ctx.pid());
         finish.caller_exiting = false;
         crate::suspend::suspend_self(process);
         let mut pending = runtime
@@ -4843,12 +4877,12 @@ pub(crate) fn trace_finish_process_exit(process: &Process) {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(finish) = pending
             .as_deref_mut()
-            .filter(|finish| finish.resume_pid == pid)
+            .filter(|finish| finish.resume_pid == Some(pid))
         else {
             return;
         };
         finish.caller_exiting = true;
-        if finish.stages.is_empty() {
+        if finish.stages.is_empty() && finish.destroy_session.is_none() {
             let release_permission = finish.result.is_none();
             pending.take();
             release_permission
@@ -4859,6 +4893,30 @@ pub(crate) fn trace_finish_process_exit(process: &Process) {
     if release_permission {
         crate::natives::code::release_code_mod_permission(runtime);
     }
+}
+
+/// Destroy a session while the BIF holds code modification permission.
+// Port of erts/emulator/beam/erl_bif_trace.c:1278-1316 (erts_internal_trace_session_destroy_1), OTP-29.1.1.
+pub(crate) fn trace_session_destroy(
+    vm: &mut Vm,
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    session: std::sync::Arc<crate::trace::ErtsTraceSession>,
+) -> Result<Term, VmError> {
+    let Some(runtime) = process.runtime else {
+        return Ok(Term::atom(arinsal_term::atoms::FALSE));
+    };
+    if !crate::trace::begin_destroy_session(runtime, &session) {
+        return Ok(Term::atom(arinsal_term::atoms::FALSE));
+    }
+    let functions = bp_functions("_", "_", None);
+    let functions = crate::trace_bp::stage_clear_session(process, session.key(), &functions);
+    let mut finish = crate::trace_bp::TraceFinish::destroy_session(functions, session.clone());
+    finish.result = Some(1);
+    finish.result_term = Some(Term::atom(arinsal_term::atoms::TRUE));
+    let _finish = advance_trace_finish(vm, process, ctx, finish, false)?;
+    crate::trace::finish_destroy_session(runtime, &session);
+    Ok(Term::atom(arinsal_term::atoms::TRUE))
 }
 
 pub(crate) fn trace_pattern(

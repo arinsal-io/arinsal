@@ -333,7 +333,12 @@ impl Process {
         if (!reason.is_immed() || ctx.dirty_running())
             && self.slice().is_none_or(|work| work.rla_block.is_none())
         {
-            let block = self.persistent_terms.block_release();
+            // `erts_block_release_literal_area` uses the current normal scheduler's index.
+            let sched_ix = ctx
+                .scheduler_id()
+                .expect("literal release runs on a normal scheduler")
+                - 1;
+            let block = self.persistent_terms.block_release(sched_ix);
             self.slice_mut().rla_block = Some(block);
         }
         // delete_all_trace_refs (erl_trace.c:3774) is a no-op when first_ref is NULL.

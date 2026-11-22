@@ -2207,14 +2207,8 @@ impl arinsal_drv::PortHost for DrvHost {
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c:3031 (erts_set_port_timer), OTP-29.1.1.
-    fn start_port_timer(&self, ms: u64, expired: Box<dyn FnOnce() + Send>) -> Option<u64> {
-        let runtime = self.runtime;
-        runtime
-            .scheduler()
-            .ok()?
-            .start_port_timer(ms, expired)
-            .ok()
-            .map(arinsal_sched::TimerRef::to_bits)
+    fn start_port_timer(&self, ms: u64, request: arinsal_drv::PortTimerRequest) -> Option<u64> {
+        raw::start_port_timer(self.runtime, ms, request)
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c:3063 (erts_cancel_port_timer), OTP-29.1.1.
@@ -3892,7 +3886,7 @@ pub(crate) fn link(
             Some(link) if link.unlinking() == 0 => {}
             _ => return Ok(true),
         }
-        let unlink_id = next_port_unlink_id(&mut process.uniq_counter);
+        let unlink_id = crate::process::erts_proc_sig_new_unlink_id(&mut process.uniq_counter);
         let mut prio = false;
         if let Some(mut link) = process.links.get_mut(key) {
             // bif.c unlink_1 (is_internal_port): unlink_clear_prio, then `ilnk->unlinking`.
@@ -3977,18 +3971,6 @@ pub(crate) fn link(
         );
     }
     Ok(true)
-}
-
-/// Port of erts/emulator/beam/erl_proc_sig_queue.h:1908-1929
-/// (`erts_proc_sig_new_unlink_id`), OTP-29.1.1.
-fn next_port_unlink_id(uniq: &mut i64) -> u64 {
-    loop {
-        let id = *uniq as u64;
-        *uniq = uniq.wrapping_add(1);
-        if id != 0 {
-            return id;
-        }
-    }
 }
 
 /// Register or remove a process monitor on a port the caller already looked up

@@ -43,7 +43,7 @@ impl<T> std::ops::DerefMut for TrapContext<T> {
 // One named destructor per trap context, as each erts trap passes its own to
 // erts_create_magic_binary (bif.c, erl_bif_binary.c, external.c, erl_map.c, ...).
 arinsal_term::magic_payload!(
-    TrapContext<arinsal_bifs::Phash2Cont> => make_hash2_destructor,
+    TrapContext<arinsal_term::Hash2Run> => make_hash2_destructor,
     TrapContext<crate::dist::DsigSendContext> => dsig_send_context_destructor,
 
 );

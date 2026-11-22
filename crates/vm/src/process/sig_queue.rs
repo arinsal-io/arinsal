@@ -565,7 +565,7 @@ impl Process {
                     .0
                     .downcast_ref::<crate::trace::LinkedTraceChange>()
                     .expect("trace-change signal carries its trace state");
-                crate::trace::apply_linked_trace_change(ctx, ctx.pid(), change);
+                crate::trace::apply_linked_trace_change(self, ctx, ctx.pid(), change);
                 0
             }
             arinsal_sched::Signal::Link => {
@@ -739,13 +739,17 @@ impl Process {
                         // A scheduler proxy stands in for a remote PID internally, but
                         // EXIT messages expose the peer's original PID to Erlang code.
                         let sender = from;
-                        let from = crate::dist::remote_pid_term(self, from)?
-                            .or_else(|| from.to_term())
-                            .ok_or_else(|| {
-                                VmError::Unsupported("invalid signal sender pid".into())
-                            })?;
-                        let tuple =
-                            self.tuple(&[Term::atom(arinsal_term::atoms::EXIT_2), from, reason])?;
+                        let tuple = self.trapped_exit_tuple(
+                            8,
+                            |heap| {
+                                crate::dist::remote_pid_term(heap, from)?
+                                    .or_else(|| from.to_term())
+                                    .ok_or_else(|| {
+                                        VmError::Unsupported("invalid signal sender pid".into())
+                                    })
+                            },
+                            reason,
+                        )?;
                         if priority {
                             self.push_priority_message(tuple)?;
                         } else if let Some(token) = seq_token {
@@ -818,8 +822,7 @@ impl Process {
                 // (handle_exit_signal: `!linked && reason == am_kill`).
                 let result: Result<i32, VmError> = 'exit: {
                     if self.trap_exit() {
-                        let tuple =
-                            self.tuple(&[Term::atom(arinsal_term::atoms::EXIT_2), port, reason])?;
+                        let tuple = self.trapped_exit_tuple(4, |_| Ok(port), reason)?;
                         if prio {
                             self.push_priority_message(tuple)?;
                         } else {
@@ -1153,18 +1156,17 @@ impl Process {
     ) -> Result<i32, VmError> {
         // Port of erl_proc_sig_queue.c (ERTS_SIG_Q_OP_UNLINK), OTP-29.1.1: delete the link only
         // when no unlink is pending, then send the operation's acknowledgement.
-        let removed = match self.links.get(from.data()) {
-            Some(node) if node.unlinking() != 0 => false,
-            Some(_) => match self.links.remove(from.data()) {
-                Some(link) => {
-                    // erl_proc_sig_queue.c:6700-6707: a priority link is a priority item.
-                    if link.view().is_priority() {
-                        self.prio_item_deleted(crate::receive::PrioItemType::Link);
-                    }
-                    true
+        let removed = match self
+            .links
+            .delete_if(from.data(), |node| node.unlinking() == 0)
+        {
+            Some(link) => {
+                // erl_proc_sig_queue.c:6700-6707: a priority link is a priority item.
+                if link.view().is_priority() {
+                    self.prio_item_deleted(crate::receive::PrioItemType::Link);
                 }
-                None => false,
-            },
+                true
+            }
             None => false,
         };
         if removed {
@@ -1187,10 +1189,9 @@ impl Process {
         // Port of erl_proc_sig_queue.c (ERTS_SIG_Q_OP_UNLINK_ACK), OTP-29.1.1.
         if self
             .links
-            .get(from.data())
-            .is_some_and(|node| node.unlinking() == id)
+            .delete_if(from.data(), |node| node.unlinking() == id)
+            .is_some()
         {
-            self.links.remove(from.data());
             4
         } else {
             0
@@ -1284,9 +1285,11 @@ impl Process {
         let seq_token = message.take_seq_token();
         let reason = message.into_receiver(self)?;
         if self.trap_exit() && (linked || reason != Term::atom(arinsal_term::atoms::KILL)) {
-            let from_term = crate::dist::external_pid_term(&mut self.heap, from)?;
-            let tuple =
-                self.tuple(&[Term::atom(arinsal_term::atoms::EXIT_2), from_term, reason])?;
+            let tuple = self.trapped_exit_tuple(
+                8,
+                |heap| crate::dist::external_pid_term(heap, from),
+                reason,
+            )?;
             if prio {
                 self.push_priority_message(tuple)?;
             } else if let Some(token) = seq_token {
@@ -1395,6 +1398,28 @@ impl Process {
 }
 
 impl Process {
+    /// Build the `{'EXIT', From, Reason}` message attached to a handled exit signal.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3856-3879 (convert_prepared_sig_to_msg),
+    // OTP-29.1.1: converted signal terms stay in a message heap fragment while the signal is
+    // linked into the process queue; this also keeps dirty signal handling off c_p's HAlloc.
+    fn trapped_exit_tuple<F>(
+        &mut self,
+        words: usize,
+        make_from: F,
+        reason: Term,
+    ) -> Result<Term, VmError>
+    where
+        F: FnOnce(&mut arinsal_term::message::MessageHeapBlock) -> Result<Term, VmError>,
+    {
+        let mut heap = arinsal_term::message::MessageHeapBlock::with_words(words);
+        let from = make_from(&mut heap)?;
+        let tuple = TermBuilder::new(&mut heap)
+            .tuple3(Term::atom(arinsal_term::atoms::EXIT_2), from, reason)
+            .map_err(|error| VmError::Unsupported(format!("signal EXIT tuple: {error:?}")))?;
+        self.heap.adopt_message_heap_block(heap);
+        Ok(tuple)
+    }
+
     /// Handle incoming signals while this process is in a dirty state. A dirty signal
     /// handler process calls this with `ctx` acting as this process.
     ///
@@ -1448,10 +1473,11 @@ impl Process {
         let Some(block) = self.take_work(|work| work.rla_block.take()) else {
             return;
         };
-        if let Some(waiter) = self.persistent_terms.unblock_release(block)
-            && let Some(runtime) = self.runtime
-        {
-            crate::natives::code::resume_suspended(runtime, Pid::from_data(waiter));
+        if self.persistent_terms.unblock_release(block) {
+            let runtime = self
+                .runtime
+                .expect("a literal-release blocker belongs to a runtime process");
+            crate::natives::code::wakeup_literal_area_collector(runtime);
         }
     }
 
@@ -1582,4 +1608,17 @@ impl Process {
         }
         Ok(out_cnt)
     }
+}
+
+/// `erts_proc_sig_new_unlink_id` for a process sender: `c_p->uniq++`, skipping 0.
+// Port of erts/emulator/beam/erl_proc_sig_queue.h (erts_proc_sig_new_unlink_id), OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_proc_sig_new_unlink_id(uniq: &mut i64) -> u64 {
+    let mut id = *uniq as u64;
+    *uniq = uniq.wrapping_add(1);
+    if id == 0 {
+        id = *uniq as u64;
+        *uniq = uniq.wrapping_add(1);
+    }
+    id
 }

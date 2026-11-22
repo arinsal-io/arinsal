@@ -17,6 +17,7 @@ use raw::Entry;
 
 pub(crate) use raw::BifTimerYieldCursor;
 pub use raw::BifTimerYieldState;
+pub use raw::PortTimerReceiver;
 pub(crate) use raw::with_scheduler_timer_service;
 pub(crate) use raw::{BifTimerOwner, BifTimerTree};
 
@@ -498,8 +499,8 @@ pub(crate) enum TimerPayload<M> {
     Wake(Pid),
     /// Runtime callback owned by a process (erts `erts_start_timer_callback`).
     Callback(Pid, crate::TimerCallback<M>),
-    /// A port timer (`erts_set_port_timer`): the callback queues the port's timeout task.
-    Port(Box<dyn FnOnce() + Send>),
+    /// A port timeout's `ErtsTmrHead` carries its receiver pointer separately.
+    Port,
     /// The aux work timer (`start_aux_work_timer`): its callback is `aux_work_timeout`.
     AuxWorkTimeout,
 }
@@ -536,6 +537,12 @@ struct StartedTimeout<M> {
     index: u32,
     timed_out: bool,
     payload: TimerPayload<M>,
+    port_receiver: Option<PortTimerReceiver>,
+}
+
+pub(crate) struct TimerEvent<M> {
+    pub(crate) payload: TimerPayload<M>,
+    pub(crate) port_receiver: Option<PortTimerReceiver>,
 }
 
 impl<M: crate::SignalMessage> WheelData<M> {
@@ -546,6 +553,27 @@ impl<M: crate::SignalMessage> WheelData<M> {
         id: u64,
         deadline: u64,
         payload: TimerPayload<M>,
+    ) {
+        self.insert_with_port_receiver(tw, id, deadline, payload, None);
+    }
+
+    pub(crate) fn insert_port_on(
+        &mut self,
+        tw: &mut TimerWheel,
+        id: u64,
+        deadline: u64,
+        receiver: PortTimerReceiver,
+    ) {
+        self.insert_with_port_receiver(tw, id, deadline, TimerPayload::Port, Some(receiver));
+    }
+
+    fn insert_with_port_receiver(
+        &mut self,
+        tw: &mut TimerWheel,
+        id: u64,
+        deadline: u64,
+        payload: TimerPayload<M>,
+        port_receiver: Option<PortTimerReceiver>,
     ) {
         let index = match self.free_entries.pop() {
             Some(index) => index,
@@ -558,7 +586,7 @@ impl<M: crate::SignalMessage> WheelData<M> {
         let hlt = deadline.saturating_sub(self.now) >= TIMER_WHEEL_MSEC as u64;
         self.entries[index as usize]
             .as_mut()
-            .initialize(id, deadline, hlt, payload);
+            .initialize(id, deadline, hlt, payload, port_receiver);
         let id_node = self.id_index.insert_node(id);
         assert_eq!(self.id_index.node(id_node).head, NIL, "duplicate timer id");
         self.id_index.node_mut(id_node).head = index;
@@ -708,6 +736,7 @@ impl<M: crate::SignalMessage> WheelData<M> {
         let tree = self.id_index.find(id).expect("timer id index");
         self.id_index.delete(tree);
         entry.as_mut().clear_owner();
+        entry.as_mut().clear_port_receiver();
         self.free_entries.push(index);
     }
 
@@ -728,6 +757,7 @@ impl<M: crate::SignalMessage> WheelData<M> {
             index,
             timed_out,
             payload,
+            port_receiver: entry.as_mut().take_port_receiver(),
         }
     }
 
@@ -745,7 +775,7 @@ struct ServiceTimeoutContext<'a, M: crate::SignalMessage, F> {
 impl<M, F> TimeoutContext for ServiceTimeoutContext<'_, M, F>
 where
     M: crate::SignalMessage,
-    F: FnMut(u64, TimerPayload<M>, &mut TimerWheel, &mut WheelData<M>),
+    F: FnMut(u64, TimerEvent<M>, &mut TimerWheel, &mut WheelData<M>),
 {
     fn timeout(&mut self, _wheel: &mut TimerWheel, arg: *mut ()) {
         let index = arg.addr();
@@ -756,7 +786,15 @@ where
                 let timeout = self.data.timeout_start(index);
                 let index = timeout.index;
                 if timeout.timed_out {
-                    (self.fire)(timeout.id, timeout.payload, _wheel, self.data);
+                    (self.fire)(
+                        timeout.id,
+                        TimerEvent {
+                            payload: timeout.payload,
+                            port_receiver: timeout.port_receiver,
+                        },
+                        _wheel,
+                        self.data,
+                    );
                 }
                 self.data.timeout_finish(index);
             }
@@ -769,7 +807,15 @@ where
             let timeout = self.data.timeout_start(index);
             let index = timeout.index;
             if timeout.timed_out {
-                (self.fire)(timeout.id, timeout.payload, _wheel, self.data);
+                (self.fire)(
+                    timeout.id,
+                    TimerEvent {
+                        payload: timeout.payload,
+                        port_receiver: timeout.port_receiver,
+                    },
+                    _wheel,
+                    self.data,
+                );
             }
             self.data.timeout_finish(index);
         }
@@ -840,6 +886,13 @@ impl<M: crate::SignalMessage> Wheel<M> {
     // a timeout below ERTS_TIMER_WHEEL_MSEC goes into the wheel, a later one into the time tree.
     pub(crate) fn insert(&mut self, id: u64, deadline: u64, payload: TimerPayload<M>) {
         self.data.insert_on(&mut self.tw, id, deadline, payload);
+    }
+
+    /// Insert a port timer whose `Port *` receiver is stored in `ErtsTmrHead`.
+    // Port of erts/emulator/beam/erl_hl_timer.c (create_tw_timer, create_hl_timer), OTP-29.1.1.
+    pub(crate) fn insert_port(&mut self, id: u64, deadline: u64, receiver: PortTimerReceiver) {
+        self.data
+            .insert_port_on(&mut self.tw, id, deadline, receiver);
     }
 
     /// Inserts the timer's process-tree node under the receiver's BTM lock.
@@ -995,7 +1048,7 @@ impl<M: crate::SignalMessage> Wheel<M> {
     /// The callback order and yield points are therefore the wheel's own order and boundaries.
     pub(crate) fn bump_timers<F>(&mut self, now: u64, fire: &mut F)
     where
-        F: FnMut(u64, TimerPayload<M>, &mut TimerWheel, &mut WheelData<M>),
+        F: FnMut(u64, TimerEvent<M>, &mut TimerWheel, &mut WheelData<M>),
     {
         let Self { tw, data } = self;
         data.now = data.now.max(now);

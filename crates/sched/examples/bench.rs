@@ -1,5 +1,8 @@
 //! Release-mode dummy-task benchmarks: `cargo run -r -p arinsal-sched --example bench -- all`.
 
+#[path = "../tests/common/mod.rs"]
+pub mod common;
+
 use arinsal_sched::{Config, Pid, Scheduler, Task};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

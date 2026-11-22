@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use arinsal_sched::{DirtyJob, DirtyKind};
-use arinsal_term::Term;
 
 use crate::Process;
 
@@ -84,9 +83,10 @@ impl Process {
         // Port of erts/emulator/beam/beam_common.c (erts_dirty_process_main:
         // `BeamIsOpCode(*c_p->i, op_call_nif_WWW)` -> erts_call_dirty_nif), OTP-29.1.1.
         if crate::erl_nfunc_sched::i_is_call_nif(self) {
-            let job = crate::natives::nif::DirtyNifJob::new(self)?;
+            let job = crate::natives::nif::DirtyNifJob::new(self);
             return Some(Box::new(move |sproc: &mut Process| {
-                let result = job.run(&mut sproc.heap);
+                let result =
+                    crate::process::erts_dirty_sched_x_reg_array(|reg| job.run(sproc, reg));
                 DirtyDone::Nif(result)
             }));
         }
@@ -113,35 +113,19 @@ impl Process {
             return;
         };
         let (done, sproc) = *done;
-        let mut nif = None;
-        let mut bif = None;
         match done {
-            DirtyDone::Nif(result) => nif = Some(result),
-            DirtyDone::Bif(done) => bif = Some(done),
-        }
-        {
-            let mut roots: Vec<&mut Term> = Vec::new();
-            if let Some(done) = bif.as_mut() {
-                roots.extend(done.roots_mut());
+            DirtyDone::Nif(result) => {
+                crate::process::erts_dirty_sched_x_reg_array(|reg| {
+                    crate::natives::nif::erts_call_dirty_nif_finish(self, result, reg)
+                });
             }
-            match nif.as_mut() {
-                Some(
-                    crate::natives::nif::DirtyNifResult::Value(term)
-                    | crate::natives::nif::DirtyNifResult::Exception(term),
-                ) => roots.push(term),
-                Some(crate::natives::nif::DirtyNifResult::Rescheduled { reg, .. }) => {
-                    roots.extend(reg.iter_mut())
-                }
-                _ => {}
+            DirtyDone::Bif(done) => {
+                crate::process::erts_dirty_sched_x_reg_array(|reg| {
+                    crate::natives::bif::erts_call_dirty_bif_finish(self, done, reg)
+                });
             }
-            crate::erl_nfunc_sched::erts_flush_dirty_shadow_proc(esdp, sproc, self, &mut roots);
         }
-        if let Some(result) = nif {
-            crate::natives::nif::erts_call_dirty_nif_finish(self, result);
-        }
-        if let Some(done) = bif {
-            crate::natives::bif::erts_call_dirty_bif_finish(self, done);
-        }
+        crate::erl_nfunc_sched::erts_flush_dirty_shadow_proc(esdp, sproc, self);
         // Port of erts/emulator/beam/erl_process.c (erts_dirty_process_main: the process
         // returns to a normal run queue) and jit/arm/process_main.cpp:235-317 (schedule-in:
         // `br c_p->i`), OTP-29.1.1: the finish halves wrote the continuation into `c_p->i`

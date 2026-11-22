@@ -225,7 +225,7 @@ fn dist_spawn_request(
     ]);
     let me = ctx.pid();
     let leader = process.group_leader_pid(me);
-    let group_leader = match crate::dist::remote_pid_term(process, leader)? {
+    let group_leader = match crate::dist::remote_pid_term(&mut process.heap, leader)? {
         Some(remote) => remote,
         None => crate::dist::local_pid_term(leader),
     };

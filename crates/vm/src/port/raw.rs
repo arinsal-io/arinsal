@@ -16,6 +16,24 @@ use crate::Process;
 
 use super::PortDataBlock;
 
+/// Create an OTP-shaped port timer whose head retains the port receiver.
+// Port of erts/emulator/beam/erl_hl_timer.c (erts_set_port_timer), OTP-29.1.1.
+pub(super) fn start_port_timer(
+    runtime: &'static crate::process::Runtime,
+    ms: u64,
+    request: arinsal_drv::PortTimerRequest,
+) -> Option<u64> {
+    let scheduler = runtime.scheduler().ok()?;
+    let (port, epoch, owner) = request.into_parts();
+    // SAFETY: `PortTimerRequest` is made from the embedded `DriverPort` pointer and owns a
+    // `PortRef` to its enclosing port header; converting that owner preserves the allocation.
+    let receiver = unsafe { arinsal_sched::PortTimerReceiver::new(port, epoch, owner.into_run()) };
+    scheduler
+        .start_port_timer(ms, receiver)
+        .ok()
+        .map(arinsal_sched::TimerRef::to_bits)
+}
+
 /// `SET_CLOEXEC(fd)`: `fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC)`.
 // Port of erts/emulator/sys/unix/erl_child_setup.c (`SET_CLOEXEC`), OTP-29.1.1.
 pub(super) fn set_cloexec(fd: RawFd) -> io::Result<()> {

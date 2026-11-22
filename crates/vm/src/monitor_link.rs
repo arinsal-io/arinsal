@@ -2500,6 +2500,60 @@ impl MonLnkTree<Link> {
         })
     }
 
+    /// Port of erts/emulator/beam/erl_monitor_link.c (erts_link_internal_tree_lookup_create),
+    /// OTP-29.1.1: the link keyed by `other` and whether `create` had to build and insert it;
+    /// one tree walk when the link exists.
+    pub(crate) fn lookup_create(
+        &mut self,
+        other: u64,
+        create: impl FnOnce() -> Link,
+    ) -> (LinkMut<'_>, bool) {
+        if let Some(node) = self.lookup_node(other) {
+            return (
+                LinkMut {
+                    node,
+                    _link: PhantomData,
+                },
+                false,
+            );
+        }
+        let link = create();
+        let node = link.node;
+        self.insert(link);
+        (
+            LinkMut {
+                node,
+                _link: PhantomData,
+            },
+            true,
+        )
+    }
+
+    /// `erts_link_tree_lookup` then `erts_link_tree_delete` of the node it found: the link
+    /// keyed by `other` is deleted when `delete` accepts it, with one tree walk.
+    // Port of erts/emulator/beam/erl_monitor_link.c (erts_link_tree_lookup,
+    // erts_link_tree_delete), OTP-29.1.1, as used by erl_proc_sig_queue.c
+    // (handle_unlink / handle_unlink_ack).
+    pub(crate) fn delete_if(
+        &mut self,
+        other: u64,
+        delete: impl FnOnce(LinkRef<'_>) -> bool,
+    ) -> Option<Link> {
+        let node = self.lookup_node(other)?;
+        if !delete(LinkRef {
+            node,
+            _link: PhantomData,
+        }) {
+            return None;
+        }
+        self.delete_node(node);
+        set_node_flags(node, node_flags(node) & !node_flag::IN_TABLE);
+        Some(Link::from_node(ContainedNode {
+            node,
+            _handle: PhantomData,
+        }))
+    }
+
     /// `erts_link_tree_lookup` of an external pid key.
     pub(crate) fn get_external(&self, pid: &ExternalPid) -> Option<LinkRef<'_>> {
         self.lookup_node(external_key(pid)).map(|node| LinkRef {

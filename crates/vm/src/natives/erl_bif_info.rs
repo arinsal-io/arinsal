@@ -97,55 +97,34 @@ pub(crate) extern "C" fn is_process_alive_1(c_p: *mut ProcessHeader, reg: *mut u
         return 0;
     };
     let [arg] = crate::bif_table::bif_args::<1>(reg);
-    if let Some(pid) = Pid::from_term(arg) {
+    if Pid::from_term(arg).is_some() {
         if arg.tagged_word() == process.heap.abi.self_pid {
             return crate::native_hooks::raw(Term::atom(atoms::TRUE));
         }
-        let Some(scheduler) = process
-            .runtime
-            .as_ref()
-            .and_then(|runtime| runtime.scheduler_if_started())
-        else {
-            return bif_badarg(c_p);
-        };
         // erts_proc_lookup_raw, then `rp->state`: an exiting process or one with signals in
         // its queue traps to `is_process_alive_trap`, which orders the answer after them.
-        let found = if process.on_normal_scheduler() {
-            scheduler.is_quiet_word(arg.tagged_word())
-        } else {
-            scheduler.is_quiet(pid)
-        };
+        let found = arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+            esdp.is_quiet_word(arg.tagged_word())
+        })
+        .flatten();
         let result = match found {
             None => atoms::FALSE,
             Some(true) => atoms::TRUE,
-            Some(false) => return bif_ret(c_p, i, Err(alive_trap(process, arg))),
+            Some(false) => return alive_trap_return(c_p, i, process, arg),
         };
         // ERTS_PROC_HAS_INCOMING_SIGNALS(BIF_P): signals from the inspected process to us must
         // be handled before the answer.
         // Port of erts/emulator/beam/erl_bif_info.c:4096-4102
         // (`ERTS_BIF_HANDLE_SIGNALS_FROM_RETURN`), OTP-29.1.1.
-        let incoming = match process.signal_probe() {
-            Some(probe) => probe.has_incoming_signals(),
-            None => process.self_pid().is_some_and(|me| {
-                scheduler
-                    .with_proc_state(me, |state| {
-                        state.load(std::sync::atomic::Ordering::Acquire)
-                            & (arinsal_sched::psflg::SIG_Q | arinsal_sched::psflg::SIG_IN_Q)
-                            != 0
-                    })
-                    .unwrap_or(false)
-            }),
-        };
+        let incoming = process
+            .heap
+            .abi
+            .state
+            .load(std::sync::atomic::Ordering::Acquire)
+            & (arinsal_sched::psflg::SIG_Q | arinsal_sched::psflg::SIG_IN_Q)
+            != 0;
         if incoming {
-            return bif_ret(
-                c_p,
-                i,
-                Err(crate::natives::sys::handle_signals_from_return(
-                    process,
-                    arg,
-                    Term::atom(result),
-                )),
-            );
+            return handle_alive_signals_return(c_p, i, process, arg, Term::atom(result));
         }
         return crate::native_hooks::raw(Term::atom(result));
     }
@@ -156,6 +135,32 @@ pub(crate) extern "C" fn is_process_alive_1(c_p: *mut ProcessHeader, reg: *mut u
         return crate::native_hooks::raw(Term::atom(atoms::FALSE));
     }
     bif_badarg(c_p)
+}
+
+#[cold]
+#[inline(never)]
+// Port of erts/emulator/beam/erl_bif_info.c (is_process_alive_trap), OTP-29.1.1.
+fn alive_trap_return(c_p: *mut ProcessHeader, i: u64, process: &mut Process, pid: Term) -> u64 {
+    bif_ret(c_p, i, Err(alive_trap(process, pid)))
+}
+
+#[cold]
+#[inline(never)]
+// Port of erts/emulator/beam/erl_bif_info.c (ERTS_BIF_HANDLE_SIGNALS_FROM_RETURN), OTP-29.1.1.
+fn handle_alive_signals_return(
+    c_p: *mut ProcessHeader,
+    i: u64,
+    process: &mut Process,
+    pid: Term,
+    result: Term,
+) -> u64 {
+    bif_ret(
+        c_p,
+        i,
+        Err(crate::natives::sys::handle_signals_from_return(
+            process, pid, result,
+        )),
+    )
 }
 
 /// `BIF_TRAP1(is_process_alive_trap, BIF_P, BIF_ARG_1)`.

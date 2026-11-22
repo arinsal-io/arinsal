@@ -10,6 +10,7 @@ use std::cell::UnsafeCell;
 use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
 
 use parking_lot::Mutex;
@@ -19,6 +20,145 @@ use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use crate::{ErasedProcRef, ProcBtm, ProcRef, SignalMessage, Task, twheel::TWheelTimer};
 
 use super::TimerPayload;
+
+const ERTS_TMR_ROFLG_PORT: u32 = 1 << 16;
+
+#[repr(C)]
+union TimerData {
+    arg: usize,
+    next: *mut (),
+}
+
+#[repr(C)]
+union TimerReceiver {
+    proc: *mut (),
+    port: *mut (),
+    name: u64,
+    callback: Option<unsafe extern "Rust" fn(*mut ())>,
+}
+
+/// The `ErtsTmrHead` prefix shared by wheel and high-level timers.
+#[repr(C)]
+pub(super) struct TimerHead {
+    roflgs: Cell<u32>,
+    refc: AtomicU32,
+    u: TimerData,
+    receiver: TimerReceiver,
+}
+
+impl TimerHead {
+    fn new() -> Self {
+        Self {
+            roflgs: Cell::new(0),
+            refc: AtomicU32::new(0),
+            u: TimerData { arg: 0 },
+            receiver: TimerReceiver {
+                port: std::ptr::null_mut(),
+            },
+        }
+    }
+
+    fn set_port(&mut self, port: *mut (), epoch: u64) {
+        self.roflgs.set(ERTS_TMR_ROFLG_PORT);
+        self.u = TimerData {
+            arg: epoch as usize,
+        };
+        self.receiver = TimerReceiver { port };
+    }
+
+    fn take_port(&self, owner: &mut Option<Arc<dyn crate::RunPort>>) -> Option<PortTimerReceiver> {
+        if self.roflgs.get() & ERTS_TMR_ROFLG_PORT == 0 {
+            return None;
+        }
+        // SAFETY: `set_port` initializes the active union members before publishing the flag;
+        // this scheduler thread owns the timer entry while taking the receiver.
+        let port = unsafe { self.receiver.port };
+        // SAFETY: `set_port` initialized `arg` for every port timer.
+        let epoch = unsafe { self.u.arg as u64 };
+        self.roflgs.set(0);
+        let owner = owner
+            .take()
+            .expect("a port timer head retains its receiver");
+        Some(PortTimerReceiver::from_head_parts(port, epoch, owner))
+    }
+
+    fn clear_port(&self, owner: &mut Option<Arc<dyn crate::RunPort>>) {
+        self.roflgs.set(0);
+        *owner = None;
+    }
+
+    fn set_reference_count(&self, references: u32) {
+        self.refc.store(references, Ordering::Relaxed);
+    }
+
+    fn retain_reference(&self) {
+        self.refc.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn release_reference(&self) -> bool {
+        let previous = self.refc.fetch_sub(1, Ordering::Release);
+        assert!(previous > 0, "timer reference underflow");
+        if previous == 1 {
+            fence(Ordering::Acquire);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn references(&self) -> u32 {
+        self.refc.load(Ordering::Acquire)
+    }
+}
+
+/// The `Port *` receiver of an OTP port timer, retained through the owning run-queue port.
+pub struct PortTimerReceiver {
+    port: NonNull<()>,
+    epoch: u64,
+    owner: Arc<dyn crate::RunPort>,
+}
+
+// SAFETY: the owner keeps the pointed-to port allocation alive; the timeout callback is
+// serialized by that port's task queue and may run on any scheduler.
+unsafe impl Send for PortTimerReceiver {}
+
+impl PortTimerReceiver {
+    /// Build an OTP-shaped port timer receiver.
+    ///
+    /// # Safety
+    /// `port` must point to the port represented by `owner` and remain valid while `owner` is
+    /// held. `erts_port_timeout_proc` must accept this port header and `epoch`.
+    pub unsafe fn new(port: *mut (), epoch: u64, owner: Arc<dyn crate::RunPort>) -> Self {
+        Self {
+            port: NonNull::new(port).expect("a port timer has a port receiver"),
+            epoch,
+            owner,
+        }
+    }
+
+    fn into_parts(self) -> (NonNull<()>, u64, Arc<dyn crate::RunPort>) {
+        (self.port, self.epoch, self.owner)
+    }
+
+    fn from_head_parts(port: *mut (), epoch: u64, owner: Arc<dyn crate::RunPort>) -> Self {
+        Self {
+            port: NonNull::new(port).expect("a port timer head has a receiver"),
+            epoch,
+            owner,
+        }
+    }
+
+    pub(crate) fn timeout(self) {
+        unsafe extern "Rust" {
+            fn erts_port_timeout_proc(port: *mut (), epoch: u64);
+        }
+
+        // SAFETY: construction requires the exact live port header and the retained owner keeps
+        // it alive through the callback. OTP's port_timeout_proc schedules its timeout task.
+        unsafe { erts_port_timeout_proc(self.port.as_ptr(), self.epoch) };
+        drop(self.owner);
+    }
+}
 
 /// Accesses the timer service embedded in its scheduler data.
 ///
@@ -234,8 +374,44 @@ impl<M: SignalMessage> BifTimerNode<M> {
     }
 }
 
+#[cfg(test)]
+mod port_timer_receiver_tests {
+    use super::PortTimerReceiver;
+    use crate::{PortExecution, PortRunQueue, RunPort};
+    use std::sync::Arc;
+
+    struct TestPort(PortRunQueue);
+
+    impl RunPort for TestPort {
+        fn run_queue(&self) -> &PortRunQueue {
+            &self.0
+        }
+
+        fn execute(&self, _scheduler_id: usize) -> PortExecution {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn timeout_calls_the_fixed_erts_port_symbol() {
+        crate::timer_test_support::reset_port_timeout();
+        let port = Arc::new(TestPort(PortRunQueue::new(0)));
+        let pointer = Arc::as_ptr(&port).cast_mut().cast::<()>();
+        // SAFETY: the test symbol records the pointer without dereferencing it, and `port`
+        // remains strongly owned until after `timeout` returns.
+        let receiver = unsafe { PortTimerReceiver::new(pointer, 73, port) };
+        receiver.timeout();
+        similar_asserts::assert_eq!(
+            crate::timer_test_support::port_timeout(),
+            (pointer.addr(), 73)
+        );
+    }
+}
+
 /// One pinned timer allocation with distinct wheel and process-tree references.
+#[repr(C)]
 pub(super) struct Entry<M: SignalMessage> {
+    head: TimerHead,
     tw: TWheelTimer,
     id: Cell<u64>,
     deadline: Cell<u64>,
@@ -245,8 +421,8 @@ pub(super) struct Entry<M: SignalMessage> {
     tree_next: Cell<u32>,
     bif_node: BifTimerNode<M>,
     payload: UnsafeCell<Option<TimerPayload<M>>>,
+    port_owner: Option<Arc<dyn crate::RunPort>>,
     triggered: Cell<bool>,
-    references: AtomicU32,
     _pinned: PhantomPinned,
 }
 
@@ -257,6 +433,7 @@ unsafe impl<M: SignalMessage> Send for Entry<M> {}
 impl<M: SignalMessage> Entry<M> {
     pub(super) fn new() -> Pin<Box<Self>> {
         Box::pin(Self {
+            head: TimerHead::new(),
             tw: TWheelTimer::new(),
             id: Cell::new(0),
             deadline: Cell::new(0),
@@ -266,8 +443,8 @@ impl<M: SignalMessage> Entry<M> {
             tree_next: Cell::new(u32::MAX),
             bif_node: BifTimerNode::empty(0, 0),
             payload: UnsafeCell::new(None),
+            port_owner: None,
             triggered: Cell::new(false),
-            references: AtomicU32::new(0),
             _pinned: PhantomPinned,
         })
     }
@@ -278,6 +455,7 @@ impl<M: SignalMessage> Entry<M> {
         deadline: u64,
         hlt: bool,
         payload: TimerPayload<M>,
+        port_receiver: Option<PortTimerReceiver>,
     ) {
         // SAFETY: only Cell values and the movable payload are changed; pinned nodes stay put.
         let this = unsafe { self.get_unchecked_mut() };
@@ -288,9 +466,28 @@ impl<M: SignalMessage> Entry<M> {
         this.tree_prev.set(u32::MAX);
         this.tree_next.set(u32::MAX);
         this.triggered.set(false);
-        this.references.store(1, Ordering::Relaxed);
+        this.head.roflgs.set(0);
+        this.head.set_reference_count(1);
+        this.port_owner = None;
+        if let Some(receiver) = port_receiver {
+            let (port, epoch, owner) = receiver.into_parts();
+            this.head.set_port(port.as_ptr(), epoch);
+            this.port_owner = Some(owner);
+        }
         *this.payload.get_mut() = Some(payload);
         this.bif_node.reset(id, 0);
+    }
+
+    pub(super) fn take_port_receiver(self: Pin<&mut Self>) -> Option<PortTimerReceiver> {
+        // SAFETY: only the owning wheel takes the receiver while mutably borrowing its entry.
+        let this = unsafe { self.get_unchecked_mut() };
+        this.head.take_port(&mut this.port_owner)
+    }
+
+    pub(super) fn clear_port_receiver(self: Pin<&mut Self>) {
+        // SAFETY: only the owning wheel retires or reinitializes this entry.
+        let this = unsafe { self.get_unchecked_mut() };
+        this.head.clear_port(&mut this.port_owner);
     }
 
     pub(super) fn id(&self) -> u64 {
@@ -369,7 +566,7 @@ impl<M: SignalMessage> Entry<M> {
         unsafe { self.get_unchecked_mut().payload.get_mut().take() }
     }
     pub(super) fn retain_bif_reference(&self) {
-        self.references.fetch_add(1, Ordering::Relaxed);
+        self.head.retain_reference();
     }
 
     pub(super) fn release_wheel_reference(&self) -> bool {
@@ -377,18 +574,11 @@ impl<M: SignalMessage> Entry<M> {
     }
 
     fn release_reference(&self) -> bool {
-        let previous = self.references.fetch_sub(1, Ordering::Release);
-        assert!(previous > 0, "timer reference underflow");
-        if previous == 1 {
-            fence(Ordering::Acquire);
-            true
-        } else {
-            false
-        }
+        self.head.release_reference()
     }
 
     pub(super) fn references(&self) -> u32 {
-        self.references.load(Ordering::Acquire)
+        self.head.references()
     }
 
     pub(super) fn wheel_active(self: Pin<&Self>) -> bool {
@@ -416,6 +606,14 @@ impl<M: SignalMessage> BifTimerNode<M> {
         self.left = std::ptr::null_mut();
         self.right = std::ptr::null_mut();
     }
+}
+
+/// What [`BifTimerTree::access_remote`] found for a timer in the caller's own tree.
+pub(crate) struct RemoteBtmAccess {
+    /// `access_btm`'s result: the time left, `None` for -1 (not active, or the cancel lost).
+    pub(crate) time_left: Option<u64>,
+    /// A won cancel of a timer on another wheel: `(id, worker)` for `queue_canceled_timer`.
+    pub(crate) queue: Option<(u64, usize)>,
 }
 
 /// `Process.bif_timers`, protected by `ERTS_PROC_LOCK_BTM`.
@@ -626,6 +824,11 @@ impl<M: SignalMessage> BifTimerTree<M> {
         // using erl_rbtree.h, OTP-29.1.1.
         // SAFETY: the caller owns a pinned timer node for the duration of removal.
         let node = unsafe { Pin::get_unchecked_mut(node) as *mut BifTimerNode<M> };
+        self.delete(node);
+    }
+
+    /// `proc_btm_rbt_delete` of a linked node; the node stays pinned in its timer allocation.
+    fn delete(&mut self, node: *mut BifTimerNode<M>) {
         let mut moved = node;
         let mut moved_red = is_red(moved);
         let child;
@@ -669,6 +872,69 @@ impl<M: SignalMessage> BifTimerTree<M> {
         set_red(node, false);
     }
 
+    /// `proc_btm_rbt_lookup(c_p->bif_timers, trefn)`.
+    // Port of erts/emulator/beam/erl_rbtree.h (rbt_lookup) as erl_hl_timer.c instantiates it
+    // for proc_btm, OTP-29.1.1.
+    fn lookup(&self, key: u64) -> Option<*mut BifTimerNode<M>> {
+        let key = ref_words(key);
+        let mut x = self.root;
+        while !x.is_null() {
+            let x_key = node_key(x);
+            if x_key == key {
+                return Some(x);
+            }
+            x = if refn_is_lt(key, x_key) {
+                left(x)
+            } else {
+                right(x)
+            };
+        }
+        None
+    }
+
+    /// The caller's half of `try_access_sched_remote_btm`, under the caller's BTM lock: the
+    /// timer aimed at the caller is looked up in its own tree and read or canceled in place
+    /// (`access_btm`), whichever scheduler's wheel holds it. `None` when the tree does not hold
+    /// it (a request to the owning scheduler is needed); otherwise the time left (`None` for
+    /// -1) and, for a cancel that won, the `(id, worker)` to put on the owner's canceled-timer
+    /// queue (`queue_canceled_timer`).
+    // Port of erts/emulator/beam/erl_hl_timer.c (try_access_sched_remote_btm, access_btm,
+    // cancel_bif_timer, get_time_left), OTP-29.1.1.
+    pub(crate) fn access_remote(
+        &mut self,
+        key: u64,
+        cancel: bool,
+        now: u64,
+    ) -> Option<RemoteBtmAccess> {
+        let x = self.lookup(key)?;
+        let node = node_ref(x);
+        // `timeout` is set before the node is linked and never changes while it is.
+        let time_left = node.timer_entry().deadline().saturating_sub(now);
+        if !cancel {
+            return Some(RemoteBtmAccess {
+                time_left: node.is_active().then_some(time_left),
+                queue: None,
+            });
+        }
+        // cancel_bif_timer: the state CAS decides between this cancel and the timeout.
+        if !node.cancel() {
+            return Some(RemoteBtmAccess {
+                time_left: None,
+                queue: None,
+            });
+        }
+        self.delete(x);
+        // `tmr->btm.proc_tree.parent = ERTS_HLT_PFIELD_NOT_IN_TABLE`.
+        set_parent(x, BTM_NOT_IN_TREE as *mut BifTimerNode<M>);
+        let _ = node.release_timer_btm_reference();
+        let id = ref_key(node.key, node.worker & REF_KEY_FLAG != 0);
+        let worker = (node.worker & !REF_KEY_FLAG) as usize;
+        Some(RemoteBtmAccess {
+            time_left: Some(time_left),
+            queue: Some((id, worker)),
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn entries(&self) -> Vec<(u64, usize)> {
         let mut result = Vec::new();
@@ -693,8 +959,7 @@ impl<M: SignalMessage> BifTimerTree<M> {
                 continue;
             }
             loop {
-                // SAFETY: `node` is reachable from the live root under the process BTM lock.
-                let entry = unsafe { &*node };
+                let entry = node_ref(node);
                 op(
                     ref_key(entry.key, entry.worker & REF_KEY_FLAG != 0),
                     (entry.worker & !REF_KEY_FLAG) as usize,
@@ -886,8 +1151,14 @@ fn minimum<M: SignalMessage>(mut node: *mut BifTimerNode<M>) -> *mut BifTimerNod
 
 // Port of erts/emulator/beam/erl_rbtree.h (proc_btm_rbt_insert/delete), OTP-29.1.1.
 fn node_key<M: SignalMessage>(node: *mut BifTimerNode<M>) -> [u32; 3] {
-    // SAFETY: callers pass a non-null node held by a live timer or the process tree.
-    unsafe { (*node).key }
+    node_ref(node).key
+}
+
+/// A linked node of the process tree, read under its BTM lock.
+fn node_ref<'a, M: SignalMessage>(node: *mut BifTimerNode<M>) -> &'a BifTimerNode<M> {
+    // SAFETY: callers pass a non-null node held by a live timer or reachable from the root of
+    // a process tree whose BTM lock they hold; the tree reference keeps its timer allocated.
+    unsafe { &*node }
 }
 
 // Port of erts/emulator/beam/erl_hl_timer.c:319-337 (refn_is_lt/refn_is_eq), OTP-29.1.1.
@@ -1098,6 +1369,7 @@ mod tests {
             100,
             false,
             TimerPayload::Message(crate::Pid::new(3, 1), 1, false),
+            None,
         );
         entry.as_ref().get_ref().retain_bif_reference();
 

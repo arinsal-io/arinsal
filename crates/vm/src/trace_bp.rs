@@ -47,6 +47,7 @@ pub(crate) struct TracePatternFlags {
 }
 
 /// A function matched by a trace pattern (erts BpFunction).
+#[derive(Clone)]
 pub(crate) struct BpFunction {
     pub(crate) module: String,
     pub(crate) function: String,
@@ -739,6 +740,51 @@ pub(crate) fn consolidate_staged_runtime(
     consolidate_staged_node(&runtime.breakpoints, functions);
 }
 
+/// Clear one session's staged breakpoints from every function that currently owns them.
+// Port of erts/emulator/beam/erl_bif_trace.c:2740-2778 (prepare_clear_all_trace_pattern), OTP-29.1.1.
+pub(crate) fn stage_clear_session(
+    process: &Process,
+    session: u64,
+    functions: &[BpFunction],
+) -> Vec<BpFunction> {
+    stage_clear_session_node(bp_node(process), session, functions)
+}
+
+/// [`stage_clear_session`] from `trace_session_destroy_aux` after aux permission is seized.
+pub(crate) fn stage_clear_session_runtime(
+    runtime: &crate::process::Runtime,
+    session: u64,
+    functions: &[BpFunction],
+) -> Vec<BpFunction> {
+    stage_clear_session_node(&runtime.breakpoints, session, functions)
+}
+
+fn stage_clear_session_node(
+    node: &BpNode,
+    session: u64,
+    functions: &[BpFunction],
+) -> Vec<BpFunction> {
+    let runtime = node_id(node);
+    let (active, staging) = (node.active_bp_ix(), node.staging_bp_ix());
+    let tag = (runtime, session);
+    let _permission = node.lock();
+    let mut cleared = Vec::new();
+    for function in functions {
+        let cell = function_cell(&function.module, &function.function, function.arity);
+        let owned = cell.read().iter().any(|bp| {
+            bp.runtime == runtime
+                && bp.session == session
+                && (bp.data[active].flags != 0 || bp.data[staging].flags != 0)
+        });
+        if !owned {
+            continue;
+        }
+        cell.write(node, |bps| clear_function_break(staging, bps, tag, BPF_ALL));
+        cleared.push(function.clone());
+    }
+    cleared
+}
+
 fn consolidate_staged_node(node: &BpNode, functions: &[BpFunction]) {
     let _permission = node.lock();
     let runtime = node_id(node);
@@ -801,7 +847,7 @@ pub(crate) enum FinishStage {
 pub(crate) struct TraceFinish {
     /// `finish_bp.barrier` of erl_bif_trace.c.
     pub(crate) barrier: crate::code_ix::ErtsCodeBarrier,
-    pub(crate) resume_pid: arinsal_sched::Pid,
+    pub(crate) resume_pid: Option<arinsal_sched::Pid>,
     /// `trace_info_trap_destructor` sets its active marker false when the caller exits.
     pub(crate) caller_exiting: bool,
     pub(crate) functions: Vec<BpFunction>,
@@ -815,6 +861,10 @@ pub(crate) struct TraceFinish {
     /// The BIF result once every stage ran; `None` when the BIF builds it again
     /// (bif_trace_info_finish_trap).
     pub(crate) result: Option<i64>,
+    /// Non-integer BIF result for `ERTS_BIF_YIELD_RETURN`.
+    pub(crate) result_term: Option<crate::Term>,
+    /// Session whose destructor or destroy BIF owns this finisher.
+    pub(crate) destroy_session: Option<Arc<crate::trace::ErtsTraceSession>>,
 }
 
 impl TraceFinish {
@@ -831,7 +881,7 @@ impl TraceFinish {
         ]);
         TraceFinish {
             barrier: crate::code_ix::ErtsCodeBarrier::new(),
-            resume_pid: arinsal_sched::Pid::from_data(0),
+            resume_pid: None,
             caller_exiting: false,
             functions,
             stages,
@@ -841,6 +891,8 @@ impl TraceFinish {
             timem_time: None,
             timem_memory: None,
             result: Some(result),
+            result_term: None,
+            destroy_session: None,
         }
     }
 
@@ -848,7 +900,7 @@ impl TraceFinish {
     pub(crate) fn wait(barriers: usize, result: Option<i64>) -> Self {
         TraceFinish {
             barrier: crate::code_ix::ErtsCodeBarrier::new(),
-            resume_pid: arinsal_sched::Pid::from_data(0),
+            resume_pid: None,
             caller_exiting: false,
             functions: Vec::new(),
             stages: std::iter::repeat_n(FinishStage::Wait, barriers.saturating_sub(1)).collect(),
@@ -858,6 +910,8 @@ impl TraceFinish {
             timem_time: None,
             timem_memory: None,
             result,
+            result_term: None,
+            destroy_session: None,
         }
     }
 
@@ -865,7 +919,7 @@ impl TraceFinish {
     pub(crate) fn timem(function: BpFunction, session: u64) -> Self {
         TraceFinish {
             barrier: crate::code_ix::ErtsCodeBarrier::new(),
-            resume_pid: arinsal_sched::Pid::from_data(0),
+            resume_pid: None,
             caller_exiting: false,
             functions: vec![function],
             stages: [
@@ -880,6 +934,36 @@ impl TraceFinish {
             timem_time: None,
             timem_memory: None,
             result: None,
+            result_term: None,
+            destroy_session: None,
+        }
+    }
+
+    /// The breakpoint clear and post-barrier cleaner publication of session destruction.
+    // Port of erts/emulator/beam/erl_bif_trace.c (trace_session_destroy / smp_bp_finisher), OTP-29.1.1.
+    pub(crate) fn destroy_session(
+        functions: Vec<BpFunction>,
+        session: Arc<crate::trace::ErtsTraceSession>,
+    ) -> Self {
+        Self {
+            barrier: crate::code_ix::ErtsCodeBarrier::new(),
+            resume_pid: None,
+            caller_exiting: false,
+            functions,
+            stages: [
+                FinishStage::Commit,
+                FinishStage::Uninstall,
+                FinishStage::Consolidate,
+            ]
+            .into(),
+            timem_session: None,
+            timem_time_base: None,
+            timem_memory_base: None,
+            timem_time: None,
+            timem_memory: None,
+            result: None,
+            result_term: None,
+            destroy_session: Some(session),
         }
     }
 }
@@ -1036,33 +1120,6 @@ pub(crate) fn stage_trace_pattern(
             }
         });
     }
-}
-
-/// Remove all breakpoints owned by a destroyed trace session.
-// Port of erts/emulator/beam/erl_bif_trace.c:2727-2760 (prepare_clear_all_trace_pattern) and
-// 1352-1375, OTP-29.1.1.
-pub(crate) fn clear_session(process: &Process, session: u64) {
-    clear_session_node(bp_node(process), session);
-}
-
-/// [`clear_session`] for the node that created the session.
-pub(crate) fn clear_session_node(node: &BpNode, session: u64) {
-    let runtime = node_id(node);
-    if node.has_entries() {
-        let _permission = node.lock();
-        // Port of erts/emulator/beam/erl_bif_trace.c (erts_bp_match_functions over all code):
-        // a destroyed session is cleared from every function.
-        for cell in all_cells() {
-            let owned = |g: &GenericBp| g.runtime == runtime && g.session == session;
-            if cell.read().iter().any(owned) {
-                cell.write(node, |bps| bps.retain(|g| !owned(g)));
-            }
-        }
-    }
-    on_load_patterns()
-        .lock()
-        .unwrap()
-        .remove(&(runtime, session));
 }
 
 /// The active breakpoint data of one session in a function that is called.
@@ -1647,16 +1704,12 @@ pub(crate) fn runtime_id(process: &Process) -> usize {
 // after the owning VM runtime has been dropped.
 impl Drop for crate::process::Runtime {
     fn drop(&mut self) {
-        crate::trace::clear_runtime(self as *const Self as usize);
+        crate::trace::clear_runtime(self);
         clear_scope(node_id(&self.breakpoints));
     }
 }
 
 fn clear_scope(runtime: usize) {
-    on_load_patterns()
-        .lock()
-        .unwrap()
-        .retain(|(scope, _), _| *scope != runtime);
     registrations()
         .lock()
         .unwrap()
@@ -1684,11 +1737,6 @@ pub(crate) struct OnLoadPattern {
     pub meta_tracer: crate::trace::Tracer,
 }
 
-fn on_load_patterns() -> &'static Mutex<HashMap<(usize, u64), OnLoadPattern>> {
-    static ON_LOAD: OnceLock<Mutex<HashMap<(usize, u64), OnLoadPattern>>> = OnceLock::new();
-    ON_LOAD.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// Apply `trace_pattern(on_load, ...)` to a session.
 pub(crate) fn change_on_load(
     process: &Process,
@@ -1698,8 +1746,10 @@ pub(crate) fn change_on_load(
     match_spec: Option<OwnedTerm>,
     meta_tracer: &crate::trace::Tracer,
 ) {
-    let mut map = on_load_patterns().lock().unwrap();
-    let s = map.entry((runtime_id(process), session)).or_default();
+    let Some(session) = crate::trace::session_object_for_process(process, session) else {
+        return;
+    };
+    let mut s = session.on_load.write().unwrap();
     if flags.local || !flags.breakpoint {
         s.match_spec = match_spec.clone();
     }
@@ -1759,23 +1809,19 @@ pub(crate) fn change_on_load(
 }
 
 pub(crate) fn on_load_pattern(process: &Process, session: u64) -> Option<OnLoadPattern> {
-    on_load_patterns()
-        .lock()
-        .unwrap()
-        .get(&(runtime_id(process), session))
-        .filter(|pattern| pattern.is_on)
-        .cloned()
+    let session = crate::trace::session_object_for_process(process, session)?;
+    let pattern = session.on_load.read().unwrap().clone();
+    pattern.is_on.then_some(pattern)
 }
 
 /// The on_load patterns of all sessions of this runtime.
 pub(crate) fn on_load_patterns_of(process: &Process) -> Vec<(u64, OnLoadPattern)> {
-    let runtime = runtime_id(process);
-    on_load_patterns()
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|((owner, _), pattern)| *owner == runtime && pattern.is_on)
-        .map(|((_, session), pattern)| (*session, pattern.clone()))
+    crate::trace::sessions_for_process(process)
+        .into_iter()
+        .filter_map(|session| {
+            let pattern = session.on_load.read().unwrap().clone();
+            pattern.is_on.then_some((session.key(), pattern))
+        })
         .collect()
 }
 

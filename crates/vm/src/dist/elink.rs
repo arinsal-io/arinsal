@@ -110,8 +110,8 @@ pub(crate) fn external_pid_owned(pid: ExternalPid) -> Option<OwnedTerm> {
 }
 
 /// The external pid term on a process heap (erts copies it out of the signal's fragment).
-pub(crate) fn external_pid_term(
-    heap: &mut arinsal_term::ProcessHeap,
+pub(crate) fn external_pid_term<H: arinsal_term::HeapAlloc>(
+    heap: &mut H,
     pid: ExternalPid,
 ) -> Result<Term, crate::VmError> {
     let owned = external_pid_owned(pid).ok_or_else(badarg)?;

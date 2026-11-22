@@ -18,7 +18,13 @@ pub(crate) extern "C" fn erts_trace_cleaner_check_0(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_process(c_p, reg, i, |_, []| Ok(Term::atom(atoms::FALSE)))
+    crate::natives::bif::bif_process(c_p, reg, i, |process, []| {
+        Ok(Term::atom(if crate::trace::trace_cleaner_check(process) {
+            atoms::TRUE
+        } else {
+            atoms::FALSE
+        }))
+    })
 }
 
 /// `erts_trace_cleaner:send_trace_clean_signal/1`.
@@ -29,8 +35,8 @@ pub(crate) extern "C" fn erts_trace_cleaner_send_trace_clean_signal_1(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_process(c_p, reg, i, |process, [to]| {
-        crate::signals::trace_cleaner_send(process, to)
+    crate::natives::bif::bif_sched(c_p, reg, i, |_, process, ctx, [to]| {
+        crate::signals::trace_cleaner_send(process, ctx, to)
     })
 }
 
@@ -63,20 +69,10 @@ pub(crate) extern "C" fn erts_internal_trace_session_destroy_1(
             ctx,
             bif,
             &[session_term],
-            |vm, process, _| {
-                let session = crate::natives::proc::trace_session_id(process, session_term)
+            |vm, process, ctx| {
+                let session = crate::natives::proc::trace_session_object(process, session_term)
                     .ok_or_else(badarg)?;
-                let destroyed = crate::trace::destroy_session(process, session);
-                if destroyed {
-                    crate::natives::erts_debug::session_destroyed(process, session_term);
-                    crate::trace_bp::clear_session(process, session);
-                    vm.refresh_all_trace_breakpoints(process);
-                }
-                Ok(Term::atom(if destroyed {
-                    atoms::TRUE
-                } else {
-                    atoms::FALSE
-                }))
+                crate::natives::proc::trace_session_destroy(vm, process, ctx, session)
             },
         )
     })

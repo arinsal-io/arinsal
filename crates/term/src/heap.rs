@@ -28,7 +28,9 @@ use std::sync::atomic::AtomicU32;
 /// `p->abandoned_heap != NULL`, and the block carries the same fact in the low bit of its
 /// pointer ([`IN_HEAP_FRAG`]) because it frees itself.
 pub(crate) struct WordBlock {
-    ptr: *mut u64,
+    pub(crate) ptr: *mut u64,
+    /// `false` only while a dirty shadow process has this process's heap fields cached.
+    pub(crate) borrowed: bool,
 }
 
 /// [`WordBlock`] pointer bit: the words are the `mem` of a heap fragment.
@@ -80,6 +82,7 @@ impl WordBlock {
         Self {
             ptr: AllocBlock::detach_heap(allocation_type, words)
                 .expect("ERTS heap block allocation failed"),
+            borrowed: false,
         }
     }
 
@@ -88,6 +91,7 @@ impl WordBlock {
         Self {
             ptr: AllocBlock::detach_heap_at(ix, allocation_type, words)
                 .expect("ERTS heap block allocation failed"),
+            borrowed: false,
         }
     }
 
@@ -109,6 +113,16 @@ impl WordBlock {
         let frag = crate::raw::heap_frag::HeapFrag::new_message_buffer(words + 1, 0);
         Self {
             ptr: (frag.mem() as usize | IN_HEAP_FRAG) as *mut u64,
+            borrowed: false,
+        }
+    }
+
+    /// Cache the same heap allocation in the dirty shadow process without taking ownership.
+    // Port of erts/emulator/beam/erl_nfunc_sched.h (erts_cache_dirty_shadow_proc), OTP-29.1.1.
+    fn borrow(&self) -> Self {
+        Self {
+            ptr: self.ptr,
+            borrowed: true,
         }
     }
 
@@ -134,6 +148,10 @@ impl WordBlock {
 
     /// Frees the block on the allocator index `ix` of the calling scheduler thread.
     pub(crate) fn release_at(self, ix: usize) {
+        assert!(
+            !self.borrowed,
+            "a cached shadow heap does not own its words"
+        );
         if let Some(frag) = self.heap_frag() {
             std::mem::forget(self);
             crate::raw::heap_frag::free_message_buffer(frag);
@@ -149,6 +167,10 @@ impl WordBlock {
     /// Port of erts/emulator/beam/erl_gc.c:2794 (`resize_new_heap` / `ERTS_HEAP_REALLOC`), OTP-29.1.1.
     pub(crate) fn realloc(&mut self, words: usize) {
         assert!(
+            !self.borrowed,
+            "a cached shadow heap cannot resize its words"
+        );
+        assert!(
             self.heap_frag().is_none(),
             "a collection never resizes a delayed heap"
         );
@@ -158,6 +180,10 @@ impl WordBlock {
 
     /// The typed block itself, for a heap block that stays on `p->msg_frag`.
     pub(crate) fn into_alloc_block(self) -> AllocBlock {
+        assert!(
+            !self.borrowed,
+            "a cached shadow heap cannot transfer its words"
+        );
         assert!(
             self.heap_frag().is_none(),
             "a delayed heap joins the mbuf list"
@@ -172,6 +198,7 @@ impl WordBlock {
     pub(crate) fn words(&self) -> &[u64] {
         match self.heap_frag() {
             Some(frag) => &frag.words()[..self.len()],
+            None if self.borrowed => crate::raw::heap_words::borrowed_words(self),
             None => AllocBlock::heap_user_slice(self.ptr),
         }
     }
@@ -182,6 +209,7 @@ impl WordBlock {
                 let len = self.len();
                 &mut frag.words_mut()[..len]
             }
+            None if self.borrowed => crate::raw::heap_words::borrowed_words_mut(self),
             None => AllocBlock::heap_user_slice_mut(self.ptr),
         }
     }
@@ -219,6 +247,9 @@ impl WordBlock {
 
 impl Drop for WordBlock {
     fn drop(&mut self) {
+        if self.borrowed {
+            return;
+        }
         if let Some(frag) = self.heap_frag() {
             crate::raw::heap_frag::free_message_buffer(frag);
             return;
@@ -232,6 +263,7 @@ impl Default for WordBlock {
         // An absent old heap: erts leaves OLD_HEAP null and does not allocate.
         Self {
             ptr: std::ptr::null_mut(),
+            borrowed: false,
         }
     }
 }
@@ -1615,8 +1647,12 @@ pub struct NativeAbi {
     pub _pad_400_464: [u8; 64],
     /// Current function metadata pointer.
     pub current: *const core::ffi::c_void,
-    /// `parent`, `static_flags`, `gen_gcs`, `max_gen_gcs`.
-    pub _pad_472_488: [u8; 16],
+    /// `parent`.
+    pub _pad_472_480: [u8; 8],
+    /// `p->static_flags`.
+    pub static_flags: u8,
+    /// `gen_gcs`, `max_gen_gcs` and alignment padding.
+    pub _pad_481_488: [u8; 7],
     /// First heap address safe for destructive tuple updates.
     pub high_water: *mut u64,
     /// `old_hend`/`old_htop`/`old_heap`.
@@ -1680,7 +1716,9 @@ impl Default for NativeAbi {
             sig_qs: ErtsSignalPrivQueues::default(),
             _pad_400_464: [0; 64],
             current: std::ptr::null(),
-            _pad_472_488: [0; 16],
+            _pad_472_480: [0; 8],
+            static_flags: 0,
+            _pad_481_488: [0; 7],
             high_water: std::ptr::null_mut(),
             _pad_496_520: [0; 24],
             off_heap: ErlOffHeap::default(),
@@ -1713,6 +1751,7 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, i) == 248);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, catches) == 256);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, ftrace) == 288);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, current) == 464);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, static_flags) == 480);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, high_water) == 488);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, max_arg_reg) == 134);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, arg_reg) == 136);
@@ -2124,6 +2163,31 @@ impl ProcessHeap {
             live_frag_saved: std::cell::Cell::new(INVALID_HFRAG),
             owners: LazyOwners::default(),
         }
+    }
+
+    /// Empty cached heap state of an initialized dirty shadow process.
+    // Port of erts/emulator/beam/erl_process.c (erts_init_empty_process), OTP-29.1.1.
+    pub fn empty_dirty_shadow() -> Self {
+        Self::empty_fields()
+    }
+
+    /// Copy the heap cursors and backing-block references cached by `c_p` into its shadow.
+    // Port of erts/emulator/beam/erl_nfunc_sched.h (erts_cache_dirty_shadow_proc), OTP-29.1.1.
+    pub fn dirty_shadow_view(&self) -> Self {
+        let mut shadow = Self::empty_fields();
+        shadow.abi.self_pid = self.abi.self_pid;
+        shadow.abi.htop = self.abi.htop;
+        shadow.abi.stop = self.abi.stop;
+        shadow.abi.heap = self.abi.heap;
+        shadow.abi.hend = self.abi.hend;
+        shadow.abi.high_water = self.abi.high_water;
+        shadow.words = self.words.borrow();
+        shadow.old_words = self.old_words.borrow();
+        shadow.old_htop = self.old_htop;
+        shadow.abandoned_heap = self.abandoned_heap.borrow();
+        shadow.abandoned_used = self.abandoned_used;
+        shadow.abandoned_high_water = self.abandoned_high_water;
+        shadow
     }
 
     pub fn with_words_at(words: usize, ix: Option<usize>) -> Self {
@@ -2942,129 +3006,25 @@ impl ProcessHeap {
         }
     }
 
-    /// Flush the heap a dirty job built into this process.
-    ///
-    /// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_flush_dirty_shadow_proc) and
-    /// erts/emulator/beam/erl_nif.c (alloc_heap, flush_env), OTP-29.1.1: a dirty NIF allocates
-    /// on the process heap from `HEAP_TOP` up to `HEAP_LIMIT`, so what fits lies on the young
-    /// heap and `c_p->htop` moves past it. Only when the job outgrew the free words do its
-    /// words stay in heap fragments, which [`ProcessHeap::adopt_message_fragment`] adopts.
-    ///
-    /// `roots` are the terms outside the block that point into it. The block moves word for
-    /// word, so unreachable words the job allocated stay as they are in erts.
-    pub fn flush_dirty_shadow(
-        &mut self,
-        mut source: ProcessHeap,
-        roots: &mut [&mut Term],
-    ) -> Result<(), AdoptError> {
-        if source.stop_index() != source.words.len()
-            || source.old_htop != 0
-            || !source.old_words.is_empty()
-        {
-            return Err(AdoptError::NotStandalone);
-        }
-        let used = source.htop_index();
-        let fits = !self.detached
-            && source.abi.mbuf.is_empty()
-            && source.msg_frag.is_empty()
-            && source.abandoned_heap.is_empty()
-            && source.abi.mbuf_sz == 0
-            && !self.words.is_empty()
-            && !source.detached
-            && self.halloc_words_left().is_some_and(|left| used <= left)
-            && Self::shadow_block_is_movable(
-                &source.words.words()[..used],
-                &(source.words.as_ptr() as usize..source.words.as_ptr() as usize + used * 8),
-            );
-        if !fits {
-            return self.adopt_message_fragment(source);
-        }
-        let from = source.words.as_ptr() as usize;
-        let to = self.words.as_ptr() as usize + self.htop_index() * 8;
-        let delta = to.wrapping_sub(from) as u64;
-        let range = from..from + used * 8;
-        let rebase = |word: u64| {
-            if word & 3 != 0 && word & 3 != 3 && range.contains(&((word & !7) as usize)) {
-                word.wrapping_add(delta)
-            } else {
-                word
-            }
-        };
-        {
-            let htop = self.htop_index();
-            let target = &mut self.words.words_mut()[htop..htop + used];
-            target.copy_from_slice(&source.words.words()[..used]);
-            let mut index = 0;
-            while index < used {
-                let word = target[index];
-                if word & 3 != 0 {
-                    target[index] = rebase(word);
-                    index += 1;
-                    continue;
-                }
-                match word & 63 {
-                    BIN_REF => {
-                        let next = target[index + 2];
-                        if range.contains(&(next as usize)) {
-                            target[index + 2] = next.wrapping_add(delta);
-                        }
-                        index += 1 + (word >> 6) as usize;
-                    }
-                    SUB_BITS => {
-                        target[index + 4] = rebase(target[index + 4]);
-                        index += 1 + (word >> 6) as usize;
-                    }
-                    ARITY => index += 1,
-                    _ => index += 1 + (word >> 6) as usize,
-                }
-            }
-        }
-        for root in roots.iter_mut() {
-            **root = Term(rebase(root.0));
-        }
-        let owners = &mut source.owners.0;
-        for head in [&mut source.abi.off_heap.first, &mut owners.wrt_bins] {
-            if range.contains(&*head) {
-                *head = (*head as u64).wrapping_add(delta) as usize;
-            }
-        }
-        self.set_htop_index(self.htop_index() + (used));
-        self.absorb_fragment_owners(&mut source);
-        Ok(())
-    }
+    /// Flush the heap a dirty job built directly into this process's free heap window.
+    // Port of erts/emulator/beam/erl_nfunc_sched.h (erts_flush_dirty_shadow_proc), OTP-29.1.1.
+    pub fn flush_dirty_shadow(&mut self, mut source: ProcessHeap) {
+        debug_assert!(source.words.borrowed);
+        debug_assert_eq!(source.words.ptr, self.words.ptr);
+        debug_assert_eq!(source.old_words.ptr, self.old_words.ptr);
+        debug_assert_eq!(source.abandoned_heap.ptr, self.abandoned_heap.ptr);
+        debug_assert_eq!(source.abi.stop, self.abi.stop);
+        debug_assert_eq!(source.abi.heap, self.abi.heap);
+        debug_assert_eq!(source.abi.hend, self.abi.hend);
+        debug_assert_eq!(source.abi.high_water, self.abi.high_water);
+        debug_assert!(self.abi.htop <= source.abi.htop && source.abi.htop <= self.abi.stop);
 
-    /// Whether every object in the used words of a dirty shadow block can move with a plain
-    /// word copy and pointer rebase: tuples, lists, numbers, heap binaries, binary
-    /// references (their off-heap chain links lie in the block) and sub-binaries of those.
-    fn shadow_block_is_movable(words: &[u64], block: &std::ops::Range<usize>) -> bool {
-        let mut index = 0;
-        while index < words.len() {
-            let word = words[index];
-            if word & 3 != 0 {
-                index += 1;
-                continue;
-            }
-            let object_words = 1 + (word >> 6) as usize;
-            match word & 63 {
-                ARITY => index += 1,
-                POS_BIG | NEG_BIG | FLOAT | HEAP_BITS => index += object_words,
-                BIN_REF => {
-                    if index + 2 >= words.len() {
-                        return false;
-                    }
-                    index += object_words;
-                }
-                SUB_BITS => {
-                    let base = words.get(index + 1).copied().unwrap_or(0) as usize;
-                    if index + object_words > words.len() || block.contains(&base) {
-                        return false;
-                    }
-                    index += object_words;
-                }
-                _ => return false,
-            }
-        }
-        index == words.len()
+        self.abi.htop = source.abi.htop;
+        self.abi.mbuf.prepend(source.abi.mbuf.take());
+        self.abi.mbuf_sz += source.abi.mbuf_sz;
+        source.abi.mbuf_sz = 0;
+        self.msg_frag.append(&mut source.msg_frag);
+        self.absorb_fragment_owners(&mut source);
     }
 
     /// Words of message data held by a standalone message heap: the used part of its block

@@ -1201,10 +1201,6 @@ impl Vm {
             self.patch_trace_functions(module_id, &functions, process);
         }
     }
-
-    pub(crate) fn refresh_all_trace_breakpoints(&mut self, process: &Process) {
-        refresh_all_trace_breakpoints(process);
-    }
 }
 
 /// Refresh every loaded export after `erts_debug:breakpoint/2` changes the global matcher.

@@ -1412,8 +1412,7 @@ fn link_opt(
             return ok;
         }
         let runtime = process.runtime.ok_or_else(badarg)?;
-        let scheduler = runtime.scheduler()?;
-        if !process.trap_exit() && !scheduler.lookup(pid) {
+        if !process.trap_exit() && !runtime.scheduler()?.lookup(pid) {
             return link_no_proc(process);
         }
         // erts_link_internal_tree_lookup_create; a link that exists and is not unlinking sends
@@ -1426,6 +1425,7 @@ fn link_opt(
         ) {
             return ok;
         }
+        let scheduler = runtime.scheduler()?;
         if crate::trace::is_traced_fl(process, me, crate::trace::SET_ON_LINK) {
             send_link_trace_changes(process, reg, me, pid);
         }
@@ -1521,20 +1521,13 @@ fn link_node_create(
     create: impl FnOnce() -> crate::monitor_link::Link,
     priority: bool,
 ) -> bool {
-    let links = &mut process.links;
-    let (before, send) = if links.get(key).is_none() {
-        links.insert(create());
-        (false, true)
-    } else {
-        let mut node = links.get_mut(key).expect("link checked");
-        let before = node.view().is_priority();
-        let unlinking = node.view().unlinking();
+    let (mut node, created) = process.links.lookup_create(key, create);
+    let before = !created && node.view().is_priority();
+    let send = created || node.view().unlinking() != 0;
+    if !created && send {
         node.set_unlinking(0);
-        (before, unlinking != 0)
-    };
-    if let Some(mut node) = links.get_mut(key) {
-        node.set_priority(priority);
     }
+    node.set_priority(priority);
     match (before, priority) {
         (false, true) => process.prio_item_added(crate::receive::PrioItemType::Link),
         (true, false) => process.prio_item_deleted(crate::receive::PrioItemType::Link),
@@ -1591,52 +1584,68 @@ pub(crate) extern "C" fn unlink_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64
         return 0;
     };
     let [other] = crate::bif_table::bif_args::<1>(reg);
-    let result = unlink(process, reg, other);
+    let Some(me) = process.self_pid() else {
+        return bif_ret(c_p, i, Err(badarg()));
+    };
+    // `unlink_1` traces before testing the identifier type.
+    if crate::trace::is_traced_fl(process, me, crate::trace::PROCS) {
+        trace_procs(process, reg, me, "unlink", other);
+    }
+    if let Some(pid) = Pid::from_term(other) {
+        return unlink_local_pid(c_p, i, process, me, pid);
+    }
+    let result = unlink(process, reg, other, me);
     bif_ret(c_p, i, result)
 }
 
 /// The arms of `unlink_1`.
 // Port of erts/emulator/beam/bif.c (unlink_1), OTP-29.1.1.
-fn unlink(process: &mut Process, reg: *mut u64, other: Term) -> Result<Term, VmError> {
-    let me = process.self_pid().ok_or_else(badarg)?;
+fn unlink_local_pid(
+    c_p: *mut ProcessHeader,
+    i: u64,
+    process: &mut Process,
+    me: Pid,
+    pid: Pid,
+) -> u64 {
+    // erts_link_tree_lookup; a link already unlinking sends nothing.
+    let Some(mut node) = process.links.get_mut(pid.data()) else {
+        return crate::native_hooks::raw(Term::atom(atoms::TRUE));
+    };
+    if node.view().unlinking() != 0 {
+        return crate::native_hooks::raw(Term::atom(atoms::TRUE));
+    }
+    // erts_proc_sig_send_unlink: erts_proc_sig_make_unlink_op takes `c_p->uniq++`.
+    let id = crate::process::erts_proc_sig_new_unlink_id(&mut process.uniq_counter);
+    let scheduler = match process.runtime {
+        Some(runtime) => match runtime.scheduler() {
+            Ok(scheduler) => scheduler,
+            Err(error) => return bif_ret(c_p, i, Err(error)),
+        },
+        None => return bif_ret(c_p, i, Err(badarg())),
+    };
+    let op = crate::monitor_link::UnlinkOp::signal::<
+        MonitorInfo,
+        OriginMonitor,
+        arinsal_sched::Event<Message>,
+    >(me, id, false);
+    let sent = scheduler.signal_ordered_node(pid, op).is_ok();
+    // unlink_clear_prio, then `ilnk->unlinking = id`, or the link deleted when the target is
+    // gone (erts_proc_sig_send_unlink returned 0).
+    let prio = node.view().is_priority();
+    if sent {
+        node.set_unlinking(id);
+        node.set_priority(false);
+    } else {
+        process.links.remove(pid.data());
+    }
+    if prio {
+        process.prio_item_deleted(crate::receive::PrioItemType::Link);
+    }
+    crate::native_hooks::raw(Term::atom(atoms::TRUE))
+}
+
+fn unlink(process: &mut Process, reg: *mut u64, other: Term, me: Pid) -> Result<Term, VmError> {
     let ok = Ok(Term::atom(atoms::TRUE));
-    // bif.c unlink_1: the caller traces `unlink` first, whatever the target.
-    if crate::trace::is_traced_fl(process, me, crate::trace::PROCS) {
-        trace_procs(process, reg, me, "unlink", other);
-    }
-    if let Some(pid) = Pid::from_term(other) {
-        // erts_link_tree_lookup; a link already unlinking sends nothing.
-        if !process
-            .links
-            .get(pid.data())
-            .is_some_and(|node| node.unlinking() == 0)
-        {
-            return ok;
-        }
-        let id = process.next_ref();
-        let scheduler = process.runtime.ok_or_else(badarg)?.scheduler()?;
-        let sent = scheduler
-            .signal_ordered(me, pid, arinsal_sched::Signal::Unlink(id))
-            .is_ok();
-        // unlink_clear_prio, then `ilnk->unlinking = id`, or the link deleted when the target
-        // is gone (erts_proc_sig_send_unlink returned 0).
-        let prio = process
-            .links
-            .get(pid.data())
-            .is_some_and(|node| node.is_priority());
-        if sent {
-            if let Some(mut node) = process.links.get_mut(pid.data()) {
-                node.set_unlinking(id);
-                node.set_priority(false);
-            }
-        } else {
-            process.links.remove(pid.data());
-        }
-        if prio {
-            process.prio_item_deleted(crate::receive::PrioItemType::Link);
-        }
-        return ok;
-    }
     if let Some(id) = other.as_port() {
         // A port that is gone has its link deleted.
         if crate::port::is_live(process, id) {
@@ -3044,15 +3053,9 @@ pub(crate) extern "C" fn dt_restore_tag_1(c_p: *mut ProcessHeader, reg: *mut u64
 /// itself overwrites it, an ordinary trap leaves it.
 pub(crate) const ERTS_SCHED_BIF_TRAP_MARKER: usize = 1;
 
-/// `reg[0..len]` of a BIF's `(c_p, reg, I)` as a slice for `erts_nfunc_schedule`, written back
-/// afterwards.
+/// `reg[0..len]` of a BIF's `(c_p, reg, I)` as the scheduler's X register array.
 fn with_bif_reg<R>(reg: *mut u64, len: usize, f: impl FnOnce(&mut [Term]) -> R) -> R {
-    let mut regs = crate::bif_table::bif_arg_vec(reg, len);
-    let result = f(&mut regs);
-    for (index, term) in regs.into_iter().enumerate() {
-        crate::bif_table::set_bif_arg(reg, index, term);
-    }
-    result
+    crate::raw::bif_regs::with_bif_reg(reg, len, f)
 }
 
 /// Port of erts/emulator/beam/bif.c:5589 (schedule), OTP-29.1.1: `erts_nfunc_schedule` with
@@ -3070,7 +3073,7 @@ fn schedule(
     reg: &mut [Term],
     (dfunc, ifunc): (usize, usize),
     (module, function): (Term, Term),
-    argv: &[Term],
+    argv: (*const Term, usize),
 ) {
     crate::erl_nfunc_sched::erts_nfunc_schedule(
         nep,
@@ -3158,7 +3161,8 @@ pub(crate) extern "C" fn dirty_bif_exception(
 pub(crate) fn erts_schedule_bif(
     proc: *mut ProcessHeader,
     reg: *mut u64,
-    argv: &[Term],
+    argv: *const Term,
+    argv_len: usize,
     i: u64,
     mfa: &'static arinsal_term::ErtsCodeMfa,
     bif: crate::bif_table::Bif,
@@ -3170,85 +3174,89 @@ pub(crate) fn erts_schedule_bif(
     let Some(proc) = crate::native_hooks::process_from_header(proc) else {
         return 0;
     };
-    let shadow = crate::erl_nfunc_sched::shadow_next(proc);
-    let exiting = match &shadow {
-        Some(next) => next.exiting(),
-        None => proc.dirty_exiting(),
+    // dbif - direct bif, ibif - indirect bif.
+    let (set, dbif, ibif) = match sched_type {
+        SchedulerType::DirtyCpu => (psflg::DIRTY_CPU_PROC, bif as usize, 0),
+        SchedulerType::DirtyIo => (psflg::DIRTY_IO_PROC, bif as usize, 0),
+        SchedulerType::Normal => (0, crate::bif_table::bif!(call_bif), bif as usize),
     };
-    if !exiting {
-        // dbif - direct bif, ibif - indirect bif.
-        let (set, dbif, ibif) = match sched_type {
-            SchedulerType::DirtyCpu => (psflg::DIRTY_CPU_PROC, bif as usize, 0),
-            SchedulerType::DirtyIo => (psflg::DIRTY_IO_PROC, bif as usize, 0),
-            SchedulerType::Normal => (0, crate::bif_table::bif!(call_bif), bif as usize),
-        };
-        let (module, func, argc) = if argc < 0 {
-            // Reschedule original call.
+    let (module, func, argc, argv_len) = if argc < 0 {
+        // Reschedule original call; `argv` is the original argument prefix in `reg`.
+        (
+            crate::native_hooks::from_raw(mfa.module),
+            crate::native_hooks::from_raw(mfa.function),
+            mfa.arity,
+            mfa.arity,
+        )
+    } else {
+        (module, func, argc as usize, argv_len)
+    };
+    let argv = (argv, argv_len);
+    let len = argc.max(mfa.arity);
+    if let Some(next) = crate::erl_nfunc_sched::shadow_next(proc) {
+        crate::raw::dirty_shadow::with_main_lock(next, |c_p| {
+            if c_p.dirty_exiting() {
+                return;
+            }
+            crate::natives::nif::bset_running_dirty_psflg(c_p, set);
+            let current = c_p.heap.abi.current.cast::<arinsal_term::ErtsCodeMfa>();
+            let nep = crate::erl_nfunc_sched::erts_get_proc_nfunc(c_p, mfa.arity).as_ptr();
+            let first = (crate::erl_nfunc_sched::nfunc_at(nep).argc < 0).then(|| {
+                (
+                    crate::erl_nfunc_sched::nfunc_argv(nep),
+                    mfa,
+                    i as usize,
+                    current,
+                )
+            });
+            let abi = &mut proc.heap.abi;
+            with_bif_reg(reg, len, |reg| {
+                schedule(
+                    crate::erl_nfunc_sched::nfunc_at(nep),
+                    first,
+                    crate::erl_nfunc_sched::UsedProc {
+                        i: &mut abi.i,
+                        arity: &mut abi.arity,
+                        freason: &mut abi.exc.freason,
+                    },
+                    reg,
+                    (dbif, ibif),
+                    (module, func),
+                    argv,
+                )
+            });
+        });
+    } else if !proc.dirty_exiting() {
+        crate::natives::nif::bset_running_dirty_psflg(proc, set);
+        // Port of erts/emulator/beam/erl_nfunc_sched.c:93 (erts_nfunc_schedule:
+        // `ERTS_VBUMP_ALL_REDS(c_p)` on a normal scheduler), OTP-29.1.1.
+        crate::bif_traps::vbump_all_reds(proc);
+        let current = proc.heap.abi.current.cast::<arinsal_term::ErtsCodeMfa>();
+        let nep = crate::erl_nfunc_sched::erts_get_proc_nfunc(proc, mfa.arity).as_ptr();
+        let first = (crate::erl_nfunc_sched::nfunc_at(nep).argc < 0).then(|| {
             (
-                crate::native_hooks::from_raw(mfa.module),
-                crate::native_hooks::from_raw(mfa.function),
-                mfa.arity,
+                crate::erl_nfunc_sched::nfunc_argv(nep),
+                mfa,
+                i as usize,
+                current,
             )
-        } else {
-            (module, func, argc as usize)
-        };
-        let argv = &argv[..argc.min(argv.len())];
-        let len = argc.max(mfa.arity);
-        match shadow {
-            Some(next) => {
-                // erts_atomic32_read_bset_nob(&c_p->state, mask, set) on the real process.
-                crate::natives::nif::bset_dirty_psflg(proc.runtime, next.id, set);
-                let nep = next.nep.expect("a scheduled dirty BIF has its wrapper").0;
-                let abi = &mut proc.heap.abi;
-                with_bif_reg(reg, len, |reg| {
-                    schedule(
-                        crate::erl_nfunc_sched::nfunc_at(nep),
-                        None,
-                        crate::erl_nfunc_sched::UsedProc {
-                            i: &mut abi.i,
-                            arity: &mut abi.arity,
-                            freason: &mut abi.exc.freason,
-                        },
-                        reg,
-                        (dbif, ibif),
-                        (module, func),
-                        argv,
-                    )
-                });
-            }
-            None => {
-                crate::natives::nif::bset_running_dirty_psflg(proc, set);
-                // Port of erts/emulator/beam/erl_nfunc_sched.c:93 (erts_nfunc_schedule:
-                // `ERTS_VBUMP_ALL_REDS(c_p)` on a normal scheduler), OTP-29.1.1.
-                crate::bif_traps::vbump_all_reds(proc);
-                let current = proc.heap.abi.current.cast::<arinsal_term::ErtsCodeMfa>();
-                let nep = crate::erl_nfunc_sched::erts_get_proc_nfunc(proc, mfa.arity).as_ptr();
-                let first = (crate::erl_nfunc_sched::nfunc_at(nep).argc < 0).then(|| {
-                    (
-                        crate::erl_nfunc_sched::nfunc_argv(nep),
-                        mfa,
-                        i as usize,
-                        current,
-                    )
-                });
-                let abi = &mut proc.heap.abi;
-                with_bif_reg(reg, len, |reg| {
-                    schedule(
-                        crate::erl_nfunc_sched::nfunc_at(nep),
-                        first,
-                        crate::erl_nfunc_sched::UsedProc {
-                            i: &mut abi.i,
-                            arity: &mut abi.arity,
-                            freason: &mut abi.exc.freason,
-                        },
-                        reg,
-                        (dbif, ibif),
-                        (module, func),
-                        argv,
-                    )
-                });
-            }
-        }
+        });
+        let abi = &mut proc.heap.abi;
+        with_bif_reg(reg, len, |reg| {
+            schedule(
+                crate::erl_nfunc_sched::nfunc_at(nep),
+                first,
+                crate::erl_nfunc_sched::UsedProc {
+                    i: &mut abi.i,
+                    arity: &mut abi.arity,
+                    freason: &mut abi.exc.freason,
+                },
+                reg,
+                (dbif, ibif),
+                (module, func),
+                argv,
+            )
+        });
     }
     arinsal_term::THE_NON_VALUE
 }
@@ -3263,19 +3271,18 @@ pub(crate) fn erts_reschedule_bif(
     dbf: crate::bif_table::Bif,
     sched_type: arinsal_sched::SchedulerType,
 ) -> u64 {
-    with_bif_reg(argv, mfa.arity, |args| {
-        erts_schedule_bif(
-            proc,
-            argv,
-            args,
-            i,
-            mfa,
-            dbf,
-            sched_type,
-            (Term::NON_VALUE, Term::NON_VALUE),
-            -1,
-        )
-    })
+    erts_schedule_bif(
+        proc,
+        argv,
+        argv.cast::<Term>(),
+        mfa.arity,
+        i,
+        mfa,
+        dbf,
+        sched_type,
+        (Term::NON_VALUE, Term::NON_VALUE),
+        -1,
+    )
 }
 
 /// The `dfunc` of a BIF scheduled on a normal scheduler: calls the BIF in `nep->func`.
@@ -3311,25 +3318,8 @@ pub(crate) struct DirtyBifDone {
     ftrace: Term,
     i: usize,
     arity: u8,
-    reg: Vec<Term>,
     nep: crate::erl_nfunc_sched::NfuncPtr,
 }
-
-impl DirtyBifDone {
-    /// The terms that may point into the shadow heap: the result, `fvalue`, `ftrace` and the
-    /// registers.
-    pub(crate) fn roots_mut(&mut self) -> Vec<&mut Term> {
-        let mut roots: Vec<&mut Term> = Vec::new();
-        roots.extend(self.reg.iter_mut());
-        roots.push(&mut self.result);
-        roots.push(&mut self.fvalue);
-        roots.push(&mut self.ftrace);
-        roots
-    }
-}
-
-/// erts' register array size (`ERTS_X_REGS_ALLOCATED` covers every BIF arity).
-const DIRTY_BIF_REGS: usize = arinsal_beamasm::common::args::MAX_REG as usize;
 
 /// The part of erts_call_dirty_bif that runs with the main lock held, before the call:
 /// `nep->func = ERTS_SCHED_BIF_TRAP_MARKER`, `bf = nep->trampoline.dfunc`, the dirty flags
@@ -3342,8 +3332,7 @@ pub(crate) fn erts_call_dirty_bif(c_p: &mut Process) -> crate::dirty::ShadowJob 
     let ep = crate::erl_nfunc_sched::nfunc_at(nep);
     ep.func = ERTS_SCHED_BIF_TRAP_MARKER;
     let bf = crate::bif_table::bif_at(ep.trampoline.dfunc);
-    // `c_p->arity` / `nep->argc` after erts_nfunc_schedule; `reg` is erts' `esdp->registers`.
-    let arity = (ep.argc.max(0) as usize).min(DIRTY_BIF_REGS);
+    // `c_p->arity` / `nep->argc` after erts_nfunc_schedule; `reg` is `esdp->registers`.
     // erts_atomic32_read_band_mb(&c_p->state, ~(DIRTY_CPU_PROC | DIRTY_IO_PROC)).
     crate::natives::nif::bset_dirty_psflg(c_p.runtime, c_p.self_pid(), 0);
     let (freason, fvalue, ftrace) = (
@@ -3351,8 +3340,6 @@ pub(crate) fn erts_call_dirty_bif(c_p: &mut Process) -> crate::dirty::ShadowJob 
         c_p.heap.abi.exc.fvalue,
         c_p.heap.abi.ftrace,
     );
-    c_p.x.ensure_x(arity);
-    let args = c_p.x[..arity].to_vec();
     let nep = crate::erl_nfunc_sched::NfuncPtr(nep);
     Box::new(move |sproc: &mut Process| {
         sproc.heap.abi.exc.freason = freason;
@@ -3360,13 +3347,8 @@ pub(crate) fn erts_call_dirty_bif(c_p: &mut Process) -> crate::dirty::ShadowJob 
         sproc.heap.abi.ftrace = ftrace;
         sproc.heap.abi.i = i as *const _;
         let header = std::ptr::from_mut(sproc).cast::<ProcessHeader>();
-        let (result, reg) = crate::process::erts_dirty_sched_x_reg_array(|reg| {
-            reg[..arity].copy_from_slice(&args);
-            let result = bf(header, reg.as_mut_ptr().cast::<u64>(), i as u64);
-            // The registers the finish half schedules from: the trap's arguments, or the
-            // two the dirty_bif_* continuations take.
-            let live = usize::from(sproc.heap.abi.arity).max(2);
-            (result, reg[..live].to_vec())
+        let result = crate::process::erts_dirty_sched_x_reg_array(|reg| {
+            bf(header, reg.as_mut_ptr().cast::<u64>(), i as u64)
         });
         let arity = sproc.heap.abi.arity;
         let abi = &sproc.heap.abi;
@@ -3377,7 +3359,6 @@ pub(crate) fn erts_call_dirty_bif(c_p: &mut Process) -> crate::dirty::ShadowJob 
             ftrace: crate::native_hooks::from_raw(abi.ftrace),
             i: sproc.heap.abi.i as usize,
             arity,
-            reg,
             nep,
         })
     })
@@ -3389,7 +3370,7 @@ pub(crate) fn erts_call_dirty_bif(c_p: &mut Process) -> crate::dirty::ShadowJob 
 /// already), and the shadow's `freason`/`fvalue`/`ftrace`/`i`/`arity` and registers move to
 /// `c_p`.
 // Port of erts/emulator/beam/bif.c:5799-5850 (erts_call_dirty_bif), OTP-29.1.1.
-pub(crate) fn erts_call_dirty_bif_finish(c_p: &mut Process, mut done: DirtyBifDone) {
+pub(crate) fn erts_call_dirty_bif_finish(c_p: &mut Process, done: DirtyBifDone, reg: &mut [Term]) {
     if c_p.dirty_exiting() {
         return;
     }
@@ -3410,10 +3391,10 @@ pub(crate) fn erts_call_dirty_bif_finish(c_p: &mut Process, mut done: DirtyBifDo
             ep,
             None,
             used_proc,
-            &mut done.reg,
+            reg,
             (crate::bif_table::bif!(dirty_bif_result), 0),
             (erts_internal, crate::atom_cache::put("dirty_bif_result")),
-            &[result],
+            (&result as *const Term, 1),
         );
     } else if done.freason != arinsal_term::exc::TRAP {
         let argv = [
@@ -3424,22 +3405,22 @@ pub(crate) fn erts_call_dirty_bif_finish(c_p: &mut Process, mut done: DirtyBifDo
             ep,
             None,
             used_proc,
-            &mut done.reg,
+            reg,
             (crate::bif_table::bif!(dirty_bif_exception), 0),
             (erts_internal, crate::atom_cache::put("dirty_bif_exception")),
-            &argv,
+            (argv.as_ptr(), argv.len()),
         );
     } else if ep.func == ERTS_SCHED_BIF_TRAP_MARKER {
         // Dirty BIF did an ordinary trap...
-        let argv = done.reg[..usize::from(done.arity)].to_vec();
+        let argv = (reg.as_ptr(), usize::from(done.arity));
         schedule(
             ep,
             None,
             used_proc,
-            &mut done.reg,
+            reg,
             (crate::bif_table::bif!(dirty_bif_trap), shadow_i),
             (erts_internal, crate::atom_cache::put("dirty_bif_trap")),
-            &argv,
+            argv,
         );
     }
     // else: BIF rescheduled itself using erts_schedule_bif().
@@ -3449,9 +3430,6 @@ pub(crate) fn erts_call_dirty_bif_finish(c_p: &mut Process, mut done: DirtyBifDo
     abi.ftrace = crate::native_hooks::raw(done.ftrace);
     abi.i = i;
     abi.arity = arity;
-    let arity = usize::from(arity);
-    c_p.x.ensure_x(arity);
-    c_p.x[..arity].copy_from_slice(&done.reg[..arity]);
 }
 
 #[cfg(test)]

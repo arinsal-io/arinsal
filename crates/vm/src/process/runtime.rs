@@ -8,6 +8,8 @@ pub(crate) struct Runtime {
     pub(crate) dirty_signal_handlers: Mutex<std::collections::HashSet<Pid>>,
     /// Pid of `erts_literal_area_collector` (an unregistered system process).
     pub(crate) literal_collector: Mutex<Option<Pid>>,
+    /// `later_literal_area_switch` (`beam_bif_load.c`), the `rla_resume` thread-progress op.
+    pub(crate) literal_area_switch_later_op: arinsal_sched::ErtsThrPrgrLaterOp,
     /// `erts_init_process_id` (erl_init.c): the first process, sender of the `kill` that
     /// takes down a process distribution controller (dist.c kill_dist_ctrl_proc).
     pub(crate) init_process_id: OnceLock<Pid>,
@@ -18,6 +20,15 @@ pub(crate) struct Runtime {
     /// `process_reg` (`regtab_rwmtx`). Names are atom indexes, not strings.
     pub(crate) reg: crate::register::RegisterTable,
     pub(crate) next_trace_weak_id: AtomicU64,
+    /// `erts_trace_session_0`, the legacy trace session and head of the session list.
+    pub(crate) erts_trace_session_0: Arc<crate::trace::ErtsTraceSession>,
+    /// `erts_trace_session_list_lock`, which protects the intrusive session links.
+    pub(crate) trace_session_list_lock: RwLock<()>,
+    /// `erts_trace_cleaner_wait_list` and `erts_trace_cleaner_do_list`.
+    pub(crate) trace_cleaner_wait_list: Mutex<Option<Arc<crate::trace::ErtsTraceSession>>>,
+    pub(crate) trace_cleaner_do_list: Mutex<Option<Arc<crate::trace::ErtsTraceSession>>>,
+    /// `erts_trace_cleaner_lock`, which protects the wait list.
+    pub(crate) trace_cleaner_lock: Mutex<()>,
     pub(crate) ports: crate::port::PortTable,
     /// `forker_port` of sys_drivers.c: the port of the `spawn_forker` driver, through which
     /// every OS port child is forked by `erl_child_setup`.

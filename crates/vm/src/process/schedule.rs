@@ -197,11 +197,7 @@ impl Task for Process {
             // Port of erts/emulator/beam/beam_common.c (erts_dirty_process_main: `start_time`),
             // OTP-29.1.1: a dirty CPU scheduler charges the time from picking the process up.
             let dirty_start = (ctx.scheduler_type() == arinsal_sched::SchedulerType::DirtyCpu)
-                .then(|| {
-                    process
-                        .take_work(|w| w.dirty_pickup.take())
-                        .unwrap_or_else(std::time::Instant::now)
-                });
+                .then(std::time::Instant::now);
             process.run_task(ctx);
             *calls = process.reds_used(ctx, dirty_start);
         })
@@ -292,9 +288,6 @@ impl Task for Process {
         kind: arinsal_sched::DirtyKind,
         esdp: &SchedulerData,
     ) -> Option<arinsal_sched::DirtyJob> {
-        if kind == arinsal_sched::DirtyKind::Cpu {
-            self.slice_mut().dirty_pickup = Some(std::time::Instant::now());
-        }
         Process::take_dirty_job(self, kind, esdp)
     }
 
@@ -614,7 +607,8 @@ impl Process {
             }
             arinsal_sched::SchedulerType::DirtyIo => virtual_reds.saturating_add(1),
             arinsal_sched::SchedulerType::DirtyCpu => {
-                let treds = dirty_start.map_or(0, |start| erts_time2reds(start.elapsed()));
+                let treds =
+                    dirty_start.map_or(0, |start| arinsal_sched::erts_time2reds(start.elapsed()));
                 u32::try_from(treds.saturating_add(u64::from(virtual_reds)))
                     .unwrap_or(i32::MAX as u32)
                     .min(i32::MAX as u32)
