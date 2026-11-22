@@ -370,19 +370,83 @@ impl<T: Task> RunCtx<'_, T> {
         self.proc.trace_flags.load(Ordering::Acquire)
     }
 
-    /// Publish `ERTS_P_ALL_TRACE_FLAGS(p)` (erts_sum_all_trace_flags of the tracer refs) of the
-    /// process this context acts as. erts writes it with ERTS_PROC_LOCKS_ALL held, which a
-    /// context from [`Self::erts_pid2proc_opt`] with those locks has.
-    // Port of erts/emulator/beam/erl_trace.c (erts_change_proc_trace_session_flags:
-    // `ERTS_P_ALL_TRACE_FLAGS(p) = erts_sum_all_trace_flags(&p->common)`), OTP-29.1.1.
-    pub fn erts_set_all_trace_flags(&self, flags: u32) {
+    /// `process_flag(sensitive, On)` on the process this context acts as: `F_SENSITIVE` alone
+    /// while on, else `erts_sum_all_trace_flags` of its tracer references.
+    // Port of erts/emulator/beam/bif.c:2173-2197 (process_flag_2, am_sensitive) and
+    // erl_trace.c:3792 (erts_sum_all_trace_flags), OTP-29.1.1.
+    pub fn erts_set_sensitive(&self, on: bool, sensitive: u32) {
         assert_ne!(
             self.c_p_have_locks & ERTS_PROC_LOCK_MAIN,
             0,
             "written under the main lock"
         );
+        let refs = self.proc.tracee.lock();
+        let flags = if on {
+            sensitive
+        } else {
+            sum_tracer_refs(&refs)
+        };
         self.proc.trace_flags.store(flags, Ordering::Release);
     }
+
+    /// Change the tracer references of the process this context acts as and publish
+    /// `ERTS_P_ALL_TRACE_FLAGS(p) = erts_sum_all_trace_flags(&p->common)`. erts does both with
+    /// ERTS_PROC_LOCKS_ALL held: here the main lock of the context and ERTS_PROC_LOCK_TRACE.
+    /// A sensitive process (`sensitive` set in the summary) keeps the summary `sensitive`.
+    // Port of erts/emulator/beam/erl_trace.c:3680-3830 (new_tracer_ref, delete_tracer_ref,
+    // erts_change_proc_trace_session_flags, erts_sum_all_trace_flags), OTP-29.1.1.
+    pub fn erts_change_tracee<R>(
+        &self,
+        sensitive: u32,
+        change: impl FnOnce(
+            &mut Vec<crate::ErtsTracerRef<<T::Message as crate::SignalMessage>::Tracer>>,
+        ) -> R,
+    ) -> R {
+        assert_ne!(
+            self.c_p_have_locks & ERTS_PROC_LOCK_MAIN,
+            0,
+            "written under the main lock"
+        );
+        change_tracee(&self.proc.shared, sensitive, change)
+    }
+
+    /// The tracer references of the process this context acts as (under ERTS_PROC_LOCK_TRACE).
+    // Port of erts/emulator/beam/erl_trace.c:3637 (get_tracer_ref), OTP-29.1.1.
+    pub fn erts_tracee(
+        &self,
+    ) -> parking_lot::MutexGuard<
+        '_,
+        Vec<crate::ErtsTracerRef<<T::Message as crate::SignalMessage>::Tracer>>,
+    > {
+        self.proc.tracee.lock()
+    }
+}
+
+/// Apply `change` to `p`'s tracer references under ERTS_PROC_LOCK_TRACE, drop the references
+/// left without flags (delete_tracer_ref) and publish the summary word.
+pub(crate) fn change_tracee<M: crate::SignalMessage, R>(
+    p: &crate::ProcShared<M>,
+    sensitive: u32,
+    change: impl FnOnce(&mut Vec<crate::ErtsTracerRef<M::Tracer>>) -> R,
+) -> R {
+    let mut refs = p.tracee.lock();
+    let result = change(&mut refs);
+    refs.retain(|r| r.flags != 0);
+    let all = p.trace_flags.load(Ordering::Acquire);
+    let flags = if all & sensitive != 0 {
+        sensitive
+    } else {
+        sum_tracer_refs(&refs)
+    };
+    p.trace_flags.store(flags, Ordering::Release);
+    result
+}
+
+/// `erts_sum_all_trace_flags` of a non-sensitive process: the flags of its references.
+// Port of erts/emulator/beam/erl_trace.c:3792-3810 (erts_sum_all_trace_flags), OTP-29.1.1.
+fn sum_tracer_refs<Tr>(refs: &[crate::ErtsTracerRef<Tr>]) -> u32 {
+    let all = refs.iter().fold(0u64, |all, r| all | r.flags);
+    u32::try_from(all).expect("trace flags are F_TRACE_FLAG bits below 32")
 }
 
 #[cfg(test)]
@@ -465,7 +529,13 @@ mod tests {
                             |task, target| {
                                 assert!(task.is_some_and(|task| task.is::<Probe>()));
                                 seen_done = shared.holder_done.load(Ordering::SeqCst);
-                                target.erts_set_all_trace_flags(0x105);
+                                target.erts_change_tracee(1 << 3, |refs| {
+                                    refs.push(crate::ErtsTracerRef {
+                                        session: 0,
+                                        flags: 0x105,
+                                        tracer: Default::default(),
+                                    })
+                                });
                                 flags = target.erts_trace_flags();
                             },
                         );

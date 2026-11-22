@@ -1388,7 +1388,7 @@ fn link_opt(
     arity: usize,
 ) -> Result<Term, VmError> {
     let me = process.self_pid().ok_or_else(badarg)?;
-    if crate::trace::active() {
+    if crate::trace::is_traced_fl(process, me, crate::trace::PROCS) {
         trace_procs(process, reg, me, "link", other);
     }
     let Some(priority) = erts_link_opts(opts) else {
@@ -1419,7 +1419,7 @@ fn link_opt(
         ) {
             return ok;
         }
-        if crate::trace::active() {
+        if crate::trace::is_traced_fl(process, me, crate::trace::SET_ON_LINK) {
             send_link_trace_changes(process, me, pid);
         }
         let sent = scheduler.signal_ordered(me, pid, arinsal_sched::Signal::Link);
@@ -1589,7 +1589,7 @@ fn unlink(process: &mut Process, reg: *mut u64, other: Term) -> Result<Term, VmE
     let me = process.self_pid().ok_or_else(badarg)?;
     let ok = Ok(Term::atom(atoms::TRUE));
     // bif.c unlink_1: the caller traces `unlink` first, whatever the target.
-    if crate::trace::active() {
+    if crate::trace::is_traced_fl(process, me, crate::trace::PROCS) {
         trace_procs(process, reg, me, "unlink", other);
     }
     if let Some(pid) = Pid::from_term(other) {

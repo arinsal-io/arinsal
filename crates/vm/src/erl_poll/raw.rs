@@ -2,11 +2,80 @@
 // Port of erts/emulator/sys/common/erl_poll.c (`erts_pollset` nkp/poll layout,
 // `erts_mtx_t`, `poll(2)`), OTP-29.1.1.
 
+#[cfg(target_os = "linux")]
+use rustix::io::Errno;
 use std::cell::UnsafeCell;
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::fd::{BorrowedFd, RawFd};
 use std::ptr;
 use std::sync::atomic::{AtomicI32, AtomicI64};
+
+/// Add or rearm one descriptor in the Linux poll set.
+// Port of erts/emulator/sys/common/erl_poll.c (`concurrent_update_pollset`), OTP-29.1.1.
+#[cfg(target_os = "linux")]
+pub(super) fn epoll_add(
+    epoll: &OwnedFd,
+    fd: RawFd,
+    token: u64,
+    flags: rustix::event::epoll::EventFlags,
+) -> io::Result<()> {
+    // SAFETY: callers keep the registered descriptor alive through the poll registration.
+    let source = unsafe { BorrowedFd::borrow_raw(fd) };
+    loop {
+        match rustix::event::epoll::add(
+            epoll.as_fd(),
+            source,
+            rustix::event::epoll::EventData::new_u64(token),
+            flags,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Modify or rearm one descriptor in the Linux poll set.
+// Port of erts/emulator/sys/common/erl_poll.c (`concurrent_update_pollset`), OTP-29.1.1.
+#[cfg(target_os = "linux")]
+pub(super) fn epoll_modify(
+    epoll: &OwnedFd,
+    fd: RawFd,
+    token: u64,
+    flags: rustix::event::epoll::EventFlags,
+) -> io::Result<()> {
+    // SAFETY: callers keep the registered descriptor alive through the poll registration.
+    let source = unsafe { BorrowedFd::borrow_raw(fd) };
+    loop {
+        match rustix::event::epoll::modify(
+            epoll.as_fd(),
+            source,
+            rustix::event::epoll::EventData::new_u64(token),
+            flags,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Delete one descriptor from the Linux poll set.
+// Port of erts/emulator/sys/common/erl_poll.c (`concurrent_update_pollset`), OTP-29.1.1.
+#[cfg(target_os = "linux")]
+pub(super) fn epoll_delete(epoll: &OwnedFd, fd: RawFd) -> io::Result<()> {
+    // SAFETY: callers keep the registered descriptor alive through the poll registration.
+    let source = unsafe { BorrowedFd::borrow_raw(fd) };
+    loop {
+        match rustix::event::epoll::delete(epoll.as_fd(), source) {
+            Ok(()) => return Ok(()),
+            Err(Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
 
 /// One descriptor's lazy-update state in the poll fallback set.
 // Port of `ErtsFdStatus` in erts/emulator/sys/common/erl_poll.c, OTP-29.1.1.

@@ -1,14 +1,31 @@
 //! Safe syscall adapter for the ERTS poll API.
 //!
-//! The event state and one-shot policy live in `check_io`; kernel poll uses
-//! mio, and the fallback set is the nkp `ErtsPollSet` from `erl_poll.c`.
+//! The event state and one-shot policy live in `check_io`; Linux poll uses epoll,
+//! other Unix targets use mio, and the fallback set is the nkp `ErtsPollSet` from `erl_poll.c`.
 
 mod raw;
 
+#[cfg(not(target_os = "linux"))]
 use mio::unix::SourceFd;
+#[cfg(not(target_os = "linux"))]
 use mio::{Events, Interest, Poll, Registry, Token, Waker};
+#[cfg(target_os = "linux")]
+use rustix::buffer::spare_capacity;
+#[cfg(target_os = "linux")]
+use rustix::event::Timespec;
+#[cfg(target_os = "linux")]
+use rustix::event::epoll;
+#[cfg(target_os = "linux")]
+use rustix::fd::OwnedFd;
+#[cfg(target_os = "linux")]
+use rustix::io::{Errno, read as read_fd, write as write_fd};
+#[cfg(target_os = "linux")]
+use rustix::pipe::{PipeFlags, pipe_with};
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::os::fd::RawFd;
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -45,10 +62,37 @@ pub(crate) struct ErtsPollEvent {
 
 /// Poll state owned by the single ERTS-style poll thread.
 pub(crate) struct ErtsPollSet {
+    #[cfg(target_os = "linux")]
+    control: Arc<PollControl>,
+    #[cfg(not(target_os = "linux"))]
     poll: Poll,
+    #[cfg(not(target_os = "linux"))]
     events: Events,
 }
 
+/// Reusable event storage owned by the thread that calls `erts_poll_wait`.
+pub(crate) struct PollWaitBuffer {
+    #[cfg(target_os = "linux")]
+    events: Vec<epoll::Event>,
+}
+
+impl PollWaitBuffer {
+    pub(crate) fn new() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            events: Vec::with_capacity(EVENT_CAPACITY),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct PollControl {
+    epoll: OwnedFd,
+    wake_read: OwnedFd,
+    wake_write: OwnedFd,
+}
+
+#[cfg(not(target_os = "linux"))]
 struct PollControl {
     registry: Registry,
     waker: Waker,
@@ -76,8 +120,7 @@ impl PollSetKind {
     }
 }
 
-static POLL_CONTROL: [OnceLock<PollControl>; 2] = [OnceLock::new(), OnceLock::new()];
-const WAKE_TOKEN: usize = usize::MAX;
+static POLL_CONTROL: [OnceLock<Arc<PollControl>>; 2] = [OnceLock::new(), OnceLock::new()];
 const EVENT_CAPACITY: usize = 512;
 
 /// Return the descriptor limit used to size `drv_ev_state`.
@@ -95,27 +138,54 @@ pub(crate) fn erts_poll_max_fds() -> usize {
 /// Initialize the sole poll set and its out-of-band interrupt.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_init), OTP-29.1.1.
 pub(crate) fn erts_poll_init(kind: PollSetKind) -> io::Result<ErtsPollSet> {
-    let poll = Poll::new()?;
-    let registry = poll.registry().try_clone()?;
-    let waker = Waker::new(&registry, Token(WAKE_TOKEN))?;
-    POLL_CONTROL[kind.index()]
-        .set(PollControl { registry, waker })
-        .map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "ERTS poll set initialized"))?;
-    Ok(ErtsPollSet {
-        poll,
-        events: Events::with_capacity(EVENT_CAPACITY),
-    })
+    #[cfg(target_os = "linux")]
+    {
+        // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_create_pollset /
+        // concurrent_update_pollset): the
+        // Linux poll set uses level-triggered EPOLLONESHOT and explicitly re-arms each fd.
+        let epoll = epoll::create(epoll::CreateFlags::CLOEXEC)?;
+        let (wake_read, wake_write) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?;
+        raw::epoll_add(
+            &epoll,
+            wake_read.as_raw_fd(),
+            wake_read.as_raw_fd() as u64,
+            epoll::EventFlags::IN | epoll::EventFlags::ONESHOT,
+        )?;
+        let control = Arc::new(PollControl {
+            epoll,
+            wake_read,
+            wake_write,
+        });
+        POLL_CONTROL[kind.index()]
+            .set(Arc::clone(&control))
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::AlreadyExists, "ERTS poll set initialized")
+            })?;
+        Ok(ErtsPollSet { control })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let poll = Poll::new()?;
+        let registry = poll.registry().try_clone()?;
+        let waker = Waker::new(&registry, Token(WAKE_TOKEN))?;
+        POLL_CONTROL[kind.index()]
+            .set(Arc::new(PollControl { registry, waker }))
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::AlreadyExists, "ERTS poll set initialized")
+            })?;
+        Ok(ErtsPollSet {
+            poll,
+            events: Events::with_capacity(EVENT_CAPACITY),
+        })
+    }
 }
 
 /// Apply `op` directly to the shared native poll set from the calling thread.
 ///
-/// `ADD` maps to `Registry::register` (and to `reregister` if already present);
-/// `MOD` maps to `reregister`. ERTS one-shot disable is a `MOD` with no active
-/// interests, which mio represents by deregistering the source while
-/// `check_io` retains its logical registration. A later `MOD` re-registers
-/// that source and the edge-triggered backend reports readiness that persists.
-/// `DEL` deregisters the source and clears the logical registration in
-/// `check_io`. Successful control changes interrupt the poll thread, matching
+/// Linux uses the same level-triggered `EPOLLONESHOT` operations as OTP, so a rearm reports
+/// readiness that remained pending after the previous callback. Other Unix targets retain the
+/// native Mio registration path. Successful control changes interrupt the poll thread, matching
 /// the `wake_poller` path in ERTS.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_control), OTP-29.1.1.
 pub(crate) fn erts_poll_control(kind: PollSetKind, fd: RawFd, op: ErtsPollOp, events: u32) -> u32 {
@@ -147,50 +217,79 @@ fn erts_poll_control_inner(
             "negative descriptor",
         ));
     }
-    let control = POLL_CONTROL[kind.index()].get().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotConnected, "ERTS poll set not initialized")
-    })?;
-    let token = fd_token(fd)?;
-    let mut source = SourceFd(&fd);
-    let interest = interest(events)?;
-    match op {
-        ErtsPollOp::Add => match interest {
-            Some(interest) => match control.registry.register(&mut source, token, interest) {
+    #[cfg(target_os = "linux")]
+    {
+        let control = POLL_CONTROL[kind.index()].get().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "ERTS poll set not initialized")
+        })?;
+        let data = epoll::EventData::new_u64(fd as u64);
+        let mut flags = epoll::EventFlags::ONESHOT;
+        if events & ERTS_POLL_EV_IN != 0 {
+            flags |= epoll::EventFlags::IN;
+        }
+        if events & ERTS_POLL_EV_OUT != 0 {
+            flags |= epoll::EventFlags::OUT;
+        }
+        match op {
+            ErtsPollOp::Add => raw::epoll_add(&control.epoll, fd, data.u64(), flags),
+            ErtsPollOp::Mod => match raw::epoll_modify(&control.epoll, fd, data.u64(), flags) {
                 Ok(()) => Ok(()),
-                // kqueue EV_ADD also modifies an existing filter; epoll ADD is
-                // only used for a new one. Preserve the common ERTS operation.
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    control.registry.reregister(&mut source, token, interest)
+                Err(error) => {
+                    let _ = raw::epoll_delete(&control.epoll, fd);
+                    Err(error)
                 }
-                Err(error) => Err(error),
             },
-            None => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cannot add a descriptor without interests",
-            )),
-        },
-        ErtsPollOp::Mod => match interest {
-            Some(interest) => match control.registry.reregister(&mut source, token, interest) {
-                Ok(()) => Ok(()),
-                // A zero-interest MOD disables the source by deregistering it,
-                // since mio has no empty Interest. Re-arming registers it again;
-                // edge-triggered pollers report a descriptor that is already ready.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    control.registry.register(&mut source, token, interest)
-                }
-                Err(error) => Err(error),
+            ErtsPollOp::Del => {
+                let _ = raw::epoll_delete(&control.epoll, fd);
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let control = POLL_CONTROL[kind.index()].get().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "ERTS poll set not initialized")
+        })?;
+        let token = fd_token(fd)?;
+        let mut source = SourceFd(&fd);
+        let interest = interest(events)?;
+        match op {
+            ErtsPollOp::Add => match interest {
+                Some(interest) => match control.registry.register(&mut source, token, interest) {
+                    Ok(()) => Ok(()),
+                    // kqueue EV_ADD also modifies an existing filter; epoll ADD is
+                    // only used for a new one. Preserve the common ERTS operation.
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        control.registry.reregister(&mut source, token, interest)
+                    }
+                    Err(error) => Err(error),
+                },
+                None => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot add a descriptor without interests",
+                )),
             },
-            None => match control.registry.deregister(&mut source) {
+            ErtsPollOp::Mod => match interest {
+                Some(interest) => match control.registry.reregister(&mut source, token, interest) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        control.registry.register(&mut source, token, interest)
+                    }
+                    Err(error) => Err(error),
+                },
+                None => match control.registry.deregister(&mut source) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(error),
+                },
+            },
+            ErtsPollOp::Del => match control.registry.deregister(&mut source) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error),
             },
-        },
-        ErtsPollOp::Del => match control.registry.deregister(&mut source) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        },
+        }
     }
 }
 
@@ -198,55 +297,141 @@ fn erts_poll_control_inner(
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_wait), OTP-29.1.1.
 pub(crate) fn erts_poll_wait(
     pollset: &mut ErtsPollSet,
+    wait_buffer: &mut PollWaitBuffer,
     timeout: Option<Duration>,
     results: &mut Vec<ErtsPollEvent>,
 ) -> io::Result<()> {
     results.clear();
-    pollset.poll.poll(&mut pollset.events, timeout)?;
-    for event in &pollset.events {
-        let token = event.token();
-        if token == Token(WAKE_TOKEN) {
+    #[cfg(target_os = "linux")]
+    {
+        let timeout = timeout
+            .map(Timespec::try_from)
+            .transpose()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "poll timeout overflow"))?;
+        epoll::wait(
+            &pollset.control.epoll,
+            spare_capacity(&mut wait_buffer.events),
+            timeout.as_ref(),
+        )?;
+        for event in wait_buffer.events.drain(..) {
+            let fd = event.data.u64();
+            if fd == pollset.control.wake_read.as_raw_fd() as u64 {
+                drain_wake(&pollset.control.wake_read)?;
+                raw::epoll_modify(
+                    &pollset.control.epoll,
+                    pollset.control.wake_read.as_raw_fd(),
+                    pollset.control.wake_read.as_raw_fd() as u64,
+                    epoll::EventFlags::IN | epoll::EventFlags::ONESHOT,
+                )?;
+                results.push(ErtsPollEvent {
+                    fd: None,
+                    events: ERTS_POLL_EV_NONE,
+                    closed: false,
+                    error: false,
+                });
+                continue;
+            }
+            let fd = i32::try_from(fd)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid epoll fd"))?;
+            let event_flags = event.flags;
+            let readable = event_flags.contains(epoll::EventFlags::IN);
+            let writable = event_flags.contains(epoll::EventFlags::OUT);
+            let error = event_flags.contains(epoll::EventFlags::ERR);
+            let closed = event_flags.intersects(epoll::EventFlags::HUP | epoll::EventFlags::RDHUP);
+            let mut flags = ERTS_POLL_EV_NONE;
+            if readable {
+                flags |= ERTS_POLL_EV_IN;
+            }
+            if writable {
+                flags |= ERTS_POLL_EV_OUT;
+            }
+            if error || closed {
+                flags |= ERTS_POLL_EV_ERR;
+            }
             results.push(ErtsPollEvent {
-                fd: None,
-                events: ERTS_POLL_EV_NONE,
-                closed: false,
-                error: false,
+                fd: Some(fd),
+                events: flags,
+                closed,
+                error,
             });
-            continue;
         }
-        let fd = token_fd(token)?;
-        let mut flags = ERTS_POLL_EV_NONE;
-        if event.is_readable() {
-            flags |= ERTS_POLL_EV_IN;
-        }
-        if event.is_writable() {
-            flags |= ERTS_POLL_EV_OUT;
-        }
-        if event.is_error() || event.is_read_closed() || event.is_write_closed() {
-            flags |= ERTS_POLL_EV_ERR;
-        }
-        results.push(ErtsPollEvent {
-            fd: Some(fd),
-            events: flags,
-            closed: event.is_read_closed() || event.is_write_closed(),
-            error: event.is_error(),
-        });
+        Ok(())
     }
-    Ok(())
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = wait_buffer;
+        pollset.poll.poll(&mut pollset.events, timeout)?;
+        for event in &pollset.events {
+            let token = event.token();
+            if token == Token(WAKE_TOKEN) {
+                results.push(ErtsPollEvent {
+                    fd: None,
+                    events: ERTS_POLL_EV_NONE,
+                    closed: false,
+                    error: false,
+                });
+                continue;
+            }
+            let fd = token_fd(token)?;
+            let mut flags = ERTS_POLL_EV_NONE;
+            if event.is_readable() {
+                flags |= ERTS_POLL_EV_IN;
+            }
+            if event.is_writable() {
+                flags |= ERTS_POLL_EV_OUT;
+            }
+            if event.is_error() || event.is_read_closed() || event.is_write_closed() {
+                flags |= ERTS_POLL_EV_ERR;
+            }
+            results.push(ErtsPollEvent {
+                fd: Some(fd),
+                events: flags,
+                closed: event.is_read_closed() || event.is_write_closed(),
+                error: event.is_error(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Interrupt a thread blocked in [`erts_poll_wait`].
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_interrupt), OTP-29.1.1.
 pub(crate) fn erts_poll_interrupt(kind: PollSetKind) -> io::Result<()> {
-    POLL_CONTROL[kind.index()]
-        .get()
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotConnected, "ERTS poll set not initialized")
-        })?
-        .waker
-        .wake()
+    let control = POLL_CONTROL[kind.index()].get().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotConnected, "ERTS poll set not initialized")
+    })?;
+    #[cfg(target_os = "linux")]
+    {
+        loop {
+            match write_fd(&control.wake_write, &[1]) {
+                Ok(_) => return Ok(()),
+                Err(Errno::INTR) => continue,
+                // A pending byte already interrupts the waiter.
+                Err(Errno::AGAIN) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    control.waker.wake()
 }
 
+#[cfg(target_os = "linux")]
+fn drain_wake(fd: &OwnedFd) -> io::Result<()> {
+    let mut bytes = [0u8; 128];
+    loop {
+        match read_fd(fd, &mut bytes) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(Errno::INTR) => continue,
+            Err(Errno::AGAIN) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 fn fd_token(fd: RawFd) -> io::Result<Token> {
     let token = usize::try_from(fd)
         .ok()
@@ -256,6 +441,7 @@ fn fd_token(fd: RawFd) -> io::Result<Token> {
     Ok(Token(token))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn token_fd(token: Token) -> io::Result<RawFd> {
     token
         .0
@@ -264,6 +450,7 @@ fn token_fd(token: Token) -> io::Result<RawFd> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid descriptor token"))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn interest(events: u32) -> io::Result<Option<Interest>> {
     let readable = events & ERTS_POLL_EV_IN != 0;
     let writable = events & ERTS_POLL_EV_OUT != 0;

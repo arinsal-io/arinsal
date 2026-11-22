@@ -26,11 +26,6 @@ fn process_heap_allocator_leaves_the_native_stack_redzone() {
     assert_eq!(S_REDZONE, 3);
     assert_eq!(S_RESERVED, 4);
     assert_eq!(heap.heap_limit_words(), words - reserve);
-    assert_eq!(heap.allocation_reserve(), 0);
-    assert!(heap.alloc(words).is_some());
-    let mut heap = ProcessHeap::with_words(words);
-    heap.set_native_allocation(true);
-    assert_eq!(heap.allocation_reserve(), reserve);
     assert!(heap.alloc(words - reserve).is_some());
     assert!(heap.alloc(1).is_none());
 }
@@ -76,7 +71,8 @@ fn adopted_message_keeps_term_and_off_heap_owner_through_gc() {
         .tuple(&[binary, list])
         .unwrap();
     let expected = to_owned(message).unwrap();
-    let mut envelope = ProcessHeap::with_words(size_object(message));
+    // HEAP_LIMIT keeps S_REDZONE words below the stack free (erl_process.h:997).
+    let mut envelope = ProcessHeap::with_words(size_object(message) + S_REDZONE);
     let copied = copy_term(message, &mut envelope).unwrap();
     let mut receiver = ProcessHeap::new();
     receiver.adopt_message_fragment(envelope).unwrap();
@@ -1041,7 +1037,8 @@ fn repeated_short_lived_bursts_do_not_expand_young_heap() {
         .tuple(&[Term::small(1).unwrap()])
         .unwrap()];
     for _ in 0..if cfg!(miri) { 4 } else { 40 } {
-        while heap.free_words() >= 3 {
+        // HeapWordsLeft (erl_vm.h:175): what HAlloc may take below HEAP_LIMIT.
+        while heap.words_left() >= 3 {
             let _dead = TermBuilder::new(&mut heap)
                 .tuple(&[Term::small(2).unwrap(), Term::small(3).unwrap()])
                 .unwrap();

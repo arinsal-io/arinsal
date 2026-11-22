@@ -326,7 +326,7 @@ impl Process {
         // Port of erts/emulator/beam/erl_trace.c:824-832 (trace_send), OTP-29.1.1.
         let hooked = !crate::trace::send_hooks_idle(self);
         let event = if hooked
-            && crate::trace::active()
+            && crate::trace::is_self_traced_fl(self, crate::trace::SEND)
             && self
                 .runtime
                 .as_ref()
@@ -596,17 +596,6 @@ impl Process {
             arinsal_sched::unique::ordinary_ref_key(esdp.erts_sched_make_ref_in_array())
         })
         .unwrap_or_else(arinsal_sched::unique::next_ref_id)
-    }
-
-    /// The running scheduler's native sender: one thread-local read for the first use in a run,
-    /// none after.
-    // Port of erts/emulator/beam/erl_process.h (ERTS_PROC_GET_SCHDATA: `c_p->scheduler_data`),
-    // OTP-29.1.1: a BIF reaches the scheduler through its process, not through the thread.
-    pub(crate) fn native_handle(&mut self) -> Option<arinsal_sched::NativeHandle<Message>> {
-        if self.native.is_none() {
-            self.native = arinsal_sched::native_handle::<Message>();
-        }
-        self.native.clone()
     }
 
     fn bump_send_reds(&mut self, to_self: bool, words: usize) {

@@ -413,44 +413,68 @@ fn after_schedule_one(
         return;
     }
     let receiver = arinsal_sched::Pid::new(*receiver_id, *receiver_generation);
-    let fields = OwnedTerm::list(vec![
-        OwnedTerm::tuple(vec![
-            OwnedTerm::atom("timeout"),
-            OwnedTerm::Int(elapsed_ms as i64),
-        ]),
-        OwnedTerm::tuple(vec![OwnedTerm::atom("in"), mfa_term(mfa_in)]),
-        OwnedTerm::tuple(vec![OwnedTerm::atom("out"), mfa_term(mfa_out)]),
-    ]);
-    let event = OwnedTerm::Tuple(vec![
-        OwnedTerm::atom("monitor"),
-        OwnedTerm::Pid {
-            node: "nonode@nohost".into(),
-            id: pid.number(),
-            serial: pid.serial(),
-            creation: 0,
-        },
-        OwnedTerm::atom("long_schedule"),
-        fields,
-    ]);
-    if let Ok(term) = from_owned(
-        &event,
-        &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
-    ) && let Ok(message) = Message::copy_from(term)
-    {
+    if let Some(message) = long_schedule_message(pid, elapsed_ms, [mfa_in, mfa_out]) {
         enqueue_sysmon(runtime, pid, receiver, message);
     }
 }
 
-/// `{M, F, A}` of a found function, `undefined` otherwise (erl_trace.c:1484-1508).
-fn mfa_term(mfa: Option<(&'static str, &'static str, u8)>) -> OwnedTerm {
-    match mfa {
-        Some((module, function, arity)) => OwnedTerm::tuple(vec![
-            OwnedTerm::atom(module),
-            OwnedTerm::atom(function),
-            OwnedTerm::Int(i64::from(arity)),
-        ]),
-        None => OwnedTerm::atom("undefined"),
-    }
+/// Build a long-schedule event in the system-message heap fragment.
+// Port of erts/emulator/beam/erl_trace.c:1477-1528 (monitor_long_schedule_proc_session), OTP-29.1.1.
+fn long_schedule_message(
+    pid: arinsal_sched::Pid,
+    elapsed_ms: u64,
+    [mfa_in, mfa_out]: ScheduleMfas,
+) -> Option<Message> {
+    let words = 20
+        + usize::from(mfa_in.is_some()) * 4
+        + usize::from(mfa_out.is_some()) * 4
+        + usize::from(elapsed_ms > arinsal_term::MAX_SMALL as u64) * 2;
+    let pid = pid.to_term()?;
+    let mut heap = arinsal_term::message::MessageHeapBlock::with_words(words);
+    let mut builder = TermBuilder::new(&mut heap);
+    let timeout = builder.int_from_u64(elapsed_ms).ok()?;
+    let in_mfa = match mfa_in {
+        Some((module, function, arity)) => {
+            let module = Term::atom(global_atoms().intern(module).ok()?);
+            let function = Term::atom(global_atoms().intern(function).ok()?);
+            builder
+                .tuple3(module, function, Term::small(i64::from(arity))?)
+                .ok()?
+        }
+        None => Term::atom(arinsal_term::atoms::UNDEFINED),
+    };
+    let out_mfa = match mfa_out {
+        Some((module, function, arity)) => {
+            let module = Term::atom(global_atoms().intern(module).ok()?);
+            let function = Term::atom(global_atoms().intern(function).ok()?);
+            builder
+                .tuple3(module, function, Term::small(i64::from(arity))?)
+                .ok()?
+        }
+        None => Term::atom(arinsal_term::atoms::UNDEFINED),
+    };
+    let timeout = builder
+        .tuple2(Term::atom(arinsal_term::atoms::TIMEOUT), timeout)
+        .ok()?;
+    let in_term = builder
+        .tuple2(Term::atom(arinsal_term::atoms::IN), in_mfa)
+        .ok()?;
+    let out_term = builder
+        .tuple2(Term::atom(arinsal_term::atoms::OUT), out_mfa)
+        .ok()?;
+    let list = builder.cons(out_term, Term::NIL).ok()?;
+    let list = builder.cons(in_term, list).ok()?;
+    let list = builder.cons(timeout, list).ok()?;
+    let message = builder
+        .tuple(&[
+            Term::atom(arinsal_term::atoms::MONITOR),
+            pid,
+            Term::atom(arinsal_term::atoms::LONG_SCHEDULE),
+            list,
+        ])
+        .ok()?;
+    debug_assert_eq!(heap.len(), words);
+    Some(Message::from_heap_block(message, heap))
 }
 
 /// Emit a long-schedule event for a port task that ran longer than the monitor limit.

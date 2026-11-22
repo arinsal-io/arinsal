@@ -188,12 +188,10 @@ pub extern "C" fn arinsal_beamasm_native_trace_return(
 pub(crate) fn vbump_reds(process: &mut crate::Process, reds: i32) {
     if process.heap.abi.fcalls >= reds {
         process.heap.abi.fcalls -= reds;
-        process.virtual_reds = process.virtual_reds.saturating_add(reds as u32);
+        process.add_sched_virtual_reds(reds as u32);
     } else {
         if process.heap.abi.fcalls > 0 {
-            process.virtual_reds = process
-                .virtual_reds
-                .saturating_add(process.heap.abi.fcalls as u32);
+            process.add_sched_virtual_reds(process.heap.abi.fcalls as u32);
         }
         process.heap.abi.fcalls = 0;
     }

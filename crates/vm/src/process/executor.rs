@@ -103,9 +103,6 @@ pub struct SchedulerData {
     pub(crate) registers_addr: std::cell::Cell<usize>,
     /// `esdp->current_nif`: the NIF call running on this scheduler (erts_pre_nif).
     pub(crate) current_nif: std::cell::Cell<Option<crate::natives::nif::CurrentNif>>,
-    /// `esdp->no` as the allocator numbers it: the allocator index of this scheduler's thread,
-    /// read once on its first process turn and handed to the heap of each process it runs.
-    pub(super) alloc_ix: std::cell::Cell<Option<usize>>,
     /// The locals of the generated x86 `process_main` the Rust slice keeps between two
     /// native entries of one slice (`Task::run_step`).
     #[cfg(target_arch = "x86_64")]
@@ -146,7 +143,6 @@ impl SchedulerData {
             registers,
             registers_addr: std::cell::Cell::new(0),
             current_nif: std::cell::Cell::new(None),
-            alloc_ix: std::cell::Cell::new(None),
             #[cfg(target_arch = "x86_64")]
             slice: std::cell::Cell::new(None),
             dirty_shadow_process: std::cell::Cell::new(None),

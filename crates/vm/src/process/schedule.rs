@@ -98,7 +98,7 @@ impl Task for Process {
                 Process::trace_schedule_in(process, ctx, exiting);
             }
             // Port of erts/emulator/beam/erl_trace.c:704-716 (trace_sched), OTP-29.1.1.
-            if crate::trace::running_procs_enabled() {
+            if crate::trace::is_traced_fl(process, ctx.pid(), crate::trace::RUNNING_PROCS) {
                 crate::trace::emit_process(
                     process,
                     ctx.pid(),
@@ -114,16 +114,6 @@ impl Task for Process {
             {
                 process.set_signal_probe(Some(probe));
             }
-            // Port of erts/emulator/beam/erl_alloc.c (erts_alloc passes `esdp->no` to the
-            // thread-specific allocators), OTP-29.1.1: the process heap allocates on this scheduler's
-            // instance without looking the thread up, while it is scheduled in.
-            let data = arinsal_sched::erts_sched_registers(esdp);
-            let alloc_ix = data.alloc_ix.get().unwrap_or_else(|| {
-                let ix = arinsal_alloc::thread_alloc_ix();
-                data.alloc_ix.set(Some(ix));
-                ix
-            });
-            process.heap.set_alloc_ix(Some(alloc_ix));
             if process.receive_timeout_pos.is_some() {
                 process.receive_timeout_schedule_in();
             }
@@ -152,11 +142,13 @@ impl Task for Process {
                 let used = u32::try_from(reds.saturating_sub(process.heap.abi.fcalls)).unwrap_or(0);
                 *calls = used;
                 let outcome = match result {
-                    // Port of erts/emulator/beam/erl_process.c:10440-10447 (`if (reds !=
-                    // context_reds) { ... p->reds += actual_reds; }`), OTP-29.1.1.
+                    // Port of erts/emulator/beam/erl_process.c:10436-10440 (`if (reds !=
+                    // context_reds) { actual_reds = context_reds - reds -
+                    // esdp->virtual_reds; ... p->reds += actual_reds; }`), OTP-29.1.1: the
+                    // scheduler resets `esdp->virtual_reds` right after (schedule_in).
                     Ok(true) => {
-                        process.reductions_used =
-                            process.reductions_used.saturating_add(u64::from(used));
+                        let actual_reds = used.saturating_sub(esdp.virtual_reds());
+                        process.add_reds(u64::from(actual_reds));
                         None
                     }
                     Ok(false) => Some(Ok(RunState::Yield)),
@@ -177,6 +169,7 @@ impl Task for Process {
                 if !process.schedule_in_admit(ctx) {
                     return false;
                 }
+                let data = arinsal_sched::erts_sched_registers(esdp);
                 let slice = data
                     .registers
                     .with(|reg| super::executor_run::schedule_in_native(process, ctx, reg));
@@ -220,31 +213,20 @@ impl Task for Process {
             .process_main()
     }
 
-    // Port of erts/emulator/beam/erl_process.c:9660-9720 (erts_schedule, schedule-out of the
-    // process that ran: `actual_reds = calls - esdp->virtual_reds`, `p->reds += actual_reds`,
-    // then trace_schedule_out), OTP-29.1.1. One body in the erts order.
-    fn schedule_out(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData, calls: u32) {
+    // Port of erts/emulator/beam/erl_process.c:9700 (erts_schedule: `p->reds +=
+    // actual_reds`), OTP-29.1.1.
+    #[inline]
+    fn add_reds(&mut self, actual_reds: u64) {
+        self.reductions_used = self.reductions_used.saturating_add(actual_reds);
+    }
+
+    // Port of erts/emulator/beam/erl_process.c:9715-9718 (erts_schedule: `if
+    // (ERTS_IS_P_TRACED_FL(p, F_TRACE_CALLS | F_TRACE_SCHED_EXIT | F_TRACE_SCHED |
+    // F_TRACE_SCHED_PROCS)) trace_schedule_out(p, state)`), OTP-29.1.1: a process that
+    // finished its exit is freed (ERTS_PSFLG_FREE) and has reported `out_exited` itself.
+    fn trace_schedule_out(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData) {
         esdp.with_ctx(c_p, |process, ctx| {
-            // A slice that left native code at context_switch* / do_schedule: its outcome is
-            // in `p->state` (schedule_out_process).
-            #[cfg(target_arch = "x86_64")]
-            {
-                let data = arinsal_sched::erts_sched_registers(esdp);
-                if let Some(slice) = data.slice.take() {
-                    let result = data.registers.with(|reg| {
-                        super::executor_run::schedule_out_native(process, ctx, reg, slice)
-                    });
-                    process.slice_out(ctx, result);
-                }
-            }
-            let virtual_reds = std::mem::take(&mut process.virtual_reds);
-            ctx.add_virtual_reds(virtual_reds);
-            process.reductions_used = process
-                .reductions_used
-                .saturating_add(u64::from(calls.saturating_sub(virtual_reds)));
-            process.heap.set_alloc_ix(None);
-            process.native = None;
-            if crate::trace::running_procs_enabled() {
+            if crate::trace::is_traced_fl(process, ctx.pid(), crate::trace::RUNNING_PROCS) {
                 crate::trace::emit_process(
                     process,
                     ctx.pid(),
@@ -253,10 +235,6 @@ impl Task for Process {
                     &[],
                 );
             }
-            // Port of erts/emulator/beam/erl_process.c:9715-9718 (erts_schedule: `if
-            // (ERTS_IS_P_TRACED_FL(p, F_TRACE_CALLS | F_TRACE_SCHED_EXIT | F_TRACE_SCHED |
-            // F_TRACE_SCHED_PROCS)) trace_schedule_out(p, state)`), OTP-29.1.1: a process that
-            // finished its exit is freed (ERTS_PSFLG_FREE) and has reported `out_exited` itself.
             if process.runtime.is_some()
                 && ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::FREE == 0
             {
@@ -482,6 +460,43 @@ impl Task for Process {
 }
 
 impl Process {
+    /// `erts_proc_sched_data(c_p)->virtual_reds`: what the running slice gave up without it
+    /// being the process's own work.
+    // Port of erts/emulator/beam/erl_process.h:2595 (erts_proc_sched_data) and :707
+    // (`virtual_reds`), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn sched_virtual_reds(&self) -> u32 {
+        arinsal_sched::erts_proc_sched_data_ref(self, |esdp| esdp.virtual_reds())
+            .expect("erts_proc_sched_data: called on a scheduler thread")
+    }
+
+    /// The x86 generated process_main's `do_schedule` of the slice the process ran natively,
+    /// before it calls erts_schedule: the native exit of the slice's last entry, with the
+    /// outcome left in `p->state`, `c_p->i`, `c_p->arity` and `c_p->fcalls`.
+    // Port of erts/emulator/beam/jit/x86/process_main.cpp (context_switch /
+    // context_switch_simplified / do_schedule store `c_p->i`, `c_p->arity`, `c_p->fcalls`,
+    // then `calls = REDS_IN - FCALLS`, `erts_schedule(NULL, c_p, calls)`), OTP-29.1.1.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn do_schedule(&mut self, ctx: &mut RunCtx<'_, crate::Process>) {
+        let data = arinsal_sched::erts_sched_registers(ctx.esdp());
+        let slice = data
+            .slice
+            .take()
+            .expect("do_schedule: the process ran a native slice");
+        let result = data
+            .registers
+            .with(|reg| super::executor_run::schedule_out_native(self, ctx, reg, slice));
+        self.slice_out(ctx, result);
+    }
+
+    /// `erts_proc_sched_data(c_p)->virtual_reds += reds`.
+    // Port of erts/emulator/beam/bif.h:85-112 (ERTS_VBUMP_*), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn add_sched_virtual_reds(&self, reds: u32) {
+        arinsal_sched::erts_proc_sched_data_ref(self, |esdp| esdp.add_virtual_reds(reds))
+            .expect("erts_proc_sched_data: called on a scheduler thread")
+    }
+
     // Port of erts/emulator/beam/erl_process.c:10508-10546 (trace_schedule_in), OTP-29.1.1: an
     // exiting process that resumes its exit (`p->u.terminate` set) reports `in_exiting`,
     // any other `in`; a call-time traced process starts its schedule-in time break.
@@ -580,7 +595,7 @@ impl Process {
 
     /// The reductions the slice used, the `calls` the scheduler passes to `erts_schedule`:
     /// what it took from FCALLS on a normal scheduler, a dirty scheduler's own rule otherwise.
-    /// `p->virtual_reds` stays for erts_schedule's schedule-out to subtract.
+    /// `esdp->virtual_reds` stays for erts_schedule's schedule-out to subtract.
     // Port of erts/emulator/beam/jit/arm/process_main.cpp (context_switch: `reds_used =
     // REDS_IN - FCALLS`) and beam_common.c (erts_dirty_process_main: `reds_used`), OTP-29.1.1.
     #[inline(always)]
@@ -589,7 +604,7 @@ impl Process {
         ctx: &mut RunCtx<'_, crate::Process>,
         dirty_start: Option<std::time::Instant>,
     ) -> u32 {
-        let virtual_reds = self.virtual_reds;
+        let virtual_reds = ctx.esdp().virtual_reds();
         match ctx.scheduler_type() {
             arinsal_sched::SchedulerType::Normal => {
                 u32::try_from(self.x.reds_in().saturating_sub(self.heap.abi.fcalls)).unwrap_or(0)

@@ -2326,7 +2326,10 @@ fn nif_send_hook(caller: Option<Term>, target: Term, message: Term) -> bool {
         return false;
     };
     let deliverable = scheduler.lookup(pid);
-    if deliverable && !sender.is_undefined() && crate::trace::active() {
+    if deliverable
+        && !sender.is_undefined()
+        && crate::trace::is_pid_traced_fl(hub.runtime, sender, crate::trace::SEND)
+    {
         // Port of erts/emulator/beam/erl_nif.c:998-1007 (trace_send), OTP-29.1.1: only a
         // resolved caller (`c_p`) is traced. A `NULL` or process-independent env has no
         // process, so the send is not a traced `send` from `GLOBAL_HUB`'s pid either.

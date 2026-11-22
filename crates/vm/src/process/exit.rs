@@ -147,10 +147,7 @@ impl Process {
         }
         // delete_all_trace_refs walks p->common.tracee.first_ref, which is NULL when untraced.
         if resources & proc_flags::TRACE != 0 {
-            crate::trace::retain_exiting(self, ctx.pid());
-        }
-        if resources & proc_flags::TRACER != 0 {
-            crate::trace::tracer_exited(self, ctx.pid());
+            crate::trace::retain_exiting(ctx);
         }
         // Port of erts/emulator/beam/erl_process.c:14318-14353
         // (ERTS_CONTINUE_EXIT_BLCKD_MSHED / ERTS_CONTINUE_EXIT_BLCKD_NMSHED), OTP-29.1.1.
@@ -315,7 +312,7 @@ impl Process {
         }
         // delete_all_trace_refs (erl_trace.c:3774) is a no-op when first_ref is NULL.
         if ctx.exit_flags().load(Ordering::Acquire) & proc_flags::TRACE != 0 {
-            crate::trace::clear(self, ctx.pid());
+            crate::trace::clear(ctx);
         }
         let resources = proc_flags::resources_to_clean(ctx.exit_flags());
         if resources & proc_flags::DDLL != 0

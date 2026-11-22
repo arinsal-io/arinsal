@@ -414,7 +414,6 @@ fn full_loop(
                         if at_beam_exit(process) {
                             break error_action_code(process, &mut *reg);
                         }
-                        process.heap.clear_native_redzone();
                         let result = (Vm {}).enter_native_position(process);
                         // erts schedules out only when FCALLS runs out; entering the native code
                         // of the process's position continues the slice.

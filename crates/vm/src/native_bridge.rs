@@ -1038,7 +1038,6 @@ pub(crate) fn native_prepare(
     process.native_error_pc = 0;
     registers.extra_tmp[1] = 0;
     let arity = process.heap.abi.arity;
-    process.heap.arm_native_redzone();
     let objv = registers
         .x_reg_array
         .get_mut(..usize::from(arity))
@@ -1178,10 +1177,7 @@ fn native_prepare_entry(
     // heap collects inside the callee, with the callee's continuation word on the stack. Asking
     // for more here collected at resume, one stack word and one collection away from erts.
     // Port of erts/emulator/beam/erl_process.h (HEAP_LIMIT), OTP-29.1.1: erts allocates below
-    // `E - S_REDZONE`, so native code always finds room to push its continuation. The
-    // interpreter allocates up to the stack pointer; entering native code arms the redzone
-    // first so the check below leaves it free.
-    process.heap.arm_native_redzone();
+    // `E - S_REDZONE`, so native code always finds room to push its continuation.
     let objv = registers
         .x_reg_array
         .get_mut(..live)

@@ -38,6 +38,13 @@ pub trait FdTable: Send + Sync {
     /// directions the poller rejected (`ERTS_POLL_EV_NVAL`), `READ | WRITE` bits, which the
     /// table has already cleared with [`rejected`].
     fn with_slot(&self, fd: i32, f: &mut dyn FnMut(&mut SelSlot)) -> c_int;
+
+    /// Complete and re-arm an input port task under the descriptor lock.
+    ///
+    /// This is `erts_io_notify_port_task_executed(ERTS_PORT_TASK_INPUT)`.
+    fn input_task_executed(&self, fd: i32, f: &mut dyn FnMut(&mut SelSlot)) -> c_int {
+        self.with_slot(fd, f)
+    }
 }
 
 static TABLE: OnceLock<Arc<dyn FdTable>> = OnceLock::new();
@@ -246,6 +253,18 @@ impl Table<'_> {
 /// Run `f` on the slot of `fd` under its lock. The second result is the mask of directions the
 /// poller rejected while the table brought the poll set in line.
 fn locked<R>(fd: i32, f: impl FnOnce(&mut Table) -> R) -> (R, c_int) {
+    locked_using(fd, f, |table, fd, run| table.with_slot(fd, run))
+}
+
+fn locked_input_task_executed<R>(fd: i32, f: impl FnOnce(&mut Table) -> R) -> (R, c_int) {
+    locked_using(fd, f, |table, fd, run| table.input_task_executed(fd, run))
+}
+
+fn locked_using<R>(
+    fd: i32,
+    f: impl FnOnce(&mut Table) -> R,
+    lock_slot: impl FnOnce(&dyn FdTable, i32, &mut dyn FnMut(&mut SelSlot)) -> c_int,
+) -> (R, c_int) {
     let mut f = Some(f);
     let mut out = None;
     let mut run = |slot: &mut SelSlot| {
@@ -254,7 +273,7 @@ fn locked<R>(fd: i32, f: impl FnOnce(&mut Table) -> R) -> (R, c_int) {
         }
     };
     let rejected_mask = match TABLE.get() {
-        Some(table) => table.with_slot(fd, &mut run),
+        Some(table) => lock_slot(table.as_ref(), fd, &mut run),
         // No table (no VM): nothing can be polled.
         None => {
             let mut slot = None;
@@ -269,6 +288,14 @@ fn locked<R>(fd: i32, f: impl FnOnce(&mut Table) -> R) -> (R, c_int) {
 /// (`new_events & (ERR|NVAL)` in driver_select) and the driver finds the error.
 fn locked_driver<R>(fd: i32, f: impl FnOnce(&mut Table) -> R) -> R {
     let (result, mask) = locked(fd, f);
+    if mask != 0 {
+        ready_now(fd, mask);
+    }
+    result
+}
+
+fn locked_driver_after_input_task<R>(fd: i32, f: impl FnOnce(&mut Table) -> R) -> R {
+    let (result, mask) = locked_input_task_executed(fd, f);
     if mask != 0 {
         ready_now(fd, mask);
     }
@@ -868,17 +895,15 @@ fn nif_mode_text(mode: c_int) -> String {
 /// The poller saw `readable`/`writable`/`error` on `fd` (erl_check_io.c:2102, erts_check_io),
 /// with the descriptor lock held. A NIF selection sends its message; a driver selection becomes
 /// an input or output task of the owning port, or is reported stale. The result is the work to
-/// do once the lock is released, and the number of driver reads that fired (the re-enable count
-/// of `erts_io_notify_port_task_executed`).
+/// do once the lock is released.
 pub fn poll_event(
     slot: &mut SelSlot,
     fd: i32,
     readable: bool,
     writable: bool,
     error: bool,
-) -> (Vec<Action>, u32) {
+) -> Vec<Action> {
     let mut actions: Vec<Action> = Vec::new();
-    let mut driver_reads = 0;
     #[allow(clippy::needless_range_loop)]
     for dir in 0..2 {
         let Some(state) = slot.as_deref_mut() else {
@@ -913,9 +938,6 @@ pub fn poll_event(
             deselect(&mut Table(slot), DIRS[dir]);
             continue;
         }
-        if dir == 0 {
-            driver_reads += 1;
-        }
         actions.push(Box::new(move || {
             if !owner.schedule_io(fd, dir, reg) {
                 // The port is exiting and takes no more tasks (erl_port_task.c:1517 fail).
@@ -923,7 +945,7 @@ pub fn poll_event(
             }
         }));
     }
-    (actions, driver_reads)
+    actions
 }
 
 /// Execute the input or output task of `port` for registration `reg`: run
@@ -956,7 +978,7 @@ pub(crate) fn ready(port: &DriverPort, fd: i32, dir: usize, reg: u64) -> i32 {
         return 0;
     };
     let ran = owner.run_io(dir, fd, reg);
-    locked_driver(fd, |table| {
+    let rearm = |table: &mut Table| {
         if let Some(state) = table.get_mut()
             && state.dirs[dir].running == Some(reg)
         {
@@ -964,7 +986,12 @@ pub(crate) fn ready(port: &DriverPort, fd: i32, dir: usize, reg: u64) -> i32 {
             state.dirs[dir].executing = false;
             arm_dir(state, dir);
         }
-    });
+    };
+    if dir == 0 {
+        locked_driver_after_input_task(fd, rearm);
+    } else {
+        locked_driver(fd, rearm);
+    }
     // ERTS_PORT_REDS_INPUT and ERTS_PORT_REDS_OUTPUT are equal (erl_port.h:365-366).
     if ran { REDS_INPUT } else { 0 }
 }

@@ -1747,8 +1747,6 @@ pub struct ProcessHeap {
     pub(crate) alloc_ix: u16,
     pub(crate) bin_vheap: u64,
     pub(crate) native_allocation: bool,
-    /// Set once generated code has run on this heap: runtime allocations stay below `HEAP_LIMIT`.
-    pub(crate) native_redzone: bool,
     /// Words at the top of the stack that erts does not have while a BIF body runs: the native
     /// continuation the executor pushed before it ran a native BIF. HAlloc and the post-BIF
     /// collection test see `E` above them.
@@ -2115,7 +2113,6 @@ impl ProcessHeap {
             alloc_ix: NO_ALLOC_IX,
             bin_vheap: 0,
             native_allocation: false,
-            native_redzone: false,
             bif_hidden_words: 0,
             detached: false,
             abandoned_heap: WordBlock::default(),
@@ -2256,20 +2253,15 @@ impl ProcessHeap {
             Some(self.words_left())
         }
     }
-    /// erts `HeapWordsLeft` when generated code is running (`HEAP_LIMIT - HTOP`); otherwise
-    /// the interpreter's `E - HTOP`.
+    /// erts `HeapWordsLeft`: `HEAP_LIMIT - HTOP`.
     // Port of erts/emulator/beam/erl_vm.h:175 (HeapWordsLeft), OTP-29.1.1.
     pub fn words_left(&self) -> usize {
         if self.abi.heap.is_null() {
             return 0;
         }
-        let top = self.abi.htop as usize;
-        let limit = if self.native_allocation || self.native_redzone {
-            self.heap_limit_addr()
-        } else {
-            self.abi.stop as usize
-        };
-        limit.saturating_sub(top) >> 3
+        self.heap_limit_addr()
+            .saturating_sub(self.abi.htop as usize)
+            >> 3
     }
     /// Number of words between the heap and stack pointers.
     #[inline(always)]
@@ -2643,38 +2635,18 @@ impl ProcessHeap {
         self.native_allocation
     }
     /// Words a collection check must leave free for an allocation: the redzone and the CP while
-    /// generated code runs, only the redzone for a BIF the scheduler runs for a native exit.
+    /// generated code runs (the JIT's `need + S_RESERVED`), the redzone `HEAP_LIMIT` keeps
+    /// otherwise (`HeapWordsLeft`).
     pub fn check_reserve(&self) -> usize {
         if self.native_allocation {
             crate::S_RESERVED
-        } else if self.native_redzone {
-            crate::S_REDZONE
         } else {
-            0
-        }
-    }
-    /// Words a normal allocation must leave free below the stack.
-    pub fn allocation_reserve(&self) -> usize {
-        if self.native_allocation {
             crate::S_REDZONE
-        } else {
-            0
         }
-    }
-    /// Keep runtime allocations below `HEAP_LIMIT` from here on: native code is about to run.
-    pub fn arm_native_redzone(&mut self) {
-        self.native_redzone = true;
-    }
-    /// Interpreted code allocates up to the stack pointer, like the erts interpreter.
-    pub fn clear_native_redzone(&mut self) {
-        self.native_redzone = false;
     }
     /// Record whether generated Erlang code is active on this heap.
     pub fn set_native_allocation(&mut self, active: bool) {
         self.native_allocation = active;
-        // Port of erts/emulator/beam/erl_process.h (HEAP_LIMIT), OTP-29.1.1: a BIF the scheduler
-        // runs for a native call exit allocates below the redzone like one called from the JIT.
-        self.native_redzone |= active;
     }
     /// Return the current heap top and stack boundary for a VM-local bump cursor.
     /// The pointers remain valid until this heap collects or grows.
@@ -3442,12 +3414,8 @@ impl HeapAlloc for ProcessHeap {
         }
         let top = self.abi.htop as usize;
         let end = top.wrapping_add(words << 3);
-        let limit = if self.native_allocation || self.native_redzone {
-            self.heap_limit_addr()
-        } else {
-            self.abi.stop as usize
-        };
-        if end > limit || end < top {
+        // Port of erts/emulator/beam/erl_process.h:997-999 (HEAP_LIMIT), OTP-29.1.1.
+        if end > self.heap_limit_addr() || end < top {
             return None;
         }
         self.abi.htop = end as *mut u64;
