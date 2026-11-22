@@ -8,9 +8,14 @@ use std::time::{Duration, Instant};
 
 type Recorded = (Pid, Pid, u32, bool);
 struct Collector {
+    id: u64,
     output: Arc<Mutex<Vec<Recorded>>>,
 }
 impl Task for Collector {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.id
+    }
     type Message = u32;
     type SchedulerData = ();
     fn run(
@@ -51,6 +56,7 @@ fn per_pair_ordering_across_messages_and_signals() {
             .map(|_| {
                 sched
                     .spawn(Collector {
+                        id: 0,
                         output: output.clone(),
                     })
                     .unwrap()
@@ -60,6 +66,7 @@ fn per_pair_ordering_across_messages_and_signals() {
             .map(|_| {
                 sched
                     .spawn(Collector {
+                        id: 0,
                         output: output.clone(),
                     })
                     .unwrap()
@@ -105,8 +112,12 @@ fn per_pair_ordering_across_messages_and_signals() {
     }
 }
 
-struct CountTask(Arc<AtomicUsize>);
+struct CountTask(Arc<AtomicUsize>, u64);
 impl Task for CountTask {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, 1);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.1
+    }
     type Message = ();
     type SchedulerData = ();
     fn run(
@@ -136,7 +147,7 @@ fn million_tasks_ten_workers_no_lost_wakeup() {
     });
     let mut pids = Vec::with_capacity(1_000_000);
     for _ in 0..1_000_000 {
-        pids.push(sched.spawn(CountTask(counter.clone())).unwrap());
+        pids.push(sched.spawn(CountTask(counter.clone(), 0)).unwrap());
     }
     let sends = 40_000;
     std::thread::scope(|scope| {
@@ -161,12 +172,17 @@ fn million_tasks_ten_workers_no_lost_wakeup() {
 }
 
 struct SchedulingProbe {
+    id: u64,
     active: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
     release: Arc<AtomicBool>,
     complete: Arc<AtomicUsize>,
 }
 impl Task for SchedulingProbe {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.id
+    }
     type Message = ();
     type SchedulerData = ();
     fn run(
@@ -191,10 +207,15 @@ impl Task for SchedulingProbe {
 }
 
 struct PriorityCounter {
+    id: u64,
     count: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
 }
 impl Task for PriorityCounter {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.id
+    }
     type Message = ();
     type SchedulerData = ();
     fn run(
@@ -229,6 +250,7 @@ fn block_normal_limits_execution_to_one_normal_scheduler() {
     scheduler
         .spawn_priority(
             SchedulingProbe {
+                id: 0,
                 active: active.clone(),
                 peak: peak.clone(),
                 release: release.clone(),
@@ -240,6 +262,7 @@ fn block_normal_limits_execution_to_one_normal_scheduler() {
     scheduler
         .spawn_priority(
             SchedulingProbe {
+                id: 0,
                 active: active.clone(),
                 peak: peak.clone(),
                 release: release.clone(),
@@ -280,6 +303,7 @@ fn low_priority_gets_one_quantum_per_eight_normal_quanta() {
     scheduler
         .spawn_priority(
             PriorityCounter {
+                id: 0,
                 count: normal.clone(),
                 stop: stop.clone(),
             },
@@ -289,6 +313,7 @@ fn low_priority_gets_one_quantum_per_eight_normal_quanta() {
     scheduler
         .spawn_priority(
             PriorityCounter {
+                id: 0,
                 count: low.clone(),
                 stop: stop.clone(),
             },
@@ -310,8 +335,12 @@ fn low_priority_gets_one_quantum_per_eight_normal_quanta() {
 
 #[test]
 fn hot_mailbox_repeated_waits_do_not_lose_wakes() {
-    struct One(Arc<AtomicUsize>);
+    struct One(Arc<AtomicUsize>, u64);
     impl Task for One {
+        const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, 1);
+        fn common_id_mut(&mut self) -> &mut u64 {
+            &mut self.1
+        }
         type Message = ();
         type SchedulerData = ();
         fn run(
@@ -336,7 +365,7 @@ fn hot_mailbox_repeated_waits_do_not_lose_wakes() {
         max_processes: 1,
         ..Config::default()
     });
-    let pid = sched.spawn(One(count.clone())).unwrap();
+    let pid = sched.spawn(One(count.clone(), 0)).unwrap();
     std::thread::scope(|scope| {
         for _ in 0..4 {
             let sched = &sched;
@@ -356,11 +385,19 @@ fn hot_mailbox_repeated_waits_do_not_lose_wakes() {
 
 #[test]
 fn worker_blocks_preserve_sender_message_signal_order() {
-    enum Work {
+    struct Work {
+        id: u64,
+        kind: WorkKind,
+    }
+    enum WorkKind {
         Producer(Pid),
         Sink(Arc<Mutex<Vec<(Pid, u32)>>>),
     }
     impl Task for Work {
+        const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+        fn common_id_mut(&mut self) -> &mut u64 {
+            &mut self.id
+        }
         type Message = u32;
         type SchedulerData = ();
         fn run(
@@ -369,8 +406,8 @@ fn worker_blocks_preserve_sender_message_signal_order() {
             _: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |this, ctx| match this {
-                Work::Producer(to) => {
+            esdp.with_ctx(c_p, |this, ctx| match &mut this.kind {
+                WorkKind::Producer(to) => {
                     for sequence in 0..1_000 {
                         if sequence % 2 == 0 {
                             ctx.send(*to, sequence).unwrap();
@@ -382,7 +419,7 @@ fn worker_blocks_preserve_sender_message_signal_order() {
                         ctx.erts_proc_exit_free(this);
                     }
                 }
-                Work::Sink(output) => {
+                WorkKind::Sink(output) => {
                     while let Some(event) = ctx.receive() {
                         let sequence = match event.payload {
                             Payload::Message(value) => value,
@@ -404,9 +441,21 @@ fn worker_blocks_preserve_sender_message_signal_order() {
         max_processes: 5,
         ..Config::default()
     });
-    let sink = sched.spawn(Work::Sink(output.clone())).unwrap();
+    let sink = sched
+        .spawn(Work {
+            id: 0,
+            kind: WorkKind::Sink(output.clone()),
+        })
+        .unwrap();
     let producers: Vec<_> = (0..4)
-        .map(|_| sched.spawn(Work::Producer(sink)).unwrap())
+        .map(|_| {
+            sched
+                .spawn(Work {
+                    id: 0,
+                    kind: WorkKind::Producer(sink),
+                })
+                .unwrap()
+        })
         .collect();
     let deadline = Instant::now() + Duration::from_secs(10);
     while output.lock().unwrap().len() < 4_000 && Instant::now() < deadline {
@@ -426,12 +475,20 @@ fn worker_blocks_preserve_sender_message_signal_order() {
 
 #[test]
 fn ping_pong_gives_external_work_a_turn() {
-    enum Work {
+    struct Work {
+        id: u64,
+        kind: WorkKind,
+    }
+    enum WorkKind {
         Ping(Pid, Arc<AtomicUsize>),
         Observe(Arc<AtomicUsize>, Arc<AtomicUsize>),
     }
     const LIMIT: usize = 1_000_000;
     impl Task for Work {
+        const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+        fn common_id_mut(&mut self) -> &mut u64 {
+            &mut self.id
+        }
         type Message = ();
         type SchedulerData = ();
         fn run(
@@ -440,8 +497,8 @@ fn ping_pong_gives_external_work_a_turn() {
             _: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |this, ctx| match this {
-                Work::Ping(to, count) => {
+            esdp.with_ctx(c_p, |this, ctx| match &mut this.kind {
+                WorkKind::Ping(to, count) => {
                     if ctx.receive().is_some() {
                         let value = count.fetch_add(1, Ordering::Relaxed) + 1;
                         if value < LIMIT {
@@ -452,7 +509,7 @@ fn ping_pong_gives_external_work_a_turn() {
                         let _ = ctx.clear_active_unless_queued();
                     }
                 }
-                Work::Observe(count, observed) => {
+                WorkKind::Observe(count, observed) => {
                     observed.store(count.load(Ordering::Relaxed), Ordering::Release);
                     {
                         ctx.erts_proc_exit_free(this);
@@ -471,11 +528,21 @@ fn ping_pong_gives_external_work_a_turn() {
     let first = Pid::new(0, 0);
     let second = Pid::new(1, 0);
     assert_eq!(
-        sched.spawn(Work::Ping(second, count.clone())).unwrap(),
+        sched
+            .spawn(Work {
+                id: 0,
+                kind: WorkKind::Ping(second, count.clone())
+            })
+            .unwrap(),
         first
     );
     assert_eq!(
-        sched.spawn(Work::Ping(first, count.clone())).unwrap(),
+        sched
+            .spawn(Work {
+                id: 0,
+                kind: WorkKind::Ping(first, count.clone())
+            })
+            .unwrap(),
         second
     );
     sched.send(first, first, ()).unwrap();
@@ -485,7 +552,10 @@ fn ping_pong_gives_external_work_a_turn() {
     }
     assert!(count.load(Ordering::Relaxed) >= 100);
     sched
-        .spawn(Work::Observe(count.clone(), observed.clone()))
+        .spawn(Work {
+            id: 0,
+            kind: WorkKind::Observe(count.clone(), observed.clone()),
+        })
         .unwrap();
     while observed.load(Ordering::Acquire) == usize::MAX && Instant::now() < deadline {
         std::thread::yield_now();
@@ -495,8 +565,14 @@ fn ping_pong_gives_external_work_a_turn() {
 
 #[test]
 fn pid_generation() {
-    struct Exit;
+    struct Exit {
+        id: u64,
+    }
     impl Task for Exit {
+        const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+        fn common_id_mut(&mut self) -> &mut u64 {
+            &mut self.id
+        }
         type Message = ();
         type SchedulerData = ();
         fn run(
@@ -515,13 +591,13 @@ fn pid_generation() {
         max_processes: 1,
         ..Config::default()
     });
-    let first = sched.spawn(Exit).unwrap();
+    let first = sched.spawn(Exit { id: 0 }).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while sched.lookup(first) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(!sched.lookup(first));
-    let second = sched.spawn(Exit).unwrap();
+    let second = sched.spawn(Exit { id: 0 }).unwrap();
     // erts hands out the next free-ring data, not the slot just released.
     assert_ne!(first, second);
     assert_eq!(Pid::from_term(second.to_term().unwrap()), Some(second));
@@ -535,7 +611,7 @@ fn timer_firing() {
         max_processes: 2,
         ..Config::default()
     });
-    let pid = sched.spawn(CountTask(counter.clone())).unwrap();
+    let pid = sched.spawn(CountTask(counter.clone(), 0)).unwrap();
     let cancelled = sched.start_timer(pid, 60_000, ()).unwrap();
     let (reply, answer) = std::sync::mpsc::channel();
     sched.cancel_timer_async(cancelled, move |remaining| {
@@ -560,7 +636,7 @@ fn threaded_timer_wakes_its_assigned_worker() {
         ..Config::default()
     });
     let pids: Vec<_> = (0..4)
-        .map(|_| sched.spawn(CountTask(count.clone())).unwrap())
+        .map(|_| sched.spawn(CountTask(count.clone(), 0)).unwrap())
         .collect();
     sched.start_timer(pids[3], 20, ()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -574,12 +650,17 @@ fn threaded_timer_wakes_its_assigned_worker() {
 /// which waits for every other scheduler. The collector must not hold thread progress
 /// while it waits, or both schedulers wait for each other forever.
 struct ProgressRacer {
+    id: u64,
     blocker: bool,
     rounds: Arc<AtomicUsize>,
     bound: bool,
 }
 
 impl Task for ProgressRacer {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.id
+    }
     type Message = u32;
     type SchedulerData = ();
     fn run(
@@ -620,6 +701,7 @@ fn thread_progress_block_and_statistics_do_not_deadlock() {
     for (blocker, rounds) in [(true, &blocker_rounds), (false, &stats_rounds)] {
         sched
             .spawn(ProgressRacer {
+                id: 0,
                 blocker,
                 rounds: Arc::clone(rounds),
                 bound: false,
@@ -645,6 +727,7 @@ fn thread_progress_block_and_statistics_do_not_deadlock() {
 /// A later operation waits for every slice that was running when it was scheduled, and does
 /// not block the scheduler that scheduled it.
 struct LaterWaiter {
+    id: u64,
     spinner: bool,
     bound: bool,
     spinning: Arc<AtomicBool>,
@@ -661,6 +744,10 @@ fn later_waiter_fired(data: *mut ()) {
 }
 
 impl Task for LaterWaiter {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.id
+    }
     type Message = u32;
     type SchedulerData = ();
     fn run(
@@ -715,6 +802,7 @@ fn thread_progress_later_waits_for_running_slices_without_blocking() {
     for spinner in [true, false] {
         sched
             .spawn(LaterWaiter {
+                id: 0,
                 spinner,
                 bound: false,
                 spinning: Arc::clone(&spinning),
@@ -745,6 +833,7 @@ fn thread_progress_later_waits_for_running_slices_without_blocking() {
 /// erl_process.c:2295-2368: `table_updater` schedules `scheduled_deleter` as a later cleanup
 /// op from inside `lop->func`. With one scheduler the nested op must still run.
 struct NestedCleanup {
+    id: u64,
     parent: ErtsThrPrgrLaterOp,
     child: ErtsThrPrgrLaterOp,
     parent_ran: Arc<AtomicBool>,
@@ -772,6 +861,10 @@ fn nested_cleanup_child(data: *mut ()) {
 }
 
 impl Task for NestedCleanup {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.id
+    }
     type Message = u32;
     type SchedulerData = ();
     fn run(
@@ -807,6 +900,7 @@ fn nested_later_cleanup_op_from_callback_runs_on_one_scheduler() {
     let child_ran = Arc::new(AtomicBool::new(false));
     sched
         .spawn(NestedCleanup {
+            id: 0,
             parent: ErtsThrPrgrLaterOp::new(),
             child: ErtsThrPrgrLaterOp::new(),
             parent_ran: Arc::clone(&parent_ran),
@@ -828,8 +922,14 @@ fn nested_later_cleanup_op_from_callback_runs_on_one_scheduler() {
     }
 }
 
-struct Idle;
+struct Idle {
+    id: u64,
+}
 impl Task for Idle {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.id
+    }
     type Message = ();
     type SchedulerData = ();
     fn run(
@@ -877,7 +977,7 @@ fn progress_slot_releases_after_thread_progress() {
     // The slot's reference is dropped by a later operation once every managed thread passed a
     // progress point; idle schedulers get there on their own.
     // An unmanaged thread's later operation runs when a scheduler next runs: keep one busy.
-    let pid = sched.spawn(Idle).unwrap();
+    let pid = sched.spawn(Idle { id: 0 }).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while Arc::strong_count(&value) != 1 && Instant::now() < deadline {
         sched.send(pid, pid, ()).unwrap();
@@ -891,10 +991,15 @@ fn wait_timer_keeps_its_position_across_reentry() {
     // A receive timer set once (erts' F_INSLPQUEUE) keeps its wheel position when a
     // non-matching message makes the process scan and wait again.
     struct Timed {
+        id: u64,
         pos: Option<u64>,
         fired: Arc<Mutex<Option<Instant>>>,
     }
     impl Task for Timed {
+        const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+        fn common_id_mut(&mut self) -> &mut u64 {
+            &mut self.id
+        }
         type Message = ();
         type SchedulerData = ();
         fn run(
@@ -935,6 +1040,7 @@ fn wait_timer_keeps_its_position_across_reentry() {
     let start = Instant::now();
     let pid = sched
         .spawn(Timed {
+            id: 0,
             pos: None,
             fired: fired.clone(),
         })

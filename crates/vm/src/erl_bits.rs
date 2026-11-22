@@ -6,6 +6,9 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_bits::{MatchOps, SegFlags};
 use arinsal_term::Term;
 
+/// `make_list(0)`: the non-value list-tag sentinel consumed by the BeamAsm max-heap check.
+const BS_GET_INTEGER_EXIT_SENTINEL: u64 = 1;
+
 /// Creates the empty writable binary for a native `bs_init_writable`.
 // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:985-1000 and erl_bits.c:2002
 // (erts_bs_init_writable), OTP-29.1.1.
@@ -182,6 +185,12 @@ pub extern "C" fn beam_jit_bs_get_integer(
             return crate::native_hooks::raw(Term::NON_VALUE);
         };
         process.ensure_native_roots(words_needed, &mut registers.x_reg_array[..root_count]);
+        // Port of erts/emulator/beam/jit/beam_jit_common.cpp:900-902
+        // (beam_jit_bs_get_integer): gc_test may kill the process; the empty-list sentinel makes
+        // emit_bs_get_any_int enter do_schedule instead of continuing with a result.
+        if process.erts_c_p_state_exiting() {
+            return BS_GET_INTEGER_EXIT_SENTINEL;
+        }
         let context = registers.x_reg_array[live];
         return get_integer_inner(process, context, size as u64, flags as u32);
     }

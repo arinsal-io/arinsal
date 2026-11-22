@@ -227,3 +227,35 @@ fn test_multithreaded_execution() {
         h.join().expect("thread panicked");
     }
 }
+
+/// Patching code must not take execute permission away from the page it is on: other
+/// scheduler threads keep running code there (erts writes breakpoint flags through the RW
+/// alias of its dual mapping, `erts_asm_bp_set_flag(ci_rw, ci_exec, ..)`). Running a function
+/// from inside `write` of a block on the same page is the single-threaded form of that race.
+/// macOS has per-thread W^X instead (MAP_JIT), where the writing thread itself cannot execute.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+#[test]
+fn code_on_a_page_runs_while_the_page_is_written() {
+    let mut mem = CodeMemory::new(4096).expect("allocate CodeMemory");
+    let add = mem.alloc(8).expect("alloc add block");
+    let patched = mem.alloc(8).expect("alloc patched block");
+    mem.write(add, 8, |bytes| {
+        bytes[0..4].copy_from_slice(&0x8b01_0000u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&0xd65f_03c0u32.to_le_bytes());
+    })
+    .expect("write add block");
+
+    type BinOp = extern "C" fn(u64, u64) -> u64;
+    let add_fn: BinOp = mem.entry::<BinOp>(add).get();
+
+    let during = mem
+        .write(patched, 8, |bytes| {
+            bytes[0..4].copy_from_slice(&0xcb01_0000u32.to_le_bytes());
+            bytes[4..8].copy_from_slice(&0xd65f_03c0u32.to_le_bytes());
+            add_fn(40, 2)
+        })
+        .expect("write patched block");
+    assert_eq!(during, 42);
+    let sub_fn: BinOp = mem.entry::<BinOp>(patched).get();
+    assert_eq!(sub_fn(40, 2), 38);
+}

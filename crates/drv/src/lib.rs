@@ -26,7 +26,9 @@ mod select;
 mod task;
 mod timer;
 
-pub use asyncq::{init_async_pool, set_async_threads};
+pub use asyncq::{
+    erts_async_ready_clean, erts_check_async_ready, erts_init_async, set_async_threads,
+};
 /// Drain queued async driver calls and join the async workers during runtime exit.
 pub fn flush_async_exit() {
     asyncq::flush_exit();
@@ -646,9 +648,6 @@ pub trait PortHost: Send + Sync {
     /// Put the port, which has scheduled tasks now, on its run queue so a normal
     /// scheduler executes it (erl_port_task.c:1576-1598, erts_port_task_schedule).
     fn enqueue_port(&self, port: PortRef);
-    /// Run `ready` (an async job's `ready_async`) as auxiliary work of normal scheduler
-    /// `sched_id` (erl_async.c:227 async_reply, `ERTS_SSI_AUX_WORK_ASYNC_READY`).
-    fn schedule_async_ready(&self, sched_id: usize, ready: Box<dyn FnOnce() + Send>);
     /// `profile_runnable_port`: the port became runnable (`active`) or inactive.
     fn profile_runnable_port(&self, _port: &DriverPort, _active: bool) {}
     /// `trace_sched_ports`: the port is scheduled in or out.

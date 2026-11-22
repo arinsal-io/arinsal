@@ -1562,7 +1562,9 @@ pub struct ErtsSignalPrivQueues {
 // Port of erts/emulator/beam/erl_process.h (`struct process`), OTP-29.1.1.
 #[repr(C)]
 pub struct NativeAbi {
-    /// `p->common.id`: the tagged pid, offset 0 of erts `ErtsPTabElementCommon`.
+    /// `p->common.id`: the tagged pid, offset 0 of erts `ErtsPTabElementCommon`. The one
+    /// copy of the identifier: the process table writes it before the process is published
+    /// (`erts_ptab_new_element`) and reads it here for every lookup.
     pub self_pid: u64,
     /// Rest of `ErtsPTabElementCommon` (`refc`, `timer`, `u`, `tracee`) through offset 80.
     pub _pad_8_80: [u8; 72],
@@ -1989,6 +1991,9 @@ impl ProcessHeap {
     /// Byte offset of `bin_vheap_sz` in the heap, which starts `c_p`.
     pub const BIN_VHEAP_SIZE_OFFSET: usize =
         std::mem::offset_of!(ProcessHeap, abi) + std::mem::offset_of!(NativeAbi, bin_vheap_sz);
+    /// Byte offset of `c_p->common.id` in the heap, which starts `c_p`.
+    pub const COMMON_ID_OFFSET: usize =
+        std::mem::offset_of!(ProcessHeap, abi) + std::mem::offset_of!(NativeAbi, self_pid);
     /// Byte offset of `c_p->state` in the heap, which starts `c_p`.
     pub const STATE_OFFSET: usize =
         std::mem::offset_of!(ProcessHeap, abi) + std::mem::offset_of!(NativeAbi, state);

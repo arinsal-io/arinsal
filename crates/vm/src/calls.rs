@@ -254,13 +254,21 @@ impl Vm {
         let (module, function) = (module.to_owned(), function.to_owned());
         let args = self.x_regs().ok()?[..arity].to_vec();
         let resumed = p.cold.as_ref().is_some_and(
-            |cold| matches!(&cold.traced_native_call, Some((m, ip, _)) if (*m, *ip) == site),
+            |cold| matches!(&cold.traced_native_call, Some((m, ip, _, _)) if (*m, *ip) == site),
         );
         if !resumed {
             let actions =
                 crate::trace::bif_call_event(self, p, ctx, &module, &function, &args, scan)
                     .unwrap_or_default();
-            p.cold_mut().traced_native_call = Some((site.0, site.1, actions));
+            // erts keeps the traced function's MFA in its return_trace frame (beam_bp.c
+            // do_call_trace: `E[0] = make_cp(&info->mfa.module)`), so the return or exception
+            // event of a BIF that trapped names the BIF, not its continuation.
+            p.cold_mut().traced_native_call = Some((
+                site.0,
+                site.1,
+                actions,
+                (module.clone(), function.clone(), arity),
+            ));
         }
         Some((module, function, args))
     }
@@ -318,7 +326,7 @@ impl Vm {
         args: &[Term],
         outcome: Result<Term, Term>,
     ) {
-        let Some((site_module, site_ip, actions)) = p
+        let Some((site_module, site_ip, actions, _)) = p
             .cold
             .as_mut()
             .and_then(|cold| cold.traced_native_call.take())

@@ -634,26 +634,6 @@ pub(crate) fn flag(process: &mut Process, name: Atom, value: Term) -> Result<Ter
             process.set_off_heap_msgq(value == Term::atom(arinsal_term::atoms::OFF_HEAP));
             previous
         }
-        arinsal_term::atoms::SENSITIVE => {
-            if value != Term::atom(arinsal_term::atoms::TRUE)
-                && value != Term::atom(arinsal_term::atoms::FALSE)
-            {
-                return Err(badarg());
-            }
-            // Port of erts/emulator/beam/bif.c:2173 (process_flag sensitive), OTP-29.1.1.
-            let pid = process.self_pid().ok_or_else(badarg)?;
-            let old = crate::trace::set_sensitive(
-                process,
-                pid,
-                value == Term::atom(arinsal_term::atoms::TRUE),
-            );
-            set_flag(process, "sensitive", value);
-            Term::atom(if old {
-                arinsal_term::atoms::TRUE
-            } else {
-                arinsal_term::atoms::FALSE
-            })
-        }
         // Port of erts/emulator/beam/bif.c:2031-2041 (process_flag_2, am_async_dist), OTP-29.1.1.
         arinsal_term::atoms::ASYNC_DIST => {
             let on = if value == Term::atom(arinsal_term::atoms::TRUE) {
@@ -1049,7 +1029,7 @@ fn process_info_aux(
             flag_value(src.read(process), text).unwrap_or_else(|| match text {
                 "priority" => Term::atom(arinsal_term::atoms::NORMAL),
                 "error_handler" => Term::atom(arinsal_term::atoms::ERROR_HANDLER),
-                "sensitive" | "save_calls" => Term::atom(arinsal_term::atoms::FALSE),
+                "save_calls" => Term::atom(arinsal_term::atoms::FALSE),
                 _ => Term::small(0).unwrap(),
             })
         }
@@ -1076,7 +1056,7 @@ fn process_info_aux(
             current_stacktrace(process, reserve, include_i)?
         }
         15 => process_info_item_garbage_collection(src, process, *reserve)?,
-        33 => process_info_item_garbage_collection_info(process, *reserve)?,
+        33 => process_info_item_garbage_collection_info(src, process, *reserve)?,
         // Port of erts/emulator/beam/erl_bif_info.c:2183 (ERTS_PI_IX_LAST_CALLS), OTP-29.1.1.
         24 => match crate::trace::saved_calls(src.read(process)) {
             None => Term::atom(arinsal_term::atoms::FALSE),
@@ -1808,34 +1788,42 @@ pub(crate) fn process_gc_info(
 
 #[inline(never)]
 fn process_info_item_garbage_collection_info(
+    src: InfoSource<'_>,
     process: &mut Process,
     reserve: usize,
 ) -> Result<Term, VmError> {
-    // erts_process_gc_info first sizes all eleven unsigned integers without allocating, then
-    // process_info_aux reserves exactly that size and reads the values again while building.
-    let sized = process.heap.gc_info_words();
-    let mut entries = gc_info_entries(
-        process,
+    // erts_process_gc_info(rp, ...) first sizes all eleven unsigned integers without
+    // allocating, then process_info_aux reserves exactly that size on `hfact` and reads `rp`
+    // again while building. Only when `hfact` is rp's own heap (`rp == c_p` asking about itself)
+    // does that reservation show in the second read; a direct read of another process builds on
+    // the caller's heap and a request signal on a self-contained message, neither of which
+    // touches rp.
+    let rp = src.read(process);
+    let sized = rp.heap.gc_info_words();
+    let words = gc_info_entries(
+        rp,
         sized.old_heap_block_size,
         sized.heap_block_size,
         sized.mbuf_size,
         sized.recent_size,
         sized.old_heap_size,
         sized.heap_size,
-    );
-    let words = entries
-        .iter()
-        .map(|(_, value)| 5 + uint_words(*value))
-        .sum();
-    let sizing_words = process.heap.gc_info_words_with_result(words);
-    entries = gc_info_entries(
-        process,
-        sizing_words.old_heap_block_size,
-        sizing_words.heap_block_size,
-        sizing_words.mbuf_size,
-        sizing_words.recent_size,
-        sizing_words.old_heap_size,
-        sizing_words.heap_size,
+    )
+    .iter()
+    .map(|(_, value)| 5 + uint_words(*value))
+    .sum();
+    let read = match src {
+        InfoSource::Caller => rp.heap.gc_info_words_with_result(words),
+        InfoSource::CallerForOther | InfoSource::Other(_) => sized,
+    };
+    let entries = gc_info_entries(
+        rp,
+        read.old_heap_block_size,
+        read.heap_block_size,
+        read.mbuf_size,
+        read.recent_size,
+        read.old_heap_size,
+        read.heap_size,
     );
     info_produce(process, reserve, words, |block| {
         let mut rows = [Term::NIL; 11];
@@ -2165,16 +2153,10 @@ fn resolve_mfa_atoms(vm: Option<&Vm>, process: &Process) -> Result<(Atom, Atom, 
     if let Some((module, function, arity)) = crate::erl_nfunc_sched::trampoline_mfa(process) {
         return Ok((intern(module)?, intern(function)?, arity));
     }
-    if let Some(pending) = process
-        .cold
-        .as_ref()
-        .and_then(|cold| cold.bif_trap.as_ref())
-    {
-        return Ok((
-            pending.export.module(),
-            pending.export.function(),
-            pending.export.arity(),
-        ));
+    // A process scheduled out at `beam_bif_export_trap` has `rp->current` at its trap
+    // export's MFA (ERTS_BIF_PREP_TRAP).
+    if let Some(export) = crate::bif_traps::pending_export_trap(process) {
+        return Ok((export.module(), export.function(), export.arity()));
     }
     if let Some((function, _)) = native_call_site(process) {
         return Ok((
@@ -3329,7 +3311,6 @@ pub(crate) fn trace_flag_bit(name: &str) -> Option<u64> {
 
 // Port of erts/emulator/beam/erl_bif_trace.c:890 (erts_internal_trace_3), OTP-29.1.1.
 pub(crate) fn trace(
-    vm: &mut Vm,
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     session: u64,
@@ -3417,8 +3398,6 @@ pub(crate) fn trace(
         | crate::trace::PORTS
         | crate::trace::SCHEDULER_ID;
     let port_mask = mask & PORT_FLAGS;
-    let had_return_to =
-        mask & crate::trace::RETURN_TO != 0 && crate::trace::return_to_enabled(process);
     // Port of erts/emulator/beam/erl_bif_trace.c:853-863 and 1103-1108 (start_trace), OTP-29.1.1:
     // a tracee keeps a live tracer; such tracees are skipped and not counted.
     let apply = |process: &mut Process, pid: Pid| {
@@ -3571,13 +3550,6 @@ pub(crate) fn trace(
         }
     };
     // Port of erts/emulator/beam/erl_bif_trace.c:890-1168 (erts_internal_trace_3), OTP-29.1.1.
-    // Return instructions read process flags directly in erts; refresh code only when the
-    // runtime-wide need for return-to instrumentation changes.
-    if mask & crate::trace::RETURN_TO != 0
-        && had_return_to != crate::trace::return_to_enabled(process)
-    {
-        vm.refresh_all_trace_breakpoints(process);
-    }
     Term::small(matches as i64).ok_or_else(badarg)
 }
 
@@ -4166,14 +4138,19 @@ fn trace_info_function(
         // trace_info_finisher phases 0-2), OTP-29.1.1.
         // Resumed after the last barrier, the caller builds the result again
         // (bif_trace_info_finish_trap).
-        let finish = process
-            .cold
-            .as_mut()
-            .and_then(|cold| {
-                cold.trace_finish
-                    .take_if(|finish| finish.stages.is_empty() && finish.result.is_none())
-            })
-            .map(|boxed| *boxed);
+        let finish = process.runtime.and_then(|runtime| {
+            let mut pending = runtime
+                .trace_finish
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending
+                .take_if(|finish| {
+                    finish.resume_pid == ctx.pid()
+                        && finish.stages.is_empty()
+                        && finish.result.is_none()
+                })
+                .map(|boxed| *boxed)
+        });
         let counters = if let Some(finish) = finish {
             (finish.timem_time, finish.timem_memory)
         } else {
@@ -4189,9 +4166,7 @@ fn trace_info_function(
                 session,
             );
             let finish = advance_timem_trace_finish(process, ctx, finish)?;
-            let counters = (finish.timem_time.clone(), finish.timem_memory.clone());
-            process.cold_mut().trace_finish = Some(Box::new(finish));
-            counters
+            (finish.timem_time.clone(), finish.timem_memory.clone())
         };
         info = crate::trace_bp::function_info(
             process, session, &module, &function, arity, want, false,
@@ -4512,29 +4487,17 @@ pub(crate) fn with_code_mod_permission(
 ) -> Result<Term, VmError> {
     let pid = ctx.pid();
     let runtime = process.runtime;
-    let mut skip_seize = false;
-    if let Some(finish) = process
-        .cold
-        .as_mut()
-        .and_then(|cold| cold.trace_finish.take().map(|boxed| *boxed))
-    {
-        if !finish.stages.is_empty() {
-            // erts keeps the stager suspended until `smp_bp_finisher` finishes every
-            // `erts_finish_breakpointing` stage. A BIF retry must not re-enqueue
-            // `finish_bp.barrier` while that node is still in `awdp->later_op`.
-            process.cold_mut().trace_finish = Some(Box::new(finish));
-            return Err(crate::natives::bif::erts_bif_yield(
-                process, bif_number, args,
-            ));
-        }
-        if finish.result.is_none() {
-            // bif_trace_info_finish_trap: `smp_bp_finisher` collected the counters;
-            // the permission is still ours (erl_bif_trace.c:2125).
-            process.cold_mut().trace_finish = Some(Box::new(finish));
-            skip_seize = true;
-        }
-        // A leftover `TraceFinish` after `ERTS_BIF_YIELD_RETURN` is dropped; seize again.
-    }
+    // `trace_info_state` and `finish_bp` are node state in erl_bif_trace.c. The caller
+    // retries only after its runtime-owned finisher has completed all barrier stages.
+    let skip_seize = runtime.is_some_and(|runtime| {
+        let finish = runtime
+            .trace_finish
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        finish.as_ref().is_some_and(|finish| {
+            finish.resume_pid == pid && finish.stages.is_empty() && finish.result.is_none()
+        })
+    });
     if !skip_seize
         && let Some(runtime) = &runtime
         && !crate::natives::code::try_seize_code_mod_permission(runtime, process, pid)
@@ -4544,28 +4507,21 @@ pub(crate) fn with_code_mod_permission(
         ));
     }
     let result = body(vm, process, ctx);
-    let pending = match process.cold.as_mut() {
-        Some(cold) => {
-            if cold
-                .trace_finish
-                .as_ref()
-                .is_some_and(|finish| finish.stages.is_empty() && finish.result.is_none())
-            {
-                cold.trace_finish = None;
-            }
-            cold.trace_finish.is_some()
-        }
-        None => false,
-    };
+    let pending_result = runtime.and_then(|runtime| {
+        let finish = runtime
+            .trace_finish
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        finish
+            .as_ref()
+            .filter(|finish| finish.resume_pid == pid)
+            .map(|finish| finish.result)
+    });
+    let pending = pending_result.is_some();
     if matches!(result, Err(VmError::Yield)) && pending {
         // Port of erl_bif_trace.c:516 (`ERTS_BIF_YIELD_RETURN`) when `finish.result` is
         // the match count, else `ERTS_BIF_YIELDn` so `trace_info` rebuilds after resume.
-        if let Some(n) = process
-            .cold
-            .as_ref()
-            .and_then(|cold| cold.trace_finish.as_ref())
-            .and_then(|finish| finish.result)
-        {
+        if let Some(Some(n)) = pending_result {
             return Err(crate::natives::code::erts_bif_yield_return(
                 process,
                 Term::small(n).ok_or_else(badarg)?,
@@ -4581,75 +4537,59 @@ pub(crate) fn with_code_mod_permission(
     result
 }
 
-/// Waits for a code barrier: the caller is suspended until every scheduler passed
-/// `erts_schedule_code_barrier`. Returns false when the wait already happened (no runtime
-/// to resume the caller, so it blocks).
-// Port of erts/emulator/beam/erl_bif_trace.c:509-516 (`erts_schedule_code_barrier` of
-// `finish_bp.barrier`, then suspend) and :535-581 (`smp_bp_finisher` resume), OTP-29.1.1.
-fn suspend_for_code_barrier(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>) -> bool {
-    let Some(runtime) = process.runtime else {
-        ctx.block_thread_progress(std::time::Duration::ZERO);
-        return false;
-    };
-    let pid = ctx.pid();
-    crate::suspend::suspend_self(process);
-    let finish = process
-        .cold_mut()
-        .trace_finish
-        .as_mut()
-        .expect("code-barrier wait parks TraceFinish first");
-    finish.resume_runtime = Some(runtime);
-    finish.resume_pid = pid;
-    let later_data = std::ptr::from_ref(&**finish).cast_mut().cast();
-    crate::code_ix::erts_schedule_code_barrier_from_ctx(
-        ctx,
-        &finish.barrier,
-        resume_trace_finish,
-        later_data,
-    );
-    true
-}
-
-/// Port of erts/emulator/beam/erl_bif_trace.c:535-581 (`smp_bp_finisher`), OTP-29.1.1:
-/// after unlink, `erts_finish_breakpointing`; if not done, `erts_schedule_code_barrier` of
-/// the same `finish_bp.barrier`; if done, release the permission and `erts_resume`.
+/// Finishes one node-owned trace operation after each code barrier. OTP stores these
+/// continuations in `finish_bp` / `trace_info_state`, not in the suspended process.
+// Port of erts/emulator/beam/erl_bif_trace.c:535-590 (`smp_bp_finisher`) and 2052-2100
+// (`trace_info_finisher`), OTP-29.1.1.
 fn resume_trace_finish(data: *mut ()) {
-    let finish = crate::code_ix::later_data_mut::<crate::trace_bp::TraceFinish>(data);
+    let runtime = crate::code_ix::later_data::<crate::process::Runtime>(data);
+    let mut pending = runtime
+        .trace_finish
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(finish) = pending.as_deref_mut() else {
+        return;
+    };
     if let Some(stage) = finish.stages.pop_front() {
-        dispatch_finish_stage_runtime(finish, stage);
+        dispatch_finish_stage_runtime(runtime, finish, stage);
         if !finish.stages.is_empty() {
-            schedule_smp_bp_finisher(finish, data);
+            schedule_smp_bp_finisher(runtime, &finish.barrier);
             return;
         }
     }
-    let (runtime, pid, yield_return) = (
-        finish.resume_runtime,
+    let (pid, yield_return, caller_exiting) = (
         finish.resume_pid,
         finish.result.is_some(),
+        finish.caller_exiting,
     );
-    if let Some(runtime) = runtime {
-        // smp_bp_finisher releases before resume; trace_info_finisher leaves the
-        // permission for bif_trace_info_finish_trap (the retried BIF).
-        if yield_return {
-            crate::natives::code::release_code_mod_permission(runtime);
-        }
+    if yield_return || caller_exiting {
+        pending.take();
+    }
+    drop(pending);
+
+    // `trace_info_trap_destructor` leaves the finisher alive until its last barrier, then
+    // releases the permission instead of returning into a caller that exited in the meantime.
+    if yield_return || caller_exiting {
+        crate::natives::code::release_code_mod_permission(runtime);
+    }
+    if !caller_exiting {
         crate::natives::code::resume_suspended(runtime, pid);
     }
 }
 
 /// Port of erl_bif_trace.c:537-539 (`erts_schedule_code_barrier(&finish_bp.barrier, ...)`).
-fn schedule_smp_bp_finisher(finish: &crate::trace_bp::TraceFinish, data: *mut ()) {
-    let Some(runtime) = finish.resume_runtime else {
-        return;
-    };
+fn schedule_smp_bp_finisher(
+    runtime: &crate::process::Runtime,
+    barrier: &crate::code_ix::ErtsCodeBarrier,
+) {
     let Ok(scheduler) = runtime.scheduler() else {
         return;
     };
     crate::code_ix::erts_schedule_code_barrier(
         scheduler,
-        &finish.barrier,
+        barrier,
         resume_trace_finish,
-        data,
+        std::ptr::from_ref(runtime).cast_mut().cast(),
     );
 }
 
@@ -4689,15 +4629,25 @@ fn park_trace_finish(
     ctx: &mut RunCtx<'_, crate::Process>,
     mut finish: crate::trace_bp::TraceFinish,
 ) -> Result<crate::trace_bp::TraceFinish, VmError> {
-    process.cold_mut().trace_finish = Some(Box::new(finish));
-    if suspend_for_code_barrier(process, ctx) {
+    if let Some(runtime) = process.runtime {
+        finish.resume_pid = ctx.pid();
+        finish.caller_exiting = false;
+        crate::suspend::suspend_self(process);
+        let mut pending = runtime
+            .trace_finish
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        debug_assert!(pending.is_none());
+        *pending = Some(Box::new(finish));
+        let finish = pending.as_deref().expect("trace finisher was installed");
+        crate::code_ix::erts_schedule_code_barrier_from_ctx(
+            ctx,
+            &finish.barrier,
+            resume_trace_finish,
+            std::ptr::from_ref(runtime).cast_mut().cast(),
+        );
         return Err(VmError::Yield);
     }
-    finish = *process
-        .cold_mut()
-        .trace_finish
-        .take()
-        .expect("code-barrier wait parked TraceFinish");
     // No scheduler: erts_blocking_code_barrier between stages.
     loop {
         ctx.block_thread_progress(std::time::Duration::ZERO);
@@ -4729,12 +4679,10 @@ fn dispatch_finish_stage(
 
 /// [`dispatch_finish_stage`] from `smp_bp_finisher` (node-global `finish_bp`).
 fn dispatch_finish_stage_runtime(
+    runtime: &crate::process::Runtime,
     finish: &mut crate::trace_bp::TraceFinish,
     stage: crate::trace_bp::FinishStage,
 ) {
-    let Some(runtime) = finish.resume_runtime else {
-        return;
-    };
     if matches!(
         stage,
         crate::trace_bp::FinishStage::TimemCommitBack
@@ -4875,38 +4823,37 @@ fn run_finish_stage_runtime(
     }
 }
 
-/// An exiting caller of a trace BIF finishes its breakpoint update, which erts' finisher
-/// completes without the caller, and releases the code modification permission.
-// Port of erts/emulator/beam/erl_bif_trace.c:535-590 (smp_bp_finisher skips resuming an
-// exiting caller) and 2016-2050 (trace_info_trap_destructor), OTP-29.1.1.
-pub(crate) fn trace_finish_process_exit(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-) {
-    let Some(mut finish) = process
-        .cold
-        .as_mut()
-        .and_then(|cold| cold.trace_finish.take().map(|boxed| *boxed))
-    else {
+/// Records that a finisher's caller exited; the queued barriers retain and finish its state.
+// Port of erts/emulator/beam/erl_bif_trace.c:2016-2050 (`trace_info_trap_destructor`) and
+// 535-590 (`smp_bp_finisher`), OTP-29.1.1.
+pub(crate) fn trace_finish_process_exit(process: &Process) {
+    let Some(runtime) = process.runtime else {
         return;
     };
-    // The exit path has no later resume, so the barriers between breakpoint stages block;
-    // a caller that only waits (trace_info) just gives up.
-    finish
-        .stages
-        .retain(|stage| *stage != crate::trace_bp::FinishStage::Wait);
-    let staged = !finish.stages.is_empty();
-    while let Some(stage) = finish.stages.pop_front() {
-        ctx.block_thread_progress(std::time::Duration::ZERO);
-        // trace_info_finisher runs its phases to the end for a killed caller too (only
-        // the resume is skipped): the collect phase switches the staged tables back.
-        dispatch_finish_stage(vm, process, &mut finish, stage);
-    }
-    if staged {
-        ctx.block_thread_progress(std::time::Duration::ZERO);
-    }
-    if let Some(runtime) = &process.runtime {
+    let Some(pid) = process.self_pid() else {
+        return;
+    };
+    let release_permission = {
+        let mut pending = runtime
+            .trace_finish
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(finish) = pending
+            .as_deref_mut()
+            .filter(|finish| finish.resume_pid == pid)
+        else {
+            return;
+        };
+        finish.caller_exiting = true;
+        if finish.stages.is_empty() {
+            let release_permission = finish.result.is_none();
+            pending.take();
+            release_permission
+        } else {
+            false
+        }
+    };
+    if release_permission {
         crate::natives::code::release_code_mod_permission(runtime);
     }
 }

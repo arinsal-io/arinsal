@@ -112,11 +112,11 @@ fn caller_data(pid: Pid) -> u64 {
 
 // Port of erts/emulator/beam/io.c:1005-1055 (try_imm_drv_call and
 // finalize_imm_drv_call), OTP-29.1.1.
-fn trace_immediate_process(process: &Process, pid: Pid, name: &str) {
-    let Some(runtime) = process.runtime.as_ref() else {
-        return;
-    };
-    crate::trace::emit_external_process_event(runtime, pid, crate::trace::RUNNING_PROCS, name, &[]);
+// The caller (`c_p`) traces its own `out`/`in` around the immediate call (trace_sched).
+fn trace_immediate_process(process: &mut Process, pid: Pid, name: &str) {
+    if crate::trace::running_procs_enabled() {
+        crate::trace::emit_process(process, pid, crate::trace::RUNNING_PROCS, name, &[]);
+    }
 }
 
 /// The data of one `command` signal: a native driver takes one flat buffer, a loaded driver the
@@ -748,20 +748,9 @@ pub(crate) fn connect(
             signal_badsig(handle, handle.id);
             return REDS_CONNECT;
         }
-        let _ = handle
-            .links
-            .lock()
-            .lookup_insert(crate::proc_create::port_peer_link(pid));
+        // io.c set_port_connected (bang_op): the new owner is connected, not linked.
         handle.owner.set(pid);
-        let _ = scheduler.signal(pid, pid, arinsal_sched::Signal::PortLink(handle.id));
-        connected_message(
-            runtime,
-            scheduler,
-            from,
-            handle.id,
-            handle.trace_scope(),
-            true,
-        );
+        connected_message(scheduler, from, handle.id, handle.trace_scope(), true);
         REDS_CONNECT
     });
 }

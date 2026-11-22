@@ -1101,6 +1101,25 @@ pub(crate) fn native_enter(
     }
 }
 
+/// `context_switch_simplified`'s schedule-out as the arm Rust process_main keeps it: on
+/// schedule-in it jumps to `c_p->i` with the `c_p->arity` live X registers the switching code
+/// stored, and pops nothing off the stack.
+// Port of erts/emulator/beam/jit/arm/process_main.cpp:124-162 (context_switch_simplified_local)
+// and 235-317 (schedule-in: `br c_p->i`), OTP-29.1.1.
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        dead_code,
+        reason = "x86 process_main is emitted and jumps to c_p->i itself"
+    )
+)]
+pub(crate) fn resume_at_i(process: &mut Process) {
+    process.native_continuation_resume = true;
+    process.native_arity_set = true;
+    process.gc_live = usize::from(process.heap.abi.arity);
+    process.set_native_pc(Some(process.heap.abi.i as usize));
+}
+
 /// [`native_prepare`] for a function entry or a debug-knob run.
 // Port of erts/emulator/beam/jit/arm/process_main.cpp:235-317, OTP-29.1.1
 fn native_prepare_entry(
@@ -1108,10 +1127,6 @@ fn native_prepare_entry(
     registers: &mut SchedulerRegisters,
     code_address: usize,
 ) -> Result<NativeEntry, VmError> {
-    debug_assert!(
-        process.x.is_attached(),
-        "native code runs on the scheduler's X array: attach the registers first"
-    );
     // Debug knobs are environment switches held in one byte: read once per entry.
     let debug = crate::debug_env::slice::get();
     let return_trace = debug & crate::debug_env::slice::RETURN_TRACE != 0;
@@ -1343,11 +1358,10 @@ pub(crate) fn native_exit(
                 process.set_native_pc(None);
                 return Ok(ExitReason::Returned);
             }
-            process.native_continuation_resume = true;
-            // The yield site stored its live X register count in `c_p->arity`.
-            process.native_arity_set = true;
-            process.gc_live = usize::from(process.heap.abi.arity);
-            process.set_native_pc(Some(if resume == 0 { code_address } else { resume }));
+            if resume == 0 {
+                process.heap.abi.i = code_address as *const std::ffi::c_void;
+            }
+            resume_at_i(process);
             ExitReason::Yield
         }
         ExitReason::Returned => {

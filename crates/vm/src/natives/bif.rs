@@ -59,7 +59,6 @@ pub(crate) fn bif_ret(c_p: *mut ProcessHeader, i: u64, result: Result<Term, VmEr
         Ok(value) => crate::native_hooks::raw(value),
         Err(VmError::Freason(freason)) => bif_error(c_p, freason),
         Err(VmError::Trap(trap)) => crate::native_helpers::bif_error_trap(c_p, trap),
-        #[cfg(target_arch = "x86_64")]
         Err(VmError::TrapExport(trap)) => bif_trap(c_p, trap),
         Err(VmError::Exception { reason, frame }) => bif_error_legacy(c_p, i, reason, frame),
         // erts has no "not implemented" outcome; it is encoded as `encode_failure` encodes
@@ -89,15 +88,14 @@ fn bif_error_legacy(c_p: *mut ProcessHeader, i: u64, reason: String, frame: Stri
 /// `BIF_TRAPn(Trap, p, A0..)` of a `bif_table[].f` body: [`erts_bif_prep_trap`], then
 /// THE_NON_VALUE. The call fragment sees `freason == TRAP` and context-switches to `c_p->i`.
 // Port of erts/emulator/beam/bif.h:392-434 (BIF_TRAP0..4), OTP-29.1.1.
-// arm's Rust process_main still completes a trap through `bif_traps::install_export_trap`.
-#[cfg(target_arch = "x86_64")]
 #[cold]
 #[inline(never)]
 pub(crate) fn bif_trap(c_p: *mut ProcessHeader, trap: crate::ExportTrap) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    erts_bif_prep_trap(process, &trap);
+    let reg = crate::beam_common::erts_proc_sched_x_reg_array(process);
+    erts_bif_prep_trap(process, reg, &trap);
     arinsal_term::THE_NON_VALUE
 }
 
@@ -107,8 +105,11 @@ pub(crate) fn bif_trap(c_p: *mut ProcessHeader, trap: crate::ExportTrap) -> u64 
 /// nothing here looks at the BIF that trapped.
 // Port of erts/emulator/beam/bif.h:316-388 (ERTS_BIF_PREP_TRAP, ERTS_BIF_PREP_TRAP0..4) and
 // jit/x86/beam_asm_global.cpp:143-154 (emit_bif_export_trap), OTP-29.1.1.
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn erts_bif_prep_trap(process: &mut Process, trap: &crate::ExportTrap) {
+pub(crate) fn erts_bif_prep_trap(
+    process: &mut Process,
+    reg: &mut [Term],
+    trap: &crate::ExportTrap,
+) {
     let arity = trap.args.len();
     debug_assert!(arity <= 4, "BIF_TRAP passes at most four arguments");
     // `erts_set_gc_state(c_p, 0)` of a body whose trap state holds heap terms (bif.c
@@ -120,8 +121,7 @@ pub(crate) fn erts_bif_prep_trap(process: &mut Process, trap: &crate::ExportTrap
     if !process.heap.gc_enabled() {
         process.heap.save_live_frags_mark();
     }
-    process.x.ensure_x(arity);
-    process.x[..arity].copy_from_slice(&trap.args);
+    reg[..arity].copy_from_slice(&trap.args);
     process.gc_live = arity;
     process.heap.abi.i = crate::beam_jit_main::beam_bif_export_trap() as *const _;
     process.heap.abi.arity = arity as u8;
@@ -680,7 +680,7 @@ pub(crate) extern "C" fn process_flag_2(c_p: *mut ProcessHeader, reg: *mut u64, 
     };
     process.heap.note_bif_entry();
     let [flag, value] = crate::bif_table::bif_args::<2>(reg);
-    let result = process_flag(process, flag, value);
+    let result = process_flag(process, reg, flag, value);
     bif_ret(c_p, i, result)
 }
 
@@ -688,7 +688,12 @@ pub(crate) extern "C" fn process_flag_2(c_p: *mut ProcessHeader, reg: *mut u64, 
 /// change the process struct the scheduler reads (its user priority, run queue binding and
 /// signal buffers) through the process itself, as erts changes them on `BIF_P`.
 // Port of erts/emulator/beam/bif.c (process_flag_2, process_flag_aux), OTP-29.1.1.
-fn process_flag(process: &mut Process, flag: Term, value: Term) -> Result<Term, VmError> {
+fn process_flag(
+    process: &mut Process,
+    reg: *mut u64,
+    flag: Term,
+    value: Term,
+) -> Result<Term, VmError> {
     // Port of erts/emulator/beam/bif.c:2028-2237 (process_flag_2): compare BIF_ARG_1 to
     // each `am_*` in order. `trap_exit` is `BIF_P->flags & F_TRAP_EXIT`, not a string table.
     if flag == Term::atom(atoms::ASYNC_DIST) {
@@ -785,7 +790,19 @@ fn process_flag(process: &mut Process, flag: Term, value: Term) -> Result<Term, 
         }));
     }
     if flag == Term::atom(atoms::SENSITIVE) {
-        let old = crate::natives::proc::flag(process, atoms::SENSITIVE, value)?;
+        // Port of erts/emulator/beam/bif.c:2173-2197 (am_sensitive): F_SENSITIVE in
+        // ERTS_P_ALL_TRACE_FLAGS(BIF_P), written with BIF_P's locks held.
+        let on = if value == Term::atom(atoms::TRUE) {
+            true
+        } else if value == Term::atom(atoms::FALSE) {
+            false
+        } else {
+            return Err(badarg());
+        };
+        let old = with_sched(process, reg, |_vm, _process, ctx| {
+            crate::trace::set_sensitive(ctx, on)
+        })?;
+        let old = Term::atom(if old { atoms::TRUE } else { atoms::FALSE });
         // BIF_RET2(old_value, CONTEXT_REDS): rescheduled at once so the setting takes
         // effect.
         process.heap.abi.fcalls = (process.heap.abi.fcalls - CONTEXT_REDS).max(0);
@@ -1430,9 +1447,6 @@ fn link_opt(
                 ))));
             }
         }
-        if crate::trace::active() {
-            wake_for_procs_trace(process, pid);
-        }
         return ok;
     }
     if let Some(id) = other.as_port() {
@@ -1565,20 +1579,6 @@ fn send_link_trace_changes(process: &mut Process, me: Pid, pid: Pid) {
     }
 }
 
-/// Link and unlink signals are applied lazily, but erts handles them on arrival, which is when a
-/// `procs` trace reports getting_linked/getting_unlinked: wake a receiver that is traced for it.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c (getting_unlinked/getting_linked), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-fn wake_for_procs_trace(process: &Process, target: Pid) {
-    if crate::trace::flags(process, target) & crate::trace::PROCS != 0
-        && let Some(runtime) = process.runtime.as_ref()
-        && let Ok(scheduler) = runtime.scheduler()
-    {
-        let _ = scheduler.wake(target);
-    }
-}
-
 /// `unlink/1`.
 // Port of erts/emulator/beam/bif.c (unlink_1), OTP-29.1.1.
 pub(crate) extern "C" fn unlink_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
@@ -1595,7 +1595,8 @@ pub(crate) extern "C" fn unlink_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64
 fn unlink(process: &mut Process, reg: *mut u64, other: Term) -> Result<Term, VmError> {
     let me = process.self_pid().ok_or_else(badarg)?;
     let ok = Ok(Term::atom(atoms::TRUE));
-    if crate::trace::active() && other.as_port().is_none() {
+    // bif.c unlink_1: the caller traces `unlink` first, whatever the target.
+    if crate::trace::active() {
         trace_procs(process, reg, me, "unlink", other);
     }
     if let Some(pid) = Pid::from_term(other) {
@@ -1629,13 +1630,10 @@ fn unlink(process: &mut Process, reg: *mut u64, other: Term) -> Result<Term, VmE
         if prio {
             process.prio_item_deleted(crate::receive::PrioItemType::Link);
         }
-        if crate::trace::active() {
-            wake_for_procs_trace(process, pid);
-        }
         return ok;
     }
     if let Some(id) = other.as_port() {
-        // The port traces `unlink` itself; a port that is gone has its link deleted.
+        // A port that is gone has its link deleted.
         if crate::port::is_live(process, id) {
             crate::port::link(process, other, me, false)?;
         } else if let Some(link) = process.links.remove(crate::proc_create::port_link_key(id))
@@ -3348,9 +3346,8 @@ pub(crate) fn erts_call_dirty_bif(c_p: &mut Process) -> crate::dirty::ShadowJob 
         c_p.heap.abi.exc.fvalue,
         c_p.heap.abi.ftrace,
     );
-    let mut reg = vec![Term::NIL; DIRTY_BIF_REGS];
     c_p.x.ensure_x(arity);
-    reg[..arity].copy_from_slice(&c_p.x[..arity]);
+    let args = c_p.x[..arity].to_vec();
     let nep = crate::erl_nfunc_sched::NfuncPtr(nep);
     Box::new(move |sproc: &mut Process| {
         sproc.heap.abi.exc.freason = freason;
@@ -3358,9 +3355,15 @@ pub(crate) fn erts_call_dirty_bif(c_p: &mut Process) -> crate::dirty::ShadowJob 
         sproc.heap.abi.ftrace = ftrace;
         sproc.heap.abi.i = i as *const _;
         let header = std::ptr::from_mut(sproc).cast::<ProcessHeader>();
-        let result = bf(header, reg.as_mut_ptr().cast::<u64>(), i as u64);
+        let (result, reg) = crate::process::erts_dirty_sched_x_reg_array(|reg| {
+            reg[..arity].copy_from_slice(&args);
+            let result = bf(header, reg.as_mut_ptr().cast::<u64>(), i as u64);
+            // The registers the finish half schedules from: the trap's arguments, or the
+            // two the dirty_bif_* continuations take.
+            let live = usize::from(sproc.heap.abi.arity).max(2);
+            (result, reg[..live].to_vec())
+        });
         let arity = sproc.heap.abi.arity;
-        reg.truncate(usize::from(arity).max(2));
         let abi = &sproc.heap.abi;
         crate::dirty::DirtyDone::Bif(DirtyBifDone {
             result: crate::native_hooks::from_raw(result),

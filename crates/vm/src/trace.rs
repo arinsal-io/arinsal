@@ -28,15 +28,6 @@ pub(crate) const CALL: u64 = 1 << 10;
 pub(crate) const ARITY: u64 = 1 << 15;
 pub(crate) const RETURN_TO: u64 = 1 << 16;
 
-/// Set once any process flags include `return_to`; until then no table scan can find one.
-static RETURN_TO_USED: AtomicBool = AtomicBool::new(false);
-
-fn note_return_to(flags: u64) {
-    if flags & RETURN_TO != 0 {
-        RETURN_TO_USED.store(true, Ordering::Relaxed);
-    }
-}
-
 pub(crate) const SILENT: u64 = 1 << 17;
 pub(crate) const FIRST_LINK: u64 = 1 << 9;
 pub(crate) const GARBAGE_COLLECTION: u64 = 1 << 14;
@@ -609,13 +600,6 @@ fn new_port_tracing() -> &'static NewPortTracing {
     TRACING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Pids of processes with `process_flag(sensitive, true)` (erts `F_SENSITIVE`).
-fn sensitive_set() -> &'static Mutex<std::collections::HashSet<(usize, Pid)>> {
-    static SET: OnceLock<Mutex<std::collections::HashSet<(usize, Pid)>>> = OnceLock::new();
-    SET.get_or_init(Default::default)
-}
-
-static SENSITIVE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static RUNNING_PROCS_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Whether any trace session requests process scheduler transitions.
@@ -635,28 +619,31 @@ fn refresh_running_procs_enabled() {
     RUNNING_PROCS_ENABLED.store(process_active || future_active, Ordering::Relaxed);
 }
 
-/// Sets or clears the sensitive flag of `pid`; returns the previous value.
-// Port of erts/emulator/beam/bif.c:2173 (process_flag sensitive), OTP-29.1.1.
-pub(crate) fn set_sensitive(process: &Process, pid: Pid, on: bool) -> bool {
-    let mut set = sensitive_set().lock().unwrap();
-    let key = (scope(process), pid);
-    let old = if on {
-        !set.insert(key)
-    } else {
-        set.remove(&key)
-    };
-    SENSITIVE_COUNT.store(set.len(), Ordering::Relaxed);
+/// `F_SENSITIVE` (`F_TRACE_FLAG(0)`): kept in the trace flags summary word of the process.
+// Port of erts/emulator/beam/erl_process.h (F_SENSITIVE), OTP-29.1.1.
+pub(crate) const F_SENSITIVE: u32 = 1 << 3;
+
+/// `process_flag(sensitive, On)` on `c_p`: sets or clears `F_SENSITIVE` in its trace flags
+/// summary word and returns the previous value. A sensitive process's summary is `F_SENSITIVE`
+/// alone; clearing it stores the sum of its tracer refs' flags, none of which are in the
+/// summary word yet (TRACE-TABLE-1).
+// Port of erts/emulator/beam/bif.c:2173-2197 (process_flag_2, am_sensitive), OTP-29.1.1.
+pub(crate) fn set_sensitive(ctx: &mut RunCtx<'_, crate::Process>, on: bool) -> bool {
+    let old = ctx.erts_trace_flags() & F_SENSITIVE != 0;
+    ctx.erts_set_all_trace_flags(if on { F_SENSITIVE } else { 0 });
     old
 }
 
-/// Whether `pid` is sensitive (`ERTS_IS_PROC_SENSITIVE`).
+/// `ERTS_IS_P_TRACED`'s sensitive test (`ERTS_P_ALL_TRACE_FLAGS(p) & F_SENSITIVE`) on `pid`:
+/// its summary word, read without a lock.
+// Port of erts/emulator/beam/erl_ptab.h:76 (ERTS_IS_P_SENSITIVE), OTP-29.1.1.
 pub(crate) fn is_sensitive(process: &Process, pid: Pid) -> bool {
-    is_sensitive_scoped(scope(process), pid)
-}
-
-fn is_sensitive_scoped(owner: usize, pid: Pid) -> bool {
-    SENSITIVE_COUNT.load(Ordering::Relaxed) != 0
-        && sensitive_set().lock().unwrap().contains(&(owner, pid))
+    process
+        .runtime
+        .as_ref()
+        .and_then(|runtime| runtime.scheduler().ok())
+        .and_then(|scheduler| scheduler.erts_proc_trace_flags(pid))
+        .is_some_and(|flags| flags & F_SENSITIVE != 0)
 }
 
 /// One entry of a process's `save_calls` buffer.
@@ -954,33 +941,6 @@ pub(crate) fn emit_dirty_send(
     emit_external_process_event(runtime, subject, SEND, "send", &[message, target]);
 }
 
-/// Emit dirty scheduler status while the scheduler has released the task cell.
-///
-/// Port of erts/emulator/beam/erl_process.c:10508-10570 (trace_schedule_in/out), OTP-29.1.1.
-pub(crate) fn emit_dirty_running(
-    runtime: &crate::process::Runtime,
-    subject: Pid,
-    event_name: &str,
-    module: &str,
-    function: &str,
-    arity: u32,
-) {
-    let (Ok(module), Ok(function), Some(arity)) = (
-        global_atoms().intern(module),
-        global_atoms().intern(function),
-        Term::small(i64::from(arity)),
-    ) else {
-        return;
-    };
-    let mut heap = VecHeap::new();
-    let Ok(mfa) =
-        TermBuilder::new(&mut heap).tuple(&[Term::atom(module), Term::atom(function), arity])
-    else {
-        return;
-    };
-    emit_external_process_event(runtime, subject, RUNNING, event_name, &[mfa]);
-}
-
 #[cfg(test)]
 pub(crate) fn configure(
     process: &Process,
@@ -1009,7 +969,6 @@ pub(crate) fn configure_session(
         });
     let before = entry.flags;
     if how_on {
-        note_return_to(flags);
         entry.flags |= flags;
         entry.tracer = tracer.clone();
     } else {
@@ -1582,7 +1541,6 @@ fn publish_tracer_flag(process: &Process, tracer: &Tracer) {
 // Port of erts/emulator/beam/erl_process.c:12692-12705, OTP-29.1.1.
 fn replace_session_flags(process: &Process, session: u64, pid: Pid, flags: u64, tracer: Tracer) {
     let key = (scope(process), session, pid);
-    note_return_to(flags);
     let mut table = table().lock().unwrap();
     if flags == 0 {
         table.remove(&key);
@@ -1617,26 +1575,6 @@ pub(crate) fn flags(process: &Process, pid: Pid) -> u64 {
         .iter()
         .filter(|((runtime, _, subject), _)| *runtime == scope(process) && *subject == pid)
         .fold(0, |flags, (_, entry)| flags | entry.flags)
-}
-
-pub(crate) fn return_to_enabled(process: &Process) -> bool {
-    return_to_enabled_scope(scope(process))
-}
-
-/// [`return_to_enabled`] from a later-op callback that has the node, not the stager.
-pub(crate) fn return_to_enabled_runtime(runtime: &crate::process::Runtime) -> bool {
-    return_to_enabled_scope(scope_runtime(runtime))
-}
-
-fn return_to_enabled_scope(runtime: usize) -> bool {
-    if !RETURN_TO_USED.load(Ordering::Relaxed) {
-        return false;
-    }
-    table()
-        .read()
-        .unwrap()
-        .iter()
-        .any(|((owner, _, _), entry)| *owner == runtime && entry.flags & RETURN_TO != 0)
 }
 
 pub(crate) fn clear_runtime(runtime: usize) {
@@ -1769,7 +1707,6 @@ fn set_session_flags(
     let Some(entry) = entries.get_mut(&key) else {
         return false;
     };
-    note_return_to(set);
     entry.flags = (entry.flags & !clear) | set;
     if let Some(tracer) = tracer {
         entry.tracer = tracer;
@@ -2027,7 +1964,6 @@ pub(crate) fn tracer(process: &Process, pid: Pid) -> Option<Tracer> {
 }
 
 pub(crate) fn clear(process: &Process, pid: Pid) {
-    set_sensitive(process, pid, false);
     let mut entries = table().lock().unwrap();
     entries.retain(|(runtime, _, subject), _| *runtime != scope(process) || *subject != pid);
     let processes_active = !entries.is_empty();
@@ -3550,31 +3486,21 @@ fn emit_return_to(
     Ok(())
 }
 
-// Port of erts/emulator/beam/erl_process.c:12685-12713, OTP-29.1.1.
-pub(crate) fn spawned(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+/// The child's tracer refs, set in `erl_create_process` before the child can run and before
+/// the `spawn` / `spawned` events: first the new-process defaults of every session, then the
+/// parent's set-on-spawn / set-on-link refs, which replace a same-session default. A sensitive
+/// parent passes nothing on (`ERTS_IS_P_TRACED(parent)` is false).
+// Port of erts/emulator/beam/erl_process.c:12666-12719 (erl_create_process:
+// erts_get_new_proc_tracing, new_tracer_ref, get_tracer_ref, erts_tracer_update), OTP-29.1.1.
+pub(crate) fn erl_create_process_tracer_refs(
+    process: &Process,
+    parent: Pid,
     child: Pid,
-    mfa: Term,
     linked: bool,
 ) {
-    let parent = ctx.pid();
-    if let Some(child_term) = child.to_term() {
-        emit(
-            Some(vm),
-            process,
-            ctx,
-            parent,
-            PROCS,
-            "spawn",
-            &[child_term, mfa],
-        );
-        if linked {
-            // Port of erts/emulator/beam/erl_process.c:12884-12888 (erl_create_process link
-            // trace), OTP-29.1.1.
-            emit(Some(vm), process, ctx, parent, PROCS, "link", &[child_term]);
-        }
+    // `erts_refc_read(&erts_new_procs_trace_cnt)` and `ERTS_IS_P_TRACED(parent)`.
+    if !enabled().load(Ordering::Relaxed) && !new_process_tracing().any_active() {
+        return;
     }
     let defaults = new_process_tracing()
         .lock()
@@ -3635,6 +3561,37 @@ pub(crate) fn spawned(
             replace_session_flags(process, session, child, child_flags, entry.tracer);
         }
     }
+}
+
+/// The `spawn` / `link` events of the parent and the `spawned` / `getting_linked` events of the
+/// child, after the child's tracer refs are set.
+// Port of erts/emulator/beam/erl_process.c:12872-12902 (erl_create_process: trace_proc_spawn),
+// OTP-29.1.1.
+pub(crate) fn spawned(
+    vm: &mut Vm,
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    child: Pid,
+    mfa: Term,
+    linked: bool,
+) {
+    let parent = ctx.pid();
+    if let Some(child_term) = child.to_term() {
+        emit(
+            Some(vm),
+            process,
+            ctx,
+            parent,
+            PROCS,
+            "spawn",
+            &[child_term, mfa],
+        );
+        if linked {
+            // Port of erts/emulator/beam/erl_process.c:12884-12888 (erl_create_process link
+            // trace), OTP-29.1.1.
+            emit(Some(vm), process, ctx, parent, PROCS, "link", &[child_term]);
+        }
+    }
     if let Some(parent_term) = parent.to_term() {
         emit(
             Some(vm),
@@ -3659,15 +3616,12 @@ pub(crate) fn spawned(
     }
 }
 
-pub(crate) fn spawn_interested(process: &Process, parent: Pid) -> bool {
-    flags(process, parent) & (PROCS | SET_ON_SPAWN | SET_ON_FIRST_SPAWN | SET_ON_LINK | FIRST_LINK)
-        != 0
-        || new_process_tracing().any_active()
-            && new_process_tracing()
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|((runtime, _), (flags, _))| *runtime == scope(process) && *flags != 0)
+/// Whether `erl_create_process` emits any spawn event: the parent or the child (whose tracer
+/// refs are already set) traces `procs`.
+// Port of erts/emulator/beam/erl_process.c:12872 and 12889 (`ERTS_IS_P_TRACED_FL(parent,
+// F_TRACE_PROCS)`, `ERTS_IS_P_TRACED_FL(p, F_TRACE_PROCS)`), OTP-29.1.1.
+pub(crate) fn spawn_interested(process: &Process, parent: Pid, child: Pid) -> bool {
+    flags(process, parent) & PROCS != 0 || flags(process, child) & PROCS != 0
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:618-655 (sig_enqueue_trace), OTP-29.1.1.

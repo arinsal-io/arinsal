@@ -19,7 +19,7 @@ impl Vm {
         arity: usize,
         resolved: (ImportClass, usize),
     ) -> Option<Result<Term, VmError>> {
-        if arity > crate::proc_create::ATTACHED_X_REGS {
+        if arity > crate::proc_create::MAX_REG {
             return Some(Err(VmError::Unsupported(format!(
                 "native arity {arity} exceeds register file"
             ))));

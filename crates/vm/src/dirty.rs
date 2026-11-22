@@ -76,48 +76,17 @@ impl Process {
             return None;
         }
         self.verify_dirty_gc_roots(crate::process::switched_out_live(self), "dirty job entry");
+        // Port of erts/emulator/beam/beam_common.c:271-274 (erts_dirty_process_main:
+        // `c_p->current = erts_code_to_codemfa(I)` before the dirty call), OTP-29.1.1.
+        if let Some(codemfa) = crate::erl_nfunc_sched::trampoline_codemfa(self) {
+            self.heap.abi.current = codemfa.cast();
+        }
         // Port of erts/emulator/beam/beam_common.c (erts_dirty_process_main:
         // `BeamIsOpCode(*c_p->i, op_call_nif_WWW)` -> erts_call_dirty_nif), OTP-29.1.1.
         if crate::erl_nfunc_sched::i_is_call_nif(self) {
             let job = crate::natives::nif::DirtyNifJob::new(self)?;
-            let runtime = self.runtime;
-            let pid = self.self_pid();
-            let mfa = crate::erl_nfunc_sched::trampoline_mfa(self);
             return Some(Box::new(move |sproc: &mut Process| {
-                if let (Some(runtime), Some(pid), Some((module, function, arity))) =
-                    (&runtime, pid, mfa)
-                {
-                    let _ = crate::natives::nif::with_dirty_trace_emission(|| {
-                        crate::trace::emit_dirty_running(
-                            runtime, pid, "in", module, function, arity,
-                        );
-                    });
-                }
                 let result = job.run(&mut sproc.heap);
-                if let (Some(runtime), Some(pid)) = (&runtime, pid) {
-                    let finalizer = match &result {
-                        crate::natives::nif::DirtyNifResult::Value(_) => {
-                            Some("dirty_nif_finalizer")
-                        }
-                        crate::natives::nif::DirtyNifResult::Exception(_)
-                        | crate::natives::nif::DirtyNifResult::BadReturn => {
-                            Some("dirty_nif_exception")
-                        }
-                        crate::natives::nif::DirtyNifResult::Rescheduled { .. } => None,
-                    };
-                    if let Some(function) = finalizer {
-                        let _ = crate::natives::nif::with_dirty_trace_emission(|| {
-                            crate::trace::emit_dirty_running(
-                                runtime,
-                                pid,
-                                "out",
-                                "erts_internal",
-                                function,
-                                1,
-                            );
-                        });
-                    }
-                }
                 DirtyDone::Nif(result)
             }));
         }

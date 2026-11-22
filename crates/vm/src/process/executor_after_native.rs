@@ -32,11 +32,8 @@ pub(super) fn context_switch(
         } => {
             crate::beamasm_integration::count_call_unported(
                 target_pc,
-                process
-                    .cold
-                    .as_ref()
-                    .and_then(|cold| cold.bif_trap.as_ref())
-                    .map(|pending| (pending.callee.0, pending.callee.1, pending.arity)),
+                crate::bif_traps::pending_export_trap(process)
+                    .map(|export| (export.module(), export.function(), export.arity() as usize)),
                 reg.x_reg_array[0],
             );
             // The native call site names the caller only if the called BIF
@@ -225,118 +222,16 @@ pub(super) fn context_switch(
                 return Ok(Flow::Continue);
             }
             if target_pc == crate::bif_traps::bif_export_trap_pc() {
-                // Port of jit/arm/beam_asm_global.cpp:145
-                // (emit_bif_export_trap) and instr_bif.cpp:525-536
-                // (context_switch_simplified), OTP-29.1.1.
-                let schedule_out = process
-                    .cold
-                    .as_ref()
-                    .and_then(|cold| cold.bif_trap.as_ref())
-                    .is_some_and(|pending| pending.schedule_out);
-                if schedule_out {
-                    let trap_site = process.trap_site();
-                    if let Some(pending) = process.bif_trap_mut() {
-                        pending.schedule_out = false;
-                        (pending.caller_module, pending.caller_ip) = trap_site;
-                    }
-                    crate::bif_traps::arm_export_trap(process);
-                    process.set_native_retry(Some(target_pc));
-                    process.set_native_pc(Some(code_ptr));
-                    return Ok(Flow::Break(Ok(RunState::Yield)));
-                }
-                // Port of erts/emulator/beam/beam_bp.c:321-330 and
-                // erl_bif_trace.c (the bif return trap frame stays on the
-                // stack across BIF_TRAP), OTP-29.1.1: the call event of a
-                // traced BIF that trapped was emitted at the first call; the
-                // return or exception event belongs to the last slice.
-                let trapped_callee = process
-                    .cold
-                    .as_ref()
-                    .filter(|cold| cold.traced_native_call.is_some())
-                    .and_then(|cold| cold.bif_trap.as_ref())
-                    .and_then(|pending| {
-                        let atoms = global_atoms();
-                        Some((
-                            atoms.text(pending.callee.0)?.to_owned(),
-                            atoms.text(pending.callee.1)?.to_owned(),
-                            pending.arity,
-                        ))
-                    });
-                // The trapped BIF's continuation is an Erlang export: it is called with the
-                // saved arguments, and returns to the caller's native continuation.
-                // Port of erts/emulator/beam/beam_common.c (BIF_TRAP), OTP-29.1.1.
-                let Some(trap) = crate::bif_traps::take_export_trap(process) else {
-                    return Ok(Flow::Break(Err(VmError::Unsupported(
-                        "missing BIF trap export".into(),
-                    ))));
-                };
-                process.native_apply = true;
-                let outcome = (Vm {}).trap_to_export(process, trap, Some(ctx));
-                process.native_apply = false;
-                // The trap export is the same BIF and failed after its trap:
-                // ERTS_BIF_ERROR_TRAPPED raises it in the process, as below.
-                // The traced BIF's return or exception event belongs to the
-                // slice its continuation finishes in.
-                if let Some((module, function, arity)) = &trapped_callee {
-                    let traced = match &outcome {
-                        Ok(crate::ImportOutcome::Returned(value)) => Some(Ok(*value)),
-                        Err(VmError::Trap(trap)) => {
-                            crate::exceptions::trace_class_reason(process, trap.class, trap.reason)
-                                .ok()
-                                .map(Err)
-                        }
-                        _ => None,
-                    };
-                    if let Some(traced) = traced {
-                        let args = vec![Term::NIL; *arity];
-                        (Vm {}).trace_native_return_outcome(
-                            process, ctx, module, function, &args, traced,
-                        );
-                    }
-                }
-                let outcome = match outcome {
-                    Err(VmError::Trap(trap)) => {
-                        process.native_error_pc = call_site_pc;
-                        if process
-                            .heap
-                            .stack_get(0)
-                            .is_some_and(|word| word.tagged_word() as usize == resume_pc)
-                        {
-                            process.heap.release_stack(1);
-                        }
-                        if let Some(error) =
-                            crate::exceptions::resume(&mut Vm {}, process, Some(ctx), trap)?
-                        {
-                            return Ok(Flow::Break(Err(error)));
-                        }
-                        process.heap.abi.exc.freason = 0;
-                        process.heap.abi.exc.fvalue = 0;
-                        process.heap.abi.ftrace = 0;
-                        return Ok(Flow::Continue);
-                    }
-                    outcome => outcome?,
-                };
-                match outcome {
-                    crate::ImportOutcome::Dispatch => {}
-                    crate::ImportOutcome::Yield => {
-                        // The trap export BIF_TRAPped again: the process stays at
-                        // beam_bif_export_trap in this code.
-                        if process.native_pc().is_none() {
-                            process.set_native_pc(Some(code_ptr));
-                        }
-                        if process.native_pc().is_some() && native_transfer_continues(process) {
-                            return Ok(Flow::Continue);
-                        }
-                        return Ok(Flow::Break(Ok(RunState::Yield)));
-                    }
-                    crate::ImportOutcome::Returned(value) => {
-                        reg.x_reg_array[0] = value;
-                        if process.native_pc().is_none() {
-                            return Ok(Flow::Break(Ok(RunState::Done(value))));
-                        }
-                    }
-                }
-                return Ok(Flow::Continue);
+                // A BIF called from native code returned THE_NON_VALUE with TRAP: the call
+                // fragment pushed the caller's CP and context-switches with `c_p->i` =
+                // beam_bif_export_trap. The export runs only after the schedule-in, which
+                // charges its reductions to the next slice.
+                // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:525-536
+                // (the light BIF fragment's trap path: emit_enter_erlang_frame, then
+                // context_switch_simplified with ARG3 = c_p->i), OTP-29.1.1.
+                process.set_native_retry_site(None);
+                crate::native_bridge::resume_at_i(process);
+                return Ok(Flow::Break(Ok(RunState::Yield)));
             }
             let Some(export) = crate::beamasm_integration::export_dispatch(target_pc) else {
                 return Err(VmError::Unsupported(format!(
@@ -372,22 +267,6 @@ pub(super) fn context_switch(
                 let result = if let Some(outcome) = outcome {
                     Some(Err(*outcome))
                 } else {
-                    // Port of erts/emulator/beam/jit/arm/process_main.cpp
-                    // (context_switch_simplified), OTP-29.1.1: a light BIF
-                    // call that trapped context-switches; the process
-                    // resumes in the continuation when it next runs.
-                    let trap_site = process.trap_site();
-                    if let Some(pending) = process
-                        .bif_trap_mut()
-                        .filter(|pending| pending.schedule_out && pending.import == target_pc)
-                    {
-                        pending.schedule_out = false;
-                        (pending.caller_module, pending.caller_ip) = trap_site;
-                        process.set_native_retry(Some(target_pc));
-                        process.set_native_pc(Some(code_ptr));
-                        crate::native_helpers::debug_assert_native_heap(process);
-                        return Ok(Flow::Break(Ok(RunState::Yield)));
-                    }
                     // The BIF runs at the native call site (erts c_p->i).
                     let position_before = process.position_marker();
                     process.native_call_pc = call_site_pc;
@@ -437,14 +316,24 @@ pub(super) fn context_switch(
                     // jit/arm/instr_bif.cpp (trap to the export), OTP-29.1.1.
                     let result = match result {
                         Some(Err(VmError::TrapExport(trap))) => {
-                            let callee = (export.module_atom, export.function_atom);
                             // The yield below is the trap's context switch.
-                            crate::bif_traps::install_export_trap(
-                                process, target_pc, callee, &trap, false,
+                            crate::natives::bif::erts_bif_prep_trap(
+                                process,
+                                &mut reg.x_reg_array,
+                                &trap,
                             );
-                            crate::bif_traps::arm_export_trap(process);
-                            process.set_native_retry(Some(crate::bif_traps::bif_export_trap_pc()));
-                            process.set_native_pc(Some(code_ptr));
+                            // call_light_bif_shared pushes the return address only when the
+                            // BIF traps (emit_enter_erlang_frame before the context switch);
+                            // a heavy BIF's export frame already holds it.
+                            // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:525-536,
+                            // OTP-29.1.1.
+                            if light && hidden == 0 {
+                                process
+                                    .push_native_continuation(resume_pc)
+                                    .map_err(|error| VmError::Unsupported(error.into()))?;
+                            }
+                            process.set_native_retry_site(None);
+                            crate::native_bridge::resume_at_i(process);
                             return Ok(Flow::Break(Ok(RunState::Yield)));
                         }
                         other => other,

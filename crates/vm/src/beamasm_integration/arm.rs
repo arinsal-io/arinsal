@@ -35,8 +35,9 @@ pub(crate) fn beamasm_init() {
         // arm runs the Rust process_main shaped like beam_emu.c until its migration, so
         // `beam_exit` is that loop's `error_action_code` instruction (beam_emu.c `beam_exit_`).
         exit: crate::process::beam_exit_address(),
-        // The Rust process_main's trap-export dispatch, as `beam_exit` above.
-        bif_export_trap: crate::bif_traps::arm_loop_bif_export_trap(),
+        // `beam_bif_export_trap = (ErtsCodePtr)bga->get_bif_export_trap()`
+        // (beam_jit_main.cpp:393).
+        bif_export_trap: fragments.bif_export_trap(),
         // arm still enters these through the `raw.rs` global_asm stubs until its own
         // erts_beamasm port; they are the `beam_*` CPs of BeamIsReturn*.
         exception_trace: arinsal_beamasm::rt::arinsal_exception_trace as *const () as usize,

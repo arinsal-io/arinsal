@@ -15,6 +15,8 @@ use crate::twheel::{TIMER_WHEEL_MSEC, TWheelTimer, TimerWheel};
 use crate::Pid;
 use raw::Entry;
 
+pub(crate) use raw::BifTimerYieldCursor;
+pub use raw::BifTimerYieldState;
 pub(crate) use raw::{BifTimerOwner, BifTimerTree};
 
 const NIL: u32 = u32::MAX;
@@ -629,6 +631,7 @@ impl<M: crate::SignalMessage> Wheel<M> {
             if btm.paused.is_some() {
                 true
             } else {
+                node.as_ref().get_ref().retain_timer_btm_reference();
                 btm.tree.insert(node.as_mut());
                 false
             }
@@ -645,10 +648,23 @@ impl<M: crate::SignalMessage> Wheel<M> {
         let Some(owner) = owner else {
             return;
         };
+        if owner.is_exiting() {
+            return;
+        }
         let mut entry = self.entries[index as usize].as_mut();
         let mut node = entry.as_mut().bif_node();
-        owner.with_btm(|btm| btm.tree.remove(node.as_mut()));
-        node.as_mut().clear_owner();
+        let removed = owner.with_btm(|btm| {
+            if owner.is_exiting() || !node.as_ref().get_ref().in_process_tree() {
+                false
+            } else {
+                btm.tree.remove(node.as_mut());
+                node.as_mut().mark_not_in_process_tree();
+                true
+            }
+        });
+        if removed {
+            node.as_ref().get_ref().release_timer_btm_reference();
+        }
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c (insert_hl_timer: same-time timers are kept in
@@ -734,6 +750,10 @@ impl<M: crate::SignalMessage> Wheel<M> {
     /// Unlinks the timer of `index` from the wheel or the time tree and frees its entry.
     fn take(&mut self, index: u32) -> (u64, u64, TimerPayload<M>) {
         self.unlink_bif_target(index);
+        self.take_wheel(index)
+    }
+
+    fn take_wheel(&mut self, index: u32) -> (u64, u64, TimerPayload<M>) {
         if self.entries[index as usize].as_ref().get_ref().hlt() {
             self.remove_hl_timer(index);
             self.set_service_timer();
@@ -751,11 +771,34 @@ impl<M: crate::SignalMessage> Wheel<M> {
             .take_payload()
             .expect("live timer slab entry");
         let (id, deadline) = (entry.as_ref().id(), entry.as_ref().deadline());
+        self.entry_count -= 1;
+        let retired = entry.as_ref().release_wheel_reference();
+        if retired {
+            self.retire(index);
+        }
+        (id, deadline, payload)
+    }
+
+    fn retire(&mut self, index: u32) {
+        let mut entry = self.entries[index as usize].as_mut();
+        let id = entry.as_ref().id();
+        debug_assert!(!entry.as_ref().wheel_active());
+        debug_assert_eq!(entry.as_ref().references(), 0);
         let tree = self.id_index.find(id).expect("timer id index");
         self.id_index.delete(tree);
+        entry.as_mut().clear_owner();
         self.free_entries.push(index);
-        self.entry_count -= 1;
-        (id, deadline, payload)
+    }
+
+    /// Complete a timeout after its state transition wins against cancellation.
+    fn timeout(&mut self, index: u32) -> Option<(u64, TimerPayload<M>)> {
+        let timed_out = self.entries[index as usize]
+            .as_ref()
+            .bif_node_ref()
+            .time_out();
+        self.unlink_bif_target(index);
+        let (id, _, payload) = self.free(index);
+        timed_out.then_some((id, payload))
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c:2210-2248, OTP-29.1.1.
@@ -768,17 +811,41 @@ impl<M: crate::SignalMessage> Wheel<M> {
     // OTP-29.1.1: a timer still set is removed and its time left returned.
     pub(crate) fn cancel_at(&mut self, id: u64, now: u64) -> Option<(u64, TimerPayload<M>)> {
         let index = self.index_for_id(id)?;
+        if !self.entries[index as usize]
+            .as_ref()
+            .bif_node_ref()
+            .cancel()
+        {
+            return None;
+        }
         let (_, deadline, payload) = self.take(index);
         Some((deadline.saturating_sub(now), payload))
     }
 
-    // Port of erts/emulator/beam/erl_hl_timer.c:67-68 and erl_process.c:14300-14304,
-    // OTP-29.1.1. Process exit cancels all BIF timers whose destination is the exiting process;
-    // `ids` are the timers of this wheel in the receiver's bif-timer tree.
-    pub(crate) fn cancel_target(&mut self, ids: &[u64]) -> usize {
-        ids.iter()
-            .filter(|id| self.cancel_at(**id, self.now).is_some())
-            .count()
+    /// Retire a timer already marked canceled by its receiver's exit traversal.
+    // Port of erts/emulator/beam/erl_hl_timer.c (exit_cancel_bif_timer,
+    // handle_canceled_queue), OTP-29.1.1.
+    pub(crate) fn cancel_marked(&mut self, id: u64) -> bool {
+        let Some(index) = self.index_for_id(id) else {
+            return false;
+        };
+        let entry = self.entries[index as usize].as_ref();
+        if !entry.wheel_active() {
+            if entry.references() == 0 {
+                self.retire(index);
+                return true;
+            }
+            return false;
+        }
+        if !self.entries[index as usize]
+            .as_ref()
+            .bif_node_ref()
+            .cancel_if_active()
+        {
+            return false;
+        }
+        self.take_wheel(index);
+        true
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c:2874 (erts_pause_bif_timers), OTP-29.1.1: each
@@ -811,12 +878,12 @@ impl<M: crate::SignalMessage> Wheel<M> {
 
     pub(crate) fn remaining_at(&self, id: u64, now: u64) -> Option<u64> {
         // Port of erts/emulator/beam/erl_hl_timer.c:2013-2042, OTP-29.1.1.
-        self.index_for_id(id).map(|index| {
-            self.entries[index as usize]
-                .as_ref()
-                .get_ref()
-                .deadline()
-                .saturating_sub(now)
+        self.index_for_id(id).and_then(|index| {
+            let entry = self.entries[index as usize].as_ref();
+            entry
+                .bif_node_ref()
+                .is_active()
+                .then(|| entry.get_ref().deadline().saturating_sub(now))
         })
     }
 
@@ -868,9 +935,10 @@ impl<M: crate::SignalMessage> Wheel<M> {
             let &arg = self.triggered.0.get(self.triggered_at)?;
             if arg != SERVICE_TIMER_ARG {
                 self.triggered_at += 1;
-                self.unlink_bif_target(arg as u32);
-                let (id, _, payload) = self.free(arg as u32);
-                return Some((id, payload));
+                if let Some(timeout) = self.timeout(arg as u32) {
+                    return Some(timeout);
+                }
+                continue;
             }
             // Port of erts/emulator/beam/erl_hl_timer.c (hlt_service_timeout), OTP-29.1.1:
             // every time-tree timer due at the bump time times out in timeout order; the
@@ -878,9 +946,10 @@ impl<M: crate::SignalMessage> Wheel<M> {
             if let Some(node) = self.high_level.first_at_or_before(self.now) {
                 let index = self.high_level.node(node).head;
                 self.remove_hl_timer(index);
-                self.unlink_bif_target(index);
-                let (id, _, payload) = self.free(index);
-                return Some((id, payload));
+                if let Some(timeout) = self.timeout(index) {
+                    return Some(timeout);
+                }
+                continue;
             }
             self.triggered_at += 1;
             self.set_service_timer();
@@ -994,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn process_exit_cancels_timers_targeting_that_process() {
+    fn process_exit_retires_each_timer_targeting_that_process() {
         let target = Pid::new(3, 1);
         let other = Pid::new(4, 1);
         let mut wheel = Wheel::<u32>::new(0);
@@ -1002,10 +1071,77 @@ mod tests {
         wheel.insert(2, 20, TimerPayload::Message(target, 2, true));
         wheel.insert(3, 30, TimerPayload::Message(other, 3, false));
 
-        assert_eq!(wheel.cancel_target(&[1, 2]), 2);
+        assert!(wheel.cancel_marked(1));
+        assert!(wheel.cancel_marked(2));
         assert_eq!(wheel.remaining(1), None);
         assert_eq!(wheel.remaining(2), None);
         assert_eq!(wheel.remaining(3), Some(30));
+    }
+
+    #[test]
+    fn read_timer_ignores_a_canceled_timer_awaiting_owner_cleanup() {
+        let target = Pid::new(3, 1);
+        let mut wheel = Wheel::<u32>::new(0);
+        wheel.insert(1, 10, TimerPayload::Message(target, 1, false));
+        let index = wheel.index_for_id(1).unwrap();
+        assert!(
+            wheel.entries[index as usize]
+                .as_ref()
+                .bif_node_ref()
+                .cancel()
+        );
+
+        similar_asserts::assert_eq!(wheel.remaining_at(1, 0), None);
+        assert!(wheel.cancel_marked(1));
+    }
+
+    #[test]
+    fn process_tree_reference_defers_timer_slot_reuse_after_wheel_removal() {
+        let target = Pid::new(3, 1);
+        let mut wheel = Wheel::<u32>::new(0);
+        wheel.insert(1, 10, TimerPayload::Message(target, 1, false));
+        let index = wheel.index_for_id(1).unwrap();
+        wheel.entries[index as usize]
+            .as_ref()
+            .bif_node_ref()
+            .retain_timer_btm_reference();
+
+        assert_eq!(wheel.cancel(1).map(|timer| timer.0), Some(10));
+        assert_eq!(wheel.index_for_id(1), Some(index));
+        assert!(!wheel.cancel_marked(1));
+        assert!(
+            wheel.entries[index as usize]
+                .as_ref()
+                .bif_node_ref()
+                .release_timer_btm_reference()
+        );
+        assert!(wheel.cancel_marked(1));
+        assert_eq!(wheel.index_for_id(1), None);
+
+        wheel.insert(2, 20, TimerPayload::Message(target, 2, false));
+        assert_eq!(wheel.index_for_id(2), Some(index));
+    }
+
+    #[test]
+    fn exit_cancellation_wins_against_a_triggered_bif_timer() {
+        let target = Pid::new(3, 1);
+        let mut wheel = Wheel::<u32>::new(0);
+        wheel.insert(1, 1, TimerPayload::Message(target, 1, false));
+        wheel.bump_timers(1);
+
+        let index = wheel
+            .id_index
+            .find(1)
+            .map(|node| wheel.id_index.node(node).head)
+            .unwrap();
+        assert!(
+            wheel.entries[index as usize]
+                .as_ref()
+                .bif_node_ref()
+                .cancel()
+        );
+        assert!(wheel.next_timeout().is_none());
+        assert!(!wheel.has_timers());
     }
 
     #[test]

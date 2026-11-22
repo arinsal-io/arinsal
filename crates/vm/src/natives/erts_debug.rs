@@ -1845,51 +1845,58 @@ impl Relations {
 /// Port of erts/emulator/beam/erl_bif_info.c:4626-4700 (`link_list`, `monitor_list`): erts takes
 /// the target's main lock, fetches its signals and runs `erts_proc_sig_handle_incoming` on it
 /// until all are handled or it is exiting, then reads the relations. A running target holds
-/// the lock, so the BIF yields and retries where erts waits for it.
+/// the lock for its slice; erts_pid2proc waits for it.
 fn remote_relations(
     ctx: &mut RunCtx<'_, crate::Process>,
     pid: arinsal_sched::Pid,
 ) -> Result<Option<Relations>, VmError> {
     let mut relations = None;
     let mut signal_error = None;
-    let locked = ctx.with_locked_target(pid, &mut |task, target_ctx| {
-        let Some(target) = task.downcast_mut::<Process>() else {
-            return;
-        };
-        let exiting = |target: &Process| target.dirty_exiting() || target.has_exit_cont();
-        // A handled exit signal makes the target exiting (ERTS_PROC_IS_EXITING):
-        // it has no relations to report, and its exit is not the caller's failure.
-        if !exiting(target) {
-            let handled = target.fetch_signals(target_ctx).and_then(|()| {
-                loop {
-                    let mut reds = crate::process::CONTEXT_REDS;
-                    let done = target.handle_incoming(
-                        target_ctx,
-                        &mut reds,
-                        crate::process::CONTEXT_REDS,
-                        true,
-                    )?;
-                    Process::erts_bif_chk_exited(target, target_ctx)?;
-                    if done || exiting(target) || Process::erts_proc_is_exiting(target_ctx) {
-                        break Ok(());
+    let locked = ctx.erts_pid2proc_opt(
+        pid,
+        arinsal_sched::ERTS_PROC_LOCK_MAIN,
+        0,
+        |task, target_ctx| {
+            let Some(target) = task.and_then(|task| task.downcast_mut::<Process>()) else {
+                return;
+            };
+            let exiting = |target: &Process| target.dirty_exiting() || target.has_exit_cont();
+            // A handled exit signal makes the target exiting (ERTS_PROC_IS_EXITING):
+            // it has no relations to report, and its exit is not the caller's failure.
+            if !exiting(target) {
+                let handled = target.fetch_signals(target_ctx).and_then(|()| {
+                    loop {
+                        let mut reds = crate::process::CONTEXT_REDS;
+                        let done = target.handle_incoming(
+                            target_ctx,
+                            &mut reds,
+                            crate::process::CONTEXT_REDS,
+                            true,
+                        )?;
+                        Process::erts_bif_chk_exited(target, target_ctx)?;
+                        if done || exiting(target) || Process::erts_proc_is_exiting(target_ctx) {
+                            break Ok(());
+                        }
                     }
+                });
+                if let Err(error) = handled
+                    && !Process::erts_proc_is_exiting(target_ctx)
+                {
+                    signal_error = Some(error);
                 }
-            });
-            if let Err(error) = handled
+            }
+            if signal_error.is_none()
+                && !exiting(target)
                 && !Process::erts_proc_is_exiting(target_ctx)
             {
-                signal_error = Some(error);
+                relations = Some(Relations::of(target));
             }
-        }
-        if signal_error.is_none() && !exiting(target) && !Process::erts_proc_is_exiting(target_ctx)
-        {
-            relations = Some(Relations::of(target));
-        }
-    });
+        },
+    );
     match locked {
         Ok(()) => {}
-        Err(arinsal_sched::SignalFreeError::NoProcess) => return Ok(None),
-        Err(arinsal_sched::SignalFreeError::Busy) => return Err(VmError::Yield),
+        Err(arinsal_sched::Pid2ProcError::NoProcess) => return Ok(None),
+        Err(arinsal_sched::Pid2ProcError::Busy) => unreachable!("no ERTS_P2P_FLG_TRY_LOCK"),
     }
     match signal_error {
         Some(error) => Err(error),

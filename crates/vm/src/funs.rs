@@ -179,7 +179,7 @@ impl Vm {
 
     /// `reg`, the whole register array of `esdp->registers`.
     pub(crate) fn x_regs<'a>(&self) -> Result<&'a mut [Term], VmError> {
-        self.reg_prefix(crate::proc_create::ATTACHED_X_REGS)
+        self.reg_prefix(crate::proc_create::MAX_REG)
     }
 
     pub(super) fn eval_erlang_fun_builtin(
@@ -343,65 +343,6 @@ impl Vm {
         self.call_named_resolved(p, None, module, function, arity, ctx)
     }
 
-    /// Make the call a BIF trapped to, on the schedule-in after the trap's context switch.
-    /// erts leaves the trap arguments in X and `beam_bif_export_trap` dispatches the export as
-    /// an ordinary call; this is its only caller, so a trap never runs its export in the slice
-    /// that trapped.
-    // Port of erts/emulator/beam/bif.h:316-326 (BIF_TRAP*) and
-    // jit/arm/beam_asm_global.cpp:145-155 (emit_bif_export_trap), OTP-29.1.1.
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) fn trap_to_export(
-        &mut self,
-        p: &mut Process,
-        trap: crate::ExportTrap,
-        ctx: Option<&mut RunCtx<'_, crate::Process>>,
-    ) -> Result<ImportOutcome, VmError> {
-        let target = trap.entry;
-        let module_atom = target.module();
-        let function_atom = target.function();
-        let atoms = global_atoms();
-        let module = atoms.text(module_atom).unwrap_or("");
-        let function = atoms.text(function_atom).unwrap_or("");
-        let arity = target.arity() as usize;
-        if arity != trap.args.len() {
-            return Err(VmError::Unsupported(format!(
-                "trap to {module}:{function}/{arity} with {} arguments",
-                trap.args.len()
-            )));
-        }
-        if !crate::trace_bp::any_pattern()
-            && !crate::trace::saves_calls(p)
-            && !code_tables(erts_active_code_ix())
-                .loaded
-                .has_on_load(module)
-            && let Some(&module_id) = code_tables(erts_active_code_ix()).loaded.get(&module_atom)
-            && let Some(target) = code_tables(erts_active_code_ix()).modules[module_id]
-                .export_slot_atom(function_atom, arity as u32)
-                .map(arinsal_loader::ExportSlot::target)
-        {
-            // Port of erts/emulator/beam/bif.h:316-326 (BIF_TRAP*: set `c_p->i`
-            // to the already-resolved export and leave its arguments in X), OTP-29.1.1.
-            // The trap itself costs nothing: a BIF export runs `call_bif_mfa`, which does not
-            // touch FCALLS, and an Erlang export charges its call in its own `i_test_yield`
-            // (jit/arm/ops.tab, int_func_start).
-            p.gc_live = arity;
-            self.x_regs()?[..arity].copy_from_slice(&trap.args);
-            self.set_position(p, module_id, target)?;
-            return Ok(ImportOutcome::Dispatch);
-        }
-        self.x_regs()?[..arity].copy_from_slice(&trap.args);
-        // A BIF traps to its `bif_trap_export` entry (erl_bif_table.c, erts_init_trap_export),
-        // which has no breakpoint: the continuation is not a traced call of its own.
-        if u8::try_from(arity)
-            .ok()
-            .is_some_and(|arity| arinsal_spec::bif_lookup(module, function, arity).is_some())
-        {
-            let atoms = Some((module_atom, function_atom));
-            return self.call_named_untraced(p, atoms, module, function, arity, ctx);
-        }
-        self.call_named_atoms(p, module_atom, function_atom, module, function, arity, ctx)
-    }
-
     /// `BIF_TRAP*` of a BIF the executor called. Every trap leaves the process at
     /// `beam_bif_export_trap`, which context-switches and calls the export on schedule-in, as
     /// the native call path does, whether the export is a BIF or an Erlang function. The
@@ -422,18 +363,9 @@ impl Vm {
         p: &mut Process,
         trap: crate::ExportTrap,
     ) -> Result<ImportOutcome, VmError> {
-        let target = trap.entry;
-        let trap_pc = crate::bif_traps::bif_export_trap_pc();
-        crate::bif_traps::install_export_trap(
-            p,
-            trap_pc,
-            (target.module(), target.function()),
-            &trap,
-            // The slice ends here: this yield is the trap's context switch.
-            false,
-        );
-        crate::bif_traps::arm_export_trap(p);
-        p.set_native_retry(Some(trap_pc));
+        // The slice ends here: this yield is the trap's context switch.
+        crate::natives::bif::erts_bif_prep_trap(p, self.x_regs()?, &trap);
+        crate::native_bridge::resume_at_i(p);
         Ok(ImportOutcome::Yield)
     }
 

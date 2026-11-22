@@ -8,11 +8,16 @@ use std::time::{Duration, Instant};
 
 /// Burns its whole budget each turn and counts the turns.
 struct Busy {
+    id: u64,
     runs: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 }
 
 impl Task for Busy {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.id
+    }
     type Message = ();
     type SchedulerData = ();
     fn run(
@@ -45,6 +50,7 @@ fn spawn_busy(
             scheduler
                 .spawn_priority(
                     Busy {
+                        id: 0,
                         runs: runs.clone(),
                         stop: stop.clone(),
                     },

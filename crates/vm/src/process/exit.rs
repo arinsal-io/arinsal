@@ -66,13 +66,19 @@ impl Process {
         self.set_exit_cont(Some(
             arinsal_alloc::typed::FixAllocBox::new(crate::proc_create::ExitCont {
                 reason,
+                timers_done: true,
+                timer_yield_state: None,
                 garbage: None,
                 pend_spawn: false,
-                waiter: None,
                 pend_spawn_monitors: Default::default(),
             })
             .expect("exit continuation allocation"),
         ));
+        if ctx.exit_flags().load(Ordering::Acquire) & proc_flags::BIF_TIMERS != 0 {
+            let mut reds = isize::MAX;
+            let mut timer_yield_state = None;
+            ctx.cancel_target_timers(ctx.pid(), &mut reds, &mut timer_yield_state);
+        }
         let mut reds = isize::MAX;
         let mut garbage = None;
         self.exit_ets(ctx, &mut reds, &mut garbage);
@@ -101,7 +107,7 @@ impl Process {
         if resources & proc_flags::CODE_PERM != 0 {
             crate::natives::code::code_mod_permission_process_exit(self, ctx.pid());
         }
-        crate::natives::proc::trace_finish_process_exit(vm, self, ctx);
+        crate::natives::proc::trace_finish_process_exit(self);
         // erl_process.c:14221: the exit trace is emitted only when F_TRACE_PROCS is set.
         if resources & proc_flags::TRACE != 0 {
             crate::trace::emit(
@@ -145,11 +151,6 @@ impl Process {
         }
         if resources & proc_flags::TRACER != 0 {
             crate::trace::tracer_exited(self, ctx.pid());
-        }
-        // Port of erts/emulator/beam/erl_process.c:14300-14304, OTP-29.1.1.
-        // Timers aimed at this process are canceled only when p->bif_timers != NULL.
-        if resources & proc_flags::BIF_TIMERS != 0 {
-            ctx.cancel_target_timers(ctx.pid());
         }
         // Port of erts/emulator/beam/erl_process.c:14318-14353
         // (ERTS_CONTINUE_EXIT_BLCKD_MSHED / ERTS_CONTINUE_EXIT_BLCKD_NMSHED), OTP-29.1.1.
@@ -696,9 +697,10 @@ impl Process {
         self.set_exit_cont(None);
         let state = crate::proc_create::ExitCont {
             reason,
+            timers_done: false,
+            timer_yield_state: None,
             garbage: None,
             pend_spawn: false,
-            waiter: None,
             pend_spawn_monitors: Default::default(),
         };
         // Port of erts/emulator/beam/erl_process.c:14229 (erts_do_exit_process:
@@ -740,12 +742,52 @@ impl Process {
         let zero = [Term::small(0).expect("small zero")];
         let runtime = self.runtime.expect("an exiting process has a runtime");
         if !state.pend_spawn {
-            // Port of erts/emulator/beam/erl_process.c (erts_continue_exit_process: `reds =
-            // ERTS_BIF_REDS_LEFT(p)` ... `BUMP_REDS(p, reds_used)`), OTP-29.1.1.
             let initial = self.heap.abi.fcalls.max(0) as isize;
             let mut reds = initial;
+            if !state.timers_done {
+                if ctx.exit_flags().load(Ordering::Acquire) & proc_flags::BIF_TIMERS != 0 {
+                    state.timers_done = ctx.cancel_target_timers(
+                        ctx.pid(),
+                        &mut reds,
+                        &mut state.timer_yield_state,
+                    );
+                } else {
+                    state.timers_done = true;
+                }
+                if !state.timers_done || reds <= 0 {
+                    crate::process::bump_fcalls(
+                        self,
+                        (initial - reds).clamp(i32::MIN as isize, i32::MAX as isize) as i32,
+                    );
+                    self.set_exit_cont(Some(
+                        arinsal_alloc::typed::FixAllocBox::new(state)
+                            .expect("exit continuation allocation"),
+                    ));
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        self.heap.abi.i = crate::beam_jit_main::beam_continue_exit() as *const _;
+                    }
+                    return;
+                }
+            }
+            if reds <= 0 {
+                self.set_exit_cont(Some(
+                    arinsal_alloc::typed::FixAllocBox::new(state)
+                        .expect("exit continuation allocation"),
+                ));
+                #[cfg(target_arch = "x86_64")]
+                {
+                    self.heap.abi.i = crate::beam_jit_main::beam_continue_exit() as *const _;
+                }
+                return;
+            }
+            // Port of erts/emulator/beam/erl_process.c (erts_continue_exit_process: `reds =
+            // ERTS_BIF_REDS_LEFT(p)` ... `BUMP_REDS(p, reds_used)`), OTP-29.1.1.
             let done = self.exit_ets(ctx, &mut reds, &mut state.garbage);
-            crate::process::bump_fcalls(self, (initial - reds).clamp(0, initial) as i32);
+            crate::process::bump_fcalls(
+                self,
+                (initial - reds).clamp(i32::MIN as isize, i32::MAX as isize) as i32,
+            );
             if !done {
                 // erl_process.c:14800-14819 (yield: `p->u.terminate = trap_state`).
                 self.set_exit_cont(Some(
@@ -768,19 +810,6 @@ impl Process {
                 "out_exited",
                 &zero,
             );
-            // erts keeps `c_p` after the ptab delete of ERTS_CONTINUE_EXIT_FREE; Arinsal
-            // retains the process before its pid leaves the table, when a pending-spawn
-            // monitor may make it wait.
-            if self
-                .monitors
-                .iter()
-                .any(|omon| !omon.is_target() && omon.spawn_pending())
-            {
-                state.waiter = runtime
-                    .scheduler()
-                    .ok()
-                    .and_then(|scheduler| scheduler.exit_waiter(ctx.pid()));
-            }
             state.pend_spawn_monitors = self.exit_stage3(ctx, state.reason);
             state.pend_spawn = true;
         }
@@ -800,28 +829,26 @@ impl Process {
                     &mut state.pend_spawn_monitors,
                 );
             }
+            let pid = ctx.pid();
             let wait = matches!(
                 crate::dist::pend_spawn_exit(
                     runtime,
-                    ctx.pid(),
+                    pid,
                     state.reason,
-                    state.waiter.as_ref(),
+                    Some(&mut || ctx.erts_suspend(self)),
                     &mut state.pend_spawn_monitors,
                 ),
                 crate::dist::PendSpawnExit::Wait
             );
             if wait {
-                // dist.c:758-790 (erts_dist_pend_spawn_exit_parent_wait suspends the process
-                // and the exit yields at this phase).
+                // dist.c:758-790 (erts_dist_pend_spawn_exit_parent_wait suspended the process
+                // under `dist->mtx`; the exit yields at this phase, erl_process.c:14800). The
+                // process stays active: ERTS_PSFLG_SUSPENDED keeps it out of the run queues
+                // until the one erts_resume of the spawn reply or the connection loss.
                 self.set_exit_cont(Some(
                     arinsal_alloc::typed::FixAllocBox::new(state)
                         .expect("exit continuation allocation"),
                 ));
-                // Port of erts/emulator/beam/dist.c (erts_dist_pend_spawn_exit_parent_wait:
-                // `erts_suspend(c_p, ...)` at the wait site), OTP-29.1.1: the process stops
-                // being runnable here, not at schedule-out; a signal already queued keeps it
-                // active so its next continue-exit absorbs it.
-                let _ = ctx.clear_active_unless_queued();
                 // `p->i = (ErtsCodePtr) beam_continue_exit` (erl_process.c:14819).
                 #[cfg(target_arch = "x86_64")]
                 {
@@ -829,9 +856,6 @@ impl Process {
                 }
                 return;
             }
-        }
-        if let Some(waiter) = state.waiter.take() {
-            waiter.cancel();
         }
         // erts finishes a suspended updater's table_updater even when the process is killed,
         // which releases the permission; the update is already published here.

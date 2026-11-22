@@ -149,39 +149,23 @@ pub(crate) fn bif_export_trap_pc() -> usize {
     crate::beam_jit_main::beam_bif_export_trap()
 }
 
-/// The arm Rust process_main's `beam_bif_export_trap`: the address it recognises in `c_p->i`
-/// until arm's process_main is emitted, as its `beam_exit` is.
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn arm_loop_bif_export_trap() -> usize {
-    bif_export_trap as *const () as usize
+/// The export a pending `BIF_TRAP*` calls next. ERTS_BIF_PREP_TRAP leaves exactly this state:
+/// `c_p->i = beam_bif_export_trap` and `c_p->current = &Trap->info.mfa`, the arguments in
+/// `reg[0..n]`; `beam_bif_export_trap` reads the export back from `c_p->current`.
+// Port of erts/emulator/beam/bif.h:316-326 (ERTS_BIF_PREP_TRAP under BEAMASM) and
+// jit/arm/beam_asm_global.cpp (emit_bif_export_trap: `ErtsContainerStruct(c_p->current,
+// Export, info.mfa)`), OTP-29.1.1.
+pub(crate) fn pending_export_trap(process: &Process) -> Option<&'static ExportEntry> {
+    let current = process.heap.abi.current as usize;
+    (process.heap.abi.i as usize == bif_export_trap_pc() && current != 0).then(|| {
+        crate::raw::jit_ffi::export_entry(current - arinsal_term::EXPORT_MFA_OFFSET as usize)
+    })
 }
 
-#[cfg(target_arch = "aarch64")]
-fn bif_export_trap() {}
-
-/// A trapped BIF is scheduled out at `beam_bif_export_trap` with the caller's return
-/// address on the stack, the way `emit_enter_erlang_frame` leaves it for the export call.
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn note_export_trap(process: &mut Process) {
-    let resume = process
-        .native_retry_site()
-        .map(|(pc, _)| pc)
-        .filter(|pc| crate::native_bridge::is_native_function_at(*pc));
-    if let Some(resume) = resume {
-        let top = process
-            .heap
-            .stack_get(0)
-            .map(|word| word.tagged_word() as usize)
-            .unwrap_or(0);
-        // The export trampoline and the light-BIF trap path already pushed this CP.
-        if top != resume {
-            let _ = process.push_native_continuation(resume);
-        }
-    }
-    // `push_native_continuation` republishes the header and clears `i`.
-    process.heap.abi.i = bif_export_trap_pc() as *const _;
-}
-
+/// The pending `BIF_TRAP*` to an export as the call the scheduler makes next: the export of
+/// `c_p->current` and its arguments in the X registers, as `beam_bif_export_trap` dispatches it.
+// Port of erts/emulator/beam/bif.h:316-326 (BIF_TRAP*) and jit/arm/beam_asm_global.cpp
+// (emit_bif_export_trap), OTP-29.1.1.
 #[cfg_attr(
     target_arch = "x86_64",
     allow(
@@ -189,88 +173,12 @@ pub(crate) fn note_export_trap(process: &mut Process) {
         reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
     )
 )]
-fn clear_export_trap(process: &mut Process) {
-    if process.heap.abi.i as usize == bif_export_trap_pc() {
-        process.heap.abi.i = std::ptr::null();
-    }
-}
-
-/// The pending `BIF_TRAP*` to an export as the call the scheduler makes next: the export and
-/// the arguments the trap left in the X registers (erts BIF_TRAPn, reg[0..n]).
-// Port of erts/emulator/beam/bif.h:316-326 (BIF_TRAP*) and beam_common.c, OTP-29.1.1.
-#[cfg_attr(
-    target_arch = "x86_64",
-    allow(
-        dead_code,
-        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-    )
-)]
-pub(crate) fn take_export_trap(process: &mut Process) -> Option<crate::ExportTrap> {
-    let pending = process.take_work(|w| w.bif_trap.take())?;
-    clear_export_trap(process);
-    let args = process.x[..pending.arity].to_vec();
-    Some(crate::ExportTrap::new(pending.export, args))
-}
-
-/// Install the trap state of a BIF that traps to an Erlang export. The scheduler then runs
-/// the export at `beam_bif_export_trap` on schedule-in.
-// Port of erts/emulator/beam/bif.h:316-326 (BIF_TRAP*: up to four arguments in X0-X3),
-// OTP-29.1.1.
-/// `schedule_out` is whether the context switch of the trap (`context_switch_simplified`) is
-/// still ahead: true when native code returns THE_NON_VALUE and branches to
-/// `beam_bif_export_trap`, false when the executor yields the slice for the trap itself.
-pub(crate) fn install_export_trap(
-    process: &mut Process,
-    import: usize,
-    _callee: (arinsal_term::Atom, arinsal_term::Atom),
-    trap: &crate::ExportTrap,
-    schedule_out: bool,
-) {
-    let arity = trap.args.len();
-    assert!(arity <= 4, "BIF traps pass at most four arguments");
-    // erts BIF_TRAPn writes the arguments to reg[0..n] and sets c_p->arity: they are the live
-    // X registers of the export call, rooted like any other. GC stays enabled while trapped.
-    process.x.ensure_x(arity);
-    process.x[..arity].copy_from_slice(&trap.args);
-    process.gc_live = arity;
-    // ERTS_BIF_PREP_TRAP: `c_p->current = &Trap->info.mfa`, which `beam_bif_export_trap` calls.
-    process.heap.abi.current = std::ptr::from_ref(&trap.entry.info.mfa).cast();
-    let gc_was_enabled = process.heap.gc_enabled();
-    if trap.gc_disabled {
-        process.set_gc_enabled(false);
-    }
-    process.slice_mut().bif_trap = Some(crate::proc_create::BifTrapPending {
-        #[cfg(target_arch = "aarch64")]
-        caller_module: process.trap_site().0,
-        #[cfg(target_arch = "aarch64")]
-        caller_ip: process.trap_site().1,
-        schedule_out,
-        import,
-        export: trap.entry,
-        gc_was_enabled,
-        arity,
-        #[cfg(target_arch = "aarch64")]
-        callee: _callee,
-        args: {
-            let mut saved = [Term::NIL; 4];
-            saved[..arity].copy_from_slice(&trap.args);
-            saved
-        },
-    });
-}
-
-/// Point `c_p->i` at `beam_bif_export_trap` and record the continuation export's arity.
-// Port of erts/emulator/beam/bif.h:316-326 (BIF_TRAP*), OTP-29.1.1.
-pub(crate) fn arm_export_trap(process: &mut Process) {
-    if let Some(arity) = process
-        .cold
-        .as_ref()
-        .and_then(|cold| cold.bif_trap.as_ref())
-        .map(|pending| pending.export.arity())
-    {
-        process.heap.abi.arity = arity as u8;
-    }
-    process.heap.abi.i = bif_export_trap_pc() as *const _;
+pub(crate) fn take_export_trap(process: &mut Process, reg: &[Term]) -> Option<crate::ExportTrap> {
+    let export = pending_export_trap(process)?;
+    // The process leaves `beam_bif_export_trap` for the export call.
+    process.heap.abi.i = std::ptr::null();
+    let args = reg[..export.arity() as usize].to_vec();
+    Some(crate::ExportTrap::new(export, args))
 }
 
 /// `ERTS_VBUMP_ALL_REDS`: the rest of the slice is given up without being the process's own
@@ -309,15 +217,13 @@ pub(crate) fn dsend_export_trap(
 /// first (`F_FRAGMENTED_SEND`: `pectxt.dist_state = p->arg_reg[0]`).
 // Port of erts/emulator/beam/erl_process.c:14525-14532 (erts_continue_exit_process), OTP-29.1.1.
 pub(crate) fn finish_parked_dsend(process: &mut Process, sender: arinsal_sched::Pid) {
-    let Some(context) = process
-        .cold
-        .as_ref()
-        .and_then(|cold| cold.bif_trap.as_ref())
-        .filter(|pending| std::ptr::eq(pending.export, dsend_continue_export()))
-        .map(|pending| pending.args[0])
-    else {
+    if !pending_export_trap(process)
+        .is_some_and(|export| std::ptr::eq(export, dsend_continue_export()))
+    {
         return;
-    };
+    }
+    // arg_reg[0] is the argument of dsend_continue_trap_export.
+    let context = process.x[0];
     let _ = context.with_magic_payload_mut::<TrapContext<crate::dist::DsigSendContext>, _>(|ctx| {
         let ctx = &mut ctx.0;
         crate::dist::dsend_exit(process, ctx, sender);
@@ -331,7 +237,7 @@ mod export_trap_tests {
     use arinsal_term::TermBuilder;
 
     /// A collection between the trap and its resume must keep the trapped arguments: they are
-    /// live X registers now, not state that is only valid while GC is disabled.
+    /// live X registers (erts `reg[0..n]`), and the export is read back from `c_p->current`.
     #[test]
     fn export_trap_arguments_survive_a_collection_while_trapped() {
         crate::code_ix::global();
@@ -348,17 +254,19 @@ mod export_trap_tests {
             crate::signals::flush_monitor_messages_export(),
             vec![tuple, false_atom, true_atom],
         );
-        let callee = (
-            global_atoms().intern("erlang").unwrap(),
-            global_atoms().intern("demonitor").unwrap(),
-        );
-        install_export_trap(&mut process, 0, callee, &trap, true);
+        let mut reg = vec![Term::NIL; 8];
+        crate::natives::bif::erts_bif_prep_trap(&mut process, &mut reg, &trap);
         assert!(process.heap.gc_enabled(), "export traps keep GC enabled");
 
-        // A collection while the process is scheduled out: the live X registers are the roots.
-        process.collect_arg_reg(process.gc_live, &mut [], 0);
+        // A collection while the process is scheduled out (copy_out_registers, then
+        // copy_in_registers at the next schedule-in): the saved X registers are the roots.
+        let live = process.gc_live;
+        process.x.copy_out(&reg, live);
+        process.collect_arg_reg(live, &mut [], 0);
+        reg.fill(Term::NIL);
+        process.x.copy_in(&mut reg);
 
-        let Some(resumed) = take_export_trap(&mut process) else {
+        let Some(resumed) = take_export_trap(&mut process, &reg) else {
             panic!("the export trap resumes as an export call");
         };
         similar_asserts::assert_eq!(
@@ -371,6 +279,6 @@ mod export_trap_tests {
         );
         similar_asserts::assert_eq!(resumed.args[1], false_atom);
         similar_asserts::assert_eq!(resumed.args[2], true_atom);
-        assert!(process.cold.as_ref().is_none_or(|c| c.bif_trap.is_none()));
+        assert!(pending_export_trap(&process).is_none());
     }
 }

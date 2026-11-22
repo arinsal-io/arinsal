@@ -605,7 +605,22 @@ impl Process {
             // Port of erts/emulator/beam/erl_proc_sig_queue.c:6636-6646 (ERTS_SIG_Q_OP_LINK) for a
             // link whose origin is a port.
             arinsal_sched::Signal::PortLink(id) => {
-                let _ = self.links.lookup_insert(crate::proc_create::port_link(id));
+                if let Err(duplicate) = self.links.lookup_insert(crate::proc_create::port_link(id))
+                {
+                    drop(duplicate);
+                } else if crate::trace::active()
+                    && let Some(port) = Term::port(id)
+                {
+                    crate::trace::emit(
+                        None,
+                        self,
+                        ctx,
+                        ctx.pid(),
+                        crate::trace::PROCS,
+                        "getting_linked",
+                        &[port],
+                    );
+                }
                 0
             }
             // Port of erl_proc_sig_queue.c:6693-6713 (ERTS_SIG_Q_OP_UNLINK) for a port origin.

@@ -252,27 +252,6 @@ fn invoke_dispatch_bif(
     invoke_dispatch_bif_slow(process, registers, identity, export, export_call)
 }
 
-/// Checks heap cursors and the pending trap arguments before a trap changes execution tiers.
-pub(crate) fn debug_assert_native_heap(_process: &crate::Process) {
-    #[cfg(debug_assertions)]
-    {
-        let (heap, end) = _process.heap.heap_bounds();
-        let (htop, stop) = _process.heap.heap_cursor();
-        let (heap, htop, stop, end) = (heap as usize, htop as usize, stop as usize, end as usize);
-        debug_assert!(heap <= htop && htop <= stop && stop <= end);
-        if let Some(pending) = _process
-            .cold
-            .as_deref()
-            .and_then(|cold| cold.bif_trap.as_ref())
-        {
-            debug_assert!(pending.arity <= pending.args.len());
-            for term in pending.args[..pending.arity].iter().copied() {
-                arinsal_term::validate::check_if_active(&_process.heap, term);
-            }
-        }
-    }
-}
-
 #[cold]
 #[inline(never)]
 #[cfg(target_arch = "aarch64")]
@@ -408,40 +387,6 @@ fn process_bif_result(
     }
 }
 
-/// `BIF_TRAP*` to an Erlang export: THE_NON_VALUE with `TRAP`; the fragment context-switches
-/// to `beam_bif_export_trap`.
-// Port of erts/emulator/beam/bif.h:316-326 (BIF_TRAP*) and
-// jit/arm/beam_asm_global.cpp:145-155 (emit_bif_export_trap), OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-fn bif_trap_export(
-    process: &mut crate::Process,
-    export: ExportDispatch,
-    export_trap: crate::ExportTrap,
-    identity: usize,
-) -> u64 {
-    // erl_gc.c:430-436 (erts_gc_after_bif_call_lhf): the first trap with F_DISABLE_GC saves
-    // live_hf_end. The fragment tests GC only after a value, so the trap epilogue does it.
-    if !process.heap.gc_enabled() {
-        process.heap.save_live_frags_mark();
-    }
-    // BIF_TRAP's arguments replace the BIF arguments in X0 onwards and set `c_p->arity`: they
-    // are the live roots of the collection the caller runs after the BIF.
-    // `install_export_trap` writes them to the registers.
-    let arity = export_trap.args.len();
-    process.gc_live = arity;
-    process.heap.abi.arity = arity as u8;
-    crate::bif_traps::install_export_trap(
-        process,
-        identity,
-        (export.module_atom, export.function_atom),
-        &export_trap,
-        true,
-    );
-    crate::bif_traps::arm_export_trap(process);
-    process.heap.abi.exc.freason = 1 << 10;
-    0
-}
-
 /// The shared BIF epilogue for a BIF body that reports its result as `Result<Term, VmError>`:
 /// a value, `BIF_ERROR`, or `BIF_TRAP*` complete here, in native code, as erts'
 /// `call_light_bif_shared` / `call_bif_shared` complete them; GC after the BIF is the call
@@ -469,16 +414,12 @@ pub(crate) fn bif_return(
             return arinsal_term::THE_NON_VALUE;
         }
         // Port of erts/emulator/beam/bif.h:316-388 (ERTS_BIF_PREP_TRAP) and
-        // jit/x86/instr_bif.cpp (emit_bif_nif_epilogue: THE_NON_VALUE with TRAP goes to
+        // jit/{x86,arm}/instr_bif.cpp (emit_bif_nif_epilogue: THE_NON_VALUE with TRAP goes to
         // context_switch_simplified at `c_p->i`), OTP-29.1.1.
-        #[cfg(target_arch = "x86_64")]
         Err(crate::VmError::TrapExport(trap)) => {
-            crate::natives::bif::erts_bif_prep_trap(process, &trap);
+            let reg = crate::beam_common::erts_proc_sched_x_reg_array(process);
+            crate::natives::bif::erts_bif_prep_trap(process, reg, &trap);
             return arinsal_term::THE_NON_VALUE;
-        }
-        #[cfg(target_arch = "aarch64")]
-        Err(crate::VmError::TrapExport(trap)) => {
-            return bif_trap_export(process, export, trap, identity as usize);
         }
         Err(crate::VmError::Exception { reason, frame }) => {
             let reg: &[Term] = (crate::Vm {}).x_regs().ok().map_or(&[], |reg| &*reg);
@@ -698,7 +639,7 @@ fn set_call_fun_error(
     arity: u32,
 ) {
     let arity = arity as usize;
-    if arity >= crate::proc_create::ATTACHED_X_REGS {
+    if arity >= crate::proc_create::MAX_REG {
         crate::native_hooks::set_error(process, "system_limit");
         return;
     }
@@ -1244,6 +1185,11 @@ pub(crate) fn bs_append_checked(
             // `reg[live]` itself with a cursor that crashes on use.
             if process.heap.reserve_native_halloc(0, alloc).is_none() {
                 process.ensure_native_roots(alloc, &mut x[..live + 1]);
+                // Port of erts/emulator/beam/erl_bits.c:1786-1788: max_heap_size may make
+                // `erts_garbage_collect` exit the process, which must not return the source.
+                if process.erts_c_p_state_exiting() {
+                    return crate::native_hooks::raw(Term::NON_VALUE);
+                }
             }
             *ebs = [0, 5];
             crate::native_hooks::raw(x[live])
@@ -1258,6 +1204,11 @@ pub(crate) fn bs_append_checked(
                 Some(reservation) => reservation,
                 None => {
                     process.ensure_native_roots(heap_need, &mut x[..live + 1]);
+                    // Port of erts/emulator/beam/erl_bits.c:1836-1838: do not build the
+                    // successor after collection exits the process.
+                    if process.erts_c_p_state_exiting() {
+                        return crate::native_hooks::raw(Term::NON_VALUE);
+                    }
                     process
                         .heap
                         .reserve_native_halloc(used_words, alloc)
@@ -1293,6 +1244,11 @@ pub(crate) fn bs_append_checked(
                 None => {
                     let fresh_request = 8_usize.wrapping_add(alloc);
                     process.ensure_native_roots(fresh_request, &mut x[..live + 1]);
+                    // Port of erts/emulator/beam/erl_bits.c:1859-1861: do not read the moved
+                    // input bitstring after collection exits the process.
+                    if process.erts_c_p_state_exiting() {
+                        return crate::native_hooks::raw(Term::NON_VALUE);
+                    }
                     None
                 }
             };

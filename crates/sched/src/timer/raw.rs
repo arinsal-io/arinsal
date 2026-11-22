@@ -3,15 +3,18 @@
 //!
 //! Port of erts/emulator/beam/erl_hl_timer.c (`proc_btm_rbt_*`), OTP-29.1.1. Each node is
 //! embedded in its timer allocation and linked into the receiving process under its BTM lock.
-//! A timer owner retains the process while the node is linked.
+//! A timer allocation remains live until its wheel and process-tree references are released.
 
 use std::cell::Cell;
 use std::cell::UnsafeCell;
 use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU32, Ordering, fence};
 
 use parking_lot::Mutex;
+
+use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 
 use crate::{ErasedProcRef, ProcBtm, ProcRef, SignalMessage, Task, twheel::TWheelTimer};
 
@@ -19,10 +22,15 @@ use super::TimerPayload;
 
 // TimerRef's Arinsal marker travels with the scheduler word while the tree key is `refn[3]`.
 const REF_KEY_FLAG: u32 = 1 << 31;
+const BIF_TIMER_ACTIVE: u32 = 0;
+const BIF_TIMER_CANCELED: u32 = 1;
+const BIF_TIMER_TIMED_OUT: u32 = 2;
+const BTM_NOT_IN_TREE: usize = usize::MAX;
 
-/// The receiving process and lock for one timer's process-tree membership.
+/// The receiving process retained by one BIF timer allocation and its BTM lock.
 pub(crate) struct BifTimerOwner<M: SignalMessage> {
     btm: NonNull<Mutex<ProcBtm<M>>>,
+    state: NonNull<AtomicU32>,
     _process: ErasedProcRef,
 }
 
@@ -36,6 +44,7 @@ impl<M: SignalMessage> Clone for BifTimerOwner<M> {
     fn clone(&self) -> Self {
         Self {
             btm: self.btm,
+            state: self.state,
             _process: self._process.clone(),
         }
     }
@@ -45,8 +54,14 @@ impl<M: SignalMessage> BifTimerOwner<M> {
     pub(crate) fn from_process<T: Task<Message = M>>(process: &ProcRef<T>) -> Self {
         Self {
             btm: NonNull::from(&process.btm),
+            state: NonNull::from(process.input.state()),
             _process: process.clone().erase(),
         }
+    }
+
+    pub(crate) fn is_exiting(&self) -> bool {
+        // SAFETY: `_process` retains the process allocation containing this state word.
+        unsafe { self.state.as_ref() }.load(Ordering::Acquire) & crate::psflg::EXITING != 0
     }
 
     pub(crate) fn with_btm<R>(&self, f: impl FnOnce(&mut ProcBtm<M>) -> R) -> R {
@@ -61,6 +76,7 @@ impl<M: SignalMessage> BifTimerOwner<M> {
 pub(crate) struct BifTimerNode<M: SignalMessage> {
     key: [u32; 3],
     worker: u32,
+    state: AtomicU32,
     parent: usize,
     left: *mut Self,
     right: *mut Self,
@@ -77,6 +93,7 @@ impl<M: SignalMessage> BifTimerNode<M> {
         Self {
             key: ref_words(key),
             worker: worker as u32 | (u32::from(key & super::REF_KEY_TIMER_BIT != 0) * REF_KEY_FLAG),
+            state: AtomicU32::new(BIF_TIMER_ACTIVE),
             parent: 0,
             left: std::ptr::null_mut(),
             right: std::ptr::null_mut(),
@@ -103,9 +120,104 @@ impl<M: SignalMessage> BifTimerNode<M> {
         // SAFETY: the node is unlinked before its process reference is released.
         unsafe { self.get_unchecked_mut() }.owner = None;
     }
+
+    /// Mark the process-tree half destroyed and return the wheel identity for its callback.
+    // Port of erts/emulator/beam/erl_hl_timer.c (exit_cancel_bif_timer), OTP-29.1.1.
+    pub(crate) fn exit_cancel(self: Pin<&mut Self>) -> (u64, usize, bool) {
+        // SAFETY: the process BTM lock protects the intrusive links and owner.
+        let node = unsafe { self.get_unchecked_mut() };
+        debug_assert_ne!(node.parent, BTM_NOT_IN_TREE);
+        let id = ref_key(node.key, node.worker & REF_KEY_FLAG != 0);
+        let worker = (node.worker & !REF_KEY_FLAG) as usize;
+        let canceled = node
+            .state
+            .compare_exchange(
+                BIF_TIMER_ACTIVE,
+                BIF_TIMER_CANCELED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok();
+        node.parent = BTM_NOT_IN_TREE;
+        (id, worker, canceled)
+    }
+
+    pub(crate) fn retain_timer_btm_reference(&self) {
+        self.timer_entry().retain_bif_reference();
+    }
+
+    /// Release the process-tree reference from the containing timer allocation.
+    // Port of erts/emulator/beam/erl_hl_timer.c (timer_pre_dec_refc), OTP-29.1.1.
+    pub(crate) fn release_timer_btm_reference(&self) -> bool {
+        self.timer_entry().release_reference()
+    }
+
+    fn timer_entry(&self) -> &Entry<M> {
+        let offset = std::mem::offset_of!(Entry<M>, bif_node);
+        let entry = std::ptr::from_ref(self)
+            .cast::<u8>()
+            .wrapping_sub(offset)
+            .cast::<Entry<M>>();
+        // SAFETY: caller methods are used only for `bif_node` embedded in a live pinned `Entry`.
+        unsafe { &*entry }
+    }
+
+    pub(crate) fn in_process_tree(&self) -> bool {
+        self.parent != BTM_NOT_IN_TREE
+    }
+
+    pub(crate) fn mark_not_in_process_tree(self: Pin<&mut Self>) {
+        // SAFETY: callers hold the process BTM lock while changing tree membership.
+        unsafe { self.get_unchecked_mut() }.parent = BTM_NOT_IN_TREE;
+    }
+
+    /// `tmr->btm.state`: only the active state can be canceled or time out.
+    // Port of erts/emulator/beam/erl_hl_timer.c (cancel_bif_timer, bif_timer_timeout),
+    // OTP-29.1.1.
+    pub(crate) fn cancel(&self) -> bool {
+        self.state
+            .compare_exchange(
+                BIF_TIMER_ACTIVE,
+                BIF_TIMER_CANCELED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// `bif_timer_timeout` wins only while the timer remains active.
+    pub(crate) fn time_out(&self) -> bool {
+        self.state
+            .compare_exchange(
+                BIF_TIMER_ACTIVE,
+                BIF_TIMER_TIMED_OUT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// `access_btm` reports time left only while the timer is active.
+    // Port of erts/emulator/beam/erl_hl_timer.c (access_btm), OTP-29.1.1.
+    pub(crate) fn is_active(&self) -> bool {
+        self.state.load(Ordering::Acquire) == BIF_TIMER_ACTIVE
+    }
+
+    /// Cleanup on the wheel owner after another scheduler canceled this timer.
+    pub(crate) fn cancel_if_active(&self) -> bool {
+        self.state
+            .compare_exchange(
+                BIF_TIMER_ACTIVE,
+                BIF_TIMER_CANCELED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+            || self.state.load(Ordering::Acquire) == BIF_TIMER_CANCELED
+    }
 }
 
-/// One pinned timer allocation. ERTS keeps the wheel and process-tree nodes in the same timer.
+/// One pinned timer allocation with distinct wheel and process-tree references.
 pub(super) struct Entry<M: SignalMessage> {
     tw: TWheelTimer,
     id: Cell<u64>,
@@ -117,6 +229,7 @@ pub(super) struct Entry<M: SignalMessage> {
     bif_node: BifTimerNode<M>,
     payload: UnsafeCell<Option<TimerPayload<M>>>,
     triggered: Cell<bool>,
+    references: AtomicU32,
     _pinned: PhantomPinned,
 }
 
@@ -137,6 +250,7 @@ impl<M: SignalMessage> Entry<M> {
             bif_node: BifTimerNode::empty(0, 0),
             payload: UnsafeCell::new(None),
             triggered: Cell::new(false),
+            references: AtomicU32::new(0),
             _pinned: PhantomPinned,
         })
     }
@@ -157,6 +271,7 @@ impl<M: SignalMessage> Entry<M> {
         this.tree_prev.set(u32::MAX);
         this.tree_next.set(u32::MAX);
         this.triggered.set(false);
+        this.references.store(1, Ordering::Relaxed);
         *this.payload.get_mut() = Some(payload);
         this.bif_node.reset(id, 0);
     }
@@ -236,17 +351,53 @@ impl<M: SignalMessage> Entry<M> {
         // SAFETY: only the owning wheel mutably borrows the pinned timer allocation.
         unsafe { self.get_unchecked_mut().payload.get_mut().take() }
     }
+    pub(super) fn retain_bif_reference(&self) {
+        self.references.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn release_wheel_reference(&self) -> bool {
+        self.release_reference()
+    }
+
+    fn release_reference(&self) -> bool {
+        let previous = self.references.fetch_sub(1, Ordering::Release);
+        assert!(previous > 0, "timer reference underflow");
+        if previous == 1 {
+            fence(Ordering::Acquire);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn references(&self) -> u32 {
+        self.references.load(Ordering::Acquire)
+    }
+
+    pub(super) fn wheel_active(self: Pin<&Self>) -> bool {
+        if self.hlt() {
+            self.tree_node() != u32::MAX
+        } else {
+            self.tw().is_active()
+        }
+    }
+
+    pub(super) fn clear_owner(self: Pin<&mut Self>) {
+        self.bif_node().clear_owner();
+    }
 }
 
 impl<M: SignalMessage> BifTimerNode<M> {
     fn reset(&mut self, key: u64, worker: usize) {
         // SAFETY: reset is called only after the previous membership has been removed.
         debug_assert!(self.owner.is_none());
-        debug_assert!(self.parent == 0 && self.left.is_null() && self.right.is_null());
         self.key = ref_words(key);
         self.worker =
             worker as u32 | (u32::from(key & super::REF_KEY_TIMER_BIT != 0) * REF_KEY_FLAG);
+        self.state.store(BIF_TIMER_ACTIVE, Ordering::Relaxed);
         self.parent = 0;
+        self.left = std::ptr::null_mut();
+        self.right = std::ptr::null_mut();
     }
 }
 
@@ -254,6 +405,50 @@ impl<M: SignalMessage> BifTimerNode<M> {
 pub(crate) struct BifTimerTree<M: SignalMessage> {
     root: *mut BifTimerNode<M>,
 }
+
+/// Stack cursor for one invocation of the process BIF-timer tree destruction walk.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BifTimerYieldCursor {
+    x: *mut (),
+    up: bool,
+}
+
+/// Allocated continuation for a process BIF-timer tree destruction walk that yielded.
+// Port of erts/emulator/beam/erl_hl_timer.c (ErtsBifTimerYieldState), OTP-29.1.1.
+pub struct BifTimerYieldState(AllocBlock);
+
+impl BifTimerYieldState {
+    const WORDS: usize = 2;
+
+    pub(crate) fn new(cursor: BifTimerYieldCursor) -> Self {
+        let mut block = AllocBlock::new(ErtsAlcType::BTM_YIELD_STATE, Self::WORDS)
+            .expect("erts_alloc ERTS_ALC_T_BTM_YIELD_STATE");
+        Self::write_cursor(&mut block, cursor);
+        Self(block)
+    }
+
+    pub(crate) fn cursor(&self) -> BifTimerYieldCursor {
+        let words = self.0.as_slice();
+        BifTimerYieldCursor {
+            x: words[0] as usize as *mut (),
+            up: words[1] != 0,
+        }
+    }
+
+    pub(crate) fn set_cursor(&mut self, cursor: BifTimerYieldCursor) {
+        Self::write_cursor(&mut self.0, cursor);
+    }
+
+    fn write_cursor(block: &mut AllocBlock, cursor: BifTimerYieldCursor) {
+        let words = block.as_mut_slice();
+        words[0] = cursor.x as usize as u64;
+        words[1] = u64::from(cursor.up);
+    }
+}
+
+// SAFETY: resumed under the same process BTM lock; the cursor points to a pinned unprocessed
+// timer node that remains linked in the process tree.
+unsafe impl Send for BifTimerYieldState {}
 
 // SAFETY: the root and node links are only accessed under `Process.btm`'s mutex.
 unsafe impl<M: SignalMessage> Send for BifTimerTree<M> {}
@@ -302,6 +497,111 @@ impl<M: SignalMessage> BifTimerTree<M> {
             set_right(parent_node, node);
         }
         self.insert_fixup(node);
+    }
+
+    /// Destroy the process BTM tree in OTP's post-order walk, resuming at its saved cursor.
+    // Port of erts/emulator/beam/erl_rbtree.h (foreach_unordered__,
+    // proc_btm_rbt_foreach_destroy_yielding), OTP-29.1.1.
+    pub(crate) fn foreach_destroy_yielding(
+        &mut self,
+        state: &mut BifTimerYieldCursor,
+        mut reds: isize,
+        mut op: impl FnMut(Pin<&mut BifTimerNode<M>>, isize) -> isize,
+    ) -> isize {
+        let resume = !state.x.is_null();
+        let mut x = if resume {
+            debug_assert!(state.up);
+            state.x.cast::<BifTimerNode<M>>()
+        } else {
+            self.root
+        };
+        if x.is_null() {
+            return reds;
+        }
+
+        if resume {
+            // `foreach_unordered__` jumps directly to `restart_up`, before the reduction check.
+            // The saved callback is therefore always completed on resume.
+            // SAFETY: the saved cursor remains an unprocessed node in the process tree.
+            let p = parent(x);
+            // SAFETY: BIF timer nodes are embedded in pinned timer allocations.
+            reds -= op(unsafe { Pin::new_unchecked(&mut *x) }, reds);
+            if p.is_null() {
+                self.root = std::ptr::null_mut();
+                state.x = std::ptr::null_mut();
+                state.up = false;
+                return if reds <= 0 { 1 } else { reds };
+            }
+            let sibling = right(p);
+            if !sibling.is_null() && sibling != x {
+                x = sibling;
+            } else {
+                x = p;
+                loop {
+                    if reds <= 0 {
+                        state.x = x.cast();
+                        state.up = true;
+                        return 0;
+                    }
+                    // SAFETY: the node is an unprocessed ancestor in the process tree.
+                    let p = parent(x);
+                    // SAFETY: BIF timer nodes are embedded in pinned timer allocations.
+                    reds -= op(unsafe { Pin::new_unchecked(&mut *x) }, reds);
+                    if p.is_null() {
+                        self.root = std::ptr::null_mut();
+                        state.x = std::ptr::null_mut();
+                        state.up = false;
+                        return if reds <= 0 { 1 } else { reds };
+                    }
+                    let sibling = right(p);
+                    if !sibling.is_null() && sibling != x {
+                        x = sibling;
+                        break;
+                    }
+                    x = p;
+                }
+            }
+        }
+
+        loop {
+            loop {
+                let child = left(x);
+                if !child.is_null() {
+                    x = child;
+                    continue;
+                }
+                let child = right(x);
+                if child.is_null() {
+                    break;
+                }
+                x = child;
+            }
+
+            loop {
+                if reds <= 0 {
+                    state.x = x.cast();
+                    state.up = true;
+                    return 0;
+                }
+                // Capture the parent before the callback can retire the timer allocation.
+                // SAFETY: `x` is a live node reachable from the tree under its BTM lock.
+                let p = parent(x);
+                // SAFETY: BIF timer nodes are embedded in pinned timer allocations.
+                reds -= op(unsafe { Pin::new_unchecked(&mut *x) }, reds);
+                if p.is_null() {
+                    self.root = std::ptr::null_mut();
+                    state.x = std::ptr::null_mut();
+                    state.up = false;
+                    return if reds <= 0 { 1 } else { reds };
+                }
+                let sibling = right(p);
+                if !sibling.is_null() && sibling != x {
+                    x = sibling;
+                    break;
+                }
+                x = p;
+            }
+        }
     }
 
     pub(crate) fn remove(&mut self, node: Pin<&mut BifTimerNode<M>>) {
@@ -594,7 +894,12 @@ fn parent<M: SignalMessage>(node: *mut BifTimerNode<M>) -> *mut BifTimerNode<M> 
         std::ptr::null_mut()
     } else {
         // SAFETY: non-null tree nodes stay allocated while they are linked.
-        unsafe { ((*node).parent & !3) as *mut BifTimerNode<M> }
+        let parent = unsafe { (*node).parent };
+        if parent == BTM_NOT_IN_TREE {
+            std::ptr::null_mut()
+        } else {
+            (parent & !3) as *mut BifTimerNode<M>
+        }
     }
 }
 
@@ -702,6 +1007,16 @@ mod tests {
         assert_eq!(tree.entries().len(), count);
     }
 
+    fn post_order(node: *mut BifTimerNode<u32>, out: &mut Vec<u64>) {
+        if node.is_null() {
+            return;
+        }
+        post_order(left(node), out);
+        post_order(right(node), out);
+        let node_key = node_key(node);
+        out.push(ref_key(node_key, false));
+    }
+
     #[test]
     fn intrusive_process_tree_insert_delete_fixups_preserve_invariants() {
         let mut tree = BifTimerTree::<u32>::default();
@@ -723,5 +1038,54 @@ mod tests {
             validate_tree(&tree);
         }
         assert_eq!(tree.len(), 0);
+    }
+
+    #[test]
+    fn process_tree_destroy_walk_resumes_at_the_saved_post_order_cursor() {
+        let mut tree = BifTimerTree::<u32>::default();
+        let mut nodes = (1..=127)
+            .map(|key| BifTimerNode::new(key, key as usize % 8))
+            .collect::<Vec<_>>();
+        for (index, node) in nodes.iter_mut().enumerate() {
+            tree.insert(node.as_mut());
+            assert_eq!(index + 1, tree.len());
+        }
+
+        let mut expected = Vec::new();
+        post_order(tree.root, &mut expected);
+        let mut actual = Vec::new();
+        let mut state = BifTimerYieldCursor::default();
+        let mut complete = tree.foreach_destroy_yielding(&mut state, 0, |mut node, _| {
+            let (id, _, _) = node.as_mut().exit_cancel();
+            actual.push(id);
+            80
+        }) > 0;
+        while !complete {
+            complete = tree.foreach_destroy_yielding(&mut state, 80, |mut node, _| {
+                let (id, _, _) = node.as_mut().exit_cancel();
+                actual.push(id);
+                80
+            }) > 0;
+        }
+        assert_eq!(actual, expected);
+        assert!(tree.root.is_null());
+        assert!(state.x.is_null());
+        assert!(!state.up);
+    }
+
+    #[test]
+    fn wheel_and_process_tree_references_keep_the_embedded_node_alive() {
+        let mut entry = Entry::<u32>::new();
+        entry.as_mut().initialize(
+            17,
+            100,
+            false,
+            TimerPayload::Message(crate::Pid::new(3, 1), 1, false),
+        );
+        entry.as_ref().get_ref().retain_bif_reference();
+
+        assert!(!entry.as_ref().get_ref().release_wheel_reference());
+        assert!(entry.as_ref().bif_node_ref().release_timer_btm_reference());
+        assert_eq!(entry.as_ref().get_ref().references(), 0);
     }
 }

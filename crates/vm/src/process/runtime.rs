@@ -38,6 +38,9 @@ pub(crate) struct Runtime {
     /// Replies owed to suspenders once their suspend is active (erts sync-suspend signal).
     /// The code modification permission (`code_ix.c` `code_mod_permission`) of this node.
     pub(crate) code_mod_permission: Mutex<crate::natives::code::CodeModPermission>,
+    /// The in-flight node-wide trace finisher (`trace_info_state` / `finish_bp` in
+    /// `erl_bif_trace.c`). Code modification permission permits only one finisher at a time.
+    pub(crate) trace_finish: Mutex<Option<Box<crate::trace_bp::TraceFinish>>>,
     /// This node's breakpoint tables and active breakpoint index.
     pub(crate) breakpoints: Arc<crate::trace_bp::BpNode>,
     pub(crate) debug_wait_active: AtomicBool,
@@ -198,8 +201,19 @@ impl Runtime {
         if let Some(left) = pause.time_left_ms
             && process.receive_timeout_pos.is_some()
         {
-            // The next wait finds the timer word clear and sets the timer at this position.
-            process.receive_timeout_pos = Some(self.receive_clock_now_ms().saturating_add(left));
+            // erts_resume_paused_proc_timer clears common.timer and immediately sets it again;
+            // the receive timeout position tracks that new timer for later waits.
+            let timeout_pos = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+                let timer = process
+                    .signal_probe()
+                    .expect("a live suspended process has its signal probe")
+                    .receive_timer();
+                arinsal_sched::erts_set_proc_timer_uword(timer, pid, esdp, left)
+            })
+            .expect("a suspended process resumes on a scheduler thread");
+            if let Some(timeout_pos) = timeout_pos {
+                process.receive_timeout_pos = Some(timeout_pos);
+            }
         }
         if let Ok(scheduler) = self.scheduler() {
             scheduler.resume_target_timers(pid);

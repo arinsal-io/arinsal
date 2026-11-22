@@ -117,10 +117,15 @@ pub struct CodeBlock {
 /// and `MAP_PRIVATE | MAP_ANON | MAP_JIT`. W^X protection is toggled per thread using
 /// `pthread_jit_write_protect_np`.
 ///
-/// On Linux, memory is reserved with `PROT_READ | PROT_WRITE` and converted to
-/// `PROT_READ | PROT_EXEC` via `mprotect`.
+/// On Linux, memory is dual-mapped as asmjit's `JitAllocator` with `kUseDualMapping` does it
+/// for erts: one shared memory object mapped `PROT_READ | PROT_EXEC` (executed) and again
+/// `PROT_READ | PROT_WRITE` (written). The executable view never changes protection, so other
+/// threads keep running code on a page while it is patched (`erts_asm_bp_set_flag(ci_rw,
+/// ci_exec, ..)`).
 pub struct CodeMemory {
     ptr: *mut u8,
+    /// The writable alias of `ptr` (erts `writable_region`); `ptr` itself on macOS.
+    rw: *mut u8,
     capacity: usize,
     used: usize,
     blocks: Vec<CodeBlock>,
@@ -161,7 +166,8 @@ impl CodeMemory {
             match block {
                 Ok(block) => {
                     let ptr = backing.ptr.wrapping_add(block.offset);
-                    return Ok(Self::from_shared(pools.clone(), index, block, ptr));
+                    let rw = backing.rw.wrapping_add(block.offset);
+                    return Ok(Self::from_shared(pools.clone(), index, block, ptr, rw));
                 }
                 Err(ExecError::OutOfMemory { .. }) => continue,
                 Err(error) => return Err(error),
@@ -180,12 +186,20 @@ impl CodeMemory {
         let region = blocks[index].as_mut().expect("new JIT block was inserted");
         let block = region.allocate(mapped_size)?;
         let ptr = region.ptr.wrapping_add(block.offset);
-        Ok(Self::from_shared(pools.clone(), index, block, ptr))
+        let rw = region.rw.wrapping_add(block.offset);
+        Ok(Self::from_shared(pools.clone(), index, block, ptr, rw))
     }
 
-    fn from_shared(backing: JitPool, backing_index: usize, block: CodeBlock, ptr: *mut u8) -> Self {
+    fn from_shared(
+        backing: JitPool,
+        backing_index: usize,
+        block: CodeBlock,
+        ptr: *mut u8,
+        rw: *mut u8,
+    ) -> Self {
         Self {
             ptr,
+            rw,
             capacity: block.size,
             used: 0,
             blocks: Vec::new(),
@@ -214,30 +228,15 @@ impl CodeMemory {
             p.cast::<u8>()
         };
 
+        #[cfg(target_os = "macos")]
+        let rw = ptr;
+
         #[cfg(not(target_os = "macos"))]
-        // SAFETY: anonymous private mapping, checked results, cleaned up on failure below.
-        let ptr = unsafe {
-            // Port of erts/emulator/beam/jit/beam_jit_main.cpp:206-235, OTP-29.1.1
-            let prot = libc::PROT_READ | libc::PROT_WRITE;
-            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-            // SAFETY: mmap allocates anonymous private memory of size mapped_size.
-            let p = libc::mmap(core::ptr::null_mut(), mapped_size, prot, flags, -1, 0);
-            if p == libc::MAP_FAILED {
-                return Err(ExecError::MmapFailed(std::io::Error::last_os_error()));
-            }
-            // SAFETY: p is validly mapped with mapped_size.
-            let mprotect_res = libc::mprotect(p, mapped_size, libc::PROT_READ | libc::PROT_EXEC);
-            if mprotect_res != 0 {
-                let err = std::io::Error::last_os_error();
-                // SAFETY: Clean up mapping on initialization failure.
-                libc::munmap(p, mapped_size);
-                return Err(ExecError::MprotectFailed(err));
-            }
-            p.cast::<u8>()
-        };
+        let (ptr, rw) = linux_dual_mapping(mapped_size)?;
 
         Ok(Self {
             ptr,
+            rw,
             capacity: mapped_size,
             used: 0,
             blocks: Vec::new(),
@@ -327,8 +326,9 @@ impl CodeMemory {
     /// Modifies code memory in the range `[offset, offset + len)` using closure `f`.
     ///
     /// On macOS, this toggles per-thread JIT write permissions via `pthread_jit_write_protect_np(0)`
-    /// and `(1)`. On Linux, this toggles memory protection via `mprotect(PROT_READ | PROT_WRITE)`
-    /// and `(PROT_READ | PROT_EXEC)`. Once written, the instruction cache for the range is flushed.
+    /// and `(1)`. On Linux, the bytes are written through the writable alias of the dual mapping;
+    /// the executable view keeps `PROT_READ | PROT_EXEC` throughout. Once written, the instruction
+    /// cache for the executable range is flushed.
     pub fn write<R>(
         &mut self,
         offset: usize,
@@ -354,14 +354,14 @@ impl CodeMemory {
         #[cfg(target_os = "macos")]
         let guard = JitWriteGuard::enter();
 
-        #[cfg(not(target_os = "macos"))]
-        let guard = JitWriteGuard::enter(self.ptr, offset, len)?;
-
-        // SAFETY: offset and len are strictly within self.capacity and permissions are RW.
-        let slice = unsafe { core::slice::from_raw_parts_mut(self.ptr.add(offset), len) };
+        // SAFETY: offset and len are strictly within self.capacity, and `rw` is the writable view
+        // of the code (the RW alias on Linux; the MAP_JIT region, write-enabled for this thread
+        // by the guard, on macOS).
+        let slice = unsafe { core::slice::from_raw_parts_mut(self.rw.add(offset), len) };
         let result = f(slice);
 
         // Ensure permissions are restored to RX before icache flush.
+        #[cfg(target_os = "macos")]
         drop(guard);
 
         self.flush(offset, len)?;
@@ -538,9 +538,14 @@ impl Drop for CodeMemory {
                 blocks[self.backing_index] = None;
             }
         } else if !self.ptr.is_null() {
-            // SAFETY: self.ptr was returned by mmap with capacity self.capacity and has not been unmapped.
+            // SAFETY: self.ptr (and its RW alias self.rw, when distinct) were returned by mmap with
+            // capacity self.capacity and have not been unmapped.
+            // Port of asmjit `VirtMem::release_dual_mapping` (virtmem.cpp), OTP-29.1.1.
             unsafe {
                 libc::munmap(self.ptr.cast(), self.capacity);
+                if self.rw != self.ptr {
+                    libc::munmap(self.rw.cast(), self.capacity);
+                }
             }
         }
     }
@@ -573,46 +578,49 @@ impl Drop for JitWriteGuard {
     }
 }
 
-/// RAII guard toggling memory protection for written pages on Linux.
+/// The executable and writable views of one shared memory object of `size` bytes.
+// Port of asmjit `VirtMem::alloc_dual_mapping` / `alloc_dual_mapping_using_file` and
+// `AnonymousMemory::open` (erts/emulator/asmjit/core/virtmem.cpp), as selected by
+// erts/emulator/beam/jit/beam_jit_main.cpp (`JitAllocatorOptions::kUseDualMapping`), OTP-29.1.1.
 #[cfg(not(target_os = "macos"))]
-struct JitWriteGuard {
-    page_start: *mut libc::c_void,
-    page_len: usize,
-}
-
-#[cfg(not(target_os = "macos"))]
-impl JitWriteGuard {
-    fn enter(ptr: *mut u8, offset: usize, len: usize) -> Result<Self, ExecError> {
-        let page_size = get_page_size();
-        let start_addr = (ptr as usize + offset) & !(page_size - 1);
-        let end_addr = (ptr as usize + offset + len + page_size - 1) & !(page_size - 1);
-        let page_len = end_addr - start_addr;
-        let page_start = start_addr as *mut libc::c_void;
-
-        // SAFETY: mprotect marks the pages covering the write range as Read+Write.
-        let res =
-            unsafe { libc::mprotect(page_start, page_len, libc::PROT_READ | libc::PROT_WRITE) };
-        if res != 0 {
-            return Err(ExecError::MprotectFailed(std::io::Error::last_os_error()));
+fn linux_dual_mapping(size: usize) -> Result<(*mut u8, *mut u8), ExecError> {
+    // SAFETY: memfd_create/ftruncate/mmap/close are called with a valid name, descriptor and
+    // size; every result is checked, and partial results are released on failure.
+    unsafe {
+        let name = c"vmem".as_ptr();
+        // MFD_EXEC (Linux 6.3+) marks the object executable under vm.memfd_noexec; older
+        // kernels reject the unknown flag with EINVAL (asmjit `get_mfd_exec_flag`).
+        let mut fd = libc::memfd_create(name, libc::MFD_CLOEXEC | libc::MFD_EXEC);
+        if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+            fd = libc::memfd_create(name, libc::MFD_CLOEXEC);
         }
-        Ok(Self {
-            page_start,
-            page_len,
-        })
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-impl Drop for JitWriteGuard {
-    fn drop(&mut self) {
-        // SAFETY: Restores pages covering the write range to Read+Execute.
-        unsafe {
-            libc::mprotect(
-                self.page_start,
-                self.page_len,
-                libc::PROT_READ | libc::PROT_EXEC,
-            );
+        if fd < 0 {
+            return Err(ExecError::MmapFailed(std::io::Error::last_os_error()));
         }
+        let mapped = (|| {
+            if libc::ftruncate(fd, size as libc::off_t) != 0 {
+                return Err(ExecError::MmapFailed(std::io::Error::last_os_error()));
+            }
+            let map = |prot| {
+                let p = libc::mmap(core::ptr::null_mut(), size, prot, libc::MAP_SHARED, fd, 0);
+                if p == libc::MAP_FAILED {
+                    Err(ExecError::MmapFailed(std::io::Error::last_os_error()))
+                } else {
+                    Ok(p.cast::<u8>())
+                }
+            };
+            let rx = map(libc::PROT_READ | libc::PROT_EXEC)?;
+            match map(libc::PROT_READ | libc::PROT_WRITE) {
+                Ok(rw) => Ok((rx, rw)),
+                Err(error) => {
+                    libc::munmap(rx.cast(), size);
+                    Err(error)
+                }
+            }
+        })();
+        // The mappings keep the memory object alive.
+        libc::close(fd);
+        mapped
     }
 }
 

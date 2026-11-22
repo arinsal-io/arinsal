@@ -29,7 +29,7 @@ pub(crate) fn erts_gc_after_bif_call_lhf(
         }
         return result;
     }
-    let (stats, result) = if result == THE_NON_VALUE {
+    let (stats, mut result) = if result == THE_NON_VALUE {
         let live = if p.heap.abi.exc.freason == exc::TRAP {
             usize::from(p.heap.abi.arity)
         } else {
@@ -48,6 +48,12 @@ pub(crate) fn erts_gc_after_bif_call_lhf(
     // (erl_gc.c:922-932, garbage_collect).
     crate::natives::sys::after_collection(p, stats.collections, stats.words_reclaimed);
     p.charge_gc_stats(&stats);
+    if result != THE_NON_VALUE && p.erts_c_p_state_exiting() {
+        // Port of erts/emulator/beam/erl_gc.c:465-469
+        // (erts_gc_after_bif_call_lhf): a collection may kill the process, so its BIF result
+        // must not return to generated code.
+        result = THE_NON_VALUE;
+    }
     result
 }
 

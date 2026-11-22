@@ -8,7 +8,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-enum Probe {
+struct Probe {
+    id: u64,
+    kind: ProbeKind,
+}
+enum ProbeKind {
     Block {
         running: Arc<AtomicBool>,
         release: Arc<AtomicBool>,
@@ -16,6 +20,10 @@ enum Probe {
     Quick(Arc<AtomicUsize>),
 }
 impl Task for Probe {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.id
+    }
     type Message = ();
     type SchedulerData = ();
     fn run(
@@ -25,14 +33,14 @@ impl Task for Probe {
         _calls: &mut u32,
     ) {
         esdp.with_ctx(c_p, |this, ctx| {
-            match this {
-                Probe::Block { running, release } => {
+            match &mut this.kind {
+                ProbeKind::Block { running, release } => {
                     running.store(true, Ordering::Release);
                     while !release.load(Ordering::Acquire) {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }
-                Probe::Quick(done) => {
+                ProbeKind::Quick(done) => {
                     done.fetch_add(1, Ordering::AcqRel);
                 }
             }
@@ -60,9 +68,12 @@ fn run_case(workers: usize, queued: usize, supervision_ms: Option<u64>) -> usize
     std::thread::sleep(Duration::from_millis(200));
     sched
         .spawn_priority_on(
-            Probe::Block {
-                running: running.clone(),
-                release: release.clone(),
+            Probe {
+                id: 0,
+                kind: ProbeKind::Block {
+                    running: running.clone(),
+                    release: release.clone(),
+                },
             },
             Priority::Normal,
             0,
@@ -78,7 +89,15 @@ fn run_case(workers: usize, queued: usize, supervision_ms: Option<u64>) -> usize
     std::thread::sleep(Duration::from_millis(200));
     for _ in 0..queued {
         sched
-            .spawn_priority_on(Probe::Quick(done.clone()), Priority::Normal, 0, 0)
+            .spawn_priority_on(
+                Probe {
+                    id: 0,
+                    kind: ProbeKind::Quick(done.clone()),
+                },
+                Priority::Normal,
+                0,
+                0,
+            )
             .unwrap();
     }
     let deadline = Instant::now() + Duration::from_secs(3);

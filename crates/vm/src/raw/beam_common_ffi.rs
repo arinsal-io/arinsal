@@ -45,7 +45,7 @@ pub extern "C" fn copy_in_registers(c_p: *mut ProcessHeader, reg: *mut u64) {
     let registers =
         crate::native_hooks::registers_at(arinsal_beamasm::SchedulerRegisters::from_reg(reg))
             .expect("copy_in_registers: reg is esdp->registers->x_reg_array");
-    crate::beam_common::copy_in_registers(process, registers);
+    crate::beam_common::copy_in_registers(process, &mut registers.x_reg_array);
 }
 
 /// `void copy_out_registers(Process *c_p, Eterm *reg)`: process_main's schedule-out save of
@@ -142,17 +142,6 @@ pub(crate) fn write_word(output: *mut u64, value: u64) -> bool {
     // SAFETY: the runtime symbol's C ABI contract supplies one writable Eterm output slot.
     unsafe { output.write(value) };
     true
-}
-
-/// Attaches the process X file to the scheduler's register array for the current slice.
-// Port of erts/emulator/beam/beam_common.c (copy_in_registers), OTP-29.1.1.
-pub(crate) fn attach_process_registers(
-    process: &mut crate::Process,
-    registers: &mut arinsal_beamasm::SchedulerRegisters,
-) {
-    // SAFETY: the scheduler owns `registers` at a stable address for this process's slice and
-    // calls `copy_out_registers` before scheduling it out, matching the attach/detach lifetime.
-    unsafe { process.x.attach(registers) };
 }
 
 /// Gives a runtime root range to a closure while keeping its raw-pointer borrow local.

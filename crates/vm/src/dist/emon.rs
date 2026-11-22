@@ -261,10 +261,9 @@ pub(super) fn monitors_connection_down(
 fn dist_pend_spawn_exit_connection_down(monitor: ProcessMonitor) {
     if let Some(target) = monitor.view().info().dist_target()
         && target.target() == Term::atom(arinsal_term::atoms::PENDING)
-        && let Some(waiter) = target.swap_waiter(None)
+        && let Some(proc) = target.swap_waiter(None)
     {
-        // erts_resume
-        drop(waiter);
+        proc.erts_resume();
     }
 }
 

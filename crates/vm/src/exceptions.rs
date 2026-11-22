@@ -217,24 +217,17 @@ pub(super) fn empty_trace_class(term: Term) -> Option<Class> {
 }
 
 /// Preserve BIF exception classes and terms across interpreter dispatch.
-pub(super) fn bif_error(
-    p: &mut Process,
-    module: &str,
-    function: &str,
-    args: &[Term],
-    error: BifError,
-) -> VmError {
+pub(super) fn bif_error(module: &str, function: &str, args: &[Term], error: BifError) -> VmError {
     let Ok(module_atom) = global_atoms().intern(module) else {
         return VmError::Unsupported(format!("exception module atom {module}"));
     };
     let Ok(function_atom) = global_atoms().intern(function) else {
         return VmError::Unsupported(format!("exception function atom {function}"));
     };
-    bif_error_with_atoms(p, module, function, module_atom, function_atom, args, error)
+    bif_error_with_atoms(module, function, module_atom, function_atom, args, error)
 }
 
 pub(super) fn bif_error_with_atoms(
-    p: &mut Process,
     module: &str,
     function: &str,
     module_atom: Atom,
@@ -242,11 +235,6 @@ pub(super) fn bif_error_with_atoms(
     args: &[Term],
     error: BifError,
 ) -> VmError {
-    // A raised BIF exception abandons the suspended call before catch/after
-    // code runs, so its process-local continuation must not survive unwind.
-    if let Some(pending) = p.take_work(|w| w.bif_trap.take()) {
-        p.set_gc_enabled(pending.gc_was_enabled);
-    }
     if let BifError::Unsupported(reason) = error {
         return VmError::Unsupported(reason.into());
     }
@@ -339,7 +327,7 @@ pub(super) fn direct_bif_error(
     args: &[Term],
     error: BifError,
 ) -> VmError {
-    let trap = match bif_error(p, module, function, args, error) {
+    let trap = match bif_error(module, function, args, error) {
         VmError::Trap(trap) => trap,
         error => return error,
     };
@@ -383,11 +371,6 @@ pub(super) fn resume(
     mut ctx: Option<&mut arinsal_sched::RunCtx<'_, crate::Process>>,
     mut trap: Trap,
 ) -> Result<Option<VmError>, VmError> {
-    // An exception leaves the active BEAM call site. Any trap record belongs
-    // to that abandoned call, even if the error did not originate in its BIF.
-    if let Some(pending) = p.take_work(|w| w.bif_trap.take()) {
-        p.set_gc_enabled(pending.gc_was_enabled);
-    }
     // `save_stacktrace` consumes the flag; a trace that is not saved from the raising BIF must not
     // leave it for a later exception.
     if trap.trace.is_some() || trap.untrappable {
@@ -421,7 +404,7 @@ pub(super) fn resume(
         }
     } else {
         // `reg`, the scheduler's register array (`esdp->registers`), as handle_error passes it.
-        let registers = vm.reg_prefix(crate::proc_create::ATTACHED_X_REGS)?;
+        let registers = vm.reg_prefix(crate::proc_create::MAX_REG)?;
         save_raw(p, registers, trap.class, trap.top.as_ref())?
     };
     p.heap.abi.ftrace = crate::native_hooks::raw(trace);

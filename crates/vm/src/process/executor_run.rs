@@ -177,14 +177,14 @@ pub(super) fn slice_begin(
     // A spawned process entered at `p->i = beam_run_process` (erl_create_process); from its
     // first run on, `p->current` is no longer `&p->u.initial`.
     process.replace_entry_started(true);
-    // The scheduler loop has loaded the `c_p->arity` saved registers into the scheduler's
-    // one X register array (copy_in_registers), which is the process's file for the slice.
+    // The scheduler loop has loaded the `c_p->arity` saved registers into `reg`, the
+    // scheduler's one X register array the slice runs on (copy_in_registers).
     let saved_len = process.x.saved_arity();
     // `esdp->registers` of this scheduler: the VM paths the slice runs reach `reg` here.
     data.registers_addr
         .set(std::ptr::from_mut(&mut *reg) as usize);
     if crate::xreg_poison_enabled() {
-        process.x[saved_len..].fill(crate::XREG_POISON);
+        reg.x_reg_array[saved_len..].fill(crate::XREG_POISON);
     }
     // erts_schedule's `state & ERTS_PSFLG_SYS_TASKS` of this schedule-in, a local. The
     // RUNNING_SYS signal handling, system tasks and GC check already ran inside erts_schedule
@@ -534,16 +534,6 @@ fn full_loop(
                     // the call instruction.
                     let retry = process.take_native_retry();
                     if let Some(target_pc) = retry {
-                        if process
-                            .cold
-                            .as_ref()
-                            .and_then(|cold| cold.bif_trap.as_ref())
-                            .is_some_and(|pending| {
-                                !pending.schedule_out && pending.import == target_pc
-                            })
-                        {
-                            crate::native_helpers::debug_assert_native_heap(process);
-                        }
                         // The redone call keeps its return address and call site, so a BIF
                         // that fails after trapping raises at the original call.
                         let (resume_pc, call_site_pc) =
@@ -666,7 +656,7 @@ fn slice_end_arm_arity(process: &mut Process) {
     if crate::native_bridge::return_trace_enabled() && process.native_pc().is_some() {
         eprintln!(
             "[sched-save-native] live_x={live_x} x0={:#x} native_pc={:?}",
-            process.x[0].tagged_word(),
+            crate::beam_common::erts_proc_sched_x_reg_array(process)[0].tagged_word(),
             process.native_pc()
         );
     }

@@ -22,7 +22,6 @@ fn finish(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
     i: u64,
-    process: &mut crate::Process,
     module: &'static str,
     function: &'static str,
     arity: usize,
@@ -32,7 +31,7 @@ fn finish(
         Ok(value) => crate::native_hooks::raw(value),
         Err(error) => {
             let args = crate::bif_table::bif_arg_vec(reg, arity);
-            let error = crate::exceptions::bif_error(process, module, function, &args, error);
+            let error = crate::exceptions::bif_error(module, function, &args, error);
             bif_ret(c_p, i, Err(error))
         }
     }
@@ -85,7 +84,7 @@ macro_rules! arithmetic_bif {
             process.heap.note_bif_entry();
             let args = crate::bif_table::bif_args::<$arity>(reg);
             let result = run_arith(process, $operation, &args);
-            finish(c_p, reg, i, process, "erlang", $function, $arity, result)
+            finish(c_p, reg, i, "erlang", $function, $arity, result)
         }
     };
 }
@@ -113,7 +112,6 @@ fn integer_to_list(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
     i: u64,
-    process: &mut crate::Process,
     arity: usize,
     result: Result<Term, arinsal_arith::ArithError>,
 ) -> u64 {
@@ -123,7 +121,6 @@ fn integer_to_list(
             c_p,
             reg,
             i,
-            process,
             "erlang",
             "integer_to_list",
             arity,
@@ -142,7 +139,7 @@ pub(crate) extern "C" fn integer_to_list_1(c_p: *mut ProcessHeader, reg: *mut u6
     let [num] = crate::bif_table::bif_args::<1>(reg);
     let result =
         arinsal_arith::integer_to_list_decimal(num, &mut ProcessHeapHandle(&mut process.heap));
-    integer_to_list(c_p, reg, i, process, 1, result)
+    integer_to_list(c_p, reg, i, 1, result)
 }
 
 /// `erlang:integer_to_list/2`.
@@ -155,7 +152,7 @@ pub(crate) extern "C" fn integer_to_list_2(c_p: *mut ProcessHeader, reg: *mut u6
     let [num, base] = crate::bif_table::bif_args::<2>(reg);
     let result =
         arinsal_arith::integer_to_list(num, base, &mut ProcessHeapHandle(&mut process.heap));
-    integer_to_list(c_p, reg, i, process, 2, result)
+    integer_to_list(c_p, reg, i, 2, result)
 }
 
 fn status(name: &'static str) -> Result<Term, BifError> {
@@ -216,7 +213,6 @@ pub(crate) extern "C" fn list_to_integer_2(c_p: *mut ProcessHeader, reg: *mut u6
             c_p,
             reg,
             i,
-            process,
             "erts_internal",
             "list_to_integer",
             2,
@@ -297,7 +293,6 @@ pub(crate) extern "C" fn binary_to_integer_2(
             c_p,
             reg,
             i,
-            process,
             "erts_internal",
             "binary_to_integer",
             2,

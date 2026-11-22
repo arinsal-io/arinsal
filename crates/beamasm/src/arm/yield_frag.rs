@@ -120,16 +120,14 @@ impl YieldFragments {
         code.b_cond(Cond::Ne, do_schedule).map_err(fail)?;
         code.emit(|e| e.ret(Gpr::x(30))).map_err(fail)?;
 
-        // `do_schedule`: `c_p->i` is set (erts_set_self_exiting points it at `beam_exit`) and
-        // no X register is kept, so the process leaves through the context switch with
-        // ARG3 = `c_p->i` and arity 0, as context_switch_simplified's exiting branch does
-        // (process_main.cpp:137-143).
+        // `do_schedule`: `c_p->i` is set (erts_set_self_exiting points it at `beam_exit`;
+        // hibernate_3 at `beam_run_process`) and `c_p->arity` / `c_p->arg_reg` are whatever
+        // the code that jumped here left: erts_hibernate saved its three registers there.
+        // erts' do_schedule_local only computes reds_used and goes to schedule_next; it
+        // never writes `c_p->arity` (process_main.cpp:93-99, 306-317).
         code.bind(do_schedule).map_err(fail)?;
-        code.emit(|e| {
-            e.ldr_uoff(ARG3, C_P, PROCESS_I)?;
-            e.strb_uoff(Gpr::wzr(), C_P, PROCESS_ARITY)
-        })
-        .map_err(fail)?;
+        code.emit(|e| e.ldr_uoff(ARG3, C_P, PROCESS_I))
+            .map_err(fail)?;
         code.b(context_switch).map_err(fail)?;
 
         code.bind(dispatch_return).map_err(fail)?;

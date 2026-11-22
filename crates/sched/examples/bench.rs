@@ -18,12 +18,17 @@ enum Mode {
 }
 
 struct Dummy {
+    id: u64,
     mode: Mode,
     count: Arc<AtomicUsize>,
     limit: usize,
 }
 
 impl Task for Dummy {
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+    fn common_id_mut(&mut self) -> &mut u64 {
+        &mut self.id
+    }
     type Message = ();
     type SchedulerData = ();
     fn run(
@@ -122,6 +127,7 @@ fn pingpong(workers: usize) {
     assert_eq!(
         sched
             .spawn(Dummy {
+                id: 0,
                 mode: Mode::Forward(b),
                 count: count.clone(),
                 limit
@@ -132,6 +138,7 @@ fn pingpong(workers: usize) {
     assert_eq!(
         sched
             .spawn(Dummy {
+                id: 0,
                 mode: Mode::Forward(a),
                 count: count.clone(),
                 limit
@@ -161,6 +168,7 @@ fn ring(workers: usize) {
         let next = Pid::new((i + 1) % 1_000, 0);
         sched
             .spawn(Dummy {
+                id: 0,
                 mode: Mode::Forward(next),
                 count: count.clone(),
                 limit,
@@ -186,6 +194,7 @@ fn fanin(workers: usize) {
     let sched = start_scheduler(config(workers, 1_001));
     let sink = sched
         .spawn(Dummy {
+            id: 0,
             mode: Mode::Sink,
             count: count.clone(),
             limit: 0,
@@ -196,6 +205,7 @@ fn fanin(workers: usize) {
     for _ in 0..1_000 {
         sched
             .spawn(Dummy {
+                id: 0,
                 mode: Mode::Burst(sink, 2_000),
                 count: count.clone(),
                 limit: 0,
@@ -219,6 +229,7 @@ fn fanout(workers: usize) {
         .map(|_| {
             sched
                 .spawn(Dummy {
+                    id: 0,
                     mode: Mode::Sink,
                     count: count.clone(),
                     limit: 0,
@@ -230,6 +241,7 @@ fn fanout(workers: usize) {
     let start = Instant::now();
     sched
         .spawn(Dummy {
+            id: 0,
             mode: Mode::Fanout {
                 receivers,
                 remaining: 1_000_000,
@@ -280,6 +292,7 @@ fn idle() {
     for _ in 0..1_000_000 {
         sched
             .spawn(Dummy {
+                id: 0,
                 mode: Mode::Idle(count.clone()),
                 count: count.clone(),
                 limit: 0,
