@@ -315,14 +315,12 @@ pub(crate) fn initialize_spawned(
         std::ptr::addr_of_mut!((*process).slow).write(slow);
         std::ptr::addr_of_mut!((*process).entry_started).write(false);
         std::ptr::addr_of_mut!((*process).gc_live).write(x_registers);
-        std::ptr::addr_of_mut!((*process).virtual_reds).write(0);
         std::ptr::addr_of_mut!((*process).reductions_used).write(0);
         std::ptr::addr_of_mut!((*process).gc_deferred).write(false);
         std::ptr::addr_of_mut!((*process).uniq_counter).write(0);
         std::ptr::addr_of_mut!((*process).stats).write(stats);
         std::ptr::addr_of_mut!((*process).final_exit_reason).write(None);
         std::ptr::addr_of_mut!((*process).runtime).write(None);
-        std::ptr::addr_of_mut!((*process).native).write(None);
         std::ptr::addr_of_mut!((*process).scheduler_data)
             .write(arinsal_sched::ProcSchedData::default());
         std::ptr::addr_of_mut!((*process).signal_probe).write(None);

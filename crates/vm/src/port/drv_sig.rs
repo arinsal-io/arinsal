@@ -114,7 +114,7 @@ fn caller_data(pid: Pid) -> u64 {
 // finalize_imm_drv_call), OTP-29.1.1.
 // The caller (`c_p`) traces its own `out`/`in` around the immediate call (trace_sched).
 fn trace_immediate_process(process: &mut Process, pid: Pid, name: &str) {
-    if crate::trace::running_procs_enabled() {
+    if crate::trace::is_traced_fl(process, pid, crate::trace::RUNNING_PROCS) {
         crate::trace::emit_process(process, pid, crate::trace::RUNNING_PROCS, name, &[]);
     }
 }
@@ -276,7 +276,7 @@ pub(crate) fn output(
         return PortOp::Badarg;
     };
     // erl_trace.c trace_port_receive for `command` (io.c:1503, call_driver_output).
-    if crate::trace::tracing_enabled() {
+    if crate::trace::is_port_handle_traced_fl(handle, crate::trace::RECEIVE) {
         let views = match &command {
             CommandData::Flat(bytes) => vec![arinsal_drv::IoPiece::Copied(bytes)],
             CommandData::Iov(pieces) => pieces
@@ -512,11 +512,8 @@ fn call_driver_control(
         );
     }
     let reply = reply?;
-    if !crate::trace::tracing_enabled() {
-        return Some(reply);
-    }
-    let handle = runtime.ports.get(id);
-    if let Some(handle) = handle
+    if let Some(handle) = runtime.ports.get(id)
+        && crate::trace::is_port_handle_traced_fl(&handle, crate::trace::SEND)
         && let Some(port) = Term::port(id)
     {
         let response = match &reply {
@@ -531,7 +528,7 @@ fn call_driver_control(
                 .tuple(&[Term::atom(arinsal_term::atoms::CONTROL), binary])
             && let Ok(message) = TermBuilder::new(&mut trace_heap).tuple(&[port, control])
         {
-            trace_port_send(&handle.scheduler, handle.trace_scope(), id, caller, message);
+            trace_port_send(&handle.scheduler, &handle, caller, message);
         }
     }
     Some(reply)
@@ -750,7 +747,7 @@ pub(crate) fn connect(
         }
         // io.c set_port_connected (bang_op): the new owner is connected, not linked.
         handle.owner.set(pid);
-        connected_message(scheduler, from, handle.id, handle.trace_scope(), true);
+        connected_message(scheduler, from, handle.id, handle, true);
         REDS_CONNECT
     });
 }

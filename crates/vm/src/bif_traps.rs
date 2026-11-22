@@ -186,9 +186,7 @@ pub(crate) fn take_export_trap(process: &mut Process, reg: &[Term]) -> Option<cr
 /// keeps the given-up amount out of the process's reduction count.
 pub(crate) fn vbump_all_reds(process: &mut Process) {
     if process.heap.abi.fcalls > 0 {
-        process.virtual_reds = process
-            .virtual_reds
-            .saturating_add(process.heap.abi.fcalls as u32);
+        process.add_sched_virtual_reds(process.heap.abi.fcalls as u32);
     }
     process.heap.abi.fcalls = 0;
 }

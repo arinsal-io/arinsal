@@ -1600,16 +1600,7 @@ impl Cursor<'_> {
             return Ok(None);
         }
         if bits <= 59 {
-            // This common case includes `binary_parse`'s 32-bit frame length.
-            // It needs no host allocation and no term heap words.
-            let raw = self.read_small_integer(bits, flags.little());
-            let signed = if flags.signed && bits != 0 && raw & (1u64 << (bits - 1)) != 0 {
-                (raw as i64) - (1i64 << bits)
-            } else {
-                raw as i64
-            };
-            self.position += bits;
-            return Ok(Some(Term::small(signed).unwrap()));
+            return Ok(self.get_small_integer(bits, flags));
         }
         let value = if bits == 0 {
             BigInt::zero()
@@ -1651,6 +1642,23 @@ impl Cursor<'_> {
         };
         self.position += bits;
         Ok(Some(term))
+    }
+
+    /// `erts_bs_get_integer_2` fields below the small-integer limit do not use `Process *`.
+    fn get_small_integer(&mut self, bits: usize, flags: SegFlags) -> Option<Term> {
+        if bits > 59 || bits > self.remaining() {
+            return None;
+        }
+        // This common case includes `binary_parse`'s 32-bit frame length. It needs no host
+        // allocation and no term heap words, so the native helper can run without `Process *`.
+        let raw = self.read_small_integer(bits, flags.little());
+        let signed = if flags.signed && bits != 0 && raw & (1u64 << (bits - 1)) != 0 {
+            (raw as i64) - (1i64 << bits)
+        } else {
+            raw as i64
+        };
+        self.position += bits;
+        Some(Term::small(signed).unwrap())
     }
     fn read_small_integer(&self, bits: usize, little: bool) -> u64 {
         // Port of erts/emulator/beam/erl_bits.c:204 (aligned/unaligned small integer paths), OTP-29.1.1.
@@ -1879,6 +1887,8 @@ pub trait MatchOps {
         flags: SegFlags,
         heap: &mut H,
     ) -> Result<Option<Term>, BitsError>;
+    /// Extract a field that fits in an immediate integer without requiring the process heap.
+    fn get_small_integer(&self, bits: usize, flags: SegFlags) -> Option<Term>;
     /// Extract a binary field.
     fn get_binary<H: HeapAlloc>(
         &self,
@@ -1960,6 +1970,9 @@ impl MatchOps for Term {
         heap: &mut H,
     ) -> Result<Option<Term>, BitsError> {
         self.update(|c| c.get_integer(bits, flags, heap))
+    }
+    fn get_small_integer(&self, bits: usize, flags: SegFlags) -> Option<Term> {
+        self.update(|c| c.get_small_integer(bits, flags))
     }
     fn get_binary<H: HeapAlloc>(
         &self,

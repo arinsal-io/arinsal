@@ -196,9 +196,7 @@ fn pending_purge_lambda(
         crate::suspend::suspend_self(process);
         // ERTS_VBUMP_ALL_REDS: the callee's reduction check leaves the scheduler.
         if process.heap.abi.fcalls > 0 {
-            process.virtual_reds = process
-                .virtual_reds
-                .saturating_add(process.heap.abi.fcalls as u32);
+            process.add_sched_virtual_reds(process.heap.abi.fcalls as u32);
         }
         process.heap.abi.fcalls = 0;
     }
@@ -295,9 +293,7 @@ fn remove_message_leave_reds(
 ) -> i32 {
     const REDS_LEFT_BEFORE_GC: i32 = 5;
     if process.heap.is_gc_desired_internal(htop, e, 0) && fcalls > REDS_LEFT_BEFORE_GC {
-        process.virtual_reds = process
-            .virtual_reds
-            .saturating_add((fcalls - REDS_LEFT_BEFORE_GC) as u32);
+        process.add_sched_virtual_reds((fcalls - REDS_LEFT_BEFORE_GC) as u32);
         return REDS_LEFT_BEFORE_GC;
     }
     fcalls
@@ -429,7 +425,7 @@ pub extern "C" fn beam_jit_timeout(header: *mut ProcessHeader) {
         // `if (IS_TRACED_FL(c_p, F_TRACE_RECEIVE)) trace_receive(c_p, am_clock_service,
         // am_undefined, am_timeout)`: the event is sent here, on the scheduler running the
         // process (`erts_proc_sched_data(c_p)`), not at schedule-out.
-        if crate::trace::active() {
+        if crate::trace::is_self_traced_fl(process, crate::trace::RECEIVE) {
             arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
                 arinsal_sched::RunCtx::with_current(esdp, |ctx| {
                     crate::trace::timeout_event(Some(&mut crate::Vm {}), process, ctx);

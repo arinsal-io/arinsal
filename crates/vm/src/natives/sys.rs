@@ -475,7 +475,7 @@ fn current_reductions(process: &Process) -> u64 {
             .x
             .reds_in()
             .saturating_sub(process.heap.abi.fcalls)
-            .saturating_sub(i32::try_from(process.virtual_reds).unwrap_or(i32::MAX)),
+            .saturating_sub(i32::try_from(process.sched_virtual_reds()).unwrap_or(i32::MAX)),
     )
     .unwrap_or(0)
 }

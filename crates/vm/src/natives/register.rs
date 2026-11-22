@@ -64,7 +64,7 @@ fn erts_register_name(
         table.insert_proc(name, pid);
         scheduler.set_registered_atom_index(pid, name.0);
         drop(table);
-        if crate::trace::active() {
+        if crate::trace::is_traced_fl(process, pid, crate::trace::PROCS) {
             trace_register(process, reg, pid, "register", name);
         }
         return Ok(());
@@ -154,7 +154,7 @@ fn erts_unregister_name(process: &mut Process, reg: *mut u64, name: Atom) -> boo
                 scheduler.clear_registered_atom_index(pid, name.0);
             }
             drop(table);
-            if crate::trace::active() {
+            if crate::trace::is_traced_fl(process, pid, crate::trace::PROCS) {
                 trace_register(process, reg, pid, "unregister", name);
             }
             true

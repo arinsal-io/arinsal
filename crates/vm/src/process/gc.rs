@@ -313,10 +313,7 @@ impl Process {
         }
         let cont = !self.sig_cont_empty();
         let start = self.sig_cont().len();
-        let recv_traced = crate::trace::active()
-            && self
-                .self_pid()
-                .is_some_and(|pid| crate::trace::flags(self, pid) & crate::trace::RECEIVE != 0);
+        let recv_traced = crate::trace::is_self_traced_fl(self, crate::trace::RECEIVE);
         if self.probe_fetch_signals(recv_traced) {
             self.fetched(cont, start, recv_traced);
         }

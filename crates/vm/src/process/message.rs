@@ -541,6 +541,7 @@ impl Message {
 
 impl arinsal_sched::SignalMessage for Message {
     type MonitorData = crate::proc_create::ProcessMonitorData;
+    type Tracer = crate::trace::Tracer;
     type MonitorHalf = crate::proc_create::ProcessMonitor;
 
     fn monitor_reference(half: &Self::MonitorHalf) -> u64 {

@@ -361,9 +361,6 @@ pub struct Process {
     /// `p->return_trace_frames`: live return and exception trace frames on the stack.
     // Port of erts/emulator/beam/erl_process.h:1099, OTP-29.1.1.
     pub(crate) return_trace_frames: isize,
-    /// `esdp->virtual_reds`: reductions the slice gave up through `ERTS_VBUMP_ALL_REDS` since
-    /// the scheduler last folded them. They end the slice but are not the process's own work.
-    pub(crate) virtual_reds: u32,
     pub(crate) reductions_used: u64,
     pub(crate) gc_deferred: bool,
     pub(crate) uniq_counter: i64,
@@ -372,9 +369,6 @@ pub struct Process {
     pub(crate) final_exit_reason: Option<Term>,
     // ---- processes and messages ----
     pub(crate) runtime: Option<&'static process::Runtime>,
-    /// The running scheduler's native sender (`c_p->scheduler_data` of erts), fetched on first
-    /// use in a run and dropped when the run ends.
-    pub(crate) native: Option<arinsal_sched::NativeHandle<process::Message>>,
     /// `p->scheduler_data` (erl_process.h): the data of the normal scheduler running the
     /// process, set and cleared by `erts_schedule`; read through
     /// [`arinsal_sched::erts_proc_sched_data`].
@@ -1489,9 +1483,6 @@ pub(crate) struct ProcessCold {
         )
     )]
     pub(crate) traced_native_call: Option<TracedNativeCall>,
-    /// The trace flags of the process per session as of trace epoch `.0` (erts reaches them
-    /// through the process's tracer reference list, `get_tracer_ref`).
-    pub(crate) trace_flags: (u64, Vec<(u64, u64)>),
     /// Meta tracers named by return frames on the stack, one entry per frame.
     pub(crate) meta_frames: Vec<std::sync::Arc<crate::trace_bp::MetaTracer>>,
     /// `message_queue_data` is `off_heap` (erts `FS_OFF_HEAP_MSGQ` in `sig_qs.flags`).
@@ -2223,14 +2214,12 @@ impl Process {
             entry_started: false,
             gc_live: 0,
             return_trace_frames: 0,
-            virtual_reds: 0,
             reductions_used: 0,
             gc_deferred: false,
             uniq_counter: 0,
             stats: ProcessStats::default(),
             final_exit_reason: None,
             runtime: None,
-            native: None,
             scheduler_data: arinsal_sched::ProcSchedData::default(),
             signal_probe: None,
             native_light_bif_call: false,
@@ -2308,7 +2297,7 @@ impl Process {
     /// rest of the slice.
     // Port of erts/emulator/beam/erl_gc.c (`delay_garbage_collection` returns `reds_left` from
     // `force_reschedule`, and `erts_gc_after_bif_call_lhf` bumps the process by it),
-    // OTP-29.1.1. The part of it that is not the process's own work is already in `virtual_reds`.
+    // OTP-29.1.1. The part of it that is not the process's own work is already in `esdp->virtual_reds`.
     pub(crate) fn charge_gc_stats(&mut self, stats: &arinsal_term::GcStats) {
         if stats.collections == 0 && self.heap.native_active() {
             self.heap.abi.fcalls = 0;
@@ -2794,10 +2783,6 @@ mod layout_report {
             size_of_val(&process.heap.abi.fcalls)
         );
         eprintln!(
-            "  Process.virtual_reds {}",
-            size_of_val(&process.virtual_reds)
-        );
-        eprintln!(
             "  Process.reductions_used {}",
             size_of_val(&process.reductions_used)
         );
@@ -2923,7 +2908,6 @@ mod layout_report {
         field!("hibernate", Option<crate::process::HibernateCont>);
         field!("max_heap", crate::process::MaxHeap);
         field!("traced_native_call", Option<TracedNativeCall>);
-        field!("trace_flags", (u64, Vec<(u64, u64)>));
         field!("timer_pause", Option<crate::process::TimerPause>);
         field!("dirty_gc", Option<DirtyGc>);
         field!("flags", ProcFlags);

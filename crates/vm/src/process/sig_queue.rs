@@ -199,9 +199,7 @@ impl Process {
         message: Term,
         from: Pid,
     ) {
-        if crate::trace::active()
-            && crate::trace::flags(self, ctx.pid()) & crate::trace::RECEIVE != 0
-        {
+        if crate::trace::is_traced_fl(self, ctx.pid(), crate::trace::RECEIVE) {
             crate::trace::receive_event(None, self, ctx, message, Some(from));
         }
     }
@@ -252,8 +250,7 @@ impl Process {
     ) -> Result<(), VmError> {
         let cont = !self.sig_cont_empty();
         let start = self.sig_cont().len();
-        let recv_traced = crate::trace::active()
-            && crate::trace::flags(self, ctx.pid()) & crate::trace::RECEIVE != 0;
+        let recv_traced = crate::trace::is_traced_fl(self, ctx.pid(), crate::trace::RECEIVE);
         // The fetch sets `ERTS_PSFLG_SIG_Q` itself when it leaves signals to handle.
         ctx.fetch_signals(&mut self.sig_cont_mut(), recv_traced);
         self.fetched(cont, start, recv_traced);
@@ -269,8 +266,7 @@ impl Process {
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
     ) -> Result<bool, VmError> {
-        let recv_traced = crate::trace::active()
-            && crate::trace::flags(self, ctx.pid()) & crate::trace::RECEIVE != 0;
+        let recv_traced = crate::trace::is_traced_fl(self, ctx.pid(), crate::trace::RECEIVE);
         if ctx.fetch_signals_receive(&mut self.sig_cont_mut(), recv_traced) {
             return Ok(true);
         }
@@ -382,6 +378,54 @@ impl Process {
                 cnt += 1;
                 continue;
             }
+            // Port of erl_proc_sig_queue.c (erts_proc_sig_handle_incoming: `switch
+            // (ERTS_PROC_SIG_OP(tag))`), OTP-29.1.1: the operation is read from the node header
+            // first. A link, unlink or monitor signal is its ErtsLink / ErtsMonitor node
+            // itself and is handled from it; reading a payload would allocate a value for it.
+            if let Some(meta) = node.lazy_meta()
+                && !arinsal_sched::is_lazy_monitor_down_meta(meta)
+            {
+                ctx.consume_fetched();
+                if meta & crate::monitor_link::LAZY_UNLINK != 0 {
+                    let (unlink_op, from, id, ack) =
+                        crate::monitor_link::UnlinkOp::take_signal(node)
+                            .expect("lazy unlink node has an unlink operation");
+                    let cost = if ack {
+                        drop(unlink_op);
+                        self.handle_unlink_ack_signal(from, id)
+                    } else {
+                        self.handle_unlink_signal(ctx, from, id, Some(unlink_op))?
+                    };
+                    cnt += cost + 1;
+                    continue;
+                }
+                if meta & arinsal_sched::LAZY_LINK != 0 {
+                    // ERTS_SIG_Q_OP_LINK: the receiver inserts the same ErtsLink allocation
+                    // that arrived as the signal node.
+                    let link =
+                        crate::monitor_link::Link::from_signal_header(node.into_raw().cast());
+                    let from = Pid::from_data(link.view().other());
+                    if let Err(duplicate) = self.links.lookup_insert(link) {
+                        drop(duplicate);
+                    } else {
+                        self.trace_getting_linked(ctx, from);
+                    }
+                    cnt += 1;
+                    continue;
+                }
+                // ERTS_SIG_Q_OP_MONITOR / ERTS_SIG_Q_OP_DEMONITOR: the half's target flag tells
+                // them apart. A monitor costs 2; a demonitor 1, plus 1 when it released the
+                // target half.
+                let half = crate::proc_create::ProcessMonitorData::take_signal_half(node)
+                    .expect("lazy signal other than link, unlink and DOWN is a monitor half");
+                if half.view().is_target() {
+                    self.insert_target_process_monitor_half(half);
+                    cnt += 2;
+                } else {
+                    cnt += 1 + i32::from(self.remove_demonitored_target_half(half));
+                }
+                continue;
+            }
             if let Payload::Signal(Signal::LiteralAreaCopy(request)) = &mut node.payload {
                 // `handle_cla` gets the adjustment limit chosen by erts: signals followed by
                 // more queue entries receive the minimum adjustment budget; a last signal gets
@@ -443,59 +487,6 @@ impl Process {
                     }
                     Err(error) => break Err(error),
                 }
-            }
-            if node.lazy_meta().is_some_and(|meta| {
-                meta & arinsal_sched::LAZY_LINK != 0
-                    && meta & crate::monitor_link::LAZY_UNLINK == 0
-                    && !arinsal_sched::is_lazy_monitor_down_meta(meta)
-            }) {
-                // Port of erts_proc_sig_queue.c (ERTS_SIG_Q_OP_LINK): the receiver inserts
-                // the same ErtsLink allocation that arrived as the signal node.
-                let link = crate::monitor_link::Link::from_signal_header(node.into_raw().cast());
-                let link_from = link.view().other();
-                let from = Pid::from_data(link_from);
-                if let Err(duplicate) = self.links.lookup_insert(link) {
-                    drop(duplicate);
-                } else {
-                    self.trace_getting_linked(ctx, from);
-                }
-                cnt += 1;
-                continue;
-            }
-            if node
-                .lazy_meta()
-                .is_some_and(|meta| meta & crate::monitor_link::LAZY_UNLINK != 0)
-            {
-                let (unlink_op, from, id, ack) = crate::monitor_link::UnlinkOp::take_signal(node)
-                    .expect("lazy unlink node has an unlink operation");
-                let cost = if ack {
-                    drop(unlink_op);
-                    self.handle_unlink_ack_signal(from, id)
-                } else {
-                    self.handle_unlink_signal(ctx, from, id, Some(unlink_op))?
-                };
-                cnt += cost + 1;
-                continue;
-            }
-            if node
-                .lazy_meta()
-                .is_some_and(|meta| !arinsal_sched::is_lazy_monitor_down_meta(meta))
-            {
-                // Port of erts_proc_sig_handle_incoming: an intrusive monitor node carries its
-                // operation in the half's target flag and is consumed without materialising an
-                // Event value.
-                // Port of erl_proc_sig_queue.c (erts_proc_sig_handle_incoming), OTP-29.1.1: a
-                // monitor costs 2; a demonitor 1, plus 1 when it released the target half.
-                if let Some(half) = crate::proc_create::ProcessMonitorData::take_signal_half(node) {
-                    if half.view().is_target() {
-                        self.insert_target_process_monitor_half(half);
-                        cnt += 2;
-                    } else {
-                        cnt += 1 + i32::from(self.remove_demonitored_target_half(half));
-                    }
-                    continue;
-                }
-                unreachable!("non-link lazy signal is a monitor half");
             }
             let Event { from, payload } = &*node;
             if let Payload::Signal(Signal::Demonitor(reference)) = payload {
@@ -613,7 +604,7 @@ impl Process {
                 if let Err(duplicate) = self.links.lookup_insert(crate::proc_create::port_link(id))
                 {
                     drop(duplicate);
-                } else if crate::trace::active()
+                } else if crate::trace::is_traced_fl(self, ctx.pid(), crate::trace::PROCS)
                     && let Some(port) = Term::port(id)
                 {
                     crate::trace::emit(
@@ -1127,7 +1118,7 @@ impl Process {
                     if link_priority {
                         self.prio_item_added(crate::receive::PrioItemType::Link);
                     }
-                    if crate::trace::active() {
+                    if crate::trace::is_traced_fl(self, ctx.pid(), crate::trace::PROCS) {
                         // linking(c_p, result)
                         let result = crate::dist::spawn_reply_child_term(self, data)?;
                         crate::trace::emit(
@@ -1355,7 +1346,7 @@ impl Process {
         ctx: &mut RunCtx<'_, crate::Process>,
         linker: crate::monitor_link::ExternalPid,
     ) {
-        if crate::trace::active()
+        if crate::trace::is_traced_fl(self, ctx.pid(), crate::trace::PROCS)
             && let Ok(linker) = crate::dist::external_pid_term(&mut self.heap, linker)
         {
             crate::trace::emit(
@@ -1376,7 +1367,7 @@ impl Process {
         ctx: &mut RunCtx<'_, crate::Process>,
         unlinker: crate::monitor_link::ExternalPid,
     ) {
-        if crate::trace::active()
+        if crate::trace::is_traced_fl(self, ctx.pid(), crate::trace::PROCS)
             && let Ok(unlinker) = crate::dist::external_pid_term(&mut self.heap, unlinker)
         {
             crate::trace::emit(

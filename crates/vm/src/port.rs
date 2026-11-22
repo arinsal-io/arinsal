@@ -229,6 +229,11 @@ pub(crate) struct PortHandle {
     scheduler: Arc<Scheduler<Process>>,
     /// The runtime the port belongs to (`ERTS_...` trace scope is its address).
     runtime: &'static crate::process::Runtime,
+    /// `prt->common.tracee.first_ref`: the tracer references of the port.
+    // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.tracee), OTP-29.1.1.
+    pub(crate) tracee: Mutex<Vec<crate::trace::TracerRef>>,
+    /// `ERTS_P_ALL_TRACE_FLAGS(prt)`: the sum of the references' flags, read without a lock.
+    pub(crate) trace_flags: std::sync::atomic::AtomicU32,
     /// `port_set_data/2` term. `undefined` until the first store.
     data: raw::PortDataCell,
     /// `tcp_inet` / `tcp_inet6` port. I/O is owned by `inet_drv`, not a stdio worker.
@@ -622,7 +627,7 @@ fn remove_port(runtime: &crate::process::Runtime, id: u64) -> Option<Arc<PortHan
     runtime.port_ids.release(id);
     drop(ports);
     release_port_name(runtime, &handle);
-    crate::trace::port_closed(runtime, id);
+    crate::trace::port_closed(&handle);
     Some(handle)
 }
 
@@ -637,9 +642,9 @@ fn release_port_name(runtime: &crate::process::Runtime, handle: &PortHandle) {
     if matches!(table.fetch(name), Some(crate::register::RegId::Port(id)) if id == handle.id()) {
         table.erase(name);
         drop(table);
-        crate::trace::emit_port_event(
-            runtime,
-            handle.id(),
+        crate::trace::emit_port_event_scoped(
+            handle,
+            &handle.scheduler,
             crate::trace::PORTS,
             "unregister",
             &[Term::atom(name)],
@@ -665,11 +670,6 @@ impl PortHandle {
     /// The runtime this port belongs to.
     pub(crate) fn runtime(&self) -> Option<&'static crate::process::Runtime> {
         Some(self.runtime)
-    }
-
-    /// The trace scope of port messages: the address of the runtime.
-    fn trace_scope(&self) -> usize {
-        self.runtime as *const crate::process::Runtime as usize
     }
 
     /// The driver port of a port made by a driver (everything but ram_file and spawn ports).
@@ -1280,7 +1280,7 @@ fn output_message(
     port_id: u64,
     bytes: &[u8],
     binary: bool,
-    trace_scope: usize,
+    trace_scope: &PortHandle,
 ) {
     let Some(port) = Term::port(port_id) else {
         return;
@@ -1294,7 +1294,7 @@ fn output_message(
     let Ok(msg) = TermBuilder::new(&mut heap).tuple(&[port, data]) else {
         return;
     };
-    trace_port_send(scheduler, trace_scope, port_id, owner, msg);
+    trace_port_send(scheduler, trace_scope, owner, msg);
     publish(scheduler, owner, port, msg);
 }
 
@@ -1307,7 +1307,7 @@ pub(crate) fn static_driver_output(handle: &PortHandle, bytes: &[u8]) {
         handle.id,
         bytes,
         false,
-        handle.trace_scope(),
+        handle,
     );
 }
 
@@ -1341,13 +1341,7 @@ pub(crate) fn static_driver_output_binary(
         TermBuilder::new(heap).tuple(&[port, message])
     };
     if let Ok(message) = build(&mut heap) {
-        trace_port_send(
-            &handle.scheduler,
-            handle.trace_scope(),
-            handle.id,
-            handle.owner_pid(),
-            message,
-        );
+        trace_port_send(&handle.scheduler, handle, handle.owner_pid(), message);
         publish(&handle.scheduler, handle.owner_pid(), port, message);
     }
 }
@@ -1364,7 +1358,7 @@ fn event_message(
     scheduler: &Scheduler<Process>,
     owner: Pid,
     port_id: u64,
-    trace_scope: usize,
+    trace_scope: &PortHandle,
     event: Term,
 ) {
     let Some(port) = Term::port(port_id) else {
@@ -1377,7 +1371,6 @@ fn event_message(
         trace_port_send(
             scheduler,
             trace_scope,
-            port_id,
             owner,
             if event == Term::atom(arinsal_term::atoms::CLOSED) {
                 event
@@ -1393,7 +1386,7 @@ fn connected_message(
     scheduler: &Scheduler<Process>,
     owner: Pid,
     port_id: u64,
-    trace_scope: usize,
+    trace_scope: &PortHandle,
     deliver: bool,
 ) {
     // Port of erts/emulator/beam/io.c:2324-2410 (set_port_connected), OTP-29.1.1.
@@ -1406,7 +1399,7 @@ fn connected_message(
     else {
         return;
     };
-    trace_port_send(scheduler, trace_scope, port_id, owner, message);
+    trace_port_send(scheduler, trace_scope, owner, message);
     if !deliver {
         return;
     }
@@ -1420,8 +1413,7 @@ fn connected_message(
 
 fn trace_port_send(
     scheduler: &Scheduler<Process>,
-    trace_scope: usize,
-    port_id: u64,
+    trace_scope: &PortHandle,
     receiver: Pid,
     message: Term,
 ) {
@@ -1430,7 +1422,6 @@ fn trace_port_send(
         crate::trace::emit_port_event_scoped(
             trace_scope,
             scheduler,
-            port_id,
             crate::trace::SEND,
             "send",
             &[message, receiver],
@@ -1944,10 +1935,10 @@ impl arinsal_drv::PortHost for DrvHost {
         scheduled_in: bool,
         where_: Option<&str>,
     ) {
-        if !crate::trace::tracing_enabled() {
+        let runtime = self.runtime;
+        if !crate::trace::port_trace_enabled(runtime, port.id(), crate::trace::RUNNING_PORTS) {
             return;
         }
-        let runtime = self.runtime;
         let where_term = where_.map_or_else(|| Term::small(0).unwrap(), crate::atom_cache::put);
         crate::trace::emit_port_event(
             runtime,
@@ -2021,13 +2012,7 @@ impl arinsal_drv::PortHost for DrvHost {
             TermBuilder::new(heap).tuple(&[port_term, data])
         };
         if let Ok(message) = build(&mut heap) {
-            trace_port_send(
-                &handle.scheduler,
-                handle.trace_scope(),
-                port.id(),
-                owner,
-                message,
-            );
+            trace_port_send(&handle.scheduler, &handle, owner, message);
             publish(&handle.scheduler, owner, port_term, message);
         }
     }
@@ -2038,7 +2023,7 @@ impl arinsal_drv::PortHost for DrvHost {
                 &handle.scheduler,
                 handle.owner_pid(),
                 port.id(),
-                handle.trace_scope(),
+                &handle,
                 Term::atom(arinsal_term::atoms::EOF),
             );
         }
@@ -2137,13 +2122,7 @@ impl arinsal_drv::PortHost for DrvHost {
         };
         if let Ok(message) = build(&mut heap) {
             let owner = handle.owner_pid();
-            trace_port_send(
-                &handle.scheduler,
-                handle.trace_scope(),
-                port.id(),
-                owner,
-                message,
-            );
+            trace_port_send(&handle.scheduler, &handle, owner, message);
             publish(&handle.scheduler, owner, port_term, message);
         }
     }
@@ -2167,9 +2146,8 @@ impl arinsal_drv::PortHost for DrvHost {
         let exists = handle.scheduler.lookup(target);
         if trace && let Some(receiver) = target.to_term() {
             crate::trace::emit_port_event_scoped(
-                handle.trace_scope(),
+                &handle,
                 &handle.scheduler,
-                port.id(),
                 crate::trace::SEND,
                 if exists {
                     "send"
@@ -2418,6 +2396,10 @@ struct VmFdTable;
 impl arinsal_drv::FdTable for VmFdTable {
     fn with_slot(&self, fd: i32, f: &mut dyn FnMut(&mut arinsal_drv::SelSlot)) -> i32 {
         crate::check_io::with_sel(fd, f)
+    }
+
+    fn input_task_executed(&self, fd: i32, f: &mut dyn FnMut(&mut arinsal_drv::SelSlot)) -> i32 {
+        crate::check_io::input_task_executed(fd, f)
     }
 }
 
@@ -2835,6 +2817,8 @@ fn make_driver_handle(
         }),
         scheduler,
         runtime,
+        tracee: Mutex::new(Vec::new()),
+        trace_flags: std::sync::atomic::AtomicU32::new(0),
         data: raw::PortDataCell::new(PORT_DATA_UNDEFINED),
         driver: driver.map(|(driver, runtime)| {
             let owner_ref: std::sync::Weak<dyn arinsal_drv::PortOwner> = me.clone();
@@ -2963,7 +2947,7 @@ fn exit_status_message(
     scheduler: &Scheduler<Process>,
     owner: Pid,
     id: u64,
-    trace_scope: usize,
+    trace_scope: &PortHandle,
     code: i64,
 ) {
     let mut heap = ProcessHeap::with_words(16);
@@ -2978,13 +2962,7 @@ fn exit_status_message(
 /// Port of erts/emulator/beam/io.c:5181 (driver_report_exit): `{Port, {exit_status, Status}}`
 /// to the connected process.
 pub(crate) fn driver_report_exit(handle: &PortHandle, id: u64, status: i64) {
-    exit_status_message(
-        &handle.scheduler,
-        handle.owner_pid(),
-        id,
-        handle.trace_scope(),
-        status,
-    );
+    exit_status_message(&handle.scheduler, handle.owner_pid(), id, handle, status);
 }
 
 fn lookup_port(process: &Process, term: Term) -> Result<Arc<PortHandle>, VmError> {
@@ -3152,7 +3130,7 @@ pub(crate) fn port_call(
                     .tuple(&[Term::atom(arinsal_term::atoms::CALL), binary])
                 && let Ok(message) = TermBuilder::new(&mut trace_heap).tuple(&[port, call])
             {
-                trace_port_send(&handle.scheduler, handle.trace_scope(), id, caller, message);
+                trace_port_send(&handle.scheduler, &handle, caller, message);
             }
         }
         let Ok((term, _)) = arinsal_etf::decode_prefix(&reply) else {
@@ -3395,12 +3373,12 @@ fn trace_command_received(
     pieces: &[arinsal_drv::IoPiece<'_>],
     outputv_segments: Option<Vec<Vec<u8>>>,
 ) {
-    if !crate::trace::tracing_enabled() {
-        return;
-    }
     let Some(runtime) = process.runtime.as_ref() else {
         return;
     };
+    if !crate::trace::port_trace_enabled(runtime, id, crate::trace::RECEIVE) {
+        return;
+    }
     let Some(caller) = caller.to_term() else {
         return;
     };
@@ -3443,13 +3421,12 @@ fn trace_command_received(
 }
 
 fn trace_command_received_data(process: &Process, caller: Pid, id: u64, data: Term, bytes: &[u8]) {
-    if !crate::trace::tracing_enabled() {
-        return;
-    }
-
     let Some(runtime) = process.runtime.as_ref() else {
         return;
     };
+    if !crate::trace::port_trace_enabled(runtime, id, crate::trace::RECEIVE) {
+        return;
+    }
     let Some(caller) = caller.to_term() else {
         return;
     };
@@ -3481,13 +3458,12 @@ fn trace_command_received_data(process: &Process, caller: Pid, id: u64, data: Te
 }
 
 fn trace_port_receive_term(process: &Process, caller: Pid, id: u64, message: Term) {
-    if !crate::trace::tracing_enabled() {
-        return;
-    }
-
     let Some(runtime) = process.runtime.as_ref() else {
         return;
     };
+    if !crate::trace::port_trace_enabled(runtime, id, crate::trace::RECEIVE) {
+        return;
+    }
     let Some(caller) = caller.to_term() else {
         return;
     };
@@ -3524,7 +3500,7 @@ fn trace_port_receive_indexed_rt(
     index: u32,
     data: &[u8],
 ) {
-    if !crate::trace::tracing_enabled() {
+    if !crate::trace::port_trace_enabled(runtime, id, crate::trace::RECEIVE) {
         return;
     }
     let Some(caller) = caller.to_term() else {
@@ -3626,7 +3602,14 @@ pub(crate) fn erts_deliver_port_exit(
     if let Some(drv_port) = handle.driver.as_ref() {
         drv_port.sched_enter_exiting_state();
     }
-    crate::trace::emit_port_event(runtime, id, crate::trace::PORTS, "closed", &[reason]);
+    // The tracee is the port being closed, no longer in the table (`trace_port(prt, ...)`).
+    crate::trace::emit_port_event_scoped(
+        &handle,
+        &handle.scheduler,
+        crate::trace::PORTS,
+        "closed",
+        &[reason],
+    );
     // io.c:3887: set_busy_port(prt, 0) resumes the processes suspended on the busy port before
     // the port is flushed; a port that stays CLOSING with queued data must not keep them.
     if let Some(drv_port) = handle.driver.as_ref() {
@@ -3648,12 +3631,12 @@ pub(crate) fn erts_deliver_port_exit(
             &handle.scheduler,
             to,
             id,
-            handle.trace_scope(),
+            &handle,
             Term::atom(arinsal_term::atoms::CLOSED),
         );
     }
     // The port's trace state goes last: `{Port, closed}` above is still traced.
-    crate::trace::port_closed(runtime, id);
+    crate::trace::port_closed(&handle);
     true
 }
 
@@ -3824,7 +3807,7 @@ pub(crate) fn connect(
         // Port of erts/emulator/beam/io.c:2324-2351 and 3304-3332 (set_port_connected,
         // deliver_result), OTP-29.1.1. `port_connect/2` traces the result but only
         // `! {connect, ...}` queues it.
-        connected_message(scheduler, from, id, handle.trace_scope(), notify.is_some());
+        connected_message(scheduler, from, id, &handle, notify.is_some());
     }
     Ok(Term::atom(arinsal_term::atoms::TRUE))
 }
@@ -4344,7 +4327,7 @@ fn send_message_inner(
             &handle.scheduler,
             from,
             id,
-            handle.trace_scope(),
+            &handle,
             Term::atom(arinsal_term::atoms::CLOSED),
         );
         let _ = close_inner(process, port, false);

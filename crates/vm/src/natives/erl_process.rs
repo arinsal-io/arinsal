@@ -377,10 +377,7 @@ pub(crate) fn erl_create_process(
         erts_send_local_spawn_reply(parent, parent_pid, pid, so.tag, spawn_ref, seq_reply_token)?;
     }
     // add2runq on the parent's run queue: the calling scheduler's.
-    let esdp = parent
-        .native_handle()
-        .ok_or_else(|| VmError::Unsupported("spawn outside a normal scheduler".into()))?;
-    esdp.schedule_spawned(spawned)
+    arinsal_sched::native_schedule_spawned(spawned)
         .map_err(|_| VmError::Unsupported("spawn outside a normal scheduler".into()))?
         .map_err(|error| VmError::Unsupported(format!("schedule spawn: {error}")))?;
     Ok(pid_term)

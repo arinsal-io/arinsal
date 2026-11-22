@@ -38,10 +38,18 @@ pub extern "C" fn erts_bs_get_integer_2(
     flags: u32,
     sub_bits: *mut u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(header) else {
+    let Some(context) = crate::raw::runtime_ffi::match_context(sub_bits) else {
         return crate::native_hooks::raw(Term::NON_VALUE);
     };
-    let Some(context) = crate::raw::runtime_ffi::match_context(sub_bits) else {
+    if let Ok(small_bits) = usize::try_from(num_bits)
+        && small_bits <= 59
+    {
+        return context
+            .get_small_integer(small_bits, segment_flags(flags))
+            .map(crate::native_hooks::raw)
+            .unwrap_or_else(|| crate::native_hooks::raw(Term::NON_VALUE));
+    }
+    let Some(process) = crate::native_hooks::enter_runtime(header) else {
         return crate::native_hooks::raw(Term::NON_VALUE);
     };
     get_integer_inner(process, context, num_bits, flags)

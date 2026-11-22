@@ -957,7 +957,7 @@ fn process_info_aux(
                 u64::try_from(
                     rp.x.reds_in()
                         .saturating_sub(rp.heap.abi.fcalls)
-                        .saturating_sub(i32::try_from(rp.virtual_reds).unwrap_or(i32::MAX)),
+                        .saturating_sub(i32::try_from(rp.sched_virtual_reds()).unwrap_or(i32::MAX)),
                 )
                 .unwrap_or(0)
             } else {
@@ -3407,18 +3407,14 @@ pub(crate) fn trace(
     let port_mask = mask & PORT_FLAGS;
     // Port of erts/emulator/beam/erl_bif_trace.c:853-863 and 1103-1108 (start_trace), OTP-29.1.1:
     // a tracee keeps a live tracer; such tracees are skipped and not counted.
-    let apply = |process: &mut Process, pid: Pid| {
-        if on && crate::trace::traced_by_other(process, session, pid, &tracer) {
-            return false;
-        }
-        crate::trace::configure_session(process, session, pid, on, process_mask, tracer.clone());
-        true
+    let apply = |process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>, pid: Pid| {
+        crate::trace::start_trace(process, ctx, session, pid, on, process_mask, &tracer)
     };
     let matches = if let Some(pid) = Pid::from_term(spec) {
         if !live(process, pid)? {
             return Err(badarg());
         }
-        if !apply(process, pid) {
+        if !apply(process, ctx, pid) {
             // Port of erts/emulator/beam/erl_bif_trace.c:1172-1176 (already_traced), OTP-29.1.1.
             if let Some(runtime) = process.runtime {
                 let group_leader = process
@@ -3440,7 +3436,7 @@ pub(crate) fn trace(
         let known = process
             .runtime
             .as_ref()
-            .is_some_and(|runtime| id == 0 || runtime.ports.contains(id));
+            .is_some_and(|runtime| runtime.ports.contains(id));
         if !known {
             return Err(badarg());
         }
@@ -3457,7 +3453,7 @@ pub(crate) fn trace(
                 let pids = live_pids(process)?;
                 let mut count = 0;
                 for pid in pids {
-                    count += usize::from(apply(process, pid));
+                    count += usize::from(apply(process, ctx, pid));
                 }
                 if matches!(spec_name, "all" | "processes") {
                     crate::trace::configure_new_processes(
@@ -3469,7 +3465,7 @@ pub(crate) fn trace(
                     );
                 }
                 if matches!(spec_name, "all" | "existing") {
-                    let mut ports = vec![0];
+                    let mut ports: Vec<u64> = Vec::new();
                     ports.extend(
                         process
                             .runtime
@@ -3520,7 +3516,7 @@ pub(crate) fn trace(
                 0
             }
             Some("ports" | "existing_ports") => {
-                let mut ports = vec![0];
+                let mut ports: Vec<u64> = Vec::new();
                 ports.extend(
                     process
                         .runtime
@@ -3836,7 +3832,7 @@ pub(crate) fn trace_session_info(
         return trace_info_function(process, ctx, session, mfa, item);
     }
     if let Some(port) = spec.as_port() {
-        if port != 0 && !crate::port::is_live(process, port) {
+        if !crate::port::is_live(process, port) {
             return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
         }
         if session == 0 && atom_name(item).as_deref() == Some("session") {
@@ -3882,7 +3878,7 @@ pub(crate) fn trace_session_info(
         let refs = trace_session_refs_term(process, refs)?;
         return make_tuple(process, &[item, refs]);
     }
-    let flags = crate::trace::session_flags(process, session, pid);
+    let flags = crate::trace::trace_info_flags(process, session, pid);
     let value = match atom_name(item).as_deref() {
         Some("flags") => make_list(
             process,
@@ -3986,7 +3982,7 @@ pub(crate) fn trace_info(
         return trace_info_function(process, ctx, 0, mfa, item);
     }
     if let Some(port) = spec.as_port() {
-        if port != 0 && !crate::port::is_live(process, port) {
+        if !crate::port::is_live(process, port) {
             return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
         }
         if atom_name(item).as_deref() == Some("session") {
@@ -4027,7 +4023,7 @@ pub(crate) fn trace_info(
     if !live(process, pid)? {
         return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
     }
-    let flags = crate::trace::session_flags(process, 0, pid);
+    let flags = crate::trace::trace_info_flags(process, 0, pid);
     let value = match atom_name(item).as_deref() {
         Some("flags") => {
             let list = process_trace_flag_names()

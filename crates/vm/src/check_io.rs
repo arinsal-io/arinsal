@@ -6,8 +6,8 @@
 
 use crate::erl_poll::{
     ERTS_POLL_EV_ERR, ERTS_POLL_EV_IN, ERTS_POLL_EV_NONE, ERTS_POLL_EV_NVAL, ERTS_POLL_EV_OUT,
-    ErtsPollEvent, ErtsPollOp, ErtsPollSet, PollSetKind, erts_poll_control, erts_poll_init,
-    erts_poll_interrupt, erts_poll_max_fds, erts_poll_wait,
+    ErtsPollEvent, ErtsPollOp, ErtsPollSet, PollSetKind, PollWaitBuffer, erts_poll_control,
+    erts_poll_init, erts_poll_interrupt, erts_poll_max_fds, erts_poll_wait,
 };
 use std::io;
 use std::os::fd::RawFd;
@@ -53,12 +53,6 @@ pub(crate) struct InterestSet {
     pub writable: bool,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum RegistrationKind {
-    Driver,
-    Nif,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Registration {
     fd: RawFd,
@@ -70,7 +64,6 @@ type OneShotCallback = Box<dyn FnOnce(RawFd, Ready) + Send>;
 struct Watch {
     id: usize,
     interests: InterestSet,
-    kind: RegistrationKind,
     callback: Option<OneShotCallback>,
 }
 
@@ -204,10 +197,11 @@ impl arinsal_sched::SchedPoll for SchedPollHook {
         let (Some(set), Some(poller)) = (SCHED_POLLSET.get(), POLLER.get()) else {
             return;
         };
+        let mut wait_buffer = PollWaitBuffer::new();
         let mut events = Vec::with_capacity(EVENT_CAPACITY);
         {
             let mut poll = set.lock().unwrap();
-            if erts_poll_wait(&mut poll, timeout, &mut events).is_err() {
+            if erts_poll_wait(&mut poll, &mut wait_buffer, timeout, &mut events).is_err() {
                 return;
             }
         }
@@ -229,13 +223,26 @@ pub(crate) fn register(
     interests: InterestSet,
     ready: impl FnOnce(RawFd, Ready) + Send + 'static,
 ) -> io::Result<Registration> {
-    register_kind(fd, interests, RegistrationKind::Nif, ready)
+    register_watch(fd, interests, ready)
 }
 
 /// Run `f` on the `driver_select` state of `fd` under the descriptor lock, then bring the poll
 /// set in line with the directions the drivers armed (`erts_io_control`). The result is the mask
 /// of directions the poller rejected (`ERTS_POLL_EV_NVAL`).
 pub(crate) fn with_sel(fd: RawFd, f: &mut dyn FnMut(&mut arinsal_drv::SelSlot)) -> i32 {
+    update_selection(fd, f, false)
+}
+
+/// Re-arm a ready input task at `erts_io_notify_port_task_executed`.
+pub(crate) fn input_task_executed(fd: RawFd, f: &mut dyn FnMut(&mut arinsal_drv::SelSlot)) -> i32 {
+    update_selection(fd, f, true)
+}
+
+fn update_selection(
+    fd: RawFd,
+    f: &mut dyn FnMut(&mut arinsal_drv::SelSlot),
+    input_task_executed: bool,
+) -> i32 {
     // Port of erts/emulator/sys/common/erl_check_io.c:1007 (`driver_select`), OTP-29.1.1.
     let _msacc = arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::CheckIo);
     let poller = poller();
@@ -247,22 +254,25 @@ pub(crate) fn with_sel(fd: RawFd, f: &mut dyn FnMut(&mut arinsal_drv::SelSlot)) 
     };
     f(&mut state.sel);
     let (read, write) = arinsal_drv::wanted(&state.sel);
+    if input_task_executed
+        && read
+        && arinsal_drv::is_driver_selection(&state.sel)
+        && !state.scheduler
+        && !state.fallback
+        && SCHED_POLLSET.get().is_some()
+    {
+        // Port of erl_check_io.c:584-590 (erts_io_notify_port_task_executed): `count++ > 10`.
+        let migrate = state.count > SCHEDULER_MIGRATION_COUNT;
+        state.count += 1;
+        if migrate {
+            state.scheduler = true;
+        }
+    }
     if read || write {
         // Port of erts/emulator/sys/common/erl_poll.c (concurrent_update_pollset: ADD of fds
         // 0-2 returns NVAL, so they live in the fallback set), OTP-29.1.1.
         if fd <= 2 {
             state.fallback = true;
-        }
-        // Port of erl_check_io.c (erts_io_notify_port_task_executed): the read descriptor of a
-        // driver that was re-enabled often moves to the scheduler pollset.
-        if read
-            && arinsal_drv::is_driver_selection(&state.sel)
-            && !state.scheduler
-            && !state.fallback
-            && SCHED_POLLSET.get().is_some()
-            && state.count > SCHEDULER_MIGRATION_COUNT
-        {
-            state.scheduler = true;
         }
     }
     let mut result = sync_pollset(fd, &mut state);
@@ -281,10 +291,9 @@ pub(crate) fn with_sel(fd: RawFd, f: &mut dyn FnMut(&mut arinsal_drv::SelSlot)) 
     0
 }
 
-fn register_kind(
+fn register_watch(
     fd: RawFd,
     interests: InterestSet,
-    kind: RegistrationKind,
     ready: impl FnOnce(RawFd, Ready) + Send + 'static,
 ) -> io::Result<Registration> {
     if !interests.readable && !interests.writable {
@@ -309,20 +318,8 @@ fn register_kind(
     state.watches.push(Watch {
         id,
         interests,
-        kind,
         callback: Some(Box::new(ready)),
     });
-    // Port of erl_check_io.c (erts_io_notify_port_task_executed): the read descriptor of a
-    // driver that was re-enabled often moves to the scheduler pollset.
-    if matches!(kind, RegistrationKind::Driver)
-        && interests.readable
-        && !state.scheduler
-        && !state.fallback
-        && SCHED_POLLSET.get().is_some()
-        && state.count > SCHEDULER_MIGRATION_COUNT
-    {
-        state.scheduler = true;
-    }
     let mut result = sync_pollset(fd, &mut state);
     if result.is_err() && !state.fallback {
         // Port of erl_poll.c (a kernel poller `ERTS_POLL_EV_NVAL` moves the descriptor to the
@@ -360,10 +357,11 @@ fn poll_loop(
     arinsal_sched::erts_msacc_init_thread("poll", 0, false);
     arinsal_sched::erts_msacc_set_state(arinsal_sched::MsaccState::Other);
     let _ = started.send(());
+    let mut wait_buffer = PollWaitBuffer::new();
     let mut events = Vec::with_capacity(EVENT_CAPACITY);
     loop {
         set_poll_state(PollState::Sleep);
-        if let Err(error) = erts_poll_wait(&mut poll, None, &mut events) {
+        if let Err(error) = erts_poll_wait(&mut poll, &mut wait_buffer, None, &mut events) {
             if error.kind() == io::ErrorKind::Interrupted {
                 arinsal_sched::erts_msacc_set_state(arinsal_sched::MsaccState::Other);
                 continue;
@@ -408,16 +406,12 @@ fn check_event(states: &FdStateTable, fd: RawFd, event: ErtsPollEvent, from: Pol
     }
     let poll_error = event.events & (ERTS_POLL_EV_ERR | ERTS_POLL_EV_NVAL) != 0;
     let mut callbacks = Vec::new();
-    let mut triggered_driver_reads = 0u32;
     state.watches.retain_mut(|watch| {
         let fired = poll_error
             || (watch.interests.readable && seen.readable)
             || (watch.interests.writable && seen.writable);
         if fired {
             if let Some(callback) = watch.callback.take() {
-                if watch.kind == RegistrationKind::Driver && watch.interests.readable {
-                    triggered_driver_reads += 1;
-                }
                 callbacks.push((
                     callback,
                     Ready {
@@ -433,17 +427,21 @@ fn check_event(states: &FdStateTable, fd: RawFd, event: ErtsPollEvent, from: Pol
             true
         }
     });
-    state.count = state.count.saturating_add(triggered_driver_reads);
-    let (mut actions, driver_reads) =
+    let mut actions =
         arinsal_drv::poll_event(&mut state.sel, fd, seen.readable, seen.writable, poll_error);
-    state.count = state.count.saturating_add(driver_reads);
 
     if sync_pollset(fd, &mut state).is_err() {
         // A failed re-arm is reported as NVAL by erts_check_io. Trigger every
         // remaining watch after removing the descriptor from the poll set.
         state.main = SetState::default();
         state.sched = SetState::default();
-        actions.extend(arinsal_drv::poll_event(&mut state.sel, fd, true, true, true).0);
+        actions.extend(arinsal_drv::poll_event(
+            &mut state.sel,
+            fd,
+            true,
+            true,
+            true,
+        ));
         let _ = erts_poll_control(PollSetKind::Main, fd, ErtsPollOp::Del, ERTS_POLL_EV_NONE);
         let _ = erts_poll_control(
             PollSetKind::Scheduler,
@@ -496,15 +494,13 @@ fn sync_pollset(fd: RawFd, state: &mut FdState) -> io::Result<()> {
     } else {
         PollSetKind::Main
     };
-    sync_set(main_kind, fd, main_want, selected, &mut state.main)?;
-    if state.watches.is_empty() && !state.main.registered && fd > 2 {
-        state.fallback = false;
-    }
-    if state.scheduler || state.sched.registered {
-        let sched_want = InterestSet {
-            readable: next.readable && state.scheduler,
-            writable: false,
-        };
+    let sched_want = InterestSet {
+        readable: next.readable && state.scheduler,
+        writable: false,
+    };
+    if state.scheduler {
+        // Port of erts_io_notify_port_task_executed: add scheduler interest before the main
+        // pollset MOD removes the read interest.
         sync_set(
             PollSetKind::Scheduler,
             fd,
@@ -512,6 +508,21 @@ fn sync_pollset(fd: RawFd, state: &mut FdState) -> io::Result<()> {
             selected,
             &mut state.sched,
         )?;
+        sync_set(main_kind, fd, main_want, selected, &mut state.main)?;
+    } else {
+        sync_set(main_kind, fd, main_want, selected, &mut state.main)?;
+        if state.sched.registered {
+            sync_set(
+                PollSetKind::Scheduler,
+                fd,
+                sched_want,
+                selected,
+                &mut state.sched,
+            )?;
+        }
+    }
+    if state.watches.is_empty() && !state.main.registered && fd > 2 {
+        state.fallback = false;
     }
     Ok(())
 }
@@ -602,12 +613,7 @@ pub(crate) fn debug_info() -> DebugInfo {
             }
             info.driver_selects += driver_dirs;
             info.nif_selects += nif_dirs;
-            for watch in &state.watches {
-                match watch.kind {
-                    RegistrationKind::Driver => info.driver_selects += 1,
-                    RegistrationKind::Nif => info.nif_selects += 1,
-                }
-            }
+            info.nif_selects += state.watches.len();
         }
     });
     info

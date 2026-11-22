@@ -348,9 +348,7 @@ impl Process {
     fn delay_garbage_collection_reds(&mut self) -> u32 {
         let reds_left = self.heap.abi.fcalls.max(0);
         if reds_left > ABANDON_HEAP_COST {
-            self.virtual_reds = self
-                .virtual_reds
-                .saturating_add((reds_left - ABANDON_HEAP_COST) as u32);
+            self.add_sched_virtual_reds((reds_left - ABANDON_HEAP_COST) as u32);
         }
         reds_left as u32
     }

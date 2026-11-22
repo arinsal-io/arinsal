@@ -74,7 +74,8 @@ fn process_heap_and_fragment() {
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(8);
     assert!(heap.reserve_stack(2));
-    assert!(heap.alloc(6).is_some());
+    // HEAP_LIMIT = stop - S_REDZONE (erl_process.h:997).
+    assert!(heap.alloc(6 - arinsal_term::S_REDZONE).is_some());
     assert!(heap.alloc(1).is_none());
     assert!(!heap.heap_fragment(100).is_null());
 }
