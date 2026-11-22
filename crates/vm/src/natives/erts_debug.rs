@@ -1584,37 +1584,27 @@ fn node_and_dist_references(process: &mut Process) -> Result<Term, VmError> {
         &[local_reference, Term::small(1).unwrap(), local_owners],
     )?;
     let mut node_reference_entries = vec![node_ref_entry];
-    let (ets_identity_counts, match_identity_counts, timer_identity_counts) =
-        process.runtime.as_ref().map_or_else(
-            || (HashMap::new(), HashMap::new(), HashMap::new()),
-            |runtime| {
-                let ets = runtime.ets.read().unwrap();
-                // Timer messages live on their scheduler's wheel; ask the wheels on demand.
-                let mut timer_counts = HashMap::new();
-                if let Ok(scheduler) = runtime.scheduler() {
-                    for message in scheduler
-                        .map_bif_timer_messages(|message| {
-                            arinsal_term::to_owned(message.term()).ok()
-                        })
-                        .into_iter()
-                        .flatten()
-                    {
-                        count_owned_external_identities(&message, &mut timer_counts);
-                    }
+    let (ets_identity_counts, timer_identity_counts) = process.runtime.as_ref().map_or_else(
+        || (HashMap::new(), HashMap::new()),
+        |runtime| {
+            let ets = runtime.ets.read().unwrap();
+            // Timer messages live on their scheduler's wheel; ask the wheels on demand.
+            let mut timer_counts = HashMap::new();
+            if let Ok(scheduler) = runtime.scheduler() {
+                for message in scheduler
+                    .map_bif_timer_messages(|message| arinsal_term::to_owned(message.term()).ok())
+                    .into_iter()
+                    .flatten()
+                {
+                    count_owned_external_identities(&message, &mut timer_counts);
                 }
-                (
-                    ets.external_identity_counts(),
-                    ets.match_program_identity_counts(),
-                    timer_counts,
-                )
-            },
-        );
+            }
+            (ets.external_identity_counts(), timer_counts)
+        },
+    );
     let mut counts = HashMap::new();
     for (key, count) in ets_identity_counts {
         counts.entry(key).or_insert([0, 0, 0])[0] = count;
-    }
-    for (key, count) in match_identity_counts {
-        counts.entry(key).or_insert([0, 0, 0])[1] = count;
     }
     for (key, count) in timer_identity_counts {
         counts.entry(key).or_insert([0, 0, 0])[2] = count;

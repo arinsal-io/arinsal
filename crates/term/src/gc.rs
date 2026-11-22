@@ -1310,11 +1310,14 @@ impl ProcessHeap {
         GcInfoWords {
             old_heap_block_size: self.old_words.len(),
             heap_block_size: self.heap_size_words(),
-            mbuf_size: self
-                .mbufs()
-                .map(|(_, used)| used)
-                .chain(self.msg_frag.iter().map(crate::heap::MsgFrag::len))
-                .sum(),
+            // `MBUF_SIZE(p)`, not the sum of the fragments: erts_nif_call_function frees the
+            // fragments of a NIF call without giving back their words.
+            mbuf_size: self.abi.mbuf_sz
+                + self
+                    .msg_frag
+                    .iter()
+                    .map(crate::heap::MsgFrag::len)
+                    .sum::<usize>(),
             recent_size: abandoned
                 .map_or(self.high_water_index(), |abandoned| abandoned.high_water),
             stack_size: self.words.len() - self.stop_index(),
@@ -1538,11 +1541,37 @@ impl ProcessHeap {
     /// Copy reachable objects and rewrite X, stack, and extra roots.
     /// Literal and shared allocations retain their addresses.
     pub fn collect(&mut self, roots: &mut [Term], extra: &mut [Term], min_free: usize) -> GcStats {
+        self.collect_live_hf_end(
+            roots,
+            extra,
+            min_free,
+            crate::raw::heap_frag::INVALID_HFRAG_PTR,
+        )
+    }
+
+    /// [`ProcessHeap::collect`] with the `live_hf_end` of a BIF epilogue collection.
+    // Port of erts/emulator/beam/erl_gc.c:759 (garbage_collect's `live_hf_end` argument),
+    // OTP-29.1.1.
+    pub fn collect_live_hf_end(
+        &mut self,
+        roots: &mut [Term],
+        extra: &mut [Term],
+        min_free: usize,
+        live_hf_end: usize,
+    ) -> GcStats {
         let mut root_slots = GcRootSet::new();
         root_slots.push(roots);
         let mut extra_slots = GcRootSet::new();
         extra_slots.push(extra);
-        self.collect_with_root_slots(&mut root_slots, &mut extra_slots, min_free, &mut (), false)
+        let ygen_usage = self.young_gen_usage();
+        self.collect_with_root_slots(
+            &mut root_slots,
+            &mut extra_slots,
+            min_free,
+            &mut (),
+            false,
+            (live_hf_end, ygen_usage),
+        )
     }
 
     /// [`ProcessHeap::collect`] for a process with an on-heap message queue: `messages`
@@ -1563,18 +1592,24 @@ impl ProcessHeap {
         let mut extra_slots = GcRootSet::new();
         extra_slots.push(extra);
         let mut messages = messages;
+        let ygen_usage = self.young_gen_usage() + messages.attached_words();
         self.collect_with_root_slots(
             &mut root_slots,
             &mut extra_slots,
             min_free,
             &mut messages,
             true,
+            (crate::raw::heap_frag::INVALID_HFRAG_PTR, ygen_usage),
         )
     }
 
     /// Collect using roots that remain in their owning structures while they are rewritten.
     /// `msgq` is the private message queue; `on_heap_msgq` is `FS_ON_HEAP_MSGQ`: its attached
-    /// data counts as young usage and moves onto the heap after the copy.
+    /// data counts as young usage and moves onto the heap after the copy. The last argument
+    /// is `(live_hf_end, ygen_usage)`, two arguments of `garbage_collect`: `live_hf_end` is
+    /// `ERTS_INVALID_HFRAG_PTR` unless a BIF epilogue collects, and `ygen_usage` is
+    /// `young_gen_usage` (with the attached data of an on-heap message queue) as
+    /// `garbage_collect` took it when it started, before any `trace_gc`.
     pub fn collect_with_root_slots<'a>(
         &mut self,
         roots: &mut GcRootSet<'a>,
@@ -1582,6 +1617,7 @@ impl ProcessHeap {
         min_free: usize,
         msgq: &mut dyn GcMessageQueue,
         on_heap_msgq: bool,
+        (live_hf_end, ygen_usage): (usize, usize),
     ) -> GcStats {
         crate::validate::check_heap_bits_if_active(self, "before collection");
         // Port of erl_gc.c:803-804: the clock is read only for long_gc monitoring.
@@ -1589,23 +1625,13 @@ impl ProcessHeap {
         let start = gc_clock_active().then(Instant::now);
         // Port of erl_gc.c:418-476 (`erts_gc_after_bif_call_lhf`): the fragments the BIF just
         // allocated are known live.
-        let live_hf_end = self.take_live_hf_end();
-        let message_words = if on_heap_msgq {
-            msgq.attached_words()
-        } else {
-            0
-        };
+        let live_hf_end = self.gc_live_hf_end(live_hf_end);
         let abandoned = self.abandoned_heap();
         let abandoned_mature = abandoned.map_or((0, 0), |abandoned| {
             (abandoned.start, abandoned.start + abandoned.high_water * 8)
         });
         let mature_words =
             abandoned.map_or(self.high_water_index(), |abandoned| abandoned.high_water);
-        let fragments = self
-            .abi
-            .mbuf_sz
-            .saturating_add(abandoned.map_or(0, |abandoned| abandoned.used))
-            .saturating_add(message_words);
         #[cfg(debug_assertions)]
         let fragment_ranges = {
             let mut ranges = self
@@ -1619,7 +1645,7 @@ impl ProcessHeap {
         let off_heap_overhead = self.abi.off_heap.overhead;
         let major = self.collection_is_major() || self.minor_attempt_fails(mature_words);
         let stack = self.stack_words();
-        let source_words = self.htop_index() + fragments;
+        let source_words = ygen_usage;
         // Port of erl_gc.c:642 (`young_gen_usage` heap top) and erl_gc.c:1875
         // (`major_collection` adds the old heap). Usage is an upper bound on
         // survivors: a copying collector cannot move more words than are allocated.
@@ -1907,13 +1933,13 @@ impl ProcessHeap {
     /// the major-collection check when the minor collection would fall back.
     // Port of erts/emulator/beam/erl_gc.c:1441-1455 (`minor_collection`) and
     // erts/emulator/beam/erl_gc.c:1875-1904 (`major_collection`), OTP-29.1.1.
-    /// `message_words` is the attached message data `young_gen_usage` counts.
+    /// `ygen_usage` is what `garbage_collect` took from `young_gen_usage` when it started.
     pub fn max_heap_collection_checks(
         &self,
         min_free: usize,
-        message_words: usize,
+        ygen_usage: usize,
     ) -> (MaxHeapCollectionCheck, Option<MaxHeapCollectionCheck>) {
-        let source_words = self.young_gen_usage() + message_words;
+        let source_words = ygen_usage;
         let young_free = self.stop_index().saturating_sub(self.htop_index());
         if self.collection_is_major() {
             return (self.major_max_heap_check(source_words), None);
@@ -1978,7 +2004,8 @@ impl ProcessHeap {
         root_slots.push(roots);
         let mut extra_slots = GcRootSet::new();
         extra_slots.push(extra);
-        self.collect_hibernate_root_slots(&mut root_slots, &mut extra_slots, &mut ())
+        let ygen_usage = self.young_gen_usage();
+        self.collect_hibernate_root_slots(&mut root_slots, &mut extra_slots, &mut (), ygen_usage)
     }
 
     /// Hibernate after collecting roots in their owning structures.
@@ -1987,9 +2014,17 @@ impl ProcessHeap {
         roots: &mut GcRootSet<'a>,
         extra: &mut GcRootSet<'a>,
         msgq: &mut dyn GcMessageQueue,
+        ygen_usage: usize,
     ) -> GcStats {
         self.request_full_sweep();
-        let stats = self.collect_with_root_slots(roots, extra, 0, msgq, false);
+        let stats = self.collect_with_root_slots(
+            roots,
+            extra,
+            0,
+            msgq,
+            false,
+            (crate::raw::heap_frag::INVALID_HFRAG_PTR, ygen_usage),
+        );
         let exact = self
             .htop_index()
             .saturating_add(S_RESERVED)
@@ -2374,8 +2409,7 @@ fn offset_young_objects(
                         new_start,
                     },
                 ) {
-                    // SAFETY: The matching pointer is a term slot in the scanned heap.
-                    unsafe { *base.add(index) = updated };
+                    crate::raw::store(base.wrapping_add(index) as usize, updated);
                 }
                 index += 1;
                 continue;

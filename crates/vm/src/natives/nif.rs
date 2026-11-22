@@ -1460,6 +1460,22 @@ pub(crate) fn erts_call_dirty_nif_finish(
         (&value as *const Term, 1),
     );
 }
+/// Run `call` as `erts_nif_call_function` runs a tracer callback for a process: it is an
+/// ordinary NIF call, except that every heap fragment and off-heap object it allocates is
+/// freed afterwards without checking whether anything in it is live, and `HEAP_TOP` goes
+/// back. A heap term `call` returns may not be used outside it.
+// Port of erts/emulator/beam/erl_nif.c:5417-5474 (erts_nif_call_function, `p != NULL`),
+// OTP-29.1.1.
+pub(crate) fn erts_nif_call_function<R>(
+    process: &mut Process,
+    call: impl FnOnce(&mut Process) -> R,
+) -> R {
+    let saved = process.heap.begin_nif_call();
+    let result = call(process);
+    process.heap.end_nif_call(saved);
+    result
+}
+
 /// Invoke one patched tracer NIF synchronously on the tracee's scheduler.
 pub(crate) fn invoke_tracer(
     process: &mut Process,
@@ -1472,7 +1488,9 @@ pub(crate) fn invoke_tracer(
     let native = specialized
         .and_then(|specialized| tracer_callback(module, specialized, arity))
         .or_else(|| tracer_callback(module, function, arity))?;
-    call_native(&mut process.heap, &native, args).ok()
+    erts_nif_call_function(process, |process| {
+        call_native(&mut process.heap, &native, args).ok()
+    })
 }
 
 pub(crate) fn has_tracer_nifs(module_name: &str) -> bool {

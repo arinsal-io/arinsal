@@ -259,6 +259,14 @@ pub(crate) fn deref_mut<'a, T>(p: *mut T) -> &'a mut T {
     unsafe { &mut *p }
 }
 
+/// Read the process identifier from a live NIF environment.
+pub(crate) fn environment_pid(env: *mut ErlNifEnv) -> Option<Term> {
+    if env.is_null() {
+        return None;
+    }
+    deref(env).process_pid()
+}
+
 /// The NUL-terminated string a NIF passed.
 pub(crate) fn cstr<'a>(p: *const c_char) -> &'a CStr {
     // SAFETY: the NIF passes a NUL-terminated string valid for the call.

@@ -185,7 +185,8 @@ impl Process {
             return result;
         }
         let mut roots = [result];
-        let gc = self.collect_heap_roots_objv(&mut [], &mut roots, 0);
+        let live_hf_end = self.heap.bif_live_hf_end();
+        let gc = self.collect_heap_roots_objv(live_hf_end, &mut [], &mut roots, 0);
         crate::natives::sys::after_collection(self, gc.collections, gc.words_reclaimed);
         self.charge_gc_stats(&gc);
         roots[0]
@@ -206,44 +207,23 @@ impl Process {
     /// Emit a `garbage_collection` trace event with the GC info list and `{wordsize, Size}`.
     /// Port of erts/emulator/beam/erl_trace.c:1439 (`trace_gc`), OTP-29.1.1.
     pub(super) fn trace_gc(&mut self, pid: arinsal_sched::Pid, tag: &str, size: usize) {
-        let gc_info = self.heap.gc_info_words();
-        let entries = [
-            ("wordsize", size),
-            ("old_heap_block_size", gc_info.old_heap_block_size),
-            ("heap_block_size", gc_info.heap_block_size),
-            ("mbuf_size", gc_info.mbuf_size),
-            ("recent_size", gc_info.recent_size),
-            ("stack_size", gc_info.stack_size),
-            ("old_heap_size", gc_info.old_heap_size),
-            ("heap_size", gc_info.heap_size),
-            ("bin_vheap_size", self.heap.bin_vheap_used() as usize),
-            (
-                "bin_vheap_block_size",
-                self.heap.bin_vheap_block_size() as usize,
-            ),
-            (
-                "bin_old_vheap_size",
-                self.heap.bin_old_vheap_used() as usize,
-            ),
-            (
-                "bin_old_vheap_block_size",
-                self.heap.bin_old_vheap_block_size() as usize,
-            ),
-        ];
-        let mut tuples = Vec::with_capacity(entries.len());
-        let mut scratch = VecHeap::new();
-        for (name, value) in entries {
-            let Some(value) = Term::small(value as i64) else {
-                return;
-            };
-            let Ok(tuple) =
-                TermBuilder::new(&mut scratch).tuple(&[crate::atom_cache::put(name), value])
-            else {
-                return;
-            };
-            tuples.push(tuple);
-        }
-        let Ok(info) = TermBuilder::new(&mut scratch).list_from_iter(tuples) else {
+        // `erts_alloc(ERTS_ALC_T_TMP, (sz + 3 + 2) * sizeof(Eterm))`: the info list and the
+        // `{wordsize, Size}` row it is consed onto. The block returns to the temp allocator
+        // when `temp` drops, after the tracer message was copied, and stays readable: the
+        // dead trace tuple on the tracee's heap fragment still points at it.
+        let words = crate::natives::proc::process_gc_info_words(self, 0, 0) + 3 + 2;
+        let Ok(mut temp) = arinsal_term::TemporaryTermBuffer::new(words) else {
+            return;
+        };
+        let mut builder = TermBuilder::new(&mut temp);
+        let msg = crate::natives::proc::build_process_gc_info(&mut builder, self, 0, 0);
+        let Some(size) = Term::small(size as i64) else {
+            return;
+        };
+        let Ok(tuple) = builder.tuple2(crate::atom_cache::put("wordsize"), size) else {
+            return;
+        };
+        let Ok(info) = builder.cons(tuple, msg) else {
             return;
         };
         crate::trace::emit_process(self, pid, crate::trace::GC, tag, &[info]);
@@ -263,7 +243,12 @@ impl Process {
         min_free: usize,
     ) -> arinsal_term::GcStats {
         let mut x = self.take_arg_reg();
-        let collected = self.collect_heap_roots_objv(&mut x[..live_x], extra, min_free);
+        let collected = self.collect_heap_roots_objv(
+            arinsal_term::raw::INVALID_HFRAG_PTR,
+            &mut x[..live_x],
+            extra,
+            min_free,
+        );
         self.x = x;
         collected
     }
@@ -273,12 +258,13 @@ impl Process {
     // OTP-29.1.1.
     pub(crate) fn collect_heap_roots_objv(
         &mut self,
+        live_hf_end: usize,
         objv: &mut [Term],
         extra: &mut [Term],
         min_free: usize,
     ) -> arinsal_term::GcStats {
         self.set_hibernated(false);
-        self.collect_roots(objv, extra, min_free, false)
+        self.collect_roots(live_hf_end, objv, extra, min_free, false)
     }
 
     /// The saved `c_p->arg_reg`, taken out while a collection roots it.
@@ -290,7 +276,13 @@ impl Process {
     // Port of erts/emulator/beam/erl_gc.c:1004 (garbage_collect_hibernate), OTP-29.1.1.
     pub(crate) fn garbage_collect_hibernate(&mut self, live_x: usize) -> arinsal_term::GcStats {
         let mut x = self.take_arg_reg();
-        let stats = self.collect_roots(&mut x[..live_x], &mut [], 0, true);
+        let stats = self.collect_roots(
+            arinsal_term::raw::INVALID_HFRAG_PTR,
+            &mut x[..live_x],
+            &mut [],
+            0,
+            true,
+        );
         self.x = x;
         self.set_hibernated(true);
         stats

@@ -1541,6 +1541,13 @@ pub mod pflags {
     pub const F_ASYNC_DIST: u32 = 1 << 26;
 }
 
+/// `MBUF(p)`, `MSO(p)` and `HEAP_TOP(p)` as `erts_nif_call_function` found them.
+pub struct NifCallSaved {
+    mbuf: crate::raw::heap_frag::MbufList,
+    off_heap: ErlOffHeap,
+    htop: *mut u64,
+}
+
 /// Off-heap list of a process or heap fragment (`p->off_heap`).
 ///
 /// Port of erts/emulator/beam/erl_message.h (`ErlOffHeap`), OTP-29.1.1.
@@ -1804,9 +1811,6 @@ pub struct ProcessHeap {
     /// `p->msg_frag`: received messages whose data stays in their heap fragments until the
     /// next collection.
     pub(crate) msg_frag: Vec<MsgFrag>,
-    /// Whether the next collection is the epilogue of a BIF call that decided to collect
-    /// (`erts_gc_after_bif_call_lhf` with a valid `live_hf_end`).
-    live_frags_armed: std::cell::Cell<bool>,
     /// `c_p->mbuf` at the entry of the BIF whose epilogue collects: every fragment in front
     /// of it was allocated by that BIF (the JIT's spilled `live_hf_end`), or
     /// `ERTS_INVALID_HFRAG_PTR`.
@@ -2006,7 +2010,6 @@ impl ProcessHeap {
             self.words = WordBlock::default();
         }
         self.old_words = WordBlock::default();
-        self.live_frags_armed.set(false);
         self.live_frag_mark.set(INVALID_HFRAG);
         self.live_frag_saved.set(INVALID_HFRAG);
     }
@@ -2158,7 +2161,6 @@ impl ProcessHeap {
             abandoned_used: 0,
             abandoned_high_water: 0,
             msg_frag: Vec::new(),
-            live_frags_armed: std::cell::Cell::new(false),
             live_frag_mark: std::cell::Cell::new(INVALID_HFRAG),
             live_frag_saved: std::cell::Cell::new(INVALID_HFRAG),
             owners: LazyOwners::default(),
@@ -2858,6 +2860,31 @@ impl ProcessHeap {
         self.set_stop_index(self.stop_index() - (words));
         true
     }
+    /// Start of `erts_nif_call_function` for a process: the heap fragments and the off-heap
+    /// list the call allocates are separate from the process's own.
+    // Port of erts/emulator/beam/erl_nif.c:5440-5452 (erts_nif_call_function, `p != NULL`),
+    // OTP-29.1.1: `orig_hf = MBUF(p); orig_oh = MSO(p); orig_htop = HEAP_TOP(p);
+    // MBUF(p) = NULL; clear_offheap(&MSO(p));`.
+    pub fn begin_nif_call(&mut self) -> NifCallSaved {
+        NifCallSaved {
+            mbuf: self.abi.mbuf.take(),
+            off_heap: std::mem::take(&mut self.abi.off_heap),
+            htop: self.abi.htop,
+        }
+    }
+
+    /// End of `erts_nif_call_function`: free what the call allocated and restore the saved
+    /// process state. `p->mbuf_sz` keeps the words the call allocated (nothing in erts
+    /// subtracts them), so `MBUF_SIZE(p)` stays an upper bound of the fragment sizes.
+    // Port of erts/emulator/beam/erl_nif.c:5460-5473 (erts_nif_call_function, `p != NULL`),
+    // OTP-29.1.1: `erts_cleanup_offheap(&MSO(p)); free_message_buffer(MBUF(p));
+    // MBUF(p) = orig_hf; MSO(p) = orig_oh; HEAP_TOP(p) = orig_htop;`.
+    pub fn end_nif_call(&mut self, saved: NifCallSaved) {
+        crate::gc::release_off_heap_chain(self.abi.off_heap.first);
+        drop(std::mem::replace(&mut self.abi.mbuf, saved.mbuf));
+        self.abi.off_heap = saved.off_heap;
+        self.abi.htop = saved.htop;
+    }
     /// Allocate a side fragment when a BIF cannot collect at this point.
     pub fn heap_fragment(&mut self, words: usize) -> *mut u64 {
         self.heap_fragment_with_extra(words, 0)
@@ -3237,9 +3264,7 @@ impl ProcessHeap {
     pub fn gc_after_bif_desired(&self) -> bool {
         let desired =
             self.gc_enabled() & (self.gc_desired() | self.bin_vheap_gc_due() | self.force_gc());
-        if desired {
-            self.live_frags_armed.set(true);
-        } else {
+        if !desired {
             self.live_frag_mark.set(INVALID_HFRAG);
         }
         desired
@@ -3262,39 +3287,33 @@ impl ProcessHeap {
         self.live_frag_mark.get()
     }
 
-    /// The `live_hf_end` argument of `erts_gc_after_bif_call_lhf`: the collection it starts
-    /// treats the fragments in front of it as completely live.
-    // Port of erts/emulator/beam/erl_gc.c:418-478 (erts_gc_after_bif_call_lhf passes
-    // `live_hf_end` to garbage_collect), OTP-29.1.1.
-    pub fn set_live_hf_end(&self, live_hf_end: usize) {
-        self.live_frag_mark.set(live_hf_end);
-        self.live_frags_armed.set(true);
-    }
-
-    /// A BIF disables collection to trap: keep the mark taken at its entry as `c_p->live_hf_end`.
+    /// A BIF disables collection to trap: keep its `live_hf_end` as `c_p->live_hf_end`.
     // Port of erts/emulator/beam/erl_gc.c:428-436 (erts_gc_after_bif_call_lhf: the first trap
     // with F_DISABLE_GC saves live_hf_end), OTP-29.1.1.
-    pub fn save_live_frags_mark(&self) {
+    pub fn save_live_frags_mark(&self, live_hf_end: usize) {
         if self.live_frag_saved.get() == INVALID_HFRAG {
-            self.live_frag_saved.set(self.live_frag_mark.get());
+            self.live_frag_saved.set(live_hf_end);
         }
     }
 
-    /// `live_hf_end` of a collection started by a BIF epilogue: the fragments in front of it
-    /// on `c_p->mbuf` are completely live. Consumed by the collection.
-    // Port of erts/emulator/beam/erl_gc.c (`erts_gc_after_bif_call_lhf`, garbage_collect),
-    // OTP-29.1.1.
-    pub(crate) fn take_live_hf_end(&self) -> Option<*mut crate::raw::heap_frag::ErlHeapFragment> {
-        let armed = self.live_frags_armed.replace(false);
-        let mut mark = self.live_frag_mark.replace(INVALID_HFRAG);
-        // erl_gc.c garbage_collect: `else if (p->live_hf_end != ERTS_INVALID_HFRAG_PTR)`, and
-        // the reset at the end of the collection.
+    /// The `live_hf_end` `garbage_collect` works with: the argument its caller passed
+    /// (`ERTS_INVALID_HFRAG_PTR` for every caller but `erts_gc_after_bif_call_lhf`), replaced
+    /// by `c_p->live_hf_end` when a trapped BIF saved one. The fragments in front of it on
+    /// `c_p->mbuf` are completely live.
+    // Port of erts/emulator/beam/erl_gc.c:418-478 (erts_gc_after_bif_call_lhf) and
+    // erl_gc.c:796-798, 935 (garbage_collect: `else if (p->live_hf_end != INVALID)` and the
+    // reset at the end), OTP-29.1.1.
+    pub(crate) fn gc_live_hf_end(
+        &self,
+        live_hf_end: usize,
+    ) -> Option<*mut crate::raw::heap_frag::ErlHeapFragment> {
+        let mut mark = live_hf_end;
         let saved = self.live_frag_saved.replace(INVALID_HFRAG);
         if saved != INVALID_HFRAG {
             mark = saved;
         }
         // erts_gc_after_bif_call_lhf: `if (!p->mbuf) live_hf_end = ERTS_INVALID_HFRAG_PTR`.
-        if !armed || mark == INVALID_HFRAG || self.abi.mbuf.is_empty() {
+        if mark == INVALID_HFRAG || self.abi.mbuf.is_empty() {
             return None;
         }
         let mark = mark as *mut crate::raw::heap_frag::ErlHeapFragment;

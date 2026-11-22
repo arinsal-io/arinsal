@@ -4338,34 +4338,43 @@ fn emit_filtered_without_ctx(
             // A process never traces itself: the default tracer discards such events.
             Tracer::Pid(pid) if pid == subject => continue,
             Tracer::Pid(pid) => {
-                // Port of erts/emulator/beam/erl_trace.c:1439 and
-                // erts/emulator/nifs/common/erl_tracer_nif.c:237-253, OTP-29.1.1:
-                // build in temporary storage, then copy into the tracer's message.
-                let mut scratch = VecHeap::new();
-                let Ok(event) = TermBuilder::new(&mut scratch).tuple(&values) else {
-                    continue;
-                };
-                let Ok(message) = Message::copy_from(event) else {
-                    continue;
-                };
-                if let Some(runtime) = &process.runtime
-                    && let Ok(scheduler) = runtime.scheduler()
-                {
-                    let _ = scheduler.send(subject, pid, message);
-                }
+                // Port of erts/emulator/beam/erl_trace.c:3240 (send_to_tracer_nif_raw ->
+                // erts_nif_call_function) and erts/emulator/nifs/common/erl_tracer_nif.c:237-253,
+                // OTP-29.1.1: `alloc_heap` of the process-bound NIF env (erl_nif.c:207-237)
+                // HAllocs the tuple on the tracee, `enif_send` copies it into the tracer's
+                // message, and the call frees the tuple's fragment.
+                crate::natives::nif::erts_nif_call_function(process, |process| {
+                    let Ok(event) =
+                        TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+                            .tuple(&values)
+                    else {
+                        return;
+                    };
+                    let Ok(message) = Message::copy_from(event) else {
+                        return;
+                    };
+                    if let Some(runtime) = &process.runtime
+                        && let Ok(scheduler) = runtime.scheduler()
+                    {
+                        let _ = scheduler.send(subject, pid, message);
+                    }
+                });
             }
             Tracer::Port(id) => {
-                // Port of erts/emulator/nifs/common/erl_tracer_nif.c:237-253,
+                // Port of erts/emulator/beam/erl_trace.c:3240 (send_to_tracer_nif_raw ->
+                // erts_nif_call_function) and erts/emulator/nifs/common/erl_tracer_nif.c:237-253,
                 // OTP-29.1.1: the port copies this term synchronously.
-                let Ok(event) =
-                    TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
-                        .tuple(&values)
-                else {
-                    continue;
-                };
-                if let Some(port) = Term::port(id) {
-                    let _ = crate::port::trace_command(process, port, event);
-                }
+                crate::natives::nif::erts_nif_call_function(process, |process| {
+                    let Ok(event) =
+                        TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+                            .tuple(&values)
+                    else {
+                        return;
+                    };
+                    if let Some(port) = Term::port(id) {
+                        let _ = crate::port::trace_command(process, port, event);
+                    }
+                });
             }
             Tracer::Module { .. } => unreachable!(),
         }

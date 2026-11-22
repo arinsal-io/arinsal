@@ -119,7 +119,8 @@ pub(crate) fn erts_bif_prep_trap(
         process.set_gc_enabled(false);
     }
     if !process.heap.gc_enabled() {
-        process.heap.save_live_frags_mark();
+        let live_hf_end = process.heap.bif_live_hf_end();
+        process.heap.save_live_frags_mark(live_hf_end);
     }
     reg[..arity].copy_from_slice(&trap.args);
     process.gc_live = arity;
@@ -823,8 +824,7 @@ fn process_flag(
     }
     // process_flag_aux: `c_p->fvalue = am_none` for save_calls, else `am_badopt`.
     if flag == Term::atom(atoms::SAVE_CALLS) {
-        return crate::natives::proc::save_calls_flag(process, value)
-            .map_err(|_| badarg_ext(atoms::ERLANG, "process_flag", 2, Term::atom(atoms::NONE)));
+        return crate::natives::proc::save_calls_flag(process, value);
     }
     Err(badarg_ext(
         atoms::ERLANG,
@@ -2965,7 +2965,8 @@ pub(crate) extern "C" fn erts_internal_garbage_collect_1(
     }
     // Port of bif.c:4084 (`erts_garbage_collect(BIF_P, 0, NULL, 0)`): the caller spilled
     // live X registers, so this BIF passes no register roots.
-    let gc = process.collect_heap_roots_objv(&mut [], &mut [], 0);
+    let gc =
+        process.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], &mut [], 0);
     crate::natives::sys::after_collection(process, gc.collections, gc.words_reclaimed);
     process.bump_gc_reds(gc.reductions);
     // Port of bif.c:4085-4088: max-heap collection already set EXITING; THE_NON_VALUE with

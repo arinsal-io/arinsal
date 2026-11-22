@@ -14,7 +14,6 @@ use arinsal_sched::{ERTS_PROC_LOCK_STATUS, ErtsThrPrgrLaterOp, Pid, RunCtx};
 use arinsal_term::{HeapAlloc, MagicBin, ProcessHeap, Term, TermBuilder, TermKind, global_atoms};
 use num_bigint::BigInt;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1604,11 +1603,9 @@ fn gated_by_busy(function: EtsBif) -> bool {
     )
 }
 
-fn compiled_match_program(reference: Term) -> Option<Arc<MatchProgram>> {
-    reference
-        .magic_owner()?
-        .downcast_ref::<select_chunk::MatchProgRef>()
-        .map(|prog| Arc::clone(&prog.0))
+// Port of erts/emulator/beam/erl_db_util.h (erts_db_get_match_prog_binary), OTP-29.1.1.
+fn compiled_match_program(reference: Term) -> Option<MagicBin> {
+    select_chunk::match_program_from_reference(reference)
 }
 
 /// Help finish the operation a busy table waits for, then trap so that the BIF runs again.
@@ -1916,7 +1913,6 @@ enum Next {
 /// Where a call starts.
 struct Start {
     tid: Tid,
-    program: Arc<MatchProgram>,
     program_owner: MagicBin,
     count: bool,
     chunk: usize,
@@ -2033,20 +2029,20 @@ fn hash_select(
             _ if items.is_some() => {
                 let items = items.as_deref().ok_or_else(badarg)?;
                 let run = if count {
-                    select_chunk::decode_count(&registry, hash, items)?
+                    select_chunk::decode_count(hash, items)?
                 } else if hash {
-                    select_chunk::decode_hash(&registry, items)?
+                    select_chunk::decode_hash(items)?
                 } else {
-                    select_chunk::decode_tree(&registry, items)?
+                    select_chunk::decode_tree(items)?
+                };
+                let plan = if hash {
+                    ScanPlan::Hash(arinsal_ets::HashScanPlan::all_slots())
+                } else {
+                    ScanPlan::Tree(table.tree_scan_plan(run.program()?))
                 };
                 Start {
                     tid,
-                    plan: if hash {
-                        ScanPlan::Hash(arinsal_ets::HashScanPlan::all_slots())
-                    } else {
-                        ScanPlan::Tree(table.tree_scan_plan(&run.program))
-                    },
-                    program: run.program,
+                    plan,
                     program_owner: run.program_owner,
                     count: run.count,
                     chunk: run.chunk,
@@ -2084,16 +2080,16 @@ fn hash_select(
                     _ => MatchProgram::compile(args[1]),
                 }
                 .map_err(|error| err(&mut process.heap, error))?;
-                let program = Arc::new(program);
-                let program_owner = select_chunk::new_match_program_owner(&program);
+                let program_owner = select_chunk::new_match_program_owner(program);
+                let program = select_chunk::match_program(&program_owner).ok_or_else(badarg)?;
                 let (plan, safety) = if hash {
-                    let plan = table.hash_scan_plan(&program);
+                    let plan = table.hash_scan_plan(program);
                     if !plan.something_can_match() {
                         return empty_result(chunk > 0).map(Some);
                     }
                     (ScanPlan::Hash(plan), table.iteration_safety(caller))
                 } else {
-                    let plan = table.tree_scan_plan(&program);
+                    let plan = table.tree_scan_plan(program);
                     if plan.impossible() {
                         return empty_result(chunk > 0).map(Some);
                     }
@@ -2103,7 +2099,7 @@ fn hash_select(
                         }
                         let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
                         let rows = table
-                            .select_limit(&program, false, usize::MAX, &mut heap)
+                            .select_limit(program, false, usize::MAX, &mut heap)
                             .map_err(|error| err(&mut *heap.0, error))?;
                         if rows.is_empty() {
                             return Ok(Some(Term::atom(arinsal_term::atoms::EOT)));
@@ -2121,7 +2117,6 @@ fn hash_select(
                 Start {
                     tid,
                     plan,
-                    program,
                     program_owner,
                     count,
                     chunk,
@@ -2150,12 +2145,12 @@ fn hash_select(
         // The results are built on the process heap in both modes; a direct call that has to
         // trap declines afterwards, and the scheduler path redoes the cycle.
         let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
-        let cycle = select_cycle(&table, &start.plan, &start.program, shape, &mut heap);
+        let program = select_chunk::match_program(&start.program_owner).ok_or_else(badarg)?;
+        let cycle = select_cycle(&table, &start.plan, program, shape, &mut heap);
         (start, hash, cycle)
     };
     let Start {
         tid,
-        program: _,
         program_owner,
         count,
         chunk,
@@ -3436,14 +3431,11 @@ fn call_inner(
             // Port of erts/emulator/beam/erl_db.c
             // (ets_match_spec_compile_1), OTP-29.1.1. The program lifetime follows
             // the magic reference through the process heap and its garbage collector.
-            let program = Arc::new(
-                MatchProgram::compile(*spec).map_err(|error| err(&mut *heap.0, error))?,
-            );
-            let payload_size = program.erts_magic_payload_size();
+            let program =
+                MatchProgram::compile(*spec).map_err(|error| err(&mut *heap.0, error))?;
             TermBuilder::new(&mut heap)
-                .magic_ref(MagicBin::with_erts_payload_size_and_refn(
-                    select_chunk::MatchProgRef(program),
-                    payload_size,
+                .magic_ref(select_chunk::make_match_program_owner(
+                    program,
                     match_program_refn.expect("match-spec compile reference numbers"),
                 ))
                 .map_err(|_| badarg())
@@ -3453,9 +3445,7 @@ fn call_inner(
             // (ets_is_compiled_ms_1), OTP-29.1.1.
             // Continuation references retain their program through the magic reference, as
             // does a reference returned by match_spec_compile/1.
-            Ok(boolean_term(
-                compiled_match_program(*value).is_some() || registry.match_program(*value).is_some(),
-            ))
+            Ok(boolean_term(compiled_match_program(*value).is_some()))
         }
         (EtsBif::InternalRequestAll, []) => {
             // Port of erts/emulator/beam/erl_db.c (ets_internal_request_all_0)
@@ -3488,9 +3478,8 @@ fn call_inner(
             if objects.classify() != TermKind::List && *objects != Term::NIL {
                 return Err(badarg());
             }
-            let program = compiled_match_program(*compiled)
-                .or_else(|| registry.match_program(*compiled))
-                .ok_or_else(badarg)?;
+            let owner = compiled_match_program(*compiled).ok_or_else(badarg)?;
+            let program = select_chunk::match_program(&owner).ok_or_else(badarg)?;
             if *objects == Term::NIL {
                 return Ok(*accumulator);
             }

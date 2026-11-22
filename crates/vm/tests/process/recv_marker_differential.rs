@@ -87,7 +87,35 @@ scenario(9, N) ->
     self() ! {Ref, N + 1},
     Value = receive {Ref, X1} -> X1 after 5000 -> timeout end,
     Old = receive {old, X2} -> X2 after 5000 -> timeout end,
-    {Value, Old, count_exits(0)}.
+    {Value, Old, count_exits(0)};
+scenario(10, N) ->
+    {MinSmall, MaxSmall} = small_limits(0),
+    Counter = -MinSmall + MaxSmall - 5,
+    erts_debug:set_internal_state(available_internal_state, true),
+    ok = erts_debug:set_internal_state(process_uniq_counter, Counter),
+    marker_loop(N),
+    erts_debug:set_internal_state(available_internal_state, false),
+    N;
+scenario(11, _) ->
+    self() ! older,
+    Ref = make_ref(),
+    garbage_collect(),
+    self() ! Ref,
+    Seen = receive Ref -> marker_seen after 1000 -> timeout end,
+    Prior = receive older -> older_seen after 1000 -> timeout end,
+    {Seen, Prior}.
+
+small_limits(N) ->
+    case erts_debug:flat_size(-(1 bsl N)) of
+        0 -> small_limits(N + 1);
+        _ -> {-(1 bsl (N - 1)), (1 bsl (N - 1)) - 1}
+    end.
+
+marker_loop(0) -> ok;
+marker_loop(N) ->
+    Ref = make_ref(),
+    self() ! Ref,
+    receive Ref -> marker_loop(N - 1) end.
 
 spin(Table) ->
     case ets:lookup(Table, done) of
@@ -139,6 +167,8 @@ fn receive_marker_scenarios_match_otp_29() {
         (7, 13),
         (8, 13),
         (9, 20000),
+        (10, 12),
+        (11, 0),
     ] {
         let expected = reference.call(
             "recv_marker_diff",

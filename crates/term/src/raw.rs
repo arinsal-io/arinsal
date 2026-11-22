@@ -15,6 +15,8 @@ use std::ptr::NonNull;
 
 pub mod estack;
 pub(crate) mod heap_frag;
+/// `ERTS_INVALID_HFRAG_PTR` (erl_gc.h), the `live_hf_end` of a collection no BIF epilogue started.
+pub use heap_frag::INVALID_HFRAG_PTR;
 pub(crate) mod heap_words;
 pub mod magic_bin;
 

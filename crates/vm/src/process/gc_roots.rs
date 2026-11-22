@@ -7,12 +7,13 @@ impl Process {
     // Port of erts/emulator/beam/erl_gc.c (garbage_collect, erts_garbage_collect), OTP-29.1.1.
     pub(super) fn collect_roots(
         &mut self,
+        live_hf_end: usize,
         objv: &mut [Term],
         extra: &mut [Term],
         min_free: usize,
         hibernate: bool,
     ) -> arinsal_term::GcStats {
-        let stats = self.collect_roots_inner(objv, extra, min_free, hibernate);
+        let stats = self.collect_roots_inner(live_hf_end, objv, extra, min_free, hibernate);
         // A collection moves the young heap. erts keeps HTOP, STOP, HEAP and HEND as the
         // process's own fields, so they are right the moment the collector returns; here the
         // ABI prefix is a copy, and every path that returns to native code after a collection
@@ -22,6 +23,7 @@ impl Process {
 
     fn collect_roots_inner(
         &mut self,
+        live_hf_end: usize,
         objv: &mut [Term],
         extra: &mut [Term],
         min_free: usize,
@@ -62,6 +64,7 @@ impl Process {
         if !hibernate
             && self.inbox.is_empty()
             && self.sig_cont().is_empty()
+            && self.receive_marker_block.is_none()
             && self.dictionary.is_none()
             && !self.seq_token_root.is_pointer()
             // `fvalue` and `ftrace` are roots (erl_gc.c:2678-2690); a BIF that failed before
@@ -92,13 +95,27 @@ impl Process {
             // minor_collection / major_collection and restores the saved state), OTP-29.1.1.
             let _msacc =
                 arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::Gc);
-            let stats = self.heap.collect(objv, extra, min_free);
+            let stats = self
+                .heap
+                .collect_live_hf_end(objv, extra, min_free, live_hf_end);
             self.stats.gc.collections += stats.collections;
             self.stats.gc.nanoseconds += stats.nanoseconds;
             crate::natives::erts_debug::after_collection(self, stats.nanoseconds);
             return stats;
         }
         crate::seq_trace::sync_epoch(self);
+        // Port of erts/emulator/beam/erl_gc.c:790 (`garbage_collect`:
+        // `ygen_usage = young_gen_usage(p, &ext_msg_usage)`), OTP-29.1.1: the usage is taken
+        // before `trace_gc`, so the words a tracer call leaves in `p->mbuf_sz` do not size the
+        // new heap. With an on-heap message queue the collection moves queued message data
+        // onto the heap (erl_gc.c:1500-1501 and 1947-1948).
+        let on_heap_msgq = !hibernate && self.message_queue_data() == MessageQueueData::OnHeap;
+        let message_words = if on_heap_msgq {
+            arinsal_term::GcMessageQueue::attached_words(&self.inbox)
+        } else {
+            0
+        };
+        let ygen_usage = self.heap.young_gen_usage() + message_words;
         // Port of erts/emulator/beam/erl_gc.c:832-901 (`trace_gc` around minor/major collections), OTP-29.1.1.
         let traced = self
             .self_pid()
@@ -134,9 +151,6 @@ impl Process {
             let allocated = self.allocated_words(0);
             crate::trace_bp::adjust_memory_break(self, allocated);
         }
-        // Port of erts/emulator/beam/erl_gc.c:1500-1501 and 1947-1948, OTP-29.1.1: with an
-        // on-heap message queue the collection moves queued message data onto the heap.
-        let on_heap_msgq = !hibernate && self.message_queue_data() == MessageQueueData::OnHeap;
         if self.max_heap_limited() {
             if hibernate {
                 self.heap.request_full_sweep();
@@ -151,14 +165,7 @@ impl Process {
             } else {
                 0
             };
-            let message_words = if on_heap_msgq {
-                arinsal_term::GcMessageQueue::attached_words(&self.inbox)
-            } else {
-                0
-            };
-            let checks = self
-                .heap
-                .max_heap_collection_checks(min_free, message_words);
+            let checks = self.heap.max_heap_collection_checks(min_free, ygen_usage);
             let exceeded = [Some(checks.0), checks.1]
                 .into_iter()
                 .flatten()
@@ -202,6 +209,9 @@ impl Process {
         }
         roots.push(objv);
         roots.push(extra);
+        if let Some(markers) = self.receive_marker_block.as_deref_mut() {
+            markers.append_gc_root_slots(&mut roots);
+        }
         if let Some(dictionary) = self.dictionary.as_mut() {
             dictionary.append_gc_root_slots(&mut roots);
         }
@@ -229,8 +239,12 @@ impl Process {
         roots.push_term(&mut self.seq_token_root);
         let mut extra_rootset = arinsal_term::GcRootSet::new();
         let stats = if hibernate {
-            self.heap
-                .collect_hibernate_root_slots(&mut roots, &mut extra_rootset, &mut self.inbox)
+            self.heap.collect_hibernate_root_slots(
+                &mut roots,
+                &mut extra_rootset,
+                &mut self.inbox,
+                ygen_usage,
+            )
         } else {
             self.heap.collect_with_root_slots(
                 &mut roots,
@@ -238,6 +252,7 @@ impl Process {
                 min_free,
                 &mut self.inbox,
                 on_heap_msgq,
+                (live_hf_end, ygen_usage),
             )
         };
         drop((roots, extra_rootset));

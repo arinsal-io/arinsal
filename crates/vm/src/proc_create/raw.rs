@@ -237,6 +237,7 @@ pub(crate) fn initialize_spawned(
     let stats = ProcessStats::default();
     let inbox = process::MessageQueue::default();
     let sig_cont = arinsal_sched::SignalQueue::default();
+    let receive_marker_block: Option<Box<crate::receive::ReceiveMarkers>> = None;
     let links = LinkTree::default();
     let monitors = MonitorTree::default();
     let lt_monitors = TargetMonitorList::default();
@@ -294,6 +295,7 @@ pub(crate) fn initialize_spawned(
         std::ptr::addr_of_mut!((*process).native_resume_after_call).write(None);
         std::ptr::addr_of_mut!((*process).inbox).write(inbox);
         std::ptr::addr_of_mut!((*process).sig_cont).write(sig_cont);
+        std::ptr::addr_of_mut!((*process).receive_marker_block).write(receive_marker_block);
         std::ptr::addr_of_mut!((*process).receive_timeout_pos).write(None);
         std::ptr::addr_of_mut!((*process).receive_timeout_next).write(0);
         std::ptr::addr_of_mut!((*process).receive_infinity).write(false);

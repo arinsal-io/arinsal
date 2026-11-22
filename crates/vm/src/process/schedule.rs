@@ -737,9 +737,8 @@ impl Process {
                 {
                     eprintln!(
                         "PF_MEM entry_done markers={} monitors={} spawn_constructs={} spawn_construct_ns={} spawn_fun_load_ns={} spawn_fun_setup_ns={} spawn_fun_sched_ns={}",
-                        self.cold
+                        self.receive_marker_block
                             .as_ref()
-                            .and_then(|cold| cold.receive_markers.as_ref())
                             .map_or(0, |markers| markers.len()),
                         self.monitors.iter().count(),
                         crate::PF_SPAWN_CONSTRUCTS.load(Ordering::Relaxed),

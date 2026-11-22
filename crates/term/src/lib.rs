@@ -93,10 +93,10 @@ pub use heap::{
     AdoptError, BinaryRef, CP_WORDS, ConsHeapBuilder, ConsHeapChain, ConsHeapSegment,
     ConsListBuilder, ErlOffHeap, ErtsSignalPrivQueues, FrameLayout, HAllocReservation, HeapAlloc,
     HeapBinaryWriter, HeapBlockBuilder, HeapFactory, HeapFactoryMark, HeapReservation,
-    HeapReservationState, HeapTermSlot, LiteralArea, MfaLocation, NativeAbi, ProcessHeap,
-    S_REDZONE, S_RESERVED, StackWord, TemporaryHeap, TemporaryHeapFactory, TemporaryTermBuffer,
-    TermBuilder, Tuple3Chain, TupleBuilder, VecHeap, cons_at, flat_key_cmp, heap_bits_size, pflags,
-    write_heap_bitstring,
+    HeapReservationState, HeapTermSlot, LiteralArea, MfaLocation, NativeAbi, NifCallSaved,
+    ProcessHeap, S_REDZONE, S_RESERVED, StackWord, TemporaryHeap, TemporaryHeapFactory,
+    TemporaryTermBuffer, TermBuilder, Tuple3Chain, TupleBuilder, VecHeap, cons_at, flat_key_cmp,
+    heap_bits_size, pflags, write_heap_bitstring,
 };
 pub use identity::Identity;
 pub use internal_hash::{immediate_internal_hash, internal_hash, internal_salted_hash};

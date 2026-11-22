@@ -271,9 +271,8 @@ impl Process {
             let count = PF_MONITOR_DOWN.fetch_add(1, Ordering::Relaxed) + 1;
             if count.is_multiple_of(1024) {
                 let markers = self
-                    .cold
+                    .receive_marker_block
                     .as_ref()
-                    .and_then(|cold| cold.receive_markers.as_ref())
                     .map_or(0, |markers| markers.len());
                 eprintln!("PF_MEM down={count} markers={markers}");
             }

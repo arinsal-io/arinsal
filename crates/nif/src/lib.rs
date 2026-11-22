@@ -649,8 +649,7 @@ impl ErlNifEnv {
 
 /// Return the process identifier associated with a live NIF environment.
 pub fn env_pid(env: *mut ErlNifEnv) -> Option<Term> {
-    // SAFETY: the NIF ABI requires a non-null environment to remain live for the call.
-    unsafe { env.as_ref() }.and_then(ErlNifEnv::process_pid)
+    raw::environment_pid(env)
 }
 impl Drop for ErlNifEnv {
     fn drop(&mut self) {
