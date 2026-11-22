@@ -6,17 +6,18 @@
 
 mod raw;
 
-use std::any::Any;
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::twheel::{TIMER_WHEEL_MSEC, TWheelTimer, TimerWheel};
+use crate::twheel::{TIMER_WHEEL_MSEC, TWheelTimer, TimeoutContext, TimerWheel};
 
 use crate::Pid;
 use raw::Entry;
 
 pub(crate) use raw::BifTimerYieldCursor;
 pub use raw::BifTimerYieldState;
+pub(crate) use raw::with_scheduler_timer_service;
 pub(crate) use raw::{BifTimerOwner, BifTimerTree};
 
 const NIL: u32 = u32::MAX;
@@ -512,25 +513,8 @@ pub(crate) struct CanceledTimer {
 /// The `arg` of the service timer (`srv->service_timer`); timer slab indices are below it.
 const SERVICE_TIMER_ARG: usize = u32::MAX as usize;
 
-/// Timeouts the wheel triggered during one bump, in trigger order: slab indices, or
-/// [`SERVICE_TIMER_ARG`] for the service timer. The buffer is reused across bumps.
-struct Triggered(Vec<usize>);
-
-// Port of erts/emulator/beam/erl_hl_timer.c (tw_proc_timeout, tw_bif_timer_timeout,
-// tw_callback_timeout, hlt_service_timeout), OTP-29.1.1: the wheel hands the timeout to the
-// service, which runs the timeouts in trigger order through `Wheel::next_timeout`.
-fn timer_timeout(_wheel: &mut TimerWheel, esdp: &mut dyn Any, arg: *mut ()) {
-    esdp.downcast_mut::<Triggered>()
-        .expect("timer service bump context")
-        .0
-        .push(arg.addr());
-}
-
-/// The timer service of one scheduler (`ErtsHLTimerService`) with its timer wheel
-/// (`esdp->timer_wheel`). The scheduler serializes requests from other threads into it.
-pub(crate) struct Wheel<M: crate::SignalMessage> {
-    /// Declared first: dropping the wheel unlinks the timers before the entries go.
-    tw: TimerWheel,
+/// Timer service state that callbacks access while the wheel walks a slot.
+pub(crate) struct WheelData<M: crate::SignalMessage> {
     /// `srv->service_timer`: set at the earliest time-tree timeout.
     service_timer: Pin<Box<TWheelTimer>>,
     /// `srv->time_tree`: timers too far ahead for the wheel.
@@ -541,50 +525,28 @@ pub(crate) struct Wheel<M: crate::SignalMessage> {
     entries: Vec<Pin<Box<Entry<M>>>>,
     free_entries: Vec<u32>,
     entry_count: usize,
-    triggered: Triggered,
-    /// The next [`Wheel::triggered`] entry whose timeout has not run yet.
-    triggered_at: usize,
     /// The time of the latest bump; timeouts are measured from it to pick wheel or tree.
     now: u64,
     /// The scheduler that owns this service; it is the value of the receivers' tree entries.
     worker: usize,
 }
 
-impl<M: crate::SignalMessage> Wheel<M> {
-    // Port of erts/emulator/beam/erl_hl_timer.c (erts_create_timer_service) and time.c
-    // (erts_create_timer_wheel), OTP-29.1.1. Created on the scheduler's own thread, as
-    // erts_sched_init_time_sup does.
-    pub(crate) fn new(now: u64) -> Self {
-        Self {
-            tw: TimerWheel::new(now as i64),
-            service_timer: Box::pin(TWheelTimer::new()),
-            high_level: TimerTree::new(),
-            id_index: TimerTree::new(),
-            entries: Vec::new(),
-            free_entries: Vec::new(),
-            entry_count: 0,
-            triggered: Triggered(Vec::new()),
-            triggered_at: 0,
-            now,
-            worker: 0,
-        }
-    }
+struct StartedTimeout<M> {
+    id: u64,
+    index: u32,
+    timed_out: bool,
+    payload: TimerPayload<M>,
+}
 
-    pub(crate) fn for_worker(mut self, worker: usize) -> Self {
-        self.worker = worker;
-        self
-    }
-
-    /// The slab entry of a timer still set: a triggered timer is already timing out.
-    fn index_for_id(&self, id: u64) -> Option<u32> {
-        let node = self.id_index.find(id)?;
-        let index = self.id_index.node(node).head;
-        (!self.entries[index as usize].as_ref().get_ref().triggered()).then_some(index)
-    }
-
-    // Port of erts/emulator/beam/erl_hl_timer.c (create_tw_timer, create_hl_timer), OTP-29.1.1:
-    // a timeout below ERTS_TIMER_WHEEL_MSEC goes into the wheel, a later one into the time tree.
-    pub(crate) fn insert(&mut self, id: u64, deadline: u64, payload: TimerPayload<M>) {
+impl<M: crate::SignalMessage> WheelData<M> {
+    // Port of erts/emulator/beam/erl_hl_timer.c (create_tw_timer, create_hl_timer), OTP-29.1.1.
+    pub(crate) fn insert_on(
+        &mut self,
+        tw: &mut TimerWheel,
+        id: u64,
+        deadline: u64,
+        payload: TimerPayload<M>,
+    ) {
         let index = match self.free_entries.pop() {
             Some(index) => index,
             None => {
@@ -594,21 +556,19 @@ impl<M: crate::SignalMessage> Wheel<M> {
             }
         };
         let hlt = deadline.saturating_sub(self.now) >= TIMER_WHEEL_MSEC as u64;
-        {
-            self.entries[index as usize]
-                .as_mut()
-                .initialize(id, deadline, hlt, payload);
-        }
+        self.entries[index as usize]
+            .as_mut()
+            .initialize(id, deadline, hlt, payload);
         let id_node = self.id_index.insert_node(id);
         assert_eq!(self.id_index.node(id_node).head, NIL, "duplicate timer id");
         self.id_index.node_mut(id_node).head = index;
         self.id_index.node_mut(id_node).tail = index;
         self.entry_count += 1;
         if hlt {
-            self.insert_hl_timer(index);
+            self.insert_hl_timer(tw, index);
         } else {
             let pos = deadline.min(i64::MAX as u64) as i64;
-            self.tw.set_timer(
+            tw.set_timer(
                 self.entries[index as usize].as_ref().tw(),
                 timer_timeout,
                 std::ptr::without_provenance_mut(index as usize),
@@ -617,30 +577,51 @@ impl<M: crate::SignalMessage> Wheel<M> {
         }
     }
 
-    /// Inserts the timer's process-tree node under the receiver's BTM lock.
-    // Port of erts/emulator/beam/erl_hl_timer.c:1804-1841 (`setup_bif_timer`), OTP-29.1.1.
-    pub(crate) fn link_bif_target(&mut self, id: u64, owner: BifTimerOwner<M>) -> bool {
-        let Some(index) = self.index_for_id(id) else {
-            return false;
-        };
-        let mut entry = self.entries[index as usize].as_mut();
-        entry.as_mut().reset_bif_node(self.worker);
-        let mut node = entry.as_mut().bif_node();
-        node.as_mut().set_owner(owner.clone());
-        let paused = owner.with_btm(|btm| {
-            if btm.paused.is_some() {
-                true
-            } else {
-                node.as_ref().get_ref().retain_timer_btm_reference();
-                btm.tree.insert(node.as_mut());
-                false
-            }
-        });
-        if paused {
-            node.as_mut().clear_owner();
-            return true;
+    fn insert_hl_timer(&mut self, tw: &mut TimerWheel, index: u32) {
+        let deadline = self.entries[index as usize].as_ref().get_ref().deadline();
+        let node = self.high_level.insert_node(deadline);
+        let tail = self.high_level.node(node).tail;
+        {
+            let entry = self.entries[index as usize].as_ref().get_ref();
+            entry.set_tree_node(node);
+            entry.set_tree_prev(tail);
+            entry.set_tree_next(NIL);
         }
-        false
+        if tail == NIL {
+            self.high_level.node_mut(node).head = index;
+        } else {
+            self.entries[tail as usize]
+                .as_ref()
+                .get_ref()
+                .set_tree_next(index);
+        }
+        self.high_level.node_mut(node).tail = index;
+        self.set_service_timer(tw);
+    }
+
+    // Port of erts/emulator/beam/erl_hl_timer.c (set_service_timer), OTP-29.1.1.
+    fn set_service_timer(&mut self, tw: &mut TimerWheel) {
+        let first = self
+            .high_level
+            .first_at_or_before(u64::MAX)
+            .map(|node| self.high_level.node(node).key);
+        let current = self
+            .service_timer
+            .is_active()
+            .then(|| self.service_timer.read_timeout());
+        let wanted = first.map(|key| key.min(i64::MAX as u64) as i64);
+        if current == wanted {
+            return;
+        }
+        tw.cancel_timer(self.service_timer.as_ref());
+        if let Some(pos) = wanted {
+            tw.set_timer(
+                self.service_timer.as_ref(),
+                timer_timeout,
+                std::ptr::without_provenance_mut(SERVICE_TIMER_ARG),
+                pos,
+            );
+        }
     }
 
     fn unlink_bif_target(&mut self, index: u32) {
@@ -667,31 +648,6 @@ impl<M: crate::SignalMessage> Wheel<M> {
         }
     }
 
-    // Port of erts/emulator/beam/erl_hl_timer.c (insert_hl_timer: same-time timers are kept in
-    // insertion order; the service timer moves when the timer becomes the earliest), OTP-29.1.1.
-    fn insert_hl_timer(&mut self, index: u32) {
-        let deadline = self.entries[index as usize].as_ref().get_ref().deadline();
-        let node = self.high_level.insert_node(deadline);
-        let tail = self.high_level.node(node).tail;
-        {
-            let entry = self.entries[index as usize].as_ref().get_ref();
-            entry.set_tree_node(node);
-            entry.set_tree_prev(tail);
-            entry.set_tree_next(NIL);
-        }
-        if tail == NIL {
-            self.high_level.node_mut(node).head = index;
-        } else {
-            self.entries[tail as usize]
-                .as_ref()
-                .get_ref()
-                .set_tree_next(index);
-        }
-        self.high_level.node_mut(node).tail = index;
-        self.set_service_timer();
-    }
-
-    // Port of erts/emulator/beam/erl_hl_timer.c (hlt_delete_timer), OTP-29.1.1.
     fn remove_hl_timer(&mut self, index: u32) {
         let (node, prev, next) = {
             let entry = self.entries[index as usize].as_ref().get_ref();
@@ -722,48 +678,6 @@ impl<M: crate::SignalMessage> Wheel<M> {
         entry.set_tree_next(NIL);
     }
 
-    /// Sets the service timer at the earliest time-tree timeout (`srv->next_timeout`).
-    fn set_service_timer(&mut self) {
-        let first = self
-            .high_level
-            .first_at_or_before(u64::MAX)
-            .map(|node| self.high_level.node(node).key);
-        let current = self
-            .service_timer
-            .is_active()
-            .then(|| self.service_timer.read_timeout());
-        let wanted = first.map(|key| key.min(i64::MAX as u64) as i64);
-        if current == wanted {
-            return;
-        }
-        self.tw.cancel_timer(self.service_timer.as_ref());
-        if let Some(pos) = wanted {
-            self.tw.set_timer(
-                self.service_timer.as_ref(),
-                timer_timeout,
-                std::ptr::without_provenance_mut(SERVICE_TIMER_ARG),
-                pos,
-            );
-        }
-    }
-
-    /// Unlinks the timer of `index` from the wheel or the time tree and frees its entry.
-    fn take(&mut self, index: u32) -> (u64, u64, TimerPayload<M>) {
-        self.unlink_bif_target(index);
-        self.take_wheel(index)
-    }
-
-    fn take_wheel(&mut self, index: u32) -> (u64, u64, TimerPayload<M>) {
-        if self.entries[index as usize].as_ref().get_ref().hlt() {
-            self.remove_hl_timer(index);
-            self.set_service_timer();
-        } else {
-            self.tw
-                .cancel_timer(self.entries[index as usize].as_ref().tw());
-        }
-        self.free(index)
-    }
-
     fn free(&mut self, index: u32) -> (u64, u64, TimerPayload<M>) {
         let mut entry = self.entries[index as usize].as_mut();
         let payload = entry
@@ -772,11 +686,18 @@ impl<M: crate::SignalMessage> Wheel<M> {
             .expect("live timer slab entry");
         let (id, deadline) = (entry.as_ref().id(), entry.as_ref().deadline());
         self.entry_count -= 1;
-        let retired = entry.as_ref().release_wheel_reference();
-        if retired {
+        self.release_entry(index);
+        (id, deadline, payload)
+    }
+
+    fn release_entry(&mut self, index: u32) {
+        if self.entries[index as usize]
+            .as_ref()
+            .get_ref()
+            .release_wheel_reference()
+        {
             self.retire(index);
         }
-        (id, deadline, payload)
     }
 
     fn retire(&mut self, index: u32) {
@@ -790,15 +711,179 @@ impl<M: crate::SignalMessage> Wheel<M> {
         self.free_entries.push(index);
     }
 
-    /// Complete a timeout after its state transition wins against cancellation.
-    fn timeout(&mut self, index: u32) -> Option<(u64, TimerPayload<M>)> {
+    fn timeout_start(&mut self, index: u32) -> StartedTimeout<M> {
         let timed_out = self.entries[index as usize]
             .as_ref()
             .bif_node_ref()
             .time_out();
+        let mut entry = self.entries[index as usize].as_mut();
+        let id = entry.as_ref().id();
+        let payload = entry
+            .as_mut()
+            .take_payload()
+            .expect("live timer slab entry");
+        self.entry_count -= 1;
+        StartedTimeout {
+            id,
+            index,
+            timed_out,
+            payload,
+        }
+    }
+
+    fn timeout_finish(&mut self, index: u32) {
         self.unlink_bif_target(index);
-        let (id, _, payload) = self.free(index);
-        timed_out.then_some((id, payload))
+        self.release_entry(index);
+    }
+}
+
+struct ServiceTimeoutContext<'a, M: crate::SignalMessage, F> {
+    data: &'a mut WheelData<M>,
+    fire: &'a mut F,
+}
+
+impl<M, F> TimeoutContext for ServiceTimeoutContext<'_, M, F>
+where
+    M: crate::SignalMessage,
+    F: FnMut(u64, TimerPayload<M>, &mut TimerWheel, &mut WheelData<M>),
+{
+    fn timeout(&mut self, _wheel: &mut TimerWheel, arg: *mut ()) {
+        let index = arg.addr();
+        if index == SERVICE_TIMER_ARG {
+            while let Some(node) = self.data.high_level.first_at_or_before(self.data.now) {
+                let index = self.data.high_level.node(node).head;
+                self.data.remove_hl_timer(index);
+                let timeout = self.data.timeout_start(index);
+                let index = timeout.index;
+                if timeout.timed_out {
+                    (self.fire)(timeout.id, timeout.payload, _wheel, self.data);
+                }
+                self.data.timeout_finish(index);
+            }
+        } else {
+            let index = index as u32;
+            self.data.entries[index as usize]
+                .as_ref()
+                .get_ref()
+                .set_triggered(true);
+            let timeout = self.data.timeout_start(index);
+            let index = timeout.index;
+            if timeout.timed_out {
+                (self.fire)(timeout.id, timeout.payload, _wheel, self.data);
+            }
+            self.data.timeout_finish(index);
+        }
+    }
+}
+
+// Port of erts/emulator/beam/erl_hl_timer.c (tw_proc_timeout, tw_bif_timer_timeout,
+// tw_callback_timeout, hlt_service_timeout), OTP-29.1.1. These run inside time.c's wheel walk.
+fn timer_timeout(wheel: &mut TimerWheel, esdp: &mut dyn TimeoutContext, arg: *mut ()) {
+    esdp.timeout(wheel, arg);
+}
+
+/// The timer service of one scheduler (`ErtsHLTimerService`) with its timer wheel
+/// (`esdp->timer_wheel`). The scheduler serializes requests from other threads into it.
+pub(crate) struct Wheel<M: crate::SignalMessage> {
+    /// Declared first: dropping the wheel unlinks the timers before the entries go.
+    tw: TimerWheel,
+    data: WheelData<M>,
+}
+
+impl<M: crate::SignalMessage> Deref for Wheel<M> {
+    type Target = WheelData<M>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl<M: crate::SignalMessage> DerefMut for Wheel<M> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.data
+    }
+}
+
+impl<M: crate::SignalMessage> Wheel<M> {
+    // Port of erts/emulator/beam/erl_hl_timer.c (erts_create_timer_service) and time.c
+    // (erts_create_timer_wheel), OTP-29.1.1. Created on the scheduler's own thread, as
+    // erts_sched_init_time_sup does.
+    pub(crate) fn new(now: u64) -> Self {
+        Self {
+            tw: TimerWheel::new(now as i64),
+            data: WheelData {
+                service_timer: Box::pin(TWheelTimer::new()),
+                high_level: TimerTree::new(),
+                id_index: TimerTree::new(),
+                entries: Vec::new(),
+                free_entries: Vec::new(),
+                entry_count: 0,
+                now,
+                worker: 0,
+            },
+        }
+    }
+
+    pub(crate) fn for_worker(mut self, worker: usize) -> Self {
+        self.worker = worker;
+        self
+    }
+
+    /// The slab entry of a timer still set: a triggered timer is already timing out.
+    fn index_for_id(&self, id: u64) -> Option<u32> {
+        let node = self.id_index.find(id)?;
+        let index = self.id_index.node(node).head;
+        (!self.entries[index as usize].as_ref().get_ref().triggered()).then_some(index)
+    }
+
+    // Port of erts/emulator/beam/erl_hl_timer.c (create_tw_timer, create_hl_timer), OTP-29.1.1:
+    // a timeout below ERTS_TIMER_WHEEL_MSEC goes into the wheel, a later one into the time tree.
+    pub(crate) fn insert(&mut self, id: u64, deadline: u64, payload: TimerPayload<M>) {
+        self.data.insert_on(&mut self.tw, id, deadline, payload);
+    }
+
+    /// Inserts the timer's process-tree node under the receiver's BTM lock.
+    // Port of erts/emulator/beam/erl_hl_timer.c:1804-1841 (`setup_bif_timer`), OTP-29.1.1.
+    pub(crate) fn link_bif_target(&mut self, id: u64, owner: BifTimerOwner<M>) -> bool {
+        let Some(index) = self.index_for_id(id) else {
+            return false;
+        };
+        let worker = self.data.worker;
+        let mut entry = self.data.entries[index as usize].as_mut();
+        entry.as_mut().reset_bif_node(worker);
+        let mut node = entry.as_mut().bif_node();
+        node.as_mut().set_owner(owner.clone());
+        let paused = owner.with_btm(|btm| {
+            if btm.paused.is_some() {
+                true
+            } else {
+                node.as_ref().get_ref().retain_timer_btm_reference();
+                btm.tree.insert(node.as_mut());
+                false
+            }
+        });
+        if paused {
+            node.as_mut().clear_owner();
+            return true;
+        }
+        false
+    }
+
+    /// Unlinks the timer of `index` from the wheel or the time tree and frees its entry.
+    fn take(&mut self, index: u32) -> (u64, u64, TimerPayload<M>) {
+        self.unlink_bif_target(index);
+        self.take_wheel(index)
+    }
+
+    fn take_wheel(&mut self, index: u32) -> (u64, u64, TimerPayload<M>) {
+        let Wheel { tw, data } = self;
+        if data.entries[index as usize].as_ref().get_ref().hlt() {
+            data.remove_hl_timer(index);
+            data.set_service_timer(tw);
+        } else {
+            tw.cancel_timer(data.entries[index as usize].as_ref().tw());
+        }
+        data.free(index)
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c:2210-2248, OTP-29.1.1.
@@ -905,55 +990,18 @@ impl<M: crate::SignalMessage> Wheel<M> {
             .max(0) as u64
     }
 
-    /// Port of erts/emulator/beam/time.c:784 (erts_bump_timers), OTP-29.1.1: advances the
-    /// wheel to `now`; the timers it triggers time out, in trigger order, through
-    /// [`Wheel::next_timeout`], which the scheduler calls until it returns `None`. A bump that
-    /// reached its yield limit leaves the next timeout time at `now`, so the scheduler bumps
-    /// again.
-    pub(crate) fn bump_timers(&mut self, now: u64) {
-        debug_assert_eq!(self.triggered_at, self.triggered.0.len());
-        self.now = self.now.max(now);
-        self.triggered.0.clear();
-        self.triggered_at = 0;
-        let mut triggered = std::mem::replace(&mut self.triggered, Triggered(Vec::new()));
-        self.tw
-            .bump_timers(now.min(i64::MAX as u64) as i64, &mut triggered);
-        for &arg in &triggered.0 {
-            if arg != SERVICE_TIMER_ARG {
-                self.entries[arg].as_ref().get_ref().set_triggered(true);
-            }
-        }
-        self.triggered = triggered;
-    }
-
-    /// The next timeout of the latest bump: the timer leaves the service and its payload is
-    /// returned for the scheduler to run (tw_proc_timeout, tw_bif_timer_timeout,
-    /// tw_callback_timeout). The service timer expands to every time-tree timer due at the
-    /// bump time (hlt_service_timeout).
-    pub(crate) fn next_timeout(&mut self) -> Option<(u64, TimerPayload<M>)> {
-        loop {
-            let &arg = self.triggered.0.get(self.triggered_at)?;
-            if arg != SERVICE_TIMER_ARG {
-                self.triggered_at += 1;
-                if let Some(timeout) = self.timeout(arg as u32) {
-                    return Some(timeout);
-                }
-                continue;
-            }
-            // Port of erts/emulator/beam/erl_hl_timer.c (hlt_service_timeout), OTP-29.1.1:
-            // every time-tree timer due at the bump time times out in timeout order; the
-            // service timer moves to the next one.
-            if let Some(node) = self.high_level.first_at_or_before(self.now) {
-                let index = self.high_level.node(node).head;
-                self.remove_hl_timer(index);
-                if let Some(timeout) = self.timeout(index) {
-                    return Some(timeout);
-                }
-                continue;
-            }
-            self.triggered_at += 1;
-            self.set_service_timer();
-        }
+    /// Port of erts/emulator/beam/time.c:784 (erts_bump_timers), OTP-29.1.1: every service
+    /// timeout runs from `timeout_timer` during the at-once, soon-wheel, or later-wheel walk.
+    /// The callback order and yield points are therefore the wheel's own order and boundaries.
+    pub(crate) fn bump_timers<F>(&mut self, now: u64, fire: &mut F)
+    where
+        F: FnMut(u64, TimerPayload<M>, &mut TimerWheel, &mut WheelData<M>),
+    {
+        let Self { tw, data } = self;
+        data.now = data.now.max(now);
+        let mut context = ServiceTimeoutContext { data, fire };
+        tw.bump_timers(now.min(i64::MAX as u64) as i64, &mut context);
+        data.set_service_timer(tw);
     }
 }
 
@@ -978,22 +1026,22 @@ mod tests {
             assert!(low.is_none_or(|value| value < current.key));
             assert!(high.is_none_or(|value| current.key < value));
             if current.left != NIL {
-                assert_eq!(tree.node(current.left).parent, node);
+                similar_asserts::assert_eq!(tree.node(current.left).parent, node);
             }
             if current.right != NIL {
-                assert_eq!(tree.node(current.right).parent, node);
+                similar_asserts::assert_eq!(tree.node(current.right).parent, node);
             }
             if current.red {
                 assert!(!tree.red(current.left) && !tree.red(current.right));
             }
             let left = walk(tree, current.left, low, Some(current.key));
             let right = walk(tree, current.right, Some(current.key), high);
-            assert_eq!(left, right, "black height differs at key {}", current.key);
+            similar_asserts::assert_eq!(left, right, "black height differs at key {}", current.key);
             left + usize::from(!current.red)
         }
         if tree.root != NIL {
             assert!(!tree.node(tree.root).red);
-            assert_eq!(tree.node(tree.root).parent, NIL);
+            similar_asserts::assert_eq!(tree.node(tree.root).parent, NIL);
         }
         walk(tree, tree.root, None, None);
     }
@@ -1030,12 +1078,13 @@ mod tests {
             tree.delete(found);
             validate_tree(&tree);
         }
-        assert_eq!(tree.root, NIL);
+        similar_asserts::assert_eq!(tree.root, NIL);
     }
 
     fn drain(wheel: &mut Wheel<u32>, now: u64) -> Vec<u64> {
-        wheel.bump_timers(now);
-        std::iter::from_fn(|| wheel.next_timeout().map(|(id, _)| id)).collect()
+        let mut ids = Vec::new();
+        wheel.bump_timers(now, &mut |id, _, _, _| ids.push(id));
+        ids
     }
 
     fn bump(wheel: &mut Wheel<u32>, now: u64) -> Vec<u64> {
@@ -1055,11 +1104,11 @@ mod tests {
         wheel.insert(1, 1, TimerPayload::Message(pid, 1, true));
         wheel.insert(2, 257, TimerPayload::Message(pid, 2, true));
         wheel.insert(3, 65_537, TimerPayload::Message(pid, 3, true));
-        assert_eq!(wheel.cancel(3).map(|x| x.0), Some(65_537));
-        assert_eq!(bump(&mut wheel, 1), [1]);
-        assert_eq!(wheel.remaining(2), Some(256));
-        assert_eq!(bump(&mut wheel, 256), Vec::<u64>::new());
-        assert_eq!(bump(&mut wheel, 257), [2]);
+        similar_asserts::assert_eq!(wheel.cancel(3).map(|x| x.0), Some(65_537));
+        similar_asserts::assert_eq!(bump(&mut wheel, 1), [1]);
+        similar_asserts::assert_eq!(wheel.remaining(2), Some(256));
+        similar_asserts::assert_eq!(bump(&mut wheel, 256), Vec::<u64>::new());
+        similar_asserts::assert_eq!(bump(&mut wheel, 257), [2]);
     }
 
     #[test]
@@ -1073,9 +1122,9 @@ mod tests {
 
         assert!(wheel.cancel_marked(1));
         assert!(wheel.cancel_marked(2));
-        assert_eq!(wheel.remaining(1), None);
-        assert_eq!(wheel.remaining(2), None);
-        assert_eq!(wheel.remaining(3), Some(30));
+        similar_asserts::assert_eq!(wheel.remaining(1), None);
+        similar_asserts::assert_eq!(wheel.remaining(2), None);
+        similar_asserts::assert_eq!(wheel.remaining(3), Some(30));
     }
 
     #[test]
@@ -1106,8 +1155,8 @@ mod tests {
             .bif_node_ref()
             .retain_timer_btm_reference();
 
-        assert_eq!(wheel.cancel(1).map(|timer| timer.0), Some(10));
-        assert_eq!(wheel.index_for_id(1), Some(index));
+        similar_asserts::assert_eq!(wheel.cancel(1).map(|timer| timer.0), Some(10));
+        similar_asserts::assert_eq!(wheel.index_for_id(1), Some(index));
         assert!(!wheel.cancel_marked(1));
         assert!(
             wheel.entries[index as usize]
@@ -1116,31 +1165,21 @@ mod tests {
                 .release_timer_btm_reference()
         );
         assert!(wheel.cancel_marked(1));
-        assert_eq!(wheel.index_for_id(1), None);
+        similar_asserts::assert_eq!(wheel.index_for_id(1), None);
 
         wheel.insert(2, 20, TimerPayload::Message(target, 2, false));
-        assert_eq!(wheel.index_for_id(2), Some(index));
+        similar_asserts::assert_eq!(wheel.index_for_id(2), Some(index));
     }
 
     #[test]
-    fn exit_cancellation_wins_against_a_triggered_bif_timer() {
+    fn timeout_callback_retires_the_bif_timer_before_cancel() {
         let target = Pid::new(3, 1);
         let mut wheel = Wheel::<u32>::new(0);
         wheel.insert(1, 1, TimerPayload::Message(target, 1, false));
-        wheel.bump_timers(1);
-
-        let index = wheel
-            .id_index
-            .find(1)
-            .map(|node| wheel.id_index.node(node).head)
-            .unwrap();
-        assert!(
-            wheel.entries[index as usize]
-                .as_ref()
-                .bif_node_ref()
-                .cancel()
-        );
-        assert!(wheel.next_timeout().is_none());
+        let mut fired = Vec::new();
+        wheel.bump_timers(1, &mut |id, _, _, _| fired.push(id));
+        similar_asserts::assert_eq!(fired, [1]);
+        assert!(wheel.cancel(1).is_none());
         assert!(!wheel.has_timers());
     }
 
@@ -1154,7 +1193,7 @@ mod tests {
         }
         wheel.insert(4, deadline + 5, TimerPayload::Message(pid, 4, true));
         wheel.insert(5, 50, TimerPayload::Message(pid, 5, true));
-        assert_eq!(
+        similar_asserts::assert_eq!(
             wheel
                 .entries
                 .iter()
@@ -1162,13 +1201,13 @@ mod tests {
                 .count(),
             4
         );
-        assert_eq!(wheel.cancel(2).map(|timer| timer.0), Some(deadline));
-        assert_eq!(bump(&mut wheel, 50), [5]);
+        similar_asserts::assert_eq!(wheel.cancel(2).map(|timer| timer.0), Some(deadline));
+        similar_asserts::assert_eq!(bump(&mut wheel, 50), [5]);
         assert!(wheel.check_next_timeout_time(|| 50) <= deadline);
-        assert_eq!(bump(&mut wheel, deadline - 1), Vec::<u64>::new());
-        assert_eq!(bump(&mut wheel, deadline), [1, 3]);
-        assert_eq!(wheel.remaining(4), Some(5));
-        assert_eq!(bump(&mut wheel, deadline + 5), [4]);
+        similar_asserts::assert_eq!(bump(&mut wheel, deadline - 1), Vec::<u64>::new());
+        similar_asserts::assert_eq!(bump(&mut wheel, deadline), [1, 3]);
+        similar_asserts::assert_eq!(wheel.remaining(4), Some(5));
+        similar_asserts::assert_eq!(bump(&mut wheel, deadline + 5), [4]);
         assert!(!wheel.has_timers());
         assert!(!wheel.service_timer.is_active());
     }
@@ -1185,7 +1224,7 @@ mod tests {
         assert!(ids.len() < 20_050);
         assert!(wheel.next_timeout_time() <= deadline);
         ids.extend(bump(&mut wheel, deadline));
-        assert_eq!(ids, (1..=20_050).collect::<Vec<_>>());
+        similar_asserts::assert_eq!(ids, (1..=20_050).collect::<Vec<_>>());
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c (access_btm), OTP-29.1.1: a timer whose
@@ -1196,12 +1235,11 @@ mod tests {
         let mut wheel = Wheel::<u32>::new(0);
         wheel.insert(1, 5, TimerPayload::Message(pid, 1, true));
         wheel.insert(2, 5, TimerPayload::Message(pid, 2, true));
-        wheel.bump_timers(5);
-        assert_eq!(wheel.next_timeout().map(|(id, _)| id), Some(1));
+        let mut fired = Vec::new();
+        wheel.bump_timers(5, &mut |id, _, _, _| fired.push(id));
+        similar_asserts::assert_eq!(fired, [1, 2]);
         assert!(wheel.cancel(2).is_none());
-        assert_eq!(wheel.remaining(2), None);
-        assert_eq!(wheel.next_timeout().map(|(id, _)| id), Some(2));
-        assert!(wheel.next_timeout().is_none());
+        similar_asserts::assert_eq!(wheel.remaining(2), None);
         assert!(!wheel.has_timers());
     }
 
@@ -1217,9 +1255,9 @@ mod tests {
             for id in 0..50 {
                 wheel.cancel(round * 1000 + id);
             }
-            assert_eq!(bump(&mut wheel, round * 10 + 5).len(), 50);
+            similar_asserts::assert_eq!(bump(&mut wheel, round * 10 + 5).len(), 50);
         }
-        assert_eq!(wheel.entries.len(), 100);
+        similar_asserts::assert_eq!(wheel.entries.len(), 100);
         assert!(!wheel.has_timers());
     }
 }

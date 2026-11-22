@@ -16,6 +16,31 @@ use arinsal_nif::{
 };
 use arinsal_term::Term;
 
+unsafe extern "C" {
+    #[link_name = "enif_select"]
+    fn c_enif_select(
+        env: *mut c_void,
+        event: c_int,
+        flags: c_int,
+        obj: *mut c_void,
+        pid: *const Term,
+        msg: Term,
+    ) -> c_int;
+}
+
+/// Register or cancel a descriptor in the emulator's `enif_select_x` table.
+pub(crate) fn enif_select(
+    env: *mut ErlNifEnv,
+    event: c_int,
+    flags: c_int,
+    obj: *mut c_void,
+    pid: *const Term,
+    msg: Term,
+) -> c_int {
+    // SAFETY: the VM exports the OTP C ABI symbol and the NIF API pointer arguments are live.
+    unsafe { c_enif_select(env.cast(), event, flags, obj, pid, msg) }
+}
+
 /// `enum TTYState`.
 // Port of erts/emulator/nifs/common/prim_tty_nif.c:92-96, OTP-29.1.1.
 #[repr(C)]
@@ -208,7 +233,7 @@ pub(crate) extern "C" fn tty_monitor_down(
         }
     }
     if pid == tty.reader {
-        arinsal_nif::enif_select(
+        enif_select(
             env,
             tty.ifd,
             arinsal_nif::ERL_NIF_SELECT_STOP,

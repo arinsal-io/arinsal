@@ -140,7 +140,11 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use timer::{BifTimerOwner, BifTimerTree, CanceledTimer, TimerPayload, Wheel};
+use timer::{
+    BifTimerOwner, BifTimerTree, CanceledTimer, TimerPayload, Wheel, with_scheduler_timer_service,
+};
+
+type TimerInsert<'a, M> = dyn FnMut(usize, u64, TimerPayload<M>) + 'a;
 
 /// The scheduler pollset of `erl_check_io.c` (`ERTS_POLL_USE_SCHEDULER_POLLING`): frequently
 /// re-enabled read descriptors are polled by the schedulers themselves.
@@ -957,11 +961,6 @@ pub enum Signal<M: SignalMessage> {
     /// Monitor request carrying its target half as the signal node.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor), OTP-29.1.1.
     Monitor { half: M::MonitorHalf },
-    /// A distributed spawn reply activates the caller's origin monitor.
-    MonitorOrigin {
-        reference: u64,
-        shared: arinsal_alloc::typed::FixAllocArc<M::MonitorData>,
-    },
     /// Opaque monitor request, used for NIF resources without a process monitor allocation.
     MonitorOpaque {
         reference: u64,
@@ -1286,7 +1285,9 @@ impl<M: SignalMessage> InSignal for Event<M> {
     fn is_message(&self) -> bool {
         match &self.payload {
             Payload::Message(message) => !message.is_altact_msg(),
-            Payload::Signal(_) | Payload::Timer { .. } => false,
+            // OTP queues timer expirations as ErtsMessage values through erts_queue_message.
+            Payload::Timer { .. } => true,
+            Payload::Signal(_) => false,
         }
     }
 }
@@ -2102,6 +2103,27 @@ impl<M> SpawnedProcess<M> {
         })
     }
 
+    /// Change the tracer references of the not yet scheduled child and publish its summary
+    /// word, under the locks the creator holds on it. erl_create_process writes
+    /// `p->common.tracee` of the process it still holds with ERTS_PROC_LOCKS_ALL; looking the
+    /// pid up with `erts_pid2proc_opt` would wait for the main lock the creator itself holds.
+    /// `None` when the task type is not `T`.
+    // Port of erts/emulator/beam/erl_process.c:12666-12719 (erl_create_process: new_tracer_ref,
+    // erts_tracer_update on the new process) and erl_trace.c (erts_sum_all_trace_flags),
+    // OTP-29.1.1.
+    pub fn erts_change_tracee<T: Task<Message = M>, R>(
+        &mut self,
+        sensitive: u32,
+        change: impl FnOnce(&mut Vec<ErtsTracerRef<M::Tracer>>) -> R,
+    ) -> Option<R>
+    where
+        M: SignalMessage,
+    {
+        self.process.with_typed(|process: &ProcRef<T>| {
+            process_lock::change_tracee(&process.shared, sensitive, change)
+        })
+    }
+
     /// The typed process with its main lock released: `erts_proc_unlock(p, locks)` before
     /// `schedule_process(p, state, 0)`.
     fn unlock<T: Task<Message = M>>(mut self) -> Option<ProcRef<T>> {
@@ -2329,10 +2351,10 @@ impl<M: SignalMessage> std::fmt::Debug for SignalProbe<M> {
 /// Process-local words `erts_continue_exit_process` tests before taking a global table lock.
 ///
 /// Low 16 bits are "this process has the resource" (`p->reg`, `F_USING_DB`, `p->bif_timers`,
-/// trace flags, …). High 16 bits are "exit has finished that resource", so a late registration
+/// …). High 16 bits are "exit has finished that resource", so a late registration
 /// can see the process is already gone and roll back. Port of erl_process.c:14301 (`bif_timers`),
 /// 14362 (`F_USING_DB`), 14424 (`p->common.u.alive.reg`), 14215 (code-permission xstate) and
-/// erl_process.c:13221 (`ERTS_P_ALL_TRACE_FLAGS`), OTP-29.1.1.
+/// OTP-29.1.1. Trace flags are not here: exit reads `ERTS_P_ALL_TRACE_FLAGS` (erl_ptab.h).
 pub mod proc_flags {
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -2344,7 +2366,6 @@ pub mod proc_flags {
     pub const SYS_MON: u32 = 1 << 5;
     pub const NODE_MON: u32 = 1 << 6;
     pub const REG: u32 = 1 << 7;
-    pub const TRACE: u32 = 1 << 8;
     pub const OWNED_TIMERS: u32 = 1 << 11;
     pub const ALL: u32 = (1 << 12) - 1;
     const DONE_SHIFT: u32 = 16;
@@ -3528,7 +3549,7 @@ fn queue_index(priority: usize) -> usize {
 /// `esdp->timer_service` with `esdp->timer_wheel`: owned by its scheduler; other threads reach
 /// it only through misc aux work (bif_timer_access_request) and its canceled-timer queue.
 // Port of erts/emulator/beam/erl_hl_timer.c (ErtsHLTimerService), OTP-29.1.1.
-struct TimerService<M: SignalMessage> {
+pub(crate) struct TimerService<M: SignalMessage> {
     wheel: Wheel<M>,
     /// `srv->canceled_queue`: timers other threads cancelled, removed by the owner in its
     /// ERTS_SSI_AUX_WORK_CNCLD_TMRS aux work.
@@ -4867,12 +4888,20 @@ impl<T: Task> Inner<T> {
     /// The aux work timer expired on scheduler `worker`: set each thread's requested flags,
     /// then run again unless nobody asks any more.
     // Port of erts/emulator/beam/erl_process.c:2851 (aux_work_timeout), OTP-29.1.1.
-    fn aux_work_timeout(&self, worker: usize) {
+    fn aux_work_timeout(
+        &self,
+        worker: usize,
+        timer_insert: Option<&mut TimerInsert<'_, T::Message>>,
+    ) {
         for (tid, type_) in aux_work_tmo::aux_work_timeout_types(self.ssi.len()) {
             self.set_aux_work_flags_wakeup_tid(tid, type_);
         }
         if aux_work_tmo::aux_work_timeout_rearm() {
-            self.start_aux_work_timer(worker);
+            if let Some(insert) = timer_insert {
+                insert(worker, 1000, TimerPayload::AuxWorkTimeout);
+            } else {
+                self.start_aux_work_timer(worker);
+            }
         }
     }
 
@@ -4893,14 +4922,12 @@ impl<T: Task> Inner<T> {
     // the owner removes the timers other threads cancelled from its wheel.
     fn handle_canceled_timers(&self, tid: usize) {
         self.unset_aux_work_flags_tid(tid, ssi_aux_work_flags::ERTS_SSI_AUX_WORK_CNCLD_TMRS);
-        let Some(service) = self.owner_timer_service(tid - 1) else {
-            return;
-        };
-        let mut service = service.borrow_mut();
-        let queue = Arc::clone(&service.canceled);
-        while let Some(canceled) = queue.pop() {
-            service.wheel.cancel_marked(canceled.id);
-        }
+        self.with_owner_timer_service(tid - 1, |service| {
+            let queue = Arc::clone(&service.canceled);
+            while let Some(canceled) = queue.pop() {
+                service.wheel.cancel_marked(canceled.id);
+            }
+        });
     }
 
     // Port of erl_process.c:2141 (handle_delayed_dealloc), OTP-29.1.1.
@@ -5805,11 +5832,18 @@ impl<T: Task> Inner<T> {
     /// runtime.
     // Port of erts/emulator/beam/erl_hl_timer.c (the owner reaches its wheel through
     // `erts_get_scheduler_data()->timer_wheel`), OTP-29.1.1.
-    fn owner_timer_service(&self, worker: usize) -> Option<Rc<RefCell<TimerService<T::Message>>>> {
+    fn with_owner_timer_service<R>(
+        &self,
+        worker: usize,
+        f: impl FnOnce(&mut TimerService<T::Message>) -> R,
+    ) -> Option<R> {
         erts_get_scheduler_data::<T, _>(|esdp| {
-            (esdp.worker == Some(worker) && std::ptr::eq(Arc::as_ptr(&esdp.run_queue), self))
-                .then(|| esdp.timer_wheel.clone())
-                .flatten()
+            if esdp.worker != Some(worker) || !std::ptr::eq(Arc::as_ptr(&esdp.run_queue), self) {
+                return None;
+            }
+            esdp.timer_wheel
+                .as_ref()
+                .map(|service| with_scheduler_timer_service(service, f))
         })
         .flatten()
     }
@@ -6151,10 +6185,13 @@ impl<T: Task> Inner<T> {
     // the owner removes the timer at once (cancel_tw_timer); any other thread queues it on the
     // owner's canceled-timer queue (queue_canceled_timer).
     fn continue_cancel_ptimer(&self, worker: usize, id: u64) {
-        if let Some(service) = self.owner_timer_service(worker) {
-            let mut service = service.borrow_mut();
-            service.wheel.cancel_at(id, self.clock.time_left_now_ms());
-        } else if let Some(queue) = self.canceled_timers.get(worker) {
+        if self
+            .with_owner_timer_service(worker, |service| {
+                service.wheel.cancel_at(id, self.clock.time_left_now_ms());
+            })
+            .is_none()
+            && let Some(queue) = self.canceled_timers.get(worker)
+        {
             queue.push(CanceledTimer { id });
             self.erts_notify_canceled_timer(worker + 1);
         }
@@ -6163,7 +6200,9 @@ impl<T: Task> Inner<T> {
     /// The receive timer `expected` fired: mark the process timed out, and schedule it if it
     /// waits. A running or runnable process sees the mark when it next waits or is scheduled
     /// in.
-    // Port of erts/emulator/beam/erl_hl_timer.c:692-706 (proc_timeout_common), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_hl_timer.c:692-706 (proc_timeout_common), OTP-29.1.1:
+    // take MSG_RECEIVE around the state read so wait cannot clear ACTIVE between the timeout
+    // check and the timeout callback's wake decision.
     fn proc_timeout(
         &self,
         process: ProcRef<T>,
@@ -6181,8 +6220,13 @@ impl<T: Task> Inner<T> {
         {
             return;
         }
+        process.shared.input.take_receive_lock();
+        let state = process.shared.input.state().load(Ordering::Acquire);
+        process.shared.input.release_receive_lock();
         let prio = process.priority().index();
-        if let Some(kind) = process.run_state().wake(None, prio) {
+        if state & (psflg::ACTIVE | psflg::EXITING) == 0
+            && let Some(kind) = process.run_state().wake(None, prio)
+        {
             before_wake();
             self.place_runnable(Scheduled::at_prio(&process, kind, prio), local);
         }
@@ -6211,29 +6255,40 @@ impl<T: Task> Inner<T> {
     // (erts_bump_timers), OTP-29.1.1.
     fn poll_timers_with(
         &self,
-        service: &RefCell<TimerService<T::Message>>,
+        service: &UnsafeCell<TimerService<T::Message>>,
         local: &Local<T>,
         force: bool,
         before_bump: &mut dyn FnMut(),
     ) {
         let now = self.scheduler_time(local, force);
-        if now < service.borrow().wheel.next_timeout_time() {
+        if now < with_scheduler_timer_service(service, |service| service.wheel.next_timeout_time())
+        {
             return;
         }
         before_bump();
-        service.borrow_mut().wheel.bump_timers(now);
-        loop {
-            let timeout = service.borrow_mut().wheel.next_timeout();
-            let Some((id, payload)) = timeout else {
-                break;
-            };
-            self.fire_timer(local.worker_id, id, payload, Some(local));
-        }
+        with_scheduler_timer_service(service, |service| {
+            service
+                .wheel
+                .bump_timers(now, &mut |id, payload, tw, data| {
+                    let mut timer_insert = |_worker, ms, payload| {
+                        let id = self.next_timer.fetch_add(1, Ordering::Relaxed);
+                        let deadline = self.clock.timer_position(ms).1;
+                        data.insert_on(tw, id, deadline, payload);
+                    };
+                    self.fire_timer(
+                        local.worker_id,
+                        id,
+                        payload,
+                        Some(local),
+                        Some(&mut timer_insert),
+                    );
+                });
+        });
     }
 
     fn poll_timers(
         &self,
-        service: &RefCell<TimerService<T::Message>>,
+        service: &UnsafeCell<TimerService<T::Message>>,
         local: &Local<T>,
         force: bool,
     ) {
@@ -6249,25 +6304,32 @@ impl<T: Task> Inner<T> {
     where
         F: FnOnce(&Inner<T>, &mut Wheel<T::Message>) + Send + 'static,
     {
-        if let Some(service) = self.owner_timer_service(worker) {
-            let mut service = service.borrow_mut();
-            access(self, &mut service.wheel);
+        let mut access = Some(access);
+        if self
+            .with_owner_timer_service(worker, |service| {
+                access.take().expect("local timer access runs once")(self, &mut service.wheel)
+            })
+            .is_some()
+        {
             return;
         }
         // erts sid convention: scheduler `worker` is sid `worker + 1`; sid 0 is the aux thread.
         self.erts_schedule_misc_aux_work(worker + 1, move |_| {
-            bif_timer_access_request::<T, F>(access)
+            bif_timer_access_request::<T, F>(
+                access.expect("remote timer access is not consumed locally"),
+            )
         });
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c (bif_timer_timeout), OTP-29.1.1: the
     // scheduler removes timer links before publishing the prepared message to the receiver.
-    fn fire_timer(
-        &self,
+    fn fire_timer<'a>(
+        &'a self,
         worker: usize,
         id: u64,
         event: TimerPayload<T::Message>,
-        local: Option<&Local<T>>,
+        local: Option<&'a Local<T>>,
+        timer_insert: Option<&'a mut TimerInsert<'a, T::Message>>,
     ) {
         match event {
             TimerPayload::Message(pid, message, wrapped) => {
@@ -6288,11 +6350,12 @@ impl<T: Task> Inner<T> {
                     pid,
                     worker,
                     local,
+                    timer_insert,
                 };
                 callback(&mut ctx);
             }
             TimerPayload::Port(callback) => callback(),
-            TimerPayload::AuxWorkTimeout => self.aux_work_timeout(worker),
+            TimerPayload::AuxWorkTimeout => self.aux_work_timeout(worker, timer_insert),
             TimerPayload::ResolvedMessage(resolve, message, wrapped) => {
                 if let Some(pid) = resolve() {
                     let payload = if wrapped {
@@ -6356,7 +6419,7 @@ impl<T: Task> Inner<T> {
             .filter(|worker| *worker < wheels)
             .unwrap_or(id as usize % wheels);
         if ms == 0 {
-            self.fire_timer(worker, id, TimerPayload::Port(callback), None);
+            self.fire_timer(worker, id, TimerPayload::Port(callback), None, None);
             return Ok(TimerRef { worker, id });
         }
         self.insert_timer(worker, id, TimerPayload::Port(callback), ms)
@@ -6392,7 +6455,7 @@ impl<T: Task> Inner<T> {
             .unwrap_or(fallback);
         let id = forced.map_or_else(|| self.next_timer.fetch_add(1, Ordering::Relaxed), |f| f.id);
         if ms == 0 {
-            self.fire_timer(worker, id, payload, local);
+            self.fire_timer(worker, id, payload, local, None);
             return Ok(TimerRef { worker, id });
         }
         self.insert_timer(worker, id, payload, ms)
@@ -6476,18 +6539,19 @@ impl<T: Task> Inner<T> {
     // Port of erts/emulator/beam/erl_hl_timer.c:2237 (access_bif_timer -> access_sched_local_btm
     // when `sid == esdp->no`), OTP-29.1.1.
     fn try_access_timer_local(&self, reference: TimerRef, cancel: bool) -> Option<Option<u64>> {
-        let service = self.owner_timer_service(reference.worker)?;
-        self.try_access_timer_service(&service, reference, cancel)
+        self.with_owner_timer_service(reference.worker, |service| {
+            self.try_access_timer_service(service, reference, cancel)
+        })
+        .flatten()
     }
 
     fn try_access_timer_service(
         &self,
-        service: &RefCell<TimerService<T::Message>>,
+        service: &mut TimerService<T::Message>,
         reference: TimerRef,
         cancel: bool,
     ) -> Option<Option<u64>> {
         let now = self.clock.time_left_now_ms();
-        let mut service = service.borrow_mut();
         Some(if cancel {
             let canceled = service.wheel.cancel_at(reference.id, now);
             canceled.map(|(remaining, _)| remaining)
@@ -6521,8 +6585,7 @@ where
             .as_ref()
             .expect("misc aux work runs on a normal scheduler");
         let rq = &*esdp.run_queue;
-        let mut service = service.borrow_mut();
-        access(rq, &mut service.wheel);
+        with_scheduler_timer_service(service, |service| access(rq, &mut service.wheel));
     })
     .expect("misc aux work runs on a scheduler thread");
 }
@@ -6748,17 +6811,22 @@ struct CallbackCtx<'a, T: Task> {
     pid: Pid,
     worker: usize,
     local: Option<&'a Local<T>>,
+    timer_insert: Option<&'a mut TimerInsert<'a, T::Message>>,
 }
 
 impl<T: Task> TimerCallbackCtx<T::Message> for CallbackCtx<'_, T> {
     fn start_timer_callback(&mut self, ms: u64, callback: TimerCallback<T::Message>) {
-        let _ = self.inner.start_timer(
-            self.pid,
-            ms,
-            TimerPayload::Callback(self.pid, callback),
-            self.local,
-            Some(self.worker),
-        );
+        if let Some(insert) = self.timer_insert.as_deref_mut() {
+            insert(self.worker, ms, TimerPayload::Callback(self.pid, callback));
+        } else {
+            let _ = self.inner.start_timer(
+                self.pid,
+                ms,
+                TimerPayload::Callback(self.pid, callback),
+                self.local,
+                Some(self.worker),
+            );
+        }
     }
     fn send(&mut self, msg: T::Message) {
         let _ = self
@@ -6835,9 +6903,10 @@ pub struct ErtsSchedulerData<T: Task> {
     virtual_reds: Cell<u32>,
     /// `sched_wall_time.enabled`.
     wall_enabled: Cell<bool>,
-    /// `timer_wheel` of a normal scheduler, shared with its `local` state; `None` on a dirty
-    /// scheduler.
-    timer_wheel: Option<Rc<RefCell<TimerService<T::Message>>>>,
+    /// `timer_wheel` owned by this normal scheduler; `None` on a dirty scheduler. Its raw
+    /// access is confined to `timer::raw`, and timeout callbacks re-enter through the wheel
+    /// pointer supplied by `erts_bump_timers`.
+    timer_wheel: Option<UnsafeCell<TimerService<T::Message>>>,
     /// `next_tmo_ref`, `timer_service` and `aux_work_data` of a normal
     /// scheduler: its local state, which this thread's signal sends also reach
     /// (`WorkerSender`). `None` on a dirty scheduler.
@@ -7293,11 +7362,12 @@ impl<T: Task> RunCtx<'_, T> {
         if self.esdp.worker != Some(reference.worker) {
             return None;
         }
-        self.esdp.run_queue.try_access_timer_service(
-            self.esdp.timer_wheel.as_ref()?,
-            reference,
-            cancel,
-        )
+        let service = self.esdp.timer_wheel.as_ref()?;
+        with_scheduler_timer_service(service, |service| {
+            self.esdp
+                .run_queue
+                .try_access_timer_service(service, reference, cancel)
+        })
     }
 
     /// Schedule a timer whose registered process name is resolved when it expires.
@@ -7720,6 +7790,17 @@ impl<T: Task> RunCtx<'_, T> {
         signal: Signal<T::Message>,
     ) -> Result<(), SignalSendError<T::Message>> {
         let node = event_node(self.proc.pid(), Payload::Signal(signal));
+        proc_queue_signal(&self.esdp.run_queue, Some(self.esdp), to, node)
+            .map_err(SignalSendError::from_delivery)
+    }
+    /// Queue a control signal that is already its own queue node, as
+    /// `erts_proc_sig_send_monitor` hands the `ErtsMonitor` itself to `proc_queue_signal`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor), OTP-29.1.1.
+    pub fn signal_node(
+        &mut self,
+        to: Pid,
+        node: OwnedSignal<Event<T::Message>>,
+    ) -> Result<(), SignalSendError<T::Message>> {
         proc_queue_signal(&self.esdp.run_queue, Some(self.esdp), to, node)
             .map_err(SignalSendError::from_delivery)
     }
@@ -8315,10 +8396,10 @@ pub fn erts_cancel_bif_timers<T: Task>(
                 let last_reference = node.as_ref().get_ref().release_timer_btm_reference();
                 if canceled || last_reference {
                     if esdp.worker == Some(worker) {
-                        let service = rq
-                            .owner_timer_service(worker)
-                            .expect("the current scheduler owns its timer service");
-                        service.borrow_mut().wheel.cancel_marked(id);
+                        rq.with_owner_timer_service(worker, |service| {
+                            service.wheel.cancel_marked(id)
+                        })
+                        .expect("the current scheduler owns its timer service");
                     } else {
                         rq.canceled_timers[worker].push(CanceledTimer { id });
                         rq.erts_notify_canceled_timer(worker + 1);
@@ -10267,24 +10348,23 @@ impl<T: Task> Scheduler<T> {
         let (reply, receiver) = mpsc::channel();
         let mut pending = 0;
         for worker in 0..workers {
-            if let Some(service) = self.inner.owner_timer_service(worker) {
-                results.extend(
-                    service
-                        .borrow()
-                        .wheel
-                        .bif_timer_messages()
-                        .into_iter()
-                        .map(&*f),
-                );
+            if let Some(found) = self.inner.with_owner_timer_service(worker, |service| {
+                service
+                    .wheel
+                    .bif_timer_messages()
+                    .into_iter()
+                    .map(&*f)
+                    .collect::<Vec<_>>()
+            }) {
+                results.extend(found);
             } else {
                 let f = Arc::clone(&f);
                 let reply = reply.clone();
                 let inner = Arc::clone(&self.inner);
                 self.inner
                     .erts_schedule_misc_aux_work(worker + 1, move |running| {
-                        let found = inner.owner_timer_service(running).map(|service| {
+                        let found = inner.with_owner_timer_service(running, |service| {
                             service
-                                .borrow()
                                 .wheel
                                 .bif_timer_messages()
                                 .into_iter()
@@ -10308,9 +10388,9 @@ impl<T: Task> Scheduler<T> {
 
     /// The number of BIF timers on the wheel of `worker`, read from that scheduler's thread.
     pub fn bif_timer_count(&self, worker: usize) -> usize {
-        self.inner.owner_timer_service(worker).map_or(0, |service| {
-            service.borrow().wheel.bif_timer_messages().len()
-        })
+        self.inner
+            .with_owner_timer_service(worker, |service| service.wheel.bif_timer_messages().len())
+            .unwrap_or(0)
     }
 
     /// [`TimerRef`] access without a request when this thread owns the wheel; see
@@ -10823,9 +10903,11 @@ mod proc_timer_cancel_tests {
                     esdp,
                     crate::receive_timeout_pos(60_000),
                 );
-                let armed = wheel.borrow().wheel.has_timers();
+                let armed =
+                    with_scheduler_timer_service(wheel, |service| service.wheel.has_timers());
                 crate::erts_cancel_proc_timer::<Self>(ctx.receive_timer());
-                let left = wheel.borrow().wheel.has_timers();
+                let left =
+                    with_scheduler_timer_service(wheel, |service| service.wheel.has_timers());
                 let _ = this.result.send((armed, left));
                 let _ = ctx.clear_active_unless_queued();
             });
@@ -10885,7 +10967,8 @@ mod proc_timer_cancel_tests {
                         crate::receive_timeout_pos(60_000),
                     );
                 }
-                let armed = wheel.borrow().wheel.has_timers();
+                let armed =
+                    with_scheduler_timer_service(wheel, |service| service.wheel.has_timers());
                 crate::erts_cancel_proc_timer::<Self>(ctx.receive_timer());
                 let _ = this.result.send(armed);
                 let _ = ctx.clear_active_unless_queued();
@@ -11653,12 +11736,13 @@ fn check_canceled_queue<T: Task>(esdp: &ErtsSchedulerData<T>) {
         return;
     };
     let inner = &esdp.run_queue;
-    let mut service = service.borrow_mut();
-    let queue = Arc::clone(&service.canceled);
     let now = inner.clock.time_left_now_ms();
-    while let Some(canceled) = queue.pop() {
-        service.wheel.cancel_at(canceled.id, now);
-    }
+    with_scheduler_timer_service(service, |service| {
+        let queue = Arc::clone(&service.canceled);
+        while let Some(canceled) = queue.pop() {
+            service.wheel.cancel_at(canceled.id, now);
+        }
+    });
 }
 
 /// `erts_set_proc_timer_term(c_p, tmo)` as `wait_timeout` reaches it: set the receive timer
@@ -11688,10 +11772,11 @@ pub fn erts_set_proc_timer_term<T: Task>(
     if let (Some(worker), Some(service)) = (esdp.worker, esdp.timer_wheel.as_ref()) {
         timer.worker.store(worker, Ordering::Relaxed);
         timer.word.store(id, Ordering::Release);
-        service
-            .borrow_mut()
-            .wheel
-            .insert(id, timeout_pos, TimerPayload::Wake(pid));
+        with_scheduler_timer_service(service, |service| {
+            service
+                .wheel
+                .insert(id, timeout_pos, TimerPayload::Wake(pid));
+        });
         return;
     }
     // A dirty scheduler has no timer wheel: the timer is created on a normal scheduler's
@@ -12608,7 +12693,7 @@ fn check_activities_to_run<T: Task>(
     let spin_count = esdp.ssi_spin_count;
     let timer_service = esdp
         .timer_wheel
-        .as_deref()
+        .as_ref()
         .expect("a normal scheduler has its timer wheel");
     // `rq->mtx` of this scheduler: held from the enqueue of the slice that just ended up to the
     // dequeue, given up where erts calls erts_runq_unlock, released by every return.
@@ -12702,15 +12787,14 @@ fn check_activities_to_run<T: Task>(
             ssi::sched_wait_clear(ssi, ssi.flags.load(Ordering::Acquire));
             return None;
         }
-        let deadline = {
-            let mut service = timer_service.borrow_mut();
+        let deadline = with_scheduler_timer_service(timer_service, |service| {
             service.wheel.has_timers().then(|| {
                 let next = service
                     .wheel
                     .check_next_timeout_time(|| inner.clock.now_ms());
                 Instant::now() + Duration::from_nanos(inner.clock.ns_until_pos(next))
             })
-        };
+        });
         local.set_wall_enabled(false);
         inner.balance.rqs[id].set_executing(false);
         let flgs = scheduler_wait_sleep(inner, id, local, 0, deadline, false, &mut 0);
@@ -12981,15 +13065,14 @@ fn check_activities_to_run<T: Task>(
             }
             // Port of erts/emulator/beam/erl_process.c:3404 (scheduler_wait: sleep until the
             // next timeout, erts_check_next_timeout_time), OTP-29.1.1.
-            let deadline = {
-                let mut service = timer_service.borrow_mut();
+            let deadline = with_scheduler_timer_service(timer_service, |service| {
                 service.wheel.has_timers().then(|| {
                     let next = service
                         .wheel
                         .check_next_timeout_time(|| inner.clock.now_ms());
                     Instant::now() + Duration::from_nanos(inner.clock.ns_until_pos(next))
                 })
-            };
+            });
             scheduler_wait_sleep(inner, id, local, spincount, deadline, true, fcalls)
         };
         // erl_process.c:3592-3605.
@@ -13027,7 +13110,7 @@ fn suspend_scheduler<T: Task>(
     esdp: &ErtsSchedulerData<T>,
     local: &Local<T>,
     managed_thread: &thr_progress::ManagedThread,
-    timer_service: &RefCell<TimerService<T::Message>>,
+    timer_service: &UnsafeCell<TimerService<T::Message>>,
     rq: &mut run_queue::RqHold<'_, T>,
 ) {
     let inner = &esdp.run_queue;
@@ -13069,6 +13152,13 @@ fn suspend_scheduler<T: Task>(
             local.set_msacc_state(MsaccState::Aux);
             inner.handle_aux_work(&esdp.aux_work_data, managed_thread, Some(local), true);
             local.set_msacc_state(MsaccState::Other);
+            // Port of erts/emulator/beam/erl_process.c:8016-8017 (suspend_scheduler: `if
+            // (aux_work && erts_thr_progress_update(tpd)) erts_thr_progress_leader_update(tpd)`),
+            // OTP-29.1.1: aux work left waits for thread progress, which this scheduler, active
+            // while it handles aux work, has to confirm; otherwise no later op ever runs.
+            if ssi.aux_work.load(Ordering::Acquire) != 0 {
+                thr_progress::scheduler_progress(managed_thread, rq);
+            }
         }
         if evacuate {
             inner.evacuate_offline_local(local);
@@ -13077,15 +13167,14 @@ fn suspend_scheduler<T: Task>(
             ssi.aux_work.load(Ordering::Acquire) != 0 || !inner.misc_aux_work[id + 1].is_empty();
         if !aux_work {
             // erts_check_next_timeout_time: sleep until the next timer of this scheduler.
-            let timeout_time = {
-                let mut service = timer_service.borrow_mut();
+            let timeout_time = with_scheduler_timer_service(timer_service, |service| {
                 service.wheel.has_timers().then(|| {
                     let next = service
                         .wheel
                         .check_next_timeout_time(|| inner.clock.now_ms());
                     Instant::now() + Duration::from_nanos(inner.clock.ns_until_pos(next))
                 })
-            };
+            });
             thr_progress::scheduler_prepare_wait();
             local.set_msacc_state(MsaccState::Sleep);
             ssi::suspend_scheduler_sleep(ssi, timeout_time);
@@ -13200,10 +13289,10 @@ fn worker_loop<T: Task>(inner: Arc<Inner<T>>, id: usize, local: Local<T>) {
     let managed_thread = thr_progress::register_managed_thread(&inner.progress, id);
     // Port of erts/emulator/beam/erl_process.c (sched_thread_func: erts_sched_init_time_sup
     // creates the timer wheel and the timer service on the scheduler thread), OTP-29.1.1.
-    let timer_wheel = Rc::new(RefCell::new(TimerService {
+    let timer_wheel = UnsafeCell::new(TimerService {
         wheel: Wheel::new(inner.clock.now_ms()).for_worker(id),
         canceled: Arc::clone(&inner.canceled_timers[id]),
-    }));
+    });
     let local_cell = Rc::new(local);
     native_sender::install(Rc::new(WorkerSender {
         inner: Arc::clone(&inner),

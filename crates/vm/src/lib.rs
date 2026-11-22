@@ -78,6 +78,11 @@ pub use bif_table::has_function as bif_table_has_function;
 pub use calls::call_bif;
 pub use native_bridge::install_crash_dump;
 pub use natives::implemented_natives;
+
+/// Retain the emulator's NIF C ABI exports for dynamic NIF symbol resolution.
+pub fn ensure_nif_exports() {
+    natives::erl_nif::retain_exports();
+}
 mod stacktrace;
 
 use arinsal_beam::BeamFile;

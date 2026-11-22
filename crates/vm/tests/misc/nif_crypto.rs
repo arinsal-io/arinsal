@@ -1,5 +1,3 @@
-mod support;
-
 use arinsal_etf::OwnedTerm;
 use arinsal_nif::{LoadInfo, load_nif};
 use arinsal_term::{ProcessHeap, Term, TermBuilder, VecHeap, global_atoms, to_owned};

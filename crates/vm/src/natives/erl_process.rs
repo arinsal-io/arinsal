@@ -346,7 +346,10 @@ pub(crate) fn erl_create_process(
         return Err(CreateError::SystemLimit);
     }
     let monitor_id = so.monitor.as_ref().and(monitor_id);
-    let UnscheduledChild { spawned, seq_spawn } = create_child(
+    let UnscheduledChild {
+        mut spawned,
+        seq_spawn,
+    } = create_child(
         parent,
         parent_pid,
         (module, function, args),
@@ -356,7 +359,15 @@ pub(crate) fn erl_create_process(
     )?;
     let pid = spawned.pid();
     let pid_term = pid.to_term().ok_or(CreateError::SystemLimit)?;
-    crate::trace::erl_create_process_tracer_refs(parent, parent_pid, pid, so.link);
+    with_sched(parent, reg, |_, parent, ctx| {
+        crate::trace::erl_create_process_tracer_refs(
+            parent,
+            ctx,
+            &mut spawned,
+            parent_pid,
+            so.link,
+        );
+    })?;
     if crate::trace::spawn_interested(parent, parent_pid, pid) {
         trace_spawn(parent, reg, pid, (module, function, args), so.link)?;
     }

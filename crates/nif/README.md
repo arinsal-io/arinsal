@@ -4,6 +4,6 @@
 
 The final executable must link `arinsal-nif`, call `ensure_exports()`, and export its symbols (`-Wl,-export_dynamic` on macOS, `-rdynamic` on Linux). `arinsal-cli` does this. The crate's integration test executables also export symbols and serve as standalone NIF hosts.
 
-`ErlNifEnv::bound` uses the caller's heap; `enif_alloc_env` owns an independent heap. Resource terms and resource-backed binaries retain their native owner through copying and garbage collection. `VmHooks` supplies delivery, name lookup, process monitoring, and reactor registration when the VM connects those services. Without VM hooks, `enif_send` records copies in `take_test_messages()`, monitor registration reports no live monitor, and selection reports `ERL_NIF_SELECT_NOTSUP`.
+`ErlNifEnv::bound` uses the caller's heap; `enif_alloc_env` owns an independent heap. Resource terms and resource-backed binaries retain their native owner through copying and garbage collection. VM-dependent NIF calls are exported by the VM executable and resolve process, port, and poll operations directly there, as OTP exports `enif_*` from the emulator executable.
 
 `enif_schedule_nif` invokes the scheduled callback immediately on the calling thread. Dirty flags are accepted but no dirty scheduler is present. I/O queues currently coalesce segments. Formatting supports common `printf` specifiers and `%T`; the complete erts formatter grammar is not implemented. The differential C test covers the supported paths and uses the same NIF in OTP and Arinsal.

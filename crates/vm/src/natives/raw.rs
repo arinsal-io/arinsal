@@ -6,6 +6,23 @@
 use arinsal_term::Term;
 use num_bigint::BigInt;
 
+/// Read an Erlang term pointer passed through the NIF C ABI.
+pub(crate) fn nif_term(term: *const Term) -> Option<Term> {
+    if term.is_null() {
+        return None;
+    }
+    // SAFETY: the NIF API requires its pid and port arguments to remain readable for the call.
+    Some(unsafe { *term })
+}
+
+/// Write an Erlang term through a NIF C ABI output pointer.
+pub(crate) fn put_nif_term(out: *mut Term, value: Term) {
+    if !out.is_null() {
+        // SAFETY: the NIF API requires a non-null output pointer to be writable for the call.
+        unsafe { *out = value };
+    }
+}
+
 /// Copy the first `N` terms and the arity of a live tuple.
 pub(crate) fn tuple_prefix<const N: usize>(term: Term) -> Option<(usize, [Term; N])> {
     // SAFETY: callers pass a BIF argument rooted in the running process heap, which stays live

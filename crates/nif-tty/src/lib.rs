@@ -484,7 +484,7 @@ extern "C" fn tty_select_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term
     let Some(tty) = raw::tty_mut(rt(), handle) else {
         return arinsal_nif::enif_make_badarg(env);
     };
-    arinsal_nif::enif_select(
+    raw::enif_select(
         env,
         tty.ifd,
         ERL_NIF_SELECT_READ,
@@ -592,7 +592,7 @@ extern "C" fn tty_read_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) 
             0
         }
     };
-    arinsal_nif::enif_select(
+    raw::enif_select(
         env,
         tty.ifd,
         ERL_NIF_SELECT_READ,

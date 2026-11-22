@@ -53,15 +53,4 @@ fn main() {
         .include(installed)
         .file("shim.c")
         .compile("arinsal_nif_shim");
-    match env::var("CARGO_CFG_TARGET_OS").as_deref() {
-        Ok("macos") => {
-            println!("cargo:rustc-link-arg-examples=-Wl,-export_dynamic");
-            println!("cargo:rustc-link-arg-tests=-Wl,-export_dynamic");
-        }
-        Ok("linux") => {
-            println!("cargo:rustc-link-arg-examples=-rdynamic");
-            println!("cargo:rustc-link-arg-tests=-rdynamic");
-        }
-        _ => {}
-    }
 }

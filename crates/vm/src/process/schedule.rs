@@ -93,7 +93,7 @@ impl Task for Process {
             let exiting = process.has_exit_cont();
             if process.runtime.is_some()
                 && !process.dirty_exiting()
-                && (exiting || ctx.exit_flags().load(Ordering::Acquire) & proc_flags::TRACE != 0)
+                && (exiting || ctx.erts_trace_flags() != 0)
             {
                 Process::trace_schedule_in(process, ctx, exiting);
             }
@@ -239,7 +239,7 @@ impl Task for Process {
                 && ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::FREE == 0
             {
                 let exiting = process.has_exit_cont();
-                if exiting || ctx.exit_flags().load(Ordering::Acquire) & proc_flags::TRACE != 0 {
+                if exiting || ctx.erts_trace_flags() != 0 {
                     Process::trace_schedule_out(process, ctx, exiting);
                 }
             }

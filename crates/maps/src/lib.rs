@@ -1362,6 +1362,8 @@ fn put_grow_to_hashmap<H: HeapAlloc + ?Sized>(
 
 /// `Map#{Key := Value}` / `maps:update/3`; `Badkey` when the key is absent.
 // Port of erts/emulator/beam/erl_map.c:2036-2103 (erts_maps_update), OTP-29.1.1.
+// Keep the flatmap body in the runtime entry point, as it is in `erts_maps_update`.
+#[inline(always)]
 pub fn update<H: HeapAlloc + ?Sized>(
     map: Term,
     key: Term,

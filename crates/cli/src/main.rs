@@ -40,6 +40,7 @@ fn main() {
     }
     arinsal_vm::install_crash_dump();
     arinsal_nif::ensure_exports();
+    arinsal_vm::ensure_nif_exports();
     match args.first().map(String::as_str) {
         Some("--version") => println!(
             "arinsal {} (OTP 29.1.1, ERTS 17.1)",

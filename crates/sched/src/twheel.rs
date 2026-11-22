@@ -12,17 +12,24 @@
 
 mod raw;
 
-use std::any::Any;
 use std::pin::Pin;
 
 pub use raw::TWheelTimer;
 use raw::{Sentinel, TimerPtr};
 
-/// A timeout callback (`ErlTimeoutProc`): `(wheel, esdp, arg)`. erts callbacks reach their
-/// scheduler's data, and through it the wheel, with `erts_get_scheduler_data()`; here the
-/// bumping wheel and the scheduler context given to [`TimerWheel::bump_timers`] are passed in,
-/// so a callback may set or cancel timers on the wheel.
-pub type TimeoutProc = fn(&mut TimerWheel, &mut dyn Any, *mut ());
+/// Scheduler data passed to each timeout callback while `erts_bump_timers` walks the wheel.
+// Port of erts/emulator/beam/time.c (`timeout_timer`), OTP-29.1.1.
+pub trait TimeoutContext {
+    /// Runs the service timeout while the wheel is walking the timer's slot.
+    fn timeout(&mut self, wheel: &mut TimerWheel, arg: *mut ());
+}
+
+#[cfg(test)]
+impl TimeoutContext for () {
+    fn timeout(&mut self, _wheel: &mut TimerWheel, _arg: *mut ()) {}
+}
+
+pub type TimeoutProc = fn(&mut TimerWheel, &mut dyn TimeoutContext, *mut ());
 
 const SOON_WHEEL_BITS: u32 = 14;
 const LATER_WHEEL_BITS: u32 = 14;
@@ -466,7 +473,7 @@ impl TimerWheel {
     }
 
     // Port of erts/emulator/beam/time.c (timeout_timer), OTP-29.1.1.
-    fn timeout_timer(&mut self, p: TimerPtr, esdp: &mut dyn Any) {
+    fn timeout_timer(&mut self, p: TimerPtr, esdp: &mut dyn TimeoutContext) {
         let (timeout, arg) = p.deactivate();
         timeout(self, esdp, arg);
     }
@@ -506,7 +513,7 @@ impl TimerWheel {
     /// Port of erts/emulator/beam/time.c (erts_bump_timers), OTP-29.1.1: triggers every timer
     /// due at `curr_time`, yielding after `ERTS_TWHEEL_BUMP_YIELD_LIMIT` work; the next call
     /// continues where this one stopped. `esdp` is handed to every callback.
-    pub fn bump_timers(&mut self, curr_time: i64, esdp: &mut dyn Any) {
+    pub fn bump_timers(&mut self, curr_time: i64, esdp: &mut dyn TimeoutContext) {
         let mut yield_count = BUMP_YIELD_LIMIT;
         let slot = self.yield_slot;
         let mut restarted = slot != SLOT_INACTIVE;
@@ -683,7 +690,7 @@ impl TimerWheel {
         &mut self,
         mut p: Option<TimerPtr>,
         yield_count: &mut i32,
-        esdp: &mut dyn Any,
+        esdp: &mut dyn TimeoutContext,
     ) -> bool {
         loop {
             if let Some(timer) = p {
@@ -715,7 +722,7 @@ impl TimerWheel {
         scnt_ix: usize,
         bump_to: i64,
         yield_count: &mut i32,
-        esdp: &mut dyn Any,
+        esdp: &mut dyn TimeoutContext,
     ) -> bool {
         loop {
             if let Some(timer) = p {
@@ -749,7 +756,7 @@ impl TimerWheel {
     }
 
     // Port of erts/emulator/beam/time.c (bump_later_wheel), OTP-29.1.1. `true` when it yielded.
-    fn bump_later_wheel(&mut self, ycount_p: &mut i32, esdp: &mut dyn Any) -> bool {
+    fn bump_later_wheel(&mut self, ycount_p: &mut i32, esdp: &mut dyn TimeoutContext) -> bool {
         let cpos = self.pos;
         let mut later_pos = self.later.pos;
         let mut ycount = *ycount_p;

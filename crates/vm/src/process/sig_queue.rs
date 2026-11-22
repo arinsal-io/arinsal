@@ -415,14 +415,14 @@ impl Process {
                 }
                 // ERTS_SIG_Q_OP_MONITOR / ERTS_SIG_Q_OP_DEMONITOR: the half's target flag tells
                 // them apart. A monitor costs 2; a demonitor 1, plus 1 when it released the
-                // target half.
+                // target half; then the `cnt++` every signal gets after the switch.
                 let half = crate::proc_create::ProcessMonitorData::take_signal_half(node)
                     .expect("lazy signal other than link, unlink and DOWN is a monitor half");
                 if half.view().is_target() {
                     self.insert_target_process_monitor_half(half);
-                    cnt += 2;
+                    cnt += 2 + 1;
                 } else {
-                    cnt += 1 + i32::from(self.remove_demonitored_target_half(half));
+                    cnt += 1 + i32::from(self.remove_demonitored_target_half(half)) + 1;
                 }
                 continue;
             }
@@ -489,15 +489,6 @@ impl Process {
                 }
             }
             let Event { from, payload } = &*node;
-            if let Payload::Signal(Signal::Demonitor(reference)) = payload {
-                self.remove_target_monitor(*reference);
-                cnt += 2;
-                continue;
-            }
-            if let Payload::Signal(Signal::DistDemonitor(reference)) = payload {
-                cnt += 1 + 2 * i32::from(crate::dist::handle_dist_demonitor(self, *reference));
-                continue;
-            }
             if let Payload::Signal(Signal::Unlink(id)) = payload {
                 let cost = self.handle_unlink_signal(ctx, *from, *id, None)?;
                 cnt += cost + 1;
@@ -582,7 +573,7 @@ impl Process {
                     .0
                     .downcast_ref::<crate::trace::LinkedTraceChange>()
                     .expect("trace-change signal carries its trace state");
-                crate::trace::apply_linked_trace_change(self, ctx.pid(), change);
+                crate::trace::apply_linked_trace_change(ctx, ctx.pid(), change);
                 0
             }
             arinsal_sched::Signal::Link => {
@@ -677,17 +668,15 @@ impl Process {
                 self.insert_target_process_monitor_half(half);
                 1
             }
-            arinsal_sched::Signal::MonitorOrigin { reference, shared } => {
-                self.insert_spawn_origin_monitor(reference, shared);
-                2
-            }
             arinsal_sched::Signal::MonitorOpaque { reference, shared } => {
                 self.insert_target_monitor(reference, *shared);
                 2
             }
+            // ERTS_SIG_Q_OP_DEMONITOR of an ERTS_MON_TYPE_RESOURCE monitor: 1, plus 2
+            // (erts_nif_demonitored and erts_monitor_release_both) when the target half was
+            // still in the table.
             arinsal_sched::Signal::Demonitor(reference) => {
-                self.remove_target_monitor(reference);
-                2
+                1 + 2 * i32::from(self.remove_target_monitor(reference))
             }
             arinsal_sched::Signal::DistDemonitor(reference) => {
                 1 + 2 * i32::from(crate::dist::handle_dist_demonitor(self, reference))

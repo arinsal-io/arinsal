@@ -600,35 +600,12 @@ impl arinsal_sched::SignalMessage for Message {
             arinsal_sched::Signal::Monitor { half }
                 if half.view().is_target() && half.origin_id() == from.data() =>
             {
-                match ProcessMonitorData::half_signal(half, arinsal_sched::lazy_meta(from, true)) {
-                    Ok(node) => node,
-                    Err(half) => arinsal_sched::OwnedSignal::new(Event {
-                        from,
-                        payload: Payload::Signal(arinsal_sched::Signal::Monitor { half }),
-                    }),
-                }
+                ProcessMonitorData::half_signal(half, arinsal_sched::lazy_meta(from, true))
             }
-            arinsal_sched::Signal::DemonitorOrigin(half) => {
-                if !half.view().is_target() && half.origin_id() == from.data() {
-                    match ProcessMonitorData::half_signal(
-                        half,
-                        arinsal_sched::lazy_meta(from, false),
-                    ) {
-                        Ok(node) => return node,
-                        Err(half) => {
-                            return arinsal_sched::OwnedSignal::new(Event {
-                                from,
-                                payload: Payload::Signal(arinsal_sched::Signal::DemonitorOrigin(
-                                    half,
-                                )),
-                            });
-                        }
-                    }
-                }
-                arinsal_sched::OwnedSignal::new(Event {
-                    from,
-                    payload: Payload::Signal(arinsal_sched::Signal::DemonitorOrigin(half)),
-                })
+            arinsal_sched::Signal::DemonitorOrigin(half)
+                if !half.view().is_target() && half.origin_id() == from.data() =>
+            {
+                ProcessMonitorData::half_signal(half, arinsal_sched::lazy_meta(from, false))
             }
             signal => arinsal_sched::OwnedSignal::new(Event {
                 from,

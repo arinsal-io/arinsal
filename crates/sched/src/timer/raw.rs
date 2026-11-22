@@ -20,6 +20,23 @@ use crate::{ErasedProcRef, ProcBtm, ProcRef, SignalMessage, Task, twheel::TWheel
 
 use super::TimerPayload;
 
+/// Accesses the timer service embedded in its scheduler data.
+///
+/// Port of erts/emulator/beam/erl_process.h (`ErtsSchedulerData.timer_wheel`), OTP-29.1.1.
+/// The scheduler thread is the sole owner. Timer callbacks that re-enter timer insertion use
+/// the wheel and service-data pointers supplied by the active wheel walk instead of acquiring
+/// this pointer again.
+pub(crate) fn with_scheduler_timer_service<M: SignalMessage, R>(
+    service: &UnsafeCell<crate::TimerService<M>>,
+    f: impl FnOnce(&mut crate::TimerService<M>) -> R,
+) -> R {
+    let service_ptr = service.get();
+    // SAFETY: the cell is embedded in the owning scheduler's data, accessed only by that
+    // scheduler thread. The scheduler does not re-enter this accessor while a service borrow is
+    // live; callbacks re-enter the wheel through the exclusive pointers passed by bump_timers.
+    f(unsafe { &mut *service_ptr })
+}
+
 // TimerRef's Arinsal marker travels with the scheduler word while the tree key is `refn[3]`.
 const REF_KEY_FLAG: u32 = 1 << 31;
 const BIF_TIMER_ACTIVE: u32 = 0;

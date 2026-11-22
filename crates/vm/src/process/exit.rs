@@ -109,7 +109,7 @@ impl Process {
         }
         crate::natives::proc::trace_finish_process_exit(self);
         // erl_process.c:14221: the exit trace is emitted only when F_TRACE_PROCS is set.
-        if resources & proc_flags::TRACE != 0 {
+        if crate::trace::is_traced_fl(self, ctx.pid(), crate::trace::PROCS) {
             crate::trace::emit(
                 Some(vm),
                 self,
@@ -146,7 +146,7 @@ impl Process {
             crate::natives::erts_debug::monitor_process_exited(self, ctx.pid());
         }
         // delete_all_trace_refs walks p->common.tracee.first_ref, which is NULL when untraced.
-        if resources & proc_flags::TRACE != 0 {
+        if ctx.erts_trace_flags() != 0 {
             crate::trace::retain_exiting(ctx);
         }
         // Port of erts/emulator/beam/erl_process.c:14318-14353
@@ -311,7 +311,7 @@ impl Process {
             self.slice_mut().rla_block = Some(block);
         }
         // delete_all_trace_refs (erl_trace.c:3774) is a no-op when first_ref is NULL.
-        if ctx.exit_flags().load(Ordering::Acquire) & proc_flags::TRACE != 0 {
+        if ctx.erts_trace_flags() != 0 {
             crate::trace::clear(ctx);
         }
         let resources = proc_flags::resources_to_clean(ctx.exit_flags());
