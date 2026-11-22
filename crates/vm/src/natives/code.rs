@@ -1832,7 +1832,7 @@ fn release_area_switch(
     if !literal_collector(process, ctx.pid()) {
         return Err(notsup());
     }
-    match process.persistent_terms.collector_switch() {
+    match process.persistent_terms().collector_switch() {
         arinsal_pterm::RlaSwitch::Done => Ok(Term::atom(arinsal_term::atoms::FALSE)),
         arinsal_pterm::RlaSwitch::Publish { new_area } => {
             // publish_new_info (beam_bif_load.c:1830-1861): resume after thread progress, so
@@ -1927,7 +1927,7 @@ fn send_copy_request(
         "need_gc" => LiteralCopyHow::NeedGc,
         _ => return Err(badarg()),
     };
-    let Some(area_id) = process.persistent_terms.collector_area() else {
+    let Some(area_id) = process.persistent_terms().collector_area() else {
         return Err(notsup());
     };
     let target = Pid::from_term(args[0]).expect("validated pid");

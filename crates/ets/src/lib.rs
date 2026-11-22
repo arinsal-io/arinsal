@@ -4060,7 +4060,7 @@ impl Table {
             Storage::Ordered(root) => drop(root.linkout(key, self.options.keypos)),
             Storage::CATree(tree) => tree.delete(key),
             Storage::Hash(storage) => {
-                storage.delete_key_exclusive(key, ets_hash(key), self.options.keypos, fixed);
+                storage.delete_key_exclusive(key, ets_hash(key), self.options.keypos, fixed)
             }
         }
     }

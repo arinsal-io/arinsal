@@ -348,6 +348,23 @@ fn bits_cmp(a: Term, b: Term) -> Ordering {
     }
     a.bit_len().cmp(&b.bit_len())
 }
+/// Bitstring equality: the sizes first, then the bits.
+// Port of erts/emulator/beam/utils.c (eq: HEAP_BITS_SUBTAG / SUB_BITS_SUBTAG, `a_size == b_size`
+// before `erts_cmp_bits`) and erl_bits.h (erts_cmp_bits), OTP-29.1.1.
+fn bits_eq(a: Term, b: Term) -> bool {
+    // SAFETY: comparison requires both owning heaps to remain live.
+    let (a_ref, b_ref) = unsafe { (a.binary_ref().unwrap(), b.binary_ref().unwrap()) };
+    let size = a_ref.bit_len();
+    if size != b_ref.bit_len() {
+        return false;
+    }
+    let (a_start, b_start) = (a_ref.start_bit(), b_ref.start_bit());
+    if (a_start | b_start | size).is_multiple_of(8) {
+        return a_ref.bytes()[a_start / 8..][..size / 8]
+            == b_ref.bytes()[b_start / 8..][..size / 8];
+    }
+    bits_cmp(a, b) == Ordering::Equal
+}
 pub(crate) struct Children {
     ptr: *const u64,
     next: usize,
@@ -2522,7 +2539,7 @@ fn eq(a: Term, b: Term) -> bool {
                         }
                     }
                     TermKind::Bitstring => {
-                        if bits_cmp(a, b) != Ordering::Equal {
+                        if !bits_eq(a, b) {
                             return false;
                         }
                     }

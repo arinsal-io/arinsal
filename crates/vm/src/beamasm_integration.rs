@@ -40,6 +40,56 @@ pub(crate) fn erts_code_hdr_function(
     Some(native.clone())
 }
 
+fn native_version(
+    runtime: Option<&crate::process::Runtime>,
+    module_id: usize,
+) -> Option<Arc<CompiledVersion>> {
+    let find = |tables: &crate::load::CodeTables| {
+        crate::load::native_code_version(&tables.code_meta, module_id).cloned()
+    };
+    runtime.map_or_else(
+        || {
+            let tables = crate::code_ix::code_tables(crate::code_ix::erts_active_code_ix());
+            find(tables)
+        },
+        |runtime| runtime.with_active_code(|_, tables| find(tables)),
+    )
+}
+
+/// Whether the selected code instance contains a source-line breakpoint site.
+// Port of erts/emulator/beam/beam_ranges.c (erts_find_next_code_for_line), OTP-29.1.1.
+pub(crate) fn native_code_has_line(
+    runtime: Option<&crate::process::Runtime>,
+    module_id: usize,
+    line: u32,
+) -> bool {
+    native_version(runtime, module_id).is_some_and(|version| version.has_line(line))
+}
+
+/// Whether the selected code instance's line site is enabled in its instructions.
+// Port of erts/emulator/beam/beam_bp.c (erts_is_line_breakpoint_code), OTP-29.1.1.
+pub(crate) fn native_line_breakpoint_enabled(
+    runtime: Option<&crate::process::Runtime>,
+    module_id: usize,
+    line: u32,
+) -> bool {
+    native_version(runtime, module_id).is_some_and(|version| version.line_breakpoint_enabled(line))
+}
+
+/// Patch every site for `line` in the selected code instance.
+// Port of erts/emulator/beam/beam_bp.c:1757-1790 (erts_install_line_breakpoint /
+// erts_uninstall_line_breakpoint), OTP-29.1.1.
+pub(crate) fn patch_native_line_breakpoint(
+    runtime: Option<&crate::process::Runtime>,
+    module_id: usize,
+    line: u32,
+    enabled: bool,
+) {
+    if let Some(version) = native_version(runtime, module_id) {
+        version.set_line_breakpoint(line, enabled);
+    }
+}
+
 #[derive(Clone)]
 #[repr(C)]
 pub(crate) struct DispatchTarget {
@@ -558,7 +608,6 @@ pub(crate) fn export_dispatch(identity: usize) -> Option<ExportDispatch> {
     target_for_identity(identity)
 }
 
-#[cfg(target_arch = "x86_64")]
 mod raw;
 
 #[cfg(target_arch = "x86_64")]

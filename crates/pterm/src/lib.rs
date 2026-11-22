@@ -20,18 +20,17 @@ use crossbeam_epoch::pin;
 
 static GLOBAL: OnceLock<Store> = OnceLock::new();
 
-fn literal_trace() -> bool {
-    static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var_os("ARINSAL_LITERAL_TRACE").is_some())
-}
-
 /// The persistent-term table of the node: one per OS process, as in erts.
+// Port of erts/emulator/beam/erl_bif_persistent.c (erts_init_bif_persistent_term), OTP-29.1.1.
 pub fn global_store() -> &'static Store {
-    GLOBAL.get_or_init(Store::new)
+    GLOBAL
+        .get()
+        .expect("persistent_term table initialized by erl_init")
 }
 
 /// Initialize the node's persistent-term store with its normal scheduler count.
-// Port of erts/emulator/beam/beam_bif_load.c (init_release_literal_areas), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_bif_persistent.c (erts_init_bif_persistent_term) and
+// erts/emulator/beam/beam_bif_load.c (init_release_literal_areas), OTP-29.1.1.
 pub fn init_global_store(schedulers: usize) -> &'static Store {
     let store = GLOBAL.get_or_init(|| Store::new_with_schedulers(schedulers));
     assert_eq!(store.block_counters.len(), schedulers);
@@ -628,9 +627,6 @@ impl Store {
 
                 writer.wait_sched_ix = sched_ix;
                 writer.block_state = RlaBlockState::Waiting;
-                if literal_trace() {
-                    eprintln!("literal_wait sched={sched_ix} ix={wait_ix} count={block_count}");
-                }
                 let idle = self
                     .active_area
                     .read()
@@ -661,10 +657,7 @@ impl Store {
         let block_ix = self.block_ix.load(Ordering::Relaxed);
         debug_assert!(block_ix < 2);
         let counter = &self.block_counters[sched_ix].counter[block_ix];
-        let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
-        if literal_trace() {
-            eprintln!("literal_block sched={sched_ix} ix={block_ix} count={count}");
-        }
+        counter.fetch_add(1, Ordering::Relaxed);
         RlaBlock(RLA_BLOCK_MAGIC | ((block_ix as u32) << 16) | sched_ix as u32)
     }
 
@@ -680,17 +673,11 @@ impl Store {
         let previous = counter.fetch_sub(1, Ordering::Release);
         debug_assert!(previous > 0);
         let count = previous - 1;
-        if literal_trace() {
-            eprintln!("literal_unblock sched={sched_ix} ix={block_ix} count={count}");
-        }
         count == 0
     }
 
     fn free_area(&self, writer: &mut Writer, active: &ActiveArea) {
         arinsal_term::set_literal_purge_area(&active.pointer_ranges, false);
-        if literal_trace() {
-            eprintln!("literal_release area={}", active.id);
-        }
         writer.retired.remove(&active.id);
         if writer.retired_order.front() == Some(&active.id) {
             writer.retired_order.pop_front();
@@ -716,9 +703,6 @@ impl Store {
                 .active_area
                 .write()
                 .expect("active literal area poisoned") = Some(active);
-            if literal_trace() {
-                eprintln!("literal_switch area={id}");
-            }
             return true;
         }
         false
@@ -757,12 +741,9 @@ impl Store {
     }
     /// Record that a process handled the copy request for `area_id`, after copying
     /// `copied_roots` live references out of it.
-    pub fn acknowledge_copied(&self, area_id: u64, copied_roots: u64) -> bool {
+    pub fn acknowledge_copied(&self, area_id: u64, _copied_roots: u64) -> bool {
         if self.collector_area() != Some(area_id) {
             return false;
-        }
-        if literal_trace() {
-            eprintln!("literal_ack area={area_id} copied={copied_roots}");
         }
         true
     }

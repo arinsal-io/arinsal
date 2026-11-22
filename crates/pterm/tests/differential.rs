@@ -1,19 +1,20 @@
 use arinsal_bifs::{BifError, Ctx, ProcessHeapHandle};
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
 use arinsal_etf::OwnedTerm;
-use arinsal_pterm::lookup;
+use arinsal_pterm::{Store, lookup, lookup_in};
 use arinsal_term::{ProcessHeap, from_owned, to_owned};
+use similar_asserts::assert_eq;
 
-fn local(name: &str, args: &[OwnedTerm]) -> CallResult {
+fn local(store: &Store, name: &str, args: &[OwnedTerm]) -> CallResult {
     let mut process_heap = ProcessHeap::with_words(1024);
     let mut heap = ProcessHeapHandle(&mut process_heap);
     let args: Vec<_> = args
         .iter()
         .map(|arg| from_owned(arg, &mut heap).unwrap())
         .collect();
-    let bif = lookup("persistent_term", name, args.len() as u8).unwrap();
+    let bif = lookup_in("persistent_term", name, args.len() as u8).unwrap();
     let mut state = arinsal_bifs::BifCall::default();
-    match bif(&mut Ctx::new(&mut heap, &mut state), &args) {
+    match bif(store, &mut Ctx::new(&mut heap, &mut state), &args) {
         Ok(term) => CallResult::Ok(to_owned(term).unwrap()),
         Err(BifError::Badarg { .. }) => CallResult::Exception {
             class: "error".into(),
@@ -65,6 +66,7 @@ fn next(seed: &mut u64) -> u64 {
 
 #[test]
 fn random_sequences_match_otp_29() {
+    let store = Store::new();
     let reference = match RefErl::start() {
         Ok(reference) => reference,
         Err(error) => {
@@ -73,30 +75,37 @@ fn random_sequences_match_otp_29() {
         }
     };
     let ref_base = count(reference.call("persistent_term", "info", &[]));
-    let local_base = count(local("info", &[]));
+    let local_base = count(local(&store, "info", &[]));
     let ref_memory = info_field(reference.call("persistent_term", "info", &[]), "memory");
-    let local_memory = info_field(local("info", &[]), "memory");
+    let local_memory = info_field(local(&store, "info", &[]), "memory");
     let probe_key = OwnedTerm::Tuple(vec![OwnedTerm::atom("s35b_probe"), OwnedTerm::Int(1)]);
     let probe_value = OwnedTerm::Tuple(vec![OwnedTerm::Int(3), OwnedTerm::Int(4)]);
     let probe = vec![probe_key.clone(), probe_value.clone()];
     compare(
-        &local("put", &probe),
+        &local(&store, "put", &probe),
         &reference.call("persistent_term", "put", &probe),
         CompareMode::Exact,
     )
     .unwrap();
-    assert!(contains_pair(local("get", &[]), &probe_key, &probe_value));
+    assert!(contains_pair(
+        local(&store, "get", &[]),
+        &probe_key,
+        &probe_value
+    ));
     assert!(contains_pair(
         reference.call("persistent_term", "get", &[]),
         &probe_key,
         &probe_value
     ));
-    assert_eq!(info_field(local("info", &[]), "memory") - local_memory, 88);
+    assert_eq!(
+        info_field(local(&store, "info", &[]), "memory") - local_memory,
+        88
+    );
     assert_eq!(
         info_field(reference.call("persistent_term", "info", &[]), "memory") - ref_memory,
         88
     );
-    local("erase", std::slice::from_ref(&probe_key));
+    local(&store, "erase", std::slice::from_ref(&probe_key));
     reference.call("persistent_term", "erase", &[probe_key]);
     let mut values = vec![
         OwnedTerm::Int(42),
@@ -141,19 +150,19 @@ fn random_sequences_match_otp_29() {
         ]);
         let args = [key.clone(), value.clone()];
         compare(
-            &local("put", &args),
+            &local(&store, "put", &args),
             &reference.call("persistent_term", "put", &args),
             CompareMode::Exact,
         )
         .unwrap();
         compare(
-            &local("get", std::slice::from_ref(&key)),
+            &local(&store, "get", std::slice::from_ref(&key)),
             &reference.call("persistent_term", "get", std::slice::from_ref(&key)),
             CompareMode::Exact,
         )
         .unwrap();
         compare(
-            &local("erase", std::slice::from_ref(&key)),
+            &local(&store, "erase", std::slice::from_ref(&key)),
             &reference.call("persistent_term", "erase", &[key]),
             CompareMode::Exact,
         )
@@ -172,7 +181,7 @@ fn random_sequences_match_otp_29() {
         let key = keys[(next(&mut seed) as usize) % keys.len()].clone();
         let choice = next(&mut seed) % 100;
         if choice < 8 {
-            let actual = count(local("info", &[])) - local_base;
+            let actual = count(local(&store, "info", &[])) - local_base;
             let expected = count(reference.call("persistent_term", "info", &[])) - ref_base;
             assert_eq!(actual, expected, "info count at step {step}");
             continue;
@@ -200,16 +209,16 @@ fn random_sequences_match_otp_29() {
                 ],
             )
         };
-        let actual = local(name, &args);
+        let actual = local(&store, name, &args);
         let expected = reference.call("persistent_term", name, &args);
         compare(&actual, &expected, CompareMode::Exact)
             .unwrap_or_else(|error| panic!("step {step} {name} {args:?}: {error}"));
     }
-    let actual = count(local("info", &[])) - local_base;
+    let actual = count(local(&store, "info", &[])) - local_base;
     let expected = count(reference.call("persistent_term", "info", &[])) - ref_base;
     assert_eq!(actual, expected);
     for key in keys {
-        local("erase", std::slice::from_ref(&key));
+        local(&store, "erase", std::slice::from_ref(&key));
         reference.call("persistent_term", "erase", &[key]);
     }
 }

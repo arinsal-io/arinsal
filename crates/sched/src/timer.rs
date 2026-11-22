@@ -394,19 +394,6 @@ impl TimerTree {
     fn for_each(&self, mut op: impl FnMut(&TreeNode)) {
         self.nodes.iter().flatten().for_each(&mut op);
     }
-
-    fn find(&self, key: u64) -> Option<u32> {
-        let mut cursor = self.root;
-        while cursor != NIL {
-            let node = self.node(cursor);
-            match key.cmp(&node.key) {
-                std::cmp::Ordering::Less => cursor = node.left,
-                std::cmp::Ordering::Greater => cursor = node.right,
-                std::cmp::Ordering::Equal => return Some(cursor),
-            }
-        }
-        None
-    }
 }
 
 /// `roflgs & ERTS_TMR_ROFLG_SID_MASK` of the timer a handle word names: the one-based id of
@@ -441,20 +428,6 @@ pub struct TimerRef {
 }
 
 impl TimerRef {
-    /// The reference as one word (worker in the top 16 bits, timer id below), for owners that
-    /// keep it outside this crate.
-    pub fn to_bits(self) -> u64 {
-        ((self.worker as u64) << 48) | (self.id & ((1 << 48) - 1))
-    }
-
-    /// Inverse of [`TimerRef::to_bits`].
-    pub fn from_bits(bits: u64) -> Self {
-        Self {
-            worker: (bits >> 48) as usize,
-            id: bits & ((1 << 48) - 1),
-        }
-    }
-
     /// One-based scheduler that owns this timer's wheel.
     pub fn worker_id(self) -> usize {
         self.worker + 1
@@ -476,19 +449,13 @@ impl TimerRef {
     }
 
     /// The timer a reference key names: its wheel is the scheduler whose thread id the key
-    /// carries, so no table maps references to timers.
-    // Port of erts/emulator/beam/erl_hl_timer.c:2237 (access_bif_timer): the scheduler is
-    // found through erts_get_ref_numbers_thr_id, OTP-29.1.1. `workers` is the scheduler count;
-    // keys made on other threads (dirty schedulers) are spread by their counter.
-    pub fn from_ref_key(key: u64, workers: usize) -> TimerRef {
-        let thr_id = (key >> 48) as usize;
-        let worker = if (1..=workers).contains(&thr_id) {
-            thr_id - 1
-        } else {
-            (key & ((1 << 48) - 1)) as usize % workers
-        };
+    /// carries (`erts_get_ref_numbers_thr_id`), so no table maps references to timers. A key
+    /// of no normal scheduler names no wheel: its `worker` is past the last scheduler.
+    // Port of erts/emulator/beam/erl_hl_timer.c:2237 (access_bif_timer: `sid < 1 ||
+    // erts_no_schedulers < sid` -> no_timer), OTP-29.1.1.
+    pub fn from_ref_key(key: u64) -> TimerRef {
         TimerRef {
-            worker,
+            worker: ((key >> 48) as usize).wrapping_sub(1),
             id: key | REF_KEY_TIMER_BIT,
         }
     }
@@ -552,8 +519,6 @@ pub(crate) struct WheelData<M: crate::SignalMessage> {
     high_level: TimerTree,
     /// `srv->btm_tree`: the BIF timers started with a reference, by `refn`.
     btm_tree: BtmTree<M>,
-    /// BIF timers started without an Erlang reference, by id.
-    id_index: TimerTree,
     entry_count: usize,
     /// Frees a timer after thread progress (`erts_schedule_thr_prgr_later_cleanup_op`).
     schedule_cleanup: ScheduleLaterCleanup,
@@ -626,21 +591,14 @@ impl<M: crate::SignalMessage> WheelData<M> {
         // Receive and port timers are reached through `common.timer`; callback timers are
         // never reached after their creation.
         if !index.get().is_bif_timer() {
-        } else if is_bif_timer_id(id) {
+        } else {
             // init_btm_specifics: `btm_rbt_insert(&esdp->timer_service->btm_tree, tmr)`.
+            debug_assert!(is_bif_timer_id(id), "a BIF timer has a refn");
             debug_assert!(
                 self.btm_tree.lookup_timer(id).is_none(),
                 "duplicate timer ref"
             );
             self.btm_tree.insert_timer(index);
-        } else {
-            let id_node = self.id_index.insert_node(id);
-            assert!(
-                self.id_index.node(id_node).head.is_null(),
-                "duplicate timer id"
-            );
-            self.id_index.node_mut(id_node).head = index.as_arg();
-            self.id_index.node_mut(id_node).tail = index.as_arg();
         }
         self.entry_count += 1;
         if hlt {
@@ -765,13 +723,8 @@ impl<M: crate::SignalMessage> WheelData<M> {
     // last reference schedules the destroy later-op), OTP-29.1.1.
     fn retire(&mut self, index: TimerPtr<M>) {
         let mut entry = index.get_mut();
-        let id = entry.as_ref().id();
         debug_assert!(!entry.as_ref().wheel_active());
         debug_assert_eq!(entry.as_ref().references(), 0);
-        if entry.as_ref().is_bif_timer() && !is_bif_timer_id(id) {
-            let tree = self.id_index.find(id).expect("timer id index");
-            self.id_index.delete(tree);
-        }
         // schedule_tw_timer_destroy: the receiver reference is dropped at once.
         entry.as_mut().clear_owner();
         entry.as_mut().clear_port_receiver();
@@ -852,7 +805,6 @@ where
             }
         } else {
             let index = TimerPtr::<M>::from_arg(arg);
-            index.get().set_triggered(true);
             let timeout = self.data.timeout_start(index);
             let index = timeout.index;
             if let Some(payload) = timeout.payload {
@@ -911,7 +863,6 @@ impl<M: crate::SignalMessage> Wheel<M> {
                 service_timer: Box::pin(TWheelTimer::new()),
                 high_level: TimerTree::new(),
                 btm_tree: BtmTree::default(),
-                id_index: TimerTree::new(),
                 entry_count: 0,
                 schedule_cleanup,
                 _timers: std::marker::PhantomData,
@@ -930,12 +881,7 @@ impl<M: crate::SignalMessage> Wheel<M> {
     /// until it times out or its cancel is cleaned up; a triggered timer of another kind is
     /// already timing out.
     fn index_for_id(&self, id: u64) -> Option<TimerPtr<M>> {
-        if is_bif_timer_id(id) {
-            return self.btm_tree.lookup_timer(id);
-        }
-        let node = self.id_index.find(id)?;
-        let index = TimerPtr::from_arg(self.id_index.node(node).head);
-        (!index.get().triggered()).then_some(index)
+        self.btm_tree.lookup_timer(id)
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c (create_tw_timer, create_hl_timer), OTP-29.1.1:
@@ -1229,6 +1175,11 @@ mod tests {
         count
     }
 
+    /// `btm.refn` of the BIF timer made with reference number `n`: every BIF timer has one.
+    const fn refn(n: u64) -> u64 {
+        n | REF_KEY_TIMER_BIT
+    }
+
     fn test_wheel(now: u64) -> Wheel<u32> {
         Wheel::new(now, test_schedule_cleanup)
     }
@@ -1253,14 +1204,14 @@ mod tests {
     fn deadlines_and_cancel() {
         let pid = Pid::new(0, 0);
         let mut wheel = test_wheel(0);
-        wheel.insert(1, 1, TimerPayload::Message(pid, 1, true));
-        wheel.insert(2, 257, TimerPayload::Message(pid, 2, true));
-        wheel.insert(3, 65_537, TimerPayload::Message(pid, 3, true));
-        similar_asserts::assert_eq!(wheel.cancel(3).map(|x| x.0), Some(65_537));
-        similar_asserts::assert_eq!(bump(&mut wheel, 1), [1]);
-        similar_asserts::assert_eq!(wheel.remaining(2), Some(256));
+        wheel.insert(refn(1), 1, TimerPayload::Message(pid, 1, true));
+        wheel.insert(refn(2), 257, TimerPayload::Message(pid, 2, true));
+        wheel.insert(refn(3), 65_537, TimerPayload::Message(pid, 3, true));
+        similar_asserts::assert_eq!(wheel.cancel(refn(3)).map(|x| x.0), Some(65_537));
+        similar_asserts::assert_eq!(bump(&mut wheel, 1), [refn(1)]);
+        similar_asserts::assert_eq!(wheel.remaining(refn(2)), Some(256));
         similar_asserts::assert_eq!(bump(&mut wheel, 256), Vec::<u64>::new());
-        similar_asserts::assert_eq!(bump(&mut wheel, 257), [2]);
+        similar_asserts::assert_eq!(bump(&mut wheel, 257), [refn(2)]);
     }
 
     #[test]
@@ -1268,34 +1219,34 @@ mod tests {
         let target = Pid::new(3, 1);
         let other = Pid::new(4, 1);
         let mut wheel = test_wheel(0);
-        wheel.insert(1, 10, TimerPayload::Message(target, 1, false));
-        wheel.insert(2, 20, TimerPayload::Message(target, 2, true));
-        wheel.insert(3, 30, TimerPayload::Message(other, 3, false));
+        wheel.insert(refn(1), 10, TimerPayload::Message(target, 1, false));
+        wheel.insert(refn(2), 20, TimerPayload::Message(target, 2, true));
+        wheel.insert(refn(3), 30, TimerPayload::Message(other, 3, false));
 
         // exit_cancel_bif_timer: the won cancel passes the process tree's reference to the
         // owner's cleanup.
-        for id in [1, 2] {
+        for id in [refn(1), refn(2)] {
             let index = wheel.index_for_id(id).unwrap();
             index.get().bif_node_ref().retain_timer_btm_reference();
             assert!(index.get().bif_node_ref().cancel());
             wheel.cleanup_canceled(index.to_word());
         }
         similar_asserts::assert_eq!(thread_progress(), 2);
-        similar_asserts::assert_eq!(wheel.remaining(1), None);
-        similar_asserts::assert_eq!(wheel.remaining(2), None);
-        similar_asserts::assert_eq!(wheel.remaining(3), Some(30));
+        similar_asserts::assert_eq!(wheel.remaining(refn(1)), None);
+        similar_asserts::assert_eq!(wheel.remaining(refn(2)), None);
+        similar_asserts::assert_eq!(wheel.remaining(refn(3)), Some(30));
     }
 
     #[test]
     fn read_timer_ignores_a_canceled_timer_awaiting_owner_cleanup() {
         let target = Pid::new(3, 1);
         let mut wheel = test_wheel(0);
-        wheel.insert(1, 10, TimerPayload::Message(target, 1, false));
-        let index = wheel.index_for_id(1).unwrap();
+        wheel.insert(refn(1), 10, TimerPayload::Message(target, 1, false));
+        let index = wheel.index_for_id(refn(1)).unwrap();
         index.get().bif_node_ref().retain_timer_btm_reference();
         assert!(index.get().bif_node_ref().cancel());
 
-        similar_asserts::assert_eq!(wheel.remaining_at(1, 0), None);
+        similar_asserts::assert_eq!(wheel.remaining_at(refn(1), 0), None);
         wheel.cleanup_canceled(index.to_word());
         similar_asserts::assert_eq!(thread_progress(), 1);
     }
@@ -1347,20 +1298,8 @@ mod tests {
     // timer is reached through `prt->common.timer`, whose word holds the second reference.
     #[test]
     fn port_timer_handle_holds_a_reference_until_timeout_or_cancel() {
-        struct TestPort(crate::PortRunQueue);
-        impl crate::RunPort for TestPort {
-            fn run_queue(&self) -> &crate::PortRunQueue {
-                &self.0
-            }
-            fn execute(&self, _scheduler_id: usize) -> crate::PortExecution {
-                unreachable!()
-            }
-        }
         fn receiver() -> PortTimerReceiver {
-            let port = std::sync::Arc::new(TestPort(crate::PortRunQueue::new(0)));
-            let pointer = std::sync::Arc::as_ptr(&port).cast_mut().cast::<()>();
-            // SAFETY: the test port symbol only records the pointer; `port` owns it.
-            unsafe { PortTimerReceiver::new(pointer, 1, port) }
+            raw::port_timer_receiver_tests::test_port_receiver(1).0
         }
         let mut wheel = test_wheel(0).for_worker(1);
         let timed_out = wheel.insert_port(10, receiver());
@@ -1393,7 +1332,7 @@ mod tests {
     #[test]
     fn process_tree_reference_keeps_the_timer_after_wheel_removal() {
         // A BIF timer: in `btm_tree` by its reference until the cancel takes it out.
-        let id = 1 | REF_KEY_TIMER_BIT;
+        let id = refn(1);
         let target = Pid::new(3, 1);
         let mut wheel = test_wheel(0);
         wheel.insert(id, 10, TimerPayload::Message(target, 1, false));
@@ -1417,7 +1356,7 @@ mod tests {
     fn bif_timers_are_found_by_reference_until_they_time_out() {
         let target = Pid::new(3, 1);
         let mut wheel = test_wheel(0);
-        let ids = [5u64, 1, 9, 3, 7].map(|key| key | REF_KEY_TIMER_BIT);
+        let ids = [5u64, 1, 9, 3, 7].map(refn);
         for (n, id) in ids.iter().enumerate() {
             wheel.insert(
                 *id,
@@ -1429,8 +1368,6 @@ mod tests {
             similar_asserts::assert_eq!(wheel.index_for_id(id).map(|t| t.get().id()), Some(id));
         }
         similar_asserts::assert_eq!(wheel.bif_timer_messages().len(), 5);
-        // Ids without the reference mark are process/port timers, not in `btm_tree`.
-        similar_asserts::assert_eq!(wheel.index_for_id(5), None);
         similar_asserts::assert_eq!(drain(&mut wheel, 11), [ids[0], ids[1]]);
         similar_asserts::assert_eq!(wheel.index_for_id(ids[0]), None);
         similar_asserts::assert_eq!(wheel.remaining(ids[2]), Some(1));
@@ -1442,11 +1379,11 @@ mod tests {
     fn timeout_callback_retires_the_bif_timer_before_cancel() {
         let target = Pid::new(3, 1);
         let mut wheel = test_wheel(0);
-        wheel.insert(1, 1, TimerPayload::Message(target, 1, false));
+        wheel.insert(refn(1), 1, TimerPayload::Message(target, 1, false));
         let mut fired = Vec::new();
         wheel.bump_timers(1, &mut |id, _, _, _| fired.push(id));
-        similar_asserts::assert_eq!(fired, [1]);
-        assert!(wheel.cancel(1).is_none());
+        similar_asserts::assert_eq!(fired, [refn(1)]);
+        assert!(wheel.cancel(refn(1)).is_none());
         assert!(!wheel.has_timers());
     }
 
@@ -1455,24 +1392,25 @@ mod tests {
         let pid = Pid::new(0, 0);
         let mut wheel = test_wheel(0);
         let deadline = TIMER_WHEEL_MSEC as u64 + 100;
-        for id in 1..=3 {
-            wheel.insert(id, deadline, TimerPayload::Message(pid, id as u32, true));
+        for id in (1..=3).map(refn) {
+            wheel.insert(id, deadline, TimerPayload::Message(pid, 0, true));
         }
-        wheel.insert(4, deadline + 5, TimerPayload::Message(pid, 4, true));
-        wheel.insert(5, 50, TimerPayload::Message(pid, 5, true));
+        wheel.insert(refn(4), deadline + 5, TimerPayload::Message(pid, 4, true));
+        wheel.insert(refn(5), 50, TimerPayload::Message(pid, 5, true));
         similar_asserts::assert_eq!(
             (1..=5)
+                .map(refn)
                 .filter(|&id| wheel.index_for_id(id).unwrap().get().hlt())
                 .count(),
             4
         );
-        similar_asserts::assert_eq!(wheel.cancel(2).map(|timer| timer.0), Some(deadline));
-        similar_asserts::assert_eq!(bump(&mut wheel, 50), [5]);
+        similar_asserts::assert_eq!(wheel.cancel(refn(2)).map(|timer| timer.0), Some(deadline));
+        similar_asserts::assert_eq!(bump(&mut wheel, 50), [refn(5)]);
         assert!(wheel.check_next_timeout_time(|| 50) <= deadline);
         similar_asserts::assert_eq!(bump(&mut wheel, deadline - 1), Vec::<u64>::new());
-        similar_asserts::assert_eq!(bump(&mut wheel, deadline), [1, 3]);
-        similar_asserts::assert_eq!(wheel.remaining(4), Some(5));
-        similar_asserts::assert_eq!(bump(&mut wheel, deadline + 5), [4]);
+        similar_asserts::assert_eq!(bump(&mut wheel, deadline), [refn(1), refn(3)]);
+        similar_asserts::assert_eq!(wheel.remaining(refn(4)), Some(5));
+        similar_asserts::assert_eq!(bump(&mut wheel, deadline + 5), [refn(4)]);
         assert!(!wheel.has_timers());
         assert!(!wheel.service_timer.is_active());
     }
@@ -1482,14 +1420,14 @@ mod tests {
         let pid = Pid::new(0, 0);
         let mut wheel = test_wheel(0);
         let deadline = 16_384 + 123;
-        for id in 1..=20_050 {
+        for id in (1..=20_050).map(refn) {
             wheel.insert(id, deadline, TimerPayload::Message(pid, 1, true));
         }
         let mut ids = drain(&mut wheel, deadline);
         assert!(ids.len() < 20_050);
         assert!(wheel.next_timeout_time() <= deadline);
         ids.extend(bump(&mut wheel, deadline));
-        similar_asserts::assert_eq!(ids, (1..=20_050).collect::<Vec<_>>());
+        similar_asserts::assert_eq!(ids, (1..=20_050).map(refn).collect::<Vec<_>>());
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c (access_btm), OTP-29.1.1: a timer whose
@@ -1498,13 +1436,13 @@ mod tests {
     fn a_triggered_timer_is_no_longer_cancelable() {
         let pid = Pid::new(0, 0);
         let mut wheel = test_wheel(0);
-        wheel.insert(1, 5, TimerPayload::Message(pid, 1, true));
-        wheel.insert(2, 5, TimerPayload::Message(pid, 2, true));
+        wheel.insert(refn(1), 5, TimerPayload::Message(pid, 1, true));
+        wheel.insert(refn(2), 5, TimerPayload::Message(pid, 2, true));
         let mut fired = Vec::new();
         wheel.bump_timers(5, &mut |id, _, _, _| fired.push(id));
-        similar_asserts::assert_eq!(fired, [1, 2]);
-        assert!(wheel.cancel(2).is_none());
-        similar_asserts::assert_eq!(wheel.remaining(2), None);
+        similar_asserts::assert_eq!(fired, [refn(1), refn(2)]);
+        assert!(wheel.cancel(refn(2)).is_none());
+        similar_asserts::assert_eq!(wheel.remaining(refn(2)), None);
         assert!(!wheel.has_timers());
     }
 
@@ -1517,11 +1455,11 @@ mod tests {
         let mut wheel = test_wheel(0);
         for round in 0..10u64 {
             for id in 0..100 {
-                let id = round * 1000 + id;
+                let id = refn(round * 1000 + id);
                 wheel.insert(id, round * 10 + 5, TimerPayload::Message(pid, 0, true));
             }
             for id in 0..50 {
-                wheel.cancel(round * 1000 + id);
+                wheel.cancel(refn(round * 1000 + id));
             }
             similar_asserts::assert_eq!(bump(&mut wheel, round * 10 + 5).len(), 50);
             similar_asserts::assert_eq!(thread_progress(), 100);

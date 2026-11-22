@@ -184,6 +184,7 @@ pub(super) fn trace_native_return_event(
     match event {
         crate::trace::NativeReturnEvent::Return {
             function_pc,
+            tracer,
             session,
             value,
         } => crate::trace::native_return_event(
@@ -191,6 +192,7 @@ pub(super) fn trace_native_return_event(
             process,
             ctx,
             function_pc,
+            tracer,
             session,
             value,
             false,

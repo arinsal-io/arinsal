@@ -2433,7 +2433,9 @@ impl arinsal_drv::SystemHooks for VmHooks {
     }
 
     fn scheduler_threads(&self) -> usize {
-        crate::natives::sys::schedulers_total()
+        let runtime = crate::erl_init::erts_runtime()
+            .expect("driver system information follows runtime initialization");
+        crate::natives::sys::schedulers_total(runtime)
     }
 
     fn add_driver(&self, driver: Arc<arinsal_drv::Driver>) {

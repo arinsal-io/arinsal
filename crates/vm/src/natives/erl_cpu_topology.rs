@@ -1,0 +1,614 @@
+//! CPU topology state and system operations.
+//!
+// Port of erts/emulator/beam/erl_cpu_topology.c.
+
+use crate::{Process, VmError};
+use arinsal_term::{Term, global_atoms};
+use std::collections::HashSet;
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// The per-runtime `cpuinfo_rwmtx` and data protected by it.
+// Port of erts/emulator/beam/erl_cpu_topology.c (cpuinfo_rwmtx, user_cpudata, system_cpudata,
+// cpu_bind_order), OTP-29.1.1.
+pub(crate) struct CpuTopologyState {
+    cpuinfo_rwmtx: RwLock<CpuTopologyData>,
+}
+
+struct CpuTopologyData {
+    user_cpudata: Option<arinsal_etf::OwnedTerm>,
+    system_cpudata: Vec<arinsal_alloc::cpuinfo::CpuTopologyEntry>,
+    cpu_bind_order: CpuBindOrder,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CpuBindOrder {
+    Spread,
+    ProcessorSpread,
+    ThreadSpread,
+    ThreadNoNodeProcessorSpread,
+    NoNodeProcessorSpread,
+    NoNodeThreadSpread,
+    NoSpread,
+    None,
+}
+
+impl CpuBindOrder {
+    fn from_config(value: &str) -> Option<Self> {
+        match value {
+            "u" => Some(Self::None),
+            "db" | "default_bind" | "tnnps" | "thread_no_node_processor_spread" => {
+                Some(Self::ThreadNoNodeProcessorSpread)
+            }
+            "s" | "spread" => Some(Self::Spread),
+            "ps" | "processor_spread" => Some(Self::ProcessorSpread),
+            "ts" | "thread_spread" => Some(Self::ThreadSpread),
+            "nnps" | "no_node_processor_spread" => Some(Self::NoNodeProcessorSpread),
+            "nnts" | "no_node_thread_spread" => Some(Self::NoNodeThreadSpread),
+            "ns" | "no_spread" => Some(Self::NoSpread),
+            _ => None,
+        }
+    }
+
+    fn from_system_flag(value: &str) -> Option<Self> {
+        match value {
+            "unbound" => Some(Self::None),
+            _ => Self::from_config(value),
+        }
+    }
+
+    fn is_unbound(self) -> bool {
+        self == Self::None
+    }
+
+    fn sort_name(self) -> &'static str {
+        match self {
+            Self::Spread => "spread",
+            Self::ProcessorSpread => "processor_spread",
+            Self::ThreadSpread => "thread_spread",
+            Self::ThreadNoNodeProcessorSpread => "thread_no_node_processor_spread",
+            Self::NoNodeProcessorSpread => "no_node_processor_spread",
+            Self::NoNodeThreadSpread => "no_node_thread_spread",
+            Self::NoSpread => "no_spread",
+            Self::None => "unbound",
+        }
+    }
+}
+
+impl CpuTopologyState {
+    /// Captures the detected topology and startup bind order while the runtime is initialized.
+    // Port of erts/emulator/beam/erl_cpu_topology.c (erts_early_init_cpu_topology,
+    // erts_init_scheduler_bind_type), OTP-29.1.1.
+    pub(crate) fn new() -> Self {
+        let bind_order = arinsal_args::active_scheduler_options()
+            .0
+            .bind_type
+            .as_deref()
+            .and_then(CpuBindOrder::from_config)
+            .unwrap_or(CpuBindOrder::None);
+        Self {
+            cpuinfo_rwmtx: RwLock::new(CpuTopologyData {
+                user_cpudata: None,
+                system_cpudata: arinsal_alloc::cpuinfo::cpu_topology().to_vec(),
+                cpu_bind_order: bind_order,
+            }),
+        }
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, CpuTopologyData> {
+        self.cpuinfo_rwmtx.read().expect("cpuinfo_rwmtx")
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, CpuTopologyData> {
+        self.cpuinfo_rwmtx.write().expect("cpuinfo_rwmtx")
+    }
+
+    pub(crate) fn user_cpudata(&self) -> Option<arinsal_etf::OwnedTerm> {
+        self.read().user_cpudata.clone()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn system_cpudata(&self) -> Vec<arinsal_alloc::cpuinfo::CpuTopologyEntry> {
+        self.read().system_cpudata.clone()
+    }
+
+    pub(crate) fn scheduler_bind_type(&self) -> &'static str {
+        self.read().cpu_bind_order.sort_name()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn used_cpudata(&self) -> Vec<arinsal_alloc::cpuinfo::CpuTopologyEntry> {
+        let data = self.read();
+        data.user_cpudata
+            .as_ref()
+            .map(topology_bind_entries)
+            .unwrap_or_else(|| data.system_cpudata.clone())
+    }
+}
+
+/// `erts_get_cpu_topology_term` for the `used`, `defined`, and `detected` selectors.
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_get_cpu_topology_term,
+// get_cpu_topology_term), OTP-29.1.1.
+pub(crate) fn system_info_topology_item(
+    process: &mut Process,
+    selector: Term,
+) -> Option<Result<Term, VmError>> {
+    if selector
+        .as_atom()
+        .and_then(|atom| global_atoms().text(atom))
+        == Some("cpu_topology")
+    {
+        return Some(get_used_cpu_topology_term(process));
+    }
+    let owned = arinsal_term::to_owned(selector).ok()?;
+    let arinsal_etf::OwnedTerm::Tuple(parts) = &owned else {
+        return None;
+    };
+    let [
+        arinsal_etf::OwnedTerm::Atom(name),
+        arinsal_etf::OwnedTerm::Atom(kind),
+    ] = parts.as_slice()
+    else {
+        return None;
+    };
+    match (name.as_str(), kind.as_str()) {
+        ("cpu_topology", "detected") => Some(get_detected_cpu_topology_term(process)),
+        ("cpu_topology", "defined") => Some(get_defined_cpu_topology_term(process)),
+        ("cpu_topology", "used") => Some(get_used_cpu_topology_term(process)),
+        ("cpu_topology", _) => Some(Err(super::sys::badarg())),
+        _ => None,
+    }
+}
+
+fn get_used_cpu_topology_term(process: &mut Process) -> Result<Term, VmError> {
+    let topology_state = &process.runtime().cpu_topology;
+    let data = topology_state.read();
+    get_used_cpu_topology_term_locked(process, &data)
+}
+
+fn get_used_cpu_topology_term_locked(
+    process: &mut Process,
+    data: &CpuTopologyData,
+) -> Result<Term, VmError> {
+    match &data.user_cpudata {
+        Some(topology) => arinsal_term::from_owned(
+            topology,
+            &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+        )
+        .map_err(|_| super::sys::badarg()),
+        None => topology_term(process, &data.system_cpudata),
+    }
+}
+
+fn get_defined_cpu_topology_term(process: &mut Process) -> Result<Term, VmError> {
+    let topology_state = &process.runtime().cpu_topology;
+    let data = topology_state.read();
+    match &data.user_cpudata {
+        Some(topology) => arinsal_term::from_owned(
+            topology,
+            &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+        )
+        .map_err(|_| super::sys::badarg()),
+        None => Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
+    }
+}
+
+fn get_detected_cpu_topology_term(process: &mut Process) -> Result<Term, VmError> {
+    let state = &process.runtime().cpu_topology;
+    let data = state.read();
+    topology_term(process, &data.system_cpudata)
+}
+
+// Port of erts/emulator/beam/erl_cpu_topology.c (bld_topology_term), OTP-29.1.1.
+fn topology_term(
+    process: &mut Process,
+    entries: &[arinsal_alloc::cpuinfo::CpuTopologyEntry],
+) -> Result<Term, VmError> {
+    use arinsal_etf::OwnedTerm as O;
+    if entries.is_empty() {
+        return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
+    }
+    fn level(entry: &arinsal_alloc::cpuinfo::CpuTopologyEntry, depth: usize) -> i32 {
+        match depth {
+            0 => entry.node,
+            1 => entry.processor,
+            2 => entry.processor_node,
+            3 => entry.core,
+            4 => entry.thread,
+            _ => entry.logical,
+        }
+    }
+    fn format(
+        entries: &[arinsal_alloc::cpuinfo::CpuTopologyEntry],
+        depth: usize,
+        first: bool,
+    ) -> Vec<O> {
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        if depth == 5 {
+            return vec![O::Tuple(vec![
+                O::Atom("logical".to_owned()),
+                O::Int(i64::from(entries[0].logical)),
+            ])];
+        }
+        let mut output = Vec::new();
+        let mut start = 0;
+        while start < entries.len() {
+            let value = level(&entries[start], depth);
+            let mut end = start + 1;
+            while end < entries.len() && level(&entries[end], depth) == value {
+                end += 1;
+            }
+            let group = &entries[start..end];
+            if start == 0 && end == entries.len() && value == -1 {
+                return format(group, depth + 1, true);
+            }
+            if start == 0 && end == entries.len() && first && depth != 1 && depth != 2 {
+                return format(group, depth + 1, true);
+            }
+            let children = format(group, depth + 1, true);
+            let tag = match depth {
+                0 | 2 => "node",
+                1 => "processor",
+                3 => "core",
+                _ => "thread",
+            };
+            if depth == 0 && value == -1 {
+                output.extend(children);
+            } else {
+                let children = match children.as_slice() {
+                    [only] => only.clone(),
+                    _ => O::List {
+                        elems: children,
+                        tail: Box::new(O::Nil),
+                    },
+                };
+                output.push(O::Tuple(vec![O::Atom(tag.to_owned()), children]));
+            }
+            start = end;
+        }
+        output
+    }
+    let owned = O::List {
+        elems: format(entries, 0, true),
+        tail: Box::new(O::Nil),
+    };
+    arinsal_term::from_owned(
+        &owned,
+        &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+    )
+    .map_err(|_| super::sys::badarg())
+}
+
+/// `erts_set_cpu_topology`: replaces `user_cpudata` under `cpuinfo_rwmtx`.
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_set_cpu_topology), OTP-29.1.1.
+pub(crate) fn set_cpu_topology(
+    process: &mut Process,
+    value: Term,
+    error_function: &str,
+) -> Result<Term, VmError> {
+    let topology_state = &process.runtime().cpu_topology;
+    let scheduler = process
+        .runtime()
+        .scheduler()
+        .map_err(|_| super::sys::badarg())?;
+    let mut data = topology_state.write();
+    let previous = get_used_cpu_topology_term_locked(process, &data)?;
+    let new = if value == Term::atom(arinsal_term::atoms::UNDEFINED) {
+        None
+    } else {
+        let owned = arinsal_term::to_owned(value)
+            .map_err(|_| super::sys::bif_error_for(process, error_function, &[value], "badarg"))?;
+        if !valid_cpu_topology(&owned) {
+            return Err(super::sys::bif_error_for(
+                process,
+                error_function,
+                &[value],
+                "badarg",
+            ));
+        }
+        Some(canonical_cpu_topology(owned))
+    };
+    data.user_cpudata = new;
+    let bindings = scheduler_bindings(&data, scheduler.worker_count());
+    if !scheduler.set_cpu_bindings(&bindings) {
+        drop(data);
+        return Err(super::sys::bif_error_for(
+            process,
+            error_function,
+            &[value],
+            "badarg",
+        ));
+    }
+    Ok(previous)
+}
+
+/// `erts_bind_schedulers`: updates the protected bind order and scheduler CPU map.
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_bind_schedulers), OTP-29.1.1.
+pub(crate) fn bind_schedulers(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
+    let value = args[1];
+    #[cfg(target_os = "linux")]
+    {
+        const NAMES: &[&str] = &[
+            "default_bind",
+            "spread",
+            "processor_spread",
+            "thread_spread",
+            "thread_no_node_processor_spread",
+            "no_node_processor_spread",
+            "no_node_thread_spread",
+            "no_spread",
+            "unbound",
+        ];
+        let Some(name) = super::sys::atom_name(value).filter(|name| NAMES.contains(name)) else {
+            return Err(super::sys::bif_error(
+                process,
+                "system_flag",
+                args,
+                "badarg",
+            ));
+        };
+        let order = CpuBindOrder::from_system_flag(name).expect("validated scheduler bind type");
+        let runtime = process.runtime();
+        let scheduler = runtime.scheduler().map_err(|_| super::sys::badarg())?;
+        let mut data = runtime
+            .cpu_topology
+            .cpuinfo_rwmtx
+            .write()
+            .expect("cpuinfo_rwmtx");
+        let old = data.cpu_bind_order;
+        let bindings = scheduler_bindings_for_order(&data, order, scheduler.worker_count())
+            .ok_or_else(|| super::sys::bif_error(process, "system_flag", args, "badarg"))?;
+        if !scheduler.set_cpu_bindings(&bindings) {
+            return Err(super::sys::bif_error(
+                process,
+                "system_flag",
+                args,
+                "badarg",
+            ));
+        }
+        data.cpu_bind_order = order;
+        Ok(crate::atom_cache::put(old.sort_name()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = value;
+        if value == crate::atom_cache::put("unbound") {
+            Ok(crate::atom_cache::put("unbound"))
+        } else {
+            Err(super::sys::bif_error(
+                process,
+                "system_flag",
+                args,
+                "notsup",
+            ))
+        }
+    }
+}
+
+fn scheduler_bindings(data: &CpuTopologyData, workers: usize) -> Vec<Option<usize>> {
+    scheduler_bindings_for_order(data, data.cpu_bind_order, workers)
+        .expect("stored cpu_bind_order and topology produce a scheduler map")
+}
+
+fn scheduler_bindings_for_order(
+    data: &CpuTopologyData,
+    order: CpuBindOrder,
+    workers: usize,
+) -> Option<Vec<Option<usize>>> {
+    if order.is_unbound() {
+        return Some(vec![None; workers]);
+    }
+    let entries = data
+        .user_cpudata
+        .as_ref()
+        .map(topology_bind_entries)
+        .unwrap_or_else(|| data.system_cpudata.clone());
+    let sorted = arinsal_alloc::cpuinfo::cpu_bind_ordered_entries(&entries, order.sort_name())?;
+    let available = arinsal_alloc::cpuinfo::available_cpu_ids();
+    let cpus = sorted
+        .into_iter()
+        .filter(|entry| {
+            usize::try_from(entry.logical)
+                .ok()
+                .is_some_and(|cpu| available.contains(&cpu))
+        })
+        .map(|entry| Some(entry.logical as usize))
+        .collect::<Vec<_>>();
+    if cpus.is_empty() {
+        return None;
+    }
+    Some(
+        (0..workers)
+            .map(|index| cpus.get(index).copied().flatten())
+            .collect(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn topology_bind_entries(
+    topology: &arinsal_etf::OwnedTerm,
+) -> Vec<arinsal_alloc::cpuinfo::CpuTopologyEntry> {
+    use arinsal_alloc::cpuinfo::CpuTopologyEntry;
+    use arinsal_etf::OwnedTerm as O;
+
+    fn children(term: &O) -> Vec<&O> {
+        match term {
+            O::List { elems, tail } if matches!(tail.as_ref(), O::Nil) => elems.iter().collect(),
+            term => vec![term],
+        }
+    }
+
+    fn append(
+        siblings: &[&O],
+        parent: &str,
+        inherited: CpuTopologyEntry,
+        entries: &mut Vec<CpuTopologyEntry>,
+    ) {
+        for (index, term) in siblings.iter().enumerate() {
+            let O::Tuple(fields) = term else { continue };
+            let (Some(O::Atom(tag)), Some(child)) = (fields.first(), fields.last()) else {
+                continue;
+            };
+            let mut entry = inherited;
+            let Ok(id) = i32::try_from(index) else {
+                continue;
+            };
+            match tag.as_str() {
+                "node" if parent == "processor" => entry.processor_node = id,
+                "node" => entry.node = id,
+                "processor" => entry.processor = id,
+                "core" => entry.core = id,
+                "thread" => entry.thread = id,
+                "logical" => {
+                    let O::Int(logical) = child else { continue };
+                    let Ok(logical) = i32::try_from(*logical) else {
+                        continue;
+                    };
+                    entry.logical = logical;
+                    entries.push(entry);
+                    continue;
+                }
+                _ => continue,
+            }
+            append(&children(child), tag, entry, entries);
+        }
+    }
+
+    let O::List { elems, tail } = topology else {
+        return Vec::new();
+    };
+    if !matches!(tail.as_ref(), O::Nil) {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    let empty = CpuTopologyEntry {
+        node: -1,
+        processor: -1,
+        processor_node: -1,
+        core: -1,
+        thread: -1,
+        logical: -1,
+    };
+    append(
+        &elems.iter().collect::<Vec<_>>(),
+        "root",
+        empty,
+        &mut entries,
+    );
+    entries
+}
+
+fn canonical_cpu_topology(topology: arinsal_etf::OwnedTerm) -> arinsal_etf::OwnedTerm {
+    use arinsal_etf::OwnedTerm as O;
+
+    fn node(term: &O) -> O {
+        let O::Tuple(fields) = term else {
+            return term.clone();
+        };
+        let (tag, child) = match fields.as_slice() {
+            [O::Atom(tag), child] => (tag.as_str(), child),
+            [O::Atom(tag), O::Nil, child] => (tag.as_str(), child),
+            _ => return term.clone(),
+        };
+        let children = match child {
+            O::List { elems, tail } if matches!(tail.as_ref(), O::Nil) => O::List {
+                elems: elems.iter().map(node).collect(),
+                tail: Box::new(O::Nil),
+            },
+            child => node(child),
+        };
+        let children = match &children {
+            O::Tuple(fields) if matches!(fields.first(), Some(O::Atom(name)) if name == "core" || name == "thread") => {
+                fields.get(1).cloned().unwrap_or(O::Nil)
+            }
+            O::List { elems, tail } if elems.len() == 1 && matches!(tail.as_ref(), O::Nil) => {
+                match &elems[0] {
+                    O::Tuple(fields) if matches!(fields.first(), Some(O::Atom(name)) if name == "core" || name == "thread") => {
+                        fields.get(1).cloned().unwrap_or(O::Nil)
+                    }
+                    _ => O::List {
+                        elems: elems.clone(),
+                        tail: tail.clone(),
+                    },
+                }
+            }
+            _ => children,
+        };
+        O::Tuple(vec![O::Atom(tag.into()), children])
+    }
+
+    match &topology {
+        O::List { elems, tail } => O::List {
+            elems: elems.iter().map(node).collect(),
+            tail: tail.clone(),
+        },
+        _ => topology,
+    }
+}
+
+fn valid_cpu_topology(topology: &arinsal_etf::OwnedTerm) -> bool {
+    use arinsal_etf::OwnedTerm;
+
+    let OwnedTerm::List { elems, tail } = topology else {
+        return false;
+    };
+    if !matches!(tail.as_ref(), OwnedTerm::Nil) || elems.is_empty() {
+        return false;
+    }
+    fn visit(node: &OwnedTerm, parent: &str, logical_ids: &mut HashSet<i64>) -> bool {
+        let OwnedTerm::Tuple(fields) = node else {
+            return false;
+        };
+        let (tag, child) = match fields.as_slice() {
+            [OwnedTerm::Atom(tag), child] => (tag.as_str(), child),
+            [OwnedTerm::Atom(tag), OwnedTerm::Nil, child] => (tag.as_str(), child),
+            _ => return false,
+        };
+        let allowed = matches!(
+            (parent, tag),
+            ("root", "node" | "processor" | "core" | "thread")
+                | ("node", "processor" | "core" | "thread" | "logical")
+                | ("processor", "node" | "core" | "thread" | "logical")
+                | ("core", "thread" | "logical")
+                | ("thread", "logical")
+        );
+        if !allowed {
+            return false;
+        }
+        if tag == "logical" {
+            let OwnedTerm::Int(id) = child else {
+                return false;
+            };
+            return (0..65_536).contains(id) && logical_ids.insert(*id);
+        }
+        let mut children = Vec::new();
+        match child {
+            OwnedTerm::List { elems, tail } if matches!(tail.as_ref(), OwnedTerm::Nil) => {
+                children.extend(elems);
+            }
+            _ => children.push(child),
+        }
+        let sibling_tag = children.first().and_then(|child| match child {
+            OwnedTerm::Tuple(fields) => fields.first().and_then(|tag| match tag {
+                OwnedTerm::Atom(tag) => Some(tag.as_str()),
+                _ => None,
+            }),
+            _ => None,
+        });
+        !children.is_empty()
+            && sibling_tag.is_some()
+            && children.into_iter().all(|child| {
+                let same_tag = match &child {
+                    OwnedTerm::Tuple(fields) => matches!(fields.first(), Some(OwnedTerm::Atom(child_tag)) if Some(child_tag.as_str()) == sibling_tag),
+                    _ => false,
+                };
+                same_tag && visit(child, tag, logical_ids)
+            })
+    }
+    let mut logical_ids = HashSet::new();
+    elems
+        .iter()
+        .all(|node| visit(node, "root", &mut logical_ids))
+        && !logical_ids.is_empty()
+}

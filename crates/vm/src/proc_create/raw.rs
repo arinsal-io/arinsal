@@ -241,7 +241,6 @@ pub(crate) fn initialize_spawned(
     let links = LinkTree::default();
     let monitors = MonitorTree::default();
     let lt_monitors = TargetMonitorList::default();
-    let persistent_terms = arinsal_pterm::global_store();
     let apply_inline = [Term::NIL, Term::NIL, Term::NIL];
     let slow = Process::SLOW_INIT;
 
@@ -308,7 +307,6 @@ pub(crate) fn initialize_spawned(
         std::ptr::addr_of_mut!((*process).exit_cont).write(None);
         std::ptr::addr_of_mut!((*process).apply_inline).write(apply_inline);
         std::ptr::addr_of_mut!((*process).apply_inline_len).write(0);
-        std::ptr::addr_of_mut!((*process).persistent_terms).write(persistent_terms);
         std::ptr::addr_of_mut!((*process).exc_class).write(None);
         std::ptr::addr_of_mut!((*process).native_continuation_resume).write(false);
         std::ptr::addr_of_mut!((*process).native_arity_set).write(false);

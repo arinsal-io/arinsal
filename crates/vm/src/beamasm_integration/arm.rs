@@ -108,33 +108,40 @@ fn fragments() -> Option<&'static DispatchFragments> {
                 },
             )
             .ok()?;
-            if let Some((start, end)) = fragments.run_process() {
-                // The beam_run_process stub is a code range of its own (no module), so
-                // `enter_native_function` finds its arity: apply/3 takes three arguments.
-                // The stub has no module or function name, and erts creates no atom for it: the
-                // atom fields name an existing atom, so registration interns nothing at boot.
-                let names = arinsal_term::global_atoms();
-                let module = "$beam_run_process";
-                let undefined = names.get("undefined").expect("predefined atom");
-                let info = crate::NativeFunction {
-                    fragment: true,
-                    start,
-                    end,
-                    module,
-                    module_atom: undefined,
-                    function: module,
-                    function_atom: undefined,
-                    arity: 3,
-                    line: None,
-                    file: None,
-                    file_term: None,
-                    line_table: Default::default(),
-                };
-                crate::register_native_function(info).expect("register run-process stub");
-            }
             Some(fragments)
         })
         .as_ref()
+}
+
+/// Registers the global run-process fragment in the initialized code-index range array.
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:327-397 (`erts_beamasm` module range),
+// OTP-29.1.1.
+pub(crate) fn register_global_code_ranges() {
+    if let Some((start, end)) = fragments()
+        .expect("beamasm_init: the arm fragments")
+        .run_process()
+    {
+        // The stub has no module or function name in erts; `undefined` is an existing atom for
+        // the metadata needed by the native entry bridge.
+        let names = arinsal_term::global_atoms();
+        let module = "$beam_run_process";
+        let undefined = names.get("undefined").expect("predefined atom");
+        let info = crate::NativeFunction {
+            fragment: true,
+            start,
+            end,
+            module,
+            module_atom: undefined,
+            function: module,
+            function_atom: undefined,
+            arity: 3,
+            line: None,
+            file: None,
+            file_term: None,
+            line_table: Default::default(),
+        };
+        crate::register_native_function(info).expect("register run-process stub");
+    }
 }
 
 fn yield_fragments() -> Option<&'static arinsal_beamasm::yield_frag::YieldFragments> {
@@ -352,51 +359,53 @@ pub(crate) fn line_breakpoint_site(address: usize) -> Option<usize> {
         })
 }
 
-/// Enable or disable the native line-breakpoint sites of `line` in `module`.
-// Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:337-348, OTP-29.1.1: the `b next`
-// that skips the trampoline is rewritten to a NOP when the breakpoint is enabled.
-/// Whether the native line table of `module` has an entry for source line `line`.
-// Port of erts/emulator/beam/beam_ranges.c (erts_find_next_code_for_line: a search of the
-// code header's line table), OTP-29.1.1.
-pub(crate) fn native_code_has_line(module: &str, line: u32) -> bool {
-    let Ok(versions) = compiled_versions().read() else {
-        return false;
-    };
-    versions
-        .iter()
-        .filter_map(Weak::upgrade)
-        .filter(|version| version.module == module)
-        .any(|version| {
-            version
-                .native_functions
-                .iter()
-                .any(|function| function.line_table.has_line(line))
-        })
-}
+impl CompiledVersion {
+    pub(crate) fn has_line(&self, line: u32) -> bool {
+        self.native_functions
+            .iter()
+            .any(|function| function.line_table.has_line(line))
+    }
 
-pub(crate) fn patch_native_line_breakpoint(module: &str, line: u32, enabled: bool) {
-    let Ok(mut versions) = compiled_versions().write() else {
-        return;
-    };
-    versions.retain(|version| version.strong_count() != 0);
-    for version in versions
-        .iter()
-        .filter_map(Weak::upgrade)
-        .filter(|version| version.module == module)
-    {
-        for &(site_line, offset, branch) in &version.line_breakpoints {
+    /// Reads the instruction at each line site as `erts_is_line_breakpoint_code` does.
+    // Port of erts/emulator/beam/beam_bp.c (erts_is_line_breakpoint_code), OTP-29.1.1.
+    pub(crate) fn line_breakpoint_enabled(&self, line: u32) -> bool {
+        let Some((_, offset, _)) = self
+            .line_breakpoints
+            .iter()
+            .find(|(site_line, _, _)| *site_line == line)
+        else {
+            return false;
+        };
+        let memory = self
+            .memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::beamasm_integration::raw::read_code_u32(memory.ptr_at(*offset)) == 0xd503_201f
+    }
+
+    /// Reads and patches each code site, as `line_breakpoint_finisher` does per location.
+    // Port of erts/emulator/beam/erl_debugger.c (line_breakpoint_finisher), OTP-29.1.1.
+    pub(crate) fn set_line_breakpoint(&self, line: u32, enabled: bool) {
+        let mut memory = self
+            .memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &(site_line, offset, branch) in &self.line_breakpoints {
             if site_line != line {
                 continue;
             }
-            let instruction = if enabled { 0xd503_201f_u32 } else { branch };
-            if let Ok(mut memory) = version.memory.lock() {
-                let _ = memory.write_bytes(offset, &instruction.to_le_bytes());
+            let current_enabled =
+                crate::beamasm_integration::raw::read_code_u32(memory.ptr_at(offset))
+                    == 0xd503_201f;
+            if current_enabled != enabled {
+                let instruction = if enabled { 0xd503_201f_u32 } else { branch };
+                memory
+                    .write_bytes(offset, &instruction.to_le_bytes())
+                    .expect("line breakpoint site inside the module's code");
             }
         }
     }
-}
 
-impl CompiledVersion {
     /// Address of the code entry for this version's `-on_load` function.
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:994 (get_on_load_address), OTP-29.1.1.
     pub(crate) fn on_load_address(&self) -> Option<usize> {

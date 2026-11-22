@@ -14,12 +14,16 @@ use arinsal_term::{
 use std::collections::HashSet;
 use std::io::Write;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 static BIF_RETURN_TRAP_EXPORT: OnceLock<arinsal_term::ExportEntry> = OnceLock::new();
 static BIF_HANDLE_SIGNALS_RETURN_EXPORT: OnceLock<arinsal_term::ExportEntry> = OnceLock::new();
 static SYSTEM_FLAG_SCHEDULER_WALL_TIME_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> =
+    OnceLock::new();
+static GATHER_SCHED_WALL_TIME_RESULT_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> =
+    OnceLock::new();
+static AWAIT_SCHED_WALL_TIME_MODIFICATIONS_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> =
     OnceLock::new();
 static AWAIT_MICROSTATE_MODIFICATIONS_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> =
     OnceLock::new();
@@ -49,6 +53,18 @@ pub(crate) fn init_trap_exports() {
         "erts_internal",
         "system_flag_scheduler_wall_time",
         1,
+    );
+    crate::bif_traps::init_export_ref(
+        &GATHER_SCHED_WALL_TIME_RESULT_EXPORT,
+        "erts_internal",
+        "gather_sched_wall_time_result",
+        1,
+    );
+    crate::bif_traps::init_export_ref(
+        &AWAIT_SCHED_WALL_TIME_MODIFICATIONS_EXPORT,
+        "erts_internal",
+        "await_sched_wall_time_modifications",
+        2,
     );
     crate::bif_traps::init_export_ref(
         &AWAIT_MICROSTATE_MODIFICATIONS_EXPORT,
@@ -91,6 +107,20 @@ pub(crate) fn system_flag_scheduler_wall_time_export() -> &'static arinsal_term:
         .expect("system_flag_scheduler_wall_time initialized by erl_init")
 }
 
+fn gather_sched_wall_time_result_export() -> &'static arinsal_term::ExportEntry {
+    GATHER_SCHED_WALL_TIME_RESULT_EXPORT
+        .get()
+        .copied()
+        .expect("gather_sched_wall_time_result export initialized by erl_init")
+}
+
+fn await_sched_wall_time_modifications_export() -> &'static arinsal_term::ExportEntry {
+    AWAIT_SCHED_WALL_TIME_MODIFICATIONS_EXPORT
+        .get()
+        .copied()
+        .expect("await_sched_wall_time_modifications export initialized by erl_init")
+}
+
 pub(crate) fn await_microstate_modifications_export() -> &'static arinsal_term::ExportEntry {
     AWAIT_MICROSTATE_MODIFICATIONS_EXPORT
         .get()
@@ -117,11 +147,6 @@ const RECORD: u64 = 0x1c;
 const SUB_BITS: u64 = 0x24;
 const MAP: u64 = 0x2c;
 
-#[derive(Clone)]
-struct SchedBase {
-    started: Instant,
-    active_ns: Vec<u64>,
-}
 /// Clock origins captured when the VM boots and copied into its runtime.
 #[derive(Clone, Copy)]
 pub(crate) struct StatisticsOrigins {
@@ -186,7 +211,7 @@ pub(crate) fn handle_cla(
     request: &mut arinsal_sched::LiteralAreaCopyRequest<Message>,
     limit: i32,
 ) -> Result<HandleClaResult, VmError> {
-    let store = process.persistent_terms;
+    let store = process.persistent_terms();
     let Some(area) = store.retired_area(request.area_id) else {
         return Ok(HandleClaResult::Complete {
             result: Term::atom(arinsal_term::atoms::OK),
@@ -263,7 +288,7 @@ pub(crate) fn copy_literal_area(
     how: arinsal_sched::LiteralCopyHow,
     requester: arinsal_sched::Pid,
 ) -> Result<(), VmError> {
-    let store = process.persistent_terms;
+    let store = process.persistent_terms();
     let Some(area) = store.retired_area(area_id) else {
         reply_literal_area_copy(ctx, request, requester, Term::atom(arinsal_term::atoms::OK))?;
         return Ok(());
@@ -587,7 +612,7 @@ fn persistent_update(
     args: &[Term],
     update: impl FnOnce(&arinsal_pterm::Store) -> Result<Term, VmError>,
 ) -> Result<Term, VmError> {
-    let store = process.persistent_terms;
+    let store = process.persistent_terms();
     let pid = process.self_pid().expect("a running BIF process has a pid");
     let owner = persistent_owner(pid);
     // ERTS_BIF_YIELDn(BIF_TRAP_EXPORT(...)) while another process holds the permission.
@@ -759,7 +784,7 @@ pub(crate) extern "C" fn persistent_term_get_1(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    match process.persistent_terms.get(key) {
+    match process.persistent_terms().get(key) {
         Some(value) => crate::native_hooks::raw(value),
         None => crate::natives::bif::bif_ret(c_p, i, Err(badarg())),
     }
@@ -776,7 +801,7 @@ pub(crate) extern "C" fn persistent_term_get_2(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    crate::native_hooks::raw(process.persistent_terms.get(key).unwrap_or(default))
+    crate::native_hooks::raw(process.persistent_terms().get(key).unwrap_or(default))
 }
 
 /// `persistent_term:erase/1`.
@@ -823,7 +848,7 @@ pub(crate) extern "C" fn persistent_term_info_0(
 }
 
 fn persistent_term_info(process: &mut Process) -> Result<Term, VmError> {
-    let (count, memory) = process.persistent_terms.info();
+    let (count, memory) = process.persistent_terms().info();
     let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
     (|| {
         let count = TermBuilder::new(&mut heap)
@@ -899,7 +924,7 @@ pub(crate) fn wake_literal_collector(
     process: &Process,
     esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
 ) {
-    let store = process.persistent_terms;
+    let store = process.persistent_terms();
     if !store.has_retired() {
         return;
     }
@@ -931,7 +956,7 @@ fn get_all_step(process: &mut Process) -> Result<Term, VmError> {
         .as_ref()
         .is_none_or(|cold| cold.persistent_get_all.is_none())
     {
-        let snapshot = process.persistent_terms.snapshot();
+        let snapshot = process.persistent_terms().snapshot();
         let remaining = snapshot.len();
         process.cold_mut().persistent_get_all =
             Some(Box::new(crate::proc_create::PersistentGetAll {
@@ -1363,7 +1388,7 @@ pub(crate) fn system_info_process_item(
         // Port of erts/emulator/beam/erl_bif_info.c (system_info_1 garbage_collection), OTP-29.1.1:
         // the four tuples in the order erts conses them.
         Some("garbage_collection") => Some((|| {
-            let defaults = gc_defaults(process.runtime);
+            let defaults = gc_defaults(process.runtime());
             let max_heap =
                 Term::small(i64::try_from(defaults.max_heap().size).map_err(|_| badarg())?)
                     .ok_or_else(badarg)?;
@@ -1385,7 +1410,7 @@ pub(crate) fn system_info_process_item(
             cons_list(process, &[max_heap, bin_vheap, heap, sweep])
         })()),
         Some("fullsweep_after") => {
-            let value = gc_defaults(process.runtime).max_gen_gcs();
+            let value = gc_defaults(process.runtime()).max_gen_gcs();
             Some(tagged(process, "fullsweep_after", u64::from(value)))
         }
         // Port of erts/emulator/beam/erl_bif_info.c:2884-2885, OTP-29.1.1.
@@ -1393,15 +1418,15 @@ pub(crate) fn system_info_process_item(
             Some(Term::small(trace_control_word_value(process)).ok_or_else(badarg))
         }
         Some("min_heap_size") => {
-            let value = gc_defaults(process.runtime).min_heap_size();
+            let value = gc_defaults(process.runtime()).min_heap_size();
             Some(tagged(process, "min_heap_size", value as u64))
         }
         Some("min_bin_vheap_size") => {
-            let value = gc_defaults(process.runtime).min_bin_vheap_size();
+            let value = gc_defaults(process.runtime()).min_bin_vheap_size();
             Some(tagged(process, "min_bin_vheap_size", value as u64))
         }
         Some("max_heap_size") => {
-            let value = gc_defaults(process.runtime).max_heap();
+            let value = gc_defaults(process.runtime()).max_heap();
             Some(max_heap_map(process, value))
         }
         Some("multi_scheduling") => {
@@ -1415,14 +1440,8 @@ pub(crate) fn system_info_process_item(
         // Port of erts/emulator/beam/erl_bif_info.c:3251 and
         // erts/emulator/beam/erl_cpu_topology.c:662-692, OTP-29.1.1.
         Some("scheduler_bind_type") => {
-            let bind_type = runtime_state(process)
-                .cpu_bind_order
-                .lock()
-                .expect("CPU bind order")
-                .clone()
-                .or_else(|| arinsal_args::active_scheduler_options().0.bind_type)
-                .unwrap_or_else(|| "u".to_owned());
-            let atom_name = match bind_type.as_str() {
+            let bind_type = process.runtime().cpu_topology.scheduler_bind_type();
+            let atom_name = match bind_type {
                 "default_bind" => "thread_no_node_processor_spread",
                 "spread" | "s" => "spread",
                 "processor_spread" | "ps" => "processor_spread",
@@ -1591,36 +1610,22 @@ pub(crate) fn system_info_dump(process: &mut Process, selector: &str) -> Result<
 }
 
 pub(crate) fn system_logger(process: &Process) -> Term {
-    system_logger_in(runtime_state(process), process.runtime)
+    runtime_state(process).system_logger()
 }
 
 /// `erts_set_system_logger(am_logger)` of the dispatcher after a bad logger pid.
 pub(crate) fn reset_system_logger(runtime: &crate::process::Runtime) {
-    *runtime
+    runtime
         .statistics
-        .system_logger
-        .lock()
-        .expect("system logger") = Term::atom(arinsal_term::atoms::LOGGER);
+        .set_system_logger(Term::atom(arinsal_term::atoms::LOGGER));
 }
 
 /// `erts_get_system_logger` of `runtime`.
 pub(crate) fn runtime_system_logger(runtime: &crate::process::Runtime) -> Term {
-    system_logger_in(&runtime.statistics, Some(runtime))
+    runtime.statistics.system_logger()
 }
 
-// Port of erts/emulator/beam/erl_trace.c (`erts_get_system_logger`; the dispatcher resets a
-// dead logger pid to `logger`), OTP-29.1.1.
-fn system_logger_in(state: &StatisticsState, runtime: Option<&crate::process::Runtime>) -> Term {
-    let mut current = state.system_logger.lock().expect("system logger");
-    if let Some(pid) = arinsal_sched::Pid::from_term(*current)
-        && runtime
-            .and_then(|runtime| runtime.scheduler().ok())
-            .is_some_and(|scheduler| !scheduler.lookup(pid))
-    {
-        *current = Term::atom(arinsal_term::atoms::LOGGER);
-    }
-    *current
-}
+// Port of erts/emulator/beam/erl_trace.c (erts_get_system_logger, erts_set_system_logger), OTP-29.1.1.
 
 // Port of erts/emulator/beam/erl_alloc.c:1708-1840 (handle_args), OTP-29.1.1.
 fn allocator_global_settings(
@@ -1741,13 +1746,6 @@ pub(crate) fn allocator_system_info(process: &mut Process, name: &str) -> Result
         return Err(badarg());
     };
     apply_allocator_overrides(&mut spec, name, &configured.flags, schedulers);
-    if let Some(sbct) = DYN_SBCT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(name)
-    {
-        spec.sbct = *sbct;
-    }
     if !spec.enabled {
         alloc_atoms::note_disabled_allocator(name);
         return owned_system_info(process, O::Atom("false".into()));
@@ -1780,8 +1778,13 @@ pub(crate) fn allocator_system_info(process: &mut Process, name: &str) -> Result
                     tail: Box::new(O::Nil),
                 },
             ]));
-            entries.push(option("options", allocator_options(&spec, global)));
-            if let Some(info) = arinsal_alloc::typed::allocator_info(name, index) {
+            let info = arinsal_alloc::typed::allocator_info(name, index);
+            let mut instance_spec = spec;
+            if let Some(info) = &info {
+                instance_spec.sbct = info.options.sbct as u64;
+            }
+            entries.push(option("options", allocator_options(&instance_spec, global)));
+            if let Some(info) = info {
                 entries.push(option("mbcs", allocator_class_info(name, &info.mbcs)));
                 entries.push(option("sbcs", allocator_class_info(name, &info.sbcs)));
                 entries.push(option(
@@ -2917,7 +2920,7 @@ pub(crate) struct MemorySources {
 
 impl MemorySources {
     pub(crate) fn gather(process: &Process) -> Self {
-        let (_, persistent) = process.persistent_terms.info();
+        let (_, persistent) = process.persistent_terms().info();
         let runtime = process.runtime.as_ref();
         Self {
             atom: global_atoms().memory(),
@@ -3179,39 +3182,22 @@ fn system_flag(
             // Port of erts/emulator/beam/bif.c:5284 and
             // erts/emulator/beam/erl_cpu_topology.c:714, OTP-29.1.1.
             warn_deprecated_scheduler_bind(process);
-            set_scheduler_bind_type(process, args)
+            crate::natives::erl_cpu_topology::bind_schedulers(process, args)
         }
         "cpu_topology" => {
             // Port of erts/emulator/beam/bif.c:5276 and
             // erts/emulator/beam/erl_cpu_topology.c:1348, OTP-29.1.1.
             warn_deprecated_cpu_topology(process);
-            set_cpu_topology(process, args[1], "set_cpu_topology")
+            crate::natives::erl_cpu_topology::set_cpu_topology(process, args[1], "set_cpu_topology")
         }
         "internal_cpu_topology" => {
             // Port of erts/emulator/beam/bif.c:5272 and
             // erts/emulator/beam/erl_cpu_topology.c:1348, OTP-29.1.1.
-            set_cpu_topology(process, args[1], "system_flag")
+            crate::natives::erl_cpu_topology::set_cpu_topology(process, args[1], "system_flag")
         }
         "erts_alloc" => erts_alloc_flag(process, args[1]),
         "system_logger" => set_system_logger(process, args[1]),
         _ => Err(badarg()),
-    }
-}
-
-// Port of erts/emulator/beam/erl_cpu_topology.c:1348 (`erts_set_cpu_topology`), OTP-29.1.1.
-fn cpu_topology_info(process: &mut Process) -> Result<Term, VmError> {
-    let current = runtime_state(process)
-        .cpu_topology
-        .lock()
-        .expect("CPU topology state")
-        .clone();
-    match current {
-        Some(topology) => arinsal_term::from_owned(
-            &topology,
-            &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
-        )
-        .map_err(|_| badarg()),
-        None => detected_cpu_topology_info(process),
     }
 }
 
@@ -3226,7 +3212,7 @@ pub(crate) fn system_info_topology_item(
         .and_then(|atom| global_atoms().text(atom))
         == Some("cpu_topology")
     {
-        return Some(cpu_topology_info(process));
+        return crate::natives::erl_cpu_topology::system_info_topology_item(process, selector);
     }
     let owned = arinsal_term::to_owned(selector).ok()?;
     let arinsal_etf::OwnedTerm::Tuple(parts) = &owned else {
@@ -3248,412 +3234,11 @@ pub(crate) fn system_info_topology_item(
             Some(Ok(Term::small(std::mem::size_of::<usize>() as i64).unwrap()))
         }
         ("wordsize", _) => Some(Err(badarg())),
-        ("cpu_topology", "detected") => Some(detected_cpu_topology_info(process)),
-        ("cpu_topology", "defined") => Some(defined_cpu_topology_info(process)),
-        ("cpu_topology", "used") => Some(cpu_topology_info(process)),
-        ("cpu_topology", _) => Some(Err(badarg())),
+        ("cpu_topology", _) => {
+            crate::natives::erl_cpu_topology::system_info_topology_item(process, selector)
+        }
         _ => None,
     }
-}
-
-fn defined_cpu_topology_info(process: &mut Process) -> Result<Term, VmError> {
-    let current = runtime_state(process)
-        .cpu_topology
-        .lock()
-        .expect("CPU topology state")
-        .clone();
-    match current {
-        Some(topology) => arinsal_term::from_owned(
-            &topology,
-            &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
-        )
-        .map_err(|_| badarg()),
-        None => Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
-    }
-}
-
-// Port of erts/emulator/beam/erl_cpu_topology.c (bld_topology_term) and
-// erts/preloaded/src/erlang.erl (format_cpu_topology/cput_i2e), OTP-29.1.1.
-fn detected_cpu_topology_info(process: &mut Process) -> Result<Term, VmError> {
-    use arinsal_etf::OwnedTerm as O;
-    let entries = arinsal_alloc::cpuinfo::cpu_topology();
-    if entries.is_empty() {
-        return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
-    }
-    fn level(entry: &arinsal_alloc::cpuinfo::CpuTopologyEntry, depth: usize) -> i32 {
-        match depth {
-            0 => entry.node,
-            1 => entry.processor,
-            2 => entry.processor_node,
-            3 => entry.core,
-            4 => entry.thread,
-            _ => entry.logical,
-        }
-    }
-    fn format(
-        entries: &[arinsal_alloc::cpuinfo::CpuTopologyEntry],
-        depth: usize,
-        first: bool,
-    ) -> Vec<O> {
-        if entries.is_empty() {
-            return Vec::new();
-        }
-        if depth == 5 {
-            return vec![O::Tuple(vec![
-                O::Atom("logical".to_owned()),
-                O::Int(i64::from(entries[0].logical)),
-            ])];
-        }
-        let mut output = Vec::new();
-        let mut start = 0;
-        while start < entries.len() {
-            let value = level(&entries[start], depth);
-            let mut end = start + 1;
-            while end < entries.len() && level(&entries[end], depth) == value {
-                end += 1;
-            }
-            let group = &entries[start..end];
-            if start == 0 && end == entries.len() && value == -1 {
-                return format(group, depth + 1, true);
-            }
-            if start == 0 && end == entries.len() && first && depth != 1 && depth != 2 {
-                return format(group, depth + 1, true);
-            }
-            let children = format(group, depth + 1, true);
-            let tag = match depth {
-                0 | 2 => "node",
-                1 => "processor",
-                3 => "core",
-                _ => "thread",
-            };
-            if depth == 0 && value == -1 {
-                output.extend(children);
-            } else {
-                let children = match children.as_slice() {
-                    [only] => only.clone(),
-                    _ => O::List {
-                        elems: children,
-                        tail: Box::new(O::Nil),
-                    },
-                };
-                output.push(O::Tuple(vec![O::Atom(tag.to_owned()), children]));
-            }
-            start = end;
-        }
-        output
-    }
-    let owned = O::List {
-        elems: format(entries, 0, true),
-        tail: Box::new(O::Nil),
-    };
-    arinsal_term::from_owned(
-        &owned,
-        &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
-    )
-    .map_err(|_| badarg())
-}
-
-fn set_cpu_topology(
-    process: &mut Process,
-    value: Term,
-    error_function: &str,
-) -> Result<Term, VmError> {
-    let previous = cpu_topology_info(process)?;
-    let new = if value == Term::atom(arinsal_term::atoms::UNDEFINED) {
-        None
-    } else {
-        let owned = arinsal_term::to_owned(value)
-            .map_err(|_| bif_error_for(process, error_function, &[value], "badarg"))?;
-        if !valid_cpu_topology(&owned) {
-            return Err(bif_error_for(process, error_function, &[value], "badarg"));
-        }
-        Some(canonical_cpu_topology(owned))
-    };
-    let mut current = runtime_state(process)
-        .cpu_topology
-        .lock()
-        .expect("CPU topology state");
-    *current = new;
-    Ok(previous)
-}
-
-// Port of erts/emulator/beam/erl_cpu_topology.c:714 (`erts_bind_schedulers`), OTP-29.1.1.
-fn set_scheduler_bind_type(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
-    let value = args[1];
-    #[cfg(target_os = "linux")]
-    {
-        let names = [
-            "default_bind",
-            "spread",
-            "processor_spread",
-            "thread_spread",
-            "thread_no_node_processor_spread",
-            "no_node_processor_spread",
-            "no_node_thread_spread",
-            "no_spread",
-            "unbound",
-        ];
-        let Some(name) = atom_name(value).filter(|name| names.contains(name)) else {
-            return Err(bif_error(process, "system_flag", args, "badarg"));
-        };
-        let available = arinsal_alloc::cpuinfo::available_cpu_ids();
-        let runtime = process.runtime.as_ref().ok_or_else(badarg)?;
-        let scheduler = runtime.scheduler().map_err(|_| badarg())?;
-        let old = runtime_state(process)
-            .cpu_bind_order
-            .lock()
-            .expect("CPU bind order")
-            .clone()
-            .unwrap_or_else(|| "unbound".to_owned());
-        let bindings = if name == "unbound" {
-            vec![None; scheduler.worker_count()]
-        } else {
-            let defined = runtime_state(process)
-                .cpu_topology
-                .lock()
-                .expect("CPU topology state")
-                .clone();
-            let entries = defined
-                .as_ref()
-                .map(topology_bind_entries)
-                .unwrap_or_else(|| arinsal_alloc::cpuinfo::cpu_topology().to_vec());
-            let Some(topology) = arinsal_alloc::cpuinfo::cpu_bind_ordered_entries(&entries, name)
-            else {
-                return Err(bif_error(process, "system_flag", args, "badarg"));
-            };
-            let cpus = topology
-                .into_iter()
-                .filter(|entry| {
-                    usize::try_from(entry.logical)
-                        .ok()
-                        .is_some_and(|cpu| available.contains(&cpu))
-                })
-                .map(|entry| Some(entry.logical as usize))
-                .collect::<Vec<_>>();
-            if cpus.is_empty() {
-                return Err(bif_error(process, "system_flag", args, "badarg"));
-            }
-            (0..scheduler.worker_count())
-                .map(|index| cpus.get(index).copied().flatten())
-                .collect()
-        };
-        if !scheduler.set_cpu_bindings(&bindings) {
-            return Err(bif_error(process, "system_flag", args, "badarg"));
-        }
-        let stored_name = if name == "default_bind" {
-            "thread_no_node_processor_spread"
-        } else {
-            name
-        };
-        *runtime_state(process)
-            .cpu_bind_order
-            .lock()
-            .expect("CPU bind order") = Some(stored_name.to_owned());
-        Ok(crate::atom_cache::put(&old))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = value;
-        if value == crate::atom_cache::put("unbound") {
-            Ok(crate::atom_cache::put("unbound"))
-        } else {
-            Err(bif_error(process, "system_flag", args, "notsup"))
-        }
-    }
-}
-
-// Port of erts/emulator/beam/erl_cpu_topology.c (erts_set_cpu_topology,
-// create_tmp_cpu_topology_copy), OTP-29.1.1.
-#[cfg(target_os = "linux")]
-fn topology_bind_entries(
-    topology: &arinsal_etf::OwnedTerm,
-) -> Vec<arinsal_alloc::cpuinfo::CpuTopologyEntry> {
-    use arinsal_alloc::cpuinfo::CpuTopologyEntry;
-    use arinsal_etf::OwnedTerm as O;
-
-    fn children(term: &O) -> Vec<&O> {
-        match term {
-            O::List { elems, tail } if matches!(tail.as_ref(), O::Nil) => elems.iter().collect(),
-            term => vec![term],
-        }
-    }
-
-    fn append(
-        siblings: &[&O],
-        parent: &str,
-        inherited: CpuTopologyEntry,
-        entries: &mut Vec<CpuTopologyEntry>,
-    ) {
-        for (index, term) in siblings.iter().enumerate() {
-            let O::Tuple(fields) = term else { continue };
-            let (Some(O::Atom(tag)), Some(child)) = (fields.first(), fields.last()) else {
-                continue;
-            };
-            let mut entry = inherited;
-            let Ok(id) = i32::try_from(index) else {
-                continue;
-            };
-            match tag.as_str() {
-                "node" if parent == "processor" => entry.processor_node = id,
-                "node" => entry.node = id,
-                "processor" => entry.processor = id,
-                "core" => entry.core = id,
-                "thread" => entry.thread = id,
-                "logical" => {
-                    let O::Int(logical) = child else { continue };
-                    let Ok(logical) = i32::try_from(*logical) else {
-                        continue;
-                    };
-                    entry.logical = logical;
-                    entries.push(entry);
-                    continue;
-                }
-                _ => continue,
-            }
-            append(&children(child), tag, entry, entries);
-        }
-    }
-
-    let O::List { elems, tail } = topology else {
-        return Vec::new();
-    };
-    if !matches!(tail.as_ref(), O::Nil) {
-        return Vec::new();
-    }
-    let mut entries = Vec::new();
-    let empty = CpuTopologyEntry {
-        node: -1,
-        processor: -1,
-        processor_node: -1,
-        core: -1,
-        thread: -1,
-        logical: -1,
-    };
-    append(
-        &elems.iter().collect::<Vec<_>>(),
-        "root",
-        empty,
-        &mut entries,
-    );
-    entries
-}
-
-// The Erlang wrapper accepts the historical {Tag, [], Children} spelling and
-// formats singleton core/thread levels away after assigning their implicit id 0.
-fn canonical_cpu_topology(topology: arinsal_etf::OwnedTerm) -> arinsal_etf::OwnedTerm {
-    use arinsal_etf::OwnedTerm as O;
-
-    fn node(term: &O) -> O {
-        let O::Tuple(fields) = term else {
-            return term.clone();
-        };
-        let (tag, child) = match fields.as_slice() {
-            [O::Atom(tag), child] => (tag.as_str(), child),
-            [O::Atom(tag), O::Nil, child] => (tag.as_str(), child),
-            _ => return term.clone(),
-        };
-        let children = match child {
-            O::List { elems, tail } if matches!(tail.as_ref(), O::Nil) => O::List {
-                elems: elems.iter().map(node).collect(),
-                tail: Box::new(O::Nil),
-            },
-            child => node(child),
-        };
-        let children = match &children {
-            O::Tuple(fields) if matches!(fields.first(), Some(O::Atom(name)) if name == "core" || name == "thread") => {
-                fields.get(1).cloned().unwrap_or(O::Nil)
-            }
-            O::List { elems, tail } if elems.len() == 1 && matches!(tail.as_ref(), O::Nil) => {
-                match &elems[0] {
-                    O::Tuple(fields) if matches!(fields.first(), Some(O::Atom(name)) if name == "core" || name == "thread") => {
-                        fields.get(1).cloned().unwrap_or(O::Nil)
-                    }
-                    _ => O::List {
-                        elems: elems.clone(),
-                        tail: tail.clone(),
-                    },
-                }
-            }
-            _ => children,
-        };
-        O::Tuple(vec![O::Atom(tag.into()), children])
-    }
-
-    match &topology {
-        O::List { elems, tail } => O::List {
-            elems: elems.iter().map(node).collect(),
-            tail: tail.clone(),
-        },
-        _ => topology,
-    }
-}
-
-fn valid_cpu_topology(topology: &arinsal_etf::OwnedTerm) -> bool {
-    use arinsal_etf::OwnedTerm;
-
-    let OwnedTerm::List { elems, tail } = topology else {
-        return false;
-    };
-    if !matches!(tail.as_ref(), OwnedTerm::Nil) || elems.is_empty() {
-        return false;
-    }
-    fn visit(node: &OwnedTerm, parent: &str, logical_ids: &mut HashSet<i64>) -> bool {
-        let OwnedTerm::Tuple(fields) = node else {
-            return false;
-        };
-        let (tag, child) = match fields.as_slice() {
-            [OwnedTerm::Atom(tag), child] => (tag.as_str(), child),
-            [OwnedTerm::Atom(tag), OwnedTerm::Nil, child] => (tag.as_str(), child),
-            _ => return false,
-        };
-        let allowed = matches!(
-            (parent, tag),
-            ("root", "node" | "processor" | "core" | "thread")
-                | ("node", "processor" | "core" | "thread" | "logical")
-                | ("processor", "node" | "core" | "thread" | "logical")
-                | ("core", "thread" | "logical")
-                | ("thread", "logical")
-        );
-        if !allowed {
-            return false;
-        }
-        if tag == "logical" {
-            let OwnedTerm::Int(id) = child else {
-                return false;
-            };
-            return (0..65_536).contains(id) && logical_ids.insert(*id);
-        }
-        let mut children = Vec::new();
-        match child {
-            OwnedTerm::List { elems, tail } if matches!(tail.as_ref(), OwnedTerm::Nil) => {
-                children.extend(elems);
-            }
-            _ => children.push(child),
-        }
-        let sibling_tag = children.first().and_then(|child| match child {
-            OwnedTerm::Tuple(fields) => fields.first().and_then(|tag| match tag {
-                OwnedTerm::Atom(tag) => Some(tag.as_str()),
-                _ => None,
-            }),
-            _ => None,
-        });
-        !children.is_empty()
-            && sibling_tag.is_some()
-            && children
-                .into_iter()
-                .all(|child| {
-                    let same_tag = match &child {
-                        OwnedTerm::Tuple(fields) => matches!(fields.first(), Some(OwnedTerm::Atom(child_tag)) if Some(child_tag.as_str()) == sibling_tag),
-                        _ => false,
-                    };
-                    same_tag && visit(child, tag, logical_ids)
-                })
-    }
-    let mut logical_ids = HashSet::new();
-    elems
-        .iter()
-        .all(|node| visit(node, "root", &mut logical_ids))
-        && !logical_ids.is_empty()
 }
 
 /// `erts_fake_scheduler_bindings`: bind-order sort of the used topology, as a tuple of logical ids.
@@ -3662,23 +3247,14 @@ pub(crate) fn fake_scheduler_bindings(process: &mut Process, how: &str) -> Resul
     if how == "unbound" {
         return Ok(Term::atom(arinsal_term::atoms::FALSE));
     }
-    let defined = runtime_state(process)
-        .cpu_topology
-        .lock()
-        .expect("CPU topology state")
-        .clone();
     let entries = {
         #[cfg(target_os = "linux")]
         {
-            defined
-                .as_ref()
-                .map(topology_bind_entries)
-                .unwrap_or_else(|| arinsal_alloc::cpuinfo::cpu_topology().to_vec())
+            process.runtime().cpu_topology.used_cpudata()
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = defined;
-            arinsal_alloc::cpuinfo::cpu_topology().to_vec()
+            process.runtime().cpu_topology.system_cpudata()
         }
     };
     if entries.is_empty() {
@@ -3707,7 +3283,7 @@ enum CpuGroupsKind {
 /// `erlang:system_info(reader_groups_map | decentralized_counter_groups_map)`.
 // Port of erts/emulator/beam/erl_cpu_topology.c:1853-1869 and :1710-1721, OTP-29.1.1.
 fn cpu_groups_map_info(process: &mut Process, kind: CpuGroupsKind) -> Result<Term, VmError> {
-    let groups = default_cpu_groups(kind);
+    let groups = default_cpu_groups(process, kind);
     if groups <= 0 {
         return Ok(Term::NIL);
     }
@@ -3716,10 +3292,10 @@ fn cpu_groups_map_info(process: &mut Process, kind: CpuGroupsKind) -> Result<Ter
 
 /// Group count from `erts_early_init_cpu_topology` with the default max (`+rg` / flxctr caps).
 // Port of erts/emulator/beam/erl_cpu_topology.c:1705-1721, OTP-29.1.1.
-fn default_cpu_groups(kind: CpuGroupsKind) -> i64 {
+fn default_cpu_groups(process: &Process, kind: CpuGroupsKind) -> i64 {
     const ERTS_MAX_READER_GROUPS: i64 = 64;
     const ERTS_MAX_FLXCTR_GROUPS: i64 = 256;
-    let no_schedulers = i64::try_from(schedulers_total()).unwrap_or(i64::MAX);
+    let no_schedulers = i64::try_from(schedulers_total(process.runtime())).unwrap_or(i64::MAX);
     let configured = i64::try_from(arinsal_alloc::cpuinfo::cpu_info().configured).unwrap_or(-1);
     let mut max_main_threads = if configured <= 0 { -1 } else { configured };
     if max_main_threads > no_schedulers || max_main_threads < 0 {
@@ -3757,11 +3333,7 @@ pub(crate) fn reader_groups_map(process: &mut Process, groups: i64) -> Result<Te
     if groups <= 0 {
         return Err(badarg());
     }
-    let topology = runtime_state(process)
-        .cpu_topology
-        .lock()
-        .expect("CPU topology state")
-        .clone();
+    let topology = process.runtime().cpu_topology.user_cpudata();
 
     // The group builder only needs the ordered hierarchy levels associated with
     // each logical processor. The synthetic ids preserve sibling boundaries.
@@ -4108,7 +3680,12 @@ fn warn_deprecated_cpu_topology(process: &mut Process) {
     );
 }
 
-fn bif_error_for(_process: &mut Process, function: &str, args: &[Term], reason: &str) -> VmError {
+pub(crate) fn bif_error_for(
+    _process: &mut Process,
+    function: &str,
+    args: &[Term],
+    reason: &str,
+) -> VmError {
     let mut trap = crate::exceptions::Trap::error(crate::atom_cache::put(reason));
     trap.top = Some(crate::stacktrace::TopFrame::Bif {
         module: global_atoms().intern("erlang").expect("built-in atom"),
@@ -4122,7 +3699,12 @@ fn bif_error_for(_process: &mut Process, function: &str, args: &[Term], reason: 
     VmError::Trap(trap)
 }
 
-fn bif_error(process: &mut Process, function: &str, args: &[Term], reason: &str) -> VmError {
+pub(crate) fn bif_error(
+    process: &mut Process,
+    function: &str,
+    args: &[Term],
+    reason: &str,
+) -> VmError {
     bif_error_for(process, function, args, reason)
 }
 
@@ -4209,16 +3791,8 @@ fn erts_alloc_flag(process: &mut Process, value: Term) -> Result<Term, VmError> 
     if accepted != Some(true) {
         return Ok(Term::atom(arinsal_term::atoms::NOTSUP));
     }
-    DYN_SBCT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(allocator.clone(), amount);
     Ok(Term::atom(arinsal_term::atoms::OK))
 }
-
-/// Dynamic `sbct` values set through `system_flag(erts_alloc, ...)`, by allocator name.
-static DYN_SBCT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
-    std::sync::LazyLock::new(Default::default);
 
 pub(crate) fn set_system_logger(process: &Process, value: Term) -> Result<Term, VmError> {
     // Port of erts/emulator/beam/erl_trace.c:2486, OTP-29.1.1.
@@ -4228,68 +3802,147 @@ pub(crate) fn set_system_logger(process: &Process, value: Term) -> Result<Term, 
     {
         return Err(badarg());
     }
-    let mut current = runtime_state(process)
-        .system_logger
-        .lock()
-        .expect("system logger");
-    Ok(std::mem::replace(&mut *current, value))
+    Ok(runtime_state(process).set_system_logger(value))
 }
 
 fn set_scheduler_wall_enabled(
-    process: &Process,
+    process: &mut Process,
     esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
     enable: bool,
 ) -> Result<Term, VmError> {
-    let mut state = runtime_state(process)
-        .sched_wall
-        .lock()
-        .expect("scheduler wall time");
-    let previous = state.is_some();
-    if enable && state.is_none() {
-        *state = Some(SchedBase {
-            started: Instant::now(),
-            active_ns: Vec::new(),
-        });
-    } else if !enable {
-        *state = None;
-    }
-    drop(state);
-    set_runtime_accounting(process, esdp);
-    if enable && !previous {
-        let active_ns = scheduler_stats(process, Some(esdp))
-            .map_or_else(Vec::new, |stats| all_active_ns(&stats));
-        runtime_state(process)
-            .sched_wall
-            .lock()
-            .expect("scheduler wall time")
-            .as_mut()
-            .unwrap()
-            .active_ns = active_ns;
-    }
-    Ok(Term::atom(if previous {
-        arinsal_term::atoms::TRUE
-    } else {
-        arinsal_term::atoms::FALSE
-    }))
+    arinsal_sched::RunCtx::with_current(esdp, |ctx| {
+        erts_sched_wall_time_request(process, esdp, ctx, Some(enable), false, false)
+    })
+    .expect("scheduler wall-time BIF runs with a current process")
 }
 
-fn set_runtime_accounting(
-    process: &Process,
+/// The request shared by `reply_sched_wall_time` on every regular scheduler.
+// Port of erts/emulator/beam/erl_process.c (ErtsSchedWallTimeReq), OTP-29.1.1.
+struct ErtsSchedWallTimeReq {
+    set: bool,
+    enable: bool,
+    proc: arinsal_sched::Pid,
+    reference: arinsal_etf::OwnedTerm,
+    req_sched: usize,
+    want_dirty_cpu: bool,
+    want_dirty_io: bool,
+}
+
+/// Builds one scheduler's message and sends it from misc aux work.
+// Port of erts/emulator/beam/erl_process.c (reply_sched_wall_time), OTP-29.1.1.
+fn reply_sched_wall_time(
     esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
+    request: &ErtsSchedWallTimeReq,
 ) {
-    let enabled = runtime_state(process)
-        .sched_wall
-        .lock()
-        .expect("scheduler wall time")
-        .is_some();
-    if let Some(scheduler) = process
-        .runtime
-        .as_ref()
-        .and_then(|runtime| runtime.scheduler().ok())
-    {
-        scheduler.set_accounting_enabled(enabled);
+    if request.set {
+        esdp.set_wall_time_enabled(request.enable);
     }
-    esdp.set_wall_accounting_enabled(enabled);
+
+    let message = if request.set {
+        request.reference.clone()
+    } else if !esdp.scheduler_wall_time_enabled() {
+        arinsal_etf::OwnedTerm::Tuple(vec![
+            request.reference.clone(),
+            arinsal_etf::OwnedTerm::Atom("undefined".into()),
+        ])
+    } else {
+        let snapshot = esdp.scheduler_wall_time_snapshot();
+        let row = scheduler_wall_time_row(snapshot);
+        let result = if esdp.scheduler_id() == Some(request.req_sched)
+            && (request.want_dirty_cpu || request.want_dirty_io)
+        {
+            let mut rows = vec![row];
+            rows.extend(
+                esdp.dirty_scheduler_wall_time_snapshots(request.want_dirty_io)
+                    .into_iter()
+                    .map(scheduler_wall_time_row),
+            );
+            arinsal_etf::OwnedTerm::list(rows)
+        } else {
+            row
+        };
+        arinsal_etf::OwnedTerm::Tuple(vec![request.reference.clone(), result])
+    };
+    let message = crate::process::Message::from_owned(&message)
+        .expect("scheduler wall-time reply fits its message heap");
+    crate::erl_trace::send_sys_msg_proc(request.proc, request.proc, message);
+}
+
+/// Requests one `reply_sched_wall_time` per normal scheduler and traps to the preloaded gatherer.
+// Port of erts/emulator/beam/erl_process.c (erts_sched_wall_time_request), OTP-29.1.1.
+fn erts_sched_wall_time_request(
+    process: &mut Process,
+    esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    set: Option<bool>,
+    want_dirty_cpu: bool,
+    want_dirty_io: bool,
+) -> Result<Term, VmError> {
+    let previous = esdp.scheduler_wall_time_enabled();
+    if set.is_none() && !previous {
+        return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
+    }
+
+    let reference_id = process.next_ref();
+    let reference = crate::signals::reference(process, reference_id)?;
+    let owned_reference = arinsal_term::to_owned(reference)
+        .map_err(|_| crate::natives::erl_process::system_limit())?;
+    let request = Arc::new(ErtsSchedWallTimeReq {
+        set: set.is_some(),
+        enable: set.unwrap_or(false),
+        proc: ctx.pid(),
+        reference: owned_reference,
+        req_sched: ctx
+            .scheduler_id()
+            .expect("scheduler wall-time request runs on a normal scheduler"),
+        want_dirty_cpu,
+        want_dirty_io,
+    });
+    let scheduler_count = ctx.scheduler_count();
+    let other_schedulers = Arc::clone(&request);
+    ctx.erts_schedule_multi_misc_aux_work_tids(true, 1, scheduler_count, move || {
+        arinsal_sched::erts_get_scheduler_data::<crate::Process, _>(|esdp| {
+            reply_sched_wall_time(esdp, &other_schedulers);
+        })
+        .expect("scheduler wall-time aux work runs on a scheduler thread");
+    });
+    reply_sched_wall_time(esdp, &request);
+
+    if set.is_some() {
+        Err(VmError::TrapExport(crate::ExportTrap::new(
+            await_sched_wall_time_modifications_export(),
+            vec![
+                reference,
+                Term::atom(if previous {
+                    arinsal_term::atoms::TRUE
+                } else {
+                    arinsal_term::atoms::FALSE
+                }),
+            ],
+        )))
+    } else {
+        Err(VmError::TrapExport(crate::ExportTrap::new(
+            gather_sched_wall_time_result_export(),
+            vec![reference],
+        )))
+    }
+}
+
+fn scheduler_wall_time_row(
+    snapshot: arinsal_sched::SchedulerWallTimeSnapshot,
+) -> arinsal_etf::OwnedTerm {
+    arinsal_etf::OwnedTerm::Tuple(vec![
+        arinsal_etf::OwnedTerm::Int(i64::from(snapshot.scheduler)),
+        scheduler_wall_time_integer(snapshot.working_ns / 1_000),
+        scheduler_wall_time_integer(snapshot.total_ns / 1_000),
+    ])
+}
+
+fn scheduler_wall_time_integer(value: u64) -> arinsal_etf::OwnedTerm {
+    i64::try_from(value).map_or_else(
+        |_| arinsal_etf::OwnedTerm::BigInt(value.into()),
+        arinsal_etf::OwnedTerm::Int,
+    )
 }
 
 /// Statistics counters and bookkeeping of one runtime; erts keeps them in emulator globals.
@@ -4302,10 +3955,7 @@ pub(crate) struct StatisticsState {
     last_wall_ms: AtomicU64,
     cpu_origin_ns: u64,
     wall_origin: Instant,
-    cpu_topology: Mutex<Option<arinsal_etf::OwnedTerm>>,
-    cpu_bind_order: Mutex<Option<String>>,
-    sched_wall: Mutex<Option<SchedBase>>,
-    system_logger: Mutex<Term>,
+    system_logger: AtomicU64,
 }
 
 /// `erlang:system_flag/2` state of one runtime.
@@ -4332,23 +3982,27 @@ impl StatisticsState {
             last_wall_ms: AtomicU64::new(0),
             cpu_origin_ns: origins.cpu_ns,
             wall_origin: origins.wall,
-            cpu_topology: Mutex::new(None),
-            cpu_bind_order: Mutex::new(None),
-            sched_wall: Mutex::new(None),
-            system_logger: Mutex::new(Term::atom(arinsal_term::atoms::LOGGER)),
+            system_logger: AtomicU64::new(Term::atom(arinsal_term::atoms::LOGGER).word()),
         }
+    }
+
+    /// Reads the immediate logger term from the atomic word owned by this runtime.
+    // Port of erts/emulator/beam/erl_trace.c (erts_get_system_logger), OTP-29.1.1.
+    fn system_logger(&self) -> Term {
+        Term::from_immed_word(self.system_logger.load(Ordering::Relaxed))
+            .expect("system_logger is an atom or pid")
+    }
+
+    /// Replaces the logger term with one atomic exchange.
+    // Port of erts/emulator/beam/erl_trace.c (erts_set_system_logger), OTP-29.1.1.
+    fn set_system_logger(&self, logger: Term) -> Term {
+        Term::from_immed_word(self.system_logger.swap(logger.word(), Ordering::Relaxed))
+            .expect("system_logger is an atom or pid")
     }
 }
 
 fn runtime_state(process: &Process) -> &StatisticsState {
-    static UNATTACHED: OnceLock<StatisticsState> = OnceLock::new();
-    process
-        .runtime
-        .as_ref()
-        .map(|runtime| &runtime.statistics)
-        .unwrap_or_else(|| {
-            UNATTACHED.get_or_init(|| StatisticsState::new(StatisticsOrigins::now()))
-        })
+    &process.runtime().statistics
 }
 
 pub(crate) struct GcSpawnDefaults {
@@ -4357,7 +4011,7 @@ pub(crate) struct GcSpawnDefaults {
     pub(crate) min_bin_vheap_size: i64,
 }
 
-pub(crate) fn gc_spawn_defaults(runtime: Option<&crate::process::Runtime>) -> GcSpawnDefaults {
+pub(crate) fn gc_spawn_defaults(runtime: &crate::process::Runtime) -> GcSpawnDefaults {
     let defaults = gc_defaults(runtime);
     GcSpawnDefaults {
         fullsweep_after: defaults.max_gen_gcs(),
@@ -4467,13 +4121,9 @@ impl GcDefaults {
     }
 }
 
-/// GC defaults of `runtime`; an evaluation without a runtime shares one boot-time set.
-pub(crate) fn gc_defaults(runtime: Option<&crate::process::Runtime>) -> &GcDefaults {
-    static UNATTACHED: OnceLock<GcDefaults> = OnceLock::new();
-    match runtime {
-        Some(runtime) => &runtime.gc_defaults,
-        None => UNATTACHED.get_or_init(GcDefaults::boot),
-    }
+/// GC defaults owned by the process runtime.
+pub(crate) fn gc_defaults(runtime: &crate::process::Runtime) -> &GcDefaults {
+    &runtime.gc_defaults
 }
 
 pub(crate) fn multi_scheduling_blocked(process: &Process) -> bool {
@@ -4481,12 +4131,10 @@ pub(crate) fn multi_scheduling_blocked(process: &Process) -> bool {
 }
 
 fn multi_scheduling_state(process: &Process) -> &'static str {
-    match process.runtime.as_ref() {
-        Some(runtime) => runtime
-            .scheduler()
-            .map_or("enabled", |scheduler| scheduler.multi_scheduling_state()),
-        None => "enabled",
-    }
+    process
+        .runtime()
+        .scheduler()
+        .map_or("enabled", |scheduler| scheduler.multi_scheduling_state())
 }
 
 fn multi_scheduling_blockers(process: &mut Process, normal: bool) -> Result<Term, VmError> {
@@ -4515,7 +4163,7 @@ fn multi_scheduling_blockers(process: &mut Process, normal: bool) -> Result<Term
 }
 
 pub(crate) fn normalize_spawn_heap_minimum(
-    runtime: Option<&crate::process::Runtime>,
+    runtime: &crate::process::Runtime,
     requested: Option<usize>,
     binary: bool,
 ) -> usize {
@@ -4531,45 +4179,46 @@ pub(crate) fn normalize_spawn_heap_minimum(
     }
 }
 
-/// `erlang:system_info(schedulers)` at boot: the scheduler count `driver_system_info` reports.
-pub(crate) fn schedulers_total() -> usize {
-    SystemFlags::boot().schedulers_total
+/// `erlang:system_info(schedulers)` of this runtime.
+pub(crate) fn schedulers_total(runtime: &crate::process::Runtime) -> usize {
+    with_runtime_flags(runtime, |flags| flags.schedulers_total)
 }
 
 impl SystemFlags {
+    /// Number of normal scheduler slots selected during runtime initialization.
+    pub(crate) fn schedulers_total(&self) -> usize {
+        self.schedulers_total
+    }
+
     /// Values a runtime boots with, from the command line and the environment.
     pub(crate) fn boot() -> Self {
-        static BOOT: OnceLock<SystemFlags> = OnceLock::new();
-        BOOT.get_or_init(|| {
-            let (cpus, cpus_online) = logical_processors();
-            let emulator = arinsal_args::active_emulator_flags();
-            let (
-                schedulers_total,
-                schedulers_online,
-                dirty_cpu_total,
-                dirty_cpu_online,
-                dirty_io_total,
-            ) = boot_scheduler_counts_from(cpus, cpus_online, &emulator);
-            SystemFlags {
-                // Port of erts/emulator/beam/erl_init.c:1162-1163 (+A zero clamp), OTP-29.1.1.
-                thread_pool_size: emulator.async_threads.unwrap_or(1).max(1) as usize,
-                schedulers_online,
-                schedulers_total,
-                dirty_cpu_online,
-                dirty_cpu_total,
-                dirty_io_total,
-                trace_word: 0,
-                outstanding: (cpus as u64).saturating_mul(2),
-            }
-        })
-        .clone()
+        let (cpus, cpus_online) = logical_processors();
+        let emulator = arinsal_args::active_emulator_flags();
+        let (
+            schedulers_total,
+            schedulers_online,
+            dirty_cpu_total,
+            dirty_cpu_online,
+            dirty_io_total,
+        ) = boot_scheduler_counts_from(cpus, cpus_online, &emulator);
+        SystemFlags {
+            // Port of erts/emulator/beam/erl_init.c:1162-1163 (+A zero clamp), OTP-29.1.1.
+            thread_pool_size: emulator.async_threads.unwrap_or(1).max(1) as usize,
+            schedulers_online,
+            schedulers_total,
+            dirty_cpu_online,
+            dirty_cpu_total,
+            dirty_io_total,
+            trace_word: 0,
+            outstanding: (cpus as u64).saturating_mul(2),
+        }
     }
 }
 
 /// erts keeps these flags in the emulator's globals; every runtime is a separate emulator
 /// here, and several runtimes can share one OS process.
 fn with_flags<T>(process: &Process, body: impl FnOnce(&mut SystemFlags) -> T) -> T {
-    with_runtime_flags(process.runtime, body)
+    with_runtime_flags(process.runtime.expect("process belongs to a runtime"), body)
 }
 
 /// A snapshot of the flags for code that allocates on `process` while reading them.
@@ -4581,18 +4230,15 @@ fn read_flags<T>(process: &mut Process, body: impl FnOnce(&mut Process, &SystemF
 /// Flags of `runtime`; an unscheduled evaluation without a runtime sees the boot values
 /// and its changes are dropped.
 pub(crate) fn with_runtime_flags<T>(
-    runtime: Option<&crate::process::Runtime>,
+    runtime: &crate::process::Runtime,
     body: impl FnOnce(&mut SystemFlags) -> T,
 ) -> T {
-    match runtime {
-        Some(runtime) => body(&mut runtime.system_flags.lock().expect("system flags")),
-        None => body(&mut SystemFlags::boot()),
-    }
+    body(&mut runtime.system_flags.lock().expect("system flags"))
 }
 
 /// Dirty CPU total and online, and dirty I/O scheduler counts chosen at boot.
 pub(crate) fn dirty_scheduler_defaults(runtime: &crate::process::Runtime) -> (usize, usize, usize) {
-    with_runtime_flags(Some(runtime), |flags| {
+    with_runtime_flags(runtime, |flags| {
         (
             flags.dirty_cpu_total,
             flags.dirty_cpu_online,
@@ -4602,7 +4248,7 @@ pub(crate) fn dirty_scheduler_defaults(runtime: &crate::process::Runtime) -> (us
 }
 
 pub(crate) fn scheduler_online_default(runtime: &crate::process::Runtime) -> usize {
-    with_runtime_flags(Some(runtime), |flags| flags.schedulers_online)
+    with_runtime_flags(runtime, |flags| flags.schedulers_online)
 }
 
 #[cfg(test)]
@@ -4873,7 +4519,7 @@ fn schedulers_online(process: &Process, value: Term, dirty: bool) -> Result<Term
 fn fullsweep_after(process: &Process, value: Term) -> Result<Term, VmError> {
     let requested = value.as_small().filter(|n| *n >= 0).ok_or_else(badarg)?;
     let stored = u16::try_from(requested).unwrap_or(u16::MAX);
-    let previous = gc_defaults(process.runtime)
+    let previous = gc_defaults(process.runtime())
         .max_gen_gcs
         .swap(u32::from(stored), Ordering::Relaxed);
     Ok(Term::small(i64::from(previous)).unwrap())
@@ -4883,7 +4529,7 @@ fn heap_minimum(process: &Process, value: Term, heap: bool) -> Result<Term, VmEr
     let requested = value.as_small().filter(|n| *n >= 0).ok_or_else(badarg)?;
     let requested = usize::try_from(requested).unwrap_or(usize::MAX);
     let rounded = arinsal_term::erts_next_heap_size(requested, 0) as i64;
-    let defaults = gc_defaults(process.runtime);
+    let defaults = gc_defaults(process.runtime());
     let slot = if heap {
         &defaults.min_heap_size
     } else {
@@ -4969,7 +4615,7 @@ fn scheduling_statistics_term(process: &mut Process, total: bool) -> Result<Term
 
 fn max_heap_flag(process: &mut Process, value: Term) -> Result<Term, VmError> {
     let parsed = parse_system_max_heap(process, value)?;
-    let defaults = gc_defaults(process.runtime);
+    let defaults = gc_defaults(process.runtime());
     if parsed.size < defaults.min_heap_size() as u64 && parsed.size != 0 {
         return Err(badarg());
     }
@@ -4980,9 +4626,7 @@ fn max_heap_flag(process: &mut Process, value: Term) -> Result<Term, VmError> {
 
 /// The current system-wide max_heap_size flags: erts parses every max_heap_size value starting from them
 /// (erts/emulator/beam/erl_process.c erts_max_heap_size: `*max_heap_flags = H_MAX_FLAGS`), OTP-29.1.1.
-pub(crate) fn system_max_heap(
-    runtime: Option<&crate::process::Runtime>,
-) -> crate::process::MaxHeap {
+pub(crate) fn system_max_heap(runtime: &crate::process::Runtime) -> crate::process::MaxHeap {
     gc_defaults(runtime).max_heap()
 }
 
@@ -4992,7 +4636,7 @@ fn parse_system_max_heap(
 ) -> Result<crate::process::MaxHeap, VmError> {
     let mut limit = crate::process::MaxHeap {
         size: 0,
-        ..system_max_heap(process.runtime)
+        ..system_max_heap(process.runtime())
     };
     if let Some(size) = value.as_small() {
         if size < 0 {
@@ -5354,22 +4998,6 @@ fn logical_processors() -> (usize, usize) {
     arinsal_alloc::cpuinfo::default_schedulers()
 }
 
-fn scheduler_stats(
-    process: &Process,
-    esdp: Option<&arinsal_sched::ErtsSchedulerData<crate::Process>>,
-) -> Option<arinsal_sched::SchedulerStats> {
-    if let Some(esdp) = esdp {
-        return Some(
-            esdp.scheduler_stats(u32::try_from(current_reductions(process)).unwrap_or(u32::MAX)),
-        );
-    }
-    process
-        .runtime
-        .as_ref()
-        .and_then(|runtime| runtime.scheduler().ok())
-        .map(|scheduler| scheduler.stats())
-}
-
 /// Active normal schedulers: all online ones unless multi scheduling is blocked.
 // Port of erts/emulator/beam/erl_process.c:8130-8152 (erts_schedulers_state), OTP-29.1.1.
 pub(crate) fn normal_schedulers_active(process: &Process) -> usize {
@@ -5475,73 +5103,18 @@ fn queue_counts(
         .unwrap_or_else(|| vec![0; slots])
 }
 
-/// Active nanoseconds of the normal, then dirty CPU, then dirty I/O scheduler threads.
-fn all_active_ns(stats: &arinsal_sched::SchedulerStats) -> Vec<u64> {
-    let mut all = stats.active_ns.clone();
-    all.extend_from_slice(&stats.dirty_active_ns[0]);
-    all.extend_from_slice(&stats.dirty_active_ns[1]);
-    all
-}
-
 fn scheduler_wall(
     process: &mut Process,
     esdp: Option<&arinsal_sched::ErtsSchedulerData<crate::Process>>,
     include_dirty_io: bool,
 ) -> Result<Term, VmError> {
-    // Port of erts/emulator/beam/erl_process.c scheduler active/total time accounting, OTP-29.1.1.
-    let base = runtime_state(process)
-        .sched_wall
-        .lock()
-        .expect("scheduler wall time")
-        .clone();
-    let Some(base) = base else {
+    let Some(esdp) = esdp else {
         return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
     };
-    let total_us = u64::try_from(base.started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let stats = scheduler_stats(process, esdp);
-    let (schedulers, dirty_cpu, dirty_io) = with_flags(process, |flags| {
-        (
-            flags.schedulers_total,
-            flags.dirty_cpu_total,
-            flags.dirty_io_total,
-        )
-    });
-    let now = stats.as_ref().map_or_else(Vec::new, all_active_ns);
-    let normal_len = stats.as_ref().map_or(0, |stats| stats.active_ns.len());
-    // Port of erts/emulator/beam/erl_process.c:3044 (erts_sched_wall_time_request): one entry
-    // per normal scheduler, then per dirty CPU and, for `_all`, dirty I/O scheduler.
-    let active_us = |index: usize| {
-        now.get(index)
-            .copied()
-            .unwrap_or(0)
-            .saturating_sub(base.active_ns.get(index).copied().unwrap_or(0))
-            / 1_000
-    };
-    let mut entries = Vec::new();
-    for id in 0..schedulers {
-        entries.push(triple(process, (id + 1) as u64, active_us(id), total_us)?);
-    }
-    for id in 0..dirty_cpu {
-        let active = active_us(normal_len + id);
-        entries.push(triple(
-            process,
-            (schedulers + id + 1) as u64,
-            active,
-            total_us,
-        )?);
-    }
-    if include_dirty_io {
-        for id in 0..dirty_io {
-            let active = active_us(normal_len + dirty_cpu + id);
-            entries.push(triple(
-                process,
-                (schedulers + dirty_cpu + id + 1) as u64,
-                active,
-                total_us,
-            )?);
-        }
-    }
-    cons_list(process, &entries)
+    arinsal_sched::RunCtx::with_current(esdp, |ctx| {
+        erts_sched_wall_time_request(process, esdp, ctx, None, true, include_dirty_io)
+    })
+    .expect("statistics scheduler-wall-time BIF runs with a current process")
 }
 
 fn microstate(
@@ -5683,7 +5256,7 @@ fn check_io_info(process: &mut Process) -> Result<Term, VmError> {
     cons_list(process, &sets)
 }
 
-fn atom_name(term: Term) -> Option<&'static str> {
+pub(crate) fn atom_name(term: Term) -> Option<&'static str> {
     global_atoms().text(term.as_atom()?)
 }
 
@@ -5751,7 +5324,7 @@ fn int_tuple(process: &mut Process, values: &[u64]) -> Result<Term, VmError> {
     tuple(process, &terms)
 }
 
-fn badarg() -> VmError {
+pub(crate) fn badarg() -> VmError {
     VmError::Trap(crate::exceptions::Trap::error(Term::atom(
         arinsal_term::atoms::BADARG,
     )))
@@ -5761,6 +5334,7 @@ fn badarg() -> VmError {
 mod tests {
     use super::*;
     use arinsal_difftest::{CallResult, RefErl};
+    use std::sync::Mutex;
 
     /// Tests that change or read the process-global scheduler flags run one
     /// at a time; the flags are shared by every test in this binary.
@@ -5771,6 +5345,8 @@ mod tests {
         process: &mut Process,
         selector: Term,
     ) -> Option<Result<Term, VmError>> {
+        let runtime = crate::erl_init::erts_runtime().expect("test runtime initialized");
+        process.set_runtime(Some(runtime));
         Some(crate::natives::erl_bif_info::system_info_body(
             process, selector,
         ))
@@ -5886,6 +5462,7 @@ mod tests {
             let expected =
                 reference.call("erts_internal", "garbage_collect", &[OwnedTerm::atom(mode)]);
             let mut process = Process::new();
+            process.set_runtime(Some(crate::erl_init::erts_runtime().unwrap()));
             let term = Term::atom(global_atoms().intern(mode).unwrap());
             let mut regs = [crate::native_hooks::raw(term)];
             let raw = crate::natives::bif::erts_internal_garbage_collect_1(
@@ -5897,6 +5474,7 @@ mod tests {
             assert_eq!(expected, CallResult::Ok(to_owned(actual).unwrap()));
         }
         let mut process = Process::new();
+        process.set_runtime(Some(crate::erl_init::erts_runtime().unwrap()));
         let term = Term::atom(global_atoms().intern("other").unwrap());
         let mut regs = [crate::native_hooks::raw(term)];
         let raw = crate::natives::bif::erts_internal_garbage_collect_1(
@@ -6185,6 +5763,19 @@ mod tests {
             &["+MZe", "true"],
             "erlang:system_info({allocator,test_alloc})",
         );
+        let mut vm = crate::boot::test_node();
+        fn query(vm: &mut crate::Vm, selector: &O) -> O {
+            let mut process = Process::new();
+            process.set_runtime(Some(crate::erl_init::erts_runtime().unwrap()));
+            let input = from_owned(
+                selector,
+                &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+            )
+            .unwrap();
+            vm.eval_scheduled("erlang", "system_info", &[input], 0)
+                .unwrap_or_else(|error| panic!("system_info({selector:?}): {error:?}"))
+                .term
+        }
         let O::Tuple(default_values) = &default_output else {
             panic!("OTP default allocator query was not a tuple");
         };
@@ -6335,25 +5926,13 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            // The node first: erts initializes the persistent-term store with erl_init, before
-            // any process exists.
-            drop(crate::boot::test_node());
-            let mut process = Process::new();
-            let input = from_owned(
-                &O::Tuple(vec![O::Atom("allocator".into()), O::Atom(name.into())]),
-                &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
-            )
-            .unwrap();
-            let actual = system_info_test_item(&crate::boot::test_node(), &mut process, input)
-                .unwrap()
-                .unwrap();
+            let selector = O::Tuple(vec![O::Atom("allocator".into()), O::Atom(name.into())]);
+            let actual = query(&mut vm, &selector);
+            let projected_actual = project(&actual);
+            let expected = project(&default_infos[index]);
+            similar_asserts::assert_eq!(projected_actual, expected, "{name}");
             assert_eq!(
-                project(&to_owned(actual).unwrap()),
-                project(&default_infos[index]),
-                "{name}"
-            );
-            assert_eq!(
-                project_allocator_options(&to_owned(actual).unwrap()),
+                project_allocator_options(&actual),
                 project_allocator_options(&default_infos[index]),
                 "{name} allocator options"
             );
@@ -6363,16 +5942,7 @@ mod tests {
             (O::Atom("allocator".into()), &default_values[1]),
             (O::Atom("alloc_util_allocators".into()), &default_values[2]),
         ] {
-            let mut process = Process::new();
-            let input = from_owned(
-                &selector,
-                &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
-            )
-            .unwrap();
-            let actual = system_info_test_item(&crate::boot::test_node(), &mut process, input)
-                .unwrap()
-                .unwrap();
-            assert_eq!(to_owned(actual).unwrap(), *expected, "{selector}");
+            assert_eq!(query(&mut vm, &selector), *expected, "{selector}");
         }
 
         let names = ["eheap_alloc", "sl_alloc", "ets_alloc", "binary_alloc"];
@@ -6414,20 +5984,10 @@ mod tests {
         };
         arinsal_args::configure_allocator_options(active);
         for name in names {
-            let mut process = Process::new();
-            let input = from_owned(
+            actual_infos.push(query(
+                &mut vm,
                 &O::Tuple(vec![O::Atom("allocator".into()), O::Atom(name.into())]),
-                &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
-            )
-            .unwrap();
-            actual_infos.push(
-                to_owned(
-                    system_info_test_item(&crate::boot::test_node(), &mut process, input)
-                        .unwrap()
-                        .unwrap(),
-                )
-                .unwrap(),
-            );
+            ));
         }
         let O::Tuple(flagged_expected) = &expected else {
             panic!("OTP flagged allocator result was not a tuple");
@@ -6447,30 +6007,20 @@ mod tests {
                 "allocator options with +M switches"
             );
         }
-        let mut process = Process::new();
-        let input = Term::atom(global_atoms().intern("allocator").unwrap());
-        let actual = system_info_test_item(&crate::boot::test_node(), &mut process, input)
-            .unwrap()
-            .unwrap();
         assert_eq!(
-            to_owned(actual).unwrap(),
+            query(&mut vm, &O::Atom("allocator".into())),
             flagged_expected[2],
             "global allocator configuration with +M switches"
         );
-        let mut process = Process::new();
-        let input = from_owned(
+        let actual = query(
+            &mut vm,
             &O::Tuple(vec![
                 O::Atom("allocator".into()),
                 O::Atom("mseg_alloc".into()),
             ]),
-            &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
-        )
-        .unwrap();
-        let actual = system_info_test_item(&crate::boot::test_node(), &mut process, input)
-            .unwrap()
-            .unwrap();
+        );
         assert_eq!(
-            project_allocator_options(&to_owned(actual).unwrap()),
+            project_allocator_options(&actual),
             project_allocator_options(&flagged_expected[1]),
             "mseg allocator options with +MM switches"
         );
@@ -6482,20 +6032,15 @@ mod tests {
             }],
             ..Default::default()
         });
-        let mut process = Process::new();
-        let input = from_owned(
+        let actual = query(
+            &mut vm,
             &O::Tuple(vec![
                 O::Atom("allocator".into()),
                 O::Atom("test_alloc".into()),
             ]),
-            &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
-        )
-        .unwrap();
-        let actual = system_info_test_item(&crate::boot::test_node(), &mut process, input)
-            .unwrap()
-            .unwrap();
+        );
         assert_eq!(
-            project_allocator_options(&to_owned(actual).unwrap()),
+            project_allocator_options(&actual),
             project_allocator_options(&test_expected),
             "enabled test allocator options"
         );
@@ -6508,6 +6053,8 @@ mod tests {
             eprintln!("erl unavailable; skipping queue shape differential test");
             return;
         };
+        let _vm = crate::boot::test_node();
+        let runtime = crate::erl_init::erts_runtime().expect("test runtime initialized");
         for selector in [
             "run_queue_lengths",
             "run_queue_lengths_all",
@@ -6517,7 +6064,9 @@ mod tests {
             let expected = reference.call("erlang", "statistics", &[OwnedTerm::atom(selector)]);
             let mut heap = VecHeap::new();
             let input = from_owned(&OwnedTerm::atom(selector), &mut heap).unwrap();
-            let actual = statistics(&mut Process::new(), None, input)
+            let mut process = Process::new();
+            process.set_runtime(Some(runtime));
+            let actual = statistics(&mut process, None, input)
                 .and_then(|term| to_owned(term).map_err(|_| badarg()))
                 .unwrap();
             match (&actual, &expected) {
@@ -6534,7 +6083,8 @@ mod tests {
 
     #[test]
     fn sched_acct_run_queue_totals_equal_scheduler_slots() {
-        let process = Process::new();
+        let mut process = Process::new();
+        process.set_runtime(Some(crate::erl_init::erts_runtime().unwrap()));
         let lengths = queue_counts(&process, None, false, false);
         let all = queue_counts(&process, None, false, true);
         assert_eq!(lengths.iter().sum::<u64>(), 0);
@@ -6548,6 +6098,8 @@ mod tests {
             eprintln!("erl unavailable; skipping statistics differential test");
             return;
         };
+        let _vm = crate::boot::test_node();
+        let runtime = crate::erl_init::erts_runtime().expect("test runtime initialized");
         for key in [
             "runtime",
             "wall_clock",
@@ -6567,6 +6119,7 @@ mod tests {
             let mut input_heap = VecHeap::new();
             let input = from_owned(&OwnedTerm::atom(key), &mut input_heap).unwrap();
             let mut process = Process::new();
+            process.set_runtime(Some(runtime));
             let actual = statistics(&mut process, None, input)
                 .and_then(|term| to_owned(term).map_err(|_| badarg()));
             match (actual, expected) {
@@ -6581,11 +6134,13 @@ mod tests {
         }
         let mut heap = VecHeap::new();
         let micro = from_owned(&OwnedTerm::atom("microstate_accounting"), &mut heap).unwrap();
-        let actual = statistics(&mut Process::new(), None, micro)
+        let mut process = Process::new();
+        process.set_runtime(Some(runtime));
+        let actual = statistics(&mut process, None, micro)
             .and_then(|term| to_owned(term).map_err(|_| badarg()))
             .expect("microstate");
         assert_eq!(actual, OwnedTerm::atom("undefined"));
         let invalid = from_owned(&OwnedTerm::atom("invalid"), &mut heap).unwrap();
-        assert!(statistics(&mut Process::new(), None, invalid).is_err());
+        assert!(statistics(&mut process, None, invalid).is_err());
     }
 }

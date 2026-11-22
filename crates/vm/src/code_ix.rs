@@ -10,11 +10,11 @@
 //! runs with `ERTS_SAVE_CALLS_CODE_IX`, whose address of every export is the save_calls
 //! dispatch fragment.
 
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 mod raw;
-use raw::{RawSlot, RetireOp};
+use raw::{CodeRanges, RawSlot, RetireOp};
 pub(crate) use raw::{later_data, magic_from_later_data, magic_payload as raw_magic_payload};
 
 use crate::Process;
@@ -151,9 +151,10 @@ pub(crate) struct CodeIndexes {
     catches: [RawSlot<crate::beam_catches::CatchVec>; ERTS_NUM_CODE_IX],
     /// `bccix[ERTS_NUM_CODE_IX]` (beam_catches.c): free list and high mark of each pool.
     bccix: crate::beam_catches::Bccix,
-    /// `r[ERTS_NUM_CODE_IX]` in beam_ranges.c: sorted module ranges. Readers load the
-    /// active slot and binary-search it; publishing a new `Arc` takes no reader lock.
-    ranges: [RawSlot<Vec<crate::native_bridge::ModuleRange>>; ERTS_NUM_CODE_IX],
+    /// `r[ERTS_NUM_CODE_IX]` in beam_ranges.c: sorted module ranges.
+    ranges: [RawSlot<CodeRanges>; ERTS_NUM_CODE_IX],
+    /// `r[ERTS_NUM_CODE_IX].mid` in beam_ranges.c: the per-index search midpoint.
+    range_mid: [AtomicUsize; ERTS_NUM_CODE_IX],
     /// Installed when the owning runtime creates its scheduler; boot-time replacements wait here.
     retire_hook: OnceLock<Box<dyn Fn(RetireOp) + Send + Sync>>,
     /// Boot and no-progress replacements stay owned here until scheduler progress resumes or the
@@ -184,7 +185,8 @@ impl CodeIndexes {
             tables: std::array::from_fn(|_| RawSlot::new(Arc::clone(&initial))),
             catches: std::array::from_fn(|_| RawSlot::new(Arc::clone(&catch_vec))),
             bccix,
-            ranges: std::array::from_fn(|_| RawSlot::new(crate::native_bridge::code_ranges())),
+            ranges: std::array::from_fn(|_| RawSlot::new(Arc::new(CodeRanges::new(0)))),
+            range_mid: std::array::from_fn(|_| AtomicUsize::new(0)),
             retire_hook: OnceLock::new(),
             pending_retired: Mutex::new(Vec::new()),
             permission: Mutex::default(),
@@ -280,19 +282,6 @@ impl CodeIndexes {
         self.store_raw_slot(&self.catches[ix], vec);
     }
 
-    /// Module ranges of `erts_active_code_ix()`.
-    // Port of erts/emulator/beam/beam_ranges.c:307-327 (`find_range` reads `r[erts_active_code_ix()]`
-    // with no lock), OTP-29.1.1.
-    pub(crate) fn with_code_ranges<R>(
-        &self,
-        read: impl FnOnce(&[crate::native_bridge::ModuleRange]) -> R,
-    ) -> R {
-        self.seize(true);
-        let result = self.ranges[self.active()].read(|ranges| read(ranges.as_slice()));
-        self.release();
-        result
-    }
-
     /// Read ranges and module tables from one active code index without cloning their `Arc`s.
     // Port of erts/emulator/beam/beam_ranges.c:307-327 and code_ix.c:51-79, OTP-29.1.1.
     pub(crate) fn with_active_code<R>(
@@ -300,8 +289,9 @@ impl CodeIndexes {
         read: impl FnOnce(&[crate::native_bridge::ModuleRange], &CodeTables) -> R,
     ) -> R {
         let index = self.active();
-        self.ranges[index]
-            .read(|ranges| self.tables[index].read(|tables| read(ranges.as_slice(), tables)))
+        self.ranges[index].read(|ranges| {
+            ranges.with(|entries| self.tables[index].read(|tables| read(entries, tables)))
+        })
     }
 
     /// Read the active code index's module ranges: `r[erts_active_code_ix()]`, a plain pointer
@@ -311,10 +301,11 @@ impl CodeIndexes {
     #[inline(always)]
     pub(crate) fn with_active_code_ranges<R>(
         &self,
-        read: impl FnOnce(&[crate::native_bridge::ModuleRange]) -> R,
+        read: impl FnOnce(&[crate::native_bridge::ModuleRange], &AtomicUsize) -> R,
     ) -> R {
         let index = self.active();
-        self.ranges[index].read(|ranges| read(ranges.as_slice()))
+        self.ranges[index]
+            .read(|ranges| ranges.with(|entries| read(entries, &self.range_mid[index])))
     }
 
     /// Read the active export table without loading the unrelated module-range table.
@@ -326,73 +317,67 @@ impl CodeIndexes {
         self.tables[index].read(read)
     }
 
-    /// Publishes `ranges` on every code index. The active index is what readers load;
-    /// the other slots must already hold it when a commit rotates `erts_active_code_ix`.
-    pub(crate) fn store_code_ranges(&self, ranges: Arc<Vec<crate::native_bridge::ModuleRange>>) {
-        self.seize(true);
-        for slot in &self.ranges {
-            self.store_raw_slot(slot, Arc::clone(&ranges));
-        }
-        self.release();
-    }
-
-    /// Copies active module ranges to the staging code index before a code load.
-    // Port of erts/emulator/beam/beam_ranges.c:118-137 (erts_start_staging_ranges), OTP-29.1.1.
+    /// Prepares the staging range array; active ranges are copied at end-staging.
+    // Port of erts/emulator/beam/beam_ranges.c:118-137 (`erts_start_staging_ranges`), OTP-29.1.1.
     fn stage_code_ranges(&self) {
-        let active = self.ranges[self.active()].clone_arc();
-        self.store_raw_slot(
-            &self.ranges[self.staging()],
-            Arc::new(
-                active
-                    .iter()
-                    .filter(|range| range.end() > range.start())
-                    .cloned()
-                    .collect(),
-            ),
-        );
+        let active = self.active();
+        let staging = self.staging();
+        if active != staging {
+            let capacity = self.ranges[active].read(|ranges| ranges.with(<[_]>::len));
+            self.store_raw_slot(&self.ranges[staging], Arc::new(CodeRanges::new(capacity)));
+        }
     }
 
-    /// Drops ranges retired while the code index was being staged.
-    // Port of erts/emulator/beam/beam_ranges.c:137-180 (erts_end_staging_ranges), OTP-29.1.1.
+    /// Appends active ranges that remain live and sorts the staging array.
+    // Port of erts/emulator/beam/beam_ranges.c:137-180 (`erts_end_staging_ranges`), OTP-29.1.1.
     fn end_staging_code_ranges(&self) {
         let index = self.staging();
-        let mut ranges = self.ranges[index].clone_arc().as_ref().clone();
-        ranges.retain(|range| range.end() > range.start());
-        self.store_raw_slot(&self.ranges[index], Arc::new(ranges));
+        let active = self.active();
+        let midpoint = self.ranges[index].read(|staging| {
+            staging.with_staging_mut(|ranges| {
+                if active != index {
+                    self.ranges[active].read(|active_ranges| {
+                        active_ranges.with(|active_entries| {
+                            ranges.extend(
+                                active_entries
+                                    .iter()
+                                    .filter(|range| range.end() > range.start())
+                                    .cloned(),
+                            );
+                        });
+                    });
+                }
+                ranges.retain(|range| range.end() > range.start());
+                ranges.sort_unstable_by_key(crate::native_bridge::ModuleRange::start);
+                ranges.len() / 2
+            })
+        });
+        self.range_mid[index].store(midpoint, Ordering::Relaxed);
     }
 
     /// Adds a compiled module range to the index being staged by the code loader.
     // Port of erts/emulator/beam/beam_ranges.c:194-219 (erts_update_ranges), OTP-29.1.1.
     pub(crate) fn add_staging_code_range(&self, range: crate::native_bridge::ModuleRange) {
+        self.seize(true);
         let index = self.staging();
-        let mut ranges = self.ranges[index].clone_arc().as_ref().clone();
-        ranges.retain(|entry| entry.end() > entry.start());
-        let at = ranges.partition_point(|entry| entry.start() < range.start());
-        assert!(
-            at == 0 || ranges[at - 1].end() <= range.start(),
-            "staged native module ranges overlap"
-        );
-        assert!(
-            at == ranges.len() || range.end() <= ranges[at].start(),
-            "staged native module ranges overlap"
-        );
-        ranges.insert(at, range);
-        self.store_raw_slot(&self.ranges[index], Arc::new(ranges));
+        self.ranges[index].read(|ranges| ranges.with_staging_mut(|entries| entries.push(range)));
+        self.release();
     }
 
-    /// Removes a purged module range from every index that can still be read.
+    /// Removes a purged module range from the active range array.
     // Port of erts/emulator/beam/beam_ranges.c:221-227 (erts_remove_from_ranges), OTP-29.1.1.
-    pub(crate) fn remove_code_range(&self, start: usize, end: usize) {
+    pub(crate) fn remove_code_range(&self, start: usize) {
         self.seize(true);
-        for slot in &self.ranges {
-            slot.read(|ranges| {
-                for range in ranges.iter() {
-                    if range.start() == start && range.end() == end {
-                        range.retire();
-                    }
+        let active = self.active();
+        self.ranges[active].read(|ranges| {
+            ranges.with(|entries| {
+                if let Some(range) =
+                    crate::native_bridge::find_range_with(entries, start, &self.range_mid[active])
+                {
+                    range.retire();
                 }
             });
-        }
+        });
         self.release();
     }
 
@@ -922,8 +907,9 @@ pub(crate) fn code_tables(code_ix: usize) -> &'static CodeTables {
 }
 
 static CODE_IX: OnceLock<Arc<CodeIndexes>> = OnceLock::new();
+static GLOBAL_RANGES_INITIALIZED: OnceLock<()> = OnceLock::new();
 
-/// The code indexes once they exist: the fragments published by `beamasm_init` come first.
+/// The code indexes once initialized; boot fragments are registered into their active/staging slot.
 pub(crate) fn existing() -> Option<&'static Arc<CodeIndexes>> {
     CODE_IX.get()
 }
@@ -931,13 +917,14 @@ pub(crate) fn existing() -> Option<&'static Arc<CodeIndexes>> {
 /// The process's code indexes. Port of erts/emulator/beam/code_ix.c (the_active_code_index,
 /// the_staging_code_index, and the per-index tables): one set per OS process.
 pub(crate) fn global() -> &'static Arc<CodeIndexes> {
-    if let Some(indexes) = CODE_IX.get() {
-        return indexes;
-    }
-    // `CodeIndexes::new` installs the BIF exports (install_bifs), which erts does only after
-    // beamasm_init.
-    crate::beam_jit_main::beamasm_init();
-    CODE_IX.get_or_init(|| Arc::new(CodeIndexes::new()))
+    let indexes = CODE_IX.get_or_init(|| {
+        // Export table initialization needs the stubs produced by beamasm_init. Global native
+        // ranges are then inserted into these code-index slots before global() returns.
+        crate::beam_jit_main::beamasm_init();
+        Arc::new(CodeIndexes::new())
+    });
+    GLOBAL_RANGES_INITIALIZED.get_or_init(crate::beam_jit_main::register_global_code_ranges);
+    indexes
 }
 
 #[cfg(test)]

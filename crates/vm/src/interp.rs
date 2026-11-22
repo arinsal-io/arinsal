@@ -68,10 +68,13 @@ impl Vm {
             })
             .filter(|export| export.bif_number() >= 0);
         let result = if active_bif_export.is_some() {
-            let mut registers = args.to_vec();
+            // A BIF reads its arguments from the scheduler's register file (`esdp->registers`,
+            // cache-line aligned) and may write the scratch words beside the X registers.
+            let mut registers = Box::<arinsal_beamasm::SchedulerRegisters>::default();
+            registers.x_reg_array[..args.len()].copy_from_slice(args);
             let result = crate::bif_table::call_from_executor(
                 &mut process,
-                &mut registers,
+                &mut registers.x_reg_array[..],
                 module,
                 function,
                 args.len(),

@@ -84,13 +84,15 @@ struct CallEvent<'a> {
     actions: (bool, bool),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub(crate) struct CallActions {
-    /// Session id, or the id of a meta tracer (`trace_bp::is_meta_id`).
+    /// The trace session that owns this breakpoint.
     pub(crate) session: u64,
     pub(crate) return_trace: bool,
     pub(crate) exception_trace: bool,
     pub(crate) return_to: bool,
+    /// The function breakpoint's tracer, copied into a return frame when needed.
+    pub(crate) meta_tracer: Option<std::sync::Arc<crate::trace_bp::MetaTracer>>,
     /// A `call_time`/`call_memory` return frame.
     pub(crate) acc: Option<CallAcc>,
 }
@@ -105,12 +107,13 @@ pub(crate) struct CallAcc {
 }
 
 /// Return actions recorded for a native entry frame.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub(crate) struct NativeTraceAction {
     pub(crate) session: u64,
     pub(crate) return_trace: bool,
     pub(crate) exception_trace: bool,
     pub(crate) return_to: bool,
+    pub(crate) meta_tracer: Option<std::sync::Arc<crate::trace_bp::MetaTracer>>,
     pub(crate) acc: Option<CallAcc>,
 }
 
@@ -202,9 +205,6 @@ fn function_pc_from_mfa_word(word: Term) -> usize {
 // Port of erts/emulator/beam/erl_bif_trace.c:178 (`s->weak_id = am_default`) and beam_bp.c
 // (`E[n] = session->weak_id`), OTP-29.1.1.
 fn session_weak_id_term(process: &Process, session: u64) -> Term {
-    if crate::trace_bp::is_meta_id(session) {
-        return Term::small(session as i64).unwrap_or(Term::NIL);
-    }
     let weak_id = session_ref(process, session)
         .map(|(_, weak_id)| weak_id)
         .unwrap_or(if session == 0 { -1 } else { session as i64 });
@@ -224,9 +224,6 @@ pub(crate) fn session_id_from_frame_term(process: &Process, session: Term) -> Op
 }
 
 fn session_id_from_frame_id(process: &Process, id: u64) -> Option<u64> {
-    if crate::trace_bp::is_meta_id(id) {
-        return Some(id);
-    }
     session_id_from_weak_id(process, id as i64)
         .or_else(|| session_ref(process, id).is_some().then_some(id))
 }
@@ -238,6 +235,7 @@ pub(crate) enum TraceFrame {
     Return {
         exception: bool,
         function_pc: usize,
+        tracer: Term,
         session: Term,
     },
     /// A return_to frame.
@@ -261,6 +259,7 @@ pub(crate) fn trace_frame_at(
             // erts `make_cp(&info->mfa.module)`: the MFA sits immediately before the function
             // entry (`ErtsCodeInfo` ends with `mfa`).
             function_pc: function_pc_from_mfa_word(data(0)),
+            tracer: data(1),
             session: data(2),
         },
         TraceFrameKind::ReturnToTrace => TraceFrame::ReturnTo { session: data(0) },
@@ -2473,6 +2472,7 @@ fn call_event_scope(
                         return_trace: outcome.return_trace,
                         exception_trace: outcome.exception_trace,
                         return_to,
+                        meta_tracer: None,
                         acc: None,
                     });
                 }
@@ -2516,10 +2516,11 @@ fn call_event_scope(
                 }
                 if outcome.return_trace || outcome.exception_trace {
                     actions.push(CallActions {
-                        session: meta.id,
+                        session: hit.session,
                         return_trace: outcome.return_trace,
                         exception_trace: outcome.exception_trace,
                         return_to: false,
+                        meta_tracer: Some(meta.clone()),
                         acc: None,
                     });
                 }
@@ -2574,6 +2575,7 @@ fn call_event_scope(
                 return_trace: false,
                 exception_trace: false,
                 return_to: false,
+                meta_tracer: None,
                 acc: Some(CallAcc {
                     flags: bp_flags & acc_flags,
                     prev,
@@ -2690,14 +2692,37 @@ fn emit_meta(
     extra: Option<Term>,
     remove_dead: bool,
 ) {
+    let tracer = meta.tracer();
+    emit_meta_tracer(
+        process,
+        ctx,
+        &tracer,
+        name,
+        fields,
+        extra,
+        Some(meta),
+        remove_dead,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_meta_tracer(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    tracer: &Tracer,
+    name: &str,
+    fields: &[Term],
+    extra: Option<Term>,
+    meta: Option<&crate::trace_bp::MetaTracer>,
+    remove_dead: bool,
+) {
     let subject = ctx.pid();
     let Some(subject_term) = subject.to_term() else {
         return;
     };
-    let tracer = meta.tracer();
     // Port of erts/emulator/nifs/common/erl_tracer_nif.c:127-155 (enabled): a dead tracer is
     // removed, and nothing is traced when tracer and tracee are the same.
-    match &tracer {
+    match tracer {
         Tracer::Default => return,
         Tracer::Pid(pid) => {
             let alive = process
@@ -2706,7 +2731,7 @@ fn emit_meta(
                 .and_then(|runtime| runtime.scheduler().ok())
                 .is_some_and(|scheduler| scheduler.lookup(*pid));
             if !alive {
-                if remove_dead {
+                if remove_dead && let Some(meta) = meta {
                     meta.clear();
                 }
                 return;
@@ -2718,7 +2743,7 @@ fn emit_meta(
                 .as_ref()
                 .is_some_and(|runtime| runtime.ports.contains(*id));
             if !alive {
-                if remove_dead {
+                if remove_dead && let Some(meta) = meta {
                     meta.clear();
                 }
                 return;
@@ -2745,7 +2770,7 @@ fn emit_meta(
                 ],
             );
             if status == Some(Term::atom(arinsal_term::atoms::REMOVE)) {
-                if remove_dead {
+                if remove_dead && let Some(meta) = meta {
                     meta.clear();
                 }
                 return;
@@ -2757,7 +2782,7 @@ fn emit_meta(
     }
     let entry = Entry {
         flags: CALL | TIMESTAMP,
-        tracer,
+        tracer: tracer.clone(),
     };
     deliver(
         process,
@@ -3150,9 +3175,73 @@ pub(crate) fn generic_breakpoint_actions(
             return_trace: action.return_trace || action.exception_trace,
             exception_trace: action.exception_trace,
             return_to: action.return_to,
+            meta_tracer: action.meta_tracer,
             acc: action.acc,
         })
         .collect())
+}
+
+fn meta_tracer_term(
+    meta: &crate::trace_bp::MetaTracer,
+    heap: &mut VecHeap,
+) -> Result<Term, VmError> {
+    let owned = match meta.tracer() {
+        Tracer::Default => OwnedTerm::Nil,
+        Tracer::Pid(pid) => OwnedTerm::Pid {
+            node: "nonode@nohost".into(),
+            id: pid.number(),
+            serial: pid.serial(),
+            creation: 0,
+        },
+        Tracer::Port(id) => OwnedTerm::Port {
+            node: "nonode@nohost".into(),
+            id,
+            creation: 0,
+        },
+        Tracer::Module { module, state } => OwnedTerm::List {
+            elems: vec![OwnedTerm::Atom(module)],
+            tail: Box::new(state),
+        },
+    };
+    from_owned(&owned, heap)
+        .map_err(|error| VmError::Unsupported(format!("meta tracer term: {error:?}")))
+}
+
+fn tracer_from_term(term: Term) -> Result<Tracer, VmError> {
+    let owned = to_owned(term)
+        .map_err(|error| VmError::Unsupported(format!("meta tracer frame: {error:?}")))?;
+    match &owned {
+        OwnedTerm::Nil => Ok(Tracer::Default),
+        OwnedTerm::Pid {
+            node,
+            id,
+            serial,
+            creation: 0,
+        } if node == "nonode@nohost" => Ok(Tracer::Pid(Pid::new(*id, *serial))),
+        OwnedTerm::Port {
+            node,
+            id,
+            creation: 0,
+        } if node == "nonode@nohost" => Ok(Tracer::Port(*id)),
+        OwnedTerm::List { elems, tail } => {
+            let Some(OwnedTerm::Atom(module)) = elems.first() else {
+                return Err(VmError::Unsupported("invalid meta tracer frame".into()));
+            };
+            let state = if elems.len() == 1 {
+                tail.as_ref().clone()
+            } else {
+                OwnedTerm::List {
+                    elems: elems[1..].to_vec(),
+                    tail: tail.clone(),
+                }
+            };
+            Ok(Tracer::Module {
+                module: module.clone(),
+                state,
+            })
+        }
+        _ => Err(VmError::Unsupported("invalid meta tracer frame".into())),
+    }
 }
 
 /// A trace event a return through a trace frame leaves for the scheduler, which owns the
@@ -3161,7 +3250,8 @@ pub(crate) enum NativeReturnEvent {
     /// `return_from` of the traced function at `function_pc` (erts `return_trace`).
     Return {
         function_pc: usize,
-        session: u64,
+        tracer: Term,
+        session: Term,
         value: Term,
     },
     /// `return_to` of `target`, the function the return continues in (erts
@@ -3210,7 +3300,8 @@ pub(crate) fn return_through_trace_frame(
                     .stack_get(0)
                     .map(function_pc_from_mfa_word)
                     .unwrap_or(0),
-                session: session_of(2),
+                tracer: process.heap.stack_get(1).unwrap_or(Term::NIL),
+                session: process.heap.stack_get(2).unwrap_or(Term::NIL),
                 value: x0,
             })
         }
@@ -3250,6 +3341,9 @@ pub(crate) fn push_native_trace_frame(
     objv: &mut [Term],
 ) -> Result<(), VmError> {
     let mut frames: SmallVec<[(TraceFrameKind, [Term; 3]); 2]> = SmallVec::new();
+    let mut tracer_heap = VecHeap::new();
+    let mut tracer_roots = Vec::new();
+    let mut tracer_words = 0;
     let small = |value: i64| Term::small(value).unwrap_or(Term::NIL);
     let session_word = |session: u64| session_weak_id_term(process, session);
     for action in actions {
@@ -3265,12 +3359,20 @@ pub(crate) fn push_native_trace_frame(
             } else {
                 TraceFrameKind::ReturnTrace
             };
+            let tracer = if let Some(meta) = action.meta_tracer.as_ref() {
+                let tracer = meta_tracer_term(meta, &mut tracer_heap)?;
+                tracer_words += arinsal_term::size_object(tracer);
+                tracer_roots.push((frames.len(), tracer));
+                tracer
+            } else {
+                Term::atom(arinsal_term::atoms::TRUE)
+            };
             // Port of beam_bp.c:1249-1253: `&info->mfa`, a copy of the tracer, session weak id.
             frames.push((
                 kind,
                 [
                     return_trace_mfa_term(function_pc),
-                    Term::atom(arinsal_term::atoms::TRUE),
+                    tracer,
                     session_word(action.session),
                 ],
             ));
@@ -3292,7 +3394,8 @@ pub(crate) fn push_native_trace_frame(
     let frame_words: usize = frames.iter().map(|(kind, _)| 1 + kind.data_words()).sum();
     // Port of erts/emulator/beam/beam_bp.c:1206-1219 (erts_generic_breakpoint), OTP-29.1.1:
     // collect with the function's arguments as roots when the trace frames do not fit.
-    let needed = frame_words
+    let heap_words = frame_words + tracer_words;
+    let needed = heap_words
         + if process.heap.native_active() {
             arinsal_term::S_RESERVED
         } else {
@@ -3301,9 +3404,16 @@ pub(crate) fn push_native_trace_frame(
     if !process.heap.gc_enabled() && process.heap.free_words() < needed {
         // Port of erts/emulator/beam/erl_gc.c:780-783 (garbage_collect with F_DISABLE_GC):
         // the need is satisfied in a fresh heap fragment and the collection is left for later.
-        process.delay_heap_collection(frame_words);
+        process.delay_heap_collection(heap_words);
     } else {
-        process.ensure_objv(frame_words, objv);
+        process.ensure_objv(needed, objv);
+    }
+    for (index, tracer) in tracer_roots {
+        frames[index].1[1] = copy_term(
+            tracer,
+            &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+        )
+        .map_err(|error| VmError::Unsupported(format!("meta tracer frame copy: {error:?}")))?;
     }
     if !process.heap.reserve_stack(frame_words) {
         return Err(VmError::Unsupported("native trace stack limit".into()));
@@ -3329,16 +3439,6 @@ pub(crate) fn push_native_trace_frame(
             )
         })
         .count() as isize;
-    for (kind, data) in &frames {
-        if matches!(
-            kind,
-            TraceFrameKind::ReturnTrace | TraceFrameKind::ExceptionTrace
-        ) && let Some(session) = data[2].as_small()
-            && crate::trace_bp::is_meta_id(session as u64)
-        {
-            crate::trace_bp::hold_meta_frame(process, session as u64);
-        }
-    }
     Ok(())
 }
 
@@ -3347,28 +3447,34 @@ pub(crate) fn push_native_trace_frame(
 /// `exception` is set.
 // Port of erts/emulator/beam/jit/arm/instr_trace.cpp (return_trace -> erts_trace_return) and
 // erts/emulator/beam/beam_common.c:622-640 (next_catch -> erts_trace_exception), OTP-29.1.1.
+#[allow(clippy::too_many_arguments)] // erts passes the copied frame fields separately.
 pub(crate) fn native_return_event(
     vm: &mut Vm,
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     function_pc: usize,
-    session: u64,
+    tracer: Term,
+    session: Term,
     value: Term,
     exception: bool,
 ) -> Result<(), VmError> {
-    let result =
-        native_return_event_inner(vm, process, ctx, function_pc, session, value, exception);
-    // The frame is gone: its meta tracer may be freed.
-    release_return_frame(process, session);
+    let result = native_return_event_inner(
+        vm,
+        process,
+        ctx,
+        function_pc,
+        tracer,
+        session,
+        value,
+        exception,
+    );
+    release_return_frame(process);
     result
 }
 
-/// A return or exception trace frame of `session` left the stack.
-pub(crate) fn release_return_frame(process: &mut Process, session: u64) {
+/// A return or exception trace frame left the stack.
+pub(crate) fn release_return_frame(process: &mut Process) {
     consume_return_trace_frame(process);
-    if crate::trace_bp::is_meta_id(session) {
-        crate::trace_bp::release_meta_frame(process, session);
-    }
 }
 
 fn consume_return_trace_frame(process: &mut Process) {
@@ -3376,12 +3482,14 @@ fn consume_return_trace_frame(process: &mut Process) {
     process.return_trace_frames -= 1;
 }
 
+#[allow(clippy::too_many_arguments)] // Mirrors erts_trace_return and erts_trace_exception.
 fn native_return_event_inner(
     vm: &mut Vm,
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     function_pc: usize,
-    session: u64,
+    tracer: Term,
+    session: Term,
     value: Term,
     exception: bool,
 ) -> Result<(), VmError> {
@@ -3389,25 +3497,17 @@ fn native_return_event_inner(
         return Ok(());
     };
     let pid = ctx.pid();
-    let session = if crate::trace_bp::is_meta_id(session)
-        || session == 0
-        || session_ref(process, session).is_some()
-    {
-        session
-    } else {
-        session_id_from_frame_id(process, session).unwrap_or(session)
-    };
-    let meta = if crate::trace_bp::is_meta_id(session) {
-        let Some(meta) = crate::trace_bp::meta_tracer_by_id(session) else {
+    let (meta_tracer, session) = if tracer == Term::atom(arinsal_term::atoms::TRUE) {
+        let Some(session) = session_id_from_frame_term(process, session) else {
             return Ok(());
         };
-        Some(meta)
-    } else {
         let flags = active_session_flags(process, session, pid);
         if flags & CALL == 0 || flags & SILENT != 0 {
             return Ok(());
         }
-        None
+        (None, Some(session))
+    } else {
+        (Some(tracer_from_term(tracer)?), None)
     };
     let mfa = TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
         .tuple(&[
@@ -3430,8 +3530,17 @@ fn native_return_event_inner(
     } else {
         "return_from"
     };
-    if let Some(meta) = meta {
-        emit_meta(process, ctx, &meta, name, &[mfa, value], None, false);
+    if let Some(tracer) = meta_tracer {
+        emit_meta_tracer(
+            process,
+            ctx,
+            &tracer,
+            name,
+            &[mfa, value],
+            None,
+            None,
+            false,
+        );
     } else {
         emit_filtered(
             Some(vm),
@@ -3441,7 +3550,7 @@ fn native_return_event_inner(
             CALL,
             name,
             &[mfa, value],
-            Some(session),
+            session,
             None,
         );
     }
@@ -3507,10 +3616,8 @@ pub(crate) fn bif_return_events(
             Err(class_and_reason) => ("exception_from", action.exception_trace, class_and_reason),
         };
         if wanted {
-            if crate::trace_bp::is_meta_id(action.session) {
-                if let Some(meta) = crate::trace_bp::meta_tracer_by_id(action.session) {
-                    emit_meta(process, ctx, &meta, name, &[mfa, value], None, false);
-                }
+            if let Some(meta) = action.meta_tracer.as_ref() {
+                emit_meta(process, ctx, meta, name, &[mfa, value], None, false);
             } else {
                 emit_filtered(
                     Some(vm),
@@ -4036,35 +4143,29 @@ fn native_trace_return(process: &mut Process, mfa: u64, value: Term, tracer: Ter
     else {
         return;
     };
-    let Some(session) = session_id_from_frame_term(process, session) else {
-        return;
-    };
-    if crate::trace_bp::is_meta_id(session)
-        && let Some(meta) = crate::trace_bp::meta_tracer_by_id(session)
-    {
-        emit_meta_return_without_ctx(process, pid, &meta, mfa, value);
-        return;
-    }
     if tracer == Term::atom(arinsal_term::atoms::TRUE) {
+        let Some(session) = session_id_from_frame_term(process, session) else {
+            return;
+        };
         if process_tracer(process, session, pid).is_none()
-            || active_session_flags(process, session, pid) & CALL == 0
+            || active_session_flags(process, session, pid) & (CALL | SILENT) != CALL
         {
             return;
         }
-    } else if session_ref(process, session).is_none() {
-        return;
+        emit_filtered_without_ctx(
+            process,
+            pid,
+            CALL,
+            "return_from",
+            &[mfa, value],
+            Some(session),
+        );
+    } else {
+        let Ok(tracer) = tracer_from_term(tracer) else {
+            return;
+        };
+        emit_meta_return_without_ctx(process, pid, &tracer, mfa, value);
     }
-    // Session selection is the Arinsal equivalent of the C tracer reference: it keeps the
-    // event on the active trace session and routes it through that session's process or module
-    // tracer.
-    emit_filtered_without_ctx(
-        process,
-        pid,
-        CALL,
-        "return_from",
-        &[mfa, value],
-        Some(session),
-    );
 }
 
 /// Resolves the frame's weak trace-session id through the process's active trace sessions.
@@ -4082,7 +4183,7 @@ pub(crate) fn session_id_from_weak_id(process: &Process, weak_id: i64) -> Option
 fn emit_meta_return_without_ctx(
     process: &mut Process,
     subject: Pid,
-    meta: &crate::trace_bp::MetaTracer,
+    tracer: &Tracer,
     mfa: Term,
     value: Term,
 ) {
@@ -4094,7 +4195,7 @@ fn emit_meta_return_without_ctx(
     };
     let entry = Entry {
         flags: CALL | TIMESTAMP,
-        tracer: meta.tracer(),
+        tracer: tracer.clone(),
     };
     if let Tracer::Module { module, state } = &entry.tracer {
         let event = TraceEvent {

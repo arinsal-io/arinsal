@@ -800,7 +800,7 @@ pub fn get(map: Term, key: Term) -> MapResult<Option<Term>> {
 // Port of erts/emulator/beam/erl_map.c:186-217 (erts_maps_get), OTP-29.1.1.
 pub fn get_ptr(map: Term, key: Term) -> MapResult<Option<*const u64>> {
     checked_header(map)?;
-    Ok(raw::get_ptr(map, key, internal_hash(key)))
+    Ok(raw::get_ptr(map, key))
 }
 
 /// Looks up a key using the hash already computed by a native caller.
@@ -918,14 +918,14 @@ fn lookup_header_with_hash(map: Term, key: Term, h: u64, hash: u64) -> Option<Te
 // Port of erts/emulator/beam/erl_map.c:2424-2474 (erts_hashmap_get), OTP-29.1.1.
 #[inline(always)]
 fn lookup_hash(map: Term, key: Term, hash: u64) -> Option<Term> {
-    let value = raw::get_ptr(map, key, hash)?;
+    let value = raw::hashmap_get_ptr(map, key, hash)?;
     Some(raw::read_get_ptr(value))
 }
 
 /// Flatmap half of `erts_maps_get`: word compare for an immediate key, `EQ` otherwise.
 // Port of erts/emulator/beam/erl_map.c:189-217 (erts_maps_get), OTP-29.1.1.
 fn flatmap_get(map: Term, key: Term) -> Option<Term> {
-    let value = raw::get_ptr(map, key, internal_hash(key))?;
+    let value = raw::flatmap_get_ptr(map, key)?;
     Some(raw::read_get_ptr(value))
 }
 

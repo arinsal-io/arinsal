@@ -27,6 +27,7 @@ pub(crate) mod erl_bif_port;
 pub(crate) mod erl_bif_re;
 pub(crate) mod erl_bif_trace;
 pub(crate) mod erl_bif_unique;
+pub(crate) mod erl_cpu_topology;
 pub(crate) mod erl_db;
 pub(crate) mod erl_debugger;
 pub(crate) mod erl_dirty_bif_wrap;

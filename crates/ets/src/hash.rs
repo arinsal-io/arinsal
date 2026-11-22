@@ -705,20 +705,29 @@ impl HashStorage {
 
     /// Delete all objects at a key while holding its write stripe.
     pub(super) fn delete_key_shared(&self, key: Term, hash: u64, keypos: usize, fixed: bool) {
-        let (count, memory_delta) = self.with_hash_bucket_mut(hash >> 1, |slot, bucket| {
-            erase_in_bucket(bucket, hash >> 1, keypos, key, || {
-                fixed
-                    && add_fixed_deletion(&self.fixdel, &self.counters, slot, usize::from(fixed), 0)
-            })
-        });
+        let (count, memory_delta, free_us) =
+            self.with_hash_bucket_mut(hash >> 1, |slot, bucket| {
+                erase_in_bucket(bucket, hash >> 1, keypos, key, || {
+                    fixed
+                        && add_fixed_deletion(
+                            &self.fixdel,
+                            &self.counters,
+                            slot,
+                            usize::from(fixed),
+                            0,
+                        )
+                })
+            });
         self.add_object_memory(memory_delta);
         if count != 0 {
             self.add_items(hash, -count);
             self.shrink_after_delete_shared(self.estimated_items(hash), fixed);
         }
+        free_term_list(free_us);
     }
 
     /// `delete_key_shared` for a table without fine-grained locks, which the caller owns.
+    // Port of erts/emulator/beam/erl_db_hash.c (db_erase_hash), OTP-29.1.1.
     pub(super) fn delete_key_exclusive(
         &mut self,
         key: Term,
@@ -732,14 +741,25 @@ impl HashStorage {
         let nlocks = self.nlocks;
         let lock_shift = self.lock_shift;
         let bucket = &mut self.stripes[slot & (nlocks - 1)].buckets.get_mut()[slot >> lock_shift];
-        let (count, memory_delta) = erase_in_bucket(bucket, hash >> 1, keypos, key, || {
-            fixed && add_fixed_deletion(fixdel, counters, slot, usize::from(fixed), 0)
-        });
+        let (count, memory_delta, free_us) =
+            erase_in_bucket(bucket, hash >> 1, keypos, key, || {
+                fixed && add_fixed_deletion(fixdel, counters, slot, usize::from(fixed), 0)
+            });
         self.add_object_memory(memory_delta);
         if count != 0 {
             self.add_items(hash, -count);
-            self.shrink_after_delete(keypos, fixed);
+            // Port of erts/emulator/beam/erl_db_hash.c (try_shrink/shrink), OTP-29.1.1.
+            let nitems = self.estimated_items(hash);
+            if !fixed && nitems < self.shrink_limit() as isize {
+                for _ in 0..5 {
+                    if nitems >= self.shrink_limit() as isize || self.nactive() <= FIRST_SEGMENT {
+                        break;
+                    }
+                    self.shrink(false);
+                }
+            }
         }
+        free_term_list(free_us);
     }
 
     // Port of erts/emulator/beam/erl_db.c (do_update_counter), OTP-29.1.1.
@@ -2103,35 +2123,51 @@ fn erase_in_bucket(
     keypos: usize,
     key: Term,
     mut add_fixed_deletion: impl FnMut() -> bool,
-) -> (isize, isize) {
+) -> (isize, isize, Option<HashDbTerm>) {
     let mut link = &mut bucket.head;
     let mut count = 0;
     let mut memory_delta = 0;
-    while let Some(mut node) = link.take() {
-        if !node.prefix.pseudo_deleted()
-            && node.prefix.hvalue() == hvalue
-            && exact_key(node.key(keypos), key)
-        {
+    let mut free_us = None;
+    while let Some(node) = link.as_ref() {
+        let pseudo_deleted = node.prefix.pseudo_deleted();
+        let same_live_key =
+            !pseudo_deleted && node.prefix.hvalue() == hvalue && exact_key(node.key(keypos), key);
+        let db_size_words = if same_live_key {
+            node.db_size_words() as isize
+        } else {
+            0
+        };
+        if same_live_key {
             count += 1;
             if count == 1 && add_fixed_deletion() {
                 // Pseudo remove (no need to keep several of the same key).
+                let node = link.as_mut().unwrap();
                 node.prefix.set_pseudo_deleted(true);
-                *link = Some(node);
-                link = &mut link.as_mut().unwrap().prefix.next;
+                link = &mut node.prefix.next;
             } else {
-                memory_delta -= node.db_size_words() as isize;
+                memory_delta -= db_size_words;
+                let mut node = link.take().unwrap();
                 *link = node.prefix.next.take();
+                node.prefix.next = free_us.take();
+                free_us = Some(node);
             }
             continue;
         }
-        let stop = count != 0 && !node.prefix.pseudo_deleted();
-        *link = Some(node);
-        if stop {
+        if count != 0 && !pseudo_deleted {
             break;
         }
         link = &mut link.as_mut().unwrap().prefix.next;
     }
-    (count, memory_delta)
+    (count, memory_delta, free_us)
+}
+
+/// Release the unlinked terms after the bucket lock is released.
+// Port of erts/emulator/beam/erl_db_hash.c (free_term_list), OTP-29.1.1.
+fn free_term_list(mut free_us: Option<HashDbTerm>) {
+    while let Some(mut node) = free_us {
+        free_us = node.prefix.next.take();
+        drop(node);
+    }
 }
 
 /// The bucket walk of `db_erase_object_hash`.

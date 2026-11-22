@@ -57,7 +57,7 @@ impl Runtime {
             .map_err(|_| VmError::Unsupported("spawn argument decode failed".into()))?
         };
         let arg_size = arinsal_term::size_object_litopt(decoded_args, &literals);
-        let min_heap = crate::natives::sys::normalize_spawn_heap_minimum(Some(self), None, false);
+        let min_heap = crate::natives::sys::normalize_spawn_heap_minimum(self, None, false);
         let heap_words = arinsal_term::spawned_heap_words(
             arg_size.saturating_add(arinsal_term::S_RESERVED),
             min_heap,
@@ -222,23 +222,12 @@ impl Vm {
         function: &str,
         args: &[Term],
     ) -> Result<crate::EvalResult, VmError> {
-        let atoms = arinsal_term::global_atoms();
-        let direct_bif = atoms
-            .get(module)
-            .zip(atoms.get(function))
-            .and_then(|(module, function)| {
-                crate::export::active_export_entry((module, function, args.len() as u32))
-            })
-            .is_some_and(|export| {
-                let index = export.bif_number();
-                index >= 0 && crate::bif_table::function(index) != 0
-            });
-        let direct = direct_bif
-            || module == "erlang"
-                && matches!(
-                    (function, args.len()),
-                    ("apply", 2 | 3) | ("make_fun", 3) | ("fun_info", 1 | 2)
-                );
+        // erts runs every call, BIFs included, in a process under a scheduler.
+        let direct = module == "erlang"
+            && matches!(
+                (function, args.len()),
+                ("apply", 2 | 3) | ("make_fun", 3) | ("fun_info", 1 | 2)
+            );
         if direct {
             return self.eval(module, function, args);
         }
@@ -382,7 +371,10 @@ impl Runtime {
     /// [`Runtime::erts_init_scheduling`].
     // Port of erts/emulator/beam/erl_init.c:248 (erl_init: erts_init_process, erts_ptab_init,
     // init_register_table, init_db, erts_init_io, erts_init_bif), OTP-29.1.1.
-    pub(crate) fn erl_init_tables(schedulers: usize) -> &'static Runtime {
+    pub(crate) fn erl_init_tables(
+        schedulers: usize,
+        system_flags: crate::natives::sys::SystemFlags,
+    ) -> &'static Runtime {
         let code = Arc::clone(crate::code_ix::global());
         crate::bif_table::init_trap_exports();
         crate::bif_traps::init_bif_c_trap_exports();
@@ -395,6 +387,7 @@ impl Runtime {
             statistics: crate::natives::sys::StatisticsState::new(
                 crate::natives::sys::erts_statistics_origins(),
             ),
+            cpu_topology: crate::natives::erl_cpu_topology::CpuTopologyState::new(),
             code,
             dirty_signal_handlers: Mutex::new(std::collections::HashSet::new()),
             literal_collector: Mutex::new(None),
@@ -421,7 +414,7 @@ impl Runtime {
             trace_finish: Mutex::new(None),
             breakpoints: Arc::new(crate::trace_bp::BpNode::new()),
             debug_wait_active: AtomicBool::new(false),
-            system_flags: Mutex::new(crate::natives::sys::SystemFlags::boot()),
+            system_flags: Mutex::new(system_flags),
             gc_defaults: crate::natives::sys::GcDefaults::boot(),
             persistent_terms: arinsal_pterm::init_global_store(schedulers),
             persistent_term_later_op: arinsal_sched::ErtsThrPrgrLaterOp::new(),
@@ -460,7 +453,9 @@ impl Runtime {
         // `erts_no_schedulers` is what `system_info(schedulers)` reports; a run with fewer
         // worker threads than that keeps the layout of the reported scheduler count.
         arinsal_sched::unique::init_unique_scheduler_count(
-            config.workers.max(crate::natives::sys::schedulers_total()) as u32,
+            config
+                .workers
+                .max(crate::natives::sys::schedulers_total(self)) as u32,
             config.dirty_cpu_schedulers as u32,
             config.dirty_io_schedulers as u32,
         );

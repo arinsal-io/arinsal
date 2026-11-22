@@ -253,22 +253,32 @@ impl<'a> FunctionInfo<'a> {
 // beam_code.h (BeamCodeHeader.functions), OTP-29.1.1.
 pub(crate) type FunctionTable = Arc<[NativeFunction]>;
 
-/// One module's native code in the active code index, sorted by `start`.
-///
-/// Port of erts/emulator/beam/beam_ranges.c:33-66 (`Range`) and :245 (`erts_lookup_function_info`),
-/// OTP-29.1.1. `find_range` binary-searches the module, then the function inside it.
-#[derive(Clone)]
+/// One module's native code in a code index, sorted by `start`.
+// Port of erts/emulator/beam/beam_ranges.c:33-66 (`Range`), OTP-29.1.1.
 pub(crate) struct ModuleRange {
-    /// Fragment ranges are published into every code index; module ranges are staged.
+    /// Global assembler fragments do not provide a module `ErtsCodeInfo` header.
     fragment: bool,
     start: usize,
-    /// Shared across code-index snapshots so purge invalidates copies made during staging.
-    end: Arc<AtomicUsize>,
+    /// The exclusive end is copied when ranges move between code indexes.
+    end: AtomicUsize,
     /// The code header's function table. `erts_lookup_function_info` binary-searches the
     /// function start addresses (beam_ranges.c:262-278), OTP-29.1.1.
     functions: FunctionTable,
     /// `BeamCodeHeader.functions` search keys, including its one-past-last sentinel.
     function_starts: Arc<[usize]>,
+}
+
+impl Clone for ModuleRange {
+    // Port of erts/emulator/beam/beam_ranges.c:137-180 (`erts_end_staging_ranges`), OTP-29.1.1.
+    fn clone(&self) -> Self {
+        Self {
+            fragment: self.fragment,
+            start: self.start,
+            end: AtomicUsize::new(self.end()),
+            functions: Arc::clone(&self.functions),
+            function_starts: Arc::clone(&self.function_starts),
+        }
+    }
 }
 
 impl ModuleRange {
@@ -277,24 +287,14 @@ impl ModuleRange {
     }
 
     pub(crate) fn end(&self) -> usize {
-        self.end.load(Ordering::Acquire)
+        self.end.load(Ordering::Relaxed)
     }
 
     /// Marks a purged range dead before its executable span can be reused.
     // Port of erts/emulator/beam/beam_ranges.c:221-227 (erts_remove_from_ranges), OTP-29.1.1.
     pub(crate) fn retire(&self) {
-        self.end.store(self.start, Ordering::Release);
+        self.end.store(self.start, Ordering::Relaxed);
     }
-}
-
-fn fragment_ranges() -> &'static arc_swap::ArcSwap<Vec<ModuleRange>> {
-    static RANGES: OnceLock<arc_swap::ArcSwap<Vec<ModuleRange>>> = OnceLock::new();
-    RANGES.get_or_init(|| arc_swap::ArcSwap::new(Arc::new(Vec::new())))
-}
-
-/// The fragment ranges the code indexes start from.
-pub(crate) fn code_ranges() -> Arc<Vec<ModuleRange>> {
-    fragment_ranges().load_full()
 }
 
 /// The range entry of a module version whose functions are `functions`.
@@ -303,7 +303,7 @@ fn module_range(start: usize, end: usize, functions: FunctionTable) -> ModuleRan
     ModuleRange {
         fragment,
         start,
-        end: Arc::new(AtomicUsize::new(end)),
+        end: AtomicUsize::new(end),
         function_starts: functions
             .iter()
             .map(|function| function.start)
@@ -314,107 +314,25 @@ fn module_range(start: usize, end: usize, functions: FunctionTable) -> ModuleRan
     }
 }
 
-/// Every module range, ordered by address. `erts_lookup_function_info` searches
-/// the ranges of one code index; the code of different nodes lives at different addresses, so
-/// one table answers a lookup by address for all of them. Readers take a snapshot without a
-/// lock; writers serialize on [`ranges_writers`].
-fn all_ranges() -> &'static arc_swap::ArcSwap<Vec<ModuleRange>> {
-    static RANGES: OnceLock<arc_swap::ArcSwap<Vec<ModuleRange>>> = OnceLock::new();
-    RANGES.get_or_init(|| arc_swap::ArcSwap::new(Arc::new(Vec::new())))
-}
-
-fn ranges_writers() -> &'static Mutex<()> {
-    static WRITERS: Mutex<()> = Mutex::new(());
-    &WRITERS
-}
-
-/// Adds `range` to [`all_ranges`]; a range that overlaps a live one is refused.
-fn insert_global_range(range: &ModuleRange) -> Result<(), &'static str> {
-    let _writer = ranges_writers()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut ranges = all_ranges().load_full().as_ref().clone();
-    ranges.retain(|entry| entry.end() > entry.start);
-    let at = ranges.partition_point(|entry| entry.start < range.start);
-    if at > 0 && ranges[at - 1].end() > range.start {
-        return Err("native function ranges must not overlap");
-    }
-    if at < ranges.len() && range.end() > ranges[at].start {
-        return Err("native function ranges must not overlap");
-    }
-    ranges.insert(at, range.clone());
-    all_ranges().store(Arc::new(ranges));
-    Ok(())
-}
-
-/// Removes the ranges `matching` selects from [`all_ranges`], retires them and returns their
-/// start and end.
-fn remove_global_ranges(matching: impl Fn(&ModuleRange) -> bool) -> Vec<(usize, usize)> {
-    let _writer = ranges_writers()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut ranges = all_ranges().load_full().as_ref().clone();
-    let mut removed = Vec::new();
-    ranges.retain(|entry| {
-        if entry.end() > entry.start && matching(entry) {
-            removed.push((entry.start, entry.end()));
-            entry.retire();
-            false
-        } else {
-            entry.end() > entry.start
-        }
-    });
-    all_ranges().store(Arc::new(ranges));
-    removed
-}
-
-// Port of erts/emulator/beam/beam_ranges.c:137-180 (erts_end_staging_ranges), OTP-29.1.1.
-fn insert_module_range(ranges: &mut Vec<ModuleRange>, range: ModuleRange) {
-    ranges.retain(|entry| entry.end() > entry.start());
-    let at = ranges.partition_point(|entry| entry.start < range.start);
-    assert!(
-        at == 0 || ranges[at - 1].end() <= range.start,
-        "native module ranges overlap"
-    );
-    assert!(
-        at == ranges.len() || range.end() <= ranges[at].start,
-        "native module ranges overlap"
-    );
-    ranges.insert(at, range);
-}
-
-// Port of erts/emulator/beam/beam_ranges.c:194-219 (erts_update_ranges), OTP-29.1.1.
+// Port of erts/emulator/beam/beam_ranges.c:194-219 (`erts_update_ranges`), OTP-29.1.1.
 fn publish_native_module_range(range: ModuleRange) {
-    if !range.fragment {
-        crate::code_ix::global().add_staging_code_range(range);
-        return;
-    }
-    let mut seed = fragment_ranges().load_full().as_ref().clone();
-    insert_module_range(&mut seed, range.clone());
-    fragment_ranges().store(Arc::new(seed));
-    // Fragments exist before the code indexes (beamasm_init runs first, as in erl_init.c).
-    if let Some(indexes) = crate::code_ix::existing() {
-        let mut ranges = indexes.with_code_ranges(<[_]>::to_vec);
-        insert_module_range(&mut ranges, range);
-        indexes.store_code_ranges(Arc::new(ranges));
-    }
+    let indexes = crate::code_ix::existing()
+        .cloned()
+        .unwrap_or_else(|| Arc::clone(crate::code_ix::global()));
+    indexes.add_staging_code_range(range);
 }
 
 // Port of erts/emulator/beam/beam_ranges.c:221-227 (erts_remove_from_ranges), OTP-29.1.1.
-fn unpublish_native_module_range(start: usize, end: usize) {
-    for range in fragment_ranges().load().iter() {
-        if range.start == start && range.end() == end {
-            range.retire();
-        }
-    }
-    if let Some(indexes) = crate::code_ix::existing() {
-        indexes.remove_code_range(start, end);
-    }
+fn unpublish_native_module_range(start: usize) {
+    let indexes = crate::code_ix::existing()
+        .cloned()
+        .unwrap_or_else(|| Arc::clone(crate::code_ix::global()));
+    indexes.remove_code_range(start);
 }
 
 /// `find_range` (beam_ranges.c:307-327), OTP-29.1.1. The search begins at the cached midpoint,
 /// narrows the module interval, and stores a hit as the next midpoint.
-fn find_range_with<'a>(
+pub(crate) fn find_range_with<'a>(
     ranges: &'a [ModuleRange],
     address: usize,
     hint: &AtomicUsize,
@@ -467,34 +385,32 @@ fn frame_in(
     })
 }
 
-/// Stack frame for `address` in `ranges`, the active code index's module ranges.
-/// `None` ranges (a process with no node) falls back to the registry.
+/// Stack frame for `address` in the selected code index's ranges.
 // Port of erts/emulator/beam/beam_ranges.c:245 (`erts_lookup_function_info`), OTP-29.1.1.
 pub(crate) fn stack_frame_in(
-    ranges: Option<&[ModuleRange]>,
+    ranges: Option<(&[ModuleRange], &AtomicUsize)>,
     address: usize,
 ) -> Option<NativeStackFrame> {
-    let Some(ranges) = ranges else {
+    let Some((ranges, hint)) = ranges else {
         if !arinsal_term::may_be_native_code_pointer(address) {
             return None;
         }
         return native_frame_at(address);
     };
-    static HINT: AtomicUsize = AtomicUsize::new(0);
     // Code-index ranges carry the owning module's cached file term on each line entry, like
     // erts' BeamCodeLineTab.
-    frame_in(ranges, address, &HINT)
+    frame_in(ranges, address, hint)
 }
 
 /// Runs `visit` on the function of a registered native module that contains `address`.
 /// Every process entry and return comes through here; the ranges are read without a lock.
 // Port of erts/emulator/beam/beam_ranges.c:245-280 (erts_lookup_function_info), OTP-29.1.1.
 fn lookup_function<R>(address: usize, visit: impl FnOnce(&NativeFunction) -> R) -> Option<R> {
-    static HINT: AtomicUsize = AtomicUsize::new(0);
-    let ranges = all_ranges().load();
-    let range = find_range_with(&ranges, address, &HINT)?;
-    let function = function_in(range, address)?;
-    Some(visit(function))
+    crate::code_ix::global().with_active_code_ranges(|ranges, hint| {
+        let range = find_range_with(ranges, address, hint)?;
+        let function = function_in(range, address)?;
+        Some(visit(function))
+    })
 }
 
 // Port of erts/emulator/beam/beam_ranges.c:262-280 (`erts_lookup_function_info`), OTP-29.1.1.
@@ -718,25 +634,23 @@ fn next_catch_trace(
                     crate::trace::TraceFrame::Return {
                         exception: true,
                         function_pc,
+                        tracer,
                         session,
                     } => {
-                        let session =
-                            crate::trace::session_id_from_frame_term(process, session).unwrap_or(0);
                         let class_reason = exceptions::trace_class_reason(process, class, reason)?;
                         crate::trace::native_return_event(
                             vm,
                             process,
                             ctx,
                             function_pc,
+                            tracer,
                             session,
                             class_reason,
                             true,
                         )?;
                     }
-                    crate::trace::TraceFrame::Return { session, .. } => {
-                        let session =
-                            crate::trace::session_id_from_frame_term(process, session).unwrap_or(0);
-                        crate::trace::release_return_frame(process, session);
+                    crate::trace::TraceFrame::Return { .. } => {
+                        crate::trace::release_return_frame(process);
                     }
                     crate::trace::TraceFrame::ReturnTo { session } => sessions.push(
                         crate::trace::session_id_from_frame_term(process, session).unwrap_or(0),
@@ -859,10 +773,6 @@ pub fn register_native_function(info: NativeFunction) -> Result<(), &'static str
     arinsal_term::register_native_code_range(start, end)?;
     update_perf_map(&info);
     let range = module_range(start, end, Arc::from(vec![info]));
-    if let Err(error) = insert_global_range(&range) {
-        arinsal_term::unregister_native_code_range(start, end);
-        return Err(error);
-    }
     if crate::native_bridge::lifetime_trace_enabled() {
         let function = &range.functions[0];
         eprintln!(
@@ -899,10 +809,6 @@ pub(crate) fn register_native_module(
     }
     arinsal_term::register_native_code_range(code_start, code_end)?;
     let range = module_range(code_start, code_end, Arc::clone(functions));
-    if let Err(error) = insert_global_range(&range) {
-        arinsal_term::unregister_native_code_range(code_start, code_end);
-        return Err(error);
-    }
     if perf_map_enabled() {
         functions.iter().for_each(update_perf_map);
     }
@@ -910,12 +816,11 @@ pub(crate) fn register_native_module(
     Ok(())
 }
 
-/// Removes a purged module's range from the code indexes and the address table.
+/// Removes a purged module's range from the active code index.
 // Port of erts/emulator/beam/beam_ranges.c:221-227 (erts_remove_from_ranges), OTP-29.1.1.
 pub(crate) fn unregister_native_module(code_start: usize, code_end: usize) {
-    remove_global_ranges(|range| range.start == code_start && range.end() == code_end);
     arinsal_term::unregister_native_code_range(code_start, code_end);
-    unpublish_native_module_range(code_start, code_end);
+    unpublish_native_module_range(code_start);
 }
 
 /// Runtime hook for native code to raise a BEAM exception through the scheduler.
@@ -962,9 +867,8 @@ pub(crate) fn with_native_function_at<R>(
 // Port of erts/emulator/beam/beam_ranges.c (erts_find_function_from_pc: erts_lookup_function_info
 // without location, then `fi.mfa`), OTP-29.1.1.
 pub(crate) fn erts_find_function_from_pc(pc: usize) -> Option<*const arinsal_term::ErtsCodeMfa> {
-    static HINT: AtomicUsize = AtomicUsize::new(0);
-    crate::code_ix::global().with_active_code_ranges(|ranges| {
-        let function = function_in(find_range_with(ranges, pc, &HINT)?, pc)?;
+    crate::code_ix::global().with_active_code_ranges(|ranges, hint| {
+        let function = function_in(find_range_with(ranges, pc, hint)?, pc)?;
         // The `ErtsCodeInfo` header of a module function sits right before its first
         // instruction, as erts lays out `BeamCodeHeader.functions[i]`.
         (!function.fragment).then(|| {
@@ -994,11 +898,10 @@ pub(crate) fn native_stack_frame_at(address: usize) -> Option<NativeStackFrame> 
 
 // Port of erts/emulator/beam/beam_ranges.c:245-280 (`erts_lookup_function_info`), OTP-29.1.1.
 fn native_frame_at(address: usize) -> Option<NativeStackFrame> {
-    static HINT: AtomicUsize = AtomicUsize::new(0);
     if !arinsal_term::may_be_native_code_pointer(address) {
         return None;
     }
-    frame_in(&all_ranges().load(), address, &HINT)
+    crate::code_ix::global().with_active_code_ranges(|ranges, hint| frame_in(ranges, address, hint))
 }
 
 /// The native entry [`native_prepare`] set up: what [`native_exit`] needs once the native
@@ -1663,6 +1566,30 @@ mod version_selection_tests {
         );
     }
 
+    #[test]
+    fn native_range_becomes_visible_when_its_code_index_commits() {
+        let indexes = Arc::new(crate::code_ix::CodeIndexes::new());
+        let start = 0x2000;
+        let function = function(start, "native_bridge_staged_range");
+        let range = || module_range(start, start + 16, Arc::from(vec![function.clone()]));
+
+        // The initial code-index pair is equal during single-threaded startup.
+        drop(indexes.start_staging());
+        let staging = indexes.start_staging();
+        indexes.add_staging_code_range(range());
+        indexes.with_active_code_ranges(|ranges, hint| {
+            assert!(find_range_with(ranges, start, hint).is_none());
+        });
+
+        drop(staging);
+        indexes.with_active_code_ranges(|ranges, hint| {
+            similar_asserts::assert_eq!(
+                find_range_with(ranges, start, hint).map(ModuleRange::start),
+                Some(start)
+            );
+        });
+    }
+
     // A load can snapshot the active range while purge retires that version. The next load
     // may then reuse the same executable span; it must replace the retired staging entry.
     #[test]
@@ -1691,18 +1618,18 @@ mod version_selection_tests {
             line_table: NativeLines::default(),
         };
         let range = || module_range(start, end, Arc::from(vec![function.clone()]));
-        indexes.store_code_ranges(Arc::new(vec![range()]));
+        indexes.add_staging_code_range(range());
 
         for _ in 0..32 {
-            // Starting a new code load snapshots the old module's range into staging.
+            // Starting a code load prepares staging; end-staging copies live active ranges.
             let staging = indexes.start_staging();
             // Purge removes it before executable memory can be returned to the allocator.
-            indexes.remove_code_range(start, end);
+            indexes.remove_code_range(start);
             // The allocator reuses that span for a reload before this staging commit.
             indexes.add_staging_code_range(range());
             drop(staging);
 
-            indexes.with_code_ranges(|ranges| {
+            indexes.with_active_code_ranges(|ranges, _hint| {
                 similar_asserts::assert_eq!(ranges.len(), 1);
                 similar_asserts::assert_eq!((ranges[0].start(), ranges[0].end()), (start, end));
             });

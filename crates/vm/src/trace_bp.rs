@@ -1,9 +1,7 @@
 //! Function call trace breakpoints and call counters.
 //!
-//! Port of the per-function breakpoint data of erts/emulator/beam/beam_bp.c (GenericBp,
-//! GenericBpData), OTP-29.1.1: `trace_pattern` writes breakpoint data into every matched
-//! function, so a traced call finds its data with one lookup, independent of how many
-//! patterns were set.
+//! Port of per-function breakpoint and debugger state from erts/emulator/beam/beam_bp.c,
+//! beam_debug.c, and erl_debugger.c, OTP-29.1.1.
 
 use crate::Process;
 use arinsal_etf::OwnedTerm;
@@ -12,12 +10,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-// Port of erts/emulator/beam/beam_bp.c:55-66 (ERTS_BPF_*), OTP-29.1.1. Debug breakpoints are
-// not stored here, they live in `debug_breakpoints`.
+// Port of erts/emulator/beam/beam_bp.c:55-66 (ERTS_BPF_*), OTP-29.1.1.
 const BPF_LOCAL_TRACE: u32 = 0x01;
 const BPF_META_TRACE: u32 = 0x02;
 const BPF_COUNT: u32 = 0x04;
 const BPF_COUNT_ACTIVE: u32 = 0x08;
+const BPF_DEBUG: u32 = 0x10;
 const BPF_TIME_TRACE: u32 = 0x20;
 pub(crate) const BPF_TIME_TRACE_ACTIVE: u32 = 0x40;
 const BPF_GLOBAL_TRACE: u32 = 0x80;
@@ -110,11 +108,9 @@ impl MatchSpec {
     }
 }
 
-/// Port of erts/emulator/beam/beam_bp.h:63-66 (BpMetaTracer), OTP-29.1.1. Trace frames refer to
-/// it by `id`, a small integer in the meta range of the session ids, so a frame outlives the
-/// breakpoint like erts' copy of the tracer in the frame does.
+/// The mutable tracer held by one function's meta breakpoint data.
+// Port of erts/emulator/beam/beam_bp.h (BpMetaTracer), OTP-29.1.1.
 pub(crate) struct MetaTracer {
-    pub(crate) id: u64,
     tracer: Mutex<crate::trace::Tracer>,
 }
 
@@ -129,70 +125,10 @@ impl MetaTracer {
     }
 }
 
-/// First id of the meta tracer range: below the session range, above any counter.
-const META_ID_BASE: u64 = 1 << 57;
-
-/// Whether a trace frame's session id names a meta tracer.
-pub(crate) fn is_meta_id(id: u64) -> bool {
-    id & META_ID_BASE != 0 && id & (META_ID_BASE << 1) == 0
-}
-
-/// The registry only maps ids to live tracers: an entry goes away with its last holder (the
-/// breakpoints that use the tracer and the processes with a return frame naming it).
-fn meta_registry() -> &'static Mutex<HashMap<u64, std::sync::Weak<MetaTracer>>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<u64, std::sync::Weak<MetaTracer>>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-impl Drop for MetaTracer {
-    fn drop(&mut self) {
-        meta_registry().lock().unwrap().remove(&self.id);
-    }
-}
-
 fn new_meta_tracer(tracer: crate::trace::Tracer) -> Arc<MetaTracer> {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let id = META_ID_BASE | NEXT.fetch_add(1, Ordering::Relaxed);
-    let meta = Arc::new(MetaTracer {
-        id,
+    Arc::new(MetaTracer {
         tracer: Mutex::new(tracer),
-    });
-    meta_registry()
-        .lock()
-        .unwrap()
-        .insert(id, Arc::downgrade(&meta));
-    meta
-}
-
-/// The meta tracer a trace frame names.
-pub(crate) fn meta_tracer_by_id(id: u64) -> Option<Arc<MetaTracer>> {
-    meta_registry()
-        .lock()
-        .unwrap()
-        .get(&id)
-        .and_then(std::sync::Weak::upgrade)
-}
-
-/// A return frame naming the meta tracer `id` was pushed on `process`: the frame keeps the
-/// tracer alive like erts' copy of the tracer in the frame does.
-// Port of erts/emulator/beam/beam_bp.c:1213-1244 (do_call_trace, ERTS_TRACER_COPY of the meta
-// tracer into the frame), OTP-29.1.1.
-pub(crate) fn hold_meta_frame(process: &mut Process, id: u64) {
-    if let Some(meta) = meta_tracer_by_id(id) {
-        process.cold_mut().meta_frames.push(meta);
-    }
-}
-
-/// The return frame of the meta tracer `id` is gone.
-// Port of erts/emulator/beam/beam_bp.c:1352-1415 (erts_call_trace_return, ERTS_TRACER_CLEAR),
-// OTP-29.1.1.
-pub(crate) fn release_meta_frame(process: &mut Process, id: u64) {
-    let Some(cold) = process.cold.as_mut() else {
-        return;
-    };
-    if let Some(index) = cold.meta_frames.iter().rposition(|meta| meta.id == id) {
-        cold.meta_frames.swap_remove(index);
-    }
+    })
 }
 
 /// Port of erts/emulator/beam/beam_bp.h (bp_pid_timem_bucket_t, bp_pid_timem_hash_t,
@@ -446,6 +382,12 @@ impl FunctionBp {
 /// changes breakpoints.
 // Port of erts/emulator/beam/beam_bp.c:73-80 (erts_active_bp_index, erts_staging_bp_index)
 // and beam_bp.h:230-238 (erts_active_bp_ix, erts_staging_bp_ix), OTP-29.1.1.
+#[derive(Clone, Copy, Default)]
+struct DebuggerRegistrationState {
+    pid: Option<Pid>,
+    session: u32,
+}
+
 pub(crate) struct BpNode {
     /// Serializes writers (erts: the code modification permission).
     writer: Mutex<()>,
@@ -454,6 +396,8 @@ pub(crate) struct BpNode {
     /// `GenericBp`s of this node in all functions; while non-zero the node counts in
     /// `ACTIVE_NODES`. Only changed with `writer` held.
     entries: AtomicUsize,
+    /// erl_debugger.c's node-local debugger PID and reference, under its debugger lock.
+    debugger_registration: Mutex<DebuggerRegistrationState>,
 }
 
 /// Nodes in this OS process that hold a function breakpoint.
@@ -465,6 +409,7 @@ impl BpNode {
             writer: Mutex::new(()),
             active_ix: AtomicUsize::new(0),
             entries: AtomicUsize::new(0),
+            debugger_registration: Mutex::new(DebuggerRegistrationState::default()),
         }
     }
 
@@ -1122,6 +1067,30 @@ pub(crate) fn stage_trace_pattern(
     }
 }
 
+/// Add or remove `ERTS_BPF_DEBUG` in each matched function's staging breakpoint data.
+// Port of erts/emulator/beam/beam_bp.c:780-781, 824-827 (erts_set_debug_break / clear_break),
+// OTP-29.1.1.
+pub(crate) fn stage_debug_breakpoints(process: &Process, functions: &[BpFunction], enabled: bool) {
+    let node = bp_node(process);
+    let runtime = node_id(node);
+    let tag = (runtime, 0);
+    let ix = node.staging_bp_ix();
+    let _permission = node.lock();
+    for function in functions {
+        if function.entry == 0 {
+            continue;
+        }
+        let cell = function_cell(&function.module, &function.function, function.arity);
+        cell.write(node, |bps| {
+            if enabled {
+                set_function_break(ix, bps, tag, None, BPF_DEBUG, BreakOp::Nop, None);
+            } else {
+                clear_function_break(ix, bps, tag, BPF_DEBUG);
+            }
+        });
+    }
+}
+
 /// The active breakpoint data of one session in a function that is called.
 pub(crate) struct Hit {
     pub(crate) session: u64,
@@ -1192,8 +1161,11 @@ pub(crate) fn generic_breakpoint(
     let actions =
         crate::trace::generic_breakpoint_actions(vm, process, ctx, module, function, reg, local)?;
     crate::trace::push_native_trace_frame(process, function_pc, &actions, reg)?;
-    Ok(DEBUG_BREAKPOINTS_USED.load(Ordering::Relaxed)
-        && debug_breakpoint_enabled(process, module, function, reg.len() as u8))
+    // Port of beam_bp.c:1002: sensitive processes skip all session and debugger breakpoints.
+    let sensitive = process
+        .self_pid()
+        .is_some_and(|pid| crate::trace::is_sensitive(process, pid));
+    Ok(!sensitive && debug_breakpoint_enabled(process, module, function, reg.len() as u8))
 }
 
 /// `BeamInstr erts_generic_breakpoint(Process *c_p, ErtsCodeInfo *info, Eterm *reg)`, called
@@ -1600,7 +1572,6 @@ pub(crate) fn breakpoint_kinds(
     breakpoint_kinds_on(
         bp_node(process),
         runtime_id(process),
-        debug_breakpoint_enabled(process, module, function, arity),
         module,
         function,
         arity,
@@ -1615,20 +1586,12 @@ pub(crate) fn breakpoint_kinds_runtime(
     arity: u8,
 ) -> (bool, bool) {
     let node = &runtime.breakpoints;
-    breakpoint_kinds_on(
-        node,
-        node_id(node),
-        debug_breakpoint_enabled_on(node_id(node), module, function, arity),
-        module,
-        function,
-        arity,
-    )
+    breakpoint_kinds_on(node, node_id(node), module, function, arity)
 }
 
 fn breakpoint_kinds_on(
     node: &BpNode,
     runtime: usize,
-    debug: bool,
     module: &str,
     function: &str,
     arity: u8,
@@ -1636,7 +1599,7 @@ fn breakpoint_kinds_on(
     // Only the function's GenericBp flags (and the debugger) decide what is installed; the
     // `return_to` process flag is read when a breakpoint is hit (beam_bp.c do_call_trace,
     // erl_trace.c erts_call_trace), never when breakpoints are installed.
-    let mut local = debug;
+    let mut local = false;
     let mut global = false;
     let (ix, staging) = (node.active_bp_ix(), node.staging_bp_ix());
     let install = INSTALL_VIEW.with(std::cell::Cell::get);
@@ -1700,28 +1663,13 @@ pub(crate) fn runtime_id(process: &Process) -> usize {
     node_id(bp_node(process))
 }
 
-// Runtime-scoped breakpoint entries must not keep the global gate enabled
-// after the owning VM runtime has been dropped.
+// Port of erts/emulator/beam/erl_debugger.c (the node-local debugger registration), OTP-29.1.1.
 impl Drop for crate::process::Runtime {
     fn drop(&mut self) {
         crate::trace::clear_runtime(self);
-        clear_scope(node_id(&self.breakpoints));
+        *self.breakpoints.debugger_registration.lock().unwrap() =
+            DebuggerRegistrationState::default();
     }
-}
-
-fn clear_scope(runtime: usize) {
-    registrations()
-        .lock()
-        .unwrap()
-        .retain(|scope, _| *scope != runtime);
-    line_breakpoints()
-        .lock()
-        .unwrap()
-        .retain(|(scope, _, _), _| *scope != runtime);
-    debug_breakpoints()
-        .lock()
-        .unwrap()
-        .retain(|(scope, _, _, _), _| *scope != runtime);
 }
 
 /// Session state of `trace_pattern(on_load, ...)`: the pattern applied to every module when it
@@ -1853,69 +1801,32 @@ pub(crate) fn set_line_breakpoint_instrumentation(enabled: bool) {
     LINE_BREAKPOINT_INSTRUMENTATION.store(enabled, Ordering::Release);
 }
 
-type LineKey = (usize, usize, u32);
-fn line_breakpoints() -> &'static Mutex<HashMap<LineKey, bool>> {
-    static BREAKPOINTS: OnceLock<Mutex<HashMap<LineKey, bool>>> = OnceLock::new();
-    BREAKPOINTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Forget line sites when a module slot is reused for another code generation.
-pub(crate) fn clear_module_line_breakpoints(module_id: usize) {
-    line_breakpoints()
-        .lock()
-        .unwrap()
-        .retain(|(_, id, _), _| *id != module_id);
-}
-
-/// Set once a debug breakpoint was enabled; until then no table scan can find one.
-static DEBUG_BREAKPOINTS_USED: AtomicBool = AtomicBool::new(false);
-
-type DebugBreakKey = (usize, String, String, Option<i64>);
-fn debug_breakpoints() -> &'static Mutex<HashMap<DebugBreakKey, bool>> {
-    static BREAKPOINTS: OnceLock<Mutex<HashMap<DebugBreakKey, bool>>> = OnceLock::new();
-    BREAKPOINTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub(crate) fn set_debug_breakpoint(
-    process: &Process,
-    module: String,
-    function: String,
-    arity: Option<i64>,
-    enabled: bool,
-) {
-    if enabled {
-        DEBUG_BREAKPOINTS_USED.store(true, Ordering::Relaxed);
-    }
-    debug_breakpoints()
-        .lock()
-        .unwrap()
-        .insert((runtime_id(process), module, function, arity), enabled);
-}
-
 pub(crate) fn debug_breakpoint_enabled(
     process: &Process,
     module: &str,
     function: &str,
     arity: u8,
 ) -> bool {
-    debug_breakpoint_enabled_on(runtime_id(process), module, function, arity)
+    debug_breakpoint_enabled_on(
+        bp_node(process),
+        runtime_id(process),
+        module,
+        function,
+        arity,
+    )
 }
 
-fn debug_breakpoint_enabled_on(owner: usize, module: &str, function: &str, arity: u8) -> bool {
-    if !DEBUG_BREAKPOINTS_USED.load(Ordering::Relaxed) {
-        return false;
-    }
-    debug_breakpoints()
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|((scope, m, f, a), enabled)| {
-            *enabled
-                && *scope == owner
-                && (m == "_" || m == module)
-                && (f == "_" || f == function)
-                && a.is_none_or(|a| a == i64::from(arity))
-        })
+fn debug_breakpoint_enabled_on(
+    node: &BpNode,
+    runtime: usize,
+    module: &str,
+    function: &str,
+    arity: u8,
+) -> bool {
+    let ix = node.active_bp_ix();
+    with_function_bps(module, function, arity, |bps| {
+        function_bps(bps, runtime).any(|g| g.data[ix].flags & BPF_DEBUG != 0)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1924,14 +1835,12 @@ pub(crate) struct DebuggerRegistration {
     pub(crate) session: u64,
 }
 
-fn registrations() -> &'static Mutex<HashMap<usize, DebuggerRegistration>> {
-    static REGISTRATIONS: OnceLock<Mutex<HashMap<usize, DebuggerRegistration>>> = OnceLock::new();
-    REGISTRATIONS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 pub(crate) fn debugger_registration(process: &Process) -> Option<DebuggerRegistration> {
-    let runtime = runtime_id(process);
-    let registration = registrations().lock().unwrap().get(&runtime).copied()?;
+    let state = *bp_node(process).debugger_registration.lock().unwrap();
+    let registration = DebuggerRegistration {
+        pid: state.pid?,
+        session: u64::from(state.session),
+    };
     let runtime_ref = process.runtime.as_ref()?;
     runtime_ref
         .scheduler()
@@ -1941,59 +1850,34 @@ pub(crate) fn debugger_registration(process: &Process) -> Option<DebuggerRegistr
 }
 
 pub(crate) fn register_debugger(process: &Process, pid: Pid) -> Result<u64, ()> {
-    let runtime = runtime_id(process);
-    let mut registrations = registrations().lock().unwrap();
-    if registrations.get(&runtime).is_some_and(|entry| {
-        process
-            .runtime
-            .as_ref()
-            .is_some_and(|r| r.scheduler().is_ok_and(|s| s.lookup(entry.pid)))
+    let mut registration = bp_node(process).debugger_registration.lock().unwrap();
+    if registration.pid.is_some_and(|old_pid| {
+        process.runtime.as_ref().is_some_and(|runtime| {
+            runtime
+                .scheduler()
+                .is_ok_and(|scheduler| scheduler.lookup(old_pid))
+        })
     }) {
         return Err(());
     }
-    static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
-    let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed).max(1);
-    registrations.insert(runtime, DebuggerRegistration { pid, session });
-    Ok(session)
+    registration.session = arinsal_term::erts_sched_local_random(u64::from(registration.session));
+    registration.pid = Some(pid);
+    Ok(u64::from(registration.session))
 }
 
 pub(crate) fn unregister_debugger(process: &Process, pid: Pid, session: u64) -> Result<(), bool> {
-    let runtime = runtime_id(process);
-    let mut registrations = registrations().lock().unwrap();
-    if let Some(entry) = registrations.get(&runtime).copied()
-        && entry.pid == pid
-    {
-        if entry.session != session {
+    let mut registration = bp_node(process).debugger_registration.lock().unwrap();
+    if registration.pid == Some(pid) {
+        if u64::from(registration.session) != session {
             return Err(false);
         }
-        registrations.remove(&runtime);
+        registration.pid = None;
     }
     Ok(())
 }
 
-pub(crate) fn set_line_breakpoint(process: &Process, module_id: usize, line: u32, enabled: bool) {
-    set_line_breakpoint_for(runtime_id(process), module_id, line, enabled);
-}
-
-pub(crate) fn set_line_breakpoint_for(
-    runtime_id: usize,
-    module_id: usize,
-    line: u32,
-    enabled: bool,
-) {
-    line_breakpoints()
-        .lock()
-        .unwrap()
-        .insert((runtime_id, module_id, line), enabled);
-}
-
 pub(crate) fn line_breakpoint_enabled(process: &Process, module_id: usize, line: u32) -> bool {
-    line_breakpoints()
-        .lock()
-        .unwrap()
-        .get(&(runtime_id(process), module_id, line))
-        .copied()
-        .unwrap_or(false)
+    crate::beamasm_integration::native_line_breakpoint_enabled(process.runtime, module_id, line)
 }
 
 /// Per-process call time or call memory state of one session.

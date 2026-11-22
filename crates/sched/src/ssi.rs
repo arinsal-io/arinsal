@@ -51,11 +51,6 @@ impl ErtsSchedulerSleepInfo {
     pub(crate) fn erts_check_io_interrupt(&self) {
         (self.psi)()
     }
-
-    /// Whether the scheduler published that it is about to sleep or sleeps.
-    pub(crate) fn is_sleeping(&self) -> bool {
-        self.flags.load(Ordering::SeqCst) & ERTS_SSI_FLG_SLEEPING != 0
-    }
 }
 
 /// `ETHR_SPIN_BODY`: `pause` on x86, a compiler barrier on AArch64.

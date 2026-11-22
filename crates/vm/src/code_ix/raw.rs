@@ -3,6 +3,7 @@
 //! Port of code_ix.h (`erts_active_code_ix`), code_ix.c (`erts_commit_staging_code_ix`), and
 //! erl_process.c (`erts_schedule_thr_prgr_later_cleanup_op`), OTP-29.1.1.
 
+use std::cell::UnsafeCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -58,6 +59,46 @@ impl Drop for RetireOp {
         }
     }
 }
+
+/// The mutable `Range*` array of one code index (`r[code_ix].modules`).
+// Port of erts/emulator/beam/beam_ranges.c (`struct ranges`), OTP-29.1.1.
+pub(crate) struct CodeRanges {
+    entries: UnsafeCell<Vec<crate::native_bridge::ModuleRange>>,
+}
+
+impl CodeRanges {
+    /// Creates an empty range array with capacity for active entries.
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            entries: UnsafeCell::new(Vec::with_capacity(capacity)),
+        }
+    }
+
+    /// Borrows the active array for a lock-free range lookup.
+    pub(crate) fn with<R>(
+        &self,
+        read: impl FnOnce(&[crate::native_bridge::ModuleRange]) -> R,
+    ) -> R {
+        // SAFETY: active-index readers only borrow this array. Structural writes target the
+        // inactive staging index; when active and staging coincide, code loading is single-
+        // threaded boot work. Purge changes only each range's atomic end.
+        read(unsafe { &*self.entries.get() })
+    }
+
+    /// Mutates the staging array while code modification owns its staging permission.
+    pub(crate) fn with_staging_mut<R>(
+        &self,
+        change: impl FnOnce(&mut Vec<crate::native_bridge::ModuleRange>) -> R,
+    ) -> R {
+        // SAFETY: CodeIndexes calls this only while holding code modification permission; the
+        // staging index has no readers. The active/staging-equal startup path is single-threaded.
+        change(unsafe { &mut *self.entries.get() })
+    }
+}
+
+// SAFETY: CodeRanges is shared through code-index slots; its methods separate active reads from
+// exclusive staging writes, with the sole active/staging overlap confined to single-threaded boot.
+unsafe impl Sync for CodeRanges {}
 
 /// An immutable `Arc` value published through one atomic code-index slot.
 pub(crate) struct RawSlot<T> {

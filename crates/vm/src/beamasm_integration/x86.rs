@@ -315,32 +315,6 @@ pub(crate) fn patch_native_breakpoints(module: &str, wanted: &[(&str, u8, bool)]
     }
 }
 
-/// Whether the line table of `module` has an entry for source line `line`.
-// Port of erts/emulator/beam/beam_ranges.c (erts_find_next_code_for_line: a search of the
-// code header's line table), OTP-29.1.1.
-pub(crate) fn native_code_has_line(module: &str, line: u32) -> bool {
-    versions_of(module).iter().any(|version| {
-        version
-            .native_functions
-            .iter()
-            .any(|function| function.line_table.has_line(line))
-    })
-}
-
-/// Enables or disables the line-breakpoint trampolines of `line` in `module`.
-// Port of erts/emulator/beam/beam_bp.c:1755-1790 (erts_install_line_breakpoint /
-// erts_uninstall_line_breakpoint: erts_asm_bp_enable / erts_asm_bp_disable of the
-// trampoline), OTP-29.1.1.
-pub(crate) fn patch_native_line_breakpoint(module: &str, line: u32, enabled: bool) {
-    for version in versions_of(module) {
-        for &(site_line, address) in &version.line_breakpoints {
-            if site_line == line {
-                version.erts_asm_bp_toggle(address, enabled);
-            }
-        }
-    }
-}
-
 impl CompiledVersion {
     fn with_memory<R>(&self, f: impl FnOnce(&mut CodeMemory) -> R) -> R {
         f(&mut self.memory.lock().unwrap_or_else(PoisonError::into_inner))
@@ -351,6 +325,31 @@ impl CompiledVersion {
         self.with_memory(|memory| memory.read(address - self.code_start, &mut byte))
             .expect("address inside the module's code");
         byte[0]
+    }
+
+    pub(crate) fn has_line(&self, line: u32) -> bool {
+        self.native_functions
+            .iter()
+            .any(|function| function.line_table.has_line(line))
+    }
+
+    /// Reads the patched branch byte as `erts_is_line_breakpoint_code` does.
+    // Port of erts/emulator/beam/beam_bp.c (erts_is_line_breakpoint_code), OTP-29.1.1.
+    pub(crate) fn line_breakpoint_enabled(&self, line: u32) -> bool {
+        self.line_breakpoints
+            .iter()
+            .find(|(site_line, _)| *site_line == line)
+            .is_some_and(|(_, address)| self.read_byte(*address + 1) == 0x01)
+    }
+
+    /// Reads and patches each code site, as `line_breakpoint_finisher` does per location.
+    // Port of erts/emulator/beam/erl_debugger.c (line_breakpoint_finisher), OTP-29.1.1.
+    pub(crate) fn set_line_breakpoint(&self, line: u32, enabled: bool) {
+        for &(site_line, address) in &self.line_breakpoints {
+            if site_line == line && (self.read_byte(address + 1) == 0x01) != enabled {
+                self.erts_asm_bp_toggle(address, enabled);
+            }
+        }
     }
 
     /// `erts_asm_bp_enable` / `erts_asm_bp_disable`: retargets the short jump at `address`
