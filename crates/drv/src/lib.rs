@@ -628,13 +628,15 @@ pub trait PortHost: Send + Sync {
         trace: bool,
     ) -> bool;
     /// Start a port timer on the scheduler timer wheel (`erts_set_port_timer`): the retained
-    /// port header and `epoch` identify the receiver. The result is an opaque handle for
-    /// [`PortHost::cancel_port_timer`]; `None` when the host has no scheduler timers, which
-    /// leaves the driver crate's own timer thread to do it.
+    /// port header and `epoch` identify the receiver. The result is the `ErtsTimer *` word of
+    /// `prt->common.timer`, holding a reference that goes either to the expiry that wins the
+    /// word or to [`PortHost::cancel_port_timer`]; `None` when the host has no scheduler
+    /// timers, which leaves the driver crate's own timer thread to do it.
     fn start_port_timer(&self, _ms: u64, _request: PortTimerRequest) -> Option<u64> {
         None
     }
-    /// Cancel a timer started by [`PortHost::start_port_timer`].
+    /// Cancel a timer started by [`PortHost::start_port_timer`] whose expiry has not won it
+    /// (`erts_cancel_port_timer -> continue_cancel_ptimer`).
     fn cancel_port_timer(&self, _handle: u64) {}
     /// Trace `timeout` immediately before the driver callback runs.
     fn trace_timeout(&self, _port: &DriverPort) {}

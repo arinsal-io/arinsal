@@ -1645,7 +1645,7 @@ pub(crate) extern "C" fn characters_to_list_trap_4(
     };
     process.heap.note_bif_entry();
     let [state_tuple] = crate::bif_table::bif_args::<1>(reg);
-    let element = |index: usize| arinsal_bifs::tuple_element(state_tuple, index).ok();
+    let element = |index: usize| arinsal_term::erl_term::tuple_element(state_tuple, index);
     let (
         Some(orig_bin),
         Some(processed),

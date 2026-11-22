@@ -21,17 +21,6 @@ use std::sync::Arc;
 
 use arinsal_term::{ExternalBinary, HeapAlloc, MagicBin, NativeAbi, Node, ProcessHeap, Term};
 
-mod pure;
-mod sys;
-
-pub use pure::{
-    binary_bytes, bitstring_bit_len, copy_binary_range, copy_bitstring_range,
-    copy_bitstring_range_to, for_each_list_term, proper_list_terms, singleton_bitstring,
-    tuple_arity, tuple_element, tuple_pair, tuple_terms, with_binary_bytes,
-};
-
-pub use sys::{os_info_init, os_type, os_version};
-
 /// Exception class, as in `erlang:raise/3`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
@@ -101,9 +90,6 @@ pub struct BifCall {
     /// Whether failures are written to the ABI exception words.
     pub uses_process_exc: bool,
 }
-
-/// Former name of [`BifCall`], kept for the many heap-less callers.
-pub type BifState = BifCall;
 
 impl Default for BifCall {
     fn default() -> Self {
@@ -392,107 +378,6 @@ fn encode_failure(abi: &mut arinsal_term::NativeAbi, error: BifError) {
         }
         BifError::Unsupported(_) => abi.exc.freason = EXC_UNDEF,
     }
-}
-
-/// A BIF body known when its table entry is compiled.
-///
-/// Port of erts/emulator/beam/erl_bif_table.c (`bif_table[].f`), OTP-29.1.1: every
-/// BIF is its own function, so the VM entry that calls it is compiled per BIF.
-pub trait BifBody {
-    fn call(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError>;
-
-    /// Process entry used by the VM's `bif_table` dispatch.
-    fn call_process(
-        process: &mut ProcessBif<'_>,
-        args: &[Term],
-        _instruction: usize,
-    ) -> Result<Term, BifError> {
-        Self::call(process, args)
-    }
-
-    /// The body as erts' BIF function: one word, a term or [`arinsal_term::THE_NON_VALUE`]
-    /// with the failure in the context. Bodies that still return a `Result` are adapted here.
-    // Port of erts/emulator/beam/bif.h (BIF_ERROR returns THE_NON_VALUE), OTP-29.1.1.
-    fn call_word(process: &mut ProcessBif<'_>, args: &[Term], instruction: usize) -> u64 {
-        match Self::call_process(process, args, instruction) {
-            Ok(value) => value.word(),
-            Err(error) => {
-                process.set_error(error);
-                arinsal_term::THE_NON_VALUE
-            }
-        }
-    }
-}
-
-/// Receives the body of one BIF from [`visit_bif`].
-pub trait BifTableVisitor {
-    /// What the visitor makes of one BIF.
-    type Output;
-    fn entry<B: BifBody>(&mut self) -> Self::Output;
-}
-
-/// The function pointer of a BIF body: [`lookup`]'s visitor.
-struct FnPointer;
-
-impl BifTableVisitor for FnPointer {
-    type Output = BifFn;
-    fn entry<B: BifBody>(&mut self) -> BifFn {
-        B::call
-    }
-}
-
-/// Hands the body of `module:name/arity` to `visitor`, for the same BIFs [`lookup`]
-/// finds. `None` when this crate does not implement it.
-pub fn visit_bif<V: BifTableVisitor>(
-    module: &str,
-    name: &str,
-    arity: u8,
-    visitor: &mut V,
-) -> Option<V::Output> {
-    if let Some(found) = sys::lookup(module, name, arity, visitor) {
-        return Some(found);
-    }
-    None
-}
-
-/// Bodies that return a term or [`arinsal_term::Term::NON_VALUE`] (erts' BIF shape), in their
-/// own table module. `call_word` is the body itself; `call` adapts it for callers that want a
-/// `Result`: a deferred continuation is `Ok(NIL)` with the trap in the context, as before.
-macro_rules! word_bif_bodies_in {
-    ($module:ident; $($bif:ident),* $(,)?) => {
-        #[allow(non_camel_case_types)]
-        mod $module {
-            $(
-                pub(super) struct $bif;
-                impl $crate::BifBody for $bif {
-                    fn call(ctx: &mut $crate::Ctx<'_>, args: &[arinsal_term::Term])
-                        -> Result<arinsal_term::Term, $crate::BifError>
-                    {
-                        let value = super::$bif(ctx, args);
-                        if !value.is_non_value() {
-                            Ok(value)
-                        } else {
-                            Err(ctx.take_context_failure().unwrap_or($crate::BifError::BADARG))
-                        }
-                    }
-                    #[inline]
-                    fn call_word(
-                        ctx: &mut $crate::ProcessBif<'_>,
-                        args: &[arinsal_term::Term],
-                        _instruction: usize,
-                    ) -> u64 {
-                        super::$bif(ctx, args).word()
-                    }
-                }
-            )*
-        }
-    };
-}
-pub(crate) use word_bif_bodies_in;
-
-/// Find the implementation of `module:name/arity`.
-pub fn lookup(module: &str, name: &str, arity: u8) -> Option<BifFn> {
-    visit_bif(module, name, arity, &mut FnPointer)
 }
 
 /// A [`HeapAlloc`] over a [`ProcessHeap`] that never fails: when the heap is

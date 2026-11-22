@@ -17,6 +17,9 @@ impl Drop for DropCounter {
     }
 }
 
+#[path = "support/mod.rs"]
+mod support;
+
 #[test]
 fn process_heap_allocator_leaves_the_native_stack_redzone() {
     arinsal_term::init_global_literals();

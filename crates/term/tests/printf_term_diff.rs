@@ -18,6 +18,9 @@ fn unhex(hex: &str) -> Vec<u8> {
         .collect()
 }
 
+#[path = "support/mod.rs"]
+mod support;
+
 /// `{name, erlang expression}` pairs; the expression yields the term to print.
 const CASES: &[(&str, &str)] = &[
     ("nil", "[]"),

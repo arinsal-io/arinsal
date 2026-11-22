@@ -301,8 +301,8 @@ pub(super) fn bif_error_with_atoms(
 pub(crate) fn error_info_term(options: Term) -> Option<Term> {
     let mut info = None;
     let mut valid = true;
-    let proper = arinsal_bifs::for_each_list_term(options, |option| {
-        match arinsal_bifs::tuple_pair(option) {
+    let proper = arinsal_term::erl_term::for_each_list_term(options, |option| {
+        match arinsal_term::erl_term::tuple_pair(option) {
             Some((key, map))
                 if key == Term::atom(arinsal_term::atoms::ERROR_INFO)
                     && map.classify() == arinsal_term::TermKind::Map =>
@@ -311,57 +311,12 @@ pub(crate) fn error_info_term(options: Term) -> Option<Term> {
             }
             _ => valid = false,
         }
-        Ok(())
+        Ok::<(), ()>(())
     });
     if proper.is_err() || !valid {
         return None;
     }
     info
-}
-
-/// Detach a direct host-to-BIF failure when there is no BEAM caller frame.
-pub(super) fn direct_bif_error(
-    p: &mut Process,
-    module: &str,
-    function: &str,
-    args: &[Term],
-    error: BifError,
-) -> VmError {
-    let trap = match bif_error(module, function, args, error) {
-        VmError::Trap(trap) => trap,
-        error => return error,
-    };
-    // Port of erts/emulator/beam/beam_common.c (`handle_error`), OTP-29.1.1: keep the live
-    // exception value in `fvalue` until termination or handler dispatch. The detached `Raised`
-    // snapshot is also needed by the host API, but it must not replace the process-owned term.
-    p.heap.abi.exc.fvalue = trap.reason.tagged_word();
-    let result = (|| -> Result<Raised, VmError> {
-        let mut class = trap.class;
-        let mut live_reason = trap.reason;
-        let mut reason = to_owned(live_reason)
-            .map_err(|e| VmError::Unsupported(format!("exception reason {e:?}")))?;
-        if class == Class::Throw {
-            class = Class::Error;
-            live_reason = tuple(p, &[atom("nocatch")?, live_reason])?;
-            reason = to_owned(live_reason)
-                .map_err(|e| VmError::Unsupported(format!("exception reason {e:?}")))?;
-        }
-        p.heap.abi.exc.fvalue = live_reason.tagged_word();
-        let stack = match trap.trace {
-            Some(trace) => to_owned(trace)
-                .map_err(|e| VmError::Unsupported(format!("exception stack {e:?}")))?,
-            None => OwnedTerm::Nil,
-        };
-        Ok(Raised {
-            class,
-            reason,
-            stack,
-        })
-    })();
-    match result {
-        Ok(raised) => VmError::Raised(Box::new(raised)),
-        Err(error) => error,
-    }
 }
 
 /// Port of erts/emulator/beam/beam_common.c:449 (handle_error), OTP-29.1.1.

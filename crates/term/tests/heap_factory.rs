@@ -7,6 +7,9 @@ fn fill(block: &mut arinsal_term::HeapReservation<'_, ProcessHeap>, words: usize
     block.set_cursor(cur.wrapping_add(words));
 }
 
+#[path = "support/mod.rs"]
+mod support;
+
 #[test]
 fn close_releases_the_unused_tail() {
     let mut heap = ProcessHeap::with_words(64);

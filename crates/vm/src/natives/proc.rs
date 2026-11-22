@@ -4365,8 +4365,16 @@ fn matched_functions(module: &str, function: &str, arity: Option<u8>) -> usize {
 }
 
 fn function_exists(module: &str, function: &str, arity: u8) -> bool {
+    let atoms = arinsal_term::global_atoms();
+    let bif_export = atoms
+        .get(module)
+        .zip(atoms.get(function))
+        .and_then(|(module, function)| {
+            crate::export::active_export_entry((module, function, u32::from(arity)))
+        })
+        .is_some_and(|export| export.bif_number() >= 0);
     matched_functions(module, function, Some(arity)) > 0
-        || arinsal_bifs::lookup(module, function, arity).is_some()
+        || bif_export
         || arinsal_spec::bif_lookup(module, function, arity).is_some()
 }
 

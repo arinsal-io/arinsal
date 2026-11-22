@@ -383,10 +383,9 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
             if flags.safe && crate::export::active_export_entry(mfa).is_none() {
                 return Err(BifError::BADARG);
             }
-            let export = crate::export::export_get_or_make_stub(mfa);
             objp.store(
                 TermBuilder::new(&mut *fac)
-                    .export_fun(export)
+                    .export_fun_by_mfa(module, name, arity)
                     .map_err(map_term_build_error)?
                     .word(),
             );

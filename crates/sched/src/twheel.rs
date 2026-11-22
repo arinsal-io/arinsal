@@ -923,6 +923,38 @@ impl TimerWheel {
     }
 }
 
+impl TimerWheel {
+    /// Calls `func(timeout_pos, arg)` for every timer set with callback `tclbk`, in the
+    /// sentinel list and in every slot.
+    // Port of erts/emulator/beam/time.c (erts_twheel_debug_foreach), OTP-29.1.1.
+    pub(crate) fn debug_foreach(&self, tclbk: TimeoutProc, mut func: impl FnMut(i64, *mut ())) {
+        let mut visit = |tmr: TimerPtr| {
+            let (timeout, arg) = tmr.callback();
+            if timeout.is_some_and(|timeout| std::ptr::fn_addr_eq(timeout, tclbk)) {
+                func(tmr.timeout_pos(), arg);
+            }
+        };
+        let sentinel = self.sentinel.ptr();
+        let mut tmr = sentinel.next();
+        while tmr != sentinel {
+            visit(tmr);
+            tmr = tmr.next();
+        }
+        for slot in SLOT_AT_ONCE..LATER_WHEEL_END_SLOT {
+            if let Some(head) = self.w(slot) {
+                let mut tmr = head;
+                loop {
+                    visit(tmr);
+                    tmr = tmr.next();
+                    if tmr == head {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Drop for TimerWheel {
     fn drop(&mut self) {
         // Timers still set keep pointing at the sentinel; unlink them so they may be dropped.

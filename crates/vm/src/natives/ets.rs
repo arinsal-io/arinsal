@@ -596,8 +596,13 @@ fn reader_group() -> usize {
     arinsal_term::current_reader_group()
 }
 
+/// `c_p->common.id`: the pid term the header already holds, compared with the table owner as
+/// erl_db.c's `p->common.id == tb->common.owner` does, with no process-table decode and re-encode.
+// Port of erts/emulator/beam/erl_db.c (db_get_table_aux, handle_lacking_permission), OTP-29.1.1.
+#[inline(always)]
 fn direct_caller(process: &Process) -> Option<Term> {
-    process.self_pid()?.to_term()
+    let id = process.heap.abi.self_pid;
+    (id & 15 == 3).then(|| crate::native_hooks::from_raw(id))
 }
 
 /// Run `body` on the table a tid reference points at: `None` for anything but the reference

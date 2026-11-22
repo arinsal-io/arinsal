@@ -3943,17 +3943,15 @@ pub(crate) fn receive_event(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     message: Term,
-    from: Option<Pid>,
+    from: Term,
 ) {
     // Port of erts/emulator/beam/erl_trace.c:887-895 (trace_receive_session), OTP-29.1.1:
-    // a pid `from` is `(node_name, pid)`; an atom `from` (`am_undefined` from `enif_send`
-    // with no caller) is passed as the node-name slot and `am_undefined` as the sender.
+    // a pid `from` is `(node_name, pid)`; an atom `from` (including `am_system` and
+    // `am_clock_service`) is passed as the node-name slot and `am_undefined` as the sender.
     let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
-    let (node, from) = match from
-        .filter(|pid| !pid.is_undefined())
-        .and_then(Pid::to_term)
-    {
+    let (node, from) = match Pid::from_term(from).and_then(Pid::to_term) {
         Some(pid) => (Term::atom(arinsal_term::atoms::NONAME), pid),
+        None if from.as_atom().is_some() => (from, undefined),
         None => (undefined, undefined),
     };
     emit_filtered(
@@ -5103,6 +5101,14 @@ mod tests {
         trace_pattern_diff(
             "trace_t3a_receive_match_spec",
             "-module(trace_t3a_receive_match_spec). -export([run/0]). run() -> Parent=self(), S=trace:session_create(s,Parent,[]), 1=trace:recv(S,[{[node(),'$1',go],[{is_pid,'$1'}],[]}],[]), P=spawn(fun() -> receive go -> Parent!hello end end), 1=trace:process(S,P,true,['receive']), P!go, receive hello -> ok end, Result=receive {trace,P,'receive',go} -> is_pid(P) after 1000 -> missing end, trace:session_destroy(S), Result.",
+        );
+    }
+
+    #[test]
+    fn receive_timer_source_matches_otp() {
+        trace_pattern_diff(
+            "trace_t3a_receive_timer_source",
+            "-module(trace_t3a_receive_timer_source). -export([run/0]). run() -> Parent=self(), S=trace:session_create(s,Parent,[]), 1=trace:recv(S,[{[clock_service,undefined,'_'],[],[]}],[]), P=spawn(fun() -> erlang:send_after(1,self(),ping), receive ping -> ok end end), 1=trace:process(S,P,true,['receive']), Result=receive {trace,P,'receive',ping} -> clock_service_source after 1000 -> missing end, trace:session_destroy(S), Result.",
         );
     }
 

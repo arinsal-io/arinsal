@@ -2847,9 +2847,12 @@ mod boot_loop1_tests {
             let mut input_heap = VecHeap::new();
             let name = crate::atom_cache::put(module);
             let binary = from_owned(&OwnedTerm::Binary(beam), &mut input_heap).unwrap();
+            // The node first: erts initializes the persistent-term store with erl_init, before
+            // any process exists.
+            let node = crate::boot::test_node();
             let mut process = Process::new();
-            let prepared =
-                prepare(&crate::boot::test_node(), &mut process, &[name, binary]).unwrap();
+            let prepared = prepare(&node, &mut process, &[name, binary]).unwrap();
+            drop(node);
             let actual = has_prepared_code_on_load(prepared).unwrap();
             assert_eq!(to_owned(actual).unwrap(), expected, "{module}");
             std::fs::remove_file(path).unwrap();
@@ -2862,6 +2865,9 @@ mod boot_loop1_tests {
             eprintln!("erl unavailable; skipping finish_loading differential test");
             return;
         };
+        // The node first: erts initializes the persistent-term store with erl_init, before any
+        // process exists.
+        let mut vm = crate::boot::test_node();
         let mut process = Process::new();
         let mut input_heap = VecHeap::new();
         let mut prepared_count = 0usize;
@@ -2874,12 +2880,8 @@ mod boot_loop1_tests {
             std::fs::write(&path, &beam).unwrap();
             paths.push(path);
             let binary = from_owned(&OwnedTerm::Binary(beam), &mut input_heap).unwrap();
-            let prepared = prepare(
-                &crate::boot::test_node(),
-                &mut process,
-                &[crate::atom_cache::put(module), binary],
-            )
-            .unwrap();
+            let prepared =
+                prepare(&vm, &mut process, &[crate::atom_cache::put(module), binary]).unwrap();
             assert!(process.heap.reserve_stack(1));
             assert!(process.heap.stack_set(0, prepared));
             prepared_count += 1;
@@ -2895,7 +2897,6 @@ mod boot_loop1_tests {
             .map(|index| process.heap.stack_get(index).unwrap())
             .collect::<Vec<_>>();
         let list = make_list(&mut process, prepared).unwrap();
-        let mut vm = crate::boot::test_node();
         let actual = super::tests::finish_now(&mut vm, &mut process, &[list]);
         assert_eq!(to_owned(actual).unwrap(), expected);
         assert!(

@@ -163,6 +163,10 @@ impl arinsal_sched::SchedPoll for FlbkPollHook {
     // thread data `erts_create_pollset_thread(-2, tpd)`), OTP-29.1.1: ready descriptors go
     // through the same event handling as the other pollsets.
     fn poll(&self, timeout: Option<Duration>) {
+        // ERTS_MSACC_PUSH_AND_SET_STATE(CHECK_IO) of erts_check_io; erts_poll_wait_flbk
+        // switches to sleep while it waits.
+        let _msacc =
+            arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::CheckIo);
         let ready = crate::erl_poll::erts_poll_wait_flbk(timeout);
         let poller = check_io();
         for (fd, events) in ready {

@@ -81,6 +81,17 @@ pub(crate) fn export_get_or_make_stub(mfa: Mfa) -> Arc<ExportEntry> {
     Arc::clone(export_entry_or_stub(mfa))
 }
 
+/// Link-time table entry point called by term and ETF construction.
+// Port of erts/emulator/beam/export.c:228-242 (erts_export_get_or_make_stub), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "Rust" fn erts_export_get_or_make_stub(
+    module: Atom,
+    function: Atom,
+    arity: u32,
+) -> Arc<ExportEntry> {
+    export_get_or_make_stub((module, function, arity))
+}
+
 /// [`export_get_or_make_stub`] returning the table's shared owner.
 pub(crate) fn export_entry_or_stub(mfa: Mfa) -> &'static Arc<ExportEntry> {
     if let Some(export) = active_export_entry(mfa) {

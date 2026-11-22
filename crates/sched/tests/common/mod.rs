@@ -13,8 +13,10 @@ pub fn take_port_timeout() -> Option<(usize, u64)> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "Rust" fn erts_port_timeout_proc(port: *mut (), epoch: u64) {
+pub extern "Rust" fn erts_port_timeout_proc(port: *mut (), epoch: u64, _tmr: u64) -> bool {
     *PORT_TIMEOUT.lock().unwrap() = Some((port.addr(), epoch));
+    // The test port never cancels its timer: the timeout always wins `prt->common.timer`.
+    true
 }
 
 /// Runs `f` on normal scheduler `sched_id` from its misc aux work: erts creates a timer only on

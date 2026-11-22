@@ -9,6 +9,9 @@ fn small(n: i64) -> Term {
     Term::small(n).unwrap()
 }
 
+#[path = "support/mod.rs"]
+mod support;
+
 /// A literal `{[1,2], 1.5}` plus a heap term `{Lit, [Lit | Lit]}` that references it.
 fn fixture(area: &mut LiteralArea, heap: &mut VecHeap) -> (Term, Term) {
     let literal = {

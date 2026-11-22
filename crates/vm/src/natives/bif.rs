@@ -615,8 +615,7 @@ pub(crate) extern "C" fn make_fun_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
     }
     // erts_export_get_or_make_stub, then `BIF_RET(ep->lambda)`: the export's shared literal
     // fun, built at its first request.
-    let entry = crate::export::export_get_or_make_stub((module, function, arity));
-    crate::native_hooks::raw(arinsal_term::export_lambda(entry))
+    crate::native_hooks::raw(arinsal_term::export_lambda(module, function, arity))
 }
 
 /// `self/0`: `c_p->common.id`, already the tagged pid on the header.

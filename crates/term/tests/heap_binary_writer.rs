@@ -21,6 +21,9 @@ fn every_small_binary_split_preserves_bytes_and_gc_state() {
     }
 }
 
+#[path = "support/mod.rs"]
+mod support;
+
 #[test]
 fn cancel_partial_binary_releases_the_reservation() {
     arinsal_term::init_global_literals();

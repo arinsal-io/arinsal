@@ -5969,10 +5969,14 @@ mod tests {
         };
         let expected = reference.call("erlang", "system_info", &[OwnedTerm::atom("check_io")]);
         let selector = Term::atom(global_atoms().intern("check_io").unwrap());
+        // The node first: erts initializes the persistent-term store with erl_init, before any
+        // process exists.
+        let node = crate::boot::test_node();
         let mut process = Process::new();
-        let actual = system_info_test_item(&crate::boot::test_node(), &mut process, selector)
+        let actual = system_info_test_item(&node, &mut process, selector)
             .unwrap()
             .unwrap();
+        drop(node);
         let CallResult::Ok(expected) = expected else {
             panic!("OTP check_io system_info failed: {expected:?}");
         };
@@ -6050,11 +6054,14 @@ mod tests {
             let expected = reference.call("erlang", "system_info", std::slice::from_ref(&selector));
             let mut heap = VecHeap::new();
             let selector_term = from_owned(&selector, &mut heap).unwrap();
+            // erts initializes the persistent-term store with erl_init, before any process
+            // exists; the node is built first so Process::new() sees the scheduler-sized store.
+            let node = crate::boot::test_node();
             let mut process = Process::new();
-            let actual =
-                system_info_test_item(&crate::boot::test_node(), &mut process, selector_term)
-                    .unwrap()
-                    .unwrap();
+            let actual = system_info_test_item(&node, &mut process, selector_term)
+                .unwrap()
+                .unwrap();
+            drop(node);
             assert_eq!(expected, CallResult::Ok(to_owned(actual).unwrap()));
         }
     }
@@ -6165,7 +6172,7 @@ mod tests {
             &[],
             "{[erlang:system_info({allocator,A}) || A <- [temp_alloc,sl_alloc,std_alloc,ll_alloc,eheap_alloc,ets_alloc,fix_alloc,literal_alloc,binary_alloc,driver_alloc]],erlang:system_info(allocator),erlang:system_info(alloc_util_allocators)}",
         );
-        // Both reference runs come before the node boots: the runtime ignores SIGCHLD as erts
+        // All reference runs come before the node boots: the runtime ignores SIGCHLD as erts
         // does (sys.c erts_sys_unix_later_init), so a child spawned afterwards cannot be waited.
         let flagged_output = reference_term(
             &[
@@ -6173,6 +6180,10 @@ mod tests {
                 "true", "+MHt", "false", "+MHt", "true", "+MMmcs", "5",
             ],
             "{[erlang:system_info({allocator,A}) || A <- [eheap_alloc,sl_alloc,ets_alloc,binary_alloc]],erlang:system_info({allocator,mseg_alloc}),erlang:system_info(allocator)}",
+        );
+        let test_expected = reference_term(
+            &["+MZe", "true"],
+            "erlang:system_info({allocator,test_alloc})",
         );
         let O::Tuple(default_values) = &default_output else {
             panic!("OTP default allocator query was not a tuple");
@@ -6227,7 +6238,12 @@ mod tests {
                                                 let O::Atom(name) = parts.first()? else {
                                                     return None;
                                                 };
-                                                let carrier_present = name == "carriers"
+                                                // Only multiblock carriers exist in every instance: which
+                                                // instance holds a single-block carrier (a large heap)
+                                                // depends on where boot work ran, and varies from one
+                                                // erl run to the next.
+                                                let carrier_present = key == "mbcs"
+                                                    && name == "carriers"
                                                     && matches!(parts.get(1), Some(O::Int(count)) if *count > 0);
                                                 Some(O::Tuple(vec![
                                                     O::Atom(name.clone()),
@@ -6319,6 +6335,9 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            // The node first: erts initializes the persistent-term store with erl_init, before
+            // any process exists.
+            drop(crate::boot::test_node());
             let mut process = Process::new();
             let input = from_owned(
                 &O::Tuple(vec![O::Atom("allocator".into()), O::Atom(name.into())]),
@@ -6456,10 +6475,6 @@ mod tests {
             "mseg allocator options with +MM switches"
         );
 
-        let test_expected = reference_term(
-            &["+MZe", "true"],
-            "erlang:system_info({allocator,test_alloc})",
-        );
         arinsal_args::configure_allocator_options(arinsal_args::ActiveAllocatorOptions {
             flags: vec![arinsal_args::IgnoredFlag {
                 name: "+MZe".into(),

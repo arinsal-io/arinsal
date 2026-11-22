@@ -423,13 +423,21 @@ static void op_threads(ErlDrvPort port) {
     say("reuse=%d;", second - sh.key);
     erl_drv_tsd_key_destroy(second);
     say("tsd_empty=%d;", erl_drv_tsd_get(sh.key) == NULL);
-    say("trylock=%d,%d;", erl_drv_mutex_trylock(sh.mutex) == 0, erl_drv_mutex_trylock(sh.mutex) != 0);
+    /* The lock calls have side effects, so each is sequenced in its own statement: C leaves
+     * the evaluation order of call arguments unspecified (gcc/x86-64 goes right to left). */
+    int first_lock = erl_drv_mutex_trylock(sh.mutex) == 0;
+    int second_lock = erl_drv_mutex_trylock(sh.mutex) != 0;
+    say("trylock=%d,%d;", first_lock, second_lock);
     erl_drv_mutex_unlock(sh.mutex);
-    say("rw=%d,%d,%d,", erl_drv_rwlock_tryrlock(sh.rw) == 0, erl_drv_rwlock_tryrlock(sh.rw) == 0,
-        erl_drv_rwlock_tryrwlock(sh.rw) != 0);
+    int read_one = erl_drv_rwlock_tryrlock(sh.rw) == 0;
+    int read_two = erl_drv_rwlock_tryrlock(sh.rw) == 0;
+    int write_blocked = erl_drv_rwlock_tryrwlock(sh.rw) != 0;
+    say("rw=%d,%d,%d,", read_one, read_two, write_blocked);
     erl_drv_rwlock_runlock(sh.rw);
     erl_drv_rwlock_runlock(sh.rw);
-    say("%d,%d;", erl_drv_rwlock_tryrwlock(sh.rw) == 0, erl_drv_rwlock_tryrlock(sh.rw) != 0);
+    int write_free = erl_drv_rwlock_tryrwlock(sh.rw) == 0;
+    int read_blocked = erl_drv_rwlock_tryrlock(sh.rw) != 0;
+    say("%d,%d;", write_free, read_blocked);
     erl_drv_rwlock_rwunlock(sh.rw);
 
     ErlDrvThreadOpts *opts = erl_drv_thread_opts_create("opts");
@@ -442,7 +450,8 @@ static void op_threads(ErlDrvPort port) {
         erl_drv_cond_wait(sh.cond, sh.mutex);
     erl_drv_mutex_unlock(sh.mutex);
     void *res = NULL;
-    say("join=%d;res=%p;tsd_ok=%d;", erl_drv_thread_join(tid, &res), res, sh.tsd_ok);
+    int joined = erl_drv_thread_join(tid, &res);
+    say("join=%d;res=%p;tsd_ok=%d;", joined, res, sh.tsd_ok);
     ErlDrvTid exit_tid;
     erl_drv_thread_create("exiter", &exit_tid, exiter, NULL, NULL);
     erl_drv_thread_join(exit_tid, &res);

@@ -93,11 +93,6 @@ fn with_binary_input<R>(
     arinsal_term::erl_bits::with_aligned_bytes(term, f).unwrap_or(Err(BifError::BADARG))
 }
 
-/// The bytes of a byte-sized binary as an owned vector.
-fn binary_bytes(term: Term) -> Result<Vec<u8>, BifError> {
-    with_binary_input(term, |bytes| Ok(bytes.to_vec()))
-}
-
 fn atom_name(term: Term) -> Option<String> {
     global_atoms()
         .text(term.as_atom()?)
@@ -118,18 +113,6 @@ fn proper_list(term: Term) -> Result<Vec<Term>, BifError> {
         rest = tail;
     }
     Ok(items)
-}
-
-fn tuple_arity(term: Term) -> Result<usize, BifError> {
-    arinsal_bifs::tuple_arity(term)
-}
-
-fn tuple_element(term: Term, index: usize) -> Result<Term, BifError> {
-    arinsal_bifs::tuple_element(term, index)
-}
-
-fn iolist_cons(term: Term) -> Result<(Term, Term), BifError> {
-    cons_cell(term).ok_or(BifError::BADARG)
 }
 
 // Boyer–Moore and Aho–Corasick search used by the `binary` BIFs.
@@ -996,7 +979,8 @@ fn compile_search_pattern(term: Term) -> Result<SearchPattern, BifError> {
     match term.classify() {
         TermKind::Bitstring => with_binary_input(term, SearchPattern::compile_single),
         TermKind::List => {
-            let (head, tail) = iolist_cons(term)?;
+            let (head, tail) =
+                arinsal_term::erl_iolist::iolist_cons(term).ok_or(BifError::BADARG)?;
             if tail == Term::NIL && head.classify() == TermKind::Bitstring {
                 return with_binary_input(head, SearchPattern::compile_single);
             }
@@ -1006,7 +990,8 @@ fn compile_search_pattern(term: Term) -> Result<SearchPattern, BifError> {
                 let Some((candidate, tail)) = cons_cell(remaining) else {
                     return Err(BifError::BADARG);
                 };
-                let bytes = binary_bytes(candidate)?;
+                let bytes =
+                    arinsal_term::erl_bits::binary_bytes(candidate).ok_or(BifError::BADARG)?;
                 if bytes.is_empty() {
                     return Err(BifError::BADARG);
                 }
@@ -1021,11 +1006,13 @@ fn compile_search_pattern(term: Term) -> Result<SearchPattern, BifError> {
 
 // Port of erts/emulator/beam/erl_bif_binary.c:1004-1113, 1230-1270 (pattern extraction), OTP-29.1.1.
 fn pattern(term: Term) -> Result<SearchPatternHandle, BifError> {
-    if tuple_arity(term).ok() == Some(2) {
+    if arinsal_term::erl_term::tuple_arity(term) == Some(2) {
         let tag =
-            atom_name(tuple_element(term, 0)?).filter(|tag| matches!(tag.as_str(), "bm" | "ac"));
+            atom_name(arinsal_term::erl_term::tuple_element(term, 0).ok_or(BifError::BADARG)?)
+                .filter(|tag| matches!(tag.as_str(), "bm" | "ac"));
         if let Some(tag) = tag {
-            let reference = tuple_element(term, 1)?;
+            let reference =
+                arinsal_term::erl_term::tuple_element(term, 1).ok_or(BifError::BADARG)?;
             let owner = reference.magic_owner().ok_or(BifError::BADARG)?;
             if owner
                 .downcast_ref::<SearchPattern>()
@@ -1070,18 +1057,23 @@ fn match_scope(len: usize, options: Term) -> Result<(usize, usize), BifError> {
 
 // Port of erts/emulator/beam/erl_bif_binary.c:1273-1400 (scope option parsing), OTP-29.1.1.
 fn scope_option(len: usize, option: Term) -> Result<(usize, usize), BifError> {
-    if tuple_arity(option)? != 2 || atom_name(tuple_element(option, 0)?).as_deref() != Some("scope")
+    if arinsal_term::erl_term::tuple_arity(option) != Some(2)
+        || atom_name(arinsal_term::erl_term::tuple_element(option, 0).ok_or(BifError::BADARG)?)
+            .as_deref()
+            != Some("scope")
     {
         return Err(BifError::BADARG);
     }
-    let range = tuple_element(option, 1)?;
-    if tuple_arity(range)? != 2 {
+    let range = arinsal_term::erl_term::tuple_element(option, 1).ok_or(BifError::BADARG)?;
+    if arinsal_term::erl_term::tuple_arity(range) != Some(2) {
         return Err(BifError::BADARG);
     }
-    let start = tuple_element(range, 0)?
+    let start = arinsal_term::erl_term::tuple_element(range, 0)
+        .ok_or(BifError::BADARG)?
         .as_small()
         .ok_or(BifError::BADARG)?;
-    let length = tuple_element(range, 1)?
+    let length = arinsal_term::erl_term::tuple_element(range, 1)
+        .ok_or(BifError::BADARG)?
         .as_small()
         .ok_or(BifError::BADARG)?;
     let end = start.checked_add(length).ok_or(BifError::BADARG)?;
@@ -1822,9 +1814,9 @@ fn continue_longest_common(
     mut smallest_size: usize,
     mut position: usize,
 ) -> u64 {
-    let count = arinsal_bifs::tuple_arity(binaries).unwrap_or(0);
+    let count = arinsal_term::erl_term::tuple_arity(binaries).unwrap_or(0);
     let items: Vec<Term> = (0..count)
-        .filter_map(|index| arinsal_bifs::tuple_element(binaries, index).ok())
+        .filter_map(|index| arinsal_term::erl_term::tuple_element(binaries, index))
         .collect();
     if items.len() != count || binary_index == 0 || binary_index >= count {
         return bif_badarg(c_p);
@@ -2277,12 +2269,11 @@ fn binary_part(c_p: *mut ProcessHeader, reg: *mut u64, arity: usize) -> u64 {
     process.heap.note_bif_entry();
     let (bin, mut position, mut length) = if arity == 2 {
         let [bin, range] = crate::bif_table::bif_args::<2>(reg);
-        let pair = arinsal_bifs::tuple_arity(range)
-            .ok()
+        let pair = arinsal_term::erl_term::tuple_arity(range)
             .filter(|arity| *arity == 2)
             .and_then(|_| {
-                let position = arinsal_bifs::tuple_element(range, 0).ok()?.as_small()?;
-                let length = arinsal_bifs::tuple_element(range, 1).ok()?.as_small()?;
+                let position = arinsal_term::erl_term::tuple_element(range, 0)?.as_small()?;
+                let length = arinsal_term::erl_term::tuple_element(range, 1)?.as_small()?;
                 Some((position, length))
             });
         match pair {

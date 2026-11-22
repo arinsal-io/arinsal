@@ -101,7 +101,7 @@ fn term_to_u32(term: Term) -> Result<u32, VmError> {
 }
 
 fn md5_state_arg(term: Term) -> Result<Md5State, VmError> {
-    let bytes = arinsal_bifs::binary_bytes(term).map_err(|_| badarg())?;
+    let bytes = arinsal_term::erl_bits::binary_bytes(term).ok_or_else(badarg)?;
     Md5State::from_bytes(&bytes).map_err(|_| badarg())
 }
 
@@ -116,7 +116,7 @@ fn is_byte(term: Term) -> bool {
 
 /// Feed an aligned byte range directly, copying only a byte-aligned view with an unaligned base.
 fn binary_prefix(term: Term, count: usize, sum: &mut dyn FnMut(&[u8])) -> Result<(), WalkError> {
-    let direct = arinsal_bifs::with_binary_bytes(term, |view| {
+    let direct = arinsal_term::erl_bits::with_binary_bytes(term, |view| {
         if view.start_bit().is_multiple_of(8) {
             let start = view.start_bit() / 8;
             let end = start.saturating_add(count);
@@ -132,7 +132,8 @@ fn binary_prefix(term: Term, count: usize, sum: &mut dyn FnMut(&[u8])) -> Result
         return Ok(());
     }
     let mut bytes = vec![0_u8; count];
-    arinsal_bifs::copy_binary_range(term, 0, &mut bytes).map_err(|_| WalkError::Invalid(0))?;
+    arinsal_term::erl_bits::copy_binary_range(term, 0, &mut bytes)
+        .map_err(|_| WalkError::Invalid(0))?;
     sum(&bytes);
     Ok(())
 }
@@ -149,7 +150,8 @@ fn do_chksum(
         return Ok((ioterm, 0));
     }
     if is_bitstring(ioterm) {
-        let bits = arinsal_bifs::bitstring_bit_len(ioterm).map_err(|_| WalkError::Invalid(0))?;
+        let bits =
+            arinsal_term::erl_bits::bitstring_bit_len(ioterm).ok_or(WalkError::Invalid(0))?;
         if !bits.is_multiple_of(8) {
             return Err(WalkError::Invalid(0));
         }

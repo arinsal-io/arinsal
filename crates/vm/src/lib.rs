@@ -88,7 +88,6 @@ mod stacktrace;
 use arinsal_beam::BeamFile;
 use arinsal_beamasm::{ExitReason, ProcessHeader, SchedulerRegisters};
 // vm_binparse2
-use arinsal_bifs::Ctx;
 use arinsal_bifs::ProcessHeapHandle;
 use arinsal_loader::{ImportClass, Module};
 use arinsal_term::{GcStats, ProcessHeap, Term};

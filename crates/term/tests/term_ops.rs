@@ -18,6 +18,9 @@ fn hex_bytes(hex: &str) -> Vec<u8> {
         .collect()
 }
 
+#[path = "support/mod.rs"]
+mod support;
+
 #[test]
 fn differential_generated_terms_and_etf_roundtrip() {
     arinsal_term::init_global_literals();

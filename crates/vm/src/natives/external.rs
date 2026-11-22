@@ -184,11 +184,11 @@ pub(crate) extern "C" fn term_to_binary_trap_1(
     };
     process.heap.note_bif_entry();
     let [state] = crate::bif_table::bif_args::<1>(reg);
-    let (Ok(term), Ok(opts), Ok(mref), Ok(bix)) = (
-        arinsal_bifs::tuple_element(state, 0),
-        arinsal_bifs::tuple_element(state, 1),
-        arinsal_bifs::tuple_element(state, 2),
-        arinsal_bifs::tuple_element(state, 3),
+    let (Some(term), Some(opts), Some(mref), Some(bix)) = (
+        arinsal_term::erl_term::tuple_element(state, 0),
+        arinsal_term::erl_term::tuple_element(state, 1),
+        arinsal_term::erl_term::tuple_element(state, 2),
+        arinsal_term::erl_term::tuple_element(state, 3),
     ) else {
         return bif_badarg(c_p);
     };
@@ -714,7 +714,7 @@ pub(crate) extern "C" fn erts_debug_dist_ext_to_term_2(
     };
     process.heap.note_bif_entry();
     let [cache, bitstring] = crate::bif_table::bif_args::<2>(reg);
-    let Ok(arity) = arinsal_bifs::tuple_arity(cache) else {
+    let Some(arity) = arinsal_term::erl_term::tuple_arity(cache) else {
         return bif_badarg(c_p);
     };
     if arity > ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES {
@@ -722,7 +722,7 @@ pub(crate) extern "C" fn erts_debug_dist_ext_to_term_2(
     }
     let mut attab = Vec::with_capacity(arity);
     for index in 0..arity {
-        let Ok(entry) = arinsal_bifs::tuple_element(cache, index) else {
+        let Some(entry) = arinsal_term::erl_term::tuple_element(cache, index) else {
             return bif_badarg(c_p);
         };
         let Some(atom) = entry.as_atom() else {

@@ -11,8 +11,10 @@ pub use parser::{
 
 use std::sync::Arc;
 
-use arinsal_bifs::{BifError, for_each_list_term, tuple_pair, with_binary_bytes};
+use arinsal_bifs::BifError;
 use arinsal_etf::OwnedTerm as O;
+use arinsal_term::erl_bits::with_binary_bytes;
+use arinsal_term::erl_term::{ListWalkError, for_each_list_term, tuple_pair};
 use arinsal_term::{HeapAlloc, Node, Term, TermBuilder, atoms, from_owned};
 
 /// Failure of `decode_packet_3` before a result tuple.
@@ -150,6 +152,10 @@ fn options(value: Term, ty: PacketType) -> Result<PacketOptions, BifError> {
             _ => return Err(BifError::BADARG),
         }
         Ok(())
+    })
+    .map_err(|error| match error {
+        ListWalkError::Improper => BifError::BADARG,
+        ListWalkError::Visit(error) => error,
     })?;
     Ok(result)
 }
@@ -235,7 +241,7 @@ pub fn decode_packet_on<H: HeapAlloc + ?Sized>(
         copy_bitstring_bytes(&mut aligned, view.bytes(), view.start_bit());
         Some(decode(&aligned, ty, opts))
     })
-    .map_err(|_| DecodePacketError::Badarg)?
+    .ok_or(DecodePacketError::Badarg)?
     .ok_or(DecodePacketError::Badarg)?;
     let mut heap = Heap(heap);
     Ok(match decoded {

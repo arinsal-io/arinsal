@@ -15,6 +15,9 @@ fn hex_bytes(hex: &str) -> Vec<u8> {
         .collect()
 }
 
+#[path = "support/mod.rs"]
+mod support;
+
 fn sign(order: Ordering) -> i8 {
     match order {
         Ordering::Less => -1,

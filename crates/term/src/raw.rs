@@ -13,6 +13,39 @@ use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
 use std::ptr::NonNull;
 
+// The VM owns the staged tables. Term construction crosses this link-time boundary just as
+// erts' external.c calls the fun/export table functions directly.
+unsafe extern "Rust" {
+    fn erts_fun_entry_get_or_make_stub(
+        candidate: std::sync::Arc<crate::FunEntry>,
+    ) -> std::sync::Arc<crate::FunEntry>;
+    fn erts_export_get_or_make_stub(
+        module: crate::Atom,
+        function: crate::Atom,
+        arity: u32,
+    ) -> std::sync::Arc<crate::ExportEntry>;
+}
+
+/// Calls the runtime's staged local-fun table.
+pub(crate) fn fun_entry_get_or_make_stub(
+    candidate: std::sync::Arc<crate::FunEntry>,
+) -> std::sync::Arc<crate::FunEntry> {
+    // SAFETY: the VM defines this symbol with the matching Rust ABI and retains its result in
+    // the runtime's staged fun table.
+    unsafe { erts_fun_entry_get_or_make_stub(candidate) }
+}
+
+/// Calls the runtime's code-indexed export table.
+pub(crate) fn export_get_or_make_stub(
+    module: crate::Atom,
+    function: crate::Atom,
+    arity: u32,
+) -> std::sync::Arc<crate::ExportEntry> {
+    // SAFETY: the VM defines this symbol with the matching Rust ABI and retains its result in
+    // the runtime's code-indexed export table.
+    unsafe { erts_export_get_or_make_stub(module, function, arity) }
+}
+
 pub mod estack;
 pub(crate) mod heap_frag;
 /// `ERTS_INVALID_HFRAG_PTR` (erl_gc.h), the `live_hf_end` of a collection no BIF epilogue started.

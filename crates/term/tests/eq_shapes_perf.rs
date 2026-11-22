@@ -11,6 +11,9 @@ fn atom(name: &str) -> Term {
     Term::atom(global_atoms().intern(name).unwrap())
 }
 
+#[path = "support/mod.rs"]
+mod support;
+
 fn small(n: i64) -> Term {
     Term::small(n).unwrap()
 }

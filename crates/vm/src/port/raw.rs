@@ -28,10 +28,7 @@ pub(super) fn start_port_timer(
     // SAFETY: `PortTimerRequest` is made from the embedded `DriverPort` pointer and owns a
     // `PortRef` to its enclosing port header; converting that owner preserves the allocation.
     let receiver = unsafe { arinsal_sched::PortTimerReceiver::new(port, epoch, owner.into_run()) };
-    scheduler
-        .start_port_timer(ms, receiver)
-        .ok()
-        .map(arinsal_sched::TimerRef::to_bits)
+    Some(scheduler.start_port_timer(ms, receiver))
 }
 
 /// `SET_CLOEXEC(fd)`: `fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC)`.

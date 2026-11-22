@@ -1,7 +1,6 @@
 //! Module tables of an OTP 29 BEAM file: imports, exports, literals, lambdas, line and debug tables.
 
 use arinsal_beam::{BeamFile, Instr as BeamInstr, Operand};
-use arinsal_bifs::BifFn;
 use arinsal_spec::Opcode;
 use arinsal_term::{Atom, Term, TermBuilder, VecHeap, from_owned, global_atoms};
 use std::collections::HashMap;
@@ -25,8 +24,6 @@ fn is_line_debug_instruction(file: &BeamFile, instruction: &BeamInstr) -> bool {
 pub enum ImportClass {
     /// Not classified yet.
     Fresh = 0,
-    /// Pure BIF or static NIF. [`Import::bif`] or [`Import::bif_fn`] is set.
-    Pure = 1,
     /// Process-aware native resolved to one function pointer.
     Native = 2,
     /// `erlang:apply`, `make_fun`, or `fun_info`.
@@ -51,13 +48,9 @@ pub struct Import {
     pub function_atom: Atom,
     /// Arity.
     pub arity: u8,
-    /// Bound BIF function when implemented.
-    pub bif: Option<BifFn>,
     class: AtomicU8,
     /// Packed native entry. Zero when [`ImportClass`] is not [`ImportClass::Native`].
     native: AtomicUsize,
-    /// Static NIF pointer when the loader's BIF table had none.
-    extra_bif: AtomicUsize,
 }
 impl Clone for Import {
     fn clone(&self) -> Self {
@@ -67,10 +60,8 @@ impl Clone for Import {
             module_atom: self.module_atom,
             function_atom: self.function_atom,
             arity: self.arity,
-            bif: self.bif,
             class: AtomicU8::new(self.class.load(Ordering::Acquire)),
             native: AtomicUsize::new(self.native.load(Ordering::Acquire)),
-            extra_bif: AtomicUsize::new(self.extra_bif.load(Ordering::Acquire)),
         }
     }
 }
@@ -80,7 +71,6 @@ impl Import {
     #[inline]
     pub fn class(&self) -> ImportClass {
         match self.class.load(Ordering::Acquire) {
-            1 => ImportClass::Pure,
             2 => ImportClass::Native,
             3 => ImportClass::Fun,
             5 => ImportClass::Remote,
@@ -100,23 +90,6 @@ impl Import {
     /// Opaque native entry. Zero when this import is not a process-aware native.
     pub fn native_bits(&self) -> usize {
         self.native.load(Ordering::Acquire)
-    }
-    /// Remember a static NIF that the BIF table did not list.
-    pub fn set_extra_bif(&self, bif: BifFn) {
-        self.extra_bif.store(bif as usize, Ordering::Release);
-    }
-    /// Pure BIF or static NIF pointer.
-    #[inline]
-    pub fn bif_fn(&self) -> Option<BifFn> {
-        if let Some(bif) = self.bif {
-            return Some(bif);
-        }
-        let extra = self.extra_bif.load(Ordering::Acquire);
-        if extra == 0 {
-            return None;
-        }
-        // SAFETY: `set_extra_bif` stores only a `BifFn` function pointer.
-        Some(unsafe { std::mem::transmute::<usize, BifFn>(extra) })
     }
 }
 
@@ -985,7 +958,6 @@ pub(crate) fn build_imports(file: &BeamFile) -> Result<Vec<Import>, LoadError> {
                 .text(function_atom)
                 .ok_or(LoadError::Index("atom", item.function_atom))?;
             Ok(Import {
-                bif: arinsal_bifs::lookup(module, function, item.arity as u8),
                 module_atom,
                 function_atom,
                 module,
@@ -993,7 +965,6 @@ pub(crate) fn build_imports(file: &BeamFile) -> Result<Vec<Import>, LoadError> {
                 arity: item.arity as u8,
                 class: AtomicU8::new(ImportClass::Fresh as u8),
                 native: AtomicUsize::new(0),
-                extra_bif: AtomicUsize::new(0),
             })
         })
         .collect::<Result<Vec<_>, LoadError>>()
@@ -1003,7 +974,6 @@ pub(crate) fn build_imports(file: &BeamFile) -> Result<Vec<Import>, LoadError> {
 pub(crate) fn push_breakpoint_import(imports: &mut Vec<Import>) -> Result<u32, LoadError> {
     let index = u32::try_from(imports.len()).map_err(|_| LoadError::Limit)?;
     imports.push(Import {
-        bif: None,
         module: "error_handler",
         function: "breakpoint",
         module_atom: global_atoms()
@@ -1015,7 +985,6 @@ pub(crate) fn push_breakpoint_import(imports: &mut Vec<Import>) -> Result<u32, L
         arity: 3,
         class: AtomicU8::new(ImportClass::Fresh as u8),
         native: AtomicUsize::new(0),
-        extra_bif: AtomicUsize::new(0),
     });
     Ok(index)
 }

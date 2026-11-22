@@ -745,7 +745,7 @@ pub extern "C" fn enif_inspect_binary(e: *mut ErlNifEnv, t: Term, out: *mut ErlN
             if view.bit_len() % 8 != 0 || e.is_null() {
                 return 0;
             }
-            let Ok(bytes) = arinsal_bifs::binary_bytes(t) else {
+            let Some(bytes) = arinsal_term::erl_bits::binary_bytes(t) else {
                 return 0;
             };
             let env = env(e);

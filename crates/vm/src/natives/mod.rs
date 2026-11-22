@@ -1,5 +1,5 @@
-//! Process-aware native functions (BIFs and NIF bindings that need the VM or
-//! the calling process), grouped by family. Pure BIFs live in `arinsal-bifs`.
+//! Native functions (BIFs and NIF bindings that need the VM or the calling
+//! process), grouped by erts family.
 //!
 //! Each family is one file with a function of type [`NativeFamily`] that
 //! returns `None` for calls it does not implement. Adding a family means adding
@@ -129,13 +129,6 @@ impl NativeArgs {
     )]
     pub(crate) fn registers(reg: &mut [Term], arity: usize) -> Self {
         Self::Registers(reg.as_mut_ptr() as usize, arity)
-    }
-
-    #[inline]
-    pub(crate) fn len(self) -> usize {
-        match self {
-            Self::Registers(_, arity) => arity,
-        }
     }
 
     /// The registers, read when the native asks for them (a collection may have moved them).
@@ -325,9 +318,7 @@ fn native_table() -> &'static [(arinsal_loader::ImportClass, usize)] {
                 continue;
             };
             if let Some(spec) = arinsal_spec::bif_lookup(&module, &function, arity) {
-                let has_bif = arinsal_bifs::lookup(&module, &function, arity).is_some();
-                table[usize::from(spec.index)] =
-                    classify_by_name(&module, &function, arity, has_bif);
+                table[usize::from(spec.index)] = classify_by_name(&module, &function, arity);
             }
         }
         table
@@ -352,12 +343,7 @@ pub(crate) fn native_entry(
         Some(spec) if usize::from(spec.index) < crate::bif_table::BIF_SIZE => {
             native_table()[usize::from(spec.index)]
         }
-        _ => classify_by_name(
-            module,
-            function,
-            arity,
-            arinsal_bifs::lookup(module, function, arity).is_some(),
-        ),
+        _ => classify_by_name(module, function, arity),
     }
 }
 
@@ -366,14 +352,13 @@ pub(crate) fn classify(
     module: &str,
     function: &str,
     arity: u8,
-    has_bif: bool,
 ) -> (arinsal_loader::ImportClass, usize) {
     if let Some(spec) = arinsal_spec::bif_lookup(module, function, arity)
         && usize::from(spec.index) < crate::bif_table::BIF_SIZE
     {
         return native_table()[usize::from(spec.index)];
     }
-    classify_by_name(module, function, arity, has_bif)
+    classify_by_name(module, function, arity)
 }
 
 /// Classify an import by name: the generator of [`native_table`], and the lookup of a native
@@ -382,7 +367,6 @@ fn classify_by_name(
     module: &str,
     function: &str,
     arity: u8,
-    has_bif: bool,
 ) -> (arinsal_loader::ImportClass, usize) {
     use arinsal_loader::ImportClass;
     // Port of erts/emulator/beam/erl_bif_table.c (`bif_table[].f`): a bif.tab body is the
@@ -398,9 +382,6 @@ fn classify_by_name(
     }
     if is_dynamic(module) {
         return (ImportClass::Dynamic, 0);
-    }
-    if has_bif {
-        return (ImportClass::Pure, 0);
     }
     if arinsal_spec::bif_lookup(module, function, arity).is_some() {
         return (ImportClass::Unsupported, 0);
@@ -582,7 +563,7 @@ mod tests {
         );
 
         for (module, function, arity) in crate::signals::IMPLEMENTED {
-            let (class, bits) = classify(module, function, *arity, true);
+            let (class, bits) = classify(module, function, *arity);
             assert_eq!(class, arinsal_loader::ImportClass::Native);
             if crate::bif_table::has_function(module, function, *arity) {
                 assert_eq!(
@@ -608,7 +589,7 @@ mod tests {
             ("erlang", "halt", 2),
             ("erts_internal", "port_command", 3),
         ] {
-            let (class, bits) = classify(module, function, arity, true);
+            let (class, bits) = classify(module, function, arity);
             assert_eq!(class, arinsal_loader::ImportClass::Native);
             assert_eq!(
                 bits, 0,

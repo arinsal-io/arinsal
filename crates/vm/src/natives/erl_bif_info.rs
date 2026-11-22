@@ -16,6 +16,68 @@ use arinsal_sched::Pid;
 use arinsal_term::{HeapAlloc, HeapReservation, Term, TermBuilder, atoms, global_atoms};
 use num_bigint::BigInt;
 
+/// Build the global `ERTS_GLOBAL_LIT_OS_TYPE` and `ERTS_GLOBAL_LIT_OS_VERSION` terms.
+// Port of erts/emulator/beam/erl_bif_info.c:6418-6445 (`os_info_init`), OTP-29.1.1.
+pub(crate) fn os_info_init() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let intern = |name: &str| global_atoms().intern(name).expect("OS info atom");
+        let os_type = Term::atom(intern("unix"));
+        let flavor = Term::atom(intern(&os_flavor()));
+
+        let mut build = arinsal_term::global_literal_allocate(3);
+        let tuple = TermBuilder::new(&mut build)
+            .tuple(&[os_type, flavor])
+            .expect("os_type literal");
+        arinsal_term::set_global_os_type(build.register(tuple));
+
+        let mut build = arinsal_term::global_literal_allocate(4);
+        let version = os_version();
+        let elements = version.map(|value| Term::small(value).expect("OS version small int"));
+        let tuple = TermBuilder::new(&mut build)
+            .tuple(&elements)
+            .expect("os_version literal");
+        arinsal_term::set_global_os_version(build.register(tuple));
+    });
+}
+
+/// Lowercased `uname().sysname`, as `os_flavor` returns on Unix.
+// Port of erts/emulator/sys/unix/sys.c:855-865 (`os_flavor`), OTP-29.1.1.
+fn os_flavor() -> String {
+    let uts = rustix::system::uname();
+    uts.sysname().to_string_lossy().to_ascii_lowercase()
+}
+
+/// The first three dot-separated numeric fields of `uname().release`.
+// Port of erts/emulator/sys/unix/sys.c:868-884 (`os_version`, `get_number`), OTP-29.1.1.
+fn os_version() -> [i64; 3] {
+    let uts = rustix::system::uname();
+    let release = uts.release().to_string_lossy().into_owned();
+    let mut rest = release.as_str();
+    [
+        os_version_number(&mut rest),
+        os_version_number(&mut rest),
+        os_version_number(&mut rest),
+    ]
+}
+
+fn os_version_number(rest: &mut &str) -> i64 {
+    if !rest.starts_with(|character: char| character.is_ascii_digit()) {
+        return 0;
+    }
+    let end = rest.find('.').unwrap_or(rest.len());
+    let component = &rest[..end];
+    let digits = component
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(component.len());
+    *rest = if end == rest.len() {
+        ""
+    } else {
+        &rest[end + 1..]
+    };
+    component[..digits].parse::<i32>().unwrap_or(0) as i64
+}
+
 /// `erlang:statistics/1` uses the calling scheduler's data for scheduler statistics.
 // Port of erts/emulator/beam/erl_bif_info.c:4160 (statistics_1), OTP-29.1.1.
 pub(crate) extern "C" fn statistics_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
@@ -454,7 +516,7 @@ fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Resu
         // Port of erts/emulator/beam/erl_bif_info.c (system_info emu_flavor), OTP-29.1.1.
         "emu_flavor" => Ok(atom("jit")),
         "build_type" | "emu_type" => Ok(atom(env!("ARINSAL_BUILD_TYPE"))),
-        "os_type" => Ok(arinsal_bifs::os_type()),
+        "os_type" => Ok(arinsal_term::global_os_type()),
         "endian" => Ok(atom(if cfg!(target_endian = "little") {
             "little"
         } else {
@@ -515,7 +577,7 @@ fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Resu
         // Native ticks are nanoseconds, so resolution is 1e9 rather than the raw OS counter.
         "os_monotonic_time_source" => clock_source(heap, monotonic_clock_id(), true),
         "os_system_time_source" => clock_source(heap, "CLOCK_REALTIME", false),
-        "os_version" => Ok(arinsal_bifs::os_version()),
+        "os_version" => Ok(arinsal_term::global_os_version()),
         // Port of erts/emulator/beam/erl_bif_info.c (smp_support, constant_pool_support,
         // hipe_architecture, ets_realloc_moves, compat_rel), OTP-29.1.1.
         "smp_support" | "constant_pool_support" => Ok(atom("true")),
@@ -1069,4 +1131,26 @@ pub(crate) extern "C" fn erts_debug_set_internal_state_2(
     })
     .flatten();
     bif_ret(c_p, i, result)
+}
+
+#[cfg(test)]
+mod os_version_tests {
+    use super::os_version_number;
+    use similar_asserts::assert_eq;
+
+    #[test]
+    fn os_version_number_uses_atoi_numeric_prefix() {
+        let mut release = "12suffix.34.56";
+        assert_eq!(os_version_number(&mut release), 12);
+        assert_eq!(release, "34.56");
+        assert_eq!(os_version_number(&mut release), 34);
+        assert_eq!(os_version_number(&mut release), 56);
+    }
+
+    #[test]
+    fn os_version_number_leaves_non_numeric_input_unconsumed() {
+        let mut release = "suffix.34";
+        assert_eq!(os_version_number(&mut release), 0);
+        assert_eq!(release, "suffix.34");
+    }
 }

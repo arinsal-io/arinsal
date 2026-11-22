@@ -8,9 +8,9 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
 
-use arinsal_bifs::with_binary_bytes;
-use arinsal_bifs::{BifError, BifFn, Ctx, for_each_list_term};
+use arinsal_bifs::{BifError, BifFn, Ctx};
 use arinsal_etf::OwnedTerm as O;
+use arinsal_term::erl_bits::with_binary_bytes;
 use arinsal_term::erl_iolist::{IolistCopyWalk, IolistError, IolistSizeWalk};
 use arinsal_term::{
     BinaryOwner, HeapAlloc, MagicBin, Node, Term, TermBuilder, TermKind, from_owned, global_atoms,
@@ -534,21 +534,25 @@ fn options_term(value: Term) -> Result<Options, BifError> {
         depth_limit: -1,
         ..Options::default()
     };
-    for_each_list_term(value, |item| {
+    arinsal_term::erl_term::for_each_list_term(value, |item| {
         if item.classify() == TermKind::Tuple {
-            let arity = arinsal_bifs::tuple_arity(item).map_err(|_| badopt_error())?;
-            let key =
-                term_atom_name(arinsal_bifs::tuple_element(item, 0).map_err(|_| badopt_error())?)
-                    .ok_or_else(badopt_error)?;
+            let arity = arinsal_term::erl_term::tuple_arity(item).ok_or_else(badopt_error)?;
+            let key = term_atom_name(
+                arinsal_term::erl_term::tuple_element(item, 0).ok_or_else(badopt_error)?,
+            )
+            .ok_or_else(badopt_error)?;
             match (key, arity) {
                 ("capture", 2) => {
-                    let spec = arinsal_bifs::tuple_element(item, 1).map_err(|_| badopt_error())?;
+                    let spec =
+                        arinsal_term::erl_term::tuple_element(item, 1).ok_or_else(badopt_error)?;
                     result.capture = Some((CaptureSpec::Term(spec), CaptureType::Index));
                     result.unique_exec = true;
                 }
                 ("capture", 3) => {
-                    let spec = arinsal_bifs::tuple_element(item, 1).map_err(|_| badopt_error())?;
-                    let ty = arinsal_bifs::tuple_element(item, 2).map_err(|_| badopt_error())?;
+                    let spec =
+                        arinsal_term::erl_term::tuple_element(item, 1).ok_or_else(badopt_error)?;
+                    let ty =
+                        arinsal_term::erl_term::tuple_element(item, 2).ok_or_else(badopt_error)?;
                     let kind = match term_atom_name(ty) {
                         Some("index") => CaptureType::Index,
                         Some("list") => CaptureType::List,
@@ -559,7 +563,8 @@ fn options_term(value: Term) -> Result<Options, BifError> {
                     result.unique_exec = true;
                 }
                 ("offset", 2) => {
-                    let n = arinsal_bifs::tuple_element(item, 1).map_err(|_| badopt_error())?;
+                    let n =
+                        arinsal_term::erl_term::tuple_element(item, 1).ok_or_else(badopt_error)?;
                     result.offset = usize::try_from(term_number(n).ok_or_else(badopt_error)?)
                         .map_err(|_| badopt_error())?;
                     if result.offset > i32::MAX as usize {
@@ -568,7 +573,8 @@ fn options_term(value: Term) -> Result<Options, BifError> {
                     result.unique_exec = true;
                 }
                 ("match_limit", 2) => {
-                    let n = arinsal_bifs::tuple_element(item, 1).map_err(|_| badopt_error())?;
+                    let n =
+                        arinsal_term::erl_term::tuple_element(item, 1).ok_or_else(badopt_error)?;
                     result.match_limit = i32::try_from(term_number(n).ok_or_else(badopt_error)?)
                         .map_err(|_| badopt_error())?;
                     if result.match_limit < 0 {
@@ -577,7 +583,8 @@ fn options_term(value: Term) -> Result<Options, BifError> {
                     result.unique_exec = true;
                 }
                 ("match_limit_recursion", 2) => {
-                    let n = arinsal_bifs::tuple_element(item, 1).map_err(|_| badopt_error())?;
+                    let n =
+                        arinsal_term::erl_term::tuple_element(item, 1).ok_or_else(badopt_error)?;
                     result.depth_limit = i32::try_from(term_number(n).ok_or_else(badopt_error)?)
                         .map_err(|_| badopt_error())?;
                     if result.depth_limit < 0 {
@@ -586,7 +593,8 @@ fn options_term(value: Term) -> Result<Options, BifError> {
                     result.unique_exec = true;
                 }
                 ("newline", 2) => {
-                    let value = arinsal_bifs::tuple_element(item, 1).map_err(|_| badopt_error())?;
+                    let value =
+                        arinsal_term::erl_term::tuple_element(item, 1).ok_or_else(badopt_error)?;
                     result.newline = match term_atom_name(value) {
                         Some("cr") => 1,
                         Some("lf") => 2,
@@ -922,24 +930,32 @@ struct CompiledCode {
 
 // Port of erts/emulator/beam/erl_bif_re.c:1568-1592 (precompiled pattern validation), OTP-29.1.1.
 fn magic_code(term: Term) -> Result<Option<CompiledCode>, BifError> {
-    if arinsal_bifs::tuple_arity(term).ok() != Some(5) {
+    if arinsal_term::erl_term::tuple_arity(term) != Some(5) {
         return Ok(None);
     }
-    if term_atom_name(arinsal_bifs::tuple_element(term, 0)?) != Some("re_pattern") {
+    if term_atom_name(arinsal_term::erl_term::tuple_element(term, 0).ok_or(BifError::BADARG)?)
+        != Some("re_pattern")
+    {
         return Ok(None);
     }
-    let capture_count = arinsal_bifs::tuple_element(term, 1)?
+    let capture_count = arinsal_term::erl_term::tuple_element(term, 1)
+        .ok_or(BifError::BADARG)?
         .as_small()
         .and_then(|n| u32::try_from(n).ok())
         .ok_or(BifError::BADARG)?;
-    let unicode = arinsal_bifs::tuple_element(term, 2)?
+    let unicode = arinsal_term::erl_term::tuple_element(term, 2)
+        .ok_or(BifError::BADARG)?
         .as_small()
         .ok_or(BifError::BADARG)?
         != 0;
-    if arinsal_bifs::tuple_element(term, 3)?.as_small().is_none() {
+    if arinsal_term::erl_term::tuple_element(term, 3)
+        .ok_or(BifError::BADARG)?
+        .as_small()
+        .is_none()
+    {
         return Err(BifError::BADARG);
     }
-    let reference = arinsal_bifs::tuple_element(term, 4)?;
+    let reference = arinsal_term::erl_term::tuple_element(term, 4).ok_or(BifError::BADARG)?;
     let Some(owner) = reference.magic_owner() else {
         return Ok(None);
     };
@@ -988,7 +1004,8 @@ fn compile_magic(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
             let end = start.checked_add(view.bit_len() / 8)?;
             let pattern = view.bytes().get(start..end)?;
             Some(compile_code(pattern, &opts))
-        })?
+        })
+        .ok_or(BifError::BADARG)?
         .ok_or(BifError::BADARG)?;
         (None, result)
     };
@@ -1192,7 +1209,7 @@ fn selection_term(code: &Code, value: Term) -> Result<Selection, BifError> {
         Some(_) => return Err(BifError::BADARG),
         None => {
             let mut keys = Vec::new();
-            for_each_list_term(value, |item| {
+            arinsal_term::erl_term::for_each_list_term(value, |item| {
                 if let Some(number) = term_number(item) {
                     keys.push(CaptureKey::Number(
                         i32::try_from(number).map_err(|_| BifError::BADARG)?,
@@ -1203,6 +1220,10 @@ fn selection_term(code: &Code, value: Term) -> Result<Selection, BifError> {
                     keys.push(CaptureKey::Name(term_iodata(item)?));
                 }
                 Ok(())
+            })
+            .map_err(|error| match error {
+                arinsal_term::erl_term::ListWalkError::Improper => BifError::BADARG,
+                arinsal_term::erl_term::ListWalkError::Visit(error) => error,
             })?;
             if keys.is_empty() {
                 Selection::None
@@ -1347,7 +1368,7 @@ fn prepared_subject(term: Term) -> Result<Option<Subject>, BifError> {
         return Ok(None);
     }
     let owner = arinsal_term::binary_owner(term);
-    with_binary_bytes(term, |view| {
+    Ok(with_binary_bytes(term, |view| {
         if !view.start_bit().is_multiple_of(8) || !view.bit_len().is_multiple_of(8) {
             return None;
         }
@@ -1367,6 +1388,7 @@ fn prepared_subject(term: Term) -> Result<Option<Subject>, BifError> {
         }
         Some(Subject::Bytes(bytes.to_vec()))
     })
+    .flatten())
 }
 
 // Port of lib/stdlib/src/re.erl:1887-1915 (forward/forward2), OTP-29.1.1.
@@ -1384,7 +1406,6 @@ fn subject_byte_at(state: &RunState, subject: Option<Term>, index: usize) -> Opt
         }
         view.bytes().get(view.start_bit() / 8 + index).copied()
     })
-    .ok()
     .flatten()
 }
 
@@ -1796,7 +1817,7 @@ fn prepare_global_run(
 
     let subject = *args.first().ok_or(BifError::BADARG)?;
     let pattern_term = *args.get(1).ok_or(BifError::BADARG)?;
-    let precompiled = arinsal_bifs::tuple_arity(pattern_term).ok() == Some(5);
+    let precompiled = arinsal_term::erl_term::tuple_arity(pattern_term) == Some(5);
     let (pattern, trap_options) = if precompiled {
         if opts.unique_compile {
             return Err(BifError::BADARG);
@@ -2004,7 +2025,7 @@ fn build_exec_return<H: HeapAlloc + ?Sized>(
     }
     let can_reference = subject
         .filter(|term| term.classify() == TermKind::Bitstring)
-        .map(|term| {
+        .and_then(|term| {
             with_binary_bytes(term, |view| {
                 view.is_off_heap()
                     && view.start_bit().is_multiple_of(8)
@@ -2012,7 +2033,6 @@ fn build_exec_return<H: HeapAlloc + ?Sized>(
                     && view.bit_len() > 64 * 8
             })
         })
-        .transpose()?
         .unwrap_or(false);
     let captures = if state.opts.global {
         let mut matches = Vec::with_capacity(state.matches.len());
@@ -2178,7 +2198,8 @@ fn with_subject_range<T>(
             .ok_or(BifError::BADARG)?;
         let end = start.checked_add(length).ok_or(BifError::BADARG)?;
         f(view.bytes().get(start..end).ok_or(BifError::BADARG)?)
-    })?
+    })
+    .ok_or(BifError::BADARG)?
 }
 
 fn build_charlist<H: HeapAlloc + ?Sized>(text: &str, heap: &mut H) -> Result<Term, BifError> {

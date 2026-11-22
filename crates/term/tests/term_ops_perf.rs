@@ -104,6 +104,9 @@ fn general_term_micro_gates() {
     );
 }
 
+#[path = "support/mod.rs"]
+mod support;
+
 #[test]
 #[ignore = "10M alternating term equality and comparison measurements"]
 fn equality_and_comparison_microbench_10m() {
