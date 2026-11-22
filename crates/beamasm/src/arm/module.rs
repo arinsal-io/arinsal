@@ -2,6 +2,7 @@
 
 use super::beam_asm::{NUM_REGISTER_BACKED_XREGS, is_register_backed};
 use crate::common::process;
+use crate::common::types::{ArgType, BeamModuleAssemblerCommon};
 use arinsal_a64::buf::IdMap;
 use std::path::Path;
 
@@ -258,6 +259,8 @@ pub struct BeamModuleAssembler {
     /// `beam->static_literals` and `beam->dynamic_literals` term words.
     beam_literals: Vec<u64>,
     dynamic_literals: Vec<u64>,
+    /// `beam->types.entries`, indexed by the type index carried in typed register operands.
+    beam_types: Vec<ArgType>,
     /// Inline text-data relocations to module code labels.
     pub(super) code_label_patches: Vec<(usize, Label)>,
     pub(super) reg_cache: crate::regcache::RegCache,
@@ -342,6 +345,16 @@ pub struct BeamModuleAssembler {
     dump_recording_function: bool,
 }
 
+impl BeamModuleAssemblerCommon for BeamModuleAssembler {
+    fn beam_types(&self) -> &[ArgType] {
+        &self.beam_types
+    }
+
+    fn beamfile_get_literal(&self, index: i64) -> u64 {
+        BeamModuleAssembler::beamfile_get_literal(self, index)
+    }
+}
+
 use crate::common::beam_asm_h::{
     BEAM_ASM_NFUNC_SIZE, BEAM_NATIVE_MIN_FUNC_SZ, FUNC_INFO_BYTES, NIF_STUB_CODE_BYTES,
 };
@@ -417,6 +430,12 @@ impl BeamModuleAssembler {
                 .resize(self.dynamic_literals.len().max(index + 1), 0);
             self.dynamic_literals[index] = literal;
         }
+    }
+
+    /// Installs the module's compiler type table for range based instruction selection.
+    // Port of erts/emulator/beam/jit/beam_asm_module.cpp:84-104, OTP-29.1.1.
+    pub fn set_beam_types(&mut self, beam_types: Vec<ArgType>) {
+        self.beam_types = beam_types;
     }
 
     /// `beamfile_get_literal(beam, index)`.
@@ -567,6 +586,7 @@ impl BeamModuleAssembler {
             literal_data_patches: Vec::new(),
             beam_literals: Vec::new(),
             dynamic_literals: Vec::new(),
+            beam_types: vec![ArgType::ANY],
             code_label_patches: Vec::new(),
             reg_cache: crate::regcache::RegCache::new(SCHEDULER_REGS, E),
             labels: LabelIds::default(),
@@ -914,6 +934,26 @@ impl BeamModuleAssembler {
         let label = self.fragment_label(target);
         self.code.b(label)?;
         Ok(())
+    }
+
+    /// Branches to `do_schedule` when a runtime helper has marked this process as exiting.
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1844-1853 (append result handling),
+    // OTP-29.1.1.
+    pub(super) fn branch_if_exiting(&mut self) -> Result<(), ModuleError> {
+        let do_schedule = self.yield_fragments.do_schedule;
+        if do_schedule == 0 {
+            return Err(ModuleError::InvalidOperand(
+                "exiting-process handoff needs the process-wide do_schedule fragment",
+            ));
+        }
+        self.code.emit(|e| {
+            e.ldr_uoff(Gpr::x(9), C_P, crate::common::process::STATE as u32)?;
+            e.tst_imm(
+                Gpr::x(9),
+                u64::from(crate::common::process_offsets::ERTS_PSFLG_EXITING),
+            )
+        })?;
+        self.fragment_branch_cond(Cond::Ne, do_schedule)
     }
 
     fn fragment_label(&mut self, target: usize) -> Label {

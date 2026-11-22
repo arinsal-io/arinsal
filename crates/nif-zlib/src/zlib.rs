@@ -14,7 +14,7 @@ use arinsal_nif::{
     ERL_NIF_IOQ_NORMAL, ErlNifBinary, ErlNifEntry, ErlNifEnv, ErlNifFunc, ErlNifIOVec,
 };
 use arinsal_term::Term;
-use libz_sys as z;
+use arinsal_zlib_sys as z;
 
 use crate::raw::{self, EosBehavior, ZlibData, ZlibState};
 

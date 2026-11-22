@@ -18,6 +18,9 @@ impl Task for Process {
         Some(&self.heap.abi.state)
     }
 
+    // Port of erts/emulator/beam/erl_process.h (`erts_atomic_t psd`), OTP-29.1.1.
+    const PSD_OFFSET: Option<usize> = Some(std::mem::offset_of!(Process, psd));
+
     fn suspend_internal(&mut self) {
         crate::suspend::suspend_self(self);
     }
@@ -83,7 +86,7 @@ impl Task for Process {
             // Port of erts/emulator/beam/erl_process.c:10232 (`p->scheduler_data = esdp`; the
             // scheduler number process_info reports is `esdp->no`), OTP-29.1.1.
             crate::proc_create::raw::erts_psd_set_word(
-                &mut process.psd,
+                &process.psd,
                 crate::proc_create::raw::ERTS_PSD_SCHED_ID,
                 ctx.scheduler_id().unwrap_or(0),
             );
@@ -343,7 +346,7 @@ impl Task for Process {
         for event in events {
             match event.payload {
                 Payload::Signal(Signal::Monitor { half }) => {
-                    monitors.push((half.view().reference(), event.from));
+                    monitors.push((half.view().reference(), sender_pid(event.from)));
                 }
                 Payload::Signal(Signal::MonitorOpaque { reference, shared }) => {
                     if shared
@@ -351,12 +354,12 @@ impl Task for Process {
                         .downcast_ref::<arinsal_nif::ResourceMonitor>()
                         .is_none()
                     {
-                        monitors.push((reference, event.from));
+                        monitors.push((reference, sender_pid(event.from)));
                     }
                 }
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:7426 (erts_proc_exit_handle_signal),
                 // OTP-29.1.1: a link that reaches a process after its exit handling gets `noproc`.
-                Payload::Signal(Signal::Link) => links.push(event.from),
+                Payload::Signal(Signal::Link) => links.push(sender_pid(event.from)),
                 Payload::Signal(Signal::DistLink(shared)) => {
                     if let Some(link) = crate::dist::DistLinkHalf::take(&shared) {
                         crate::dist::proc_exit_handle_link(
@@ -383,8 +386,8 @@ impl Task for Process {
                     }
                 }
                 Payload::Signal(Signal::Unlink(id)) => {
-                    links.retain(|from| *from != event.from);
-                    unlink_acks.push((event.from, id));
+                    links.retain(|from| *from != sender_pid(event.from));
+                    unlink_acks.push((sender_pid(event.from), id));
                 }
                 Payload::Signal(
                     Signal::Demonitor(reference) | Signal::DistDemonitor(reference),

@@ -325,6 +325,7 @@ fn emit_append(
 ) -> Result<(), ModuleError> {
     let slow = asm.code.new_label();
     let failed = asm.code.new_label();
+    let returned_zero = asm.code.new_label();
     let done = asm.code.new_label();
     for seg in &plan.segments {
         if matches!(
@@ -353,7 +354,7 @@ fn emit_append(
     })?;
     emit_direct_call(asm, addr(crate::raw::erts_bs_append_checked as *const ()))?;
     crate::emit_leave_runtime(&mut asm.code, live as usize + 1, update)?;
-    asm.code.cbz(Gpr::x(0), slow)?;
+    asm.code.cbz(Gpr::x(0), returned_zero)?;
     asm.code.emit(|e| e.cmn_imm(Gpr::x(0), 1, false))?;
     asm.code.b_cond(Cond::Eq, failed)?;
     asm.code
@@ -394,6 +395,12 @@ fn emit_append(
         bit_at += bits;
     }
     reload_boxed(asm, dst, TMP_MEM0)?;
+    asm.code.b(done)?;
+    asm.code.bind(returned_zero)?;
+    // `erts_bs_append_checked` returns THE_NON_VALUE when max_heap_size made the process exit.
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1842-1853, OTP-29.1.1.
+    asm.branch_if_exiting()?;
+    asm.code.b(slow)?;
     asm.code.bind(done)?;
     let segments = segments.to_vec();
     asm.push_bs_cold(Box::new(move |asm| {

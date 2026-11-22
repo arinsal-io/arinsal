@@ -59,6 +59,28 @@ pub(crate) fn common_id<T: Task>(process: &crate::Process<T>) -> u64 {
     unsafe { id.read() }
 }
 
+/// `p->psd`: the task's `AtomicPtr<ErtsPSD>` field at `T::PSD_OFFSET` from `c_p`, reached
+/// without the main lock (erts reads `p->psd` with `erts_atomic_read_nob` under whatever lock
+/// the slot needs).
+///
+/// Port of erts/emulator/beam/erl_process.h:2307-2325 (erts_psd_get: `p->psd`), OTP-29.1.1.
+pub(crate) fn psd<T: Task>(
+    process: &crate::Process<T>,
+) -> Option<&std::sync::atomic::AtomicPtr<crate::erl_process_psd::ErtsPSD>> {
+    const { assert!(crate::Process::<T>::TASK_OFFSET == 0) };
+    let offset = T::PSD_OFFSET?;
+    let psd = std::ptr::from_ref(process)
+        .cast::<u8>()
+        .wrapping_add(offset)
+        .cast::<std::sync::atomic::AtomicPtr<crate::erl_process_psd::ErtsPSD>>();
+    // SAFETY: the task is the first member of the process struct (asserted above) and its
+    // implementation declares an `AtomicPtr<ErtsPSD>` field at `PSD_OFFSET`, written in place
+    // before publication. The field is only accessed atomically (its slots too), so a shared
+    // reference to it is valid for as long as `process` is borrowed, as `common_id` and the
+    // prefix state word are read by other threads.
+    Some(unsafe { &*psd })
+}
+
 /// The process main lock and the data it protects, data first.
 ///
 /// Port of erts/emulator/beam/erl_process_lock.h (`ErtsProcLock lock` embedded in `Process`),

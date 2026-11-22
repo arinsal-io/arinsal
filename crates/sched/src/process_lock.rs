@@ -4,9 +4,11 @@
 //! erl_process_lock.h (ERTS_PROC_LOCK_*), OTP-29.1.1.
 //!
 //! The lock bits and their order are erts'. Arinsal's process has a lock for MAIN (the task
-//! cell), MSGQ (the outer signal queue) and BTM (the BIF timers); LINK, STATUS and TRACE have
-//! no lock of their own (the data erts guards with them is under MAIN, ledger "Process locks"),
-//! so taking them is a no-op that keeps the erts lock order of the others.
+//! cell), MSGQ (the outer signal queue), BTM (the BIF timers) and STATUS (the STATUS slots of
+//! the process-specific data, erl_process.h `ERTS_PSD_*_GET_LOCKS`); LINK and TRACE have no
+//! lock of their own here (the data erts guards with them is under MAIN, ledger "Process
+//! locks"; the tracer references have their own mutex taken alone), so taking them is a no-op
+//! that keeps the erts lock order of the others.
 
 use crate::mailbox::psflg;
 use crate::proc_ref::raw::ProcLockGuard;
@@ -60,6 +62,7 @@ pub(crate) struct ProcLocksHeld<'p, T: Task> {
     main: Option<ProcLockGuard<'p, TaskCell<T>>>,
     msgq: Option<parking_lot::MutexGuard<'p, SignalQueue<Event<T::Message>>>>,
     btm: Option<parking_lot::MutexGuard<'p, ProcBtm<T::Message>>>,
+    status: Option<parking_lot::MutexGuard<'p, ()>>,
 }
 
 impl<'p, T: Task> ProcLocksHeld<'p, T> {
@@ -69,6 +72,7 @@ impl<'p, T: Task> ProcLocksHeld<'p, T> {
             main: None,
             msgq: None,
             btm: None,
+            status: None,
         }
     }
 
@@ -82,6 +86,9 @@ impl<'p, T: Task> ProcLocksHeld<'p, T> {
         }
         if locks & ERTS_PROC_LOCK_BTM != 0 {
             self.btm = Some(self.p.btm.lock());
+        }
+        if locks & ERTS_PROC_LOCK_STATUS != 0 {
+            self.status = Some(self.p.status.lock());
         }
     }
 
@@ -97,6 +104,9 @@ impl<'p, T: Task> ProcLocksHeld<'p, T> {
             if locks & ERTS_PROC_LOCK_BTM != 0 {
                 self.btm = Some(self.p.btm.try_lock()?);
             }
+            if locks & ERTS_PROC_LOCK_STATUS != 0 {
+                self.status = Some(self.p.status.try_lock()?);
+            }
             Some(())
         })()
         .is_none();
@@ -108,6 +118,9 @@ impl<'p, T: Task> ProcLocksHeld<'p, T> {
 
     /// `erts_proc_unlock(p, locks)`, in reverse lock order.
     fn unlock(&mut self, locks: ErtsProcLocks) {
+        if locks & ERTS_PROC_LOCK_STATUS != 0 {
+            self.status = None;
+        }
         if locks & ERTS_PROC_LOCK_BTM != 0 {
             self.btm = None;
         }
@@ -154,7 +167,7 @@ impl<T: Task> Side<'_, '_, T> {
 
 /// The lock bits Arinsal has a lock for.
 const fn held_lock_bits() -> ErtsProcLocks {
-    ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_MSGQ | ERTS_PROC_LOCK_BTM
+    ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_MSGQ | ERTS_PROC_LOCK_BTM | ERTS_PROC_LOCK_STATUS
 }
 
 /// Lock `b_need_locks` on `b` while `a` (`c_p`) keeps `a_have_locks`: unlock those of `a`'s
@@ -360,6 +373,29 @@ impl<T: Task> RunCtx<'_, T> {
         let result = body(task, &mut ctx);
         held.unlock(need_locks);
         Ok(result)
+    }
+
+    /// `p->psd` of the process this context acts as, for slot `ix`: the slot's readers hold
+    /// the locks `erts_psd_required_locks[ix].get_locks` names (checked here as erts' lock
+    /// checker does; for the STATUS slots the set locks are the same). Main-lock slots are reached by the process's own code through its task;
+    /// STATUS slots through this, inside `erts_pid2proc_opt(pid, ERTS_PROC_LOCK_STATUS, ..)`,
+    /// also on another process. `None` for a task without process-specific data.
+    // Port of erts/emulator/beam/erl_process.h:2307-2363 (erts_psd_get, erts_psd_set: `p->psd`
+    // and the ERTS_ENABLE_LOCK_CHECK assertions), OTP-29.1.1.
+    pub fn erts_psd(
+        &self,
+        ix: usize,
+    ) -> Option<&std::sync::atomic::AtomicPtr<crate::erl_process_psd::ErtsPSD>> {
+        let required = crate::erl_process_psd::erts_psd_required_locks(ix);
+        let mut held = self.c_p_have_locks;
+        if self.proc.status.is_locked() {
+            held |= ERTS_PROC_LOCK_STATUS;
+        }
+        debug_assert!(
+            crate::erl_process_psd::erts_psd_lc_check(required.get_locks, held),
+            "PSD slot {ix} needs locks {required:?}, held {held:#x}"
+        );
+        crate::proc_ref::raw::psd(self.proc)
     }
 
     /// `ERTS_TRACE_FLAGS(p)` of the process this context acts as: the summary of its trace

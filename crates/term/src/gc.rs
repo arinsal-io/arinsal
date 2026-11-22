@@ -1,3 +1,4 @@
+//! Port of `erts/emulator/beam/erl_gc.c` (`garbage_collect`, `minor_collection`, `do_minor`), OTP-29.1.1.
 //! Per-process copying collection with a young heap and an old heap.
 //!
 //! The high-water mark is the young heap top after collection. At the next
@@ -2132,7 +2133,7 @@ impl ProcessHeap {
             .wrapping_add(at);
         offset_young_objects(base, words, range.old_start, range.old_end, range.new_start);
         for term in refs {
-            term.0 = offset_word(term.0, range);
+            term.0 = offset_word(term.0, range).unwrap_or(term.0);
         }
         range
     }
@@ -2215,10 +2216,12 @@ impl ProcessHeap {
                 heap_end,
                 new_heap,
             );
-            roots.for_each_mut(|term| term.0 = offset_word(term.0, heap_move));
-            extra.for_each_mut(|term| term.0 = offset_word(term.0, heap_move));
+            roots.for_each_mut(|term| term.0 = offset_word(term.0, heap_move).unwrap_or(term.0));
+            extra.for_each_mut(|term| term.0 = offset_word(term.0, heap_move).unwrap_or(term.0));
             // Port of erts/emulator/beam/erl_gc.c (offset_mqueue), OTP-29.1.1.
-            msgq.for_each_heap_root(&mut |term| term.0 = offset_word(term.0, heap_move));
+            msgq.for_each_heap_root(&mut |term| {
+                term.0 = offset_word(term.0, heap_move).unwrap_or(term.0)
+            });
         }
         // Untagged stack words inside the old stack are frame pointers. Return
         // addresses fail that test and `offset_word` leaves them alone, so the
@@ -2306,17 +2309,18 @@ fn rebase_binref_chains_to_range(owners: &mut crate::heap::OffHeapLists, range: 
     }
 }
 
-fn offset_word(word: u64, range: MoveRange) -> u64 {
+// Port of erts/emulator/beam/erl_gc.c:3297 (`offset_heap`), OTP-29.1.1.
+fn offset_word(word: u64, range: MoveRange) -> Option<u64> {
     let tag = word & 3;
     if tag != 1 && tag != 2 {
-        return word;
+        return None;
     }
     let address = (word & !7) as usize;
     if address >= range.old_start && address < range.old_end {
         let updated = range.new_start + (address - range.old_start);
-        (updated as u64) | (word & 7)
+        Some((updated as u64) | (word & 7))
     } else {
-        word
+        None
     }
 }
 
@@ -2346,6 +2350,7 @@ fn rebase_address(address: usize, range: MoveRange) -> usize {
 
 /// Rewrite tagged pointers in the copied young heap. Raw payloads (bignums,
 /// floats, binary bytes) stay byte-for-byte; only term slots move.
+// Port of erts/emulator/beam/erl_gc.c:3297 (`offset_heap`), OTP-29.1.1.
 fn offset_young_objects(
     base: *mut u64,
     htop: usize,
@@ -2357,21 +2362,29 @@ fn offset_young_objects(
     while index < htop {
         // SAFETY: `index` stays below the initialized young top of `base`.
         let first = unsafe { *base.add(index) };
-        if first & 3 != 0 {
-            // SAFETY: A non-header word in the young heap is one term slot.
-            unsafe {
-                let slot = base.add(index);
-                *slot = offset_word(
-                    *slot,
+        match first & 3 {
+            1 | 2 => {
+                // Port of erts/emulator/beam/erl_gc.c:3297 (`offset_heap`): leave
+                // immediates and pointers outside the moved area untouched.
+                if let Some(updated) = offset_word(
+                    first,
                     MoveRange {
                         old_start,
                         old_end,
                         new_start,
                     },
-                );
+                ) {
+                    // SAFETY: The matching pointer is a term slot in the scanned heap.
+                    unsafe { *base.add(index) = updated };
+                }
+                index += 1;
+                continue;
             }
-            index += 1;
-            continue;
+            3 => {
+                index += 1;
+                continue;
+            }
+            _ => {}
         }
         // SAFETY: A header begins a complete object that the collector just copied.
         // SAFETY: `index` starts a complete object in the copied heap.
@@ -2403,14 +2416,16 @@ fn offset_young_objects(
             // SAFETY: `range` selects initialized term fields of this object.
             unsafe {
                 let slot = base.add(index + offset);
-                *slot = offset_word(
+                if let Some(updated) = offset_word(
                     *slot,
                     MoveRange {
                         old_start,
                         old_end,
                         new_start,
                     },
-                );
+                ) {
+                    *slot = updated;
+                }
             }
         }
         index += words;
@@ -2431,7 +2446,7 @@ fn offset_stack_slots(
             let slot = base.add(index);
             let value = *slot;
             *slot = match classify_stack_word(value, stack_move, code_ranges) {
-                StackWord::Term(term) => offset_word(term.0, heap_move),
+                StackWord::Term(term) => offset_word(term.0, heap_move).unwrap_or(term.0),
                 StackWord::ReturnAddr(address) => address as u64,
                 StackWord::FramePtr(address) => rebase_address(address, stack_move) as u64,
             };

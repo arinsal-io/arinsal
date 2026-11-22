@@ -314,8 +314,9 @@ impl Table {
         program: &MatchProgram,
         from: usize,
         chunk: Chunk,
+        match_list: Term,
         dst: &mut H,
-    ) -> Result<(HashScanEnd, Vec<Term>, usize), EtsError> {
+    ) -> Result<(HashScanEnd, Term, usize), EtsError> {
         let Chunk {
             size: chunk,
             held: got,
@@ -326,13 +327,13 @@ impl Table {
                 trap_slot: None,
                 chunk_slot: (from != usize::MAX).then_some(from),
             };
-            return Ok((end, Vec::new(), got));
+            return Ok((end, match_list, got));
         }
         let mut runner = program.runner();
-        let mut results = Vec::new();
         // `tb->common.compress` is tested once per table, not per object.
         let compressed = self.options.compressed;
         let held = std::cell::Cell::new(got);
+        let matches = std::cell::Cell::new(match_list);
         let end = self.hash_scan(
             plan,
             from,
@@ -342,7 +343,7 @@ impl Table {
                 if compressed {
                     object.with_term_for_filter(self.options.keypos, |term, size| {
                         if let Some(result) = runner.run_sized(term, dst, size)? {
-                            results.push(result);
+                            matches.set(TermBuilder::new(dst).cons(result, matches.get())?);
                             held.set(held.get() + 1);
                         }
                         Ok(())
@@ -350,14 +351,14 @@ impl Table {
                 } else {
                     let (term, size) = object.term_uncompressed_with_size();
                     if let Some(result) = runner.run_sized(term, dst, size)? {
-                        results.push(result);
+                        matches.set(TermBuilder::new(dst).cons(result, matches.get())?);
                         held.set(held.get() + 1);
                     }
                     Ok(())
                 }
             },
         )?;
-        Ok((end, results, held.get()))
+        Ok((end, matches.get(), held.get()))
     }
 
     /// One `select_count` cycle: the objects the program selected and where the cycle ended.

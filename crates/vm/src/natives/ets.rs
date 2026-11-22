@@ -10,7 +10,7 @@ use arinsal_ets::{
     BigCounterOp, CounterOp, ElementLookup, EtsError, Heir, Protection, Table, TableOptions,
     TableType, Tid, WriteConcurrency,
 };
-use arinsal_sched::{ErtsThrPrgrLaterOp, Pid, RunCtx};
+use arinsal_sched::{ERTS_PROC_LOCK_STATUS, ErtsThrPrgrLaterOp, Pid, RunCtx};
 use arinsal_term::{HeapAlloc, MagicBin, ProcessHeap, Term, TermBuilder, TermKind, global_atoms};
 use num_bigint::BigInt;
 use std::collections::HashMap;
@@ -266,6 +266,79 @@ impl RegistryAccess<'_> {
             Self::Shared(_) => Err(VmError::Unsupported(
                 "ETS registry change under a shared lock".into(),
             )),
+        }
+    }
+}
+
+/// Run `body` on the `ERTS_PSD_ETS_OWNED_TABLES` head of process `pid` (`c_p` or another
+/// one) with that process's ERTS_PROC_LOCK_STATUS held, and store the head back: the lock and
+/// slot erl_db.c save_owned_table / delete_owned_table / GET_OWNED_TABLE use. The caller
+/// holds the ETS registry lock first, as erts holds the table lock; no STATUS holder waits for
+/// the registry.
+// Port of erts/emulator/beam/erl_db.c:628-680 (save_owned_table, delete_owned_table:
+// erts_proc_lock(p, ERTS_PROC_LOCK_STATUS), erts_psd_get/erts_psd_set), OTP-29.1.1.
+pub(crate) fn with_owned_tables<R>(
+    ctx: &mut RunCtx<'_, crate::Process>,
+    pid: Pid,
+    flags: u32,
+    body: impl FnOnce(&mut Option<Tid>) -> R,
+) -> Result<R, arinsal_sched::Pid2ProcError> {
+    use crate::proc_create::raw::{
+        ERTS_PSD_ETS_OWNED_TABLES, erts_psd_get_word, erts_psd_set_word,
+    };
+    ctx.erts_pid2proc_opt(pid, ERTS_PROC_LOCK_STATUS, flags, |_, p| {
+        let psd = p
+            .erts_psd(ERTS_PSD_ETS_OWNED_TABLES)
+            .expect("VM processes have process-specific data");
+        // erts stores the `DbTable *` head itself; a `Tid` is never zero (generation >= 1).
+        let word = erts_psd_get_word(psd, ERTS_PSD_ETS_OWNED_TABLES);
+        let mut first = (word != 0).then_some(Tid(word as u64));
+        let result = body(&mut first);
+        erts_psd_set_word(
+            psd,
+            ERTS_PSD_ETS_OWNED_TABLES,
+            first.map_or(0, |tid| tid.0 as usize),
+        );
+        result
+    })
+}
+
+/// Move `tid` from `from`'s owned-table list to `to`'s and make `to` its owner:
+/// `delete_owned_table(from, tb); tb->common.owner = to_pid; save_owned_table(to_proc, tb)`.
+/// erts holds `to_proc`'s main lock around it; here `to` may leave the process table between
+/// the two lists, and the table then stays `from`'s, the result erts gives for a recipient that
+/// is not alive (give_table_to_heir: "heir not alive, table still mine").
+// Port of erts/emulator/beam/erl_db.c:3127-3130 (ets_give_away_3) and :4913-4916
+// (give_table_to_heir), OTP-29.1.1.
+pub(crate) fn move_owned_table(
+    ctx: &mut RunCtx<'_, crate::Process>,
+    registry: &mut arinsal_ets::Registry,
+    tid: Tid,
+    from: Pid,
+    from_flags: u32,
+    to: Pid,
+) -> Result<(), EtsError> {
+    let from_term = from.to_term().ok_or(EtsError::BadArg)?;
+    let to_term = to.to_term().ok_or(EtsError::BadArg)?;
+    with_owned_tables(ctx, from, from_flags, |first| {
+        registry.delete_owned_table(first, tid)
+    })
+    .map_err(|_| EtsError::BadArg)??;
+    registry.give_away(tid, to_term)?;
+    match with_owned_tables(
+        ctx,
+        to,
+        arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
+        |first| registry.save_owned_table(first, tid),
+    ) {
+        Ok(saved) => saved,
+        Err(_) => {
+            registry.give_away(tid, from_term)?;
+            with_owned_tables(ctx, from, from_flags, |first| {
+                registry.save_owned_table(first, tid)
+            })
+            .map_err(|_| EtsError::BadArg)??;
+            Err(EtsError::BadArg)
         }
     }
 }
@@ -1595,6 +1668,7 @@ pub(crate) fn help_busy_table(
 /// :5378 (ets_delete_trap) and :5405 (free_table_continue), OTP-29.1.1.
 fn delete_or_clear(
     process: &mut Process,
+    ctx: Option<&mut RunCtx<'_, crate::Process>>,
     function: EtsBif,
     args: &[Term],
     caller: Term,
@@ -1616,6 +1690,24 @@ fn delete_or_clear(
         ) {
             return Err(badarg_cause(&mut process.heap, "access"));
         }
+        // erl_db.c:3047 (ets_delete_1): the table leaves its owner's list, which may be
+        // another process's (`delete_owned_table(rp, tb)` under rp's STATUS lock). The owner
+        // is in the process table: its exit cannot finish erts_db_process_exiting while the
+        // registry lock is held here.
+        let owner = registry
+            .get(tid)
+            .map_err(|error| err(&mut process.heap, error))?
+            .options
+            .owner;
+        let owner = Pid::from_term(owner).expect("a table owner is a local pid");
+        with_owned_tables(
+            ctx.ok_or_else(needs_context)?,
+            owner,
+            arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
+            |first| registry.delete_owned_table(first, tid),
+        )
+        .expect("the owner of a live table is in the process table")
+        .map_err(|error| err(&mut process.heap, error))?;
         let (mut garbage, fixations) = registry
             .detach(tid)
             .map_err(|error| err(&mut process.heap, error))?;
@@ -1714,6 +1806,8 @@ struct SelectCycle {
     resume: Option<arinsal_ets::ScanPosition>,
     /// The bucket a hash table's chunk filled in, as the slot after it.
     chunk_slot: Option<usize>,
+    /// Hash traversal's result list, consed as matches arrive.
+    matches: Term,
     results: Vec<Term>,
     counted: usize,
     /// Results a chunked call holds once the cycle is over.
@@ -1733,6 +1827,7 @@ struct CycleShape<'a> {
     backwards: bool,
     chunk: usize,
     held: usize,
+    accum: Term,
     from: Option<&'a arinsal_ets::ScanPosition>,
 }
 
@@ -1749,6 +1844,7 @@ fn select_cycle<H: HeapAlloc>(
         backwards,
         chunk,
         held,
+        accum,
         from,
     } = shape;
     let chunk = arinsal_ets::Chunk { size: chunk, held };
@@ -1758,18 +1854,19 @@ fn select_cycle<H: HeapAlloc>(
                 Some(ScanPosition::Slot(slot)) => *slot,
                 _ => 0,
             };
-            let (end, results, counted, held) = if count {
+            let (end, matches, results, counted, held) = if count {
                 let (end, counted) = table.hash_count_cycle(plan, program, slot)?;
-                (end, Vec::new(), counted, 0)
+                (end, Term::NIL, Vec::new(), counted, 0)
             } else {
-                let (end, results, held) =
-                    table.hash_select_cycle(plan, program, slot, chunk, heap)?;
-                (end, results, 0, held)
+                let (end, matches, held) =
+                    table.hash_select_cycle(plan, program, slot, chunk, accum, heap)?;
+                (end, matches, Vec::new(), 0, held)
             };
             Ok(SelectCycle {
                 iterations_left: end.iterations_left,
                 resume: end.trap_slot.map(ScanPosition::Slot),
                 chunk_slot: end.chunk_slot,
+                matches,
                 results,
                 counted,
                 held,
@@ -1780,22 +1877,23 @@ fn select_cycle<H: HeapAlloc>(
                 Some(ScanPosition::After(key)) => Some(key.term()),
                 _ => None,
             };
-            let (end, results, counted, held) = if count {
+            let (end, matches, results, counted, held) = if count {
                 let (end, counted) = table.tree_count_cycle(plan, program, after)?;
-                (end, Vec::new(), counted, 0)
+                (end, Term::NIL, Vec::new(), counted, 0)
             } else if chunk.size > 0 {
                 let (end, results, held) =
                     table.tree_chunk_cycle(plan, program, backwards, after, chunk, heap)?;
-                (end, results, 0, held)
+                (end, Term::NIL, results, 0, held)
             } else {
                 let (end, results) =
                     table.tree_select_cycle(plan, program, backwards, after, heap)?;
-                (end, results, 0, 0)
+                (end, Term::NIL, results, 0, 0)
             };
             Ok(SelectCycle {
                 iterations_left: end.iterations_left,
                 resume: end.resume_key.map(ScanPosition::After),
                 chunk_slot: None,
+                matches,
                 results,
                 counted,
                 held,
@@ -2046,6 +2144,7 @@ fn hash_select(
             backwards: start.backwards,
             chunk: start.chunk,
             held: start.accum.1,
+            accum: start.accum.0,
             from: start.position.as_ref(),
         };
         // The results are built on the process heap in both modes; a direct call that has to
@@ -2125,10 +2224,12 @@ fn hash_select(
                 .unwrap()
                 .tid_term(tid, &mut heap)
                 .map_err(|error| err(&mut *heap.0, error))?;
-            // The matches so far, newest first: an unchunked call conses the cycle's onto the
-            // list it got, a chunk is rebuilt from the at most one page it holds.
+            // Hash traversal already carries its process-heap list; ordered traversal adds its
+            // rows here because its scanner returns a page of terms.
             let matches = if count {
                 (Term::NIL, 0)
+            } else if hash {
+                (cycle.matches, cycle.held)
             } else {
                 accumulated(&mut heap, accum, &cycle.results)?
             };
@@ -2228,7 +2329,9 @@ fn hash_select(
             .map(Some)
             .map_err(|_| badarg());
     }
-    let result = if chunk == 0 {
+    let result = if chunk == 0 && hash {
+        cycle.matches
+    } else if chunk == 0 {
         // The list of an unchunked call is newest first: the results of this cycle go on the
         // front of what the trapped cycles left.
         let mut list = accum.0;
@@ -2247,15 +2350,12 @@ fn hash_select(
             .unwrap()
             .tid_term(tid, &mut heap)
             .map_err(|error| err(&mut *heap.0, error))?;
-        // The accumulator is newest first; the chunk's results are in visit order.
-        let mut values = select_chunk::expand(accum.0)?;
-        values.extend(cycle.results);
         select_chunk::hash_loop_ended(
             &mut heap,
             tid_term,
             &program_owner,
             chunk,
-            values,
+            (cycle.matches, cycle.held),
             cycle.chunk_slot,
             continued,
         )?
@@ -2266,10 +2366,7 @@ fn hash_select(
     Ok(Some(result))
 }
 
-/// The matches a trapping traversal hands on, newest first, and how many there are: the cycle's
-/// results consed onto the list the call got, which is never rebuilt.
-// Port of erts/emulator/beam/erl_db_hash.c (select_chunk_on_trap: `ctx->match_list`),
-// OTP-29.1.1.
+/// Add ordered-table rows to a trapped call's list; hash traversal already built its list.
 fn accumulated<H: HeapAlloc>(
     heap: &mut H,
     accum: (Term, usize),
@@ -2643,7 +2740,7 @@ fn call_inner(
         (function, args.len()),
         (EtsBif::Delete, 1) | (EtsBif::InternalDeleteAll, 2)
     ) {
-        return delete_or_clear(process, function, args, caller);
+        return delete_or_clear(process, ctx.as_deref_mut(), function, args, caller);
     }
     if matches!(
         (function, args.len()),
@@ -2827,9 +2924,26 @@ fn call_inner(
                     EtsError::NameTaken => badarg_cause(&mut *heap.0, "already_exists"),
                     error => err(&mut *heap.0, error),
                 })?;
+            // erl_db.c:2819 (ets_new_2): save_owned_table(BIF_P, tb).
+            let exclusive = registry.exclusive()?;
+            with_owned_tables(
+                ctx.as_deref_mut().ok_or_else(needs_context)?,
+                caller_pid,
+                0,
+                |first| exclusive.save_owned_table(first, tid),
+            )
+            .map_err(|_| badarg())?
+            .map_err(|error| err(&mut *heap.0, error))?;
             // erl_db.c: BIF_P->flags |= F_USING_DB so exit can find the table.
             if !rt.publish_proc_flag(caller_pid, arinsal_sched::proc_flags::USING_DB) {
-                registry.exclusive()?.detach(tid).ok();
+                let exclusive = registry.exclusive()?;
+                let _ = with_owned_tables(
+                    ctx.as_deref_mut().ok_or_else(needs_context)?,
+                    caller_pid,
+                    arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
+                    |first| exclusive.delete_owned_table(first, tid),
+                );
+                exclusive.detach(tid).ok();
                 return Err(badarg());
             }
             if registry
@@ -3274,17 +3388,16 @@ fn call_inner(
             let transfer = TermBuilder::new(&mut heap)
                 .tuple(&[Term::atom(arinsal_term::atoms::ETS_TRANSFER), tab, caller, *data])
                 .map_err(|_| badarg())?;
-            registry
-                .exclusive()?
-                .give_away(tid, *new_owner)
-                .map_err(|error| err(&mut *heap.0, error))?;
-            // erl_db.c: the receiver's F_USING_DB is set so its exit deletes the table.
+            // erl_db.c:3127-3130 (ets_give_away_3): delete_owned_table(BIF_P, tb),
+            // `to_proc->flags |= F_USING_DB`, `tb->common.owner = to_pid`,
+            // save_owned_table(to_proc, tb), each list under its process's STATUS lock.
             if !rt.publish_proc_flag(pid, arinsal_sched::proc_flags::USING_DB) {
                 return Err(badarg());
             }
-            ctx.as_deref_mut()
-                .ok_or_else(needs_context)?
-                .send(pid, Message::copy_from(transfer)?)
+            let ctx = ctx.as_deref_mut().ok_or_else(needs_context)?;
+            move_owned_table(ctx, registry.exclusive()?, tid, caller_pid, 0, pid)
+                .map_err(|error| err(&mut *heap.0, error))?;
+            ctx.send(pid, Message::copy_from(transfer)?)
                 .map_err(|_| badarg())?;
             Ok(Term::atom(arinsal_term::atoms::TRUE))
         }

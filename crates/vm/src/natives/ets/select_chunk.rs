@@ -7,10 +7,11 @@
 //! (db_select_continue_tree_common, db_select_chunk_tree_common, ets_select_reverse),
 //! OTP-29.1.1.
 
-use super::{badarg, list, tuple_items};
+use super::{badarg, tuple_items};
 use crate::VmError;
 use arinsal_ets::match_spec::MatchProgram;
 use arinsal_ets::{IterSafety, SavedKey, ScanPosition};
+use arinsal_term::raw::Cons;
 use arinsal_term::{HeapAlloc, MagicBin, Term, TermBuilder, copy_term};
 use std::sync::Arc;
 
@@ -34,13 +35,6 @@ pub(super) struct Run {
 
 fn small(term: Term) -> Option<i64> {
     term.as_small()
-}
-
-/// The results a continuation holds, oldest first, from their list (newest first).
-pub(super) fn expand(list_term: Term) -> Result<Vec<Term>, VmError> {
-    let mut items = list(list_term).ok_or_else(badarg)?;
-    items.reverse();
-    Ok(items)
 }
 
 /// Decode the continuation of a hash table: a 6-tuple, or a 7-tuple trap continuation.
@@ -203,31 +197,36 @@ pub(super) fn hash_loop_ended<H: HeapAlloc>(
     tid: Term,
     program_owner: &MagicBin,
     chunk: usize,
-    mut held: Vec<Term>,
+    (mut matches, got): (Term, usize),
     slot: Option<usize>,
     continued: bool,
 ) -> Result<Term, VmError> {
-    let got = held.len();
-    let (rest, rest_size) = if got > chunk {
-        let extra = held.split_off(chunk);
-        let rest: Vec<Term> = if continued {
-            extra
+    // Port of select_chunk_on_loop_ended and select_chunk_continue_on_loop_ended in
+    // erts/emulator/beam/erl_db_hash.c, OTP-29.1.1. Matches were already consed during traversal.
+    let rest_size = got.saturating_sub(chunk);
+    let mut rest = Term::NIL;
+    if rest_size != 0 {
+        if continued {
+            for _ in 0..rest_size {
+                let cell = Cons::try_from(matches).map_err(|_| badarg())?;
+                rest = TermBuilder::new(heap)
+                    .cons(cell.head(), rest)
+                    .map_err(|_| badarg())?;
+                matches = cell.tail();
+            }
         } else {
-            extra.into_iter().rev().collect()
-        };
-        (rest, got - chunk)
-    } else {
-        (Vec::new(), 0)
-    };
-    let kept = !held.is_empty();
-    let matches = TermBuilder::new(heap)
-        .list_from_iter(held.into_iter().rev())
-        .map_err(|_| badarg())?;
-    if !rest.is_empty() || slot.is_some() {
+            rest = matches;
+            let mut last = matches;
+            for _ in 1..rest_size {
+                last = Cons::try_from(last).map_err(|_| badarg())?.tail();
+            }
+            let last = Cons::try_from(last).map_err(|_| badarg())?;
+            matches = last.tail();
+            last.set_tail(Term::NIL);
+        }
+    }
+    if rest != Term::NIL || slot.is_some() {
         let reference = match_program_reference(heap, program_owner)?;
-        let rest = TermBuilder::new(heap)
-            .list_from_iter(rest)
-            .map_err(|_| badarg())?;
         let slot = slot.map_or(-1, |slot| slot as i64);
         let continuation = TermBuilder::new(heap)
             .tuple(&[
@@ -244,7 +243,7 @@ pub(super) fn hash_loop_ended<H: HeapAlloc>(
             .map_err(|_| badarg())?;
         return Ok(pair);
     }
-    if kept {
+    if matches != Term::NIL {
         let pair = TermBuilder::new(heap)
             .tuple(&[matches, Term::atom(arinsal_term::atoms::EOT)])
             .map_err(|_| badarg())?;

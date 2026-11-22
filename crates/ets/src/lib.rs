@@ -5850,9 +5850,6 @@ pub struct Registry {
     tables: Vec<TableSlot>,
     free_slots: Vec<usize>,
     named_tables: Arc<NamedTableIndex>,
-    // Port of `ERTS_PSD_ETS_OWNED_TABLES` and the circular
-    // `DbTable.common.owned` list in erts/emulator/beam/erl_db.c, OTP-29.1.1.
-    owned_heads: HashMap<Term, Tid>,
     /// Tables each process has fixed (erts `ERTS_P_FIXED_TABLES`).
     fixed_tables: HashMap<Term, HashSet<Tid>>,
     match_programs: std::sync::RwLock<HashMap<u64, Arc<match_spec::MatchProgram>>>,
@@ -6130,7 +6127,6 @@ impl Registry {
             }],
             free_slots: Vec::new(),
             named_tables,
-            owned_heads: HashMap::new(),
             fixed_tables: HashMap::new(),
             match_programs: std::sync::RwLock::new(HashMap::new()),
         }
@@ -6237,9 +6233,7 @@ impl Registry {
             refn,
         );
         self.tables[index].table = Some(shared.clone());
-        self.insert_owned_table(options.owner, tid)?;
         if options.named_table && !self.named_tables.insert(options.name, shared.clone()) {
-            self.remove_owned_table(options.owner, tid);
             self.tables[index].table = None;
             self.free_slots.push(index);
             return Err(EtsError::NameTaken);
@@ -6355,10 +6349,8 @@ impl Registry {
     ///
     /// Port of erts/emulator/beam/erl_db.c (ets_delete_1: DB_DELETE status, name removal,
     /// free_fixations_locked) up to the free_table_continue call, OTP-29.1.1.
+    /// The owner's list must no longer hold the table ([`Registry::delete_owned_table`]).
     pub fn detach(&mut self, tid: Tid) -> Result<(Garbage, usize), EtsError> {
-        let shared = self.shared(tid)?.clone();
-        let owner = shared.read().options.owner;
-        self.remove_owned_table(owner, tid);
         let index = tid.slot().ok_or(EtsError::NoTable)?;
         let slot = self
             .tables
@@ -6387,21 +6379,11 @@ impl Registry {
         Ok((table.take_garbage(true), fixations))
     }
 
-    /// Any table `owner` still owns (head of erts `ERTS_PSD_ETS_OWNED_TABLES`).
-    // Port of erts/emulator/beam/erl_db.c (GET_OWNED_TABLE), OTP-29.1.1.
-    pub fn first_owned(&self, owner: Term) -> Option<Tid> {
-        self.owned_heads.get(&owner).copied()
-    }
-
-    /// Drop a stale ownership entry whose table no longer exists.
-    pub fn forget_owned(&mut self, owner: Term, tid: Tid) {
-        self.remove_owned_table(owner, tid);
-    }
-
-    /// Return the tables owned by one process without inspecting unrelated tables.
-    // Port of erts/emulator/beam/erl_db.c (owned table list), OTP-29.1.1.
-    pub fn owned_by(&self, owner: Term) -> Vec<Tid> {
-        let Some(head) = self.owned_heads.get(&owner).copied() else {
+    /// The tables of one owner's list, oldest first, from the head its
+    /// `ERTS_PSD_ETS_OWNED_TABLES` slot holds.
+    // Port of erts/emulator/beam/erl_db.c (`DbTable.common.owned` list), OTP-29.1.1.
+    pub fn owned_by(&self, first: Option<Tid>) -> Vec<Tid> {
+        let Some(head) = first else {
             return Vec::new();
         };
         let mut owned = Vec::new();
@@ -6419,35 +6401,12 @@ impl Registry {
         owned
     }
 
-    fn remove_owned_table(&mut self, owner: Term, tid: Tid) {
-        let links = self
-            .get(tid)
-            .ok()
-            .and_then(|table| Some((table.owned_prev?, table.owned_next?)));
-        let Some((prev, next)) = links else {
-            return;
-        };
-        if prev == tid {
-            self.owned_heads.remove(&owner);
-        } else {
-            if let Ok(mut table) = self.get_mut(prev) {
-                table.owned_next = Some(next);
-            }
-            if let Ok(mut table) = self.get_mut(next) {
-                table.owned_prev = Some(prev);
-            }
-            if self.owned_heads.get(&owner) == Some(&tid) {
-                self.owned_heads.insert(owner, next);
-            }
-        }
-        if let Ok(mut table) = self.get_mut(tid) {
-            table.owned_prev = None;
-            table.owned_next = None;
-        }
-    }
-
-    fn insert_owned_table(&mut self, owner: Term, tid: Tid) -> Result<(), EtsError> {
-        if let Some(head) = self.owned_heads.get(&owner).copied() {
+    /// `save_owned_table(p, tb)`: link `tid` last into the circular list of the process whose
+    /// `ERTS_PSD_ETS_OWNED_TABLES` slot is `first`. The caller holds that process's
+    /// ERTS_PROC_LOCK_STATUS.
+    // Port of erts/emulator/beam/erl_db.c:628-650 (save_owned_table), OTP-29.1.1.
+    pub fn save_owned_table(&mut self, first: &mut Option<Tid>, tid: Tid) -> Result<(), EtsError> {
+        if let Some(head) = *first {
             let tail = self.get(head)?.owned_prev.ok_or(EtsError::NoTable)?;
             self.get_mut(tail)?.owned_next = Some(tid);
             self.get_mut(head)?.owned_prev = Some(tid);
@@ -6455,11 +6414,44 @@ impl Registry {
             table.owned_prev = Some(tail);
             table.owned_next = Some(head);
         } else {
-            self.owned_heads.insert(owner, tid);
+            *first = Some(tid);
             let mut table = self.get_mut(tid)?;
             table.owned_prev = Some(tid);
             table.owned_next = Some(tid);
         }
+        Ok(())
+    }
+
+    /// `delete_owned_table(p, tb)`: unlink `tid` from the list of the process whose
+    /// `ERTS_PSD_ETS_OWNED_TABLES` slot is `first`, moving the head on when it was first. The
+    /// caller holds that process's ERTS_PROC_LOCK_STATUS.
+    // Port of erts/emulator/beam/erl_db.c:652-680 (delete_owned_table), OTP-29.1.1.
+    pub fn delete_owned_table(
+        &mut self,
+        first: &mut Option<Tid>,
+        tid: Tid,
+    ) -> Result<(), EtsError> {
+        let (prev, next) = {
+            let table = self.get(tid)?;
+            (
+                table.owned_prev.ok_or(EtsError::NoTable)?,
+                table.owned_next.ok_or(EtsError::NoTable)?,
+            )
+        };
+        if next == tid {
+            debug_assert_eq!(prev, tid);
+            debug_assert_eq!(*first, Some(tid));
+            *first = None;
+        } else {
+            self.get_mut(prev)?.owned_next = Some(next);
+            self.get_mut(next)?.owned_prev = Some(prev);
+            if *first == Some(tid) {
+                *first = Some(next);
+            }
+        }
+        let mut table = self.get_mut(tid)?;
+        table.owned_prev = None;
+        table.owned_next = None;
         Ok(())
     }
 
@@ -6509,15 +6501,11 @@ impl Registry {
         }
     }
 
-    /// Record the new owner after the VM sends its transfer message.
-    // Port of erts/emulator/beam/erl_db.c (owned table transfer), OTP-29.1.1.
+    /// `tb->common.owner = to_pid`: the VM moves the table between the two owners' lists
+    /// around it (delete_owned_table, then save_owned_table).
+    // Port of erts/emulator/beam/erl_db.c:3127-3130 (ets_give_away_3) and :4913-4916
+    // (give_table_to_heir), OTP-29.1.1.
     pub fn give_away(&mut self, tid: Tid, new_owner: Term) -> Result<(), EtsError> {
-        let old_owner = self.get(tid)?.options.owner;
-        if old_owner == new_owner {
-            return Ok(());
-        }
-        self.remove_owned_table(old_owner, tid);
-        self.insert_owned_table(new_owner, tid)?;
         self.get_mut(tid)?.options.owner = new_owner;
         Ok(())
     }
@@ -7089,18 +7077,25 @@ mod registry_tests {
     fn owned_tables_are_visited_oldest_first() {
         let owner = Term::small(7).unwrap();
         let mut registry = Registry::new();
+        let mut head = None;
         let first = registry
             .create(TableOptions { owner, ..options() })
             .unwrap();
+        registry.save_owned_table(&mut head, first).unwrap();
         let second = registry
             .create(TableOptions { owner, ..options() })
             .unwrap();
+        registry.save_owned_table(&mut head, second).unwrap();
 
-        assert_eq!(registry.first_owned(owner), Some(first));
-        assert_eq!(registry.owned_by(owner), [first, second]);
+        assert_eq!(head, Some(first));
+        assert_eq!(registry.owned_by(head), [first, second]);
 
+        registry.delete_owned_table(&mut head, first).unwrap();
         registry.detach(first).unwrap();
-        assert_eq!(registry.first_owned(owner), Some(second));
+        assert_eq!(head, Some(second));
+        assert_eq!(registry.owned_by(head), [second]);
+        registry.delete_owned_table(&mut head, second).unwrap();
+        assert_eq!(head, None);
     }
 
     #[test]

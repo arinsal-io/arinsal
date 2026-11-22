@@ -5,6 +5,7 @@
 use super::beam_asm::NUM_REGISTER_BACKED_XREGS;
 
 use crate::common::process;
+use crate::common::types::BeamModuleAssemblerCommon;
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::rt::addr;
 use arinsal_a64::enc::{Cond, Gpr, Shift};
@@ -55,6 +56,7 @@ pub struct BsSegment {
 }
 
 const C_P: Gpr = Gpr::x(21);
+const HTOP: Gpr = Gpr::x(23);
 const SCHEDULER_REGS: Gpr = Gpr::x(19);
 // BeamAsm's create-bin size accumulator is ARG8, which is x7 on AArch64.
 // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:160, OTP-29.1.1.
@@ -67,6 +69,7 @@ const SAVED_RESULT: u32 = crate::arm::beam_asm::tmp_mem_ref(1);
 const BITSTRING_HEADER_MASK: u64 = 0x38;
 const TAG_HEADER_HEAP_BITS: u16 = 0x20;
 const HEADER_SUB_BITS: u16 = 0x124;
+const ONHEAP_BITS_LIMIT: u64 = 64 * 8;
 
 #[derive(Clone, Copy)]
 struct SegmentFailureLabels {
@@ -209,24 +212,31 @@ fn emit_bs_create_bin_generic(
             }
         })
         .collect::<Vec<_>>();
-    asm.code.emit(|e| e.mov_const(BITS, 0))?;
-
-    for (segment, &segment_failures) in segments.iter().zip(&failures) {
-        if matches!(
-            segment.kind,
-            BsSegmentKind::Append | BsSegmentKind::PrivateAppend
-        ) {
-            continue;
+    let static_bits = static_binary_size_bits(segments);
+    if let Some(bits) = static_bits {
+        asm.code.emit(|e| e.mov_const(BITS, bits))?;
+    } else {
+        asm.code.emit(|e| e.mov_const(BITS, 0))?;
+        for (segment, &segment_failures) in segments.iter().zip(&failures) {
+            if matches!(
+                segment.kind,
+                BsSegmentKind::Append | BsSegmentKind::PrivateAppend
+            ) {
+                continue;
+            }
+            emit_segment_size(asm, segment, true, segment_failures)?;
         }
-        emit_segment_size(asm, segment, true, segment_failures)?;
     }
 
-    asm.code
-        .emit(|e| e.str_uoff(BITS, SCHEDULER_REGS, SAVED_BITS))?;
-    asm.code.emit(|e| {
-        e.mov_const(Gpr::x(3), u64::from(alloc))?;
-        e.mov_const(Gpr::x(4), u64::from(live))
-    })?;
+    if segments.first().is_some_and(|segment| {
+        matches!(
+            segment.kind,
+            BsSegmentKind::Append | BsSegmentKind::PrivateAppend
+        )
+    }) {
+        asm.code
+            .emit(|e| e.str_uoff(BITS, SCHEDULER_REGS, SAVED_BITS))?;
+    }
     if let Some(segment) = segments.first().filter(|s| s.kind == BsSegmentKind::Append) {
         let source = asm.source_reg(segment.src)?;
         let append_source = ArgVal::X(live);
@@ -259,6 +269,7 @@ fn emit_bs_create_bin_generic(
         asm.code.cbz(Gpr::x(0), append_failed)?;
         asm.code.b(append_ok)?;
         asm.code.bind(append_failed)?;
+        asm.branch_if_exiting()?;
         if fail == 0 {
             let error_segment = BsSegment {
                 src: append_source,
@@ -313,31 +324,25 @@ fn emit_bs_create_bin_generic(
             e.add_reg(BITS, BITS, Gpr::x(8), Shift::Lsl, 0)?;
             e.str_uoff(BITS, SCHEDULER_REGS, SAVED_BITS)
         })?;
+    } else if estimated_binary_size_bits(asm, segments) <= ONHEAP_BITS_LIMIT {
+        if let Some(bits) = static_bits {
+            emit_static_heap_bitstring(asm, bits, alloc, live)?;
+        } else {
+            emit_dynamic_heap_bitstring(asm, alloc, live)?;
+        }
     } else {
-        let ebs = crate::arm::beam_asm::ERL_BITS_STATE_REF;
+        let shared = asm.yield_fragments.bs_init_bits_shared;
+        if shared == 0 {
+            return Err(ModuleError::InvalidOperand(
+                "binary allocation needs the process-wide bs_init_bits_shared fragment",
+            ));
+        }
         asm.code.emit(|e| {
-            crate::arm::beam_asm::load_x_reg_array(e, Gpr::x(9))?;
-            e.mov_reg(Gpr::x(11), BITS)?;
-            e.add_imm(Gpr::x(10), SCHEDULER_REGS, ebs as u16, false)?;
-            e.mov_const(Gpr::x(12), u64::from(alloc))?;
-            e.mov_const(Gpr::x(13), u64::from(live))
+            e.mov_reg(Gpr::x(3), BITS)?;
+            e.mov_const(Gpr::x(4), u64::from(alloc))?;
+            e.mov_const(Gpr::x(5), u64::from(live))
         })?;
-        emit_runtime_call(
-            asm,
-            addr(crate::raw::beam_jit_bs_init_bits as *const ()),
-            live as usize,
-            crate::Update::HEAP_ALLOC
-                .union(crate::Update::X_REGS)
-                .union(crate::Update::REDUCTIONS),
-            &[
-                C_P,
-                Gpr::x(9),
-                Gpr::x(10),
-                Gpr::x(11),
-                Gpr::x(12),
-                Gpr::x(13),
-            ],
-        )?;
+        asm.fragment_call(shared)?;
     }
     // erts tests ARG1 only for `am_append` (above) and never for `am_private_append`.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1881 and :1979 (`a.str(ARG1, TMP_MEM1q)`).
@@ -361,7 +366,11 @@ fn emit_bs_create_bin_generic(
             is_byte_aligned = false;
             continue;
         }
-        emit_segment_size(asm, segment, false, segment_failures)?;
+        if let Some(bits) = static_bits.and_then(|_| static_segment_size_bits(segment)) {
+            asm.code.emit(|e| e.mov_const(SEG_BITS, bits as u64))?;
+        } else {
+            emit_segment_size(asm, segment, false, segment_failures)?;
+        }
         // Re-load the value after allocation, since allocation can collect the process heap.
         let source = source_reg_after_allocation(asm, segment.src)?;
         emit_segment_write(
@@ -471,6 +480,85 @@ fn emit_bs_create_bin_generic(
         asm.branch_error()?;
     }
     asm.code.bind(success)?;
+    Ok(())
+}
+
+/// Allocates a statically sized on-heap bitstring after the same heap test as OTP.
+// Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1923-1958 (`emit_i_bs_create_bin`),
+// OTP-29.1.1.
+fn emit_static_heap_bitstring(
+    asm: &mut BeamModuleAssembler,
+    bits: u64,
+    alloc: u32,
+    live: u32,
+) -> Result<(), ModuleError> {
+    let data_bytes = bits.div_ceil(8).div_ceil(8) * 8;
+    let heap_words = 2 + data_bytes / 8;
+    let heap_words = u32::try_from(heap_words)
+        .map_err(|_| ModuleError::InvalidOperand("heap bitstring size overflow"))?;
+    let need = heap_words
+        .checked_add(alloc)
+        .ok_or(ModuleError::InvalidOperand("heap check size overflow"))?;
+    let header = (u64::from(heap_words - 1) << 6) | u64::from(TAG_HEADER_HEAP_BITS);
+    let ebs = crate::arm::beam_asm::ERL_BITS_STATE_REF;
+
+    asm.emit_test_heap(need, live)?;
+    asm.code.emit(|e| {
+        e.mov_const(Gpr::x(8), header)?;
+        e.mov_const(Gpr::x(9), bits)?;
+        e.add_imm(Gpr::x(0), HTOP, 2, false)?;
+        e.stp_post(Gpr::x(8), Gpr::x(9), HTOP, 16)?;
+        e.str_uoff(HTOP, SCHEDULER_REGS, ebs)?;
+        e.str_uoff(Gpr::xzr(), SCHEDULER_REGS, ebs + 8)?;
+        e.add_imm(HTOP, HTOP, data_bytes as u16, false)
+    })?;
+    Ok(())
+}
+
+/// Allocates a dynamically sized on-heap bitstring after OTP's rounded-size heap test.
+// Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1896-1932 (`emit_i_bs_create_bin`),
+// OTP-29.1.1.
+fn emit_dynamic_heap_bitstring(
+    asm: &mut BeamModuleAssembler,
+    alloc: u32,
+    live: u32,
+) -> Result<(), ModuleError> {
+    let need_words = 2_u64
+        .checked_add(u64::from(alloc))
+        .and_then(|words| words.checked_add(arinsal_term::S_RESERVED as u64))
+        .ok_or(ModuleError::InvalidOperand("heap check size overflow"))?;
+    let need_bytes = need_words
+        .checked_mul(8)
+        .ok_or(ModuleError::InvalidOperand("heap check size overflow"))?;
+    let rounded_bits = Gpr::x(10);
+    let no_gc = asm.code.new_label();
+    asm.code.emit(|e| {
+        e.add_imm(rounded_bits, BITS, 63, false)?;
+        e.and_imm(rounded_bits, rounded_bits, !63_u64)?;
+        e.lsr_imm(Gpr::x(8), rounded_bits, 3)?;
+        e.mov_const(Gpr::x(9), need_bytes)?;
+        e.add_reg(Gpr::x(2), HTOP, Gpr::x(8), Shift::Lsl, 0)?;
+        e.add_reg(Gpr::x(2), Gpr::x(2), Gpr::x(9), Shift::Lsl, 0)?;
+        e.cmp_reg(Gpr::x(2), Gpr::x(20), Shift::Lsl, 0)
+    })?;
+    asm.code.b_cond(Cond::Ls, no_gc)?;
+    asm.code.emit(|e| {
+        e.stp(BITS, rounded_bits, SCHEDULER_REGS, SAVED_BITS as i16)?;
+        e.mov_const(Gpr::x(3), u64::from(live))
+    })?;
+    asm.gc_fragment_call()?;
+    asm.code
+        .emit(|e| e.ldp(BITS, rounded_bits, SCHEDULER_REGS, SAVED_BITS as i16))?;
+    asm.code.bind(no_gc)?;
+    asm.code.emit(|e| {
+        e.add_imm(Gpr::x(8), rounded_bits, 96, false)?;
+        e.add_imm(Gpr::x(0), HTOP, 2, false)?;
+        e.stp_post(Gpr::x(8), BITS, HTOP, 16)?;
+        let ebs = crate::arm::beam_asm::ERL_BITS_STATE_REF;
+        e.str_uoff(HTOP, SCHEDULER_REGS, ebs)?;
+        e.str_uoff(Gpr::xzr(), SCHEDULER_REGS, ebs + 8)?;
+        e.add_reg(HTOP, HTOP, rounded_bits, Shift::Lsr, 3)
+    })?;
     Ok(())
 }
 
@@ -601,6 +689,66 @@ fn static_segment_size_bits(segment: &BsSegment) -> Option<i64> {
         }
     };
     units.checked_mul(i64::from(segment.unit))
+}
+
+/// Returns the fixed size when every segment has a compile-time effective size.
+// Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1486-1519 (`emit_i_bs_create_bin` size
+// estimation), OTP-29.1.1.
+fn static_binary_size_bits(segments: &[BsSegment]) -> Option<u64> {
+    let mut bits = 0u64;
+    for segment in segments {
+        if matches!(
+            segment.kind,
+            BsSegmentKind::Append | BsSegmentKind::PrivateAppend
+        ) {
+            return None;
+        }
+        let size = u64::try_from(static_segment_size_bits(segment)?).ok()?;
+        if segment.unit == 0 && segment.kind != BsSegmentKind::Utf32 {
+            return None;
+        }
+        bits = bits.checked_add(size)?;
+    }
+    Some(bits)
+}
+
+/// Estimates the allocation size exactly as `estimated_num_bits` does in BeamAsm.
+// Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1486-1522 (`emit_i_bs_create_bin`),
+// OTP-29.1.1.
+fn estimated_binary_size_bits(asm: &BeamModuleAssembler, segments: &[BsSegment]) -> u64 {
+    let mut estimated = 0_u64;
+    for segment in segments {
+        if let Some(bits) = static_segment_size_bits(segment)
+            && (segment.unit != 0 || segment.kind == BsSegmentKind::Utf32)
+        {
+            if bits < 0 {
+                estimated = estimated.wrapping_add(ONHEAP_BITS_LIMIT + 8);
+            } else {
+                estimated = estimated.wrapping_add(bits as u64);
+            }
+            continue;
+        }
+        if segment.unit != 0 {
+            if segment.unit.is_multiple_of(8) {
+                let max = asm
+                    .get_clamped_range(segment.size)
+                    .1
+                    .min((ONHEAP_BITS_LIMIT + 8) as i64);
+                let max = if max < 0 { u64::MAX } else { max as u64 };
+                estimated = estimated.wrapping_add(max.wrapping_mul(u64::from(segment.unit)));
+            } else {
+                estimated = estimated.wrapping_add(ONHEAP_BITS_LIMIT + 8);
+            }
+        } else if matches!(
+            segment.kind,
+            BsSegmentKind::Utf8 | BsSegmentKind::Utf16 | BsSegmentKind::Utf32
+        ) {
+            estimated = estimated.wrapping_add(32);
+        } else {
+            estimated = estimated.wrapping_add(ONHEAP_BITS_LIMIT + 8);
+        }
+    }
+    estimated
 }
 
 /// Emits one already-sized construction segment through its erts runtime or inline writer.

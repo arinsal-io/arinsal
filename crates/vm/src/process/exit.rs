@@ -190,7 +190,14 @@ impl Process {
             if *reds <= 0 {
                 return false;
             }
-            let Some(tid) = runtime.ets.read().unwrap().first_owned(owner) else {
+            let me = ctx.pid();
+            let Some(tid) = crate::natives::ets::with_owned_tables(
+                ctx,
+                me,
+                arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
+                |first| *first,
+            )
+            .expect("an exiting process is in the process table until its ptab delete") else {
                 break;
             };
             let info = {
@@ -202,10 +209,8 @@ impl Process {
                     )
                 })
             };
-            let Some((name, heir)) = info else {
-                runtime.ets.write().unwrap().forget_owned(owner, tid);
-                continue;
-            };
+            // Every table in the list is live: it leaves the list before it leaves the registry.
+            let (name, heir) = info.expect("an owned table is in the ETS registry");
             {
                 // Port of erts/emulator/beam/erl_db.c:4898-4900 (give_table_to_heir),
                 // OTP-29.1.1: an owner that is its own heir keeps, and so deletes, the table.
@@ -221,12 +226,15 @@ impl Process {
                     });
                     if alive
                         && runtime.publish_proc_flag(pid, proc_flags::USING_DB)
-                        && runtime
-                            .ets
-                            .write()
-                            .unwrap()
-                            .give_away(tid, heir.pid)
-                            .is_ok()
+                        && crate::natives::ets::move_owned_table(
+                            ctx,
+                            &mut runtime.ets.write().unwrap(),
+                            tid,
+                            me,
+                            arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
+                            pid,
+                        )
+                        .is_ok()
                     {
                         continue;
                     }
@@ -263,7 +271,15 @@ impl Process {
                         let mut registry = runtime.ets.write().unwrap();
                         // erl_db.c:4914: the heir's F_USING_DB bit, so its exit releases the table.
                         if runtime.publish_proc_flag(pid, proc_flags::USING_DB)
-                            && registry.give_away(tid, heir.pid).is_ok()
+                            && crate::natives::ets::move_owned_table(
+                                ctx,
+                                &mut registry,
+                                tid,
+                                me,
+                                arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
+                                pid,
+                            )
+                            .is_ok()
                         {
                             drop(registry);
                             if ctx.send(pid, message).is_ok() {
@@ -273,10 +289,20 @@ impl Process {
                     }
                 }
             }
-            let detached = runtime.ets.write().unwrap().detach(tid);
-            let Ok((mut garbage, fixations)) = detached else {
-                runtime.ets.write().unwrap().forget_owned(owner, tid);
-                continue;
+            // FREE_OWNED_TABLE: delete_owned_table, then the release.
+            let (mut garbage, fixations) = {
+                let mut registry = runtime.ets.write().unwrap();
+                crate::natives::ets::with_owned_tables(
+                    ctx,
+                    me,
+                    arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
+                    |first| registry.delete_owned_table(first, tid),
+                )
+                .expect("an exiting process is in the process table until its ptab delete")
+                .expect("an owned table is in the ETS registry");
+                registry
+                    .detach(tid)
+                    .expect("an owned table is in the ETS registry")
             };
             // FREE_OWNED_TABLE
             *reds -= fixations as isize;
@@ -312,6 +338,7 @@ impl Process {
         }
         // delete_all_trace_refs (erl_trace.c:3774) is a no-op when first_ref is NULL.
         if ctx.erts_trace_flags() != 0 {
+            crate::trace::delete_unalive_refs(ctx, self);
             crate::trace::clear(ctx);
         }
         let resources = proc_flags::resources_to_clean(ctx.exit_flags());
