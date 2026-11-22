@@ -5829,16 +5829,16 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         Ok(Term::from_ptr(instance, 2))
     }
     /// Construct a local fun, with a two-word head and captured environment.
-    /// The permanent fun table keeps the entry alive after this builder returns.
+    /// The runtime fun table owns the entry after this builder returns.
     pub fn local_fun(&mut self, entry: &Arc<FunEntry>, free: &[Term]) -> Result<Term, TermError> {
-        crate::fun::make_fun_entry_permanent(entry);
+        let entry = crate::fun::fun_entry_get_or_make_stub(Arc::clone(entry));
         let header =
             crate::fun::local_header(entry.arity, free.len()).ok_or(TermError::SystemLimit)?;
         let p = self.words(2 + free.len())?;
         // SAFETY: header, entry pointer, and environment words were reserved.
         unsafe {
             *p = header;
-            *p.add(1) = Arc::as_ptr(entry) as u64;
+            *p.add(1) = Arc::as_ptr(&entry) as u64;
             for (i, value) in free.iter().enumerate() {
                 *p.add(2 + i) = value.bits();
             }
@@ -5852,15 +5852,27 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         entry: Arc<FunEntry>,
         free: &[Term],
     ) -> Result<Term, TermError> {
-        let entry = crate::fun::fun_entry_get_or_make_stub(entry);
         self.local_fun(&entry, free)
     }
     /// Construct an export fun with no environment.
     pub fn export_fun(&mut self, entry: Arc<ExportEntry>) -> Result<Term, TermError> {
+        let entry =
+            crate::fun::export_get_or_make_stub(entry.module(), entry.function(), entry.arity());
         // The fun is `entry`'s shared lambda; decoders pass the entry
         // `erts_export_get_or_make_stub` found.
         // Port of erts/emulator/beam/export.c:44-56 (create_shared_lambda), OTP-29.1.1.
-        Ok(crate::fun::export_lambda(entry))
+        Ok(crate::fun::export_lambda_entry(entry))
+    }
+
+    /// Construct the shared lambda for an MFA through the runtime export table.
+    // Port of erts/emulator/beam/export.c:228-242 (`erts_export_get_or_make_stub`), OTP-29.1.1.
+    pub fn export_fun_by_mfa(
+        &mut self,
+        module: crate::Atom,
+        function: crate::Atom,
+        arity: u32,
+    ) -> Result<Term, TermError> {
+        Ok(crate::fun::export_lambda(module, function, arity))
     }
 
     /// Build the heap object referenced by a global `Export.lambda` literal.
@@ -6586,7 +6598,6 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         free: usize,
     ) -> Result<Term, TermError> {
         let entry = crate::fun::fun_entry_get_or_make_stub(entry);
-        crate::fun::make_fun_entry_permanent(&entry);
         let header = crate::fun::local_header(entry.arity, free).ok_or(TermError::SystemLimit)?;
         funp.store(header);
         funp.offset(1).store(Arc::as_ptr(&entry) as u64);

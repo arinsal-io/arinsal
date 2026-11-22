@@ -210,15 +210,25 @@ pub(crate) fn call_from_executor(
     arity: usize,
 ) -> Option<Result<arinsal_term::Term, crate::VmError>> {
     let arity8 = u8::try_from(arity).ok()?;
-    // A hidden trap export calls its `trampoline.bif.address`; every other BIF its table entry.
-    let func = match arinsal_spec::bif_lookup(module, function, arity8) {
-        Some(spec) => function_at(usize::from(spec.index))?,
-        None => raw::bif_at(trap_function(module, function, arity8)?),
+    let atoms = arinsal_term::global_atoms();
+    let (module_atom, function_atom) = (atoms.get(module)?, atoms.get(function)?);
+    let active_export =
+        crate::export::active_export_entry((module_atom, function_atom, u32::from(arity8)));
+    // A visible BIF export selects its body by `Export.bif_number`; hidden trap exports keep
+    // their `BIF_TRAP_EXPORT` function in the trampoline.
+    let (func, mfa) = if let Some(export) = active_export.filter(|export| export.bif_number() >= 0)
+    {
+        let function = function_at(usize::try_from(export.bif_number()).ok()?)?;
+        (function, export.mfa())
+    } else {
+        let bif = raw::bif_at(trap_function(module, function, arity8)?);
+        let export =
+            crate::beamasm_integration::bif_mfa_export(module, function, u32::from(arity8))?;
+        (bif, export.mfa())
     };
     // The executor calls the BIF as its export entry does: the trampoline stores
     // `&exp->info.mfa` in `c_p->current` first, which BIF_ERROR and BIF_TRAP* name.
-    let export = crate::beamasm_integration::bif_mfa_export(module, function, u32::from(arity8))?;
-    process.heap.abi.current = std::ptr::from_ref(export.mfa()).cast();
+    process.heap.abi.current = std::ptr::from_ref(mfa).cast();
     let reg_ptr = reg.as_mut_ptr().cast::<u64>();
     // The call fragment keeps `I` in TMP_MEM1q for the BIF (call_light_bif_shared); the executor
     // stores its call site there, or the BIF would read the previous call's `I`.

@@ -52,18 +52,24 @@ signal_badopt_info() ->
         proplists:get_value(error_info, Info)
     end.
 signal() ->
-    case whereis(erl_signal_server) of
-        undefined ->
-            register(erl_signal_server, self()),
-            ok = os:set_signal(sigusr1, handle),
-            P = open_port({spawn_executable, "/bin/kill"}, [{args, ["-USR1", os:getpid()]}, exit_status]),
-            receive {notify, sigusr1} -> catch port_close(P), unregister(erl_signal_server), ok
-            after 5000 -> catch port_close(P), unregister(erl_signal_server), timeout end;
-        _ ->
-            ok = os:set_signal(sigusr1, handle),
-            P = open_port({spawn_executable, "/bin/kill"}, [{args, ["-USR1", os:getpid()]}, exit_status]),
-            receive {notify, sigusr1} -> catch port_close(P), ok after 200 -> catch port_close(P), ok end
-    end.
+    %% The node runs the kernel's erl_signal_server, whose handler halts on sigusr1 (as in
+    %% erl); the notification is taken over by this process for the duration of the check.
+    Original = whereis(erl_signal_server),
+    case Original of
+        undefined -> ok;
+        _ -> true = unregister(erl_signal_server)
+    end,
+    true = register(erl_signal_server, self()),
+    ok = os:set_signal(sigusr1, handle),
+    P = open_port({spawn_executable, "/bin/kill"}, [{args, ["-USR1", os:getpid()]}, exit_status]),
+    Result = receive {notify, sigusr1} -> ok after 5000 -> timeout end,
+    catch port_close(P),
+    true = unregister(erl_signal_server),
+    case Original of
+        undefined -> ok;
+        _ -> true = register(erl_signal_server, Original)
+    end,
+    Result.
 "#;
 
 fn compare_call(reference: &RefErl, beam: &[u8], function: &str, args: &[OwnedTerm]) {
@@ -85,7 +91,7 @@ fn compare_call(reference: &RefErl, beam: &[u8], function: &str, args: &[OwnedTe
 }
 
 #[test]
-fn environment_and_signal_bifs_match_otp() {
+fn getenv_environment_and_signal_bifs_match_otp() {
     let Ok(reference) = RefErl::start() else {
         eprintln!("erl unavailable; skipping environment differential test");
         return;

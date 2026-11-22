@@ -188,10 +188,10 @@ impl Process {
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
         message: Term,
-        from: Pid,
+        from: Term,
     ) {
         if crate::trace::is_traced_fl(self, ctx.pid(), crate::trace::RECEIVE) {
-            crate::trace::receive_event(None, self, ctx, message, Some(from));
+            crate::trace::receive_event(None, self, ctx, message, from);
         }
     }
 
@@ -205,7 +205,7 @@ impl Process {
         if self.inbox.len() > queued
             && let Some(message) = self.inbox.back().copied()
         {
-            self.trace_converted_signal(ctx, message, from);
+            self.trace_converted_signal(ctx, message, from.into());
         }
     }
 
@@ -760,7 +760,7 @@ impl Process {
                         }
                         // erl_proc_sig_queue.c:4790 (handle_exit_signal).
                         Self::erts_proc_notify_new_message(ctx);
-                        self.trace_converted_signal(ctx, tuple, sender);
+                        self.trace_converted_signal(ctx, tuple, sender.into());
                         if was_linked {
                             self.trace_getting_unlinked(ctx, sender);
                         }
@@ -1299,7 +1299,7 @@ impl Process {
             }
             // erl_proc_sig_queue.c:4790 (handle_exit_signal).
             Self::erts_proc_notify_new_message(ctx);
-            self.trace_converted_signal(ctx, tuple, sender);
+            self.trace_converted_signal(ctx, tuple, sender.into());
             if was_linked {
                 self.trace_getting_unlinked_external(ctx, from);
             }

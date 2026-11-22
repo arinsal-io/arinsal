@@ -2739,7 +2739,7 @@ impl Table {
                     WriteConcurrency::Disabled => 0,
                     WriteConcurrency::Enabled => 64,
                     WriteConcurrency::Auto => storage.lock_count(),
-                    WriteConcurrency::Fixed(count) => count,
+                    WriteConcurrency::Fixed(_) => storage.lock_count(),
                 };
                 let nslots = storage.nslots.load(AtomicOrdering::Relaxed);
                 let allocated_slots = nslots.max(if lock_count > nslots {
@@ -2810,7 +2810,10 @@ impl Table {
             Storage::CATree(tree) => tree.object_memory_words().max(0) as usize,
             Storage::Hash(storage) => storage.object_memory_words().max(0) as usize,
         };
-        self.structure_memory_words_for_schedulers(schedulers) + object_words
+        // Port of erl_db.c (ets_safe_fixtable_2/unfix_table_locked): one DbFixation is 9 words.
+        self.structure_memory_words_for_schedulers(schedulers)
+            + object_words
+            + self.fixed_processes.len() * 9
     }
 
     /// Return one `ets:info/2` value. `node` comes from the owning VM.
@@ -2894,8 +2897,14 @@ impl Table {
                 WriteConcurrency::Disabled => atom("false"),
                 WriteConcurrency::Enabled => atom("true"),
                 WriteConcurrency::Auto => atom("auto"),
-                WriteConcurrency::Fixed(count) => {
-                    let count = int_term(count, dst)?;
+                WriteConcurrency::Fixed(requested) => {
+                    let count = int_term(
+                        match &self.storage {
+                            Storage::Hash(storage) => storage.lock_count(),
+                            _ => requested,
+                        },
+                        dst,
+                    )?;
                     TermBuilder::new(dst)
                         .tuple(&[atom("debug_hash_fixed_number_of_locks"), count])?
                 }
@@ -4122,7 +4131,6 @@ impl Table {
                     return false;
                 }
                 storage.reset_nitems();
-                storage.reset_object_memory();
                 *reds = loops.max(0) / LOOPS_PER_REDUCTION;
                 return true;
             }
@@ -4141,11 +4149,12 @@ impl Table {
             Storage::Hash(storage) => {
                 if self.fixed > 0 {
                     storage.mark_all_deleted();
+                    storage.reset_nitems();
                 } else {
                     storage.clear_buckets();
+                    storage.reset_nitems();
+                    storage.reset_object_memory();
                 }
-                storage.reset_nitems();
-                storage.reset_object_memory();
             }
         }
     }
@@ -4549,7 +4558,8 @@ impl Table {
             if self.fixed == 0
                 && let Storage::Hash(storage) = &mut self.storage
             {
-                storage.unfix();
+                let fixed_count = &self.fixed;
+                storage.unfix(|| *fixed_count > 0);
             }
             if self.fixed == 0 {
                 self.fixed_system_time = None;
@@ -5618,6 +5628,21 @@ impl Table {
         let mut heap = VecHeap::new();
         let mut selected = Vec::new();
         let true_atom = Term::atom(global_true());
+        if let Storage::Hash(storage) = &mut self.storage {
+            let fixed = self.fixed > 0;
+            let removed = storage.delete_where(
+                |object| {
+                    object.with_term_for_filter(self.options.keypos, |term, _size| {
+                        Ok(program
+                            .run(term, &mut heap)?
+                            .is_some_and(|result| exact_eq(result, true_atom)))
+                    })
+                },
+                fixed,
+            );
+            storage.shrink_after_delete(self.options.keypos, fixed);
+            return removed;
+        }
         if let Some(key) = program.exact_key_pattern(self.options.keypos) {
             self.try_for_matching(key, |object| {
                 object.with_term_for_filter(self.options.keypos, |term, _size| {
@@ -5635,33 +5660,8 @@ impl Table {
             }
             return Ok(selected.len());
         }
-        if self.fixed == 0
-            && let Storage::Hash(storage) = &mut self.storage
-        {
-            let removed = storage.delete_where(|object| {
-                object.with_term_for_filter(self.options.keypos, |term, _size| {
-                    Ok(program
-                        .run(term, &mut heap)?
-                        .is_some_and(|result| exact_eq(result, true_atom)))
-                })
-            });
-            storage.shrink_after_delete(self.options.keypos);
-            return removed;
-        }
         match &self.storage {
-            Storage::Hash(storage) => {
-                storage.try_for_each_value(|object| {
-                    object.with_term_for_filter(self.options.keypos, |term, _size| {
-                        if program
-                            .run(term, &mut heap)?
-                            .is_some_and(|result| exact_eq(result, true_atom))
-                        {
-                            selected.push(copy_term(term, &mut heap)?);
-                        }
-                        Ok(())
-                    })
-                })?;
-            }
+            Storage::Hash(_) => unreachable!("hash select-delete returned above"),
             Storage::Ordered(root) => {
                 let mut objects = Vec::new();
                 Node::walk(root, &mut objects);

@@ -145,7 +145,7 @@ fn run(
     let prior = resume.map(|(_, prior)| prior);
     let result = {
         let mut heap = ProcessHeapHandle(&mut process.heap);
-        let mut state = arinsal_bifs::BifState::default();
+        let mut state = arinsal_bifs::BifCall::default();
         let mut ctx = Ctx::new(&mut heap, &mut state);
         arinsal_re::run_slice_or_global(&mut ctx, name, args, prior, loop_limit)
     };
@@ -320,7 +320,7 @@ fn invoke(
 ) -> u64 {
     let result = {
         let mut heap = ProcessHeapHandle(&mut process.heap);
-        let mut state = arinsal_bifs::BifState::default();
+        let mut state = arinsal_bifs::BifCall::default();
         let mut ctx = Ctx::with_fcalls(&mut heap, &mut state);
         arinsal_re::invoke(&mut ctx, name, args)
     };

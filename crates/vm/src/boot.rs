@@ -237,7 +237,7 @@ const PRELOADED: [&str; 22] = [
 /// init_dist and beamfile_init each build their global literal.
 pub(crate) fn erl_init_global_literals() {
     arinsal_term::init_global_literals();
-    arinsal_bifs::os_info_init();
+    crate::natives::erl_bif_info::os_info_init();
     crate::dist::init_dist_dflags_record();
     arinsal_loader::beamfile_init();
 }

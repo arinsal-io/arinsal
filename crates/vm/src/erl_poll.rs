@@ -905,8 +905,22 @@ mod fallback {
         let fds = ps(set).poll_fds;
         let nfds = ps(set).no_poll_fds.max(0) as libc::nfds_t;
         unlock(set);
-        let timeout = timeout.map_or(-1, |t| i32::try_from(t.as_millis()).unwrap_or(i32::MAX));
-        if raw::poll(fds, nfds, timeout) > 0 {
+        // do_wait of erts_poll_wait: a zero timeout, or readiness already found while handling
+        // the update requests, never sleeps.
+        let do_wait = timeout != Some(std::time::Duration::ZERO) && ready.is_empty();
+        let timeout = if do_wait {
+            timeout.map_or(-1, |t| i32::try_from(t.as_millis()).unwrap_or(i32::MAX))
+        } else {
+            0
+        };
+        if do_wait {
+            arinsal_sched::erts_msacc_set_state(arinsal_sched::MsaccState::Sleep);
+        }
+        let polled = raw::poll(fds, nfds, timeout);
+        if do_wait {
+            arinsal_sched::erts_msacc_set_state(arinsal_sched::MsaccState::CheckIo);
+        }
+        if polled > 0 {
             lock(set);
             save_result(set, &mut ready);
             unlock(set);

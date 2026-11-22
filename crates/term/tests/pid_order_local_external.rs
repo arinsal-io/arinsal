@@ -28,3 +28,6 @@ fn local_pid_orders_against_external_pids_by_node_name() {
     // The number is compared before the node.
     assert_eq!(cmp(Term::pid(59, 0).unwrap(), z), Ordering::Less);
 }
+
+#[path = "support/mod.rs"]
+mod support;

@@ -118,13 +118,6 @@ impl Vm {
         args: natives::NativeArgs,
     ) -> Option<Result<Term, VmError>> {
         let (class, bits) = resolved;
-        let arity = args.len();
-        if class == ImportClass::Pure
-            && arity <= u8::MAX as usize
-            && arinsal_spec::bif_lookup(module, function, arity as u8).is_some()
-        {
-            return None;
-        }
         if class == ImportClass::Dynamic
             && let Some(result) = args.with_values(p, |p, values| {
                 signals::call(self, p, ctx, module, function, values)

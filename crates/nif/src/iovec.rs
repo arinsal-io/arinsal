@@ -228,7 +228,7 @@ fn fill(env: *mut ErlNifEnv, slice: &Slice, iovec: &mut ErlNifIOVec) -> Option<V
             // If this isn't an *aligned* refc binary, copy its contents to the block and
             // reference that instead.
             let (copy_handle, block) = copy?;
-            let bytes = arinsal_bifs::binary_bytes(binary).ok()?;
+            let bytes = arinsal_term::erl_bits::binary_bytes(binary)?;
             // SAFETY: `copy_offset + size <= copied_size`, the block's length.
             let base = unsafe { block.add(copy_offset) };
             // SAFETY: as above; `bytes` holds `size` bytes.

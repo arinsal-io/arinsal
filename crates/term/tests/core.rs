@@ -43,6 +43,9 @@ fn tag_roundtrips_and_heap_layouts() {
     assert_eq!(size_object(tuple), 3 + 3);
 }
 
+#[path = "support/mod.rs"]
+mod support;
+
 #[test]
 fn flatmap_update_reuses_keys_and_allocates_header_and_values_only() {
     arinsal_term::init_global_literals();

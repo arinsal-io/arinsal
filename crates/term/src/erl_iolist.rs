@@ -6,6 +6,24 @@ use crate::EStack;
 use crate::Term;
 use crate::raw::{BinRef, Cons};
 
+/// The head and tail of an iolist cons cell.
+// Port of erts/emulator/beam/erl_term.h (`CAR`, `CDR`), OTP-29.1.1.
+#[inline]
+pub fn iolist_cons(term: Term) -> Option<(Term, Term)> {
+    Cons::try_from(term).ok().map(Cons::pair)
+}
+
+/// Return the sole bitstring in a singleton list when its length satisfies `unit`.
+// Port of erts/emulator/beam/erl_iolist.c:865-879, OTP-29.1.1.
+pub fn singleton_bitstring(root: Term, unit: usize) -> Option<Term> {
+    let (head, tail) = iolist_cons(root)?;
+    if tail != Term::NIL {
+        return None;
+    }
+    let bits = crate::erl_bits::bitstring_bit_len(head)?;
+    bits.is_multiple_of(unit).then_some(head)
+}
+
 /// Why an iolist pass stopped before its end.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IolistError {

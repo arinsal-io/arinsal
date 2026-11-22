@@ -18,6 +18,9 @@ fn erl_stdout(expr: &str) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
+#[path = "support/mod.rs"]
+mod support;
+
 fn parse_u64_list(text: &str) -> Option<Vec<u64>> {
     let start = text.rfind('[')?;
     let rest = &text[start + 1..];

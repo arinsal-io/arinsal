@@ -22,6 +22,9 @@ fn key(index: usize, builder: &mut TermBuilder<'_, VecHeap>) -> Term {
     }
 }
 
+#[path = "support/mod.rs"]
+mod support;
+
 #[cfg(not(miri))]
 fn count(case: usize) -> usize {
     match case % 991 {

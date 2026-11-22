@@ -866,13 +866,13 @@ fn bytes(t: Term) -> Option<Vec<u8>> {
 /// of its owner, which is not the owner's whole backing data for a sub-binary.
 /// A bitstring whose size is not a multiple of 8 is not iodata.
 fn append_binary(term: Term, out: &mut Vec<u8>) -> Option<()> {
-    let bits = arinsal_bifs::bitstring_bit_len(term).ok()?;
+    let bits = arinsal_term::erl_bits::bitstring_bit_len(term)?;
     if !bits.is_multiple_of(8) {
         return None;
     }
     let start = out.len();
     out.resize(start + bits / 8, 0);
-    arinsal_bifs::copy_binary_range(term, 0, &mut out[start..]).ok()
+    arinsal_term::erl_bits::copy_binary_range(term, 0, &mut out[start..]).ok()
 }
 fn string_bytes(t: Term) -> Option<Vec<u8>> {
     filename_bytes(t, true, true)
@@ -903,19 +903,18 @@ fn filename_bytes(t: Term, allow_empty: bool, allow_atom: bool) -> Option<Vec<u8
 // Port of erts/emulator/beam/erl_iolist.c (erts_ioq_iolist_to_vec: `binv` holds the Binary of
 // a refc binary and its `iov` entry points into it), OTP-29.1.1.
 fn refc_segment(term: Term) -> Option<arinsal_drv::RefcSegment> {
-    let bits = arinsal_bifs::bitstring_bit_len(term).ok()?;
+    let bits = arinsal_term::erl_bits::bitstring_bit_len(term)?;
     let len = bits / 8;
     if !bits.is_multiple_of(8) || len <= arinsal_drv::ERL_ONHEAP_BINARY_LIMIT {
         return None;
     }
-    let (off_heap, base, start_bit) = arinsal_bifs::with_binary_bytes(term, |view| {
+    let (off_heap, base, start_bit) = arinsal_term::erl_bits::with_binary_bytes(term, |view| {
         (
             view.is_off_heap(),
             view.bytes().as_ptr() as usize,
             view.start_bit(),
         )
-    })
-    .ok()?;
+    })?;
     if !off_heap || !start_bit.is_multiple_of(8) {
         return None;
     }
@@ -942,7 +941,7 @@ fn command_pieces(t: Term) -> Option<arinsal_drv::CommandVector> {
         copied += match chunk {
             IoChunk::Byte(_) => 1,
             IoChunk::Binary(term) => {
-                let len = arinsal_bifs::bitstring_bit_len(term).ok()? / 8;
+                let len = arinsal_term::erl_bits::bitstring_bit_len(term)? / 8;
                 if len <= arinsal_drv::ERL_ONHEAP_BINARY_LIMIT {
                     len
                 } else {
@@ -1022,13 +1021,13 @@ fn control_input(t: Term) -> Option<smallvec::SmallVec<[u8; 256]>> {
             Some(())
         }
         IoChunk::Binary(term) => {
-            let bits = arinsal_bifs::bitstring_bit_len(term).ok()?;
+            let bits = arinsal_term::erl_bits::bitstring_bit_len(term)?;
             if !bits.is_multiple_of(8) {
                 return None;
             }
             let start = out.len();
             out.resize(start + bits / 8, 0);
-            arinsal_bifs::copy_binary_range(term, 0, &mut out[start..]).ok()
+            arinsal_term::erl_bits::copy_binary_range(term, 0, &mut out[start..]).ok()
         }
     })?;
     Some(out)
@@ -1049,7 +1048,7 @@ fn iodata(t: Term) -> Option<Vec<u8>> {
         if term == Term::NIL {
             Some(total)
         } else if term.classify() == TermKind::Bitstring {
-            let bits = arinsal_bifs::bitstring_bit_len(term).ok()?;
+            let bits = arinsal_term::erl_bits::bitstring_bit_len(term)?;
             bits.is_multiple_of(8).then_some(total + bits / 8)
         } else if !tail && matches!(term.as_small(), Some(0..=255)) {
             Some(total + 1)
@@ -2214,7 +2213,7 @@ impl arinsal_drv::PortHost for DrvHost {
     // Port of erts/emulator/beam/erl_hl_timer.c:3063 (erts_cancel_port_timer), OTP-29.1.1.
     fn cancel_port_timer(&self, handle: u64) {
         if let Ok(scheduler) = self.runtime.scheduler() {
-            scheduler.cancel_port_timer(arinsal_sched::TimerRef::from_bits(handle));
+            scheduler.cancel_port_timer(handle);
         }
     }
 

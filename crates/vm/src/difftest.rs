@@ -14,7 +14,17 @@ impl arinsal_difftest::Vm for Vm {
                 Err(error) => return CallResult::TransportError(format!("argument: {error:?}")),
             }
         }
-        let direct_bif = arinsal_bifs::lookup(module, function, args.len() as u8).is_some();
+        let atoms = arinsal_term::global_atoms();
+        let direct_bif = atoms
+            .get(module)
+            .zip(atoms.get(function))
+            .and_then(|(module, function)| {
+                crate::export::active_export_entry((module, function, args.len() as u32))
+            })
+            .is_some_and(|export| {
+                let index = export.bif_number();
+                index >= 0 && crate::bif_table::function(index) != 0
+            });
         let direct_vm_fun = module == "erlang"
             && matches!(
                 (function, args.len()),

@@ -14,12 +14,14 @@ fn native_bytes(term: Term, key: bool) -> Result<Vec<u8>, VmError> {
     }
     let mut out = Vec::new();
     if term.classify() == TermKind::Bitstring {
-        let bits = arinsal_bifs::bitstring_bit_len(term).map_err(|_| super::bif::badarg())?;
+        let bits =
+            arinsal_term::erl_bits::bitstring_bit_len(term).ok_or_else(super::bif::badarg)?;
         if !bits.is_multiple_of(8) {
             return Err(super::bif::badarg());
         }
         out.resize(bits / 8, 0);
-        arinsal_bifs::copy_binary_range(term, 0, &mut out).map_err(|_| super::bif::badarg())?;
+        arinsal_term::erl_bits::copy_binary_range(term, 0, &mut out)
+            .map_err(|_| super::bif::badarg())?;
     } else {
         let mut cursor = term;
         while cursor != Term::NIL {

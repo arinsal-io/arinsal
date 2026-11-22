@@ -444,19 +444,19 @@ fn component(value: Term) -> Result<i64, VmError> {
 
 // Port of erts/emulator/beam/bif.c (calendar BIF argument decoding), OTP-29.1.1.
 fn tuple3_terms(value: Term) -> Result<[i64; 3], VmError> {
-    if arinsal_bifs::tuple_arity(value).ok() != Some(3) {
+    if arinsal_term::erl_term::tuple_arity(value) != Some(3) {
         return Err(badarg());
     }
     Ok([
-        component(arinsal_bifs::tuple_element(value, 0).map_err(|_| badarg())?)?,
-        component(arinsal_bifs::tuple_element(value, 1).map_err(|_| badarg())?)?,
-        component(arinsal_bifs::tuple_element(value, 2).map_err(|_| badarg())?)?,
+        component(arinsal_term::erl_term::tuple_element(value, 0).ok_or_else(badarg)?)?,
+        component(arinsal_term::erl_term::tuple_element(value, 1).ok_or_else(badarg)?)?,
+        component(arinsal_term::erl_term::tuple_element(value, 2).ok_or_else(badarg)?)?,
     ])
 }
 
 // Port of erts/emulator/beam/bif.c (calendar BIF argument decoding), OTP-29.1.1.
 fn parse_datetime(value: Term) -> Result<Calendar, VmError> {
-    let (date, time) = arinsal_bifs::tuple_pair(value).ok_or_else(badarg)?;
+    let (date, time) = arinsal_term::erl_term::tuple_pair(value).ok_or_else(badarg)?;
     let [year, month, day] = tuple3_terms(date)?;
     let [hour, minute, second] = tuple3_terms(time)?;
     Ok(Calendar {

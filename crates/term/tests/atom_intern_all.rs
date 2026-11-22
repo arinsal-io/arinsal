@@ -29,6 +29,9 @@ fn intern_all_matches_intern_and_keeps_the_order_of_new_atoms() {
     assert_eq!(atoms[5].0, atoms[0].0 + 3);
 }
 
+#[path = "support/mod.rs"]
+mod support;
+
 #[test]
 fn intern_all_reports_the_name_the_table_refuses() {
     arinsal_term::init_global_literals();

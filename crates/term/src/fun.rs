@@ -1,7 +1,5 @@
 //! OTP 29 two-word fun head and opaque code-table entries.
 use crate::{Atom, FUN, LiteralArea, Term};
-use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -373,10 +371,7 @@ const _: () = assert!(core::mem::size_of::<ExportEntry>() == 112);
 const _: () = assert!(core::mem::offset_of!(FunEntry, dispatch_target) == 0);
 
 impl ExportEntry {
-    /// Creates an export entry for `module:function/arity` outside any node's export table.
-    /// Calls through it enter `beam_unloaded_fun`, whose resolver finds the caller's node
-    /// export; [`export_get_or_make_stub`] replaces it with the node's own entry whenever the
-    /// node is known.
+    /// Creates a candidate export entry for `module:function/arity` before table insertion.
     pub fn new(module: Atom, function: Atom, arity: u32) -> Self {
         let unloaded = BEAM_UNLOADED_FUN.load(Ordering::Acquire);
         Self::with_addresses(module, function, arity, unloaded, unloaded)
@@ -498,15 +493,20 @@ impl ExportEntry {
     }
 }
 
-/// Build and retain `Export.lambda` in the global literal area.
+/// Return the shared lambda for an export table entry.
 // Port of erts/emulator/beam/export.c:44-56 (create_shared_lambda), OTP-29.1.1.
-pub fn export_lambda(entry: Arc<ExportEntry>) -> Term {
-    // The lambda is published only after the entry is permanent, so a set lambda needs no
-    // table lock (erts: `ep->lambda` is read directly, export.c).
+pub fn export_lambda(module: Atom, function: Atom, arity: u32) -> Term {
+    let entry = export_get_or_make_stub(module, function, arity);
+    export_lambda_entry(entry)
+}
+
+/// Build the shared lambda for the canonical entry returned by the export table.
+pub(crate) fn export_lambda_entry(entry: Arc<ExportEntry>) -> Term {
+    // The table owns the entry for the node lifetime, so a set lambda needs no table lock
+    // (erts: `ep->lambda` is read directly, export.c).
     if let Some(lambda) = entry.lambda() {
         return lambda;
     }
-    make_export_entry_permanent(&entry);
     static LITERALS: OnceLock<Mutex<LiteralArea>> = OnceLock::new();
     let literals = LITERALS.get_or_init(|| Mutex::new(LiteralArea::new()));
     let mut literals = literals
@@ -525,123 +525,16 @@ pub fn export_lambda(entry: Arc<ExportEntry>) -> Term {
     lambda
 }
 
-// This table covers entries whose callers are outside a node's export table.
-fn make_export_entry_permanent(entry: &Arc<ExportEntry>) {
-    static ENTRIES: OnceLock<Mutex<HashMap<usize, Arc<ExportEntry>>>> = OnceLock::new();
-    let entries = ENTRIES.get_or_init(Default::default);
-    let mut entries = entries
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    entries
-        .entry(Arc::as_ptr(entry) as usize)
-        .or_insert_with(|| Arc::clone(entry));
-}
-
-/// Node hook resolving an external fun identity to its global fun-table entry.
-pub type FunEntryStubFn = fn(Arc<FunEntry>) -> Option<Arc<FunEntry>>;
-
-static FUN_ENTRY_STUB: OnceLock<FunEntryStubFn> = OnceLock::new();
-
-/// Installs the runtime's local fun-table lookup used when decoding external terms.
-pub fn set_fun_entry_stub_hook(hook: FunEntryStubFn) {
-    let _ = FUN_ENTRY_STUB.set(hook);
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct FunKey {
-    module: Atom,
-    index: u32,
-    arity: u8,
-    uniq: [u8; 16],
-}
-
-impl From<&FunEntry> for FunKey {
-    fn from(entry: &FunEntry) -> Self {
-        Self {
-            module: entry.module,
-            index: entry.index,
-            arity: entry.arity,
-            uniq: entry.uniq,
-        }
-    }
-}
-
-impl Hash for FunKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        let first = u64::from_ne_bytes(self.uniq[..8].try_into().expect("eight bytes"));
-        let second = u64::from_ne_bytes(self.uniq[8..].try_into().expect("eight bytes"));
-        state.write_u64(first ^ second ^ u64::from(self.index));
-    }
-}
-
-fn fallback_fun_table() -> &'static Mutex<HashMap<FunKey, Arc<FunEntry>>> {
-    // Standalone ETF decoding still needs a permanent table when no VM scope is active.
-    static TABLE: OnceLock<Mutex<HashMap<FunKey, Arc<FunEntry>>>> = OnceLock::new();
-    TABLE.get_or_init(Default::default)
-}
-
-/// Permanently owns fun entries used by terms, which hold only the table pointer.
-pub(crate) fn make_fun_entry_permanent(entry: &Arc<FunEntry>) {
-    // Node entries are already held by their code table; this table covers public builders.
-    static ENTRIES: OnceLock<Mutex<HashMap<usize, Arc<FunEntry>>>> = OnceLock::new();
-    let entries = ENTRIES.get_or_init(Default::default);
-    let mut entries = entries
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    entries
-        .entry(Arc::as_ptr(entry) as usize)
-        .or_insert_with(|| Arc::clone(entry));
-}
-
-/// Returns the global entry for a decoded local fun, inserting its stub when absent.
+/// Returns the global entry for a local fun identity, inserting its stub when absent.
 // Port of erts/emulator/beam/erl_fun.c:299-309 (erts_fun_entry_get_or_make_stub), OTP-29.1.1.
 pub(crate) fn fun_entry_get_or_make_stub(candidate: Arc<FunEntry>) -> Arc<FunEntry> {
-    if let Some(entry) = FUN_ENTRY_STUB
-        .get()
-        .and_then(|hook| hook(Arc::clone(&candidate)))
-    {
-        return entry;
-    }
-    let key = FunKey::from(candidate.as_ref());
-    let mut table = fallback_fun_table()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Arc::clone(table.entry(key).or_insert(candidate))
-}
-
-/// Node hook resolving `module:function/arity` to its export entry
-/// (`erts_export_get_or_make_stub`).
-pub type ExportStubFn = fn(Atom, Atom, u32) -> Option<Arc<ExportEntry>>;
-
-static EXPORT_STUB: std::sync::OnceLock<ExportStubFn> = std::sync::OnceLock::new();
-type FallbackExports = HashMap<(Atom, Atom, u32), Arc<ExportEntry>>;
-
-/// Installs the runtime's export table lookup used by terms built outside a process
-/// (literals, `binary_to_term`).
-pub fn set_export_stub_hook(hook: ExportStubFn) {
-    let _ = EXPORT_STUB.set(hook);
+    crate::raw::fun_entry_get_or_make_stub(candidate)
 }
 
 /// The export entry of `module:function/arity`, creating a stub when it has none.
-// Port of erts/emulator/beam/export.c:200-245 (erts_export_get_or_make_stub), OTP-29.1.1.
+// Port of erts/emulator/beam/export.c:228-242 (erts_export_get_or_make_stub), OTP-29.1.1.
 pub fn export_get_or_make_stub(module: Atom, function: Atom, arity: u32) -> Arc<ExportEntry> {
-    if let Some(entry) = EXPORT_STUB
-        .get()
-        .and_then(|hook| hook(module, function, arity))
-    {
-        return entry;
-    }
-    // Standalone term construction has no node export table, so keep these stubs permanently.
-    static FALLBACK: OnceLock<Mutex<FallbackExports>> = OnceLock::new();
-    let table = FALLBACK.get_or_init(Default::default);
-    let mut table = table
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Arc::clone(
-        table
-            .entry((module, function, arity))
-            .or_insert_with(|| Arc::new(ExportEntry::new(module, function, arity))),
-    )
+    crate::raw::export_get_or_make_stub(module, function, arity)
 }
 
 /// Borrowed local or export fun.

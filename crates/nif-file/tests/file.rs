@@ -257,6 +257,22 @@ fn pointer_read_allocate_and_truncate() {
         atom("ok")
     );
 }
+/// `{ok, #file_info{}}` of a symlink with its atime zeroed. erts' read_link_info lstat()s and
+/// then access()es the path; access() follows the symlink, and the kernel sets the symlink's
+/// atime (tmpfs: strictatime, every follow; relatime: the first). So of two reads of one
+/// symlink the second shows the time of the first one's access(), a later second than the
+/// creation atime the first one reports: real erl drifts the same way, whichever reader is
+/// first. The other fields stay compared.
+fn without_symlink_atime(mut info: O) -> O {
+    const ATIME: usize = 4;
+    if let O::Tuple(ok) = &mut info
+        && let Some(O::Tuple(fields)) = ok.get_mut(1)
+        && fields.get(2) == Some(&atom("symlink"))
+    {
+        fields[ATIME] = O::Int(0);
+    }
+    info
+}
 #[test]
 fn differential_path_operations() {
     let Some(reference) = reference() else { return };
@@ -277,7 +293,12 @@ fn differential_path_operations() {
                 O::list(vec![O::Tuple(vec![atom("time"), atom("posix")])]),
             ],
         );
-        assert_eq!(success(direct), wrapped, "{}", p.display());
+        assert_eq!(
+            without_symlink_atime(success(direct)),
+            without_symlink_atime(wrapped),
+            "{}",
+            p.display()
+        );
         let direct = call("read_info_nif", &[path(p), O::Int(1)]).unwrap();
         let wrapped = expected(
             reference,

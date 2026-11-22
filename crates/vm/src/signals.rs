@@ -1338,7 +1338,7 @@ pub(crate) fn reply_request(
     }
     if let RemoteOp::GroupLeader { leader } = pending.op {
         let success = crate::natives::proc::set_group_leader(process, leader).is_ok();
-        return group_leader_reply(ctx, pending.from, pending.id, success);
+        return group_leader_reply(process, pending.from, pending.id, success);
     }
     let message = if let RemoteOp::Collect { request_id, major } = pending.op {
         crate::natives::proc::fulfill_collect(process, ctx, request_id, major)?
@@ -1363,7 +1363,7 @@ pub(crate) fn reply_request(
 /// Send the `{Ref, Result}` reply from `group_leader/3` to its requester.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5261-5292 (group_leader_reply), OTP-29.1.1.
 pub(crate) fn group_leader_reply(
-    ctx: &mut RunCtx<'_, crate::Process>,
+    process: &mut Process,
     requester: Pid,
     id: u64,
     success: bool,
@@ -1382,7 +1382,12 @@ pub(crate) fn group_leader_reply(
         ])
         .map_err(|error| VmError::Unsupported(format!("group leader reply: {error:?}")))?;
     let message = crate::process::Message::from_heap_block(reply, heap);
-    match ctx.send(requester, message) {
+    // Port of erl_proc_sig_queue.c (group_leader_reply): the result is queued from `am_system`.
+    let scheduler = process
+        .runtime
+        .ok_or_else(|| VmError::Unsupported("system task runtime unavailable".into()))?
+        .scheduler()?;
+    match scheduler.send(Term::atom(arinsal_term::atoms::SYSTEM), requester, message) {
         Ok(()) | Err(arinsal_sched::Error::NoProcess) => Ok(()),
         Err(error) => Err(VmError::Unsupported(format!("group leader reply: {error}"))),
     }
@@ -1401,17 +1406,17 @@ pub(crate) fn reply_request_failure(
 /// The failure reply of request `op` to the requester of a signal the exiting target never ran.
 pub(crate) fn reply_failure(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    _ctx: &mut RunCtx<'_, crate::Process>,
     requester: Pid,
     id: u64,
     op: RemoteOp,
 ) -> Result<(), VmError> {
     if matches!(&op, RemoteOp::GroupLeader { .. }) {
-        return group_leader_reply(ctx, requester, id, false);
+        return group_leader_reply(process, requester, id, false);
     }
     let reply =
         crate::natives::proc::failure_reply(process, id, op).and_then(Message::copy_from)?;
-    match ctx.send(requester, reply) {
+    match _ctx.send(requester, reply) {
         Ok(()) | Err(arinsal_sched::Error::NoProcess) => Ok(()),
         Err(error) => Err(VmError::Unsupported(format!("request reply: {error}"))),
     }

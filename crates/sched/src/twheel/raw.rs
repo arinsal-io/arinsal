@@ -138,6 +138,12 @@ impl TimerPtr {
         )
     }
 
+    /// The callback and argument of a linked timer (`tmr->timeout`, `tmr->arg`).
+    pub(super) fn callback(self) -> (Option<TimeoutProc>, *mut ()) {
+        let node = self.node();
+        (node.timeout.get(), node.arg.get())
+    }
+
     /// Links the timer to the wheel whose sentinel is `owner`.
     pub(super) fn set_owner(self, owner: TimerPtr) {
         self.node().owner.set(owner.0.as_ptr());

@@ -128,12 +128,7 @@ fn bind_import_targets_of(
             import.set_class(class);
             continue;
         }
-        let (class, bits) = natives::classify(
-            import.module,
-            import.function,
-            import.arity,
-            import.bif_fn().is_some(),
-        );
+        let (class, bits) = natives::classify(import.module, import.function, import.arity);
         // Publish the pointer before the class so a reader that sees `Native`
         // also sees the entry.
         if bits != 0 {

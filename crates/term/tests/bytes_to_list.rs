@@ -23,3 +23,6 @@ fn bytes_to_list_matches_list_from_slice() {
         assert_eq!(heap.used_words(), 4 * len, "two words per element, twice");
     }
 }
+
+#[path = "support/mod.rs"]
+mod support;

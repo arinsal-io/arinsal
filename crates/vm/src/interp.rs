@@ -59,17 +59,25 @@ impl Vm {
         }
         let mut process = Process::new();
         let frame = format!("{module}:{function}/{}", args.len());
-        let result = if let Some(bif) = arinsal_bifs::lookup(module, function, args.len() as u8) {
-            let result = {
-                let mut heap = ProcessHeapHandle(&mut process.heap);
-                let mut state = arinsal_bifs::BifState::default();
-                let mut ctx = Ctx::with_fcalls(&mut heap, &mut state);
-                bif(&mut ctx, args)
-            };
-            // ---- vm_exc ----
-            Some(result.map_err(|e| {
-                exceptions::direct_bif_error(&mut process, module, function, args, e)
-            })?)
+        let atoms = arinsal_term::global_atoms();
+        let active_bif_export = atoms
+            .get(module)
+            .zip(atoms.get(function))
+            .and_then(|(module, function)| {
+                crate::export::active_export_entry((module, function, args.len() as u32))
+            })
+            .filter(|export| export.bif_number() >= 0);
+        let result = if active_bif_export.is_some() {
+            let mut registers = args.to_vec();
+            let result = crate::bif_table::call_from_executor(
+                &mut process,
+                &mut registers,
+                module,
+                function,
+                args.len(),
+            )
+            .ok_or_else(|| VmError::Unsupported(format!("BIF {frame}")))?;
+            Some(result?)
         } else {
             None
         };

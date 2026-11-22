@@ -587,6 +587,217 @@ fn table_memory_concurrency_options_match_otp() {
 }
 
 #[test]
+fn fixed_hash_deletion_memory_matches_otp_after_purge() {
+    let Some(erl) = reference() else { return };
+    let schedulers = match erl.eval("erlang:system_info(schedulers)").unwrap() {
+        OwnedTerm::Int(count) => count as usize,
+        other => panic!("unexpected scheduler count: {other:?}"),
+    };
+    let expected = erl
+        .eval("T=ets:new(t,[public,set]), true=ets:insert(T,[{I,I} || I <- lists:seq(1,100)]), Before=ets:info(T,memory), true=ets:safe_fixtable(T,true), lists:foreach(fun(I)->ets:delete(T,I) end,lists:seq(1,100)), During=ets:info(T,memory), true=ets:safe_fixtable(T,false), [Before,During,ets:info(T,memory)]")
+        .unwrap();
+
+    let mut settings = options(TableType::Set);
+    settings.protection = Protection::Public;
+    let mut registry = Registry::new();
+    let tid = registry.create(settings).unwrap();
+    let mut table = registry.get_mut(tid).unwrap();
+    let mut source = VecHeap::new();
+    let mut objects = Vec::with_capacity(100);
+    for key in 1..=100 {
+        objects.push(
+            TermBuilder::new(&mut source)
+                .tuple(&[Term::small(key).unwrap(), Term::small(key).unwrap()])
+                .unwrap(),
+        );
+    }
+    table.insert(&objects).unwrap();
+    let before = table.memory_words_for_schedulers(schedulers);
+    table.safe_fixtable(true).unwrap();
+    for key in 1..=100 {
+        table.delete_key(Term::small(key).unwrap());
+    }
+    let during = table.memory_words_for_schedulers(schedulers);
+    table.safe_fixtable(false).unwrap();
+    let after = table.memory_words_for_schedulers(schedulers);
+    assert_eq!(
+        expected,
+        list(vec![unsigned(before), unsigned(during), unsigned(after)])
+    );
+}
+
+#[test]
+fn fixed_hash_lock_info_reports_rounded_count_against_otp() {
+    let Some(erl) = reference() else { return };
+    let expected = erl
+        .eval("T=ets:new(t,[public,set,{write_concurrency,{debug_hash_fixed_number_of_locks,65}}]), ets:info(T,write_concurrency)")
+        .unwrap();
+    let mut settings = options(TableType::Set);
+    settings.protection = Protection::Public;
+    settings.write_concurrency = WriteConcurrency::Fixed(65);
+    settings.decentralized_counters = true;
+    let mut registry = Registry::new();
+    let tid = registry.create(settings).unwrap();
+    let table = registry.get(tid).unwrap();
+    let mut output = VecHeap::new();
+    let node = Term::atom(global_atoms().intern("nonode@nohost").unwrap());
+    let actual = to_owned(
+        table
+            .info_item("write_concurrency", node, &mut output)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn fixed_hash_select_delete_and_delete_all_match_otp() {
+    let Some(erl) = reference() else { return };
+    let schedulers = match erl.eval("erlang:system_info(schedulers)").unwrap() {
+        OwnedTerm::Int(count) => count as usize,
+        other => panic!("unexpected scheduler count: {other:?}"),
+    };
+    let expected_select = erl
+        .eval("T=ets:new(t,[public,set]), ets:insert(T,[{I,I} || I <- lists:seq(1,20)]), true=ets:safe_fixtable(T,true), N=ets:select_delete(T,[{{'$1','$2'},[{'>','$1',10}],[true]}]), M=ets:info(T,memory), S=ets:info(T,size), true=ets:safe_fixtable(T,false), [N,M,S,ets:info(T,memory)]")
+        .unwrap();
+    let mut settings = options(TableType::Set);
+    settings.protection = Protection::Public;
+    let mut registry = Registry::new();
+    let tid = registry.create(settings).unwrap();
+    let mut table = registry.get_mut(tid).unwrap();
+    let mut source = VecHeap::new();
+    let objects: Vec<_> = (1..=20)
+        .map(|key| {
+            TermBuilder::new(&mut source)
+                .tuple(&[Term::small(key).unwrap(), Term::small(key).unwrap()])
+                .unwrap()
+        })
+        .collect();
+    table.insert(&objects).unwrap();
+    table.safe_fixtable(true).unwrap();
+    let spec = list(vec![tuple(vec![
+        tuple(vec![atom("$1"), atom("$2")]),
+        list(vec![tuple(vec![atom(">"), atom("$1"), int(10)])]),
+        list(vec![atom("true")]),
+    ])]);
+    let spec_term = from_owned(&spec, &mut source).unwrap();
+    let program = MatchProgram::compile(spec_term).unwrap();
+    let removed = table.select_delete(&program).unwrap();
+    let during = table.memory_words_for_schedulers(schedulers);
+    let size = table.len();
+    table.safe_fixtable(false).unwrap();
+    let after = table.memory_words_for_schedulers(schedulers);
+    assert_eq!(
+        expected_select,
+        list(vec![
+            unsigned(removed),
+            unsigned(during),
+            unsigned(size),
+            unsigned(after),
+        ])
+    );
+
+    let expected_all = erl
+        .eval("T=ets:new(t,[public,set]), ets:insert(T,[{I,I} || I <- lists:seq(1,20)]), true=ets:safe_fixtable(T,true), true=ets:delete_all_objects(T), M=ets:info(T,memory), S=ets:info(T,size), true=ets:safe_fixtable(T,false), [M,S,ets:info(T,memory)]")
+        .unwrap();
+    let mut settings = options(TableType::Set);
+    settings.protection = Protection::Public;
+    let mut registry = Registry::new();
+    let tid = registry.create(settings).unwrap();
+    let mut table = registry.get_mut(tid).unwrap();
+    let mut source = VecHeap::new();
+    let objects: Vec<_> = (1..=20)
+        .map(|key| {
+            TermBuilder::new(&mut source)
+                .tuple(&[Term::small(key).unwrap(), Term::small(key).unwrap()])
+                .unwrap()
+        })
+        .collect();
+    table.insert(&objects).unwrap();
+    table.safe_fixtable(true).unwrap();
+    table.delete_all_objects();
+    let during = table.memory_words_for_schedulers(schedulers);
+    let size = table.len();
+    table.safe_fixtable(false).unwrap();
+    let after = table.memory_words_for_schedulers(schedulers);
+    assert_eq!(
+        expected_all,
+        list(vec![unsigned(during), unsigned(size), unsigned(after)])
+    );
+}
+
+#[test]
+fn fixed_hash_delete_object_and_take_match_otp() {
+    let Some(erl) = reference() else { return };
+    let schedulers = match erl.eval("erlang:system_info(schedulers)").unwrap() {
+        OwnedTerm::Int(count) => count as usize,
+        other => panic!("unexpected scheduler count: {other:?}"),
+    };
+    let expected_delete_object = erl
+        .eval("T=ets:new(t,[public,bag]), ets:insert(T,[{1,10},{1,20}]), true=ets:safe_fixtable(T,true), true=ets:delete_object(T,{1,10}), M=ets:info(T,memory), S=ets:info(T,size), true=ets:safe_fixtable(T,false), [M,S,ets:info(T,memory)]")
+        .unwrap();
+    let mut settings = options(TableType::Bag);
+    settings.protection = Protection::Public;
+    let mut registry = Registry::new();
+    let tid = registry.create(settings).unwrap();
+    let mut table = registry.get_mut(tid).unwrap();
+    let mut source = VecHeap::new();
+    let objects = [
+        from_owned(&tuple(vec![int(1), int(10)]), &mut source).unwrap(),
+        from_owned(&tuple(vec![int(1), int(20)]), &mut source).unwrap(),
+    ];
+    table.insert(&objects).unwrap();
+    table.safe_fixtable(true).unwrap();
+    let object = from_owned(&tuple(vec![int(1), int(10)]), &mut source).unwrap();
+    table.delete_object(object).unwrap();
+    let during = table.memory_words_for_schedulers(schedulers);
+    let size = table.len();
+    table.safe_fixtable(false).unwrap();
+    let after = table.memory_words_for_schedulers(schedulers);
+    assert_eq!(
+        expected_delete_object,
+        list(vec![unsigned(during), unsigned(size), unsigned(after)])
+    );
+
+    let expected_take = erl
+        .eval("T=ets:new(t,[public,bag]), ets:insert(T,[{1,10},{1,20}]), true=ets:safe_fixtable(T,true), V=ets:take(T,1), M=ets:info(T,memory), S=ets:info(T,size), true=ets:safe_fixtable(T,false), [V,M,S,ets:info(T,memory)]")
+        .unwrap();
+    let mut settings = options(TableType::Bag);
+    settings.protection = Protection::Public;
+    let mut registry = Registry::new();
+    let tid = registry.create(settings).unwrap();
+    let mut table = registry.get_mut(tid).unwrap();
+    let mut source = VecHeap::new();
+    let objects = [
+        from_owned(&tuple(vec![int(1), int(10)]), &mut source).unwrap(),
+        from_owned(&tuple(vec![int(1), int(20)]), &mut source).unwrap(),
+    ];
+    table.insert(&objects).unwrap();
+    table.safe_fixtable(true).unwrap();
+    let mut output = VecHeap::new();
+    let taken = table.take(Term::small(1).unwrap(), &mut output).unwrap();
+    let taken = list(
+        taken
+            .into_iter()
+            .map(|term| to_owned(term).unwrap())
+            .collect(),
+    );
+    let during = table.memory_words_for_schedulers(schedulers);
+    let size = table.len();
+    table.safe_fixtable(false).unwrap();
+    let after = table.memory_words_for_schedulers(schedulers);
+    assert_eq!(
+        expected_take,
+        list(vec![
+            taken,
+            unsigned(during),
+            unsigned(size),
+            unsigned(after)
+        ])
+    );
+}
+
+#[test]
 fn table_memory_counter_tracks_concurrent_writes_like_otp() {
     let Some(erl) = reference() else { return };
     let schedulers = match erl.eval("erlang:system_info(schedulers)").unwrap() {

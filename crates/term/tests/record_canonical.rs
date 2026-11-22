@@ -9,6 +9,9 @@ fn atom(name: &str) -> Atom {
     global_atoms().intern(name).unwrap()
 }
 
+#[path = "support/mod.rs"]
+mod support;
+
 fn definition_of(record: Term) -> u64 {
     record.record_snapshot().unwrap().definition.tagged_word()
 }

@@ -8,6 +8,7 @@ pub mod erl_bits;
 mod erl_init;
 mod erl_init_nif_atoms;
 pub mod erl_iolist;
+pub mod erl_term;
 pub mod exc;
 mod fun;
 mod gc;
@@ -33,6 +34,8 @@ mod record;
 mod record_table;
 mod rwmutex;
 pub mod stack;
+#[cfg(test)]
+mod test_support;
 pub mod validate;
 mod views;
 
@@ -60,10 +63,9 @@ pub use erl_init_nif_atoms::{intern_erl_init_on_load_atoms, intern_erl_init_on_l
 pub use fun::{
     ERTS_ADDRESSV_SIZE, ERTS_NUM_CODE_IX, ERTS_SAVE_CALLS_CODE_IX, EXPORT_INFO_OFFSET,
     EXPORT_MFA_OFFSET, EXPORT_TRAMPOLINE_OP_OFFSET, ErtsCodeInfo, ErtsCodeMfa, ErtsDispatchable,
-    ExportEntry, ExportStubFn, ExportTrampoline, FunEntry, FunEntryStubFn, FunRef, OP_CALL_BIF_W,
-    OP_CALL_ERROR_HANDLER, OP_CALL_NIF_WWW, OP_I_DEBUG_BREAKPOINT, OP_I_GENERIC_BREAKPOINT,
-    TRAMPOLINE_NONE, beam_unloaded_fun, export_get_or_make_stub, export_lambda,
-    set_export_stub_hook, set_fun_dispatch_fragments, set_fun_entry_stub_hook,
+    ExportEntry, ExportTrampoline, FunEntry, FunRef, OP_CALL_BIF_W, OP_CALL_ERROR_HANDLER,
+    OP_CALL_NIF_WWW, OP_I_DEBUG_BREAKPOINT, OP_I_GENERIC_BREAKPOINT, TRAMPOLINE_NONE,
+    beam_unloaded_fun, export_get_or_make_stub, export_lambda, set_fun_dispatch_fragments,
 };
 pub use gc::{
     FragmentAlloc, FragmentIndex, GcMessageQueue, GcRootSet, GcStats, MaxHeapCollectionCheck,

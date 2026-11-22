@@ -283,7 +283,7 @@ impl Process {
         ctx: &mut RunCtx<'_, crate::Process>,
         mut node: MessageNode,
     ) -> Result<bool, VmError> {
-        let from = sender_pid(node.from);
+        let from = node.from;
         if let Payload::Message(message) = &mut node.payload {
             let (alias, mut priority) = (message.alias, message.is_priority());
             {
@@ -298,7 +298,6 @@ impl Process {
                     message.priority = false;
                     priority = false;
                 }
-                let sender = from;
                 let traced = crate::trace::flags(self, ctx.pid()) & crate::trace::RECEIVE != 0;
                 // erl_proc_sig_queue.c:6191-6196 (a priority message) and 9464-9474 (receive
                 // tracing): the payload is decoded before the message is inserted or traced;
@@ -325,7 +324,7 @@ impl Process {
                     term
                 };
                 if traced {
-                    crate::trace::receive_event(None, self, ctx, term, Some(sender));
+                    crate::trace::receive_event(None, self, ctx, term, from);
                 }
                 // erl_proc_sig_queue.c:6209-6217: after the message is inserted, so the prio
                 // queue is still installed for it.
@@ -336,7 +335,6 @@ impl Process {
             return Ok(true);
         }
         let Event { from, payload } = node.into_value();
-        let from = sender_pid(from);
         match payload {
             Payload::Timer { reference, message } => {
                 let timer_id = message.timer_id();

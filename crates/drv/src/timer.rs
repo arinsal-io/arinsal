@@ -188,13 +188,17 @@ impl DriverPort {
         }
     }
 
-    /// The timer service saw timer `epoch` expire (`port_timeout_callback`).
-    pub(crate) fn timer_expired(&self, epoch: u64) {
+    /// The timer service saw timer `epoch` expire (`port_timeout_common`): `true` when it
+    /// was still armed, so the expiry took the timer word with the scheduler timer's handle.
+    pub(crate) fn timer_expired(&self, epoch: u64) -> bool {
         let mut timer = self.timer.lock();
         if matches!(*timer, PortTimer::Armed { epoch: g, .. } if g == epoch) {
             *timer = PortTimer::TimedOut { epoch };
             drop(timer);
             self.schedule_timeout(epoch);
+            true
+        } else {
+            false
         }
     }
 

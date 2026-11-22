@@ -47,7 +47,7 @@ pub fn call_bif(
     args: &[arinsal_term::Term],
 ) -> Result<arinsal_term::Term, arinsal_bifs::BifError> {
     let mut fragment = arinsal_bifs::ProcessHeapHandle(heap);
-    let mut state = arinsal_bifs::BifState::default();
+    let mut state = arinsal_bifs::BifCall::default();
     let mut ctx = arinsal_bifs::Ctx::with_fcalls(&mut fragment, &mut state);
     target(&mut ctx, args)
 }

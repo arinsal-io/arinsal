@@ -487,12 +487,9 @@ impl<H: HeapAlloc> LiteralDecoder<'_, '_, H> {
                 let arity = arity as u32;
                 // Port of erts/emulator/beam/external.c (dec_term EXPORT_EXT:
                 // erts_export_get_or_make_stub), OTP-29.1.1.
-                let entry = crate::fun::export_get_or_make_stub(
-                    module.as_atom()?,
-                    function.as_atom()?,
-                    arity,
-                );
-                self.builder.export_fun(entry).ok()
+                self.builder
+                    .export_fun_by_mfa(module.as_atom()?, function.as_atom()?, arity)
+                    .ok()
             }
             Frame::Fun {
                 arity,

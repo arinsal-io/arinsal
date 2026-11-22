@@ -29,3 +29,6 @@ fn live_off_heap_chain_longer_than_one_million_survives_heap_resize() {
     heap.collect(&mut roots, &mut [], 0);
     assert_eq!(heap.off_heap_count(), BINARIES);
 }
+
+#[path = "support/mod.rs"]
+mod support;

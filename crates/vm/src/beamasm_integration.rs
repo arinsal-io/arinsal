@@ -318,8 +318,7 @@ pub(crate) fn make_export(mfa: Mfa) -> &'static Arc<arinsal_term::ExportEntry> {
     let function = atom_text(mfa.1);
     let entry = dispatch_entry(mfa, || {
         let (class, bits) = if let Ok(arity) = u8::try_from(mfa.2) {
-            let has_bif = arinsal_spec::bif_lookup(&module, &function, arity).is_some();
-            crate::natives::classify(&module, &function, arity, has_bif)
+            crate::natives::classify(&module, &function, arity)
         } else {
             (arinsal_loader::ImportClass::Remote, 0)
         };
@@ -372,13 +371,7 @@ fn import_entries(module: &arinsal_loader::Module) -> Option<ImportEntries> {
         let entry = dispatch_entry(mfa, || {
             // A module can be compiled before the VM classified its imports.
             let (class, bits) = if import.class() == arinsal_loader::ImportClass::Fresh {
-                crate::natives::classify(
-                    import.module,
-                    import.function,
-                    import.arity,
-                    arinsal_spec::bif_lookup(import.module, import.function, import.arity)
-                        .is_some(),
-                )
+                crate::natives::classify(import.module, import.function, import.arity)
             } else {
                 (import.class(), import.native_bits())
             };
@@ -458,10 +451,7 @@ fn publish_module(
     for export in &module.exports {
         let function_atom = export.function_atom;
         let mfa = (module.name_atom, function_atom, u32::from(export.arity));
-        let has_bif =
-            arinsal_spec::bif_lookup(&module.name, export.function, export.arity).is_some();
-        let (class, bits) =
-            crate::natives::classify(&module.name, export.function, export.arity, has_bif);
+        let (class, bits) = crate::natives::classify(&module.name, export.function, export.arity);
         let target = dispatch_entry(mfa, || {
             DispatchTarget {
                 // Port of erts/emulator/beam/export.c:73-98 (export_init), OTP-29.1.1.

@@ -142,9 +142,7 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                     let function = global_atoms()
                         .intern(function)
                         .map_err(|_| TermError::SystemLimit)?;
-                    values.push(builder.export_fun(crate::fun::export_get_or_make_stub(
-                        module, function, *arity,
-                    ))?);
+                    values.push(builder.export_fun_by_mfa(module, function, *arity)?);
                 }
                 OwnedTerm::Fun { pid, free_vars, .. } => {
                     tasks.push(Task::Fun(value));

@@ -13,6 +13,9 @@ fn trailing_allocation_rejects_zero_alignment() {
     let _ = MagicBin::with_trailing_and_refn(Payload, 1, 0, 0, [0; 3]);
 }
 
+#[path = "support/mod.rs"]
+mod support;
+
 #[test]
 fn trailing_pointer_rejects_invalid_alignment() {
     let bin = MagicBin::with_trailing_and_refn(Payload, 1, 1, 0, [0; 3]);

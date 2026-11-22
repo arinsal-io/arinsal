@@ -13,6 +13,5 @@ workspace = true
 arinsal-spec.workspace = true
 arinsal-beam.workspace = true
 arinsal-term.workspace = true
-arinsal-bifs.workspace = true
 thiserror.workspace = true
 md-5 = "0.10.6"
