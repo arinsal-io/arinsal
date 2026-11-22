@@ -1743,8 +1743,8 @@ pub fn driver_alloc(bytes: usize) -> *mut u8 {
     let Ok(allocators) = allocator_for(ErtsAlcType::DRV) else {
         return std::ptr::null_mut();
     };
-    match allocators.alloc_with_ptr_at(crate::instances::thread_alloc_ix(), bytes) {
-        Ok((_, base)) => base.cast::<u8>(),
+    match allocators.alloc_thr_spec(crate::instances::thread_alloc_ix(), bytes) {
+        Ok(base) => base.cast::<u8>(),
         Err(_) => std::ptr::null_mut(),
     }
 }
@@ -1792,7 +1792,7 @@ pub fn ets_alloc_words(words: usize) -> Result<*mut u64, AllocError> {
         .checked_mul(std::mem::size_of::<u64>())
         .ok_or(AllocError::OutOfBounds)?;
     let allocators = allocator_for(ErtsAlcType::DB_TERM)?;
-    let (_, base) = allocators.alloc_with_ptr_at(crate::instances::thread_alloc_ix(), bytes)?;
+    let base = allocators.alloc_thr_spec(crate::instances::thread_alloc_ix(), bytes)?;
     Ok(base)
 }
 
@@ -1837,7 +1837,7 @@ pub fn ets_free_words(user: *mut u64, words: usize) {
 // Port of erts/emulator/beam/utils.c (erl_grow_estack, erl_grow_wstack), OTP-29.1.1.
 pub fn estack_alloc(bytes: usize) -> Result<std::ptr::NonNull<u8>, AllocError> {
     let allocators = allocator_for(ErtsAlcType::TMP)?;
-    let (_, base) = allocators.alloc_with_ptr_at(crate::instances::thread_alloc_ix(), bytes)?;
+    let base = allocators.alloc_thr_spec(crate::instances::thread_alloc_ix(), bytes)?;
     std::ptr::NonNull::new(base.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
 }
 
@@ -1870,7 +1870,7 @@ pub fn estack_free(block: std::ptr::NonNull<u8>, bytes: usize) {
 // Port of erts/emulator/beam/erl_message.c (erts_alloc_message), OTP-29.1.1.
 pub fn msg_alloc(bytes: usize) -> Result<std::ptr::NonNull<u8>, AllocError> {
     let allocators = msg_allocators()?;
-    let (_, base) = allocators.alloc_with_ptr_at(crate::instances::thread_alloc_ix(), bytes)?;
+    let base = allocators.alloc_thr_spec(crate::instances::thread_alloc_ix(), bytes)?;
     std::ptr::NonNull::new(base.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
 }
 
@@ -1951,7 +1951,7 @@ pub fn msg_free(block: std::ptr::NonNull<u8>) {
 // Port of erts/emulator/beam/erl_message.c (new_message_buffer), OTP-29.1.1.
 pub fn heap_frag_alloc(bytes: usize) -> Result<std::ptr::NonNull<u8>, AllocError> {
     let allocators = heap_frag_allocators()?;
-    let (_, base) = allocators.alloc_with_ptr_at(crate::instances::thread_alloc_ix(), bytes)?;
+    let base = allocators.alloc_thr_spec(crate::instances::thread_alloc_ix(), bytes)?;
     std::ptr::NonNull::new(base.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
 }
 

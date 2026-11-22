@@ -2,7 +2,7 @@
 //!
 //! The descriptor-indexed state and one-shot scheduling follow
 //! `erts/emulator/sys/common/erl_check_io.c` (OTP-29.1.1). `erl_poll` owns only
-//! the mio syscall adapter; registrations are changed by their caller thread.
+//! the epoll/kqueue syscall adapter; registrations are changed by their caller thread.
 
 use crate::erl_poll::{
     ERTS_POLL_EV_ERR, ERTS_POLL_EV_IN, ERTS_POLL_EV_NONE, ERTS_POLL_EV_NVAL, ERTS_POLL_EV_OUT,
@@ -200,7 +200,7 @@ pub(crate) fn erts_init_check_io() {
         .unwrap_or(true);
     erts_poll_init_flbk();
 
-    let (main, main_wait) = erts_poll_init().expect("create ERTS poll set");
+    let (main, main_wait) = erts_poll_init(0).expect("create ERTS poll set");
     let main = Arc::new(main);
     let pollsetv = vec![Arc::clone(&main)];
     let mut psiv = vec![Arc::new(PollThread {
@@ -211,7 +211,7 @@ pub(crate) fn erts_init_check_io() {
         }),
     })];
     let sched_pollset = if scheduler_polling {
-        let (sched, wait) = erts_poll_init().expect("create scheduler poll set");
+        let (sched, wait) = erts_poll_init(-1).expect("create scheduler poll set");
         let sched = Arc::new(sched);
         psiv.push(Arc::new(PollThread {
             pollset: Arc::clone(&sched),

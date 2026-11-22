@@ -2,8 +2,18 @@
 // Port of erts/emulator/sys/common/erl_poll.c (`erts_pollset` nkp/poll layout,
 // `erts_mtx_t`, `poll(2)`), OTP-29.1.1.
 
+#[cfg(target_os = "macos")]
+use rustix::buffer::spare_capacity;
+#[cfg(target_os = "macos")]
+use rustix::event::Timespec;
+#[cfg(target_os = "macos")]
+use rustix::event::kqueue;
+#[cfg(target_os = "macos")]
+use rustix::fd::AsFd;
 #[cfg(target_os = "linux")]
 use rustix::io::Errno;
+#[cfg(target_os = "macos")]
+use rustix::io::Errno as KqueueErrno;
 use std::cell::UnsafeCell;
 use std::io;
 #[cfg(target_os = "linux")]
@@ -15,6 +25,11 @@ use std::sync::atomic::{AtomicI32, AtomicI64};
 // SAFETY: the Linux epoll event buffer only carries opaque numeric descriptor tokens; no event
 // contains a pointer that is dereferenced after the buffer moves to its dedicated poll thread.
 #[cfg(target_os = "linux")]
+unsafe impl Send for super::PollWaitBuffer {}
+
+// SAFETY: the kqueue event buffer stores copied event records. Its `udata` values are integer
+// ERTS event masks cast to pointers and are never dereferenced after the buffer moves.
+#[cfg(target_os = "macos")]
 unsafe impl Send for super::PollWaitBuffer {}
 
 /// Add or rearm one descriptor in the Linux poll set.
@@ -80,6 +95,170 @@ pub(super) fn epoll_delete(epoll: &OwnedFd, fd: RawFd) -> io::Result<()> {
             Err(error) => return Err(error.into()),
         }
     }
+}
+
+/// Apply the two filters used by ERTS for one kqueue descriptor.
+// Port of erts/emulator/sys/common/erl_poll.c (`concurrent_update_pollset`), OTP-29.1.1.
+#[cfg(target_os = "macos")]
+pub(super) fn kqueue_update(
+    queue: &rustix::fd::OwnedFd,
+    fd: RawFd,
+    op: super::ErtsPollOp,
+    events: u32,
+    oneshot: bool,
+) -> io::Result<()> {
+    use super::{ERTS_POLL_EV_IN, ERTS_POLL_EV_OUT};
+    use kqueue::{Event, EventFilter, EventFlags};
+
+    if op == super::ErtsPollOp::Add
+        && matches!(
+            fd,
+            libc::STDIN_FILENO | libc::STDOUT_FILENO | libc::STDERR_FILENO
+        )
+    {
+        // ERTS routes standard descriptors through its fallback because macOS kqueue does not
+        // report the close state needed by `noshell`.
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "standard descriptors use the poll fallback",
+        ));
+    }
+
+    let dispatch = if oneshot {
+        EventFlags::from_bits_retain(libc::EV_DISPATCH)
+    } else {
+        EventFlags::empty()
+    };
+    let (read_flags, write_flags) = match op {
+        super::ErtsPollOp::Add => (
+            EventFlags::ADD
+                | dispatch
+                | if events & ERTS_POLL_EV_IN == 0 {
+                    EventFlags::DISABLE
+                } else {
+                    EventFlags::empty()
+                },
+            EventFlags::ADD
+                | dispatch
+                | if events & ERTS_POLL_EV_OUT == 0 {
+                    EventFlags::DISABLE
+                } else {
+                    EventFlags::empty()
+                },
+        ),
+        super::ErtsPollOp::Mod => (
+            dispatch
+                | if events & ERTS_POLL_EV_IN != 0 {
+                    EventFlags::ENABLE
+                } else {
+                    EventFlags::DISABLE
+                },
+            dispatch
+                | if events & ERTS_POLL_EV_OUT != 0 {
+                    EventFlags::ENABLE
+                } else {
+                    EventFlags::DISABLE
+                },
+        ),
+        super::ErtsPollOp::Del => (EventFlags::DELETE, EventFlags::DELETE),
+    };
+    let user_data = if op == super::ErtsPollOp::Del {
+        ptr::null_mut()
+    } else {
+        ERTS_POLL_EV_IN as usize as *mut libc::c_void
+    };
+    let write_user_data = if op == super::ErtsPollOp::Del {
+        ptr::null_mut()
+    } else {
+        ERTS_POLL_EV_OUT as usize as *mut libc::c_void
+    };
+    let changes = [
+        Event::new(EventFilter::Read(fd), read_flags, user_data),
+        Event::new(EventFilter::Write(fd), write_flags, write_user_data),
+    ];
+
+    match kqueue_apply(queue, &changes, 0) {
+        Ok(()) => Ok(()),
+        Err(_) if op == super::ErtsPollOp::Del => Ok(()),
+        Err(error) => {
+            kqueue_remove_after_error(queue, fd);
+            Err(error)
+        }
+    }
+}
+
+/// Wait for kqueue results into the reusable ERTS poll buffer.
+// Port of erts/emulator/sys/common/erl_poll.c (`check_fd_events`), OTP-29.1.1.
+#[cfg(target_os = "macos")]
+pub(super) fn kqueue_wait(
+    queue: &rustix::fd::OwnedFd,
+    events: &mut Vec<kqueue::Event>,
+    timeout: Option<&Timespec>,
+) -> io::Result<()> {
+    loop {
+        // SAFETY: kqueue removes filters when the registered descriptor closes; no Rust
+        // reference is stored in the queue (`udata` is an integer event mask). `spare_capacity`
+        // provides writable event slots for the kernel results.
+        match unsafe {
+            kqueue::kevent_timespec(queue.as_fd(), &[], spare_capacity(events), timeout)
+        } {
+            Ok(_) => return Ok(()),
+            Err(KqueueErrno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+// Port of the kevent syscall steps in erts/emulator/sys/common/erl_poll.c
+// (`concurrent_update_pollset`, `check_fd_events`), OTP-29.1.1.
+#[cfg(target_os = "macos")]
+fn kqueue_apply(
+    queue: &rustix::fd::OwnedFd,
+    changes: &[kqueue::Event],
+    result_capacity: usize,
+) -> io::Result<()> {
+    let mut results = Vec::with_capacity(result_capacity);
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    loop {
+        // SAFETY: changes contain descriptor IDs managed by check_io, and the result buffer has
+        // `result_capacity` writable slots. kqueue copies both lists during this nonblocking call.
+        match unsafe {
+            kqueue::kevent_timespec(
+                queue.as_fd(),
+                changes,
+                spare_capacity(&mut results),
+                Some(&timeout),
+            )
+        } {
+            Ok(_) => return Ok(()),
+            Err(KqueueErrno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Remove both filters after an unsuccessful add or modify.
+// Port of erts/emulator/sys/common/erl_poll.c (`concurrent_update_pollset` error cleanup), OTP-29.1.1.
+#[cfg(target_os = "macos")]
+fn kqueue_remove_after_error(queue: &rustix::fd::OwnedFd, fd: RawFd) {
+    use kqueue::{Event, EventFilter, EventFlags};
+
+    let changes = [
+        Event::new(
+            EventFilter::Write(fd),
+            EventFlags::DELETE | EventFlags::RECEIPT,
+            ptr::null_mut(),
+        ),
+        Event::new(
+            EventFilter::Read(fd),
+            EventFlags::DELETE | EventFlags::RECEIPT,
+            ptr::null_mut(),
+        ),
+    ];
+    let _ = kqueue_apply(queue, &changes, 2);
 }
 
 /// One descriptor's lazy-update state in the poll fallback set.

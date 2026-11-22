@@ -176,14 +176,16 @@ fn erts_psd_set_ptr(process_psd: &AtomicPtr<ErtsPSD>, ix: usize, data: *mut c_vo
 
 // Port of erts/emulator/beam/erl_process.c (`delete_process` PSD cleanup), OTP-29.1.1.
 pub(crate) fn destroy_psd(process_psd: &mut AtomicPtr<ErtsPSD>) {
-    let psd = process_psd.swap(std::ptr::null_mut(), Ordering::SeqCst);
+    // `psd = erts_atomic_read_nob(&p->psd)`: the process is being freed, so no other thread
+    // reaches the field and no read-modify-write is needed (`&mut` proves it).
+    let psd = std::mem::replace(process_psd.get_mut(), std::ptr::null_mut());
     if psd.is_null() {
         return;
     }
     // The PSD pointer slots below hold Box allocations created by their typed setters.
     unsafe fn drop_slot<T>(psd: *mut ErtsPSD, ix: usize) {
         // SAFETY: caller owns the unique PSD pointer and each slot is cleared exactly once.
-        let data = unsafe { (*psd).data[ix].swap(std::ptr::null_mut(), Ordering::AcqRel) };
+        let data = unsafe { std::mem::replace((*psd).data[ix].get_mut(), std::ptr::null_mut()) };
         if !data.is_null() {
             // SAFETY: this slot's setter installed the allocation as `Box<T>`.
             unsafe { drop(Box::from_raw(data.cast::<T>())) };
@@ -191,7 +193,7 @@ pub(crate) fn destroy_psd(process_psd: &mut AtomicPtr<ErtsPSD>) {
     }
     unsafe fn drop_arc_slot<T>(psd: *mut ErtsPSD, ix: usize) {
         // SAFETY: caller owns the unique PSD pointer and each slot is cleared exactly once.
-        let data = unsafe { (*psd).data[ix].swap(std::ptr::null_mut(), Ordering::AcqRel) };
+        let data = unsafe { std::mem::replace((*psd).data[ix].get_mut(), std::ptr::null_mut()) };
         if !data.is_null() {
             // SAFETY: this slot's setter transferred one strong `Arc<T>` reference into it.
             unsafe { drop(std::sync::Arc::from_raw(data.cast::<T>())) };

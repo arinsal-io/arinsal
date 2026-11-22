@@ -596,11 +596,9 @@ pub extern "C" fn handle_error(
     // Port of erts/emulator/beam/beam_common.c:509-515 (handle_error: throws that are not
     // caught are turned into 'nocatch' errors), OTP-29.1.1.
     if process.heap.abi.exc.freason & exc::EXF_THROWN != 0 && process.heap.abi.catches == 0 {
-        value = crate::native_helpers::halloc_tuple2(
-            process,
-            Term::atom(arinsal_term::atoms::NOCATCH),
-            value,
-        );
+        value = process
+            .heap
+            .halloc_tuple2(Term::atom(arinsal_term::atoms::NOCATCH), value);
         process.heap.abi.exc.freason = exc::EXC_ERROR;
     }
     // Port of erts/emulator/beam/beam_common.c:517-525 (handle_error: expand the error term,

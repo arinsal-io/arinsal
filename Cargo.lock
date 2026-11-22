@@ -477,7 +477,6 @@ dependencies = [
  "flate2",
  "libc",
  "memchr",
- "mio",
  "nix",
  "num-bigint",
  "num-traits",

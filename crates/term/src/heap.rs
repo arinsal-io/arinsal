@@ -645,6 +645,77 @@ pub fn cons_at(hp: *mut u64, car: Term, cdr: Term) -> Term {
     Term::from_ptr(hp, 1)
 }
 
+/// `TUPLE2(hp, a, b)`.
+// Port of erts/emulator/beam/erl_term.h (`TUPLE2`), OTP-29.1.1.
+#[inline(always)]
+pub fn tuple2_at(hp: *mut u64, a: Term, b: Term) -> Term {
+    store(hp, (2 << 6) | ARITY);
+    store(hp.wrapping_add(1), a.bits());
+    store(hp.wrapping_add(2), b.bits());
+    Term::from_ptr(hp, 2)
+}
+
+/// `TUPLE3(hp, a, b, c)`.
+// Port of erts/emulator/beam/erl_term.h (`TUPLE3`), OTP-29.1.1.
+#[inline(always)]
+pub fn tuple3_at(hp: *mut u64, a: Term, b: Term, c: Term) -> Term {
+    store(hp, (3 << 6) | ARITY);
+    store(hp.wrapping_add(1), a.bits());
+    store(hp.wrapping_add(2), b.bits());
+    store(hp.wrapping_add(3), c.bits());
+    Term::from_ptr(hp, 2)
+}
+
+/// `TUPLE4(hp, a, b, c, d)`.
+// Port of erts/emulator/beam/erl_term.h (`TUPLE4`), OTP-29.1.1.
+#[inline(always)]
+pub fn tuple4_at(hp: *mut u64, a: Term, b: Term, c: Term, d: Term) -> Term {
+    store(hp, (4 << 6) | ARITY);
+    store(hp.wrapping_add(1), a.bits());
+    store(hp.wrapping_add(2), b.bits());
+    store(hp.wrapping_add(3), c.bits());
+    store(hp.wrapping_add(4), d.bits());
+    Term::from_ptr(hp, 2)
+}
+
+/// Allocate and fill a positive bignum at an `HAlloc` destination.
+// Port of erts/emulator/beam/erl_term.h (`make_pos_bignum_header`) and
+// beam_common.c (`save_stacktrace`), OTP-29.1.1.
+#[inline(always)]
+pub fn pos_bignum_prefix_at<const N: usize>(hp: *mut u64, digits: usize, prefix: [u64; N]) -> Term {
+    store(hp, ((digits as u64) << 6) | POS_BIG);
+    for (index, value) in prefix.into_iter().enumerate() {
+        store(hp.wrapping_add(index + 1), value);
+    }
+    Term::from_ptr(hp, 2)
+}
+
+/// Allocate and fill a negative bignum at an `HAlloc` destination.
+// Port of erts/emulator/beam/erl_term.h (`make_neg_bignum_header`) and bif.c (`raise_3`),
+// OTP-29.1.1.
+#[inline(always)]
+pub fn neg_bignum_prefix_at<const N: usize>(hp: *mut u64, digits: usize, prefix: [u64; N]) -> Term {
+    store(hp, ((digits as u64) << 6) | NEG_BIG);
+    for (index, value) in prefix.into_iter().enumerate() {
+        store(hp.wrapping_add(index + 1), value);
+    }
+    Term::from_ptr(hp, 2)
+}
+
+/// `HRelease(c_p, hp_end, hp)`: return the unused tail of a process heap allocation.
+// Port of erts/emulator/beam/erl_vm.h:164-173 (`HRelease`) and erl_term.h:1500
+// (`erts_write_heap_filler`), OTP-29.1.1.
+#[inline(always)]
+pub fn release_halloc_tail(heap: &mut ProcessHeap, end: *mut u64, used: *mut u64) {
+    let words = (end as usize - used as usize) / std::mem::size_of::<u64>();
+    if words > 0 {
+        if HeapAlloc::release_needs_filler(heap, end, used) {
+            store(used, ((words as u64 - 1) << 6) | POS_BIG);
+        }
+        HeapAlloc::release(heap, end, used);
+    }
+}
+
 /// `heap_bits_size(num_bits)`.
 // Port of erts/emulator/beam/erl_bits.h:160-161 (heap_bits_size), OTP-29.1.1.
 #[inline(always)]
@@ -4526,10 +4597,11 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         Ok(Term::from_ptr(start, 2))
     }
 
-    /// Cons `{Module, Function, ArityOrArgs, Location}` onto `tail`.
+    /// Cons `{Module, Function, ArityOrArgs, Location}` onto `tail`, with `location_tail`
+    /// following any file and line entries.
     ///
-    /// Without `location` the location is `[]`. The whole frame, including its
-    /// list cell, is one allocation.
+    /// Without `location`, `location_tail` is the frame location. The frame and list cell are
+    /// one allocation.
     // Port of erts/emulator/beam/utils.c:3430 (`erts_build_mfa_item`) and
     // beam_common.c:1280 (`CONS` of that item), OTP-29.1.1.
     pub fn cons_mfa_frame(
@@ -4538,6 +4610,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         function: Term,
         arity_or_args: Term,
         location: Option<MfaLocation>,
+        location_tail: Term,
         tail: Term,
     ) -> Result<Term, TermError> {
         let words = if location.is_some() { 17 } else { 7 };
@@ -4554,7 +4627,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             store(hp.wrapping_add(2), line_term.bits());
             let line_tuple = Term::from_ptr(hp, 2);
             store(hp.wrapping_add(3), line_tuple.bits());
-            store(hp.wrapping_add(4), Term::NIL.bits());
+            store(hp.wrapping_add(4), location_tail.bits());
             let line_cons = Term::from_ptr(hp.wrapping_add(3), 1);
             store(hp.wrapping_add(5), (2 << 6) | ARITY);
             store(hp.wrapping_add(6), file_atom.bits());
@@ -4564,7 +4637,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             store(hp.wrapping_add(9), line_cons.bits());
             (Term::from_ptr(hp.wrapping_add(8), 1), 10)
         } else {
-            (Term::NIL, 0)
+            (location_tail, 0)
         };
         let (loc, at) = loc;
         store(hp.wrapping_add(at), (4 << 6) | ARITY);

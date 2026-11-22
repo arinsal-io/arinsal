@@ -98,7 +98,8 @@ pub use heap::{
     HeapReservationState, HeapTermSlot, LiteralArea, MfaLocation, NativeAbi, NifCallSaved,
     ProcessHeap, S_REDZONE, S_RESERVED, StackWord, TemporaryHeap, TemporaryHeapFactory,
     TemporaryTermBuffer, TermBuilder, Tuple3Chain, TupleBuilder, VecHeap, cons_at, flat_key_cmp,
-    heap_bits_size, pflags, write_heap_bitstring,
+    heap_bits_size, neg_bignum_prefix_at, pflags, pos_bignum_prefix_at, release_halloc_tail,
+    tuple2_at, tuple3_at, tuple4_at, write_heap_bitstring,
 };
 pub use identity::Identity;
 pub use internal_hash::{immediate_internal_hash, internal_hash, internal_salted_hash};

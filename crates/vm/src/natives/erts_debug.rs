@@ -2438,21 +2438,12 @@ pub(crate) fn internal_state_set(
             }
             // Port of erts/emulator/beam/erl_bif_info.c:4976-4996,5402-5412, OTP-29.1.1: a
             // timer callback that starts a zero timer callback from within a timer callback.
-            let done =
-                Message::copy_from(crate::atom_cache::put("multizero_timeout_in_timeout_done"))?;
-            ctx.start_timer_callback(
+            // erts passes the refc'd `Process *`; the pid reaches the same process or none.
+            arinsal_sched::erts_start_timer_callback::<Process>(
                 timeout.max(0) as u64,
-                Box::new(move |timers| {
-                    timers.start_timer_callback(
-                        0,
-                        Box::new(move |timers| {
-                            timers
-                                .start_timer_callback(0, Box::new(move |timers| timers.send(done)));
-                        }),
-                    );
-                }),
-            )
-            .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
+                test_multizero_timeout_in_timeout,
+                ctx.pid().data() as usize,
+            );
             return Ok(Term::atom(arinsal_term::atoms::OK));
         }
         Some("next_pid") | Some("next_port") => {
@@ -3215,3 +3206,32 @@ mod check_io_tests {
 struct EmptyMagicRef;
 // erl_bif_info.c: empty_magic_ref_destructor.
 arinsal_term::magic_payload!(EmptyMagicRef => empty_magic_ref_destructor);
+
+// Port of erts/emulator/beam/erl_bif_info.c:4976-4996 (test_multizero_timeout_in_timeout,
+// test_multizero_timeout_in_timeout2, test_multizero_timeout_in_timeout3), OTP-29.1.1.
+fn test_multizero_timeout_in_timeout(vproc: usize) {
+    arinsal_sched::erts_start_timer_callback::<Process>(
+        0,
+        test_multizero_timeout_in_timeout2,
+        vproc,
+    );
+}
+
+fn test_multizero_timeout_in_timeout2(vproc: usize) {
+    arinsal_sched::erts_start_timer_callback::<Process>(
+        0,
+        test_multizero_timeout_in_timeout3,
+        vproc,
+    );
+}
+
+fn test_multizero_timeout_in_timeout3(vproc: usize) {
+    let pid = arinsal_sched::Pid::from_data(vproc as u64);
+    let Ok(done) = Message::copy_from(crate::atom_cache::put("multizero_timeout_in_timeout_done"))
+    else {
+        return;
+    };
+    // erts_queue_message(proc, 0, mp, AM_multizero_timeout_in_timeout_done, am_system).
+    let _ =
+        arinsal_sched::native_send::<Message>(Term::atom(arinsal_term::atoms::SYSTEM), pid, done);
+}
