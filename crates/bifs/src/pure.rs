@@ -2,11 +2,9 @@
 
 use std::sync::Arc;
 
-use arinsal_term::{
-    BinaryRef, ExternalBinary, HeapAlloc, MagicBin, Node, Term, TermBuilder, TermKind,
-};
+use arinsal_term::{BinaryRef, ExternalBinary, HeapAlloc, MagicBin, Node, Term, TermKind};
 
-use crate::{BifError, Ctx};
+use crate::BifError;
 
 const BADARG: BifError = BifError::BADARG;
 
@@ -83,15 +81,6 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for Heap<'_, H> {
     fn supports_magic(&self) -> bool {
         self.0.supports_magic()
     }
-}
-
-pub(super) fn integer(ctx: &mut Ctx<'_>, value: usize) -> Result<Term, BifError> {
-    if let Some(small) = i64::try_from(value).ok().and_then(Term::small) {
-        return Ok(small);
-    }
-    TermBuilder::new(&mut Heap(&mut ctx.heap))
-        .int_from_i128(value as i128)
-        .map_err(|_| BifError::SystemLimit)
 }
 
 fn tuple_view(term: &Term) -> Result<arinsal_term::TupleRef<'_>, BifError> {
@@ -175,130 +164,6 @@ fn for_each_cons(
     } else {
         Ok(())
     }
-}
-
-/// Resume state of `erlang:phash2/1,2`.
-///
-/// Port of the trap state `trapping_make_hash2` hands back in
-/// erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1.
-pub struct Phash2Cont {
-    run: arinsal_term::Hash2Run,
-    range: Option<u64>,
-}
-
-/// Run `run` for the reductions left, then charge them.
-// Port of erts/emulator/beam/bif.c (phash2_1, phash2_2), OTP-29.1.1, over `trapping_make_hash2`.
-pub fn phash2_slice(ctx: &mut Ctx<'_>, cont: &mut Phash2Cont) -> Result<Option<Term>, BifError> {
-    let budget = ctx.reduction_budget();
-    let iterations = (budget != usize::MAX).then(|| {
-        i64::try_from(budget)
-            .unwrap_or(i64::MAX / arinsal_term::HASH2_ITERATIONS_PER_RED)
-            .saturating_mul(arinsal_term::HASH2_ITERATIONS_PER_RED)
-    });
-    match cont.run.run(iterations) {
-        arinsal_term::Hash2Progress::Yield => {
-            ctx.bump_all_reds();
-            Ok(None)
-        }
-        arinsal_term::Hash2Progress::Done { hash, used } => {
-            if iterations.is_some() {
-                ctx.charge_reductions(
-                    (used / arinsal_term::HASH2_ITERATIONS_PER_RED).max(0) as usize
-                );
-            }
-            let value = match cont.range {
-                None => u64::from(hash & ((1 << 27) - 1)),
-                Some(range) if range == 1_u64 << 32 => u64::from(hash),
-                Some(range) => u64::from(hash % range as u32),
-            };
-            Ok(Some(integer(ctx, value as usize)?))
-        }
-    }
-}
-
-/// Outcome of [`phash2_run_2`] and [`phash2_run_1_after_immediate_check`].
-pub enum Phash2Run {
-    /// The hash, and the reductions the walk used.
-    Done {
-        /// The `phash2` value (always a small on a 64-bit build).
-        value: Term,
-        /// `(max_iterations - iterations_until_trap) / ITERATIONS_PER_RED`.
-        reductions: u32,
-    },
-    /// The walk used up the process's reductions; the saved state to trap with.
-    More(Box<Phash2Cont>),
-}
-
-/// Run the `phash2/1` BIF after its direct entry checked the immediate cases.
-// Port of erts/emulator/beam/bif.c:5350-5360 (`phash2_1`), OTP-29.1.1.
-#[inline(always)]
-pub fn phash2_run_1_after_immediate_check(term: Term, fcalls: i32) -> Result<Phash2Run, BifError> {
-    let run = arinsal_term::Hash2Run::new_after_immediate_check(term);
-    phash2_run_initialized(run, None, fcalls, true)
-}
-
-/// Run the `phash2/2` BIF after validating its range argument.
-// Port of erts/emulator/beam/bif.c:5362-5389 (`phash2_2`), OTP-29.1.1.
-pub fn phash2_run_2(term: Term, range_term: Term, fcalls: i32) -> Result<Phash2Run, BifError> {
-    let range = phash2_range_arg(range_term)?;
-    phash2_run_initialized(
-        arinsal_term::Hash2Run::new(term),
-        Some(range),
-        fcalls,
-        false,
-    )
-}
-
-#[inline(always)]
-fn phash2_run_initialized(
-    mut run: arinsal_term::Hash2Run,
-    range: Option<u64>,
-    fcalls: i32,
-    immediate_checked: bool,
-) -> Result<Phash2Run, BifError> {
-    let iterations =
-        i64::from(fcalls.max(0)).saturating_mul(arinsal_term::HASH2_ITERATIONS_PER_RED);
-    let progress = if immediate_checked {
-        run.run_after_immediate_check(Some(iterations))
-    } else {
-        run.run(Some(iterations))
-    };
-    Ok(match progress {
-        arinsal_term::Hash2Progress::Done { hash, used } => {
-            let value = match range {
-                None => u64::from(hash & ((1 << 27) - 1)),
-                Some(range) if range == 1_u64 << 32 => u64::from(hash),
-                Some(range) => u64::from(hash % range as u32),
-            };
-            Phash2Run::Done {
-                value: Term::small(value as i64).ok_or(BifError::SystemLimit)?,
-                reductions: (used / arinsal_term::HASH2_ITERATIONS_PER_RED).max(0) as u32,
-            }
-        }
-        arinsal_term::Hash2Progress::Yield => Phash2Run::More(Box::new(Phash2Cont { run, range })),
-    })
-}
-
-/// The range argument of `phash2/2`.
-pub fn phash2_range_arg(term: Term) -> Result<u64, BifError> {
-    let range: u64 = term
-        .as_small()
-        .ok_or(BADARG)?
-        .try_into()
-        .map_err(|_| BADARG)?;
-    if range == 0 || range > (1_u64 << 32) {
-        return Err(BADARG);
-    }
-    Ok(range)
-}
-
-/// Return `phash2/1` immediately for the atom and small-integer cases.
-// Port of erts/emulator/beam/erl_term_hashing.c:974-980 (`make_hash2_helper`) and
-// erts/emulator/beam/bif.c:5350-5360 (`phash2_1`), OTP-29.1.1.
-#[inline(always)]
-pub fn phash2_immediate_1(term: Term) -> Option<Term> {
-    let hash = arinsal_term::hash2_immediate(term)?;
-    Some(Term::small(i64::from(hash & ((1 << 27) - 1))).expect("27-bit phash2 is a small"))
 }
 
 /// Copy a byte-aligned binary's significant bytes for a VM continuation.

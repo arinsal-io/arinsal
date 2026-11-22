@@ -1,4 +1,6 @@
 //! Virtual reductions end a slice but are not work: no scheduler counter sees them.
+pub mod common;
+use similar_asserts::assert_eq;
 // Port of erts/emulator/beam/erl_process.c:9678 (`reds = actual_reds = calls -
 // esdp->virtual_reds`) and erl_process.h:529 (ERTS_PROC_REDUCTIONS_EXECUTED), OTP-29.1.1.
 

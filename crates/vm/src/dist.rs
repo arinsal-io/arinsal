@@ -1278,7 +1278,10 @@ fn remote_proxy(handle: u64, remote: crate::monitor_link::ExternalPid) -> Result
 
 /// Resolve a scheduler proxy to the external PID used in a remote DOWN tuple.
 // Port of erts/emulator/beam/dist.c:2689-2716 (DOP_MONITOR_P_EXIT), OTP-29.1.1.
-pub(crate) fn remote_pid_term(process: &mut Process, proxy: Pid) -> Result<Option<Term>, VmError> {
+pub(crate) fn remote_pid_term<H: arinsal_term::HeapAlloc>(
+    heap: &mut H,
+    proxy: Pid,
+) -> Result<Option<Term>, VmError> {
     if !may_be_proxy() {
         return Ok(None);
     }
@@ -1291,7 +1294,7 @@ pub(crate) fn remote_pid_term(process: &mut Process, proxy: Pid) -> Result<Optio
             .find_map(|entry| entry.dist.as_ref()?.proxy_to_remote.get(&proxy).cloned())
     };
     remote
-        .map(|pid| from_owned(&pid, &mut process.heap).map_err(|_| badarg()))
+        .map(|pid| from_owned(&pid, heap).map_err(|_| badarg()))
         .transpose()
 }
 

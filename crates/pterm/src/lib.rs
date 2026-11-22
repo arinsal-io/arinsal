@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use arinsal_bifs::{BifError, BifFn, Ctx};
 use arinsal_term::{
@@ -18,7 +18,7 @@ use arinsal_term::{
 #[cfg(test)]
 use crossbeam_epoch::pin;
 
-static GLOBAL: LazyLock<Store> = LazyLock::new(Store::new);
+static GLOBAL: OnceLock<Store> = OnceLock::new();
 
 fn literal_trace() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
@@ -27,7 +27,15 @@ fn literal_trace() -> bool {
 
 /// The persistent-term table of the node: one per OS process, as in erts.
 pub fn global_store() -> &'static Store {
-    &GLOBAL
+    GLOBAL.get_or_init(Store::new)
+}
+
+/// Initialize the node's persistent-term store with its normal scheduler count.
+// Port of erts/emulator/beam/beam_bif_load.c (init_release_literal_areas), OTP-29.1.1.
+pub fn init_global_store(schedulers: usize) -> &'static Store {
+    let store = GLOBAL.get_or_init(|| Store::new_with_schedulers(schedulers));
+    assert_eq!(store.block_counters.len(), schedulers);
+    store
 }
 
 /// A stable table view held across a yielding `persistent_term:get/0` call.
@@ -191,32 +199,58 @@ impl RetiredStorage {
     }
 }
 struct Writer {
-    /// `release_literal_areas.block_ix` and its counters.
-    block_ix: usize,
-    block: [usize; 2],
-    /// The area waiting for the counters of its block index (`block_area`).
-    held: Option<HeldArea>,
-    /// The collector pid data waiting for the held area's counter to drain.
-    waiter: Option<u64>,
+    /// `release_literal_areas.block_state`.
+    block_state: RlaBlockState,
+    /// `release_literal_areas.wait_sched_ix`.
+    wait_sched_ix: usize,
+    /// `release_literal_areas.block_area`.
+    block_area: Option<Arc<ActiveArea>>,
     next_area: u64,
     retired: HashMap<u64, Pending>,
     retired_order: VecDeque<u64>,
 }
-struct HeldArea {
-    area: Arc<ActiveArea>,
-    ix: usize,
+/// Cache-line-separated `release_literal_areas.bc[sched_ix].u.block`.
+// Port of erts/emulator/beam/beam_bif_load.c (ErtsAlignedReleaseLiteralAreaBlockCounters), OTP-29.1.1.
+#[repr(align(64))]
+struct AlignedReleaseLiteralAreaBlockCounters {
+    counter: [AtomicUsize; 2],
 }
 
-/// A hold on the release of literal areas (`erts_block_release_literal_area` result).
-#[derive(Debug)]
-pub struct RlaBlock(usize);
+impl AlignedReleaseLiteralAreaBlockCounters {
+    fn new() -> Self {
+        Self {
+            // init_release_literal_areas gives the collector one increment in each counter.
+            counter: [AtomicUsize::new(1), AtomicUsize::new(1)],
+        }
+    }
+}
 
-/// Result of [`Store::collector_switch`].
+/// `ErtsReleaseLiteralAreaBlockState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RlaBlockState {
+    None,
+    SwitchedIx,
+    Waiting,
+}
+
+/// The scheduler and block index returned by `erts_block_release_literal_area`.
+#[derive(Debug)]
+pub struct RlaBlock(u32);
+
+const RLA_BLOCK_MAGIC: u32 = 0xfed0_0000;
+const RLA_BLOCK_MAGIC_MASK: u32 = 0xfff0_0000;
+
+/// Result of one pass through `erts_literal_area_collector_release_area_switch_0`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RlaSwitch {
-    /// The switch finished; `true` when a new area is active.
-    Switched(bool),
-    /// The old area is still blocked; the collector is woken by `unblock_release`.
+    /// `publish_new_info`: schedule `rla_resume` after thread progress and suspend the collector.
+    Publish {
+        /// A new area is active for the collector to handle.
+        new_area: bool,
+    },
+    /// `BIF_RET(am_false)`: no old or new area remains.
+    Done,
+    /// `BIF_TRAP1(wait_release_literal_area_switch, copy_literals)`.
     Wait,
 }
 
@@ -238,6 +272,10 @@ pub struct Store {
     /// Tables replaced by `publish`, freed by [`Store::reclaim_old_tables`].
     old_tables: Mutex<Vec<usize>>,
     writer: Mutex<Writer>,
+    /// `release_literal_areas.bc`: one aligned counter pair per normal scheduler.
+    block_counters: Box<[AlignedReleaseLiteralAreaBlockCounters]>,
+    /// `release_literal_areas.block_ix`, read by schedulers without the collector lock.
+    block_ix: std::sync::atomic::AtomicUsize,
     active_area: RwLock<Option<Arc<ActiveArea>>>,
     /// Set before `active_area` becomes `Some`, cleared after it becomes `None`.
     /// Exit skips the lock when no literal release is in progress
@@ -260,18 +298,27 @@ impl Store {
     }
     /// Create an empty store.
     pub fn new() -> Self {
+        Self::new_with_schedulers(1)
+    }
+
+    /// Create an empty store with one release-counter pair per normal scheduler.
+    pub fn new_with_schedulers(schedulers: usize) -> Self {
+        assert!(schedulers > 0);
         Self {
             table: AtomicPtr::new(Box::into_raw(Box::new(Table::new()))),
             old_tables: Mutex::new(Vec::new()),
             writer: Mutex::new(Writer {
-                block_ix: 0,
-                block: [0; 2],
-                held: None,
-                waiter: None,
+                block_state: RlaBlockState::None,
+                wait_sched_ix: 0,
+                block_area: None,
                 next_area: 1,
                 retired: HashMap::new(),
                 retired_order: VecDeque::new(),
             }),
+            block_counters: (0..schedulers)
+                .map(|_| AlignedReleaseLiteralAreaBlockCounters::new())
+                .collect(),
+            block_ix: std::sync::atomic::AtomicUsize::new(0),
             active_area: RwLock::new(None),
             active_set: AtomicBool::new(false),
             retired_len: AtomicUsize::new(0),
@@ -520,118 +567,123 @@ impl Store {
             term: Arc::clone(&table.term),
         }
     }
-    /// Release the area the collector finished, if any, and activate the next queued one;
-    /// `false` when no area is left.
-    ///
-    /// Port of erts/emulator/beam/beam_bif_load.c (erts_literal_area_collector_release_area_switch_0
-    /// and rla_switch_area), OTP-29.1.1: the collector calls this again only after every process
-    /// answered its copy request, so the previous area has no references left. The caller waits
-    /// for thread progress around the switch.
-    pub fn collector_switch_area(&self) -> bool {
-        matches!(self.collector_switch(0), RlaSwitch::Switched(true))
-    }
-
-    /// The switch of `erts_literal_area_collector_release_area_switch_0` with its block
-    /// counters; `collector` is the collector's pid data, woken by [`Store::unblock_release`]
-    /// when [`RlaSwitch::Wait`] was returned.
-    // Port of erts/emulator/beam/beam_bif_load.c (erts_literal_area_collector_release_area_switch_0),
-    // OTP-29.1.1, with one global counter pair instead of one pair per scheduler.
-    pub fn collector_switch(&self, collector: u64) -> RlaSwitch {
+    /// Advance `erts_literal_area_collector_release_area_switch_0` to its next yield, trap, or
+    /// return. The caller performs the thread-progress and process-trap actions for the result.
+    // Port of erts/emulator/beam/beam_bif_load.c:1794-1952
+    // (erts_literal_area_collector_release_area_switch_0), OTP-29.1.1.
+    pub fn collector_switch(&self) -> RlaSwitch {
         let mut writer = self.lock_writer();
-        if let Some(held) = writer.held.as_ref() {
-            // ERTS_RLA_BLOCK_STATE_SWITCHED_IX / WAITING: counters of the old index.
-            if writer.block[held.ix] != 0 {
-                writer.waiter = Some(collector);
+        loop {
+            let (wait_ix, first_sched_ix) = match writer.block_state {
+                RlaBlockState::None => {
+                    let old_area = self
+                        .active_area
+                        .write()
+                        .expect("active literal area poisoned")
+                        .take();
+                    self.active_set.store(false, Ordering::Release);
+                    let new_area = self.rla_switch_area(&mut writer);
+                    let had_old_area = old_area.is_some();
+                    if let Some(old_area) = old_area {
+                        let block_ix = self.block_ix.load(Ordering::Relaxed);
+                        self.block_ix.store(1 - block_ix, Ordering::Relaxed);
+                        writer.block_state = RlaBlockState::SwitchedIx;
+                        debug_assert!(writer.block_area.is_none());
+                        writer.block_area = Some(old_area);
+                    }
+                    if !had_old_area && !new_area {
+                        return RlaSwitch::Done;
+                    }
+                    return RlaSwitch::Publish { new_area };
+                }
+                RlaBlockState::SwitchedIx => (1 - self.block_ix.load(Ordering::Relaxed), 0),
+                RlaBlockState::Waiting => {
+                    let wait_ix = 1 - self.block_ix.load(Ordering::Relaxed);
+                    let sched_ix = writer.wait_sched_ix;
+                    // Restore the collector's increment before retrying the old-index scan.
+                    self.block_counters[sched_ix].counter[wait_ix].fetch_add(1, Ordering::Relaxed);
+                    (wait_ix, sched_ix)
+                }
+            };
+
+            for sched_ix in 0..first_sched_ix {
+                debug_assert_eq!(
+                    self.block_counters[sched_ix].counter[wait_ix].load(Ordering::Relaxed),
+                    1
+                );
+            }
+            for sched_ix in first_sched_ix..self.block_counters.len() {
+                let counter = &self.block_counters[sched_ix].counter[wait_ix];
+                let block_count = counter.load(Ordering::Acquire);
+                debug_assert!(block_count >= 1);
+                if block_count == 1 {
+                    continue;
+                }
+                let block_count = counter.fetch_sub(1, Ordering::Acquire) - 1;
+                if block_count == 0 {
+                    // The collector removed its own increment; restore it before continuing.
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+
+                writer.wait_sched_ix = sched_ix;
+                writer.block_state = RlaBlockState::Waiting;
                 if literal_trace() {
-                    eprintln!("literal_wait held");
+                    eprintln!("literal_wait sched={sched_ix} ix={wait_ix} count={block_count}");
                 }
                 let idle = self
                     .active_area
                     .read()
                     .expect("active literal area poisoned")
                     .is_none();
-                // A new area showing up is worked on while the old one waits.
-                return if idle && self.activate_next(&mut writer) {
-                    RlaSwitch::Switched(true)
-                } else {
-                    RlaSwitch::Wait
-                };
-            }
-            let held = writer.held.take().expect("held area");
-            writer.waiter = None;
-            self.free_area(&mut writer, &held.area);
-        }
-        let previous = self
-            .active_area
-            .write()
-            .expect("active literal area poisoned")
-            .take();
-        if let Some(active) = previous {
-            self.active_set.store(false, Ordering::Release);
-            let ix = writer.block_ix;
-            if writer.block[ix] == 0 {
-                self.free_area(&mut writer, &active);
-            } else {
-                // Switch the block index: processes blocking from now on belong to the
-                // next area; the old area is released when the old index drains.
-                if writer.retired_order.front() == Some(&active.id) {
-                    writer.retired_order.pop_front();
+                // A newly queued area is handled before the old block area is released.
+                if idle && self.rla_switch_area(&mut writer) {
+                    return RlaSwitch::Publish { new_area: true };
                 }
-                writer.block_ix = 1 - ix;
-                writer.held = Some(HeldArea { area: active, ix });
-                if self.activate_next(&mut writer) {
-                    return RlaSwitch::Switched(true);
-                }
-                writer.waiter = Some(collector);
                 return RlaSwitch::Wait;
             }
+
+            writer.block_state = RlaBlockState::None;
+            let block_area = writer.block_area.take().expect("block_area while switched");
+            self.free_area(&mut writer, &block_area);
+            #[cfg(debug_assertions)]
+            for counters in &self.block_counters {
+                debug_assert_eq!(counters.counter[wait_ix].load(Ordering::Relaxed), 1);
+            }
         }
-        RlaSwitch::Switched(self.activate_next(&mut writer))
-    }
-
-    /// Whether the collector still waits for blockers of the held area (`wait_ix` counters).
-    pub fn release_blocked(&self) -> bool {
-        let writer = self.lock_writer();
-        writer
-            .held
-            .as_ref()
-            .is_some_and(|held| writer.block[held.ix] != 0)
-    }
-
-    /// Take the registered collector wakeup; `Some` means the caller must resume it.
-    pub fn take_release_waiter(&self) -> Option<u64> {
-        self.lock_writer().waiter.take()
     }
 
     /// Block the release of literal areas until [`Store::unblock_release`].
     // Port of erts/emulator/beam/beam_bif_load.c (erts_block_release_literal_area), OTP-29.1.1.
-    pub fn block_release(&self) -> RlaBlock {
-        let mut writer = self.lock_writer();
-        let ix = writer.block_ix;
-        writer.block[ix] += 1;
+    pub fn block_release(&self, sched_ix: usize) -> RlaBlock {
+        debug_assert!(sched_ix < self.block_counters.len());
+        debug_assert!(sched_ix <= u16::MAX as usize);
+        let block_ix = self.block_ix.load(Ordering::Relaxed);
+        debug_assert!(block_ix < 2);
+        let counter = &self.block_counters[sched_ix].counter[block_ix];
+        let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
         if literal_trace() {
-            eprintln!("literal_block ix={ix} count={}", writer.block[ix]);
+            eprintln!("literal_block sched={sched_ix} ix={block_ix} count={count}");
         }
-        RlaBlock(ix)
+        RlaBlock(RLA_BLOCK_MAGIC | ((block_ix as u32) << 16) | sched_ix as u32)
     }
 
-    /// Undo [`Store::block_release`]; returns the collector pid data to resume when the last
-    /// blocker of the area it waits for is gone.
+    /// Undo [`Store::block_release`]; `true` when the counter reached zero and the collector
+    /// must be woken with `copy_literals`.
     // Port of erts/emulator/beam/beam_bif_load.c (erts_unblock_release_literal_area), OTP-29.1.1.
-    pub fn unblock_release(&self, block: RlaBlock) -> Option<u64> {
-        let mut writer = self.lock_writer();
-        writer.block[block.0] -= 1;
+    pub fn unblock_release(&self, block: RlaBlock) -> bool {
+        debug_assert_eq!(block.0 & RLA_BLOCK_MAGIC_MASK, RLA_BLOCK_MAGIC);
+        let block_ix = ((block.0 >> 16) & 0xf) as usize;
+        let sched_ix = (block.0 & 0xffff) as usize;
+        debug_assert!(block_ix < 2);
+        let counter = &self.block_counters[sched_ix].counter[block_ix];
+        let previous = counter.fetch_sub(1, Ordering::Release);
+        debug_assert!(previous > 0);
+        let count = previous - 1;
         if literal_trace() {
-            eprintln!(
-                "literal_unblock ix={} count={} waiter={:?}",
-                block.0, writer.block[block.0], writer.waiter
-            );
+            eprintln!("literal_unblock sched={sched_ix} ix={block_ix} count={count}");
         }
-        if writer.block[block.0] == 0 && writer.held.as_ref().is_some_and(|held| held.ix == block.0)
-        {
-            return writer.waiter.take();
-        }
-        None
+        count == 0
     }
 
     fn free_area(&self, writer: &mut Writer, active: &ActiveArea) {
@@ -646,14 +698,10 @@ impl Store {
         self.note_area_freed();
     }
 
-    /// `rla_switch_area`: make the next queued area the one processes copy.
-    fn activate_next(&self, writer: &mut Writer) -> bool {
-        loop {
-            let Some(id) = writer.retired_order.front().copied() else {
-                return false;
-            };
+    /// `rla_switch_area`: remove the next queued area and make it the one processes copy.
+    fn rla_switch_area(&self, writer: &mut Writer) -> bool {
+        while let Some(id) = writer.retired_order.pop_front() {
             let Some(area) = writer.retired.get(&id).map(|pending| pending.area.clone()) else {
-                writer.retired_order.pop_front();
                 continue;
             };
             let active = Arc::new(ActiveArea {
@@ -661,8 +709,7 @@ impl Store {
                 pointer_ranges: Arc::from(area.pointer_ranges()),
                 area,
             });
-            // Port of erts/emulator/beam/beam_bif_load.c (rla_switch_area): literal-aware copies
-            // now copy this area instead of sharing it.
+            // `ERTS_SET_COPY_LITERAL_AREA`: literal-aware copies now copy this area.
             arinsal_term::set_literal_purge_area(&active.pointer_ranges, true);
             self.active_set.store(true, Ordering::Release);
             *self
@@ -674,6 +721,7 @@ impl Store {
             }
             return true;
         }
+        false
     }
     fn note_area_freed(&self) {
         self.retired_len.fetch_sub(1, Ordering::AcqRel);
@@ -933,28 +981,28 @@ fn erase_all_in(store: &Store, _: &mut Ctx<'_>, _: &[Term]) -> Result<Term, BifE
     Ok(Term::atom(arinsal_term::atoms::TRUE))
 }
 fn put(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    put_in(&GLOBAL, ctx, args)
+    put_in(global_store(), ctx, args)
 }
 fn put_new(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    put_new_in(&GLOBAL, ctx, args)
+    put_new_in(global_store(), ctx, args)
 }
 fn get_one(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    get_one_in(&GLOBAL, ctx, args)
+    get_one_in(global_store(), ctx, args)
 }
 fn get_two(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    get_two_in(&GLOBAL, ctx, args)
+    get_two_in(global_store(), ctx, args)
 }
 fn erase(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    erase_in(&GLOBAL, ctx, args)
+    erase_in(global_store(), ctx, args)
 }
 fn info(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    info_in(&GLOBAL, ctx, args)
+    info_in(global_store(), ctx, args)
 }
 fn get_all(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    get_all_in(&GLOBAL, ctx, args)
+    get_all_in(global_store(), ctx, args)
 }
 fn erase_all(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    erase_all_in(&GLOBAL, ctx, args)
+    erase_all_in(global_store(), ctx, args)
 }
 /// A persistent-term BIF that operates on a given node's store.
 pub type StoreBif = fn(&Store, &mut Ctx<'_>, &[Term]) -> Result<Term, BifError>;
@@ -1007,24 +1055,34 @@ mod tests {
             .tuple(&[Term::small(23).unwrap()])
             .unwrap();
         store.retire_module_area(Arc::new(area));
-        assert_eq!(store.retired_count(), 2);
+        similar_asserts::assert_eq!(store.retired_count(), 2);
 
-        assert!(store.collector_switch_area());
+        similar_asserts::assert_eq!(
+            store.collector_switch(),
+            RlaSwitch::Publish { new_area: true }
+        );
         let first = store.collector_area().unwrap();
         assert!(store.collector_area_complete());
         assert!(store.retired_area(first).is_some());
         assert!(store.acknowledge_copied(first, 0));
-        assert!(store.collector_switch_area());
+        similar_asserts::assert_eq!(
+            store.collector_switch(),
+            RlaSwitch::Publish { new_area: true }
+        );
         let second = store.collector_area().unwrap();
-        assert_ne!(first, second);
+        similar_asserts::assert_eq!(first == second, false);
         assert!(store.retired_area(first).is_none());
         assert!(!store.acknowledge_copied(first, 0));
         assert!(store.retired_area(second).unwrap().contains(literal));
         assert!(store.has_retired());
-        assert!(!store.collector_switch_area());
+        similar_asserts::assert_eq!(
+            store.collector_switch(),
+            RlaSwitch::Publish { new_area: false }
+        );
+        similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Done);
         assert!(!store.has_retired());
         assert!(!store.collector_area_complete());
-        assert_eq!(store.freed_literal_areas(), 2);
+        similar_asserts::assert_eq!(store.freed_literal_areas(), 2);
     }
 
     #[test]
@@ -1034,7 +1092,7 @@ mod tests {
         store.put(key, Term::small(5).unwrap()).unwrap();
         assert!(store.erase(key));
         assert!(!store.has_retired());
-        assert!(!store.collector_switch_area());
+        similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Done);
     }
 
     #[test]
@@ -1057,7 +1115,10 @@ mod tests {
         let value = TermBuilder::new(&mut heap).tuple(&[key]).unwrap();
         store.put(key, value).unwrap();
         store.put(key, Term::small(2).unwrap()).unwrap();
-        assert!(store.collector_switch_area());
+        similar_asserts::assert_eq!(
+            store.collector_switch(),
+            RlaSwitch::Publish { new_area: true }
+        );
         let weak = {
             let writer = store.writer.lock().unwrap();
             let (_, pending) = writer.retired.iter().next().unwrap();
@@ -1067,7 +1128,11 @@ mod tests {
             Arc::downgrade(stored)
         };
         assert!(weak.upgrade().is_some());
-        assert!(!store.collector_switch_area());
+        similar_asserts::assert_eq!(
+            store.collector_switch(),
+            RlaSwitch::Publish { new_area: false }
+        );
+        similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Done);
         // The replaced table still owns an `Arc` of the retired area until thread
         // progress frees it. This test has no concurrent reader, so reclaim here.
         store.reclaim_old_tables();

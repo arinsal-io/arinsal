@@ -567,7 +567,7 @@ mod tests {
                                 seen_done = shared.holder_done.load(Ordering::SeqCst);
                                 target.erts_change_tracee(1 << 3, |refs| {
                                     refs.push(crate::ErtsTracerRef {
-                                        session: 0,
+                                        session: std::sync::Arc::new(0u64),
                                         flags: 0x105,
                                         tracer: Default::default(),
                                     })

@@ -1419,9 +1419,6 @@ pub(crate) struct SliceWork {
     /// yielded before finishing, with the trace actions its return events still need.
     /// Receive-timeout pause of the active suspends (erts `common.timer` as `ErtsPausedProcTimer`).
     pub(crate) timer_pause: Option<crate::process::TimerPause>,
-    /// When the dirty CPU scheduler picked the process (`start_time` of
-    /// erts_dirty_process_main); the time until it schedules again is the charge.
-    pub(crate) dirty_pickup: Option<std::time::Instant>,
 }
 
 /// Read access to the slice work through the cold part; writes go through
@@ -1442,7 +1439,6 @@ impl SliceWork {
             || self.profile_active
             || self.dirty_exited
             || self.rla_block.is_some()
-            || self.dirty_pickup.is_some()
     }
 }
 
@@ -1459,9 +1455,8 @@ pub(crate) struct ProcessCold {
     pub(crate) max_heap: crate::process::MaxHeap,
     /// Shared copy of `dirty_exited` for a dirty job running without the process.
     pub(crate) dirty_exit_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// `static_flags & ERTS_STC_FLG_SHADOW_PROC` and `next` of a dirty shadow process; `None`
-    /// on every real process.
-    pub(crate) dirty_shadow: Option<crate::erl_nfunc_sched::ShadowNext>,
+    /// `next` of a dirty shadow process (`None` on a real process).
+    pub(crate) next: Option<crate::raw::dirty_shadow::ProcessLink>,
     /// The traced function (by pc), actions and return value of a native trace frame whose
     /// return events the executor emits.
     #[cfg(target_arch = "aarch64")]

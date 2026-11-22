@@ -2,6 +2,8 @@ use arinsal_sched::{
     Config, ErtsThrPrgrLaterOp, Event, Payload, Pid, Scheduler, Signal, Task,
     erts_schedule_thr_prgr_later_cleanup_op_current,
 };
+use similar_asserts::assert_eq;
+pub mod common;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -603,7 +605,7 @@ fn pid_generation() {
     assert!(!sched.lookup(first));
     let second = sched.spawn(Exit { id: 0 }).unwrap();
     // erts hands out the next free-ring data, not the slot just released.
-    assert_ne!(first, second);
+    assert_eq!(first == second, false);
     assert_eq!(Pid::from_term(second.to_term().unwrap()), Some(second));
 }
 
@@ -618,9 +620,7 @@ fn timer_firing() {
     let pid = sched.spawn(CountTask(counter.clone(), 0)).unwrap();
     let cancelled = sched.start_timer(pid, 60_000, ()).unwrap();
     let (reply, answer) = std::sync::mpsc::channel();
-    sched.cancel_timer_async(cancelled, move |remaining| {
-        let _ = reply.send(remaining);
-    });
+    sched.cancel_timer_async(cancelled, reply);
     let remaining = answer.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(matches!(remaining, Some(ms) if ms <= 60_000));
     sched.start_timer(pid, 10, ()).unwrap();

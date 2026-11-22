@@ -3,7 +3,9 @@
 //! (`+sfwi`, erl_process.c `runq_supervisor`), which is off by default: then the work waits
 //! until the call returns. With the supervisor on, an idle scheduler takes the work over
 //! (`wake_scheduler_on_empty_runq`, `try_steal_task`).
+pub mod common;
 use arinsal_sched::{Config, Priority, Scheduler, Task};
+use similar_asserts::assert_eq;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};

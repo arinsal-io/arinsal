@@ -1,4 +1,6 @@
 //! Exhaustive sequentially consistent interleavings of the two wake handoffs.
+pub mod common;
+use similar_asserts::assert_eq;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProcessState {

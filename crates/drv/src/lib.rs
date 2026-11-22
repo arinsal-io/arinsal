@@ -627,11 +627,11 @@ pub trait PortHost: Send + Sync {
         term: &arinsal_etf::OwnedTerm,
         trace: bool,
     ) -> bool;
-    /// Start a port timer on the scheduler timer wheel (`erts_set_port_timer`): `expired`
-    /// runs on the wheel's scheduler. The result is an opaque handle for
+    /// Start a port timer on the scheduler timer wheel (`erts_set_port_timer`): the retained
+    /// port header and `epoch` identify the receiver. The result is an opaque handle for
     /// [`PortHost::cancel_port_timer`]; `None` when the host has no scheduler timers, which
     /// leaves the driver crate's own timer thread to do it.
-    fn start_port_timer(&self, _ms: u64, _expired: Box<dyn FnOnce() + Send>) -> Option<u64> {
+    fn start_port_timer(&self, _ms: u64, _request: PortTimerRequest) -> Option<u64> {
         None
     }
     /// Cancel a timer started by [`PortHost::start_port_timer`].
@@ -785,6 +785,26 @@ impl PortRef {
     /// A reference that does not keep the port alive.
     pub fn downgrade(&self) -> WeakPortRef {
         WeakPortRef(Arc::downgrade(&self.0))
+    }
+}
+
+/// The port header and timeout generation transferred to a scheduler timer.
+///
+/// The strong owner has the same lifetime role as `erts_port_inc_refc` on `Port *`.
+pub struct PortTimerRequest {
+    port: *mut (),
+    epoch: u64,
+    owner: PortRef,
+}
+
+impl PortTimerRequest {
+    pub(crate) fn new(port: *mut (), epoch: u64, owner: PortRef) -> Self {
+        Self { port, epoch, owner }
+    }
+
+    /// Transfer the port header, timer generation, and owning reference to the scheduler.
+    pub fn into_parts(self) -> (*mut (), u64, PortRef) {
+        (self.port, self.epoch, self.owner)
     }
 }
 

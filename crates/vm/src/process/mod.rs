@@ -17,7 +17,7 @@ use arinsal_term::{
     copy_term_preserving_sharing_with_cache, global_atoms, size_object,
 };
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 mod executor;
 mod executor_after_native;
@@ -37,7 +37,9 @@ mod runtime;
 mod schedule;
 mod send;
 mod sig_queue;
-pub(crate) use sig_queue::FlushSignals;
+pub(crate) use sig_queue::{
+    FlushSignals, erts_proc_sig_new_unlink_id, erts_proc_sig_send_rpc_request,
+};
 mod spawn_eval;
 pub(crate) use self::spawn_eval::eval_carrier_args;
 
@@ -123,14 +125,3 @@ const _: () = assert!(std::mem::offset_of!(arinsal_term::ProcessHeap, abi) == 0)
 
 /// Port of erts/emulator/beam/erl_vm.h:53 (CONTEXT_REDS), OTP-29.1.1.
 pub(crate) const CONTEXT_REDS: i32 = 4000;
-
-/// Port of erts/emulator/beam/erl_process.h (erts_time2reds), OTP-29.1.1: the reductions
-/// charged for `elapsed` on a dirty CPU scheduler. At least one, else four per whole
-/// microsecond (`(CONTEXT_REDS - 1) / 1000 + 1`).
-pub(crate) fn erts_time2reds(elapsed: std::time::Duration) -> u64 {
-    let microseconds = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-    if microseconds == 0 {
-        return 1;
-    }
-    microseconds.saturating_mul(((CONTEXT_REDS - 1) / 1000 + 1) as u64)
-}

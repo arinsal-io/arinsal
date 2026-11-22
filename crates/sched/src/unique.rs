@@ -66,7 +66,7 @@ impl SchedRefUnique {
         set_ref_numbers(self.thr_id.get(), value)
     }
 
-    fn bump_unique(&self, positive: bool) -> i128 {
+    pub(super) fn bump_unique(&self, positive: bool) -> i128 {
         let value = self.unique_n.get();
         self.unique_n.set(value.wrapping_add(1));
         combine_unique(

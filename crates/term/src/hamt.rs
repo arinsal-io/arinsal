@@ -133,6 +133,12 @@ impl PairIter {
         result.push_root(map);
         result
     }
+    fn root_children_at(map: Term, skipped: usize) -> Self {
+        let mut result = Self::root_children(map);
+        let index_slot = result.nodes.len() - 2;
+        result.nodes[index_slot] += skipped as u64;
+        result
+    }
     fn push_root(&mut self, node: Term) {
         let header = node.header().unwrap();
         let first = iterator_child_start(header);
@@ -265,13 +271,14 @@ impl Iterator for HashNodeChildren {
     }
 }
 
-/// Return a non-allocating iterator over a HAMT node's direct children.
-pub(crate) fn hash_node_children(node: Term) -> Option<HashNodeChildren> {
+/// Resume the direct-child iterator after `skipped` children.
+pub(crate) fn hash_node_children_at(node: Term, skipped: usize) -> Option<HashNodeChildren> {
     let is_map_node = node.is_hashmap();
     let is_collision = node
         .header()
         .is_some_and(|header| header & 63 == crate::ARITY);
-    (is_map_node || is_collision).then(|| HashNodeChildren(PairIter::root_children(node)))
+    (is_map_node || is_collision)
+        .then(|| HashNodeChildren(PairIter::root_children_at(node, skipped)))
 }
 
 /// Return the stored flatmap keys in their tuple order.

@@ -371,7 +371,7 @@ impl Runtime {
     /// [`Runtime::erts_init_scheduling`].
     // Port of erts/emulator/beam/erl_init.c:248 (erl_init: erts_init_process, erts_ptab_init,
     // init_register_table, init_db, erts_init_io, erts_init_bif), OTP-29.1.1.
-    pub(crate) fn erl_init_tables() -> &'static Runtime {
+    pub(crate) fn erl_init_tables(schedulers: usize) -> &'static Runtime {
         let code = Arc::clone(crate::code_ix::global());
         crate::bif_table::init_trap_exports();
         crate::bif_traps::init_bif_c_trap_exports();
@@ -379,6 +379,7 @@ impl Runtime {
         let port_layout = arinsal_term::ptab::port_table_layout();
         let port_ids = PtabIdRing::new(port_layout.max());
         let named_ets = Arc::new(arinsal_ets::NamedTableIndex::new());
+        let erts_trace_session_0 = crate::trace::ErtsTraceSession::legacy();
         Box::leak(Box::new(Runtime {
             statistics: crate::natives::sys::StatisticsState::new(
                 crate::natives::sys::erts_statistics_origins(),
@@ -386,10 +387,16 @@ impl Runtime {
             code,
             dirty_signal_handlers: Mutex::new(std::collections::HashSet::new()),
             literal_collector: Mutex::new(None),
+            literal_area_switch_later_op: arinsal_sched::ErtsThrPrgrLaterOp::new(),
             init_process_id: OnceLock::new(),
             scheduler: OnceLock::new(),
             reg: crate::register::RegisterTable::new(),
             next_trace_weak_id: AtomicU64::new(0),
+            erts_trace_session_0,
+            trace_session_list_lock: RwLock::new(()),
+            trace_cleaner_wait_list: Mutex::new(None),
+            trace_cleaner_do_list: Mutex::new(None),
+            trace_cleaner_lock: Mutex::new(()),
             ports: crate::port::PortTable::new(port_layout),
             forker_port: OnceLock::new(),
             system_monitor: Mutex::new(None),
@@ -405,7 +412,7 @@ impl Runtime {
             debug_wait_active: AtomicBool::new(false),
             system_flags: Mutex::new(crate::natives::sys::SystemFlags::boot()),
             gc_defaults: crate::natives::sys::GcDefaults::boot(),
-            persistent_terms: arinsal_pterm::global_store(),
+            persistent_terms: arinsal_pterm::init_global_store(schedulers),
             persistent_term_later_op: arinsal_sched::ErtsThrPrgrLaterOp::new(),
             persistent_term_resume_pid: AtomicU64::new(0),
             persistent_term_resume_owner: AtomicU64::new(0),

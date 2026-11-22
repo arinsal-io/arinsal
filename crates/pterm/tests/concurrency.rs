@@ -27,6 +27,18 @@ fn tuple_pair(value: Term) -> (i64, i64) {
     (small(&items[0]), small(&items[1]))
 }
 
+fn finish_unblocked_areas(store: &Store) {
+    loop {
+        match store.collector_switch() {
+            arinsal_pterm::RlaSwitch::Publish { .. } => {}
+            arinsal_pterm::RlaSwitch::Done => return,
+            arinsal_pterm::RlaSwitch::Wait => {
+                panic!("unblocked test store entered the wait state")
+            }
+        }
+    }
+}
+
 #[test]
 fn eight_readers_and_one_hundred_thousand_updates() {
     let store = Store::new();
@@ -67,7 +79,7 @@ fn eight_readers_and_one_hundred_thousand_updates() {
         );
     });
     // The collector releases one area per pass over the processes.
-    while store.collector_switch_area() {}
+    finish_unblocked_areas(&store);
     similar_asserts::assert_eq!(store.retired_count(), 0);
     let value = store.get(key).unwrap();
     similar_asserts::assert_eq!(tuple_pair(value).0, 100_000);
@@ -112,16 +124,19 @@ fn vm_test_double_copies_then_acknowledges_each_area() {
     let borrowed = store.get(key).unwrap();
     store.put(key, Term::small(99).unwrap()).unwrap();
     similar_asserts::assert_eq!(store.retired_count(), 1);
-    assert!(store.collector_switch_area());
+    similar_asserts::assert_eq!(
+        store.collector_switch(),
+        arinsal_pterm::RlaSwitch::Publish { new_area: true }
+    );
     let id = store.collector_area().unwrap();
     let first_area = store.retired_area(id).unwrap();
     let second_area = store.retired_area(id).unwrap();
     assert!(first_area.contains(borrowed));
     let mut first_heap = VecHeap::new();
     let copied = first_area.copy_root(borrowed, &mut first_heap).unwrap();
-    assert_ne!(copied, borrowed);
+    similar_asserts::assert_eq!(copied == borrowed, false);
     assert!(!first_area.contains(copied));
-    assert_eq!(first_area.id(), id);
+    similar_asserts::assert_eq!(first_area.id(), id);
     drop(first_area);
     assert!(store.acknowledge_copied(id, 1));
     similar_asserts::assert_eq!(store.retired_count(), 1);
@@ -131,7 +146,7 @@ fn vm_test_double_copies_then_acknowledges_each_area() {
     assert!(store.acknowledge_copied(id, 0));
     similar_asserts::assert_eq!(store.retired_count(), 1);
     // The collector releases one area per pass over the processes.
-    while store.collector_switch_area() {}
+    finish_unblocked_areas(&store);
     similar_asserts::assert_eq!(store.retired_count(), 0);
     similar_asserts::assert_eq!(tuple_pair(copied), (17, 23));
 }

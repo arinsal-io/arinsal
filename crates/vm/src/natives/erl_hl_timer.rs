@@ -217,15 +217,18 @@ fn access_bif_timer(
         }
         return no_timer_result(process, tref, cancel, asynchronous, info);
     };
-    if !asynchronous {
-        let local = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
-            arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.try_access_bif_timer(key, cancel))
-        })
-        .flatten()
-        .flatten();
-        if let Some(remaining) = local {
-            return Ok(timer_result(remaining, info));
+    // access_sched_local_btm on the own wheel, else try_access_sched_remote_btm through the
+    // caller's own tree; only a timer neither reaches is a request to its scheduler.
+    let local = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
+        arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.try_access_bif_timer(key, cancel))
+    })
+    .flatten()
+    .flatten();
+    if let Some(remaining) = local {
+        if asynchronous && info {
+            return send_async_info(process, tref, cancel, remaining);
         }
+        return Ok(timer_result(remaining, info));
     }
     let scheduler = std::sync::Arc::clone(process.runtime.ok_or_else(badarg)?.scheduler()?);
     let timer = scheduler.timer_for_ref_key(key);
@@ -251,15 +254,11 @@ fn access_bif_timer(
             }
         };
         if cancel {
-            scheduler.cancel_timer_async(timer, answer);
+            scheduler.cancel_timer_with_callback(timer, answer);
         } else {
-            scheduler.read_timer_async(timer, answer);
+            scheduler.read_timer_with_callback(timer, answer);
         }
         return Ok(Term::atom(atoms::OK));
-    }
-    // try_access_sched_remote_btm: the owner's wheel answers without a request when it can.
-    if let Some(remaining) = scheduler.try_access_timer_local(timer, cancel) {
-        return Ok(timer_result(remaining, info));
     }
     let me = process.self_pid().ok_or_else(badarg)?;
     await_timer_access(process, me, tref, scheduler, timer, cancel, info)
@@ -279,18 +278,30 @@ fn no_timer_result(
         return Ok(timer_result(None, info));
     }
     if info {
-        let tag = crate::atom_cache::put(if cancel { "cancel_timer" } else { "read_timer" });
-        let message = process.tuple(&[tag, tref, Term::atom(atoms::FALSE)])?;
-        // `erts_queue_message(c_p, .., am_clock_service)`: through the caller's own signal
-        // in-queue, so the answer lands behind a receive marker reserved before the call.
-        let me = process.self_pid().ok_or_else(badarg)?;
-        process
-            .runtime
-            .ok_or_else(badarg)?
-            .scheduler()?
-            .send(me, me, Message::copy_from(message)?)
-            .map_err(|error| VmError::Unsupported(format!("timer answer: {error}")))?;
+        return send_async_info(process, tref, cancel, None);
     }
+    Ok(Term::atom(atoms::OK))
+}
+
+/// `send_async_info(c_p, ..)`: `{cancel_timer | read_timer, Ref, Result}` to the caller.
+// Port of erts/emulator/beam/erl_hl_timer.c (send_async_info), OTP-29.1.1.
+fn send_async_info(
+    process: &mut Process,
+    tref: Term,
+    cancel: bool,
+    remaining: Option<u64>,
+) -> Result<Term, VmError> {
+    let tag = crate::atom_cache::put(if cancel { "cancel_timer" } else { "read_timer" });
+    let message = process.tuple(&[tag, tref, timer_result(remaining, true)])?;
+    // `erts_queue_message(c_p, .., am_clock_service)`: through the caller's own signal
+    // in-queue, so the answer lands behind a receive marker reserved before the call.
+    let me = process.self_pid().ok_or_else(badarg)?;
+    process
+        .runtime
+        .ok_or_else(badarg)?
+        .scheduler()?
+        .send(me, me, Message::copy_from(message)?)
+        .map_err(|error| VmError::Unsupported(format!("timer answer: {error}")))?;
     Ok(Term::atom(atoms::OK))
 }
 
@@ -356,9 +367,9 @@ fn await_timer_access(
         }
     };
     if cancel {
-        scheduler.cancel_timer_async(timer, callback);
+        scheduler.cancel_timer_with_callback(timer, callback);
     } else {
-        scheduler.read_timer_async(timer, callback);
+        scheduler.read_timer_with_callback(timer, callback);
     }
     let mut guard = state.lock().unwrap();
     if let TimerAccess::Done(remaining) = *guard {

@@ -97,16 +97,7 @@ pub(crate) fn system_monitor_clear_receiver(
     }
 }
 
-/// A destroyed trace session no longer has a system monitor.
-// Port of erts/emulator/beam/erl_trace.c (erts_trace_session_destroy clears the session's
-// system_monitor), OTP-29.1.1.
-pub(crate) fn session_destroyed(process: &Process, session: Term) {
-    let (Some(runtime), Some(key)) = (
-        process.runtime.as_ref(),
-        crate::natives::proc::trace_session_id(process, session),
-    ) else {
-        return;
-    };
+pub(crate) fn session_destroyed_runtime(runtime: &crate::process::Runtime, key: u64) {
     runtime
         .session_monitors
         .lock()
@@ -832,7 +823,6 @@ fn ms_wait(milliseconds: i64, busy: bool) {
 struct DirtyTestEnv {
     pid: Pid,
     scheduler: Option<std::sync::Arc<arinsal_sched::Scheduler<Process>>>,
-    exiting: std::sync::Arc<AtomicBool>,
 }
 
 /// Port of erts/emulator/beam/beam_debug.c:1431 (dirty_send_message), OTP-29.1.1.
@@ -914,12 +904,12 @@ fn dirty_test_body(
         }
         Some(op @ ("alive_waitexiting" | "alive_waitexitingonly")) => {
             let dirty_io = arinsal_sched::current_scheduler_type() == SchedulerType::DirtyIo;
-            if env.exiting.load(Ordering::Acquire) {
+            if crate::dirty::current_process_exiting() {
                 return Err("badarg");
             }
             dirty_send_message(env, heap, value, Term::atom(arinsal_term::atoms::ALIVE));
             // Wait until dead.
-            while !env.exiting.load(Ordering::Acquire) {
+            while !crate::dirty::current_process_exiting() {
                 if dirty_io {
                     ms_wait(100, false);
                 } else {
@@ -983,10 +973,12 @@ pub(crate) extern "C" fn erts_debug_dirty_3(c_p: *mut ProcessHeader, reg: *mut u
         Some("dirty_io") => (SchedulerType::DirtyIo, erts_debug_dirty_io_2, "dirty_io"),
         _ => return crate::natives::bif::bif_badarg(c_p),
     };
+    let argv = [arg1, arg2];
     crate::natives::bif::erts_schedule_bif(
         c_p,
         reg,
-        &[arg1, arg2],
+        argv.as_ptr(),
+        argv.len(),
         i,
         mfa,
         bif,
@@ -1081,7 +1073,8 @@ fn dirty_test(
         return crate::natives::bif::erts_schedule_bif(
             c_p,
             reg,
-            &argv,
+            argv.as_ptr(),
+            argv.len(),
             i,
             trap_export_mfa(function, arity),
             bif,
@@ -1097,20 +1090,14 @@ fn dirty_test(
         .runtime
         .as_ref()
         .and_then(|runtime| runtime.scheduler_arc().ok());
-    // A dirty shadow process stands for its real process: its id, and the real process's
-    // exit flag (`ERTS_PROC_IS_EXITING(c_p->next)`).
-    let (pid, exiting) = match crate::erl_nfunc_sched::shadow_next(process) {
-        Some(next) => (next.id, next.exiting.unwrap_or_default()),
-        None => (process.self_pid(), std::sync::Arc::default()),
-    };
+    // `sproc->next` is the real process (`erts_debug_dirty` calls execution_state).
+    let pid = crate::erl_nfunc_sched::shadow_next(process)
+        .and_then(crate::raw::dirty_shadow::ProcessLink::pid)
+        .or_else(|| process.self_pid());
     let Some(pid) = pid else {
         return crate::natives::bif::bif_badarg(c_p);
     };
-    let env = DirtyTestEnv {
-        pid,
-        scheduler,
-        exiting,
-    };
+    let env = DirtyTestEnv { pid, scheduler };
     match dirty_test_body(&env, &mut process.heap, kind == "dirty_cpu", arg1, arg2) {
         Ok(value) => crate::native_hooks::raw(value),
         Err(reason) => dirty_test_error(c_p, reason),

@@ -1,4 +1,7 @@
+pub mod common;
+
 use arinsal_sched::{Config, Payload, Priority, Scheduler, Task};
+use similar_asserts::assert_eq;
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -192,7 +195,7 @@ struct CrossCancelTask {
     scheduler: Arc<OnceLock<Weak<Scheduler<CrossCancelTask>>>>,
     slots: TimerSlots,
     me: usize,
-    result: mpsc::Sender<(usize, bool, Option<u64>)>,
+    result: mpsc::Sender<(usize, bool, mpsc::Receiver<Option<u64>>)>,
 }
 
 impl Task for CrossCancelTask {
@@ -237,13 +240,13 @@ impl Task for CrossCancelTask {
             // misc aux work (bif_timer_access_request) and the requester never waits on them.
             let me = this.me;
             let read = this.result.clone();
-            scheduler.read_timer_async(other, move |remaining| {
-                let _ = read.send((me, false, remaining));
-            });
+            let (read_reply, read_answer) = mpsc::channel();
+            scheduler.read_timer_async(other, read_reply);
+            let _ = read.send((me, false, read_answer));
             let canceled = this.result.clone();
-            scheduler.cancel_timer_async(other, move |remaining| {
-                let _ = canceled.send((me, true, remaining));
-            });
+            let (cancel_reply, cancel_answer) = mpsc::channel();
+            scheduler.cancel_timer_async(other, cancel_reply);
+            let _ = canceled.send((me, true, cancel_answer));
             {
                 ctx.erts_proc_exit_free(this);
             }
@@ -279,9 +282,12 @@ fn cross_scheduler_requests_do_not_deadlock() {
         scheduler.schedule_spawned(spawned).unwrap();
     }
     for _ in 0..4 {
-        let (_, _, remaining) = receiver
+        let (_, _, answer) = receiver
             .recv_timeout(Duration::from_secs(5))
             .expect("cross-scheduler timer request deadlocked");
+        let remaining = answer
+            .recv_timeout(Duration::from_secs(5))
+            .expect("owner scheduler did not answer timer request");
         assert!(matches!(remaining, Some(ms) if ms <= 60_000));
     }
 }
@@ -384,18 +390,14 @@ fn exit_cancels_target_timers_on_every_wheel() {
 /// misc aux work (bif_timer_access_request).
 fn read_timer<T: Task>(scheduler: &Scheduler<T>, timer: arinsal_sched::TimerRef) -> Option<u64> {
     let (reply, answer) = mpsc::channel();
-    scheduler.read_timer_async(timer, move |remaining| {
-        let _ = reply.send(remaining);
-    });
+    scheduler.read_timer_async(timer, reply);
     answer.recv_timeout(Duration::from_secs(10)).unwrap()
 }
 
 /// The answer of an asynchronous cancel, as [`read_timer`].
 fn cancel_timer<T: Task>(scheduler: &Scheduler<T>, timer: arinsal_sched::TimerRef) -> Option<u64> {
     let (reply, answer) = mpsc::channel();
-    scheduler.cancel_timer_async(timer, move |remaining| {
-        let _ = reply.send(remaining);
-    });
+    scheduler.cancel_timer_async(timer, reply);
     answer.recv_timeout(Duration::from_secs(10)).unwrap()
 }
 
