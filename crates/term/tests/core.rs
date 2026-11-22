@@ -1,3 +1,6 @@
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{
     AtomTable, MAX_SMALL, MIN_SMALL, ProcessHeap, Term, TermBuilder, VecHeap, cmp, copy_term,

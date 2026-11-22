@@ -1,3 +1,4 @@
+use arinsal_term_test_symbols as _;
 pub mod common;
 
 use common::on_scheduler;

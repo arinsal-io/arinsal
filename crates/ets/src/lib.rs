@@ -7064,3 +7064,6 @@ mod stored_size_tests {
         similar_asserts::assert_eq!(arinsal_alloc::typed::ets_allocation_bytes(), before);
     }
 }
+
+#[cfg(test)]
+use arinsal_term_test_symbols as _;

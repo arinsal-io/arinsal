@@ -2,6 +2,7 @@
 use arinsal_bits::{MatchOps, SegFlags, start_match};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, TermBuilder, VecHeap, to_owned};
+use arinsal_term_test_symbols as _;
 
 fn bit_len(term: Term) -> usize {
     let owned = to_owned(term).unwrap();

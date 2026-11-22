@@ -5,8 +5,8 @@ use crate::mseg::{CacheConfig, CallCount, MsegAllocator, MsegOptions, Segment, S
 use crate::raw::{CarrierRef, MapError, NODE_WORDS, NodeRef, RawRegion, WordView, page_size};
 use std::collections::HashSet as StdHashSet;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Multiplicative hasher for the integer keys of the allocator model; SipHash dominated the hot path.
 #[derive(Default)]
@@ -731,6 +731,16 @@ impl CarrierTransfer {
         );
     }
 
+    /// The largest free block of the carrier (`crr->cpool.max_size`).
+    fn largest_free(&self) -> usize {
+        self.blocks
+            .iter()
+            .filter(|block| !block.allocated)
+            .map(|block| block.size)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Address of the carrier, as `get_used_allctr` finds it from a block.
     pub(crate) fn carrier_address(&self) -> usize {
         self.carrier.key_base
@@ -745,6 +755,20 @@ impl CarrierTransfer {
             });
         (self.carrier.size, blocks, blocks_size)
     }
+}
+
+/// The carrier pool shared by the instances of one allocator, which each point to it.
+///
+/// Port of the cpool sentinel `allctr->cpool.sentinel` and its counters (`ErtsAlcCPoolData_t`,
+/// erl_alloc_util.c), OTP-29.1.1. erts links pooled carriers through `crr->cpool.next/prev` in a
+/// lock-free list; the carriers here are kept in a locked vector (see Known gaps of the
+/// alloc_carrier_list round).
+#[derive(Default)]
+pub(crate) struct CarrierPool {
+    pub(crate) carriers: Mutex<Vec<CarrierTransfer>>,
+    /// Number of pooled carriers, read without the pool lock before a fetch.
+    pub(crate) pooled: AtomicUsize,
+    pub(crate) stats: Mutex<CarrierPoolStats>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -962,7 +986,8 @@ pub(crate) fn set_dyn_sbct(strategy: Strategy, cell: &AtomicUsize, value: usize)
 #[repr(C)]
 pub struct AllocUtil {
     strategy: Strategy,
-    pool_managed: bool,
+    /// `allctr->cpool.sentinel`: the carrier pool of a pool-managed instance.
+    cpool: Option<Arc<CarrierPool>>,
     /// Whether `check_abandon_carrier` can ever act: abandoning is enabled by the options, the
     /// instance is pool managed and the strategy is an aoff one. Fixed at creation, so a free
     /// on an instance without a carrier pool tests one byte next to the strategy.
@@ -1033,7 +1058,7 @@ impl AllocUtil {
         options: AllocUtilOptions,
         allocation_type: &'static str,
     ) -> Self {
-        Self::new_for_instance(strategy, options, allocation_type, 0, false)
+        Self::new_for_instance(strategy, options, allocation_type, 0, None)
     }
 
     pub(crate) fn new_for_instance(
@@ -1041,19 +1066,19 @@ impl AllocUtil {
         options: AllocUtilOptions,
         allocation_type: &'static str,
         instance_index: usize,
-        pool_managed: bool,
+        cpool: Option<Arc<CarrierPool>>,
     ) -> Self {
         Self {
             strategy,
             options,
             allocation_type,
             instance_index,
-            pool_managed,
             abandon: options.acul != 0
                 && options.acnl != 0
                 && options.cpool.is_some()
-                && pool_managed
+                && cpool.is_some()
                 && is_aoff(strategy),
+            cpool,
             abandon_limit: 0,
             #[cfg(test)]
             carrier_walks: std::cell::Cell::new(0),
@@ -1251,10 +1276,20 @@ impl AllocUtil {
         Ok(start)
     }
 
-    /// A new multiblock carrier whose one free block serves a request no free block could.
+    /// A carrier for a request no free block could serve: one fetched from the carrier pool,
+    /// else a new multiblock carrier.
+    ///
+    /// Port of the `CFLG_MBC` branch of `create_carrier` (erl_alloc_util.c), OTP-29.1.1: with the
+    /// carrier pool enabled, `cpool_fetch` runs first; a fetched carrier is linked in
+    /// (`link_carrier`, `add_mbc`) and `get_free_block` searches again, which must succeed.
     #[cold]
     #[inline(never)]
     fn new_mbc_block(&mut self, block_size: usize) -> Result<(usize, CarrierRef), AllocError> {
+        if self.abandon && self.cpool_fetch(block_size)? {
+            return self
+                .choose_aoff_block(block_size)
+                .ok_or(AllocError::Corrupt);
+        }
         let ci = self.add_mbc(block_size)?;
         let carrier = self.carriers[ci].as_ref().ok_or(AllocError::Corrupt)?;
         Ok((carrier.start, self.crr(carrier.key_base)))
@@ -1823,26 +1858,49 @@ impl AllocUtil {
         std::mem::take(&mut self.pending_carriers)
     }
 
-    pub(crate) fn needs_carrier(&self, size: usize) -> Result<bool, AllocError> {
-        let Some(need) = self.required_block_size(size)? else {
+    /// Takes a pooled carrier with a free block of at least `size` bytes and imports it; true
+    /// when one was found.
+    ///
+    /// Port of `cpool_fetch` (erl_alloc_util.c), OTP-29.1.1, called from `create_carrier` after
+    /// `get_free_block` missed. The carrier is imported under the pool lock, so its new owner
+    /// word is in place before another thread can look for it.
+    fn cpool_fetch(&mut self, size: usize) -> Result<bool, AllocError> {
+        let Some(cpool) = self.cpool.clone() else {
             return Ok(false);
         };
-        Ok(self.choose_free(need)?.is_none())
-    }
-
-    pub(crate) fn required_block_size(&self, size: usize) -> Result<Option<usize>, AllocError> {
-        let need = block_size(size, self.strategy)?;
-        Ok((need < self.sbct()).then_some(need))
-    }
-
-    pub(crate) fn transfer_largest_free(&self, transfer: &CarrierTransfer) -> usize {
-        transfer
-            .blocks
-            .iter()
-            .filter(|block| !block.allocated)
-            .map(|block| block.size)
-            .max()
-            .unwrap_or(0)
+        if cpool.pooled.load(Ordering::Acquire) == 0 {
+            return Ok(false);
+        }
+        let mut pool = cpool.carriers.lock().expect("carrier-pool lock poisoned");
+        let mut skipped_small = 0;
+        let index = pool.iter().position(|transfer| {
+            let fits = transfer.largest_free() >= size;
+            if !fits {
+                skipped_small += 1;
+            }
+            fits
+        });
+        if skipped_small != 0 {
+            let mut stats = cpool.stats.lock().expect("pool-stats lock poisoned");
+            for _ in 0..skipped_small {
+                stats.skip_size.inc();
+            }
+        }
+        let Some(index) = index else {
+            return Ok(false);
+        };
+        let transfer = pool.swap_remove(index);
+        cpool.pooled.fetch_sub(1, Ordering::AcqRel);
+        self.import_carrier_transfer(transfer)?;
+        drop(pool);
+        // INC_CC(allctr->cpool.stat.fetch)
+        cpool
+            .stats
+            .lock()
+            .expect("pool-stats lock poisoned")
+            .fetch
+            .inc();
+        Ok(true)
     }
 
     pub(crate) fn carrier_pool_limit(&self) -> usize {
@@ -4608,7 +4666,7 @@ mod tests {
             abandon_options(),
             "eheap_alloc",
             0,
-            true,
+            Some(Arc::default()),
         );
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         let mut next = move || {
@@ -4688,7 +4746,7 @@ mod tests {
             },
             "eheap_alloc",
             0,
-            true,
+            Some(Arc::default()),
         );
         allocator.verify_abandon_by_walk = false;
         let mut blocks = Vec::new();
@@ -4913,7 +4971,13 @@ mod tests {
             cpool: Some('J'),
             ..Default::default()
         };
-        let mut a = AllocUtil::new_for_instance(Strategy::AoffCbf, opts, "ets_alloc", 3, true);
+        let mut a = AllocUtil::new_for_instance(
+            Strategy::AoffCbf,
+            opts,
+            "ets_alloc",
+            3,
+            Some(Arc::default()),
+        );
         // Fill main MBC, then allocate across >16 superalignment units (16 KiB each) in a 512 KiB MBC.
         let mut blocks = Vec::new();
         for _ in 0..80 {
@@ -4967,7 +5031,13 @@ mod tests {
                 .any(|transfer| transfer.carrier_address() == used.carrier)
         );
 
-        let mut b = AllocUtil::new_for_instance(Strategy::AoffCbf, opts, "ets_alloc", 7, true);
+        let mut b = AllocUtil::new_for_instance(
+            Strategy::AoffCbf,
+            opts,
+            "ets_alloc",
+            7,
+            Some(Arc::default()),
+        );
         let mut imported = Vec::new();
         for transfer in transfers.drain(..) {
             for (_, new) in b.import_carrier_transfer(transfer).unwrap() {

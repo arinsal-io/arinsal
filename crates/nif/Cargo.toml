@@ -23,3 +23,6 @@ num-traits.workspace = true
 
 [build-dependencies]
 cc = "1.4.7"
+
+[dev-dependencies]
+arinsal-term-test-symbols = { path = "../term_test_symbols" }

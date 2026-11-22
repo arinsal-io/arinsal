@@ -1,5 +1,8 @@
 //! `TermBuilder::bytes_to_list` builds the same list as `list_from_slice` of small integers.
 
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use arinsal_term::{ProcessHeap, Term, TermBuilder, to_owned};
 
 #[test]

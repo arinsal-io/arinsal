@@ -14,5 +14,6 @@ arinsal-nif.workspace = true
 arinsal-term.workspace = true
 
 [dev-dependencies]
+arinsal-term-test-symbols = { path = "../term_test_symbols" }
 arinsal-vm = { path = "../vm" }
 similar-asserts = "2"

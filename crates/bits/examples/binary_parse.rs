@@ -2,6 +2,7 @@
 //! Mirrors `tools/bench/kernels/bench.erl`'s 1024-byte frame payload and parsing steps.
 use arinsal_bits::{MatchOps, SegFlags, start_match};
 use arinsal_term::{TermBuilder, VecHeap};
+use arinsal_term_test_symbols as _;
 use std::hint::black_box;
 use std::time::Instant;
 

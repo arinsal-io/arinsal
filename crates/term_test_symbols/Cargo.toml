@@ -1,0 +1,12 @@
+[package]
+name = "arinsal-term-test-symbols"
+version.workspace = true
+edition.workspace = true
+publish = false
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arinsal-term.workspace = true

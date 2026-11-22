@@ -5283,7 +5283,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     /// Allocate the final bitstring and return its payload address for a native writer.
     ///
     /// The returned address remains valid while the term is rooted and the heap is not moved.
-    // Port of erts/emulator/beam/erl_bits.c (`erts_bs_init_bits` allocation contract), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_bits.c (`erts_new_bitstring`), OTP-29.1.1.
     pub fn bitstring_with_address(&mut self, bit_len: usize) -> Result<(Term, usize), TermError> {
         let count = bit_len.div_ceil(8);
         let mut address = 0;

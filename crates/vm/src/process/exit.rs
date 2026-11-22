@@ -387,7 +387,7 @@ impl Process {
             } else {
                 reason
             };
-            let dep = crate::proc_create::raw::erts_psd_set_arc::<crate::node_tables::DistEntry>(
+            let dep = crate::proc_create::raw::erts_psd_set_dist_entry(
                 &mut self.psd,
                 crate::proc_create::raw::ERTS_PSD_DIST_ENTRY,
                 None,

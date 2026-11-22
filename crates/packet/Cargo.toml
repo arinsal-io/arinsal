@@ -11,6 +11,7 @@ arinsal-etf.workspace = true
 arinsal-term.workspace = true
 
 [dev-dependencies]
+arinsal-term-test-symbols = { path = "../term_test_symbols" }
 arinsal-difftest.workspace = true
 
 [lints]

@@ -1,6 +1,7 @@
 use arinsal_etf::OwnedTerm as O;
 use arinsal_maps::{from_list, get, iter, put};
 use arinsal_term::{Term, VecHeap, internal_hash};
+use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 use std::process::Command;
 

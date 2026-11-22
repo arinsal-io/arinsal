@@ -1,5 +1,6 @@
 //! Run queue balancing and low priority scheduling, compared with the erts behaviour that
 //! scheduler_SUITE (equal, many_low, few_low) checks.
+use arinsal_term_test_symbols as _;
 pub mod common;
 
 use arinsal_sched::{Config, Priority, Scheduler, Task};

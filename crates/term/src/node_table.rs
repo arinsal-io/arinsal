@@ -21,8 +21,7 @@ use crate::index_table::{
 };
 use crate::{Atom, Term, atoms};
 
-/// `ErlNode` (erl_node_tables.h). `dist_entry` is not yet a member: the dist table lives in
-/// `crates/vm`.
+/// `ErlNode` (erl_node_tables.h).
 #[repr(C)]
 pub struct ErlNode {
     /// `hash_bucket`: first member, so the entry address is its bucket address.
@@ -34,6 +33,8 @@ pub struct ErlNode {
     sysname: u64,
     /// `creation`.
     creation: u32,
+    /// `dist_entry`: the counted reference owned by this node table entry.
+    dist_entry: usize,
 }
 
 impl HashEntry for ErlNode {}
@@ -49,6 +50,11 @@ impl ErlNode {
     /// `np->creation`.
     pub fn creation(&self) -> u32 {
         self.creation
+    }
+
+    /// The address of `np->dist_entry`, held until `node_table_free`.
+    pub fn dist_entry_addr(&self) -> usize {
+        self.dist_entry
     }
 
     /// `erts_node_refc`.
@@ -99,23 +105,42 @@ impl HashFunctions for NodeTableFunctions {
                 refc: AtomicIsize::new(-1),
                 sysname: Term::atom(sysname).tagged_word(),
                 creation,
+                dist_entry: crate::raw::find_or_insert_dist_entry(sysname),
             },
         );
         enp
     }
 
     // Port of erl_node_tables.c (node_table_free).
-    fn free(&self, obj: &ErlNode) {
-        free_entry(std::ptr::from_ref(obj).cast_mut(), ErtsAlcType::NODE_ENTRY);
+    fn free(&self, addr: usize) {
+        let obj = crate::raw::node_entry(addr);
+        crate::raw::deref_dist_entry(obj.dist_entry);
+        free_entry(addr as *mut ErlNode, ErtsAlcType::NODE_ENTRY);
     }
 }
 
 /// `offsetof(ErlNode, sysname)`.
 pub const ERL_NODE_SYSNAME_OFFSET: usize = std::mem::offset_of!(ErlNode, sysname);
 
+/// `node_tab_delete_delay` in milliseconds, negative for "never".
+static NODE_TAB_DELETE_DELAY_MS: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(60 * 1000);
+
+/// Set the delay from `erts_init_node_tables` (`dd_sec`), in milliseconds.
+pub fn set_node_tab_delete_delay(milliseconds: i64) {
+    NODE_TAB_DELETE_DELAY_MS.store(milliseconds, Ordering::Release);
+}
+
+/// The current `node_tab_delete_delay`.
+pub fn node_tab_delete_delay() -> i64 {
+    NODE_TAB_DELETE_DELAY_MS.load(Ordering::Acquire)
+}
+
 /// `erts_this_node`: the entry of the local node, holding one reference. Set by
 /// `erts_init_node_tables` and replaced only by [`set_this_node`].
 static ERTS_THIS_NODE: AtomicUsize = AtomicUsize::new(0);
+/// `erts_this_dist_entry`, retaining the additional current-node reference.
+static ERTS_THIS_DIST_ENTRY: AtomicUsize = AtomicUsize::new(0);
 
 /// `erts_node_table` under `erts_node_table_rwmtx`.
 fn node_table() -> &'static RwLock<Hash> {
@@ -133,6 +158,9 @@ fn init_node_tables() -> RwLock<Hash> {
     crate::raw::node_entry(addr)
         .refc
         .store(1, Ordering::Release);
+    let dist_entry = crate::raw::node_entry(addr).dist_entry_addr();
+    crate::raw::ref_dist_entry(dist_entry);
+    ERTS_THIS_DIST_ENTRY.store(dist_entry, Ordering::Release);
     ERTS_THIS_NODE.store(addr, Ordering::Release);
     RwLock::new(table)
 }
@@ -237,7 +265,9 @@ impl Clone for Node {
 impl Drop for Node {
     // Port of erl_node_tables.h (erts_deref_node_entry), OTP-29.1.1.
     fn drop(&mut self) {
-        if self.entry().refc.fetch_sub(1, Ordering::AcqRel) - 1 == 0 {
+        if self.entry().refc.fetch_sub(1, Ordering::AcqRel) - 1 == 0
+            && self.0 != ERTS_THIS_NODE.load(Ordering::Acquire)
+        {
             schedule_delete_node(self.0);
         }
     }
@@ -245,11 +275,17 @@ impl Drop for Node {
 
 /// `erts_schedule_delete_node`.
 ///
-/// erts defers the delete by `node_tab_delete_delay` through `erts_start_timer_callback`; the
-/// timer wheel and the delay live in `crates/vm` and are not reachable from here yet, so the
-/// delete runs at once, as erts does for a delay of 0.
 // Port of erl_node_tables.c (erts_schedule_delete_node), OTP-29.1.1.
 fn schedule_delete_node(enp: usize) {
+    let delay = node_tab_delete_delay();
+    if delay == 0 {
+        try_delete_node(enp);
+    } else if delay > 0 {
+        crate::raw::start_timer_callback(delay as u64, try_delete_node_callback, enp);
+    }
+}
+
+fn try_delete_node_callback(enp: usize) {
     try_delete_node(enp);
 }
 
@@ -291,6 +327,12 @@ pub fn this_node() -> (Atom, u32) {
     (np.sysname(), np.creation)
 }
 
+/// The `dist_entry` pointer of `erts_this_node`.
+pub fn this_node_dist_entry_addr() -> usize {
+    node_table();
+    ERTS_THIS_DIST_ENTRY.load(Ordering::Acquire)
+}
+
 /// `erts_set_this_node`: the local node becomes the entry for `(sysname, creation)`. The only
 /// writer of `erts_this_node`; callers hold the thread-progress block, so no thread is reading
 /// the old entry when its reference is released.
@@ -307,8 +349,13 @@ pub fn set_this_node(sysname: Atom, creation: u32) {
     {
         try_delete_node(old);
     }
+    let old_dist_entry = ERTS_THIS_DIST_ENTRY.swap(0, Ordering::AcqRel);
+    crate::raw::deref_dist_entry(old_dist_entry);
     ERTS_THIS_NODE.store(0, Ordering::Release);
     let np = Node::new(sysname, creation);
+    let dist_entry = np.entry().dist_entry_addr();
+    crate::raw::ref_dist_entry(dist_entry);
+    ERTS_THIS_DIST_ENTRY.store(dist_entry, Ordering::Release);
     ERTS_THIS_NODE.store(np.into_raw() as usize, Ordering::Release);
 }
 
@@ -339,6 +386,7 @@ mod tests {
 
     #[test]
     fn one_entry_per_sysname_and_creation() {
+        set_node_tab_delete_delay(0);
         let name = atom("node_table_unit_a@127.0.0.1");
         let a = Node::new(name, 7);
         let b = Node::new(name, 7);
@@ -360,11 +408,31 @@ mod tests {
 
     #[test]
     fn deleted_entry_is_recreated() {
+        set_node_tab_delete_delay(0);
         let name = atom("node_table_unit_b@127.0.0.1");
         drop(Node::new(name, 1));
         assert!(!node_table_entries().contains(&(name, 1)));
         let again = Node::new(name, 1);
         assert_eq!(again.refc(), 1);
         assert_eq!((again.sysname(), again.creation()), (name, 1));
+    }
+
+    #[test]
+    fn delayed_delete_rechecks_the_reference_count() {
+        const DELAY_MS: u64 = 40;
+        set_node_tab_delete_delay(DELAY_MS as i64);
+        let name = atom("node_table_unit_delayed@127.0.0.1");
+        drop(Node::new(name, 2));
+        assert!(node_table_entries().contains(&(name, 2)));
+
+        let again = Node::new(name, 2);
+        std::thread::sleep(std::time::Duration::from_millis(DELAY_MS * 2));
+        assert_eq!(again.refc(), 1);
+        assert!(node_table_entries().contains(&(name, 2)));
+
+        drop(again);
+        std::thread::sleep(std::time::Duration::from_millis(DELAY_MS * 2));
+        assert!(!node_table_entries().contains(&(name, 2)));
+        set_node_tab_delete_delay(0);
     }
 }

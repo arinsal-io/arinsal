@@ -1,3 +1,6 @@
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{HeapBinaryWriter, ProcessHeap, to_owned};
 use similar_asserts::assert_eq;

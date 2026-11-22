@@ -1,5 +1,8 @@
 //! Literal-aware copying keeps literal-area references (copy.c litopt semantics).
 
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use arinsal_term::{
     LiteralArea, LiteralAreas, Term, TermBuilder, VecHeap, copy_shared, copy_term,
     copy_term_litopt, set_literal_purge_area, size_object, size_object_litopt, size_shared,

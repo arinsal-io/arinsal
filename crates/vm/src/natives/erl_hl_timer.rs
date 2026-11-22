@@ -9,6 +9,8 @@
 //! synchronous form then traps to `erts_internal:await_result/1` and the asynchronous form
 //! gets its answer as a message.
 
+pub(crate) mod raw;
+
 use crate::process::Message;
 use crate::signals::{ref_id, reference};
 use crate::{Process, VmError};

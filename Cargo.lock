@@ -48,6 +48,7 @@ dependencies = [
  "arinsal-difftest",
  "arinsal-etf",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "num-bigint",
  "num-integer",
  "num-traits",
@@ -75,6 +76,7 @@ dependencies = [
  "arinsal-beamops",
  "arinsal-bifs",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "arinsal-x64",
  "similar-asserts",
 ]
@@ -90,6 +92,7 @@ dependencies = [
  "arinsal-etf",
  "arinsal-spec",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "arinsal-x64",
  "similar-asserts",
  "smallvec",
@@ -104,6 +107,7 @@ dependencies = [
  "arinsal-etf",
  "arinsal-spec",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "num-bigint",
  "similar-asserts",
  "smallvec",
@@ -143,6 +147,7 @@ dependencies = [
  "arinsal-difftest",
  "arinsal-etf",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "num-bigint",
  "num-traits",
  "proptest",
@@ -186,6 +191,7 @@ dependencies = [
  "arinsal-alloc",
  "arinsal-etf",
  "arinsal-sched",
+ "arinsal-term-test-symbols",
  "cc",
  "libc",
  "libloading",
@@ -216,6 +222,7 @@ dependencies = [
  "arinsal-maps",
  "arinsal-sched",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "num-bigint",
  "num-traits",
  "parking_lot",
@@ -230,6 +237,7 @@ dependencies = [
  "arinsal-alloc",
  "arinsal-maps",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "flate2",
  "num-bigint",
  "num-traits",
@@ -253,6 +261,7 @@ dependencies = [
  "arinsal-beam",
  "arinsal-spec",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "md-5",
  "thiserror",
 ]
@@ -264,6 +273,7 @@ dependencies = [
  "arinsal-difftest",
  "arinsal-etf",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "proptest",
  "similar-asserts",
  "smallvec",
@@ -280,6 +290,7 @@ dependencies = [
  "arinsal-maps",
  "arinsal-sched",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "cc",
  "libc",
  "libloading",
@@ -294,6 +305,7 @@ dependencies = [
  "arinsal-etf",
  "arinsal-nif",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "arinsal-vm",
  "similar-asserts",
 ]
@@ -306,6 +318,7 @@ dependencies = [
  "arinsal-etf",
  "arinsal-nif",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "arinsal-vm",
  "libc",
  "nix",
@@ -327,6 +340,7 @@ dependencies = [
  "arinsal-nif-file",
  "arinsal-sched",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "arinsal-vm",
  "libc",
  "rustix",
@@ -340,6 +354,7 @@ version = "0.0.1"
 dependencies = [
  "arinsal-nif",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "arinsal-vm",
  "similar-asserts",
 ]
@@ -351,6 +366,7 @@ dependencies = [
  "arinsal-etf",
  "arinsal-nif",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "arinsal-vm",
  "libc",
  "num-traits",
@@ -365,6 +381,7 @@ dependencies = [
  "arinsal-etf",
  "arinsal-nif",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "arinsal-vm",
  "arinsal-zlib-sys",
  "similar-asserts",
@@ -379,6 +396,7 @@ dependencies = [
  "arinsal-difftest",
  "arinsal-etf",
  "arinsal-term",
+ "arinsal-term-test-symbols",
 ]
 
 [[package]]
@@ -390,6 +408,7 @@ dependencies = [
  "arinsal-etf",
  "arinsal-maps",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "crossbeam-epoch",
  "similar-asserts",
 ]
@@ -404,6 +423,7 @@ dependencies = [
  "arinsal-etf",
  "arinsal-sched",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "cc",
  "num-traits",
  "similar-asserts",
@@ -415,6 +435,7 @@ version = "0.0.1"
 dependencies = [
  "arinsal-alloc",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "libc",
  "parking_lot",
  "rustix",
@@ -437,6 +458,13 @@ dependencies = [
  "proptest",
  "similar-asserts",
  "smallvec",
+]
+
+[[package]]
+name = "arinsal-term-test-symbols"
+version = "0.0.1"
+dependencies = [
+ "arinsal-term",
 ]
 
 [[package]]

@@ -12,6 +12,7 @@ members = [
     "crates/beam",
     "crates/float",
     "crates/term",
+    "crates/term_test_symbols",
     "crates/difftest",
     "crates/arith",
     "crates/maps",

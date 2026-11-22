@@ -193,35 +193,48 @@ fn fixed_into(
             int_part = af.round() as u64;
         }
 
+        // The cursor `n` stays in a register like erts' `char *p`; `out.len` is a memory field
+        // (the writer escapes into `write!` above), so a push per digit would chain every store
+        // through a store-to-load forward. The bound holds: at most 18 fraction digits, 16
+        // integer digits, '.' and '-'.
+        let mut n = 0_usize;
+        let bytes = &mut *out.bytes;
         if has_decimals {
             if frac_part == 0 {
                 for _ in 0..decimals {
-                    out.push(b'0')?;
+                    bytes[n] = b'0';
+                    n += 1;
                 }
             } else {
                 for _ in 0..decimals {
                     let quotient = frac_part / 10;
-                    out.push((frac_part - quotient * 10) as u8 + b'0')?;
+                    bytes[n] = (frac_part - quotient * 10) as u8 + b'0';
+                    n += 1;
                     frac_part = quotient;
                 }
             }
-            out.push(b'.')?;
+            bytes[n] = b'.';
+            n += 1;
         }
 
         if int_part == 0 {
-            out.push(b'0')?;
+            bytes[n] = b'0';
+            n += 1;
         } else {
             while int_part != 0 {
                 let quotient = int_part / 10;
-                out.push((int_part - quotient * 10) as u8 + b'0')?;
+                bytes[n] = (int_part - quotient * 10) as u8 + b'0';
+                n += 1;
                 int_part = quotient;
             }
         }
         if f.is_sign_negative() {
-            out.push(b'-')?;
+            bytes[n] = b'-';
+            n += 1;
         }
 
-        out.bytes[..out.len].reverse();
+        bytes[..n].reverse();
+        out.len = n;
         if compact && has_decimals {
             out.trim_compact();
         }

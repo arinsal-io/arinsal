@@ -190,11 +190,11 @@ pub(crate) fn current_export(header: *mut ProcessHeader) -> u64 {
     }
 }
 
-/// Runs `bif_table[bif_number].f` for a BIF the executor calls by its MFA (a traced BIF, an
-/// `apply` the executor resolves): the same function the call fragments branch to, with
-/// `(c_p, reg, I)`. `None` when erts did not install a body for the entry.
-// Port of erts/emulator/beam/beam_bp.c (erts_bif_trace: `(*bif)(p, args, I)` through the BIF
-// table), OTP-29.1.1.
+/// Runs the BIF export selected for an MFA in the executor: the same function the call
+/// fragments branch to, with `(c_p, reg, I)`. `None` when erts did not install a body.
+// Port of erts/emulator/beam/beam_common.c:1520-1561 (apply/fixed_apply obtain the export with
+// erts_export_get_or_make_stub) and beam_bp.c (erts_bif_trace dispatches `(*bif)(p, args, I)`),
+// OTP-29.1.1.
 #[cfg_attr(
     target_arch = "x86_64",
     allow(
@@ -212,12 +212,16 @@ pub(crate) fn call_from_executor(
     let arity8 = u8::try_from(arity).ok()?;
     let atoms = arinsal_term::global_atoms();
     let (module_atom, function_atom) = (atoms.get(module)?, atoms.get(function)?);
-    let active_export =
-        crate::export::active_export_entry((module_atom, function_atom, u32::from(arity8)));
+    let mfa = (module_atom, function_atom, u32::from(arity8));
+    let active_export = crate::export::active_export_entry(mfa);
     // A visible BIF export selects its body by `Export.bif_number`; hidden trap exports keep
     // their `BIF_TRAP_EXPORT` function in the trampoline.
     let (func, mfa) = if let Some(export) = active_export.filter(|export| export.bif_number() >= 0)
     {
+        let function = function_at(usize::try_from(export.bif_number()).ok()?)?;
+        (function, export.mfa())
+    } else if arinsal_spec::bif_lookup(module, function, arity8).is_some() {
+        let export = crate::export::export_entry_or_stub(mfa);
         let function = function_at(usize::try_from(export.bif_number()).ok()?)?;
         (function, export.mfa())
     } else {
@@ -1231,6 +1235,32 @@ mod tests {
             super::bif!(crate::natives::bif::self_0)
         );
         similar_asserts::assert_eq!(super::function(-1), 0);
+    }
+
+    #[test]
+    fn monitor_bifs_are_installed_on_their_export_entries() {
+        let entries: [(&str, u8, usize); 4] = [
+            ("monitor", 2, bif!(crate::natives::bif::monitor_2)),
+            ("monitor", 3, bif!(crate::natives::bif::monitor_3)),
+            ("demonitor", 1, bif!(crate::natives::bif::demonitor_1)),
+            ("demonitor", 2, bif!(crate::natives::bif::demonitor_2)),
+        ];
+        let atoms = arinsal_term::global_atoms();
+        let erlang = atoms.intern("erlang").expect("module atom");
+        for (function, arity, expected) in entries {
+            let mfa = (
+                erlang,
+                atoms.intern(function).expect("function atom"),
+                u32::from(arity),
+            );
+            let export = crate::beamasm_integration::make_export(mfa);
+            let number = export.bif_number();
+            similar_asserts::assert_eq!(
+                super::function(number),
+                expected,
+                "erlang:{function}/{arity}"
+            );
+        }
     }
 
     #[test]

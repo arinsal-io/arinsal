@@ -294,3 +294,6 @@ extern "C" fn unlock_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) ->
         arinsal_nif::enif_raise_exception(env, raw::atom(&AM_LOCK_ORDER_VIOLATION))
     }
 }
+
+#[cfg(test)]
+use arinsal_term_test_symbols as _;

@@ -23,376 +23,589 @@ pub use raw::PortTimerReceiver;
 pub(crate) use raw::{BifTimerOwner, BifTimerTree};
 pub(crate) use raw::{TimerWalk, with_scheduler_timer_service};
 
-const NIL: u32 = u32::MAX;
+const TREE_FLAGS: usize = raw::TIME_RBT_FLAGS;
+const RED: usize = raw::TIME_RBT_RED;
+const SAME_TIME: usize = raw::TIME_RBT_SAME_TIME;
+const NOT_IN_TABLE: usize = raw::TIME_RBT_NOT_IN_TABLE;
+const TIMEOUT_YIELD_LIMIT: usize = 100;
 
-struct TreeNode {
-    key: u64,
-    parent: u32,
-    left: u32,
-    right: u32,
-    red: bool,
-    /// First and last timer (`*mut Entry`) at this key; null when none.
-    head: *mut (),
-    tail: *mut (),
+/// The `time_rbt_*` instance of `erl_rbtree.h`, with every node embedded in its timer.
+struct TimerTree<M: crate::SignalMessage> {
+    root: Option<TimerPtr<M>>,
 }
 
-/// Safe arena-backed form of OTP's intrusive red-black tree.
-struct TimerTree {
-    nodes: Vec<Option<TreeNode>>,
-    free: Vec<u32>,
-    root: u32,
-}
-
-impl TimerTree {
-    // Port of erts/emulator/beam/erl_hl_timer.c:343-347, OTP-29.1.1.
+impl<M: crate::SignalMessage> TimerTree<M> {
     fn new() -> Self {
-        Self {
-            nodes: Vec::new(),
-            free: Vec::new(),
-            root: NIL,
-        }
+        Self { root: None }
     }
 
-    // Port of erts/emulator/beam/erl_hl_timer.c:349-378, OTP-29.1.1.
-    fn node(&self, index: u32) -> &TreeNode {
-        self.nodes[index as usize]
-            .as_ref()
-            .expect("live timer tree node")
+    #[cfg(test)]
+    fn root(&self) -> Option<TimerPtr<M>> {
+        self.root
     }
 
-    // Port of erts/emulator/beam/erl_hl_timer.c:349-378, OTP-29.1.1.
-    fn node_mut(&mut self, index: u32) -> &mut TreeNode {
-        self.nodes[index as usize]
-            .as_mut()
-            .expect("live timer tree node")
+    fn parent(node: TimerPtr<M>) -> Option<TimerPtr<M>> {
+        let parent = node.time_parent_word() & !TREE_FLAGS;
+        (parent != 0 && parent != NOT_IN_TABLE)
+            .then(|| TimerPtr::from_arg(std::ptr::with_exposed_provenance_mut(parent)))
     }
 
-    // Port of erts/emulator/beam/erl_hl_timer.c:365-376, OTP-29.1.1.
-    fn parent(&self, index: u32) -> u32 {
-        if index == NIL {
-            NIL
-        } else {
-            self.node(index).parent
-        }
+    fn left(node: TimerPtr<M>) -> Option<TimerPtr<M>> {
+        node.time_children().0
     }
 
-    // Port of erts/emulator/beam/erl_hl_timer.c:373-376, OTP-29.1.1.
-    fn left(&self, index: u32) -> u32 {
-        if index == NIL {
-            NIL
-        } else {
-            self.node(index).left
-        }
+    fn right(node: TimerPtr<M>) -> Option<TimerPtr<M>> {
+        node.time_children().1
     }
 
-    // Port of erts/emulator/beam/erl_hl_timer.c:373-376, OTP-29.1.1.
-    fn right(&self, index: u32) -> u32 {
-        if index == NIL {
-            NIL
-        } else {
-            self.node(index).right
-        }
+    fn red(node: Option<TimerPtr<M>>) -> bool {
+        node.is_some_and(|node| node.time_parent_word() & RED != 0)
     }
 
-    // Port of erts/emulator/beam/erl_hl_timer.c:349-356, OTP-29.1.1.
-    fn red(&self, index: u32) -> bool {
-        index != NIL && self.node(index).red
+    fn set_red(node: TimerPtr<M>) {
+        node.set_time_parent_word(node.time_parent_word() | RED);
     }
 
-    // Port of erts/emulator/beam/erl_rbtree.h: insert and left/right rotations, OTP-29.1.1.
-    fn insert_node(&mut self, key: u64) -> u32 {
-        let mut parent = NIL;
+    fn set_black(node: TimerPtr<M>) {
+        node.set_time_parent_word(node.time_parent_word() & !RED);
+    }
+
+    fn set_parent(node: TimerPtr<M>, parent: Option<TimerPtr<M>>) {
+        let flags = node.time_parent_word() & TREE_FLAGS;
+        node.set_time_parent_word(Self::address(parent) | flags);
+    }
+
+    fn set_left(node: TimerPtr<M>, left: Option<TimerPtr<M>>) {
+        node.set_time_children(left, Self::right(node));
+    }
+
+    fn set_right(node: TimerPtr<M>, right: Option<TimerPtr<M>>) {
+        node.set_time_children(Self::left(node), right);
+    }
+
+    fn address(node: Option<TimerPtr<M>>) -> usize {
+        node.map_or(0, |node| node.as_arg().expose_provenance())
+    }
+
+    // Port of erts/emulator/beam/erl_rbtree.h (time_rbt_lookup_insert), OTP-29.1.1.
+    fn lookup_insert(&mut self, node: TimerPtr<M>) -> Option<TimerPtr<M>> {
+        node.set_time_parent_word(0);
+        node.set_time_children(None, None);
+        node.set_time_same_time(None);
+        let key = node.get().deadline();
+        let mut parent = None;
         let mut cursor = self.root;
-        while cursor != NIL {
-            parent = cursor;
-            match key.cmp(&self.node(cursor).key) {
-                std::cmp::Ordering::Less => cursor = self.node(cursor).left,
-                std::cmp::Ordering::Greater => cursor = self.node(cursor).right,
-                std::cmp::Ordering::Equal => return cursor,
+        while let Some(current) = cursor {
+            parent = Some(current);
+            match key.cmp(&current.get().deadline()) {
+                std::cmp::Ordering::Less => cursor = Self::left(current),
+                std::cmp::Ordering::Greater => cursor = Self::right(current),
+                std::cmp::Ordering::Equal => return Some(current),
             }
         }
-        let index = self.free.pop().unwrap_or_else(|| {
-            let index = u32::try_from(self.nodes.len()).expect("timer tree index overflow");
-            self.nodes.push(None);
-            index
-        });
-        self.nodes[index as usize] = Some(TreeNode {
-            key,
-            parent,
-            left: NIL,
-            right: NIL,
-            red: true,
-            head: std::ptr::null_mut(),
-            tail: std::ptr::null_mut(),
-        });
-        if parent == NIL {
-            self.root = index;
-        } else if key < self.node(parent).key {
-            self.node_mut(parent).left = index;
+
+        if let Some(parent) = parent {
+            Self::set_parent(node, Some(parent));
+            Self::set_red(node);
+            if key < parent.get().deadline() {
+                Self::set_left(parent, Some(node));
+            } else {
+                Self::set_right(parent, Some(node));
+            }
+            self.insert_fixup(node);
         } else {
-            self.node_mut(parent).right = index;
+            Self::set_black(node);
+            self.root = Some(node);
         }
-        self.insert_fixup(index);
-        index
+        None
     }
 
-    // Port of erts/emulator/beam/erl_rbtree.h:565-599, OTP-29.1.1.
-    fn rotate_left(&mut self, x: u32) {
-        let y = self.right(x);
-        let beta = self.left(y);
-        self.node_mut(x).right = beta;
-        if beta != NIL {
-            self.node_mut(beta).parent = x;
+    // Port of erts/emulator/beam/erl_rbtree.h (time_rbt_left_rotate__), OTP-29.1.1.
+    fn rotate_left(&mut self, x: TimerPtr<M>) {
+        let y = Self::right(x).expect("left rotation has a right child");
+        let beta = Self::left(y);
+        Self::set_right(x, beta);
+        if let Some(beta) = beta {
+            Self::set_parent(beta, Some(x));
         }
-        let parent = self.parent(x);
-        self.node_mut(y).parent = parent;
-        if parent == NIL {
-            self.root = y;
-        } else if x == self.left(parent) {
-            self.node_mut(parent).left = y;
+        let parent = Self::parent(x);
+        Self::set_parent(y, parent);
+        if let Some(parent) = parent {
+            if Self::left(parent) == Some(x) {
+                Self::set_left(parent, Some(y));
+            } else {
+                Self::set_right(parent, Some(y));
+            }
         } else {
-            self.node_mut(parent).right = y;
+            self.root = Some(y);
         }
-        self.node_mut(y).left = x;
-        self.node_mut(x).parent = y;
+        Self::set_left(y, Some(x));
+        Self::set_parent(x, Some(y));
     }
 
-    // Port of erts/emulator/beam/erl_rbtree.h:602-637, OTP-29.1.1.
-    fn rotate_right(&mut self, x: u32) {
-        let y = self.left(x);
-        let beta = self.right(y);
-        self.node_mut(x).left = beta;
-        if beta != NIL {
-            self.node_mut(beta).parent = x;
+    // Port of erts/emulator/beam/erl_rbtree.h (time_rbt_right_rotate__), OTP-29.1.1.
+    fn rotate_right(&mut self, x: TimerPtr<M>) {
+        let y = Self::left(x).expect("right rotation has a left child");
+        let beta = Self::right(y);
+        Self::set_left(x, beta);
+        if let Some(beta) = beta {
+            Self::set_parent(beta, Some(x));
         }
-        let parent = self.parent(x);
-        self.node_mut(y).parent = parent;
-        if parent == NIL {
-            self.root = y;
-        } else if x == self.right(parent) {
-            self.node_mut(parent).right = y;
+        let parent = Self::parent(x);
+        Self::set_parent(y, parent);
+        if let Some(parent) = parent {
+            if Self::right(parent) == Some(x) {
+                Self::set_right(parent, Some(y));
+            } else {
+                Self::set_left(parent, Some(y));
+            }
         } else {
-            self.node_mut(parent).left = y;
+            self.root = Some(y);
         }
-        self.node_mut(y).right = x;
-        self.node_mut(x).parent = y;
+        Self::set_right(y, Some(x));
+        Self::set_parent(x, Some(y));
     }
 
-    // Port of erts/emulator/beam/erl_rbtree.h: insert balancing, OTP-29.1.1.
-    fn insert_fixup(&mut self, mut z: u32) {
-        while self.red(self.parent(z)) {
-            let parent = self.parent(z);
-            let grand = self.parent(parent);
-            if parent == self.left(grand) {
-                let uncle = self.right(grand);
-                if self.red(uncle) {
-                    self.node_mut(parent).red = false;
-                    self.node_mut(uncle).red = false;
-                    self.node_mut(grand).red = true;
-                    z = grand;
+    // Port of erts/emulator/beam/erl_rbtree.h (time_rbt_insert_fixup__), OTP-29.1.1.
+    fn insert_fixup(&mut self, mut node: TimerPtr<M>) {
+        while Self::red(Self::parent(node)) {
+            let parent = Self::parent(node).expect("red parent exists");
+            let grand = Self::parent(parent).expect("red parent has a parent");
+            if Some(parent) == Self::left(grand) {
+                let uncle = Self::right(grand);
+                if Self::red(uncle) {
+                    Self::set_black(parent);
+                    Self::set_black(uncle.expect("red uncle exists"));
+                    Self::set_red(grand);
+                    node = grand;
                 } else {
-                    if z == self.right(parent) {
-                        z = parent;
-                        self.rotate_left(z);
+                    if Some(node) == Self::right(parent) {
+                        node = parent;
+                        self.rotate_left(node);
                     }
-                    let parent = self.parent(z);
-                    let grand = self.parent(parent);
-                    self.node_mut(parent).red = false;
-                    self.node_mut(grand).red = true;
+                    let parent = Self::parent(node).expect("rotated parent exists");
+                    let grand = Self::parent(parent).expect("rotated grandparent exists");
+                    Self::set_black(parent);
+                    Self::set_red(grand);
                     self.rotate_right(grand);
                 }
             } else {
-                let uncle = self.left(grand);
-                if self.red(uncle) {
-                    self.node_mut(parent).red = false;
-                    self.node_mut(uncle).red = false;
-                    self.node_mut(grand).red = true;
-                    z = grand;
+                let uncle = Self::left(grand);
+                if Self::red(uncle) {
+                    Self::set_black(parent);
+                    Self::set_black(uncle.expect("red uncle exists"));
+                    Self::set_red(grand);
+                    node = grand;
                 } else {
-                    if z == self.left(parent) {
-                        z = parent;
-                        self.rotate_right(z);
+                    if Some(node) == Self::left(parent) {
+                        node = parent;
+                        self.rotate_right(node);
                     }
-                    let parent = self.parent(z);
-                    let grand = self.parent(parent);
-                    self.node_mut(parent).red = false;
-                    self.node_mut(grand).red = true;
+                    let parent = Self::parent(node).expect("rotated parent exists");
+                    let grand = Self::parent(parent).expect("rotated grandparent exists");
+                    Self::set_black(parent);
+                    Self::set_red(grand);
                     self.rotate_left(grand);
                 }
             }
         }
-        if self.root != NIL {
-            self.node_mut(self.root).red = false;
+        if let Some(root) = self.root {
+            Self::set_black(root);
         }
     }
 
-    // Port of erts/emulator/beam/erl_rbtree.h:718-726, OTP-29.1.1.
-    fn minimum(&self, mut node: u32) -> u32 {
-        while self.left(node) != NIL {
-            node = self.left(node);
+    // Port of erts/emulator/beam/erl_rbtree.h (time_rbt_smallest), OTP-29.1.1.
+    fn smallest(&self) -> Option<TimerPtr<M>> {
+        let mut node = self.root?;
+        while let Some(left) = Self::left(node) {
+            node = left;
+        }
+        Some(node)
+    }
+
+    fn minimum(mut node: TimerPtr<M>) -> TimerPtr<M> {
+        while let Some(left) = Self::left(node) {
+            node = left;
         }
         node
     }
 
-    // Port of erts/emulator/beam/erl_rbtree.h:649-682, OTP-29.1.1.
-    fn transplant(&mut self, old: u32, new: u32) {
-        let parent = self.parent(old);
-        if parent == NIL {
-            self.root = new;
-        } else if old == self.left(parent) {
-            self.node_mut(parent).left = new;
+    // Port of erts/emulator/beam/erl_rbtree.h (time_rbt_replace__), OTP-29.1.1.
+    fn replace(&mut self, old: TimerPtr<M>, new: TimerPtr<M>) {
+        debug_assert_eq!(old.get().deadline(), new.get().deadline());
+        let parent = Self::parent(old);
+        let left = Self::left(old);
+        let right = Self::right(old);
+        if let Some(parent) = parent {
+            if Self::left(parent) == Some(old) {
+                Self::set_left(parent, Some(new));
+            } else {
+                Self::set_right(parent, Some(new));
+            }
         } else {
-            self.node_mut(parent).right = new;
+            debug_assert_eq!(self.root, Some(old));
+            self.root = Some(new);
         }
-        if new != NIL {
-            self.node_mut(new).parent = parent;
+        if let Some(left) = left {
+            Self::set_parent(left, Some(new));
         }
+        if let Some(right) = right {
+            Self::set_parent(right, Some(new));
+        }
+        let flags = old.time_parent_word() & TREE_FLAGS;
+        new.set_time_parent_word(flags);
+        Self::set_parent(new, parent);
+        new.set_time_children(left, right);
     }
 
-    // Port of erts/emulator/beam/erl_rbtree.h:705-925, OTP-29.1.1.
-    fn delete(&mut self, z: u32) {
-        let mut y = z;
-        let mut y_red = self.red(y);
-        let x;
-        let x_parent;
-        if self.left(z) == NIL {
-            x = self.right(z);
-            x_parent = self.parent(z);
-            self.transplant(z, x);
-        } else if self.right(z) == NIL {
-            x = self.left(z);
-            x_parent = self.parent(z);
-            self.transplant(z, x);
+    // Port of erts/emulator/beam/erl_rbtree.h (time_rbt_delete), OTP-29.1.1.
+    fn delete(&mut self, node: TimerPtr<M>) {
+        let mut moved = node;
+        let mut moved_was_red = Self::red(Some(moved));
+        let replacement;
+        let replacement_parent;
+        let replacement_is_left;
+
+        if Self::left(node).is_none() {
+            replacement = Self::right(node);
+            replacement_parent = Self::parent(node);
+            replacement_is_left = replacement_parent.is_some_and(|p| Self::left(p) == Some(node));
+            self.transplant(node, replacement);
+        } else if Self::right(node).is_none() {
+            replacement = Self::left(node);
+            replacement_parent = Self::parent(node);
+            replacement_is_left = replacement_parent.is_some_and(|p| Self::left(p) == Some(node));
+            self.transplant(node, replacement);
         } else {
-            y = self.minimum(self.right(z));
-            y_red = self.red(y);
-            x = self.right(y);
-            if self.parent(y) == z {
-                x_parent = y;
-                if x != NIL {
-                    self.node_mut(x).parent = y;
+            moved = Self::minimum(Self::right(node).expect("two-child node has a right child"));
+            moved_was_red = Self::red(Some(moved));
+            replacement = Self::right(moved);
+            if Self::parent(moved) == Some(node) {
+                replacement_parent = Some(moved);
+                replacement_is_left = false;
+                if let Some(replacement) = replacement {
+                    Self::set_parent(replacement, Some(moved));
                 }
             } else {
-                x_parent = self.parent(y);
-                self.transplant(y, x);
-                let z_right = self.right(z);
-                self.node_mut(y).right = z_right;
-                self.node_mut(z_right).parent = y;
+                replacement_parent = Self::parent(moved);
+                replacement_is_left = true;
+                self.transplant(moved, replacement);
+                let node_right = Self::right(node);
+                Self::set_right(moved, node_right);
+                Self::set_parent(
+                    node_right.expect("two-child node has a right child"),
+                    Some(moved),
+                );
             }
-            self.transplant(z, y);
-            let z_left = self.left(z);
-            self.node_mut(y).left = z_left;
-            self.node_mut(z_left).parent = y;
-            self.node_mut(y).red = self.red(z);
+            self.transplant(node, Some(moved));
+            let node_left = Self::left(node).expect("two-child node has a left child");
+            Self::set_left(moved, Some(node_left));
+            Self::set_parent(node_left, Some(moved));
+            if Self::red(Some(node)) {
+                Self::set_red(moved);
+            } else {
+                Self::set_black(moved);
+            }
         }
-        if !y_red {
-            self.delete_fixup(x, x_parent);
+
+        if !moved_was_red {
+            self.delete_fixup(replacement, replacement_parent, replacement_is_left);
         }
-        self.nodes[z as usize] = None;
-        self.free.push(z);
     }
 
-    // Port of erts/emulator/beam/erl_rbtree.h:774-919, OTP-29.1.1.
-    fn delete_fixup(&mut self, mut x: u32, mut parent: u32) {
-        while x != self.root && !self.red(x) {
-            if parent == NIL {
+    // Port of erts/emulator/beam/erl_rbtree.h (time_rbt_delete), OTP-29.1.1.
+    fn transplant(&mut self, old: TimerPtr<M>, new: Option<TimerPtr<M>>) {
+        let parent = Self::parent(old);
+        if let Some(parent) = parent {
+            if Self::left(parent) == Some(old) {
+                Self::set_left(parent, new);
+            } else {
+                Self::set_right(parent, new);
+            }
+        } else {
+            self.root = new;
+        }
+        if let Some(new) = new {
+            Self::set_parent(new, parent);
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_rbtree.h (time_rbt_delete), OTP-29.1.1.
+    fn delete_fixup(
+        &mut self,
+        mut node: Option<TimerPtr<M>>,
+        mut parent: Option<TimerPtr<M>>,
+        mut node_is_left: bool,
+    ) {
+        while node != self.root && !Self::red(node) {
+            let Some(parent_node) = parent else {
+                break;
+            };
+            let is_left = node.map_or(node_is_left, |node| Self::left(parent_node) == Some(node));
+            if is_left {
+                let mut sibling = Self::right(parent_node);
+                if Self::red(sibling) {
+                    Self::set_black(sibling.expect("red sibling exists"));
+                    Self::set_red(parent_node);
+                    self.rotate_left(parent_node);
+                    sibling = Self::right(parent_node);
+                }
+                if !Self::red(sibling.and_then(Self::left))
+                    && !Self::red(sibling.and_then(Self::right))
+                {
+                    if let Some(sibling) = sibling {
+                        Self::set_red(sibling);
+                    }
+                    node = Some(parent_node);
+                    parent = Self::parent(parent_node);
+                    node_is_left = parent.is_some_and(|p| Self::left(p) == node);
+                } else {
+                    if !Self::red(sibling.and_then(Self::right)) {
+                        if let Some(left) = sibling.and_then(Self::left) {
+                            Self::set_black(left);
+                        }
+                        if let Some(sibling_node) = sibling {
+                            Self::set_red(sibling_node);
+                            self.rotate_right(sibling_node);
+                        }
+                        sibling = Self::right(parent_node);
+                    }
+                    if let Some(sibling) = sibling {
+                        if Self::red(Some(parent_node)) {
+                            Self::set_red(sibling);
+                        } else {
+                            Self::set_black(sibling);
+                        }
+                    }
+                    Self::set_black(parent_node);
+                    if let Some(right) = sibling.and_then(Self::right) {
+                        Self::set_black(right);
+                    }
+                    self.rotate_left(parent_node);
+                    node = self.root;
+                    parent = None;
+                    node_is_left = false;
+                }
+            } else {
+                let mut sibling = Self::left(parent_node);
+                if Self::red(sibling) {
+                    Self::set_black(sibling.expect("red sibling exists"));
+                    Self::set_red(parent_node);
+                    self.rotate_right(parent_node);
+                    sibling = Self::left(parent_node);
+                }
+                if !Self::red(sibling.and_then(Self::right))
+                    && !Self::red(sibling.and_then(Self::left))
+                {
+                    if let Some(sibling) = sibling {
+                        Self::set_red(sibling);
+                    }
+                    node = Some(parent_node);
+                    parent = Self::parent(parent_node);
+                    node_is_left = parent.is_some_and(|p| Self::left(p) == node);
+                } else {
+                    if !Self::red(sibling.and_then(Self::left)) {
+                        if let Some(right) = sibling.and_then(Self::right) {
+                            Self::set_black(right);
+                        }
+                        if let Some(sibling_node) = sibling {
+                            Self::set_red(sibling_node);
+                            self.rotate_left(sibling_node);
+                        }
+                        sibling = Self::left(parent_node);
+                    }
+                    if let Some(sibling) = sibling {
+                        if Self::red(Some(parent_node)) {
+                            Self::set_red(sibling);
+                        } else {
+                            Self::set_black(sibling);
+                        }
+                    }
+                    Self::set_black(parent_node);
+                    if let Some(left) = sibling.and_then(Self::left) {
+                        Self::set_black(left);
+                    }
+                    self.rotate_right(parent_node);
+                    node = self.root;
+                    parent = None;
+                    node_is_left = false;
+                }
+            }
+        }
+        if let Some(node) = node {
+            Self::set_black(node);
+        }
+    }
+
+    /// `time_rbt_foreach`: callback order is unspecified by erts.
+    fn for_each(&self, mut op: impl FnMut(TimerPtr<M>)) {
+        fn walk<M: crate::SignalMessage>(
+            node: Option<TimerPtr<M>>,
+            op: &mut impl FnMut(TimerPtr<M>),
+        ) {
+            if let Some(node) = node {
+                walk(TimerTree::<M>::left(node), op);
+                op(node);
+                walk(TimerTree::<M>::right(node), op);
+            }
+        }
+        walk(self.root, &mut op);
+    }
+
+    #[cfg(test)]
+    fn validate(&self) {
+        fn walk<M: crate::SignalMessage>(
+            node: Option<TimerPtr<M>>,
+            low: Option<u64>,
+            high: Option<u64>,
+        ) -> usize {
+            let Some(node) = node else {
+                return 1;
+            };
+            let key = node.get().deadline();
+            assert!(low.is_none_or(|value| value < key));
+            assert!(high.is_none_or(|value| key < value));
+            if let Some(left) = TimerTree::left(node) {
+                similar_asserts::assert_eq!(TimerTree::parent(left), Some(node));
+            }
+            if let Some(right) = TimerTree::right(node) {
+                similar_asserts::assert_eq!(TimerTree::parent(right), Some(node));
+            }
+            if TimerTree::red(Some(node)) {
+                assert!(!TimerTree::red(TimerTree::left(node)));
+                assert!(!TimerTree::red(TimerTree::right(node)));
+            }
+            let left = walk(TimerTree::left(node), low, Some(key));
+            let right = walk(TimerTree::right(node), Some(key), high);
+            similar_asserts::assert_eq!(left, right, "black height differs at key {key}");
+            left + usize::from(!TimerTree::red(Some(node)))
+        }
+        if let Some(root) = self.root {
+            assert!(!Self::red(Some(root)));
+            assert_eq!(Self::parent(root), None);
+        }
+        walk(self.root, None, None);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SameTimeListYieldState {
+    dummy: i32,
+}
+
+struct ErtsYieldingTimeoutState<M: crate::SignalMessage> {
+    root: Option<TimerPtr<M>>,
+    state: SameTimeListYieldState,
+}
+
+// Port of erts/emulator/beam/erl_hl_timer.c (same_time_list_insert), OTP-29.1.1.
+fn same_time_list_insert<M: crate::SignalMessage>(root: TimerPtr<M>, timer: TimerPtr<M>) {
+    let Some(first) = root.time_same_time() else {
+        let root_slot = root.time_same_time_slot();
+        debug_assert_eq!(root_slot & TREE_FLAGS, 0);
+        timer.set_time_parent_word(root_slot | SAME_TIME);
+        timer.set_time_list_links(Some(timer), Some(timer));
+        root.set_time_same_time(Some(timer));
+        return;
+    };
+    let last = first
+        .time_list_links()
+        .0
+        .expect("same-time ring has a tail");
+    timer.set_time_parent_word(SAME_TIME);
+    timer.set_time_list_links(Some(last), Some(first));
+    first.set_time_list_links(Some(timer), first.time_list_links().1);
+    last.set_time_list_links(last.time_list_links().0, Some(timer));
+}
+
+// Port of erts/emulator/beam/erl_hl_timer.c (same_time_list_delete), OTP-29.1.1.
+fn same_time_list_delete<M: crate::SignalMessage>(timer: TimerPtr<M>) {
+    let parent = timer.time_parent_word();
+    debug_assert_ne!(parent & SAME_TIME, 0);
+    let root_slot = parent & !SAME_TIME;
+    let (prev, next) = timer.time_list_links();
+    let next = next.expect("linked same-time timer has a next timer");
+    if next == timer {
+        debug_assert_ne!(root_slot, 0);
+        debug_assert_eq!(TimerPtr::time_root_slot_get(root_slot), Some(timer));
+        TimerPtr::<M>::time_root_slot_set(root_slot, None);
+    } else {
+        if root_slot != 0 {
+            TimerPtr::<M>::time_root_slot_set(root_slot, Some(next));
+            next.set_time_parent_word(root_slot | SAME_TIME);
+        }
+        let prev = prev.expect("same-time ring has a previous timer");
+        next.set_time_list_links(Some(prev), next.time_list_links().1);
+        prev.set_time_list_links(prev.time_list_links().0, Some(next));
+    }
+}
+
+// Port of erts/emulator/beam/erl_hl_timer.c (same_time_list_new_root), OTP-29.1.1.
+fn same_time_list_new_root<M: crate::SignalMessage>(root: TimerPtr<M>) {
+    if let Some(timer) = root.time_same_time() {
+        timer.set_time_parent_word(root.time_same_time_slot() | SAME_TIME);
+    }
+}
+
+// Port of erts/emulator/beam/erl_hl_timer.c (same_time_list_foreach), OTP-29.1.1.
+fn same_time_list_foreach<M: crate::SignalMessage>(
+    root: Option<TimerPtr<M>>,
+    mut op: impl FnMut(TimerPtr<M>),
+) {
+    if let Some(root) = root {
+        let first = root;
+        let mut timer = first;
+        loop {
+            op(timer);
+            timer = timer
+                .time_list_links()
+                .1
+                .expect("same-time ring has a next timer");
+            if timer == first {
                 break;
             }
-            if x == self.left(parent) {
-                let mut sibling = self.right(parent);
-                if self.red(sibling) {
-                    self.node_mut(sibling).red = false;
-                    self.node_mut(parent).red = true;
-                    self.rotate_left(parent);
-                    sibling = self.right(parent);
-                }
-                if !self.red(self.left(sibling)) && !self.red(self.right(sibling)) {
-                    if sibling != NIL {
-                        self.node_mut(sibling).red = true;
-                    }
-                    x = parent;
-                    parent = self.parent(x);
-                } else {
-                    if !self.red(self.right(sibling)) {
-                        let left = self.left(sibling);
-                        if left != NIL {
-                            self.node_mut(left).red = false;
-                        }
-                        if sibling != NIL {
-                            self.node_mut(sibling).red = true;
-                            self.rotate_right(sibling);
-                        }
-                        sibling = self.right(parent);
-                    }
-                    if sibling != NIL {
-                        self.node_mut(sibling).red = self.red(parent);
-                    }
-                    self.node_mut(parent).red = false;
-                    let right = self.right(sibling);
-                    if right != NIL {
-                        self.node_mut(right).red = false;
-                    }
-                    self.rotate_left(parent);
-                    x = self.root;
-                    parent = NIL;
-                }
-            } else {
-                let mut sibling = self.left(parent);
-                if self.red(sibling) {
-                    self.node_mut(sibling).red = false;
-                    self.node_mut(parent).red = true;
-                    self.rotate_right(parent);
-                    sibling = self.left(parent);
-                }
-                if !self.red(self.right(sibling)) && !self.red(self.left(sibling)) {
-                    if sibling != NIL {
-                        self.node_mut(sibling).red = true;
-                    }
-                    x = parent;
-                    parent = self.parent(x);
-                } else {
-                    if !self.red(self.left(sibling)) {
-                        let right = self.right(sibling);
-                        if right != NIL {
-                            self.node_mut(right).red = false;
-                        }
-                        if sibling != NIL {
-                            self.node_mut(sibling).red = true;
-                            self.rotate_left(sibling);
-                        }
-                        sibling = self.left(parent);
-                    }
-                    if sibling != NIL {
-                        self.node_mut(sibling).red = self.red(parent);
-                    }
-                    self.node_mut(parent).red = false;
-                    let left = self.left(sibling);
-                    if left != NIL {
-                        self.node_mut(left).red = false;
-                    }
-                    self.rotate_right(parent);
-                    x = self.root;
-                    parent = NIL;
-                }
-            }
-        }
-        if x != NIL {
-            self.node_mut(x).red = false;
         }
     }
+}
 
-    // Port of erts/emulator/beam/erl_rbtree.h: smallest and lookup, OTP-29.1.1.
-    fn first_at_or_before(&self, limit: u64) -> Option<u32> {
-        if self.root == NIL {
-            return None;
+// Port of erts/emulator/beam/erl_hl_timer.c (same_time_list_foreach_destroy_yielding),
+// OTP-29.1.1.
+fn same_time_list_foreach_destroy_yielding<M: crate::SignalMessage>(
+    root: TimerPtr<M>,
+    state: &mut SameTimeListYieldState,
+    limit: usize,
+    mut op: impl FnMut(TimerPtr<M>),
+) -> bool {
+    debug_assert_eq!(state.dummy, 0);
+    let Some(mut timer) = root.time_same_time() else {
+        return false;
+    };
+    let root_slot = root.time_same_time_slot();
+    debug_assert_eq!(timer.time_parent_word(), root_slot | SAME_TIME);
+    let end = timer
+        .time_list_links()
+        .0
+        .expect("same-time ring has an end");
+    end.set_time_list_links(end.time_list_links().0, None);
+
+    let mut remaining = limit;
+    loop {
+        let current = timer;
+        let next = current.time_list_links().1;
+        op(current);
+        let Some(next) = next else {
+            root.set_time_same_time(None);
+            return false;
+        };
+        timer = next;
+        remaining -= 1;
+        if remaining == 0 {
+            root.set_time_same_time(Some(timer));
+            end.set_time_list_links(end.time_list_links().0, Some(timer));
+            timer.set_time_list_links(Some(end), timer.time_list_links().1);
+            timer.set_time_parent_word(root_slot | SAME_TIME);
+            return true;
         }
-        let first = self.minimum(self.root);
-        (self.node(first).key <= limit).then_some(first)
-    }
-
-    /// Every node with its timers, in arena order.
-    fn for_each(&self, mut op: impl FnMut(&TreeNode)) {
-        self.nodes.iter().flatten().for_each(&mut op);
     }
 }
 
@@ -400,15 +613,6 @@ impl TimerTree {
 /// the scheduler whose service owns it. The handle's reference keeps the timer live.
 pub(crate) fn timer_sid<M: crate::SignalMessage>(timer: u64) -> usize {
     TimerPtr::<M>::from_word(timer).sid()
-}
-
-/// The timer a time-tree or id-index link names.
-fn tree_timer<M: crate::SignalMessage>(link: *mut ()) -> Option<TimerPtr<M>> {
-    (!link.is_null()).then(|| TimerPtr::from_arg(link))
-}
-
-fn tree_link<M: crate::SignalMessage>(timer: Option<TimerPtr<M>>) -> *mut () {
-    timer.map_or(std::ptr::null_mut(), TimerPtr::as_arg)
 }
 
 /// Marks a timer id taken from an Erlang reference key, apart from the sequential ids.
@@ -516,8 +720,11 @@ const SERVICE_TIMER_ARG: *mut () = std::ptr::null_mut();
 pub(crate) struct WheelData<M: crate::SignalMessage> {
     /// `srv->service_timer`: set at the earliest time-tree timeout.
     service_timer: Pin<Box<TWheelTimer>>,
-    /// `srv->time_tree`: timers too far ahead for the wheel.
-    high_level: TimerTree,
+    /// `srv->time_tree`: representative timer nodes too far ahead for the wheel.
+    time_tree: TimerTree<M>,
+    /// `srv->next_timeout` and `srv->yield`.
+    next_timeout: Option<TimerPtr<M>>,
+    yielding: ErtsYieldingTimeoutState<M>,
     /// `srv->btm_tree`: the BIF timers started with a reference, by `refn`.
     btm_tree: BtmTree<M>,
     entry_count: usize,
@@ -533,7 +740,6 @@ pub(crate) struct WheelData<M: crate::SignalMessage> {
 
 struct StartedTimeout<M: crate::SignalMessage> {
     id: u64,
-    index: TimerPtr<M>,
     /// `None` when a canceller won the `btm.state` CAS: the message is its own.
     payload: Option<TimerPayload<M>>,
     port_receiver: Option<PortTimerReceiver>,
@@ -611,46 +817,28 @@ impl<M: crate::SignalMessage> WheelData<M> {
         index
     }
 
+    // Port of erts/emulator/beam/erl_hl_timer.c (create_hl_timer), OTP-29.1.1.
     fn insert_hl_timer(&mut self, tw: &mut TimerWheel, index: TimerPtr<M>) {
         let deadline = index.get().deadline();
-        let node = self.high_level.insert_node(deadline);
-        let tail = tree_timer::<M>(self.high_level.node(node).tail);
+        if self
+            .next_timeout
+            .is_none_or(|current| deadline < current.get().deadline())
         {
-            let entry = index.get();
-            entry.set_tree_node(node);
-            entry.set_tree_prev(tail);
-            entry.set_tree_next(None);
-        }
-        match tail {
-            None => self.high_level.node_mut(node).head = index.as_arg(),
-            Some(tail) => tail.get().set_tree_next(Some(index)),
-        }
-        self.high_level.node_mut(node).tail = index.as_arg();
-        self.set_service_timer(tw);
-    }
-
-    // Port of erts/emulator/beam/erl_hl_timer.c (set_service_timer), OTP-29.1.1.
-    fn set_service_timer(&mut self, tw: &mut TimerWheel) {
-        let first = self
-            .high_level
-            .first_at_or_before(u64::MAX)
-            .map(|node| self.high_level.node(node).key);
-        let current = self
-            .service_timer
-            .is_active()
-            .then(|| self.service_timer.read_timeout());
-        let wanted = first.map(|key| key.min(i64::MAX as u64) as i64);
-        if current == wanted {
-            return;
-        }
-        tw.cancel_timer(self.service_timer.as_ref());
-        if let Some(pos) = wanted {
+            if self.next_timeout.is_some() {
+                tw.cancel_timer(self.service_timer.as_ref());
+            }
             tw.set_timer(
                 self.service_timer.as_ref(),
                 timer_timeout,
                 SERVICE_TIMER_ARG,
-                pos,
+                deadline.min(i64::MAX as u64) as i64,
             );
+            self.next_timeout = Some(index);
+        }
+
+        if let Some(representative) = self.time_tree.lookup_insert(index) {
+            index.set_time_same_time(Some(representative));
+            same_time_list_insert(representative, index);
         }
     }
 
@@ -678,26 +866,42 @@ impl<M: crate::SignalMessage> WheelData<M> {
         }
     }
 
-    fn remove_hl_timer(&mut self, index: TimerPtr<M>) {
-        let (node, prev, next) = {
-            let entry = index.get();
-            (entry.tree_node(), entry.tree_prev(), entry.tree_next())
-        };
-        match prev {
-            None => self.high_level.node_mut(node).head = tree_link(next),
-            Some(prev) => prev.get().set_tree_next(next),
+    // Port of erts/emulator/beam/erl_hl_timer.c (hlt_delete_timer), OTP-29.1.1.
+    fn delete_hl_timer(&mut self, tw: &mut TimerWheel, index: TimerPtr<M>) {
+        let parent = index.time_parent_word();
+        if parent == NOT_IN_TABLE {
+            return;
         }
-        match next {
-            None => self.high_level.node_mut(node).tail = tree_link(prev),
-            Some(next) => next.get().set_tree_prev(prev),
+        if parent & SAME_TIME != 0 {
+            same_time_list_delete(index);
+        } else if let Some(first) = index.time_same_time() {
+            let container = first
+                .time_list_links()
+                .0
+                .expect("same-time representative has a tail");
+            same_time_list_delete(container);
+            container.set_time_same_time(index.time_same_time());
+            same_time_list_new_root(container);
+            self.time_tree.replace(index, container);
+            if self.next_timeout == Some(index) {
+                self.next_timeout = Some(container);
+            }
+        } else {
+            self.time_tree.delete(index);
+            if self.next_timeout == Some(index) {
+                tw.cancel_timer(self.service_timer.as_ref());
+                self.next_timeout = self.time_tree.smallest();
+                if let Some(next) = self.next_timeout {
+                    tw.set_timer(
+                        self.service_timer.as_ref(),
+                        timer_timeout,
+                        SERVICE_TIMER_ARG,
+                        next.get().deadline().min(i64::MAX as u64) as i64,
+                    );
+                }
+            }
         }
-        if self.high_level.node(node).head.is_null() {
-            self.high_level.delete(node);
-        }
-        let entry = index.get();
-        entry.set_tree_node(NIL);
-        entry.set_tree_prev(None);
-        entry.set_tree_next(None);
+        index.set_time_parent_word(NOT_IN_TABLE);
     }
 
     /// Frees the entry; the payload is `None` when the canceller that won the `btm.state` CAS
@@ -758,7 +962,6 @@ impl<M: crate::SignalMessage> WheelData<M> {
         self.entry_count -= 1;
         StartedTimeout {
             id,
-            index,
             payload,
             port_receiver: entry.as_mut().take_port_receiver(),
         }
@@ -773,6 +976,79 @@ impl<M: crate::SignalMessage> WheelData<M> {
     }
 }
 
+fn timeout_entry<M, F>(
+    data: &mut WheelData<M>,
+    fire: &mut F,
+    wheel: &mut TimerWheel,
+    index: TimerPtr<M>,
+    high_level: bool,
+) where
+    M: crate::SignalMessage,
+    F: FnMut(u64, TimerEvent<M>, &mut TimerWheel, &mut WheelData<M>),
+{
+    let timeout = data.timeout_start(index);
+    if let Some(payload) = timeout.payload {
+        (fire)(
+            timeout.id,
+            TimerEvent {
+                timer: index.to_word(),
+                payload,
+                port_receiver: timeout.port_receiver,
+            },
+            wheel,
+            data,
+        );
+    }
+    if high_level {
+        // Port of erts/emulator/beam/erl_hl_timer.c (hlt_timeout), OTP-29.1.1.
+        index.set_time_parent_word(NOT_IN_TABLE);
+    }
+    data.timeout_finish(index);
+}
+
+// Port of erts/emulator/beam/erl_hl_timer.c (hlt_service_timeout), OTP-29.1.1.
+fn hlt_service_timeout<M, F>(data: &mut WheelData<M>, fire: &mut F, wheel: &mut TimerWheel)
+where
+    M: crate::SignalMessage,
+    F: FnMut(u64, TimerEvent<M>, &mut TimerWheel, &mut WheelData<M>),
+{
+    let timer = data.next_timeout.expect("service timer has a next timeout");
+    debug_assert!(data.yielding.root.is_none_or(|root| root == timer));
+    debug_assert!(timer.get().deadline() <= data.now);
+
+    if data.yielding.root.is_none() {
+        data.time_tree.delete(timer);
+        timer.set_time_parent_word(NOT_IN_TABLE);
+    }
+
+    let mut state = data.yielding.state;
+    let yielding = if timer.time_same_time().is_none() && data.yielding.root.is_none() {
+        false
+    } else {
+        same_time_list_foreach_destroy_yielding(timer, &mut state, TIMEOUT_YIELD_LIMIT, |index| {
+            timeout_entry(data, fire, wheel, index, true);
+        })
+    };
+    data.yielding.state = state;
+
+    if yielding {
+        data.yielding.root = Some(timer);
+    } else {
+        data.yielding.root = None;
+        timeout_entry(data, fire, wheel, timer, true);
+        data.next_timeout = data.time_tree.smallest();
+    }
+
+    if let Some(next) = data.next_timeout {
+        wheel.set_timer(
+            data.service_timer.as_ref(),
+            timer_timeout,
+            SERVICE_TIMER_ARG,
+            next.get().deadline().min(i64::MAX as u64) as i64,
+        );
+    }
+}
+
 struct ServiceTimeoutContext<'a, M: crate::SignalMessage, F> {
     data: &'a mut WheelData<M>,
     fire: &'a mut F,
@@ -783,44 +1059,12 @@ where
     M: crate::SignalMessage,
     F: FnMut(u64, TimerEvent<M>, &mut TimerWheel, &mut WheelData<M>),
 {
-    fn timeout(&mut self, _wheel: &mut TimerWheel, arg: *mut ()) {
+    fn timeout(&mut self, wheel: &mut TimerWheel, arg: *mut ()) {
         if arg == SERVICE_TIMER_ARG {
-            while let Some(node) = self.data.high_level.first_at_or_before(self.data.now) {
-                let index = TimerPtr::<M>::from_arg(self.data.high_level.node(node).head);
-                self.data.remove_hl_timer(index);
-                let timeout = self.data.timeout_start(index);
-                let index = timeout.index;
-                if let Some(payload) = timeout.payload {
-                    (self.fire)(
-                        timeout.id,
-                        TimerEvent {
-                            timer: index.to_word(),
-                            payload,
-                            port_receiver: timeout.port_receiver,
-                        },
-                        _wheel,
-                        self.data,
-                    );
-                }
-                self.data.timeout_finish(index);
-            }
+            hlt_service_timeout(self.data, self.fire, wheel);
         } else {
             let index = TimerPtr::<M>::from_arg(arg);
-            let timeout = self.data.timeout_start(index);
-            let index = timeout.index;
-            if let Some(payload) = timeout.payload {
-                (self.fire)(
-                    timeout.id,
-                    TimerEvent {
-                        timer: index.to_word(),
-                        payload,
-                        port_receiver: timeout.port_receiver,
-                    },
-                    _wheel,
-                    self.data,
-                );
-            }
-            self.data.timeout_finish(index);
+            timeout_entry(self.data, self.fire, wheel, index, false);
         }
     }
 }
@@ -862,7 +1106,12 @@ impl<M: crate::SignalMessage> Wheel<M> {
             tw: TimerWheel::new(now as i64),
             data: WheelData {
                 service_timer: Box::pin(TWheelTimer::new()),
-                high_level: TimerTree::new(),
+                time_tree: TimerTree::new(),
+                next_timeout: None,
+                yielding: ErtsYieldingTimeoutState {
+                    root: None,
+                    state: SameTimeListYieldState::default(),
+                },
                 btm_tree: BtmTree::default(),
                 entry_count: 0,
                 schedule_cleanup,
@@ -940,8 +1189,7 @@ impl<M: crate::SignalMessage> Wheel<M> {
     fn take_wheel(&mut self, index: TimerPtr<M>) -> (u64, u64, Option<TimerPayload<M>>) {
         let Wheel { tw, data } = self;
         if index.get().hlt() {
-            data.remove_hl_timer(index);
-            data.set_service_timer(tw);
+            data.delete_hl_timer(tw, index);
         } else {
             tw.cancel_timer(index.get().tw());
         }
@@ -1047,7 +1295,6 @@ impl<M: crate::SignalMessage> Wheel<M> {
         data.now = data.now.max(now);
         let mut context = ServiceTimeoutContext { data, fire };
         tw.bump_timers(now.min(i64::MAX as u64) as i64, &mut context);
-        data.set_service_timer(tw);
     }
 }
 
@@ -1062,13 +1309,14 @@ impl<M: crate::SignalMessage> Drop for Wheel<M> {
                 timers.push(TimerPtr::<M>::from_arg(arg));
             }
         });
-        self.high_level.for_each(|node| {
-            let mut timer = tree_timer::<M>(node.head);
-            while let Some(index) = timer {
-                timers.push(index);
-                timer = index.get().tree_next();
-            }
+        self.time_tree.for_each(|representative| {
+            timers.push(representative);
+            same_time_list_foreach(representative.time_same_time(), |timer| timers.push(timer));
         });
+        if let Some(root) = self.yielding.root {
+            timers.push(root);
+            same_time_list_foreach(root.time_same_time(), |timer| timers.push(timer));
+        }
         for index in timers {
             self.unlink_bif_target(index);
             if !index.get().hlt() && index.get().tw().is_active() {
@@ -1083,38 +1331,9 @@ impl<M: crate::SignalMessage> Drop for Wheel<M> {
 mod tests {
     use super::*;
 
-    fn validate_tree(tree: &TimerTree) {
-        fn walk(tree: &TimerTree, node: u32, low: Option<u64>, high: Option<u64>) -> usize {
-            if node == NIL {
-                return 1;
-            }
-            let current = tree.node(node);
-            assert!(low.is_none_or(|value| value < current.key));
-            assert!(high.is_none_or(|value| current.key < value));
-            if current.left != NIL {
-                similar_asserts::assert_eq!(tree.node(current.left).parent, node);
-            }
-            if current.right != NIL {
-                similar_asserts::assert_eq!(tree.node(current.right).parent, node);
-            }
-            if current.red {
-                assert!(!tree.red(current.left) && !tree.red(current.right));
-            }
-            let left = walk(tree, current.left, low, Some(current.key));
-            let right = walk(tree, current.right, Some(current.key), high);
-            similar_asserts::assert_eq!(left, right, "black height differs at key {}", current.key);
-            left + usize::from(!current.red)
-        }
-        if tree.root != NIL {
-            assert!(!tree.node(tree.root).red);
-            similar_asserts::assert_eq!(tree.node(tree.root).parent, NIL);
-        }
-        walk(tree, tree.root, None, None);
-    }
-
     #[test]
     fn rb_tree_insert_delete_fixups_preserve_invariants() {
-        let mut tree = TimerTree::new();
+        let mut wheel = test_wheel(0);
         let mut keys: Vec<u64> = (1..=2_000).collect();
         let mut seed = 0x1234_5678_u64;
         for i in (1..keys.len()).rev() {
@@ -1122,29 +1341,19 @@ mod tests {
             keys.swap(i, seed as usize % (i + 1));
         }
         for key in &keys {
-            tree.insert_node(*key);
-            validate_tree(&tree);
+            wheel.insert(
+                refn(*key),
+                TIMER_WHEEL_MSEC as u64 + *key,
+                TimerPayload::Message(Pid::new(0, 0), *key as u32, true),
+            );
+            wheel.time_tree.validate();
         }
         for key in keys {
-            let node = tree.first_at_or_before(key).unwrap();
-            let found = if tree.node(node).key == key {
-                node
-            } else {
-                let mut cursor = tree.root;
-                while cursor != NIL && tree.node(cursor).key != key {
-                    cursor = if key < tree.node(cursor).key {
-                        tree.left(cursor)
-                    } else {
-                        tree.right(cursor)
-                    };
-                }
-                cursor
-            };
-            assert_ne!(found, NIL);
-            tree.delete(found);
-            validate_tree(&tree);
+            wheel.cancel(refn(key)).expect("timer remains in the tree");
+            wheel.time_tree.validate();
         }
-        similar_asserts::assert_eq!(tree.root, NIL);
+        similar_asserts::assert_eq!(wheel.time_tree.root(), None);
+        similar_asserts::assert_eq!(thread_progress(), 2_000);
     }
 
     /// A scheduled later-op: `lop->func` and `lop->data`.
@@ -1409,11 +1618,73 @@ mod tests {
         similar_asserts::assert_eq!(bump(&mut wheel, 50), [refn(5)]);
         assert!(wheel.check_next_timeout_time(|| 50) <= deadline);
         similar_asserts::assert_eq!(bump(&mut wheel, deadline - 1), Vec::<u64>::new());
-        similar_asserts::assert_eq!(bump(&mut wheel, deadline), [refn(1), refn(3)]);
+        similar_asserts::assert_eq!(bump(&mut wheel, deadline), [refn(3), refn(1)]);
         similar_asserts::assert_eq!(wheel.remaining(refn(4)), Some(5));
         similar_asserts::assert_eq!(bump(&mut wheel, deadline + 5), [refn(4)]);
         assert!(!wheel.has_timers());
         assert!(!wheel.service_timer.is_active());
+    }
+
+    #[test]
+    fn deleting_a_same_time_representative_promotes_the_last_list_timer() {
+        let mut wheel = test_wheel(0);
+        let deadline = TIMER_WHEEL_MSEC as u64 + 100;
+        for id in 1..=3 {
+            wheel.insert(
+                refn(id),
+                deadline,
+                TimerPayload::Message(Pid::new(0, 0), id as u32, true),
+            );
+        }
+
+        wheel.cancel(refn(1)).expect("representative is active");
+        wheel.time_tree.validate();
+        similar_asserts::assert_eq!(
+            wheel.next_timeout.map(|timer| timer.get().id()),
+            Some(refn(3))
+        );
+        similar_asserts::assert_eq!(
+            wheel.time_tree.smallest().map(|timer| timer.get().id()),
+            Some(refn(3))
+        );
+
+        let mut fired = Vec::new();
+        wheel.bump_timers(deadline, &mut |id, _, _, _| fired.push(id));
+        similar_asserts::assert_eq!(fired, [refn(2), refn(3)]);
+        assert!(wheel.time_tree.root().is_none());
+        similar_asserts::assert_eq!(thread_progress(), 3);
+    }
+
+    #[test]
+    fn same_time_time_tree_yields_after_one_hundred_before_the_representative() {
+        let mut wheel = test_wheel(0);
+        let deadline = TIMER_WHEEL_MSEC as u64 + 100;
+        for id in 1..=205 {
+            wheel.insert(
+                refn(id),
+                deadline,
+                TimerPayload::Message(Pid::new(0, 0), id as u32, true),
+            );
+        }
+
+        let mut fired = Vec::new();
+        let mut observed_yield_root = false;
+        wheel.bump_timers(deadline, &mut |id, _, _, data| {
+            fired.push(id);
+            if id == refn(102) {
+                observed_yield_root =
+                    data.yielding.root.map(|timer| timer.get().id()) == Some(refn(1));
+            }
+        });
+        similar_asserts::assert_eq!(fired, (2..=205).chain([1]).map(refn).collect::<Vec<_>>(),);
+        assert!(
+            observed_yield_root,
+            "next service callback sees the yielded representative"
+        );
+        assert!(wheel.yielding.root.is_none());
+        assert!(wheel.next_timeout.is_none());
+        assert!(!wheel.service_timer.is_active());
+        similar_asserts::assert_eq!(thread_progress(), 205);
     }
 
     #[test]

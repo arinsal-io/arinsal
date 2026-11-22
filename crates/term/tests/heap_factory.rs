@@ -1,5 +1,8 @@
 //! `ErtsHeapFactory` of a process (`FACTORY_HALLOC`): prealloc init, park/open, close, undo.
 
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use arinsal_term::{HeapFactory, ProcessHeap};
 
 fn fill(block: &mut arinsal_term::HeapReservation<'_, ProcessHeap>, words: usize) {

@@ -964,3 +964,6 @@ mod arithmetic_reduction_tests {
         assert_eq!(reduction_charge("div", &[left, right]), 4_000);
     }
 }
+
+#[cfg(test)]
+use arinsal_term_test_symbols as _;

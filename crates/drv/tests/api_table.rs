@@ -1,5 +1,6 @@
 //! The driver API table matches the installed OTP 29.1.1 `erl_driver.h`, and every
 //! `Core` entry is a dynamic symbol of the executable.
+use arinsal_term_test_symbols as _;
 
 use std::collections::BTreeSet;
 use std::ffi::CString;

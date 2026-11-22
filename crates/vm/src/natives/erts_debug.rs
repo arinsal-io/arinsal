@@ -1289,15 +1289,13 @@ fn internal_state_tuple_get(
     if let [OwnedTerm::Atom(name), OwnedTerm::Atom(node)] = fields.as_slice()
         && name == "connection_id"
     {
-        let tables = crate::node_tables::lock();
-        let Some(entry) = tables
-            .entries
-            .get(node)
-            .map(|dep| dep.lock())
-            .filter(|entry| entry.connected)
-        else {
+        let Some(dep) = crate::node_tables::find_dist_entry(node) else {
             return Err(badarg());
         };
+        let entry = dep.lock();
+        if !entry.connected {
+            return Err(badarg());
+        }
         return int(process, entry.connection_id as usize).map(Some);
     }
     if let [OwnedTerm::Atom(name), _] = fields.as_slice()
@@ -1442,13 +1440,10 @@ fn internal_state_tuple_get(
             Ok(Some(Term::small(0).unwrap()))
         }
         ("channel_number", OwnedTerm::Atom(node)) => {
-            let tables = crate::node_tables::lock();
-            let channel = tables
-                .entries
-                .get(node)
-                .map(|dep| dep.lock())
-                .filter(|entry| entry.connected)
-                .map(|entry| entry.connection_id);
+            let channel = crate::node_tables::find_dist_entry(node).and_then(|dep| {
+                let entry = dep.lock();
+                entry.connected.then_some(entry.connection_id)
+            });
             match channel {
                 Some(channel) => int(process, channel as usize).map(Some),
                 None => Ok(Some(Term::atom(arinsal_term::atoms::UNDEFINED))),
@@ -1456,20 +1451,17 @@ fn internal_state_tuple_get(
         }
         ("channel_number", _) => Ok(Some(Term::atom(arinsal_term::atoms::UNDEFINED))),
         ("dist_ctrl", OwnedTerm::Atom(node)) => {
-            let tables = crate::node_tables::lock();
-            let controller = tables
-                .entries
-                .get(node)
-                .map(|dep| dep.lock())
-                .filter(|entry| entry.connected)
-                .and_then(|entry| {
+            let controller = crate::node_tables::find_dist_entry(node).and_then(|dep| {
+                let entry = dep.lock();
+                entry.connected.then(|| {
                     entry.dist.as_ref().and_then(|state| {
                         state
                             .port_id
                             .and_then(Term::port)
                             .or_else(|| state.owner.to_term())
                     })
-                });
+                })?
+            });
             Ok(Some(controller.unwrap_or_else(|| {
                 Term::atom(arinsal_term::atoms::UNDEFINED)
             })))
@@ -2646,15 +2638,13 @@ pub(crate) fn internal_state_set(
                 return Ok(Term::atom(arinsal_term::atoms::FALSE));
             };
             let connection_id = {
-                let tables = crate::node_tables::lock();
-                let Some(entry) = tables
-                    .entries
-                    .get(&node)
-                    .map(|dep| dep.lock())
-                    .filter(|entry| entry.connected)
-                else {
+                let Some(dep) = crate::node_tables::find_dist_entry(&node) else {
                     return Ok(Term::atom(arinsal_term::atoms::FALSE));
                 };
+                let entry = dep.lock();
+                if !entry.connected {
+                    return Ok(Term::atom(arinsal_term::atoms::FALSE));
+                }
                 entry.connection_id
             };
             crate::dist::kill_connection(runtime, &node, connection_id)?;

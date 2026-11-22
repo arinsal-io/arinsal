@@ -462,13 +462,16 @@ impl SubtractContext {
                             unreachable!("scratch was just set to the LHS array")
                         };
                         let mut iterator = self.lhs_original;
-                        if !elements.fill_with(self.lhs_remaining, || {
-                            let (head, tail) = cons_cell(iterator)?;
-                            iterator = tail;
-                            Some(head)
-                        }) {
-                            return Err(TermError::BadArg);
+                        let mut list_cursor = is_list(iterator);
+                        while list_cursor {
+                            let cell = Cons::expect_list(iterator);
+                            if !elements.push(cell.head()) {
+                                return Err(TermError::BadArg);
+                            }
+                            iterator = cell.tail();
+                            list_cursor = is_list(iterator);
                         }
+                        debug_assert_eq!(elements.len(), self.lhs_remaining);
                         self.iterator = self.rhs_original;
                         self.stage = SubtractStage::NaiveLhs;
                     } else {
@@ -533,10 +536,12 @@ impl SubtractContext {
         };
         let budget = bif_reds_left(process).saturating_mul(16);
         let mut checks = 0usize;
-        while checks < budget {
-            let Some((value, next)) = cons_cell(self.iterator) else {
-                break;
-            };
+        let mut iterator = self.iterator;
+        let mut list_cursor = is_list(iterator);
+        while checks < budget && list_cursor {
+            let cell = Cons::expect_list(iterator);
+            let value = cell.head();
+            let next = cell.tail();
             if let Some(found_at) = elements
                 .as_slice()
                 .iter()
@@ -545,14 +550,16 @@ impl SubtractContext {
                 elements.shift_down(found_at);
             }
             checks = checks.saturating_add(elements.len().max(1));
-            self.iterator = next;
+            iterator = next;
+            list_cursor = is_list(iterator);
         }
+        self.iterator = iterator;
         bump_reds(process, checks.min(budget) / 16);
-        if self.iterator != Term::NIL {
-            if !is_list(self.iterator) {
-                return Err(TermError::BadArg);
-            }
+        if list_cursor {
             return Ok(None);
+        }
+        if iterator != Term::NIL {
+            return Err(TermError::BadArg);
         }
         let values = elements.as_slice();
         if values.is_empty() {
@@ -701,20 +708,22 @@ fn subtract_get_length(
     count: &mut usize,
 ) -> Result<bool, TermError> {
     let budget = bif_reds_left(process).saturating_mul(32);
-    let mut scanned = 0;
-    while scanned < budget {
-        let Some((_, tail)) = cons_cell(*iterator) else {
-            break;
-        };
-        *iterator = tail;
-        *count += 1;
+    let mut cursor = *iterator;
+    let mut scanned = 0usize;
+    let mut list_cursor = is_list(cursor);
+    while scanned < budget && list_cursor {
+        let cell = Cons::expect_list(cursor);
+        cursor = cell.tail();
         scanned += 1;
+        list_cursor = is_list(cursor);
     }
-    if *iterator != Term::NIL && !is_list(*iterator) {
+    if !list_cursor && cursor != Term::NIL {
         return Err(TermError::BadArg);
     }
     bump_reds(process, scanned / 32);
-    Ok(*iterator == Term::NIL)
+    *iterator = cursor;
+    *count += scanned;
+    Ok(cursor == Term::NIL)
 }
 
 /// `EQ` as used by `subtract_naive_lhs` and the tree path.

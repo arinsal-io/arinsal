@@ -13,6 +13,7 @@ parking_lot = "0.12.5"
 rustix = { version = "1.1.5", features = ["thread"] }
 
 [dev-dependencies]
+arinsal-term-test-symbols = { path = "../term_test_symbols" }
 similar-asserts = "2"
 
 [lints]

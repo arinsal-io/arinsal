@@ -28,11 +28,6 @@ use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use std::cmp::Ordering;
 
-/// The executor's scheduler data, when the executor calls the BIF by its MFA (an `apply` it
-/// resolves, a traced call). Native code passes `None` and the distributed arm reaches the
-/// data through the process.
-type Sched<'a, 'c> = Option<(&'a mut Vm, &'a mut RunCtx<'c, crate::Process>)>;
-
 pub(crate) fn badarg() -> VmError {
     VmError::Trap(crate::exceptions::Trap::error(Term::atom(atoms::BADARG)))
 }
@@ -256,7 +251,7 @@ pub(crate) extern "C" fn monitor_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u6
     };
     process.heap.note_bif_entry();
     let args = crate::bif_table::bif_args::<2>(reg);
-    let result = monitor(process, reg, None, &args);
+    let result = monitor(process, reg, &args);
     bif_ret(c_p, i, result)
 }
 
@@ -268,7 +263,7 @@ pub(crate) extern "C" fn monitor_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u6
     };
     process.heap.note_bif_entry();
     let args = crate::bif_table::bif_args::<3>(reg);
-    let result = monitor(process, reg, None, &args);
+    let result = monitor(process, reg, &args);
     bif_ret(c_p, i, result)
 }
 
@@ -296,35 +291,10 @@ pub(crate) extern "C" fn demonitor_2(c_p: *mut ProcessHeader, reg: *mut u64, i: 
     bif_ret(c_p, i, result)
 }
 
-/// `monitor/2,3` called by the executor by MFA, with its scheduler data.
-pub(crate) fn monitor_executor(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    monitor(process, std::ptr::null_mut(), Some((vm, ctx)), args)
-}
-
-/// `demonitor/1,2` called by the executor by MFA.
-pub(crate) fn demonitor_executor(
-    _vm: &mut Vm,
-    process: &mut Process,
-    _ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    demonitor(process, args)
-}
-
 /// `monitor(Type, Item [, Opts])`: `erts_monitor_opts` for `monitor/3`, then the type arms.
 // Port of erts/emulator/beam/bif.c (monitor_3: erts_monitor_opts, am_badopt; monitor),
 // OTP-29.1.1.
-fn monitor(
-    process: &mut Process,
-    reg: *mut u64,
-    sched: Sched<'_, '_>,
-    args: &[Term],
-) -> Result<Term, VmError> {
+fn monitor(process: &mut Process, reg: *mut u64, args: &[Term]) -> Result<Term, VmError> {
     let (tag, alias_mode, priority) = if args.len() == 3 {
         crate::signals::monitor_options(args).map_err(|_| badarg_cause(3, atoms::BADOPT))?
     } else {
@@ -359,10 +329,7 @@ fn monitor(
         }
         // `is_external_pid` or `{Name, Node}` of another node: the distribution.
         if let Some(node) = crate::dist::remote_node(target)? {
-            return match sched {
-                Some((_vm, ctx)) => crate::dist::monitor_remote(process, ctx, args, node),
-                None => monitor_remote_native(process, reg, args, node),
-            };
+            return monitor_remote_native(process, reg, args, node);
         }
         // `{Name, Node}` of this node is a local name.
         if let Some((name, _node)) = crate::dist::name_node_tuple(target)? {

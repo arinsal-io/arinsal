@@ -16,3 +16,6 @@ pub use arm::*;
 mod x86;
 #[cfg(target_arch = "x86_64")]
 pub use x86::*;
+
+#[cfg(test)]
+use arinsal_term_test_symbols as _;

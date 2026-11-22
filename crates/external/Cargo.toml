@@ -18,3 +18,6 @@ num-bigint = { workspace = true }
 num-traits = { workspace = true }
 rustix = { version = "1.1.5", features = ["system"] }
 smallvec = "1.15.1"
+
+[dev-dependencies]
+arinsal-term-test-symbols = { path = "../term_test_symbols" }

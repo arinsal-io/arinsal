@@ -1,6 +1,7 @@
 //! Timing of the generic-op transformation on OTP modules, the largest part of the JIT compile
 //! of the boot modules: `cargo test --release -p arinsal-beamops --test transform_bench --
 //! --ignored --nocapture`.
+use arinsal_term_test_symbols as _;
 
 use arinsal_beamops::{NewLiteral, OpSink, SpecificOperand, TransformArena, load_code};
 use std::time::Instant;

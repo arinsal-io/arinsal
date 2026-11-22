@@ -1,3 +1,6 @@
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use arinsal_etf::decode;
 use arinsal_term::{VecHeap, cmp, cmp_exact, exact_eq, from_owned, loose_eq};
 use std::cmp::Ordering;

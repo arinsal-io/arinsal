@@ -19,52 +19,6 @@ const BINARY_HEADER_WORDS: usize = 4;
 pub(crate) const BINARY_FLAG_WRITABLE: u64 = 1 << 2;
 pub(crate) const BINARY_FLAG_ACTIVE_WRITER: u64 = 1 << 3;
 
-/// Writable binary state after resize and before allocating its successor `SUB_BITS` term.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PreparedWritableAppend {
-    bin_ref: Term,
-    data_address: usize,
-    new_bits: usize,
-    grew: bool,
-}
-
-impl Default for PreparedWritableAppend {
-    fn default() -> Self {
-        Self {
-            bin_ref: Term::NIL,
-            data_address: 0,
-            new_bits: 0,
-            grew: false,
-        }
-    }
-}
-
-impl PreparedWritableAppend {
-    /// The retained `BinRef` to root if the successor allocation collects.
-    pub fn bin_ref(&self) -> Term {
-        self.bin_ref
-    }
-
-    /// Payload pointer published to native bit-syntax stores.
-    pub fn data_address(self) -> usize {
-        self.data_address
-    }
-
-    /// Bit offset published to native bit-syntax stores.
-    pub fn offset_bits(self, extra_bits: usize) -> usize {
-        if extra_bits == 0 {
-            5
-        } else {
-            self.new_bits - extra_bits
-        }
-    }
-
-    /// Whether growth copied the prefix and requires its reduction charge.
-    pub fn grew(self) -> bool {
-        self.grew
-    }
-}
-
 /// Whether a BinRef's `val` word names a resource-backed binary.
 #[inline(always)]
 pub(crate) fn bin_ref_val_is_external(val: u64) -> bool {
@@ -1232,27 +1186,27 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
         self.writable_successor_inner(source, None, extra_bits, unit)
     }
 
-    /// Emasculate and resize a writable append before its successor heap allocation.
-    // Port of erts/emulator/beam/erl_bits.c:1809-1829 (`erts_bs_append_checked`), OTP-29.1.1.
-    pub fn prepare_writable_append(
+    /// Update a writable append and return the C locals that remain valid across a collection.
+    // Port of erts/emulator/beam/erl_bits.c:1796-1829 (`erts_bs_append_checked`), OTP-29.1.1.
+    #[inline(always)]
+    pub fn writable_append_update(
         heap: &mut H,
         source: Term,
         extra_bits: usize,
         unit: usize,
-        prepared: &mut PreparedWritableAppend,
-    ) -> Result<bool, TermError> {
+    ) -> Result<Option<(Term, usize, usize, bool)>, TermError> {
         let Some(sub_bits) = crate::raw::SubBitsRecord::from_term(source) else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(bin_ref) = crate::raw::BinRefRecord::from_term(sub_bits.original()) else {
-            return Ok(false);
+            return Ok(None);
         };
         let bin_ref_address = bin_ref.address();
         let binary = bin_ref.binary();
         if sub_bits.flags() != SUB_BITS_MUTABLE | SUB_BITS_VOLATILE
             || !binary.has_flags(BINARY_FLAG_WRITABLE)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let source_address = sub_bits.address();
         let adjustment = binary.bytes_ptr() as usize & 3;
@@ -1262,13 +1216,12 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
         }
         let new_bits = end.checked_add(extra_bits).ok_or(TermError::SystemLimit)?;
         if extra_bits == 0 {
-            *prepared = PreparedWritableAppend {
-                bin_ref: Term::from_ptr(bin_ref_address as *mut u64, 2),
-                data_address: 0,
+            return Ok(Some((
+                Term::from_ptr(bin_ref_address as *mut u64, 2),
+                0,
                 new_bits,
-                grew: false,
-            };
-            return Ok(true);
+                false,
+            )));
         }
 
         let old_capacity = binary.capacity().ok_or(TermError::BadArg)?;
@@ -1294,38 +1247,12 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
         crate::raw::store(bin_ref_address + 8, header as u64);
         let writable_flags = crate::raw::load(source_address + 8) & SUB_BITS_VOLATILE;
         crate::raw::store(source_address + 8, (data as u64 & !3) | writable_flags);
-        *prepared = PreparedWritableAppend {
-            bin_ref: Term::from_ptr(bin_ref_address as *mut u64, 2),
-            data_address: data as usize,
+        Ok(Some((
+            Term::from_ptr(bin_ref_address as *mut u64, 2),
+            data as usize,
             new_bits,
             grew,
-        };
-        Ok(true)
-    }
-
-    /// Allocate and initialize the successor `SUB_BITS` after a prepared append.
-    // Port of erts/emulator/beam/erl_bits.c:1832-1842 (`erts_bs_append_checked`), OTP-29.1.1.
-    pub fn finish_writable_append(
-        reservation: HAllocReservation<'_>,
-        source: Term,
-        owner_term: Term,
-        prepared: PreparedWritableAppend,
-        extra_bits: usize,
-        result: &mut Term,
-    ) {
-        let p = reservation.allocate();
-        if extra_bits == 0 {
-            *result = source;
-            return;
-        }
-        let adjustment = prepared.data_address & 3;
-        let flags = SUB_BITS_MUTABLE | SUB_BITS_VOLATILE;
-        crate::raw::store(p as usize, (4 << 6) | SUB_BITS);
-        crate::raw::store(p as usize + 8, (prepared.data_address as u64 & !3) | flags);
-        crate::raw::store(p as usize + 16, (adjustment * 8) as u64);
-        crate::raw::store(p as usize + 24, (prepared.new_bits + adjustment * 8) as u64);
-        crate::raw::store(p as usize + 32, owner_term.bits());
-        *result = Term::from_ptr(p, 2);
+        )))
     }
 
     /// Build the fresh writable binary for a source that failed the active-writer check.
@@ -1486,7 +1413,33 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
 mod private_append_checked {
     use super::writable_extend_private;
     use crate::raw::BinRef;
+    use crate::raw::UninitBitstringWithAddress;
     use crate::{TermBuilder, VecHeap};
+
+    #[test]
+    fn allocate_bits_keeps_the_returned_payload_address() {
+        let mut heap = VecHeap::new();
+        let expected = [0xa5; 8];
+        let term = {
+            let mut output = UninitBitstringWithAddress::allocate_bits(&mut heap, 64).unwrap();
+            let term = output.term();
+            output.with_bytes_mut(|bytes| bytes.copy_from_slice(&expected));
+            term
+        };
+        similar_asserts::assert_eq!(
+            term.with_heap_bits_mut(|bytes| bytes == expected),
+            Some(true)
+        );
+
+        let expected = [0x5a; 65];
+        let term = {
+            let mut output = UninitBitstringWithAddress::allocate_bits(&mut heap, 520).unwrap();
+            let term = output.term();
+            output.with_bytes_mut(|bytes| bytes.copy_from_slice(&expected));
+            term
+        };
+        similar_asserts::assert_eq!(BinRef::try_from(term).unwrap().window(), &expected);
+    }
 
     #[test]
     fn extend_keeps_the_writer_and_grows_the_visible_length() {

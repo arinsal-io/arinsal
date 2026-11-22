@@ -1,3 +1,4 @@
+use arinsal_term_test_symbols as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;

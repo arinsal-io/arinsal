@@ -1,5 +1,6 @@
 use arinsal_ets::{Protection, Registry, TableOptions, TableType, WriteConcurrency};
 use arinsal_term::{Term, TermBuilder, VecHeap, global_atoms};
+use arinsal_term_test_symbols as _;
 use std::time::Instant;
 
 const KEYS: usize = 1_000_000;

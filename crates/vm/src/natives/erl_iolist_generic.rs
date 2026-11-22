@@ -288,6 +288,14 @@ pub(crate) fn copy_bits(
     if bits == 0 {
         return;
     }
+    if (target_bit | source_bit | bits) & 7 == 0 {
+        let target_byte = target_bit / 8;
+        let source_byte = source_bit / 8;
+        let byte_count = bits / 8;
+        target[target_byte..target_byte + byte_count]
+            .copy_from_slice(&window[source_byte..source_byte + byte_count]);
+        return;
+    }
     if target_bit.is_multiple_of(8) && bits.is_multiple_of(8) {
         crate::natives::erl_bif_binary::copy_binary_to_buffer(
             &mut target[target_bit / 8..],

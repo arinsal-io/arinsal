@@ -15,3 +15,6 @@ arinsal-beam.workspace = true
 arinsal-term.workspace = true
 thiserror.workspace = true
 md-5 = "0.10.6"
+
+[dev-dependencies]
+arinsal-term-test-symbols = { path = "../term_test_symbols" }

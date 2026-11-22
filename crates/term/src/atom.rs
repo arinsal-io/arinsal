@@ -175,7 +175,7 @@ impl HashFunctions for AtomFns {
         obj
     }
 
-    fn free(&self, _obj: &AtomRec) {
+    fn free(&self, _addr: usize) {
         // Port of atom.c:170 (atom_free): empty, atom names are never freed.
     }
 }

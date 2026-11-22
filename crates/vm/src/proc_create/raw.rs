@@ -3,6 +3,15 @@ use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
+// Port of erts/emulator/beam/erl_monitor_link.c (`erts_monitor_destroy__`), OTP-29.1.1.
+pub(crate) fn drop_dist_port_monitor_object(
+    object: &mut std::mem::ManuallyDrop<Box<arinsal_etf::OwnedTerm>>,
+) {
+    // SAFETY: this monitor owns the initialized box, and its final release invokes this once;
+    // the containing `ManuallyDrop` prevents a second drop after the allocation is freed.
+    unsafe { std::mem::ManuallyDrop::drop(object) }
+}
+
 // Port of erts/emulator/beam/erl_process.h:883-908 (`ErtsPSD`, `ERTS_PSD_*`), OTP-29.1.1:
 // the struct and its slot lock table live with the process locks in the scheduler.
 pub(crate) use arinsal_sched::erl_process_psd::{
@@ -73,24 +82,18 @@ pub(crate) fn erts_psd_set<T>(
     }
 }
 
-/// Replace an `Arc`-owned PSD value while storing the pointer to its allocation directly.
-// Port of erts/emulator/beam/erl_process.h (`erts_psd_set`), OTP-29.1.1.
-pub(crate) fn erts_psd_set_arc<T>(
+/// Replace the counted `DistEntry *` stored in `ERTS_PSD_DIST_ENTRY`.
+// Port of erts/emulator/beam/erl_process.h (`ERTS_PROC_SET_DIST_ENTRY`), OTP-29.1.1.
+pub(crate) fn erts_psd_set_dist_entry(
     process_psd: &mut AtomicPtr<ErtsPSD>,
     ix: usize,
-    value: Option<std::sync::Arc<T>>,
-) -> Option<std::sync::Arc<T>> {
-    let new = value.map_or(std::ptr::null_mut(), |value| {
-        std::sync::Arc::into_raw(value) as *mut c_void
+    value: Option<crate::node_tables::DistEntryRef>,
+) -> Option<crate::node_tables::DistEntryRef> {
+    let new = value.map_or(std::ptr::null_mut(), |dep| {
+        crate::node_tables::raw::dist_entry_into_raw(dep).cast()
     });
     let old = erts_psd_set_ptr(process_psd, ix, new);
-    if old.is_null() {
-        None
-    } else {
-        // SAFETY: `erts_psd_set_arc` is the only writer for this slot and removes the unique
-        // strong reference previously transferred to the PSD.
-        Some(unsafe { std::sync::Arc::from_raw(old.cast::<T>()) })
-    }
+    (!old.is_null()).then(|| crate::node_tables::raw::dist_entry_from_raw(old.cast()))
 }
 
 /// Read an immediate stored in a PSD pointer slot (OTP's tagged-word/pointer convention).
@@ -191,12 +194,12 @@ pub(crate) fn destroy_psd(process_psd: &mut AtomicPtr<ErtsPSD>) {
             unsafe { drop(Box::from_raw(data.cast::<T>())) };
         }
     }
-    unsafe fn drop_arc_slot<T>(psd: *mut ErtsPSD, ix: usize) {
+    unsafe fn drop_dist_entry_slot(psd: *mut ErtsPSD, ix: usize) {
         // SAFETY: caller owns the unique PSD pointer and each slot is cleared exactly once.
         let data = unsafe { std::mem::replace((*psd).data[ix].get_mut(), std::ptr::null_mut()) };
         if !data.is_null() {
-            // SAFETY: this slot's setter transferred one strong `Arc<T>` reference into it.
-            unsafe { drop(std::sync::Arc::from_raw(data.cast::<T>())) };
+            // ERTS_PSD_DIST_ENTRY contains one counted pointer installed by its setter.
+            drop(crate::node_tables::raw::dist_entry_from_raw(data.cast()));
         }
     }
 
@@ -207,7 +210,7 @@ pub(crate) fn destroy_psd(process_psd: &mut AtomicPtr<ErtsPSD>) {
         drop_slot::<Vec<crate::trace_bp::ProcBpTrace>>(psd, ERTS_PSD_CALL_TIME_BP);
         drop_slot::<crate::signals::SysTaskQueues>(psd, ERTS_PSD_DELAYED_GC_TASK_QS);
         drop_slot::<crate::erl_nfunc_sched::NativeFuncBox>(psd, ERTS_PSD_NFUNC_TRAP_WRAPPER);
-        drop_arc_slot::<crate::node_tables::DistEntry>(psd, ERTS_PSD_DIST_ENTRY);
+        drop_dist_entry_slot(psd, ERTS_PSD_DIST_ENTRY);
         drop_slot::<Vec<crate::trace_bp::ProcBpTrace>>(psd, ERTS_PSD_CALL_MEMORY_BP);
         drop_slot::<crate::receive::PrioQInfo>(psd, ERTS_PSD_PRIO_Q_INFO);
         drop(Box::from_raw(psd));

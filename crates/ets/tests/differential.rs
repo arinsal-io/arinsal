@@ -7,6 +7,7 @@ use arinsal_ets::{
     match_spec::{MatchContext, MatchDialect, MatchProgram, match_spec_test},
 };
 use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, global_atoms, to_owned};
+use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 
 fn atom(name: &str) -> OwnedTerm {

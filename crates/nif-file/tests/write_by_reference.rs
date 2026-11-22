@@ -2,6 +2,7 @@
 //! erts' `enif_inspect_iovec` builds, and partial writes continue from the unwritten
 //! remainder. The unit tests in `src/iovec.rs` check that the iovec points at the binaries'
 //! own bytes.
+use arinsal_term_test_symbols as _;
 
 use std::io::Read;
 use std::os::fd::{IntoRawFd, OwnedFd};

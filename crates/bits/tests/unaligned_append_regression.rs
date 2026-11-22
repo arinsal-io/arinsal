@@ -4,6 +4,7 @@ use arinsal_bits::{
 use arinsal_difftest::RefErl;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{ProcessHeap, TermBuilder, to_owned};
+use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 
 #[test]

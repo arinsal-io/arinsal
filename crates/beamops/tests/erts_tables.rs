@@ -3,6 +3,7 @@
 //! target's JIT of OTP 29.1.1 (`-wordsize 64 -jit yes` on genop.tab, the shared tables and
 //! `beam/jit/<arch>/*.tab`; recorded per architecture in
 //! `tests/fixtures/<arch>/erts_opcode_tables.txt` from `beam_opcodes.c` and `beam_opcodes.h`).
+use arinsal_term_test_symbols as _;
 
 #[test]
 fn opcode_tables_equal_the_ones_beam_makeops_generates() {

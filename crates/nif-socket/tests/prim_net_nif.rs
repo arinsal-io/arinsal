@@ -1,3 +1,4 @@
+use arinsal_term_test_symbols as _;
 use std::sync::OnceLock;
 
 use arinsal_difftest::{CallResult, Error as RefError, RefErl};

@@ -171,17 +171,13 @@ pub(crate) type NativeFamily = fn(
     args: NativeArgs,
 ) -> Option<Result<Term, VmError>>;
 
-/// Every process-aware native the VM families and `signals` dispatch, deduplicated.
+/// Every process-aware native the VM families dispatch, deduplicated.
 pub fn implemented_natives() -> &'static [(&'static str, &'static str, u8)] {
     use std::sync::OnceLock;
     static ALL: OnceLock<Vec<(&'static str, &'static str, u8)>> = OnceLock::new();
     ALL.get_or_init(|| {
         let mut entries = Vec::new();
-        for table in [
-            nif::IMPLEMENTED,
-            proc::IMPLEMENTED,
-            crate::signals::IMPLEMENTED,
-        ] {
+        for table in [nif::IMPLEMENTED, proc::IMPLEMENTED] {
             for entry in table {
                 if !entries.contains(entry) {
                     entries.push(*entry);
@@ -196,9 +192,7 @@ pub fn implemented_natives() -> &'static [(&'static str, &'static str, u8)] {
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn family_dispatches(module: &str, function: &str, arity: u8) -> bool {
-    nif::recognizes(module, function, arity)
-        || proc::recognizes(module, function, arity)
-        || crate::signals::recognizes(module, function, arity)
+    nif::recognizes(module, function, arity) || proc::recognizes(module, function, arity)
 }
 
 /// The family's handler table (or lookup) accepts this MFA. Name-gated families
@@ -208,12 +202,7 @@ fn handler_agrees(module: &str, function: &str, arity: u8) -> bool {
     if nif::recognizes(module, function, arity) {
         return nif::handler(module, function, arity).is_some();
     }
-    if proc::recognizes(module, function, arity)
-        || crate::signals::recognizes(module, function, arity)
-    {
-        return true;
-    }
-    false
+    proc::recognizes(module, function, arity)
 }
 
 /// Process-aware native with the MFA already chosen.
@@ -412,13 +401,6 @@ fn proc_claims(module: &str, function: &str, arity: u8) -> bool {
 
 /// The family or handler `call_import` would have selected, with signals first.
 fn resolve(module: &str, function: &str, arity: u8) -> Option<NativeEntry> {
-    if module == "erlang" {
-        match (function, arity) {
-            ("monitor", 2 | 3) => return Some(NativeEntry::Direct(bif::monitor_executor)),
-            ("demonitor", 1 | 2) => return Some(NativeEntry::Direct(bif::demonitor_executor)),
-            _ => {}
-        }
-    }
     if nif::recognizes(module, function, arity) {
         return Some(NativeEntry::DirectFamily(nif::call));
     }
@@ -545,35 +527,6 @@ mod tests {
                 handler_agrees(module, function, arity),
                 "{module}:{function}/{arity} is listed but its family does not dispatch it"
             );
-        }
-    }
-
-    #[test]
-    fn signal_imports_resolve_to_distinct_entries() {
-        let direct = [
-            ("erlang", "monitor", 2),
-            ("erlang", "monitor", 3),
-            ("erlang", "demonitor", 1),
-            ("erlang", "demonitor", 2),
-        ];
-        // Every signal BIF left in this table is a direct executor entry.
-        assert!(
-            crate::signals::IMPLEMENTED
-                .iter()
-                .all(|entry| direct.contains(entry))
-        );
-
-        for (module, function, arity) in crate::signals::IMPLEMENTED {
-            let (class, bits) = classify(module, function, *arity);
-            assert_eq!(class, arinsal_loader::ImportClass::Native);
-            if crate::bif_table::has_function(module, function, *arity) {
-                assert_eq!(
-                    bits, 0,
-                    "{module}:{function}/{arity} is bif_table, not a family entry"
-                );
-            } else {
-                assert_ne!(bits, 0, "{module}:{function}/{arity} has a resolved entry");
-            }
         }
     }
 

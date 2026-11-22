@@ -14276,3 +14276,6 @@ pub(crate) fn start_scheduler<T: Task>(config: Config) -> Scheduler<T> {
     scheduler.erts_start_schedulers();
     scheduler
 }
+
+#[cfg(test)]
+use arinsal_term_test_symbols as _;

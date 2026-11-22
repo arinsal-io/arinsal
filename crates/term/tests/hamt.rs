@@ -1,3 +1,6 @@
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 #[cfg(not(miri))]
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{

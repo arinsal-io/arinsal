@@ -1,5 +1,6 @@
 use arinsal_arith::{band, bsl, mul};
 use arinsal_term::{Term, TermBuilder, VecHeap};
+use arinsal_term_test_symbols as _;
 use num_bigint::BigInt;
 use std::hint::black_box;
 use std::time::Instant;

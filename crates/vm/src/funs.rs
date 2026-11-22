@@ -504,59 +504,13 @@ impl Vm {
                 return self.finish_apply_native_result(p, module, function, arity, atoms, result);
             }
         }
-        // Apply carries atom identities, so resolve the same process-aware BIF
-        // entry as a static import without re-matching its module or function.
-        let mut resolved_entry = false;
-        if let (Some((module_atom, function_atom)), Some(run), Some(arity8)) =
-            (atoms, ctx.as_deref_mut(), arity8)
-            && let Some(entry) = crate::signals::handler_atoms(module_atom, function_atom, arity8)
-        {
-            resolved_entry = true;
-            if let Some(result) = self.dispatch_resolved_entry(
-                p,
-                run,
-                crate::natives::NativeArgs::registers(self.x_regs()?, arity),
-                entry,
-            ) {
-                let result = match result {
-                    // Port of erts/emulator/beam/bif.h:316-326 (BIF_TRAP*), OTP-29.1.1: an
-                    // applied BIF that traps (demonitor_2 to flush_monitor_messages/3)
-                    // continues in the trap's export, as the same BIF called statically.
-                    Err(VmError::TrapExport(trap)) => {
-                        return self.bif_trap_from_executor(p, trap);
-                    }
-                    // Port of erts/emulator/beam/beam_common.c:880-930 (save_stacktrace),
-                    // OTP-29.1.1: BIF_ERROR names the applied BIF as the top frame.
-                    Err(VmError::Trap(mut trap))
-                        if trap.class == arinsal_bifs::Class::Error
-                            && trap.top.is_none()
-                            && trap.trace.is_none() =>
-                    {
-                        trap.top = Some(crate::stacktrace::TopFrame::Bif {
-                            module: module_atom,
-                            function: function_atom,
-                            args: crate::stacktrace::BifArgs::from_terms(&self.x_regs()?[..arity])?,
-                            info: crate::stacktrace::BifErrorInfo::Plain,
-                        });
-                        Err(VmError::Trap(trap))
-                    }
-                    result => result,
-                };
-                // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:730-776
-                // (call_bif_shared, ERTS_IS_GC_AFTER_BIF_DESIRED), OTP-29.1.1: the export
-                // trampoline an apply reaches collects after the BIF as a static call does.
-                self.x_regs()?[0] = p.gc_after_bif(result?);
-                return Ok(Self::return_value_after_dirty(p, self.x_regs()?[0]));
-            }
-        }
         // `!` is an export alias for the process-aware `send/2` BIF.
         let native_function = if module == "erlang" && function == "!" && arity == 2 {
             "send"
         } else {
             function
         };
-        if !resolved_entry
-            && let Some(run) = ctx.as_deref_mut()
+        if let Some(run) = ctx.as_deref_mut()
             && let Some(arity8) = arity8
             && let Some(result) = self.dispatch_native(
                 p,

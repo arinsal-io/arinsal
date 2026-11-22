@@ -31,6 +31,13 @@ const ERTS_TMR_ROFLG_PORT: u32 = 1 << 16;
 const ERTS_TMR_ROFLG_CALLBACK: u32 = 1 << 17;
 const ERTS_TMR_ROFLG_SID_MASK: u32 = ERTS_TMR_ROFLG_HLT - 1;
 
+// Port of erts/emulator/beam/erl_hl_timer.c (ERTS_HLT_PFLG_RED,
+// ERTS_HLT_PFLG_SAME_TIME, ERTS_HLT_PFIELD_NOT_IN_TABLE), OTP-29.1.1.
+pub(super) const TIME_RBT_RED: usize = 1;
+pub(super) const TIME_RBT_SAME_TIME: usize = 2;
+pub(super) const TIME_RBT_FLAGS: usize = TIME_RBT_RED | TIME_RBT_SAME_TIME;
+pub(super) const TIME_RBT_NOT_IN_TABLE: usize = usize::MAX;
+
 #[repr(C)]
 union TimerData {
     arg: usize,
@@ -497,6 +504,27 @@ pub(crate) type ScheduleLaterCleanup =
 /// and freed by its embedded later-op after its last reference.
 pub(super) struct TimerPtr<M: SignalMessage>(NonNull<Entry<M>>);
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TimeTreeBranch {
+    right: *mut (),
+    left: *mut (),
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SameTimeListLinks {
+    prev: *mut (),
+    next: *mut (),
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union TimeLinks {
+    tree: TimeTreeBranch,
+    list: SameTimeListLinks,
+}
+
 impl<M: SignalMessage> Clone for TimerPtr<M> {
     fn clone(&self) -> Self {
         *self
@@ -567,6 +595,89 @@ impl<M: SignalMessage> TimerPtr<M> {
         Self(NonNull::new(arg.cast()).expect("timer arg is a timer allocation"))
     }
 
+    /// `tmr->time.tree.parent`, with the low bits holding the red and same-time flags.
+    pub(super) fn time_parent_word(self) -> usize {
+        self.get().time_parent.get()
+    }
+
+    pub(super) fn set_time_parent_word(self, word: usize) {
+        self.get().time_parent.set(word);
+    }
+
+    pub(super) fn time_children(self) -> (Option<Self>, Option<Self>) {
+        let links = self.get().time_links.get();
+        // SAFETY: this timer is a tree node whenever the RB-tree API reads its branch links.
+        let branch = unsafe { links.tree };
+        (
+            Self::from_time_link(branch.left),
+            Self::from_time_link(branch.right),
+        )
+    }
+
+    pub(super) fn set_time_children(self, left: Option<Self>, right: Option<Self>) {
+        self.get().time_links.set(TimeLinks {
+            tree: TimeTreeBranch {
+                left: Self::time_link(left),
+                right: Self::time_link(right),
+            },
+        });
+    }
+
+    pub(super) fn time_list_links(self) -> (Option<Self>, Option<Self>) {
+        let links = self.get().time_links.get();
+        // SAFETY: this timer is a same-time list member whenever the list API reads these links.
+        let list = unsafe { links.list };
+        (
+            Self::from_time_link(list.prev),
+            Self::from_time_link(list.next),
+        )
+    }
+
+    pub(super) fn set_time_list_links(self, prev: Option<Self>, next: Option<Self>) {
+        self.get().time_links.set(TimeLinks {
+            list: SameTimeListLinks {
+                prev: Self::time_link(prev),
+                next: Self::time_link(next),
+            },
+        });
+    }
+
+    pub(super) fn time_same_time(self) -> Option<Self> {
+        Self::from_time_link(self.get().time_same_time.get())
+    }
+
+    pub(super) fn set_time_same_time(self, timer: Option<Self>) {
+        self.get().time_same_time.set(Self::time_link(timer));
+    }
+
+    /// The address of the `same_time` root slot, encoded in list-root parent pointers by erts.
+    pub(super) fn time_same_time_slot(self) -> usize {
+        // SAFETY: the field belongs to this live, pinned timer allocation.
+        unsafe { std::ptr::addr_of!((*self.0.as_ptr()).time_same_time).expose_provenance() }
+    }
+
+    /// Read a same-time root slot encoded in a timer's parent pointer.
+    pub(super) fn time_root_slot_get(slot: usize) -> Option<Self> {
+        let cell = std::ptr::with_exposed_provenance::<Cell<*mut ()>>(slot);
+        // SAFETY: callers pass an address returned by `time_same_time_slot` for a live timer.
+        Self::from_time_link(unsafe { (*cell).get() })
+    }
+
+    /// Update a same-time root slot encoded in a timer's parent pointer.
+    pub(super) fn time_root_slot_set(slot: usize, timer: Option<Self>) {
+        let cell = std::ptr::with_exposed_provenance::<Cell<*mut ()>>(slot);
+        // SAFETY: callers pass an address returned by `time_same_time_slot` for a live timer.
+        unsafe { (*cell).set(Self::time_link(timer)) };
+    }
+
+    fn time_link(timer: Option<Self>) -> *mut () {
+        timer.map_or(std::ptr::null_mut(), |timer| timer.as_arg())
+    }
+
+    fn from_time_link(link: *mut ()) -> Option<Self> {
+        NonNull::new(link.cast()).map(Self)
+    }
+
     /// `&tmr->btm`: the BIF-timer part embedded in the timer, linked into both trees.
     fn bif_node_ptr(self) -> *mut BifTimerNode<M> {
         // SAFETY: only the field address of the live allocation is taken.
@@ -578,10 +689,6 @@ impl<M: SignalMessage> TimerPtr<M> {
         let offset = std::mem::offset_of!(Entry<M>, bif_node);
         let entry = node.cast::<u8>().wrapping_sub(offset).cast::<Entry<M>>();
         Self(NonNull::new(entry).expect("a tree node is embedded in a timer"))
-    }
-
-    fn link(value: Option<Self>) -> *mut Entry<M> {
-        value.map_or(std::ptr::null_mut(), |ptr| ptr.0.as_ptr())
     }
 
     /// The live timer. The owning service holds a reference to it for as long as it reaches it
@@ -636,9 +743,9 @@ pub(super) struct Entry<M: SignalMessage> {
     id: Cell<u64>,
     deadline: Cell<u64>,
     hlt: Cell<bool>,
-    tree_node: Cell<u32>,
-    tree_prev: Cell<*mut Entry<M>>,
-    tree_next: Cell<*mut Entry<M>>,
+    time_parent: Cell<usize>,
+    time_links: Cell<TimeLinks>,
+    time_same_time: Cell<*mut ()>,
     bif_node: BifTimerNode<M>,
     /// `tmr->u.cleanup` / `tmr->time.cleanup`: the later-op that frees this allocation once
     /// thread progress has passed its last reference.
@@ -660,9 +767,14 @@ impl<M: SignalMessage> Entry<M> {
             id: Cell::new(0),
             deadline: Cell::new(0),
             hlt: Cell::new(false),
-            tree_node: Cell::new(u32::MAX),
-            tree_prev: Cell::new(std::ptr::null_mut()),
-            tree_next: Cell::new(std::ptr::null_mut()),
+            time_parent: Cell::new(TIME_RBT_NOT_IN_TABLE),
+            time_links: Cell::new(TimeLinks {
+                tree: TimeTreeBranch {
+                    left: std::ptr::null_mut(),
+                    right: std::ptr::null_mut(),
+                },
+            }),
+            time_same_time: Cell::new(std::ptr::null_mut()),
             bif_node: BifTimerNode::empty(0, 0),
             cleanup: UnsafeCell::new(ErtsThrPrgrLaterOp::new()),
             payload: UnsafeCell::new(None),
@@ -685,9 +797,14 @@ impl<M: SignalMessage> Entry<M> {
         this.id.set(id);
         this.deadline.set(deadline);
         this.hlt.set(hlt);
-        this.tree_node.set(u32::MAX);
-        this.tree_prev.set(std::ptr::null_mut());
-        this.tree_next.set(std::ptr::null_mut());
+        this.time_parent.set(TIME_RBT_NOT_IN_TABLE);
+        this.time_links.set(TimeLinks {
+            tree: TimeTreeBranch {
+                left: std::ptr::null_mut(),
+                right: std::ptr::null_mut(),
+            },
+        });
+        this.time_same_time.set(std::ptr::null_mut());
         debug_assert!(sid as u32 <= ERTS_TMR_ROFLG_SID_MASK);
         // create_tw_timer / create_hl_timer: `roflgs = esdp->no` plus the type flags; refc 1
         // for the wheel and 1 more for a process or port receiver's `common.timer` handle.
@@ -752,30 +869,6 @@ impl<M: SignalMessage> Entry<M> {
         self.hlt.get()
     }
 
-    pub(super) fn tree_node(&self) -> u32 {
-        self.tree_node.get()
-    }
-
-    pub(super) fn set_tree_node(&self, value: u32) {
-        self.tree_node.set(value);
-    }
-
-    pub(super) fn tree_prev(&self) -> Option<TimerPtr<M>> {
-        NonNull::new(self.tree_prev.get()).map(TimerPtr)
-    }
-
-    pub(super) fn set_tree_prev(&self, value: Option<TimerPtr<M>>) {
-        self.tree_prev.set(TimerPtr::link(value));
-    }
-
-    pub(super) fn tree_next(&self) -> Option<TimerPtr<M>> {
-        NonNull::new(self.tree_next.get()).map(TimerPtr)
-    }
-
-    pub(super) fn set_tree_next(&self, value: Option<TimerPtr<M>>) {
-        self.tree_next.set(TimerPtr::link(value));
-    }
-
     pub(super) fn tw(self: Pin<&Self>) -> Pin<&TWheelTimer> {
         // SAFETY: `tw` is embedded in this pinned timer allocation.
         unsafe { self.map_unchecked(|entry| &entry.tw) }
@@ -833,7 +926,7 @@ impl<M: SignalMessage> Entry<M> {
 
     pub(super) fn wheel_active(self: Pin<&Self>) -> bool {
         if self.hlt() {
-            self.tree_node() != u32::MAX
+            self.time_parent.get() != TIME_RBT_NOT_IN_TABLE
         } else {
             self.tw().is_active()
         }

@@ -1,4 +1,5 @@
 //! Exhaustive sequentially consistent interleavings of the two wake handoffs.
+use arinsal_term_test_symbols as _;
 pub mod common;
 use similar_asserts::assert_eq;
 

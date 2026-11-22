@@ -1,50 +1,26 @@
-//! Test table entry points for term-only test binaries.
-//!
-//! The VM supplies these symbols in a runtime. Term tests use one process-local table per test
-//! binary, matching the stable table ownership needed by terms without adding a production
-//! fallback.
-use crate::{Atom, ExportEntry, FunEntry};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+//! Test link symbols for term binaries without the VM: erl_hl_timer.c and erl_node_tables.c.
 
-type FunKey = (Atom, u32, u8, [u8; 16]);
-type ExportKey = (Atom, Atom, u32);
+use std::ffi::c_void;
 
-static FUN_TABLE: OnceLock<Mutex<HashMap<FunKey, Arc<FunEntry>>>> = OnceLock::new();
-static EXPORT_TABLE: OnceLock<Mutex<HashMap<ExportKey, Arc<ExportEntry>>>> = OnceLock::new();
+static TEST_DIST_ENTRY: u8 = 0;
 
-/// Test double for `erl_fun.c`'s `erts_fun_entry_get_or_make_stub`.
 #[unsafe(no_mangle)]
-pub extern "Rust" fn erts_fun_entry_get_or_make_stub(candidate: Arc<FunEntry>) -> Arc<FunEntry> {
-    let key = (
-        candidate.module,
-        candidate.index,
-        candidate.arity,
-        candidate.uniq,
-    );
-    Arc::clone(
-        FUN_TABLE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(key)
-            .or_insert(candidate),
-    )
+pub extern "Rust" fn erts_start_timer_callback(timeout_ms: u64, callback: fn(usize), arg: usize) {
+    std::thread::spawn(move || {
+        if timeout_ms != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(timeout_ms));
+        }
+        callback(arg)
+    });
 }
 
-/// Test double for `export.c`'s `erts_export_get_or_make_stub`.
 #[unsafe(no_mangle)]
-pub extern "Rust" fn erts_export_get_or_make_stub(
-    module: Atom,
-    function: Atom,
-    arity: u32,
-) -> Arc<ExportEntry> {
-    Arc::clone(
-        EXPORT_TABLE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry((module, function, arity))
-            .or_insert_with(|| Arc::new(ExportEntry::new(module, function, arity))),
-    )
+pub extern "Rust" fn erts_find_or_insert_dist_entry(_sysname: u64) -> *mut c_void {
+    std::ptr::addr_of!(TEST_DIST_ENTRY).cast_mut().cast()
 }
+
+#[unsafe(no_mangle)]
+pub extern "Rust" fn erts_deref_dist_entry(_dep: *mut c_void) {}
+
+#[unsafe(no_mangle)]
+pub extern "Rust" fn erts_ref_dist_entry(_dep: *mut c_void) {}

@@ -85,29 +85,6 @@ impl Vm {
             reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
         )
     )]
-    pub(crate) fn dispatch_resolved_entry(
-        &mut self,
-        p: &mut Process,
-        ctx: &mut arinsal_sched::RunCtx<'_, crate::Process>,
-        args: natives::NativeArgs,
-        entry: natives::NativeEntry,
-    ) -> Option<Result<Term, VmError>> {
-        match entry {
-            natives::NativeEntry::Direct(fun) => {
-                Some(args.with_values(p, |p, args| fun(self, p, ctx, args)))
-            }
-            natives::NativeEntry::Resolved(fun) => fun(self, p, ctx, args),
-            natives::NativeEntry::DirectFamily(_) => None,
-        }
-    }
-
-    #[cfg_attr(
-        target_arch = "x86_64",
-        allow(
-            dead_code,
-            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-        )
-    )]
     fn dispatch_native_source(
         &mut self,
         p: &mut Process,

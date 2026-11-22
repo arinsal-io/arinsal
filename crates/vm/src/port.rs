@@ -207,7 +207,7 @@ struct HandleCold {
     /// `erts_prtsd_get(prt, ERTS_PRTSD_DIST_ENTRY)`: the distribution entry this port controls,
     /// set by `setnode/3` and cleared when the port terminates (dist.c:5299, io.c:3917). erts
     /// keeps it in the separately allocated port-specific data, so it lives in the cold part.
-    dist_entry: Option<Arc<crate::node_tables::DistEntry>>,
+    dist_entry: Option<crate::node_tables::DistEntryRef>,
 }
 
 /// State retained for a live child or fd port.
@@ -725,7 +725,7 @@ impl PortHandle {
     }
 
     /// The distribution entry this port is the controller of, if any.
-    pub(crate) fn dist_entry(&self) -> Option<Arc<crate::node_tables::DistEntry>> {
+    pub(crate) fn dist_entry(&self) -> Option<crate::node_tables::DistEntryRef> {
         self.peek_cold(|cold| cold.dist_entry.clone()).flatten()
     }
 
@@ -734,8 +734,8 @@ impl PortHandle {
     // io.c:3911-3917 (terminate_port), OTP-29.1.1.
     pub(crate) fn set_dist_entry(
         &self,
-        dep: Option<Arc<crate::node_tables::DistEntry>>,
-    ) -> Option<Arc<crate::node_tables::DistEntry>> {
+        dep: Option<crate::node_tables::DistEntryRef>,
+    ) -> Option<crate::node_tables::DistEntryRef> {
         match dep {
             Some(dep) => self.with_cold(|cold| cold.dist_entry.replace(dep)),
             None => self.peek_cold(|cold| cold.dist_entry.take()).flatten(),

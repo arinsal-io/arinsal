@@ -1,6 +1,9 @@
 //! A local pid compares as a pid of `erts_this_node` against external pids: serial, number,
 //! then node name, then creation (utils.c erts_cmp_compound, pid_common).
 
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use arinsal_term::{Node, ProcessHeap, Term, TermBuilder, cmp, global_atoms, set_this_node};
 use std::cmp::Ordering;
 

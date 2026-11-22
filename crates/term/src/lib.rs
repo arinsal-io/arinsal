@@ -1,4 +1,6 @@
 //! OTP 29 tagged words and heap-backed runtime terms.
+extern crate self as arinsal_term;
+
 mod atom;
 mod bignum;
 mod bignum_div;
@@ -36,6 +38,8 @@ mod rwmutex;
 pub mod stack;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod test_support_tables;
 pub mod validate;
 mod views;
 
@@ -47,11 +51,11 @@ pub use atom::{
     HashInfo, IndexInfo, atoms, global_atoms, set_atom_table_limit,
 };
 pub use bits::{
-    BinaryOwner, ExternalBinary, PreparedWritableAppend, RefcBinary, SUB_BITS_MUTABLE,
-    SUB_BITS_VOLATILE, WritableBinary, binary_memory_bytes, binary_offset_adjustment, binary_owner,
-    external_binary_magic, is_match_context, is_writable_binary, match_position,
-    set_match_position, sub_bits_flags, writable_bytes_mut, writable_capacity,
-    writable_extend_private, writable_finalize, writable_gc_visit, writable_resize_private,
+    BinaryOwner, ExternalBinary, RefcBinary, SUB_BITS_MUTABLE, SUB_BITS_VOLATILE, WritableBinary,
+    binary_memory_bytes, binary_offset_adjustment, binary_owner, external_binary_magic,
+    is_match_context, is_writable_binary, match_position, set_match_position, sub_bits_flags,
+    writable_bytes_mut, writable_capacity, writable_extend_private, writable_finalize,
+    writable_gc_visit, writable_resize_private,
 };
 pub use copy::{
     SharedCopyCache, copy_ets_element, copy_flat_tuple, copy_shallow, copy_shared, copy_struct,
@@ -102,6 +106,7 @@ pub use heap::{
     tuple2_at, tuple3_at, tuple4_at, write_heap_bitstring,
 };
 pub use identity::Identity;
+pub use index_table::{Hash, HashBucket, HashEntry, HashFunctions, HashValue};
 pub use internal_hash::{immediate_internal_hash, internal_hash, internal_salted_hash};
 pub use literal::{LiteralAreas, set_literal_purge_area};
 pub use literal_decode::decode_literal;
@@ -112,8 +117,9 @@ pub use native_code::{
 };
 pub use node_table::{
     ERL_NODE_SYSNAME_OFFSET, ErlNode, Node, erts_this_node_addr, node_table_entries,
-    node_table_len, set_this_node, this_node,
+    node_table_len, set_this_node, this_node, this_node_dist_entry_addr,
 };
+pub use node_table::{node_tab_delete_delay, set_node_tab_delete_delay};
 pub use ops::{
     cmp, cmp_exact, exact_eq, exact_eq_after_word_mismatch, flat_size, integer_magnitude_cmp,
     loose_eq, size_object, size_object_litopt, size_object_preserving_sharing,
