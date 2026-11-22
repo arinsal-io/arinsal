@@ -621,40 +621,104 @@ impl Copier<'_> {
             // word of a completely copied object; this collector alone writes to it.
             unsafe {
                 let gval = *ptr;
-                // The common cases first, in straight-line code like the `switch` of erts'
-                // `sweep`: an immediate stays, a pointer to an already moved object is
-                // replaced by its forwarding address.
-                match gval & 3 {
-                    3 => {
-                        n_hp += 8;
-                        continue;
-                    }
-                    1 => {
-                        let target = (gval & !7) as usize;
-                        if crate::raw::load(target) == 0 {
-                            crate::raw::store(n_hp, crate::raw::load(target + 8));
-                            n_hp += 8;
-                            continue;
+                // Port of erts' list and boxed cases in `do_minor`/`sweep`: dispatch the
+                // common pointer tags directly, leaving the header-tagged object case below.
+                if gval & 3 == 1 {
+                    let target = (gval & !7) as usize as *mut u64;
+                    let val = *target;
+                    if val == 0 {
+                        *ptr = *target.add(1);
+                    } else {
+                        let promote = if self.mature.contains(target as usize) {
+                            Some(true)
+                        } else if self.in_young_gen(target as usize) {
+                            Some(INTO_OLD)
+                        } else {
+                            None
+                        };
+                        if let Some(promote) = promote {
+                            let destination = if promote {
+                                debug_assert!(
+                                    old_htop.at <= old_htop.end && old_htop.end - old_htop.at >= 16
+                                );
+                                let destination = old_htop.at as *mut u64;
+                                old_htop.at += 16;
+                                destination
+                            } else {
+                                debug_assert!(
+                                    n_htop.at <= n_htop.end && n_htop.end - n_htop.at >= 16
+                                );
+                                let destination = n_htop.at as *mut u64;
+                                n_htop.at += 16;
+                                destination
+                            };
+                            *destination = val;
+                            *destination.add(1) = *target.add(1);
+                            let moved = destination as u64 | 1;
+                            *target = 0;
+                            *target.add(1) = moved;
+                            *ptr = moved;
                         }
-                    }
-                    2 => {
-                        let moved = crate::raw::load((gval & !7) as usize);
-                        if moved & 3 == 2 {
-                            crate::raw::store(n_hp, moved);
-                            n_hp += 8;
-                            continue;
-                        }
-                    }
-                    _ => {}
-                }
-                if gval & 3 != 0 {
-                    // erts leaves a word it does not move untouched (`n_hp++`).
-                    let moved = self.evacuate::<INTO_OLD>(gval, &mut n_htop, &mut old_htop);
-                    if moved != gval {
-                        crate::raw::store(n_hp, moved);
                     }
                     #[cfg(debug_assertions)]
                     crate::validate::verify_copied_term_after_collection(self.to, Term(*ptr));
+                    n_hp += 8;
+                    continue;
+                }
+                if gval & 3 == 2 {
+                    let target = (gval & !7) as usize as *mut u64;
+                    let val = *target;
+                    if val & 3 == 2 {
+                        *ptr = val;
+                    } else {
+                        let promote = if self.mature.contains(target as usize) {
+                            Some(true)
+                        } else if self.in_young_gen(target as usize) {
+                            Some(INTO_OLD)
+                        } else {
+                            None
+                        };
+                        if let Some(promote) = promote {
+                            let words = if val & 63 == ARITY || val & 63 == RECORD {
+                                1 + (val >> 6) as usize
+                            } else {
+                                boxed_object_words(val, target)
+                            };
+                            let destination = if promote {
+                                debug_assert!(
+                                    old_htop.at <= old_htop.end
+                                        && (old_htop.end - old_htop.at) / 8 >= words
+                                );
+                                let destination = old_htop.at as *mut u64;
+                                old_htop.at += words * 8;
+                                destination
+                            } else {
+                                debug_assert!(
+                                    n_htop.at <= n_htop.end
+                                        && (n_htop.end - n_htop.at) / 8 >= words
+                                );
+                                let destination = n_htop.at as *mut u64;
+                                n_htop.at += words * 8;
+                                destination
+                            };
+                            *destination = val;
+                            for index in 1..words {
+                                *destination.add(index) = *target.add(index);
+                            }
+                            let moved = destination as u64 | 2;
+                            *target = moved;
+                            *ptr = moved;
+                            if val & 63 == SUB_BITS {
+                                self.sub_bits.push(Term(moved));
+                            }
+                        }
+                    }
+                    #[cfg(debug_assertions)]
+                    crate::validate::verify_copied_term_after_collection(self.to, Term(*ptr));
+                    n_hp += 8;
+                    continue;
+                }
+                if gval & 3 == 3 {
                     n_hp += 8;
                     continue;
                 }
@@ -2397,28 +2461,33 @@ fn offset_young_objects(
     while index < htop {
         // SAFETY: `index` stays below the initialized young top of `base`.
         let first = unsafe { *base.add(index) };
-        match first & 3 {
-            1 | 2 => {
-                // Port of erts/emulator/beam/erl_gc.c:3297 (`offset_heap`): leave
-                // immediates and pointers outside the moved area untouched.
-                if let Some(updated) = offset_word(
-                    first,
-                    MoveRange {
-                        old_start,
-                        old_end,
-                        new_start,
-                    },
-                ) {
-                    crate::raw::store(base.wrapping_add(index) as usize, updated);
-                }
-                index += 1;
-                continue;
+        if first & 3 == 1 {
+            let address = (first & !7) as usize;
+            if address >= old_start && address < old_end {
+                let updated = new_start + (address - old_start);
+                crate::raw::store(
+                    base.wrapping_add(index) as usize,
+                    (updated as u64) | (first & 7),
+                );
             }
-            3 => {
-                index += 1;
-                continue;
+            index += 1;
+            continue;
+        }
+        if first & 3 == 2 {
+            let address = (first & !7) as usize;
+            if address >= old_start && address < old_end {
+                let updated = new_start + (address - old_start);
+                crate::raw::store(
+                    base.wrapping_add(index) as usize,
+                    (updated as u64) | (first & 7),
+                );
             }
-            _ => {}
+            index += 1;
+            continue;
+        }
+        if first & 3 == 3 {
+            index += 1;
+            continue;
         }
         // SAFETY: A header begins a complete object that the collector just copied.
         // SAFETY: `index` starts a complete object in the copied heap.

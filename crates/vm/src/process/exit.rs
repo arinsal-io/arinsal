@@ -12,7 +12,7 @@ pub(super) fn exit_reason_from(process: &mut Process, error: &VmError) -> Term {
             if rooted.is_pointer() || (rooted.is_immed() && !rooted.is_non_value()) {
                 rooted
             } else {
-                let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+                let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
                 arinsal_term::from_owned(&raised.reason, &mut heap)
                     .unwrap_or_else(|_| Term::atom(arinsal_term::atoms::SYSTEM_LIMIT))
             }
@@ -22,7 +22,8 @@ pub(super) fn exit_reason_from(process: &mut Process, error: &VmError) -> Term {
         _ => Term::atom(arinsal_term::atoms::ERROR),
     };
     process.heap.abi.exc.fvalue = value.tagged_word();
-    if !matches!(error, VmError::Raised(raised) if raised.class == arinsal_bifs::Class::Error) {
+    if !matches!(error, VmError::Raised(raised) if raised.class == arinsal_term::exc::Class::Error)
+    {
         return value;
     }
 
@@ -34,7 +35,7 @@ pub(super) fn exit_reason_from(process: &mut Process, error: &VmError) -> Term {
         unreachable!("the error-class guard above selects Raised")
     };
     let stacktrace = {
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         arinsal_term::from_owned(&raised.stack, &mut heap)
             .unwrap_or_else(|_| Term::atom(arinsal_term::atoms::SYSTEM_LIMIT))
     };
@@ -49,7 +50,7 @@ pub(super) fn exit_reason_from(process: &mut Process, error: &VmError) -> Term {
 
 impl Process {
     pub(crate) fn tuple(&mut self, elements: &[Term]) -> Result<Term, VmError> {
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut self.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut self.heap);
         TermBuilder::new(&mut heap)
             .tuple(elements)
             .map_err(|error| VmError::Unsupported(format!("signal tuple: {error:?}")))
@@ -607,7 +608,7 @@ pub(super) fn report_process_error(
         "Error in process ~p with exit value:~n~p~n"
     };
     let built = (|| -> Result<Term, VmError> {
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         let mut builder = TermBuilder::new(&mut heap);
         let mut values = vec![pid];
         if let Some(node_name) = node_name {

@@ -1,6 +1,8 @@
 //! OTP 29.1.1 `prim_buffer` NIF library.
 //!
 //! Each buffer is an `enif` resource containing its binary accumulator, I/O queue, and lock.
+#[cfg(test)]
+use arinsal_term_test_symbols as _;
 // Port of erts/emulator/nifs/common/prim_buffer_nif.c, OTP-29.1.1.
 
 mod raw;
@@ -294,6 +296,3 @@ extern "C" fn unlock_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) ->
         arinsal_nif::enif_raise_exception(env, raw::atom(&AM_LOCK_ORDER_VIOLATION))
     }
 }
-
-#[cfg(test)]
-use arinsal_term_test_symbols as _;

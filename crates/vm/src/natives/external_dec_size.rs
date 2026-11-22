@@ -2,7 +2,7 @@
 //!
 //! Port of erts/emulator/beam/external.c (`decoded_size`), OTP-29.1.1.
 
-use arinsal_bifs::BifError;
+use arinsal_term::TermError;
 
 /// `ctx->u.sc`: the state of `decoded_size` between slices.
 // Port of erts/emulator/beam/external.c (B2TContext.u.sc), OTP-29.1.1.
@@ -51,7 +51,7 @@ pub(crate) fn decoded_size(
     bytes: &[u8],
     sc: &mut B2tSizeState,
     reds: &mut i64,
-) -> Result<Option<usize>, BifError> {
+) -> Result<Option<usize>, TermError> {
     const SMALL_MAP_LIMIT: usize = 32;
     const ERL_ONHEAP_BIN_LIMIT: usize = 64;
     const EXTERNAL_THING_HEAD_SIZE: usize = 3;
@@ -65,14 +65,14 @@ pub(crate) fn decoded_size(
     }
     // `ep`..`endp` as one slice: a length check and the read behind it are one test, as the
     // `CHKSIZE` + read of erts compile to.
-    let mut rest: &[u8] = bytes.get(sc.ep..).ok_or(BifError::BADARG)?;
+    let mut rest: &[u8] = bytes.get(sc.ep..).ok_or(TermError::BadArg)?;
     let mut atom_extra_skip = sc.atom_extra_skip;
     let mut lext_state = sc.lext_state.take();
     let mut heap_size = sc.heap_size;
     let mut lext_hash = sc.lext_hash;
     let mut lext_term_end = sc.lext_term_end;
     let mut terms = sc.terms;
-    let error = || BifError::BADARG;
+    let error = || TermError::BadArg;
     macro_rules! ep {
         () => {
             bytes.len() - rest.len()

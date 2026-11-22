@@ -31,6 +31,8 @@ fn typed_emulator_flags_and_launch_metadata() {
         "100000",
         "+t",
         "8192",
+        "+T",
+        "7",
         "+hms",
         "233",
         "+hmbs",
@@ -74,6 +76,7 @@ fn typed_emulator_flags_and_launch_metadata() {
     assert_eq!(launch.emulator.process_limit, Some(Limit::Value(2_000_000)));
     assert_eq!(launch.emulator.port_limit, Some(Limit::Value(100_000)));
     assert_eq!(launch.emulator.atom_limit, Some(8192));
+    assert_eq!(launch.emulator.modified_timing_level, Some(7));
     assert_eq!(launch.emulator.min_heap_size, Some(233));
     assert_eq!(launch.emulator.min_binary_heap_size, Some(464));
     assert_eq!(launch.emulator.distribution_buffer_busy_limit, Some(1024));

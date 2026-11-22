@@ -23,13 +23,15 @@ pub(crate) struct Runtime {
     pub(crate) next_trace_weak_id: AtomicU64,
     /// `erts_trace_session_0`, the legacy trace session and head of the session list.
     pub(crate) erts_trace_session_0: Arc<crate::trace::ErtsTraceSession>,
-    /// `erts_trace_session_list_lock`, which protects the intrusive session links.
-    pub(crate) trace_session_list_lock: RwLock<()>,
-    /// `erts_trace_cleaner_wait_list` and `erts_trace_cleaner_do_list`.
-    pub(crate) trace_cleaner_wait_list: Mutex<Option<Arc<crate::trace::ErtsTraceSession>>>,
-    pub(crate) trace_cleaner_do_list: Mutex<Option<Arc<crate::trace::ErtsTraceSession>>>,
-    /// `erts_trace_cleaner_lock`, which protects the wait list.
-    pub(crate) trace_cleaner_lock: Mutex<()>,
+    /// Intrusive `ErtsTraceSession.next/prev` list and `erts_trace_session_list_lock`.
+    pub(crate) trace_session_list: crate::trace::raw::TraceSessionList,
+    /// `erts_new_procs_trace_cnt` and `erts_new_ports_trace_cnt`: the number of sessions that
+    /// have a tracer for new processes / new ports. `erl_create_process` and port creation
+    /// walk the session list only when the count is not zero.
+    pub(crate) erts_new_procs_trace_cnt: AtomicU64,
+    pub(crate) erts_new_ports_trace_cnt: AtomicU64,
+    /// Intrusive cleaner wait/do chains and their session references.
+    pub(crate) trace_cleaner_lists: crate::trace::raw::TraceCleanerLists,
     pub(crate) ports: crate::port::PortTable,
     /// `forker_port` of sys_drivers.c: the port of the `spawn_forker` driver, through which
     /// every OS port child is forked by `erl_child_setup`.

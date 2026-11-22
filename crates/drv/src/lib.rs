@@ -8,6 +8,8 @@
 //! The final executable must link this crate, call [`ensure_exports`], and export
 //! its symbols (`-Wl,-export_dynamic` on macOS, `-rdynamic` on Linux).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
+#[cfg(test)]
+use arinsal_term_test_symbols as _;
 
 #[macro_use]
 mod export_macro;
@@ -1616,6 +1618,3 @@ mod layout_tests {
         );
     }
 }
-
-#[cfg(test)]
-use arinsal_term_test_symbols as _;

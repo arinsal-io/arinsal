@@ -302,7 +302,7 @@ fn dist_spawn_request(
         Ok(crate::dist::DistSendResult::Continue(ctx)) => {
             process.heap.abi.fcalls = 0;
             let trap = crate::bif_traps::dsend_export_trap(process, ctx, result)
-                .map_err(|_| VmError::Unsupported("dsend context".into()))?;
+                .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
             return Err(VmError::TrapExport(trap));
         }
         Ok(crate::dist::DistSendResult::WouldSuspend) => return Err(badarg()),

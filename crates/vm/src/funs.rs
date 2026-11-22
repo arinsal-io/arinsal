@@ -523,7 +523,7 @@ impl Vm {
         {
             let result = match result {
                 Err(VmError::Trap(mut trap))
-                    if trap.class == arinsal_bifs::Class::Error
+                    if trap.class == arinsal_term::exc::Class::Error
                         && trap.top.is_none()
                         && trap.trace.is_none()
                         && !(module == "erlang" && function == "error") =>
@@ -634,7 +634,7 @@ impl Vm {
     ) -> Result<ImportOutcome, VmError> {
         let result = match result {
             Err(VmError::Trap(mut trap))
-                if trap.class == arinsal_bifs::Class::Error
+                if trap.class == arinsal_term::exc::Class::Error
                     && trap.top.is_none()
                     && trap.trace.is_none()
                     && !(module == "erlang" && function == "error") =>

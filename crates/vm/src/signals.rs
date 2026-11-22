@@ -454,7 +454,7 @@ pub(crate) fn flush_monitor_trap(reference: Term, result: Term) -> VmError {
 }
 
 pub(crate) fn reference(process: &mut Process, id: u64) -> Result<Term, VmError> {
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     Term::local_ref(&mut heap, arinsal_sched::unique::ordinary_ref_words(id))
         .map_err(|error| VmError::Unsupported(format!("reference allocation: {error:?}")))
 }
@@ -462,7 +462,7 @@ pub(crate) fn reference(process: &mut Process, id: u64) -> Result<Term, VmError>
 /// Create a local PID reference whose creator is `owner`.
 // Port of erts_make_pid_ref (erl_bif_unique.c), OTP-29.1.1.
 pub(crate) fn pid_reference(process: &mut Process, id: u64, owner: Pid) -> Result<Term, VmError> {
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     let owner = owner
         .to_term()
         .ok_or_else(|| VmError::Unsupported("PID reference owner is not representable".into()))?;
@@ -1615,7 +1615,7 @@ pub(crate) fn send_noproc_down(
     } else {
         reference(process, id)?
     };
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     let down = TermBuilder::new(&mut heap)
         .tuple(&[
             tag,
@@ -1690,7 +1690,7 @@ pub(crate) fn monitor_object(
         return Ok(target);
     };
     let node = crate::node_tables::this_node().0.to_owned();
-    TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .tuple(&[crate::atom_cache::put(name), crate::atom_cache::put(&node)])
         .map_err(|error| VmError::Unsupported(format!("monitor object: {error:?}")))
 }
@@ -1725,7 +1725,7 @@ pub(crate) fn alive_response(
     alive: bool,
 ) -> Result<(), VmError> {
     let reference = reference(process, id)?;
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     let tuple = TermBuilder::new(&mut heap)
         .tuple(&[
             reference,
@@ -1765,7 +1765,7 @@ pub(crate) fn is_process_alive_2(
             // `erts_internal:is_process_alive/1` bound before this call is in that queue too, so
             // the reply lands after it; put straight into the message queue it lands before the
             // marker and `receive {Ref, Res}` never sees it.
-            let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             let reply = TermBuilder::new(&mut heap)
                 .tuple(&[reference, Term::atom(arinsal_term::atoms::FALSE)])
                 .map_err(|_| system_limit())?;

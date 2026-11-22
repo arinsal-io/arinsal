@@ -2,6 +2,8 @@
 //!
 //! `erl_tracer_nif_init` returns the entry used by `erts_static_nif_tab`; Erlang loads it only
 //! when `erl_tracer:on_load/0` calls `erlang:load_nif/2`.
+#[cfg(test)]
+use arinsal_term_test_symbols as _;
 // Port of erts/emulator/nifs/common/erl_tracer_nif.c, OTP-29.1.1.
 
 mod raw;
@@ -286,6 +288,3 @@ extern "C" fn trace(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term
     }
     atom(&ATOM_OK)
 }
-
-#[cfg(test)]
-use arinsal_term_test_symbols as _;

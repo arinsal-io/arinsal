@@ -11,8 +11,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::{BifError, ProcessHeapHandle};
 use arinsal_sched::{Pid, RunCtx, Scheduler, SchedulerType};
+use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, TermKind, VecHeap, from_owned};
 
 use crate::process::Message;
@@ -135,8 +135,8 @@ pub(crate) struct ModuleNif {
 }
 
 impl ModuleNif {
-    fn function(&self, index: usize) -> Result<&arinsal_nif::NifFunction, BifError> {
-        self.library.function(index).ok_or(BifError::BADARG)
+    fn function(&self, index: usize) -> Option<&arinsal_nif::NifFunction> {
+        self.library.function(index)
     }
 
     /// Drop one `dynlib_refc` reference; the last one closes the library.
@@ -243,7 +243,7 @@ pub(crate) fn call_native(
     heap: &mut arinsal_term::ProcessHeap,
     native: &NativeFn,
     args: &[Term],
-) -> Result<Term, BifError> {
+) -> Option<Term> {
     match native {
         NativeFn::Nif(binding) => binding.call(heap, args),
     }
@@ -257,11 +257,7 @@ impl NifBinding {
     // reference to it; the code of a running call is not purged. A dirty NIF's
     // `call_nif[1]` (static_schedule_dirty_nif, erl_nif.c:3437-3471) moves the process to a
     // dirty scheduler instead.
-    pub(crate) fn call(
-        &self,
-        heap: &mut arinsal_term::ProcessHeap,
-        args: &[Term],
-    ) -> Result<Term, BifError> {
+    pub(crate) fn call(&self, heap: &mut arinsal_term::ProcessHeap, args: &[Term]) -> Option<Term> {
         let lib = &self.lib;
         // Port of erts/emulator/beam/erl_nif.c:5109-5122 (erts_call_nif_early), OTP-29.1.1: a
         // function reached while its library is being published waits until every function of
@@ -276,7 +272,7 @@ impl NifBinding {
         let index = self.index as usize;
         let function = lib.function(index)?;
         if args.len() != function.arity as usize {
-            return Err(BifError::BADARG);
+            return None;
         }
         let pid = thread_hub().and_then(|hub| hub.pid.to_term());
         // Port of erts/emulator/beam/emu/bif_instrs.tab:480-543 (call_nif: `fp = $Func`) and
@@ -355,6 +351,17 @@ fn current_nif() -> Option<CurrentNif> {
         arinsal_sched::erts_sched_registers(esdp).current_nif.get()
     })
     .flatten()
+}
+
+/// Read the state of the process executing the current NIF, following a dirty shadow's
+/// `next` link to its real process as `enif_is_current_process_alive` does in erts.
+// Port of erts/emulator/beam/erl_nif.c (enif_is_current_process_alive), OTP-29.1.1.
+pub(crate) fn current_process_exiting() -> bool {
+    current_nif().is_some_and(|current| match current.dirty {
+        Some(dirty) => dirty.process.is_exiting(),
+        None if !current.c_p.is_null() => crate::raw::dirty_shadow::process_is_exiting(current.c_p),
+        None => false,
+    })
 }
 
 /// Run `call` with `current` as `esdp->current_nif`, restoring the previous value after it
@@ -947,19 +954,16 @@ fn declared_nifs(module: &arinsal_loader::Module) -> Option<HashSet<(String, u8)
 /// The outcome of one NIF call for the native-call boundary of a tracer callback:
 /// `THE_NON_VALUE` carries the exception `enif_raise_exception` left in `c_p->freason` /
 /// `fvalue` (beam_jit_call_nif, beam_jit_common.cpp:623-677, OTP-29.1.1).
-fn nif_outcome(heap: &arinsal_term::ProcessHeap, value: Term) -> Result<Term, BifError> {
+fn nif_outcome(heap: &arinsal_term::ProcessHeap, value: Term) -> Option<Term> {
     if !value.is_non_value() {
-        return Ok(value);
+        return Some(value);
     }
     // Port of erts/emulator/beam/emu/bif_instrs.tab (nif_bif.epilogue) and
     // jit/arm/instr_bif.cpp:676-700 (emit_bif_nif_epilogue): TRAP is a context switch, not
-    // an exception. `decode_failure` leaves it as `None` the same way.
+    // an exception.
     match heap.abi.exc.freason {
-        arinsal_term::exc::TRAP => Ok(value),
-        arinsal_term::exc::EXC_BADARG => Err(BifError::BADARG),
-        _ => Err(BifError::Error(crate::native_hooks::from_raw(
-            heap.abi.exc.fvalue,
-        ))),
+        arinsal_term::exc::TRAP => Some(value),
+        _ => None,
     }
 }
 
@@ -1489,7 +1493,7 @@ pub(crate) fn invoke_tracer(
         .and_then(|specialized| tracer_callback(module, specialized, arity))
         .or_else(|| tracer_callback(module, function, arity))?;
     erts_nif_call_function(process, |process| {
-        call_native(&mut process.heap, &native, args).ok()
+        call_native(&mut process.heap, &native, args)
     })
 }
 
@@ -1684,7 +1688,9 @@ fn finish_stubs(
     let mut interpreted = Vec::new();
     let mut beam_stubv = Vec::new();
     for &(entry, index) in binds {
-        let function = lib.function(index).map_err(|_| badarg())?;
+        let function = lib
+            .function(index)
+            .ok_or_else(|| VmError::Freason(arinsal_term::exc::EXC_BADARG))?;
         let (_, name, arity) = module
             .functions
             .iter()

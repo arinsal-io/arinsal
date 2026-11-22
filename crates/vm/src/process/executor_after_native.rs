@@ -238,24 +238,37 @@ pub(super) fn context_switch(
                     "unknown native export entry {target_pc:#x}"
                 )));
             };
-            if trace_boot_enabled() && export.module == "prim_file" {
+            let atoms = arinsal_term::global_atoms();
+            let module_atom = export.module();
+            let function_atom = export.function();
+            let module = atoms.text(module_atom).expect("export module is an atom");
+            let function = atoms
+                .text(function_atom)
+                .expect("export function is an atom");
+            let arity = export.arity() as usize;
+            let bif_number = export.bif_number();
+            let trap_export = export.trampoline_op() == arinsal_term::OP_CALL_BIF_W;
+            let resolved = crate::natives::bif_classification(bif_number).unwrap_or({
+                if trap_export {
+                    (arinsal_loader::ImportClass::Native, 0)
+                } else {
+                    (arinsal_loader::ImportClass::Remote, 0)
+                }
+            });
+            if trace_boot_enabled() && module == "prim_file" {
                 eprintln!(
-                    "arinsal boot: export dispatch {}:{}/{} class={:?}",
-                    export.module, export.function, export.arity, export.class
+                    "arinsal boot: export dispatch {module}:{function}/{arity} class={:?}",
+                    resolved.0
                 );
             }
-            process.gc_live = export.arity as usize;
-            if matches!(
-                export.class,
-                arinsal_loader::ImportClass::Native | arinsal_loader::ImportClass::Dynamic
-            ) || export.export_object().bif_number() != -1
-            {
+            process.gc_live = arity;
+            if bif_number >= 0 || trap_export {
                 // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:388-397
                 // (call_light_bif_shared), OTP-29.1.1: the call was routed here by
                 // `Export.is_bif_traced`; a BIF is never re-decided, the breakpoint
                 // matching below records what its flags select.
                 let saved_arguments: smallvec::SmallVec<[Term; 8]> =
-                    smallvec::SmallVec::from_slice(&reg.x_reg_array[..export.arity as usize]);
+                    smallvec::SmallVec::from_slice(&reg.x_reg_array[..arity]);
                 let collections_before = process.stats.gc.collections;
                 // These exports use the same C-file ports as the interpreter call path.
                 // A BIF native code already called left an outcome only the scheduler
@@ -270,13 +283,17 @@ pub(super) fn context_switch(
                     // The BIF runs at the native call site (erts c_p->i).
                     let position_before = process.position_marker();
                     process.native_call_pc = call_site_pc;
-                    let traced = if export.is_bif_traced() {
+                    let traced = if export
+                        .is_bif_traced
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        != 0
+                    {
                         (Vm {}).trace_native_call_named(
                             process,
                             ctx,
-                            &export.module,
-                            &export.function,
-                            export.arity as usize,
+                            module,
+                            function,
+                            arity,
                             (usize::MAX, call_site_pc),
                             // The trampoline pushed the CP: a tail apply's is a trace
                             // frame of its caller (fixup_cp_before_trace).
@@ -291,7 +308,8 @@ pub(super) fn context_switch(
                     // address is pushed only when it traps. A heavy BIF
                     // is entered through its export entry, whose frame
                     // holds the return address.
-                    let light = process.native_light_bif_call && export.light_kind;
+                    let light =
+                        process.native_light_bif_call && crate::bif_table::is_light_bif(bif_number);
                     let hidden = usize::from(
                         light
                             && process
@@ -300,14 +318,8 @@ pub(super) fn context_switch(
                                 .is_some_and(|word| word.tagged_word() as usize == resume_pc),
                     );
                     process.heap.set_bif_hidden_words(hidden);
-                    let result = (Vm {}).dispatch_native(
-                        process,
-                        ctx,
-                        &export.module,
-                        &export.function,
-                        export.arity as usize,
-                        (export.class, export.native_bits),
-                    );
+                    let result =
+                        (Vm {}).dispatch_native(process, ctx, module, function, arity, resolved);
                     process.heap.set_bif_hidden_words(0);
                     process.native_call_pc = 0;
                     // A BIF that traps to an Erlang export (erts BIF_TRAP*)
@@ -345,8 +357,8 @@ pub(super) fn context_switch(
                     // (call_on_load_function_1), OTP-29.1.1: the BIF traps
                     // into the on_load function like a call; the native
                     // continuation the trampoline pushed is its CP.
-                    if export.module == "erlang"
-                        && export.function == "call_on_load_function"
+                    if module == "erlang"
+                        && function == "call_on_load_function"
                         && matches!(result, Some(Ok(_)))
                         && process.position_marker() != position_before
                     {
@@ -373,14 +385,14 @@ pub(super) fn context_switch(
                             // OTP-29.1.1.
                             // erts omits erlang:error/1,2,3 from the trace
                             // (beam_common.c save_stacktrace).
-                            if trap.class == arinsal_bifs::Class::Error
+                            if trap.class == arinsal_term::exc::Class::Error
                                 && trap.top.is_none()
                                 && trap.trace.is_none()
-                                && !(export.module == "erlang" && export.function == "error")
+                                && !(module == "erlang" && function == "error")
                             {
                                 trap.top = Some(crate::stacktrace::TopFrame::Bif {
-                                    module: export.module_atom,
-                                    function: export.function_atom,
+                                    module: module_atom,
+                                    function: function_atom,
                                     // The X registers still hold the arguments, moved
                                     // by any collection the call ran; the copies taken
                                     // before it are stale.
@@ -487,17 +499,17 @@ pub(super) fn context_switch(
             }
             let loaded = crate::code_ix::code_tables(crate::code_ix::erts_active_code_ix())
                 .loaded
-                .get(&export.module)
+                .get(module)
                 .copied();
             let module_id = match loaded {
                 Some(module_id) => module_id,
                 // Port of erts/emulator/beam/beam_common.c:1294 (call_error_handler), OTP-29.1.1:
                 // unresolved exports delegate module loading to Erlang code.
                 None => {
-                    let saved = reg.x_reg_array[..export.arity as usize].to_vec();
+                    let saved = reg.x_reg_array[..arity].to_vec();
                     let called = crate::beam_common::call_error_handler(
                         process,
-                        (&export.module, &export.function, export.arity as usize),
+                        (module, function, arity),
                         &mut reg.x_reg_array,
                         "undefined_function",
                         &mut Vm {},
@@ -540,7 +552,7 @@ pub(super) fn context_switch(
             // call through an export with a global call breakpoint reports
             // the call, then enters the function's code; a traced return
             // leaves through the native trace stub.
-            if crate::export::has_export_breakpoint(export.export_object()) {
+            if crate::export::has_export_breakpoint(export) {
                 let module = Arc::clone(
                     &crate::code_ix::code_tables(crate::code_ix::erts_active_code_ix()).modules
                         [module_id],
@@ -548,9 +560,7 @@ pub(super) fn context_switch(
                 let function = module
                     .exports
                     .iter()
-                    .position(|slot| {
-                        slot.function == export.function && u32::from(slot.arity) == export.arity
-                    })
+                    .position(|slot| slot.function == function && usize::from(slot.arity) == arity)
                     .and_then(|index| module.export_entry_targets.get(index))
                     .and_then(|&entry| {
                         crate::beamasm_integration::erts_code_hdr_function(module_id, entry)
@@ -569,7 +579,7 @@ pub(super) fn context_switch(
                         &actions,
                         &mut reg.x_reg_array[..usize::from(function.arity)],
                     )?;
-                    process.gc_live = export.arity as usize;
+                    process.gc_live = arity;
                     process.set_native_pc(Some(function.start));
                     // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp
                     // (emit_export_trampoline), OTP-29.1.1: the call's reduction is the
@@ -579,19 +589,19 @@ pub(super) fn context_switch(
             }
             let target_ip = crate::code_ix::code_tables(crate::code_ix::erts_active_code_ix())
                 .modules[module_id]
-                .export_slot(&export.function, export.arity)
+                .export_slot(function, arity as u32)
                 .map(arinsal_loader::ExportSlot::target);
             if let Some(target_ip) = target_ip {
-                process.gc_live = export.arity as usize;
+                process.gc_live = arity;
                 (Vm {}).set_position(process, module_id, target_ip)?;
                 // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp
                 // (emit_export_trampoline), OTP-29.1.1: the call's reduction is the
                 // callee's own `i_test_yield` at its native entry.
             } else {
-                let saved = reg.x_reg_array[..export.arity as usize].to_vec();
+                let saved = reg.x_reg_array[..arity].to_vec();
                 let called = crate::beam_common::call_error_handler(
                     process,
-                    (&export.module, &export.function, export.arity as usize),
+                    (module, function, arity),
                     &mut reg.x_reg_array,
                     "undefined_function",
                     &mut Vm {},

@@ -2,8 +2,7 @@
 // Port of erts/emulator/beam/bif.c (erts_init_trap_export and ERTS_BIF_YIELD), OTP-29.1.1.
 
 use super::*;
-use arinsal_bifs::BifError;
-use arinsal_term::{ExportEntry, MagicBin, global_atoms};
+use arinsal_term::{ExportEntry, MagicBin, TermError, global_atoms};
 use std::sync::OnceLock;
 
 /// The data of a trap context's magic binary: the C context struct (`ErtsAppendContext`,
@@ -136,7 +135,7 @@ fn trap_state_term(
     }
     // Port of erts/emulator/beam/erl_bif_lists.c (append_create_trap_state): the magic reference
     // thing is a live continuation argument, so its off-heap owner charges orig_size to vheap.
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     let term = arinsal_term::TermBuilder::new(&mut heap).magic_ref(MagicBin::clone(state))?;
     Ok(Some(term))
 }
@@ -200,12 +199,12 @@ pub(crate) fn dsend_export_trap(
     process: &mut Process,
     mut ctx: crate::dist::DsigSendContext,
     return_term: Term,
-) -> Result<crate::ExportTrap, BifError> {
+) -> Result<crate::ExportTrap, TermError> {
     ctx.set_return_term(return_term);
     let state = magic_binary_state(TrapContext::new(ctx), ERTS_DSIG_SEND_CONTEXT_SIZE);
     let state_term = trap_state_term(process, &state)
-        .map_err(|_| BifError::SystemLimit)?
-        .ok_or(BifError::SystemLimit)?;
+        .map_err(|_| TermError::SystemLimit)?
+        .ok_or(TermError::SystemLimit)?;
     let mut trap = crate::ExportTrap::new(dsend_continue_export(), vec![state_term]);
     trap.gc_disabled = true;
     Ok(trap)

@@ -7,7 +7,6 @@
 //! lists and tuples with erts-shaped code while staying in safe Rust.
 
 use crate::{ARITY, BIN_REF, HEAP_BITS, HeapAlloc, ProcessHeap, SUB_BITS, Term, TermError};
-use arinsal_alloc::raw::BinaryView;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
@@ -420,90 +419,6 @@ pub(crate) fn copy_words(src: usize, dst: usize, words: usize) {
 pub(crate) fn boxed_words(header: u64, address: usize) -> usize {
     // SAFETY: the contract above.
     unsafe { crate::hamt::boxed_object_words(header, address as *const u64) }
-}
-
-/// Validated raw view of one `SUB_BITS` heap object.
-// Port of erts/emulator/beam/erl_bits.h (`ErlSubBits`), OTP-29.1.1.
-#[derive(Clone, Copy)]
-pub(crate) struct SubBitsRecord(usize);
-
-impl SubBitsRecord {
-    /// Resolve a live sub-bits term without retaining a Rust reference across mutation.
-    #[inline(always)]
-    pub(crate) fn from_term(term: Term) -> Option<Self> {
-        if term.header()? & 63 != SUB_BITS {
-            return None;
-        }
-        // SAFETY: the term header proves the five-word SUB_BITS layout and callers keep its
-        // owning heap stable until this view is discarded.
-        Some(Self(unsafe { term.raw_ptr() as usize }))
-    }
-
-    #[inline(always)]
-    pub(crate) fn flags(self) -> u64 {
-        load(self.0 + 8) & 3
-    }
-
-    #[inline(always)]
-    pub(crate) fn original(self) -> Term {
-        Term(load(self.0 + 32))
-    }
-
-    #[inline(always)]
-    pub(crate) fn end(self) -> usize {
-        load(self.0 + 24) as usize
-    }
-
-    #[inline(always)]
-    pub(crate) fn set_flags(self, flags: u64) {
-        store(self.0 + 8, flags);
-    }
-
-    #[inline(always)]
-    pub(crate) fn address(self) -> usize {
-        self.0
-    }
-}
-
-/// Validated direct view of a process `BinRef` and its reference-counted `Binary`.
-// Port of erts/emulator/beam/erl_binary.h (`BinRef`), OTP-29.1.1.
-#[derive(Clone, Copy)]
-pub(crate) struct BinRefRecord {
-    address: usize,
-    binary: BinaryView<'static>,
-}
-
-impl BinRefRecord {
-    /// Resolve a `BinRef` without consulting the heap's owner registry.
-    #[inline(always)]
-    pub(crate) fn from_term(term: Term) -> Option<Self> {
-        if term.header()? & 63 != BIN_REF {
-            return None;
-        }
-        // SAFETY: the validated live BinRef keeps its Binary allocation alive; its value word
-        // is stable while the process is not concurrently collecting or appending.
-        unsafe {
-            let address = term.raw_ptr() as usize;
-            let value = load(address + 8);
-            if crate::bits::bin_ref_val_is_external(value) {
-                return None;
-            }
-            let header = value as *const u64;
-            let capacity = load(header as usize + 24) as usize;
-            let binary = BinaryView::from_header(header, 4 + capacity.div_ceil(8));
-            Some(Self { address, binary })
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn address(&self) -> usize {
-        self.address
-    }
-
-    #[inline(always)]
-    pub(crate) fn binary(&self) -> BinaryView<'static> {
-        self.binary
-    }
 }
 
 // ---------------------------------------------------------------------------------------

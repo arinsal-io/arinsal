@@ -4,7 +4,6 @@
 
 use crate::{ImportOutcome, Process, Vm, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::BifError;
 use arinsal_maps::MapError;
 use arinsal_sched::RunCtx;
 use arinsal_term::{FunRef, Term, TermBuilder, exc, global_atoms};
@@ -196,21 +195,7 @@ pub(crate) fn fixed_apply(
         return Err(vm.exception(c_p, "system_limit"));
     }
     if reg[arity].as_atom().is_none() || reg[arity + 1].as_atom().is_none() {
-        let words = arity
-            .checked_mul(2)
-            .ok_or_else(|| vm.exception(c_p, "system_limit"))?;
-        c_p.ensure_objv(words, &mut reg[..arity + 2]);
-        let module_term = reg[arity];
-        let function_term = reg[arity + 1];
-        let arguments = TermBuilder::new(&mut c_p.heap)
-            .list_from_iter(reg[..arity].iter().copied())
-            .map_err(|error| VmError::Unsupported(format!("apply args {error:?}")))?;
-        return Err(crate::exceptions::bif_error(
-            "erlang",
-            "apply",
-            &[module_term, function_term, arguments],
-            BifError::BADARG,
-        ));
+        return Err(VmError::Freason(exc::EXC_BADARG));
     }
     let module_atom = reg[arity].as_atom().expect("checked apply module");
     let function_atom = reg[arity + 1].as_atom().expect("checked apply function");
@@ -264,33 +249,17 @@ pub(crate) fn apply(
     let named = match (module_term.as_atom(), function_term.as_atom()) {
         (Some(module), Some(function)) => Some((module, function)),
         _ => {
-            return Err(crate::exceptions::bif_error(
-                "erlang",
-                "apply",
-                &[module_term, function_term, arguments_term],
-                BifError::BADARG,
-            ));
+            return Err(VmError::Freason(exc::EXC_BADARG));
         }
     };
-    let bif_args = vec![module_term, function_term, arguments_term];
     let args = crate::funs::argument_list(arguments_term).map_err(|error| {
-        crate::exceptions::bif_error(
-            "erlang",
-            "apply",
-            &bif_args,
-            match error {
-                crate::funs::ArgumentError::Badarg => BifError::BADARG,
-                crate::funs::ArgumentError::SystemLimit => BifError::SystemLimit,
-            },
-        )
+        VmError::Freason(match error {
+            crate::funs::ArgumentError::Badarg => exc::EXC_BADARG,
+            crate::funs::ArgumentError::SystemLimit => exc::EXC_SYSTEM_LIMIT,
+        })
     })?;
     if args.len() >= crate::proc_create::MAX_REG {
-        return Err(crate::exceptions::bif_error(
-            "erlang",
-            "apply",
-            &bif_args,
-            BifError::SystemLimit,
-        ));
+        return Err(VmError::Freason(exc::EXC_SYSTEM_LIMIT));
     }
     reg[..args.len()].copy_from_slice(&args);
     if named.is_some_and(|(module, function)| {
@@ -377,23 +346,13 @@ pub(crate) fn apply_fun(
     let original_gc_live = c_p.gc_live;
     let original_operands = [fun, arguments_term];
     let args = crate::funs::argument_list(arguments_term).map_err(|error| {
-        crate::exceptions::bif_error(
-            "erlang",
-            "apply",
-            &original_operands,
-            match error {
-                crate::funs::ArgumentError::Badarg => BifError::BADARG,
-                crate::funs::ArgumentError::SystemLimit => BifError::SystemLimit,
-            },
-        )
+        VmError::Freason(match error {
+            crate::funs::ArgumentError::Badarg => exc::EXC_BADARG,
+            crate::funs::ArgumentError::SystemLimit => exc::EXC_SYSTEM_LIMIT,
+        })
     })?;
     if args.len() >= crate::proc_create::MAX_REG {
-        return Err(crate::exceptions::bif_error(
-            "erlang",
-            "apply",
-            &original_operands,
-            BifError::SystemLimit,
-        ));
+        return Err(VmError::Freason(exc::EXC_SYSTEM_LIMIT));
     }
     reg[..args.len()].copy_from_slice(&args);
     reg[args.len()] = fun;
@@ -623,9 +582,9 @@ pub extern "C" fn handle_error(
 /// generated code goes to `do_schedule` once `handle_error` returns NULL.
 // Port of erts/emulator/beam/beam_common.c:685-725 (terminate_proc), OTP-29.1.1.
 #[inline(never)]
-fn terminate_proc(process: &mut Process, class: arinsal_bifs::Class, value: Term) {
+fn terminate_proc(process: &mut Process, class: arinsal_term::exc::Class, value: Term) {
     process.heap.abi.exc.fvalue = raw(value);
-    let stack = if class == arinsal_bifs::Class::Error {
+    let stack = if class == arinsal_term::exc::Class::Error {
         crate::exceptions::materialize(
             process,
             crate::native_hooks::from_raw(process.heap.abi.ftrace),

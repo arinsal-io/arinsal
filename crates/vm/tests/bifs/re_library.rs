@@ -1,23 +1,71 @@
-use arinsal_bifs::{BifError, Ctx, ProcessHeapHandle};
 use arinsal_difftest::{CallResult, Error as RefError, RefErl};
 use arinsal_etf::OwnedTerm as O;
-use arinsal_term::{ProcessHeap, from_owned, to_owned};
-use arinsal_term_test_symbols as _;
+use arinsal_term::{ProcessHeap, ProcessHeapHandle, Term, TermError, from_owned, to_owned};
 use similar_asserts::assert_eq;
 
 fn atom(name: &str) -> O {
     O::atom(name)
 }
-fn call(name: &str, args: &[O]) -> Result<O, BifError> {
-    let mut heap = ProcessHeap::with_words(1024);
-    let mut alloc = ProcessHeapHandle(&mut heap);
+fn terms<'a>(heap: &'a mut ProcessHeap, args: &[O]) -> (ProcessHeapHandle<'a>, Vec<Term>) {
+    let mut alloc = ProcessHeapHandle(heap);
     let terms = args
         .iter()
-        .map(|a| from_owned(a, &mut alloc).unwrap())
-        .collect::<Vec<_>>();
-    let mut state = arinsal_bifs::BifCall::default();
-    let mut ctx = Ctx::new(&mut alloc, &mut state);
-    arinsal_re::invoke(&mut ctx, name, &terms).map(|value| to_owned(value).unwrap())
+        .map(|arg| from_owned(arg, &mut alloc).unwrap())
+        .collect();
+    (alloc, terms)
+}
+fn call_version() -> Result<O, TermError> {
+    let mut heap = ProcessHeap::with_words(1024);
+    let mut alloc = ProcessHeapHandle(&mut heap);
+    arinsal_re::version(&mut alloc).and_then(|value| to_owned(value).map_err(|_| TermError::BadArg))
+}
+fn call_compile(args: &[O]) -> Result<O, TermError> {
+    let mut heap = ProcessHeap::with_words(4096);
+    let (mut alloc, terms) = terms(&mut heap, args);
+    let options = arinsal_re::parse_options_term(terms.get(1).copied().unwrap_or(Term::NIL))?;
+    arinsal_re::compile(&mut alloc, &terms, options)
+        .and_then(|value| to_owned(value).map_err(|_| TermError::BadArg))
+}
+fn call_inspect(args: &[O]) -> Result<O, TermError> {
+    let mut heap = ProcessHeap::with_words(4096);
+    let (mut alloc, terms) = terms(&mut heap, args);
+    arinsal_re::inspect(&mut alloc, &terms)
+        .and_then(|value| to_owned(value).map_err(|_| TermError::BadArg))
+}
+fn call_import(args: &[O]) -> Result<O, TermError> {
+    let mut heap = ProcessHeap::with_words(4096);
+    let (mut alloc, terms) = terms(&mut heap, args);
+    arinsal_re::import(&mut alloc, &terms)
+        .and_then(|value| to_owned(value).map_err(|_| TermError::BadArg))
+}
+fn call_run(args: &[O]) -> Result<O, TermError> {
+    call_run_slices(args).map(|(result, _)| result)
+}
+fn call_run_slices(args: &[O]) -> Result<(O, usize), TermError> {
+    let mut heap = ProcessHeap::with_words(4096);
+    let (mut alloc, terms) = terms(&mut heap, args);
+    let mut state = None;
+    let mut yields = 0;
+    loop {
+        let (progress, _) = arinsal_re::run_slice(
+            &mut alloc,
+            "run",
+            &terms,
+            state.take(),
+            arinsal_re::loop_limit_for_reductions(4_000),
+        )?;
+        match progress {
+            arinsal_re::Progress::Done(value) => {
+                return to_owned(value)
+                    .map(|result| (result, yields))
+                    .map_err(|_| TermError::BadArg);
+            }
+            arinsal_re::Progress::Yield(next) => {
+                yields += 1;
+                state = Some(next);
+            }
+        }
+    }
 }
 fn reference() -> Option<&'static RefErl> {
     match RefErl::shared() {
@@ -30,21 +78,8 @@ fn reference() -> Option<&'static RefErl> {
     }
 }
 #[test]
-fn registry_and_version() {
-    for (name, arity) in [
-        ("version", 0),
-        ("compile", 1),
-        ("compile", 2),
-        ("run", 2),
-        ("run", 3),
-        ("internal_run", 4),
-        ("inspect", 2),
-        ("import", 1),
-    ] {
-        assert!(arinsal_re::lookup("re", name, arity).is_some());
-    }
-    assert!(arinsal_re::lookup("erlang", "run", 3).is_none());
-    let local = call("version", &[]).unwrap();
+fn version_matches_otp() {
+    let local = call_version().unwrap();
     let Some(reference) = reference() else {
         return;
     };
@@ -54,22 +89,22 @@ fn registry_and_version() {
 fn simple_compile_run_and_inspect() {
     let pattern = O::Binary(b"(?<word>ab)(c)?".to_vec());
     let opts = O::Nil;
-    let compiled = call("compile", &[pattern.clone(), opts]).unwrap();
+    let compiled = call_compile(&[pattern.clone(), opts]).unwrap();
     let O::Tuple(ref parts) = compiled else {
         panic!("compile result")
     };
     assert_eq!(parts[0], atom("ok"));
     let mp = parts[1].clone();
     assert_eq!(
-        call("inspect", &[mp.clone(), atom("namelist")]).unwrap(),
+        call_inspect(&[mp.clone(), atom("namelist")]).unwrap(),
         O::Tuple(vec![
             atom("namelist"),
             O::list(vec![O::Binary(b"word".to_vec())])
         ])
     );
     let subject = O::Binary(b"xxabyy".to_vec());
-    let direct = call("run", &[subject.clone(), pattern]).unwrap();
-    let precompiled = call("run", &[subject, mp]).unwrap();
+    let direct = call_run(&[subject.clone(), pattern]).unwrap();
+    let precompiled = call_run(&[subject, mp]).unwrap();
     assert_eq!(direct, precompiled);
     assert_eq!(
         direct,
@@ -83,10 +118,10 @@ fn simple_compile_run_and_inspect() {
     );
 }
 
-fn local_result(name: &str, args: &[O]) -> CallResult {
-    match call(name, args) {
+fn local_result(result: Result<O, TermError>) -> CallResult {
+    match result {
         Ok(result) => CallResult::Ok(result),
-        Err(BifError::Badarg { .. }) => CallResult::Exception {
+        Err(TermError::BadArg) => CallResult::Exception {
             class: "error".into(),
             reason: atom("badarg"),
             stack_top: None,
@@ -232,7 +267,7 @@ fn generated_differential() {
             .collect::<Vec<_>>();
         let expected = reference.call_batch(&batch);
         for (args, reference_result) in chunk.iter().zip(expected.iter()) {
-            let actual = local_result("run", args);
+            let actual = local_result(call_run(args));
             assert!(
                 same_result(&actual, reference_result),
                 "case {checked}: {args:?}\nactual: {actual:?}\nreference: {reference_result:?}"
@@ -342,7 +377,7 @@ fn generated_compile_differential() {
             .collect::<Vec<_>>();
         let expected = reference.call_batch(&batch);
         for (args, reference_result) in chunk.iter().zip(expected.iter()) {
-            let actual = local_result("compile", args);
+            let actual = local_result(call_compile(args));
             assert!(
                 compare_compiles(&actual, reference_result),
                 "case {checked}: {args:?}\nactual: {actual:?}\nreference: {reference_result:?}"
@@ -377,7 +412,7 @@ fn re_suite_data_pairs() {
             .collect::<Vec<_>>();
         let expected = reference.call_batch(&batch);
         for (args, reference_result) in chunk.iter().zip(expected.iter()) {
-            let actual = local_result("run", args);
+            let actual = local_result(call_run(args));
             assert!(
                 same_result(&actual, reference_result),
                 "suite pair {checked}: {args:?}\nactual: {actual:?}\nreference: {reference_result:?}"
@@ -396,7 +431,7 @@ fn export_matches_otp_serialization() {
     for pattern in [b"a".as_slice(), b"(?<x>a)(b)?", b"\\p{L}+"] {
         for options in [vec![atom("export")], vec![atom("export"), atom("unicode")]] {
             let args = [O::Binary(pattern.to_vec()), O::list(options)];
-            let actual = local_result("compile", &args);
+            let actual = local_result(call_compile(&args));
             let expected = reference.call("re", "compile", &args);
             assert!(
                 same_result(&actual, &expected),
@@ -421,7 +456,7 @@ fn import_export_roundtrip() {
         let O::Tuple(ref result) = exported else {
             panic!("export result")
         };
-        let local = local_result("import", &[result[1].clone()]);
+        let local = local_result(call_import(&[result[1].clone()]));
         let expected = reference.call("re", "import", &[result[1].clone()]);
         let CallResult::Ok(O::Tuple(ref local_mp)) = local else {
             panic!("local import: {local:?}")
@@ -435,15 +470,12 @@ fn import_export_roundtrip() {
 
 #[test]
 fn patched_loop_budget_resumes() {
-    arinsal_re::set_loop_budget(10).unwrap();
-    let result = call(
-        "run",
-        &[O::Binary(vec![b'a'; 256]), O::Binary(b"a+$".to_vec())],
-    )
-    .unwrap();
+    let previous = arinsal_re::set_max_loop_limit(10);
+    let result = call_run_slices(&[O::Binary(vec![b'a'; 256]), O::Binary(b"a+$".to_vec())]);
+    arinsal_re::set_max_loop_limit(previous);
+    let (result, yields) = result.unwrap();
     assert!(matches!(result, O::Tuple(_)));
-    assert!(arinsal_re::last_loop_count() > 0);
-    arinsal_re::set_loop_budget(1_000_000).unwrap();
+    assert!(yields > 0, "configured loop limit did not resume the match");
 }
 
 #[test]
@@ -493,13 +525,10 @@ fn compiled_patterns_match_reference_raw_runs() {
     for pattern in patterns {
         for subject in subjects {
             for compile_options in &compile_opts {
-                let compiled = call(
-                    "compile",
-                    &[
-                        O::Binary(pattern.to_vec()),
-                        O::list(compile_options.clone()),
-                    ],
-                )
+                let compiled = call_compile(&[
+                    O::Binary(pattern.to_vec()),
+                    O::list(compile_options.clone()),
+                ])
                 .unwrap();
                 let O::Tuple(ref parts) = compiled else {
                     panic!("compile result")
@@ -508,14 +537,11 @@ fn compiled_patterns_match_reference_raw_runs() {
                     continue;
                 }
                 for run_options in &run_opts {
-                    let local = local_result(
-                        "run",
-                        &[
-                            O::Binary(subject.to_vec()),
-                            parts[1].clone(),
-                            O::list(run_options.clone()),
-                        ],
-                    );
+                    let local = local_result(call_run(&[
+                        O::Binary(subject.to_vec()),
+                        parts[1].clone(),
+                        O::list(run_options.clone()),
+                    ]));
                     let mut all_options = compile_options.clone();
                     all_options.extend(run_options.iter().cloned());
                     let expected = reference.call(
@@ -545,7 +571,7 @@ fn global_list_captures_match_reference_for_large_binary_subjects() {
         return;
     };
     let pattern = O::Binary(b"[0-9]+".to_vec());
-    let compiled = call("compile", std::slice::from_ref(&pattern)).unwrap();
+    let compiled = call_compile(std::slice::from_ref(&pattern)).unwrap();
     let O::Tuple(ref compiled) = compiled else {
         panic!("compile result")
     };
@@ -554,10 +580,11 @@ fn global_list_captures_match_reference_for_large_binary_subjects() {
         O::atom("global"),
         O::Tuple(vec![atom("capture"), atom("all"), atom("list")]),
     ]);
-    let actual = local_result(
-        "run",
-        &[subject.clone(), compiled[1].clone(), options.clone()],
-    );
+    let actual = local_result(call_run(&[
+        subject.clone(),
+        compiled[1].clone(),
+        options.clone(),
+    ]));
     let expected = reference.call("re", "run", &[subject, pattern, options]);
     assert!(
         same_result(&actual, &expected),
@@ -571,12 +598,12 @@ fn compiled_pattern_with_list_subject_matches_reference() {
         return;
     };
     let pattern = O::Binary(b"[a-z]+".to_vec());
-    let compiled = call("compile", std::slice::from_ref(&pattern)).unwrap();
+    let compiled = call_compile(std::slice::from_ref(&pattern)).unwrap();
     let O::Tuple(ref compiled) = compiled else {
         panic!("compile result")
     };
     let subject = O::list(vec![O::Int(97), O::Int(98), O::Int(99)]);
-    let actual = local_result("run", &[subject.clone(), compiled[1].clone()]);
+    let actual = local_result(call_run(&[subject.clone(), compiled[1].clone()]));
     let expected = reference.call("re", "run", &[subject, pattern]);
     assert!(
         same_result(&actual, &expected),
@@ -633,7 +660,7 @@ fn duplicate_names_and_limits_match_reference() {
             O::Binary(pattern.to_vec()),
             O::list(options),
         ];
-        let actual = local_result("run", &args);
+        let actual = local_result(call_run(&args));
         let expected = reference.call("re", "run", &args);
         assert!(
             same_result(&actual, &expected),
@@ -660,7 +687,7 @@ fn unicode_charlists_match_reference() {
                         O::Tuple(vec![atom("capture"), atom("all"), atom(capture)]),
                     ]),
                 ];
-                let actual = local_result("run", &args);
+                let actual = local_result(call_run(&args));
                 let expected = reference.call("re", "run", &args);
                 assert!(
                     same_result(&actual, &expected),

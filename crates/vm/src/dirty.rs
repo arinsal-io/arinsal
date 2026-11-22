@@ -4,11 +4,8 @@
 //! Port of erts/emulator/beam/erl_nif.c:426 (erts_call_dirty_nif) and bif.c:5760
 //! (erts_call_dirty_bif), OTP-29.1.1.
 
-use std::any::Any;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use arinsal_sched::{DirtyJob, DirtyKind};
+use std::any::Any;
 
 use crate::Process;
 
@@ -22,31 +19,12 @@ pub(crate) enum DirtyDone {
 /// process by `erts_make_dirty_shadow_proc`.
 pub(crate) type ShadowJob = Box<dyn FnOnce(&mut Process) -> DirtyDone>;
 
-thread_local! {
-    /// Exit flag of the process whose dirty job runs on this thread.
-    static JOB_EXIT_FLAG: std::cell::RefCell<Option<Arc<AtomicBool>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Whether the process whose dirty job runs on this thread is exiting; NIF hook for
-/// `enif_is_current_process_alive`. Outside dirty jobs the caller holds its process and
-/// it is not exiting.
+/// Whether the process whose NIF is running is exiting.
+///
+/// The dirty NIF environment points to a shadow process whose `next` links to the real
+/// process, where erts reads `c_p->state` directly.
 pub(crate) fn current_process_exiting() -> bool {
-    JOB_EXIT_FLAG.with(|flag| {
-        flag.borrow()
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Acquire))
-    })
-}
-
-/// Run `job` with `flag` as this thread's current dirty process exit flag.
-fn with_exit_flag(flag: Arc<AtomicBool>, job: DirtyJob) -> DirtyJob {
-    Box::new(move || {
-        let previous = JOB_EXIT_FLAG.with(|slot| slot.replace(Some(flag)));
-        let result = job();
-        JOB_EXIT_FLAG.with(|slot| *slot.borrow_mut() = previous);
-        result
-    })
+    crate::natives::nif::current_process_exiting()
 }
 
 impl Process {
@@ -67,7 +45,7 @@ impl Process {
             let done = job(&mut sproc);
             Box::new((done, sproc)) as Box<dyn Any>
         });
-        Some(with_exit_flag(self.dirty_exit_flag(), job))
+        Some(job)
     }
 
     fn next_dirty_job(&mut self) -> Option<ShadowJob> {
@@ -136,26 +114,9 @@ impl Process {
         }
     }
 
-    /// Flag a dirty job observes to see that its process is exiting.
-    ///
-    /// Port of erts/emulator/beam/erl_process.h (`ERTS_PROC_IS_EXITING` on the real
-    /// process of a dirty shadow process), OTP-29.1.1.
-    pub(crate) fn dirty_exit_flag(&mut self) -> Arc<AtomicBool> {
-        let exited = self.dirty_exiting();
-        Arc::clone(
-            self.cold_mut()
-                .dirty_exit_flag
-                .get_or_insert_with(|| Arc::new(AtomicBool::new(exited))),
-        )
-    }
-
     /// Record that this process exited while executing a dirty job. Call it before the
     /// exit releases the cold state, so the running job's flag is seen.
     pub(crate) fn set_dirty_exited(&mut self) {
         self.slice_mut().dirty_exited = true;
-        let cold = self.cold_mut();
-        if let Some(flag) = cold.dirty_exit_flag.as_ref() {
-            flag.store(true, Ordering::Release);
-        }
     }
 }

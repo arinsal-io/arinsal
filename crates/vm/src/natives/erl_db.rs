@@ -10,7 +10,7 @@ use crate::natives::ets;
 use crate::proc_create::EtsInsert;
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::ProcessHeapHandle;
+use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{MagicBin, Term, TermBuilder, atoms};
 
 static ETS_DELETE_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =

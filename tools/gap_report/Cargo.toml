@@ -16,5 +16,4 @@ arinsal-nif-tty.workspace = true
 arinsal-nif-buffer.workspace = true
 arinsal-nif-socket.workspace = true
 arinsal-nif-zlib.workspace = true
-arinsal-re.workspace = true
 arinsal-vm.workspace = true

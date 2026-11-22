@@ -74,7 +74,6 @@ dependencies = [
  "arinsal-a64",
  "arinsal-beam",
  "arinsal-beamops",
- "arinsal-bifs",
  "arinsal-term",
  "arinsal-term-test-symbols",
  "arinsal-x64",
@@ -109,32 +108,6 @@ dependencies = [
  "arinsal-term",
  "arinsal-term-test-symbols",
  "num-bigint",
- "similar-asserts",
- "smallvec",
-]
-
-[[package]]
-name = "arinsal-bifs"
-version = "0.0.1"
-dependencies = [
- "arinsal-alloc",
- "arinsal-args",
- "arinsal-arith",
- "arinsal-difftest",
- "arinsal-etf",
- "arinsal-float",
- "arinsal-maps",
- "arinsal-sched",
- "arinsal-spec",
- "arinsal-term",
- "flate2",
- "libz-sys",
- "md-5",
- "memchr",
- "num-bigint",
- "num-traits",
- "proptest",
- "rustix",
  "similar-asserts",
  "smallvec",
 ]
@@ -284,7 +257,6 @@ name = "arinsal-nif"
 version = "0.0.1"
 dependencies = [
  "arinsal-alloc",
- "arinsal-bifs",
  "arinsal-etf",
  "arinsal-external",
  "arinsal-maps",
@@ -332,7 +304,6 @@ dependencies = [
 name = "arinsal-nif-socket"
 version = "0.0.1"
 dependencies = [
- "arinsal-bifs",
  "arinsal-difftest",
  "arinsal-drv",
  "arinsal-etf",
@@ -392,7 +363,6 @@ dependencies = [
 name = "arinsal-packet"
 version = "0.0.1"
 dependencies = [
- "arinsal-bifs",
  "arinsal-difftest",
  "arinsal-etf",
  "arinsal-term",
@@ -403,7 +373,6 @@ dependencies = [
 name = "arinsal-pterm"
 version = "0.0.1"
 dependencies = [
- "arinsal-bifs",
  "arinsal-difftest",
  "arinsal-etf",
  "arinsal-maps",
@@ -418,7 +387,6 @@ name = "arinsal-re"
 version = "0.0.1"
 dependencies = [
  "arinsal-alloc",
- "arinsal-bifs",
  "arinsal-difftest",
  "arinsal-etf",
  "arinsal-sched",
@@ -478,7 +446,6 @@ dependencies = [
  "arinsal-beam",
  "arinsal-beamasm",
  "arinsal-beamjit",
- "arinsal-bifs",
  "arinsal-bits",
  "arinsal-difftest",
  "arinsal-drv",
@@ -748,7 +715,6 @@ dependencies = [
  "arinsal-nif-socket",
  "arinsal-nif-tty",
  "arinsal-nif-zlib",
- "arinsal-re",
  "arinsal-vm",
 ]
 
@@ -824,7 +790,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85bc9657773828b90eeb625adff10eeac83cc21bbfd8e23a03eaa8a33c9e28d9"
 dependencies = [
  "cc",
- "libc",
  "pkg-config",
  "vcpkg",
 ]

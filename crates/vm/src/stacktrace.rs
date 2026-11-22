@@ -4,8 +4,9 @@
 //! `build_stacktrace`, `expand_error_value`) and error.h (`struct StackTrace`), OTP-29.1.1.
 
 use crate::{Process, VmError};
-use arinsal_bifs::{Class, ProcessHeapHandle};
 use arinsal_etf::OwnedTerm;
+use arinsal_term::ProcessHeapHandle;
+use arinsal_term::exc::Class;
 use arinsal_term::{
     Atom, ErtsCodeMfa, ExternalBinary, HeapAlloc, MagicBin, Node, ProcessHeap,
     TemporaryHeapFactory, Term, TermBuilder, TermKind, WritableBinary, cons_at, from_owned,
@@ -298,9 +299,7 @@ pub(super) enum BifErrorInfo {
 
 /// Live exception metadata used until `save_stacktrace` records `c_p->ftrace`.
 ///
-/// Interpreter BIF failures still carry this until the parallel `bif_error_direct` work
-/// writes only `freason`/`fvalue`. `save_stacktrace` itself takes erts' `(pc, reg, bif_mfa,
-/// args)` and does not store these variants.
+/// `save_stacktrace` takes erts' `(pc, reg, bif_mfa, args)` and does not store these variants.
 #[derive(Debug)]
 pub(super) enum TopFrame {
     /// A failing BIF, or the MFA of an `undef` call.
@@ -317,11 +316,7 @@ pub(super) enum TopFrame {
         arity: usize,
         info: BifErrorInfo,
     },
-    CurrentArgs(Term),
     CurrentArgsWithInfo(Option<Term>, Box<OwnedTerm>),
-    /// `erlang:error/2,3` arguments and the validated `error_info` map stay heap terms, as in
-    /// erts' `c_p->ftrace`; a pending BIF epilogue collection roots both terms.
-    CurrentArgsInfoTerm(Option<Term>, Term),
 }
 
 /// The first `arity` argument registers as a list on the process heap (HAlloc: young heap,
@@ -582,19 +577,6 @@ pub(super) fn save_from_top(
             apply_top_error_info(p, *info);
             bif_mfa = export_mfa_ptr(*module, *function, *arity as u32);
             args = true_atom;
-        }
-        Some(TopFrame::CurrentArgs(value)) => {
-            bif_mfa = std::ptr::null();
-            args = *value;
-        }
-        Some(TopFrame::CurrentArgsInfoTerm(value, info)) => {
-            p.heap.abi.exc.fvalue = crate::native_hooks::raw(*info);
-            p.heap.abi.exc.freason |= arinsal_term::exc::EXF_HAS_EXT_INFO;
-            if value.is_some() {
-                p.heap.abi.exc.freason |= arinsal_term::exc::EXF_ARGLIST;
-            }
-            bif_mfa = std::ptr::null();
-            args = value.unwrap_or(true_atom);
         }
         Some(TopFrame::CurrentArgsWithInfo(value, info)) => {
             let info_term = {

@@ -172,7 +172,7 @@ fn get_used_cpu_topology_term_locked(
     match &data.user_cpudata {
         Some(topology) => arinsal_term::from_owned(
             topology,
-            &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
         )
         .map_err(|_| super::sys::badarg()),
         None => topology_term(process, &data.system_cpudata),
@@ -185,7 +185,7 @@ fn get_defined_cpu_topology_term(process: &mut Process) -> Result<Term, VmError>
     match &data.user_cpudata {
         Some(topology) => arinsal_term::from_owned(
             topology,
-            &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
         )
         .map_err(|_| super::sys::badarg()),
         None => Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
@@ -275,7 +275,7 @@ fn topology_term(
     };
     arinsal_term::from_owned(
         &owned,
-        &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     )
     .map_err(|_| super::sys::badarg())
 }

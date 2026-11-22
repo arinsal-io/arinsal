@@ -208,17 +208,17 @@ fn invalid_value() -> O {
 }
 
 /// `esock_raise_invalid(env, {otp_socket_option, Opt})`.
-fn raise_otp_option(opt: i32) -> BifError {
+fn raise_otp_option(opt: i32) -> Fail {
     crate::raise(pair(
         atom("invalid"),
         pair(atom("otp_socket_option"), O::Int(opt.into())),
     ))
 }
 
-pub(super) fn option(args: &[O], set: bool) -> Result<O, BifError> {
+pub(super) fn option(args: &[O], set: bool) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     let native = if set {
-        i32::try_from(number(&args[4]).ok_or(BifError::BADARG)?).map_err(|_| BifError::BADARG)?
+        i32::try_from(number(&args[4]).ok_or(Fail::BADARG)?).map_err(|_| Fail::BADARG)?
     } else {
         0
     };
@@ -228,11 +228,11 @@ pub(super) fn option(args: &[O], set: bool) -> Result<O, BifError> {
             Err(_) => return Ok(integer_range(&args[2])),
         },
         other if is_integer(other) => return Ok(integer_range(other)),
-        _ => return Err(BifError::BADARG),
+        _ => return Err(Fail::BADARG),
     };
     if name(&args[1]) == Some("otp") && (set || args.len() == 3) {
         if native != 0 {
-            return Err(BifError::BADARG);
+            return Err(Fail::BADARG);
         }
         return if set {
             setopt_otp(&h, opt, &args[3])
@@ -247,7 +247,7 @@ pub(super) fn option(args: &[O], set: bool) -> Result<O, BifError> {
             Err(_) => return Ok(integer_range(&args[1])),
         },
         other if is_integer(other) => return Ok(integer_range(other)),
-        _ => return Err(BifError::BADARG),
+        _ => return Err(Fail::BADARG),
     };
     if set {
         setopt(&h, level, opt, &args[3], native != 0)
@@ -256,7 +256,7 @@ pub(super) fn option(args: &[O], set: bool) -> Result<O, BifError> {
     }
 }
 
-fn setopt_otp(h: &Sock, opt: i32, value: &O) -> Result<O, BifError> {
+fn setopt_otp(h: &Sock, opt: i32, value: &O) -> Result<O, Fail> {
     let mut st = h.lock_both();
     match opt {
         OTP_OPT_DEBUG | OTP_OPT_IOW => {
@@ -315,7 +315,7 @@ fn setopt_otp(h: &Sock, opt: i32, value: &O) -> Result<O, BifError> {
                 return Ok(error("closed"));
             }
             let Some(me) = self_pid() else {
-                return Err(BifError::BADARG);
+                return Err(Fail::BADARG);
             };
             if st.ctrl_pid().as_ref() != Some(&me) {
                 return Ok(error_invalid("not_owner"));
@@ -401,7 +401,7 @@ fn setopt_otp_rcvbuf(st: &mut State, value: &O) -> O {
     atom("ok")
 }
 
-fn getopt_otp(h: &Handle, opt: i32) -> Result<O, BifError> {
+fn getopt_otp(h: &Handle, opt: i32) -> Result<O, Fail> {
     let st = h.lock_both();
     let open_read = state_bits::is_open(st.read_state());
     let open_write = state_bits::is_open(st.write_state());
@@ -459,7 +459,7 @@ fn getsockopt_bytes(fd: i32, level: i32, opt: i32, size: usize) -> Result<Vec<u8
     Ok(bytes)
 }
 
-fn setopt(h: &Sock, level: i32, opt: i32, value: &O, native: bool) -> Result<O, BifError> {
+fn setopt(h: &Sock, level: i32, opt: i32, value: &O, native: bool) -> Result<O, Fail> {
     let st = h.lock_write();
     let Some(fd) = st.open_sock(st.write_state()) else {
         return Ok(error("closed"));
@@ -512,7 +512,7 @@ fn setopt(h: &Sock, level: i32, opt: i32, value: &O, native: bool) -> Result<O, 
         }
         (OptKind::Other, O::Int(n)) => match i32::try_from(*n) {
             Ok(n) => n.to_ne_bytes().to_vec(),
-            Err(_) => return Err(BifError::BADARG),
+            Err(_) => return Err(Fail::BADARG),
         },
         (OptKind::Other, _) => return Ok(invalid_value()),
     };
@@ -526,7 +526,7 @@ fn encode_linger(onoff: i32, linger: i32) -> Vec<u8> {
 }
 
 /// `args` is the rest of the getopt arguments: nothing, or the kind and its value.
-fn getopt(h: &Handle, level: i32, opt: i32, args: &[O]) -> Result<O, BifError> {
+fn getopt(h: &Handle, level: i32, opt: i32, args: &[O]) -> Result<O, Fail> {
     let st = h.lock_read();
     let Some(fd) = st.open_sock(st.read_state()) else {
         return Ok(error("closed"));
@@ -604,7 +604,7 @@ fn state_atoms(state: u32) -> O {
     )
 }
 
-pub(super) fn info(value: &O) -> Result<O, BifError> {
+pub(super) fn info(value: &O) -> Result<O, Fail> {
     let h = handle(value)?;
     let st = h.lock_both();
     let owner = st.ctrl_pid().unwrap_or_else(|| atom("undefined"));
@@ -667,9 +667,9 @@ pub(super) fn bool_atom(value: bool) -> O {
 }
 
 /// `esock_command`: `debug`, `socket_debug` and `use_registry` take a boolean.
-pub(super) fn command(value: &O) -> Result<O, BifError> {
-    let command = field(value, "command").ok_or(BifError::BADARG)?;
-    let data = field(value, "data").ok_or(BifError::BADARG)?;
+pub(super) fn command(value: &O) -> Result<O, Fail> {
+    let command = field(value, "command").ok_or(Fail::BADARG)?;
+    let data = field(value, "data").ok_or(Fail::BADARG)?;
     let target = match name(command) {
         Some("debug") => &DEBUG,
         Some("socket_debug") => &SOCKET_DEBUG,

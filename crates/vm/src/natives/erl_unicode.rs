@@ -12,7 +12,7 @@ use crate::natives::bif::bif_ret;
 use crate::natives::erl_bif_lists::bif_trap;
 use crate::natives::erl_iolist::charge;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::ProcessHeapHandle;
+use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::{
     BinRef, Cons, allocate_iolist_binary, finish_iolist_binary_output, with_iolist_binary_output,
 };

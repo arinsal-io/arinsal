@@ -55,7 +55,7 @@ fn message_on_receiver_heap(
         }
     };
     if let crate::seq_trace::SeqState::Token(token) = &mut seq_token.seq {
-        match token.build_on(&mut arinsal_bifs::ProcessHeapHandle(&mut receiver.heap)) {
+        match token.build_on(&mut arinsal_term::ProcessHeapHandle(&mut receiver.heap)) {
             Ok(copy) => *token.heap_ref_mut() = copy,
             Err(arinsal_term::TermError::HeapFull) => return Ok(None),
             Err(error) => {
@@ -130,7 +130,6 @@ impl Process {
             OnHeapSend::Unavailable | OnHeapSend::Declined => Ok(Some(false)),
             OnHeapSend::OffHeapMsgq => Ok(Some(true)),
             OnHeapSend::Queued => Ok(None),
-            OnHeapSend::Failed(error) => Err(VmError::Unsupported(format!("send: {error}"))),
         }
     }
 

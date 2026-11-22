@@ -18,7 +18,7 @@ impl BeamModuleAssembler {
         send_export: usize,
         send_2: usize,
     ) -> Result<(), ModuleError> {
-        self.dispatch_light_bif(fragment, send_export, send_2)
+        self.dispatch_light_bif_export(fragment, send_export, send_2)
     }
 
     /// Restores the saved bit offset in an `ErlSubBits` match context.

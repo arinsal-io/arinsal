@@ -155,14 +155,12 @@ impl ModuleEnv for CorpusEnv {
             .ok_or_else(|| format!("import index {index} is out of range"))
     }
 
-    fn plain_bif_identity(&self, _beam: &BeamFile, index: u32) -> Option<usize> {
-        self.plain_bifs
-            .contains(&index)
-            .then_some(index as usize + 1)
-    }
-
-    fn export_entry(&self, _beam: &BeamFile, index: u32) -> Result<usize, String> {
-        Ok(index as usize + 1)
+    fn import_bif(&self, _beam: &BeamFile, index: u32) -> usize {
+        if self.plain_bifs.contains(&index) {
+            index as usize + 1
+        } else {
+            0
+        }
     }
 
     fn send_export_entry(&self) -> usize {

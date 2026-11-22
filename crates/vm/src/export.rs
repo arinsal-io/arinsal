@@ -15,20 +15,6 @@ use arinsal_term::{Atom, OP_CALL_ERROR_HANDLER, OP_I_GENERIC_BREAKPOINT, TRAMPOL
 
 type Mfa = (Atom, Atom, u32);
 
-/// `erts_export_put` for a batch of exports already allocated for this node: each becomes the
-/// entry of its MFA in the staging export table (every table when no staging area is open).
-// Port of erts/emulator/beam/export.c:204-226 (erts_export_put), OTP-29.1.1.
-pub(crate) fn export_put_all(exports: &[(Mfa, &'static Arc<ExportEntry>)]) {
-    if exports.is_empty() {
-        return;
-    }
-    crate::code_ix::global().update_active(|tables| {
-        for (mfa, export) in exports {
-            tables.exports.put_export(*mfa, export);
-        }
-    });
-}
-
 /// `erts_find_export_entry`: the export of `mfa` in the export table of `code_ix`.
 ///
 /// Runs on a thread covered by the code indexes' thread progress (a scheduler).
@@ -97,9 +83,18 @@ pub(crate) fn export_entry_or_stub(mfa: Mfa) -> &'static Arc<ExportEntry> {
     if let Some(export) = active_export_entry(mfa) {
         return export;
     }
-    let export = crate::beamasm_integration::make_export(mfa);
-    export_put_all(&[(mfa, export)]);
-    export
+    let mut canonical = None;
+    crate::code_ix::global().update_active(|tables| {
+        let export = canonical.unwrap_or_else(|| {
+            tables
+                .exports
+                .find_arc(mfa)
+                .unwrap_or_else(|| crate::beamasm_integration::new_export(mfa))
+        });
+        canonical = Some(export);
+        tables.exports.put_export(mfa, export);
+    });
+    canonical.expect("the code-index export table inserted the export")
 }
 
 /// The shared `beam_export_trampoline` every export enters while its trampoline is active.
@@ -174,15 +169,14 @@ pub(crate) fn delete_code(tables: &crate::load::CodeTables, module: Atom, ix: us
 // jit/asm_load.c:1177-1206 (beam_load_finalize_code), OTP-29.1.1.
 pub(crate) fn finish_loading(
     module: &arinsal_loader::Module,
-    exports: &[(Mfa, &'static Arc<ExportEntry>)],
-    imports: &[(Mfa, &'static Arc<ExportEntry>)],
     addresses: &[(Mfa, usize)],
     on_load: bool,
+    patch_imports: impl FnOnce(&[&'static Arc<ExportEntry>]),
 ) {
     let code = crate::code_ix::global();
     let staging = code.start_staging();
     let ix = staging.ix();
-    staging.with(|tables| {
+    let imports = staging.with(|tables| {
         if on_load {
             for ep in tables.exports.exports_of(module.name_atom) {
                 clear_export_break(ep, ix);
@@ -195,20 +189,59 @@ pub(crate) fn finish_loading(
             delete_code(tables, module.name_atom, ix);
             tables.loaded.make_current_old(module.name.as_str());
         }
-        for (mfa, export) in exports.iter().chain(imports) {
-            tables.exports.put_export(*mfa, export);
+        let exports: Vec<_> = module
+            .exports
+            .iter()
+            .map(|export| {
+                let mfa = (
+                    module.name_atom,
+                    export.function_atom,
+                    u32::from(export.arity),
+                );
+                (mfa, export_put(tables, mfa))
+            })
+            .collect();
+        // The imports are entered after the exports: the module may remote-call itself.
+        let imports: Vec<_> = module
+            .imports
+            .iter()
+            .map(|import| {
+                export_put(
+                    tables,
+                    (
+                        import.module_atom,
+                        import.function_atom,
+                        u32::from(import.arity),
+                    ),
+                )
+            })
+            .collect();
+        for (mfa, address) in addresses {
+            let Some((_, ep)) = exports.iter().find(|(key, _)| key == mfa) else {
+                continue;
+            };
+            if on_load {
+                ep.set_trampoline_address(*address);
+            } else {
+                ep.set_address(ix, *address);
+            }
         }
+        imports
     });
-    for (mfa, address) in addresses {
-        let Some((_, ep)) = exports.iter().find(|(key, _)| key == mfa) else {
-            continue;
-        };
-        if on_load {
-            ep.set_trampoline_address(*address);
-        } else {
-            ep.set_address(ix, *address);
-        }
-    }
+    // `beamasm_patch_import` of each import, still inside the staging area.
+    patch_imports(&imports);
+}
+
+/// `erts_export_put` on the staging export table: the export of `mfa`, made as a stub entering
+/// the export trampoline when no code index has one yet.
+// Port of erts/emulator/beam/export.c:204-226 (erts_export_put), OTP-29.1.1.
+fn export_put(tables: &mut crate::load::CodeTables, mfa: Mfa) -> &'static Arc<ExportEntry> {
+    let export = tables
+        .exports
+        .find_arc(mfa)
+        .unwrap_or_else(|| crate::beamasm_integration::new_export(mfa));
+    tables.exports.put_export(mfa, export);
+    export
 }
 
 /// The export fix-up of erlang:finish_after_on_load/2. Kept code (`keep`, inside its staging

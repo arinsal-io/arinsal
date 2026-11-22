@@ -1,7 +1,7 @@
 //! Runtime-system globals set up at boot.
 // Port of erts/emulator/beam/erl_init.c, OTP-29.1.1.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 /// `DEFAULT_BACKTRACE_SIZE` (error.h).
 const DEFAULT_BACKTRACE_SIZE: usize = 8;
@@ -10,6 +10,94 @@ const DEFAULT_BACKTRACE_SIZE: usize = 8;
 /// A plain global in erts, read without ordering; `system_flag(backtrace_depth, N)` (bif.c)
 /// stores it.
 static ERTS_BACKTRACE_DEPTH: AtomicUsize = AtomicUsize::new(DEFAULT_BACKTRACE_SIZE);
+
+/// `ErtsModifiedTimings` in `global.h`, selected by the read-only-after-init
+/// `erts_modified_timing_level` from `erl_init.c`.
+#[derive(Clone, Copy)]
+struct ErtsModifiedTimings {
+    delay_time: u64,
+    context_reds: u32,
+}
+
+// Port of erts/emulator/beam/erl_init.c:142-173 (modified timing globals and table), OTP-29.1.1.
+const ERTS_MODIFIED_TIMINGS: [ErtsModifiedTimings; 10] = [
+    ErtsModifiedTimings {
+        delay_time: 0,
+        context_reds: 4_000,
+    },
+    ErtsModifiedTimings {
+        delay_time: 0,
+        context_reds: 3_000,
+    },
+    ErtsModifiedTimings {
+        delay_time: 0,
+        context_reds: 2_000,
+    },
+    ErtsModifiedTimings {
+        delay_time: 0,
+        context_reds: 3_500,
+    },
+    ErtsModifiedTimings {
+        delay_time: 0,
+        context_reds: 1_333,
+    },
+    ErtsModifiedTimings {
+        delay_time: 0,
+        context_reds: 3_636,
+    },
+    ErtsModifiedTimings {
+        delay_time: 1,
+        context_reds: 1_000,
+    },
+    ErtsModifiedTimings {
+        delay_time: 1,
+        context_reds: 2_857,
+    },
+    ErtsModifiedTimings {
+        delay_time: 10,
+        context_reds: 800,
+    },
+    ErtsModifiedTimings {
+        delay_time: 10,
+        context_reds: 3_428,
+    },
+];
+
+/// `erts_modified_timing_level`, initialized by `erl_init` before scheduler creation.
+static ERTS_MODIFIED_TIMING_LEVEL: AtomicI32 = AtomicI32::new(-1);
+
+/// Set `erts_modified_timing_level` from `erl_start`'s parsed `+T` option.
+pub(crate) fn init_modified_timing(level: Option<u8>) {
+    let level = level.map_or(-1, |level| {
+        assert!(usize::from(level) < ERTS_MODIFIED_TIMINGS.len());
+        i32::from(level)
+    });
+    ERTS_MODIFIED_TIMING_LEVEL.store(level, Ordering::Relaxed);
+}
+
+fn modified_timings() -> Option<ErtsModifiedTimings> {
+    let level = ERTS_MODIFIED_TIMING_LEVEL.load(Ordering::Relaxed);
+    if level < 0 {
+        None
+    } else {
+        Some(ERTS_MODIFIED_TIMINGS[usize::try_from(level).expect("nonnegative timing level")])
+    }
+}
+
+/// Read `erts_modified_timing_level` for `system_info(modified_timing_level)`.
+pub(crate) fn modified_timing_level() -> Option<u8> {
+    u8::try_from(ERTS_MODIFIED_TIMING_LEVEL.load(Ordering::Relaxed)).ok()
+}
+
+/// Read `ERTS_MODIFIED_TIMING_DELAY` for the `bif.c` spawn BIFs.
+pub(crate) fn modified_timing_delay() -> Option<u64> {
+    modified_timings().map(|timings| timings.delay_time)
+}
+
+/// Read `ERTS_MODIFIED_TIMING_CONTEXT_REDS` when initializing the normal scheduler quantum.
+pub(crate) fn modified_timing_context_reds() -> Option<u32> {
+    modified_timings().map(|timings| timings.context_reds)
+}
 
 /// Reads `erts_backtrace_depth`.
 #[inline]
@@ -51,6 +139,8 @@ pub(crate) fn erl_init(
             "erl_init: the runtime system is already initialised".into(),
         ));
     }
+    // Port of erts/emulator/beam/erl_init.c:828, 2232-2246 (+T global initialization), OTP-29.1.1.
+    init_modified_timing(arinsal_args::active_emulator_flags().modified_timing_level);
     // The atoms the C initialisers create, in erl_init call order, so that they get the
     // indices erts gives them (flatmap key order, HAMT hash of atom keys).
     crate::boot::erl_init_atoms()?;

@@ -5,6 +5,8 @@
 //! to `beamasm_emit`).
 
 #![forbid(unsafe_code)]
+#[cfg(test)]
+use arinsal_term_test_symbols as _;
 
 mod beam_op;
 #[doc(hidden)]
@@ -14,8 +16,6 @@ mod load_code;
 mod loader_state;
 pub use load_code::LoadCodeError;
 mod transform_helpers;
-#[cfg(test)]
-use arinsal_term_test_symbols as _;
 
 #[cfg(test)]
 mod transform_helpers_tests;

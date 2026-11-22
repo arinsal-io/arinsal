@@ -56,10 +56,29 @@ pub(crate) fn bif_ret(c_p: *mut ProcessHeader, i: u64, result: Result<Term, VmEr
         Err(VmError::Trap(trap)) => crate::native_helpers::bif_error_trap(c_p, trap),
         Err(VmError::TrapExport(trap)) => bif_trap(c_p, trap),
         Err(VmError::Exception { reason, frame }) => bif_error_legacy(c_p, i, reason, frame),
-        // erts has no "not implemented" outcome; it is encoded as `encode_failure` encodes
-        // `BifError::Unsupported`: `BIF_ERROR(p, EXC_UNDEF)`.
+        // erts has no "not implemented" outcome; an unresolved native export is EXC_UNDEF.
         Err(VmError::Unsupported(_)) => bif_error(c_p, arinsal_term::exc::EXC_UNDEF),
         Err(error) => crate::native_helpers::bif_return_current(c_p, i, error),
+    }
+}
+
+/// Trap a successful spawn-family result to the preloaded `erlang:delay_trap/2` export.
+// Port of erts/emulator/beam/bif.c:101-104, 1018-1021, 1068-1074, 1140-1145 and
+// erl_init.c:319, OTP-29.1.1.
+fn modified_timing_result(result: Result<Term, VmError>) -> Result<Term, VmError> {
+    let Some(delay) = crate::erl_init::modified_timing_delay() else {
+        return result;
+    };
+    match result {
+        Ok(value) => Err(VmError::TrapExport(crate::ExportTrap::new(
+            crate::natives::sys::delay_trap_export(),
+            vec![
+                value,
+                Term::small(i64::try_from(delay).expect("timing delay fits a small integer"))
+                    .expect("timing delay fits a small integer"),
+            ],
+        ))),
+        Err(error) => Err(error),
     }
 }
 
@@ -197,12 +216,43 @@ pub(crate) fn bif_error(c_p: *mut ProcessHeader, freason: u64) -> u64 {
     arinsal_term::THE_NON_VALUE
 }
 
+/// `ERTS_BIF_PREP_ERROR_TRAPPED1/2/3`: restore the original BIF's export and argument
+/// registers before returning `THE_NON_VALUE` with its reason.
+// Port of erts/emulator/beam/bif.h (ERTS_BIF_ERROR_TRAPPED0..3), OTP-29.1.1.
+pub(crate) fn bif_error_trapped(
+    process: &mut crate::Process,
+    reg: *mut u64,
+    bif: &'static arinsal_term::ExportEntry,
+    args: &[Term],
+    freason: u64,
+) -> u64 {
+    process.heap.abi.current = std::ptr::from_ref(bif.mfa()).cast();
+    for (index, arg) in args.iter().copied().enumerate() {
+        crate::bif_table::set_bif_arg(reg, index, arg);
+    }
+    process.heap.abi.exc.freason = freason;
+    arinsal_term::THE_NON_VALUE
+}
+
 /// `BIF_ERROR(c_p, BADARG)`.
 // Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
 #[cold]
 #[inline(never)]
 pub(crate) fn bif_badarg(c_p: *mut ProcessHeader) -> u64 {
     bif_error(c_p, arinsal_term::exc::EXC_BADARG)
+}
+
+/// `BIF_ERROR(c_p, BADARG | EXF_HAS_EXT_INFO)` with `c_p->fvalue = cause`.
+// Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+pub(crate) fn bif_badarg_with_cause(c_p: *mut ProcessHeader, cause: Term) -> u64 {
+    if let Some(process) = crate::native_hooks::process_from_header(c_p) {
+        process.heap.abi.exc.freason =
+            arinsal_term::exc::EXC_BADARG | arinsal_term::exc::EXF_HAS_EXT_INFO;
+        process.heap.abi.exc.fvalue = crate::native_hooks::raw(cause);
+    }
+    arinsal_term::THE_NON_VALUE
 }
 
 /// `BIF_ERROR(c_p, SYSTEM_LIMIT)`.
@@ -895,7 +945,7 @@ fn send_yield_continue(
 ) -> Result<Term, VmError> {
     process.heap.abi.fcalls = 0;
     let trap = crate::bif_traps::dsend_export_trap(process, ctx, return_term)
-        .map_err(|_| VmError::Unsupported("dsend context".into()))?;
+        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
     Err(VmError::TrapExport(trap))
 }
 
@@ -1457,7 +1507,7 @@ fn link_opt(
         // An old incarnation of this node: `noproc`, or its link exit when trapping exits.
         External::ThisNode if !process.trap_exit() => link_no_proc(process),
         External::ThisNode => {
-            let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             let exit = arinsal_term::TermBuilder::new(&mut heap)
                 .tuple(&[Term::atom(atoms::EXIT_2), other, Term::atom(atoms::NOPROC)])
                 .map_err(|_| badarg())?;
@@ -1777,7 +1827,7 @@ pub(crate) extern "C" fn spawn_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64)
     let mut so = ErlSpawnOpts::new(process.runtime());
     let result = erl_create_process(process, reg, module, function, args, &mut so)
         .map_err(CreateError::into_bif_error);
-    bif_ret(c_p, i, result)
+    bif_ret(c_p, i, modified_timing_result(result))
 }
 
 /// `spawn_link/3`: `spawn/3` with `SPO_LINK` and `link` in `so.opts`.
@@ -1791,7 +1841,7 @@ pub(crate) extern "C" fn spawn_link_3(c_p: *mut ProcessHeader, reg: *mut u64, i:
     so.link = true;
     // `so.opts = CONS(&tmp_heap[0], am_link, so.opts)`: only seq_trace reads it.
     if crate::seq_trace::has_token(process) {
-        let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         match arinsal_term::TermBuilder::new(&mut heap).cons(Term::atom(atoms::LINK), so.opts) {
             Ok(opts) => so.opts = opts,
             Err(_) => return bif_ret(c_p, i, Err(crate::natives::erl_process::system_limit())),
@@ -1799,7 +1849,7 @@ pub(crate) extern "C" fn spawn_link_3(c_p: *mut ProcessHeader, reg: *mut u64, i:
     }
     let result = erl_create_process(process, reg, module, function, args, &mut so)
         .map_err(CreateError::into_bif_error);
-    bif_ret(c_p, i, result)
+    bif_ret(c_p, i, modified_timing_result(result))
 }
 
 /// `spawn_opt/4`. Fail order: bad types, then bad options; a bad option list is
@@ -1811,7 +1861,7 @@ pub(crate) extern "C" fn spawn_opt_4(c_p: *mut ProcessHeader, reg: *mut u64, i: 
     };
     let [module, function, args, opts] = crate::bif_table::bif_args::<4>(reg);
     let result = spawn_opt(process, reg, module, function, args, opts);
-    bif_ret(c_p, i, result)
+    bif_ret(c_p, i, modified_timing_result(result))
 }
 
 fn spawn_opt(
@@ -1839,7 +1889,7 @@ fn spawn_opt(
     if so.monitor.is_none() {
         return Ok(pid);
     }
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     arinsal_term::TermBuilder::new(&mut heap)
         .tuple(&[pid, so.mref])
         .map_err(|_| crate::natives::erl_process::system_limit())
@@ -1885,7 +1935,7 @@ fn spawn_request(
         ParseResult::Ok => {
             // Argument list for erts_internal:spawn_init/1: [{M, F, A}].
             let init_args = {
-                let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+                let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
                 let mut builder = arinsal_term::TermBuilder::new(&mut heap);
                 builder
                     .tuple(&[module, function, args])
@@ -1904,7 +1954,7 @@ fn spawn_request(
                 init_args,
                 &mut so,
             ) {
-                Ok(_) => return Ok(so.mref),
+                Ok(_) => return modified_timing_result(Ok(so.mref)),
                 Err(CreateError::SystemLimit) => atoms::SYSTEM_LIMIT,
                 Err(CreateError::Badarg) => {
                     return Err(VmError::Unsupported(
@@ -1923,7 +1973,7 @@ fn spawn_request(
             .and_then(Pid::to_term)
             .ok_or_else(badarg)?;
         let message = {
-            let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             arinsal_term::TermBuilder::new(&mut heap)
                 .tuple(&[tag, reference, Term::atom(atoms::ERROR), Term::atom(error)])
                 .map_err(|_| crate::natives::erl_process::system_limit())?
@@ -2191,7 +2241,7 @@ fn error_with_value(
     freason: u64,
 ) -> u64 {
     let Ok(value) =
-        TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap)).tuple(values)
+        TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap)).tuple(values)
     else {
         return bif_system_limit(c_p);
     };
@@ -2214,7 +2264,7 @@ pub(crate) extern "C" fn atom_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64, 
         return bif_badarg(c_p);
     };
     let count = name.chars().count();
-    let list = match TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+    let list = match TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .reserve_cons_list(count)
     {
         Ok(list) => list,
@@ -2322,7 +2372,7 @@ pub(crate) extern "C" fn phash_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
     let Some(value) = phash(term, range) else {
         return bif_badarg(c_p);
     };
-    match TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+    match TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .int_from_u64(value)
     {
         Ok(result) => crate::native_hooks::raw(result),
@@ -2454,7 +2504,7 @@ fn float_to_list_output(c_p: *mut ProcessHeader, args: &[Term]) -> u64 {
     let Some(length) = float_buffer(args, &mut buffer) else {
         return bif_badarg(c_p);
     };
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     let mut builder = TermBuilder::new(&mut heap);
     let list = match builder.reserve_cons_list(length) {
         Ok(list) => list,
@@ -2481,7 +2531,7 @@ fn float_to_binary_output(c_p: *mut ProcessHeader, args: &[Term]) -> u64 {
     let Some(length) = float_buffer(args, &mut buffer) else {
         return bif_badarg(c_p);
     };
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     let result = TermBuilder::new(&mut heap).binary(&buffer[..length]);
     match result {
         Ok(result) => crate::native_hooks::raw(result),
@@ -2545,7 +2595,7 @@ fn parse_float(c_p: *mut ProcessHeader, process: &mut Process, bytes: &[u8]) -> 
     let Ok(value) = arinsal_float::list_to_float(bytes) else {
         return bif_badarg(c_p);
     };
-    match TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap)).float(value) {
+    match TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap)).float(value) {
         Ok(result) => crate::native_hooks::raw(result),
         Err(_) => bif_system_limit(c_p),
     }
@@ -2593,7 +2643,7 @@ fn integer_to_binary_for_base(c_p: *mut ProcessHeader, args: &[Term]) -> u64 {
         base as u32
     };
     let text = value.to_str_radix(base).to_uppercase();
-    match TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
+    match TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .binary(text.as_bytes())
     {
         Ok(result) => crate::native_hooks::raw(result),

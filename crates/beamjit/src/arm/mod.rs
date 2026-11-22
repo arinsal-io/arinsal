@@ -46,10 +46,6 @@ pub trait ModuleEnv {
     }
     /// Resolve an import table index to a code/export value.
     fn import(&self, beam: &BeamFile, index: u32) -> Result<u32, String>;
-    /// Return the stable VM-owned dispatch slot for an external import.
-    fn export_entry(&self, _beam: &BeamFile, _index: u32) -> Result<usize, String> {
-        Err("module environment has no external dispatch slots".into())
-    }
     /// Build a bignum literal for an integer outside the small range.
     fn integer_literal(&self, _value: i64) -> Result<i64, String> {
         Err("module environment cannot build integer literals".into())
@@ -138,9 +134,9 @@ pub trait ModuleEnv {
     fn light_bif_helper_fragment(&self) -> usize {
         self.light_bif_fragment()
     }
-    /// The BIF the export entry at `entry` publishes for `call_light_bif_shared`, or zero when
-    /// the helper dispatches it.
-    fn light_bif_func(&self, _entry: usize) -> usize {
+    /// The BIF `send/2` calls through `call_light_bif_shared`, or zero when the helper
+    /// dispatches it.
+    fn send_bif_func(&self) -> usize {
         0
     }
     /// Fragment for `i_breakpoint_trampoline`.
@@ -193,14 +189,11 @@ pub trait ModuleEnv {
     }
     /// Runtime callbacks for map creation and updates.
     fn map_runtime(&self) -> arinsal_beamasm::map::MapRuntime;
-    /// `bif_table[ep->bif_number].f` of the BIF export `identity`, which `i_bif*` calls as
-    /// `(c_p, reg, I)`.
-    fn bif_function(&self, _identity: usize) -> usize {
-        unused_bif_function as *const () as usize
-    }
-    /// Export identity of an import that is a plain (pure or heap-allocating) BIF, if it is one.
-    fn plain_bif_identity(&self, _beam: &BeamFile, _index: u32) -> Option<usize> {
-        None
+    /// `stp->bif_imports[index]->f`: `bif_table[ep->bif_number].f` of the BIF the import names,
+    /// which `i_bif*` and `call_light_bif` call as `(c_p, reg, I)`; zero when the import is
+    /// no BIF with a body.
+    fn import_bif(&self, _beam: &BeamFile, _index: u32) -> usize {
+        0
     }
     /// Base address of the loaded module's BEAM string table.
     fn string_table_base(&self, beam: &BeamFile) -> usize {
@@ -282,11 +275,11 @@ impl<E: ModuleEnv + ?Sized> crate::beam_asm::LoaderEnv for E {
         ModuleEnv::tuple_literal(self, elements)
     }
     fn bif_import(&self, beam: &BeamFile, index: u32) -> Result<u64, String> {
-        // The arm environment knows the BIF imports it calls directly (`plain_bif_identity`);
-        // `bif_function` is `bif_table[ep->bif_number].f` of that export.
-        ModuleEnv::plain_bif_identity(self, beam, index)
-            .map(|identity| ModuleEnv::bif_function(self, identity) as u64)
-            .ok_or_else(|| format!("import {index} not a BIF"))
+        // Port of erts/emulator/beam/jit/asm_load.c:532-547 (`import %d not a BIF`), OTP-29.1.1.
+        match ModuleEnv::import_bif(self, beam, index) {
+            0 => Err(format!("import {index} not a BIF")),
+            bif => Ok(bif as u64),
+        }
     }
     fn bif_mfa_function(&self, module: &str, function: &str, arity: u8) -> Result<u64, String> {
         // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:819-838 (emit_call_bif_mfa),
@@ -297,7 +290,7 @@ impl<E: ModuleEnv + ?Sized> crate::beam_asm::LoaderEnv for E {
         // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:691 (emit_send), OTP-29.1.1:
         // pass the send trap export and its `bif_table` function to `call_light_bif_shared`.
         let export = ModuleEnv::send_export_entry(self);
-        let bif = ModuleEnv::light_bif_func(self, export);
+        let bif = ModuleEnv::send_bif_func(self);
         (export != 0 && bif != 0)
             .then_some((export as u64, bif as u64))
             .ok_or_else(|| "no erlang:send/2 BIF entry".into())
@@ -337,10 +330,6 @@ extern "C" fn unused_wait_timeout(
     _timeout: u64,
     _next: usize,
 ) -> i32 {
-    0
-}
-
-extern "C" fn unused_bif_function(_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
     0
 }
 
@@ -3112,15 +3101,13 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     )
                     .map_err(EmitError::from);
             }
-            let identity = env
-                .plain_bif_identity(beam, import)
-                .ok_or_else(|| EmitError::Operand("BIF import is not a plain BIF".to_owned()))?;
-            assembler.emit_i_bif(
-                env.bif_function(identity),
-                &sources,
-                fail,
-                value(bif_at + 1)?,
-            )
+            let bif = env.import_bif(beam, import);
+            if bif == 0 {
+                return Err(EmitError::Operand(
+                    "BIF import is not a plain BIF".to_owned(),
+                ));
+            }
+            assembler.emit_i_bif(bif, &sources, fail, value(bif_at + 1)?)
         }
         EmitterKind::Records => {
             // Port of erts/emulator/beam/jit/arm/instr_records.cpp:117-274, OTP-29.1.1.
@@ -3464,7 +3451,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 count(0)?;
                 // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:612-624 (emit_send), OTP-29.1.1.
                 let entry = env.send_export_entry();
-                let bif = env.light_bif_func(entry);
+                let bif = env.send_bif_func();
                 let fragment = if bif != 0 {
                     env.light_bif_fragment()
                 } else {
@@ -3651,9 +3638,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 // Port of erts/emulator/beam/jit/arm/ops.tab:852 and instr_call.cpp:175-200, OTP-29.1.1.
                 assembler.move_(value(0)?, value(1)?)?;
                 let import = n(2)?;
-                let entry = env.export_entry(beam, import).map_err(EmitError::Operand)?;
                 assembler.deallocate(n(3)?)?;
-                assembler.dispatch_export(entry, true)
+                assembler.dispatch_import(import, true)
             }
             _ => return Err(EmitError::Operand(format!("unknown op {}", op.name()))),
         },
@@ -3664,15 +3650,11 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         EmitterKind::CallExternal => match GENERIC {
             erts_tables::GENOP_I_CALL_EXT_1 => {
                 count(1)?;
-                let import = n(0)?;
-                let entry = env.export_entry(beam, import).map_err(EmitError::Operand)?;
-                assembler.dispatch_export(entry, false)
+                assembler.dispatch_import(n(0)?, false)
             }
             erts_tables::GENOP_I_CALL_EXT_ONLY_1 => {
                 count(1)?;
-                let import = n(0)?;
-                let entry = env.export_entry(beam, import).map_err(EmitError::Operand)?;
-                assembler.dispatch_export(entry, true)
+                assembler.dispatch_import(n(0)?, true)
             }
             erts_tables::GENOP_I_YIELD_0 => {
                 count(0)?;
@@ -3698,24 +3680,22 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             erts_tables::GENOP_CALL_LIGHT_BIF_1 | erts_tables::GENOP_CALL_LIGHT_BIF_2 => {
                 count(2)?;
                 let import = n(1)?;
-                let entry = env.export_entry(beam, import).map_err(EmitError::Operand)?;
                 if beam.imports.get(import as usize).is_none() {
                     return Err(EmitError::Operand("light BIF import is missing".to_owned()));
                 }
-                let bif = env.light_bif_func(entry);
+                let bif = env.import_bif(beam, import);
                 let fragment = if bif != 0 {
                     env.light_bif_fragment()
                 } else {
                     env.light_bif_helper_fragment()
                 };
-                assembler.dispatch_light_bif(fragment, entry, bif)
+                assembler.dispatch_light_bif(fragment, import, bif)
             }
             erts_tables::GENOP_I_CALL_EXT_LAST_2 => {
                 count(2)?;
                 let import = n(0)?;
-                let entry = env.export_entry(beam, import).map_err(EmitError::Operand)?;
                 assembler.deallocate(n(1)?)?;
-                assembler.dispatch_export(entry, true)
+                assembler.dispatch_import(import, true)
             }
             _ => return Err(EmitError::Operand(format!("unknown op {}", op.name()))),
         },
@@ -3811,11 +3791,14 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                                 "BIF operand must be an import".to_owned(),
                             ));
                         };
-                        let identity = env.plain_bif_identity(beam, import).ok_or_else(|| {
-                            EmitError::Operand("BIF import is not a plain BIF".to_owned())
-                        })?;
+                        let bif = env.import_bif(beam, import);
+                        if bif == 0 {
+                            return Err(EmitError::Operand(
+                                "BIF import is not a plain BIF".to_owned(),
+                            ));
+                        }
                         assembler.emit_i_bif(
-                            env.bif_function(identity),
+                            bif,
                             &[value(key_at)?, value(map_at)?],
                             n(1)?,
                             value(dest_at)?,

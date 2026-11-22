@@ -17,7 +17,6 @@ members = [
     "crates/arith",
     "crates/maps",
     "crates/bits",
-    "crates/bifs",
     "crates/packet",
     "crates/nif-file",
     "crates/nif-buffer",
@@ -56,7 +55,6 @@ arinsal-difftest = { path = "crates/difftest" }
 arinsal-arith = { path = "crates/arith" }
 arinsal-maps = { path = "crates/maps" }
 arinsal-bits = { path = "crates/bits" }
-arinsal-bifs = { path = "crates/bifs" }
 arinsal-packet = { path = "crates/packet" }
 arinsal-nif-file = { path = "crates/nif-file" }
 arinsal-nif-buffer = { path = "crates/nif-buffer" }

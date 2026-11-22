@@ -7,6 +7,8 @@
 //! later atom indices depend on first intern order. Normal OTP 29.1.1 uses
 //! unsalted `erts_internal_hash` for HAMT keys. Trie iteration visits slots
 //! from 0 to 15 at each depth, independently of insertion order.
+#[cfg(test)]
+use arinsal_term_test_symbols as _;
 
 use arinsal_term::{
     HeapAlloc, Term, TermBuilder, TermError, TermKind, atoms, cmp_exact, exact_eq, internal_hash,
@@ -2101,9 +2103,6 @@ pub fn next_term<H: HeapAlloc + ?Sized>(iterator: Term, heap: &mut H) -> MapResu
     }
     Ok(boxed(p))
 }
-
-#[cfg(test)]
-use arinsal_term_test_symbols as _;
 
 #[cfg(test)]
 mod key_order_tests {

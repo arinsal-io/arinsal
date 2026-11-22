@@ -11,7 +11,7 @@
 
 use crate::Process;
 use crate::bif_traps::TrapContext;
-use crate::natives::bif::{badarg, bif_badarg, bif_ret, bif_system_limit};
+use crate::natives::bif::{badarg, bif_badarg, bif_badarg_with_cause, bif_ret, bif_system_limit};
 use crate::natives::erl_bif_lists::bif_trap;
 use crate::natives::erl_iolist::{charge, create_holder, gc_enable};
 use crate::natives::external_dec::{B2tContext, B2tState};
@@ -21,10 +21,10 @@ use crate::natives::external_dist::{
     erts_decode_dist_ext_size,
 };
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::{BifError, ProcessHeapHandle};
 use arinsal_external::{EncodeError, TERM_TO_BINARY_LOOP_FACTOR, TtbContext, TtbState, TtbStep};
 use arinsal_term::raw::BinRef;
 use arinsal_term::{HeapReservation, Term, TermBuilder, atoms};
+use arinsal_term::{ProcessHeapHandle, TermError};
 
 static TERM_TO_BINARY_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
@@ -63,22 +63,17 @@ fn binary_to_term_trap_export() -> &'static arinsal_term::ExportEntry {
 }
 
 /// The BIF error of a failure of either layer.
-trait ToBifError {
-    fn to_bif(self) -> BifError;
-}
-
-impl ToBifError for BifError {
-    fn to_bif(self) -> BifError {
-        self
+fn encode_error(error: EncodeError) -> TermError {
+    match error {
+        EncodeError::BadArg => TermError::BadArg,
+        EncodeError::SystemLimit => TermError::SystemLimit,
     }
 }
 
-impl ToBifError for EncodeError {
-    fn to_bif(self) -> BifError {
-        match self {
-            EncodeError::BadArg => BifError::BADARG,
-            EncodeError::SystemLimit => BifError::SystemLimit,
-        }
+fn bif_term_error(c_p: *mut ProcessHeader, error: TermError) -> u64 {
+    match error {
+        TermError::SystemLimit => bif_system_limit(c_p),
+        _ => bif_badarg(c_p),
     }
 }
 
@@ -138,7 +133,7 @@ fn term_to_binary_start(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_ix: 
         return 0;
     };
     process.heap.note_bif_entry();
-    let (name, arity, iovec) = TTB_BIFS[bif_ix];
+    let (_name, arity, iovec) = TTB_BIFS[bif_ix];
     let args = crate::bif_table::bif_args::<2>(reg);
     let term = args[0];
     let opts = if arity == 2 {
@@ -149,11 +144,7 @@ fn term_to_binary_start(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_ix: 
     // parse_t2b_opts: an option that is not understood is BADARG.
     let mut context = match TtbContext::new(&args[..arity]) {
         Ok(context) => context,
-        Err(error) => {
-            let error =
-                crate::exceptions::bif_error("erlang", name, &args[..arity], error.to_bif());
-            return bif_ret(c_p, i, Err(error));
-        }
+        Err(error) => return bif_term_error(c_p, encode_error(error)),
     };
     context.set_local_node_source(local_node_source);
     if iovec {
@@ -223,7 +214,7 @@ pub(crate) extern "C" fn term_to_binary_trap_1(
 #[allow(clippy::too_many_arguments)]
 fn erts_term_to_binary_int(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
+    _reg: *mut u64,
     i: u64,
     process: &mut Process,
     bif_ix: usize,
@@ -231,18 +222,10 @@ fn erts_term_to_binary_int(
     context: &mut TtbContext,
     mref: Option<Term>,
 ) -> u64 {
-    let (name, arity, _) = TTB_BIFS[bif_ix];
     match ttb_outcome(process, bif_ix, (term, opts), context, mref) {
         TtbOutcome::Value(value) => crate::native_hooks::raw(value),
         TtbOutcome::Trap(trap) => bif_ret(c_p, i, Err(trap)),
-        TtbOutcome::Failed(error) => {
-            // ERTS_BIF_ERROR_TRAPPED1/2 name the original BIF and arguments.
-            let args = [term, opts];
-            crate::bif_table::set_bif_arg(reg, 0, term);
-            crate::bif_table::set_bif_arg(reg, 1, opts);
-            let error = crate::exceptions::bif_error("erlang", name, &args[..arity], error);
-            bif_ret(c_p, i, Err(error))
-        }
+        TtbOutcome::Failed(error) => bif_term_error(c_p, error),
     }
 }
 
@@ -253,7 +236,7 @@ enum TtbOutcome {
     /// `BIF_TRAP1`, `ERTS_BIF_YIELD_RETURN`.
     Trap(crate::VmError),
     /// `THE_NON_VALUE`: the BIF fails with this reason.
-    Failed(BifError),
+    Failed(TermError),
 }
 
 /// `erts_term_to_binary_int` and what the callers do with its result, up to the exception.
@@ -280,7 +263,7 @@ fn ttb_outcome(
             if trapped && (gc_enable(process) || process.heap.bin_vheap_gc_due()) {
                 crate::bif_traps::vbump_all_reds(process);
             }
-            TtbOutcome::Failed(error.to_bif())
+            TtbOutcome::Failed(encode_error(error))
         }
         TtbStep::Done(value, bump) => {
             charge(process, bump);
@@ -312,7 +295,7 @@ fn ttb_outcome(
                         TtbHolder::new(Some(take_context(context))),
                         ERTS_TTB_CONTEXT_SIZE,
                     ) else {
-                        return TtbOutcome::Failed(BifError::SystemLimit);
+                        return TtbOutcome::Failed(TermError::SystemLimit);
                     };
                     mref
                 }
@@ -326,7 +309,7 @@ fn ttb_outcome(
             process.heap.abi.fcalls = 0;
             match tuple {
                 Ok(state) => TtbOutcome::Trap(bif_trap(term_to_binary_trap_export(), vec![state])),
-                Err(_) => TtbOutcome::Failed(BifError::SystemLimit),
+                Err(_) => TtbOutcome::Failed(TermError::SystemLimit),
             }
         }
     }
@@ -372,29 +355,25 @@ pub(crate) extern "C" fn external_size_2(c_p: *mut ProcessHeader, reg: *mut u64,
 /// `erts_encode_ext_size[_2]` with an unbounded budget, then `make_small` or `uint_to_big`.
 // Port of erts/emulator/beam/external.c (external_size_1, external_size_2,
 // erts_encode_ext_size_2), OTP-29.1.1.
-fn external_size(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, arity: usize) -> u64 {
+fn external_size(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64, arity: usize) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     process.heap.note_bif_entry();
     let args = crate::bif_table::bif_args::<2>(reg);
     let result = (|| {
-        let mut walk = TtbContext::new_external_size(&args[..arity]).map_err(ToBifError::to_bif)?;
+        let mut walk = TtbContext::new_external_size(&args[..arity]).map_err(encode_error)?;
         walk.set_local_node_source(local_node_source);
-        walk.step_size(usize::MAX).map_err(ToBifError::to_bif)?;
-        let size = walk.encoded_size().ok_or(BifError::SystemLimit)?;
-        let size = u64::try_from(size).map_err(|_| BifError::SystemLimit)?;
+        walk.step_size(usize::MAX).map_err(encode_error)?;
+        let size = walk.encoded_size().ok_or(TermError::SystemLimit)?;
+        let size = u64::try_from(size).map_err(|_| TermError::SystemLimit)?;
         TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
             .int_from_u64(size)
-            .map_err(|_| BifError::SystemLimit)
+            .map_err(|_| TermError::SystemLimit)
     })();
     match result {
         Ok(value) => crate::native_hooks::raw(value),
-        Err(error) => {
-            let error =
-                crate::exceptions::bif_error("erlang", "external_size", &args[..arity], error);
-            bif_ret(c_p, i, Err(error))
-        }
+        Err(error) => bif_term_error(c_p, error),
     }
 }
 
@@ -409,6 +388,9 @@ const B2T_MEMCPY_FACTOR: i64 = 8;
 // Port of erts/emulator/beam/external.c (B2TContext), OTP-29.1.1.
 const ERTS_B2T_CONTEXT_SIZE: usize = 296;
 
+const BINARY_TO_TERM_BIF_1: usize = crate::bif_table::bif_index("erlang", "binary_to_term", 1);
+const BINARY_TO_TERM_BIF_2: usize = crate::bif_table::bif_index("erlang", "binary_to_term", 2);
+
 pub(crate) type B2tHolder = TrapContext<Option<Box<B2tContext<'static>>>>;
 
 /// Why `b2t_run` left the loop.
@@ -416,7 +398,7 @@ enum B2tExit {
     /// `B2TDone`.
     Done,
     /// `B2TBadArg` / `B2TDecodeFail`, with the error the phase reported.
-    Fail(BifError),
+    Fail(TermError),
     /// `ctx->reds <= 0` before `B2TDone`.
     Yield,
     /// `b2t_export_context` is wanted (`B2TPrepare` of compressed input, `B2TDecodeInit` that
@@ -441,11 +423,11 @@ pub(crate) extern "C" fn binary_to_term_2(c_p: *mut ProcessHeader, reg: *mut u64
 fn b2t_error(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
     process: &mut Process,
     args: &[Term],
-    error: BifError,
+    error: TermError,
     consumed: i64,
+    trapped_bif: Option<&'static arinsal_term::ExportEntry>,
 ) -> u64 {
     charge(
         process,
@@ -453,15 +435,27 @@ fn b2t_error(
     );
     // A decoder that cannot read the input is the input's fault.
     let error = match error {
-        BifError::Unsupported(_) => BifError::BADARG,
+        TermError::Unsupported(_) => TermError::BadArg,
         other => other,
     };
+    if let Some(bif) = trapped_bif {
+        let freason = match error {
+            TermError::SystemLimit => arinsal_term::exc::EXC_SYSTEM_LIMIT,
+            _ => arinsal_term::exc::EXC_BADARG,
+        };
+        return crate::natives::bif::bif_error_trapped(process, reg, bif, args, freason);
+    }
     crate::bif_table::set_bif_arg(reg, 0, args[0]);
     if args.len() > 1 {
         crate::bif_table::set_bif_arg(reg, 1, args[1]);
     }
-    let error = crate::exceptions::bif_error("erlang", "binary_to_term", args, error);
-    bif_ret(c_p, i, Err(error))
+    if args
+        .get(1)
+        .is_some_and(|options| super::external_dec::decode_options_badopt(Some(*options)))
+    {
+        return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT));
+    }
+    bif_term_error(c_p, error)
 }
 
 /// `binary_to_term_1/2`: the context on the stack, then `binary_to_term_int`.
@@ -473,9 +467,14 @@ fn binary_to_term_start(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, arity: u
     process.heap.note_bif_entry();
     let call_args = crate::bif_table::bif_args::<2>(reg);
     let args = &call_args[..arity];
-    let mut ctx = match B2tContext::new(args, arity) {
+    let bif_number = match arity {
+        1 => BINARY_TO_TERM_BIF_1,
+        2 => BINARY_TO_TERM_BIF_2,
+        _ => unreachable!("binary_to_term has arity one or two"),
+    };
+    let mut ctx = match B2tContext::new(args, arity, crate::bif_table::trap_export(bif_number)) {
         Ok(ctx) => ctx,
-        Err(error) => return b2t_error(c_p, reg, i, process, args, error, 0),
+        Err(error) => return b2t_error(c_p, reg, process, args, error, 0, None),
     };
     // `dec_is_this_node`.
     let local_node = arinsal_term::this_node();
@@ -527,13 +526,13 @@ fn binary_to_term_int(
     b2t_init_reds(process, &mut ctx);
     let exit = b2t_run(process, &mut ctx);
     if let B2tExit::Done | B2tExit::Fail(_) = exit {
-        return b2t_finish(c_p, reg, i, process, &mut ctx, exit);
+        return b2t_finish(c_p, reg, process, &mut ctx, exit);
     }
     // `b2t_export_context` (`ASSERT(ctx->state < B2TDecode)`): the rest of the call runs on the
     // exported context, which stays at its address in the magic binary.
     let mut exported = match b2t_export_context(process, ctx) {
         Ok(owned) => owned,
-        Err((args, error)) => return b2t_error(c_p, reg, i, process, &args, error, 0),
+        Err((args, error)) => return b2t_error(c_p, reg, process, &args, error, 0, None),
     };
     let exit = match exit {
         B2tExit::Export => b2t_run(process, &mut exported),
@@ -553,7 +552,7 @@ fn b2t_exit_exported(
     exit: B2tExit,
 ) -> u64 {
     if let B2tExit::Done | B2tExit::Fail(_) = exit {
-        return b2t_finish(c_p, reg, i, process, &mut ctx, exit);
+        return b2t_finish(c_p, reg, process, &mut ctx, exit);
     }
     let mref = ctx.trap_bin.expect("exported context has a trap_bin");
     let _ = mref.with_magic_payload_mut::<B2tHolder, _>(|holder| {
@@ -568,7 +567,6 @@ fn b2t_exit_exported(
 fn b2t_finish(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
     process: &mut Process,
     ctx: &mut B2tContext<'_>,
     exit: B2tExit,
@@ -580,8 +578,17 @@ fn b2t_finish(
                 gc_enable(process);
             }
             let consumed = ctx.initial_reds - ctx.reds;
+            let trapped_bif = ctx.trap_bin.map(|_| ctx.bif);
             let (arity, arg) = (ctx.arity, ctx.arg);
-            b2t_error(c_p, reg, i, process, &arg[..arity], error, consumed)
+            b2t_error(
+                c_p,
+                reg,
+                process,
+                &arg[..arity],
+                error,
+                consumed,
+                trapped_bif,
+            )
         }
         _ => {
             // erts_set_gc_state(p, 1) when a magic binary disabled it; BUMP_REDS.
@@ -604,14 +611,14 @@ fn b2t_finish(
 fn b2t_export_context(
     process: &mut Process,
     ctx: B2tContext<'_>,
-) -> Result<Box<B2tContext<'static>>, ([Term; 2], BifError)> {
+) -> Result<Box<B2tContext<'static>>, ([Term; 2], TermError)> {
     let arg = ctx.arg;
     debug_assert!(ctx.trap_bin.is_none());
     debug_assert!(ctx.state < B2tState::Decode);
     let mut owned = Box::new(ctx.into_owned().map_err(|error| (arg, error))?);
     owned.trap_bin = Some(
         create_holder(process, B2tHolder::new(None), ERTS_B2T_CONTEXT_SIZE)
-            .ok_or((arg, BifError::SystemLimit))?,
+            .ok_or((arg, TermError::SystemLimit))?,
     );
     Ok(owned)
 }

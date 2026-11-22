@@ -1,6 +1,8 @@
 //! OTP 29.1.1 packet framing and `erlang:decode_packet/3`.
 
 #![forbid(unsafe_code)]
+#[cfg(test)]
+use arinsal_term_test_symbols as _;
 
 mod parser;
 
@@ -11,10 +13,9 @@ pub use parser::{
 
 use std::sync::Arc;
 
-use arinsal_bifs::BifError;
 use arinsal_etf::OwnedTerm as O;
 use arinsal_term::erl_bits::with_binary_bytes;
-use arinsal_term::erl_term::{ListWalkError, for_each_list_term, tuple_pair};
+use arinsal_term::erl_term::{for_each_list_term, tuple_pair};
 use arinsal_term::{HeapAlloc, Node, Term, TermBuilder, atoms, from_owned};
 
 /// Failure of `decode_packet_3` before a result tuple.
@@ -137,27 +138,24 @@ fn type_of(value: Term) -> Option<PacketType> {
         _ => return None,
     })
 }
-fn options(value: Term, ty: PacketType) -> Result<PacketOptions, BifError> {
+fn options(value: Term, ty: PacketType) -> Option<PacketOptions> {
     let mut result = PacketOptions::default();
     for_each_list_term(value, |item| {
-        let (name, value) = tuple_pair(item).ok_or(BifError::BADARG)?;
-        let name = name.as_atom().ok_or(BifError::BADARG)?;
-        let n = integer(value).ok_or(BifError::BADARG)?;
+        let (name, value) = tuple_pair(item).ok_or(())?;
+        let name = name.as_atom().ok_or(())?;
+        let n = integer(value).ok_or(())?;
         match name {
             atoms::PACKET_SIZE => result.packet_size = n,
             atoms::LINE_LENGTH => result.line_length = n,
             atoms::LINE_DELIMITER if ty == PacketType::Line && n <= 255 => {
                 result.line_delimiter = n as u8
             }
-            _ => return Err(BifError::BADARG),
+            _ => return Err(()),
         }
         Ok(())
     })
-    .map_err(|error| match error {
-        ListWalkError::Improper => BifError::BADARG,
-        ListWalkError::Visit(error) => error,
-    })?;
-    Ok(result)
+    .ok()?;
+    Some(result)
 }
 
 /// What `decode_packet` found in the binary, with the binary positions of the parts that
@@ -228,7 +226,7 @@ pub fn decode_packet_on<H: HeapAlloc + ?Sized>(
     let Some(ty) = type_of(ty) else {
         return Err(DecodePacketError::Badopt);
     };
-    let opts = options(opts, ty).map_err(|_| DecodePacketError::Badarg)?;
+    let opts = options(opts, ty).ok_or(DecodePacketError::Badarg)?;
     let decoded = with_binary_bytes(data, |view| {
         if view.bit_len() % 8 != 0 {
             return None;
@@ -374,6 +372,3 @@ fn uri_term(uri: HttpUri, binary: bool) -> O {
         ]),
     }
 }
-
-#[cfg(test)]
-use arinsal_term_test_symbols as _;

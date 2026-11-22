@@ -7,7 +7,7 @@ use super::bif::{badarg, bif_ret};
 use crate::natives::sys::schedulers_total;
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::ProcessHeapHandle;
+use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{MAGIC_BIN_DATA_OFFSET, MagicBin, Term, TermBuilder, atoms, global_atoms};
 use num_bigint::{BigInt, Sign};
 use num_traits::ToPrimitive;

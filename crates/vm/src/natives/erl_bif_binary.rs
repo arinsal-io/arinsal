@@ -13,10 +13,11 @@ use crate::natives::bif::{badarg, bif_badarg, bif_ret, bif_system_limit, bump_re
 use crate::natives::erl_bif_lists::bif_trap;
 use crate::natives::erl_iolist::charge;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::{BifError, ProcessHeapHandle};
+use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::{BinRef, Cons};
 use arinsal_term::{
-    HeapAlloc, HeapFactory, MagicBin, ProcessHeap, Term, TermBuilder, TermKind, global_atoms,
+    HeapAlloc, HeapFactory, MagicBin, ProcessHeap, Term, TermBuilder, TermError, TermKind,
+    global_atoms,
 };
 
 static BINARY_FIND_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
@@ -88,9 +89,9 @@ fn binary_copy_trap_export() -> &'static arinsal_term::ExportEntry {
 /// The bytes of a byte-sized binary (`erts_get_aligned_binary_bytes`), copied when unaligned.
 fn with_binary_input<R>(
     term: Term,
-    f: impl FnOnce(&[u8]) -> Result<R, BifError>,
-) -> Result<R, BifError> {
-    arinsal_term::erl_bits::with_aligned_bytes(term, f).unwrap_or(Err(BifError::BADARG))
+    f: impl FnOnce(&[u8]) -> Result<R, TermError>,
+) -> Result<R, TermError> {
+    arinsal_term::erl_bits::with_aligned_bytes(term, f).unwrap_or(Err(TermError::BadArg))
 }
 
 fn atom_name(term: Term) -> Option<String> {
@@ -104,11 +105,11 @@ fn cons_cell(term: Term) -> Option<(Term, Term)> {
 }
 
 /// The elements of a proper list.
-fn proper_list(term: Term) -> Result<Vec<Term>, BifError> {
+fn proper_list(term: Term) -> Result<Vec<Term>, TermError> {
     let mut items = Vec::new();
     let mut rest = term;
     while rest != Term::NIL {
-        let (head, tail) = cons_cell(rest).ok_or(BifError::BADARG)?;
+        let (head, tail) = cons_cell(rest).ok_or(TermError::BadArg)?;
         items.push(head);
         rest = tail;
     }
@@ -156,14 +157,14 @@ impl SearchPattern {
     /// Build the search data selected by OTP from the number of patterns.
     // Port of erts/emulator/beam/erl_bif_binary.c:470-615 (create_bmdata,
     // ac_add_one_pattern, ac_compute_failure_functions), OTP-29.1.1.
-    pub(crate) fn compile_single(pattern: &[u8]) -> Result<Self, BifError> {
+    pub(crate) fn compile_single(pattern: &[u8]) -> Result<Self, TermError> {
         if pattern.is_empty() {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         }
         Ok(Self::BoyerMoore(BoyerMoore::new(pattern)?))
     }
 
-    pub(crate) fn compile(patterns: Vec<Vec<u8>>) -> Result<Self, BifError> {
+    pub(crate) fn compile(patterns: Vec<Vec<u8>>) -> Result<Self, TermError> {
         if patterns.len() == 1 {
             return Self::compile_single(&patterns[0]);
         }
@@ -199,27 +200,27 @@ pub(crate) struct BoyerMoore {
 impl BoyerMoore {
     // Port of erts/emulator/beam/erl_bif_binary.c:385-515 (compute shifts and
     // create_bmdata), OTP-29.1.1.
-    fn new(pattern: &[u8]) -> Result<Self, BifError> {
+    fn new(pattern: &[u8]) -> Result<Self, TermError> {
         let width = pattern.len();
         if width == 0 {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         }
         // BMData and its aligned arrays share one magic-binary allocation in ERTS.
         let pattern_offset: usize = 4;
         let pattern_words = width.div_ceil(8);
         let good_shift_offset = pattern_offset
             .checked_add(pattern_words)
-            .ok_or(BifError::SystemLimit)?;
+            .ok_or(TermError::SystemLimit)?;
         let bad_shift_offset = good_shift_offset
             .checked_add(if width > 1 { width } else { 0 })
-            .ok_or(BifError::SystemLimit)?;
+            .ok_or(TermError::SystemLimit)?;
         let data_words = bad_shift_offset
             .checked_add(if width > 1 { ALPHABET_SIZE } else { 0 })
-            .ok_or(BifError::SystemLimit)?;
-        let erts_payload_size = data_words.checked_mul(8).ok_or(BifError::SystemLimit)?;
+            .ok_or(TermError::SystemLimit)?;
+        let erts_payload_size = data_words.checked_mul(8).ok_or(TermError::SystemLimit)?;
         let mut data = Vec::new();
         data.try_reserve_exact(data_words)
-            .map_err(|_| BifError::SystemLimit)?;
+            .map_err(|_| TermError::SystemLimit)?;
         data.resize(data_words, [0; 8]);
         data[0] = (width as u64).to_ne_bytes();
         data[1] = (pattern_offset as u64).to_ne_bytes();
@@ -283,12 +284,12 @@ impl BoyerMoore {
 }
 
 // Port of erts/emulator/beam/erl_bif_binary.c:413-437 (compute_suffixes), OTP-29.1.1.
-fn suffixes(pattern: &[u8]) -> Result<Vec<isize>, BifError> {
-    let width = isize::try_from(pattern.len()).map_err(|_| BifError::SystemLimit)?;
+fn suffixes(pattern: &[u8]) -> Result<Vec<isize>, TermError> {
+    let width = isize::try_from(pattern.len()).map_err(|_| TermError::SystemLimit)?;
     let mut suffixes = Vec::new();
     suffixes
         .try_reserve_exact(pattern.len())
-        .map_err(|_| BifError::SystemLimit)?;
+        .map_err(|_| TermError::SystemLimit)?;
     suffixes.resize(pattern.len(), 0);
     suffixes[pattern.len() - 1] = width;
 
@@ -340,33 +341,33 @@ impl Node {
 impl AhoCorasick {
     // Port of erts/emulator/beam/erl_bif_binary.c:518-615
     // (ac_add_one_pattern, ac_compute_failure_functions), OTP-29.1.1.
-    fn new(patterns: &[Vec<u8>]) -> Result<Self, BifError> {
+    fn new(patterns: &[Vec<u8>]) -> Result<Self, TermError> {
         let max_nodes = patterns
             .iter()
             .try_fold(1_usize, |sum, pattern| sum.checked_add(pattern.len()))
-            .ok_or(BifError::SystemLimit)?;
+            .ok_or(TermError::SystemLimit)?;
         // Port of AC_SIZE: reserve one C ACNode per input byte plus the root and one ACTrie.
         const C_AC_NODE_SIZE: usize = 2064;
         const C_AC_TRIE_SIZE: usize = 16;
         let erts_payload_size = max_nodes
             .checked_mul(C_AC_NODE_SIZE)
             .and_then(|nodes| nodes.checked_add(C_AC_TRIE_SIZE))
-            .ok_or(BifError::SystemLimit)?;
+            .ok_or(TermError::SystemLimit)?;
         let mut nodes = Vec::new();
         nodes
             .try_reserve_exact(max_nodes)
-            .map_err(|_| BifError::SystemLimit)?;
+            .map_err(|_| TermError::SystemLimit)?;
         nodes.push(Node::new(0));
 
         for (pattern_index, pattern) in patterns.iter().enumerate() {
             let final_pattern =
-                i32::try_from(pattern_index + 1).map_err(|_| BifError::SystemLimit)?;
+                i32::try_from(pattern_index + 1).map_err(|_| TermError::SystemLimit)?;
             let mut state = 0;
             for (offset, &byte) in pattern.iter().enumerate() {
                 let next = nodes[state].edges[byte as usize];
                 if next == NO_NODE {
                     let next = nodes.len();
-                    let depth = u32::try_from(offset + 1).map_err(|_| BifError::SystemLimit)?;
+                    let depth = u32::try_from(offset + 1).map_err(|_| TermError::SystemLimit)?;
                     nodes.push(Node::new(depth));
                     nodes[state].edges[byte as usize] = next;
                     state = next;
@@ -382,7 +383,7 @@ impl AhoCorasick {
         let mut queue = Vec::new();
         queue
             .try_reserve_exact(nodes.len().saturating_sub(1))
-            .map_err(|_| BifError::SystemLimit)?;
+            .map_err(|_| TermError::SystemLimit)?;
         for byte in 0..ALPHABET_SIZE {
             let child = nodes[0].edges[byte];
             if child != NO_NODE {
@@ -975,12 +976,12 @@ mod tests {
     }
 }
 
-fn compile_search_pattern(term: Term) -> Result<SearchPattern, BifError> {
+fn compile_search_pattern(term: Term) -> Result<SearchPattern, TermError> {
     match term.classify() {
         TermKind::Bitstring => with_binary_input(term, SearchPattern::compile_single),
         TermKind::List => {
             let (head, tail) =
-                arinsal_term::erl_iolist::iolist_cons(term).ok_or(BifError::BADARG)?;
+                arinsal_term::erl_iolist::iolist_cons(term).ok_or(TermError::BadArg)?;
             if tail == Term::NIL && head.classify() == TermKind::Bitstring {
                 return with_binary_input(head, SearchPattern::compile_single);
             }
@@ -988,37 +989,37 @@ fn compile_search_pattern(term: Term) -> Result<SearchPattern, BifError> {
             let mut remaining = term;
             while remaining != Term::NIL {
                 let Some((candidate, tail)) = cons_cell(remaining) else {
-                    return Err(BifError::BADARG);
+                    return Err(TermError::BadArg);
                 };
                 let bytes =
-                    arinsal_term::erl_bits::binary_bytes(candidate).ok_or(BifError::BADARG)?;
+                    arinsal_term::erl_bits::binary_bytes(candidate).ok_or(TermError::BadArg)?;
                 if bytes.is_empty() {
-                    return Err(BifError::BADARG);
+                    return Err(TermError::BadArg);
                 }
                 patterns.push(bytes);
                 remaining = tail;
             }
             SearchPattern::compile(patterns)
         }
-        _ => Err(BifError::BADARG),
+        _ => Err(TermError::BadArg),
     }
 }
 
 // Port of erts/emulator/beam/erl_bif_binary.c:1004-1113, 1230-1270 (pattern extraction), OTP-29.1.1.
-fn pattern(term: Term) -> Result<SearchPatternHandle, BifError> {
+fn pattern(term: Term) -> Result<SearchPatternHandle, TermError> {
     if arinsal_term::erl_term::tuple_arity(term) == Some(2) {
         let tag =
-            atom_name(arinsal_term::erl_term::tuple_element(term, 0).ok_or(BifError::BADARG)?)
+            atom_name(arinsal_term::erl_term::tuple_element(term, 0).ok_or(TermError::BadArg)?)
                 .filter(|tag| matches!(tag.as_str(), "bm" | "ac"));
         if let Some(tag) = tag {
             let reference =
-                arinsal_term::erl_term::tuple_element(term, 1).ok_or(BifError::BADARG)?;
-            let owner = reference.magic_owner().ok_or(BifError::BADARG)?;
+                arinsal_term::erl_term::tuple_element(term, 1).ok_or(TermError::BadArg)?;
+            let owner = reference.magic_owner().ok_or(TermError::BadArg)?;
             if owner
                 .downcast_ref::<SearchPattern>()
                 .is_none_or(|compiled| compiled.tag() != tag.as_str())
             {
-                return Err(BifError::BADARG);
+                return Err(TermError::BadArg);
             }
             return Ok(SearchPatternHandle::Shared(owner));
         }
@@ -1030,7 +1031,7 @@ fn pattern(term: Term) -> Result<SearchPatternHandle, BifError> {
 fn compile_pattern_result<H: HeapAlloc + ?Sized>(
     heap: &mut H,
     arg: Term,
-) -> Result<Term, BifError> {
+) -> Result<Term, TermError> {
     let compiled = compile_search_pattern(arg)?;
     let orig_size = arinsal_term::MAGIC_BIN_DATA_OFFSET + compiled.erts_payload_size();
     let tag = Term::atom(global_atoms().intern(compiled.tag()).expect("atom"));
@@ -1040,14 +1041,14 @@ fn compile_pattern_result<H: HeapAlloc + ?Sized>(
             orig_size,
             arinsal_sched::unique::next_ref_words(),
         ))
-        .map_err(|_| BifError::SystemLimit)?;
+        .map_err(|_| TermError::SystemLimit)?;
     TermBuilder::new(heap)
         .tuple(&[tag, reference])
-        .map_err(|_| BifError::SystemLimit)
+        .map_err(|_| TermError::SystemLimit)
 }
 
 // Port of erts/emulator/beam/erl_bif_binary.c:1273-1344 (parse_match_opts_list), OTP-29.1.1.
-fn match_scope(len: usize, options: Term) -> Result<(usize, usize), BifError> {
+fn match_scope(len: usize, options: Term) -> Result<(usize, usize), TermError> {
     let mut scope = (0, len);
     for option in proper_list(options)? {
         scope = scope_option(len, option)?;
@@ -1056,34 +1057,34 @@ fn match_scope(len: usize, options: Term) -> Result<(usize, usize), BifError> {
 }
 
 // Port of erts/emulator/beam/erl_bif_binary.c:1273-1400 (scope option parsing), OTP-29.1.1.
-fn scope_option(len: usize, option: Term) -> Result<(usize, usize), BifError> {
+fn scope_option(len: usize, option: Term) -> Result<(usize, usize), TermError> {
     if arinsal_term::erl_term::tuple_arity(option) != Some(2)
-        || atom_name(arinsal_term::erl_term::tuple_element(option, 0).ok_or(BifError::BADARG)?)
+        || atom_name(arinsal_term::erl_term::tuple_element(option, 0).ok_or(TermError::BadArg)?)
             .as_deref()
             != Some("scope")
     {
-        return Err(BifError::BADARG);
+        return Err(TermError::BadArg);
     }
-    let range = arinsal_term::erl_term::tuple_element(option, 1).ok_or(BifError::BADARG)?;
+    let range = arinsal_term::erl_term::tuple_element(option, 1).ok_or(TermError::BadArg)?;
     if arinsal_term::erl_term::tuple_arity(range) != Some(2) {
-        return Err(BifError::BADARG);
+        return Err(TermError::BadArg);
     }
     let start = arinsal_term::erl_term::tuple_element(range, 0)
-        .ok_or(BifError::BADARG)?
+        .ok_or(TermError::BadArg)?
         .as_small()
-        .ok_or(BifError::BADARG)?;
+        .ok_or(TermError::BadArg)?;
     let length = arinsal_term::erl_term::tuple_element(range, 1)
-        .ok_or(BifError::BADARG)?
+        .ok_or(TermError::BadArg)?
         .as_small()
-        .ok_or(BifError::BADARG)?;
-    let end = start.checked_add(length).ok_or(BifError::BADARG)?;
+        .ok_or(TermError::BadArg)?;
+    let end = start.checked_add(length).ok_or(TermError::BadArg)?;
     let (lo, hi) = if length < 0 {
         (end, start)
     } else {
         (start, end)
     };
     if lo < 0 || hi < 0 || hi as usize > len {
-        return Err(BifError::BADARG);
+        return Err(TermError::BadArg);
     }
     Ok((lo as usize, hi as usize))
 }
@@ -1123,7 +1124,7 @@ impl BinarySearchWalk {
     }
 
     /// Parse BIF options and prepare a Boyer–Moore or Aho–Corasick walk.
-    pub fn new(kind: BinarySearchKind, args: &[Term]) -> Result<Self, BifError> {
+    pub fn new(kind: BinarySearchKind, args: &[Term]) -> Result<Self, TermError> {
         let compiled = pattern(args[1])?;
         let (walk, split_trim, split_trim_all, first_only) = with_binary_input(args[0], |bytes| {
             let (scope, first_only, split_trim, split_trim_all) = match kind {
@@ -1184,7 +1185,7 @@ impl BinarySearchWalk {
         &mut self,
         heap: &mut ProcessHeap,
         budget: usize,
-    ) -> Result<(Option<Term>, usize), BifError> {
+    ) -> Result<(Option<Term>, usize), TermError> {
         let mut work = 0;
         if !self.walk.is_done() {
             let (done, used) =
@@ -1213,7 +1214,7 @@ impl BinarySearchWalk {
         heap: &mut ProcessHeap,
         budget: usize,
         work: usize,
-    ) -> Result<(Option<Term>, usize), BifError> {
+    ) -> Result<(Option<Term>, usize), TermError> {
         let size = self.walk.match_count();
         let split = matches!(self.kind, BinarySearchKind::Split);
         if self.result.is_none() {
@@ -1223,7 +1224,7 @@ impl BinarySearchWalk {
                 size * (3 + 2)
             };
             let factory =
-                HeapFactory::proc_prealloc_init(heap, words).map_err(|_| BifError::SystemLimit)?;
+                HeapFactory::proc_prealloc_init(heap, words).map_err(|_| TermError::SystemLimit)?;
             self.result = Some(GlobalResult {
                 factory,
                 epos_elen: Vec::with_capacity(if split { 0 } else { size }),
@@ -1265,8 +1266,8 @@ impl BinarySearchWalk {
         state: &mut GlobalResult,
         reds: &mut usize,
         size: usize,
-    ) -> Result<Option<Term>, BifError> {
-        let limit = |_: arinsal_term::TermError| BifError::SystemLimit;
+    ) -> Result<Option<Term>, TermError> {
+        let limit = |_: arinsal_term::TermError| TermError::SystemLimit;
         if !state.numbers_done {
             let mut i = state.head as usize;
             while i < size {
@@ -1322,8 +1323,8 @@ impl BinarySearchWalk {
         heap: &mut ProcessHeap,
         state: &mut GlobalResult,
         reds: &mut usize,
-    ) -> Result<Option<Term>, BifError> {
-        let limit = |_: arinsal_term::TermError| BifError::SystemLimit;
+    ) -> Result<Option<Term>, TermError> {
+        let limit = |_: arinsal_term::TermError| TermError::SystemLimit;
         let mut block = state.factory.open(heap);
         let mut result = Ok(None);
         let mut i = state.head;
@@ -1379,7 +1380,7 @@ impl BinarySearchWalk {
     // Port of erts/emulator/beam/erl_bif_binary.c (do_match_single_result,
     // do_match_not_found_result, do_split_single_result, do_split_not_found_result),
     // OTP-29.1.1.
-    fn finish<H: HeapAlloc + ?Sized>(&self, heap: &mut H) -> Result<Term, BifError> {
+    fn finish<H: HeapAlloc + ?Sized>(&self, heap: &mut H) -> Result<Term, TermError> {
         let found_count = self.walk.match_count();
         match self.kind {
             BinarySearchKind::Match => match self.walk.match_at(0) {
@@ -1388,7 +1389,7 @@ impl BinarySearchWalk {
             },
             BinarySearchKind::Matches => Ok(Term::NIL),
             BinarySearchKind::Split => {
-                let limit = |_: arinsal_term::TermError| BifError::SystemLimit;
+                let limit = |_: arinsal_term::TermError| TermError::SystemLimit;
                 let mut builder = TermBuilder::new(heap);
                 if found_count == 0 {
                     if (self.split_trim || self.split_trim_all) && self.walk.len() == 0 {
@@ -1452,24 +1453,24 @@ fn match_result<H: HeapAlloc + ?Sized>(
     heap: &mut H,
     position: usize,
     length: usize,
-) -> Result<Term, BifError> {
+) -> Result<Term, TermError> {
     let mut builder = TermBuilder::new(heap);
     let position = builder
         .int_from_i128(position as i128)
-        .map_err(|_| BifError::SystemLimit)?;
+        .map_err(|_| TermError::SystemLimit)?;
     let length = builder
         .int_from_i128(length as i128)
-        .map_err(|_| BifError::SystemLimit)?;
+        .map_err(|_| TermError::SystemLimit)?;
     builder
         .tuple(&[position, length])
-        .map_err(|_| BifError::SystemLimit)
+        .map_err(|_| TermError::SystemLimit)
 }
 
 // Port of erts/emulator/beam/erl_bif_binary.c:1346-1405 (parse_split_opts_list), OTP-29.1.1.
 fn split_options(
     len: usize,
     options: Term,
-) -> Result<(bool, bool, bool, (usize, usize)), BifError> {
+) -> Result<(bool, bool, bool, (usize, usize)), TermError> {
     let mut global = false;
     let mut trim = false;
     let mut trim_all = false;
@@ -1477,7 +1478,7 @@ fn split_options(
     let mut rest = options;
     while rest != Term::NIL {
         let Some((option, tail)) = cons_cell(rest) else {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         };
         rest = tail;
         match atom_name(option).as_deref() {
@@ -1519,7 +1520,7 @@ fn get_reds(process: &crate::Process) -> usize {
 pub(crate) extern "C" fn binary_compile_pattern_1(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
@@ -1529,16 +1530,14 @@ pub(crate) extern "C" fn binary_compile_pattern_1(
     let mut heap = ProcessHeapHandle(&mut process.heap);
     match compile_pattern_result(&mut heap, pattern) {
         Ok(result) => crate::native_hooks::raw(result),
-        Err(error) => bif_ret(c_p, i, Err(find_error(error))),
+        Err(error) => find_error(c_p, error),
     }
 }
 
-fn find_error(error: BifError) -> crate::VmError {
+fn find_error(c_p: *mut ProcessHeader, error: TermError) -> u64 {
     match error {
-        BifError::SystemLimit => crate::VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-            arinsal_term::atoms::SYSTEM_LIMIT,
-        ))),
-        _ => badarg(),
+        TermError::SystemLimit => bif_system_limit(c_p),
+        _ => bif_badarg(c_p),
     }
 }
 
@@ -1560,13 +1559,13 @@ fn binary_find(
     let args = crate::bif_table::bif_arg_vec(reg, arity);
     let mut search = match BinarySearchWalk::new(kind, &args) {
         Ok(search) => search,
-        Err(error) => return bif_ret(c_p, i, Err(find_error(error))),
+        Err(error) => return find_error(c_p, error),
     };
     let initial = get_reds(process);
     let stepped = search.step(&mut process.heap, initial);
     let (result, work) = match stepped {
         Ok(stepped) => stepped,
-        Err(error) => return bif_ret(c_p, i, Err(find_error(error))),
+        Err(error) => return find_error(c_p, error),
     };
     let Some(result) = result else {
         // The context leaves the stack for a magic binary and collection is disabled while
@@ -1654,7 +1653,7 @@ pub(crate) extern "C" fn binary_find_trap(c_p: *mut ProcessHeader, reg: *mut u64
         }
         Some(Err(error)) => {
             process.set_gc_enabled(true);
-            bif_ret(c_p, i, Err(find_error(error)))
+            find_error(c_p, error)
         }
         Some(Ok((None, _))) => {
             let trap = bif_trap(binary_find_trap_export(), vec![subject, mref, pattern]);
@@ -2125,16 +2124,16 @@ fn copy_loop(
     result: Term,
     copied_bits: usize,
     trap_offset: usize,
-) -> Result<usize, BifError> {
-    let source = BinRef::try_from(input).map_err(|_| BifError::BADARG)?;
+) -> Result<usize, TermError> {
+    let source = BinRef::try_from(input).map_err(|_| TermError::BadArg)?;
     // `binary_copy_trap`: the contents of the unshared result are updated in place.
     let mut target =
-        arinsal_term::raw::UninitBitstring::from_term(result).ok_or(BifError::BADARG)?;
+        arinsal_term::raw::UninitBitstring::from_term(result).ok_or(TermError::BadArg)?;
     target
         .with_bytes_mut(|destination| {
             binary_copy_loop(source, destination, copied_bits, trap_offset)
         })
-        .ok_or(BifError::BADARG)
+        .ok_or(TermError::BadArg)
 }
 
 /// `get_reds` for the copy loops.

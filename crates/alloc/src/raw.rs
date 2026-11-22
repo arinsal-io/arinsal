@@ -165,6 +165,30 @@ impl CarrierRef {
         unsafe { (addr as *const usize).read() }
     }
 
+    /// The `len` bytes at address `addr` of the carrier, for the payload copies of realloc and
+    /// the checked byte API. The caller ties `'a` to its borrow of the allocator.
+    #[inline]
+    pub(crate) fn bytes<'a>(self, addr: usize, len: usize) -> &'a [u8] {
+        debug_assert!(
+            addr >= self.start && addr + len <= self.start + (self.read(self.start) & !7)
+        );
+        // SAFETY: `at` requires that the carrier stay mapped while the result is used, and the
+        // range lies inside it; the allocator hands out the slice only under its own borrow.
+        unsafe { std::slice::from_raw_parts(addr as *const u8, len) }
+    }
+
+    /// Exclusive version of `bytes`: the caller holds `&mut AllocUtil` for `'a`.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) fn bytes_mut<'a>(self, addr: usize, len: usize) -> &'a mut [u8] {
+        debug_assert!(
+            addr >= self.start && addr + len <= self.start + (self.read(self.start) & !7)
+        );
+        // SAFETY: as in `bytes`; the allocator owns its carriers exclusively while it is
+        // borrowed mutably, which the caller's `'a` borrow stands for.
+        unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) }
+    }
+
     /// Stores `value` into the word at address `addr` of the carrier; see `load`.
     #[inline(always)]
     pub(crate) fn store(self, addr: usize, value: usize) {
@@ -829,6 +853,27 @@ impl RawRegion {
             len,
             protection: Protection::READ_WRITE,
         })
+    }
+
+    /// Gives up ownership of the mapping without unmapping it: `(address, length)`.
+    pub(crate) fn into_raw_parts(self) -> (usize, usize) {
+        let region = std::mem::ManuallyDrop::new(self);
+        (region.ptr, region.len)
+    }
+
+    /// The read-write mapping at `ptr` of `len` bytes, owned again.
+    ///
+    /// # Safety
+    ///
+    /// `(ptr, len)` must come from [`RawRegion::into_raw_parts`] of a read-write region (or a
+    /// region split from one with the same extent), and no other owner of that mapping may
+    /// exist: the result unmaps it when dropped.
+    pub(crate) unsafe fn from_raw_parts(ptr: usize, len: usize) -> Self {
+        Self {
+            ptr,
+            len,
+            protection: Protection::READ_WRITE,
+        }
     }
 
     /// Mapping base address.

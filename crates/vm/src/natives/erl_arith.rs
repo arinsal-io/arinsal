@@ -5,35 +5,22 @@
 
 use super::bif::bif_ret;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::{BifCall, BifError, Ctx, ProcessHeapHandle};
+use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, global_atoms};
 
-fn arith_error(error: arinsal_arith::ArithError) -> BifError {
+fn arith_freason(error: arinsal_arith::ArithError) -> u64 {
     match error {
-        arinsal_arith::ArithError::Badarith => BifError::Badarith,
-        arinsal_arith::ArithError::Badarg => BifError::BADARG,
-        arinsal_arith::ArithError::SystemLimit => BifError::SystemLimit,
-        _ => BifError::SystemLimit,
+        arinsal_arith::ArithError::Badarith => arinsal_term::exc::EXC_BADARITH,
+        arinsal_arith::ArithError::Badarg => arinsal_term::exc::EXC_BADARG,
+        arinsal_arith::ArithError::SystemLimit => arinsal_term::exc::EXC_SYSTEM_LIMIT,
+        _ => arinsal_term::exc::EXC_SYSTEM_LIMIT,
     }
 }
 
-#[allow(clippy::too_many_arguments)] // Carry the C ABI and BIF MFA to the shared error path.
-fn finish(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-    module: &'static str,
-    function: &'static str,
-    arity: usize,
-    result: Result<Term, BifError>,
-) -> u64 {
+fn finish(c_p: *mut ProcessHeader, i: u64, result: Result<Term, u64>) -> u64 {
     match result {
         Ok(value) => crate::native_hooks::raw(value),
-        Err(error) => {
-            let args = crate::bif_table::bif_arg_vec(reg, arity);
-            let error = crate::exceptions::bif_error(module, function, &args, error);
-            bif_ret(c_p, i, Err(error))
-        }
+        Err(freason) => bif_ret(c_p, i, Err(crate::VmError::Freason(freason))),
     }
 }
 
@@ -41,36 +28,38 @@ fn run_arith(
     process: &mut crate::Process,
     operation: &'static str,
     args: &[Term],
-) -> Result<Term, BifError> {
-    let mut heap = ProcessHeapHandle(&mut process.heap);
-    let mut call = BifCall::default();
-    let mut ctx = Ctx::with_fcalls(&mut heap, &mut call);
+) -> Result<Term, u64> {
     let (result, charge) = if operation == "*" {
-        let (result, charge) = arinsal_arith::mul_with_charge(args[0], args[1], &mut ctx.heap);
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let (result, charge) = arinsal_arith::mul_with_charge(args[0], args[1], &mut heap);
         (result, charge)
     } else {
-        (
-            match operation {
-                "+" => arinsal_arith::add(args[0], args[1], &mut ctx.heap),
-                "-" if args.len() == 1 => arinsal_arith::neg(args[0], &mut ctx.heap),
-                "-" => arinsal_arith::sub(args[0], args[1], &mut ctx.heap),
-                "/" => arinsal_arith::fdiv(args[0], args[1], &mut ctx.heap),
-                "div" => arinsal_arith::int_div(args[0], args[1], &mut ctx.heap),
-                "rem" => arinsal_arith::rem(args[0], args[1], &mut ctx.heap),
-                "band" => arinsal_arith::band(args[0], args[1], &mut ctx.heap),
-                "bor" => arinsal_arith::bor(args[0], args[1], &mut ctx.heap),
-                "bxor" => arinsal_arith::bxor(args[0], args[1], &mut ctx.heap),
-                "bsl" => arinsal_arith::bsl(args[0], args[1], &mut ctx.heap),
-                "bsr" => arinsal_arith::bsr(args[0], args[1], &mut ctx.heap),
-                "bnot" => arinsal_arith::bnot(args[0], &mut ctx.heap),
-                "+1" => arinsal_arith::plus(args[0], &mut ctx.heap),
-                _ => unreachable!(),
-            },
-            arinsal_arith::reduction_charge(operation, args),
-        )
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let result = match operation {
+            "+" => arinsal_arith::add(args[0], args[1], &mut heap),
+            "-" if args.len() == 1 => arinsal_arith::neg(args[0], &mut heap),
+            "-" => arinsal_arith::sub(args[0], args[1], &mut heap),
+            "/" => arinsal_arith::fdiv(args[0], args[1], &mut heap),
+            "div" => arinsal_arith::int_div(args[0], args[1], &mut heap),
+            "rem" => arinsal_arith::rem(args[0], args[1], &mut heap),
+            "band" => arinsal_arith::band(args[0], args[1], &mut heap),
+            "bor" => arinsal_arith::bor(args[0], args[1], &mut heap),
+            "bxor" => arinsal_arith::bxor(args[0], args[1], &mut heap),
+            "bsl" => arinsal_arith::bsl(args[0], args[1], &mut heap),
+            "bsr" => arinsal_arith::bsr(args[0], args[1], &mut heap),
+            "bnot" => arinsal_arith::bnot(args[0], &mut heap),
+            "+1" => arinsal_arith::plus(args[0], &mut heap),
+            _ => unreachable!(),
+        };
+        (result, arinsal_arith::reduction_charge(operation, args))
     };
-    ctx.charge_reductions(charge as usize);
-    result.map_err(arith_error)
+    process.heap.abi.fcalls = process
+        .heap
+        .abi
+        .fcalls
+        .saturating_sub(i32::try_from(charge).unwrap_or(i32::MAX))
+        .max(0);
+    result.map_err(arith_freason)
 }
 
 macro_rules! arithmetic_bif {
@@ -84,7 +73,7 @@ macro_rules! arithmetic_bif {
             process.heap.note_bif_entry();
             let args = crate::bif_table::bif_args::<$arity>(reg);
             let result = run_arith(process, $operation, &args);
-            finish(c_p, reg, i, "erlang", $function, $arity, result)
+            finish(c_p, i, result)
         }
     };
 }
@@ -110,22 +99,12 @@ arithmetic_bif!(plus_1, "+", 1, "+1", "splus_1");
 #[inline(always)]
 fn integer_to_list(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
     i: u64,
-    arity: usize,
     result: Result<Term, arinsal_arith::ArithError>,
 ) -> u64 {
     match result {
         Ok(value) => crate::native_hooks::raw(value),
-        Err(error) => finish(
-            c_p,
-            reg,
-            i,
-            "erlang",
-            "integer_to_list",
-            arity,
-            Err(arith_error(error)),
-        ),
+        Err(error) => finish(c_p, i, Err(arith_freason(error))),
     }
 }
 
@@ -139,7 +118,7 @@ pub(crate) extern "C" fn integer_to_list_1(c_p: *mut ProcessHeader, reg: *mut u6
     let [num] = crate::bif_table::bif_args::<1>(reg);
     let result =
         arinsal_arith::integer_to_list_decimal(num, &mut ProcessHeapHandle(&mut process.heap));
-    integer_to_list(c_p, reg, i, 1, result)
+    integer_to_list(c_p, i, result)
 }
 
 /// `erlang:integer_to_list/2`.
@@ -152,14 +131,14 @@ pub(crate) extern "C" fn integer_to_list_2(c_p: *mut ProcessHeader, reg: *mut u6
     let [num, base] = crate::bif_table::bif_args::<2>(reg);
     let result =
         arinsal_arith::integer_to_list(num, base, &mut ProcessHeapHandle(&mut process.heap));
-    integer_to_list(c_p, reg, i, 2, result)
+    integer_to_list(c_p, i, result)
 }
 
-fn status(name: &'static str) -> Result<Term, BifError> {
+fn status(name: &'static str) -> Result<Term, u64> {
     global_atoms()
         .intern(name)
         .map(Term::atom)
-        .map_err(|_| BifError::SystemLimit)
+        .map_err(|_| arinsal_term::exc::EXC_SYSTEM_LIMIT)
 }
 
 fn valid_base(term: Term) -> Option<u32> {
@@ -183,11 +162,11 @@ const DIGITS_PER_SMALL: [usize; 35] = [
     12, 12, 12, 12, 12, 11, 11, 11, 11, 11, 11,
 ];
 
-fn tuple_result(process: &mut crate::Process, value: Term, rest: Term) -> Result<Term, BifError> {
+fn tuple_result(process: &mut crate::Process, value: Term, rest: Term) -> Result<Term, u64> {
     let mut heap = ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
         .tuple(&[value, rest])
-        .map_err(|_| BifError::SystemLimit)
+        .map_err(|_| arinsal_term::exc::EXC_SYSTEM_LIMIT)
 }
 
 /// `erts_internal:list_to_integer/2`.
@@ -209,15 +188,7 @@ pub(crate) extern "C" fn list_to_integer_2(c_p: *mut ProcessHeader, reg: *mut u6
     };
     match result {
         Ok(value) => crate::native_hooks::raw(value),
-        Err(error) => finish(
-            c_p,
-            reg,
-            i,
-            "erts_internal",
-            "list_to_integer",
-            2,
-            Err(error),
-        ),
+        Err(error) => finish(c_p, i, Err(error)),
     }
 }
 
@@ -225,14 +196,14 @@ fn list_integer_result(
     process: &mut crate::Process,
     mut cursor: Term,
     base: u32,
-) -> Result<Term, BifError> {
+) -> Result<Term, u64> {
     let (first, _) = arinsal_term::raw::Cons::try_from(cursor)
-        .map_err(|_| BifError::BADARG)?
+        .map_err(|_| arinsal_term::exc::EXC_BADARG)?
         .pair();
     let negative = first.as_small() == Some(45);
     if negative || first.as_small() == Some(43) {
         cursor = arinsal_term::raw::Cons::try_from(cursor)
-            .map_err(|_| BifError::BADARG)?
+            .map_err(|_| arinsal_term::exc::EXC_BADARG)?
             .pair()
             .1;
     }
@@ -266,7 +237,8 @@ fn list_integer_result(
     if digits == 0 && zeros == 0 {
         return status("no_integer");
     }
-    let integer = Term::small(if negative { -value } else { value }).ok_or(BifError::BADARG)?;
+    let integer =
+        Term::small(if negative { -value } else { value }).ok_or(arinsal_term::exc::EXC_BADARG)?;
     tuple_result(process, integer, cursor)
 }
 
@@ -289,19 +261,11 @@ pub(crate) extern "C" fn binary_to_integer_2(
     };
     match result {
         Ok(value) => crate::native_hooks::raw(value),
-        Err(error) => finish(
-            c_p,
-            reg,
-            i,
-            "erts_internal",
-            "binary_to_integer",
-            2,
-            Err(error),
-        ),
+        Err(error) => finish(c_p, i, Err(error)),
     }
 }
 
-fn parse_binary_integer(input: Term, base: u32) -> Result<Term, BifError> {
+fn parse_binary_integer(input: Term, base: u32) -> Result<Term, u64> {
     let Some(view) = arinsal_term::raw::bif_arg_binary_ref(input) else {
         return status("badarg");
     };
@@ -326,7 +290,7 @@ fn parse_binary_integer(input: Term, base: u32) -> Result<Term, BifError> {
     parse_binary_digits(bytes, base)
 }
 
-fn parse_binary_digits(bytes: &[u8], base: u32) -> Result<Term, BifError> {
+fn parse_binary_digits(bytes: &[u8], base: u32) -> Result<Term, u64> {
     if bytes.is_empty() {
         return status("badarg");
     }

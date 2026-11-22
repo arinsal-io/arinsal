@@ -75,7 +75,6 @@ mod native_hooks;
 mod native_records;
 mod natives;
 pub use bif_table::has_function as bif_table_has_function;
-pub use calls::call_bif;
 pub use native_bridge::install_crash_dump;
 pub use natives::implemented_natives;
 
@@ -88,8 +87,8 @@ mod stacktrace;
 use arinsal_beam::BeamFile;
 use arinsal_beamasm::{ExitReason, ProcessHeader, SchedulerRegisters};
 // vm_binparse2
-use arinsal_bifs::ProcessHeapHandle;
 use arinsal_loader::{ImportClass, Module};
+use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{GcStats, ProcessHeap, Term};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

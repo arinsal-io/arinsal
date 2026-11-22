@@ -56,7 +56,7 @@ pub(crate) extern "C" fn arinsal_beamasm_export_trampoline(
         && process.heap.gc_after_bif_desired()
     {
         let live_hf_end = process.heap.bif_live_hf_end();
-        let arity = export.arity as usize;
+        let arity = export.arity() as usize;
         return crate::erl_gc::erts_gc_after_bif_call_lhf(
             process,
             live_hf_end,
@@ -91,7 +91,7 @@ pub(crate) extern "C" fn arinsal_beamasm_call_error_handler(
     crate::beam_common::call_error_handler_core(
         process,
         registers,
-        (stub.module_atom, stub.function_atom, stub.arity),
+        (stub.module(), stub.function(), stub.arity()),
         mfa_pointer,
         undefined_function,
     )
@@ -109,7 +109,7 @@ pub(crate) extern "C" fn arinsal_beamasm_save_calls_export(
 ) -> u64 {
     let export = crate::beamasm_integration::export_dispatch(ep as usize);
     if let Some(export) = export {
-        crate::trace::save_calls(header, export.export_entry_address());
+        crate::trace::save_calls(header, export as *const arinsal_term::ExportEntry as usize);
     }
     crate::beamasm_integration::save_calls_continuation(export) as u64
 }
@@ -197,16 +197,6 @@ pub(crate) fn vbump_reds(process: &mut crate::Process, reds: i32) {
     }
 }
 
-/// The function `call_light_bif_shared` branches to for this export.
-///
-/// Port of erts/emulator/beam/erl_bif_table.c (`bif_table[].f`), OTP-29.1.1: each BIF
-/// has one function pointer, chosen when the export is created. Calls enter that pointer
-/// directly; trace and save_calls dispatch it through the export path.
-pub(crate) fn light_entry(export: ExportDispatch) -> Option<usize> {
-    let arity = u8::try_from(export.arity).ok()?;
-    crate::bif_table::special(&export.module, &export.function, arity)
-}
-
 /// `THE_NON_VALUE` + trap reason. The fragment context-switches into the executor.
 fn park_executor(
     process: &mut crate::Process,
@@ -215,7 +205,7 @@ fn park_executor(
     light_call: bool,
 ) -> u64 {
     process.native_light_bif_call = light_call;
-    process.heap.abi.arity = export.arity as u8;
+    process.heap.abi.arity = export.arity() as u8;
     process.heap.abi.i = identity as *const u8 as *const _;
     process.heap.abi.exc.freason = 1 << 10;
     0
@@ -241,7 +231,7 @@ fn invoke_dispatch_bif(
     {
         // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:729-745:
         // call_bif_shared stores the export's MFA in c_p->current before the BIF call.
-        process.heap.abi.current = if export.is_bif_export() {
+        process.heap.abi.current = if export.bif_number() >= 0 {
             std::ptr::from_ref(export.mfa()).cast()
         } else {
             std::ptr::null()
@@ -270,7 +260,7 @@ fn invoke_dispatch_bif_slow(
     if saving_calls {
         crate::trace::save_call(
             process,
-            crate::trace::SavedCall::Mfa(export.module_atom, export.function_atom, export.arity),
+            crate::trace::SavedCall::Mfa(export.module(), export.function(), export.arity()),
         );
     }
 
@@ -280,15 +270,31 @@ fn invoke_dispatch_bif_slow(
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:391 (call_light_bif_shared),
     // OTP-29.1.1: `Export.is_bif_traced` is the only decision, read once; the export's
     // breakpoint (the executor, which has the trace context) matches the call itself.
-    let bif_traced = export.is_bif_traced();
-    if export.runs_in_executor() || bif_traced {
+    let trap_export = export.trampoline_op() == arinsal_term::OP_CALL_BIF_W;
+    let class = crate::natives::bif_classification(export.bif_number())
+        .map(|entry| entry.0)
+        .unwrap_or(if trap_export {
+            arinsal_loader::ImportClass::Native
+        } else {
+            arinsal_loader::ImportClass::Remote
+        });
+    let bif_traced = export
+        .is_bif_traced
+        .load(std::sync::atomic::Ordering::Acquire)
+        != 0;
+    if matches!(
+        class,
+        arinsal_loader::ImportClass::Native | arinsal_loader::ImportClass::Dynamic
+    ) || trap_export
+        || bif_traced
+    {
         // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:388-397
         // (call_light_bif_shared), OTP-29.1.1: a traced BIF branches to the
         // export breakpoint before the ordinary FCALL decrement.
         if export_call && !bif_traced {
             charge_bif_reductions(process, 1);
         }
-        process.heap.abi.arity = export.arity as u8;
+        process.heap.abi.arity = export.arity() as u8;
         process.heap.abi.i = identity as *const u8 as *const _;
         process.heap.abi.exc.freason = 1 << 10;
         process.native_light_bif_call = !export_call;
@@ -296,74 +302,6 @@ fn invoke_dispatch_bif_slow(
     }
     park_executor(process, export, identity as u64, !export_call);
     None
-}
-
-/// The `BifError` a word-returning body left in the process' failure words, which are then
-/// cleared. `None` when no failure is recorded or it is a `TRAP`.
-// Inverse of `arinsal_bifs`'s `encode_failure`; port of the class and index decoding of
-// erts/emulator/beam/error.h (GET_EXC_CLASS, GET_EXC_INDEX), OTP-29.1.1.
-#[cfg_attr(
-    target_arch = "x86_64",
-    allow(
-        dead_code,
-        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-    )
-)]
-pub(crate) fn decode_failure(abi: &mut arinsal_term::NativeAbi) -> Option<arinsal_bifs::BifError> {
-    use arinsal_bifs::BifError;
-    use arinsal_term::exc::{EXF_ARGLIST, EXF_HAS_EXT_INFO, TRAP, exc_index};
-    let freason = std::mem::take(&mut abi.exc.freason);
-    if freason == 0 {
-        return None;
-    }
-    let (fvalue, ftrace) = (
-        crate::native_hooks::from_raw(abi.exc.fvalue),
-        crate::native_hooks::from_raw(std::mem::take(&mut abi.ftrace)),
-    );
-    if freason == TRAP {
-        return None;
-    }
-    let class = crate::stacktrace::class_from_freason(freason)?;
-    // beam_common.c handle_error: EXF_ARGLIST (set only by error/2,3) carries
-    // `{Reason, Args[, ErrorInfo]}` in fvalue; the reason is its first element and the
-    // caller's frame takes Args (the executor reads them from the BIF arguments).
-    let fvalue = if freason & EXF_ARGLIST != 0
-        && let Ok(tuple) = arinsal_term::raw::Tuple::try_from(fvalue)
-        && tuple.arity()
-            == if freason & EXF_HAS_EXT_INFO != 0 {
-                3
-            } else {
-                2
-            } {
-        if freason & EXF_HAS_EXT_INFO != 0
-            && let Some(info) = tuple.get(2)
-        {
-            abi.exc.fvalue = crate::native_hooks::raw(info);
-        }
-        tuple.get(0)?
-    } else {
-        fvalue
-    };
-    Some(match exc_index(freason) {
-        3 => BifError::Badarg {
-            cause: (freason & EXF_HAS_EXT_INFO != 0).then_some(ftrace),
-        },
-        4 => BifError::Badarith,
-        15 => BifError::SystemLimit,
-        9 => BifError::Unsupported("undef"),
-        0 if freason & EXF_ARGLIST != 0 || !ftrace.is_non_value() => BifError::Raise {
-            class,
-            reason: fvalue,
-            stacktrace: (!ftrace.is_non_value()).then_some(ftrace),
-        },
-        0 if class != arinsal_bifs::Class::Error => BifError::Raise {
-            class,
-            reason: fvalue,
-            stacktrace: None,
-        },
-        0 => BifError::Error(fvalue),
-        _ => BifError::BADARG,
-    })
 }
 
 /// A process BIF's exception, or a value after which a collection is desired.
@@ -496,11 +434,7 @@ fn process_bif_error(
 ) -> u64 {
     let export = error_trapped_bif(
         &trap,
-        Some((
-            export.module_atom,
-            export.function_atom,
-            export.arity as usize,
-        )),
+        Some((export.module(), export.function(), export.arity() as usize)),
     )
     .unwrap_or(export);
     process.heap.abi.current = std::ptr::from_ref(export.mfa()).cast();
@@ -617,7 +551,7 @@ pub(crate) fn set_native_error_info(
     };
     let Ok(info) = arinsal_term::from_owned(
         &info,
-        &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
+        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     ) else {
         crate::native_hooks::set_error(process, "system_limit");
         return;
@@ -659,65 +593,15 @@ fn set_call_fun_error(
     }
 }
 
-fn set_light_bif_error(process: &mut crate::Process, error: &arinsal_bifs::BifError) {
-    use arinsal_beamasm::exc;
-    use arinsal_bifs::BifError;
-    // `fvalue` also carries the reason for the coded failures: erts rebuilds it from the
-    // code, and the stacktrace saver matches the pending BIF frame by the pair.
-    // Deviation: `Unsupported` raises `undef` (`EXC_UNDEF`) and `Dirty`, which NIF bodies
-    // turn into a trap to the dirty export before reaching here, is `EXC_NOTSUP`.
-    let (freason, reason, ftrace) = match error {
-        BifError::Badarg { cause } => (
-            exc::EXC_BADARG
-                | if cause.is_some() {
-                    exc::EXF_HAS_EXT_INFO
-                } else {
-                    0
-                },
-            cause.unwrap_or_else(|| Term::atom(arinsal_term::atoms::BADARG)),
-            0,
-        ),
-        BifError::Badarith => (
-            exc::EXC_BADARITH,
-            Term::atom(arinsal_term::atoms::BADARITH),
-            0,
-        ),
-        BifError::SystemLimit => (
-            exc::EXC_SYSTEM_LIMIT,
-            Term::atom(arinsal_term::atoms::SYSTEM_LIMIT),
-            0,
-        ),
-        BifError::Error(reason) => (exc::EXC_ERROR, *reason, 0),
-        BifError::Raise {
-            class,
-            reason,
-            stacktrace,
-        } => (
-            crate::stacktrace::class_to_freason(Some(*class))
-                | if stacktrace.is_none() {
-                    exc::EXF_ARGLIST
-                } else {
-                    0
-                },
-            *reason,
-            stacktrace.map_or(0, Term::word),
-        ),
-        BifError::Unsupported(_) => (exc::EXC_UNDEF, Term::atom(arinsal_term::atoms::UNDEF), 0),
-    };
-    process.heap.abi.exc.freason = freason;
-    process.heap.abi.exc.fvalue = crate::native_hooks::raw(reason);
-    process.heap.abi.ftrace = ftrace;
-}
-
 /// `exception_tag[GET_EXC_CLASS(freason)]`: the class of any raised `freason`.
 // Port of erts/emulator/beam/error.h (GET_EXC_CLASS) and beam_common.c (handle_error:
 // `exception_tag[GET_EXC_CLASS(c_p->freason)]`), OTP-29.1.1.
 #[inline]
-pub(crate) fn get_exc_class(freason: u64) -> arinsal_bifs::Class {
+pub(crate) fn get_exc_class(freason: u64) -> arinsal_term::exc::Class {
     match arinsal_term::exc::exc_class(freason) {
-        arinsal_beamasm::exc::EXTAG_EXIT => arinsal_bifs::Class::Exit,
-        arinsal_beamasm::exc::EXTAG_THROWN => arinsal_bifs::Class::Throw,
-        _ => arinsal_bifs::Class::Error,
+        arinsal_beamasm::exc::EXTAG_EXIT => arinsal_term::exc::Class::Exit,
+        arinsal_beamasm::exc::EXTAG_THROWN => arinsal_term::exc::Class::Throw,
+        _ => arinsal_term::exc::Class::Error,
     }
 }
 
@@ -792,7 +676,7 @@ pub(crate) fn expand_error_value(process: &mut crate::Process, freason: u64, val
 /// (erts_heap_alloc, utils.c); never fails.
 // Port of erts/emulator/beam/erl_vm.h (HAlloc) and erl_term.h (TUPLE2), OTP-29.1.1.
 pub(crate) fn halloc_tuple2(process: &mut crate::Process, a: Term, b: Term) -> Term {
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     match arinsal_term::TermBuilder::new(&mut heap).tuple(&[a, b]) {
         Ok(tuple) => tuple,
         Err(error) => unreachable!("HAlloc falls back to a heap fragment: {error:?}"),
@@ -940,9 +824,9 @@ fn apply_error(
     module: Term,
     function: Term,
     args: Term,
-    reason: arinsal_bifs::BifError,
+    freason: u64,
 ) -> Result<ApplyTarget, ApplyFailure> {
-    set_light_bif_error(process, &reason);
+    process.heap.abi.exc.freason = freason;
     registers.x_reg_array[0] = module;
     registers.x_reg_array[1] = function;
     registers.x_reg_array[2] = args;
@@ -985,7 +869,7 @@ pub(crate) fn resolve_fixed_apply(
             Term::NIL,
             Term::NIL,
             Term::NIL,
-            arinsal_bifs::BifError::SystemLimit,
+            arinsal_term::exc::EXC_SYSTEM_LIMIT,
         );
     }
     let module = registers.x_reg_array[arity];
@@ -1009,7 +893,7 @@ pub(crate) fn resolve_fixed_apply(
                 module,
                 function,
                 Term::NIL,
-                arinsal_bifs::BifError::SystemLimit,
+                arinsal_term::exc::EXC_SYSTEM_LIMIT,
             );
         };
         return apply_error(
@@ -1018,7 +902,7 @@ pub(crate) fn resolve_fixed_apply(
             module,
             function,
             list,
-            arinsal_bifs::BifError::Badarg { cause: None },
+            arinsal_term::exc::EXC_BADARG,
         );
     };
     if arity == 3
@@ -1036,7 +920,7 @@ pub(crate) fn resolve_fixed_apply(
             module,
             function,
             Term::NIL,
-            arinsal_bifs::BifError::Badarg { cause: None },
+            arinsal_term::exc::EXC_BADARG,
         );
     };
     if !apply_bif_error_adjustment(process, registers, mfa, return_ip, stack_offset) {
@@ -1083,7 +967,7 @@ pub(crate) fn resolve_apply(
             module,
             function,
             args,
-            arinsal_bifs::BifError::Badarg { cause: None },
+            arinsal_term::exc::EXC_BADARG,
         );
     };
     let mut arity = 0_usize;
@@ -1096,7 +980,7 @@ pub(crate) fn resolve_apply(
                 module,
                 function,
                 args,
-                arinsal_bifs::BifError::SystemLimit,
+                arinsal_term::exc::EXC_SYSTEM_LIMIT,
             );
         }
         registers.x_reg_array[arity] = head;
@@ -1110,7 +994,7 @@ pub(crate) fn resolve_apply(
             module,
             function,
             args,
-            arinsal_bifs::BifError::Badarg { cause: None },
+            arinsal_term::exc::EXC_BADARG,
         );
     }
     let mfa = (module_atom, function_atom, arity as u32);
@@ -1122,7 +1006,7 @@ pub(crate) fn resolve_apply(
             Term::atom(module_atom),
             Term::atom(function_atom),
             args,
-            arinsal_bifs::BifError::Badarg { cause: None },
+            arinsal_term::exc::EXC_BADARG,
         );
     };
     if !apply_bif_error_adjustment(process, registers, mfa, return_ip, stack_offset) {

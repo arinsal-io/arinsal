@@ -2385,7 +2385,7 @@ pub(crate) fn spawn_reply_message(
     // an owned remote-style copy would not compare equal to it with `=:=`.
     let reference = crate::signals::reference(process, data.id)?;
     let result = copy_term(data.result, &mut process.heap).map_err(|_| badarg())?;
-    let mut heap = arinsal_bifs::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
         .tuple(&[tag, reference, crate::atom_cache::put(status), result])
         .map_err(|_| badarg())

@@ -11,9 +11,9 @@
 use crate::natives::bif::{badarg_ext, bif_badarg, bif_ret, with_sched};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::ProcessHeapHandle;
 use arinsal_packet::{DecodePacketError, decode_packet_on};
 use arinsal_sched::RunCtx;
+use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Identity, Term, atoms};
 
 /// `erts_internal` port ops `BIF_RET` an error atom; they do not `BIF_ERROR`.

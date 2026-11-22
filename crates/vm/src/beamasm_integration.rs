@@ -2,9 +2,7 @@
 //! dispatch targets every backend shares. The backend's own module environment lives in
 //! `arm` (jit/arm); the code pointers of the global code in [`crate::beam_jit_main`].
 use arinsal_term::global_atoms;
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::{OnceLock, RwLock};
 
 // Port of erts/emulator/beam/export.c:59-72 (export_hash, export_cmp), OTP-29.1.1: exports
 // are keyed by their module and function atoms.
@@ -90,91 +88,6 @@ pub(crate) fn patch_native_line_breakpoint(
     }
 }
 
-#[derive(Clone)]
-#[repr(C)]
-pub(crate) struct DispatchTarget {
-    /// The node's export entry; export funs of this MFA hold it too (`Export.lambda`).
-    slot: &'static Arc<arinsal_term::ExportEntry>,
-    pub module: String,
-    pub function: String,
-    pub module_atom: arinsal_term::Atom,
-    pub function_atom: arinsal_term::Atom,
-    pub arity: u32,
-    pub class: arinsal_loader::ImportClass,
-    pub native_bits: usize,
-    /// The MFA is a light (not heap) BIF in the BIF table (erts `Export.bif_number` with the
-    /// light-BIF kind), looked up once at intern.
-    pub light_kind: bool,
-}
-
-/// Whether `module:function/arity` is a light BIF of the BIF table.
-fn light_kind(module: &str, function: &str, arity: u32) -> bool {
-    u8::try_from(arity)
-        .ok()
-        .and_then(|arity| arinsal_spec::bif_lookup(module, function, arity))
-        .is_some_and(|bif| bif.kind != arinsal_spec::BifKind::Hbif)
-}
-
-impl DispatchTarget {
-    /// The stable `Export *` passed to erts' `save_calls`.
-    // Port of erts/emulator/beam/export.h (`Export` allocation), OTP-29.1.1.
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) fn export_entry_address(&self) -> usize {
-        Arc::as_ptr(self.slot) as usize
-    }
-
-    /// `Export.is_bif_traced`: the one decision whether a BIF call enters the export's
-    /// breakpoint.
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:391 (call_light_bif_shared), OTP-29.1.1.
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) fn is_bif_traced(&self) -> bool {
-        self.slot
-            .is_bif_traced
-            .load(std::sync::atomic::Ordering::Acquire)
-            != 0
-    }
-
-    /// `Export.info.mfa` of this export.
-    pub(crate) fn mfa(&self) -> &'static arinsal_term::ErtsCodeMfa {
-        self.slot.mfa()
-    }
-
-    /// The shared owner of this MFA's `Export`, which the code indexes' export tables hold.
-    pub(crate) fn export_object(&self) -> &'static Arc<arinsal_term::ExportEntry> {
-        self.slot
-    }
-
-    /// Whether `bif_table[].f` of this export runs the BIF itself, as `i_bif*` calls it: a body
-    /// of its own, or the plain adapter of its `arinsal_bifs` body. Not an entry that parks the
-    /// call in the executor.
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:110-151 (`bif->f`), OTP-29.1.1.
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) fn bif_table_runs_bif(&self) -> bool {
-        crate::bif_table::is_body(self.bif_table_function())
-    }
-
-    /// Whether this export has the `bif.tab` index that call fragments pass to `bif_table`.
-    // Port of erts/emulator/beam/jit/beam_jit_main.cpp (`install_bifs`), OTP-29.1.1.
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) fn is_bif_export(&self) -> bool {
-        self.slot.bif_number() >= 0
-    }
-
-    /// `bif_table[ep->bif_number].f` of this export, or 0.
-    pub(crate) fn bif_table_function(&self) -> usize {
-        crate::bif_table::function(self.slot.bif_number())
-    }
-
-    /// Trapping BIFs keep continuation state that only the executor's call site handles.
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) fn runs_in_executor(&self) -> bool {
-        matches!(
-            self.class,
-            arinsal_loader::ImportClass::Native | arinsal_loader::ImportClass::Dynamic
-        )
-    }
-}
-
 // Port of erts/emulator/beam/export.c:73-98 (export_init), OTP-29.1.1.
 // The entry is never freed: it lives as long as the export table, like erts' export entries.
 fn new_export_slot(
@@ -192,6 +105,12 @@ fn new_export_slot(
         && let Some(bif) = arinsal_spec::bif_lookup(module, function, arity)
     {
         export.set_bif_number(i32::from(bif.index));
+        // Port of erts/emulator/beam/jit/beam_jit_main.cpp (`install_bifs`):
+        // `bif_table[i].f` is selected when the BIF's export receives its index.
+        crate::bif_table::install(
+            i32::from(bif.index),
+            crate::bif_table::special(module, function, arity).unwrap_or(0),
+        );
     }
     // Port of erts/emulator/beam/bif.c (erts_init_trap_export: `bif_number = -1`,
     // `trampoline.common.op = op_call_bif_W`, `trampoline.bif.address = bif`), OTP-29.1.1.
@@ -203,14 +122,6 @@ fn new_export_slot(
         export.set_trampoline_address(function);
     }
     export
-}
-
-/// One node's export state, like an erts code index: import slots, interpreted and native
-/// export targets and global call breakpoints.
-#[derive(Default)]
-struct ExportTable {
-    // One slot per MFA, shared by every import and export.
-    dispatch: HashMap<Mfa, Arc<DispatchTarget>, ExportHasher>,
 }
 
 /// Hashes an export key like erts' export table.
@@ -263,54 +174,12 @@ impl std::hash::Hasher for ExportHashState {
     }
 }
 
-#[derive(Default)]
-struct DispatchRegistry {
-    exports: ExportTable,
-    // Leaked on first registration: native BIF calls read these on every call, and a shared
-    // reference count would bounce between schedulers. Each is a few hundred bytes per import.
-    by_identity: HashMap<usize, &'static DispatchTarget>,
-}
-
-impl DispatchRegistry {
-    fn intern_identity(
-        &mut self,
-        identity: usize,
-        entry: &Arc<DispatchTarget>,
-    ) -> &'static DispatchTarget {
-        self.by_identity.entry(identity).or_insert_with(|| {
-            let target: &'static DispatchTarget = Box::leak(Box::new(DispatchTarget::clone(entry)));
-            // Port of erts/emulator/beam/jit/beam_jit_main.cpp:117-153 (install_bifs), OTP-29.1.1:
-            // a visible BIF export keeps the trampoline erts_activate_export_trampoline gave it
-            // (`op_call_error_handler`); only the hidden trap export (erts_init_trap_export)
-            // is `op_call_bif_W`.
-            // Port of erts/emulator/beam/jit/beam_jit_main.cpp (install_bifs: `bif_table[i].f`
-            // reached through `ep->bif_number = i`), OTP-29.1.1: the call fragments index the
-            // table by the export's bif_number. An export outside bif.tab has no entry.
-            if let Some(func) = crate::native_helpers::light_entry(target) {
-                crate::bif_table::install(target.slot.bif_number(), func);
-            }
-            target
-        })
-    }
-}
-
-fn dispatch_registry() -> &'static RwLock<DispatchRegistry> {
-    static REGISTRY: OnceLock<RwLock<DispatchRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| RwLock::new(DispatchRegistry::default()))
-}
-
-/// What the export table already holds for each import of `imports`: its class,
-/// native entry bits and whether its BIF traps. An import to an MFA that some module of the
-/// node imported or defined needs no classification again.
-// Port of erts/emulator/beam/export.c:154-180 (the export entry of an MFA carries its BIF
-// number and trap information), OTP-29.1.1.
+/// Import classification already represented by an export in the active code index.
+// Port of erts/emulator/beam/export.c (`erts_active_export_entry`): the entry's
+// `bif_number` selects its row in the BIF table.
 pub(crate) fn known_imports(
     imports: &[arinsal_loader::Import],
 ) -> Vec<Option<(arinsal_loader::ImportClass, usize)>> {
-    let Ok(registry) = dispatch_registry().read() else {
-        return vec![None; imports.len()];
-    };
-    let exports = &registry.exports;
     imports
         .iter()
         .map(|import| {
@@ -319,73 +188,18 @@ pub(crate) fn known_imports(
                 import.function_atom,
                 u32::from(import.arity),
             );
-            exports
-                .dispatch
-                .get(&mfa)
-                .map(|target| (target.class, target.native_bits))
+            crate::export::active_export_entry(mfa)
+                .and_then(|export| crate::natives::bif_classification(export.bif_number()))
         })
         .collect()
 }
 
-// Port of erts/emulator/beam/export.c:59-98 (MFA-keyed export lookup and initialization), OTP-29.1.1.
-fn dispatch_entry(key: Mfa, create: impl FnOnce() -> DispatchTarget) -> &'static DispatchTarget {
-    let mut registry = dispatch_registry()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let existing = registry.exports.dispatch.get(&key).cloned();
-    let entry = match existing {
-        Some(entry) => entry,
-        None => {
-            let entry = Arc::new(create());
-            registry.exports.dispatch.insert(key, Arc::clone(&entry));
-            entry
-        }
-    };
-    let identity = Arc::as_ptr(entry.slot) as usize;
-    registry.intern_identity(identity, &entry)
-}
-
-/// The `Export` object of `mfa`, allocated (entering the export trampoline) when the
-/// node has none. It is not entered in any code index's export table: [`crate::export`] does
-/// that, as `export_staged_put` / `export_staged_upsert` insert the blob erts allocates here.
-// Port of erts/emulator/beam/export.c:73-98 (export_init) and erl_code_staged.h (the blob
-// allocation of put/upsert), OTP-29.1.1.
-pub(crate) fn make_export(mfa: Mfa) -> &'static Arc<arinsal_term::ExportEntry> {
-    if let Ok(registry) = dispatch_registry().read()
-        && let Some(entry) = registry.exports.dispatch.get(&mfa)
-    {
-        return entry.slot;
-    }
+/// Allocates a fresh export object for the code-index export table.
+// Port of erts/emulator/beam/export.c:73-98 (export_init), OTP-29.1.1.
+pub(crate) fn new_export(mfa: Mfa) -> &'static Arc<arinsal_term::ExportEntry> {
     let trampoline = crate::beam_jit_main::beam_export_trampoline();
     let save_calls = crate::beam_jit_main::beam_save_calls_export();
-    let atom_text = |atom| {
-        global_atoms()
-            .text(atom)
-            .expect("an Atom names an atom-table entry")
-            .to_string()
-    };
-    let module = atom_text(mfa.0);
-    let function = atom_text(mfa.1);
-    let entry = dispatch_entry(mfa, || {
-        let (class, bits) = if let Ok(arity) = u8::try_from(mfa.2) {
-            crate::natives::classify(&module, &function, arity)
-        } else {
-            (arinsal_loader::ImportClass::Remote, 0)
-        };
-        DispatchTarget {
-            // Port of erts/emulator/beam/export.c:73-98 (export_init), OTP-29.1.1.
-            slot: new_export_slot(mfa, trampoline, save_calls),
-            light_kind: light_kind(&module, &function, mfa.2),
-            module: module.clone(),
-            function: function.clone(),
-            module_atom: mfa.0,
-            function_atom: mfa.1,
-            arity: mfa.2,
-            class,
-            native_bits: bits,
-        }
-    });
-    entry.export_object()
+    new_export_slot(mfa, trampoline, save_calls)
 }
 
 /// Export descriptor returned by the native line-breakpoint prepare helper.
@@ -400,48 +214,26 @@ pub(crate) fn line_breakpoint_export(code_ix: usize) -> Option<&'static arinsal_
     crate::export::find_export_entry(crate::code_ix::global(), mfa, code_ix)
 }
 
-/// The dispatch entry of every import: its identity for the emitter, and its binding for the
-/// export table of the code index, which the install makes.
-type ImportEntries = (
-    Vec<usize>,
-    Vec<(Mfa, &'static Arc<arinsal_term::ExportEntry>)>,
-);
-
-fn import_entries(module: &arinsal_loader::Module) -> Option<ImportEntries> {
-    let trampoline = crate::beam_jit_main::beam_export_trampoline();
-    let save_calls = crate::beam_jit_main::beam_save_calls_export();
-    let mut identities = Vec::with_capacity(module.imports.len());
-    let mut bindings = Vec::with_capacity(module.imports.len());
-    for import in &module.imports {
-        let mfa = (
-            import.module_atom,
-            import.function_atom,
-            u32::from(import.arity),
-        );
-        let entry = dispatch_entry(mfa, || {
-            // A module can be compiled before the VM classified its imports.
-            let (class, bits) = if import.class() == arinsal_loader::ImportClass::Fresh {
-                crate::natives::classify(import.module, import.function, import.arity)
-            } else {
-                (import.class(), import.native_bits())
-            };
-            DispatchTarget {
-                // Port of erts/emulator/beam/export.c:73-98 (export_init), OTP-29.1.1.
-                slot: new_export_slot(mfa, trampoline, save_calls),
-                light_kind: light_kind(import.module, import.function, u32::from(import.arity)),
-                module: import.module.to_owned(),
-                function: import.function.to_owned(),
-                module_atom: import.module_atom,
-                function_atom: import.function_atom,
-                arity: u32::from(import.arity),
-                class,
-                native_bits: bits,
-            }
-        });
-        bindings.push((mfa, entry.export_object()));
-        identities.push(Arc::as_ptr(entry.slot) as usize);
-    }
-    Some((identities, bindings))
+/// `stp->bif_imports[i]->f` of every import of the module being prepared: the BIF function of
+/// the import's export in the active export table, zero when it has no BIF number. The
+/// prepare only reads the table; the imports' exports are made by the finalize
+/// (`erts_export_put` of [`publish_module`]).
+// Port of erts/emulator/beam/jit/asm_load.c:168-193 (beam_load_prepare_emit: `bif_imports`
+// from `erts_active_export_entry(...)->bif_number`), OTP-29.1.1.
+fn bif_imports(module: &arinsal_loader::Module) -> Vec<usize> {
+    module
+        .imports
+        .iter()
+        .map(|import| {
+            let mfa = (
+                import.module_atom,
+                import.function_atom,
+                u32::from(import.arity),
+            );
+            crate::export::active_export_entry(mfa)
+                .map_or(0, |export| crate::bif_table::function(export.bif_number()))
+        })
+        .collect()
 }
 
 /// `BIF_TRAP_EXPORT(BIF_m_f_a)`: the export-table entry `export_init` made for this MFA.
@@ -454,7 +246,11 @@ pub(crate) fn bif_trap_export(module: &str, function: &str, arity: u32) -> Optio
     let function_atom = atoms
         .get(function)
         .or_else(|| atoms.intern(function).ok())?;
-    export_dispatch(Arc::as_ptr(make_export((module_atom, function_atom, arity))) as usize)
+    Some(&**crate::export::export_entry_or_stub((
+        module_atom,
+        function_atom,
+        arity,
+    )))
 }
 
 /// The export the BIF `module:function/arity` runs under when its export entry is called
@@ -469,7 +265,7 @@ pub(crate) fn bif_mfa_export(module: &str, function: &str, arity: u32) -> Option
         global_atoms().get(function)?,
         arity,
     );
-    export_dispatch(Arc::as_ptr(make_export(mfa)) as usize)
+    crate::export::active_export_entry(mfa).map(|export| &**export)
 }
 
 /// `bif_table[erts_active_export_entry(M,F,A)->bif_number].f`, the function `call_bif_mfa`
@@ -482,50 +278,24 @@ pub(crate) fn call_bif_mfa_function(
     arity: u8,
 ) -> Result<u64, String> {
     let bif = bif_mfa_export(module, function, u32::from(arity))
-        .map_or(0, |export| export.bif_table_function());
+        .map_or(0, |export| crate::bif_table::function(export.bif_number()));
     (bif != 0)
         .then_some(bif as u64)
         .ok_or_else(|| format!("no BIF function for {module}:{function}/{arity}"))
 }
 
-// Port of erts/emulator/beam/export.c:154-180 (find an export) and erts_export_put, OTP-29.1.1.
+/// The export part of `beam_load_finalize_code`; `patch_imports` gets the `Export` of each
+/// import, in import-table order, for `beamasm_patch_import`.
+// Port of erts/emulator/beam/jit/asm_load.c:1177-1206 (beam_load_finalize_code: exports then
+// imports through erts_export_put into the staging export table; each export's code address
+// is written into `addresses[staging_ix]`), OTP-29.1.1.
 fn publish_module(
     module: &arinsal_loader::Module,
     native: &[(Mfa, usize)],
-    imports: &[(Mfa, &'static Arc<arinsal_term::ExportEntry>)],
     deferred: bool,
+    patch_imports: impl FnOnce(&[&'static Arc<arinsal_term::ExportEntry>]),
 ) {
-    let trampoline = crate::beam_jit_main::beam_export_trampoline();
-    let save_calls = crate::beam_jit_main::beam_save_calls_export();
-    let mut dispatch_entries = Vec::with_capacity(module.exports.len());
-    for export in &module.exports {
-        let function_atom = export.function_atom;
-        let mfa = (module.name_atom, function_atom, u32::from(export.arity));
-        let (class, bits) = crate::natives::classify(&module.name, export.function, export.arity);
-        let target = dispatch_entry(mfa, || {
-            DispatchTarget {
-                // Port of erts/emulator/beam/export.c:73-98 (export_init), OTP-29.1.1.
-                slot: new_export_slot(mfa, trampoline, save_calls),
-                light_kind: light_kind(&module.name, export.function, u32::from(export.arity)),
-                module: module.name.clone(),
-                function: export.function.to_owned(),
-                module_atom: module.name_atom,
-                function_atom,
-                arity: u32::from(export.arity),
-                class,
-                native_bits: bits,
-            }
-        });
-        dispatch_entries.push((mfa, target));
-    }
-    // Port of erts/emulator/beam/jit/asm_load.c:1177-1206 (beam_load_finalize_code: exports
-    // then imports through erts_export_put; each export's code address is written into
-    // `addresses[staging_ix]`), OTP-29.1.1.
-    let exports: Vec<_> = dispatch_entries
-        .iter()
-        .map(|(mfa, target)| (*mfa, target.export_object()))
-        .collect();
-    crate::export::finish_loading(module, &exports, imports, native, deferred);
+    crate::export::finish_loading(module, native, deferred, patch_imports);
 }
 
 /// The address a process saving calls continues with after recording the call of the export
@@ -536,7 +306,7 @@ fn publish_module(
 pub(crate) fn save_calls_continuation(export: Option<ExportDispatch>) -> usize {
     export.map_or_else(crate::beam_jit_main::beam_export_trampoline, |target| {
         let active = crate::code_ix::global().active();
-        target.slot.address(active)
+        target.address(active)
     })
 }
 
@@ -546,66 +316,19 @@ pub(crate) fn set_bif_traced(module: &str, function: &str, arity: u32, traced: b
     let Some(mfa) = existing_mfa(module, function, arity) else {
         return;
     };
-    let Ok(registry) = dispatch_registry().read() else {
-        return;
-    };
-    if let Some(target) = registry.exports.dispatch.get(&mfa) {
-        target.slot.set_bif_traced(traced);
+    if let Some(target) = crate::export::active_export_entry(mfa) {
+        target.set_bif_traced(traced);
     }
 }
 
-/// Descriptor addressed directly by the native export slot.
-pub(crate) type ExportDispatch = &'static DispatchTarget;
+/// `Export *` passed by the native call fragment.
+pub(crate) type ExportDispatch = &'static arinsal_term::ExportEntry;
 
-thread_local! {
-    /// Per-scheduler copy of `by_identity`: an identity is the address of a slot the cached
-    /// target keeps alive, so a stale entry can only be a target nothing calls any more. It
-    /// keeps native BIF calls off the shared registry lock and its hash map.
-    static TARGET_CACHE: std::cell::RefCell<HashMap<usize, &'static DispatchTarget, IdentityHasher>> =
-        const { std::cell::RefCell::new(HashMap::with_hasher(IdentityHasher)) };
-}
-
-/// Hasher for keys that are already well-spread addresses.
-#[derive(Default, Clone, Copy)]
-pub(crate) struct IdentityHasher;
-
-impl std::hash::BuildHasher for IdentityHasher {
-    type Hasher = IdentityState;
-    fn build_hasher(&self) -> IdentityState {
-        IdentityState(0)
-    }
-}
-
-pub(crate) struct IdentityState(u64);
-
-impl std::hash::Hasher for IdentityState {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.0 = (self.0 << 8) ^ u64::from(byte);
-        }
-    }
-    fn write_usize(&mut self, value: usize) {
-        // Slot addresses are 8-aligned; fold the high bits down so buckets differ.
-        self.0 = (value as u64) ^ ((value as u64) >> 12);
-    }
-}
-
-fn target_for_identity(identity: usize) -> Option<&'static DispatchTarget> {
-    if let Some(found) = TARGET_CACHE.with(|cache| cache.borrow().get(&identity).copied()) {
-        return Some(found);
-    }
-    let registry = dispatch_registry().read().ok()?;
-    let target = *registry.by_identity.get(&identity)?;
-    drop(registry);
-    TARGET_CACHE.with(|cache| cache.borrow_mut().insert(identity, target));
-    Some(target)
-}
-
+/// The export object passed by generated code; its own `info`, `bif_number` and `dispatch`
+/// carry the data the call sites consume.
+// Port of erts/emulator/beam/export.h (`Export`), OTP-29.1.1.
 pub(crate) fn export_dispatch(identity: usize) -> Option<ExportDispatch> {
-    target_for_identity(identity)
+    (identity != 0).then(|| crate::raw::jit_ffi::export_entry(identity))
 }
 
 mod raw;

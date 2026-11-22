@@ -141,11 +141,6 @@ impl ModuleEnv for TestEnv {
         Ok(0x1000 + 16 * u64::from(lambda))
     }
 
-    fn export_entry(&self, _beam: &BeamFile, index: u32) -> Result<usize, String> {
-        // The module is compiled for its own functions only; its external calls are never run.
-        Ok(0x1000 + 8 * index as usize)
-    }
-
     fn send_export_entry(&self) -> usize {
         // Like the import exports: compiled, never run.
         0x0F00

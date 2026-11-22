@@ -31,7 +31,6 @@ arinsal-args.workspace = true
 arinsal-arith.workspace = true
 arinsal-maps.workspace = true
 arinsal-bits.workspace = true
-arinsal-bifs.workspace = true
 memchr = "2.7.6"
 arinsal-external = { path = "../external" }
 arinsal-re.workspace = true

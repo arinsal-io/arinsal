@@ -161,6 +161,16 @@ pub(crate) fn function(bif_number: i32) -> usize {
         .map_or(0, |f| f.load(Ordering::Acquire))
 }
 
+/// Whether the export's BIF-table index names a light BIF (`ubif` or `bif`).
+// Port of erts/emulator/beam/jit/arm/instr_bif.cpp (light-BIF call selection), OTP-29.1.1.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn is_light_bif(bif_number: i32) -> bool {
+    usize::try_from(bif_number)
+        .ok()
+        .and_then(|index| arinsal_spec::BIFS.get(index))
+        .is_some_and(|bif| bif.kind != arinsal_spec::BifKind::Hbif)
+}
+
 /// Sets `bif_table[bif_number].f` (install_bifs).
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp (install_bifs), OTP-29.1.1.
 pub(crate) fn install(bif_number: i32, f: usize) {
@@ -255,28 +265,27 @@ pub(crate) fn call_from_executor(
             Some((atoms.text(module)?, atoms.text(function)?, arity as usize))
         });
     let (module, function, arity) = named.unwrap_or((module, function, arity));
-    let args = reg[..arity].to_vec();
-    Some(Err(
-        match crate::native_helpers::decode_failure(&mut process.heap.abi) {
-            Some(error) => crate::exceptions::bif_error(module, function, &args, error),
-            // BIF_TRAP*: the executor makes the trap export's call next.
-            None => match crate::bif_traps::take_export_trap(process, reg) {
-                Some(trap) => crate::VmError::TrapExport(trap),
-                // An outcome only the scheduler completes (ERTS_BIF_YIELD): the call finishes
-                // with it, as `executor_after_native` finishes a native call.
-                None => match process
-                    .cold
-                    .as_mut()
-                    .and_then(|cold| cold.bif_outcome.take())
-                {
-                    Some(outcome) => *outcome,
-                    None => crate::VmError::Unsupported(format!(
-                        "{module}:{function}/{arity}: BIF_TRAP from the executor"
-                    )),
-                },
+    let freason = process.heap.abi.exc.freason;
+    let error = if freason != 0 && freason != arinsal_term::exc::TRAP {
+        crate::VmError::Freason(freason)
+    } else {
+        // BIF_TRAP*: the executor makes the trap export's call next. ERTS_BIF_YIELD is
+        // completed by the scheduler after the native call has returned.
+        match crate::bif_traps::take_export_trap(process, reg) {
+            Some(trap) => crate::VmError::TrapExport(trap),
+            None => match process
+                .cold
+                .as_mut()
+                .and_then(|cold| cold.bif_outcome.take())
+            {
+                Some(outcome) => *outcome,
+                None => crate::VmError::Unsupported(format!(
+                    "{module}:{function}/{arity}: BIF_TRAP from the executor"
+                )),
             },
-        },
-    ))
+        }
+    };
+    Some(Err(error))
 }
 
 /// Whether erts installed a BIF body at `f`.
@@ -1226,7 +1235,7 @@ mod tests {
             atoms.intern("self").expect("atom"),
             0,
         );
-        let export = crate::beamasm_integration::make_export(mfa);
+        let export = crate::export::active_export_entry(mfa).expect("install_bifs export");
         let number = export.bif_number();
         let spec = arinsal_spec::bif_lookup("erlang", "self", 0).expect("bif.tab entry");
         similar_asserts::assert_eq!(number, i32::from(spec.index));
@@ -1253,7 +1262,7 @@ mod tests {
                 atoms.intern(function).expect("function atom"),
                 u32::from(arity),
             );
-            let export = crate::beamasm_integration::make_export(mfa);
+            let export = crate::export::export_entry_or_stub(mfa);
             let number = export.bif_number();
             similar_asserts::assert_eq!(
                 super::function(number),

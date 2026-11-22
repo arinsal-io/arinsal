@@ -372,12 +372,6 @@ impl PtabIdRing {
         self.word(pix).store(value, ordering);
     }
 
-    /// Clear and return a process pointer word from the `tab` array.
-    pub fn process_slot_swap(&self, pix: u32, value: *mut (), ordering: Ordering) -> *mut () {
-        assert!(pix < self.process_slot_count());
-        self.word(pix).swap(value, ordering)
-    }
-
     /// Reserve an element and take the next free identifier data; `None` when the
     /// table is full.
     ///

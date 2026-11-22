@@ -10,7 +10,7 @@ use super::bif::{badarg, bif_ret};
 use super::erl_bif_lists::{bif_reds_left, bif_trap};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::ProcessHeapHandle;
+use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, TermKind, atoms};
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;

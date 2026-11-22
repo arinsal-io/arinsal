@@ -1,6 +1,8 @@
 //! OTP 29.1.1 native function ABI hosted in the Arinsal executable.
 //! Port of erts/emulator/beam/erl_nif.c and erts/emulator/beam/erl_nif.h.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
+#[cfg(test)]
+use arinsal_term_test_symbols as _;
 
 mod binref;
 mod extras;
@@ -105,7 +107,6 @@ pub const C_SHIM_EXPORTS: &[&str] = &[
 ];
 
 use crate::raw::{cstr, deref, deref_mut};
-use arinsal_bifs::SchedulerClass;
 use arinsal_term::exc::ExcFields;
 use arinsal_term::{
     ExternalBinary, HeapAlloc, MagicBin, Node, ProcessHeap, Term, VecHeap, WritableBinary,
@@ -725,10 +726,6 @@ impl NifFunction {
         }
         self.step(p, self.fptr, args, pid)
     }
-    /// Scheduler class this function's dirty flags request.
-    pub fn scheduler_class(&self) -> SchedulerClass {
-        scheduler_class(self.flags)
-    }
     /// One call of `fptr` between `erts_pre_nif` and `erts_post_nif`.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:623-677 (beam_jit_call_nif: pre_nif,
     // `fp(&env, arity, reg)`, `exception_thrown` -> THE_NON_VALUE, post_nif), OTP-29.1.1.
@@ -764,18 +761,6 @@ fn step(
         return Term::NON_VALUE;
     }
     result
-}
-
-/// Map `ErlNifFunc.flags` or `enif_schedule_nif` flags to a scheduler class.
-///
-/// Port of erts/emulator/beam/erl_nif.c:3566-3572 (enif_schedule_nif), OTP-29.1.1:
-/// any dirty flag other than exactly `ERL_NIF_DIRTY_JOB_CPU_BOUND` selects I/O.
-pub fn scheduler_class(flags: u32) -> SchedulerClass {
-    match flags {
-        0 => SchedulerClass::Normal,
-        ERL_NIF_DIRTY_JOB_CPU_BOUND => SchedulerClass::DirtyCpu,
-        _ => SchedulerClass::DirtyIo,
-    }
 }
 
 /// `ERL_NIF_DIRTY_JOB_CPU_BOUND` from erl_nif.h.
@@ -1353,6 +1338,3 @@ pub(crate) fn bits(term: Term) -> u64 {
     // SAFETY: the term remains on a live heap during the call.
     unsafe { term.raw_bits() }
 }
-
-#[cfg(test)]
-use arinsal_term_test_symbols as _;

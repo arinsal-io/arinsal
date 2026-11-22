@@ -6,12 +6,12 @@
 
 use crate::bif_table::{bif_args, set_bif_arg};
 use crate::bif_traps::TrapContext;
-use crate::natives::bif::bif_ret;
+use crate::natives::bif::{bif_badarg, bif_ret, bif_system_limit};
 use crate::{ExportTrap, Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_bifs::{BifError, ProcessHeapHandle};
 use arinsal_sched::Scheduler;
-use arinsal_term::{MagicBin, Term, TermBuilder};
+use arinsal_term::ProcessHeapHandle;
+use arinsal_term::{MagicBin, Term, TermBuilder, TermError};
 use std::sync::Arc;
 
 static PTAB_LIST_CONTINUE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
@@ -265,28 +265,14 @@ pub(crate) extern "C" fn ptab_list_continue_2(
         )
     });
     let Some(result) = result else {
-        return fail(
-            c_p,
-            reg,
-            i,
-            "ptab_list_continue",
-            &[accumulator, magic_ref],
-            BifError::BADARG,
-        );
+        return fail(c_p, TermError::BadArg);
     };
     set_bif_arg(reg, 0, accumulator);
     set_bif_arg(reg, 1, magic_ref);
     let done = match result {
         Ok(done) => done,
         Err(error) => {
-            return fail(
-                c_p,
-                reg,
-                i,
-                "ptab_list_continue",
-                &[accumulator, magic_ref],
-                error,
-            );
+            return fail(c_p, error);
         }
     };
     if done {
@@ -303,34 +289,33 @@ fn ptab_list(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, processes: bool) ->
         return 0;
     };
     process.heap.note_bif_entry();
-    let function = if processes { "processes" } else { "ports" };
     let reds_left = process.heap.abi.fcalls.max(0) as u32;
 
     let Some(runtime) = process.runtime.as_ref() else {
         if processes {
-            return fail(c_p, reg, i, function, &[], BifError::BADARG);
+            return fail(c_p, TermError::BadArg);
         }
         let port = match Term::port(0) {
             Some(port) => port,
-            None => return fail(c_p, reg, i, function, &[], BifError::SystemLimit),
+            None => return fail(c_p, TermError::SystemLimit),
         };
         return match TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
             .list_from_iter([port])
         {
             Ok(value) => crate::native_hooks::raw(value),
-            Err(_) => fail(c_p, reg, i, function, &[], BifError::SystemLimit),
+            Err(_) => fail(c_p, TermError::SystemLimit),
         };
     };
 
     let ptab = if processes {
         let scheduler = match runtime.scheduler_arc() {
             Ok(scheduler) => scheduler,
-            Err(_) => return fail(c_p, reg, i, function, &[], BifError::SystemLimit),
+            Err(_) => return fail(c_p, TermError::SystemLimit),
         };
         PtabListTable::Processes(scheduler)
     } else {
         let Some(port_zero) = Term::port(0) else {
-            return fail(c_p, reg, i, function, &[], BifError::SystemLimit);
+            return fail(c_p, TermError::SystemLimit);
         };
         PtabListTable::Ports { runtime, port_zero }
     };
@@ -345,7 +330,7 @@ fn ptab_list(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, processes: bool) ->
     } else {
         match run_state(process, &state, &mut accumulator, reds_left) {
             Ok(done) => done,
-            Err(error) => return fail(c_p, reg, i, function, &[], error),
+            Err(error) => return fail(c_p, error),
         }
     };
     if done {
@@ -356,7 +341,7 @@ fn ptab_list(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, processes: bool) ->
         .magic_ref(MagicBin::clone(&state))
     {
         Ok(magic_ref) => magic_ref,
-        Err(_) => return fail(c_p, reg, i, function, &[], BifError::SystemLimit),
+        Err(_) => return fail(c_p, TermError::SystemLimit),
     };
     crate::bif_traps::vbump_all_reds(process);
     set_bif_arg(reg, 0, accumulator);
@@ -369,12 +354,12 @@ fn run_state(
     state: &MagicBin,
     accumulator: &mut Term,
     reds_left: u32,
-) -> Result<bool, BifError> {
+) -> Result<bool, TermError> {
     state
         .with_payload_mut::<TrapContext<PtabListBifData>, _>(|state| {
             ptab_list_bif_engine(process, &mut state.0, accumulator, None, reds_left)
         })
-        .ok_or(BifError::BADARG)?
+        .ok_or(TermError::BadArg)?
 }
 
 // Port of erts/emulator/beam/erl_ptab.c (ptab_list_bif_engine), OTP-29.1.1.
@@ -384,7 +369,7 @@ fn ptab_list_bif_engine(
     accumulator: &mut Term,
     magic_ref: Option<&mut Term>,
     reds_left: u32,
-) -> Result<bool, BifError> {
+) -> Result<bool, TermError> {
     let mut magic_ref = magic_ref;
     let mut have_reds = reds_left;
     let mut charged_reds = 0_u32;
@@ -467,7 +452,7 @@ fn build_ptab_result(
     accumulator: &mut Term,
     magic_ref: Option<&mut Term>,
     reds_left: u32,
-) -> Result<(bool, u32), BifError> {
+) -> Result<(bool, u32), TermError> {
     let conses = terms
         .len()
         .min((reds_left as usize).saturating_mul(CONSES_PER_RED));
@@ -490,7 +475,7 @@ fn build_ptab_result(
         .and_then(|builder| {
             builder.prepend_exact_with_tail(terms[start..].iter().rev().copied(), *accumulator)
         })
-        .map_err(|_| BifError::SystemLimit)?;
+        .map_err(|_| TermError::SystemLimit)?;
     terms.truncate(start);
     *accumulator = built;
     Ok((terms.is_empty(), (conses / CONSES_PER_RED) as u32))
@@ -507,14 +492,9 @@ fn bump_reds(process: &mut Process, reductions: u32) {
 
 #[cold]
 #[inline(never)]
-fn fail(
-    c_p: *mut ProcessHeader,
-    _reg: *mut u64,
-    i: u64,
-    function: &str,
-    args: &[Term],
-    error: BifError,
-) -> u64 {
-    let error = crate::exceptions::bif_error("erlang", function, args, error);
-    bif_ret(c_p, i, Err(error))
+fn fail(c_p: *mut ProcessHeader, error: TermError) -> u64 {
+    match error {
+        TermError::SystemLimit => bif_system_limit(c_p),
+        _ => bif_badarg(c_p),
+    }
 }

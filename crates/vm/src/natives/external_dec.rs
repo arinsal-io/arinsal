@@ -11,9 +11,8 @@ use super::external_dec_size::{B2tSizeState, decoded_size};
 use super::external_dec_term::{
     B2tDecodeContext, DecCtx, DecFlags, dec_term, map_term_build_error,
 };
-use arinsal_bifs::BifError;
 use arinsal_term::{
-    BinaryOwner, BinaryRef, HeapFactory, OwnedBinaryRef, ProcessHeap, Term, TermBuilder,
+    BinaryOwner, BinaryRef, HeapFactory, OwnedBinaryRef, ProcessHeap, Term, TermBuilder, TermError,
     binary_owner, global_atoms,
 };
 use flate2::{Decompress, FlushDecompress, Status};
@@ -30,8 +29,8 @@ fn atom_text(term: Term) -> Option<&'static str> {
     global_atoms().text(term.as_atom()?)
 }
 
-fn bit_bytes(term: Term) -> Result<(SmallVec<[u8; 64]>, usize), BifError> {
-    let view = arinsal_term::raw::bif_arg_binary_ref(term).ok_or(BifError::BADARG)?;
+fn bit_bytes(term: Term) -> Result<(SmallVec<[u8; 64]>, usize), TermError> {
+    let view = arinsal_term::raw::bif_arg_binary_ref(term).ok_or(TermError::BadArg)?;
     let mut bytes = SmallVec::new();
     bytes.resize(view.bit_len().div_ceil(8), 0);
     if view.start_bit().is_multiple_of(8) {
@@ -76,7 +75,7 @@ struct DecodeOpts {
     used: bool,
 }
 
-fn decode_options(term: Option<Term>) -> Result<DecodeOpts, BifError> {
+fn decode_options(term: Option<Term>) -> Result<DecodeOpts, TermError> {
     let mut opts = DecodeOpts::default();
     let Some(mut tail) = term else {
         return Ok(opts);
@@ -95,10 +94,12 @@ fn decode_options(term: Option<Term>) -> Result<DecodeOpts, BifError> {
     Ok(opts)
 }
 
-fn badopt() -> BifError {
-    BifError::Badarg {
-        cause: Some(Term::atom(arinsal_term::atoms::BADOPT)),
-    }
+pub(crate) fn decode_options_badopt(term: Option<Term>) -> bool {
+    decode_options(term).is_err()
+}
+
+fn badopt() -> TermError {
+    TermError::BadArg
 }
 
 enum DecodeInput<'a> {
@@ -116,9 +117,9 @@ enum DecodeInput<'a> {
     },
 }
 
-fn decode_binary_view(args: &[Term]) -> Result<(Term, BinaryRef<'_>), BifError> {
-    let term = *args.first().ok_or(BifError::BADARG)?;
-    let view = arinsal_term::raw::bif_arg_binary_ref(term).ok_or(BifError::BADARG)?;
+fn decode_binary_view(args: &[Term]) -> Result<(Term, BinaryRef<'_>), TermError> {
+    let term = *args.first().ok_or(TermError::BadArg)?;
+    let view = arinsal_term::raw::bif_arg_binary_ref(term).ok_or(TermError::BadArg)?;
     Ok((term, view))
 }
 
@@ -134,10 +135,10 @@ impl DecodeInput<'_> {
     }
 }
 
-fn decode_input(args: &[Term]) -> Result<DecodeInput<'_>, BifError> {
+fn decode_input(args: &[Term]) -> Result<DecodeInput<'_>, TermError> {
     let (term, view) = decode_binary_view(args)?;
     if !view.bit_len().is_multiple_of(8) {
-        return Err(BifError::BADARG);
+        return Err(TermError::BadArg);
     }
     // `erts_get_aligned_binary_bytes_extra`: aligned bytes are used where they lie (heap binary,
     // refc binary or sub binary); only an unaligned sub binary is copied.
@@ -171,6 +172,8 @@ pub(crate) struct B2tContext<'a> {
     pub(crate) size: B2tSizeState,
     pub(crate) result: Term,
     pub(crate) trap_bin: Option<Term>,
+    /// `B2TContext.bif`: the original BIF export used by trapped decode failures.
+    pub(crate) bif: &'static arinsal_term::ExportEntry,
     pub(crate) arity: usize,
     pub(crate) arg: [Term; 2],
     // b2ts, u.uc and u.dc of B2TContext.
@@ -196,16 +199,20 @@ pub(crate) struct B2tContext<'a> {
 impl<'a> B2tContext<'a> {
     /// Start decoding an ETF binary while borrowing a reference-counted input payload.
     #[inline(always)]
-    pub(crate) fn new(args: &'a [Term], arity: usize) -> Result<Self, BifError> {
+    pub(crate) fn new(
+        args: &'a [Term],
+        arity: usize,
+        bif: &'static arinsal_term::ExportEntry,
+    ) -> Result<Self, TermError> {
         let opts = decode_options(args.get(1).copied())?;
         let input = decode_input(args)?;
         let bytes = input.bytes();
         if bytes.first() != Some(&131) {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         }
         let (used_prefix, compressed, expected_plain, decompressor) = if bytes.get(1) == Some(&80) {
             if bytes.len() < 6 {
-                return Err(BifError::BADARG);
+                return Err(TermError::BadArg);
             }
             let size = u32::from_be_bytes(bytes[2..6].try_into().unwrap()) as usize;
             // Port of erts/emulator/beam/external.c:1770-1779 (binary2term_prepare),
@@ -214,7 +221,7 @@ impl<'a> B2tContext<'a> {
             if size > B2T_MAX_DIRECT_UNCOMPRESSED_SIZE
                 && compressed_uncompressed_size(&bytes[6..])? != size
             {
-                return Err(BifError::BADARG);
+                return Err(TermError::BadArg);
             }
             (6, true, size, Some(Decompress::new(true)))
         } else {
@@ -230,6 +237,7 @@ impl<'a> B2tContext<'a> {
             size: B2tSizeState::default(),
             result: Term::NIL,
             trap_bin: None,
+            bif,
             arity,
             arg,
             input,
@@ -259,7 +267,7 @@ impl<'a> B2tContext<'a> {
     }
 
     /// `B2TSize`: one `decoded_size` slice over the external term data.
-    pub(crate) fn decoded_size(&mut self) -> Result<Option<usize>, BifError> {
+    pub(crate) fn decoded_size(&mut self) -> Result<Option<usize>, TermError> {
         let bytes = if self.compressed {
             self.plain
                 .as_deref()
@@ -276,7 +284,7 @@ impl<'a> B2tContext<'a> {
     }
 
     /// Retain the refc input only when the decoder is moved into a trap context.
-    pub(crate) fn into_owned(self) -> Result<B2tContext<'static>, BifError> {
+    pub(crate) fn into_owned(self) -> Result<B2tContext<'static>, TermError> {
         let Self {
             state,
             reds,
@@ -284,6 +292,7 @@ impl<'a> B2tContext<'a> {
             size,
             result,
             trap_bin,
+            bif,
             arity,
             arg,
             input,
@@ -328,6 +337,7 @@ impl<'a> B2tContext<'a> {
             size,
             result,
             trap_bin,
+            bif,
             arity,
             arg,
             input,
@@ -349,11 +359,11 @@ impl<'a> B2tContext<'a> {
         })
     }
 
-    fn inflate_more(&mut self, output_budget: usize) -> Result<usize, BifError> {
+    fn inflate_more(&mut self, output_budget: usize) -> Result<usize, TermError> {
         if self.inflate_done {
             return Ok(0);
         }
-        let plain_len = self.plain.as_ref().ok_or(BifError::BADARG)?.len();
+        let plain_len = self.plain.as_ref().ok_or(TermError::BadArg)?.len();
         let remaining = self.expected_plain.saturating_sub(plain_len);
         let capacity = output_budget.max(1).min(remaining.saturating_add(1));
         let mut output = SmallVec::<[u8; 128]>::new();
@@ -364,32 +374,32 @@ impl<'a> B2tContext<'a> {
         } else {
             FlushDecompress::None
         };
-        let inflater = self.decompressor.as_mut().ok_or(BifError::BADARG)?;
+        let inflater = self.decompressor.as_mut().ok_or(TermError::BadArg)?;
         let before_in = inflater.total_in();
         let before_out = inflater.total_out();
         let status = inflater
             .decompress(input, &mut output, flush)
-            .map_err(|_| BifError::BADARG)?;
+            .map_err(|_| TermError::BadArg)?;
         let consumed =
-            usize::try_from(inflater.total_in() - before_in).map_err(|_| BifError::BADARG)?;
+            usize::try_from(inflater.total_in() - before_in).map_err(|_| TermError::BadArg)?;
         let produced =
-            usize::try_from(inflater.total_out() - before_out).map_err(|_| BifError::BADARG)?;
+            usize::try_from(inflater.total_out() - before_out).map_err(|_| TermError::BadArg)?;
         self.input_offset = self.input_offset.saturating_add(consumed);
         if plain_len.saturating_add(produced) > self.expected_plain {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         }
         self.plain
             .as_mut()
-            .ok_or(BifError::BADARG)?
+            .ok_or(TermError::BadArg)?
             .extend_from_slice(&output[..produced]);
         if status == Status::StreamEnd {
             self.inflate_done = true;
             self.used_prefix = 6 + self.input_offset;
-            if self.plain.as_ref().ok_or(BifError::BADARG)?.len() != self.expected_plain {
-                return Err(BifError::BADARG);
+            if self.plain.as_ref().ok_or(TermError::BadArg)?.len() != self.expected_plain {
+                return Err(TermError::BadArg);
             }
         } else if consumed == 0 && produced == 0 {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         }
         Ok(produced)
     }
@@ -430,7 +440,7 @@ impl<'a> B2tContext<'a> {
     /// `B2TUncompressChunk`: inflate at most `budget` bytes; `true` when the stream ended.
     // Port of erts/emulator/beam/external.c (binary_to_term_int, B2TUncompressChunk),
     // OTP-29.1.1.
-    pub fn uncompress_chunk(&mut self, budget: usize) -> Result<(bool, usize), (BifError, usize)> {
+    pub fn uncompress_chunk(&mut self, budget: usize) -> Result<(bool, usize), (TermError, usize)> {
         let mut consumed = 0;
         while !self.inflate_done && consumed < budget {
             let produced = self
@@ -438,7 +448,7 @@ impl<'a> B2tContext<'a> {
                 .map_err(|error| (error, consumed))?;
             consumed += produced.max(1);
             if produced == 0 && !self.inflate_done {
-                return Err((BifError::BADARG, consumed));
+                return Err((TermError::BadArg, consumed));
             }
         }
         Ok((self.inflate_done, consumed))
@@ -464,8 +474,8 @@ impl<'a> B2tContext<'a> {
     /// must stay at its address until the decode ends (on the stack of a call that will not
     /// trap, or in the trap's magic binary).
     // Port of erts/emulator/beam/external.c (binary_to_term_int, B2TDecodeInit), OTP-29.1.1.
-    pub fn decode_init(&mut self, heap: &mut ProcessHeap) -> Result<(), BifError> {
-        let heap_words = self.heap_words.ok_or(BifError::BADARG)?;
+    pub fn decode_init(&mut self, heap: &mut ProcessHeap) -> Result<(), TermError> {
+        let heap_words = self.heap_words.ok_or(TermError::BadArg)?;
         self.dc.ep = 0;
         self.dc.res = 0;
         self.dc.next = arinsal_term::raw::HeapSlotPtr::from_ptr(&mut self.dc.res);
@@ -480,8 +490,8 @@ impl<'a> B2tContext<'a> {
     /// are updated as erts does. At `B2TDone` the `used` tuple is produced on the factory and
     /// the factory is closed (`b2t_destroy_context`).
     // Port of erts/emulator/beam/external.c (binary_to_term_int, B2TDecode..B2TDone), OTP-29.1.1.
-    pub fn decode(&mut self, heap: &mut ProcessHeap) -> Result<Option<Term>, BifError> {
-        let mut factory = self.dc.factory.take().ok_or(BifError::BADARG)?;
+    pub fn decode(&mut self, heap: &mut ProcessHeap) -> Result<Option<Term>, TermError> {
+        let mut factory = self.dc.factory.take().ok_or(TermError::BadArg)?;
         let mut fac = factory.open(heap);
         let bytes = if self.compressed {
             self.plain
@@ -490,7 +500,7 @@ impl<'a> B2tContext<'a> {
         } else {
             &self.input.bytes()[1..]
         };
-        let validated = self.size.validated_bytes(bytes).ok_or(BifError::BADARG)?;
+        let validated = self.size.validated_bytes(bytes).ok_or(TermError::BadArg)?;
         let mut flags = DecFlags {
             safe: self.safe,
             internal_nc: self.internal_nc,
@@ -512,7 +522,7 @@ impl<'a> B2tContext<'a> {
         );
         self.internal_nc = flags.internal_nc;
         let result = result.map_err(|error| match error {
-            BifError::Unsupported("incomplete ETF input") => BifError::BADARG,
+            TermError::BadArg => TermError::BadArg,
             error => error,
         });
         match result {
@@ -526,7 +536,7 @@ impl<'a> B2tContext<'a> {
                 if self.compressed && checked != plain_len {
                     drop(fac);
                     self.dc.factory = Some(factory);
-                    return Err(BifError::BADARG);
+                    return Err(TermError::BadArg);
                 }
                 let res = arinsal_term::raw::term_from_bits(self.dc.res);
                 let value = self.wrap_used(&mut fac, res, checked);
@@ -552,7 +562,7 @@ impl<'a> B2tContext<'a> {
         fac: &mut arinsal_term::HeapReservation<'_, ProcessHeap>,
         term: Term,
         checked: usize,
-    ) -> Result<Term, BifError> {
+    ) -> Result<Term, TermError> {
         if self.used {
             let used = if self.compressed {
                 self.used_prefix
@@ -571,24 +581,24 @@ impl<'a> B2tContext<'a> {
 }
 
 // Port of erts/emulator/beam/external.c:1719-1741 (binary2term_uncomp_size), OTP-29.1.1.
-fn compressed_uncompressed_size(input: &[u8]) -> Result<usize, BifError> {
+fn compressed_uncompressed_size(input: &[u8]) -> Result<usize, TermError> {
     let mut decompressor = Decompress::new(true);
     let mut output = [0; 64 * 1024];
     loop {
-        let consumed = usize::try_from(decompressor.total_in()).map_err(|_| BifError::BADARG)?;
+        let consumed = usize::try_from(decompressor.total_in()).map_err(|_| TermError::BadArg)?;
         let before_out = decompressor.total_out();
         let status = decompressor
             .decompress(
-                input.get(consumed..).ok_or(BifError::BADARG)?,
+                input.get(consumed..).ok_or(TermError::BadArg)?,
                 &mut output,
                 FlushDecompress::Finish,
             )
-            .map_err(|_| BifError::BADARG)?;
+            .map_err(|_| TermError::BadArg)?;
         if status == Status::StreamEnd {
-            return usize::try_from(decompressor.total_out()).map_err(|_| BifError::BADARG);
+            return usize::try_from(decompressor.total_out()).map_err(|_| TermError::BadArg);
         }
         if decompressor.total_in() == consumed as u64 && decompressor.total_out() == before_out {
-            return Err(BifError::BADARG);
+            return Err(TermError::BadArg);
         }
     }
 }

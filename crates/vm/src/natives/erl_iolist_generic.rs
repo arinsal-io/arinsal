@@ -10,7 +10,7 @@
 
 use crate::natives::erl_iolist::charge;
 mod raw;
-use arinsal_bifs::ProcessHeapHandle;
+use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::{BinRef, Cons, UninitBitstring};
 use arinsal_term::{ConsHeapChain, EStack, Term, TermBuilder};
 

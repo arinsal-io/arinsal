@@ -223,9 +223,10 @@ pub(crate) struct CompiledVersion {
     module: String,
     /// The `-on_load` function the emitter found.
     pub(crate) on_load: Option<(String, u8)>,
-    /// The dispatch entry of each import, put into the export table when the version is
-    /// installed (`erts_export_put` of `beam_load_finalize_code`).
-    import_bindings: Vec<(Mfa, &'static Arc<arinsal_term::ExportEntry>)>,
+    /// The code-memory offsets of the patch slots of each import-table entry
+    /// (`imports[index].patches`), which the install fills with the import's `Export`
+    /// (`beamasm_patch_import` of `beam_load_finalize_code`).
+    import_patches: HashMap<u32, Vec<usize>>,
     installed: AtomicBool,
     memory: std::sync::Mutex<arinsal_a64::exec::CodeMemory>,
     /// The native entry breakpoint of each function: its name atom and arity, the patch site
@@ -518,12 +519,9 @@ impl CompiledVersion {
             versions.push(Arc::downgrade(self));
         }
         self.installed.store(true, Ordering::Release);
-        publish_module(
-            module,
-            &self.export_addresses,
-            &self.import_bindings,
-            deferred,
-        );
+        publish_module(module, &self.export_addresses, deferred, |imports| {
+            self.patch_imports(imports);
+        });
         true
     }
     /// Queues the version's literals for release; its exports were redirected by
@@ -551,6 +549,28 @@ impl CompiledVersion {
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:507-530 (patchCatches) and
     // jit/asm_load.c:1175 (`inst_p->catches = beamasm_patch_catches`), OTP-29.1.1: every catch of
     // the module is consed onto the staging pool and its tag written into the `mov` that loads it.
+    /// `beamasm_patch_import` of every import-table entry: each of its sites holds the `Export`.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:533-543 (patchImport), OTP-29.1.1.
+    fn patch_imports(&self, imports: &[&'static Arc<arinsal_term::ExportEntry>]) {
+        let mut memory = self
+            .memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (index, import) in imports.iter().enumerate() {
+            let word = (Arc::as_ptr(import) as u64).to_le_bytes();
+            for &site in self
+                .import_patches
+                .get(&(index as u32))
+                .into_iter()
+                .flatten()
+            {
+                memory
+                    .write_bytes(site, &word)
+                    .expect("import patch site is inside the module's code");
+            }
+        }
+    }
+
     fn patch_catches(&self) {
         let mut catch_no = crate::beam_catches::BEAM_CATCHES_NIL;
         let mut memory = self
@@ -763,7 +783,8 @@ struct VmModuleEnv<'a> {
     added_literals: std::cell::RefCell<Vec<Option<u64>>>,
     zero_capture_funs: HashMap<u32, u64>,
     lambda_entries: HashMap<u32, Arc<arinsal_term::FunEntry>>,
-    export_entries: Vec<usize>,
+    /// `stp->bif_imports`: the BIF function of each import, zero for a non-BIF.
+    bif_imports: Vec<usize>,
     export_trampoline: usize,
     light_bif_fragment: usize,
     light_bif_helper_fragment: usize,
@@ -783,7 +804,7 @@ impl<'a> VmModuleEnv<'a> {
         beam: &'a BeamFile,
         module: &arinsal_loader::Module,
         literal_heap: &'a mut VecHeap,
-        export_entries: Vec<usize>,
+        bif_imports: Vec<usize>,
         send_export: usize,
         fragments: &DispatchFragments,
     ) -> Result<Self, String> {
@@ -824,7 +845,7 @@ impl<'a> VmModuleEnv<'a> {
             added_literals: std::cell::RefCell::new(Vec::new()),
             zero_capture_funs,
             lambda_entries,
-            export_entries,
+            bif_imports,
             export_trampoline: fragments.export_trampoline(),
             light_bif_fragment: fragments.call_light_bif(),
             light_bif_helper_fragment: fragments.call_light_bif_helper(),
@@ -1052,13 +1073,6 @@ impl ModuleEnv for VmModuleEnv<'_> {
         Ok(index)
     }
 
-    fn export_entry(&self, _beam: &BeamFile, index: u32) -> Result<usize, String> {
-        self.export_entries
-            .get(index as usize)
-            .copied()
-            .ok_or_else(|| format!("external export slot {index} is out of range"))
-    }
-
     fn lambda_fun_entry(&self, _beam: &BeamFile, index: u32) -> Result<(usize, u8), String> {
         self.lambda_entries
             .get(&index)
@@ -1115,11 +1129,11 @@ impl ModuleEnv for VmModuleEnv<'_> {
     fn light_bif_helper_fragment(&self) -> usize {
         self.light_bif_helper_fragment
     }
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:595-610 (emit_call_light_bif, the BIF
-    // pointer passed in ARG8), OTP-29.1.1.
-    fn light_bif_func(&self, entry: usize) -> usize {
-        let slot = crate::raw::jit_ffi::export_entry(entry);
-        crate::bif_table::function(slot.bif_number())
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:612-624 (emit_send: the BIF pointer
+    // of `send/2` passed in ARG8), OTP-29.1.1.
+    fn send_bif_func(&self) -> usize {
+        let send = crate::raw::jit_ffi::export_entry(self.send_export);
+        crate::bif_table::function(send.bif_number())
     }
     fn breakpoint_fragment(&self) -> usize {
         self.breakpoint_fragment
@@ -1184,18 +1198,16 @@ impl ModuleEnv for VmModuleEnv<'_> {
             .map(arinsal_beamasm::map::MapFragments::runtime)
             .unwrap_or_default()
     }
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:110-151 (i_bif*: `mov ARG, bif->f`), OTP-29.1.1:
-    // the BIF function is bound when the call site is emitted, never looked up by name per call.
-    fn bif_function(&self, identity: usize) -> usize {
-        export_dispatch(identity).map_or(0, |export| export.bif_table_function())
-    }
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:110-151 (`bif->f`) and beam_load.c (BIF
-    // import resolution), OTP-29.1.1: an import is a plain BIF when `bif_table` has its body.
-    fn plain_bif_identity(&self, _beam: &BeamFile, index: u32) -> Option<usize> {
-        let identity = *self.export_entries.get(index as usize)?;
-        export_dispatch(identity)?
-            .bif_table_runs_bif()
-            .then_some(identity)
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:110-151 (i_bif*: `mov ARG, bif->f`) and
+    // jit/asm_load.c:532-547 (`stp->bif_imports[i]->f`), OTP-29.1.1: the BIF function is bound
+    // when the call site is emitted, never looked up by name per call. An import is a plain BIF
+    // when `bif_table` has its body.
+    fn import_bif(&self, _beam: &BeamFile, index: u32) -> usize {
+        self.bif_imports
+            .get(index as usize)
+            .copied()
+            .filter(|&bif| crate::bif_table::is_body(bif))
+            .unwrap_or(0)
     }
     fn string_table_base(&self, _beam: &BeamFile) -> usize {
         self.string_table_base
@@ -1272,21 +1284,21 @@ pub(crate) fn compile(
     }
     let fragments = fragments()?;
     arinsal_loader::file_atoms(beam).ok()?;
-    let (export_entries, import_bindings) = import_entries(module)?;
+    let bif_imports = bif_imports(module);
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:612-624 (emit_send: the `send/2`
     // export is the one `send` calls), OTP-29.1.1.
-    let send_export = Arc::as_ptr(make_export((
+    let send_export = Arc::as_ptr(crate::export::active_export_entry((
         arinsal_term::atoms::ERLANG,
         arinsal_term::atoms::SEND,
         2,
-    ))) as usize;
+    ))?) as usize;
     // Literals no loaded instruction uses; a literal heap so literal checks see them as such.
     let mut literal_heap = Box::new(VecHeap::new_literal());
     let env = VmModuleEnv::new(
         beam,
         module,
         &mut literal_heap,
-        export_entries,
+        bif_imports,
         send_export,
         fragments,
     )
@@ -1528,7 +1540,7 @@ pub(crate) fn compile(
         .collect();
     let version = Arc::new(CompiledVersion {
         module: compiled.name.clone(),
-        import_bindings,
+        import_patches: compiled.native.import_patches.clone(),
         on_load: compiled
             .on_load
             .and_then(|index| compiled.functions.get(index))
@@ -1631,19 +1643,22 @@ pub(crate) fn count_call_unported(
             None => "bif_export_trap ?".to_owned(),
         },
         pc => match export_dispatch(pc) {
-            Some(export) => format!(
-                "export {}:{}/{} class={:?} light={}{}",
-                export.module,
-                export.function,
-                export.arity,
-                export.class,
-                export.light_kind,
-                x0.as_atom()
-                    .and_then(|atom| atoms.text(atom))
-                    .filter(|_| export.arity > 0)
-                    .map(|text| format!(" x0={text}"))
-                    .unwrap_or_default()
-            ),
+            Some(export) => {
+                let module = atoms.text(export.module()).unwrap_or("?");
+                let function = atoms.text(export.function()).unwrap_or("?");
+                let class = crate::natives::bif_classification(export.bif_number())
+                    .map_or(arinsal_loader::ImportClass::Remote, |entry| entry.0);
+                let light = crate::bif_table::is_light_bif(export.bif_number());
+                format!(
+                    "export {module}:{function}/{} class={class:?} light={light}{}",
+                    export.arity(),
+                    x0.as_atom()
+                        .and_then(|atom| atoms.text(atom))
+                        .filter(|_| export.arity() > 0)
+                        .map(|text| format!(" x0={text}"))
+                        .unwrap_or_default()
+                )
+            }
             None => format!("unknown {pc:#x}"),
         },
     };

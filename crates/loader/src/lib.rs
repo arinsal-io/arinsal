@@ -1,4 +1,6 @@
 //! Module tables of an OTP 29 BEAM file: imports, exports, literals, lambdas, line and debug tables.
+#[cfg(test)]
+use arinsal_term_test_symbols as _;
 
 use arinsal_beam::{BeamFile, Instr as BeamInstr, Operand};
 use arinsal_spec::Opcode;
@@ -1050,6 +1052,3 @@ pub(crate) fn build_record_defs(
     }
     Ok(record_defs)
 }
-
-#[cfg(test)]
-use arinsal_term_test_symbols as _;

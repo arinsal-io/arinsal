@@ -292,7 +292,7 @@ impl ExportIndex {
         };
         let key = (module, function, arity);
         self.put_atoms(module, function, arity);
-        self.put_export(key, crate::beamasm_integration::make_export(key));
+        self.put_export(key, crate::beamasm_integration::new_export(key));
     }
 
     /// `erts_find_function(M, F, A, code_ix) != NULL || erts_is_builtin(M, F, A)`.
@@ -352,6 +352,7 @@ impl ExportIndex {
         key: (Atom, Atom, u32),
         export: &'static Arc<arinsal_term::ExportEntry>,
     ) {
+        self.put_atoms(key.0, key.1, key.2);
         self.entries.entry(key).or_default().dispatch = Some(export);
     }
 

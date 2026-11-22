@@ -5,15 +5,18 @@
 //! process a copy request and, once every process answered, switches to the next area, which
 //! releases the previous one. As in erts, no process is registered with the store: the
 //! collector walks the process table.
+#[cfg(test)]
+use arinsal_term_test_symbols as _;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use arinsal_bifs::{BifError, BifFn, Ctx};
+#[cfg(test)]
+use arinsal_term::TermBuilder;
 use arinsal_term::{
-    HeapAlloc, LiteralArea, Node, Term, TermBuilder, TermError, VecHeap, copy_term, exact_eq,
-    global_atoms, internal_hash, size_object,
+    HeapAlloc, LiteralArea, Term, TermError, VecHeap, copy_term, exact_eq, internal_hash,
+    size_object,
 };
 #[cfg(test)]
 use crossbeam_epoch::pin;
@@ -822,202 +825,6 @@ impl RetiredArea {
     }
 }
 
-struct HeapAdapter<'a, H: HeapAlloc + ?Sized>(&'a mut H);
-impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapAdapter<'_, H> {
-    fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        self.0.alloc(words)
-    }
-    fn retain_binary(&mut self, binary: Arc<arinsal_term::RefcBinary>) {
-        self.0.retain_binary(binary);
-    }
-    fn link_bin_ref(
-        &mut self,
-        bin_ref: *mut u64,
-        writable: bool,
-        overhead_words: u64,
-        owner: Option<arinsal_term::OwnedBinaryRef>,
-    ) {
-        HeapAlloc::link_bin_ref(self.0, bin_ref, writable, overhead_words, owner)
-    }
-    fn retain_writable_binary(&mut self, binary: Arc<arinsal_term::WritableBinary>) {
-        self.0.retain_writable_binary(binary)
-    }
-    fn supports_writable_binary(&self) -> bool {
-        self.0.supports_writable_binary()
-    }
-    fn add_bin_vheap(&mut self, words: u64) {
-        self.0.add_bin_vheap(words)
-    }
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        binary: Arc<arinsal_term::WritableBinary>,
-        apparent_size_bits: usize,
-    ) {
-        self.0
-            .retain_writable_binary_with_apparent_size(binary, apparent_size_bits)
-    }
-    fn update_writable_binary_overhead(
-        &mut self,
-        source: Term,
-        old_size_bits: usize,
-        new_size_bits: usize,
-    ) {
-        self.0
-            .update_writable_binary_overhead(source, old_size_bits, new_size_bits)
-    }
-    fn link_external_binary(
-        &mut self,
-        bin_ref: *mut u64,
-        binary: Arc<arinsal_term::ExternalBinary>,
-    ) {
-        self.0.link_external_binary(bin_ref, binary)
-    }
-    fn supports_external_binary(&self) -> bool {
-        self.0.supports_external_binary()
-    }
-    fn link_node(&mut self, thing: *mut u64, node: Node) {
-        self.0.link_node(thing, node);
-    }
-    fn link_magic_ref(&mut self, thing: *mut u64, owner: arinsal_term::MagicBin) {
-        self.0.link_magic_ref(thing, owner)
-    }
-    fn supports_magic(&self) -> bool {
-        self.0.supports_magic()
-    }
-}
-fn system_limit(_: TermError) -> BifError {
-    BifError::SystemLimit
-}
-fn number(ctx: &mut Ctx<'_>, number: usize) -> Result<Term, BifError> {
-    TermBuilder::new(&mut HeapAdapter(&mut ctx.heap))
-        .int_from_i128(number as i128)
-        .map_err(system_limit)
-}
-fn put_in(store: &Store, _: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    // Port of erts/emulator/beam/erl_bif_persistent.c:314 (persistent_term_put_2), OTP-29.1.1
-    store.put(args[0], args[1]).map_err(system_limit)?;
-    Ok(Term::atom(arinsal_term::atoms::OK))
-}
-fn put_new_in(store: &Store, _: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    // Port of erts/emulator/beam/erl_bif_persistent.c:319 (persistent_term_put_new_2), OTP-29.1.1
-    if !store.put_new(args[0], args[1]).map_err(system_limit)? {
-        return Err(BifError::BADARG);
-    }
-    Ok(Term::atom(arinsal_term::atoms::OK))
-}
-fn get_one_in(store: &Store, _: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    // Port of erts/emulator/beam/erl_bif_persistent.c:380 (persistent_term_get_1), OTP-29.1.1
-    store.get(args[0]).ok_or(BifError::BADARG)
-}
-fn get_two_in(store: &Store, _: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    // Port of erts/emulator/beam/erl_bif_persistent.c:390 (persistent_term_get_2), OTP-29.1.1
-    Ok(store.get(args[0]).unwrap_or(args[1]))
-}
-fn erase_in(store: &Store, _: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    // Port of erts/emulator/beam/erl_bif_persistent.c:417 (persistent_term_erase_1), OTP-29.1.1
-    let atom = if store.erase(args[0]) {
-        arinsal_term::atoms::TRUE
-    } else {
-        arinsal_term::atoms::FALSE
-    };
-    Ok(Term::atom(atom))
-}
-fn info_in(store: &Store, ctx: &mut Ctx<'_>, _: &[Term]) -> Result<Term, BifError> {
-    // Port of erts/emulator/beam/erl_bif_persistent.c:569 (persistent_term_info_0), OTP-29.1.1
-    let (count, memory) = store.info();
-    let count = number(ctx, count)?;
-    let memory = number(ctx, memory)?;
-    let atoms = global_atoms();
-    arinsal_maps::from_list(
-        &[
-            (Term::atom(atoms.intern("count").expect("OTP atom")), count),
-            (
-                Term::atom(atoms.intern("memory").expect("OTP atom")),
-                memory,
-            ),
-        ],
-        &mut ctx.heap,
-    )
-    .map_err(|_| BifError::SystemLimit)
-}
-fn get_all_in(store: &Store, ctx: &mut Ctx<'_>, _: &[Term]) -> Result<Term, BifError> {
-    let mut result = Ok(Term::NIL);
-    store.for_each(|key, value| {
-        if let Ok(tail) = result {
-            result = (|| {
-                let key = copy_term(key, &mut HeapAdapter(&mut ctx.heap)).map_err(system_limit)?;
-                let pair = TermBuilder::new(&mut HeapAdapter(&mut ctx.heap))
-                    .tuple(&[key, value])
-                    .map_err(system_limit)?;
-                TermBuilder::new(&mut HeapAdapter(&mut ctx.heap))
-                    .cons(pair, tail)
-                    .map_err(system_limit)
-            })();
-        }
-    });
-    result
-}
-fn erase_all_in(store: &Store, _: &mut Ctx<'_>, _: &[Term]) -> Result<Term, BifError> {
-    store.clear();
-    Ok(Term::atom(arinsal_term::atoms::TRUE))
-}
-fn put(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    put_in(global_store(), ctx, args)
-}
-fn put_new(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    put_new_in(global_store(), ctx, args)
-}
-fn get_one(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    get_one_in(global_store(), ctx, args)
-}
-fn get_two(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    get_two_in(global_store(), ctx, args)
-}
-fn erase(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    erase_in(global_store(), ctx, args)
-}
-fn info(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    info_in(global_store(), ctx, args)
-}
-fn get_all(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    get_all_in(global_store(), ctx, args)
-}
-fn erase_all(ctx: &mut Ctx<'_>, args: &[Term]) -> Result<Term, BifError> {
-    erase_all_in(global_store(), ctx, args)
-}
-/// A persistent-term BIF that operates on a given node's store.
-pub type StoreBif = fn(&Store, &mut Ctx<'_>, &[Term]) -> Result<Term, BifError>;
-
-/// Resolve the persistent-term BIFs listed in OTP 29.1.1 `bif.tab` for a node's store.
-pub fn lookup_in(module: &str, name: &str, arity: u8) -> Option<StoreBif> {
-    match (module, name, arity) {
-        ("persistent_term", "put", 2) => Some(put_in),
-        ("persistent_term", "put_new", 2) => Some(put_new_in),
-        ("persistent_term", "get", 1) => Some(get_one_in),
-        ("persistent_term", "get", 2) => Some(get_two_in),
-        ("persistent_term", "get", 0) => Some(get_all_in),
-        ("persistent_term", "erase", 1) => Some(erase_in),
-        ("persistent_term", "info", 0) => Some(info_in),
-        ("erts_internal", "erase_persistent_terms", 0) => Some(erase_all_in),
-        _ => None,
-    }
-}
-
-/// Resolve the persistent-term BIFs listed in OTP 29.1.1 `bif.tab`.
-pub fn lookup(module: &str, name: &str, arity: u8) -> Option<BifFn> {
-    match (module, name, arity) {
-        ("persistent_term", "put", 2) => Some(put),
-        ("persistent_term", "put_new", 2) => Some(put_new),
-        ("persistent_term", "get", 1) => Some(get_one),
-        ("persistent_term", "get", 2) => Some(get_two),
-        ("persistent_term", "get", 0) => Some(get_all),
-        ("persistent_term", "erase", 1) => Some(erase),
-        ("persistent_term", "info", 0) => Some(info),
-        ("erts_internal", "erase_persistent_terms", 0) => Some(erase_all),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1132,6 +939,3 @@ mod tests {
         );
     }
 }
-
-#[cfg(test)]
-use arinsal_term_test_symbols as _;
