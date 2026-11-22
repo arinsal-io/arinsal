@@ -249,8 +249,8 @@ fn lambda_handler_call(
 pub extern "C" fn beam_jit_remove_message(
     header: *mut ProcessHeader,
     fcalls: i32,
-    _htop: *mut u64,
-    _e: *mut u64,
+    htop: *mut u64,
+    e: *mut u64,
     active_code_ix: u32,
 ) -> i32 {
     let Some(process) = crate::native_hooks::enter_runtime(header) else {
@@ -262,7 +262,7 @@ pub extern "C" fn beam_jit_remove_message(
         crate::trace::save_call(process, crate::trace::SavedCall::Receive);
     } else {
         match process.remove_first_message() {
-            Ok(true) => return remove_message_leave_reds(process, fcalls),
+            Ok(true) => return remove_message_leave_reds(process, fcalls, htop, e),
             Ok(false) => {}
             Err(_) => {
                 crate::native_hooks::set_error(process, "system_limit");
@@ -277,20 +277,24 @@ pub extern "C" fn beam_jit_remove_message(
     if result.is_err() {
         crate::native_hooks::set_error(process, "system_limit");
     }
-    remove_message_leave_reds(process, fcalls)
+    remove_message_leave_reds(process, fcalls, htop, e)
 }
 
-/// Port of erts/emulator/beam/jit/beam_jit_common.cpp (beam_jit_remove_message), OTP-29.1.1:
-/// when the received message's fragments outgrew the free young area or the off-heap binary
-/// overhead passed its limit, a collection is wanted soon, so only a few reductions are left
-/// to let the message turn into garbage (ERTS_IS_GC_DESIRED_INTERNAL, then
-/// ERTS_VBUMP_LEAVE_REDS_INTERNAL).
-fn remove_message_leave_reds(process: &mut crate::Process, fcalls: i32) -> i32 {
+/// Port of erts/emulator/beam/jit/beam_jit_common.cpp:1173-1180 (beam_jit_remove_message),
+/// OTP-29.1.1: when the received message's fragments outgrew the free young area, the
+/// off-heap binary overhead passed its limit or a collection is forced, a collection is
+/// wanted soon, so only a few reductions are left to let the message turn into garbage
+/// (ERTS_IS_GC_DESIRED_INTERNAL(c_p, HTOP, E, 0), then ERTS_VBUMP_LEAVE_REDS_INTERNAL). The
+/// generated code keeps HTOP and E in registers and passes them by value; `c_p->htop` and
+/// `c_p->stop` are not current here.
+fn remove_message_leave_reds(
+    process: &mut crate::Process,
+    fcalls: i32,
+    htop: *mut u64,
+    e: *mut u64,
+) -> i32 {
     const REDS_LEFT_BEFORE_GC: i32 = 5;
-    let free_words =
-        (process.heap.abi.stop as usize).wrapping_sub(process.heap.abi.htop as usize) / 8;
-    let desired = free_words < process.heap.mbuf_size() || process.heap.bin_vheap_gc_due();
-    if desired && fcalls > REDS_LEFT_BEFORE_GC {
+    if process.heap.is_gc_desired_internal(htop, e, 0) && fcalls > REDS_LEFT_BEFORE_GC {
         process.virtual_reds = process
             .virtual_reds
             .saturating_add((fcalls - REDS_LEFT_BEFORE_GC) as u32);

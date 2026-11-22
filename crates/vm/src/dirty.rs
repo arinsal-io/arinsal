@@ -142,6 +142,14 @@ impl Process {
         if let Some(done) = bif {
             crate::natives::bif::erts_call_dirty_bif_finish(self, done);
         }
+        // Port of erts/emulator/beam/erl_process.c (erts_dirty_process_main: the process
+        // returns to a normal run queue) and jit/arm/process_main.cpp:235-317 (schedule-in:
+        // `br c_p->i`), OTP-29.1.1: the finish halves wrote the continuation into `c_p->i`
+        // and `c_p->arity`; the arm Rust process_main enters it the same way.
+        #[cfg(target_arch = "aarch64")]
+        if !self.dirty_exiting() {
+            crate::native_bridge::resume_at_i(self);
+        }
     }
 
     /// Flag a dirty job observes to see that its process is exiting.

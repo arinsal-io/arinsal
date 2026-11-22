@@ -68,6 +68,13 @@ fn compile_beam(erl: &RefErl, dir: &Path, module: &str, source: &str) {
     erl.load(module, &bytes).unwrap();
 }
 
+/// Hang detector for the `timeout`-wrapped CLI children, not a speed limit. The arm gate runs
+/// the debug binary under qemu-user: measured there, Arinsal boot takes 6-25 s, the 300 purge
+/// cycles of `raise_stacktrace_block_tail_is_walkable_by_purge_scan` ~260 s and
+/// `nifdyn_tracer_reload` ~85 s, all with results identical to erl (natively: under 10 s).
+/// Below the gate profile's 600 s kill, so a real hang still reports the child's output.
+const CHILD_HANG_LIMIT_SECS: &str = "540";
+
 /// The tracer and NIF callbacks are node-global: each case runs in a node of its own.
 fn scheduled(dir: &Path, module: &str) -> OwnedTerm {
     crate::common::peer_eval_dir(&[], dir, &format!("{module}:run()"))
@@ -81,7 +88,7 @@ fn scheduled_cli(dir: &Path, module: &str) -> OwnedTerm {
         output.display()
     );
     let result = Command::new("timeout")
-        .arg("40")
+        .arg(CHILD_HANG_LIMIT_SECS)
         .arg(arinsal)
         .args(["-noshell", "-pa"])
         .arg(dir)
@@ -1705,7 +1712,7 @@ fn nif_api2_halt_callback_and_delay_match_erts() {
 
     let run_child = |program: &str, args: &[&str], label: &str| {
         let output = Command::new("timeout")
-            .arg("10")
+            .arg(CHILD_HANG_LIMIT_SECS)
             .arg(program)
             .args(args)
             .output()

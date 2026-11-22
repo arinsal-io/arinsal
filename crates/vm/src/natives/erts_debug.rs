@@ -1,7 +1,11 @@
 //! Introspection natives implemented by the emulator debug modules.
+// Port of erts/emulator/beam/beam_debug.c (erts_debug_dirty_3, erts_debug_dirty_cpu_2,
+// erts_debug_dirty_io_2, erts_debug_flat_size_1, erts_debug_same_2), erl_bif_info.c
+// (erts_debug_get_internal_state_1, erts_debug_set_internal_state_2), and erl_bif_trace.c
+// (erts_internal_system_monitor_1/3), OTP-29.1.1.
 
 use crate::process::Message;
-use crate::{Process, Vm, VmError, exceptions};
+use crate::{Process, Vm, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
 use arinsal_sched::{Pid, RunCtx, SchedulerType};
@@ -740,15 +744,15 @@ fn monitor_busy_dist_port_one(
 }
 
 fn badarg() -> VmError {
-    VmError::Trap(exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::BADARG,
-    )))
+    // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_get_internal_state_1,
+    // erts_debug_set_internal_state_2), OTP-29.1.1: BIF_ERROR(p, BADARG).
+    VmError::Freason(arinsal_term::exc::EXC_BADARG)
 }
 
 fn undef() -> VmError {
-    VmError::Trap(exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::UNDEF,
-    )))
+    // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_get_internal_state_1,
+    // erts_debug_set_internal_state_2), OTP-29.1.1: BIF_ERROR(p, EXC_UNDEF).
+    VmError::Freason(arinsal_term::exc::EXC_UNDEF)
 }
 
 fn arg_name(term: Term) -> Option<String> {
@@ -760,31 +764,19 @@ fn arg_name(term: Term) -> Option<String> {
 fn int(process: &mut Process, value: usize) -> Result<Term, VmError> {
     TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
         .int_from_i128(value as i128)
-        .map_err(|_| {
-            VmError::Trap(exceptions::Trap::error(Term::atom(
-                arinsal_term::atoms::SYSTEM_LIMIT,
-            )))
-        })
+        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
 }
 
 fn list(process: &mut Process, values: &[Term]) -> Result<Term, VmError> {
     TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
         .list_from_iter(values.iter().copied())
-        .map_err(|_| {
-            VmError::Trap(exceptions::Trap::error(Term::atom(
-                arinsal_term::atoms::SYSTEM_LIMIT,
-            )))
-        })
+        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
 }
 
 fn tuple(process: &mut Process, values: &[Term]) -> Result<Term, VmError> {
     TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
         .tuple(values)
-        .map_err(|_| {
-            VmError::Trap(exceptions::Trap::error(Term::atom(
-                arinsal_term::atoms::SYSTEM_LIMIT,
-            )))
-        })
+        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
 }
 
 fn scheduler_type_atom(kind: SchedulerType) -> Term {
@@ -1178,11 +1170,7 @@ pub(crate) fn gather_allocator_info(
         &fields[5],
         &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
     )
-    .map_err(|_| {
-        VmError::Trap(exceptions::Trap::error(Term::atom(
-            arinsal_term::atoms::SYSTEM_LIMIT,
-        )))
-    })?;
+    .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
     let message = if carrier {
         // OTP's default ETS allocator has no carrier records on this host.
         tuple(process, &[reference, Term::NIL])?
@@ -1223,11 +1211,9 @@ fn internal_state_tuple_get(
         while index >= table.len() {
             let size = table.len();
             let name = format!("am{size:x}");
-            table.intern(&name).map_err(|_| {
-                VmError::Trap(exceptions::Trap::error(Term::atom(
-                    arinsal_term::atoms::SYSTEM_LIMIT,
-                )))
-            })?;
+            table
+                .intern(&name)
+                .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
         }
         let index = u32::try_from(index).map_err(|_| badarg())?;
         return Ok(Some(Term::atom(arinsal_term::Atom(index))));
@@ -1243,11 +1229,7 @@ fn internal_state_tuple_get(
             &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
         )
         .map(Some)
-        .map_err(|_| {
-            VmError::Trap(exceptions::Trap::error(Term::atom(
-                arinsal_term::atoms::SYSTEM_LIMIT,
-            )))
-        });
+        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
     }
     if let Some(fields) = term_sequence(selector)
         && let [name, term, opts] = fields.as_slice()
@@ -1291,11 +1273,7 @@ fn internal_state_tuple_get(
             &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
         )
         .map(Some)
-        .map_err(|_| {
-            VmError::Trap(exceptions::Trap::error(Term::atom(
-                arinsal_term::atoms::SYSTEM_LIMIT,
-            )))
-        });
+        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
     }
     if let [OwnedTerm::Atom(name), OwnedTerm::Atom(node)] = fields.as_slice()
         && name == "connection_id"
@@ -1340,11 +1318,7 @@ fn internal_state_tuple_get(
                 value,
                 &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
             )
-            .map_err(|_| {
-                VmError::Trap(exceptions::Trap::error(Term::atom(
-                    arinsal_term::atoms::SYSTEM_LIMIT,
-                )))
-            })?;
+            .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
             let hash = arinsal_term::internal_hash(value);
             let result = OwnedTerm::BigInt(hash.into());
             from_owned(
@@ -1352,11 +1326,7 @@ fn internal_state_tuple_get(
                 &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
             )
             .map(Some)
-            .map_err(|_| {
-                VmError::Trap(exceptions::Trap::error(Term::atom(
-                    arinsal_term::atoms::SYSTEM_LIMIT,
-                )))
-            })
+            .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
         }
         ("atom", index) => {
             let Some(index) = owned_uint(index).and_then(|index| usize::try_from(index).ok())
@@ -1364,16 +1334,12 @@ fn internal_state_tuple_get(
                 return Err(badarg());
             };
             if index >= 1_048_576 {
-                return Err(VmError::Trap(exceptions::Trap::error(Term::atom(
-                    arinsal_term::atoms::SYSTEM_LIMIT,
-                ))));
+                return Err(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
             }
             while global_atoms().len() <= index {
                 let name = format!("am{:x}", global_atoms().len());
                 if global_atoms().intern(&name).is_err() {
-                    return Err(VmError::Trap(exceptions::Trap::error(Term::atom(
-                        arinsal_term::atoms::SYSTEM_LIMIT,
-                    ))));
+                    return Err(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
                 }
             }
             let Some(name) = u32::try_from(index)
@@ -1560,28 +1526,21 @@ fn colliding_names(process: &mut Process, name: &str, count: u64) -> Result<Term
     let Some(atom_index) = global_atoms().get(name).map(|atom| atom.0 as u64) else {
         return Err(badarg());
     };
-    let count = usize::try_from(count).map_err(|_| {
-        VmError::Trap(exceptions::Trap::error(Term::atom(
-            arinsal_term::atoms::SYSTEM_LIMIT,
-        )))
-    })?;
+    let count = usize::try_from(count)
+        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
     let mut terms = Vec::new();
-    terms.try_reserve_exact(count).map_err(|_| {
-        VmError::Trap(exceptions::Trap::error(Term::atom(
-            arinsal_term::atoms::SYSTEM_LIMIT,
-        )))
-    })?;
+    terms
+        .try_reserve_exact(count)
+        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
     let mut index = atom_index & META_NAME_TAB_MASK;
     while terms.len() < count {
         if index != atom_index {
             while global_atoms().len() as u64 <= index {
                 let next = global_atoms().len();
                 let text = format!("am{next:x}");
-                global_atoms().intern(&text).map_err(|_| {
-                    VmError::Trap(exceptions::Trap::error(Term::atom(
-                        arinsal_term::atoms::SYSTEM_LIMIT,
-                    )))
-                })?;
+                global_atoms()
+                    .intern(&text)
+                    .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
             }
             let atom = u32::try_from(index)
                 .ok()
@@ -1590,11 +1549,9 @@ fn colliding_names(process: &mut Process, name: &str, count: u64) -> Result<Term
                 .ok_or_else(badarg)?;
             terms.push(atom);
         }
-        index = index.checked_add(META_NAME_TAB_MASK + 1).ok_or_else(|| {
-            VmError::Trap(exceptions::Trap::error(Term::atom(
-                arinsal_term::atoms::SYSTEM_LIMIT,
-            )))
-        })?;
+        index = index
+            .checked_add(META_NAME_TAB_MASK + 1)
+            .ok_or_else(|| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
     }
     terms.reverse();
     list(process, &terms)
@@ -1986,11 +1943,7 @@ fn monitor_extra_term(process: &mut Process, extra: Option<&OwnedTerm>) -> Resul
                 extra,
                 &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
             )
-            .map_err(|_| {
-                VmError::Trap(exceptions::Trap::error(Term::atom(
-                    arinsal_term::atoms::SYSTEM_LIMIT,
-                )))
-            })
+            .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
         })
         .transpose()
         .map(|extra| extra.unwrap_or(Term::NIL))
@@ -2109,20 +2062,12 @@ pub(crate) fn internal_state_get(
             };
             TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
                 .int_from_i128(size as i128)
-                .map_err(|_| {
-                    VmError::Trap(exceptions::Trap::error(Term::atom(
-                        arinsal_term::atoms::SYSTEM_LIMIT,
-                    )))
-                })
+                .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
         }
         Some("unique_monotonic_integer_state") => {
             TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
                 .int_from_i128(UNIQUE_MONOTONIC_INTEGER_STATE.load(Ordering::Relaxed) as i128)
-                .map_err(|_| {
-                    VmError::Trap(exceptions::Trap::error(Term::atom(
-                        arinsal_term::atoms::SYSTEM_LIMIT,
-                    )))
-                })
+                .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
         }
         Some("persistent_term") => {
             let map = OwnedTerm::Map(vec![(OwnedTerm::atom("table"), OwnedTerm::Int(64))]);
@@ -2130,20 +2075,12 @@ pub(crate) fn internal_state_get(
                 &map,
                 &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
             )
-            .map_err(|_| {
-                VmError::Trap(exceptions::Trap::error(Term::atom(
-                    arinsal_term::atoms::SYSTEM_LIMIT,
-                )))
-            })
+            .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
         }
         Some("min_unique_monotonic_integer" | "min_unique_integer") => {
             TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
                 .int_from_i128(-576_460_752_303_423_488)
-                .map_err(|_| {
-                    VmError::Trap(exceptions::Trap::error(Term::atom(
-                        arinsal_term::atoms::SYSTEM_LIMIT,
-                    )))
-                })
+                .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
         }
         // Port of erts/emulator/beam/erl_process.c:5538 (erts_debug_nbalance),
         // OTP-29.1.1.
@@ -2155,11 +2092,7 @@ pub(crate) fn internal_state_get(
                 .map_or(0, |scheduler| scheduler.balance_checks());
             TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
                 .int_from_i128(i128::from(checks))
-                .map_err(|_| {
-                    VmError::Trap(exceptions::Trap::error(Term::atom(
-                        arinsal_term::atoms::SYSTEM_LIMIT,
-                    )))
-                })
+                .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
         }
         Some("monitoring_nodes") => {
             let Some(runtime) = &process.runtime else {
@@ -2244,11 +2177,7 @@ pub(crate) fn internal_state_get(
                 Some(next) => {
                     TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
                         .int_from_i128(i128::from(next))
-                        .map_err(|_| {
-                            VmError::Trap(exceptions::Trap::error(Term::atom(
-                                arinsal_term::atoms::SYSTEM_LIMIT,
-                            )))
-                        })
+                        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
                 }
                 None => Ok(Term::atom(arinsal_term::atoms::FALSE)),
             }
@@ -2262,11 +2191,7 @@ pub(crate) fn internal_state_get(
                 Some(next) => {
                     TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
                         .int_from_i128(next as i128)
-                        .map_err(|_| {
-                            VmError::Trap(exceptions::Trap::error(Term::atom(
-                                arinsal_term::atoms::SYSTEM_LIMIT,
-                            )))
-                        })
+                        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
                 }
                 None => Ok(Term::atom(arinsal_term::atoms::FALSE)),
             }
@@ -2274,6 +2199,12 @@ pub(crate) fn internal_state_get(
         _ => Err(badarg()),
     }
 }
+
+/// The waiter of `erts_debug:set_internal_state(wait, _)`: the process `erts_suspend`ed in
+/// erts_debug_wait_completed, taken once by the scheduler that finishes the last round
+/// (`erts_resume(vproc, 0); erts_proc_dec_refc(vproc)`).
+type DebugWaiter =
+    std::sync::Arc<std::sync::Mutex<Option<arinsal_sched::SuspendedProcess<Process>>>>;
 
 /// One scheduler-wide round of `erts_debug:set_internal_state(wait, _)`.
 ///
@@ -2287,8 +2218,7 @@ pub(crate) fn internal_state_get(
 fn debug_wait_round(
     owner: &'static crate::process::Runtime,
     schedulers: usize,
-    pid: arinsal_sched::Pid,
-    completion: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    waiter: DebugWaiter,
     rounds_left: u32,
     drain_owned: bool,
     request: &mut dyn FnMut(Box<dyn Fn(usize) + Send + Sync>),
@@ -2305,64 +2235,38 @@ fn debug_wait_round(
         if remaining.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
         }
+        let Ok(scheduler) = owner.scheduler() else {
+            return;
+        };
         if drain_owned && retry.load(Ordering::Acquire) {
             debug_wait_round(
                 owner,
                 schedulers,
-                pid,
-                completion.clone(),
+                waiter.clone(),
                 rounds_left,
                 drain_owned,
-                &mut |work| {
-                    let Ok(scheduler) = owner.scheduler() else {
-                        return;
-                    };
-                    scheduler.erts_schedule_multi_misc_aux_work(work);
-                },
+                &mut |work| scheduler.erts_schedule_multi_misc_aux_work(work),
             );
             return;
         }
-        let runtime = owner;
-        let Ok(scheduler) = runtime.scheduler() else {
-            return;
-        };
         if rounds_left > 1 {
-            let next = scheduler.clone();
             debug_wait_round(
                 owner,
                 schedulers,
-                pid,
-                completion.clone(),
+                waiter.clone(),
                 rounds_left - 1,
                 drain_owned,
-                &mut |work| next.erts_schedule_multi_misc_aux_work(work),
+                &mut |work| scheduler.erts_schedule_multi_misc_aux_work(work),
             );
             return;
         }
-        completion.store(true, Ordering::Release);
-        runtime.debug_wait_active.store(false, Ordering::Release);
-        debug_wait_wake(scheduler.clone(), pid, completion.clone());
-    }));
-}
-
-/// Wake the waiter once its latch is set. A waiter that is not WAITING is runnable or
-/// running and re-checks the latch at the end of its slice; only the short window in which
-/// another scheduler is still parking it needs a retry, so the retry is bounded instead of
-/// spinning forever on the scheduler that has to run it.
-fn debug_wait_wake(
-    scheduler: std::sync::Arc<arinsal_sched::Scheduler<Process>>,
-    pid: arinsal_sched::Pid,
-    completion: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
-    for _ in 0..10_000 {
-        if std::sync::Arc::strong_count(&completion) <= 1
-            || !scheduler.lookup(pid)
-            || scheduler.wake(pid)
-        {
-            return;
+        // thr_debug_wait_completed: the count reached zero; the busy mark is released and the
+        // waiter resumed.
+        owner.debug_wait_active.store(false, Ordering::Release);
+        if let Some(suspended) = waiter.lock().unwrap().take() {
+            suspended.erts_resume();
         }
-        std::thread::yield_now();
-    }
+    }));
 }
 
 /// Port of erts/emulator/beam/erl_bif_info.c:5036-5500, OTP-29.1.1.
@@ -2436,10 +2340,13 @@ pub(crate) fn internal_state_set(
             return Ok(Term::atom(arinsal_term::atoms::TRUE));
         }
         crate::bif_traps::vbump_all_reds(process);
-        return Err(VmError::TrapExport(crate::ExportTrap::new(
+        let trap = crate::ExportTrap::new(
             crate::bif_table::trap_export(crate::bif_table::BIF_ERTS_DEBUG_SET_INTERNAL_STATE_2),
             vec![selector, value],
-        )));
+        );
+        let reg = crate::beam_common::erts_proc_sched_x_reg_array(process);
+        crate::natives::bif::erts_bif_prep_trap(process, reg, &trap);
+        return Err(VmError::Freason(arinsal_term::exc::TRAP));
     }
     if arg_name(selector).as_deref() == Some("wait") {
         let kind = arg_name(value).ok_or_else(badarg)?;
@@ -2457,34 +2364,21 @@ pub(crate) fn internal_state_set(
             arinsal_alloc::typed::drain_shared_deallocations();
         }
         let runtime = process.runtime.ok_or_else(badarg)?;
-        // Port of erts/emulator/beam/erl_process.c (erts_debug_wait_completed), OTP-29.1.1:
-        // erts yields and returns `ok` once, without re-running the BIF. A latch left by a
-        // finished wait therefore belongs to that earlier call, not to this one; reusing it
-        // made every second `wait` return at once (the BEAM JIT resumes after the call).
-        let pending_wait = process
-            .slice()
-            .and_then(|work| work.debug_wait_completion.clone());
-        if let Some(completion) = pending_wait {
-            if !completion.load(Ordering::Acquire) {
-                // ERTS_BIF_YIELD_RETURN (bif.h): ERTS_VBUMP_ALL_REDS.
-                crate::bif_traps::vbump_all_reds(process);
-                return Ok(Term::atom(arinsal_term::atoms::OK));
-            }
-            process.slice_mut().debug_wait_completion = None;
-        }
-        // Port of erts/emulator/beam/erl_process.c:2499 (erts_debug_wait_completed): only one
-        // process at a time can wait.
+        // Port of erts/emulator/beam/erl_process.c:2499 (erts_debug_wait_completed),
+        // OTP-29.1.1: only one process at a time can wait (the cmpxchg on
+        // `debug_wait_completed_count`); the caller is suspended here (`erts_suspend(c_p,
+        // ERTS_PROC_LOCK_MAIN, NULL)` plus the refc the resume drops) and returns `ok`, and
+        // schedule_out_process leaves the suspended process out of the run queue until the
+        // last round resumes it.
         if runtime
             .debug_wait_active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Err(VmError::Trap(exceptions::Trap::error(Term::atom(
-                arinsal_term::atoms::SYSTEM_LIMIT,
-            ))));
+            return Err(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
         }
-        let completion = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        process.slice_mut().debug_wait_completion = Some(completion.clone());
+        let waiter: DebugWaiter =
+            std::sync::Arc::new(std::sync::Mutex::new(Some(ctx.erts_suspend(process))));
         let rounds = if kind == "aux_work" || drain_owned {
             1
         } else {
@@ -2493,8 +2387,7 @@ pub(crate) fn internal_state_set(
         debug_wait_round(
             runtime,
             ctx.scheduler_count(),
-            ctx.pid(),
-            completion,
+            waiter,
             rounds,
             drain_owned,
             &mut |work| ctx.erts_schedule_multi_misc_aux_work(work),
@@ -2540,9 +2433,7 @@ pub(crate) fn internal_state_set(
                 return Err(badarg());
             };
             if process.runtime.is_none() {
-                return Err(VmError::Trap(exceptions::Trap::error(Term::atom(
-                    arinsal_term::atoms::SYSTEM_LIMIT,
-                ))));
+                return Err(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
             }
             // Port of erts/emulator/beam/erl_bif_info.c:4976-4996,5402-5412, OTP-29.1.1: a
             // timer callback that starts a zero timer callback from within a timer callback.
@@ -2560,11 +2451,7 @@ pub(crate) fn internal_state_set(
                     );
                 }),
             )
-            .map_err(|_| {
-                VmError::Trap(exceptions::Trap::error(Term::atom(
-                    arinsal_term::atoms::SYSTEM_LIMIT,
-                )))
-            })?;
+            .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
             return Ok(Term::atom(arinsal_term::atoms::OK));
         }
         Some("next_pid") | Some("next_port") => {
@@ -2587,11 +2474,7 @@ pub(crate) fn internal_state_set(
                 Some(result) => {
                     TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
                         .int_from_i128(result)
-                        .map_err(|_| {
-                            VmError::Trap(exceptions::Trap::error(Term::atom(
-                                arinsal_term::atoms::SYSTEM_LIMIT,
-                            )))
-                        })
+                        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
                 }
                 None => Ok(Term::atom(arinsal_term::atoms::FALSE)),
             };
@@ -2828,11 +2711,8 @@ pub(crate) fn internal_state_set(
             let left = process.heap.words_left();
             if left > 1 {
                 let filler = BigInt::from(1_u8) << ((left - 2) * 64);
-                from_owned(&OwnedTerm::BigInt(filler), &mut process.heap).map_err(|_| {
-                    VmError::Trap(exceptions::Trap::error(Term::atom(
-                        arinsal_term::atoms::SYSTEM_LIMIT,
-                    )))
-                })?;
+                from_owned(&OwnedTerm::BigInt(filler), &mut process.heap)
+                    .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
             }
             if fill_fullsweep {
                 process.heap.set_fullsweep_after(0);
@@ -2844,11 +2724,7 @@ pub(crate) fn internal_state_set(
                 value,
                 &mut arinsal_term::FragmentAlloc::new(&mut process.heap),
             )
-            .map_err(|_| {
-                VmError::Trap(exceptions::Trap::error(Term::atom(
-                    arinsal_term::atoms::SYSTEM_LIMIT,
-                )))
-            });
+            .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
         }
         Some("make") if value == Term::atom(arinsal_term::atoms::MAGIC_REF) => {
             // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_get_internal_state):
@@ -2861,18 +2737,10 @@ pub(crate) fn internal_state_set(
             let address = arinsal_term::MagicBin::as_ptr(&owner) as usize;
             let reference = TermBuilder::new(&mut process.heap)
                 .magic_ref(owner)
-                .map_err(|_| {
-                    VmError::Trap(exceptions::Trap::error(Term::atom(
-                        arinsal_term::atoms::SYSTEM_LIMIT,
-                    )))
-                })?;
+                .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
             let address = TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
                 .int_from_i128(address as i128)
-                .map_err(|_| {
-                    VmError::Trap(exceptions::Trap::error(Term::atom(
-                        arinsal_term::atoms::SYSTEM_LIMIT,
-                    )))
-                })?;
+                .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
             return tuple(process, &[reference, address]);
         }
         Some("binary") => {
@@ -2889,11 +2757,7 @@ pub(crate) fn internal_state_set(
             bytes.resize(size, 0);
             return TermBuilder::new(&mut arinsal_bifs::ProcessHeapHandle(&mut process.heap))
                 .binary(&bytes)
-                .map_err(|_| {
-                    VmError::Trap(exceptions::Trap::error(Term::atom(
-                        arinsal_term::atoms::SYSTEM_LIMIT,
-                    )))
-                });
+                .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
         }
         Some("node_tab_delayed_delete") => {
             let Some(timeout) = to_owned(value).ok().and_then(|term| owned_signed(&term)) else {
@@ -3012,11 +2876,7 @@ pub(crate) fn system_monitor_get(process: &mut Process, session: Term) -> Result
         &owned,
         &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
     )
-    .map_err(|_| {
-        VmError::Trap(exceptions::Trap::error(Term::atom(
-            arinsal_term::atoms::SYSTEM_LIMIT,
-        )))
-    })
+    .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
 }
 
 pub(crate) fn monitor_options_for_trace_info(
@@ -3183,11 +3043,7 @@ pub(crate) fn system_monitor_set(process: &mut Process, args: &[Term]) -> Result
                     ]),
                     &mut arinsal_bifs::ProcessHeapHandle(&mut process.heap),
                 )
-                .map_err(|_| {
-                    VmError::Trap(exceptions::Trap::error(Term::atom(
-                        arinsal_term::atoms::SYSTEM_LIMIT,
-                    )))
-                })?,
+                .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?,
                 None => Term::atom(arinsal_term::atoms::UNDEFINED),
             };
             if args[1] == Term::atom(arinsal_term::atoms::UNDEFINED) || entries.is_empty() {

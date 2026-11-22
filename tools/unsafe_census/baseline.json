@@ -6,7 +6,7 @@
     "args": 0,
     "arith": 0,
     "beam": 0,
-    "beamasm": 235,
+    "beamasm": 237,
     "beamjit": 2,
     "beamops": 0,
     "bifs": 5,
@@ -33,7 +33,7 @@
     "sched": 278,
     "spec": 0,
     "term": 419,
-    "vm": 587,
+    "vm": 577,
     "x64": 15,
     "drv": 93
   }

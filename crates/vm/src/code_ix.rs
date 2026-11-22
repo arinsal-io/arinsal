@@ -540,6 +540,8 @@ impl CodeIndexes {
         self.commit_indexes();
         // The oldest code index is only read again once staging copies into it.
         self.store_slot(self.staging(), tables);
+        // code_ix.c:169: tracer callbacks resolve again from the new current instance.
+        crate::natives::nif::invalidate_tracer_callbacks();
     }
 
     /// Changes the active tables in place under the code modification permission, the way

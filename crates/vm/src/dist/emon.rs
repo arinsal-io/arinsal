@@ -73,20 +73,17 @@ pub(super) fn incoming_monitor(
             ProcessMonitor::release_both(origin, target);
             return Ok(());
         }
-        let shared = target.into_shared();
-        let kept = shared.clone();
-        let signal = Signal::Monitor {
-            reference: id,
-            shared,
+        let signal = Signal::Monitor { half: target };
+        let target = match runtime.scheduler()?.signal(proxy, pid, signal) {
+            Ok(()) => return Ok(()),
+            Err(error) => match error.into_parts().1 {
+                Signal::Monitor { half } => half,
+                _ => unreachable!("a rejected monitor send returns its monitor half"),
+            },
         };
-        if runtime.scheduler()?.signal(proxy, pid, signal).is_ok() {
-            return Ok(());
-        }
         // Failed to send to the local process: take the origin half back out of the
         // connection (`erts_monitor_dist_delete(&mdp->origin)`) and release it.
-        if let Some(target) = crate::proc_create::ProcessMonitorData::take_half(kept, true)
-            && let Some(origin) = mld.monitor_delete_other(&target)
-        {
+        if let Some(origin) = mld.monitor_delete_other(&target) {
             ProcessMonitor::release_both(origin, target);
         }
     }
@@ -124,11 +121,9 @@ pub(super) fn incoming_demonitor(
         if let Some(origin) = mld.name_monitor_remove::<_, _, _>(id) {
             let origin: ProcessMonitor = origin;
             let to = Pid::from_data(origin.view().other());
-            let _ = runtime.scheduler()?.signal(
-                proxy,
-                to,
-                Signal::DemonitorOrigin(origin.into_shared()),
-            );
+            let _ = runtime
+                .scheduler()?
+                .signal(proxy, to, Signal::DemonitorOrigin(origin));
         }
     } else {
         return Err(badarg());
@@ -248,7 +243,7 @@ pub(super) fn monitors_connection_down(
             send_monitor_down_noconnection(scheduler, to, reference);
             continue;
         }
-        let _ = scheduler.signal(to, to, Signal::DemonitorOrigin(monitor.into_shared()));
+        let _ = scheduler.signal(to, to, Signal::DemonitorOrigin(monitor));
     }
     for monitor in mld.take_pend_spawn_exit::<_, _, _>() {
         dist_pend_spawn_exit_connection_down(monitor);

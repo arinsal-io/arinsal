@@ -2448,9 +2448,14 @@ pub(crate) fn process_info_call(
                 vec![reference],
             )))
         }
-        Err(arinsal_sched::Error::NoProcess) => Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
-        Err(arinsal_sched::Error::Capacity) => Err(VmError::Trap(crate::exceptions::Trap::error(
-            Term::atom(arinsal_term::atoms::SYSTEM_LIMIT),
+        Err(error) if error.error() == arinsal_sched::Error::NoProcess => {
+            Ok(Term::atom(arinsal_term::atoms::UNDEFINED))
+        }
+        Err(error) if error.error() == arinsal_sched::Error::Capacity => Err(VmError::Trap(
+            crate::exceptions::Trap::error(Term::atom(arinsal_term::atoms::SYSTEM_LIMIT)),
+        )),
+        Err(error) => Err(VmError::Unsupported(format!(
+            "process_info request: {error}"
         ))),
     }
 }
@@ -2780,7 +2785,9 @@ pub(crate) fn group_leader_3(
         // `!res`: destroy_sig_group_leader. A target that is gone (no longer in the process
         // table) gets no signal and the caller no reply; an exiting target answers `badarg`
         // from its exit handling (erts_proc_exit_handle_signal, ERTS_SIG_Q_OP_GROUP_LEADER).
-        Err(arinsal_sched::Error::NoProcess) => Ok(Term::atom(arinsal_term::atoms::OK)),
+        Err(error) if error.error() == arinsal_sched::Error::NoProcess => {
+            Ok(Term::atom(arinsal_term::atoms::OK))
+        }
         Err(error) => Err(VmError::Unsupported(format!(
             "group_leader request: {error}"
         ))),

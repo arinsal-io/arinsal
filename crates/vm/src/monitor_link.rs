@@ -29,6 +29,8 @@ use std::mem::offset_of;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 
+mod raw;
+
 type NodePtr = NonNull<MonLnkNode>;
 
 /// Monitor and link node types (`ERTS_MON_TYPE_*`, `ERTS_LNK_TYPE_*`).
@@ -988,6 +990,8 @@ pub(crate) trait HalfSignal<I, O>: Sized {
     fn from_half(
         data: arinsal_alloc::typed::FixAllocArc<MonitorData<I, O, Self>>,
         target: bool,
+        from: arinsal_sched::Pid,
+        down: bool,
     ) -> Self;
 
     /// Value made when a link allocation's lazy signal header is materialised for disposal.
@@ -1211,40 +1215,72 @@ impl<I, O, S> MonitorData<I, O, S> {
         self.target_list.store(id, AtomicOrdering::Relaxed);
     }
 
-    /// The reference of the monitor in transit.
-    pub(crate) fn reference(&self) -> u64 {
-        self.reference
-    }
-
-    /// The pid (data) that originates the monitor: the `other` of the target half.
+    /// The originating pid in the target half, until it becomes a monitor-down signal.
     pub(crate) fn origin_id(&self) -> u64 {
         // SAFETY: `other` is written when the halves are created and never changes.
         unsafe { (*self.target.get()).other }
     }
 
-    /// The queue node of a half in transit: the half itself, queued as its signal (erts
-    /// queues the `ErtsMonitor` node, erl_proc_sig_queue.c, erts_proc_sig_send_monitor and
-    /// erts_proc_sig_send_demonitor), so it allocates nothing. The signal value is made from the
-    /// half when the node is taken out of its queue. Gives the data back when the half is
-    /// already queued. `meta` is what the delivery path reads before the signal exists.
+    /// Queue the monitor half itself as its signal node, as `erts_proc_sig_send_monitor` and
+    /// `erts_proc_sig_send_demonitor` do. `meta` supplies the sender read before materialisation.
     pub(crate) fn half_signal(
-        this: arinsal_alloc::typed::FixAllocArc<Self>,
-        target: bool,
+        this: Monitor<I, O, S>,
         meta: u64,
-    ) -> Result<arinsal_term::message::OwnedSignal<S>, arinsal_alloc::typed::FixAllocArc<Self>>
+    ) -> Result<arinsal_term::message::OwnedSignal<S>, Monitor<I, O, S>>
     where
         S: HalfSignal<I, O>,
     {
-        let bit = if target { TARGET_QUEUED } else { ORIGIN_QUEUED };
-        if this.held.fetch_or(bit, AtomicOrdering::Relaxed) & bit != 0 {
+        Self::half_signal_with_meta(this, meta, None)
+    }
+
+    /// Queue the target half as the immediate `noproc` monitor-down signal.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down), OTP-29.1.1.
+    pub(crate) fn half_down_signal(
+        this: Monitor<I, O, S>,
+        meta: u64,
+        reason: u64,
+    ) -> Result<arinsal_term::message::OwnedSignal<S>, Monitor<I, O, S>>
+    where
+        S: HalfSignal<I, O>,
+    {
+        if !this.view().is_target() {
             return Err(this);
         }
-        let header = Self::node_of(this.as_ptr(), target).cast::<u8>();
-        // The signal owns this reference until `materialise` takes it back.
-        let _ = this.into_raw();
-        // A half given up for transit has no handle, so its container links, which are the
-        // first words of the node, are unused until `materialise` resets them; `bit` keeps a
-        // second signal from using them meanwhile.
+        Self::half_signal_with_meta(this, meta | arinsal_sched::LAZY_MONITOR_DOWN, Some(reason))
+    }
+
+    fn half_signal_with_meta(
+        this: Monitor<I, O, S>,
+        meta: u64,
+        down_reason: Option<u64>,
+    ) -> Result<arinsal_term::message::OwnedSignal<S>, Monitor<I, O, S>>
+    where
+        S: HalfSignal<I, O>,
+    {
+        let target = this.view().is_target();
+        let bit = if target { TARGET_QUEUED } else { ORIGIN_QUEUED };
+        let held = if target { TARGET_HELD } else { ORIGIN_HELD };
+        let mut current = this._data.held.load(AtomicOrdering::Relaxed);
+        loop {
+            if current & held == 0 || current & bit != 0 {
+                return Err(this);
+            }
+            match this._data.held.compare_exchange_weak(
+                current,
+                (current & !held) | bit,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        if let Some(reason) = down_reason {
+            raw::set_other(this.node, reason);
+        }
+        let Monitor { node, _data } = this;
+        let header = node.cast::<u8>();
+        let _ = _data.into_raw();
         Ok(arinsal_term::message::OwnedSignal::lazy(
             header,
             meta,
@@ -1252,11 +1288,23 @@ impl<I, O, S> MonitorData<I, O, S> {
         ))
     }
 
+    /// Rebuild the specific half owned by a signal that was taken from its queue.
+    pub(crate) fn from_signal(
+        data: arinsal_alloc::typed::FixAllocArc<Self>,
+        target: bool,
+    ) -> Monitor<I, O, S> {
+        Monitor {
+            node: Self::node_of(data.as_ptr(), target),
+            _data: data,
+        }
+    }
+
     /// The signal of a half queued by [`MonitorData::half_signal`], made when it is taken out.
     ///
     /// # Safety
     ///
     /// `header` is the node of a half queued by `half_signal` for this data type, not used again.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming), OTP-29.1.1.
     unsafe fn materialise(header: NonNull<u8>) -> S
     where
         S: HalfSignal<I, O>,
@@ -1265,10 +1313,12 @@ impl<I, O, S> MonitorData<I, O, S> {
         // SAFETY: the node is the half's, in a live `MonitorData` that the signal's reference
         // keeps; `offset` points back to its start. The container links are reset to the state
         // a fresh half has, as the queue header overlaid them.
-        let (link_signal, data, target) = unsafe {
+        let (link_signal, data, target, from, down) = unsafe {
             let marker = header.cast::<usize>().as_ptr().add(1).read();
-            if marker as u64 & arinsal_sched::LAZY_LINK != 0 {
-                (true, None, false)
+            let meta = marker as u64;
+            let down = arinsal_sched::is_lazy_monitor_down_meta(meta);
+            if meta & arinsal_sched::LAZY_LINK != 0 && !down {
+                (true, None, false, arinsal_sched::Pid::from_data(0), false)
             } else {
                 let offset = usize::from((*node.as_ptr()).offset);
                 let target = (*node.as_ptr()).flags & node_flag::TARGET != 0;
@@ -1280,10 +1330,17 @@ impl<I, O, S> MonitorData<I, O, S> {
                     },
                 };
                 let data = NonNull::new_unchecked(header.as_ptr().sub(offset).cast::<Self>());
+                let from = arinsal_sched::Pid::from_data(
+                    meta & !(arinsal_sched::LAZY_MONITOR
+                        | arinsal_sched::LAZY_LINK
+                        | arinsal_sched::LAZY_UNLINK),
+                );
                 (
                     false,
                     Some(arinsal_alloc::typed::FixAllocArc::from_raw(data)),
                     target,
+                    from,
+                    down,
                 )
             }
         };
@@ -1291,9 +1348,14 @@ impl<I, O, S> MonitorData<I, O, S> {
             return S::from_link_signal(header);
         }
         let data = data.expect("monitor signal has monitor data");
-        let bit = if target { TARGET_QUEUED } else { ORIGIN_QUEUED };
-        data.held.fetch_and(!bit, AtomicOrdering::Relaxed);
-        S::from_half(data, target)
+        let (queued, held) = if target {
+            (TARGET_QUEUED, TARGET_HELD)
+        } else {
+            (ORIGIN_QUEUED, ORIGIN_HELD)
+        };
+        let old = data.held.fetch_xor(queued | held, AtomicOrdering::Relaxed);
+        debug_assert_eq!(old & (queued | held), queued);
+        S::from_half(data, target, from, down)
     }
 
     /// Queue a local link allocation using the monitor half's existing lazy-node materialiser.
@@ -1313,6 +1375,9 @@ impl<I, O, S> MonitorData<I, O, S> {
         S: HalfSignal<I, O>,
     {
         let meta = signal.lazy_meta()?;
+        if arinsal_sched::is_lazy_monitor_down_meta(meta) {
+            return None;
+        }
         let target = meta & arinsal_sched::LAZY_MONITOR != 0;
         let header = signal.into_raw().cast::<u8>();
         let node = header.cast::<MonLnkNode>();
@@ -1375,7 +1440,7 @@ impl<I, O, S> arinsal_alloc::typed::FixAllocRefCount for MonitorData<I, O, S> {
 }
 
 /// One half of a monitor, owned by the process that holds it (`ErtsMonitor`).
-pub(crate) struct Monitor<I, O, S = ()> {
+pub struct Monitor<I, O, S = ()> {
     node: NodePtr,
     _data: arinsal_alloc::typed::FixAllocArc<MonitorData<I, O, S>>,
 }
@@ -1536,6 +1601,11 @@ impl<I, O, S> Monitor<I, O, S> {
         }
     }
 
+    /// The origin pid stored in the target node, used to validate its signal sender.
+    pub(crate) fn origin_id(&self) -> u64 {
+        MonitorData::<I, O, S>::from_node(self.node).origin_id()
+    }
+
     /// `mon->flags |= flags` on this half only, as `mdp->origin.flags |= monitor_oflags` of a
     /// pending spawn request (dist.c erts_internal_dist_spawn_request_4).
     pub(crate) fn add_flags(&mut self, flags: u32) {
@@ -1564,14 +1634,6 @@ impl<I, O, S> Monitor<I, O, S> {
     /// Whether `self` and `other` are the two halves of one monitor.
     pub(crate) fn is_other_half_of(&self, other: &Self) -> bool {
         self.node != other.node && node_to_main(self.node) == node_to_main(other.node)
-    }
-
-    /// Give the half up for transit as a signal; [`MonitorData::take_half`] turns it back.
-    pub(crate) fn into_shared(self) -> arinsal_alloc::typed::FixAllocArc<MonitorData<I, O, S>> {
-        let target = self.view().is_target();
-        let bit = if target { TARGET_HELD } else { ORIGIN_HELD };
-        self._data.held.fetch_and(!bit, AtomicOrdering::Relaxed);
-        self._data
     }
 
     /// Releases both halves after a local demonitor removed each from its owning table.
@@ -2429,7 +2491,7 @@ impl<'a> LinkRef<'a> {
     /// The local pid of an external link (`ld.dist.other.item`).
     pub(crate) fn external_local(self) -> Option<u64> {
         // SAFETY: as in `external_pid`.
-        elink_of(self.node).map(|elink| unsafe { elink.as_ref() }.dist_half.other)
+        elink_of(self.node).map(|elink| unsafe { elink.as_ref().dist_half.other })
     }
 
     /// `elnk->dist`: the connection or dead-dist record of an external link.
@@ -2561,6 +2623,25 @@ impl MonLnkTree<Link> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    impl HalfSignal<u32, u32> for () {
+        fn from_half(
+            data: arinsal_alloc::typed::FixAllocArc<MonitorData<u32, u32, Self>>,
+            target: bool,
+            _: arinsal_sched::Pid,
+            _: bool,
+        ) -> Self {
+            drop(MonitorData::from_signal(data, target));
+        }
+
+        fn from_link_signal(_: NonNull<u8>) -> Self {
+            unreachable!("monitor tests do not materialize link signals")
+        }
+
+        fn from_unlink_signal(_: arinsal_sched::Pid, _: u64, _: bool) -> Self {
+            unreachable!("monitor tests do not materialize unlink signals")
+        }
+    }
 
     type TestMonitor = Monitor<u32, u32>;
 
@@ -2940,16 +3021,22 @@ mod tests {
             7,
             0,
         );
-        let shared = target.into_shared();
-        let copy = shared.clone();
-        let target = MonitorData::take_half(shared, true).expect("target half");
-        assert!(MonitorData::take_half(copy, true).is_none());
+        let signal = MonitorData::half_signal(
+            target,
+            arinsal_sched::lazy_meta(arinsal_sched::Pid::new(1, 0), true),
+        )
+        .unwrap_or_else(|_| panic!("target signal"));
+        let target = MonitorData::take_signal_half(signal).expect("target half");
         assert!(target.is_other_half_of(&origin));
-        let shared = origin.into_shared();
-        assert_eq!(shared.reference(), 5);
+        let signal = MonitorData::half_signal(
+            origin,
+            arinsal_sched::lazy_meta(arinsal_sched::Pid::new(1, 0), false),
+        )
+        .unwrap_or_else(|_| panic!("origin signal"));
+        let origin = MonitorData::take_signal_half(signal).expect("origin half");
+        similar_asserts::assert_eq!(origin.view().reference(), 5);
         drop(target);
-        let origin = MonitorData::take_half(shared, false).expect("origin half");
-        assert_eq!(*origin.view().info(), 7);
+        similar_asserts::assert_eq!(*origin.view().info(), 7);
     }
 
     #[test]

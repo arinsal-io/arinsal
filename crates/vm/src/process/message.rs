@@ -541,6 +541,12 @@ impl Message {
 
 impl arinsal_sched::SignalMessage for Message {
     type MonitorData = crate::proc_create::ProcessMonitorData;
+    type MonitorHalf = crate::proc_create::ProcessMonitor;
+
+    fn monitor_reference(half: &Self::MonitorHalf) -> u64 {
+        half.view().reference()
+    }
+
     fn is_altact_msg(&self) -> bool {
         self.priority || self.alias != 0
     }
@@ -576,43 +582,51 @@ impl arinsal_sched::SignalMessage for Message {
                 Event<Message>,
             >(from, id, true);
         }
-        // A half stands for the signal only when the signal is what the half says: sent by the
-        // origin, with the monitor's own reference.
         match signal {
-            arinsal_sched::Signal::Monitor { reference, shared }
-                if shared.origin_id() == from.data() && shared.reference() == reference =>
-            {
-                match ProcessMonitorData::half_signal(
-                    shared,
-                    true,
+            arinsal_sched::Signal::MonitorDownHalf { half } => {
+                match ProcessMonitorData::half_down_signal(
+                    half,
                     arinsal_sched::lazy_meta(from, true),
+                    Term::atom(arinsal_term::atoms::NOPROC).word(),
                 ) {
                     Ok(node) => node,
-                    Err(shared) => arinsal_sched::OwnedSignal::new(Event {
+                    Err(half) => arinsal_sched::OwnedSignal::new(Event {
                         from,
-                        payload: Payload::Signal(arinsal_sched::Signal::Monitor {
-                            reference,
-                            shared,
-                        }),
+                        payload: Payload::Signal(arinsal_sched::Signal::MonitorDownHalf { half }),
                     }),
                 }
             }
-            arinsal_sched::Signal::DemonitorOrigin(shared) => {
-                let shared = if shared.origin_id() == from.data() {
+            arinsal_sched::Signal::Monitor { half }
+                if half.view().is_target() && half.origin_id() == from.data() =>
+            {
+                match ProcessMonitorData::half_signal(half, arinsal_sched::lazy_meta(from, true)) {
+                    Ok(node) => node,
+                    Err(half) => arinsal_sched::OwnedSignal::new(Event {
+                        from,
+                        payload: Payload::Signal(arinsal_sched::Signal::Monitor { half }),
+                    }),
+                }
+            }
+            arinsal_sched::Signal::DemonitorOrigin(half) => {
+                if !half.view().is_target() && half.origin_id() == from.data() {
                     match ProcessMonitorData::half_signal(
-                        shared,
-                        false,
+                        half,
                         arinsal_sched::lazy_meta(from, false),
                     ) {
                         Ok(node) => return node,
-                        Err(shared) => shared,
+                        Err(half) => {
+                            return arinsal_sched::OwnedSignal::new(Event {
+                                from,
+                                payload: Payload::Signal(arinsal_sched::Signal::DemonitorOrigin(
+                                    half,
+                                )),
+                            });
+                        }
                     }
-                } else {
-                    shared
-                };
+                }
                 arinsal_sched::OwnedSignal::new(Event {
                     from,
-                    payload: Payload::Signal(arinsal_sched::Signal::DemonitorOrigin(shared)),
+                    payload: Payload::Signal(arinsal_sched::Signal::DemonitorOrigin(half)),
                 })
             }
             signal => arinsal_sched::OwnedSignal::new(Event {
@@ -632,15 +646,16 @@ impl
     fn from_half(
         data: arinsal_alloc::typed::FixAllocArc<crate::proc_create::ProcessMonitorData>,
         target: bool,
+        from: Pid,
+        down: bool,
     ) -> Self {
-        let from = Pid::from_data(data.origin_id());
-        let signal = if target {
-            arinsal_sched::Signal::Monitor {
-                reference: data.reference(),
-                shared: data,
-            }
+        let half = crate::proc_create::ProcessMonitorData::from_signal(data, target);
+        let signal = if down {
+            arinsal_sched::Signal::MonitorDownHalf { half }
+        } else if target {
+            arinsal_sched::Signal::Monitor { half }
         } else {
-            arinsal_sched::Signal::DemonitorOrigin(data)
+            arinsal_sched::Signal::DemonitorOrigin(half)
         };
         Event {
             from,

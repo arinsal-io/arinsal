@@ -120,6 +120,18 @@ const KINDS: [(i64, &str); 11] = [
 
 #[test]
 fn self_send_matches_otp() {
+    run_kinds(&KINDS);
+}
+
+/// An off-heap queue receives every self-sent message as a combined fragment, so the
+/// collection `remove_message` asks for (ERTS_IS_GC_DESIRED_INTERNAL on the HTOP/E the
+/// generated code passes) decides how many fragments are still in `mbuf_sz` at the end.
+#[test]
+fn self_send_off_heap_queue_matches_otp() {
+    run_kinds(&[(6, "off-heap queue")]);
+}
+
+fn run_kinds(kinds: &[(i64, &str)]) {
     let reference = RefErl::start().expect("start OTP 29.1.1");
     let beam = reference
         .compile_named(MODULE, SOURCE, &[])
@@ -136,7 +148,7 @@ fn self_send_matches_otp() {
     vm.eval_scheduled(MODULE, "run", &[warm_up], 1)
         .expect("Arinsal seq trace warm-up");
 
-    for (kind, name) in KINDS {
+    for &(kind, name) in kinds {
         let expected = match reference.call(MODULE, "run", &[OwnedTerm::Int(kind)]) {
             CallResult::Ok(term) => term,
             other => panic!("OTP {name} failed: {other:?}"),

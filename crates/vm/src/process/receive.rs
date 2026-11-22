@@ -232,8 +232,7 @@ impl Process {
                 Some(crate::proc_create::OriginMonitor::Process(_)) => {
                     let origin = entry.expect("origin half of the entry");
                     let target = Pid::from_data(origin.view().other());
-                    let shared = origin.into_shared();
-                    let _ = ctx.signal(target, arinsal_sched::Signal::DemonitorOrigin(shared));
+                    let _ = ctx.signal(target, arinsal_sched::Signal::DemonitorOrigin(origin));
                 }
                 Some(crate::proc_create::OriginMonitor::Port {
                     port_id: Some(port_id),

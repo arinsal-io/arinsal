@@ -17,6 +17,14 @@ pub(crate) static LOAD_NIF_MFA: ErtsCodeMfa = ErtsCodeMfa {
     arity: 2,
 };
 
+/// `erlang:call_on_load_function/1`, raised when the module has no on_load code.
+// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:1013 (emit_i_call_on_load_function), OTP-29.1.1.
+pub(crate) static CALL_ON_LOAD_MFA: ErtsCodeMfa = ErtsCodeMfa {
+    module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG).word(),
+    function: arinsal_term::Term::atom(arinsal_term::atoms::CALL_ON_LOAD_FUNCTION).word(),
+    arity: 1,
+};
+
 /// Static BIF descriptor stored by `emit_int_div_rem_body_shared` before calling its helper.
 // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:740-875, OTP-29.1.1.
 pub static ERLANG_DIV_MFA: ErtsCodeMfa = ErtsCodeMfa {
@@ -252,6 +260,28 @@ impl BeamModuleAssembler {
         self.code.adr(Gpr::x(2), entry)?;
         self.fragment_branch(self.yield_fragments.context_switch)?;
         self.code.bind(next)?;
+        Ok(())
+    }
+
+    /// `erlang:call_on_load_function/1` as an instruction: calls the on_load code of the module
+    /// in XREG0, or raises `badarg` with the BIF's MFA when it has none.
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:1010-1031 (emit_i_call_on_load_function),
+    // OTP-29.1.1.
+    pub fn emit_i_call_on_load_function(&mut self) -> Result<(), ModuleError> {
+        let current = self.code.new_label();
+        let next = self.code.new_label();
+        self.code.bind(current)?;
+        self.code.emit(|e| e.mov_reg(Gpr::x(1), Gpr::x(25)))?;
+        // The first X register must be preserved for the error path.
+        emit_enter_runtime(&mut self.code, 1, Update::NONE)?;
+        self.code.emit(|e| e.mov_reg(Gpr::x(0), Gpr::x(21)))?;
+        self.fragment_call(addr(crate::arm::rt::get_on_load_address as *const ()))?;
+        emit_leave_runtime(&mut self.code, 1, Update::NONE)?;
+        self.code.cbnz(Gpr::x(0), next)?;
+        self.emit_raise_exception(current, &CALL_ON_LOAD_MFA)?;
+        self.code.bind(next)?;
+        // erlang_call(ARG1).
+        self.code.emit(|e| e.blr(Gpr::x(0)))?;
         Ok(())
     }
 

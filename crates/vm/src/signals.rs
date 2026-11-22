@@ -947,6 +947,12 @@ impl SysTaskQueues {
         self.sys.iter().all(VecDeque::is_empty)
     }
 
+    /// The priority of the highest non-empty queue (lowest set bit of `qmask`).
+    pub(crate) fn highest_priority(&self) -> Option<Priority> {
+        let index = self.sys.iter().position(|queue| !queue.is_empty())?;
+        Some(SYS_PRIORITIES[index])
+    }
+
     /// Port of erts/emulator/beam/erl_process.c:11758 (save_gc_task), OTP-29.1.1: the task
     /// joins the delayed queue of its priority.
     fn save_gc_task(&mut self, index: usize, task: Pending) {
@@ -1009,6 +1015,14 @@ fn sys_task_signal(index: usize, task: Option<Pending>) -> Signal<Message> {
         },
     )))
 }
+
+/// The priority of system task queue `index` (`sys_task_qs->q[prio]`).
+const SYS_PRIORITIES: [Priority; 4] = [
+    Priority::Max,
+    Priority::High,
+    Priority::Normal,
+    Priority::Low,
+];
 
 pub(crate) fn sys_index(priority: Priority) -> usize {
     match priority {
@@ -1131,6 +1145,11 @@ pub(crate) fn handle_sys_task(
         .expect("system task signal carries its task");
     if let Some(task) = signal.task.lock().unwrap().take() {
         process.cold_mut().sys_tasks.sys[signal.index].push_back(task);
+        // Port of erts/emulator/beam/erl_process.c:7221 (schedule_process_sys_task ->
+        // active_sys_enqueue), OTP-29.1.1: queuing the task sets `ERTS_PSFLG_SYS_TASKS |
+        // ERTS_PSFLG_ACTIVE_SYS` at once; schedule_out_process never clears ACTIVE_SYS while
+        // SYS_TASKS is set, so the process reaches the scheduling point that runs it.
+        ctx.set_active_sys(SYS_PRIORITIES[signal.index]);
     }
     // Port of erts/emulator/beam/erl_process.c:10368 (erts_schedule runs
     // execute_sys_tasks only while the process is scheduled in and not executing),
@@ -1143,13 +1162,6 @@ pub(crate) fn handle_sys_task(
         .is_some_and(|cold| cold.sys_task_point);
     if at_point {
         return Ok(());
-    }
-    if process
-        .cold
-        .as_ref()
-        .is_some_and(|cold| !cold.sys_tasks.is_empty())
-    {
-        process.slice_mut().sys_tasks_deferred = true;
     }
     // Port of erts/emulator/beam/erl_process.c:11255 (dispatch_system_task),
     // OTP-29.1.1: check_process_code of a process executing dirty is run by the dirty
@@ -1276,7 +1288,6 @@ pub(crate) fn execute_sys_tasks(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
 ) -> Result<(), VmError> {
-    process.slice_mut().sys_tasks_deferred = false;
     loop {
         let pending = process
             .cold
@@ -1298,45 +1309,6 @@ fn clear_sys_task_priority_if_idle(process: &Process, ctx: &RunCtx<'_, crate::Pr
     {
         ctx.clear_sys_task_priority();
     }
-}
-
-/// Wakes the process again for system tasks deferred during this slice, so that it reaches a
-/// scheduling point that runs them (erts keeps ERTS_PSFLG_ACTIVE_SYS set).
-#[inline(always)]
-pub(crate) fn reschedule_deferred_sys_tasks(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-) -> Result<(), VmError> {
-    if process.slice().is_some_and(|work| work.sys_tasks_deferred) {
-        return wake_for_deferred_sys_tasks(process, ctx);
-    }
-    Ok(())
-}
-
-#[inline(never)]
-fn wake_for_deferred_sys_tasks(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-) -> Result<(), VmError> {
-    let Some(index) = process.cold.as_ref().and_then(|cold| {
-        cold.sys_tasks
-            .sys
-            .iter()
-            .position(|queue| !queue.is_empty())
-    }) else {
-        process.slice_mut().sys_tasks_deferred = false;
-        return Ok(());
-    };
-    let priority = [
-        Priority::Max,
-        Priority::High,
-        Priority::Normal,
-        Priority::Low,
-    ][index];
-    // Port of erts/emulator/beam/erl_process.c:7028 (ERTS_PSFLG_ACTIVE_SYS): the process stays
-    // active at the task's priority until `execute_sys_tasks` has run the queues.
-    ctx.set_active_sys(priority);
-    Ok(())
 }
 
 /// Run a queued request and send its reply.
@@ -1692,6 +1664,27 @@ pub(crate) fn send_noproc_down(
         .map_err(|error| VmError::Unsupported(format!("monitor: {error}")))
 }
 
+/// Send `am_noproc` using the target half returned by a rejected monitor signal.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down), OTP-29.1.1.
+pub(crate) fn send_noproc_down_half(
+    process: &mut Process,
+    me: Pid,
+    target: Pid,
+    half: crate::proc_create::ProcessMonitor,
+) -> Result<(), VmError> {
+    let view = half.view();
+    let priority = view.prio_ml();
+    if priority {
+        process.prio_item_added(crate::receive::PrioItemType::Monitor);
+    }
+    process
+        .runtime
+        .ok_or_else(|| VmError::Unsupported("monitor: no runtime".into()))?
+        .scheduler()?
+        .signal(target, me, arinsal_sched::Signal::MonitorDownHalf { half })
+        .map_err(|error| VmError::Unsupported(format!("monitor: {error}")))
+}
+
 pub(crate) fn monitor_object(
     process: &mut Process,
     name: Option<&str>,
@@ -1770,7 +1763,7 @@ pub(crate) fn is_process_alive_2(
             elevate_sig_handling_prio(process, ctx, pid)?;
             Ok(Term::atom(arinsal_term::atoms::OK))
         }
-        Err(arinsal_sched::Error::NoProcess) => {
+        Err(error) if error.error() == arinsal_sched::Error::NoProcess => {
             // Port of erl_proc_sig_queue.c:3065-3070: reply `{Ref, false}` to self with
             // `erts_queue_message`, through this process's signal in-queue. The receive marker
             // `erts_internal:is_process_alive/1` bound before this call is in that queue too, so

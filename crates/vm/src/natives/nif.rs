@@ -48,7 +48,8 @@ fn tracer_callbacks() -> &'static Mutex<TracerNifCache> {
     TRACER_CALLBACKS.get_or_init(Default::default)
 }
 
-/// Drops cached callback pointers before unloading a tracer NIF.
+/// Drops cached callback pointers: on NIF unload (erl_nif.c:5345) and on every code index
+/// commit (code_ix.c:169).
 // Port of erts/emulator/beam/erl_trace.c:3553-3596 (erts_tracer_nif_clear), OTP-29.1.1.
 pub(crate) fn invalidate_tracer_callbacks() {
     tracer_callbacks()

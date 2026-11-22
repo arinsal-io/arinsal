@@ -2302,6 +2302,21 @@ impl ProcessHeap {
     pub fn bif_free_words(&self) -> usize {
         (self.abi.stop as usize).wrapping_sub(self.abi.htop as usize) >> 3
     }
+    /// `ERTS_IS_GC_DESIRED_INTERNAL(c_p, HTop, STop, XtraFlags)` for a caller that holds the
+    /// heap and stack cursors in registers (`c_p->htop` / `c_p->stop` are not current).
+    // Port of erts/emulator/beam/erl_gc.h:132-135 (ERTS_IS_GC_DESIRED_INTERNAL), OTP-29.1.1.
+    #[inline(always)]
+    pub fn is_gc_desired_internal(
+        &self,
+        htop: *const u64,
+        stop: *const u64,
+        xtra_flags: u32,
+    ) -> bool {
+        let free = ((stop as isize).wrapping_sub(htop as isize)) >> 3;
+        (free < self.abi.mbuf_sz as isize)
+            | self.bin_vheap_gc_due()
+            | (self.abi.flags & (pflags::F_FORCE_GC | xtra_flags) != 0)
+    }
     /// Run a native BIF body as erts runs it: the `words` the executor already pushed for the
     /// caller's return are not part of the stack the body allocates against. Pass 0 to end it.
     ///
