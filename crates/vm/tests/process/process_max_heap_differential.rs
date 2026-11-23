@@ -1,4 +1,4 @@
-use arinsal_difftest::{CallResult, RefErl};
+use arinsal_difftest::{CallOptions, CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 
 const SOURCE: &str = r#"
@@ -180,7 +180,17 @@ fn max_heap_kill_is_immediate_across_exit_paths() {
     reference
         .load("proc_max_heap_diff", &beam)
         .expect("load max heap differential");
-    let expected = reference.call("proc_max_heap_diff", "run", &[]);
+    let expected = reference
+        .call_opts(
+            "proc_max_heap_diff",
+            "run",
+            &[],
+            &CallOptions {
+                timeout_ms: Some(60_000),
+                ..CallOptions::default()
+            },
+        )
+        .result;
 
     let mut vm = crate::common::node();
     vm.load_bytes(&beam).expect("load max heap differential");
@@ -223,10 +233,10 @@ fn max_heap_kill_is_immediate_across_exit_paths() {
         tail: Box::new(OwnedTerm::Nil),
     };
     let expected_arin = expected_reasons.clone();
-    similar_asserts::assert_eq!(expected, CallResult::Ok(expected_reasons), "erts max heap");
     let actual_owned = actual;
     if actual_owned != expected_arin {
         eprintln!("Arinsal max heap outcomes: {actual_owned:#?}");
     }
+    similar_asserts::assert_eq!(expected, CallResult::Ok(expected_reasons), "erts max heap");
     similar_asserts::assert_eq!(expected_arin, actual_owned, "Arinsal max heap");
 }

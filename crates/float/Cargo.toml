@@ -10,8 +10,8 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-ryu.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+similar-asserts = "2"

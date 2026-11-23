@@ -5,8 +5,9 @@ mod test_support;
 
 use arinsal_term::{
     LiteralArea, LiteralAreas, Term, TermBuilder, VecHeap, copy_shared, copy_term,
-    copy_term_litopt, set_literal_purge_area, size_object, size_object_litopt, size_shared,
+    copy_term_litopt, size_object, size_object_litopt, size_shared,
 };
+use std::sync::Arc;
 
 fn small(n: i64) -> Term {
     Term::small(n).unwrap()
@@ -49,7 +50,7 @@ fn litopt_copy_keeps_literal_references() {
     let mut source = VecHeap::new();
     let (literal, outer) = fixture(&mut area, &mut source);
     assert!(literal.is_literal());
-    let literals = LiteralAreas::current();
+    let literals = LiteralAreas::empty();
     // Only the outer 3-word tuple and the 2-word cons are copied.
     similar_asserts::assert_eq!(size_object_litopt(outer, &literals), 5);
     similar_asserts::assert_eq!(size_object_litopt(literal, &literals), 0);
@@ -75,16 +76,14 @@ fn purge_area_literals_are_copied() {
     let mut source = VecHeap::new();
     let (literal, outer) = fixture(&mut area, &mut source);
     let ranges = area.pointer_ranges();
-    set_literal_purge_area(&ranges, true);
-    let literals = LiteralAreas::current();
-    set_literal_purge_area(&ranges, false);
+    let literals = LiteralAreas::from_purge_ranges(Arc::from(ranges.clone()));
     similar_asserts::assert_eq!(size_object_litopt(outer, &literals), size_object(outer));
     let mut target = VecHeap::new();
     let copy = copy_term_litopt(outer, &mut target, &literals).unwrap();
     assert!(!element(copy, 1).is_literal());
     assert_ne!(element(copy, 1), literal);
     // A fresh snapshot shares the area again.
-    similar_asserts::assert_eq!(size_object_litopt(outer, &LiteralAreas::current()), 5);
+    similar_asserts::assert_eq!(size_object_litopt(outer, &LiteralAreas::empty()), 5);
 }
 
 #[test]
@@ -94,10 +93,11 @@ fn copy_shared_honours_copy_literals() {
     let mut source = VecHeap::new();
     let (literal, outer) = fixture(&mut area, &mut source);
     let mut shared_heap = VecHeap::new();
-    let shared = copy_shared(outer, &mut shared_heap, false).unwrap();
+    let literals = LiteralAreas::empty();
+    let shared = copy_shared(outer, &mut shared_heap, false, &literals).unwrap();
     similar_asserts::assert_eq!(element(shared, 1), literal);
     let mut copied_heap = VecHeap::new();
-    let copied = copy_shared(outer, &mut copied_heap, true).unwrap();
+    let copied = copy_shared(outer, &mut copied_heap, true, &literals).unwrap();
     let inner = element(copied, 1);
     assert!(!inner.is_literal());
     // As in erts, copied literals are not shared: each occurrence gets its own copy.
@@ -114,7 +114,7 @@ fn literal_membership_uses_reserved_range_after_drop() {
     assert!(literal.is_literal());
     let address = literal.tagged_word() & !7;
     drop(area);
-    assert!(LiteralAreas::current().is_literal(address));
+    assert!(LiteralAreas::empty().is_literal(address));
 }
 
 /// Port of the per-root copy in erl_gc.c:1136 (erts_garbage_collect_literals): roots copied

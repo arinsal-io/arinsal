@@ -354,20 +354,6 @@ pub(crate) fn erts_purge_state() -> &'static PurgeState {
 }
 
 impl PurgeState {
-    /// Whether calls into module instance `id` must wait for the purge.
-    #[inline]
-    #[cfg_attr(
-        target_arch = "x86_64",
-        allow(
-            dead_code,
-            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-        )
-    )]
-    pub(crate) fn pending(&self, id: usize) -> bool {
-        let old = self.old_id.load(Ordering::Acquire);
-        old != 0 && old - 1 == id
-    }
-
     /// Port of erts/emulator/beam/beam_bif_load.c:1977
     /// (`erts_suspend_process_on_pending_purge_lambda`), OTP-29.1.1.
     /// Returns true when the caller was registered and must suspend itself.

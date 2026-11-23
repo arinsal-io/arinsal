@@ -67,10 +67,6 @@ pub(crate) fn listed(table: &[(&str, &str, u8)], module: &str, function: &str, a
         })
 }
 
-use crate::{Process, Vm, VmError};
-use arinsal_sched::RunCtx;
-use arinsal_term::Term;
-
 pub(crate) mod code;
 pub(crate) mod ets;
 pub(crate) mod maps;
@@ -103,73 +99,6 @@ pub(crate) fn init_trap_exports() {
     erl_time_sup::init_trap_exports();
     crate::signals::init_trap_exports();
 }
-
-/// Arguments passed to a process-aware native. Register windows stay in the scheduler's
-/// register array `reg` and are copied only when a legacy family needs a slice.
-#[derive(Clone, Copy)]
-pub(crate) enum NativeArgs {
-    /// `reg[..arity]`: the address of the register array (`esdp->registers`) and the arity.
-    #[cfg_attr(
-        target_arch = "x86_64",
-        allow(
-            dead_code,
-            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-        )
-    )]
-    Registers(usize, usize),
-}
-
-impl NativeArgs {
-    /// The first `arity` registers of the scheduler's register array `reg`.
-    #[cfg_attr(
-        target_arch = "x86_64",
-        allow(
-            dead_code,
-            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-        )
-    )]
-    pub(crate) fn registers(reg: &mut [Term], arity: usize) -> Self {
-        Self::Registers(reg.as_mut_ptr() as usize, arity)
-    }
-
-    /// The registers, read when the native asks for them (a collection may have moved them).
-    fn register_window<'r>(reg: usize, arity: usize) -> &'r [Term] {
-        crate::native_hooks::registers_at(arinsal_beamasm::SchedulerRegisters::from_reg(
-            reg as *mut u64,
-        ))
-        .map_or(&[], |registers| &registers.x_reg_array[..arity])
-    }
-
-    pub(crate) fn with_values<R>(
-        self,
-        process: &mut Process,
-        f: impl FnOnce(&mut Process, &[Term]) -> R,
-    ) -> R {
-        match self {
-            Self::Registers(_, 0) => f(process, &[]),
-            Self::Registers(reg, arity) if arity <= 8 => {
-                let mut values = [Term::NIL; 8];
-                values[..arity].copy_from_slice(Self::register_window(reg, arity));
-                f(process, &values[..arity])
-            }
-            Self::Registers(reg, arity) => {
-                let values = Self::register_window(reg, arity).to_vec();
-                f(process, &values)
-            }
-        }
-    }
-}
-
-/// A family of process-aware natives: `None` when `module:function/args.len()`
-/// is not one of its functions.
-pub(crate) type NativeFamily = fn(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    module: &str,
-    function: &str,
-    args: NativeArgs,
-) -> Option<Result<Term, VmError>>;
 
 /// Every process-aware native the VM families dispatch, deduplicated.
 pub fn implemented_natives() -> &'static [(&'static str, &'static str, u8)] {
@@ -205,95 +134,7 @@ fn handler_agrees(module: &str, function: &str, arity: u8) -> bool {
     proc::recognizes(module, function, arity)
 }
 
-/// Process-aware native with the MFA already chosen.
-pub(crate) type DirectNative = fn(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError>;
-
-/// Per-import process-aware entry with its MFA already resolved.
-pub(crate) type ResolvedNative = fn(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: NativeArgs,
-) -> Option<Result<Term, VmError>>;
-
-/// One resolved process-aware entry. Family variants still match the name
-/// inside that single family; the scan across families happens once, at load.
-#[derive(Clone, Copy)]
-pub(crate) enum NativeEntry {
-    /// Handler that does not look at the MFA again.
-    Direct(DirectNative),
-    /// Family-specific entry resolved once for this import at load time.
-    DirectFamily(NativeFamily),
-    /// Entry selected for one import at load time; no MFA is passed at runtime.
-    #[cfg_attr(
-        target_arch = "x86_64",
-        allow(
-            dead_code,
-            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-        )
-    )]
-    Resolved(ResolvedNative),
-}
-
-/// Pack a resolved entry. The two low bits distinguish direct and family entries.
-pub(crate) fn pack_native(entry: NativeEntry) -> usize {
-    match entry {
-        NativeEntry::Direct(fun) => {
-            let bits = fun as usize;
-            debug_assert_eq!(bits & 3, 0);
-            bits | 1
-        }
-        NativeEntry::DirectFamily(fun) => {
-            let bits = fun as usize;
-            debug_assert_eq!(bits & 3, 0);
-            bits
-        }
-        NativeEntry::Resolved(fun) => {
-            let bits = fun as usize;
-            debug_assert_eq!(bits & 3, 0);
-            bits | 2
-        }
-    }
-}
-
-/// Inverse of [`pack_native`].
-#[cfg_attr(
-    target_arch = "x86_64",
-    allow(
-        dead_code,
-        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-    )
-)]
-pub(crate) fn unpack_native(bits: usize) -> Option<NativeEntry> {
-    if bits == 0 {
-        return None;
-    }
-    // SAFETY: every nonzero value is produced by `pack_native`; its low bits
-    // select the exact function-pointer type and the remaining bits hold it.
-    unsafe {
-        match bits & 3 {
-            1 => Some(NativeEntry::Direct(std::mem::transmute::<
-                usize,
-                DirectNative,
-            >(bits & !3))),
-            2 => Some(NativeEntry::Resolved(std::mem::transmute::<
-                usize,
-                ResolvedNative,
-            >(bits & !3))),
-            _ => Some(NativeEntry::DirectFamily(std::mem::transmute::<
-                usize,
-                NativeFamily,
-            >(bits))),
-        }
-    }
-}
-
-/// `(ImportClass, packed NativeEntry)` of every bif.tab entry, indexed by `bif_number`.
+/// `(ImportClass, 0)` of every bif.tab entry, indexed by `bif_number`.
 ///
 /// Port of erts/emulator/beam/erl_bif_table.c (`bif_table`, one entry per bif.tab line, found by
 /// `Export.bif_number`), OTP-29.1.1. A call that names a BIF reads its entry here; the per-family
@@ -322,28 +163,6 @@ pub(crate) fn bif_classification(bif_number: i32) -> Option<(arinsal_loader::Imp
     usize::try_from(bif_number)
         .ok()
         .and_then(|index| native_table().get(index).copied())
-}
-
-/// The native entry of `module:function/arity`: the BIF table's when it is a BIF, else the
-/// classification of a NIF or Erlang function the runtime implements.
-#[cfg_attr(
-    target_arch = "x86_64",
-    allow(
-        dead_code,
-        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-    )
-)]
-pub(crate) fn native_entry(
-    module: &str,
-    function: &str,
-    arity: u8,
-) -> (arinsal_loader::ImportClass, usize) {
-    match arinsal_spec::bif_lookup(module, function, arity) {
-        Some(spec) if usize::from(spec.index) < crate::bif_table::BIF_SIZE => {
-            native_table()[usize::from(spec.index)]
-        }
-        _ => classify_by_name(module, function, arity),
-    }
 }
 
 /// Classify an import once, at load.
@@ -376,8 +195,8 @@ fn classify_by_name(
     {
         return (ImportClass::Native, 0);
     }
-    if let Some(entry) = resolve(module, function, arity) {
-        return (ImportClass::Native, pack_native(entry));
+    if nif::recognizes(module, function, arity) || proc_claims(module, function, arity) {
+        return (ImportClass::Native, 0);
     }
     if is_dynamic(module) {
         return (ImportClass::Dynamic, 0);
@@ -406,17 +225,6 @@ fn proc_claims(module: &str, function: &str, arity: u8) -> bool {
         return false;
     }
     listed(proc::IMPLEMENTED, module, function, arity)
-}
-
-/// The family or handler `call_import` would have selected, with signals first.
-fn resolve(module: &str, function: &str, arity: u8) -> Option<NativeEntry> {
-    if nif::recognizes(module, function, arity) {
-        return Some(NativeEntry::DirectFamily(nif::call));
-    }
-    if proc_claims(module, function, arity) {
-        return Some(NativeEntry::DirectFamily(proc::call));
-    }
-    None
 }
 
 #[cfg(test)]

@@ -53,7 +53,7 @@ fn otp_29_differential() {
         match fields[0] {
             "F" => {
                 float_count += 1;
-                assert_eq!(fields.len(), 26);
+                similar_asserts::assert_eq!(fields.len(), 26);
                 let bits = u64::from_str_radix(fields[1], 16).unwrap();
                 let f = f64::from_bits(bits);
                 let mut actual = vec![float_to_list(f, &FloatFormatOpts::default())];
@@ -96,7 +96,7 @@ fn otp_29_differential() {
             }
             "P" => {
                 parse_count += 1;
-                assert_eq!(fields.len(), 3);
+                similar_asserts::assert_eq!(fields.len(), 3);
                 let (pairs, remainder) = fields[1].as_bytes().as_chunks::<2>();
                 assert!(remainder.is_empty());
                 let input = pairs
@@ -152,7 +152,7 @@ fn boundary_precision_differential() {
     let mut count = 0;
     for line in text.lines() {
         let fields: Vec<_> = line.split('\t').collect();
-        assert_eq!(fields.len(), 5);
+        similar_asserts::assert_eq!(fields.len(), 5);
         let f = f64::from_bits(u64::from_str_radix(fields[1], 16).unwrap());
         let d: u16 = fields[3].parse().unwrap();
         let notation = match fields[2] {
@@ -165,17 +165,17 @@ fn boundary_precision_differential() {
             compact: fields[2] == "c",
         };
         let got = float_to_list(f, &opts);
-        assert_eq!(got.as_deref().unwrap_or("!"), fields[4], "{line}");
+        similar_asserts::assert_eq!(got.as_deref().unwrap_or("!"), fields[4], "{line}");
         count += 1;
     }
-    assert_eq!(count, 6 * (252 + 256 * 2));
+    similar_asserts::assert_eq!(count, 6 * (252 + 256 * 2));
     eprintln!("PASS: {count} precision boundary formats");
 }
 
 #[test]
 fn bounds_and_syntax() {
     let f = 1.0;
-    assert_eq!(
+    similar_asserts::assert_eq!(
         float_to_list(
             f,
             &FloatFormatOpts {
@@ -185,7 +185,7 @@ fn bounds_and_syntax() {
         ),
         Err(FloatFormatError::BadArg)
     );
-    assert_eq!(
+    similar_asserts::assert_eq!(
         float_to_list(
             f,
             &FloatFormatOpts {
@@ -195,7 +195,7 @@ fn bounds_and_syntax() {
         ),
         Err(FloatFormatError::BadArg)
     );
-    assert_eq!(list_to_float(b"+1,0").unwrap().to_bits(), 1.0f64.to_bits());
+    similar_asserts::assert_eq!(list_to_float(b"+1,0").unwrap().to_bits(), 1.0f64.to_bits());
     assert!(list_to_float(b"1e1").is_err());
 }
 
@@ -242,50 +242,4 @@ fn million_short_proptest() {
     drop(io);
     assert!(child.wait().unwrap().success());
     eprintln!("PASS: 1,000,000 live Erlang short format cases");
-}
-
-#[test]
-#[ignore = "Run with cargo test -p arinsal-float --release --test differential short_timing -- --ignored --nocapture"]
-fn short_timing() {
-    use std::hint::black_box;
-    use std::time::Instant;
-
-    let mut bits = 0x1234_5678_9abc_def0_u64;
-    let values: Vec<f64> = (0..1_000_000)
-        .filter_map(|_| {
-            bits = bits.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = bits;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            let f = f64::from_bits(z ^ (z >> 31));
-            f.is_finite().then_some(f)
-        })
-        .collect();
-    let start = Instant::now();
-    for &f in &values {
-        let mut buffer = ryu::Buffer::new();
-        black_box(buffer.format_finite(black_box(f)));
-    }
-    let raw_ryu = start.elapsed();
-    let start = Instant::now();
-    for &f in &values {
-        let mut buffer = ryu::Buffer::new();
-        black_box(buffer.format_finite(black_box(f)).to_owned());
-    }
-    let plain = start.elapsed();
-    let start = Instant::now();
-    for &f in &values {
-        black_box(format_shortest(black_box(f)));
-    }
-    let otp = start.elapsed();
-    eprintln!(
-        "{} values: raw ryu={:.3}s ryu+String={:.3}s OTP-short={:.3}s ratios={:.2}x raw/{:.2}x String",
-        values.len(),
-        raw_ryu.as_secs_f64(),
-        plain.as_secs_f64(),
-        otp.as_secs_f64(),
-        otp.as_secs_f64() / raw_ryu.as_secs_f64(),
-        otp.as_secs_f64() / plain.as_secs_f64()
-    );
-    assert!(otp.as_secs_f64() <= raw_ryu.as_secs_f64() * 2.0);
 }

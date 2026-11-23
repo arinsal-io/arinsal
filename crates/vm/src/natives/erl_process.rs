@@ -557,7 +557,7 @@ fn create_child(
             None,
         )
     };
-    let literals = arinsal_term::LiteralAreas::current();
+    let literals = arinsal_term::copy_literal_areas();
     let arg_size = std::cell::Cell::new(0);
     let parent_alloc_ix = parent.heap.alloc_ix();
     let group_leader = parent.group_leader_pid(parent_pid);

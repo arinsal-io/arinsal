@@ -22,7 +22,7 @@ pub(crate) struct Runtime {
     pub(crate) reg: crate::register::RegisterTable,
     pub(crate) next_trace_weak_id: AtomicU64,
     /// `erts_trace_session_0`, the legacy trace session and head of the session list.
-    pub(crate) erts_trace_session_0: Arc<crate::trace::ErtsTraceSession>,
+    pub(crate) erts_trace_session_0: crate::trace::ErtsTraceSession,
     /// Intrusive `ErtsTraceSession.next/prev` list and `erts_trace_session_list_lock`.
     pub(crate) trace_session_list: crate::trace::raw::TraceSessionList,
     /// `erts_new_procs_trace_cnt` and `erts_new_ports_trace_cnt`: the number of sessions that

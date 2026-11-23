@@ -223,8 +223,6 @@ pub enum ExitReason {
     Returned,
     /// Native code returned after exhausting reductions.
     Yield,
-    /// Native code requested interpretation at the supplied instruction pointer.
-    CallUnported { target_pc: usize, resume_pc: usize },
     /// Native execution is unavailable on this target architecture.
     Unsupported,
 }

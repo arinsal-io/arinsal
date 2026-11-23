@@ -162,7 +162,7 @@ impl Message {
         // OTP-29.1.1. Exact sizing keeps unused words out of long-lived
         // message fragments.
         // Literals outside the collector's purge area stay shared (copy_struct_litopt).
-        let literals = arinsal_term::LiteralAreas::current();
+        let literals = arinsal_term::copy_literal_areas();
         let words = arinsal_term::size_object_litopt(term, &literals);
         Self::copy_counted(term, words, None, &literals, None)
     }
@@ -187,7 +187,7 @@ impl Message {
             ));
             return Ok(message);
         }
-        let literals = arinsal_term::LiteralAreas::current();
+        let literals = arinsal_term::copy_literal_areas();
         let words = arinsal_term::size_object_litopt(term, &literals);
         Self::copy_counted(term, words, None, &literals, Some((timer_id, alloc_ix)))
     }
@@ -280,17 +280,15 @@ impl Message {
     ) -> Result<MessageNode, VmError> {
         let mut message = Self::immediate(term);
         if words == 0 {
-            return Ok(arinsal_sched::OwnedSignal::new(Event {
-                from: from.into(),
-                payload: Payload::Message(message),
-            }));
+            return Ok(arinsal_sched::plain_event_node(
+                from.into(),
+                Payload::Message(message),
+            ));
         }
         message.combined = true;
-        let mut node = arinsal_sched::OwnedSignal::with_heap_fragment(
-            Event {
-                from: from.into(),
-                payload: Payload::Message(message),
-            },
+        let mut node = arinsal_sched::plain_event_node_with_fragment(
+            from.into(),
+            Payload::Message(message),
             words,
         );
         let copied = {
@@ -323,10 +321,10 @@ impl Message {
                 .map_err(|error| VmError::Unsupported(format!("message copy: {error:?}")))?;
             message.data = Some(MessageData::heap_frag(heap_frag));
         }
-        Ok(arinsal_sched::OwnedSignal::new(Event {
-            from: from.into(),
-            payload: Payload::Message(message),
-        }))
+        Ok(arinsal_sched::plain_event_node(
+            from.into(),
+            Payload::Message(message),
+        ))
     }
 
     /// A node for a message built directly in its own inline heap fragment: the driver's
@@ -340,15 +338,13 @@ impl Message {
     ) -> Option<(Pid, MessageNode)> {
         let mut message = Self::immediate(Term::NIL);
         message.combined = words != 0;
-        let mut node = arinsal_sched::OwnedSignal::with_heap_fragment(
-            Event {
-                from: Pid::from_data(0).into(),
-                payload: Payload::Message(message),
-            },
+        let mut node = arinsal_sched::plain_event_node_with_fragment(
+            Pid::from_data(0).into(),
+            Payload::Message(message),
             words,
         );
         let (to, term) = build(&mut node.heap_fragment()?)?;
-        node.from = to.into();
+        node.set_from(to.into());
         if let Payload::Message(message) = &mut node.payload {
             message.term = term;
         }
@@ -524,7 +520,7 @@ impl Message {
                 arinsal_term::copy_term_litopt(
                     self.term,
                     &mut heap,
-                    &arinsal_term::LiteralAreas::current(),
+                    &arinsal_term::copy_literal_areas(),
                 )
             } else {
                 Ok(self.term)
@@ -554,10 +550,16 @@ impl Message {
 impl arinsal_sched::SignalMessage for Message {
     type MonitorData = crate::proc_create::ProcessMonitorData;
     type Tracer = crate::trace::Tracer;
+    type TraceSession = crate::TraceSessionPointer;
+    type TraceSessionOwner = crate::TraceSessionRef;
     type MonitorHalf = crate::proc_create::ProcessMonitor;
 
     fn monitor_reference(half: &Self::MonitorHalf) -> u64 {
         half.view().reference()
+    }
+
+    fn trace_session_owner(session: &Self::TraceSession) -> Option<Self::TraceSessionOwner> {
+        session.reference()
     }
 
     fn is_altact_msg(&self) -> bool {
@@ -565,6 +567,39 @@ impl arinsal_sched::SignalMessage for Message {
     }
     fn timer_ref_key(&self) -> Option<u64> {
         self.timer_id()
+    }
+
+    /// `erts_proc_sig_handle_incoming` reads the host structure by `ERTS_PROC_SIG_OP(tag)`: a
+    /// monitor, demonitor or monitor-down signal is a monitor half, a link a link half, an
+    /// unlink or its acknowledgement an unlink operation.
+    unsafe fn take_host(
+        tag: usize,
+        _from: Term,
+        header: std::ptr::NonNull<u8>,
+    ) -> arinsal_sched::Signal<Self> {
+        use arinsal_term::message::sigtag;
+        type Half = crate::proc_create::ProcessMonitorData;
+        // SAFETY: the contract of `SignalMessage::take_host`, passed on to the host's owner.
+        let event: Event<Message> = unsafe {
+            match sigtag::op(tag) {
+                sigtag::OP_MONITOR
+                | sigtag::OP_DEMONITOR
+                | sigtag::OP_MONITOR_DOWN
+                | sigtag::OP_LINK => Half::take_host(tag, header),
+                sigtag::OP_UNLINK | sigtag::OP_UNLINK_ACK => {
+                    crate::monitor_link::UnlinkOp::take_host::<
+                        crate::proc_create::MonitorInfo,
+                        crate::proc_create::OriginMonitor,
+                        Event<Message>,
+                    >(tag, header)
+                }
+                op => unreachable!("signal op {op} is not host-overlaid"),
+            }
+        };
+        match event.payload {
+            Payload::Signal(signal) => signal,
+            _ => unreachable!("a host-overlaid node holds a signal"),
+        }
     }
 
     /// The monitor and demonitor signals are the monitor halves' own nodes, in the data both
@@ -578,15 +613,12 @@ impl arinsal_sched::SignalMessage for Message {
         // Monitor, link and unlink halves are keyed by the sender's pid; a signal sent as
         // `am_system` (a NIF resource monitor) or by a port is queued as an ordinary node.
         let Some(from) = Pid::from_term(from_term) else {
-            return arinsal_sched::OwnedSignal::new(Event {
-                from: from_term,
-                payload: Payload::Signal(signal),
-            });
+            return arinsal_sched::plain_event_node(from_term, Payload::Signal(signal));
         };
         if let arinsal_sched::Signal::Link = signal {
             return ProcessMonitorData::link_signal(
                 crate::proc_create::process_link(from, false),
-                arinsal_sched::lazy_link_meta(from),
+                from_term,
             );
         }
         if let arinsal_sched::Signal::Unlink(id) = signal {
@@ -607,30 +639,27 @@ impl arinsal_sched::SignalMessage for Message {
             arinsal_sched::Signal::MonitorDownHalf { half } => {
                 match ProcessMonitorData::half_down_signal(
                     half,
-                    arinsal_sched::lazy_meta(from, true),
+                    from_term,
                     Term::atom(arinsal_term::atoms::NOPROC).word(),
                 ) {
                     Ok(node) => node,
-                    Err(half) => arinsal_sched::OwnedSignal::new(Event {
-                        from: from_term,
-                        payload: Payload::Signal(arinsal_sched::Signal::MonitorDownHalf { half }),
-                    }),
+                    Err(half) => arinsal_sched::plain_event_node(
+                        from_term,
+                        Payload::Signal(arinsal_sched::Signal::MonitorDownHalf { half }),
+                    ),
                 }
             }
             arinsal_sched::Signal::Monitor { half }
                 if half.view().is_target() && half.origin_id() == from.data() =>
             {
-                ProcessMonitorData::half_signal(half, arinsal_sched::lazy_meta(from, true))
+                ProcessMonitorData::half_signal(half, from_term)
             }
             arinsal_sched::Signal::DemonitorOrigin(half)
                 if !half.view().is_target() && half.origin_id() == from.data() =>
             {
-                ProcessMonitorData::half_signal(half, arinsal_sched::lazy_meta(from, false))
+                ProcessMonitorData::half_signal(half, from_term)
             }
-            signal => arinsal_sched::OwnedSignal::new(Event {
-                from: from_term,
-                payload: Payload::Signal(signal),
-            }),
+            signal => arinsal_sched::plain_event_node(from_term, Payload::Signal(signal)),
         }
     }
 }
@@ -644,7 +673,6 @@ impl
     fn from_half(
         data: arinsal_alloc::typed::FixAllocArc<crate::proc_create::ProcessMonitorData>,
         target: bool,
-        from: Pid,
         down: bool,
     ) -> Self {
         let half = crate::proc_create::ProcessMonitorData::from_signal(data, target);
@@ -656,25 +684,19 @@ impl
             arinsal_sched::Signal::DemonitorOrigin(half)
         };
         Event {
-            from: from.into(),
             payload: Payload::Signal(signal),
         }
     }
 
     fn from_link_signal(header: std::ptr::NonNull<u8>) -> Self {
-        let link = crate::monitor_link::Link::from_signal_header(header);
-        let view = link.view();
-        let from = Pid::from_data(view.other());
-        drop(link);
+        drop(crate::monitor_link::Link::from_signal_header(header));
         Event {
-            from: from.into(),
             payload: Payload::Signal(arinsal_sched::Signal::Link),
         }
     }
 
-    fn from_unlink_signal(from: Pid, id: u64, ack: bool) -> Self {
+    fn from_unlink_signal(id: u64, ack: bool) -> Self {
         Event {
-            from: from.into(),
             payload: Payload::Signal(if ack {
                 arinsal_sched::Signal::UnlinkAckSignal(id)
             } else {
@@ -732,10 +754,10 @@ pub(crate) fn erts_queue_dist_message(
     sched
         .send_node(
             rcvr,
-            arinsal_sched::OwnedSignal::new(Event {
-                from: from.into(),
-                payload: Payload::Message(Message::dist_external(dist_ext, token)),
-            }),
+            arinsal_sched::plain_event_node(
+                from.into(),
+                Payload::Message(Message::dist_external(dist_ext, token)),
+            ),
         )
         .map_err(|error| VmError::Unsupported(format!("dist send: {error}")))
 }

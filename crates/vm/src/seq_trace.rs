@@ -83,10 +83,6 @@ pub(crate) fn token_of(process: &Process) -> Option<Token> {
         .filter(|token| token.epoch == epoch().load(Ordering::Relaxed))
         .cloned()
 }
-/// The token as the term `process_info` reports, built on `process`.
-pub(crate) fn token_term_on(process: &mut Process, token: Option<&Token>) -> Result<Term, VmError> {
-    token_term(process, token)
-}
 /// Apply a `seq_trace:reset_trace/0` that happened since the process last looked: erts clears
 /// every process's token, `seq_trace_clock` and `seq_trace_lastcnt` (bif.c:5150-5170).
 pub(crate) fn sync_epoch(process: &mut Process) {

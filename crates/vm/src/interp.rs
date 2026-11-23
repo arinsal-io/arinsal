@@ -109,48 +109,12 @@ impl Vm {
                 |f| format!("{}:{}/{}", f.module, f.function, f.arity),
             )
     }
-    #[cfg_attr(
-        target_arch = "x86_64",
-        allow(
-            dead_code,
-            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-        )
-    )]
-    pub(crate) fn exception(&self, p: &Process, reason: impl Into<String>) -> VmError {
-        let reason = reason.into();
-        VmError::Exception {
-            reason,
-            frame: self.frame_name(p),
-        }
-    }
-    /// Puts the process at the code address of function entry `target` of module `module_id`,
-    /// as erts jumps to the export's code address. Every function has native code; a target
-    /// that is not a function entry of it is an error.
-    // Port of erts/emulator/beam/jit/arm/process_main.cpp:235-317, OTP-29.1.1.
-    pub(crate) fn set_position(
-        &mut self,
-        p: &mut Process,
-        module_id: usize,
-        target: usize,
-    ) -> Result<(), VmError> {
-        let native = crate::beamasm_integration::erts_code_hdr_function(module_id, target);
-        let Some(native) = native else {
-            return Err(VmError::Unsupported(format!(
-                "position {target} of module {module_id} is not a native function entry"
-            )));
-        };
-        p.set_native_pc(Some(native.start));
-        Ok(())
-    }
 
     /// Enters the native code at the process's code address (`c_p->i`), set by a spawn, an
     /// apply or a trap. A process without one is an error: the JIT flavor runs nothing else.
     // Port of erts/emulator/beam/jit/arm/process_main.cpp:235-317, OTP-29.1.1.
     pub(crate) fn enter_native_position(&mut self, p: &mut Process) -> Result<RunState, VmError> {
         p.heap.abi.i = std::ptr::null();
-        if p.native_retry().is_none() {
-            p.set_native_retry_site(None);
-        }
         if p.native_pc().is_none() {
             return Err(VmError::Unsupported(
                 "process has no code address to continue at".into(),

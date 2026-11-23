@@ -11,8 +11,41 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::Atom;
+
+static COPY_LITERAL_AREAS: AtomicPtr<crate::LiteralAreas> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Publish the collector's copy view, mirroring `ERTS_SET_COPY_LITERAL_AREA`.
+pub(crate) fn publish_copy_literal_areas(areas: Option<&crate::LiteralAreas>) {
+    let pointer = areas.map_or(std::ptr::null_mut(), |areas| {
+        std::ptr::from_ref(areas).cast_mut()
+    });
+    COPY_LITERAL_AREAS.store(pointer, Ordering::Release);
+}
+
+/// Clone the view published by the literal-area collector.
+pub(crate) fn copy_literal_areas() -> crate::LiteralAreas {
+    let pointer = COPY_LITERAL_AREAS.load(Ordering::Acquire);
+    if pointer.is_null() {
+        return crate::LiteralAreas::empty();
+    }
+    // SAFETY: the collector retains a published view until its release handshake has passed
+    // every process that can be copying from it. Runtime callers clone it without yielding.
+    unsafe { (*pointer).clone() }
+}
+
+/// Clear the published view only if it still belongs to `areas`.
+pub(crate) fn clear_copy_literal_areas(areas: &crate::LiteralAreas) {
+    let pointer = std::ptr::from_ref(areas).cast_mut();
+    let _ = COPY_LITERAL_AREAS.compare_exchange(
+        pointer,
+        std::ptr::null_mut(),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+}
 
 unsafe extern "Rust" {
     #[link_name = "erts_start_timer_callback"]
@@ -422,69 +455,96 @@ pub(crate) fn boxed_words(header: u64, address: usize) -> usize {
 }
 
 // ---------------------------------------------------------------------------------------
-// Lazy signal nodes (`message::OwnedSignal::lazy`): the queue header of a signal node
+// Signal node headers (`message::OwnedSignal::host_node`): the queue header of a signal node
 // overlaid on another structure, and the reads of a signal node that has no value yet.
 
 use crate::message::SignalNode;
 
-/// The queue header of a lazy node (`ErtsSignalCommon`): `next`, a marker where
-/// `fragment_words` sits, and the function that makes the signal value, where `value` sits.
+/// The queue header of a node (`ErtsSignalCommon` plus the sender): `next`, the tag word
+/// (`ERTS_PROC_SIG_MAKE_TAG`) and `from`. A node that is the header of its host structure
+/// carries nothing else; the host structure leaves these words free while queued.
 #[repr(C)]
-struct LazyHeader<T> {
+struct NodeHeader<T> {
     next: Option<NonNull<SignalNode<T>>>,
-    marker: usize,
-    materialise: unsafe fn(NonNull<u8>) -> T,
+    tag: usize,
+    from: Term,
 }
 
-/// Bytes of a lazy node's header.
-pub(crate) const LAZY_HEADER_BYTES: usize = std::mem::size_of::<LazyHeader<()>>();
+/// Bytes of a node header, which a host structure has to leave free in transit.
+pub(crate) const NODE_HEADER_BYTES: usize = std::mem::size_of::<NodeHeader<()>>();
 
 const _: () = assert!(std::mem::offset_of!(SignalNode<()>, next) == 0);
+const _: () =
+    assert!(std::mem::offset_of!(SignalNode<()>, tag) == std::mem::offset_of!(NodeHeader<()>, tag));
+const _: () = assert!(
+    std::mem::offset_of!(SignalNode<()>, from) == std::mem::offset_of!(NodeHeader<()>, from)
+);
 
-/// Writes a lazy node header at `header`.
+/// Writes the header of a host-overlaid node at `header`.
 ///
-/// Contract: `header` is word aligned and addresses [`LAZY_HEADER_BYTES`] bytes that nothing
+/// Contract: `header` is word aligned and addresses [`NODE_HEADER_BYTES`] bytes that nothing
 /// else uses until the node is taken out of its queue.
 #[inline(always)]
-pub(crate) fn lazy_header_write<T>(
-    header: NonNull<u8>,
-    marker: usize,
-    materialise: unsafe fn(NonNull<u8>) -> T,
-) {
+pub(crate) fn node_header_write<T>(header: NonNull<u8>, tag: usize, from: Term) {
     // SAFETY: the contract above.
     unsafe {
-        header.cast::<LazyHeader<T>>().as_ptr().write(LazyHeader {
+        header.cast::<NodeHeader<T>>().as_ptr().write(NodeHeader {
             next: None,
-            marker,
-            materialise,
+            tag,
+            from,
         });
     }
 }
 
-/// The second word of a signal node: `fragment_words`, or the marker of a lazy node.
+/// The tag word of a signal node (`ErtsSignalCommon.tag`).
 ///
 /// Contract: `node` is a live signal node of an owned handle or a queue.
 #[inline(always)]
-pub(crate) fn node_marker(node: NonNull<u8>) -> usize {
-    load(node.as_ptr() as usize + std::mem::size_of::<usize>()) as usize
+pub(crate) fn node_tag(node: NonNull<u8>) -> usize {
+    load(node.as_ptr() as usize + std::mem::offset_of!(NodeHeader<()>, tag)) as usize
 }
 
-/// Calls the function of a lazy node to make its value.
+/// The sender word of a signal node.
 ///
-/// Contract: `node` is a lazy node whose header was written by [`lazy_header_write`] for `T`;
-/// its owner does not use it afterwards.
+/// Contract: as [`node_tag`].
 #[inline(always)]
-pub(crate) fn lazy_make<T>(node: NonNull<u8>) -> T {
-    // SAFETY: the contract above; the function is valid once for this node.
+pub(crate) fn node_from(node: NonNull<u8>) -> Term {
+    Term(load(
+        node.as_ptr() as usize + std::mem::offset_of!(NodeHeader<()>, from),
+    ))
+}
+
+/// Replaces the tag word of a node the caller owns.
+///
+/// Contract: as [`node_tag`], and the caller has exclusive use of the node.
+#[inline(always)]
+pub(crate) fn node_set_tag(node: NonNull<u8>, tag: usize) {
+    // SAFETY: the contract above; the offset is that of `tag` in every node.
     unsafe {
-        let make = (*node.cast::<LazyHeader<T>>().as_ptr()).materialise;
-        make(node)
+        node.as_ptr()
+            .add(std::mem::offset_of!(NodeHeader<()>, tag))
+            .cast::<usize>()
+            .write(tag);
+    }
+}
+
+/// Replaces the sender word of a node the caller owns.
+///
+/// Contract: as [`node_tag`], and the caller has exclusive use of the node.
+#[inline(always)]
+pub(crate) fn node_set_from(node: NonNull<u8>, from: Term) {
+    // SAFETY: the contract above; the offset is that of `from` in every node.
+    unsafe {
+        node.as_ptr()
+            .add(std::mem::offset_of!(NodeHeader<()>, from))
+            .cast::<Term>()
+            .write(from);
     }
 }
 
 /// The value of a node that has one.
 ///
-/// Contract: `node` is a live, non-lazy node, not written while the reference is in use.
+/// Contract: `node` is a live, non-host node, not written while the reference is in use.
 #[inline(always)]
 pub(crate) fn node_value<'a, T>(node: NonNull<SignalNode<T>>) -> &'a T {
     // SAFETY: the contract above.

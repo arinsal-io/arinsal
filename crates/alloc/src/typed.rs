@@ -272,16 +272,24 @@ pub trait FixAllocRefCount {
 
 #[allow(unsafe_code)]
 impl<T: FixAllocRefCount> FixAllocArc<T> {
-    /// Allocates one fixed-size object with one owning reference.
-    pub fn new(value: T) -> Result<Self, AllocError> {
-        Self::allocate(value, 1)
+    /// Allocates one fixed-size object with one owning reference: the block is allocated first
+    /// and `init` builds the object straight into it.
+    #[inline(always)]
+    pub fn new_with(init: impl FnOnce() -> T) -> Result<Self, AllocError> {
+        Self::allocate_with_at(crate::instances::thread_alloc_ix(), 1, init)
     }
 
-    fn allocate(value: T, references: u32) -> Result<Self, AllocError> {
-        Self::allocate_at(crate::instances::thread_alloc_ix(), value, references)
-    }
-
-    fn allocate_at(ix: usize, value: T, references: u32) -> Result<Self, AllocError> {
+    /// Port of the allocation half of erts/emulator/beam/erl_monitor_link.c
+    /// (erts_monitor_create, erts_link_internal_create), OTP-29.1.1: `erts_alloc` of the fixed
+    /// size type, then the fields are initialized in the block and `refc` is set to the number
+    /// of owners.
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    fn allocate_with_at(
+        ix: usize,
+        references: u32,
+        init: impl FnOnce() -> T,
+    ) -> Result<Self, AllocError> {
         let size = std::mem::size_of::<T>();
         if std::mem::align_of::<T>() > std::mem::align_of::<u64>() {
             return Err(AllocError::OutOfBounds);
@@ -290,26 +298,31 @@ impl<T: FixAllocRefCount> FixAllocArc<T> {
         let pointer =
             std::ptr::NonNull::new(payload.cast::<T>()).ok_or(AllocError::InvalidAllocation)?;
         // SAFETY: fix_alloc returned a live payload of `size_of::<T>()` bytes, aligned to a word;
-        // the alignment check above makes it valid storage for `T`.
-        unsafe { pointer.as_ptr().write(value) };
-        // Port of erts_monitor_link.c (erts_monitor_create initializes refc to the number of
-        // owning halves), OTP-29.1.1. SAFETY: `pointer` still names the live allocation above.
+        // the alignment check above makes it valid storage for `T`. `init` cannot observe the
+        // block, so a panic in it leaks the block and nothing else.
+        unsafe { pointer.as_ptr().write(init()) };
+        // SAFETY: `pointer` still names the live allocation above, now initialized.
         unsafe { pointer.as_ref() }
             .reference_count()
             .store(references, Ordering::Relaxed);
         Ok(Self { pointer })
     }
 
-    /// Allocates one fixed-size object with two owners, as `erts_monitor_create` does.
+    /// Allocates one fixed-size object with two owners, as `erts_monitor_create` does; `init`
+    /// builds it in the block.
     #[inline(never)] // The thread lookup stays off the path of callers that hold the index.
-    pub fn new_pair(value: T) -> Result<(Self, Self), AllocError> {
-        Self::new_pair_at(crate::instances::thread_alloc_ix(), value)
+    pub fn new_pair_with(init: impl FnOnce() -> T) -> Result<(Self, Self), AllocError> {
+        Self::new_pair_with_at(crate::instances::thread_alloc_ix(), init)
     }
 
-    /// [`Self::new_pair`] on allocator index `ix`, the calling thread's index as its scheduler
-    /// knows it (`esdp->no`).
-    pub fn new_pair_at(ix: usize, value: T) -> Result<(Self, Self), AllocError> {
-        let first = Self::allocate_at(ix, value, 2)?;
+    /// [`Self::new_pair_with`] on allocator index `ix`, the calling thread's index as its
+    /// scheduler knows it (`esdp->no`).
+    #[inline(always)]
+    pub fn new_pair_with_at(
+        ix: usize,
+        init: impl FnOnce() -> T,
+    ) -> Result<(Self, Self), AllocError> {
+        let first = Self::allocate_with_at(ix, 2, init)?;
         let second = Self {
             pointer: first.pointer,
         };
@@ -2171,7 +2184,7 @@ mod tests {
     #[test]
     fn monitor_pair_uses_one_fixed_allocation_and_releases_after_last_owner() {
         let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (origin, target) = FixAllocArc::new_pair(MonitorPayload {
+        let (origin, target) = FixAllocArc::new_pair_with(|| MonitorPayload {
             references: std::sync::atomic::AtomicU32::new(0),
             drops: drops.clone(),
         })
@@ -2187,7 +2200,7 @@ mod tests {
         drop(signal);
         similar_asserts::assert_eq!(drops.load(Ordering::Relaxed), 1);
 
-        let (next_origin, next_target) = FixAllocArc::new_pair(MonitorPayload {
+        let (next_origin, next_target) = FixAllocArc::new_pair_with(|| MonitorPayload {
             references: std::sync::atomic::AtomicU32::new(0),
             drops: drops.clone(),
         })

@@ -1,33 +1,16 @@
-//! Shared literal virtual range and the collector's literal purge area.
+//! Shared literal virtual range and a copy's view of the collector's purge area.
 //!
 //! erts allocates literal blocks from `literal_alloc` carriers inside one 1-GiB
-//! range. `erts_is_literal` checks that range; the registry here tracks only the
-//! area currently being purged by literal-aware copies.
+//! range. `erts_is_literal` checks that range; the literal-area collector owns
+//! the area currently being purged and supplies a local view to each copy.
 // Port of erts/emulator/beam/global.h:1568 (erts_is_literal) and
-// erts/emulator/beam/global.h:1116 (INITIALIZE_LITERAL_PURGE_AREA), OTP-29.1.1.
+// global.h:1116 (INITIALIZE_LITERAL_PURGE_AREA), OTP-29.1.1.
 use arinsal_alloc::alloc_util::{AllocUtil, Allocation};
 use arinsal_alloc::raw::RawRegion;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const LITERAL_VIRTUAL_AREA_SIZE: usize = 1024 * 1024 * 1024;
 const LITERAL_AREA_HEADER_WORDS: usize = 2;
-
-/// Number of purge ranges in the registry, readable without the registry or its thread cache.
-/// Port of erts/emulator/beam/copy.c (the purge area globals, null unless a literal area is
-/// being purged), OTP-29.1.1.
-static PURGE_RANGES: AtomicUsize = AtomicUsize::new(0);
-
-#[derive(Clone, Copy, Debug)]
-struct LiteralRange {
-    start: usize,
-    end: usize,
-}
-
-fn registry() -> &'static RwLock<Arc<[LiteralRange]>> {
-    static RANGES: OnceLock<RwLock<Arc<[LiteralRange]>>> = OnceLock::new();
-    RANGES.get_or_init(|| RwLock::new(Arc::from(Vec::new())))
-}
 
 struct LiteralArena {
     start: usize,
@@ -119,20 +102,6 @@ pub(crate) fn allocate_chunk(words: usize) -> Option<LiteralChunk> {
     arena()?.allocate(words)
 }
 
-fn update(edit: impl FnOnce(&mut Vec<LiteralRange>)) {
-    let mut slot = registry().write().expect("literal registry poisoned");
-    let mut ranges = slot.to_vec();
-    edit(&mut ranges);
-    PURGE_RANGES.store(ranges.len(), Ordering::Release);
-    *slot = Arc::from(ranges);
-}
-
-fn snapshot() -> Arc<[LiteralRange]> {
-    // Port of erts/emulator/beam/global.h (INITIALIZE_LITERAL_PURGE_AREA): each
-    // copy takes a local view of the purger's currently published literal area.
-    Arc::clone(&registry().read().expect("literal registry poisoned"))
-}
-
 /// The reserved literal range as `(start, end)`, or `(0, 0)` before any literal exists.
 // Mirrors `erts_literals_start` and `erts_literals_size` in erl_alloc.h (OTP-29.1.1): a
 // collection reads the globals once and tests every pointer against them.
@@ -144,30 +113,6 @@ pub(crate) fn literal_area() -> (usize, usize) {
 fn precise(address: usize) -> bool {
     // Port of erts/emulator/beam/erl_alloc.h:337-348 (`ErtsInArea`), OTP-29.1.1.
     arena().is_some_and(|arena| address.wrapping_sub(arena.start) < arena.end - arena.start)
-}
-
-/// Mark or unmark the chunk ranges of the literal area being released by the
-/// literal-area collector. Terms in a marked range are copied by
-/// literal-aware copies instead of being shared.
-// Port of erts/emulator/beam/beam_bif_load.c:1794 (rla_switch_area publishing
-// ERTS_COPY_LITERAL_AREA), OTP-29.1.1.
-pub fn set_literal_purge_area(area: &[(usize, usize)], purge: bool) {
-    update(|ranges| {
-        if purge {
-            for &(start, end) in area {
-                if ranges
-                    .iter()
-                    .any(|range| range.start == start && range.end == end)
-                {
-                    continue;
-                }
-                let at = ranges.partition_point(|range| range.start < start);
-                ranges.insert(at, LiteralRange { start, end });
-            }
-        } else {
-            ranges.retain(|range| !area.contains(&(range.start, range.end)));
-        }
-    });
 }
 
 /// Whether `ptr` lies in the reserved literal range.
@@ -183,29 +128,38 @@ pub(crate) fn is_literal_address(address: usize) -> bool {
     precise(address)
 }
 
-fn find(ranges: &[LiteralRange], address: usize) -> Option<&LiteralRange> {
-    let at = ranges.partition_point(|range| range.start <= address);
-    ranges[..at].last().filter(|range| address < range.end)
+fn contains(ranges: &[(usize, usize)], address: usize) -> bool {
+    ranges
+        .iter()
+        .any(|&(start, end)| start <= address && address < end)
 }
 
 /// One consistent view of the collector's purge ranges during a copy.
 #[derive(Clone)]
 pub struct LiteralAreas {
-    ranges: Option<Arc<[LiteralRange]>>,
+    ranges: Option<Arc<[(usize, usize)]>>,
 }
 
 impl LiteralAreas {
-    /// Snapshot the current literal purge area. Without a purge in progress there is nothing
-    /// to snapshot: the view is empty and no registry, thread cache or reference count is
-    /// touched.
-    #[inline]
-    pub fn current() -> Self {
-        if PURGE_RANGES.load(Ordering::Acquire) == 0 {
-            return Self { ranges: None };
-        }
+    /// Construct a copy-local view of the area published by the literal-area collector.
+    ///
+    /// Port of erts/emulator/beam/global.h:1116 (`INITIALIZE_LITERAL_PURGE_AREA`), OTP-29.1.1.
+    pub fn from_purge_ranges(ranges: Arc<[(usize, usize)]>) -> Self {
         Self {
-            ranges: Some(snapshot()),
+            ranges: (!ranges.is_empty()).then_some(ranges),
         }
+    }
+
+    /// A copy view used when no literal area is being purged.
+    #[inline]
+    pub fn empty() -> Self {
+        Self { ranges: None }
+    }
+
+    /// Whether this copy has an active literal purge area.
+    #[inline]
+    pub fn has_purge_area(&self) -> bool {
+        self.ranges.is_some()
     }
 
     /// Whether a copy keeps `term` by reference: it is a literal outside the purge area.
@@ -219,7 +173,7 @@ impl LiteralAreas {
         }
         self.ranges
             .as_deref()
-            .is_none_or(|ranges| ranges.is_empty() || find(ranges, address as usize).is_none())
+            .is_none_or(|ranges| !contains(ranges, address as usize))
     }
 
     /// Whether an address lies inside the literal collector's purge ranges.
@@ -227,7 +181,7 @@ impl LiteralAreas {
     pub(crate) fn in_purge_area(&self, address: usize) -> bool {
         self.ranges
             .as_deref()
-            .is_some_and(|ranges| !ranges.is_empty() && find(ranges, address).is_some())
+            .is_some_and(|ranges| contains(ranges, address))
     }
 
     /// Whether `term`'s object lies in any literal area, including the purge area.
@@ -235,6 +189,23 @@ impl LiteralAreas {
     pub fn is_literal(&self, address: u64) -> bool {
         is_literal_address(address as usize)
     }
+}
+
+/// Publish the literal purge view selected by the collector.
+// Port of erts/emulator/beam/beam_bif_load.c (`ERTS_SET_COPY_LITERAL_AREA`), OTP-29.1.1.
+pub fn publish_copy_literal_areas(areas: Option<&LiteralAreas>) {
+    crate::raw::publish_copy_literal_areas(areas);
+}
+
+/// Read the current literal purge view, or an empty view when no purge is active.
+// Port of erts/emulator/beam/global.h (`INITIALIZE_LITERAL_PURGE_AREA`), OTP-29.1.1.
+pub fn copy_literal_areas() -> LiteralAreas {
+    crate::raw::copy_literal_areas()
+}
+
+/// Clear the collector's view if it still points at `areas`.
+pub fn clear_copy_literal_areas(areas: &LiteralAreas) {
+    crate::raw::clear_copy_literal_areas(areas);
 }
 
 #[cfg(test)]
@@ -256,15 +227,14 @@ mod tests {
             assert!(is_literal_address(start));
             assert!(is_literal_address(end - 1));
         }
-        assert!(LiteralAreas::current().keeps(first as u64));
+        assert!(LiteralAreas::empty().keeps(first as u64));
 
-        set_literal_purge_area(&ranges, true);
-        assert!(!LiteralAreas::current().keeps(first as u64));
-        set_literal_purge_area(&ranges, false);
-        assert!(LiteralAreas::current().keeps(first as u64));
+        let literals = LiteralAreas::from_purge_ranges(Arc::from(ranges.clone()));
+        assert!(!literals.keeps(first as u64));
+        assert!(LiteralAreas::empty().keeps(first as u64));
 
         drop(heap);
         assert!(is_literal_address(first));
-        assert!(LiteralAreas::current().is_literal(first as u64));
+        assert!(LiteralAreas::empty().is_literal(first as u64));
     }
 }

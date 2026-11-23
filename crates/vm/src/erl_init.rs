@@ -162,6 +162,10 @@ pub(crate) fn erl_init(
         .map_err(|_| VmError::Unsupported("erl_init: runtime set twice".into()))?;
     // erts_init_scheduling: run queues and scheduler data; the threads start in erl_start.
     runtime.erts_init_scheduling(workers.max(1))?;
+    // Must be after erts_init_scheduling (erl_init.c:275).
+    runtime
+        .cpu_topology
+        .erts_init_cpu_topology(runtime.scheduler()?);
     // Port of erts/emulator/sys/unix/sys_drivers.c:170 (erl_sys_late_init): the forker is the
     // node's first port.
     crate::spawn_drv::open_forker(runtime)?;

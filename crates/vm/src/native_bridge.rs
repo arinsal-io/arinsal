@@ -985,7 +985,6 @@ pub(crate) fn native_prepare(
     }
     process.native_continuation_resume = false;
     process.native_arity_set = false;
-    process.native_error_pc = 0;
     registers.extra_tmp[1] = 0;
     let arity = process.heap.abi.arity;
     let objv = registers
@@ -1093,7 +1092,6 @@ fn native_prepare_entry(
             registers.x_reg_array[0].tagged_word()
         );
     }
-    process.native_error_pc = 0;
     registers.extra_tmp[1] = 0;
     #[cfg(target_arch = "aarch64")]
     crate::beamasm_integration::set_trace_return_hook(registers);
@@ -1240,17 +1238,6 @@ pub(crate) fn native_exit(
             process.heap.abi.stop
         );
     }
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:533-540, OTP-29.1.1.
-    // A VM-backed light BIF leaves TRAP for the scheduler when it exits native code.
-    // A call handed to the scheduler keeps its call site too, for a BIF that raises there.
-    // x86 BIF epilogues raise through handle_error with the call site in hand
-    // (beam_jit_handle_error); only the arm Rust process_main carries it out of native code.
-    #[cfg(target_arch = "aarch64")]
-    if process.heap.abi.exc.freason == arinsal_term::exc::TRAP
-        || matches!(exit, ExitReason::CallUnported { .. })
-    {
-        process.native_error_pc = registers.extra_tmp[1] as usize;
-    }
     if process.heap.abi.exc.freason != 0
         && process.heap.abi.exc.freason != 1 << 10
         && exception_trace
@@ -1284,10 +1271,6 @@ pub(crate) fn native_exit(
         return Err(VmError::Yield);
     }
     let outcome = match exit {
-        ExitReason::CallUnported { .. } => {
-            process.set_native_pc(None);
-            exit
-        }
         // Port of erts/emulator/beam/jit/x86/process_main.cpp (context_switch,
         // context_switch_simplified), OTP-29.1.1: the yield site has written `c_p->i` and
         // `c_p->arity`; nothing else records where the process stands.

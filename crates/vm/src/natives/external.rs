@@ -21,10 +21,11 @@ use crate::natives::external_dist::{
     erts_decode_dist_ext_size,
 };
 use arinsal_beamasm::ProcessHeader;
-use arinsal_external::{EncodeError, TERM_TO_BINARY_LOOP_FACTOR, TtbContext, TtbState, TtbStep};
+use arinsal_external::{
+    EncodeError, TERM_TO_BINARY_LOOP_FACTOR, TtbContext, TtbContextStorage, TtbStep,
+};
 use arinsal_term::raw::BinRef;
-use arinsal_term::{HeapReservation, Term, TermBuilder, atoms};
-use arinsal_term::{ProcessHeapHandle, TermError};
+use arinsal_term::{HeapReservation, MagicBin, Term, TermBuilder, TermError, atoms};
 
 static TERM_TO_BINARY_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
@@ -82,18 +83,18 @@ fn bif_term_error(c_p: *mut ProcessHeader, error: TermError) -> u64 {
 // Port of erts/emulator/beam/dist.h (TTBContext), OTP-29.1.1.
 const ERTS_TTB_CONTEXT_SIZE: usize = 296;
 
-/// The four BIFs that share `erts_term_to_binary_int`, indexed by the `bif_ix` of the trap
-/// tuple: name, arity, `iovec`.
+/// BIF numbers stored in the `term_to_binary_trap_1` state tuple, in OTP `bif.tab` order.
 // Port of erts/emulator/beam/external.c (BIF_term_to_binary_1 ... BIF_term_to_iovec_2),
-// OTP-29.1.1: erts stores the BIF's number in `bif_table`; the table here is local.
-const TTB_BIFS: [(&str, usize, bool); 4] = [
-    ("term_to_binary", 1, false),
-    ("term_to_binary", 2, false),
-    ("term_to_iovec", 1, true),
-    ("term_to_iovec", 2, true),
+// OTP-29.1.1.
+const TTB_BIF_INDEXES: [usize; 4] = [
+    crate::bif_table::bif_index("erlang", "term_to_binary", 1),
+    crate::bif_table::bif_index("erlang", "term_to_binary", 2),
+    crate::bif_table::bif_index("erlang", "term_to_iovec", 1),
+    crate::bif_table::bif_index("erlang", "term_to_iovec", 2),
 ];
+const TTB_ARITIES: [usize; 4] = [1, 2, 1, 2];
 
-type TtbHolder = TrapContext<Option<TtbContext>>;
+type TtbHolder = TrapContext<TtbContext>;
 
 /// Node name and creation for locally tagged pids, ports and references; read only when the
 /// term being encoded holds one (erts reads `erts_this_node` in `enc_internal_pid`).
@@ -105,62 +106,225 @@ fn local_node_source() -> (arinsal_term::Atom, u32) {
 /// `erlang:term_to_binary/1`.
 // Port of erts/emulator/beam/external.c (term_to_binary_1), OTP-29.1.1.
 pub(crate) extern "C" fn term_to_binary_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    term_to_binary_start(c_p, reg, i, 0)
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let [term] = crate::bif_table::bif_args::<1>(reg);
+    let mut uninit = std::mem::MaybeUninit::uninit();
+    let storage =
+        match TtbContextStorage::initialize(&mut uninit, term, None, false, local_node_source) {
+            Ok(storage) => storage,
+            Err(error) => return bif_term_error(c_p, encode_error(error)),
+        };
+    let reds = process.heap.abi.fcalls.max(0) as usize;
+    let step = arinsal_external::erts_term_to_binary_int(
+        &mut process.heap,
+        storage.context_mut(),
+        reds.saturating_mul(TERM_TO_BINARY_LOOP_FACTOR),
+    );
+    match step {
+        TtbStep::Failed(error, work) => {
+            storage.cleanup();
+            charge(process, work / TERM_TO_BINARY_LOOP_FACTOR);
+            bif_term_error(c_p, encode_error(error))
+        }
+        TtbStep::Done(value, bump) => {
+            storage.cleanup();
+            charge(process, bump);
+            crate::native_hooks::raw(value)
+        }
+        TtbStep::Yield => {
+            let Some(mref) = export_ttb_context(process, storage.take()) else {
+                return bif_system_limit(c_p);
+            };
+            let bix = Term::small(TTB_BIF_INDEXES[0] as i64).expect("bif index fits a small");
+            process.heap.abi.fcalls = 0;
+            match TermBuilder::new(&mut process.heap).tuple(&[
+                term,
+                Term::atom(atoms::UNDEFINED),
+                mref,
+                bix,
+            ]) {
+                Ok(state) => bif_ret(
+                    c_p,
+                    i,
+                    Err(bif_trap(term_to_binary_trap_export(), vec![state])),
+                ),
+                Err(_) => bif_system_limit(c_p),
+            }
+        }
+    }
 }
 
 /// `erlang:term_to_binary/2`.
 // Port of erts/emulator/beam/external.c (term_to_binary_2), OTP-29.1.1.
 pub(crate) extern "C" fn term_to_binary_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    term_to_binary_start(c_p, reg, i, 1)
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let [term, opts] = crate::bif_table::bif_args::<2>(reg);
+    let mut uninit = std::mem::MaybeUninit::uninit();
+    let storage = match TtbContextStorage::initialize(
+        &mut uninit,
+        term,
+        Some(opts),
+        false,
+        local_node_source,
+    ) {
+        Ok(storage) => storage,
+        Err(error) => return bif_term_error(c_p, encode_error(error)),
+    };
+    let reds = process.heap.abi.fcalls.max(0) as usize;
+    let step = arinsal_external::erts_term_to_binary_int(
+        &mut process.heap,
+        storage.context_mut(),
+        reds.saturating_mul(TERM_TO_BINARY_LOOP_FACTOR),
+    );
+    match step {
+        TtbStep::Failed(error, work) => {
+            storage.cleanup();
+            charge(process, work / TERM_TO_BINARY_LOOP_FACTOR);
+            bif_term_error(c_p, encode_error(error))
+        }
+        TtbStep::Done(value, bump) => {
+            storage.cleanup();
+            charge(process, bump);
+            crate::native_hooks::raw(value)
+        }
+        TtbStep::Yield => {
+            let Some(mref) = export_ttb_context(process, storage.take()) else {
+                return bif_system_limit(c_p);
+            };
+            let bix = Term::small(TTB_BIF_INDEXES[1] as i64).expect("bif index fits a small");
+            process.heap.abi.fcalls = 0;
+            match TermBuilder::new(&mut process.heap).tuple(&[term, opts, mref, bix]) {
+                Ok(state) => bif_ret(
+                    c_p,
+                    i,
+                    Err(bif_trap(term_to_binary_trap_export(), vec![state])),
+                ),
+                Err(_) => bif_system_limit(c_p),
+            }
+        }
+    }
 }
 
 /// `erlang:term_to_iovec/1`.
 // Port of erts/emulator/beam/external.c (term_to_iovec_1), OTP-29.1.1.
 pub(crate) extern "C" fn term_to_iovec_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    term_to_binary_start(c_p, reg, i, 2)
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let [term] = crate::bif_table::bif_args::<1>(reg);
+    let mut uninit = std::mem::MaybeUninit::uninit();
+    let storage =
+        match TtbContextStorage::initialize(&mut uninit, term, None, true, local_node_source) {
+            Ok(storage) => storage,
+            Err(error) => return bif_term_error(c_p, encode_error(error)),
+        };
+    let reds = process.heap.abi.fcalls.max(0) as usize;
+    let step = arinsal_external::erts_term_to_binary_int(
+        &mut process.heap,
+        storage.context_mut(),
+        reds.saturating_mul(TERM_TO_BINARY_LOOP_FACTOR),
+    );
+    match step {
+        TtbStep::Failed(error, work) => {
+            storage.cleanup();
+            charge(process, work / TERM_TO_BINARY_LOOP_FACTOR);
+            bif_term_error(c_p, encode_error(error))
+        }
+        TtbStep::Done(value, bump) => {
+            storage.cleanup();
+            charge(process, bump);
+            crate::native_hooks::raw(value)
+        }
+        TtbStep::Yield => {
+            let Some(mref) = export_ttb_context(process, storage.take()) else {
+                return bif_system_limit(c_p);
+            };
+            let bix = Term::small(TTB_BIF_INDEXES[2] as i64).expect("bif index fits a small");
+            process.heap.abi.fcalls = 0;
+            match TermBuilder::new(&mut process.heap).tuple(&[
+                term,
+                Term::atom(atoms::UNDEFINED),
+                mref,
+                bix,
+            ]) {
+                Ok(state) => bif_ret(
+                    c_p,
+                    i,
+                    Err(bif_trap(term_to_binary_trap_export(), vec![state])),
+                ),
+                Err(_) => bif_system_limit(c_p),
+            }
+        }
+    }
 }
 
 /// `erlang:term_to_iovec/2`.
 // Port of erts/emulator/beam/external.c (term_to_iovec_2), OTP-29.1.1.
 pub(crate) extern "C" fn term_to_iovec_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    term_to_binary_start(c_p, reg, i, 3)
-}
-
-/// The shared first call of `term_to_binary_1/2` and `term_to_iovec_1/2`: the option parse,
-/// then `erts_term_to_binary_int` with a context on the stack.
-fn term_to_binary_start(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_ix: usize) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     process.heap.note_bif_entry();
-    let (_name, arity, iovec) = TTB_BIFS[bif_ix];
-    let args = crate::bif_table::bif_args::<2>(reg);
-    let term = args[0];
-    let opts = if arity == 2 {
-        args[1]
-    } else {
-        Term::atom(atoms::UNDEFINED)
-    };
-    // parse_t2b_opts: an option that is not understood is BADARG.
-    let mut context = match TtbContext::new(&args[..arity]) {
-        Ok(context) => context,
-        Err(error) => return bif_term_error(c_p, encode_error(error)),
-    };
-    context.set_local_node_source(local_node_source);
-    if iovec {
-        context.set_iovec(true);
-        context.state = TtbState::Iovec;
+    let [term, opts] = crate::bif_table::bif_args::<2>(reg);
+    let mut uninit = std::mem::MaybeUninit::uninit();
+    let storage =
+        match TtbContextStorage::initialize(&mut uninit, term, Some(opts), true, local_node_source)
+        {
+            Ok(storage) => storage,
+            Err(error) => return bif_term_error(c_p, encode_error(error)),
+        };
+    let reds = process.heap.abi.fcalls.max(0) as usize;
+    let step = arinsal_external::erts_term_to_binary_int(
+        &mut process.heap,
+        storage.context_mut(),
+        reds.saturating_mul(TERM_TO_BINARY_LOOP_FACTOR),
+    );
+    match step {
+        TtbStep::Failed(error, work) => {
+            storage.cleanup();
+            charge(process, work / TERM_TO_BINARY_LOOP_FACTOR);
+            bif_term_error(c_p, encode_error(error))
+        }
+        TtbStep::Done(value, bump) => {
+            storage.cleanup();
+            charge(process, bump);
+            crate::native_hooks::raw(value)
+        }
+        TtbStep::Yield => {
+            let Some(mref) = export_ttb_context(process, storage.take()) else {
+                return bif_system_limit(c_p);
+            };
+            let bix = Term::small(TTB_BIF_INDEXES[3] as i64).expect("bif index fits a small");
+            process.heap.abi.fcalls = 0;
+            match TermBuilder::new(&mut process.heap).tuple(&[term, opts, mref, bix]) {
+                Ok(state) => bif_ret(
+                    c_p,
+                    i,
+                    Err(bif_trap(term_to_binary_trap_export(), vec![state])),
+                ),
+                Err(_) => bif_system_limit(c_p),
+            }
+        }
     }
-    erts_term_to_binary_int(
-        c_p,
-        reg,
-        i,
-        process,
-        bif_ix,
-        (term, opts),
-        &mut context,
-        None,
-    )
+}
+
+fn export_ttb_context(process: &mut Process, context: TtbContext) -> Option<Term> {
+    let holder = TtbHolder::new(context);
+    let state = MagicBin::with_erts_payload_size_and_refn(
+        holder,
+        ERTS_TTB_CONTEXT_SIZE,
+        arinsal_sched::unique::next_ref_words(),
+    );
+    let mref = TermBuilder::new(&mut process.heap).magic_ref(state).ok()?;
+    process.set_gc_enabled(false);
+    Some(mref)
 }
 
 /// `erts_internal:term_to_binary_trap/1`.
@@ -175,144 +339,79 @@ pub(crate) extern "C" fn term_to_binary_trap_1(
     };
     process.heap.note_bif_entry();
     let [state] = crate::bif_table::bif_args::<1>(reg);
-    let (Some(term), Some(opts), Some(mref), Some(bix)) = (
-        arinsal_term::erl_term::tuple_element(state, 0),
-        arinsal_term::erl_term::tuple_element(state, 1),
-        arinsal_term::erl_term::tuple_element(state, 2),
-        arinsal_term::erl_term::tuple_element(state, 3),
-    ) else {
-        return bif_badarg(c_p);
-    };
-    let Some(bif_ix) = bix.as_small().and_then(|n| usize::try_from(n).ok()) else {
-        return bif_badarg(c_p);
-    };
-    if bif_ix >= TTB_BIFS.len() {
-        return bif_badarg(c_p);
-    }
-    let context = mref
-        .with_magic_payload_mut::<TtbHolder, _>(|holder| holder.0.take())
-        .flatten();
-    let Some(mut context) = context else {
-        return bif_badarg(c_p);
-    };
-    erts_term_to_binary_int(
-        c_p,
-        reg,
-        i,
-        process,
-        bif_ix,
-        (term, opts),
-        &mut context,
-        Some(mref),
-    )
-}
-
-/// `erts_term_to_binary_int` and the BIF tail that follows it in `term_to_binary_N` (first
-/// call, `mref` is `None`) or `term_to_binary_trap_1` (`mref` is the context's magic ref).
-// Port of erts/emulator/beam/external.c (erts_term_to_binary_int, term_to_binary_1/2,
-// term_to_iovec_1/2, term_to_binary_trap_1), OTP-29.1.1.
-#[allow(clippy::too_many_arguments)]
-fn erts_term_to_binary_int(
-    c_p: *mut ProcessHeader,
-    _reg: *mut u64,
-    i: u64,
-    process: &mut Process,
-    bif_ix: usize,
-    (term, opts): (Term, Term),
-    context: &mut TtbContext,
-    mref: Option<Term>,
-) -> u64 {
-    match ttb_outcome(process, bif_ix, (term, opts), context, mref) {
-        TtbOutcome::Value(value) => crate::native_hooks::raw(value),
-        TtbOutcome::Trap(trap) => bif_ret(c_p, i, Err(trap)),
-        TtbOutcome::Failed(error) => bif_term_error(c_p, error),
-    }
-}
-
-/// What the tail of a `term_to_binary` family BIF returns.
-enum TtbOutcome {
-    /// The BIF's value.
-    Value(Term),
-    /// `BIF_TRAP1`, `ERTS_BIF_YIELD_RETURN`.
-    Trap(crate::VmError),
-    /// `THE_NON_VALUE`: the BIF fails with this reason.
-    Failed(TermError),
-}
-
-/// `erts_term_to_binary_int` and what the callers do with its result, up to the exception.
-// Port of erts/emulator/beam/external.c (erts_term_to_binary_int, term_to_binary_1/2,
-// term_to_iovec_1/2, term_to_binary_trap_1, erts_debug_term_to_binary), OTP-29.1.1.
-fn ttb_outcome(
-    process: &mut Process,
-    bif_ix: usize,
-    (term, opts): (Term, Term),
-    context: &mut TtbContext,
-    mref: Option<Term>,
-) -> TtbOutcome {
+    let term = arinsal_term::erl_term::tuple_element(state, 0).expect("TTB trap term");
+    let opts = arinsal_term::erl_term::tuple_element(state, 1).expect("TTB trap options");
+    let mref = arinsal_term::erl_term::tuple_element(state, 2).expect("TTB trap magic ref");
+    let bif_ix = arinsal_term::erl_term::tuple_element(state, 3)
+        .and_then(Term::as_small)
+        .and_then(|ix| usize::try_from(ix).ok())
+        .expect("TTB trap BIF index");
+    let bif_slot = TTB_BIF_INDEXES
+        .iter()
+        .position(|&index| index == bif_ix)
+        .expect("TTB trap BIF is one of term_to_binary or term_to_iovec");
+    let arity = TTB_ARITIES[bif_slot];
+    let trap_export = crate::bif_table::trap_export(bif_ix);
+    let args = [term, opts];
     let reds = process.heap.abi.fcalls.max(0) as usize;
     let chunk = reds.saturating_mul(TERM_TO_BINARY_LOOP_FACTOR);
-    let trapped = mref.is_some();
-    match arinsal_external::erts_term_to_binary_int(
-        &mut ProcessHeapHandle(&mut process.heap),
-        context,
-        chunk,
-    ) {
-        TtbStep::Failed(error, work) => {
-            context.abandon();
-            charge(process, work / TERM_TO_BINARY_LOOP_FACTOR);
-            if trapped && (gc_enable(process) || process.heap.bin_vheap_gc_due()) {
-                crate::bif_traps::vbump_all_reds(process);
-            }
-            TtbOutcome::Failed(encode_error(error))
-        }
-        TtbStep::Done(value, bump) => {
-            charge(process, bump);
-            if trapped && (gc_enable(process) || process.heap.bin_vheap_gc_due()) {
-                // ERTS_BIF_YIELD_RETURN: ERTS_VBUMP_ALL_REDS, then bif_return_trap.
-                crate::bif_traps::vbump_all_reds(process);
-                let undefined = Term::atom(atoms::UNDEFINED);
-                let trap = bif_trap(
-                    crate::natives::sys::bif_return_trap_export(),
-                    vec![value, undefined],
-                );
-                return TtbOutcome::Trap(trap);
-            }
-            TtbOutcome::Value(value)
-        }
-        TtbStep::Yield => {
-            // EXPORT_CONTEXT, then RETURN_STATE.
-            let mref = match mref {
-                Some(mref) => {
-                    let context = take_context(context);
-                    let _ = mref.with_magic_payload_mut::<TtbHolder, _>(|holder| {
-                        holder.0 = Some(context);
-                    });
-                    mref
+    let result = mref.with_magic_payload_mut::<TtbHolder, _>(|holder| {
+        let step =
+            arinsal_external::erts_term_to_binary_int(&mut process.heap, &mut holder.0, chunk);
+        match step {
+            TtbStep::Failed(error, work) => {
+                charge(process, work / TERM_TO_BINARY_LOOP_FACTOR);
+                if gc_enable(process) || process.heap.bin_vheap_gc_due() {
+                    crate::bif_traps::vbump_all_reds(process);
                 }
-                None => {
-                    let Some(mref) = create_holder(
+                let freason = match encode_error(error) {
+                    TermError::SystemLimit => arinsal_term::exc::EXC_SYSTEM_LIMIT,
+                    _ => arinsal_term::exc::EXC_BADARG,
+                };
+                crate::natives::bif::bif_error_trapped(
+                    process,
+                    reg,
+                    trap_export,
+                    &args[..arity],
+                    freason,
+                )
+            }
+            TtbStep::Done(value, bump) => {
+                charge(process, bump);
+                if gc_enable(process) || process.heap.bin_vheap_gc_due() {
+                    crate::bif_traps::vbump_all_reds(process);
+                    let undefined = Term::atom(atoms::UNDEFINED);
+                    let trap = bif_trap(
+                        crate::natives::sys::bif_return_trap_export(),
+                        vec![value, undefined],
+                    );
+                    bif_ret(c_p, i, Err(trap))
+                } else {
+                    crate::native_hooks::raw(value)
+                }
+            }
+            TtbStep::Yield => {
+                let bix = Term::small(bif_ix as i64).expect("bif index fits a small");
+                let tuple = TermBuilder::new(&mut process.heap).tuple(&[term, opts, mref, bix]);
+                process.heap.abi.fcalls = 0;
+                match tuple {
+                    Ok(state) => bif_ret(
+                        c_p,
+                        i,
+                        Err(bif_trap(term_to_binary_trap_export(), vec![state])),
+                    ),
+                    Err(_) => crate::natives::bif::bif_error_trapped(
                         process,
-                        TtbHolder::new(Some(take_context(context))),
-                        ERTS_TTB_CONTEXT_SIZE,
-                    ) else {
-                        return TtbOutcome::Failed(TermError::SystemLimit);
-                    };
-                    mref
+                        reg,
+                        trap_export,
+                        &args[..arity],
+                        arinsal_term::exc::EXC_SYSTEM_LIMIT,
+                    ),
                 }
-            };
-            let bix = Term::small(bif_ix as i64).expect("bif index fits a small");
-            let tuple = {
-                let mut heap = ProcessHeapHandle(&mut process.heap);
-                TermBuilder::new(&mut heap).tuple(&[term, opts, mref, bix])
-            };
-            // BUMP_ALL_REDS(p).
-            process.heap.abi.fcalls = 0;
-            match tuple {
-                Ok(state) => TtbOutcome::Trap(bif_trap(term_to_binary_trap_export(), vec![state])),
-                Err(_) => TtbOutcome::Failed(TermError::SystemLimit),
             }
         }
-    }
+    });
+    result.unwrap_or_else(|| bif_badarg(c_p))
 }
 
 /// `erts_debug:get_internal_state({term_to_binary, Term, Opts})`: the `term_to_binary/2` engine
@@ -323,21 +422,48 @@ pub(crate) fn erts_debug_term_to_binary(
     term: Term,
     opts: Term,
 ) -> Result<Term, crate::VmError> {
-    let mut context = TtbContext::new(&[term, opts]).map_err(|_| badarg())?;
-    context.set_local_node_source(local_node_source);
-    match ttb_outcome(process, 1, (term, opts), &mut context, None) {
-        TtbOutcome::Value(value) => Ok(value),
-        TtbOutcome::Trap(trap) => Err(trap),
-        TtbOutcome::Failed(_) => Err(crate::VmError::Trap(crate::exceptions::Trap::error(
-            Term::atom(atoms::SYSTEM_LIMIT),
-        ))),
+    let mut uninit = std::mem::MaybeUninit::uninit();
+    let storage =
+        TtbContextStorage::initialize(&mut uninit, term, Some(opts), false, local_node_source)
+            .map_err(|_| badarg())?;
+    let reds = process.heap.abi.fcalls.max(0) as usize;
+    let chunk = reds.saturating_mul(TERM_TO_BINARY_LOOP_FACTOR);
+    match arinsal_external::erts_term_to_binary_int(&mut process.heap, storage.context_mut(), chunk)
+    {
+        TtbStep::Done(value, bump) => {
+            storage.cleanup();
+            charge(process, bump);
+            Ok(value)
+        }
+        TtbStep::Failed(_, work) => {
+            storage.cleanup();
+            charge(process, work / TERM_TO_BINARY_LOOP_FACTOR);
+            Err(crate::VmError::Trap(crate::exceptions::Trap::error(
+                Term::atom(atoms::SYSTEM_LIMIT),
+            )))
+        }
+        TtbStep::Yield => {
+            let Some(mref) = export_ttb_context(process, storage.take()) else {
+                return Err(crate::VmError::Trap(crate::exceptions::Trap::error(
+                    Term::atom(atoms::SYSTEM_LIMIT),
+                )));
+            };
+            let tuple = TermBuilder::new(&mut process.heap)
+                .tuple(&[
+                    term,
+                    opts,
+                    mref,
+                    Term::small(TTB_BIF_INDEXES[1] as i64).expect("BIF index fits a small"),
+                ])
+                .map_err(|_| {
+                    crate::VmError::Trap(crate::exceptions::Trap::error(Term::atom(
+                        atoms::SYSTEM_LIMIT,
+                    )))
+                })?;
+            process.heap.abi.fcalls = 0;
+            Err(bif_trap(term_to_binary_trap_export(), vec![tuple]))
+        }
     }
-}
-
-/// The context of a call that yields moves into its magic binary (`EXPORT_CONTEXT`); the stack
-/// context is left spent.
-fn take_context(context: &mut TtbContext) -> TtbContext {
-    std::mem::replace(context, TtbContext::completed())
 }
 
 /// `erlang:external_size/1`.
@@ -362,12 +488,10 @@ fn external_size(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64, arity: usize) 
     process.heap.note_bif_entry();
     let args = crate::bif_table::bif_args::<2>(reg);
     let result = (|| {
-        let mut walk = TtbContext::new_external_size(&args[..arity]).map_err(encode_error)?;
-        walk.set_local_node_source(local_node_source);
-        walk.step_size(usize::MAX).map_err(encode_error)?;
-        let size = walk.encoded_size().ok_or(TermError::SystemLimit)?;
+        let size = arinsal_external::erts_encode_ext_size(&args[..arity], local_node_source)
+            .map_err(encode_error)?;
         let size = u64::try_from(size).map_err(|_| TermError::SystemLimit)?;
-        TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+        TermBuilder::new(&mut process.heap)
             .int_from_u64(size)
             .map_err(|_| TermError::SystemLimit)
     })();
@@ -763,8 +887,7 @@ pub(crate) extern "C" fn erts_debug_dist_ext_to_term_2(
     if hsz < 0 {
         return bif_badarg(c_p);
     }
-    let mut heap = ProcessHeapHandle(&mut process.heap);
-    let Ok(mut factory) = HeapReservation::new(&mut heap, hsz as usize) else {
+    let Ok(mut factory) = HeapReservation::new(&mut process.heap, hsz as usize) else {
         return bif_system_limit(c_p);
     };
     match erts_decode_dist_ext(None, &mut factory, &mut ede, true) {

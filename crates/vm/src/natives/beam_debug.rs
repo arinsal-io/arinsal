@@ -40,6 +40,7 @@ pub(crate) extern "C" fn erts_debug_copy_shared_2(
         term,
         &mut ProcessHeapHandle(&mut process.heap),
         copy_literals,
+        &arinsal_term::copy_literal_areas(),
     ) {
         Ok(copy) => crate::native_hooks::raw(copy),
         Err(_) => bif_system_limit(c_p),

@@ -69,10 +69,7 @@ impl QueuedMessage {
         let mut message = Message::immediate(term);
         message.data = data;
         message.seq_nil = seq_nil;
-        arinsal_sched::OwnedSignal::new(Event {
-            from: Pid::from_data(0).into(),
-            payload: Payload::Message(message),
-        })
+        arinsal_sched::plain_event_node(Pid::from_data(0).into(), Payload::Message(message))
     }
 
     /// Move the inline data out as a fragment of its own, giving back the message in a node
@@ -82,9 +79,13 @@ impl QueuedMessage {
         if !queued(&self.0).combined {
             return (self.0, None);
         }
+        let from = self.0.from();
         let (mut value, fragment) = self.0.split_fragment();
         queued_mut(&mut value).combined = false;
-        (arinsal_sched::OwnedSignal::new(value), fragment)
+        (
+            arinsal_sched::plain_event_node(from, value.payload),
+            fragment,
+        )
     }
 
     /// The node released into the receiver's heap: its inline data becomes a fragment of the
@@ -534,15 +535,11 @@ impl MessageQueue {
         }
     }
 
-    /// Return terms copied out of queue-owned storage for `process_info(messages)`.
-    pub(crate) fn copied_terms(&self, heap: &mut ProcessHeap) -> Result<Vec<Term>, VmError> {
-        let mut target = arinsal_term::ProcessHeapHandle(heap);
+    /// Terms in arrival order after `erts_proc_sig_prep_msgq_for_inspection`.
+    pub(crate) fn terms_for_inspection(&self) -> Vec<Term> {
         self.entries
             .iter()
-            .map(|entry| {
-                copy_term(queued(entry).term, &mut target)
-                    .map_err(|error| VmError::Unsupported(format!("message info copy: {error:?}")))
-            })
+            .map(|entry| queued(entry).term)
             .collect()
     }
 }

@@ -139,7 +139,7 @@ pub(crate) extern "C" fn await_exit_trap_0(c_p: *mut ProcessHeader, reg: *mut u6
         let max_reds = reds;
         let _ = process.handle_incoming(ctx, &mut reds, max_reds, true)?;
         crate::process::bump_fcalls(process, reds);
-        Process::erts_bif_chk_exited(process, ctx)?;
+        Process::erts_bif_chk_exited(process, ctx.scheduler_data())?;
         crate::bif_traps::vbump_all_reds(process);
         Err(VmError::TrapExport(crate::ExportTrap::new(
             await_exit_trap_export(),

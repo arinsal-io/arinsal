@@ -10,7 +10,6 @@ use super::*;
 // OTP-29.1.1.
 pub(crate) const MESSAGE_TERM_OFFSET: usize = {
     let event = Event {
-        from: Term::NIL,
         payload: Payload::Message(Message::immediate(Term::NIL)),
     };
     let term = match &event.payload {

@@ -1123,10 +1123,12 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
     ) -> Result<(Term, usize), TermError> {
         let data_address = binary.data_ptr() as usize;
         let adjustment = data_address & 3;
+        // Port of the HAlloc reservation before build_writable_bitstring in
+        // erts/emulator/beam/external.c (erts_term_to_binary_int), OTP-29.1.1.
         let p = if fragment_only {
             self.heap.alloc_fragment_only(8)
         } else {
-            self.heap.alloc(8)
+            self.heap.alloc_halloc(8)
         }
         .ok_or(TermError::HeapFull)?;
         let binary_owner = binary.into_reference();

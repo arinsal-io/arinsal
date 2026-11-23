@@ -629,12 +629,11 @@ fn heap_bits_words(num_bits: usize) -> usize {
 /// `erts_debug:size_shared/1`: words with sharing preserved, ignoring every literal.
 /// Port of erts/emulator/beam/copy.c:319 (size_shared), OTP-29.1.1.
 pub fn size_shared(root: Term) -> usize {
-    let literals = crate::LiteralAreas::current();
     size_object_inner(
         root,
         true,
         std::collections::HashSet::new(),
-        LiteralSkip::All(&literals),
+        LiteralSkip::All,
         None,
     )
 }
@@ -647,7 +646,7 @@ pub(crate) enum LiteralSkip<'a> {
     /// Keep literals outside the collector's purge area (`litopt`).
     Kept(&'a crate::LiteralAreas),
     /// Keep every literal (`size_shared`).
-    All(&'a crate::LiteralAreas),
+    All,
 }
 
 impl LiteralSkip<'_> {
@@ -657,7 +656,7 @@ impl LiteralSkip<'_> {
         match self {
             Self::None => false,
             Self::Kept(literals) => literals.keeps(address),
-            Self::All(literals) => literals.is_literal(address),
+            Self::All => crate::literal::is_literal_address(address as usize),
         }
     }
 }
@@ -695,7 +694,7 @@ pub(crate) fn size_object_inner(
         return match skip {
             LiteralSkip::None => size_object_x(root, None),
             LiteralSkip::Kept(areas) => size_object_x(root, Some(areas)),
-            LiteralSkip::All(_) => {
+            LiteralSkip::All => {
                 size_object_with_prior(root, false, &mut visited, None, skip, unshared_literals)
             }
         };

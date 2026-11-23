@@ -9,7 +9,7 @@
 //! Each BIF is `bif_table[].f` with `(c_p, reg, I)`.
 
 use crate::natives::bif::bif_badarg;
-use crate::natives::bif::{badarg, bif_ret, with_sched};
+use crate::natives::bif::{badarg, bif_ret};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_sched::Pid;
@@ -243,10 +243,7 @@ pub(crate) extern "C" fn process_info_2(c_p: *mut ProcessHeader, reg: *mut u64, 
     };
     process.heap.note_bif_entry();
     let [pid, item] = crate::bif_table::bif_args::<2>(reg);
-    let result = with_sched(process, reg, |vm, process, ctx| {
-        crate::natives::proc::process_info_call(Some(&*vm), process, ctx, pid, Some(item))
-    })
-    .flatten();
+    let result = crate::natives::proc::process_info_call(process, pid, Some(item));
     bif_ret(c_p, i, result)
 }
 
@@ -895,10 +892,7 @@ pub(crate) extern "C" fn process_info_1(c_p: *mut ProcessHeader, reg: *mut u64, 
     };
     process.heap.note_bif_entry();
     let [pid] = crate::bif_table::bif_args::<1>(reg);
-    let result = crate::natives::bif::with_sched(process, reg, |_vm, process, ctx| {
-        crate::natives::proc::process_info_call(None, process, ctx, pid, None)
-    })
-    .flatten();
+    let result = crate::natives::proc::process_info_call(process, pid, None);
     bif_ret(c_p, i, result)
 }
 

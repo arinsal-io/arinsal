@@ -260,6 +260,7 @@ struct ActiveArea {
     id: u64,
     area: RetiredStorage,
     pointer_ranges: Arc<[(usize, usize)]>,
+    copy_areas: arinsal_term::LiteralAreas,
 }
 
 /// A process-independent persistent-term table.
@@ -680,7 +681,6 @@ impl Store {
     }
 
     fn free_area(&self, writer: &mut Writer, active: &ActiveArea) {
-        arinsal_term::set_literal_purge_area(&active.pointer_ranges, false);
         writer.retired.remove(&active.id);
         if writer.retired_order.front() == Some(&active.id) {
             writer.retired_order.pop_front();
@@ -694,13 +694,16 @@ impl Store {
             let Some(area) = writer.retired.get(&id).map(|pending| pending.area.clone()) else {
                 continue;
             };
+            let pointer_ranges: Arc<[(usize, usize)]> = Arc::from(area.pointer_ranges());
             let active = Arc::new(ActiveArea {
                 id,
-                pointer_ranges: Arc::from(area.pointer_ranges()),
+                pointer_ranges: Arc::clone(&pointer_ranges),
+                copy_areas: arinsal_term::LiteralAreas::from_purge_ranges(pointer_ranges),
                 area,
             });
-            // `ERTS_SET_COPY_LITERAL_AREA`: literal-aware copies now copy this area.
-            arinsal_term::set_literal_purge_area(&active.pointer_ranges, true);
+            // Port of beam_bif_load.c `ERTS_SET_COPY_LITERAL_AREA`: the active area owner is
+            // the single source of purge ranges read by copy.c's INITIALIZE macro.
+            arinsal_term::publish_copy_literal_areas(Some(&active.copy_areas));
             self.active_set.store(true, Ordering::Release);
             *self
                 .active_area
@@ -708,6 +711,7 @@ impl Store {
                 .expect("active literal area poisoned") = Some(active);
             return true;
         }
+        arinsal_term::publish_copy_literal_areas(None);
         false
     }
     fn note_area_freed(&self) {
@@ -721,6 +725,19 @@ impl Store {
             .expect("active literal area poisoned")
             .as_ref()
             .map(|active| active.id)
+    }
+    /// Copy-local view of the literal area currently published by the collector.
+    // Port of erts/emulator/beam/global.h:1116 (INITIALIZE_LITERAL_PURGE_AREA), OTP-29.1.1.
+    pub fn literal_areas(&self) -> arinsal_term::LiteralAreas {
+        let active = self
+            .active_area
+            .read()
+            .expect("active literal area poisoned");
+        active
+            .as_ref()
+            .map_or_else(arinsal_term::LiteralAreas::empty, |active| {
+                active.copy_areas.clone()
+            })
     }
     /// Whether an area is active: the collector switches again only after every process
     /// handled it.
@@ -787,6 +804,11 @@ impl Default for Store {
 }
 impl Drop for Store {
     fn drop(&mut self) {
+        if let Ok(active_area) = self.active_area.get_mut()
+            && let Some(active) = active_area.as_ref()
+        {
+            arinsal_term::clear_copy_literal_areas(&active.copy_areas);
+        }
         self.reclaim_old_tables();
         let current = self.table.load(Ordering::Relaxed);
         // SAFETY: dropping Store requires exclusive ownership; no reader can still use it.
@@ -838,7 +860,7 @@ mod tests {
         let value = TermBuilder::new(&mut heap).tuple(&[key]).unwrap();
         store.put(key, value).unwrap();
         store.put(key, key).unwrap();
-        let mut area = VecHeap::new();
+        let mut area = VecHeap::new_literal();
         let literal = TermBuilder::new(&mut area)
             .tuple(&[Term::small(23).unwrap()])
             .unwrap();
@@ -849,6 +871,10 @@ mod tests {
             store.collector_switch(),
             RlaSwitch::Publish { new_area: true }
         );
+        assert!(store.literal_areas().has_purge_area());
+        assert!(store.literal_areas().keeps(literal.tagged_word() & !7));
+        assert!(arinsal_term::copy_literal_areas().has_purge_area());
+        assert!(arinsal_term::copy_literal_areas().keeps(literal.tagged_word() & !7));
         let first = store.collector_area().unwrap();
         assert!(store.collector_area_complete());
         assert!(store.retired_area(first).is_some());
@@ -857,6 +883,7 @@ mod tests {
             store.collector_switch(),
             RlaSwitch::Publish { new_area: true }
         );
+        assert!(!store.literal_areas().keeps(literal.tagged_word() & !7));
         let second = store.collector_area().unwrap();
         similar_asserts::assert_eq!(first == second, false);
         assert!(store.retired_area(first).is_none());
@@ -870,6 +897,8 @@ mod tests {
         similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Done);
         assert!(!store.has_retired());
         assert!(!store.collector_area_complete());
+        assert!(!store.literal_areas().has_purge_area());
+        assert!(!arinsal_term::copy_literal_areas().has_purge_area());
         similar_asserts::assert_eq!(store.freed_literal_areas(), 2);
     }
 

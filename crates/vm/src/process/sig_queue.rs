@@ -1,4 +1,5 @@
 use super::*;
+use arinsal_term::message::sigtag;
 
 /// Port of erts/emulator/beam/erl_proc_sig_queue.c:52 (ERTS_SIG_REDS_CNT_FACTOR), OTP-29.1.1.
 pub(super) const SIG_REDS_CNT_FACTOR: i32 = 4;
@@ -62,7 +63,49 @@ impl Process {
     /// Flush signals the caller may have sent to itself before gathering `process_info`.
     // Port of erts/emulator/beam/erl_bif_info.c:1198-1271 (`pi_maybe_flush_signals`),
     // OTP-29.1.1.
-    pub(crate) fn pi_maybe_flush_signals(
+    pub(crate) fn pi_maybe_flush_signals(c_p: &mut Process) -> Result<FlushSignals, VmError> {
+        use crate::receive::{FS_FLUSHED_SIGS, FS_FLUSHING_SIGS};
+        if *c_p.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
+            debug_assert!(*c_p.inbox.flags_mut() & FS_FLUSHING_SIGS != 0);
+            *c_p.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
+            c_p.set_gc_enabled(true);
+            return Ok(FlushSignals::Done);
+        }
+        if *c_p.inbox.flags_mut() & FS_FLUSHING_SIGS == 0 {
+            let probe = c_p
+                .signal_probe()
+                .copied()
+                .ok_or_else(|| VmError::Unsupported("process_info signal probe".into()))?;
+            if !probe.maybe_self_sigs() {
+                if probe.proc_state().load(Ordering::Relaxed) & arinsal_sched::psflg::MSG_SIG_IN_Q
+                    != 0
+                {
+                    let cont = !c_p.sig_cont_empty();
+                    let start = c_p.sig_cont().len();
+                    let recv_traced = crate::trace::is_traced_word(
+                        probe.erts_trace_flags(),
+                        crate::trace::RECEIVE,
+                    );
+                    if c_p.probe_fetch_signals(recv_traced) {
+                        c_p.fetched(cont, start, recv_traced);
+                    }
+                }
+                return Ok(FlushSignals::Done);
+            }
+        }
+        arinsal_sched::erts_proc_sched_data(c_p, |c_p, esdp| {
+            let probe = c_p
+                .signal_probe()
+                .copied()
+                .expect("a running process has its signal probe");
+            esdp.with_c_p(&probe, c_p, |c_p, ctx| {
+                c_p.pi_maybe_flush_signals_with_ctx(ctx)
+            })
+        })
+        .ok_or_else(|| VmError::Unsupported("process_info scheduler data".into()))?
+    }
+
+    fn pi_maybe_flush_signals_with_ctx(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
     ) -> Result<FlushSignals, VmError> {
@@ -148,7 +191,7 @@ impl Process {
             let max = sreds;
             let _ = self.handle_incoming(ctx, &mut sreds, max, true)?;
             super::executor::bump_fcalls(self, sreds);
-            Self::erts_bif_chk_exited(self, ctx)?;
+            Self::erts_bif_chk_exited(self, ctx.scheduler_data())?;
             if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
                 *self.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
                 self.set_gc_enabled(true);
@@ -168,14 +211,19 @@ impl Process {
     /// EXF_PANIC`, `fvalue` the reason erts_set_self_exiting stored.
     // Port of erts/emulator/beam/bif.h (ERTS_BIF_CHK_EXITED, ERTS_BIF_EXITED), OTP-29.1.1.
     pub(crate) fn erts_bif_chk_exited(
-        process: &mut Process,
-        ctx: &RunCtx<'_, crate::Process>,
+        c_p: &mut Process,
+        _esdp: &arinsal_sched::ErtsSchedulerData<Process>,
     ) -> Result<(), VmError> {
-        if !Self::erts_proc_is_exiting(ctx) {
+        let exiting = c_p.signal_probe().is_some_and(|probe| {
+            probe.proc_state().load(Ordering::Acquire)
+                & (arinsal_sched::psflg::EXITING | arinsal_sched::psflg::FREE)
+                != 0
+        });
+        if !exiting {
             return Ok(());
         }
-        process.heap.abi.catches = 0;
-        let reason = crate::native_hooks::from_raw(process.heap.abi.exc.fvalue);
+        c_p.heap.abi.catches = 0;
+        let reason = crate::native_hooks::from_raw(c_p.heap.abi.exc.fvalue);
         Err(VmError::Trap(crate::exceptions::Trap::untrappable_exit(
             reason,
         )))
@@ -346,7 +394,7 @@ impl Process {
         let mut yield_ = false;
         let mut handled = false;
         let result = loop {
-            // Messages up to the next non-message signal or receive marker (a lazy node, which
+            // Messages up to the next non-message signal or receive marker (a host-overlaid node, which
             // has no value to look at).
             while let Some(event) = self.sig_cont().front()
                 && Self::is_ordinary_message(&event.payload)
@@ -375,14 +423,14 @@ impl Process {
             // (ERTS_PROC_SIG_OP(tag))`), OTP-29.1.1: the operation is read from the node header
             // first. A link, unlink or monitor signal is its ErtsLink / ErtsMonitor node
             // itself and is handled from it; reading a payload would allocate a value for it.
-            if let Some(meta) = node.lazy_meta()
-                && !arinsal_sched::is_lazy_monitor_down_meta(meta)
-            {
+            let tag = node.tag();
+            if sigtag::is_host(tag) && sigtag::op(tag) != sigtag::OP_MONITOR_DOWN {
                 ctx.consume_fetched();
-                if meta & crate::monitor_link::LAZY_UNLINK != 0 {
+                let op = sigtag::op(tag);
+                if op == sigtag::OP_UNLINK || op == sigtag::OP_UNLINK_ACK {
                     let (unlink_op, from, id, ack) =
                         crate::monitor_link::UnlinkOp::take_signal(node)
-                            .expect("lazy unlink node has an unlink operation");
+                            .expect("host unlink node has an unlink operation");
                     let cost = if ack {
                         drop(unlink_op);
                         self.handle_unlink_ack_signal(from, id)
@@ -392,7 +440,7 @@ impl Process {
                     cnt += cost + 1;
                     continue;
                 }
-                if meta & arinsal_sched::LAZY_LINK != 0 {
+                if op == sigtag::OP_LINK {
                     // ERTS_SIG_Q_OP_LINK: the receiver inserts the same ErtsLink allocation
                     // that arrived as the signal node.
                     let link =
@@ -410,7 +458,7 @@ impl Process {
                 // them apart. A monitor costs 2; a demonitor 1, plus 1 when it released the
                 // target half; then the `cnt++` every signal gets after the switch.
                 let half = crate::proc_create::ProcessMonitorData::take_signal_half(node)
-                    .expect("lazy signal other than link, unlink and DOWN is a monitor half");
+                    .expect("a host signal other than link, unlink and DOWN is a monitor half");
                 if half.view().is_target() {
                     self.insert_target_process_monitor_half(half);
                     cnt += 2 + 1;
@@ -467,7 +515,7 @@ impl Process {
                 *self.inbox.flags_mut() |= crate::receive::FS_FLUSHED_SIGS;
                 break Ok(self.sig_cont_empty());
             }
-            if !node.is_lazy() && !matches!(node.payload, Payload::Signal(_)) {
+            if !node.is_host() && !matches!(node.payload, Payload::Signal(_)) {
                 // ERTS_SIG_Q_OP_ALTACT_MSG: a priority message enters the priority queue.
                 match self.move_message(ctx, node) {
                     Ok(delivered) => {
@@ -481,26 +529,27 @@ impl Process {
                     Err(error) => break Err(error),
                 }
             }
-            let Event { from, payload } = &*node;
+            let from = node.from();
+            let Event { payload } = &*node;
             if let Payload::Signal(Signal::Unlink(id)) = payload {
-                let cost = self.handle_unlink_signal(ctx, sender_pid(*from), *id, None)?;
+                let cost = self.handle_unlink_signal(ctx, sender_pid(from), *id, None)?;
                 cnt += cost + 1;
                 continue;
             }
             if let Payload::Signal(Signal::Link) = payload {
                 if let Err(duplicate) = self
                     .links
-                    .lookup_insert(crate::proc_create::process_link(sender_pid(*from), false))
+                    .lookup_insert(crate::proc_create::process_link(sender_pid(from), false))
                 {
                     drop(duplicate);
                 } else {
-                    self.trace_getting_linked(ctx, sender_pid(*from));
+                    self.trace_getting_linked(ctx, sender_pid(from));
                 }
                 cnt += 1;
                 continue;
             }
-            let Event { from, payload } = node.into_value();
-            let from = sender_pid(from);
+            let from = sender_pid(node.from());
+            let Event { payload } = node.into_value();
             if let Payload::Signal(Signal::Rpc(rpc)) = payload {
                 // ERTS_SIG_Q_OP_RPC: `cnt += handle_rpc(c_p, sig, cnt, limit, &yield)`.
                 match self.handle_rpc(ctx, from, *rpc, cnt, limit, &mut yield_) {
@@ -1450,7 +1499,7 @@ impl Process {
         let max_reds = reds;
         let result = self
             .handle_incoming(ctx, &mut reds, max_reds, false)
-            .and_then(|done| Self::erts_bif_chk_exited(self, ctx).map(|()| done));
+            .and_then(|done| Self::erts_bif_chk_exited(self, ctx.scheduler_data()).map(|()| done));
         self.set_gc_enabled(gc);
         let done = !matches!(result, Ok(false));
         if let Err(error) = result {

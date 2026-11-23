@@ -130,12 +130,7 @@ pub trait ModuleEnv {
     fn light_bif_fragment(&self) -> usize {
         0
     }
-    /// Return the light-BIF fragment for exports the helper dispatches (no BIF pointer).
-    fn light_bif_helper_fragment(&self) -> usize {
-        self.light_bif_fragment()
-    }
-    /// The BIF `send/2` calls through `call_light_bif_shared`, or zero when the helper
-    /// dispatches it.
+    /// The BIF `send/2` calls through `call_light_bif_shared`.
     fn send_bif_func(&self) -> usize {
         0
     }
@@ -3452,12 +3447,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:612-624 (emit_send), OTP-29.1.1.
                 let entry = env.send_export_entry();
                 let bif = env.send_bif_func();
-                let fragment = if bif != 0 {
-                    env.light_bif_fragment()
-                } else {
-                    env.light_bif_helper_fragment()
-                };
-                assembler.emit_send(fragment, entry, bif)
+                assembler.emit_send(env.light_bif_fragment(), entry, bif)
             }
             _ => unreachable!(),
         },
@@ -3684,12 +3674,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     return Err(EmitError::Operand("light BIF import is missing".to_owned()));
                 }
                 let bif = env.import_bif(beam, import);
-                let fragment = if bif != 0 {
-                    env.light_bif_fragment()
-                } else {
-                    env.light_bif_helper_fragment()
-                };
-                assembler.dispatch_light_bif(fragment, import, bif)
+                assembler.dispatch_light_bif(env.light_bif_fragment(), import, bif)
             }
             erts_tables::GENOP_I_CALL_EXT_LAST_2 => {
                 count(2)?;

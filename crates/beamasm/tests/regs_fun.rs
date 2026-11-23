@@ -164,8 +164,7 @@ fn run_with_literals(
 // which deallocates before `br` (instr_fun.cpp:425-455).
 fn unloaded_fun_term() -> u64 {
     let fragments: &'static DispatchFragments = Box::leak(Box::new(
-        DispatchFragments::with_fun_helpers(0, 0, 0, 0, resolve_fun as *const () as usize, 0)
-            .unwrap(),
+        DispatchFragments::with_fun_helpers(0, 0, resolve_fun as *const () as usize, 0).unwrap(),
     ));
     let dispatch: &'static [u64; 4] = Box::leak(Box::new([fragments.unloaded_fun() as u64; 4]));
     let thing: &'static [u64; 2] = Box::leak(Box::new([(1 << 8) | 0x14, dispatch.as_ptr() as u64]));

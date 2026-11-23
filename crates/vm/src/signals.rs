@@ -665,25 +665,6 @@ fn finish_demonitor_origin(
     }
 }
 
-/// Resolve a process BIF before the process-independent BIF table.
-#[cfg_attr(
-    target_arch = "x86_64",
-    allow(
-        dead_code,
-        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-    )
-)]
-pub(crate) fn call(
-    _vm: &mut Vm,
-    _process: &mut Process,
-    _ctx: &mut RunCtx<'_, crate::Process>,
-    _module: &str,
-    _function: &str,
-    _args: &[Term],
-) -> Option<Result<Term, VmError>> {
-    None
-}
-
 /// `monitor(port, Target)`: a port id, a registered name or `{Name, node()}`.
 // Port of erts/emulator/beam/bif.c:895-945 (monitor/3, type `port`), OTP-29.1.1.
 pub(crate) fn monitor_port(

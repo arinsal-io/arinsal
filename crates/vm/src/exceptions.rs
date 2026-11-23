@@ -18,19 +18,7 @@ pub struct Trap {
     pub(super) untrappable: bool,
 }
 
-impl Trap {
-    /// The trace of this exception is still to be saved from the raising BIF (`save_raw`).
-    #[cfg_attr(
-        target_arch = "x86_64",
-        allow(
-            dead_code,
-            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-        )
-    )]
-    pub(super) fn is_raw_bif_failure(&self) -> bool {
-        self.trace.is_none()
-    }
-}
+impl Trap {}
 
 /// An uncaught Erlang exception detached from the process heap.
 #[derive(Debug)]
@@ -396,19 +384,10 @@ fn save_raw(
     class: Class,
     top: Option<&stacktrace::TopFrame>,
 ) -> Result<Term, VmError> {
-    let error_pc = std::mem::take(&mut p.native_error_pc);
-    // `handle_error` passes its `pc` directly to `save_stacktrace`; frame identity is
-    // resolved later by `build_stacktrace` through the active ranges table.
-    let native_pc = (error_pc != 0).then_some(error_pc);
     if stacktrace::class_from_freason(p.heap.abi.exc.freason) != Some(class) {
         p.heap.abi.exc.freason = stacktrace::class_to_freason(Some(class));
     }
-    Ok(stacktrace::save_from_top(
-        p,
-        native_pc.unwrap_or(0),
-        registers,
-        top,
-    ))
+    Ok(stacktrace::save_from_top(p, 0, registers, top))
 }
 
 fn save_explicit(p: &mut Process, trace: Term, class: Class) -> Result<Term, VmError> {

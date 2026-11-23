@@ -433,6 +433,11 @@ impl RemoteObject {
             None => arinsal_term::copy_term(self.target, heap),
         }
     }
+
+    pub(crate) fn heap_words(self) -> usize {
+        self.name
+            .map_or_else(|| arinsal_term::size_object(self.target), |_| 3)
+    }
 }
 
 /// The [`RemoteObject`] of a monitor of a remote process.

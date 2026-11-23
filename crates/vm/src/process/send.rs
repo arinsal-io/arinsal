@@ -395,10 +395,7 @@ impl Process {
     // OTP-29.1.1.
     /// A message envelope in a node of its own.
     fn message_node(from: Pid, envelope: Message) -> MessageNode {
-        arinsal_sched::OwnedSignal::new(Event {
-            from: from.into(),
-            payload: Payload::Message(envelope),
-        })
+        arinsal_sched::plain_event_node(from.into(), Payload::Message(envelope))
     }
 
     /// `erts_send_message` with the sender's `c_p->scheduler_data`: a caller that holds the
@@ -473,7 +470,7 @@ impl Process {
         } else {
             // Size once. The on-heap attempt and the fragment fallback both consume it
             // (erts_send_message: size_object_litopt, then alloc, then copy_struct_litopt).
-            let literals = arinsal_term::LiteralAreas::current();
+            let literals = arinsal_term::copy_literal_areas();
             let words = if value.is_pointer() {
                 arinsal_term::size_object_litopt(value, &literals)
             } else {
@@ -548,6 +545,7 @@ impl Process {
                     envelope.apply_seq_state(std::mem::take(&mut seq_token.seq));
                     envelope.alias = seq_token.alias;
                 }
+                arinsal_sched::event_node_set_tag(&mut node);
                 node
             };
             (node, words)

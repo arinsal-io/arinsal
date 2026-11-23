@@ -2470,32 +2470,3 @@ fn load_nif_bif_error(process: &mut Process) -> Result<Term, VmError> {
         "load_nif/2 must be explicitly called from the NIF module. It cannot be called through apply/3.",
     )
 }
-
-/// Dispatches `load_nif` and dynamic NIF entries on the scheduler.
-pub(crate) fn call(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    module: &str,
-    function: &str,
-    args: super::NativeArgs,
-) -> Option<Result<Term, VmError>> {
-    args.with_values(process, |process, values| {
-        call_values(vm, process, ctx, module, function, values)
-    })
-}
-
-fn call_values(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    module: &str,
-    function: &str,
-    args: &[Term],
-) -> Option<Result<Term, VmError>> {
-    install_hub(process, ctx);
-    if let Some(handle) = handler(module, function, args.len() as u8) {
-        return Some(handle(vm, process, ctx, args));
-    }
-    None
-}

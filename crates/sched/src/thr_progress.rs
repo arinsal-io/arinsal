@@ -268,6 +268,7 @@ pub(crate) fn init(
     );
     let installed = arinsal_alloc::sspa::install_progress_ops(arinsal_alloc::sspa::ProgressOps {
         current: sspa_current,
+        later: sspa_later,
         has_reached: sspa_has_reached,
         is_managed: sspa_is_managed,
     });
@@ -306,6 +307,19 @@ fn sspa_current(_: usize) -> u64 {
     INTRNL
         .get()
         .map_or(0, |progress| progress.current.load(Ordering::Acquire))
+}
+
+// Port of erts_thr_progress_later(NULL), erl_thr_progress.h:245, OTP-29.1.1.
+fn sspa_later() -> u64 {
+    if sspa_is_managed() {
+        with_tpd(|tpd| {
+            let tpd = tpd.expect("managed thread has thread progress data");
+            fence(Ordering::SeqCst);
+            current_to_later(tpd.confirmed)
+        })
+    } else {
+        current_to_later(sspa_current(0))
+    }
 }
 
 fn sspa_has_reached(scheduler: usize, value: u64) -> bool {
@@ -1511,6 +1525,20 @@ mod tests {
         assert!(has_passed(1, 3u64 << 62 | 1));
         assert!(has_reached_this(7, 7));
         assert!(!has_reached_this(6, 7));
+    }
+
+    #[test]
+    fn later_uses_the_calling_managed_threads_confirmation() {
+        let progress = progress(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let managed = register_managed_thread(&progress, 0);
+                managed.0.borrow_mut().confirmed = 40;
+                assert_eq!(sspa_current(0), 0);
+                assert_eq!(sspa_later(), 42);
+                unregister_managed_thread();
+            });
+        });
     }
 
     struct FlagOp {

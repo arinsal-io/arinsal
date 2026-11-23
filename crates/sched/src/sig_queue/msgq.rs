@@ -16,7 +16,7 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 
 use super::raw::{self, PrivQInner};
-use super::{Iter, IterMut, OwnedSignal, SignalNode, SignalQueue};
+use super::{Iter, IterMut, OwnedSignal, SignalHost, SignalNode, SignalQueue};
 use arinsal_term::ErtsSignalPrivQueues;
 
 /// A `next` field: `&first` or `&node.next` (`ErtsMessage **`).
@@ -24,25 +24,25 @@ type NextPtr<T> = *mut Option<NonNull<SignalNode<T>>>;
 
 /// A `next` field of a message queue (`ErtsMessage **`), as callers hold it: the save pointer,
 /// `last`, or the `prev_next` of a marker. Only this module reads through it.
-pub struct NextField<T>(NextPtr<T>);
+pub struct NextField<T: SignalHost>(NextPtr<T>);
 
-impl<T> Clone for NextField<T> {
+impl<T: SignalHost> Clone for NextField<T> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T> Copy for NextField<T> {}
+impl<T: SignalHost> Copy for NextField<T> {}
 
-impl<T> PartialEq for NextField<T> {
+impl<T: SignalHost> PartialEq for NextField<T> {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self.0, other.0)
     }
 }
 
-impl<T> Eq for NextField<T> {}
+impl<T: SignalHost> Eq for NextField<T> {}
 
-impl<T> std::fmt::Debug for NextField<T> {
+impl<T: SignalHost> std::fmt::Debug for NextField<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "NextField({:p})", self.0)
     }
@@ -57,17 +57,25 @@ pub const RECV_MARKER_TYPE_PRIO_Q_END: i8 = 2;
 /// `ERTS_RECV_MARKER_TYPE_PRIO_Q_CONT`.
 pub const RECV_MARKER_TYPE_PRIO_Q_CONT: i8 = 3;
 
-const LAZY_HEADER_WORDS: usize =
-    arinsal_term::message::LAZY_HEADER_BYTES / std::mem::size_of::<usize>();
+/// `ERTS_RECV_MARKER_TAG`.
+// Port of erts/emulator/beam/erl_proc_sig_queue.h (ERTS_RECV_MARKER_TAG), OTP-29.1.1.
+pub const RECV_MARKER_TAG: usize = arinsal_term::message::sigtag::make_tag(
+    arinsal_term::message::sigtag::OP_RECV_MARK,
+    arinsal_term::message::sigtag::TYPE_UNDEFINED,
+    0,
+);
+
+const NODE_HEADER_WORDS: usize =
+    arinsal_term::message::NODE_HEADER_BYTES / std::mem::size_of::<usize>();
 
 /// `ErtsRecvMarker`: a marker of the process's marker block. While queued, its header is the
-/// signal node (a lazy node with [`crate::LAZY_RECV_MARKER`] meta) linked in the middle queue
+/// signal node (a host-overlaid node tagged [`RECV_MARKER_TAG`]) linked in the middle queue
 /// or the message queue; the block owns it, the queues never free it.
 // Port of erts/emulator/beam/erl_message.h (ErtsRecvMarker), OTP-29.1.1.
 #[repr(C)]
-pub struct RecvMarker<T> {
+pub struct RecvMarker<T: SignalHost> {
     /// `sig`: the queue header, written when the marker is inserted.
-    header: [usize; LAZY_HEADER_WORDS],
+    header: [usize; NODE_HEADER_WORDS],
     /// `prev_next`: the `next` field that points at this marker in the message queue.
     prev_next: NextPtr<T>,
     pub mark_type: i8,
@@ -82,12 +90,12 @@ pub struct RecvMarker<T> {
 
 // SAFETY: a marker is owned by its block; `prev_next` only names a field of the same process's
 // queues.
-unsafe impl<T: Send> Send for RecvMarker<T> {}
+unsafe impl<T: SignalHost + Send> Send for RecvMarker<T> {}
 
-impl<T> Default for RecvMarker<T> {
+impl<T: SignalHost> Default for RecvMarker<T> {
     fn default() -> Self {
         Self {
-            header: [0; LAZY_HEADER_WORDS],
+            header: [0; NODE_HEADER_WORDS],
             prev_next: std::ptr::null_mut(),
             mark_type: RECV_MARKER_TYPE_RECV,
             pass: 0,
@@ -101,7 +109,7 @@ impl<T> Default for RecvMarker<T> {
     }
 }
 
-impl<T> RecvMarker<T> {
+impl<T: SignalHost> RecvMarker<T> {
     /// Initialise one of the two markers stored on an `ErtsYieldAdjMsgQ`.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:7893-7914 (init_yield_marker), OTP-29.1.1.
     pub fn init_yield(&mut self) {
@@ -117,13 +125,13 @@ impl<T> RecvMarker<T> {
     }
 
     /// The signal node of the marker, to link into a queue (`markp->sig.common.tag =
-    /// ERTS_RECV_MARKER_TAG`). `materialise` is never called for a marker: the queues hand
+    /// ERTS_RECV_MARKER_TAG`). `take_host` is never called for a marker: the queues hand
     /// marker nodes back to the block.
-    pub fn signal(&mut self, materialise: unsafe fn(NonNull<u8>) -> T) -> OwnedSignal<T> {
-        OwnedSignal::lazy(
+    pub fn signal(&mut self) -> OwnedSignal<T> {
+        OwnedSignal::host_node(
             NonNull::from(&mut self.header).cast(),
-            crate::LAZY_RECV_MARKER,
-            materialise,
+            RECV_MARKER_TAG,
+            arinsal_term::Term::NIL,
         )
     }
 
@@ -143,9 +151,13 @@ impl<T> RecvMarker<T> {
 
     /// The marker whose header is `node`, when `node` is a marker node.
     fn of(node: NonNull<SignalNode<T>>) -> Option<NonNull<RecvMarker<T>>> {
-        OwnedSignal::lazy_meta_of(node)
-            .is_some_and(crate::is_recv_marker_meta)
-            .then(|| node.cast())
+        Self::is_marker_node(node).then(|| node.cast())
+    }
+
+    /// `ERTS_SIG_IS_RECV_MARKER` of a node a queue holds.
+    pub(crate) fn is_marker_node(node: NonNull<SignalNode<T>>) -> bool {
+        arinsal_term::message::sigtag::op(OwnedSignal::tag_of(node))
+            == arinsal_term::message::sigtag::OP_RECV_MARK
     }
 
     /// The address of the marker of a marker node taken out of a queue; the block keeps
@@ -157,20 +169,21 @@ impl<T> RecvMarker<T> {
 
     /// Whether `signal` is a marker node.
     pub fn is_marker(signal: &OwnedSignal<T>) -> bool {
-        signal.lazy_meta().is_some_and(crate::is_recv_marker_meta)
+        arinsal_term::message::sigtag::op(signal.tag())
+            == arinsal_term::message::sigtag::OP_RECV_MARK
     }
 }
 
 /// The two queue markers retained by `ErtsCLAData` while a copy-literal operation yields.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:224-230 (ErtsYieldAdjMsgQ), OTP-29.1.1.
-pub struct YieldAdjMsgQ<T> {
+pub struct YieldAdjMsgQ<T: SignalHost> {
     /// The next position to scan in the message queue.
     pub next: RecvMarker<T>,
     /// The end of the message range preceding the copy-literal signal.
     pub last: RecvMarker<T>,
 }
 
-impl<T> Default for YieldAdjMsgQ<T> {
+impl<T: SignalHost> Default for YieldAdjMsgQ<T> {
     fn default() -> Self {
         let mut next = RecvMarker::default();
         let mut last = RecvMarker::default();
@@ -180,13 +193,13 @@ impl<T> Default for YieldAdjMsgQ<T> {
     }
 }
 
-impl<T> Clone for YieldAdjMsgQ<T> {
+impl<T: SignalHost> Clone for YieldAdjMsgQ<T> {
     fn clone(&self) -> Self {
         Self::default()
     }
 }
 
-impl<T> std::fmt::Debug for YieldAdjMsgQ<T> {
+impl<T: SignalHost> std::fmt::Debug for YieldAdjMsgQ<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("YieldAdjMsgQ")
             .field("next_in_msgq", &self.next.in_msgq)
@@ -195,29 +208,29 @@ impl<T> std::fmt::Debug for YieldAdjMsgQ<T> {
     }
 }
 
-impl<T> PartialEq for YieldAdjMsgQ<T> {
+impl<T: SignalHost> PartialEq for YieldAdjMsgQ<T> {
     fn eq(&self, other: &Self) -> bool {
         self.next.in_msgq == other.next.in_msgq && self.last.in_msgq == other.last.in_msgq
     }
 }
 
-impl<T> Eq for YieldAdjMsgQ<T> {}
+impl<T: SignalHost> Eq for YieldAdjMsgQ<T> {}
 
 /// The message queue (`sig_qs.first`/`last`/`save`/`mq_len`).
 ///
 /// The words live in `ErtsSignalPrivQueues` of the process prefix (`p->sig_qs`, inline in the
 /// process struct as in erts), which [`MessageQueueList::bind`] names once the block is placed.
 /// A handle, not a second copy of the list.
-pub struct MessageQueueList<T> {
+pub struct MessageQueueList<T: SignalHost> {
     bound: *mut ErtsSignalPrivQueues,
     _values: PhantomData<T>,
 }
 
 // SAFETY: the list owns its nodes like a `Vec` owns its values; `last` and `save` only name
 // fields of the list or of its nodes. `bound` is either null or the process prefix.
-unsafe impl<T: Send> Send for MessageQueueList<T> {}
+unsafe impl<T: SignalHost + Send> Send for MessageQueueList<T> {}
 
-impl<T> Default for MessageQueueList<T> {
+impl<T: SignalHost> Default for MessageQueueList<T> {
     /// A queue not yet placed: erts' process block before erl_create_process sets
     /// `last = save = &first`. It holds no words until [`MessageQueueList::bind`].
     fn default() -> Self {
@@ -228,7 +241,7 @@ impl<T> Default for MessageQueueList<T> {
     }
 }
 
-impl<T> Drop for MessageQueueList<T> {
+impl<T: SignalHost> Drop for MessageQueueList<T> {
     fn drop(&mut self) {
         if self.bound.is_null() {
             return;
@@ -247,7 +260,7 @@ impl<T> Drop for MessageQueueList<T> {
     }
 }
 
-impl<T> MessageQueueList<T> {
+impl<T: SignalHost> MessageQueueList<T> {
     fn q(&self) -> &PrivQInner<T> {
         raw::privq_inner(self.qs())
     }
@@ -580,13 +593,8 @@ impl<T> MessageQueueList<T> {
     /// `insert_prio_q_marker`: link `marker` at `field`; `last`, `save` and the `prev_next`
     /// of a marker that followed move past it.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:8970 (insert_prio_q_marker), OTP-29.1.1.
-    pub fn insert_marker_at(
-        &mut self,
-        field: NextField<T>,
-        marker: &mut RecvMarker<T>,
-        materialise: unsafe fn(NonNull<u8>) -> T,
-    ) {
-        let node = marker.signal(materialise).into_raw();
+    pub fn insert_marker_at(&mut self, field: NextField<T>, marker: &mut RecvMarker<T>) {
+        let node = marker.signal().into_raw();
         // SAFETY: `field` is a `next` field of this list; `node` is the marker's unlinked node.
         unsafe {
             let mark_next: NextPtr<T> = &raw mut (*node.as_ptr()).next;
@@ -656,80 +664,87 @@ mod tests {
     use super::*;
     use crate::mailbox::InSignal;
 
-    impl InSignal for u32 {
-        fn is_message(&self) -> bool {
-            true
-        }
+    use crate::sig_queue::test_value::Val;
+
+    type V = Val<u32>;
+
+    fn node(value: u32) -> OwnedSignal<V> {
+        OwnedSignal::new(
+            InSignal::tag(&Val(value)),
+            arinsal_term::Term::NIL,
+            Val(value),
+        )
     }
 
-    fn values(list: &MessageQueueList<u32>) -> Vec<u32> {
-        list.iter().copied().collect()
+    fn values(list: &MessageQueueList<V>) -> Vec<u32> {
+        list.iter().map(|v| v.0).collect()
     }
 
     #[test]
     fn save_pointer_follows_push_unlink_and_splice() {
         let mut qs = Box::<ErtsSignalPrivQueues>::default();
-        let mut list = MessageQueueList::<u32>::default();
+        let mut list = MessageQueueList::<V>::default();
         list.bind(&mut qs);
         list.init_in_place();
         assert!(list.peek().is_none());
-        list.push_back(OwnedSignal::new(1));
-        assert_eq!(list.peek(), Some(&1));
-        list.push_back(OwnedSignal::new(2));
+        list.push_back(node(1));
+        assert_eq!(list.peek(), Some(&Val(1)));
+        list.push_back(node(2));
         list.set_save_next();
-        assert_eq!(list.peek(), Some(&2));
+        assert_eq!(list.peek(), Some(&Val(2)));
         list.set_save_next();
         assert!(list.peek().is_none());
         // A message linked at the end arrives at a save pointer at the end.
-        list.push_back(OwnedSignal::new(3));
-        assert_eq!(list.peek(), Some(&3));
+        list.push_back(node(3));
+        assert_eq!(list.peek(), Some(&Val(3)));
         let mut other = SignalQueue::default();
-        other.push_back(4);
-        other.push_back(5);
+        other.push_back(Val(4));
+        other.push_back(Val(5));
         list.append(&mut other);
         assert!(other.is_empty());
         assert_eq!(values(&list), [1, 2, 3, 4, 5]);
-        assert_eq!(list.unlink_at_save().map(OwnedSignal::into_value), Some(3));
-        assert_eq!(list.peek(), Some(&4));
+        assert_eq!(
+            list.unlink_at_save().map(OwnedSignal::into_value),
+            Some(Val(3))
+        );
+        assert_eq!(list.peek(), Some(&Val(4)));
         list.set_save_end();
         assert!(list.peek().is_none());
         list.set_save_first();
         for _ in 0..3 {
             list.set_save_next();
         }
-        assert_eq!(list.unlink_at_save().map(OwnedSignal::into_value), Some(5));
+        assert_eq!(
+            list.unlink_at_save().map(OwnedSignal::into_value),
+            Some(Val(5))
+        );
         // `last` moved back to the node before the removed one.
-        list.push_back(OwnedSignal::new(6));
+        list.push_back(node(6));
         assert_eq!(values(&list), [1, 2, 4, 6]);
         list.set_save_first();
         assert!(list.save_is_first());
         while list.unlink_at_save().is_some() {}
         assert!(list.is_empty());
-        list.push_back(OwnedSignal::new(7));
-        assert_eq!((list.len(), list.peek()), (1, Some(&7)));
-    }
-
-    /// Never called: the list hands marker nodes back to their block.
-    unsafe fn no_value(_: NonNull<u8>) -> u32 {
-        unreachable!("a marker node has no value")
+        list.push_back(node(7));
+        assert_eq!((list.len(), list.peek()), (1, Some(&Val(7))));
     }
 
     #[test]
     fn markers_are_linked_passed_and_removed_without_counting() {
-        let mut markers: Box<[RecvMarker<u32>; 2]> = Box::default();
+        let mut markers: Box<[RecvMarker<V>; 2]> = Box::default();
         let mut qs = Box::<ErtsSignalPrivQueues>::default();
-        let mut list = MessageQueueList::<u32>::default();
+        let mut list = MessageQueueList::<V>::default();
         list.bind(&mut qs);
         list.init_in_place();
-        list.push_back(OwnedSignal::new(1));
+        list.push_back(node(1));
         let [first_marker, second_marker] = &mut *markers;
-        list.push_back(first_marker.signal(no_value));
-        list.push_back(second_marker.signal(no_value));
-        list.push_back(OwnedSignal::new(2));
+        list.push_back(first_marker.signal());
+        list.push_back(second_marker.signal());
+        list.push_back(node(2));
         assert_eq!((list.len(), values(&list)), (1 + 1, vec![1, 2]));
         assert_eq!(
             list.iter_with_fragments()
-                .map(|(value, words)| (*value, words.is_none()))
+                .map(|(value, words)| (value.0, words.is_none()))
                 .collect::<Vec<_>>(),
             [(1, true), (2, true)]
         );
@@ -746,10 +761,13 @@ mod tests {
         assert_eq!(second_marker.prev_next(), after_first);
         let after_second = second_marker.next_field();
         list.set_save_field(after_second);
-        assert_eq!(list.peek(), Some(&2));
+        assert_eq!(list.peek(), Some(&Val(2)));
         // Unlinking message 1 moves the first marker's `prev_next` to `first`.
         list.set_save_first();
-        assert_eq!(list.unlink_at_save().map(OwnedSignal::into_value), Some(1));
+        assert_eq!(
+            list.unlink_at_save().map(OwnedSignal::into_value),
+            Some(Val(1))
+        );
         let first = list.first_field();
         assert_eq!(first_marker.prev_next(), first);
         // Removing a marker whose `next` field is `save` moves `save` back.
@@ -758,14 +776,17 @@ mod tests {
         assert_eq!(list.save_field(), first);
         assert_eq!(second_marker.prev_next(), first);
         list.set_save_field(after_second);
-        assert_eq!(list.unlink_at_save().map(OwnedSignal::into_value), Some(2));
+        assert_eq!(
+            list.unlink_at_save().map(OwnedSignal::into_value),
+            Some(Val(2))
+        );
         assert_eq!(list.last_field(), after_second);
         list.remove_marker(second_marker);
         assert_eq!((list.last_field(), list.len()), (first, 0));
         assert!(list.is_empty());
         // A queue dropped with a marker in it leaves the marker to its block.
-        list.push_back(second_marker.signal(no_value));
-        list.push_back(OwnedSignal::new(3));
+        list.push_back(second_marker.signal());
+        list.push_back(node(3));
         drop(list);
     }
 
@@ -774,24 +795,27 @@ mod tests {
         // Port of erts/emulator/beam/erl_proc_sig_queue.c:9429-9482
         // (insert_prepared_prio_msg_attached): END at first, CONT at save, save at
         // END.prev_next, then the prio message before END.
-        let mut markers: Box<[RecvMarker<u32>; 2]> = Box::default();
+        let mut markers: Box<[RecvMarker<V>; 2]> = Box::default();
         let mut qs = Box::<ErtsSignalPrivQueues>::default();
-        let mut list = MessageQueueList::<u32>::default();
+        let mut list = MessageQueueList::<V>::default();
         list.bind(&mut qs);
         list.init_in_place();
-        list.push_back(OwnedSignal::new(1));
+        list.push_back(node(1));
         let [end, cont] = &mut *markers;
         end.mark_type = RECV_MARKER_TYPE_PRIO_Q_END;
         cont.mark_type = RECV_MARKER_TYPE_PRIO_Q_CONT;
         let first = list.first_field();
-        list.insert_marker_at(first, end, no_value);
+        list.insert_marker_at(first, end);
         let save = list.save_field();
-        list.insert_marker_at(save, cont, no_value);
+        list.insert_marker_at(save, cont);
         list.set_save_field(end.prev_next());
-        list.insert_before_marker(end, OwnedSignal::new(99));
-        assert_eq!(list.peek(), Some(&99));
+        list.insert_before_marker(end, node(99));
+        assert_eq!(list.peek(), Some(&Val(99)));
         assert_eq!(values(&list), [99, 1]);
-        assert_eq!(list.unlink_at_save().map(OwnedSignal::into_value), Some(99));
+        assert_eq!(
+            list.unlink_at_save().map(OwnedSignal::into_value),
+            Some(Val(99))
+        );
         assert!(list.marker_at(list.save_field()).is_some());
         assert_eq!(list.peek(), None);
         assert_eq!(values(&list), [1]);

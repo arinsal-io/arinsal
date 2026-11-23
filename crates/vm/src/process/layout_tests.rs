@@ -291,7 +291,8 @@ fn queued_event_stays_compact() {
     assert_eq!(std::mem::size_of::<Message>(), 32);
     assert_eq!(std::mem::size_of::<arinsal_sched::Signal<Message>>(), 24);
     assert_eq!(std::mem::size_of::<arinsal_sched::Payload<Message>>(), 32);
-    assert_eq!(std::mem::size_of::<arinsal_sched::Event<Message>>(), 40);
+    // The sender (`Eterm from`) and the tag word are in the node header, not in the value.
+    assert_eq!(std::mem::size_of::<arinsal_sched::Event<Message>>(), 32);
     assert_eq!(
         std::mem::size_of::<arinsal_term::message::SignalNode<arinsal_sched::Event<Message>>>(),
         56

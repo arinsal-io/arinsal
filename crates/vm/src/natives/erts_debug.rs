@@ -1822,7 +1822,7 @@ fn remote_relations(
                             crate::process::CONTEXT_REDS,
                             true,
                         )?;
-                        Process::erts_bif_chk_exited(target, target_ctx)?;
+                        Process::erts_bif_chk_exited(target, target_ctx.scheduler_data())?;
                         if done || exiting(target) || Process::erts_proc_is_exiting(target_ctx) {
                             break Ok(());
                         }
@@ -1868,7 +1868,7 @@ fn current_relations(
             let mut reds = crate::process::CONTEXT_REDS;
             let done =
                 process.handle_incoming(ctx, &mut reds, crate::process::CONTEXT_REDS, true)?;
-            Process::erts_bif_chk_exited(process, ctx)?;
+            Process::erts_bif_chk_exited(process, ctx.scheduler_data())?;
             if done || exiting(process) || Process::erts_proc_is_exiting(ctx) {
                 break;
             }

@@ -90,6 +90,13 @@ impl Task for Process {
                 crate::proc_create::raw::ERTS_PSD_SCHED_ID,
                 ctx.scheduler_id().unwrap_or(0),
             );
+            // `c_p->common` is already present when `erts_schedule` traces the first schedule-in.
+            // Attach its direct view before trace emission, which reads trace flags and refs.
+            if process.signal_probe().is_none()
+                && let Some(probe) = ctx.signal_probe()
+            {
+                process.set_signal_probe(Some(probe));
+            }
             // Port of erts/emulator/beam/erl_process.c:10292 (erts_schedule: `if
             // (ERTS_IS_P_TRACED_FL(p, F_TRACE_SCHED...) || exiting) trace_schedule_in(p,
             // state)`), OTP-29.1.1.
@@ -98,13 +105,6 @@ impl Task for Process {
             let trace_flags = ctx.erts_trace_flags();
             if trace_flags != 0 || exiting {
                 trace_schedule_in_procs(process, ctx, trace_flags, exiting);
-            }
-            // The light BIF path has no scheduler context. A probe is the process-side
-            // `sig_inq` flag (`ERTS_PSFLG_MSG_SIG_IN_Q`) it checks before collecting.
-            if process.signal_probe().is_none()
-                && let Some(probe) = ctx.signal_probe()
-            {
-                process.set_signal_probe(Some(probe));
             }
             if process.receive_timeout_pos.is_some() {
                 process.receive_timeout_schedule_in();
@@ -309,15 +309,15 @@ impl Task for Process {
         self.cold = None;
     }
 
-    fn reap_signals(&mut self, pid: Pid, events: Vec<Event<Message>>) {
+    fn reap_signals(&mut self, pid: Pid, events: Vec<(Term, Event<Message>)>) {
         let mut monitors = Vec::new();
         let mut links = Vec::new();
         let mut unlink_acks = Vec::new();
         let mut literal_replies = Vec::new();
-        for event in events {
+        for (event_from, event) in events {
             match event.payload {
                 Payload::Signal(Signal::Monitor { half }) => {
-                    monitors.push((half.view().reference(), sender_pid(event.from)));
+                    monitors.push((half.view().reference(), sender_pid(event_from)));
                 }
                 Payload::Signal(Signal::MonitorOpaque { reference, shared }) => {
                     if shared
@@ -325,12 +325,12 @@ impl Task for Process {
                         .downcast_ref::<arinsal_nif::ResourceMonitor>()
                         .is_none()
                     {
-                        monitors.push((reference, sender_pid(event.from)));
+                        monitors.push((reference, sender_pid(event_from)));
                     }
                 }
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:7426 (erts_proc_exit_handle_signal),
                 // OTP-29.1.1: a link that reaches a process after its exit handling gets `noproc`.
-                Payload::Signal(Signal::Link) => links.push(sender_pid(event.from)),
+                Payload::Signal(Signal::Link) => links.push(sender_pid(event_from)),
                 Payload::Signal(Signal::DistLink(shared)) => {
                     if let Some(link) = crate::dist::DistLinkHalf::take(&shared) {
                         crate::dist::proc_exit_handle_link(
@@ -357,8 +357,8 @@ impl Task for Process {
                     }
                 }
                 Payload::Signal(Signal::Unlink(id)) => {
-                    links.retain(|from| *from != sender_pid(event.from));
-                    unlink_acks.push((sender_pid(event.from), id));
+                    links.retain(|from| *from != sender_pid(event_from));
+                    unlink_acks.push((sender_pid(event_from), id));
                 }
                 Payload::Signal(
                     Signal::Demonitor(reference) | Signal::DistDemonitor(reference),

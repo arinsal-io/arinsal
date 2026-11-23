@@ -120,9 +120,6 @@ pub struct FinalizedModule {
     /// Patch sites of line breakpoints: source line, offset of the `b next` word and its
     /// original encoding (restored when the breakpoint is disabled).
     pub line_breakpoints: Vec<(u32, usize, u32)>,
-    /// For each line-breakpoint site, ascending: the return-address offset after the `bl`
-    /// and the branch site offset used to recover the instrumented function's source line.
-    pub line_breakpoint_returns: Vec<(usize, usize)>,
     /// Literal patch sites in `literals[index].patches` order.
     literal_patches: std::collections::HashMap<i64, Vec<usize>>,
     /// `imports[index].patches`: the code-memory offsets of the literal-pool words holding the
@@ -344,7 +341,6 @@ pub struct BeamModuleAssembler {
     /// Line, live count and word offset recorded by `i_debug_line` until its trampoline.
     pending_debug_line: Option<(u32, u16)>,
     line_breakpoints: Vec<(u32, usize, Label)>,
-    line_breakpoint_returns: Vec<(usize, usize)>,
     current_function_label: Option<u32>,
     next_fresh_label: u32,
     dump_module: Option<String>,
@@ -633,7 +629,6 @@ impl BeamModuleAssembler {
             trace_breakpoints: IdMap::default(),
             pending_debug_line: None,
             line_breakpoints: Vec::new(),
-            line_breakpoint_returns: Vec::new(),
             current_function_label: None,
             next_fresh_label: 0x7000_0000,
             dump_module: None,
@@ -1070,7 +1065,6 @@ impl BeamModuleAssembler {
         self.fragment_call(fragment)?;
         self.code.bind(next)?;
         self.line_breakpoints.push((line, patch, next));
-        self.line_breakpoint_returns.push((patch + 8, patch));
         Ok(())
     }
 
@@ -1362,8 +1356,7 @@ impl BeamModuleAssembler {
     /// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:595-610 (emit_call_light_bif), OTP-29.1.1.
     /// The reduction check, the error pc and the trap continuation live in the shared
     /// fragment, the same place as `call_light_bif_shared`. ARG3 is the entry, ARG4 the
-    /// export and ARG8 the BIF (`bif`, or zero for an export the helper dispatches, which
-    /// calls the fragment that does not read it). The export is the one of import `import`.
+    /// export and ARG8 the BIF. The export is the one of import `import`.
     pub fn dispatch_light_bif(
         &mut self,
         fragment: usize,
@@ -1422,11 +1415,6 @@ impl BeamModuleAssembler {
         self.fragment_call(helper)?;
         crate::emit_leave_runtime(&mut self.code, 6, crate::Update::NONE)?;
         self.store_register(destination, Gpr::x(0))
-    }
-
-    /// Exits native execution so the scheduler can interpret a fun or apply call.
-    pub fn call_fun_or_apply(&mut self, target_pc: usize) -> Result<(), ModuleError> {
-        self.call_unported(target_pc)
     }
 
     /// Records the live X registers of a yielding continuation in `c_p->arity`, which the
@@ -1582,45 +1570,6 @@ impl BeamModuleAssembler {
             e.mov_const(XREGS[0], ok)
         })?;
         self.fragment_call(dispatch_return)
-    }
-
-    fn call_unported(&mut self, target_pc: usize) -> Result<(), ModuleError> {
-        let continuation = self.code.new_label();
-        self.code.emit(|e| {
-            // Preserve the BEAM call arguments before returning the interpreter
-            // call target to the scheduler in x0/x1.
-            e.str_uoff(
-                XREGS[0],
-                SCHEDULER_REGS,
-                crate::arm::beam_asm::tmp_mem_ref(0),
-            )?;
-            e.str_uoff(
-                XREGS[1],
-                SCHEDULER_REGS,
-                crate::arm::beam_asm::tmp_mem_ref(1),
-            )?;
-            Ok(())
-        })?;
-        self.code.adr(Gpr::x(2), continuation)?;
-        crate::emit_enter_runtime(
-            &mut self.code,
-            6,
-            crate::Update::HEAP_ALLOC
-                .union(crate::Update::REDUCTIONS)
-                .union(crate::Update::X_REGS),
-        )?;
-        self.code.emit(|e| {
-            e.mov_const(Gpr::x(1), target_pc as u64)?;
-            e.mov_const(Gpr::x(0), 2)?;
-            e.str_uoff(
-                Gpr::x(0),
-                SCHEDULER_REGS,
-                crate::arm::beam_asm::tmp_mem_ref(3),
-            )?;
-            e.ret(Gpr::x(30))
-        })?;
-        self.code.bind(continuation)?;
-        Ok(())
     }
 
     /// Emits a local tail call without pushing another continuation.
@@ -2837,7 +2786,6 @@ impl BeamModuleAssembler {
                 .collect(),
             trace_breakpoints,
             line_breakpoints,
-            line_breakpoint_returns: self.line_breakpoint_returns,
             literal_patches,
             import_patches,
         })

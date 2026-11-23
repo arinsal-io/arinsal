@@ -33,11 +33,6 @@ fn disabled_line_breakpoint_skips_trap_and_is_patchable() {
     // B with a positive word offset past the trap sequence.
     similar_asserts::assert_eq!(branch & 0xfc00_0000, 0x1400_0000);
     similar_asserts::assert_eq!(branch & 0x03ff_ffff, 2);
-    let [(resume, site)] = module.line_breakpoint_returns[..] else {
-        panic!("expected exactly one hit return address");
-    };
-    similar_asserts::assert_eq!(site, offset);
-    similar_asserts::assert_eq!(resume, offset + 8, "the shared call resumes after `b; bl`");
 
     let mut header = ProcessHeader::default();
     let mut regs = SchedulerRegisters::default();
