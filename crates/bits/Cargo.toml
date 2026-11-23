@@ -13,8 +13,6 @@ workspace = true
 arinsal-etf.workspace = true
 arinsal-term.workspace = true
 arinsal-arith.workspace = true
-num-bigint.workspace = true
-num-traits.workspace = true
 
 [dev-dependencies]
 arinsal-term-test-symbols = { path = "../term_test_symbols" }
@@ -22,3 +20,5 @@ arinsal-etf.workspace = true
 arinsal-difftest.workspace = true
 proptest.workspace = true
 similar-asserts = "2"
+num-bigint.workspace = true
+num-traits.workspace = true

@@ -9,7 +9,6 @@ use arinsal_sched::{
     RECV_MARKER_TYPE_YIELD, RecvMarker,
 };
 use arinsal_term::{Term, TermBuilder};
-use num_traits::ToPrimitive;
 use std::sync::atomic::Ordering;
 
 // Port of erts/emulator/beam/erl_message.h:322 (ERTS_RECV_MARKER_BLOCK_SIZE)
@@ -22,8 +21,9 @@ type Marker = RecvMarker<Event<Message>>;
 /// Decode the small or bignum integer held in `ErtsRecvMarkerBlock.ref`.
 // Port of erts/emulator/beam/erl_proc_sig_queue.h (erts_msgq_eq_recv_mark_id__), OTP-29.1.1.
 fn marker_id(term: Term) -> Option<i64> {
-    term.as_small()
-        .or_else(|| arinsal_term::raw::big_value(term).and_then(|value| value.to_i64()))
+    term.as_small().or_else(|| {
+        arinsal_term::raw::bignum_to_i128(term).and_then(|value| i64::try_from(value).ok())
+    })
 }
 
 /// `ErtsRecvMarkerBlock`: the receive markers of a process, allocated when the first is.
@@ -1258,14 +1258,8 @@ pub extern "C" fn erts_proc_sig_receive_helper(
         return 0;
     };
     let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-            if process.signal_probe().is_none() {
-                process.set_signal_probe(ctx.signal_probe());
-            }
-            process.receive_helper(ctx, fcalls - neg_o_reds)
-        })
+        process.receive_helper(esdp, fcalls - neg_o_reds)
     })
-    .flatten()
     .expect("native code runs inside an executor slice, which publishes its scheduler data");
     let (consumed, message, get_out) = match result {
         (consumed, crate::process::ReceiveHelper::Message) => (
@@ -1299,31 +1293,30 @@ pub extern "C" fn erts_msgq_set_save_next(header: *mut arinsal_beamasm::ProcessH
 #[cfg(test)]
 mod tests {
     use super::{MARKER_SLOTS, Process, Term};
-    use num_traits::ToPrimitive;
 
     #[test]
     fn marker_block_is_allocated_only_for_a_nonempty_mailbox() {
         let mut process = Process::new();
         arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
-        assert_eq!(
+        similar_asserts::assert_eq!(
             process.reserve_receive_marker().unwrap(),
             Term::atom(arinsal_term::atoms::UNDEFINED)
         );
         assert!(process.cold.is_none());
-        assert_eq!(process.heap.abi.sig_qs.recv_mrk_blk, 0);
+        similar_asserts::assert_eq!(process.heap.abi.sig_qs.recv_mrk_blk, 0);
         process.inbox.push_back(Term::small(7).unwrap());
         let first = process.reserve_receive_marker().unwrap();
-        assert_eq!(first, Term::small(arinsal_term::MIN_SMALL).unwrap());
+        similar_asserts::assert_eq!(first, Term::small(arinsal_term::MIN_SMALL).unwrap());
         let block = process.receive_marker_block.as_deref().unwrap();
-        assert_eq!(
+        similar_asserts::assert_eq!(
             process.heap.abi.sig_qs.recv_mrk_blk,
             std::ptr::from_ref(block) as usize
         );
         process.remove_message(None).unwrap();
         assert!(process.receive_marker_block.is_none());
-        assert_eq!(process.heap.abi.sig_qs.recv_mrk_blk, 0);
+        similar_asserts::assert_eq!(process.heap.abi.sig_qs.recv_mrk_blk, 0);
         process.inbox.push_back(Term::small(8).unwrap());
-        assert_ne!(first, process.reserve_receive_marker().unwrap());
+        similar_asserts::assert_eq!(first == process.reserve_receive_marker().unwrap(), false);
     }
 
     #[test]
@@ -1333,12 +1326,12 @@ mod tests {
         process.inbox.push_back(Term::small(7).unwrap());
         process.uniq_counter = arinsal_term::MAX_SMALL - arinsal_term::MIN_SMALL + 1;
         let marker = process.reserve_receive_marker().unwrap();
-        assert_eq!(marker.as_small(), None);
-        assert_eq!(
-            arinsal_term::raw::big_value(marker).and_then(|value| value.to_i64()),
+        similar_asserts::assert_eq!(marker.as_small(), None);
+        similar_asserts::assert_eq!(
+            arinsal_term::raw::bignum_to_i128(marker).and_then(|value| i64::try_from(value).ok()),
             Some(arinsal_term::MAX_SMALL + 1)
         );
-        assert_eq!(
+        similar_asserts::assert_eq!(
             process.uniq_counter,
             arinsal_term::MAX_SMALL - arinsal_term::MIN_SMALL + 2
         );
@@ -1362,7 +1355,7 @@ mod tests {
         }
         // The leading markers went with the last message.
         assert!(process.receive_marker_block.is_none());
-        assert_eq!(process.heap.abi.sig_qs.recv_mrk_blk, 0);
+        similar_asserts::assert_eq!(process.heap.abi.sig_qs.recv_mrk_blk, 0);
         assert!(process.inbox.is_empty());
     }
 
@@ -1380,9 +1373,9 @@ mod tests {
         process.prio_item_added(super::PrioItemType::Link);
         process.push_priority_message(exit).unwrap();
         process.prio_item_deleted(super::PrioItemType::Link);
-        assert_eq!(process.inbox.peek().copied(), Some(exit));
+        similar_asserts::assert_eq!(process.inbox.peek().copied(), Some(exit));
         process.remove_message(None).unwrap();
-        assert_eq!(process.inbox.peek().copied(), Some(first));
+        similar_asserts::assert_eq!(process.inbox.peek().copied(), Some(first));
         process.remove_message(None).unwrap();
         assert!(process.inbox.peek().is_none());
     }
@@ -1405,9 +1398,9 @@ mod tests {
         process.prio_item_added(super::PrioItemType::Link);
         process.push_priority_message(exit).unwrap();
         process.prio_item_deleted(super::PrioItemType::Link);
-        assert_eq!(process.inbox.peek().copied(), Some(exit));
+        similar_asserts::assert_eq!(process.inbox.peek().copied(), Some(exit));
         process.remove_message(None).unwrap();
-        assert_eq!(process.inbox.peek().copied(), Some(first));
+        similar_asserts::assert_eq!(process.inbox.peek().copied(), Some(first));
         process.remove_message(None).unwrap();
         assert!(process.inbox.peek().is_none());
     }

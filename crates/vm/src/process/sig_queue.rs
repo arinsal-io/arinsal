@@ -80,14 +80,13 @@ impl Process {
                 if probe.proc_state().load(Ordering::Relaxed) & arinsal_sched::psflg::MSG_SIG_IN_Q
                     != 0
                 {
-                    let cont = !c_p.sig_cont_empty();
-                    let start = c_p.sig_cont().len();
+                    let queued = c_p.inbox.len();
                     let recv_traced = crate::trace::is_traced_word(
                         probe.erts_trace_flags(),
                         crate::trace::RECEIVE,
                     );
                     if c_p.probe_fetch_signals(recv_traced) {
-                        c_p.fetched(cont, start, recv_traced);
+                        c_p.fetched(queued);
                     }
                 }
                 return Ok(FlushSignals::Done);
@@ -278,62 +277,32 @@ impl Process {
         }
     }
 
-    /// Move the outer signal queue into this process. Without unhandled signals in the
-    /// middle queue, and when the batch holds only ordinary messages and receive tracing is
-    /// off, the messages go straight to the message queue; otherwise the batch is appended to
+    /// Move the outer signal queue into this process, as `erts_proc_sig_fetch__`: when the
+    /// batch holds only ordinary messages, the middle queue is empty and receive tracing is
+    /// off, the messages go straight onto the message queue; otherwise the batch is appended to
     /// the middle queue (`sig_cont`) for [`Self::handle_incoming`].
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:1332 (erts_proc_sig_fetch__), OTP-29.1.1.
     pub(crate) fn fetch_signals(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
     ) -> Result<(), VmError> {
-        let cont = !self.sig_cont_empty();
-        let start = self.sig_cont().len();
+        let queued = self.inbox.len();
         let recv_traced =
             crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::RECEIVE);
         // The fetch sets `ERTS_PSFLG_SIG_Q` itself when it leaves signals to handle.
-        ctx.fetch_signals(&mut self.sig_cont_mut(), recv_traced);
-        self.fetched(cont, start, recv_traced);
+        self.fetch_outer_queue(ctx, recv_traced);
+        self.fetched(queued);
         Ok(())
     }
 
-    /// The receive helper's fetch into an empty middle queue: `true` when nothing was queued,
-    /// with the msgq lock kept for the wait (erts_proc_sig_receive_helper returns "with message
-    /// queue locked"); otherwise as [`Self::fetch_signals`].
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:7767-7795 (erts_proc_sig_receive_helper),
-    // OTP-29.1.1.
-    pub(crate) fn fetch_signals_receive(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-    ) -> Result<bool, VmError> {
-        let recv_traced =
-            crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::RECEIVE);
-        if ctx.fetch_signals_receive(&mut self.sig_cont_mut(), recv_traced) {
-            return Ok(true);
+    /// After a fetch: a spliced message batch changed the message queue length
+    /// (`erts_chk_sys_mon_long_msgq_on`).
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1370-1380 (erts_proc_sig_fetch__), OTP-29.1.1.
+    #[inline(always)]
+    pub(super) fn fetched(&mut self, queued: usize) {
+        if self.inbox.len() > queued {
+            crate::natives::erts_debug::after_message_queue_change(self);
         }
-        self.fetched(false, 0, recv_traced);
-        Ok(false)
-    }
-
-    /// The fetched batch in the middle queue past `start`: without unhandled signals before
-    /// it (`cont`), receive tracing or non-message signals it joins the message queue.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1332 (erts_proc_sig_fetch__), OTP-29.1.1.
-    pub(super) fn fetched(&mut self, cont: bool, start: usize, recv_traced: bool) {
-        if cont
-            || self.sig_cont().len() == start
-            || recv_traced
-            // erts_proc_sig_fetch__ tests `nmsigs.next`: a fetched queue without non-message
-            // signals goes straight onto the message queue.
-            || self.sig_cont().non_messages() != 0
-        {
-            return;
-        }
-        // erl_proc_sig_queue.c:1370-1380 (erts_proc_sig_fetch__): without non-message signals
-        // (priority and alias messages are `ERTS_SIG_Q_OP_ALTACT_MSG` non-message signals) the
-        // fetched list is one splice onto the message queue, `*sig_qs.last = first; sig_qs.last =
-        // last`. Relinking a node allocates nothing on the heap, so no call_memory break moves.
-        self.splice_sig_cont_to_msgq();
-        crate::natives::erts_debug::after_message_queue_change(self);
     }
 
     /// An ordinary message signal: it joins the message queue without being handled. A

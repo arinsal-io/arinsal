@@ -122,10 +122,10 @@ impl Process {
     // (erts_proc_sig_receive_helper), OTP-29.1.1.
     pub(crate) fn receive_helper(
         &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
+        esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
         fcalls: i32,
     ) -> (i32, ReceiveHelper) {
-        match self.receive_helper_signals(ctx, fcalls) {
+        match self.receive_helper_signals(esdp, fcalls) {
             Ok(result) => result,
             // erts' signal handling cannot fail; here a handler's failure (a heap term it
             // could not build) is the reason the process exits with, through the one exit
@@ -136,7 +136,10 @@ impl Process {
             Err(VmError::Dirty(_) | VmError::Yield) => (0, ReceiveHelper::Yield),
             Err(error) => {
                 let reason = super::exit::exit_reason_from(self, &error);
-                self.erts_set_self_exiting(ctx, reason);
+                arinsal_sched::RunCtx::with_current(esdp, |ctx| {
+                    self.erts_set_self_exiting(ctx, reason);
+                })
+                .expect("the helper runs on the scheduler's current process");
                 self.heap.abi.flags &= !arinsal_term::pflags::F_DELAY_GC;
                 self.heap.abi.arity = 0;
                 self.heap.abi.current = std::ptr::null();
@@ -147,7 +150,7 @@ impl Process {
 
     fn receive_helper_signals(
         &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
+        esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
         fcalls: i32,
     ) -> Result<(i32, ReceiveHelper), VmError> {
         // `neg_o_reds` is nonzero only while saving calls (`save_calls`).
@@ -159,9 +162,11 @@ impl Process {
                 left_reds -= 4;
                 // No signal was queued: the msgq lock stays held for the wait instruction
                 // the receive continues at (ERTS_PROC_LOCKS_MSG_RECEIVE).
-                if self.fetch_signals_receive(ctx)? {
+                let queued = self.inbox.len();
+                if self.probe_fetch_signals_receive(esdp) {
                     return Ok((consumed_reds, ReceiveHelper::Wait));
                 }
+                self.fetched(queued);
                 // Messages may have been moved directly to the message queue.
                 if self.inbox.peek().is_some() {
                     return Ok((consumed_reds, ReceiveHelper::Message));
@@ -178,12 +183,18 @@ impl Process {
             // At least the preferred amount of reductions.
             let mut reds = SIG_HANDLE_REDS_MAX_PREFERED;
             let max_reds = left_reds.max(reds);
-            self.handle_incoming(ctx, &mut reds, max_reds, true)?;
+            // The run context the signal handlers take is built only here, where signals are
+            // handled (erts passes `c_p` and reads `esdp` through it).
+            let exiting = arinsal_sched::RunCtx::with_current(esdp, |ctx| {
+                self.handle_incoming(ctx, &mut reds, max_reds, true)?;
+                Ok::<_, VmError>(Self::erts_proc_is_exiting(ctx))
+            })
+            .expect("the helper runs on the scheduler's current process")?;
             consumed_reds += reds;
             left_reds -= reds;
             // erl_proc_sig_queue.c:7826-7846: exited by an incoming signal, the process must
             // schedule out in order to terminate.
-            if Self::erts_proc_is_exiting(ctx) {
+            if exiting {
                 self.heap.abi.flags &= !arinsal_term::pflags::F_DELAY_GC;
                 self.heap.abi.arity = 0;
                 self.heap.abi.current = std::ptr::null();

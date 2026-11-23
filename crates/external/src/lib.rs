@@ -21,8 +21,6 @@ use arinsal_term::{
     global_atoms,
 };
 use flate2::{Compress, Compression, FlushCompress, Status};
-use num_bigint::{BigInt, Sign};
-use num_traits::ToPrimitive;
 use smallvec::SmallVec;
 
 /// Why an encode failed: `BADARG` or `SYSTEM_LIMIT`, the only reasons erts raises.
@@ -471,27 +469,20 @@ impl ByteOutput for OutputSlice<'_> {
     }
 }
 
-fn int_bytes(out: &mut impl ByteOutput, n: &BigInt) {
-    if let Some(n) = n.to_i64() {
-        if let Ok(byte) = u8::try_from(n) {
-            out.extend_from_slice(&[97, byte]);
-            return;
-        }
-        if let Ok(word) = i32::try_from(n) {
-            out.push(98);
-            out.extend_from_slice(&word.to_be_bytes());
-            return;
-        }
-    }
-    let (sign, digits) = n.to_bytes_le();
-    if digits.len() < 256 {
-        out.extend_from_slice(&[110, digits.len() as u8]);
+// Port of erts/emulator/beam/external.c (enc_term_int) and big.c (big_bytes), OTP-29.1.1.
+fn int_digits(out: &mut impl ByteOutput, digits: &[u64], negative: bool) {
+    let last = digits[digits.len() - 1];
+    let byte_count = (digits.len() - 1) * 8 + (64 - last.leading_zeros() as usize).div_ceil(8);
+    if byte_count < 256 {
+        out.extend_from_slice(&[110, byte_count as u8]);
     } else {
         out.push(111);
-        out.extend_from_slice(&(digits.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(byte_count as u32).to_be_bytes());
     }
-    out.push(u8::from(sign == Sign::Minus));
-    out.extend_from_slice(&digits);
+    out.push(u8::from(negative));
+    for index in 0..byte_count {
+        out.push((digits[index / 8] >> ((index % 8) * 8)) as u8);
+    }
 }
 
 /// `enc_atom` with the atom table already in hand, one record lookup per atom.
@@ -634,7 +625,7 @@ fn write_small(out: &mut impl ByteOutput, n: i64) {
         out.push(98);
         out.extend_from_slice(&word.to_be_bytes());
     } else {
-        int_bytes(out, &BigInt::from(n));
+        int_digits(out, &[n.unsigned_abs()], n < 0);
     }
 }
 
@@ -2709,10 +2700,8 @@ fn enc_term_int(
                         }
                     } else {
                         // SAFETY: a live boxed integer has initialized magnitude words.
-                        let n = unsafe { term.big_ref() }
-                            .ok_or(EncodeError::BadArg)?
-                            .to_bigint();
-                        int_bytes(out, &n);
+                        let big = unsafe { term.big_ref() }.ok_or(EncodeError::BadArg)?;
+                        int_digits(out, big.digits(), big.is_negative());
                     }
                 }
             }

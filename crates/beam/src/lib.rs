@@ -2,12 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use arinsal_etf::{DecodeError, OwnedTerm, decode};
+use arinsal_etf::{BigInt, DecodeError, OwnedTerm, decode};
 use arinsal_spec::{BEAM_FORMAT_NUMBER, Opcode};
 
 mod scan;
 use flate2::read::{GzDecoder, ZlibDecoder};
-use num_bigint::BigInt;
 pub use scan::{CodeScan, scan};
 use std::{collections::HashMap, io::Read};
 
@@ -1039,7 +1038,7 @@ fn compact_word(r: &mut Reader<'_>) -> Result<(u8, Option<u64>), BeamError> {
         ));
     }
     let (tag, number) = compact_inner(r, 0)?;
-    Ok((tag, u64::try_from(number).ok()))
+    Ok((tag, number.to_u64()))
 }
 fn compact_inner(r: &mut Reader<'_>, depth: usize) -> Result<(u8, BigInt), BeamError> {
     if depth > 32 {
@@ -1066,14 +1065,13 @@ fn compact_inner(r: &mut Reader<'_>, depth: usize) -> Result<(u8, BigInt), BeamE
         if tag == 1 {
             BigInt::from_signed_bytes_be(bytes)
         } else {
-            BigInt::from_bytes_be(num_bigint::Sign::Plus, bytes)
+            BigInt::from_bytes_be(false, bytes)
         }
     };
     Ok((tag, number))
 }
 fn small_u(n: BigInt, context: &str, offset: usize) -> Result<u64, BeamError> {
-    u64::try_from(n)
-        .ok()
+    n.to_u64()
         .ok_or_else(|| bad(context, offset, "integer out of range"))
 }
 fn compact_u(r: &mut Reader<'_>) -> Result<u64, BeamError> {
@@ -1106,11 +1104,11 @@ fn operand(
     let (tag, value) = compact(r)?;
     let u = || small_u(value.clone(), r.context, r.pos);
     match tag {
-        0 => Ok(u64::try_from(&value)
-            .ok()
+        0 => Ok(value
+            .to_u64()
             .map_or_else(|| Operand::BigInt(Box::new(value)), Operand::U)),
-        1 => Ok(i64::try_from(&value)
-            .ok()
+        1 => Ok(value
+            .to_i64()
             .map_or_else(|| Operand::BigInt(Box::new(value)), Operand::Int)),
         2 => {
             let n = u()?;

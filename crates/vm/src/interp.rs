@@ -103,10 +103,13 @@ impl Vm {
     // Port of erts/emulator/beam/beam_ranges.c (erts_lookup_function_info), OTP-29.1.1.
     pub(crate) fn frame_name(&self, p: &Process) -> String {
         p.native_pc()
-            .and_then(crate::native_bridge::native_function_at)
+            .and_then(crate::beam_ranges::erts_find_function_from_pc)
             .map_or_else(
                 || "?:?/0".to_owned(),
-                |f| format!("{}:{}/{}", f.module, f.function, f.arity),
+                |mfa| {
+                    let (module, function, arity) = crate::native_bridge::mfa_names(mfa);
+                    format!("{module}:{function}/{arity}")
+                },
             )
     }
 

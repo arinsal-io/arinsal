@@ -4,7 +4,6 @@ use crate::Process;
 use arinsal_arith::ArithError;
 use arinsal_beamasm::{ProcessHeader, SchedulerRegisters};
 use arinsal_term::{Term, cmp, cmp_exact};
-use num_traits::ToPrimitive;
 use std::cmp::Ordering;
 
 /// The process of a helper called from native code that reads no X register.
@@ -164,16 +163,6 @@ pub(crate) fn fun_view(term: Term) -> Option<arinsal_term::FunRef<'static>> {
 }
 
 pub(crate) fn integer_float(term: Term) -> Result<f64, ArithError> {
-    if let Some(value) = term.as_small() {
-        return Ok(value as f64);
-    }
-    let owned = arinsal_term::to_owned(term).map_err(|_| ArithError::Badarith)?;
-    match &owned {
-        arinsal_etf::OwnedTerm::BigInt(value) => value
-            .to_f64()
-            .filter(|v| v.is_finite())
-            .ok_or(ArithError::Badarith),
-        arinsal_etf::OwnedTerm::Int(value) => Ok(*value as f64),
-        _ => Err(ArithError::Badarith),
-    }
+    // Port of erts/emulator/beam/big.c (big_to_double), OTP-29.1.1.
+    arinsal_arith::big::to_double(term).ok_or(ArithError::Badarith)
 }

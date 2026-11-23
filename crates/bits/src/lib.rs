@@ -47,14 +47,11 @@
 //! assert!(ctx.test_unit(8)); // bs_test_unit
 //! ```
 
-use arinsal_etf::OwnedTerm;
+use arinsal_arith::{ArithError, big};
 use arinsal_term::{
-    HeapAlloc, Term, TermBuilder, TermError, TermKind, is_match_context, is_writable_binary,
-    match_position, set_match_position, to_owned, writable_bytes_mut, writable_extend_private,
-    writable_finalize,
+    HeapAlloc, Term, TermBuilder, TermError, is_match_context, is_writable_binary, match_position,
+    set_match_position, writable_bytes_mut, writable_extend_private, writable_finalize,
 };
-use num_bigint::{BigInt, BigUint, Sign};
-use num_traits::{ToPrimitive, Zero};
 
 /// BEAM segment type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -261,13 +258,6 @@ pub fn bit_size(term: Term) -> Option<usize> {
     with_binary(term, |_, _, bits| bits)
 }
 
-fn owned_number(term: Term) -> Option<OwnedTerm> {
-    if term.classify() != TermKind::Number || term.as_small().is_some() {
-        return None;
-    }
-    to_owned(term).ok()
-}
-
 /// Heap words a binary slice may need: a `HeapBits` copy, or a `BinRef` plus
 /// `SubBits`. Callers GC with this hint, so it must cover both representations.
 fn binary_slice_words(bits: usize) -> usize {
@@ -288,37 +278,16 @@ fn source(segment: &Segment<'_>) -> Result<Term, BitsError> {
     }
 }
 
-fn as_integer(term: Term) -> Option<BigInt> {
-    if let Some(n) = term.as_small() {
-        return Some(BigInt::from(n));
-    }
-    let owned = owned_number(term)?;
-    match &owned {
-        OwnedTerm::BigInt(value) => Some(value.clone()),
-        OwnedTerm::Int(value) => Some(BigInt::from(*value)),
-        _ => None,
-    }
-}
-
 fn is_integer(term: Term) -> bool {
-    if term.as_small().is_some() {
-        return true;
-    }
-    let owned = owned_number(term);
-    matches!(owned, Some(OwnedTerm::BigInt(_) | OwnedTerm::Int(_)))
+    term.as_small().is_some() || term.bignum_digit_count().is_some()
 }
 
 fn as_float(term: Term) -> Option<f64> {
-    let owned = owned_number(term);
-    let value = match &owned {
-        Some(OwnedTerm::Float(value)) => Some(*value),
-        Some(OwnedTerm::BigInt(value)) => value.to_f64(),
-        Some(OwnedTerm::Int(value)) => Some(*value as f64),
-        _ => None,
-    };
-    value
-        .or_else(|| as_integer(term)?.to_f64())
-        .filter(|f| f.is_finite())
+    let value = term
+        .float_value()
+        .or_else(|| term.as_small().map(|integer| integer as f64))
+        .or_else(|| big::to_double(term));
+    value.filter(|f| f.is_finite())
 }
 
 fn codepoint(segment: &Segment<'_>) -> Result<char, BitsError> {
@@ -405,13 +374,10 @@ fn units_bits(segment: &Segment<'_>) -> Result<usize, BitsError> {
             if let Some(value) = term.as_small() {
                 u64::try_from(value).map_err(|_| detailed(segment, "size", term))?
             } else {
-                let owned = owned_number(term);
-                match &owned {
-                    Some(OwnedTerm::BigInt(value)) if value.sign() != Sign::Minus => {
-                        return Err(detailed_reason(segment, "system_limit", "size", term));
-                    }
-                    _ => return Err(detailed(segment, "size", term)),
+                if term.bignum_digit_count().is_some() && !term.is_negative_bignum() {
+                    return Err(detailed_reason(segment, "system_limit", "size", term));
                 }
+                return Err(detailed(segment, "size", term));
             }
         }
         SegSize::All => {
@@ -675,39 +641,59 @@ fn write_aligned_word(
     true
 }
 
-fn write_int(dst: &mut [u8], pos: usize, bits: usize, value: &BigInt, little: bool) {
-    // Port of erts/emulator/beam/erl_bits.c:926/1031 (put_integer_be/le), OTP-29.1.1.
+fn write_integer_digits(
+    dst: &mut [u8],
+    pos: usize,
+    bits: usize,
+    digits: &[u64],
+    negative: bool,
+    little: bool,
+) {
+    // Port of erts/emulator/beam/erl_bits.c (erts_new_bs_put_integer), OTP-29.1.1.
     if bits == 0 {
         return;
     }
-    // Two's complement truncation is the same for signed and unsigned construction.
-    let modulus = BigInt::from(1u8) << bits;
-    let mut value = value % &modulus;
-    if value.sign() == Sign::Minus {
-        value += &modulus;
+    let first_one = negative.then(|| {
+        digits.iter().enumerate().find_map(|(index, digit)| {
+            (*digit != 0).then_some(index * 64 + digit.trailing_zeros() as usize)
+        })
+    });
+    let first_one = first_one.flatten();
+    for output_bit in 0..bits {
+        let number_bit = if little {
+            let group_start = output_bit / 8 * 8;
+            let group_width = (bits - group_start).min(8);
+            group_start + group_width - 1 - output_bit % 8
+        } else {
+            bits - 1 - output_bit
+        };
+        let digit = digits.get(number_bit / 64).copied().unwrap_or(0);
+        let magnitude_bit = digit >> (number_bit % 64) & 1 != 0;
+        let value_bit = if first_one.is_some_and(|lowest| number_bit > lowest) {
+            !magnitude_bit
+        } else {
+            magnitude_bit
+        };
+        put_bit(dst, pos + output_bit, u8::from(value_bit));
     }
-    let unsigned = value.to_biguint().unwrap_or_else(BigUint::zero);
-    if little {
-        // Port of erts/emulator/beam/erl_bits.c:686 (fmt_small_le), OTP-29.1.1.
-        // The final partial little-endian byte keeps its bits at the high end.
-        let bytes = unsigned.to_bytes_le();
-        for i in 0..bits {
-            let b = bytes.get(i / 8).copied().unwrap_or(0);
-            let width = (bits - (i / 8) * 8).min(8);
-            put_bit(dst, pos + i, (b >> (width - 1 - i % 8)) & 1);
-        }
-    } else {
-        let bytes = unsigned.to_bytes_be();
-        for i in 0..bits {
-            let from_lsb = bits - 1 - i;
-            let idx = from_lsb / 8;
-            let b = bytes
-                .get(bytes.len().wrapping_sub(1 + idx))
-                .copied()
-                .unwrap_or(0);
-            put_bit(dst, pos + i, (b >> (from_lsb % 8)) & 1);
-        }
+}
+
+fn write_int(dst: &mut [u8], pos: usize, bits: usize, value: Term, little: bool) {
+    if let Some(integer) = value.as_small() {
+        write_integer_digits(
+            dst,
+            pos,
+            bits,
+            &[integer.unsigned_abs()],
+            integer < 0,
+            little,
+        );
+        return;
     }
+    arinsal_term::raw::with_bignum_digits(value, |digits, negative| {
+        write_integer_digits(dst, pos, bits, digits, negative, little);
+    })
+    .expect("integer segment contains an integer term");
 }
 
 /// Build one UTF segment directly in the young heap without constructing a segment vector.
@@ -1043,13 +1029,7 @@ fn write_segments_with_finalize(
                 let value = source(segment)?;
                 match value.as_small() {
                     Some(small) if write_aligned_word(bytes, pos, bits, small as u64, segment) => {}
-                    _ => write_int(
-                        bytes,
-                        pos,
-                        bits,
-                        &as_integer(value).unwrap(),
-                        segment.flags.little(),
-                    ),
+                    _ => write_int(bytes, pos, bits, value, segment.flags.little()),
                 }
             }
             SegType::Float => {
@@ -1062,7 +1042,7 @@ fn write_segments_with_finalize(
                     _ => unreachable!(),
                 };
                 if !write_aligned_word(bytes, pos, bits, raw, segment) {
-                    write_int(bytes, pos, bits, &BigInt::from(raw), segment.flags.little());
+                    write_integer_digits(bytes, pos, bits, &[raw], false, segment.flags.little());
                 }
             }
             SegType::Binary | SegType::Append | SegType::PrivateAppend => {
@@ -1402,21 +1382,13 @@ pub fn get_position<H: HeapAlloc>(context: Term, heap: &mut H) -> Result<Term, B
         return Ok(small);
     }
     TermBuilder::new(heap)
-        .int_from_bigint(&BigInt::from(position))
+        .int_from_u64(position as u64)
         .map_err(|e| term_error(e, 0, 2))
 }
 
 /// Restore a `bs_get_position` term into a live context.
 pub fn set_position_term(context: Term, position: Term) -> bool {
-    let offset = if let Some(small) = position.as_small() {
-        usize::try_from(small).ok()
-    } else {
-        let owned = owned_number(position);
-        match &owned {
-            Some(OwnedTerm::BigInt(value)) => value.to_usize(),
-            _ => None,
-        }
-    };
+    let offset = big::to_u64(position).and_then(|value| usize::try_from(value).ok());
     offset.is_some_and(|offset| set_match_position(context, offset))
 }
 
@@ -1602,43 +1574,48 @@ impl Cursor<'_> {
         if bits <= 59 {
             return Ok(self.get_small_integer(bits, flags));
         }
-        let value = if bits == 0 {
-            BigInt::zero()
-        } else if bits <= 64 {
-            let raw = self.read_small_integer(bits, flags.little());
-            let unsigned = BigInt::from(raw);
-            if flags.signed && raw & (1u64 << (bits - 1)) != 0 {
-                unsigned - (BigInt::from(1u8) << bits)
+        let mut digits = vec![0_u64; bits.div_ceil(64)];
+        for number_bit in 0..bits {
+            let source_bit = if flags.little() {
+                let group_start = number_bit / 8 * 8;
+                let group_width = (bits - group_start).min(8);
+                group_start + group_width - 1 - number_bit % 8
             } else {
-                unsigned
-            }
-        } else {
-            // Port of erts/emulator/beam/erl_bits.c:273 (temporary bignum byte buffer), OTP-29.1.1.
-            let mut bytes = vec![0u8; bits.div_ceil(8)];
-            copy_bits(&mut bytes, 0, self.bytes, self.position, bits);
-            let mut unsigned = if flags.little() {
-                if !bits.is_multiple_of(8) {
-                    let last = bytes.last_mut().unwrap();
-                    *last >>= 8 - bits % 8;
-                }
-                BigInt::from_bytes_le(Sign::Plus, &bytes)
-            } else {
-                BigInt::from_bytes_be(Sign::Plus, &bytes) >> (bytes.len() * 8 - bits)
+                bits - 1 - number_bit
             };
-            if flags.signed && (&unsigned & (BigInt::from(1u8) << (bits - 1))) != BigInt::zero() {
-                unsigned -= BigInt::from(1u8) << bits;
+            if bit(self.bytes, self.position + source_bit) != 0 {
+                digits[number_bit / 64] |= 1_u64 << (number_bit % 64);
             }
-            unsigned
-        };
-        let term = match TermBuilder::new(heap).int_from_bigint(&value) {
+        }
+        let negative = flags.signed && digits[(bits - 1) / 64] >> ((bits - 1) % 64) & 1 != 0;
+        if negative {
+            let mut carry = 1_u64;
+            for digit in &mut digits {
+                let (negated, overflow) = (!*digit).overflowing_add(carry);
+                *digit = negated;
+                carry = u64::from(overflow);
+            }
+            if !bits.is_multiple_of(64) {
+                *digits.last_mut().unwrap() &= (1_u64 << (bits % 64)) - 1;
+            }
+        }
+        while digits.len() > 1 && digits.last() == Some(&0) {
+            digits.pop();
+        }
+        let term = match big::from_digits(&digits, negative, heap) {
             Ok(term) => term,
             // Port of erts/emulator/beam/erl_bits.c:341-346 (oversized bignum
             // extraction returns THE_NON_VALUE), OTP-29.1.1.
-            Err(TermError::SystemLimit) => {
+            Err(ArithError::SystemLimit) => {
                 self.position += bits;
                 return Ok(None);
             }
-            Err(error) => return Err(term_error(error, 0, 1 + bits.div_ceil(64))),
+            Err(ArithError::HeapFull { need_words }) => {
+                return Err(BitsError::HeapFull { need_words });
+            }
+            Err(ArithError::Badarg | ArithError::Badarith) => {
+                return Err(BitsError::BadArg { segment: 0 });
+            }
         };
         self.position += bits;
         Ok(Some(term))

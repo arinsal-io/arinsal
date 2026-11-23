@@ -15,9 +15,12 @@ default = ["full-etf"]
 full-etf = []
 
 [dependencies]
+arinsal-arith.workspace = true
 arinsal-etf.workspace = true
+arinsal-term.workspace = true
 libc = "0.2.189"
-num-bigint.workspace = true
-num-traits.workspace = true
 proptest.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+arinsal-term-test-symbols = { path = "../term_test_symbols" }

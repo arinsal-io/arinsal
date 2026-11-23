@@ -1,7 +1,6 @@
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm as O;
 use arinsal_term::{ProcessHeap, from_owned};
-use num_traits::ToPrimitive;
 use similar_asserts::assert_eq;
 
 const MODULE: &str = "atomics_native_vm_diff";

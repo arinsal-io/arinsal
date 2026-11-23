@@ -1,12 +1,13 @@
 //! Process configuration and introspection BIFs.
+//! Process introspection port of `erts/emulator/beam/erl_bif_info.c`, OTP-29.1.1.
 
 use crate::code_ix::{code_tables, erts_active_code_ix};
 use crate::process::Message;
 use crate::{Process, Vm, VmError};
 use arinsal_sched::{Pid, Priority, RunCtx, Signal};
 use arinsal_term::{
-    Atom, HeapAlloc, HeapFactory, HeapFactoryBuilder, TemporaryTermBuffer, Term, TermBuilder,
-    TermError, TermKind, global_atoms,
+    Atom, HeapAlloc, HeapFactory, HeapFactoryBuilder, ProcessHeap, TemporaryTermBuffer, Term,
+    TermBuilder, TermError, TermKind, global_atoms,
 };
 
 #[path = "proc/raw.rs"]
@@ -91,8 +92,8 @@ pub(crate) fn make_tuple(process: &mut Process, values: &[Term]) -> Result<Term,
 }
 
 /// One `erts_produce_heap(hfact, words, extra)` of `process_info`: a block of exactly `words`
-/// words that lands on the young heap when it fits and otherwise whole in one heap fragment of
-/// `words + extra` words, filled by `build` through a [`TermBuilder`].
+/// words filled by `build` through a [`TermBuilder`]. On overflow, the factory releases the
+/// current tail and uses `HAllocX`. `extra` is spare capacity if it needs a new fragment.
 ///
 /// Port of `erts_produce_heap` (erts/emulator/beam/erl_message.h) and `erts_reserve_heap__`
 /// (erl_message.c) on the process factory of `process_info_bif` (erl_bif_info.c), OTP-29.1.1.
@@ -1406,99 +1407,15 @@ fn process_info_item_current_location(
     current_function(factory, process, reserve, src, true)
 }
 
-/// `FunctionInfo` filled for `process_info` `current_function` / `current_location`.
-// Port of erts/emulator/beam/global.h:964-973 (`FunctionInfo`), OTP-29.1.1.
-#[derive(Clone, Copy)]
-struct PiFunctionInfo {
-    module: Term,
-    function: Term,
-    arity: u32,
-    loc: Option<(Term, u64)>,
-    mfa: *const arinsal_term::ErtsCodeMfa,
-    present: bool,
-}
+use crate::beam_ranges::{FunctionInfo, erts_set_current_function};
 
-impl PiFunctionInfo {
-    fn empty() -> Self {
-        Self {
-            module: Term::NIL,
-            function: Term::NIL,
-            arity: 0,
-            loc: None,
-            mfa: std::ptr::null(),
-            present: false,
-        }
-    }
-}
-
-/// Port of erts/emulator/beam/beam_ranges.c:245 (`erts_lookup_function_info`), OTP-29.1.1.
-///
-/// `find_range` only searches the module table filled by `erts_update_ranges`. Global
-/// assembler fragments (`beam_bif_export_trap`, `dispatch_return`) are not in that table, so
-/// a PC there leaves `fi.mfa == NULL`. `NativeFunction.start` is the code after `ErtsCodeInfo`;
-/// `fi.mfa` is `&ErtsCodeInfo.mfa` (`erts_code_to_codemfa`).
-fn pi_lookup_function_info(p: &Process, pc: usize, full_info: bool) -> PiFunctionInfo {
+/// `erts_lookup_function_info(&fi, pc, full_info)` for `process_info`; no `fi.mfa` for pc 0.
+// Port of erts/emulator/beam/beam_ranges.c:245 (`erts_lookup_function_info`), OTP-29.1.1.
+fn pi_lookup_function_info(pc: usize, full_info: bool) -> FunctionInfo {
     if pc == 0 {
-        return PiFunctionInfo::empty();
+        return FunctionInfo::empty();
     }
-    let frame = match p.runtime {
-        Some(runtime) => runtime
-            .code_indexes()
-            .with_active_code_ranges(|ranges, hint| {
-                crate::native_bridge::stack_frame_in(Some((ranges, hint)), pc)
-            }),
-        None => crate::native_bridge::stack_frame_in(None, pc),
-    };
-    let Some(frame) = frame else {
-        return PiFunctionInfo::empty();
-    };
-    let Some(mfa) = crate::native_bridge::with_native_function_at(pc, |function| {
-        if function.fragment {
-            return None;
-        }
-        Some(
-            (function.start - std::mem::size_of::<arinsal_term::ErtsCodeMfa>())
-                as *const arinsal_term::ErtsCodeMfa,
-        )
-    })
-    .flatten() else {
-        return PiFunctionInfo::empty();
-    };
-    PiFunctionInfo {
-        module: Term::atom(frame.module_atom),
-        function: Term::atom(frame.function_atom),
-        arity: u32::from(frame.arity),
-        loc: if full_info { frame.location } else { None },
-        mfa,
-        present: true,
-    }
-}
-
-/// Port of erts/emulator/beam/beam_ranges.c:288 (`erts_set_current_function`), OTP-29.1.1.
-/// Stores `fi.mfa` only; `erts_build_mfa_item` reads the words later.
-fn pi_set_current_function(mfa: *const arinsal_term::ErtsCodeMfa) -> PiFunctionInfo {
-    if mfa.is_null() {
-        return PiFunctionInfo::empty();
-    }
-    PiFunctionInfo {
-        module: Term::NIL,
-        function: Term::NIL,
-        arity: 0,
-        loc: None,
-        mfa,
-        present: true,
-    }
-}
-
-fn pi_from_initial(module: Atom, function: Atom, arity: u8) -> PiFunctionInfo {
-    PiFunctionInfo {
-        module: Term::atom(module),
-        function: Term::atom(function),
-        arity: u32::from(arity),
-        loc: None,
-        mfa: std::ptr::null(),
-        present: true,
-    }
+    crate::beam_ranges::erts_lookup_function_info(pc, full_info)
 }
 
 /// Port of erts/emulator/beam/erl_bif_info.c:2341 (`current_function`), OTP-29.1.1.
@@ -1522,34 +1439,40 @@ fn current_function(
             rp.initial_mfa,
         )
     };
+    // `&rp->u.initial`: the spawn MFA is kept as atoms, so the `ErtsCodeMfa` is built here.
+    let initial = initial_mfa.map(|(module, function, arity)| arinsal_term::ErtsCodeMfa {
+        module: Term::atom(module).word(),
+        function: Term::atom(function).word(),
+        arity: usize::from(arity),
+    });
     let mut write_current = false;
     let mut fi = if current.is_null() {
         // `p->current = &p->u.initial` until the first run (erl_process.c:12614). The
         // pointer is not stored; the spawn MFA is the same value.
         if !entry_started {
-            if let Some((module, function, arity)) = initial_mfa {
-                pi_from_initial(module, function, arity)
+            if let Some(initial) = initial.as_ref() {
+                erts_set_current_function(initial)
             } else {
-                let fi = pi_lookup_function_info(src.read(process), i, full_info);
+                let fi = pi_lookup_function_info(i, full_info);
                 current = fi.mfa;
                 write_current = true;
                 fi
             }
         } else {
-            let fi = pi_lookup_function_info(src.read(process), i, full_info);
+            let fi = pi_lookup_function_info(i, full_info);
             current = fi.mfa;
             write_current = true;
             fi
         }
     } else if full_info {
-        let fi = pi_lookup_function_info(src.read(process), i, full_info);
-        if fi.present {
+        let fi = pi_lookup_function_info(i, full_info);
+        if fi.present() {
             fi
         } else {
-            pi_set_current_function(current)
+            erts_set_current_function(current)
         }
     } else {
-        pi_set_current_function(current)
+        erts_set_current_function(current)
     };
     if matches!(src, InfoSource::Caller) {
         // process_info is a heavy BIF: the continuation on E is the caller, which is what
@@ -1558,8 +1481,8 @@ fn current_function(
             std::ptr::from_ref(&process.heap.abi),
             process.heap.abi.stop,
         );
-        let caller = pi_lookup_function_info(process, return_address, full_info);
-        if caller.present {
+        let caller = pi_lookup_function_info(return_address, full_info);
+        if caller.present() {
             fi = caller;
             current = caller.mfa;
             write_current = true;
@@ -1568,22 +1491,24 @@ fn current_function(
     if write_current && !matches!(src, InfoSource::Other(_)) {
         process.heap.abi.current = current.cast();
     }
-    if current.is_null() && !fi.present {
+    if current.is_null() && !fi.present() {
         return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
     }
     if full_info {
         // erl_bif_info.c:2384 / utils.c:3430 (`erts_build_mfa_item`): names come from `fi.mfa`.
-        let mfa = if fi.present { fi.mfa } else { current };
+        let mfa = if fi.present() { fi.mfa } else { current };
         if mfa.is_null() {
             return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
         }
         let mfa_ref = crate::natives::raw::code_mfa(mfa as usize);
-        let words = if fi.loc.is_some() { 15 } else { 5 };
+        let words = if fi.loc != 0 { 15 } else { 5 };
         info_produce(factory, process, *reserve, words, |block| {
-            let location = if let Some((file, line)) = fi.loc {
+            let location = if fi.loc != 0 {
+                let file = fi.file();
                 let line = block.tuple2(
                     Term::atom(arinsal_term::atoms::LINE),
-                    Term::small(line as i64).ok_or(TermError::BadArg)?,
+                    Term::small(i64::from(crate::beam_ranges::loc_line(fi.loc)))
+                        .ok_or(TermError::BadArg)?,
                 )?;
                 let line = block.cons(line, Term::NIL)?;
                 let file = block.tuple2(Term::atom(arinsal_term::atoms::FILE), file)?;
@@ -1610,10 +1535,11 @@ fn current_function(
         })
     } else {
         info_produce(factory, process, *reserve, 4, |block| {
+            let mfa = fi.mfa();
             block.tuple3(
-                fi.module,
-                fi.function,
-                Term::small(i64::from(fi.arity)).ok_or(TermError::BadArg)?,
+                crate::native_hooks::from_raw(mfa.module),
+                crate::native_hooks::from_raw(mfa.function),
+                Term::small(mfa.arity as i64).ok_or(TermError::BadArg)?,
             )
         })
     }
@@ -1666,9 +1592,6 @@ fn process_info_item_garbage_collection(
     })
 }
 
-/// Port of `ERTS_PI_IX_GARBAGE_COLLECTION_INFO` in erts/emulator/beam/erl_bif_info.c
-/// (`process_info_aux`) and `erts_process_gc_info` in erl_gc.c, OTP-29.1.1: the eleven rows
-/// are sized first (`11 * (3 + 2)` words) and built from one factory allocation.
 /// The six sizes `monitor_long_gc_session` and `monitor_large_heap_session` report, in tag order:
 /// `old_heap_block_size`, `heap_block_size`, `mbuf_size`, `stack_size`, `old_heap_size`,
 /// `heap_size`. Port of erts/emulator/beam/erl_trace.c (monitor_large_heap_session,
@@ -1693,19 +1616,10 @@ pub(crate) fn process_gc_info_words(
     extra_heap_size: usize,
     extra_old_heap_size: usize,
 ) -> usize {
-    let sized = process.heap.gc_info_words();
-    gc_info_entries(
-        process,
-        sized.old_heap_block_size + extra_old_heap_size,
-        sized.heap_block_size + extra_heap_size,
-        sized.mbuf_size,
-        sized.recent_size,
-        sized.old_heap_size,
-        sized.heap_size,
-    )
-    .iter()
-    .map(|(_, value)| 5 + uint_words(*value))
-    .sum()
+    gc_info_entries(&process.heap, extra_heap_size, extra_old_heap_size)
+        .iter()
+        .map(|(_, value)| 5 + uint_words(*value))
+        .sum()
 }
 
 /// The build pass of `erts_process_gc_info(p, NULL, &hp, ...)`: `hp` is a block of at least
@@ -1719,29 +1633,22 @@ pub(crate) fn build_process_gc_info(
     extra_heap_size: usize,
     extra_old_heap_size: usize,
 ) -> Term {
-    let sized = process.heap.gc_info_words();
-    let entries = gc_info_entries(
-        process,
-        sized.old_heap_block_size + extra_old_heap_size,
-        sized.heap_block_size + extra_heap_size,
-        sized.mbuf_size,
-        sized.recent_size,
-        sized.old_heap_size,
-        sized.heap_size,
-    );
+    let entries = gc_info_entries(&process.heap, extra_heap_size, extra_old_heap_size);
+    build_gc_info_list(builder, entries).expect("erts_process_gc_info list allocation")
+}
+
+// Port of erts/emulator/beam/utils.c (`erts_bld_atom_uword_2tup_list`), OTP-29.1.1.
+fn build_gc_info_list<H: HeapAlloc>(
+    builder: &mut TermBuilder<'_, H>,
+    entries: [(Term, usize); 11],
+) -> Result<Term, TermError> {
     let mut res = Term::NIL;
-    for (name, value) in entries.into_iter().rev() {
-        let value = builder
-            .int_from_u64(value as u64)
-            .expect("erts_process_gc_info integer allocation");
-        let tuple = builder
-            .tuple2(gc_info_atom(name), value)
-            .expect("erts_process_gc_info tuple allocation");
-        res = builder
-            .cons(tuple, res)
-            .expect("erts_process_gc_info list allocation");
+    for (key, value) in entries.into_iter().rev() {
+        let value = builder.int_from_u64(value as u64)?;
+        let tuple = builder.tuple2(key, value)?;
+        res = builder.cons(tuple, res)?;
     }
-    res
+    Ok(res)
 }
 
 /// `erts_process_gc_info` for `reached_max_heap_size`; its term lives in an ERTS_ALC_T_TMP
@@ -1763,6 +1670,8 @@ pub(crate) fn process_gc_info(
     (heap, message)
 }
 
+// Port of erts/emulator/beam/erl_bif_info.c (process_info_aux, ERTS_PI_IX_GARBAGE_COLLECTION_INFO)
+// and erl_gc.c (erts_process_gc_info), OTP-29.1.1.
 #[inline(never)]
 fn process_info_item_garbage_collection_info(
     factory: &mut HeapFactory,
@@ -1770,66 +1679,16 @@ fn process_info_item_garbage_collection_info(
     process: &mut Process,
     reserve: usize,
 ) -> Result<Term, VmError> {
-    // erts_process_gc_info(rp, ...) first sizes all eleven unsigned integers without
-    // allocating, then process_info_aux reserves exactly that size on `hfact` and reads `rp`
-    // again while building. Only when `hfact` is rp's own heap (`rp == c_p` asking about itself)
-    // does that reservation show in the second read; a direct read of another process builds on
-    // the caller's heap and a request signal on a self-contained message, neither of which
-    // touches rp.
-    let rp = src.read(process);
-    let sized = rp.heap.gc_info_words();
-    let words = gc_info_entries(
-        rp,
-        sized.old_heap_block_size,
-        sized.heap_block_size,
-        sized.mbuf_size,
-        sized.recent_size,
-        sized.old_heap_size,
-        sized.heap_size,
-    )
-    .iter()
-    .map(|(_, value)| 5 + uint_words(*value))
-    .sum();
-    let read = match src {
-        InfoSource::Caller => rp.heap.gc_info_words_with_result(words),
-        InfoSource::CallerForOther | InfoSource::Other(_) => sized,
-    };
-    let entries = gc_info_entries(
-        rp,
-        read.old_heap_block_size,
-        read.heap_block_size,
-        read.mbuf_size,
-        read.recent_size,
-        read.old_heap_size,
-        read.heap_size,
-    );
+    let words = process_gc_info_words(src.read(process), 0, 0);
     info_produce(factory, process, reserve, words, |block| {
-        let mut rows = [Term::NIL; 11];
-        for (row, (name, value)) in rows.iter_mut().zip(entries) {
-            let value = block.int_from_u64(value as u64)?;
-            *row = block.tuple(&[gc_info_atom(name), value])?;
-        }
-        block.list_from_slice(&rows)
+        // On a self query, producing the block can change both HEAP_TOP and MBUF_SIZE.
+        let heap = match src {
+            InfoSource::Caller | InfoSource::CallerForOther => block.heap_alloc().process_heap(),
+            InfoSource::Other(rp) => &rp.heap,
+        };
+        let entries = gc_info_entries(heap, 0, 0);
+        build_gc_info_list(block, entries)
     })
-}
-
-/// Seven `erts_process_gc_info` tags are globals; its four `ERTS_DECL_AM` tags are interned per call.
-// Port of erts/emulator/beam/erl_gc.c:3652-3671 (`erts_process_gc_info`), OTP-29.1.1.
-fn gc_info_atom(name: &'static str) -> Term {
-    match name {
-        "old_heap_block_size" => Term::atom(arinsal_term::atoms::OLD_HEAP_BLOCK_SIZE),
-        "heap_block_size" => Term::atom(arinsal_term::atoms::HEAP_BLOCK_SIZE),
-        "mbuf_size" => Term::atom(arinsal_term::atoms::MBUF_SIZE),
-        "recent_size" => Term::atom(arinsal_term::atoms::RECENT_SIZE),
-        "stack_size" => Term::atom(arinsal_term::atoms::STACK_SIZE),
-        "old_heap_size" => Term::atom(arinsal_term::atoms::OLD_HEAP_SIZE),
-        "heap_size" => Term::atom(arinsal_term::atoms::HEAP_SIZE),
-        "bin_vheap_size"
-        | "bin_vheap_block_size"
-        | "bin_old_vheap_size"
-        | "bin_old_vheap_block_size" => crate::atom_cache::put(name),
-        _ => unreachable!("unknown process GC info key"),
-    }
 }
 
 fn uint_words(value: usize) -> usize {
@@ -1840,37 +1699,43 @@ fn uint_words(value: usize) -> usize {
     }
 }
 
+// Port of erts/emulator/beam/erl_gc.c (`erts_process_gc_info` tags and values), OTP-29.1.1.
 fn gc_info_entries(
-    process: &Process,
-    old_heap_block_size: usize,
-    heap_block_size: usize,
-    mbuf_size: usize,
-    recent_size: usize,
-    old_heap_size: usize,
-    heap_size: usize,
-) -> [(&'static str, usize); 11] {
-    [
-        ("old_heap_block_size", old_heap_block_size),
-        ("heap_block_size", heap_block_size),
-        ("mbuf_size", mbuf_size),
-        ("recent_size", recent_size),
-        ("stack_size", process.observed_stack_words()),
-        ("old_heap_size", old_heap_size),
-        ("heap_size", heap_size),
-        ("bin_vheap_size", process.heap.bin_vheap_used() as usize),
-        (
-            "bin_vheap_block_size",
-            process.heap.bin_vheap_block_size() as usize,
-        ),
-        (
-            "bin_old_vheap_size",
-            process.heap.bin_old_vheap_used() as usize,
-        ),
-        (
-            "bin_old_vheap_block_size",
-            process.heap.bin_old_vheap_block_size() as usize,
-        ),
-    ]
+    heap: &ProcessHeap,
+    extra_heap_size: usize,
+    extra_old_heap_size: usize,
+) -> [(Term, usize); 11] {
+    use arinsal_term::atoms;
+
+    // The four ERTS_DECL_AM tags are resolved in order before either heap read.
+    let tags = [
+        Term::atom(atoms::OLD_HEAP_BLOCK_SIZE),
+        Term::atom(atoms::HEAP_BLOCK_SIZE),
+        Term::atom(atoms::MBUF_SIZE),
+        Term::atom(atoms::RECENT_SIZE),
+        Term::atom(atoms::STACK_SIZE),
+        Term::atom(atoms::OLD_HEAP_SIZE),
+        Term::atom(atoms::HEAP_SIZE),
+        crate::atom_cache::put("bin_vheap_size"),
+        crate::atom_cache::put("bin_vheap_block_size"),
+        crate::atom_cache::put("bin_old_vheap_size"),
+        crate::atom_cache::put("bin_old_vheap_block_size"),
+    ];
+    let sizes = heap.gc_info_words();
+    let values = [
+        sizes.old_heap_block_size + extra_old_heap_size,
+        sizes.heap_block_size + extra_heap_size,
+        sizes.mbuf_size,
+        sizes.recent_size,
+        sizes.stack_size,
+        sizes.old_heap_size,
+        sizes.heap_size,
+        heap.bin_vheap_used() as usize,
+        heap.bin_vheap_block_size() as usize,
+        heap.bin_old_vheap_used() as usize,
+        heap.bin_old_vheap_block_size() as usize,
+    ];
+    std::array::from_fn(|index| (tags[index], values[index]))
 }
 
 #[inline(never)]
@@ -2092,12 +1957,12 @@ fn dictionary_lookup(selector: Term) -> Option<(Term, Term)> {
 /// The native function and source location a native caller is executing a BIF at.
 pub(crate) fn native_call_site(
     process: &Process,
-) -> Option<(crate::native_bridge::NativeFunction, usize)> {
+) -> Option<(&'static arinsal_term::ErtsCodeMfa, usize)> {
     let pc = process.native_call_pc;
     if pc == 0 {
         return None;
     }
-    crate::native_function_at(pc).map(|function| (function, pc))
+    crate::beam_ranges::erts_find_function_from_pc(pc).map(|function| (function, pc))
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c (`process_info_aux`, ERTS_PI_IX_INITIAL_CALL),
@@ -2130,24 +1995,35 @@ fn resolve_mfa_atoms(process: &Process) -> Result<(Atom, Atom, u32), VmError> {
         return Ok((export.module(), export.function(), export.arity()));
     }
     if let Some((function, _)) = native_call_site(process) {
-        return Ok((
-            function.module_atom,
-            function.function_atom,
-            u32::from(function.arity),
-        ));
+        return Ok(mfa_atoms(function));
     }
     if let Some(function) =
-        native_position(process).and_then(crate::native_bridge::native_function_at)
+        native_position(process).and_then(crate::beam_ranges::erts_find_function_from_pc)
     {
-        return Ok((
-            function.module_atom,
-            function.function_atom,
-            u32::from(function.arity),
-        ));
+        return Ok(mfa_atoms(function));
     }
     // Port of erts/emulator/beam/erl_process.c:12614 (`p->current = &p->u.initial`), OTP-29.1.1:
     // a process that has not run yet is in its initial function.
     initial_call_atoms(process)
+}
+
+fn mfa_atoms(mfa: &arinsal_term::ErtsCodeMfa) -> (Atom, Atom, u32) {
+    let atom = |word| {
+        crate::native_hooks::from_raw(word)
+            .as_atom()
+            .expect("MFA atom")
+    };
+    (atom(mfa.module), atom(mfa.function), mfa.arity as u32)
+}
+
+/// `module:function/arity + offset` of a code address, as `print_function_from_pc` prints it.
+fn function_from_pc(pc: usize) -> Option<String> {
+    let mfa = crate::beam_ranges::erts_find_function_from_pc(pc)?;
+    let (module, function, arity) = crate::native_bridge::mfa_names(mfa);
+    Some(format!(
+        "{module}:{function}/{arity} + {}",
+        pc - crate::native_bridge::erts_codemfa_to_code(mfa)
+    ))
 }
 
 /// The process's code address: erts `c_p->i`. A process woken in native code handles its
@@ -2162,15 +2038,9 @@ fn native_position(process: &Process) -> Option<usize> {
 fn pc_description(word: Term, native: bool) -> String {
     let address = word.tagged_word() as usize;
     let is_native =
-        native || address & 3 == 0 && crate::native_bridge::is_native_function_at(address);
-    if is_native && let Some(function) = crate::native_bridge::native_function_at(address) {
-        return format!(
-            "{}:{}/{} + {}",
-            function.module,
-            function.function,
-            function.arity,
-            address - function.start
-        );
+        native || address & 3 == 0 && crate::native_bridge::is_native_code_address(address);
+    if is_native && let Some(text) = function_from_pc(address) {
+        return text;
     }
     "unknown function".into()
 }
@@ -2200,10 +2070,10 @@ fn backtrace_with(process: &Process) -> Vec<u8> {
     let export_trap = process.heap.abi.i as usize == crate::bif_traps::bif_export_trap_pc();
     let native_pc = process
         .native_pc()
-        .filter(|pc| crate::native_bridge::is_native_function_at(*pc))
+        .filter(|pc| crate::native_bridge::is_native_code_address(*pc))
         .or_else(|| {
             let pc = process.native_call_pc;
-            (pc != 0 && crate::native_bridge::is_native_function_at(pc)).then_some(pc)
+            (pc != 0 && crate::native_bridge::is_native_code_address(pc)).then_some(pc)
         });
     let dirty_continuation = crate::erl_nfunc_sched::trampoline_mfa(process);
     // Port of erts/emulator/beam/erl_process.c:14956 (print_function_from_pc), OTP-29.1.1.
@@ -2218,10 +2088,7 @@ fn backtrace_with(process: &Process) -> Vec<u8> {
         }
     };
     let description = match native_pc {
-        Some(pc) if dirty_continuation.is_none() => crate::native_bridge::native_function_at(pc)
-            .map_or(description, |f| {
-                format!("{}:{}/{} + {}", f.module, f.function, f.arity, pc - f.start)
-            }),
+        Some(pc) if dirty_continuation.is_none() => function_from_pc(pc).unwrap_or(description),
         _ => description,
     };
     if export_trap {
@@ -2240,7 +2107,7 @@ fn backtrace_with(process: &Process) -> Vec<u8> {
             continue;
         };
         let raw = word.tagged_word() as usize;
-        let native_return = raw & 3 == 0 && crate::native_bridge::is_native_function_at(raw);
+        let native_return = raw & 3 == 0 && crate::native_bridge::is_native_code_address(raw);
         // Port of erts/emulator/beam/erl_process.c:14938-14953
         // (erts_internal_fun_description_from_pc), OTP-29.1.1: the exit bridge is the
         // return address of a process's first call, erts' `beam_normal_exit`.
@@ -2268,16 +2135,7 @@ fn backtrace_with(process: &Process) -> Vec<u8> {
             // Port of erts/emulator/beam/erl_process.c:14992-14995 (stack_element_dump), OTP-29.1.1:
             // the catch's handler pc and its function.
             let pc = crate::stacktrace::native_catch_address(word).unwrap_or(0);
-            let description = match crate::native_bridge::native_function_at(pc) {
-                Some(function) => format!(
-                    "{}:{}/{} + {}",
-                    function.module,
-                    function.function,
-                    function.arity,
-                    pc - function.start
-                ),
-                None => "unknown function".into(),
-            };
+            let description = function_from_pc(pc).unwrap_or_else(|| "unknown function".into());
             let _ = writeln!(text, "Catch {pc:#018x} ({description})");
         } else {
             // stack_element_dump: `%T\n` with the default print budget.

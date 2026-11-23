@@ -365,7 +365,7 @@ impl<'a> BeamCodeReader<'a> {
         if data.len() > BIG_ARITY_MAX * 8 {
             return BeamOpArg::new(TAG_O, 0);
         }
-        let value = num_bigint::BigInt::from_signed_bytes_be(data);
+        let value = arinsal_etf::BigInt::from_signed_bytes_be(data);
         let index = self.literal_base + self.bignum_literals.len();
         self.bignum_literals.push(value.to_string());
         BeamOpArg::new(TAG_Q, index as u64)

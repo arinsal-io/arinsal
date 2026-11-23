@@ -12,8 +12,6 @@ use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, TermKind, atoms};
-use num_bigint::BigInt;
-use num_traits::ToPrimitive;
 
 mod raw;
 
@@ -88,15 +86,14 @@ fn binary(process: &mut Process, bytes: &[u8]) -> Result<Term, VmError> {
         .map_err(|_| system_limit())
 }
 
-fn integer(term: Term) -> Option<BigInt> {
-    term.as_small()
-        .map(BigInt::from)
-        .or_else(|| arinsal_term::raw::big_value(term))
+fn integer(term: Term) -> Option<arinsal_etf::BigInt> {
+    crate::natives::raw::integer(term)
 }
 
 fn term_to_u32(term: Term) -> Result<u32, VmError> {
     integer(term)
-        .and_then(|value| value.to_u32())
+        .and_then(|value| value.to_u64())
+        .and_then(|value| u32::try_from(value).ok())
         .ok_or_else(badarg)
 }
 

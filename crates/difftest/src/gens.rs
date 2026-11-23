@@ -1,6 +1,5 @@
 //! Property strategies for ETF representable Erlang terms.
-use arinsal_etf::OwnedTerm;
-use num_bigint::BigInt;
+use arinsal_etf::{BigInt, OwnedTerm};
 use proptest::prelude::*;
 
 fn list(xs: Vec<OwnedTerm>) -> OwnedTerm {
@@ -29,9 +28,9 @@ pub fn integer() -> impl Strategy<Value = OwnedTerm> {
         .prop_map(OwnedTerm::Int),
         any::<i64>().prop_map(OwnedTerm::Int),
         prop::sample::select(vec![
-            BigInt::from(1_u64) << 63_usize,
-            (BigInt::from(1_u64) << 64_usize) - 1,
-            -(BigInt::from(1_u64) << 80_usize)
+            BigInt::from_digits(vec![1_u64 << 63], false),
+            BigInt::from_digits(vec![u64::MAX], false),
+            BigInt::from_digits(vec![0, 1_u64 << 16], true),
         ])
         .prop_map(OwnedTerm::BigInt)
     ]

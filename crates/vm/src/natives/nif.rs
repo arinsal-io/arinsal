@@ -2051,19 +2051,20 @@ pub(crate) fn erts_load_nif(
     // binds to the module whose code called load_nif (`erts_find_function_from_pc`); a pending
     // on_load instance takes it, and a call from old code is refused.
     let pc = i;
-    let function = crate::native_function_at(pc)
+    let function = crate::beam_ranges::erts_find_function_from_pc(pc)
         .ok_or_else(|| VmError::Unsupported("load_nif without a call site".into()))?;
+    let function_module = crate::native_bridge::mfa_names(function).0;
     let caller_instance = [
         code_tables(erts_active_code_ix())
             .loaded
-            .on_load(function.module),
+            .on_load(function_module),
         code_tables(erts_active_code_ix())
             .loaded
-            .get(function.module)
+            .get(function_module)
             .copied(),
         code_tables(erts_active_code_ix())
             .loaded
-            .old(function.module),
+            .old(function_module),
     ]
     .into_iter()
     .flatten()
@@ -2071,7 +2072,7 @@ pub(crate) fn erts_load_nif(
         crate::load::native_code_range(&code_tables(erts_active_code_ix()).code_meta, id)
             .is_some_and(|(start, end)| (start..end).contains(&pc))
     });
-    let caller = function.module.to_owned();
+    let caller = function_module.to_owned();
     if caller_instance.is_some()
         && caller_instance == code_tables(erts_active_code_ix()).loaded.old(&caller)
     {

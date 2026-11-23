@@ -2247,8 +2247,8 @@ mod tests {
         .unwrap()
     }
 
-    /// Scheduler instance 1 owns a carrier with `first` and `live`, abandoned into the pool by
-    /// a free.
+    /// Scheduler instance 1 owns `live` in a non-main carrier, then drains 100 free operations so
+    /// `check_abandon_carrier` can run after the `alloc_block` counter reset.
     fn pooled_carrier(
         allocators: &Arc<ThreadSpecificAllocators>,
     ) -> (InstanceAllocation, InstanceAllocation) {
@@ -2257,9 +2257,11 @@ mod tests {
             let first = allocators.alloc(15_500_000).unwrap();
             let live = allocators.alloc(14_000_000).unwrap();
             allocators.write(live, 0, b"carrier migration").unwrap();
-            let trigger = allocators.alloc(1_500_000).unwrap();
-            allocators.free(trigger).unwrap();
-            assert_eq!(allocators.pooled_carrier_count(), 1);
+            let triggers: Vec<_> = (0..100).map(|_| allocators.alloc(4096).unwrap()).collect();
+            for trigger in triggers {
+                allocators.free(trigger).unwrap();
+            }
+            similar_asserts::assert_eq!(allocators.pooled_carrier_count(), 1);
             (first, live)
         })
     }
@@ -2279,39 +2281,45 @@ mod tests {
         on_scheduler(2, move || {
             let mut bytes = [0; 17];
             let used = get_used_allctr(live.allocation.payload_address());
-            assert_eq!((used.instance, used.flags), (1, CRR_ALCTR_FLG_IN_POOL));
+            similar_asserts::assert_eq!((used.instance, used.flags), (1, CRR_ALCTR_FLG_IN_POOL));
             worker_allocators.read(live, 0, &mut bytes).unwrap();
-            assert_eq!(&bytes, b"carrier migration");
+            similar_asserts::assert_eq!(&bytes, b"carrier migration");
             let next = worker_allocators.alloc(1_500_000).unwrap();
-            assert_eq!(worker_allocators.pooled_carrier_count(), 0);
+            let triggers: Vec<_> = (0..99)
+                .map(|_| worker_allocators.alloc(4096).unwrap())
+                .collect();
+            similar_asserts::assert_eq!(worker_allocators.pooled_carrier_count(), 0);
             let used = get_used_allctr(live.allocation.payload_address());
-            assert_eq!((used.instance, used.flags), (2, 0));
+            similar_asserts::assert_eq!((used.instance, used.flags), (2, 0));
             // Abandoned by another instance: back in the pool, and sent home.
             worker_allocators.free(next).unwrap();
-            assert_eq!(worker_allocators.pooled_carrier_count(), 1);
+            for trigger in triggers {
+                worker_allocators.free(trigger).unwrap();
+            }
+            similar_asserts::assert_eq!(worker_allocators.pooled_carrier_count(), 1);
             let used = get_used_allctr(live.allocation.payload_address());
-            assert_eq!(
+            similar_asserts::assert_eq!(
                 (used.instance, used.flags),
                 (1, CRR_ALCTR_FLG_IN_POOL | CRR_ALCTR_FLG_HOMECOMING)
             );
             worker_allocators.read(live, 0, &mut bytes).unwrap();
-            assert_eq!(&bytes, b"carrier migration");
+            similar_asserts::assert_eq!(&bytes, b"carrier migration");
         });
-        assert_eq!(allocators.pending_deallocations(1), 1);
-        assert_eq!(allocators.drain_deallocations(1).unwrap(), 0);
-        assert_eq!(allocators.pending_deallocations(1), 0);
+        similar_asserts::assert_eq!(allocators.pending_deallocations(1), 1);
+        similar_asserts::assert_eq!(allocators.drain_deallocations(1).unwrap(), 0);
+        similar_asserts::assert_eq!(allocators.pending_deallocations(1), 0);
         let used = get_used_allctr(live.allocation.payload_address());
-        assert_eq!((used.instance, used.flags), (1, CRR_ALCTR_FLG_IN_POOL));
-        assert_eq!(allocators.pooled_carrier_count(), 1);
+        similar_asserts::assert_eq!((used.instance, used.flags), (1, CRR_ALCTR_FLG_IN_POOL));
+        similar_asserts::assert_eq!(allocators.pooled_carrier_count(), 1);
         let pool_info = allocators.info(2).mbcs_pool.unwrap();
-        assert_eq!(pool_info.fetch.count, 1);
-        assert_eq!(pool_info.fetch.giga, 0);
+        similar_asserts::assert_eq!(pool_info.fetch.count, 1);
+        similar_asserts::assert_eq!(pool_info.fetch.giga, 0);
         let home = Arc::clone(&allocators);
         on_scheduler(1, move || {
             // The origin frees into its pooled carrier in place; the emptied carrier leaves
             // the pool.
             home.free(live).unwrap();
-            assert_eq!(home.pooled_carrier_count(), 0);
+            similar_asserts::assert_eq!(home.pooled_carrier_count(), 0);
             home.free(first).unwrap();
         });
     }
@@ -2364,7 +2372,13 @@ mod tests {
         let result = within(Duration::from_secs(5), move || {
             assert_eq!(register_thread(ThreadKind::Scheduler(2)), Ok(2));
             let next = worker_allocators.alloc(1_500_000).unwrap();
+            let triggers: Vec<_> = (0..99)
+                .map(|_| worker_allocators.alloc(4096).unwrap())
+                .collect();
             worker_allocators.free(next).unwrap();
+            for trigger in triggers {
+                worker_allocators.free(trigger).unwrap();
+            }
             let sent_home = (
                 worker_allocators.pooled_carrier_count(),
                 worker_allocators.pending_deallocations(1),
@@ -2374,11 +2388,11 @@ mod tests {
         });
         let (sent_home, queued) =
             result.expect("sending a carrier home must not wait for the origin");
-        assert_eq!(sent_home, (1, 1));
-        assert_eq!(queued, 2);
-        assert_eq!(allocators.drain_deallocations(1).unwrap(), 1);
-        assert_eq!(allocators.pending_deallocations(1), 0);
-        assert_eq!(allocators.pooled_carrier_count(), 0);
+        similar_asserts::assert_eq!(sent_home, (1, 1));
+        similar_asserts::assert_eq!(queued, 2);
+        similar_asserts::assert_eq!(allocators.drain_deallocations(1).unwrap(), 1);
+        similar_asserts::assert_eq!(allocators.pending_deallocations(1), 0);
+        similar_asserts::assert_eq!(allocators.pooled_carrier_count(), 0);
         let home = Arc::clone(&allocators);
         on_scheduler(1, move || home.free(first).unwrap());
     }
@@ -2394,11 +2408,17 @@ mod tests {
         let worker_allocators = Arc::clone(&allocators);
         let queued = on_scheduler(2, move || {
             let next = worker_allocators.alloc(1_500_000).unwrap();
+            let triggers: Vec<_> = (0..99)
+                .map(|_| worker_allocators.alloc(4096).unwrap())
+                .collect();
             worker_allocators.free(next).unwrap();
+            for trigger in triggers {
+                worker_allocators.free(trigger).unwrap();
+            }
             worker_allocators.pending_deallocations(1)
         });
-        assert_eq!(queued, 1);
-        assert_eq!(HOME.load(Ordering::Relaxed), 1);
+        similar_asserts::assert_eq!(queued, 1);
+        similar_asserts::assert_eq!(HOME.load(Ordering::Relaxed), 1);
         allocators.drain_deallocations(1).unwrap();
         let home = Arc::clone(&allocators);
         on_scheduler(1, move || {
@@ -2415,10 +2435,16 @@ mod tests {
         let worker_allocators = Arc::clone(&allocators);
         let queued = on_scheduler(2, move || {
             let next = worker_allocators.alloc(1_500_000).unwrap();
+            let triggers: Vec<_> = (0..99)
+                .map(|_| worker_allocators.alloc(4096).unwrap())
+                .collect();
+            for trigger in triggers {
+                worker_allocators.free(trigger).unwrap();
+            }
             // Instance 2 owns the carrier; freeing `live` abandons it again and sends it home.
             worker_allocators.free(live).unwrap();
             let used = get_used_allctr(next.allocation.payload_address());
-            assert_eq!(
+            similar_asserts::assert_eq!(
                 (used.instance, used.flags),
                 (1, CRR_ALCTR_FLG_IN_POOL | CRR_ALCTR_FLG_HOMECOMING)
             );
@@ -2426,10 +2452,10 @@ mod tests {
             worker_allocators.free(next).unwrap();
             worker_allocators.pending_deallocations(1)
         });
-        assert_eq!(queued, 2, "the homecoming carrier and its last block");
-        assert_eq!(allocators.drain_deallocations(1).unwrap(), 1);
-        assert_eq!(allocators.pending_deallocations(1), 0);
-        assert_eq!(allocators.pooled_carrier_count(), 0);
+        similar_asserts::assert_eq!(queued, 2, "the homecoming carrier and its last block");
+        similar_asserts::assert_eq!(allocators.drain_deallocations(1).unwrap(), 1);
+        similar_asserts::assert_eq!(allocators.pending_deallocations(1), 0);
+        similar_asserts::assert_eq!(allocators.pooled_carrier_count(), 0);
         let home = Arc::clone(&allocators);
         on_scheduler(1, move || home.free(first).unwrap());
     }

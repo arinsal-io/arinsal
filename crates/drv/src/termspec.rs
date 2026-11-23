@@ -9,8 +9,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use arinsal_etf::OwnedTerm;
-use num_bigint::BigInt;
+use arinsal_etf::{BigInt, OwnedTerm};
 
 use crate::binary::{self, ErlDrvBinary};
 use crate::layout;

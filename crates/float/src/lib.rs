@@ -4,6 +4,7 @@
 
 #[allow(unsafe_code)]
 mod raw;
+pub use raw::FloatBuffer;
 
 use std::fmt::Write;
 
@@ -51,9 +52,9 @@ pub enum ParseError {
 
 /// Format a float as `erlang:float_to_list/2` does in OTP 29.1.1.
 pub fn float_to_list(f: f64, opts: &FloatFormatOpts) -> Result<String, FloatFormatError> {
-    let mut buffer = [0_u8; FLOAT_BUFFER_SIZE];
-    let len = float_to_buffer(f, opts, &mut buffer)?;
-    Ok(std::str::from_utf8(&buffer[..len])
+    let mut buffer = FloatBuffer::new();
+    let len = float_to_raw_buffer(f, opts, &mut buffer)?;
+    Ok(std::str::from_utf8(buffer.as_bytes(len))
         .expect("float formatting is ASCII")
         .to_owned())
 }
@@ -64,12 +65,25 @@ pub fn float_to_buffer(
     opts: &FloatFormatOpts,
     buffer: &mut [u8; FLOAT_BUFFER_SIZE],
 ) -> Result<usize, FloatFormatError> {
+    let mut output = FloatBuffer::new();
+    let len = float_to_raw_buffer(f, opts, &mut output)?;
+    buffer[..=len].copy_from_slice(output.as_bytes(len + 1));
+    Ok(len)
+}
+
+/// Format a float into an uninitialized erts-sized stack buffer and return the byte count.
+// Port of erts/emulator/beam/bif.c (do_float_to_charbuf), OTP-29.1.1.
+pub fn float_to_raw_buffer(
+    f: f64,
+    opts: &FloatFormatOpts,
+    buffer: &mut FloatBuffer,
+) -> Result<usize, FloatFormatError> {
     // Port of erts/emulator/beam/bif.c (do_float_to_charbuf), OTP-29.1.1.
     if !f.is_finite() {
         return Err(FloatFormatError::BadArg);
     }
     match opts.notation {
-        FloatNotation::Short => shortest_into(f, buffer),
+        FloatNotation::Short => Ok(raw::shortest_into(f, buffer)),
         FloatNotation::ScientificDefault => scientific_into(f, 20, buffer),
         FloatNotation::Scientific(d) if d <= 249 => scientific_into(f, usize::from(d), buffer),
         FloatNotation::Decimals(d) if d <= 253 => {
@@ -80,17 +94,17 @@ pub fn float_to_buffer(
 }
 
 struct BufferWriter<'a> {
-    bytes: &'a mut [u8; FLOAT_BUFFER_SIZE],
+    bytes: &'a mut FloatBuffer,
     len: usize,
 }
 
 impl BufferWriter<'_> {
-    fn new(bytes: &mut [u8; FLOAT_BUFFER_SIZE]) -> BufferWriter<'_> {
+    fn new(bytes: &mut FloatBuffer) -> BufferWriter<'_> {
         BufferWriter { bytes, len: 0 }
     }
 
     fn bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        self.bytes.as_bytes(self.len)
     }
 
     fn truncate(&mut self, len: usize) {
@@ -98,19 +112,19 @@ impl BufferWriter<'_> {
     }
 
     fn finish(self) -> Result<usize, FloatFormatError> {
-        if self.len >= self.bytes.len() {
+        if self.len >= FLOAT_BUFFER_SIZE {
             return Err(FloatFormatError::BadArg);
         }
-        self.bytes[self.len] = 0;
+        self.bytes.set(self.len, 0);
         Ok(self.len)
     }
 
     fn trim_compact(&mut self) {
-        while self.len != 0 && self.bytes[self.len - 1] == b'0' {
+        while self.len != 0 && self.bytes.as_bytes(self.len)[self.len - 1] == b'0' {
             self.len -= 1;
         }
-        if self.len != 0 && self.bytes[self.len - 1] == b'.' {
-            self.bytes[self.len] = b'0';
+        if self.len != 0 && self.bytes.as_bytes(self.len)[self.len - 1] == b'.' {
+            self.bytes.set(self.len, b'0');
             self.len += 1;
         }
     }
@@ -119,10 +133,10 @@ impl BufferWriter<'_> {
 impl std::fmt::Write for BufferWriter<'_> {
     fn write_str(&mut self, text: &str) -> std::fmt::Result {
         let end = self.len.checked_add(text.len()).ok_or(std::fmt::Error)?;
-        if end >= self.bytes.len() {
+        if end >= FLOAT_BUFFER_SIZE {
             return Err(std::fmt::Error);
         }
-        self.bytes[self.len..end].copy_from_slice(text.as_bytes());
+        self.bytes.copy_from(self.len, text.as_bytes());
         self.len = end;
         Ok(())
     }
@@ -131,7 +145,7 @@ impl std::fmt::Write for BufferWriter<'_> {
 fn scientific_into(
     f: f64,
     decimals: usize,
-    buffer: &mut [u8; FLOAT_BUFFER_SIZE],
+    buffer: &mut FloatBuffer,
 ) -> Result<usize, FloatFormatError> {
     // Port of erts/emulator/sys/unix/sys_float.c:55 (sys_double_to_chars_ext), OTP-29.1.1.
     let mut out = BufferWriter::new(buffer);
@@ -159,7 +173,7 @@ fn fixed_into(
     f: f64,
     decimals: usize,
     compact: bool,
-    buffer: &mut [u8; FLOAT_BUFFER_SIZE],
+    buffer: &mut FloatBuffer,
 ) -> Result<usize, FloatFormatError> {
     // Port of erts/emulator/sys/common/erl_sys_common_misc.c:161
     // (sys_double_to_chars_fast), OTP-29.1.1.
@@ -192,42 +206,41 @@ fn fixed_into(
         // through a store-to-load forward. The bound holds: at most 18 fraction digits, 16
         // integer digits, '.' and '-'.
         let mut n = 0_usize;
-        let bytes = &mut *out.bytes;
         if has_decimals {
             if frac_part == 0 {
                 for _ in 0..decimals {
-                    bytes[n] = b'0';
+                    out.bytes.set(n, b'0');
                     n += 1;
                 }
             } else {
                 for _ in 0..decimals {
                     let quotient = frac_part / 10;
-                    bytes[n] = (frac_part - quotient * 10) as u8 + b'0';
+                    out.bytes.set(n, (frac_part - quotient * 10) as u8 + b'0');
                     n += 1;
                     frac_part = quotient;
                 }
             }
-            bytes[n] = b'.';
+            out.bytes.set(n, b'.');
             n += 1;
         }
 
         if int_part == 0 {
-            bytes[n] = b'0';
+            out.bytes.set(n, b'0');
             n += 1;
         } else {
             while int_part != 0 {
                 let quotient = int_part / 10;
-                bytes[n] = (int_part - quotient * 10) as u8 + b'0';
+                out.bytes.set(n, (int_part - quotient * 10) as u8 + b'0');
                 n += 1;
                 int_part = quotient;
             }
         }
         if f.is_sign_negative() {
-            bytes[n] = b'-';
+            out.bytes.set(n, b'-');
             n += 1;
         }
 
-        bytes[..n].reverse();
+        out.bytes.reverse(0..n);
         out.len = n;
         if compact && has_decimals {
             out.trim_compact();
@@ -238,19 +251,11 @@ fn fixed_into(
 
 /// Format the shortest round-trip float used by `io_lib_format:fwrite_g/1`.
 pub fn format_shortest(f: f64) -> String {
-    let mut buffer = [0_u8; FLOAT_BUFFER_SIZE];
-    let len = shortest_into(f, &mut buffer).expect("shortest float fits the erts buffer");
-    std::str::from_utf8(&buffer[..len])
+    let mut buffer = FloatBuffer::new();
+    let len = raw::shortest_into(f, &mut buffer);
+    std::str::from_utf8(buffer.as_bytes(len))
         .expect("float formatting is ASCII")
         .to_owned()
-}
-
-fn shortest_into(f: f64, buffer: &mut [u8; FLOAT_BUFFER_SIZE]) -> Result<usize, FloatFormatError> {
-    // Port of erts/emulator/ryu/d2s.c (d2s_buffered_n) and to_chars.h (to_chars), OTP-29.1.1.
-    let mut result = raw::FloatBuffer::new();
-    let len = raw::shortest_into(f, &mut result);
-    buffer[..=len].copy_from_slice(result.as_bytes(len + 1));
-    Ok(len)
 }
 
 /// Parse the strict syntax accepted by `erlang:list_to_float/1` in OTP 29.1.1.

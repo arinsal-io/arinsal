@@ -24,8 +24,6 @@ use arinsal_sched::{Pid, RunCtx};
 use arinsal_term::{
     AtomEncoding, AtomError, Term, TermBuilder, TermKind, atoms, cmp_exact, global_atoms, phash,
 };
-use num_bigint::BigInt;
-use num_traits::ToPrimitive;
 use std::cmp::Ordering;
 
 pub(crate) fn badarg() -> VmError {
@@ -2414,17 +2412,15 @@ pub(crate) extern "C" fn is_builtin_3(c_p: *mut ProcessHeader, reg: *mut u64, _i
     crate::native_hooks::raw(Term::atom(if builtin { atoms::TRUE } else { atoms::FALSE }))
 }
 
-fn integer_bigint(term: Term) -> Option<BigInt> {
-    crate::natives::raw::integer(term)
-}
-
-fn float_options(args: &[Term]) -> Option<arinsal_float::FloatFormatOpts> {
+fn float_to_charbuf(
+    value: Term,
+    option_list: Term,
+    buffer: &mut arinsal_float::FloatBuffer,
+) -> Option<usize> {
     use arinsal_float::{FloatFormatOpts, FloatNotation};
 
+    let value = crate::natives::raw::float(value)?;
     let mut options = FloatFormatOpts::default();
-    let Some(option_list) = args.get(1).copied() else {
-        return Some(options);
-    };
     let mut tail = option_list;
     while let Ok(cons) = arinsal_term::raw::Cons::try_from(tail) {
         let option = cons.head();
@@ -2452,16 +2448,10 @@ fn float_options(args: &[Term]) -> Option<arinsal_float::FloatFormatOpts> {
         }
         tail = cons.tail();
     }
-    (tail == Term::NIL).then_some(options)
-}
-
-fn float_buffer(
-    args: &[Term],
-    buffer: &mut [u8; arinsal_float::FLOAT_BUFFER_SIZE],
-) -> Option<usize> {
-    let value = crate::natives::raw::float(args[0])?;
-    let options = float_options(args)?;
-    arinsal_float::float_to_buffer(value, &options, buffer).ok()
+    if tail != Term::NIL {
+        return None;
+    }
+    arinsal_float::float_to_raw_buffer(value, &options, buffer).ok()
 }
 
 /// `float_to_list/1` and `/2`.
@@ -2499,8 +2489,9 @@ fn float_to_list_output(c_p: *mut ProcessHeader, args: &[Term]) -> u64 {
         return 0;
     };
     process.heap.note_bif_entry();
-    let mut buffer = [0; arinsal_float::FLOAT_BUFFER_SIZE];
-    let Some(length) = float_buffer(args, &mut buffer) else {
+    let mut buffer = arinsal_float::FloatBuffer::new();
+    let option_list = args.get(1).copied().unwrap_or(Term::NIL);
+    let Some(length) = float_to_charbuf(args[0], option_list, &mut buffer) else {
         return bif_badarg(c_p);
     };
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
@@ -2509,7 +2500,8 @@ fn float_to_list_output(c_p: *mut ProcessHeader, args: &[Term]) -> u64 {
         Ok(list) => list,
         Err(_) => return bif_system_limit(c_p),
     };
-    let values = buffer[..length]
+    let values = buffer
+        .as_bytes(length)
         .iter()
         .rev()
         .map(|byte| Term::small(i64::from(*byte)).expect("ASCII byte is a small integer"));
@@ -2526,12 +2518,13 @@ fn float_to_binary_output(c_p: *mut ProcessHeader, args: &[Term]) -> u64 {
         return 0;
     };
     process.heap.note_bif_entry();
-    let mut buffer = [0; arinsal_float::FLOAT_BUFFER_SIZE];
-    let Some(length) = float_buffer(args, &mut buffer) else {
+    let mut buffer = arinsal_float::FloatBuffer::new();
+    let option_list = args.get(1).copied().unwrap_or(Term::NIL);
+    let Some(length) = float_to_charbuf(args[0], option_list, &mut buffer) else {
         return bif_badarg(c_p);
     };
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    let result = TermBuilder::new(&mut heap).binary(&buffer[..length]);
+    let result = TermBuilder::new(&mut heap).binary(buffer.as_bytes(length));
     match result {
         Ok(result) => crate::native_hooks::raw(result),
         Err(_) => bif_system_limit(c_p),
@@ -2627,25 +2620,23 @@ fn integer_to_binary_for_base(c_p: *mut ProcessHeader, args: &[Term]) -> u64 {
         return 0;
     };
     process.heap.note_bif_entry();
-    let Some(value) = integer_bigint(args[0]) else {
-        return bif_badarg(c_p);
-    };
-    let base = if args.len() == 1 {
-        10
+    let result = if args.len() == 1 {
+        arinsal_arith::integer_to_binary_decimal(
+            args[0],
+            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
+        )
     } else {
-        let Some(base) = args[1].as_small() else {
-            return bif_badarg(c_p);
-        };
-        if !(2..=36).contains(&base) {
-            return bif_badarg(c_p);
-        }
-        base as u32
+        arinsal_arith::integer_to_binary(
+            args[0],
+            args[1],
+            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
+        )
     };
-    let text = value.to_str_radix(base).to_uppercase();
-    match TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-        .binary(text.as_bytes())
-    {
+    match result {
         Ok(result) => crate::native_hooks::raw(result),
+        Err(arinsal_arith::ArithError::Badarith | arinsal_arith::ArithError::Badarg) => {
+            bif_badarg(c_p)
+        }
         Err(_) => bif_system_limit(c_p),
     }
 }

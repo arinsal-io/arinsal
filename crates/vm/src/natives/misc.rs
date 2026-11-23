@@ -261,12 +261,13 @@ pub(crate) fn profile_process_event(
     // function of `p->i`), OTP-29.1.1.
     let where_mfa = process
         .native_pc()
-        .and_then(crate::native_bridge::native_function_at)
-        .map_or(O::Int(0), |function| {
+        .and_then(crate::beam_ranges::erts_find_function_from_pc)
+        .map_or(O::Int(0), |mfa| {
+            let (module, function, arity) = crate::native_bridge::mfa_names(mfa);
             O::Tuple(vec![
-                O::Atom(function.module.to_owned()),
-                O::Atom(function.function.to_owned()),
-                O::Int(i64::from(function.arity)),
+                O::Atom(module.to_owned()),
+                O::Atom(function.to_owned()),
+                O::Int(arity as i64),
             ])
         });
     let Some(timestamp) = profile_timestamp(profile_timestamp_mode()) else {
@@ -339,7 +340,7 @@ fn profile_timestamp(timestamp: Timestamp) -> Option<O> {
 }
 
 fn owned_integer(value: i128) -> O {
-    i64::try_from(value).map_or_else(|_| O::BigInt(num_bigint::BigInt::from(value)), O::Int)
+    i64::try_from(value).map_or_else(|_| O::BigInt(arinsal_etf::BigInt::from(value)), O::Int)
 }
 
 pub(crate) fn string_list_to_float(process: &mut Process, term: Term) -> Result<Term, VmError> {

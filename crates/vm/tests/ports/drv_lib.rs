@@ -65,7 +65,7 @@ fn canonical(term: &OwnedTerm) -> OwnedTerm {
             tail: Box::new(canonical(tail)),
         },
         // Bignums that fit 64 bits are plain integers in a decoded reply.
-        OwnedTerm::BigInt(n) => i64::try_from(n).map_or_else(|_| term.clone(), OwnedTerm::Int),
+        OwnedTerm::BigInt(n) => n.to_i64().map_or_else(|| term.clone(), OwnedTerm::Int),
         other => other.clone(),
     }
 }

@@ -5,10 +5,10 @@
 use crate::process::Message;
 use crate::{Process, Vm, VmError};
 use arinsal_beamasm::ProcessHeader;
+use arinsal_etf::BigInt;
 use arinsal_etf::OwnedTerm;
 use arinsal_sched::{ErtsSchedulerData, RunCtx};
 use arinsal_term::{Term, TermBuilder, global_atoms, pflags};
-use num_bigint::BigInt;
 use std::io::Write;
 
 use crate::node_tables;
@@ -59,11 +59,10 @@ fn setnode(
     let creation_value = owned(creation_term)?;
     let creation = match &creation_value {
         OwnedTerm::Int(value) if (0..=u32::MAX as i64).contains(value) => *value as u32,
-        OwnedTerm::BigInt(value)
-            if value.sign() != num_bigint::Sign::Minus && value <= &BigInt::from(u32::MAX) =>
-        {
-            value.to_u32_digits().1.first().copied().unwrap_or(0)
-        }
+        OwnedTerm::BigInt(value) => value
+            .to_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(badarg)?,
         _ => return Err(badarg()),
     };
     if name == "nonode@nohost" || node_tables::is_alive() || !node_tables::is_node_name(name) {
@@ -437,9 +436,7 @@ fn halt(
     let mut message = None;
     let status = match &code {
         OwnedTerm::Int(value) if *value >= 0 => (*value as u64 & i32::MAX as u64) as i32,
-        OwnedTerm::BigInt(value) if value.sign() != num_bigint::Sign::Minus => {
-            mask_exit_code(value)
-        }
+        OwnedTerm::BigInt(value) if !value.is_negative() => mask_exit_code(value),
         OwnedTerm::Atom(name) if name == "abort" => std::process::abort(),
         OwnedTerm::Nil => {
             message = Some(String::new());
@@ -542,12 +539,13 @@ fn halt_options(process: &mut Process, options: Term) -> Result<(bool, Option<u3
             {
                 flush_timeout = Some(*value as u32)
             }
-            (OwnedTerm::Atom(name), OwnedTerm::BigInt(value))
-                if name == "flush_timeout"
-                    && value.sign() != num_bigint::Sign::Minus
-                    && value <= &BigInt::from(u32::MAX) =>
-            {
-                flush_timeout = Some(value.to_u32_digits().1.first().copied().unwrap_or(0))
+            (OwnedTerm::Atom(name), OwnedTerm::BigInt(value)) if name == "flush_timeout" => {
+                flush_timeout = Some(
+                    value
+                        .to_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| badopt(process))?,
+                )
             }
             _ => return Err(badopt(process)),
         }
@@ -556,7 +554,7 @@ fn halt_options(process: &mut Process, options: Term) -> Result<(bool, Option<u3
 }
 
 fn mask_exit_code(value: &BigInt) -> i32 {
-    (value.to_u32_digits().1.first().copied().unwrap_or(0) & i32::MAX as u32) as i32
+    (value.digits().first().copied().unwrap_or(0) as u32 & i32::MAX as u32) as i32
 }
 
 fn combined_flush_timeout(option: Option<u32>) -> Option<u64> {

@@ -9,8 +9,6 @@ use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{MAGIC_BIN_DATA_OFFSET, MagicBin, Term, TermBuilder, atoms, global_atoms};
-use num_bigint::{BigInt, Sign};
-use num_traits::ToPrimitive;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 const ERTS_ATOMIC64_SIZE: usize = 8;
@@ -65,22 +63,20 @@ fn system_limit() -> VmError {
     )))
 }
 
-fn integer(term: Term) -> Option<BigInt> {
-    term.as_small()
-        .map(BigInt::from)
-        .or_else(|| arinsal_term::raw::big_value(term))
+fn integer(term: Term) -> Option<arinsal_etf::BigInt> {
+    crate::natives::raw::integer(term)
 }
 
 fn unsigned_word(term: Term) -> Option<usize> {
-    integer(term)?.to_usize()
+    usize::try_from(integer(term)?.to_u64()?).ok()
 }
 
 fn array_size(term: Term) -> Result<usize, VmError> {
     let value = integer(term).ok_or_else(badarg)?;
-    if value.sign() == Sign::Minus {
+    if value.is_negative() {
         return Err(badarg());
     }
-    value.to_usize().ok_or_else(system_limit)
+    usize::try_from(value.to_u64().ok_or_else(system_limit)?).map_err(|_| system_limit())
 }
 
 fn signed_value(term: Term) -> Option<i64> {
@@ -95,9 +91,8 @@ fn unsigned_value(term: Term) -> Option<u64> {
 // Port of erts/emulator/beam/erl_bif_atomics.c (get_incr) and erl_bif_counters.c (get_incr),
 // OTP-29.1.1.
 fn arithmetic_value(term: Term) -> Option<i64> {
-    integer(term)?
-        .to_i64()
-        .or_else(|| integer(term)?.to_u64().map(|v| v as i64))
+    let value = integer(term)?;
+    value.to_i64().or_else(|| value.to_u64().map(|v| v as i64))
 }
 
 fn new_magic_ref<T: arinsal_term::MagicPayload>(
@@ -285,15 +280,18 @@ fn atomics_info(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
     let reference = x[0];
     reference
         .with_magic_payload::<AtomicsArray, _>(|array| {
-            let (maximum, minimum) = if array.signed {
-                (BigInt::from(i64::MAX), BigInt::from(i64::MIN))
+            let maximum = if array.signed {
+                signed_term(process, i64::MAX)?
             } else {
-                (BigInt::from(u64::MAX), BigInt::from(0))
+                integer_term(process, u64::MAX)?
             };
-            let maximum = integer_term(process, &maximum)?;
-            let minimum = integer_term(process, &minimum)?;
-            let size = integer_term(process, &BigInt::from(array.len))?;
-            let memory = integer_term(process, &BigInt::from(array.memory))?;
+            let minimum = if array.signed {
+                signed_term(process, i64::MIN)?
+            } else {
+                integer_term(process, 0)?
+            };
+            let size = integer_term(process, array.len as u64)?;
+            let memory = integer_term(process, array.memory as u64)?;
             let mut heap = ProcessHeapHandle(&mut process.heap);
             arinsal_maps::from_list(
                 &[
@@ -377,7 +375,7 @@ fn counters_get(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
             for slot in 0..array.slots {
                 sum = sum.wrapping_add(counter_cell(array, index, slot).load(Ordering::Relaxed));
             }
-            integer_term(process, &BigInt::from(sum))
+            signed_term(process, sum)
         })
         .ok_or_else(badarg)?
 }
@@ -430,8 +428,8 @@ fn counters_info(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
     let reference = x[0];
     reference
         .with_magic_payload::<CountersArray, _>(|array| {
-            let size = integer_term(process, &BigInt::from(array.len))?;
-            let memory = integer_term(process, &BigInt::from(array.memory))?;
+            let size = integer_term(process, array.len as u64)?;
+            let memory = integer_term(process, array.memory as u64)?;
             let mut heap = ProcessHeapHandle(&mut process.heap);
             arinsal_maps::from_list(
                 &[
@@ -451,20 +449,26 @@ fn counters_info(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
         .ok_or_else(badarg)?
 }
 
-fn integer_term(process: &mut Process, value: &BigInt) -> Result<Term, VmError> {
+fn integer_term(process: &mut Process, value: u64) -> Result<Term, VmError> {
     let mut heap = ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
-        .int_from_bigint(value)
+        .int_from_u64(value)
+        .map_err(|_| system_limit())
+}
+
+fn signed_term(process: &mut Process, value: i64) -> Result<Term, VmError> {
+    let mut heap = ProcessHeapHandle(&mut process.heap);
+    TermBuilder::new(&mut heap)
+        .int_from_i64(value)
         .map_err(|_| system_limit())
 }
 
 fn atomic_term(process: &mut Process, signed: bool, value: i64) -> Result<Term, VmError> {
-    let value = if signed {
-        BigInt::from(value)
+    if signed {
+        signed_term(process, value)
     } else {
-        BigInt::from(value as u64)
-    };
-    integer_term(process, &value)
+        integer_term(process, value as u64)
+    }
 }
 
 macro_rules! native_bif {

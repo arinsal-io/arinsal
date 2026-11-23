@@ -14,7 +14,6 @@ use arinsal_term::{
     RefcBinary, Term, TermBuilder, TermError, TermKind, global_atoms,
     hashmap_from_unsorted_array_with_random, hashmap_key_hash,
 };
-use num_bigint::{BigInt, Sign};
 use smallvec::SmallVec;
 use std::sync::Arc;
 
@@ -316,22 +315,10 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
             };
             let neg = r.u8()?;
             let digits = r.take(n)?;
-            // Strip away leading zeroes to avoid creating illegal bignums.
-            let len = digits
-                .iter()
-                .rposition(|byte| *byte != 0)
-                .map_or(0, |i| i + 1);
-            let big = if len == 0 {
-                Term::small(0).unwrap()
-            } else {
-                let value = BigInt::from_bytes_le(
-                    if neg == 0 { Sign::Plus } else { Sign::Minus },
-                    &digits[..len],
-                );
-                TermBuilder::new(&mut *fac)
-                    .int_from_bigint(&value)
-                    .map_err(map_term_build_error)?
-            };
+            // Port of erts/emulator/beam/external.c (dec_term BIG cases), OTP-29.1.1.
+            let big = TermBuilder::new(&mut *fac)
+                .int_from_bytes(digits, neg != 0)
+                .map_err(map_term_build_error)?;
             objp.store(big.word());
         }
         99 | 70 => {

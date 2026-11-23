@@ -23,7 +23,6 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use arinsal_etf::OwnedTerm as O;
 use arinsal_nif::{ERL_NIF_DIRTY_JOB_IO_BOUND, ErlNifEntry, ErlNifEnv, ErlNifFunc};
 use arinsal_term::{Term, to_owned};
-use num_traits::ToPrimitive;
 
 /// `efile_resource_type`.
 // Port of erts/emulator/nifs/common/prim_file_nif.c:43 (efile_resource_type), OTP-29.1.1.

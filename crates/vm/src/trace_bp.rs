@@ -1172,7 +1172,7 @@ pub extern "C" fn erts_generic_breakpoint(
     // The function's own code info sits in front of its native code; an export entry's is
     // followed by its trampoline. Arinsal keeps both sites' breakpoints in one chain per
     // function, so the site selects which flags apply.
-    let (local, function_pc) = if crate::native_bridge::is_native_function_at(code) {
+    let (local, function_pc) = if crate::native_bridge::is_native_code_address(code) {
         (true, code)
     } else {
         let export = crate::natives::raw::export_of_info(ci);

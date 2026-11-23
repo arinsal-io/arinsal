@@ -10,6 +10,7 @@ mod fun_dispatch;
 // c_boot: Launcher entry point for the preloaded OTP boot process.
 mod beam_common;
 mod beam_load;
+mod beam_ranges;
 mod bif_dispatch;
 mod bif_table;
 pub mod boot;
@@ -98,10 +99,7 @@ use std::sync::{Arc, OnceLock};
 
 pub(crate) use interp::{RunState, XREG_POISON, gc_stress_enabled, xreg_poison_enabled};
 pub(crate) use load::CodeMeta;
-pub use native_bridge::{
-    NativeFile, NativeFunction, NativeLine, NativeLines, arinsal_native_raise, native_function_at,
-    register_native_function,
-};
+pub use native_bridge::arinsal_native_raise;
 pub use proc_create::Process;
 #[cfg(feature = "instr-count")]
 pub(crate) use proc_create::ProcessStats;
@@ -313,14 +311,6 @@ pub fn erts_exit(status: i32) -> ! {
 }
 
 impl Vm {
-    /// Registers a native function for this VM and removes it when its code is purged.
-    pub fn register_native_function(
-        &mut self,
-        function: NativeFunction,
-    ) -> Result<(), &'static str> {
-        native_bridge::register_native_function(function)
-    }
-
     /// Parse and load every BEAM file beneath a directory, reporting errors.
     pub fn load_file(&mut self, path: &Path) -> Result<usize, VmError> {
         let bytes = std::fs::read(path).map_err(|e| VmError::Load(e.to_string()))?;

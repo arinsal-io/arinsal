@@ -69,6 +69,7 @@ const MBC_ABLK_SZ_MASK: usize = !MBC_ABLK_OFFSET_MASK & !BLOCK_FLAGS;
 const MBC_FBLK_SZ_MASK: usize = !BLOCK_FLAGS;
 const SBC_BLK_SZ_MASK: usize = !BLOCK_FLAGS;
 const MBC_SZ_MAX_LIMIT: usize = ((1usize << MBC_ABLK_OFFSET_BITS) - 1) << SACRR_UNIT_SHIFT;
+const CPOOL_MAX_DISABLE_ABANDON: i32 = 1000;
 
 // Port of ERTS_CT_ASSERTs in erts_alcu_start, erl_alloc_util.c:6713-6718, OTP-29.1.1.
 const _: () = {
@@ -975,6 +976,8 @@ pub struct AllocUtil {
     dc_list: CarrierList,
     /// The call counters of `allctr->cpool.stat`.
     cpool_stat: CarrierPoolStats,
+    /// `allctr->cpool.disable_abandon`, kept across allocator operations as in erts.
+    disable_abandon: i32,
     /// Whether `check_abandon_carrier` can ever act: abandoning is enabled by the options, the
     /// instance is pool managed and the strategy is an aoff one. Fixed at creation, so a free
     /// on an instance without a carrier pool tests one byte next to the strategy.
@@ -1066,6 +1069,7 @@ impl AllocUtil {
             pooled_tree: 0,
             dc_list: CarrierList::default(),
             cpool_stat: CarrierPoolStats::default(),
+            disable_abandon: 0,
             abandon_limit: 0,
             #[cfg(test)]
             carrier_walks: std::cell::Cell::new(0),
@@ -1094,6 +1098,7 @@ impl AllocUtil {
     /// startup policy creates `main_carrier_size` during startup, then links its initial free block.
     pub(crate) fn initialize_main_carrier(&mut self) -> Result<(), AllocError> {
         if self.options.mmbcs != 0 {
+            self.cpool_alloc_block();
             self.add_mbc(0)?;
         }
         Ok(())
@@ -1202,6 +1207,7 @@ impl AllocUtil {
         };
         let used = self.mbc_alloc(crr, blk, block_size)?;
         self.block_added(false, used);
+        self.cpool_alloc_op();
         // Port of STAT_MBC_BLK_ALLOC, erl_alloc_util.c, OTP-29.1.1.
         crr.stat_blk_alloc(used);
         Ok(blk)
@@ -1270,6 +1276,7 @@ impl AllocUtil {
     #[cold]
     #[inline(never)]
     fn new_mbc_block(&mut self, block_size: usize) -> Result<(usize, CarrierRef), AllocError> {
+        self.cpool_alloc_block();
         if self.abandon
             && (crate::sspa::progress_ops().is_managed)()
             && let Some(crr) = self.cpool_fetch(block_size)
@@ -1351,6 +1358,7 @@ impl AllocUtil {
         let header = crr.load(blk);
         let mut start = blk;
         let mut size = header & MBC_ABLK_SZ_MASK;
+        self.cpool_free_op();
         // Port of STAT_MBC_BLK_FREE, erl_alloc_util.c, OTP-29.1.1.
         crr.stat_blk_free(size);
         let mut last = header & LAST;
@@ -1674,6 +1682,9 @@ impl AllocUtil {
     /// Port of check_abandon_carrier, erl_alloc_util.c, OTP-29.1.1: decided from counters only.
     #[inline(always)]
     fn check_abandon_carrier(&mut self, crr: CarrierRef) -> Result<(), AllocError> {
+        if self.disable_abandon != 0 {
+            return Ok(());
+        }
         let abandon = self.abandon_decision(crr);
         #[cfg(test)]
         if self.verify_abandon_by_walk {
@@ -1688,6 +1699,37 @@ impl AllocUtil {
             self.abandon_carrier(crr)?;
         }
         Ok(())
+    }
+
+    /// Port of `alloc_block`, erl_alloc_util.c, OTP-29.1.1: carrier allocation starts with
+    /// abandonment disabled until later block operations drain the counter.
+    #[inline(always)]
+    fn cpool_alloc_block(&mut self) {
+        self.disable_abandon = CPOOL_MAX_DISABLE_ABANDON;
+    }
+
+    /// Port of ERTS_ALC_CPOOL_ALLOC_OP, erl_alloc_util.c, OTP-29.1.1.
+    #[inline(always)]
+    fn cpool_alloc_op(&mut self) {
+        if self.disable_abandon < CPOOL_MAX_DISABLE_ABANDON {
+            self.disable_abandon = (self.disable_abandon + 8).min(CPOOL_MAX_DISABLE_ABANDON);
+        }
+    }
+
+    /// Port of ERTS_ALC_CPOOL_FREE_OP, erl_alloc_util.c, OTP-29.1.1.
+    #[inline(always)]
+    fn cpool_free_op(&mut self) {
+        if self.disable_abandon != 0 {
+            self.disable_abandon = (self.disable_abandon - 10).max(0);
+        }
+    }
+
+    /// Port of ERTS_ALC_CPOOL_REALLOC_OP, erl_alloc_util.c, OTP-29.1.1.
+    #[inline(always)]
+    fn cpool_realloc_op(&mut self) {
+        if self.disable_abandon != 0 {
+            self.disable_abandon = (self.disable_abandon - 2).max(0);
+        }
     }
 
     /// The same decision recomputed by walking every carrier, for the tests.
@@ -1972,6 +2014,7 @@ impl AllocUtil {
                         let new_crr = self.fblk_to_mbc(new_blk);
                         let used_size = self.mbc_alloc(new_crr, new_blk, block_size)?;
                         self.block_added(false, used_size);
+                        self.cpool_alloc_op();
                         new_crr.stat_blk_alloc(used_size);
                         self.copy_payload(
                             crr,
@@ -2035,6 +2078,7 @@ impl AllocUtil {
             self.write_block(crr, &tail)?;
             self.link_free(crr, tail.offset)?;
             self.block_resized(false, old_block_size, block_size);
+            self.cpool_realloc_op();
             crr.stat_blk_resize(old_block_size, block_size);
             self.check_abandon_carrier(crr)?;
             return Ok(blk);
@@ -2123,6 +2167,7 @@ impl AllocUtil {
             let new_crr = self.fblk_to_mbc(new_blk);
             let used_size = self.mbc_alloc(new_crr, new_blk, block_size)?;
             self.block_added(false, used_size);
+            self.cpool_alloc_op();
             new_crr.stat_blk_alloc(used_size);
             self.copy_payload(
                 crr,
@@ -2203,8 +2248,10 @@ impl AllocUtil {
         }
 
         self.block_added(false, used_size);
+        self.cpool_alloc_op();
         crr.stat_blk_alloc(used_size);
         self.block_removed(false, old_block_size);
+        self.cpool_free_op();
         crr.stat_blk_free(old_block_size);
         Ok(previous)
     }
@@ -2652,6 +2699,7 @@ impl AllocUtil {
         force_mseg_alloc: bool,
     ) -> Result<usize, AllocError> {
         let total = align_up(SBC_HEADER + size)?;
+        self.cpool_alloc_block();
         let (memory, mseg) = self.allocate_carrier(
             total,
             may_use_mseg,
@@ -3007,6 +3055,20 @@ impl AllocUtil {
         TNode { raw }
     }
 
+    /// Resolves the pooled node of a carrier already reached through its owner's tree operation.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    fn tn_in_carrier<const A: bool>(&self, key: usize, carrier: CarrierRef) -> TNode<A> {
+        debug_assert!(
+            NodeRef::lies_within(carrier, key),
+            "pooled tree link {key:#x}"
+        );
+        // SAFETY: `key` is the pooled tree node in the header of `carrier`, which the caller
+        // reached through its owner's live tree operation; the carrier stays mapped while pooled.
+        let raw = unsafe { NodeRef::at(key) };
+        TNode { raw }
+    }
+
     /// Whether the `NODE_WORDS` words at `key` lie inside one carrier of the instance, word
     /// aligned; a walk of the carrier lists for debug checks.
     fn is_tree_node_address(&self, key: usize) -> bool {
@@ -3158,7 +3220,7 @@ impl AllocUtil {
         if node.parent() == 0 && self.aoff_carrier_root != node.key() {
             return;
         }
-        self.delete_tree_node::<true>(TreeId::Carriers, node.key());
+        self.delete_tree_node::<true>(TreeId::Carriers, node);
         node.set_parent(0);
         node.set_left(0);
         node.set_right(0);
@@ -3566,7 +3628,7 @@ impl AllocUtil {
                 return;
             }
         }
-        self.delete_tree_node::<A>(tree, node);
+        self.delete_tree_node::<A>(tree, del);
         if A {
             self.aoff_lower_carrier_max(crr);
         }
@@ -3772,8 +3834,8 @@ impl AllocUtil {
     /// is the pair (`x`, `x_parent`) here. The aoff `max_sz` is lowered right after the splice,
     /// where each walk stops as soon as an ancestor keeps its value.
     #[inline(never)]
-    fn delete_tree_node<const A: bool>(&mut self, tree: TreeId, node: usize) {
-        let z = self.tn::<A>(node);
+    fn delete_tree_node<const A: bool>(&mut self, tree: TreeId, z: TNode<A>) {
+        let node = z.key();
         let z_right = z.right();
         let y = if z.left() == 0 || z_right == 0 {
             z
@@ -3798,7 +3860,11 @@ impl AllocUtil {
         if y_parent == 0 {
             self.set_root_of::<A>(tree, x);
         } else {
-            let p = self.tn::<A>(y_parent);
+            let p = if y_parent == node {
+                z
+            } else {
+                self.tn::<A>(y_parent)
+            };
             if y.key() == p.left() {
                 p.set_left(x);
             } else {
@@ -4908,7 +4974,11 @@ mod tests {
                 let pooled = allocator.cpool_no_carriers();
                 free_own(&mut allocator, victim);
                 if allocator.cpool_no_carriers() == pooled {
-                    assert_eq!(allocator.carrier_walks.get(), walks, "step {step}");
+                    similar_asserts::assert_eq!(
+                        allocator.carrier_walks.get(),
+                        walks,
+                        "step {step}"
+                    );
                     plain_frees += 1;
                 } else if allocator.cpool_no_carriers() > pooled {
                     abandoned += 1;
@@ -4930,7 +5000,7 @@ mod tests {
         for allocation in live {
             free_own(&mut allocator, allocation);
         }
-        assert_eq!(allocator.cpool_no_carriers(), 0);
+        similar_asserts::assert_eq!(allocator.cpool_no_carriers(), 0);
         assert!(parts.0.is_empty());
         allocator.validate().unwrap();
     }
@@ -5197,7 +5267,7 @@ mod tests {
         let mut a = pooled_instance(Strategy::AoffCbf, opts, 3, &parts);
         // Fill main MBC, then allocate across >16 superalignment units (16 KiB each) in a 512 KiB MBC.
         let mut blocks = Vec::new();
-        for _ in 0..80 {
+        for _ in 0..150 {
             let alloc = a.alloc(4096).unwrap();
             similar_asserts::assert_eq!(alloc.payload_address() - alloc.id() as usize, 8);
             let (inst, id, umem) = used_block_from_payload(alloc.payload_address());
@@ -5231,7 +5301,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(a.cpool_no_carriers(), 1, "expected abandoned carrier");
+        similar_asserts::assert_eq!(a.cpool_no_carriers(), 1, "expected abandoned carrier");
         // Once pooled, crr->allctr names origin instance 3 with IN_POOL set, and the carrier is
         // in the origin's pooled_tree.
         let used = get_used_allctr(survivor.payload_address());
@@ -5239,14 +5309,16 @@ mod tests {
             (used.instance, used.flags, used.blk),
             (3, CRR_ALCTR_FLG_IN_POOL, survivor.id())
         );
-        assert_ne!(a.pooled_tree, 0);
-        assert_eq!(parts.0.len(), 1);
+        similar_asserts::assert_eq!(a.pooled_tree != 0, true);
+        similar_asserts::assert_eq!(parts.0.len(), 1);
 
         // Instance 7 has no room for a large block and fetches the carrier from the shared pool.
         let mut b = pooled_instance(Strategy::AoffCbf, opts, 7, &parts);
         let big = b.alloc(100 * 1024).unwrap();
-        assert_eq!(b.cpool_stat.fetch.count, 1);
+        similar_asserts::assert_eq!(b.cpool_stat.fetch.count, 1);
         assert!(parts.0.is_empty());
+        let fillers: Vec<_> = (0..100).map(|_| b.alloc(1024).unwrap()).collect();
+        similar_asserts::assert_eq!(b.disable_abandon, CPOOL_MAX_DISABLE_ABANDON);
         let (moved_inst, moved_id, _) = used_block_from_payload(survivor.payload_address());
         similar_asserts::assert_eq!((moved_inst, moved_id), (7, survivor.id()));
         b.validate().unwrap();
@@ -5254,27 +5326,34 @@ mod tests {
         // Instance 7 frees until it abandons the carrier: it goes into the pool again and is
         // sent home, so crr->allctr names origin 3 with IN_POOL and HOMECOMING.
         b.free(big).unwrap();
+        for allocation in fillers.iter().take(99) {
+            b.free(*allocation).unwrap();
+        }
+        similar_asserts::assert_eq!(b.disable_abandon, 0);
         let used = get_used_allctr(survivor.payload_address());
         similar_asserts::assert_eq!(
             (used.instance, used.flags),
             (3, CRR_ALCTR_FLG_IN_POOL | CRR_ALCTR_FLG_HOMECOMING)
         );
-        assert_eq!(a.cpool_no_carriers(), 1);
-        assert_eq!(parts.0.len(), 1);
+        similar_asserts::assert_eq!(a.cpool_no_carriers(), 1);
+        similar_asserts::assert_eq!(parts.0.len(), 1);
 
         // The origin takes the homecoming message and pools the carrier in its pooled_tree.
-        assert_eq!(take_homecomings(&mut a, &parts.1), 1);
+        similar_asserts::assert_eq!(take_homecomings(&mut a, &parts.1), 1);
         let used = get_used_allctr(survivor.payload_address());
         similar_asserts::assert_eq!((used.instance, used.flags), (3, CRR_ALCTR_FLG_IN_POOL));
-        assert_ne!(a.pooled_tree, 0);
+        similar_asserts::assert_eq!(a.pooled_tree != 0, true);
 
         // The origin frees its blocks in place (BUSY): the emptied carrier leaves the pool and
         // is released.
         free_own(&mut a, survivor);
+        for allocation in fillers.iter().skip(99) {
+            free_own(&mut a, *allocation);
+        }
         while let Some(al) = blocks.pop() {
             free_own(&mut a, al);
         }
-        assert_eq!(a.cpool_no_carriers(), 0);
+        similar_asserts::assert_eq!(a.cpool_no_carriers(), 0);
         assert!(parts.0.is_empty());
         a.validate().unwrap();
         b.validate().unwrap();
@@ -5303,10 +5382,14 @@ mod tests {
         };
         let parts = pool_parts(4);
         let mut a = pooled_instance(Strategy::AoffCbf, opts, 1, &parts);
-        let mut blocks: Vec<Allocation> = (0..80).map(|_| a.alloc(4096).unwrap()).collect();
+        // Keep more than 100 allocated blocks in the non-main carrier: alloc_block resets the
+        // counter to 1000, then each MBC free subtracts 10 before abandonment is checked.
+        let mut blocks: Vec<Allocation> = (0..150).map(|_| a.alloc(4096).unwrap()).collect();
+        similar_asserts::assert_eq!(a.disable_abandon, CPOOL_MAX_DISABLE_ABANDON);
         while a.cpool_no_carriers() == 0 {
             a.free(blocks.pop().unwrap()).unwrap();
         }
+        similar_asserts::assert_eq!(a.disable_abandon, 0);
         let (pooled, home): (Vec<_>, Vec<_>) = blocks
             .into_iter()
             .partition(|al| get_used_allctr(al.payload_address()).flags != 0);
@@ -5318,29 +5401,29 @@ mod tests {
             free_own(&mut a, al);
         }
         assert!(parts.0.is_empty());
-        assert_eq!(a.dc_list.first, carrier);
-        assert_eq!(a.stats.sys_free_calls + a.stats.mseg_dealloc_calls, calls);
+        similar_asserts::assert_eq!(a.dc_list.first, carrier);
+        similar_asserts::assert_eq!(a.stats.sys_free_calls + a.stats.mseg_dealloc_calls, calls);
         // A miss in the free blocks takes it back from dc_list (the last place cpool_fetch
         // looks).
         let big = a.alloc(200 * 1024).unwrap();
-        assert_eq!(get_used_allctr(big.payload_address()).carrier, carrier);
-        assert_eq!(a.dc_list.first, 0);
+        similar_asserts::assert_eq!(get_used_allctr(big.payload_address()).carrier, carrier);
+        similar_asserts::assert_eq!(a.dc_list.first, 0);
         a.validate().unwrap();
         a.free(big).unwrap();
-        assert_eq!(a.dc_list.first, carrier);
+        similar_asserts::assert_eq!(a.dc_list.first, carrier);
         // Once thread progress passes the stamp, the pending carrier is released.
         let mut status = DdStatus::default();
         a.check_pending_dealloc_carrier(Some(&mut status));
-        assert_eq!(a.dc_list.first, carrier);
+        similar_asserts::assert_eq!(a.dc_list.first, carrier);
         assert!(status.need_thr_progress);
         CURRENT.fetch_add(2, Ordering::Relaxed);
         a.check_pending_dealloc_carrier(Some(&mut status));
-        assert_eq!(a.dc_list.first, carrier);
+        similar_asserts::assert_eq!(a.dc_list.first, carrier);
         assert!(status.need_thr_progress);
         CURRENT.fetch_add(4, Ordering::Relaxed);
         a.check_pending_dealloc_carrier(None);
-        assert_eq!(a.dc_list.first, 0);
-        assert_eq!(
+        similar_asserts::assert_eq!(a.dc_list.first, 0);
+        similar_asserts::assert_eq!(
             a.stats.sys_free_calls + a.stats.mseg_dealloc_calls,
             calls + 1
         );
@@ -5364,10 +5447,12 @@ mod tests {
         };
         let parts = pool_parts(8);
         let mut a = pooled_instance(Strategy::AoffCbf, opts, 3, &parts);
-        let mut blocks: Vec<Allocation> = (0..80).map(|_| a.alloc(4096).unwrap()).collect();
+        let mut blocks: Vec<Allocation> = (0..150).map(|_| a.alloc(4096).unwrap()).collect();
+        similar_asserts::assert_eq!(a.disable_abandon, CPOOL_MAX_DISABLE_ABANDON);
         while a.cpool_no_carriers() == 0 {
             a.free(blocks.pop().unwrap()).unwrap();
         }
+        similar_asserts::assert_eq!(a.disable_abandon, 0);
         // The pooled carrier's blocks: the ones its header names as IN_POOL.
         let (pooled, home): (Vec<_>, Vec<_>) = blocks
             .into_iter()
@@ -5385,9 +5470,9 @@ mod tests {
             &parts,
         );
         let big = b.alloc(100 * 1024).unwrap();
-        assert_eq!(b.cpool_stat.fetch.count, 1);
+        similar_asserts::assert_eq!(b.cpool_stat.fetch.count, 1);
         let carrier = get_used_allctr(pooled[0].payload_address()).carrier;
-        assert_eq!(get_used_allctr(big.payload_address()).carrier, carrier);
+        similar_asserts::assert_eq!(get_used_allctr(big.payload_address()).carrier, carrier);
         b.free(big).unwrap();
         for al in pooled {
             b.free(al).unwrap();
@@ -5395,12 +5480,12 @@ mod tests {
         let owner = AllocUtil::crr_unlinked(carrier)
             .allctr()
             .load(Ordering::Relaxed);
-        assert_eq!(owner, crr_allctr_word(3, CRR_ALCTR_FLG_HOMECOMING) as usize);
+        similar_asserts::assert_eq!(owner, crr_allctr_word(3, CRR_ALCTR_FLG_HOMECOMING) as usize);
         assert!(parts.0.is_empty());
         // The origin takes it home and releases it.
         let calls = a.stats.sys_free_calls + a.stats.mseg_dealloc_calls;
-        assert_eq!(take_homecomings(&mut a, &parts.1), 1);
-        assert_eq!(
+        similar_asserts::assert_eq!(take_homecomings(&mut a, &parts.1), 1);
+        similar_asserts::assert_eq!(
             a.stats.sys_free_calls + a.stats.mseg_dealloc_calls,
             calls + 1
         );

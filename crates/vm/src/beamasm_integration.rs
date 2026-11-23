@@ -15,27 +15,28 @@ fn existing_mfa(module: &str, function: &str, arity: u32) -> Option<Mfa> {
     Some((atoms.get(module)?, atoms.get(function)?, arity))
 }
 
-/// `code_hdr->functions[index]` of the module in slot `module_id` of the active code index, as
-/// the native function entered at its interpreted entry `target`: erts reaches a function's
-/// code through the module's loaded code header, with no cache of its own. Only a function
-/// entry enters native code; any other target (an export breakpoint stub, a label inside a
-/// function) has no native function.
+/// `code_hdr->functions[index]` of the module in slot `module_id` of the active code index: the
+/// `ErtsCodeInfo` of the function entered at its interpreted entry `target`. erts reaches a
+/// function's code through the module's loaded code header, with no cache of its own. Only a
+/// function entry enters native code; any other target (an export breakpoint stub, a label
+/// inside a function) has no native function.
 // Port of erts/emulator/beam/module.h (erl_module_instance.code_hdr) and beam_code.h
 // (BeamCodeHeader.functions), OTP-29.1.1.
-pub(crate) fn erts_code_hdr_function(
-    module_id: usize,
-    target: usize,
-) -> Option<crate::NativeFunction> {
+pub(crate) fn erts_code_hdr_function(module_id: usize, target: usize) -> Option<usize> {
     let tables = crate::code_ix::code_tables(crate::code_ix::erts_active_code_ix());
     let module = tables.modules.get(module_id)?;
     let index = module.function_by_entry(target)?;
     let (_, function, arity) = module.functions.get(index)?;
-    let native = crate::load::native_code_version(&tables.code_meta, module_id)?.function(index)?;
+    let ci = crate::load::native_code_version(&tables.code_meta, module_id)?.function(index)?;
     debug_assert!(
-        native.function == *function && native.arity == *arity,
+        {
+            let (_, name, found_arity) =
+                crate::native_bridge::mfa_names(&crate::natives::raw::code_info(ci).mfa);
+            name == *function && found_arity == usize::from(*arity)
+        },
         "BeamCodeHeader.functions is in function order"
     );
-    Some(native.clone())
+    Some(ci)
 }
 
 fn native_version(

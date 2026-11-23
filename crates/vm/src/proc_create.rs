@@ -1639,7 +1639,7 @@ impl Process {
     /// it leaves `c_p->i`, `c_p->arity` and `c_p->current` as they are: a trapped BIF's
     /// `beam_bif_export_trap` still reads its export from `c_p->current`.
     pub fn push_native_continuation(&mut self, address: usize) -> Result<(), &'static str> {
-        if native_function_at(address).is_none() {
+        if !crate::native_bridge::is_native_code_address(address) {
             return Err("native continuation is not registered");
         }
         if !self.heap.reserve_stack(1) {
@@ -1654,7 +1654,7 @@ impl Process {
 
     /// Replace the current interpreter continuation with a native continuation.
     pub fn replace_native_continuation(&mut self, address: usize) -> Result<(), &'static str> {
-        if native_function_at(address).is_none() {
+        if !crate::native_bridge::is_native_code_address(address) {
             return Err("native continuation is not registered");
         }
         if self.heap.stack_get(0).is_none()
@@ -1709,7 +1709,7 @@ impl Process {
 
     /// Select a registered native function as the process's next entry point.
     pub fn set_native_entry(&mut self, address: usize) -> Result<(), &'static str> {
-        if native_function_at(address).is_none() {
+        if !crate::native_bridge::is_native_code_address(address) {
             return Err("native entry is not registered");
         }
         self.set_native_pc(Some(address));
@@ -1936,18 +1936,10 @@ impl Process {
     ) -> Option<arinsal_sched::OwnedSignal<arinsal_sched::Event<crate::process::Message>>> {
         self.sig_cont_mut().pop_front_signal()
     }
-    /// Splices the whole middle queue, which holds only messages, onto the message queue.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1370-1380 (erts_proc_sig_fetch__:
-    // `*proc->sig_qs.last = proc->sig_inq.first; proc->sig_qs.last = proc->sig_inq.last`),
-    // OTP-29.1.1.
-    #[inline(always)]
-    pub(crate) fn splice_sig_cont_to_msgq(&mut self) {
-        self.inbox.entries.append(&mut self.sig_cont);
-        self.set_slow(Self::SLOW_SIG_CONT, false);
-    }
-    /// Moves the whole outer queue to the middle queue through the signal probe
-    /// ([`arinsal_sched::SignalProbe::fetch_signals`]). Returns whether a probe and a started
-    /// scheduler were there to fetch with.
+    /// `erts_proc_sig_fetch` of the outer queue through the signal probe, without a run context
+    /// (a collection): onto the message queue or the middle queue. Returns whether a probe and
+    /// a started scheduler were there to fetch with.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.h:1997 (erts_proc_sig_fetch), OTP-29.1.1.
     #[inline(always)]
     pub(crate) fn probe_fetch_signals(&mut self, recv_traced: bool) -> bool {
         let Some(probe) = self.signal_probe.as_ref() else {
@@ -1959,11 +1951,55 @@ impl Process {
         else {
             return false;
         };
-        // The fetch sets `ERTS_PSFLG_SIG_Q` itself when it leaves signals to handle.
-        probe.fetch_signals(scheduler, &mut self.sig_cont, recv_traced);
+        probe.fetch_signals(
+            scheduler,
+            &mut self.sig_cont,
+            &mut self.inbox.entries,
+            recv_traced,
+        );
         let busy = !self.sig_cont.is_empty();
         self.set_slow(Self::SLOW_SIG_CONT, busy);
         true
+    }
+    /// The receive helper's `erts_proc_sig_queue_lock` + `erts_proc_sig_fetch` into the empty
+    /// middle queue, with the scheduler data the helper was called with. `true` when nothing is
+    /// queued: the msgq lock stays held for the wait instruction.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:7767-7795 (erts_proc_sig_receive_helper),
+    // OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn probe_fetch_signals_receive(
+        &mut self,
+        esdp: &arinsal_sched::ErtsSchedulerData<Process>,
+    ) -> bool {
+        let probe = self
+            .signal_probe
+            .as_ref()
+            .expect("a running process has its signal probe from schedule-in");
+        // `ERTS_MSG_RECV_TRACED(c_p)`, from `c_p->common.trace_flags`.
+        let recv_traced =
+            crate::trace::is_traced_word(probe.erts_trace_flags(), crate::trace::RECEIVE);
+        let locked = probe.fetch_signals_receive(
+            esdp,
+            &mut self.sig_cont,
+            &mut self.inbox.entries,
+            recv_traced,
+        );
+        let busy = !self.sig_cont.is_empty();
+        self.set_slow(Self::SLOW_SIG_CONT, busy);
+        locked
+    }
+    /// `erts_proc_sig_fetch` on the running process: the outer queue goes onto the message queue
+    /// or the middle queue.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.h:1997 (erts_proc_sig_fetch), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn fetch_outer_queue(
+        &mut self,
+        ctx: &mut arinsal_sched::RunCtx<'_, Process>,
+        recv_traced: bool,
+    ) {
+        ctx.fetch_signals(&mut self.sig_cont, &mut self.inbox.entries, recv_traced);
+        let busy = !self.sig_cont.is_empty();
+        self.set_slow(Self::SLOW_SIG_CONT, busy);
     }
     /// The slice work of the cold state, if a cold part exists.
     #[inline(always)]

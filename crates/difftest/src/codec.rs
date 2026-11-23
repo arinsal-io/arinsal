@@ -1,9 +1,7 @@
 //! Small ETF codec for transport bootstrap. `full-etf` selects S0.5 instead.
+#[cfg(not(feature = "full-etf"))]
+use arinsal_etf::BigInt;
 use arinsal_etf::OwnedTerm;
-#[cfg(not(feature = "full-etf"))]
-use num_bigint::{BigInt, Sign};
-#[cfg(not(feature = "full-etf"))]
-use num_traits::ToPrimitive;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CodecError {
@@ -151,23 +149,26 @@ fn write_term(t: &OwnedTerm, out: &mut Vec<u8>) -> Result<(), CodecError> {
             out.push(113);
             write_atom(module, out)?;
             write_atom(function, out)?;
-            out.extend_from_slice(&[97, *arity]);
+            write_term(&OwnedTerm::Int(i64::from(*arity)), out)?;
         }
         _ => return Err(CodecError::Unsupported(format!("{t:?}"))),
     }
     Ok(())
 }
 #[cfg(not(feature = "full-etf"))]
+// Port of erts/emulator/beam/external.c (enc_term_int, bignum case), OTP-29.1.1.
 fn write_big(i: &BigInt, out: &mut Vec<u8>) {
-    let (sign, bytes) = i.to_bytes_le();
-    if bytes.len() < 256 {
-        out.extend_from_slice(&[110, bytes.len() as u8]);
+    let byte_len = i.byte_len();
+    if byte_len < 256 {
+        out.extend_from_slice(&[110, byte_len as u8]);
     } else {
         out.push(111);
-        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(byte_len as u32).to_be_bytes());
     }
-    out.push(u8::from(sign == Sign::Minus));
-    out.extend_from_slice(&bytes);
+    out.push(u8::from(i.is_negative()));
+    for index in 0..byte_len {
+        out.push((i.digits()[index / 8] >> ((index % 8) * 8)) as u8);
+    }
 }
 
 #[cfg(not(feature = "full-etf"))]
@@ -218,18 +219,16 @@ impl<'a> Reader<'a> {
             97 => OwnedTerm::Int(self.byte()? as i64),
             98 => OwnedTerm::Int(i32::from_be_bytes(self.take(4)?.try_into().unwrap()) as i64),
             110 | 111 => {
+                // Port of erts/emulator/beam/external.c (dec_term, big cases), OTP-29.1.1.
                 let n = if tag == 110 {
                     self.byte()? as usize
                 } else {
                     self.u32()? as usize
                 };
-                let sign = if self.byte()? == 0 {
-                    Sign::Plus
-                } else {
-                    Sign::Minus
-                };
-                let x = BigInt::from_bytes_le(sign, self.take(n)?);
-                x.to_i64().map_or(OwnedTerm::BigInt(x), OwnedTerm::Int)
+                let negative = self.byte()? != 0;
+                let x = BigInt::from_bytes_le(negative, self.take(n)?);
+                x.to_i64()
+                    .map_or_else(|| OwnedTerm::BigInt(x), OwnedTerm::Int)
             }
             70 => OwnedTerm::Float(f64::from_bits(u64::from_be_bytes(
                 self.take(8)?.try_into().unwrap(),
@@ -328,7 +327,9 @@ impl<'a> Reader<'a> {
                 let module = self.atom()?;
                 let function = self.atom()?;
                 let arity = match self.term()? {
-                    OwnedTerm::Int(n) if (0..=255).contains(&n) => n as u8,
+                    OwnedTerm::Int(n) => {
+                        u32::try_from(n).map_err(|_| CodecError::Malformed(self.at))?
+                    }
                     _ => return Err(CodecError::Malformed(self.at)),
                 };
                 OwnedTerm::Export {

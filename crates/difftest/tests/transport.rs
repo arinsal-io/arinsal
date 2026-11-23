@@ -1,5 +1,6 @@
 use arinsal_difftest::{CallOptions, CallResult, CompareMode, RefErl, compare};
 use arinsal_etf::OwnedTerm;
+use arinsal_term_test_symbols as _;
 use std::time::{Duration, Instant};
 
 fn atom(s: &str) -> OwnedTerm {
@@ -183,9 +184,11 @@ arinsal_difftest::difftest!(
 
 #[test]
 fn bootstrap_codec_handles_large_and_bit_terms() {
-    use num_bigint::BigInt;
     let erl = RefErl::start().unwrap();
-    let huge = OwnedTerm::BigInt(BigInt::from(1_u64) << 80_usize);
+    let huge = OwnedTerm::BigInt(arinsal_etf::BigInt::from_digits(
+        vec![0, 1_u64 << 16],
+        false,
+    ));
     assert_eq!(
         erl.call("erlang", "abs", std::slice::from_ref(&huge)),
         CallResult::Ok(huge)

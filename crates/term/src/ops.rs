@@ -296,7 +296,7 @@ fn number_cmp(a: Term, b: Term, exact: bool) -> Ordering {
 }
 
 // Port of erts/emulator/beam/big.c:3375-3391 (big_comp), OTP-29.1.1.
-// Compare the heap digits in place; materializing BigInt limbs adds two copies.
+// Compare the heap digits in place; materializing another digit vector adds two copies.
 fn bignum_cmp(a: Term, b: Term, a_negative: bool, b_negative: bool) -> Option<Ordering> {
     if a_negative != b_negative {
         return Some(if a_negative {

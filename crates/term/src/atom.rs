@@ -406,7 +406,9 @@ impl AtomTable {
     // OTP-29.1.1.
     #[inline(always)]
     pub fn hash(&self, atom: Atom) -> Option<u32> {
-        self.record(atom).map(|rec| rec.hvalue() as u32)
+        self.index
+            .lookup_published(atom.0 as usize)
+            .map(|rec| rec.hvalue() as u32)
     }
 
     /// Full bucket hash (`HashValue`, 64-bit on this build).

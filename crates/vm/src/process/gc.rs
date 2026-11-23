@@ -259,11 +259,10 @@ impl Process {
         if self.message_queue_data() != MessageQueueData::OnHeap {
             return;
         }
-        let cont = !self.sig_cont_empty();
-        let start = self.sig_cont().len();
+        let queued = self.inbox.len();
         let recv_traced = crate::trace::is_self_traced_fl(self, crate::trace::RECEIVE);
         if self.probe_fetch_signals(recv_traced) {
-            self.fetched(cont, start, recv_traced);
+            self.fetched(queued);
         }
     }
 

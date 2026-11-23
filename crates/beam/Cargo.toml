@@ -12,6 +12,5 @@ workspace = true
 [dependencies]
 arinsal-spec.workspace = true
 arinsal-etf.workspace = true
-num-bigint.workspace = true
 flate2.workspace = true
 thiserror.workspace = true

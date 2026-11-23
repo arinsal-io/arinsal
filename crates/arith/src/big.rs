@@ -232,6 +232,12 @@ pub fn to_i64(term: Term) -> Option<i64> {
     raw::to_i64(term)
 }
 
+/// Convert an integer term to a signed 128-bit value when it fits.
+// Port of erts/emulator/beam/big.c (term_to_Sint128), OTP-29.1.1.
+pub fn to_i128(term: Term) -> Option<i128> {
+    raw::to_i128(term)
+}
+
 /// Convert a nonnegative integer term to an unsigned 64-bit value when it fits.
 // Port of erts/emulator/beam/big.c (term_to_Uint64), OTP-29.1.1.
 pub fn to_u64(term: Term) -> Option<u64> {

@@ -434,6 +434,23 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
         }
     }
 
+    /// Look up an already-published entry without checking the segment and slot pointers.
+    ///
+    /// `entries` is advanced only after `index_put_entry` publishes both pointers, matching
+    /// `erts_index_lookup` for an index carried by a valid atom term.
+    #[inline(always)]
+    pub(crate) fn lookup_published(&self, ix: usize) -> Option<&F::Entry> {
+        if ix >= self.entries.load(Ordering::Acquire) as usize {
+            return None;
+        }
+        let addr = crate::raw::index_lookup_published(
+            self.seg_table as *const AtomicUsize,
+            ix,
+            INDEX_PAGE_SHIFT,
+        );
+        Some(entry_ref(addr))
+    }
+
     /// Port of index.h:90 (erts_index_num_entries).
     pub(crate) fn num_entries(&self) -> i32 {
         self.entries.load(Ordering::Acquire)

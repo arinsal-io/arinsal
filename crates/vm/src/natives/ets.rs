@@ -12,7 +12,6 @@ use arinsal_ets::{
 };
 use arinsal_sched::{ERTS_PROC_LOCK_STATUS, ErtsThrPrgrLaterOp, Pid, RunCtx};
 use arinsal_term::{HeapAlloc, MagicBin, ProcessHeap, Term, TermBuilder, TermKind, global_atoms};
-use num_bigint::BigInt;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering as AtomicOrdering};
@@ -300,12 +299,8 @@ fn boolean(term: Term) -> Result<bool, VmError> {
         _ => Err(badarg()),
     }
 }
-fn integer(term: Term) -> Option<BigInt> {
-    if let Some(value) = term.as_small() {
-        return Some(BigInt::from(value));
-    }
-    // SAFETY: the integer term is rooted in the active process heap.
-    unsafe { term.big_ref().map(|value| value.to_bigint()) }
+fn integer(term: Term) -> Option<Term> {
+    (term.as_small().is_some() || term.bignum_digit_count().is_some()).then_some(term)
 }
 fn err(heap: &mut ProcessHeap, error: EtsError) -> VmError {
     match error {

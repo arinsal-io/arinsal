@@ -320,7 +320,7 @@ pub(super) fn resume(
                 continue;
             }
             // Only CP words (low tag bits 00, erts is_CP) can be native return addresses.
-            if address & 3 == 0 && crate::native_bridge::is_native_function_at(address) {
+            if address & 3 == 0 && crate::native_bridge::is_native_code_address(address) {
                 index += 1;
                 continue;
             }
@@ -337,12 +337,9 @@ pub(super) fn resume(
                 crate::native_bridge::next_catch(p, vm.x_regs()?, trap.class, trap.reason, trace)
         {
             p.set_native_pc(Some(handler));
-            let target = crate::native_function_at(handler).map(|function| {
-                (
-                    function.module.to_owned(),
-                    function.function.to_owned(),
-                    function.arity,
-                )
+            let target = crate::beam_ranges::erts_find_function_from_pc(handler).map(|mfa| {
+                let (module, function, arity) = crate::native_bridge::mfa_names(mfa);
+                (module.to_owned(), function.to_owned(), arity as u8)
             });
             if let Some(trace_ctx) = ctx.as_deref_mut() {
                 crate::trace::unwound_return_to(vm, p, trace_ctx, &return_to_sessions, target)?;

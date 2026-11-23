@@ -14,7 +14,6 @@ use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_sched::Pid;
 use arinsal_term::{HeapAlloc, HeapReservation, Term, TermBuilder, atoms, global_atoms};
-use num_bigint::BigInt;
 
 /// Build the global `ERTS_GLOBAL_LIT_OS_TYPE` and `ERTS_GLOBAL_LIT_OS_VERSION` terms.
 // Port of erts/emulator/beam/erl_bif_info.c:6418-6445 (`os_info_init`), OTP-29.1.1.
@@ -637,7 +636,7 @@ fn integer<H: HeapAlloc + ?Sized>(heap: &mut H, value: u64) -> Result<Term, VmEr
         return Ok(term);
     }
     TermBuilder::new(heap)
-        .int_from_bigint(&BigInt::from(value))
+        .int_from_u64(value)
         .map_err(|_| system_limit())
 }
 
@@ -646,7 +645,7 @@ fn signed<H: HeapAlloc + ?Sized>(heap: &mut H, value: i64) -> Result<Term, VmErr
         return Ok(term);
     }
     TermBuilder::new(heap)
-        .int_from_bigint(&BigInt::from(value))
+        .int_from_i64(value)
         .map_err(|_| system_limit())
 }
 

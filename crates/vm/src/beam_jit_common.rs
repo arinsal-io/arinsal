@@ -763,14 +763,11 @@ pub extern "C" fn beam_jit_int128_to_big(
     let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
         return arinsal_term::THE_NON_VALUE;
     };
-    let mut magnitude = num_bigint::BigInt::from((u128::from(high) << 64) | u128::from(low));
-    if sign != 0 {
-        magnitude = -magnitude;
-    }
+    let digits = [low, high];
     // erts allocates with HeapFragOnlyAlloc, which cannot fail and leaves HTOP alone (the
     // caller's HTOP register is not synced); a 128-bit magnitude needs at most three words.
     arinsal_term::TermBuilder::new(&mut crate::erl_arith::FragmentOnlyHeap(&mut process.heap))
-        .int_from_bigint(&magnitude)
+        .int_from_digits(&digits, sign != 0)
         .map(crate::native_hooks::raw)
         .unwrap_or(arinsal_term::THE_NON_VALUE)
 }

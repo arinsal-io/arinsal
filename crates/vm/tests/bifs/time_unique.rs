@@ -132,7 +132,7 @@ fn run(reference: &RefErl, function: &str) -> OwnedTerm {
 fn int(value: &OwnedTerm) -> i128 {
     match value {
         OwnedTerm::Int(value) => i128::from(*value),
-        OwnedTerm::BigInt(value) => num_traits::ToPrimitive::to_i128(value).unwrap(),
+        OwnedTerm::BigInt(value) => value.to_i128().unwrap(),
         other => panic!("expected integer, got {other:?}"),
     }
 }

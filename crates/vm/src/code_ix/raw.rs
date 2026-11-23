@@ -63,7 +63,7 @@ impl Drop for RetireOp {
 /// The mutable `Range*` array of one code index (`r[code_ix].modules`).
 // Port of erts/emulator/beam/beam_ranges.c (`struct ranges`), OTP-29.1.1.
 pub(crate) struct CodeRanges {
-    entries: UnsafeCell<Vec<crate::native_bridge::ModuleRange>>,
+    entries: UnsafeCell<Vec<crate::beam_ranges::Range>>,
 }
 
 impl CodeRanges {
@@ -75,10 +75,7 @@ impl CodeRanges {
     }
 
     /// Borrows the active array for a lock-free range lookup.
-    pub(crate) fn with<R>(
-        &self,
-        read: impl FnOnce(&[crate::native_bridge::ModuleRange]) -> R,
-    ) -> R {
+    pub(crate) fn with<R>(&self, read: impl FnOnce(&[crate::beam_ranges::Range]) -> R) -> R {
         // SAFETY: active-index readers only borrow this array. Structural writes target the
         // inactive staging index; when active and staging coincide, code loading is single-
         // threaded boot work. Purge changes only each range's atomic end.
@@ -88,7 +85,7 @@ impl CodeRanges {
     /// Mutates the staging array while code modification owns its staging permission.
     pub(crate) fn with_staging_mut<R>(
         &self,
-        change: impl FnOnce(&mut Vec<crate::native_bridge::ModuleRange>) -> R,
+        change: impl FnOnce(&mut Vec<crate::beam_ranges::Range>) -> R,
     ) -> R {
         // SAFETY: CodeIndexes calls this only while holding code modification permission; the
         // staging index has no readers. The active/staging-equal startup path is single-threaded.
@@ -380,4 +377,99 @@ fn schedule_blocking_code_barriers(_ignored: *mut ()) {
 /// Port of erts/emulator/beam/code_ix.c:629 (`erts_blocking_code_barrier`), OTP-29.1.1.
 pub(super) fn erts_blocking_code_barrier() {
     schedule_blocking_code_barriers(std::ptr::null_mut());
+}
+
+// Port of erts/emulator/beam/beam_code.h (BeamCodeHeader, BeamCodeLineTab), OTP-29.1.1. Both
+// loaders emit them at the start of the module image that the `Range` of the module spans;
+// the image stays mapped until `erts_remove_from_ranges` retired the range and the module
+// was purged, so the reads below see live memory.
+
+use arinsal_beamasm::common::beam_code::{BEAM_CODE_LINE_TAB_HEADER_BYTES, BeamCodeHeader};
+
+/// `hdr->functions[0..=num_functions]`: the `ErtsCodeInfo` address of each function, then the
+/// end of the module code.
+pub(crate) fn code_header_functions<'a>(hdr: usize) -> &'a [usize] {
+    // SAFETY: `hdr` is the start of a registered `Range`, a `BeamCodeHeader` followed by
+    // `num_functions + 1` pointers (beam_asm_module codegen / the arm loader's header fill).
+    unsafe {
+        let header = hdr as *const BeamCodeHeader;
+        let functions = (&raw const (*header).functions).cast::<usize>();
+        std::slice::from_raw_parts(functions, (*header).num_functions as usize + 1)
+    }
+}
+
+/// `hdr->line_table`: the address of the `BeamCodeLineTab`, or 0.
+pub(crate) fn code_header_line_table(hdr: usize) -> usize {
+    // SAFETY: as for [`code_header_functions`].
+    unsafe { (*(hdr as *const BeamCodeHeader)).line_table }
+}
+
+/// `hdr->on_load`: the `ErtsCodeInfo` of the `-on_load` function, or 0.
+pub(crate) fn code_header_on_load(hdr: usize) -> usize {
+    // SAFETY: as for [`code_header_functions`].
+    unsafe { (*(hdr as *const BeamCodeHeader)).on_load }
+}
+
+/// `lt->fname_ptr`: the filename terms of the module.
+pub(crate) fn line_tab_fname_ptr(lt: usize) -> *const u64 {
+    // SAFETY: `lt` is the `BeamCodeLineTab` a header points at; word 0 is `fname_ptr`.
+    unsafe { *(lt as *const *const u64) }
+}
+
+/// The location items `func_tab[idx]..func_tab[idx + 1]` of function `idx` plus the next item
+/// (the upper bound of the last one), and the index of the first in `loc_tab`.
+pub(crate) fn line_tab_function_items<'a>(lt: usize, idx: usize) -> (&'a [usize], usize) {
+    // SAFETY: `func_tab` has `num_functions + 1` entries, pointing into the item array that
+    // ends with one terminating item, so `[func_tab[idx], func_tab[idx + 1]]` is in bounds.
+    unsafe {
+        let func_tab =
+            (lt as *const u8).add(BEAM_CODE_LINE_TAB_HEADER_BYTES) as *const *const usize;
+        let (first, low, high) = (*func_tab, *func_tab.add(idx), *func_tab.add(idx + 1));
+        let len = high.offset_from(low) as usize + 1;
+        (
+            std::slice::from_raw_parts(low, len),
+            low.offset_from(first) as usize,
+        )
+    }
+}
+
+/// `lt->loc_tab[index]`, `loc_size` 2 or 4.
+pub(crate) fn line_tab_loc(lt: usize, index: usize) -> u32 {
+    // SAFETY: `loc_size` and `loc_tab` are words 1 and 2 of the table and `loc_tab` holds one
+    // entry per item (and the invalid terminator).
+    unsafe {
+        let loc_size = *((lt + 8) as *const i32);
+        let loc_tab = *((lt + 16) as *const usize);
+        if loc_size == 2 {
+            u32::from(*(loc_tab as *const u16).add(index))
+        } else {
+            *(loc_tab as *const u32).add(index)
+        }
+    }
+}
+
+/// `lt->func_tab[0][index]`: the native address of location item `index`, and the number of
+/// items (`func_tab[num_functions] - func_tab[0]`).
+pub(crate) fn line_tab_item(lt: usize, num_functions: usize, index: usize) -> (usize, usize) {
+    // SAFETY: as for [`line_tab_function_items`].
+    unsafe {
+        let func_tab =
+            (lt as *const u8).add(BEAM_CODE_LINE_TAB_HEADER_BYTES) as *const *const usize;
+        let first = *func_tab;
+        let num_lines = (*func_tab.add(num_functions)).offset_from(first) as usize;
+        (
+            if index < num_lines {
+                *first.add(index)
+            } else {
+                0
+            },
+            num_lines,
+        )
+    }
+}
+
+/// `fname_ptr[file]`: the filename term of a location.
+pub(crate) fn fname_term(fname_ptr: *const u64, file: usize) -> arinsal_term::Term {
+    // SAFETY: `file` is `LOC_FILE` of a location of the same table: below its name count.
+    crate::native_hooks::from_raw(unsafe { *fname_ptr.add(file) })
 }

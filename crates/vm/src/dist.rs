@@ -762,10 +762,7 @@ fn ctl_alias_pid(term: Term) -> Option<Pid> {
 /// `term_to_Uint64(term, &value)`.
 // Port of erts/emulator/beam/big.c (term_to_Uint64), OTP-29.1.1.
 fn ctl_u64(term: Term) -> Option<u64> {
-    match term.as_small() {
-        Some(value) => u64::try_from(value).ok(),
-        None => u64::try_from(arinsal_term::raw::big_value(term)?).ok(),
-    }
+    arinsal_arith::big::to_u64(term)
 }
 
 /// The ALTACT flags byte: the least significant byte of a non-negative integer.
@@ -773,13 +770,9 @@ fn ctl_u64(term: Term) -> Option<u64> {
 fn ctl_altact_flags(term: Term) -> Option<u64> {
     match term.as_small() {
         Some(value) => (value >= 0).then_some((value & 0xff) as u64),
-        None => {
-            let big = arinsal_term::raw::big_value(term)?;
-            if big.sign() == num_bigint::Sign::Minus {
-                return None;
-            }
-            Some(big.iter_u64_digits().next().unwrap_or(0) & 0xff)
-        }
+        None => arinsal_term::raw::with_bignum_digits(term, |digits, negative| {
+            (!negative).then(|| digits.first().copied().unwrap_or(0) & 0xff)
+        })?,
     }
 }
 
@@ -4233,7 +4226,7 @@ fn integer(value: u64) -> Term {
 fn as_u64(term: &OwnedTerm) -> Option<u64> {
     match term {
         OwnedTerm::Int(value) if *value >= 0 => Some(*value as u64),
-        OwnedTerm::BigInt(v) => num_traits::ToPrimitive::to_u64(v),
+        OwnedTerm::BigInt(v) => v.to_u64(),
         _ => None,
     }
 }

@@ -14,7 +14,6 @@ arinsal-nif.workspace = true
 arinsal-term.workspace = true
 arinsal-etf.workspace = true
 libc = "0.2.175"
-num-traits.workspace = true
 
 [dev-dependencies]
 arinsal-term-test-symbols = { path = "../term_test_symbols" }
