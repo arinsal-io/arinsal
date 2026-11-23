@@ -208,10 +208,7 @@ pub(crate) extern "C" fn size_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64)
         return bif_badarg(c_p);
     };
     let mut heap = FragmentOnlyHeap(&mut process.heap);
-    match TermBuilder::new(&mut heap).int_from_u64(size as u64) {
-        Ok(result) => crate::native_hooks::raw(result),
-        Err(_) => crate::natives::bif::bif_system_limit(c_p),
-    }
+    crate::native_hooks::raw(TermBuilder::new(&mut heap).int_from_u64(size as u64))
 }
 
 /// `is_integer/3`: integer bounds are validated before the subject is examined.
@@ -322,9 +319,7 @@ fn bitstring_size(
             // `erts_make_integer` of a size above the small range.
             process.heap.note_bif_entry();
             let mut heap = FragmentOnlyHeap(&mut process.heap);
-            let term = arinsal_term::TermBuilder::new(&mut heap)
-                .int_from_u64(value as u64)
-                .expect("HAlloc");
+            let term = arinsal_term::TermBuilder::new(&mut heap).int_from_u64(value as u64);
             crate::native_hooks::raw(term)
         }
     }

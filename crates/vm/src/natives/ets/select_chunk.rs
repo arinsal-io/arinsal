@@ -188,9 +188,7 @@ pub(super) fn hash_loop_ended<H: HeapAlloc>(
         if continued {
             for _ in 0..rest_size {
                 let cell = Cons::try_from(matches).map_err(|_| badarg())?;
-                rest = TermBuilder::new(heap)
-                    .cons(cell.head(), rest)
-                    .map_err(|_| badarg())?;
+                rest = TermBuilder::new(heap).cons(cell.head(), rest);
                 matches = cell.tail();
             }
         } else {
@@ -205,7 +203,7 @@ pub(super) fn hash_loop_ended<H: HeapAlloc>(
         }
     }
     if rest != Term::NIL || slot.is_some() {
-        let reference = match_program_reference(heap, program_owner)?;
+        let reference = match_program_reference(heap, program_owner);
         let slot = slot.map_or(-1, |slot| slot as i64);
         let continuation = TermBuilder::new(heap)
             .tuple(&[
@@ -247,7 +245,7 @@ pub(super) fn tree_continuation<H: HeapAlloc>(
         Some(end) => copy_term(end.term(), heap).map_err(|_| badarg())?,
         None => Term::NIL,
     };
-    let reference = match_program_reference(heap, program_owner)?;
+    let reference = match_program_reference(heap, program_owner);
     TermBuilder::new(heap)
         .tuple(&[
             tid,
@@ -295,10 +293,8 @@ pub(super) fn new_match_program_owner(program: MatchProgram) -> MagicBin {
 
 /// Build a continuation reference with the same identity as its predecessor.
 // Port of erts/emulator/beam/erl_db_hash.c (select_chunk_on_loop_ended), OTP-29.1.1.
-fn match_program_reference<H: HeapAlloc>(heap: &mut H, owner: &MagicBin) -> Result<Term, VmError> {
-    TermBuilder::new(heap)
-        .magic_ref(MagicBin::clone(owner))
-        .map_err(|_| badarg())
+fn match_program_reference<H: HeapAlloc>(heap: &mut H, owner: &MagicBin) -> Term {
+    TermBuilder::new(heap).magic_ref(MagicBin::clone(owner))
 }
 
 /// The continuation a trapped hash traversal passes to `ets:select_trap/1`: `{Tid, Slot,
@@ -314,7 +310,7 @@ pub(super) fn hash_trap_continuation<H: HeapAlloc>(
     (list, got): (Term, usize),
     safety: IterSafety,
 ) -> Result<Term, VmError> {
-    let reference = match_program_reference(heap, program_owner)?;
+    let reference = match_program_reference(heap, program_owner);
     TermBuilder::new(heap)
         .tuple(&[
             tid,
@@ -343,7 +339,7 @@ pub(super) fn tree_trap_continuation<H: HeapAlloc>(
     (list, got): (Term, usize),
 ) -> Result<Term, VmError> {
     let key = copy_term(key.term(), heap).map_err(|_| badarg())?;
-    let reference = match_program_reference(heap, program_owner)?;
+    let reference = match_program_reference(heap, program_owner);
     TermBuilder::new(heap)
         .tuple(&[
             tid,
@@ -377,10 +373,8 @@ pub(super) fn count_trap_continuation<H: HeapAlloc>(
         .ok_or_else(badarg)?,
         ScanPosition::After(key) => copy_term(key.term(), heap).map_err(|_| badarg())?,
     };
-    let reference = match_program_reference(heap, program_owner)?;
-    let got = TermBuilder::new(heap)
-        .int_from_i128(got as i128)
-        .map_err(|_| badarg())?;
+    let reference = match_program_reference(heap, program_owner);
+    let got = TermBuilder::new(heap).int_from_i128(got as i128);
     TermBuilder::new(heap)
         .tuple(&[
             tid,

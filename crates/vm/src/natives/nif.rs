@@ -16,7 +16,7 @@ use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, TermKind, VecHeap, from_owned};
 
 use crate::process::Message;
-use crate::{Process, Vm, VmError};
+use crate::{Process, VmError};
 
 const TRACER_FUNCTIONS: &[(&str, u8)] = &[
     ("trace", 5),
@@ -887,7 +887,7 @@ fn charlist(process: &mut Process, text: &str) -> Result<Term, VmError> {
     let mut list = Term::NIL;
     for ch in text.chars().rev() {
         let small = Term::small(ch as i64).ok_or_else(|| alloc(ch))?;
-        list = builder.cons(small, list).map_err(alloc)?;
+        list = builder.cons(small, list);
     }
     Ok(list)
 }
@@ -2425,26 +2425,6 @@ pub(super) fn port_command(from: Option<Term>, port: Term, data: Term) -> bool {
     crate::port::nif_port_command(runtime, port, from, data)
 }
 
-/// Scheduler-path natives in this family that always handle the MFA.
-///
-/// `nif_error` of any other arity still falls through to [`call`].
-pub(crate) const IMPLEMENTED: &[(&str, &str, u8)] = &[("erlang", "load_nif", 2)];
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn recognizes(module: &str, function: &str, arity: u8) -> bool {
-    super::listed(IMPLEMENTED, module, function, arity)
-}
-
-type Handler =
-    fn(&mut Vm, &mut Process, &mut RunCtx<'_, crate::Process>, &[Term]) -> Result<Term, VmError>;
-
-pub(crate) fn handler(module: &str, function: &str, arity: u8) -> Option<Handler> {
-    match (module, function, arity) {
-        ("erlang", "load_nif", 2) => Some(call_load_nif),
-        _ => None,
-    }
-}
-
 /// `erlang:load_nif/2` rejects calls through apply; the instruction path is `i_load_nif`.
 // Port of erts/emulator/beam/erl_nif.c (load_nif_2), OTP-29.1.1.
 pub(crate) extern "C" fn load_nif_2(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
@@ -2453,15 +2433,6 @@ pub(crate) extern "C" fn load_nif_2(c_p: *mut ProcessHeader, _reg: *mut u64, i: 
     };
     process.heap.note_bif_entry();
     crate::natives::bif::bif_ret(c_p, i, load_nif_bif_error(process))
-}
-
-fn call_load_nif(
-    _vm: &mut Vm,
-    process: &mut Process,
-    _ctx: &mut RunCtx<'_, crate::Process>,
-    _args: &[Term],
-) -> Result<Term, VmError> {
-    load_nif_bif_error(process)
 }
 
 fn load_nif_bif_error(process: &mut Process) -> Result<Term, VmError> {

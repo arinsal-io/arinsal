@@ -432,9 +432,7 @@ mod tests {
     #[test]
     fn immediates_and_heap_pointers_pass() {
         let mut heap = ProcessHeap::with_words(64);
-        let list = TermBuilder::new(&mut heap)
-            .cons(Term::small(1).unwrap(), Term::NIL)
-            .unwrap();
+        let list = TermBuilder::new(&mut heap).cons(Term::small(1).unwrap(), Term::NIL);
         let empty = TermBuilder::new(&mut heap).tuple(&[]).unwrap();
         check_term(&heap, Term::NIL, "term:imm/0 move");
         check_term(&heap, Term::small(3).unwrap(), "term:imm/0 move");
@@ -465,9 +463,7 @@ mod tests {
     #[test]
     fn roots_after_collection_stay_in_the_new_heap() {
         let mut heap = ProcessHeap::with_words(128);
-        let term = TermBuilder::new(&mut heap)
-            .cons(Term::small(1).unwrap(), Term::NIL)
-            .unwrap();
+        let term = TermBuilder::new(&mut heap).cons(Term::small(1).unwrap(), Term::NIL);
         let mut roots = [term];
         heap.collect(&mut roots, &mut [], 0);
         check_term(&heap, roots[0], "gc:root/1 after GC");

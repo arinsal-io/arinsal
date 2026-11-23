@@ -18,9 +18,9 @@ pub enum FloatNotation {
     #[default]
     ScientificDefault,
     /// Scientific notation with the given fractional digit count.
-    Scientific(u16),
+    Scientific(i32),
     /// Fixed notation with the given fractional digit count.
-    Decimals(u16),
+    Decimals(i32),
     /// The shortest round-trip representation.
     Short,
 }
@@ -85,9 +85,13 @@ pub fn float_to_raw_buffer(
     match opts.notation {
         FloatNotation::Short => Ok(raw::shortest_into(f, buffer)),
         FloatNotation::ScientificDefault => scientific_into(f, 20, buffer),
-        FloatNotation::Scientific(d) if d <= 249 => scientific_into(f, usize::from(d), buffer),
-        FloatNotation::Decimals(d) if d <= 253 => {
-            fixed_into(f, usize::from(d), opts.compact, buffer)
+        // Port of erts/emulator/sys/unix/sys_float.c (sys_double_to_chars_ext).
+        // A negative printf precision selects the default precision of %e.
+        FloatNotation::Scientific(d) if d <= 249 => {
+            scientific_into(f, if d < 0 { 6 } else { d as usize }, buffer)
+        }
+        FloatNotation::Decimals(d) if (0..=253).contains(&d) => {
+            fixed_into(f, d as usize, opts.compact, buffer)
         }
         _ => Err(FloatFormatError::BadArg),
     }

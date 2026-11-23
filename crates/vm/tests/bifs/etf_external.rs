@@ -48,6 +48,68 @@ fn binary_to_term_badopt_error_info_matches_erts() {
 }
 
 #[test]
+fn float_and_etf_option_precedence_matches_erts() {
+    let reference = RefErl::start().expect("OTP 29.1.1 reference");
+    let module = "etf_option_precedence_diff";
+    let source = r#"
+-module(etf_option_precedence_diff).
+-export([run/0]).
+try_opts(Fun, Options) ->
+    [try Fun(1.25, Opts) catch error:Reason -> Reason end || Opts <- Options].
+run() ->
+    FloatOpts = [[{decimals,-1},short], [{scientific,65536},short],
+                 [short,{decimals,-1}], [short,{scientific,-1}],
+                 [{scientific,65536},{decimals,2}], [{scientific,65536}],
+                 [{decimals,4294967296}], [{scientific,-4294967294}],
+                 [{decimals,1 bsl 80},short]],
+    EtfOpts = [[{minor_version,-1},{minor_version,2}],
+               [{minor_version,2},{minor_version,3}],
+               [{minor_version,1 bsl 80},{minor_version,1}],
+               [{minor_version,0},{minor_version,2}],
+               [{minor_version,2},{minor_version,0}]],
+    {try_opts(fun erlang:float_to_binary/2, FloatOpts),
+     try_opts(fun erlang:float_to_list/2, FloatOpts),
+     try_opts(fun erlang:term_to_binary/2, EtfOpts)}.
+"#;
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let CallResult::Ok(expected) = reference.call(module, "run", &[]) else {
+        panic!("OTP option precedence call failed");
+    };
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
+    assert_eq!(actual.term, expected);
+}
+
+#[test]
+fn term_to_binary_direct_output_matches_erts() {
+    let reference = RefErl::start().expect("OTP 29.1.1 reference");
+    let module = "etf_direct_output_diff";
+    let source = r#"
+-module(etf_direct_output_diff).
+-export([run/0]).
+encode(T) ->
+    Plain = term_to_binary(T),
+    Compressed = term_to_binary(T, [compressed]),
+    Iovec = term_to_iovec(T, [compressed]),
+    {Plain, Compressed, Iovec, binary_to_term(Compressed) =:= T}.
+run() ->
+    [encode(T) || T <- [ok, binary:copy(<<0>>, 1024),
+                       list_to_binary(lists:seq(0, 255))]].
+"#;
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let CallResult::Ok(expected) = reference.call(module, "run", &[]) else {
+        panic!("OTP direct output call failed");
+    };
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
+    assert_eq!(actual.term, expected);
+}
+
+#[test]
 fn external_size_local_identities_match_term_to_binary_on_named_node() {
     let eval = r#"Terms=[self(),make_ref(),hd(erlang:ports())],
         Opts=[[],[{minor_version,1}],[local],[compressed,{minor_version,1}]],

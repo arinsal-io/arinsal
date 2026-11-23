@@ -242,8 +242,6 @@ pub enum TermKind {
 /// Construction failure.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TermError {
-    /// The heap has no space; the interpreter can trigger collection.
-    HeapFull,
     /// The value or encoding exceeds a runtime limit.
     SystemLimit,
     /// A value is invalid for this constructor.

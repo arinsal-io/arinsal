@@ -342,8 +342,12 @@ impl HeapAlloc for TemporaryHeapFactory {
         Some(self.produce(words, 200))
     }
 
-    fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
-        Some(self.produce(words, extra))
+    fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
+        self.produce(words, 0)
+    }
+
+    fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
+        self.produce(words, extra)
     }
 
     fn alloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {

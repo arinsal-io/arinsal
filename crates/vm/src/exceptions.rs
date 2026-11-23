@@ -412,9 +412,7 @@ fn strip_top_location(p: &mut Process, trace: Term) -> Result<Term, VmError> {
         return Ok(trace);
     };
     let frame = tuple(p, &[frame[0], frame[1], frame[2], Term::NIL])?;
-    TermBuilder::new(&mut ProcessHeapHandle(&mut p.heap))
-        .cons(frame, tail)
-        .map_err(|e| VmError::Unsupported(format!("raw stacktrace {e:?}")))
+    Ok(TermBuilder::new(&mut ProcessHeapHandle(&mut p.heap)).cons(frame, tail))
 }
 
 pub(super) fn from_legacy(reason: &str) -> Result<Trap, VmError> {

@@ -38,9 +38,7 @@ fn exclusive_payload_mutation_uses_the_inline_magic_data() {
     );
 
     let mut heap = VecHeap::new();
-    let term = TermBuilder::new(&mut heap)
-        .magic_ref(owner.clone())
-        .unwrap();
+    let term = TermBuilder::new(&mut heap).magic_ref(owner.clone());
     similar_asserts::assert_eq!(
         term.with_magic_payload_mut::<TrapState, _>(|state| state.0),
         Some(7)

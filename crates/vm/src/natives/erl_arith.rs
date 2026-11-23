@@ -13,7 +13,6 @@ fn arith_freason(error: arinsal_arith::ArithError) -> u64 {
         arinsal_arith::ArithError::Badarith => arinsal_term::exc::EXC_BADARITH,
         arinsal_arith::ArithError::Badarg => arinsal_term::exc::EXC_BADARG,
         arinsal_arith::ArithError::SystemLimit => arinsal_term::exc::EXC_SYSTEM_LIMIT,
-        _ => arinsal_term::exc::EXC_SYSTEM_LIMIT,
     }
 }
 

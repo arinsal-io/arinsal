@@ -70,9 +70,7 @@ fn adopted_message_keeps_term_and_off_heap_owner_through_gc() {
     arinsal_term::init_global_literals();
     let mut source = VecHeap::new();
     let binary = TermBuilder::new(&mut source).binary(&[0x5a; 100]).unwrap();
-    let list = TermBuilder::new(&mut source)
-        .cons(Term::small(7).unwrap(), Term::NIL)
-        .unwrap();
+    let list = TermBuilder::new(&mut source).cons(Term::small(7).unwrap(), Term::NIL);
     let message = TermBuilder::new(&mut source)
         .tuple(&[binary, list])
         .unwrap();
@@ -191,12 +189,9 @@ fn magic_reference_survives_copy_and_gc_then_releases() {
     let count = Arc::new(AtomicUsize::new(0));
     let owner = MagicBin::new(DropCounter(count.clone()));
     let mut source = VecHeap::new();
-    let term = TermBuilder::new(&mut source)
-        .magic_ref(owner.clone())
-        .unwrap();
-    let ordinary = TermBuilder::new(&mut source)
-        .local_ref([owner.id() as u32, (owner.id() >> 32) as u32, 0])
-        .unwrap();
+    let term = TermBuilder::new(&mut source).magic_ref(owner.clone());
+    let ordinary =
+        TermBuilder::new(&mut source).local_ref([owner.id() as u32, (owner.id() >> 32) as u32, 0]);
     assert!(!exact_eq(term, ordinary));
     let mut heap = ProcessHeap::with_words(128);
     let mut roots = [copy_term(term, &mut heap).unwrap()];
@@ -219,7 +214,7 @@ fn magic_reference_is_freed_with_its_last_reference() {
     for _ in 0..10_000 {
         let owner = MagicBin::new(DropCounter(count.clone()));
         ids.push(owner.id());
-        let term = TermBuilder::new(&mut heap).magic_ref(owner).unwrap();
+        let term = TermBuilder::new(&mut heap).magic_ref(owner);
         assert!(term.is_magic_ref());
     }
     assert_eq!(count.load(Ordering::SeqCst), 0);
@@ -235,9 +230,7 @@ fn magic_reference_stays_alive_while_any_heap_holds_it() {
     let owner = MagicBin::new(DropCounter(count.clone()));
     let id = owner.id();
     let mut source = VecHeap::new();
-    let term = TermBuilder::new(&mut source)
-        .magic_ref(owner.clone())
-        .unwrap();
+    let term = TermBuilder::new(&mut source).magic_ref(owner.clone());
     let mut heap = ProcessHeap::with_words(128);
     let mut roots = [copy_term(term, &mut heap).unwrap()];
     drop(owner);
@@ -262,8 +255,8 @@ fn collections_with_many_live_magic_references_stay_linear() {
     for _ in 0..40_000 {
         let owner = MagicBin::new(DropCounter(count.clone()));
         ids.push(owner.id());
-        let magic = TermBuilder::new(&mut heap).magic_ref(owner).unwrap();
-        list = TermBuilder::new(&mut heap).cons(magic, list).unwrap();
+        let magic = TermBuilder::new(&mut heap).magic_ref(owner);
+        list = TermBuilder::new(&mut heap).cons(magic, list);
     }
     let started = std::time::Instant::now();
     let mut roots = [list];
@@ -331,9 +324,7 @@ fn deep_list_is_iterative() {
     let mut heap = ProcessHeap::with_words(count * 2 + 128);
     let mut root = Term::NIL;
     for i in 0..count {
-        root = TermBuilder::new(&mut heap)
-            .cons(Term::small((i % 17) as i64).unwrap(), root)
-            .unwrap();
+        root = TermBuilder::new(&mut heap).cons(Term::small((i % 17) as i64).unwrap(), root);
     }
     let mut roots = [root];
     heap.collect(&mut roots, &mut [], 64);
@@ -352,9 +343,7 @@ fn deep_list_is_iterative() {
 fn sharing_and_stack_roots_survive() {
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(256);
-    let child = TermBuilder::new(&mut heap)
-        .cons(Term::small(42).unwrap(), Term::NIL)
-        .unwrap();
+    let child = TermBuilder::new(&mut heap).cons(Term::small(42).unwrap(), Term::NIL);
     let parent = TermBuilder::new(&mut heap).tuple(&[child, child]).unwrap();
     assert!(heap.reserve_stack(1));
     assert!(heap.stack_set(0, parent));
@@ -483,7 +472,7 @@ fn random_shared_graphs_survive_repeated_collections() {
         seed ^= seed << 17;
         let source = roots[(seed as usize) % roots.len()];
         let next = if step % 2 == 0 {
-            TermBuilder::new(&mut heap).cons(source, source).unwrap()
+            TermBuilder::new(&mut heap).cons(source, source)
         } else {
             TermBuilder::new(&mut heap)
                 .tuple(&[source, source])
@@ -604,20 +593,14 @@ fn external_things_move_their_node_reference_through_collections() {
     let module = global_atoms().intern("gc_external_node_module").unwrap();
     let node = Node::new(module, 1);
     let mut roots = [
-        TermBuilder::new(&mut heap)
-            .external_pid(node.clone(), 1, 0)
-            .unwrap(),
-        TermBuilder::new(&mut heap)
-            .external_port(node.clone(), 7)
-            .unwrap(),
+        TermBuilder::new(&mut heap).external_pid(node.clone(), 1, 0),
+        TermBuilder::new(&mut heap).external_port(node.clone(), 7),
         TermBuilder::new(&mut heap)
             .external_ref(node.clone(), &[1, 2, 3])
             .unwrap(),
     ];
     // A dead one among live ones.
-    let _dead = TermBuilder::new(&mut heap)
-        .external_pid(node.clone(), 2, 0)
-        .unwrap();
+    let _dead = TermBuilder::new(&mut heap).external_pid(node.clone(), 2, 0);
     assert_eq!(node.refc(), 5);
     heap.collect(&mut roots, &mut [], 0);
     assert_eq!(node.refc(), 4);
@@ -672,13 +655,9 @@ fn heaps_do_not_count_fun_or_export_entries() {
         dispatch_epoch: Default::default(),
     });
     let export = Arc::new(ExportEntry::new(module, function, 0));
-    let _identity = TermBuilder::new(&mut heap)
-        .external_pid(node.clone(), 1, 0)
-        .unwrap();
+    let _identity = TermBuilder::new(&mut heap).external_pid(node.clone(), 1, 0);
     let _fun = TermBuilder::new(&mut heap).local_fun(&fun, &[]).unwrap();
-    let _export = TermBuilder::new(&mut heap)
-        .export_fun(export.clone())
-        .unwrap();
+    let _export = TermBuilder::new(&mut heap).export_fun(export.clone());
     let fun_owners = Arc::strong_count(&fun);
     let export_owners = Arc::strong_count(&export);
     let binary = TermBuilder::new(&mut heap).binary(&[9; 100]).unwrap();
@@ -718,7 +697,7 @@ fn fun_entries_survive_heap_owner_drop_and_collection() {
     };
     let export = {
         let entry = Arc::new(ExportEntry::new(module, function, 0));
-        TermBuilder::new(&mut heap).export_fun(entry).unwrap()
+        TermBuilder::new(&mut heap).export_fun(entry)
     };
     let mut roots = [local, export];
     heap.set_fullsweep_after(0);
@@ -779,11 +758,9 @@ fn mixed_boxed_graph_survives_one_hundred_collections() {
     let module = global_atoms().intern("gc_graph_module").unwrap();
     let name = global_atoms().intern("gc_graph_name").unwrap();
     let node = Node::new(module, 3);
-    let number = TermBuilder::new(&mut heap)
-        .int_from_i128(1_i128 << 100)
-        .unwrap();
-    let float = TermBuilder::new(&mut heap).float(1.25).unwrap();
-    let local_ref = TermBuilder::new(&mut heap).local_ref([1, 2, 3]).unwrap();
+    let number = TermBuilder::new(&mut heap).int_from_i128(1_i128 << 100);
+    let float = TermBuilder::new(&mut heap).float(1.25);
+    let local_ref = TermBuilder::new(&mut heap).local_ref([1, 2, 3]);
     let heap_bits = TermBuilder::new(&mut heap)
         .bitstring(&[0xab; 32], 253)
         .unwrap();
@@ -825,15 +802,10 @@ fn mixed_boxed_graph_survives_one_hundred_collections() {
     let fun = TermBuilder::new(&mut heap)
         .local_fun(&fun_entry, &[record, hamt])
         .unwrap();
-    let export = TermBuilder::new(&mut heap)
-        .export_fun(Arc::new(ExportEntry::new(module, name, 2)))
-        .unwrap();
-    let pid = TermBuilder::new(&mut heap)
-        .external_pid(node.clone(), 10, 2)
-        .unwrap();
-    let port = TermBuilder::new(&mut heap)
-        .external_port(node.clone(), 999)
-        .unwrap();
+    let export =
+        TermBuilder::new(&mut heap).export_fun(Arc::new(ExportEntry::new(module, name, 2)));
+    let pid = TermBuilder::new(&mut heap).external_pid(node.clone(), 10, 2);
+    let port = TermBuilder::new(&mut heap).external_port(node.clone(), 999);
     let reference = TermBuilder::new(&mut heap)
         .external_ref(node, &[1, 2, 3])
         .unwrap();
@@ -851,7 +823,7 @@ fn mixed_boxed_graph_survives_one_hundred_collections() {
         root = if seed & 1 == 0 {
             TermBuilder::new(&mut heap).tuple(&[leaf, root]).unwrap()
         } else {
-            TermBuilder::new(&mut heap).cons(leaf, root).unwrap()
+            TermBuilder::new(&mut heap).cons(leaf, root)
         };
     }
     let mut reference_heap = VecHeap::new();
@@ -887,9 +859,7 @@ fn gc_throughput() {
     let mut list_heap = ProcessHeap::with_words(2_000_128);
     let mut list = Term::NIL;
     for i in 0..1_000_000 {
-        list = TermBuilder::new(&mut list_heap)
-            .cons(Term::small(i).unwrap(), list)
-            .unwrap();
+        list = TermBuilder::new(&mut list_heap).cons(Term::small(i).unwrap(), list);
     }
     measure("list", list_heap, list);
 
@@ -921,9 +891,7 @@ fn gc_throughput() {
 fn promotion_closes_old_graph_without_young_references() {
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(512);
-    let leaf = TermBuilder::new(&mut heap)
-        .cons(Term::small(9).unwrap(), Term::NIL)
-        .unwrap();
+    let leaf = TermBuilder::new(&mut heap).cons(Term::small(9).unwrap(), Term::NIL);
     let mut roots = [TermBuilder::new(&mut heap).tuple(&[leaf, leaf]).unwrap()];
     // erts runs the first collection of a heap without old heap or mature data as a full
     // sweep (erl_gc.c:1461-1488); the second one then tenures the data.
@@ -1076,9 +1044,7 @@ fn high_survival_grows_young_without_oversizing_old() {
     let mut roots = [TermBuilder::new(&mut heap).tuple(&values).unwrap()];
     heap.collect(&mut roots, &mut [], 0);
     for _ in 0..190 {
-        roots[0] = TermBuilder::new(&mut heap)
-            .cons(Term::small(2).unwrap(), roots[0])
-            .unwrap();
+        roots[0] = TermBuilder::new(&mut heap).cons(Term::small(2).unwrap(), roots[0]);
     }
     let stats = heap.collect(&mut roots, &mut [], 0);
     assert_eq!(stats.major_collections, 0);

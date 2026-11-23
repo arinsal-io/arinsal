@@ -74,6 +74,14 @@ impl HeapAlloc for ProcessHeapHandle<'_> {
         self.0.halloc_words_left()
     }
     #[inline(always)]
+    fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
+        self.0.alloc_halloc(words)
+    }
+    #[inline(always)]
+    fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
+        self.0.alloc_halloc_with_extra(words, extra)
+    }
+    #[inline(always)]
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
         Some(self.0.alloc_halloc(words))
     }

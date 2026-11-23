@@ -48,7 +48,6 @@ fn message_on_receiver_heap(
     } else {
         match copy_struct_litopt(value, &mut receiver.heap, words, literals) {
             Ok(term) => term,
-            Err(arinsal_term::TermError::HeapFull) => return Ok(None),
             Err(error) => {
                 return Err(VmError::Unsupported(format!("message copy: {error:?}")));
             }
@@ -57,7 +56,6 @@ fn message_on_receiver_heap(
     if let crate::seq_trace::SeqState::Token(token) = &mut seq_token.seq {
         match token.build_on(&mut arinsal_term::ProcessHeapHandle(&mut receiver.heap)) {
             Ok(copy) => *token.heap_ref_mut() = copy,
-            Err(arinsal_term::TermError::HeapFull) => return Ok(None),
             Err(error) => {
                 return Err(VmError::Unsupported(format!(
                     "message token copy: {error:?}"

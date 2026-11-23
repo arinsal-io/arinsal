@@ -154,7 +154,7 @@ fn boundary_precision_differential() {
         let fields: Vec<_> = line.split('\t').collect();
         similar_asserts::assert_eq!(fields.len(), 5);
         let f = f64::from_bits(u64::from_str_radix(fields[1], 16).unwrap());
-        let d: u16 = fields[3].parse().unwrap();
+        let d: i32 = fields[3].parse().unwrap();
         let notation = match fields[2] {
             "s" => FloatNotation::Scientific(d),
             "d" | "c" => FloatNotation::Decimals(d),

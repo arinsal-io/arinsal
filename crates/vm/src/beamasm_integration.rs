@@ -175,26 +175,6 @@ impl std::hash::Hasher for ExportHashState {
     }
 }
 
-/// Import classification already represented by an export in the active code index.
-// Port of erts/emulator/beam/export.c (`erts_active_export_entry`): the entry's
-// `bif_number` selects its row in the BIF table.
-pub(crate) fn known_imports(
-    imports: &[arinsal_loader::Import],
-) -> Vec<Option<(arinsal_loader::ImportClass, usize)>> {
-    imports
-        .iter()
-        .map(|import| {
-            let mfa = (
-                import.module_atom,
-                import.function_atom,
-                u32::from(import.arity),
-            );
-            crate::export::active_export_entry(mfa)
-                .and_then(|export| crate::natives::bif_classification(export.bif_number()))
-        })
-        .collect()
-}
-
 /// Allocates a fresh export object for the code-index export table.
 // Port of erts/emulator/beam/export.c:73-98 (export_init), OTP-29.1.1.
 pub(crate) fn new_export(mfa: Mfa) -> &'static Arc<arinsal_term::ExportEntry> {

@@ -230,9 +230,7 @@ fn system_limit() -> VmError {
 }
 fn binary_info_err(heap: &mut ProcessHeap, error: EtsError) -> VmError {
     match error {
-        EtsError::Term(
-            arinsal_term::TermError::HeapFull | arinsal_term::TermError::SystemLimit,
-        ) => system_limit(),
+        EtsError::Term(arinsal_term::TermError::SystemLimit) => system_limit(),
         error => err(heap, error),
     }
 }
@@ -2030,7 +2028,7 @@ fn delete_or_clear(
         reds -= fixation_work as isize;
         if !garbage.step(&mut reds) {
             bump_direct(process, isize::MAX);
-            let state = crate::natives::erl_db::new_free_state(process, deleting, garbage)?;
+            let state = crate::natives::erl_db::new_free_state(process, deleting, garbage);
             return Err(VmError::TrapExport(crate::ExportTrap::new(
                 crate::natives::erl_db::ets_delete_trap_export(),
                 vec![state],
@@ -2073,9 +2071,7 @@ fn delete_or_clear(
     drop(table);
     drop(registry);
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    let holder = TermBuilder::new(&mut heap)
-        .int_from_i128(nitems as i128)
-        .map_err(|_| badarg())?;
+    let holder = TermBuilder::new(&mut heap).int_from_i128(nitems as i128);
     if !done {
         bump_direct(process, isize::MAX);
         return Err(VmError::TrapExport(crate::ExportTrap::new(
@@ -2107,9 +2103,8 @@ fn fix_table(
             Term::small((micros % 1_000_000) as i64).ok_or_else(badarg)?,
         ])
         .map_err(|_| system_limit())?;
-    let monotonic_time = TermBuilder::new(heap)
-        .int_from_i128(arinsal_sched::erl_time_sup::monotonic_time_nanos())
-        .map_err(|_| system_limit())?;
+    let monotonic_time =
+        TermBuilder::new(heap).int_from_i128(arinsal_sched::erl_time_sup::monotonic_time_nanos());
     table
         .fix_table_for_at(caller, system_time, monotonic_time, process_fixations)
         .map_err(|error| err(&mut *heap.0, error))
@@ -2643,10 +2638,9 @@ fn hash_select(
             unfix_table(process, rt, tid, caller);
         }
         let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-        return TermBuilder::new(&mut heap)
-            .int_from_i128((got + cycle.counted) as i128)
-            .map(Some)
-            .map_err(|_| badarg());
+        return Ok(Some(
+            TermBuilder::new(&mut heap).int_from_i128((got + cycle.counted) as i128),
+        ));
     }
     let result = {
         let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
@@ -2657,9 +2651,7 @@ fn hash_select(
             // front of what the trapped cycles left.
             let mut list = accum.0;
             for result in cycle.results {
-                list = TermBuilder::new(&mut heap)
-                    .cons(result, list)
-                    .map_err(|_| badarg())?;
+                list = TermBuilder::new(&mut heap).cons(result, list);
             }
             list
         } else if !hash || nothing_visited {
@@ -2696,9 +2688,7 @@ fn accumulated<H: HeapAlloc>(
 ) -> Result<(Term, usize), VmError> {
     let mut list = accum.0;
     for &result in results {
-        list = TermBuilder::new(heap)
-            .cons(result, list)
-            .map_err(|_| badarg())?;
+        list = TermBuilder::new(heap).cons(result, list);
     }
     Ok((list, accum.1 + results.len()))
 }
@@ -2837,13 +2827,6 @@ fn thr_prg_wake_up_and_count(data: *mut ()) {
     crate::natives::code::resume_suspended(info.runtime, info.pid);
 }
 
-/// `erts_make_integer`.
-fn make_integer(process: &mut Process, value: i128) -> Result<Term, VmError> {
-    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-        .int_from_i128(value)
-        .map_err(|_| badarg())
-}
-
 /// `ets:info/1` and the `size` and `memory` items of `ets:info/2`: the table counters are read
 /// as one snapshot. A decentralized table swaps its counter array, suspends the caller until
 /// thread progress and traps with the snapshot (`ets_info_1`/`ets_info_2` of erl_db.c);
@@ -2866,7 +2849,9 @@ fn info_counters(
                 } else {
                     counters.size as i128
                 };
-                return make_integer(process, value).map(Some);
+                // Port of erts/emulator/beam/big.c (erts_make_integer), OTP-29.1.1.
+                let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+                return Ok(Some(TermBuilder::new(&mut heap).int_from_i128(value)));
             }
             match info_item_name(*key) {
                 Some(name @ ("size" | "memory")) => Some(name),
@@ -2954,8 +2939,7 @@ fn info_counters(
         let state_term = match &kind {
             TrapKind::Snapshot(bin) => Some(
                 TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                    .magic_ref(bin.clone())
-                    .map_err(|_| badarg())?,
+                    .magic_ref(bin.clone()),
             ),
             TrapKind::Wait => None,
         };
@@ -2968,9 +2952,9 @@ fn info_counters(
         let trap_args = if args.len() == 2 {
             vec![state_term.unwrap_or(args[0]), args[1]]
         } else if let Some(state) = state_term {
-            let tuple = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                .tuple(&[state, table_arg])
-                .map_err(|_| badarg())?;
+            // Port of erts/emulator/beam/erl_db.c (ets_info_1), OTP-29.1.1.
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+            let tuple = TermBuilder::new(&mut heap).tuple2(state, table_arg);
             vec![tuple]
         } else {
             vec![table_arg]
@@ -3768,12 +3752,11 @@ fn call_inner(
             // the magic reference through the process heap and its garbage collector.
             let program =
                 MatchProgram::compile(*spec).map_err(|error| err(&mut *heap.0, error))?;
-            TermBuilder::new(&mut heap)
+            Ok(TermBuilder::new(&mut heap)
                 .magic_ref(select_chunk::make_match_program_owner(
                     program,
                     match_program_refn.expect("match-spec compile reference numbers"),
-                ))
-                .map_err(|_| badarg())
+                )))
         }
         (EtsBif::IsCompiledMs, [value]) => {
             // Port of erts/emulator/beam/erl_db.c
@@ -3789,8 +3772,7 @@ fn call_inner(
             // one registry, so one reply carries them and the rest are empty.
             // `ets:all/0` waits for `erlang:system_info(schedulers)` replies.
             let id = rt.next_ref();
-            let reference = Term::local_ref(&mut heap, arinsal_sched::unique::ordinary_ref_words(id))
-                .map_err(|_| badarg())?;
+            let reference = Term::local_ref(&mut heap, arinsal_sched::unique::ordinary_ref_words(id));
             let tables = live_table_terms(&registry, &mut *heap.0)?;
             let table_list = TermBuilder::new(&mut heap)
                 .list_from_iter(tables)
@@ -3831,8 +3813,7 @@ fn call_inner(
             let mut out = *accumulator;
             for result in matched {
                 out = TermBuilder::new(&mut heap)
-                    .cons(result, out)
-                    .map_err(|_| badarg())?;
+                    .cons(result, out);
             }
             Ok(out)
         }
@@ -3868,9 +3849,7 @@ fn call_inner(
                     .select_replace_key_shared(&program)
                     .map_err(|error| err(&mut *heap.0, error))?
                 {
-                    return TermBuilder::new(&mut heap)
-                        .int_from_i128(count as i128)
-                        .map_err(|_| badarg());
+                    return Ok(TermBuilder::new(&mut heap).int_from_i128(count as i128));
                 }
             }
             if function == EtsBif::SelectCount {
@@ -3888,9 +3867,7 @@ fn call_inner(
                 let count = table
                     .select_count(&program)
                     .map_err(|error| err(&mut *heap.0, error))?;
-                return TermBuilder::new(&mut heap)
-                    .int_from_i128(count as i128)
-                    .map_err(|_| badarg());
+                return Ok(TermBuilder::new(&mut heap).int_from_i128(count as i128));
             }
             let mut table = registry
                 .get_mut(&tid)
@@ -3914,9 +3891,7 @@ fn call_inner(
                 _ => unreachable!(),
             }
             .map_err(|error| err(&mut *heap.0, error))?;
-            TermBuilder::new(&mut heap)
-                .int_from_i128(count as i128)
-                .map_err(|_| badarg())
+            Ok(TermBuilder::new(&mut heap).int_from_i128(count as i128))
         }
         (EtsBif::LookupElement, [target, key, position])
         | (EtsBif::LookupElement, [target, key, position, _]) => {

@@ -13,7 +13,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use arinsal_term_test_symbols as _;
 
-/// An arithmetic exception or a request to collect garbage and retry.
+/// An arithmetic exception returned by an arithmetic BIF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArithError {
     /// `error:badarith`.
@@ -22,8 +22,6 @@ pub enum ArithError {
     Badarg,
     /// `error:system_limit`.
     SystemLimit,
-    /// Retry with at least this many free heap words.
-    HeapFull { need_words: usize },
 }
 
 /// Result of an arithmetic BIF.
@@ -222,10 +220,10 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapProxy<'_, H> {
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
         self.0.alloc(words)
     }
-    fn alloc_halloc(&mut self, words: usize) -> Option<*mut u64> {
+    fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
         self.0.alloc_halloc(words)
     }
-    fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
+    fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
         self.0.alloc_halloc_with_extra(words, extra)
     }
     fn alloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
@@ -308,16 +306,13 @@ fn construction_error(error: TermError) -> ArithError {
     match error {
         TermError::SystemLimit => ArithError::SystemLimit,
         TermError::BadArg | TermError::Unsupported(_) => ArithError::Badarg,
-        _ => ArithError::SystemLimit,
     }
 }
 fn floating<H: HeapAlloc + ?Sized>(value: f64, heap: &mut H) -> ArithResult {
     if !value.is_finite() {
         return Err(ArithError::Badarith);
     }
-    TermBuilder::new(&mut HeapProxy(heap))
-        .float(value)
-        .map_err(construction_error)
+    Ok(TermBuilder::new(&mut HeapProxy(heap)).float(value))
 }
 fn is_integer(term: Term) -> bool {
     term.as_small().is_some() || term.bignum_digit_count().is_some()

@@ -855,7 +855,7 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
         }
         let binary =
             WritableBinary::from_prefix(prefix, prefix.len(), capacity, visible_bits.div_ceil(8))?;
-        self.install_writable_binary(binary, visible_bits, visible_bits, true)
+        Ok(self.install_writable_binary(binary, visible_bits, visible_bits, true))
     }
 
     /// Box a byte range owned by an opaque native resource without copying it.
@@ -866,7 +866,7 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
             .checked_add(adjustment)
             .and_then(|bytes| bytes.checked_mul(8))
             .ok_or(TermError::SystemLimit)?;
-        let p = self.heap.alloc(8).ok_or(TermError::HeapFull)?;
+        let p = self.heap.alloc_halloc(8);
         // SAFETY: eight allocated words hold a BinRef and a SubBits head.
         unsafe {
             let sub = p.add(3);
@@ -906,7 +906,7 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
             // SAFETY: SUB_BITS word four retains its original.
             original = Term(unsafe { *original.raw_ptr().add(4) });
         }
-        let p = self.words(5)?;
+        let p = self.words(5);
         let adjustment = owner_adjustment(original);
         // Port of erts/emulator/beam/erl_bits.c:79 (erts_bs_start_match_3), OTP-29.1.1.
         // SAFETY: five words are reserved; the original term stays rooted by word four. A
@@ -1019,7 +1019,7 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
             return Err(TermError::SystemLimit);
         }
         let binary = WritableBinary::from_parts(prefix, suffix, capacity, count)?;
-        self.install_writable_binary(binary, bit_len, bit_len, false)
+        Ok(self.install_writable_binary(binary, bit_len, bit_len, false))
     }
 
     /// Build an append destination with an uninitialized suffix reserved for emitted stores.
@@ -1038,7 +1038,7 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
         }
         let visible_bytes = visible_bits / 8;
         let binary = WritableBinary::from_prefix(prefix, visible_bytes, capacity, visible_bytes)?;
-        self.install_writable_binary(binary, visible_bits, visible_bits, false)
+        Ok(self.install_writable_binary(binary, visible_bits, visible_bits, false))
     }
 
     /// Build an append destination from a byte-sized prefix that starts at any bit offset.
@@ -1084,7 +1084,7 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
                 }
             }
         }
-        self.install_writable_binary(binary, visible_bits, visible_bits, false)
+        Ok(self.install_writable_binary(binary, visible_bits, visible_bits, false))
     }
 
     fn writable_binary_with_allocation(
@@ -1110,8 +1110,9 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
             initial[count - 1] &= 0xff << (8 - bit_len % 8);
         }
         let binary = WritableBinary::new(&initial, capacity, apparent_size_bits.div_ceil(8))?;
-        self.install_writable_binary(binary, bit_len, apparent_size_bits, fragment_only)
-            .map(|(term, _)| term)
+        Ok(self
+            .install_writable_binary(binary, bit_len, apparent_size_bits, fragment_only)
+            .0)
     }
 
     fn install_writable_binary(
@@ -1120,17 +1121,18 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
         bit_len: usize,
         apparent_size_bits: usize,
         fragment_only: bool,
-    ) -> Result<(Term, usize), TermError> {
+    ) -> (Term, usize) {
         let data_address = binary.data_ptr() as usize;
         let adjustment = data_address & 3;
         // Port of the HAlloc reservation before build_writable_bitstring in
         // erts/emulator/beam/external.c (erts_term_to_binary_int), OTP-29.1.1.
         let p = if fragment_only {
-            self.heap.alloc_fragment_only(8)
+            self.heap
+                .alloc_fragment_only(8)
+                .unwrap_or_else(|| crate::heap::allocation_oom(8, 512))
         } else {
             self.heap.alloc_halloc(8)
-        }
-        .ok_or(TermError::HeapFull)?;
+        };
         let binary_owner = binary.into_reference();
         let binary_header = binary_owner.header_ptr();
         // Port of erts/emulator/beam/erl_bits.c:1675 (build_writable_bitstring), OTP-29.1.1.
@@ -1152,7 +1154,7 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
             Some(binary_owner),
         );
         // SAFETY: p was allocated for the SUB_BITS directly after the BinRef.
-        Ok((Term::from_ptr(unsafe { p.add(3) }, 2), data_address))
+        (Term::from_ptr(unsafe { p.add(3) }, 2), data_address)
     }
 
     /// Create the next writable handle after a public append. The prior handle
@@ -1301,7 +1303,7 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
             return Ok(Some((source, current_bin, end, false)));
         }
         let old_capacity = binary.capacity().ok_or(TermError::BadArg)?;
-        let p = self.heap.alloc_halloc(5).ok_or(TermError::HeapFull)?;
+        let p = self.heap.alloc_halloc(5);
         // SAFETY: this process owns the active writer and no bytes are borrowed.
         let (term, data_address, grew) = unsafe {
             // Port of `erl_sub_bits_clear_writable` in `erts_bs_append_checked`: the previous

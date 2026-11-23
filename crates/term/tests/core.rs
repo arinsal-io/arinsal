@@ -32,10 +32,10 @@ fn tag_roundtrips_and_heap_layouts() {
     assert_eq!(unsafe { Term::NIL.raw_bits() }, 0x3b);
     let mut heap = VecHeap::new();
     let mut b = TermBuilder::new(&mut heap);
-    let float = b.float(-0.0).unwrap();
+    let float = b.float(-0.0);
     assert_eq!(float.header(), Some((1 << 6) | 0x18));
     assert_eq!(size_object(b.tuple(&[]).unwrap()), 0);
-    let big = b.int_from_i128(1 << 70).unwrap();
+    let big = b.int_from_i128(1 << 70);
     assert_eq!(big.header().unwrap() & 63, 0x08);
     let heap_binary = b.binary(&[1; 64]).unwrap();
     assert_eq!(heap_binary.header().unwrap() & 63, 0x20);
@@ -140,16 +140,16 @@ fn number_equality_and_order() {
     arinsal_term::init_global_literals();
     let mut heap = VecHeap::new();
     let mut b = TermBuilder::new(&mut heap);
-    let zero = b.float(0.0).unwrap();
-    let neg_zero = b.float(-0.0).unwrap();
+    let zero = b.float(0.0);
+    let neg_zero = b.float(-0.0);
     let int_zero = Term::small(0).unwrap();
     assert!(loose_eq(zero, neg_zero));
     assert!(!exact_eq(zero, neg_zero));
     assert!(loose_eq(int_zero, zero));
     assert!(!exact_eq(int_zero, zero));
     assert_eq!(cmp(int_zero, zero), Ordering::Equal);
-    let big = b.int_from_i128((1_i128 << 60) + 1).unwrap();
-    let rounded = b.float(((1_i128 << 60) + 1) as f64).unwrap();
+    let big = b.int_from_i128((1_i128 << 60) + 1);
+    let rounded = b.float(((1_i128 << 60) + 1) as f64);
     assert_eq!(cmp(big, rounded), Ordering::Greater);
     assert_eq!(
         small_add(Term::small(2).unwrap(), Term::small(3).unwrap())
@@ -317,8 +317,8 @@ fn differential_hash2_primitives() {
         b.tuple(&[]).unwrap(),
         b.list_from_iter([small(1), small(2)]).unwrap(),
         b.binary(&[1, 2, 3]).unwrap(),
-        b.float(0.0).unwrap(),
-        b.float(-0.0).unwrap(),
+        b.float(0.0),
+        b.float(-0.0),
         b.flatmap_from_pairs(&[(a, small(1)), (bb, small(2))])
             .unwrap(),
     ];
@@ -347,8 +347,8 @@ fn differential_hash2_improper_byte_list_and_tuple_order() {
     let mut builder = TermBuilder::new(&mut heap);
     let small = |value| Term::small(value).unwrap();
     let tail = Term::atom(arinsal_term::global_atoms().intern("tail").unwrap());
-    let byte_tail = builder.cons(small(98), tail).unwrap();
-    let improper = builder.cons(small(97), byte_tail).unwrap();
+    let byte_tail = builder.cons(small(98), tail);
+    let improper = builder.cons(small(97), byte_tail);
     let inner = builder.tuple(&[small(2), small(3)]).unwrap();
     let tuple = builder.tuple(&[small(1), inner, small(4)]).unwrap();
 
@@ -434,10 +434,8 @@ fn differential_hash2_ten_thousand_terms() {
         let small = |value| Term::small(value).unwrap();
         let term = match n % 8 {
             0 => small(n - 5000),
-            1 => builder
-                .int_from_i128((1_i128 << (60 + n % 30)) + n as i128)
-                .unwrap(),
-            2 => builder.float((n - 5000) as f64 / 7.0).unwrap(),
+            1 => builder.int_from_i128((1_i128 << (60 + n % 30)) + n as i128),
+            2 => builder.float((n - 5000) as f64 / 7.0),
             3 => builder
                 .binary(&[n as u8, (n >> 3) as u8, (n >> 8) as u8])
                 .unwrap(),
@@ -485,9 +483,7 @@ fn copy_deep_list_and_tuple() {
     let mut tail = Term::NIL;
     let list_len = if cfg!(miri) { 1_000 } else { 1_000_000 };
     for n in 0..list_len {
-        tail = TermBuilder::new(&mut source)
-            .cons(Term::small(n).unwrap(), tail)
-            .unwrap();
+        tail = TermBuilder::new(&mut source).cons(Term::small(n).unwrap(), tail);
     }
     let mut target = VecHeap::new();
     let copy = copy_term(tail, &mut target).unwrap();
@@ -511,8 +507,8 @@ fn external_identities_and_copy() {
     let node = Node::new(global_atoms().intern("remote@host").unwrap(), 7);
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
-    let pid = builder.external_pid(node.clone(), 42, 3).unwrap();
-    let port = builder.external_port(node.clone(), 0x1_0000_0001).unwrap();
+    let pid = builder.external_pid(node.clone(), 42, 3);
+    let port = builder.external_port(node.clone(), 0x1_0000_0001);
     let reference = builder.external_ref(node, &[1, 2, 3]).unwrap();
     assert_eq!(size_object(pid), 4);
     assert_eq!(size_object(port), 4);
@@ -577,9 +573,7 @@ fn owned_magic_reference_keeps_its_owner_and_a_decoded_reference_is_plain() {
     let mut heap = VecHeap::new();
     let owner = MagicBin::new(TestU32(7));
     let id = owner.id();
-    let original = TermBuilder::new(&mut heap)
-        .magic_ref(owner.clone())
-        .unwrap();
+    let original = TermBuilder::new(&mut heap).magic_ref(owner.clone());
     let ids = match original.identity().unwrap() {
         Identity::Ref { ids, .. } => ids,
         _ => unreachable!(),
@@ -626,9 +620,7 @@ fn fun_layout_copy_and_conversion() {
     let function = global_atoms().intern("length").unwrap();
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
-    let exported = builder
-        .export_fun(Arc::new(ExportEntry::new(module, function, 1)))
-        .unwrap();
+    let exported = builder.export_fun(Arc::new(ExportEntry::new(module, function, 1)));
     assert_eq!(size_object(exported), 2);
     assert!(matches!(
         to_owned(exported).unwrap(),
@@ -715,7 +707,7 @@ fn native_record_layout_order_hash_and_copy() {
     assert_eq!(view.original_index(2), Some(0));
     assert_eq!(first.record_snapshot().unwrap().fields, [zeta, alpha, beta]);
     assert_eq!(cmp(first, second), Ordering::Less);
-    assert_ne!(make_hash2(first), make_hash2(second));
+    assert_eq!(make_hash2(first) == make_hash2(second), false);
     let mut dst = VecHeap::new();
     let copy = copy_term(first, &mut dst).unwrap();
     assert!(exact_eq(first, copy));
@@ -754,7 +746,7 @@ fn differential_local_identities() {
     let terms = [
         Term::pid(42, 0).unwrap(),
         Term::port(123).unwrap(),
-        builder.local_ref([3, 2, 1]).unwrap(),
+        builder.local_ref([3, 2, 1]),
     ];
     for (i, term) in terms.iter().enumerate() {
         assert_eq!(make_hash2(*term) as u64, expected[i * 4]);
@@ -903,10 +895,8 @@ fn differential_term_order_two_thousand_terms() {
         let small = |value| Term::small(value).unwrap();
         let term = match n % 8 {
             0 => small(n - 1000),
-            1 => builder
-                .int_from_i128((1_i128 << (60 + n % 30)) + n as i128)
-                .unwrap(),
-            2 => builder.float((n - 1000) as f64 / 7.0).unwrap(),
+            1 => builder.int_from_i128((1_i128 << (60 + n % 30)) + n as i128),
+            2 => builder.float((n - 1000) as f64 / 7.0),
             3 => builder
                 .binary(&[n as u8, (n >> 3) as u8, (n >> 8) as u8])
                 .unwrap(),
@@ -1042,15 +1032,15 @@ fn differential_number_equality_truth_table() {
     let mut b = TermBuilder::new(&mut heap);
     let zero = Term::small(0).unwrap();
     let one = Term::small(1).unwrap();
-    let float_zero = b.float(0.0).unwrap();
-    let neg_zero = b.float(-0.0).unwrap();
-    let big_rounded = b.int_from_i128((1_i128 << 53) + 1).unwrap();
-    let float_rounded = b.float(((1_i128 << 53) + 1) as f64).unwrap();
-    let exact_big = b.int_from_i128(1_i128 << 53).unwrap();
-    let exact_float = b.float((1_i128 << 53) as f64).unwrap();
-    let negative_big = b.int_from_i128(-(1_i128 << 60)).unwrap();
-    let negative_float = b.float(-(1_i128 << 60) as f64).unwrap();
-    let one_point_five = b.float(1.5).unwrap();
+    let float_zero = b.float(0.0);
+    let neg_zero = b.float(-0.0);
+    let big_rounded = b.int_from_i128((1_i128 << 53) + 1);
+    let float_rounded = b.float(((1_i128 << 53) + 1) as f64);
+    let exact_big = b.int_from_i128(1_i128 << 53);
+    let exact_float = b.float((1_i128 << 53) as f64);
+    let negative_big = b.int_from_i128(-(1_i128 << 60));
+    let negative_float = b.float(-(1_i128 << 60) as f64);
+    let one_point_five = b.float(1.5);
     let pairs = [
         (zero, float_zero),
         (float_zero, neg_zero),
@@ -1080,9 +1070,9 @@ fn differential_integer_float_ordering_boundaries() {
     };
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
-    let float = |builder: &mut TermBuilder<'_, VecHeap>, value: f64| builder.float(value).unwrap();
+    let float = |builder: &mut TermBuilder<'_, VecHeap>, value: f64| builder.float(value);
     let integer =
-        |builder: &mut TermBuilder<'_, VecHeap>, value: i128| builder.int_from_i128(value).unwrap();
+        |builder: &mut TermBuilder<'_, VecHeap>, value: i128| builder.int_from_i128(value);
     let pairs = [
         (
             integer(&mut builder, (1_i128 << 53) + 1),
@@ -1131,19 +1121,17 @@ fn differential_hashes_ten_thousand_identities_and_funs() {
     assert_eq!(reference.len(), 40_000);
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
-    let export = builder
-        .export_fun(Arc::new(arinsal_term::ExportEntry::new(
-            arinsal_term::atoms::ERLANG,
-            arinsal_term::global_atoms().intern("length").unwrap(),
-            1,
-        )))
-        .unwrap();
+    let export = builder.export_fun(Arc::new(arinsal_term::ExportEntry::new(
+        arinsal_term::atoms::ERLANG,
+        arinsal_term::global_atoms().intern("length").unwrap(),
+        1,
+    )));
     for n in 0..10_000 {
         let id = n % 1000;
         let term = match n % 4 {
             0 => Term::pid(id, 0).unwrap(),
             1 => Term::port(id as u64).unwrap(),
-            2 => builder.local_ref([id, 0, 0]).unwrap(),
+            2 => builder.local_ref([id, 0, 0]),
             _ => export,
         };
         assert_eq!(
@@ -1178,10 +1166,8 @@ fn magic_reference_uses_erts_ref_thing_header_and_marker() {
     // little endian; the ordinary marker in word one tells them apart.
     use arinsal_term::{MagicBin, TermBuilder};
     let mut heap = VecHeap::new();
-    let magic = TermBuilder::new(&mut heap)
-        .magic_ref(MagicBin::new(TestUnit))
-        .unwrap();
-    let ordinary = TermBuilder::new(&mut heap).local_ref([1, 2, 3]).unwrap();
+    let magic = TermBuilder::new(&mut heap).magic_ref(MagicBin::new(TestUnit));
+    let ordinary = TermBuilder::new(&mut heap).local_ref([1, 2, 3]);
     assert_eq!(magic.header(), Some((2 << 6) | 0x10));
     assert_eq!(ordinary.header(), magic.header());
     assert!(magic.is_magic_ref());

@@ -56,7 +56,7 @@ impl Output {
         if capacity > BIG_ARITY_MAX + 1 {
             return Err(ArithError::SystemLimit);
         }
-        let header = heap.alloc_halloc(words).ok_or(ArithError::SystemLimit)?;
+        let header = heap.alloc_halloc(words);
         // SAFETY: HAlloc reserved a header followed by `capacity` digit words.
         let digits = unsafe { header.add(1) };
         Ok(Self {
@@ -141,7 +141,7 @@ pub(super) fn ascii_to_list<H: HeapAlloc + ?Sized>(bytes: &[u8], heap: &mut H) -
     if words == 0 {
         return Ok(Term::NIL);
     }
-    let start = heap.alloc_halloc(words).ok_or(ArithError::SystemLimit)?;
+    let start = heap.alloc_halloc(words);
     let mut head = Term::NIL;
     for (index, byte) in bytes.iter().rev().copied().enumerate() {
         // SAFETY: each index is below `bytes.len()` and the allocation has two words per byte.
@@ -1806,7 +1806,7 @@ pub(super) fn div_rem<H: HeapAlloc + ?Sized>(
     let qwords = qcapacity + 1;
     let rwords = rcapacity + 1;
     let total = qwords.checked_add(rwords).ok_or(ArithError::SystemLimit)?;
-    let start = heap.alloc_halloc(total).ok_or(ArithError::SystemLimit)?;
+    let start = heap.alloc_halloc(total);
     // Port of erts_int_div_rem's adjacent BIG_NEED_SIZE reservations and big_div_rem's
     // quotient/remainder output areas. `big_norm` later writes either header in place.
     let rheader = start.wrapping_add(qwords);
@@ -2204,9 +2204,7 @@ pub(super) fn to_list<H: HeapAlloc + ?Sized>(term: Term, base: usize, heap: &mut
     }
     let estimate = big_integer_estimate(term, base).ok_or(ArithError::Badarg)?;
     let allocated_words = estimate.checked_mul(2).ok_or(ArithError::SystemLimit)?;
-    let start = heap
-        .alloc_halloc(allocated_words)
-        .ok_or(ArithError::SystemLimit)?;
+    let start = heap.alloc_halloc(allocated_words);
     let mut head = Term::NIL;
     let mut cells = 0_usize;
     let written = write_big(term, base, |byte| {

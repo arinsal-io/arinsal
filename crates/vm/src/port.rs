@@ -1333,7 +1333,7 @@ pub(crate) fn static_driver_output_binary(
     let build = |heap: &mut ProcessHeap| -> Result<Term, arinsal_term::TermError> {
         let mut data = TermBuilder::new(heap).binary(bytes)?;
         for byte in header.iter().rev() {
-            data = TermBuilder::new(heap).cons(Term::small(i64::from(*byte)).unwrap(), data)?;
+            data = TermBuilder::new(heap).cons(Term::small(i64::from(*byte)).unwrap(), data);
         }
         let message =
             TermBuilder::new(heap).tuple(&[Term::atom(arinsal_term::atoms::DATA), data])?;
@@ -1901,8 +1901,7 @@ fn open_driver_port(
         // reference and the port, or the error, in `{Ref, Result}` from `erl_drv_init_ack`.
         let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         return Ok(TermBuilder::new(&mut heap)
-            .local_ref(arinsal_sched::unique::ordinary_ref_words(reference))
-            .expect("HAlloc"));
+            .local_ref(arinsal_sched::unique::ordinary_ref_words(reference)));
     }
     Ok(port)
 }
@@ -1994,7 +1993,7 @@ impl arinsal_drv::PortHost for DrvHost {
                 None => Term::NIL,
             };
             for byte in header.iter().rev() {
-                list = TermBuilder::new(heap).cons(Term::small(*byte as i64).unwrap(), list)?;
+                list = TermBuilder::new(heap).cons(Term::small(*byte as i64).unwrap(), list);
             }
             if let Some(eol) = line {
                 list = TermBuilder::new(heap).tuple(&[
@@ -2103,17 +2102,17 @@ impl arinsal_drv::PortHost for DrvHost {
                     list = if at + 1 == segments.len() {
                         bin
                     } else {
-                        TermBuilder::new(heap).cons(bin, list)?
+                        TermBuilder::new(heap).cons(bin, list)
                     };
                 }
             } else {
                 for byte in segments.iter().flatten().rev() {
-                    list = TermBuilder::new(heap)
-                        .cons(Term::small(i64::from(*byte)).unwrap(), list)?;
+                    list =
+                        TermBuilder::new(heap).cons(Term::small(i64::from(*byte)).unwrap(), list);
                 }
             }
             for byte in header.iter().rev() {
-                list = TermBuilder::new(heap).cons(Term::small(i64::from(*byte)).unwrap(), list)?;
+                list = TermBuilder::new(heap).cons(Term::small(i64::from(*byte)).unwrap(), list);
             }
             let data =
                 TermBuilder::new(heap).tuple(&[Term::atom(arinsal_term::atoms::DATA), list])?;
@@ -2373,11 +2372,8 @@ fn send_open_reply(handle: &PortHandle, result: Result<(), Term>) {
         }
     };
     let mut heap = ProcessHeap::with_words(16);
-    let Ok(reference) =
-        TermBuilder::new(&mut heap).local_ref(arinsal_sched::unique::ordinary_ref_words(reference))
-    else {
-        return;
-    };
+    let reference =
+        TermBuilder::new(&mut heap).local_ref(arinsal_sched::unique::ordinary_ref_words(reference));
     if let Ok(message) = TermBuilder::new(&mut heap).tuple(&[reference, result]) {
         publish(&handle.scheduler, opener, port_term, message);
     }
@@ -2607,11 +2603,8 @@ fn notify_links_monitors(
         let name = monitor.info().port_name();
         let mut heap = ProcessHeap::with_words(32);
         if reason.is_pointer() {
-            let Ok(reference_term) = TermBuilder::new(&mut heap)
-                .local_ref(arinsal_sched::unique::ordinary_ref_words(reference))
-            else {
-                continue;
-            };
+            let reference_term = TermBuilder::new(&mut heap)
+                .local_ref(arinsal_sched::unique::ordinary_ref_words(reference));
             let Ok(object) = crate::signals::port_monitor_object(&mut heap, Some(id), name) else {
                 continue;
             };
@@ -3316,7 +3309,7 @@ pub(crate) fn port_command(
                 drv_sig::PortOp::BusyScheduled(reference)
                 | drv_sig::PortOp::Scheduled(reference) => {
                     break match reference {
-                        Some(reference) => drv_sig::reference_term(process, reference),
+                        Some(reference) => Ok(drv_sig::reference_term(process, reference)),
                         None => Ok(Term::atom(arinsal_term::atoms::TRUE)),
                     };
                 }
@@ -3685,7 +3678,7 @@ pub(crate) fn port_close(
         return match drv_sig::exit(
             process, ctx, caller, &handle, &drv, false, caller, normal, true,
         ) {
-            Ok(Some(reference)) => drv_sig::reference_term(process, reference),
+            Ok(Some(reference)) => Ok(drv_sig::reference_term(process, reference)),
             Ok(None) => Ok(Term::atom(arinsal_term::atoms::TRUE)),
             // The light BIF has no scheduler context to schedule the signal with.
             Err(error @ VmError::Unsupported(_)) => Err(error),
@@ -4430,9 +4423,7 @@ pub(crate) fn trace_command(process: &mut Process, port: Term, event: Term) -> R
 }
 
 fn port_counter_term(heap: &mut impl HeapAlloc, counter: u64) -> Result<Term, VmError> {
-    TermBuilder::new(heap)
-        .int_from_u64(counter)
-        .map_err(|e| VmError::Unsupported(format!("port info counter: {e:?}")))
+    Ok(TermBuilder::new(heap).int_from_u64(counter))
 }
 
 pub(crate) fn port_info(

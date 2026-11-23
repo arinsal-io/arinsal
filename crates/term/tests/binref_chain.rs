@@ -5,29 +5,24 @@
 #[path = "../src/test_support.rs"]
 mod test_support;
 
-use arinsal_term::{ProcessHeap, Term, TermBuilder};
+use arinsal_term::{ProcessHeap, S_RESERVED, Term, TermBuilder};
+use similar_asserts::assert_eq;
 
 #[test]
 fn live_off_heap_chain_longer_than_one_million_survives_heap_resize() {
     arinsal_term::init_global_literals();
     const BINARIES: usize = 1_200_000;
+    const HEAP_WORDS: usize = 3 + 5 + 2; // BinRef, SubBits, and cons.
     let mut heap = ProcessHeap::with_words(1024);
     let mut roots = [Term::NIL, Term::NIL];
     for _ in 0..BINARIES {
-        loop {
-            let mut builder = TermBuilder::new(&mut heap);
-            let bin = builder.binary(&[1; 256]);
-            let cell = bin.and_then(|bin| builder.cons(bin, roots[1]));
-            match cell {
-                Ok(list) => {
-                    roots[1] = list;
-                    break;
-                }
-                Err(_) => {
-                    heap.collect(&mut roots, &mut [], 10);
-                }
-            }
+        // Port of erts/emulator/beam/emu/macros.tab (GC_TEST), OTP-29.1.1.
+        if heap.free_words() < HEAP_WORDS + S_RESERVED {
+            heap.collect(&mut roots, &mut [], HEAP_WORDS);
         }
+        let mut builder = TermBuilder::new(&mut heap);
+        let binary = builder.binary(&[1; 256]).unwrap();
+        roots[1] = builder.cons(binary, roots[1]);
     }
     heap.collect(&mut roots, &mut [], 0);
     assert_eq!(heap.off_heap_count(), BINARIES);

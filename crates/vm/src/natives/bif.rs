@@ -411,7 +411,7 @@ fn monitor(process: &mut Process, reg: *mut u64, args: &[Term]) -> Result<Term, 
             return Err(badarg());
         }
         let id = process.next_ref();
-        return crate::signals::reference(process, id);
+        return Ok(crate::signals::reference(process, id));
     }
     Err(badarg_cause(args.len(), atoms::BADTYPE))
 }
@@ -433,7 +433,7 @@ fn monitor_process(
     let ref_term = if alias_mode.is_some() {
         crate::signals::pid_reference(process, id, me)?
     } else {
-        crate::signals::reference(process, id)?
+        crate::signals::reference(process, id)
     };
     // No monitoring of self.
     if pid == Some(me) {
@@ -1839,10 +1839,7 @@ pub(crate) extern "C" fn spawn_link_3(c_p: *mut ProcessHeader, reg: *mut u64, i:
     // `so.opts = CONS(&tmp_heap[0], am_link, so.opts)`: only seq_trace reads it.
     if crate::seq_trace::has_token(process) {
         let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-        match arinsal_term::TermBuilder::new(&mut heap).cons(Term::atom(atoms::LINK), so.opts) {
-            Ok(opts) => so.opts = opts,
-            Err(_) => return bif_ret(c_p, i, Err(crate::natives::erl_process::system_limit())),
-        }
+        so.opts = arinsal_term::TermBuilder::new(&mut heap).cons(Term::atom(atoms::LINK), so.opts);
     }
     let result = erl_create_process(process, reg, module, function, args, &mut so)
         .map_err(CreateError::into_bif_error);
@@ -1934,10 +1931,8 @@ fn spawn_request(
             let init_args = {
                 let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
                 let mut builder = arinsal_term::TermBuilder::new(&mut heap);
-                builder
-                    .tuple(&[module, function, args])
-                    .and_then(|mfa| builder.cons(mfa, Term::NIL))
-                    .map_err(|_| crate::natives::erl_process::system_limit())?
+                let mfa = builder.tuple3(module, function, args);
+                builder.cons(mfa, Term::NIL)
             };
             so.mfa = Some((m, f, arity));
             so.r#async = true;
@@ -1963,7 +1958,7 @@ fn spawn_request(
         }
     };
     // send_error: `{Tag, Ref, error, Error}` to the caller unless SPO_NO_EMSG.
-    let reference = crate::signals::reference(process, process.next_ref())?;
+    let reference = crate::signals::reference(process, process.next_ref());
     if !so.no_emsg {
         let me = process
             .self_pid()
@@ -2369,12 +2364,10 @@ pub(crate) extern "C" fn phash_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
     let Some(value) = phash(term, range) else {
         return bif_badarg(c_p);
     };
-    match TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-        .int_from_u64(value)
-    {
-        Ok(result) => crate::native_hooks::raw(result),
-        Err(_) => bif_system_limit(c_p),
-    }
+    crate::native_hooks::raw(
+        TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+            .int_from_u64(value),
+    )
 }
 
 /// `erts_internal:cmp_term/2`.
@@ -2412,6 +2405,7 @@ pub(crate) extern "C" fn is_builtin_3(c_p: *mut ProcessHeader, reg: *mut u64, _i
     crate::native_hooks::raw(Term::atom(if builtin { atoms::TRUE } else { atoms::FALSE }))
 }
 
+// Port of erts/emulator/beam/bif.c (do_float_to_charbuf), OTP-29.1.1.
 fn float_to_charbuf(
     value: Term,
     option_list: Term,
@@ -2432,10 +2426,7 @@ fn float_to_charbuf(
             && tuple.arity() == 2
         {
             let name = tuple.get(0)?;
-            let digits = tuple
-                .get(1)?
-                .as_small()
-                .and_then(|n| u16::try_from(n).ok())?;
+            let digits = tuple.get(1)?.as_small()? as i32;
             options.notation = if name == Term::atom(atoms::DECIMALS) {
                 FloatNotation::Decimals(digits)
             } else if name == Term::atom(atoms::SCIENTIFIC) {
@@ -2587,10 +2578,9 @@ fn parse_float(c_p: *mut ProcessHeader, process: &mut Process, bytes: &[u8]) -> 
     let Ok(value) = arinsal_float::list_to_float(bytes) else {
         return bif_badarg(c_p);
     };
-    match TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap)).float(value) {
-        Ok(result) => crate::native_hooks::raw(result),
-        Err(_) => bif_system_limit(c_p),
-    }
+    crate::native_hooks::raw(
+        TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap)).float(value),
+    )
 }
 
 /// `integer_to_binary/1` and `/2`.

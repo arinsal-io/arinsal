@@ -251,7 +251,10 @@ impl Vm {
         };
         Ok(crate::EvalResult {
             term,
-            stats: scheduled.stats,
+            stats: crate::Stats {
+                heap_words: scheduled.heap_words,
+                ..crate::Stats::default()
+            },
             _process: process,
         })
     }
@@ -666,19 +669,14 @@ fn decode_carrier_reply(reply: arinsal_etf::OwnedTerm) -> Result<ScheduledResult
     };
     let class = match tag {
         "ok" => {
-            let [OwnedTerm::Int(heap), OwnedTerm::Int(gcs)] = rest else {
+            let [OwnedTerm::Int(heap_words), OwnedTerm::Int(minor_gcs)] = rest else {
                 return Err(shape());
             };
-            let mut stats = crate::Stats {
-                heap_words: *heap as usize,
-                ..crate::Stats::default()
-            };
-            stats.gc.collections = *gcs as u64;
-            stats.gc.minor_collections = *gcs as u64;
             return Ok(ScheduledResult {
                 text: format!("{first}"),
                 term: first,
-                stats,
+                heap_words: *heap_words as usize,
+                minor_gcs: *minor_gcs as u64,
             });
         }
         "error" => arinsal_term::exc::Class::Error,

@@ -285,7 +285,6 @@ fn differential_200_000() {
                     arith::ArithError::Badarith => "badarith",
                     arith::ArithError::Badarg => "badarg",
                     arith::ArithError::SystemLimit => "system_limit",
-                    arith::ArithError::HeapFull { .. } => "heap_full",
                 };
                 assert_eq!(reason, expected, "case {i}: {op} {a:?} {b:?}");
             }

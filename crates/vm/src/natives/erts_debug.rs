@@ -420,14 +420,12 @@ fn long_schedule_message(
     let pid = pid.to_term()?;
     let mut heap = arinsal_term::message::MessageHeapBlock::with_words(words);
     let mut builder = TermBuilder::new(&mut heap);
-    let timeout = builder.int_from_u64(elapsed_ms).ok()?;
+    let timeout = builder.int_from_u64(elapsed_ms);
     let in_mfa = match mfa_in {
         Some((module, function, arity)) => {
             let module = Term::atom(global_atoms().intern(module).ok()?);
             let function = Term::atom(global_atoms().intern(function).ok()?);
-            builder
-                .tuple3(module, function, Term::small(i64::from(arity))?)
-                .ok()?
+            builder.tuple3(module, function, Term::small(i64::from(arity))?)
         }
         None => Term::atom(arinsal_term::atoms::UNDEFINED),
     };
@@ -435,24 +433,16 @@ fn long_schedule_message(
         Some((module, function, arity)) => {
             let module = Term::atom(global_atoms().intern(module).ok()?);
             let function = Term::atom(global_atoms().intern(function).ok()?);
-            builder
-                .tuple3(module, function, Term::small(i64::from(arity))?)
-                .ok()?
+            builder.tuple3(module, function, Term::small(i64::from(arity))?)
         }
         None => Term::atom(arinsal_term::atoms::UNDEFINED),
     };
-    let timeout = builder
-        .tuple2(Term::atom(arinsal_term::atoms::TIMEOUT), timeout)
-        .ok()?;
-    let in_term = builder
-        .tuple2(Term::atom(arinsal_term::atoms::IN), in_mfa)
-        .ok()?;
-    let out_term = builder
-        .tuple2(Term::atom(arinsal_term::atoms::OUT), out_mfa)
-        .ok()?;
-    let list = builder.cons(out_term, Term::NIL).ok()?;
-    let list = builder.cons(in_term, list).ok()?;
-    let list = builder.cons(timeout, list).ok()?;
+    let timeout = builder.tuple2(Term::atom(arinsal_term::atoms::TIMEOUT), timeout);
+    let in_term = builder.tuple2(Term::atom(arinsal_term::atoms::IN), in_mfa);
+    let out_term = builder.tuple2(Term::atom(arinsal_term::atoms::OUT), out_mfa);
+    let list = builder.cons(out_term, Term::NIL);
+    let list = builder.cons(in_term, list);
+    let list = builder.cons(timeout, list);
     let message = builder
         .tuple(&[
             Term::atom(arinsal_term::atoms::MONITOR),
@@ -773,10 +763,9 @@ fn arg_name(term: Term) -> Option<String> {
         .map(|text| text.to_string())
 }
 
-fn int(process: &mut Process, value: usize) -> Result<Term, VmError> {
+fn int(process: &mut Process, value: usize) -> Term {
     TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .int_from_i128(value as i128)
-        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
 }
 
 fn list(process: &mut Process, values: &[Term]) -> Result<Term, VmError> {
@@ -1105,12 +1094,10 @@ pub(crate) extern "C" fn flat_size_1(c_p: *mut ProcessHeader, reg: *mut u64, _i:
     };
     process.heap.note_bif_entry();
     let [term] = crate::bif_table::bif_args::<1>(reg);
-    match TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-        .int_from_u64(arinsal_term::flat_size(term) as u64)
-    {
-        Ok(result) => crate::native_hooks::raw(result),
-        Err(_) => crate::natives::bif::bif_system_limit(c_p),
-    }
+    crate::native_hooks::raw(
+        TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+            .int_from_u64(arinsal_term::flat_size(term) as u64),
+    )
 }
 
 /// `erts_debug:same/2`.
@@ -1291,7 +1278,7 @@ fn internal_state_tuple_get(
         if !entry.connected {
             return Err(badarg());
         }
-        return int(process, entry.connection_id as usize).map(Some);
+        return Ok(Some(int(process, entry.connection_id as usize)));
     }
     if let [OwnedTerm::Atom(name), _] = fields.as_slice()
         && name == "native_record_def"
@@ -1440,7 +1427,7 @@ fn internal_state_tuple_get(
                 entry.connected.then_some(entry.connection_id)
             });
             match channel {
-                Some(channel) => int(process, channel as usize).map(Some),
+                Some(channel) => Ok(Some(int(process, channel as usize))),
                 None => Ok(Some(Term::atom(arinsal_term::atoms::UNDEFINED))),
             }
         }
@@ -1474,14 +1461,14 @@ fn internal_state_tuple_get(
             let Some(index) = global_atoms().get(name).map(|atom| atom.0) else {
                 return Ok(None);
             };
-            int(process, index as usize % 2039).map(Some)
+            Ok(Some(int(process, index as usize % 2039)))
         }
         ("binary_info", OwnedTerm::Binary(bytes))
             if selector_value.is_some_and(|term| {
                 term.classify() == arinsal_term::TermKind::Bitstring && bytes.len() > 64
             }) =>
         {
-            let size = int(process, bytes.len())?;
+            let size = int(process, bytes.len());
             let binary_info = tuple(process, &[Term::atom(arinsal_term::atoms::BINARY), size])?;
             tuple(
                 process,
@@ -1506,8 +1493,8 @@ fn internal_state_tuple_get(
             };
             let address = arinsal_term::MagicBin::as_ptr(&owner) as usize;
             let references = owner.refc().saturating_sub(1);
-            let address = int(process, address)?;
-            let references = int(process, references)?;
+            let address = int(process, address);
+            let references = int(process, references);
             tuple(
                 process,
                 &[address, references, Term::atom(arinsal_term::atoms::TRUE)],
@@ -1608,28 +1595,28 @@ fn node_and_dist_references(process: &mut Process) -> Result<Term, VmError> {
         )?;
         let mut categories = Vec::new();
         if ets_count > 0 {
-            let count_term = int(process, ets_count)?;
+            let count_term = int(process, ets_count);
             categories.push(tuple(
                 process,
                 &[Term::atom(arinsal_term::atoms::ETS), count_term],
             )?);
         }
         if binary_count > 0 {
-            let count_term = int(process, binary_count)?;
+            let count_term = int(process, binary_count);
             categories.push(tuple(
                 process,
                 &[Term::atom(arinsal_term::atoms::BINARY), count_term],
             )?);
         }
         if timer_count > 0 {
-            let count_term = int(process, timer_count)?;
+            let count_term = int(process, timer_count);
             categories.push(tuple(
                 process,
                 &[crate::atom_cache::put("timer"), count_term],
             )?);
         }
         let count = ets_count + binary_count + timer_count;
-        let count_term = int(process, count)?;
+        let count_term = int(process, count);
         let categories = list(process, &categories)?;
         let owner_id = tuple(
             process,
@@ -1708,7 +1695,7 @@ fn internal_link_list_from(
         let Some(pid_term) = pid.to_term() else {
             continue;
         };
-        let id = int(process, pid.number() as usize)?;
+        let id = int(process, pid.number() as usize);
         let state = if unlinking {
             crate::atom_cache::put("unlinking")
         } else {
@@ -1883,7 +1870,7 @@ fn internal_monitor_list_from(
         let Some(pid) = pid.to_term() else {
             continue;
         };
-        let reference = crate::signals::reference(process, id)?;
+        let reference = crate::signals::reference(process, id);
         let tag = monitor_extra_term(process, tag.as_ref())?;
         records.push(tuple(
             process,
@@ -1901,7 +1888,7 @@ fn internal_monitor_list_from(
         let Some(pid) = pid.to_term() else {
             continue;
         };
-        let reference = crate::signals::reference(process, *id)?;
+        let reference = crate::signals::reference(process, *id);
         let extra = monitor_extra_term(process, extra.as_ref())?;
         records.push(tuple(
             process,
@@ -1951,7 +1938,7 @@ pub(crate) fn internal_state_get(
         return Ok(result);
     }
     match arg_name(selector).as_deref() {
-        Some("reds_left") => int(process, process.heap.abi.fcalls.max(0) as usize),
+        Some("reds_left") => Ok(int(process, process.heap.abi.fcalls.max(0) as usize)),
         Some("available_internal_state") => Ok(Term::atom(arinsal_term::atoms::TRUE)),
         Some("force_heap_frags" | "hashmap_collision_bonanza") => {
             Ok(Term::atom(arinsal_term::atoms::FALSE))
@@ -2048,15 +2035,15 @@ pub(crate) fn internal_state_get(
             } else {
                 erts_check_stack_recursion_upwards(c, c)
             };
-            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                .int_from_i128(size as i128)
-                .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
+            Ok(
+                TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+                    .int_from_i128(size as i128),
+            )
         }
-        Some("unique_monotonic_integer_state") => {
-            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                .int_from_i128(UNIQUE_MONOTONIC_INTEGER_STATE.load(Ordering::Relaxed) as i128)
-                .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
-        }
+        Some("unique_monotonic_integer_state") => Ok(TermBuilder::new(
+            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
+        )
+        .int_from_i128(UNIQUE_MONOTONIC_INTEGER_STATE.load(Ordering::Relaxed) as i128)),
         Some("persistent_term") => {
             let map = OwnedTerm::Map(vec![(OwnedTerm::atom("table"), OwnedTerm::Int(64))]);
             from_owned(
@@ -2065,11 +2052,10 @@ pub(crate) fn internal_state_get(
             )
             .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
         }
-        Some("min_unique_monotonic_integer" | "min_unique_integer") => {
-            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                .int_from_i128(-576_460_752_303_423_488)
-                .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
-        }
+        Some("min_unique_monotonic_integer" | "min_unique_integer") => Ok(TermBuilder::new(
+            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
+        )
+        .int_from_i128(-576_460_752_303_423_488)),
         // Port of erts/emulator/beam/erl_process.c:5538 (erts_debug_nbalance),
         // OTP-29.1.1.
         Some("nbalance") => {
@@ -2078,9 +2064,10 @@ pub(crate) fn internal_state_get(
                 .as_ref()
                 .and_then(|runtime| runtime.scheduler().ok())
                 .map_or(0, |scheduler| scheduler.balance_checks());
-            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                .int_from_i128(i128::from(checks))
-                .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
+            Ok(
+                TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+                    .int_from_i128(i128::from(checks)),
+            )
         }
         Some("monitoring_nodes") => {
             let Some(runtime) = &process.runtime else {
@@ -2119,7 +2106,7 @@ pub(crate) fn internal_state_get(
             let values = crate::natives::sys::memory_values(process);
             let mut entries = Vec::with_capacity(values.len());
             for (name, value) in values {
-                let value = int(process, value as usize)?;
+                let value = int(process, value as usize);
                 entries.push(tuple(process, &[crate::atom_cache::put(name), value])?);
             }
             list(process, &entries)
@@ -2162,11 +2149,10 @@ pub(crate) fn internal_state_get(
                 .and_then(|runtime| runtime.scheduler().ok())
                 .map(|scheduler| scheduler.test_next_process_id(false, 0));
             match next {
-                Some(next) => {
-                    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                        .int_from_i128(i128::from(next))
-                        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
-                }
+                Some(next) => Ok(TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(
+                    &mut process.heap,
+                ))
+                .int_from_i128(i128::from(next))),
                 None => Ok(Term::atom(arinsal_term::atoms::FALSE)),
             }
         }
@@ -2176,11 +2162,10 @@ pub(crate) fn internal_state_get(
                 .as_ref()
                 .and_then(|runtime| crate::port::test_next_port_id(runtime, false, 0));
             match next {
-                Some(next) => {
-                    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                        .int_from_i128(next as i128)
-                        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
-                }
+                Some(next) => Ok(TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(
+                    &mut process.heap,
+                ))
+                .int_from_i128(next as i128)),
                 None => Ok(Term::atom(arinsal_term::atoms::FALSE)),
             }
         }
@@ -2450,11 +2435,10 @@ pub(crate) fn internal_state_set(
                     .map(i128::from),
             };
             return match result {
-                Some(result) => {
-                    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                        .int_from_i128(result)
-                        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
-                }
+                Some(result) => Ok(TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(
+                    &mut process.heap,
+                ))
+                .int_from_i128(result)),
                 None => Ok(Term::atom(arinsal_term::atoms::FALSE)),
             };
         }
@@ -2500,7 +2484,7 @@ pub(crate) fn internal_state_set(
             // Port of erts_debug_set_internal_state_2 in erts/emulator/beam/erl_bif_info.c:
             // `erts_re_set_loop_limit` owns the process-wide limit used by re_run/re_exec_trap.
             let previous = arinsal_re::set_max_loop_limit(next);
-            return int(process, previous as usize);
+            return Ok(int(process, previous as usize));
         }
         Some("binary_loop_limit" | "unicode_loop_limit") => {
             let (limit, default) = if arg_name(selector).as_deref() == Some("binary_loop_limit") {
@@ -2517,7 +2501,7 @@ pub(crate) fn internal_state_set(
                 value
             };
             let previous = limit.swap(next, Ordering::Relaxed);
-            return int(process, previous as usize);
+            return Ok(int(process, previous as usize));
         }
         Some("gc_state")
             if value == Term::atom(arinsal_term::atoms::TRUE)
@@ -2728,12 +2712,9 @@ pub(crate) fn internal_state_set(
                 arinsal_sched::unique::ordinary_ref_words(process.next_ref()),
             );
             let address = arinsal_term::MagicBin::as_ptr(&owner) as usize;
-            let reference = TermBuilder::new(&mut process.heap)
-                .magic_ref(owner)
-                .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
+            let reference = TermBuilder::new(&mut process.heap).magic_ref(owner);
             let address = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                .int_from_i128(address as i128)
-                .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
+                .int_from_i128(address as i128);
             return tuple(process, &[reference, address]);
         }
         Some("binary") => {

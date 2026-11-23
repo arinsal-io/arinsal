@@ -1,4 +1,5 @@
 //! Module-local BeamAsm code generation for calls, frames, and register moves.
+//! Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp, OTP-29.1.1.
 
 use super::beam_asm::{NUM_REGISTER_BACKED_XREGS, is_register_backed};
 use crate::common::process;
@@ -369,7 +370,8 @@ impl BeamModuleAssemblerCommon for BeamModuleAssembler {
 }
 
 use crate::common::beam_asm_h::{
-    BEAM_ASM_NFUNC_SIZE, BEAM_NATIVE_MIN_FUNC_SZ, FUNC_INFO_BYTES, NIF_STUB_CODE_BYTES,
+    BEAM_ASM_FUNC_PROLOGUE_SIZE, BEAM_ASM_NFUNC_SIZE, BEAM_NATIVE_MIN_FUNC_SZ, FUNC_INFO_BYTES,
+    NIF_STUB_CODE_BYTES,
 };
 
 /// Builds the `ErtsCodeInfo` and `call_nif` code of a NIF stub into `buf`
@@ -1026,11 +1028,6 @@ impl BeamModuleAssembler {
             ));
         };
         let patch = self.code.offset();
-        // erts_asm_bp_set_flag finds the branch one word past the entry (beam_asm.h:234-238).
-        debug_assert!(
-            crate::arm::beam_asm::native_cursor_validation_enabled()
-                || self.entry_offset.map(|entry| entry + 4) == Some(patch)
-        );
         let next = self.code.new_label();
         self.code.b(next)?;
         if fragment != 0 {
@@ -1044,6 +1041,11 @@ impl BeamModuleAssembler {
             })?;
         }
         self.code.bind(next)?;
+        debug_assert_eq!(
+            self.entry_offset
+                .map(|entry| entry + BEAM_ASM_FUNC_PROLOGUE_SIZE),
+            Some(self.code.offset())
+        );
         if self
             .trace_breakpoints
             .insert(function, (patch, next))
@@ -1237,10 +1239,9 @@ impl BeamModuleAssembler {
     }
 
     /// Pushes the BEAM continuation pointer onto the Erlang stack.
-    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:429-433, OTP-29.1.1
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:429-431 (emit_enter_erlang_frame), OTP-29.1.1.
     pub fn emit_enter_frame(&mut self) -> Result<(), ModuleError> {
         self.code.emit(|e| e.str_pre(Gpr::x(30), E, -8))?;
-        crate::emit_validate_native_cursor(&mut self.code)?;
         Ok(())
     }
 
@@ -2651,26 +2652,41 @@ impl BeamModuleAssembler {
         self.flush_dispatch_fragments()?;
         let (words, labels, literal_relocations) =
             self.code.finish_with_labels_and_relocations()?;
+        let code_bytes_len = words.len() * 4;
+        let rodata_offset = (code_bytes_len + 7) & !7;
+        let total_bytes = rodata_offset + self.rodata_words.len() * 8;
+        // The image starts with the module's BeamCodeHeader and line table.
+        let head = crate::common::beam_code::CodeHeaderLayout {
+            num_functions: self.function_count,
+            num_lines: self.line_table.len(),
+            num_names: self.line_files.len(),
+        }
+        .total();
+        let mut memory = CodeMemory::new(head + total_bytes.max(4))?;
+        let code_header = memory.alloc(head + total_bytes.max(4))?;
+        let offset = code_header + head;
+
+        // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:231-254,337-349
+        // (emit_i_breakpoint_trampoline, emit_i_line_breakpoint_trampoline), OTP-29.1.1.
+        // Patch sites address the complete image; branch displacements are text-relative.
         let trace_breakpoints = self
             .trace_breakpoints
             .iter()
-            .filter_map(|(&function, &(offset, next))| {
+            .filter_map(|(&function, &(site, next))| {
                 let next_offset = *labels.get(&next)?;
-                let branch_offset = offset;
-                let delta = i64::try_from(next_offset).ok()? - i64::try_from(branch_offset).ok()?;
+                let delta = i64::try_from(next_offset).ok()? - i64::try_from(site).ok()?;
                 let immediate = u32::try_from(delta / 4).ok()?;
                 let branch = 0x1400_0000 | (immediate & 0x03ff_ffff);
-                Some((function, (offset, branch)))
+                Some((function, (offset + site, branch)))
             })
             .collect::<IdMap<_>>();
         let line_breakpoints = self
             .line_breakpoints
             .iter()
-            .filter_map(|&(line, offset, next)| {
-                let delta =
-                    i64::try_from(*labels.get(&next)?).ok()? - i64::try_from(offset).ok()?;
+            .filter_map(|&(line, site, next)| {
+                let delta = i64::try_from(*labels.get(&next)?).ok()? - i64::try_from(site).ok()?;
                 let immediate = u32::try_from(delta / 4).ok()?;
-                Some((line, offset, 0x1400_0000 | (immediate & 0x03ff_ffff)))
+                Some((line, offset + site, 0x1400_0000 | (immediate & 0x03ff_ffff)))
             })
             .collect::<Vec<_>>();
         // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:952-974 (patchCatches), OTP-29.1.1:
@@ -2684,9 +2700,6 @@ impl BeamModuleAssembler {
                 (*offset, handler_offset)
             })
             .collect::<Vec<_>>();
-        let code_bytes_len = words.len() * 4;
-        let rodata_offset = (code_bytes_len + 7) & !7;
-        let total_bytes = rodata_offset + self.rodata_words.len() * 8;
         let mut bytes = vec![0u8; total_bytes];
         for (chunk, word) in bytes[..code_bytes_len]
             .as_chunks_mut::<4>()
@@ -2704,17 +2717,6 @@ impl BeamModuleAssembler {
         {
             chunk.copy_from_slice(&word.to_le_bytes());
         }
-        // The image starts with the module's `BeamCodeHeader` and line table, as erts' module
-        // assembler embeds them before the code (`Range.start` is the header).
-        let head = crate::common::beam_code::CodeHeaderLayout {
-            num_functions: self.function_count,
-            num_lines: self.line_table.len(),
-            num_names: self.line_files.len(),
-        }
-        .total();
-        let mut memory = CodeMemory::new(head + total_bytes.max(4))?;
-        let code_header = memory.alloc(head + total_bytes.max(4))?;
-        let offset = code_header + head;
         let code_base = memory.ptr_at(offset) as usize;
         for (site, label) in self.code_label_patches {
             let address = code_base + *labels.get(&label).expect("select label is bound");
@@ -2845,6 +2847,29 @@ fn has_lse_at_runtime() -> bool {
 #[cfg(all(test, target_arch = "aarch64"))]
 mod runtime_sync_tests {
     use super::*;
+
+    #[test]
+    fn breakpoint_patch_sites_include_the_code_header() {
+        let mut assembler = BeamModuleAssembler::new();
+        assembler.set_function_count(1);
+        assembler.emit_i_func_label(1).unwrap();
+        assembler.emit_i_func_info(1, 0, 0, 0).unwrap();
+        assembler.emit_i_entry_label(2).unwrap();
+        let entry_in_text = assembler.code.offset();
+        assembler.emit_i_breakpoint_trampoline(0).unwrap();
+        assembler.emit_i_debug_line(7, 0).unwrap();
+        assembler.emit_i_line_breakpoint_trampoline(0).unwrap();
+        let trace_in_text = assembler.trace_breakpoints.get(&1).unwrap().0;
+        let line_in_text = assembler.line_breakpoints[0].1;
+
+        let module = assembler.finalize().unwrap();
+        let text_offset = module.entry_offsets.get(&2).unwrap() - entry_in_text;
+        similar_asserts::assert_eq!(
+            module.trace_breakpoints.get(&1).unwrap().0,
+            text_offset + trace_in_text
+        );
+        similar_asserts::assert_eq!(module.line_breakpoints[0].1, text_offset + line_in_text);
+    }
 
     extern "C" fn update_runtime_state(header: *mut crate::ProcessHeader, registers: *mut u64) {
         crate::rt::process_header_mut(header, |header| {

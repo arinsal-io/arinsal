@@ -326,9 +326,9 @@ pub(crate) fn erl_create_process(
     } else if so.monitor.is_some() || so.r#async {
         let id = parent.next_ref();
         monitor_id = Some(id);
-        crate::signals::reference(parent, id)?
+        crate::signals::reference(parent, id)
     } else if crate::seq_trace::has_token(parent) {
-        crate::signals::reference(parent, parent.next_ref())?
+        crate::signals::reference(parent, parent.next_ref())
     } else {
         Term::NIL
     };

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 fn main() {
     let mut heap = VecHeap::new();
-    let mut map = from_pairs(&[], &mut heap).expect("empty map allocation");
+    let mut map = from_pairs(&[], &mut heap);
     let put_start = Instant::now();
     for key in 0..100_000_i64 {
         let key = Term::small(key).expect("small integer key");

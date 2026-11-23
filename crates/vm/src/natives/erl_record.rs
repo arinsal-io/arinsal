@@ -49,7 +49,7 @@ fn ret(c_p: *mut ProcessHeader, result: Result<Term, Fail>) -> u64 {
 }
 
 fn field_id(process: &mut Process, module: Atom, name: Atom, key: Term) -> Result<Term, Fail> {
-    let mut heap = HeapReservation::new(&mut process.heap, 6).map_err(|_| Fail::SystemLimit)?;
+    let mut heap = HeapReservation::new(&mut process.heap, 6);
     let record_id = TermBuilder::new(&mut heap)
         .tuple(&[Term::atom(module), Term::atom(name)])
         .map_err(|_| Fail::SystemLimit)?;
@@ -305,7 +305,7 @@ fn definition(process: &mut Process, module: Atom, name: Atom) -> Result<Term, F
     if order.len() != keys.len() || defaults.len() != keys.len() {
         return Err(Fail::Badarg);
     }
-    let mut heap = HeapReservation::new(&mut process.heap, 0).map_err(|_| Fail::SystemLimit)?;
+    let mut heap = HeapReservation::new(&mut process.heap, 0);
     let mut fields = Vec::with_capacity(order.len());
     for slot in &order {
         let sorted =

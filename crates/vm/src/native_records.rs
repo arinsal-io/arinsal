@@ -160,9 +160,7 @@ fn create_record(
     if let Some(field) = missing {
         return Err(Failure::NoValue(definition.module, definition.name, field));
     }
-    TermBuilder::new(&mut process.heap)
-        .native_record_instance(definition_term, &values)
-        .map_err(|_| Failure::SystemLimit)
+    Ok(TermBuilder::new(&mut process.heap).native_record_instance(definition_term, &values))
 }
 
 fn update_record(
@@ -201,9 +199,7 @@ fn update_record(
         let field = field.as_atom().unwrap_or(definition.name);
         return Err(Failure::BadField(definition.module, definition.name, field));
     }
-    TermBuilder::new(&mut process.heap)
-        .native_record_instance(snapshot.definition, &values)
-        .map_err(|_| Failure::SystemLimit)
+    Ok(TermBuilder::new(&mut process.heap).native_record_instance(snapshot.definition, &values))
 }
 
 /// Port of the x86 `GetSource` operands in erl_record.c's native record helpers.

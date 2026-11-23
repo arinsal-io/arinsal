@@ -517,10 +517,7 @@ pub(crate) fn export_lambda_entry(entry: Arc<ExportEntry>) -> Term {
     }
     // erts_global_literal_allocate cannot fail: an out-of-memory allocator aborts the node
     // (erts_alloc_enomem).
-    let lambda = literals
-        .builder()
-        .export_fun_in_heap(entry.as_ref())
-        .expect("global literal allocation (erts_alloc_enomem aborts)");
+    let lambda = literals.builder().export_fun_in_heap(entry.as_ref());
     entry.lambda.store(lambda.0, Ordering::Release);
     lambda
 }

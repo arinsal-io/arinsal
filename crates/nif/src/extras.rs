@@ -46,9 +46,7 @@ pub extern "C" fn enif_make_monitor_term(e: *mut ErlNifEnv, m: *const [u8; 32]) 
     let id = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
     // SAFETY: The NIF caller or VM hook retains this storage for the callback.
     let env = deref_mut(e);
-    TermBuilder::new(&mut env.heap)
-        .local_ref(arinsal_sched::unique::ordinary_ref_words(id))
-        .unwrap_or_else(|_| terms::enif_make_badarg(e))
+    TermBuilder::new(&mut env.heap).local_ref(arinsal_sched::unique::ordinary_ref_words(id))
 }
 
 #[unsafe(no_mangle)]
@@ -211,15 +209,11 @@ pub extern "C" fn enif_make_unique_integer(e: *mut ErlNifEnv, properties: c_int)
             arinsal_sched::unique::next_unique_monotonic()
         };
         let env = deref_mut(e);
-        return TermBuilder::new(&mut env.heap)
-            .int_from_i128(value)
-            .unwrap_or_else(|_| terms::enif_make_badarg(e));
+        return TermBuilder::new(&mut env.heap).int_from_i128(value);
     }
     let value = arinsal_sched::unique::next_unique_integer(positive);
     let env = deref_mut(e);
-    TermBuilder::new(&mut env.heap)
-        .int_from_i128(value)
-        .unwrap_or_else(|_| terms::enif_make_badarg(e))
+    TermBuilder::new(&mut env.heap).int_from_i128(value)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_getenv(key: *const c_char, value: *mut c_char, size: *mut usize) -> c_int {

@@ -186,14 +186,7 @@ fn run(
                             arinsal_sched::unique::next_ref_words(),
                         );
                         crate::bif_traps::vbump_all_reds(process);
-                        match TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-                            .magic_ref(state)
-                        {
-                            Ok(restart) => restart,
-                            Err(_) => {
-                                return bif_system_limit(c_p);
-                            }
-                        }
+                        TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).magic_ref(state)
                     };
                     let trap =
                         ExportTrap::new(re_run_trap_export(), vec![args[0], args[1], restart]);

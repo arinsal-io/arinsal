@@ -79,7 +79,6 @@ mod native_records;
 mod natives;
 pub use bif_table::has_function as bif_table_has_function;
 pub use native_bridge::install_crash_dump;
-pub use natives::implemented_natives;
 
 /// Retain the emulator's NIF C ABI exports for dynamic NIF symbol resolution.
 pub fn ensure_nif_exports() {
@@ -269,7 +268,7 @@ pub struct Stats {
 pub struct EvalResult {
     /// Returned Erlang term.
     pub term: Term,
-    /// Execution counters.
+    /// Execution counters for direct evaluations. Scheduled calls report only heap size here.
     pub stats: Stats,
     _process: Process,
 }

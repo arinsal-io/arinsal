@@ -337,12 +337,8 @@ fn ptab_list(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, processes: bool) ->
         return crate::native_hooks::raw(accumulator);
     }
 
-    let magic_ref = match TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .magic_ref(MagicBin::clone(&state))
-    {
-        Ok(magic_ref) => magic_ref,
-        Err(_) => return fail(c_p, TermError::SystemLimit),
-    };
+    let magic_ref = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+        .magic_ref(MagicBin::clone(&state));
     crate::bif_traps::vbump_all_reds(process);
     set_bif_arg(reg, 0, accumulator);
     let trap = ExportTrap::new(ptab_list_continue_export(), vec![accumulator, magic_ref]);

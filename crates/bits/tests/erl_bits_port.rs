@@ -274,7 +274,7 @@ fn utf8_16_32_roundtrip_vs_erl() {
 fn float_16_32_64_vs_erl() {
     let Some(reference) = erl() else { return };
     let mut heap = VecHeap::new();
-    let value = TermBuilder::new(&mut heap).float(-13.375).unwrap();
+    let value = TermBuilder::new(&mut heap).float(-13.375);
     for bits in [16usize, 32, 64] {
         for little in [false, true] {
             let endian = if little { "little" } else { "big" };

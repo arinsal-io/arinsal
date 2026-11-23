@@ -176,7 +176,7 @@ fn yielding_merge_matches_unbounded_merge() {
     let mut yields = 0;
     let merged = loop {
         let mut reds = 50;
-        if let Some(map) = hashmap_merge(&mut ctx, &mut reds, &mut heap).unwrap() {
+        if let Some(map) = hashmap_merge(&mut ctx, &mut reds, &mut heap) {
             break map;
         }
         yields += 1;
@@ -205,27 +205,34 @@ fn merge_reuses_shared_hamt_subtrees_like_erts() {
 type Attempt<'a> = dyn Fn(&mut ProcessHeap) -> Result<Term, MapError> + 'a;
 
 #[test]
-fn finite_heap_returns_allocation_error_without_replaying_construction() {
+fn small_young_heap_spills_map_results_into_heap_fragments() {
     arinsal_term::init_global_literals();
     let mut heap = VecHeap::new();
     let left = int_map(&mut heap, 1..=200, 0);
     let right = int_map(&mut heap, 150..=400, 3);
     let flat_left = int_map(&mut heap, 1..=20, 0);
     let pairs: Vec<_> = (1..=300).map(|k| (small(k % 250), small(k))).collect();
-    let keys: Vec<_> = (1..=300).map(small).collect();
+    let keys: Vec<_> = (1..=300).map(|k| small(k % 250)).collect();
     // Two hashmaps merge through `hashmap_merge`, which allocates with HAllocX (erl_map.c): on a
     // full process heap it spills into a heap fragment instead of failing.
     let mut tiny = ProcessHeap::with_words(16);
     let merged = merge(left, right, &mut tiny).expect("hashmap merge spills to a heap fragment");
+    assert!(tiny.fragment_count() > 0);
     assert_eq!(arinsal_maps::to_list(merged).unwrap().len(), 400);
-    let attempts: [&Attempt<'_>; 3] = [
-        &|h| merge(flat_left, right, h),
-        &|h| from_list(&pairs, h),
-        &|h| from_keys(&keys, small(0), h),
+    let attempts: [(&Attempt<'_>, usize, &str); 3] = [
+        (&|h| merge(flat_left, right, h), 271, "merge"),
+        (&|h| from_list(&pairs, h), 250, "from_list"),
+        (&|h| from_keys(&keys, small(0), h), 250, "from_keys"),
     ];
-    for attempt in attempts {
+    for (attempt, expected_len, operation) in attempts {
         let mut tiny = ProcessHeap::with_words(16);
-        assert!(matches!(attempt(&mut tiny), Err(MapError::Allocation)));
+        let result = attempt(&mut tiny).expect("HAlloc spills a small young heap into a fragment");
+        assert!(tiny.fragment_count() > 0);
+        assert_eq!(
+            arinsal_maps::to_list(result).unwrap().len(),
+            expected_len,
+            "{operation}"
+        );
     }
 }
 

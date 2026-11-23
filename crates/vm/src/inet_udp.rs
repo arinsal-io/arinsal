@@ -1796,14 +1796,13 @@ fn emit(sock: &Sock, out: Out) {
             } else {
                 Some(Term::atom(arinsal_term::atoms::OK))
             };
-            let tag = TermBuilder::new(&mut heap).local_ref(*ids).ok();
-            match (status, tag) {
-                (Some(status), Some(tag)) => TermBuilder::new(&mut heap)
+            let tag = TermBuilder::new(&mut heap).local_ref(*ids);
+            status.and_then(|status| {
+                TermBuilder::new(&mut heap)
                     .tuple(&[crate::inet_drv::am().inet_reply, port, status, tag])
                     .ok()
-                    .map(|term| (*caller, term)),
-                _ => None,
-            }
+                    .map(|term| (*caller, term))
+            })
         }
         Out::Udp {
             owner,
@@ -1951,9 +1950,7 @@ fn byte_term(heap: &mut ProcessHeap, bytes: &[u8], binary: bool, hsz: usize) -> 
     }
     let mut tail = builder.binary(&bytes[hsz..]).ok()?;
     for byte in bytes[..hsz].iter().rev() {
-        tail = builder
-            .cons(Term::small(i64::from(*byte)).unwrap(), tail)
-            .ok()?;
+        tail = builder.cons(Term::small(i64::from(*byte)).unwrap(), tail);
     }
     Some(tail)
 }

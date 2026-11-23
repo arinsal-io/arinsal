@@ -259,12 +259,7 @@ fn trap_list(
                 arinsal_sched::unique::next_ref_words(),
             );
             let mut heap = ProcessHeapHandle(&mut process.heap);
-            match TermBuilder::new(&mut heap).magic_ref(owner) {
-                Ok(mref) => mref,
-                Err(_) => {
-                    return crate::natives::bif::bif_system_limit(c_p);
-                }
-            }
+            TermBuilder::new(&mut heap).magic_ref(owner)
         }
     };
     process.set_gc_enabled(false);
@@ -576,16 +571,14 @@ pub(crate) fn new_free_state(
     process: &mut Process,
     deleting: arinsal_ets::DeletingTable,
     garbage: arinsal_ets::Garbage,
-) -> Result<Term, VmError> {
+) -> Term {
     let owner = MagicBin::with_erts_payload_size_and_refn(
         TrapContext::new(Some((deleting, garbage))),
         ERTS_FREE_STATE_SIZE,
         arinsal_sched::unique::next_ref_words(),
     );
     let mut heap = ProcessHeapHandle(&mut process.heap);
-    TermBuilder::new(&mut heap)
-        .magic_ref(owner)
-        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
+    TermBuilder::new(&mut heap).magic_ref(owner)
 }
 
 const ERTS_FREE_STATE_SIZE: usize = 64;
@@ -682,10 +675,7 @@ pub(crate) extern "C" fn ets_reverse_3(c_p: *mut ProcessHeader, reg: *mut u64, i
             ));
             return crate::natives::bif::bif_ret(c_p, i, Err(trap));
         }
-        let Ok(cell) = TermBuilder::new(&mut heap).cons(head, result) else {
-            return crate::natives::bif::bif_system_limit(c_p);
-        };
-        result = cell;
+        result = TermBuilder::new(&mut heap).cons(head, result);
         list = tail;
     }
     if list != Term::NIL {

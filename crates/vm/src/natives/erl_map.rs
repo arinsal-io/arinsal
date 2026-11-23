@@ -283,18 +283,14 @@ fn create_state_mref<T: arinsal_term::MagicPayload>(
     process: &mut crate::Process,
     state: T,
     c_payload_size: usize,
-) -> Result<Term, VmError> {
+) -> Term {
     let state: MagicBin = MagicBin::with_erts_payload_size_and_refn(
         state,
         c_payload_size,
         arinsal_sched::unique::next_ref_words(),
     );
     let mut heap = ProcessHeapHandle(&mut process.heap);
-    TermBuilder::new(&mut heap).magic_ref(state).map_err(|_| {
-        VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-            atoms::SYSTEM_LIMIT,
-        )))
-    })
+    TermBuilder::new(&mut heap).magic_ref(state)
 }
 
 /// `erts_ycf_trap_driver` over `maps_from_list_1_helper` / `maps_from_keys_2_helper`.
@@ -387,14 +383,11 @@ fn build_first_trap(
     arity: usize,
     walk: MapBuildWalk,
 ) -> u64 {
-    let state_mref = match create_state_mref::<BuildState>(
+    let state_mref = create_state_mref::<BuildState>(
         process,
         TrapContext::new(Some(walk)),
         ERTS_YCF_TRAP_HOLDER_SIZE,
-    ) {
-        Ok(state_mref) => state_mref,
-        Err(error) => return bif_ret(c_p, i, Err(error)),
-    };
+    );
     process.set_gc_enabled(false);
     ycf_trap(c_p, reg, i, bif_number, arity, state_mref)
 }
@@ -474,14 +467,11 @@ fn projection_hashmap(
     if done {
         return crate::native_hooks::raw(walk.finish());
     }
-    let state_mref = match create_state_mref::<ProjectionState>(
+    let state_mref = create_state_mref::<ProjectionState>(
         process,
         TrapContext::new(Some(walk)),
         ERTS_YCF_TRAP_HOLDER_SIZE,
-    ) {
-        Ok(state_mref) => state_mref,
-        Err(error) => return bif_ret(c_p, i, Err(error)),
-    };
+    );
     process.set_gc_enabled(false);
     ycf_trap(c_p, reg, i, bif_number, 1, state_mref)
 }
@@ -665,7 +655,7 @@ fn hashmap_merge(
         arinsal_maps::hashmap_merge(&mut merge, &mut reds, &mut heap)
     };
     match merged {
-        Ok(Some(value)) => {
+        Some(value) => {
             if trap_bin.is_some() {
                 // erts_set_gc_state(p, 1)
                 process.set_gc_enabled(true);
@@ -673,7 +663,7 @@ fn hashmap_merge(
             ycf_bump_reds(process, initial_reds as i64, reds as i64, factor as i64);
             crate::native_hooks::raw(value)
         }
-        Ok(None) => {
+        None => {
             let state_mref = match trap_bin {
                 Some(state_mref) => {
                     let _ = state_mref.with_magic_payload_mut::<MergeState, _>(|state| {
@@ -687,13 +677,8 @@ fn hashmap_merge(
                         TrapContext::new(Some(merge)),
                         ERTS_HASHMAP_MERGE_CONTEXT_SIZE,
                     );
-                    match created {
-                        Ok(state_mref) => {
-                            process.set_gc_enabled(false);
-                            state_mref
-                        }
-                        Err(error) => return bif_ret(c_p, i, Err(error)),
-                    }
+                    process.set_gc_enabled(false);
+                    created
                 }
             };
             // BUMP_ALL_REDS(p); BIF_TRAP1(&hashmap_merge_trap_export, p, ctx->trap_bin)
@@ -702,7 +687,6 @@ fn hashmap_merge(
                 crate::natives::erl_bif_lists::bif_trap(maps_merge_trap_export(), vec![state_mref]);
             bif_ret(c_p, i, Err(trap))
         }
-        Err(_) => bif_system_limit(c_p),
     }
 }
 
@@ -720,10 +704,9 @@ pub(crate) extern "C" fn maps_find_2(c_p: *mut ProcessHeader, reg: *mut u64, _i:
     match arinsal_maps::get(map, key) {
         Ok(Some(value)) => {
             let mut heap = ProcessHeapHandle(&mut process.heap);
-            match TermBuilder::new(&mut heap).tuple2(Term::atom(atoms::OK), value) {
-                Ok(res) => crate::native_hooks::raw(res),
-                Err(_) => bif_system_limit(c_p),
-            }
+            crate::native_hooks::raw(
+                TermBuilder::new(&mut heap).tuple2(Term::atom(atoms::OK), value),
+            )
         }
         Ok(None) => crate::native_hooks::raw(Term::atom(atoms::ERROR)),
         Err(_) => bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map),
@@ -845,12 +828,10 @@ pub(crate) extern "C" fn maps_take_2(c_p: *mut ProcessHeader, reg: *mut u64, _i:
     process.heap.note_bif_entry();
     let [key, map] = crate::bif_table::bif_args::<2>(reg);
     let mut heap = ProcessHeapHandle(&mut process.heap);
-    let result = arinsal_maps::take(map, key, &mut heap).and_then(|taken| match taken {
-        Some((value, rest)) => TermBuilder::new(&mut heap)
-            .tuple2(value, rest)
-            .map(Some)
-            .map_err(|_| arinsal_maps::MapError::Allocation),
-        None => Ok(None),
+    let taken = arinsal_maps::take(map, key, &mut heap);
+    let result = taken.map(|taken| {
+        let mut builder = TermBuilder::new(&mut heap);
+        taken.map(|(value, rest)| builder.tuple2(value, rest))
     });
     match result {
         Ok(Some(res)) => crate::native_hooks::raw(res),
@@ -972,7 +953,7 @@ fn hashmap_info(process: &mut crate::Process, node: Term) -> Result<Term, ()> {
     let mut uint_tuple = |values: &[usize]| -> Result<Term, ()> {
         let mut terms = Vec::with_capacity(values.len());
         for value in values {
-            terms.push(builder.int_from_u64(*value as u64).map_err(|_| ())?);
+            terms.push(builder.int_from_u64(*value as u64));
         }
         builder.tuple(&terms).map_err(|_| ())
     };
@@ -986,22 +967,22 @@ fn hashmap_info(process: &mut crate::Process, node: Term) -> Result<Term, ()> {
     ];
     let mut result = Term::NIL;
     for (name, count, info) in entries {
-        let count_term = builder.int_from_u64(count as u64).map_err(|_| ())?;
+        let count_term = builder.int_from_u64(count as u64);
         let item = builder
             .tuple(&[crate::atom_cache::put(name), count_term, info])
             .map_err(|_| ())?;
-        result = builder.cons(item, result).map_err(|_| ())?;
+        result = builder.cons(item, result);
     }
-    let arrays_count = builder.int_from_u64(narray as u64).map_err(|_| ())?;
+    let arrays_count = builder.int_from_u64(narray as u64);
     let arrays_item = builder
         .tuple(&[crate::atom_cache::put("arrays"), arrays_count, Term::NIL])
         .map_err(|_| ())?;
-    result = builder.cons(arrays_item, result).map_err(|_| ())?;
-    let depth_count = builder.int_from_u64(max_depth as u64).map_err(|_| ())?;
+    result = builder.cons(arrays_item, result);
+    let depth_count = builder.int_from_u64(max_depth as u64);
     let depth_item = builder
         .tuple(&[crate::atom_cache::put("depth"), depth_count])
         .map_err(|_| ())?;
-    builder.cons(depth_item, result).map_err(|_| ())
+    Ok(builder.cons(depth_item, result))
 }
 
 /// `erts_internal:map_to_tuple_keys/1`.
@@ -1112,10 +1093,7 @@ pub(crate) extern "C" fn erts_internal_map_hashmap_children_1(
     let mut builder = TermBuilder::new(&mut heap);
     let mut result = Term::NIL;
     for child in children {
-        match builder.cons(child, result) {
-            Ok(list) => result = list,
-            Err(_) => return bif_system_limit(c_p),
-        }
+        result = builder.cons(child, result);
     }
     crate::native_hooks::raw(result)
 }

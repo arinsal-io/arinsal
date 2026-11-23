@@ -176,12 +176,8 @@ impl Process {
         let Some(size) = Term::small(size as i64) else {
             return;
         };
-        let Ok(tuple) = builder.tuple2(crate::atom_cache::put("wordsize"), size) else {
-            return;
-        };
-        let Ok(info) = builder.cons(tuple, msg) else {
-            return;
-        };
+        let tuple = builder.tuple2(crate::atom_cache::put("wordsize"), size);
+        let info = builder.cons(tuple, msg);
         crate::trace::emit_process(self, pid, crate::trace::GC, tag, &[info]);
     }
 

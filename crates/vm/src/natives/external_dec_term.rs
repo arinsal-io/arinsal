@@ -262,9 +262,7 @@ fn dec_pid<H: HeapAlloc + ?Sized>(
     if dec_is_this_node(flags, sysname, cre) {
         Term::pid(num, ser).ok_or(TermError::BadArg)
     } else {
-        TermBuilder::new(fac)
-            .external_pid(Node::new(sysname.0, cre), num, ser)
-            .map_err(map_term_build_error)
+        Ok(TermBuilder::new(fac).external_pid(Node::new(sysname.0, cre), num, ser))
     }
 }
 
@@ -342,12 +340,7 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
                 }
                 value
             };
-            objp.store(
-                TermBuilder::new(&mut *fac)
-                    .float(value)
-                    .map_err(map_term_build_error)?
-                    .word(),
-            );
+            objp.store(TermBuilder::new(&mut *fac).float(value).word());
         }
         103 | 88 => {
             objp.store(Term::NIL.word());
@@ -372,7 +365,6 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
             objp.store(
                 TermBuilder::new(&mut *fac)
                     .export_fun_by_mfa(module, name, arity)
-                    .map_err(map_term_build_error)?
                     .word(),
             );
         }
@@ -813,7 +805,6 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                     &mut *fac,
                     &mut random,
                 )
-                .map_err(map_term_build_error)?
                 .ok_or(TermError::BadArg)?;
                 objp.store(built.word());
             }
@@ -893,9 +884,7 @@ fn dec_port_or_ref<H: HeapAlloc + ?Sized>(
         return if dec_is_this_node(flags, sysname, cre) {
             Term::port(num).ok_or(TermError::BadArg)
         } else {
-            TermBuilder::new(fac)
-                .external_port(Node::new(sysname.0, cre), num)
-                .map_err(map_term_build_error)
+            Ok(TermBuilder::new(fac).external_port(Node::new(sysname.0, cre), num))
         };
     }
     let (sysname, cre, ref_words, r0) = match tag {
@@ -961,12 +950,8 @@ fn dec_port_or_ref<H: HeapAlloc + ?Sized>(
             .then(|| arinsal_term::MagicBin::lookup_saved_numbers(local_ids))
             .flatten();
         match saved {
-            Some(owner) => TermBuilder::new(fac)
-                .magic_ref(owner)
-                .map_err(map_term_build_error),
-            None => TermBuilder::new(fac)
-                .local_ref(local_ids)
-                .map_err(map_term_build_error),
+            Some(owner) => Ok(TermBuilder::new(fac).magic_ref(owner)),
+            None => Ok(TermBuilder::new(fac).local_ref(local_ids)),
         }
     }
 }

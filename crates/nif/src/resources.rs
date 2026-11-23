@@ -261,10 +261,7 @@ pub fn resource_stop(reference: Term, event: i32, direct: bool) -> bool {
 /// Build the term for a live resource in the private heap used by `enif_select`.
 // Port of erts/emulator/sys/common/erl_check_io.c (prepare_select_msg), OTP-29.1.1.
 pub fn resource_term(data: *mut c_void, heap: &mut arinsal_term::VecHeap) -> Option<Term> {
-    crate::raw::with_resource(data, |bin| {
-        TermBuilder::new(heap).magic_ref(bin.clone()).ok()
-    })
-    .flatten()
+    crate::raw::with_resource(data, |bin| TermBuilder::new(heap).magic_ref(bin.clone()))
 }
 /// `Module:Name` of the type of the resource at `data`.
 pub fn resource_type_name(data: usize) -> String {
@@ -559,9 +556,7 @@ pub extern "C" fn enif_make_resource(e: *mut ErlNifEnv, data: *mut c_void) -> Te
     };
     // SAFETY: the host passes a live environment to this callback.
     let env = deref_mut(e);
-    TermBuilder::new(&mut env.heap)
-        .magic_ref(bin)
-        .unwrap_or_else(|_| terms::enif_make_badarg(e))
+    TermBuilder::new(&mut env.heap).magic_ref(bin)
 }
 /// Port of erts/emulator/beam/erl_nif.c (enif_get_resource): the destructor and the type
 /// identify the resource.

@@ -53,9 +53,7 @@ fn filename_term(process: &mut crate::Process, bytes: &[u8]) -> Result<Term, VmE
     for ch in text.chars().rev() {
         let code = Term::small(i64::from(ch as u32)).ok_or_else(super::bif::badarg)?;
         let mut heap = crate::ProcessHeapHandle(&mut process.heap);
-        tail = TermBuilder::new(&mut heap)
-            .cons(code, tail)
-            .map_err(|_| super::bif::badarg())?;
+        tail = TermBuilder::new(&mut heap).cons(code, tail);
     }
     Ok(tail)
 }
@@ -79,14 +77,8 @@ pub(crate) extern "C" fn env_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) 
             Err(error) => return super::bif::bif_ret(c_p, i, Err(error)),
         };
         let mut heap = crate::ProcessHeapHandle(&mut process.heap);
-        let pair = match TermBuilder::new(&mut heap).tuple(&[key, value]) {
-            Ok(term) => term,
-            Err(_) => return super::bif::bif_badarg(c_p),
-        };
-        result = match TermBuilder::new(&mut heap).cons(pair, result) {
-            Ok(term) => term,
-            Err(_) => return super::bif::bif_badarg(c_p),
-        };
+        let pair = TermBuilder::new(&mut heap).tuple2(key, value);
+        result = TermBuilder::new(&mut heap).cons(pair, result);
     }
     crate::native_hooks::raw(result)
 }

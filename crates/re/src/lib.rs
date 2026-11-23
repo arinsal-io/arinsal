@@ -908,9 +908,7 @@ fn compiled_magic_term(
         small_term(captures)?,
         small_term(i64::from(unicode))?,
         small_term(i64::from(matches!(newline, 3..=5)))?,
-        TermBuilder::new(heap)
-            .magic_ref(owner)
-            .map_err(|_| TermError::SystemLimit)?,
+        TermBuilder::new(heap).magic_ref(owner),
     ];
     let compiled = TermBuilder::new(heap)
         .tuple(&fields)
@@ -968,13 +966,11 @@ fn magic_compile_result(heap: &mut ProcessHeapHandle<'_>, result: Term) -> Resul
         .map(|item| from_owned(item, heap).map_err(|_| TermError::SystemLimit))
         .collect::<Result<Vec<_>, _>>()?;
     // Port of erts/emulator/beam/erl_bif_re.c (struct regex_magic_indirect): one code pointer.
-    let reference = TermBuilder::new(heap)
-        .magic_ref(MagicBin::with_erts_payload_size_and_refn(
-            RegexHandle(code.into_raw()),
-            8,
-            arinsal_sched::unique::next_ref_words(),
-        ))
-        .map_err(|_| TermError::SystemLimit)?;
+    let reference = TermBuilder::new(heap).magic_ref(MagicBin::with_erts_payload_size_and_refn(
+        RegexHandle(code.into_raw()),
+        8,
+        arinsal_sched::unique::next_ref_words(),
+    ));
     terms.push(reference);
     let compiled = TermBuilder::new(heap)
         .tuple(&terms)

@@ -34,9 +34,7 @@ fn unsigned(value: usize) -> OwnedTerm {
         int(value as i64)
     } else {
         let mut heap = VecHeap::new();
-        let term = arinsal_term::TermBuilder::new(&mut heap)
-            .int_from_i128(value as i128)
-            .unwrap();
+        let term = arinsal_term::TermBuilder::new(&mut heap).int_from_i128(value as i128);
         to_owned(term).unwrap()
     }
 }
@@ -1934,9 +1932,7 @@ fn concurrent_catree_writers_and_loose_numeric_keys() {
     }
     assert_eq!(table.read().len(), per_worker * 4);
     let mut heap = VecHeap::new();
-    let numeric_key = arinsal_term::TermBuilder::new(&mut heap)
-        .float(42.0)
-        .unwrap();
+    let numeric_key = arinsal_term::TermBuilder::new(&mut heap).float(42.0);
     let numeric_object = arinsal_term::TermBuilder::new(&mut heap)
         .tuple(&[numeric_key, Term::small(99).unwrap()])
         .unwrap();
@@ -2294,9 +2290,8 @@ fn fixed_info_uses_vm_time_and_per_process_counts() {
             Term::small(485075).unwrap(),
         ])
         .unwrap();
-    let monotonic_time = arinsal_term::TermBuilder::new(&mut input)
-        .int_from_i128(-576460751842834667)
-        .unwrap();
+    let monotonic_time =
+        arinsal_term::TermBuilder::new(&mut input).int_from_i128(-576460751842834667);
     table
         .safe_fixtable_for_at(
             owner,

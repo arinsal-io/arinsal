@@ -83,7 +83,7 @@ fn float_conversion_boundaries() {
         arith::fdiv(n, small(2), &mut heap),
         Err(ArithError::Badarith)
     );
-    let negative_zero = TermBuilder::new(&mut heap).float(-0.0).unwrap();
+    let negative_zero = TermBuilder::new(&mut heap).float(-0.0);
     let abs = arith::abs(negative_zero, &mut heap).unwrap();
     assert_eq!(format!("{:?}", to_owned(abs).unwrap()), "Float(0.0)");
 }
@@ -93,7 +93,7 @@ fn mixed_float_arithmetic_converts_integer_zero_like_otp() {
     let mut heap = VecHeap::new();
     let zero = small(0);
     let one = small(1);
-    let negative_one = TermBuilder::new(&mut heap).float(-1.0).unwrap();
+    let negative_one = TermBuilder::new(&mut heap).float(-1.0);
 
     let quotient = arith::fdiv(zero, one, &mut heap).unwrap();
     assert!(matches!(

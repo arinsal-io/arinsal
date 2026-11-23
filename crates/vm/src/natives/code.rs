@@ -1051,11 +1051,7 @@ fn prepare(vm: &Vm, process: &mut Process, args: &[Term]) -> Result<Term, VmErro
         LOADER_STATE_MAGIC_ORIG_SIZE,
         refn,
     ));
-    result.map_err(|_| {
-        VmError::Trap(exceptions::Trap::error(Term::atom(
-            arinsal_term::atoms::SYSTEM_LIMIT,
-        )))
-    })
+    Ok(result)
 }
 
 // Port of erts/emulator/beam/beam_load.c:372-414 (beam_load_report_error), OTP-29.1.1.

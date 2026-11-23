@@ -322,8 +322,7 @@ fn hamt_next(
     let words_per_elem = if list_mode { 5 } else { 4 };
     let orig_elems = elems;
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    let mut region =
-        HeapReservation::new(&mut heap, words_per_elem * elems).map_err(|_| system_limit())?;
+    let mut region = HeapReservation::new(&mut heap, words_per_elem * elems);
     let mut chain = Tuple3Chain::new();
     let mut res = acc;
     let enc = |idx: usize| {
@@ -342,9 +341,7 @@ fn hamt_next(
         };
         if at_start && elems < cur.sz && cur.is_collision() {
             elems = cur.sz;
-            region
-                .regrow(words_per_elem * elems)
-                .map_err(|_| system_limit())?;
+            region.regrow(words_per_elem * elems);
         }
         if list_mode {
             let mut sidx = idx as isize;
@@ -354,8 +351,7 @@ fn hamt_next(
                     break;
                 }
                 let (key, value) = leaf_pair(word);
-                res = arinsal_maps::cons_pair(&mut region, key, value, res)
-                    .map_err(|_| system_limit())?;
+                res = arinsal_maps::cons_pair(&mut region, key, value, res);
                 elems -= 1;
                 sidx -= 1;
             }
@@ -458,14 +454,14 @@ fn hamt_next(
             big[slot] = path_word;
             builder.pos_bignum_from_digits(&big[slot..big_len])
         } else {
-            builder.int_from_u64(path_word)
+            Ok(builder.int_from_u64(path_word))
         }
         .map_err(|_| system_limit())?;
         if list_mode {
-            res = builder.cons(map, res).map_err(|_| system_limit())?;
-            builder.cons(path, res).map_err(|_| system_limit())?
+            res = builder.cons(map, res);
+            builder.cons(path, res)
         } else {
-            let next = builder.cons(path, map).map_err(|_| system_limit())?;
+            let next = builder.cons(path, map);
             chain.finish(next)
         }
     } else if list_mode {
@@ -509,7 +505,7 @@ fn ordered_next(
     let orig_elems = (fcalls / ORDERED_ITER_FACTOR).max(1) as usize;
     let mut elems = orig_elems;
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    let mut region = HeapReservation::new(&mut heap, 4 * elems + 2).map_err(|_| system_limit())?;
+    let mut region = HeapReservation::new(&mut heap, 4 * elems + 2);
     let mut builder = TermBuilder::new(&mut region);
     let mut chain = Tuple3Chain::new();
     while elems > 0 {
@@ -526,7 +522,7 @@ fn ordered_next(
         elems -= 1;
     }
     let (result, fcalls) = if path.classify() == TermKind::List {
-        let next = builder.cons(path, map.term()).map_err(|_| system_limit())?;
+        let next = builder.cons(path, map.term());
         (chain.finish(next), 0)
     } else if path == Term::NIL {
         (

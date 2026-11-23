@@ -889,16 +889,14 @@ fn erts_build_mfa_item(
         Term::small(fi.mfa().arity as i64)
             .ok_or_else(|| VmError::Unsupported("function arity".into()))?
     };
-    TermBuilder::new(heap)
-        .cons_mfa_frame(
-            crate::native_hooks::from_raw(fi.mfa().module),
-            crate::native_hooks::from_raw(fi.mfa().function),
-            arity_or_args,
-            location,
-            location_tail,
-            stack_tail,
-        )
-        .map_err(|error| VmError::Unsupported(format!("stack frame {error:?}")))
+    Ok(TermBuilder::new(heap).cons_mfa_frame(
+        crate::native_hooks::from_raw(fi.mfa().module),
+        crate::native_hooks::from_raw(fi.mfa().function),
+        arity_or_args,
+        location,
+        location_tail,
+        stack_tail,
+    ))
 }
 
 /// Port of erts/emulator/beam/beam_common.c:1205 (`build_stacktrace`), OTP-29.1.1.
@@ -964,7 +962,7 @@ pub(super) fn build_stacktrace(p: &mut Process, exc: Term) -> Result<Term, VmErr
     }
     let mut heap = TraceHeap::with_block(&mut p.heap, heap_size);
     // `erts_build_mfa_item(stkp, hp, am_true, &mfa, NIL)` and its `CONS`, one frame at a time.
-    let mut res = cons_process_info_frames(&mut heap, stk.as_slice(), Term::NIL)?;
+    let mut res = cons_process_info_frames(&mut heap, stk.as_slice(), Term::NIL);
     if fi.present() {
         res = erts_build_mfa_item(&mut heap, &fi, args, error_info, res)?;
     }
@@ -979,7 +977,7 @@ fn erts_build_stacktrace(
     factory: Option<&mut HeapFactory>,
     reserve: Option<&mut usize>,
     temporary_heap: Option<&mut TemporaryHeapFactory>,
-) -> Result<Term, VmError> {
+) -> Term {
     let mut trace = crate::raw::tmp::TmpBuf::<u64>::filled(max_depth, 0);
     let mut depth = 0usize;
     if include_i && max_depth > 0 {
@@ -1013,20 +1011,18 @@ fn erts_build_stacktrace(
                 line: Term::small(i64::from(info.loc & 0x00ff_ffff))
                     .expect("line number fits a small integer"),
             });
-            list = factory
-                .produce(&mut p.heap, words, *reserve, |block| {
-                    block.cons_mfa_frame(
-                        crate::native_hooks::from_raw(info.mfa().module),
-                        crate::native_hooks::from_raw(info.mfa().function),
-                        Term::small(info.mfa().arity as i64).expect("arity is small"),
-                        location,
-                        Term::NIL,
-                        list,
-                    )
-                })
-                .map_err(|error| VmError::Unsupported(format!("stacktrace {error:?}")))?;
+            list = factory.produce(&mut p.heap, words, *reserve, |block| {
+                block.cons_mfa_frame(
+                    crate::native_hooks::from_raw(info.mfa().module),
+                    crate::native_hooks::from_raw(info.mfa().function),
+                    Term::small(info.mfa().arity as i64).expect("arity is small"),
+                    location,
+                    Term::NIL,
+                    list,
+                )
+            });
         }
-        return Ok(list);
+        return list;
     }
     if let Some(heap) = temporary_heap {
         return cons_process_info_frames(heap, stk.as_slice(), Term::NIL);
@@ -1040,7 +1036,7 @@ fn cons_process_info_frames(
     heap: &mut impl HeapAlloc,
     stk: &[FunctionInfo],
     mut list: Term,
-) -> Result<Term, VmError> {
+) -> Term {
     let file_atom = Term::atom(trace_atoms().file);
     let line_atom = Term::atom(trace_atoms().line);
     let mut builder = TermBuilder::new(heap);
@@ -1052,35 +1048,30 @@ fn cons_process_info_frames(
             line: Term::small(i64::from(info.loc & 0x00ff_ffff))
                 .expect("line number fits a small integer"),
         });
-        list = builder
-            .cons_mfa_frame(
-                crate::native_hooks::from_raw(info.mfa().module),
-                crate::native_hooks::from_raw(info.mfa().function),
-                Term::small(info.mfa().arity as i64).expect("arity is small"),
-                location,
-                Term::NIL,
-                list,
-            )
-            .map_err(|error| VmError::Unsupported(format!("stacktrace {error:?}")))?;
+        list = builder.cons_mfa_frame(
+            crate::native_hooks::from_raw(info.mfa().module),
+            crate::native_hooks::from_raw(info.mfa().function),
+            Term::small(info.mfa().arity as i64).expect("arity is small"),
+            location,
+            Term::NIL,
+            list,
+        );
     }
-    Ok(list)
+    list
 }
 
 /// Port of erts/emulator/beam/beam_common.c:781 (gather_stacktrace) used as a live
 /// `process_info` / match-spec capture: `s->pc == NULL`, frames from the stack only.
-pub(super) fn build(p: &mut Process, depth: usize) -> Result<Term, VmError> {
+pub(super) fn build(p: &mut Process, depth: usize) -> Term {
     erts_build_stacktrace(p, depth, false, None, None, None)
 }
 
 /// Build `erts_build_stacktrace` terms in the caller's temporary factory.
 // Port of erts/emulator/beam/erl_gc.c:3777 (`erts_build_stacktrace`, include_i = 1), OTP-29.1.1.
-pub(super) fn build_tmp(
-    p: &mut Process,
-    depth: usize,
-) -> Result<(TemporaryHeapFactory, Term), VmError> {
+pub(super) fn build_tmp(p: &mut Process, depth: usize) -> (TemporaryHeapFactory, Term) {
     let mut heap = TemporaryHeapFactory::new();
-    let trace = erts_build_stacktrace(p, depth, true, None, None, Some(&mut heap))?;
-    Ok((heap, trace))
+    let trace = erts_build_stacktrace(p, depth, true, None, None, Some(&mut heap));
+    (heap, trace)
 }
 
 /// Build the live `process_info` stacktrace using `erts_build_stacktrace`'s per-frame heap
@@ -1091,7 +1082,7 @@ pub(super) fn build_for_process_info(
     depth: usize,
     include_i: bool,
     reserve: &mut usize,
-) -> Result<Term, VmError> {
+) -> Term {
     erts_build_stacktrace(p, depth, include_i, Some(factory), Some(reserve), None)
 }
 

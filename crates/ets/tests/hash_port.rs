@@ -150,9 +150,7 @@ fn iteration_order_vs_erl() {
                     .tuple(&[Term::small(-index).unwrap(), value])
                     .unwrap(),
                 2 => Term::atom(global_atoms().intern(&format!("hash_key_{index}")).unwrap()),
-                _ => TermBuilder::new(&mut heap)
-                    .float(index as f64 + 0.5)
-                    .unwrap(),
+                _ => TermBuilder::new(&mut heap).float(index as f64 + 0.5),
             };
             let object = TermBuilder::new(&mut heap).tuple(&[key, value]).unwrap();
             registry.get_mut(&tid).unwrap().insert(&[object]).unwrap();
@@ -356,7 +354,7 @@ fn tid_term_is_the_tables_magic_reference() {
     assert!(arinsal_term::exact_eq(first, again));
     assert!(!arinsal_term::exact_eq(first, second));
     // Anything that is not an ETS magic reference is no table handle.
-    let plain = TermBuilder::new(&mut heap).local_ref([1, 2, 3]).unwrap();
+    let plain = TermBuilder::new(&mut heap).local_ref([1, 2, 3]);
     assert_eq!(arinsal_ets::Tid::from_term(plain), None);
     assert_eq!(arinsal_ets::Tid::from_term(Term::small(1).unwrap()), None);
     // A deleted table's reference still names its identity, but the registry no longer has it.

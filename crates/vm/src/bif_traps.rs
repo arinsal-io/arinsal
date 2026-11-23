@@ -126,18 +126,14 @@ fn magic_binary_state<T: arinsal_term::MagicPayload>(
 }
 
 /// Build the continuation argument that owns an erts magic binary.
-fn trap_state_term(
-    process: &mut Process,
-    state: &MagicBin,
-) -> Result<Option<Term>, arinsal_term::TermError> {
+fn trap_state_term(process: &mut Process, state: &MagicBin) -> Option<Term> {
     if state.orig_size() == 0 {
-        return Ok(None);
+        return None;
     }
     // Port of erts/emulator/beam/erl_bif_lists.c (append_create_trap_state): the magic reference
     // thing is a live continuation argument, so its off-heap owner charges orig_size to vheap.
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    let term = arinsal_term::TermBuilder::new(&mut heap).magic_ref(MagicBin::clone(state))?;
-    Ok(Some(term))
+    Some(arinsal_term::TermBuilder::new(&mut heap).magic_ref(MagicBin::clone(state)))
 }
 
 /// `beam_bif_export_trap`. `BIF_TRAP` points `c_p->i` here; it is not a BEAM function, so a
@@ -195,9 +191,7 @@ pub(crate) fn dsend_export_trap(
 ) -> Result<crate::ExportTrap, TermError> {
     ctx.set_return_term(return_term);
     let state = magic_binary_state(TrapContext::new(ctx), ERTS_DSIG_SEND_CONTEXT_SIZE);
-    let state_term = trap_state_term(process, &state)
-        .map_err(|_| TermError::SystemLimit)?
-        .ok_or(TermError::SystemLimit)?;
+    let state_term = trap_state_term(process, &state).ok_or(TermError::SystemLimit)?;
     let mut trap = crate::ExportTrap::new(dsend_continue_export(), vec![state_term]);
     trap.gc_disabled = true;
     Ok(trap)

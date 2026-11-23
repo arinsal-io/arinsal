@@ -1,5 +1,5 @@
 //! Read-only HAMT traversal and the shared term-level bulk constructor.
-use crate::{HeapAlloc, MAP, Term, TermError, TermKind, internal_hash};
+use crate::{HeapAlloc, MAP, Term, TermKind, internal_hash};
 use smallvec::SmallVec;
 use std::mem::MaybeUninit;
 
@@ -351,8 +351,8 @@ pub(crate) fn maskval(v: u64, level: usize) -> u64 {
 fn alloc_words<'a, T, H: HeapAlloc + ?Sized>(
     heap: &mut H,
     words: usize,
-) -> Result<(&'a mut [T], *mut u64), TermError> {
-    let ptr = heap.alloc(words).ok_or(TermError::HeapFull)?;
+) -> (&'a mut [T], *mut u64) {
+    let ptr = heap.alloc_halloc(words);
     const {
         assert!(std::mem::size_of::<T>() == 8);
         assert!(std::mem::align_of::<T>() == 8);
@@ -361,14 +361,14 @@ fn alloc_words<'a, T, H: HeapAlloc + ?Sized>(
     // (HAlloc, erl_map.c:376). This is the one slice view of that block. A `Term`
     // slot is an Eterm: the caller stores it before loading it (erl_map.c:399-455).
     let slice = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<T>(), words) };
-    Ok((slice, ptr))
+    (slice, ptr)
 }
 
 /// Fresh, uninitialized heap words (`erts_produce_heap`).
 fn produce<'a, H: HeapAlloc + ?Sized>(
     heap: &mut H,
     words: usize,
-) -> Result<(&'a mut [MaybeUninit<u64>], *mut u64), TermError> {
+) -> (&'a mut [MaybeUninit<u64>], *mut u64) {
     alloc_words(heap, words)
 }
 
@@ -380,20 +380,17 @@ fn produce<'a, H: HeapAlloc + ?Sized>(
 pub fn alloc_terms<'a, H: HeapAlloc + ?Sized>(
     heap: &mut H,
     words: usize,
-) -> Result<(&'a mut [Term], *mut u64), TermError> {
+) -> (&'a mut [Term], *mut u64) {
     alloc_words(heap, words)
 }
 
 /// Allocate one node holding exactly `words`.
-pub(crate) fn produce_words<H: HeapAlloc + ?Sized>(
-    heap: &mut H,
-    words: &[u64],
-) -> Result<Term, TermError> {
-    let (slice, ptr) = produce(heap, words.len())?;
+pub(crate) fn produce_words<H: HeapAlloc + ?Sized>(heap: &mut H, words: &[u64]) -> Term {
+    let (slice, ptr) = produce(heap, words.len());
     for (slot, word) in slice.iter_mut().zip(words) {
         slot.write(*word);
     }
-    Ok(Term::from_ptr(ptr, 2))
+    Term::from_ptr(ptr, 2)
 }
 
 /// Swizzled hash of a map key, as stored in [`HxNode::hx`].
@@ -413,9 +410,9 @@ pub fn hashmap_key_hash(key: Term) -> u64 {
 pub fn hashmap_leaves<H: HeapAlloc + ?Sized>(
     pairs: impl ExactSizeIterator<Item = (Term, Term)>,
     heap: &mut H,
-) -> Result<Vec<HxNode>, TermError> {
+) -> Vec<HxNode> {
     let n = pairs.len();
-    let (slice, ptr) = produce(heap, 2 * n)?;
+    let (slice, ptr) = produce(heap, 2 * n);
     let mut hxns = Vec::with_capacity(n);
     for (i, (key, value)) in pairs.enumerate() {
         let hx = hashmap_key_hash(key);
@@ -428,7 +425,7 @@ pub fn hashmap_leaves<H: HeapAlloc + ?Sized>(
             val: Term::from_ptr(ptr.wrapping_add(2 * i), 1),
         });
     }
-    Ok(hxns)
+    hxns
 }
 
 /// [`hashmap_leaves`] for entries whose swizzled hash is already known (the yielding
@@ -439,9 +436,9 @@ pub fn hashmap_leaves<H: HeapAlloc + ?Sized>(
 pub fn hashmap_leaves_hashed<H: HeapAlloc + ?Sized>(
     entries: &[(u64, Term, Term)],
     heap: &mut H,
-) -> Result<Vec<HxNode>, TermError> {
+) -> Vec<HxNode> {
     let n = entries.len();
-    let (slice, ptr) = produce(heap, 2 * n)?;
+    let (slice, ptr) = produce(heap, 2 * n);
     let mut hxns = Vec::with_capacity(n);
     for (i, &(hx, key, value)) in entries.iter().enumerate() {
         slice[2 * i].write(key.bits());
@@ -453,7 +450,7 @@ pub fn hashmap_leaves_hashed<H: HeapAlloc + ?Sized>(
             val: Term::from_ptr(ptr.wrapping_add(2 * i), 1),
         });
     }
-    Ok(hxns)
+    hxns
 }
 
 pub(crate) fn leaf_key(leaf: Term) -> Term {
@@ -470,7 +467,7 @@ pub fn hashmap_from_unsorted_array<H: HeapAlloc + ?Sized>(
     hxns: &mut [HxNode],
     reject_dupkeys: bool,
     heap: &mut H,
-) -> Result<Option<Term>, TermError> {
+) -> Option<Term> {
     let mut random = || crate::erts_sched_local_random_no_scheduler(0);
     hashmap_from_unsorted_array_with_random(hxns, reject_dupkeys, heap, &mut random)
 }
@@ -481,7 +478,7 @@ pub fn hashmap_from_unsorted_array_with_random<H: HeapAlloc + ?Sized>(
     reject_dupkeys: bool,
     heap: &mut H,
     random: &mut impl FnMut() -> u32,
-) -> Result<Option<Term>, TermError> {
+) -> Option<Term> {
     let n = hxns.len();
     assert!(n > 0);
     crate::hamt_yield::qsort_nodes(hxns, false, random);
@@ -503,7 +500,7 @@ pub fn hashmap_from_unsorted_array_with_random<H: HeapAlloc + ?Sized>(
                         break;
                     }
                     if reject_dupkeys {
-                        return Ok(None);
+                        return None;
                     }
                     if hxns[ix].i > hxns[lx].i {
                         lx = ix;
@@ -529,22 +526,21 @@ pub fn hashmap_from_unsorted_array_with_random<H: HeapAlloc + ?Sized>(
         cx += 1;
     }
     if cx > 1 {
-        return hashmap_from_sorted_unique_array(&mut hxns[..cx], heap).map(Some);
+        return Some(hashmap_from_sorted_unique_array(&mut hxns[..cx], heap));
     }
     // One item: the swizzled hash keeps the root slot in its top nibble.
     let slot = hxns[0].hx >> ((HAMT_MAX_LEVEL - 1) * 4);
-    produce_words(
+    Some(produce_words(
         heap,
         &[head_bitmap_header(1 << slot), 1, hxns[0].val.bits()],
-    )
-    .map(Some)
+    ))
 }
 
 // Port of erts/emulator/beam/erl_map.c:857-911 (hashmap_from_sorted_unique_array), OTP-29.1.1.
 fn hashmap_from_sorted_unique_array<H: HeapAlloc + ?Sized>(
     hxns: &mut [HxNode],
     heap: &mut H,
-) -> Result<Term, TermError> {
+) -> Term {
     let n = hxns.len();
     let mut ix = 0;
     let mut elems = 1;
@@ -555,7 +551,7 @@ fn hashmap_from_sorted_unique_array<H: HeapAlloc + ?Sized>(
                 jx += 1;
             }
             let n_colliders = jx - ix;
-            let (words, ptr) = produce(heap, 1 + n_colliders)?;
+            let (words, ptr) = produce(heap, 1 + n_colliders);
             words[0].write((n_colliders as u64) << 6);
             for (word, node) in words[1..].iter_mut().zip(&hxns[ix..jx]) {
                 word.write(node.val.bits());
@@ -581,13 +577,13 @@ fn collision_chain<H: HeapAlloc + ?Sized>(
     v: u64,
     stop: usize,
     heap: &mut H,
-) -> Result<Term, TermError> {
+) -> Term {
     let mut dc = HAMT_MAX_LEVEL - 1;
     while dc > stop {
-        res = produce_words(heap, &[node_bitmap_header(1 << maskval(v, dc)), res.bits()])?;
+        res = produce_words(heap, &[node_bitmap_header(1 << maskval(v, dc)), res.bits()]);
         dc -= 1;
     }
-    Ok(res)
+    res
 }
 
 /// Pop `sz - 1` siblings from `stack` behind `res` into a node with `header`.
@@ -598,9 +594,9 @@ fn stack_node<H: HeapAlloc + ?Sized>(
     sz: usize,
     stack: &mut SmallVec<[u64; 16]>,
     heap: &mut H,
-) -> Result<Term, TermError> {
+) -> Term {
     let word_count = header.len() + sz;
-    let (words, ptr) = produce(heap, word_count)?;
+    let (words, ptr) = produce(heap, word_count);
     for (word, value) in words.iter_mut().zip(header) {
         word.write(*value);
     }
@@ -608,7 +604,7 @@ fn stack_node<H: HeapAlloc + ?Sized>(
     for word in &mut words[header.len() + 1..] {
         word.write(stack.pop().expect("HAMT build stack"));
     }
-    Ok(Term::from_ptr(ptr, 2))
+    Term::from_ptr(ptr, 2)
 }
 
 // Port of erts/emulator/beam/erl_map.c:919-1158 (hashmap_from_chunked_array), OTP-29.1.1.
@@ -617,12 +613,12 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
     n: usize,
     size: usize,
     heap: &mut H,
-) -> Result<Term, TermError> {
+) -> Term {
     let mut stack: SmallVec<[u64; 16]> = SmallVec::new();
     if n == 1 {
         // Every key shares all HAMT_MAX_LEVEL hash slots.
         let v = hxns[0].hx;
-        let res = collision_chain(hxns[0].val, v, 0, heap)?;
+        let res = collision_chain(hxns[0].val, v, 0, heap);
         let slot = maskval(v, 0);
         return produce_words(
             heap,
@@ -643,7 +639,7 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
     }
     let mut res = hxns[ix].val;
     if hxns[ix].skip > 1 {
-        res = collision_chain(res, vp, d, heap)?;
+        res = collision_chain(res, vp, d, heap);
     }
     stack.push(res.bits());
     stack.push(1 << slot);
@@ -656,7 +652,7 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
         debug_assert!(v > vn);
         res = hxns[ix].val;
         if hxns[ix].skip > 1 {
-            res = collision_chain(res, v, d.max(dn), heap)?;
+            res = collision_chain(res, v, d.max(dn), heap);
         }
         if d < dn {
             while d < dn {
@@ -673,7 +669,7 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
             while dn != d {
                 hdr |= 1 << maskval(v, d);
                 let sz = (hdr as u16).count_ones() as usize;
-                res = stack_node(&[node_bitmap_header(hdr)], res, sz, &mut stack, heap)?;
+                res = stack_node(&[node_bitmap_header(hdr)], res, sz, &mut stack, heap);
                 hdr = stack.pop().expect("HAMT build stack");
                 d -= 1;
             }
@@ -689,13 +685,13 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
     ix += hxns[ix].skip;
     res = hxns[ix].val;
     if hxns[ix].skip > 1 {
-        res = collision_chain(res, v, dn, heap)?;
+        res = collision_chain(res, v, dn, heap);
     }
     let mut hdr = stack.pop().expect("HAMT build stack");
     while dn > 0 {
         hdr |= 1 << maskval(v, dn);
         let sz = (hdr as u16).count_ones() as usize;
-        res = stack_node(&[node_bitmap_header(hdr)], res, sz, &mut stack, heap)?;
+        res = stack_node(&[node_bitmap_header(hdr)], res, sz, &mut stack, heap);
         hdr = stack.pop().expect("HAMT build stack");
         dn -= 1;
     }
@@ -706,9 +702,9 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
     } else {
         head_bitmap_header(hdr)
     };
-    let root = stack_node(&[header, size as u64], res, sz, &mut stack, heap)?;
+    let root = stack_node(&[header, size as u64], res, sz, &mut stack, heap);
     debug_assert!(stack.is_empty());
-    Ok(root)
+    root
 }
 
 /// Build a HAMT from parallel key and value arrays (more than `MAP_SMALL_MAP_LIMIT`
@@ -722,7 +718,7 @@ pub fn hashmap_from_ks_and_vs_extra<H: HeapAlloc + ?Sized>(
     extra: Option<(Term, Term)>,
     reject_dupkeys: bool,
     heap: &mut H,
-) -> Result<Option<Term>, TermError> {
+) -> Option<Term> {
     let mut random = || crate::erts_sched_local_random_no_scheduler(0);
     hashmap_from_ks_and_vs_extra_with_random(ks, vs, extra, reject_dupkeys, heap, &mut random)
 }
@@ -735,13 +731,13 @@ pub fn hashmap_from_ks_and_vs_extra_with_random<H: HeapAlloc + ?Sized>(
     reject_dupkeys: bool,
     heap: &mut H,
     random: &mut impl FnMut() -> u32,
-) -> Result<Option<Term>, TermError> {
+) -> Option<Term> {
     debug_assert_eq!(ks.len(), vs.len());
     let pairs = ks.iter().copied().zip(vs.iter().copied()).chain(extra);
     let mut hxns = hashmap_leaves(
         ExactPairs(pairs, ks.len() + usize::from(extra.is_some())),
         heap,
-    )?;
+    );
     hashmap_from_unsorted_array_with_random(&mut hxns, reject_dupkeys, heap, random)
 }
 
@@ -752,8 +748,8 @@ pub fn hashmap_from_ks_and_vs<H: HeapAlloc + ?Sized>(
     ks: &[Term],
     vs: &[Term],
     heap: &mut H,
-) -> Result<Term, TermError> {
-    Ok(hashmap_from_ks_and_vs_extra(ks, vs, None, false, heap)?.expect("duplicates accepted"))
+) -> Term {
+    hashmap_from_ks_and_vs_extra(ks, vs, None, false, heap).expect("duplicates accepted")
 }
 
 /// [`hashmap_from_ks_and_vs`] with the scheduler random source of the calling erts path.
@@ -762,11 +758,9 @@ pub fn hashmap_from_ks_and_vs_with_random<H: HeapAlloc + ?Sized>(
     vs: &[Term],
     heap: &mut H,
     random: &mut impl FnMut() -> u32,
-) -> Result<Term, TermError> {
-    Ok(
-        hashmap_from_ks_and_vs_extra_with_random(ks, vs, None, false, heap, random)?
-            .expect("duplicates accepted"),
-    )
+) -> Term {
+    hashmap_from_ks_and_vs_extra_with_random(ks, vs, None, false, heap, random)
+        .expect("duplicates accepted")
 }
 
 struct ExactPairs<I>(I, usize);
@@ -788,7 +782,7 @@ impl<I: Iterator<Item = (Term, Term)>> ExactSizeIterator for ExactPairs<I> {}
 pub fn build_hamt_from_unique<H: HeapAlloc + ?Sized>(
     entries: &[(Term, Term)],
     heap: &mut H,
-) -> Result<Term, TermError> {
+) -> Term {
     let mut random = || crate::erts_sched_local_random_no_scheduler(0);
     build_hamt_from_unique_with_random(entries, heap, &mut random)
 }
@@ -798,10 +792,8 @@ pub fn build_hamt_from_unique_with_random<H: HeapAlloc + ?Sized>(
     entries: &[(Term, Term)],
     heap: &mut H,
     random: &mut impl FnMut() -> u32,
-) -> Result<Term, TermError> {
-    let mut hxns = hashmap_leaves(entries.iter().copied(), heap)?;
-    Ok(
-        hashmap_from_unsorted_array_with_random(&mut hxns, false, heap, random)?
-            .expect("duplicates accepted"),
-    )
+) -> Term {
+    let mut hxns = hashmap_leaves(entries.iter().copied(), heap);
+    hashmap_from_unsorted_array_with_random(&mut hxns, false, heap, random)
+        .expect("duplicates accepted")
 }

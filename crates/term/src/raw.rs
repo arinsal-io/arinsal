@@ -750,7 +750,7 @@ impl ProperList<'_> {
         if self.len > (1 << 24) - 1 {
             return Err(TermError::SystemLimit);
         }
-        let start = heap.alloc(self.len + 1).ok_or(TermError::HeapFull)?;
+        let start = heap.alloc_halloc(self.len + 1);
         store(start as usize, (self.len as u64) << 6 | ARITY);
         let mut source = self.term;
         let mut dst = start.wrapping_add(1) as usize;

@@ -362,15 +362,17 @@ pub trait HeapAlloc {
     ///
     /// Port of `HAlloc` in `erts/emulator/beam/erl_vm.h`, OTP-29.1.1.
     #[inline]
-    fn alloc_halloc(&mut self, words: usize) -> Option<*mut u64> {
-        self.alloc(words)
+    fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
+        self.alloc_with_extra(words, 0)
+            .unwrap_or_else(|| allocation_oom(words, 0))
     }
     /// Reserve `words` with `HAlloc`, requiring `extra` additional free words without consuming them.
     ///
     /// Port of `HeapWordsLeft` plus `HAlloc` in `erts/emulator/beam/erl_vm.h`, OTP-29.1.1.
     #[inline]
-    fn alloc_halloc_with_extra(&mut self, words: usize, _extra: usize) -> Option<*mut u64> {
-        self.alloc_halloc(words)
+    fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
+        self.alloc_with_extra(words, extra)
+            .unwrap_or_else(|| allocation_oom(words, extra))
     }
     /// Stable identity for reservations which outlive one borrowing call.
     fn allocator_identity(&self) -> usize {
@@ -538,6 +540,14 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for &mut H {
     fn allocator_identity(&self) -> usize {
         (**self).allocator_identity()
     }
+    #[inline(always)]
+    fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
+        (**self).alloc_halloc(words)
+    }
+    #[inline(always)]
+    fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
+        (**self).alloc_halloc_with_extra(words, extra)
+    }
     fn term_slot(&self, ptr: *mut u64) -> HeapTermSlot {
         (**self).term_slot(ptr)
     }
@@ -623,6 +633,17 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for &mut H {
     fn release(&mut self, end: *mut u64, start: *mut u64) {
         (**self).release(end, start)
     }
+}
+
+/// Follow the erts allocator failure path when the backing allocation itself cannot be made.
+// Port of erts/emulator/beam/erl_alloc.c:2099 (`erts_alloc_enomem`), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+pub(crate) fn allocation_oom(words: usize, extra: usize) -> ! {
+    let bytes = words
+        .saturating_add(extra)
+        .saturating_mul(std::mem::size_of::<u64>());
+    arinsal_alloc::typed::erts_alloc_enomem(ErtsAlcType::HEAP_FRAG, bytes)
 }
 
 /// Store one word into a block the caller owns (`HAlloc` memory, a reservation or a patched slot).
@@ -872,7 +893,7 @@ impl<'a, H: HeapAlloc + ?Sized> ConsHeapBuilder<'a, H> {
     /// Port of `HAlloc(p, 2 * max_cells)` in `erl_bif_lists.c:145-147`, OTP-29.1.1.
     pub fn new(heap: &'a mut H, max_cells: usize) -> Result<Self, TermError> {
         let words = max_cells.checked_mul(2).ok_or(TermError::SystemLimit)?;
-        let reservation = HeapReservation::new(heap, words)?;
+        let reservation = HeapReservation::new(heap, words);
         let cur = reservation.cursor();
         Ok(Self {
             reservation,
@@ -884,11 +905,12 @@ impl<'a, H: HeapAlloc + ?Sized> ConsHeapBuilder<'a, H> {
 
     /// Append a cell after the previous cell in input order.
     #[inline(always)]
-    pub fn push(&mut self, head: Term) -> Result<(), TermError> {
+    pub fn push(&mut self, head: Term) {
         let cell = self.cur;
-        if cell == self.reservation.limit() {
-            return Err(TermError::HeapFull);
-        }
+        assert!(
+            cell < self.reservation.limit(),
+            "cons builder exceeded reservation"
+        );
         self.cur = cell.wrapping_add(2);
         let term = Term::from_ptr(cell, 1);
         match self.last {
@@ -899,7 +921,6 @@ impl<'a, H: HeapAlloc + ?Sized> ConsHeapBuilder<'a, H> {
         // Port of the `CAR(hp) = value` store in `erl_bif_lists.c:750-756` and
         // `:896-899`; the open CDR is written by the next push or `finish`.
         store(cell, head.bits());
-        Ok(())
     }
 
     /// Close the list with `tail` and release unused reserved heap words.
@@ -1302,17 +1323,8 @@ impl HeapBinaryWriter {
 
 impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
     /// Reserve `words` words from `heap`.
-    pub fn new(heap: &'a mut H, words: usize) -> Result<Self, TermError> {
-        let cur = heap
-            .alloc_with_extra(words, 0)
-            .ok_or(TermError::SystemLimit)?;
-        let end = cur.wrapping_add(words);
-        Ok(Self {
-            heap,
-            start: cur,
-            cur,
-            end,
-        })
+    pub fn new(heap: &'a mut H, words: usize) -> Self {
+        Self::with_extra(heap, words, 0)
     }
     /// Reserve `words` words from `heap`, leaving `extra` spare words in a new heap fragment.
     ///
@@ -1320,17 +1332,15 @@ impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
     /// and its `erts_reserve_heap__` in erl_message.c (`HAllocX`), OTP-29.1.1: the block lands
     /// on the young heap when it fits and otherwise whole in one heap fragment sized
     /// `words + extra`.
-    pub fn with_extra(heap: &'a mut H, words: usize, extra: usize) -> Result<Self, TermError> {
-        let cur = heap
-            .alloc_with_extra(words, extra)
-            .ok_or(TermError::SystemLimit)?;
+    pub fn with_extra(heap: &'a mut H, words: usize, extra: usize) -> Self {
+        let cur = heap.alloc_halloc_with_extra(words, extra);
         let end = cur.wrapping_add(words);
-        Ok(Self {
+        Self {
             heap,
             start: cur,
             cur,
             end,
-        })
+        }
     }
     /// Reattach a reservation suspended by [`Self::suspend`].
     pub fn resume(heap: &'a mut H, state: HeapReservationState) -> Self {
@@ -1371,16 +1381,12 @@ impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
         self.cur = cur;
     }
     /// Give back the unused tail and reserve a fresh block of `words` words.
-    pub fn regrow(&mut self, words: usize) -> Result<(), TermError> {
+    pub fn regrow(&mut self, words: usize) {
         self.release_tail();
-        let cur = self
-            .heap
-            .alloc_with_extra(words, 0)
-            .ok_or(TermError::SystemLimit)?;
+        let cur = self.heap.alloc_halloc(words);
         self.start = cur;
         self.end = cur.wrapping_add(words);
         self.cur = cur;
-        Ok(())
     }
     /// Port of erts/emulator/beam/erl_vm.h:164-173 (HRelease) with erl_term.h:1500
     /// (erts_write_heap_filler), OTP-29.1.1.
@@ -1468,13 +1474,13 @@ impl HeapFactory {
 
     /// `erts_factory_proc_prealloc_init(&factory, p, size)`: save the allocation state and
     /// `HAlloc` `size` words (a heap fragment when the young heap is full).
-    pub fn proc_prealloc_init(heap: &mut ProcessHeap, size: usize) -> Result<Self, TermError> {
+    pub fn proc_prealloc_init(heap: &mut ProcessHeap, size: usize) -> Self {
         let mark = heap.factory_mark();
-        let block = HeapReservation::new(heap, size)?.suspend();
-        Ok(Self {
+        let block = HeapReservation::new(heap, size).suspend();
+        Self {
             mark,
             block: Some(block),
-        })
+        }
     }
 
     /// `erts_produce_heap(hfact, words, extra)` and its `erts_reserve_heap__` overflow arm.
@@ -1486,8 +1492,8 @@ impl HeapFactory {
         heap: &mut ProcessHeap,
         words: usize,
         extra: usize,
-        build: impl FnOnce(&mut TermBuilder<'_, HeapFactoryBuilder<'_>>) -> Result<R, TermError>,
-    ) -> Result<R, TermError> {
+        build: impl FnOnce(&mut TermBuilder<'_, HeapFactoryBuilder<'_>>) -> R,
+    ) -> R {
         let block = self.block.as_mut().expect("factory is closed");
         assert_eq!(block.allocator, heap.allocator_identity());
         let available = (block.end - block.cur) / std::mem::size_of::<u64>();
@@ -1676,6 +1682,26 @@ impl<H: HeapAlloc + ?Sized> Drop for HeapReservation<'_, H> {
 impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapReservation<'_, H> {
     fn allocator_identity(&self) -> usize {
         self.heap.allocator_identity()
+    }
+    #[inline(always)]
+    fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
+        if words <= (self.end as usize - self.cur as usize) / 8 {
+            let ptr = self.cur;
+            self.cur = ptr.wrapping_add(words);
+            ptr
+        } else {
+            self.heap.alloc_halloc_with_extra(words, 0)
+        }
+    }
+    #[inline(always)]
+    fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
+        if words <= (self.end as usize - self.cur as usize) / 8 {
+            let ptr = self.cur;
+            self.cur = ptr.wrapping_add(words);
+            ptr
+        } else {
+            self.heap.alloc_halloc_with_extra(words, extra)
+        }
     }
     #[inline]
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
@@ -3703,12 +3729,12 @@ impl HeapAlloc for ProcessHeap {
         Some(top as *mut u64)
     }
     #[inline]
-    fn alloc_halloc(&mut self, words: usize) -> Option<*mut u64> {
-        Some(ProcessHeap::alloc_halloc(self, words))
+    fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
+        ProcessHeap::alloc_halloc(self, words)
     }
     #[inline]
-    fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
-        Some(ProcessHeap::alloc_halloc_with_extra(self, words, extra))
+    fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
+        ProcessHeap::alloc_halloc_with_extra(self, words, extra)
     }
     #[inline]
     fn alloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
@@ -4172,9 +4198,7 @@ impl TemporaryHeap {
         let words = arity
             .checked_add(1)
             .ok_or_else(|| E::from(TermError::SystemLimit))?;
-        let start = self
-            .alloc(words)
-            .ok_or_else(|| E::from(TermError::HeapFull))?;
+        let start = self.alloc_halloc(words);
         store(start, ((arity as u64) << 6) | ARITY);
         for index in
             std::iter::once(key_index).chain((0..arity).rev().filter(|&index| index != key_index))
@@ -4303,16 +4327,23 @@ impl HeapAlloc for TemporaryTermBuffer {
         Some(ptr)
     }
 
-    fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
-        let required = self.used.checked_add(words)?.checked_add(extra)?;
+    fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
+        let Some(required) = self
+            .used
+            .checked_add(words)
+            .and_then(|n| n.checked_add(extra))
+        else {
+            allocation_oom(words, extra);
+        };
         if required > self.capacity {
-            return None;
+            allocation_oom(words, extra);
         }
         self.alloc(words)
+            .unwrap_or_else(|| allocation_oom(words, extra))
     }
 
     fn alloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
-        self.alloc_halloc_with_extra(words, extra)
+        Some(self.alloc_halloc_with_extra(words, extra))
     }
 
     fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
@@ -4419,7 +4450,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         let start = if words == 0 {
             std::ptr::null_mut()
         } else {
-            self.words(words)?
+            self.words(words)
         };
         Ok(ConsListBuilder {
             start: start as usize,
@@ -4443,10 +4474,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         if words == 0 {
             return Err(TermError::BadArg);
         }
-        let start = self
-            .heap
-            .alloc_with_extra(words, extra)
-            .ok_or(TermError::HeapFull)?;
+        let start = self.heap.alloc_halloc_with_extra(words, extra);
         Ok(HeapBlockBuilder {
             start: start as usize,
             words,
@@ -4471,8 +4499,8 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         block.write_header((arity as u64) << 6 | ARITY)?;
         Ok(block)
     }
-    pub(crate) fn words(&mut self, words: usize) -> Result<*mut u64, TermError> {
-        self.heap.alloc(words).ok_or(TermError::HeapFull)
+    pub(crate) fn words(&mut self, words: usize) -> *mut u64 {
+        self.heap.alloc_halloc(words)
     }
     /// Copy one already sized term into this builder's exact destination block.
     ///
@@ -4490,12 +4518,12 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     /// Port of `maps_find_2` and `maps_take_2` in erts/emulator/beam/erl_map.c:225-267,
     /// OTP-29.1.1.
     #[inline(always)]
-    pub fn tuple2(&mut self, first: Term, second: Term) -> Result<Term, TermError> {
-        let start = self.words(3)?;
+    pub fn tuple2(&mut self, first: Term, second: Term) -> Term {
+        let start = self.words(3);
         store(start, (2 << 6) | ARITY);
         store(start.wrapping_add(1), first.bits());
         store(start.wrapping_add(2), second.bits());
-        Ok(Term::from_ptr(start, 2))
+        Term::from_ptr(start, 2)
     }
 
     /// Build a 3-tuple with the fixed `HAlloc(4)` layout of `TUPLE3`.
@@ -4503,13 +4531,13 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     /// Port of the `ftrace` tuple of `save_stacktrace` in erts/emulator/beam/beam_common.c:1042,
     /// OTP-29.1.1.
     #[inline(always)]
-    pub fn tuple3(&mut self, first: Term, second: Term, third: Term) -> Result<Term, TermError> {
-        let start = self.words(4)?;
+    pub fn tuple3(&mut self, first: Term, second: Term, third: Term) -> Term {
+        let start = self.words(4);
         store(start, (3 << 6) | ARITY);
         store(start.wrapping_add(1), first.bits());
         store(start.wrapping_add(2), second.bits());
         store(start.wrapping_add(3), third.bits());
-        Ok(Term::from_ptr(start, 2))
+        Term::from_ptr(start, 2)
     }
 
     /// Build a list of 2-tuples by consing each pair from one `5 * len` word reservation.
@@ -4526,7 +4554,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             return Ok(Term::NIL);
         }
         let words = len.checked_mul(5).ok_or(TermError::SystemLimit)?;
-        let start = self.words(words)?;
+        let start = self.words(words);
         let mut result = Term::NIL;
         let mut count = 0;
         for (index, (key, value)) in pairs.into_iter().enumerate() {
@@ -4564,7 +4592,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
                 TermError::SystemLimit
             });
         }
-        let start = self.words(len + 1)?;
+        let start = self.words(len + 1);
         store(start, (len as u64) << 6 | ARITY);
         for index in 0..len {
             store(start.wrapping_add(index + 1), initial.bits());
@@ -4602,7 +4630,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         if len == 0 {
             return Ok(crate::global_empty_tuple());
         }
-        let p = self.words(len + 1)?;
+        let p = self.words(len + 1);
         store(p, (len as u64) << 6 | ARITY);
         for i in 0..len {
             // words() reserved exactly the header and elements.
@@ -4625,7 +4653,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         if len > (1 << 24) - 1 {
             return Err(TermError::BadArg);
         }
-        let p = self.words(len + 1)?;
+        let p = self.words(len + 1);
         store(p, (len as u64) << 6 | ARITY);
         let mut dst = p.wrapping_add(1);
         for value in source.iter() {
@@ -4648,7 +4676,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         first: Term,
         second: Term,
     ) -> Result<(), TermError> {
-        let words = self.words(4)?;
+        let words = self.words(4);
         store(words, (3u64 << 6) | ARITY);
         store(words.wrapping_add(1), first.bits());
         store(words.wrapping_add(2), second.bits());
@@ -4750,7 +4778,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         if digits == 0 || digits > 65_535 {
             return Err(TermError::SystemLimit);
         }
-        let p = self.words(1 + digits)?;
+        let p = self.words(1 + digits);
         self.write_bignum(p, digits, false, digit_at);
         Ok(Term::from_ptr(p, 2))
     }
@@ -4767,7 +4795,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         if digits == 0 || digits > 65_535 {
             return Err(TermError::SystemLimit);
         }
-        let p = self.words(1 + digits)?;
+        let p = self.words(1 + digits);
         self.write_bignum(p, digits, true, digit_at);
         Ok(Term::from_ptr(p, 2))
     }
@@ -4780,7 +4808,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         if digits == 0 || digits > 65_535 {
             return Err(TermError::SystemLimit);
         }
-        let p = self.words(1 + digits)?;
+        let p = self.words(1 + digits);
         store(p, ((digits as u64) << 6) | POS_BIG);
         for index in 0..digits {
             store(p.wrapping_add(1 + index), 0);
@@ -4818,7 +4846,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         if digits < N || digits > 65_535 {
             return Err(TermError::SystemLimit);
         }
-        let start = self.words(digits + 1)?;
+        let start = self.words(digits + 1);
         store(start, ((digits as u64) << 6) | POS_BIG);
         for (index, value) in prefix.into_iter().enumerate() {
             store(start.wrapping_add(1 + index), value);
@@ -4841,9 +4869,9 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         location: Option<MfaLocation>,
         location_tail: Term,
         tail: Term,
-    ) -> Result<Term, TermError> {
+    ) -> Term {
         let words = if location.is_some() { 17 } else { 7 };
-        let hp = self.words(words)?;
+        let hp = self.words(words);
         let loc = if let Some(MfaLocation {
             file_atom,
             file: file_term,
@@ -4878,7 +4906,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         let cell = at + 5;
         store(hp.wrapping_add(cell), frame.bits());
         store(hp.wrapping_add(cell + 1), tail.bits());
-        Ok(Term::from_ptr(hp.wrapping_add(cell), 1))
+        Term::from_ptr(hp.wrapping_add(cell), 1)
     }
 
     /// Write `STRING_EXT` bytes as one contiguous run of cons cells.
@@ -4888,7 +4916,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             return Ok(Term::NIL);
         }
         let words = bytes.len().checked_mul(2).ok_or(TermError::SystemLimit)?;
-        let p = self.words(words)?;
+        let p = self.words(words);
         for (i, byte) in bytes.iter().enumerate() {
             let cell = p.wrapping_add(i * 2);
             store(cell, Term::small(i64::from(*byte)).unwrap().bits());
@@ -4903,11 +4931,11 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     }
 
     /// Build a two-word cons cell.
-    pub fn cons(&mut self, head: Term, tail: Term) -> Result<Term, TermError> {
-        let p = self.words(2)?;
+    pub fn cons(&mut self, head: Term, tail: Term) -> Term {
+        let p = self.words(2);
         store(p, head.bits());
         store(p.wrapping_add(1), tail.bits());
-        Ok(Term::from_ptr(p, 1))
+        Term::from_ptr(p, 1)
     }
     /// Build a list in iteration order from one reservation of `2 * n` words.
     /// Port of the single `HAlloc(c_p, 2*n)` followed by `buf_to_intlist`
@@ -4934,7 +4962,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             return Ok(Term::NIL);
         }
         let words = len.checked_mul(2).ok_or(TermError::SystemLimit)?;
-        let run = self.words(words)?;
+        let run = self.words(words);
         let mut tail = Term::NIL;
         for index in 0..len {
             let value = values.next_back().ok_or(TermError::BadArg)?;
@@ -4971,7 +4999,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             return Ok(end);
         }
         let words = values.len().checked_mul(2).ok_or(TermError::SystemLimit)?;
-        let run = self.words(words)?;
+        let run = self.words(words);
         let mut tail = end;
         for (index, value) in values.iter().enumerate().rev() {
             let cell = run.wrapping_add(2 * index);
@@ -4988,7 +5016,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             return Ok(Term::NIL);
         }
         let words = bytes.len().checked_mul(2).ok_or(TermError::SystemLimit)?;
-        let run = self.words(words)?;
+        let run = self.words(words);
         let mut tail = Term::NIL;
         for (index, byte) in bytes.iter().enumerate().rev() {
             let cell = run.wrapping_add(2 * index);
@@ -5008,45 +5036,45 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         self.list_from_iter(text.chars().map(|c| Term::small(c as i64).unwrap()))
     }
     /// Box a 64-bit float, retaining its exact bit pattern.
-    pub fn float(&mut self, value: f64) -> Result<Term, TermError> {
-        let p = self.words(2)?;
+    pub fn float(&mut self, value: f64) -> Term {
+        let p = self.words(2);
         store(p, (1 << 6) | FLOAT);
         store(p.wrapping_add(1), value.to_bits());
-        Ok(Term::from_ptr(p, 2))
+        Term::from_ptr(p, 2)
     }
     /// Select immediate or bignum storage for an `i64`.
-    pub fn int_from_i64(&mut self, value: i64) -> Result<Term, TermError> {
+    pub fn int_from_i64(&mut self, value: i64) -> Term {
         self.int_from_i128(i128::from(value))
     }
     /// Select immediate or bignum storage for an `i128`: a small when it fits, otherwise the
     /// one or two magnitude digits written straight into a bignum.
     // Port of erts/emulator/beam/erl_bif_unique.c (bld_unique_integer_term) and big.c
     // (erts_sint64_to_big), OTP-29.1.1.
-    pub fn int_from_i128(&mut self, value: i128) -> Result<Term, TermError> {
+    pub fn int_from_i128(&mut self, value: i128) -> Term {
         if let Some(small) = i64::try_from(value).ok().and_then(Term::small) {
-            return Ok(small);
+            return small;
         }
         let negative = value < 0;
         let magnitude = value.unsigned_abs();
         let (low, high) = (magnitude as u64, (magnitude >> 64) as u64);
         let digits = if high == 0 { 1 } else { 2 };
-        let p = self.words(1 + digits)?;
+        let p = self.words(1 + digits);
         self.write_bignum(
             p,
             digits,
             negative,
             |index| if index == 0 { low } else { high },
         );
-        Ok(Term::from_ptr(p, 2))
+        Term::from_ptr(p, 2)
     }
     /// Select immediate or positive bignum storage for an unsigned integer.
-    pub fn int_from_u64(&mut self, value: u64) -> Result<Term, TermError> {
+    pub fn int_from_u64(&mut self, value: u64) -> Term {
         if value <= MAX_SMALL as u64 {
-            return Ok(Term::small(value as i64).unwrap());
+            return Term::small(value as i64).unwrap();
         }
-        let p = self.words(2)?;
+        let p = self.words(2);
         self.write_bignum(p, 1, false, |index| if index == 0 { value } else { 0 });
-        Ok(Term::from_ptr(p, 2))
+        Term::from_ptr(p, 2)
     }
     /// Multiply two small integers using the temporary bignum used by `small_times`.
     ///
@@ -5087,7 +5115,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         let p = self
             .heap
             .alloc_fragment_only(words)
-            .ok_or(TermError::HeapFull)?;
+            .unwrap_or_else(|| allocation_oom(words, 512));
         for (index, word) in temporary[..words].iter().copied().enumerate() {
             store(p.wrapping_add(index), word);
         }
@@ -5331,7 +5359,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         let p = self
             .heap
             .alloc_fragment_only(allocated_words)
-            .ok_or(TermError::HeapFull)?;
+            .unwrap_or_else(|| allocation_oom(allocated_words, 512));
         let r = p.wrapping_add(1);
         let result_digits = crate::bignum::times_into(x, y, r);
 
@@ -5432,7 +5460,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         if significant > 65_535 {
             return Err(TermError::SystemLimit);
         }
-        let p = self.words(1 + significant)?;
+        let p = self.words(1 + significant);
         self.write_bignum(p, significant, negative, digit_at);
         Ok(Term::from_ptr(p, 2))
     }
@@ -5499,10 +5527,10 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         if written > size {
             return Err(TermError::BadArg);
         }
-        self.install_refc_binary(
+        Ok(self.install_refc_binary(
             binary,
             written.checked_mul(8).ok_or(TermError::SystemLimit)?,
-        )
+        ))
     }
     /// A heap bitstring of `bit_len` bits with an unspecified payload; fill it through
     /// [`Term::with_heap_bits_mut`] before the BIF returns.
@@ -5529,7 +5557,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             return Err(TermError::BadArg);
         }
         let binary = RefcBinary::new_uninit(size);
-        self.install_refc_binary(binary, bit_len)
+        Ok(self.install_refc_binary(binary, bit_len))
     }
     /// Build a bitstring with high bits significant in its final byte.
     pub fn bitstring(&mut self, bytes: &[u8], bit_len: usize) -> Result<Term, TermError> {
@@ -5550,7 +5578,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         {
             *last &= 0xff << (8 - bit_len % 8);
         }
-        self.install_refc_binary(binary, bit_len)
+        Ok(self.install_refc_binary(binary, bit_len))
     }
 
     /// Allocate the final bitstring and return its payload address for a native writer.
@@ -5568,7 +5596,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         }
         let binary = RefcBinary::new_uninit(count);
         address = binary.as_ptr() as usize;
-        let term = self.install_refc_binary(binary, bit_len)?;
+        let term = self.install_refc_binary(binary, bit_len);
         Ok((term, address))
     }
 
@@ -5585,13 +5613,13 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             return Err(TermError::BadArg);
         }
         let owner = binary.share().ok_or(TermError::SystemLimit)?;
-        self.install_refc_owner(
+        Ok(self.install_refc_owner(
             owner,
             binary.as_ptr() as usize & 3,
             (binary.len() / 8) as u64,
             offset * 8,
             len * 8,
-        )
+        ))
     }
 
     /// Wrap a filled refc binary in its heap term: the `erts_build_proc_bin` step after
@@ -5600,7 +5628,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         if bit_len > binary.len().saturating_mul(8) {
             return Err(TermError::BadArg);
         }
-        self.install_refc_binary(binary, bit_len)
+        Ok(self.install_refc_binary(binary, bit_len))
     }
 
     /// `erts_wrap_refc_bitstring`: a binary term of `len` bytes at byte `offset` of the
@@ -5619,14 +5647,10 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         let adjustment = owner.payload_ptr() as usize & 3;
         // The overhead is the allocated size of the Binary (`bin->orig_size`).
         let size_words = (capacity / 8) as u64;
-        self.install_refc_owner(owner, adjustment, size_words, offset * 8, len * 8)
+        Ok(self.install_refc_owner(owner, adjustment, size_words, offset * 8, len * 8))
     }
 
-    fn install_refc_binary(
-        &mut self,
-        binary: RefcBinary,
-        bit_len: usize,
-    ) -> Result<Term, TermError> {
+    fn install_refc_binary(&mut self, binary: RefcBinary, bit_len: usize) -> Term {
         let adjustment = binary.as_ptr() as usize & 3;
         let size_words = (binary.len() / 8) as u64;
         self.install_refc_owner(binary.into_reference(), adjustment, size_words, 0, bit_len)
@@ -5639,11 +5663,11 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         size_words: u64,
         start_bit: usize,
         bit_len: usize,
-    ) -> Result<Term, TermError> {
+    ) -> Term {
         let binary_header = binary_owner.header_ptr();
         // erts_term_to_binary_int reserves the BinRef with HAlloc before
         // erts_wrap_refc_bitstring; the heap-fragment path is needed when young space is full.
-        let ref_ptr = self.heap.alloc_halloc(8).ok_or(TermError::SystemLimit)?;
+        let ref_ptr = self.heap.alloc_halloc(8);
         // SAFETY: the same allocation reserves three BinRef and five SubBits words.
         let sub_ptr = unsafe { ref_ptr.add(3) };
         // SAFETY: both word ranges are reserved; the BinRef token owns the Binary.
@@ -5658,7 +5682,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         }
         self.heap
             .link_bin_ref(ref_ptr, false, size_words, Some(binary_owner));
-        Ok(Term::from_ptr(sub_ptr, 2))
+        Term::from_ptr(sub_ptr, 2)
     }
 
     /// Build an on-heap bitstring by copying two byte ranges directly into its payload.
@@ -5759,12 +5783,13 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         let count = bit_len.div_ceil(8);
         let words = 2 + count.div_ceil(8);
         let p = if fragment_only {
-            self.heap.alloc_fragment_only(words)
+            self.heap
+                .alloc_fragment_only(words)
+                .unwrap_or_else(|| allocation_oom(words, 512))
         } else {
             // Port of erts/emulator/beam/erl_bits.c (erts_new_bitstring_refc), OTP-29.1.1.
             self.heap.alloc_halloc(words)
-        }
-        .ok_or(TermError::HeapFull)?;
+        };
         // SAFETY: the allocation covers the complete heap-bitstring header and rounded payload.
         let written_bits = unsafe {
             *p = (((words - 1) as u64) << 6) | HEAP_BITS;
@@ -5867,11 +5892,12 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         }
         let words = 5;
         let p = if fragment_only {
-            self.heap.alloc_fragment_only(words)
+            self.heap
+                .alloc_fragment_only(words)
+                .unwrap_or_else(|| allocation_oom(words, 512))
         } else {
-            self.heap.alloc(words)
-        }
-        .ok_or(TermError::HeapFull)?;
+            self.heap.alloc_halloc(words)
+        };
         let absolute = view.start_bit() + start;
         let adjustment = owner_adjustment(owner);
         // SAFETY: `words` reserves one five-word SUB_BITS; its original term is the
@@ -5918,7 +5944,9 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             }
         }
         if unique.len() > 32 {
-            return crate::hamt::build_hamt_from_unique_with_random(&unique, self.heap, random);
+            return Ok(crate::hamt::build_hamt_from_unique_with_random(
+                &unique, self.heap, random,
+            ));
         }
         let keys = self.tuple(&unique.iter().map(|p| p.0).collect::<Vec<_>>())?;
         let values: Vec<Term> = unique.iter().map(|p| p.1).collect();
@@ -5950,7 +5978,9 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             return Err(TermError::BadArg);
         }
         if pairs.len() > 32 {
-            return crate::hamt::build_hamt_from_unique_with_random(pairs, self.heap, random);
+            return Ok(crate::hamt::build_hamt_from_unique_with_random(
+                pairs, self.heap, random,
+            ));
         }
         let keys: Vec<Term> = pairs.iter().map(|pair| pair.0).collect();
         let values: Vec<Term> = pairs.iter().map(|pair| pair.1).collect();
@@ -5973,7 +6003,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         {
             return Err(TermError::BadArg);
         }
-        let p = self.words(3 + values.len())?;
+        let p = self.words(3 + values.len());
         // SAFETY: header, size, keys, values are reserved.
         unsafe {
             *p = MAP_HEADER_FLATMAP;
@@ -6105,7 +6135,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             .iter()
             .map(|(original_index, _)| fields[*original_index].1)
             .collect();
-        self.native_record_instance(definition, &values)
+        Ok(self.native_record_instance(definition, &values))
     }
     /// Port of erts/emulator/beam/beam_file.c:1100-1310 (parse_record_chunk), OTP-29.1.1.
     /// Build the literal `[Definition | DefaultValues]` cons of one compiler-emitted record:
@@ -6126,7 +6156,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             .map(|(original_index, _)| fields[*original_index].1.unwrap_or(Term::catch(0)))
             .collect();
         let defaults = self.tuple(&defaults)?;
-        self.cons(definition, defaults)
+        Ok(self.cons(definition, defaults))
     }
     fn record_definition_tuple(&mut self, layout: &RecordLayout) -> Result<Term, TermError> {
         let count = layout.sorted.len();
@@ -6136,7 +6166,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             .map(|index| Term::small(*index as i64).unwrap_or(Term::NIL))
             .collect();
         let order = self.tuple(&order)?;
-        let def = self.words(6 + count)?;
+        let def = self.words(6 + count);
         // SAFETY: definition tuple has header and 5 fields plus field keys.
         unsafe {
             *def = ((5 + count) as u64) << 6 | ARITY;
@@ -6178,15 +6208,11 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             let slot = values.get_mut(sorted_index).ok_or(TermError::BadArg)?;
             *slot = *value;
         }
-        self.native_record_instance(snapshot.definition, &values)
+        Ok(self.native_record_instance(snapshot.definition, &values))
     }
     /// Build an instance of `definition` from field values in atom-index order.
-    pub fn native_record_instance(
-        &mut self,
-        definition: Term,
-        values: &[Term],
-    ) -> Result<Term, TermError> {
-        let instance = self.words(2 + values.len())?;
+    pub fn native_record_instance(&mut self, definition: Term, values: &[Term]) -> Term {
+        let instance = self.words(2 + values.len());
         // SAFETY: instance has header, definition pointer, and all field values.
         unsafe {
             *instance = ((1 + values.len()) as u64) << 6 | RECORD;
@@ -6195,7 +6221,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
                 *instance.add(2 + i) = value.bits();
             }
         }
-        Ok(Term::from_ptr(instance, 2))
+        Term::from_ptr(instance, 2)
     }
     /// Construct a local fun, with a two-word head and captured environment.
     /// The runtime fun table owns the entry after this builder returns.
@@ -6203,7 +6229,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         let entry = crate::fun::fun_entry_get_or_make_stub(Arc::clone(entry));
         let header =
             crate::fun::local_header(entry.arity, free.len()).ok_or(TermError::SystemLimit)?;
-        let p = self.words(2 + free.len())?;
+        let p = self.words(2 + free.len());
         // SAFETY: header, entry pointer, and environment words were reserved.
         unsafe {
             *p = header;
@@ -6224,13 +6250,13 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         self.local_fun(&entry, free)
     }
     /// Construct an export fun with no environment.
-    pub fn export_fun(&mut self, entry: Arc<ExportEntry>) -> Result<Term, TermError> {
+    pub fn export_fun(&mut self, entry: Arc<ExportEntry>) -> Term {
         let entry =
             crate::fun::export_get_or_make_stub(entry.module(), entry.function(), entry.arity());
         // The fun is `entry`'s shared lambda; decoders pass the entry
         // `erts_export_get_or_make_stub` found.
         // Port of erts/emulator/beam/export.c:44-56 (create_shared_lambda), OTP-29.1.1.
-        Ok(crate::fun::export_lambda_entry(entry))
+        crate::fun::export_lambda_entry(entry)
     }
 
     /// Construct the shared lambda for an MFA through the runtime export table.
@@ -6240,20 +6266,20 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         module: crate::Atom,
         function: crate::Atom,
         arity: u32,
-    ) -> Result<Term, TermError> {
-        Ok(crate::fun::export_lambda(module, function, arity))
+    ) -> Term {
+        crate::fun::export_lambda(module, function, arity)
     }
 
     /// Build the heap object referenced by a global `Export.lambda` literal.
-    pub(crate) fn export_fun_in_heap(&mut self, entry: &ExportEntry) -> Result<Term, TermError> {
-        let p = self.words(2)?;
+    pub(crate) fn export_fun_in_heap(&mut self, entry: &ExportEntry) -> Term {
+        let p = self.words(2);
         store(p, crate::fun::export_header(entry.arity()));
         store(p.wrapping_add(1), std::ptr::from_ref(entry) as u64);
-        Ok(Term::from_ptr(p, 2))
+        Term::from_ptr(p, 2)
     }
     /// Construct an external pid with the OTP four-word ExternalThing head.
-    pub fn external_pid(&mut self, node: Node, index: u32, serial: u32) -> Result<Term, TermError> {
-        let p = self.words(4)?;
+    pub fn external_pid(&mut self, node: Node, index: u32, serial: u32) -> Term {
+        let p = self.words(4);
         // SAFETY: four words are reserved; `link_node` stores the counted node word.
         unsafe {
             *p = (3 << 6) | EXTERNAL_PID;
@@ -6262,11 +6288,11 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             *p.add(3) = (index as u64) | ((serial as u64) << 32);
         }
         self.heap.link_node(p, node);
-        Ok(Term::from_ptr(p, 2))
+        Term::from_ptr(p, 2)
     }
     /// Construct an external port.
-    pub fn external_port(&mut self, node: Node, id: u64) -> Result<Term, TermError> {
-        let p = self.words(4)?;
+    pub fn external_port(&mut self, node: Node, id: u64) -> Term {
+        let p = self.words(4);
         // SAFETY: four words are reserved; `link_node` stores the counted node word.
         unsafe {
             *p = (3 << 6) | EXTERNAL_PORT;
@@ -6275,14 +6301,14 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             *p.add(3) = id;
         }
         self.heap.link_node(p, node);
-        Ok(Term::from_ptr(p, 2))
+        Term::from_ptr(p, 2)
     }
     /// Construct an external ordinary or pid reference.
     // Port of erts/emulator/beam/erl_term.h:1142-1161 (ExternalThing layout), OTP-29.1.1.
     pub fn external_ref(&mut self, node: Node, ids: &[u32]) -> Result<Term, TermError> {
         check_external_ref(ids)?;
         let words = 3 + (ids.len() + 1).div_ceil(2);
-        let p = self.words(words)?;
+        let p = self.words(words);
         // SAFETY: words includes the external head and packed 32-bit count and ids.
         unsafe {
             *p = (((words - 1) as u64) << 6) | EXTERNAL_REF;
@@ -6308,7 +6334,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     }
     /// Construct an ordinary local reference (three 32-bit components).
     #[inline]
-    pub fn local_ref(&mut self, ids: [u32; 3]) -> Result<Term, TermError> {
+    pub fn local_ref(&mut self, ids: [u32; 3]) -> Term {
         Term::local_ref(self.heap, ids)
     }
 
@@ -6883,10 +6909,7 @@ impl ConsListBuilder {
 impl Term {
     /// Construct an ordinary local reference (three 32-bit components) directly on any heap.
     #[inline]
-    pub fn local_ref(
-        heap: &mut (impl HeapAlloc + ?Sized),
-        ids: [u32; 3],
-    ) -> Result<Self, TermError> {
+    pub fn local_ref(heap: &mut (impl HeapAlloc + ?Sized), ids: [u32; 3]) -> Self {
         Self::local_ref_with_pid(heap, ids, None)
     }
 
@@ -6921,7 +6944,7 @@ impl Term {
         let pid_data = pid.as_pid_data().ok_or(TermError::BadArg)?;
         let pid_word = pid.tagged_word();
         debug_assert_eq!(Term(pid_word).as_pid_data(), Some(pid_data));
-        Self::local_ref_with_pid(heap, ids, Some(pid_word))
+        Ok(Self::local_ref_with_pid(heap, ids, Some(pid_word)))
     }
 
     /// Construct a local PID reference from the serialized creator PID words.
@@ -6935,7 +6958,7 @@ impl Term {
         if Term(pid_data).as_pid_data().is_none() {
             return Err(TermError::BadArg);
         }
-        Self::local_ref_with_pid(heap, ids, Some(pid_data))
+        Ok(Self::local_ref_with_pid(heap, ids, Some(pid_data)))
     }
 
     // Port of erts/emulator/beam/erl_term.h:844-919 (`write_ref_thing` / `write_pid_ref_thing`), OTP-29.1.1.
@@ -6943,16 +6966,16 @@ impl Term {
         heap: &mut (impl HeapAlloc + ?Sized),
         mut ids: [u32; 3],
         pid_data: Option<u64>,
-    ) -> Result<Self, TermError> {
+    ) -> Self {
         if pid_data.is_some() {
             // Port of erts/emulator/beam/erl_bif_unique.h:108 (`ERTS_REF1_PID_MARKER_BIT__`),
             // OTP-29.1.1.
             ids[1] |= 1 << 16;
         }
         let words = if pid_data.is_some() { 4 } else { 3 };
-        let p = heap.alloc(words).ok_or(TermError::HeapFull)?;
+        let p = heap.alloc_halloc(words);
         crate::raw::write_ref_thing(p, ids, pid_data);
-        Ok(Term::from_ptr(p, 2))
+        Term::from_ptr(p, 2)
     }
 }
 
@@ -6990,7 +7013,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             None => TermBuilder::new(&mut *self.heap).record_definition_tuple(&layout)?,
         };
         let count = keys.len();
-        let ptr = self.words(2 + count)?;
+        let ptr = self.words(2 + count);
         store(ptr, ((1 + count) as u64) << 6 | RECORD);
         store(ptr.wrapping_add(1), definition.bits());
         let base = crate::raw::HeapSlotPtr::from_ptr(ptr).ok_or(TermError::BadArg)?;
@@ -7005,8 +7028,8 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
 
 impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     /// Box a reference to an opaque owner for NIF resources and future native handles.
-    pub fn magic_ref(&mut self, owner: crate::MagicBin) -> Result<Term, TermError> {
-        let p = self.words(3)?;
+    pub fn magic_ref(&mut self, owner: crate::MagicBin) -> Term {
+        let p = self.words(3);
         // Port of erts/emulator/beam/erl_term.h:883-890 (write_magic_ref_thing), OTP-29.1.1:
         // an ErtsMRefThing is header, magic binary pointer and the off-heap `next` slot.
         // erts_mk_magic_ref links the thing at the head of the off-heap list and charges
@@ -7017,7 +7040,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         let words = (owner.orig_size() / 8) as u64;
         self.heap.link_magic_ref(p, owner);
         self.heap.add_bin_vheap(words);
-        Ok(Term::from_ptr(p, 2))
+        Term::from_ptr(p, 2)
     }
 }
 

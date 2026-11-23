@@ -480,8 +480,7 @@ impl<'a> B2tContext<'a> {
         self.dc.res = 0;
         self.dc.next = arinsal_term::raw::HeapSlotPtr::from_ptr(&mut self.dc.res);
         self.dc.map_array.clear();
-        self.dc.factory =
-            Some(HeapFactory::proc_prealloc_init(heap, heap_words).map_err(map_term_build_error)?);
+        self.dc.factory = Some(HeapFactory::proc_prealloc_init(heap, heap_words));
         self.state = B2tState::Decode;
         Ok(())
     }
@@ -570,9 +569,7 @@ impl<'a> B2tContext<'a> {
                 self.used_prefix + checked
             };
             let mut builder = TermBuilder::new(fac);
-            let size = builder
-                .int_from_u64(used as u64)
-                .map_err(map_term_build_error)?;
+            let size = builder.int_from_u64(used as u64);
             builder.tuple(&[term, size]).map_err(map_term_build_error)
         } else {
             Ok(term)

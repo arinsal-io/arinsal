@@ -40,9 +40,7 @@ fn float_result(process: &mut Process, value: f64) -> Result<Term, VmError> {
     }
     // erts HAlloc: the process heap, or a heap fragment when it is full.
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    TermBuilder::new(&mut heap)
-        .float(value)
-        .map_err(|_| crate::natives::erl_process::system_limit())
+    Ok(TermBuilder::new(&mut heap).float(value))
 }
 
 fn math_call_1(
@@ -192,9 +190,7 @@ mod tests {
 
     fn call_unary(function: UnaryBif, value: f64) -> u64 {
         let mut process = Process::new();
-        let argument = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-            .float(value)
-            .unwrap();
+        let argument = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).float(value);
         let mut regs = [crate::native_hooks::raw(argument)];
         function(
             std::ptr::from_mut(&mut process).cast(),

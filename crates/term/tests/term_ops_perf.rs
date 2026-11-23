@@ -21,23 +21,20 @@ fn general_term_micro_gates() {
         .collect();
     let mut left_heap = VecHeap::new();
     let mut right_heap = VecHeap::new();
-    let left = build_hamt_from_unique(&entries, &mut left_heap).unwrap();
-    let right = build_hamt_from_unique(&entries, &mut right_heap).unwrap();
+    let left = build_hamt_from_unique(&entries, &mut left_heap);
+    let right = build_hamt_from_unique(&entries, &mut right_heap);
     assert!(exact_eq(left, right));
     let mut reordered_heap = VecHeap::new();
     let reordered = build_hamt_from_unique(
         &entries.iter().copied().rev().collect::<Vec<_>>(),
         &mut reordered_heap,
-    )
-    .unwrap();
+    );
     assert!(exact_eq(left, reordered));
 
     let mut source_heap = ProcessHeap::with_words(131_136);
     let mut list = Term::NIL;
     for n in 0..65_536 {
-        list = TermBuilder::new(&mut source_heap)
-            .cons(Term::small(n).unwrap(), list)
-            .unwrap();
+        list = TermBuilder::new(&mut source_heap).cons(Term::small(n).unwrap(), list);
     }
     let mut variant_heap = ProcessHeap::with_words(131_136);
     let variant = TermBuilder::new(&mut variant_heap)
@@ -214,8 +211,8 @@ fn equality_and_comparison_microbench_10m() {
     let hamt_pairs = (1..=40)
         .map(|key| (Term::small(key).unwrap(), Term::small(key).unwrap()))
         .collect::<Vec<_>>();
-    let hamt = build_hamt_from_unique(&hamt_pairs, &mut heap).unwrap();
-    let hamt_equal = build_hamt_from_unique(&hamt_pairs, &mut heap).unwrap();
+    let hamt = build_hamt_from_unique(&hamt_pairs, &mut heap);
+    let hamt_equal = build_hamt_from_unique(&hamt_pairs, &mut heap);
     let hamt_different_pairs = (1..=40)
         .map(|key| {
             (
@@ -224,7 +221,7 @@ fn equality_and_comparison_microbench_10m() {
             )
         })
         .collect::<Vec<_>>();
-    let hamt_different = build_hamt_from_unique(&hamt_different_pairs, &mut heap).unwrap();
+    let hamt_different = build_hamt_from_unique(&hamt_different_pairs, &mut heap);
     assert!(hamt.is_hashmap(), "the OTP 40-entry fixture is a HAMT");
     let atom_a = Term::atom(global_atoms().intern("eq_cmp_bench_alpha").unwrap());
     let atom_b = Term::atom(global_atoms().intern("eq_cmp_bench_beta").unwrap());

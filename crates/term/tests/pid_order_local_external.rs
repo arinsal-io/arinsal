@@ -18,9 +18,9 @@ fn local_pid_orders_against_external_pids_by_node_name() {
     let mut heap = ProcessHeap::with_words(1024);
     let local = Term::pid(60, 0).unwrap();
     let mut builder = TermBuilder::new(&mut heap);
-    let a = builder.external_pid(before, 60, 0).unwrap();
-    let z = builder.external_pid(after, 60, 0).unwrap();
-    let later_creation = builder.external_pid(same_name, 60, 0).unwrap();
+    let a = builder.external_pid(before, 60, 0);
+    let z = builder.external_pid(after, 60, 0);
+    let later_creation = builder.external_pid(same_name, 60, 0);
     // Same serial and number, so the node name decides.
     assert_eq!(cmp(a, local), Ordering::Less);
     assert_eq!(cmp(local, a), Ordering::Greater);

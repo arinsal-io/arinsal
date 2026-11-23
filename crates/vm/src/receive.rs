@@ -800,9 +800,7 @@ impl Process {
             let Some(ix) = process.recv_marker_alloc(blk) else {
                 return Ok(None);
             };
-            let id_term = TermBuilder::new(&mut process.heap)
-                .int_from_i64(id)
-                .map_err(|_| crate::natives::erl_process::system_limit())?;
+            let id_term = TermBuilder::new(&mut process.heap).int_from_i64(id);
             process.uniq_counter = process.uniq_counter.wrapping_add(1);
             blk.as_mut().expect("allocated").refs[ix] = id_term;
             process.recv_marker_insert(blk.as_mut().expect("allocated"), ix, false);

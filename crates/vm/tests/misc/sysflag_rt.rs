@@ -163,13 +163,24 @@ bind_orderings() ->
              no_node_thread_spread],
     Results = [begin
                    Old = outcome(fun() -> erlang:system_flag(scheduler_bind_type, Type) end),
-                   timer:sleep(10),
+                   await_schedulers(),
                    {Type, Old,
                     outcome(fun() -> erlang:system_info(scheduler_bind_type) end),
                     outcome(fun() -> erlang:system_info(scheduler_bindings) end)}
                end || Type <- Types],
     erlang:system_flag(scheduler_bind_type, unbound),
     Results.
+
+await_schedulers() ->
+    Parent = self(),
+    Ref = make_ref(),
+    Schedulers = lists:seq(1, erlang:system_info(schedulers_online)),
+    %% Yield so the scheduler checks its run queue again after the notification.
+    [spawn_opt(fun() -> erlang:yield(), Parent ! {Ref, N} end, [{scheduler, N}])
+     || N <- Schedulers],
+    [receive {Ref, N} -> ok after 5000 -> error({scheduler_ack_timeout, N}) end
+     || N <- Schedulers],
+    ok.
 
 bind_defined_orderings() ->
     Topology = [{processor, [{core, {logical, 0}}, {core, {logical, 1}}]},

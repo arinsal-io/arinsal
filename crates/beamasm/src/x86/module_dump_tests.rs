@@ -276,19 +276,14 @@ fn extra_literal(
             let value: i128 = text
                 .parse()
                 .map_err(|error| format!("bignum {text}: {error}"))?;
-            Ok(TermBuilder::new(heap)
-                .int_from_i128(value)
-                .map_err(|error| format!("bignum {text}: {error:?}"))?
-                .word())
+            Ok(TermBuilder::new(heap).int_from_i128(value).word())
         }
         NewLiteral::Tuple(elements) => {
             let mut terms = Vec::with_capacity(elements.len());
             for element in elements {
                 terms.push(match *element {
                     LiteralElement::Atom(atom) => Term::atom(Atom(atom)),
-                    LiteralElement::Small(value) => TermBuilder::new(heap)
-                        .int_from_i64(value)
-                        .map_err(|error| format!("tuple small: {error:?}"))?,
+                    LiteralElement::Small(value) => TermBuilder::new(heap).int_from_i64(value),
                     LiteralElement::Nil => Term::NIL,
                     LiteralElement::Literal(index) => {
                         term_from_bits(ba.beamfile_get_literal(i64::from(index)))
@@ -325,10 +320,7 @@ fn massage(
         }
         let index = *next_dynamic;
         *next_dynamic -= 1;
-        let word = TermBuilder::new(heap)
-            .int_from_i64(value)
-            .map_err(|error| format!("dynamic integer {value}: {error:?}"))?
-            .word();
+        let word = TermBuilder::new(heap).int_from_i64(value).word();
         ba.set_beam_literal(index, word);
         Ok(ArgVal::Literal(index))
     };

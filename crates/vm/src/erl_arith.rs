@@ -63,7 +63,7 @@ fn arithmetic(
 fn finish(process: &mut Process, result: ArithResult) -> u64 {
     match result {
         Ok(value) => crate::native_hooks::raw(value),
-        Err(ArithError::HeapFull { .. } | ArithError::SystemLimit) => {
+        Err(ArithError::SystemLimit) => {
             process.heap.abi.exc.freason = exc::EXC_SYSTEM_LIMIT;
             process.heap.abi.exc.fvalue =
                 crate::native_hooks::raw(Term::atom(arinsal_term::atoms::SYSTEM_LIMIT));
@@ -385,10 +385,7 @@ mod tests {
         let (lhs, rhs) = {
             let mut heap = crate::ProcessHeapHandle(&mut process.heap);
             let mut builder = arinsal_term::TermBuilder::new(&mut heap);
-            (
-                builder.int_from_i128(value).unwrap(),
-                Term::small(17).unwrap(),
-            )
+            (builder.int_from_i128(value), Term::small(17).unwrap())
         };
         let lhs = crate::native_hooks::raw(lhs);
         let rhs = crate::native_hooks::raw(rhs);
@@ -588,9 +585,7 @@ mod tests {
         let mut process = Process::new();
         let big = {
             let mut heap = crate::ProcessHeapHandle(&mut process.heap);
-            arinsal_term::TermBuilder::new(&mut heap)
-                .int_from_i128((1_i128 << 100) + 123)
-                .unwrap()
+            arinsal_term::TermBuilder::new(&mut heap).int_from_i128((1_i128 << 100) + 123)
         };
         let big = crate::native_hooks::raw(big);
         let small = crate::native_hooks::raw(Term::small(-1).unwrap());

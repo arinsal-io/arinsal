@@ -1,4 +1,5 @@
 use arinsal_term::Term;
+use similar_asserts::assert_eq;
 use std::process::Command;
 
 #[test]
@@ -117,7 +118,15 @@ fn continuations_survive_stack_collection() {
     let source = dir.join("stack_gc.erl");
     std::fs::write(
         &source,
-        "-module(stack_gc).\n-export([f/1]).\nf(0)->0; f(N)->T={N,N}, f(N-1)+element(1,T).\n",
+        "-module(stack_gc).
+         -export([run/1]).
+         run(N) ->
+             {Before, _, _} = erlang:statistics(garbage_collection),
+             Value = f(N),
+             {After, _, _} = erlang:statistics(garbage_collection),
+             {Value, After > Before}.
+         f(0)->0; f(N)->T={N,N}, f(N-1)+element(1,T).
+        ",
     )
     .unwrap();
     let compiled = match Command::new("erlc")
@@ -140,21 +149,17 @@ fn continuations_survive_stack_collection() {
     let otp = Command::new("erl")
         .args(["-noshell", "-pa"])
         .arg(&dir)
-        .args(["-eval", "io:format(\"~p\", [stack_gc:f(1000)]), halt()."])
+        .args(["-eval", "io:format(\"~p\", [stack_gc:run(1000)]), halt()."])
         .output()
         .unwrap();
     assert!(otp.status.success());
     let mut vm = crate::common::node_with_dir(&dir);
     let result = vm
-        .eval_exported("stack_gc", "f", &[Term::small(1000).unwrap()])
+        .eval_exported("stack_gc", "run", &[Term::small(1000).unwrap()])
         .unwrap();
-    assert_eq!(
-        result.term.to_string(),
-        String::from_utf8(otp.stdout).unwrap()
-    );
-    assert!(
-        result.stats.gc.collections > 0,
-        "recursion did not exercise stack collection"
-    );
+    let actual = arinsal_term::to_owned(result.term).unwrap().to_string();
+    let expected = String::from_utf8(otp.stdout).unwrap();
+    assert_eq!(expected, "{500500,true}");
+    assert_eq!(actual, expected);
     let _ = std::fs::remove_dir_all(dir);
 }

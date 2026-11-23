@@ -139,7 +139,7 @@ impl DmcErrInfo {
             );
         }
         for entry in entries.into_iter().rev() {
-            list = builder.cons(entry, list)?;
+            list = builder.cons(entry, list);
         }
         Ok(list)
     }
@@ -504,7 +504,7 @@ fn const_value(term: Term, heap: &mut VecHeap) -> DmcResult<Term> {
             let (head, tail) = cons(term).ok_or(DmcFail::Fail)?;
             let head = const_value(head, heap)?;
             let tail = const_value(tail, heap)?;
-            Ok(TermBuilder::new(heap).cons(head, tail)?)
+            Ok(TermBuilder::new(heap).cons(head, tail))
         }
         TermKind::Tuple => {
             let items = tuple_items(term);
@@ -1527,7 +1527,7 @@ fn match_compact(
                 let (head, tail) = cons(term).ok_or(DmcFail::Fail)?;
                 let head = rewrite(head, map, heap)?;
                 let tail = rewrite(tail, map, heap)?;
-                TermBuilder::new(heap).cons(head, tail)?
+                TermBuilder::new(heap).cons(head, tail)
             }
             TermKind::Tuple => {
                 let mut values = Vec::new();

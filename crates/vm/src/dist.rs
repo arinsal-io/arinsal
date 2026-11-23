@@ -97,7 +97,7 @@ fn new_connection(process: &mut Process, node: Term) -> Result<Term, VmError> {
     let (conn_id, entry_ref) = node_tables::lock()
         .new_connection(name)
         .ok_or_else(badarg)?;
-    let reference = crate::signals::reference(process, entry_ref)?;
+    let reference = crate::signals::reference(process, entry_ref);
     tuple(process, vec![integer(u64::from(conn_id)), reference])
 }
 
@@ -473,8 +473,7 @@ fn setup_connection_distctrl(
     let reference = Term::local_ref(
         &mut bp,
         arinsal_sched::unique::ordinary_ref_words(entry_ref),
-    )
-    .map_err(|error| VmError::Unsupported(format!("dhandle: {error:?}")))?;
+    );
     let dhandle = TermBuilder::new(&mut bp)
         .tuple(&[integer(u64::from(conn_id)), reference])
         .map_err(|error| VmError::Unsupported(format!("dhandle: {error:?}")))?;
@@ -504,7 +503,7 @@ fn notify_dist_ctrlr(
 }
 
 fn dhandle_term(process: &mut Process, conn_id: u32, entry_ref: u64) -> Result<Term, VmError> {
-    let reference = crate::signals::reference(process, entry_ref)?;
+    let reference = crate::signals::reference(process, entry_ref);
     tuple(process, vec![integer(u64::from(conn_id)), reference])
 }
 
@@ -583,8 +582,7 @@ pub(crate) fn get_data(
         // 2-tuple; the size is a small.
         hsz += 3;
     }
-    let mut hp =
-        arinsal_term::HeapReservation::new(&mut process.heap, hsz).map_err(|_| badarg())?;
+    let mut hp = arinsal_term::HeapReservation::new(&mut process.heap, hsz);
     let mut builder = arinsal_term::TermBuilder::new(&mut hp);
     let mut parts = Vec::with_capacity(elems.len());
     for elem in elems {
@@ -864,8 +862,7 @@ fn net_message(
     let mut ctl = arinsal_term::message::NodeFragment::new_message_buffer(ctl_len as usize);
     let arg = {
         let mut target = ctl.fragment_mut();
-        let mut factory = arinsal_term::HeapReservation::new(&mut target, ctl_len as usize)
-            .map_err(|_| badarg())?;
+        let mut factory = arinsal_term::HeapReservation::new(&mut target, ctl_len as usize);
         erts_decode_dist_ext(None, &mut factory, &mut edep, false).ok_or_else(badarg)?
     };
     // The payload is sized by its receiver (`erts_decode_dist_ext_size(edep, 1, 1)`).
@@ -1572,9 +1569,7 @@ fn notify_auto_connect(
     let mut heap = arinsal_term::VecHeap::with_initial_chunk_words(16);
     let conn = Term::small(i64::from(conn_id)).ok_or_else(badarg)?;
     let mut builder = TermBuilder::new(&mut heap);
-    let dref = builder
-        .local_ref(arinsal_sched::unique::ordinary_ref_words(entry_ref))
-        .map_err(|_| badarg())?;
+    let dref = builder.local_ref(arinsal_sched::unique::ordinary_ref_words(entry_ref));
     let dhandle = builder.tuple(&[conn, dref]).map_err(|_| badarg())?;
     let msg = builder
         .tuple(&[atom_term("auto_connect")?, atom_term(node)?, dhandle])
@@ -2186,9 +2181,7 @@ fn transcode_spawn_notsup(runtime: &crate::process::Runtime, handle: u64, ctl: &
     let mut heap = arinsal_term::message::NodeFragment::new_message_buffer(hsz);
     let ctl_msg = {
         let mut target = heap.fragment_mut();
-        let Ok(mut factory) = arinsal_term::HeapReservation::new(&mut target, hsz) else {
-            return;
-        };
+        let mut factory = arinsal_term::HeapReservation::new(&mut target, hsz);
         erts_decode_dist_ext(None, &mut factory, &mut edep, false)
     };
     let Some(tuple) = ctl_msg.and_then(|ctl| arinsal_term::raw::Tuple::try_from(ctl).ok()) else {
@@ -2376,7 +2369,7 @@ pub(crate) fn spawn_reply_message(
     let status = if data.is_success() { "ok" } else { "error" };
     // The reference is the request's own local reference (erts `ref` of the spawn request):
     // an owned remote-style copy would not compare equal to it with `=:=`.
-    let reference = crate::signals::reference(process, data.id)?;
+    let reference = crate::signals::reference(process, data.id);
     let result = copy_term(data.result, &mut process.heap).map_err(|_| badarg())?;
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
@@ -2396,7 +2389,7 @@ pub(crate) fn spawn_down_message(
     reason: Term,
 ) -> Result<Term, VmError> {
     let tag = spawn_reply_tag(process, spawn_reply_tag_of(info))?;
-    let reference = crate::signals::reference(process, id)?;
+    let reference = crate::signals::reference(process, id);
     tuple(
         process,
         vec![
@@ -2731,8 +2724,7 @@ fn handle_spawn_request(
     let mut hfrag = arinsal_term::message::NodeFragment::new_message_buffer(need as usize);
     let arguments = {
         let mut target = hfrag.fragment_mut();
-        let mut factory =
-            arinsal_term::HeapReservation::new(&mut target, need as usize).map_err(|_| badarg())?;
+        let mut factory = arinsal_term::HeapReservation::new(&mut target, need as usize);
         let arguments =
             erts_decode_dist_ext(None, &mut factory, &mut edep, false).ok_or_else(badarg)?;
         to_owned(arguments).map_err(|_| badarg())?
@@ -3031,7 +3023,7 @@ pub(crate) fn monitor_remote(
     let reference = if alias_mode.is_some() {
         crate::signals::pid_reference(process, id, ctx.pid())?
     } else {
-        crate::signals::reference(process, id)?
+        crate::signals::reference(process, id)
     };
     // DOP_MONITOR_P ToProc is a pid or registered name atom (not {Name,Node}).
     let wire_target = match &target {

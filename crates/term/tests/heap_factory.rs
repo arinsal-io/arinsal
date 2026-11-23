@@ -4,6 +4,7 @@
 mod test_support;
 
 use arinsal_term::{HeapFactory, ProcessHeap};
+use similar_asserts::assert_eq;
 
 fn fill(block: &mut arinsal_term::HeapReservation<'_, ProcessHeap>, words: usize) {
     let cur = block.cursor();
@@ -17,7 +18,7 @@ mod support;
 fn close_releases_the_unused_tail() {
     let mut heap = ProcessHeap::with_words(64);
     let before = heap.used_words();
-    let mut factory = HeapFactory::proc_prealloc_init(&mut heap, 16).unwrap();
+    let mut factory = HeapFactory::proc_prealloc_init(&mut heap, 16);
     let mut block = factory.open(&mut heap);
     fill(&mut block, 5);
     factory.park(block);
@@ -29,7 +30,7 @@ fn close_releases_the_unused_tail() {
 fn parked_block_keeps_its_cursor_between_slices() {
     let mut heap = ProcessHeap::with_words(64);
     let before = heap.used_words();
-    let mut factory = HeapFactory::proc_prealloc_init(&mut heap, 16).unwrap();
+    let mut factory = HeapFactory::proc_prealloc_init(&mut heap, 16);
     for _ in 0..3 {
         let mut block = factory.open(&mut heap);
         fill(&mut block, 4);
@@ -43,7 +44,7 @@ fn parked_block_keeps_its_cursor_between_slices() {
 fn undo_restores_the_heap_top() {
     let mut heap = ProcessHeap::with_words(64);
     let before = heap.used_words();
-    let mut factory = HeapFactory::proc_prealloc_init(&mut heap, 16).unwrap();
+    let mut factory = HeapFactory::proc_prealloc_init(&mut heap, 16);
     let mut block = factory.open(&mut heap);
     fill(&mut block, 9);
     factory.park(block);
@@ -56,7 +57,7 @@ fn undo_after_a_dropped_block_and_a_fragment_restores_the_state() {
     let mut heap = ProcessHeap::with_words(8);
     let before = heap.used_words();
     // Larger than the young heap: lands in a heap fragment, which `undo` frees.
-    let mut factory = HeapFactory::proc_prealloc_init(&mut heap, 100).unwrap();
+    let mut factory = HeapFactory::proc_prealloc_init(&mut heap, 100);
     let mut block = factory.open(&mut heap);
     fill(&mut block, 30);
     drop(block);

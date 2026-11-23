@@ -192,10 +192,8 @@ fn moved_maps_projection_collision_nodes_match_otp_through_vm() {
             arinsal_term::Term::small(value).unwrap(),
         )
     });
-    let mut leaves = arinsal_term::hashmap_leaves_hashed(&entries, &mut heap).unwrap();
-    let map = arinsal_term::hashmap_from_unsorted_array(&mut leaves, false, &mut heap)
-        .unwrap()
-        .unwrap();
+    let mut leaves = arinsal_term::hashmap_leaves_hashed(&entries, &mut heap);
+    let map = arinsal_term::hashmap_from_unsorted_array(&mut leaves, false, &mut heap).unwrap();
     assert!(map.is_hashmap());
 
     let mut vm = crate::common::node();

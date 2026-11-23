@@ -727,13 +727,11 @@ fn trace_timestamp(heap: &mut arinsal_term::VecHeap, flags: u64) -> Option<Term>
         return TermBuilder::new(heap).tuple(&stamp).ok();
     }
 
-    let monotonic = TermBuilder::new(heap)
-        .int_from_i128(arinsal_sched::erl_time_sup::monotonic_time_nanos())
-        .ok()?;
+    let monotonic =
+        TermBuilder::new(heap).int_from_i128(arinsal_sched::erl_time_sup::monotonic_time_nanos());
     if flags & STRICT_MONOTONIC != 0 {
-        let unique = TermBuilder::new(heap)
-            .int_from_i128(arinsal_sched::unique::next_unique_monotonic())
-            .ok()?;
+        let unique =
+            TermBuilder::new(heap).int_from_i128(arinsal_sched::unique::next_unique_monotonic());
         return TermBuilder::new(heap).tuple(&[monotonic, unique]).ok();
     }
     Some(monotonic)

@@ -1435,9 +1435,11 @@ impl Process {
     {
         let mut heap = arinsal_term::message::MessageHeapBlock::with_words(words);
         let from = make_from(&mut heap)?;
-        let tuple = TermBuilder::new(&mut heap)
-            .tuple3(Term::atom(arinsal_term::atoms::EXIT_2), from, reason)
-            .map_err(|error| VmError::Unsupported(format!("signal EXIT tuple: {error:?}")))?;
+        let tuple = TermBuilder::new(&mut heap).tuple3(
+            Term::atom(arinsal_term::atoms::EXIT_2),
+            from,
+            reason,
+        );
         self.heap.adopt_message_heap_block(heap);
         Ok(tuple)
     }
@@ -1543,7 +1545,7 @@ pub(crate) fn erts_proc_sig_send_rpc_request(
 ) -> Result<Option<Term>, VmError> {
     let (id, res) = if reply {
         let id = c_p.next_ref();
-        let res = crate::signals::reference(c_p, id)?;
+        let res = crate::signals::reference(c_p, id);
         crate::port::set_save_end(c_p, ctx);
         (Some(id), res)
     } else {
@@ -1616,8 +1618,7 @@ impl Process {
             };
             drop(bp);
             let reference =
-                Term::local_ref(&mut heap, arinsal_sched::unique::ordinary_ref_words(id))
-                    .map_err(|error| VmError::Unsupported(format!("rpc reply: {error:?}")))?;
+                Term::local_ref(&mut heap, arinsal_sched::unique::ordinary_ref_words(id));
             let msg = TermBuilder::new(&mut heap)
                 .tuple(&[reference, res])
                 .map_err(|error| VmError::Unsupported(format!("rpc reply: {error:?}")))?;

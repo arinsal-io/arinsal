@@ -179,7 +179,7 @@ mod tests {
         let mut hfrag = arinsal_term::message::NodeFragment::new_message_buffer(need as usize);
         let term = {
             let mut target = hfrag.fragment_mut();
-            let mut fac = HeapReservation::new(&mut target, need as usize).ok()?;
+            let mut fac = HeapReservation::new(&mut target, need as usize);
             erts_decode_dist_ext(None, &mut fac, edep, false)?
         };
         Some((term, hfrag))

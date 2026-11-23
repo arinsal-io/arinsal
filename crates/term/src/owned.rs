@@ -22,11 +22,11 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
     while let Some(task) = tasks.pop() {
         match task {
             Task::Visit(value) => match value {
-                OwnedTerm::Int(n) => values.push(builder.int_from_i64(*n)?),
+                OwnedTerm::Int(n) => values.push(builder.int_from_i64(*n)),
                 OwnedTerm::BigInt(n) => {
                     values.push(builder.int_from_digits(n.digits(), n.is_negative())?)
                 }
-                OwnedTerm::Float(n) => values.push(builder.float(*n)?),
+                OwnedTerm::Float(n) => values.push(builder.float(*n)),
                 OwnedTerm::Atom(name) => values.push(Term::atom(
                     global_atoms()
                         .intern(name)
@@ -63,7 +63,7 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                 }
                 OwnedTerm::MagicRef(handle) => {
                     let owner = crate::magic_handle_owner(handle).ok_or(TermError::BadArg)?;
-                    values.push(builder.magic_ref(owner)?);
+                    values.push(builder.magic_ref(owner));
                 }
                 OwnedTerm::Pid {
                     node,
@@ -98,11 +98,11 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                         .then(|| MagicBin::lookup_saved_numbers(local_ids))
                         .flatten();
                     values.push(match saved {
-                        Some(owner) => builder.magic_ref(owner)?,
+                        Some(owner) => builder.magic_ref(owner),
                         None if ids.len() == 5 && ids[1] & (1 << 16) != 0 => {
                             builder.local_pid_ref_from_words(local_ids, ids[3], ids[4])?
                         }
-                        None => builder.local_ref(local_ids)?,
+                        None => builder.local_ref(local_ids),
                     });
                 }
                 OwnedTerm::Pid {
@@ -114,13 +114,13 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                     let name = global_atoms()
                         .intern(node)
                         .map_err(|_| TermError::SystemLimit)?;
-                    values.push(builder.external_pid(Node::new(name, *creation), *id, *serial)?);
+                    values.push(builder.external_pid(Node::new(name, *creation), *id, *serial));
                 }
                 OwnedTerm::Port { node, id, creation } => {
                     let name = global_atoms()
                         .intern(node)
                         .map_err(|_| TermError::SystemLimit)?;
-                    values.push(builder.external_port(Node::new(name, *creation), *id)?);
+                    values.push(builder.external_port(Node::new(name, *creation), *id));
                 }
                 OwnedTerm::Ref {
                     node,
@@ -143,7 +143,7 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                     let function = global_atoms()
                         .intern(function)
                         .map_err(|_| TermError::SystemLimit)?;
-                    values.push(builder.export_fun_by_mfa(module, function, *arity)?);
+                    values.push(builder.export_fun_by_mfa(module, function, *arity));
                 }
                 OwnedTerm::Fun { pid, free_vars, .. } => {
                     tasks.push(Task::Fun(value));
@@ -233,7 +233,7 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                 let start = values.len() - n - 1;
                 let mut tail = values[values.len() - 1];
                 for i in (start..values.len() - 1).rev() {
-                    tail = builder.cons(values[i], tail)?;
+                    tail = builder.cons(values[i], tail);
                 }
                 values.truncate(start);
                 values.push(tail);

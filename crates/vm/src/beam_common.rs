@@ -403,7 +403,7 @@ pub extern "C" fn erts_gc_new_map(
         return set_system_limit(process);
     }
     let stack = process.heap.abi.stop.cast_const();
-    match arinsal_maps::gc_new_map(
+    raw(arinsal_maps::gc_new_map(
         n,
         |index| {
             term(
@@ -411,10 +411,7 @@ pub extern "C" fn erts_gc_new_map(
             )
         },
         &mut crate::ProcessHeapHandle(&mut process.heap),
-    ) {
-        Ok(map) => raw(map),
-        Err(error) => set_map_error(process, error),
-    }
+    ))
 }
 
 /// Builds a compiler-literal-key flatmap from embedded values.
@@ -630,8 +627,7 @@ mod tests {
         let base_map = arinsal_maps::from_pairs(
             &[(key_a, one), (key_b, two)],
             &mut crate::ProcessHeapHandle(&mut process.heap),
-        )
-        .unwrap();
+        );
         let data = [raw(key_a), raw(one), raw(key_b), raw(two)];
         let map = erts_gc_new_map(
             process.native_header(),

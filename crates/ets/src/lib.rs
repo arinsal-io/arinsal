@@ -356,7 +356,7 @@ impl CountContinuation {
         }
         let tid = table.tid_term(dst)?;
         let program = copy_term(self.program_ref, dst)?;
-        let total = TermBuilder::new(dst).int_from_i128(self.total as i128)?;
+        let total = TermBuilder::new(dst).int_from_i128(self.total as i128);
         if table.options.table_type == TableType::OrderedSet {
             let key = copy_term(self.last_key.ok_or(EtsError::BadArg)?, dst)?;
             Ok(TermBuilder::new(dst).tuple(&[tid, key, Term::NIL, program, total])?)
@@ -558,7 +558,6 @@ fn integer_is_negative(term: Term) -> bool {
 
 fn arithmetic_error(error: ArithError) -> EtsError {
     match error {
-        ArithError::HeapFull { .. } => EtsError::Term(TermError::HeapFull),
         ArithError::SystemLimit => EtsError::Term(TermError::SystemLimit),
         ArithError::Badarith | ArithError::Badarg => EtsError::BadArg,
     }
@@ -659,11 +658,11 @@ fn decode_ets_fast<H: HeapAlloc>(bytes: &[u8], dst: &mut H) -> Result<Term, EtsE
             97 => Term::small(be(bytes, pos, 1) as i64).ok_or(EtsError::BadArg)?,
             98 => {
                 let value = be(bytes, pos, 4) as u32 as i32;
-                TermBuilder::new(dst).int_from_i64(i64::from(value))?
+                TermBuilder::new(dst).int_from_i64(i64::from(value))
             }
             70 => {
                 let bits = be(bytes, pos, 8);
-                TermBuilder::new(dst).float(f64::from_bits(bits))?
+                TermBuilder::new(dst).float(f64::from_bits(bits))
             }
             b'I' => Term::atom(Atom(be(bytes, pos, 2) as u32)),
             b'K' => Term::atom(Atom(be(bytes, pos, 3) as u32)),
@@ -695,7 +694,7 @@ fn decode_ets_fast<H: HeapAlloc>(bytes: &[u8], dst: &mut H) -> Result<Term, EtsE
                 let mut list = build(bytes, pos, dst)?;
                 let mut builder = TermBuilder::new(dst);
                 for element in elements.into_iter().rev() {
-                    list = builder.cons(element, list)?;
+                    list = builder.cons(element, list);
                 }
                 list
             }
@@ -720,7 +719,7 @@ fn decode_ets_fast<H: HeapAlloc>(bytes: &[u8], dst: &mut H) -> Result<Term, EtsE
                     be(bytes, pos, 4) as u32,
                     be(bytes, pos, 4) as u32,
                 ];
-                TermBuilder::new(dst).local_ref(ids)?
+                TermBuilder::new(dst).local_ref(ids)
             }
         })
     }
@@ -1160,8 +1159,7 @@ impl StoredTerm {
             if let Some(size) = flat {
                 let block = store(old, fresh, size, |heap| {
                     arinsal_term::copy_flat_tuple(term, heap)
-                        .unwrap_or(Err(TermError::BadArg))
-                        .map_err(EtsError::from)
+                        .ok_or(EtsError::from(TermError::BadArg))
                 })?;
                 block.set_uncompressed_meta(prefix_words, size, true);
                 return Ok(());
@@ -1415,7 +1413,7 @@ impl StoredTerm {
                 .get(index)
                 .and_then(Option::as_ref)
             {
-                return Ok(TermBuilder::new(dst).magic_ref(owner.clone())?);
+                return Ok(TermBuilder::new(dst).magic_ref(owner.clone()));
             }
             let mut ext = Vec::with_capacity(bytes.len() + 1);
             ext.push(131);
@@ -1537,7 +1535,7 @@ impl StoredTerm {
                     .get(index)
                     .and_then(Option::as_ref)
                 {
-                    elements.push(TermBuilder::new(dst).magic_ref(owner.clone())?);
+                    elements.push(TermBuilder::new(dst).magic_ref(owner.clone()));
                     continue;
                 }
                 if ets_fast_supported(bytes) {
@@ -1578,7 +1576,7 @@ impl StoredTerm {
                     .get(index)
                     .and_then(Option::as_ref)
                 {
-                    TermBuilder::new(dst).magic_ref(owner.clone())?
+                    TermBuilder::new(dst).magic_ref(owner.clone())
                 } else if ets_fast_supported(bytes) {
                     decode_ets_fast(bytes, dst)?
                 } else {
@@ -1603,10 +1601,10 @@ impl StoredTerm {
         if self.shallow() && !self.compressed_elements().iter().any(Option::is_some) {
             let mut heap = ObjectAndListHeap::new(dst, self.words().len());
             let copied = self.copy_out(&mut heap)?;
-            return Ok(TermBuilder::new(&mut heap).cons(copied, Term::NIL)?);
+            return Ok(TermBuilder::new(&mut heap).cons(copied, Term::NIL));
         }
         let copied = self.copy_out(dst)?;
-        Ok(TermBuilder::new(dst).cons(copied, Term::NIL)?)
+        Ok(TermBuilder::new(dst).cons(copied, Term::NIL))
     }
 
     fn accounted_words(
@@ -1636,9 +1634,9 @@ impl StoredTerm {
         let mut terms = Vec::with_capacity(off_heap.binary_refs.len());
         for binary in off_heap.binary_refs.iter().rev() {
             let mut builder = TermBuilder::new(dst);
-            let address = builder.int_from_i128(binary.header_ptr() as usize as i128)?;
-            let size = builder.int_from_i128(binary.capacity().ok_or(EtsError::BadArg)? as i128)?;
-            let refc = builder.int_from_i128(binary.ref_count().ok_or(EtsError::BadArg)? as i128)?;
+            let address = builder.int_from_i128(binary.header_ptr() as usize as i128);
+            let size = builder.int_from_i128(binary.capacity().ok_or(EtsError::BadArg)? as i128);
+            let refc = builder.int_from_i128(binary.ref_count().ok_or(EtsError::BadArg)? as i128);
             terms.push(builder.tuple(&[address, size, refc])?);
         }
         Ok(terms)
@@ -1716,6 +1714,52 @@ impl<'a, H> ObjectAndListHeap<'a, H> {
 }
 
 impl<H: HeapAlloc> HeapAlloc for ObjectAndListHeap<'_, H> {
+    fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
+        if let Some(block) = self.block {
+            let end = self.used + words;
+            if end <= self.copy_words + 2 {
+                let start = self.used;
+                self.used = end;
+                return block.wrapping_add(start);
+            }
+            return self.dst.alloc_halloc(words);
+        }
+        if words != self.copy_words {
+            return self.dst.alloc_halloc(words);
+        }
+        let total = self
+            .copy_words
+            .checked_add(2)
+            .expect("validated ETS object size");
+        let block = self.dst.alloc_halloc(total);
+        self.used = words;
+        self.block = Some(block);
+        block
+    }
+
+    fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
+        if let Some(block) = self.block {
+            let end = self.used + words;
+            if end <= self.copy_words + 2 {
+                let start = self.used;
+                self.used = end;
+                return block.wrapping_add(start);
+            }
+            return self.dst.alloc_halloc_with_extra(words, extra);
+        }
+        if words != self.copy_words {
+            return self.dst.alloc_halloc_with_extra(words, extra);
+        }
+        let total = self
+            .copy_words
+            .checked_add(2)
+            .expect("validated ETS object size");
+        let block = self.dst.alloc_halloc_with_extra(total, extra);
+        self.used = words;
+        self.block = Some(block);
+        block
+    }
+
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
         if let Some(block) = self.block {
             let end = self.used.checked_add(words)?;
@@ -2644,7 +2688,7 @@ impl Table {
             .get()
             .and_then(MagicWeak::upgrade)
             .ok_or(EtsError::NoTable)?;
-        Ok(TermBuilder::new(dst).magic_ref(owner)?)
+        Ok(TermBuilder::new(dst).magic_ref(owner))
     }
 
     fn tid(&self) -> Tid {
@@ -2968,7 +3012,7 @@ impl Table {
             {
                 return Ok(term);
             }
-            Ok(TermBuilder::new(dst).int_from_i128(value as i128)?)
+            Ok(TermBuilder::new(dst).int_from_i128(value as i128))
         };
         match key {
             "id" => Ok(self.tid_term(dst)?),
@@ -3048,7 +3092,7 @@ impl Table {
         let mut processes = Vec::new();
         for (pid, count) in state.fixing_procs.snapshot() {
             let pid = copy_term(pid, dst)?;
-            let count = TermBuilder::new(dst).int_from_i128(count as i128)?;
+            let count = TermBuilder::new(dst).int_from_i128(count as i128);
             processes.push(TermBuilder::new(dst).tuple(&[pid, count])?);
         }
         let processes = TermBuilder::new(dst).list_from_iter(processes)?;
@@ -3143,9 +3187,9 @@ impl Table {
                 let standard = f64::from(deviation.sqrt() as f32);
                 let expected = f64::from(expected_f as f32);
                 let mut builder = TermBuilder::new(dst);
-                let avg = builder.float(average)?;
-                let standard = builder.float(standard)?;
-                let expected = builder.float(expected)?;
+                let avg = builder.float(average);
+                let standard = builder.float(standard);
+                let expected = builder.float(expected);
                 // nlocks is 1 without fine locking and DB_HASH_LOCK_CNT (64) when
                 // write_concurrency is true or auto. Port of erl_db_hash.c
                 // (db_create_hash) and erl_db_hash.h:54, OTP-29.1.1.
@@ -3902,9 +3946,7 @@ impl Table {
                 None => Term::NIL,
             }),
             Storage::CATree(_) => Ok(match self.lookup_one_at(key, group, dst)? {
-                Some(object) => TermBuilder::new(dst)
-                    .cons(object, Term::NIL)
-                    .map_err(EtsError::Term)?,
+                Some(object) => TermBuilder::new(dst).cons(object, Term::NIL),
                 None => Term::NIL,
             }),
             Storage::Hash(storage) => {
@@ -3926,9 +3968,7 @@ impl Table {
                             && exact_eq(object.key(self.options.keypos), key)
                         {
                             let copied = object.copy_out(dst)?;
-                            list = TermBuilder::new(dst)
-                                .cons(copied, list)
-                                .map_err(EtsError::Term)?;
+                            list = TermBuilder::new(dst).cons(copied, list);
                         }
                     }
                     Ok(list)
@@ -4095,7 +4135,7 @@ impl Table {
                 {
                     found = true;
                     let element = object.copy_element_out(position - 1, dst)?;
-                    list = TermBuilder::new(dst).cons(element, list)?;
+                    list = TermBuilder::new(dst).cons(element, list);
                 }
             }
             Ok::<_, EtsError>(())
@@ -4845,12 +4885,9 @@ impl Table {
         let mut converted = Vec::with_capacity(operations.len());
         for operation in operations {
             let mut builder = TermBuilder::new(&mut *dst);
-            let increment = builder.int_from_i64(operation.increment)?;
+            let increment = builder.int_from_i64(operation.increment);
             let threshold = if let Some((threshold, reset)) = operation.threshold {
-                Some((
-                    builder.int_from_i64(threshold)?,
-                    builder.int_from_i64(reset)?,
-                ))
+                Some((builder.int_from_i64(threshold), builder.int_from_i64(reset)))
             } else {
                 None
             };
@@ -6181,7 +6218,7 @@ impl SharedTable {
     }
 
     /// The table's reference term, whose magic indirection resolves the live table allocation.
-    pub fn to_term<H: HeapAlloc>(&self, dst: &mut H) -> Result<Term, TermError> {
+    pub fn to_term<H: HeapAlloc>(&self, dst: &mut H) -> Term {
         TermBuilder::new(dst).magic_ref(self.0.clone())
     }
 
@@ -6398,7 +6435,7 @@ impl Registry {
     /// The reference term of a live table (erts `make_tid`).
     pub fn tid_term<H: HeapAlloc>(&self, tid: &Tid, dst: &mut H) -> Result<Term, EtsError> {
         let table = self.get_shared(tid)?;
-        let term = tid.0.to_term(dst)?;
+        let term = tid.0.to_term(dst);
         drop(table);
         Ok(term)
     }
@@ -7159,13 +7196,11 @@ mod stored_size_tests {
         object!("list", true, |b| b
             .list_from_slice(&[Term::small(1).unwrap(), Term::small(2).unwrap()])
             .unwrap());
-        object!("float", true, |b| b.float(1.5).unwrap());
-        object!("bignum", true, |b| b.int_from_i128(1 << 100).unwrap());
+        object!("float", true, |b| b.float(1.5));
+        object!("bignum", true, |b| b.int_from_i128(1 << 100));
         object!("heap binary", true, |b| b.binary(b"abc").unwrap());
         object!("refc binary", true, |b| b.binary(&[7u8; 200]).unwrap());
-        object!("ordinary reference", true, |b| b
-            .local_ref([1, 2, 3])
-            .unwrap());
+        object!("ordinary reference", true, |b| b.local_ref([1, 2, 3]));
         object!("flatmap", true, |b| {
             let inner = b.tuple(&[Term::small(5).unwrap()]).unwrap();
             b.flatmap_from_pairs(&[(Term::small(1).unwrap(), inner)])
@@ -7182,9 +7217,9 @@ mod stored_size_tests {
         object!("local fun", true, |b| b
             .local_fun(&fun_entry, &[Term::small(42).unwrap()])
             .unwrap());
-        object!("export fun", true, |b| b
-            .export_fun(Arc::new(ExportEntry::new(module, function, 1)))
-            .unwrap());
+        object!("export fun", true, |b| {
+            b.export_fun(Arc::new(ExportEntry::new(module, function, 1)))
+        });
         for (name, object, shallow) in cases {
             let stored = StoredTerm::copy_for_table::<()>(object, false, 1, 1).unwrap();
             assert_eq!(stored.shallow(), shallow, "{name}: shallow flag");

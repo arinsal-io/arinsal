@@ -502,9 +502,7 @@ struct BuildState<'t> {
 
 /// `CONS(hp, head, tail)` on the process heap.
 fn cons(process: &mut Process, head: Term, tail: Term) -> Term {
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .cons(head, tail)
-        .expect("HAlloc")
+    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).cons(head, tail)
 }
 
 /// `do_build_utf8`: convert `ioterm` into `state.target` until `state.left` runs out; returns
@@ -804,9 +802,8 @@ fn build_utf8_return(
             return bif_badarg(c_p);
         };
         process.heap.abi.fcalls = 0;
-        let pos_term = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-            .int_from_u64(pos as u64)
-            .expect("HAlloc");
+        let pos_term =
+            TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_u64(pos as u64);
         let trap = bif_trap(
             characters_to_utf8_trap_export(),
             vec![bin, pos_term, rest_term, encoding],
@@ -1036,9 +1033,7 @@ fn make_magic_bin_for_restart(process: &mut Process, rc: RestartContext) -> Term
         ERTS_RESTART_CONTEXT_SIZE,
         arinsal_sched::unique::next_ref_words(),
     );
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .magic_ref(bin)
-        .expect("HAlloc")
+    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).magic_ref(bin)
 }
 
 /// `analyze_utf8` without the Latin-1 and maximum-character options: the state, the end of the
@@ -1170,16 +1165,16 @@ fn do_utf8_to_list(
 
 /// `{Tag, Converted, Rest}` as `finalize_list_to_list` and `do_bif_utf8_to_list` return it.
 fn tuple3(process: &mut Process, tag: arinsal_term::Atom, converted: Term, rest: Term) -> Term {
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .tuple(&[Term::atom(tag), converted, rest])
-        .expect("HAlloc")
+    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).tuple3(
+        Term::atom(tag),
+        converted,
+        rest,
+    )
 }
 
 /// `erts_make_integer`.
 fn make_integer(process: &mut Process, value: usize) -> Term {
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .int_from_u64(value as u64)
-        .expect("HAlloc")
+    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_u64(value as u64)
 }
 
 /// `finalize_list_to_list`: the last step of `characters_to_list`, building the list from the

@@ -193,13 +193,13 @@ impl<H: HeapAlloc> LiteralDecoder<'_, '_, H> {
                 }
                 70 => {
                     let value = f64::from_bits(self.u64()?);
-                    value.is_finite().then(|| self.builder.float(value).ok())?
+                    value.is_finite().then(|| self.builder.float(value))
                 }
                 99 => {
                     let raw = self.take(31)?;
                     let end = raw.iter().position(|byte| *byte == 0).unwrap_or(31);
                     let value: f64 = std::str::from_utf8(&raw[..end]).ok()?.parse().ok()?;
-                    value.is_finite().then(|| self.builder.float(value).ok())?
+                    value.is_finite().then(|| self.builder.float(value))
                 }
                 100 | 115 | 118 | 119 | 73 | 75 => {
                     self.at -= 1;
@@ -362,9 +362,10 @@ impl<H: HeapAlloc> LiteralDecoder<'_, '_, H> {
         if Self::is_this_node(node, creation) {
             Term::pid(id, serial)
         } else {
-            self.builder
-                .external_pid(Node::new(node, creation), id, serial)
-                .ok()
+            Some(
+                self.builder
+                    .external_pid(Node::new(node, creation), id, serial),
+            )
         }
     }
 
@@ -389,9 +390,7 @@ impl<H: HeapAlloc> LiteralDecoder<'_, '_, H> {
         if Self::is_this_node(node, creation) {
             Term::port(id)
         } else {
-            self.builder
-                .external_port(Node::new(node, creation), id)
-                .ok()
+            Some(self.builder.external_port(Node::new(node, creation), id))
         }
     }
 
@@ -432,8 +431,8 @@ impl<H: HeapAlloc> LiteralDecoder<'_, '_, H> {
                 .then(|| MagicBin::lookup_saved_numbers(local))
                 .flatten();
             match saved {
-                Some(owner) => self.builder.magic_ref(owner).ok(),
-                None => self.builder.local_ref(local).ok(),
+                Some(owner) => Some(self.builder.magic_ref(owner)),
+                None => Some(self.builder.local_ref(local)),
             }
         } else {
             self.builder
@@ -454,7 +453,7 @@ impl<H: HeapAlloc> LiteralDecoder<'_, '_, H> {
                 let end = self.values.len() - 1;
                 let mut list = self.values[end];
                 for index in (start..end).rev() {
-                    list = self.builder.cons(self.values[index], list).ok()?;
+                    list = self.builder.cons(self.values[index], list);
                 }
                 self.values.truncate(start);
                 Some(list)
@@ -481,9 +480,10 @@ impl<H: HeapAlloc> LiteralDecoder<'_, '_, H> {
                 let arity = arity as u32;
                 // Port of erts/emulator/beam/external.c (dec_term EXPORT_EXT:
                 // erts_export_get_or_make_stub), OTP-29.1.1.
-                self.builder
-                    .export_fun_by_mfa(module.as_atom()?, function.as_atom()?, arity)
-                    .ok()
+                Some(
+                    self.builder
+                        .export_fun_by_mfa(module.as_atom()?, function.as_atom()?, arity),
+                )
             }
             Frame::Fun {
                 arity,

@@ -21,11 +21,11 @@ fn fixture(area: &mut LiteralArea, heap: &mut VecHeap) -> (Term, Term) {
     let literal = {
         let mut builder = area.builder();
         let list = builder.list_from_slice(&[small(1), small(2)]).unwrap();
-        let float = builder.float(1.5).unwrap();
+        let float = builder.float(1.5);
         builder.tuple(&[list, float]).unwrap()
     };
     let mut builder = TermBuilder::new(heap);
-    let improper = builder.cons(literal, literal).unwrap();
+    let improper = builder.cons(literal, literal);
     let outer = builder.tuple(&[literal, improper]).unwrap();
     (literal, outer)
 }
