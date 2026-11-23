@@ -1,25 +1,158 @@
 //! Raw ETS table-pointer access, kept at the boundary where erts stores `DbTable *` values.
 
-use crate::{TableLock, Tid};
-use arinsal_term::MagicWeak;
+use crate::{OwnedTable, TableLock};
+use arinsal_sched::ErtsThrPrgrLaterOp;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 mod fixation;
 pub use fixation::DetachedFixation;
 pub(crate) use fixation::FixingProcs;
 pub use fixation::ProcessFixations;
 
-/// Resolve the `DbTable *` value read from `ERTS_PSD_ETS_OWNED_TABLES` to its magic tid.
+/// Intrusive `DbTable.common.all` or `DbTable.common.owned` links.
+// Port of erts/emulator/beam/erl_db.c (`save_sched_table`, `save_owned_table`), OTP-29.1.1.
+pub(crate) struct TableListLinks {
+    prev: AtomicPtr<TableLock>,
+    next: AtomicPtr<TableLock>,
+}
+
+/// The nullable, non-owning `DbTable *` indirection stored in an ETS tid magic binary.
+// Port of erts/emulator/beam/erl_db.c (`make_btid`, `btid2tab`, `tid_clear`), OTP-29.1.1.
+pub(crate) struct TablePointer(AtomicPtr<TableLock>);
+
+impl TablePointer {
+    /// Create the NULL indirection before publishing the table.
+    pub(crate) const fn new() -> Self {
+        Self(AtomicPtr::new(std::ptr::null_mut()))
+    }
+
+    /// Publish the table allocation; the table-list edges own its lifetime.
+    // Port of erts/emulator/beam/erl_db.c (`make_btid`, `tid_clear`), OTP-29.1.1.
+    pub(crate) fn store(&self, table: Option<&Arc<TableLock>>) {
+        self.0.store(
+            table.map_or(std::ptr::null_mut(), |table| Arc::as_ptr(table).cast_mut()),
+            Ordering::Release,
+        );
+    }
+
+    /// Read the table pointer without acquiring a reference.
+    // Port of erts/emulator/beam/erl_db.c (`btid2tab`, `tid2tab`), OTP-29.1.1.
+    pub(crate) fn read(&self) -> Option<&TableLock> {
+        let ptr = self.0.load(Ordering::Acquire);
+        // SAFETY: live tables remain allocated by their ETS list references through deletion.
+        // At deletion completion, the final reference is released by the scheduler later-op only
+        // after thread progress, so a scheduler that read this pointer can use it until its next
+        // managed progress point. Callers take the table lock and inspect its delete state before
+        // performing a table operation.
+        unsafe { ptr.as_ref() }
+    }
+
+    /// Whether `tid_clear` has published NULL.
+    // Port of erts/emulator/beam/erl_db.c (`db_table_tid_destructor`), OTP-29.1.1.
+    pub(crate) fn is_null(&self) -> bool {
+        self.0.load(Ordering::Acquire).is_null()
+    }
+}
+
+/// Move the deleting table's retained reference to the scheduler's thread-progress later-op.
+// Port of erts/emulator/beam/erl_db.c (`schedule_free_dbtable`), OTP-29.1.1.
+pub fn defer_table_drop(table: Arc<TableLock>) -> (*mut (), *mut ErtsThrPrgrLaterOp) {
+    let table = Arc::into_raw(table).cast_mut();
+    // SAFETY: the raw Arc reference above owns the allocation until the later-op callback drops it.
+    let later_op = unsafe { std::ptr::addr_of_mut!((*table).retire_lop) };
+    (table.cast(), later_op)
+}
+
+/// Release the retained table allocation after the scheduler's thread-progress wait.
+// Port of erts/emulator/beam/erl_db.c (`free_dbtable`), OTP-29.1.1.
+pub fn free_dbtable_after_thread_progress(data: *mut ()) {
+    // SAFETY: `data` is the exact `Arc::into_raw` pointer produced by `defer_table_drop`, and the
+    // scheduler invokes this callback once after all schedulers pass a thread-progress point.
+    drop(unsafe { Arc::from_raw(data.cast::<TableLock>()) });
+}
+
+impl TableListLinks {
+    /// Create an unlinked table-list node.
+    pub(crate) const fn new() -> Self {
+        Self {
+            prev: AtomicPtr::new(std::ptr::null_mut()),
+            next: AtomicPtr::new(std::ptr::null_mut()),
+        }
+    }
+
+    /// Retain the next table under the list's caller-held synchronization.
+    // Port of erts/emulator/beam/erl_db.c (`save_sched_table`, `save_owned_table`), OTP-29.1.1.
+    pub(crate) fn next(&self) -> Option<Arc<TableLock>> {
+        let ptr = self.next.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: each non-null next pointer owns one Arc strong reference; caller synchronization
+        // prevents that edge from being replaced while this reference is acquired.
+        unsafe { Arc::increment_strong_count(ptr) };
+        // SAFETY: the increment above creates this independently owned Arc reference.
+        Some(unsafe { Arc::from_raw(ptr) })
+    }
+
+    /// Retain the previous table under the list's caller-held synchronization.
+    // Port of erts/emulator/beam/erl_db.c (`save_sched_table`, `save_owned_table`), OTP-29.1.1.
+    pub(crate) fn prev(&self) -> Option<Arc<TableLock>> {
+        let ptr = self.prev.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: every node is retained by an incoming next edge in the ring; caller
+        // synchronization protects the ring while the previous node's Arc reference is acquired.
+        unsafe { Arc::increment_strong_count(ptr) };
+        // SAFETY: the increment above creates this independently owned Arc reference.
+        Some(unsafe { Arc::from_raw(ptr) })
+    }
+
+    /// Set the previous pointer. Its target remains live through the ring's next edges.
+    // Port of erts/emulator/beam/erl_db.c (`save_sched_table`, `save_owned_table`), OTP-29.1.1.
+    pub(crate) fn set_prev(&self, table: Option<&Arc<TableLock>>) {
+        let ptr = table.map_or(std::ptr::null_mut(), |table| Arc::as_ptr(table).cast_mut());
+        self.prev.store(ptr, Ordering::Release);
+    }
+
+    /// Replace the owning next edge while the caller holds the list's synchronization.
+    // Port of erts/emulator/beam/erl_db.c (`save_sched_table`, `save_owned_table`, `delete_owned_table`), OTP-29.1.1.
+    pub(crate) fn set_next(&self, table: Option<&Arc<TableLock>>) {
+        let ptr = table.map_or(std::ptr::null_mut(), |table| {
+            let ptr = Arc::as_ptr(table);
+            // SAFETY: this increments the Arc strong count owned by the new intrusive edge.
+            unsafe { Arc::increment_strong_count(ptr) };
+            ptr.cast_mut()
+        });
+        let old = self.next.swap(ptr, Ordering::AcqRel);
+        if !old.is_null() {
+            // SAFETY: the old edge owned exactly one strong reference, which the swap removed.
+            drop(unsafe { Arc::from_raw(old) });
+        }
+    }
+
+    /// Break the outgoing owning edge during table teardown.
+    // Port of erts/emulator/beam/erl_db.c (`remove_sched_table`, `delete_owned_table`), OTP-29.1.1.
+    pub(crate) fn clear(&self) {
+        self.prev.store(std::ptr::null_mut(), Ordering::Release);
+        self.set_next(None);
+    }
+}
+
+/// Retain the `DbTable *` value read from `ERTS_PSD_ETS_OWNED_TABLES` as a direct table identity.
 ///
 /// # Safety
-/// `address` must be a live `TableLock` allocation pointer protected by that table's owner-list
-/// reference, with the owning process's PSD lock held by the caller.
-// Port of erts/emulator/beam/erl_db.c (`ERTS_PSD_ETS_OWNED_TABLES`, `tid2tab`), OTP-29.1.1.
-pub unsafe fn tid_from_table_address(address: usize) -> Option<Tid> {
-    let lock = address as *const TableLock;
-    // SAFETY: the caller guarantees this is a live table payload protected by the process PSD
-    // lock and the table's live reference.
-    let lock = unsafe { lock.as_ref() }?;
-    let table = lock.read();
-    let magic = table.btid.get().and_then(MagicWeak::upgrade)?;
-    Some(Tid::from_magic(magic))
+/// `address` must be a live `TableLock` Arc allocation held by the owner's list, and the owning
+/// process's STATUS lock must remain held while the returned handle is used.
+// Port of erts/emulator/beam/erl_db.c (`ERTS_PSD_ETS_OWNED_TABLES`, `GET_OWNED_TABLE`), OTP-29.1.1.
+pub unsafe fn owned_table_from_address(address: usize) -> Option<OwnedTable> {
+    let table = address as *const TableLock;
+    if table.is_null() {
+        return None;
+    }
+    // SAFETY: the owner STATUS lock and the list's owning edge keep this Arc allocation live.
+    unsafe { Arc::increment_strong_count(table) };
+    // SAFETY: the increment above transfers one strong count to this Arc handle.
+    Some(OwnedTable::from_arc(unsafe { Arc::from_raw(table) }))
 }

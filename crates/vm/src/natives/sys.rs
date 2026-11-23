@@ -19,6 +19,7 @@ use std::time::Instant;
 
 static BIF_RETURN_TRAP_EXPORT: OnceLock<arinsal_term::ExportEntry> = OnceLock::new();
 static BIF_HANDLE_SIGNALS_RETURN_EXPORT: OnceLock<arinsal_term::ExportEntry> = OnceLock::new();
+static AWAIT_EXIT_TRAP_EXPORT: OnceLock<arinsal_term::ExportEntry> = OnceLock::new();
 static DELAY_TRAP_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> = OnceLock::new();
 static SYSTEM_FLAG_SCHEDULER_WALL_TIME_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> =
     OnceLock::new();
@@ -48,6 +49,13 @@ pub(crate) fn init_trap_exports() {
         "bif_handle_signals_return",
         2,
         crate::bif_table::bif!(bif_handle_signals_return_2),
+    );
+    crate::bif_traps::init_hidden_export(
+        &AWAIT_EXIT_TRAP_EXPORT,
+        "erts_internal",
+        "await_exit",
+        0,
+        crate::bif_table::bif!(await_exit_trap_0),
     );
     // Port of erts/emulator/beam/erl_init.c:319 (`erts_export_put(erlang, delay_trap, 2)`),
     // OTP-29.1.1. This is the preloaded Erlang trap target, not a native BIF export.
@@ -110,6 +118,36 @@ pub(crate) fn bif_handle_signals_return_export() -> &'static arinsal_term::Expor
     BIF_HANDLE_SIGNALS_RETURN_EXPORT
         .get()
         .expect("bif_handle_signals_return_export initialized by erl_init")
+}
+
+/// The hidden `erts_internal:await_exit/0` trap export installed by `erts_init_bif`.
+// Port of erts/emulator/beam/bif.c:5550-5551, OTP-29.1.1.
+pub(crate) fn await_exit_trap_export() -> &'static arinsal_term::ExportEntry {
+    AWAIT_EXIT_TRAP_EXPORT
+        .get()
+        .expect("await_exit_trap_export initialized by erl_init")
+}
+
+/// Handle incoming signals after `exit/2` sent a terminating signal to its own process.
+// Port of erts/emulator/beam/bif.c:1699-1715 (`erts_internal_await_exit_trap`), OTP-29.1.1.
+pub(crate) extern "C" fn await_exit_trap_0(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    let result = crate::natives::bif::with_sched(process, reg, |_vm, process, ctx| {
+        let mut reds = process.heap.abi.fcalls;
+        let max_reds = reds;
+        let _ = process.handle_incoming(ctx, &mut reds, max_reds, true)?;
+        crate::process::bump_fcalls(process, reds);
+        Process::erts_bif_chk_exited(process, ctx)?;
+        crate::bif_traps::vbump_all_reds(process);
+        Err(VmError::TrapExport(crate::ExportTrap::new(
+            await_exit_trap_export(),
+            Vec::new(),
+        )))
+    })
+    .flatten();
+    crate::natives::bif::bif_ret(c_p, i, result)
 }
 
 pub(crate) fn system_flag_scheduler_wall_time_export() -> &'static arinsal_term::ExportEntry {
@@ -4727,9 +4765,9 @@ fn max_heap_map(process: &mut Process, limit: crate::process::MaxHeap) -> Result
         ),
         (Term::atom(arinsal_term::atoms::SIZE), size),
     ];
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    TermBuilder::new(&mut heap)
-        .flatmap_from_pairs(&pairs)
+    let mut random = || arinsal_sched::erts_sched_local_random(0);
+    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+        .flatmap_from_pairs_with_random(&pairs, &mut random)
         .map_err(|error| VmError::Unsupported(format!("max_heap_size map: {error:?}")))
 }
 
@@ -5485,6 +5523,7 @@ mod tests {
             let expected =
                 reference.call("erts_internal", "garbage_collect", &[OwnedTerm::atom(mode)]);
             let mut process = Process::new();
+            arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
             process.set_runtime(Some(crate::erl_init::erts_runtime().unwrap()));
             let term = Term::atom(global_atoms().intern(mode).unwrap());
             let mut regs = [crate::native_hooks::raw(term)];

@@ -1,9 +1,13 @@
 use arinsal_arith::mul;
 use arinsal_difftest::RefErl;
 use arinsal_etf::OwnedTerm;
-use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, to_owned};
+use arinsal_term::{Term, VecHeap, from_owned, to_owned};
 use arinsal_term_test_symbols as _;
-use num_bigint::BigInt;
+mod common;
+use common::{
+    add_shifted, from_signed_i128, int_string, owned_integer, radix_string, words_add, words_pow2,
+    words_sub,
+};
 
 #[test]
 fn bignum_multiplication_matches_otp_across_dispatch_paths() {
@@ -13,12 +17,12 @@ fn bignum_multiplication_matches_otp_across_dispatch_paths() {
     };
 
     for bits in [200_usize, 959, 1_023, 1_087, 4_095] {
-        let value = (BigInt::from(1_u8) << bits) - 1_u8;
-        for value in [value.clone(), -value] {
-            let expression = format!("{value} * {value}");
+        let value = words_sub(&words_pow2(bits), &[1]);
+        for value in [owned_integer(false, &value), owned_integer(true, &value)] {
+            let expression = format!("{} * {}", int_string(&value), int_string(&value));
             let expected = reference.eval(&expression).unwrap();
             let mut heap = VecHeap::new();
-            let operand = TermBuilder::new(&mut heap).int_from_bigint(&value).unwrap();
+            let operand = from_owned(&value, &mut heap).unwrap();
             let actual = mul(operand, operand, &mut heap).unwrap();
             assert_same_integer(actual, expected, &expression);
         }
@@ -39,52 +43,52 @@ fn bignum_multiplication_matches_otp_across_dispatch_paths() {
         assert_same_integer(actual, expected, &expression);
     }
 
-    let one_digit_left = (BigInt::from(1_u8) << 60_usize) + 17_u8;
-    let one_digit_right = (BigInt::from(1_u8) << 63_usize) - 5_u8;
-    let expression = format!("{one_digit_left} * {one_digit_right}");
+    let one_digit_left = owned_integer(false, &add_shifted(&[17], 1, 60));
+    let one_digit_right = owned_integer(false, &words_sub(&words_pow2(63), &[5]));
+    let expression = format!(
+        "{} * {}",
+        radix_string(&one_digit_left, 10),
+        int_string(&one_digit_right)
+    );
     let expected = reference.eval(&expression).unwrap();
     let mut heap = VecHeap::new();
-    let left = TermBuilder::new(&mut heap)
-        .int_from_bigint(&one_digit_left)
-        .unwrap();
-    let right = TermBuilder::new(&mut heap)
-        .int_from_bigint(&one_digit_right)
-        .unwrap();
+    let left = from_owned(&one_digit_left, &mut heap).unwrap();
+    let right = from_owned(&one_digit_right, &mut heap).unwrap();
     let actual = mul(left, right, &mut heap).unwrap();
     assert_same_integer(actual, expected, &expression);
 
-    let schoolbook_left = (BigInt::from(1_u8) << 200_usize) - 1_u8;
-    let schoolbook_right = (BigInt::from(1_u8) << 128_usize) + 0xdead_beef_u64;
-    let expression = format!("{schoolbook_left} * {schoolbook_right}");
+    let schoolbook_left = owned_integer(false, &words_sub(&words_pow2(200), &[1]));
+    let schoolbook_right = owned_integer(false, &words_add(&words_pow2(128), &[0xdead_beef]));
+    let expression = format!(
+        "{} * {}",
+        int_string(&schoolbook_left),
+        int_string(&schoolbook_right)
+    );
     let expected = reference.eval(&expression).unwrap();
     let mut heap = VecHeap::new();
-    let left = TermBuilder::new(&mut heap)
-        .int_from_bigint(&schoolbook_left)
-        .unwrap();
-    let right = TermBuilder::new(&mut heap)
-        .int_from_bigint(&schoolbook_right)
-        .unwrap();
+    let left = from_owned(&schoolbook_left, &mut heap).unwrap();
+    let right = from_owned(&schoolbook_right, &mut heap).unwrap();
     let actual = mul(left, right, &mut heap).unwrap();
     assert_same_integer(actual, expected, &expression);
 
-    let value = (BigInt::from(1_u8) << 1_023) - 1_u8;
-    let other: BigInt = (BigInt::from(1_u8) << 1_022_usize) + 0xdead_beef_u64;
-    let expression = format!("{value} * (-{other})");
+    let value = owned_integer(false, &words_sub(&words_pow2(1_023), &[1]));
+    let other_words = words_add(&words_pow2(1_022), &[0xdead_beef]);
+    let other = owned_integer(false, &other_words);
+    let expression = format!("{} * (-{})", int_string(&value), int_string(&other));
     let expected = reference.eval(&expression).unwrap();
     let mut heap = VecHeap::new();
-    let left = TermBuilder::new(&mut heap).int_from_bigint(&value).unwrap();
-    let right = TermBuilder::new(&mut heap)
-        .int_from_bigint(&-other)
-        .unwrap();
+    let left = from_owned(&value, &mut heap).unwrap();
+    let right = from_owned(&owned_integer(true, &other_words), &mut heap).unwrap();
     let actual = mul(left, right, &mut heap).unwrap();
     assert_same_integer(actual, expected, &expression);
 
-    let large = (BigInt::from(1_u8) << 200) + 17_u8;
+    let large = owned_integer(false, &words_add(&words_pow2(200), &[17]));
+    let large_text = int_string(&large);
     for small in [-3, -1, 0, 1, 2] {
-        let expression = format!("{large} * {small}");
+        let expression = format!("{large_text} * {small}");
         let expected = reference.eval(&expression).unwrap();
         let mut heap = VecHeap::new();
-        let big = TermBuilder::new(&mut heap).int_from_bigint(&large).unwrap();
+        let big = from_owned(&large, &mut heap).unwrap();
         let small = Term::small(small).unwrap();
         let actual = mul(big, small, &mut heap).unwrap();
         assert_same_integer(actual, expected, &expression);
@@ -94,25 +98,17 @@ fn bignum_multiplication_matches_otp_across_dispatch_paths() {
         let expression = format!("{left} * {right}");
         let expected = reference.eval(&expression).unwrap();
         let mut heap = VecHeap::new();
-        let left = from_owned(&OwnedTerm::Int(left), &mut heap).unwrap();
-        let right = from_owned(&OwnedTerm::Int(right), &mut heap).unwrap();
+        let left = from_owned(&from_signed_i128(i128::from(left)), &mut heap).unwrap();
+        let right = from_owned(&from_signed_i128(i128::from(right)), &mut heap).unwrap();
         let actual = mul(left, right, &mut heap).unwrap();
         assert_same_integer(actual, expected, &expression);
     }
 }
 
 fn assert_same_integer(actual: Term, expected: OwnedTerm, expression: &str) {
-    fn value(term: &OwnedTerm) -> BigInt {
-        match term {
-            OwnedTerm::Int(value) => BigInt::from(*value),
-            OwnedTerm::BigInt(value) => value.clone(),
-            other => panic!("expected integer, got {other:?}"),
-        }
-    }
-
     similar_asserts::assert_eq!(
-        value(&to_owned(actual).unwrap()),
-        value(&expected),
+        int_string(&to_owned(actual).unwrap()),
+        int_string(&expected),
         "{expression}"
     );
 }

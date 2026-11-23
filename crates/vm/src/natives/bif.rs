@@ -1411,7 +1411,7 @@ fn link_opt(
     arity: usize,
 ) -> Result<Term, VmError> {
     let me = process.self_pid().ok_or_else(badarg)?;
-    if crate::trace::is_traced_fl(process, me, crate::trace::PROCS) {
+    if crate::trace::is_c_p_traced_fl(process, crate::trace::PROCS) {
         trace_procs(process, reg, me, "link", other);
     }
     let Some(priority) = erts_link_opts(opts) else {
@@ -1442,7 +1442,7 @@ fn link_opt(
             return ok;
         }
         let scheduler = runtime.scheduler()?;
-        if crate::trace::is_traced_fl(process, me, crate::trace::SET_ON_LINK) {
+        if crate::trace::is_c_p_traced_fl(process, crate::trace::SET_ON_LINK) {
             send_link_trace_changes(process, reg, me, pid);
         }
         let sent = scheduler.signal_ordered(me, pid, arinsal_sched::Signal::Link);
@@ -1604,7 +1604,7 @@ pub(crate) extern "C" fn unlink_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64
         return bif_ret(c_p, i, Err(badarg()));
     };
     // `unlink_1` traces before testing the identifier type.
-    if crate::trace::is_traced_fl(process, me, crate::trace::PROCS) {
+    if crate::trace::is_c_p_traced_fl(process, crate::trace::PROCS) {
         trace_procs(process, reg, me, "unlink", other);
     }
     if let Some(pid) = Pid::from_term(other) {
@@ -1775,18 +1775,12 @@ fn send_exit_signal_bif(
             && alias == 0
             && pid == me
             && (reason == Term::atom(atoms::KILL) || !process.trap_exit());
-        if exit2_suicide {
-            // The self-signal is handled at once (await_exit_trap); `kill` becomes `killed`.
-            if reason == Term::atom(atoms::KILL) {
-                return Err(VmError::Trap(crate::exceptions::Trap::killed()));
-            }
-            process.heap.abi.exc.fvalue = reason.tagged_word();
-            return Err(VmError::Trap(crate::exceptions::Trap::untrappable_exit(
-                reason,
-            )));
-        }
-        // erts_proc_sig_send_exit(&c_p->common, c_p->common.id, id, reason, NIL, 0, prio).
+        // erts_proc_sig_send_exit(&c_p->common, c_p->common.id, id, reason, NIL,
+        // exit2_suicide, prio).
         let mut message = Message::copy_from(reason)?;
+        if exit2_suicide {
+            message = message.with_normal_kills();
+        }
         if alias != 0 {
             message = message.with_alias(alias);
             if prio {
@@ -1795,6 +1789,17 @@ fn send_exit_signal_bif(
         }
         let scheduler = process.runtime.ok_or_else(badarg)?.scheduler()?;
         let _ = scheduler.signal_ordered(me, pid, arinsal_sched::Signal::Exit(Box::new(message)));
+        if exit2_suicide {
+            // Port of erts/emulator/beam/bif.c:1763-1771: fetch the self-signal before trapping
+            // to the hidden erts_internal:await_exit/0 export.
+            return with_sched(process, reg, |_vm, process, ctx| {
+                process.fetch_signals(ctx)?;
+                Err(VmError::TrapExport(crate::ExportTrap::new(
+                    crate::natives::sys::await_exit_trap_export(),
+                    Vec::new(),
+                )))
+            })?;
+        }
         return ok;
     }
     if let Some(port_id) = id.as_port() {

@@ -148,19 +148,9 @@ fn valid_base(term: Term) -> Option<u32> {
 
 fn digit(value: i64, base: u32) -> Option<u32> {
     let value = u8::try_from(value).ok()?;
-    let digit = match value {
-        b'0'..=b'9' => u32::from(value - b'0'),
-        b'A'..=b'Z' => u32::from(value - b'A' + 10),
-        b'a'..=b'z' => u32::from(value - b'a' + 10),
-        _ => return None,
-    };
-    (digit < base).then_some(digit)
+    arinsal_arith::big::c2int_is_valid_char(value, base as usize)
+        .then(|| u32::from(arinsal_arith::big::c2int_digit_from_base(value)))
 }
-
-const DIGITS_PER_SMALL: [usize; 35] = [
-    59, 37, 29, 25, 22, 21, 19, 18, 17, 17, 16, 15, 15, 15, 14, 14, 14, 13, 13, 13, 13, 13, 12, 12,
-    12, 12, 12, 12, 12, 11, 11, 11, 11, 11, 11,
-];
 
 fn tuple_result(process: &mut crate::Process, value: Term, rest: Term) -> Result<Term, u64> {
     let mut heap = ProcessHeapHandle(&mut process.heap);
@@ -216,7 +206,7 @@ fn list_integer_result(
         zeros += 1;
         cursor = tail;
     }
-    let limit = DIGITS_PER_SMALL[(base - 2) as usize];
+    let limit = arinsal_arith::big::digits_per_small(base as usize).unwrap();
     let mut value = 0_i64;
     let mut digits = 0;
     while digits <= limit {
@@ -291,33 +281,9 @@ fn parse_binary_integer(input: Term, base: u32) -> Result<Term, u64> {
 }
 
 fn parse_binary_digits(bytes: &[u8], base: u32) -> Result<Term, u64> {
-    if bytes.is_empty() {
-        return status("badarg");
+    match arinsal_arith::big::chars_to_integer(bytes, base as usize) {
+        Ok(Some(value)) => Ok(Term::small(value).unwrap()),
+        Ok(None) => status("big"),
+        Err(_) => status("badarg"),
     }
-    let (negative, mut text) = match bytes[0] {
-        b'-' => (true, &bytes[1..]),
-        b'+' => (false, &bytes[1..]),
-        _ => (false, bytes),
-    };
-    if text.is_empty() {
-        return status("badarg");
-    }
-    while text.first() == Some(&b'0') {
-        text = &text[1..];
-    }
-    if text.is_empty() {
-        return Ok(Term::small(0).expect("zero is a small integer"));
-    }
-    if text.len() > DIGITS_PER_SMALL[(base - 2) as usize] {
-        return status("big");
-    }
-    let mut value = 0_i64;
-    for &byte in text {
-        let Some(digit) = digit(i64::from(byte), base) else {
-            return status("badarg");
-        };
-        value = value * i64::from(base) + i64::from(digit);
-    }
-    let value = if negative { -value } else { value };
-    Ok(Term::small(value).expect("parser limit fits a small integer"))
 }

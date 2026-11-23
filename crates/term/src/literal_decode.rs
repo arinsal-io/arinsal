@@ -12,7 +12,10 @@ use crate::{
     global_atoms,
 };
 use num_bigint::{BigInt, Sign};
+use smallvec::SmallVec;
 use std::sync::Arc;
+
+const DEF_ESTACK_SIZE: usize = 16;
 
 /// The version byte of the external term format.
 const VERSION_MAGIC: u8 = 131;
@@ -57,27 +60,16 @@ pub fn decode_literal<H: HeapAlloc>(bytes: &[u8], heap: &mut H) -> Option<Term> 
         return None;
     }
     // The work stacks of one entry are the next entry's: a chunk has a hundred of them.
-    let (values, frames) = SCRATCH.with(|scratch| scratch.take());
     let mut decoder = LiteralDecoder {
         bytes,
         at: 1,
         builder: TermBuilder::new(heap),
-        values,
-        frames,
+        values: SmallVec::new(),
+        frames: SmallVec::new(),
     };
     let term = decoder.run();
-    let (mut values, mut frames) = (decoder.values, decoder.frames);
-    values.clear();
-    frames.clear();
-    SCRATCH.with(|scratch| scratch.set((values, frames)));
     let term = term?;
     (decoder.at == bytes.len()).then_some(term)
-}
-
-thread_local! {
-    static SCRATCH: std::cell::Cell<(Vec<Term>, Vec<Frame>)> = const {
-        std::cell::Cell::new((Vec::new(), Vec::new()))
-    };
 }
 
 struct LiteralDecoder<'a, 'h, H: HeapAlloc> {
@@ -85,8 +77,10 @@ struct LiteralDecoder<'a, 'h, H: HeapAlloc> {
     at: usize,
     builder: TermBuilder<'h, H>,
     /// The children of the containers under construction.
-    values: Vec<Term>,
-    frames: Vec<Frame>,
+    // Port of erts/emulator/beam/global.h (DECLARE_ESTACK / DECLARE_WSTACK):
+    // each decoded entry owns inline stacks and grows them only when the entry needs it.
+    values: SmallVec<[Term; DEF_ESTACK_SIZE]>,
+    frames: SmallVec<[Frame; DEF_ESTACK_SIZE]>,
 }
 
 impl<H: HeapAlloc> LiteralDecoder<'_, '_, H> {

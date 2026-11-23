@@ -135,6 +135,70 @@ pub(crate) fn fun_arity(term: Term) -> Option<u32> {
     term.fun_arity().map(u32::from)
 }
 
+/// `is_not_any_fun`: reject non-fun terms before `fun_val` reads the heap object.
+// Port of erts/emulator/beam/erl_term.h (`is_any_fun`), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn is_not_any_fun(term: Term) -> bool {
+    term.fun_arity().is_none()
+}
+
+/// `fun_val`: the beginning of the validated `ErlFunThing`.
+// Port of erts/emulator/beam/erl_term.h (`fun_val`), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn fun_val(term: Term) -> *const u64 {
+    // SAFETY: the caller first used `is_not_any_fun`; the BIF argument's heap stays live for the
+    // whole native call.
+    unsafe { term.raw_ptr() }
+}
+
+/// `is_local_fun(funp)`: `ErlFunThing.thing_word` has no external-fun kind bit.
+// Port of erts/emulator/beam/erl_fun.h:89-91, OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn is_local_fun(funp: *const u64) -> bool {
+    // SAFETY: `funp` is returned by `fun_val` for a live fun argument.
+    unsafe { *funp >> 24 & 1 == 0 }
+}
+
+/// `fun_arity(funp)` from the validated `ErlFunThing` header.
+// Port of erts/emulator/beam/erl_fun.h:93-96, OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn fun_arity_from(funp: *const u64) -> u8 {
+    // SAFETY: `funp` is returned by `fun_val` for a live fun argument.
+    unsafe { ((*funp >> 8) & 0xff) as u8 }
+}
+
+/// `fun_num_free(funp)` from the validated `ErlFunThing` header.
+// Port of erts/emulator/beam/erl_fun.h:95-96, OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn fun_num_free(funp: *const u64) -> usize {
+    // SAFETY: `funp` is returned by `fun_val` for a live fun argument.
+    unsafe { ((*funp >> 16) & 0xff) as usize }
+}
+
+/// `funp->entry.fun` for a local fun.
+// Port of erts/emulator/beam/erl_fun.h (`ErlFunThing.entry.fun`), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn local_fun_entry(funp: *const u64) -> &'static arinsal_term::FunEntry {
+    // SAFETY: local funs store a permanent `ErlFunEntry` pointer in word one.
+    unsafe { &*(*funp.add(1) as *const arinsal_term::FunEntry) }
+}
+
+/// `funp->entry.exp` for an external fun.
+// Port of erts/emulator/beam/erl_fun.h (`ErlFunThing.entry.exp`), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn export_fun_entry(funp: *const u64) -> &'static arinsal_term::ExportEntry {
+    // SAFETY: external funs store a permanent `Export` pointer in word one.
+    unsafe { &*(*funp.add(1) as *const arinsal_term::ExportEntry) }
+}
+
+/// `funp->env[index]` for a local fun.
+// Port of erts/emulator/beam/erl_fun.h (`ErlFunThing.env`), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn fun_env_at(funp: *const u64, index: usize) -> Term {
+    // SAFETY: `fun_num_free` gives the initialized environment size, and callers index below it.
+    crate::native_hooks::from_raw(unsafe { *funp.add(index + 2) })
+}
+
 /// The `ErtsCodeMFA` at `address`: inside the `ErtsCodeInfo` of loaded native code or of an
 /// `ErtsNifBeamStub`.
 // Port of erts/emulator/beam/code_ix.h (erts_code_to_codemfa), OTP-29.1.1.

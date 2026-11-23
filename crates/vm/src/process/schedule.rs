@@ -511,7 +511,7 @@ impl Process {
                         &running_fields,
                     );
                 }
-                if crate::trace::flags(process, pid) & crate::trace::CALL != 0 {
+                if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::CALL) {
                     crate::trace_bp::schedule_time_break(process, pid, false);
                 }
             }
@@ -534,7 +534,7 @@ impl Process {
         {
             {
                 let pid = ctx.pid();
-                if crate::trace::flags(process, pid) & crate::trace::CALL != 0 {
+                if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::CALL) {
                     crate::trace_bp::schedule_time_break(process, pid, true);
                 }
                 if exiting {

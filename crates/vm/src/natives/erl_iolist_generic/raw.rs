@@ -15,6 +15,8 @@ pub(super) fn generic_iolist_copy<const UNIT: usize>(
     }
     let init = YIELDS_PER_RED * copy.iolist.reds_left;
     let start = copy.iolist.obj;
+    let mut default = [const { std::mem::MaybeUninit::uninit() }; 16];
+    let mut estack = ErtsEStack::restore(&mut default, &mut copy.iolist.estack);
     // erts passes `base` directly to generic_iolist_copy; retain that data flow rather than
     // calling through UninitBitstring's byte-slice callback for each copy pass.
     let output = copy.to_base.as_mut().map(|writer| {
@@ -28,9 +30,9 @@ pub(super) fn generic_iolist_copy<const UNIT: usize>(
             // SAFETY: the writer stays unique and alive for this pass; generic_iolist_size
             // reserved the exact payload extent before copying begins.
             let base = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-            copy_pass::<UNIT>(copy, process, threshold, init, start, base)
+            copy_pass::<UNIT>(copy, process, threshold, init, start, base, &mut estack)
         }
-        None => copy_pass::<UNIT>(copy, process, threshold, init, start, &mut []),
+        None => copy_pass::<UNIT>(copy, process, threshold, init, start, &mut [], &mut estack),
     };
     let CopyState {
         iolist,
@@ -43,11 +45,13 @@ pub(super) fn generic_iolist_copy<const UNIT: usize>(
             if threshold < NO_VEC {
                 vec_enqueue(vec, *to_offset, process, Term::NIL);
             }
-            iolist.estack = EStack::new();
             iolist.finish_reds(process, init, yield_count);
             IolistAction::Ok
         }
-        Some(obj) => iolist.yield_pass(process, obj),
+        Some(obj) => {
+            estack.save(&mut iolist.estack);
+            iolist.yield_pass(process, obj)
+        }
     }
 }
 
@@ -60,9 +64,9 @@ fn copy_pass<const UNIT: usize>(
     init: i64,
     start: Term,
     base: &mut [u8],
+    estack: &mut ErtsEStack<'_, Term, 16>,
 ) -> (Option<Term>, i64) {
     let CopyState {
-        iolist,
         vec,
         from,
         to_offset,
@@ -75,10 +79,10 @@ fn copy_pass<const UNIT: usize>(
     let base_ptr = base.as_mut_ptr();
     let stopped = 'pass: loop {
         if !resume {
-            match iolist.estack.pop() {
-                Some(next) => obj = next,
-                None => break None,
+            if estack.is_empty() {
+                break None;
             }
+            obj = estack.pop();
         }
         resume = false;
         while let Ok(cons) = Cons::try_from(obj) {
@@ -113,14 +117,14 @@ fn copy_pass<const UNIT: usize>(
             } else if let Some((start, bits)) = bitstring_geometry(obj) {
                 if should_copy::<UNIT>(threshold, start, bits) {
                     if copy_bitstring(from, base, &mut offset, obj, &mut yield_count) {
-                        iolist.estack.push(tail);
+                        estack.push(tail);
                         break 'pass Some(obj);
                     }
                 } else {
                     vec_enqueue(vec, offset, process, obj);
                 }
             } else if Cons::try_from(obj).is_ok() {
-                iolist.estack.push(tail);
+                estack.push(tail);
                 continue;
             }
             obj = tail;

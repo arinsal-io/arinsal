@@ -4870,7 +4870,7 @@ fn run_finish_stage(
     use crate::trace_bp::FinishStage;
     match stage {
         FinishStage::Install => {
-            crate::trace_bp::with_install_view(|| vm.refresh_trace_functions(process, functions));
+            vm.refresh_trace_functions_staged(process, functions);
         }
         FinishStage::Commit => crate::trace_bp::commit_staged(process),
         FinishStage::Uninstall => {
@@ -4892,9 +4892,7 @@ fn run_finish_stage_runtime(
     use crate::trace_bp::FinishStage;
     match stage {
         FinishStage::Install => {
-            crate::trace_bp::with_install_view(|| {
-                Vm {}.refresh_trace_functions_runtime(runtime, functions)
-            });
+            Vm {}.refresh_trace_functions_runtime_staged(runtime, functions);
         }
         FinishStage::Commit => crate::trace_bp::commit_staged_runtime(runtime),
         FinishStage::Uninstall => {

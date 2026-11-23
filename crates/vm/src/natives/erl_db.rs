@@ -565,7 +565,7 @@ ets_bif!(
     4
 );
 
-type FreeState = TrapContext<Option<arinsal_ets::Garbage>>;
+type FreeState = TrapContext<Option<(arinsal_ets::DeletingTable, arinsal_ets::Garbage)>>;
 
 arinsal_term::magic_payload!(FreeState => free_table_continue_destructor,);
 
@@ -574,10 +574,11 @@ arinsal_term::magic_payload!(FreeState => free_table_continue_destructor,);
 // trap), OTP-29.1.1.
 pub(crate) fn new_free_state(
     process: &mut Process,
+    deleting: arinsal_ets::DeletingTable,
     garbage: arinsal_ets::Garbage,
 ) -> Result<Term, VmError> {
     let owner = MagicBin::with_erts_payload_size_and_refn(
-        TrapContext::new(Some(garbage)),
+        TrapContext::new(Some((deleting, garbage))),
         ERTS_FREE_STATE_SIZE,
         arinsal_sched::unique::next_ref_words(),
     );
@@ -600,11 +601,16 @@ pub(crate) extern "C" fn ets_delete_trap_1(c_p: *mut ProcessHeader, reg: *mut u6
     let initial = process.heap.abi.fcalls.max(0) as isize;
     let mut reds = initial;
     let step = state.with_magic_payload_mut::<FreeState, _>(|holder| {
-        holder.0.as_mut().map(|garbage| garbage.step(&mut reds))
+        let (_, garbage) = holder.0.as_mut()?;
+        if garbage.step(&mut reds) {
+            holder.0.take().map(|(deleting, _)| (Some(deleting), true))
+        } else {
+            Some((None, false))
+        }
     });
     match step.flatten() {
         None => crate::natives::bif::bif_badarg(c_p),
-        Some(false) => {
+        Some((_, false)) => {
             ets::bump_direct(process, isize::MAX);
             let trap = VmError::TrapExport(crate::ExportTrap::new(
                 ets_delete_trap_export(),
@@ -612,11 +618,19 @@ pub(crate) extern "C" fn ets_delete_trap_1(c_p: *mut ProcessHeader, reg: *mut u6
             ));
             crate::natives::bif::bif_ret(c_p, i, Err(trap))
         }
-        Some(true) => {
-            state.with_magic_payload_mut::<FreeState, _>(|holder| holder.0 = None);
+        Some((Some(deleting), true)) => {
+            arinsal_sched::erts_proc_sched_data(process, |_process, esdp| {
+                arinsal_sched::RunCtx::with_current(esdp, |ctx| {
+                    let owner = ctx.pid();
+                    crate::natives::ets::finish_free_table(ctx, deleting, owner, 0);
+                })
+            })
+            .flatten()
+            .expect("ets_delete_trap runs on its scheduler");
             ets::bump_direct(process, initial - reds);
             crate::native_hooks::raw(Term::atom(atoms::TRUE))
         }
+        Some((None, true)) => crate::natives::bif::bif_badarg(c_p),
     }
 }
 

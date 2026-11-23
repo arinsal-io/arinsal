@@ -11,8 +11,8 @@ use super::external_dec_size::ValidatedBytes;
 use arinsal_term::raw::{HeapSlotPtr, copy_to_binary_payload, term_from_bits};
 use arinsal_term::{
     Atom, AtomEncoding, FunEntry, HeapAlloc, HeapFactory, HeapReservation, HxNode, Node,
-    RefcBinary, Term, TermBuilder, TermError, TermKind, global_atoms, hashmap_from_unsorted_array,
-    hashmap_key_hash,
+    RefcBinary, Term, TermBuilder, TermError, TermKind, global_atoms,
+    hashmap_from_unsorted_array_with_random, hashmap_key_hash,
 };
 use num_bigint::{BigInt, Sign};
 use smallvec::SmallVec;
@@ -819,9 +819,15 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                         val: term_from_bits(make_list(leaf)),
                     });
                 }
-                let built = hashmap_from_unsorted_array(&mut hxns, true, &mut *fac)
-                    .map_err(map_term_build_error)?
-                    .ok_or(TermError::BadArg)?;
+                let mut random = || arinsal_sched::erts_sched_local_random(0);
+                let built = hashmap_from_unsorted_array_with_random(
+                    &mut hxns,
+                    true,
+                    &mut *fac,
+                    &mut random,
+                )
+                .map_err(map_term_build_error)?
+                .ok_or(TermError::BadArg)?;
                 objp.store(built.word());
             }
             None => {

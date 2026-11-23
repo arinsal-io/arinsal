@@ -1577,7 +1577,7 @@ impl ProcessHeap {
             let term = Term(unsafe { *word.get() });
             // g_asan
             #[cfg(any(feature = "validate-terms", debug_assertions))]
-            crate::validate::check_if_active(self, term);
+            crate::validate::check_if_active(self, term, "ProcessHeap::stack_get");
             term
         })
     }

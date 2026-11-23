@@ -236,8 +236,9 @@ fn hashmap_from_pairs<H: HeapAlloc + ?Sized>(
         hxns.push(arinsal_term::HxNode::new(key, leaf, index));
     })?;
     leaves.finish_cells()?;
+    let mut random = || arinsal_sched::erts_sched_local_random(0);
     Ok(
-        arinsal_term::hashmap_from_unsorted_array(&mut hxns, false, heap)?
+        arinsal_term::hashmap_from_unsorted_array_with_random(&mut hxns, false, heap, &mut random)?
             .expect("duplicates accepted"),
     )
 }
@@ -980,12 +981,13 @@ impl HashmapFromPairs {
         &mut self,
         reds: &mut i64,
         heap: &mut H,
+        random: &mut impl FnMut() -> u32,
     ) -> MapResult<Option<Term>> {
         let Some(res) = self
             .build
             .as_mut()
             .expect("leaf setup finished")
-            .step(reds, heap)
+            .step(reds, heap, random)
             .map_err(|_| MapError::Allocation)?
         else {
             return Ok(None);

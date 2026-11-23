@@ -488,12 +488,10 @@ fn debug_bp_finisher(_ignored: *mut ()) {
         let stage = inner.stage;
         inner.stage += 1;
         match stage {
-            0 if inner.enabled => crate::trace_bp::with_install_view(|| {
-                crate::Vm {}.refresh_trace_functions_runtime(
-                    inner.runtime.expect("debug breakpoint finisher runtime"),
-                    &inner.functions,
-                );
-            }),
+            0 if inner.enabled => crate::Vm {}.refresh_trace_functions_runtime_staged(
+                inner.runtime.expect("debug breakpoint finisher runtime"),
+                &inner.functions,
+            ),
             0 => crate::trace_bp::commit_staged_runtime(
                 inner.runtime.expect("debug breakpoint finisher runtime"),
             ),
@@ -1000,9 +998,6 @@ fn function_info_native(address: usize, is_return_address: bool) -> O {
     };
     let atoms = arinsal_term::global_atoms();
     let text = |atom| atoms.text(atom).unwrap_or("?").to_owned();
-    let wrapper = text(frame.module_atom) == "erts_internal"
-        && text(frame.function_atom) == "breakpoint"
-        && frame.arity == 4;
     O::Map(vec![
         (
             O::Atom("function".into()),
@@ -1016,41 +1011,12 @@ fn function_info_native(address: usize, is_return_address: bool) -> O {
             O::Atom("line".into()),
             frame
                 .line
-                .filter(|_| !wrapper)
                 .map_or(O::Atom("undefined".into()), |line| O::Int(i64::from(line))),
         ),
     ])
 }
 
-/// erts leaves the unwritten stack slots of `erts_internal:breakpoint/4` holding -1.
-fn uninitialized_slots_as_erts(slots: &[O]) -> Vec<O> {
-    slots
-        .iter()
-        .map(|slot| match slot {
-            O::Tuple(fields)
-                if fields.len() == 2
-                    && fields[0] == O::Atom("value".into())
-                    && fields[1] == O::Nil =>
-            {
-                O::Tuple(vec![O::Atom("value".into()), O::Int(-1)])
-            }
-            slot => slot.clone(),
-        })
-        .collect()
-}
-
 fn push_frame(frames: &mut Vec<O>, address: usize, slots: &[O], return_address: bool) {
-    let wrapper = crate::native_bridge::native_stack_frame_at(address).is_some_and(|f| {
-        let atoms = arinsal_term::global_atoms();
-        atoms.text(f.module_atom) == Some("erts_internal")
-            && atoms.text(f.function_atom) == Some("breakpoint")
-            && f.arity == 4
-    });
-    let slots = if wrapper {
-        uninitialized_slots_as_erts(slots)
-    } else {
-        slots.to_vec()
-    };
     frames.push(O::Tuple(vec![
         O::Int(-1),
         function_info_native(address, return_address),
@@ -1059,7 +1025,7 @@ fn push_frame(frames: &mut Vec<O>, address: usize, slots: &[O], return_address: 
             (
                 O::Atom("slots".into()),
                 O::List {
-                    elems: slots,
+                    elems: slots.to_vec(),
                     tail: Box::new(O::Nil),
                 },
             ),
@@ -1225,9 +1191,7 @@ fn debug_breakpoint(
     let result = Term::small(matches as i64).ok_or_else(badarg)?;
     let Some(runtime) = runtime else {
         if enabled {
-            crate::trace_bp::with_install_view(|| {
-                crate::Vm {}.refresh_trace_functions(process, &functions)
-            });
+            crate::Vm {}.refresh_trace_functions_staged(process, &functions);
             crate::trace_bp::commit_staged(process);
         } else {
             crate::trace_bp::commit_staged(process);

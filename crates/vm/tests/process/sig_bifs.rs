@@ -172,7 +172,26 @@ run(8) ->
     receive
         {'DOWN', Ref, process, Child, normal} -> drain([])
     after 2000 -> timeout
-    end.
+    end;
+
+%% `exit/2` to self goes through the normal exit-signal path, including normal_kills.
+run(9) ->
+    process_flag(trap_exit, true),
+    Self = self(),
+    true = erlang:exit(Self, normal),
+    receive {'EXIT', Self, normal} -> trapped after 1000 -> timeout end;
+run(10) ->
+    {Child, Ref} = spawn_monitor(fun() -> erlang:exit(self(), normal) end),
+    receive {'DOWN', Ref, process, Child, normal} -> normal_kills after 1000 -> timeout end;
+run(11) ->
+    {Child, Ref} = spawn_monitor(fun() -> erlang:exit(self(), bye) end),
+    receive {'DOWN', Ref, process, Child, bye} -> bye after 1000 -> timeout end;
+run(12) ->
+    {Child, Ref} = spawn_monitor(fun() ->
+        process_flag(trap_exit, true),
+        erlang:exit(self(), kill)
+    end),
+    receive {'DOWN', Ref, process, Child, killed} -> killed after 1000 -> timeout end.
 
 drain(Acc) ->
     receive
@@ -281,4 +300,15 @@ fn sig_bifs_priority_monitor_down_order() {
         return;
     };
     assert_scenario(&reference, 8);
+}
+
+#[test]
+fn sig_bifs_exit_self_signal_and_normal_kills() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping sig_bifs self-exit test");
+        return;
+    };
+    for scenario in 9..=12 {
+        assert_scenario(&reference, scenario);
+    }
 }

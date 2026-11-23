@@ -56,14 +56,14 @@ fn detached_starts_child_without_standard_streams() {
         assert!(output.stdout.is_empty(), "{label}");
         assert!(output.stderr.is_empty(), "{label}");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !file.exists() && std::time::Instant::now() < deadline {
+        // file:write_file creates the file, then writes it: wait for the content, not for the
+        // name, or the read can land between the two calls (the reference erl races too).
+        let mut content = String::new();
+        while content != "started" && std::time::Instant::now() < deadline {
+            content = std::fs::read_to_string(&file).unwrap_or_default();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "started",
-            "{label}"
-        );
+        assert_eq!(content, "started", "{label}");
         std::fs::remove_file(file).unwrap();
     }
 }

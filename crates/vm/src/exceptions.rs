@@ -139,18 +139,6 @@ impl Trap {
             untrappable: true,
         }
     }
-
-    /// An exit signal carrying `kill` cannot be caught by the receiving process.
-    pub(super) fn killed() -> Self {
-        Self {
-            class: Class::Exit,
-            reason: Term::atom(arinsal_term::atoms::KILLED),
-            trace: None,
-            top: None,
-            raw_rethrow: false,
-            untrappable: true,
-        }
-    }
 }
 
 fn atom(name: &str) -> Result<Term, VmError> {

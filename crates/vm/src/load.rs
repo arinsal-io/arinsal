@@ -1108,6 +1108,23 @@ impl Vm {
         );
     }
 
+    /// Install code from `erts_finish_breakpointing` using the staged breakpoint index.
+    pub(crate) fn refresh_trace_functions_staged(
+        &mut self,
+        process: &Process,
+        functions: &[crate::trace_bp::BpFunction],
+    ) {
+        Self::refresh_trace_functions_with(
+            functions,
+            |module, function, arity| {
+                crate::trace_bp::breakpoint_kinds_staged(process, module, function, arity)
+            },
+            |module, function, arity| {
+                crate::trace_bp::any_breakpoint_staged(process, module, function, arity)
+            },
+        );
+    }
+
     /// [`refresh_trace_functions`] from `smp_bp_finisher` (`finish_bp` is node-global).
     pub(crate) fn refresh_trace_functions_runtime(
         &mut self,
@@ -1121,6 +1138,23 @@ impl Vm {
             },
             |module, function, arity| {
                 crate::trace_bp::any_breakpoint_runtime(runtime, module, function, arity)
+            },
+        );
+    }
+
+    /// [`refresh_trace_functions_runtime`] using `erts_staging_bp_ix()` during installation.
+    pub(crate) fn refresh_trace_functions_runtime_staged(
+        &mut self,
+        runtime: &crate::process::Runtime,
+        functions: &[crate::trace_bp::BpFunction],
+    ) {
+        Self::refresh_trace_functions_with(
+            functions,
+            |module, function, arity| {
+                crate::trace_bp::breakpoint_kinds_runtime_staged(runtime, module, function, arity)
+            },
+            |module, function, arity| {
+                crate::trace_bp::any_breakpoint_runtime_staged(runtime, module, function, arity)
             },
         );
     }

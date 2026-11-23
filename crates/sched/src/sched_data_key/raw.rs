@@ -17,7 +17,7 @@ thread_local! {
 /// What the slot held before a binding.
 pub(super) struct Previous(Slot);
 
-/// The leading fields of every `ErtsSchedulerData<T>`, which do not depend on `T`: erts has one
+/// The task-independent prefix of every `ErtsSchedulerData<T>`: erts has one
 /// scheduler data type, and code that does not know the task type (erl_bif_unique.c,
 /// erl_nif.c `enif_thread_type`, `esdp->pending_signal` on every send) reads these through
 /// `erts_get_scheduler_data()` as well. `ErtsSchedulerData` is `#[repr(C)]` and starts with
@@ -29,6 +29,9 @@ pub(crate) struct Head {
     pub(crate) pending_signal: PendingSlot,
     pub(crate) ref_unique: SchedRefUnique,
     pub(crate) match_pseudo_process: MatchPseudoProcess,
+    pub(crate) worker_count: usize,
+    pub(crate) virtual_reds: Cell<u32>,
+    pub(crate) rand_state: Cell<u64>,
 }
 
 pub(super) fn set<T: Task>(esdp: &ErtsSchedulerData<T>) -> Previous {
@@ -57,6 +60,21 @@ pub(super) fn set<T: Task>(esdp: &ErtsSchedulerData<T>) -> Previous {
                 std::ptr::addr_of!(esdp.match_pseudo_process),
                 // SAFETY: as above.
                 unsafe { std::ptr::addr_of!((*base).match_pseudo_process) }
+            )
+            && std::ptr::eq(
+                std::ptr::addr_of!(esdp.worker_count),
+                // SAFETY: as above.
+                unsafe { std::ptr::addr_of!((*base).worker_count) }
+            )
+            && std::ptr::eq(
+                std::ptr::addr_of!(esdp.virtual_reds),
+                // SAFETY: as above.
+                unsafe { std::ptr::addr_of!((*base).virtual_reds) }
+            )
+            && std::ptr::eq(
+                std::ptr::addr_of!(esdp.rand_state),
+                // SAFETY: as above.
+                unsafe { std::ptr::addr_of!((*base).rand_state) }
             ),
         "ErtsSchedulerData starts with the fields of Head"
     );

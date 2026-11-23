@@ -553,6 +553,36 @@ fn trace_flags_word(process: &Process, pid: Pid) -> u32 {
         .unwrap_or(0)
 }
 
+/// `ERTS_TRACE_FLAGS(c_p)`: the summary word of the running process, read from its own
+/// struct without comparing a pid against it. A process has its probe from its first
+/// schedule-in to its exit, so a process that never ran under a scheduler traces nothing.
+// Port of erts/emulator/beam/erl_process.h (ERTS_TRACE_FLAGS, `p->common.trace_flags`),
+// OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn c_p_trace_flags(process: &Process) -> u32 {
+    process
+        .signal_probe()
+        .map_or(0, |probe| probe.erts_trace_flags())
+}
+
+/// `ERTS_IS_P_TRACED_FL(c_p, class)`.
+// Port of erts/emulator/beam/erl_process.h (ERTS_IS_P_TRACED_FL), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn is_c_p_traced_fl(process: &Process, class: u64) -> bool {
+    is_traced_word(c_p_trace_flags(process), class)
+}
+
+/// `ERTS_P_ALL_TRACE_FLAGS(c_p)` unless the running process is sensitive.
+// Port of erts/emulator/beam/erl_process.h (ERTS_IS_P_TRACED / ERTS_TRACE_FLAGS), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn c_p_flags(process: &Process) -> u64 {
+    let word = c_p_trace_flags(process);
+    if word & F_SENSITIVE != 0 {
+        return 0;
+    }
+    u64::from(word)
+}
+
 /// Whether `pid` traces any event of `class`: its summary word.
 // Port of erts/emulator/beam/erl_process.h (ERTS_IS_P_TRACED_FL), OTP-29.1.1.
 pub(crate) fn is_traced_fl(process: &Process, pid: Pid, class: u64) -> bool {
@@ -4885,8 +4915,9 @@ fn emit_module(
             Term::atom(arinsal_term::atoms::MONOTONIC),
         ));
     }
+    let mut random = || arinsal_sched::erts_sched_local_random(0);
     let Ok(options) = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-        .flatmap_from_pairs(&options)
+        .flatmap_from_pairs_with_random(&options, &mut random)
     else {
         return;
     };

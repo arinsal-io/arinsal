@@ -1,0 +1,365 @@
+//! OTP 29 bignum storage, arithmetic, and conversion routines.
+// Port of `erts/emulator/beam/big.c` and `big.h`, OTP-29.1.1.
+
+#[allow(unsafe_code)]
+mod raw;
+
+use arinsal_term::{HeapAlloc, Term};
+use std::cmp::Ordering;
+
+use crate::{ArithError, ArithResult};
+
+const DIGITS_PER_SMALL: [u8; 35] = [
+    59, 37, 29, 25, 22, 21, 19, 18, 17, 17, 16, 15, 15, 15, 14, 14, 14, 13, 13, 13, 13, 13, 12, 12,
+    12, 12, 12, 12, 12, 11, 11, 11, 11, 11, 11,
+];
+
+const DIGITS_PER_SIGNED_INT: [u8; 35] = [
+    62, 38, 30, 26, 23, 21, 20, 18, 17, 17, 16, 16, 15, 15, 14, 14, 14, 13, 13, 13, 13, 12, 12, 12,
+    12, 12, 12, 11, 11, 11, 11, 11, 11, 11, 11,
+];
+
+const LARGEST_POWER_OF_BASE: [u64; 35] = [
+    4_611_686_018_427_387_904,
+    1_350_851_717_672_992_089,
+    1_152_921_504_606_846_976,
+    1_490_116_119_384_765_625,
+    789_730_223_053_602_816,
+    558_545_864_083_284_007,
+    1_152_921_504_606_846_976,
+    150_094_635_296_999_121,
+    100_000_000_000_000_000,
+    505_447_028_499_293_771,
+    184_884_258_895_036_416,
+    665_416_609_183_179_841,
+    155_568_095_557_812_224,
+    437_893_890_380_859_375,
+    72_057_594_037_927_936,
+    168_377_826_559_400_929,
+    374_813_367_582_081_024,
+    42_052_983_462_257_059,
+    81_920_000_000_000_000,
+    154_472_377_739_119_461,
+    282_810_057_883_082_752,
+    21_914_624_432_020_321,
+    36_520_347_436_056_576,
+    59_604_644_775_390_625,
+    95_428_956_661_682_176,
+    150_094_635_296_999_121,
+    232_218_265_089_212_416,
+    12_200_509_765_705_829,
+    17_714_700_000_000_000,
+    25_408_476_896_404_831,
+    36_028_797_018_963_968,
+    50_542_106_513_726_817,
+    70_188_843_638_032_384,
+    96_549_157_373_046_875,
+    131_621_703_842_267_136,
+];
+
+// OTP stores this lookup table rounded to six decimal places.
+#[allow(clippy::approx_constant)]
+pub(super) const LOG2_BASE: [f64; 35] = [
+    1.0, 1.58496, 2.0, 2.32193, 2.58496, 2.80735, 3.0, 3.16993, 3.32193, 3.45943, 3.58496, 3.70044,
+    3.80735, 3.90689, 4.0, 4.08746, 4.16993, 4.24793, 4.32193, 4.39232, 4.45943, 4.52356, 4.58496,
+    4.64386, 4.70044, 4.75489, 4.80735, 4.85798, 4.90689, 4.9542, 5.0, 5.04439, 5.08746, 5.12928,
+    5.16993,
+];
+
+/// Return OTP's maximum small integer digit count for an ASCII base.
+pub fn digits_per_small(base: usize) -> Option<usize> {
+    (2..=36)
+        .contains(&base)
+        .then(|| DIGITS_PER_SMALL[base - 2] as usize)
+}
+
+/// Return whether an ASCII byte is a valid digit in `base`.
+pub fn c2int_is_valid_char(ch: u8, base: usize) -> bool {
+    if base <= 10 {
+        ch >= b'0' && usize::from(ch - b'0') < base
+    } else {
+        ch.is_ascii_digit()
+            || (ch >= b'A' && usize::from(ch - b'A') < base - 10)
+            || (ch >= b'a' && usize::from(ch - b'a') < base - 10)
+    }
+}
+
+/// Convert an ASCII digit byte to its numeric value after validation.
+pub fn c2int_digit_from_base(ch: u8) -> u8 {
+    if ch <= b'9' {
+        ch - b'0'
+    } else if ch <= b'Z' {
+        10 + (ch - b'A')
+    } else {
+        10 + (ch - b'a')
+    }
+}
+
+/// Parse OTP's small integer prefix from text; `Ok(None)` is OTP's `am_big` result.
+// Port of erts/emulator/beam/big.c (chars_to_integer / c2int_*), OTP-29.1.1.
+pub fn chars_to_integer(bytes: &[u8], base: usize) -> Result<Option<i64>, ArithError> {
+    if !(2..=36).contains(&base) || bytes.is_empty() {
+        return Err(ArithError::Badarg);
+    }
+    let (negative, mut digits) = match bytes[0] {
+        b'-' => (true, &bytes[1..]),
+        b'+' => (false, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    if digits.is_empty() {
+        return Err(ArithError::Badarg);
+    }
+    while digits.first() == Some(&b'0') {
+        digits = &digits[1..];
+        if digits.is_empty() {
+            return Ok(Some(0));
+        }
+    }
+    if digits.len() > DIGITS_PER_SMALL[base - 2] as usize {
+        return Ok(None);
+    }
+    let mut value = 0_i64;
+    if base <= 10 {
+        for byte in digits {
+            let digit = byte.wrapping_sub(b'0');
+            if usize::from(digit) >= base {
+                return Err(ArithError::Badarg);
+            }
+            value = value * base as i64 + i64::from(digit);
+        }
+    } else {
+        for byte in digits {
+            if !c2int_is_valid_char(*byte, base) {
+                return Err(ArithError::Badarg);
+            }
+            value = value * base as i64 + i64::from(c2int_digit_from_base(*byte));
+        }
+    }
+    if negative {
+        value = -value;
+    }
+    Ok(Some(value))
+}
+
+/// Add two integer terms using OTP's bignum digit representation.
+// Port of erts/emulator/beam/big.c (big_plus / big_minus), OTP-29.1.1.
+pub fn add<H: HeapAlloc + ?Sized>(x: Term, y: Term, heap: &mut H) -> ArithResult {
+    raw::plus_minus(x, y, false, heap)
+}
+
+/// Subtract two integer terms using OTP's bignum digit representation.
+// Port of erts/emulator/beam/big.c (big_minus), OTP-29.1.1.
+pub fn sub<H: HeapAlloc + ?Sized>(x: Term, y: Term, heap: &mut H) -> ArithResult {
+    raw::plus_minus(x, y, true, heap)
+}
+
+/// Multiply two integer terms using OTP's bignum digit representation.
+// Port of erts/emulator/beam/big.c (small_times / big_times), OTP-29.1.1.
+pub fn mul<H: HeapAlloc + ?Sized>(x: Term, y: Term, heap: &mut H) -> ArithResult {
+    match (x.as_small(), y.as_small()) {
+        (Some(x), Some(y)) => raw::small_times(x, y, heap),
+        _ => raw::times(x, y, heap),
+    }
+}
+
+/// Compute `x * y + z` in one result allocation.
+// Port of erts/emulator/beam/big.c (big_mul_add), OTP-29.1.1.
+pub fn mul_add<H: HeapAlloc + ?Sized>(x: Term, y: Term, z: Term, heap: &mut H) -> ArithResult {
+    raw::mul_add(x, y, z, heap)
+}
+
+/// Add a nonnegative machine word to an integer term.
+// Port of erts/emulator/beam/big.c (big_plus_small), OTP-29.1.1.
+pub fn plus_small<H: HeapAlloc + ?Sized>(x: Term, small: u64, heap: &mut H) -> ArithResult {
+    raw::plus_small(x, small, heap)
+}
+
+/// Shift an integer term arithmetically by a signed machine-sized count.
+// Port of erts/emulator/beam/big.c (big_lshift), OTP-29.1.1.
+pub fn lshift<H: HeapAlloc + ?Sized>(x: Term, shift: i64, heap: &mut H) -> ArithResult {
+    raw::lshift(x, shift, heap)
+}
+
+/// Apply two's-complement bitwise complement to an integer term.
+// Port of erts/emulator/beam/big.c (big_bnot), OTP-29.1.1.
+pub fn bnot<H: HeapAlloc + ?Sized>(x: Term, heap: &mut H) -> ArithResult {
+    raw::bnot(x, heap)
+}
+
+/// Apply integer bitwise AND.
+// Port of erts/emulator/beam/big.c (big_band), OTP-29.1.1.
+pub fn band<H: HeapAlloc + ?Sized>(x: Term, y: Term, heap: &mut H) -> ArithResult {
+    raw::bitwise(x, y, raw::BitOp::And, heap)
+}
+
+/// Apply integer bitwise OR.
+// Port of erts/emulator/beam/big.c (big_bor), OTP-29.1.1.
+pub fn bor<H: HeapAlloc + ?Sized>(x: Term, y: Term, heap: &mut H) -> ArithResult {
+    raw::bitwise(x, y, raw::BitOp::Or, heap)
+}
+
+/// Apply integer bitwise XOR.
+// Port of erts/emulator/beam/big.c (big_bxor), OTP-29.1.1.
+pub fn bxor<H: HeapAlloc + ?Sized>(x: Term, y: Term, heap: &mut H) -> ArithResult {
+    raw::bitwise(x, y, raw::BitOp::Xor, heap)
+}
+
+/// Compute truncating integer quotient and remainder.
+// Port of erts/emulator/beam/big.c (big_div_rem), OTP-29.1.1.
+pub fn div_rem<H: HeapAlloc + ?Sized>(
+    x: Term,
+    y: Term,
+    heap: &mut H,
+) -> Result<(Term, Term), ArithError> {
+    raw::div_rem(x, y, heap)
+}
+
+/// Compare integer terms by signed numeric value.
+// Port of erts/emulator/beam/big.c (big_comp), OTP-29.1.1.
+pub fn compare(x: Term, y: Term) -> Option<Ordering> {
+    raw::compare(x, y)
+}
+
+/// Compare integer magnitudes without considering their signs.
+// Port of erts/emulator/beam/big.c (big_ucomp), OTP-29.1.1.
+pub fn ucompare(x: Term, y: Term) -> Option<Ordering> {
+    raw::ucompare(x, y)
+}
+
+/// Convert an integer term to a signed 64-bit value when it fits.
+// Port of erts/emulator/beam/big.c (term_to_Sint / term_to_Sint64), OTP-29.1.1.
+pub fn to_i64(term: Term) -> Option<i64> {
+    raw::to_i64(term)
+}
+
+/// Convert a nonnegative integer term to an unsigned 64-bit value when it fits.
+// Port of erts/emulator/beam/big.c (term_to_Uint64), OTP-29.1.1.
+pub fn to_u64(term: Term) -> Option<u64> {
+    raw::to_u64(term)
+}
+
+/// Construct an integer term from an unsigned 64-bit value.
+// Port of erts/emulator/beam/big.c (uint_to_big / erts_uint64_to_big), OTP-29.1.1.
+pub fn from_u64<H: HeapAlloc + ?Sized>(value: u64, heap: &mut H) -> ArithResult {
+    raw::from_u64(value, heap)
+}
+
+/// Construct an integer term from a signed 64-bit value.
+// Port of erts/emulator/beam/big.c (small_to_big / erts_sint64_to_big), OTP-29.1.1.
+pub fn from_i64<H: HeapAlloc + ?Sized>(value: i64, heap: &mut H) -> ArithResult {
+    raw::from_i64(value, heap)
+}
+
+/// Copy an integer's magnitude with the requested sign.
+// Port of erts/emulator/beam/big.c (big_norm), OTP-29.1.1.
+pub fn copy_sign<H: HeapAlloc + ?Sized>(term: Term, negative: bool, heap: &mut H) -> ArithResult {
+    raw::copy_sign(term, negative, heap)
+}
+
+/// Convert an integer term to a finite `f64` when representable.
+// Port of erts/emulator/beam/big.c (big_to_double), OTP-29.1.1.
+pub fn to_double(term: Term) -> Option<f64> {
+    raw::to_double(term)
+}
+
+/// Convert a finite `f64` to its truncated integer value.
+// Port of erts/emulator/beam/big.c (double_to_big), OTP-29.1.1.
+pub fn from_double<H: HeapAlloc + ?Sized>(value: f64, heap: &mut H) -> ArithResult {
+    raw::from_double(value, heap)
+}
+
+/// Return the minimum number of magnitude bytes in an integer term.
+// Port of erts/emulator/beam/big.c (big_bytes), OTP-29.1.1.
+pub fn byte_count(term: Term) -> Option<usize> {
+    raw::byte_count(term)
+}
+
+/// Construct an integer term from little-endian magnitude bytes.
+// Port of erts/emulator/beam/big.c (bytes_to_big), OTP-29.1.1.
+pub fn from_bytes<H: HeapAlloc + ?Sized>(
+    bytes: &[u8],
+    negative: bool,
+    heap: &mut H,
+) -> ArithResult {
+    raw::from_bytes(bytes, negative, heap)
+}
+
+/// Copy an integer term's magnitude to little-endian bytes.
+// Port of erts/emulator/beam/big.c (big_bytes), OTP-29.1.1.
+pub fn to_bytes(term: Term) -> Option<Vec<u8>> {
+    raw::to_bytes(term)
+}
+
+/// Construct an integer term from little-endian `ErtsDigit` words.
+// Port of erts/emulator/beam/big.c (big_norm), OTP-29.1.1.
+pub fn from_digits<H: HeapAlloc + ?Sized>(
+    digits: &[u64],
+    negative: bool,
+    heap: &mut H,
+) -> ArithResult {
+    raw::from_digits(digits, negative, heap)
+}
+
+/// Parse an integer's ASCII digits in bases 2 through 36.
+// Port of erts/emulator/beam/big.c (chars_to_integer), OTP-29.1.1.
+pub fn parse_bytes<H: HeapAlloc + ?Sized>(bytes: &[u8], base: usize, heap: &mut H) -> ArithResult {
+    if let Some(value) = chars_to_integer(bytes, base)? {
+        return from_i64(value, heap);
+    }
+    let Some((&sign, rest)) = bytes.split_first() else {
+        return Err(ArithError::Badarg);
+    };
+    let (negative, mut chars) = match sign {
+        b'-' => (true, rest),
+        b'+' => (false, rest),
+        _ => (false, bytes),
+    };
+    if chars.is_empty() {
+        return Err(ArithError::Badarg);
+    }
+    while chars.first() == Some(&b'0') {
+        chars = &chars[1..];
+    }
+    if chars.is_empty() {
+        return Ok(Term::small(0).unwrap());
+    }
+    let mut digits = Vec::with_capacity(chars.len().div_ceil(64).max(1));
+    digits.push(0_u64);
+    for byte in chars {
+        if !c2int_is_valid_char(*byte, base) {
+            return Err(ArithError::Badarg);
+        }
+        let digit = usize::from(c2int_digit_from_base(*byte));
+        let mut carry = digit as u64;
+        for word in &mut digits {
+            let value = *word as u128 * base as u128 + carry as u128;
+            *word = value as u64;
+            carry = (value >> 64) as u64;
+        }
+        if carry != 0 {
+            digits.push(carry);
+        }
+    }
+    while digits.len() > 1 && digits.last() == Some(&0) {
+        digits.pop();
+    }
+    from_digits(&digits, negative, heap)
+}
+
+/// Render an integer term in bases 2 through 36.
+// Port of erts/emulator/beam/big.c (write_big), OTP-29.1.1.
+pub fn to_string(term: Term, base: usize) -> Option<String> {
+    raw::to_string(term, base)
+}
+
+/// Build the heap list of an integer's base-`base` characters.
+// Port of erts/emulator/beam/big.c (erts_big_to_list / write_big), OTP-29.1.1.
+pub fn to_list<H: HeapAlloc + ?Sized>(term: Term, base: usize, heap: &mut H) -> ArithResult {
+    raw::to_list(term, base, heap)
+}
+
+/// Build a heap list from ASCII bytes in natural string order.
+// Port of erts/emulator/beam/utils.c (buf_to_intlist), OTP-29.1.1.
+pub fn ascii_to_list<H: HeapAlloc + ?Sized>(bytes: &[u8], heap: &mut H) -> ArithResult {
+    raw::ascii_to_list(bytes, heap)
+}

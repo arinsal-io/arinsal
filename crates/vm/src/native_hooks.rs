@@ -77,24 +77,6 @@ pub(crate) fn registers_at<'a>(
     Some(unsafe { &mut *registers })
 }
 
-#[cfg(all(debug_assertions, target_arch = "aarch64"))]
-thread_local! {
-    static HELPER_RING: std::cell::RefCell<std::collections::VecDeque<String>> =
-        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
-}
-
-/// Debug aid: the last native helper entries of this thread, printed when the generated code's
-/// cursor validation fails.
-#[cfg(all(debug_assertions, target_arch = "aarch64"))]
-pub(crate) extern "C" fn dump_helper_ring() {
-    HELPER_RING.with(|ring| {
-        for entry in ring.borrow().iter() {
-            eprintln!("  helper {entry}");
-        }
-    });
-}
-
-#[track_caller]
 pub(crate) fn process_from_header<'a>(header: *mut ProcessHeader) -> Option<&'a mut Process> {
     if header.is_null() {
         return None;
@@ -103,23 +85,6 @@ pub(crate) fn process_from_header<'a>(header: *mut ProcessHeader) -> Option<&'a 
     // SAFETY: ProcessHeader is the first repr(C) field of Process; native entry
     // passes the active process header for the duration of the helper call.
     let process = unsafe { &mut *header.cast::<Process>() };
-    #[cfg(all(debug_assertions, target_arch = "aarch64"))]
-    {
-        let location = std::panic::Location::caller();
-        let (htop, heap) = (process.heap.abi.htop, process.heap.abi.heap);
-        HELPER_RING.with(|ring| {
-            let mut ring = ring.borrow_mut();
-            if ring.len() >= 6 {
-                ring.pop_front();
-            }
-            ring.push_back(format!(
-                "{}:{} htop={htop:p} heap={heap:p}",
-                location.file(),
-                location.line()
-            ));
-        });
-        arinsal_beamasm::set_cursor_failure_hook(dump_helper_ring);
-    }
     Some(process)
 }
 

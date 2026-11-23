@@ -11,16 +11,21 @@ use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering, fence};
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering, fence};
 
 use parking_lot::Mutex;
 
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 
 use crate::thr_progress::ErtsThrPrgrLaterOp;
-use crate::{ErasedProcRef, ProcBtm, ProcRef, SignalMessage, Task, twheel::TWheelTimer};
+use crate::{
+    ErasedProcRef, ErtsSchedulerData, ProcBtm, ProcRef, SignalMessage, Task,
+    thr_progress::{ManagedThread, ThrProgress},
+    twheel::TWheelTimer,
+};
 
 use super::TimerPayload;
+use super::cq::{CanceledQueueHead, CanceledTimerQueue};
 
 // Port of erts/emulator/beam/erl_hl_timer.c:98-108 (ERTS_TMR_ROFLG_*), OTP-29.1.1: the low
 // bits of `roflgs` are the id of the scheduler whose service owns the timer.
@@ -62,7 +67,7 @@ pub(super) struct TimerHead {
 }
 
 impl TimerHead {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             roflgs: Cell::new(0),
             refc: AtomicU32::new(0),
@@ -121,6 +126,12 @@ impl TimerHead {
 
     fn references(&self) -> u32 {
         self.refc.load(Ordering::Acquire)
+    }
+
+    fn queue_next(&self) -> &AtomicPtr<()> {
+        // SAFETY: `u.next` is pointer-aligned, and queue access is atomic while the timer is
+        // linked. A timer's non-queue `u` member is never read or written during that interval.
+        unsafe { AtomicPtr::from_ptr(std::ptr::addr_of!(self.u.next).cast_mut()) }
     }
 }
 
@@ -183,14 +194,13 @@ impl PortTimerReceiver {
 /// The scheduler thread is the sole owner. Timer callbacks that create a timer reach the
 /// wheel through [`TimerWalk`] instead of acquiring this pointer again.
 pub(crate) fn with_scheduler_timer_service<M: SignalMessage, R>(
-    service: &UnsafeCell<crate::TimerService<M>>,
-    f: impl FnOnce(&mut crate::TimerService<M>) -> R,
+    service: &crate::TimerService<M>,
+    f: impl FnOnce(&mut crate::Wheel<M>) -> R,
 ) -> R {
-    let service_ptr = service.get();
-    // SAFETY: the cell is embedded in the owning scheduler's data, accessed only by that
-    // scheduler thread. The scheduler does not re-enter this accessor while a service borrow is
-    // live; callbacks reach the wheel through the `TimerWalk` pointers lent by bump_timers.
-    f(unsafe { &mut *service_ptr })
+    let wheel_ptr = service.wheel.get();
+    // SAFETY: only the scheduler owning this timer service accesses its wheel. Cross-scheduler
+    // cancellation accesses the separate atomic CQ links and never the wheel.
+    f(unsafe { &mut *wheel_ptr })
 }
 
 /// The wheel `erts_bump_timers` is walking on this scheduler, for a timeout callback that
@@ -352,15 +362,15 @@ impl<M: SignalMessage> BifTimerNode<M> {
         unsafe { self.get_unchecked_mut() }.owner = None;
     }
 
-    /// Mark the process-tree half destroyed and return the timer (`ErtsTimer *` word), its
+    /// Mark the process-tree half destroyed and return its containing timer, its
     /// owner's scheduler id (`roflgs & ERTS_TMR_ROFLG_SID_MASK`) and whether this cancel won.
     // Port of erts/emulator/beam/erl_hl_timer.c (exit_cancel_bif_timer), OTP-29.1.1.
-    pub(crate) fn exit_cancel(self: Pin<&mut Self>) -> (u64, usize, bool) {
+    pub(crate) fn exit_cancel(self: Pin<&mut Self>) -> (TimerPtr<M>, usize, bool) {
         // SAFETY: the process BTM lock protects the intrusive links and owner.
         let node = unsafe { self.get_unchecked_mut() };
         debug_assert_ne!(node.proc_tree.parent, BTM_NOT_IN_TREE);
-        let timer = TimerPtr::of_bif_node(std::ptr::from_mut(node));
-        let (word, sid) = (timer.to_word(), timer.sid());
+        let timer = TimerPtr::from_entry(node.timer_entry());
+        let sid = timer.sid();
         let canceled = node
             .state
             .compare_exchange(
@@ -371,7 +381,7 @@ impl<M: SignalMessage> BifTimerNode<M> {
             )
             .is_ok();
         node.proc_tree.parent = BTM_NOT_IN_TREE;
-        (word, sid, canceled)
+        (timer, sid, canceled)
     }
 
     /// The process tree dropped the last reference to its timer, which the wheel already let
@@ -502,7 +512,7 @@ pub(crate) type ScheduleLaterCleanup =
 /// One timer allocation (`ErtsTimer *`): created with one allocation by `create_tw_timer` /
 /// `create_hl_timer`, linked by address into the wheel, the time tree and the receiver's tree,
 /// and freed by its embedded later-op after its last reference.
-pub(super) struct TimerPtr<M: SignalMessage>(NonNull<Entry<M>>);
+pub(crate) struct TimerPtr<M: SignalMessage>(NonNull<Entry<M>>);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -576,7 +586,7 @@ impl<M: SignalMessage> TimerPtr<M> {
 
     /// `tmr->head.roflgs & ERTS_TMR_ROFLG_SID_MASK`: the scheduler whose service owns the
     /// timer. `roflgs` is written before the timer is published and never changes after.
-    pub(super) fn sid(self) -> usize {
+    pub(crate) fn sid(self) -> usize {
         (self.get().head.roflgs.get() & ERTS_TMR_ROFLG_SID_MASK) as usize
     }
 
@@ -586,8 +596,12 @@ impl<M: SignalMessage> TimerPtr<M> {
     }
 
     /// The timer a handle word names. The handle holds a reference, so the timer is live.
-    pub(super) fn from_word(word: u64) -> Self {
+    pub(crate) fn from_word(word: u64) -> Self {
         Self::from_arg(std::ptr::with_exposed_provenance_mut(word as usize))
+    }
+
+    pub(super) fn from_entry(entry: &Entry<M>) -> Self {
+        Self(NonNull::from(entry))
     }
 
     /// The timer a wheel timeout's `arg` names.
@@ -691,6 +705,9 @@ impl<M: SignalMessage> TimerPtr<M> {
         Self(NonNull::new(entry).expect("a tree node is embedded in a timer"))
     }
 
+    fn queue_link(self) -> *mut () {
+        self.0.as_ptr().cast()
+    }
     /// The live timer. The owning service holds a reference to it for as long as it reaches it
     /// through its wheel, time tree or id index.
     pub(super) fn get<'a>(self) -> Pin<&'a Entry<M>> {
@@ -726,6 +743,321 @@ impl<M: SignalMessage> TimerPtr<M> {
     pub(super) fn destroy_at_teardown(self) {
         scheduled_timer_destroy::<M>(self.as_arg());
     }
+}
+
+// Port of erts/emulator/beam/erl_hl_timer.c:1547-1559 (init_canceled_queue), OTP-29.1.1.
+impl CanceledTimerQueue {
+    pub(crate) fn init(&self, current: u64) {
+        let marker = self.marker();
+        self.tail
+            .marker
+            .queue_next()
+            .store(std::ptr::null_mut(), Ordering::Relaxed);
+        self.tail.last.store(marker, Ordering::Relaxed);
+        // SAFETY: called once after the timer service reaches its final scheduler-data address,
+        // before the scheduler data is published to cancellation producers.
+        unsafe {
+            let head = &mut *self.head.get();
+            head.first = marker;
+            head.unref_end = marker;
+            head.next.thr_progress = current;
+            head.next.thr_progress_reached = 1;
+            head.next.unref_end = marker;
+            head.used_marker = 1;
+        }
+    }
+
+    fn with_head_mut<M: SignalMessage>(
+        &self,
+        owner: &crate::TimerService<M>,
+        f: impl FnOnce(&mut CanceledQueueHead),
+    ) {
+        assert!(std::ptr::eq(self, &owner.canceled_queue));
+        let head = self.head.get();
+        // SAFETY: the owner is the timer service embedded in one scheduler's data. Its wheel
+        // contains an UnsafeCell and makes the service !Sync; only that scheduler calls these
+        // private operations, and their closures do not re-enter while the head is borrowed.
+        f(unsafe { &mut *head });
+    }
+
+    fn next<M: SignalMessage>(&self, node: *mut ()) -> &AtomicPtr<()> {
+        if node == self.marker() {
+            self.tail.marker.queue_next()
+        } else {
+            TimerPtr::<M>::from_arg(node)
+                .get()
+                .get_ref()
+                .head
+                .queue_next()
+        }
+    }
+}
+
+// SAFETY: queue producers only access `tail.last`, the marker's atomic next, and a timer's
+// atomic next. The owning scheduler alone accesses `head`, through its UnsafeCell.
+unsafe impl Sync for CanceledTimerQueue {}
+
+// SAFETY: before sharing, the queue may move with its unique scheduler owner; after sharing,
+// the scheduler head remains confined to that owner and producers touch only atomic links.
+unsafe impl Send for CanceledTimerQueue {}
+
+/// Work the owner must request after handling its canceled-timer queue.
+pub(crate) struct CanceledQueueWork {
+    pub(crate) need_thr_progress: bool,
+    pub(crate) earliest_thr_progress: Option<u64>,
+    pub(crate) more_work: bool,
+}
+
+// Port of erts/emulator/beam/erl_hl_timer.c:1561-1609 (cq_enqueue), OTP-29.1.1.
+pub(super) fn cq_enqueue<M: SignalMessage>(
+    cq: &CanceledTimerQueue,
+    timer: TimerPtr<M>,
+    cinit: isize,
+) -> bool {
+    let this = timer.queue_link();
+    timer
+        .get()
+        .get_ref()
+        .head
+        .queue_next()
+        .store(std::ptr::null_mut(), Ordering::Relaxed);
+
+    let mut enq = cq.tail.last.load(Ordering::Relaxed);
+    let itmp = cq.next::<M>(enq).compare_exchange(
+        std::ptr::null_mut(),
+        this,
+        Ordering::Release,
+        Ordering::Relaxed,
+    );
+    if itmp == Ok(std::ptr::null_mut()) {
+        cq.tail.last.store(this, Ordering::Release);
+        return true;
+    }
+
+    let mut itmp = itmp.expect_err("the read tail's next link is non-null");
+    let mut i = cinit;
+    loop {
+        timer
+            .get()
+            .get_ref()
+            .head
+            .queue_next()
+            .store(itmp, Ordering::Relaxed);
+        match cq
+            .next::<M>(enq)
+            .compare_exchange(itmp, this, Ordering::Release, Ordering::Relaxed)
+        {
+            Ok(_) => return false,
+            Err(itmp2) => {
+                if i & 1 == 0 {
+                    itmp = itmp2;
+                } else {
+                    enq = itmp2;
+                    itmp = cq.next::<M>(enq).load(Ordering::Acquire);
+                    assert!(
+                        !itmp.is_null(),
+                        "an inserted canceled timer has a successor"
+                    );
+                }
+                i += 1;
+            }
+        }
+    }
+}
+
+// Port of erts/emulator/beam/erl_hl_timer.c:1613-1631 (check_insert_marker), OTP-29.1.1.
+fn check_insert_marker<M: SignalMessage>(
+    cq: &CanceledTimerQueue,
+    head: &mut CanceledQueueHead,
+    mut ilast: *mut (),
+) -> *mut () {
+    if head.used_marker == 0 && head.unref_end == ilast {
+        let last = ilast;
+        cq.tail
+            .marker
+            .queue_next()
+            .store(std::ptr::null_mut(), Ordering::Relaxed);
+        if cq
+            .next::<M>(last)
+            .compare_exchange(
+                std::ptr::null_mut(),
+                cq.marker(),
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            ilast = cq.marker();
+            head.used_marker = 1;
+            cq.tail.last.store(ilast, Ordering::Release);
+        }
+    }
+    ilast
+}
+
+// Port of erts/emulator/beam/erl_hl_timer.c:1634-1657 (cq_dequeue), OTP-29.1.1.
+fn cq_dequeue<M: SignalMessage>(
+    cq: &CanceledTimerQueue,
+    owner: &crate::TimerService<M>,
+) -> Option<TimerPtr<M>> {
+    let mut result = None;
+    cq.with_head_mut(owner, |head| {
+        if head.first == head.unref_end {
+            return;
+        }
+
+        let mut timer = head.first;
+        if timer == cq.marker() {
+            assert_ne!(head.used_marker, 0);
+            head.used_marker = 0;
+            timer = cq.next::<M>(timer).load(Ordering::Relaxed);
+            if timer == head.unref_end {
+                head.first = timer;
+                return;
+            }
+        }
+
+        head.first = cq.next::<M>(timer).load(Ordering::Relaxed);
+        assert!(!head.first.is_null());
+        result = Some(TimerPtr::from_arg(timer));
+    });
+    result
+}
+
+// Port of erts/emulator/beam/erl_hl_timer.c:1660-1687 (cq_check_incoming), OTP-29.1.1.
+fn cq_check_incoming<M: SignalMessage>(
+    cq: &CanceledTimerQueue,
+    owner: &crate::TimerService<M>,
+    progress: &ThrProgress,
+    managed: &ManagedThread,
+) -> bool {
+    let mut ilast = cq.tail.last.load(Ordering::Relaxed);
+    let mut has_incoming = true;
+    cq.with_head_mut(owner, |head| {
+        if ilast == cq.marker() && head.first == cq.marker() {
+            has_incoming = false;
+            return;
+        }
+
+        if head.next.thr_progress_reached != 0
+            || crate::thr_progress::erts_thr_progress_has_reached(progress, head.next.thr_progress)
+        {
+            head.next.thr_progress_reached = 1;
+            fence(Ordering::Acquire);
+            head.unref_end = head.next.unref_end;
+            ilast = check_insert_marker::<M>(cq, head, ilast);
+            if head.unref_end != ilast {
+                head.next.unref_end = ilast;
+                head.next.thr_progress = crate::thr_progress::erts_thr_progress_later(managed);
+                head.next.thr_progress_reached = 0;
+            }
+        }
+    });
+    has_incoming
+}
+
+// Port of erts/emulator/beam/erl_hl_timer.c:1690-1698 (store_earliest_thr_prgr), OTP-29.1.1.
+fn store_earliest_thr_prgr<M: SignalMessage>(
+    previous: &mut Option<u64>,
+    cq: &CanceledTimerQueue,
+    owner: &crate::TimerService<M>,
+) {
+    cq.with_head_mut(owner, |head| {
+        if head.next.thr_progress_reached == 0
+            && previous.is_none_or(|value| {
+                crate::thr_progress::erts_thr_progress_cmp(head.next.thr_progress, value)
+                    == std::cmp::Ordering::Less
+            })
+        {
+            *previous = Some(head.next.thr_progress);
+        }
+    });
+}
+
+// Port of erts/emulator/beam/erl_hl_timer.c:1701-1750 (handle_canceled_queue), OTP-29.1.1.
+pub(crate) fn handle_canceled_queue<M: SignalMessage>(
+    cq: &CanceledTimerQueue,
+    owner: &crate::TimerService<M>,
+    progress: &ThrProgress,
+    managed: &ManagedThread,
+    use_limit: bool,
+    ops_limit: usize,
+    mut cleanup: impl FnMut(TimerPtr<M>),
+) -> CanceledQueueWork {
+    let mut need_thr_progress = false;
+    let mut earliest_thr_progress = None;
+    let mut more_work = false;
+    let mut have_checked_incoming = false;
+    let mut ops = 0;
+
+    loop {
+        if let Some(timer) = cq_dequeue(cq, owner) {
+            cleanup(timer);
+        } else {
+            if have_checked_incoming {
+                break;
+            }
+            let need_progress = cq_check_incoming::<M>(cq, owner, progress, managed);
+            need_thr_progress |= need_progress;
+            if need_progress {
+                store_earliest_thr_prgr(&mut earliest_thr_progress, cq, owner);
+            }
+            have_checked_incoming = true;
+            continue;
+        }
+
+        if use_limit && {
+            ops += 1;
+            ops >= ops_limit
+        } {
+            cq.with_head_mut(owner, |head| {
+                if head.first != head.unref_end {
+                    more_work = true;
+                }
+            });
+            break;
+        }
+    }
+
+    if !need_thr_progress && !more_work {
+        let need_progress = cq_check_incoming::<M>(cq, owner, progress, managed);
+        need_thr_progress |= need_progress;
+        if need_progress {
+            store_earliest_thr_prgr(&mut earliest_thr_progress, cq, owner);
+        }
+    }
+
+    CanceledQueueWork {
+        need_thr_progress,
+        earliest_thr_progress,
+        more_work,
+    }
+}
+
+// Port of erts/emulator/beam/erl_hl_timer.c:1769-1775 (queue_canceled_timer), OTP-29.1.1.
+pub(crate) fn queue_canceled_timer<T: Task>(
+    scheduler_data: &AtomicPtr<ErtsSchedulerData<T>>,
+    source_scheduler_no: usize,
+    rsched_id: usize,
+    timer: TimerPtr<T::Message>,
+) -> bool {
+    let target = scheduler_data.load(Ordering::Acquire);
+    assert!(
+        !target.is_null(),
+        "the timer's scheduler data is initialized"
+    );
+    // SAFETY: each slot publishes its scheduler's stable `esdp` before that scheduler creates
+    // timers; it remains live until the scheduler thread leaves its loop.
+    let target = unsafe { &*target };
+    let service = target
+        .timer_wheel
+        .as_ref()
+        .expect("canceled timers are owned by a normal scheduler");
+    cq_enqueue(
+        &service.canceled_queue,
+        timer,
+        rsched_id as isize - source_scheduler_no as isize,
+    )
 }
 
 // Port of erts/emulator/beam/erl_hl_timer.c (scheduled_tw_timer_destroy,
@@ -954,23 +1286,23 @@ impl<M: SignalMessage> BifTimerNode<M> {
 }
 
 /// What [`BifTimerTree::access_remote`] found for a timer in the caller's own tree.
-pub(crate) struct RemoteBtmAccess {
+pub(crate) struct RemoteBtmAccess<M: SignalMessage> {
     /// `access_btm`'s result: the time left, `None` for -1 (not active, or the cancel lost).
     pub(crate) time_left: Option<u64>,
     /// A won cancel: the timer (`ErtsTimer *` word, carrying the process tree's reference)
     /// and its owner's scheduler id, for `queue_canceled_timer`.
-    pub(crate) queue: Option<(u64, usize)>,
+    pub(crate) queue: Option<(TimerPtr<M>, usize)>,
 }
 
 /// One timer [`BifTimerTree::pause_all`] took out of the process tree.
-pub(crate) struct PausedBtm<M> {
+pub(crate) struct PausedBtm<M: SignalMessage> {
     /// `time_left_for_timer_in_msec`.
     pub(crate) remaining: u64,
     /// `pbtmr->tmr.btm.message`.
     pub(crate) payload: TimerPayload<M>,
     /// The canceled timer (`ErtsTimer *` word, carrying the process tree's reference) and its
     /// owner's scheduler id, for its owner's cleanup.
-    pub(crate) timer: u64,
+    pub(crate) timer: TimerPtr<M>,
     pub(crate) sid: usize,
 }
 
@@ -1490,7 +1822,7 @@ impl<M: SignalMessage> Rbt<M, ProcBtmRbt> {
     /// timer aimed at the caller is looked up in its own tree and read or canceled in place
     /// (`access_btm`), whichever scheduler's wheel holds it. `None` when the tree does not hold
     /// it (a request to the owning scheduler is needed); otherwise the time left (`None` for
-    /// -1) and, for a cancel that won, the `(id, worker)` to put on the owner's canceled-timer
+    /// -1) and, for a cancel that won, the `(ErtsTimer *, worker)` to put on the owner's canceled-timer
     /// queue (`queue_canceled_timer`).
     // Port of erts/emulator/beam/erl_hl_timer.c (try_access_sched_remote_btm, access_btm,
     // cancel_bif_timer, get_time_left), OTP-29.1.1.
@@ -1499,7 +1831,7 @@ impl<M: SignalMessage> Rbt<M, ProcBtmRbt> {
         key: u64,
         cancel: bool,
         now: u64,
-    ) -> Option<RemoteBtmAccess> {
+    ) -> Option<RemoteBtmAccess<M>> {
         let x = self.lookup(key)?;
         let node = node_ref(x);
         // `timeout` is set before the node is linked and never changes while it is.
@@ -1521,10 +1853,10 @@ impl<M: SignalMessage> Rbt<M, ProcBtmRbt> {
         // `tmr->btm.proc_tree.parent = ERTS_HLT_PFIELD_NOT_IN_TABLE`. The process tree's
         // reference goes with the timer to its owner's cleanup (queue_canceled_timer).
         P::set_not_in_table(x);
-        let timer = TimerPtr::of_bif_node(x);
+        let timer = TimerPtr::from_entry(node.timer_entry());
         Some(RemoteBtmAccess {
             time_left: Some(time_left),
-            queue: Some((timer.to_word(), timer.sid())),
+            queue: Some((timer, timer.sid())),
         })
     }
 
@@ -1555,11 +1887,11 @@ impl<M: SignalMessage> Rbt<M, ProcBtmRbt> {
             self.delete(x);
             P::set_not_in_table(x);
             // The process tree's reference goes with the timer to its owner's cleanup.
-            let timer = TimerPtr::of_bif_node(x);
+            let timer = TimerPtr::from_entry(entry);
             paused.push(PausedBtm {
                 remaining,
                 payload,
-                timer: timer.to_word(),
+                timer,
                 sid: timer.sid(),
             });
         }
@@ -1892,10 +2224,10 @@ mod tests {
         let mut actual = Vec::new();
         let mut cancel = |mut node: Pin<&mut BifTimerNode<u32>>| {
             let key = ref_key(node.key, false);
-            let (word, sid, canceled) = node.as_mut().exit_cancel();
+            let (timer, sid, canceled) = node.as_mut().exit_cancel();
             assert!(canceled);
             assert_eq!(sid, key as usize % 8 + 1);
-            assert_eq!(TimerPtr::<u32>::from_word(word).get().id(), key);
+            assert_eq!(timer.get().id(), key);
             actual.push(key);
         };
         let mut state = BifTimerYieldCursor::default();
@@ -1951,7 +2283,7 @@ mod tests {
                 let TimerPayload::Message(_, message, _) = &timer.payload else {
                     panic!("a BIF timer carries a message");
                 };
-                (timer.remaining, *message, timer.timer, timer.sid)
+                (timer.remaining, *message, timer.timer.to_word(), timer.sid)
             })
             .collect::<Vec<_>>();
         let word = |entry: &Pin<Box<Entry<u32>>>| {
@@ -1959,7 +2291,7 @@ mod tests {
         };
         let expected =
             [1usize, 2, 4, 5].map(|key| (key as u64, key as u32, word(&entries[key - 1]), 3));
-        assert_eq!(got, expected);
+        similar_asserts::assert_eq!(got, expected);
         assert_eq!(
             tree.entries(),
             vec![(3 | super::super::REF_KEY_TIMER_BIT, 2)]

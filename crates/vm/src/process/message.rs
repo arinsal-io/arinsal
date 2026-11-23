@@ -15,6 +15,8 @@ pub struct Message {
     pub(super) seq_nil: bool,
     /// The alias the message was sent through, 0 for none (checked when it is handled).
     pub(super) alias: u64,
+    /// `ErtsExitSignalData.u.link.flags & ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` for exit signals.
+    pub(super) normal_kills: bool,
     /// The data is in the heap fragment inline in this message's own node
     /// (`data.attached == ERTS_MSG_COMBINED_HFRAG`).
     pub(super) combined: bool,
@@ -102,6 +104,13 @@ impl Message {
     /// Mark a message as having arrived through a process alias.
     pub(crate) fn with_alias(mut self, alias: u64) -> Self {
         self.alias = alias;
+        self
+    }
+
+    /// Make a normal exit signal terminate its receiver.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1631,1808, OTP-29.1.1.
+    pub(crate) fn with_normal_kills(mut self) -> Self {
+        self.normal_kills = true;
         self
     }
 
@@ -253,6 +262,7 @@ impl Message {
             priority: false,
             seq_nil: false,
             alias: 0,
+            normal_kills: false,
             combined: false,
         })
     }
@@ -352,6 +362,7 @@ impl Message {
             priority: false,
             seq_nil: false,
             alias: 0,
+            normal_kills: false,
             combined: false,
         }
     }
@@ -412,6 +423,7 @@ impl Message {
             priority: false,
             seq_nil: false,
             alias: 0,
+            normal_kills: false,
             combined: false,
         })
     }

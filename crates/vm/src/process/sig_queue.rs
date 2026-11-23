@@ -190,7 +190,7 @@ impl Process {
         message: Term,
         from: Term,
     ) {
-        if crate::trace::is_traced_fl(self, ctx.pid(), crate::trace::RECEIVE) {
+        if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::RECEIVE) {
             crate::trace::receive_event(None, self, ctx, message, from);
         }
     }
@@ -241,7 +241,8 @@ impl Process {
     ) -> Result<(), VmError> {
         let cont = !self.sig_cont_empty();
         let start = self.sig_cont().len();
-        let recv_traced = crate::trace::is_traced_fl(self, ctx.pid(), crate::trace::RECEIVE);
+        let recv_traced =
+            crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::RECEIVE);
         // The fetch sets `ERTS_PSFLG_SIG_Q` itself when it leaves signals to handle.
         ctx.fetch_signals(&mut self.sig_cont_mut(), recv_traced);
         self.fetched(cont, start, recv_traced);
@@ -257,7 +258,8 @@ impl Process {
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
     ) -> Result<bool, VmError> {
-        let recv_traced = crate::trace::is_traced_fl(self, ctx.pid(), crate::trace::RECEIVE);
+        let recv_traced =
+            crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::RECEIVE);
         if ctx.fetch_signals_receive(&mut self.sig_cont_mut(), recv_traced) {
             return Ok(true);
         }
@@ -587,7 +589,7 @@ impl Process {
                 if let Err(duplicate) = self.links.lookup_insert(crate::proc_create::port_link(id))
                 {
                     drop(duplicate);
-                } else if crate::trace::is_traced_fl(self, ctx.pid(), crate::trace::PROCS)
+                } else if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS)
                     && let Some(port) = Term::port(id)
                 {
                     crate::trace::emit(
@@ -724,6 +726,7 @@ impl Process {
                     return Ok(2);
                 }
                 let result: Result<i32, VmError> = 'exit: {
+                    let normal_kills = message.normal_kills;
                     let seq_token = message.take_seq_token();
                     let reason = message.into_receiver(self)?;
                     if reason == Term::atom(arinsal_term::atoms::KILL) && !linked_exit {
@@ -767,9 +770,10 @@ impl Process {
                         // handle_exit_signal (erl_proc_sig_queue.c:4633-4800): converted, `cnt = 1`.
                         break 'exit Ok(1);
                     }
-                    if reason != Term::atom(arinsal_term::atoms::NORMAL) {
-                        // handle_exit_signal (erl_proc_sig_queue.c:4763-4784): terminate
-                        // through erts_set_self_exiting; `cnt++`.
+                    if reason != Term::atom(arinsal_term::atoms::NORMAL) || normal_kills {
+                        // Port of erts/emulator/beam/erl_proc_sig_queue.c:4781-4800
+                        // (handle_exit_signal): ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS makes a normal
+                        // exit terminate through erts_set_self_exiting; `cnt++`.
                         self.erts_set_self_exiting(ctx, reason);
                         *exited = true;
                         break 'exit Ok(1);
@@ -1102,7 +1106,7 @@ impl Process {
                     if link_priority {
                         self.prio_item_added(crate::receive::PrioItemType::Link);
                     }
-                    if crate::trace::is_traced_fl(self, ctx.pid(), crate::trace::PROCS) {
+                    if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS) {
                         // linking(c_p, result)
                         let result = crate::dist::spawn_reply_child_term(self, data)?;
                         crate::trace::emit(
@@ -1330,7 +1334,7 @@ impl Process {
         ctx: &mut RunCtx<'_, crate::Process>,
         linker: crate::monitor_link::ExternalPid,
     ) {
-        if crate::trace::is_traced_fl(self, ctx.pid(), crate::trace::PROCS)
+        if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS)
             && let Ok(linker) = crate::dist::external_pid_term(&mut self.heap, linker)
         {
             crate::trace::emit(
@@ -1351,7 +1355,7 @@ impl Process {
         ctx: &mut RunCtx<'_, crate::Process>,
         unlinker: crate::monitor_link::ExternalPid,
     ) {
-        if crate::trace::is_traced_fl(self, ctx.pid(), crate::trace::PROCS)
+        if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS)
             && let Ok(unlinker) = crate::dist::external_pid_term(&mut self.heap, unlinker)
         {
             crate::trace::emit(

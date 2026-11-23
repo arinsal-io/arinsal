@@ -753,20 +753,6 @@ fn consolidate_staged_node(node: &BpNode, functions: &[BpFunction]) {
     }
 }
 
-thread_local! {
-    /// While set, `breakpoint_kinds` also counts breakpoints that are only staged: the install
-    /// stage of erts_finish_breakpointing enables code for them before they are committed.
-    static INSTALL_VIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Runs `patch` with the install view of `breakpoint_kinds`.
-pub(crate) fn with_install_view<R>(patch: impl FnOnce() -> R) -> R {
-    INSTALL_VIEW.with(|view| view.set(true));
-    let result = patch();
-    INSTALL_VIEW.with(|view| view.set(false));
-    result
-}
-
 /// A stage of erts_finish_breakpointing; each one runs after a code barrier.
 // Port of erts/emulator/beam/erl_bif_trace.c:2842-2935 (erts_finish_breakpointing), OTP-29.1.1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1569,12 +1555,30 @@ pub(crate) fn breakpoint_kinds(
     function: &str,
     arity: u8,
 ) -> (bool, bool) {
+    let node = bp_node(process);
     breakpoint_kinds_on(
-        bp_node(process),
         runtime_id(process),
         module,
         function,
         arity,
+        node.active_bp_ix(),
+    )
+}
+
+/// [`breakpoint_kinds`] for code installation before the staged data becomes active.
+pub(crate) fn breakpoint_kinds_staged(
+    process: &Process,
+    module: &str,
+    function: &str,
+    arity: u8,
+) -> (bool, bool) {
+    let node = bp_node(process);
+    breakpoint_kinds_on(
+        runtime_id(process),
+        module,
+        function,
+        arity,
+        node.staging_bp_ix(),
     )
 }
 
@@ -1586,29 +1590,35 @@ pub(crate) fn breakpoint_kinds_runtime(
     arity: u8,
 ) -> (bool, bool) {
     let node = &runtime.breakpoints;
-    breakpoint_kinds_on(node, node_id(node), module, function, arity)
+    breakpoint_kinds_on(node_id(node), module, function, arity, node.active_bp_ix())
+}
+
+/// [`breakpoint_kinds_runtime`] for code installation before the staged data becomes active.
+pub(crate) fn breakpoint_kinds_runtime_staged(
+    runtime: &crate::process::Runtime,
+    module: &str,
+    function: &str,
+    arity: u8,
+) -> (bool, bool) {
+    let node = &runtime.breakpoints;
+    breakpoint_kinds_on(node_id(node), module, function, arity, node.staging_bp_ix())
 }
 
 fn breakpoint_kinds_on(
-    node: &BpNode,
     runtime: usize,
     module: &str,
     function: &str,
     arity: u8,
+    bp_ix: usize,
 ) -> (bool, bool) {
     // Only the function's GenericBp flags (and the debugger) decide what is installed; the
     // `return_to` process flag is read when a breakpoint is hit (beam_bp.c do_call_trace,
     // erl_trace.c erts_call_trace), never when breakpoints are installed.
     let mut local = false;
     let mut global = false;
-    let (ix, staging) = (node.active_bp_ix(), node.staging_bp_ix());
-    let install = INSTALL_VIEW.with(std::cell::Cell::get);
     with_function_bps(module, function, arity, |bps| {
         for g in function_bps(bps, runtime) {
-            let mut flags = g.data[ix].flags;
-            if install {
-                flags |= g.data[staging].flags;
-            }
+            let flags = g.data[bp_ix].flags;
             local |= flags & !BPF_GLOBAL_TRACE != 0;
             global |= flags & BPF_GLOBAL_TRACE != 0;
         }
@@ -1619,12 +1629,30 @@ fn breakpoint_kinds_on(
 /// Whether some session has any breakpoint flag on the function, as `breakpoint_kinds` sees it.
 // Port of erts/emulator/beam/beam_bp.c:321-330 (erts_export_is_bif_traced), OTP-29.1.1.
 pub(crate) fn any_breakpoint(process: &Process, module: &str, function: &str, arity: u8) -> bool {
+    let node = bp_node(process);
     any_breakpoint_on(
-        bp_node(process),
         runtime_id(process),
         module,
         function,
         arity,
+        node.active_bp_ix(),
+    )
+}
+
+/// [`any_breakpoint`] for code installation before the staged data becomes active.
+pub(crate) fn any_breakpoint_staged(
+    process: &Process,
+    module: &str,
+    function: &str,
+    arity: u8,
+) -> bool {
+    let node = bp_node(process);
+    any_breakpoint_on(
+        runtime_id(process),
+        module,
+        function,
+        arity,
+        node.staging_bp_ix(),
     )
 }
 
@@ -1636,26 +1664,29 @@ pub(crate) fn any_breakpoint_runtime(
     arity: u8,
 ) -> bool {
     let node = &runtime.breakpoints;
-    any_breakpoint_on(node, node_id(node), module, function, arity)
+    any_breakpoint_on(node_id(node), module, function, arity, node.active_bp_ix())
 }
 
-fn any_breakpoint_on(
-    node: &BpNode,
-    runtime: usize,
+/// [`any_breakpoint_runtime`] for code installation before the staged data becomes active.
+pub(crate) fn any_breakpoint_runtime_staged(
+    runtime: &crate::process::Runtime,
     module: &str,
     function: &str,
     arity: u8,
 ) -> bool {
-    let (ix, staging) = (node.active_bp_ix(), node.staging_bp_ix());
-    let install = INSTALL_VIEW.with(std::cell::Cell::get);
+    let node = &runtime.breakpoints;
+    any_breakpoint_on(node_id(node), module, function, arity, node.staging_bp_ix())
+}
+
+fn any_breakpoint_on(
+    runtime: usize,
+    module: &str,
+    function: &str,
+    arity: u8,
+    bp_ix: usize,
+) -> bool {
     with_function_bps(module, function, arity, |bps| {
-        function_bps(bps, runtime).any(|g| {
-            let mut flags = g.data[ix].flags;
-            if install {
-                flags |= g.data[staging].flags;
-            }
-            flags != 0
-        })
+        function_bps(bps, runtime).any(|g| g.data[bp_ix].flags != 0)
     })
 }
 
@@ -1864,7 +1895,7 @@ pub(crate) fn register_debugger(process: &Process, pid: Pid) -> Result<u64, ()> 
     }) {
         return Err(());
     }
-    registration.session = arinsal_term::erts_sched_local_random(u64::from(registration.session));
+    registration.session = arinsal_sched::erts_sched_local_random(u64::from(registration.session));
     registration.pid = Some(pid);
     Ok(u64::from(registration.session))
 }

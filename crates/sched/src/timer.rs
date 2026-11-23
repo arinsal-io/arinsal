@@ -4,6 +4,7 @@
 //! wheel timers, the time tree of timers too far ahead for the wheel and the service timer that
 //! fires the earliest of them), OTP-29.1.1. The wheel itself is [`crate::twheel`] (time.c).
 
+mod cq;
 mod raw;
 
 use std::ops::{Deref, DerefMut};
@@ -13,14 +14,16 @@ use std::sync::Arc;
 use crate::twheel::{TIMER_WHEEL_MSEC, TWheelTimer, TimeoutContext, TimerWheel};
 
 use crate::Pid;
+pub(crate) use cq::CanceledTimerQueue;
 pub(crate) use raw::ScheduleLaterCleanup;
-use raw::TimerPtr;
 
 pub(crate) use raw::BifTimerYieldCursor;
 pub use raw::BifTimerYieldState;
 use raw::BtmTree;
 pub use raw::PortTimerReceiver;
-pub(crate) use raw::{BifTimerOwner, BifTimerTree};
+pub(crate) use raw::{
+    BifTimerOwner, BifTimerTree, TimerPtr, handle_canceled_queue, queue_canceled_timer,
+};
 pub(crate) use raw::{TimerWalk, with_scheduler_timer_service};
 
 const TREE_FLAGS: usize = raw::TIME_RBT_FLAGS;
@@ -609,12 +612,6 @@ fn same_time_list_foreach_destroy_yielding<M: crate::SignalMessage>(
     }
 }
 
-/// `roflgs & ERTS_TMR_ROFLG_SID_MASK` of the timer a handle word names: the one-based id of
-/// the scheduler whose service owns it. The handle's reference keeps the timer live.
-pub(crate) fn timer_sid<M: crate::SignalMessage>(timer: u64) -> usize {
-    TimerPtr::<M>::from_word(timer).sid()
-}
-
 /// Marks a timer id taken from an Erlang reference key, apart from the sequential ids.
 pub(crate) const REF_KEY_TIMER_BIT: u64 = 1 << 63;
 
@@ -704,13 +701,6 @@ pub(crate) enum TimerPayload<M> {
     Port,
     /// The aux work timer (`start_aux_work_timer`): its callback is `aux_work_timeout`.
     AuxWorkTimeout,
-}
-
-/// A timer cancelled by a thread that does not own its wheel, queued for the owner
-/// (`ErtsHLTCncldTmrQ` entry, erl_hl_timer.c queue_canceled_timer): the `ErtsTimer *` word,
-/// carrying the canceller's reference to it.
-pub(crate) struct CanceledTimer {
-    pub(crate) timer: u64,
 }
 
 /// The `arg` of the service timer (`srv->service_timer`); every other `arg` is a timer.
@@ -1221,8 +1211,7 @@ impl<M: crate::SignalMessage> Wheel<M> {
     // Port of erts/emulator/beam/erl_hl_timer.c (cleanup_sched_local_canceled_timer, called by
     // continue_cancel_ptimer, exit_cancel_bif_timer, access_btm and handle_canceled_queue),
     // OTP-29.1.1.
-    pub(crate) fn cleanup_canceled(&mut self, timer: u64) {
-        let index = TimerPtr::<M>::from_word(timer);
+    pub(crate) fn cleanup_canceled(&mut self, index: TimerPtr<M>) {
         debug_assert_eq!(index.sid(), self.worker + 1);
         self.btm_tree.delete_timer(index);
         if index.get().wheel_active() {
@@ -1330,6 +1319,27 @@ impl<M: crate::SignalMessage> Drop for Wheel<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, mpsc};
+
+    struct DropMessage(Arc<AtomicBool>);
+
+    impl Drop for DropMessage {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl crate::SignalMessage for DropMessage {
+        type MonitorData = crate::EmptyMonitorData;
+        type Tracer = ();
+        type MonitorHalf = ();
+
+        fn monitor_reference(_: &Self::MonitorHalf) -> u64 {
+            0
+        }
+    }
 
     #[test]
     fn rb_tree_insert_delete_fixups_preserve_invariants() {
@@ -1385,6 +1395,10 @@ mod tests {
         count
     }
 
+    fn pending_cleanup_ops() -> usize {
+        LATER_OPS.with_borrow(Vec::len)
+    }
+
     /// `btm.refn` of the BIF timer made with reference number `n`: every BIF timer has one.
     const fn refn(n: u64) -> u64 {
         n | REF_KEY_TIMER_BIT
@@ -1392,6 +1406,118 @@ mod tests {
 
     fn test_wheel(now: u64) -> Wheel<u32> {
         Wheel::new(now, test_schedule_cleanup)
+    }
+
+    #[test]
+    fn remote_cancellation_waits_for_queue_progress_and_timer_reclamation_progress() {
+        let progress = Arc::new(crate::thr_progress::ThrProgress::new(2));
+        let freed = Arc::new(AtomicBool::new(false));
+        let managed = crate::thr_progress::register_managed_thread(&progress, 0);
+        let mut wheel = Wheel::new(0, test_schedule_cleanup).for_worker(0);
+        let timer_id = refn(77);
+        wheel.insert(
+            timer_id,
+            100,
+            TimerPayload::Message(Pid::new(1, 1), DropMessage(Arc::clone(&freed)), false),
+        );
+        let timer = wheel.index_for_id(timer_id).expect("inserted timer");
+        timer.get().bif_node_ref().retain_timer_btm_reference();
+        let timer_word = timer.to_word();
+        let service = crate::TimerService {
+            canceled_queue: CanceledTimerQueue::new(),
+            wheel: std::cell::UnsafeCell::new(wheel),
+        };
+        service.canceled_queue.init(progress.current_value());
+
+        let reference = Command::new("timeout")
+            .args([
+                "60",
+                "erl",
+                "+S",
+                "2:2",
+                "-noshell",
+                "-eval",
+                "Parent=self(), A=spawn_opt(fun() -> receive {peer,B} -> R=erlang:send_after(60000,self(),tick), B!{timer,self(),R}, receive {timer,_,Other} -> C=erlang:cancel_timer(Other), Parent!{done,is_reference(R),is_integer(C)} end end end,[{scheduler,1}]), B=spawn_opt(fun() -> receive {peer,A} -> R=erlang:send_after(60000,self(),tick), A!{timer,self(),R}, receive {timer,_,Other} -> C=erlang:cancel_timer(Other), Parent!{done,is_reference(R),is_integer(C)} end end end,[{scheduler,2}]), A!{peer,B}, B!{peer,A}, D1=receive {done,X1,Y1}->{X1,Y1} end, D2=receive {done,X2,Y2}->{X2,Y2} end, io:format(\"~tp\",[lists:sort([D1,D2])]), halt().",
+            ])
+            .output();
+        match reference {
+            Ok(output) if output.status.success() => {
+                similar_asserts::assert_eq!(
+                    String::from_utf8_lossy(&output.stdout).trim(),
+                    "[{true,true},{true,true}]"
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("OTP differential unavailable: erl is not on PATH");
+            }
+            other => panic!("OTP cross-scheduler cancel_timer probe failed: {other:?}"),
+        }
+
+        let barrier = Arc::new(Barrier::new(2));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (first, last) = std::thread::scope(|scope| {
+            let progress_ref = Arc::clone(&progress);
+            let queue_ref = &service.canceled_queue;
+            let barrier_ref = Arc::clone(&barrier);
+            scope.spawn(move || {
+                let managed = crate::thr_progress::register_managed_thread(&progress_ref, 1);
+                let timer = TimerPtr::<DropMessage>::from_word(timer_word);
+                assert!(timer.get().bif_node_ref().cancel());
+                raw::cq_enqueue(queue_ref, timer, -1);
+                ready_tx.send(()).unwrap();
+                for _ in 0..8 {
+                    barrier_ref.wait();
+                    for _ in 0..8 {
+                        crate::thr_progress::scheduler_progress(&managed, &mut ());
+                    }
+                    barrier_ref.wait();
+                }
+                crate::thr_progress::unregister_managed_thread();
+            });
+
+            ready_rx.recv().unwrap();
+            let handle = || {
+                handle_canceled_queue::<DropMessage>(
+                    &service.canceled_queue,
+                    &service,
+                    &progress,
+                    &managed,
+                    true,
+                    100,
+                    |timer| {
+                        with_scheduler_timer_service(&service, |wheel| {
+                            wheel.cleanup_canceled(timer);
+                        });
+                    },
+                )
+            };
+            let first = handle();
+
+            let mut last_need_thr_progress = first.need_thr_progress;
+            for _ in 0..8 {
+                barrier.wait();
+                for _ in 0..8 {
+                    crate::thr_progress::scheduler_progress(&managed, &mut ());
+                }
+                barrier.wait();
+                last_need_thr_progress = handle().need_thr_progress;
+            }
+            (first.need_thr_progress, last_need_thr_progress)
+        });
+        assert!(first);
+        assert!(!last);
+        assert!(freed.load(Ordering::SeqCst));
+        // The timer remains addressable with refc zero until the scheduled later-op runs.
+        similar_asserts::assert_eq!(pending_cleanup_ops(), 1);
+        similar_asserts::assert_eq!(
+            TimerPtr::<DropMessage>::from_word(timer_word)
+                .get()
+                .references(),
+            0
+        );
+        similar_asserts::assert_eq!(thread_progress(), 1);
+        similar_asserts::assert_eq!(pending_cleanup_ops(), 0);
+        crate::thr_progress::unregister_managed_thread();
     }
 
     fn drain(wheel: &mut Wheel<u32>, now: u64) -> Vec<u64> {
@@ -1439,7 +1565,7 @@ mod tests {
             let index = wheel.index_for_id(id).unwrap();
             index.get().bif_node_ref().retain_timer_btm_reference();
             assert!(index.get().bif_node_ref().cancel());
-            wheel.cleanup_canceled(index.to_word());
+            wheel.cleanup_canceled(index);
         }
         similar_asserts::assert_eq!(thread_progress(), 2);
         similar_asserts::assert_eq!(wheel.remaining(refn(1)), None);
@@ -1457,7 +1583,7 @@ mod tests {
         assert!(index.get().bif_node_ref().cancel());
 
         similar_asserts::assert_eq!(wheel.remaining_at(refn(1), 0), None);
-        wheel.cleanup_canceled(index.to_word());
+        wheel.cleanup_canceled(index);
         similar_asserts::assert_eq!(thread_progress(), 1);
     }
 
@@ -1474,7 +1600,7 @@ mod tests {
         let canceled = wheel.insert_proc(20, pid);
         let lost = wheel.insert_proc(30, pid);
         for tmr in [timed_out, canceled, lost] {
-            similar_asserts::assert_eq!(timer_sid::<u32>(tmr), 5);
+            similar_asserts::assert_eq!(TimerPtr::<u32>::from_word(tmr).sid(), 5);
             similar_asserts::assert_eq!(TimerPtr::<u32>::from_word(tmr).get().references(), 2);
         }
 
@@ -1488,7 +1614,7 @@ mod tests {
         similar_asserts::assert_eq!(thread_progress(), 1);
 
         // The receiver cancels first: the owner's cleanup unlinks it and drops both.
-        wheel.cleanup_canceled(canceled);
+        wheel.cleanup_canceled(TimerPtr::<u32>::from_word(canceled));
         similar_asserts::assert_eq!(thread_progress(), 1);
         similar_asserts::assert_eq!(drain(&mut wheel, 25), Vec::<u64>::new());
 
@@ -1498,7 +1624,7 @@ mod tests {
         wheel.bump_timers(30, &mut |_, event, _, _| fired.push(event.timer));
         similar_asserts::assert_eq!(fired, [lost]);
         similar_asserts::assert_eq!(thread_progress(), 0);
-        wheel.cleanup_canceled(lost);
+        wheel.cleanup_canceled(TimerPtr::<u32>::from_word(lost));
         similar_asserts::assert_eq!(thread_progress(), 1);
         assert!(!wheel.has_timers());
     }
@@ -1515,7 +1641,7 @@ mod tests {
         let timed_out = wheel.insert_port(10, receiver());
         let canceled = wheel.insert_port(20, receiver());
         for tmr in [timed_out, canceled] {
-            similar_asserts::assert_eq!(timer_sid::<u32>(tmr), 2);
+            similar_asserts::assert_eq!(TimerPtr::<u32>::from_word(tmr).sid(), 2);
             similar_asserts::assert_eq!(TimerPtr::<u32>::from_word(tmr).get().references(), 2);
         }
 
@@ -1532,7 +1658,7 @@ mod tests {
         similar_asserts::assert_eq!(thread_progress(), 1);
 
         // The port cancels first: the owner's cleanup unlinks it and drops both.
-        wheel.cleanup_canceled(canceled);
+        wheel.cleanup_canceled(TimerPtr::<u32>::from_word(canceled));
         similar_asserts::assert_eq!(thread_progress(), 1);
         assert!(!wheel.has_timers());
     }

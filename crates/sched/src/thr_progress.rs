@@ -95,6 +95,11 @@ fn has_reached_this(this: u64, val: u64) -> bool {
     this == val || erts_thr_progress_has_passed(this, val)
 }
 
+/// Whether a cached scheduler progress value has reached `val`.
+pub(crate) fn erts_thr_progress_has_reached_this(this: u64, val: u64) -> bool {
+    has_reached_this(this, val)
+}
+
 // Port of erl_thr_progress.h (erts_thr_progress_cmp), OTP-29.1.1.
 fn cmp(val1: u64, val2: u64) -> std::cmp::Ordering {
     if val1 == val2 {
@@ -104,6 +109,11 @@ fn cmp(val1: u64, val2: u64) -> std::cmp::Ordering {
     } else {
         std::cmp::Ordering::Less
     }
+}
+
+/// Compare thread-progress values in their wrapped sequence.
+pub(crate) fn erts_thr_progress_cmp(val1: u64, val2: u64) -> std::cmp::Ordering {
+    cmp(val1, val2)
 }
 
 /// One managed thread's confirmed value on its own cache line (erts `ErtsThrPrgrArray`).
@@ -1256,6 +1266,17 @@ fn haw_thr_prgr_wakeup(tpd: &mut ThrPrgrData, awdp: &mut AuxWorkLater, val: u64)
         }
         request_wakeup_managed(tpd, val);
     }
+}
+
+/// Soft wake the current managed thread for a thread-progress value.
+// Port of erts/emulator/beam/erl_process.c (haw_thr_prgr_soft_wakeup), OTP-29.1.1.
+pub(crate) fn haw_thr_prgr_soft_wakeup(
+    awdp: &mut AuxWorkLater,
+    managed: &ManagedThread,
+    value: u64,
+) {
+    let mut tpd = managed.0.borrow_mut();
+    haw_thr_prgr_wakeup(&mut tpd, awdp, value);
 }
 
 // Port of erts/emulator/beam/erl_process.c (haw_thr_prgr_later_cleanup_op_wakeup), OTP-29.1.1:

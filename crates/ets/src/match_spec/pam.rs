@@ -588,7 +588,11 @@ pub(super) fn db_prog_match<C: MatchContext>(
                         .map(|[key, value]| (*key, *value))
                         .collect();
                     esp.truncate(base);
-                    esp.push(TermBuilder::new(heap).flatmap_from_pairs(&pairs)?);
+                    let mut random = || arinsal_sched::erts_sched_local_random(0);
+                    esp.push(
+                        TermBuilder::new(heap)
+                            .flatmap_from_pairs_with_random(&pairs, &mut random)?,
+                    );
                 }
                 Op::Call0(bif) => match call_bif(bif, &[], heap, context) {
                     Ok(value) => esp.push(value),
