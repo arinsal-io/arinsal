@@ -47,7 +47,7 @@ pub(super) fn reached_max_heap_size(
     // `ERTS_IS_P_TRACED_FL(p, F_TRACE_GC)`.
     let traced = process
         .self_pid()
-        .filter(|&pid| crate::trace::flags(process, pid) & crate::trace::GC != 0);
+        .filter(|_| crate::trace::c_p_flags(process) & crate::trace::GC != 0);
     if traced.is_some() || limit.log {
         // The first erts_process_gc_info pass sizes the exact term; the second builds it in
         // ERTS_ALC_T_TMP using the proposed capacities from this collection check.

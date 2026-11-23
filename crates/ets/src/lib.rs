@@ -80,7 +80,11 @@ impl Tid {
         Self(SharedTable::from_magic(magic))
     }
 
-    /// The `DbTable *` stored in an ETS-owned-table PSD slot, or NULL after `tid_clear`.
+    fn from_table_lock(table: Arc<TableLock>) -> Self {
+        Self(SharedTable(table.btid.clone()))
+    }
+
+    /// The live `DbTable *` exposed through this tid, or NULL after `tid_clear`.
     pub fn address(&self) -> usize {
         self.0.table_address()
     }
@@ -102,7 +106,44 @@ impl Tid {
 
     /// Use the table pointer retained by this handle for one table operation.
     pub fn with_table_lock<R>(&self, use_table: impl FnOnce(&TableLock) -> R) -> Option<R> {
-        self.0.1.as_deref().map(use_table)
+        self.0.table_ref().map(use_table)
+    }
+
+    /// Take this live table's write lock (`db_lock(tb, LCK_WRITE)`).
+    // Port of erts/emulator/beam/erl_db.c (`db_lock`), OTP-29.1.1.
+    pub fn lock_write(&self) -> Result<TableWriteGuard<'_, Table>, EtsError> {
+        let table = self.0.table_ref().ok_or(EtsError::NoTable)?;
+        let table = table.write();
+        if table.is_detached() {
+            return Err(EtsError::NoTable);
+        }
+        Ok(table)
+    }
+}
+
+/// A direct table identity held at the head of an owner's ETS list.
+///
+/// The PSD list stores the `DbTable *` itself in erts. This handle retains that table allocation
+/// directly while Rust code works with the list under the owner's STATUS lock.
+// Port of erts/emulator/beam/erl_db.c (`save_owned_table`, `delete_owned_table`), OTP-29.1.1.
+#[derive(Clone)]
+pub struct OwnedTable(Arc<TableLock>);
+
+impl OwnedTable {
+    /// The direct table pointer stored in `ERTS_PSD_ETS_OWNED_TABLES`.
+    // Port of erts/emulator/beam/erl_db.c (`erts_db_process_exiting`), OTP-29.1.1.
+    pub fn address(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    /// Recover the table's magic identity while the table is live.
+    // Port of erts/emulator/beam/erl_db.c (`GET_OWNED_TABLE`, `tid2tab`), OTP-29.1.1.
+    pub fn tid(&self) -> Tid {
+        Tid::from_table_lock(Arc::clone(&self.0))
+    }
+
+    pub(crate) fn from_arc(table: Arc<TableLock>) -> Self {
+        Self(table)
     }
 }
 
@@ -2516,17 +2557,9 @@ impl StoredObject {
 /// One ETS table, with table-owned object heaps.
 pub struct Table {
     /// The magic reference of this table (`tb->common.btid`), set once the table is registered.
-    btid: std::sync::OnceLock<arinsal_term::MagicWeak>,
-    /// The live table reference; `tid_clear` drops it after unlinking the table.
-    alive_ref: Option<MagicBin>,
+    btid: std::sync::OnceLock<MagicWeak>,
     /// Creation options and owner metadata.
     pub options: TableOptions,
-    /// Links in the scheduler's circular `DbTable.common.all` table list.
-    all_prev: Option<MagicWeak>,
-    all_next: Option<MagicWeak>,
-    /// Links in the owner's circular `DbTable.common.owned` list.
-    owned_prev: Option<MagicWeak>,
-    owned_next: Option<MagicWeak>,
     storage: Storage,
     fixed: std::sync::atomic::AtomicUsize,
     /// `DbTableCommon.fixlock` protects the fixation tree and its first-fix timestamps while
@@ -2585,7 +2618,7 @@ impl Table {
         let owner = self
             .btid
             .get()
-            .and_then(arinsal_term::MagicWeak::upgrade)
+            .and_then(MagicWeak::upgrade)
             .ok_or(EtsError::NoTable)?;
         Ok(TermBuilder::new(dst).magic_ref(owner)?)
     }
@@ -2608,7 +2641,7 @@ impl Table {
             .and_then(|magic| {
                 magic
                     .downcast_ref::<TableReference>()
-                    .map(|reference| reference.table.load_full().is_some())
+                    .map(|reference| !reference.table.is_null())
             })
             != Some(true)
     }
@@ -2644,12 +2677,7 @@ impl Table {
         }
         Ok(Self {
             btid: std::sync::OnceLock::new(),
-            alive_ref: None,
             options,
-            all_prev: None,
-            all_next: None,
-            owned_prev: None,
-            owned_next: None,
             storage,
             fixed: std::sync::atomic::AtomicUsize::new(0),
             fixlock: std::sync::Mutex::new(FixationState {
@@ -5948,20 +5976,18 @@ impl NamedTableIndex {
             .map(|entry| entry.table.clone())
     }
 
-    /// Use the table in an atom-hashed name snapshot without cloning its shared handle.
-    ///
-    /// The snapshot guard keeps the table alive until `use_table` returns, including while the
-    /// caller holds the table lock.
+    /// Resolve a table pointer in an atom-hashed name snapshot.
     // Port of erts/emulator/beam/erl_db.c (meta_name_tab_bucket, db_get_table_aux), OTP-29.1.1.
     pub fn with_table<R>(
         &self,
         name: Atom,
-        use_table: impl FnOnce(&SharedTable) -> R,
+        use_table: impl FnOnce(&SharedTable, &TableLock) -> R,
     ) -> Option<R> {
         let bucket = name.0 as usize & self.mask;
         let entries = self.buckets[bucket].load();
         let entry = entries.data.iter().find(|entry| entry.name == name)?;
-        Some(use_table(&entry.table))
+        let table = entry.table.table_ref()?;
+        Some(use_table(&entry.table, table))
     }
 
     fn insert(&self, name: Atom, table: SharedTable) -> bool {
@@ -6017,24 +6043,45 @@ impl Default for NamedTableIndex {
     }
 }
 
-/// A table behind its own lock, so operations on different tables never serialize.
+/// A table identity backed by its nullable magic-binary table pointer.
 ///
-/// Port of erts/emulator/beam/erl_db.c (db_lock/db_unlock), OTP-29.1.1: each table
-/// carries its own `rwlock`; reads take it shared and writes exclusive. The registry lock
-/// only guards the identity and name maps (erts `meta_main_tab` and `meta_name_tab`).
+/// Port of erts/emulator/beam/erl_db.c (`tid2tab`, `btid2tab`), OTP-29.1.1.
 #[derive(Clone)]
-pub struct SharedTable(arinsal_term::MagicBin, Option<Arc<TableLock>>);
+pub struct SharedTable(arinsal_term::MagicBin);
 
 /// The nullable `DbTable *` carried by an ETS tid magic binary.
 // Port of erts/emulator/beam/erl_db.c (`make_btid`, `btid2tab`), OTP-29.1.1.
 struct TableReference {
-    table: arc_swap::ArcSwapOption<TableLock>,
+    table: raw::TablePointer,
+}
+
+/// A detached table retained until its incremental storage release is complete.
+///
+/// The magic binary is only the table identity; this retained allocation is handed to the
+/// scheduler's thread-progress later-op after `free_table_continue` unlinks the owner list.
+pub struct DeletingTable {
+    tid: Tid,
+    table: Arc<TableLock>,
+}
+
+impl DeletingTable {
+    /// The magic table identity passed through `free_table_continue`.
+    pub fn tid(&self) -> &Tid {
+        &self.tid
+    }
+
+    /// Transfer the final table reference to its `free_dbtable` later-op.
+    // Port of erts/emulator/beam/erl_db.c (`table_dec_refc`, `schedule_free_dbtable`), OTP-29.1.1.
+    pub fn into_later_op(self) -> (*mut (), *mut arinsal_sched::ErtsThrPrgrLaterOp) {
+        let Self { tid: _, table } = self;
+        raw::defer_table_drop(table)
+    }
 }
 
 fn finalize_table_tid(_: &arinsal_term::MagicRef, reference: &mut TableReference) -> bool {
     // Port of erts/emulator/beam/erl_db.c (`db_table_tid_destructor`): the table pointer must
     // already be NULL when the last reference to the tid binary is released.
-    assert!(reference.table.load_full().is_none());
+    assert!(reference.table.is_null());
     true
 }
 
@@ -6043,40 +6090,35 @@ arinsal_term::magic_payload!(TableReference => db_table_tid_destructor, finalize
 impl SharedTable {
     /// Create the tid indirection and publish the fully initialized table pointer.
     // Port of erts/emulator/beam/erl_db.c (`db_create_table`, `make_btid`), OTP-29.1.1.
-    fn new(mut table: Table, frequent_read: bool, refn: Option<[u32; 3]>) -> Self {
+    fn new(table: Table, frequent_read: bool, refn: Option<[u32; 3]>) -> (Self, Arc<TableLock>) {
         let size = std::mem::size_of::<usize>();
         let magic = match refn {
             Some(refn) => arinsal_term::MagicBin::with_erts_payload_size_and_refn(
                 TableReference {
-                    table: arc_swap::ArcSwapOption::empty(),
+                    table: raw::TablePointer::new(),
                 },
                 size,
                 refn,
             ),
             None => arinsal_term::MagicBin::with_erts_payload_size(
                 TableReference {
-                    table: arc_swap::ArcSwapOption::empty(),
+                    table: raw::TablePointer::new(),
                 },
                 size,
             ),
         };
-        let btid = MagicBin::downgrade(&magic);
-        let _ = table.btid.set(btid);
-        table.alive_ref = Some(magic.clone());
-        let table = Arc::new(TableLock::new(table, frequent_read));
+        let _ = table.btid.set(MagicBin::downgrade(&magic));
+        let table = Arc::new(TableLock::new(table, frequent_read, magic.clone()));
         magic
             .downcast_ref::<TableReference>()
             .expect("a table tid magic binary has its indirection payload")
             .table
-            .store(Some(Arc::clone(&table)));
-        Self(magic, Some(table))
+            .store(Some(&table));
+        (Self(magic), table)
     }
 
     fn from_magic(magic: MagicBin) -> Self {
-        let table = magic
-            .downcast_ref::<TableReference>()
-            .and_then(|reference| reference.table.load_full());
-        Self(magic, table)
+        Self(magic)
     }
 
     fn clear_table_pointer(&self) {
@@ -6090,20 +6132,21 @@ impl SharedTable {
     fn is_live(&self) -> bool {
         self.0
             .downcast_ref::<TableReference>()
-            .is_some_and(|reference| reference.table.load_full().is_some())
+            .is_some_and(|reference| !reference.table.is_null())
     }
 
     fn table_address(&self) -> usize {
-        if self.is_live() {
-            self.1
-                .as_deref()
-                .map_or(0, |table| std::ptr::from_ref(table) as usize)
-        } else {
-            0
-        }
+        self.table_ref()
+            .map_or(0, |table| std::ptr::from_ref(table) as usize)
     }
 
-    /// The table's reference term.
+    fn table_ref(&self) -> Option<&TableLock> {
+        self.0
+            .downcast_ref::<TableReference>()
+            .and_then(|reference| reference.table.read())
+    }
+
+    /// The table's reference term, whose magic indirection resolves the live table allocation.
     pub fn to_term<H: HeapAlloc>(&self, dst: &mut H) -> Result<Term, TermError> {
         TermBuilder::new(dst).magic_ref(self.0.clone())
     }
@@ -6118,8 +6161,7 @@ impl std::ops::Deref for SharedTable {
     type Target = TableLock;
 
     fn deref(&self) -> &TableLock {
-        self.1
-            .as_deref()
+        self.table_ref()
             .expect("a table lock requires a live magic indirection")
     }
 }
@@ -6129,12 +6171,20 @@ impl std::ops::Deref for SharedTable {
 /// Port of erts/emulator/beam/erl_db.c (`db_init_lock`) and :446-500 (`db_lock`),
 /// OTP-29.1.1.
 pub struct TableLock {
+    /// `DbTable.common.all`, changed while the ETS registry lock serializes scheduler listing.
+    all: raw::TableListLinks,
+    /// `DbTable.common.owned`, changed under the owning process STATUS lock.
+    owned: raw::TableListLinks,
     lock: rwmtx::RwMtxLock<Table>,
     busy: Arc<std::sync::atomic::AtomicBool>,
     /// The options the table was created with, readable without taking the table lock. The
     /// type, key position, compression and write concurrency never change; the name and the
     /// protection do, so callers needing those read the table itself.
     creation: TableOptions,
+    /// `DbTable.common.btid`: released after table storage and locks during `free_dbtable`.
+    btid: MagicBin,
+    /// Embedded node for `schedule_free_dbtable` after owner unlink.
+    retire_lop: arinsal_sched::ErtsThrPrgrLaterOp,
 }
 
 /// Shared access to a live table.
@@ -6155,8 +6205,12 @@ impl TableLock {
         self.busy.load(AtomicOrdering::Acquire)
     }
 
-    fn new(table: Table, frequent_read: bool) -> Self {
+    fn new(table: Table, frequent_read: bool, btid: MagicBin) -> Self {
         Self {
+            all: raw::TableListLinks::new(),
+            owned: raw::TableListLinks::new(),
+            btid,
+            retire_lop: arinsal_sched::ErtsThrPrgrLaterOp::new(),
             busy: table.busy_flag(),
             creation: table.options,
             lock: if frequent_read {
@@ -6181,6 +6235,20 @@ impl TableLock {
     /// Lock the table for writing.
     pub fn write(&self) -> TableWriteGuard<'_, Table> {
         self.lock.write()
+    }
+}
+
+impl Drop for TableLock {
+    fn drop(&mut self) {
+        // Port of erts/emulator/beam/erl_db.c::free_dbtable: `btid` is released only after
+        // `tid_clear` nulled its non-owning table pointer and the table lock/storage are done.
+        assert!(
+            self.btid
+                .downcast_ref::<TableReference>()
+                .is_some_and(|reference| reference.table.is_null())
+        );
+        self.all.clear();
+        self.owned.clear();
     }
 }
 
@@ -6233,7 +6301,7 @@ impl Registry {
 
     /// Create a table and reserve its name if requested.
     pub fn create(&mut self, options: TableOptions) -> Result<Tid, EtsError> {
-        self.create_inner(options, None, |_, _, _| Ok(()))
+        self.create_inner(options, None, |_, _, _, _| Ok(()))
     }
 
     /// Create a table with scheduler reference numbers and link it into its owner's list before
@@ -6245,7 +6313,7 @@ impl Registry {
         &mut self,
         options: TableOptions,
         refn: [u32; 3],
-        mut owner_tables: impl FnMut(&mut Registry, &Tid, bool) -> Result<(), EtsError>,
+        mut owner_tables: impl FnMut(&mut Registry, &Tid, &TableLock, bool) -> Result<(), EtsError>,
     ) -> Result<Tid, EtsError> {
         self.create_inner(options, Some(refn), &mut owner_tables)
     }
@@ -6257,40 +6325,37 @@ impl Registry {
         mut owner_tables: F,
     ) -> Result<Tid, EtsError>
     where
-        F: FnMut(&mut Registry, &Tid, bool) -> Result<(), EtsError>,
+        F: FnMut(&mut Registry, &Tid, &TableLock, bool) -> Result<(), EtsError>,
     {
         options.normalize_erts_lock_flags()?;
         let table = Table::new(options)?;
-        let shared = SharedTable::new(
+        let (shared, table_lock) = SharedTable::new(
             table,
             options.read_concurrency || options.write_concurrency != WriteConcurrency::Disabled,
             refn,
         );
-        self.save_sched_table(&shared);
+        self.save_sched_table(&table_lock);
         let tid = Tid(shared.clone());
-        if let Err(error) = owner_tables(self, &tid, true) {
+        if let Err(error) = owner_tables(self, &tid, &table_lock, true) {
             let _ = self.remove_sched_table(&tid);
-            let mut table = shared.write();
             shared.clear_table_pointer();
-            table.alive_ref.take();
             return Err(error);
         }
         if options.named_table && !self.named_tables.insert(options.name, shared.clone()) {
-            let mut table = shared.write();
             shared.clear_table_pointer();
-            table.alive_ref.take();
-            drop(table);
-            self.remove_sched_table(&tid)?;
-            owner_tables(self, &tid, false)?;
+            self.remove_sched_table_for_table(&tid, &table_lock)?;
+            owner_tables(self, &tid, &table_lock, false)?;
             return Err(EtsError::NameTaken);
         }
         Ok(tid)
     }
 
     /// The shared handle of a live table.
-    // Port of erts/emulator/beam/erl_db.c (tid2tab): the table is in the magic binary itself.
+    // Port of erts/emulator/beam/erl_db.c (`tid2tab`, `btid2tab`): the magic binary's nullable
+    // pointer resolves the separately referenced table allocation.
     pub fn shared<'a>(&self, tid: &'a Tid) -> Result<&'a SharedTable, EtsError> {
-        if !tid.0.is_live() || tid.0.read().is_detached() {
+        let table = tid.0.table_ref().ok_or(EtsError::NoTable)?;
+        if table.read().is_detached() {
             return Err(EtsError::NoTable);
         }
         Ok(&tid.0)
@@ -6298,18 +6363,30 @@ impl Registry {
 
     /// The reference term of a live table (erts `make_tid`).
     pub fn tid_term<H: HeapAlloc>(&self, tid: &Tid, dst: &mut H) -> Result<Term, EtsError> {
-        Ok(self.shared(tid)?.to_term(dst)?)
+        let table = self.get_shared(tid)?;
+        let term = tid.0.to_term(dst)?;
+        drop(table);
+        Ok(term)
     }
 
     /// Lock a table exclusively while ETS hash storage is stripe-owned.
     pub fn get<'a>(&self, tid: &'a Tid) -> Result<TableWriteGuard<'a, Table>, EtsError> {
-        Ok(self.shared(tid)?.write())
+        let table = tid.0.table_ref().ok_or(EtsError::NoTable)?;
+        let table = table.write();
+        if table.is_detached() {
+            return Err(EtsError::NoTable);
+        }
+        Ok(table)
     }
 
     /// Lock a table for a fine-grained key read.
     // Port of erts/emulator/beam/erl_db.c (db_lock read mode), OTP-29.1.1.
     pub fn get_shared<'a>(&self, tid: &'a Tid) -> Result<TableReadGuard<'a, Table>, EtsError> {
-        let table = self.shared(tid)?.read();
+        let table_lock = tid.0.table_ref().ok_or(EtsError::NoTable)?;
+        let table = table_lock.read();
+        if table.is_detached() {
+            return Err(EtsError::NoTable);
+        }
         // Port of erts/emulator/beam/erl_db.c (handle_lacking_permission, DB_BUSY).
         if table.is_busy() {
             return Err(EtsError::Busy);
@@ -6319,7 +6396,11 @@ impl Registry {
 
     /// Lock a table for writing.
     pub fn get_mut<'a>(&self, tid: &'a Tid) -> Result<TableWriteGuard<'a, Table>, EtsError> {
-        let table = self.shared(tid)?.write();
+        let table_lock = tid.0.table_ref().ok_or(EtsError::NoTable)?;
+        let table = table_lock.write();
+        if table.is_detached() {
+            return Err(EtsError::NoTable);
+        }
         if table.is_busy() {
             return Err(EtsError::Busy);
         }
@@ -6339,79 +6420,67 @@ impl Registry {
 
     /// Append a table to the scheduler's circular `u.ets_tables.clist`.
     // Port of erts/emulator/beam/erl_db.c (`save_sched_table`), OTP-29.1.1.
-    fn save_sched_table(&mut self, shared: &SharedTable) {
-        let table_id = Tid(shared.clone());
-        let table_weak = MagicBin::downgrade(&shared.0);
+    fn save_sched_table(&mut self, table: &Arc<TableLock>) {
         let Some(first_magic) = self.all_first.as_ref().and_then(MagicWeak::upgrade) else {
-            let mut table = shared.write();
-            table.all_prev = Some(table_weak.clone());
-            table.all_next = Some(table_weak.clone());
-            self.all_first = Some(table_weak);
+            table.all.set_prev(Some(table));
+            table.all.set_next(Some(table));
+            self.all_first = Some(MagicBin::downgrade(&table.btid));
             self.table_count += 1;
             return;
         };
 
         let first = Tid::from_magic(first_magic);
-        let last_weak = first
+        let first_table = first
             .0
-            .read()
-            .all_prev
-            .clone()
+            .table_ref()
+            .expect("a table in the scheduler list has its allocation");
+        let first_arc = first_table
+            .all
+            .prev()
+            .and_then(|prev| prev.all.next())
+            .expect("a table in the scheduler list has an owning edge");
+        debug_assert!(std::ptr::eq(first_arc.as_ref(), first_table));
+        let last = first_table
+            .all
+            .prev()
             .expect("a table in the ETS list has a previous table");
-        let last_magic = last_weak
-            .upgrade()
-            .expect("a table in the ETS list holds its live reference");
-        let last = Tid::from_magic(last_magic);
-
-        last.0.write().all_next = Some(table_weak.clone());
-        first.0.write().all_prev = Some(table_weak.clone());
-        let mut table = shared.write();
-        table.all_prev = Some(last_weak);
-        table.all_next = Some(MagicBin::downgrade(&first.0.0));
-        debug_assert!(table_id.0.is_live());
+        last.all.set_next(Some(table));
+        first_table.all.set_prev(Some(table));
+        table.all.set_prev(Some(&last));
+        table.all.set_next(Some(&first_arc));
+        debug_assert!(first.0.is_live());
         self.table_count += 1;
     }
 
     /// Remove a table from the scheduler's circular `u.ets_tables.clist`.
     // Port of erts/emulator/beam/erl_db.c (`remove_sched_table`), OTP-29.1.1.
     fn remove_sched_table(&mut self, tid: &Tid) -> Result<(), EtsError> {
-        let (prev_weak, next_weak) = {
-            let table = tid.0.read();
-            (
-                table.all_prev.clone().ok_or(EtsError::NoTable)?,
-                table.all_next.clone().ok_or(EtsError::NoTable)?,
-            )
-        };
-        let prev_magic = prev_weak.upgrade().ok_or(EtsError::NoTable)?;
-        let next_magic = next_weak.upgrade().ok_or(EtsError::NoTable)?;
-        let prev = if MagicBin::ptr_eq(&prev_magic, &tid.0.0) {
-            tid.clone()
-        } else {
-            Tid::from_magic(prev_magic)
-        };
-        let next = if MagicBin::ptr_eq(&next_magic, &tid.0.0) {
-            tid.clone()
-        } else {
-            Tid::from_magic(next_magic)
-        };
-        if prev == *tid && next == *tid {
+        let table = tid.0.table_ref().ok_or(EtsError::NoTable)?;
+        self.remove_sched_table_for_table(tid, table)
+    }
+
+    fn remove_sched_table_for_table(
+        &mut self,
+        tid: &Tid,
+        table: &TableLock,
+    ) -> Result<(), EtsError> {
+        let prev = table.all.prev().ok_or(EtsError::NoTable)?;
+        let next = table.all.next().ok_or(EtsError::NoTable)?;
+        if std::ptr::eq(prev.as_ref(), table) && std::ptr::eq(next.as_ref(), table) {
             self.all_first = None;
         } else {
-            prev.0.write().all_next = Some(next_weak.clone());
-            next.0.write().all_prev = Some(prev_weak.clone());
+            prev.all.set_next(Some(&next));
+            next.all.set_prev(Some(&prev));
             if self
                 .all_first
                 .as_ref()
                 .and_then(MagicWeak::upgrade)
                 .is_some_and(|first| MagicBin::ptr_eq(&first, &tid.0.0))
             {
-                self.all_first = Some(next_weak);
+                self.all_first = Some(MagicBin::downgrade(&next.btid));
             }
         }
-        let mut table = tid.0.write();
-        table.all_prev = None;
-        table.all_next = None;
-        drop(table);
+        table.all.clear();
         self.table_count -= 1;
         Ok(())
     }
@@ -6421,7 +6490,7 @@ impl Registry {
     // the name index is the only name map.
     pub fn whereis(&self, name: Atom) -> Option<Tid> {
         self.named_tables
-            .with_table(name, |shared| Tid(shared.clone()))
+            .with_table(name, |shared, _| Tid(shared.clone()))
     }
 
     /// Enumerate live table identities.
@@ -6434,16 +6503,10 @@ impl Registry {
         let mut tables = Vec::with_capacity(self.table_count);
         loop {
             tables.push(current.clone());
-            let Some(next) = current
-                .0
-                .read()
-                .all_next
-                .as_ref()
-                .and_then(MagicWeak::upgrade)
-            else {
+            let Some(next) = current.0.table_ref().and_then(|table| table.all.next()) else {
                 break;
             };
-            current = Tid::from_magic(next);
+            current = Tid::from_table_lock(next);
             if current == first {
                 break;
             }
@@ -6461,16 +6524,24 @@ impl Registry {
     ///
     /// Port of erts/emulator/beam/erl_db.c (ets_delete_1: DB_DELETE status, name removal,
     /// free_fixations_locked) up to the free_table_continue call, OTP-29.1.1.
-    /// The owner's list must no longer hold the table ([`Registry::delete_owned_table`]).
+    /// The owner-list reference remains until `free_table_continue` completes.
     pub fn detach(
         &mut self,
         tid: &Tid,
-    ) -> Result<(Garbage, usize, Vec<raw::DetachedFixation>), EtsError> {
+    ) -> Result<(Garbage, usize, Vec<raw::DetachedFixation>, DeletingTable), EtsError> {
         let shared = tid.0.clone();
-        if !shared.is_live() || shared.read().is_detached() {
+        let table_lock = shared.table_ref().ok_or(EtsError::NoTable)?;
+        let mut table = table_lock.write();
+        if table.is_detached() {
             return Err(EtsError::NoTable);
         }
-        let mut table = shared.write();
+        let prev = table_lock.all.prev().ok_or(EtsError::NoTable)?;
+        let table_ref = prev.all.next().ok_or(EtsError::NoTable)?;
+        debug_assert!(std::ptr::eq(table_ref.as_ref(), table_lock));
+        let deleting = DeletingTable {
+            tid: tid.clone(),
+            table: table_ref,
+        };
         if table.options.named_table {
             assert!(self.named_tables.remove(table.options.name));
         }
@@ -6479,115 +6550,109 @@ impl Registry {
         let fixations = table.detach_fixations();
         let fixation_nodes = fixations.len();
         shared.clear_table_pointer();
-        table.alive_ref.take();
+        self.remove_sched_table_for_table(deleting.tid(), &deleting.table)?;
+        let garbage = table.take_garbage(true);
         drop(table);
-        self.remove_sched_table(tid)?;
-        let mut table = shared.write();
-        Ok((table.take_garbage(true), fixation_nodes, fixations))
+        Ok((garbage, fixation_nodes, fixations, deleting))
     }
 
     /// The tables of one owner's list, oldest first, from the head its
     /// `ERTS_PSD_ETS_OWNED_TABLES` slot holds.
     // Port of erts/emulator/beam/erl_db.c (`DbTable.common.owned` list), OTP-29.1.1.
-    pub fn owned_by(&self, first: Option<Tid>) -> Vec<Tid> {
+    pub fn owned_by(&self, first: Option<OwnedTable>) -> Vec<Tid> {
         let Some(head) = first else {
             return Vec::new();
         };
         let mut owned = Vec::new();
-        let mut tid = head.clone();
+        let mut table = head.clone();
         loop {
-            owned.push(tid.clone());
-            let next = self
-                .get(&tid)
-                .ok()
-                .and_then(|table| table.owned_next.as_ref().and_then(MagicWeak::upgrade));
-            let Some(next) = next.map(Tid::from_magic) else {
+            owned.push(table.tid());
+            let Some(next) = table.0.owned.next() else {
                 break;
             };
-            if next == head {
+            let next = OwnedTable::from_arc(next);
+            if Arc::ptr_eq(&next.0, &head.0) {
                 break;
             }
-            tid = next;
+            table = next;
         }
         owned
     }
 
-    /// `save_owned_table(p, tb)`: link `tid` last into the circular list of the process whose
+    /// `save_owned_table(p, tb)`: link `tb` last into the circular list of the process whose
     /// `ERTS_PSD_ETS_OWNED_TABLES` slot is `first`. The caller holds that process's
     /// ERTS_PROC_LOCK_STATUS.
     // Port of erts/emulator/beam/erl_db.c:628-650 (save_owned_table), OTP-29.1.1.
-    pub fn save_owned_table(&mut self, first: &mut Option<Tid>, tid: &Tid) -> Result<(), EtsError> {
-        let table_weak = MagicBin::downgrade(&tid.0.0);
-        if let Some(head) = first.as_ref().cloned() {
-            let tail = self
-                .get(&head)?
-                .owned_prev
-                .as_ref()
-                .and_then(MagicWeak::upgrade)
-                .map(Tid::from_magic)
-                .ok_or(EtsError::NoTable)?;
-            self.get_mut(&tail)?.owned_next = Some(table_weak.clone());
-            self.get_mut(&head)?.owned_prev = Some(table_weak.clone());
-            let mut table = self.get_mut(tid)?;
-            table.owned_prev = Some(MagicBin::downgrade(&tail.0.0));
-            table.owned_next = Some(MagicBin::downgrade(&head.0.0));
+    pub fn save_owned_table(
+        first: &mut Option<OwnedTable>,
+        table: &TableLock,
+    ) -> Result<(), EtsError> {
+        let table_arc = table
+            .all
+            .prev()
+            .and_then(|prev| prev.all.next())
+            .ok_or(EtsError::NoTable)?;
+        debug_assert!(std::ptr::eq(table_arc.as_ref(), table));
+        if let Some(head) = first.as_ref() {
+            let head_table = head.0.as_ref();
+            let tail_table = head_table.owned.prev().ok_or(EtsError::NoTable)?;
+            tail_table.owned.set_next(Some(&table_arc));
+            head_table.owned.set_prev(Some(&table_arc));
+            table.owned.set_prev(Some(&tail_table));
+            table.owned.set_next(Some(&head.0));
         } else {
-            *first = Some(tid.clone());
-            let mut table = self.get_mut(tid)?;
-            table.owned_prev = Some(table_weak.clone());
-            table.owned_next = Some(table_weak);
+            table.owned.set_prev(Some(&table_arc));
+            table.owned.set_next(Some(&table_arc));
+            *first = Some(OwnedTable::from_arc(table_arc));
         }
         Ok(())
     }
 
-    /// `delete_owned_table(p, tb)`: unlink `tid` from the list of the process whose
+    /// `delete_owned_table(p, tb)`: unlink `tb` from the list of the process whose
     /// `ERTS_PSD_ETS_OWNED_TABLES` slot is `first`, moving the head on when it was first. The
     /// caller holds that process's ERTS_PROC_LOCK_STATUS.
     // Port of erts/emulator/beam/erl_db.c:652-680 (delete_owned_table), OTP-29.1.1.
     pub fn delete_owned_table(
-        &mut self,
-        first: &mut Option<Tid>,
-        tid: &Tid,
+        first: &mut Option<OwnedTable>,
+        table: &TableLock,
     ) -> Result<(), EtsError> {
-        let (prev_magic, next_magic) = {
-            let table = tid.0.read();
-            (
-                table
-                    .owned_prev
+        Self::delete_owned_table_for_table(first, table)
+    }
+
+    /// Unlink the deleting `DbTable` after its tid pointer has been cleared.
+    // Port of erts/emulator/beam/erl_db.c (`free_table_continue`, `delete_owned_table`), OTP-29.1.1.
+    pub fn delete_deleting_table(
+        first: &mut Option<OwnedTable>,
+        deleting: &DeletingTable,
+    ) -> Result<(), EtsError> {
+        Self::delete_owned_table(first, &deleting.table)
+    }
+
+    fn delete_owned_table_for_table(
+        first: &mut Option<OwnedTable>,
+        table: &TableLock,
+    ) -> Result<(), EtsError> {
+        let prev = table.owned.prev().ok_or(EtsError::NoTable)?;
+        let next = table.owned.next().ok_or(EtsError::NoTable)?;
+        if std::ptr::eq(next.as_ref(), table) {
+            debug_assert!(std::ptr::eq(prev.as_ref(), table));
+            debug_assert!(
+                first
                     .as_ref()
-                    .and_then(MagicWeak::upgrade)
-                    .ok_or(EtsError::NoTable)?,
-                table
-                    .owned_next
-                    .as_ref()
-                    .and_then(MagicWeak::upgrade)
-                    .ok_or(EtsError::NoTable)?,
-            )
-        };
-        let prev = if MagicBin::ptr_eq(&prev_magic, &tid.0.0) {
-            tid.clone()
-        } else {
-            Tid::from_magic(prev_magic)
-        };
-        let next = if MagicBin::ptr_eq(&next_magic, &tid.0.0) {
-            tid.clone()
-        } else {
-            Tid::from_magic(next_magic)
-        };
-        if next == *tid {
-            debug_assert_eq!(&prev, tid);
-            debug_assert_eq!(first.as_ref(), Some(tid));
+                    .is_some_and(|head| std::ptr::eq(head.0.as_ref(), table))
+            );
             *first = None;
         } else {
-            prev.0.write().owned_next = Some(MagicBin::downgrade(&next.0.0));
-            next.0.write().owned_prev = Some(MagicBin::downgrade(&prev.0.0));
-            if first.as_ref() == Some(tid) {
-                *first = Some(next);
+            prev.owned.set_next(Some(&next));
+            next.owned.set_prev(Some(&prev));
+            if first
+                .as_ref()
+                .is_some_and(|head| std::ptr::eq(head.0.as_ref(), table))
+            {
+                *first = Some(OwnedTable::from_arc(Arc::clone(&next)));
             }
         }
-        let mut table = tid.0.write();
-        table.owned_prev = None;
-        table.owned_next = None;
+        table.owned.clear();
         Ok(())
     }
 
@@ -6597,7 +6662,11 @@ impl Registry {
     /// not registered, so the new name may collide with another table's name.
     pub fn rename(&mut self, tid: &Tid, name: Atom) -> Result<(), EtsError> {
         let shared = self.shared(tid)?.clone();
-        let mut table = shared.write();
+        let table_lock = shared.table_ref().ok_or(EtsError::NoTable)?;
+        let mut table = table_lock.write();
+        if table.is_detached() {
+            return Err(EtsError::NoTable);
+        }
         let named = table.options.named_table;
         if named {
             // Port of erts/emulator/beam/erl_db.c (insert_named_tab), OTP-29.1.1:
@@ -6627,24 +6696,28 @@ impl Registry {
         }
         work
     }
-
-    /// `tb->common.owner = to_pid`: the VM moves the table between the two owners' lists
-    /// around it (delete_owned_table, then save_owned_table).
-    // Port of erts/emulator/beam/erl_db.c:3127-3130 (ets_give_away_3) and :4913-4916
-    // (give_table_to_heir), OTP-29.1.1.
-    pub fn give_away(&mut self, tid: &Tid, new_owner: Term) -> Result<(), EtsError> {
-        self.get_mut(tid)?.options.owner = new_owner;
-        Ok(())
-    }
 }
 
 impl Drop for Registry {
     fn drop(&mut self) {
-        for tid in self.all() {
-            if let Ok(mut table) = self.get_mut(&tid) {
-                tid.0.clear_table_pointer();
-                table.alive_ref.take();
-            }
+        // Keep each allocation alive while the Arc-backed rings are being dismantled. In erts,
+        // the independent DbTable refcount keeps successors alive while their non-owning links
+        // are removed (`table_dec_refc`, `free_dbtable`).
+        let tables = self
+            .all()
+            .into_iter()
+            .filter_map(|tid| {
+                let table = tid.0.table_ref()?;
+                let retained = table.all.prev()?.all.next()?;
+                Some((tid, retained))
+            })
+            .collect::<Vec<_>>();
+        for (tid, _) in &tables {
+            tid.0.clear_table_pointer();
+        }
+        for (_, table) in &tables {
+            table.all.clear();
+            table.owned.clear();
         }
         self.all_first = None;
         self.table_count = 0;
@@ -6739,7 +6812,7 @@ mod registry_tests {
         options.name = name;
         let mut registry = Registry::new();
         let tid = registry
-            .create_inner(options, None, |registry, tid, save_owner| {
+            .create_inner(options, None, |registry, tid, _table_lock, save_owner| {
                 assert!(save_owner);
                 assert!(registry.all().iter().any(|table| table == tid));
                 assert!(registry.whereis(name).is_none());
@@ -6750,34 +6823,106 @@ mod registry_tests {
     }
 
     #[test]
-    fn owned_tables_are_visited_oldest_first() {
+    fn duplicate_named_table_cleanup_unlinks_by_table_after_tid_clear() {
+        let name = global_atoms().intern("registry_duplicate_cleanup").unwrap();
         let owner = Term::small(7).unwrap();
+        let mut options = options();
+        options.owner = owner;
+        options.named_table = true;
+        options.name = name;
         let mut registry = Registry::new();
         let mut head = None;
         let first = registry
+            .create_inner(options, None, |_, _, table, save| {
+                if save {
+                    Registry::save_owned_table(&mut head, table)
+                } else {
+                    Registry::delete_owned_table(&mut head, table)
+                }
+            })
+            .unwrap();
+
+        assert!(matches!(
+            registry.create_inner(options, None, |_, _, table, save| {
+                if save {
+                    Registry::save_owned_table(&mut head, table)
+                } else {
+                    Registry::delete_owned_table(&mut head, table)
+                }
+            }),
+            Err(EtsError::NameTaken)
+        ));
+        assert_eq!(head.as_ref().map(OwnedTable::tid), Some(first.clone()));
+        assert_eq!(registry.owned_by(head), [first]);
+    }
+
+    #[test]
+    fn owned_tables_are_visited_oldest_first() {
+        let owner = Term::small(7).unwrap();
+        let mut registry = Registry::new();
+        let mut head: Option<OwnedTable> = None;
+        let first = registry
             .create(TableOptions { owner, ..options() })
             .unwrap();
-        registry.save_owned_table(&mut head, &first).unwrap();
+        first
+            .with_table_lock(|table| Registry::save_owned_table(&mut head, table))
+            .unwrap()
+            .unwrap();
         let second = registry
             .create(TableOptions { owner, ..options() })
             .unwrap();
-        registry.save_owned_table(&mut head, &second).unwrap();
+        second
+            .with_table_lock(|table| Registry::save_owned_table(&mut head, table))
+            .unwrap()
+            .unwrap();
 
-        assert_eq!(head, Some(first.clone()));
+        assert_eq!(head.as_ref().map(OwnedTable::tid), Some(first.clone()));
         assert_eq!(
             registry.owned_by(head.clone()),
             [first.clone(), second.clone()]
         );
 
-        registry.delete_owned_table(&mut head, &first).unwrap();
+        first
+            .with_table_lock(|table| Registry::delete_owned_table(&mut head, table))
+            .unwrap()
+            .unwrap();
         registry.detach(&first).unwrap();
-        assert_eq!(head, Some(second.clone()));
+        assert_eq!(head.as_ref().map(OwnedTable::tid), Some(second.clone()));
         assert_eq!(
             registry.owned_by(head.clone()).as_slice(),
             std::slice::from_ref(&second)
         );
-        registry.delete_owned_table(&mut head, &second).unwrap();
-        assert_eq!(head, None);
+        second
+            .with_table_lock(|table| Registry::delete_owned_table(&mut head, table))
+            .unwrap()
+            .unwrap();
+        assert!(head.is_none());
+    }
+
+    #[test]
+    fn detached_table_stays_owned_until_free_table_continue_finishes() {
+        let owner = Term::small(7).unwrap();
+        let mut registry = Registry::new();
+        let mut head: Option<OwnedTable> = None;
+        let tid = registry
+            .create(TableOptions { owner, ..options() })
+            .unwrap();
+        tid.with_table_lock(|table| Registry::save_owned_table(&mut head, table))
+            .unwrap()
+            .unwrap();
+        let table_address = tid.address();
+        assert_eq!(head.as_ref().unwrap().address(), table_address);
+
+        let (mut garbage, _, _, deleting) = registry.detach(&tid).unwrap();
+        assert_eq!(tid.address(), 0);
+        assert_eq!(head.as_ref().unwrap().address(), table_address);
+        assert!(head.as_ref().is_some_and(|table| table.tid() == tid));
+        assert!(registry.owned_by(head.clone()) == [tid.clone()]);
+        let mut reds = isize::MAX;
+        assert!(garbage.step(&mut reds));
+
+        Registry::delete_deleting_table(&mut head, &deleting).unwrap();
+        assert!(head.is_none());
     }
 
     #[test]

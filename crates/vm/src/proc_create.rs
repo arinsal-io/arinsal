@@ -2505,8 +2505,8 @@ pub(crate) struct ExitCont {
     pub(crate) timers_done: bool,
     /// `proc_btm_rbt_yield_state_t` for a suspended timer-tree destruction.
     pub(crate) timer_yield_state: Option<arinsal_sched::BifTimerYieldState>,
-    /// Storage of the owned table whose release was interrupted (`FREE_OWNED_TABLE`).
-    pub(crate) garbage: Option<arinsal_ets::Garbage>,
+    /// The deleting `DbTable` and its storage while `FREE_OWNED_TABLE` yields.
+    pub(crate) free_table: Option<(arinsal_ets::DeletingTable, arinsal_ets::Garbage)>,
     /// The phases up to ERTS_CONTINUE_EXIT_DIST_MONITORS are done; the exit continues at
     /// ERTS_CONTINUE_EXIT_DIST_PEND_SPAWN_MONITORS (erl_process.c:14674), OTP-29.1.1.
     pub(crate) pend_spawn: bool,

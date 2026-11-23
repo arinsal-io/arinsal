@@ -422,7 +422,10 @@ impl MsegAllocator {
         }
         if wanted != old_size {
             self.calls.recreate.inc();
-            segment.resize_preserving(wanted, flags)?;
+            if let Err(error) = segment.resize_preserving(wanted, flags) {
+                self.calls.realloc.inc();
+                return Err(error);
+            }
             let new_size = segment.len();
             self.status.size_current = self.status.size_current - old_size + new_size;
             self.status.size_max = self.status.size_max.max(self.status.size_current);

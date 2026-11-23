@@ -83,14 +83,16 @@ pub use global_literals::{
     set_global_os_version,
 };
 pub use hamt::{
-    HxNode, alloc_terms, boxed_object_words, build_hamt_from_unique, flatmap_keys,
-    hashmap_from_ks_and_vs, hashmap_from_ks_and_vs_extra, hashmap_from_unsorted_array,
-    hashmap_key_hash, hashmap_leaves, hashmap_leaves_hashed, hashmap_node_children, hashmap_pairs,
-    swizzle_map_hash,
+    HxNode, alloc_terms, boxed_object_words, build_hamt_from_unique,
+    build_hamt_from_unique_with_random, flatmap_keys, hashmap_from_ks_and_vs,
+    hashmap_from_ks_and_vs_extra, hashmap_from_ks_and_vs_extra_with_random,
+    hashmap_from_ks_and_vs_with_random, hashmap_from_unsorted_array,
+    hashmap_from_unsorted_array_with_random, hashmap_key_hash, hashmap_leaves,
+    hashmap_leaves_hashed, hashmap_node_children, hashmap_pairs, swizzle_map_hash,
 };
 pub use hamt_yield::{
-    HashmapBuild, MapNodeChildren, MapReverseIter, erts_sched_local_random, hashmap_leaf_pair,
-    initialize_scheduler_random,
+    HashmapBuild, MapNodeChildren, MapReverseIter, erts_sched_local_random_no_scheduler,
+    hashmap_leaf_pair,
 };
 pub use hash::{
     HASH2_ITERATIONS_PER_RED, Hash2Progress, Hash2Run, hash2_immediate, make_hash, make_hash2,

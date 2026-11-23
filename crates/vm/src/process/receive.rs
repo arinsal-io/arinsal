@@ -298,7 +298,8 @@ impl Process {
                     message.priority = false;
                     priority = false;
                 }
-                let traced = crate::trace::flags(self, ctx.pid()) & crate::trace::RECEIVE != 0;
+                let traced =
+                    crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::RECEIVE);
                 // erl_proc_sig_queue.c:6191-6196 (a priority message) and 9464-9474 (receive
                 // tracing): the payload is decoded before the message is inserted or traced;
                 // a bad dist message is dropped.

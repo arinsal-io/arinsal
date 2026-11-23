@@ -71,6 +71,7 @@ fn message_on_receiver_heap(
         priority: false,
         seq_nil: false,
         alias: 0,
+        normal_kills: false,
         combined: false,
     };
     if priority {
@@ -445,7 +446,12 @@ impl Process {
         mut seq_token: SendMeta,
     ) -> Result<Term, VmError> {
         if arinsal_term::validate::active() {
-            arinsal_term::validate::check_roots_if_active(&self.heap, &[value], &[]);
+            arinsal_term::validate::check_roots_if_active(
+                &self.heap,
+                &[value],
+                &[],
+                "send_counted value",
+            );
             arinsal_term::validate::check_deep_if_active(&self.heap, value, "send_counted value");
         }
         // Port of erts/emulator/beam/erl_message.c (erts_send_message), OTP-29.1.1: a process

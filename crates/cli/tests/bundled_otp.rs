@@ -118,6 +118,21 @@ fn release_bundle_boots_without_erl_and_matches_otp() {
         Path::new(env!("CARGO_BIN_EXE_arinsal"))
     };
     fs::copy(binary, &arinsal).unwrap();
+    // tools/release/package.sh installs `erl_child_setup` next to the executable and links it
+    // as the bundle's `erts-17.1/bin/erl_child_setup`, where forker_start looks (`$BINDIR`).
+    let helper = binary.with_file_name("erl_child_setup");
+    assert!(
+        helper.is_file(),
+        "build it with `cargo build -p arinsal-vm --bin erl_child_setup` (release when {} is): {}",
+        binary.display(),
+        helper.display()
+    );
+    fs::copy(&helper, bin_dir.join("erl_child_setup")).unwrap();
+    std::os::unix::fs::symlink(
+        "../../../../../bin/erl_child_setup",
+        prefix.join("lib/arinsal/otp/erts-17.1/bin/erl_child_setup"),
+    )
+    .unwrap();
     let expression = format!(
         "io:format(\"root=~s~nstdlib=~s~ncompiler=~s~nroot_arg=~p~n\",[code:root_dir(),code:lib_dir(stdlib),code:lib_dir(compiler),init:get_argument(root)]), {{ok,Module,Binary}}=compile:file(\"{}\",[binary]), io:format(\"compiled=~p/~p~n\",[Module,byte_size(Binary)]), halt().",
         source.display()

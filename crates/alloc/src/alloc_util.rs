@@ -913,18 +913,11 @@ struct ValueSeries {
     max_ever: usize,
 }
 
-/// Peaks of a value whose current word lives elsewhere.
-#[derive(Clone, Copy, Debug, Default)]
-struct PeakSeries {
-    max: usize,
-    max_ever: usize,
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 struct ClassStats {
     blocks: ValueSeries,
-    /// Peaks of `blocks[ix].curr.size`; the current value is in `AllocUtil::blocks_size_curr`.
-    blocks_size: PeakSeries,
+    /// Current and peak `blocks[ix].curr.size` values of `Allctr_t::mbcs` / `sbcs`.
+    blocks_size: ValueSeries,
     carriers: ValueSeries,
     carriers_size: ValueSeries,
     mseg_carriers: ValueSeries,
@@ -1054,20 +1047,6 @@ enum FreeListId {
     Afit,
 }
 
-/// Applies a dynamic `sbct` to the cell of an allocator of `strategy`; false when refused.
-///
-/// Port of `erts_alcu_try_set_dyn_param` (erl_alloc_util.c, `adjust_sbct`) and
-/// `gfalc_try_set_dyn_param` (erl_goodfit_alloc.c), OTP-29.1.1: the threshold is one word that any
-/// thread may write. Goodfit cannot rearrange its buckets and refuses.
-pub(crate) fn set_dyn_sbct(strategy: Strategy, cell: &AtomicUsize, value: usize) -> bool {
-    const MIN_DYN_SBCT: usize = 4000;
-    if strategy == Strategy::GoodFit || value < MIN_DYN_SBCT {
-        return false;
-    }
-    cell.store(value, Ordering::Relaxed);
-    true
-}
-
 /// One safe, single-threaded alloc_util instance.
 ///
 /// Port of `erts/emulator/beam/erl_alloc_util.c` allocator state, OTP-29.1.1.
@@ -1087,14 +1066,8 @@ pub struct AllocUtil {
     #[cfg(test)]
     verify_abandon_by_walk: bool,
     instance_index: usize,
-    /// Dynamic `sbct`, shared with the instance registry so another thread can set it without
-    /// reaching into the allocator (`sbc_threshold` word of erl_alloc_util.c, OTP-29.1.1).
-    dyn_sbct: Arc<AtomicUsize>,
-    /// `mbcs.blocks[ix].curr.size` and `sbcs.blocks[ix].curr.size`: the one copy of the current
-    /// block sizes. Only the owner writes them (a load and a store, no read-modify-write); any
-    /// thread reads them without a lock, as `erts_alcu_foreign_size` (erl_alloc_util.c,
-    /// OTP-29.1.1) reads the owner's counters.
-    blocks_size_curr: Arc<[AtomicUsize; 2]>,
+    /// `allctr->sbc_threshold`, updated on the instance owner.
+    sbc_threshold: usize,
     /// `allctr->main_carrier`: the address of the main multiblock carrier, 0 before it exists.
     main_carrier: usize,
     free_root: usize,
@@ -1176,8 +1149,7 @@ impl AllocUtil {
             goodfit_mask: [0; 4],
             goodfit_interval_d: goodfit_interval_d(options.sbct),
             afit_head: 0,
-            dyn_sbct: Arc::new(AtomicUsize::new(options.sbct)),
-            blocks_size_curr: Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]),
+            sbc_threshold: options.sbct,
             stats: AllocStats::default(),
             class_stats: [ClassStats::default(); 2],
             mseg: MsegAllocator::new(0, CacheConfig::default()),
@@ -1223,33 +1195,27 @@ impl AllocUtil {
     // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_try_set_dyn_param, adjust_sbct) and
     // erl_goodfit_alloc.c (gfalc_try_set_dyn_param, which cannot rearrange its buckets), OTP-29.1.1.
     pub fn try_set_dyn_sbct(&mut self, value: usize) -> bool {
-        set_dyn_sbct(self.strategy, &self.dyn_sbct, value)
-    }
-
-    /// The cell holding the current `sbct`, writable from any thread through [`set_dyn_sbct`].
-    pub(crate) fn sbct_cell(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.dyn_sbct)
-    }
-
-    /// The current block size words, for a thread that reads them without owning the allocator.
-    pub(crate) fn blocks_size_cell(&self) -> Arc<[AtomicUsize; 2]> {
-        Arc::clone(&self.blocks_size_curr)
+        const MIN_DYN_SBCT: usize = 4000;
+        if self.strategy == Strategy::GoodFit || value < MIN_DYN_SBCT {
+            return false;
+        }
+        self.sbc_threshold = value;
+        true
     }
 
     /// `blocks[ix].curr.size` of the SBC (`sbc`) or MBC class.
     #[inline(always)]
     fn blocks_size_current(&self, sbc: bool) -> usize {
-        self.blocks_size_curr[usize::from(sbc)].load(Ordering::Relaxed)
+        self.class_stats[usize::from(sbc)].blocks_size.current
     }
 
     #[inline(always)]
     fn sbct(&self) -> usize {
-        self.dyn_sbct.load(Ordering::Relaxed)
+        self.sbc_threshold
     }
 
     /// Bytes in allocated blocks.
     #[inline(always)]
-    #[cfg(test)]
     pub(crate) fn blocks_size(&self) -> usize {
         self.blocks_size_current(false) + self.blocks_size_current(true)
     }
@@ -1286,6 +1252,14 @@ impl AllocUtil {
         if block_size >= self.sbct() {
             return self.alloc_sbc(block_size);
         }
+        self.alloc_mbc_blk(block_size)
+    }
+
+    /// Allocates from the MBC free-block indexes even when the threshold would route a new
+    /// allocation to an SBC. `mbc_realloc` calls `mbc_alloc` directly after its own threshold
+    /// dispatch.
+    #[inline(always)]
+    fn alloc_mbc_blk(&mut self, block_size: usize) -> Result<usize, AllocError> {
         let chosen = if is_aoff(self.strategy) {
             self.choose_aoff_block(block_size)
         } else {
@@ -1396,7 +1370,7 @@ impl AllocUtil {
         let crr = self.crr(ablk_to_mbc(blk, header));
         debug_assert!(blk >= crr.start() + self.mbc_header_size() && crr.holds(blk));
         self.block_removed(false, size);
-        self.mbc_free(crr, blk, header)
+        self.mbc_free(crr, blk)
     }
 
     /// Port of mbc_free, erl_alloc_util.c, OTP-29.1.1: the block `blk` with header word `header`
@@ -1404,7 +1378,8 @@ impl AllocUtil {
     /// on header words, and the result is linked into the free index, or its carrier is
     /// destroyed when it became the one empty block of a carrier other than the main carrier.
     #[inline(always)]
-    fn mbc_free(&mut self, crr: CarrierRef, blk: usize, header: usize) -> Result<(), AllocError> {
+    fn mbc_free(&mut self, crr: CarrierRef, blk: usize) -> Result<(), AllocError> {
+        let header = crr.load(blk);
         let mut start = blk;
         let mut size = header & MBC_ABLK_SZ_MASK;
         // Port of STAT_MBC_BLK_FREE, erl_alloc_util.c, OTP-29.1.1.
@@ -1951,251 +1926,405 @@ impl AllocUtil {
         Ok(())
     }
 
-    /// Resizes an allocation, preserving its prefix and moving only when needed.
-    /// Port of `erts_alcu_realloc`, `erl_alloc_util.c:2828`, OTP-29.1.1.
+    /// Resizes a block in the branch order of `do_erts_alcu_realloc`, then returns the resized
+    /// payload address encoded by its block header.
+    // Port of erts/emulator/beam/erl_alloc_util.c (`do_erts_alcu_realloc`), OTP-29.1.1.
     pub fn realloc(
         &mut self,
         allocation: Allocation,
         size: usize,
     ) -> Result<Allocation, AllocError> {
         self.stats.realloc_calls += 1;
-        let (crr, old) = self.live_block(allocation.id as usize)?;
-        let old_offset = old.offset;
-        let same = Allocation {
-            id: allocation.id,
-            size,
-        };
-        let needed = block_size(size, self.strategy)?;
-        let old_sbc = crr.is_sbc();
-        if old_sbc && needed >= self.sbct() {
-            match self.resize_sbc(crr, old, needed) {
-                Ok(moved) => {
-                    return Ok(Allocation {
-                        id: moved as u64,
+        let blk = allocation.id as usize;
+        let header = WordView::new(blk as *mut u64, 1)
+            .read_word(0)
+            .ok_or(AllocError::InvalidAllocation)? as usize;
+        let sbc = is_sbc_blk_hdr(header);
+
+        if size < self.sbct() {
+            if !sbc {
+                return self
+                    .mbc_realloc(blk, header, size)
+                    .map(|resized| Allocation {
+                        id: resized as u64,
                         size,
                     });
-                }
-                Err(AllocError::Map(_)) => {}
-                Err(error) => return Err(error),
             }
-        }
-        if old_sbc && needed < self.sbct() {
-            let used = SBC_HEADER
+
+            let old_block_size = header & SBC_BLK_SZ_MASK;
+            if old_block_size == 0 {
+                return Err(AllocError::InvalidAllocation);
+            }
+            let crr = self.crr(blk_to_sbc(blk));
+            let new_block_size = block_size(size, self.strategy)?;
+            let used_size = SBC_HEADER
                 .checked_add(BLOCK_HEADER)
-                .and_then(|n| n.checked_add(size))
+                .and_then(|used| used.checked_add(size))
                 .ok_or(AllocError::Overflow)?;
-            let slack = crr.size().saturating_sub(used);
-            if (slack as u128) * 100 < (self.options.rsbcmt as u128) * (crr.size() as u128) {
-                match self.resize_sbc(crr, old, needed) {
-                    Ok(moved) => {
-                        return Ok(Allocation {
-                            id: moved as u64,
-                            size,
-                        });
-                    }
-                    Err(AllocError::Map(_)) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-        let next_free = if old_sbc || old.last {
-            None
-        } else {
-            Some(self.blk_in(crr, old_offset + old.size)?).filter(|block| !block.allocated)
-        };
-        let tiny_shrink_can_merge = next_free.is_some();
-        if !old_sbc && needed == old.size
-            || (!old_sbc
-                && needed < old.size
-                && old.size - needed < min_block_size(self.strategy)
-                && !tiny_shrink_can_merge)
-        {
-            return Ok(same);
-        }
-        let large_shrink = !old_sbc
-            && needed < old.size
-            && ((old.size - needed) as u128) * 100
-                > (self.options.rmbcmt as u128) * (old.size as u128);
-        if !old_sbc && needed < old.size {
-            let mut candidate_start = old_offset;
-            let mut candidate_size = old.size;
-            if old.prev_free {
-                candidate_start = self.previous_block(crr, old_offset)?;
-                candidate_size += self.blk_in(crr, candidate_start)?.size;
-            }
-            if let Some(next) = next_free {
-                candidate_size += next.size;
-            }
-            let tree_better = match self.choose_free(needed)? {
-                Some(candidate) => {
-                    let candidate_block_size = self.fblk_size(candidate);
-                    candidate_block_size < candidate_size
-                        || (self.strategy == Strategy::AddressOrderBestFit
-                            && candidate_block_size == candidate_size
-                            && candidate < candidate_start)
-                }
-                None => false,
+            let carrier_unit = if crr.is_mseg() {
+                SACRR_UNIT_SZ.max(page_size())
+            } else {
+                page_size()
             };
-            if large_shrink && tree_better {
-                let replacement = self.alloc(size)?;
-                let copy = size.min(old.size.saturating_sub(BLOCK_HEADER));
-                let (to_crr, _) = self.live_block(replacement.id as usize)?;
-                self.copy_payload(crr, old_offset, to_crr, replacement.id as usize, copy);
-                self.free(allocation)?;
-                self.stats.alloc_calls = self.stats.alloc_calls.saturating_sub(1);
-                self.stats.free_calls = self.stats.free_calls.saturating_sub(1);
-                return Ok(replacement);
+            let new_carrier_size = align_to_unit(used_size, carrier_unit)?;
+            let free_space = new_carrier_size - used_size;
+            let (free_space, carrier_size) = if free_space < usize::MAX / 100 {
+                (free_space, new_carrier_size)
+            } else {
+                let carrier_size = new_carrier_size >> 7;
+                if carrier_size == 0 {
+                    (free_space, new_carrier_size)
+                } else {
+                    (free_space >> 7, carrier_size)
+                }
+            };
+
+            if (free_space as u128) * 100 >= (self.options.rsbcmt as u128) * carrier_size as u128 {
+                let new_blk = self.alloc_mbc_blk(new_block_size)?;
+                let new_header = WordView::new(new_blk as *mut u64, 1)
+                    .read_word(0)
+                    .expect("allocated MBC block header") as usize;
+                let new_crr = self.crr(ablk_to_mbc(new_blk, new_header));
+                self.copy_payload(
+                    crr,
+                    blk,
+                    new_crr,
+                    new_blk,
+                    size.min(old_block_size - BLOCK_HEADER),
+                );
+                self.block_removed(true, old_block_size);
+                self.remove_carrier(crr)?;
+                return Ok(Allocation {
+                    id: new_blk as u64,
+                    size,
+                });
             }
+
+            return self
+                .resize_sbc(crr, old_block_size, new_block_size)
+                .map(|resized| Allocation {
+                    id: resized as u64,
+                    size,
+                });
         }
-        if !old_sbc
-            && needed < old.size
-            && (old.size - needed >= min_block_size(self.strategy) || tiny_shrink_can_merge)
-        {
+
+        let new_block_size = block_size(size, self.strategy)?;
+        if sbc {
+            let old_block_size = header & SBC_BLK_SZ_MASK;
+            if old_block_size == 0 {
+                return Err(AllocError::InvalidAllocation);
+            }
+            let crr = self.crr(blk_to_sbc(blk));
+            return self
+                .resize_sbc(crr, old_block_size, new_block_size)
+                .map(|resized| Allocation {
+                    id: resized as u64,
+                    size,
+                });
+        }
+
+        let old_block_size = header & MBC_ABLK_SZ_MASK;
+        if header & FREE != 0 || old_block_size == 0 {
+            return Err(AllocError::InvalidAllocation);
+        }
+        let crr = self.crr(ablk_to_mbc(blk, header));
+        let new_blk = self.alloc_sbc(new_block_size)?;
+        let new_crr = self.crr(blk_to_sbc(new_blk));
+        self.copy_payload(
+            crr,
+            blk,
+            new_crr,
+            new_blk,
+            size.min(old_block_size - BLOCK_HEADER),
+        );
+        self.block_removed(false, old_block_size);
+        self.mbc_free(crr, blk)?;
+        Ok(Allocation {
+            id: new_blk as u64,
+            size,
+        })
+    }
+
+    /// Reallocates an MBC block in OTP's shrink, adjacent-grow, then move order.
+    // Port of erts/emulator/beam/erl_alloc_util.c (`mbc_realloc`), OTP-29.1.1.
+    fn mbc_realloc(&mut self, blk: usize, header: usize, size: usize) -> Result<usize, AllocError> {
+        let old_block_size = header & MBC_ABLK_SZ_MASK;
+        if header & FREE != 0 || old_block_size == 0 {
+            return Err(AllocError::InvalidAllocation);
+        }
+        let crr = self.crr(ablk_to_mbc(blk, header));
+        let block_size = block_size(size, self.strategy)?;
+        let get_block_size = block_size;
+        let is_last = header & LAST != 0;
+        let prev_free = header & PREV_FREE != 0;
+        if old_block_size == block_size {
+            return Ok(blk);
+        }
+
+        if block_size < old_block_size {
+            let diff = old_block_size - block_size;
+            let large_shrink =
+                (diff as u128) * 100 > (self.options.rmbcmt as u128) * old_block_size as u128;
+            if large_shrink {
+                let (candidate, mut candidate_size) = if prev_free {
+                    let previous = self.previous_block(crr, blk)?;
+                    let previous_size = crr.load(previous) & MBC_FBLK_SZ_MASK;
+                    (previous, old_block_size + previous_size)
+                } else {
+                    (blk, old_block_size)
+                };
+                if !is_last {
+                    let next = blk + old_block_size;
+                    let next_header = crr.load(next);
+                    if next_header & FREE != 0 {
+                        candidate_size += next_header & MBC_FBLK_SZ_MASK;
+                    }
+                }
+                let replacement = self.get_free_block_for_realloc(
+                    crr,
+                    get_block_size,
+                    Some((candidate, candidate_size)),
+                )?;
+                if replacement.is_some() || candidate != blk {
+                    if let Some(new_blk) = replacement {
+                        let new_crr = self.fblk_to_mbc(new_blk);
+                        let used_size = self.mbc_alloc(new_crr, new_blk, block_size)?;
+                        self.block_added(false, used_size);
+                        new_crr.stat_blk_alloc(used_size);
+                        self.copy_payload(
+                            crr,
+                            blk,
+                            new_crr,
+                            new_blk,
+                            size.min(old_block_size - BLOCK_HEADER),
+                        );
+                        self.block_removed(false, old_block_size);
+                        self.mbc_free(crr, blk)?;
+                        return Ok(new_blk);
+                    }
+                    return self.mbc_realloc_into_previous(
+                        crr,
+                        blk,
+                        header,
+                        old_block_size,
+                        block_size,
+                    );
+                }
+            }
+
+            let next_header = if is_last {
+                None
+            } else {
+                Some(crr.load(blk + old_block_size))
+            };
+            if (is_last || next_header.is_some_and(|next| next & FREE == 0))
+                && diff < min_block_size(self.strategy)
+            {
+                return Ok(blk);
+            }
+
+            let old_next = blk + old_block_size;
             let mut tail = Block {
-                offset: old_offset + needed,
-                size: old.size - needed,
+                offset: blk + block_size,
+                size: diff,
                 allocated: false,
                 prev_free: false,
-                last: old.last,
+                last: is_last,
             };
-            if let Some(next) = next_free {
+            if let Some(next_header) = next_header.filter(|next| next & FREE != 0) {
+                let next_size = next_header & MBC_FBLK_SZ_MASK;
+                let next = self.blk_in(crr, old_next)?;
                 self.unlink_free(crr, next.offset)?;
-                tail.size += next.size;
+                tail.size += next_size;
                 tail.last = next.last;
+            } else if !is_last {
+                crr.set_prev_free(old_next);
             }
             self.write_block(
                 crr,
                 &Block {
-                    size: needed,
+                    size: block_size,
+                    allocated: true,
                     last: false,
-                    ..old
+                    offset: blk,
+                    prev_free,
                 },
             )?;
             self.write_block(crr, &tail)?;
-            if !tail.last {
-                self.set_next_prev_free(crr, &tail, true)?;
-            }
             self.link_free(crr, tail.offset)?;
-            self.block_resized(false, old.size, needed);
-            crr.stat_blk_resize(old.size, needed);
-            return Ok(same);
+            self.block_resized(false, old_block_size, block_size);
+            crr.stat_blk_resize(old_block_size, block_size);
+            self.check_abandon_carrier(crr)?;
+            return Ok(blk);
         }
-        if !old_sbc
-            && needed > old.size
-            && let Some(next) = next_free
-            && old.size + next.size >= needed
+
+        let next = if is_last {
+            None
+        } else {
+            let offset = blk + old_block_size;
+            Some((offset, self.blk_in(crr, offset)?))
+        };
+        if let Some((next_offset, next_block)) = next
+            && !next_block.allocated
+            && get_block_size <= old_block_size + next_block.size
         {
-            self.unlink_free(crr, next.offset)?;
-            let total = old.size + next.size;
-            let grown = if total - needed >= min_block_size(self.strategy) {
-                let grown = Block {
-                    size: needed,
-                    last: false,
-                    ..old
-                };
+            self.unlink_free(crr, next_offset)?;
+            let remainder = next_block.size - (block_size - old_block_size);
+            let (used_size, last) = if remainder < min_block_size(self.strategy) {
+                (block_size + remainder, next_block.last)
+            } else {
+                (block_size, false)
+            };
+            let grown = Block {
+                size: used_size,
+                allocated: true,
+                last,
+                offset: blk,
+                prev_free,
+            };
+            self.write_block(crr, &grown)?;
+            if remainder >= min_block_size(self.strategy) {
                 let tail = Block {
-                    offset: old_offset + needed,
-                    size: total - needed,
+                    offset: blk + block_size,
+                    size: remainder,
                     allocated: false,
                     prev_free: false,
-                    last: next.last,
+                    last: next_block.last,
                 };
-                self.write_block(crr, &grown)?;
                 self.write_block(crr, &tail)?;
                 if !tail.last {
                     self.set_next_prev_free(crr, &tail, true)?;
                 }
                 self.link_free(crr, tail.offset)?;
-                grown
-            } else {
-                let grown = Block {
-                    size: total,
-                    last: next.last,
-                    ..old
-                };
-                self.write_block(crr, &grown)?;
-                if !grown.last {
-                    self.set_next_prev_free(crr, &grown, false)?;
-                }
-                grown
-            };
-            self.block_resized(false, old.size, grown.size);
-            crr.stat_blk_resize(old.size, grown.size);
-            return Ok(same);
+            } else if !grown.last {
+                self.set_next_prev_free(crr, &grown, false)?;
+            }
+            self.block_resized(false, old_block_size, used_size);
+            crr.stat_blk_resize(old_block_size, used_size);
+            return Ok(blk);
         }
-        if !old_sbc && old.prev_free && (needed > old.size || large_shrink) {
-            let previous = self.previous_block(crr, old_offset)?;
-            let prev = self.blk_in(crr, previous)?;
-            let candidate_size = prev.size + old.size + next_free.map_or(0, |next| next.size);
-            if candidate_size >= needed {
-                let external_is_better = match self.choose_free(needed)? {
-                    Some(block) => {
-                        let block_size = self.fblk_size(block);
-                        block_size < candidate_size
-                            || (self.strategy == Strategy::AddressOrderBestFit
-                                && block_size == candidate_size
-                                && block < previous)
-                    }
-                    None => false,
-                };
-                if !external_is_better {
-                    self.unlink_free(crr, previous)?;
-                    if let Some(next) = next_free {
-                        self.unlink_free(crr, next.offset)?;
-                    }
-                    let last = next_free.map_or(old.last, |next| next.last);
-                    let remainder = candidate_size - needed;
-                    let split = remainder >= min_block_size(self.strategy);
-                    let used = if split { needed } else { candidate_size };
-                    // The payload moves down into the previous block; regions may overlap.
-                    let copy = size.min(old.size - BLOCK_HEADER);
-                    self.copy_payload(crr, old_offset, crr, previous, copy);
-                    let moved = Block {
-                        size: used,
-                        allocated: true,
-                        last: last && !split,
-                        ..prev
-                    };
-                    self.write_block(crr, &moved)?;
-                    if split {
-                        let tail = Block {
-                            offset: previous + needed,
-                            size: remainder,
-                            allocated: false,
-                            prev_free: false,
-                            last,
-                        };
-                        self.write_block(crr, &tail)?;
-                        if !last {
-                            self.set_next_prev_free(crr, &tail, true)?;
-                        }
-                        self.link_free(crr, tail.offset)?;
-                    } else if !last {
-                        self.set_next_prev_free(crr, &moved, false)?;
-                    }
-                    self.block_resized(false, old.size, used);
-                    crr.stat_blk_resize(old.size, used);
-                    return Ok(Allocation {
-                        id: previous as u64,
-                        size,
-                    });
-                }
+
+        let mut candidate = 0;
+        let mut candidate_size = 0;
+        if prev_free {
+            candidate = self.previous_block(crr, blk)?;
+            candidate_size = old_block_size + (crr.load(candidate) & MBC_FBLK_SZ_MASK);
+            if let Some((next_offset, next_block)) = next
+                && !next_block.allocated
+            {
+                candidate_size += next_block.size;
+                debug_assert_eq!(next_offset, blk + old_block_size);
             }
         }
-        let replacement = match self.alloc(size) {
-            Ok(replacement) => replacement,
-            Err(error) => {
-                self.stats.alloc_calls = self.stats.alloc_calls.saturating_sub(1);
-                return Err(error);
-            }
+
+        if candidate_size < get_block_size {
+            let new_blk = self.alloc_mbc_blk(block_size)?;
+            let new_header = WordView::new(new_blk as *mut u64, 1)
+                .read_word(0)
+                .expect("allocated MBC block header") as usize;
+            let new_crr = self.crr(ablk_to_mbc(new_blk, new_header));
+            self.copy_payload(
+                crr,
+                blk,
+                new_crr,
+                new_blk,
+                size.min(old_block_size - BLOCK_HEADER),
+            );
+            self.block_removed(false, old_block_size);
+            self.mbc_free(crr, blk)?;
+            return Ok(new_blk);
+        }
+
+        if let Some(new_blk) =
+            self.get_free_block_for_realloc(crr, get_block_size, Some((candidate, candidate_size)))?
+        {
+            let new_crr = self.fblk_to_mbc(new_blk);
+            let used_size = self.mbc_alloc(new_crr, new_blk, block_size)?;
+            self.block_added(false, used_size);
+            new_crr.stat_blk_alloc(used_size);
+            self.copy_payload(
+                crr,
+                blk,
+                new_crr,
+                new_blk,
+                size.min(old_block_size - BLOCK_HEADER),
+            );
+            self.block_removed(false, old_block_size);
+            self.mbc_free(crr, blk)?;
+            return Ok(new_blk);
+        }
+
+        self.mbc_realloc_into_previous(crr, blk, header, old_block_size, block_size)
+    }
+
+    /// Completes `mbc_realloc`'s overlap move into the contiguous previous block.
+    // Port of the `move_into_new_blk` branch of `mbc_realloc`, erl_alloc_util.c, OTP-29.1.1.
+    fn mbc_realloc_into_previous(
+        &mut self,
+        crr: CarrierRef,
+        blk: usize,
+        header: usize,
+        old_block_size: usize,
+        block_size: usize,
+    ) -> Result<usize, AllocError> {
+        if header & PREV_FREE == 0 {
+            return Err(AllocError::Corrupt);
+        }
+        let previous = self.previous_block(crr, blk)?;
+        let previous_block = self.blk_in(crr, previous)?;
+        let previous_size = previous_block.size;
+        let old_next_offset = blk + old_block_size;
+        let old_last = header & LAST != 0;
+        let next = if old_last {
+            None
+        } else {
+            Some(self.blk_in(crr, old_next_offset)?)
         };
-        let copy = old.size.saturating_sub(BLOCK_HEADER).min(size);
-        let (to_crr, _) = self.live_block(replacement.id as usize)?;
-        self.copy_payload(crr, old_offset, to_crr, replacement.id as usize, copy);
-        self.free(allocation)?;
-        self.stats.alloc_calls = self.stats.alloc_calls.saturating_sub(1);
-        self.stats.free_calls = self.stats.free_calls.saturating_sub(1);
-        Ok(replacement)
+        let mut total_size = previous_size + old_block_size;
+        let mut last = old_last;
+        self.unlink_free(crr, previous)?;
+        if let Some(next_block) = next.filter(|next| !next.allocated) {
+            total_size += next_block.size;
+            last = next_block.last;
+            self.unlink_free(crr, next_block.offset)?;
+        }
+
+        let copy_size = block_size.min(old_block_size) - BLOCK_HEADER;
+        self.copy_payload(crr, blk, crr, previous, copy_size);
+
+        let remainder = total_size - block_size;
+        let split = remainder >= min_block_size(self.strategy);
+        let used_size = if split { block_size } else { total_size };
+        let moved = Block {
+            offset: previous,
+            size: used_size,
+            allocated: true,
+            prev_free: previous_block.prev_free,
+            last: last && !split,
+        };
+        self.write_block(crr, &moved)?;
+        if split {
+            let tail = Block {
+                offset: previous + block_size,
+                size: remainder,
+                allocated: false,
+                prev_free: false,
+                last,
+            };
+            self.write_block(crr, &tail)?;
+            if !tail.last {
+                self.set_next_prev_free(crr, &tail, true)?;
+            }
+            self.link_free(crr, tail.offset)?;
+        } else if !last {
+            self.set_next_prev_free(crr, &moved, false)?;
+        }
+
+        self.block_added(false, used_size);
+        crr.stat_blk_alloc(used_size);
+        self.block_removed(false, old_block_size);
+        crr.stat_blk_free(old_block_size);
+        Ok(previous)
     }
 
     /// Reads current and peak allocator counters.
@@ -2482,30 +2611,33 @@ impl AllocUtil {
         Ok((left_height + usize::from(!red), max_size))
     }
 
-    /// Port of the SBC branch of resize_carrier, erl_alloc_util.c, OTP-29.1.1: the carrier is
-    /// unlinked from `sbc_list`, its mapping resized (mseg_realloc / sys_realloc, which may move
-    /// it), and the result is linked again with a fresh header.
+    /// Port of the SBC branch of resize_carrier, erl_alloc_util.c, OTP-29.1.1: resize the listed
+    /// mapping while preserving its carrier links, then repair neighboring links if its address
+    /// changed.
     fn resize_sbc(
         &mut self,
         crr: CarrierRef,
-        old: Block,
+        old_block_size: usize,
         new_block_size: usize,
     ) -> Result<usize, AllocError> {
+        let old_base = crr.start();
         let old_carrier_size = crr.size();
+        let old_prev = crr.prev();
+        let old_next = crr.next();
         let is_mseg = crr.is_mseg();
         let requested_size = SBC_HEADER
             .checked_add(new_block_size)
             .ok_or(AllocError::Overflow)?;
-        self.unlink_carrier(true, crr);
         let region = carrier_region(crr);
         let (resized, (new_base, new_carrier_size)) = if is_mseg {
             self.stats.mseg_realloc_calls += 1;
             let mut segment = Segment::from_region(region, SegmentFlags::PageAligned);
+            let mseg_size = align_to_unit(requested_size, SACRR_UNIT_SZ.max(page_size()))?;
             let resized = self
                 .mseg
                 .resize_carrier(
                     &mut segment,
-                    requested_size,
+                    mseg_size,
                     SegmentFlags::PageAligned,
                     MsegOptions {
                         absolute_shrink_threshold: self.options.asbcst,
@@ -2514,20 +2646,30 @@ impl AllocUtil {
                     },
                 )
                 .map_err(AllocError::mapped);
-            (resized, segment.into_region().into_raw_parts())
+            let parts = segment.into_region().into_raw_parts();
+            if resized.is_err() {
+                return self.replace_sbc_carrier(crr, old_block_size, new_block_size, true);
+            }
+            (resized, parts)
         } else {
             self.stats.sys_realloc_calls += 1;
             let mut region = region;
             let resized = region
                 .resize_preserving(requested_size, page_size())
                 .map_err(AllocError::mapped);
-            (resized, region.into_raw_parts())
+            let parts = region.into_raw_parts();
+            if resized.is_err() {
+                return self.replace_sbc_carrier(crr, old_block_size, new_block_size, false);
+            }
+            (resized, parts)
         };
-        let flags = SBC | if is_mseg { MSEG_CARRIER } else { 0 };
-        let new_crr = self.new_carrier(new_base, new_carrier_size, flags, (0, 0, 0));
         resized?;
+        let flags = SBC | if is_mseg { MSEG_CARRIER } else { 0 };
+        let new_crr = Self::crr_unlinked(new_base);
+        new_crr.store(new_base, new_carrier_size | flags);
+        self.relink_resized_carrier(true, old_base, old_prev, old_next, new_crr);
         let new_offset = new_base + SBC_HEADER;
-        self.block_resized(true, old.size, new_block_size);
+        self.block_resized(true, old_block_size, new_block_size);
         self.stats.carriers_size = self.stats.carriers_size - old_carrier_size + new_carrier_size;
         self.carrier_resized(true, is_mseg, old_carrier_size, new_carrier_size);
         if is_mseg {
@@ -2542,13 +2684,86 @@ impl AllocUtil {
         Ok(new_offset)
     }
 
+    /// Recreates an SBC after its current carrier allocator cannot resize it.
+    // Port of the fallback branches of `resize_carrier`, erl_alloc_util.c, OTP-29.1.1.
+    fn replace_sbc_carrier(
+        &mut self,
+        old_crr: CarrierRef,
+        old_block_size: usize,
+        new_block_size: usize,
+        force_sys_alloc: bool,
+    ) -> Result<usize, AllocError> {
+        let (old_mseg, old_carrier_size) = (old_crr.is_mseg(), old_crr.size());
+        self.carrier_removed(true, old_mseg, old_carrier_size);
+        self.stats.carriers -= 1;
+        self.stats.carriers_size -= old_carrier_size;
+        if old_mseg {
+            self.stats.mseg_carriers -= 1;
+            self.stats.mseg_carriers_size -= old_carrier_size;
+        } else {
+            self.stats.sys_alloc_carriers -= 1;
+            self.stats.sys_alloc_carriers_size -= old_carrier_size;
+        }
+
+        let replacement = self.add_sbc_with_allocation(
+            new_block_size,
+            !force_sys_alloc,
+            force_sys_alloc,
+            !force_sys_alloc,
+        );
+        let new_blk = match replacement {
+            Ok(new_blk) => new_blk,
+            Err(error) => {
+                self.carrier_added(true, old_mseg, old_carrier_size);
+                self.stats.carriers += 1;
+                self.stats.carriers_size += old_carrier_size;
+                if old_mseg {
+                    self.stats.mseg_carriers += 1;
+                    self.stats.mseg_carriers_size += old_carrier_size;
+                } else {
+                    self.stats.sys_alloc_carriers += 1;
+                    self.stats.sys_alloc_carriers_size += old_carrier_size;
+                }
+                self.update_carrier_peak();
+                return Err(error);
+            }
+        };
+        let new_crr = Self::crr_unlinked(blk_to_sbc(new_blk));
+        self.copy_payload(
+            old_crr,
+            old_crr.start() + SBC_HEADER,
+            new_crr,
+            new_blk,
+            new_block_size.min(old_block_size) - BLOCK_HEADER,
+        );
+        self.block_resized(true, old_block_size, new_block_size);
+        self.unlink_and_release_carrier(old_crr);
+        self.update_carrier_peak();
+        Ok(new_blk)
+    }
+
     /// Port of create_carrier's SBC branch, erl_alloc_util.c, OTP-29.1.1.
     fn add_sbc(&mut self, size: usize) -> Result<usize, AllocError> {
+        let may_use_mseg = self.stats.mseg_carriers < self.options.mmsbc;
+        self.add_sbc_with_allocation(size, may_use_mseg, false, false)
+    }
+
+    /// Creates an SBC carrier with create_carrier's force-source flags.
+    // Port of `create_carrier`'s SBC source selection, erl_alloc_util.c, OTP-29.1.1.
+    fn add_sbc_with_allocation(
+        &mut self,
+        size: usize,
+        may_use_mseg: bool,
+        force_sys_alloc: bool,
+        force_mseg_alloc: bool,
+    ) -> Result<usize, AllocError> {
         let total = align_up(SBC_HEADER + size)?;
         let (memory, mseg) = self.allocate_carrier(
             total,
-            self.stats.mseg_carriers < self.options.mmsbc,
+            may_use_mseg,
             SegmentFlags::PageAligned,
+            force_sys_alloc,
+            force_mseg_alloc,
         )?;
         let (base, total) = memory.into_raw_parts();
         let flags = SBC | if mseg { MSEG_CARRIER } else { 0 };
@@ -2601,6 +2816,8 @@ impl AllocUtil {
             size,
             !is_main && self.stats.mseg_carriers < self.options.mmmbc,
             SegmentFlags::PowerOfTwo,
+            false,
+            false,
         )?;
         if memory.len() > MBC_SZ_MAX_LIMIT {
             return Err(AllocError::Overflow);
@@ -2722,6 +2939,37 @@ impl AllocUtil {
         }
     }
 
+    /// Repairs the list neighbors after `mseg_realloc` or `sys_realloc` moved a carrier.
+    // Port of relink_carrier, erts/emulator/beam/erl_alloc_util.c, OTP-29.1.1.
+    fn relink_resized_carrier(
+        &mut self,
+        sbc: bool,
+        old_base: usize,
+        prev: usize,
+        next: usize,
+        resized: CarrierRef,
+    ) {
+        let list = if sbc {
+            &mut self.sbc_list
+        } else {
+            &mut self.mbc_list
+        };
+        if prev != 0 {
+            Self::crr_unlinked(prev).set_next(resized.start());
+        } else {
+            debug_assert_eq!(list.first, old_base);
+            list.first = resized.start();
+        }
+        if next != 0 {
+            Self::crr_unlinked(next).set_prev(resized.start());
+        } else {
+            debug_assert_eq!(list.last, old_base);
+            list.last = resized.start();
+        }
+        resized.set_prev(prev);
+        resized.set_next(next);
+    }
+
     /// Releases the mapping of the unlinked carrier `crr` to the literal super-carrier, the
     /// mseg cache or the OS.
     ///
@@ -2750,6 +2998,8 @@ impl AllocUtil {
         size: usize,
         may_use_mseg: bool,
         mseg_flags: SegmentFlags,
+        force_sys_alloc: bool,
+        force_mseg_alloc: bool,
     ) -> Result<(CarrierMemory, bool), AllocError> {
         if let Some(arena) = &mut self.carrier_arena {
             self.stats.sys_alloc_calls += 1;
@@ -2757,10 +3007,14 @@ impl AllocUtil {
                 .allocate(size, mseg_flags)
                 .map(|region| (CarrierMemory::Arena(region), false));
         }
-        if may_use_mseg {
+        debug_assert!(!(force_sys_alloc && force_mseg_alloc));
+        if force_mseg_alloc || (may_use_mseg && !force_sys_alloc) {
             self.stats.mseg_alloc_calls += 1;
             if let Ok(segment) = self.mseg.alloc(size, mseg_flags) {
                 return Ok((CarrierMemory::Segmented(segment), true));
+            }
+            if force_mseg_alloc {
+                return Err(AllocError::NoSpace);
             }
         }
         self.stats.sys_alloc_calls += 1;
@@ -2771,7 +3025,7 @@ impl AllocUtil {
         };
         match mapped {
             Ok(region) => Ok((CarrierMemory::Mapped(region), false)),
-            Err(sys_error) if !may_use_mseg => {
+            Err(sys_error) if !force_sys_alloc && !force_mseg_alloc && !may_use_mseg => {
                 self.stats.mseg_alloc_calls += 1;
                 self.mseg
                     .alloc(size, mseg_flags)
@@ -3278,6 +3532,47 @@ impl AllocUtil {
             }
         }
         Ok(Some(best))
+    }
+
+    /// Mirrors each allocator's `get_free_block(size, cand_blk, cand_size)` callback when
+    /// `mbc_realloc` compares an external free block with its contiguous candidate.
+    // Port of erl_alloc_util.c (`mbc_realloc`) and the strategy callbacks in erl_afit_alloc.c,
+    // erl_goodfit_alloc.c, erl_bestfit_alloc.c, and erl_ao_firstfit_alloc.c, OTP-29.1.1.
+    fn get_free_block_for_realloc(
+        &self,
+        candidate_crr: CarrierRef,
+        need: usize,
+        candidate: Option<(usize, usize)>,
+    ) -> Result<Option<usize>, AllocError> {
+        let Some(free) = self.choose_free(need)? else {
+            return Ok(None);
+        };
+        let Some((candidate, candidate_size)) = candidate else {
+            return Ok(Some(free));
+        };
+        let free_size = self.fblk_size(free);
+        let candidate_wins = match self.strategy {
+            Strategy::Afit => false,
+            Strategy::GoodFit | Strategy::BestFit => candidate_size <= free_size,
+            Strategy::AddressOrderBestFit => {
+                candidate_size < free_size || (candidate_size == free_size && candidate < free)
+            }
+            Strategy::Aoff | Strategy::AoffCbf | Strategy::AoffCaobf => {
+                let free_crr = self.fblk_to_mbc(free);
+                let order = free_crr.load(free_crr.start() + AOFF_BLK_ORDER_WORD * WORD);
+                if order != 1 && candidate_crr.start() == free_crr.start() {
+                    let candidate_block_size = self.blk_in(candidate_crr, candidate)?.size;
+                    match candidate_block_size.cmp(&free_size) {
+                        std::cmp::Ordering::Less => true,
+                        std::cmp::Ordering::Greater => false,
+                        std::cmp::Ordering::Equal => order != 3 && candidate < free,
+                    }
+                } else {
+                    candidate < free
+                }
+            }
+        };
+        Ok((!candidate_wins).then_some(free))
     }
 
     /// `aoff_get_free_block`, erl_ao_firstfit_alloc.c:895, OTP-29.1.1: the carrier tree picks the
@@ -3821,24 +4116,34 @@ impl AllocUtil {
     /// the carrier statistics, then the mapping goes back.
     fn remove_carrier(&mut self, crr: CarrierRef) -> Result<(), AllocError> {
         let (sbc, mseg, size) = (crr.is_sbc(), crr.is_mseg(), crr.size());
-        if !sbc && is_aoff(self.strategy) {
-            self.aoff_remove_mbc(crr);
-        }
-        self.unlink_carrier(sbc, crr);
         self.carrier_removed(sbc, mseg, size);
         self.stats.carriers -= 1;
         self.stats.carriers_size -= size;
         if mseg {
             self.stats.mseg_carriers -= 1;
             self.stats.mseg_carriers_size -= size;
-            self.stats.mseg_dealloc_calls += 1;
         } else {
             self.stats.sys_alloc_carriers -= 1;
             self.stats.sys_alloc_carriers_size -= size;
+        }
+        self.unlink_and_release_carrier(crr);
+        Ok(())
+    }
+
+    /// Unlinks and releases a carrier whose counters have already been updated.
+    // Port of `unlink_carrier` and `dealloc_carrier`, erl_alloc_util.c, OTP-29.1.1.
+    fn unlink_and_release_carrier(&mut self, crr: CarrierRef) {
+        let (sbc, mseg) = (crr.is_sbc(), crr.is_mseg());
+        if !sbc && is_aoff(self.strategy) {
+            self.aoff_remove_mbc(crr);
+        }
+        self.unlink_carrier(sbc, crr);
+        self.release_carrier(crr);
+        if mseg {
+            self.stats.mseg_dealloc_calls += 1;
+        } else {
             self.stats.sys_free_calls += 1;
         }
-        self.release_carrier(crr);
-        Ok(())
     }
     fn update_carrier_peak(&mut self) {
         self.stats.max_carriers = self.stats.max_carriers.max(self.stats.carriers);
@@ -3890,8 +4195,8 @@ impl AllocUtil {
     /// Port of STAT_BLK_ALLOC_1 / STAT_BLK_FREE_1 (erl_alloc_util.c, OTP-29.1.1).
     #[inline(always)]
     fn set_blocks_size(&mut self, sbc: bool, current: usize) {
-        self.blocks_size_curr[usize::from(sbc)].store(current, Ordering::Relaxed);
         let peak = &mut self.class_stats[usize::from(sbc)].blocks_size;
+        peak.current = current;
         if current > peak.max {
             peak.max = current;
             peak.max_ever = peak.max_ever.max(current);
@@ -4080,6 +4385,11 @@ fn call_count(total: u64) -> CallCount {
 fn align_up(n: usize) -> Result<usize, AllocError> {
     n.checked_add(ALIGN - 1)
         .map(|v| v & !(ALIGN - 1))
+        .ok_or(AllocError::Overflow)
+}
+fn align_to_unit(n: usize, unit: usize) -> Result<usize, AllocError> {
+    n.checked_add(unit - 1)
+        .map(|v| v & !(unit - 1))
         .ok_or(AllocError::Overflow)
 }
 fn block_size(n: usize, strategy: Strategy) -> Result<usize, AllocError> {
@@ -4650,7 +4960,9 @@ mod tests {
             }
             drop_abandoned(&mut allocator, &mut live, &mut abandoned);
             if step % 97 == 0 {
-                allocator.validate().unwrap();
+                allocator.validate().unwrap_or_else(|error| {
+                    panic!("allocator invalid after step {step}: {error:?}")
+                });
             }
         }
         allocator.validate().unwrap();

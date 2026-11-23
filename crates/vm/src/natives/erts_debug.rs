@@ -2430,7 +2430,7 @@ pub(crate) fn internal_state_set(
             // Port of erts/emulator/beam/erl_bif_info.c:4976-4996,5402-5412, OTP-29.1.1: a
             // timer callback that starts a zero timer callback from within a timer callback.
             // erts passes the refc'd `Process *`; the pid reaches the same process or none.
-            arinsal_sched::erts_start_timer_callback::<Process>(
+            crate::natives::erl_hl_timer::raw::erts_start_timer_callback(
                 timeout.max(0) as u64,
                 test_multizero_timeout_in_timeout,
                 ctx.pid().data() as usize,
@@ -3213,7 +3213,7 @@ arinsal_term::magic_payload!(EmptyMagicRef => empty_magic_ref_destructor);
 // Port of erts/emulator/beam/erl_bif_info.c:4976-4996 (test_multizero_timeout_in_timeout,
 // test_multizero_timeout_in_timeout2, test_multizero_timeout_in_timeout3), OTP-29.1.1.
 fn test_multizero_timeout_in_timeout(vproc: usize) {
-    arinsal_sched::erts_start_timer_callback::<Process>(
+    crate::natives::erl_hl_timer::raw::erts_start_timer_callback(
         0,
         test_multizero_timeout_in_timeout2,
         vproc,
@@ -3221,7 +3221,7 @@ fn test_multizero_timeout_in_timeout(vproc: usize) {
 }
 
 fn test_multizero_timeout_in_timeout2(vproc: usize) {
-    arinsal_sched::erts_start_timer_callback::<Process>(
+    crate::natives::erl_hl_timer::raw::erts_start_timer_callback(
         0,
         test_multizero_timeout_in_timeout3,
         vproc,

@@ -51,10 +51,14 @@ fn do_send_logger_message(
         } else {
             Term::atom(atoms::ERROR)
         };
-        let md = builder.flatmap_from_pairs(&[
-            (Term::atom(atoms::EMULATOR), Term::atom(atoms::TRUE)),
-            (Term::atom(atoms::TAG), el_tag),
-        ])?;
+        let mut random = || arinsal_sched::erts_sched_local_random(0);
+        let md = builder.flatmap_from_pairs_with_random(
+            &[
+                (Term::atom(atoms::EMULATOR), Term::atom(atoms::TRUE)),
+                (Term::atom(atoms::TAG), el_tag),
+            ],
+            &mut random,
+        )?;
         let mut pairs = vec![(Term::atom(atoms::ERROR_LOGGER), md)];
         if gleader != Term::NIL {
             pairs.push((crate::atom_cache::put("gl"), gleader));
@@ -63,7 +67,8 @@ fn do_send_logger_message(
             pairs.push((Term::atom(atoms::PID), pid));
         }
         pairs.push((Term::atom(atoms::TIME), time));
-        let md = builder.flatmap_from_pairs(&pairs)?;
+        let mut random = || arinsal_sched::erts_sched_local_random(0);
+        let md = builder.flatmap_from_pairs_with_random(&pairs, &mut random)?;
         builder.tuple(&[Term::atom(atoms::LOG), tag, format, args, md])
     })();
     let Ok(event) = event else {

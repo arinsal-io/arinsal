@@ -1,8 +1,12 @@
 use arinsal_arith as arith;
 use arinsal_etf::{OwnedTerm, decode};
-use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, to_owned};
+use arinsal_term::{Term, VecHeap, from_owned, to_owned};
 use arinsal_term_test_symbols as _;
-use num_bigint::BigInt;
+mod common;
+use common::{
+    add_shifted, from_signed_i128, int_string, owned_integer, radix_string, words_add, words_pow2,
+    words_sub,
+};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::process::Command;
@@ -42,38 +46,31 @@ fn mix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 fn integer(seed: u64) -> OwnedTerm {
-    let v = match seed % 18 {
-        0 => BigInt::from(1u64) << 1000,
-        1 => -(BigInt::from(1u64) << 1000usize),
-        2 => BigInt::from(1u64) << 64,
-        3 => -(BigInt::from(1u64) << 64usize),
-        4 => BigInt::from(1u64) << 63,
-        5 => -(BigInt::from(1u64) << 63usize),
-        6 => BigInt::from(1u64) << 59,
-        7 => -(BigInt::from(1u64) << 59usize),
-        8 => (BigInt::from(1u64) << 53) + 1,
-        9 => BigInt::from(0),
-        10 => BigInt::from(1),
-        11 => BigInt::from(-1),
+    match seed % 18 {
+        0 => owned_integer(false, &words_pow2(1000)),
+        1 => owned_integer(true, &words_pow2(1000)),
+        2 => owned_integer(false, &words_pow2(64)),
+        3 => owned_integer(true, &words_pow2(64)),
+        4 => owned_integer(false, &words_pow2(63)),
+        5 => owned_integer(true, &words_pow2(63)),
+        6 => owned_integer(false, &words_pow2(59)),
+        7 => owned_integer(true, &words_pow2(59)),
+        8 => owned_integer(false, &words_add(&words_pow2(53), &[1])),
+        9 => OwnedTerm::Int(0),
+        10 => OwnedTerm::Int(1),
+        11 => OwnedTerm::Int(-1),
         12 => {
-            (BigInt::from(1u64) << 1000usize)
-                + (BigInt::from(seed) << 900usize)
-                + BigInt::from(mix(seed))
+            let value = add_shifted(&words_pow2(1000), seed, 900);
+            owned_integer(false, &add_shifted(&value, mix(seed), 0))
         }
         13 => {
-            (BigInt::from(1u64) << 1024usize)
-                - (BigInt::from(1u64) << 971usize)
-                - BigInt::from(seed)
+            let subtract = add_shifted(&words_pow2(971), seed, 0);
+            owned_integer(false, &words_sub(&words_pow2(1024), &subtract))
         }
-        15 => (BigInt::from(1u64) << 53usize) + 3,
-        16 => (BigInt::from(1u64) << 63usize) + 1,
-        17 => -((BigInt::from(1u64) << 63usize) + BigInt::from(1u64)),
-        _ => BigInt::from((seed as i64) >> 8),
-    };
-    if let Ok(n) = i64::try_from(&v) {
-        OwnedTerm::Int(n)
-    } else {
-        OwnedTerm::BigInt(v)
+        15 => owned_integer(false, &words_add(&words_pow2(53), &[3])),
+        16 => owned_integer(false, &words_add(&words_pow2(63), &[1])),
+        17 => owned_integer(true, &words_add(&words_pow2(63), &[1])),
+        _ => from_signed_i128(((seed as i64) >> 8) as i128),
     }
 }
 fn number(seed: u64) -> OwnedTerm {
@@ -107,14 +104,7 @@ fn string(seed: u64, base: u32) -> String {
         7 => "--1".into(),
         8 => "-0".into(),
         9 => "+001".into(),
-        _ => {
-            let n = match &integer(seed >> 9) {
-                OwnedTerm::Int(x) => BigInt::from(*x),
-                OwnedTerm::BigInt(x) => x.clone(),
-                _ => unreachable!(),
-            };
-            n.to_str_radix(base).to_ascii_uppercase()
-        }
+        _ => radix_string(&integer(seed >> 9), base as usize).to_ascii_uppercase(),
     }
 }
 fn case(index: usize) -> (&'static str, OwnedTerm, Option<OwnedTerm>) {
@@ -124,8 +114,8 @@ fn case(index: usize) -> (&'static str, OwnedTerm, Option<OwnedTerm>) {
     match index % OPS.len() {
         9 | 10 => {
             let shift = match other % 11 {
-                0 => OwnedTerm::BigInt(BigInt::from(1u64) << 64),
-                1 => OwnedTerm::BigInt(-(BigInt::from(1u64) << 64usize)),
+                0 => owned_integer(false, &words_pow2(64)),
+                1 => owned_integer(true, &words_pow2(64)),
                 2 => OwnedTerm::Int(1000),
                 3 => OwnedTerm::Int(-1000),
                 4 => OwnedTerm::Int(64),
@@ -160,7 +150,7 @@ fn case(index: usize) -> (&'static str, OwnedTerm, Option<OwnedTerm>) {
 fn literal(value: &OwnedTerm) -> String {
     match value {
         OwnedTerm::Int(v) => v.to_string(),
-        OwnedTerm::BigInt(v) => v.to_string(),
+        OwnedTerm::BigInt(_) => int_string(value),
         OwnedTerm::Float(v) => format!("{v:.17e}"),
         OwnedTerm::Atom(v) => v.clone(),
         OwnedTerm::Nil => "[]".into(),
@@ -230,7 +220,7 @@ fn decode_hex(s: &str) -> OwnedTerm {
 }
 fn normalized(v: OwnedTerm) -> String {
     match &v {
-        OwnedTerm::BigInt(n) if let Ok(i) = i64::try_from(n) => format!("Int({i})"),
+        OwnedTerm::BigInt(n) if let Ok(i) = n.to_string().parse::<i64>() => format!("Int({i})"),
         OwnedTerm::Float(f) => format!("FloatBits({:016x})", f.to_bits()),
         other => format!("{other:?}"),
     }
@@ -313,19 +303,16 @@ fn all_base_round_trips() {
     for base in 2..=36 {
         let base = Term::small(base).unwrap();
         for value in [
-            BigInt::from(0),
-            BigInt::from(-1),
-            BigInt::from(1u64) << 1000,
-            -(BigInt::from(1u64) << 1000usize),
+            OwnedTerm::Int(0),
+            OwnedTerm::Int(-1),
+            owned_integer(false, &words_pow2(1000)),
+            owned_integer(true, &words_pow2(1000)),
         ] {
-            let n = TermBuilder::new(&mut heap).int_from_bigint(&value).unwrap();
+            let n = from_owned(&value, &mut heap).unwrap();
             let list = arith::integer_to_list(n, base, &mut heap).unwrap();
             let parsed = arith::list_to_integer(list, base, &mut heap).unwrap();
             let result = to_owned(parsed).unwrap();
-            assert_eq!(
-                normalized(result),
-                normalized(OwnedTerm::BigInt(value.clone()))
-            );
+            assert_eq!(normalized(result), normalized(value.clone()));
         }
     }
 }

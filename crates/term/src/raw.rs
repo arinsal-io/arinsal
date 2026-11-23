@@ -1040,6 +1040,38 @@ pub fn bitstring_extent(term: Term) -> Option<(usize, usize)> {
     }
 }
 
+/// Test and extract the bit offsets of a bitstring with one `ERTS_GET_BITSTRING` tag walk.
+// Port of erts/emulator/beam/erl_bits.h (is_bitstring / ERTS_GET_BITSTRING), OTP-29.1.1.
+#[inline(always)]
+pub fn get_bitstring(term: Term, start_bit: &mut usize, bit_size: &mut usize) -> bool {
+    if term.0 & 3 != 2 {
+        return false;
+    }
+    let header = read_tagged(term.0, -2);
+    match header & 63 {
+        crate::HEAP_BITS => {
+            *start_bit = 0;
+            *bit_size = read_tagged(term.0, 8 - 2) as usize;
+            true
+        }
+        crate::SUB_BITS => {
+            let start = read_tagged(term.0, 16 - 2) as usize;
+            let end = read_tagged(term.0, 24 - 2) as usize;
+            *start_bit = start;
+            *bit_size = end - start;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `is_byte(x)`: a small integer from zero through 255, tested in the tagged word.
+// Port of erts/emulator/beam/erl_term.h:274 (`is_byte`), OTP-29.1.1.
+#[inline(always)]
+pub fn is_byte(term: Term) -> bool {
+    term.0 & !0x0ff0 == 0x0f
+}
+
 /// The tagged term for word `index` of `words` (a pointer into a reserved block).
 ///
 /// `tag` is the primary tag: 1 list, 2 boxed. Panics when `index` is outside `words`, so the

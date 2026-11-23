@@ -1,43 +1,61 @@
 use arinsal_arith::{self as arith, ArithError};
 use arinsal_term::{MAX_SMALL, ProcessHeap, Term, TermBuilder, VecHeap, from_owned, to_owned};
 use arinsal_term_test_symbols as _;
-use num_bigint::BigInt;
+mod common;
+use common::{
+    add_shifted, from_signed_i128, int_string, owned_integer, radix_string, words_add, words_pow2,
+    words_sub,
+};
+use similar_asserts::assert_eq;
 
 fn small(n: i64) -> Term {
     Term::small(n).unwrap()
 }
 
 #[test]
-fn heap_full_is_atomic_and_reports_words() {
+fn zero_addition_and_subtraction_still_check_operand_types() {
+    let atom = Term::atom(
+        arinsal_term::global_atoms()
+            .intern("arith_zero_type")
+            .unwrap(),
+    );
+    let mut heap = VecHeap::new();
+
+    assert_eq!(
+        arith::add(atom, small(0), &mut heap),
+        Err(ArithError::Badarith)
+    );
+    assert_eq!(
+        arith::add(small(0), atom, &mut heap),
+        Err(ArithError::Badarith)
+    );
+    assert_eq!(
+        arith::sub(atom, small(0), &mut heap),
+        Err(ArithError::Badarith)
+    );
+}
+
+#[test]
+fn process_heap_halloc_uses_fragment_fallback() {
     let mut heap = ProcessHeap::with_words(0);
+    let above_small = arith::add(small(MAX_SMALL), small(1), &mut heap).unwrap();
+    let expected = arith::big::from_i64(MAX_SMALL + 1, &mut heap).unwrap();
     assert_eq!(
-        arith::add(small(MAX_SMALL), small(1), &mut heap),
-        Err(ArithError::HeapFull { need_words: 2 })
+        arith::big::compare(above_small, expected),
+        Some(std::cmp::Ordering::Equal)
     );
-    assert_eq!(heap.used_words(), 0);
-    assert_eq!(
-        arith::integer_to_list(small(12345), small(10), &mut heap),
-        Err(ArithError::HeapFull { need_words: 10 })
-    );
-    assert_eq!(heap.used_words(), 0);
-    assert_eq!(
-        arith::integer_to_binary(small(1), small(10), &mut heap),
-        Err(ArithError::HeapFull { need_words: 3 })
-    );
-    assert_eq!(heap.used_words(), 0);
-    assert_eq!(
-        arith::fdiv(small(1), small(2), &mut heap),
-        Err(ArithError::HeapFull { need_words: 2 })
-    );
-    assert_eq!(heap.used_words(), 0);
+
+    let digits = arith::integer_to_list(small(12345), small(10), &mut heap).unwrap();
+    let parsed = arith::list_to_integer(digits, small(10), &mut heap).unwrap();
+    assert_eq!(parsed.as_small(), Some(12345));
 }
 
 #[test]
 fn large_shifts_saturate_or_raise() {
     let mut heap = VecHeap::new();
-    let huge = TermBuilder::new(&mut heap)
-        .int_from_bigint(&(BigInt::from(1u64) << 64usize))
-        .unwrap();
+    let huge_value = owned_integer(false, &add_shifted(&words_pow2(63), 1, 63));
+    assert_eq!(radix_string(&huge_value, 10), "18446744073709551616");
+    let huge = from_owned(&huge_value, &mut heap).unwrap();
     assert_eq!(
         arith::bsl(small(1), huge, &mut heap),
         Err(ArithError::SystemLimit)
@@ -59,9 +77,7 @@ fn large_shifts_saturate_or_raise() {
 #[test]
 fn float_conversion_boundaries() {
     let mut heap = VecHeap::new();
-    let n = TermBuilder::new(&mut heap)
-        .int_from_bigint(&(BigInt::from(1u64) << 1024usize))
-        .unwrap();
+    let n = from_owned(&owned_integer(false, &words_pow2(1024)), &mut heap).unwrap();
     assert_eq!(arith::to_float(n, &mut heap), Err(ArithError::Badarg));
     assert_eq!(
         arith::fdiv(n, small(2), &mut heap),
@@ -106,10 +122,13 @@ fn bignum_float_conversion_rounds_like_otp() {
         (26_465_126_867_694_860_000, 4_897_370_407_938_541_971),
     ];
     let mut heap = VecHeap::new();
+    assert_eq!(
+        int_string(&owned_integer(false, &words_sub(&words_pow2(64), &[1]))),
+        "18446744073709551615"
+    );
+    assert_eq!(radix_string(&arinsal_etf::OwnedTerm::Int(-255), 16), "-FF");
     for (integer, expected_bits) in cases {
-        let term = TermBuilder::new(&mut heap)
-            .int_from_bigint(&BigInt::from(integer))
-            .unwrap();
+        let term = from_owned(&from_signed_i128(integer), &mut heap).unwrap();
         let actual = arith::to_float(term, &mut heap).unwrap();
         let arinsal_etf::OwnedTerm::Float(actual) = to_owned(actual).unwrap() else {
             panic!("float/1 returned a non-float");
@@ -119,12 +138,11 @@ fn bignum_float_conversion_rounds_like_otp() {
 
     // OTP 29.1.1 rounds this value upward because its bit below the halfway
     // position is set; BigInt::to_f64 rounds it down on this wide-mantissa edge.
-    let integer = ((BigInt::from(1_u8) << 52usize) << 76usize)
-        + (BigInt::from(1_u8) << 75usize)
-        + BigInt::from(1_u8);
-    let term = TermBuilder::new(&mut heap)
-        .int_from_bigint(&integer)
-        .unwrap();
+    let integer = owned_integer(
+        false,
+        &words_add(&words_add(&words_pow2(128), &words_pow2(75)), &[1]),
+    );
+    let term = from_owned(&integer, &mut heap).unwrap();
     let actual = arith::to_float(term, &mut heap).unwrap();
     let arinsal_etf::OwnedTerm::Float(actual) = to_owned(actual).unwrap() else {
         panic!("float/1 returned a non-float");
@@ -140,8 +158,8 @@ fn multiplication_reduction_charge_matches_general_arithmetic_charge() {
         arinsal_etf::OwnedTerm::Int(0),
         arinsal_etf::OwnedTerm::Int(1),
         arinsal_etf::OwnedTerm::Int(2),
-        arinsal_etf::OwnedTerm::BigInt(BigInt::from(1_u8) << 200usize),
-        arinsal_etf::OwnedTerm::BigInt(-(BigInt::from(1_u8) << 130usize)),
+        owned_integer(false, &words_pow2(200)),
+        owned_integer(true, &words_pow2(130)),
     ];
     let mut heap = VecHeap::new();
     let terms = values

@@ -1240,7 +1240,7 @@ impl CATree {
         // erts seeds with the base node that was just unlocked; this pass picks the node
         // from the random value itself, so the table address seeds it.
         let random =
-            arinsal_term::erts_sched_local_random(std::ptr::from_ref(self) as usize as u64);
+            arinsal_sched::erts_sched_local_random(std::ptr::from_ref(self) as usize as u64);
         if random & LOCK_GRAVITY_PATTERN != 0 {
             return;
         }

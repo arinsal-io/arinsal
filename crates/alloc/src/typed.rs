@@ -25,7 +25,7 @@ impl std::fmt::Debug for ErtsAlcType {
 
 /// Name and serving allocator (index in `ALLOCATOR_NAMES`, mapped like erl_alloc.types) of each
 /// type, indexed by the type number.
-const ALC_TYPES: [(&str, u8); 33] = [
+const ALC_TYPES: [(&str, u8); 34] = [
     ("HEAP", 4),
     ("OLD_HEAP", 4),
     ("HEAP_FRAG", 4),
@@ -59,6 +59,7 @@ const ALC_TYPES: [(&str, u8); 33] = [
     ("BTM_YIELD_STATE", 1),
     ("DIST_TABLE", 2),
     ("DIST_ENTRY", 2),
+    ("SAVED_ESTACK", 1),
 ];
 
 impl ErtsAlcType {
@@ -128,6 +129,8 @@ impl ErtsAlcType {
     pub const DIST_TABLE: Self = Self(31);
     /// Distribution entries (`ERTS_ALC_T_DIST_ENTRY`).
     pub const DIST_ENTRY: Self = Self(32);
+    /// Saved ESTACK/WSTACK arrays which can outlive the scheduler slice (`ERTS_ALC_T_SAVED_ESTACK`).
+    pub const SAVED_ESTACK: Self = Self(33);
 
     /// Name generated from `erl_alloc.types`.
     pub const fn name(self) -> &'static str {
@@ -1867,6 +1870,38 @@ pub fn estack_free(block: std::ptr::NonNull<u8>, bytes: usize) {
     let (instance, id, _) = crate::alloc_util::used_block_from_payload(block.as_ptr() as usize);
     let handle = InstanceAllocation::from_parts(instance, id, bytes);
     if let Ok(allocators) = allocator_for(ErtsAlcType::TMP) {
+        let _ = allocators.free_at(crate::instances::thread_alloc_ix(), handle);
+    }
+}
+
+/// `erts_alloc(ERTS_ALC_T_SAVED_ESTACK, bytes)`: an ESTACK saved across a process yield.
+// Port of erts/emulator/beam/global.h (ESTACK_CHANGE_ALLOCATOR / ESTACK_SAVE), OTP-29.1.1.
+pub fn saved_estack_alloc(bytes: usize) -> Result<std::ptr::NonNull<u8>, AllocError> {
+    let allocators = allocator_for(ErtsAlcType::SAVED_ESTACK)?;
+    let base = allocators.alloc_thr_spec(crate::instances::thread_alloc_ix(), bytes)?;
+    std::ptr::NonNull::new(base.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
+}
+
+/// `erts_realloc(ERTS_ALC_T_SAVED_ESTACK, ...)` of a saved stack block.
+// Port of erts/emulator/beam/utils.c (erl_grow_estack), OTP-29.1.1.
+pub fn saved_estack_realloc(
+    block: std::ptr::NonNull<u8>,
+    old_bytes: usize,
+    new_bytes: usize,
+) -> Result<std::ptr::NonNull<u8>, AllocError> {
+    let allocators = allocator_for(ErtsAlcType::SAVED_ESTACK)?;
+    let (instance, id, _) = crate::alloc_util::used_block_from_payload(block.as_ptr() as usize);
+    let handle = InstanceAllocation::from_parts(instance, id, old_bytes);
+    let (_, base) = allocators.realloc_with_ptr(handle, new_bytes)?;
+    std::ptr::NonNull::new(base.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
+}
+
+/// `DESTROY_SAVED_ESTACK`: release a stack block that outlived its defining scheduler slice.
+// Port of erts/emulator/beam/global.h (DESTROY_SAVED_ESTACK), OTP-29.1.1.
+pub fn saved_estack_free(block: std::ptr::NonNull<u8>, bytes: usize) {
+    let (instance, id, _) = crate::alloc_util::used_block_from_payload(block.as_ptr() as usize);
+    let handle = InstanceAllocation::from_parts(instance, id, bytes);
+    if let Ok(allocators) = allocator_for(ErtsAlcType::SAVED_ESTACK) {
         let _ = allocators.free_at(crate::instances::thread_alloc_ix(), handle);
     }
 }

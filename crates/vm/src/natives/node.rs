@@ -292,7 +292,10 @@ fn nodes(process: &mut Process, types: Term, options: Option<Term>) -> Result<Te
                     crate::atom_cache::put(value),
                 ));
             }
-            let info = builder.flatmap_from_pairs(&pairs).map_err(|_| badarg())?;
+            let mut random = || arinsal_sched::erts_sched_local_random(0);
+            let info = builder
+                .flatmap_from_pairs_with_random(&pairs, &mut random)
+                .map_err(|_| badarg())?;
             result.push(builder.tuple(&[node, info]).map_err(|_| badarg())?);
         }
         builder.list_from_iter(result).map_err(|_| badarg())

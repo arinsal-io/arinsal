@@ -3,7 +3,7 @@
 use crate::alloc_util::{
     AllocError, AllocUtil, AllocUtilOptions, Allocation, AllocatorInfo, BLOCK_HEADER,
     CRR_ALCTR_FLG_IN_POOL, CarrierPool, CarrierPoolStats, CarrierTransfer, Strategy,
-    get_used_allctr, set_dyn_sbct,
+    get_used_allctr,
 };
 use crate::ddq::{DdHead, DdStatus, DdTail, node_info};
 use crate::raw::WordView;
@@ -234,14 +234,8 @@ const NOT_FIX: usize = (1 << FIX_INFO_SHIFT) - 1;
 /// How long a requester waits for its owner before it asks the owner again.
 const OWNER_WAIT_SLICE: Duration = Duration::from_micros(200);
 
-/// What other threads may read or write about an instance without taking it.
-///
-/// The counters are single-writer mirrors the owner refreshes whenever it releases the instance,
-/// like the size words erts reads in `erts_alcu_foreign_size` (erl_alloc_util.c, OTP-29.1.1); the
-/// threshold is the `sbc_threshold` word `erts_alloc_set_dyn_param` writes.
+/// Requests other threads queued for an allocator instance.
 struct Shared {
-    sbct: Arc<AtomicUsize>,
-    strategy: Strategy,
     /// Requests other threads queued for the owner (erts `misc_aux_work` jobs), and their count
     /// so the owner tests for work without taking the lock.
     requests: Mutex<std::collections::VecDeque<OwnerRequest>>,
@@ -269,11 +263,9 @@ struct OwnerCell(UnsafeCell<Instance>);
 #[allow(unsafe_code)]
 unsafe impl Sync for OwnerCell {}
 
-/// An instance with its lock, and the instance's current block size words for readers on other
-/// threads.
+/// An allocator instance with its owner lock.
 #[repr(C, align(128))]
 struct Slot {
-    blocks_size: Arc<[AtomicUsize; 2]>,
     lock: parking_lot::Mutex<()>,
     state: OwnerCell,
 }
@@ -450,16 +442,8 @@ impl ThreadSpecificAllocators {
                 allocator
             })
             .collect();
-        let shared = allocators
-            .iter()
-            .enumerate()
-            .map(|(instance, allocator)| Shared {
-                sbct: allocator.sbct_cell(),
-                strategy: if thread_specific && instance == 0 {
-                    global_strategy
-                } else {
-                    strategy
-                },
+        let shared = (0..count)
+            .map(|_| Shared {
                 requests: Mutex::new(std::collections::VecDeque::new()),
                 request_count: AtomicUsize::new(0),
                 work_scheduled: AtomicBool::new(false),
@@ -482,7 +466,6 @@ impl ThreadSpecificAllocators {
                 .into_iter()
                 .enumerate()
                 .map(|(instance, allocator)| Slot {
-                    blocks_size: allocator.blocks_size_cell(),
                     lock: parking_lot::Mutex::new(()),
                     state: OwnerCell(UnsafeCell::new(Instance {
                         ix: instance,
@@ -716,12 +699,14 @@ impl ThreadSpecificAllocators {
 
     /// Applies a dynamic `sbct` to every instance; true if any instance accepted it.
     ///
-    /// Port of `erts_alloc_set_dyn_param` in erl_alloc.c, OTP-29.1.1: the calling thread writes the
-    /// threshold word of every instance, no instance is locked and no owner is asked.
+    /// Port of `erts_alloc_set_dyn_param` in erl_alloc.c and `erts_alcu_try_set_dyn_param` in
+    /// erl_alloc_util.c, OTP-29.1.1: update each instance's threshold under its lock or owner.
     pub fn try_set_dyn_sbct(&self, value: usize) -> bool {
         let mut ok = false;
-        for shared in &self.shared {
-            ok |= set_dyn_sbct(shared.strategy, &shared.sbct, value);
+        for instance in 0..self.instances.len() {
+            ok |= self.on_owner(instance, move |_, state| {
+                state.allocator.try_set_dyn_sbct(value)
+            });
         }
         ok
     }
@@ -1151,18 +1136,14 @@ impl ThreadSpecificAllocators {
 
     /// Current size of allocated blocks across this allocator's instances.
     ///
-    /// Port of `erts_alcu_foreign_size` (erl_alloc_util.c, OTP-29.1.1), which reads the size
-    /// counters of another thread's instance without a lock.
+    /// Port of `erts_alcu_foreign_size` (erl_alloc_util.c, OTP-29.1.1): foreign readers take the
+    /// thread-safe instance lock or obtain the value through the instance owner.
     // Port of erts/emulator/beam/erl_alloc_util.c:5952 (erts_alcu_current_size), OTP-29.1.1.
     pub(crate) fn current_blocks_size(&self) -> usize {
         self.instances
             .iter()
-            .map(|slot| {
-                slot.blocks_size
-                    .iter()
-                    .map(|size| size.load(Ordering::Relaxed))
-                    .sum::<usize>()
-            })
+            .enumerate()
+            .map(|(instance, _)| self.on_owner(instance, |_, state| state.allocator.blocks_size()))
             .sum()
     }
 
@@ -2315,18 +2296,26 @@ mod tests {
     }
 
     #[test]
-    fn blocks_size_and_dyn_sbct_do_not_lock_instances() {
+    fn block_stats_and_dyn_sbct_follow_instance_ownership() {
         let allocators = four_instances();
         let live = allocators.alloc(1000).unwrap();
         let held = allocators.lock_instance(0);
         let worker_allocators = Arc::clone(&allocators);
-        let result = within(Duration::from_secs(2), move || {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
             let size = worker_allocators.current_blocks_size();
             let accepted = worker_allocators.try_set_dyn_sbct(8192);
-            (size, accepted)
+            result_tx.send((size, accepted)).unwrap();
         });
+        started_rx.recv().unwrap();
+        assert!(result_rx.recv_timeout(Duration::from_millis(20)).is_err());
         drop(held);
-        let (size, accepted) = result.expect("gathering waited for an instance lock");
+        let (size, accepted) = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("instance owner did not finish the stats and threshold operations");
+        worker.join().unwrap();
         assert!(size >= 1000, "blocks size {size}");
         assert!(accepted);
         allocators.free(live).unwrap();

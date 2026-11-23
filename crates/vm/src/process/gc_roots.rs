@@ -392,9 +392,8 @@ impl Process {
         if !arinsal_term::validate::active() {
             return;
         }
-        arinsal_term::validate::set_context(when);
         let roots: Vec<Term> = self.x[..live.min(self.x.len())].to_vec();
-        arinsal_term::validate::check_roots_if_active(&self.heap, &roots, &[]);
+        arinsal_term::validate::check_roots_if_active(&self.heap, &roots, &[], when);
     }
 
     #[cfg(not(debug_assertions))]

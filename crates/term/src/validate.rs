@@ -2,11 +2,9 @@
 //!
 //! Release builds omit every call unless the `validate-terms` feature is on.
 //! Debug builds consult `ARINSAL_VALIDATE=1` once and otherwise return
-//! immediately. Callers publish a phase label through [`set_context`]
-//! before they read a term.
+//! immediately. Validation errors receive their phase label from the caller.
 
 use crate::{ProcessHeap, Term};
-use std::cell::RefCell;
 use std::sync::Mutex;
 #[cfg(debug_assertions)]
 use std::sync::OnceLock;
@@ -17,10 +15,6 @@ struct Range {
 }
 
 static STABLE: Mutex<Vec<Range>> = Mutex::new(Vec::new());
-
-thread_local! {
-    static CONTEXT: RefCell<String> = const { RefCell::new(String::new()) };
-}
 
 /// Whether heap reads should check pointer terms.
 #[inline(always)]
@@ -70,32 +64,6 @@ fn gc_verify_active() -> bool {
 #[cfg(not(debug_assertions))]
 fn tracking() -> bool {
     cfg!(test) || active()
-}
-
-/// Remember `M:F/A opcode` for the next failing check on this thread.
-pub fn set_context(context: &str) {
-    CONTEXT.with(|slot| {
-        let mut text = slot.borrow_mut();
-        text.clear();
-        text.push_str(context);
-    });
-}
-
-fn context_label(suffix: &str) -> String {
-    CONTEXT.with(|slot| {
-        let text = slot.borrow();
-        if text.is_empty() {
-            if suffix.is_empty() {
-                "unknown".to_owned()
-            } else {
-                suffix.to_owned()
-            }
-        } else if suffix.is_empty() {
-            text.clone()
-        } else {
-            format!("{text} {suffix}")
-        }
-    })
 }
 
 /// Record a live `VecHeap` chunk. Literal areas, persistent terms, and the
@@ -224,14 +192,14 @@ pub(crate) fn check_term(heap: &ProcessHeap, term: Term, context: &str) {
 
 /// Check one term load. Immediates and an inactive checker return.
 #[inline(always)]
-pub fn check_if_active(heap: &ProcessHeap, term: Term) {
+pub fn check_if_active(heap: &ProcessHeap, term: Term, context: &str) {
     if !active() || !term.is_pointer() {
         return;
     }
     if accepted(heap, term) {
         return;
     }
-    fail(heap, term, &context_label(""));
+    fail(heap, term, context);
 }
 
 /// Check every pointer reachable through cons cells and tuples of `term` (debug builds with
@@ -277,19 +245,18 @@ pub fn check_deep_if_active(heap: &ProcessHeap, term: Term, context: &str) {
 
 /// Check every root the collector just rewrote, including the live stack.
 #[inline]
-pub fn check_roots_if_active(heap: &ProcessHeap, roots: &[Term], extra: &[Term]) {
+pub fn check_roots_if_active(heap: &ProcessHeap, roots: &[Term], extra: &[Term], context: &str) {
     if !active() {
         return;
     }
-    let context = context_label("after GC");
     for (index, term) in roots.iter().copied().enumerate() {
         if !accepted(heap, term) {
-            fail(heap, term, &format!("{context} root[{index}]"));
+            fail(heap, term, &format!("{context} after GC root[{index}]"));
         }
     }
     for (index, term) in extra.iter().copied().enumerate() {
         if !accepted(heap, term) {
-            fail(heap, term, &format!("{context} extra[{index}]"));
+            fail(heap, term, &format!("{context} after GC extra[{index}]"));
         }
     }
     for index in 0..heap.stack_words() {
@@ -299,7 +266,7 @@ pub fn check_roots_if_active(heap: &ProcessHeap, roots: &[Term], extra: &[Term])
         // SAFETY: `stack_words` counts the live suffix; the collector initialized it.
         let term = Term(unsafe { *word.get() });
         if !accepted(heap, term) {
-            fail(heap, term, &format!("{context} stack[{index}]"));
+            fail(heap, term, &format!("{context} after GC stack[{index}]"));
         }
     }
 }
@@ -311,15 +278,14 @@ pub(crate) fn verify_roots_after_collection(heap: &ProcessHeap, roots: &[Term], 
     if !gc_verify_active() {
         return;
     }
-    let context = context_label("after GC");
     for (index, term) in roots.iter().copied().enumerate() {
         if !accepted(heap, term) {
-            fail(heap, term, &format!("{context} root[{index}]"));
+            fail(heap, term, &format!("after GC root[{index}]"));
         }
     }
     for (index, term) in extra.iter().copied().enumerate() {
         if !accepted(heap, term) {
-            fail(heap, term, &format!("{context} extra[{index}]"));
+            fail(heap, term, &format!("after GC extra[{index}]"));
         }
     }
     for index in 0..heap.stack_words() {
@@ -327,7 +293,7 @@ pub(crate) fn verify_roots_after_collection(heap: &ProcessHeap, roots: &[Term], 
             continue;
         };
         if !accepted(heap, term) {
-            fail(heap, term, &format!("{context} stack[{index}]"));
+            fail(heap, term, &format!("after GC stack[{index}]"));
         }
     }
 }
@@ -532,7 +498,7 @@ mod tests {
             return;
         }
         let heap = ProcessHeap::new();
-        super::check_if_active(&heap, Term(0x1002));
+        super::check_if_active(&heap, Term(0x1002), "test");
     }
 
     #[cfg(target_os = "macos")]

@@ -12,9 +12,6 @@ workspace = true
 [dependencies]
 arinsal-etf.workspace = true
 arinsal-term.workspace = true
-num-bigint.workspace = true
-num-traits.workspace = true
-num-integer.workspace = true
 
 [dev-dependencies]
 arinsal-term-test-symbols = { path = "../term_test_symbols" }

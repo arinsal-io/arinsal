@@ -742,31 +742,22 @@ fn pair<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str, value: Term) -> Result<T
 
 /// `fun_info/2`: `{What, Value}` for one item of a fun.
 // Port of erts/emulator/beam/erl_bif_info.c (fun_info_2), OTP-29.1.1.
-pub(crate) extern "C" fn fun_info_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn fun_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let [fun, what] = crate::bif_table::bif_args::<2>(reg);
-    // `is_not_any_fun(fun)`.
-    let Some(view) = arinsal_term::raw::fun_view(fun) else {
+    if crate::natives::raw::is_not_any_fun(fun) {
         return crate::natives::bif::bif_badarg(c_p);
-    };
+    }
+    let funp = crate::natives::raw::fun_val(fun);
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let result = fun_info_value(process, fun, &view, what).and_then(|value| match value {
-        Some(value) => Ok(process.heap.halloc_tuple2(what, value)),
-        None => Err(badarg()),
-    });
-    bif_ret(c_p, i, result)
-}
-
-/// The value `fun_info_2` pairs with `key`, or `None` for an unknown key (`BIF_ERROR`).
-// Port of erts/emulator/beam/erl_bif_info.c (fun_info_2: the `switch (what)`), OTP-29.1.1.
-fn fun_info_value(
-    process: &mut Process,
-    fun: Term,
-    view: &arinsal_term::FunRef<'_>,
-    key: Term,
-) -> Result<Option<Term>, VmError> {
-    use arinsal_term::FunRef;
+    let local = crate::natives::raw::is_local_fun(funp);
+    let local_entry = local.then(|| crate::natives::raw::local_fun_entry(funp));
+    let mfa = if let Some(entry) = local_entry {
+        crate::erl_fun::erts_get_fun_mfa(entry)
+    } else {
+        Some(&crate::natives::raw::export_fun_entry(funp).info.mfa)
+    };
     const KEY_TYPE: Term = Term::atom(atoms::TYPE);
     const KEY_PID: Term = Term::atom(atoms::PID);
     const KEY_MODULE: Term = Term::atom(atoms::MODULE);
@@ -778,108 +769,122 @@ fn fun_info_value(
     const KEY_REFC: Term = Term::atom(atoms::REFC);
     const KEY_ARITY: Term = Term::atom(atoms::ARITY);
     const KEY_NAME: Term = Term::atom(atoms::NAME);
-    // erts_get_fun_mfa(fe, erts_active_code_ix()) for a local fun, the export's MFA otherwise;
-    // NULL for an unloaded local fun.
-    let (module, name) = match view {
-        FunRef::Local { entry, .. } => (
-            entry.module,
-            crate::erl_fun::erts_get_fun_mfa(entry)
-                .map(|mfa| crate::native_hooks::from_raw(mfa.function)),
-        ),
-        FunRef::Export { entry } => (entry.module(), Some(Term::atom(entry.function()))),
-    };
-    let local = matches!(view, FunRef::Local { .. });
     let undefined = Term::atom(atoms::UNDEFINED);
-    let small = |value: i64| Term::small(value).ok_or_else(system_limit);
-    let value = match key {
+    let value = match what {
         KEY_TYPE => Term::atom(if local { atoms::LOCAL } else { atoms::EXTERNAL }),
-        // erts_init_process_id for a local fun: set by erl_first_process_otp before any
-        // process runs.
-        KEY_PID => match view {
-            FunRef::Local { .. } => process
-                .runtime
-                .and_then(|runtime| runtime.init_process_id.get().copied())
-                .and_then(|pid| pid.to_term())
-                .expect("erts_init_process_id is set before any process runs"),
-            FunRef::Export { .. } => undefined,
-        },
-        KEY_MODULE => Term::atom(module),
-        KEY_NEW_INDEX => match view {
-            FunRef::Local { entry, .. } => small(i64::from(entry.index))?,
-            FunRef::Export { .. } => undefined,
-        },
-        KEY_NEW_UNIQ => match view {
-            FunRef::Local { entry, .. } => {
-                let mut heap =
-                    HeapReservation::new(&mut process.heap, 0).map_err(|_| system_limit())?;
-                TermBuilder::new(&mut heap)
-                    .binary(&entry.uniq)
-                    .map_err(|_| system_limit())?
-            }
-            FunRef::Export { .. } => undefined,
-        },
-        KEY_INDEX => match view {
-            FunRef::Local { entry, .. } => small(i64::from(entry.old_index))?,
-            FunRef::Export { .. } => undefined,
-        },
-        KEY_UNIQ => match view {
-            FunRef::Local { entry, .. } => small(i64::from(entry.old_uniq))?,
-            FunRef::Export { .. } => undefined,
-        },
-        KEY_ENV => match view {
-            FunRef::Local { free_vars, .. } => {
-                let mut heap =
-                    HeapReservation::new(&mut process.heap, 0).map_err(|_| system_limit())?;
-                let mut list = Term::NIL;
-                for &word in free_vars.iter().rev() {
-                    list = TermBuilder::new(&mut heap)
-                        .cons(crate::native_hooks::from_raw(word), list)
-                        .map_err(|_| system_limit())?;
+        // erts_init_process_id is set by erl_first_process_otp before any process runs.
+        KEY_PID => {
+            let value = if local {
+                process
+                    .runtime
+                    .and_then(|runtime| runtime.init_process_id.get().copied())
+                    .and_then(|pid| pid.to_term())
+                    .expect("erts_init_process_id is set before any process runs")
+            } else {
+                undefined
+            };
+            return process.heap.halloc_tuple2(what, value).tagged_word();
+        }
+        KEY_MODULE => {
+            let module = if let Some(entry) = local_entry {
+                if let Some(mfa) = mfa {
+                    crate::native_hooks::from_raw(mfa.module).as_atom().unwrap()
+                } else {
+                    entry.module
                 }
-                list
+            } else {
+                crate::natives::raw::export_fun_entry(funp).module()
+            };
+            Term::atom(module)
+        }
+        KEY_NEW_INDEX => match local_entry {
+            Some(entry) => Term::small(i64::from(entry.index)).unwrap(),
+            None => undefined,
+        },
+        KEY_NEW_UNIQ => {
+            let value = if let Some(entry) = local_entry {
+                TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+                    .binary(&entry.uniq)
+                    .expect("HAlloc")
+            } else {
+                undefined
+            };
+            return process.heap.halloc_tuple2(what, value).tagged_word();
+        }
+        KEY_INDEX => match local_entry {
+            Some(entry) => Term::small(i64::from(entry.old_index)).unwrap(),
+            None => undefined,
+        },
+        KEY_UNIQ => match local_entry {
+            Some(entry) => Term::small(i64::from(entry.old_uniq)).unwrap(),
+            None => undefined,
+        },
+        KEY_ENV => {
+            let num_free = if local {
+                crate::natives::raw::fun_num_free(funp)
+            } else {
+                0
+            };
+            let hp = process.heap.alloc_halloc(3 + 2 * num_free);
+            let mut list = Term::NIL;
+            for index in (0..num_free).rev() {
+                list = arinsal_term::cons_at(
+                    hp.wrapping_add(index * 2),
+                    crate::natives::raw::fun_env_at(funp, index),
+                    list,
+                );
             }
-            FunRef::Export { .. } => Term::NIL,
+            return arinsal_term::tuple2_at(hp.wrapping_add(2 * num_free), what, list)
+                .tagged_word();
+        }
+        KEY_REFC => {
+            if local {
+                Term::small(1).unwrap()
+            } else {
+                undefined
+            }
+        }
+        KEY_ARITY => Term::small(i64::from(crate::natives::raw::fun_arity_from(funp))).unwrap(),
+        KEY_NAME => match mfa {
+            Some(mfa) => crate::native_hooks::from_raw(mfa.function),
+            None => Term::NIL,
         },
-        KEY_REFC => match view {
-            FunRef::Local { .. } => small(1)?,
-            FunRef::Export { .. } => undefined,
-        },
-        KEY_ARITY => small(i64::from(fun.fun_arity().unwrap_or(0)))?,
-        // Name must be `[]` for unloaded funs.
-        KEY_NAME => name.unwrap_or(Term::NIL),
-        _ => return Ok(None),
+        _ => return crate::natives::bif::bif_badarg(c_p),
     };
-    Ok(Some(value))
+    crate::native_hooks::raw(process.heap.halloc_tuple2(what, value))
 }
 
 /// `fun_info_mfa/1`: `{Module, Function, Arity}` of a fun.
 // Port of erts/emulator/beam/erl_bif_info.c (fun_info_mfa_1), OTP-29.1.1.
-pub(crate) extern "C" fn fun_info_mfa_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    use arinsal_term::FunRef;
+pub(crate) extern "C" fn fun_info_mfa_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let [fun] = crate::bif_table::bif_args::<1>(reg);
-    let Some(view) = arinsal_term::raw::fun_view(fun) else {
+    if crate::natives::raw::is_not_any_fun(fun) {
         return crate::natives::bif::bif_badarg(c_p);
-    };
+    }
+    let funp = crate::natives::raw::fun_val(fun);
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let (module, name) = match view {
-        // An unloaded fun reports its module and `[]` as its name.
-        FunRef::Local { entry, .. } => (
-            entry.module,
-            crate::erl_fun::erts_get_fun_mfa(entry)
-                .map_or(Term::NIL, |mfa| crate::native_hooks::from_raw(mfa.function)),
-        ),
-        FunRef::Export { entry } => (entry.module(), Term::atom(entry.function())),
+    let hp = process.heap.alloc_halloc(4);
+    let (module, name) = if crate::natives::raw::is_local_fun(funp) {
+        let entry = crate::natives::raw::local_fun_entry(funp);
+        match crate::erl_fun::erts_get_fun_mfa(entry) {
+            // An unloaded fun reports its module and `[]` as its name.
+            Some(mfa) => (
+                crate::native_hooks::from_raw(mfa.module),
+                crate::native_hooks::from_raw(mfa.function),
+            ),
+            None => (Term::atom(entry.module), Term::NIL),
+        }
+    } else {
+        let mfa = &crate::natives::raw::export_fun_entry(funp).info.mfa;
+        (
+            crate::native_hooks::from_raw(mfa.module),
+            crate::native_hooks::from_raw(mfa.function),
+        )
     };
-    let result = Term::small(i64::from(fun.fun_arity().unwrap_or(0)))
-        .ok_or_else(system_limit)
-        .and_then(|arity| {
-            let mut heap =
-                HeapReservation::new(&mut process.heap, 0).map_err(|_| system_limit())?;
-            tuple(&mut heap, &[Term::atom(module), name, arity])
-        });
-    bif_ret(c_p, i, result)
+    let arity = Term::small(i64::from(crate::natives::raw::fun_arity_from(funp))).unwrap();
+    crate::native_hooks::raw(arinsal_term::tuple3_at(hp, module, name, arity))
 }
 
 /// `process_info/1`: `process_info_bif` with `pi_1_keys_list`.

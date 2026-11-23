@@ -471,9 +471,20 @@ pub fn hashmap_from_unsorted_array<H: HeapAlloc + ?Sized>(
     reject_dupkeys: bool,
     heap: &mut H,
 ) -> Result<Option<Term>, TermError> {
+    let mut random = || crate::erts_sched_local_random_no_scheduler(0);
+    hashmap_from_unsorted_array_with_random(hxns, reject_dupkeys, heap, &mut random)
+}
+
+/// [`hashmap_from_unsorted_array`] with the scheduler random source of the calling erts path.
+pub fn hashmap_from_unsorted_array_with_random<H: HeapAlloc + ?Sized>(
+    hxns: &mut [HxNode],
+    reject_dupkeys: bool,
+    heap: &mut H,
+    random: &mut impl FnMut() -> u32,
+) -> Result<Option<Term>, TermError> {
     let n = hxns.len();
     assert!(n > 0);
-    crate::hamt_yield::qsort_nodes(hxns, false);
+    crate::hamt_yield::qsort_nodes(hxns, false, random);
     let mut ix = 0;
     let mut cx = 0;
     while ix < n - 1 {
@@ -482,7 +493,7 @@ pub fn hashmap_from_unsorted_array<H: HeapAlloc + ?Sized>(
             while jx < n && hxns[ix].hx == hxns[jx].hx {
                 jx += 1;
             }
-            crate::hamt_yield::qsort_nodes(&mut hxns[ix..jx], true);
+            crate::hamt_yield::qsort_nodes(&mut hxns[ix..jx], true, random);
             while ix < jx {
                 let mut lx = ix;
                 loop {
@@ -712,13 +723,26 @@ pub fn hashmap_from_ks_and_vs_extra<H: HeapAlloc + ?Sized>(
     reject_dupkeys: bool,
     heap: &mut H,
 ) -> Result<Option<Term>, TermError> {
+    let mut random = || crate::erts_sched_local_random_no_scheduler(0);
+    hashmap_from_ks_and_vs_extra_with_random(ks, vs, extra, reject_dupkeys, heap, &mut random)
+}
+
+/// [`hashmap_from_ks_and_vs_extra`] with the scheduler random source of the calling erts path.
+pub fn hashmap_from_ks_and_vs_extra_with_random<H: HeapAlloc + ?Sized>(
+    ks: &[Term],
+    vs: &[Term],
+    extra: Option<(Term, Term)>,
+    reject_dupkeys: bool,
+    heap: &mut H,
+    random: &mut impl FnMut() -> u32,
+) -> Result<Option<Term>, TermError> {
     debug_assert_eq!(ks.len(), vs.len());
     let pairs = ks.iter().copied().zip(vs.iter().copied()).chain(extra);
     let mut hxns = hashmap_leaves(
         ExactPairs(pairs, ks.len() + usize::from(extra.is_some())),
         heap,
     )?;
-    hashmap_from_unsorted_array(&mut hxns, reject_dupkeys, heap)
+    hashmap_from_unsorted_array_with_random(&mut hxns, reject_dupkeys, heap, random)
 }
 
 /// `erts_hashmap_from_ks_and_vs`: later duplicates win.
@@ -730,6 +754,19 @@ pub fn hashmap_from_ks_and_vs<H: HeapAlloc + ?Sized>(
     heap: &mut H,
 ) -> Result<Term, TermError> {
     Ok(hashmap_from_ks_and_vs_extra(ks, vs, None, false, heap)?.expect("duplicates accepted"))
+}
+
+/// [`hashmap_from_ks_and_vs`] with the scheduler random source of the calling erts path.
+pub fn hashmap_from_ks_and_vs_with_random<H: HeapAlloc + ?Sized>(
+    ks: &[Term],
+    vs: &[Term],
+    heap: &mut H,
+    random: &mut impl FnMut() -> u32,
+) -> Result<Term, TermError> {
+    Ok(
+        hashmap_from_ks_and_vs_extra_with_random(ks, vs, None, false, heap, random)?
+            .expect("duplicates accepted"),
+    )
 }
 
 struct ExactPairs<I>(I, usize);
@@ -752,6 +789,19 @@ pub fn build_hamt_from_unique<H: HeapAlloc + ?Sized>(
     entries: &[(Term, Term)],
     heap: &mut H,
 ) -> Result<Term, TermError> {
+    let mut random = || crate::erts_sched_local_random_no_scheduler(0);
+    build_hamt_from_unique_with_random(entries, heap, &mut random)
+}
+
+/// [`build_hamt_from_unique`] with the scheduler random source of the calling erts path.
+pub fn build_hamt_from_unique_with_random<H: HeapAlloc + ?Sized>(
+    entries: &[(Term, Term)],
+    heap: &mut H,
+    random: &mut impl FnMut() -> u32,
+) -> Result<Term, TermError> {
     let mut hxns = hashmap_leaves(entries.iter().copied(), heap)?;
-    Ok(hashmap_from_unsorted_array(&mut hxns, false, heap)?.expect("duplicates accepted"))
+    Ok(
+        hashmap_from_unsorted_array_with_random(&mut hxns, false, heap, random)?
+            .expect("duplicates accepted"),
+    )
 }

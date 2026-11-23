@@ -13,7 +13,6 @@ use crate::hamt::{
 };
 use crate::{HeapAlloc, HeapBlockBuilder, Term, TermBuilder, TermError, TermKind};
 use smallvec::{SmallVec, smallvec};
-use std::cell::Cell;
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -44,23 +43,15 @@ fn pay_debt(reds: &mut i64, debt: &mut i64) -> bool {
     owed > 0 && consume(reds, debt, owed)
 }
 
-thread_local! {
-    /// `esdp->rand_state`: per-scheduler counter hashed by `erts_sched_local_random`.
-    static RAND_STATE: Cell<Option<u64>> = const { Cell::new(None) };
-}
-
 static NOSCHED_RANDOM_STATE: AtomicU64 = AtomicU64::new(0);
 
-/// Initialize the term builder's `esdp->rand_state` from its owning scheduler data address.
-///
-/// Port of erts/emulator/beam/erl_process.c:6083 (init_scheduler_data), OTP-29.1.1.
-pub fn initialize_scheduler_random(scheduler_data: *const ()) {
-    let address = scheduler_data as usize as u64;
-    RAND_STATE.with(|state| state.set(Some(address.wrapping_add(address << 32))));
+/// The no-scheduler branch of `erts_sched_local_random`.
+// Port of erts/emulator/beam/erl_process.c (erts_sched_local_random_nosched_state) and
+// erl_process.h:3054 (erts_sched_local_random), OTP-29.1.1.
+pub fn erts_sched_local_random_no_scheduler(additional_seed: u64) -> u32 {
+    let state = NOSCHED_RANDOM_STATE.fetch_add(1, AtomicOrdering::Relaxed);
+    random_hash_64_to_32(state.wrapping_add(additional_seed))
 }
-
-// Port of HALLOC_EXTRA in erts/emulator/beam/erl_map.c:112, OTP-29.1.1.
-const HALLOC_EXTRA: usize = 200;
 
 // Port of erts/emulator/beam/erl_process.h:3038 (erts_sched_local_random_hash_64_to_32_shift),
 // OTP-29.1.1.
@@ -74,21 +65,8 @@ fn random_hash_64_to_32(mut key: u64) -> u32 {
     key as u32
 }
 
-/// `erts_sched_local_random(additional_seed)`: hash of the calling scheduler's
-/// `esdp->rand_state`, advanced by one, or of a shared counter on a thread that is no
-/// scheduler.
-// Port of erts/emulator/beam/erl_process.h:3054 (erts_sched_local_random), OTP-29.1.1.
-pub fn erts_sched_local_random(additional_seed: u64) -> u32 {
-    let value = RAND_STATE.with(|state| match state.get() {
-        Some(value) => {
-            state.set(Some(value.wrapping_add(1)));
-            Some(value)
-        }
-        None => None,
-    });
-    let value = value.unwrap_or_else(|| NOSCHED_RANDOM_STATE.fetch_add(1, AtomicOrdering::Relaxed));
-    random_hash_64_to_32(value.wrapping_add(additional_seed))
-}
+// Port of HALLOC_EXTRA in erts/emulator/beam/erl_map.c:112, OTP-29.1.1.
+const HALLOC_EXTRA: usize = 200;
 
 /// Which `erts_qsort` comparison a sort uses.
 #[derive(Clone, Copy)]
@@ -169,13 +147,9 @@ struct Qsort {
 }
 
 impl Qsort {
-    fn new(kind: SortKey, n: usize) -> Self {
+    fn new(kind: SortKey, n: usize, random: &mut impl FnMut() -> u32) -> Self {
         // utils.c:3687: the improved seed is only worth its cost for big arrays.
-        let seed = if n > 128 {
-            erts_sched_local_random(0)
-        } else {
-            1
-        };
+        let seed = if n > 128 { random() } else { 1 };
         Self {
             compare: match kind {
                 SortKey::Hash => node_cmp_hash,
@@ -356,7 +330,7 @@ impl Qsort {
 /// Sort HAMT records with `erts_qsort` outside a yielding BIF body.
 ///
 /// Port of erts/emulator/beam/utils.c:3685-3689 (erts_qsort), OTP-29.1.1.
-pub(crate) fn qsort_nodes(nodes: &mut [HxNode], key_order: bool) {
+pub(crate) fn qsort_nodes(nodes: &mut [HxNode], key_order: bool, random: &mut impl FnMut() -> u32) {
     if nodes.len() < 2 {
         return;
     }
@@ -365,11 +339,7 @@ pub(crate) fn qsort_nodes(nodes: &mut [HxNode], key_order: bool) {
     } else {
         node_cmp_hash
     };
-    let seed = if nodes.len() > 128 {
-        erts_sched_local_random(0)
-    } else {
-        1
-    };
+    let seed = if nodes.len() > 128 { random() } else { 1 };
     qsort_helper(nodes, compare, seed);
 }
 
@@ -524,7 +494,12 @@ enum UnsortedOut {
 }
 
 impl Unsorted {
-    fn step(&mut self, hxns: &mut [HxNode], reds: &mut i64) -> UnsortedOut {
+    fn step(
+        &mut self,
+        hxns: &mut [HxNode],
+        reds: &mut i64,
+        random: &mut impl FnMut() -> u32,
+    ) -> UnsortedOut {
         let n = hxns.len();
         if pay_debt(reds, &mut self.debt) {
             return UnsortedOut::Yield;
@@ -534,7 +509,7 @@ impl Unsorted {
                 UnsortedPhase::Sort1 => {
                     let sort = self
                         .sort
-                        .get_or_insert_with(|| Qsort::new(SortKey::Hash, n));
+                        .get_or_insert_with(|| Qsort::new(SortKey::Hash, n, random));
                     if !sort.step(hxns, reds) {
                         return UnsortedOut::Yield;
                     }
@@ -613,7 +588,7 @@ impl Unsorted {
                     let (ix, jx) = (self.ix, self.jx);
                     let sort = self
                         .sort
-                        .get_or_insert_with(|| Qsort::new(SortKey::Key, jx - ix));
+                        .get_or_insert_with(|| Qsort::new(SortKey::Key, jx - ix, random));
                     if !sort.step(&mut hxns[ix..jx], reds) {
                         return UnsortedOut::Yield;
                     }
@@ -1592,10 +1567,11 @@ impl HashmapBuild {
         &mut self,
         reds: &mut i64,
         heap: &mut H,
+        random: &mut impl FnMut() -> u32,
     ) -> Result<Option<Term>, TermError> {
         loop {
             match &mut self.stage {
-                Stage::Unsorted(unsorted) => match unsorted.step(&mut self.hxns, reds) {
+                Stage::Unsorted(unsorted) => match unsorted.step(&mut self.hxns, reds, random) {
                     UnsortedOut::Yield => return Ok(None),
                     UnsortedOut::Unique(cx) if cx > 1 => {
                         self.hxns.truncate(cx);

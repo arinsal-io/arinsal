@@ -11,8 +11,9 @@
 use crate::natives::erl_iolist::charge;
 mod raw;
 use arinsal_term::ProcessHeapHandle;
+use arinsal_term::raw::estack::{ErtsEStack, ErtsSavedEStack};
 use arinsal_term::raw::{BinRef, Cons, UninitBitstring};
-use arinsal_term::{ConsHeapChain, EStack, Term, TermBuilder};
+use arinsal_term::{ConsHeapChain, Term, TermBuilder};
 
 /// `ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED`.
 pub(crate) const YIELDS_PER_RED: i64 = 8;
@@ -39,7 +40,7 @@ enum Stop {
 
 /// `ErtsIOListState`.
 pub(crate) struct IolistState {
-    pub(crate) estack: EStack<8>,
+    pub(crate) estack: ErtsSavedEStack<Term, 16>,
     pub(crate) obj: Term,
     /// In bits.
     pub(crate) size: usize,
@@ -51,7 +52,7 @@ impl IolistState {
     /// `ERTS_IOLIST_STATE_INITER`.
     pub(crate) fn new(obj: Term) -> Self {
         Self {
-            estack: EStack::new(),
+            estack: ErtsSavedEStack::new(),
             obj,
             size: 0,
             have_size: false,
@@ -169,15 +170,16 @@ pub(crate) fn generic_iolist_size<const UNIT: usize>(
     let mut yield_count = init;
     let mut obj = state.obj;
     let mut size = state.size;
-    let stack = &mut state.estack;
+    let mut default = [const { std::mem::MaybeUninit::uninit() }; 16];
+    let mut stack = ErtsEStack::restore(&mut default, &mut state.estack);
     let run: Result<(), Stop> = 'pass: {
         let mut resume = true;
         loop {
             if !resume {
-                match stack.pop() {
-                    Some(next) => obj = next,
-                    None => break,
+                if stack.is_empty() {
+                    break;
                 }
+                obj = stack.pop();
             }
             resume = false;
             while let Ok(cons) = Cons::try_from(obj) {
@@ -186,48 +188,54 @@ pub(crate) fn generic_iolist_size<const UNIT: usize>(
                     break 'pass Err(Stop::Yield);
                 }
                 let (head, tail) = cons.pair();
-                if as_byte(head).is_some() {
-                    match size.checked_add(8) {
-                        Some(sum) => size = sum,
-                        None => break 'pass Err(Stop::Overflow),
+                if arinsal_term::raw::is_byte(head) {
+                    if size > usize::MAX - 8 {
+                        break 'pass Err(Stop::Overflow);
                     }
+                    size += 8;
                     // A run of bytes stays in this loop: the next cell is the tail.
                     obj = tail;
                     continue;
-                } else if let Some((start, bits)) = bitstring_geometry(head) {
-                    if bits % UNIT != 0 {
+                } else {
+                    let (mut start, mut bits) = (0, 0);
+                    if arinsal_term::raw::get_bitstring(head, &mut start, &mut bits) {
+                        if bits % UNIT != 0 {
+                            break 'pass Err(Stop::Type);
+                        }
+                        if should_copy::<UNIT>(threshold, start, bits) {
+                            if size > usize::MAX - bits {
+                                break 'pass Err(Stop::Overflow);
+                            }
+                            size += bits;
+                        }
+                    } else if Cons::try_from(head).is_ok() {
+                        stack.push(tail);
+                        obj = head;
+                        continue;
+                    } else if head != Term::NIL {
                         break 'pass Err(Stop::Type);
                     }
-                    if should_copy::<UNIT>(threshold, start, bits) {
-                        match size.checked_add(bits) {
-                            Some(sum) => size = sum,
-                            None => break 'pass Err(Stop::Overflow),
-                        }
-                    }
-                } else if Cons::try_from(head).is_ok() {
-                    stack.push(tail);
-                    obj = head;
-                    continue;
-                } else if head != Term::NIL {
-                    break 'pass Err(Stop::Type);
                 }
                 obj = tail;
             }
             yield_count -= 1;
             if yield_count <= 0 {
                 break 'pass Err(Stop::Yield);
-            } else if let Some((start, bits)) = bitstring_geometry(obj) {
-                if bits % UNIT != 0 {
+            } else {
+                let (mut start, mut bits) = (0, 0);
+                if arinsal_term::raw::get_bitstring(obj, &mut start, &mut bits) {
+                    if bits % UNIT != 0 {
+                        break 'pass Err(Stop::Type);
+                    }
+                    if should_copy::<UNIT>(threshold, start, bits) {
+                        if size > usize::MAX - bits {
+                            break 'pass Err(Stop::Overflow);
+                        }
+                        size += bits;
+                    }
+                } else if obj != Term::NIL {
                     break 'pass Err(Stop::Type);
                 }
-                if should_copy::<UNIT>(threshold, start, bits) {
-                    match size.checked_add(bits) {
-                        Some(sum) => size = sum,
-                        None => break 'pass Err(Stop::Overflow),
-                    }
-                }
-            } else if obj != Term::NIL {
-                break 'pass Err(Stop::Type);
             }
         }
         Ok(())
@@ -236,23 +244,23 @@ pub(crate) fn generic_iolist_size<const UNIT: usize>(
         Ok(()) => {
             state.have_size = true;
             state.size = size;
-            state.estack = EStack::new();
             state.finish_reds(process, init, yield_count);
             IolistAction::Ok
         }
         Err(Stop::Type) => {
-            state.estack = EStack::new();
             state.finish_reds(process, init, yield_count);
             IolistAction::Type
         }
         Err(Stop::Overflow) => {
             state.size = size;
             state.obj = obj;
+            stack.save(&mut state.estack);
             state.finish_reds(process, init, yield_count);
             IolistAction::Overflow
         }
         Err(Stop::Yield) => {
             state.size = size;
+            stack.save(&mut state.estack);
             state.yield_pass(process, obj)
         }
     }

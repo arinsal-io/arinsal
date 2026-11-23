@@ -168,9 +168,13 @@ fn sigint_break_handler_matches_erts_without_tty() {
             } else {
                 arinsal_difftest::reference::erl().expect("erl")
             };
-            let child = command
+            let mut child = command
                 .args(flags)
-                .args(["-noshell", "-eval", "timer:sleep(5000), halt(3)."])
+                .args([
+                    "-noshell",
+                    "-eval",
+                    "io:format(\"ready~n\"), timer:sleep(5000), halt(3).",
+                ])
                 .env("ERL_AFLAGS", "")
                 .env("ERL_FLAGS", "")
                 .env("ERL_ZFLAGS", "")
@@ -179,7 +183,15 @@ fn sigint_break_handler_matches_erts_without_tty() {
                 .stderr(Stdio::piped())
                 .spawn()
                 .expect("spawn emulator");
-            std::thread::sleep(std::time::Duration::from_millis(2000));
+            // Signal only once the node has booted and installed (or not) its break handler; a
+            // fixed delay raced the boot under load.
+            let mut line = String::new();
+            std::io::BufRead::read_line(
+                &mut std::io::BufReader::new(child.stdout.as_mut().expect("stdout")),
+                &mut line,
+            )
+            .expect("read ready");
+            assert_eq!(line.trim(), "ready", "flags {flags:?}");
             Command::new("kill")
                 .args(["-INT", &child.id().to_string()])
                 .status()

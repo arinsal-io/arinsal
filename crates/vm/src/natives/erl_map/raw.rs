@@ -70,13 +70,14 @@ impl MapBuildWalk {
         &mut self,
         heap: &mut ProcessHeapHandle<'_>,
         reds: &mut i64,
+        random: &mut impl FnMut() -> u32,
     ) -> Result<Option<Term>, MapError> {
         // YCF's generated epilogue publishes the local counter only on yield or normal return;
         // BIF_ERROR exits before that write.
         let mut remaining_reds = *reds;
         if let Some(builder) = self.hashmap_builder.as_mut() {
             let result = builder
-                .step(&mut remaining_reds, heap)
+                .step(&mut remaining_reds, heap, random)
                 .map_err(|_| Self::badarg());
             if result.is_ok() {
                 *reds = remaining_reds;
@@ -183,7 +184,7 @@ impl MapBuildWalk {
             .hashmap_builder
             .as_mut()
             .expect("hashmap builder")
-            .step(&mut remaining_reds, heap)
+            .step(&mut remaining_reds, heap, random)
             .map_err(|_| Self::badarg());
         if result.is_ok() {
             *reds = remaining_reds;

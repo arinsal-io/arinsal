@@ -1,17 +1,17 @@
 //! OTP 29 arithmetic over small integers, bignums, and floats.
 // Port of erts/emulator/beam/erl_arith.c, OTP-29.1.1.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #[cfg(test)]
 use arinsal_term_test_symbols as _;
 
-use arinsal_etf::OwnedTerm;
-use arinsal_term::{
-    HeapAlloc, MAX_SMALL, MIN_SMALL, Term, TermBuilder, TermError, TermKind, to_owned,
-};
-use num_bigint::{BigInt, Sign};
-use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
+pub mod big;
+
+use arinsal_term::{HeapAlloc, MAX_SMALL, MIN_SMALL, Term, TermBuilder, TermError};
 use std::sync::Arc;
+
+#[cfg(test)]
+use arinsal_term_test_symbols as _;
 
 /// An arithmetic exception or a request to collect garbage and retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,21 +188,7 @@ pub fn integer_div_rem<H: HeapAlloc + ?Sized>(
     heap: &mut H,
 ) -> (Result<(Term, Term), ArithError>, u32) {
     let charge = int_div_rem_reduction_charge(a, b);
-    if integer_words(a).is_none() || integer_words(b).is_none() {
-        return (Err(ArithError::Badarith), charge);
-    }
-    if b.as_small() == Some(0)
-        || arinsal_term::integer_magnitude_cmp(b, Term::small(0).unwrap())
-            == Some(std::cmp::Ordering::Equal)
-    {
-        return (Err(ArithError::Badarith), charge);
-    }
-    let result = TermBuilder::new(&mut HeapProxy(heap))
-        .integer_div_rem(a, b)
-        .map_err(|error| match error {
-            TermError::BadArg => ArithError::Badarith,
-            error => construction_error(error, 0),
-        });
+    let result = big::div_rem(a, b, heap);
     (result, charge)
 }
 
@@ -227,14 +213,7 @@ pub fn integer_mul_add<H: HeapAlloc + ?Sized>(
     c: Term,
     heap: &mut H,
 ) -> ArithResult {
-    let need_words = integer_words(a)
-        .zip(integer_words(b))
-        .zip(integer_words(c))
-        .map(|((a, b), c)| a.saturating_add(b).max(c).saturating_add(2))
-        .unwrap_or(0);
-    TermBuilder::new(&mut HeapProxy(heap))
-        .integer_mul_add(a, b, c)
-        .map_err(|error| construction_error(error, need_words))
+    big::mul_add(a, b, c, heap)
 }
 
 // TermBuilder is sized; this proxy preserves the frozen ?Sized heap API.
@@ -242,6 +221,12 @@ struct HeapProxy<'a, H: HeapAlloc + ?Sized>(&'a mut H);
 impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapProxy<'_, H> {
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
         self.0.alloc(words)
+    }
+    fn alloc_halloc(&mut self, words: usize) -> Option<*mut u64> {
+        self.0.alloc_halloc(words)
+    }
+    fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
+        self.0.alloc_halloc_with_extra(words, extra)
     }
     fn alloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
         self.0.alloc_with_extra(words, extra)
@@ -319,38 +304,12 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapProxy<'_, H> {
     }
 }
 
-fn construction_error(error: TermError, need_words: usize) -> ArithError {
+fn construction_error(error: TermError) -> ArithError {
     match error {
-        TermError::HeapFull => ArithError::HeapFull { need_words },
         TermError::SystemLimit => ArithError::SystemLimit,
         TermError::BadArg | TermError::Unsupported(_) => ArithError::Badarg,
+        _ => ArithError::SystemLimit,
     }
-}
-fn integer<H: HeapAlloc + ?Sized>(value: &BigInt, heap: &mut H) -> ArithResult {
-    // Port of erts/emulator/beam/erl_term.h:466 (BIG_ARITY_MAX), OTP-29.1.1.
-    let digits = value.bits().div_ceil(64) as usize;
-    if digits > 65_535 {
-        return Err(ArithError::SystemLimit);
-    }
-    let need = if value
-        .to_i64()
-        .is_some_and(|v| (MIN_SMALL..=MAX_SMALL).contains(&v))
-    {
-        0
-    } else {
-        digits + 1
-    };
-    TermBuilder::new(&mut HeapProxy(heap))
-        .int_from_bigint(value)
-        .map_err(|e| construction_error(e, need))
-}
-fn int128<H: HeapAlloc + ?Sized>(value: i128, heap: &mut H) -> ArithResult {
-    if let Ok(v) = i64::try_from(value)
-        && let Some(t) = Term::small(v)
-    {
-        return Ok(t);
-    }
-    integer(&BigInt::from(value), heap)
 }
 fn floating<H: HeapAlloc + ?Sized>(value: f64, heap: &mut H) -> ArithResult {
     if !value.is_finite() {
@@ -358,24 +317,10 @@ fn floating<H: HeapAlloc + ?Sized>(value: f64, heap: &mut H) -> ArithResult {
     }
     TermBuilder::new(&mut HeapProxy(heap))
         .float(value)
-        .map_err(|e| construction_error(e, 2))
+        .map_err(construction_error)
 }
-fn owned_number(term: Term) -> Option<OwnedTerm> {
-    if term.classify() != TermKind::Number || term.as_small().is_some() {
-        return None;
-    }
-    to_owned(term).ok()
-}
-fn as_integer(term: Term) -> Option<BigInt> {
-    if let Some(v) = term.as_small() {
-        return Some(BigInt::from(v));
-    }
-    let owned = owned_number(term)?;
-    match &owned {
-        OwnedTerm::BigInt(value) => Some(value.clone()),
-        OwnedTerm::Int(value) => Some(BigInt::from(*value)),
-        _ => None,
-    }
+fn is_integer(term: Term) -> bool {
+    term.as_small().is_some() || term.bignum_digit_count().is_some()
 }
 fn as_float(term: Term) -> Option<f64> {
     term.float_value()
@@ -388,9 +333,7 @@ fn number_float(term: Term) -> Result<f64, ArithError> {
         return Ok(value as f64);
     }
     // Port of erts/emulator/beam/big.c:2412-2525 (big_to_double), OTP-29.1.1.
-    term.with_bignum_digits_mut(|digits| big_to_double(digits, term.is_negative_bignum()))
-        .flatten()
-        .ok_or(ArithError::Badarith)
+    big::to_double(term).ok_or(ArithError::Badarith)
 }
 
 /// Convert an Erlang integer or float to a finite `f64` using OTP arithmetic rules.
@@ -398,116 +341,76 @@ pub fn number_to_f64(term: Term) -> Result<f64, ArithError> {
     number_float(term)
 }
 
-fn big_to_double(digits: &[u64], negative: bool) -> Option<f64> {
-    let most = *digits.last()?;
-    let bit_len = (digits.len() - 1) * 64 + (64 - most.leading_zeros() as usize);
-    if bit_len > 1024 {
-        return None;
-    }
-    if bit_len <= 53 {
-        let magnitude = digits.first().copied().unwrap_or(0) as f64;
-        return Some(if negative { -magnitude } else { magnitude });
-    }
-
-    let guard = bit_len - 54;
-    let top_index = guard / 64;
-    let top_shift = guard % 64;
-    let mut top = *digits.get(top_index)? >> top_shift;
-    if top_shift != 0 {
-        top |= digits
-            .get(top_index + 1)
-            .copied()
-            .unwrap_or(0)
-            .wrapping_shl((64 - top_shift) as u32);
-    }
-    let half_bit = top & 1 != 0;
-    let mut mantissa = top >> 1;
-    let full_digits = guard / 64;
-    let trailing_bits = guard % 64;
-    let lesser_bits = digits[..full_digits].iter().any(|digit| *digit != 0)
-        || (trailing_bits != 0
-            && digits
-                .get(full_digits)
-                .is_some_and(|digit| digit & ((1_u64 << trailing_bits) - 1) != 0));
-    let mut exponent = guard + 1;
-    if half_bit && (mantissa & 1 != 0 || lesser_bits) {
-        mantissa += 1;
-        if mantissa == 1_u64 << 53 {
-            mantissa >>= 1;
-            exponent += 1;
-        }
-    }
-    let biased = exponent.checked_add(52)?.checked_add(1023)?;
-    if biased >= 0x7ff {
-        return None;
-    }
-    let sign_bit = if negative { 1_u64 << 63 } else { 0 };
-    let fraction = mantissa & ((1_u64 << 52) - 1);
-    Some(f64::from_bits(
-        sign_bit | ((biased as u64) << 52) | fraction,
-    ))
-}
-fn small_product_heap_words(x: i64, y: i64) -> usize {
-    let product = (x as i128) * (y as i128);
-    if (MIN_SMALL as i128..=MAX_SMALL as i128).contains(&product) {
-        0
-    } else if product.unsigned_abs() > u64::MAX as u128 {
-        3
-    } else {
-        2
-    }
-}
-fn bignum_product_heap_words(a: Term, b: Term) -> usize {
-    match (a.bignum_digit_count(), b.bignum_digit_count()) {
-        (Some(a), Some(b)) => a.saturating_add(b).saturating_add(1),
-        (Some(a), None) => a.saturating_add(3),
-        (None, Some(b)) => b.saturating_add(3),
-        (None, None) => 0,
-    }
-}
-fn binary_arith<H: HeapAlloc + ?Sized>(
+fn float_binary<H: HeapAlloc + ?Sized>(
     a: Term,
     b: Term,
     heap: &mut H,
-    integer_op: impl FnOnce(BigInt, BigInt) -> BigInt,
     float_op: impl FnOnce(f64, f64) -> f64,
 ) -> ArithResult {
     if as_float(a).is_some() || as_float(b).is_some() {
-        return floating(float_op(number_float(a)?, number_float(b)?), heap);
+        floating(float_op(number_float(a)?, number_float(b)?), heap)
+    } else {
+        Err(ArithError::Badarith)
     }
-    integer(
-        &integer_op(
-            as_integer(a).ok_or(ArithError::Badarith)?,
-            as_integer(b).ok_or(ArithError::Badarith)?,
-        ),
-        heap,
-    )
+}
+fn is_nonnegative_integer(term: Term) -> bool {
+    term.as_small().is_some_and(|value| value >= 0)
+        || term.as_small().is_none()
+            && term.bignum_digit_count().is_some()
+            && !term.is_negative_bignum()
 }
 /// `A + B`.
 pub fn add<H: HeapAlloc + ?Sized>(a: Term, b: Term, heap: &mut H) -> ArithResult {
     if let (Some(x), Some(y)) = (a.as_small(), b.as_small()) {
-        return int128(x as i128 + y as i128, heap);
+        if let Some(value) = x.checked_add(y)
+            && let Some(term) = Term::small(value)
+        {
+            return Ok(term);
+        }
+        return big::add(a, b, heap);
     }
-    if let Some(k) = b.as_small().filter(|n| *n >= 0)
-        && let Some(words) = positive_words(a)
-    {
-        return add_small_to_positive(words, k as u64, heap);
+    // erts_mixed_plus applies zero identities only after tag dispatch accepts integers.
+    if a.as_small() == Some(0) && is_integer(b) {
+        return Ok(b);
     }
-    if let Some(k) = a.as_small().filter(|n| *n >= 0)
-        && let Some(words) = positive_words(b)
+    if b.as_small() == Some(0) && is_integer(a) {
+        return Ok(a);
+    }
+    if let Some(k) = b.as_small().filter(|value| *value >= 0)
+        && is_nonnegative_integer(a)
     {
-        return add_small_to_positive(words, k as u64, heap);
+        return big::plus_small(a, k as u64, heap);
+    }
+    if let Some(k) = a.as_small().filter(|value| *value >= 0)
+        && is_nonnegative_integer(b)
+    {
+        return big::plus_small(b, k as u64, heap);
+    }
+    if is_integer(a) && is_integer(b) {
+        return big::add(a, b, heap);
     }
     // Port of erts/emulator/beam/erl_arith.c:358 (erts_mixed_plus), OTP-29.1.1.
-    binary_arith(a, b, heap, |x, y| x + y, |x, y| x + y)
+    float_binary(a, b, heap, |x, y| x + y)
 }
 /// `A - B`.
 pub fn sub<H: HeapAlloc + ?Sized>(a: Term, b: Term, heap: &mut H) -> ArithResult {
     if let (Some(x), Some(y)) = (a.as_small(), b.as_small()) {
-        return int128(x as i128 - y as i128, heap);
+        if let Some(value) = x.checked_sub(y)
+            && let Some(term) = Term::small(value)
+        {
+            return Ok(term);
+        }
+        return big::sub(a, b, heap);
+    }
+    // erts_mixed_minus reaches its zero identity only for integer operands.
+    if b.as_small() == Some(0) && is_integer(a) {
+        return Ok(a);
+    }
+    if is_integer(a) && is_integer(b) {
+        return big::sub(a, b, heap);
     }
     // Port of erts/emulator/beam/erl_arith.c:571 (erts_mixed_minus), OTP-29.1.1.
-    binary_arith(a, b, heap, |x, y| x - y, |x, y| x - y)
+    float_binary(a, b, heap, |x, y| x - y)
 }
 /// `A * B`.
 pub fn mul<H: HeapAlloc + ?Sized>(a: Term, b: Term, heap: &mut H) -> ArithResult {
@@ -525,34 +428,29 @@ pub fn mul_with_charge<H: HeapAlloc + ?Sized>(
 ) -> (ArithResult, u32) {
     let a_small = a.as_small();
     let b_small = b.as_small();
-    if let (Some(x), Some(y)) = (a_small, b_small) {
-        let need_words = small_product_heap_words(x, y);
-        let result = TermBuilder::new(heap)
-            .small_times(x, y)
-            .map_err(|error| construction_error(error, need_words));
-        return (result, 0);
+    if as_float(a).is_some() || as_float(b).is_some() {
+        return (float_binary(a, b, heap, |x, y| x * y), 0);
     }
-    // Port of erts/emulator/beam/erl_arith.c:716 (erts_mixed_times), OTP-29.1.1.
-    let mut operand_sizes = [0; 2];
-    let result =
-        TermBuilder::new(heap).bignum_times_with_sizes(a, b, a_small, b_small, &mut operand_sizes);
-    let charge = if operand_sizes[0] == 0 || operand_sizes[1] == 0 {
+    if !is_integer(a) || !is_integer(b) {
+        return (Err(ArithError::Badarith), 0);
+    }
+    if a_small == Some(0) || b_small == Some(0) {
+        return (Ok(Term::small(0).unwrap()), 0);
+    }
+    if a_small == Some(1) {
+        return (Ok(b), 0);
+    }
+    if b_small == Some(1) {
+        return (Ok(a), 0);
+    }
+    let left_size = integer_words(a).unwrap_or(1);
+    let right_size = integer_words(b).unwrap_or(1);
+    let charge = if a_small.is_some() && b_small.is_some() {
         0
     } else {
-        mul_reduction_charge_words(operand_sizes[0], operand_sizes[1])
+        mul_reduction_charge_words(left_size, right_size)
     };
-    let result = match result {
-        Ok(result) => Ok(result),
-        Err(TermError::BadArg) if as_float(a).is_some() || as_float(b).is_some() => {
-            return (binary_arith(a, b, heap, |x, y| x * y, |x, y| x * y), 0);
-        }
-        Err(TermError::HeapFull) => Err(ArithError::HeapFull {
-            need_words: bignum_product_heap_words(a, b),
-        }),
-        Err(TermError::BadArg) => Err(ArithError::Badarith),
-        Err(error) => Err(construction_error(error, 0)),
-    };
-    (result, charge)
+    (big::mul(a, b, heap), charge)
 }
 /// `A / B`, always a float.
 pub fn fdiv<H: HeapAlloc + ?Sized>(a: Term, b: Term, heap: &mut H) -> ArithResult {
@@ -561,121 +459,100 @@ pub fn fdiv<H: HeapAlloc + ?Sized>(a: Term, b: Term, heap: &mut H) -> ArithResul
 }
 /// `A div B`, truncated toward zero.
 pub fn int_div<H: HeapAlloc + ?Sized>(a: Term, b: Term, heap: &mut H) -> ArithResult {
-    let x = as_integer(a).ok_or(ArithError::Badarith)?;
-    let y = as_integer(b)
-        .filter(|v| !v.is_zero())
-        .ok_or(ArithError::Badarith)?;
+    if !is_integer(a) || !is_integer(b) {
+        return Err(ArithError::Badarith);
+    }
     // Port of erts/emulator/beam/erl_arith.c:122 (div_2), OTP-29.1.1.
-    integer(&(x / y), heap)
+    big::div_rem(a, b, heap).map(|(quotient, _)| quotient)
 }
 /// `A rem B`, with the dividend's sign.
 pub fn rem<H: HeapAlloc + ?Sized>(a: Term, b: Term, heap: &mut H) -> ArithResult {
-    let x = as_integer(a).ok_or(ArithError::Badarith)?;
-    let y = as_integer(b)
-        .filter(|v| !v.is_zero())
-        .ok_or(ArithError::Badarith)?;
+    if !is_integer(a) || !is_integer(b) {
+        return Err(ArithError::Badarith);
+    }
     // Port of erts/emulator/beam/erl_arith.c:145 (rem_2), OTP-29.1.1.
-    integer(&(x % y), heap)
+    big::div_rem(a, b, heap).map(|(_, remainder)| remainder)
 }
 /// `A band B`.
 pub fn band<H: HeapAlloc + ?Sized>(a: Term, b: Term, heap: &mut H) -> ArithResult {
-    bitop(a, b, heap, BitOp::And)
+    if let (Some(x), Some(y)) = (a.as_small(), b.as_small()) {
+        return Ok(Term::small(x & y).unwrap());
+    }
+    big::band(a, b, heap)
 }
 /// `A bor B`.
 pub fn bor<H: HeapAlloc + ?Sized>(a: Term, b: Term, heap: &mut H) -> ArithResult {
-    bitop(a, b, heap, BitOp::Or)
+    if let (Some(x), Some(y)) = (a.as_small(), b.as_small()) {
+        return Ok(Term::small(x | y).unwrap());
+    }
+    big::bor(a, b, heap)
 }
 /// `A bxor B`.
 pub fn bxor<H: HeapAlloc + ?Sized>(a: Term, b: Term, heap: &mut H) -> ArithResult {
-    bitop(a, b, heap, BitOp::Xor)
-}
-enum BitOp {
-    And,
-    Or,
-    Xor,
-}
-fn add_small_to_positive<H: HeapAlloc + ?Sized>(
-    mut words: Vec<u64>,
-    small: u64,
-    heap: &mut H,
-) -> ArithResult {
-    // Port of erts/emulator/beam/big.c:4010 (big_plus_small), OTP-29.1.1.
-    if words.is_empty() {
-        words.push(0);
+    if let (Some(x), Some(y)) = (a.as_small(), b.as_small()) {
+        return Ok(Term::small(x ^ y).unwrap());
     }
-    let mut carry = small;
-    for word in &mut words {
-        let (sum, overflow) = word.overflowing_add(carry);
-        *word = sum;
-        carry = u64::from(overflow);
-        if carry == 0 {
-            break;
-        }
-    }
-    if carry != 0 {
-        words.push(carry);
-    }
-    positive_result(words, heap)
-}
-fn positive_words(term: Term) -> Option<Vec<u64>> {
-    if let Some(n) = term.as_small() {
-        return (n >= 0).then(|| if n == 0 { Vec::new() } else { vec![n as u64] });
-    }
-    let owned = owned_number(term)?;
-    let OwnedTerm::BigInt(value) = &owned else {
-        return None;
-    };
-    (!value.is_negative()).then(|| value.to_u64_digits().1)
-}
-fn positive_result<H: HeapAlloc + ?Sized>(mut words: Vec<u64>, heap: &mut H) -> ArithResult {
-    while words.last() == Some(&0) {
-        words.pop();
-    }
-    if words.is_empty() {
-        return Ok(Term::small(0).unwrap());
-    }
-    if words.len() == 1 && words[0] <= MAX_SMALL as u64 {
-        return Ok(Term::small(words[0] as i64).unwrap());
-    }
-    if words.len() > 65_535 {
-        return Err(ArithError::SystemLimit);
-    }
-    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-    integer(&BigInt::from_bytes_le(Sign::Plus, &bytes), heap)
-}
-fn bitop<H: HeapAlloc + ?Sized>(a: Term, b: Term, heap: &mut H, op: BitOp) -> ArithResult {
-    // Port of erts/emulator/beam/erl_arith.c:164 (band_2/bor_2/bxor_2), OTP-29.1.1.
-    let x = as_integer(a).ok_or(ArithError::Badarith)?;
-    let y = as_integer(b).ok_or(ArithError::Badarith)?;
-    integer(
-        &match op {
-            BitOp::And => x & y,
-            BitOp::Or => x | y,
-            BitOp::Xor => x ^ y,
-        },
-        heap,
-    )
+    big::bxor(a, b, heap)
 }
 fn shift<H: HeapAlloc + ?Sized>(a: Term, b: Term, heap: &mut H, right: bool) -> ArithResult {
-    let y = as_integer(b).ok_or(ArithError::Badarith)?;
-    // Port of erts/emulator/beam/erl_arith.c:190 (erts_shift), OTP-29.1.1.
-    let direction = if right { -y } else { y };
-    let x = as_integer(a).ok_or(ArithError::Badarith)?;
-    if x.is_zero() || direction.is_zero() {
+    if !is_integer(a) || !is_integer(b) {
+        return Err(ArithError::Badarith);
+    }
+    // Port of erts/emulator/beam/erl_arith.c (erts_shift), OTP-29.1.1.
+    let mut count = if let Some(value) = b.as_small() {
+        if right {
+            value.checked_neg().unwrap_or(i64::MAX)
+        } else {
+            value
+        }
+    } else if right {
+        if b.is_negative_bignum() {
+            MAX_SMALL
+        } else {
+            MIN_SMALL
+        }
+    } else if b.is_negative_bignum() {
+        MIN_SMALL
+    } else {
+        if a.as_small() == Some(0) {
+            return Ok(a);
+        }
+        return Err(ArithError::SystemLimit);
+    };
+    if right && b.as_small().is_none() {
+        count = if b.is_negative_bignum() {
+            MAX_SMALL
+        } else {
+            MIN_SMALL
+        };
+    }
+    if let Some(value) = a.as_small() {
+        if count == 0 || value == 0 {
+            return Ok(a);
+        }
+        if count < 0 {
+            let amount = count.unsigned_abs();
+            if amount >= 59 {
+                return Ok(Term::small(if value < 0 { -1 } else { 0 }).unwrap());
+            }
+            return Ok(Term::small(value >> amount).unwrap());
+        }
+        if count < 59 {
+            let shifted = (value as i128) << count;
+            if let Ok(shifted) = i64::try_from(shifted)
+                && let Some(term) = Term::small(shifted)
+            {
+                return Ok(term);
+            }
+        }
+    } else if count == 0 {
         return Ok(a);
     }
-    if direction.is_negative() {
-        let count = direction.abs().to_usize().unwrap_or(usize::MAX);
-        if count >= x.bits() as usize {
-            return integer(&BigInt::from(if x.is_negative() { -1 } else { 0 }), heap);
-        }
-        return integer(&(x >> count), heap);
-    }
-    let count = direction.to_usize().ok_or(ArithError::SystemLimit)?;
-    if count > 4_194_240 || x.bits().saturating_add(count as u64) > 4_194_240 {
+    if count == i64::MIN {
         return Err(ArithError::SystemLimit);
     }
-    integer(&(x << count), heap)
+    let result = big::lshift(a, count, heap)?;
+    Ok(result)
 }
 /// `A bsl B`.
 pub fn bsl<H: HeapAlloc + ?Sized>(a: Term, b: Term, heap: &mut H) -> ArithResult {
@@ -690,11 +567,21 @@ pub fn neg<H: HeapAlloc + ?Sized>(a: Term, heap: &mut H) -> ArithResult {
     if let Some(v) = as_float(a) {
         return floating(-v, heap);
     }
-    integer(&-as_integer(a).ok_or(ArithError::Badarith)?, heap)
+    if let Some(value) = a.as_small() {
+        let negative = value.wrapping_neg();
+        if let Some(term) = Term::small(negative) {
+            return Ok(term);
+        }
+        return big::from_i64(negative, heap);
+    }
+    if a.bignum_digit_count().is_some() {
+        return big::copy_sign(a, !a.is_negative_bignum(), heap);
+    }
+    Err(ArithError::Badarith)
 }
 /// Unary plus.
 pub fn plus<H: HeapAlloc + ?Sized>(a: Term, _heap: &mut H) -> ArithResult {
-    if as_integer(a).is_some() || as_float(a).is_some() {
+    if is_integer(a) || as_float(a).is_some() {
         Ok(a)
     } else {
         Err(ArithError::Badarith)
@@ -710,16 +597,32 @@ pub fn abs<H: HeapAlloc + ?Sized>(a: Term, heap: &mut H) -> ArithResult {
             Ok(a)
         };
     }
-    let i = as_integer(a).ok_or(ArithError::Badarg)?;
-    if i.is_negative() {
-        integer(&i.abs(), heap)
+    if let Some(value) = a.as_small() {
+        if value >= 0 {
+            return Ok(a);
+        }
+        let magnitude = value.wrapping_neg();
+        if let Some(term) = Term::small(magnitude) {
+            return Ok(term);
+        }
+        return big::from_i64(magnitude, heap);
+    }
+    if a.bignum_digit_count().is_some() {
+        if a.is_negative_bignum() {
+            big::copy_sign(a, false, heap)
+        } else {
+            Ok(a)
+        }
     } else {
-        Ok(a)
+        Err(ArithError::Badarg)
     }
 }
 /// Bitwise complement.
 pub fn bnot<H: HeapAlloc + ?Sized>(a: Term, heap: &mut H) -> ArithResult {
-    integer(&!as_integer(a).ok_or(ArithError::Badarith)?, heap)
+    if let Some(value) = a.as_small() {
+        return Ok(Term::small(!value).unwrap());
+    }
+    big::bnot(a, heap)
 }
 /// `float(A)`.
 pub fn to_float<H: HeapAlloc + ?Sized>(a: Term, heap: &mut H) -> ArithResult {
@@ -727,25 +630,18 @@ pub fn to_float<H: HeapAlloc + ?Sized>(a: Term, heap: &mut H) -> ArithResult {
     if as_float(a).is_some() {
         return Ok(a);
     }
-    let value = if let Some(value) = a.as_small() {
-        Some(value as f64)
-    } else {
-        a.with_bignum_digits_mut(|digits| big_to_double(digits, a.is_negative_bignum()))
-            .flatten()
-    };
-    floating(value.ok_or(ArithError::Badarg)?, heap)
+    floating(number_float(a).map_err(|_| ArithError::Badarg)?, heap)
 }
 fn float_integer<H: HeapAlloc + ?Sized>(
     a: Term,
     heap: &mut H,
     op: impl FnOnce(f64) -> f64,
 ) -> ArithResult {
-    if as_integer(a).is_some() {
+    if is_integer(a) {
         return Ok(a);
     }
     let v = op(as_float(a).ok_or(ArithError::Badarg)?);
-    let i = BigInt::from_f64(v).ok_or(ArithError::Badarg)?;
-    integer(&i, heap)
+    big::from_double(v, heap)
 }
 /// `trunc(A)`.
 pub fn trunc<H: HeapAlloc + ?Sized>(a: Term, heap: &mut H) -> ArithResult {
@@ -771,9 +667,11 @@ fn base_value(base: Term) -> Result<u32, ArithError> {
 }
 fn text(int: Term, base: Term) -> Result<String, ArithError> {
     let radix = base_value(base)?;
-    let n = as_integer(int).ok_or(ArithError::Badarg)?;
-    // Port of erts/emulator/beam/bif.c:3266 (integer_to_list), OTP-29.1.1.
-    Ok(n.to_str_radix(radix).to_ascii_uppercase())
+    if let Some(value) = int.as_small() {
+        let mut buffer = [0_u8; 128];
+        return Ok(String::from_utf8(format_small(value, radix, &mut buffer).to_vec()).unwrap());
+    }
+    big::to_string(int, radix as usize).ok_or(ArithError::Badarg)
 }
 /// `integer_to_list(Int, Base)`.
 pub fn integer_to_list<H: HeapAlloc + ?Sized>(int: Term, base: Term, heap: &mut H) -> ArithResult {
@@ -789,21 +687,14 @@ fn integer_to_list_radix<H: HeapAlloc + ?Sized>(int: Term, base: u32, heap: &mut
         return ascii_to_list(digits, heap);
     }
 
-    let n = as_integer(int).ok_or(ArithError::Badarg)?;
-    let text = n.to_str_radix(base).to_ascii_uppercase();
-    ascii_to_list(text.as_bytes(), heap)
+    if !is_integer(int) {
+        return Err(ArithError::Badarg);
+    }
+    big::to_list(int, base as usize, heap)
 }
 
 fn ascii_to_list<H: HeapAlloc + ?Sized>(bytes: &[u8], heap: &mut H) -> ArithResult {
-    let need = bytes.len().checked_mul(2).ok_or(ArithError::SystemLimit)?;
-    let mut proxy = HeapProxy(heap);
-    let mut builder = TermBuilder::new(&mut proxy);
-    let reservation = builder
-        .reserve_cons_list(bytes.len())
-        .map_err(|error| construction_error(error, need))?;
-    reservation
-        .prepend_bytes_with_tail(bytes, Term::NIL)
-        .map_err(|error| construction_error(error, need))
+    big::ascii_to_list(bytes, heap)
 }
 /// `integer_to_binary(Int, Base)`.
 pub fn integer_to_binary<H: HeapAlloc + ?Sized>(
@@ -818,17 +709,14 @@ pub fn integer_to_binary<H: HeapAlloc + ?Sized>(
     if let Some(value) = int.as_small() {
         let mut buf = [0_u8; 128];
         let digits = format_small(value, radix, &mut buf);
-        let need = 2 + digits.len().div_ceil(8);
         return TermBuilder::new(&mut HeapProxy(heap))
             .binary(digits)
-            .map_err(|e| construction_error(e, need));
+            .map_err(construction_error);
     }
     let s = text(int, base)?;
-    let len = s.len();
-    let need = if len <= 64 { 2 + len.div_ceil(8) } else { 8 };
     TermBuilder::new(&mut HeapProxy(heap))
         .binary(s.as_bytes())
-        .map_err(|e| construction_error(e, need))
+        .map_err(construction_error)
 }
 
 /// Decimal or other-base digits of a small, written into `buf` from the end.
@@ -857,53 +745,29 @@ fn format_small(value: i64, base: u32, buf: &mut [u8; 128]) -> &[u8] {
     }
     &buf[index..]
 }
-fn parse_bytes(bytes: &[u8], base: u32) -> Result<BigInt, ArithError> {
-    // Port of erts/emulator/beam/big.c:4162 (chars_to_integer), OTP-29.1.1.
-    let (negative, digits) = match bytes.first() {
-        Some(b'-') => (true, &bytes[1..]),
-        Some(b'+') => (false, &bytes[1..]),
-        _ => (false, bytes),
-    };
-    if digits.is_empty()
-        || digits.iter().any(|b| match b {
-            b'0'..=b'9' => (*b - b'0') as u32 >= base,
-            b'A'..=b'Z' => (*b - b'A' + 10) as u32 >= base,
-            b'a'..=b'z' => (*b - b'a' + 10) as u32 >= base,
-            _ => true,
-        })
-    {
-        return Err(ArithError::Badarg);
-    }
-    let value = BigInt::parse_bytes(digits, base).ok_or(ArithError::Badarg)?;
-    Ok(if negative { -value } else { value })
-}
 /// `list_to_integer(List, Base)`.
 pub fn list_to_integer<H: HeapAlloc + ?Sized>(list: Term, base: Term, heap: &mut H) -> ArithResult {
     let radix = base_value(base)?;
-    integer(&parse_bytes(&list_bytes(list)?, radix)?, heap)
+    big::parse_bytes(&list_bytes(list)?, radix as usize, heap)
 }
 fn list_bytes(list: Term) -> Result<Vec<u8>, ArithError> {
     if list == Term::NIL {
         return Ok(Vec::new());
     }
-    if list.classify() != TermKind::List {
-        return Err(ArithError::Badarg);
-    }
-    let owned = to_owned(list).map_err(|_| ArithError::Badarg)?;
-    let OwnedTerm::List { elems, tail } = &owned else {
-        return Err(ArithError::Badarg);
-    };
-    if !matches!(tail.as_ref(), OwnedTerm::Nil) {
-        return Err(ArithError::Badarg);
-    }
-    let mut bytes = Vec::with_capacity(elems.len());
-    for elem in elems {
-        let OwnedTerm::Int(value) = elem else {
+    let mut bytes = Vec::new();
+    let mut cursor = list;
+    loop {
+        let Ok(cons) = arinsal_term::raw::Cons::try_from(cursor) else {
             return Err(ArithError::Badarg);
         };
-        bytes.push(u8::try_from(*value).map_err(|_| ArithError::Badarg)?);
+        let (head, tail) = cons.pair();
+        let value = head.as_small().ok_or(ArithError::Badarg)?;
+        bytes.push(u8::try_from(value).map_err(|_| ArithError::Badarg)?);
+        cursor = tail;
+        if cursor == Term::NIL {
+            return Ok(bytes);
+        }
     }
-    Ok(bytes)
 }
 /// `binary_to_integer(Bin, Base)`.
 pub fn binary_to_integer<H: HeapAlloc + ?Sized>(
@@ -912,15 +776,27 @@ pub fn binary_to_integer<H: HeapAlloc + ?Sized>(
     heap: &mut H,
 ) -> ArithResult {
     let radix = base_value(base)?;
-    if bin.classify() != TermKind::Bitstring {
-        return Err(ArithError::Badarg);
-    }
-    // `to_owned` aligns a sub-binary onto whole bytes and rejects a partial last byte.
-    let owned = to_owned(bin).map_err(|_| ArithError::Badarg)?;
-    let OwnedTerm::Binary(bytes) = &owned else {
+    let Some(view) = arinsal_term::raw::bif_arg_binary_ref(bin) else {
         return Err(ArithError::Badarg);
     };
-    integer(&parse_bytes(bytes, radix)?, heap)
+    if !view.bit_len().is_multiple_of(8) {
+        return Err(ArithError::Badarg);
+    }
+    let length = view.bit_len() / 8;
+    let start = view.start_bit();
+    if start.is_multiple_of(8) {
+        let start = start / 8;
+        big::parse_bytes(&view.bytes()[start..start + length], radix as usize, heap)
+    } else {
+        let mut aligned = Vec::with_capacity(length);
+        for index in 0..length {
+            let bit = start + index * 8;
+            let first = view.bytes()[bit / 8];
+            let next = view.bytes().get(bit / 8 + 1).copied().unwrap_or(0);
+            aligned.push((first << (bit % 8)) | (next >> (8 - bit % 8)));
+        }
+        big::parse_bytes(&aligned, radix as usize, heap)
+    }
 }
 
 /// `integer_to_list(Int)` in decimal.
@@ -934,10 +810,9 @@ pub fn integer_to_binary_decimal<H: HeapAlloc + ?Sized>(int: Term, heap: &mut H)
     if let Some(value) = int.as_small() {
         let mut buf = [0_u8; 128];
         let digits = format_small(value, 10, &mut buf);
-        let need = 2 + digits.len().div_ceil(8);
         return TermBuilder::new(&mut HeapProxy(heap))
             .binary(digits)
-            .map_err(|error| construction_error(error, need));
+            .map_err(construction_error);
     }
     integer_to_binary(int, Term::small(10).unwrap(), heap)
 }
@@ -953,14 +828,13 @@ pub fn binary_to_integer_decimal<H: HeapAlloc + ?Sized>(bin: Term, heap: &mut H)
 #[cfg(test)]
 mod arithmetic_reduction_tests {
     use super::reduction_charge;
-    use arinsal_term::{Term, TermBuilder, VecHeap};
-    use num_bigint::BigInt;
+    use arinsal_term::{Term, VecHeap};
 
     #[test]
     fn arith_red_max_bignum_division_uses_the_context_cap() {
-        let value = (BigInt::from(1_u8) << (65_535 * 64)) - 1;
+        let value = vec![u64::MAX; 65_535];
         let mut heap = VecHeap::new();
-        let left = TermBuilder::new(&mut heap).int_from_bigint(&value).unwrap();
+        let left = super::big::from_digits(&value, false, &mut heap).unwrap();
         let right = Term::small(7).unwrap();
         assert_eq!(left.bignum_digit_count(), Some(65_535));
         assert_eq!(reduction_charge("div", &[left, right]), 4_000);

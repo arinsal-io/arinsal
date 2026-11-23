@@ -5620,6 +5620,16 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     }
     /// Construct a sorted flatmap; last duplicate key wins.
     pub fn flatmap_from_pairs(&mut self, pairs: &[(Term, Term)]) -> Result<Term, TermError> {
+        let mut random = || crate::erts_sched_local_random_no_scheduler(0);
+        self.flatmap_from_pairs_with_random(pairs, &mut random)
+    }
+
+    /// [`flatmap_from_pairs`] using the scheduler random source of the calling erts path.
+    pub fn flatmap_from_pairs_with_random(
+        &mut self,
+        pairs: &[(Term, Term)],
+        random: &mut impl FnMut() -> u32,
+    ) -> Result<Term, TermError> {
         // Port of erts/emulator/beam/erl_utils.h:267 (erts_cmp_flatmap_keys), OTP-29.1.1.
         let mut sorted: Vec<_> = pairs.iter().copied().enumerate().collect();
         sorted.sort_by(|a, b| flat_key_cmp(a.1.0, b.1.0).then(a.0.cmp(&b.0)));
@@ -5632,7 +5642,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             }
         }
         if unique.len() > 32 {
-            return crate::hamt::build_hamt_from_unique(&unique, self.heap);
+            return crate::hamt::build_hamt_from_unique_with_random(&unique, self.heap, random);
         }
         let keys = self.tuple(&unique.iter().map(|p| p.0).collect::<Vec<_>>())?;
         let values: Vec<Term> = unique.iter().map(|p| p.1).collect();
@@ -5646,15 +5656,25 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         &mut self,
         pairs: &mut [(Term, Term)],
     ) -> Result<Term, TermError> {
+        let mut random = || crate::erts_sched_local_random_no_scheduler(0);
+        self.map_from_decoded_pairs_with_random(pairs, &mut random)
+    }
+
+    /// [`map_from_decoded_pairs`] using the scheduler random source of the calling erts path.
+    pub fn map_from_decoded_pairs_with_random(
+        &mut self,
+        pairs: &mut [(Term, Term)],
+        random: &mut impl FnMut() -> u32,
+    ) -> Result<Term, TermError> {
         if pairs.is_empty() {
-            return self.flatmap_from_pairs(&[]);
+            return self.flatmap_from_pairs_with_random(&[], random);
         }
         pairs.sort_by(|a, b| flat_key_cmp(a.0, b.0));
         if pairs.windows(2).any(|pair| exact_eq(pair[0].0, pair[1].0)) {
             return Err(TermError::BadArg);
         }
         if pairs.len() > 32 {
-            return crate::hamt::build_hamt_from_unique(pairs, self.heap);
+            return crate::hamt::build_hamt_from_unique_with_random(pairs, self.heap, random);
         }
         let keys: Vec<Term> = pairs.iter().map(|pair| pair.0).collect();
         let values: Vec<Term> = pairs.iter().map(|pair| pair.1).collect();

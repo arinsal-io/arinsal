@@ -324,8 +324,9 @@ fn definition(process: &mut Process, module: Atom, name: Atom) -> Result<Term, F
     let fields = TermBuilder::new(&mut heap)
         .list_from_iter(fields)
         .map_err(|_| Fail::SystemLimit)?;
+    let mut random = || arinsal_sched::erts_sched_local_random(0);
     let options = TermBuilder::new(&mut heap)
-        .flatmap_from_pairs(&[(Term::atom(atoms::IS_EXPORTED), exported)])
+        .flatmap_from_pairs_with_random(&[(Term::atom(atoms::IS_EXPORTED), exported)], &mut random)
         .map_err(|_| Fail::SystemLimit)?;
     TermBuilder::new(&mut heap)
         .tuple(&[options, fields])

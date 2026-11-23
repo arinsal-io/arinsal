@@ -699,7 +699,10 @@ fn emit(
                 Term::atom(arinsal_term::atoms::MONOTONIC),
             ));
         }
-        let Ok(opts) = TermBuilder::new(&mut scratch).flatmap_from_pairs(&opts) else {
+        let mut random = || arinsal_sched::erts_sched_local_random(0);
+        let Ok(opts) =
+            TermBuilder::new(&mut scratch).flatmap_from_pairs_with_random(&opts, &mut random)
+        else {
             return;
         };
         let _ = crate::natives::nif::invoke_tracer(
