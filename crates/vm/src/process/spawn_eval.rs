@@ -41,7 +41,7 @@ impl Runtime {
         // whole argument list into it), OTP-29.1.1. The decoded request arguments first sit
         // apart from the child, as the dist message's heap fragment does in dist.c
         // (DOP_SPAWN_REQUEST), so the child's heap is sized by the copied list.
-        let literals = arinsal_term::LiteralAreas::current();
+        let literals = arinsal_term::copy_literal_areas();
         let mut decoded = arinsal_term::ProcessHeap::with_words(0);
         let owned_args = arinsal_etf::OwnedTerm::List {
             elems: args.to_vec(),
@@ -145,7 +145,7 @@ impl Vm {
     ) -> Result<Pid, VmError> {
         let mut process = Process::with_spawn_registers(args.len().max(3));
         // erl_create_process: copy_struct of the arguments into the new heap.
-        let literals = arinsal_term::LiteralAreas::current();
+        let literals = arinsal_term::copy_literal_areas();
         let mut copied = Vec::with_capacity(args.len());
         for &arg in args {
             let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);

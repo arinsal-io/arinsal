@@ -9,11 +9,11 @@ use std::ptr::NonNull;
 
 use arinsal_term::ErtsSignalPrivQueues;
 
-use super::{InSignal, OwnedSignal, SignalNode, SignalQueue};
+use super::{InSignal, OwnedSignal, SignalHost, SignalNode, SignalQueue};
 
 /// First four words of `ErtsSignalPrivQueues` (`first`/`last`/`save`/`mq_len`).
 #[repr(C)]
-pub(super) struct PrivQInner<T> {
+pub(super) struct PrivQInner<T: SignalHost> {
     pub first: Option<NonNull<SignalNode<T>>>,
     pub last: *mut Option<NonNull<SignalNode<T>>>,
     pub save: *mut Option<NonNull<SignalNode<T>>>,
@@ -21,21 +21,23 @@ pub(super) struct PrivQInner<T> {
 }
 
 /// Overlay the inner-queue words of `qs`.
-pub(super) fn privq_inner<'a, T>(qs: *const ErtsSignalPrivQueues) -> &'a PrivQInner<T> {
+pub(super) fn privq_inner<'a, T: SignalHost>(qs: *const ErtsSignalPrivQueues) -> &'a PrivQInner<T> {
     debug_assert!(!qs.is_null());
     // SAFETY: `qs` is a live `ErtsSignalPrivQueues`; its first four words match `PrivQInner`.
     unsafe { &*qs.cast() }
 }
 
 /// Overlay the inner-queue words of `qs`, mutably.
-pub(super) fn privq_inner_mut<'a, T>(qs: *mut ErtsSignalPrivQueues) -> &'a mut PrivQInner<T> {
+pub(super) fn privq_inner_mut<'a, T: SignalHost>(
+    qs: *mut ErtsSignalPrivQueues,
+) -> &'a mut PrivQInner<T> {
     debug_assert!(!qs.is_null());
     // SAFETY: as `privq_inner`; the caller holds exclusive access to those words.
     unsafe { &mut *qs.cast() }
 }
 
 /// The node a `next` field names (`*sig_qs.save` / `*last` / `*first`).
-pub(super) fn load_next<T>(
+pub(super) fn load_next<T: SignalHost>(
     field: *mut Option<NonNull<SignalNode<T>>>,
 ) -> Option<NonNull<SignalNode<T>>> {
     debug_assert!(!field.is_null());
@@ -59,7 +61,9 @@ pub(super) fn privq_flags_mut<'a>(qs: *mut ErtsSignalPrivQueues) -> &'a mut u32 
 }
 
 /// The live `first` of a middle queue: `sig_qs.cont` when bound, else the queue's own field.
-pub(super) fn signal_queue_first<T>(queue: &SignalQueue<T>) -> Option<NonNull<SignalNode<T>>> {
+pub(super) fn signal_queue_first<T: SignalHost>(
+    queue: &SignalQueue<T>,
+) -> Option<NonNull<SignalNode<T>>> {
     if queue.bound_first.is_null() {
         queue.first
     } else {
@@ -69,7 +73,7 @@ pub(super) fn signal_queue_first<T>(queue: &SignalQueue<T>) -> Option<NonNull<Si
 }
 
 /// [`signal_queue_first`], mutably.
-pub(super) fn signal_queue_first_mut<T>(
+pub(super) fn signal_queue_first_mut<T: SignalHost>(
     queue: &mut SignalQueue<T>,
 ) -> &mut Option<NonNull<SignalNode<T>>> {
     if queue.bound_first.is_null() {
@@ -91,13 +95,13 @@ pub(crate) struct HeldNode {
 /// # Safety
 ///
 /// `node` came from `OwnedSignal::<T>::into_raw` and has no other owner.
-unsafe fn drop_held_node<T>(node: NonNull<u8>) {
+unsafe fn drop_held_node<T: SignalHost>(node: NonNull<u8>) {
     // SAFETY: guaranteed by the caller.
     drop(unsafe { OwnedSignal::<T>::from_raw(node.cast()) });
 }
 
 impl HeldNode {
-    pub(crate) fn new<T: 'static>(signal: OwnedSignal<T>) -> Self {
+    pub(crate) fn new<T: SignalHost + 'static>(signal: OwnedSignal<T>) -> Self {
         Self {
             node: signal.into_raw().cast(),
             type_id: std::any::TypeId::of::<T>(),
@@ -106,7 +110,7 @@ impl HeldNode {
     }
 
     /// The node back as its signal; panics when it was held as another type.
-    pub(crate) fn into_signal<T: 'static>(self) -> OwnedSignal<T> {
+    pub(crate) fn into_signal<T: SignalHost + 'static>(self) -> OwnedSignal<T> {
         assert_eq!(
             self.type_id,
             std::any::TypeId::of::<T>(),

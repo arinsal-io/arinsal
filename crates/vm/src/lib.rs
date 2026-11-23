@@ -53,6 +53,8 @@ pub use process::{
     PROCESS_SIGQ_FIRST_OFFSET, PROCESS_SIGQ_LAST_OFFSET, PROCESS_SIGQ_MQ_LEN_OFFSET,
     PROCESS_SIGQ_SAVE_OFFSET, PROCESS_STATE_OFFSET, ScheduledResult,
 };
+pub use trace::raw::SessionPointer as TraceSessionPointer;
+pub use trace::raw::SessionRef as TraceSessionRef;
 mod inet_drv;
 mod inet_drv_raw;
 // g_inet_udp
@@ -87,14 +89,13 @@ mod stacktrace;
 use arinsal_beam::BeamFile;
 use arinsal_beamasm::{ExitReason, ProcessHeader, SchedulerRegisters};
 // vm_binparse2
-use arinsal_loader::{ImportClass, Module};
+use arinsal_loader::Module;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{GcStats, ProcessHeap, Term};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-pub(crate) use calls::ImportOutcome;
 pub(crate) use interp::{RunState, XREG_POISON, gc_stress_enabled, xreg_poison_enabled};
 pub(crate) use load::CodeMeta;
 pub use native_bridge::{

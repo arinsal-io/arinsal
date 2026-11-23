@@ -865,15 +865,12 @@ pub fn read_heap_word(tagged: u64, index: usize) -> u64 {
 #[derive(Default)]
 struct NativeExit {
     kind: u64,
-    target: usize,
-    resume: usize,
 }
 
 /// Enters generated native code with BeamAsm's pinned register map.
 ///
-/// Native code returns to the private exit fragment with `x0 = 0` for return,
-/// `x0 = 2` and `x1 = target_pc` for an unported function, or any other value
-/// to use reductions (`fcalls <= 0` yields).
+/// Native code returns to the private exit fragment with `x0 = 0` for a return, or any other
+/// value for a context switch (`c_p->i` names where the process resumes).
 ///
 /// # Safety
 /// `code_ptr` must point to executable AArch64 code that follows the BeamAsm
@@ -910,10 +907,6 @@ pub unsafe fn enter_native_raw(
         // ProcessHeader/SchedulerRegisters layout, branches to code_ptr, and returns via its exit label.
         unsafe { arinsal_enter_native(header, regs, code_ptr, &mut exit) };
         match exit.kind {
-            2 => ExitReason::CallUnported {
-                target_pc: exit.target,
-                resume_pc: exit.resume,
-            },
             // A return into the bridge is a return even when it used the last reduction;
             // yields leave through the same fragment with kind 1 in the marker slot and `c_p->i` set.
             0 => ExitReason::Returned,
@@ -1200,8 +1193,7 @@ core::arch::global_asm!(
     "stp d14, d15, [x14, #{f3}]",
     // Keep the output pointer in this bridge's own stack frame across native code.
     "ldr x9, [sp, #0]",
-    "stp x0, x1, [x9]",
-    "str x2, [x9, #16]",
+    "str x0, [x9]",
     "add sp, sp, #16",
     "ldp d14, d15, [sp], #16",
     "ldp d12, d13, [sp], #16",

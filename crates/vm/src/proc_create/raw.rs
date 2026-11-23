@@ -290,11 +290,7 @@ pub(crate) fn initialize_spawned(
         std::ptr::addr_of_mut!((*process).scheduler_data)
             .write(arinsal_sched::ProcSchedData::default());
         std::ptr::addr_of_mut!((*process).signal_probe).write(None);
-        std::ptr::addr_of_mut!((*process).native_retry).write(None);
-        std::ptr::addr_of_mut!((*process).native_apply).write(false);
         std::ptr::addr_of_mut!((*process).native_call_pc).write(0);
-        std::ptr::addr_of_mut!((*process).native_retry_site).write(None);
-        std::ptr::addr_of_mut!((*process).native_light_bif_call).write(false);
         std::ptr::addr_of_mut!((*process).native_transfer).write(false);
         std::ptr::addr_of_mut!((*process).native_resume_after_call).write(None);
         std::ptr::addr_of_mut!((*process).inbox).write(inbox);
@@ -315,7 +311,6 @@ pub(crate) fn initialize_spawned(
         std::ptr::addr_of_mut!((*process).exc_class).write(None);
         std::ptr::addr_of_mut!((*process).native_continuation_resume).write(false);
         std::ptr::addr_of_mut!((*process).native_arity_set).write(false);
-        std::ptr::addr_of_mut!((*process).native_error_pc).write(0);
         // erl_process.c:12604 (erl_create_process: `p->return_trace_frames = 0`).
         std::ptr::addr_of_mut!((*process).return_trace_frames).write(0);
 

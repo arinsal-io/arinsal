@@ -1334,10 +1334,16 @@ mod tests {
     impl crate::SignalMessage for DropMessage {
         type MonitorData = crate::EmptyMonitorData;
         type Tracer = ();
+        type TraceSession = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+        type TraceSessionOwner = std::sync::Arc<dyn std::any::Any + Send + Sync>;
         type MonitorHalf = ();
 
         fn monitor_reference(_: &Self::MonitorHalf) -> u64 {
             0
+        }
+
+        fn trace_session_owner(session: &Self::TraceSession) -> Option<Self::TraceSessionOwner> {
+            Some(std::sync::Arc::clone(session))
         }
     }
 

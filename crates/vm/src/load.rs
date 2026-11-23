@@ -148,17 +148,6 @@ pub(crate) struct CodeMeta {
     // erts keeps it in the code header (`BeamCodeHeader::debug`) after the file is freed.
     pub(crate) debug_table: Option<Vec<arinsal_etf::OwnedTerm>>,
 }
-/// Generation of the active code tables; interpreter caches are valid only within it.
-#[cfg_attr(
-    target_arch = "x86_64",
-    allow(
-        dead_code,
-        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-    )
-)]
-pub(crate) fn code_generation() -> u64 {
-    code_tables(erts_active_code_ix()).generation
-}
 
 /// Native code range of the module version in slot `id`, when it was compiled by BeamAsm.
 pub(crate) fn native_code_range(

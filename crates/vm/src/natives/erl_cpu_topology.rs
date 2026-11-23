@@ -94,6 +94,23 @@ impl CpuTopologyState {
         }
     }
 
+    /// Applies the startup `+sbt` bind order to the scheduler threads, which the scheduler
+    /// start then binds on their first `erts_sched_check_cpu_bind`.
+    // Port of erts/emulator/beam/erl_cpu_topology.c:1725 (erts_init_cpu_topology: with a bind
+    // order other than NONE, `write_schedulers_bind_change` and
+    // `erts_sched_notify_check_cpu_bind`), OTP-29.1.1.
+    pub(crate) fn erts_init_cpu_topology(&self, scheduler: &arinsal_sched::Scheduler<Process>) {
+        let data = self.write();
+        if data.cpu_bind_order.is_unbound() {
+            return;
+        }
+        if let Some(bindings) =
+            scheduler_bindings_for_order(&data, data.cpu_bind_order, scheduler.worker_count())
+        {
+            scheduler.set_cpu_bindings(&bindings);
+        }
+    }
+
     fn read(&self) -> RwLockReadGuard<'_, CpuTopologyData> {
         self.cpuinfo_rwmtx.read().expect("cpuinfo_rwmtx")
     }

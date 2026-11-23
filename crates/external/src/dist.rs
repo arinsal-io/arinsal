@@ -544,12 +544,33 @@ fn erts_encode_dist_ext(
         ctx: &mut *ctx,
         meta: meta.reborrow(),
     });
-    let (done, consumed) = crate::enc_term_int(&mut walk, acmp, budget, &mut out, 0)?;
+    let opts = walk.opts;
+    let node_source = walk.node_source;
+    let record_splits = walk.record_splits;
+    let iovec = walk.iovec;
+    let expected_size = walk.size.output;
+    let (encode, cold) = (&mut walk.encode, &mut walk.cold);
+    let pass = crate::enc_term_int(
+        Some(encode),
+        None,
+        opts,
+        node_source,
+        record_splits,
+        iovec,
+        expected_size,
+        cold,
+        acmp,
+        budget,
+        &mut out,
+        0,
+    )?;
+    let done = pass.done;
+    walk.opts = pass.opts;
     if out.failed() {
         return Err(EncodeError::SystemLimit);
     }
     *ext = out.len();
-    *reds -= consumed as i64;
+    *reds -= pass.consumed as i64;
     if done {
         ctx.store_in_vec(meta, *ext, None);
     } else {

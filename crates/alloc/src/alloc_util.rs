@@ -5,8 +5,14 @@ use crate::mseg::{CacheConfig, CallCount, MsegAllocator, MsegOptions, Segment, S
 use crate::raw::{CarrierRef, MapError, NODE_WORDS, NodeRef, RawRegion, WordView, page_size};
 use std::collections::HashSet as StdHashSet;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+
+mod cpool;
+
+use crate::ddq::DdTail;
+pub(crate) use cpool::{CarrierPool, get_used_allctr_cpool, homecoming_carrier};
+use cpool::{carrier_list_link, carrier_list_unlink};
 
 /// Multiplicative hasher for the integer keys of the allocator model; SipHash dominated the hot path.
 #[derive(Default)]
@@ -498,6 +504,8 @@ struct Block {
 enum TreeId {
     Carriers,
     Blocks(CarrierRef),
+    /// `allctr->cpool.pooled_tree`: the origin's pooled carriers by largest free block.
+    Pooled,
 }
 
 const _: () = assert!(cfg!(target_endian = "little"));
@@ -797,90 +805,6 @@ struct CarrierList {
     last: usize,
 }
 
-/// An abandoned multiblock carrier on its way to the pool or home. Everything about it is in
-/// its header, as for the `Carrier_t *` erts links into the pool; dropping it unmaps it.
-pub(crate) struct CarrierTransfer {
-    crr: CarrierRef,
-}
-
-impl CarrierTransfer {
-    /// Addresses of the allocated blocks, walked through the block headers.
-    #[cfg(test)]
-    pub(crate) fn allocated_blocks(&self) -> Vec<u64> {
-        let mut blocks = Vec::new();
-        let mut blk = self.crr.start() + AOFF_MBC_HEADER;
-        loop {
-            let header = self.crr.load(blk);
-            let (size, free) = if header & FREE != 0 {
-                (header & MBC_FBLK_SZ_MASK, true)
-            } else {
-                (header & MBC_ABLK_SZ_MASK, false)
-            };
-            if !free {
-                blocks.push(blk as u64);
-            }
-            if header & LAST != 0 {
-                return blocks;
-            }
-            blk += size;
-        }
-    }
-
-    /// `crr->cpool.orig_allctr`.
-    pub(crate) fn origin_instance(&self) -> usize {
-        self.crr.orig_allctr()
-    }
-
-    /// Marks the carrier as inserted in the pool: its owner word names the origin instance with
-    /// IN_POOL set, and HOMECOMING when `abandoner` is not the origin.
-    ///
-    /// Port of cpool_insert and abandon_carrier, erl_alloc_util.c, OTP-29.1.1. The caller holds
-    /// the pool (or homecoming) lock and has already inserted the carrier, so a thread that reads
-    /// IN_POOL and then takes that lock finds the carrier there.
-    pub(crate) fn set_in_pool(&self, abandoner: usize) {
-        let origin = self.origin_instance();
-        let flags = if origin == abandoner {
-            CRR_ALCTR_FLG_IN_POOL
-        } else {
-            CRR_ALCTR_FLG_IN_POOL | CRR_ALCTR_FLG_HOMECOMING
-        };
-        WordView::new(self.crr.start() as *mut u64, CARRIER_ALLCTR_WORD + 1).atomic_store(
-            CARRIER_ALLCTR_WORD,
-            crr_allctr_word(origin, flags),
-            Ordering::Release,
-        );
-    }
-
-    /// The largest free block of the carrier (`crr->cpool.max_size`): the size word of its
-    /// carrier tree node, which `aoff_remove_mbc` leaves in place.
-    fn largest_free(&self) -> usize {
-        self.crr.load(self.crr.aoff_tree_node()) & MBC_FBLK_SZ_MASK
-    }
-
-    /// Address of the carrier, as `get_used_allctr` finds it from a block.
-    pub(crate) fn carrier_address(&self) -> usize {
-        self.crr.start()
-    }
-
-    /// `(CARRIER_SZ, cpool.blocks[ix], cpool.blocks_size[ix])` for `mbcs_pool` info.
-    pub(crate) fn pool_summary(&self) -> (usize, usize, usize) {
-        let (blocks, blocks_size) = self.crr.blocks_stat();
-        (self.crr.size(), blocks, blocks_size)
-    }
-
-    /// The carrier, now owned by the caller.
-    fn into_crr(self) -> CarrierRef {
-        std::mem::ManuallyDrop::new(self).crr
-    }
-}
-
-impl Drop for CarrierTransfer {
-    /// A carrier still in a pool or a homecoming list when the allocators are torn down.
-    fn drop(&mut self) {
-        drop(carrier_region(self.crr));
-    }
-}
-
 /// The mapping of carrier `crr`, rebuilt from its header (`CARRIER_SZ`) to be released, as erts
 /// frees a carrier from its address and size (`erts_mseg_dealloc(crr, CARRIER_SZ(crr))`,
 /// `sys_dealloc`).
@@ -890,20 +814,6 @@ fn carrier_region(crr: CarrierRef) -> RawRegion {
     // bytes at `crr.start()` (the header records the length the mapping was created with), it
     // is unlinked from every list, tree and transfer, and no other owner of the mapping exists.
     unsafe { RawRegion::from_raw_parts(crr.start(), crr.size()) }
-}
-
-/// The carrier pool shared by the instances of one allocator, which each point to it.
-///
-/// Port of the cpool sentinel `allctr->cpool.sentinel` and its counters (`ErtsAlcCPoolData_t`,
-/// erl_alloc_util.c), OTP-29.1.1. erts links pooled carriers through `crr->cpool.next/prev` in a
-/// lock-free list; the carriers here are kept in a locked vector (see Known gaps of the
-/// alloc_carrier_list round).
-#[derive(Default)]
-pub(crate) struct CarrierPool {
-    pub(crate) carriers: Mutex<Vec<CarrierTransfer>>,
-    /// Number of pooled carriers, read without the pool lock before a fetch.
-    pub(crate) pooled: AtomicUsize,
-    pub(crate) stats: Mutex<CarrierPoolStats>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1053,8 +963,18 @@ enum FreeListId {
 #[repr(C)]
 pub struct AllocUtil {
     strategy: Strategy,
-    /// `allctr->cpool.sentinel`: the carrier pool of a pool-managed instance.
+    /// `allctr->cpool.sentinel`: the carrier pool, present when the pool is enabled for this
+    /// instance (`ERTS_ALC_IS_CPOOL_ENABLED`).
     cpool: Option<Arc<CarrierPool>>,
+    /// The delayed-dealloc queues of the instances sharing the pool (`orig_allctr->dd.q`), where
+    /// a carrier is sent home.
+    dd_queues: Option<Arc<[DdTail]>>,
+    /// `allctr->cpool.pooled_tree`.
+    pooled_tree: usize,
+    /// `allctr->cpool.dc_list`: empty carriers waiting for thread progress before release.
+    dc_list: CarrierList,
+    /// The call counters of `allctr->cpool.stat`.
+    cpool_stat: CarrierPoolStats,
     /// Whether `check_abandon_carrier` can ever act: abandoning is enabled by the options, the
     /// instance is pool managed and the strategy is an aoff one. Fixed at creation, so a free
     /// on an instance without a carrier pool tests one byte next to the strategy.
@@ -1076,7 +996,6 @@ pub struct AllocUtil {
     /// its header.
     mbc_list: CarrierList,
     sbc_list: CarrierList,
-    pending_carriers: Vec<CarrierTransfer>,
     options: AllocUtilOptions,
     stats: AllocStats,
     class_stats: [ClassStats; 2],
@@ -1122,19 +1041,31 @@ impl AllocUtil {
         options: AllocUtilOptions,
         allocation_type: &'static str,
         instance_index: usize,
-        cpool: Option<Arc<CarrierPool>>,
+        cpool: Option<(Arc<CarrierPool>, Arc<[DdTail]>)>,
     ) -> Self {
+        // Port of the `!init->ts && init->acul && init->acnl && init->cp >= 0` test of
+        // erts_alcu_start, erl_alloc_util.c, OTP-29.1.1: the caller passes a pool only to the
+        // instances created with `ts = 0`; the pool needs the aoff carrier tree.
+        let enabled = options.acul != 0
+            && options.acnl != 0
+            && options.cpool.is_some()
+            && cpool.is_some()
+            && is_aoff(strategy);
+        let (cpool, dd_queues) = match cpool {
+            Some((pool, queues)) if enabled => (Some(pool), Some(queues)),
+            _ => (None, None),
+        };
         Self {
             strategy,
             options,
             allocation_type,
             instance_index,
-            abandon: options.acul != 0
-                && options.acnl != 0
-                && options.cpool.is_some()
-                && cpool.is_some()
-                && is_aoff(strategy),
+            abandon: enabled,
             cpool,
+            dd_queues,
+            pooled_tree: 0,
+            dc_list: CarrierList::default(),
+            cpool_stat: CarrierPoolStats::default(),
             abandon_limit: 0,
             #[cfg(test)]
             carrier_walks: std::cell::Cell::new(0),
@@ -1153,7 +1084,6 @@ impl AllocUtil {
             stats: AllocStats::default(),
             class_stats: [ClassStats::default(); 2],
             mseg: MsegAllocator::new(0, CacheConfig::default()),
-            pending_carriers: Vec::new(),
             carrier_arena: None,
         }
     }
@@ -1340,7 +1270,14 @@ impl AllocUtil {
     #[cold]
     #[inline(never)]
     fn new_mbc_block(&mut self, block_size: usize) -> Result<(usize, CarrierRef), AllocError> {
-        if self.abandon && self.cpool_fetch(block_size)? {
+        if self.abandon
+            && (crate::sspa::progress_ops().is_managed)()
+            && let Some(crr) = self.cpool_fetch(block_size)
+        {
+            self.stat_mbc_cpool_fetch(crr);
+            self.cpool_stat.fetch.inc();
+            self.link_carrier(false, crr);
+            self.aoff_add_mbc(crr);
             return self
                 .choose_aoff_block(block_size)
                 .ok_or(AllocError::Corrupt);
@@ -1355,6 +1292,21 @@ impl AllocUtil {
     /// comes from the block header (`IS_SBC_BLK`, `BLK_TO_SBC`, `ABLK_TO_MBC`).
     #[inline]
     pub fn free(&mut self, allocation: Allocation) -> Result<(), AllocError> {
+        self.free_busy(allocation, &mut None)
+    }
+
+    /// [`AllocUtil::free`] for a block whose carrier the caller may have claimed with BUSY
+    /// (`busy`, from [`get_used_allctr_cpool`]): a block of this instance's own pooled carrier
+    /// is freed in place. `busy` is cleared when the free destroyed the carrier.
+    ///
+    /// Port of `do_erts_alcu_free` / `mbc_free` with `busy_pcrr_pp`, erl_alloc_util.c,
+    /// OTP-29.1.1.
+    #[inline]
+    pub(crate) fn free_busy(
+        &mut self,
+        allocation: Allocation,
+        busy: &mut Option<CarrierRef>,
+    ) -> Result<(), AllocError> {
         self.stats.free_calls += 1;
         let blk = allocation.id as usize;
         let header = WordView::new(blk as *mut u64, 1)
@@ -1369,8 +1321,20 @@ impl AllocUtil {
         }
         let crr = self.crr(ablk_to_mbc(blk, header));
         debug_assert!(blk >= crr.start() + self.mbc_header_size() && crr.holds(blk));
-        self.block_removed(false, size);
-        self.mbc_free(crr, blk)
+        let busy_carrier = busy.is_some();
+        self.stat_cpool_mbc_blk_free(crr, busy_carrier, size);
+        self.mbc_free(crr, blk, busy_carrier.then_some(busy))
+    }
+
+    /// Port of stat_cpool_mbc_blk_free, erl_alloc_util.c, OTP-29.1.1: a block of a BUSY pooled
+    /// carrier leaves the pool statistics of its origin, any other the instance's.
+    #[inline(always)]
+    fn stat_cpool_mbc_blk_free(&mut self, crr: CarrierRef, busy: bool, size: usize) {
+        if !busy {
+            self.block_removed(false, size);
+        } else {
+            self.cpool_blk_free(crr, size);
+        }
     }
 
     /// Port of mbc_free, erl_alloc_util.c, OTP-29.1.1: the block `blk` with header word `header`
@@ -1378,7 +1342,12 @@ impl AllocUtil {
     /// on header words, and the result is linked into the free index, or its carrier is
     /// destroyed when it became the one empty block of a carrier other than the main carrier.
     #[inline(always)]
-    fn mbc_free(&mut self, crr: CarrierRef, blk: usize) -> Result<(), AllocError> {
+    fn mbc_free(
+        &mut self,
+        crr: CarrierRef,
+        blk: usize,
+        busy: Option<&mut Option<CarrierRef>>,
+    ) -> Result<(), AllocError> {
         let header = crr.load(blk);
         let mut start = blk;
         let mut size = header & MBC_ABLK_SZ_MASK;
@@ -1436,10 +1405,35 @@ impl AllocUtil {
             && start == crr.start() + self.mbc_header_size()
             && crr.start() != self.main_carrier
         {
-            return self.remove_carrier(crr);
+            self.destroy_mbc(crr, busy);
+            return Ok(());
         }
         self.link_free_in(crr, start, size)?;
-        self.check_abandon_carrier(crr)
+        if busy.as_ref().is_some_and(|busy| busy.is_some()) {
+            self.update_pooled_tree(crr, size);
+            Ok(())
+        } else {
+            self.check_abandon_carrier(crr)
+        }
+    }
+
+    /// Port of the multiblock branch of destroy_carrier, erl_alloc_util.c, OTP-29.1.1: a BUSY
+    /// pooled carrier leaves the pool (its statistics left the instance when it was abandoned),
+    /// any other leaves the instance; then the carrier is scheduled for release.
+    fn destroy_mbc(&mut self, crr: CarrierRef, busy: Option<&mut Option<CarrierRef>>) {
+        if let Some(busy) = busy
+            && busy.take().is_some()
+        {
+            let iallctr = crr.allctr().load(Ordering::Relaxed);
+            crr.allctr().store(
+                iallctr & !(CRR_ALCTR_FLG_IN_POOL | cpool::CRR_ALCTR_FLG_BUSY),
+                Ordering::Relaxed,
+            );
+            self.cpool_delete_own(crr);
+        } else {
+            self.stat_mbc_free(crr);
+        }
+        self.schedule_dealloc_carrier(crr);
     }
 
     /// Frees the block of a single-block carrier, which destroys the carrier.
@@ -1506,18 +1500,19 @@ impl AllocUtil {
     /// Whether `start` is a carrier of this instance, by a walk of both carrier lists; only
     /// for debug checks and the validator.
     fn is_own_carrier(&self, start: usize) -> bool {
-        [self.mbc_list, self.sbc_list].iter().any(|list| {
-            let mut next = list.first;
-            while next != 0 {
-                if next == start {
-                    return true;
+        self.is_own_busy_carrier(start)
+            || [self.mbc_list, self.sbc_list].iter().any(|list| {
+                let mut next = list.first;
+                while next != 0 {
+                    if next == start {
+                        return true;
+                    }
+                    next = WordView::new((next + CRR_NEXT_BYTE) as *mut u64, 1)
+                        .read_word(0)
+                        .expect("carrier next word") as usize;
                 }
-                next = WordView::new((next + CRR_NEXT_BYTE) as *mut u64, 1)
-                    .read_word(0)
-                    .expect("carrier next word") as usize;
-            }
-            false
-        })
+                false
+            })
     }
 
     /// The carrier of this instance holding the word at `key`, by a walk of both carrier
@@ -1695,22 +1690,6 @@ impl AllocUtil {
         Ok(())
     }
 
-    /// The tests of check_abandon_carrier, in the order of erts. The precomputed `abandon` flag
-    /// stands for the checks of the pool and the strategy.
-    #[inline(always)]
-    fn abandon_decision(&self, crr: CarrierRef) -> bool {
-        if !self.abandon || self.blocks_size_current(false) > self.abandon_limit {
-            return false;
-        }
-        if self.pending_carriers.len() >= self.options.acnl {
-            return false;
-        }
-        if crr.start() == self.main_carrier || crr.blocks_size() > crr.abandon_limit() {
-            return false;
-        }
-        self.aoff_largest_fblk_in_mbc(crr) >= self.options.acfml
-    }
-
     /// The same decision recomputed by walking every carrier, for the tests.
     #[cfg(test)]
     fn abandon_decision_by_walk(&self, crr: CarrierRef) -> bool {
@@ -1722,7 +1701,7 @@ impl AllocUtil {
 
     #[cfg(test)]
     fn abandon_decision_walk_inner(&self, crr: CarrierRef) -> bool {
-        if !self.abandon || self.pending_carriers.len() >= self.options.acnl {
+        if !self.abandon || self.cpool_no_carriers() >= self.options.acnl {
             return false;
         }
         if crr.is_sbc() || crr.start() == self.main_carrier {
@@ -1756,43 +1735,6 @@ impl AllocUtil {
             && largest_free >= self.options.acfml
     }
 
-    /// Port of abandon_carrier, erl_alloc_util.c, OTP-29.1.1: STAT_MBC_CPOOL_ABANDON,
-    /// `unlink_carrier(&allctr->mbc_list)`, `remove_mbc` (the carrier node only: the free blocks
-    /// stay in the carrier's own tree), `carrier_mem_discard_free_blocks`, then the pool insert.
-    #[inline(never)]
-    fn abandon_carrier(&mut self, crr: CarrierRef) -> Result<(), AllocError> {
-        if crr.is_sbc() || crr.start() == self.main_carrier {
-            return Err(AllocError::Corrupt);
-        }
-        let size = crr.size();
-        let mseg = crr.is_mseg();
-        let (blocks, blocks_size) = crr.blocks_stat();
-        self.class_stats[0].blocks.current -= blocks;
-        self.set_blocks_size(false, self.blocks_size_current(false) - blocks_size);
-        if mseg {
-            self.mseg.release_transferred(size);
-        }
-        self.carrier_removed(false, mseg, size);
-        self.stats.carriers -= 1;
-        self.stats.carriers_size -= size;
-        if mseg {
-            self.stats.mseg_carriers -= 1;
-            self.stats.mseg_carriers_size -= size;
-        } else {
-            self.stats.sys_alloc_carriers -= 1;
-            self.stats.sys_alloc_carriers_size -= size;
-        }
-        // `remove_mbc` before `unlink_carrier` (erts: the reverse): the debug link checks of
-        // the carrier tree accept only nodes of listed carriers.
-        self.aoff_remove_mbc(crr);
-        self.unlink_carrier(false, crr);
-        self.discard_free_blocks(crr)?;
-        // erts inserts into the pool here (cpool_insert); the instance layer publishes the
-        // parked carrier after the operation (see Known gaps of alloc_carrier_list).
-        self.pending_carriers.push(CarrierTransfer { crr });
-        Ok(())
-    }
-
     /// Port of carrier_mem_discard_free_blocks, erl_alloc_util.c, OTP-29.1.1: whole pages of the
     /// free blocks after their tree node go back to the OS.
     fn discard_free_blocks(&mut self, crr: CarrierRef) -> Result<(), AllocError> {
@@ -1823,90 +1765,11 @@ impl AllocUtil {
         Ok(())
     }
 
-    #[inline(always)]
-    pub(crate) fn has_pending_carriers(&self) -> bool {
-        !self.pending_carriers.is_empty()
-    }
-
-    pub(crate) fn take_pending_carriers(&mut self) -> Vec<CarrierTransfer> {
-        std::mem::take(&mut self.pending_carriers)
-    }
-
-    /// Takes a pooled carrier with a free block of at least `size` bytes and imports it; true
-    /// when one was found.
-    ///
-    /// Port of `cpool_fetch` (erl_alloc_util.c), OTP-29.1.1, called from `create_carrier` after
-    /// `get_free_block` missed. The carrier is imported under the pool lock, so its new owner
-    /// word is in place before another thread can look for it.
-    fn cpool_fetch(&mut self, size: usize) -> Result<bool, AllocError> {
-        let Some(cpool) = self.cpool.clone() else {
-            return Ok(false);
-        };
-        if cpool.pooled.load(Ordering::Acquire) == 0 {
-            return Ok(false);
-        }
-        let mut pool = cpool.carriers.lock().expect("carrier-pool lock poisoned");
-        let mut skipped_small = 0;
-        let index = pool.iter().position(|transfer| {
-            let fits = transfer.largest_free() >= size;
-            if !fits {
-                skipped_small += 1;
-            }
-            fits
-        });
-        if skipped_small != 0 {
-            let mut stats = cpool.stats.lock().expect("pool-stats lock poisoned");
-            for _ in 0..skipped_small {
-                stats.skip_size.inc();
-            }
-        }
-        let Some(index) = index else {
-            return Ok(false);
-        };
-        let transfer = pool.swap_remove(index);
-        cpool.pooled.fetch_sub(1, Ordering::AcqRel);
-        self.import_carrier_transfer(transfer)?;
-        drop(pool);
-        // INC_CC(allctr->cpool.stat.fetch)
-        cpool
-            .stats
-            .lock()
-            .expect("pool-stats lock poisoned")
-            .fetch
-            .inc();
-        Ok(true)
-    }
-
-    pub(crate) fn carrier_pool_limit(&self) -> usize {
-        self.options.acnl
-    }
-
-    /// Takes over an abandoned carrier: its owner word names this instance, it is linked into
-    /// `mbc_list` and its carrier node into the carrier tree. Its blocks keep their addresses
-    /// and its free blocks their tree in the header.
-    ///
-    /// Port of the fetch half of cpool_fetch / cpool_delete and of `aoff_add_mbc`,
-    /// erl_alloc_util.c and erl_ao_firstfit_alloc.c, OTP-29.1.1, with STAT_MBC_CPOOL_FETCH.
-    pub(crate) fn import_carrier_transfer(
-        &mut self,
-        transfer: CarrierTransfer,
-    ) -> Result<(), AllocError> {
-        if !is_aoff(self.strategy) || transfer.crr.is_sbc() {
-            return Err(AllocError::Corrupt);
-        }
-        let crr = transfer.into_crr();
-        WordView::new(crr.start() as *mut u64, CARRIER_ALLCTR_WORD + 1).atomic_store(
-            CARRIER_ALLCTR_WORD,
-            crr_allctr_word(self.instance_index, 0),
-            Ordering::Release,
-        );
-        self.link_carrier(false, crr);
-        self.aoff_add_mbc(crr);
+    /// Port of STAT_MBC_CPOOL_FETCH, erl_alloc_util.c, OTP-29.1.1: a fetched carrier and its
+    /// blocks join the instance's statistics.
+    fn stat_mbc_cpool_fetch(&mut self, crr: CarrierRef) {
         let size = crr.size();
         let mseg = crr.is_mseg();
-        if mseg {
-            self.mseg.adopt_existing(size);
-        }
         self.stats.carriers += 1;
         self.stats.carriers_size += size;
         self.carrier_added(false, mseg, size);
@@ -1923,7 +1786,26 @@ impl AllocUtil {
         Self::update_series(&mut class.blocks);
         self.set_blocks_size(false, self.blocks_size_current(false) + blocks_size);
         self.update_carrier_peak();
-        Ok(())
+    }
+
+    /// Port of STAT_MBC_FREE with unlink_carrier and remove_mbc, the non-pooled half of
+    /// destroy_carrier, erl_alloc_util.c, OTP-29.1.1.
+    fn stat_mbc_free(&mut self, crr: CarrierRef) {
+        let (mseg, size) = (crr.is_mseg(), crr.size());
+        if is_aoff(self.strategy) {
+            self.aoff_remove_mbc(crr);
+        }
+        self.unlink_carrier(false, crr);
+        self.carrier_removed(false, mseg, size);
+        self.stats.carriers -= 1;
+        self.stats.carriers_size -= size;
+        if mseg {
+            self.stats.mseg_carriers -= 1;
+            self.stats.mseg_carriers_size -= size;
+        } else {
+            self.stats.sys_alloc_carriers -= 1;
+            self.stats.sys_alloc_carriers_size -= size;
+        }
     }
 
     /// Resizes a block in the branch order of `do_erts_alcu_realloc`, then returns the resized
@@ -2038,7 +1920,7 @@ impl AllocUtil {
             size.min(old_block_size - BLOCK_HEADER),
         );
         self.block_removed(false, old_block_size);
-        self.mbc_free(crr, blk)?;
+        self.mbc_free(crr, blk, None)?;
         Ok(Allocation {
             id: new_blk as u64,
             size,
@@ -2099,7 +1981,7 @@ impl AllocUtil {
                             size.min(old_block_size - BLOCK_HEADER),
                         );
                         self.block_removed(false, old_block_size);
-                        self.mbc_free(crr, blk)?;
+                        self.mbc_free(crr, blk, None)?;
                         return Ok(new_blk);
                     }
                     return self.mbc_realloc_into_previous(
@@ -2231,7 +2113,7 @@ impl AllocUtil {
                 size.min(old_block_size - BLOCK_HEADER),
             );
             self.block_removed(false, old_block_size);
-            self.mbc_free(crr, blk)?;
+            self.mbc_free(crr, blk, None)?;
             return Ok(new_blk);
         }
 
@@ -2250,7 +2132,7 @@ impl AllocUtil {
                 size.min(old_block_size - BLOCK_HEADER),
             );
             self.block_removed(false, old_block_size);
-            self.mbc_free(crr, blk)?;
+            self.mbc_free(crr, blk, None)?;
             return Ok(new_blk);
         }
 
@@ -2394,7 +2276,19 @@ impl AllocUtil {
                 sys_free: call_count(self.stats.sys_free_calls),
                 sys_realloc: call_count(self.stats.sys_realloc_calls),
             },
-            mbcs_pool: None,
+            // Port of info_cpool, erl_alloc_util.c, OTP-29.1.1: only an instance with the pool
+            // enabled reports it, with its own statistics and call counters.
+            mbcs_pool: self.cpool.as_ref().map(|pool| {
+                let (carriers, carriers_size, blocks, blocks_size) =
+                    pool.read_stat(self.instance_index);
+                CarrierPoolStats {
+                    carriers,
+                    carriers_size,
+                    blocks,
+                    blocks_size,
+                    ..self.cpool_stat
+                }
+            }),
         }
     }
 
@@ -2823,11 +2717,17 @@ impl AllocUtil {
             return Err(AllocError::Overflow);
         }
         let (base, size) = memory.into_raw_parts();
-        let cpool = (
-            0,
-            percent_limit(size, self.options.acul),
-            percent_limit(size, self.options.acful),
-        );
+        // Port of cpool_init_carrier_data, erl_alloc_util.c, OTP-29.1.1: the limits are zero
+        // without the pool.
+        let cpool = if self.abandon {
+            (
+                0,
+                percent_limit(size, self.options.acul),
+                percent_limit(size, self.options.acful),
+            )
+        } else {
+            (0, 0, 0)
+        };
         let crr = self.new_carrier(base, size, if mseg { MSEG_CARRIER } else { 0 }, cpool);
         if is_main {
             self.main_carrier = base;
@@ -2890,6 +2790,7 @@ impl AllocUtil {
             crr.store(base + CPOOL_TOTAL_BLOCKS_SIZE_BYTE, cpool.0);
             crr.store(base + CPOOL_ABANDON_LIMIT_BYTE, cpool.1);
             crr.store(base + CPOOL_DISCARD_LIMIT_BYTE, cpool.2);
+            self.cpool_init_carrier_data(crr);
         }
         self.link_carrier(sbc, crr);
         crr
@@ -2903,19 +2804,7 @@ impl AllocUtil {
         } else {
             &mut self.mbc_list
         };
-        crr.set_next(0);
-        if list.last == 0 {
-            debug_assert_eq!(list.first, 0);
-            list.first = crr.start();
-            list.last = crr.start();
-            crr.set_prev(0);
-        } else {
-            let last = Self::crr_unlinked(list.last);
-            debug_assert_eq!(last.next(), 0);
-            crr.set_prev(list.last);
-            last.set_next(crr.start());
-            list.last = crr.start();
-        }
+        carrier_list_link(list, crr);
     }
 
     /// Port of unlink_carrier, erl_alloc_util.c, OTP-29.1.1.
@@ -2925,18 +2814,17 @@ impl AllocUtil {
         } else {
             &mut self.mbc_list
         };
-        if list.first == crr.start() {
-            debug_assert_eq!(crr.prev(), 0);
-            list.first = crr.next();
+        carrier_list_unlink(list, crr);
+    }
+
+    /// Port of dealloc_mbc / dealloc_carrier, erl_alloc_util.c, OTP-29.1.1.
+    fn dealloc_mbc(&mut self, crr: CarrierRef) {
+        if crr.is_mseg() {
+            self.stats.mseg_dealloc_calls += 1;
         } else {
-            Self::crr_unlinked(crr.prev()).set_next(crr.next());
+            self.stats.sys_free_calls += 1;
         }
-        if list.last == crr.start() {
-            debug_assert_eq!(crr.next(), 0);
-            list.last = crr.prev();
-        } else {
-            Self::crr_unlinked(crr.next()).set_prev(crr.prev());
-        }
+        self.release_carrier(crr);
     }
 
     /// Repairs the list neighbors after `mseg_realloc` or `sys_realloc` moved a carrier.
@@ -3124,7 +3012,7 @@ impl AllocUtil {
     fn is_tree_node_address(&self, key: usize) -> bool {
         self.carrier_of(key).is_some_and(|crr| {
             key.is_multiple_of(WORD) && key + NODE_WORDS * WORD <= crr.start() + crr.size()
-        })
+        }) || (key.is_multiple_of(WORD) && self.pool_side_carrier(key).is_some())
     }
 
     /// Root of `tree`.
@@ -3132,6 +3020,7 @@ impl AllocUtil {
     fn root_of<const A: bool>(&self, tree: TreeId) -> usize {
         match tree {
             TreeId::Carriers => self.aoff_carrier_root,
+            TreeId::Pooled => self.pooled_tree,
             TreeId::Blocks(crr) if A => crr.aoff_root(),
             TreeId::Blocks(_) => self.free_root,
         }
@@ -3142,6 +3031,7 @@ impl AllocUtil {
     fn set_root_of<const A: bool>(&mut self, tree: TreeId, root: usize) {
         match tree {
             TreeId::Carriers => self.aoff_carrier_root = root,
+            TreeId::Pooled => self.pooled_tree = root,
             TreeId::Blocks(crr) if A => crr.set_aoff_root(root),
             TreeId::Blocks(_) => self.free_root = root,
         }
@@ -3263,7 +3153,16 @@ impl AllocUtil {
     /// Port of aoff_remove_mbc, erl_ao_firstfit_alloc.c, OTP-29.1.1: only the carrier node
     /// leaves the carrier tree; the carrier's free blocks stay in its own tree.
     fn aoff_remove_mbc(&mut self, crr: CarrierRef) {
-        self.delete_tree_node::<true>(TreeId::Carriers, crr.aoff_tree_node());
+        let node = self.tn::<true>(crr.aoff_tree_node());
+        // IS_CRR_IN_TREE
+        if node.parent() == 0 && self.aoff_carrier_root != node.key() {
+            return;
+        }
+        self.delete_tree_node::<true>(TreeId::Carriers, node.key());
+        node.set_parent(0);
+        node.set_left(0);
+        node.set_right(0);
+        node.set_max(node.size());
     }
 
     /// Inserts the free block into the OTP intrusive bestfit tree/list.
@@ -3387,11 +3286,13 @@ impl AllocUtil {
     /// so no walk to the root follows.
     #[inline(never)]
     fn insert_tree_node<const A: bool>(&mut self, node: usize, size: usize, crr: CarrierRef) {
-        let block_node = !(A && node == crr.aoff_tree_node());
+        let block_node = !(A && (node == crr.aoff_tree_node() || node == crr.pooled_node()));
         let tree = if block_node {
             TreeId::Blocks(crr)
-        } else {
+        } else if node == crr.aoff_tree_node() {
             TreeId::Carriers
+        } else {
+            TreeId::Pooled
         };
         let by_address = !block_node || self.strategy == Strategy::Aoff;
         let bestfit = block_node && matches!(self.strategy, Strategy::BestFit | Strategy::AoffCbf);
@@ -4276,7 +4177,9 @@ impl Drop for AllocUtil {
     /// Port of the carrier destruction of erts_alcu_stop, erl_alloc_util.c, OTP-29.1.1: every
     /// carrier still on `mbc_list` / `sbc_list` is unmapped.
     fn drop(&mut self) {
-        for crr in self.all_carriers() {
+        let mut carriers = self.all_carriers();
+        carriers.extend(self.carriers_of(self.dc_list));
+        for crr in carriers {
             drop(carrier_region(crr));
         }
     }
@@ -4404,6 +4307,7 @@ fn block_size(n: usize, strategy: Strategy) -> Result<usize, AllocError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ddq::DdStatus;
     use proptest::{prop_assert, prop_assert_eq, proptest, test_runner::Config as ProptestConfig};
     #[test]
     fn otp_header_layout_matches_arm64_abi() {
@@ -4897,16 +4801,68 @@ mod tests {
         }
     }
 
-    fn drop_abandoned(
-        allocator: &mut AllocUtil,
-        live: &mut Vec<Allocation>,
-        abandoned: &mut usize,
-    ) {
-        for transfer in allocator.take_pending_carriers() {
-            *abandoned += 1;
-            let gone = transfer.allocated_blocks();
-            live.retain(|allocation| !gone.contains(&allocation.id));
+    /// Thread progress of one managed thread that always has passed every value, so the pool
+    /// fetches (`erts_thr_progress_is_managed_thread`) and releases at once.
+    fn managed_progress() {
+        let _ = crate::sspa::install_progress_ops(crate::sspa::ProgressOps {
+            current: |_| 0,
+            later: || 2,
+            has_reached: |_, _| true,
+            is_managed: || true,
+        });
+    }
+
+    /// A carrier pool and delayed-dealloc queues for `instances` instances.
+    fn pool_parts(instances: usize) -> (Arc<CarrierPool>, Arc<[DdTail]>) {
+        let queues: Arc<[DdTail]> = (0..instances).map(|_| DdTail::new()).collect();
+        for tail in queues.iter() {
+            tail.init();
         }
+        (CarrierPool::new(instances), queues)
+    }
+
+    fn pooled_instance(
+        strategy: Strategy,
+        options: AllocUtilOptions,
+        ix: usize,
+        parts: &(Arc<CarrierPool>, Arc<[DdTail]>),
+    ) -> AllocUtil {
+        managed_progress();
+        AllocUtil::new_for_instance(
+            strategy,
+            options,
+            "eheap_alloc",
+            ix,
+            Some((Arc::clone(&parts.0), Arc::clone(&parts.1))),
+        )
+    }
+
+    /// Frees a block of the instance, in place when it is in the instance's pooled carrier, as
+    /// `erts_alcu_free_thr_pref` does through `get_used_allctr`.
+    fn free_own(allocator: &mut AllocUtil, allocation: Allocation) {
+        let (used, mut busy) =
+            get_used_allctr_cpool(allocator.instance_index, allocation.payload_address());
+        assert_eq!(used.instance, allocator.instance_index);
+        allocator.free_busy(allocation, &mut busy).unwrap();
+        allocator.clear_busy_pool_carrier(busy);
+    }
+
+    /// Hands the homecoming carriers queued for instance `ix` to it
+    /// (`handle_delayed_dealloc`).
+    fn take_homecomings(allocator: &mut AllocUtil, queues: &[DdTail]) -> usize {
+        let progress = crate::sspa::progress_ops();
+        let tail = &queues[allocator.instance_index];
+        let mut head = crate::ddq::DdHead::new(tail, progress);
+        let mut taken = 0;
+        for _ in 0..4 {
+            head.check_incoming(tail, progress);
+            while let Some(node) = head.dequeue(tail) {
+                let carrier = homecoming_carrier(node).expect("only carriers were queued");
+                allocator.handle_homecoming(carrier);
+                taken += 1;
+            }
+        }
+        taken
     }
 
     #[test]
@@ -4919,13 +4875,8 @@ mod tests {
 
     #[test]
     fn abandon_decision_from_counters_matches_carrier_walk_and_frees_do_not_walk() {
-        let mut allocator = AllocUtil::new_for_instance(
-            Strategy::AoffCbf,
-            abandon_options(),
-            "eheap_alloc",
-            0,
-            Some(Arc::default()),
-        );
+        let parts = pool_parts(1);
+        let mut allocator = pooled_instance(Strategy::AoffCbf, abandon_options(), 0, &parts);
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         let mut next = move || {
             state ^= state << 13;
@@ -4944,21 +4895,25 @@ mod tests {
             } else if roll % 9 == 0 {
                 let at = (next() as usize) % live.len();
                 let size = 16 + (next() % 3000) as usize;
-                if let Ok(moved) = allocator.realloc(live[at], size) {
+                // A block of the pooled carrier is reallocated by the instance layer.
+                if get_used_allctr(live[at].payload_address()).flags == 0
+                    && let Ok(moved) = allocator.realloc(live[at], size)
+                {
                     live[at] = moved;
                 }
             } else {
                 let at = (next() as usize) % live.len();
                 let victim = live.swap_remove(at);
                 let walks = allocator.carrier_walks.get();
-                let pending = allocator.pending_carriers.len();
-                allocator.free(victim).unwrap();
-                if allocator.pending_carriers.len() == pending {
+                let pooled = allocator.cpool_no_carriers();
+                free_own(&mut allocator, victim);
+                if allocator.cpool_no_carriers() == pooled {
                     assert_eq!(allocator.carrier_walks.get(), walks, "step {step}");
                     plain_frees += 1;
+                } else if allocator.cpool_no_carriers() > pooled {
+                    abandoned += 1;
                 }
             }
-            drop_abandoned(&mut allocator, &mut live, &mut abandoned);
             if step % 97 == 0 {
                 allocator.validate().unwrap_or_else(|error| {
                     panic!("allocator invalid after step {step}: {error:?}")
@@ -4968,6 +4923,16 @@ mod tests {
         allocator.validate().unwrap();
         assert!(abandoned >= 3, "{abandoned}");
         assert!(plain_frees >= 3000, "{plain_frees}");
+        assert!(
+            allocator.cpool_stat.fetch.count > 0,
+            "pooled carriers are fetched back"
+        );
+        for allocation in live {
+            free_own(&mut allocator, allocation);
+        }
+        assert_eq!(allocator.cpool_no_carriers(), 0);
+        assert!(parts.0.is_empty());
+        allocator.validate().unwrap();
     }
 
     #[test]
@@ -5006,7 +4971,7 @@ mod tests {
             },
             "eheap_alloc",
             0,
-            Some(Arc::default()),
+            Some(pool_parts(1)),
         );
         allocator.verify_abandon_by_walk = false;
         let mut blocks = Vec::new();
@@ -5021,7 +4986,7 @@ mod tests {
                 allocator.free(*allocation).unwrap();
             }
         }
-        assert!(allocator.pending_carriers.is_empty());
+        assert_eq!(allocator.cpool_no_carriers(), 0);
         let cycles: usize = std::env::var("FRAG_CYCLES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -5033,11 +4998,11 @@ mod tests {
         }
         let nanos = started.elapsed().as_nanos() as f64;
         eprintln!(
-            "abandon check: {:.1} ns per alloc+free pair, {} carriers, {} walks, {} pending",
+            "abandon check: {:.1} ns per alloc+free pair, {} carriers, {} walks, {} pooled",
             nanos / cycles as f64,
             allocator.class_stats[0].carriers.current,
             allocator.carrier_walks.get(),
-            allocator.pending_carriers.len()
+            allocator.cpool_no_carriers()
         );
     }
 
@@ -5228,13 +5193,8 @@ mod tests {
             cpool: Some('J'),
             ..Default::default()
         };
-        let mut a = AllocUtil::new_for_instance(
-            Strategy::AoffCbf,
-            opts,
-            "ets_alloc",
-            3,
-            Some(Arc::default()),
-        );
+        let parts = pool_parts(8);
+        let mut a = pooled_instance(Strategy::AoffCbf, opts, 3, &parts);
         // Fill main MBC, then allocate across >16 superalignment units (16 KiB each) in a 512 KiB MBC.
         let mut blocks = Vec::new();
         for _ in 0..80 {
@@ -5263,91 +5223,192 @@ mod tests {
         assert!(sbc_umem >= 300 * 1024);
         a.free(sbc).unwrap();
 
-        // Free blocks in the second MBC until it abandons, then import into instance 7.
+        // Free blocks in the second MBC until it is abandoned into the pool.
         let survivor = blocks.pop().unwrap();
         while let Some(alloc) = blocks.pop() {
             a.free(alloc).unwrap();
-            if a.has_pending_carriers() {
+            if a.cpool_no_carriers() != 0 {
                 break;
             }
         }
-        let mut transfers = a.take_pending_carriers();
-        assert!(!transfers.is_empty(), "expected abandoned carrier");
-        // Once pooled, crr->allctr names origin instance 3 with IN_POOL set.
-        for transfer in &transfers {
-            transfer.set_in_pool(3);
-        }
+        assert_eq!(a.cpool_no_carriers(), 1, "expected abandoned carrier");
+        // Once pooled, crr->allctr names origin instance 3 with IN_POOL set, and the carrier is
+        // in the origin's pooled_tree.
         let used = get_used_allctr(survivor.payload_address());
         similar_asserts::assert_eq!(
             (used.instance, used.flags, used.blk),
             (3, CRR_ALCTR_FLG_IN_POOL, survivor.id())
         );
-        assert!(
-            transfers
-                .iter()
-                .any(|transfer| transfer.carrier_address() == used.carrier)
-        );
+        assert_ne!(a.pooled_tree, 0);
+        assert_eq!(parts.0.len(), 1);
 
-        let mut b = AllocUtil::new_for_instance(
-            Strategy::AoffCbf,
-            opts,
-            "ets_alloc",
-            7,
-            Some(Arc::default()),
-        );
-        let mut imported = Vec::new();
-        for transfer in transfers.drain(..) {
-            imported.extend(transfer_allocations(&transfer));
-            b.import_carrier_transfer(transfer).unwrap();
-        }
-        assert!(imported.iter().any(|al| al.id() == survivor.id()));
-        // After import into instance 7, crr->allctr names instance 7.
+        // Instance 7 has no room for a large block and fetches the carrier from the shared pool.
+        let mut b = pooled_instance(Strategy::AoffCbf, opts, 7, &parts);
+        let big = b.alloc(100 * 1024).unwrap();
+        assert_eq!(b.cpool_stat.fetch.count, 1);
+        assert!(parts.0.is_empty());
         let (moved_inst, moved_id, _) = used_block_from_payload(survivor.payload_address());
         similar_asserts::assert_eq!((moved_inst, moved_id), (7, survivor.id()));
         b.validate().unwrap();
-        while let Some(al) = imported.pop() {
-            b.free(al).unwrap();
-            if b.has_pending_carriers() {
-                break;
-            }
-        }
-        for homecoming in b.take_pending_carriers() {
-            // While homecoming, crr->allctr names origin instance 3 with IN_POOL and HOMECOMING.
-            homecoming.set_in_pool(7);
-            let returned = transfer_allocations(&homecoming);
-            if let Some(&al) = returned.first() {
-                let used = get_used_allctr(al.payload_address());
-                similar_asserts::assert_eq!(
-                    (used.instance, used.flags, used.blk),
-                    (3, CRR_ALCTR_FLG_IN_POOL | CRR_ALCTR_FLG_HOMECOMING, al.id())
-                );
-            }
-            a.import_carrier_transfer(homecoming).unwrap();
-            for returned in returned {
-                let (ret_inst, ret_id, _) = used_block_from_payload(returned.payload_address());
-                similar_asserts::assert_eq!((ret_inst, ret_id), (3, returned.id()));
-                blocks.push(returned);
-            }
-        }
+
+        // Instance 7 frees until it abandons the carrier: it goes into the pool again and is
+        // sent home, so crr->allctr names origin 3 with IN_POOL and HOMECOMING.
+        b.free(big).unwrap();
+        let used = get_used_allctr(survivor.payload_address());
+        similar_asserts::assert_eq!(
+            (used.instance, used.flags),
+            (3, CRR_ALCTR_FLG_IN_POOL | CRR_ALCTR_FLG_HOMECOMING)
+        );
+        assert_eq!(a.cpool_no_carriers(), 1);
+        assert_eq!(parts.0.len(), 1);
+
+        // The origin takes the homecoming message and pools the carrier in its pooled_tree.
+        assert_eq!(take_homecomings(&mut a, &parts.1), 1);
+        let used = get_used_allctr(survivor.payload_address());
+        similar_asserts::assert_eq!((used.instance, used.flags), (3, CRR_ALCTR_FLG_IN_POOL));
+        assert_ne!(a.pooled_tree, 0);
+
+        // The origin frees its blocks in place (BUSY): the emptied carrier leaves the pool and
+        // is released.
+        free_own(&mut a, survivor);
         while let Some(al) = blocks.pop() {
-            if !a.has_pending_carriers() {
-                let _ = a.free(al);
-            }
+            free_own(&mut a, al);
         }
+        assert_eq!(a.cpool_no_carriers(), 0);
+        assert!(parts.0.is_empty());
         a.validate().unwrap();
         b.validate().unwrap();
     }
 
-    /// The live allocations of a carrier in transfer, read back from their block headers.
-    fn transfer_allocations(transfer: &CarrierTransfer) -> Vec<Allocation> {
-        transfer
-            .allocated_blocks()
+    #[test]
+    fn emptied_pooled_carrier_waits_on_dc_list_for_thread_progress() {
+        static CURRENT: AtomicUsize = AtomicUsize::new(10);
+        crate::sspa::install_progress_ops(crate::sspa::ProgressOps {
+            current: |_| CURRENT.load(Ordering::Relaxed) as u64,
+            later: || 14,
+            has_reached: |_, value| CURRENT.load(Ordering::Relaxed) as u64 >= value,
+            is_managed: || true,
+        })
+        .ok()
+        .expect("first progress ops of this test process");
+        let opts = AllocUtilOptions {
+            sbct: 256 * 1024,
+            mmbcs: 128 * 1024,
+            smbcs: 512 * 1024,
+            lmbcs: 512 * 1024,
+            acul: 60,
+            acnl: 8,
+            cpool: Some('J'),
+            ..Default::default()
+        };
+        let parts = pool_parts(4);
+        let mut a = pooled_instance(Strategy::AoffCbf, opts, 1, &parts);
+        let mut blocks: Vec<Allocation> = (0..80).map(|_| a.alloc(4096).unwrap()).collect();
+        while a.cpool_no_carriers() == 0 {
+            a.free(blocks.pop().unwrap()).unwrap();
+        }
+        let (pooled, home): (Vec<_>, Vec<_>) = blocks
             .into_iter()
-            .map(|blk| Allocation {
-                id: blk,
-                size: get_used_allctr(blk as usize + BLOCK_HEADER).size,
-            })
-            .collect()
+            .partition(|al| get_used_allctr(al.payload_address()).flags != 0);
+        let carrier = get_used_allctr(pooled[0].payload_address()).carrier;
+        // The origin empties its pooled carrier in place: cpool_delete stamps it with a later
+        // thread progress value, so it waits on dc_list instead of being released.
+        let calls = a.stats.sys_free_calls + a.stats.mseg_dealloc_calls;
+        for al in pooled {
+            free_own(&mut a, al);
+        }
+        assert!(parts.0.is_empty());
+        assert_eq!(a.dc_list.first, carrier);
+        assert_eq!(a.stats.sys_free_calls + a.stats.mseg_dealloc_calls, calls);
+        // A miss in the free blocks takes it back from dc_list (the last place cpool_fetch
+        // looks).
+        let big = a.alloc(200 * 1024).unwrap();
+        assert_eq!(get_used_allctr(big.payload_address()).carrier, carrier);
+        assert_eq!(a.dc_list.first, 0);
+        a.validate().unwrap();
+        a.free(big).unwrap();
+        assert_eq!(a.dc_list.first, carrier);
+        // Once thread progress passes the stamp, the pending carrier is released.
+        let mut status = DdStatus::default();
+        a.check_pending_dealloc_carrier(Some(&mut status));
+        assert_eq!(a.dc_list.first, carrier);
+        assert!(status.need_thr_progress);
+        CURRENT.fetch_add(2, Ordering::Relaxed);
+        a.check_pending_dealloc_carrier(Some(&mut status));
+        assert_eq!(a.dc_list.first, carrier);
+        assert!(status.need_thr_progress);
+        CURRENT.fetch_add(4, Ordering::Relaxed);
+        a.check_pending_dealloc_carrier(None);
+        assert_eq!(a.dc_list.first, 0);
+        assert_eq!(
+            a.stats.sys_free_calls + a.stats.mseg_dealloc_calls,
+            calls + 1
+        );
+        for al in home {
+            free_own(&mut a, al);
+        }
+        a.validate().unwrap();
+    }
+
+    #[test]
+    fn carrier_emptied_by_another_instance_is_sent_home_and_released() {
+        let opts = AllocUtilOptions {
+            sbct: 256 * 1024,
+            mmbcs: 128 * 1024,
+            smbcs: 512 * 1024,
+            lmbcs: 512 * 1024,
+            acul: 60,
+            acnl: 8,
+            cpool: Some('J'),
+            ..Default::default()
+        };
+        let parts = pool_parts(8);
+        let mut a = pooled_instance(Strategy::AoffCbf, opts, 3, &parts);
+        let mut blocks: Vec<Allocation> = (0..80).map(|_| a.alloc(4096).unwrap()).collect();
+        while a.cpool_no_carriers() == 0 {
+            a.free(blocks.pop().unwrap()).unwrap();
+        }
+        // The pooled carrier's blocks: the ones its header names as IN_POOL.
+        let (pooled, home): (Vec<_>, Vec<_>) = blocks
+            .into_iter()
+            .partition(|al| get_used_allctr(al.payload_address()).flags != 0);
+        assert!(!pooled.is_empty());
+        // Instance 7 never abandons (`acfml` above any block), fetches the carrier and frees
+        // every block in it: the empty carrier goes home with HOMECOMING and no IN_POOL.
+        let mut b = pooled_instance(
+            Strategy::AoffCbf,
+            AllocUtilOptions {
+                acfml: usize::MAX,
+                ..opts
+            },
+            7,
+            &parts,
+        );
+        let big = b.alloc(100 * 1024).unwrap();
+        assert_eq!(b.cpool_stat.fetch.count, 1);
+        let carrier = get_used_allctr(pooled[0].payload_address()).carrier;
+        assert_eq!(get_used_allctr(big.payload_address()).carrier, carrier);
+        b.free(big).unwrap();
+        for al in pooled {
+            b.free(al).unwrap();
+        }
+        let owner = AllocUtil::crr_unlinked(carrier)
+            .allctr()
+            .load(Ordering::Relaxed);
+        assert_eq!(owner, crr_allctr_word(3, CRR_ALCTR_FLG_HOMECOMING) as usize);
+        assert!(parts.0.is_empty());
+        // The origin takes it home and releases it.
+        let calls = a.stats.sys_free_calls + a.stats.mseg_dealloc_calls;
+        assert_eq!(take_homecomings(&mut a, &parts.1), 1);
+        assert_eq!(
+            a.stats.sys_free_calls + a.stats.mseg_dealloc_calls,
+            calls + 1
+        );
+        for al in home {
+            free_own(&mut a, al);
+        }
+        a.validate().unwrap();
+        b.validate().unwrap();
     }
 
     #[test]

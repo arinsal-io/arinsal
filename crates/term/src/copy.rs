@@ -246,14 +246,14 @@ pub fn copy_shared<H: HeapAlloc + ?Sized>(
     root: Term,
     dst: &mut H,
     copy_literals: bool,
+    literals: &LiteralAreas,
 ) -> Result<Term, TermError> {
-    let literals = LiteralAreas::current();
     let skip = if copy_literals {
         LiteralSkip::None
     } else {
-        LiteralSkip::Kept(&literals)
+        LiteralSkip::Kept(literals)
     };
-    let size = size_object_inner(root, true, Default::default(), skip, Some(&literals));
+    let size = size_object_inner(root, true, Default::default(), skip, Some(literals));
     copy_term_body(
         root,
         dst,
@@ -261,7 +261,7 @@ pub fn copy_shared<H: HeapAlloc + ?Sized>(
         size,
         &mut SharedCopyCache::default(),
         skip,
-        Some(&literals),
+        Some(literals),
     )
 }
 

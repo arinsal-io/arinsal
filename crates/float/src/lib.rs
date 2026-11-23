@@ -1,6 +1,9 @@
 //! Erlang/OTP 29.1.1 float conversion without VM term dependencies.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
+mod raw;
 
 use std::fmt::Write;
 
@@ -92,15 +95,6 @@ impl BufferWriter<'_> {
 
     fn truncate(&mut self, len: usize) {
         self.len = len;
-    }
-
-    fn push(&mut self, byte: u8) -> Result<(), FloatFormatError> {
-        if self.len + 1 >= self.bytes.len() {
-            return Err(FloatFormatError::BadArg);
-        }
-        self.bytes[self.len] = byte;
-        self.len += 1;
-        Ok(())
     }
 
     fn finish(self) -> Result<usize, FloatFormatError> {
@@ -252,117 +246,11 @@ pub fn format_shortest(f: f64) -> String {
 }
 
 fn shortest_into(f: f64, buffer: &mut [u8; FLOAT_BUFFER_SIZE]) -> Result<usize, FloatFormatError> {
-    // Port of erts/emulator/ryu/to_chars.h:36 (to_chars), OTP-29.1.1.
-    // Ryu supplies the shortest decimal; OTP's modified layout chooses fixed
-    // or scientific form and requires a fractional digit in either form.
-    let mut out = BufferWriter::new(buffer);
-    if !f.is_finite() {
-        out.write_str(ryu::Buffer::new().format(f))
-            .map_err(|_| FloatFormatError::BadArg)?;
-        return out.finish();
-    }
-    if f == 0.0 {
-        out.write_str(if f.is_sign_negative() { "-0.0" } else { "0.0" })
-            .map_err(|_| FloatFormatError::BadArg)?;
-        return out.finish();
-    }
-    let mut buf = ryu::Buffer::new();
-    let raw = buf.format_finite(f);
-    // Ryū's scientific form with a fractional significand already matches
-    // the OTP layout; only fixed forms and one-digit significands need work.
-    if raw.contains('e') && raw.contains('.') {
-        out.write_str(raw).map_err(|_| FloatFormatError::BadArg)?;
-        return out.finish();
-    }
-    let negative = raw.starts_with('-');
-    let raw = raw.trim_start_matches('-');
-    let (base, exp) = match raw.split_once(['e', 'E']) {
-        Some((base, exp)) => (base, exp.parse::<i32>().expect("Ryu exponent")),
-        None => (raw, 0),
-    };
-    let mut digits = [0_u8; 32];
-    let mut n = 0;
-    let mut point = 0_i32;
-    let mut after_point = false;
-    for b in base.bytes() {
-        if b == b'.' {
-            after_point = true;
-        } else {
-            assert!(n < digits.len(), "Ryu output {raw}");
-            digits[n] = b;
-            n += 1;
-            if !after_point {
-                point += 1;
-            }
-        }
-    }
-    let leading = digits[..n].iter().position(|&b| b != b'0').unwrap_or(n);
-    let mut exponent = exp + point - n as i32;
-    if leading > 0 {
-        digits.copy_within(leading..n, 0);
-        n -= leading;
-    }
-    while n > 1 && digits[n - 1] == b'0' {
-        n -= 1;
-        exponent += 1;
-    }
-    let scientific_exponent = exponent + n as i32 - 1;
-    let lower = if n == 1 { -4 } else { -(n as i32 + 2) };
-    let upper = if n == 1 || scientific_exponent >= 10 {
-        2
-    } else {
-        1
-    };
-    let mantissa = digits[..n]
-        .iter()
-        .fold(0_u64, |v, &d| v * 10 + u64::from(d - b'0'));
-    let force_scientific = (mantissa >= (1_u64 << 53) && exponent == 0)
-        || (mantissa > (1_u64 << 52) / 5 && exponent == 1)
-        || (mantissa > (1_u64 << 51) / 25 && exponent == 2);
-    if negative {
-        out.push(b'-')?;
-    }
-    if exponent >= lower && exponent <= upper && !force_scientific {
-        let whole = n as i32 + exponent;
-        if exponent >= 0 {
-            for &digit in &digits[..n] {
-                out.push(digit)?;
-            }
-            for _ in 0..exponent {
-                out.push(b'0')?;
-            }
-            out.write_str(".0").map_err(|_| FloatFormatError::BadArg)?;
-        } else if whole > 0 {
-            for &digit in &digits[..whole as usize] {
-                out.push(digit)?;
-            }
-            out.push(b'.')?;
-            for &digit in &digits[whole as usize..n] {
-                out.push(digit)?;
-            }
-        } else {
-            out.write_str("0.").map_err(|_| FloatFormatError::BadArg)?;
-            for _ in 0..-whole {
-                out.push(b'0')?;
-            }
-            for &digit in &digits[..n] {
-                out.push(digit)?;
-            }
-        }
-    } else {
-        out.push(digits[0])?;
-        out.push(b'.')?;
-        if n == 1 {
-            out.push(b'0')?;
-        } else {
-            for &digit in &digits[1..n] {
-                out.push(digit)?;
-            }
-        }
-        out.push(b'e')?;
-        write!(&mut out, "{scientific_exponent}").map_err(|_| FloatFormatError::BadArg)?;
-    }
-    out.finish()
+    // Port of erts/emulator/ryu/d2s.c (d2s_buffered_n) and to_chars.h (to_chars), OTP-29.1.1.
+    let mut result = raw::FloatBuffer::new();
+    let len = raw::shortest_into(f, &mut result);
+    buffer[..=len].copy_from_slice(result.as_bytes(len + 1));
+    Ok(len)
 }
 
 /// Parse the strict syntax accepted by `erlang:list_to_float/1` in OTP 29.1.1.

@@ -6,16 +6,16 @@
 // returns with the message queue locked) and jit/beam_jit_common.cpp:1188-1256
 // (beam_jit_take_receive_lock / beam_jit_wait_locked unlock), OTP-29.1.1.
 
-use crate::sig_queue::SignalQueue;
+use crate::sig_queue::{SignalHost, SignalQueue};
 use parking_lot::{Mutex, MutexGuard};
 
 /// Keep the msgq lock of `guard` held after the guard ends.
-pub(super) fn keep_locked<T>(guard: MutexGuard<'_, SignalQueue<T>>) {
+pub(super) fn keep_locked<T: SignalHost>(guard: MutexGuard<'_, SignalQueue<T>>) {
     let _ = MutexGuard::leak(guard);
 }
 
 /// Release a msgq lock kept by [`keep_locked`].
-pub(super) fn release_kept<T>(msgq: &Mutex<SignalQueue<T>>) {
+pub(super) fn release_kept<T: SignalHost>(msgq: &Mutex<SignalQueue<T>>) {
     assert!(
         msgq.is_locked(),
         "the receive holds the msgq lock it releases"

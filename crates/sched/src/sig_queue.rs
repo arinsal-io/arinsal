@@ -14,9 +14,56 @@ use crate::mailbox::non_message_signal;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
-pub use arinsal_term::message::{OwnedSignal, SignalNode};
+pub use arinsal_term::message::{OwnedSignal, SignalHost, SignalNode};
 
 use crate::mailbox::InSignal;
+
+/// Integer values for the queue unit tests: a node's tag is a message tag, or a signal tag
+/// for a negative value (the tests' stand-in for a non-message signal).
+#[cfg(test)]
+pub(crate) mod test_value {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Val<T>(pub T);
+
+    impl<T> SignalHost for Val<T> {
+        unsafe fn take_host(_: usize, _: arinsal_term::Term, _: NonNull<u8>) -> Self {
+            unreachable!("test values are never host-overlaid")
+        }
+    }
+
+    const MSG: usize = arinsal_term::message::sigtag::msg_tag(false);
+    const SIGNAL: usize = arinsal_term::message::sigtag::make_tag(
+        arinsal_term::message::sigtag::OP_FLUSH,
+        arinsal_term::message::sigtag::TYPE_UNDEFINED,
+        0,
+    );
+
+    impl InSignal for Val<i32> {
+        fn tag(&self) -> usize {
+            if self.0 >= 0 { MSG } else { SIGNAL }
+        }
+    }
+
+    impl InSignal for Val<i64> {
+        fn tag(&self) -> usize {
+            if self.0 >= 0 { MSG } else { SIGNAL }
+        }
+    }
+
+    impl InSignal for Val<u32> {
+        fn tag(&self) -> usize {
+            MSG
+        }
+    }
+
+    impl InSignal for Val<(usize, usize)> {
+        fn tag(&self) -> usize {
+            MSG
+        }
+    }
+}
 
 mod msgq;
 mod raw;
@@ -30,7 +77,7 @@ pub(crate) use raw::HeldNode;
 /// with the count of its signals and of its non-message signals (erts tracks the latter with
 /// `nmsigs`).
 #[repr(C)]
-pub struct SignalQueue<T> {
+pub struct SignalQueue<T: SignalHost> {
     first: Option<NonNull<SignalNode<T>>>,
     /// `sig_qs.cont` of the process prefix once bound; null while this queue is standalone.
     bound_first: *mut Option<NonNull<SignalNode<T>>>,
@@ -41,15 +88,15 @@ pub struct SignalQueue<T> {
 }
 
 // SAFETY: the queue owns its nodes like a `Vec` owns its values.
-unsafe impl<T: Send> Send for SignalQueue<T> {}
+unsafe impl<T: SignalHost + Send> Send for SignalQueue<T> {}
 
-impl<T> SignalQueue<T> {
+impl<T: SignalHost> SignalQueue<T> {
     /// Byte offset of `first` (`sig_qs.cont` for the middle queue). The layout does not depend
     /// on `T`.
     pub const FIRST_OFFSET: usize = std::mem::offset_of!(SignalQueue<T>, first);
 }
 
-impl<T> Default for SignalQueue<T> {
+impl<T: SignalHost> Default for SignalQueue<T> {
     fn default() -> Self {
         Self {
             first: None,
@@ -62,11 +109,11 @@ impl<T> Default for SignalQueue<T> {
     }
 }
 
-impl<T> Drop for SignalQueue<T> {
+impl<T: SignalHost> Drop for SignalQueue<T> {
     fn drop(&mut self) {
         while let Some(node) = self.pop_front_node() {
             // A receive marker belongs to its block (erts_proc_sig_cleanup_queues).
-            if OwnedSignal::lazy_meta_of(node).is_some_and(crate::is_recv_marker_meta) {
+            if RecvMarker::is_marker_node(node) {
                 continue;
             }
             // SAFETY: the queue owned the node, which came from `OwnedSignal::into_raw`.
@@ -75,13 +122,13 @@ impl<T> Drop for SignalQueue<T> {
     }
 }
 
-impl<T: std::fmt::Debug> std::fmt::Debug for SignalQueue<T> {
+impl<T: SignalHost + std::fmt::Debug> std::fmt::Debug for SignalQueue<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(self.iter()).finish()
     }
 }
 
-impl<T> SignalQueue<T> {
+impl<T: SignalHost> SignalQueue<T> {
     /// Bind `first` to `c_p->sig_qs.cont` in the process prefix.
     pub fn bind(&mut self, qs: &mut arinsal_term::ErtsSignalPrivQueues) {
         debug_assert!(
@@ -104,7 +151,7 @@ impl<T> SignalQueue<T> {
         self.non_messages
     }
 
-    /// The first signal. `None` when the queue is empty or its first node is lazy (a monitor
+    /// The first signal. `None` when the queue is empty or its first node is host-overlaid (a monitor
     /// half queued as the signal itself, which has no value to lend before it is taken out).
     pub fn front(&self) -> Option<&T> {
         // The queue owns its nodes; the borrow of the queue covers the node.
@@ -184,7 +231,11 @@ impl<T: InSignal> SignalQueue<T> {
 
     /// Allocate a node for `value` and link it at the end.
     pub fn push_back(&mut self, value: T) {
-        self.push_back_node(OwnedSignal::new(value));
+        self.push_back_node(OwnedSignal::new(
+            value.tag(),
+            arinsal_term::Term::NIL,
+            value,
+        ));
     }
 
     /// Take the first node out.
@@ -203,12 +254,12 @@ impl<T: InSignal> SignalQueue<T> {
 }
 
 /// Signals of a queue, first to last.
-pub struct Iter<'a, T> {
+pub struct Iter<'a, T: SignalHost> {
     node: Option<NonNull<SignalNode<T>>>,
     _queue: PhantomData<&'a SignalQueue<T>>,
 }
 
-impl<'a, T> Iterator for Iter<'a, T> {
+impl<'a, T: SignalHost> Iterator for Iter<'a, T> {
     type Item = &'a T;
 
     fn next(&mut self) -> Option<&'a T> {
@@ -226,12 +277,12 @@ impl<'a, T> Iterator for Iter<'a, T> {
 }
 
 /// Signals of a queue, first to last, mutably.
-pub struct IterMut<'a, T> {
+pub struct IterMut<'a, T: SignalHost> {
     node: Option<NonNull<SignalNode<T>>>,
     _queue: PhantomData<&'a mut SignalQueue<T>>,
 }
 
-impl<'a, T> Iterator for IterMut<'a, T> {
+impl<'a, T: SignalHost> Iterator for IterMut<'a, T> {
     type Item = &'a mut T;
 
     fn next(&mut self) -> Option<&'a mut T> {
@@ -248,7 +299,7 @@ impl<'a, T> Iterator for IterMut<'a, T> {
     }
 }
 
-impl<'a, T> IntoIterator for &'a SignalQueue<T> {
+impl<'a, T: SignalHost> IntoIterator for &'a SignalQueue<T> {
     type Item = &'a T;
     type IntoIter = Iter<'a, T>;
 
@@ -257,7 +308,7 @@ impl<'a, T> IntoIterator for &'a SignalQueue<T> {
     }
 }
 
-impl<'a, T> IntoIterator for &'a mut SignalQueue<T> {
+impl<'a, T: SignalHost> IntoIterator for &'a mut SignalQueue<T> {
     type Item = &'a mut T;
     type IntoIter = IterMut<'a, T>;
 
@@ -270,49 +321,56 @@ impl<'a, T> IntoIterator for &'a mut SignalQueue<T> {
 mod tests {
     use super::*;
 
-    impl InSignal for i64 {
-        fn is_message(&self) -> bool {
-            *self >= 0
-        }
-    }
+    use super::test_value::Val;
 
     #[test]
     fn push_pop_and_append_keep_order_and_counts() {
         let mut first = SignalQueue::default();
         let mut second = SignalQueue::default();
         for value in [1_i64, -2, 3] {
-            first.push_back(value);
+            first.push_back(Val(value));
         }
         for value in [4_i64, -5] {
-            second.push_back(value);
+            second.push_back(Val(value));
         }
         assert_eq!((first.len(), first.non_messages()), (3, 1));
         first.append(&mut second);
         assert!(second.is_empty());
         assert_eq!((first.len(), first.non_messages()), (5, 2));
-        assert_eq!(first.iter().copied().collect::<Vec<_>>(), [1, -2, 3, 4, -5]);
+        assert_eq!(
+            first.iter().map(|v| v.0).collect::<Vec<_>>(),
+            [1, -2, 3, 4, -5]
+        );
         for value in first.iter_mut() {
-            *value *= 10;
+            value.0 *= 10;
         }
-        assert_eq!(first.pop_front(), Some(10));
-        assert_eq!(first.pop_front(), Some(-20));
+        assert_eq!(first.pop_front(), Some(Val(10)));
+        assert_eq!(first.pop_front(), Some(Val(-20)));
         assert_eq!(first.non_messages(), 1);
-        second.push_back(6);
+        second.push_back(Val(6));
         first.append(&mut second);
-        assert_eq!(first.iter().copied().collect::<Vec<_>>(), [30, 40, -50, 6]);
+        assert_eq!(
+            first.iter().map(|v| v.0).collect::<Vec<_>>(),
+            [30, 40, -50, 6]
+        );
         while first.pop_front().is_some() {}
         assert!(first.is_empty());
-        first.push_back(7);
-        assert_eq!(first.front(), Some(&7));
+        first.push_back(Val(7));
+        assert_eq!(first.front(), Some(&Val(7)));
     }
 
     #[test]
     fn dropping_a_queue_frees_its_values() {
         let counter = std::sync::Arc::new(());
         struct Counted(#[allow(dead_code)] std::sync::Arc<()>);
+        impl SignalHost for Counted {
+            unsafe fn take_host(_: usize, _: arinsal_term::Term, _: NonNull<u8>) -> Self {
+                unreachable!("counted values are never host-overlaid")
+            }
+        }
         impl InSignal for Counted {
-            fn is_message(&self) -> bool {
-                true
+            fn tag(&self) -> usize {
+                arinsal_term::message::sigtag::msg_tag(false)
             }
         }
         let mut queue = SignalQueue::default();

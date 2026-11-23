@@ -1,37 +1,6 @@
 use super::executor_after_native::context_switch;
 use super::*;
 
-/// Raises the error of a native call to an undefined function that has no error handler
-/// (`undef`) at the call, like the interpreter's call_ext; the arguments are restored first.
-// Port of erts/emulator/beam/beam_common.c (call_error_handler), OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-pub(super) fn raise_undefined_call(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    arguments: &[Term],
-    error: VmError,
-) -> Result<Option<VmError>, VmError> {
-    let reg = vm.x_regs()?;
-    for (register, value) in reg.iter_mut().zip(arguments) {
-        *register = *value;
-    }
-    let trap = match error {
-        VmError::Exception { reason, frame } => {
-            legacy_exception_trap(process, reg, &reason, &frame)?
-        }
-        VmError::Trap(trap) => trap,
-        other => return Err(other),
-    };
-    let resumed = crate::exceptions::resume(vm, process, Some(ctx), trap)?;
-    if resumed.is_none() {
-        process.heap.abi.exc.freason = 0;
-        process.heap.abi.exc.fvalue = 0;
-        process.heap.abi.ftrace = 0;
-    }
-    Ok(resumed)
-}
-
 /// Turns a legacy interpreter exception into a trap, attaching the `undef` call arguments.
 pub(crate) fn legacy_exception_trap(
     _process: &mut Process,
@@ -176,7 +145,7 @@ pub(super) enum Flow {
 }
 
 /// Emit the trace event a return through a trace frame left for the scheduler.
-pub(super) fn trace_native_return_event(
+pub(crate) fn trace_native_return_event(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     event: crate::trace::NativeReturnEvent,
@@ -257,8 +226,8 @@ pub(super) fn process_main_dispatch(
 ) -> Option<super::executor_run::SliceStep> {
     use super::executor_run::SliceStep;
     loop {
-        let (native, code_ptr) = match native.take() {
-            Some((native, pending)) => (native, pending.entry.code_address),
+        let native = match native.take() {
+            Some((native, _pending)) => native,
             None => {
                 let code_ptr = process.native_pc()?;
                 let first = slice.fast_first();
@@ -280,7 +249,7 @@ pub(super) fn process_main_dispatch(
                 process.set_native_pc(None);
                 match crate::native_bridge::native_prepare(process, &mut *reg, code_ptr) {
                     Ok(entry) => return Some(slice.enter(entry)),
-                    Err(error) => (Err(error), code_ptr),
+                    Err(error) => Err(error),
                 }
             }
         };
@@ -310,7 +279,7 @@ pub(super) fn process_main_dispatch(
             continue;
         }
         if !matches!(outcome, arinsal_beamasm::ExitReason::Yield) {
-            match context_switch(process, ctx, reg, outcome, code_ptr) {
+            match context_switch(process, ctx, reg, outcome) {
                 Ok(Flow::Continue) => continue,
                 Ok(Flow::Break(result)) => return Some(SliceStep::End(result)),
                 Err(error) => return Some(SliceStep::End(Err(error))),

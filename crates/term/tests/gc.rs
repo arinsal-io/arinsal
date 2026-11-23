@@ -90,11 +90,23 @@ fn adopted_message_keeps_term_and_off_heap_owner_through_gc() {
     assert_eq!(to_owned(roots[0]).unwrap(), expected);
 }
 
+/// A node value without host structures.
+struct NoHost;
+
+impl arinsal_term::message::SignalHost for NoHost {
+    unsafe fn take_host(_: usize, _: Term, _: std::ptr::NonNull<u8>) -> Self {
+        unreachable!("these nodes are never host-overlaid")
+    }
+}
+
+const MSG: usize = arinsal_term::message::sigtag::msg_tag(false);
+
 #[test]
 fn gc_moves_a_message_built_in_its_node_fragment() {
     arinsal_term::init_global_literals();
     let payload = vec![0x5a; 100];
-    let mut node = arinsal_term::message::OwnedSignal::with_heap_fragment((), 32);
+    let mut node =
+        arinsal_term::message::OwnedSignal::with_heap_fragment(MSG, Term::NIL, NoHost, 32);
     let message = {
         let mut fragment = node.heap_fragment().unwrap();
         let binary = TermBuilder::new(&mut fragment).binary(&payload).unwrap();
@@ -123,7 +135,8 @@ fn gc_moves_a_message_built_in_its_node_fragment() {
 #[test]
 fn a_received_node_fragment_is_collected_with_the_process() {
     arinsal_term::init_global_literals();
-    let mut node = arinsal_term::message::OwnedSignal::with_heap_fragment(7_u32, 16);
+    let mut node =
+        arinsal_term::message::OwnedSignal::with_heap_fragment(MSG, Term::NIL, NoHost, 16);
     let message = {
         let mut fragment = node.heap_fragment().unwrap();
         let binary = TermBuilder::new(&mut fragment).binary(&[1; 80]).unwrap();

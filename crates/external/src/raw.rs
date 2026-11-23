@@ -6,6 +6,76 @@
 
 use arinsal_term::Term;
 
+/// Initialize `TTBContext c_buff` inside its final stack storage.
+// Port of erts/emulator/beam/external.c (ERTS_INIT_TTBSizeContext,
+// ERTS_INIT_TTBEncodeContext), OTP-29.1.1.
+pub(crate) fn initialize_ttb_storage(
+    storage: &mut std::mem::MaybeUninit<super::TtbContextStorage>,
+    term: Term,
+    opts: super::EncodeOpts,
+    iovec: bool,
+    node_source: Option<fn() -> (arinsal_term::Atom, u32)>,
+) -> &mut super::TtbContextStorage {
+    let storage = storage.as_mut_ptr();
+    // SAFETY: `storage` points to uninitialized, aligned storage for TtbContextStorage. Every
+    // field, including the embedded TtbContext, is initialized once before the returned borrow.
+    unsafe {
+        std::ptr::addr_of_mut!((*storage).context).write(std::mem::MaybeUninit::uninit());
+        std::ptr::addr_of_mut!((*storage).initialized).write(false);
+        let context = std::ptr::addr_of_mut!((*storage).context).cast::<super::TtbContext>();
+        let mut encoded = 1;
+        if opts.local {
+            encoded += 5;
+        }
+        std::ptr::addr_of_mut!((*context).state).write(if iovec {
+            super::TtbState::Iovec
+        } else {
+            super::TtbState::Size
+        });
+        std::ptr::addr_of_mut!((*context).alive).write(true);
+        std::ptr::addr_of_mut!((*context).opts).write(opts);
+        std::ptr::addr_of_mut!((*context).size).write(super::TtbSizeContext {
+            work: arinsal_term::raw::SavedWordStack::new(),
+            current: Some(term),
+            encoded,
+            output: encoded,
+            done: false,
+        });
+        std::ptr::addr_of_mut!((*context).encode).write(super::TtbEncodeContext {
+            work: arinsal_term::raw::SavedWordStack::new(),
+            current: Some(term),
+            written: 0,
+            direct_started: false,
+            free_first: true,
+        });
+        std::ptr::addr_of_mut!((*context).compress).write(super::TtbCompressContext::default());
+        std::ptr::addr_of_mut!((*context).iovec).write(iovec);
+        std::ptr::addr_of_mut!((*context).cold).write(None);
+        std::ptr::addr_of_mut!((*context).record_splits).write(iovec);
+        std::ptr::addr_of_mut!((*context).node_source).write(node_source);
+        std::ptr::addr_of_mut!((*storage).initialized).write(true);
+        &mut *storage
+    }
+}
+
+/// Access an initialized context in its stack storage.
+#[inline(always)]
+pub(crate) fn ttb_context_mut(storage: &mut super::TtbContextStorage) -> &mut super::TtbContext {
+    debug_assert!(storage.initialized);
+    // SAFETY: initialized is set only after all context fields were written; take/cleanup clear it.
+    unsafe { storage.context.assume_init_mut() }
+}
+
+/// Transfer a stack context into the exported magic binary.
+#[inline]
+pub(crate) fn take_ttb_context(storage: &mut super::TtbContextStorage) -> super::TtbContext {
+    debug_assert!(storage.initialized);
+    storage.initialized = false;
+    // SAFETY: the initialized flag establishes that the context has a live value. The field is
+    // MaybeUninit, so this transfers it without running stack-storage drop glue.
+    unsafe { storage.context.assume_init_read() }
+}
+
 /// `flatmap_get_keys` / `flatmap_get_values` of a live flatmap.
 // Port of erts/emulator/beam/erl_map.h:92-102, OTP-29.1.1.
 #[inline(always)]

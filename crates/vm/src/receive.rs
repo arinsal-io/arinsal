@@ -19,12 +19,6 @@ const MARKER_PASS_MAX: i8 = 4;
 
 type Marker = RecvMarker<Event<Message>>;
 
-/// A marker node never becomes a signal value: the queues hand marker nodes back to the
-/// block (`ERTS_SIG_Q_OP_RECV_MARK` is handled on the node itself).
-fn marker_value(_: std::ptr::NonNull<u8>) -> Event<Message> {
-    unreachable!("a receive marker node has no signal value")
-}
-
 /// Decode the small or bignum integer held in `ErtsRecvMarkerBlock.ref`.
 // Port of erts/emulator/beam/erl_proc_sig_queue.h (erts_msgq_eq_recv_mark_id__), OTP-29.1.1.
 fn marker_id(term: Term) -> Option<i64> {
@@ -587,11 +581,9 @@ impl Process {
             };
             if empty_prio_q {
                 let first = inbox.entries.first_field();
-                inbox.entries.insert_marker_at(
-                    first,
-                    &mut pq.marker[PRIO_Q_MARK_END],
-                    marker_value,
-                );
+                inbox
+                    .entries
+                    .insert_marker_at(first, &mut pq.marker[PRIO_Q_MARK_END]);
                 *inbox.flags_mut() |= FS_PRIO_MQ_END_MARK;
             }
             if set_save {
@@ -603,11 +595,9 @@ impl Process {
                     pq.marker[PRIO_Q_MARK_CONT].in_sigq = 0;
                 }
                 let save = inbox.entries.save_field();
-                inbox.entries.insert_marker_at(
-                    save,
-                    &mut pq.marker[PRIO_Q_MARK_CONT],
-                    marker_value,
-                );
+                inbox
+                    .entries
+                    .insert_marker_at(save, &mut pq.marker[PRIO_Q_MARK_CONT]);
                 pq.saved_save_info = save_info;
                 let flags = inbox.flags_mut();
                 *flags = (*flags & !FS_SET_SAVE_INFO_MASK) | FS_SET_SAVE_INFO_MARK;
@@ -781,7 +771,7 @@ impl Process {
         marker.in_prioq = 0;
         if !cont {
             marker.in_msgq = 1;
-            self.inbox.entries.push_back(marker.signal(marker_value));
+            self.inbox.entries.push_back(marker.signal());
             if !setting && self.inbox.entries.save_field() == marker.prev_next() {
                 // A marker that just entered the message queue through the middle queue.
                 marker.pass += 1;
@@ -790,8 +780,7 @@ impl Process {
             }
         } else {
             marker.in_msgq = 0;
-            self.sig_cont_mut()
-                .push_back_node(marker.signal(marker_value));
+            self.sig_cont_mut().push_back_node(marker.signal());
         }
     }
 
@@ -875,7 +864,7 @@ impl Process {
             } else {
                 let marker = &mut b.marker[ix];
                 marker.in_msgq = 1;
-                process.inbox.entries.push_back(marker.signal(marker_value));
+                process.inbox.entries.push_back(marker.signal());
                 if marker.set_save != 0 {
                     marker.set_save = 0;
                     // `save = &markp->sig.common.next`: the marker is the last node.

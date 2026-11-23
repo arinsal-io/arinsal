@@ -49,16 +49,16 @@ fn badarg_cause(arity: usize, cause: arinsal_term::Atom) -> VmError {
 /// [`erts_bif_prep_trap`] of the trap export the body named.
 // Port of erts/emulator/beam/bif.h (BIF_RET, BIF_ERROR, BIF_TRAP*), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn bif_ret(c_p: *mut ProcessHeader, i: u64, result: Result<Term, VmError>) -> u64 {
+pub(crate) fn bif_ret(c_p: *mut ProcessHeader, _i: u64, result: Result<Term, VmError>) -> u64 {
     match result {
         Ok(value) => crate::native_hooks::raw(value),
         Err(VmError::Freason(freason)) => bif_error(c_p, freason),
         Err(VmError::Trap(trap)) => crate::native_helpers::bif_error_trap(c_p, trap),
         Err(VmError::TrapExport(trap)) => bif_trap(c_p, trap),
-        Err(VmError::Exception { reason, frame }) => bif_error_legacy(c_p, i, reason, frame),
+        Err(VmError::Exception { reason, frame }) => bif_error_legacy(c_p, reason, frame),
         // erts has no "not implemented" outcome; an unresolved native export is EXC_UNDEF.
         Err(VmError::Unsupported(_)) => bif_error(c_p, arinsal_term::exc::EXC_UNDEF),
-        Err(error) => crate::native_helpers::bif_return_current(c_p, i, error),
+        Err(error) => crate::native_helpers::bif_return_current(c_p, error),
     }
 }
 
@@ -88,14 +88,14 @@ fn modified_timing_result(result: Result<Term, VmError>) -> Result<Term, VmError
 // Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn bif_error_legacy(c_p: *mut ProcessHeader, i: u64, reason: String, frame: String) -> u64 {
+fn bif_error_legacy(c_p: *mut ProcessHeader, reason: String, frame: String) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     let reg: &[Term] = (crate::Vm {}).x_regs().ok().map_or(&[], |reg| &*reg);
     match crate::process::legacy_exception_trap(process, reg, &reason, &frame) {
         Ok(trap) => crate::native_helpers::bif_error_trap(c_p, trap),
-        Err(error) => crate::native_helpers::bif_return_current(c_p, i, error),
+        Err(error) => crate::native_helpers::bif_return_current(c_p, error),
     }
 }
 
@@ -462,10 +462,7 @@ fn monitor_process(
         );
         process.monitors.insert(origin);
         // The target half is the signal node itself.
-        let node = crate::proc_create::ProcessMonitorData::half_signal(
-            target_half,
-            arinsal_sched::lazy_meta(me, true),
-        );
+        let node = crate::proc_create::ProcessMonitorData::half_signal(target_half, me.into());
         let sent = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
             arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.signal_node(pid, node))
         })
@@ -554,10 +551,7 @@ fn demonitor(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
         // (erts_proc_sig_send_demonitor).
         OriginDemonitor::Process(origin) => {
             let target = Pid::from_data(origin.view().other());
-            let node = crate::proc_create::ProcessMonitorData::half_signal(
-                origin,
-                arinsal_sched::lazy_meta(me, false),
-            );
+            let node = crate::proc_create::ProcessMonitorData::half_signal(origin, me.into());
             let sent = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
                 arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.signal_node(target, node))
             })
@@ -1495,7 +1489,7 @@ fn link_opt(
                 .runtime
                 .ok_or_else(badarg)?
                 .scheduler()?
-                .signal_null_sender(arinsal_term::internal_hash(other), me, signal)
+                .signal_null_sender(other, me, signal)
                 .map_err(|_| badarg())?;
         }
         return ok;

@@ -66,7 +66,7 @@ pub(crate) fn after_port_return(
     match exiting {
         PortExiting::Ignore => {}
         PortExiting::Exited if Process::erts_proc_is_exiting(ctx) => {
-            return Process::erts_bif_chk_exited(process, ctx).map(|()| retval);
+            return Process::erts_bif_chk_exited(process, ctx.scheduler_data()).map(|()| retval);
         }
         PortExiting::Error if Process::erts_proc_is_exiting(ctx) => {
             process.heap.abi.catches = 0;

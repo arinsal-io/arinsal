@@ -412,16 +412,6 @@ impl Process {
         if self.native_pc().is_some_and(&in_native) {
             return true;
         }
-        // Port of erts/emulator/beam/beam_bif_load.c:1171 and erl_nfunc_sched.h:120
-        // (erts_check_nfunc_in_area), OTP-29.1.1: a native call that is redone when the process wakes (a parked BIF, a
-        // NIF waiting for a dirty scheduler) keeps its return address outside the stack.
-        let retry = self
-            .native_retry()
-            .and(self.native_retry_site())
-            .is_some_and(|(resume, site)| in_native(resume) || in_native(site));
-        if retry {
-            return true;
-        }
         for index in 0..self.heap.stack_words() {
             let Some(term) = self.heap.stack_get(index) else {
                 continue;

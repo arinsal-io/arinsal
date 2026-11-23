@@ -59,10 +59,6 @@ fn fragments() -> Option<&'static DispatchFragments> {
         .get_or_init(|| {
             let fragments = DispatchFragments::with_line_breakpoint_helpers(
                 arinsal_beamasm::dispatch::DispatchRuntimeHelpers {
-                    export: crate::native_helpers::arinsal_beamasm_export_trampoline as *const ()
-                        as usize,
-                    light_bif: crate::native_helpers::arinsal_beamasm_call_light_bif_shared
-                        as *const () as usize,
                     light_bif_gc: crate::raw::gc_ffi::erts_gc_after_bif_call_lhf as *const ()
                         as usize,
                     exception_resolver: crate::beam_common::handle_error as *const () as usize,
@@ -209,10 +205,6 @@ static MODULES: AtomicU64 = AtomicU64::new(0);
 static NATIVE: AtomicU64 = AtomicU64::new(0);
 static NATIVE_CALLS: AtomicU64 = AtomicU64::new(0);
 static NATIVE_YIELDS: AtomicU64 = AtomicU64::new(0);
-static CALL_UNPORTED: AtomicU64 = AtomicU64::new(0);
-/// `CallUnported` exits per target, kept only under `ARINSAL_BEAMASM_STATS`.
-static CALL_UNPORTED_TARGETS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
 static PRINTED: AtomicBool = AtomicBool::new(false);
 fn lifetime_trace_enabled() -> bool {
     crate::native_bridge::lifetime_trace_enabled()
@@ -234,8 +226,6 @@ pub(crate) struct CompiledVersion {
     trace_breakpoints: Vec<((arinsal_term::Atom, u8), usize, u32)>,
     // Line breakpoint patch sites: source line, branch word offset, original branch.
     line_breakpoints: Vec<(u32, usize, u32)>,
-    // Return addresses of enabled line-breakpoint hits, ascending.
-    line_breakpoint_returns: Vec<(usize, usize)>,
     literal_heap: std::sync::Mutex<Option<Arc<VecHeap>>>,
     // The module's literal area, which native code refers to directly.
     _module_literals: arinsal_loader::LiteralArea,
@@ -338,26 +328,6 @@ fn erts_asm_bp_unset_flag(
             rw[TRAMPOLINE_BRANCH_OFFSET..].copy_from_slice(&disabled.to_le_bytes());
         }
     })
-}
-
-/// The address standing for the instrumented function in the stack frame of a native
-/// line-breakpoint hit whose breakpoint call returns to `address`; `None` when `address` is
-/// not such a return address.
-pub(crate) fn line_breakpoint_site(address: usize) -> Option<usize> {
-    let versions = compiled_versions().read().ok()?;
-    versions
-        .iter()
-        .filter_map(Weak::upgrade)
-        .find_map(|version| {
-            if !(version.code_start..version.code_end).contains(&address) {
-                return None;
-            }
-            let index = version
-                .line_breakpoint_returns
-                .binary_search_by_key(&address, |(resume, _)| *resume)
-                .ok()?;
-            Some(version.line_breakpoint_returns[index].1)
-        })
 }
 
 impl CompiledVersion {
@@ -787,7 +757,6 @@ struct VmModuleEnv<'a> {
     bif_imports: Vec<usize>,
     export_trampoline: usize,
     light_bif_fragment: usize,
-    light_bif_helper_fragment: usize,
     breakpoint_fragment: usize,
     line_breakpoint_fragment: usize,
     /// `BIF_TRAP_EXPORT(BIF_send_2)`: the `erlang:send/2` export of the module's code.
@@ -848,7 +817,6 @@ impl<'a> VmModuleEnv<'a> {
             bif_imports,
             export_trampoline: fragments.export_trampoline(),
             light_bif_fragment: fragments.call_light_bif(),
-            light_bif_helper_fragment: fragments.call_light_bif_helper(),
             breakpoint_fragment: fragments.breakpoint(),
             line_breakpoint_fragment: fragments.line_breakpoint(),
             send_export,
@@ -1125,9 +1093,6 @@ impl ModuleEnv for VmModuleEnv<'_> {
 
     fn light_bif_fragment(&self) -> usize {
         self.light_bif_fragment
-    }
-    fn light_bif_helper_fragment(&self) -> usize {
-        self.light_bif_helper_fragment
     }
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:612-624 (emit_send: the BIF pointer
     // of `send/2` passed in ARG8), OTP-29.1.1.
@@ -1549,12 +1514,6 @@ pub(crate) fn compile(
         memory: std::sync::Mutex::new(compiled.native.memory),
         trace_breakpoints,
         line_breakpoints: compiled.native.line_breakpoints.clone(),
-        line_breakpoint_returns: compiled
-            .native
-            .line_breakpoint_returns
-            .iter()
-            .map(|(resume, site)| (code_start + resume, code_start + site))
-            .collect(),
         literal_heap: std::sync::Mutex::new(Some(Arc::from(literal_heap))),
         _module_literals: module.literal_area(),
         _coverage: module.coverage.clone(),
@@ -1602,95 +1561,15 @@ pub(crate) fn count_native_yield() {
         NATIVE_YIELDS.fetch_add(1, Ordering::Relaxed);
     }
 }
-/// Marks the next `CallUnported` as the scheduler redoing a parked call, not a native exit.
-pub(crate) fn note_call_retry() {
-    if crate::debug_env::beamasm_stats() {
-        CALL_RETRY.with(|flag| flag.set(true));
-    }
-}
-
-thread_local! {
-    static CALL_RETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Counts a `CallUnported` exit and attributes it to its target (sentinel kind or export MFA).
-pub(crate) fn count_call_unported(
-    target_pc: usize,
-    trapped: Option<(arinsal_term::Atom, arinsal_term::Atom, usize)>,
-    x0: Term,
-) {
-    // Debug statistics only: a counter shared by every scheduler thread is a contended
-    // cache line on the scheduling path.
-    if !crate::debug_env::beamasm_stats() {
-        return;
-    }
-    // A redone call after a schedule-in is not a native exit: erts resumes it at `c_p->i`.
-    let retry = CALL_RETRY.with(|flag| flag.replace(false));
-    if !retry {
-        CALL_UNPORTED.fetch_add(1, Ordering::Relaxed);
-    }
-    use arinsal_beamasm::dispatch as d;
-    let atoms = arinsal_term::global_atoms();
-    let name = match target_pc {
-        d::RETURN_TO_DISPATCH_IDENTITY => "return_to_dispatch".to_owned(),
-        pc if d::decode_line_breakpoint_identity(pc).is_some() => "line_breakpoint".to_owned(),
-        pc if pc == crate::bif_traps::bif_export_trap_pc() => match trapped {
-            Some((m, f, a)) => format!(
-                "bif_export_trap {}:{}/{a}",
-                atoms.text(m).unwrap_or("?"),
-                atoms.text(f).unwrap_or("?")
-            ),
-            None => "bif_export_trap ?".to_owned(),
-        },
-        pc => match export_dispatch(pc) {
-            Some(export) => {
-                let module = atoms.text(export.module()).unwrap_or("?");
-                let function = atoms.text(export.function()).unwrap_or("?");
-                let class = crate::natives::bif_classification(export.bif_number())
-                    .map_or(arinsal_loader::ImportClass::Remote, |entry| entry.0);
-                let light = crate::bif_table::is_light_bif(export.bif_number());
-                format!(
-                    "export {module}:{function}/{} class={class:?} light={light}{}",
-                    export.arity(),
-                    x0.as_atom()
-                        .and_then(|atom| atoms.text(atom))
-                        .filter(|_| export.arity() > 0)
-                        .map(|text| format!(" x0={text}"))
-                        .unwrap_or_default()
-                )
-            }
-            None => format!("unknown {pc:#x}"),
-        },
-    };
-    let name = if retry {
-        format!("(retry) {name}")
-    } else {
-        name
-    };
-    let mut table = CALL_UNPORTED_TARGETS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *table.entry(name).or_insert(0) += 1;
-}
-
 pub(crate) fn print_stats() {
     if !crate::debug_env::beamasm_stats() || PRINTED.swap(true, Ordering::Relaxed) {
         return;
     }
     eprintln!(
-        "ARINSAL_BEAMASM_STATS modules={} native_functions={} native_calls={} native_yields={} call_unported={}",
+        "ARINSAL_BEAMASM_STATS modules={} native_functions={} native_calls={} native_yields={}",
         MODULES.load(Ordering::Relaxed),
         NATIVE.load(Ordering::Relaxed),
         NATIVE_CALLS.load(Ordering::Relaxed),
         NATIVE_YIELDS.load(Ordering::Relaxed),
-        CALL_UNPORTED.load(Ordering::Relaxed)
     );
-    let table = CALL_UNPORTED_TARGETS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut rows: Vec<_> = table.iter().collect();
-    rows.sort_by(|a, b| b.1.cmp(a.1));
-    for (name, count) in rows {
-        eprintln!("ARINSAL_BEAMASM_STATS call_unported {count} {name}");
-    }
 }

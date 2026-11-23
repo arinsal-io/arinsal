@@ -161,16 +161,6 @@ pub(crate) fn function(bif_number: i32) -> usize {
         .map_or(0, |f| f.load(Ordering::Acquire))
 }
 
-/// Whether the export's BIF-table index names a light BIF (`ubif` or `bif`).
-// Port of erts/emulator/beam/jit/arm/instr_bif.cpp (light-BIF call selection), OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn is_light_bif(bif_number: i32) -> bool {
-    usize::try_from(bif_number)
-        .ok()
-        .and_then(|index| arinsal_spec::BIFS.get(index))
-        .is_some_and(|bif| bif.kind != arinsal_spec::BifKind::Hbif)
-}
-
 /// Sets `bif_table[bif_number].f` (install_bifs).
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp (install_bifs), OTP-29.1.1.
 pub(crate) fn install(bif_number: i32, f: usize) {
@@ -205,13 +195,6 @@ pub(crate) fn current_export(header: *mut ProcessHeader) -> u64 {
 // Port of erts/emulator/beam/beam_common.c:1520-1561 (apply/fixed_apply obtain the export with
 // erts_export_get_or_make_stub) and beam_bp.c (erts_bif_trace dispatches `(*bif)(p, args, I)`),
 // OTP-29.1.1.
-#[cfg_attr(
-    target_arch = "x86_64",
-    allow(
-        dead_code,
-        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-    )
-)]
 pub(crate) fn call_from_executor(
     process: &mut crate::Process,
     reg: &mut [arinsal_term::Term],
@@ -269,45 +252,23 @@ pub(crate) fn call_from_executor(
     let error = if freason != 0 && freason != arinsal_term::exc::TRAP {
         crate::VmError::Freason(freason)
     } else {
-        // BIF_TRAP*: the executor makes the trap export's call next. ERTS_BIF_YIELD is
-        // completed by the scheduler after the native call has returned.
+        // BIF_TRAP*: the export the trap names runs next, with the arguments in the registers.
         match crate::bif_traps::take_export_trap(process, reg) {
             Some(trap) => crate::VmError::TrapExport(trap),
-            None => match process
-                .cold
-                .as_mut()
-                .and_then(|cold| cold.bif_outcome.take())
-            {
-                Some(outcome) => *outcome,
-                None => crate::VmError::Unsupported(format!(
-                    "{module}:{function}/{arity}: BIF_TRAP from the executor"
-                )),
-            },
+            None => crate::VmError::Unsupported(format!(
+                "{module}:{function}/{arity}: BIF_TRAP from the executor"
+            )),
         }
     };
     Some(Err(error))
 }
 
 /// Whether erts installed a BIF body at `f`.
-#[cfg_attr(
-    target_arch = "x86_64",
-    allow(
-        dead_code,
-        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-    )
-)]
 pub(crate) fn is_body(f: usize) -> bool {
     f != 0
 }
 
 /// The [`Bif`] at `bif_table[index]`.
-#[cfg_attr(
-    target_arch = "x86_64",
-    allow(
-        dead_code,
-        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-    )
-)]
 fn function_at(index: usize) -> Option<Bif> {
     let address = BIF_TABLE.get(index)?.load(Ordering::Acquire);
     if !is_body(address) {

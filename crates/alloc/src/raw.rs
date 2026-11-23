@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 const WORD_BYTES: usize = std::mem::size_of::<usize>();
 const BIN_FLAG_WRITABLE: u64 = 1 << 2;
@@ -200,6 +200,100 @@ impl CarrierRef {
         // SAFETY: as in `load`; the allocator owns its carriers exclusively while it is borrowed
         // mutably, and every caller of `store` holds `&mut AllocUtil`.
         unsafe { (addr as *mut usize).write(value) }
+    }
+}
+
+impl CarrierRef {
+    /// The header word at address `addr` of the carrier as an atomic (`crr->allctr`,
+    /// `crr->cpool.max_size`, the `crr->cpool.next/prev` links): words other threads read or
+    /// write while the carrier is in the pool, like the `erts_atomic_t` fields of `Carrier_t`.
+    #[inline(always)]
+    pub(crate) fn atomic<'a>(self, addr: usize) -> &'a AtomicUsize {
+        debug_assert!(
+            self.contains(addr),
+            "word {addr:#x} outside {:#x}",
+            self.start
+        );
+        // SAFETY: `at` requires that `addr` be word aligned and inside the live carrier, which
+        // stays mapped while the result is used; header words shared between threads are only
+        // ever accessed through atomics once the carrier is published.
+        unsafe { &*(addr as *const AtomicUsize) }
+    }
+}
+
+/// A node of a carrier pool list (`ErtsAlcCPoolData_t *`): the pool's sentinel or the `cpool`
+/// field of a pooled carrier. Its `next` and `prev` words are atomics any managed thread reads
+/// and marks.
+///
+/// Port of the `ErtsAlcCPoolData_t` pointer use of erts/emulator/beam/erl_alloc_util.c,
+/// OTP-29.1.1.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CpoolRef {
+    addr: usize,
+}
+
+impl CpoolRef {
+    /// The pool node at `addr`.
+    ///
+    /// # Safety
+    ///
+    /// `addr` must be the address of a carrier pool sentinel that outlives every use of the
+    /// result, or of the `cpool` field of a carrier that stays mapped while the result and
+    /// every node reached from it through `link` are used: the list protocol (`cpool_unlink`
+    /// sets `thr_prgr`, and a carrier is reinserted or freed only after thread progress has
+    /// passed it) guarantees this for the nodes a managed thread reaches from the sentinel.
+    #[inline(always)]
+    pub(crate) unsafe fn at(addr: usize) -> Self {
+        Self { addr }
+    }
+
+    /// The sentinel `node` of a pool, which the caller keeps alive (an `Arc` it holds) while
+    /// the result is used.
+    #[inline(always)]
+    pub(crate) fn of_sentinel<T>(node: &T) -> Self {
+        Self {
+            addr: node as *const T as usize,
+        }
+    }
+
+    /// The `cpool` field, at `cpool_offset`, of carrier `crr`.
+    #[inline(always)]
+    pub(crate) fn of_carrier(crr: CarrierRef, cpool_offset: usize) -> Self {
+        Self {
+            addr: crr.start + cpool_offset,
+        }
+    }
+
+    /// The address of the node.
+    #[inline(always)]
+    pub(crate) fn addr(self) -> usize {
+        self.addr
+    }
+
+    /// The atomic word at byte `offset` of the node (`next`, `prev`, `max_size`).
+    #[inline(always)]
+    pub(crate) fn word<'a>(self, offset: usize) -> &'a AtomicUsize {
+        debug_assert!((self.addr + offset).is_multiple_of(WORD_BYTES));
+        // SAFETY: `at` requires the node to stay live while it is used, and `offset` names one
+        // of its word-aligned fields.
+        unsafe { &*((self.addr + offset) as *const AtomicUsize) }
+    }
+
+    /// The node a link word of this node names, with the mark bits already cleared.
+    #[inline(always)]
+    pub(crate) fn link(self, target: usize) -> Self {
+        // SAFETY: a link of a pool node names the sentinel or a pooled carrier's `cpool` field,
+        // live under the protocol `at` describes.
+        unsafe { Self::at(target) }
+    }
+
+    /// The carrier whose `cpool` field this node is (`ErtsContainerStruct(cpdp, Carrier_t,
+    /// cpool)`); the caller has checked that the node is not the sentinel.
+    #[inline(always)]
+    pub(crate) fn carrier(self, cpool_offset: usize) -> CarrierRef {
+        // SAFETY: a pool node other than the sentinel is the `cpool` field, at `cpool_offset`
+        // from the start, of a carrier live under the protocol `at` describes.
+        unsafe { CarrierRef::at(self.addr - cpool_offset) }
     }
 }
 

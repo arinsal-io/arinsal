@@ -375,17 +375,8 @@ pub struct Process {
     pub(crate) scheduler_data: arinsal_sched::ProcSchedData<Process>,
     /// The process's outer signal queue: native `loop_rec` probes it and fetches messages.
     signal_probe: Option<arinsal_sched::SignalProbe<crate::process::Message>>,
-    /// Export dispatch to redo after the process wakes from a parked native BIF call.
-    native_retry: Option<usize>,
-    /// The current apply comes from native code, whose call site names the caller frame.
-    pub(crate) native_apply: bool,
     /// Native call site of the BIF being executed (erts `c_p->i`), 0 outside such a call.
     pub(crate) native_call_pc: usize,
-    /// Return address and call site of the native call that `native_retry` redoes.
-    native_retry_site: Option<(usize, usize)>,
-    /// The BIF the scheduler runs for native code was called through `call_light_bif_shared`,
-    /// not through its export entry, so no return address is on the stack in erts.
-    pub(crate) native_light_bif_call: bool,
     /// The interpreter returned only to hand control to `native_pc`; the slice continues.
     pub(crate) native_transfer: bool,
     /// Native continuation to install after an interpreted external call returns.
@@ -434,8 +425,6 @@ pub struct Process {
     /// `header.arity` already holds the live X register count of the resumed native
     /// continuation. Unset, the next native entry is a call and takes the function's arity.
     pub(crate) native_arity_set: bool,
-    /// Pc of the native instruction that raised the exception being dispatched (0 if none).
-    pub(crate) native_error_pc: usize,
 }
 // SAFETY: ProcessHeader pointers refer only to this process's stable heap/code allocations.
 // The scheduler transfers exclusive ownership of each Process between workers.
@@ -904,10 +893,6 @@ impl ProcDict {
         lo_head
     }
 }
-/// The traced native functions a return left, innermost first with their trace actions, and the
-/// returned value.
-#[cfg(target_arch = "aarch64")]
-pub(crate) type NativeReturnEvents = crate::trace::NativeReturnEvent;
 
 /// The words stored terms are copied to with `size_object` + `copy_struct`: the `heap` of
 /// `ErtsMonitorDataExtended` (reference, name, `other.item`), of `ErtsMonitorDataTagHeap`
@@ -1479,21 +1464,12 @@ impl SliceWork {
 
 #[derive(Default)]
 pub(crate) struct ProcessCold {
-    /// The outcome of a BIF called from native code that only the scheduler completes
-    /// (ERTS_BIF_YIELD, dirty scheduling, a busy port, hibernation): the BIF returned
-    /// THE_NON_VALUE with TRAP to its call, and the scheduler finishes the call with this
-    /// result instead of calling the BIF again.
-    pub(crate) bif_outcome: Option<Box<crate::VmError>>,
     /// The parked `erlang:hibernate` continuation (erts keeps it on the process; `F_HIBERNATE_SCHED`).
     pub(crate) hibernate: Option<crate::process::HibernateCont>,
     /// `p->max_heap_size` (erts erl_process.h:1034): the limit and its flags.
     pub(crate) max_heap: crate::process::MaxHeap,
     /// `next` of a dirty shadow process (`None` on a real process).
     pub(crate) next: Option<crate::raw::dirty_shadow::ProcessLink>,
-    /// The traced function (by pc), actions and return value of a native trace frame whose
-    /// return events the executor emits.
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) native_return_events: Option<Box<NativeReturnEvents>>,
     /// Sessions whose return_to frame a traced BIF raised through; the exception's catch
     /// reports their return_to events.
     pub(crate) bif_return_to: Vec<u64>,
@@ -1503,14 +1479,6 @@ pub(crate) struct ProcessCold {
     // address from `ip` instead of an explicit continuation. Remove once interpreter BIF calls
     // carry their return address the way erts does.
     pub(crate) apply_frame_released: u8,
-    #[cfg_attr(
-        target_arch = "x86_64",
-        allow(
-            dead_code,
-            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-        )
-    )]
-    pub(crate) traced_native_call: Option<TracedNativeCall>,
     /// `message_queue_data` is `off_heap` (erts `FS_OFF_HEAP_MSGQ` in `sig_qs.flags`).
     pub(crate) off_heap_msgq: bool,
     /// Stable snapshot and cursor for a trapped `persistent_term:get/0` call.
@@ -1570,37 +1538,6 @@ pub(crate) struct PersistentGetAll {
     pub(crate) result: Term,
 }
 
-/// `apply_frame_released` of a tail `apply/3` or fixed apply: erts passes the apply site `I`
-/// and a BIF failure other than error/exit/throw is attributed to the continuation.
-#[cfg_attr(
-    target_arch = "x86_64",
-    allow(
-        dead_code,
-        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-    )
-)]
-pub(crate) const TAIL_APPLY: u8 = 1;
-/// `apply_frame_released` of a tail fun call, which has no apply-site adjustment at all: the
-/// raising BIF's pc is the continuation on top of the stack.
-#[cfg_attr(
-    target_arch = "x86_64",
-    allow(
-        dead_code,
-        reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-    )
-)]
-pub(crate) const TAIL_FUN_CALL: u8 = 2;
-
-/// A traced native BIF whose call event is out: its call site (module, ip), the trace actions
-/// its return events still need, and its own MFA, which erts keeps in the return_trace frame
-/// (beam_bp.c do_call_trace: `E[0] = make_cp(&info->mfa.module)`).
-pub(crate) type TracedNativeCall = (
-    usize,
-    usize,
-    Vec<crate::trace::CallActions>,
-    (String, String, usize),
-);
-
 /// `ERTS_STC_FLG_SYSTEM_PROC` (erl_process.h): a process spawned by `erl_spawn_system_process`
 /// (`SPO_SYSTEM_PROC`); its termination brings the node down (erl_process.c:14186).
 pub(crate) const ERTS_STC_FLG_SYSTEM_PROC: u8 = 1 << 0;
@@ -1643,61 +1580,6 @@ impl Process {
         })
     }
 
-    /// Where the process stands, to tell whether a call moved it: its code address (`c_p->i`).
-    #[inline]
-    #[cfg_attr(
-        target_arch = "x86_64",
-        allow(
-            dead_code,
-            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-        )
-    )]
-    pub(crate) fn position_marker(&self) -> Option<usize> {
-        self.native_pc()
-    }
-
-    /// Enter a tail apply whose caller frame is already deallocated (see `apply_frame_released`).
-    /// Returns whether this call set the flag, for `end_tail_apply`.
-    #[cfg_attr(
-        target_arch = "x86_64",
-        allow(
-            dead_code,
-            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-        )
-    )]
-    pub(crate) fn begin_tail_apply(&mut self, kind: u8) -> bool {
-        if self.apply_frame_released() || self.native_apply {
-            return false;
-        }
-        self.cold_mut().apply_frame_released = kind;
-        true
-    }
-    /// Leave a tail apply. A BIF failure keeps the flag until `exceptions::resume` saves its trace.
-    #[cfg_attr(
-        target_arch = "x86_64",
-        allow(
-            dead_code,
-            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-        )
-    )]
-    pub(crate) fn end_tail_apply<T>(&mut self, began: bool, result: &Result<T, VmError>) {
-        if began && !matches!(result, Err(VmError::Trap(trap)) if trap.is_raw_bif_failure()) {
-            self.cold_mut().apply_frame_released = 0;
-        }
-    }
-    /// Whether a running tail `apply` has already deallocated its caller's frame.
-    #[cfg_attr(
-        target_arch = "x86_64",
-        allow(
-            dead_code,
-            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-        )
-    )]
-    pub(crate) fn apply_frame_released(&self) -> bool {
-        self.cold
-            .as_ref()
-            .is_some_and(|cold| cold.apply_frame_released != 0)
-    }
     /// Words of the Erlang stack as erts counts them, with the frames of a trapped call.
     pub(crate) fn observed_stack_words(&self) -> usize {
         self.heap.stack_words()
@@ -1896,8 +1778,6 @@ impl Process {
     /// No native continuation: the process runs in the interpreter.
     #[cfg(target_arch = "aarch64")]
     pub(crate) const SLOW_NO_NATIVE_PC: u32 = 1 << 6;
-    /// A native call is redone by the scheduler (`native_retry`).
-    pub(crate) const SLOW_RETRY: u32 = 1 << 7;
     /// The signal probe is not installed yet.
     pub(crate) const SLOW_NO_PROBE: u32 = 1 << 8;
     /// The `SLOW_*` word of a new process.
@@ -1926,9 +1806,6 @@ impl Process {
         #[cfg(target_arch = "aarch64")]
         if self.native_pc.is_none() {
             slow |= Self::SLOW_NO_NATIVE_PC;
-        }
-        if self.native_retry.is_some() {
-            slow |= Self::SLOW_RETRY;
         }
         if self.signal_probe.is_none() {
             slow |= Self::SLOW_NO_PROBE;
@@ -2004,39 +1881,6 @@ impl Process {
     pub(crate) fn take_exit_cont(&mut self) -> Option<FixAllocBox<ExitCont>> {
         self.set_slow(Self::SLOW_EXIT_CONT, false);
         self.exit_cont.take()
-    }
-    #[inline(always)]
-    pub(crate) fn native_retry(&self) -> Option<usize> {
-        self.native_retry
-    }
-    #[inline(always)]
-    #[cfg_attr(
-        target_arch = "x86_64",
-        allow(
-            dead_code,
-            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-        )
-    )]
-    pub(crate) fn set_native_retry(&mut self, target: Option<usize>) {
-        self.native_retry = target;
-        self.set_slow(Self::SLOW_RETRY, target.is_some());
-    }
-    #[inline(always)]
-    pub(crate) fn take_native_retry(&mut self) -> Option<usize> {
-        self.set_slow(Self::SLOW_RETRY, false);
-        self.native_retry.take()
-    }
-    #[inline(always)]
-    pub(crate) fn native_retry_site(&self) -> Option<(usize, usize)> {
-        self.native_retry_site
-    }
-    #[inline(always)]
-    pub(crate) fn set_native_retry_site(&mut self, site: Option<(usize, usize)>) {
-        self.native_retry_site = site;
-    }
-    #[inline(always)]
-    pub(crate) fn take_native_retry_site(&mut self) -> Option<(usize, usize)> {
-        self.native_retry_site.take()
     }
     #[inline(always)]
     pub(crate) fn signal_probe(
@@ -2251,12 +2095,8 @@ impl Process {
             runtime: None,
             scheduler_data: arinsal_sched::ProcSchedData::default(),
             signal_probe: None,
-            native_light_bif_call: false,
-            native_retry: None,
             native_transfer: false,
-            native_apply: false,
             native_call_pc: 0,
-            native_retry_site: None,
             native_resume_after_call: None,
             inbox: process::MessageQueue::default(),
             sig_cont: arinsal_sched::SignalQueue::default(),
@@ -2276,7 +2116,6 @@ impl Process {
             exc_class: None,
             native_continuation_resume: false,
             native_arity_set: false,
-            native_error_pc: 0,
         };
         process.clear_native_resume();
         #[cfg(feature = "pf-mem-counters")]
@@ -2401,13 +2240,6 @@ impl Process {
             "garbage_collect left less than need on the heap"
         );
         gc.reductions
-    }
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) fn tick(&mut self) {
-        self.heap.abi.fcalls -= 1;
-        if self.heap.abi.fcalls == 0 {
-            self.heap.abi.fcalls = 4000;
-        }
     }
 }
 
@@ -2839,24 +2671,8 @@ mod layout_report {
             size_of_val(&process.signal_probe)
         );
         eprintln!(
-            "  Process.native_retry {}",
-            size_of_val(&process.native_retry)
-        );
-        eprintln!(
-            "  Process.native_apply {}",
-            size_of_val(&process.native_apply)
-        );
-        eprintln!(
             "  Process.native_call_pc {}",
             size_of_val(&process.native_call_pc)
-        );
-        eprintln!(
-            "  Process.native_retry_site {}",
-            size_of_val(&process.native_retry_site)
-        );
-        eprintln!(
-            "  Process.native_light_bif_call {}",
-            size_of_val(&process.native_light_bif_call)
         );
         eprintln!(
             "  Process.native_transfer {}",
@@ -2900,10 +2716,6 @@ mod layout_report {
             "  Process.native_arity_set {}",
             size_of_val(&process.native_arity_set)
         );
-        eprintln!(
-            "  Process.native_error_pc {}",
-            size_of_val(&process.native_error_pc)
-        );
         eprintln!("ProcessHeader {}", size_of::<ProcessHeader>());
         eprintln!("ArgRegs {}", size_of::<ArgRegs>());
         eprintln!("ProcessHeap {}", size_of::<ProcessHeap>());
@@ -2941,7 +2753,6 @@ mod layout_report {
         }
         field!("hibernate", Option<crate::process::HibernateCont>);
         field!("max_heap", crate::process::MaxHeap);
-        field!("traced_native_call", Option<TracedNativeCall>);
         field!("timer_pause", Option<crate::process::TimerPause>);
         field!("dirty_gc", Option<DirtyGc>);
         field!("flags", ProcFlags);

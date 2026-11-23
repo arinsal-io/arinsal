@@ -237,6 +237,35 @@ fn options(term: Option<Term>) -> Result<EncodeOpts, EncodeError> {
     Ok(opts)
 }
 
+/// `erts_encode_ext_size_2`: size an external term with a stack work stack and no TTB context.
+// Port of erts/emulator/beam/external.c:739-741 (`erts_encode_ext_size_2`), OTP-29.1.1.
+#[inline(always)]
+pub fn erts_encode_ext_size(
+    args: &[Term],
+    node_source: fn() -> (Atom, u32),
+) -> Result<usize, EncodeError> {
+    let mut opts = options(args.get(1).copied())?;
+    opts.compressed = None;
+    let mut default = WStackDefault::new();
+    let mut stack = WStack::declare(&mut default);
+    let pass = encode_size_struct_int(
+        None,
+        opts,
+        Some(node_source),
+        Some(args[0]),
+        &mut stack,
+        None,
+        None,
+        usize::MAX,
+        0,
+    )?;
+    if pass.done {
+        Ok(pass.encoded)
+    } else {
+        Err(EncodeError::SystemLimit)
+    }
+}
+
 trait ByteOutput {
     fn len(&self) -> usize;
     fn push(&mut self, byte: u8);
@@ -1323,6 +1352,80 @@ impl TtbContext {
             _ => {}
         }
     }
+
+    /// Releases the resources owned by a context when its stack copy finishes.
+    // Port of erts/emulator/beam/external.c (ttb_context_destructor), OTP-29.1.1.
+    fn cleanup(&mut self) {
+        if self.alive {
+            self.abandon();
+            self.alive = false;
+        }
+        self.state = TtbState::Size;
+        self.size.work = SavedWordStack::new();
+        self.encode.work = SavedWordStack::new();
+        self.compress = TtbCompressContext::default();
+        self.cold = None;
+    }
+
+    #[inline(always)]
+    fn returned(&mut self) {
+        self.alive = false;
+    }
+}
+
+impl Drop for TtbContext {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// Stack storage for the initial `TTBContext c_buff`; it is initialized at its final address
+/// and has no drop glue for the context itself. A context moves out only when erts exports it.
+pub struct TtbContextStorage {
+    context: std::mem::MaybeUninit<TtbContext>,
+    initialized: bool,
+}
+
+impl TtbContextStorage {
+    /// Initialize the context fields in caller-owned stack storage.
+    // Port of erts/emulator/beam/external.c (erts_term_to_binary_int), OTP-29.1.1.
+    pub fn initialize(
+        storage: &mut std::mem::MaybeUninit<Self>,
+        term: Term,
+        options_term: Option<Term>,
+        iovec: bool,
+        node_source: fn() -> (Atom, u32),
+    ) -> Result<&mut Self, EncodeError> {
+        let opts = options(options_term)?;
+        Ok(raw::initialize_ttb_storage(
+            storage,
+            term,
+            opts,
+            iovec,
+            Some(node_source),
+        ))
+    }
+
+    /// The active context in its original stack or exported magic-binary storage.
+    #[inline(always)]
+    pub fn context_mut(&mut self) -> &mut TtbContext {
+        raw::ttb_context_mut(self)
+    }
+
+    /// Transfer the initialized context into its magic binary on the first yield.
+    #[inline]
+    pub fn take(&mut self) -> TtbContext {
+        raw::take_ttb_context(self)
+    }
+
+    /// Release resources without running a Rust destructor on the stack context.
+    #[inline]
+    pub fn cleanup(&mut self) {
+        if self.initialized {
+            self.context_mut().cleanup();
+            self.initialized = false;
+        }
+    }
 }
 
 /// The `for (;;) switch (context->state)` loop of `erts_term_to_binary_int`: runs the passes
@@ -1353,6 +1456,7 @@ pub fn erts_term_to_binary_int<H: HeapAlloc>(
                 if context.finishes_simple() {
                     // erts_term_to_binary_simple: finish in one go, BUMP_REDS(p, 1).
                     let value = tri!(context.encode_simple_binary(heap));
+                    context.returned();
                     return TtbStep::Done(value, 1);
                 }
                 let size = tri!(context.output_size().ok_or(EncodeError::SystemLimit));
@@ -1386,6 +1490,7 @@ pub fn erts_term_to_binary_int<H: HeapAlloc>(
                 }
                 let binary = binary.take().expect("the result binary");
                 let value = tri!(install_refc_binary(heap, binary, size));
+                context.returned();
                 return TtbStep::Done(value, charge_for(context, work));
             }
             TtbState::EncodeStaged(output) => {
@@ -1424,8 +1529,8 @@ pub fn erts_term_to_binary_int<H: HeapAlloc>(
                     return TtbStep::Yield;
                 }
                 let bump = charge_for(context, work);
-                let finished = std::mem::replace(context, TtbContext::completed());
-                let value = tri!(finish_iovec(heap, finished));
+                let value = tri!(finish_iovec(heap, context));
+                context.returned();
                 return TtbStep::Done(value, bump);
             }
             TtbState::Compress {
@@ -1468,11 +1573,13 @@ pub fn erts_term_to_binary_int<H: HeapAlloc>(
                             .map_err(|_| EncodeError::SystemLimit))
                     );
                     finish_iolist_binary_output(destination);
+                    context.returned();
                     return TtbStep::Done(destination, charge_for(context, work));
                 }
                 if context.compression_output_full() || context.compression_finished() {
                     // Compression did not pay: the plain encoding is the result.
                     finish_iolist_binary_output(destination);
+                    context.returned();
                     return TtbStep::Done(source, charge_for(context, work));
                 }
                 return TtbStep::Yield;
@@ -1484,7 +1591,7 @@ pub fn erts_term_to_binary_int<H: HeapAlloc>(
 /// The `iovec` branch of `return_normal`: the parts of the encoding as a list of binaries, or
 /// the one compressed binary.
 // Port of erts/emulator/beam/external.c (erts_term_to_binary_int, return_normal), OTP-29.1.1.
-fn finish_iovec<H: HeapAlloc>(heap: &mut H, context: TtbContext) -> Result<Term, EncodeError> {
+fn finish_iovec<H: HeapAlloc>(heap: &mut H, context: &mut TtbContext) -> Result<Term, EncodeError> {
     let mut builder = TermBuilder::new(heap);
     let (parts, compressed) = context.finish_iovec()?;
     let terms = parts
@@ -1579,6 +1686,8 @@ pub enum TtbState {
 pub struct TtbContext {
     /// `TTBContext.state`.
     pub state: TtbState,
+    /// Whether the context still owns its in-progress output buffers.
+    alive: bool,
     opts: EncodeOpts,
     size: TtbSizeContext,
     encode: TtbEncodeContext,
@@ -1613,6 +1722,7 @@ impl TtbContext {
     pub fn completed() -> Self {
         Self {
             state: TtbState::Size,
+            alive: false,
             opts: EncodeOpts::default(),
             size: TtbSizeContext {
                 work: SavedWordStack::new(),
@@ -1649,13 +1759,6 @@ impl TtbContext {
         Ok(Self::start(args[0], opts))
     }
 
-    /// Begin a size-only walk for `external_size/1,2`, where compression is ignored.
-    pub fn new_external_size(args: &[Term]) -> Result<Self, EncodeError> {
-        let mut opts = options(args.get(1).copied())?;
-        opts.compressed = None;
-        Ok(Self::start(args[0], opts))
-    }
-
     /// Use the running node identity when encoding locally tagged pids, ports, and refs.
     pub fn set_local_node(&mut self, node: arinsal_term::Atom, creation: u32) {
         self.opts.local_node = Some((node, creation));
@@ -1677,6 +1780,7 @@ impl TtbContext {
         let output_size = encoded_size;
         Self {
             state: TtbState::Size,
+            alive: true,
             opts,
             size: TtbSizeContext {
                 work: SavedWordStack::new(),
@@ -1745,16 +1849,35 @@ impl TtbContext {
         if self.size.done {
             return Ok((true, 0));
         }
-        let mut consumed = 0;
-        let done = encode_size_struct_int(self, acmp, iov, budget, &mut consumed)?;
+        let mut default = WStackDefault::new();
+        let mut stack = WStack::declare(&mut default);
+        let opts = self.opts;
+        let node_source = self.node_source;
+        let pass = encode_size_struct_int(
+            Some(&mut self.size),
+            opts,
+            node_source,
+            None,
+            &mut stack,
+            acmp,
+            iov,
+            budget,
+            0,
+        )?;
+        self.opts = pass.opts;
+        let done = pass.done;
         if done {
             self.size.done = true;
         }
-        Ok((done, consumed))
+        Ok((done, pass.consumed))
     }
 
     /// Encode at most `budget` pending terms and patch records into the owned byte buffer.
     pub fn step(&mut self, budget: usize) -> Result<(bool, usize), EncodeError> {
+        let (sized, size_work) = self.step_size(budget)?;
+        if !sized {
+            return Ok((false, budget));
+        }
         let mut output = std::mem::take(&mut self.cold().out);
         if output.is_empty() {
             output.push(131);
@@ -1762,9 +1885,26 @@ impl TtbContext {
                 output.extend_from_slice(&[121, 0, 0, 0, 0]);
             }
         }
-        let result = enc_term_int(self, None, budget, &mut output, 0);
+        let pass = {
+            let (encode, cold) = (&mut self.encode, &mut self.cold);
+            enc_term_int(
+                Some(encode),
+                None,
+                self.opts,
+                self.node_source,
+                self.record_splits,
+                self.iovec,
+                self.size.output,
+                cold,
+                None,
+                budget,
+                &mut output,
+                size_work,
+            )?
+        };
+        self.opts = pass.opts;
         self.cold().out = output;
-        result
+        Ok((pass.done, pass.consumed))
     }
 
     /// Encode into the already allocated final binary, retaining the cursor across traps.
@@ -1796,7 +1936,26 @@ impl TtbContext {
             }
         }
         let mut writer = OutputSlice::new(output, self.encode.written);
-        let (mut done, used) = enc_term_int(self, None, budget, &mut writer, size_work)?;
+        let pass = {
+            let (encode, cold) = (&mut self.encode, &mut self.cold);
+            enc_term_int(
+                Some(encode),
+                None,
+                self.opts,
+                self.node_source,
+                self.record_splits,
+                self.iovec,
+                self.size.output,
+                cold,
+                None,
+                budget,
+                &mut writer,
+                size_work,
+            )?
+        };
+        self.opts = pass.opts;
+        let mut done = pass.done;
+        let used = pass.consumed;
         self.encode.written = writer.len();
         if writer.failed() {
             return Err(EncodeError::SystemLimit);
@@ -1862,49 +2021,81 @@ impl TtbContext {
         if size > 64 || !self.finishes_simple() {
             return Err(EncodeError::BadArg);
         }
+        let term = self.encode.current.take().ok_or(EncodeError::SystemLimit)?;
         let mut builder = TermBuilder::new(heap);
         if let Some(level) = self.opts.compressed.filter(|level| *level > 0) {
             let mut plain = [0; 64];
-            let (done, _) = self.step_into(&mut plain[..size], usize::MAX)?;
-            if !done {
-                return Err(EncodeError::SystemLimit);
-            }
+            let written = self.encode_simple_into(term, &mut plain[..size])?;
             let result = builder.binary_from_fn_with_len(size, |destination| {
-                if size >= 6 {
+                if written >= 6 {
                     let mut compressor = Compress::new(Compression::new(level as u32), true);
                     let status = compressor
                         .compress(
-                            &plain[1..size],
+                            &plain[1..written],
                             &mut destination[6..],
                             FlushCompress::Finish,
                         )
                         .map_err(|_| arinsal_term::TermError::SystemLimit)?;
                     let compressed_len = usize::try_from(compressor.total_out())
                         .map_err(|_| arinsal_term::TermError::SystemLimit)?;
-                    if status == Status::StreamEnd && compressed_len + 6 <= size {
+                    if status == Status::StreamEnd && compressed_len + 6 <= written {
                         destination[0] = 131;
                         destination[1] = 80;
-                        destination[2..6].copy_from_slice(&((size - 1) as u32).to_be_bytes());
+                        destination[2..6].copy_from_slice(&((written - 1) as u32).to_be_bytes());
                         return Ok(compressed_len + 6);
                     }
                 }
-                destination[..size].copy_from_slice(&plain[..size]);
-                Ok(size)
+                destination[..written].copy_from_slice(&plain[..written]);
+                Ok(written)
             });
             return result.map_err(|_| EncodeError::SystemLimit);
         }
         let mut encode_error = None;
-        let result = builder.binary_from_fn(size, |destination| {
-            match self.step_into(destination, usize::MAX) {
-                Ok((true, _)) => {}
-                Ok((false, _)) => encode_error = Some(EncodeError::SystemLimit),
-                Err(error) => encode_error = Some(error),
-            }
+        let result = builder.binary_from_fn_with_len(size, |destination| {
+            self.encode_simple_into(term, destination).map_err(|error| {
+                encode_error = Some(error);
+                match error {
+                    EncodeError::BadArg => arinsal_term::TermError::BadArg,
+                    EncodeError::SystemLimit => arinsal_term::TermError::SystemLimit,
+                }
+            })
         });
         if let Some(error) = encode_error {
             return Err(error);
         }
         result.map_err(|_| EncodeError::SystemLimit)
+    }
+
+    fn encode_simple_into(&mut self, term: Term, output: &mut [u8]) -> Result<usize, EncodeError> {
+        let mut out = OutputSlice::new(output, 0);
+        out.push(131);
+        if self.opts.local {
+            out.extend_from_slice(&[121, 0, 0, 0, 0]);
+        }
+        let pass = enc_term_int(
+            None,
+            Some(term),
+            self.opts,
+            self.node_source,
+            self.record_splits,
+            self.iovec,
+            self.size.output,
+            &mut self.cold,
+            None,
+            usize::MAX,
+            &mut out,
+            0,
+        )?;
+        self.opts = pass.opts;
+        if !pass.done || out.failed() {
+            return Err(EncodeError::SystemLimit);
+        }
+        if self.opts.local {
+            let written = out.len();
+            let hash = local_term_hash(out.slice(6..written));
+            out.patch(2, &hash.to_be_bytes());
+        }
+        Ok(out.len())
     }
 
     /// Continue the zlib stream directly into the destination's reserved byte range.
@@ -2004,7 +2195,7 @@ impl TtbContext {
     }
 
     /// Finish as `term_to_iovec/1,2`, preserving large-binary split boundaries.
-    pub fn finish_iovec(mut self) -> Result<(Vec<Vec<u8>>, bool), EncodeError> {
+    pub fn finish_iovec(&mut self) -> Result<(Vec<Vec<u8>>, bool), EncodeError> {
         self.patch_local_hash();
         if self.opts.compressed.is_some_and(|level| level > 0) {
             return Ok((vec![encode_bytes(self.take_out(), self.opts)?], true));
@@ -2135,44 +2326,84 @@ fn encode_bytes(plain: Vec<u8>, opts: EncodeOpts) -> Result<Vec<u8>, EncodeError
 /// frame-local work stack; on running out of budget only the stack, the pending object and
 /// the sizes so far are saved into the context. Returns whether the pass finished.
 // Port of erts/emulator/beam/external.c (encode_size_struct_int), OTP-29.1.1.
+struct SizePass {
+    done: bool,
+    consumed: usize,
+    encoded: usize,
+    opts: EncodeOpts,
+}
+
 #[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the explicit inputs of erts encode_size_struct_int visible."
+)]
 fn encode_size_struct_int(
-    ctx: &mut TtbContext,
+    mut ctx: Option<&mut TtbSizeContext>,
+    mut opts: EncodeOpts,
+    node_source: Option<fn() -> (Atom, u32)>,
+    initial_term: Option<Term>,
+    stack: &mut WStack<'_>,
     acmp: Option<&dist::ErtsAtomCacheMap>,
     mut iov: Option<&mut dist::TtbIovSize>,
     budget: usize,
-    consumed: &mut usize,
-) -> Result<bool, EncodeError> {
-    let mut opts = ctx.opts;
-    let node_source = ctx.node_source;
-    let mut default = WStackDefault::new();
-    let mut stack = WStack::declare(&mut default);
-    stack.restore(&mut ctx.size.work);
+    initial_consumed: usize,
+) -> Result<SizePass, EncodeError> {
+    if let Some(context) = ctx.as_deref_mut() {
+        stack.restore(&mut context.work);
+    }
     let table = Atoms {
         table: global_atoms(),
         acmp,
     };
     let minor = opts.minor;
-    let mut total = ctx.size.encoded;
-    let mut output_total = ctx.size.output;
-    let mut work = *consumed;
-    let mut obj = match ctx.size.current.take() {
-        Some(obj) => obj,
-        None => match size_pop(&mut stack)? {
+    let mut total = ctx.as_deref().map_or(1, |context| context.encoded);
+    let mut output_total = ctx.as_deref().map_or(1, |context| context.output);
+    if ctx.is_none() && opts.local {
+        total += 5;
+        output_total += 5;
+    }
+    let mut work = initial_consumed;
+    let mut obj = match ctx.as_deref_mut() {
+        Some(context) => match context.current.take() {
             Some(obj) => obj,
-            None => return Ok(true),
+            None => match size_pop(stack)? {
+                Some(obj) => obj,
+                None => {
+                    return Ok(SizePass {
+                        done: true,
+                        consumed: work,
+                        encoded: total,
+                        opts,
+                    });
+                }
+            },
+        },
+        None => match initial_term {
+            Some(obj) => obj,
+            None => match size_pop(stack)? {
+                Some(obj) => obj,
+                None => {
+                    return Ok(SizePass {
+                        done: true,
+                        consumed: work,
+                        encoded: total,
+                        opts,
+                    });
+                }
+            },
         },
     };
     macro_rules! save {
         ($pending:expr, $save_stack:expr) => {{
-            ctx.opts = opts;
-            if $save_stack {
-                stack.save(&mut ctx.size.work);
+            if let Some(context) = ctx.as_deref_mut() {
+                if $save_stack {
+                    stack.save(&mut context.work);
+                }
+                context.current = $pending;
+                context.encoded = total;
+                context.output = output_total;
             }
-            ctx.size.current = $pending;
-            ctx.size.encoded = total;
-            ctx.size.output = output_total;
-            *consumed = work;
         }};
     }
     macro_rules! add {
@@ -2186,9 +2417,14 @@ fn encode_size_struct_int(
     }
     loop {
         // `if (ctx && --r <= 0)` of erts: yield before sizing `obj`.
-        if work + 1 >= budget {
+        if ctx.is_some() && work + 1 >= budget {
             save!(Some(obj), true);
-            return Ok(false);
+            return Ok(SizePass {
+                done: false,
+                consumed: work,
+                encoded: total,
+                opts,
+            });
         }
         work += 1;
         match fast_encode_kind(obj) {
@@ -2215,7 +2451,7 @@ fn encode_size_struct_int(
                 if arity > 0 {
                     if arity > 1 {
                         let pointer = tuple.element_pointer(1).ok_or(EncodeError::BadArg)?;
-                        push_size_tuple_array(&mut stack, pointer, arity - 1);
+                        push_size_tuple_array(stack, pointer, arity - 1);
                     }
                     obj = tuple.get(0).ok_or(EncodeError::BadArg)?;
                     continue;
@@ -2260,7 +2496,7 @@ fn encode_size_struct_int(
             }
             FastEncodeKind::Rare(kind) => {
                 let (size, local_headers, next) =
-                    size_rare(kind, obj, &mut opts, node_source, &mut stack, table)?;
+                    size_rare(kind, obj, &mut opts, node_source, stack, table)?;
                 total = total.checked_add(size).ok_or(EncodeError::SystemLimit)?;
                 output_total = output_total
                     .checked_add(size + local_headers)
@@ -2271,35 +2507,47 @@ fn encode_size_struct_int(
                 }
             }
         }
-        match size_pop(&mut stack)? {
+        match size_pop(stack)? {
             Some(next) => obj = next,
             None => {
                 save!(None, false);
-                return Ok(true);
+                return Ok(SizePass {
+                    done: true,
+                    consumed: work,
+                    encoded: total,
+                    opts,
+                });
             }
         }
     }
 }
 
 // Port of erts/emulator/beam/external.c:3253 (enc_term_int), OTP-29.1.1.
+struct EncodePass {
+    done: bool,
+    consumed: usize,
+    opts: EncodeOpts,
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the explicit inputs of erts enc_term_int visible."
+)]
 fn enc_term_int(
-    ctx: &mut TtbContext,
+    mut ctx: Option<&mut TtbEncodeContext>,
+    initial_term: Option<Term>,
+    mut opts: EncodeOpts,
+    node_source: Option<fn() -> (Atom, u32)>,
+    record_splits: bool,
+    iovec: bool,
+    expected_size: usize,
+    cold: &mut Option<Box<EncodeCold>>,
     acmp: Option<&dist::ErtsAtomCacheMap>,
     budget: usize,
     out: &mut impl ByteOutput,
     mut consumed: usize,
-) -> Result<(bool, usize), EncodeError> {
-    if !ctx.size.done {
-        let (done, size_work) = ctx.step_size_acmp(acmp, None, budget)?;
-        consumed += size_work;
-        if !done {
-            return Ok((false, budget));
-        }
-    }
-    let mut opts = ctx.opts;
-    let node_source = ctx.node_source;
-    let record_splits = ctx.record_splits;
-    let iovec = ctx.iovec;
+) -> Result<EncodePass, EncodeError> {
     let table = Atoms {
         table: global_atoms(),
         acmp,
@@ -2308,11 +2556,19 @@ fn enc_term_int(
     // alias them; erts keeps them in registers (`DECLARE_WSTACK`, `obj`).
     let mut default = WStackDefault::new();
     let mut stack = WStack::declare(&mut default);
-    stack.restore(&mut ctx.encode.work);
-    let mut cur = ctx.encode.current.take();
-    let mut free_first = ctx.encode.free_first;
+    if let Some(context) = ctx.as_deref_mut() {
+        stack.restore(&mut context.work);
+    }
+    let mut cur = match ctx.as_deref_mut() {
+        Some(context) => context.current.take(),
+        None => initial_term,
+    };
+    let mut free_first = ctx.as_deref().is_none_or(|context| context.free_first);
     loop {
-        if consumed + 1 >= budget && !(free_first && (cur.is_some() || !stack.is_empty())) {
+        if ctx.is_some()
+            && consumed + 1 >= budget
+            && !(free_first && (cur.is_some() || !stack.is_empty()))
+        {
             break;
         }
         let term = if let Some(term) = cur.take() {
@@ -2384,7 +2640,9 @@ fn enc_term_int(
                         out.mask_last(0xff << (8 - bits % 8));
                     }
                     if len > 64 && record_splits {
-                        ctx.cold().splits.push((start, out.len()));
+                        cold.get_or_insert_with(Default::default)
+                            .splits
+                            .push((start, out.len()));
                     }
                 }
                 continue;
@@ -2399,13 +2657,17 @@ fn enc_term_int(
                 continue;
             } else if command == ENC_START_SORTING_MAP {
                 debug_assert_eq!(object_word, Term::NON_VALUE.word());
-                let mut sorting = ctx.cold().map_sort.take().ok_or(EncodeError::BadArg)?;
+                let mut sorting = cold
+                    .get_or_insert_with(Default::default)
+                    .map_sort
+                    .take()
+                    .ok_or(EncodeError::BadArg)?;
                 let work_budget = budget.saturating_sub(consumed).max(1);
                 consumed += sorting.step(work_budget);
                 if sorting.is_done() {
                     push_sorted_map_tasks(&mut stack, (*sorting).finish());
                 } else {
-                    ctx.cold().map_sort = Some(sorting);
+                    cold.get_or_insert_with(Default::default).map_sort = Some(sorting);
                     stack.push2(ENC_START_SORTING_MAP, Term::NON_VALUE.word());
                 }
                 continue;
@@ -2556,7 +2818,9 @@ fn enc_term_int(
                             }
                         }
                         if len > 64 && record_splits {
-                            ctx.cold().splits.push((start, out.len()));
+                            cold.get_or_insert_with(Default::default)
+                                .splits
+                                .push((start, out.len()));
                         }
                     }
                 }
@@ -2570,24 +2834,29 @@ fn enc_term_int(
                     &mut opts,
                     node_source,
                     table,
-                    &mut ctx.cold,
+                    cold,
                 )?;
             }
         }
     }
     let done = stack.is_empty()
         && cur.is_none()
-        && ctx.cold.as_ref().is_none_or(|cold| cold.map_sort.is_none());
-    ctx.opts = opts;
-    if !done {
-        stack.save(&mut ctx.encode.work);
+        && cold.as_ref().is_none_or(|cold| cold.map_sort.is_none());
+    if let Some(context) = ctx {
+        if !done {
+            stack.save(&mut context.work);
+        }
+        context.current = cur;
+        context.free_first = !done;
     }
-    ctx.encode.current = cur;
-    ctx.encode.free_first = !done;
-    if out.failed() || (done && !iovec && !opts.dist && out.len() != ctx.size.output) {
+    if out.failed() || (done && !iovec && !opts.dist && out.len() != expected_size) {
         return Err(EncodeError::SystemLimit);
     }
-    Ok((done, if done { consumed } else { budget.max(consumed) }))
+    Ok(EncodePass {
+        done,
+        consumed: if done { consumed } else { budget.max(consumed) },
+        opts,
+    })
 }
 
 #[cfg(test)]

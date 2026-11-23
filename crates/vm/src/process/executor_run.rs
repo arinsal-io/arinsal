@@ -302,8 +302,8 @@ fn full_loop(
             }
         }
         loop {
-            let (native, code_ptr, function) = match native.take() {
-                Some((native, pending)) => (native, pending.entry.code_address, pending.function),
+            let (native, function) = match native.take() {
+                Some((native, pending)) => (native, pending.function),
                 None => {
                     // Port of erts/emulator/beam/erl_process.c (schedule: a process with
                     // ERTS_PSFLG_DIRTY_CPU_PROC / ERTS_PSFLG_DIRTY_IO_PROC set by a NIF call
@@ -528,39 +528,15 @@ fn full_loop(
                             );
                         }
                     }
-                    // A native call to a BIF that parked the process (cross-process signal
-                    // reply) is redone once the process wakes, like the interpreter re-executes
-                    // the call instruction.
-                    let retry = process.take_native_retry();
-                    if let Some(target_pc) = retry {
-                        // The redone call keeps its return address and call site, so a BIF
-                        // that fails after trapping raises at the original call.
-                        let (resume_pc, call_site_pc) =
-                            process.take_native_retry_site().unwrap_or((0, 0));
-                        #[cfg(target_arch = "aarch64")]
-                        crate::beamasm_integration::note_call_retry();
-                        if call_site_pc != 0 {
-                            process.native_error_pc = call_site_pc;
+                    // Port of erts/emulator/beam/erl_process.c (schedule: reductions
+                    // used = REDS_IN - FCALLS), OTP-29.1.1: native code counts down
+                    // FCALLS, the slice's one counter; the context switch charges it.
+                    match crate::native_bridge::native_prepare(process, &mut *reg, code_ptr) {
+                        Ok(entry) => {
+                            slice.pending = Some(Pending { entry, function });
+                            return Ok(SliceStep::Enter(entry));
                         }
-                        (
-                            Ok(arinsal_beamasm::ExitReason::CallUnported {
-                                target_pc,
-                                resume_pc,
-                            }),
-                            code_ptr,
-                            function,
-                        )
-                    } else {
-                        // Port of erts/emulator/beam/erl_process.c (schedule: reductions
-                        // used = REDS_IN - FCALLS), OTP-29.1.1: native code counts down
-                        // FCALLS, the slice's one counter; the context switch charges it.
-                        match crate::native_bridge::native_prepare(process, &mut *reg, code_ptr) {
-                            Ok(entry) => {
-                                slice.pending = Some(Pending { entry, function });
-                                return Ok(SliceStep::Enter(entry));
-                            }
-                            Err(error) => (Err(error), code_ptr, function),
-                        }
+                        Err(error) => (Err(error), function),
                     }
                 }
             };
@@ -588,7 +564,7 @@ fn full_loop(
                     reg.x_reg_array.first()
                 );
             }
-            match context_switch(process, ctx, reg, outcome, code_ptr) {
+            match context_switch(process, ctx, reg, outcome) {
                 Ok(Flow::Continue) => continue,
                 Ok(Flow::Break(result)) => break result,
                 Err(error) => return Err(error),

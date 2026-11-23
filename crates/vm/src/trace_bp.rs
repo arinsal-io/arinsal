@@ -795,7 +795,7 @@ pub(crate) struct TraceFinish {
     /// Non-integer BIF result for `ERTS_BIF_YIELD_RETURN`.
     pub(crate) result_term: Option<crate::Term>,
     /// Session whose destructor or destroy BIF owns this finisher.
-    pub(crate) destroy_session: Option<Arc<crate::trace::ErtsTraceSession>>,
+    pub(crate) destroy_session: Option<crate::trace::raw::SessionRef>,
 }
 
 impl TraceFinish {
@@ -874,7 +874,7 @@ impl TraceFinish {
     // Port of erts/emulator/beam/erl_bif_trace.c (trace_session_destroy / smp_bp_finisher), OTP-29.1.1.
     pub(crate) fn destroy_session(
         functions: Vec<BpFunction>,
-        session: Arc<crate::trace::ErtsTraceSession>,
+        session: crate::trace::raw::SessionRef,
     ) -> Self {
         Self {
             barrier: crate::code_ix::ErtsCodeBarrier::new(),
@@ -1728,7 +1728,7 @@ pub(crate) fn change_on_load(
     let Some(session) = crate::trace::session_object_for_process(process, session) else {
         return;
     };
-    let mut s = session.on_load.write().unwrap();
+    let mut s = session.get().on_load.write().unwrap();
     if flags.local || !flags.breakpoint {
         s.match_spec = match_spec.clone();
     }
@@ -1789,7 +1789,7 @@ pub(crate) fn change_on_load(
 
 pub(crate) fn on_load_pattern(process: &Process, session: u64) -> Option<OnLoadPattern> {
     let session = crate::trace::session_object_for_process(process, session)?;
-    let pattern = session.on_load.read().unwrap().clone();
+    let pattern = session.get().on_load.read().unwrap().clone();
     pattern.is_on.then_some(pattern)
 }
 

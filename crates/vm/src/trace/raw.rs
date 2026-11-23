@@ -4,8 +4,10 @@
 
 use super::ErtsTraceSession;
 use std::cell::UnsafeCell;
+use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
+use std::sync::atomic::Ordering;
 
 #[derive(Default)]
 struct Links {
@@ -25,19 +27,184 @@ impl SessionLinks {
     }
 }
 
-/// Take an owning session reference for a tracer reference or a lookup result.
-// Port of `erl_trace.c` (erts_ref_trace_session), OTP-29.1.1.
-pub(crate) fn reference(session: &ErtsTraceSession) -> Arc<ErtsTraceSession> {
-    let ptr = std::ptr::from_ref(session);
-    // SAFETY: ErtsTraceSession values are constructed only in Arc allocations, and callers hold
-    // an owning reference or a list lock that prevents unlink until this count is taken.
-    unsafe { Arc::increment_strong_count(ptr) };
-    // SAFETY: This consumes the strong count added above.
-    unsafe { Arc::from_raw(ptr) }
+/// One counted reference to a dynamic trace session; the legacy session is immortal.
+pub struct SessionRef {
+    ptr: NonNull<ErtsTraceSession>,
 }
 
-// SAFETY: The link pair is read or written only while holding the lock of the sole list that
-// contains this session. A session is unlinked from one list before it can join the other.
+impl SessionRef {
+    /// Adopt the initial binary reference of a newly allocated session.
+    pub(crate) fn from_box(session: Box<ErtsTraceSession>) -> Self {
+        let ptr = NonNull::from(Box::leak(session));
+        Self { ptr }
+    }
+
+    pub(crate) fn get(&self) -> &ErtsTraceSession {
+        // SAFETY: A dynamic session's counted reference keeps its allocation alive; the legacy
+        // session is stored inline in the process runtime, which outlives every process.
+        unsafe { self.ptr.as_ref() }
+    }
+
+    pub(crate) fn key(&self) -> u64 {
+        self.get().key()
+    }
+
+    pub(crate) fn weak_id(&self) -> i64 {
+        self.get().weak_id
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        self.get().state.load(Ordering::Acquire) == super::TRACE_SESSION_ALIVE
+    }
+
+    pub(crate) fn name(&self) -> String {
+        self.get().name()
+    }
+
+    /// Transfer the cleaner-list reference into its intrusive pointer chain.
+    fn into_raw(self) -> NonNull<ErtsTraceSession> {
+        let this = std::mem::ManuallyDrop::new(self);
+        this.ptr
+    }
+
+    /// Reclaim the reference transferred into a cleaner-list pointer.
+    ///
+    /// # Safety
+    /// The pointer must carry one live, counted session reference transferred by `into_raw`.
+    unsafe fn from_raw(ptr: NonNull<ErtsTraceSession>) -> Self {
+        Self { ptr }
+    }
+}
+
+impl Clone for SessionRef {
+    fn clone(&self) -> Self {
+        // SAFETY: `self` owns a live reference, so a dynamic session cannot be at refcount zero.
+        let session = unsafe { self.ptr.as_ref() };
+        if !session.is_legacy() {
+            session
+                .ref_count
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    (count != 0).then_some(count + 1)
+                })
+                .expect("clone of a live trace session reference");
+        }
+        Self { ptr: self.ptr }
+    }
+}
+
+impl Drop for SessionRef {
+    fn drop(&mut self) {
+        // SAFETY: `self` owns the counted reference being released, so the allocation is live
+        // until the decrement below. On zero the runtime pins it for destruction or later free.
+        let session = unsafe { self.ptr.as_ref() };
+        if session.is_legacy() {
+            return;
+        }
+        if session.ref_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            super::session_reference_zero(session);
+        }
+    }
+}
+
+/// A non-owning session address stored in an `ErtsTracerRef`, like `ErtsTracerRef.session`.
+///
+/// The containing tracee lock keeps the link valid. Code that outlives that lock must first
+/// acquire a `SessionRef` with `reference`.
+pub struct SessionPointer {
+    ptr: NonNull<ErtsTraceSession>,
+}
+
+impl SessionPointer {
+    /// Capture a session address for storage under the tracee lock.
+    pub(crate) fn from_ref(session: &ErtsTraceSession) -> Self {
+        Self {
+            ptr: NonNull::from(session),
+        }
+    }
+
+    /// Take a counted reference while the stored pointer is protected by its tracee lock.
+    pub(crate) fn reference(&self) -> Option<SessionRef> {
+        // SAFETY: The caller holds the tracee lock containing this link, and a zero-ref session
+        // remains pinned until its asynchronous cleanup removes every such link.
+        try_reference(unsafe { self.ptr.as_ref() })
+    }
+
+    pub(crate) fn key(&self) -> u64 {
+        // SAFETY: Callers inspect stored links under their tracee lock or use an owning snapshot.
+        unsafe { self.ptr.as_ref().key() }
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        // SAFETY: Callers inspect stored links under their tracee lock or use an owning snapshot.
+        unsafe { self.ptr.as_ref().state.load(Ordering::Acquire) == super::TRACE_SESSION_ALIVE }
+    }
+
+    pub(crate) fn same(&self, session: &ErtsTraceSession) -> bool {
+        self.ptr == NonNull::from(session)
+    }
+}
+
+impl Clone for SessionPointer {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl Copy for SessionPointer {}
+
+// SAFETY: `SessionPointer` is only dereferenced under the tracee lock holding the link, or after
+// converting it to a counted `SessionRef`; the pointer itself is immutable.
+unsafe impl Send for SessionPointer {}
+// SAFETY: See `Send`; shared access does not dereference the pointer without its lifetime guard.
+unsafe impl Sync for SessionPointer {}
+
+// SAFETY: `SessionRef` owns a reference; session fields shared across threads are synchronized
+// by their atomics and locks, and the refcount protects the allocation.
+unsafe impl Send for SessionRef {}
+// SAFETY: See `Send`; references provide shared access to internally synchronized session data.
+unsafe impl Sync for SessionRef {}
+
+/// The temporary owner retained by a zero-ref magic-binary destructor until aux cleanup starts.
+pub(crate) struct PendingSessionRef {
+    ptr: NonNull<ErtsTraceSession>,
+}
+
+impl PendingSessionRef {
+    /// Recover the session while its zero-ref destructor pin is active.
+    pub(crate) fn from_address(address: usize) -> Option<Self> {
+        let ptr = NonNull::new(address as *mut ErtsTraceSession)?;
+        // SAFETY: The destructor pin is published before its address is sent to aux work and is
+        // kept until `claim` transfers it into a counted reference.
+        let session = unsafe { ptr.as_ref() };
+        session
+            .destroy_pending
+            .load(Ordering::Acquire)
+            .then_some(Self { ptr })
+    }
+
+    /// Transfer the destructor pin into the cleanup operation's counted reference.
+    pub(crate) fn claim(self) -> SessionRef {
+        // SAFETY: This object owns the unique destructor pin; it remains active through the CAS.
+        let session = unsafe { self.ptr.as_ref() };
+        assert!(session.destroy_pending.load(Ordering::Acquire));
+        session.ref_count.fetch_add(1, Ordering::AcqRel);
+        session.destroy_pending.store(false, Ordering::Release);
+        let this = std::mem::ManuallyDrop::new(self);
+        SessionRef { ptr: this.ptr }
+    }
+}
+
+impl Deref for PendingSessionRef {
+    type Target = ErtsTraceSession;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `destroy_pending` pins the allocation until `claim` transfers ownership.
+        unsafe { self.ptr.as_ref() }
+    }
+}
+
+// SAFETY: The pair is read or written only while holding the lock of the sole list that contains
+// this session. A session is unlinked from one list before it can join the other.
 unsafe impl Send for SessionLinks {}
 // SAFETY: Shared access is restricted to list readers; link updates require the list write lock.
 unsafe impl Sync for SessionLinks {}
@@ -65,8 +232,8 @@ impl TraceSessionList {
         let _lock = self.lock.read().unwrap();
         let mut current = Some(NonNull::from(head));
         while let Some(node) = current {
-            // SAFETY: The read lock excludes unlink and free; the legacy head is owned by Runtime,
-            // and every dynamic session remains Arc-owned until after it is unlinked.
+            // SAFETY: The read lock excludes unlink; zero-ref sessions are pinned by their
+            // destructor until they have been unlinked, and the legacy head is runtime-owned.
             let session = unsafe { node.as_ref() };
             if !visit(session) {
                 break;
@@ -82,19 +249,13 @@ impl TraceSessionList {
         &self,
         head: &ErtsTraceSession,
         mut matches: impl for<'a> FnMut(&'a ErtsTraceSession) -> bool,
-    ) -> Option<Arc<ErtsTraceSession>> {
+    ) -> Option<SessionRef> {
         let mut found = None;
         self.walk(head, |session| {
             if !matches(session) {
                 return true;
             }
-            let ptr = std::ptr::from_ref(session);
-            // SAFETY: Every linked node, including the legacy head, is allocated by Arc and is
-            // kept alive by its current owner until it has been unlinked under the write lock.
-            unsafe { Arc::increment_strong_count(ptr) };
-            // SAFETY: This consumes the strong count added above and returns the matching session
-            // to the caller after the list read lock is released.
-            found = Some(unsafe { Arc::from_raw(ptr) });
+            found = try_reference(session);
             false
         });
         found
@@ -123,7 +284,7 @@ impl TraceSessionList {
         let _lock = self.lock.write().unwrap();
         let node = NonNull::from(session);
         // SAFETY: The write lock excludes all readers and writers of the session links. The caller
-        // holds an owning session reference and has removed it from this list exactly once.
+        // owns a counted reference or the destructor pin and removes the node exactly once.
         unsafe {
             let links = &mut *session.links.0.get();
             let previous = links.prev.expect("trace session is linked");
@@ -137,12 +298,69 @@ impl TraceSessionList {
     }
 }
 
+/// `erts_ref_trace_session`: take a reference for an internal tracer reference.
+pub(crate) fn reference(session: &ErtsTraceSession) -> SessionRef {
+    if session.is_legacy() {
+        return SessionRef {
+            ptr: NonNull::from(session),
+        };
+    }
+    session.ref_count.fetch_add(1, Ordering::AcqRel);
+    SessionRef {
+        ptr: NonNull::from(session),
+    }
+}
+
+/// `term_to_session`: resolve a weak id only when it cannot resurrect a dying session.
+fn try_reference(session: &ErtsTraceSession) -> Option<SessionRef> {
+    if session.is_legacy() {
+        return Some(SessionRef {
+            ptr: NonNull::from(session),
+        });
+    }
+    session
+        .ref_count
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count != 0).then_some(count + 1)
+        })
+        .ok()
+        .map(|_| SessionRef {
+            ptr: NonNull::from(session),
+        })
+}
+
+/// Schedule final allocation release after every thread has crossed the later-op barrier.
+// Port of `erl_bif_trace.c:1216-1228` (`free_session`), OTP-29.1.1.
+pub(crate) fn free_after_thread_progress(session: &ErtsTraceSession) {
+    debug_assert!(!session.is_legacy());
+    debug_assert_eq!(
+        session.state.load(Ordering::Acquire),
+        super::TRACE_SESSION_DEAD
+    );
+    let runtime = session.runtime.expect("dynamic session has a runtime");
+    let scheduler = runtime
+        .scheduler()
+        .expect("session free is scheduled before scheduler shutdown");
+    let address = std::ptr::from_ref(session) as usize;
+    let later_op = std::ptr::addr_of!(session.later_op).cast_mut();
+    scheduler.erts_schedule_thr_prgr_later_op(free_session_later, address as *mut (), later_op);
+}
+
+// Port of `erl_bif_trace.c:1216-1228` (`free_session`), OTP-29.1.1.
+fn free_session_later(data: *mut ()) {
+    let session = data.cast::<ErtsTraceSession>();
+    // SAFETY: The later-op barrier has passed, the session is DEAD and unlinked, and its counted
+    // reference count reached zero before this callback was queued. Dynamic sessions originate
+    // from `Box::into_raw` in `SessionRef::from_box`.
+    unsafe { drop(Box::from_raw(session)) };
+}
+
 struct CleanerHeads {
     wait: Option<NonNull<ErtsTraceSession>>,
     do_list: Option<NonNull<ErtsTraceSession>>,
 }
 
-/// The cleaner's wait/do chains; each linked node owns one Arc reference like the ERTS refcount.
+/// The cleaner's wait/do chains; every dynamic node carries one explicit session reference.
 pub(crate) struct TraceCleanerLists {
     lock: RwLock<()>,
     heads: UnsafeCell<CleanerHeads>,
@@ -161,17 +379,14 @@ impl TraceCleanerLists {
 
     /// Put a session on `erts_trace_cleaner_wait_list` after the breakpoint barrier.
     // Port of `erl_bif_trace.c:553-599` (smp_bp_finisher), OTP-29.1.1.
-    pub(crate) fn push_wait(&self, session: &Arc<ErtsTraceSession>) {
+    pub(crate) fn push_wait(&self, session: &SessionRef) {
         let _lock = self.lock.write().unwrap();
-        let retained = Arc::clone(session);
-        let node = NonNull::from(session.as_ref());
-        let owner = Arc::into_raw(retained);
-        debug_assert_eq!(owner, node.as_ptr());
-        // SAFETY: The write lock excludes cleaner readers and writers. The Arc reference converted
-        // above keeps the new node alive until it is released from the do list.
+        let node = session.clone().into_raw();
+        // SAFETY: The write lock excludes cleaner readers and writers. The transferred counted
+        // reference keeps the linked node alive until it is released from the do list.
         unsafe {
             let heads = &mut *self.heads.get();
-            let links = &mut *session.links.0.get();
+            let links = &mut *session.get().links.0.get();
             links.next = heads.wait;
             links.prev = None;
             heads.wait = Some(node);
@@ -185,7 +400,7 @@ impl TraceCleanerLists {
         // SAFETY: The read lock prevents round advancement from changing either head.
         let mut current = unsafe { (*self.heads.get()).do_list };
         while let Some(node) = current {
-            // SAFETY: Each cleaner-linked node owns an Arc reference until round advancement.
+            // SAFETY: Each cleaner-linked node owns a counted reference until round advancement.
             let session = unsafe { node.as_ref() };
             // SAFETY: The read lock prevents changes to the current link.
             current = unsafe { (*session.links.0.get()).next };
@@ -204,23 +419,23 @@ impl TraceCleanerLists {
         let heads = unsafe { &mut *self.heads.get() };
         let mut current = heads.do_list.take();
         while let Some(node) = current {
-            // SAFETY: The do-list-owned Arc reference keeps this node alive through release.
+            // SAFETY: The do-list-owned counted reference keeps this node alive through release.
             let session = unsafe { node.as_ref() };
             // SAFETY: The write lock protects the link and all other link mutation.
             current = unsafe { (*session.links.0.get()).next };
             release(session);
             // SAFETY: The write lock protects these links; the node is removed from the do chain.
             unsafe { *session.links.0.get() = Links::default() };
-            // SAFETY: push_wait converted exactly one Arc strong reference into this raw pointer.
-            drop(unsafe { Arc::from_raw(node.as_ptr()) });
+            // SAFETY: `push_wait` transferred exactly one counted session reference to this node.
+            drop(unsafe { SessionRef::from_raw(node) });
         }
         heads.do_list = heads.wait.take();
         heads.do_list.is_some()
     }
 }
 
-// SAFETY: Cleaner heads are accessed only while `lock` is held; the linked nodes have explicit
-// Arc ownership until removed under that same lock.
+// SAFETY: Cleaner heads are accessed only while `lock` is held; each linked node has an explicit
+// session reference until removed under that same lock.
 unsafe impl Send for TraceCleanerLists {}
 // SAFETY: Shared access to cleaner links uses the read lock and mutations use its write lock.
 unsafe impl Sync for TraceCleanerLists {}

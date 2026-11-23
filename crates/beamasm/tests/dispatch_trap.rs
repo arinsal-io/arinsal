@@ -8,15 +8,18 @@ use std::sync::{
 
 use arinsal_a64::{buf::CodeBuffer, enc::Gpr, exec::CodeMemory};
 use arinsal_beamasm::{
-    ExitReason, ProcessHeader, SchedulerRegisters, dispatch::DispatchFragments, enter_native,
+    ExitReason, ProcessHeader, SchedulerRegisters,
+    dispatch::{DispatchFragments, DispatchRuntimeHelpers},
+    enter_native,
     module::BeamModuleAssembler,
+    yield_frag::YieldFragments,
 };
 
 const TRAP_REASON: u64 = 1 << 10;
 static TARGET: AtomicUsize = AtomicUsize::new(0);
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
-extern "C" fn trap_bif(header: *mut ProcessHeader, _: u64) -> u64 {
+extern "C" fn trap_bif(header: *mut ProcessHeader, _: *mut u64, _: u64) -> u64 {
     arinsal_beamasm::rt::process_header_mut(header, |header| {
         header.exc.freason = TRAP_REASON;
         header.i = TARGET.load(Ordering::Acquire) as *const u8 as *const _;
@@ -25,7 +28,7 @@ extern "C" fn trap_bif(header: *mut ProcessHeader, _: u64) -> u64 {
     0 // THE_NON_VALUE in OTP's non-debug build.
 }
 
-extern "C" fn error_bif(header: *mut ProcessHeader, _: u64) -> u64 {
+extern "C" fn error_bif(header: *mut ProcessHeader, _: *mut u64, _: u64) -> u64 {
     arinsal_beamasm::rt::process_header_mut(header, |header| {
         header.exc.freason = 0x55;
         header.exc.fvalue = 0xfeed;
@@ -33,7 +36,7 @@ extern "C" fn error_bif(header: *mut ProcessHeader, _: u64) -> u64 {
     0 // THE_NON_VALUE in OTP's non-debug build.
 }
 
-extern "C" fn normal_bif(_: *mut ProcessHeader, _: u64) -> u64 {
+extern "C" fn normal_bif(_: *mut ProcessHeader, _: *mut u64, _: u64) -> u64 {
     1
 }
 
@@ -60,7 +63,7 @@ fn target_code() -> CodeMemory {
 
 #[cfg(target_arch = "aarch64")]
 fn run(
-    helper: usize,
+    bif: usize,
     target: usize,
 ) -> (
     ExitReason,
@@ -69,7 +72,15 @@ fn run(
     Box<[u64; 64]>,
 ) {
     TARGET.store(target, Ordering::Release);
-    let fragments = DispatchFragments::new(0, helper, 0, 0).unwrap();
+    extern "C" fn unused_gc() -> i32 {
+        0
+    }
+    let yields = YieldFragments::new(unused_gc as *const () as usize, 0).unwrap();
+    let fragments = DispatchFragments::with_line_breakpoint_helpers(DispatchRuntimeHelpers {
+        context_switch: yields.context_switch(),
+        ..DispatchRuntimeHelpers::default()
+    })
+    .unwrap();
     let export = Box::leak(Box::new(arinsal_beamasm::bif::ExportEntry::with_addresses(
         arinsal_term::atoms::ERLANG,
         arinsal_term::atoms::ERLANG,
@@ -82,10 +93,11 @@ fn run(
     assembler.emit_i_func_label(1).unwrap();
     assembler
         .emit_raw(|encoder| {
-            // ARG4 = export, ARG3 = entry. The fragment calls `helper(c_p, ...)`.
+            // ARG4 = export, ARG3 = entry, ARG8 = the BIF `(c_p, reg, I)`.
             encoder.mov_const(Gpr::x(3), export_addr)?;
             encoder.mov_reg(Gpr::x(2), Gpr::xzr())?;
-            encoder.mov_const(Gpr::x(17), fragments.call_light_bif_helper() as u64)?;
+            encoder.mov_const(Gpr::x(7), bif as u64)?;
+            encoder.mov_const(Gpr::x(17), fragments.call_light_bif() as u64)?;
             encoder.blr(Gpr::x(17))?;
             // `bl`/`blr` leaves x30 at this instruction. A real function saved the
             // scheduler bridge on E in the breakpoint trampoline; this caller did not,
@@ -114,23 +126,18 @@ fn run(
 
 #[cfg(target_arch = "aarch64")]
 #[test]
-fn light_bif_trap_exits_to_target_with_saved_continuation_and_arguments() {
+fn light_bif_trap_context_switches_to_target_with_saved_continuation_and_arguments() {
     let _guard = TEST_LOCK.lock().unwrap();
     let target = target_code();
     let address = target.ptr_at(0) as usize;
     let (outcome, header, registers, mut stack) = run(trap_bif as *const () as usize, address);
-    let ExitReason::CallUnported {
-        target_pc,
-        resume_pc,
-    } = outcome
-    else {
-        panic!("expected trap to exit native execution, got {outcome:?}");
-    };
-    assert_eq!(target_pc, address);
-    assert_ne!(resume_pc, 0);
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:525-536 (check_bif_return, `trap`): the
+    // return address is pushed on the Erlang stack and the process context-switches to `c_p->i`.
+    assert_eq!(outcome, ExitReason::Yield);
+    assert_eq!(header.i as usize, address);
     assert_eq!(header.stop, stack.as_mut_ptr().wrapping_add(63));
-    assert_eq!(stack[63], resume_pc as u64);
-    assert_eq!(header.exc.freason, 0);
+    assert_ne!(stack[63], 0);
+    assert_eq!(header.exc.freason, TRAP_REASON);
     assert_eq!(header.arity, 2);
     assert_eq!(
         arinsal_beamasm::rt::fixture_words(&registers.x_reg_array[..2]),

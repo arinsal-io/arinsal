@@ -5,10 +5,9 @@
 
 use crate::{Process, VmError};
 use arinsal_etf::OwnedTerm;
-use arinsal_term::ProcessHeapHandle;
 use arinsal_term::exc::Class;
 use arinsal_term::{
-    Atom, ErtsCodeMfa, ExternalBinary, HeapAlloc, MagicBin, Node, ProcessHeap,
+    Atom, ErtsCodeMfa, ExternalBinary, HeapAlloc, HeapFactory, MagicBin, Node, ProcessHeap,
     TemporaryHeapFactory, Term, TermBuilder, TermKind, WritableBinary, cons_at, from_owned,
     global_atoms, neg_bignum_prefix_at, pos_bignum_prefix_at, release_halloc_tail, to_owned,
     tuple2_at, tuple3_at, tuple4_at,
@@ -240,35 +239,6 @@ impl BifArgs {
         match self {
             Self::Inline { values, len } => Some(&values[..usize::from(*len)]),
             _ => None,
-        }
-    }
-
-    #[cfg_attr(
-        target_arch = "x86_64",
-        allow(
-            dead_code,
-            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-        )
-    )]
-    pub(super) fn root_terms(&self, roots: &mut Vec<Term>) -> Option<(usize, usize)> {
-        let Self::Inline { values, len } = self else {
-            return None;
-        };
-        let start = roots.len();
-        roots.extend_from_slice(&values[..usize::from(*len)]);
-        Some((start, usize::from(*len)))
-    }
-
-    #[cfg_attr(
-        target_arch = "x86_64",
-        allow(
-            dead_code,
-            reason = "legacy executor apply layer: on x86 only the dirty BIF continuation reached it"
-        )
-    )]
-    pub(super) fn update_root_terms(&mut self, roots: &[Term], start: usize, len: usize) {
-        if let Self::Inline { values, .. } = self {
-            values[..len].copy_from_slice(&roots[start..start + len]);
         }
     }
 
@@ -1051,6 +1021,7 @@ fn erts_build_stacktrace(
     p: &mut Process,
     max_depth: usize,
     include_i: bool,
+    factory: Option<&mut HeapFactory>,
     reserve: Option<&mut usize>,
     temporary_heap: Option<&mut TemporaryHeapFactory>,
 ) -> Result<Term, VmError> {
@@ -1074,16 +1045,12 @@ fn erts_build_stacktrace(
         }
     }
     if let Some(reserve) = reserve {
+        let factory = factory.expect("process_info stacktrace uses its process heap factory");
         *reserve += heap_size;
         let mut list = Term::NIL;
-        let mut heap = ProcessHeapHandle(&mut p.heap);
         for info in stk.as_slice().iter().rev() {
             let words = info.needed + 2;
             *reserve = reserve.saturating_sub(words);
-            let mut block = arinsal_term::HeapReservation::with_extra(&mut heap, words, *reserve)
-                .map_err(|error| {
-                VmError::Unsupported(format!("stacktrace allocation: {error:?}"))
-            })?;
             let location = (info.loc != 0).then_some(arinsal_term::MfaLocation {
                 file_atom: Term::atom(trace_atoms().file),
                 file: info.file,
@@ -1091,15 +1058,17 @@ fn erts_build_stacktrace(
                 line: Term::small(i64::from(info.loc & 0x00ff_ffff))
                     .expect("line number fits a small integer"),
             });
-            list = TermBuilder::new(&mut block)
-                .cons_mfa_frame(
-                    info.module,
-                    info.function,
-                    Term::small(info.arity as i64).expect("arity is small"),
-                    location,
-                    Term::NIL,
-                    list,
-                )
+            list = factory
+                .produce(&mut p.heap, words, *reserve, |block| {
+                    block.cons_mfa_frame(
+                        info.module,
+                        info.function,
+                        Term::small(info.arity as i64).expect("arity is small"),
+                        location,
+                        Term::NIL,
+                        list,
+                    )
+                })
                 .map_err(|error| VmError::Unsupported(format!("stacktrace {error:?}")))?;
         }
         return Ok(list);
@@ -1145,7 +1114,7 @@ fn cons_process_info_frames(
 /// Port of erts/emulator/beam/beam_common.c:781 (gather_stacktrace) used as a live
 /// `process_info` / match-spec capture: `s->pc == NULL`, frames from the stack only.
 pub(super) fn build(p: &mut Process, depth: usize) -> Result<Term, VmError> {
-    erts_build_stacktrace(p, depth, false, None, None)
+    erts_build_stacktrace(p, depth, false, None, None, None)
 }
 
 /// Build `erts_build_stacktrace` terms in the caller's temporary factory.
@@ -1155,19 +1124,20 @@ pub(super) fn build_tmp(
     depth: usize,
 ) -> Result<(TemporaryHeapFactory, Term), VmError> {
     let mut heap = TemporaryHeapFactory::new();
-    let trace = erts_build_stacktrace(p, depth, true, None, Some(&mut heap))?;
+    let trace = erts_build_stacktrace(p, depth, true, None, None, Some(&mut heap))?;
     Ok((heap, trace))
 }
 
 /// Build the live `process_info` stacktrace using `erts_build_stacktrace`'s per-frame heap
 /// reservations and the caller's remaining result reserve.
 pub(super) fn build_for_process_info(
+    factory: &mut HeapFactory,
     p: &mut Process,
     depth: usize,
     include_i: bool,
     reserve: &mut usize,
 ) -> Result<Term, VmError> {
-    erts_build_stacktrace(p, depth, include_i, Some(reserve), None)
+    erts_build_stacktrace(p, depth, include_i, Some(factory), Some(reserve), None)
 }
 
 /// Handler address of a stack word that is a catch tag of native code.
@@ -1236,21 +1206,5 @@ mod tests {
         let owned = to_owned(ftrace).unwrap();
         assert!(matches!(&owned, OwnedTerm::Tuple(fields)
             if fields.len() == 3 && matches!(fields.first(), Some(OwnedTerm::BigInt(_)))));
-    }
-
-    #[test]
-    fn bif_arguments_keep_pointer_terms_inline_and_rewrite_gc_roots() {
-        crate::boot::erl_init_global_literals();
-        let mut heap = ProcessHeap::new();
-        let pointer = TermBuilder::new(&mut heap).tuple(&[]).unwrap();
-        assert!(pointer.is_pointer());
-        let mut args = BifArgs::from_terms(&[pointer, Term::small(3).unwrap()]).unwrap();
-        assert!(matches!(&args, BifArgs::Inline { .. }));
-        let mut roots = Vec::new();
-        let (start, len) = args.root_terms(&mut roots).unwrap();
-        let replacement = Term::small(7).unwrap();
-        roots[start] = replacement;
-        args.update_root_terms(&roots, start, len);
-        assert!(matches!(args, BifArgs::Inline { values, .. } if values[0] == replacement));
     }
 }

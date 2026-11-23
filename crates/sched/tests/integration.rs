@@ -1,5 +1,5 @@
 use arinsal_sched::{
-    Config, ErtsThrPrgrLaterOp, Event, Payload, Pid, Scheduler, Signal, Task,
+    Config, ErtsThrPrgrLaterOp, Payload, Pid, Scheduler, Signal, Task,
     erts_schedule_thr_prgr_later_cleanup_op_current,
 };
 use arinsal_term_test_symbols as _;
@@ -28,9 +28,9 @@ impl Task for Collector {
         _calls: &mut u32,
     ) {
         esdp.with_ctx(c_p, |this, ctx| {
-            while let Some(Event { from, payload }) = ctx.receive() {
-                let from = Pid::from_term(from).expect("a pid sender");
-                let entry = match payload {
+            while let Some(node) = ctx.receive() {
+                let from = Pid::from_term(node.from()).expect("a pid sender");
+                let entry = match node.into_value().payload {
                     Payload::Message(n) => (ctx.pid(), from, n, false),
                     Payload::Signal(Signal::Unlink(n)) => (ctx.pid(), from, n as u32, true),
                     _ => panic!("unexpected signal"),
@@ -424,8 +424,9 @@ fn worker_blocks_preserve_sender_message_signal_order() {
                     }
                 }
                 WorkKind::Sink(output) => {
-                    while let Some(event) = ctx.receive() {
-                        let sequence = match event.payload {
+                    while let Some(node) = ctx.receive() {
+                        let from = node.from();
+                        let sequence = match node.into_value().payload {
                             Payload::Message(value) => value,
                             Payload::Signal(Signal::Unlink(value)) => value as u32,
                             _ => panic!("unexpected event"),
@@ -433,7 +434,7 @@ fn worker_blocks_preserve_sender_message_signal_order() {
                         output
                             .lock()
                             .unwrap()
-                            .push((Pid::from_term(event.from).expect("a pid sender"), sequence));
+                            .push((Pid::from_term(from).expect("a pid sender"), sequence));
                     }
                     {
                         let _ = ctx.clear_active_unless_queued();

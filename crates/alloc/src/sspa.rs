@@ -26,6 +26,9 @@ pub(crate) fn progress_later(value: u64) -> u64 {
 pub struct ProgressOps {
     /// Current global progress value for the runtime owning `scheduler`.
     pub current: fn(scheduler: usize) -> u64,
+    /// The next progress value after this calling thread's confirmed value, or global progress
+    /// when it is unmanaged (`erts_thr_progress_later(NULL)`).
+    pub later: fn() -> u64,
     /// Whether that runtime has reached a progress value.
     pub has_reached: fn(scheduler: usize, value: u64) -> bool,
     /// Whether this caller is a managed scheduler.
@@ -39,6 +42,7 @@ static PROGRESS_OPS: OnceLock<ProgressOps> = OnceLock::new();
 /// and progress is always reached.
 static UNMANAGED_OPS: ProgressOps = ProgressOps {
     current: |_| 0,
+    later: || progress_later(0),
     has_reached: |_, _| true,
     is_managed: || false,
 };
@@ -541,6 +545,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<ChunkHeader>(), 192);
         let _ = install_progress_ops(ProgressOps {
             current,
+            later: || 2,
             has_reached: reached,
             is_managed: managed,
         });

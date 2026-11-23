@@ -2,8 +2,8 @@
 
 use crate::alloc_util::{
     AllocError, AllocUtil, AllocUtilOptions, Allocation, AllocatorInfo, BLOCK_HEADER,
-    CRR_ALCTR_FLG_IN_POOL, CarrierPool, CarrierPoolStats, CarrierTransfer, Strategy,
-    get_used_allctr,
+    CRR_ALCTR_FLG_IN_POOL, CarrierPool, Strategy, get_used_allctr, get_used_allctr_cpool,
+    homecoming_carrier,
 };
 use crate::ddq::{DdHead, DdStatus, DdTail, node_info};
 use crate::raw::WordView;
@@ -337,11 +337,6 @@ impl InstanceAllocation {
     }
 }
 
-struct HomecomingCarrier {
-    id: u64,
-    transfer: CarrierTransfer,
-}
-
 /// Owns allocator instances and the carrier pool between them.
 ///
 /// The owner of a block is read from the `allctr` word of its carrier header, as erts'
@@ -355,19 +350,15 @@ pub struct ThreadSpecificAllocators {
     instances: Vec<Slot>,
     /// Instances `1..=scheduler_instances` belong to scheduler threads and take no lock.
     scheduler_instances: usize,
-    /// Carriers sent back to their origin instance (the `HOMECOMING_MBC_BLK_HDR` entries of
-    /// erts' queue), with their count so the common path tests for them without the lock.
-    homecoming_ids: Vec<Mutex<Vec<u64>>>,
-    homecoming_count: Vec<AtomicUsize>,
     /// The enqueue side of each instance's delayed-dealloc queue, whose nodes are the freed
     /// blocks (`allctr->dd.q`); the dequeue side is in the instance.
-    /// Never resized: a queue's marker address is its empty value.
-    ddq: Vec<DdTail>,
+    /// Never resized: a queue's marker address is its empty value. Shared with the instances
+    /// that use the carrier pool, which send carriers home through it (`orig_allctr->dd.q`).
+    ddq: Arc<[DdTail]>,
     shared: Vec<Shared>,
-    /// The carrier pool every instance points to (`allctr->cpool.sentinel`).
+    /// The carrier pool of the scheduler instances (`allctr->cpool.sentinel`).
+    #[cfg(test)]
     cpool: Arc<CarrierPool>,
-    homecomings: Mutex<Vec<HomecomingCarrier>>,
-    next_pool_id: Mutex<u64>,
     thread_specific: bool,
 }
 
@@ -417,9 +408,24 @@ impl ThreadSpecificAllocators {
         allocation_type: &'static str,
     ) -> Self {
         let count = instance_count.max(1);
-        let cpool = Arc::new(CarrierPool::default());
+        let scheduler_instances = if thread_specific {
+            crate::typed::configured()
+                .map_or(count - 1, |(schedulers, _)| schedulers)
+                .min(count - 1)
+        } else {
+            0
+        };
+        let ddq: Arc<[DdTail]> = (0..count).map(|_| DdTail::new()).collect();
+        for tail in ddq.iter() {
+            tail.init();
+        }
+        let cpool = CarrierPool::new(count);
         let allocators: Vec<AllocUtil> = (0..count)
             .map(|instance| {
+                // Port of erts_alcu_start / erts_alloc_init, erl_alloc.c and erl_alloc_util.c,
+                // OTP-29.1.1: only the scheduler instances are created with `ts = 0`, which the
+                // carrier pool needs; instance 0 and the dirty instances are thread safe.
+                let pooled = (1..=scheduler_instances).contains(&instance);
                 let mut allocator = AllocUtil::new_for_instance(
                     if thread_specific && instance == 0 {
                         global_strategy
@@ -429,7 +435,7 @@ impl ThreadSpecificAllocators {
                     options,
                     allocation_type,
                     instance,
-                    Some(Arc::clone(&cpool)),
+                    pooled.then(|| (Arc::clone(&cpool), Arc::clone(&ddq))),
                 );
                 // Port of the `ix != 0 || init->mmbc0` condition in `erts_alcu_start`,
                 // erl_alloc_util.c:6927-6944, OTP-29.1.1. `mmbc0` defaults on in
@@ -449,19 +455,9 @@ impl ThreadSpecificAllocators {
                 work_scheduled: AtomicBool::new(false),
             })
             .collect();
-        let ddq: Vec<DdTail> = (0..count).map(|_| DdTail::new()).collect();
-        for tail in &ddq {
-            tail.init();
-        }
         let progress = crate::sspa::progress_ops();
         Self {
-            scheduler_instances: if thread_specific {
-                crate::typed::configured()
-                    .map_or(count - 1, |(schedulers, _)| schedulers)
-                    .min(count - 1)
-            } else {
-                0
-            },
+            scheduler_instances,
             instances: allocators
                 .into_iter()
                 .enumerate()
@@ -477,12 +473,9 @@ impl ThreadSpecificAllocators {
                 })
                 .collect(),
             shared,
-            homecoming_ids: (0..count).map(|_| Mutex::new(Vec::new())).collect(),
-            homecoming_count: (0..count).map(|_| AtomicUsize::new(0)).collect(),
             ddq,
+            #[cfg(test)]
             cpool,
-            homecomings: Mutex::new(Vec::new()),
-            next_pool_id: Mutex::new(1),
             thread_specific,
         }
     }
@@ -538,9 +531,8 @@ impl ThreadSpecificAllocators {
         debug_assert_eq!(instance, self.current_instance());
         let mut state = self.lock_instance(instance);
         if self.has_delayed(instance, &state) {
-            self.drain_delayed_and_publish(instance, &mut state)?;
+            self.drain_delayed(instance, &mut state)?;
         }
-        debug_assert!(!state.allocator.has_pending_carriers());
         let blk = state.allocator.alloc_blk(size)?;
         Ok((blk + BLOCK_HEADER) as *mut u64)
     }
@@ -569,18 +561,17 @@ impl ThreadSpecificAllocators {
         let current = self.current_instance();
         let allocation = handle.allocation;
         let used = get_used_allctr(allocation.payload_address());
-        if used.instance != current {
+        // A block of this instance's own pooled carrier moves (see Known gaps of
+        // alloc_cpool_list: erts reallocs inside the BUSY carrier).
+        if used.instance != current || used.flags & CRR_ALCTR_FLG_IN_POOL != 0 {
             return self.realloc_foreign(handle, allocation, size);
         }
         let mut state = self.lock_instance(current);
-        self.drain_and_publish(current, &mut state)?;
-        if used.flags != 0 && self.used_allctr(current, &mut state, allocation)? != current {
-            drop(state);
-            return self.realloc_foreign(handle, allocation, size);
+        if self.has_delayed(current, &state) {
+            self.drain_delayed(current, &mut state)?;
         }
         let resized = state.allocator.realloc(allocation, size)?;
         let ptr = state.allocator.payload_address(resized);
-        self.publish_transfers(current, &mut state)?;
         Ok((
             InstanceAllocation {
                 instance: current,
@@ -642,26 +633,19 @@ impl ThreadSpecificAllocators {
     ) -> Result<(), AllocError> {
         let current = self.instance_for(ix);
         debug_assert_eq!(current, self.current_instance());
-        let used = get_used_allctr(allocation.payload_address());
+        let (used, mut busy) = get_used_allctr_cpool(current, allocation.payload_address());
         if used.instance != current {
             self.enqueue_fix(used.instance, current, fix_ix, allocation);
             return Ok(());
         }
         let mut state = self.lock_instance(current);
-        if used.flags != 0 {
-            let owner = self.used_allctr(current, &mut state, allocation)?;
-            if owner != current {
-                drop(state);
-                self.enqueue_fix(owner, current, fix_ix, allocation);
-                return Ok(());
-            }
-        }
         if fix_ix == NOT_FIX {
-            state.allocator.free(allocation)?;
+            state.allocator.free_busy(allocation, &mut busy)?;
         } else {
-            fix_free_owned(&mut state, fix_ix, allocation)?;
+            fix_free_owned(&mut state, fix_ix, allocation, &mut busy)?;
         }
-        self.publish_transfers(current, &mut state)
+        state.allocator.clear_busy_pool_carrier(busy);
+        Ok(())
     }
 
     /// Writes bytes into the payload of a live block.
@@ -746,7 +730,6 @@ impl ThreadSpecificAllocators {
                     break;
                 }
             }
-            this.publish_transfers(instance, state)?;
             Ok(count)
         })
     }
@@ -759,7 +742,6 @@ impl ThreadSpecificAllocators {
     pub fn flush_deallocations(&self, instance: usize) -> Result<DdStatus, AllocError> {
         self.on_owner(instance, move |this, state| {
             let (_, status) = this.drain_limited(instance, state, usize::MAX, true)?;
-            this.publish_transfers(instance, state)?;
             Ok(status)
         })
     }
@@ -781,11 +763,8 @@ impl ThreadSpecificAllocators {
             .store(false, Ordering::Release);
         let mut state = self.lock_instance(instance);
         self.run_requests_on(instance, &mut state);
-        let (_, mut status) =
-            self.drain_limited(instance, &mut state, OWNER_WORK_DD_LIMIT, true)?;
-        self.publish_transfers(instance, &mut state)?;
+        let (_, status) = self.drain_limited(instance, &mut state, OWNER_WORK_DD_LIMIT, true)?;
         drop(state);
-        status.more_work |= self.homecoming_count[instance].load(Ordering::Relaxed) != 0;
         if status.more_work {
             self.schedule_owner_work(instance);
         }
@@ -909,7 +888,7 @@ impl ThreadSpecificAllocators {
         debug_assert_eq!(instance, self.current_instance());
         let mut state = self.lock_instance(instance);
         if self.has_delayed(instance, &state) {
-            self.drain_delayed_and_publish(instance, &mut state)?;
+            self.drain_delayed(instance, &mut state)?;
         }
         let fix = state
             .fix
@@ -924,7 +903,7 @@ impl ThreadSpecificAllocators {
         if listed && let Some(allocation) = fix_list_pop(fix) {
             fix.min_list_size = fix.min_list_size.min(fix.list_size);
             fix.used += 1;
-            fix_check_shrink(&mut state, fix_ix)?;
+            fix_check_shrink(&mut state, fix_ix, &mut None)?;
             return Ok((
                 InstanceAllocation {
                     instance,
@@ -961,7 +940,7 @@ impl ThreadSpecificAllocators {
         debug_assert_eq!(instance, self.current_instance());
         let mut state = self.lock_instance(instance);
         if self.has_delayed(instance, &state) {
-            self.drain_and_publish(instance, &mut state)?;
+            self.drain_delayed(instance, &mut state)?;
         }
         let fix = state
             .fix
@@ -975,7 +954,7 @@ impl ThreadSpecificAllocators {
             let payload = fix_list_pop_payload(fix).expect("nonempty fix list");
             fix.min_list_size = fix.min_list_size.min(fix.list_size);
             fix.used += 1;
-            fix_check_shrink(&mut state, fix_ix)?;
+            fix_check_shrink(&mut state, fix_ix, &mut None)?;
             return Ok(payload as *mut u64);
         }
         let allocation = state.allocator.alloc(size)?;
@@ -1024,7 +1003,7 @@ impl ThreadSpecificAllocators {
             state
                 .allocator
                 .free(Allocation::from_payload(payload, size))?;
-            return self.publish_transfers(current, &mut state);
+            return Ok(());
         }
         fix.used = fix.used.saturating_sub(1);
         if fix.shrink_list == 0 && fix.list_size < FIX_MAX_LIST_SIZE {
@@ -1037,8 +1016,7 @@ impl ThreadSpecificAllocators {
         let allocation = Allocation::from_payload(payload, size);
         fix.allocated = fix.allocated.saturating_sub(1);
         state.allocator.free(allocation)?;
-        fix_check_shrink(&mut state, fix_ix)?;
-        self.publish_transfers(current, &mut state)
+        fix_check_shrink(&mut state, fix_ix, &mut None)
     }
 
     /// Frees a block of fixed-size type `fix_ix` from the thread with allocator index `ix`: the
@@ -1062,9 +1040,7 @@ impl ThreadSpecificAllocators {
     pub fn fix_shrink_at(&self, ix: usize, flgs: u32) -> Result<u32, AllocError> {
         let instance = self.instance_for(ix);
         let mut state = self.lock_instance(instance);
-        let result = fix_shrink_owned(&mut state, flgs)?;
-        self.publish_transfers(instance, &mut state)?;
-        Ok(result)
+        fix_shrink_owned(&mut state, flgs)
     }
 
     /// Blocks of fixed-size type `fix_ix` in use and allocated (in use or on the free list) on
@@ -1092,24 +1068,12 @@ impl ThreadSpecificAllocators {
     /// Returns the number of frees waiting for the instance, fixed-size blocks included.
     #[cfg(test)]
     pub fn pending_deallocations(&self, instance: usize) -> usize {
-        self.homecoming_count[instance].load(Ordering::Relaxed) + self.ddq[instance].queued()
+        self.ddq[instance].queued()
     }
 
     #[cfg(test)]
     fn pooled_carrier_count(&self) -> usize {
-        self.cpool
-            .carriers
-            .lock()
-            .expect("carrier-pool lock poisoned")
-            .len()
-    }
-
-    #[cfg(test)]
-    fn homecoming_carrier_count(&self) -> usize {
-        self.homecomings
-            .lock()
-            .expect("homecoming lock poisoned")
-            .len()
+        self.cpool.len()
     }
 
     /// Returns the allocator instance of the calling thread: the one it registered, else 0.
@@ -1151,60 +1115,20 @@ impl ThreadSpecificAllocators {
     ///
     /// Gathered on the owner of `instance`; see [`ThreadSpecificAllocators::drain_deallocations`].
     pub fn info(&self, instance: usize) -> AllocatorInfo {
-        let mut info = self.on_owner(instance, |_, state| state.allocator.info());
-        if info.options.acul != 0 && info.options.cpool.is_some() {
-            info.mbcs_pool = Some(self.carrier_pool_stats());
-        }
-        info
+        self.on_owner(instance, |_, state| state.allocator.info())
     }
 
-    /// Returns current shared-pool totals and its operation counters.
-    pub fn carrier_pool_stats(&self) -> CarrierPoolStats {
-        let mut stats = *self.cpool.stats.lock().expect("pool-stats lock poisoned");
-        let pool = self
-            .cpool
-            .carriers
-            .lock()
-            .expect("carrier-pool lock poisoned");
-        let homecomings = self.homecomings.lock().expect("homecoming lock poisoned");
-        for transfer in pool
-            .iter()
-            .chain(homecomings.iter().map(|entry| &entry.transfer))
-        {
-            let (carrier_size, blocks, blocks_size) = transfer.pool_summary();
-            stats.carriers += 1;
-            stats.carriers_size += carrier_size;
-            stats.blocks += blocks;
-            stats.blocks_size += blocks_size;
-        }
-        stats
-    }
-
-    /// Runs queued cross-thread frees and hands abandoned carriers to the pool.
     #[inline(always)]
-    fn drain_and_publish(&self, instance: usize, state: &mut Instance) -> Result<(), AllocError> {
-        if self.has_delayed(instance, state) {
-            self.drain_delayed_and_publish(instance, state)?;
-        }
-        self.publish_transfers(instance, state)
+    fn drain_delayed(&self, instance: usize, state: &mut Instance) -> Result<(), AllocError> {
+        self.drain_limited(instance, state, DD_OPS_LIM_LOW, false)?;
+        Ok(())
     }
 
     /// Whether `instance` has queued frees to look at: blocks of the plain queue, or the
     /// delayed-dealloc queue of fixed-size blocks is not idle (`ddq_check_incoming` has a use).
     #[inline(always)]
     fn has_delayed(&self, instance: usize, state: &Instance) -> bool {
-        self.homecoming_count[instance].load(Ordering::Relaxed) != 0
-            || self.ddq[instance].pending(&state.ddq)
-    }
-
-    #[inline(always)]
-    fn drain_delayed_and_publish(
-        &self,
-        instance: usize,
-        state: &mut Instance,
-    ) -> Result<(), AllocError> {
-        self.drain_limited(instance, state, DD_OPS_LIM_LOW, false)?;
-        self.publish_transfers(instance, state)
+        self.ddq[instance].pending(&state.ddq)
     }
 
     /// Queues a freed block on the instance that owns it, using the block as the queue node, and
@@ -1219,180 +1143,14 @@ impl ThreadSpecificAllocators {
         debug_assert!(fix_ix < 1 << FIX_INFO_SHIFT);
         // The block becomes the queue node, its payload holding the `next` and `info` words: a
         // block is never smaller than `min_block_size`, which holds a free-tree node.
-        let info = fix_ix | (allocation.size() << FIX_INFO_SHIFT);
         if self.ddq[instance].enqueue(
             allocation.payload_address(),
-            info,
+            Some(dd_info(fix_ix, allocation.size())),
             instance.wrapping_sub(current),
             crate::sspa::progress_ops(),
         ) {
             self.schedule_owner_work(instance);
         }
-    }
-
-    /// Queues the carrier `id` for its origin `instance` to take back.
-    fn enqueue_homecoming(&self, instance: usize, id: u64) {
-        self.homecoming_ids[instance]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(id);
-        self.homecoming_count[instance].fetch_add(1, Ordering::Release);
-    }
-
-    /// The instance that owns `allocation`'s block, read from its carrier header while the caller
-    /// holds `instance`. A carrier of `instance` in the pool or on its way home is taken back first.
-    ///
-    /// Port of the IN_POOL loop of `get_used_allctr` (erl_alloc_util.c, OTP-29.1.1). Known
-    /// deviation: erts sets BUSY on the pooled carrier and frees into it in place; a pooled carrier
-    /// here is a detached value, so its origin imports it before it touches the block.
-    #[inline]
-    fn used_allctr(
-        &self,
-        instance: usize,
-        state: &mut Instance,
-        allocation: Allocation,
-    ) -> Result<usize, AllocError> {
-        let used = get_used_allctr(allocation.payload_address());
-        if used.instance != instance || used.flags & CRR_ALCTR_FLG_IN_POOL == 0 {
-            return Ok(used.instance);
-        }
-        self.take_back_carrier(state, used.carrier)?;
-        let used = get_used_allctr(allocation.payload_address());
-        // The carrier left the pool for another instance before this one took the pool lock;
-        // only the origin takes a homecoming carrier, so it cannot still name this instance.
-        if used.instance == instance && used.flags & CRR_ALCTR_FLG_IN_POOL != 0 {
-            return Err(AllocError::Corrupt);
-        }
-        Ok(used.instance)
-    }
-
-    /// Imports the carrier at address `carrier` from the pool or the homecoming list, if it is
-    /// still there.
-    ///
-    /// Port of `cpool_fetch` and the `HOMECOMING_MBC_BLK_HDR` branch of `handle_delayed_dealloc`
-    /// (erl_alloc_util.c, OTP-29.1.1), run by the origin instance.
-    #[cold]
-    fn take_back_carrier(&self, state: &mut Instance, carrier: usize) -> Result<(), AllocError> {
-        let mut pool = self
-            .cpool
-            .carriers
-            .lock()
-            .expect("carrier-pool lock poisoned");
-        if let Some(index) = pool
-            .iter()
-            .position(|transfer| transfer.carrier_address() == carrier)
-        {
-            self.cpool.pooled.fetch_sub(1, Ordering::AcqRel);
-            let transfer = pool.swap_remove(index);
-            // Imported under the pool lock, so the new owner word is in place before another
-            // thread can look for the carrier.
-            state.allocator.import_carrier_transfer(transfer)?;
-            drop(pool);
-            self.cpool
-                .stats
-                .lock()
-                .expect("pool-stats lock poisoned")
-                .fetch
-                .inc();
-            return Ok(());
-        }
-        let transfer = {
-            let mut homecomings = self.homecomings.lock().expect("homecoming lock poisoned");
-            let Some(index) = homecomings
-                .iter()
-                .position(|entry| entry.transfer.carrier_address() == carrier)
-            else {
-                return Ok(());
-            };
-            homecomings.swap_remove(index).transfer
-        };
-        drop(pool);
-        state.allocator.import_carrier_transfer(transfer)?;
-        Ok(())
-    }
-
-    /// Takes back the carrier `homecoming_id` that was sent to `instance`, if it is still waiting.
-    ///
-    /// Port of the `HOMECOMING_MBC_BLK_HDR` branch of `handle_delayed_dealloc` (erl_alloc_util.c,
-    /// OTP-29.1.1), run by the origin instance.
-    fn import_homecoming(
-        &self,
-        state: &mut Instance,
-        homecoming_id: u64,
-    ) -> Result<(), AllocError> {
-        let transfer = {
-            let mut homecomings = self.homecomings.lock().expect("homecoming lock poisoned");
-            let Some(index) = homecomings
-                .iter()
-                .position(|entry| entry.id == homecoming_id)
-            else {
-                return Ok(());
-            };
-            homecomings.swap_remove(index).transfer
-        };
-        state.allocator.import_carrier_transfer(transfer)?;
-        Ok(())
-    }
-
-    #[inline(always)]
-    fn publish_transfers(&self, instance: usize, state: &mut Instance) -> Result<(), AllocError> {
-        if !state.allocator.has_pending_carriers() {
-            return Ok(());
-        }
-        self.publish_pending_transfers(instance, state)
-    }
-
-    #[cold]
-    fn publish_pending_transfers(
-        &self,
-        instance: usize,
-        state: &mut Instance,
-    ) -> Result<(), AllocError> {
-        let transfers = state.allocator.take_pending_carriers();
-        let mut sent_home = Vec::new();
-        let mut pool = self
-            .cpool
-            .carriers
-            .lock()
-            .expect("carrier-pool lock poisoned");
-        for transfer in transfers {
-            if transfer.origin_instance() == instance
-                && pool.len() >= state.allocator.carrier_pool_limit()
-            {
-                state.allocator.import_carrier_transfer(transfer)?;
-                continue;
-            }
-            if transfer.origin_instance() == instance {
-                pool.push(transfer);
-                pool.last().expect("just pushed").set_in_pool(instance);
-                self.cpool.pooled.fetch_add(1, Ordering::AcqRel);
-            } else {
-                let id = {
-                    let mut next = self.next_pool_id.lock().expect("pool-id lock poisoned");
-                    let id = *next;
-                    *next += 1;
-                    id
-                };
-                let origin = transfer.origin_instance();
-                {
-                    let mut homecomings =
-                        self.homecomings.lock().expect("homecoming lock poisoned");
-                    homecomings.push(HomecomingCarrier { id, transfer });
-                    homecomings
-                        .last()
-                        .expect("just pushed")
-                        .transfer
-                        .set_in_pool(instance);
-                }
-                self.enqueue_homecoming(origin, id);
-                sent_home.push(origin);
-            }
-        }
-        drop(pool);
-        for origin in sent_home {
-            self.schedule_owner_work(origin);
-        }
-        Ok(())
     }
 
     /// Handles up to `limit` queue entries of `instance`; returns the number and the handles of
@@ -1436,52 +1194,39 @@ impl ThreadSpecificAllocators {
                 ops -= 1;
                 continue;
             };
+            if let Some(carrier) = homecoming_carrier(node) {
+                // A multiblock carrier that previously has been migrated away from us, sent
+                // back because it became empty or was inserted into the pool.
+                state.allocator.handle_homecoming(carrier);
+                continue;
+            }
             let info = node_info(node);
             let fix_ix = info & ((1 << FIX_INFO_SHIFT) - 1);
             let size = info >> FIX_INFO_SHIFT;
             let allocation = Allocation::from_payload(node as *mut u64, size);
-            match self.used_allctr(instance, state, allocation) {
-                Ok(owner) if owner == instance => {}
-                Ok(owner) => {
-                    self.enqueue_fix(owner, instance, fix_ix, allocation);
-                    continue;
-                }
-                Err(error) => {
-                    self.enqueue_fix(instance, instance, fix_ix, allocation);
-                    return Err(error);
-                }
+            let (used, mut busy) = get_used_allctr_cpool(instance, node);
+            if used.instance != instance {
+                // Carrier migrated; need to redirect block to new owner...
+                self.enqueue_fix(used.instance, instance, fix_ix, allocation);
+                continue;
             }
             let released = if fix_ix == NOT_FIX {
-                state.allocator.free(allocation)
+                state.allocator.free_busy(allocation, &mut busy)
             } else {
-                fix_free_owned(state, fix_ix, allocation)
+                fix_free_owned(state, fix_ix, allocation, &mut busy)
             };
-            if let Err(error) = released {
-                self.enqueue_fix(instance, instance, fix_ix, allocation);
-                return Err(error);
-            }
-            // A carrier this free abandoned goes to the pool now, so the owner word of every
-            // block the next entries name is in its final state (erts inserts in abandon_carrier).
-            self.publish_transfers(instance, state)?;
+            state.allocator.clear_busy_pool_carrier(busy);
+            released?;
             freed += 1;
         }
         if want_progress && !status.need_thr_progress && !status.more_work {
             let need = state.ddq.check_incoming(tail, progress);
             status.need_thr_progress |= need;
         }
-        // The carriers sent home, which erts queues as `HOMECOMING_MBC_BLK_HDR` nodes.
-        while ops <= limit && self.homecoming_count[instance].load(Ordering::Acquire) != 0 {
-            let id = self.homecoming_ids[instance]
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pop();
-            let Some(id) = id else { break };
-            self.homecoming_count[instance].fetch_sub(1, Ordering::AcqRel);
-            ops = ops.saturating_add(1);
-            if let Err(error) = self.import_homecoming(state, id) {
-                self.enqueue_homecoming(instance, id);
-                return Err(error);
-            }
+        if state.allocator.cpool_enabled() {
+            state
+                .allocator
+                .check_pending_dealloc_carrier(want_progress.then_some(&mut status));
         }
         Ok((freed, status))
     }
@@ -1495,6 +1240,7 @@ fn fix_free_owned(
     state: &mut Instance,
     fix_ix: usize,
     allocation: Allocation,
+    busy: &mut Option<crate::raw::CarrierRef>,
 ) -> Result<(), AllocError> {
     let type_size = state
         .fix
@@ -1505,7 +1251,7 @@ fn fix_free_owned(
     // exceeds the type size for a type smaller than the minimum block (erts compares nothing:
     // the free list is selected by the type).
     if allocation.size() != state.allocator.payload_capacity(type_size) {
-        return state.allocator.free(allocation);
+        return state.allocator.free_busy(allocation, busy);
     }
     let fix = &mut state.fix[fix_ix];
     fix.used = fix.used.saturating_sub(1);
@@ -1515,26 +1261,42 @@ fn fix_free_owned(
         return Ok(());
     }
     fix.allocated = fix.allocated.saturating_sub(1);
-    state.allocator.free(allocation)?;
-    fix_check_shrink(state, fix_ix)
+    state.allocator.free_busy(allocation, busy)?;
+    fix_check_shrink(state, fix_ix, busy)
 }
 
 /// Give one listed block back to its carrier while a shrink is pending.
 ///
 /// Port of erts/emulator/beam/erl_alloc_util.c (fix_cpool_check_shrink), OTP-29.1.1.
-fn fix_check_shrink(state: &mut Instance, fix_ix: usize) -> Result<(), AllocError> {
+fn fix_check_shrink(
+    state: &mut Instance,
+    fix_ix: usize,
+    busy: &mut Option<crate::raw::CarrierRef>,
+) -> Result<(), AllocError> {
     let fix = &mut state.fix[fix_ix];
     if fix.shrink_list == 0 {
         return Ok(());
     }
-    let Some(allocation) = fix_list_pop(fix) else {
+    if fix.list_size == 0 {
         fix.shrink_list = 0;
         return Ok(());
-    };
+    }
+    state.allocator.clear_busy_pool_carrier(busy.take());
+    let fix = &mut state.fix[fix_ix];
+    let allocation = fix_list_pop(fix).expect("nonempty fix list");
     fix.shrink_list -= 1;
     fix.min_list_size = fix.min_list_size.min(fix.list_size);
     fix.allocated = fix.allocated.saturating_sub(1);
-    state.allocator.free(allocation)
+    state
+        .allocator
+        .dealloc_block(allocation, dd_info(fix_ix, allocation.size()))
+}
+
+/// The queue info word of a block of fixed-size type `fix_ix` (or [`NOT_FIX`]) and payload
+/// `size`, standing for the `type` and `flags` of `ErtsAllctrDDBlock_t`.
+#[inline(always)]
+fn dd_info(fix_ix: usize, size: usize) -> usize {
+    fix_ix | (size << FIX_INFO_SHIFT)
 }
 
 /// Links a fixed-size block through the first payload word, as `fix_cpool_free` does.
@@ -1623,7 +1385,9 @@ fn fix_shrink_owned(state: &mut Instance, flgs: u32) -> Result<u32, AllocError> 
             };
             fix.shrink_list -= 1;
             fix.allocated = fix.allocated.saturating_sub(1);
-            state.allocator.free(allocation)?;
+            state
+                .allocator
+                .dealloc_block(allocation, dd_info(fix_ix, allocation.size()))?;
         }
         let fix = &mut state.fix[fix_ix];
         fix.min_list_size = fix.min_list_size.min(fix.list_size);
@@ -1720,6 +1484,7 @@ fn payload_view(handle: InstanceAllocation) -> WordView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alloc_util::CRR_ALCTR_FLG_HOMECOMING;
     use std::sync::{Arc, Barrier};
     use std::thread;
 
@@ -2443,6 +2208,14 @@ mod tests {
     }
 
     fn pooling_allocators(instances: usize) -> Arc<ThreadSpecificAllocators> {
+        // One managed thread whose progress has passed every value: the pool fetches
+        // (`erts_thr_progress_is_managed_thread`) and empty carriers are released at once.
+        let _ = crate::sspa::install_progress_ops(crate::sspa::ProgressOps {
+            current: |_| 0,
+            later: || 2,
+            has_reached: |_, _| true,
+            is_managed: || true,
+        });
         let options = AllocUtilOptions {
             sbct: 32 * 1024 * 1024,
             mmbcs: 4096,
@@ -2464,190 +2237,222 @@ mod tests {
         ))
     }
 
-    /// Instance 0 owns a carrier with `first` and `live`, abandoned into the pool by a free.
+    /// Runs `work` on a thread registered as scheduler `no`, which owns instance `no`.
+    fn on_scheduler<T: Send + 'static>(no: usize, work: impl FnOnce() -> T + Send + 'static) -> T {
+        thread::spawn(move || {
+            assert_eq!(register_thread(ThreadKind::Scheduler(no)), Ok(no));
+            work()
+        })
+        .join()
+        .unwrap()
+    }
+
+    /// Scheduler instance 1 owns a carrier with `first` and `live`, abandoned into the pool by
+    /// a free.
     fn pooled_carrier(
-        allocators: &ThreadSpecificAllocators,
+        allocators: &Arc<ThreadSpecificAllocators>,
     ) -> (InstanceAllocation, InstanceAllocation) {
-        let first = allocators.alloc(15_500_000).unwrap();
-        let live = allocators.alloc(14_000_000).unwrap();
-        allocators.write(live, 0, b"carrier migration").unwrap();
-        let trigger = allocators.alloc(1_500_000).unwrap();
-        allocators.free(trigger).unwrap();
-        assert_eq!(allocators.pooled_carrier_count(), 1);
-        (first, live)
+        let allocators = Arc::clone(allocators);
+        on_scheduler(1, move || {
+            let first = allocators.alloc(15_500_000).unwrap();
+            let live = allocators.alloc(14_000_000).unwrap();
+            allocators.write(live, 0, b"carrier migration").unwrap();
+            let trigger = allocators.alloc(1_500_000).unwrap();
+            allocators.free(trigger).unwrap();
+            assert_eq!(allocators.pooled_carrier_count(), 1);
+            (first, live)
+        })
     }
 
     #[test]
     fn abandoned_carrier_migrates_and_its_header_names_the_owner() {
         let _serial = registration();
-        let allocators = pooling_allocators(2);
+        let allocators = pooling_allocators(3);
         let (first, live) = pooled_carrier(&allocators);
-        let pool_info = allocators.info(0).mbcs_pool.unwrap();
+        let pool_info = allocators.info(1).mbcs_pool.unwrap();
         assert_eq!(pool_info.carriers, 1);
         assert_eq!(pool_info.blocks, 1);
+        // Instance 0 is thread safe, so it has no carrier pool (erts_alcu_start, `ts`).
+        assert!(allocators.info(0).mbcs_pool.is_none());
 
         let worker_allocators = Arc::clone(&allocators);
-        let worker = thread::spawn(move || {
-            assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
-            assert_eq!(worker_allocators.current_instance(), 1);
+        on_scheduler(2, move || {
             let mut bytes = [0; 17];
-            assert_eq!(
-                get_used_allctr(live.allocation.payload_address()).instance,
-                0
-            );
-            assert_eq!(worker_allocators.pooled_carrier_count(), 1);
+            let used = get_used_allctr(live.allocation.payload_address());
+            assert_eq!((used.instance, used.flags), (1, CRR_ALCTR_FLG_IN_POOL));
             worker_allocators.read(live, 0, &mut bytes).unwrap();
             assert_eq!(&bytes, b"carrier migration");
             let next = worker_allocators.alloc(1_500_000).unwrap();
             assert_eq!(worker_allocators.pooled_carrier_count(), 0);
-            assert_eq!(
-                get_used_allctr(live.allocation.payload_address()).instance,
-                1
-            );
+            let used = get_used_allctr(live.allocation.payload_address());
+            assert_eq!((used.instance, used.flags), (2, 0));
+            // Abandoned by another instance: back in the pool, and sent home.
             worker_allocators.free(next).unwrap();
-            assert_eq!(worker_allocators.homecoming_carrier_count(), 1);
+            assert_eq!(worker_allocators.pooled_carrier_count(), 1);
+            let used = get_used_allctr(live.allocation.payload_address());
             assert_eq!(
-                get_used_allctr(live.allocation.payload_address()).instance,
-                0
+                (used.instance, used.flags),
+                (1, CRR_ALCTR_FLG_IN_POOL | CRR_ALCTR_FLG_HOMECOMING)
             );
             worker_allocators.read(live, 0, &mut bytes).unwrap();
             assert_eq!(&bytes, b"carrier migration");
         });
-        worker.join().unwrap();
-        assert_eq!(allocators.homecoming_carrier_count(), 1);
-        assert_eq!(allocators.pending_deallocations(0), 1);
-        assert_eq!(allocators.drain_deallocations(0).unwrap(), 0);
-        assert_eq!(allocators.homecoming_carrier_count(), 0);
-        assert_eq!(allocators.pooled_carrier_count(), 0);
-        let pool_info = allocators.carrier_pool_stats();
+        assert_eq!(allocators.pending_deallocations(1), 1);
+        assert_eq!(allocators.drain_deallocations(1).unwrap(), 0);
+        assert_eq!(allocators.pending_deallocations(1), 0);
+        let used = get_used_allctr(live.allocation.payload_address());
+        assert_eq!((used.instance, used.flags), (1, CRR_ALCTR_FLG_IN_POOL));
+        assert_eq!(allocators.pooled_carrier_count(), 1);
+        let pool_info = allocators.info(2).mbcs_pool.unwrap();
         assert_eq!(pool_info.fetch.count, 1);
         assert_eq!(pool_info.fetch.giga, 0);
-        allocators.free(live).unwrap();
-        allocators.free(first).unwrap();
+        let home = Arc::clone(&allocators);
+        on_scheduler(1, move || {
+            // The origin frees into its pooled carrier in place; the emptied carrier leaves
+            // the pool.
+            home.free(live).unwrap();
+            assert_eq!(home.pooled_carrier_count(), 0);
+            home.free(first).unwrap();
+        });
     }
 
     #[test]
     fn foreign_free_of_pooled_block_is_queued_on_origin() {
         let _serial = registration();
-        let allocators = pooling_allocators(2);
+        let allocators = pooling_allocators(3);
         let (first, live) = pooled_carrier(&allocators);
         let worker_allocators = Arc::clone(&allocators);
-        let held = allocators.lock_instance(0);
         let queued = within(Duration::from_secs(5), move || {
-            assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
+            assert_eq!(register_thread(ThreadKind::Scheduler(2)), Ok(2));
             worker_allocators.free(live).unwrap();
             (
-                worker_allocators.pending_deallocations(0),
+                worker_allocators.pending_deallocations(1),
                 worker_allocators.pooled_carrier_count(),
             )
         });
-        drop(held);
         assert_eq!(
-            queued.expect("a foreign free must not lock the origin instance"),
+            queued.expect("a foreign free must not wait for the origin"),
             (1, 1)
         );
-        assert_eq!(allocators.drain_deallocations(0).unwrap(), 1);
-        assert_eq!(allocators.pending_deallocations(0), 0);
-        allocators.free(first).unwrap();
+        assert_eq!(allocators.drain_deallocations(1).unwrap(), 1);
+        assert_eq!(allocators.pending_deallocations(1), 0);
+        assert_eq!(allocators.pooled_carrier_count(), 0);
+        let home = Arc::clone(&allocators);
+        on_scheduler(1, move || home.free(first).unwrap());
     }
 
     #[test]
-    fn foreign_free_does_not_import_the_pooled_carrier() {
+    fn foreign_free_does_not_fetch_the_pooled_carrier() {
         let _serial = registration();
-        let allocators = pooling_allocators(2);
+        let allocators = pooling_allocators(3);
         let (first, live) = pooled_carrier(&allocators);
         let worker_allocators = Arc::clone(&allocators);
-        within(Duration::from_secs(5), move || {
-            assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
-            worker_allocators.free(live).unwrap();
-        })
-        .unwrap();
+        on_scheduler(2, move || worker_allocators.free(live).unwrap());
         assert_eq!(allocators.pooled_carrier_count(), 1);
-        assert_eq!(allocators.carrier_pool_stats().fetch.count, 0);
-        allocators.drain_deallocations(0).unwrap();
-        allocators.free(first).unwrap();
+        assert_eq!(allocators.info(2).mbcs_pool.unwrap().fetch.count, 0);
+        allocators.drain_deallocations(1).unwrap();
+        let home = Arc::clone(&allocators);
+        on_scheduler(1, move || home.free(first).unwrap());
     }
 
     #[test]
-    fn homecoming_is_enqueued_not_imported_by_foreign_thread() {
+    fn homecoming_goes_through_the_origin_queue() {
         let _serial = registration();
-        let allocators = pooling_allocators(2);
+        let allocators = pooling_allocators(3);
         let (first, live) = pooled_carrier(&allocators);
         let worker_allocators = Arc::clone(&allocators);
-        let held = allocators.lock_instance(0);
         let result = within(Duration::from_secs(5), move || {
-            assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
+            assert_eq!(register_thread(ThreadKind::Scheduler(2)), Ok(2));
             let next = worker_allocators.alloc(1_500_000).unwrap();
             worker_allocators.free(next).unwrap();
             let sent_home = (
-                worker_allocators.homecoming_carrier_count(),
-                worker_allocators.pending_deallocations(0),
+                worker_allocators.pooled_carrier_count(),
+                worker_allocators.pending_deallocations(1),
             );
             worker_allocators.free(live).unwrap();
-            (sent_home, worker_allocators.pending_deallocations(0))
+            (sent_home, worker_allocators.pending_deallocations(1))
         });
-        drop(held);
         let (sent_home, queued) =
-            result.expect("sending a carrier home must not lock the origin instance");
+            result.expect("sending a carrier home must not wait for the origin");
         assert_eq!(sent_home, (1, 1));
         assert_eq!(queued, 2);
-        assert_eq!(allocators.drain_deallocations(0).unwrap(), 1);
-        assert_eq!(allocators.homecoming_carrier_count(), 0);
-        assert_eq!(allocators.pending_deallocations(0), 0);
-        allocators.free(first).unwrap();
+        assert_eq!(allocators.drain_deallocations(1).unwrap(), 1);
+        assert_eq!(allocators.pending_deallocations(1), 0);
+        assert_eq!(allocators.pooled_carrier_count(), 0);
+        let home = Arc::clone(&allocators);
+        on_scheduler(1, move || home.free(first).unwrap());
     }
 
     #[test]
-    fn homecoming_schedules_work_for_the_origin_owner() {
+    fn homecoming_notifies_the_origin_owner() {
         static HOME: AtomicUsize = AtomicUsize::new(usize::MAX);
+        let _ = set_owner_notifier(|instance| HOME.store(instance, Ordering::Relaxed));
         let _serial = registration();
-        let allocators = pooling_allocators(2);
+        let allocators = pooling_allocators(3);
         let (first, live) = pooled_carrier(&allocators);
+        HOME.store(usize::MAX, Ordering::Relaxed);
         let worker_allocators = Arc::clone(&allocators);
-        thread::spawn(move || {
-            assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
+        let queued = on_scheduler(2, move || {
             let next = worker_allocators.alloc(1_500_000).unwrap();
             worker_allocators.free(next).unwrap();
-            HOME.store(
-                worker_allocators.pending_deallocations(0),
-                Ordering::Relaxed,
-            );
-        })
-        .join()
-        .unwrap();
+            worker_allocators.pending_deallocations(1)
+        });
+        assert_eq!(queued, 1);
         assert_eq!(HOME.load(Ordering::Relaxed), 1);
-        assert!(allocators.shared[0].work_scheduled.load(Ordering::Acquire));
-        allocators.free(live).unwrap();
-        allocators.free(first).unwrap();
+        allocators.drain_deallocations(1).unwrap();
+        let home = Arc::clone(&allocators);
+        on_scheduler(1, move || {
+            home.free(live).unwrap();
+            home.free(first).unwrap();
+        });
+    }
+
+    #[test]
+    fn last_block_of_a_carrier_abandoned_again_goes_to_the_origin() {
+        let _serial = registration();
+        let allocators = pooling_allocators(3);
+        let (first, live) = pooled_carrier(&allocators);
+        let worker_allocators = Arc::clone(&allocators);
+        let queued = on_scheduler(2, move || {
+            let next = worker_allocators.alloc(1_500_000).unwrap();
+            // Instance 2 owns the carrier; freeing `live` abandons it again and sends it home.
+            worker_allocators.free(live).unwrap();
+            let used = get_used_allctr(next.allocation.payload_address());
+            assert_eq!(
+                (used.instance, used.flags),
+                (1, CRR_ALCTR_FLG_IN_POOL | CRR_ALCTR_FLG_HOMECOMING)
+            );
+            // Its last block now belongs to the origin, which gets it through its queue.
+            worker_allocators.free(next).unwrap();
+            worker_allocators.pending_deallocations(1)
+        });
+        assert_eq!(queued, 2, "the homecoming carrier and its last block");
+        assert_eq!(allocators.drain_deallocations(1).unwrap(), 1);
+        assert_eq!(allocators.pending_deallocations(1), 0);
+        assert_eq!(allocators.pooled_carrier_count(), 0);
+        let home = Arc::clone(&allocators);
+        on_scheduler(1, move || home.free(first).unwrap());
     }
 
     #[test]
     fn block_queued_on_origin_is_redirected_when_the_carrier_moved_on() {
         let _serial = registration();
-        let allocators = pooling_allocators(3);
+        let allocators = pooling_allocators(4);
         let (first, live) = pooled_carrier(&allocators);
         let freer_allocators = Arc::clone(&allocators);
-        thread::spawn(move || {
-            assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
-            freer_allocators.free(live).unwrap();
-        })
-        .join()
-        .unwrap();
-        assert_eq!(allocators.pending_deallocations(0), 1);
+        on_scheduler(2, move || freer_allocators.free(live).unwrap());
+        assert_eq!(allocators.pending_deallocations(1), 1);
         let taker_allocators = Arc::clone(&allocators);
-        let next = thread::spawn(move || {
-            assert_eq!(register_thread(ThreadKind::Scheduler(2)), Ok(2));
-            taker_allocators.alloc(1_500_000).unwrap()
-        })
-        .join()
-        .unwrap();
+        let next = on_scheduler(3, move || taker_allocators.alloc(1_500_000).unwrap());
         assert_eq!(allocators.pooled_carrier_count(), 0);
-        assert_eq!(allocators.drain_deallocations(0).unwrap(), 0);
-        assert_eq!(allocators.pending_deallocations(0), 0);
-        assert_eq!(allocators.pending_deallocations(2), 1);
-        assert_eq!(allocators.drain_deallocations(2).unwrap(), 1);
-        allocators.free(next).unwrap();
-        allocators.free(first).unwrap();
+        assert_eq!(allocators.drain_deallocations(1).unwrap(), 0);
+        assert_eq!(allocators.pending_deallocations(1), 0);
+        assert_eq!(allocators.pending_deallocations(3), 1);
+        assert_eq!(allocators.drain_deallocations(3).unwrap(), 1);
+        let taker_allocators = Arc::clone(&allocators);
+        on_scheduler(3, move || taker_allocators.free(next).unwrap());
+        let home = Arc::clone(&allocators);
+        on_scheduler(1, move || home.free(first).unwrap());
     }
 
     /// Every place that takes an instance lock, with the reason the caller owns the instance.

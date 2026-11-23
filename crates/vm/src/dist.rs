@@ -23,8 +23,8 @@ pub(crate) use elink::{
     DistLinkHalf, external_pid_term, proc_exit_handle_link, reply_dist_unlink_ack,
 };
 pub(crate) use emon::{
-    demonitor_remote, handle_dist_demonitor, insert_spawn_child_monitor, proc_exit_handle_target,
-    release_origin, remote_object, send_monitor_down_noconnection,
+    RemoteObject, demonitor_remote, handle_dist_demonitor, insert_spawn_child_monitor,
+    proc_exit_handle_target, release_origin, remote_object, send_monitor_down_noconnection,
 };
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1 << 40);

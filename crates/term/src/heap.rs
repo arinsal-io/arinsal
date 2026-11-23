@@ -1409,7 +1409,57 @@ pub struct HeapFactory {
     block: Option<HeapReservationState>,
 }
 
+/// The exact word block being filled by `erts_produce_heap` on a process heap factory.
+pub struct HeapFactoryBuilder<'a> {
+    heap: &'a mut ProcessHeap,
+    cur: *mut u64,
+    end: *mut u64,
+}
+
 impl HeapFactory {
+    /// `erts_factory_proc_init(&factory, p)`: keep the young-heap tail as the factory's
+    /// `hp`/`hp_end` block, then move `p->htop` to `HEAP_LIMIT(p)` until close.
+    // Port of erts/emulator/beam/erl_message.c (`erts_factory_proc_init`), OTP-29.1.1.
+    pub fn proc_init(heap: &mut ProcessHeap) -> Self {
+        let mark = heap.factory_mark();
+        let start = heap.abi.htop as usize;
+        let end = heap.heap_limit() as usize;
+        let allocator = heap.allocator_identity();
+        if start != 0 {
+            heap.abi.htop = end as *mut u64;
+        }
+        Self {
+            mark,
+            block: Some(HeapReservationState {
+                start,
+                cur: start,
+                end,
+                allocator,
+            }),
+        }
+    }
+
+    /// `erts_factory_selfcontained_message_init` over `new_message_buffer(reserve)`: the
+    /// factory's `hp`/`hp_end` block is `reserve` words taken whole from the heap the process
+    /// currently allocates on (a detached heap while a signal request is answered), so a
+    /// result built for a reply message never touches the young heap.
+    // Port of erts/emulator/beam/erl_message.c (`erts_factory_selfcontained_message_init`) and
+    // erl_proc_sig_queue.c (`handle_process_info`, `new_message_buffer`), OTP-29.1.1.
+    pub fn selfcontained_message_init(heap: &mut ProcessHeap, reserve: usize) -> Self {
+        let mark = heap.factory_mark();
+        let allocator = heap.allocator_identity();
+        let start = heap.alloc_halloc_with_extra(reserve, 0) as usize;
+        Self {
+            mark,
+            block: Some(HeapReservationState {
+                start,
+                cur: start,
+                end: start + reserve * std::mem::size_of::<u64>(),
+                allocator,
+            }),
+        }
+    }
+
     /// `erts_factory_proc_prealloc_init(&factory, p, size)`: save the allocation state and
     /// `HAlloc` `size` words (a heap fragment when the young heap is full).
     pub fn proc_prealloc_init(heap: &mut ProcessHeap, size: usize) -> Result<Self, TermError> {
@@ -1419,6 +1469,48 @@ impl HeapFactory {
             mark,
             block: Some(block),
         })
+    }
+
+    /// `erts_produce_heap(hfact, words, extra)` and its `erts_reserve_heap__` overflow arm.
+    /// The factory advances its single `hp` cursor before the caller fills the returned block.
+    // Port of erts/emulator/beam/erl_message.h:164-173 and erl_message.c:1376-1387,
+    // OTP-29.1.1.
+    pub fn produce<R>(
+        &mut self,
+        heap: &mut ProcessHeap,
+        words: usize,
+        extra: usize,
+        build: impl FnOnce(&mut TermBuilder<'_, HeapFactoryBuilder<'_>>) -> Result<R, TermError>,
+    ) -> Result<R, TermError> {
+        let block = self.block.as_mut().expect("factory is closed");
+        assert_eq!(block.allocator, heap.allocator_identity());
+        let available = (block.end - block.cur) / std::mem::size_of::<u64>();
+        let start = if words <= available {
+            let start = block.cur;
+            block.cur += words * std::mem::size_of::<u64>();
+            start
+        } else {
+            // erts returns the unused factory tail before HAllocX, allowing the allocation to
+            // use the young heap again before it falls back to a heap fragment.
+            release_halloc_tail(heap, block.end as *mut u64, block.cur as *mut u64);
+            let start = heap.alloc_halloc_with_extra(words, extra) as usize;
+            let end = start + words * std::mem::size_of::<u64>();
+            self.block = Some(HeapReservationState {
+                start,
+                cur: end,
+                end,
+                allocator: heap.allocator_identity(),
+            });
+            start
+        };
+        let start = start as *mut u64;
+        let mut allocator = HeapFactoryBuilder {
+            heap,
+            cur: start,
+            end: start.wrapping_add(words),
+        };
+        let mut builder = TermBuilder::new(&mut allocator);
+        build(&mut builder)
     }
 
     /// Take the `hp`/`hp_end` block out of the factory to produce heap from it.
@@ -1438,7 +1530,7 @@ impl HeapFactory {
     /// `erts_factory_close`: `HRelease(p, hp_end, hp)` on a parked block.
     pub fn close(&mut self, heap: &mut ProcessHeap) {
         if let Some(block) = self.block.take() {
-            drop(HeapReservation::resume(heap, block));
+            release_halloc_tail(heap, block.end as *mut u64, block.cur as *mut u64);
         }
     }
 
@@ -1447,6 +1539,120 @@ impl HeapFactory {
     pub fn undo(&mut self, heap: &mut ProcessHeap) {
         self.close(heap);
         heap.factory_undo(self.mark);
+    }
+}
+
+impl HeapAlloc for HeapFactoryBuilder<'_> {
+    fn allocator_identity(&self) -> usize {
+        self.heap.allocator_identity()
+    }
+
+    #[inline]
+    fn alloc(&mut self, words: usize) -> Option<*mut u64> {
+        if words <= (self.end as usize - self.cur as usize) / 8 {
+            let start = self.cur;
+            self.cur = start.wrapping_add(words);
+            Some(start)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn alloc_with_extra(&mut self, words: usize, _extra_words: usize) -> Option<*mut u64> {
+        self.alloc(words)
+    }
+
+    #[inline]
+    fn alloc_fragment_only(&mut self, words: usize) -> Option<*mut u64> {
+        self.alloc(words)
+    }
+
+    fn words_left(&self) -> Option<usize> {
+        Some((self.end as usize - self.cur as usize) / 8)
+    }
+
+    fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
+        HeapAlloc::retain_binary(self.heap, binary);
+    }
+
+    fn link_bin_ref(
+        &mut self,
+        bin_ref: *mut u64,
+        writable: bool,
+        overhead_words: u64,
+        owner: Option<arinsal_alloc::raw::OwnedBinaryRef>,
+    ) {
+        HeapAlloc::link_bin_ref(self.heap, bin_ref, writable, overhead_words, owner);
+    }
+
+    fn add_bin_vheap(&mut self, words: u64) {
+        HeapAlloc::add_bin_vheap(self.heap, words);
+    }
+
+    fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
+        HeapAlloc::retain_writable_binary(self.heap, binary);
+    }
+
+    fn retain_writable_binary_with_apparent_size(
+        &mut self,
+        binary: Arc<WritableBinary>,
+        apparent_size_bits: usize,
+    ) {
+        HeapAlloc::retain_writable_binary_with_apparent_size(self.heap, binary, apparent_size_bits);
+    }
+
+    fn update_writable_binary_overhead(
+        &mut self,
+        source: Term,
+        old_size_bits: usize,
+        new_size_bits: usize,
+    ) {
+        HeapAlloc::update_writable_binary_overhead(self.heap, source, old_size_bits, new_size_bits);
+    }
+
+    fn update_writable_binary_overhead_at(
+        &mut self,
+        source: Term,
+        bin_ref: usize,
+        old_size_bits: usize,
+        new_size_bits: usize,
+    ) {
+        HeapAlloc::update_writable_binary_overhead_at(
+            self.heap,
+            source,
+            bin_ref,
+            old_size_bits,
+            new_size_bits,
+        );
+    }
+
+    fn supports_writable_binary(&self) -> bool {
+        HeapAlloc::supports_writable_binary(self.heap)
+    }
+
+    fn link_external_binary(&mut self, bin_ref: *mut u64, binary: Arc<ExternalBinary>) {
+        HeapAlloc::link_external_binary(self.heap, bin_ref, binary);
+    }
+
+    fn supports_external_binary(&self) -> bool {
+        HeapAlloc::supports_external_binary(self.heap)
+    }
+
+    fn link_node(&mut self, thing: *mut u64, node: Node) {
+        HeapAlloc::link_node(self.heap, thing, node);
+    }
+
+    fn supports_magic(&self) -> bool {
+        HeapAlloc::supports_magic(self.heap)
+    }
+
+    fn release_needs_filler(&self, end: *mut u64, start: *mut u64) -> bool {
+        HeapAlloc::release_needs_filler(self.heap, end, start)
+    }
+
+    fn release(&mut self, end: *mut u64, start: *mut u64) {
+        HeapAlloc::release(self.heap, end, start);
     }
 }
 
@@ -4186,6 +4392,11 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         Self { heap }
     }
 
+    /// Borrow the allocator used by this builder for heap operations outside term construction.
+    pub fn heap_alloc(&mut self) -> &mut H {
+        self.heap
+    }
+
     /// Reserve one contiguous HAlloc block for `len` cons cells.
     ///
     /// Push heads in reverse list order, then call [`ConsListBuilder::finish`] with the final tail.
@@ -4250,6 +4461,12 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     }
     pub(crate) fn words(&mut self, words: usize) -> Result<*mut u64, TermError> {
         self.heap.alloc(words).ok_or(TermError::HeapFull)
+    }
+    /// Copy one already sized term into this builder's exact destination block.
+    ///
+    /// Port of erts/emulator/beam/copy.c (`copy_struct_x`), OTP-29.1.1.
+    pub fn copy_struct(&mut self, root: Term, words: usize) -> Result<Term, TermError> {
+        crate::copy::copy_struct(root, self.heap, words)
     }
     /// Build a tuple with OTP's arity header.
     pub fn tuple(&mut self, values: &[Term]) -> Result<Term, TermError> {
@@ -5368,7 +5585,9 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         bit_len: usize,
     ) -> Result<Term, TermError> {
         let binary_header = binary_owner.header_ptr();
-        let ref_ptr = self.words(8)?;
+        // erts_term_to_binary_int reserves the BinRef with HAlloc before
+        // erts_wrap_refc_bitstring; the heap-fragment path is needed when young space is full.
+        let ref_ptr = self.heap.alloc_halloc(8).ok_or(TermError::SystemLimit)?;
         // SAFETY: the same allocation reserves three BinRef and five SubBits words.
         let sub_ptr = unsafe { ref_ptr.add(3) };
         // SAFETY: both word ranges are reserved; the BinRef token owns the Binary.

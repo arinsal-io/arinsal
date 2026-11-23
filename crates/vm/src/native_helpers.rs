@@ -34,40 +34,6 @@ pub extern "C" fn get_on_load_address(header: *mut ProcessHeader, module_raw: u6
     }
 }
 
-/// Dispatches a BIF export from the shared export trampoline.
-// Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:164-210, OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-pub(crate) extern "C" fn arinsal_beamasm_export_trampoline(
-    header: *mut ProcessHeader,
-    identity: u64,
-    ep: u64,
-    reg: *mut u64,
-) -> u64 {
-    let export = crate::beamasm_integration::export_dispatch(ep as usize);
-    // THE_NON_VALUE raises, 1 hands the call to the interpreter, any term word is the result.
-    let raw = invoke_dispatch_bif(header, reg, identity as usize, export, true).unwrap_or(1);
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp (beam_jit_call_bif:
-    // ERTS_IS_GC_AFTER_BIF_DESIRED, then erts_gc_after_bif_call_lhf with `reg`), OTP-29.1.1:
-    // the export entry's BIF call collects after the BIF, for a value or the non-value.
-    if raw != 1
-        && let Some(export) = export
-        && let Some((process, registers)) =
-            crate::native_hooks::enter_runtime_after_bif(header, reg)
-        && process.heap.gc_after_bif_desired()
-    {
-        let live_hf_end = process.heap.bif_live_hf_end();
-        let arity = export.arity() as usize;
-        return crate::erl_gc::erts_gc_after_bif_call_lhf(
-            process,
-            live_hf_end,
-            raw,
-            &mut registers.x_reg_array,
-            arity,
-        );
-    }
-    raw
-}
-
 /// `call_error_handler` of the export trampoline: the export of
 /// `error_handler:undefined_function/3` (the process's error handler module), with X0..X2 set
 /// to the stub's module, function and argument list; zero when there is no such function.
@@ -114,39 +80,8 @@ pub(crate) extern "C" fn arinsal_beamasm_save_calls_export(
     crate::beamasm_integration::save_calls_continuation(export) as u64
 }
 
-/// Runs a light BIF through the shared BeamAsm fragment.
-// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:378-471, OTP-29.1.1.
-// The call site passes the Export*; the send and
-// breakpoint identities pass none.
-#[cfg(target_arch = "aarch64")]
-pub(crate) extern "C" fn arinsal_beamasm_call_light_bif_shared(
-    header: *mut ProcessHeader,
-    identity: u64,
-    // The call site the fragment records in `tmp_mem[6]`; the helper itself reads it from there.
-    _site: u64,
-    ep: u64,
-    reg: *mut u64,
-) -> u64 {
-    let export = crate::beamasm_integration::export_dispatch(ep as usize);
-    call_light_bif_body(header, reg, identity, export)
-}
-
-/// The shared fragment's general path. Out of line so a counter BIF does not
-/// pay this function's prologue.
-#[inline(never)]
-#[cfg(target_arch = "aarch64")]
-fn call_light_bif_body(
-    header: *mut ProcessHeader,
-    reg: *mut u64,
-    identity: u64,
-    export: Option<ExportDispatch>,
-) -> u64 {
-    invoke_dispatch_bif(header, reg, identity as usize, export, false).unwrap_or(0)
-}
-
-/// Returns through the trace frame of kind `kind` (passed by its return stub) and resumes at
-/// the caller's return address. A return_trace or return_to event needs the scheduler's
-/// tracer context: the return then leaves native code like a trapped call.
+/// Returns through the trace frame of kind `kind` (passed by its return stub), sends its
+/// trace event, and resumes at the caller's return address.
 // Port of erts/emulator/beam/jit/arm/instr_trace.cpp (emit_return_trace,
 // emit_i_return_to_trace, emit_i_call_trace_return), OTP-29.1.1.
 #[cfg(target_arch = "aarch64")]
@@ -173,11 +108,17 @@ pub extern "C" fn arinsal_beamasm_native_trace_return(
         return 0;
     };
     if let Some(event) = event {
-        process.cold_mut().native_return_events = Some(Box::new(event));
-        registers.tmp_mem[0] = arinsal_beamasm::dispatch::RETURN_TO_DISPATCH_IDENTITY as u64;
-        registers.tmp_mem[1] = caller.tagged_word();
-        registers.tmp_mem[3] = 2;
-        return arinsal_beamasm::rt::arinsal_enter_native_return as *const () as usize as u64;
+        // Port of erts/emulator/beam/jit/beam_jit_common.cpp (beam_jit_return_to_trace) and
+        // beam_bp.c (erts_trace_return): the runtime call sends the event itself, with
+        // `c_p`, and the stub returns to the caller.
+        arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+            arinsal_sched::RunCtx::with_current(esdp, |ctx| {
+                crate::process::trace_native_return_event(process, ctx, event)
+            })
+        })
+        .flatten()
+        .expect("native code runs inside an executor slice, which publishes its scheduler data")
+        .expect("a trace event of a native return cannot fail");
     }
     caller.tagged_word()
 }
@@ -195,113 +136,6 @@ pub(crate) fn vbump_reds(process: &mut crate::Process, reds: i32) {
         }
         process.heap.abi.fcalls = 0;
     }
-}
-
-/// `THE_NON_VALUE` + trap reason. The fragment context-switches into the executor.
-fn park_executor(
-    process: &mut crate::Process,
-    export: ExportDispatch,
-    identity: u64,
-    light_call: bool,
-) -> u64 {
-    process.native_light_bif_call = light_call;
-    process.heap.abi.arity = export.arity() as u8;
-    process.heap.abi.i = identity as *const u8 as *const _;
-    process.heap.abi.exc.freason = 1 << 10;
-    0
-}
-
-// `export_call`: reached through an export entry, whose BIF trampoline charges the call one
-// reduction (erts/emulator/beam/jit/arm/instr_bif.cpp:399, OTP-29.1.1); a light BIF call
-// site has already charged it.
-// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:378-471 (call_light_bif_shared), OTP-29.1.1:
-// save_calls, tracing and the breakpoint identities branch off this helper.
-#[inline(always)]
-#[cfg(target_arch = "aarch64")]
-fn invoke_dispatch_bif(
-    header: *mut ProcessHeader,
-    reg: *mut u64,
-    identity: usize,
-    export: Option<ExportDispatch>,
-    export_call: bool,
-) -> Option<u64> {
-    let (process, registers) = crate::native_hooks::enter_runtime_reg(header, reg)?;
-    if let Some(export) = export
-        && export_call
-    {
-        // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:729-745:
-        // call_bif_shared stores the export's MFA in c_p->current before the BIF call.
-        process.heap.abi.current = if export.bif_number() >= 0 {
-            std::ptr::from_ref(export.mfa()).cast()
-        } else {
-            std::ptr::null()
-        };
-    }
-    invoke_dispatch_bif_slow(process, registers, identity, export, export_call)
-}
-
-#[cold]
-#[inline(never)]
-#[cfg(target_arch = "aarch64")]
-fn invoke_dispatch_bif_slow(
-    process: &mut crate::Process,
-    registers: &mut arinsal_beamasm::SchedulerRegisters,
-    identity: usize,
-    export: Option<ExportDispatch>,
-    export_call: bool,
-) -> Option<u64> {
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:388-397 (call_light_bif_shared), OTP-29.1.1:
-    // a process saving calls dispatches a light BIF through its export, which records it.
-    let saving_calls =
-        !export_call && registers.active_code_ix == crate::code_ix::ERTS_SAVE_CALLS_CODE_IX as u64;
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:378-471 (call_light_bif_shared gets the
-    // export and its BIF from the call site), OTP-29.1.1.
-    let export = export?;
-    if saving_calls {
-        crate::trace::save_call(
-            process,
-            crate::trace::SavedCall::Mfa(export.module(), export.function(), export.arity()),
-        );
-    }
-
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:378-471 (call_light_bif), OTP-29.1.1:
-    // table BIFs run from the generated code through `bif_table[].f`; this helper is the
-    // save_calls / traced / executor-owned park path.
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:391 (call_light_bif_shared),
-    // OTP-29.1.1: `Export.is_bif_traced` is the only decision, read once; the export's
-    // breakpoint (the executor, which has the trace context) matches the call itself.
-    let trap_export = export.trampoline_op() == arinsal_term::OP_CALL_BIF_W;
-    let class = crate::natives::bif_classification(export.bif_number())
-        .map(|entry| entry.0)
-        .unwrap_or(if trap_export {
-            arinsal_loader::ImportClass::Native
-        } else {
-            arinsal_loader::ImportClass::Remote
-        });
-    let bif_traced = export
-        .is_bif_traced
-        .load(std::sync::atomic::Ordering::Acquire)
-        != 0;
-    if matches!(
-        class,
-        arinsal_loader::ImportClass::Native | arinsal_loader::ImportClass::Dynamic
-    ) || trap_export
-        || bif_traced
-    {
-        // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:388-397
-        // (call_light_bif_shared), OTP-29.1.1: a traced BIF branches to the
-        // export breakpoint before the ordinary FCALL decrement.
-        if export_call && !bif_traced {
-            charge_bif_reductions(process, 1);
-        }
-        process.heap.abi.arity = export.arity() as u8;
-        process.heap.abi.i = identity as *const u8 as *const _;
-        process.heap.abi.exc.freason = 1 << 10;
-        process.native_light_bif_call = !export_call;
-        return None;
-    }
-    park_executor(process, export, identity as u64, !export_call);
-    None
 }
 
 /// A process BIF's exception, or a value after which a collection is desired.
@@ -326,17 +160,13 @@ fn process_bif_result(
 /// The shared BIF epilogue for a BIF body that reports its result as `Result<Term, VmError>`:
 /// a value, `BIF_ERROR`, or `BIF_TRAP*` complete here, in native code, as erts'
 /// `call_light_bif_shared` / `call_bif_shared` complete them; GC after the BIF is the call
-/// site's (`erts_gc_after_bif_call_lhf` with `reg`). An outcome only the scheduler completes (ERTS_BIF_YIELD, a dirty
-/// BIF on a normal scheduler, hibernation, a VM failure) is THE_NON_VALUE with
-/// `TRAP` to the call itself; the scheduler takes the stored outcome instead of calling the
-/// BIF again.
+/// site's (`erts_gc_after_bif_call_lhf` with `reg`). A body that yields is `ERTS_BIF_YIELD`:
+/// a trap to its own export.
 // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:378-536 (call_light_bif_shared,
 // emit_bif_nif_epilogue) and bif.h (BIF_ERROR, BIF_TRAP*, ERTS_BIF_YIELD*), OTP-29.1.1.
 pub(crate) fn bif_return(
     process: &mut crate::Process,
     export: ExportDispatch,
-    identity: u64,
-    light_call: bool,
     result: Result<Term, crate::VmError>,
 ) -> u64 {
     let result = match result {
@@ -361,12 +191,10 @@ pub(crate) fn bif_return(
             let reg: &[Term] = (crate::Vm {}).x_regs().ok().map_or(&[], |reg| &*reg);
             match crate::process::legacy_exception_trap(process, reg, &reason, &frame) {
                 Ok(trap) => Err(trap),
-                Err(error) => {
-                    return bif_scheduler_outcome(process, export, identity, light_call, error);
-                }
+                Err(error) => return bif_scheduler_outcome(process, export, error),
             }
         }
-        Err(error) => return bif_scheduler_outcome(process, export, identity, light_call, error),
+        Err(error) => return bif_scheduler_outcome(process, export, error),
     };
     process_bif_result(process, export, result)
 }
@@ -378,7 +206,7 @@ pub(crate) fn bif_return(
 // THE_NON_VALUE arm with TRAP, `c_p->current` = `&exp->info.mfa`), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-pub(crate) fn bif_return_current(header: *mut ProcessHeader, i: u64, error: crate::VmError) -> u64 {
+pub(crate) fn bif_return_current(header: *mut ProcessHeader, error: crate::VmError) -> u64 {
     let identity = crate::bif_table::current_export(header);
     let Some(process) = crate::native_hooks::process_from_header(header) else {
         return 0;
@@ -386,7 +214,7 @@ pub(crate) fn bif_return_current(header: *mut ProcessHeader, i: u64, error: crat
     let Some(export) = crate::beamasm_integration::export_dispatch(identity as usize) else {
         return 0;
     };
-    bif_return(process, export, identity, i != 0, Err(error))
+    bif_return(process, export, Err(error))
 }
 
 /// `BIF_ERROR` of a `bif_table[].f` body: writes `freason` / `fvalue` / `ftrace` and returns
@@ -410,18 +238,35 @@ pub(crate) fn bif_error_trap(header: *mut ProcessHeader, trap: crate::exceptions
     bif_error(process, trap)
 }
 
-/// An outcome of a BIF called from native code that the scheduler completes.
+/// An outcome of a BIF body that is neither a value, `BIF_ERROR` nor `BIF_TRAP*`. A body that
+/// yields (`VmError::Yield`) is `ERTS_BIF_YIELDn(BIF_TRAP_EXPORT(bif), p, args..)`:
+/// `ERTS_VBUMP_ALL_REDS`, then a trap to the BIF's own export with the argument registers, so
+/// the next slice calls it again. The other variants belong to the scheduler and the loader,
+/// layers a BIF body of erts never reports through.
+// Port of erts/emulator/beam/bif.h (ERTS_BIF_YIELD1..4), OTP-29.1.1.
 #[cold]
 #[inline(never)]
 fn bif_scheduler_outcome(
     process: &mut crate::Process,
     export: ExportDispatch,
-    identity: u64,
-    light_call: bool,
     error: crate::VmError,
 ) -> u64 {
-    process.cold_mut().bif_outcome = Some(Box::new(error));
-    park_executor(process, export, identity, light_call)
+    let crate::VmError::Yield = error else {
+        let atoms = arinsal_term::global_atoms();
+        panic!(
+            "{}:{}/{} reported {error:?}, which a BIF body has no erts outcome for",
+            atoms.text(export.module()).unwrap_or("?"),
+            atoms.text(export.function()).unwrap_or("?"),
+            export.arity()
+        );
+    };
+    // A trap export (`bif_number` -1) is its own `BIF_TRAP_EXPORT`.
+    let target = usize::try_from(export.bif_number()).map_or(export, crate::bif_table::trap_export);
+    crate::bif_traps::vbump_all_reds(process);
+    let reg = crate::beam_common::erts_proc_sched_x_reg_array(process);
+    let args = reg[..export.arity() as usize].to_vec();
+    crate::natives::bif::erts_bif_prep_trap(process, reg, &crate::ExportTrap::new(target, args));
+    arinsal_term::THE_NON_VALUE
 }
 
 /// `BIF_ERROR` of a process BIF: `bif_mfa` is the BIF; its arguments stay in the X registers.
@@ -520,17 +365,6 @@ pub(crate) fn bif_error(process: &mut crate::Process, trap: crate::exceptions::T
     process.heap.abi.exc.fvalue = crate::native_hooks::raw(fvalue);
     process.heap.abi.ftrace = ftrace;
     0
-}
-
-/// Charges the reductions a BIF reported against FCALLS, which the call site reloads.
-// Port of erts/emulator/beam/bif.h (BUMP_REDS), OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-fn charge_bif_reductions(process: &mut crate::Process, reductions: u32) {
-    process.heap.abi.fcalls = process
-        .heap
-        .abi
-        .fcalls
-        .saturating_sub(reductions.min(i32::MAX as u32) as i32);
 }
 
 /// Store a bit-syntax error and its extended map in the process failure words.

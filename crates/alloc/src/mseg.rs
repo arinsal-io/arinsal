@@ -332,17 +332,6 @@ impl MsegAllocator {
         self.calls.destroy.inc();
     }
 
-    /// Accounts for a live segment transferred from another scheduler-local owner.
-    pub(crate) fn adopt_existing(&mut self, size: usize) {
-        self.account_alloc(size);
-    }
-
-    /// Removes a transferred segment from this instance without unmapping it.
-    pub(crate) fn release_transferred(&mut self, size: usize) {
-        self.status.segments_current -= 1;
-        self.status.size_current -= size;
-    }
-
     /// Resizes a segment while preserving the original prefix.
     /// Port of erts/emulator/sys/common/erl_mseg.c:757 (mseg_realloc), OTP-29.1.1.
     pub fn realloc(

@@ -103,11 +103,13 @@ impl DdTail {
 
     /// Port of `ddq_enqueue`: appends the block whose payload starts at `node`, which the caller
     /// owns and just freed, and returns whether it went to the end of the queue (then the
-    /// caller notifies the owner). `info` is stored in the node's second word.
+    /// caller notifies the owner). `info` is stored in the node's second word first, as
+    /// `enqueue_dealloc_other_instance` sets `type`/`flags`; a homecoming carrier (`None`,
+    /// `enqueue_homecoming`) is told apart by its block header and its second word is left alone.
     pub(crate) fn enqueue(
         &self,
         node: usize,
-        info: usize,
+        info: Option<usize>,
         cinit: usize,
         progress: &ProgressOps,
     ) -> bool {
@@ -146,11 +148,18 @@ impl DdTail {
     /// until the owner dequeues it past `unref_end`, which cannot happen while the calling
     /// thread is counted in `um_refc` or has not passed a thread progress point.
     #[allow(unsafe_code)]
-    unsafe fn managed_thread_enqueue(&self, this: usize, info: usize, cinit: usize) -> bool {
+    unsafe fn managed_thread_enqueue(
+        &self,
+        this: usize,
+        info: Option<usize>,
+        cinit: usize,
+    ) -> bool {
         // SAFETY: see the function contract.
         let block = unsafe { node_ref(this) };
+        if let Some(info) = info {
+            block.info.store(info, Ordering::Relaxed);
+        }
         block.next.store(NULL, Ordering::Relaxed);
-        block.info.store(info, Ordering::Relaxed);
         // Enqueue at end of list...
         let mut enq = self.last.load(Ordering::Relaxed);
         // SAFETY: `enq` was `last`, so it is the marker or a node not yet released (see above).
@@ -335,6 +344,7 @@ mod tests {
     fn no_progress() -> ProgressOps {
         ProgressOps {
             current: |_| 0,
+            later: || 2,
             has_reached: |_, _| true,
             is_managed: || false,
         }
@@ -366,7 +376,7 @@ mod tests {
         let nodes: Vec<Box<[usize; 2]>> = (0..5).map(|_| Box::new([0usize; 2])).collect();
         let addresses: Vec<usize> = nodes.iter().map(|node| node.as_ptr() as usize).collect();
         for (index, &node) in addresses.iter().enumerate() {
-            assert!(tail.enqueue(node, index + 100, 0, &progress));
+            assert!(tail.enqueue(node, Some(index + 100), 0, &progress));
         }
         assert!(tail.pending(&head));
         let mut got = Vec::new();
@@ -386,12 +396,13 @@ mod tests {
         tail.init();
         let gate = ProgressOps {
             current: |_| 0,
+            later: || 2,
             has_reached: |_, _| false,
             is_managed: || true,
         };
         let mut head = DdHead::new(&tail, &gate);
         let node = Box::new([0usize; 2]);
-        tail.enqueue(node.as_ptr() as usize, 1, 0, &gate);
+        tail.enqueue(node.as_ptr() as usize, Some(1), 0, &gate);
         for _ in 0..5 {
             assert!(pass(&mut head, &tail, &gate).is_empty());
         }
@@ -424,7 +435,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let progress = no_progress();
                     for i in 0..per_thread {
-                        tail.enqueue(base + i * NODE_BYTES, t, t, &progress);
+                        tail.enqueue(base + i * NODE_BYTES, Some(t), t, &progress);
                     }
                 })
             })

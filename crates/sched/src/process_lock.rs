@@ -434,9 +434,7 @@ impl<T: Task> RunCtx<'_, T> {
     pub fn erts_change_tracee<R>(
         &self,
         sensitive: u32,
-        change: impl FnOnce(
-            &mut Vec<crate::ErtsTracerRef<<T::Message as crate::SignalMessage>::Tracer>>,
-        ) -> R,
+        change: impl FnOnce(&mut crate::ErtsTracerRefs<T::Message>) -> R,
     ) -> R {
         assert_ne!(
             self.c_p_have_locks & ERTS_PROC_LOCK_MAIN,
@@ -448,12 +446,7 @@ impl<T: Task> RunCtx<'_, T> {
 
     /// The tracer references of the process this context acts as (under ERTS_PROC_LOCK_TRACE).
     // Port of erts/emulator/beam/erl_trace.c:3637 (get_tracer_ref), OTP-29.1.1.
-    pub fn erts_tracee(
-        &self,
-    ) -> parking_lot::MutexGuard<
-        '_,
-        Vec<crate::ErtsTracerRef<<T::Message as crate::SignalMessage>::Tracer>>,
-    > {
+    pub fn erts_tracee(&self) -> parking_lot::MutexGuard<'_, crate::ErtsTracerRefs<T::Message>> {
         self.proc.tracee.lock()
     }
 }
@@ -463,7 +456,7 @@ impl<T: Task> RunCtx<'_, T> {
 pub(crate) fn change_tracee<M: crate::SignalMessage, R>(
     p: &crate::ProcShared<M>,
     sensitive: u32,
-    change: impl FnOnce(&mut Vec<crate::ErtsTracerRef<M::Tracer>>) -> R,
+    change: impl FnOnce(&mut crate::ErtsTracerRefs<M>) -> R,
 ) -> R {
     let mut refs = p.tracee.lock();
     let result = change(&mut refs);
@@ -480,7 +473,7 @@ pub(crate) fn change_tracee<M: crate::SignalMessage, R>(
 
 /// `erts_sum_all_trace_flags` of a non-sensitive process: the flags of its references.
 // Port of erts/emulator/beam/erl_trace.c:3792-3810 (erts_sum_all_trace_flags), OTP-29.1.1.
-fn sum_tracer_refs<Tr>(refs: &[crate::ErtsTracerRef<Tr>]) -> u32 {
+fn sum_tracer_refs<Tr, Session>(refs: &[crate::ErtsTracerRef<Tr, Session>]) -> u32 {
     let all = refs.iter().fold(0u64, |all, r| all | r.flags);
     u32::try_from(all).expect("trace flags are F_TRACE_FLAG bits below 32")
 }

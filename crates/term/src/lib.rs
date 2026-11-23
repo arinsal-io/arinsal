@@ -101,17 +101,19 @@ pub use hash::{
 pub use heap::{
     AdoptError, BinaryRef, CP_WORDS, ConsHeapBuilder, ConsHeapChain, ConsHeapSegment,
     ConsListBuilder, ErlOffHeap, ErtsSignalPrivQueues, FrameLayout, HAllocReservation, HeapAlloc,
-    HeapBinaryWriter, HeapBlockBuilder, HeapFactory, HeapFactoryMark, HeapReservation,
-    HeapReservationState, HeapTermSlot, LiteralArea, MfaLocation, NativeAbi, NifCallSaved,
-    ProcessHeap, S_REDZONE, S_RESERVED, StackWord, TemporaryHeap, TemporaryHeapFactory,
-    TemporaryTermBuffer, TermBuilder, Tuple3Chain, TupleBuilder, VecHeap, cons_at, flat_key_cmp,
-    heap_bits_size, neg_bignum_prefix_at, pflags, pos_bignum_prefix_at, release_halloc_tail,
-    tuple2_at, tuple3_at, tuple4_at, write_heap_bitstring,
+    HeapBinaryWriter, HeapBlockBuilder, HeapFactory, HeapFactoryBuilder, HeapFactoryMark,
+    HeapReservation, HeapReservationState, HeapTermSlot, LiteralArea, MfaLocation, NativeAbi,
+    NifCallSaved, ProcessHeap, S_REDZONE, S_RESERVED, StackWord, TemporaryHeap,
+    TemporaryHeapFactory, TemporaryTermBuffer, TermBuilder, Tuple3Chain, TupleBuilder, VecHeap,
+    cons_at, flat_key_cmp, heap_bits_size, neg_bignum_prefix_at, pflags, pos_bignum_prefix_at,
+    release_halloc_tail, tuple2_at, tuple3_at, tuple4_at, write_heap_bitstring,
 };
 pub use identity::Identity;
 pub use index_table::{Hash, HashBucket, HashEntry, HashFunctions, HashValue};
 pub use internal_hash::{immediate_internal_hash, internal_hash, internal_salted_hash};
-pub use literal::{LiteralAreas, set_literal_purge_area};
+pub use literal::{
+    LiteralAreas, clear_copy_literal_areas, copy_literal_areas, publish_copy_literal_areas,
+};
 pub use literal_decode::decode_literal;
 pub use magic::{magic_handle, magic_handle_owner};
 pub use native_code::{

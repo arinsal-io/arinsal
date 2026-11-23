@@ -11,10 +11,6 @@ use arinsal_beamasm::{
 };
 use similar_asserts::assert_eq;
 
-extern "C" fn light_bif_hook(_: *mut ProcessHeader, identity: u64) -> u64 {
-    identity
-}
-
 extern "C" fn fun_hook(_: *mut ProcessHeader, _: u64, _: u32, _: *mut u64) -> usize {
     0
 }
@@ -79,7 +75,7 @@ extern "C" fn send_2(_: *mut ProcessHeader, _: *mut u64, _: u64) -> u64 {
 fn native_send() {
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:612-624 (emit_send), OTP-29.1.1:
     // `call_light_bif_shared` with ARG4 = the send/2 export and ARG8 = bif_table[send_2].f.
-    let fragments = DispatchFragments::new(0, light_bif_hook as *const () as usize, 0, 0).unwrap();
+    let fragments = DispatchFragments::new(0, 0).unwrap();
     let export = Box::leak(Box::new(arinsal_beamasm::bif::ExportEntry::with_addresses(
         arinsal_term::atoms::ERLANG,
         arinsal_term::atoms::ERLANG,
@@ -224,7 +220,7 @@ fn apply_fun_module(fragments: &DispatchFragments) -> FinalizedModule {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn native_apply_fun_unpacks_arguments() {
-    let fragments = DispatchFragments::new(0, light_bif_hook as *const () as usize, 0, 0).unwrap();
+    let fragments = DispatchFragments::new(0, 0).unwrap();
     let module = apply_fun_module(&fragments);
     let header = ProcessHeader {
         self_pid: module.entries[&2] as usize as u64,
@@ -258,7 +254,7 @@ fn native_apply_fun_unpacks_arguments() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn native_apply_fun_improper_list_raises_badarg() {
-    let fragments = DispatchFragments::new(0, light_bif_hook as *const () as usize, 0, 0).unwrap();
+    let fragments = DispatchFragments::new(0, 0).unwrap();
     let module = apply_fun_module(&fragments);
     let cells = [tagged(7), tagged(8)];
     let list = cells.as_ptr() as u64 | 1;
