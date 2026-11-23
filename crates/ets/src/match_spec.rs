@@ -804,11 +804,7 @@ impl MatchProgram {
 
     /// Opaque reference for the compiled program in a continuation term.
     pub fn reference<H: HeapAlloc>(&self, dst: &mut H) -> Result<Term, EtsError> {
-        Ok(TermBuilder::new(dst).local_ref([
-            0x4554_534d,
-            self.id as u32,
-            (self.id >> 32) as u32,
-        ])?)
+        Ok(TermBuilder::new(dst).local_ref([0x4554_534d, self.id as u32, (self.id >> 32) as u32]))
     }
 
     pub(crate) fn matches_reference(&self, term: Term) -> bool {
@@ -1334,7 +1330,7 @@ fn boxed_float(value: f64, scratch: &mut VecHeap) -> Result<Term, EtsError> {
     if !value.is_finite() {
         return Err(EtsError::BadArg);
     }
-    Ok(TermBuilder::new(scratch).float(value)?)
+    Ok(TermBuilder::new(scratch).float(value))
 }
 
 fn integral_float_to_integer(value: f64, scratch: &mut VecHeap) -> Result<Term, EtsError> {
@@ -1570,7 +1566,7 @@ fn builtin(name: &str, args: &[Term], scratch: &mut VecHeap) -> Result<Term, Ets
                 bits as u64
             } else {
                 (bits / 8) as u64
-            })?
+            })
         }
         "length" => Term::small(proper_list(a)?.len() as i64).ok_or(EtsError::BadArg)?,
         "hd" => {

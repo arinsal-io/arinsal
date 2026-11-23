@@ -96,7 +96,7 @@ mod tests {
         let proper = TermBuilder::new(&mut heap)
             .list_from_iter([first, second])
             .unwrap();
-        let improper = TermBuilder::new(&mut heap).cons(first, second).unwrap();
+        let improper = TermBuilder::new(&mut heap).cons(first, second);
 
         assert_eq!(proper_list_terms(proper), Some(vec![first, second]));
         let mut visited = Vec::new();

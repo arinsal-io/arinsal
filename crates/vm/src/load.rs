@@ -114,30 +114,6 @@ pub(crate) struct CodeTables {
     pub(crate) known_modules: SharedTable<HashSet<String>>,
 }
 
-/// Classifies the imports of a module; those to MFAs the node's export table knows already
-/// (`known`, by import) keep what the table has.
-fn bind_import_targets_of(
-    module: &mut Module,
-    known: &[Option<(arinsal_loader::ImportClass, usize)>],
-) {
-    for (index, import) in module.imports.iter_mut().enumerate() {
-        if let Some(&Some((class, bits))) = known.get(index) {
-            if bits != 0 {
-                import.set_native_bits(bits);
-            }
-            import.set_class(class);
-            continue;
-        }
-        let (class, bits) = natives::classify(import.module, import.function, import.arity);
-        // Publish the pointer before the class so a reader that sees `Native`
-        // also sees the entry.
-        if bits != 0 {
-            import.set_native_bits(bits);
-        }
-        import.set_class(class);
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct CodeMeta {
     pub(crate) beam: BeamFile,
@@ -750,8 +726,6 @@ impl Vm {
             None => arinsal_loader::module_uniq(bytes).map_err(|e| VmError::Load(e.to_string()))?,
         };
         funs::set_module_uniq(&mut module, uniq);
-        let known = beamasm_integration::known_imports(&module.imports);
-        bind_import_targets_of(&mut module, &known);
         Ok(module)
     }
 

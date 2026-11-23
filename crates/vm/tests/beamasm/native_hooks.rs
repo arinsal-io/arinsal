@@ -7,6 +7,7 @@ use arinsal_beamasm::{
 use arinsal_difftest::RefErl;
 use arinsal_term::{ProcessHeap, Term, TermBuilder, TermKind, to_owned};
 use arinsal_vm::Process;
+use similar_asserts::assert_eq;
 
 fn run(
     process: &mut Process,
@@ -104,7 +105,7 @@ fn from_bits(bits: u64) -> Term {
 }
 
 fn make_big(heap: &mut ProcessHeap, value: i128) -> Term {
-    TermBuilder::new(heap).int_from_i128(value).unwrap()
+    TermBuilder::new(heap).int_from_i128(value)
 }
 
 #[test]

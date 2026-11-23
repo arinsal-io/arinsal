@@ -11,7 +11,7 @@
 use arinsal_term_test_symbols as _;
 
 use arinsal_term::{
-    HeapAlloc, Term, TermBuilder, TermError, TermKind, atoms, cmp_exact, exact_eq, internal_hash,
+    HeapAlloc, Term, TermBuilder, TermKind, atoms, cmp_exact, exact_eq, internal_hash,
 };
 use smallvec::SmallVec;
 use std::cmp::Ordering;
@@ -228,29 +228,25 @@ fn unique(pairs: &[(Term, Term)]) -> Vec<(Term, Term)> {
     }
     out
 }
-fn flat<H: HeapAlloc + ?Sized>(pairs: &[(Term, Term)], heap: &mut H) -> MapResult<Term> {
+fn flat<H: HeapAlloc + ?Sized>(pairs: &[(Term, Term)], heap: &mut H) -> Term {
     let ks: Vec<Term> = pairs.iter().map(|p| p.0).collect();
     let vs: Vec<Term> = pairs.iter().map(|p| p.1).collect();
-    merge::flatmap_from_sorted(&ks, &vs, heap).map_err(|_| MapError::Allocation)
+    merge::flatmap_from_sorted(&ks, &vs, heap)
 }
 /// The empty flatmap, sharing the static empty key tuple.
-fn empty_flatmap<H: HeapAlloc + ?Sized>(heap: &mut H) -> Result<Term, TermError> {
+fn empty_flatmap<H: HeapAlloc + ?Sized>(heap: &mut H) -> Term {
     // Port of erts/emulator/beam/erl_map.c:379-383 (ERTS_GLOBAL_LIT_EMPTY_TUPLE keys), OTP-29.1.1.
-    let (slice, ptr) = merge::produce(heap, 3)?;
+    let (slice, ptr) = merge::produce(heap, 3);
     slice[0].write(MAP_HEADER_FLATMAP);
     slice[1].write(0);
     slice[2].write(bits(arinsal_term::global_empty_tuple()));
-    Ok(boxed(ptr))
+    boxed(ptr)
 }
 
-fn build_hamt<H: HeapAlloc + ?Sized>(pairs: &[(Term, Term)], heap: &mut H) -> MapResult<Term> {
+fn build_hamt<H: HeapAlloc + ?Sized>(pairs: &[(Term, Term)], heap: &mut H) -> Term {
     // Port of erts/emulator/beam/erl_map.c:712-759 (erts_hashmap_from_ks_and_vs_extra), OTP-29.1.1.
     let mut random = || arinsal_sched::erts_sched_local_random(0);
-    merge::allocation_result(arinsal_term::build_hamt_from_unique_with_random(
-        pairs,
-        heap,
-        &mut random,
-    ))
+    arinsal_term::build_hamt_from_unique_with_random(pairs, heap, &mut random)
 }
 // Port of erts/emulator/beam/erl_map.h:178-205 (HAMT headers), OTP-29.1.1.
 fn header(kind: u64, bitmap: u16) -> u64 {
@@ -387,7 +383,7 @@ fn hashmap_insert<H: HeapAlloc + ?Sized>(
                 3 + 2 * (divergence - leaf_split_level)
             };
         }
-        let mut cursor = heap.alloc(need_words).ok_or(MapError::Allocation)?;
+        let mut cursor = heap.alloc_halloc(need_words);
         let inserted = cursor;
         *cursor = bits(key);
         *cursor.add(1) = bits(value);
@@ -583,14 +579,15 @@ fn hashmap_delete<H: HeapAlloc + ?Sized>(
         // erts flattens only after the deletion walk has already found the key.
         let new_size = map_size - 1;
         if new_size <= LIMIT {
-            return merge::flatmap_from_hashmap_without(map, key, new_size, heap)
-                .map_err(|_| MapError::Allocation);
+            return Ok(merge::flatmap_from_hashmap_without(
+                map, key, new_size, heap,
+            ));
         }
 
         let need_words = reserve_words
             .checked_sub(1)
             .expect("a hashmap deletion path reserves at least one word");
-        let mut cursor = heap.alloc(need_words).ok_or(MapError::Allocation)?;
+        let mut cursor = heap.alloc_halloc(need_words);
         let start = cursor;
         let mut replacement = None;
 
@@ -1005,7 +1002,7 @@ fn flatmap_take<H: HeapAlloc + ?Sized>(
     }
     let tuple_words = if n == 1 { 0 } else { n };
     let need_words = tuple_words + FLATMAP_HEADER_WORDS + n - 1;
-    let (output, start) = merge::produce(heap, need_words).map_err(|_| MapError::Allocation)?;
+    let (output, start) = merge::produce(heap, need_words);
     let (tuple, rest) = output.split_at_mut(tuple_words);
     let (header, values) = rest.split_at_mut(FLATMAP_HEADER_WORDS);
     if n > 1 {
@@ -1101,7 +1098,7 @@ fn flatmap_next_words<H: HeapAlloc + ?Sized>(
     let n = ks.len();
     if list_mode {
         let need_words = 5 * n;
-        let (output, start) = merge::produce(heap, need_words).map_err(|_| MapError::Allocation)?;
+        let (output, start) = merge::produce(heap, need_words);
         let mut at = start;
         let mut res = acc;
         let pairs = ks.iter().rev().zip(vs.iter().rev());
@@ -1117,7 +1114,7 @@ fn flatmap_next_words<H: HeapAlloc + ?Sized>(
         Ok(res)
     } else {
         let need_words = 4 * n;
-        let (output, start) = merge::produce(heap, need_words).map_err(|_| MapError::Allocation)?;
+        let (output, start) = merge::produce(heap, need_words);
         let mut at = start;
         let mut res = NONE;
         let pairs = ks.iter().rev().zip(vs.iter().rev());
@@ -1138,19 +1135,14 @@ fn flatmap_next_words<H: HeapAlloc + ?Sized>(
 // Port of erts/emulator/beam/erl_map.c:3733-3734 and :4002-4003 (TUPLE2 then CONS),
 // OTP-29.1.1.
 #[inline]
-pub fn cons_pair<H: HeapAlloc + ?Sized>(
-    heap: &mut H,
-    key: Term,
-    value: Term,
-    tail: Term,
-) -> MapResult<Term> {
-    let (words, at) = merge::produce(heap, 5).map_err(|_| MapError::Allocation)?;
+pub fn cons_pair<H: HeapAlloc + ?Sized>(heap: &mut H, key: Term, value: Term, tail: Term) -> Term {
+    let (words, at) = merge::produce(heap, 5);
     words[0].write(2 << 6);
     words[1].write(bits(key));
     words[2].write(bits(value));
     words[3].write(bits(boxed(at)));
     words[4].write(bits(tail));
-    Ok(cons(at.wrapping_add(3)))
+    cons(at.wrapping_add(3))
 }
 
 // erts MAP_HEADER_FLATMAP_SZ: header, size, key tuple.
@@ -1187,17 +1179,15 @@ fn hashmap_from_ks_and_vs_extra<H: HeapAlloc + ?Sized>(
     heap: &mut H,
 ) -> MapResult<Term> {
     let mut random = || arinsal_sched::erts_sched_local_random(0);
-    merge::allocation_result(
-        arinsal_term::hashmap_from_ks_and_vs_extra_with_random(
-            ks,
-            vs,
-            extra,
-            false,
-            heap,
-            &mut random,
-        )
-        .map(|map| map.expect("duplicates accepted")),
+    Ok(arinsal_term::hashmap_from_ks_and_vs_extra_with_random(
+        ks,
+        vs,
+        extra,
+        false,
+        heap,
+        &mut random,
     )
+    .expect("duplicates accepted"))
 }
 
 /// The keys and values of a live flatmap as slices.
@@ -1237,7 +1227,7 @@ pub fn put<H: HeapAlloc + ?Sized>(
         let n = *mp.add(1) as usize;
         if n == 0 {
             let need_words = FLATMAP_HEADER_WORDS + 1 + 2;
-            let hp = heap.alloc(need_words).ok_or(MapError::Allocation)?;
+            let hp = heap.alloc_halloc(need_words);
             *hp = 1 << 6;
             *hp.add(1) = bits(key);
             let m = hp.add(2);
@@ -1253,7 +1243,7 @@ pub fn put<H: HeapAlloc + ?Sized>(
 
         // Only allocate for values, assuming the key tuple stays intact.
         let first = FLATMAP_HEADER_WORDS + n;
-        let shp = heap.alloc(first).ok_or(MapError::Allocation)?;
+        let shp = heap.alloc_halloc(first);
         *shp = MAP_HEADER_FLATMAP;
         *shp.add(1) = n as u64;
         *shp.add(2) = *mp.add(2);
@@ -1295,10 +1285,7 @@ pub fn put<H: HeapAlloc + ?Sized>(
         }
         // Still a small map: the new key tuple reuses the first allocation.
         let second = FLATMAP_HEADER_WORDS + n + 1;
-        let Some(hp) = heap.alloc(second) else {
-            release!(heap, shp.add(first), shp);
-            return Err(MapError::Allocation);
-        };
+        let hp = heap.alloc_halloc(second);
         *shp = ((n + 1) as u64) << 6;
         *hp = MAP_HEADER_FLATMAP;
         *hp.add(1) = (n + 1) as u64;
@@ -1406,7 +1393,7 @@ pub fn update<H: HeapAlloc + ?Sized>(
         let ks = term(*mp.add(2)).raw_ptr().add(1);
         let vs = mp.add(FLATMAP_HEADER_WORDS);
         let need_words = FLATMAP_HEADER_WORDS + n;
-        let shp = heap.alloc(need_words).ok_or(MapError::Allocation)?;
+        let shp = heap.alloc_halloc(need_words);
         *shp = MAP_HEADER_FLATMAP;
         *shp.add(1) = n as u64;
         *shp.add(2) = *mp.add(2);
@@ -1457,7 +1444,7 @@ pub fn gc_new_map<H: HeapAlloc + ?Sized>(
     n: usize,
     arg: impl Fn(usize) -> Term,
     heap: &mut H,
-) -> MapResult<Term> {
+) -> Term {
     let pairs = n / 2;
     if n > 2 * LIMIT {
         // erts_hashmap_from_array with reject_dupkeys = 0: the last duplicate wins.
@@ -1468,7 +1455,7 @@ pub fn gc_new_map<H: HeapAlloc + ?Sized>(
         return flat(&[], heap);
     }
     let need_words = n + 4;
-    let thp = heap.alloc(need_words).ok_or(MapError::Allocation)?;
+    let thp = heap.alloc_halloc(need_words);
     // SAFETY: the allocation holds the key tuple, the flatmap header and the values.
     unsafe {
         *thp = (pairs as u64) << 6;
@@ -1480,7 +1467,7 @@ pub fn gc_new_map<H: HeapAlloc + ?Sized>(
             *thp.add(1 + i) = bits(arg(2 * i));
             *mp.add(FLATMAP_HEADER_WORDS + i) = bits(arg(2 * i + 1));
         }
-        Ok(boxed(mp))
+        boxed(mp)
     }
 }
 
@@ -1522,10 +1509,10 @@ pub fn gc_update_map_assoc<H: HeapAlloc + ?Sized>(
         let old_mp = map.raw_ptr();
         let num_old = *old_mp.add(1) as usize;
         if num_old == 0 {
-            return gc_new_map(n, arg, heap);
+            return Ok(gc_new_map(n, arg, heap));
         }
         let need_words = 2 * (num_old + num_updates) + 1 + FLATMAP_HEADER_WORDS;
-        let mp = heap.alloc(need_words).ok_or(MapError::Allocation)?;
+        let mp = heap.alloc_halloc(need_words);
         let end = mp.add(need_words);
         *mp = MAP_HEADER_FLATMAP;
         let mut hp = mp.add(FLATMAP_HEADER_WORDS);
@@ -1667,7 +1654,7 @@ pub fn gc_update_map_exact<H: HeapAlloc + ?Sized>(
             return Err(MapError::Badkey(arg(0)));
         }
         let need_words = num_old + FLATMAP_HEADER_WORDS;
-        let mp = heap.alloc(need_words).ok_or(MapError::Allocation)?;
+        let mp = heap.alloc_halloc(need_words);
         let end = mp.add(need_words);
         *mp = MAP_HEADER_FLATMAP;
         *mp.add(1) = num_old as u64;
@@ -1735,7 +1722,7 @@ pub fn put_many<H: HeapAlloc + ?Sized>(
 }
 
 /// Build a map from pairs; the last value for a key wins.
-pub fn from_pairs<H: HeapAlloc + ?Sized>(pairs: &[(Term, Term)], heap: &mut H) -> MapResult<Term> {
+pub fn from_pairs<H: HeapAlloc + ?Sized>(pairs: &[(Term, Term)], heap: &mut H) -> Term {
     // Port of erts/emulator/beam/erl_map.c:644-827, OTP-29.1.1.
     let entries = unique(pairs);
     if entries.len() <= LIMIT {
@@ -1745,7 +1732,7 @@ pub fn from_pairs<H: HeapAlloc + ?Sized>(pairs: &[(Term, Term)], heap: &mut H) -
     }
 }
 /// Build an empty flatmap.
-pub fn new<H: HeapAlloc + ?Sized>(heap: &mut H) -> MapResult<Term> {
+pub fn new<H: HeapAlloc + ?Sized>(heap: &mut H) -> Term {
     flat(&[], heap)
 }
 /// Iterate entries in the order of `maps:to_list/1`.
@@ -1905,7 +1892,7 @@ fn iterator_term_order<H: HeapAlloc + ?Sized>(
         }
     }
     let need_words = 2 + 2 * keys.len();
-    let mut p = heap.alloc(need_words).ok_or(MapError::Allocation)?;
+    let mut p = heap.alloc_halloc(need_words);
     let mut path = if ordered.is_some() {
         Term::NIL
     } else {
@@ -2003,7 +1990,7 @@ pub fn next_term<H: HeapAlloc + ?Sized>(iterator: Term, heap: &mut H) -> MapResu
             return Ok(NONE);
         }
         let need_words = 4 * entries.len();
-        let p = heap.alloc(need_words).ok_or(MapError::Allocation)?;
+        let p = heap.alloc_halloc(need_words);
         let mut result = NONE;
         for (i, (key, value)) in entries.into_iter().rev().enumerate() {
             // SAFETY: one allocation reserves a three-element tuple per pair.
@@ -2034,7 +2021,7 @@ pub fn next_term<H: HeapAlloc + ?Sized>(iterator: Term, heap: &mut H) -> MapResu
             return Err(MapError::Badarg(iterator));
         }
         let need_words = 4 * entries.len();
-        let p = heap.alloc(need_words).ok_or(MapError::Allocation)?;
+        let p = heap.alloc_halloc(need_words);
         let mut result = NONE;
         for (i, (key, value)) in entries.into_iter().rev().enumerate() {
             // SAFETY: one allocation reserves a three-element tuple per pair.
@@ -2085,7 +2072,7 @@ pub fn next_term<H: HeapAlloc + ?Sized>(iterator: Term, heap: &mut H) -> MapResu
         _ => 0,
     };
     let need_words = 4 + if next_path.is_some() { 2 + extra } else { 0 };
-    let p = heap.alloc(need_words).ok_or(MapError::Allocation)?;
+    let p = heap.alloc_halloc(need_words);
     // SAFETY: the allocation reserves a three-element tuple and optional cons.
     unsafe {
         *p = 3 << 6;
@@ -2144,7 +2131,7 @@ mod key_order_tests {
         let integer_map = builder
             .flatmap_from_pairs(&[(key, Term::small(1).unwrap())])
             .unwrap();
-        let float = builder.float(1.0).unwrap();
+        let float = builder.float(1.0);
         let float_map = builder.flatmap_from_pairs(&[(key, float)]).unwrap();
 
         let output = match Command::new("erl")

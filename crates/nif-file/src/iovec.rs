@@ -263,7 +263,7 @@ mod tests {
         arinsal_vm::ensure_nif_exports();
         let mut list = Term::NIL;
         for item in items.iter().rev() {
-            list = TermBuilder::new(heap).cons(*item, list).unwrap();
+            list = TermBuilder::new(heap).cons(*item, list);
         }
         list
     }
@@ -307,7 +307,7 @@ mod tests {
         let (_, rest) = cell(vec.tail).unwrap();
         assert_eq!(rest, Term::NIL);
         let bits = TermBuilder::new(&mut *heap).bitstring(b"\xff", 7).unwrap();
-        let improper = TermBuilder::new(&mut *heap).cons(bits, Term::NIL).unwrap();
+        let improper = TermBuilder::new(&mut *heap).cons(bits, Term::NIL);
         assert!(inspect_iovec(improper, 64, &mut copy).is_none());
     }
 }

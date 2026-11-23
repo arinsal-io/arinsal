@@ -59,12 +59,10 @@ pub(crate) extern "C" fn erts_debug_size_shared_1(
     };
     process.heap.note_bif_entry();
     let [term] = crate::bif_table::bif_args::<1>(reg);
-    match TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .int_from_u64(arinsal_term::size_shared(term) as u64)
-    {
-        Ok(result) => crate::native_hooks::raw(result),
-        Err(_) => bif_system_limit(c_p),
-    }
+    crate::native_hooks::raw(
+        TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+            .int_from_u64(arinsal_term::size_shared(term) as u64),
+    )
 }
 
 /// `erts_debug:unaligned_bitstring/2`.

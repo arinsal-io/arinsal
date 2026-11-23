@@ -4275,7 +4275,7 @@ fn output_message(sock: &Sock, out: Out) -> Option<(Pid, MessageNode)> {
         } => {
             // {inet_reply, Port, ok, Ref}: a 5-word tuple and a 3-word reference.
             let node = Message::node_built(8, |heap| {
-                let tag = TermBuilder::new(heap).local_ref(*ids).ok()?;
+                let tag = TermBuilder::new(heap).local_ref(*ids);
                 TermBuilder::new(heap)
                     .tuple(&[
                         crate::inet_drv::am().inet_reply,
@@ -4355,14 +4355,13 @@ fn output_message(sock: &Sock, out: Out) -> Option<(Pid, MessageNode)> {
             } else {
                 Some(Term::atom(arinsal_term::atoms::OK))
             };
-            let tag = TermBuilder::new(heap).local_ref(*ids).ok();
-            match (status, tag) {
-                (Some(status), Some(tag)) => TermBuilder::new(heap)
+            let tag = TermBuilder::new(heap).local_ref(*ids);
+            status.and_then(|status| {
+                TermBuilder::new(heap)
                     .tuple(&[crate::inet_drv::am().inet_reply, port, status, tag])
                     .ok()
-                    .map(|term| (*caller, term)),
-                _ => None,
-            }
+                    .map(|term| (*caller, term))
+            })
         }
         Out::Tcp { owner, bytes } => {
             // Port of inet_drv.c:3987 (tcp_message), OTP-29.1.1.
@@ -4693,9 +4692,7 @@ fn data_term_with_options(
         _ => builder.binary(&bytes[hsz..]).ok()?,
     };
     for byte in bytes[..hsz].iter().rev() {
-        tail = builder
-            .cons(Term::small(i64::from(*byte)).unwrap(), tail)
-            .ok()?;
+        tail = builder.cons(Term::small(i64::from(*byte)).unwrap(), tail);
     }
     Some(tail)
 }

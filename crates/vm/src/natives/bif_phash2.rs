@@ -11,7 +11,7 @@ use crate::bif_traps::TrapContext;
 use crate::natives::bif::bif_badarg;
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{Hash2Progress, Hash2Run, MagicBin, Term, TermBuilder, atoms};
+use arinsal_term::{Hash2Progress, Hash2Run, MagicBin, Term, TermBuilder};
 
 /// `sizeof(ErtsMakeHash2Context)` on a 64-bit build: the magic binary's `orig_size`.
 // Port of erts/emulator/beam/erl_term_hashing.c (ErtsMakeHash2Context), OTP-29.1.1.
@@ -95,7 +95,7 @@ fn trapping_make_hash2(
             Ok(hash)
         }
         Hash2Progress::Yield => {
-            let state = save_trap_state(process, run)?;
+            let state = save_trap_state(process, run);
             Err(bif_trap(
                 trap_export(bif_number),
                 trap_args(state, trap_range),
@@ -133,22 +133,16 @@ fn bump_all_reds(process: &mut Process) {
     process.heap.abi.fcalls = 0;
 }
 
-fn save_trap_state(process: &mut Process, run: Hash2Run) -> Result<Term, VmError> {
+fn save_trap_state(process: &mut Process, run: Hash2Run) -> Term {
     let state = MagicBin::with_erts_payload_size_and_refn(
         TrapContext::new(run),
         ERTS_HASH2_CONTEXT_SIZE,
         arinsal_sched::unique::next_ref_words(),
     );
-    let state = TermBuilder::new(&mut process.heap)
-        .magic_ref(state)
-        .map_err(|_| {
-            VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-                atoms::SYSTEM_LIMIT,
-            )))
-        })?;
+    let state = TermBuilder::new(&mut process.heap).magic_ref(state);
     process.set_gc_enabled(false);
     bump_all_reds(process);
-    Ok(state)
+    state
 }
 
 fn trap_export(bif_number: usize) -> &'static arinsal_term::ExportEntry {

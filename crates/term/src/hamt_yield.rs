@@ -1212,7 +1212,7 @@ impl Chunked {
                             self.size as u64,
                             self.res.bits(),
                         ],
-                    )?;
+                    );
                     *reds = remaining_reds;
                     return Ok(Some(root));
                 }
@@ -1581,11 +1581,10 @@ impl HashmapBuild {
                         // One item, either because n was 1 or because every key repeats. The
                         // swizzled hash keeps the root slot in its top nibble.
                         let slot = self.hxns[0].hx >> ((HAMT_MAX_LEVEL - 1) * 4);
-                        return produce_words(
+                        return Ok(Some(produce_words(
                             heap,
                             &[head_bitmap_header(1 << slot), 1, self.hxns[0].val.bits()],
-                        )
-                        .map(Some);
+                        )));
                     }
                 },
                 Stage::SortedUnique(sorted) => match sorted.step(&mut self.hxns, reds, heap)? {

@@ -48,7 +48,7 @@ fn differential_generated_terms_and_etf_roundtrip() {
     let mut destination = VecHeap::new();
     for (index, row) in stdout.lines().enumerate() {
         let fields: Vec<_> = row.split_whitespace().collect();
-        assert_eq!(fields.len(), 6, "row {index}: {row}");
+        similar_asserts::assert_eq!(fields.len(), 6, "row {index}: {row}");
         let term = from_owned(&decode(&hex_bytes(fields[4])).unwrap(), &mut source).unwrap();
         let other = from_owned(&decode(&hex_bytes(fields[5])).unwrap(), &mut source).unwrap();
         let expected_eq = fields[0] == "1";
@@ -58,9 +58,9 @@ fn differential_generated_terms_and_etf_roundtrip() {
             Ordering::Equal => 0,
             Ordering::Greater => 1,
         };
-        assert_eq!(exact_eq(term, other), expected_eq, "equality case {index}");
-        assert_eq!(order, expected_order, "ordering case {index}");
-        assert_eq!(
+        similar_asserts::assert_eq!(exact_eq(term, other), expected_eq, "equality case {index}");
+        similar_asserts::assert_eq!(order, expected_order, "ordering case {index}");
+        similar_asserts::assert_eq!(
             make_hash2(term),
             fields[2].parse::<u32>().unwrap(),
             "hash case {index}"
@@ -68,12 +68,12 @@ fn differential_generated_terms_and_etf_roundtrip() {
         let before = destination.used_words();
         let copied = copy_term(term, &mut destination).unwrap();
         assert!(exact_eq(term, copied), "copy case {index}");
-        assert_eq!(destination.used_words() - before, size_object(term));
+        similar_asserts::assert_eq!(destination.used_words() - before, size_object(term));
         let encoded = encode(&to_owned(copied).unwrap(), EncodeOptions::default());
         let decoded = from_owned(&decode(&encoded).unwrap(), &mut source).unwrap();
         assert!(exact_eq(term, decoded), "ETF case {index}");
     }
-    assert_eq!(stdout.lines().count(), 256);
+    similar_asserts::assert_eq!(stdout.lines().count(), 256);
 }
 
 #[test]
@@ -84,12 +84,11 @@ fn reordered_maps_and_nested_cons_copy() {
         .collect();
     let mut first_heap = VecHeap::new();
     let mut second_heap = VecHeap::new();
-    let first = build_hamt_from_unique(&pairs, &mut first_heap).unwrap();
+    let first = build_hamt_from_unique(&pairs, &mut first_heap);
     let second = build_hamt_from_unique(
         &pairs.iter().copied().rev().collect::<Vec<_>>(),
         &mut second_heap,
-    )
-    .unwrap();
+    );
     assert!(exact_eq(first, second));
 
     let mut source = VecHeap::new();
@@ -102,12 +101,12 @@ fn reordered_maps_and_nested_cons_copy() {
         } else {
             Term::small(n).unwrap()
         };
-        list = TermBuilder::new(&mut source).cons(head, list).unwrap();
+        list = TermBuilder::new(&mut source).cons(head, list);
     }
     let mut destination = VecHeap::new();
     let copied = copy_term(list, &mut destination).unwrap();
     assert!(exact_eq(list, copied));
-    assert_eq!(destination.used_words(), size_object(list));
+    similar_asserts::assert_eq!(destination.used_words(), size_object(list));
 }
 
 #[test]

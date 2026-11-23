@@ -143,18 +143,16 @@ pub(crate) fn create_holder<T: arinsal_term::MagicPayload>(
     process: &mut crate::Process,
     holder: T,
     c_size: usize,
-) -> Option<Term> {
+) -> Term {
     let state: MagicBin = MagicBin::with_erts_payload_size_and_refn(
         holder,
         c_size,
         arinsal_sched::unique::next_ref_words(),
     );
-    let mref = {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
-        TermBuilder::new(&mut heap).magic_ref(state).ok()?
-    };
+    let mut heap = ProcessHeapHandle(&mut process.heap);
+    let mref = TermBuilder::new(&mut heap).magic_ref(state);
     process.set_gc_enabled(false);
-    Some(mref)
+    mref
 }
 
 /// `ERTS_BIF_ERROR_TRAPPED1(c_p, reason, bif, arg)` after `erts_set_gc_state(c_p, 1)` of a
@@ -240,21 +238,19 @@ fn iolist_size_accumulate(
     let mut builder = TermBuilder::new(&mut heap);
     let size = u64::try_from(size_in_bytes).map_err(|_| arinsal_term::exc::EXC_SYSTEM_LIMIT)?;
     let accumulated = match state.accumulator {
-        None => builder.int_from_u64(size),
+        None => Ok::<_, arinsal_term::TermError>(builder.int_from_u64(size)),
         Some(acc) if acc.as_small().is_some() => {
             let total = size
                 .checked_add(acc.as_small().map_or(0, |small| small as u64))
                 .ok_or(arinsal_term::exc::EXC_SYSTEM_LIMIT)?;
-            builder.int_from_u64(total)
+            Ok(builder.int_from_u64(total))
         }
         Some(acc) => {
             let guessed = acc.bignum_digit_count().map_or(0, |digits| digits + 2);
             if guessed > IOLIST_SIZE_MAX_BIGNUM_ARITY {
                 return Err(arinsal_term::exc::EXC_SYSTEM_LIMIT);
             }
-            let small = builder
-                .int_from_u64(size)
-                .map_err(|_| arinsal_term::exc::EXC_SYSTEM_LIMIT)?;
+            let small = builder.int_from_u64(size);
             state.accumulator = Some(
                 arinsal_arith::add(acc, small, &mut heap)
                     .map_err(|_| arinsal_term::exc::EXC_SYSTEM_LIMIT)?,
@@ -282,7 +278,6 @@ fn iolist_size_dispatch(
     let error = loop {
         match generic_iolist_size::<8>(&mut state.iolist, process, NO_VEC) {
             IolistAction::Yield => {
-                let arg = state.arg;
                 let mref = match mref {
                     Some(mref) => {
                         let _ = mref.with_magic_payload_mut::<SizeHolder, _>(|holder| {
@@ -290,26 +285,11 @@ fn iolist_size_dispatch(
                         });
                         mref
                     }
-                    None => {
-                        match create_holder(
-                            process,
-                            SizeHolder::new(Some(state)),
-                            ERTS_IOLIST_SIZE_STATE_SIZE,
-                        ) {
-                            Some(mref) => mref,
-                            None => {
-                                return fail(
-                                    c_p,
-                                    reg,
-                                    i,
-                                    process,
-                                    arg,
-                                    arinsal_term::exc::EXC_SYSTEM_LIMIT,
-                                    false,
-                                );
-                            }
-                        }
-                    }
+                    None => create_holder(
+                        process,
+                        SizeHolder::new(Some(state)),
+                        ERTS_IOLIST_SIZE_STATE_SIZE,
+                    ),
                 };
                 return trap_continue(c_p, i, iolist_size_continue_export(), mref);
             }
@@ -552,7 +532,6 @@ fn list_to_bitstring_dispatch(
     mref: Option<Term>,
 ) -> u64 {
     let gc_disabled = mref.is_some();
-    let arg = state.arg;
     match list_to_bitstring_engine(&mut state, process) {
         IolistAction::Ok => {
             if gc_disabled {
@@ -568,22 +547,7 @@ fn list_to_bitstring_dispatch(
                     });
                     mref
                 }
-                None => {
-                    match create_holder(process, L2bHolder::new(Some(state)), ERTS_L2B_STATE_SIZE) {
-                        Some(mref) => mref,
-                        None => {
-                            return fail(
-                                c_p,
-                                reg,
-                                i,
-                                process,
-                                arg,
-                                arinsal_term::exc::EXC_SYSTEM_LIMIT,
-                                false,
-                            );
-                        }
-                    }
-                }
+                None => create_holder(process, L2bHolder::new(Some(state)), ERTS_L2B_STATE_SIZE),
             };
             trap_continue(c_p, i, list_to_bitstring_continue_export(), mref)
         }
@@ -749,26 +713,11 @@ fn iolist_to_iovec_dispatch(
                     });
                     mref
                 }
-                None => {
-                    match create_holder(
-                        process,
-                        VecHolder::new(Some(state)),
-                        ERTS_IOLIST_TO_IOVEC_STATE_SIZE,
-                    ) {
-                        Some(mref) => mref,
-                        None => {
-                            return fail(
-                                c_p,
-                                reg,
-                                i,
-                                process,
-                                arg,
-                                arinsal_term::exc::EXC_SYSTEM_LIMIT,
-                                false,
-                            );
-                        }
-                    }
-                }
+                None => create_holder(
+                    process,
+                    VecHolder::new(Some(state)),
+                    ERTS_IOLIST_TO_IOVEC_STATE_SIZE,
+                ),
             };
             trap_continue(c_p, i, iolist_to_iovec_continue_export(), mref)
         }

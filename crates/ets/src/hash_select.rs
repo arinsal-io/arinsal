@@ -343,7 +343,7 @@ impl Table {
                 if compressed {
                     object.with_term_for_filter(self.options.keypos, |term, size| {
                         if let Some(result) = runner.run_sized(term, dst, size)? {
-                            matches.set(TermBuilder::new(dst).cons(result, matches.get())?);
+                            matches.set(TermBuilder::new(dst).cons(result, matches.get()));
                             held.set(held.get() + 1);
                         }
                         Ok(())
@@ -351,7 +351,7 @@ impl Table {
                 } else {
                     let (term, size) = object.term_uncompressed_with_size();
                     if let Some(result) = runner.run_sized(term, dst, size)? {
-                        matches.set(TermBuilder::new(dst).cons(result, matches.get())?);
+                        matches.set(TermBuilder::new(dst).cons(result, matches.get()));
                         held.set(held.get() + 1);
                     }
                     Ok(())

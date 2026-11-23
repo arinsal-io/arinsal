@@ -57,11 +57,9 @@ struct Reply {
 }
 
 /// The reference term of a reply on the caller's heap.
-pub(crate) fn reference_term(process: &mut Process, reference: u64) -> Result<Term, VmError> {
+pub(crate) fn reference_term(process: &mut Process, reference: u64) -> Term {
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    TermBuilder::new(&mut heap)
-        .local_ref(arinsal_sched::unique::ordinary_ref_words(reference))
-        .map_err(|_| badarg())
+    TermBuilder::new(&mut heap).local_ref(arinsal_sched::unique::ordinary_ref_words(reference))
 }
 
 impl Reply {
@@ -88,11 +86,8 @@ impl Reply {
             return;
         };
         let reference = self.reference;
-        let Ok(reference) = TermBuilder::new(&mut heap)
-            .local_ref(arinsal_sched::unique::ordinary_ref_words(reference))
-        else {
-            return;
-        };
+        let reference = TermBuilder::new(&mut heap)
+            .local_ref(arinsal_sched::unique::ordinary_ref_words(reference));
         let Ok(message) = TermBuilder::new(&mut heap).tuple(&[reference, value]) else {
             return;
         };
@@ -486,7 +481,7 @@ pub(crate) fn control(
             REDS_CONTROL
         }),
     });
-    reference_term(process, reference)
+    Ok(reference_term(process, reference))
 }
 
 /// Port of erts/emulator/beam/io.c:4018 (call_driver_control) with its receive trace,

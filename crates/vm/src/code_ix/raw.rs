@@ -404,6 +404,50 @@ pub(crate) fn code_header_line_table(hdr: usize) -> usize {
     unsafe { (*(hdr as *const BeamCodeHeader)).line_table }
 }
 
+/// `hdr->coverage`, the coverage table owned by the module instance.
+// Port of erts/emulator/beam/erl_bif_coverage.c (hdr->coverage), OTP-29.1.1.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn code_header_coverage(hdr: usize) -> *mut u8 {
+    // SAFETY: `hdr` is the start of a registered module range, as for [`code_header_functions`].
+    unsafe { (*(hdr as *const BeamCodeHeader)).coverage as *mut u8 }
+}
+
+/// `hdr->coverage[index]` for flag coverage.
+// Port of erts/emulator/beam/erl_bif_coverage.c (get_function_coverage, get_line_coverage), OTP-29.1.1.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn code_header_coverage_byte(hdr: usize, index: usize) -> u8 {
+    // SAFETY: the module instance owns the header's coverage allocation, and coverage callers
+    // use an index bounded by `num_functions` or `line_coverage_len` according to its mode.
+    unsafe { *((*(hdr as *const BeamCodeHeader)).coverage as *const u8).add(index) }
+}
+
+/// `((Uint *) hdr->coverage)[index]` for counter coverage.
+// Port of erts/emulator/beam/erl_bif_coverage.c (get_function_coverage, get_line_coverage), OTP-29.1.1.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn code_header_coverage_word(hdr: usize, index: usize) -> u64 {
+    // SAFETY: the module instance owns the aligned coverage allocation, and coverage callers
+    // use an index bounded by `num_functions` or `line_coverage_len` according to its mode.
+    unsafe { *((*(hdr as *const BeamCodeHeader)).coverage as *const u64).add(index) }
+}
+
+/// `hdr->line_coverage_valid[index]`.
+// Port of erts/emulator/beam/erl_bif_coverage.c (get_line_coverage), OTP-29.1.1.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn code_header_line_coverage_valid(hdr: usize, index: usize) -> bool {
+    // SAFETY: the module instance owns this byte table, and callers bound `index` by
+    // `line_coverage_len`.
+    unsafe { *((*(hdr as *const BeamCodeHeader)).line_coverage_valid as *const u8).add(index) != 0 }
+}
+
+/// `hdr->loc_index_to_cover_id[index]`.
+// Port of erts/emulator/beam/erl_bif_coverage.c (get_cover_id_line), OTP-29.1.1.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn code_header_loc_index_to_cover_id(hdr: usize, index: usize) -> u32 {
+    // SAFETY: the module instance owns this table, and callers bound `index` by
+    // `line_coverage_len`.
+    unsafe { *((*(hdr as *const BeamCodeHeader)).loc_index_to_cover_id as *const u32).add(index) }
+}
+
 /// `hdr->on_load`: the `ErtsCodeInfo` of the `-on_load` function, or 0.
 pub(crate) fn code_header_on_load(hdr: usize) -> usize {
     // SAFETY: as for [`code_header_functions`].
@@ -430,6 +474,19 @@ pub(crate) fn line_tab_function_items<'a>(lt: usize, idx: usize) -> (&'a [usize]
             std::slice::from_raw_parts(low, len),
             low.offset_from(first) as usize,
         )
+    }
+}
+
+/// `lt->func_tab[idx] - lt->func_tab[0]`, in `BeamCodeLineItem` counts.
+// Port of erts/emulator/beam/erl_bif_coverage.c (get_function_coverage), OTP-29.1.1.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn line_tab_func_index(lt: usize, idx: usize) -> usize {
+    // SAFETY: `func_tab` has `num_functions + 1` entries, and `idx` is a function index from
+    // that header. Both pointers refer into the same line-table item array.
+    unsafe {
+        let func_tab =
+            (lt as *const u8).add(BEAM_CODE_LINE_TAB_HEADER_BYTES) as *const *const usize;
+        (*func_tab.add(idx)).offset_from(*func_tab) as usize
     }
 }
 

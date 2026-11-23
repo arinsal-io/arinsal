@@ -42,22 +42,16 @@ fn process<'a>(c_p: *mut ProcessHeader) -> Option<&'a mut Process> {
     crate::native_hooks::process_from_header(c_p)
 }
 
-fn integer(process: &mut Process, value: i128) -> Result<Term, VmError> {
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .int_from_i128(value)
-        .map_err(|_| system_limit())
+fn integer(process: &mut Process, value: i128) -> Term {
+    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_i128(value)
 }
 
-fn tuple2(process: &mut Process, a: Term, b: Term) -> Result<Term, VmError> {
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .tuple2(a, b)
-        .map_err(|_| system_limit())
+fn tuple2(process: &mut Process, a: Term, b: Term) -> Term {
+    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).tuple2(a, b)
 }
 
-fn tuple3(process: &mut Process, a: Term, b: Term, c: Term) -> Result<Term, VmError> {
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .tuple3(a, b, c)
-        .map_err(|_| system_limit())
+fn tuple3(process: &mut Process, a: Term, b: Term, c: Term) -> Term {
+    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).tuple3(a, b, c)
 }
 
 fn small(value: i64) -> Result<Term, VmError> {
@@ -66,13 +60,13 @@ fn small(value: i64) -> Result<Term, VmError> {
 
 fn tuple3_i64(process: &mut Process, a: i64, b: i64, c: i64) -> Result<Term, VmError> {
     let (a, b, c) = (small(a)?, small(b)?, small(c)?);
-    tuple3(process, a, b, c)
+    Ok(tuple3(process, a, b, c))
 }
 
 fn datetime(process: &mut Process, value: Calendar) -> Result<Term, VmError> {
     let date = tuple3_i64(process, value.year, value.month, value.day)?;
     let time = tuple3_i64(process, value.hour, value.minute, value.second)?;
-    tuple2(process, date, time)
+    Ok(tuple2(process, date, time))
 }
 
 fn atom_name(term: Term) -> Option<&'static str> {
@@ -108,7 +102,7 @@ fn convert_native(
             * i128::from(arinsal_sched::erl_time_sup::MONOTONIC_TIME_START_EXTERNAL);
     if value < 0 || atom_name(unit) == Some("perf_counter") {
         let native = Term::small(NATIVE as i64).ok_or_else(system_limit)?;
-        let value = integer(process, external_value)?;
+        let value = integer(process, external_value);
         return Err(bif_trap(
             convert_time_unit_export(),
             vec![value, native, unit],
@@ -120,7 +114,7 @@ fn convert_native(
             * i128::from(arinsal_sched::erl_time_sup::MONOTONIC_TIME_START_EXTERNAL)
             * frequency
             / NATIVE;
-        return integer(process, result + offset);
+        return Ok(integer(process, result + offset));
     }
     let Some(frequency) = positive_integer(unit) else {
         return Err(badarg());
@@ -136,11 +130,11 @@ fn convert_native(
             * i128::from(arinsal_sched::erl_time_sup::MONOTONIC_TIME_START_EXTERNAL)
             * frequency
             / NATIVE;
-        return integer(process, result + offset);
+        return Ok(integer(process, result + offset));
     }
     // trap_to_erlang_code: `val + muloff*ERTS_MONOTONIC_OFFSET_NATIVE`.
     let native = Term::small(NATIVE as i64).ok_or_else(system_limit)?;
-    let value = integer(process, external_value)?;
+    let value = integer(process, external_value);
     Err(bif_trap(
         convert_time_unit_export(),
         vec![value, native, unit],
@@ -193,7 +187,7 @@ pub(crate) extern "C" fn monotonic_time_0(c_p: *mut ProcessHeader, _reg: *mut u6
     {
         return crate::native_hooks::raw(term);
     }
-    bif_ret(c_p, i, integer(process, value))
+    bif_ret(c_p, i, Ok(integer(process, value)))
 }
 
 /// `erlang:monotonic_time/1`.
@@ -210,7 +204,10 @@ pub(crate) extern "C" fn monotonic_time_1(c_p: *mut ProcessHeader, reg: *mut u64
 // Port of erts/emulator/beam/erl_time_sup.c (system_time_0), OTP-29.1.1.
 pub(crate) extern "C" fn system_time_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
     call(c_p, i, |process| {
-        integer(process, raw_monotonic_nanos() + raw_time_offset_nanos()?)
+        Ok(integer(
+            process,
+            raw_monotonic_nanos() + raw_time_offset_nanos()?,
+        ))
     })
 }
 
@@ -227,7 +224,7 @@ pub(crate) extern "C" fn system_time_1(c_p: *mut ProcessHeader, reg: *mut u64, i
 /// `os:system_time/0`.
 // Port of erts/emulator/beam/erl_time_sup.c (os_system_time_0), OTP-29.1.1.
 pub(crate) extern "C" fn os_system_time_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
-    call(c_p, i, |process| integer(process, system_nanos()))
+    call(c_p, i, |process| Ok(integer(process, system_nanos())))
 }
 
 /// `os:system_time/1`.
@@ -243,10 +240,10 @@ pub(crate) extern "C" fn os_system_time_1(c_p: *mut ProcessHeader, reg: *mut u64
 // Port of erts/emulator/beam/erl_time_sup.c (os_perf_counter_0), OTP-29.1.1.
 pub(crate) extern "C" fn os_perf_counter_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
     call(c_p, i, |process| {
-        integer(
+        Ok(integer(
             process,
             i128::from(arinsal_sched::sys_time::erts_sys_perf_counter()),
-        )
+        ))
     })
 }
 
@@ -264,10 +261,10 @@ pub(crate) extern "C" fn perf_counter_unit_0(
     i: u64,
 ) -> u64 {
     call(c_p, i, |process| {
-        integer(
+        Ok(integer(
             process,
             i128::from(arinsal_sched::sys_time::erts_sys_perf_counter_unit()),
-        )
+        ))
     })
 }
 
@@ -277,7 +274,7 @@ pub(crate) extern "C" fn time_offset_0(c_p: *mut ProcessHeader, _reg: *mut u64, 
     call(c_p, i, |process| {
         let offset = raw_time_offset_nanos()?
             - i128::from(arinsal_sched::erl_time_sup::MONOTONIC_TIME_START_EXTERNAL);
-        integer(process, offset)
+        Ok(integer(process, offset))
     })
 }
 
@@ -611,10 +608,10 @@ pub(crate) extern "C" fn universaltime_to_posixtime_1(
 ) -> u64 {
     let [calendar] = bif_args::<1>(reg);
     call(c_p, i, |process| {
-        integer(
+        Ok(integer(
             process,
             i128::from(univ_to_seconds(parse_datetime(calendar)?)?),
-        )
+        ))
     })
 }
 

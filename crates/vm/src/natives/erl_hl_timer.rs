@@ -170,7 +170,7 @@ fn bif_timer(
     let runtime = process.runtime.ok_or_else(badarg)?;
     // erts_sched_make_ref_in_buffer(esdp, hp): the reference names the caller's scheduler.
     let id = process.next_ref();
-    let reference = reference(process, id)?;
+    let reference = reference(process, id);
     // The timeout tuple is the timer's queued message, so expiry enqueues it as it is.
     let message = if wrap {
         process.tuple(&[Term::atom(atoms::TIMEOUT), reference, message])?
@@ -390,7 +390,7 @@ fn await_timer_access(
         },
         _ => return Err(badarg()),
     };
-    let rref = reference(process, id)?;
+    let rref = reference(process, id);
     *guard = TimerAccess::Awaiting { target: me, reply };
     drop(guard);
     Err(VmError::TrapExport(crate::ExportTrap::new(

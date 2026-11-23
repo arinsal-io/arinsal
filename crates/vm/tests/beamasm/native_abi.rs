@@ -1,11 +1,11 @@
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::{EncodeOptions, OwnedTerm, decode, encode};
+use arinsal_term::Term;
 #[cfg(target_arch = "aarch64")]
-use arinsal_term::{Term, TermBuilder};
+use arinsal_term::TermBuilder;
 #[cfg(target_arch = "aarch64")]
 use arinsal_vm::Process;
 use similar_asserts::assert_eq;
-#[cfg(target_arch = "aarch64")]
 use std::process::Command;
 use std::sync::Mutex;
 
@@ -413,7 +413,6 @@ fn native_tail_fun_returns_preserve_recursive_y_frames() {
 }
 
 #[test]
-#[cfg(target_arch = "aarch64")]
 fn forced_jit_gc_large_append_keeps_native_stack() {
     const CHILD: &str = "ARINSAL_FORCED_JIT_GC_APPEND_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -433,7 +432,25 @@ fn forced_jit_gc_large_append_keeps_native_stack() {
 
     let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
     let source = r#"-module(beamasm_gc_append_vm_test).
-        -export([run/2]).
+        -export([run_traced/2]).
+        run_traced(N, Size) ->
+            Pid = self(),
+            Tracer = spawn(fun() -> observe_gc(Pid) end),
+            1 = erlang:trace(Pid, true, [garbage_collection, {tracer, Tracer}]),
+            Value = run(N, Size),
+            1 = erlang:trace(Pid, false, [garbage_collection]),
+            Tracer ! {done, Pid},
+            receive {collected, Tracer, Collected} -> {Value, Collected} end.
+        observe_gc(Pid) ->
+            receive {done, Pid} -> ok end,
+            Ref = erlang:trace_delivered(Pid),
+            Pid ! {collected, self(), collected(Pid, Ref, false)}.
+        collected(Pid, Ref, Collected) ->
+            receive
+                {trace, Pid, Tag, _} when Tag =:= gc_minor_end; Tag =:= gc_major_end ->
+                    collected(Pid, Ref, true);
+                {trace_delivered, Pid, Ref} -> Collected
+            end.
         run(N, Size) -> repeat(N, lists:seq(1, Size), [], []).
         repeat(0, _Base, _Tail, Acc) -> length(Acc);
         repeat(N, Base, Tail, Acc) ->
@@ -444,22 +461,30 @@ fn forced_jit_gc_large_append_keeps_native_stack() {
         .unwrap();
     reference.load("beamasm_gc_append_vm_test", &beam).unwrap();
     let arguments = [OwnedTerm::Int(500), OwnedTerm::Int(256)];
-    let expected = reference.call("beamasm_gc_append_vm_test", "run", &arguments);
+    let expected = reference.call("beamasm_gc_append_vm_test", "run_traced", &arguments);
+    assert_eq!(
+        expected,
+        CallResult::Ok(OwnedTerm::Tuple(vec![
+            OwnedTerm::Int(500),
+            OwnedTerm::Atom("true".into()),
+        ])),
+        "the OTP workload must collect"
+    );
 
     let mut vm = crate::common::node();
     vm.load_bytes(&beam).unwrap();
     let actual = vm
         .eval_scheduled(
             "beamasm_gc_append_vm_test",
-            "run",
+            "run_traced",
             &[Term::small(500).unwrap(), Term::small(256).unwrap()],
             1,
         )
         .unwrap();
     let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
-    assert_eq!(expected, CallResult::Ok(canonical));
-    assert!(
-        actual.stats.gc.collections > 0,
+    assert_eq!(
+        CallResult::Ok(canonical),
+        expected,
         "test must collect during native calls"
     );
 }

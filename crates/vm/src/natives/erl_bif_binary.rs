@@ -1035,13 +1035,11 @@ fn compile_pattern_result<H: HeapAlloc + ?Sized>(
     let compiled = compile_search_pattern(arg)?;
     let orig_size = arinsal_term::MAGIC_BIN_DATA_OFFSET + compiled.erts_payload_size();
     let tag = Term::atom(global_atoms().intern(compiled.tag()).expect("atom"));
-    let reference = TermBuilder::new(heap)
-        .magic_ref(MagicBin::with_orig_size_and_refn(
-            compiled,
-            orig_size,
-            arinsal_sched::unique::next_ref_words(),
-        ))
-        .map_err(|_| TermError::SystemLimit)?;
+    let reference = TermBuilder::new(heap).magic_ref(MagicBin::with_orig_size_and_refn(
+        compiled,
+        orig_size,
+        arinsal_sched::unique::next_ref_words(),
+    ));
     TermBuilder::new(heap)
         .tuple(&[tag, reference])
         .map_err(|_| TermError::SystemLimit)
@@ -1223,8 +1221,7 @@ impl BinarySearchWalk {
             } else {
                 size * (3 + 2)
             };
-            let factory =
-                HeapFactory::proc_prealloc_init(heap, words).map_err(|_| TermError::SystemLimit)?;
+            let factory = HeapFactory::proc_prealloc_init(heap, words);
             self.result = Some(GlobalResult {
                 factory,
                 epos_elen: Vec::with_capacity(if split { 0 } else { size }),
@@ -1278,8 +1275,8 @@ impl BinarySearchWalk {
                 }
                 let (position, length) = walk.match_at(i).expect("recorded match");
                 let mut builder = TermBuilder::new(&mut *heap);
-                let epos = builder.int_from_i128(position as i128).map_err(limit)?;
-                let elen = builder.int_from_i128(length as i128).map_err(limit)?;
+                let epos = builder.int_from_i128(position as i128);
+                let elen = builder.int_from_i128(length as i128);
                 state.epos_elen.push((epos, elen));
                 i += 1;
             }
@@ -1299,7 +1296,7 @@ impl BinarySearchWalk {
             let mut builder = TermBuilder::new(&mut block);
             let built = builder
                 .tuple(&[epos, elen])
-                .and_then(|tuple| builder.cons(tuple, state.term));
+                .map(|tuple| builder.cons(tuple, state.term));
             match built {
                 Ok(term) => state.term = term,
                 Err(error) => {
@@ -1343,7 +1340,7 @@ impl BinarySearchWalk {
                 let mut builder = TermBuilder::new(&mut block);
                 let built = builder
                     .sub_binary_bif(self.subject, start * 8, piece_len * 8)
-                    .and_then(|piece| builder.cons(piece, state.term));
+                    .map(|piece| builder.cons(piece, state.term));
                 match built {
                     Ok(term) => state.term = term,
                     Err(error) => {
@@ -1362,7 +1359,7 @@ impl BinarySearchWalk {
                 let mut builder = TermBuilder::new(&mut block);
                 let built = builder
                     .sub_binary_bif(self.subject, 0, state.end_pos * 8)
-                    .and_then(|piece| builder.cons(piece, state.term));
+                    .map(|piece| builder.cons(piece, state.term));
                 result = match built {
                     Ok(term) => Ok(Some(term)),
                     Err(error) => Err(limit(error)),
@@ -1395,7 +1392,7 @@ impl BinarySearchWalk {
                     if (self.split_trim || self.split_trim_all) && self.walk.len() == 0 {
                         return Ok(Term::NIL);
                     }
-                    return builder.cons(self.subject, Term::NIL).map_err(limit);
+                    return Ok(builder.cons(self.subject, Term::NIL));
                 }
                 let (position, length) = self.walk.match_at(0).expect("recorded match");
                 let end = position + length;
@@ -1406,7 +1403,7 @@ impl BinarySearchWalk {
                     let first = builder
                         .sub_binary_bif(self.subject, 0, position * 8)
                         .map_err(limit)?;
-                    return builder.cons(first, Term::NIL).map_err(limit);
+                    return Ok(builder.cons(first, Term::NIL));
                 }
                 let first = if self.split_trim_all && position == 0 {
                     None
@@ -1420,9 +1417,9 @@ impl BinarySearchWalk {
                 let rest = builder
                     .sub_binary_bif(self.subject, end * 8, (self.walk.len() - end) * 8)
                     .map_err(limit)?;
-                let mut ret = builder.cons(rest, Term::NIL).map_err(limit)?;
+                let mut ret = builder.cons(rest, Term::NIL);
                 if let Some(first) = first {
-                    ret = builder.cons(first, ret).map_err(limit)?;
+                    ret = builder.cons(first, ret);
                 }
                 Ok(ret)
             }
@@ -1455,12 +1452,8 @@ fn match_result<H: HeapAlloc + ?Sized>(
     length: usize,
 ) -> Result<Term, TermError> {
     let mut builder = TermBuilder::new(heap);
-    let position = builder
-        .int_from_i128(position as i128)
-        .map_err(|_| TermError::SystemLimit)?;
-    let length = builder
-        .int_from_i128(length as i128)
-        .map_err(|_| TermError::SystemLimit)?;
+    let position = builder.int_from_i128(position as i128);
+    let length = builder.int_from_i128(length as i128);
     builder
         .tuple(&[position, length])
         .map_err(|_| TermError::SystemLimit)
@@ -1578,15 +1571,10 @@ fn binary_find(
             ERTS_BINARY_FIND_CONTEXT_SIZE,
             arinsal_sched::unique::next_ref_words(),
         );
-        let refs = {
+        let (mref, pat_term) = {
             let mut heap = ProcessHeapHandle(&mut process.heap);
             let mut builder = TermBuilder::new(&mut heap);
-            builder
-                .magic_ref(bin)
-                .and_then(|mref| builder.magic_ref(pat_bin).map(|pat| (mref, pat)))
-        };
-        let Ok((mref, pat_term)) = refs else {
-            return bif_system_limit(c_p);
+            (builder.magic_ref(bin), builder.magic_ref(pat_bin))
         };
         process.set_gc_enabled(false);
         process.heap.abi.fcalls = 0;
@@ -1760,10 +1748,7 @@ pub(crate) extern "C" fn binary_referenced_byte_size_1(
     let size = view.referenced_byte_size();
     let value =
         TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_u64(size as u64);
-    match value {
-        Ok(value) => crate::native_hooks::raw(value),
-        Err(_) => bif_system_limit(c_p),
-    }
+    crate::native_hooks::raw(value)
 }
 
 /// `COMMON_LOOP_FACTOR`.
@@ -1828,8 +1813,8 @@ fn continue_longest_common(
             let mut handle = ProcessHeapHandle(&mut process.heap);
             let mut builder = TermBuilder::new(&mut handle);
             let index = Term::small(binary_index as i64).expect("a small index");
-            let size = builder.int_from_u64(smallest_size as u64).expect("HAlloc");
-            let pos = builder.int_from_u64(position as u64).expect("HAlloc");
+            let size = builder.int_from_u64(smallest_size as u64);
+            let pos = builder.int_from_u64(position as u64);
             let export = if suffix {
                 binary_longest_suffix_trap_export()
             } else {
@@ -2208,9 +2193,8 @@ fn do_binary_copy(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, arity: usize) 
     if copied < target_bits {
         // `ERTS_BIF_YIELD3(binary_copy_trap_export, bin, result, copied_bits)`.
         crate::bif_traps::vbump_all_reds(process);
-        let copied_term = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-            .int_from_u64(copied as u64)
-            .expect("HAlloc");
+        let copied_term =
+            TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_u64(copied as u64);
         let trap = bif_trap(binary_copy_trap_export(), vec![bin, result, copied_term]);
         return bif_ret(c_p, i, Err(trap));
     }
@@ -2266,9 +2250,8 @@ pub(crate) extern "C" fn binary_copy_trap(c_p: *mut ProcessHeader, reg: *mut u64
         return crate::native_hooks::raw(result);
     }
     crate::bif_traps::vbump_all_reds(process);
-    let copied_term = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .int_from_u64(copied as u64)
-        .expect("HAlloc");
+    let copied_term =
+        TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_u64(copied as u64);
     let trap = bif_trap(binary_copy_trap_export(), vec![bin, result, copied_term]);
     bif_ret(c_p, i, Err(trap))
 }

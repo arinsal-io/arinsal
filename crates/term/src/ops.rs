@@ -2868,7 +2868,7 @@ mod hashmap_oracle_tests {
 
         let mut heap = VecHeap::new();
         let mut builder = TermBuilder::new(&mut heap);
-        let float_one = builder.float(1.0).unwrap();
+        let float_one = builder.float(1.0);
         let mut pairs = vec![
             (Term::small(1).unwrap(), Term::small(17).unwrap()),
             (float_one, Term::small(19).unwrap()),
@@ -2878,7 +2878,7 @@ mod hashmap_oracle_tests {
             let n = key_index as i64;
             let key = match key_index % 6 {
                 0 => Term::small(n + 100_000).unwrap(),
-                1 => builder.float(n as f64 + 0.5).unwrap(),
+                1 => builder.float(n as f64 + 0.5),
                 2 => builder.tuple(&[Term::small(n).unwrap()]).unwrap(),
                 3 => builder.list_from_iter([Term::small(n).unwrap()]).unwrap(),
                 4 => builder.binary(&(key_index as u32).to_be_bytes()).unwrap(),
@@ -2894,7 +2894,7 @@ mod hashmap_oracle_tests {
             .into_iter()
             .filter(|(key, _)| !crate::exact_eq(*key, float_one))
             .collect::<Vec<_>>();
-        key_pairs.push((builder.float(2.0).unwrap(), Term::small(4).unwrap()));
+        key_pairs.push((builder.float(2.0), Term::small(4).unwrap()));
         let changed_key = builder.flatmap_from_pairs(&key_pairs).unwrap();
         assert!(map.is_hashmap() && changed_value.is_hashmap() && changed_key.is_hashmap());
 

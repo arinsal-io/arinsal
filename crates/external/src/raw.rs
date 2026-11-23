@@ -17,6 +17,8 @@ pub(crate) fn initialize_ttb_storage(
     node_source: Option<fn() -> (arinsal_term::Atom, u32)>,
 ) -> &mut super::TtbContextStorage {
     let storage = storage.as_mut_ptr();
+    // Compression makes TTBSize use the binary path even for term_to_iovec.
+    let iovec = iovec && opts.compressed.unwrap_or(0) == 0;
     // SAFETY: `storage` points to uninitialized, aligned storage for TtbContextStorage. Every
     // field, including the embedded TtbContext, is initialized once before the returned borrow.
     unsafe {
@@ -32,7 +34,6 @@ pub(crate) fn initialize_ttb_storage(
         } else {
             super::TtbState::Size
         });
-        std::ptr::addr_of_mut!((*context).alive).write(true);
         std::ptr::addr_of_mut!((*context).opts).write(opts);
         std::ptr::addr_of_mut!((*context).size).write(super::TtbSizeContext {
             work: arinsal_term::raw::SavedWordStack::new(),
@@ -48,7 +49,6 @@ pub(crate) fn initialize_ttb_storage(
             direct_started: false,
             free_first: true,
         });
-        std::ptr::addr_of_mut!((*context).compress).write(super::TtbCompressContext::default());
         std::ptr::addr_of_mut!((*context).iovec).write(iovec);
         std::ptr::addr_of_mut!((*context).cold).write(None);
         std::ptr::addr_of_mut!((*context).record_splits).write(iovec);

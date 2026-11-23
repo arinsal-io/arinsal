@@ -98,7 +98,7 @@ pub fn copy_ets_element<H: HeapAlloc + ?Sized>(
     if root.is_immed() || size == 0 {
         return Ok(root);
     }
-    let base = dst.alloc(size).ok_or(TermError::HeapFull)?;
+    let base = dst.alloc_halloc(size);
     copy_struct_into(root, base, size, dst, None, true)
 }
 
@@ -178,7 +178,7 @@ pub fn copy_shallow<H: HeapAlloc + ?Sized>(
     block: &[u64],
     dst: &mut H,
 ) -> Result<Term, TermError> {
-    let base = dst.alloc(block.len()).ok_or(TermError::HeapFull)?;
+    let base = dst.alloc_halloc(block.len());
     crate::raw::copy_shallow(root, block, base, dst)
 }
 
@@ -187,10 +187,7 @@ pub fn copy_shallow<H: HeapAlloc + ?Sized>(
 /// the tuple's arity plus one words.
 // Port of erts/emulator/beam/copy.c (copy_struct_x, the const-tuple case: a tuple with only
 // immediate elements needs no scan), OTP-29.1.1.
-pub fn copy_flat_tuple<H: HeapAlloc + ?Sized>(
-    root: Term,
-    dst: &mut H,
-) -> Option<Result<Term, TermError>> {
+pub fn copy_flat_tuple<H: HeapAlloc + ?Sized>(root: Term, dst: &mut H) -> Option<Term> {
     // SAFETY: the caller holds `root`'s heap live for this call, like every `Term` accessor.
     let tuple = unsafe { root.tuple_ref() }?;
     let elements = tuple.elements;
@@ -198,14 +195,12 @@ pub fn copy_flat_tuple<H: HeapAlloc + ?Sized>(
         return None;
     }
     let words = elements.len() + 1;
-    let Some(base) = dst.alloc(words) else {
-        return Some(Err(TermError::HeapFull));
-    };
+    let base = dst.alloc_halloc(words);
     // SAFETY: `alloc` returned `words` writable words that do not alias the source tuple.
     let out = unsafe { std::slice::from_raw_parts_mut(base, words) };
     out[0] = ((elements.len() as u64) << 6) | ARITY;
     out[1..].copy_from_slice(elements);
-    Some(Ok(Term::from_ptr(base, 2)))
+    Some(Term::from_ptr(base, 2))
 }
 
 /// Copy a term, keeping references to literals outside the collector's purge area.
@@ -310,7 +305,7 @@ fn copy_struct_x<H: HeapAlloc + ?Sized>(
     if root.is_immed() || size == 0 {
         return Ok(root);
     }
-    let base = dst.alloc(size).ok_or(TermError::HeapFull)?;
+    let base = dst.alloc_halloc(size);
     copy_struct_into(root, base, size, dst, litopt, false)
 }
 
@@ -758,7 +753,7 @@ fn copy_term_body<H: HeapAlloc + ?Sized>(
             .copied()
             .unwrap_or(root));
     }
-    let base = dst.alloc(size).ok_or(TermError::HeapFull)?;
+    let base = dst.alloc_halloc(size);
     let mut hp = base;
     let mut hbot = base.wrapping_add(size);
     let mut hscan = base;
@@ -1099,9 +1094,7 @@ mod flat_tuple_tests {
             .tuple(&[Term::small(1).unwrap(), Term::NIL])
             .unwrap();
         let mut dst = VecHeap::new();
-        let copy = copy_flat_tuple(flat, &mut dst)
-            .expect("a flat tuple")
-            .unwrap();
+        let copy = copy_flat_tuple(flat, &mut dst).expect("a flat tuple");
         assert_ne!(copy.0, flat.0);
         assert_eq!(
             crate::to_owned(copy).unwrap(),
@@ -1131,9 +1124,7 @@ mod ets_element_tests {
         let tail = TermBuilder::new(&mut source)
             .tuple(&[Term::small(2).unwrap()])
             .unwrap();
-        let root = TermBuilder::new(&mut source)
-            .cons(Term::small(1).unwrap(), tail)
-            .unwrap();
+        let root = TermBuilder::new(&mut source).cons(Term::small(1).unwrap(), tail);
         let size = crate::size_object(root);
 
         let mut destination = VecHeap::new();
@@ -1151,9 +1142,7 @@ mod ets_element_tests {
     #[test]
     fn immediate_tail_uses_only_the_reserved_cons_cell() {
         let mut source = VecHeap::new();
-        let root = TermBuilder::new(&mut source)
-            .cons(Term::small(1).unwrap(), Term::NIL)
-            .unwrap();
+        let root = TermBuilder::new(&mut source).cons(Term::small(1).unwrap(), Term::NIL);
         let mut destination = VecHeap::new();
         let first = destination.alloc(1).unwrap();
         let expected = (first.wrapping_add(1) as u64) | 1;

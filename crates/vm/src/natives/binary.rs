@@ -334,10 +334,8 @@ fn binary_to_list(
         size,
         bitoffs,
     };
-    match create_trap_state(process, sp, ERTS_B2L_STATE_SIZE) {
-        Ok(mref) => binary_to_list_chunk(c_p, i, process, mref, reds_left, false),
-        Err(error) => bif_ret(c_p, i, Err(error)),
-    }
+    let mref = create_trap_state(process, sp, ERTS_B2L_STATE_SIZE);
+    binary_to_list_chunk(c_p, i, process, mref, reds_left, false)
 }
 
 /// `erts_internal:binary_to_list_continue/1`.

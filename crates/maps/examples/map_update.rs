@@ -20,7 +20,7 @@ fn main() {
     assert!(size > 0 && iterations > 0);
     let mut heap = VecHeap::new();
     let initial: Vec<_> = (0..size).map(|i| (small(i), small(i))).collect();
-    let mut map = from_pairs(&initial, &mut heap).unwrap();
+    let mut map = from_pairs(&initial, &mut heap);
     let start = Instant::now();
     for i in 0..iterations {
         map = put(map, small(i % size), small(i + 1), &mut heap).unwrap();

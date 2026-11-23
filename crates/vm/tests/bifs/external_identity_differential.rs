@@ -2,7 +2,6 @@
 //! term order, equality, phash/phash2, node/1, the ETF round trip, nodes(known) and the node
 //! table entries the identities keep alive.
 use arinsal_difftest::{CallResult, RefErl};
-use similar_asserts::assert_eq;
 
 const MODULE: &str = "external_identity_differential";
 const SOURCE: &str = r#"
@@ -58,7 +57,7 @@ fn external_identities_match_otp() {
         Ok(result) => CallResult::Ok(result.term),
         Err(error) => CallResult::TransportError(error.to_string()),
     };
-    assert_eq!(actual, expected);
+    similar_asserts::assert_eq!(actual, expected);
 }
 
 #[test]
@@ -69,16 +68,18 @@ fn node_table_keeps_one_entry_while_identities_live() {
         .unwrap();
     let mut heap = arinsal_term::ProcessHeap::with_words(64);
     let node = arinsal_term::Node::new(name, 3);
-    let pid = arinsal_term::TermBuilder::new(&mut heap)
-        .external_pid(arinsal_term::Node::new(name, 3), 1, 0)
-        .unwrap();
-    assert_eq!(node.refc(), 2);
+    let pid = arinsal_term::TermBuilder::new(&mut heap).external_pid(
+        arinsal_term::Node::new(name, 3),
+        1,
+        0,
+    );
+    similar_asserts::assert_eq!(node.refc(), 2);
     let mut copy_heap = arinsal_term::ProcessHeap::with_words(64);
     let _copy = arinsal_term::copy_term(pid, &mut copy_heap).unwrap();
-    assert_eq!(node.refc(), 3);
+    similar_asserts::assert_eq!(node.refc(), 3);
     drop(copy_heap);
     drop(heap);
-    assert_eq!(node.refc(), 1);
+    similar_asserts::assert_eq!(node.refc(), 1);
     drop(node);
     assert!(!arinsal_term::node_table_entries().contains(&(name, 3)));
 }

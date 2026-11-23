@@ -900,22 +900,16 @@ pub(crate) extern "C" fn persistent_term_info_0(
 fn persistent_term_info(process: &mut Process) -> Result<Term, VmError> {
     let (count, memory) = process.persistent_terms().info();
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    (|| {
-        let count = TermBuilder::new(&mut heap)
-            .int_from_i128(count as i128)
-            .map_err(|_| persistent_system_limit())?;
-        let memory = TermBuilder::new(&mut heap)
-            .int_from_i128(memory as i128)
-            .map_err(|_| persistent_system_limit())?;
-        arinsal_maps::from_list(
-            &[
-                (crate::atom_cache::put("count"), count),
-                (crate::atom_cache::put("memory"), memory),
-            ],
-            &mut heap,
-        )
-        .map_err(|_| persistent_system_limit())
-    })()
+    let count = TermBuilder::new(&mut heap).int_from_i128(count as i128);
+    let memory = TermBuilder::new(&mut heap).int_from_i128(memory as i128);
+    arinsal_maps::from_list(
+        &[
+            (crate::atom_cache::put("count"), count),
+            (crate::atom_cache::put("memory"), memory),
+        ],
+        &mut heap,
+    )
+    .map_err(|_| persistent_system_limit())
 }
 
 /// `erts_internal:erase_persistent_terms/0`.
@@ -1048,11 +1042,7 @@ fn get_all_step(process: &mut Process) -> Result<Term, VmError> {
                         arinsal_term::atoms::SYSTEM_LIMIT,
                     )))
                 })?;
-            TermBuilder::new(&mut heap).cons(pair, tail).map_err(|_| {
-                VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-                    arinsal_term::atoms::SYSTEM_LIMIT,
-                )))
-            })
+            Ok(TermBuilder::new(&mut heap).cons(pair, tail))
         })();
         match result {
             Ok(list) => {
@@ -1447,7 +1437,7 @@ pub(crate) fn system_info_process_item(
                 "fullsweep_after",
                 u64::from(defaults.max_gen_gcs()),
             )?;
-            cons_list(process, &[max_heap, bin_vheap, heap, sweep])
+            Ok(cons_list(process, &[max_heap, bin_vheap, heap, sweep]))
         })()),
         Some("fullsweep_after") => {
             let value = gc_defaults(process.runtime()).max_gen_gcs();
@@ -2733,7 +2723,7 @@ fn dist_ctrl_info(process: &mut Process) -> Result<Term, VmError> {
             tuple(process, &[node, cid])
         })
         .collect::<Result<Vec<_>, _>>()?;
-    cons_list(process, &entries)
+    Ok(cons_list(process, &entries))
 }
 
 fn owned_system_info(
@@ -2957,7 +2947,7 @@ pub(crate) fn memory_areas(process: &mut Process) -> Result<Term, VmError> {
         }
         entries.push(tuple(process, &fields)?);
     }
-    cons_list(process, &entries)
+    Ok(cons_list(process, &entries))
 }
 
 fn atom_term(name: &str) -> Term {
@@ -3944,7 +3934,7 @@ fn erts_sched_wall_time_request(
     }
 
     let reference_id = process.next_ref();
-    let reference = crate::signals::reference(process, reference_id)?;
+    let reference = crate::signals::reference(process, reference_id);
     let owned_reference = arinsal_term::to_owned(reference)
         .map_err(|_| crate::natives::erl_process::system_limit())?;
     let request = Arc::new(ErtsSchedWallTimeReq {
@@ -4209,14 +4199,11 @@ fn multi_scheduling_blockers(process: &mut Process, normal: bool) -> Result<Term
         if max_entries == 0 {
             return Ok(Term::NIL);
         }
-        let mut reservation =
-            HeapReservation::new(&mut process.heap, 2 * max_entries).map_err(|_| badarg())?;
+        let mut reservation = HeapReservation::new(&mut process.heap, 2 * max_entries);
         let mut list = Term::NIL;
         for pid in pids {
             let pid = pid.to_term().ok_or_else(badarg)?;
-            list = TermBuilder::new(&mut reservation)
-                .cons(pid, list)
-                .map_err(|_| badarg())?;
+            list = TermBuilder::new(&mut reservation).cons(pid, list);
         }
         Ok(list)
     })
@@ -4670,7 +4657,7 @@ fn scheduling_statistics_term(process: &mut Process, total: bool) -> Result<Term
             &[crate::atom_cache::put(name), executed, migrated],
         )?);
     }
-    cons_list(process, &rows)
+    Ok(cons_list(process, &rows))
 }
 
 fn max_heap_flag(process: &mut Process, value: Term) -> Result<Term, VmError> {
@@ -5311,9 +5298,9 @@ fn check_io_info(process: &mut Process) -> Result<Term, VmError> {
             .iter()
             .map(|(key, value)| tuple(process, &[crate::atom_cache::put(key), *value]))
             .collect::<Result<Vec<_>, _>>()?;
-        sets.push(cons_list(process, &properties)?);
+        sets.push(cons_list(process, &properties));
     }
-    cons_list(process, &sets)
+    Ok(cons_list(process, &sets))
 }
 
 pub(crate) fn atom_name(term: Term) -> Option<&'static str> {
@@ -5327,9 +5314,7 @@ pub(crate) fn non_neg(process: &mut Process, value: u64) -> Result<Term, VmError
         return Ok(term);
     }
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    TermBuilder::new(&mut heap)
-        .int_from_u64(value)
-        .map_err(|_| badarg())
+    Ok(TermBuilder::new(&mut heap).int_from_u64(value))
 }
 
 fn pair(process: &mut Process, a: u64, b: u64) -> Result<Term, VmError> {
@@ -5357,15 +5342,13 @@ fn tuple(process: &mut Process, terms: &[Term]) -> Result<Term, VmError> {
         .map_err(|_| badarg())
 }
 
-fn cons_list(process: &mut Process, terms: &[Term]) -> Result<Term, VmError> {
+fn cons_list(process: &mut Process, terms: &[Term]) -> Term {
     let mut list = Term::NIL;
     for term in terms.iter().rev() {
         let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-        list = TermBuilder::new(&mut heap)
-            .cons(*term, list)
-            .map_err(|_| badarg())?;
+        list = TermBuilder::new(&mut heap).cons(*term, list);
     }
-    Ok(list)
+    list
 }
 
 fn int_list(process: &mut Process, values: &[u64]) -> Result<Term, VmError> {
@@ -5373,7 +5356,7 @@ fn int_list(process: &mut Process, values: &[u64]) -> Result<Term, VmError> {
     for value in values {
         terms.push(non_neg(process, *value)?);
     }
-    cons_list(process, &terms)
+    Ok(cons_list(process, &terms))
 }
 
 fn int_tuple(process: &mut Process, values: &[u64]) -> Result<Term, VmError> {

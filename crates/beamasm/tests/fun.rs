@@ -349,7 +349,7 @@ fn native_i_call_fun2_exported_fun_m_f_1() {
         target,
         target,
     ));
-    let export_term = builder.export_fun(entry).unwrap();
+    let export_term = builder.export_fun(entry);
     let export_bits = arinsal_beamasm::rt::term_bits(export_term);
 
     let mut header = ProcessHeader {

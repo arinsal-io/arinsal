@@ -239,20 +239,14 @@ pub(crate) struct CompiledVersion {
     lambda_entries: Vec<Arc<arinsal_term::FunEntry>>,
     /// `ErtsCodeInfo` address of each function, keyed by name and arity.
     code_infos: HashMap<(arinsal_term::Atom, u8), usize>,
-    /// Addresses of the line-breakpoint trampolines by source line.
-    line_breakpoints: Vec<(u32, usize)>,
     literal_heap: Mutex<Option<Arc<VecHeap>>>,
     _module_literals: arinsal_loader::LiteralArea,
     /// `inst_p->code_hdr`: executable address of the module's `BeamCodeHeader`.
     code_hdr: usize,
     /// The coverage tables the code header points at (`hdr->coverage`).
-    _coverage: Option<Box<[u64]>>,
-    _line_coverage_valid: Option<Vec<u8>>,
-    _loc_index_to_cover_id: Option<Vec<u32>>,
-    /// `stp->func_line`: first line-instruction index of each function.
-    func_line: Vec<u32>,
-    /// `loc_tab` of `finish_line_table`: `MAKE_LOCATION` of each line instruction.
-    line_loc_tab: Vec<u32>,
+    _coverage_owner: Option<Box<[u64]>>,
+    _line_coverage_valid_owner: Option<Vec<u8>>,
+    _loc_index_to_cover_id_owner: Option<Vec<u32>>,
 }
 
 fn compiled_versions() -> &'static RwLock<Vec<Weak<CompiledVersion>>> {
@@ -333,20 +327,34 @@ impl CompiledVersion {
     /// Reads the patched branch byte as `erts_is_line_breakpoint_code` does.
     // Port of erts/emulator/beam/beam_bp.c (erts_is_line_breakpoint_code), OTP-29.1.1.
     pub(crate) fn line_breakpoint_enabled(&self, line: u32) -> bool {
-        self.line_breakpoints
-            .iter()
-            .find(|(site_line, _)| *site_line == line)
-            .is_some_and(|(_, address)| self.read_byte(*address + 1) == 0x01)
+        let mut index = 0;
+        while let Some(address) =
+            crate::beam_ranges::erts_find_next_code_for_line(self.code_hdr, line, &mut index)
+        {
+            if self.is_line_breakpoint_site(address) {
+                return self.read_byte(address + 1) == 0x01;
+            }
+        }
+        false
     }
 
     /// Reads and patches each code site, as `line_breakpoint_finisher` does per location.
     // Port of erts/emulator/beam/erl_debugger.c (line_breakpoint_finisher), OTP-29.1.1.
     pub(crate) fn set_line_breakpoint(&self, line: u32, enabled: bool) {
-        for &(site_line, address) in &self.line_breakpoints {
-            if site_line == line && (self.read_byte(address + 1) == 0x01) != enabled {
+        let mut index = 0;
+        while let Some(address) =
+            crate::beam_ranges::erts_find_next_code_for_line(self.code_hdr, line, &mut index)
+        {
+            if self.is_line_breakpoint_site(address)
+                && (self.read_byte(address + 1) == 0x01) != enabled
+            {
                 self.erts_asm_bp_toggle(address, enabled);
             }
         }
+    }
+
+    fn is_line_breakpoint_site(&self, address: usize) -> bool {
+        self.with_memory(|memory| is_line_breakpoint_trampoline(memory, address - self.code_start))
     }
 
     /// `erts_asm_bp_enable` / `erts_asm_bp_disable`: retargets the short jump at `address`
@@ -547,61 +555,43 @@ impl CompiledVersion {
 
     /// `hdr->coverage` as a byte table (`ERTS_COV_FUNCTION` / `ERTS_COV_LINE`).
     pub(crate) fn coverage_byte(&self, index: usize) -> u8 {
-        let Some(table) = self._coverage.as_ref() else {
-            return 0;
-        };
-        let word = table.get(index / 8).copied().unwrap_or(0);
-        (word >> ((index % 8) * 8)) as u8
+        crate::code_ix::raw::code_header_coverage_byte(self.code_hdr, index)
     }
 
     /// `hdr->coverage` as a word table (`ERTS_COV_FUNCTION_COUNTERS` / `ERTS_COV_LINE_COUNTERS`).
     pub(crate) fn coverage_word(&self, index: usize) -> u64 {
-        self._coverage
-            .as_ref()
-            .and_then(|table| table.get(index).copied())
-            .unwrap_or(0)
+        crate::code_ix::raw::code_header_coverage_word(self.code_hdr, index)
     }
 
     /// `hdr->line_coverage_valid[index]`.
     pub(crate) fn line_coverage_valid(&self, index: usize) -> bool {
-        self._line_coverage_valid
-            .as_ref()
-            .and_then(|table| table.get(index).copied())
-            .is_some_and(|flag| flag != 0)
+        crate::code_ix::raw::code_header_line_coverage_valid(self.code_hdr, index)
     }
 
     /// `lt->loc_tab[index]` (`MAKE_LOCATION`).
     pub(crate) fn line_location(&self, index: usize) -> u32 {
-        self.line_loc_tab.get(index).copied().unwrap_or(0)
+        let line_table = crate::code_ix::raw::code_header_line_table(self.code_hdr);
+        crate::code_ix::raw::line_tab_loc(line_table, index)
     }
 
     /// `hdr->loc_index_to_cover_id[index]`.
     pub(crate) fn loc_index_to_cover_id(&self, index: usize) -> u32 {
-        self._loc_index_to_cover_id
-            .as_ref()
-            .and_then(|table| table.get(index).copied())
-            .unwrap_or(0)
+        crate::code_ix::raw::code_header_loc_index_to_cover_id(self.code_hdr, index)
     }
 
     /// Line-instruction index range of function `index` (`func_tab[i] - func_tab[0]`).
     // Port of erts/emulator/beam/erl_bif_coverage.c:238-239, OTP-29.1.1.
     pub(crate) fn coverage_func_range(&self, index: usize) -> (usize, usize) {
-        let origin = self.func_line.first().copied().unwrap_or(0) as usize;
-        let start = self.func_line.get(index).copied().unwrap_or(0) as usize;
-        let end = self
-            .func_line
-            .get(index + 1)
-            .copied()
-            .unwrap_or(self.line_coverage_len() as u32) as usize;
-        (start.saturating_sub(origin), end.saturating_sub(origin))
+        let line_table = crate::code_ix::raw::code_header_line_table(self.code_hdr);
+        (
+            crate::code_ix::raw::line_tab_func_index(line_table, index),
+            crate::code_ix::raw::line_tab_func_index(line_table, index + 1),
+        )
     }
 
     /// `sys_memset(hdr->coverage, 0, …)` for `code_reset_coverage_1`.
     // Port of erts/emulator/beam/erl_bif_coverage.c:466-478, OTP-29.1.1.
     pub(crate) fn reset_coverage(&self) -> bool {
-        let Some(table) = self._coverage.as_ref() else {
-            return false;
-        };
         let mode = self.coverage_mode();
         let bytes = match mode {
             1 => self.coverage_num_functions(),
@@ -610,8 +600,10 @@ impl CompiledVersion {
             4 => self.line_coverage_len() * 8,
             _ => return false,
         };
-        let max = table.len() * 8;
-        super::raw::memset(table.as_ptr() as *mut u8, bytes.min(max));
+        super::raw::memset(
+            crate::code_ix::raw::code_header_coverage(self.code_hdr),
+            bytes,
+        );
         true
     }
 
@@ -783,8 +775,7 @@ fn line_file_terms(beam: &BeamFile, module: &arinsal_loader::Module) -> Vec<u64>
         .collect()
 }
 
-/// `finish_line_table`: fills the `line` BSS with `BeamCodeLineTab` and returns
-/// (`line_tab_ro`, `loc_tab` values including the invalid terminator).
+/// `finish_line_table`: fills the `line` BSS with `BeamCodeLineTab`.
 // Port of erts/emulator/beam/jit/asm_load.c:795-889 (finish_line_table), OTP-29.1.1.
 fn finish_line_table(
     memory: &mut CodeMemory,
@@ -793,7 +784,7 @@ fn finish_line_table(
     module_base: usize,
     module_size: usize,
     emit: LineTableEmit<'_>,
-) -> Option<(usize, Vec<u32>)> {
+) -> Option<usize> {
     let line_tab_ro = ba.get_rodata("line")?;
     let ftab_size = beam.code.function_count as usize;
     let num_instrs = emit.current_li as usize;
@@ -846,11 +837,9 @@ fn finish_line_table(
     for (i, term) in emit.fname_terms.iter().enumerate() {
         write(memory, fname_base_ro + i * 8, &term.to_le_bytes()).ok()?;
     }
-    let mut loc_tab = Vec::with_capacity(num_instrs);
     for i in 0..num_instrs {
         let loc = line_instr.get(i).map(|entry| entry.loc).unwrap_or(0);
         let location = line_instr_location(beam, loc);
-        loc_tab.push(location);
         if loc_size == 2 {
             write(
                 memory,
@@ -867,7 +856,7 @@ fn finish_line_table(
     } else {
         write(memory, locp_base_ro + num_instrs * 4, &0u32.to_le_bytes()).ok()?;
     }
-    Some((line_tab_ro, loc_tab))
+    Some(line_tab_ro)
 }
 
 /// Loads `beam` with the x86 module assembler: `load_code` with `stp->ba`, then
@@ -1048,7 +1037,7 @@ pub(crate) fn compile(
     // Port of erts/emulator/beam/jit/asm_load.c:1072-1074
     // (`code_hdr_rw->line_table = finish_line_table`).
     let fname_terms = line_file_terms(beam, module);
-    let (line_table, line_loc_tab) = if has_line_table {
+    let line_table = if has_line_table {
         match finish_line_table(
             &mut memory,
             &ba,
@@ -1069,7 +1058,7 @@ pub(crate) fn compile(
             }
         }
     } else {
-        (0, Vec::new())
+        0
     };
     if let Err(error) = memory.write(
         code_hdr_offset + core::mem::offset_of!(BeamCodeHeader, line_table),
@@ -1107,23 +1096,6 @@ pub(crate) fn compile(
         let entry = arinsal_beamjit::beamasm_get_code(&ba, function.entry_label)?;
         let ci = entry - std::mem::size_of::<ErtsCodeInfo>();
         code_infos.insert((function.atom, function.arity), ci);
-    }
-    // Port of erts/emulator/beam/erl_debugger.c:290-300 (erts_find_next_code_for_line, then
-    // beamasm_is_line_breakpoint_trampoline): a line entry whose code is
-    // `jmp short .next; nop; call` is a trampoline.
-    let mut line_breakpoints = Vec::new();
-    if debugger_flags & ERTS_DEBUGGER_LINE_BREAKPOINTS != 0 {
-        for instr in &line_instr {
-            let item = beam
-                .lines
-                .as_ref()
-                .and_then(|lines| lines.items.get((instr.loc as usize).checked_sub(1)?));
-            if let Some(item) = item
-                && is_line_breakpoint_trampoline(&memory, instr.pos)
-            {
-                line_breakpoints.push((item.line as u32, code_start + instr.pos));
-            }
-        }
     }
     // Port of erts/emulator/beam/jit/asm_load.c:1177-1195 (exports: beamasm_get_code of each
     // export label). A BIF export is no exception: its body is `call_bif_mfa` (ops.tab
@@ -1172,14 +1144,11 @@ pub(crate) fn compile(
         lambda_targets,
         lambda_entries,
         code_infos,
-        line_breakpoints,
         literal_heap: Mutex::new(Some(Arc::from(literal_heap))),
         _module_literals: module.literal_area(),
         code_hdr,
-        _coverage: coverage,
-        _line_coverage_valid: line_coverage_valid,
-        _loc_index_to_cover_id: loc_index_to_cover_id,
-        func_line,
-        line_loc_tab,
+        _coverage_owner: coverage,
+        _line_coverage_valid_owner: line_coverage_valid,
+        _loc_index_to_cover_id_owner: loc_index_to_cover_id,
     }))
 }

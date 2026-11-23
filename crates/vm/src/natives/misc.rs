@@ -399,9 +399,7 @@ pub(crate) fn string_list_to_float(process: &mut Process, term: Term) -> Result<
     let (rest, float) = {
         let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         let rest = from_owned(&rest, &mut heap).map_err(|_| badarg())?;
-        let float = TermBuilder::new(&mut heap)
-            .float(number)
-            .map_err(|_| badarg())?;
+        let float = TermBuilder::new(&mut heap).float(number);
         (rest, float)
     };
     tuple(process, &[float, rest])

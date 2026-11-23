@@ -227,12 +227,12 @@ fn registered(process: &mut Process) -> Result<Term, VmError> {
         )))
     };
     let mut heap = crate::ProcessHeapHandle(&mut process.heap);
-    let mut block = HeapReservation::with_extra(&mut heap, need, 0).map_err(|_| system_limit())?;
+    let mut block = HeapReservation::new(&mut heap, need);
     let mut builder = TermBuilder::new(&mut block);
     let mut res = Term::NIL;
     registry
         .try_for_each_registered_atom(|name| {
-            res = builder.cons(Term::atom(name), res)?;
+            res = builder.cons(Term::atom(name), res);
             Ok::<_, arinsal_term::TermError>(())
         })
         .map_err(|_| system_limit())?;

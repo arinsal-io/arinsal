@@ -1118,36 +1118,76 @@ impl RawRegion {
     }
 
     /// Resizes while preserving the prefix and requested base alignment.
-    pub fn resize_aligned(self, new_len: usize, alignment: usize) -> Result<Self, MapError> {
-        if !self.protection.read || !self.protection.write {
-            return Err(MapError(std::io::Error::from(
-                std::io::ErrorKind::PermissionDenied,
-            )));
-        }
-        let next = if alignment > page_size() {
-            Self::map_aligned(new_len, alignment)?
-        } else {
-            Self::map(new_len)?
-        };
-        let mut next = next;
-        let copy_len = self.len.min(next.len);
-        let source = self
-            .bytes()
-            .ok_or_else(|| MapError(std::io::Error::from(std::io::ErrorKind::PermissionDenied)))?;
-        next.bytes_mut()
-            .ok_or_else(|| MapError(std::io::Error::from(std::io::ErrorKind::PermissionDenied)))?
-            [..copy_len]
-            .copy_from_slice(&source[..copy_len]);
-        Ok(next)
+    pub fn resize_aligned(mut self, new_len: usize, alignment: usize) -> Result<Self, MapError> {
+        self.resize_preserving(new_len, alignment)?;
+        Ok(self)
     }
 
-    /// Replaces this mapping only after the resized mapping has been created and copied.
+    /// Resizes a mapping using erts_mremap's in-place shrink and OS remap paths.
+    // Port of erts/emulator/sys/common/erl_mmap.c:1918 (`erts_mremap`), OTP-29.1.1.
     pub fn resize_preserving(&mut self, new_len: usize, alignment: usize) -> Result<(), MapError> {
         if !self.protection.read || !self.protection.write {
             return Err(MapError(std::io::Error::from(
                 std::io::ErrorKind::PermissionDenied,
             )));
         }
+        let page = page_size();
+        let new_len = round_pages(new_len)
+            .ok_or_else(|| MapError(std::io::Error::from(std::io::ErrorKind::InvalidInput)))?;
+        let superaligned = alignment > page;
+        if superaligned && (!alignment.is_power_of_two() || !alignment.is_multiple_of(page)) {
+            return Err(MapError(std::io::Error::from(
+                std::io::ErrorKind::InvalidInput,
+            )));
+        }
+        let aligned = !superaligned || self.ptr.is_multiple_of(alignment);
+
+        if new_len == self.len && aligned {
+            return Ok(());
+        }
+        if new_len < self.len && aligned {
+            let tail = self.base_ptr().wrapping_add(new_len).cast();
+            let tail_len = self.len - new_len;
+            // SAFETY: both the tail address and length are page multiples inside this owned mapping.
+            if unsafe { libc::munmap(tail, tail_len) } != 0 {
+                return Err(MapError(std::io::Error::last_os_error()));
+            }
+            self.len = new_len;
+            return Ok(());
+        }
+
+        if superaligned {
+            self.remap_copy(new_len, alignment)?;
+            return Ok(());
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // SAFETY: `self` owns this page-aligned mapping exclusively; MREMAP_MAYMOVE permits
+            // the kernel to move it while preserving its contents and mapping protections.
+            let ptr = unsafe {
+                libc::mremap(
+                    self.base_ptr().cast(),
+                    self.len,
+                    new_len,
+                    libc::MREMAP_MAYMOVE,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(MapError(std::io::Error::last_os_error()));
+            }
+            self.ptr = ptr as usize;
+            self.len = new_len;
+            Ok(())
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        self.remap_copy(new_len, page)
+    }
+
+    /// Implements erts' `remap_move` when a resized mapping must retain superalignment or the
+    /// platform has no `mremap` operation.
+    fn remap_copy(&mut self, new_len: usize, alignment: usize) -> Result<(), MapError> {
         let mut next = if alignment > page_size() {
             Self::map_aligned(new_len, alignment)?
         } else {
@@ -1238,7 +1278,7 @@ mod tests {
         assert_eq!(r.read_byte(0), Some(9));
     }
     #[test]
-    fn preserving_resize_copies_before_replacing_mapping() {
+    fn preserving_resize_keeps_the_prefix() {
         let mut region = RawRegion::map(32).unwrap();
         assert!(region.write_byte(0, 0x5a));
         region
@@ -1246,6 +1286,25 @@ mod tests {
             .unwrap();
         assert_eq!(region.len(), page_size() * 2);
         assert_eq!(region.read_byte(0), Some(0x5a));
+    }
+
+    #[test]
+    fn same_size_resize_keeps_the_mapping() {
+        let mut region = RawRegion::map(page_size()).unwrap();
+        let address = region.as_ptr();
+        region.resize_preserving(page_size(), page_size()).unwrap();
+        assert_eq!(region.as_ptr(), address);
+        assert_eq!(region.len(), page_size());
+    }
+
+    #[test]
+    fn shrink_unmaps_the_tail_in_place() {
+        let mut region = RawRegion::map(page_size() * 2).unwrap();
+        let address = region.as_ptr();
+        region.write_byte(page_size(), 0x5a);
+        region.resize_preserving(page_size(), page_size()).unwrap();
+        assert_eq!(region.as_ptr(), address);
+        assert_eq!(region.len(), page_size());
     }
     #[test]
     fn raw_byte_rejects_end() {

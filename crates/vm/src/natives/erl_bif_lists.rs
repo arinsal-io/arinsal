@@ -70,11 +70,7 @@ pub(crate) fn bif_trap(export: &'static arinsal_term::ExportEntry, args: Vec<Ter
 
 /// `erts_create_magic_binary` and `erts_mk_magic_ref` for a trap context.
 // Port of erts/emulator/beam/erl_bif_lists.c (append_create_trap_state, subtract_create_trap_state), OTP-29.1.1.
-pub(crate) fn create_trap_state<T>(
-    process: &mut crate::Process,
-    context: T,
-    c_size: usize,
-) -> Result<Term, VmError>
+pub(crate) fn create_trap_state<T>(process: &mut crate::Process, context: T, c_size: usize) -> Term
 where
     TrapContext<T>: arinsal_term::MagicPayload,
 {
@@ -83,13 +79,7 @@ where
         c_size,
         arinsal_sched::unique::next_ref_words(),
     );
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .magic_ref(state)
-        .map_err(|_| {
-            VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-                atoms::SYSTEM_LIMIT,
-            )))
-        })
+    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).magic_ref(state)
 }
 
 /// `ErtsAppendContext`; `result_cdr` stores the address of its current tail slot.
@@ -227,7 +217,7 @@ fn create_append_trap_state(
     context: &AppendContext,
 ) -> Result<Term, VmError> {
     let stack_result = std::ptr::addr_of!(context.result) as usize;
-    let state = create_trap_state(process, *context, ERTS_APPEND_CONTEXT_SIZE)?;
+    let state = create_trap_state(process, *context, ERTS_APPEND_CONTEXT_SIZE);
     let rebased = state.with_magic_payload_mut::<TrapContext<AppendContext>, _>(|payload| {
         if payload.0.result_cdr == stack_result {
             payload.0.result_cdr = std::ptr::addr_of_mut!(payload.0.result) as usize;
@@ -795,10 +785,7 @@ fn subtract_trap(
     context: SubtractContext,
     bif_number: usize,
 ) -> u64 {
-    let state_mref = match create_trap_state(process, context, ERTS_SUBTRACT_CONTEXT_SIZE) {
-        Ok(state_mref) => state_mref,
-        Err(error) => return bif_ret(c_p, i, Err(error)),
-    };
+    let state_mref = create_trap_state(process, context, ERTS_SUBTRACT_CONTEXT_SIZE);
     process.set_gc_enabled(false);
     let trap = bif_trap(
         crate::bif_table::trap_export(bif_number),
@@ -1033,14 +1020,8 @@ fn keyfind(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, op: KeyOp, bif_number
                     atoms::FALSE
                 }),
                 KeyOp::Search => match found {
-                    Some(tuple) => {
-                        match TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-                            .tuple2(Term::atom(atoms::VALUE), tuple)
-                        {
-                            Ok(value) => value,
-                            Err(_) => return bif_system_limit(c_p),
-                        }
-                    }
+                    Some(tuple) => TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+                        .tuple2(Term::atom(atoms::VALUE), tuple),
                     None => Term::atom(atoms::FALSE),
                 },
             };

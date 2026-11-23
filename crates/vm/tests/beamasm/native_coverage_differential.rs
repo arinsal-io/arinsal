@@ -64,3 +64,65 @@ fn native_coverage_modes_match_otp() {
         assert_eq!(actual_coverage, expected_coverage, "mode={mode}");
     }
 }
+
+#[test]
+fn native_line_header_function_and_line_coverage_match_otp() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping native line-header coverage differential test");
+        return;
+    };
+    let target = reference
+        .compile_named(
+            TARGET,
+            TARGET_SOURCE,
+            &[OwnedTerm::Atom("line_coverage".into())],
+        )
+        .unwrap();
+    let driver = reference.compile_named(DRIVER, DRIVER_SOURCE, &[]).unwrap();
+    reference.load(DRIVER, &driver).unwrap();
+    reference
+        .eval("code:set_coverage_mode(line_counters)")
+        .unwrap();
+    reference.load(TARGET, &target).unwrap();
+    reference.eval(&format!("{TARGET}:fib(5)")).unwrap();
+    let expected_function = reference
+        .eval(&format!("code:get_coverage(function, {TARGET})"))
+        .unwrap();
+    let expected_line = reference
+        .eval(&format!("code:get_coverage(line, {TARGET})"))
+        .unwrap();
+
+    let mut vm = crate::common::node();
+    vm.load_bytes(&driver).unwrap();
+    vm.eval_scheduled(
+        DRIVER,
+        "set_mode",
+        &[Term::atom(global_atoms().intern("line_counters").unwrap())],
+        1,
+    )
+    .unwrap();
+    crate::common::load_fresh(&mut vm, &target);
+    vm.eval_scheduled(TARGET, "fib", &[Term::small(5).unwrap()], 1)
+        .unwrap();
+    let actual_function = vm
+        .eval_scheduled(
+            DRIVER,
+            "coverage",
+            &[Term::atom(global_atoms().intern("function").unwrap())],
+            1,
+        )
+        .unwrap()
+        .term;
+    let actual_line = vm
+        .eval_scheduled(
+            DRIVER,
+            "coverage",
+            &[Term::atom(global_atoms().intern("line").unwrap())],
+            1,
+        )
+        .unwrap()
+        .term;
+
+    assert_eq!(actual_function, expected_function);
+    assert_eq!(actual_line, expected_line);
+}

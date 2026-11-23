@@ -197,11 +197,11 @@ pub(crate) fn flatmap_from_validated_list<H: HeapAlloc + ?Sized>(
     heap: &mut H,
 ) -> Result<Term, TermError> {
     if allocated == 0 {
-        return crate::empty_flatmap(heap);
+        return Ok(crate::empty_flatmap(heap));
     }
 
     let words = 3 + 1 + 2 * allocated;
-    let (_block, ptr) = arinsal_term::alloc_terms(heap, words)?;
+    let (_block, ptr) = arinsal_term::alloc_terms(heap, words);
     // SAFETY: alloc_terms reserved the complete flatmap block, and the iterator and comparator
     // do not allocate or move this heap block until construction completes.
     unsafe {

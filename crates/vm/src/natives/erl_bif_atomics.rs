@@ -99,16 +99,14 @@ fn new_magic_ref<T: arinsal_term::MagicPayload>(
     process: &mut Process,
     payload: T,
     payload_size: usize,
-) -> Result<Term, VmError> {
+) -> Term {
     let owner = MagicBin::with_erts_payload_size_and_refn(
         payload,
         payload_size,
         arinsal_sched::unique::next_ref_words(),
     );
     let mut heap = ProcessHeapHandle(&mut process.heap);
-    TermBuilder::new(&mut heap)
-        .magic_ref(owner)
-        .map_err(|_| system_limit())
+    TermBuilder::new(&mut heap).magic_ref(owner)
 }
 
 // Port of erts/emulator/beam/erl_bif_atomics.c (erts_internal_atomics_new_2), OTP-29.1.1.
@@ -145,7 +143,7 @@ fn atomics_new(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
         #[cfg(test)]
         dropped: None,
     };
-    new_magic_ref(process, array, payload_size)
+    Ok(new_magic_ref(process, array, payload_size))
 }
 
 // Port of erts/emulator/beam/erl_bif_atomics.c (atomics_get_2), OTP-29.1.1.
@@ -354,7 +352,7 @@ fn counters_new(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
         slots,
         memory: MAGIC_BIN_DATA_OFFSET + payload_size,
     };
-    new_magic_ref(process, array, payload_size)
+    Ok(new_magic_ref(process, array, payload_size))
 }
 
 fn counter_cell(array: &CountersArray, index: usize, scheduler: usize) -> &AtomicI64 {
@@ -451,16 +449,12 @@ fn counters_info(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
 
 fn integer_term(process: &mut Process, value: u64) -> Result<Term, VmError> {
     let mut heap = ProcessHeapHandle(&mut process.heap);
-    TermBuilder::new(&mut heap)
-        .int_from_u64(value)
-        .map_err(|_| system_limit())
+    Ok(TermBuilder::new(&mut heap).int_from_u64(value))
 }
 
 fn signed_term(process: &mut Process, value: i64) -> Result<Term, VmError> {
     let mut heap = ProcessHeapHandle(&mut process.heap);
-    TermBuilder::new(&mut heap)
-        .int_from_i64(value)
-        .map_err(|_| system_limit())
+    Ok(TermBuilder::new(&mut heap).int_from_i64(value))
 }
 
 fn atomic_term(process: &mut Process, signed: bool, value: i64) -> Result<Term, VmError> {
@@ -526,18 +520,16 @@ mod tests {
                 memory: MAGIC_BIN_DATA_OFFSET + 24,
                 dropped: Some(Arc::clone(&dropped)),
             };
-            TermBuilder::new(&mut heap)
-                .magic_ref(MagicBin::with_erts_payload_size_and_refn(
-                    payload,
-                    24,
-                    arinsal_sched::unique::next_ref_words(),
-                ))
-                .unwrap()
+            TermBuilder::new(&mut heap).magic_ref(MagicBin::with_erts_payload_size_and_refn(
+                payload,
+                24,
+                arinsal_sched::unique::next_ref_words(),
+            ))
         };
         assert!(reference.is_magic_ref());
-        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        similar_asserts::assert_eq!(dropped.load(Ordering::SeqCst), 0);
         heap.collect(&mut [], &mut [], 0);
-        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        similar_asserts::assert_eq!(dropped.load(Ordering::SeqCst), 1);
     }
 }
 

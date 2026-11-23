@@ -40,19 +40,19 @@ fn terms() -> Terms {
     let alpha_atom = global_atoms().intern("guard_alpha").unwrap();
     let beta = global_atoms().intern("guard_beta").unwrap();
     let one = Term::small(1).unwrap();
-    let one_float = b.float(1.0).unwrap();
+    let one_float = b.float(1.0);
     let tuple = b.tuple(&[Term::atom(alpha_atom)]).unwrap();
     let pair = b.tuple(&[Term::atom(beta), one]).unwrap();
-    let list = b.cons(one, Term::NIL).unwrap();
+    let list = b.cons(one, Term::NIL);
     let binary = b.binary(&[0xa5]).unwrap();
     let bitstring = b.bitstring(&[0xa0], 3).unwrap();
     let map = b
         .flatmap_from_pairs(&[(Term::atom(alpha_atom), one)])
         .unwrap();
-    let big = b.int_from_i128(1_i128 << 80).unwrap();
+    let big = b.int_from_i128(1_i128 << 80);
     let pid = Term::pid(4, 2).unwrap();
     let port = Term::port(7).unwrap();
-    let reference = b.local_ref([1, 2, 3]).unwrap();
+    let reference = b.local_ref([1, 2, 3]);
     let module = global_atoms().intern("guard_test").unwrap();
     let fun_entry = Arc::new(FunEntry {
         dispatch_target: Default::default(),
@@ -68,9 +68,7 @@ fn terms() -> Terms {
         dispatch_epoch: Default::default(),
     });
     let function = b.local_fun(&fun_entry, &[]).unwrap();
-    let export = b
-        .export_fun(Arc::new(ExportEntry::new(module, alpha_atom, 0)))
-        .unwrap();
+    let export = b.export_fun(Arc::new(ExportEntry::new(module, alpha_atom, 0)));
     let values = vec![
         ("small", one),
         ("bignum", big),
@@ -1052,7 +1050,7 @@ fn shape_fixture() -> ShapeFixture {
     let d = Term::atom(global_atoms().intern("guard_d").unwrap());
     let one = small(1);
     let three = small(3);
-    let one_float = b.float(1.0).unwrap();
+    let one_float = b.float(1.0);
     let pair_c3 = b.tuple(&[c, three]).unwrap();
     let pair_c4 = b.tuple(&[c, small(4)]).unwrap();
     let pair_d3 = b.tuple(&[d, three]).unwrap();
@@ -1060,9 +1058,9 @@ fn shape_fixture() -> ShapeFixture {
     let pair_c_float = b.tuple(&[c, one_float]).unwrap();
     let map_one = b.flatmap_from_pairs(&[(c, one)]).unwrap();
     let map_empty = b.flatmap_from_pairs(&[]).unwrap();
-    let list1 = b.cons(one, Term::NIL).unwrap();
-    let list_c = b.cons(c, Term::NIL).unwrap();
-    let list_11 = b.cons(one, list1).unwrap();
+    let list1 = b.cons(one, Term::NIL);
+    let list_c = b.cons(c, Term::NIL);
+    let list_11 = b.cons(one, list1);
     let bin_empty = b.binary(&[]).unwrap();
     let bin_one = b.binary(&[0xa5]).unwrap();
     ShapeFixture {

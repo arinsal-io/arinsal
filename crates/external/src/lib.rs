@@ -12,9 +12,8 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
 use arinsal_term::raw::{
-    BinRef, Cons, DEF_WSTACK_SIZE, SavedWordStack, Tuple, WStackDefault, WordStack,
-    allocate_iolist_binary, finish_iolist_binary_output, term_at_pointer, term_from_bits,
-    with_iolist_binary_output,
+    Cons, DEF_WSTACK_SIZE, SavedWordStack, Tuple, WStackDefault, WordStack, term_at_pointer,
+    term_from_bits,
 };
 use arinsal_term::{
     Atom, FunRef, HeapAlloc, Identity, RefcBinary, Term, TermBuilder, TermKind, atoms, cmp_exact,
@@ -1306,6 +1305,8 @@ impl MapSort {
 
 /// `TERM_TO_BINARY_LOOP_FACTOR`: bytes of encoding per reduction.
 pub const TERM_TO_BINARY_LOOP_FACTOR: usize = 32;
+const TERM_TO_BINARY_COMPRESS_CHUNK: usize = 1 << 18;
+const CONTEXT_REDS: usize = 4000;
 
 /// What one pass of `erts_term_to_binary_int` produced.
 pub enum TtbStep {
@@ -1328,39 +1329,13 @@ fn charge_for(context: &TtbContext, work: usize) -> usize {
 }
 
 impl TtbContext {
-    /// Releases the writable staging binaries of a context that failed.
-    // Port of erts/emulator/beam/external.c (ttb_context_destructor), OTP-29.1.1.
-    pub fn abandon(&mut self) {
-        match &self.state {
-            TtbState::EncodeStaged(output) => finish_iolist_binary_output(*output),
-            TtbState::Compress {
-                source,
-                destination,
-            } => {
-                finish_iolist_binary_output(*source);
-                finish_iolist_binary_output(*destination);
-            }
-            _ => {}
-        }
-    }
-
     /// Releases the resources owned by a context when its stack copy finishes.
     // Port of erts/emulator/beam/external.c (ttb_context_destructor), OTP-29.1.1.
     fn cleanup(&mut self) {
-        if self.alive {
-            self.abandon();
-            self.alive = false;
-        }
         self.state = TtbState::Size;
         self.size.work = SavedWordStack::new();
         self.encode.work = SavedWordStack::new();
-        self.compress = TtbCompressContext::default();
         self.cold = None;
-    }
-
-    #[inline(always)]
-    fn returned(&mut self) {
-        self.alive = false;
     }
 }
 
@@ -1436,7 +1411,7 @@ pub fn erts_term_to_binary_int<H: HeapAlloc>(
             }
         };
     }
-    loop {
+    let (binary, bump) = loop {
         match &mut context.state {
             TtbState::Size => {
                 let (sized, size_work) = tri!(context.step_size(chunk.saturating_sub(work)));
@@ -1447,71 +1422,36 @@ pub fn erts_term_to_binary_int<H: HeapAlloc>(
                 if context.finishes_simple() {
                     // erts_term_to_binary_simple: finish in one go, BUMP_REDS(p, 1).
                     let value = tri!(context.encode_simple_binary(heap));
-                    context.returned();
                     return TtbStep::Done(value, 1);
                 }
                 let size = tri!(context.output_size().ok_or(EncodeError::SystemLimit));
-                if context.uses_compression() {
-                    let output = tri!(
-                        allocate_iolist_binary(heap, size).map_err(|_| EncodeError::SystemLimit)
-                    );
-                    context.state = TtbState::EncodeStaged(output);
-                } else {
-                    // erts_bin_nrml_alloc(size): the result binary the pass fills in place.
-                    let binary = RefcBinary::new_uninit(size);
-                    context.state = TtbState::Encode(Some(binary));
-                }
+                // erts_bin_nrml_alloc(size): the encode pass writes into orig_bytes.
+                context.state = TtbState::Encode(Some(RefcBinary::new_uninit(size)));
             }
-            TtbState::Encode(binary) => {
-                // The result binary leaves the state while the pass fills it.
-                let mut binary = binary.take();
-                let size = tri!(context.output_size().ok_or(EncodeError::SystemLimit));
+            TtbState::Encode(result) => {
+                let mut binary = result.take().expect("TTBEncode owns the result binary");
                 let budget = chunk.saturating_sub(work);
-                let bytes = tri!(
-                    binary
-                        .as_mut()
-                        .and_then(RefcBinary::bytes_mut_unique)
-                        .ok_or(EncodeError::SystemLimit)
-                );
+                let bytes = binary.bytes_mut_unique().expect("private result binary");
                 let (done, encode_work) = tri!(context.step_into(bytes, budget));
                 work += encode_work;
                 if !done {
-                    context.state = TtbState::Encode(binary);
+                    context.state = TtbState::Encode(Some(binary));
                     return TtbStep::Yield;
                 }
-                let binary = binary.take().expect("the result binary");
-                let value = tri!(install_refc_binary(heap, binary, size));
-                context.returned();
-                return TtbStep::Done(value, charge_for(context, work));
-            }
-            TtbState::EncodeStaged(output) => {
-                let output = *output;
-                let budget = chunk.saturating_sub(work);
-                let encoded = tri!(
-                    with_iolist_binary_output(output, |bytes| context.step_into(bytes, budget))
-                        .ok_or(EncodeError::SystemLimit)
-                );
-                let (done, encode_work) = tri!(encoded);
-                work += encode_work;
-                if !done {
-                    return TtbStep::Yield;
+                let size = context.encode.written;
+                binary.realloc(size);
+                let level = context.opts.compressed.unwrap_or(0);
+                if level == 0 || size < 6 {
+                    break (binary, work / TERM_TO_BINARY_LOOP_FACTOR);
                 }
-                finish_iolist_binary_output(output);
-                // The deflate stream starts: the destination holds the 6-byte header.
-                let size = tri!(context.output_size().ok_or(EncodeError::SystemLimit));
-                let destination =
-                    tri!(allocate_iolist_binary(heap, size).map_err(|_| EncodeError::SystemLimit));
-                tri!(
-                    with_iolist_binary_output(destination, |bytes| {
-                        bytes[..6].copy_from_slice(&[131, 80, 0, 0, 0, 0]);
-                        bytes[2..6].copy_from_slice(&((size - 1) as u32).to_be_bytes());
-                    })
-                    .ok_or(EncodeError::SystemLimit)
-                );
-                context.state = TtbState::Compress {
-                    source: output,
+                let stream = Compress::new(Compression::new(u32::from(level)), true);
+                let mut destination = RefcBinary::new_uninit(size);
+                destination.bytes_mut_unique().expect("private destination")[0] = 131;
+                context.state = TtbState::Compress(TtbCompressContext {
+                    stream,
+                    source: binary,
                     destination,
-                };
+                });
             }
             TtbState::Iovec => {
                 let (done, step_work) = tri!(context.step(chunk.saturating_sub(work)));
@@ -1521,85 +1461,82 @@ pub fn erts_term_to_binary_int<H: HeapAlloc>(
                 }
                 let bump = charge_for(context, work);
                 let value = tri!(finish_iovec(heap, context));
-                context.returned();
                 return TtbStep::Done(value, bump);
             }
-            TtbState::Compress {
-                source,
-                destination,
-            } => {
-                let (source, destination) = (*source, *destination);
-                if !context.compression_output_full() {
-                    let budget = chunk.saturating_sub(work).max(1);
-                    let plain = tri!(BinRef::try_from(source).map_err(|_| EncodeError::BadArg));
-                    let plain = tri!(plain.bytes().ok_or(EncodeError::BadArg));
-                    let progress = tri!(
-                        with_iolist_binary_output(destination, |bytes| {
-                            context.compress_into(&plain[1..], &mut bytes[6..], budget)
-                        })
-                        .ok_or(EncodeError::SystemLimit)
-                    );
-                    let progress = tri!(progress);
-                    work += progress.1;
-                    if !progress.0 && !context.compression_output_full() {
-                        return TtbStep::Yield;
+            TtbState::Compress(compress) => {
+                let encode_reds = work / TERM_TO_BINARY_LOOP_FACTOR;
+                let reds_left = (chunk / TERM_TO_BINARY_LOOP_FACTOR).saturating_sub(encode_reds);
+                let max = reds_left * TERM_TO_BINARY_COMPRESS_CHUNK / CONTEXT_REDS;
+                let TtbCompressContext {
+                    stream,
+                    source,
+                    destination,
+                } = compress;
+                let input = &source.bytes()[1..];
+                let output = destination.bytes_mut_unique().expect("private destination");
+                let input_at = stream.total_in() as usize;
+                let output_at = 6 + stream.total_out() as usize;
+                let mut count = (output.len() - output_at).min(TERM_TO_BINARY_COMPRESS_CHUNK);
+                if max < count {
+                    count = max + 1;
+                }
+                let status = stream.compress(
+                    &input[input_at..],
+                    &mut output[output_at..output_at + count],
+                    FlushCompress::Finish,
+                );
+                let end = 6 + stream.total_out() as usize;
+                let compressed = match status {
+                    Ok(Status::StreamEnd) => {
+                        output[1] = 80;
+                        output[2..6].copy_from_slice(&(input.len() as u32).to_be_bytes());
+                        true
                     }
+                    Ok(Status::Ok) if end < output.len() => return TtbStep::Yield,
+                    _ => false,
+                };
+                let bump =
+                    encode_reds + (end - output_at) * CONTEXT_REDS / TERM_TO_BINARY_COMPRESS_CHUNK;
+                let TtbState::Compress(TtbCompressContext {
+                    stream,
+                    source,
+                    mut destination,
+                }) = std::mem::replace(&mut context.state, TtbState::Size)
+                else {
+                    unreachable!("TTBCompress owns both binaries");
+                };
+                drop(stream);
+                if compressed {
+                    destination.realloc(end);
+                    drop(source);
+                    break (destination, bump);
                 }
-                if context.compression_is_useful() {
-                    let payload = tri!(
-                        context
-                            .compressed_payload_len()
-                            .ok_or(EncodeError::SystemLimit)
-                    );
-                    let final_size =
-                        tri!(6usize.checked_add(payload).ok_or(EncodeError::SystemLimit));
-                    tri!(
-                        final_size
-                            .checked_mul(8)
-                            .ok_or(EncodeError::SystemLimit)
-                            .and_then(|bits| arinsal_term::writable_resize_private(
-                                destination,
-                                bits
-                            )
-                            .map_err(|_| EncodeError::SystemLimit))
-                    );
-                    finish_iolist_binary_output(destination);
-                    context.returned();
-                    return TtbStep::Done(destination, charge_for(context, work));
-                }
-                if context.compression_output_full() || context.compression_finished() {
-                    // Compression did not pay: the plain encoding is the result.
-                    finish_iolist_binary_output(destination);
-                    context.returned();
-                    return TtbStep::Done(source, charge_for(context, work));
-                }
-                return TtbStep::Yield;
+                drop(destination);
+                break (source, bump);
             }
         }
-    }
+    };
+    let size = binary.len();
+    let value = tri!(install_refc_binary(heap, binary, size));
+    TtbStep::Done(value, bump)
 }
 
-/// The `iovec` branch of `return_normal`: the parts of the encoding as a list of binaries, or
-/// the one compressed binary.
+/// The `iovec` branch of `return_normal`: the parts of the encoding as a list of binaries.
 // Port of erts/emulator/beam/external.c (erts_term_to_binary_int, return_normal), OTP-29.1.1.
 fn finish_iovec<H: HeapAlloc>(heap: &mut H, context: &mut TtbContext) -> Result<Term, EncodeError> {
     let mut builder = TermBuilder::new(heap);
-    let (parts, compressed) = context.finish_iovec()?;
+    let parts = context.finish_iovec();
     let terms = parts
         .iter()
         .map(|bytes| builder.binary(bytes).map_err(|_| EncodeError::SystemLimit))
         .collect::<Result<Vec<_>, _>>()?;
-    if compressed {
-        Ok(terms[0])
-    } else {
-        builder
-            .list_from_iter(terms)
-            .map_err(|_| EncodeError::SystemLimit)
-    }
+    builder
+        .list_from_iter(terms)
+        .map_err(|_| EncodeError::SystemLimit)
 }
 
 /// Build the heap term of a refc binary that holds a finished encoding of `size` bytes.
-pub fn install_refc_binary<H: HeapAlloc>(
+fn install_refc_binary<H: HeapAlloc>(
     heap: &mut H,
     binary: RefcBinary,
     size: usize,
@@ -1607,14 +1544,6 @@ pub fn install_refc_binary<H: HeapAlloc>(
     TermBuilder::new(heap)
         .refc_binary(binary, size * 8)
         .map_err(|_| EncodeError::SystemLimit)
-}
-
-/// Result of [`TtbContext::encode_into_refc`].
-pub enum RefcEncoded {
-    /// The finished binary term.
-    Done(Term),
-    /// The reduction budget ran out; the binary holds the bytes written so far.
-    Partial(RefcBinary),
 }
 
 /// `TTBSizeContext`: the state of `encode_size_struct_int` across a yield.
@@ -1645,30 +1574,22 @@ struct TtbEncodeContext {
 
 /// `TTBCompressContext`: the zlib stream of the `TTBCompress` state across a yield.
 // Port of erts/emulator/beam/external.c (TTBCompressContext), OTP-29.1.1.
-#[derive(Default)]
 struct TtbCompressContext {
-    stream: Option<Compress>,
-    finished: bool,
+    stream: Compress,
+    source: RefcBinary,
+    destination: RefcBinary,
 }
 
 /// `TTBContext.state` with the members of its union.
-pub enum TtbState {
+enum TtbState {
     /// `TTBSize`: the walk is sizing the term.
     Size,
     /// `TTBEncode` into `s.ec.result_bin`, a refc binary of the sized length.
     Encode(Option<RefcBinary>),
-    /// `TTBEncode` of a result that is compressed next: the plain encoding is staged in a
-    /// writable binary.
-    EncodeStaged(Term),
     /// `TTBEncode` of `term_to_iovec`, whose parts are cut from the encoded bytes.
     Iovec,
     /// `TTBCompress`: `s.cc.result_bin` (the plain encoding) and `s.cc.destination_bin`.
-    Compress {
-        /// The plain encoding.
-        source: Term,
-        /// The compressed output.
-        destination: Term,
-    },
+    Compress(TtbCompressContext),
 }
 
 /// `TTBContext`: the state of one `term_to_binary` call, which lives on the caller's stack and
@@ -1676,13 +1597,10 @@ pub enum TtbState {
 // Port of erts/emulator/beam/external.c (TTBContext), OTP-29.1.1.
 pub struct TtbContext {
     /// `TTBContext.state`.
-    pub state: TtbState,
-    /// Whether the context still owns its in-progress output buffers.
-    alive: bool,
+    state: TtbState,
     opts: EncodeOpts,
     size: TtbSizeContext,
     encode: TtbEncodeContext,
-    compress: TtbCompressContext,
     iovec: bool,
     /// State that the plain `term_to_binary` path never touches (`s.cc`, the iovec splits, the
     /// deterministic map sort and the local hash), out of line so that the context stays small.
@@ -1713,7 +1631,6 @@ impl TtbContext {
     pub fn completed() -> Self {
         Self {
             state: TtbState::Size,
-            alive: false,
             opts: EncodeOpts::default(),
             size: TtbSizeContext {
                 work: SavedWordStack::new(),
@@ -1729,7 +1646,6 @@ impl TtbContext {
                 direct_started: false,
                 free_first: false,
             },
-            compress: TtbCompressContext::default(),
             iovec: false,
             cold: None,
             record_splits: false,
@@ -1771,7 +1687,6 @@ impl TtbContext {
         let output_size = encoded_size;
         Self {
             state: TtbState::Size,
-            alive: true,
             opts,
             size: TtbSizeContext {
                 work: SavedWordStack::new(),
@@ -1787,7 +1702,6 @@ impl TtbContext {
                 direct_started: false,
                 free_first: true,
             },
-            compress: TtbCompressContext::default(),
             iovec: false,
             cold: None,
             record_splits: false,
@@ -1809,11 +1723,6 @@ impl TtbContext {
     /// Number of bytes emitted by `enc_term_int` after the result binary is resized.
     pub fn output_size(&self) -> Option<usize> {
         self.size.done.then_some(self.size.output)
-    }
-
-    /// Whether zlib compression is active for this encoder.
-    pub fn uses_compression(&self) -> bool {
-        self.opts.compressed.is_some_and(|level| level > 0)
     }
 
     /// Whether `erts_term_to_binary_simple` finishes the call: an encoding that fits an
@@ -1979,28 +1888,6 @@ impl TtbContext {
         Ok((done, used))
     }
 
-    /// Encode into a fresh refc binary of the sized length, as `erts_term_to_binary_int` fills
-    /// `erts_bin_nrml_alloc(size)` before the ProcBin is built. Returns the finished term, or
-    /// the partly filled binary if the budget ran out.
-    // Port of erts/emulator/beam/external.c:2519-2582 (erts_term_to_binary_int), OTP-29.1.1.
-    pub fn encode_into_refc<H: HeapAlloc>(
-        &mut self,
-        heap: &mut H,
-        budget: usize,
-    ) -> Result<(RefcEncoded, usize), EncodeError> {
-        let size = self.output_size().ok_or(EncodeError::SystemLimit)?;
-        let mut binary = RefcBinary::new_uninit(size);
-        let (done, work) = self.step_into(
-            binary.bytes_mut_unique().ok_or(EncodeError::SystemLimit)?,
-            budget,
-        )?;
-        if !done {
-            return Ok((RefcEncoded::Partial(binary), work));
-        }
-        let term = install_refc_binary(heap, binary, size)?;
-        Ok((RefcEncoded::Done(term), work))
-    }
-
     /// Encode a simple result directly into its final binary, using erts' stack buffer only
     /// for the compression source on the compressed simple path.
     // Port of erts/emulator/beam/external.c:2250-2319 (`erts_term_to_binary_simple`), OTP-29.1.1.
@@ -2089,76 +1976,6 @@ impl TtbContext {
         Ok(out.len())
     }
 
-    /// Continue the zlib stream directly into the destination's reserved byte range.
-    // Port of erts/emulator/beam/external.c:2750-2807 (TTBCompress), OTP-29.1.1.
-    pub fn compress_into(
-        &mut self,
-        input: &[u8],
-        output: &mut [u8],
-        budget: usize,
-    ) -> Result<(bool, usize), EncodeError> {
-        let level = self
-            .opts
-            .compressed
-            .filter(|level| *level > 0)
-            .ok_or(EncodeError::BadArg)?;
-        let compress = &mut self.compress;
-        let compressor = compress
-            .stream
-            .get_or_insert_with(|| Compress::new(Compression::new(level as u32), true));
-        let input_at =
-            usize::try_from(compressor.total_in()).map_err(|_| EncodeError::SystemLimit)?;
-        let output_at =
-            usize::try_from(compressor.total_out()).map_err(|_| EncodeError::SystemLimit)?;
-        if input_at > input.len() || output_at > output.len() {
-            return Err(EncodeError::SystemLimit);
-        }
-        if output_at == output.len() {
-            return Ok((compress.finished, 0));
-        }
-        let end = output_at.saturating_add(budget.max(1)).min(output.len());
-        let before = compressor.total_out();
-        let status = compressor
-            .compress(
-                &input[input_at..],
-                &mut output[output_at..end],
-                FlushCompress::Finish,
-            )
-            .map_err(|_| EncodeError::SystemLimit)?;
-        let written = usize::try_from(compressor.total_out() - before)
-            .map_err(|_| EncodeError::SystemLimit)?;
-        compress.finished = status == Status::StreamEnd;
-        Ok((compress.finished, written))
-    }
-
-    /// Whether the compressed stream fits the size of its plain ETF binary.
-    pub fn compression_is_useful(&self) -> bool {
-        self.compress.finished
-            && self.compress.stream.as_ref().is_some_and(|compressor| {
-                compressor.total_out().saturating_add(6) <= self.size.output as u64
-            })
-    }
-
-    /// Whether the zlib stream reached its final block.
-    pub fn compression_finished(&self) -> bool {
-        self.compress.finished
-    }
-
-    /// Number of compressed payload bytes emitted so far.
-    pub fn compressed_payload_len(&self) -> Option<usize> {
-        self.compress
-            .stream
-            .as_ref()
-            .and_then(|compressor| usize::try_from(compressor.total_out()).ok())
-    }
-
-    /// Whether the destination has no remaining compressed payload capacity.
-    pub fn compression_output_full(&self) -> bool {
-        self.compress.stream.as_ref().is_some_and(|compressor| {
-            compressor.total_out() >= self.size.output.saturating_sub(6) as u64
-        })
-    }
-
     /// Finish compression and return the serialized byte vector.
     pub fn finish_binary(self) -> Result<Vec<u8>, EncodeError> {
         self.finish_binary_buffer().map(SmallVec::into_vec)
@@ -2186,11 +2003,8 @@ impl TtbContext {
     }
 
     /// Finish as `term_to_iovec/1,2`, preserving large-binary split boundaries.
-    pub fn finish_iovec(&mut self) -> Result<(Vec<Vec<u8>>, bool), EncodeError> {
+    fn finish_iovec(&mut self) -> Vec<Vec<u8>> {
         self.patch_local_hash();
-        if self.opts.compressed.is_some_and(|level| level > 0) {
-            return Ok((vec![encode_bytes(self.take_out(), self.opts)?], true));
-        }
         let EncodeCold { out, splits, .. } = *self.cold.take().unwrap_or_default();
         let mut at = 0;
         let mut parts = Vec::new();
@@ -2204,7 +2018,7 @@ impl TtbContext {
         if at < out.len() {
             parts.push(out[at..].to_vec());
         }
-        Ok((parts, false))
+        parts
     }
 }
 

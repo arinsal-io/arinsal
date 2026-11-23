@@ -793,9 +793,7 @@ pub(crate) fn erts_proc_sig_decode_dist(
     let mut hfrag = arinsal_term::message::NodeFragment::new_message_buffer(need);
     let msg = {
         let mut target = hfrag.fragment_mut();
-        let Ok(mut factory) = arinsal_term::HeapReservation::new(&mut target, need) else {
-            return false;
-        };
+        let mut factory = arinsal_term::HeapReservation::new(&mut target, need);
         erts_decode_dist_ext(runtime, &mut factory, edep, true)
     };
     // erts_factory_undo: the buffer is freed with `hfrag`.

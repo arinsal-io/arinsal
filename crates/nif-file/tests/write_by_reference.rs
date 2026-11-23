@@ -65,9 +65,7 @@ fn write_of_256_mib_refc_binary() {
         let alloc = &mut heap;
         let handle_term = from_owned(&handle, &mut *alloc).unwrap();
         let binary = TermBuilder::new(&mut *alloc).binary(&data).unwrap();
-        let list = TermBuilder::new(&mut *alloc)
-            .cons(binary, Term::NIL)
-            .unwrap();
+        let list = TermBuilder::new(&mut *alloc).cons(binary, Term::NIL);
         let offset = Term::small(0).unwrap();
         (handle_term, list, offset)
     };
@@ -104,8 +102,8 @@ fn write_of_resource_binary_references_its_bytes() {
             .unwrap();
         let small = TermBuilder::new(&mut *alloc).binary(b"tail").unwrap();
         let mut builder = TermBuilder::new(&mut *alloc);
-        let rest = builder.cons(small, Term::NIL).unwrap();
-        (handle_term, builder.cons(binary, rest).unwrap())
+        let rest = builder.cons(small, Term::NIL);
+        (handle_term, builder.cons(binary, rest))
     };
     let result = call_terms(&mut heap, "write_nif", &[handle_term, list]);
     assert_eq!(result, atom("ok"));
@@ -158,7 +156,7 @@ fn partial_writes_continue_with_the_unwritten_remainder() {
             .collect::<Vec<_>>();
         let mut list = Term::NIL;
         for binary in binaries.into_iter().rev() {
-            list = TermBuilder::new(&mut *alloc).cons(binary, list).unwrap();
+            list = TermBuilder::new(&mut *alloc).cons(binary, list);
         }
         (handle_term, list)
     };

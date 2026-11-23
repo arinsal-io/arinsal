@@ -469,8 +469,7 @@ fn load_error(code: i32) -> O {
 
 fn notice_term(heap: &mut ProcessHeap, notice: &Notice) -> Option<Term> {
     let reference = TermBuilder::new(heap)
-        .local_ref(arinsal_sched::unique::ordinary_ref_words(notice.reference))
-        .ok()?;
+        .local_ref(arinsal_sched::unique::ordinary_ref_words(notice.reference));
     let tag = match notice.error {
         None => crate::atom_cache::put(notice.tag),
         Some(code) => {
@@ -618,7 +617,7 @@ pub(crate) fn try_load(
     match result {
         Ok((ok_term, None)) => build(process, &ok_or_error("ok", ok_term)),
         Ok((ok_term, Some(reference))) => {
-            let reference = crate::signals::reference(process, reference)?;
+            let reference = crate::signals::reference(process, reference);
             let ok_term = build(process, &ok_term)?;
             let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             TermBuilder::new(&mut heap)
@@ -880,7 +879,7 @@ pub(crate) fn try_unload(
     match result {
         Ok((ok_term, None)) => build(process, &ok_or_error("ok", ok_term)),
         Ok((ok_term, Some(reference))) => {
-            let reference = crate::signals::reference(process, reference)?;
+            let reference = crate::signals::reference(process, reference);
             let ok_term = build(process, &ok_term)?;
             let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             TermBuilder::new(&mut heap)
@@ -994,12 +993,9 @@ fn pid_counts(process: &mut Process, items: &[(Pid, i64)]) -> Result<Term, VmErr
     for (pid, count) in items.iter().rev() {
         let pid = pid.to_term().ok_or_else(badarg)?;
         let count = Term::small(*count).ok_or_else(badarg)?;
-        let pair = TermBuilder::new(&mut heap)
-            .tuple(&[pid, count])
-            .map_err(|_| badarg())?;
-        list = TermBuilder::new(&mut heap)
-            .cons(pair, list)
-            .map_err(|_| badarg())?;
+        let mut builder = TermBuilder::new(&mut heap);
+        let pair = builder.tuple2(pid, count);
+        list = builder.cons(pair, list);
     }
     Ok(list)
 }
@@ -1048,14 +1044,14 @@ pub(crate) fn monitor(
                     _ => {
                         let reference = add_proc(handle, pid, flag, false);
                         drop(table);
-                        return crate::signals::reference(process, reference);
+                        return Ok(crate::signals::reference(process, reference));
                     }
                 }
             }
         }
     };
     let (kind, tag) = immediate.expect("immediate notification");
-    let reference = crate::signals::reference(process, arinsal_sched::unique::next_ref_id())?;
+    let reference = crate::signals::reference(process, arinsal_sched::unique::next_ref_id());
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     let message = TermBuilder::new(&mut heap)
         .tuple(&[

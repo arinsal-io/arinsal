@@ -347,7 +347,7 @@ impl Process {
             .and_then(|entry| entry.view().reference_creator())
         {
             Some(owner) => crate::signals::pid_reference(self, reference, Pid::from_data(owner))?,
-            None => crate::signals::reference(self, reference)?,
+            None => crate::signals::reference(self, reference),
         };
         let (from_type, from) = if let Some(object) = port_object {
             // Port of erts/emulator/beam/erl_proc_sig_queue.c:4838-5056
@@ -423,7 +423,7 @@ pub(crate) fn down_message_on_sender(
     };
     let reference_term = match reference_creator {
         Some(owner) => crate::signals::pid_reference(process, reference, Pid::from_data(owner))?,
-        None => crate::signals::reference(process, reference)?,
+        None => crate::signals::reference(process, reference),
     };
     let from = target
         .to_term()

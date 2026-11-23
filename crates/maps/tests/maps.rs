@@ -95,7 +95,7 @@ fn differential_integer_maps_order_and_size() {
             return;
         };
         let mut heap = VecHeap::new();
-        let map = from_pairs(&pairs(n), &mut heap).unwrap();
+        let map = from_pairs(&pairs(n), &mut heap);
         assert_eq!(size(map), Ok(n));
         assert_eq!(map.is_hashmap(), n > 32, "n={n}");
         let actual: Vec<_> = iter(map)
@@ -108,10 +108,10 @@ fn differential_integer_maps_order_and_size() {
 }
 
 #[test]
-fn mutation_and_heap_full() {
+fn mutation_uses_heap_fragments_when_young_heap_is_full() {
     arinsal_term::init_global_literals();
     let mut heap = VecHeap::new();
-    let mut map = from_pairs(&pairs(100), &mut heap).unwrap();
+    let mut map = from_pairs(&pairs(100), &mut heap);
     for i in 1..=100 {
         map = update(map, small(i), small(i * 2), &mut heap).unwrap();
         assert_eq!(get(map, small(i)), Ok(Some(small(i * 2))));
@@ -128,19 +128,20 @@ fn mutation_and_heap_full() {
     );
     assert_eq!(get(small(42), small(1)), Err(MapError::Badmap(small(42))));
     let mut tiny = arinsal_term::ProcessHeap::with_words(2);
-    assert_eq!(from_pairs(&[], &mut tiny), Err(MapError::Allocation));
-    assert_eq!(tiny.used_words(), 0);
-    let original = from_pairs(&pairs(32), &mut heap).unwrap();
+    let empty = from_pairs(&[], &mut tiny);
+    assert_eq!(size(empty), Ok(0));
+    assert!(tiny.fragment_words() > 0);
+    let original = from_pairs(&pairs(32), &mut heap);
     let mut tiny = arinsal_term::ProcessHeap::with_words(5);
-    let result = put(original, small(33), small(33), &mut tiny);
-    assert!(matches!(result, Err(MapError::Allocation)));
-    assert_eq!(tiny.used_words(), 0);
-    let large_key = from_pairs(&pairs(33), &mut heap).unwrap();
+    let result = put(original, small(33), small(33), &mut tiny).unwrap();
+    assert_eq!(get(result, small(33)), Ok(Some(small(33))));
+    assert!(tiny.fragment_words() > 0);
+    let large_key = from_pairs(&pairs(33), &mut heap);
     let mut tiny = arinsal_term::ProcessHeap::with_words(1);
-    let result = put(large_key, small(34), small(34), &mut tiny);
-    assert!(matches!(result, Err(MapError::Allocation)));
-    assert_eq!(tiny.used_words(), 0);
-    let nested = from_pairs(&[(large_key, small(1))], &mut heap).unwrap();
+    let result = put(large_key, small(34), small(34), &mut tiny).unwrap();
+    assert_eq!(get(result, small(34)), Ok(Some(small(34))));
+    assert!(tiny.fragment_words() > 0);
+    let nested = from_pairs(&[(large_key, small(1))], &mut heap);
     assert_eq!(get(nested, large_key), Ok(Some(small(1))));
 }
 
@@ -148,8 +149,8 @@ fn mutation_and_heap_full() {
 fn no_op_updates_and_empty_merge_preserve_map_identity() {
     arinsal_term::init_global_literals();
     let mut heap = VecHeap::new();
-    let map = from_pairs(&pairs(4), &mut heap).unwrap();
-    let empty = from_pairs(&[], &mut heap).unwrap();
+    let map = from_pairs(&pairs(4), &mut heap);
+    let empty = from_pairs(&[], &mut heap);
     let unchanged = put_many(map, &[(small(2), small(2))], false, &mut heap).unwrap();
     assert_eq!(unchanged, map);
     assert_eq!(merge(empty, map, &mut heap).unwrap(), map);
@@ -160,7 +161,7 @@ fn no_op_updates_and_empty_merge_preserve_map_identity() {
 fn exact_multi_key_update_reuses_keys_and_allocates_one_flatmap() {
     arinsal_term::init_global_literals();
     let mut source_heap = VecHeap::new();
-    let original = from_pairs(&pairs(3), &mut source_heap).unwrap();
+    let original = from_pairs(&pairs(3), &mut source_heap);
     let keys = original.flatmap_keys_tuple().unwrap();
     let updates = [
         (small(1), small(11)),
@@ -182,8 +183,8 @@ fn exact_multi_key_update_reuses_keys_and_allocates_one_flatmap() {
 fn merge_reuses_a_containing_map_or_its_key_tuple() {
     arinsal_term::init_global_literals();
     let mut heap = VecHeap::new();
-    let left = from_pairs(&[(small(1), small(10)), (small(2), small(20))], &mut heap).unwrap();
-    let right_subset = from_pairs(&[(small(2), small(22))], &mut heap).unwrap();
+    let left = from_pairs(&[(small(1), small(10)), (small(2), small(20))], &mut heap);
+    let right_subset = from_pairs(&[(small(2), small(22))], &mut heap);
     let merged = merge(left, right_subset, &mut heap).unwrap();
     assert_eq!(merged.flatmap_keys_tuple(), left.flatmap_keys_tuple());
     assert_eq!(get(merged, small(2)), Ok(Some(small(22))));
@@ -195,9 +196,8 @@ fn merge_reuses_a_containing_map_or_its_key_tuple() {
             (small(3), small(31)),
         ],
         &mut heap,
-    )
-    .unwrap();
-    let left_subset = from_pairs(&[(small(2), small(200))], &mut heap).unwrap();
+    );
+    let left_subset = from_pairs(&[(small(2), small(200))], &mut heap);
     assert_eq!(merge(left_subset, right, &mut heap), Ok(right));
 }
 
@@ -206,13 +206,13 @@ fn equal_key_merge_mutates_the_heap_map_to_use_literal_keys() {
     arinsal_term::init_global_literals();
     let source_pairs = [(small(1), small(10)), (small(2), small(20))];
     let mut source_heap = VecHeap::new();
-    let source = from_pairs(&source_pairs, &mut source_heap).unwrap();
+    let source = from_pairs(&source_pairs, &mut source_heap);
     let mut literals = LiteralArea::new();
     let literal_map = literals.copy_from(source).unwrap();
     let literal_keys = literal_map.flatmap_keys_tuple().unwrap();
 
     let mut heap = VecHeap::new();
-    let right = from_pairs(&[(small(1), small(11)), (small(2), small(21))], &mut heap).unwrap();
+    let right = from_pairs(&[(small(1), small(11)), (small(2), small(21))], &mut heap);
     assert!(!right.flatmap_keys_tuple().unwrap().is_literal());
 
     let merged = merge(literal_map, right, &mut heap).unwrap();
@@ -224,10 +224,8 @@ fn equal_key_merge_mutates_the_heap_map_to_use_literal_keys() {
 fn exact_multi_update_reports_the_first_sorted_missing_key() {
     arinsal_term::init_global_literals();
     let mut heap = VecHeap::new();
-    let map = from_pairs(&[], &mut heap).unwrap();
-    let float = arinsal_term::TermBuilder::new(&mut heap)
-        .float(42.0)
-        .unwrap();
+    let map = from_pairs(&[], &mut heap);
+    let float = arinsal_term::TermBuilder::new(&mut heap).float(42.0);
     let result = put_many(
         map,
         &[(float, small(1)), (small(42), small(2))],
@@ -250,7 +248,7 @@ fn builder_preserves_last_duplicate() {
         ])
         .unwrap();
     assert_eq!(get(map, small(1)), Ok(Some(small(9))));
-    let zero = builder.float(0.0).unwrap();
+    let zero = builder.float(0.0);
     let nested_int = builder.tuple(&[small(2)]).unwrap();
     let nested_float = builder.tuple(&[zero]).unwrap();
     let map = builder
@@ -309,7 +307,7 @@ fn differential_aliases_survive_existing_key_replacement() {
         };
         let mut heap = VecHeap::new();
         let entries: Vec<_> = (1..=n).map(|key| (small(key), small(0))).collect();
-        let old = from_pairs(&entries, &mut heap).unwrap();
+        let old = from_pairs(&entries, &mut heap);
         let tuple_alias = arinsal_term::TermBuilder::new(&mut heap)
             .tuple(&[old])
             .unwrap();
@@ -365,7 +363,7 @@ fn differential_mixed_flatmap_keys() {
             )
         })
         .collect();
-    let map = from_pairs(&pairs, &mut heap).unwrap();
+    let map = from_pairs(&pairs, &mut heap);
     let actual = O::list(
         iter(map)
             .unwrap()
@@ -453,7 +451,7 @@ fn differential_mixed_flatmap_keys_via_put() {
     let actual: Vec<O> = orders
         .iter()
         .map(|order| {
-            let mut map = from_pairs(&[], &mut heap).unwrap();
+            let mut map = from_pairs(&[], &mut heap);
             for &i in order {
                 map = put(map, terms[i], small(i as i64 + 1), &mut heap).unwrap();
             }
@@ -504,7 +502,7 @@ fn differential_random_integer_updates() {
         return;
     };
     let mut heap = VecHeap::new();
-    let mut map = from_pairs(&[], &mut heap).unwrap();
+    let mut map = from_pairs(&[], &mut heap);
     for (key, value, is_remove) in operations {
         map = if is_remove {
             remove(map, small(key), &mut heap).unwrap()
@@ -537,7 +535,7 @@ fn iterator_protocol() {
     use arinsal_maps::{iterator_term, iterator_term_reversed, next_term};
     for n in [0, 2, 32, 33, 100] {
         let mut heap = VecHeap::new();
-        let map = from_pairs(&pairs(n), &mut heap).unwrap();
+        let map = from_pairs(&pairs(n), &mut heap);
         for ordered in [false, true] {
             let mut cursor = iterator_term(map, ordered, &mut heap).unwrap();
             // SAFETY: iterator and map live in heap throughout the loop.
@@ -610,7 +608,7 @@ fn differential_mixed_hamt_keys() {
             )
         })
         .collect();
-    let map = from_pairs(&pairs, &mut heap).unwrap();
+    let map = from_pairs(&pairs, &mut heap);
     assert!(map.is_hashmap());
     let actual = O::list(
         iter(map)
@@ -663,7 +661,7 @@ fn differential_map_keys_500_cases() {
         let small_key = arinsal_term::from_owned(&small_owned, &mut heap).unwrap();
         assert!(large.is_hashmap());
 
-        let empty = from_pairs(&[], &mut heap).unwrap();
+        let empty = from_pairs(&[], &mut heap);
         let one = put(empty, large, small(i), &mut heap).unwrap();
         let first = get(one, large).unwrap().unwrap();
         let two = put(one, small_key, small(i + 1), &mut heap).unwrap();
@@ -740,14 +738,14 @@ fn differential_error_reasons_and_helpers() {
         ])
     );
     let mut heap = VecHeap::new();
-    let empty = from_pairs(&[], &mut heap).unwrap();
+    let empty = from_pairs(&[], &mut heap);
     assert_eq!(
         update(empty, small(9), small(1), &mut heap),
         Err(MapError::Badkey(small(9)))
     );
     assert_eq!(get(small(42), small(1)), Err(MapError::Badmap(small(42))));
-    let left = from_pairs(&[(small(1), small(1)), (small(2), small(2))], &mut heap).unwrap();
-    let right = from_pairs(&[(small(1), small(9)), (small(3), small(3))], &mut heap).unwrap();
+    let left = from_pairs(&[(small(1), small(1)), (small(2), small(2))], &mut heap);
+    let right = from_pairs(&[(small(1), small(9)), (small(3), small(3))], &mut heap);
     let merged = arinsal_maps::merge(left, right, &mut heap).unwrap();
     assert_eq!(
         arinsal_maps::to_list(merged).unwrap(),
@@ -787,7 +785,7 @@ fn differential_flat_iterator_term_shape() {
         return;
     };
     let mut heap = VecHeap::new();
-    let map = from_pairs(&[(small(1), small(10)), (small(2), small(20))], &mut heap).unwrap();
+    let map = from_pairs(&[(small(1), small(10)), (small(2), small(20))], &mut heap);
     let native = iterator_term(map, false, &mut heap).unwrap();
     let ordered = iterator_term(map, true, &mut heap).unwrap();
     let native_next = next_term(native, &mut heap).unwrap();
@@ -828,7 +826,7 @@ fn differential_predefined_atoms_and_map_key_in_hamt() {
             )
         })
         .collect();
-    let map = from_pairs(&pairs, &mut heap).unwrap();
+    let map = from_pairs(&pairs, &mut heap);
     let actual = O::list(
         iter(map)
             .unwrap()
@@ -879,7 +877,7 @@ fn differential_generated_flatmaps() {
                 )
             })
             .collect();
-        let map = from_pairs(&pairs, &mut heap).unwrap();
+        let map = from_pairs(&pairs, &mut heap);
         let actual = O::list(
             iter(map)
                 .unwrap()
@@ -949,7 +947,7 @@ fn differential_generated_hamt_keys() {
             )
         })
         .collect();
-    let map = from_pairs(&pairs, &mut heap).unwrap();
+    let map = from_pairs(&pairs, &mut heap);
     assert!(map.is_hashmap());
     let actual = O::list(
         iter(map)
@@ -1004,7 +1002,7 @@ fn differential_term_to_binary_integer_maps() {
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect();
         let mut heap = VecHeap::new();
-        let map = from_pairs(&pairs(n), &mut heap).unwrap();
+        let map = from_pairs(&pairs(n), &mut heap);
         let owned = O::Map(
             arinsal_maps::term_to_binary_pairs(map)
                 .unwrap()
@@ -1067,7 +1065,7 @@ fn differential_term_to_binary_mixed_hamt() {
             )
         })
         .collect();
-    let map = from_pairs(&pairs, &mut heap).unwrap();
+    let map = from_pairs(&pairs, &mut heap);
     let owned = O::Map(
         arinsal_maps::term_to_binary_pairs(map)
             .unwrap()
@@ -1141,7 +1139,7 @@ fn differential_instruction_update_bodies() {
         panic!("reference returned unexpected term");
     };
     let mut heap = VecHeap::new();
-    let mut map = arinsal_maps::gc_new_map(2, |i| small([100, 0][i]), &mut heap).unwrap();
+    let mut map = arinsal_maps::gc_new_map(2, |i| small([100, 0][i]), &mut heap);
     let mut maps = vec![map];
     for (exact, batch) in &ops {
         let arg = |i: usize| {
@@ -1190,7 +1188,7 @@ fn differential_instruction_update_bodies() {
 fn put_and_update_release_unused_words() {
     arinsal_term::init_global_literals();
     let mut heap = arinsal_term::ProcessHeap::with_words(4096);
-    let map = from_pairs(&pairs(4), &mut heap).unwrap();
+    let map = from_pairs(&pairs(4), &mut heap);
     let used = heap.used_words();
     assert_eq!(put(map, small(2), small(2), &mut heap), Ok(map));
     assert_eq!(update(map, small(2), small(2), &mut heap), Ok(map));

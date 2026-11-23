@@ -70,7 +70,7 @@ fn to_list_order_small_vs_erl() {
     let pairs = (1..=32)
         .map(|key| (small(key), small(key * 3)))
         .collect::<Vec<_>>();
-    let map = from_pairs(&pairs, &mut heap).unwrap();
+    let map = from_pairs(&pairs, &mut heap);
     assert_eq!(local_pairs(map), expected);
 }
 
@@ -104,7 +104,7 @@ fn to_list_order_large_vs_erl() {
         .iter()
         .map(|key| (small(*key), small(key * 2)))
         .collect::<Vec<_>>();
-    let map = from_pairs(&pairs, &mut heap).unwrap();
+    let map = from_pairs(&pairs, &mut heap);
     assert_eq!(local_pairs(map), expected);
 }
 
@@ -133,7 +133,7 @@ fn put_update_remove_sequences_vs_erl() {
     );
     let expected = erl(&eval);
     let mut heap = VecHeap::new();
-    let mut map = from_pairs(&[], &mut heap).unwrap();
+    let mut map = from_pairs(&[], &mut heap);
     for (kind, key, value) in operations {
         map = match kind {
             0 => put(map, small(key), small(value), &mut heap).unwrap(),
@@ -164,8 +164,8 @@ fn merge_vs_erl() {
     let right = (41..=120)
         .map(|key| (small(key), small(-key)))
         .collect::<Vec<_>>();
-    let left = from_pairs(&left, &mut heap).unwrap();
-    let right = from_pairs(&right, &mut heap).unwrap();
+    let left = from_pairs(&left, &mut heap);
+    let right = from_pairs(&right, &mut heap);
     assert_eq!(
         local_pairs(merge(left, right, &mut heap).unwrap()),
         expected
@@ -218,7 +218,7 @@ fn term_to_binary_roundtrip_vs_erl() {
     let pairs = (1..=200)
         .map(|key| (small(key), small(key * 5)))
         .collect::<Vec<_>>();
-    let map = from_pairs(&pairs, &mut heap).unwrap();
+    let map = from_pairs(&pairs, &mut heap);
     let encoded_order = arinsal_maps::term_to_binary_pairs(map).unwrap();
     let owned = O::Map(
         encoded_order
@@ -257,22 +257,19 @@ fn remove_take_without_and_empty_map_sizes_vs_erl() {
             .map(|key| (small(key), small(key * 10)))
             .collect::<Vec<_>>(),
         &mut heap,
-    )
-    .unwrap();
+    );
     let large = from_pairs(
         &(1..=80)
             .map(|key| (small(key), small(key * 10)))
             .collect::<Vec<_>>(),
         &mut heap,
-    )
-    .unwrap();
+    );
     let shrinking = from_pairs(
         &(1..=33)
             .map(|key| (small(key), small(key * 10)))
             .collect::<Vec<_>>(),
         &mut heap,
-    )
-    .unwrap();
+    );
 
     let flat_remove = remove(flat, small(4), &mut heap).unwrap();
     let flat_take_map = remove(flat, small(4), &mut heap).unwrap();
@@ -289,7 +286,7 @@ fn remove_take_without_and_empty_map_sizes_vs_erl() {
     assert!(!shrinking_remove.is_hashmap());
     assert_eq!(arinsal_maps::size(shrinking_remove), Ok(32));
 
-    let empty = arinsal_maps::new(&mut heap).unwrap();
+    let empty = arinsal_maps::new(&mut heap);
     let encoded_empty =
         arinsal_etf::encode(&local_map(empty), arinsal_etf::EncodeOptions::default());
     let actual = O::Tuple(vec![
@@ -319,9 +316,9 @@ fn empty_map_literal_sharing_and_fill_vs_erl() {
     let mut heap = VecHeap::new();
     let key = Term::atom(arinsal_term::global_atoms().intern("key").unwrap());
     let value = Term::atom(arinsal_term::global_atoms().intern("value").unwrap());
-    let empty = arinsal_maps::new(&mut heap).unwrap();
+    let empty = arinsal_maps::new(&mut heap);
     let filled = arinsal_maps::put(empty, key, value, &mut heap).unwrap();
-    let direct = from_pairs(&[(key, value)], &mut heap).unwrap();
+    let direct = from_pairs(&[(key, value)], &mut heap);
     let encode = |map| arinsal_etf::encode(&local_map(map), arinsal_etf::EncodeOptions::default());
     let actual = O::Tuple(vec![
         O::Int(arinsal_term::size_object(empty) as i64),
@@ -358,25 +355,23 @@ fn take_and_flatmap_next_vs_erl() {
     let flat_pairs = (1..=8)
         .map(|key| (tuple_key(key, &mut heap), small(key * 10)))
         .collect::<Vec<_>>();
-    let flat = from_pairs(&flat_pairs, &mut heap).unwrap();
+    let flat = from_pairs(&flat_pairs, &mut heap);
     let large = from_pairs(
         &(1..=80)
             .map(|key| (small(key), small(key * 10)))
             .collect::<Vec<_>>(),
         &mut heap,
-    )
-    .unwrap();
+    );
     let shrinking = from_pairs(
         &(1..=33)
             .map(|key| (small(key), small(key * 10)))
             .collect::<Vec<_>>(),
         &mut heap,
-    )
-    .unwrap();
+    );
     let one_key = tuple_key(1, &mut heap);
     let one_atom = Term::atom(arinsal_term::global_atoms().intern("one").unwrap());
-    let one = from_pairs(&[(one_key, one_atom)], &mut heap).unwrap();
-    let empty = arinsal_maps::new(&mut heap).unwrap();
+    let one = from_pairs(&[(one_key, one_atom)], &mut heap);
+    let empty = arinsal_maps::new(&mut heap);
 
     let taken = |map: Term, key: Term, heap: &mut VecHeap| match take(map, key, heap).unwrap() {
         Some((value, rest)) => {
@@ -396,9 +391,7 @@ fn take_and_flatmap_next_vs_erl() {
     let k1 = tuple_key(1, &mut heap);
     let x = Term::atom(arinsal_term::global_atoms().intern("x").unwrap());
     let tail = Term::atom(arinsal_term::global_atoms().intern("tail").unwrap());
-    let tail_list = arinsal_term::TermBuilder::new(&mut heap)
-        .cons(tail, Term::NIL)
-        .unwrap();
+    let tail_list = arinsal_term::TermBuilder::new(&mut heap).cons(tail, Term::NIL);
     let actual = O::Tuple(vec![
         taken(flat, k4, &mut heap),
         taken(flat, k9, &mut heap),

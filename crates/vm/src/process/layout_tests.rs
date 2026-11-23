@@ -76,9 +76,9 @@ fn collection_publishes_the_new_heap_to_the_native_header() {
     process.ensure_objv(1 << 14, &mut []);
     let (heap, hend) = process.heap.heap_bounds();
     let (htop, stop) = process.heap.heap_cursor();
-    assert_ne!(
-        (heap, hend),
-        before,
+    similar_asserts::assert_eq!(
+        (heap, hend) == before,
+        false,
         "the collection must move or grow the heap"
     );
     assert_eq!(process.heap.abi.heap, heap);
@@ -120,7 +120,7 @@ fn post_bif_result_root_survives_collection_in_the_fast_arm() {
         0,
     );
     assert_eq!(stats.collections, 1);
-    assert_ne!(roots[0], result);
+    similar_asserts::assert_eq!(roots[0] == result, false);
     assert_eq!(arinsal_term::to_owned(roots[0]).unwrap(), expected);
 }
 
@@ -181,9 +181,7 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
         let stack = TermBuilder::new(&mut process.heap)
             .pos_bignum_from_digits(&digits)
             .unwrap();
-        let ftrace = TermBuilder::new(&mut process.heap)
-            .tuple3(stack, Term::NIL, Term::NIL)
-            .unwrap();
+        let ftrace = TermBuilder::new(&mut process.heap).tuple3(stack, Term::NIL, Term::NIL);
         process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_ERROR;
         process.heap.abi.exc.fvalue = Term::small(1).unwrap().tagged_word();
         process.heap.abi.ftrace = ftrace.tagged_word();

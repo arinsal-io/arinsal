@@ -447,13 +447,12 @@ impl HashStorage {
         }
     }
 
-    /// Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
+    /// Port of erts/emulator/beam/erl_db_hash.c (hash_to_ix), OTP-29.1.1.
     #[inline]
     pub(super) fn slot_index(&self, hval: u64) -> usize {
-        let nactive = self.nactive.load(Ordering::Acquire);
         let szm = self.szm.load(Ordering::Acquire);
         let index = hval as usize & szm;
-        if index >= nactive {
+        if index >= self.nactive.load(Ordering::Relaxed) {
             index & (szm >> 1)
         } else {
             index
@@ -1193,8 +1192,9 @@ impl HashStorage {
     }
 
     /// One bucket split; false when another thread is resizing or nothing is left to do.
+    // Port of erts/emulator/beam/erl_db_hash.c (grow), OTP-29.1.1.
     fn grow_one(&self, hash: u64) -> bool {
-        let Some(_resize) = self.begin_resizing() else {
+        let Some(resize) = self.begin_resizing() else {
             return false;
         };
         let nitems = self.estimated_items(hash);
@@ -1222,35 +1222,42 @@ impl HashStorage {
         let destination = old_active;
         let source_lock = self.stripe_index(source);
         let destination_lock = self.stripe_index(destination);
-        if source_lock == destination_lock {
-            let mut buckets = self.stripes[source_lock].buckets.write();
-            let source_index = source >> self.lock_shift;
-            let destination_index = destination >> self.lock_shift;
-            let (keep, moved) =
-                split_bucket_chain(buckets[source_index].head.take(), destination, new_mask);
-            buckets[source_index].head = keep;
-            buckets[destination_index].head = moved;
-        } else if source_lock < destination_lock {
-            let mut source_buckets = self.stripes[source_lock].buckets.write();
-            let mut destination_buckets = self.stripes[destination_lock].buckets.write();
+        let (mut source_buckets, destination_buckets) = if source_lock <= destination_lock {
+            let source_buckets = self.stripes[source_lock].buckets.write();
+            let destination_buckets = (source_lock != destination_lock)
+                .then(|| self.stripes[destination_lock].buckets.write());
+            (source_buckets, destination_buckets)
+        } else {
+            let destination_buckets = self.stripes[destination_lock].buckets.write();
+            let source_buckets = self.stripes[source_lock].buckets.write();
+            (source_buckets, Some(destination_buckets))
+        };
+
+        // The routing change and the split share the same write-lock scope.
+        self.nactive.store(old_active + 1, Ordering::Relaxed);
+        if source == 0 {
+            self.szm.store(new_mask, Ordering::Release);
+        }
+        drop(resize);
+
+        let source_index = source >> self.lock_shift;
+        let destination_index = destination >> self.lock_shift;
+        if let Some(mut destination_buckets) = destination_buckets {
             split_bucket(
-                &mut source_buckets[source >> self.lock_shift],
-                &mut destination_buckets[destination >> self.lock_shift],
+                &mut source_buckets[source_index],
+                &mut destination_buckets[destination_index],
                 destination,
                 new_mask,
             );
         } else {
-            let mut destination_buckets = self.stripes[destination_lock].buckets.write();
-            let mut source_buckets = self.stripes[source_lock].buckets.write();
-            split_bucket(
-                &mut source_buckets[source >> self.lock_shift],
-                &mut destination_buckets[destination >> self.lock_shift],
+            let (keep, moved) = split_bucket_chain(
+                source_buckets[source_index].head.take(),
                 destination,
                 new_mask,
             );
+            source_buckets[source_index].head = keep;
+            source_buckets[destination_index].head = moved;
         }
-        self.szm.store(new_mask, Ordering::Relaxed);
-        self.nactive.store(old_active + 1, Ordering::Release);
         true
     }
 

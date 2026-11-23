@@ -453,10 +453,9 @@ pub(crate) fn flush_monitor_trap(reference: Term, result: Term) -> VmError {
     ))
 }
 
-pub(crate) fn reference(process: &mut Process, id: u64) -> Result<Term, VmError> {
+pub(crate) fn reference(process: &mut Process, id: u64) -> Term {
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     Term::local_ref(&mut heap, arinsal_sched::unique::ordinary_ref_words(id))
-        .map_err(|error| VmError::Unsupported(format!("reference allocation: {error:?}")))
 }
 
 /// Create a local PID reference whose creator is `owner`.
@@ -679,7 +678,7 @@ pub(crate) fn monitor_port(
     let reference_term = if alias_mode.is_some() {
         pid_reference(process, reference_id, me)?
     } else {
-        reference(process, reference_id)?
+        reference(process, reference_id)
     };
     // Port of erts/emulator/beam/bif.c:895-945 (monitor/3, type `port`), OTP-29.1.1.
     let local_node = || global_atoms().get(crate::node_tables::this_node().0);
@@ -1311,8 +1310,7 @@ pub(crate) fn group_leader_reply(
     success: bool,
 ) -> Result<(), VmError> {
     let mut heap = arinsal_term::message::MessageHeapBlock::with_words(6);
-    let reference = Term::local_ref(&mut heap, arinsal_sched::unique::ordinary_ref_words(id))
-        .map_err(|error| VmError::Unsupported(format!("group leader reference: {error:?}")))?;
+    let reference = Term::local_ref(&mut heap, arinsal_sched::unique::ordinary_ref_words(id));
     let reply = TermBuilder::new(&mut heap)
         .tuple(&[
             reference,
@@ -1594,7 +1592,7 @@ pub(crate) fn send_noproc_down(
     let reference = if alias_mode.is_some() {
         pid_reference(process, id, me)?
     } else {
-        reference(process, id)?
+        reference(process, id)
     };
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     let down = TermBuilder::new(&mut heap)
@@ -1705,7 +1703,7 @@ pub(crate) fn alive_response(
     id: u64,
     alive: bool,
 ) -> Result<(), VmError> {
-    let reference = reference(process, id)?;
+    let reference = reference(process, id);
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     let tuple = TermBuilder::new(&mut heap)
         .tuple(&[
@@ -1784,7 +1782,7 @@ pub(crate) fn trace_delivered(
         return Err(badarg("trace_delivered/1"));
     }
     let id = process.next_ref();
-    let reference = reference(process, id)?;
+    let reference = reference(process, id);
     let reply = arinsal_etf::OwnedTerm::Tuple(vec![
         arinsal_etf::OwnedTerm::Atom("trace_delivered".into()),
         to_owned(target).map_err(|_| badarg("trace_delivered/1"))?,

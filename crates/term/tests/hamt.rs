@@ -17,7 +17,7 @@ fn key(index: usize, builder: &mut TermBuilder<'_, VecHeap>) -> Term {
     let n = index as i64;
     match index % 6 {
         0 => Term::small(n + 100_000).unwrap(),
-        1 => builder.float(n as f64 + 0.5).unwrap(),
+        1 => builder.float(n as f64 + 0.5),
         2 => builder.tuple(&[Term::small(n).unwrap()]).unwrap(),
         3 => builder.list_from_iter([Term::small(n).unwrap()]).unwrap(),
         4 => builder.binary(&(index as u32).to_be_bytes()).unwrap(),
@@ -139,7 +139,7 @@ fn differential_5000_mixed_maps() {
             (numbers.len() == 10).then_some(numbers)
         })
         .collect::<Vec<_>>();
-    assert_eq!(
+    similar_asserts::assert_eq!(
         rows.len(),
         5_000,
         "erl output: {}",
@@ -149,7 +149,7 @@ fn differential_5000_mixed_maps() {
         let mut heap = VecHeap::new();
         let mut builder = TermBuilder::new(&mut heap);
         let mut pairs = Vec::new();
-        let float_one = builder.float(1.0).unwrap();
+        let float_one = builder.float(1.0);
         if count(case) > 32 {
             pairs.push((Term::small(1).unwrap(), Term::small(17).unwrap()));
             pairs.push((float_one, Term::small(19).unwrap()));
@@ -180,7 +180,7 @@ fn differential_5000_mixed_maps() {
         };
         let mut ordered_heap = VecHeap::new();
         let ordered = from_owned(&ordered_owned, &mut ordered_heap).unwrap();
-        assert_eq!(
+        similar_asserts::assert_eq!(
             [
                 make_hash2(map) as u64,
                 phash(map, 1_u64 << 32).unwrap(),
@@ -196,10 +196,7 @@ fn differential_5000_mixed_maps() {
         changed.push((float_one, Term::small(case as i64).unwrap()));
         let changed_map = builder.flatmap_from_pairs(&changed).unwrap();
         changed.retain(|(key, _)| !exact_eq(*key, float_one));
-        changed.push((
-            builder.float(2.0).unwrap(),
-            Term::small(case as i64).unwrap(),
-        ));
+        changed.push((builder.float(2.0), Term::small(case as i64).unwrap()));
         let changed_key_map = builder.flatmap_from_pairs(&changed).unwrap();
         let flat = builder
             .flatmap_from_pairs(&[
@@ -212,7 +209,7 @@ fn differential_5000_mixed_maps() {
             std::cmp::Ordering::Equal => 1,
             std::cmp::Ordering::Greater => 2,
         };
-        assert_eq!(
+        similar_asserts::assert_eq!(
             [
                 sign(cmp(map, changed_map)),
                 sign(cmp(map, changed_key_map)),
@@ -226,17 +223,17 @@ fn differential_5000_mixed_maps() {
         let mut copied_heap = VecHeap::new();
         let copied = copy_term(map, &mut copied_heap).unwrap();
         assert!(exact_eq(map, copied), "copy case {case}");
-        assert_eq!(
+        similar_asserts::assert_eq!(
             node_shapes(map),
             node_shapes(copied),
             "copy shape case {case}"
         );
-        assert_eq!(
+        similar_asserts::assert_eq!(
             size_object(map),
             copied_heap.used_words(),
             "copy size case {case}"
         );
-        assert_eq!(
+        similar_asserts::assert_eq!(
             to_owned(copied).unwrap(),
             owned_map.clone(),
             "copy order case {case}"
@@ -244,12 +241,12 @@ fn differential_5000_mixed_maps() {
         let mut rebuilt_heap = VecHeap::new();
         let rebuilt = from_owned(&owned_map, &mut rebuilt_heap).unwrap();
         assert!(exact_eq(map, rebuilt), "owned case {case}");
-        assert_eq!(
+        similar_asserts::assert_eq!(
             internal_hash(map),
             internal_hash(rebuilt),
             "owned structure case {case}"
         );
-        assert_eq!(
+        similar_asserts::assert_eq!(
             cmp(map, rebuilt),
             std::cmp::Ordering::Equal,
             "compare case {case}"
@@ -300,7 +297,7 @@ fn differential_mixed_hamt_comparison_sizes() {
     for (size, expected) in sizes.into_iter().zip(expected) {
         let mut heap = VecHeap::new();
         let mut builder = TermBuilder::new(&mut heap);
-        let float_one = builder.float(1.0).unwrap();
+        let float_one = builder.float(1.0);
         let mut pairs = vec![
             (Term::small(1).unwrap(), Term::small(17).unwrap()),
             (float_one, Term::small(19).unwrap()),
@@ -310,7 +307,7 @@ fn differential_mixed_hamt_comparison_sizes() {
             let n = key_index as i64;
             let key = match key_index % 6 {
                 0 => Term::small(n + 100_000).unwrap(),
-                1 => builder.float(n as f64 + 0.5).unwrap(),
+                1 => builder.float(n as f64 + 0.5),
                 2 => builder.tuple(&[Term::small(n).unwrap()]).unwrap(),
                 3 => builder.list_from_iter([Term::small(n).unwrap()]).unwrap(),
                 4 => builder.binary(&(key_index as u32).to_be_bytes()).unwrap(),
@@ -336,7 +333,7 @@ fn differential_mixed_hamt_comparison_sizes() {
             .into_iter()
             .filter(|(key, _)| !exact_eq(*key, float_one))
             .collect::<Vec<_>>();
-        let float_two = builder.float(2.0).unwrap();
+        let float_two = builder.float(2.0);
         key_pairs.push((float_two, Term::small(4).unwrap()));
         let changed_key = builder.flatmap_from_pairs(&key_pairs).unwrap();
         assert!(map.is_hashmap() && changed.is_hashmap() && changed_key.is_hashmap());
@@ -369,14 +366,14 @@ fn nested_hamt_key_and_value() {
     assert!(inner.is_hashmap() && outer.is_hashmap());
     let mut copy_heap = VecHeap::new();
     let copy = copy_term(outer, &mut copy_heap).unwrap();
-    assert_eq!(size_object(outer), copy_heap.used_words());
-    assert_eq!(node_shapes(outer), node_shapes(copy));
+    similar_asserts::assert_eq!(size_object(outer), copy_heap.used_words());
+    similar_asserts::assert_eq!(node_shapes(outer), node_shapes(copy));
     assert!(exact_eq(outer, copy));
     let owned = to_owned(outer).unwrap();
     let mut owned_heap = VecHeap::new();
     let rebuilt = from_owned(&owned, &mut owned_heap).unwrap();
     assert!(exact_eq(outer, rebuilt));
-    assert_eq!(internal_hash(outer), internal_hash(rebuilt));
+    similar_asserts::assert_eq!(internal_hash(outer), internal_hash(rebuilt));
 
     #[cfg(not(miri))]
     {
@@ -408,7 +405,7 @@ fn nested_hamt_key_and_value() {
                 (values.len() == 4).then_some(values)
             })
             .unwrap();
-        assert_eq!(
+        similar_asserts::assert_eq!(
             [
                 make_hash2(outer) as u64,
                 phash(outer, 1_u64 << 32).unwrap(),
@@ -444,23 +441,23 @@ fn gc_boxed_word_counts_cover_all_subtags() {
         object[1] = 3; // SubBits flags live in the base pointer, not the header.
         // SAFETY: all four synthetic words are initialized and in bounds.
         let actual = unsafe { boxed_object_words(header, object.as_ptr()) };
-        assert_eq!(actual, words as usize);
+        similar_asserts::assert_eq!(actual, words as usize);
     }
     let header = 0x14 | (7 << 16);
     object[0] = header;
     // SAFETY: the synthetic fun header has seven in-bounds capture slots.
-    assert_eq!(unsafe { boxed_object_words(header, object.as_ptr()) }, 9);
+    similar_asserts::assert_eq!(unsafe { boxed_object_words(header, object.as_ptr()) }, 9);
     object[1] = 11;
-    assert_eq!(object[1], 11);
+    similar_asserts::assert_eq!(object[1], 11);
     // SAFETY: the synthetic flatmap declares eleven in-bounds values.
     // MAP_HEADER_FLATMAP is 0x12c (arity field 1); type 0 still reads the size word.
-    assert_eq!(unsafe { boxed_object_words(0x12c, object.as_ptr()) }, 14);
+    similar_asserts::assert_eq!(unsafe { boxed_object_words(0x12c, object.as_ptr()) }, 14);
     let bitmap = 0b1010_0000_0000_0101_u64;
     for (kind, words) in [(1, 5), (2, 18), (3, 6)] {
         let header = 0x2c | (kind << 6) | (bitmap << 16);
         // SAFETY: the synthetic HAMT node declares at most eighteen words.
         let actual = unsafe { boxed_object_words(header, object.as_ptr()) };
-        assert_eq!(actual, words);
+        similar_asserts::assert_eq!(actual, words);
     }
 }
 
@@ -475,16 +472,16 @@ fn flatmap_and_hamt_with_identical_entries_compare_equal() {
     let flat = TermBuilder::new(&mut heap)
         .flatmap_from_pairs(&pairs)
         .unwrap();
-    let hamt = build_hamt_from_unique(&pairs, &mut heap).unwrap();
+    let hamt = build_hamt_from_unique(&pairs, &mut heap);
     assert!(!flat.is_hashmap() && hamt.is_hashmap());
     assert!(exact_eq(flat, hamt));
     #[cfg(not(miri))]
-    assert_eq!(make_hash2(flat), make_hash2(hamt));
+    similar_asserts::assert_eq!(make_hash2(flat), make_hash2(hamt));
     let mut copied_heap = VecHeap::new();
     let copied = copy_term(hamt, &mut copied_heap).unwrap();
-    assert_eq!(node_shapes(hamt), node_shapes(copied));
-    assert_eq!(to_owned(hamt).unwrap(), to_owned(copied).unwrap());
-    assert_eq!(size_object(hamt), copied_heap.used_words());
+    similar_asserts::assert_eq!(node_shapes(hamt), node_shapes(copied));
+    similar_asserts::assert_eq!(to_owned(hamt).unwrap(), to_owned(copied).unwrap());
+    similar_asserts::assert_eq!(size_object(hamt), copied_heap.used_words());
 }
 
 /// The yielding constructor, run with a tiny budget so it yields inside every loop and sort,
@@ -509,14 +506,14 @@ fn yielding_builder_matches_straight_line_builder() {
             let expected = {
                 let keys: Vec<Term> = entries.iter().map(|e| e.0).collect();
                 let values: Vec<Term> = entries.iter().map(|e| e.1).collect();
-                arinsal_term::hashmap_from_ks_and_vs(&keys, &values, &mut expected_heap).unwrap()
+                arinsal_term::hashmap_from_ks_and_vs(&keys, &values, &mut expected_heap)
             };
             let hashed: Vec<(u64, Term, Term)> = entries
                 .iter()
                 .map(|&(k, v)| (hashmap_key_hash(k), k, v))
                 .collect();
             let mut heap = VecHeap::new();
-            let mut build = HashmapBuild::new(hashmap_leaves_hashed(&hashed, &mut heap).unwrap());
+            let mut build = HashmapBuild::new(hashmap_leaves_hashed(&hashed, &mut heap));
             let mut yields = 0;
             let actual = loop {
                 let mut reds = 7;
@@ -527,7 +524,7 @@ fn yielding_builder_matches_straight_line_builder() {
                 yields += 1;
             };
             assert!(yields > n / 20, "n={n} yielded {yields} times");
-            assert_eq!(node_shapes(expected), node_shapes(actual), "n={n}");
+            similar_asserts::assert_eq!(node_shapes(expected), node_shapes(actual), "n={n}");
             assert!(exact_eq(expected, actual), "n={n} duplicates={duplicates}");
         }
     }

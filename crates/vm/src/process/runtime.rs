@@ -107,14 +107,16 @@ pub(crate) struct TimerPause {
     time_left_ms: Option<u64>,
 }
 
-/// Text and counters returned by a scheduler-backed entry process.
+/// Value and process info returned by a scheduler-backed entry process.
 pub struct ScheduledResult {
     /// Printed Erlang result.
     pub text: String,
     /// Owned result for differential tests and callers that need structure.
     pub term: arinsal_etf::OwnedTerm,
-    /// Counters collected by the entry process.
-    pub stats: crate::Stats,
+    /// `process_info(self(), total_heap_size)` after the call, in words.
+    pub heap_words: usize,
+    /// `process_info(self(), garbage_collection)`'s `minor_gcs` value, reset by a major GC.
+    pub minor_gcs: u64,
 }
 
 impl Runtime {

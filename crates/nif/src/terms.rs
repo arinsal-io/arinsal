@@ -216,7 +216,7 @@ pub extern "C" fn enif_get_double(_: *mut ErlNifEnv, t: Term, out: *mut f64) -> 
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_make_long(e: *mut ErlNifEnv, n: c_long) -> Term {
-    built(env(e), |b| b.int_from_i64(n))
+    TermBuilder::new(&mut env(e).heap).int_from_i64(n)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_make_int(e: *mut ErlNifEnv, n: c_int) -> Term {
@@ -224,7 +224,7 @@ pub extern "C" fn enif_make_int(e: *mut ErlNifEnv, n: c_int) -> Term {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_make_ulong(e: *mut ErlNifEnv, n: c_ulong) -> Term {
-    built(env(e), |b| b.int_from_i128(n as i128))
+    TermBuilder::new(&mut env(e).heap).int_from_i128(n as i128)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_make_uint(e: *mut ErlNifEnv, n: c_uint) -> Term {
@@ -252,7 +252,7 @@ pub extern "C" fn enif_make_double(e: *mut ErlNifEnv, n: f64) -> Term {
     if !n.is_finite() {
         return enif_make_badarg(e);
     }
-    built(env(e), |b| b.float(n))
+    TermBuilder::new(&mut env(e).heap).float(n)
 }
 
 #[unsafe(no_mangle)]
@@ -477,7 +477,7 @@ pub extern "C" fn enif_get_tuple(
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_make_list_cell(e: *mut ErlNifEnv, h: Term, t: Term) -> Term {
-    built(env(e), |b| b.cons(h, t))
+    TermBuilder::new(&mut env(e).heap).cons(h, t)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_make_list_from_array(
@@ -1012,9 +1012,7 @@ pub extern "C" fn enif_make_map_from_arrays(
     // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
     let v = slice(vals, n);
     let pairs: Vec<_> = k.iter().copied().zip(v.iter().copied()).collect();
-    let Ok(m) = arinsal_maps::from_pairs(&pairs, &mut env(e).heap) else {
-        return 0;
-    };
+    let m = arinsal_maps::from_pairs(&pairs, &mut env(e).heap);
     // erl_nif.c (enif_make_map_from_arrays): duplicate keys make the call fail.
     if arinsal_maps::size(m).ok() != Some(n) {
         return 0;

@@ -7,7 +7,7 @@ use arinsal_spec::Opcode;
 use arinsal_term::{Atom, Term, TermBuilder, VecHeap, from_owned, global_atoms};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 // ---- vm_funs ----
 mod funs;
@@ -18,27 +18,8 @@ fn is_line_debug_instruction(file: &BeamFile, instruction: &BeamInstr) -> bool {
         && matches!(instruction.args.first(), Some(Operand::Atom(index)) if file.atom(*index).is_some_and(|kind| kind != "entry"))
 }
 
-/// How an import slot is called. Fixed at load and updated when the VM
-/// binds process-aware natives. The hot path loads this tag and makes one
-/// indirect call.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum ImportClass {
-    /// Not classified yet.
-    Fresh = 0,
-    /// Process-aware native resolved to one function pointer.
-    Native = 2,
-    /// `erlang:apply`, `make_fun`, or `fun_info`.
-    Fun = 3,
-    /// Erlang export whose slot may still need a load.
-    Remote = 5,
-    /// `bif.tab` entry with no implementation.
-    Unsupported = 6,
-    /// A native that depends on VM state or has a miss side effect.
-    Dynamic = 7,
-}
-
 /// Resolved external call.
+#[derive(Clone)]
 pub struct Import {
     /// Module name: the text of `module_atom`.
     pub module: &'static str,
@@ -50,49 +31,6 @@ pub struct Import {
     pub function_atom: Atom,
     /// Arity.
     pub arity: u8,
-    class: AtomicU8,
-    /// Packed native entry. Zero when [`ImportClass`] is not [`ImportClass::Native`].
-    native: AtomicUsize,
-}
-impl Clone for Import {
-    fn clone(&self) -> Self {
-        Self {
-            module: self.module,
-            function: self.function,
-            module_atom: self.module_atom,
-            function_atom: self.function_atom,
-            arity: self.arity,
-            class: AtomicU8::new(self.class.load(Ordering::Acquire)),
-            native: AtomicUsize::new(self.native.load(Ordering::Acquire)),
-        }
-    }
-}
-
-impl Import {
-    /// Call classification. [`ImportClass::Fresh`] until the VM binds the slot.
-    #[inline]
-    pub fn class(&self) -> ImportClass {
-        match self.class.load(Ordering::Acquire) {
-            2 => ImportClass::Native,
-            3 => ImportClass::Fun,
-            5 => ImportClass::Remote,
-            6 => ImportClass::Unsupported,
-            7 => ImportClass::Dynamic,
-            _ => ImportClass::Fresh,
-        }
-    }
-    /// Publish the classification. Safe to call before the module is shared.
-    pub fn set_class(&self, class: ImportClass) {
-        self.class.store(class as u8, Ordering::Release);
-    }
-    /// Opaque native entry written by the VM resolver.
-    pub fn set_native_bits(&self, bits: usize) {
-        self.native.store(bits, Ordering::Release);
-    }
-    /// Opaque native entry. Zero when this import is not a process-aware native.
-    pub fn native_bits(&self) -> usize {
-        self.native.load(Ordering::Acquire)
-    }
 }
 
 /// An exported function of a module.
@@ -965,8 +903,6 @@ pub(crate) fn build_imports(file: &BeamFile) -> Result<Vec<Import>, LoadError> {
                 module,
                 function,
                 arity: item.arity as u8,
-                class: AtomicU8::new(ImportClass::Fresh as u8),
-                native: AtomicUsize::new(0),
             })
         })
         .collect::<Result<Vec<_>, LoadError>>()
@@ -985,8 +921,6 @@ pub(crate) fn push_breakpoint_import(imports: &mut Vec<Import>) -> Result<u32, L
             .intern("breakpoint")
             .map_err(|_| LoadError::Atom("breakpoint".into()))?,
         arity: 3,
-        class: AtomicU8::new(ImportClass::Fresh as u8),
-        native: AtomicUsize::new(0),
     });
     Ok(index)
 }

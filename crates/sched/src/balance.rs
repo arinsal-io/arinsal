@@ -62,6 +62,9 @@ pub(crate) const FLG_EXEC: u32 = 1 << (FLG_BASE2 + 6);
 /// of each type (`ERTS_RUNQ_FLG_MSB_EXEC`, set on run queue 0 only).
 pub(crate) const FLG_MSB_EXEC: u32 = 1 << (FLG_BASE2 + 7);
 pub(crate) const FLG_MISC_OP: u32 = 1 << (FLG_BASE2 + 8);
+/// An orderly halt is in progress: the run queue schedules ports only
+/// (`ERTS_RUNQ_FLG_HALTING`, set by `handle_reap_ports`).
+pub(crate) const FLG_HALTING: u32 = 1 << (FLG_BASE2 + 9);
 pub(crate) const RUNQ_QMASK: u32 = (1 << PRIO_LEVELS) - 1;
 pub(crate) const PROC_QMASK: u32 = (1 << PROC_PRIO_LEVELS) - 1;
 pub(crate) const PORT_BIT: u32 = 1 << PORT_PRIO_LEVEL;
@@ -200,10 +203,15 @@ impl RunQueueBalance {
         self.flags.load(Ordering::Acquire) & PROC_QMASK
     }
 
-    /// Whether `runq_got_work_to_execute_flags` sees a process, port, or misc op.
+    /// `runq_got_work_to_execute_flags`: a halting run queue counts only its ports.
+    // Port of erts/emulator/beam/erl_process.c:117 (runq_got_work_to_execute_flags), OTP-29.1.1.
     #[inline]
     pub(crate) fn has_runnable_work(&self) -> bool {
-        self.flags.load(Ordering::Acquire) & (RUNQ_QMASK | FLG_MISC_OP) != 0
+        let flags = self.flags.load(Ordering::Acquire);
+        if flags & FLG_HALTING != 0 {
+            return flags & PORT_BIT != 0;
+        }
+        flags & (RUNQ_QMASK | FLG_MISC_OP) != 0
     }
 
     /// Port of erts/emulator/beam/erl_process.c:2977 (empty_runq / empty_runq_aux), OTP-29.1.1:

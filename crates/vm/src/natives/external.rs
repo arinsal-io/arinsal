@@ -318,12 +318,9 @@ fn return_ttb_state(
 ) -> Term {
     let bix = Term::small(bif_ix as i64).expect("BIF index fits a small");
     let result = {
-        let mut reservation = HeapReservation::new(&mut process.heap, 3 + 5)
-            .expect("HAlloc for the TTB magic reference and state tuple");
+        let mut reservation = HeapReservation::new(&mut process.heap, 3 + 5);
         let mut builder = TermBuilder::new(&mut reservation);
-        let mref = builder
-            .magic_ref(context)
-            .expect("reserved magic reference");
+        let mref = builder.magic_ref(context);
         builder
             .tuple(&[term, opts, mref, bix])
             .expect("reserved state tuple")
@@ -471,9 +468,7 @@ fn external_size(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64, arity: usize) 
         let size = arinsal_external::erts_encode_ext_size(&args[..arity], local_node_source)
             .map_err(encode_error)?;
         let size = u64::try_from(size).map_err(|_| TermError::SystemLimit)?;
-        TermBuilder::new(&mut process.heap)
-            .int_from_u64(size)
-            .map_err(|_| TermError::SystemLimit)
+        Ok(TermBuilder::new(&mut process.heap).int_from_u64(size))
     })();
     match result {
         Ok(value) => crate::native_hooks::raw(value),
@@ -720,10 +715,11 @@ fn b2t_export_context(
     debug_assert!(ctx.trap_bin.is_none());
     debug_assert!(ctx.state < B2tState::Decode);
     let mut owned = Box::new(ctx.into_owned().map_err(|error| (arg, error))?);
-    owned.trap_bin = Some(
-        create_holder(process, B2tHolder::new(None), ERTS_B2T_CONTEXT_SIZE)
-            .ok_or((arg, TermError::SystemLimit))?,
-    );
+    owned.trap_bin = Some(create_holder(
+        process,
+        B2tHolder::new(None),
+        ERTS_B2T_CONTEXT_SIZE,
+    ));
     Ok(owned)
 }
 
@@ -867,9 +863,7 @@ pub(crate) extern "C" fn erts_debug_dist_ext_to_term_2(
     if hsz < 0 {
         return bif_badarg(c_p);
     }
-    let Ok(mut factory) = HeapReservation::new(&mut process.heap, hsz as usize) else {
-        return bif_system_limit(c_p);
-    };
+    let mut factory = HeapReservation::new(&mut process.heap, hsz as usize);
     match erts_decode_dist_ext(None, &mut factory, &mut ede, true) {
         Some(result) => crate::native_hooks::raw(result),
         None => bif_badarg(c_p),

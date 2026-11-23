@@ -30,9 +30,9 @@ fn heap_filler_header(words: usize) -> u64 {
 pub(crate) fn produce<'a, H: HeapAlloc + ?Sized>(
     heap: &mut H,
     words: usize,
-) -> Result<(&'a mut [MaybeUninit<u64>], *mut u64), TermError> {
-    let ptr = heap.alloc(words).ok_or(TermError::HeapFull)?;
-    Ok((uninitialized_words(ptr, words), ptr))
+) -> (&'a mut [MaybeUninit<u64>], *mut u64) {
+    let ptr = heap.alloc_halloc(words);
+    (uninitialized_words(ptr, words), ptr)
 }
 
 /// Fresh words allocated with ERTS's merge-node fragment reserve.
@@ -40,11 +40,9 @@ fn produce_with_extra<'a, H: HeapAlloc + ?Sized>(
     heap: &mut H,
     words: usize,
     extra: usize,
-) -> Result<(&'a mut [MaybeUninit<u64>], *mut u64), TermError> {
-    let ptr = heap
-        .alloc_with_extra(words, extra)
-        .ok_or(TermError::HeapFull)?;
-    Ok((uninitialized_words(ptr, words), ptr))
+) -> (&'a mut [MaybeUninit<u64>], *mut u64) {
+    let ptr = heap.alloc_halloc_with_extra(words, extra);
+    (uninitialized_words(ptr, words), ptr)
 }
 
 fn uninitialized_words<'a>(ptr: *mut u64, words: usize) -> &'a mut [MaybeUninit<u64>] {
@@ -153,13 +151,13 @@ pub(crate) fn flatmap_from_sorted<H: HeapAlloc + ?Sized>(
     ks: &[Term],
     vs: &[Term],
     heap: &mut H,
-) -> Result<Term, TermError> {
+) -> Term {
     // Port of erts/emulator/beam/erl_map.c:379-457 (heap layout), OTP-29.1.1.
     let n = ks.len();
     if n == 0 {
         return super::empty_flatmap(heap);
     }
-    let (slice, ptr) = produce(heap, 4 + 2 * n)?;
+    let (slice, ptr) = produce(heap, 4 + 2 * n);
     slice[0].write((n as u64) << 6);
     for (slot, key) in slice[1..=n].iter_mut().zip(ks) {
         slot.write(bits(*key));
@@ -170,7 +168,7 @@ pub(crate) fn flatmap_from_sorted<H: HeapAlloc + ?Sized>(
     for (slot, value) in slice[4 + n..].iter_mut().zip(vs) {
         slot.write(bits(*value));
     }
-    Ok(term(ptr.wrapping_add(1 + n) as u64 | 2))
+    term(ptr.wrapping_add(1 + n) as u64 | 2)
 }
 
 /// Build the flatmap produced when deleting a HAMT key shrinks it to flatmap size.
@@ -183,12 +181,12 @@ pub(crate) fn flatmap_from_hashmap_without<H: HeapAlloc + ?Sized>(
     removed_key: Term,
     size: usize,
     heap: &mut H,
-) -> Result<Term, TermError> {
+) -> Term {
     if size == 0 {
         return super::empty_flatmap(heap);
     }
     let words = 4 + 2 * size;
-    let (block, ptr) = arinsal_term::alloc_terms(heap, words)?;
+    let (block, ptr) = arinsal_term::alloc_terms(heap, words);
     block[0] = term((size as u64) << 6);
     let map_at = size + 1;
     let values_at = map_at + 3;
@@ -216,7 +214,7 @@ pub(crate) fn flatmap_from_hashmap_without<H: HeapAlloc + ?Sized>(
             jx -= 1;
         }
     }
-    Ok(term(ptr.wrapping_add(map_at) as u64 | 2))
+    term(ptr.wrapping_add(map_at) as u64 | 2)
 }
 
 /// Hash-sorted HAMT from unique (or later-wins) key/value arrays.
@@ -238,7 +236,7 @@ fn hashmap_from_pairs<H: HeapAlloc + ?Sized>(
     leaves.finish_cells()?;
     let mut random = || arinsal_sched::erts_sched_local_random(0);
     Ok(
-        arinsal_term::hashmap_from_unsorted_array_with_random(&mut hxns, false, heap, &mut random)?
+        arinsal_term::hashmap_from_unsorted_array_with_random(&mut hxns, false, heap, &mut random)
             .expect("duplicates accepted"),
     )
 }
@@ -260,7 +258,7 @@ pub fn flatmap_merge<H: HeapAlloc + ?Sized>(
     }
     let capacity = n1 + n2;
     let words_needed = 4 + 2 * capacity;
-    let (output, output_ptr) = produce(heap, words_needed)?;
+    let (output, output_ptr) = produce(heap, words_needed);
     let values_start = 3;
     let keys_tuple_start = values_start + capacity;
     let keys_start = keys_tuple_start + 1;
@@ -455,10 +453,10 @@ fn merge_collision_node<H: HeapAlloc + ?Sized>(
     sz_b: usize,
     map_size: &mut usize,
     heap: &mut H,
-) -> Result<Term, TermError> {
+) -> Term {
     debug_assert!(sz_a >= 1 && sz_b >= 1);
     let capacity = 1 + sz_a + sz_b;
-    let (words, ptr) = produce(heap, capacity)?;
+    let (words, ptr) = produce(heap, capacity);
     let mut out = 1;
     let (mut ia, mut ib) = (0, 0);
     while ia < sz_a && ib < sz_b {
@@ -504,7 +502,7 @@ fn merge_collision_node<H: HeapAlloc + ?Sized>(
         }
         heap.release(end, start);
     }
-    Ok(boxed(ptr))
+    boxed(ptr)
 }
 
 /// Reductions-to-work factor of the HAMT merge.
@@ -524,20 +522,20 @@ enum MergeLabel {
 ///
 /// Port of erts/emulator/beam/erl_map.c:1558-1861 (hashmap_merge), OTP-29.1.1.
 /// Runtime callers use the process heap factory, which grows a heap fragment when
-/// the young heap cannot hold the allocation. Finite test heaps can still fail.
+/// the young heap cannot hold the allocation.
 pub fn hashmap_merge<H: HeapAlloc + ?Sized>(
     ctx: &mut HashmapMergeContext,
     reds: &mut isize,
     heap: &mut H,
-) -> MapResult<Option<Term>> {
-    hashmap_merge_loop(ctx, reds, heap).map_err(|_| MapError::Allocation)
+) -> Option<Term> {
+    hashmap_merge_loop(ctx, reds, heap)
 }
 
 fn hashmap_merge_loop<H: HeapAlloc + ?Sized>(
     ctx: &mut HashmapMergeContext,
     reds: &mut isize,
     heap: &mut H,
-) -> Result<Option<Term>, TermError> {
+) -> Option<Term> {
     let mut res = Term::NON_VALUE;
     let (mut coll_sz_a, mut coll_sz_b) = (0, 0);
     let mut label = ctx.label;
@@ -670,7 +668,7 @@ fn hashmap_merge_loop<H: HeapAlloc + ?Sized>(
                     if ctx.lvl == 0 {
                         debug_assert_eq!(hashmap_size(res), ctx.size);
                         *reds = loop_reds;
-                        return Ok(Some(res));
+                        return Some(res);
                     }
                     ctx.lvl -= 1;
                     let child_mix = cursor.top_mut().mix;
@@ -690,20 +688,14 @@ fn hashmap_merge_loop<H: HeapAlloc + ?Sized>(
                     debug_assert!(!(sp.rbm == 0 && ctx.lvl > 0));
                 } else {
                     let sp = cursor.top_mut();
-                    res = match merge_collision_node(
+                    res = merge_collision_node(
                         sp.src_a,
                         coll_sz_a,
                         sp.src_b,
                         coll_sz_b,
                         &mut ctx.size,
                         heap,
-                    ) {
-                        Ok(term) => term,
-                        Err(error) => {
-                            *reds = loop_reds;
-                            return Err(error);
-                        }
-                    };
+                    );
                     sp.mix = 3;
                     coll_sz_a = 0;
                     coll_sz_b = 0;
@@ -714,7 +706,7 @@ fn hashmap_merge_loop<H: HeapAlloc + ?Sized>(
                     debug_assert!(coll_sz_a == 0 && coll_sz_b == 0);
                     *reds = loop_reds;
                     ctx.label = MergeLabel::ResumeFromTrap;
-                    return Ok(None);
+                    return None;
                 }
                 label = MergeLabel::ResumeFromTrap;
             }
@@ -759,13 +751,7 @@ fn hashmap_merge_loop<H: HeapAlloc + ?Sized>(
                         let header_words = if lvl == 0 { 2 } else { 1 };
                         // Port of HAllocX(..., HALLOC_EXTRA) in erl_map.c:1783-1790.
                         let (words, ptr) =
-                            match produce_with_extra(heap, header_words + sp.ix, HALLOC_EXTRA) {
-                                Ok(allocation) => allocation,
-                                Err(error) => {
-                                    *reds = loop_reds;
-                                    return Err(error);
-                                }
-                            };
+                            produce_with_extra(heap, header_words + sp.ix, HALLOC_EXTRA);
                         if lvl == 0 {
                             words[0].write(if sp.ix == 16 {
                                 super::header(HEAD_ARRAY, 0xffff)
@@ -834,7 +820,7 @@ pub fn merge<H: HeapAlloc + ?Sized>(left: Term, right: Term, heap: &mut H) -> Ma
     };
     let mut ctx = HashmapMergeContext::new(a, b, swap);
     let mut reds = isize::MAX;
-    Ok(hashmap_merge(&mut ctx, &mut reds, heap)?.expect("unbounded merge completes"))
+    Ok(hashmap_merge(&mut ctx, &mut reds, heap).expect("unbounded merge completes"))
 }
 
 // Port of erts/emulator/beam/erl_map.c:367-472 (flatmap_from_validated_list), OTP-29.1.1.
@@ -855,23 +841,23 @@ fn hashmap_from_validated_list<H: HeapAlloc + ?Sized>(
     heap: &mut H,
 ) -> Result<Term, TermError> {
     let res = hashmap_from_pairs(pairs, heap)?;
-    flatmap_if_small(res, heap)
+    Ok(flatmap_if_small(res, heap))
 }
 
 /// Duplicates may have shrunk a built HAMT to a flatmap's size (erts_validate_and_sort_flatmap).
 ///
 /// Port of erts/emulator/beam/erl_map.c:555-588 (tail of hashmap_from_validated_list),
 /// OTP-29.1.1.
-fn flatmap_if_small<H: HeapAlloc + ?Sized>(res: Term, heap: &mut H) -> Result<Term, TermError> {
+fn flatmap_if_small<H: HeapAlloc + ?Sized>(res: Term, heap: &mut H) -> Term {
     if hashmap_size(res) > LIMIT {
-        return Ok(res);
+        return res;
     }
     // Port of erl_map.c:555-588 (`hashmap_from_validated_list`): write the
     // iterator entries into the final flatmap block, then sort key/value slots
     // in place with erts_validate_and_sort_flatmap (erl_map.c:3187-3212).
     let size = hashmap_size(res);
     let words = 4 + 2 * size;
-    let (block, ptr) = arinsal_term::alloc_terms(heap, words)?;
+    let (block, ptr) = arinsal_term::alloc_terms(heap, words);
     block[0] = term((size as u64) << 6);
     let map_at = 1 + size;
     block[map_at] = term(MAP_HEADER_FLATMAP);
@@ -896,7 +882,7 @@ fn flatmap_if_small<H: HeapAlloc + ?Sized>(res: Term, heap: &mut H) -> Result<Te
             at -= 1;
         }
     }
-    Ok(boxed(ptr.wrapping_add(map_at)))
+    boxed(ptr.wrapping_add(map_at))
 }
 
 /// Yielding `hashmap_from_validated_list` from the point where the input list has been walked
@@ -992,9 +978,7 @@ impl HashmapFromPairs {
         else {
             return Ok(None);
         };
-        flatmap_if_small(res, heap)
-            .map(Some)
-            .map_err(|_| MapError::Allocation)
+        Ok(Some(flatmap_if_small(res, heap)))
     }
 }
 

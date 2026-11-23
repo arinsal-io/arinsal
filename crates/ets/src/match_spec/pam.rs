@@ -539,12 +539,12 @@ pub(super) fn db_prog_match<C: MatchContext>(
                 Op::ConsA => {
                     let tail = pop!();
                     let Some(head) = esp.last_mut() else { fail!() };
-                    *head = TermBuilder::new(heap).cons(*head, tail)?;
+                    *head = TermBuilder::new(heap).cons(*head, tail);
                 }
                 Op::ConsB => {
                     let head = pop!();
                     let Some(tail) = esp.last_mut() else { fail!() };
-                    *tail = TermBuilder::new(heap).cons(head, *tail)?;
+                    *tail = TermBuilder::new(heap).cons(head, *tail);
                 }
                 Op::MkTuple(n) => {
                     if esp.len() < n {

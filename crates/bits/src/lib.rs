@@ -175,8 +175,6 @@ pub enum BitsError {
         /// Source term attached to the failure.
         value: Term,
     },
-    /// GC is required before retrying.
-    HeapFull { need_words: usize },
 }
 
 fn segment_name(ty: SegType) -> &'static str {
@@ -218,11 +216,10 @@ fn size_term(segment: &Segment<'_>) -> Option<Term> {
     }
 }
 
-fn term_error(error: TermError, segment: usize, words: usize) -> BitsError {
+fn term_error(error: TermError, segment: usize) -> BitsError {
     match error {
-        TermError::HeapFull => BitsError::HeapFull { need_words: words },
         TermError::SystemLimit => BitsError::SystemLimit { segment },
-        _ => BitsError::BadArg { segment },
+        TermError::BadArg | TermError::Unsupported(_) => BitsError::BadArg { segment },
     }
 }
 
@@ -256,17 +253,6 @@ fn with_binary<R>(term: Term, f: impl FnOnce(&[u8], usize, usize) -> R) -> Optio
 /// Return the significant bit length of a binary or bitstring term.
 pub fn bit_size(term: Term) -> Option<usize> {
     with_binary(term, |_, _, bits| bits)
-}
-
-/// Heap words a binary slice may need: a `HeapBits` copy, or a `BinRef` plus
-/// `SubBits`. Callers GC with this hint, so it must cover both representations.
-fn binary_slice_words(bits: usize) -> usize {
-    let count = bits.div_ceil(8);
-    if count <= 64 {
-        (2 + count.div_ceil(8)).max(8)
-    } else {
-        8
-    }
 }
 
 fn source(segment: &Segment<'_>) -> Result<Term, BitsError> {
@@ -720,7 +706,7 @@ pub fn create_utf_segment<H: HeapAlloc>(
     write_segments(std::slice::from_ref(&segment), &mut bytes, 0)?;
     TermBuilder::new(heap)
         .bitstring(&bytes, bits)
-        .map_err(|error| term_error(error, 1, 3))
+        .map_err(|error| term_error(error, 1))
 }
 
 /// Young-heap words [`concat_byte_binary`] writes for these operands, or `None` when it does not
@@ -770,7 +756,7 @@ pub fn concat_byte_binary<H: HeapAlloc>(
                 let capacity = grow_proc_binary_size(total)?.max(256);
                 builder.writable_binary_from_parts(left, right, capacity)
             }
-            .map_err(|error| term_error(error, 1, 8))?;
+            .map_err(|error| term_error(error, 1))?;
             Ok(Some(term))
         }) else {
             return Ok(None);
@@ -820,7 +806,7 @@ fn concat_regular_byte_binaries<H: HeapAlloc>(
                     output[left.len()..].copy_from_slice(right);
                 })
             }
-            .map_err(|error| term_error(error, 1, 8))?;
+            .map_err(|error| term_error(error, 1))?;
             Ok(Some(term))
         }) else {
             return Ok(None);
@@ -866,13 +852,13 @@ pub fn create_bin<H: HeapAlloc>(segments: &[Segment<'_>], heap: &mut H) -> Resul
                 };
                 return TermBuilder::new(heap)
                     .bitstring(&bytes, 32)
-                    .map_err(|e| term_error(e, segment.index, 8));
+                    .map_err(|e| term_error(e, segment.index));
             }
             _ => unreachable!(),
         };
         return TermBuilder::new(heap)
             .bitstring(&bytes[..bits / 8], bits)
-            .map_err(|e| term_error(e, segment.index, 2 + bits.div_ceil(64)));
+            .map_err(|e| term_error(e, segment.index));
     }
     if let [segment] = segments
         && segment.ty == SegType::Integer
@@ -900,7 +886,7 @@ pub fn create_bin<H: HeapAlloc>(segments: &[Segment<'_>], heap: &mut H) -> Resul
         }
         return TermBuilder::new(heap)
             .bitstring(&bytes[..count], bits)
-            .map_err(|e| term_error(e, segment.index, 2 + count.div_ceil(8)));
+            .map_err(|e| term_error(e, segment.index));
     }
     let size = create_bin_size(segments)?;
     if let [prefix, extra] = segments
@@ -925,7 +911,7 @@ pub fn create_bin<H: HeapAlloc>(segments: &[Segment<'_>], heap: &mut H) -> Resul
         if prefix_bits != with_binary(prefix, |_, _, bits| bits).unwrap() {
             prefix = TermBuilder::new(heap)
                 .sub_binary(prefix, 0, prefix_bits)
-                .map_err(|e| term_error(e, first.index, 8))?;
+                .map_err(|e| term_error(e, first.index))?;
         }
         let suffix_bits = size.bits - prefix_bits;
         // A fresh (non-writable) prefix is copied once into the result buffer, then the
@@ -955,7 +941,7 @@ pub fn create_bin<H: HeapAlloc>(segments: &[Segment<'_>], heap: &mut H) -> Resul
             write_segments(&segments[1..], &mut bytes, prefix_bits)?;
             return TermBuilder::new(heap)
                 .writable_from_vec(bytes, size.bits)
-                .map_err(|e| term_error(e, first.index, 8));
+                .map_err(|e| term_error(e, first.index));
         }
         let mut suffix = vec![0; suffix_bits.div_ceil(8)];
         write_segments(&segments[1..], &mut suffix, 0)?;
@@ -976,14 +962,14 @@ pub fn create_bin<H: HeapAlloc>(segments: &[Segment<'_>], heap: &mut H) -> Resul
             .binary_from_fn(size.bits / 8, |destination| {
                 failure = write_segments(segments, destination, 0).err();
             })
-            .map_err(|e| term_error(e, segments.last().map_or(0, |s| s.index), size.heap_words))?;
+            .map_err(|e| term_error(e, segments.last().map_or(0, |s| s.index)))?;
         return failure.map_or(Ok(term), Err);
     }
     let mut bytes = vec![0u8; size.bits.div_ceil(8)];
     write_segments(segments, &mut bytes, 0)?;
     TermBuilder::new(heap)
         .bitstring(&bytes, size.bits)
-        .map_err(|e| term_error(e, segments.last().map_or(0, |s| s.index), size.heap_words))
+        .map_err(|e| term_error(e, segments.last().map_or(0, |s| s.index)))
 }
 
 fn fresh_append<H: HeapAlloc>(
@@ -1008,7 +994,7 @@ fn fresh_append<H: HeapAlloc>(
     } else {
         builder.writable_binary_with_apparent_size(&bytes, total_bits, capacity, total_bits)
     };
-    result.map_err(|e| term_error(e, index, 8))
+    result.map_err(|e| term_error(e, index))
 }
 
 fn write_segments(segments: &[Segment<'_>], bytes: &mut [u8], pos: usize) -> Result<(), BitsError> {
@@ -1142,7 +1128,7 @@ pub fn init_writable_with_size<H: HeapAlloc>(
         .ok_or(BitsError::SystemLimit { segment: 0 })?;
     TermBuilder::new(heap)
         .writable_binary_with_apparent_size(&[], 0, capacity, apparent_size_bits)
-        .map_err(|e| term_error(e, 0, 8))
+        .map_err(|e| term_error(e, 0))
 }
 
 /// Append bits through `bs_private_append`. The caller must ensure the source
@@ -1206,7 +1192,7 @@ pub fn append_writer_start<H: HeapAlloc>(
     }
     Ok(TermBuilder::new(heap)
         .writable_append_with_address(source, extra_bits, unit)
-        .map_err(|error| term_error(error, 1, 5))?
+        .map_err(|error| term_error(error, 1))?
         .map(|(term, data_address, offset_bits, grew)| AppendStart {
             term,
             data_address,
@@ -1253,7 +1239,7 @@ pub fn append_start_nonwritable<H: HeapAlloc>(
                 offset_bits: prefix_bits,
                 copied_bits: prefix_bits,
             })
-            .map_err(|error| term_error(error, 1, 8))
+            .map_err(|error| term_error(error, 1))
     })
     .ok_or(BitsError::BadArg { segment: 1 })?
 }
@@ -1279,13 +1265,13 @@ fn append_inner<H: HeapAlloc>(
         return Ok(source);
     }
     let output =
-        if private && writable_extend_private(source, total).map_err(|e| term_error(e, 1, 8))? {
+        if private && writable_extend_private(source, total).map_err(|e| term_error(e, 1))? {
             heap.update_writable_binary_overhead(source, prefix, total);
             source
         } else if !private {
             match TermBuilder::new(heap)
                 .writable_successor(source, total)
-                .map_err(|e| term_error(e, 1, 5))?
+                .map_err(|e| term_error(e, 1))?
             {
                 Some(next) => next,
                 None => fresh_append(source, prefix, total, heap, 1, false)?,
@@ -1370,7 +1356,7 @@ pub fn start_match<H: HeapAlloc>(source: Term, heap: &mut H) -> Result<Option<Te
     TermBuilder::new(heap)
         .match_context(source)
         .map(Some)
-        .map_err(|e| term_error(e, 0, 5))
+        .map_err(|e| term_error(e, 0))
 }
 
 /// Encode `bs_get_position` as a small integer, or a positive bignum if needed.
@@ -1381,9 +1367,7 @@ pub fn get_position<H: HeapAlloc>(context: Term, heap: &mut H) -> Result<Term, B
     {
         return Ok(small);
     }
-    TermBuilder::new(heap)
-        .int_from_u64(position as u64)
-        .map_err(|e| term_error(e, 0, 2))
+    Ok(TermBuilder::new(heap).int_from_u64(position as u64))
 }
 
 /// Restore a `bs_get_position` term into a live context.
@@ -1610,9 +1594,6 @@ impl Cursor<'_> {
                 self.position += bits;
                 return Ok(None);
             }
-            Err(ArithError::HeapFull { need_words }) => {
-                return Err(BitsError::HeapFull { need_words });
-            }
             Err(ArithError::Badarg | ArithError::Badarith) => {
                 return Err(BitsError::BadArg { segment: 0 });
             }
@@ -1661,7 +1642,7 @@ impl Cursor<'_> {
         }
         value
     }
-    /// Extract a bitstring slice. The caller may GC and retry on `HeapFull`.
+    /// Extract a bitstring slice. Term allocation uses `HAlloc` and can use a heap fragment.
     pub fn get_binary<H: HeapAlloc>(
         &mut self,
         bits: usize,
@@ -1674,7 +1655,7 @@ impl Cursor<'_> {
         let relative = self.position - self.start;
         let term = TermBuilder::new(heap)
             .sub_binary(self.source, relative, bits)
-            .map_err(|e| term_error(e, 0, binary_slice_words(bits)))?;
+            .map_err(|e| term_error(e, 0))?;
         self.position += bits;
         Ok(Some(term))
     }
@@ -1684,7 +1665,7 @@ impl Cursor<'_> {
         let bits = self.remaining();
         TermBuilder::new(heap)
             .sub_binary(self.source, self.position - self.start, bits)
-            .map_err(|e| term_error(e, 0, binary_slice_words(bits)))
+            .map_err(|e| term_error(e, 0))
     }
     /// `bs_match` `get_tail` command, including its unit constraint.
     pub fn get_tail_unit<H: HeapAlloc>(
@@ -1706,10 +1687,7 @@ impl Cursor<'_> {
     ) -> Result<Option<Term>, BitsError> {
         // Port of erts/emulator/beam/erl_bits.c:456 (erts_bs_get_float_2), OTP-29.1.1.
         if bits == 0 {
-            return TermBuilder::new(heap)
-                .float(0.0)
-                .map(Some)
-                .map_err(|e| term_error(e, 0, 2));
+            return Ok(Some(TermBuilder::new(heap).float(0.0)));
         }
         if !matches!(bits, 16 | 32 | 64) || bits > self.remaining() {
             return Ok(None);
@@ -1735,9 +1713,7 @@ impl Cursor<'_> {
         if !f.is_finite() {
             return Ok(None);
         }
-        let term = TermBuilder::new(heap)
-            .float(f)
-            .map_err(|e| term_error(e, 0, 2))?;
+        let term = TermBuilder::new(heap).float(f);
         self.position += bits;
         Ok(Some(term))
     }

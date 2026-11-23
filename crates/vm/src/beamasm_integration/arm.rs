@@ -380,11 +380,17 @@ impl CompiledVersion {
     }
 
     /// The `ErtsCodeInfo` address of the native code of `function/arity`.
+    // Port of erts/emulator/beam/erl_nif.c:4437-4454 (get_func_ix), OTP-29.1.1.
     pub(crate) fn code_info(&self, function: arinsal_term::Atom, arity: u8) -> Option<usize> {
-        self.trace_breakpoints
+        let functions = crate::code_ix::raw::code_header_functions(self.code_hdr);
+        let function = Term::atom(function).tagged_word();
+        functions[..functions.len() - 1]
             .iter()
-            .find(|(key, _, _)| *key == (function, arity))
-            .map(|(_, offset, _)| self.code_start + offset - TRAMPOLINE_BRANCH_OFFSET)
+            .copied()
+            .find(|&ci| {
+                let mfa = &crate::natives::raw::code_info(ci).mfa;
+                mfa.function == function && mfa.arity == usize::from(arity)
+            })
     }
 
     /// [`erts_asm_bp_set_flag`] on the `ErtsCodeInfo` at address `ci`.

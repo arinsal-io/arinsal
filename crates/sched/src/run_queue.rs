@@ -71,10 +71,6 @@ impl<T: Task> ProcQueues<T> {
         self.info.flags.load(Ordering::Acquire) & crate::balance::FLG_MISC_OP != 0
     }
 
-    pub(crate) fn ports_is_empty(&self) -> bool {
-        self.lock().ports_is_empty()
-    }
-
     pub(crate) fn enqueue_port(&self, port: Arc<dyn RunPort>) {
         self.lock().enqueue_port(port);
     }
@@ -239,10 +235,6 @@ impl<T: Task> LockedRunQueue<'_, T> {
             }
         }
         self.lists.append_chain(&mut chain);
-    }
-
-    pub(crate) fn ports_is_empty(&self) -> bool {
-        self.lists.ports_is_empty()
     }
 
     pub(crate) fn enqueue_port(&mut self, port: Arc<dyn RunPort>) {

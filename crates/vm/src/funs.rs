@@ -41,9 +41,7 @@ pub(super) fn call_error_reason(
     let args = if args == Term::NON_VALUE {
         let mut list = Term::NIL;
         for value in reg[..arity].iter().rev().copied() {
-            list = builder
-                .cons(value, list)
-                .map_err(|e| VmError::Unsupported(format!("exception allocation {e:?}")))?;
+            list = builder.cons(value, list);
         }
         list
     } else {

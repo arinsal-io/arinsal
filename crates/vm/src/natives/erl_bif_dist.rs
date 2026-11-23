@@ -159,7 +159,7 @@ fn dist_spawn_request(
         _ => return Err(badarg()),
     }
     let id = arinsal_sched::unique::next_ref_id();
-    let reference = crate::signals::reference(process, id)?;
+    let reference = crate::signals::reference(process, id);
     let result = if kind == "spawn_opt" {
         crate::natives::proc::make_tuple(
             process,

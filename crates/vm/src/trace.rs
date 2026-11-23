@@ -3144,7 +3144,7 @@ fn caller_info(
 fn current_stacktraces(process: &mut Process) -> Result<Vec<(VecHeap, Term)>, VmError> {
     // Port of erts/emulator/beam/erl_db_util.c:2955-2978 (matchCurrentStacktrace):
     // `erts_save_stacktrace` only, no `rp->i` current frame.
-    let trace = crate::stacktrace::build(process, 64)?;
+    let trace = crate::stacktrace::build(process, 64);
     let owned = to_owned(trace)
         .map_err(|error| VmError::Unsupported(format!("match stacktrace copy: {error:?}")))?;
     let OwnedTerm::List { elems, .. } = &owned else {
@@ -4669,12 +4669,10 @@ fn timestamp_term(process: &mut Process, flags: u64) -> Option<Term> {
     }
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     let monotonic = TermBuilder::new(&mut heap)
-        .int_from_i128(arinsal_sched::erl_time_sup::monotonic_time_nanos())
-        .ok()?;
+        .int_from_i128(arinsal_sched::erl_time_sup::monotonic_time_nanos());
     if flags & STRICT_MONOTONIC_TIMESTAMP != 0 {
         let unique = TermBuilder::new(&mut heap)
-            .int_from_i128(arinsal_sched::unique::next_unique_monotonic())
-            .ok()?;
+            .int_from_i128(arinsal_sched::unique::next_unique_monotonic());
         return TermBuilder::new(&mut heap).tuple(&[monotonic, unique]).ok();
     }
     Some(monotonic)

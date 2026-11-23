@@ -400,7 +400,7 @@ fn system_version_jit_tag() -> &'static str {
 fn system_info_result(process: &mut Process, key: &str) -> Result<Term, VmError> {
     // Port of HAllocX/erts_heap_alloc: BIF heap allocation moves to a heap fragment if the
     // young heap cannot fit the next object.
-    let mut heap = HeapReservation::new(&mut process.heap, 0).map_err(|_| system_limit())?;
+    let mut heap = HeapReservation::new(&mut process.heap, 0);
     system_info_with_heap(&mut heap, key)
 }
 
@@ -538,13 +538,11 @@ fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Resu
                     heap,
                     &[atom(name), Term::small(value).expect("small integer")],
                 )?;
-                list = TermBuilder::new(heap)
-                    .cons(pair, list)
-                    .map_err(|_| system_limit())?;
+                list = TermBuilder::new(heap).cons(pair, list);
             }
             Ok(list)
         }
-        "alloc_util_allocators" => atom_list(
+        "alloc_util_allocators" => Ok(atom_list(
             heap,
             &[
                 "temp_alloc",
@@ -558,7 +556,7 @@ fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Resu
                 "binary_alloc",
                 "driver_alloc",
             ],
-        ),
+        )),
         "multi_scheduling" => Ok(atom("enabled")),
         "message_queue_data" => Ok(atom("on_heap")),
         "time_correction" => Ok(atom("true")),
@@ -592,9 +590,7 @@ fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Resu
                             Term::small(i64::from(bif.arity)).expect("small arity"),
                         ],
                     )?;
-                    list = TermBuilder::new(heap)
-                        .cons(entry, list)
-                        .map_err(|_| system_limit())?;
+                    list = TermBuilder::new(heap).cons(entry, list);
                 }
             }
             Ok(list)
@@ -635,27 +631,21 @@ fn integer<H: HeapAlloc + ?Sized>(heap: &mut H, value: u64) -> Result<Term, VmEr
     {
         return Ok(term);
     }
-    TermBuilder::new(heap)
-        .int_from_u64(value)
-        .map_err(|_| system_limit())
+    Ok(TermBuilder::new(heap).int_from_u64(value))
 }
 
 fn signed<H: HeapAlloc + ?Sized>(heap: &mut H, value: i64) -> Result<Term, VmError> {
     if let Some(term) = Term::small(value) {
         return Ok(term);
     }
-    TermBuilder::new(heap)
-        .int_from_i64(value)
-        .map_err(|_| system_limit())
+    Ok(TermBuilder::new(heap).int_from_i64(value))
 }
 
 fn string<H: HeapAlloc + ?Sized>(heap: &mut H, value: &str) -> Result<Term, VmError> {
     let mut tail = Term::NIL;
     for ch in value.chars().rev() {
         let code = i64::from(ch as u32);
-        tail = TermBuilder::new(heap)
-            .cons(Term::small(code).ok_or_else(system_limit)?, tail)
-            .map_err(|_| system_limit())?;
+        tail = TermBuilder::new(heap).cons(Term::small(code).ok_or_else(system_limit)?, tail);
     }
     Ok(tail)
 }
@@ -666,14 +656,12 @@ fn tuple<H: HeapAlloc + ?Sized>(heap: &mut H, elements: &[Term]) -> Result<Term,
         .map_err(|_| system_limit())
 }
 
-fn atom_list<H: HeapAlloc + ?Sized>(heap: &mut H, names: &[&str]) -> Result<Term, VmError> {
+fn atom_list<H: HeapAlloc + ?Sized>(heap: &mut H, names: &[&str]) -> Term {
     let mut list = Term::NIL;
     for name in names.iter().rev() {
-        list = TermBuilder::new(heap)
-            .cons(atom(name), list)
-            .map_err(|_| system_limit())?;
+        list = TermBuilder::new(heap).cons(atom(name), list);
     }
-    Ok(list)
+    list
 }
 
 fn tagged_integer<H: HeapAlloc + ?Sized>(
@@ -725,9 +713,7 @@ fn clock_source<H: HeapAlloc + ?Sized>(
     pairs.push(pair(heap, "time", time)?);
     let mut list = Term::NIL;
     for entry in pairs.into_iter().rev() {
-        list = TermBuilder::new(heap)
-            .cons(entry, list)
-            .map_err(|_| system_limit())?;
+        list = TermBuilder::new(heap).cons(entry, list);
     }
     Ok(list)
 }
@@ -1022,7 +1008,7 @@ fn erts_system_check_request(
     let runtime = process.runtime.ok_or_else(badarg)?;
     let caller = ctx.pid();
     let id = process.next_ref();
-    let reference = crate::signals::reference(process, id)?;
+    let reference = crate::signals::reference(process, id);
     let owned = arinsal_term::to_owned(reference).map_err(|_| system_limit())?;
     runtime
         .scheduler()?

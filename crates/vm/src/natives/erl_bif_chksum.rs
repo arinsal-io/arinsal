@@ -216,9 +216,7 @@ fn do_chksum(
                             left -= size;
                             if rest != Term::NIL {
                                 let mut heap = ProcessHeapHandle(&mut process.heap);
-                                ioterm = TermBuilder::new(&mut heap)
-                                    .cons(rest, tail)
-                                    .map_err(|_| WalkError::SystemLimit)?;
+                                ioterm = TermBuilder::new(&mut heap).cons(rest, tail);
                                 left = 0;
                                 break;
                             }
@@ -257,9 +255,7 @@ fn do_chksum(
     }
     while let Some(entry) = stack.pop() {
         let mut heap = ProcessHeapHandle(&mut process.heap);
-        ioterm = TermBuilder::new(&mut heap)
-            .cons(ioterm, entry)
-            .map_err(|_| WalkError::SystemLimit)?;
+        ioterm = TermBuilder::new(&mut heap).cons(ioterm, entry);
     }
     Ok((ioterm, consumed))
 }

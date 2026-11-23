@@ -27,12 +27,6 @@ pub(crate) extern "C" fn make_ref_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: 
     bif_ret(c_p, i, Ok(result))
 }
 
-fn system_limit() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        atoms::SYSTEM_LIMIT,
-    )))
-}
-
 fn option_flags(options: Term) -> Result<(bool, bool), VmError> {
     // Port of erts/emulator/beam/erl_bif_unique.c (unique_integer_1), OTP-29.1.1: the option
     // list is walked comparing each element with `am_monotonic` and `am_positive`.
@@ -54,21 +48,20 @@ fn option_flags(options: Term) -> Result<(bool, bool), VmError> {
     Ok((positive, monotonic))
 }
 
-fn unique_value(process: &mut Process, positive: bool, monotonic: bool) -> Result<Term, VmError> {
+fn unique_value(process: &mut Process, positive: bool, monotonic: bool) -> Term {
     // Port of erts/emulator/beam/erl_bif_unique.c (unique_integer_bif,
     // unique_monotonic_integer_bif), OTP-29.1.1.
     if monotonic {
-        return TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-            .int_from_i128(if positive {
+        return TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_i128(
+            if positive {
                 arinsal_sched::unique::next_unique_monotonic_positive()
             } else {
                 arinsal_sched::unique::next_unique_monotonic()
-            })
-            .map_err(|_| system_limit());
+            },
+        );
     }
     TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
         .int_from_i128(arinsal_sched::unique::next_unique_integer(positive))
-        .map_err(|_| system_limit())
 }
 
 /// `erlang:unique_integer/0`.
@@ -86,10 +79,8 @@ pub(crate) extern "C" fn unique_integer_0(c_p: *mut ProcessHeader, _reg: *mut u6
     {
         return crate::native_hooks::raw(term);
     }
-    let result = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .int_from_i128(value)
-        .map_err(|_| system_limit());
-    bif_ret(c_p, i, result)
+    let result = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_i128(value);
+    bif_ret(c_p, i, Ok(result))
 }
 
 /// `erlang:unique_integer/1`.
@@ -106,9 +97,9 @@ fn call_unique(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, has_options: bool
     let options = has_options.then(|| bif_args::<1>(reg)[0]);
     let result = if let Some(options) = options {
         option_flags(options)
-            .and_then(|(positive, monotonic)| unique_value(process, positive, monotonic))
+            .map(|(positive, monotonic)| unique_value(process, positive, monotonic))
     } else {
-        unique_value(process, false, false)
+        Ok(unique_value(process, false, false))
     };
     bif_ret(c_p, i, result)
 }

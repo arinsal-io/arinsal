@@ -214,7 +214,7 @@ fn binary_utf_float_and_unaligned_slices() {
         let got = create_bin(&[seg], &mut heap).unwrap();
         similar_asserts::assert_eq!(bytes_and_bits(got), expected, "{suffix}");
     }
-    let float = TermBuilder::new(&mut heap).float(1.5).unwrap();
+    let float = TermBuilder::new(&mut heap).float(1.5);
     for bits in [16, 32, 64] {
         let seg = Segment {
             ty: SegType::Float,
@@ -600,7 +600,7 @@ fn matching_binary_tail_utf_and_float_rounding() {
         ("<<1.234567890123:64/float>>", 64, 1.234567890123),
     ] {
         let expected = reference_bytes(reference.eval(expr).unwrap());
-        let float = TermBuilder::new(&mut heap).float(value).unwrap();
+        let float = TermBuilder::new(&mut heap).float(value);
         let flags = SegFlags {
             little: expr.contains("little"),
             ..SegFlags::default()
