@@ -25,8 +25,6 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, atoms, global_atoms};
 use libc::{time_t, tm};
-use num_bigint::{BigInt, Sign};
-use num_traits::ToPrimitive;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[path = "erl_time_sup/raw.rs"]
@@ -81,12 +79,9 @@ fn atom_name(term: Term) -> Option<&'static str> {
     global_atoms().text(term.as_atom()?)
 }
 
-fn positive_integer(term: Term) -> Option<BigInt> {
-    let value = term
-        .as_small()
-        .map(BigInt::from)
-        .or_else(|| arinsal_term::raw::big_value(term))?;
-    (value.sign() == Sign::Plus).then_some(value)
+fn positive_integer(term: Term) -> Option<arinsal_etf::BigInt> {
+    let value = crate::natives::raw::integer(term)?;
+    (!value.is_negative() && !value.is_zero()).then_some(value)
 }
 
 fn known_unit(term: Term) -> Option<i128> {
@@ -130,10 +125,10 @@ fn convert_native(
     let Some(frequency) = positive_integer(unit) else {
         return Err(badarg());
     };
-    if frequency == BigInt::from(1)
-        || frequency == BigInt::from(1_000)
-        || frequency == BigInt::from(1_000_000)
-        || frequency == BigInt::from(NATIVE)
+    if frequency == arinsal_etf::BigInt::from(1)
+        || frequency == arinsal_etf::BigInt::from(1_000)
+        || frequency == arinsal_etf::BigInt::from(1_000_000)
+        || frequency == arinsal_etf::BigInt::from(NATIVE)
     {
         let frequency = frequency.to_i128().ok_or_else(badarg)?;
         let result = value * frequency / NATIVE;
@@ -635,7 +630,7 @@ pub(crate) extern "C" fn posixtime_to_universaltime_1(
         let value = seconds
             .as_small()
             .map(i128::from)
-            .or_else(|| arinsal_term::raw::big_value(seconds).and_then(|v| v.to_i128()))
+            .or_else(|| arinsal_arith::big::to_i128(seconds))
             .and_then(|v| i64::try_from(v).ok())
             .ok_or_else(badarg)?;
         datetime(process, seconds_to_univ(value))

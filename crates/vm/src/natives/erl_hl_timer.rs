@@ -324,7 +324,7 @@ fn owned_result(remaining: Option<u64>, info: bool) -> OwnedTerm {
         || OwnedTerm::atom("false"),
         |ms| match i64::try_from(ms) {
             Ok(value) => OwnedTerm::Int(value),
-            Err(_) => OwnedTerm::BigInt(num_bigint::BigInt::from(ms)),
+            Err(_) => OwnedTerm::BigInt(arinsal_etf::BigInt::from(ms)),
         },
     )
 }

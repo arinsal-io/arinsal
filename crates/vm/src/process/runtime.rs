@@ -76,7 +76,7 @@ impl Runtime {
     /// Read ranges and module tables from one active code index.
     pub(crate) fn with_active_code<R>(
         &self,
-        read: impl FnOnce(&[crate::native_bridge::ModuleRange], &crate::load::CodeTables) -> R,
+        read: impl FnOnce(&[crate::beam_ranges::Range], &crate::load::CodeTables) -> R,
     ) -> R {
         self.code.with_active_code(read)
     }

@@ -4,6 +4,7 @@
 
 pub mod args;
 pub mod beam_asm_h;
+pub mod beam_code;
 pub mod bs;
 pub mod process;
 pub mod process_offsets;

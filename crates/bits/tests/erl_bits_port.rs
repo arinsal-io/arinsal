@@ -6,7 +6,7 @@ use arinsal_difftest::RefErl;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{HeapAlloc, Term, TermBuilder, VecHeap, to_owned, writable_capacity};
 use arinsal_term_test_symbols as _;
-use num_bigint::BigInt;
+use num_bigint::{BigInt, Sign};
 use num_traits::One;
 
 fn erl() -> Option<&'static RefErl> {
@@ -45,9 +45,9 @@ fn tuple(term: OwnedTerm) -> (OwnedTerm, OwnedTerm) {
     }
 }
 
-fn integer(term: &OwnedTerm) -> BigInt {
+fn integer(term: &OwnedTerm) -> arinsal_etf::BigInt {
     match term {
-        OwnedTerm::Int(value) => BigInt::from(*value),
+        OwnedTerm::Int(value) => arinsal_etf::BigInt::from(*value),
         OwnedTerm::BigInt(value) => value.clone(),
         other => panic!("expected integer, got {other:?}"),
     }
@@ -98,12 +98,12 @@ fn get_integer_all_sizes_signed_unsigned_endian_vs_erl() {
                     )
                     .unwrap()
                     .unwrap();
-                assert_eq!(
+                similar_asserts::assert_eq!(
                     integer(&to_owned(actual).unwrap()),
                     integer(&expected),
                     "{bits} {kind} offset {offset}"
                 );
-                assert_eq!(context.remaining(), 0);
+                similar_asserts::assert_eq!(context.remaining(), 0);
             }
         }
     }
@@ -135,8 +135,8 @@ fn match_string_unaligned_and_partial_fields_vs_erl() {
                 );
                 let expected_match =
                     reference.eval(&expression).unwrap() == OwnedTerm::Atom("true".into());
-                assert_eq!(actual, expected_match, "offset={offset} bits={bits}");
-                assert_eq!(
+                similar_asserts::assert_eq!(actual, expected_match, "offset={offset} bits={bits}");
+                similar_asserts::assert_eq!(
                     context.position(),
                     offset + if expected_match { bits } else { 0 },
                     "cursor offset={offset} bits={bits} candidate={candidate}"
@@ -162,7 +162,10 @@ fn put_integer_vs_erl() {
             ),
         ] {
             let value = BigInt::from(-987_654_321i64) * BigInt::from(bits + 1);
-            let term = TermBuilder::new(&mut heap).int_from_bigint(&value).unwrap();
+            let (sign, digits) = value.to_u64_digits();
+            let term = TermBuilder::new(&mut heap)
+                .int_from_digits(&digits, sign == Sign::Minus)
+                .unwrap();
             let segment = Segment {
                 ty: SegType::Integer,
                 index: 1,
@@ -175,7 +178,7 @@ fn put_integer_vs_erl() {
                 .eval(&format!("<<({value}):{bits}/{suffix}>>"))
                 .unwrap();
             let actual = to_owned(create_bin(&[segment], &mut heap).unwrap()).unwrap();
-            assert_eq!(actual, expected, "{bits} {suffix}");
+            similar_asserts::assert_eq!(actual, expected, "{bits} {suffix}");
         }
     }
 }
@@ -224,7 +227,7 @@ fn utf8_16_32_roundtrip_vs_erl() {
                     size: SegSize::Units(0),
                 };
                 let actual = to_owned(create_bin(&[segment], &mut heap).unwrap()).unwrap();
-                assert_eq!(actual, expected, "{suffix} U+{point:04X}");
+                similar_asserts::assert_eq!(actual, expected, "{suffix} U+{point:04X}");
                 let (bytes, bit_len) = byte_term(&expected);
                 let source = TermBuilder::new(&mut heap)
                     .bitstring(bytes, bit_len)
@@ -242,7 +245,7 @@ fn utf8_16_32_roundtrip_vs_erl() {
                     }),
                 }
                 .unwrap();
-                assert_eq!(decoded.as_small(), Some(point));
+                similar_asserts::assert_eq!(decoded.as_small(), Some(point));
             }
         }
     }
@@ -289,7 +292,7 @@ fn float_16_32_64_vs_erl() {
                 value: SegmentValue::Term(value),
                 size: SegSize::Units(bits as u64),
             };
-            assert_eq!(
+            similar_asserts::assert_eq!(
                 to_owned(create_bin(&[segment], &mut heap).unwrap()).unwrap(),
                 expected,
                 "{bits} {endian}"
@@ -332,8 +335,9 @@ fn copy_bits_unaligned_vs_erl() {
                 8 - source_offset
             );
             let expected = reference.eval(&expected_expr).unwrap();
-            assert_eq!(
-                actual, expected,
+            similar_asserts::assert_eq!(
+                actual,
+                expected,
                 "source {source_offset}, dest {dest_offset}"
             );
         }

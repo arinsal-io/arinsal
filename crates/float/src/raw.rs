@@ -45,6 +45,16 @@ impl FloatBuffer {
         }
     }
 
+    pub(crate) fn reverse(&mut self, range: std::ops::Range<usize>) {
+        debug_assert!(range.end <= self.initialized);
+        // SAFETY: every byte in this range was initialized by the formatter, and the range stays
+        // within the fixed array.
+        unsafe {
+            let start = self.bytes.as_mut_ptr().cast::<u8>().add(range.start);
+            std::slice::from_raw_parts_mut(start, range.len()).reverse();
+        }
+    }
+
     pub(crate) fn copy_within(&mut self, source: std::ops::Range<usize>, destination: usize) {
         debug_assert!(source.end <= self.initialized);
         debug_assert!(destination + source.len() <= self.bytes.len());
@@ -61,10 +71,17 @@ impl FloatBuffer {
         self.initialized = self.initialized.max(destination + len);
     }
 
-    pub(crate) fn as_bytes(&self, len: usize) -> &[u8] {
+    /// Read the initialized prefix after a formatter has completed.
+    pub fn as_bytes(&self, len: usize) -> &[u8] {
         assert!(len <= self.initialized);
         // SAFETY: `initialized` is advanced only when each byte is written.
         unsafe { std::slice::from_raw_parts(self.bytes.as_ptr().cast::<u8>(), len) }
+    }
+}
+
+impl Default for FloatBuffer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

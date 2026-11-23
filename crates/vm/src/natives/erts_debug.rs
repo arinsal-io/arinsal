@@ -7,13 +7,11 @@
 use crate::process::Message;
 use crate::{Process, Vm, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_etf::OwnedTerm;
+use arinsal_etf::{BigInt, OwnedTerm};
 use arinsal_sched::{Pid, RunCtx, SchedulerType};
 use arinsal_term::{
     ProcessHeap, Term, TermBuilder, copy_term, from_owned, global_atoms, term_sequence, to_owned,
 };
-use num_bigint::BigInt;
-use num_traits::ToPrimitive;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -357,10 +355,10 @@ pub(crate) fn check_monitor_long_schedule(
     {
         // `erts_find_function_from_pc(start_time_i)` and `erts_find_function_from_pc(c_p->i)`.
         let mfa = |pc: usize| {
-            crate::native_bridge::with_native_function_at(pc, |f| {
-                (!f.fragment).then_some((f.module, f.function, f.arity))
+            crate::beam_ranges::erts_find_function_from_pc(pc).map(|mfa| {
+                let (module, function, arity) = crate::native_bridge::mfa_names(mfa);
+                (module, function, arity as u8)
             })
-            .flatten()
         };
         let mfas = [mfa(start_time_i), mfa(i)];
         after_schedule_mfa(process, diff as u64 * 1_000_000, mfas);
@@ -920,11 +918,7 @@ fn dirty_test_body(
             }
             ms_wait(1000, false);
             // Should still be able to allocate memory: a 9999-digit bignum of 4711 digits.
-            let digit = BigInt::from(4711_u64);
-            let mut big = BigInt::from(0_u64);
-            for _ in 1..10_000 {
-                big = (big << 64) + &digit;
-            }
+            let big = BigInt::from_digits(vec![4711; 9_999], false);
             let big = from_owned(
                 &OwnedTerm::BigInt(big),
                 &mut arinsal_term::ProcessHeapHandle(heap),
@@ -1213,7 +1207,9 @@ fn internal_state_tuple_get(
     {
         // Port of erts/emulator/beam/erl_bif_info.c:4842-4855
         // (erts_debug_get_internal_state_1, {atom, Ix}), OTP-29.1.1.
-        let Some(index) = crate::natives::raw::integer(*value).and_then(|value| value.to_usize())
+        let Some(index) = crate::natives::raw::integer(*value)
+            .and_then(|value| value.to_u64())
+            .and_then(|value| usize::try_from(value).ok())
         else {
             return Err(badarg());
         };
@@ -2705,7 +2701,9 @@ pub(crate) fn internal_state_set(
             // by HEAP_LIMIT, which leaves the redzone free.
             let left = process.heap.words_left();
             if left > 1 {
-                let filler = BigInt::from(1_u8) << ((left - 2) * 64);
+                let mut digits = vec![0; left - 1];
+                digits[left - 2] = 1;
+                let filler = BigInt::from_digits(digits, false);
                 from_owned(&OwnedTerm::BigInt(filler), &mut process.heap)
                     .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
             }

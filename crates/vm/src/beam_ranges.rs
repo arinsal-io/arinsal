@@ -1,0 +1,395 @@
+//! The code ranges of the loaded modules and the function lookup over them.
+//!
+//! Port of erts/emulator/beam/beam_ranges.c (`Range`, `erts_update_ranges`,
+//! `erts_remove_from_ranges`, `find_range`, `erts_lookup_function_info`, `lookup_loc`,
+//! `erts_find_function_from_pc`, `erts_find_next_code_for_line`), OTP-29.1.1. A `Range` spans
+//! one module image and starts at its `BeamCodeHeader`; the function table and the line table
+//! are read from the header, as erts does. The per-code-index `r[ix]` arrays live in
+//! `code_ix` (`start/end_staging_ranges`).
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use arinsal_term::{ErtsCodeMfa, Term};
+
+use crate::code_ix::raw as hdr;
+
+/// `LINE_INVALID_LOCATION`.
+// Port of erts/emulator/beam/beam_code.h:27, OTP-29.1.1.
+pub(crate) const LINE_INVALID_LOCATION: u32 = 0;
+
+/// `LOC_FILE(Loc)` / `LOC_LINE(Loc)`.
+// Port of erts/emulator/beam/beam_code.h:36-37, OTP-29.1.1.
+pub(crate) const fn loc_file(loc: u32) -> usize {
+    (loc >> 24) as usize
+}
+pub(crate) const fn loc_line(loc: u32) -> u32 {
+    loc & ((1 << 24) - 1)
+}
+
+/// One module's code: `start` is its `BeamCodeHeader`, `end` one past its last byte.
+// Port of erts/emulator/beam/beam_ranges.c:33-36 (`Range`), OTP-29.1.1.
+pub(crate) struct Range {
+    start: usize,
+    /// Atomic: a purge sets `end = start` in the active code index (`erts_remove_from_ranges`).
+    end: AtomicUsize,
+}
+
+impl Clone for Range {
+    // Port of erts/emulator/beam/beam_ranges.c:137-180 (`erts_end_staging_ranges`), OTP-29.1.1.
+    fn clone(&self) -> Self {
+        Self {
+            start: self.start,
+            end: AtomicUsize::new(self.end()),
+        }
+    }
+}
+
+impl Range {
+    /// `RANGE_END(R)`.
+    pub(crate) fn end(&self) -> usize {
+        self.end.load(Ordering::Relaxed)
+    }
+
+    /// The address of the module's `BeamCodeHeader`.
+    pub(crate) fn start(&self) -> usize {
+        self.start
+    }
+}
+
+/// `FunctionInfo`: what `erts_lookup_function_info` found for a PC.
+// Port of erts/emulator/beam/global.h:964-973, OTP-29.1.1.
+#[derive(Clone, Copy)]
+pub(crate) struct FunctionInfo {
+    /// `&ErtsCodeInfo.mfa` of the function, or null.
+    pub(crate) mfa: *const ErtsCodeMfa,
+    pub(crate) needed: usize,
+    /// `MAKE_LOCATION(file, line)`, or `LINE_INVALID_LOCATION`.
+    pub(crate) loc: u32,
+    /// The module's filename terms (`BeamCodeLineTab.fname_ptr`).
+    pub(crate) fname_ptr: *const u64,
+}
+
+impl FunctionInfo {
+    /// A `FunctionInfo` with no function, as `erts_lookup_function_info` starts out.
+    pub(crate) fn empty() -> Self {
+        Self {
+            mfa: std::ptr::null(),
+            needed: 5,
+            loc: LINE_INVALID_LOCATION,
+            fname_ptr: std::ptr::null(),
+        }
+    }
+
+    /// Whether a function was found.
+    pub(crate) fn present(&self) -> bool {
+        !self.mfa.is_null()
+    }
+
+    /// The `ErtsCodeMfa` of a found function.
+    pub(crate) fn mfa(&self) -> &'static ErtsCodeMfa {
+        crate::natives::raw::code_mfa(self.mfa as usize)
+    }
+
+    /// The filename term of the location (`fi->fname_ptr[LOC_FILE(fi->loc)]`).
+    pub(crate) fn file(&self) -> Term {
+        if self.loc == LINE_INVALID_LOCATION || self.fname_ptr.is_null() {
+            return Term::NIL;
+        }
+        hdr::fname_term(self.fname_ptr, loc_file(self.loc))
+    }
+}
+
+/// `erts_update_ranges(code, size)`: adds the module image at `code_hdr` to the staging index.
+// Port of erts/emulator/beam/beam_ranges.c:194-219, OTP-29.1.1.
+pub(crate) fn erts_update_ranges(code_hdr: usize, size: usize) {
+    let indexes = crate::code_ix::existing()
+        .cloned()
+        .unwrap_or_else(|| std::sync::Arc::clone(crate::code_ix::global()));
+    indexes.add_staging_code_range(Range {
+        start: code_hdr,
+        end: AtomicUsize::new(code_hdr + size),
+    });
+}
+
+/// `erts_remove_from_ranges(code)`: ends the range of a purged module at its start.
+// Port of erts/emulator/beam/beam_ranges.c:221-227, OTP-29.1.1.
+pub(crate) fn erts_remove_from_ranges(code_hdr: usize) {
+    let indexes = crate::code_ix::existing()
+        .cloned()
+        .unwrap_or_else(|| std::sync::Arc::clone(crate::code_ix::global()));
+    indexes.remove_code_range(code_hdr);
+}
+
+impl Range {
+    /// Marks a purged range dead before its executable span can be reused.
+    pub(crate) fn retire(&self) {
+        self.end.store(self.start, Ordering::Relaxed);
+    }
+}
+
+/// `find_range(pc)` over `r[active]`: the search begins at the cached midpoint, narrows the
+/// interval, and stores a hit as the next midpoint.
+// Port of erts/emulator/beam/beam_ranges.c:307-327, OTP-29.1.1.
+pub(crate) fn find_range_with<'a>(
+    ranges: &'a [Range],
+    address: usize,
+    hint: &AtomicUsize,
+) -> Option<&'a Range> {
+    let len = ranges.len();
+    if len == 0 {
+        return None;
+    }
+    let (mut low, mut high) = (0usize, len);
+    let mut mid = hint.load(Ordering::Relaxed).min(len - 1);
+    while low < high {
+        let range = &ranges[mid];
+        if address < range.start {
+            high = mid;
+        } else if address >= range.end() {
+            low = mid + 1;
+        } else {
+            hint.store(mid, Ordering::Relaxed);
+            return Some(range);
+        }
+        mid = low + (high - low) / 2;
+    }
+    None
+}
+
+/// `erts_lookup_function_info(fi, pc, full_info)`: the function containing `pc` in the active
+/// code index, with its source location when `full_info`.
+// Port of erts/emulator/beam/beam_ranges.c:245-289, OTP-29.1.1.
+pub(crate) fn erts_lookup_function_info(pc: usize, full_info: bool) -> FunctionInfo {
+    let mut fi = FunctionInfo::empty();
+    crate::code_ix::global().with_active_code_ranges(|ranges, hint| {
+        let Some(rp) = find_range_with(ranges, pc, hint) else {
+            return;
+        };
+        let code_hdr = rp.start;
+        let functions = hdr::code_header_functions(code_hdr);
+        let (mut low, mut high) = (0usize, functions.len() - 1);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if pc < functions[mid] {
+                high = mid;
+            } else if pc < functions[mid + 1] {
+                fi.mfa = (functions[mid] + std::mem::offset_of!(arinsal_term::ErtsCodeInfo, mfa))
+                    as *const ErtsCodeMfa;
+                if full_info {
+                    lookup_loc(&mut fi, pc, code_hdr, mid);
+                }
+                return;
+            } else {
+                low = mid + 1;
+            }
+        }
+    });
+    fi
+}
+
+/// `lookup_loc(fi, pc, code_hdr, idx)`: the location of `pc` in function `idx`.
+// Port of erts/emulator/beam/beam_ranges.c:331-363, OTP-29.1.1.
+fn lookup_loc(fi: &mut FunctionInfo, pc: usize, code_hdr: usize, idx: usize) {
+    let lt = hdr::code_header_line_table(code_hdr);
+    if lt == 0 {
+        return;
+    }
+    fi.fname_ptr = hdr::line_tab_fname_ptr(lt);
+    let (items, first) = hdr::line_tab_function_items(lt, idx);
+    let (mut low, mut high) = (0usize, items.len() - 1);
+    while high > low {
+        let mid = low + (high - low) / 2;
+        if pc < items[mid] {
+            high = mid;
+        } else if pc < items[mid + 1] {
+            fi.loc = hdr::line_tab_loc(lt, first + mid);
+            if fi.loc == LINE_INVALID_LOCATION {
+                return;
+            }
+            fi.needed += 3 + 2 + 3 + 2;
+            return;
+        } else {
+            low = mid + 1;
+        }
+    }
+}
+
+/// `erts_set_current_function(fi, mfa)`: no source location.
+// Port of erts/emulator/beam/beam_ranges.c:288-296, OTP-29.1.1.
+pub(crate) fn erts_set_current_function(mfa: *const ErtsCodeMfa) -> FunctionInfo {
+    FunctionInfo {
+        mfa,
+        ..FunctionInfo::empty()
+    }
+}
+
+/// `erts_find_function_from_pc(pc)`: `{module, function, arity}` of the function containing
+/// `pc`, or `None`.
+// Port of erts/emulator/beam/beam_ranges.c:301-308, OTP-29.1.1.
+pub(crate) fn erts_find_function_from_pc(pc: usize) -> Option<&'static ErtsCodeMfa> {
+    let fi = erts_lookup_function_info(pc, false);
+    fi.present().then(|| fi.mfa())
+}
+
+/// `erts_find_next_code_for_line(code_hdr, line, &start_from)`: the first code address at or
+/// after location item `start_from` whose line is `line`.
+// Port of erts/emulator/beam/beam_ranges.c:395-452, OTP-29.1.1.
+pub(crate) fn erts_find_next_code_for_line(
+    code_hdr: usize,
+    line: u32,
+    start_from: &mut usize,
+) -> Option<usize> {
+    let lt = hdr::code_header_line_table(code_hdr);
+    if lt == 0 {
+        return None;
+    }
+    let num_functions = hdr::code_header_functions(code_hdr).len() - 1;
+    let num_lines = hdr::line_tab_item(lt, num_functions, 0).1;
+    for i in *start_from..num_lines {
+        if loc_line(hdr::line_tab_loc(lt, i)) == line {
+            *start_from = i + 1;
+            return Some(hdr::line_tab_item(lt, num_functions, i).0);
+        }
+    }
+    *start_from = 0;
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn range(start: usize, end: usize) -> Range {
+        Range {
+            start,
+            end: AtomicUsize::new(end),
+        }
+    }
+
+    #[test]
+    fn native_range_becomes_visible_when_its_code_index_commits() {
+        let indexes = Arc::new(crate::code_ix::CodeIndexes::new());
+        let start = 0x2000;
+
+        // The initial code-index pair is equal during single-threaded startup.
+        drop(indexes.start_staging());
+        let staging = indexes.start_staging();
+        indexes.add_staging_code_range(range(start, start + 16));
+        indexes.with_active_code_ranges(|ranges, hint| {
+            assert!(find_range_with(ranges, start, hint).is_none());
+        });
+
+        drop(staging);
+        indexes.with_active_code_ranges(|ranges, hint| {
+            similar_asserts::assert_eq!(
+                find_range_with(ranges, start, hint).map(Range::start),
+                Some(start)
+            );
+        });
+    }
+
+    // A load can snapshot the active range while purge retires that version. The next load
+    // may then reuse the same executable span; it must replace the retired staging entry.
+    #[test]
+    fn purge_reload_replaces_ranges_after_a_staging_snapshot() {
+        // A private instance: the test replaces the whole range table.
+        let indexes = Arc::new(crate::code_ix::CodeIndexes::new());
+        let (start, end) = (0x1000, 0x1100);
+        indexes.add_staging_code_range(range(start, end));
+
+        for _ in 0..32 {
+            // Starting a code load prepares staging; end-staging copies live active ranges.
+            let staging = indexes.start_staging();
+            // Purge removes it before executable memory can be returned to the allocator.
+            indexes.remove_code_range(start);
+            // The allocator reuses that span for a reload before this staging commit.
+            indexes.add_staging_code_range(range(start, end));
+            drop(staging);
+
+            indexes.with_active_code_ranges(|ranges, _hint| {
+                similar_asserts::assert_eq!(ranges.len(), 1);
+                similar_asserts::assert_eq!((ranges[0].start(), ranges[0].end()), (start, end));
+            });
+        }
+    }
+
+    /// A module image head as the loaders emit it: two functions, three location items.
+    fn image() -> (Vec<u64>, usize) {
+        use arinsal_beamasm::common::beam_code::{BeamCodeHeader, CodeHeaderLayout};
+        let layout = CodeHeaderLayout {
+            num_functions: 2,
+            num_lines: 3,
+            num_names: 1,
+        };
+        let mut words = vec![0u64; layout.total() / 8];
+        let base = words.as_ptr() as usize;
+        let word = |words: &mut Vec<u64>, at: usize, value: u64| words[at / 8] = value;
+        let head = BeamCodeHeader {
+            num_functions: 2,
+            line_table: base + layout.line_tab(),
+            ..Default::default()
+        };
+        for (index, value) in head.head_words().into_iter().enumerate() {
+            word(&mut words, index * 8, value);
+        }
+        let functions = std::mem::offset_of!(BeamCodeHeader, functions);
+        for (index, address) in [0x1000u64, 0x1100, 0x1200].into_iter().enumerate() {
+            word(&mut words, functions + index * 8, address);
+        }
+        let lt = layout.line_tab();
+        word(&mut words, lt, (base + layout.fnames()) as u64);
+        words[(lt + 8) / 8] = 4; // loc_size
+        word(&mut words, lt + 16, (base + layout.locs()) as u64);
+        let items = base + layout.items();
+        for (index, first) in [0usize, 2, 3].into_iter().enumerate() {
+            word(
+                &mut words,
+                layout.func_tab() + index * 8,
+                (items + first * 8) as u64,
+            );
+        }
+        for (index, address) in [0x1050u64, 0x1080, 0x1150, 0x1200].into_iter().enumerate() {
+            word(&mut words, layout.items() + index * 8, address);
+        }
+        for (index, location) in [10u32, 11, 20].into_iter().enumerate() {
+            let at = layout.locs() + index * 4;
+            let (hi, lo) = (at / 8, (at % 8) * 8);
+            words[hi] |= u64::from(location) << lo;
+        }
+        (words, base)
+    }
+
+    #[test]
+    fn lookup_loc_finds_the_location_of_a_pc_in_its_function() {
+        let (_image, base) = image();
+        let at = |pc: usize, idx: usize| {
+            let mut fi = FunctionInfo::empty();
+            lookup_loc(&mut fi, pc, base, idx);
+            fi
+        };
+        let fi = at(0x1060, 0);
+        similar_asserts::assert_eq!((loc_line(fi.loc), fi.needed), (10, 5 + 3 + 2 + 3 + 2));
+        similar_asserts::assert_eq!(loc_line(at(0x1090, 0).loc), 11);
+        similar_asserts::assert_eq!(loc_line(at(0x1160, 1).loc), 20);
+        // Below the first item of the function: no location, as erts leaves `fi->loc` alone.
+        similar_asserts::assert_eq!(at(0x1010, 0).loc, LINE_INVALID_LOCATION);
+    }
+
+    #[test]
+    fn find_next_code_for_line_scans_from_start_from() {
+        let (_image, base) = image();
+        let mut start = 0;
+        similar_asserts::assert_eq!(
+            erts_find_next_code_for_line(base, 11, &mut start),
+            Some(0x1080)
+        );
+        similar_asserts::assert_eq!(start, 2);
+        similar_asserts::assert_eq!(erts_find_next_code_for_line(base, 11, &mut start), None);
+        similar_asserts::assert_eq!(start, 0);
+        similar_asserts::assert_eq!(
+            erts_find_next_code_for_line(base, 20, &mut start),
+            Some(0x1150)
+        );
+    }
+}

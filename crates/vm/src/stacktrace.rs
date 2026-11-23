@@ -855,69 +855,16 @@ fn trace_atoms() -> &'static TraceAtoms {
     })
 }
 
-/// `FunctionInfo` filled by `erts_lookup_function_info` / `erts_set_current_function`.
-// Port of erts/emulator/beam/global.h:964-973 (`FunctionInfo`), OTP-29.1.1.
-pub(crate) struct FunctionInfo {
-    pub(crate) module: Term,
-    pub(crate) function: Term,
-    pub(crate) arity: usize,
-    pub(crate) needed: usize,
-    /// Encoded file and line fields from `FunctionInfo.loc`; zero means no location.
-    pub(crate) loc: u32,
-    pub(crate) file: Term,
-    pub(crate) present: bool,
-}
-
-impl FunctionInfo {
-    pub(crate) fn empty() -> Self {
-        Self {
-            module: Term::NIL,
-            function: Term::NIL,
-            arity: 0,
-            needed: 5,
-            loc: 0,
-            file: Term::NIL,
-            present: false,
-        }
-    }
-}
+use crate::beam_ranges::{FunctionInfo, erts_set_current_function};
 
 fn lookup_function_info(pc: usize) -> FunctionInfo {
-    let mut info = FunctionInfo::empty();
-    crate::native_bridge::stacktrace_frame_in(pc, &mut info);
-    info
+    crate::beam_ranges::erts_lookup_function_info(pc, true)
 }
 
-/// Port of erts/emulator/beam/beam_ranges.c:288 (`erts_set_current_function`), OTP-29.1.1.
-fn erts_set_current_function(mfa: *const ErtsCodeMfa) -> FunctionInfo {
-    if mfa.is_null() {
-        return FunctionInfo::empty();
-    }
-    let mfa = crate::natives::raw::code_mfa(mfa as usize);
-    FunctionInfo {
-        module: crate::native_hooks::from_raw(mfa.module),
-        function: crate::native_hooks::from_raw(mfa.function),
-        arity: mfa.arity,
-        needed: 5,
-        loc: 0,
-        file: Term::NIL,
-        present: true,
-    }
-}
-
-fn initial_function(p: &Process) -> FunctionInfo {
-    let Some((module, function, arity)) = p.initial_mfa else {
-        return FunctionInfo::empty();
-    };
-    FunctionInfo {
-        module: Term::atom(module),
-        function: Term::atom(function),
-        arity: usize::from(arity),
-        needed: 5,
-        loc: 0,
-        file: Term::NIL,
-        present: true,
-    }
+/// `erts_set_current_function(&fi, &p->u.initial)`: the spawn MFA is kept as atoms, so the
+/// `ErtsCodeMfa` it names is the caller's `initial`.
+fn initial_function(initial: &ErtsCodeMfa) -> FunctionInfo {
+    erts_set_current_function(initial)
 }
 
 /// Port of erts/emulator/beam/utils.c:3430 (`erts_build_mfa_item`), OTP-29.1.1.
@@ -931,7 +878,7 @@ fn erts_build_mfa_item(
     let atoms = trace_atoms();
     let location = (fi.loc != 0).then_some(arinsal_term::MfaLocation {
         file_atom: Term::atom(atoms.file),
-        file: fi.file,
+        file: fi.file(),
         line_atom: Term::atom(atoms.line),
         line: Term::small(i64::from(fi.loc & 0x00ff_ffff))
             .expect("line number fits a small integer"),
@@ -939,12 +886,13 @@ fn erts_build_mfa_item(
     let arity_or_args = if matches!(args.classify(), TermKind::List | TermKind::Nil) {
         args
     } else {
-        Term::small(fi.arity as i64).ok_or_else(|| VmError::Unsupported("function arity".into()))?
+        Term::small(fi.mfa().arity as i64)
+            .ok_or_else(|| VmError::Unsupported("function arity".into()))?
     };
     TermBuilder::new(heap)
         .cons_mfa_frame(
-            fi.module,
-            fi.function,
+            crate::native_hooks::from_raw(fi.mfa().module),
+            crate::native_hooks::from_raw(fi.mfa().function),
             arity_or_args,
             location,
             location_tail,
@@ -992,17 +940,24 @@ pub(super) fn build_stacktrace(p: &mut Process, exc: Term) -> Result<Term, VmErr
     };
     let depth = trace.len();
     let mut args = args_term;
-    if !fi.present {
-        if depth == 0 {
-            fi = initial_function(p);
+    let initial = p.initial_mfa.map(|(module, function, arity)| ErtsCodeMfa {
+        module: Term::atom(module).word(),
+        function: Term::atom(function).word(),
+        arity: usize::from(arity),
+    });
+    if !fi.present() {
+        if depth == 0
+            && let Some(initial) = initial.as_ref()
+        {
+            fi = initial_function(initial);
         }
         args = Term::atom(arinsal_term::atoms::TRUE);
     }
     let mut stk = crate::raw::tmp::TmpBuf::with_capacity(depth);
-    let mut heap_size = if fi.present { fi.needed + 2 } else { 0 };
+    let mut heap_size = if fi.present() { fi.needed + 2 } else { 0 };
     for index in 0..depth {
         let info = lookup_function_info(trace.get(index) as usize);
-        if info.present {
+        if info.present() {
             heap_size += info.needed + 2;
             stk.push(info);
         }
@@ -1010,7 +965,7 @@ pub(super) fn build_stacktrace(p: &mut Process, exc: Term) -> Result<Term, VmErr
     let mut heap = TraceHeap::with_block(&mut p.heap, heap_size);
     // `erts_build_mfa_item(stkp, hp, am_true, &mfa, NIL)` and its `CONS`, one frame at a time.
     let mut res = cons_process_info_frames(&mut heap, stk.as_slice(), Term::NIL)?;
-    if fi.present {
+    if fi.present() {
         res = erts_build_mfa_item(&mut heap, &fi, args, error_info, res)?;
     }
     Ok(res)
@@ -1039,7 +994,7 @@ fn erts_build_stacktrace(
     let mut heap_size = 3;
     for &pc in &trace.as_slice()[..depth] {
         let info = lookup_function_info(pc as usize);
-        if info.present {
+        if info.present() {
             heap_size += info.needed + 2;
             stk.push(info);
         }
@@ -1053,7 +1008,7 @@ fn erts_build_stacktrace(
             *reserve = reserve.saturating_sub(words);
             let location = (info.loc != 0).then_some(arinsal_term::MfaLocation {
                 file_atom: Term::atom(trace_atoms().file),
-                file: info.file,
+                file: info.file(),
                 line_atom: Term::atom(trace_atoms().line),
                 line: Term::small(i64::from(info.loc & 0x00ff_ffff))
                     .expect("line number fits a small integer"),
@@ -1061,9 +1016,9 @@ fn erts_build_stacktrace(
             list = factory
                 .produce(&mut p.heap, words, *reserve, |block| {
                     block.cons_mfa_frame(
-                        info.module,
-                        info.function,
-                        Term::small(info.arity as i64).expect("arity is small"),
+                        crate::native_hooks::from_raw(info.mfa().module),
+                        crate::native_hooks::from_raw(info.mfa().function),
+                        Term::small(info.mfa().arity as i64).expect("arity is small"),
                         location,
                         Term::NIL,
                         list,
@@ -1092,16 +1047,16 @@ fn cons_process_info_frames(
     for info in stk.iter().rev() {
         let location = (info.loc != 0).then_some(arinsal_term::MfaLocation {
             file_atom,
-            file: info.file,
+            file: info.file(),
             line_atom,
             line: Term::small(i64::from(info.loc & 0x00ff_ffff))
                 .expect("line number fits a small integer"),
         });
         list = builder
             .cons_mfa_frame(
-                info.module,
-                info.function,
-                Term::small(info.arity as i64).expect("arity is small"),
+                crate::native_hooks::from_raw(info.mfa().module),
+                crate::native_hooks::from_raw(info.mfa().function),
+                Term::small(info.mfa().arity as i64).expect("arity is small"),
                 location,
                 Term::NIL,
                 list,

@@ -119,8 +119,6 @@ pub(crate) extern "C" fn is_function_2(c_p: *mut ProcessHeader, reg: *mut u64, _
 }
 
 fn function_arity_matches(function: Term, arity: Term) -> Option<bool> {
-    use num_bigint::Sign;
-
     let arity = if let Some(arity) = arity.as_small() {
         if arity < 0 {
             return None;
@@ -128,7 +126,7 @@ fn function_arity_matches(function: Term, arity: Term) -> Option<bool> {
         Some(u8::try_from(arity).ok())
     } else {
         let arity = crate::natives::raw::integer(arity)?;
-        if arity.sign() == Sign::Minus {
+        if arity.is_negative() {
             return None;
         }
         return Some(false);

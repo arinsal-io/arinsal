@@ -344,8 +344,17 @@ pub struct BeamAssembler {
 
 impl BeamAssembler {
     /// An empty assembler with the text section active.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:49-62 (BeamAssemblerCommon::
+    // BeamAssemblerCommon: `.rodata` is a section aligned to 8), OTP-29.1.1.
     pub fn new() -> Self {
-        Self::default()
+        let mut assembler = Self::default();
+        assembler.a.select(arinsal_x64::buf::Section::Data);
+        assembler
+            .a
+            .align(8)
+            .expect("an empty data section takes an alignment");
+        assembler.a.select(arinsal_x64::buf::Section::Code);
+        assembler
     }
 
     /// Opens the named AsmJit dump file and attaches the text logger if the file is writable.

@@ -67,7 +67,7 @@ enum Phase {
 pub(super) struct Pending {
     pub(super) entry: crate::native_bridge::NativeEntry,
     /// `ARINSAL_TRACE_BOOT`: the function the full loop entered.
-    function: Option<crate::NativeFunction>,
+    function: Option<&'static arinsal_term::ErtsCodeMfa>,
 }
 
 /// The state one slice keeps across native entries: the locals of erts process_main
@@ -478,8 +478,8 @@ fn full_loop(
                                 // The arity of the current function (`c_p->i`).
                                 let arity = process
                                     .native_pc()
-                                    .and_then(crate::native_bridge::native_function_at)
-                                    .map_or(0, |function| function.arity);
+                                    .and_then(crate::beam_ranges::erts_find_function_from_pc)
+                                    .map_or(0, |mfa| mfa.arity as u8);
                                 trap.top = Some(crate::stacktrace::TopFrame::CurrentArgsWithInfo(
                                     Some(Term::small(i64::from(arity)).expect("arity is small")),
                                     info,
@@ -514,14 +514,14 @@ fn full_loop(
 
                     let trace_boot = trace_boot_enabled();
                     let function = trace_boot
-                        .then(|| crate::native_function_at(code_ptr))
+                        .then(|| crate::beam_ranges::erts_find_function_from_pc(code_ptr))
                         .flatten();
                     if trace_boot {
                         eprintln!("arinsal boot: enter native {:?} pc={code_ptr:#x}", function);
-                        if function
-                            .as_ref()
-                            .is_some_and(|f| f.module == "prim_file" && f.function == "decode_path")
-                        {
+                        if function.is_some_and(|mfa| {
+                            let (module, function, _) = crate::native_bridge::mfa_names(mfa);
+                            module == "prim_file" && function == "decode_path"
+                        }) {
                             eprintln!(
                                 "arinsal boot: decode_path input={:?}",
                                 reg.x_reg_array.first()
@@ -555,10 +555,10 @@ fn full_loop(
                 }
                 Err(error) => return Err(error),
             };
-            if function
-                .as_ref()
-                .is_some_and(|f| f.module == "prim_file" && f.function == "decode_path")
-            {
+            if function.is_some_and(|mfa| {
+                let (module, function, _) = crate::native_bridge::mfa_names(mfa);
+                module == "prim_file" && function == "decode_path"
+            }) {
                 eprintln!(
                     "arinsal boot: decode_path exit={outcome:?} output={:?}",
                     reg.x_reg_array.first()

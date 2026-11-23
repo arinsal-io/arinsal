@@ -1076,7 +1076,7 @@ fn tuple(t: Term) -> Option<Vec<Term>> {
 fn unsigned_term(term: Term) -> Option<u64> {
     match &to_owned(term).ok()? {
         OwnedTerm::Int(value) => u64::try_from(*value).ok(),
-        OwnedTerm::BigInt(value) => num_traits::ToPrimitive::to_u64(value),
+        OwnedTerm::BigInt(value) => value.to_u64(),
         _ => None,
     }
 }
@@ -4431,7 +4431,7 @@ pub(crate) fn trace_command(process: &mut Process, port: Term, event: Term) -> R
 
 fn port_counter_term(heap: &mut impl HeapAlloc, counter: u64) -> Result<Term, VmError> {
     TermBuilder::new(heap)
-        .int_from_bigint(&num_bigint::BigInt::from(counter))
+        .int_from_u64(counter)
         .map_err(|e| VmError::Unsupported(format!("port info counter: {e:?}")))
 }
 

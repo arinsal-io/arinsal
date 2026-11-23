@@ -8,7 +8,6 @@ use arinsal_term::{
     Term, TermBuilder, TermKind, cmp, copy_term, exact_eq, global_atoms, internal_salted_hash,
     make_hash2, size_object, writable_bytes_mut,
 };
-use num_traits::ToPrimitive;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::hint::black_box;
 use std::ptr;
@@ -22,7 +21,7 @@ fn integer(t: Term) -> Option<i128> {
         return Some(n as i128);
     }
     // SAFETY: caller keeps the term's heap live during inspection.
-    unsafe { t.big_ref() }?.to_bigint().to_i128()
+    arinsal_term::raw::bignum_to_i128(t)
 }
 fn atom_text(t: Term) -> Option<&'static str> {
     global_atoms().text(t.as_atom()?)

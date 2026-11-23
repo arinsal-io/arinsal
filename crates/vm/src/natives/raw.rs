@@ -4,8 +4,8 @@
 //! erts/emulator/beam/erl_bif_lists.c (append/reverse heap loops), OTP-29.1.1. Heap terms passed
 //! here are live in the running process and stay unmoved until the accessor returns.
 
+use arinsal_etf::BigInt;
 use arinsal_term::{Term, raw::Cons};
-use num_bigint::BigInt;
 
 /// `lists_append_onheap` / `lists_append_alloc`: copy one bounded list chunk and advance
 /// `result_cdr` exactly as the C loop does.
@@ -116,12 +116,9 @@ pub(crate) fn integer(term: Term) -> Option<BigInt> {
     if let Some(value) = term.as_small() {
         return Some(BigInt::from(value));
     }
-    big_integer(term)
-}
-
-fn big_integer(term: Term) -> Option<BigInt> {
-    // SAFETY: BIF arguments are rooted in the running process heap for the whole call.
-    unsafe { term.big_ref() }.map(|value| value.to_bigint())
+    arinsal_term::raw::with_bignum_digits(term, |digits, negative| {
+        BigInt::from_digits(digits.to_vec(), negative)
+    })
 }
 
 /// The IEEE 754 value of a live float term.

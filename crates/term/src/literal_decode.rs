@@ -11,7 +11,6 @@ use crate::{
     Atom, AtomEncoding, FunEntry, HeapAlloc, MagicBin, Node, Term, TermBuilder, TermKind, atoms,
     global_atoms,
 };
-use num_bigint::{BigInt, Sign};
 use smallvec::SmallVec;
 use std::sync::Arc;
 
@@ -186,10 +185,11 @@ impl<H: HeapAlloc> LiteralDecoder<'_, '_, H> {
                     if sign > 1 {
                         return None;
                     }
-                    let digits = self.take(n)?;
-                    let sign = if sign == 0 { Sign::Plus } else { Sign::Minus };
-                    let value = BigInt::from_bytes_le(sign, digits);
-                    self.builder.int_from_bigint(&value).ok()
+                    let start = self.at;
+                    let end = start.checked_add(n)?;
+                    let digits = self.bytes.get(start..end)?;
+                    self.at = end;
+                    self.builder.int_from_bytes(digits, sign != 0).ok()
                 }
                 70 => {
                     let value = f64::from_bits(self.u64()?);
@@ -574,8 +574,14 @@ mod tests {
             OwnedTerm::Int(255),
             OwnedTerm::Int(-70_000),
             OwnedTerm::Int(i64::MAX),
-            OwnedTerm::BigInt(BigInt::from(1u8) << 100),
-            OwnedTerm::BigInt(BigInt::from(-1i8) << 100),
+            OwnedTerm::BigInt(arinsal_etf::BigInt::from_digits(
+                vec![0, 0, 1_u64 << 36],
+                false,
+            )),
+            OwnedTerm::BigInt(arinsal_etf::BigInt::from_digits(
+                vec![0, 0, 1_u64 << 36],
+                true,
+            )),
             OwnedTerm::Float(1.5),
             atom("a"),
             atom("h\u{e9}llo"),

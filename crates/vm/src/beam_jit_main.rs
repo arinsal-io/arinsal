@@ -297,65 +297,14 @@ mod x86 {
         });
     }
 
-    // Port of erts/emulator/beam/jit/beam_jit_main.cpp:327-381 (the `erts_beamasm` range).
+    /// The `erts_beamasm` stub module's code is native code a stack word can return into.
+    /// erts does not enter it into the module ranges (`register_metadata` only tells perf and
+    /// gdb), so `erts_find_function_from_pc` finds no function there.
+    // Port of erts/emulator/beam/jit/beam_jit_main.cpp:327-397, OTP-29.1.1.
     pub(super) fn register_global_code_ranges() {
         let jit = bga();
-        let names = arinsal_term::global_atoms();
-        let module_atom = names.intern("erts_beamasm").expect("atom table");
-        let register = |function: &'static str,
-                        function_atom: arinsal_term::Atom,
-                        start: usize,
-                        end: usize| {
-            assert!(
-                start < end,
-                "erts_beamasm: {function} precedes the next stub"
-            );
-            crate::register_native_function(crate::NativeFunction {
-                fragment: true,
-                start,
-                end,
-                module: "erts_beamasm",
-                module_atom,
-                function,
-                function_atom,
-                arity: 0,
-                line: None,
-                file: None,
-                file_term: None,
-                line_table: Default::default(),
-            })
-            .unwrap_or_else(|_| panic!("register erts_beamasm:{function}/0"));
-        };
-        register(
-            "normal_exit",
-            arinsal_term::atoms::NORMAL_EXIT,
-            jit.stubs.normal_exit,
-            jit.stubs.continue_exit,
-        );
-        register(
-            "exception_trace",
-            arinsal_term::atoms::EXCEPTION_TRACE,
-            jit.stubs.exception_trace,
-            jit.stubs.return_trace,
-        );
-        register(
-            "return_trace",
-            arinsal_term::atoms::RETURN_TRACE,
-            jit.stubs.return_trace,
-            jit.stubs.return_to_trace,
-        );
-        register(
-            "return_to_trace",
-            arinsal_term::atoms::RETURN_TO_TRACE,
-            jit.stubs.return_to_trace,
-            jit.stubs.call_trace_return,
-        );
-        register(
-            "call_trace_return",
-            arinsal_term::atoms::CALL_TRACE_RETURN,
-            jit.stubs.call_trace_return,
-            jit.stub_end,
-        );
+        arinsal_term::register_native_code_range(jit.stubs.normal_exit, jit.stub_end)
+            .expect("register the erts_beamasm stubs");
     }
 
     /// `bga->get_process_main()`: the generated scheduler loop `void

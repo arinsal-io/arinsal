@@ -13,8 +13,8 @@ use arinsal_beamasm::common::beam_asm_h::{
 };
 use arinsal_beamjit::CodeMemory;
 use arinsal_beamjit::LoaderEnv;
+use arinsal_etf::BigInt;
 use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, global_atoms};
-use num_bigint::BigInt;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -237,8 +237,6 @@ pub(crate) struct CompiledVersion {
     /// Each lambda's fun entry and `beamasm_get_lambda` code.
     lambda_targets: Vec<(u32, Arc<arinsal_term::FunEntry>, usize)>,
     lambda_entries: Vec<Arc<arinsal_term::FunEntry>>,
-    /// `erts_update_ranges` data: each function's code range and line table.
-    native_functions: crate::native_bridge::FunctionTable,
     /// `ErtsCodeInfo` address of each function, keyed by name and arity.
     code_infos: HashMap<(arinsal_term::Atom, u8), usize>,
     /// Addresses of the line-breakpoint trampolines by source line.
@@ -326,10 +324,10 @@ impl CompiledVersion {
         byte[0]
     }
 
+    /// Whether a location of the module names `line`.
+    // Port of erts/emulator/beam/beam_ranges.c (erts_find_next_code_for_line), OTP-29.1.1.
     pub(crate) fn has_line(&self, line: u32) -> bool {
-        self.native_functions
-            .iter()
-            .any(|function| function.line_table.has_line(line))
+        crate::beam_ranges::erts_find_next_code_for_line(self.code_hdr, line, &mut 0).is_some()
     }
 
     /// Reads the patched branch byte as `erts_is_line_breakpoint_code` does.
@@ -391,11 +389,9 @@ impl CompiledVersion {
     /// Address of the code entry for this version's `-on_load` function.
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:1136 (get_on_load_address), OTP-29.1.1.
     pub(crate) fn on_load_address(&self) -> Option<usize> {
-        let (name, arity) = self.on_load.as_ref()?;
-        self.native_functions
-            .iter()
-            .find(|native| native.function == *name && native.arity == *arity)
-            .map(|native| native.start)
+        // `erts_codeinfo_to_code(code_hdr->on_load)`.
+        let ci = crate::code_ix::raw::code_header_on_load(self.code_hdr);
+        (ci != 0).then(|| ci + std::mem::size_of::<ErtsCodeInfo>())
     }
 
     /// The `ErtsCodeInfo` address of the code of `function/arity`.
@@ -418,22 +414,11 @@ impl CompiledVersion {
         (self.code_start..self.code_end).contains(&address)
     }
 
-    /// `code_hdr->functions[index]`: the function with number `index` of this version.
-    // Port of erts/emulator/beam/beam_code.h (BeamCodeHeader.functions), OTP-29.1.1: the code
-    // is emitted in function order, so the address order is the function order.
-    pub(crate) fn function(&self, index: usize) -> Option<&crate::NativeFunction> {
-        self.native_functions.get(index)
-    }
-
-    /// Resolves a PC to its function in this module version.
-    // Port of erts/emulator/beam/beam_ranges.c:245-289 (erts_lookup_function_info), OTP-29.1.1.
-    pub(crate) fn native_function_for_pc(&self, pc: usize) -> Option<&crate::NativeFunction> {
-        let index = self
-            .native_functions
-            .partition_point(|function| function.start <= pc);
-        self.native_functions
-            .get(index.checked_sub(1)?)
-            .filter(|function| pc < function.end)
+    /// `code_hdr->functions[index]`: the `ErtsCodeInfo` of the function with number `index`.
+    // Port of erts/emulator/beam/beam_code.h (BeamCodeHeader.functions), OTP-29.1.1.
+    pub(crate) fn function(&self, index: usize) -> Option<usize> {
+        let functions = crate::code_ix::raw::code_header_functions(self.code_hdr);
+        functions[..functions.len() - 1].get(index).copied()
     }
 
     /// `beam_load_finalize_code`: ranges, catches, exports, imports and lambdas, then the
@@ -453,13 +438,7 @@ impl CompiledVersion {
             return false;
         };
         // erts_update_ranges.
-        if crate::native_bridge::register_native_module(
-            &self.native_functions,
-            self.code_start,
-            self.code_end,
-        )
-        .is_err()
-        {
+        if crate::native_bridge::register_native_module(self.code_hdr, self.code_end).is_err() {
             return false;
         }
         let patched = self.with_memory(|rw| -> Result<(), arinsal_beamasm::beam_asm::AsmError> {
@@ -671,7 +650,7 @@ impl Drop for CompiledVersion {
         }
         if self.installed.load(Ordering::Acquire) {
             self.retire_literals();
-            crate::native_bridge::unregister_native_module(self.code_start, self.code_end);
+            crate::native_bridge::unregister_native_module(self.code_hdr, self.code_end);
         }
     }
 }
@@ -773,6 +752,35 @@ struct LineTableEmit<'a> {
     line_instr: &'a [arinsal_beamjit::LineInstr],
     func_line: &'a [u32],
     current_li: u32,
+    /// `beamfile_get_literal(lines.names[i])`: the filename term of each name.
+    fname_terms: &'a [u64],
+}
+
+/// The filename literal of each `lines.names` entry; entry 0 is the implicit `<module>.erl`.
+// Port of erts/emulator/beam/beam_file.c (parse_line_chunk: `names[0]`, an empty name is
+// faked with it) and jit/asm_load.c:853 (`beamfile_get_literal(lines.names[i])`), OTP-29.1.1.
+fn line_file_terms(beam: &BeamFile, module: &arinsal_loader::Module) -> Vec<u64> {
+    let default = format!("{}.erl", beam.module);
+    let names = beam
+        .lines
+        .as_ref()
+        .map_or(&[][..], |lines| &lines.names[..]);
+    std::iter::once(&default)
+        .map(String::as_str)
+        .chain(names.iter().map(|name| {
+            if name.is_empty() {
+                default.as_str()
+            } else {
+                &**name
+            }
+        }))
+        .map(|name| {
+            module
+                .line_file_terms
+                .get(name)
+                .map_or(Term::NIL.tagged_word(), |term| term.tagged_word())
+        })
+        .collect()
 }
 
 /// `finish_line_table`: fills the `line` BSS with `BeamCodeLineTab` and returns
@@ -835,6 +843,9 @@ fn finish_line_table(
         &((module_base + module_size) as u64).to_le_bytes(),
     )
     .ok()?;
+    for (i, term) in emit.fname_terms.iter().enumerate() {
+        write(memory, fname_base_ro + i * 8, &term.to_le_bytes()).ok()?;
+    }
     let mut loc_tab = Vec::with_capacity(num_instrs);
     for i in 0..num_instrs {
         let loc = line_instr.get(i).map(|entry| entry.loc).unwrap_or(0);
@@ -911,20 +922,8 @@ pub(crate) fn compile(
         fail(failure, "module checksum is missing".to_owned());
         return None;
     };
-    // Port of erts/emulator/beam/jit/asm_load.c:987-1000: copy the string table, optional
-    // ETF chunks, and module checksum into the assembler's read-only data section.
-    for (label, bytes) in [
-        ("str", beam.strings.as_slice()),
-        ("attr", beam.attributes.as_deref().unwrap_or_default()),
-        ("compile", beam.compile_info.as_deref().unwrap_or_default()),
-        ("md5", md5.as_slice()),
-    ] {
-        if let Err(error) = stp.ba.embed_rodata(label, bytes) {
-            fail(failure, error.to_string());
-            return None;
-        }
-    }
-    // Port of erts/emulator/beam/jit/asm_load.c:947-973 (beamasm_embed_bss "line").
+    // Port of erts/emulator/beam/jit/asm_load.c:947-973 (beamasm_embed_bss "line"): before the
+    // string table and chunks, so the table of pointers starts on a word boundary.
     let has_line_table = stp.line_instr.is_some();
     if has_line_table {
         let ftab_size = beam.code.function_count as usize;
@@ -937,6 +936,19 @@ pub(crate) fn compile(
             + name_count * 8
             + (num_instrs + 1) * loc_size;
         if let Err(error) = stp.ba.embed_bss("line", line_size) {
+            fail(failure, error.to_string());
+            return None;
+        }
+    }
+    // Port of erts/emulator/beam/jit/asm_load.c:987-1000: copy the string table, optional
+    // ETF chunks, and module checksum into the assembler's read-only data section.
+    for (label, bytes) in [
+        ("str", beam.strings.as_slice()),
+        ("attr", beam.attributes.as_deref().unwrap_or_default()),
+        ("compile", beam.compile_info.as_deref().unwrap_or_default()),
+        ("md5", md5.as_slice()),
+    ] {
+        if let Err(error) = stp.ba.embed_rodata(label, bytes) {
             fail(failure, error.to_string());
             return None;
         }
@@ -1035,6 +1047,7 @@ pub(crate) fn compile(
     }
     // Port of erts/emulator/beam/jit/asm_load.c:1072-1074
     // (`code_hdr_rw->line_table = finish_line_table`).
+    let fname_terms = line_file_terms(beam, module);
     let (line_table, line_loc_tab) = if has_line_table {
         match finish_line_table(
             &mut memory,
@@ -1046,6 +1059,7 @@ pub(crate) fn compile(
                 line_instr: &line_instr,
                 func_line: &func_line,
                 current_li,
+                fname_terms: &fname_terms,
             },
         ) {
             Some(finished) => finished,
@@ -1087,114 +1101,29 @@ pub(crate) fn compile(
         return None;
     }
     let module = &*module;
-    let module_text = global_atoms().text(module.name_atom)?;
     // `BeamCodeHeader.functions[]` holds the `ErtsCodeInfo` of each function in code order.
     let mut code_infos = HashMap::with_capacity(functions.len());
-    let mut function_starts = Vec::with_capacity(functions.len());
     for function in &functions {
         let entry = arinsal_beamjit::beamasm_get_code(&ba, function.entry_label)?;
         let ci = entry - std::mem::size_of::<ErtsCodeInfo>();
         code_infos.insert((function.atom, function.arity), ci);
-        function_starts.push((ci, function));
     }
-    function_starts.sort_unstable_by_key(|(ci, _)| *ci);
-    // Port of erts/emulator/beam/jit/asm_load.c (finish_line_table): `loc_tab` with each
-    // line instruction's native address.
-    let line_items = beam.lines.as_ref();
-    let mut file_names: Vec<crate::NativeFile> = Vec::new();
-    let mut file_indices = HashMap::new();
+    // Port of erts/emulator/beam/erl_debugger.c:290-300 (erts_find_next_code_for_line, then
+    // beamasm_is_line_breakpoint_trampoline): a line entry whose code is
+    // `jmp short .next; nop; call` is a trampoline.
     let mut line_breakpoints = Vec::new();
-    let location_table: Arc<[crate::NativeLine]> = line_instr
-        .iter()
-        .map(|instr| {
-            let address = code_start + instr.pos;
-            let item = line_items.and_then(|lines| {
-                lines
-                    .items
-                    .get((instr.loc as usize).checked_sub(1)?)
-                    .map(|item| (lines, item))
-            });
-            let Some((lines, item)) = item else {
-                return crate::NativeLine {
-                    address,
-                    location: 0,
-                };
-            };
-            let file_index = *file_indices.entry(item.name_index).or_insert_with(|| {
-                // Port of erts/emulator/beam/beam_file.c (parse_line_chunk): index 0 is the
-                // implicit "<module>.erl" entry, and an empty name is faked with it too
-                // (`lines->names[i] = lines->names[0]`), so every file has a literal.
-                let name: Arc<str> = match item.name_index.checked_sub(1) {
-                    Some(at) => lines
-                        .names
-                        .get(at as usize)
-                        .filter(|name| !name.is_empty())
-                        .cloned()
-                        .unwrap_or_else(|| format!("{}.erl", beam.module)),
-                    None => format!("{}.erl", beam.module),
-                }
-                .into();
-                file_names.push(crate::NativeFile {
-                    file_term: module.line_file_terms.get(&*name).copied(),
-                    name,
-                });
-                file_names.len() - 1
-            });
-            // Port of erts/emulator/beam/beam_code.h:31-39 (MAKE_LOCATION).
-            let location = if file_index < 255 && item.line < (1 << 24) - 1 {
-                ((file_index as u32) << 24) | item.line as u32
-            } else {
-                0
-            };
-            // Port of erts/emulator/beam/erl_debugger.c:290-300 (erts_find_next_code_for_line,
-            // then beamasm_is_line_breakpoint_trampoline): a line entry whose code is
-            // `jmp short .next; nop; call` is a trampoline.
-            if debugger_flags & ERTS_DEBUGGER_LINE_BREAKPOINTS != 0
+    if debugger_flags & ERTS_DEBUGGER_LINE_BREAKPOINTS != 0 {
+        for instr in &line_instr {
+            let item = beam
+                .lines
+                .as_ref()
+                .and_then(|lines| lines.items.get((instr.loc as usize).checked_sub(1)?));
+            if let Some(item) = item
                 && is_line_breakpoint_trampoline(&memory, instr.pos)
             {
-                line_breakpoints.push((item.line as u32, address));
+                line_breakpoints.push((item.line as u32, code_start + instr.pos));
             }
-            crate::NativeLine { address, location }
-        })
-        .collect();
-    let file_names: Arc<[crate::NativeFile]> = file_names.into();
-    let location_addresses: Arc<[usize]> = location_table
-        .iter()
-        .map(|entry| entry.address)
-        .chain(std::iter::once(code_end))
-        .collect();
-    let mut native_functions = Vec::with_capacity(function_starts.len());
-    for (at, (ci, function)) in function_starts.iter().enumerate() {
-        let start = ci + std::mem::size_of::<ErtsCodeInfo>();
-        let end = function_starts
-            .get(at + 1)
-            .map_or(code_end, |(next, _)| *next);
-        let first = location_table
-            .partition_point(|entry| entry.address <= start)
-            .saturating_sub(1);
-        let last = location_table
-            .partition_point(|entry| entry.address < end)
-            .max(first);
-        native_functions.push(crate::NativeFunction {
-            fragment: false,
-            start,
-            end,
-            module: module_text,
-            module_atom: module.name_atom,
-            function: global_atoms().text(function.atom)?,
-            function_atom: function.atom,
-            arity: function.arity,
-            line: None,
-            file: None,
-            line_table: crate::NativeLines::window(
-                &location_table,
-                &location_addresses,
-                &file_names,
-                first,
-                last,
-            ),
-            file_term: None,
-        });
+        }
     }
     // Port of erts/emulator/beam/jit/asm_load.c:1177-1195 (exports: beamasm_get_code of each
     // export label). A BIF export is no exception: its body is `call_bif_mfa` (ops.tab
@@ -1242,7 +1171,6 @@ pub(crate) fn compile(
         export_addresses,
         lambda_targets,
         lambda_entries,
-        native_functions: Arc::from(native_functions),
         code_infos,
         line_breakpoints,
         literal_heap: Mutex::new(Some(Arc::from(literal_heap))),

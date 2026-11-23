@@ -31,9 +31,7 @@ const CONSTANTS: [&str; 16] = [
 /// `BigInt` from the VM when they are bignums; compare them by value.
 fn normalize(term: &OwnedTerm) -> OwnedTerm {
     match term {
-        OwnedTerm::BigInt(value) => {
-            i64::try_from(value.clone()).map_or_else(|_| term.clone(), OwnedTerm::Int)
-        }
+        OwnedTerm::BigInt(value) => value.to_i64().map_or_else(|| term.clone(), OwnedTerm::Int),
         OwnedTerm::Tuple(items) => OwnedTerm::Tuple(items.iter().map(normalize).collect()),
         OwnedTerm::List { elems, tail } => OwnedTerm::List {
             elems: elems.iter().map(normalize).collect(),
@@ -166,7 +164,7 @@ fn constant_and_typed_integer_arithmetic_matches_erts() {
         else {
             panic!("unexpected result list");
         };
-        assert_eq!(expected.len(), actual.len());
+        similar_asserts::assert_eq!(expected.len(), actual.len());
         for (expected, actual) in expected.iter().zip(actual) {
             if normalize(expected) != normalize(actual) {
                 differences.push(format!("expected {expected:?}\n   actual {actual:?}"));
@@ -234,7 +232,7 @@ fn mul_add_fused_div_rem_and_typed_shift_match_erts() {
     let CallResult::Ok(expected) = expected else {
         panic!("reference run failed: {expected:?}");
     };
-    assert_eq!(
+    similar_asserts::assert_eq!(
         normalize(&expected),
         normalize(&actual.term),
         "fused arithmetic diverged"

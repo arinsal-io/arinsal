@@ -15,6 +15,29 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::Atom;
 
+/// Load an entry address from a published index slot as `erts_index_lookup` does.
+///
+/// The caller checks the table's published entry count first. The index table publishes a page
+/// and its entry pointer before increasing that count with release ordering, so both atomic words
+/// are initialized and nonzero for every accepted index.
+#[inline(always)]
+pub(crate) fn index_lookup_published(
+    seg_table: *const std::sync::atomic::AtomicUsize,
+    index: usize,
+    page_shift: usize,
+) -> usize {
+    let page = unsafe {
+        // SAFETY: the caller checked the acquire-published entry count and the index table's
+        // segment table spans its configured limit.
+        (&*seg_table.add(index >> page_shift)).load(std::sync::atomic::Ordering::Acquire)
+    };
+    let slot = unsafe {
+        // SAFETY: a published entry count implies the page and slot were initialized first.
+        &*((page as *const std::sync::atomic::AtomicUsize).add(index & ((1 << page_shift) - 1)))
+    };
+    slot.load(std::sync::atomic::Ordering::Acquire)
+}
+
 static COPY_LITERAL_AREAS: AtomicPtr<crate::LiteralAreas> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Publish the collector's copy view, mirroring `ERTS_SET_COPY_LITERAL_AREA`.
@@ -1303,11 +1326,36 @@ pub fn float_value(term: Term) -> Option<f64> {
     unsafe { term.float_ref() }.map(|float| float.get())
 }
 
-/// Value of a boxed bignum term.
+/// Run `f` on a live bignum's little-endian digits and sign.
+// Port of erts/emulator/beam/erl_term.h (big_val / big_v), OTP-29.1.1.
 #[inline(always)]
-pub fn big_value(term: Term) -> Option<num_bigint::BigInt> {
-    // SAFETY: the view contract of this section.
-    unsafe { term.big_ref() }.map(|big| big.to_bigint())
+pub fn with_bignum_digits<R>(term: Term, f: impl FnOnce(&[u64], bool) -> R) -> Option<R> {
+    // SAFETY: callers pass a term whose owning heap remains live and stable for this call.
+    let big = unsafe { term.big_ref() }?;
+    Some(f(big.digits(), big.is_negative()))
+}
+
+/// Convert a boxed bignum to signed 128-bit form when it fits.
+// Port of erts/emulator/beam/big.c (term_to_Sint128), OTP-29.1.1.
+#[inline(always)]
+pub fn bignum_to_i128(term: Term) -> Option<i128> {
+    with_bignum_digits(term, |digits, negative| {
+        if digits.len() > 2 {
+            return None;
+        }
+        let magnitude = u128::from(digits[0]) | (u128::from(*digits.get(1).unwrap_or(&0)) << 64);
+        if negative {
+            if magnitude > (i128::MAX as u128) + 1 {
+                None
+            } else if magnitude == (i128::MAX as u128) + 1 {
+                Some(i128::MIN)
+            } else {
+                Some(-(magnitude as i128))
+            }
+        } else {
+            i128::try_from(magnitude).ok()
+        }
+    })?
 }
 
 /// Borrowed fun entry of a fun term (`fun_val`, `is_local_fun`).

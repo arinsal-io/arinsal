@@ -485,8 +485,67 @@ impl Hash2Run {
         };
         let mut hash_xor_pairs = self.hash_xor_pairs;
         let mut term = self.term;
-        let mut direct = false;
-        let mut start_common = false;
+
+        macro_rules! direct_iteration {
+            () => {{
+                if can_trap {
+                    *walk.left -= 1;
+                    if *walk.left <= 0 {
+                        self.hash = *hash;
+                        self.hash_xor_pairs = hash_xor_pairs;
+                        self.term = term;
+                        return Hash2Progress::Yield;
+                    }
+                }
+            }};
+        }
+
+        macro_rules! next_common {
+            () => {{
+                loop {
+                    if walk.stack.is_empty() {
+                        self.hash = *hash;
+                        self.hash_xor_pairs = hash_xor_pairs;
+                        return Hash2Progress::Done {
+                            hash: *hash,
+                            used: max_iterations - *walk.left,
+                        };
+                    }
+                    term = walk.stack.pop().unwrap();
+                    if term == HASH_MAP_PAIR {
+                        hash_xor_pairs ^= *hash;
+                        *hash = 0;
+                    } else if term == HASH_MAP_TAIL {
+                        *hash = walk.stack.pop().unwrap().word() as u32;
+                        combine(hash, hash_xor_pairs, 0, H.wrapping_mul(19));
+                        hash_xor_pairs = walk.stack.pop().unwrap().word() as u32;
+                    } else if can_trap {
+                        *walk.left -= 1;
+                        if *walk.left <= 0 {
+                            self.hash = *hash;
+                            self.hash_xor_pairs = hash_xor_pairs;
+                            self.term = term;
+                            return Hash2Progress::Yield;
+                        }
+                    }
+                    if term == HASH_MAP_PAIR || term == HASH_MAP_TAIL {
+                        if can_trap {
+                            *walk.left -= 1;
+                            if *walk.left <= 0 {
+                                self.hash = *hash;
+                                self.hash_xor_pairs = hash_xor_pairs;
+                                self.term = term;
+                                self.resume = Some(Hash2Resume::Common);
+                                return Hash2Progress::Yield;
+                            }
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }};
+        }
+
         if let Some(resume) = self.resume.take() {
             match resume {
                 Hash2Resume::ListRun {
@@ -503,18 +562,18 @@ impl Hash2Run {
                         return Hash2Progress::Yield;
                     };
                     term = active;
-                    direct = true;
+                    direct_iteration!();
                 }
                 Hash2Resume::Binary(job) => {
                     let BinaryJob {
-                        term,
+                        term: parent,
                         processed,
                         state,
                         buffer,
                     } = job;
                     if Self::binary(
                         hash,
-                        term,
+                        parent,
                         Some((processed, state, buffer)),
                         walk.left,
                         walk.can_trap,
@@ -522,10 +581,10 @@ impl Hash2Run {
                     ) {
                         self.hash = *hash;
                         self.hash_xor_pairs = hash_xor_pairs;
-                        self.term = term;
+                        self.term = parent;
                         return Hash2Progress::Yield;
                     }
-                    start_common = true;
+                    next_common!();
                 }
                 Hash2Resume::Fields { parent, kind, next } => {
                     match Self::push_fields(hash, parent, kind, Some(next), &mut walk, false) {
@@ -538,9 +597,9 @@ impl Hash2Run {
                         }
                         FieldProgress::Compound(active) => {
                             term = active;
-                            direct = true;
+                            direct_iteration!();
                         }
-                        FieldProgress::Common => start_common = true,
+                        FieldProgress::Common => next_common!(),
                     }
                 }
                 Hash2Resume::Big { term: parent, next } => {
@@ -551,7 +610,7 @@ impl Hash2Run {
                         self.resume = Some(Hash2Resume::Big { term: parent, next });
                         return Hash2Progress::Yield;
                     }
-                    start_common = true;
+                    next_common!();
                 }
                 Hash2Resume::FlatMap { term: parent, next } => {
                     if let Some(next) = Self::push_flatmap_pairs(parent, next, &mut walk) {
@@ -561,7 +620,7 @@ impl Hash2Run {
                         self.resume = Some(Hash2Resume::FlatMap { term: parent, next });
                         return Hash2Progress::Yield;
                     }
-                    start_common = true;
+                    next_common!();
                 }
                 Hash2Resume::MapChildren { term: parent, next } => {
                     if let Some(next) = Self::push_map_children(parent, next, &mut walk) {
@@ -571,120 +630,125 @@ impl Hash2Run {
                         self.resume = Some(Hash2Resume::MapChildren { term: parent, next });
                         return Hash2Progress::Yield;
                     }
-                    start_common = true;
+                    next_common!();
                 }
-                Hash2Resume::Common => start_common = true,
+                Hash2Resume::Common => next_common!(),
             }
         }
-        loop {
-            if direct {
-                direct = false;
-                if can_trap {
-                    *walk.left -= 1;
-                    if *walk.left <= 0 {
+        'walk: loop {
+            macro_rules! hash_fields {
+                ($kind:expr) => {{
+                    match Self::push_fields(hash, term, $kind, None, &mut walk, true) {
+                        FieldProgress::Yield(next) => {
+                            self.hash = *hash;
+                            self.hash_xor_pairs = hash_xor_pairs;
+                            self.term = term;
+                            self.resume = Some(Hash2Resume::Fields {
+                                parent: term,
+                                kind: $kind,
+                                next,
+                            });
+                            return Hash2Progress::Yield;
+                        }
+                        FieldProgress::Compound(active) => {
+                            term = active;
+                            direct_iteration!();
+                            continue 'walk;
+                        }
+                        FieldProgress::Common => {}
+                    }
+                }};
+            }
+            let word = term.word();
+            match word & 3 {
+                1 => {
+                    let Some(active) = Self::list(hash, term, 0, 0, &mut walk, &mut self.resume)
+                    else {
                         self.hash = *hash;
                         self.hash_xor_pairs = hash_xor_pairs;
                         self.term = term;
                         return Hash2Progress::Yield;
-                    }
+                    };
+                    term = active;
+                    direct_iteration!();
+                    continue 'walk;
                 }
-                continue;
-            }
-            if !start_common {
-                macro_rules! hash_fields {
-                    ($kind:expr) => {{
-                        match Self::push_fields(hash, term, $kind, None, &mut walk, true) {
-                            FieldProgress::Yield(next) => {
-                                self.hash = *hash;
-                                self.hash_xor_pairs = hash_xor_pairs;
-                                self.term = term;
-                                self.resume = Some(Hash2Resume::Fields {
-                                    parent: term,
-                                    kind: $kind,
-                                    next,
-                                });
-                                return Hash2Progress::Yield;
-                            }
-                            FieldProgress::Compound(active) => {
-                                term = active;
-                                direct = true;
-                            }
-                            FieldProgress::Common => {}
-                        }
-                    }};
-                }
-                let word = term.word();
-                match word & 3 {
-                    1 => {
-                        let Some(active) =
-                            Self::list(hash, term, 0, 0, &mut walk, &mut self.resume)
-                        else {
+                2 => match term.header().unwrap() & 63 {
+                    ARITY => hash_fields!(FieldKind::Tuple),
+                    RECORD => hash_fields!(FieldKind::Record),
+                    FUN => hash_fields!(FieldKind::Fun),
+                    POS_BIG | NEG_BIG => {
+                        if let Some(next) = Self::push_big_digits(hash, term, 0, &mut walk) {
                             self.hash = *hash;
                             self.hash_xor_pairs = hash_xor_pairs;
                             self.term = term;
+                            self.resume = Some(Hash2Resume::Big { term, next });
                             return Hash2Progress::Yield;
-                        };
-                        term = active;
-                        direct = true;
+                        }
                     }
-                    2 => match term.header().unwrap() & 63 {
-                        ARITY => hash_fields!(FieldKind::Tuple),
-                        RECORD => hash_fields!(FieldKind::Record),
-                        FUN => hash_fields!(FieldKind::Fun),
-                        POS_BIG | NEG_BIG => {
-                            if let Some(next) = Self::push_big_digits(hash, term, 0, &mut walk) {
-                                self.hash = *hash;
-                                self.hash_xor_pairs = hash_xor_pairs;
-                                self.term = term;
-                                self.resume = Some(Hash2Resume::Big { term, next });
-                                return Hash2Progress::Yield;
+                    FLOAT => {
+                        let mut bits = crate::raw::float_value(term).unwrap().to_bits();
+                        if f64::from_bits(bits) == 0.0 {
+                            bits = 0;
+                        }
+                        combine(hash, (bits >> 32) as u32, bits as u32, H.wrapping_mul(12));
+                    }
+                    REF | EXTERNAL_REF | EXTERNAL_PID | EXTERNAL_PORT => {
+                        match term.identity().unwrap() {
+                            crate::Identity::Pid { index, .. } => {
+                                combine(hash, index, 0, H.wrapping_mul(5))
+                            }
+                            crate::Identity::Port { id, .. } => {
+                                combine(hash, id as u32, (id >> 32) as u32, H.wrapping_mul(6))
+                            }
+                            crate::Identity::Ref { ids, .. } => {
+                                combine(hash, ids[0], 0, H.wrapping_mul(7))
                             }
                         }
-                        FLOAT => {
-                            let mut bits = crate::raw::float_value(term).unwrap().to_bits();
-                            if f64::from_bits(bits) == 0.0 {
-                                bits = 0;
-                            }
-                            combine(hash, (bits >> 32) as u32, bits as u32, H.wrapping_mul(12));
-                        }
-                        REF | EXTERNAL_REF | EXTERNAL_PID | EXTERNAL_PORT => {
-                            match term.identity().unwrap() {
-                                crate::Identity::Pid { index, .. } => {
-                                    combine(hash, index, 0, H.wrapping_mul(5))
-                                }
-                                crate::Identity::Port { id, .. } => {
-                                    combine(hash, id as u32, (id >> 32) as u32, H.wrapping_mul(6))
-                                }
-                                crate::Identity::Ref { ids, .. } => {
-                                    combine(hash, ids[0], 0, H.wrapping_mul(7))
-                                }
-                            }
-                        }
-                        MAP => {
-                            let header = term.header().unwrap();
-                            match (header >> 6) & 3 {
-                                0 => {
-                                    let size = crate::hamt::len(term);
-                                    combine(hash, size as u32, 0, H.wrapping_mul(16));
-                                    if size > 0 {
-                                        let saved = *hash;
-                                        walk.stack.push(Term(hash_xor_pairs as u64));
-                                        walk.stack.push(Term(saved as u64));
-                                        walk.stack.push(HASH_MAP_TAIL);
-                                        *hash = 0;
-                                        hash_xor_pairs = 0;
-                                        if let Some(next) =
-                                            Self::push_flatmap_pairs(term, size - 1, &mut walk)
-                                        {
-                                            self.hash = *hash;
-                                            self.hash_xor_pairs = hash_xor_pairs;
-                                            self.term = term;
-                                            self.resume = Some(Hash2Resume::FlatMap { term, next });
-                                            return Hash2Progress::Yield;
-                                        }
+                    }
+                    MAP => {
+                        let header = term.header().unwrap();
+                        match (header >> 6) & 3 {
+                            0 => {
+                                let size = crate::hamt::len(term);
+                                combine(hash, size as u32, 0, H.wrapping_mul(16));
+                                if size > 0 {
+                                    let saved = *hash;
+                                    walk.stack.push(Term(hash_xor_pairs as u64));
+                                    walk.stack.push(Term(saved as u64));
+                                    walk.stack.push(HASH_MAP_TAIL);
+                                    *hash = 0;
+                                    hash_xor_pairs = 0;
+                                    if let Some(next) =
+                                        Self::push_flatmap_pairs(term, size - 1, &mut walk)
+                                    {
+                                        self.hash = *hash;
+                                        self.hash_xor_pairs = hash_xor_pairs;
+                                        self.term = term;
+                                        self.resume = Some(Hash2Resume::FlatMap { term, next });
+                                        return Hash2Progress::Yield;
                                     }
                                 }
-                                1 => {
+                            }
+                            1 => {
+                                if let Some(next) = Self::push_map_children(term, 0, &mut walk) {
+                                    self.hash = *hash;
+                                    self.hash_xor_pairs = hash_xor_pairs;
+                                    self.term = term;
+                                    self.resume = Some(Hash2Resume::MapChildren { term, next });
+                                    return Hash2Progress::Yield;
+                                }
+                            }
+                            2 | 3 => {
+                                let size = crate::hamt::len(term);
+                                combine(hash, size as u32, 0, H.wrapping_mul(16));
+                                if size > 0 {
+                                    let saved = *hash;
+                                    walk.stack.push(Term(hash_xor_pairs as u64));
+                                    walk.stack.push(Term(saved as u64));
+                                    walk.stack.push(HASH_MAP_TAIL);
+                                    *hash = 0;
+                                    hash_xor_pairs = 0;
                                     if let Some(next) = Self::push_map_children(term, 0, &mut walk)
                                     {
                                         self.hash = *hash;
@@ -694,156 +758,83 @@ impl Hash2Run {
                                         return Hash2Progress::Yield;
                                     }
                                 }
-                                2 | 3 => {
-                                    let size = crate::hamt::len(term);
-                                    combine(hash, size as u32, 0, H.wrapping_mul(16));
-                                    if size > 0 {
-                                        let saved = *hash;
-                                        walk.stack.push(Term(hash_xor_pairs as u64));
-                                        walk.stack.push(Term(saved as u64));
-                                        walk.stack.push(HASH_MAP_TAIL);
-                                        *hash = 0;
-                                        hash_xor_pairs = 0;
-                                        if let Some(next) =
-                                            Self::push_map_children(term, 0, &mut walk)
-                                        {
-                                            self.hash = *hash;
-                                            self.hash_xor_pairs = hash_xor_pairs;
-                                            self.term = term;
-                                            self.resume =
-                                                Some(Hash2Resume::MapChildren { term, next });
-                                            return Hash2Progress::Yield;
-                                        }
-                                    }
-                                }
-                                _ => unreachable!("map header subtype is two bits"),
                             }
+                            _ => unreachable!("map header subtype is two bits"),
                         }
-                        BIN_REF | HEAP_BITS | SUB_BITS => {
-                            if Self::binary(
-                                hash,
-                                term,
-                                None,
-                                walk.left,
-                                walk.can_trap,
-                                &mut self.resume,
-                            ) {
-                                self.hash = *hash;
-                                self.hash_xor_pairs = hash_xor_pairs;
-                                self.term = term;
-                                return Hash2Progress::Yield;
-                            }
+                    }
+                    BIN_REF | HEAP_BITS | SUB_BITS => {
+                        if Self::binary(
+                            hash,
+                            term,
+                            None,
+                            walk.left,
+                            walk.can_trap,
+                            &mut self.resume,
+                        ) {
+                            self.hash = *hash;
+                            self.hash_xor_pairs = hash_xor_pairs;
+                            self.term = term;
+                            return Hash2Progress::Yield;
                         }
-                        _ => panic!("unsupported boxed tag in make_hash2"),
+                    }
+                    _ => panic!("unsupported boxed tag in make_hash2"),
+                },
+                3 => match word & 15 {
+                    3 => match term.identity().unwrap() {
+                        crate::Identity::Pid { index, .. } => {
+                            combine(hash, index, 0, H.wrapping_mul(5))
+                        }
+                        _ => unreachable!(),
                     },
-                    3 => match word & 15 {
-                        3 => match term.identity().unwrap() {
-                            crate::Identity::Pid { index, .. } => {
-                                combine(hash, index, 0, H.wrapping_mul(5))
-                            }
-                            _ => unreachable!(),
-                        },
-                        7 => match term.identity().unwrap() {
-                            crate::Identity::Port { id, .. } => {
-                                combine(hash, id as u32, (id >> 32) as u32, H.wrapping_mul(6))
-                            }
-                            _ => unreachable!(),
-                        },
-                        11 => match word & 63 {
-                            11 => {
-                                let value = global_atoms()
-                                    .hash(crate::Atom((word >> 6) as u32))
-                                    .unwrap();
-                                if *hash == 0 {
-                                    *hash = value;
-                                } else {
-                                    combine(hash, value, 0, H.wrapping_mul(3));
-                                }
-                            }
-                            59 => {
-                                if *hash == 0 {
-                                    *hash = 3_468_870_702;
-                                } else {
-                                    combine(hash, 2, 0, H.wrapping_mul(2));
-                                }
-                            }
-                            _ => panic!("unsupported immediate2 tag in make_hash2"),
-                        },
-                        15 => {
-                            let n = (word as i64) >> 4;
-                            if (-(1 << 27)..(1 << 27)).contains(&n) {
-                                let signed = n as i32;
-                                if signed < 0 {
-                                    combine(hash, signed.wrapping_neg() as u32, 0, H);
-                                }
-                                combine(hash, signed as u32, 0, H);
+                    7 => match term.identity().unwrap() {
+                        crate::Identity::Port { id, .. } => {
+                            combine(hash, id as u32, (id >> 32) as u32, H.wrapping_mul(6))
+                        }
+                        _ => unreachable!(),
+                    },
+                    11 => match word & 63 {
+                        11 => {
+                            let value = global_atoms()
+                                .hash(crate::Atom((word >> 6) as u32))
+                                .unwrap();
+                            if *hash == 0 {
+                                *hash = value;
                             } else {
-                                let mag = n.unsigned_abs();
-                                combine(
-                                    hash,
-                                    mag as u32,
-                                    (mag >> 32) as u32,
-                                    H.wrapping_mul(if n < 0 { 10 } else { 11 }),
-                                );
+                                combine(hash, value, 0, H.wrapping_mul(3));
                             }
                         }
-                        _ => panic!("unsupported immediate tag in make_hash2"),
+                        59 => {
+                            if *hash == 0 {
+                                *hash = 3_468_870_702;
+                            } else {
+                                combine(hash, 2, 0, H.wrapping_mul(2));
+                            }
+                        }
+                        _ => panic!("unsupported immediate2 tag in make_hash2"),
                     },
-                    _ => panic!("unsupported primary tag in make_hash2"),
-                }
-            }
-            start_common = false;
-            if direct {
-                direct = false;
-                if can_trap {
-                    *walk.left -= 1;
-                    if *walk.left <= 0 {
-                        self.hash = *hash;
-                        self.hash_xor_pairs = hash_xor_pairs;
-                        self.term = term;
-                        return Hash2Progress::Yield;
+                    15 => {
+                        let n = (word as i64) >> 4;
+                        if (-(1 << 27)..(1 << 27)).contains(&n) {
+                            let signed = n as i32;
+                            if signed < 0 {
+                                combine(hash, signed.wrapping_neg() as u32, 0, H);
+                            }
+                            combine(hash, signed as u32, 0, H);
+                        } else {
+                            let mag = n.unsigned_abs();
+                            combine(
+                                hash,
+                                mag as u32,
+                                (mag >> 32) as u32,
+                                H.wrapping_mul(if n < 0 { 10 } else { 11 }),
+                            );
+                        }
                     }
-                }
-                continue;
+                    _ => panic!("unsupported immediate tag in make_hash2"),
+                },
+                _ => panic!("unsupported primary tag in make_hash2"),
             }
-            if walk.stack.is_empty() {
-                self.hash = *hash;
-                self.hash_xor_pairs = hash_xor_pairs;
-                return Hash2Progress::Done {
-                    hash: *hash,
-                    used: max_iterations - *walk.left,
-                };
-            }
-            term = walk.stack.pop().unwrap();
-            if term == HASH_MAP_PAIR {
-                hash_xor_pairs ^= *hash;
-                *hash = 0;
-            } else if term == HASH_MAP_TAIL {
-                *hash = walk.stack.pop().unwrap().word() as u32;
-                combine(hash, hash_xor_pairs, 0, H.wrapping_mul(19));
-                hash_xor_pairs = walk.stack.pop().unwrap().word() as u32;
-            } else if can_trap {
-                *walk.left -= 1;
-                if *walk.left <= 0 {
-                    self.hash = *hash;
-                    self.hash_xor_pairs = hash_xor_pairs;
-                    self.term = term;
-                    return Hash2Progress::Yield;
-                }
-            }
-            if term == HASH_MAP_PAIR || term == HASH_MAP_TAIL {
-                if can_trap {
-                    *walk.left -= 1;
-                    if *walk.left <= 0 {
-                        self.hash = *hash;
-                        self.hash_xor_pairs = hash_xor_pairs;
-                        self.term = term;
-                        self.resume = Some(Hash2Resume::Common);
-                        return Hash2Progress::Yield;
-                    }
-                }
-                start_common = true;
-            }
+            next_common!();
         }
     }
 

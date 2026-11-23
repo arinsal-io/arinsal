@@ -74,7 +74,7 @@ fn halloc(process: &mut crate::Process, words: usize) -> *mut u64 {
 fn term_to_uint(term: Term) -> Option<usize> {
     match term.as_small() {
         Some(n) => usize::try_from(n).ok(),
-        None => arinsal_term::raw::big_value(term).and_then(|n| usize::try_from(n).ok()),
+        None => arinsal_arith::big::to_u64(term).and_then(|n| usize::try_from(n).ok()),
     }
 }
 

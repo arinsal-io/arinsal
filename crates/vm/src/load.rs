@@ -171,14 +171,12 @@ pub(crate) fn native_code_version(
 }
 
 /// Whether `address` belongs to the native code of one compiled module version.
-// Port of erts/emulator/beam/beam_ranges.c:245-289 (erts_lookup_function_info), OTP-29.1.1.
+// Port of erts/emulator/beam/beam_ranges.c:307-327 (find_range: the module's `Range`), OTP-29.1.1.
 pub(crate) fn native_code_contains(
     version: Option<&beamasm_integration::CompiledVersion>,
     address: usize,
 ) -> bool {
-    version.is_some_and(|version| {
-        version.contains_code(address) || version.native_function_for_pc(address).is_some()
-    })
+    version.is_some_and(|version| version.contains_code(address))
 }
 impl CodeMeta {
     /// The metadata of a module that takes over its parsed file.

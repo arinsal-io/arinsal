@@ -1,4 +1,4 @@
-use arinsal_etf::{EncodeOptions, OwnedTerm, decode, encode};
+use arinsal_etf::{BigInt, EncodeOptions, OwnedTerm, decode, encode};
 use proptest::prelude::*;
 
 fn arb_term() -> impl Strategy<Value = OwnedTerm> {
@@ -11,9 +11,7 @@ fn arb_term() -> impl Strategy<Value = OwnedTerm> {
         });
     let leaf = prop_oneof![
         any::<i64>().prop_map(OwnedTerm::Int),
-        any::<u64>().prop_map(|n| OwnedTerm::BigInt(
-            num_bigint::BigInt::from(n) + (num_bigint::BigInt::from(1_u8) << 64)
-        )),
+        any::<u64>().prop_map(|n| OwnedTerm::BigInt(BigInt::from_digits(vec![n, 1], false))),
         any::<u64>().prop_filter_map("finite float", |bits| {
             let f = f64::from_bits(bits);
             f.is_finite().then_some(OwnedTerm::Float(f))

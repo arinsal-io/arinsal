@@ -1,4 +1,5 @@
 //! Stable word allocations. Every pointer remains valid until its heap is dropped.
+//! Heap factory port of `erts/emulator/beam/erl_message.c`, OTP-29.1.1.
 use crate::bits::{ExternalBinary, RefcBinary, WritableBinary, binary_data, owner_adjustment};
 use crate::identity::check_external_ref;
 use crate::record::RecordSnapshot;
@@ -9,8 +10,6 @@ use crate::{
     Term, TermError, TermKind, cmp, exact_eq,
 };
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
-use num_bigint::{BigInt, Sign};
-use num_traits::ToPrimitive;
 use std::cell::UnsafeCell;
 use std::cmp::Ordering;
 use std::ops::Index;
@@ -1416,6 +1415,13 @@ pub struct HeapFactoryBuilder<'a> {
     end: *mut u64,
 }
 
+impl HeapFactoryBuilder<'_> {
+    /// The live process heap after the factory produced the current block.
+    pub fn process_heap(&self) -> &ProcessHeap {
+        self.heap
+    }
+}
+
 impl HeapFactory {
     /// `erts_factory_proc_init(&factory, p)`: keep the young-heap tail as the factory's
     /// `hp`/`hp_end` block, then move `p->htop` to `HEAP_LIMIT(p)` until close.
@@ -1641,6 +1647,12 @@ impl HeapAlloc for HeapFactoryBuilder<'_> {
 
     fn link_node(&mut self, thing: *mut u64, node: Node) {
         HeapAlloc::link_node(self.heap, thing, node);
+    }
+
+    // Port of erts/emulator/beam/erl_bif_info.c (erts_process_info, ERTS_PI_IX_MONITORED_BY),
+    // OTP-29.1.1. The resource reference belongs to the factory's destination off-heap list.
+    fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
+        HeapAlloc::link_magic_ref(self.heap, thing, owner);
     }
 
     fn supports_magic(&self) -> bool {
@@ -4739,7 +4751,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             return Err(TermError::SystemLimit);
         }
         let p = self.words(1 + digits)?;
-        self.write_bignum(p, digits, Sign::Plus, digit_at);
+        self.write_bignum(p, digits, false, digit_at);
         Ok(Term::from_ptr(p, 2))
     }
 
@@ -4756,7 +4768,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             return Err(TermError::SystemLimit);
         }
         let p = self.words(1 + digits)?;
-        self.write_bignum(p, digits, Sign::Minus, digit_at);
+        self.write_bignum(p, digits, true, digit_at);
         Ok(Term::from_ptr(p, 2))
     }
 
@@ -5014,12 +5026,17 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         if let Some(small) = i64::try_from(value).ok().and_then(Term::small) {
             return Ok(small);
         }
-        let sign = if value < 0 { Sign::Minus } else { Sign::Plus };
+        let negative = value < 0;
         let magnitude = value.unsigned_abs();
         let (low, high) = (magnitude as u64, (magnitude >> 64) as u64);
         let digits = if high == 0 { 1 } else { 2 };
         let p = self.words(1 + digits)?;
-        self.write_bignum(p, digits, sign, |index| if index == 0 { low } else { high });
+        self.write_bignum(
+            p,
+            digits,
+            negative,
+            |index| if index == 0 { low } else { high },
+        );
         Ok(Term::from_ptr(p, 2))
     }
     /// Select immediate or positive bignum storage for an unsigned integer.
@@ -5028,7 +5045,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             return Ok(Term::small(value as i64).unwrap());
         }
         let p = self.words(2)?;
-        self.write_bignum(p, 1, Sign::Plus, |index| if index == 0 { value } else { 0 });
+        self.write_bignum(p, 1, false, |index| if index == 0 { value } else { 0 });
         Ok(Term::from_ptr(p, 2))
     }
     /// Multiply two small integers using the temporary bignum used by `small_times`.
@@ -5353,26 +5370,70 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         Ok(Term::from_ptr(p, 2))
     }
 
-    /// Box little-endian 64-bit magnitude digits when outside the small range.
-    pub fn int_from_bigint(&mut self, value: &BigInt) -> Result<Term, TermError> {
-        if let Some(n) = value.to_i64()
-            && (MIN_SMALL..=MAX_SMALL).contains(&n)
-        {
-            return Ok(Term::small(n).unwrap());
-        }
-        let (sign, bytes) = value.to_bytes_le();
+    /// Select immediate or bignum storage from little-endian `ErtsDigit` words.
+    // Port of erts/emulator/beam/big.c (big_norm), OTP-29.1.1.
+    pub fn int_from_digits(&mut self, digits: &[u64], negative: bool) -> Result<Term, TermError> {
+        self.int_from_digit_count(digits.len(), negative, |index| digits[index])
+    }
+
+    /// Select immediate or bignum storage from little-endian magnitude bytes.
+    // Port of erts/emulator/beam/big.c (bytes_to_big / big_norm), OTP-29.1.1.
+    pub fn int_from_bytes(&mut self, bytes: &[u8], negative: bool) -> Result<Term, TermError> {
         let digits = bytes.len().div_ceil(8);
-        if digits > 65_535 {
-            return Err(TermError::SystemLimit);
-        }
-        let p = self.words(1 + digits)?;
-        self.write_bignum(p, digits, sign, |index| {
+        self.int_from_digit_count(digits, negative, |index| {
             let start = index * 8;
             let end = (start + 8).min(bytes.len());
-            let mut digit = [0; 8];
-            digit[..end - start].copy_from_slice(&bytes[start..end]);
-            u64::from_le_bytes(digit)
-        });
+            let mut digit = 0_u64;
+            for byte in bytes[start..end].iter().rev() {
+                digit = (digit << 8) | u64::from(*byte);
+            }
+            digit
+        })
+    }
+
+    /// Select immediate or bignum storage from big-endian magnitude bytes.
+    // Port of erts/emulator/beam/erl_bif_binary.c (do_decode_unsigned), OTP-29.1.1.
+    pub fn int_from_bytes_be(&mut self, bytes: &[u8], negative: bool) -> Result<Term, TermError> {
+        let digits = bytes.len().div_ceil(8);
+        self.int_from_digit_count(digits, negative, |index| {
+            let end = bytes.len() - index * 8;
+            let start = end.saturating_sub(8);
+            bytes[start..end]
+                .iter()
+                .fold(0_u64, |digit, byte| (digit << 8) | u64::from(*byte))
+        })
+    }
+
+    fn int_from_digit_count(
+        &mut self,
+        digits: usize,
+        negative: bool,
+        mut digit_at: impl FnMut(usize) -> u64,
+    ) -> Result<Term, TermError> {
+        let mut significant = digits;
+        while significant != 0 && digit_at(significant - 1) == 0 {
+            significant -= 1;
+        }
+        if significant == 0 {
+            return Ok(Term::small(0).unwrap());
+        }
+        if significant == 1 {
+            let magnitude = digit_at(0);
+            let small_limit = if negative {
+                MIN_SMALL.unsigned_abs()
+            } else {
+                MAX_SMALL as u64
+            };
+            if magnitude <= small_limit {
+                let integer = magnitude as i64;
+                return Ok(Term::small(if negative { -integer } else { integer }).unwrap());
+            }
+        }
+        if significant > 65_535 {
+            return Err(TermError::SystemLimit);
+        }
+        let p = self.words(1 + significant)?;
+        self.write_bignum(p, significant, negative, digit_at);
         Ok(Term::from_ptr(p, 2))
     }
 
@@ -5380,17 +5441,12 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         &mut self,
         p: *mut u64,
         digits: usize,
-        sign: Sign,
+        negative: bool,
         mut digit_at: impl FnMut(usize) -> u64,
     ) {
         store(
             p,
-            ((digits as u64) << 6)
-                | if sign == Sign::Minus {
-                    NEG_BIG
-                } else {
-                    POS_BIG
-                },
+            ((digits as u64) << 6) | if negative { NEG_BIG } else { POS_BIG },
         );
         for index in 0..digits {
             store(p.wrapping_add(index + 1), digit_at(index));
@@ -5705,7 +5761,8 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         let p = if fragment_only {
             self.heap.alloc_fragment_only(words)
         } else {
-            self.heap.alloc(words)
+            // Port of erts/emulator/beam/erl_bits.c (erts_new_bitstring_refc), OTP-29.1.1.
+            self.heap.alloc_halloc(words)
         }
         .ok_or(TermError::HeapFull)?;
         // SAFETY: the allocation covers the complete heap-bitstring header and rounded payload.

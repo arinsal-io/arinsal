@@ -9,8 +9,8 @@ use arinsal_beamasm::{
     dispatch::CompareHelpers, dispatch::DispatchFragments, guard::CompareShared,
 };
 use arinsal_beamjit::{ModuleEnv, compile_parsed_module_with_options};
+use arinsal_etf::BigInt;
 use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, global_atoms};
-use num_bigint::BigInt;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -109,34 +109,16 @@ fn fragments() -> Option<&'static DispatchFragments> {
         .as_ref()
 }
 
-/// Registers the global run-process fragment in the initialized code-index range array.
-// Port of erts/emulator/beam/jit/beam_jit_main.cpp:327-397 (`erts_beamasm` module range),
-// OTP-29.1.1.
+/// The global run-process fragment is native code a stack word can return into; erts does not
+/// enter the `erts_beamasm` stub module into the module ranges.
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:327-397 (`erts_beamasm` module), OTP-29.1.1.
 pub(crate) fn register_global_code_ranges() {
     if let Some((start, end)) = fragments()
         .expect("beamasm_init: the arm fragments")
         .run_process()
     {
-        // The stub has no module or function name in erts; `undefined` is an existing atom for
-        // the metadata needed by the native entry bridge.
-        let names = arinsal_term::global_atoms();
-        let module = "$beam_run_process";
-        let undefined = names.get("undefined").expect("predefined atom");
-        let info = crate::NativeFunction {
-            fragment: true,
-            start,
-            end,
-            module,
-            module_atom: undefined,
-            function: module,
-            function_atom: undefined,
-            arity: 3,
-            line: None,
-            file: None,
-            file_term: None,
-            line_table: Default::default(),
-        };
-        crate::register_native_function(info).expect("register run-process stub");
+        arinsal_term::register_native_code_range(start, end)
+            .expect("register the run-process stub");
     }
 }
 
@@ -231,7 +213,8 @@ pub(crate) struct CompiledVersion {
     _module_literals: arinsal_loader::LiteralArea,
     // Coverage pointers embedded in native code remain valid through the code version's lifetime.
     _coverage: Option<arinsal_loader::Coverage>,
-    native_functions: crate::native_bridge::FunctionTable,
+    /// `inst_p->code_hdr`: the address of the `BeamCodeHeader` the module image starts with.
+    code_hdr: usize,
     /// The code address of each exported function (`beamasm_get_code` of its label), which
     /// `erts_finish_loading` writes into the export.
     export_addresses: Vec<(Mfa, usize)>,
@@ -331,10 +314,9 @@ fn erts_asm_bp_unset_flag(
 }
 
 impl CompiledVersion {
+    // Port of erts/emulator/beam/beam_ranges.c (erts_find_next_code_for_line), OTP-29.1.1.
     pub(crate) fn has_line(&self, line: u32) -> bool {
-        self.native_functions
-            .iter()
-            .any(|function| function.line_table.has_line(line))
+        crate::beam_ranges::erts_find_next_code_for_line(self.code_hdr, line, &mut 0).is_some()
     }
 
     /// Reads the instruction at each line site as `erts_is_line_breakpoint_code` does.
@@ -380,11 +362,9 @@ impl CompiledVersion {
     /// Address of the code entry for this version's `-on_load` function.
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:994 (get_on_load_address), OTP-29.1.1.
     pub(crate) fn on_load_address(&self) -> Option<usize> {
-        let (name, arity) = self.on_load.as_ref()?;
-        self.native_functions
-            .iter()
-            .find(|native| native.function == *name && native.arity == *arity)
-            .map(|native| native.start)
+        // `erts_codeinfo_to_code(code_hdr->on_load)`.
+        let ci = crate::code_ix::raw::code_header_on_load(self.code_hdr);
+        (ci != 0).then(|| ci + arinsal_beamasm::common::beam_asm_h::FUNC_INFO_BYTES)
     }
 
     /// Whether `address` lies in this version's generated code.
@@ -392,22 +372,11 @@ impl CompiledVersion {
         (self.code_start..self.code_end).contains(&address)
     }
 
-    /// `code_hdr->functions[index]`: the function with number `index` of this version.
-    // Port of erts/emulator/beam/beam_code.h (BeamCodeHeader.functions), OTP-29.1.1: the code
-    // is emitted in function order, so the address order is the function order.
-    pub(crate) fn function(&self, index: usize) -> Option<&crate::NativeFunction> {
-        self.native_functions.get(index)
-    }
-
-    /// Resolves a native PC to its function in this compiled module version.
-    // Port of erts/emulator/beam/beam_ranges.c:245-289 (erts_lookup_function_info), OTP-29.1.1.
-    pub(crate) fn native_function_for_pc(&self, pc: usize) -> Option<&crate::NativeFunction> {
-        let index = self
-            .native_functions
-            .partition_point(|function| function.start <= pc);
-        self.native_functions
-            .get(index.checked_sub(1)?)
-            .filter(|function| pc < function.end)
+    /// `code_hdr->functions[index]`: the `ErtsCodeInfo` of the function with number `index`.
+    // Port of erts/emulator/beam/beam_code.h (BeamCodeHeader.functions), OTP-29.1.1.
+    pub(crate) fn function(&self, index: usize) -> Option<usize> {
+        let functions = crate::code_ix::raw::code_header_functions(self.code_hdr);
+        functions[..functions.len() - 1].get(index).copied()
     }
 
     /// The `ErtsCodeInfo` address of the native code of `function/arity`.
@@ -469,14 +438,7 @@ impl CompiledVersion {
         module: &arinsal_loader::Module,
         deferred: bool,
     ) -> bool {
-        if !self.native_functions.is_empty()
-            && crate::native_bridge::register_native_module(
-                &self.native_functions,
-                self.code_start,
-                self.code_end,
-            )
-            .is_err()
-        {
+        if crate::native_bridge::register_native_module(self.code_hdr, self.code_end).is_err() {
             return false;
         }
         self.patch_catches();
@@ -605,7 +567,7 @@ impl CompiledVersion {
 
     /// `hdr->num_functions`.
     pub(crate) fn coverage_num_functions(&self) -> usize {
-        self.native_functions.len()
+        crate::code_ix::raw::code_header_functions(self.code_hdr).len() - 1
     }
 
     /// `hdr->line_coverage_len`.
@@ -615,8 +577,11 @@ impl CompiledVersion {
 
     /// `hdr->functions[index]->mfa.{function,arity}`.
     pub(crate) fn coverage_function_mfa(&self, index: usize) -> Option<(arinsal_term::Atom, u8)> {
-        let function = self.native_functions.get(index)?;
-        Some((function.function_atom, function.arity))
+        let mfa = crate::natives::raw::code_info(self.function(index)?).mfa;
+        Some((
+            crate::native_hooks::from_raw(mfa.function).as_atom()?,
+            mfa.arity as u8,
+        ))
     }
 
     /// `hdr->coverage` as a byte table.
@@ -716,8 +681,8 @@ impl Drop for CompiledVersion {
         if self.installed.load(Ordering::Acquire) {
             self.retire_literals();
         }
-        if self.installed.load(Ordering::Acquire) && !self.native_functions.is_empty() {
-            crate::native_bridge::unregister_native_module(self.code_start, self.code_end);
+        if self.installed.load(Ordering::Acquire) {
+            crate::native_bridge::unregister_native_module(self.code_hdr, self.code_end);
         }
         if lifetime_trace_enabled() {
             eprintln!(
@@ -929,7 +894,7 @@ impl ModuleEnv for VmModuleEnv<'_> {
 
     fn bigint_literal(&self, decimal: &str) -> Result<u64, String> {
         let value = decimal
-            .parse::<num_bigint::BigInt>()
+            .parse::<BigInt>()
             .map_err(|error| format!("bignum literal: {error}"))?;
         self.make_integer_literal(value)
     }
@@ -1340,13 +1305,6 @@ pub(crate) fn compile(
     drop(env);
     MODULES.fetch_add(1, Ordering::Relaxed);
     NATIVE.fetch_add(runtime_functions.len() as u64, Ordering::Relaxed);
-    let mut function_starts = compiled
-        .functions
-        .iter()
-        .filter_map(|function| compiled.native.entries.get(&function.label))
-        .map(|entry| *entry as usize + arinsal_beamasm::common::beam_asm_h::FUNC_INFO_BYTES)
-        .collect::<Vec<_>>();
-    function_starts.sort_unstable();
     let code_start = compiled.native.memory.as_ptr() as usize;
     let Some(code_end) = compiled
         .native
@@ -1387,53 +1345,15 @@ pub(crate) fn compile(
             ))
         })
         .collect::<Vec<_>>();
-    let module_text = global_atoms().text(module.name_atom)?;
-    let mut native_functions = Vec::with_capacity(compiled.functions.len());
-    let mut line_entries = compiled
-        .native
-        .line_table
-        .iter()
-        .map(|entry| (code_start + entry.offset, entry))
-        .collect::<Vec<_>>();
-    line_entries.sort_by_key(|(address, _)| *address);
-    // `BeamCodeLineTab` keeps packed file/line values in `loc_tab` and one shared filename
-    // table; each function points at its window in the module-wide PC table.
-    let mut file_indices = HashMap::new();
-    let mut file_names = Vec::new();
-    let location_table: Arc<[crate::NativeLine]> = line_entries
-        .iter()
-        .map(|&(address, entry)| {
-            let file_identity = Arc::as_ptr(&entry.file) as *const () as usize;
-            let file_index = *file_indices.entry(file_identity).or_insert_with(|| {
-                let index = file_names.len();
-                file_names.push(crate::NativeFile {
-                    name: Arc::clone(&entry.file),
-                    file_term: module.line_file_terms.get(&*entry.file).copied(),
-                });
-                index
-            });
-            // Port of beam_code.h:31-39 (`MAKE_LOCATION`): file indices must fit in eight
-            // bits with 255 reserved, and line numbers in the lower 24 bits.
-            let location = if file_index < 255 && u64::from(entry.line) < (1 << 24) - 1 {
-                ((file_index as u32) << 24) | entry.line
-            } else {
-                0
-            };
-            crate::NativeLine { address, location }
-        })
-        .collect();
-    let file_names: Arc<[crate::NativeFile]> = file_names.into();
-    let location_addresses: Arc<[usize]> = location_table
-        .iter()
-        .map(|entry| entry.address)
-        .chain(std::iter::once(code_end))
-        .collect();
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp (BeamModuleAssembler::codegen: the
+    // header, `functions[]`, `on_load`) and jit/asm_load.c:795-889 (finish_line_table): the
+    // image's head holds the module's `BeamCodeHeader` and `BeamCodeLineTab`, which the range
+    // of the module starts with.
+    let code_hdr = code_start + compiled.native.code_header;
+    let mut compiled = compiled;
+    let mut function_infos = Vec::with_capacity(compiled.functions.len());
     for function in &compiled.functions {
-        let Some(start) =
-            compiled.native.entries.get(&function.label).map(|entry| {
-                *entry as usize + arinsal_beamasm::common::beam_asm_h::FUNC_INFO_BYTES
-            })
-        else {
+        let Some(entry) = compiled.native.entries.get(&function.label) else {
             if lifetime_trace_enabled() {
                 eprintln!(
                     "[beamasm-lifetime] CodeMemory drop module={} range={:#x}..{:#x} reason=missing entry {}:{}",
@@ -1442,50 +1362,131 @@ pub(crate) fn compile(
             }
             return None;
         };
-        let end = function_starts
-            .get(function_starts.partition_point(|entry| *entry <= start))
-            .copied()
-            .unwrap_or(code_end);
-        native_functions.push(crate::NativeFunction {
-            fragment: false,
-            start,
-            end,
-            module: module_text,
-            module_atom: module.name_atom,
-            function: global_atoms().text(arinsal_term::Atom(function.atom))?,
-            function_atom: arinsal_term::Atom(function.atom),
-            arity: function.arity,
-            line: None,
-            file: None,
-            // A `line` instruction before the function's `func_info` still names its first
-            // instructions, so the nearest preceding entry belongs to the function.
-            line_table: {
-                let before = location_table.partition_point(|entry| entry.address <= start);
-                let first = before.saturating_sub(1);
-                let last = location_table
-                    .partition_point(|entry| entry.address < end)
-                    .max(first);
-                crate::NativeLines::window(
-                    &location_table,
-                    &location_addresses,
-                    &file_names,
-                    first,
-                    last,
-                )
-            },
-            file_term: None,
-        });
+        // The entry of a function label is its `ErtsCodeInfo`; its code follows.
+        function_infos.push((*entry as usize, function));
     }
-    // BeamCodeHeader.functions is ordered by code address for erts_lookup_function_info.
-    native_functions.sort_unstable_by_key(|function| function.start);
-    let native_functions: crate::native_bridge::FunctionTable = Arc::from(native_functions);
+    function_infos.sort_unstable_by_key(|(ci, _)| *ci);
+    let layout = arinsal_beamasm::common::beam_code::CodeHeaderLayout {
+        num_functions: beam.code.function_count as usize,
+        num_lines: compiled.native.line_table.len(),
+        num_names: compiled.native.line_files.len(),
+    };
+    if function_infos.len() > layout.num_functions {
+        return None;
+    }
+    let mut head = vec![0u8; layout.total()];
+    let put = |head: &mut [u8], at: usize, word: u64| {
+        head[at..at + 8].copy_from_slice(&word.to_le_bytes());
+    };
+    let hdr = arinsal_beamasm::common::beam_code::BeamCodeHeader {
+        num_functions: function_infos.len() as u64,
+        on_load: compiled
+            .on_load
+            .and_then(|index| compiled.functions.get(index))
+            .and_then(|function| compiled.native.entries.get(&function.label))
+            .map_or(0, |entry| *entry as usize),
+        line_table: if compiled.native.line_table.is_empty() {
+            0
+        } else {
+            code_hdr + layout.line_tab()
+        },
+        ..Default::default()
+    };
+    for (index, word) in hdr.head_words().into_iter().enumerate() {
+        put(&mut head, index * 8, word);
+    }
+    for (index, (ci, _)) in function_infos.iter().enumerate() {
+        put(
+            &mut head,
+            std::mem::offset_of!(
+                arinsal_beamasm::common::beam_code::BeamCodeHeader,
+                functions
+            ) + index * 8,
+            *ci as u64,
+        );
+    }
+    put(
+        &mut head,
+        std::mem::offset_of!(
+            arinsal_beamasm::common::beam_code::BeamCodeHeader,
+            functions
+        ) + function_infos.len() * 8,
+        code_end as u64,
+    );
+    if !compiled.native.line_table.is_empty() {
+        let lt = layout.line_tab();
+        put(&mut head, lt, (code_hdr + layout.fnames()) as u64);
+        head[lt + 8..lt + 12].copy_from_slice(&4i32.to_le_bytes());
+        put(&mut head, lt + 16, (code_hdr + layout.locs()) as u64);
+        // `func_line` names the first location of each function; a function without a
+        // `func_line` has an empty window.
+        let num_lines = layout.num_lines;
+        for index in 0..=function_infos.len() {
+            let first = compiled
+                .native
+                .func_lines
+                .get(index)
+                .copied()
+                .unwrap_or(num_lines)
+                .min(num_lines);
+            put(
+                &mut head,
+                layout.func_tab() + index * 8,
+                (code_hdr + layout.items() + first * 8) as u64,
+            );
+        }
+        put(
+            &mut head,
+            layout.func_tab() + function_infos.len() * 8,
+            (code_hdr + layout.items() + num_lines * 8) as u64,
+        );
+        for (index, entry) in compiled.native.line_table.iter().enumerate() {
+            let file_index = compiled
+                .native
+                .line_files
+                .iter()
+                .position(|file| Arc::ptr_eq(file, &entry.file))
+                .unwrap_or(0);
+            // Port of beam_code.h:31-39 (`MAKE_LOCATION`): file indices must fit in eight
+            // bits with 255 reserved, and line numbers in the lower 24 bits.
+            let location = if file_index < 255 && u64::from(entry.line) < (1 << 24) - 1 {
+                ((file_index as u32) << 24) | entry.line
+            } else {
+                0
+            };
+            put(
+                &mut head,
+                layout.items() + index * 8,
+                (code_start + entry.offset) as u64,
+            );
+            let at = layout.locs() + index * 4;
+            head[at..at + 4].copy_from_slice(&location.to_le_bytes());
+        }
+        put(&mut head, layout.items() + num_lines * 8, code_end as u64);
+        for (index, file) in compiled.native.line_files.iter().enumerate() {
+            // `beamfile_get_literal(lines.names[i])`.
+            let term = module
+                .line_file_terms
+                .get(&**file)
+                .map_or(Term::NIL, |term| *term);
+            put(&mut head, layout.fnames() + index * 8, term.tagged_word());
+        }
+    }
+    if compiled
+        .native
+        .memory
+        .write_bytes(compiled.native.code_header, &head)
+        .is_err()
+    {
+        return None;
+    }
     if lifetime_trace_enabled() {
         eprintln!(
             "[beamasm-lifetime] compiled module={} range={:#x}..{:#x} native={}",
             compiled.name,
             code_start,
             code_end,
-            native_functions.len()
+            function_infos.len()
         );
     }
     let by_label = compiled
@@ -1517,7 +1518,7 @@ pub(crate) fn compile(
         literal_heap: std::sync::Mutex::new(Some(Arc::from(literal_heap))),
         _module_literals: module.literal_area(),
         _coverage: module.coverage.clone(),
-        native_functions,
+        code_hdr,
         export_addresses,
         code_start,
         code_end,

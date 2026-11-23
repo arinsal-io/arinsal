@@ -20,7 +20,6 @@ use arinsal_nif::{
     ErlNifEntry, ErlNifEnv, ErlNifFunc, ErlNifResourceTypeInit,
 };
 use arinsal_term::{ProcessHeap, Term, to_owned};
-use num_traits::ToPrimitive;
 
 /// `tty_rt`.
 // Port of erts/emulator/nifs/common/prim_tty_nif.c:129, OTP-29.1.1.

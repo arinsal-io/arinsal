@@ -16,7 +16,6 @@ use arinsal_term::{
     BinaryOwner, HeapAlloc, MagicBin, ProcessHeapHandle, Term, TermBuilder, TermError, TermKind,
     from_owned, global_atoms, to_owned,
 };
-use num_traits::ToPrimitive;
 
 const ANCHORED: u32 = 0x8000_0000;
 const NO_UTF_CHECK: u32 = 0x4000_0000;

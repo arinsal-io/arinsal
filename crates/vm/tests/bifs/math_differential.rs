@@ -1,7 +1,7 @@
 use arinsal_difftest::{CallResult, RefErl};
+use arinsal_etf::BigInt;
 use arinsal_etf::OwnedTerm as O;
 use arinsal_term::{VecHeap, from_owned};
-use num_bigint::BigInt;
 use similar_asserts::assert_eq;
 
 const MODULE: &str = "math_differential";
@@ -34,6 +34,12 @@ fn list(values: Vec<O>) -> O {
     O::list(values)
 }
 
+fn power_of_two(bit: usize, negative: bool) -> BigInt {
+    let mut digits = vec![0; bit / 64 + 1];
+    digits[bit / 64] = 1_u64 << (bit % 64);
+    BigInt::from_digits(digits, negative)
+}
+
 fn unary_arguments() -> Vec<O> {
     let values = vec![
         O::Float(-0.0),
@@ -48,9 +54,9 @@ fn unary_arguments() -> Vec<O> {
         O::Float(f64::MAX),
         O::Int(17),
         O::Int(-17),
-        O::BigInt(BigInt::from(1_u8) << 100_u32),
-        O::BigInt(-(BigInt::from(1_u8) << 100_u32)),
-        O::BigInt(BigInt::from(1_u8) << 1024_u32),
+        O::BigInt(power_of_two(100, false)),
+        O::BigInt(power_of_two(100, true)),
+        O::BigInt(power_of_two(1024, false)),
         atom("not_a_number"),
     ];
     values
@@ -73,9 +79,9 @@ fn cases() -> Vec<(&'static str, Vec<O>)> {
         vec![O::Float(-1.0), O::Float(2.0)],
         vec![O::Float(9.0), O::Float(0.0)],
         vec![O::Int(7), O::Int(-3)],
-        vec![O::BigInt(BigInt::from(1_u8) << 100_u32), O::Int(3)],
-        vec![O::Int(3), O::BigInt(BigInt::from(1_u8) << 100_u32)],
-        vec![O::BigInt(BigInt::from(1_u8) << 1024_u32), O::Int(3)],
+        vec![O::BigInt(power_of_two(100, false)), O::Int(3)],
+        vec![O::Int(3), O::BigInt(power_of_two(100, false))],
+        vec![O::BigInt(power_of_two(1024, false)), O::Int(3)],
         vec![O::Int(3), atom("not_a_number")],
     ];
     for function in BINARY {

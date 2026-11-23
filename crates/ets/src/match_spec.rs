@@ -1,13 +1,12 @@
 //! Match specification compilation and execution, independent of ETS storage.
 
-use crate::EtsError;
+use crate::{EtsError, arithmetic_error, integer_is_negative};
+use arinsal_arith::big;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{
-    Atom, HeapAlloc, Identity, Term, TermBuilder, TermKind, VecHeap, cmp, copy_shallow,
-    copy_struct, copy_term, exact_eq, global_atoms, to_owned,
+    Atom, HeapAlloc, Identity, MAX_SMALL, MIN_SMALL, Term, TermBuilder, TermKind, VecHeap, cmp,
+    copy_shallow, copy_struct, copy_term, exact_eq, global_atoms, to_owned,
 };
-use num_bigint::BigInt;
-use num_traits::{Signed, ToPrimitive, Zero};
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -1321,23 +1320,14 @@ fn boolean(value: Term) -> Option<bool> {
     }
 }
 
-fn integer(value: Term) -> Option<BigInt> {
-    if let Some(small) = value.as_small() {
-        return Some(BigInt::from(small));
-    }
-    // SAFETY: the match source or scratch heap owns this boxed value.
-    unsafe { value.big_ref() }.map(|number| number.to_bigint())
+fn integer(value: Term) -> Option<Term> {
+    (value.as_small().is_some() || value.bignum_digit_count().is_some()).then_some(value)
 }
 
 fn float(value: Term) -> Option<f64> {
-    // SAFETY: the match source or scratch heap owns this boxed value.
-    unsafe { value.float_ref() }
-        .map(|number| number.get())
-        .or_else(|| integer(value)?.to_f64())
-}
-
-fn boxed_int(value: BigInt, scratch: &mut VecHeap) -> Result<Term, EtsError> {
-    Ok(TermBuilder::new(scratch).int_from_bigint(&value)?)
+    value
+        .float_value()
+        .or_else(|| integer(value).and_then(big::to_double))
 }
 
 fn boxed_float(value: f64, scratch: &mut VecHeap) -> Result<Term, EtsError> {
@@ -1347,26 +1337,56 @@ fn boxed_float(value: f64, scratch: &mut VecHeap) -> Result<Term, EtsError> {
     Ok(TermBuilder::new(scratch).float(value)?)
 }
 
-fn integral_float_to_bigint(value: f64) -> Result<BigInt, EtsError> {
-    if !value.is_finite() {
-        return Err(EtsError::BadArg);
-    }
-    let bits = value.to_bits();
-    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
-    if exponent < 0 {
-        return Ok(BigInt::zero());
-    }
-    let mantissa = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
-    let magnitude = if exponent >= 52 {
-        BigInt::from(mantissa) << (exponent - 52) as usize
+fn integral_float_to_integer(value: f64, scratch: &mut VecHeap) -> Result<Term, EtsError> {
+    big::from_double(value, scratch).map_err(arithmetic_error)
+}
+
+// Port of erts/emulator/beam/erl_arith.c (erts_shift), OTP-29.1.1.
+fn shift_integer(
+    value: Term,
+    count: Term,
+    right: bool,
+    scratch: &mut VecHeap,
+) -> Result<Term, EtsError> {
+    let value = integer(value).ok_or(EtsError::BadArg)?;
+    let count = integer(count).ok_or(EtsError::BadArg)?;
+    let shift = if let Some(count) = count.as_small() {
+        if right { -count } else { count }
+    } else if right {
+        if count.is_negative_bignum() {
+            MAX_SMALL
+        } else {
+            MIN_SMALL
+        }
+    } else if count.is_negative_bignum() {
+        MIN_SMALL
     } else {
-        BigInt::from(mantissa >> (52 - exponent))
+        if big::compare(value, Term::small(0).unwrap()) == Some(Ordering::Equal) {
+            return Ok(value);
+        }
+        return Err(EtsError::Term(arinsal_term::TermError::SystemLimit));
     };
-    Ok(if bits >> 63 != 0 {
-        -magnitude
-    } else {
-        magnitude
-    })
+    if let Some(value) = value.as_small() {
+        if shift == 0 || value == 0 {
+            return Ok(Term::small(value).unwrap());
+        }
+        if shift < 0 {
+            let right = -shift;
+            let result = if right >= 59 {
+                if value < 0 { -1 } else { 0 }
+            } else {
+                value >> right
+            };
+            return Ok(Term::small(result).unwrap());
+        }
+        if shift < 59 {
+            let result = i128::from(value) << shift;
+            if (i128::from(MIN_SMALL)..=i128::from(MAX_SMALL)).contains(&result) {
+                return Ok(Term::small(result as i64).unwrap());
+            }
+        }
+    }
+    big::lshift(value, shift, scratch).map_err(arithmetic_error)
 }
 
 fn map_get(key: Term, map: Term, _scratch: &mut VecHeap) -> Result<Option<Term>, EtsError> {
@@ -1409,19 +1429,17 @@ fn builtin(name: &str, args: &[Term], scratch: &mut VecHeap) -> Result<Term, Ets
                         return Err(EtsError::BadArg);
                     }
                 } else if let Some(n) = integer(a) {
-                    boxed_int(-n, scratch)?
+                    big::sub(Term::small(0).unwrap(), n, scratch).map_err(arithmetic_error)?
                 } else {
                     boxed_float(-float(a).ok_or(EtsError::BadArg)?, scratch)?
                 }
             } else if let (Some(lhs), Some(rhs)) = (integer(a), integer(args[1])) {
-                boxed_int(
-                    match name {
-                        "+" => lhs + rhs,
-                        "-" => lhs - rhs,
-                        _ => lhs * rhs,
-                    },
-                    scratch,
-                )?
+                match name {
+                    "+" => big::add(lhs, rhs, scratch),
+                    "-" => big::sub(lhs, rhs, scratch),
+                    _ => big::mul(lhs, rhs, scratch),
+                }
+                .map_err(arithmetic_error)?
             } else {
                 let lhs = float(a).ok_or(EtsError::BadArg)?;
                 let rhs = float(args[1]).ok_or(EtsError::BadArg)?;
@@ -1462,7 +1480,10 @@ fn builtin(name: &str, args: &[Term], scratch: &mut VecHeap) -> Result<Term, Ets
         "is_integer" => {
             let lower = integer(args[1]).ok_or(EtsError::BadArg)?;
             let upper = integer(args[2]).ok_or(EtsError::BadArg)?;
-            truth(integer(a).is_some_and(|value| lower <= value && value <= upper))
+            truth(integer(a).is_some_and(|value| {
+                big::compare(lower, value) != Some(Ordering::Greater)
+                    && big::compare(value, upper) != Some(Ordering::Greater)
+            }))
         }
         "is_float" => {
             truth(a.classify() == TermKind::Number && a.header().is_some_and(|h| h & 63 == 24))
@@ -1485,13 +1506,19 @@ fn builtin(name: &str, args: &[Term], scratch: &mut VecHeap) -> Result<Term, Ets
         "is_function" if args.len() == 1 => truth(a.classify() == TermKind::Fun),
         "is_function" => {
             let arity = integer(args[1]).ok_or(EtsError::BadArg)?;
-            if arity < BigInt::from(0) {
+            if big::compare(arity, Term::small(0).unwrap()) == Some(Ordering::Less) {
                 return Err(EtsError::BadArg);
             }
             // SAFETY: the match source or scratch heap owns the fun.
             truth(unsafe { a.fun_ref() }.is_some_and(|fun| match fun {
-                arinsal_term::FunRef::Local { entry, .. } => BigInt::from(entry.arity) == arity,
-                arinsal_term::FunRef::Export { entry } => BigInt::from(entry.arity()) == arity,
+                arinsal_term::FunRef::Local { entry, .. } => {
+                    big::compare(arity, Term::small(entry.arity as i64).unwrap())
+                        == Some(Ordering::Equal)
+                }
+                arinsal_term::FunRef::Export { entry } => {
+                    big::compare(arity, Term::small(entry.arity() as i64).unwrap())
+                        == Some(Ordering::Equal)
+                }
             }))
         }
         "is_record" => {
@@ -1539,10 +1566,11 @@ fn builtin(name: &str, args: &[Term], scratch: &mut VecHeap) -> Result<Term, Ets
             if name == "byte_size" && !bits.is_multiple_of(8) {
                 return Err(EtsError::BadArg);
             }
-            boxed_int(
-                BigInt::from(if name == "bit_size" { bits } else { bits / 8 }),
-                scratch,
-            )?
+            TermBuilder::new(scratch).int_from_u64(if name == "bit_size" {
+                bits as u64
+            } else {
+                (bits / 8) as u64
+            })?
         }
         "length" => Term::small(proper_list(a)?.len() as i64).ok_or(EtsError::BadArg)?,
         "hd" => {
@@ -1570,45 +1598,34 @@ fn builtin(name: &str, args: &[Term], scratch: &mut VecHeap) -> Result<Term, Ets
         "div" | "rem" => {
             let lhs = integer(a).ok_or(EtsError::BadArg)?;
             let rhs = integer(args[1]).ok_or(EtsError::BadArg)?;
-            if rhs.is_zero() {
+            if big::compare(rhs, Term::small(0).unwrap()) == Some(Ordering::Equal) {
                 return Err(EtsError::BadArg);
             }
-            boxed_int(if name == "div" { lhs / rhs } else { lhs % rhs }, scratch)?
+            let (quotient, remainder) =
+                big::div_rem(lhs, rhs, scratch).map_err(arithmetic_error)?;
+            if name == "div" { quotient } else { remainder }
         }
         "band" | "bor" | "bxor" => {
             let lhs = integer(a).ok_or(EtsError::BadArg)?;
             let rhs = integer(args[1]).ok_or(EtsError::BadArg)?;
-            boxed_int(
-                match name {
-                    "band" => lhs & rhs,
-                    "bor" => lhs | rhs,
-                    _ => lhs ^ rhs,
-                },
-                scratch,
-            )?
-        }
-        "bnot" => boxed_int(!integer(a).ok_or(EtsError::BadArg)?, scratch)?,
-        "bsl" | "bsr" => {
-            let lhs = integer(a).ok_or(EtsError::BadArg)?;
-            let shift = integer(args[1])
-                .and_then(|n| n.to_i64())
-                .ok_or(EtsError::BadArg)?;
-            let shift = if name == "bsr" { -shift } else { shift };
-            if shift.unsigned_abs() > 1_000_000 {
-                return Err(EtsError::BadArg);
+            match name {
+                "band" => big::band(lhs, rhs, scratch),
+                "bor" => big::bor(lhs, rhs, scratch),
+                _ => big::bxor(lhs, rhs, scratch),
             }
-            boxed_int(
-                if shift >= 0 {
-                    lhs << shift as usize
-                } else {
-                    lhs >> (-shift) as usize
-                },
-                scratch,
-            )?
+            .map_err(arithmetic_error)?
         }
+        "bnot" => {
+            big::bnot(integer(a).ok_or(EtsError::BadArg)?, scratch).map_err(arithmetic_error)?
+        }
+        "bsl" | "bsr" => shift_integer(a, args[1], name == "bsr", scratch)?,
         "abs" => {
             if let Some(value) = integer(a) {
-                boxed_int(value.abs(), scratch)?
+                if integer_is_negative(value) {
+                    big::copy_sign(value, false, scratch).map_err(arithmetic_error)?
+                } else {
+                    value
+                }
             } else {
                 boxed_float(float(a).ok_or(EtsError::BadArg)?.abs(), scratch)?
             }
@@ -1616,7 +1633,7 @@ fn builtin(name: &str, args: &[Term], scratch: &mut VecHeap) -> Result<Term, Ets
         "float" => boxed_float(float(a).ok_or(EtsError::BadArg)?, scratch)?,
         "round" | "trunc" | "ceil" | "floor" => {
             if let Some(value) = integer(a) {
-                boxed_int(value, scratch)?
+                value
             } else {
                 let value = float(a).ok_or(EtsError::BadArg)?;
                 let rounded = match name {
@@ -1625,7 +1642,7 @@ fn builtin(name: &str, args: &[Term], scratch: &mut VecHeap) -> Result<Term, Ets
                     "ceil" => value.ceil(),
                     _ => value.floor(),
                 };
-                boxed_int(integral_float_to_bigint(rounded)?, scratch)?
+                integral_float_to_integer(rounded, scratch)?
             }
         }
         // Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1 (guard_tab element/2).
@@ -1648,8 +1665,8 @@ fn builtin(name: &str, args: &[Term], scratch: &mut VecHeap) -> Result<Term, Ets
             } else {
                 (integer(args[1]), integer(args[2]))
             };
-            let start = start.and_then(|n| n.to_i64()).ok_or(EtsError::BadArg)?;
-            let length = length.and_then(|n| n.to_i64()).ok_or(EtsError::BadArg)?;
+            let start = start.and_then(big::to_i64).ok_or(EtsError::BadArg)?;
+            let length = length.and_then(big::to_i64).ok_or(EtsError::BadArg)?;
             let actual_start = start.checked_add(length.min(0)).ok_or(EtsError::BadArg)?;
             if actual_start < 0 {
                 return Err(EtsError::BadArg);

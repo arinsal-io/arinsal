@@ -136,12 +136,38 @@ impl CarrierPool {
     /// blocks_size)`.
     pub(crate) fn read_stat(&self, ix: usize) -> (usize, usize, usize, usize) {
         let stat = &self.stat[ix];
-        (
-            stat.no_carriers.load(Ordering::Relaxed),
-            stat.carriers_size.load(Ordering::Relaxed),
-            stat.no_blocks.load(Ordering::Relaxed),
-            stat.blocks_size.load(Ordering::Relaxed),
-        )
+        let mut previous = (0, 0, 0, 0);
+        for _ in 0..=3 {
+            let current = (
+                stat.no_carriers.load(Ordering::Relaxed),
+                stat.carriers_size.load(Ordering::Relaxed),
+                stat.no_blocks.load(Ordering::Relaxed),
+                stat.blocks_size.load(Ordering::Relaxed),
+            );
+            if current == previous {
+                break;
+            }
+            previous = current;
+            std::sync::atomic::fence(Ordering::Acquire);
+        }
+        previous
+    }
+
+    /// A carrier containing `address`, when reached by following the live pool list from its
+    /// sentinel. Port of `cpool_dbg_is_in_pool`, erl_alloc_util.c, OTP-29.1.1.
+    pub(super) fn carrier_containing(&self, address: usize) -> Option<CarrierRef> {
+        let sentinel = self.sentinel_ref();
+        let mut node = sentinel;
+        loop {
+            node = sentinel.link(cpool_aint2cpd(cpool_read(node.word(CPD_NEXT))));
+            if node == sentinel {
+                return None;
+            }
+            let carrier = node.carrier(CPOOL_BYTE);
+            if address >= carrier.start() && address < carrier.start() + carrier.size() {
+                return Some(carrier);
+            }
+        }
     }
 }
 
@@ -557,7 +583,8 @@ impl AllocUtil {
     /// Port of aoff_remove_pooled_mbc, erl_ao_firstfit_alloc.c, OTP-29.1.1.
     fn aoff_remove_pooled_mbc(&mut self, crr: CarrierRef) {
         debug_assert_eq!(crr.orig_allctr(), self.instance_index);
-        self.delete_tree_node::<true>(TreeId::Pooled, crr.pooled_node());
+        let node = self.tn_in_carrier::<true>(crr.pooled_node(), crr);
+        self.delete_tree_node::<true>(TreeId::Pooled, node);
     }
 
     /// Port of unlink_abandoned_carrier, erl_alloc_util.c, OTP-29.1.1.
@@ -1058,51 +1085,36 @@ impl AllocUtil {
     pub(super) fn is_own_busy_carrier(&self, start: usize) -> bool {
         self.abandon
             && start.is_multiple_of(SACRR_UNIT_SZ)
-            && Self::crr_unlinked(start).allctr().load(Ordering::Relaxed)
-                & !CRR_ALCTR_FLG_HOMECOMING
-                == self.allctr_word(CRR_ALCTR_FLG_IN_POOL | CRR_ALCTR_FLG_BUSY)
+            && self.pool_side_carrier(start).is_some_and(|crr| {
+                crr.start() == start
+                    && crr.orig_allctr() == self.instance_index
+                    && crr.allctr().load(Ordering::Relaxed) & !CRR_ALCTR_FLG_HOMECOMING
+                        == self.allctr_word(CRR_ALCTR_FLG_IN_POOL | CRR_ALCTR_FLG_BUSY)
+            })
     }
 
-    /// The carrier off this instance's carrier lists that holds the tree node at `key`, when
-    /// the instance may touch it: its BUSY pooled carrier, a carrier on its `dc_list`, or the
-    /// `pooled_tree` node of one of its pooled carriers; for debug checks.
+    /// The pool-side carrier containing `key`, reached from the shared pool list or this
+    /// instance's delayed-deallocation list; for tree-node debug checks.
     pub(super) fn pool_side_carrier(&self, key: usize) -> Option<CarrierRef> {
         if !self.abandon {
             return None;
         }
-        let on_dc_list = |start: usize| {
-            let mut next = self.dc_list.first;
-            while next != 0 {
-                if next == start {
-                    return true;
-                }
-                next = Self::crr_unlinked(next).next();
-            }
-            false
-        };
-        let pooled = key.wrapping_sub(CPD_POOLED + CPOOL_BYTE);
-        if pooled.is_multiple_of(SACRR_UNIT_SZ) && pooled != 0 {
-            let crr = Self::crr_unlinked(pooled);
-            // Being poolified (IN_POOL already set) or in the tree (WAS_POOLED).
-            if crr.orig_allctr() == self.instance_index
-                && (crr.state() == MBC_WAS_POOLED
-                    || crr.allctr().load(Ordering::Relaxed) & CRR_ALCTR_FLG_IN_POOL != 0)
-            {
-                return Some(crr);
-            }
+        if let Some(carrier) = self
+            .cpool
+            .as_ref()
+            .and_then(|pool| pool.carrier_containing(key))
+        {
+            return Some(carrier);
         }
-        let candidates = [
-            key.wrapping_sub(MBC_HEADER),
-            WordView::new(key as *mut u64, 2).read_word(1).unwrap_or(0) as usize,
-        ];
-        candidates.into_iter().find_map(|start| {
-            (start != 0
-                && start.is_multiple_of(SACRR_UNIT_SZ)
-                && key > start
-                && (self.is_own_busy_carrier(start) || on_dc_list(start)))
-            .then(|| Self::crr_unlinked(start))
-            .filter(|crr| key + NODE_WORDS * WORD <= crr.start() + crr.size())
-        })
+        let mut next = self.dc_list.first;
+        while next != 0 {
+            let carrier = Self::crr_unlinked(next);
+            if key >= carrier.start() && key < carrier.start() + carrier.size() {
+                return Some(carrier);
+            }
+            next = carrier.next();
+        }
+        None
     }
 }
 

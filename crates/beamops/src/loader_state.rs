@@ -4,9 +4,8 @@
 use crate::NewLiteral;
 use crate::beam_op::*;
 use arinsal_beam::BeamFile;
-use arinsal_etf::OwnedTerm;
+use arinsal_etf::{BigInt, OwnedTerm};
 use arinsal_term::{Atom, Term, VecHeap, from_owned, global_atoms};
-use num_bigint::BigInt;
 
 /// `TE_OK`, `TE_FAIL` and `TE_SHORT_WINDOW`: what `erts_transform_engine` returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

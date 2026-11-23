@@ -1,10 +1,9 @@
 //! Heap-independent ETF values, built without calling ETF encoding or decoding.
 use crate::{
-    FLOAT, FunEntry, FunRef, HeapAlloc, Identity, MagicBin, NEG_BIG, Node, POS_BIG, Term,
-    TermBuilder, TermError, TermKind, global_atoms,
+    FLOAT, FunEntry, FunRef, HeapAlloc, Identity, MagicBin, Node, Term, TermBuilder, TermError,
+    TermKind, global_atoms,
 };
-use arinsal_etf::OwnedTerm;
-use num_bigint::{BigInt, Sign};
+use arinsal_etf::{BigInt, OwnedTerm};
 use std::sync::Arc;
 
 /// Build a runtime term from an owned ETF value, using an explicit work stack.
@@ -24,7 +23,9 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
         match task {
             Task::Visit(value) => match value {
                 OwnedTerm::Int(n) => values.push(builder.int_from_i64(*n)?),
-                OwnedTerm::BigInt(n) => values.push(builder.int_from_bigint(n)?),
+                OwnedTerm::BigInt(n) => {
+                    values.push(builder.int_from_digits(n.digits(), n.is_negative())?)
+                }
                 OwnedTerm::Float(n) => values.push(builder.float(*n)?),
                 OwnedTerm::Atom(name) => values.push(Term::atom(
                     global_atoms()
@@ -279,24 +280,14 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                         values.push(OwnedTerm::Int(n));
                         continue;
                     }
-                    let h = term.header().unwrap();
-                    // SAFETY: numeric header determines the payload layout.
-                    let p = unsafe { term.raw_ptr() };
-                    if h & 63 == FLOAT {
-                        // SAFETY: float has one payload word.
-                        values.push(OwnedTerm::Float(f64::from_bits(unsafe { *p.add(1) })));
-                    } else if h & 63 == POS_BIG || h & 63 == NEG_BIG {
-                        let mut bytes = Vec::new();
-                        for i in 0..(h >> 6) as usize {
-                            // SAFETY: bignum header describes its digit count.
-                            bytes.extend_from_slice(&unsafe { *p.add(i + 1) }.to_le_bytes());
-                        }
-                        let sign = if h & 63 == NEG_BIG {
-                            Sign::Minus
-                        } else {
-                            Sign::Plus
-                        };
-                        values.push(OwnedTerm::BigInt(BigInt::from_bytes_le(sign, &bytes)));
+                    if term.header().is_some_and(|header| header & 63 == FLOAT) {
+                        values.push(OwnedTerm::Float(crate::raw::float_value(term).unwrap()));
+                    } else if term.bignum_digit_count().is_some() {
+                        let number = crate::raw::with_bignum_digits(term, |digits, negative| {
+                            BigInt::from_digits(digits.to_vec(), negative)
+                        })
+                        .ok_or(TermError::BadArg)?;
+                        values.push(OwnedTerm::BigInt(number));
                     }
                 }
                 TermKind::Atom => values.push(OwnedTerm::Atom(

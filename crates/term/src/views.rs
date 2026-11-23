@@ -1,6 +1,5 @@
 //! Borrowed typed views over stable heap words.
 use crate::{ARITY, FLOAT, HEAP_BITS, MAP, NEG_BIG, POS_BIG, Term, exact_eq};
-use num_bigint::{BigInt, Sign};
 
 /// Sequential view of a possibly improper list.
 pub struct ListIter {
@@ -58,22 +57,6 @@ impl BigRef<'_> {
     /// Whether the value is negative.
     pub fn is_negative(&self) -> bool {
         self.negative
-    }
-    /// Convert the magnitude and sign to an owned integer.
-    pub fn to_bigint(&self) -> BigInt {
-        let bytes: Vec<u8> = self
-            .digits
-            .iter()
-            .flat_map(|word| word.to_le_bytes())
-            .collect();
-        BigInt::from_bytes_le(
-            if self.negative {
-                Sign::Minus
-            } else {
-                Sign::Plus
-            },
-            &bytes,
-        )
     }
 }
 

@@ -1969,7 +1969,7 @@ fn bignum_counters_against_otp_29() {
     let mut input = VecHeap::new();
     let key = from_owned(&atom("k"), &mut input).unwrap();
     let big = arinsal_term::TermBuilder::new(&mut input)
-        .int_from_bigint(&(num_bigint::BigInt::from(1_u8) << 80))
+        .int_from_digits(&[0, 1 << 16], false)
         .unwrap();
     let object = arinsal_term::TermBuilder::new(&mut input)
         .tuple(&[key, big])
@@ -2024,7 +2024,7 @@ fn bignum_counters_against_otp_29() {
                 .collect(),
         ),
     ]);
-    assert_eq!(expected, CallResult::Ok(actual));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
 }
 
 #[test]
@@ -2042,14 +2042,19 @@ fn bignum_counter_operands_and_default_key_against_otp_29() {
     let default = arinsal_term::TermBuilder::new(&mut input)
         .tuple(&[other, Term::small(0).unwrap()])
         .unwrap();
-    let big = num_bigint::BigInt::from(1_u8) << 80_usize;
+    let big = arinsal_term::TermBuilder::new(&mut input)
+        .int_from_digits(&[0, 1 << 16], false)
+        .unwrap();
+    let negative_big = arinsal_term::TermBuilder::new(&mut input)
+        .int_from_digits(&[0, 1 << 16], true)
+        .unwrap();
     let mut counter_heap = VecHeap::new();
     let first = table
         .update_counter_big(
             wanted,
             &[Some(BigCounterOp {
                 position: 2,
-                increment: big.clone(),
+                increment: big,
                 threshold: None,
             })],
             Some(default),
@@ -2062,7 +2067,7 @@ fn bignum_counter_operands_and_default_key_against_otp_29() {
             wanted,
             &[Some(BigCounterOp {
                 position: 2,
-                increment: -big,
+                increment: negative_big,
                 threshold: None,
             })],
             None,
@@ -2088,7 +2093,7 @@ fn bignum_counter_operands_and_default_key_against_otp_29() {
         list(found),
         list(absent),
     ]);
-    assert_eq!(expected, CallResult::Ok(actual));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
 }
 
 #[test]

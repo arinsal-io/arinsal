@@ -407,7 +407,7 @@ mod tests {
         ];
         let mut quotient = 0;
         let mut remainder = 0;
-        assert_eq!(
+        similar_asserts::assert_eq!(
             erts_int_div_rem(
                 process.native_header(),
                 lhs,
@@ -452,7 +452,17 @@ mod tests {
 
     #[test]
     fn fused_arithmetic_paths_match_otp_edge_cases() {
-        use num_bigint::BigInt;
+        use num_bigint::{BigInt, Sign};
+
+        fn integer_term<H: arinsal_term::HeapAlloc + ?Sized>(
+            heap: &mut H,
+            value: &BigInt,
+        ) -> arinsal_term::Term {
+            let (sign, digits) = value.to_u64_digits();
+            arinsal_term::TermBuilder::new(heap)
+                .int_from_digits(&digits, sign == Sign::Minus)
+                .unwrap()
+        }
 
         let large_divisor = (BigInt::from(1) << 511usize) + BigInt::from(0x12345);
         let large_dividend = (BigInt::from(1) << 1024usize) + BigInt::from(0x98765);
@@ -514,11 +524,10 @@ mod tests {
             let mut process = Process::new();
             let (a_term, b_term, c_term) = {
                 let mut heap = crate::ProcessHeapHandle(&mut process.heap);
-                let mut builder = arinsal_term::TermBuilder::new(&mut heap);
                 (
-                    builder.int_from_bigint(&a).unwrap(),
-                    builder.int_from_bigint(&b).unwrap(),
-                    builder.int_from_bigint(&c).unwrap(),
+                    integer_term(&mut heap, &a),
+                    integer_term(&mut heap, &b),
+                    integer_term(&mut heap, &c),
                 )
             };
             let (a_raw, b_raw, c_raw) = (
@@ -602,7 +611,7 @@ mod tests {
             erts_unary_minus(process.native_header(), big),
             crate::beam_jit_common::beam_jit_int128_to_big(process.native_header(), 0, 0, 1),
         ];
-        assert_eq!(process.heap.abi.htop, htop);
+        similar_asserts::assert_eq!(process.heap.abi.htop, htop);
         assert!(process.heap.fragment_count() > fragments);
         for result in results {
             let term = crate::native_hooks::from_raw(result);
@@ -616,7 +625,6 @@ mod tests {
     }
 
     fn own_integer(bits: u64) -> arinsal_etf::OwnedTerm {
-        use num_traits::ToPrimitive;
         let value = own(bits);
         if let arinsal_etf::OwnedTerm::BigInt(value) = &value
             && let Some(integer) = value.to_i64()

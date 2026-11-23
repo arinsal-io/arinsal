@@ -2056,7 +2056,7 @@ fn all_allocator_options(process: &mut Process) -> Result<Term, VmError> {
                     if mmc <= i64::MAX as u64 {
                         O::Int(mmc as i64)
                     } else {
-                        O::BigInt(num_bigint::BigInt::from(mmc))
+                        O::BigInt(arinsal_etf::BigInt::from(mmc))
                     },
                 ),
                 option("ycs", O::Int(ycs)),
@@ -2616,7 +2616,7 @@ fn allocator_options(spec: &AllocatorSystemInfo, global: bool) -> arinsal_etf::O
         if value <= i64::MAX as u64 {
             O::Int(value as i64)
         } else {
-            O::BigInt(num_bigint::BigInt::from(value))
+            O::BigInt(arinsal_etf::BigInt::from(value))
         }
     };
     let bool_atom = |value| O::Atom(if value { "true" } else { "false" }.into());
@@ -2749,10 +2749,10 @@ fn owned_system_info(
 
 fn max_integer(process: &mut Process) -> Result<Term, VmError> {
     const MAX_BIG_BITS: usize = 65_535 * 64;
-    let value = (num_bigint::BigInt::from(1_u8) << MAX_BIG_BITS) - 1;
+    let digits = vec![u64::MAX; MAX_BIG_BITS / u64::BITS as usize];
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
-        .int_from_bigint(&value)
+        .int_from_digits(&digits, false)
         .map_err(|_| badarg())
 }
 
@@ -3801,7 +3801,7 @@ fn erts_alloc_flag(process: &mut Process, value: Term) -> Result<Term, VmError> 
     };
     let amount = match integer {
         arinsal_etf::OwnedTerm::Int(amount) => u64::try_from(*amount).ok(),
-        arinsal_etf::OwnedTerm::BigInt(amount) => num_traits::ToPrimitive::to_u64(amount),
+        arinsal_etf::OwnedTerm::BigInt(amount) => amount.to_u64(),
         _ => None,
     };
     let Some(amount) = amount else {
@@ -5328,7 +5328,7 @@ pub(crate) fn non_neg(process: &mut Process, value: u64) -> Result<Term, VmError
     }
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
-        .int_from_bigint(&num_bigint::BigInt::from(value))
+        .int_from_u64(value)
         .map_err(|_| badarg())
 }
 

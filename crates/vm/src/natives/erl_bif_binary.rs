@@ -1738,7 +1738,7 @@ pub(crate) extern "C" fn binary_at_2(c_p: *mut ProcessHeader, reg: *mut u64, _i:
 fn term_to_uint(term: Term) -> Option<usize> {
     match term.as_small() {
         Some(n) => usize::try_from(n).ok(),
-        None => arinsal_term::raw::big_value(term).and_then(|n| usize::try_from(n).ok()),
+        None => arinsal_arith::big::to_u64(term).and_then(|n| usize::try_from(n).ok()),
     }
 }
 
@@ -1980,27 +1980,40 @@ fn little_endian(order: Option<Term>) -> Option<bool> {
     }
 }
 
+// Port of erts/emulator/beam/erl_bif_binary.c (do_encode_unsigned), OTP-29.1.1.
 fn encode_unsigned(c_p: *mut ProcessHeader, reg: *mut u64, arity: usize) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     process.heap.note_bif_entry();
     let args = crate::bif_table::bif_arg_vec(reg, arity);
-    let value = args[0]
-        .as_small()
-        .map(num_bigint::BigInt::from)
-        .or_else(|| arinsal_term::raw::big_value(args[0]));
-    let (Some(value), Some(little)) = (value, little_endian(args.get(1).copied())) else {
+    let Some(little) = little_endian(args.get(1).copied()) else {
         return bif_badarg(c_p);
     };
-    if value.sign() == num_bigint::Sign::Minus {
-        return bif_badarg(c_p);
-    }
-    let mut bytes = value.to_bytes_be().1;
+    let bytes = if let Some(value) = args[0].as_small() {
+        let Ok(value) = u64::try_from(value) else {
+            return bif_badarg(c_p);
+        };
+        let len = ((u64::BITS - value.leading_zeros()).div_ceil(8) as usize).max(1);
+        value.to_le_bytes()[..len].to_vec()
+    } else {
+        let Some(negative) = arinsal_term::raw::with_bignum_digits(args[0], |_, negative| negative)
+        else {
+            return bif_badarg(c_p);
+        };
+        if negative {
+            return bif_badarg(c_p);
+        }
+        let Some(bytes) = arinsal_arith::big::to_bytes(args[0]) else {
+            return bif_badarg(c_p);
+        };
+        bytes
+    };
+    let mut bytes = bytes;
     if bytes.is_empty() {
         bytes.push(0);
     }
-    if little {
+    if !little {
         bytes.reverse();
     }
     let result = binary(process, &bytes);
@@ -2025,6 +2038,7 @@ pub(crate) extern "C" fn binary_encode_unsigned_2(
     encode_unsigned(c_p, reg, 2)
 }
 
+// Port of erts/emulator/beam/erl_bif_binary.c (do_decode_unsigned), OTP-29.1.1.
 fn decode_unsigned(c_p: *mut ProcessHeader, reg: *mut u64, arity: usize) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
@@ -2035,17 +2049,17 @@ fn decode_unsigned(c_p: *mut ProcessHeader, reg: *mut u64, arity: usize) -> u64 
         return bif_badarg(c_p);
     };
     let value = with_binary_input(args[0], |bytes| {
-        Ok(if little {
-            num_bigint::BigInt::from_bytes_le(num_bigint::Sign::Plus, bytes)
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let mut builder = TermBuilder::new(&mut heap);
+        if little {
+            builder.int_from_bytes(bytes, false)
         } else {
-            num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, bytes)
-        })
+            builder.int_from_bytes_be(bytes, false)
+        }
     });
-    let Ok(value) = value else {
-        return bif_badarg(c_p);
-    };
-    match TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_bigint(&value) {
+    match value {
         Ok(term) => crate::native_hooks::raw(term),
+        Err(arinsal_term::TermError::BadArg) => bif_badarg(c_p),
         Err(_) => bif_system_limit(c_p),
     }
 }

@@ -288,7 +288,7 @@ fn integer(value: usize) -> O {
     if let Ok(value) = i64::try_from(value) {
         O::Int(value)
     } else {
-        O::BigInt(num_bigint::BigInt::from(value))
+        O::BigInt(arinsal_etf::BigInt::from(value))
     }
 }
 
@@ -926,7 +926,7 @@ fn inspect_frames(process: &Process, max_size: usize, hibernation: Option<u8>) -
         if normal_exit
             || breakpoint_cleanup
             || trace_frame
-            || crate::native_bridge::is_native_function_at(raw)
+            || crate::native_bridge::is_native_code_address(raw)
         {
             push_frame(&mut frames, current, &slots, current_is_return);
             slots.clear();
@@ -993,25 +993,27 @@ fn function_info_native(address: usize, is_return_address: bool) -> O {
     } else {
         address
     };
-    let Some(frame) = crate::native_bridge::native_stack_frame_at(lookup) else {
+    let fi = crate::beam_ranges::erts_lookup_function_info(lookup, true);
+    if !fi.present() {
         return O::Atom("unknown function".into());
-    };
-    let atoms = arinsal_term::global_atoms();
-    let text = |atom| atoms.text(atom).unwrap_or("?").to_owned();
+    }
+    let (module, function, arity) = crate::native_bridge::mfa_names(fi.mfa());
     O::Map(vec![
         (
             O::Atom("function".into()),
             O::Tuple(vec![
-                O::Atom(text(frame.module_atom)),
-                O::Atom(text(frame.function_atom)),
-                O::Int(i64::from(frame.arity)),
+                O::Atom(module.to_owned()),
+                O::Atom(function.to_owned()),
+                O::Int(arity as i64),
             ]),
         ),
         (
             O::Atom("line".into()),
-            frame
-                .line
-                .map_or(O::Atom("undefined".into()), |line| O::Int(i64::from(line))),
+            if fi.loc == crate::beam_ranges::LINE_INVALID_LOCATION {
+                O::Atom("undefined".into())
+            } else {
+                O::Int(i64::from(crate::beam_ranges::loc_line(fi.loc)))
+            },
         ),
     ])
 }

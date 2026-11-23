@@ -1647,6 +1647,7 @@ fn compile_parsed_module_with_options_in_arena(
 ) -> Result<CompiledModule, CompileError> {
     let fail = |error: String| CompileError::Assemble(format!("{}: {error}", beam.module));
     let mut assembler = BeamModuleAssembler::new();
+    assembler.set_function_count(beam.code.function_count as usize);
     assembler.set_beam_types(beam_types(beam));
     for index in 0..env.literal_count(beam) {
         let index = index as i64;
@@ -2311,6 +2312,9 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 })?;
                 if is_line {
                     assembler.flush_last_error()?;
+                }
+                if is_func_line {
+                    assembler.record_func_line();
                 }
                 let location = n(0)?;
                 if let Some(item) = beam.lines.as_ref().and_then(|table| {

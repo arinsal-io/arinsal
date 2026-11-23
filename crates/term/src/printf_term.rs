@@ -304,8 +304,10 @@ fn print_term(out: &mut Vec<u8>, obj: Term, dcount: &mut i64) {
             TermKind::Number => {
                 if let Some(small) = obj.as_small() {
                     out.extend_from_slice(small.to_string().as_bytes());
-                } else if let Some(big) = raw::big_value(obj) {
-                    out.extend_from_slice(big.to_string().as_bytes());
+                } else if let Some(big) = raw::with_bignum_digits(obj, |digits, negative| {
+                    arinsal_etf::BigInt::from_digits(digits.to_vec(), negative).to_string()
+                }) {
+                    out.extend_from_slice(big.as_bytes());
                 } else if let Some(float) = raw::float_value(obj) {
                     print_double(out, float);
                 }

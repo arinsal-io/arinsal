@@ -22,7 +22,6 @@ arinsal-spec.workspace = true
 arinsal-beam.workspace = true
 arinsal-etf.workspace = true
 arinsal-ets.workspace = true
-num-bigint.workspace = true
 flate2.workspace = true
 num-traits.workspace = true
 arinsal-zlib-sys.workspace = true
@@ -65,6 +64,7 @@ test = false
 bench = false
 
 [dev-dependencies]
+num-bigint.workspace = true
 arinsal-beamjit = { path = "../beamjit" }
 stats_alloc = "0.1.10"
 arinsal-difftest.workspace = true

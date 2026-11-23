@@ -4,7 +4,7 @@
 //! `erts/emulator/beam/big.h` and `big.c`, OTP-29.1.1.
 
 use super::{ArithError, ArithResult};
-use arinsal_term::{HeapAlloc, MAX_SMALL, Term};
+use arinsal_term::{HeapAlloc, MAX_SMALL, Term, TermBuilder};
 use std::cmp::Ordering;
 
 const BIG_ARITY_MAX: usize = 65_535;
@@ -1963,6 +1963,14 @@ pub(super) fn to_i64(term: Term) -> Option<i64> {
     })?
 }
 
+// Port of erts/emulator/beam/big.c (term_to_Sint128), OTP-29.1.1.
+pub(super) fn to_i128(term: Term) -> Option<i128> {
+    if let Some(small) = term.as_small() {
+        return Some(i128::from(small));
+    }
+    arinsal_term::raw::bignum_to_i128(term)
+}
+
 // Port of erts/emulator/beam/big.c (uint_to_big), OTP-29.1.1.
 pub(super) fn from_u64<H: HeapAlloc + ?Sized>(value: u64, heap: &mut H) -> ArithResult {
     if value <= MAX_SMALL as u64 {
@@ -2114,21 +2122,9 @@ pub(super) fn from_bytes<H: HeapAlloc + ?Sized>(
     negative: bool,
     heap: &mut H,
 ) -> ArithResult {
-    let size = bytes.len().div_ceil(8);
-    if size == 0 {
-        return Ok(Term::small(0).unwrap());
-    }
-    let mut output = Output::allocate(heap, size)?;
-    for index in 0..size {
-        let start = index * 8;
-        let end = (start + 8).min(bytes.len());
-        let mut digit = 0_u64;
-        for byte in bytes[start..end].iter().rev() {
-            digit = (digit << 8) | *byte as u64;
-        }
-        output.write(index, digit);
-    }
-    output.finish(heap, size, negative)
+    TermBuilder::new(heap)
+        .int_from_bytes(bytes, negative)
+        .map_err(crate::construction_error)
 }
 
 // Port of erts/emulator/beam/big.c (big_norm / bytes_to_big), OTP-29.1.1.
@@ -2137,15 +2133,9 @@ pub(super) fn from_digits<H: HeapAlloc + ?Sized>(
     negative: bool,
     heap: &mut H,
 ) -> ArithResult {
-    let mut output = Output::allocate(heap, digits.len().max(1))?;
-    if digits.is_empty() {
-        output.write(0, 0);
-        return output.finish(heap, 1, false);
-    }
-    for (index, digit) in digits.iter().copied().enumerate() {
-        output.write(index, digit);
-    }
-    output.finish(heap, digits.len(), negative)
+    TermBuilder::new(heap)
+        .int_from_digits(digits, negative)
+        .map_err(crate::construction_error)
 }
 
 // Port of erts/emulator/beam/big.c (big_to_bytes), OTP-29.1.1.

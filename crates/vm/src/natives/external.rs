@@ -135,24 +135,18 @@ pub(crate) extern "C" fn term_to_binary_1(c_p: *mut ProcessHeader, reg: *mut u64
             crate::native_hooks::raw(value)
         }
         TtbStep::Yield => {
-            let Some(mref) = export_ttb_context(process, storage.take()) else {
-                return bif_system_limit(c_p);
-            };
-            let bix = Term::small(TTB_BIF_INDEXES[0] as i64).expect("bif index fits a small");
-            process.heap.abi.fcalls = 0;
-            match TermBuilder::new(&mut process.heap).tuple(&[
+            let state = export_ttb_context(
+                process,
+                storage.take(),
                 term,
                 Term::atom(atoms::UNDEFINED),
-                mref,
-                bix,
-            ]) {
-                Ok(state) => bif_ret(
-                    c_p,
-                    i,
-                    Err(bif_trap(term_to_binary_trap_export(), vec![state])),
-                ),
-                Err(_) => bif_system_limit(c_p),
-            }
+                TTB_BIF_INDEXES[0],
+            );
+            bif_ret(
+                c_p,
+                i,
+                Err(bif_trap(term_to_binary_trap_export(), vec![state])),
+            )
         }
     }
 }
@@ -194,19 +188,12 @@ pub(crate) extern "C" fn term_to_binary_2(c_p: *mut ProcessHeader, reg: *mut u64
             crate::native_hooks::raw(value)
         }
         TtbStep::Yield => {
-            let Some(mref) = export_ttb_context(process, storage.take()) else {
-                return bif_system_limit(c_p);
-            };
-            let bix = Term::small(TTB_BIF_INDEXES[1] as i64).expect("bif index fits a small");
-            process.heap.abi.fcalls = 0;
-            match TermBuilder::new(&mut process.heap).tuple(&[term, opts, mref, bix]) {
-                Ok(state) => bif_ret(
-                    c_p,
-                    i,
-                    Err(bif_trap(term_to_binary_trap_export(), vec![state])),
-                ),
-                Err(_) => bif_system_limit(c_p),
-            }
+            let state = export_ttb_context(process, storage.take(), term, opts, TTB_BIF_INDEXES[1]);
+            bif_ret(
+                c_p,
+                i,
+                Err(bif_trap(term_to_binary_trap_export(), vec![state])),
+            )
         }
     }
 }
@@ -243,24 +230,18 @@ pub(crate) extern "C" fn term_to_iovec_1(c_p: *mut ProcessHeader, reg: *mut u64,
             crate::native_hooks::raw(value)
         }
         TtbStep::Yield => {
-            let Some(mref) = export_ttb_context(process, storage.take()) else {
-                return bif_system_limit(c_p);
-            };
-            let bix = Term::small(TTB_BIF_INDEXES[2] as i64).expect("bif index fits a small");
-            process.heap.abi.fcalls = 0;
-            match TermBuilder::new(&mut process.heap).tuple(&[
+            let state = export_ttb_context(
+                process,
+                storage.take(),
                 term,
                 Term::atom(atoms::UNDEFINED),
-                mref,
-                bix,
-            ]) {
-                Ok(state) => bif_ret(
-                    c_p,
-                    i,
-                    Err(bif_trap(term_to_binary_trap_export(), vec![state])),
-                ),
-                Err(_) => bif_system_limit(c_p),
-            }
+                TTB_BIF_INDEXES[2],
+            );
+            bif_ret(
+                c_p,
+                i,
+                Err(bif_trap(term_to_binary_trap_export(), vec![state])),
+            )
         }
     }
 }
@@ -298,33 +279,57 @@ pub(crate) extern "C" fn term_to_iovec_2(c_p: *mut ProcessHeader, reg: *mut u64,
             crate::native_hooks::raw(value)
         }
         TtbStep::Yield => {
-            let Some(mref) = export_ttb_context(process, storage.take()) else {
-                return bif_system_limit(c_p);
-            };
-            let bix = Term::small(TTB_BIF_INDEXES[3] as i64).expect("bif index fits a small");
-            process.heap.abi.fcalls = 0;
-            match TermBuilder::new(&mut process.heap).tuple(&[term, opts, mref, bix]) {
-                Ok(state) => bif_ret(
-                    c_p,
-                    i,
-                    Err(bif_trap(term_to_binary_trap_export(), vec![state])),
-                ),
-                Err(_) => bif_system_limit(c_p),
-            }
+            let state = export_ttb_context(process, storage.take(), term, opts, TTB_BIF_INDEXES[3]);
+            bif_ret(
+                c_p,
+                i,
+                Err(bif_trap(term_to_binary_trap_export(), vec![state])),
+            )
         }
     }
 }
 
-fn export_ttb_context(process: &mut Process, context: TtbContext) -> Option<Term> {
+// Port of erts/emulator/beam/external.c (erts_term_to_binary_int, EXPORT_CONTEXT), OTP-29.1.1.
+fn export_ttb_context(
+    process: &mut Process,
+    context: TtbContext,
+    term: Term,
+    opts: Term,
+    bif_ix: usize,
+) -> Term {
     let holder = TtbHolder::new(context);
     let state = MagicBin::with_erts_payload_size_and_refn(
         holder,
         ERTS_TTB_CONTEXT_SIZE,
         arinsal_sched::unique::next_ref_words(),
     );
-    let mref = TermBuilder::new(&mut process.heap).magic_ref(state).ok()?;
+    let result = return_ttb_state(process, state, term, opts, bif_ix);
     process.set_gc_enabled(false);
-    Some(mref)
+    result
+}
+
+// Port of erts/emulator/beam/external.c (erts_term_to_binary_int, RETURN_STATE), OTP-29.1.1.
+fn return_ttb_state(
+    process: &mut Process,
+    context: MagicBin,
+    term: Term,
+    opts: Term,
+    bif_ix: usize,
+) -> Term {
+    let bix = Term::small(bif_ix as i64).expect("BIF index fits a small");
+    let result = {
+        let mut reservation = HeapReservation::new(&mut process.heap, 3 + 5)
+            .expect("HAlloc for the TTB magic reference and state tuple");
+        let mut builder = TermBuilder::new(&mut reservation);
+        let mref = builder
+            .magic_ref(context)
+            .expect("reserved magic reference");
+        builder
+            .tuple(&[term, opts, mref, bix])
+            .expect("reserved state tuple")
+    };
+    process.heap.abi.fcalls = 0;
+    result
 }
 
 /// `erts_internal:term_to_binary_trap/1`.
@@ -391,23 +396,15 @@ pub(crate) extern "C" fn term_to_binary_trap_1(
                 }
             }
             TtbStep::Yield => {
-                let bix = Term::small(bif_ix as i64).expect("bif index fits a small");
-                let tuple = TermBuilder::new(&mut process.heap).tuple(&[term, opts, mref, bix]);
-                process.heap.abi.fcalls = 0;
-                match tuple {
-                    Ok(state) => bif_ret(
-                        c_p,
-                        i,
-                        Err(bif_trap(term_to_binary_trap_export(), vec![state])),
-                    ),
-                    Err(_) => crate::natives::bif::bif_error_trapped(
-                        process,
-                        reg,
-                        trap_export,
-                        &args[..arity],
-                        arinsal_term::exc::EXC_SYSTEM_LIMIT,
-                    ),
-                }
+                let context = mref
+                    .magic_owner()
+                    .expect("the TTB context has a magic reference");
+                let state = return_ttb_state(process, context, term, opts, bif_ix);
+                bif_ret(
+                    c_p,
+                    i,
+                    Err(bif_trap(term_to_binary_trap_export(), vec![state])),
+                )
             }
         }
     });
@@ -443,25 +440,8 @@ pub(crate) fn erts_debug_term_to_binary(
             )))
         }
         TtbStep::Yield => {
-            let Some(mref) = export_ttb_context(process, storage.take()) else {
-                return Err(crate::VmError::Trap(crate::exceptions::Trap::error(
-                    Term::atom(atoms::SYSTEM_LIMIT),
-                )));
-            };
-            let tuple = TermBuilder::new(&mut process.heap)
-                .tuple(&[
-                    term,
-                    opts,
-                    mref,
-                    Term::small(TTB_BIF_INDEXES[1] as i64).expect("BIF index fits a small"),
-                ])
-                .map_err(|_| {
-                    crate::VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-                        atoms::SYSTEM_LIMIT,
-                    )))
-                })?;
-            process.heap.abi.fcalls = 0;
-            Err(bif_trap(term_to_binary_trap_export(), vec![tuple]))
+            let state = export_ttb_context(process, storage.take(), term, opts, TTB_BIF_INDEXES[1]);
+            Err(bif_trap(term_to_binary_trap_export(), vec![state]))
         }
     }
 }

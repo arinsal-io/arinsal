@@ -15,13 +15,17 @@ pub(crate) fn prepare_call(
 ) -> Option<&'static ExportEntry> {
     let export =
         crate::beamasm_integration::line_breakpoint_export(registers.active_code_ix as usize)?;
-    let function = crate::native_function_at(pc)?;
+    let fi = crate::beam_ranges::erts_lookup_function_info(pc, true);
+    if !fi.present() {
+        return None;
+    }
+    let function = fi.mfa();
     // `LOC_LINE(fi.loc)` is zero when `erts_lookup_function_info` has no source location.
-    let line = function.line_at(pc).map_or(0, |(_, line)| line);
+    let line = crate::beam_ranges::loc_line(fi.loc);
 
-    if export.info.mfa.module == Term::atom(function.module_atom).word()
-        && export.info.mfa.function == Term::atom(function.function_atom).word()
-        && export.info.mfa.arity == usize::from(function.arity)
+    if export.info.mfa.module == function.module
+        && export.info.mfa.function == function.function
+        && export.info.mfa.arity == function.arity
     {
         return None;
     }
@@ -30,9 +34,9 @@ pub(crate) fn prepare_call(
         *slot = registers.x_reg_array[index].tagged_word();
     }
     let args = [
-        Term::atom(function.module_atom),
-        Term::atom(function.function_atom),
-        Term::small(i64::from(function.arity)).expect("arity is a small integer"),
+        crate::native_hooks::from_raw(function.module),
+        crate::native_hooks::from_raw(function.function),
+        Term::small(function.arity as i64).expect("arity is a small integer"),
         Term::small(i64::from(line)).expect("debug line is a small integer"),
     ];
     registers.x_reg_array[..4].copy_from_slice(&args);

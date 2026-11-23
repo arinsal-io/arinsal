@@ -460,6 +460,8 @@ impl<T, const N: usize> WStackCursor<'_, T, N> {
 
 impl<T, const N: usize> Drop for WStack<T, N> {
     /// DESTROY_ESTACK: the entries are dropped and a grown block is freed.
+    // Port of erts/emulator/beam/global.h:356 (DESTROY_ESTACK), OTP-29.1.1.
+    #[inline(always)]
     fn drop(&mut self) {
         self.truncate(0);
         if let Some(start) = self.grown {

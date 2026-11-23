@@ -978,7 +978,7 @@ pub extern "C" fn beam_jit_bs_construct_fail_info(
         2 => {
             let nonnegative = match &value {
                 arinsal_etf::OwnedTerm::Int(number) => *number >= 0,
-                arinsal_etf::OwnedTerm::BigInt(number) => number.sign() != num_bigint::Sign::Minus,
+                arinsal_etf::OwnedTerm::BigInt(number) => !number.is_negative(),
                 _ => false,
             };
             if nonnegative {

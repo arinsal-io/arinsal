@@ -37,13 +37,12 @@ pub(crate) use dbterm::{
 use tree::{InsertResult, Node, TreeRoot};
 pub use tree_select::{SavedKey, ScanPosition, TREE_SELECT_ITERATIONS, TreeScanEnd, TreeScanPlan};
 
+use arinsal_arith::{ArithError, big};
 use arinsal_term::{
     Atom, BinaryOwner, ExternalBinary, HeapAlloc, Identity, MagicBin, MagicWeak, Node as TermNode,
     Term, TermBuilder, TermError, TermKind, VecHeap, binary_owner, cmp, copy_term, exact_eq,
     global_atoms, term_sequence,
 };
-use num_bigint::BigInt;
-use num_traits::ToPrimitive;
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -278,15 +277,15 @@ pub struct CounterOp {
     pub threshold: Option<(i64, i64)>,
 }
 
-/// Counter operation with arbitrary precision operands.
+/// Counter operation with integer term operands.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BigCounterOp {
     /// One-based tuple element position.
     pub position: usize,
     /// Amount to add.
-    pub increment: BigInt,
+    pub increment: Term,
     /// Reset value when the operation crosses this threshold.
-    pub threshold: Option<(BigInt, BigInt)>,
+    pub threshold: Option<(Term, Term)>,
 }
 
 /// Core table metadata for the VM's `ets:info` conversion.
@@ -395,7 +394,8 @@ impl CountContinuation {
             return Err(EtsError::BadArg);
         }
         let total = integer_value(parts[if ordered { 4 } else { 3 }])
-            .and_then(|value| value.to_usize())
+            .and_then(big::to_u64)
+            .and_then(|value| usize::try_from(value).ok())
             .ok_or(EtsError::BadArg)?;
         let mut heap = VecHeap::new();
         let program_ref = copy_term(parts[if ordered { 3 } else { 2 }], &mut heap)?;
@@ -547,12 +547,21 @@ impl From<TermError> for EtsError {
     }
 }
 
-fn integer_value(term: Term) -> Option<BigInt> {
-    if let Some(small) = term.as_small() {
-        return Some(BigInt::from(small));
+fn integer_value(term: Term) -> Option<Term> {
+    (term.as_small().is_some() || term.bignum_digit_count().is_some()).then_some(term)
+}
+
+fn integer_is_negative(term: Term) -> bool {
+    term.as_small()
+        .map_or_else(|| term.is_negative_bignum(), |value| value < 0)
+}
+
+fn arithmetic_error(error: ArithError) -> EtsError {
+    match error {
+        ArithError::HeapFull { .. } => EtsError::Term(TermError::HeapFull),
+        ArithError::SystemLimit => EtsError::Term(TermError::SystemLimit),
+        ArithError::Badarith | ArithError::Badarg => EtsError::BadArg,
     }
-    // SAFETY: callers retain the source heap while reading the boxed integer.
-    unsafe { term.big_ref() }.map(|value| value.to_bigint())
 }
 
 /// Whether `bytes` holds only terms [`decode_ets_fast`] builds, as one complete term.
@@ -1352,7 +1361,7 @@ impl StoredTerm {
     // Port of erts/emulator/beam/erl_db_util.c (db_do_update_element's self-contained case),
     // OTP-29.1.1: erts memcpys the new bignum over the old one; the value is written there
     // directly.
-    fn overwrite_boxed_element(&mut self, index: usize, value: &BigInt) -> bool {
+    fn overwrite_boxed_element(&mut self, index: usize, value: Term) -> bool {
         if !self.compressed_elements().is_empty() {
             return false;
         }
@@ -1377,10 +1386,13 @@ impl StoredTerm {
             return false;
         };
         let mut slot = dbterm::BlockHeap::over(destination);
-        match TermBuilder::new(&mut slot).int_from_bigint(value) {
-            Ok(term) => term.is_pointer() && slot.used_words() == old_words,
-            Err(_) => false,
-        }
+        arinsal_term::raw::with_bignum_digits(value, |digits, negative| {
+            match TermBuilder::new(&mut slot).int_from_digits(digits, negative) {
+                Ok(term) => term.is_pointer() && slot.used_words() == old_words,
+                Err(_) => false,
+            }
+        })
+        .expect("counter replacement is a bignum")
     }
 
     fn tuple_element(&self, index: usize) -> Option<Term> {
@@ -1820,12 +1832,12 @@ fn default_object_values<H: HeapAlloc>(
 /// the result need a bignum.
 fn small_counter_step(old: Term, operation: &BigCounterOp) -> Option<i64> {
     let old = old.as_small()?;
-    let increment = operation.increment.to_i64()?;
+    let increment = big::to_i64(operation.increment)?;
     let mut next = old.checked_add(increment)?;
     if let Some((threshold, reset)) = &operation.threshold {
-        let threshold = threshold.to_i64()?;
+        let threshold = big::to_i64(*threshold)?;
         if (increment >= 0 && next > threshold) || (increment < 0 && next < threshold) {
-            next = reset.to_i64()?;
+            next = big::to_i64(*reset)?;
         }
     }
     Some(next)
@@ -1838,7 +1850,7 @@ struct CounterElement {
     index: usize,
     original: Term,
     updated: Term,
-    big: Option<BigInt>,
+    big: Option<Term>,
 }
 
 struct CounterUpdatePlan {
@@ -1889,14 +1901,19 @@ fn prepare_counter_update<R: HeapAlloc>(
             .map(|element| element.updated)
             .unwrap_or(object.tuple_element(index).ok_or(EtsError::BadArg)?);
         let old = integer_value(old_term).ok_or(EtsError::BadArg)?;
-        let mut next = old + &operation.increment;
-        if let Some((threshold, reset)) = &operation.threshold
-            && ((operation.increment >= BigInt::from(0) && next > *threshold)
-                || (operation.increment < BigInt::from(0) && next < *threshold))
-        {
-            next = reset.clone();
+        let mut next = big::add(old, operation.increment, result_heap).map_err(arithmetic_error)?;
+        if let Some((threshold, reset)) = operation.threshold {
+            let comparison = big::compare(next, threshold).ok_or(EtsError::BadArg)?;
+            let crossed = if integer_is_negative(operation.increment) {
+                comparison == Ordering::Less
+            } else {
+                comparison == Ordering::Greater
+            };
+            if crossed {
+                next = copy_term(reset, result_heap)?;
+            }
         }
-        let next_term = TermBuilder::new(&mut *result_heap).int_from_bigint(&next)?;
+        let next_term = next;
         let changes_size = match (old_term.is_pointer(), next_term.is_pointer()) {
             (false, false) => false,
             (true, true) => {
@@ -1906,7 +1923,10 @@ fn prepare_counter_update<R: HeapAlloc>(
         };
         resize |= changes_size;
         returned.push(next_term);
-        let big = next_term.is_pointer().then_some(next);
+        let big = next_term
+            .bignum_digit_count()
+            .is_some()
+            .then_some(next_term);
         if let Some(element) = updated.iter_mut().find(|element| element.index == index) {
             element.updated = next_term;
             element.big = big;
@@ -1986,7 +2006,7 @@ fn apply_counter_update_in_place(
     }
     for element in &plan.updated {
         let changed = match &element.big {
-            Some(big) => object.overwrite_boxed_element(element.index, big),
+            Some(big) => object.overwrite_boxed_element(element.index, *big),
             None => object.set_immediate_element(element.index, element.updated),
         };
         if !changed {
@@ -2021,14 +2041,18 @@ fn update_counter_values<H: HeapAlloc>(
     for operation in operations.iter().flatten() {
         let index = operation.position - 1;
         let old = integer_value(values[index]).ok_or(EtsError::BadArg)?;
-        let mut next = old + &operation.increment;
-        if let Some((threshold, reset)) = &operation.threshold
-            && ((operation.increment >= BigInt::from(0) && next > *threshold)
-                || (operation.increment < BigInt::from(0) && next < *threshold))
-        {
-            next = reset.clone();
+        let mut next = big::add(old, operation.increment, result_heap).map_err(arithmetic_error)?;
+        if let Some((threshold, reset)) = operation.threshold {
+            let comparison = big::compare(next, threshold).ok_or(EtsError::BadArg)?;
+            let crossed = if integer_is_negative(operation.increment) {
+                comparison == Ordering::Less
+            } else {
+                comparison == Ordering::Greater
+            };
+            if crossed {
+                next = copy_term(reset, result_heap)?;
+            }
         }
-        let next = TermBuilder::new(&mut *result_heap).int_from_bigint(&next)?;
         values[index] = next;
         returned.push(next);
     }
@@ -4818,19 +4842,25 @@ impl Table {
         default: Option<Term>,
         dst: &mut H,
     ) -> Result<Vec<Term>, EtsError> {
-        let operations = operations
-            .iter()
-            .map(|operation| {
-                Some(BigCounterOp {
-                    position: operation.position,
-                    increment: BigInt::from(operation.increment),
-                    threshold: operation
-                        .threshold
-                        .map(|(threshold, reset)| (BigInt::from(threshold), BigInt::from(reset))),
-                })
-            })
-            .collect::<Vec<_>>();
-        self.update_counter_big(key, &operations, default, dst)
+        let mut converted = Vec::with_capacity(operations.len());
+        for operation in operations {
+            let mut builder = TermBuilder::new(&mut *dst);
+            let increment = builder.int_from_i64(operation.increment)?;
+            let threshold = if let Some((threshold, reset)) = operation.threshold {
+                Some((
+                    builder.int_from_i64(threshold)?,
+                    builder.int_from_i64(reset)?,
+                ))
+            } else {
+                None
+            };
+            converted.push(Some(BigCounterOp {
+                position: operation.position,
+                increment,
+                threshold,
+            }));
+        }
+        self.update_counter_big(key, &converted, default, dst)
     }
 
     /// Apply counter operations in place when every operand, counter and result is a small
@@ -5132,14 +5162,18 @@ impl Table {
                 continue;
             }
             let old = integer_value(values[operation.position - 1]).ok_or(EtsError::BadArg)?;
-            let mut next = old + &operation.increment;
-            if let Some((threshold, set_value)) = &operation.threshold
-                && ((operation.increment >= BigInt::from(0) && next > *threshold)
-                    || (operation.increment < BigInt::from(0) && next < *threshold))
-            {
-                next = set_value.clone();
+            let mut next = big::add(old, operation.increment, dst).map_err(arithmetic_error)?;
+            if let Some((threshold, set_value)) = operation.threshold {
+                let comparison = big::compare(next, threshold).ok_or(EtsError::BadArg)?;
+                let crossed = if integer_is_negative(operation.increment) {
+                    comparison == Ordering::Less
+                } else {
+                    comparison == Ordering::Greater
+                };
+                if crossed {
+                    next = copy_term(set_value, dst)?;
+                }
             }
-            let next = TermBuilder::new(&mut *dst).int_from_bigint(&next)?;
             values[operation.position - 1] = next;
             results.push(next);
         }

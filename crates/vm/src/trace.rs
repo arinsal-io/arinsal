@@ -3083,47 +3083,53 @@ fn caller_info(
                 return Ok((None, None));
             };
             let raw_address = word.tagged_word() as usize;
-            if let Some(native) =
-                crate::native_bridge::native_stack_frame_at(raw_address.saturating_sub(1))
-            {
-                if native.module_atom
-                    != global_atoms()
-                        .intern(target_module)
-                        .map_err(|_| VmError::Unsupported("caller module atom".into()))?
-                    || native.function_atom
-                        != global_atoms()
-                            .intern(target_function)
-                            .map_err(|_| VmError::Unsupported("caller function atom".into()))?
+            let native =
+                crate::beam_ranges::erts_lookup_function_info(raw_address.saturating_sub(1), true);
+            if native.present() {
+                let code_mfa = native.mfa();
+                if crate::native_hooks::from_raw(code_mfa.module)
+                    != Term::atom(
+                        global_atoms()
+                            .intern(target_module)
+                            .map_err(|_| VmError::Unsupported("caller module atom".into()))?,
+                    )
+                    || crate::native_hooks::from_raw(code_mfa.function)
+                        != Term::atom(
+                            global_atoms()
+                                .intern(target_function)
+                                .map_err(|_| VmError::Unsupported("caller function atom".into()))?,
+                        )
                 {
                     let mfa = [
-                        Term::atom(native.module_atom),
-                        Term::atom(native.function_atom),
-                        Term::small(i64::from(native.arity))
+                        crate::native_hooks::from_raw(code_mfa.module),
+                        crate::native_hooks::from_raw(code_mfa.function),
+                        Term::small(code_mfa.arity as i64)
                             .ok_or_else(|| VmError::Unsupported("caller arity".into()))?,
                     ];
                     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
                     let caller = TermBuilder::new(&mut heap)
                         .tuple(&mfa)
                         .map_err(|error| VmError::Unsupported(format!("caller MFA: {error:?}")))?;
-                    let caller_line =
-                        if let (Some(file), Some(line)) = (native.file_term, native.line) {
-                            let line = Term::small(i64::from(line))
-                                .ok_or_else(|| VmError::Unsupported("caller line".into()))?;
-                            let source = TermBuilder::new(&mut heap).tuple(&[file, line]).map_err(
-                                |error| {
+                    let caller_line = if native.loc != crate::beam_ranges::LINE_INVALID_LOCATION {
+                        let file = native.file();
+                        let line = Term::small(i64::from(crate::beam_ranges::loc_line(native.loc)))
+                            .ok_or_else(|| VmError::Unsupported("caller line".into()))?;
+                        let source =
+                            TermBuilder::new(&mut heap)
+                                .tuple(&[file, line])
+                                .map_err(|error| {
                                     VmError::Unsupported(format!("caller source line: {error:?}"))
-                                },
-                            )?;
-                            Some(
-                                TermBuilder::new(&mut heap)
-                                    .tuple(&[mfa[0], mfa[1], mfa[2], source])
-                                    .map_err(|error| {
-                                        VmError::Unsupported(format!("caller line: {error:?}"))
-                                    })?,
-                            )
-                        } else {
-                            None
-                        };
+                                })?;
+                        Some(
+                            TermBuilder::new(&mut heap)
+                                .tuple(&[mfa[0], mfa[1], mfa[2], source])
+                                .map_err(|error| {
+                                    VmError::Unsupported(format!("caller line: {error:?}"))
+                                })?,
+                        )
+                    } else {
+                        None
+                    };
                     return Ok((Some(caller), caller_line));
                 }
                 index += 1;
@@ -3508,7 +3514,7 @@ fn native_return_event_inner(
     value: Term,
     exception: bool,
 ) -> Result<(), VmError> {
-    let Some(function) = crate::native_function_at(function_pc) else {
+    let Some(function) = crate::beam_ranges::erts_find_function_from_pc(function_pc) else {
         return Ok(());
     };
     let pid = ctx.pid();
@@ -3526,17 +3532,9 @@ fn native_return_event_inner(
     };
     let mfa = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .tuple(&[
-            Term::atom(
-                global_atoms()
-                    .intern(function.module)
-                    .map_err(|_| VmError::Unsupported("trace module atom".into()))?,
-            ),
-            Term::atom(
-                global_atoms()
-                    .intern(function.function)
-                    .map_err(|_| VmError::Unsupported("trace function atom".into()))?,
-            ),
-            Term::small(i64::from(function.arity))
+            crate::native_hooks::from_raw(function.module),
+            crate::native_hooks::from_raw(function.function),
+            Term::small(function.arity as i64)
                 .ok_or_else(|| VmError::Unsupported("trace arity".into()))?,
         ])
         .map_err(|error| VmError::Unsupported(format!("trace MFA: {error:?}")))?;
@@ -3629,12 +3627,9 @@ fn return_to_target(process: &Process, start: usize) -> Option<(String, String, 
         }
         let raw = process.heap.stack_get(index)?.tagged_word() as usize;
         // The exit bridge stands for the caller's continuation beneath it.
-        if let Some(function) = crate::native_function_at(raw) {
-            return Some((
-                function.module.to_owned(),
-                function.function.to_owned(),
-                function.arity,
-            ));
+        if let Some(mfa) = crate::beam_ranges::erts_find_function_from_pc(raw) {
+            let (module, function, arity) = crate::native_bridge::mfa_names(mfa);
+            return Some((module.to_owned(), function.to_owned(), arity as u8));
         }
         index += 1;
     }
@@ -4400,10 +4395,10 @@ pub(crate) fn running_mfa(process: &mut Process, subject: Pid) -> Result<Option<
     if current.is_null() {
         // `if (!p->current) p->current = erts_find_function_from_pc(p->i)`
         if let Some(mfa) =
-            crate::native_bridge::erts_find_function_from_pc(process.heap.abi.i as usize)
+            crate::beam_ranges::erts_find_function_from_pc(process.heap.abi.i as usize)
         {
-            process.heap.abi.current = mfa.cast();
-            current = mfa;
+            current = std::ptr::from_ref(mfa);
+            process.heap.abi.current = current.cast();
         }
     }
     if current.is_null() {

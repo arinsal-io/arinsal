@@ -2,6 +2,9 @@
 
 #![deny(unsafe_code)]
 
+#[cfg(test)]
+use arinsal_term_test_symbols as _;
+
 mod codec;
 pub mod gens;
 #[cfg(target_os = "linux")]
@@ -11,8 +14,6 @@ pub mod reference;
 pub mod suites;
 
 use arinsal_etf::OwnedTerm;
-use num_bigint::BigInt;
-use num_traits::FromPrimitive;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -737,7 +738,7 @@ fn cmp_term(a: &OwnedTerm, b: &OwnedTerm, mode: CompareMode, path: &str) -> Resu
         (OwnedTerm::Int(x), OwnedTerm::Int(y)) if x == y => Ok(()),
         (OwnedTerm::BigInt(x), OwnedTerm::BigInt(y)) if x == y => Ok(()),
         (OwnedTerm::Int(x), OwnedTerm::BigInt(y)) | (OwnedTerm::BigInt(y), OwnedTerm::Int(x))
-            if &BigInt::from(*x) == y =>
+            if arinsal_etf::BigInt::from(*x) == *y =>
         {
             Ok(())
         }
@@ -748,13 +749,14 @@ fn cmp_term(a: &OwnedTerm, b: &OwnedTerm, mode: CompareMode, path: &str) -> Resu
         }
         (OwnedTerm::Int(x), OwnedTerm::Float(y)) | (OwnedTerm::Float(y), OwnedTerm::Int(x))
             if matches!(mode, CompareMode::Equal)
-                && float_integer(*y).as_ref() == Some(&BigInt::from(*x)) =>
+                && float_integer(*y).as_ref() == Some(&arinsal_etf::BigInt::from(*x)) =>
         {
             Ok(())
         }
         (OwnedTerm::BigInt(x), OwnedTerm::Float(y))
         | (OwnedTerm::Float(y), OwnedTerm::BigInt(x))
-            if matches!(mode, CompareMode::Equal) && float_integer(*y).as_ref() == Some(x) =>
+            if matches!(mode, CompareMode::Equal)
+                && float_integer(*y).is_some_and(|integer| &integer == x) =>
         {
             Ok(())
         }
@@ -806,11 +808,19 @@ fn cmp_term(a: &OwnedTerm, b: &OwnedTerm, mode: CompareMode, path: &str) -> Resu
         _ => term_mismatch(path, a, b),
     }
 }
-fn float_integer(value: f64) -> Option<BigInt> {
+// Port of erts/emulator/beam/big.c (double_to_big), OTP-29.1.1.
+fn float_integer(value: f64) -> Option<arinsal_etf::BigInt> {
     if !value.is_finite() || value.fract() != 0.0 {
         return None;
     }
-    BigInt::from_f64(value)
+    let mut heap = arinsal_term::VecHeap::new();
+    let integer = arinsal_arith::big::from_double(value, &mut heap).ok()?;
+    if let Some(small) = integer.as_small() {
+        return Some(arinsal_etf::BigInt::from(small));
+    }
+    arinsal_term::raw::with_bignum_digits(integer, |digits, negative| {
+        arinsal_etf::BigInt::from_digits(digits.to_vec(), negative)
+    })
 }
 fn cmp_seq(
     xs: &[OwnedTerm],
@@ -853,6 +863,17 @@ macro_rules! difftest {
 #[cfg(test)]
 mod internal_tests {
     use super::*;
+
+    #[test]
+    fn integral_floats_use_erts_digit_magnitudes() {
+        for value in [1.0, -1.0, (1_u64 << 52) as f64, 2_f64.powi(100), f64::MAX] {
+            let integer = float_integer(value).unwrap();
+            assert_eq!(integer.to_string(), format!("{value:.0}"));
+        }
+        assert_eq!(float_integer(-0.0), Some(arinsal_etf::BigInt::from(0_i64)));
+        assert_eq!(float_integer(0.5), None);
+    }
+
     #[test]
     fn restarts_after_reference_process_exits() {
         let erl = RefErl::start().unwrap();

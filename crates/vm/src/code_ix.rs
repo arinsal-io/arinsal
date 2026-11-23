@@ -13,7 +13,7 @@
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
-mod raw;
+pub(crate) mod raw;
 use raw::{CodeRanges, RawSlot, RetireOp};
 pub(crate) use raw::{later_data, magic_from_later_data, magic_payload as raw_magic_payload};
 
@@ -286,7 +286,7 @@ impl CodeIndexes {
     // Port of erts/emulator/beam/beam_ranges.c:307-327 and code_ix.c:51-79, OTP-29.1.1.
     pub(crate) fn with_active_code<R>(
         &self,
-        read: impl FnOnce(&[crate::native_bridge::ModuleRange], &CodeTables) -> R,
+        read: impl FnOnce(&[crate::beam_ranges::Range], &CodeTables) -> R,
     ) -> R {
         let index = self.active();
         self.ranges[index].read(|ranges| {
@@ -301,7 +301,7 @@ impl CodeIndexes {
     #[inline(always)]
     pub(crate) fn with_active_code_ranges<R>(
         &self,
-        read: impl FnOnce(&[crate::native_bridge::ModuleRange], &AtomicUsize) -> R,
+        read: impl FnOnce(&[crate::beam_ranges::Range], &AtomicUsize) -> R,
     ) -> R {
         let index = self.active();
         self.ranges[index]
@@ -348,7 +348,7 @@ impl CodeIndexes {
                     });
                 }
                 ranges.retain(|range| range.end() > range.start());
-                ranges.sort_unstable_by_key(crate::native_bridge::ModuleRange::start);
+                ranges.sort_unstable_by_key(crate::beam_ranges::Range::start);
                 ranges.len() / 2
             })
         });
@@ -357,7 +357,7 @@ impl CodeIndexes {
 
     /// Adds a compiled module range to the index being staged by the code loader.
     // Port of erts/emulator/beam/beam_ranges.c:194-219 (erts_update_ranges), OTP-29.1.1.
-    pub(crate) fn add_staging_code_range(&self, range: crate::native_bridge::ModuleRange) {
+    pub(crate) fn add_staging_code_range(&self, range: crate::beam_ranges::Range) {
         self.seize(true);
         let index = self.staging();
         self.ranges[index].read(|ranges| ranges.with_staging_mut(|entries| entries.push(range)));
@@ -372,7 +372,7 @@ impl CodeIndexes {
         self.ranges[active].read(|ranges| {
             ranges.with(|entries| {
                 if let Some(range) =
-                    crate::native_bridge::find_range_with(entries, start, &self.range_mid[active])
+                    crate::beam_ranges::find_range_with(entries, start, &self.range_mid[active])
                 {
                     range.retire();
                 }

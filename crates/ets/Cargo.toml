@@ -16,10 +16,9 @@ smallvec = { version = "1.15.1", features = ["const_generics"] }
 arinsal-alloc = { path = "../alloc" }
 arinsal-term.workspace = true
 arinsal-etf.workspace = true
+arinsal-arith.workspace = true
 arinsal-maps.workspace = true
 arinsal-sched.workspace = true
-num-bigint.workspace = true
-num-traits.workspace = true
 
 [dev-dependencies]
 arinsal-term-test-symbols = { path = "../term_test_symbols" }

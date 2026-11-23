@@ -11,6 +11,5 @@ pub(crate) fn erts_get_fun_mfa(entry: &FunEntry) -> Option<&'static ErtsCodeMfa>
     if address == arinsal_term::beam_unloaded_fun() {
         return None;
     }
-    let mfa = crate::native_bridge::erts_find_function_from_pc(address)?;
-    Some(crate::natives::raw::code_mfa(mfa as usize))
+    crate::beam_ranges::erts_find_function_from_pc(address)
 }

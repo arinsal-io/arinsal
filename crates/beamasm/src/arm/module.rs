@@ -115,6 +115,12 @@ pub struct FinalizedModule {
     pub catches: Vec<CatchSite>,
     /// Native code addresses associated with the nearest source line marker.
     pub line_table: Vec<ModuleLine>,
+    /// `stp->func_line`: the index in `line_table` of the first location of each function.
+    pub func_lines: Vec<usize>,
+    /// The distinct source files of `line_table`, in order of first use.
+    pub line_files: Vec<std::sync::Arc<str>>,
+    /// Byte offset of the module's `BeamCodeHeader` in `memory`; the code follows the head.
+    pub code_header: usize,
     /// Patch sites for per-function tracing breakpoints: label to entry word and skip branch.
     pub trace_breakpoints: IdMap<(usize, u32)>,
     /// Patch sites of line breakpoints: source line, offset of the `b next` word and its
@@ -329,6 +335,10 @@ pub struct BeamModuleAssembler {
     /// fall-through path is straight-line (erts `b.ls` / `b.ne` over a fragment).
     bs_cold: Vec<BsColdEmit>,
     line_table: Vec<ModuleLine>,
+    /// `func_line[function_number]`: `line_table.len()` when the function's `func_line` ran.
+    func_lines: Vec<usize>,
+    /// `num_functions` of the constructor: sizes the image's `BeamCodeHeader`.
+    function_count: usize,
     /// The file names of the line table, one `Arc` per distinct name.
     line_files: Vec<std::sync::Arc<str>>,
     /// The file of a location that names none: `<module>.erl`.
@@ -621,6 +631,8 @@ impl BeamModuleAssembler {
             entry_label: None,
             bs_cold: Vec::new(),
             line_table: Vec::new(),
+            func_lines: Vec::new(),
+            function_count: 0,
             line_files: Vec::new(),
             default_line_file: String::new(),
             last_error_offset: 0,
@@ -690,6 +702,21 @@ impl BeamModuleAssembler {
             file,
             line,
         });
+    }
+
+    /// The number of functions of the module, which sizes its `BeamCodeHeader`.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp (BeamModuleAssembler::
+    // BeamModuleAssembler(ga, mod, num_labels, num_functions, file)), OTP-29.1.1.
+    pub fn set_function_count(&mut self, function_count: usize) {
+        self.function_count = function_count;
+    }
+
+    /// `stp->func_line[stp->function_number] = stp->current_li`: the next location entry is the
+    /// first of the function whose `func_line` this is.
+    // Port of erts/emulator/beam/jit/asm_load.c:642-648 (op_func_line_I, op_empty_func_line),
+    // OTP-29.1.1.
+    pub fn record_func_line(&mut self) {
+        self.func_lines.push(self.line_table.len());
     }
 
     /// Sets the file name a line location without a name gets (`<module>.erl`).
@@ -2677,8 +2704,17 @@ impl BeamModuleAssembler {
         {
             chunk.copy_from_slice(&word.to_le_bytes());
         }
-        let mut memory = CodeMemory::new(total_bytes.max(4))?;
-        let offset = memory.alloc(total_bytes.max(4))?;
+        // The image starts with the module's `BeamCodeHeader` and line table, as erts' module
+        // assembler embeds them before the code (`Range.start` is the header).
+        let head = crate::common::beam_code::CodeHeaderLayout {
+            num_functions: self.function_count,
+            num_lines: self.line_table.len(),
+            num_names: self.line_files.len(),
+        }
+        .total();
+        let mut memory = CodeMemory::new(head + total_bytes.max(4))?;
+        let code_header = memory.alloc(head + total_bytes.max(4))?;
+        let offset = code_header + head;
         let code_base = memory.ptr_at(offset) as usize;
         for (site, label) in self.code_label_patches {
             let address = code_base + *labels.get(&label).expect("select label is bound");
@@ -2776,6 +2812,9 @@ impl BeamModuleAssembler {
             entry_offsets,
             lambda_entries,
             catches,
+            func_lines: std::mem::take(&mut self.func_lines),
+            line_files: std::mem::take(&mut self.line_files),
+            code_header,
             line_table: self
                 .line_table
                 .into_iter()

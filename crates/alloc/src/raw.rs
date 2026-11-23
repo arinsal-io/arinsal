@@ -55,6 +55,19 @@ impl NodeRef {
         Self { ptr: key }
     }
 
+    /// Whether the full word range of a node at `key` lies in `carrier` (debug checks).
+    pub(crate) fn lies_within(carrier: CarrierRef, key: usize) -> bool {
+        let start = carrier.start();
+        let size = carrier.load(start) & !7;
+        let (Some(end), Some(node_end)) = (
+            start.checked_add(size),
+            key.checked_add(NODE_WORDS * WORD_BYTES),
+        ) else {
+            return false;
+        };
+        key.is_multiple_of(WORD_BYTES) && key >= start && node_end <= end
+    }
+
     /// The address of the node.
     #[inline(always)]
     pub(crate) fn key(self) -> usize {

@@ -10,7 +10,14 @@ use similar_asserts::assert_eq;
 const MODULE: &str = "external_encode_trap_test";
 
 const SOURCE: &str = r#"-module(external_encode_trap_test).
--export([run/1]).
+-export([run/1, repeated_small/0]).
+repeated_small() -> {repeated_small_1(10000, 0), repeated_small_2(10000, 0)}.
+repeated_small_1(0, Acc) -> Acc;
+repeated_small_1(N, Acc) ->
+    repeated_small_1(N - 1, Acc + byte_size(term_to_binary(ok))).
+repeated_small_2(0, Acc) -> Acc;
+repeated_small_2(N, Acc) ->
+    repeated_small_2(N - 1, Acc + byte_size(term_to_binary(ok, []))).
 term(list) -> lists:seq(1, 1000000);
 term(floats) -> [float(N) || N <- lists:seq(1, 200000)];
 term(tuple) -> deep(100000, a);
@@ -91,4 +98,18 @@ fn term_to_binary_family_matches_otp_on_big_terms() {
         assert_eq!(expected_check, actual_check, "case {index}");
         assert_eq!(expected_size, actual_size, "case {index}");
     }
+}
+
+#[test]
+fn repeated_small_term_to_binary_matches_otp() {
+    let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
+    let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
+    reference.load(MODULE, &beam).unwrap();
+    let CallResult::Ok(expected) = reference.call(MODULE, "repeated_small", &[]) else {
+        panic!("OTP failed repeated small encodings");
+    };
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    let actual = vm.eval_scheduled(MODULE, "repeated_small", &[], 1).unwrap();
+    assert_eq!(actual.term, expected);
 }
