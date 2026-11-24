@@ -137,9 +137,9 @@ pub(crate) extern "C" fn await_exit_trap_0(c_p: *mut ProcessHeader, reg: *mut u6
     let result = crate::natives::bif::with_sched(process, reg, |_vm, process, ctx| {
         let mut reds = process.heap.abi.fcalls;
         let max_reds = reds;
-        let _ = process.handle_incoming(ctx, &mut reds, max_reds, true)?;
+        process.handle_incoming(ctx, &mut reds, max_reds, true);
         crate::process::bump_fcalls(process, reds);
-        Process::erts_bif_chk_exited(process, ctx.scheduler_data())?;
+        Process::erts_bif_chk_exited(process)?;
         crate::bif_traps::vbump_all_reds(process);
         Err(VmError::TrapExport(crate::ExportTrap::new(
             await_exit_trap_export(),
@@ -260,13 +260,13 @@ pub(crate) fn handle_cla(
     process: &mut Process,
     request: &mut arinsal_sched::LiteralAreaCopyRequest<Message>,
     limit: i32,
-) -> Result<HandleClaResult, VmError> {
+) -> HandleClaResult {
     let store = process.persistent_terms();
     let Some(area) = store.retired_area(request.area_id) else {
-        return Ok(HandleClaResult::Complete {
+        return HandleClaResult::Complete {
             result: Term::atom(arinsal_term::atoms::OK),
             cnt: 1,
-        });
+        };
     };
 
     let resumed_after_root_yield = request.yield_data.is_some();
@@ -275,7 +275,8 @@ pub(crate) fn handle_cla(
         // `handle_cla` first makes the messages before this signal self-contained.
         let work = process
             .inbox
-            .copy_literal_area_references(&mut process.heap, &area)?;
+            .copy_literal_area_references(&mut process.heap, &area)
+            .expect("a live literal-copy request has a valid message layout");
         cnt = cnt.saturating_add(
             (work.messages_scanned / 25)
                 .saturating_add(work.words_scanned / 128)
@@ -293,38 +294,38 @@ pub(crate) fn handle_cla(
     cnt = cnt.saturating_add(1);
     let reds = erts_check_copy_literals_gc_need_max_reds(process);
     if reds > crate::process::CONTEXT_REDS {
-        return Ok(HandleClaResult::Complete {
+        return HandleClaResult::Complete {
             result: Term::atom(arinsal_term::atoms::CHECK_GC),
             cnt,
-        });
+        };
     }
     if !resumed_after_root_yield && cnt.saturating_add(reds.saturating_mul(4)) > limit {
         request
             .yield_data
             .get_or_insert_with(|| Box::new(arinsal_sched::YieldAdjMsgQ::default()));
-        return Ok(HandleClaResult::Yield { cnt });
+        return HandleClaResult::Yield { cnt };
     }
 
     // `erts_check_copy_literals_gc_need` defers its scan while GC is disabled.
     if !process.heap.gc_enabled() {
-        return Ok(HandleClaResult::Complete {
+        return HandleClaResult::Complete {
             result: Term::atom(arinsal_term::atoms::NEED_GC),
             cnt: cnt.saturating_add(crate::process::CONTEXT_REDS * 4),
-        });
+        };
     }
 
     let (has_roots, scan_reds) = check_copy_literal_area_gc_need(process, &area);
     if has_roots {
-        Ok(HandleClaResult::Complete {
+        HandleClaResult::Complete {
             result: Term::atom(arinsal_term::atoms::NEED_GC),
             cnt: cnt.saturating_add(scan_reds.saturating_mul(4)),
-        })
+        }
     } else {
         store.acknowledge_copied(request.area_id, 0);
-        Ok(HandleClaResult::Complete {
+        HandleClaResult::Complete {
             result: Term::atom(arinsal_term::atoms::OK),
             cnt: cnt.saturating_add(scan_reds.saturating_mul(4)),
-        })
+        }
     }
 }
 
@@ -340,7 +341,7 @@ pub(crate) fn copy_literal_area(
 ) -> Result<(), VmError> {
     let store = process.persistent_terms();
     let Some(area) = store.retired_area(area_id) else {
-        reply_literal_area_copy(ctx, request, requester, Term::atom(arinsal_term::atoms::OK))?;
+        reply_literal_area_copy(ctx, request, requester, Term::atom(arinsal_term::atoms::OK));
         return Ok(());
     };
 
@@ -361,7 +362,7 @@ pub(crate) fn copy_literal_area(
     } else {
         store.acknowledge_copied(area_id, 0);
     }
-    reply_literal_area_copy(ctx, request, requester, Term::atom(arinsal_term::atoms::OK))?;
+    reply_literal_area_copy(ctx, request, requester, Term::atom(arinsal_term::atoms::OK));
     Ok(())
 }
 
@@ -481,7 +482,8 @@ pub(crate) fn reply_exiting_literal_area(
     request: Message,
     requester: arinsal_sched::Pid,
 ) -> Result<(), VmError> {
-    reply_literal_area_copy(ctx, request, requester, Term::atom(arinsal_term::atoms::OK))
+    reply_literal_area_copy(ctx, request, requester, Term::atom(arinsal_term::atoms::OK));
+    Ok(())
 }
 
 /// Complete a request when the target exited before the scheduler accepted its signal.
@@ -496,7 +498,8 @@ pub(crate) fn reply_failed_literal_area_request(
     // (erts_proc_sig_send_cla_request), OTP-29.1.1: the reply goes back to the requester.
     let request = Message::literal_copy_request(area, how, target)?;
     let requester = ctx.pid();
-    reply_literal_area_copy(ctx, request, requester, Term::atom(arinsal_term::atoms::OK))
+    reply_literal_area_copy(ctx, request, requester, Term::atom(arinsal_term::atoms::OK));
+    Ok(())
 }
 
 pub(crate) fn reply_literal_area_copy(
@@ -504,13 +507,11 @@ pub(crate) fn reply_literal_area_copy(
     request: Message,
     requester: arinsal_sched::Pid,
     result: Term,
-) -> Result<(), VmError> {
+) {
     // A reply to an exited requester is dropped, like any message to a dead process.
-    match ctx.send(requester, request.literal_copy_reply(result)?) {
-        Ok(()) | Err(arinsal_sched::Error::NoProcess) => Ok(()),
-        Err(error) => Err(VmError::Unsupported(format!(
-            "literal-copy response: {error}"
-        ))),
+    match ctx.send(requester, request.literal_copy_reply(result)) {
+        Ok(()) | Err(arinsal_sched::Error::NoProcess) => {}
+        Err(error) => panic!("literal-copy reply has no send error except NoProcess: {error}"),
     }
 }
 

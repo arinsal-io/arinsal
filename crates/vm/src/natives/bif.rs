@@ -1785,7 +1785,7 @@ fn send_exit_signal_bif(
             // Port of erts/emulator/beam/bif.c:1763-1771: fetch the self-signal before trapping
             // to the hidden erts_internal:await_exit/0 export.
             return with_sched(process, reg, |_vm, process, ctx| {
-                process.fetch_signals(ctx)?;
+                process.fetch_signals(ctx);
                 Err(VmError::TrapExport(crate::ExportTrap::new(
                     crate::natives::sys::await_exit_trap_export(),
                     Vec::new(),
@@ -2666,7 +2666,7 @@ pub(crate) extern "C" fn raise_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
         }
         _ => return crate::native_hooks::raw(Term::atom(atoms::BADARG)),
     } & !EXF_SAVETRACE;
-    if crate::stacktrace::raise_3_store(process, reason, stacktrace).is_none() {
+    if crate::raw::stacktrace::raise_3_store(&mut process.heap, reason, stacktrace).is_none() {
         return crate::native_hooks::raw(Term::atom(atoms::BADARG));
     }
     process.heap.abi.exc.freason = reason;

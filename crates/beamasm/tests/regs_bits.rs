@@ -1,6 +1,8 @@
 #![cfg(target_arch = "aarch64")]
 use arinsal_term_test_symbols as _;
 
+mod common;
+
 use arinsal_a64::enc::Gpr;
 use arinsal_beamasm::{
     ExitReason, ProcessHeader, SchedulerRegisters, enter_native,
@@ -17,12 +19,13 @@ extern "C" fn unreachable_gc() {
 
 /// An assembler with the process-wide fragments (`ga`), built once as the VM builds them.
 fn new_asm() -> BeamModuleAssembler {
-    use arinsal_beamasm::yield_frag::YieldFragments;
-    static FRAGMENTS: std::sync::OnceLock<YieldFragments> = std::sync::OnceLock::new();
-    let fragments = FRAGMENTS
-        .get_or_init(|| YieldFragments::new(unreachable_gc as *const () as usize, 0).unwrap());
+    use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
+    static GLOBAL: std::sync::OnceLock<BeamGlobalAssembler> = std::sync::OnceLock::new();
+    let ga = GLOBAL.get_or_init(|| {
+        common::global_assembler(0, unreachable_gc as *const () as usize, Default::default())
+    });
     let mut asm = BeamModuleAssembler::new();
-    asm.set_yield_fragments(fragments.entries());
+    asm.set_yield_fragments(ga.yield_entries());
     asm
 }
 

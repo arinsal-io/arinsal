@@ -171,7 +171,16 @@ scenario(37) ->
     stop(P), R;
 scenario(38) ->
     P = spawn(fun() -> process_flag(save_calls, 5), idle_loop() end), wait_waiting(P),
-    R = process_info(P, last_calls), stop(P), R.
+    R = process_info(P, last_calls), stop(P), R;
+scenario(39) ->
+    put(spill_key, value),
+    Items = [{dictionary, spill_key}] ++ lists:duplicate(45, status) ++ [{dictionary, missing_key}],
+    Result = process_info(self(), Items),
+    {{dictionary, spill_key}, value} = hd(Result),
+    {{dictionary, missing_key}, undefined} = lists:last(Result),
+    47 = length(Result),
+    erase(spill_key),
+    true.
 
 idle() -> spawn(fun idle_loop/0).
 idle_loop() -> receive stop -> ok end.
@@ -236,6 +245,12 @@ fn process_info_remote_items_match_otp_29() {
 fn process_info_self_items_match_otp_29() {
     let scenarios: Vec<i64> = (0..=21).collect();
     let mismatches = run_scenarios(&scenarios);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn process_info_setup_spill_matches_otp_29() {
+    let mismatches = run_scenarios(&[39]);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 

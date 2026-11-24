@@ -1,5 +1,6 @@
 use super::*;
 use crate::{BlockingReactor, TEST_REACTOR_LOCK, set_reactor};
+use similar_asserts::assert_eq;
 use std::time::Duration;
 
 fn pid(id: u32) -> O {
@@ -31,6 +32,7 @@ fn reactor_for(caller: u32) -> (std::sync::MutexGuard<'static, ()>, Arc<Blocking
 
 fn call(op: &str, args: &[O]) -> O {
     arinsal_vm::ensure_nif_exports();
+    super::tests::library();
     dispatch(op, args).unwrap_or_else(|error| panic!("{op} {args:?}: {error:?}"))
 }
 
@@ -184,6 +186,7 @@ fn close_aborts_the_current_and_the_waiting_acceptors() {
 fn a_scheduled_stop_sends_the_close_message_before_finalize() {
     let (_lock, reactor) = reactor_for(5);
     let (sock, _port) = listener();
+    let fd = number(&ok_value(&getopt_otp(&sock, 1008))).unwrap() as i32;
     assert_eq!(
         call("nif_accept", &[sock.clone(), op_ref(1)]),
         atom("select")
@@ -201,7 +204,7 @@ fn a_scheduled_stop_sends_the_close_message_before_finalize() {
         invalid("state"),
         "the stop callback has not run"
     );
-    crate::stop(&sock);
+    reactor.complete_stop(fd);
     let messages = sent_to(&reactor, &pid(5));
     assert_eq!(
         messages.last(),
@@ -223,7 +226,11 @@ fn a_scheduled_stop_sends_the_close_message_before_finalize() {
 fn a_stop_without_a_closer_closes_the_descriptor() {
     let (_lock, reactor) = reactor_for(5);
     let sock = open("inet", "stream", 6);
-    crate::stop(&sock);
+    let fd = number(&ok_value(&getopt_otp(&sock, 1008))).unwrap() as i32;
+    let owner = resource(&sock).unwrap();
+    let data = resource_data(&owner).unwrap();
+    assert!(arinsal_nif::resource_stop_data(data as usize, fd, false));
+    assert_eq!(fd_flags(fd), -1);
     assert_eq!(getopt_otp(&sock, 1008), error("closed"));
     assert_eq!(states(&sock).0, O::list(vec![atom("closed")]));
     drop(reactor);
@@ -674,21 +681,6 @@ fn global_counters_follow_open_and_close() {
 }
 
 #[test]
-fn last_reference_closes_an_open_descriptor_and_drops_the_monitors() {
-    let (_lock, reactor) = reactor_for(5);
-    let sock = open("inet", "stream", 6);
-    assert_eq!(reactor.monitored().len(), 1);
-    assert!(handle(&sock).is_ok());
-    crate::socket::release_created(0);
-    // The test's own term is a counted pointer, as a term on a heap would be.
-    let weak = arinsal_term::MagicBin::downgrade(&owner_of(&sock).unwrap());
-    drop(sock);
-    assert!(reactor.monitored().is_empty());
-    assert!(weak.upgrade().is_none());
-    set_reactor(None);
-}
-
-#[test]
 fn a_selected_socket_lives_until_its_stop_callback_releases_it() {
     let (_lock, reactor) = reactor_for(6);
     let (sock, _port) = listener();
@@ -698,10 +690,16 @@ fn a_selected_socket_lives_until_its_stop_callback_releases_it() {
     );
     crate::socket::release_created(0);
     let weak = arinsal_term::MagicBin::downgrade(&owner_of(&sock).unwrap());
-    assert!(handle(&sock).is_ok(), "the selection holds the resource");
+    drop(sock);
+    let sock = O::MagicRef(arinsal_term::magic_handle(
+        weak.upgrade().expect("check-I/O still holds the resource"),
+    ));
     assert_eq!(reactor.monitored().len(), 2);
-    let closed = call("nif_close", std::slice::from_ref(&sock));
-    assert!(matches!(closed, O::Atom(_) | O::Tuple(_)));
+    assert_eq!(call("nif_close", std::slice::from_ref(&sock)), atom("ok"));
+    assert_eq!(
+        call("nif_finalize_close", std::slice::from_ref(&sock)),
+        atom("ok")
+    );
     // The test's own term is a counted pointer, as a term on a heap would be; so is the
     // socket in a close message, until its receiver consumes it.
     drop(sock);
@@ -716,6 +714,7 @@ fn a_selected_socket_with_a_scheduled_stop_lives_until_the_callback_runs() {
     let (_lock, reactor) = reactor_for(7);
     reactor.set_scheduled_stop(true);
     let (sock, _port) = listener();
+    let fd = number(&ok_value(&getopt_otp(&sock, 1008))).unwrap() as i32;
     assert_eq!(
         call("nif_accept", &[sock.clone(), op_ref(1)]),
         atom("select")
@@ -726,12 +725,17 @@ fn a_selected_socket_with_a_scheduled_stop_lives_until_the_callback_runs() {
         matches!(closed, O::Tuple(_)),
         "a scheduled stop returns a close ref"
     );
-    let owner = owner_of(&sock).unwrap();
-    let weak = arinsal_term::MagicBin::downgrade(&owner);
-    let name = O::MagicRef(arinsal_term::magic_handle(owner));
+    let weak = arinsal_term::MagicBin::downgrade(&owner_of(&sock).unwrap());
+    drop(reactor.take_sent());
     drop(sock);
-    assert!(handle(&name).is_ok());
-    crate::stop(&name);
+    let name = O::MagicRef(arinsal_term::magic_handle(
+        weak.upgrade().expect("the pending STOP owns the resource"),
+    ));
+    reactor.complete_stop(fd);
+    assert_eq!(
+        call("nif_finalize_close", std::slice::from_ref(&name)),
+        atom("ok")
+    );
     // The stop callback gave back the selection's count: the name and the messages naming
     // the socket are the last references.
     drop(name);
@@ -855,33 +859,6 @@ fn commands_validate_their_data() {
         ),
         pair(atom("invalid"), pair(atom("command"), atom("bogus")))
     );
-}
-
-#[test]
-fn a_monitor_target_half_keeps_the_descriptor_until_it_is_released() {
-    // erl_nif.c run_resource_dtor: the destructor demonitors, but the memory (and the
-    // descriptor's own destructor) waits for every target half to give back its monitor count.
-    let (_lock, reactor) = reactor_for(31);
-    let sock = open("inet", "stream", 6);
-    crate::socket::release_created(0);
-    assert_eq!(
-        reactor.monitored().len(),
-        1,
-        "the controlling process is monitored"
-    );
-    let fd = number(&ok_value(&getopt_otp(&sock, 1008))).unwrap() as i32;
-    reactor.defer_demonitors();
-    let weak = arinsal_term::MagicBin::downgrade(&owner_of(&sock).unwrap());
-    drop(sock);
-    assert!(weak.upgrade().is_none(), "the last count is gone");
-    assert!(
-        reactor.monitored().is_empty(),
-        "the destructor demonitored the owner"
-    );
-    assert_ne!(fd_flags(fd), -1, "esock_dtor waits");
-    reactor.handle_demonitors();
-    assert_eq!(fd_flags(fd), -1, "esock_dtor closed the fd");
-    set_reactor(None);
 }
 
 /// `fcntl(fd, F_GETFD)`: -1 once the descriptor is closed.

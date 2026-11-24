@@ -69,6 +69,7 @@ version = "0.0.1"
 dependencies = [
  "arinsal-a64",
  "arinsal-beam",
+ "arinsal-beamasm",
  "arinsal-beamops",
  "arinsal-term",
  "arinsal-term-test-symbols",
@@ -146,6 +147,7 @@ version = "0.0.1"
 dependencies = [
  "arinsal-arith",
  "arinsal-etf",
+ "arinsal-sched",
  "arinsal-term",
  "arinsal-term-test-symbols",
  "libc",
@@ -248,6 +250,8 @@ name = "arinsal-nif"
 version = "0.0.1"
 dependencies = [
  "arinsal-alloc",
+ "arinsal-difftest",
+ "arinsal-drv",
  "arinsal-etf",
  "arinsal-external",
  "arinsal-maps",
@@ -324,6 +328,7 @@ dependencies = [
 name = "arinsal-nif-tty"
 version = "0.0.1"
 dependencies = [
+ "arinsal-difftest",
  "arinsal-etf",
  "arinsal-nif",
  "arinsal-term",
@@ -455,6 +460,7 @@ dependencies = [
  "arinsal-sched",
  "arinsal-spec",
  "arinsal-term",
+ "arinsal-term-test-symbols",
  "arinsal-zlib-sys",
  "flate2",
  "libc",

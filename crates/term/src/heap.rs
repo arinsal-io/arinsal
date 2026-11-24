@@ -2141,8 +2141,8 @@ const INVALID_HFRAG: usize = crate::raw::heap_frag::INVALID_HFRAG_PTR;
 
 /// HAlloc space validated for a fixed heap object plus words reserved for following stores.
 pub struct HAllocReservation<'a> {
-    heap: &'a mut ProcessHeap,
-    used_words: usize,
+    pub(crate) heap: &'a mut ProcessHeap,
+    pub(crate) used_words: usize,
 }
 
 impl<'a> HAllocReservation<'a> {
@@ -2167,8 +2167,6 @@ impl<'a> HAllocReservation<'a> {
 pub enum StackWord {
     /// A tagged Erlang term.
     Term(Term),
-    /// A return address into registered native code.
-    ReturnAddr(usize),
     /// A frame pointer into the live Erlang stack.
     FramePtr(usize),
 }
@@ -3345,18 +3343,13 @@ impl ProcessHeap {
     }
 
     /// Adopt the data of a received message, wherever it was allocated.
-    pub fn adopt_message_heap(
-        &mut self,
-        data: crate::message::MessageHeap,
-    ) -> Result<(), AdoptError> {
+    pub fn adopt_message_heap(&mut self, data: crate::message::MessageHeap) {
         match data {
             crate::message::MessageHeap::Heap(heap) => {
                 self.adopt_message_heap_block(heap);
-                Ok(())
             }
             crate::message::MessageHeap::Node(fragment) => {
                 self.adopt_message_node(fragment);
-                Ok(())
             }
         }
     }
@@ -4537,6 +4530,42 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         store(start.wrapping_add(1), first.bits());
         store(start.wrapping_add(2), second.bits());
         store(start.wrapping_add(3), third.bits());
+        Term::from_ptr(start, 2)
+    }
+
+    /// Build a 4-tuple with the fixed `HAlloc(5)` layout of `TUPLE4`.
+    ///
+    /// Port of `TUPLE4` in erts/emulator/beam/erl_term.h, OTP-29.1.1.
+    #[inline(always)]
+    pub fn tuple4(&mut self, first: Term, second: Term, third: Term, fourth: Term) -> Term {
+        let start = self.words(5);
+        store(start, (4 << 6) | ARITY);
+        store(start.wrapping_add(1), first.bits());
+        store(start.wrapping_add(2), second.bits());
+        store(start.wrapping_add(3), third.bits());
+        store(start.wrapping_add(4), fourth.bits());
+        Term::from_ptr(start, 2)
+    }
+
+    /// Build a 5-tuple with the fixed `HAlloc(6)` layout of `TUPLE5`.
+    ///
+    /// Port of `TUPLE5` in erts/emulator/beam/erl_term.h, OTP-29.1.1.
+    #[inline(always)]
+    pub fn tuple5(
+        &mut self,
+        first: Term,
+        second: Term,
+        third: Term,
+        fourth: Term,
+        fifth: Term,
+    ) -> Term {
+        let start = self.words(6);
+        store(start, (5 << 6) | ARITY);
+        store(start.wrapping_add(1), first.bits());
+        store(start.wrapping_add(2), second.bits());
+        store(start.wrapping_add(3), third.bits());
+        store(start.wrapping_add(4), fourth.bits());
+        store(start.wrapping_add(5), fifth.bits());
         Term::from_ptr(start, 2)
     }
 

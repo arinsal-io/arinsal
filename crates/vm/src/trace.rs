@@ -28,6 +28,9 @@ pub(crate) const MONOTONIC_TIMESTAMP: u64 = 4;
 pub(crate) const CALL: u64 = 1 << 10;
 pub(crate) const ARITY: u64 = 1 << 15;
 pub(crate) const RETURN_TO: u64 = 1 << 16;
+/// Temporary mark on a tracer ref whose return_to frame is being unwound.
+// Port of erts/emulator/beam/erl_process.h:1771 (F_TRACE_RETURN_TO_MARK), OTP-29.1.1.
+pub(crate) const RETURN_TO_MARK: u64 = 1 << 25;
 
 pub(crate) const SILENT: u64 = 1 << 17;
 pub(crate) const FIRST_LINK: u64 = 1 << 9;
@@ -199,7 +202,7 @@ fn return_trace_mfa_term(function_pc: usize) -> Term {
 }
 
 /// The function entry that follows the `ErtsCodeMFA` stored as a CP in a return_trace frame.
-fn function_pc_from_mfa_word(word: Term) -> usize {
+pub(crate) fn function_pc_from_mfa_word(word: Term) -> usize {
     (word.tagged_word() as usize).wrapping_add(core::mem::size_of::<arinsal_term::ErtsCodeMfa>())
 }
 
@@ -234,12 +237,7 @@ fn session_id_from_frame_id(process: &Process, id: u64) -> Option<u64> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TraceFrame {
     /// A return_trace or exception_trace frame of the traced function at `function_pc`.
-    Return {
-        exception: bool,
-        function_pc: usize,
-        tracer: Term,
-        session: Term,
-    },
+    Return { function_pc: usize },
     /// A return_to frame.
     ReturnTo { session: Term },
     /// A call time/memory frame.
@@ -257,12 +255,9 @@ pub(crate) fn trace_frame_at(
     let data = |offset: usize| heap.stack_get(index + 1 + offset).unwrap_or(Term::NIL);
     let frame = match kind {
         TraceFrameKind::ReturnTrace | TraceFrameKind::ExceptionTrace => TraceFrame::Return {
-            exception: kind == TraceFrameKind::ExceptionTrace,
             // erts `make_cp(&info->mfa.module)`: the MFA sits immediately before the function
             // entry (`ErtsCodeInfo` ends with `mfa`).
             function_pc: function_pc_from_mfa_word(data(0)),
-            tracer: data(1),
-            session: data(2),
         },
         TraceFrameKind::ReturnToTrace => TraceFrame::ReturnTo { session: data(0) },
         TraceFrameKind::CallTraceReturn => TraceFrame::CallAcc,
@@ -1156,9 +1151,9 @@ pub(crate) fn handle_trace_clean_rpc(
     _arg: Option<Box<dyn std::any::Any + Send>>,
     _reds: Option<&mut i32>,
     _heap: Option<&mut Option<arinsal_term::message::MessageHeapBlock>>,
-) -> Result<Term, VmError> {
+) -> Term {
     let Some(runtime) = process.runtime else {
-        return Ok(Term::NIL);
+        return Term::NIL;
     };
     runtime.trace_cleaner_lists.walk_do(|current| {
         ctx.erts_change_tracee(F_SENSITIVE, |refs| {
@@ -1172,7 +1167,7 @@ pub(crate) fn handle_trace_clean_rpc(
             Message::from_heap_block(pid, arinsal_term::message::MessageHeapBlock::with_words(0));
         crate::erl_trace::send_sys_msg_proc(ctx.pid(), cleaner, message);
     }
-    Ok(Term::NIL)
+    Term::NIL
 }
 
 /// Delete clearing-session refs from one port. Ports are handled synchronously by the cleaner.
@@ -2550,7 +2545,7 @@ fn call_event_scope(
             && let Some(meta) = hit.meta_tracer.as_ref()
             // Port of erts/emulator/beam/erl_trace.c:1211-1240 (erts_call_trace, meta branch),
             // OTP-29.1.1: `remove` clears the meta tracer of the breakpoint.
-            && module_call_enabled(process, ctx, &meta.tracer(), pid).unwrap_or_else(|| {
+            && module_call_enabled(process, &meta.tracer(), pid).unwrap_or_else(|| {
                 meta.clear();
                 false
             })
@@ -2669,7 +2664,7 @@ fn session_call_enabled(
     let Some(tracer) = tracer else {
         return false;
     };
-    match module_call_enabled(process, ctx, &tracer, pid) {
+    match module_call_enabled(process, &tracer, pid) {
         Some(enabled) => enabled,
         None => {
             // The tracee is the current process, so the tracer is removed right away.
@@ -2682,12 +2677,7 @@ fn session_call_enabled(
 /// `Some(enabled)` for the call event of `pid`, or `None` when a tracer module answers
 /// `trace_status` with `remove` (or no longer has its NIFs).
 // Port of erts/emulator/beam/erl_trace.c:3270-3303 (call_enabled_tracer), OTP-29.1.1.
-fn module_call_enabled(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    tracer: &Tracer,
-    pid: Pid,
-) -> Option<bool> {
+fn module_call_enabled(process: &mut Process, tracer: &Tracer, pid: Pid) -> Option<bool> {
     let Tracer::Module { module, state, .. } = tracer else {
         return Some(true);
     };
@@ -2700,7 +2690,6 @@ fn module_call_enabled(
     ) else {
         return Some(false);
     };
-    crate::natives::nif::refresh_hub(process, ctx);
     let status = crate::natives::nif::invoke_tracer(
         process,
         module,
@@ -2726,9 +2715,12 @@ pub(crate) fn is_initial_call(process: &Process, module: &str, function: &str, a
     // Port of erts/emulator/beam/beam_bp.c:1107-1111 (erts_call_trace memory accounting:
     // `c_p->u.initial` equals the breakpoint's MFA), OTP-29.1.1.
     let names = arinsal_term::global_atoms();
-    process.initial_mfa.is_some_and(|(m, f, a)| {
-        a == arity && names.text(m) == Some(module) && names.text(f) == Some(function)
-    })
+    let (Some(module), Some(function)) = (names.get(module), names.get(function)) else {
+        return false;
+    };
+    process.initial.arity == usize::from(arity)
+        && process.initial.module == Term::atom(module).tagged_word()
+        && process.initial.function == Term::atom(function).tagged_word()
 }
 
 /// The call event of a meta trace: fixed `call` and `timestamp` flags.
@@ -2825,7 +2817,6 @@ fn emit_meta_tracer(
             .ok() else {
                 return;
             };
-            crate::natives::nif::refresh_hub(process, ctx);
             let status = crate::natives::nif::invoke_tracer(
                 process,
                 module,
@@ -3083,8 +3074,12 @@ fn caller_info(
                 return Ok((None, None));
             };
             let raw_address = word.tagged_word() as usize;
-            let native =
-                crate::beam_ranges::erts_lookup_function_info(raw_address.saturating_sub(1), true);
+            let mut native = std::mem::MaybeUninit::uninit();
+            let native = crate::beam_ranges::erts_lookup_function_info(
+                &mut native,
+                raw_address.saturating_sub(1),
+                true,
+            );
             if native.present() {
                 let code_mfa = native.mfa();
                 if crate::native_hooks::from_raw(code_mfa.module)
@@ -3110,10 +3105,11 @@ fn caller_info(
                     let caller = TermBuilder::new(&mut heap)
                         .tuple(&mfa)
                         .map_err(|error| VmError::Unsupported(format!("caller MFA: {error:?}")))?;
-                    let caller_line = if native.loc != crate::beam_ranges::LINE_INVALID_LOCATION {
+                    let caller_line = if native.loc() != crate::beam_ranges::LINE_INVALID_LOCATION {
                         let file = native.file();
-                        let line = Term::small(i64::from(crate::beam_ranges::loc_line(native.loc)))
-                            .ok_or_else(|| VmError::Unsupported("caller line".into()))?;
+                        let line =
+                            Term::small(i64::from(crate::beam_ranges::loc_line(native.loc())))
+                                .ok_or_else(|| VmError::Unsupported("caller line".into()))?;
                         let source =
                             TermBuilder::new(&mut heap)
                                 .tuple(&[file, line])
@@ -3570,33 +3566,6 @@ fn native_return_event_inner(
     Ok(())
 }
 
-/// The catching function gets the `return_to` event of every session that had a return_to
-/// frame on the unwound stack.
-// Port of erts/emulator/beam/beam_common.c:585-700 (next_catch, have_return_to_trace),
-// OTP-29.1.1.
-pub(crate) fn unwound_return_to(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    sessions: &[u64],
-    target: Option<(String, String, u8)>,
-) -> Result<(), VmError> {
-    let pid = ctx.pid();
-    let mut done = Vec::new();
-    for session in sessions {
-        if done.contains(session) {
-            continue;
-        }
-        done.push(*session);
-        let flags = active_session_flags(process, *session, pid);
-        if flags & RETURN_TO == 0 || flags & SILENT != 0 {
-            continue;
-        }
-        emit_return_to(vm, process, ctx, *session, target.clone())?;
-    }
-    Ok(())
-}
-
 /// Emits the `return_to` event of a return_to frame for `target`, the function the return
 /// continues in.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp (beam_jit_return_to_trace), OTP-29.1.1.
@@ -3612,6 +3581,92 @@ pub(crate) fn native_return_to_event(
         return Ok(());
     }
     emit_return_to(vm, process, ctx, session, target)
+}
+
+/// Mark the live tracer reference named by a return_to frame's weak id.
+// Port of erts/emulator/beam/beam_common.c:630-638 (next_catch), OTP-29.1.1.
+pub(crate) fn mark_return_to_ref(
+    process: &Process,
+    ctx: Option<&mut RunCtx<'_, crate::Process>>,
+    weak_id: i64,
+) -> bool {
+    with_tracee_refs(process, ctx, |refs| {
+        if let Some(reference) = refs.iter_mut().find(|reference| {
+            reference.session.weak_id() == weak_id && reference.flags & RETURN_TO != 0
+        }) {
+            reference.flags |= RETURN_TO_MARK;
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false)
+}
+
+/// Count the live tracer refs for the marked-ref pass in `next_catch`.
+// Port of erts/emulator/beam/beam_common.c:662-668 (tracee first_ref loop), OTP-29.1.1.
+pub(crate) fn tracee_ref_count(
+    process: &Process,
+    ctx: Option<&mut RunCtx<'_, crate::Process>>,
+) -> usize {
+    with_tracee_refs(process, ctx, |refs| refs.len()).unwrap_or(0)
+}
+
+/// Return the session key at `index` when its return_to mark is set.
+pub(crate) fn marked_return_to_ref(
+    process: &Process,
+    ctx: Option<&mut RunCtx<'_, crate::Process>>,
+    index: usize,
+) -> Option<u64> {
+    with_tracee_refs(process, ctx, |refs| {
+        let reference = refs.get_mut(index)?;
+        (reference.flags & RETURN_TO_MARK != 0).then(|| reference.session.key())
+    })
+    .flatten()
+}
+
+/// Clear a return_to mark after its event has been delivered.
+// Port of erts/emulator/beam/beam_common.c:663-668 (next_catch), OTP-29.1.1.
+pub(crate) fn clear_return_to_mark(
+    process: &Process,
+    ctx: Option<&mut RunCtx<'_, crate::Process>>,
+    index: usize,
+) {
+    with_tracee_refs(process, ctx, |refs| {
+        if let Some(reference) = refs.get_mut(index) {
+            reference.flags &= !RETURN_TO_MARK;
+        }
+    });
+}
+
+/// Clear temporary return_to marks when a stack walk found no catch.
+// Port of erts/emulator/beam/beam_common.c:649-654 (next_catch), OTP-29.1.1.
+pub(crate) fn clear_return_to_marks(
+    process: &Process,
+    ctx: Option<&mut RunCtx<'_, crate::Process>>,
+) {
+    with_tracee_refs(process, ctx, |refs| {
+        for reference in refs {
+            reference.flags &= !RETURN_TO_MARK;
+        }
+    });
+}
+
+// Port of erts/emulator/beam/erl_trace.c (`get_tracer_ref` under the tracee lock), OTP-29.1.1.
+fn with_tracee_refs<R>(
+    process: &Process,
+    ctx: Option<&mut RunCtx<'_, crate::Process>>,
+    mut f: impl FnMut(&mut [TracerRef]) -> R,
+) -> Option<R> {
+    if let Some(ctx) = ctx {
+        let mut refs = ctx.erts_tracee();
+        Some(f(refs.as_mut_slice()))
+    } else {
+        process.signal_probe().map(|probe| {
+            let mut refs = probe.erts_tracee();
+            f(refs.as_mut_slice())
+        })
+    }
 }
 
 /// The function of the first return address at or after stack index `start` that is not a
@@ -4377,20 +4432,6 @@ pub(crate) fn running_mfa(process: &mut Process, subject: Pid) -> Result<Option<
     if flags(process, subject) & RUNNING == 0 {
         return Ok(None);
     }
-    // Port of erts/emulator/beam/erl_process.c:12604 (`p->current = &p->u.initial`): a process
-    // that has not run yet is at its initial function. Arinsal keeps that MFA in `initial_mfa`
-    // rather than a pointer into `p->u.initial`.
-    if !process.entry_started()
-        && let Some((module, function, arity)) = process.initial_mfa
-    {
-        return running_mfa_tuple(
-            process,
-            Term::atom(module),
-            Term::atom(function),
-            u32::from(arity),
-        );
-    }
-
     let mut current = process.heap.abi.current as *const arinsal_term::ErtsCodeMfa;
     if current.is_null() {
         // `if (!p->current) p->current = erts_find_function_from_pc(p->i)`
@@ -4689,9 +4730,6 @@ fn emit_module(
         // Port of erts/emulator/beam/erl_process.h:2649 (`erts_get_scheduler_id`).
         arinsal_sched::current_normal_scheduler().map(|worker| worker + 1)
     });
-    if let Some(ctx) = ctx {
-        crate::natives::nif::refresh_hub(process, ctx);
-    }
     let Some(state) = from_owned(
         owned_state,
         &mut arinsal_term::ProcessHeapHandle(&mut process.heap),

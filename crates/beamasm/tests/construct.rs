@@ -1,6 +1,8 @@
 #![cfg(target_arch = "aarch64")]
 use arinsal_term_test_symbols as _;
 
+mod common;
+
 use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicUsize, Ordering},
@@ -33,33 +35,26 @@ static STACK_END: AtomicUsize = AtomicUsize::new(0);
 
 /// The process-wide fragments (`ga`), built once as the VM builds them, with [`moving_gc`] as
 /// `erts_garbage_collect_nobump`.
-fn yield_entries() -> arinsal_beamasm::yield_frag::YieldEntries {
-    use arinsal_beamasm::yield_frag::YieldFragments;
-    static FRAGMENTS: OnceLock<YieldFragments> = OnceLock::new();
-    FRAGMENTS
-        .get_or_init(|| YieldFragments::new(moving_gc as *const () as usize, STATE_OFFSET).unwrap())
-        .entries()
+fn global_assembler() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
+    static GLOBAL: OnceLock<arinsal_beamasm::beam_asm_global::BeamGlobalAssembler> =
+        OnceLock::new();
+    GLOBAL.get_or_init(|| {
+        common::global_assembler(
+            STATE_OFFSET,
+            moving_gc as *const () as usize,
+            Default::default(),
+        )
+    })
+}
+
+fn yield_entries() -> arinsal_beamasm::beam_asm_global::YieldEntries {
+    global_assembler().yield_entries()
 }
 
 /// The process-wide fragments the arithmetic emitters call on their slow paths, which these
 /// tests never take (their operands are smalls).
 fn bif_fragments() -> arinsal_beamasm::raise_frag::BifFragments {
-    use arinsal_beamasm::raise_frag::RaiseFragments;
-    static RAISE: OnceLock<RaiseFragments> = OnceLock::new();
-    extern "C" fn unused() {
-        unreachable!("the tests run only fast paths")
-    }
-    RAISE
-        .get_or_init(|| {
-            let context_switch = yield_entries().context_switch;
-            RaiseFragments::new(
-                unused as *const () as usize,
-                unused as *const () as usize,
-                context_switch,
-            )
-            .unwrap()
-        })
-        .bif_fragments()
+    global_assembler().bif_fragments()
 }
 
 /// `erts_garbage_collect_nobump` of these cases: moves the heap to a new area and relocates

@@ -3,8 +3,8 @@
 use arinsal_term_test_symbols as _;
 
 /// The counters of an `ets:info` snapshot: `ERTS_DB_TABLE_NITEMS_COUNTER_ID` and the memory of
-/// the table in words (`ERTS_DB_TABLE_MEM_COUNTER_ID` counts the stored objects here, the table
-/// structure is added from its layout).
+/// the table in words (`ERTS_DB_TABLE_MEM_COUNTER_ID` includes rows and table-owned miscellaneous
+/// allocations; the fixed table structure is added from its layout).
 #[derive(Clone, Copy, Debug)]
 pub struct CounterValues {
     /// Number of objects.
@@ -17,6 +17,8 @@ pub struct CounterValues {
 pub const NITEMS_COUNTER_ID: usize = 0;
 /// `ERTS_DB_TABLE_MEM_COUNTER_ID` (erl_db_util.h).
 pub const MEM_COUNTER_ID: usize = 1;
+/// Machine words in one `DbFixation` allocation on the supported 64-bit targets.
+const FIXATION_SIZE_WORDS: isize = 9;
 mod catree;
 mod dbterm;
 pub mod flxctr;
@@ -25,6 +27,7 @@ mod hash_select;
 pub mod match_spec;
 pub use hash_select::{
     Chunk, HASH_SELECT_ITERATIONS, HashScanEnd, HashScanPlan, IterSafety, SavedMatches,
+    SelectModify,
 };
 pub mod raw;
 pub mod rwmtx;
@@ -35,7 +38,9 @@ pub(crate) use dbterm::{
     DbTerm, HashDbTerm, HashPrefix, PlainDbTerm, Prefix, StoredTerm, TreeDbTerm, TreePrefix,
 };
 use tree::{InsertResult, Node, TreeRoot};
-pub use tree_select::{SavedKey, ScanPosition, TREE_SELECT_ITERATIONS, TreeScanEnd, TreeScanPlan};
+pub use tree_select::{
+    SavedKey, ScanPosition, TREE_SELECT_ITERATIONS, TreeModifyEnd, TreeScanEnd, TreeScanPlan,
+};
 
 use arinsal_arith::{ArithError, big};
 use arinsal_term::{
@@ -226,6 +231,13 @@ pub struct TableOptions {
 }
 
 impl TableOptions {
+    /// Whether record writers use a shared table lock and per-bucket locks.
+    // Port of erts/emulator/beam/erl_db.c (db_lock, DB_FINE_LOCKED), OTP-29.1.1.
+    pub fn is_fine_locked_hash(&self) -> bool {
+        self.table_type != TableType::OrderedSet
+            && self.write_concurrency != WriteConcurrency::Disabled
+    }
+
     /// Apply the final lock and counter flags chosen by `ets_new_2` after it has parsed options.
     // Port of erts/emulator/beam/erl_db.c (ets_new_2), OTP-29.1.1: private tables clear both
     // DB_FINE_LOCKED and DB_FREQ_READ before lock initialization. The counter array is
@@ -2966,10 +2978,7 @@ impl Table {
             Storage::CATree(tree) => tree.object_memory_words().max(0) as usize,
             Storage::Hash(storage) => storage.object_memory_words().max(0) as usize,
         };
-        // Port of erl_db.c (ets_safe_fixtable_2/unfix_table_locked): one DbFixation is 9 words.
-        self.structure_memory_words_for_schedulers(schedulers)
-            + object_words
-            + self.fixlock.lock().unwrap().fixing_procs.len() * 9
+        self.structure_memory_words_for_schedulers(schedulers) + object_words
     }
 
     /// Return one `ets:info/2` value. `node` comes from the owning VM.
@@ -3079,7 +3088,7 @@ impl Table {
     fn fixation_info<H: HeapAlloc>(&self, monotonic: bool, dst: &mut H) -> Result<Term, EtsError> {
         // Port of erts/emulator/beam/erl_db.c (safe_fixed info), OTP-29.1.1.
         let state = self.fixlock.lock().unwrap();
-        if self.fixed_count() == 0 {
+        if state.fixing_procs.is_empty() {
             return Ok(Term::atom(arinsal_term::atoms::FALSE));
         }
         let time = if monotonic {
@@ -3580,11 +3589,6 @@ impl Table {
             self.put_hashed(StoredObject::make(&self.options, object)?, hash, false);
         }
         Ok(())
-    }
-
-    fn put(&mut self, object: StoredObject) {
-        let hash = ets_hash(object.key(self.options.keypos));
-        self.put_hashed(object, hash, false);
     }
 
     fn put_hashed(&mut self, object: StoredObject, hash: u64, new_only: bool) {
@@ -4261,7 +4265,7 @@ impl Table {
                 // A fixed table keeps its objects pseudo-deleted in place: `free_garbage` marks
                 // them a slice at a time (db_mark_all_deleted_hash).
                 if !whole && fixed {
-                    return Garbage(GarbageKind::Mark { slot: 0 });
+                    return Garbage(GarbageKind::Mark);
                 }
                 let garbage = storage.take_garbage();
                 storage.reset_nitems();
@@ -4278,18 +4282,16 @@ impl Table {
         // mark-or-free decision is retaken on every continuation, so an unfix in between turns
         // the rest into a plain release.
         let fixed = self.is_fixed();
-        if let GarbageKind::Mark { slot } = &mut garbage.0
+        if let GarbageKind::Mark = &mut garbage.0
             && let Storage::Hash(storage) = &mut self.storage
         {
             if fixed {
                 const LOOPS_PER_REDUCTION: isize = 8;
                 let mut loops = (*reds).max(0) * LOOPS_PER_REDUCTION;
-                *slot = storage.mark_deleted_from(*slot, &mut loops);
-                if *slot < storage.nactive() {
+                if !storage.mark_deleted_from(&mut loops) {
                     *reds = -1;
                     return false;
                 }
-                storage.reset_nitems();
                 *reds = loops.max(0) / LOOPS_PER_REDUCTION;
                 return true;
             }
@@ -4627,12 +4629,14 @@ impl Table {
             return Err(EtsError::BadArg);
         }
         let mut state = self.fixlock.lock().unwrap();
-        if self.fixed_count() == 0 {
+        if state.fixing_procs.is_empty() {
             state.system_time = Some(StoredTerm::copy(system_time)?);
             state.monotonic_time = Some(StoredTerm::copy(monotonic_time)?);
         }
         let table = self.btid.get().ok_or(EtsError::NoTable)?;
-        state.fixing_procs.fix(pid, table, process);
+        if state.fixing_procs.fix(pid, table, process) {
+            self.counters().add(MEM_COUNTER_ID, FIXATION_SIZE_WORDS);
+        }
         self.fixed.fetch_add(1, AtomicOrdering::AcqRel);
         Ok(())
     }
@@ -4651,24 +4655,69 @@ impl Table {
         if fixed {
             return self.fix_table_for_at(pid, system_time, monotonic_time, process);
         }
+        if self.release_fixation(pid, process)?
+            && let Storage::Hash(storage) = &mut self.storage
+        {
+            let fixed = &self.fixed;
+            storage.unfix(|| fixed.load(AtomicOrdering::Acquire) != 0);
+        }
+        Ok(())
+    }
+
+    /// Release a process fixation under the shared lock of a fine-locked hash table.
+    // Port of erts/emulator/beam/erl_db.c (unfix_table_locked), OTP-29.1.1.
+    pub fn unfix_table_for_shared(
+        &self,
+        pid: Term,
+        process: &mut raw::ProcessFixations,
+    ) -> Result<(), EtsError> {
+        if self.release_fixation(pid, process)? {
+            self.unfix_hash();
+        }
+        Ok(())
+    }
+
+    /// Pin the hash buckets for the duration of a fine-locked traversal.
+    // Port of erts/emulator/beam/erl_db.c (local_fix_table), OTP-29.1.1.
+    pub fn local_fix_hash(&self) {
+        self.fixed.fetch_add(1, AtomicOrdering::AcqRel);
+    }
+
+    /// Release the hash traversal's local fixation before releasing the table lock.
+    // Port of erts/emulator/beam/erl_db.c (local_unfix_table), OTP-29.1.1.
+    pub fn local_unfix_hash(&self) {
+        if self.fixed.fetch_sub(1, AtomicOrdering::AcqRel) == 1 {
+            self.unfix_hash();
+        }
+    }
+
+    fn unfix_hash(&self) {
+        if let Storage::Hash(storage) = &self.storage {
+            hash::HashTableWrite::FineLocked(storage).unfix(|| self.is_fixed());
+        }
+    }
+
+    fn release_fixation(
+        &self,
+        pid: Term,
+        process: &mut raw::ProcessFixations,
+    ) -> Result<bool, EtsError> {
         if !matches!(pid.identity(), Some(Identity::Pid { .. })) {
             return Err(EtsError::BadArg);
         }
         let mut state = self.fixlock.lock().unwrap();
-        if state.fixing_procs.unfix(pid, process) {
+        if let Some(removed_fixation) = state.fixing_procs.unfix(pid, process) {
             let fixed = self.fixed.fetch_sub(1, AtomicOrdering::AcqRel) - 1;
-            if fixed == 0
-                && let Storage::Hash(storage) = &mut self.storage
-            {
-                let fixed_count = &self.fixed;
-                storage.unfix(|| fixed_count.load(AtomicOrdering::Acquire) != 0);
+            if removed_fixation {
+                self.counters().add(MEM_COUNTER_ID, -FIXATION_SIZE_WORDS);
             }
-            if fixed == 0 {
+            if state.fixing_procs.is_empty() {
                 state.system_time = None;
                 state.monotonic_time = None;
             }
+            return Ok(fixed == 0);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Release the node one exiting process owns on this table.
@@ -4676,6 +4725,10 @@ impl Table {
     fn detach_fixations(&mut self) -> Vec<raw::DetachedFixation> {
         let mut state = self.fixlock.lock().unwrap();
         let detached = state.fixing_procs.detach_all();
+        self.counters().add(
+            MEM_COUNTER_ID,
+            -(detached.len() as isize) * FIXATION_SIZE_WORDS,
+        );
         let count = self.fixed.swap(0, AtomicOrdering::AcqRel);
         if count > 0 {
             if let Storage::Hash(storage) = &mut self.storage {
@@ -4693,6 +4746,9 @@ impl Table {
     fn release_exit_fixation(&mut self, address: usize) -> usize {
         let mut state = self.fixlock.lock().unwrap();
         let count = state.fixing_procs.cleanup_exit(address);
+        if count > 0 {
+            self.counters().add(MEM_COUNTER_ID, -FIXATION_SIZE_WORDS);
+        }
         let fixed = self.fixed.fetch_sub(count, AtomicOrdering::AcqRel) - count;
         if fixed == 0 {
             if let Storage::Hash(storage) = &mut self.storage {
@@ -5768,74 +5824,41 @@ impl Table {
     // Port of erts/emulator/beam/erl_db_hash.c (db_select_delete_hash),
     // erl_db_tree.c (db_select_delete_tree), OTP-29.1.1.
     pub fn select_delete(&mut self, program: &match_spec::MatchProgram) -> Result<usize, EtsError> {
-        let mut heap = VecHeap::new();
-        let mut selected = Vec::new();
-        let true_atom = Term::atom(global_true());
-        let fixed = self.is_fixed();
-        if let Storage::Hash(storage) = &mut self.storage {
-            let removed = storage.delete_where(
-                |object| {
-                    object.with_term_for_filter(self.options.keypos, |term, _size| {
-                        Ok(program
-                            .run(term, &mut heap)?
-                            .is_some_and(|result| exact_eq(result, true_atom)))
-                    })
-                },
-                fixed,
-            );
-            storage.shrink_after_delete(self.options.keypos, fixed);
-            return removed;
-        }
-        if let Some(key) = program.exact_key_pattern(self.options.keypos) {
-            self.try_for_matching(key, |object| {
-                object.with_term_for_filter(self.options.keypos, |term, _size| {
-                    if program
-                        .run(term, &mut heap)?
-                        .is_some_and(|result| exact_eq(result, true_atom))
-                    {
-                        selected.push(copy_term(term, &mut heap)?);
-                    }
-                    Ok(())
-                })
-            })?;
-            for object in selected.iter().copied() {
-                self.delete_object(object)?;
+        let mut total = 0;
+        if self.is_hash() {
+            let plan = self.hash_scan_plan(program);
+            if !plan.something_can_match() {
+                return Ok(0);
             }
-            return Ok(selected.len());
-        }
-        match &self.storage {
-            Storage::Hash(_) => unreachable!("hash select-delete returned above"),
-            Storage::Ordered(root) => {
-                let mut objects = Vec::new();
-                Node::walk(root, &mut objects);
-                for object in objects {
-                    object.with_term_for_filter(self.options.keypos, |term, _size| {
-                        if program
-                            .run(term, &mut heap)?
-                            .is_some_and(|result| exact_eq(result, true_atom))
-                        {
-                            selected.push(copy_term(term, &mut heap)?);
-                        }
-                        Ok(())
-                    })?;
-                }
-            }
-            Storage::CATree(tree) => {
-                for term in tree.walk(false, &mut heap)? {
-                    if program
-                        .run(term, &mut heap)?
-                        .is_some_and(|result| exact_eq(result, true_atom))
-                    {
-                        selected.push(term);
-                    }
-                }
+            let mut slot = 0;
+            loop {
+                let (end, changed) =
+                    self.hash_modify_cycle(&plan, program, SelectModify::Delete, slot, 0, 0)?;
+                total += changed;
+                let Some(next) = end.trap_slot else {
+                    return Ok(total);
+                };
+                slot = next;
             }
         }
-        let count = selected.len();
-        for object in selected {
-            self.delete_object(object)?;
+        let plan = self.tree_scan_plan(program);
+        if plan.impossible() {
+            return Ok(0);
         }
-        Ok(count)
+        let mut cursor = None;
+        loop {
+            let end = self.tree_modify_cycle(
+                &plan,
+                program,
+                SelectModify::Delete,
+                cursor.as_ref().map(SavedKey::term),
+            )?;
+            total += end.changed;
+            let Some(next) = end.resume_key else {
+                return Ok(total);
+            };
+            cursor = Some(next);
+        }
     }
 
     /// Replace each selected object in place; the match specification must keep keys.
@@ -5854,68 +5877,41 @@ impl Table {
         if !program.keeps_key(self.options.keypos) {
             return Err(EtsError::BadArg);
         }
-        let keypos = self.options.keypos;
-        let compressed = self.options.compressed;
-        if let Storage::Hash(storage) = &mut self.storage {
-            let count = storage.replace_each(|object| {
-                let mut heap = VecHeap::new();
-                let current = object.copy_out(&mut heap)?;
-                let Some(replacement) = program.run(current, &mut heap)? else {
-                    return Ok(None);
+        let mut total = 0;
+        if self.is_hash() {
+            let plan = self.hash_scan_plan(program);
+            if !plan.something_can_match() {
+                return Ok(0);
+            }
+            let mut slot = 0;
+            loop {
+                let (end, changed) =
+                    self.hash_modify_cycle(&plan, program, SelectModify::Replace, slot, 0, 0)?;
+                total += changed;
+                let Some(next) = end.trap_slot else {
+                    return Ok(total);
                 };
-                let replacement = StoredTerm::copy_for_table(replacement, compressed, keypos, 2)?;
-                Ok(Some(replacement))
-            })?;
-            return Ok(count);
+                slot = next;
+            }
         }
-        let mut heap = VecHeap::new();
-        let mut replacements = Vec::new();
-        for object in self.tab2list(&mut heap)? {
-            let Some(replacement) = program.run(object, &mut heap)? else {
-                continue;
+        let plan = self.tree_scan_plan(program);
+        if plan.impossible() {
+            return Ok(0);
+        }
+        let mut cursor = None;
+        loop {
+            let end = self.tree_modify_cycle(
+                &plan,
+                program,
+                SelectModify::Replace,
+                cursor.as_ref().map(SavedKey::term),
+            )?;
+            total += end.changed;
+            let Some(next) = end.resume_key else {
+                return Ok(total);
             };
-            replacements.push(StoredObject::make_with_prefix(
-                &self.options,
-                replacement,
-                3,
-            )?);
+            cursor = Some(next);
         }
-        let count = replacements.len();
-        for object in replacements {
-            self.put(object);
-        }
-        Ok(count)
-    }
-
-    /// Replace matches for one exact key while holding its hash stripe.
-    pub fn select_replace_key_shared(
-        &self,
-        program: &match_spec::MatchProgram,
-    ) -> Result<Option<usize>, EtsError> {
-        if self.options.table_type == TableType::Bag {
-            return Err(EtsError::BadArgCause("table_type"));
-        }
-        if !program.keeps_key(self.options.keypos) {
-            return Err(EtsError::BadArg);
-        }
-        let Some(key) = program.exact_key_pattern(self.options.keypos) else {
-            return Ok(None);
-        };
-        let Storage::Hash(storage) = &self.storage else {
-            return Ok(None);
-        };
-        let keypos = self.options.keypos;
-        let compressed = self.options.compressed;
-        let count = storage.replace_key_shared(key, ets_hash(key), keypos, |object| {
-            let mut heap = VecHeap::new();
-            let current = object.copy_out(&mut heap)?;
-            let Some(replacement) = program.run(current, &mut heap)? else {
-                return Ok::<Option<HashDbTerm>, EtsError>(None);
-            };
-            let replacement = StoredTerm::copy_for_table(replacement, compressed, keypos, 2)?;
-            Ok(Some(replacement))
-        })?;
-        Ok(Some(count))
     }
 }
 
@@ -5925,8 +5921,8 @@ pub struct Garbage(GarbageKind);
 enum GarbageKind {
     /// Hash buckets.
     Hash(HashGarbage),
-    /// A fixed hash table whose objects are being pseudo-deleted, from `slot` on.
-    Mark { slot: usize },
+    /// A fixed hash table whose objects are being pseudo-deleted; resume state lives in `tb->fixdel`.
+    Mark,
     /// Tree nodes still to be freed.
     Tree(Vec<TreeDbTerm>),
 }
@@ -5946,7 +5942,7 @@ impl Garbage {
         match &mut self.0 {
             GarbageKind::Hash(garbage) => garbage.step(reds),
             // Marked by `Table::free_garbage`, which owns the table.
-            GarbageKind::Mark { .. } => true,
+            GarbageKind::Mark => true,
             GarbageKind::Tree(stack) => {
                 while let Some(mut node) = stack.pop() {
                     stack.extend(node.prefix.left.take());

@@ -228,41 +228,8 @@ impl Markers {
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:9138-9297, OTP-29.1.1.
-fn contains_reference(term: &arinsal_etf::OwnedTerm, reference: u64) -> bool {
-    use arinsal_etf::OwnedTerm;
-
-    match term {
-        OwnedTerm::Ref {
-            node,
-            creation: 0,
-            ids,
-        } if node == "nonode@nohost"
-            && ids.len() == 3
-            && arinsal_sched::unique::ordinary_ref_key([ids[0], ids[1], ids[2]]) == reference =>
-        {
-            true
-        }
-        OwnedTerm::List { elems, tail } => {
-            elems.iter().any(|term| contains_reference(term, reference))
-                || contains_reference(tail, reference)
-        }
-        OwnedTerm::Tuple(elements) => elements
-            .iter()
-            .any(|term| contains_reference(term, reference)),
-        OwnedTerm::Map(pairs) => pairs.iter().any(|(key, value)| {
-            contains_reference(key, reference) || contains_reference(value, reference)
-        }),
-        OwnedTerm::Fun { pid, free_vars, .. } => {
-            contains_reference(pid, reference)
-                || free_vars
-                    .iter()
-                    .any(|term| contains_reference(term, reference))
-        }
-        OwnedTerm::Record { fields, .. } => fields
-            .iter()
-            .any(|(_, term)| contains_reference(term, reference)),
-        _ => false,
-    }
+fn contains_reference(term: Term, reference: Term) -> bool {
+    arinsal_term::term_contains(term, reference)
 }
 
 impl Process {
@@ -521,12 +488,12 @@ impl Process {
     /// queue moves before it, a marker remembering where to continue.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:9300
     // (insert_prepared_prio_msg_attached), OTP-29.1.1.
-    pub(crate) fn insert_prio_message(&mut self, node: MessageNode) -> Result<Term, VmError> {
+    pub(crate) fn insert_prio_message(&mut self, node: MessageNode) -> Term {
         let message = queued_term(&node);
         let mut markers = self.take_markers();
-        let result = self.insert_prio_message_with(&mut markers, node, message);
+        self.insert_prio_message_with(&mut markers, node, message);
         self.put_markers(markers);
-        result.map(|()| message)
+        message
     }
 
     fn insert_prio_message_with(
@@ -534,30 +501,20 @@ impl Process {
         markers: &mut Markers,
         node: MessageNode,
         message: Term,
-    ) -> Result<(), VmError> {
+    ) {
         let empty_prio_q = *self.inbox.flags_mut() & FS_PRIO_MQ_END_MARK == 0;
         if let Some(blk) = markers.blk.as_mut() {
             // References of receive markers seen in this prio message (`in_prioq`).
-            let mut owned = None;
             for ix in 0..MARKER_SLOTS {
                 if empty_prio_q {
                     blk.marker[ix].in_prioq = 0;
                 }
-                if let Some(reference) = crate::signals::ref_id(blk.refs[ix])
+                if crate::signals::ref_id(blk.refs[ix]).is_some()
                     && blk.marker[ix].in_sigq != 0
                     && blk.marker[ix].in_prioq == 0
+                    && contains_reference(message, blk.refs[ix])
                 {
-                    if owned.is_none() {
-                        owned = Some(arinsal_term::to_owned(message).map_err(|error| {
-                            VmError::Unsupported(format!(
-                                "priority marker message copy ({:?}): {error:?}",
-                                message.classify()
-                            ))
-                        })?);
-                    }
-                    if contains_reference(owned.as_ref().expect("copied"), reference) {
-                        blk.marker[ix].in_prioq = 1;
-                    }
+                    blk.marker[ix].in_prioq = 1;
                 }
             }
         }
@@ -609,7 +566,6 @@ impl Process {
         inbox
             .entries
             .insert_before_marker(&mut pq.marker[PRIO_Q_MARK_END], node);
-        Ok(())
     }
 
     /// `erts_proc_sig_prio_item_added`: a priority alias, link or monitor was created; the
@@ -1182,7 +1138,7 @@ pub extern "C" fn erts_msgq_recv_marker_insert(header: *mut arinsal_beamasm::Pro
     let Some(process) = crate::native_hooks::enter_runtime(header) else {
         return 0;
     };
-    let fetched = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
         arinsal_sched::RunCtx::with_current(esdp, |ctx| {
             if process.signal_probe().is_none() {
                 process.set_signal_probe(ctx.signal_probe());
@@ -1190,9 +1146,8 @@ pub extern "C" fn erts_msgq_recv_marker_insert(header: *mut arinsal_beamasm::Pro
             process.fetch_signals(ctx)
         })
     })
-    .flatten()
     .expect("native code runs inside an executor slice, which publishes its scheduler data");
-    match fetched.and_then(|()| process.reserve_receive_marker()) {
+    match process.reserve_receive_marker() {
         Ok(marker) => crate::native_hooks::raw(marker),
         Err(_) => {
             crate::native_hooks::set_error(process, "system_limit");
@@ -1369,7 +1324,7 @@ mod tests {
         let exit = Term::small(2).unwrap();
         process.inbox.push_back(first);
         process.prio_item_added(super::PrioItemType::Link);
-        process.push_priority_message(exit).unwrap();
+        process.push_priority_message(exit);
         process.prio_item_deleted(super::PrioItemType::Link);
         similar_asserts::assert_eq!(process.inbox.peek().copied(), Some(exit));
         process.remove_message(None).unwrap();
@@ -1394,7 +1349,7 @@ mod tests {
         assert!(process.remove_first_message().unwrap());
         process.inbox.push_back(first);
         process.prio_item_added(super::PrioItemType::Link);
-        process.push_priority_message(exit).unwrap();
+        process.push_priority_message(exit);
         process.prio_item_deleted(super::PrioItemType::Link);
         similar_asserts::assert_eq!(process.inbox.peek().copied(), Some(exit));
         process.remove_message(None).unwrap();

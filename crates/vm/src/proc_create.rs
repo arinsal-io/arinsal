@@ -342,8 +342,8 @@ pub struct Process {
     /// A spawned child whose first action is the spawn reply: the token update of
     /// erl_process.c:12960-12965 happens when it first runs.
     pub(crate) seq_trace_spawn_pending: bool,
-    /// `p->u.initial` (erl_process.c:12693): the MFA the process was spawned with, as atoms.
-    pub(crate) initial_mfa: Option<(arinsal_term::Atom, arinsal_term::Atom, u8)>,
+    /// `p->u.initial`; `p->current` points here before the first function runs.
+    pub(crate) initial: arinsal_term::ErtsCodeMfa,
     /// The arm Rust process_main's next native entry: its `c_p->i` until arm's process_main is
     /// generated. On x86 the one word is `c_p->i` itself (`heap.abi.i`), written by the yield
     /// sites and context_switch* as in erts.
@@ -354,8 +354,6 @@ pub struct Process {
     // Port of erts/emulator/beam/erl_process.h (`p->state` and `p->flags` as the one word
     // erts_schedule reads), OTP-29.1.1.
     slow: u32,
-    /// The entry process has been scheduled once (its native start is decided then).
-    entry_started: bool,
     // Last BEAM live operand or call arity for allocation instructions without one.
     pub(crate) gc_live: usize,
     /// `p->return_trace_frames`: live return and exception trace frames on the stack.
@@ -1470,9 +1468,6 @@ pub(crate) struct ProcessCold {
     pub(crate) max_heap: crate::process::MaxHeap,
     /// `next` of a dirty shadow process (`None` on a real process).
     pub(crate) next: Option<crate::raw::dirty_shadow::ProcessLink>,
-    /// Sessions whose return_to frame a traced BIF raised through; the exception's catch
-    /// reports their return_to events.
-    pub(crate) bif_return_to: Vec<u64>,
     /// A tail `apply` has deallocated its caller's frame and runs its callee: a BIF that raises
     /// there has no caller continuation of its own (BeamAsm `emit_i_apply_last` deallocates first).
     // Deviation (interpreter only): erts has no such flag; the interpreter derives a BIF's return
@@ -1510,8 +1505,7 @@ pub(crate) struct ProcessCold {
     /// own monitor tree (`bif.c` `demonitor`), not in a global scan.
     pub(crate) dist_monitors: std::collections::BTreeSet<u64>,
     /// Target halves of NIF resource monitors (erts `ERTS_MON_TYPE_RESOURCE` in `ERTS_P_LT_MONITORS`).
-    pub(crate) resource_monitors:
-        std::collections::BTreeMap<u64, std::sync::Arc<arinsal_nif::ResourceMonitor>>,
+    pub(crate) resource_monitors: std::collections::BTreeMap<u64, arinsal_nif::ResourceMonitor>,
     /// Suspends this process holds on others, keyed by target (erts `ERTS_P_MONITORS` SUSPEND).
     pub(crate) suspend_monitors: std::collections::BTreeMap<
         arinsal_sched::Pid,
@@ -1635,35 +1629,22 @@ impl Process {
         &mut self.heap.abi
     }
 
-    /// Push a registered native return address onto the Erlang stack. Like any CP push in erts
+    /// Push a native return address onto the Erlang stack. Like any CP push in erts
     /// it leaves `c_p->i`, `c_p->arity` and `c_p->current` as they are: a trapped BIF's
     /// `beam_bif_export_trap` still reads its export from `c_p->current`.
     pub fn push_native_continuation(&mut self, address: usize) -> Result<(), &'static str> {
-        if !crate::native_bridge::is_native_code_address(address) {
-            return Err("native continuation is not registered");
-        }
         if !self.heap.reserve_stack(1) {
             return Err("process stack is full");
         }
         let continuation = native_continuation_term(address);
-        if !self.heap.stack_set(0, continuation) {
-            return Err("process stack update failed");
-        }
+        let _ = self.heap.stack_set(0, continuation);
         Ok(())
     }
 
     /// Replace the current interpreter continuation with a native continuation.
-    pub fn replace_native_continuation(&mut self, address: usize) -> Result<(), &'static str> {
-        if !crate::native_bridge::is_native_code_address(address) {
-            return Err("native continuation is not registered");
-        }
-        if self.heap.stack_get(0).is_none()
-            || !self.heap.stack_set(0, native_continuation_term(address))
-        {
-            return Err("process continuation is missing");
-        }
+    pub fn replace_native_continuation(&mut self, address: usize) {
+        let _ = self.heap.stack_set(0, native_continuation_term(address));
         self.clear_native_resume();
-        Ok(())
     }
 
     /// Runtime state owned by this process in erts.
@@ -1707,13 +1688,9 @@ impl Process {
         arinsal_pterm::global_store()
     }
 
-    /// Select a registered native function as the process's next entry point.
-    pub fn set_native_entry(&mut self, address: usize) -> Result<(), &'static str> {
-        if !crate::native_bridge::is_native_code_address(address) {
-            return Err("native entry is not registered");
-        }
+    /// Select a native function as the process's next entry point.
+    pub fn set_native_entry(&mut self, address: usize) {
         self.set_native_pc(Some(address));
-        Ok(())
     }
 
     /// Clear the resume words (`c_p->i`, `arity`, `current`) at a native entry.
@@ -1771,8 +1748,6 @@ impl Process {
     pub(crate) const SLOW_COLD: u32 = 1 << 0;
     /// `exit_cont` holds a suspended exit.
     pub(crate) const SLOW_EXIT_CONT: u32 = 1 << 1;
-    /// The entry process has not run yet.
-    pub(crate) const SLOW_NOT_STARTED: u32 = 1 << 3;
     /// The middle signal queue is not empty.
     pub(crate) const SLOW_SIG_CONT: u32 = 1 << 5;
     /// No native continuation: the process runs in the interpreter.
@@ -1782,11 +1757,10 @@ impl Process {
     pub(crate) const SLOW_NO_PROBE: u32 = 1 << 8;
     /// The `SLOW_*` word of a new process.
     #[cfg(target_arch = "aarch64")]
-    pub(crate) const SLOW_INIT: u32 =
-        Self::SLOW_NOT_STARTED | Self::SLOW_NO_NATIVE_PC | Self::SLOW_NO_PROBE;
+    pub(crate) const SLOW_INIT: u32 = Self::SLOW_NO_NATIVE_PC | Self::SLOW_NO_PROBE;
     /// The `SLOW_*` word of a new process (x86 tests `c_p->i` itself, see [`Self::slice_is_plain`]).
     #[cfg(target_arch = "x86_64")]
-    pub(crate) const SLOW_INIT: u32 = Self::SLOW_NOT_STARTED | Self::SLOW_NO_PROBE;
+    pub(crate) const SLOW_INIT: u32 = Self::SLOW_NO_PROBE;
 
     /// The `SLOW_*` word derived from the fields; `slow` must always equal it.
     pub(crate) fn recompute_slow(&self) -> u32 {
@@ -1796,9 +1770,6 @@ impl Process {
         }
         if self.exit_cont.is_some() {
             slow |= Self::SLOW_EXIT_CONT;
-        }
-        if !self.entry_started {
-            slow |= Self::SLOW_NOT_STARTED;
         }
         if !self.sig_cont.is_empty() {
             slow |= Self::SLOW_SIG_CONT;
@@ -1854,17 +1825,6 @@ impl Process {
             self.native_pc = pc;
             self.set_slow(Self::SLOW_NO_NATIVE_PC, pc.is_none());
         }
-    }
-    #[inline(always)]
-    pub(crate) fn entry_started(&self) -> bool {
-        self.entry_started
-    }
-    /// Sets the flag and returns the previous value.
-    #[inline(always)]
-    pub(crate) fn replace_entry_started(&mut self, started: bool) -> bool {
-        let previous = std::mem::replace(&mut self.entry_started, started);
-        self.set_slow(Self::SLOW_NOT_STARTED, !started);
-        previous
     }
     /// Whether a yielded exit waits (ERTS_CONTINUE_EXIT_DIST_PEND_SPAWN_MONITORS suspends the
     /// process) rather than yields with reductions used up: the phase in `p->u.terminate`.
@@ -2116,11 +2076,14 @@ impl Process {
             seq_trace_lastcnt: 0,
             seq_trace_epoch: crate::seq_trace::current_epoch(),
             seq_trace_spawn_pending: false,
-            initial_mfa: None,
+            initial: arinsal_term::ErtsCodeMfa {
+                module: 0,
+                function: 0,
+                arity: 0,
+            },
             #[cfg(target_arch = "aarch64")]
             native_pc: None,
             slow: Self::SLOW_INIT,
-            entry_started: false,
             gc_live: 0,
             return_trace_frames: 0,
             reductions_used: 0,
@@ -2669,16 +2632,9 @@ mod layout_report {
             "  Process.seq_trace_spawn_pending {}",
             size_of_val(&process.seq_trace_spawn_pending)
         );
-        eprintln!(
-            "  Process.initial_mfa {}",
-            size_of_val(&process.initial_mfa)
-        );
+        eprintln!("  Process.initial {}", size_of_val(&process.initial));
         #[cfg(target_arch = "aarch64")]
         eprintln!("  Process.native_pc {}", size_of_val(&process.native_pc));
-        eprintln!(
-            "  Process.entry_started {}",
-            size_of_val(&process.entry_started)
-        );
         eprintln!("  Process.gc_live {}", size_of_val(&process.gc_live));
         eprintln!(
             "  Process.reductions {}",

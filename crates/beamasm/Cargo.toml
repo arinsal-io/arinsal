@@ -19,6 +19,7 @@ arinsal-x64 = { path = "../x64" }
 
 [dev-dependencies]
 arinsal-term-test-symbols = { path = "../term_test_symbols" }
+arinsal-beamasm = { path = ".", features = ["test-runtime-stubs"] }
 arinsal-beam.workspace = true
 arinsal-beamops = { path = "../beamops" }
 similar-asserts = "2"

@@ -1,208 +1,135 @@
 //! Raw scratch arrays used by `process_info_bif`.
 //!
-//! Port of erts/emulator/beam/erl_bif_info.c (`pi_setup_grow`, `pi_setup_init_extra`),
-//! OTP-29.1.1.
+//! Port of `erts/emulator/beam/erl_bif_info.c` (`pi_setup_grow`,
+//! `pi_setup_init_extra`), OTP-29.1.1.
 
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use arinsal_term::Term;
-use std::marker::PhantomData;
 use std::mem::size_of;
 
-const INLINE: usize = 2;
+/// Grow the caller's selector array and an initialized extra array when OTP's default array fills.
+// Port of erts/emulator/beam/erl_bif_info.c (pi_setup_grow), OTP-29.1.1.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pi_setup_grow(
+    item_ix: &mut *mut i32,
+    def_item_ix: *mut i32,
+    item_extra: &mut *mut Term,
+    def_item_extra: *mut Term,
+    size: &mut usize,
+    ix: usize,
+    default_size: usize,
+    item_block: &mut Option<AllocBlock>,
+    extra_block: &mut Option<AllocBlock>,
+) {
+    *size = ix + 1 + default_size;
+    let item_words = (*size * size_of::<i32>()).div_ceil(size_of::<u64>());
 
-/// The two caller-stack arrays and their optional `ERTS_ALC_T_TMP` expansions.
-// Port of erts/emulator/beam/erl_bif_info.c (`process_info_bif`), OTP-29.1.1.
-pub(crate) struct ProcessInfoSetup<'a> {
-    def_items: *mut i32,
-    items: *mut i32,
-    def_extras: *mut Term,
-    extras: *mut Term,
-    items_block: AllocBlock,
-    extras_block: AllocBlock,
-    size: usize,
-    len: usize,
-    flags: i32,
-    reserve_size: usize,
-    _stack_arrays: PhantomData<(&'a mut [i32; INLINE], &'a mut [Term; INLINE])>,
-}
-
-impl<'a> ProcessInfoSetup<'a> {
-    /// Starts with `def_arr[ERTS_PI_DEF_ARR_SZ]` and a null `item_extra`.
-    pub(crate) fn new(
-        def_items: &'a mut [i32; INLINE],
-        def_extras: &'a mut [Term; INLINE],
-    ) -> Self {
-        let def_items = def_items.as_mut_ptr();
-        let def_extras = def_extras.as_mut_ptr();
-        Self {
-            def_items,
-            items: def_items,
-            def_extras,
-            extras: std::ptr::null_mut(),
-            items_block: AllocBlock::new(ErtsAlcType::TMP, 0).expect("erts_alloc ERTS_ALC_T_TMP"),
-            extras_block: AllocBlock::new(ErtsAlcType::TMP, 0).expect("erts_alloc ERTS_ALC_T_TMP"),
-            size: INLINE,
-            len: 0,
-            flags: 0,
-            reserve_size: 0,
-            _stack_arrays: PhantomData,
-        }
-    }
-
-    pub(crate) fn singleton(&mut self, index: i32, flags: i32, reserve_words: usize, extra: Term) {
-        self.flags = flags;
-        self.reserve_size = reserve_words + 3;
-        self.len = 1;
-        // SAFETY: `items` initially points at the live two-element stack array, and no grow is
-        // needed for the singleton. `extras` is initialized below only for a tuple-key item.
-        unsafe { self.items.write(index) };
-        if self.flags & KEY_TUPLE2 != 0 {
-            self.setup_extra(self.size);
-            // SAFETY: `setup_extra` initialized the selected two-element stack array or TMP block.
-            unsafe { self.extras.write(extra) };
-        }
-    }
-
-    pub(crate) fn push(&mut self, index: i32, extra: Term, item_flags: i32, reserve_words: usize) {
-        if self.len == self.size {
-            self.grow();
-        }
-        // SAFETY: `grow` ensures `items` has room for `len`; spilled storage is owned by this
-        // setup and inline storage is the caller's live stack array.
-        unsafe { self.items.add(self.len).write(index) };
-        if item_flags & KEY_TUPLE2 != 0 {
-            assert_ne!(extra, Term::NON_VALUE);
-            if self.extras.is_null() {
-                self.setup_extra(self.size);
-            }
-            // SAFETY: `setup_extra` / `grow` kept an initialized slot for this index.
-            unsafe { self.extras.add(self.len).write(extra) };
-        }
-        self.len += 1;
-        self.flags |= item_flags;
-        self.reserve_size += reserve_words + 3 + 2;
-    }
-
-    pub(crate) fn add_flags(&mut self, flags: i32) {
-        self.flags |= flags;
-    }
-
-    fn grow(&mut self) {
-        let new_size = self.len + 1 + INLINE;
-        if self.items == self.def_items {
-            let words = (new_size * size_of::<i32>()).div_ceil(size_of::<u64>());
-            self.items_block
-                .realloc(words)
-                .expect("erts_realloc ERTS_ALC_T_TMP");
-            // SAFETY: the source is the two-element stack array; the destination has `new_size`
-            // integer slots in its TMP allocation and does not overlap.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.items,
-                    self.items_block.as_mut_ptr().cast(),
-                    self.len,
-                );
-            }
-            self.items = self.items_block.as_mut_ptr().cast();
-        } else {
-            self.items_block
-                .realloc((new_size * size_of::<i32>()).div_ceil(size_of::<u64>()))
-                .expect("erts_realloc ERTS_ALC_T_TMP");
-            self.items = self.items_block.as_mut_ptr().cast();
-        }
-        if !self.extras.is_null() {
-            if self.extras == self.def_extras {
-                self.extras_block
-                    .realloc(new_size)
-                    .expect("erts_alloc ERTS_ALC_T_TMP");
-                // SAFETY: two initialized stack terms are copied to nonoverlapping TMP storage.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        self.extras,
-                        self.extras_block.as_mut_ptr().cast(),
-                        INLINE,
-                    );
-                }
-                self.extras = self.extras_block.as_mut_ptr().cast();
-            } else {
-                self.extras_block
-                    .realloc(new_size)
-                    .expect("erts_realloc ERTS_ALC_T_TMP");
-                self.extras = self.extras_block.as_mut_ptr().cast();
-            }
-            // SAFETY: `len..new_size` is newly added or unused extra storage.
-            unsafe {
-                for index in self.len..new_size {
-                    self.extras.add(index).write(Term::NON_VALUE);
-                }
-            }
-        }
-        self.size = new_size;
-    }
-
-    fn setup_extra(&mut self, size: usize) {
-        if size > INLINE {
-            self.extras_block
-                .realloc(size)
-                .expect("erts_alloc ERTS_ALC_T_TMP");
-            self.extras = self.extras_block.as_mut_ptr().cast();
-        } else {
-            self.extras = self.def_extras;
-        }
-        // SAFETY: `extras` addresses `size` initialized term slots in the stack array or TMP block.
+    if *item_ix == def_item_ix {
+        let block = item_block.get_or_insert_with(|| {
+            AllocBlock::new(ErtsAlcType::TMP, item_words).expect("erts_alloc ERTS_ALC_T_TMP")
+        });
+        // SAFETY: `item_ix` addresses `default_size` live stack entries and the TMP block has
+        // `item_words` words, enough for `size` selectors. The ranges do not overlap.
         unsafe {
-            for index in 0..size {
-                self.extras.add(index).write(Term::NON_VALUE);
+            std::ptr::copy_nonoverlapping(*item_ix, block.as_mut_ptr().cast(), default_size);
+        }
+        *item_ix = block.as_mut_ptr().cast();
+    } else {
+        let block = item_block
+            .as_mut()
+            .expect("spilled item array has a TMP block");
+        block
+            .realloc(item_words)
+            .expect("erts_realloc ERTS_ALC_T_TMP");
+        *item_ix = block.as_mut_ptr().cast();
+    }
+
+    if !item_extra.is_null() {
+        if *item_extra == def_item_extra {
+            let block = extra_block.get_or_insert_with(|| {
+                AllocBlock::new(ErtsAlcType::TMP, *size).expect("erts_alloc ERTS_ALC_T_TMP")
+            });
+            // SAFETY: the inline extra array has `default_size` initialized terms; the TMP block
+            // has `size` term slots and the source and destination do not overlap.
+            unsafe {
+                std::ptr::copy_nonoverlapping(*item_extra, block.as_mut_ptr().cast(), default_size);
+                for index in default_size..*size {
+                    block
+                        .as_mut_ptr()
+                        .cast::<Term>()
+                        .add(index)
+                        .write(Term::NON_VALUE);
+                }
+            }
+            *item_extra = block.as_mut_ptr().cast();
+        } else {
+            let block = extra_block
+                .as_mut()
+                .expect("spilled extra array has a TMP block");
+            block.realloc(*size).expect("erts_realloc ERTS_ALC_T_TMP");
+            *item_extra = block.as_mut_ptr().cast();
+            // SAFETY: `ix..size` is the newly added or unused tail of the resized TMP array.
+            unsafe {
+                for index in ix..*size {
+                    item_extra.add(index).write(Term::NON_VALUE);
+                }
             }
         }
     }
+}
 
-    #[inline(always)]
-    pub(crate) fn len(&self) -> usize {
-        self.len
+/// Point at the caller's inline extra array or allocate and initialize its overflow storage.
+// Port of erts/emulator/beam/erl_bif_info.c (pi_setup_init_extra), OTP-29.1.1.
+pub(crate) fn pi_setup_init_extra(
+    item_extra: &mut *mut Term,
+    def_item_extra: *mut Term,
+    size: usize,
+    default_size: usize,
+    extra_block: &mut Option<AllocBlock>,
+) {
+    if size > default_size {
+        let block = extra_block.get_or_insert_with(|| {
+            AllocBlock::new(ErtsAlcType::TMP, size).expect("erts_alloc ERTS_ALC_T_TMP")
+        });
+        *item_extra = block.as_mut_ptr().cast();
+    } else {
+        *item_extra = def_item_extra;
     }
-
-    #[inline(always)]
-    pub(crate) fn index(&self, index: usize) -> usize {
-        debug_assert!(index < self.len);
-        // SAFETY: the parser initializes each item before increasing `len`.
-        unsafe { self.items.add(index).read() as usize }
-    }
-
-    #[inline(always)]
-    pub(crate) fn extra(&self, index: usize) -> Term {
-        if self.extras.is_null() {
-            return Term::NON_VALUE;
+    // SAFETY: `item_extra` now addresses `size` slots in either the caller's array or TMP block.
+    unsafe {
+        for index in 0..size {
+            item_extra.add(index).write(Term::NON_VALUE);
         }
-        debug_assert!(index < self.len);
-        // SAFETY: `setup_extra` initializes every slot through `size` before its pointer is used.
-        unsafe { self.extras.add(index).read() }
-    }
-
-    #[inline(always)]
-    pub(crate) fn singleton_item(&self) -> bool {
-        self.flags & 1 != 0
-    }
-
-    #[inline(always)]
-    pub(crate) fn always_wrap(&self) -> bool {
-        self.flags & (1 << 1) != 0
-    }
-
-    #[inline(always)]
-    pub(crate) fn want_messages(&self) -> bool {
-        self.flags & (1 << 2) != 0
-    }
-
-    #[inline(always)]
-    pub(crate) fn all_remote_readable(&self) -> bool {
-        self.flags & (1 << 4) == 0
-    }
-
-    #[inline(always)]
-    pub(crate) fn reserve_size(&self) -> usize {
-        self.reserve_size
     }
 }
 
-const KEY_TUPLE2: i32 = 1 << 6;
+/// Store a selector in the live caller array or its TMP expansion.
+// Port of erts/emulator/beam/erl_bif_info.c (process_info_bif), OTP-29.1.1.
+pub(crate) fn pi_store_item(item_ix: *mut i32, ix: usize, value: i32) {
+    // SAFETY: setup reserves the `ix` slot before this write.
+    unsafe { item_ix.add(ix).write(value) };
+}
+
+/// Store an extra selector term in the initialized caller array or its TMP expansion.
+// Port of erts/emulator/beam/erl_bif_info.c (process_info_bif), OTP-29.1.1.
+pub(crate) fn pi_store_extra(item_extra: *mut Term, ix: usize, value: Term) {
+    // SAFETY: `pi_setup_init_extra` or `pi_setup_grow` initialized this slot before this write.
+    unsafe { item_extra.add(ix).write(value) };
+}
+
+/// Read one selector whose slot was initialized by `process_info_setup`.
+// Port of erts/emulator/beam/erl_bif_info.c (erts_process_info), OTP-29.1.1.
+pub(crate) fn pi_item(item_ix: *const i32, ix: usize) -> usize {
+    // SAFETY: the caller uses an index below the setup length, and setup initialized that slot.
+    unsafe { item_ix.add(ix).read() as usize }
+}
+
+/// Read an extra selector term, returning the C null-array sentinel when there is no extra array.
+// Port of erts/emulator/beam/erl_bif_info.c (erts_process_info), OTP-29.1.1.
+pub(crate) fn pi_extra(item_extra: *const Term, ix: usize) -> Term {
+    if item_extra.is_null() {
+        return Term::NON_VALUE;
+    }
+    // SAFETY: each extra slot is initialized before its selector is appended to the item array.
+    unsafe { item_extra.add(ix).read() }
+}

@@ -36,13 +36,14 @@ pub trait FdTable: Send + Sync {
     /// Run `f` on the selection slot of `fd` under the descriptor's lock, then bring the poll
     /// set in line with the directions [`FdSel`] wants polled. The result is the mask of
     /// directions the poller rejected (`ERTS_POLL_EV_NVAL`), `READ | WRITE` bits, which the
-    /// table has already cleared with [`rejected`].
-    fn with_slot(&self, fd: i32, f: &mut dyn FnMut(&mut SelSlot)) -> c_int;
+    /// table has already cleared with [`rejected`]. The boolean argument is true when a
+    /// deletion must be applied by the fallback poller.
+    fn with_slot(&self, fd: i32, f: &mut dyn FnMut(&mut SelSlot, bool)) -> c_int;
 
     /// Complete and re-arm an input port task under the descriptor lock.
     ///
     /// This is `erts_io_notify_port_task_executed(ERTS_PORT_TASK_INPUT)`.
-    fn input_task_executed(&self, fd: i32, f: &mut dyn FnMut(&mut SelSlot)) -> c_int {
+    fn input_task_executed(&self, fd: i32, f: &mut dyn FnMut(&mut SelSlot, bool)) -> c_int {
         self.with_slot(fd, f)
     }
 }
@@ -110,6 +111,8 @@ pub struct FdSel {
     /// `state->driver.nif` while the type is `ERTS_EV_TYPE_NIF`; a pointer, as erts keeps it in
     /// the union of the descriptor state.
     nif: Option<Box<NifSel>>,
+    /// `state->driver.stop.resource` while the type is `ERTS_EV_TYPE_STOP_NIF`.
+    stop_nif: Option<Arc<dyn NifSelectResource>>,
     /// `state->events`: `READ | WRITE`.
     events: c_int,
     /// `ERTS_EV_FLAG_USED`: `ERL_DRV_USE` was given when the events were set.
@@ -120,6 +123,24 @@ pub struct FdSel {
 /// The selection state of one descriptor in the table: allocated by the first selection,
 /// released when nothing is selected any more (`ERTS_EV_TYPE_NONE`).
 pub type SelSlot = Option<Box<FdSel>>;
+
+/// Whether check-I/O still owns a NIF selection after its last readiness event.
+pub fn has_nif_selection(slot: &SelSlot) -> bool {
+    slot.as_ref().is_some_and(|sel| sel.nif.is_some())
+}
+
+/// Whether the descriptor is in `ERTS_EV_TYPE_STOP_NIF`.
+pub fn nif_stop_pending(slot: &SelSlot) -> bool {
+    slot.as_ref().is_some_and(|sel| sel.stop_nif.is_some())
+}
+
+/// Finish `ERTS_EV_TYPE_STOP_NIF` after the fallback pollset reports its deletion.
+// Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io), OTP-29.1.1.
+pub fn finish_nif_stop(slot: &mut SelSlot) -> Option<Arc<dyn NifSelectResource>> {
+    let resource = slot.as_mut()?.stop_nif.take()?;
+    *slot = None;
+    Some(resource)
+}
 
 /// The directions the poll set must hold for `slot` (`active_events`), as `(read, write)`.
 pub fn wanted(slot: &SelSlot) -> (bool, bool) {
@@ -253,23 +274,31 @@ impl Table<'_> {
 /// Run `f` on the slot of `fd` under its lock. The second result is the mask of directions the
 /// poller rejected while the table brought the poll set in line.
 fn locked<R>(fd: i32, f: impl FnOnce(&mut Table) -> R) -> (R, c_int) {
-    locked_using(fd, f, |table, fd, run| table.with_slot(fd, run))
+    locked_using(
+        fd,
+        |table, _| f(table),
+        |table, fd, run| table.with_slot(fd, run),
+    )
 }
 
 fn locked_input_task_executed<R>(fd: i32, f: impl FnOnce(&mut Table) -> R) -> (R, c_int) {
-    locked_using(fd, f, |table, fd, run| table.input_task_executed(fd, run))
+    locked_using(
+        fd,
+        |table, _| f(table),
+        |table, fd, run| table.input_task_executed(fd, run),
+    )
 }
 
 fn locked_using<R>(
     fd: i32,
-    f: impl FnOnce(&mut Table) -> R,
-    lock_slot: impl FnOnce(&dyn FdTable, i32, &mut dyn FnMut(&mut SelSlot)) -> c_int,
+    f: impl FnOnce(&mut Table, bool) -> R,
+    lock_slot: impl FnOnce(&dyn FdTable, i32, &mut dyn FnMut(&mut SelSlot, bool)) -> c_int,
 ) -> (R, c_int) {
     let mut f = Some(f);
     let mut out = None;
-    let mut run = |slot: &mut SelSlot| {
+    let mut run = |slot: &mut SelSlot, lazy_delete| {
         if let Some(f) = f.take() {
-            out = Some(f(&mut Table(slot)));
+            out = Some(f(&mut Table(slot), lazy_delete));
         }
     };
     let rejected_mask = match TABLE.get() {
@@ -277,7 +306,7 @@ fn locked_using<R>(
         // No table (no VM): nothing can be polled.
         None => {
             let mut slot = None;
-            run(&mut slot);
+            run(&mut slot, false);
             rejected(&mut slot)
         }
     };
@@ -515,7 +544,21 @@ pub(crate) fn driver_select(port: &DriverPort, fd: i32, mode: c_int, on: bool) -
             }
         }
         // erl_check_io.c:1049: `ERTS_EV_TYPE_NIF` goes through `drv_select_steal`.
-        let released = if table.get().is_some_and(|s| s.nif.is_some()) {
+        let released = if let Some(state) = table.get_mut()
+            && state.stop_nif.is_some()
+        {
+            // erl_check_io.c:steal_pending_stop_nif. The old NIF must not close a
+            // descriptor the driver is selecting or stopping now.
+            if on || mode & USE_NO_CALLBACK == USE {
+                let stopped = state.stop_nif.take();
+                port.host
+                    .log_error("driver_select called before stop was called for NIF resource\n");
+                stopped
+            } else {
+                port.host.log_error("driver_select ignored repeated call\n");
+                return (Some(false), None, false);
+            }
+        } else if table.get().is_some_and(|s| s.nif.is_some()) {
             steal_from_nif(table, fd, port, mode, on)
         } else {
             None
@@ -648,6 +691,7 @@ fn steal_from_nif(
 enum NifPass {
     /// STOP of a descriptor nobody selected: straight to the stop callback.
     Fast,
+    Pending,
     Ran {
         on: bool,
         mode: c_int,
@@ -673,6 +717,7 @@ pub fn nif_select(
     const CANCEL: c_int = 1 << 3;
     const ERROR: c_int = 1 << 5;
     const STOP_CALLED: c_int = 1;
+    const STOP_SCHEDULED: c_int = 1 << 1;
     const INVALID_EVENT: c_int = 1 << 2;
     const FAILED: c_int = 1 << 3;
     const READ_CANCELLED: c_int = 1 << 4;
@@ -686,138 +731,173 @@ pub fn nif_select(
         return i32::MIN | NOTSUP;
     }
     let mut messages = Some(messages);
-    let (pass, rejected_mask) = locked(fd, |table| {
-        let known = table.contains();
-        let (on, mode) = if mode & STOP != 0 {
-            if !known {
-                // Fast track to the stop callback.
-                return NifPass::Fast;
+    let (pass, rejected_mask) = locked_using(
+        fd,
+        |table, lazy_delete| {
+            let known = table.contains();
+            let (on, mode) = if mode & STOP != 0 {
+                if !known {
+                    // Fast track to the stop callback.
+                    return NifPass::Fast;
+                }
+                (false, READ | WRITE | USE)
+            } else {
+                (mode & CANCEL == 0, mode)
+            };
+            let stop_mode = mode & USE != 0;
+            // Stealing: another resource, or a driver holding one of the selected directions.
+            let mut released = None;
+            if let Some(state) = table.get_mut()
+                && let Some(previous) = &state.stop_nif
+            {
+                if on || (stop_mode && previous.id() != resource.id()) {
+                    released = state.stop_nif.take();
+                    table.remove();
+                    resource
+                        .log_error("enif_select called before stop was called for NIF resource\n");
+                    return NifPass::Ran {
+                        on,
+                        mode,
+                        stop_mode: false,
+                        released,
+                        ret: STOP_SCHEDULED,
+                        old_events: 0,
+                        ctl: 0,
+                        prev: [None, None],
+                    };
+                }
+                resource.log_error("enif_select ignored repeated call\n");
+                return NifPass::Pending;
             }
-            (false, READ | WRITE | USE)
-        } else {
-            (mode & CANCEL == 0, mode)
-        };
-        let stop_mode = mode & USE != 0;
-        // Stealing: another resource, or a driver holding one of the selected directions.
-        let mut released = None;
-        if table.get().is_some_and(|s| s.nif.is_some()) {
-            let other = table
-                .get()
-                .and_then(|s| s.nif.as_ref())
-                .is_some_and(|nif| nif.resource.id() != resource.id());
-            if other {
-                // Port of erl_check_io.c:1722 (nif_select_steal).
-                let text = format!(
-                    "enif_select(_, {fd},{}, {}) stealing control of fd={fd} from {}",
+            if table.get().is_some_and(|s| s.nif.is_some()) {
+                let other = table
+                    .get()
+                    .and_then(|s| s.nif.as_ref())
+                    .is_some_and(|nif| nif.resource.id() != resource.id());
+                if other {
+                    // Port of erl_check_io.c:1722 (nif_select_steal).
+                    let text = format!(
+                        "enif_select(_, {fd},{}, {}) stealing control of fd={fd} from {}",
+                        nif_mode_text(mode),
+                        resource.type_name(),
+                        table.get().map(nif_victim_text).unwrap_or_default()
+                    );
+                    released = deselect_nif(table);
+                    resource.log_error(&text);
+                }
+            } else if table.contains() && need_to_steal(table, mode & (READ | WRITE)) {
+                let mut text = format!(
+                    "enif_select(_, {fd},{}, {}) stealing control of fd={fd} from ",
                     nif_mode_text(mode),
-                    resource.type_name(),
-                    table.get().map(nif_victim_text).unwrap_or_default()
+                    resource.type_name()
                 );
-                released = deselect_nif(table);
+                let mut deselect_mode = 0;
+                if let Some(state) = table.get() {
+                    for (dir, bit) in DIRS.iter().enumerate() {
+                        if mode & bit == 0 {
+                            continue;
+                        }
+                        if let Some(owner) = &state.dirs[dir].owner {
+                            if deselect_mode != 0 {
+                                text.push_str("and ");
+                            }
+                            text.push_str(if dir == 0 {
+                                "input driver "
+                            } else {
+                                "output driver "
+                            });
+                            text.push_str(&format!("{}#Port<0.{}> ", name_part(owner), owner.id));
+                            deselect_mode |= bit;
+                        }
+                    }
+                }
+                text.push('\n');
+                if deselect_mode != 0 {
+                    deselect(table, deselect_mode);
+                }
                 resource.log_error(&text);
             }
-        } else if table.contains() && need_to_steal(table, mode & (READ | WRITE)) {
-            let mut text = format!(
-                "enif_select(_, {fd},{}, {}) stealing control of fd={fd} from ",
-                nif_mode_text(mode),
-                resource.type_name()
-            );
-            let mut deselect_mode = 0;
-            if let Some(state) = table.get() {
+            let state = table.entry();
+            let old_events = state.events;
+            let mut ctl = mode & (READ | WRITE);
+            let mut ret = 0;
+            let mut prev: [Option<Box<dyn NifSelectMessage>>; 2] = [None, None];
+            if on {
+                ctl &= !old_events;
+                state.events |= ctl;
+                if state.nif.is_none() && ctl != 0 {
+                    state.nif = Some(Box::new(NifSel {
+                        resource: Arc::clone(&resource),
+                        messages: [None, None],
+                    }));
+                    resource.keep();
+                }
                 for (dir, bit) in DIRS.iter().enumerate() {
-                    if mode & bit == 0 {
-                        continue;
+                    if ctl & bit != 0 {
+                        arm_dir(state, dir);
                     }
-                    if let Some(owner) = &state.dirs[dir].owner {
-                        if deselect_mode != 0 {
-                            text.push_str("and ");
+                }
+                if let Some(nif) = state.nif.as_mut() {
+                    let messages = messages.take().expect("messages are consumed once");
+                    for (dir, message) in messages.into_iter().enumerate() {
+                        if mode & DIRS[dir] != 0 {
+                            prev[dir] = std::mem::replace(&mut nif.messages[dir], message);
                         }
-                        text.push_str(if dir == 0 {
-                            "input driver "
-                        } else {
-                            "output driver "
-                        });
-                        text.push_str(&format!("{}#Port<0.{}> ", name_part(owner), owner.id));
-                        deselect_mode |= bit;
+                    }
+                }
+            } else {
+                ctl &= old_events;
+                state.events &= !ctl;
+                for (dir, bit) in DIRS.iter().enumerate() {
+                    if ctl & bit != 0 {
+                        disarm(state, dir);
+                    }
+                }
+                if let Some(nif) = state.nif.as_mut() {
+                    if mode & READ != 0 && nif.messages[0].take().is_some() {
+                        ret |= READ_CANCELLED;
+                    }
+                    if mode & WRITE != 0 && nif.messages[1].take().is_some() {
+                        ret |= WRITE_CANCELLED;
+                    }
+                }
+                if stop_mode {
+                    let had_nif = state.nif.take();
+                    state.used = false;
+                    if lazy_delete {
+                        state.stop_nif = Some(had_nif.map_or_else(
+                            || {
+                                resource.keep();
+                                Arc::clone(&resource)
+                            },
+                            |nif| nif.resource,
+                        ));
+                        ret |= STOP_SCHEDULED;
+                    } else {
+                        released = had_nif.map(|nif| nif.resource).or(released);
+                        ret |= STOP_CALLED;
                     }
                 }
             }
-            text.push('\n');
-            if deselect_mode != 0 {
-                deselect(table, deselect_mode);
+            // check_fd_cleanup
+            if table.get().is_some_and(|s| {
+                s.events == 0 && s.nif.is_none() && s.stop_nif.is_none() && !s.used
+            }) {
+                table.remove();
             }
-            resource.log_error(&text);
-        }
-        let state = table.entry();
-        let old_events = state.events;
-        let mut ctl = mode & (READ | WRITE);
-        let mut ret = 0;
-        let mut prev: [Option<Box<dyn NifSelectMessage>>; 2] = [None, None];
-        if on {
-            ctl &= !old_events;
-            state.events |= ctl;
-            if state.nif.is_none() && ctl != 0 {
-                state.nif = Some(Box::new(NifSel {
-                    resource: Arc::clone(&resource),
-                    messages: [None, None],
-                }));
-                resource.keep();
+            NifPass::Ran {
+                on,
+                mode,
+                stop_mode,
+                released,
+                ret,
+                old_events,
+                ctl,
+                prev,
             }
-            for (dir, bit) in DIRS.iter().enumerate() {
-                if ctl & bit != 0 {
-                    arm_dir(state, dir);
-                }
-            }
-            if let Some(nif) = state.nif.as_mut() {
-                let messages = messages.take().expect("messages are consumed once");
-                for (dir, message) in messages.into_iter().enumerate() {
-                    if mode & DIRS[dir] != 0 {
-                        prev[dir] = std::mem::replace(&mut nif.messages[dir], message);
-                    }
-                }
-            }
-        } else {
-            ctl &= old_events;
-            state.events &= !ctl;
-            for (dir, bit) in DIRS.iter().enumerate() {
-                if ctl & bit != 0 {
-                    disarm(state, dir);
-                }
-            }
-            if let Some(nif) = state.nif.as_mut() {
-                if mode & READ != 0 && nif.messages[0].take().is_some() {
-                    ret |= READ_CANCELLED;
-                }
-                if mode & WRITE != 0 && nif.messages[1].take().is_some() {
-                    ret |= WRITE_CANCELLED;
-                }
-            }
-            if stop_mode {
-                // wake_poller == 0: the descriptor is out of the poll set, call stop now.
-                let had_nif = state.nif.take();
-                state.used = false;
-                released = had_nif.map(|nif| nif.resource);
-                ret |= STOP_CALLED;
-            }
-        }
-        // check_fd_cleanup
-        if table
-            .get()
-            .is_some_and(|s| s.events == 0 && s.nif.is_none() && !s.used)
-        {
-            table.remove();
-        }
-        NifPass::Ran {
-            on,
-            mode,
-            stop_mode,
-            released,
-            ret,
-            old_events,
-            ctl,
-            prev,
-        }
-    });
+        },
+        |table, fd, run| table.with_slot(fd, run),
+    );
     let NifPass::Ran {
         on,
         mode,
@@ -829,8 +909,14 @@ pub fn nif_select(
         mut prev,
     } = pass
     else {
-        resource.stop(fd, true);
-        return STOP_CALLED;
+        return match pass {
+            NifPass::Fast => {
+                resource.stop(fd, true);
+                STOP_CALLED
+            }
+            NifPass::Pending => STOP_SCHEDULED,
+            NifPass::Ran { .. } => unreachable!(),
+        };
     };
     let mut extra = None;
     if on && rejected_mask & ctl != 0 {
@@ -868,7 +954,7 @@ pub fn nif_select(
         extra = undone;
         ret = i32::MIN | FAILED;
     }
-    if stop_mode {
+    if stop_mode && ret & STOP_CALLED != 0 {
         resource.stop(fd, true);
     }
     for resource in [released.take(), extra].into_iter().flatten() {

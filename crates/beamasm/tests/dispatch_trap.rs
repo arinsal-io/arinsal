@@ -1,6 +1,8 @@
 #![cfg(target_arch = "aarch64")]
 use arinsal_term_test_symbols as _;
 
+mod common;
+
 use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -8,11 +10,7 @@ use std::sync::{
 
 use arinsal_a64::{buf::CodeBuffer, enc::Gpr, exec::CodeMemory};
 use arinsal_beamasm::{
-    ExitReason, ProcessHeader, SchedulerRegisters,
-    dispatch::{DispatchFragments, DispatchRuntimeHelpers},
-    enter_native,
-    module::BeamModuleAssembler,
-    yield_frag::YieldFragments,
+    ExitReason, ProcessHeader, SchedulerRegisters, enter_native, module::BeamModuleAssembler,
 };
 
 const TRAP_REASON: u64 = 1 << 10;
@@ -75,12 +73,8 @@ fn run(
     extern "C" fn unused_gc() -> i32 {
         0
     }
-    let yields = YieldFragments::new(unused_gc as *const () as usize, 0).unwrap();
-    let fragments = DispatchFragments::with_line_breakpoint_helpers(DispatchRuntimeHelpers {
-        context_switch: yields.context_switch(),
-        ..DispatchRuntimeHelpers::default()
-    })
-    .unwrap();
+    let fragments =
+        common::global_assembler(0, unused_gc as *const () as usize, Default::default());
     let export = Box::leak(Box::new(arinsal_beamasm::bif::ExportEntry::with_addresses(
         arinsal_term::atoms::ERLANG,
         arinsal_term::atoms::ERLANG,

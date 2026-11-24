@@ -118,7 +118,6 @@ pub(crate) struct CodeTables {
 pub(crate) struct CodeMeta {
     pub(crate) beam: BeamFile,
     pub(crate) md5: Option<[u8; 16]>,
-    pub(crate) on_load: Option<(String, u8)>,
     pub(crate) beamasm: Option<Arc<beamasm_integration::CompiledVersion>>,
     /// The `DbgB` chunk decoded at load, one `#{frame_size, vars, calls}` map per item.
     // erts keeps it in the code header (`BeamCodeHeader::debug`) after the file is freed.
@@ -160,7 +159,6 @@ impl CodeMeta {
     pub(crate) fn from_beam_owned(beam: BeamFile, bytes: &[u8]) -> Self {
         Self {
             md5: arinsal_loader::module_uniq(bytes).ok(),
-            on_load: None,
             beamasm: None,
             debug_table: beam.debug_table(),
             beam,
@@ -714,8 +712,12 @@ impl Vm {
         // `hdr->coverage` and `code:get_coverage/2` reads that.
         #[cfg(target_arch = "aarch64")]
         {
-            module.coverage = arinsal_loader::native_coverage(beam, self.coverage_mode())
+            let coverage = arinsal_loader::native_coverage(beam, self.coverage_mode())
                 .map_err(|e| VmError::Load(e.to_string()))?;
+            if let Some((coverage, load_state)) = coverage {
+                module.coverage = Some(coverage);
+                module.coverage_load_state = Some(load_state);
+            }
         }
         if crate::trace_bp::line_breakpoints_instrumented() {
             arinsal_loader::set_native_debug_lines(&mut module, beam);
@@ -762,11 +764,10 @@ impl Vm {
         }
     }
 
-    /// Install the next version of a module, reclaiming a purged predecessor.
+    /// Install the next version of a module after its old version has been purged.
     ///
-    /// Mirrors `code:load_binary` after `code:delete` and `code:purge`: the
-    /// previous old version's slot is reused, so the table does not grow with
-    /// every generation.
+    /// `erts_finish_loading` rejects a module that still has old code. Purge completion
+    /// owns removing that instance and releasing its native resources.
     pub fn load_next_version(&mut self, bytes: &[u8]) -> Result<(), VmError> {
         let mut beam = arinsal_beam::read(bytes).map_err(|e| VmError::Load(e.to_string()))?;
         self.decode_for_native_tables(&mut beam)
@@ -775,17 +776,14 @@ impl Vm {
         let mut module = self.prepare_module(&meta.beam, bytes, meta.md5)?;
         let name = module.name.clone();
         let staging = crate::code_ix::global().start_staging();
-        let mut released = None;
+        let not_purged = staging.with(|tables| tables.loaded.has_old(&name));
+        if not_purged {
+            staging.abort();
+            return Err(VmError::Load(format!("{name}: not_purged")));
+        }
         staging.with(|tables| {
-            if let Some(old_id) = tables.loaded.take_old(&name) {
-                released = tables.release(old_id);
-            }
             tables.intern_fun_entries(&mut module);
         });
-        // The caller holds the staging permission, so this stages without waiting.
-        if let Some(native) = released {
-            native.unpublish();
-        }
         let mut module = module;
         let compile_error = crate::beam_load::load_code(&mut module, &mut meta);
         if meta.beamasm.is_none() {
@@ -869,7 +867,11 @@ impl Vm {
             )));
         }
         self.release_loaded_tables(&mut meta);
-        let on_load = meta.on_load.is_some();
+        let on_load = meta
+            .beamasm
+            .as_ref()
+            .and_then(|native| native.on_load_address())
+            .is_some();
         if !self.install_native(&module, &mut meta, on_load) {
             staging.abort();
             return Err(VmError::Load(format!(
@@ -918,7 +920,14 @@ impl Vm {
         if !duplicates.is_empty() {
             return Err(("duplicated", duplicates));
         }
-        if prepared.len() > 1 && prepared.iter().any(|(_, meta)| meta.on_load.is_some()) {
+        if prepared.len() > 1
+            && prepared.iter().any(|(_, meta)| {
+                meta.beamasm
+                    .as_ref()
+                    .and_then(|native| native.on_load_address())
+                    .is_some()
+            })
+        {
             return Err(("system_limit", names));
         }
         // Port of erts/emulator/beam/beam_bif_load.c:422 and 511-548 (finish_loading:
@@ -945,7 +954,11 @@ impl Vm {
         let mut on_load = Vec::new();
         for (mut module, mut meta) in prepared {
             let name = module.name.clone();
-            let pending = meta.on_load.is_some();
+            let pending = meta
+                .beamasm
+                .as_ref()
+                .and_then(|native| native.on_load_address())
+                .is_some();
             staging.with(|tables| {
                 tables.intern_fun_entries(&mut module);
             });
@@ -1022,7 +1035,7 @@ impl Vm {
                 global || any(&module.name, function, *arity),
             ));
         }
-        crate::beamasm_integration::patch_native_breakpoints(&module.name, &native_patches);
+        crate::beamasm_integration::patch_native_breakpoints(module_id, &native_patches);
         let mut exports_retargeted = false;
         let global_patches = global_patches
             .into_iter()
@@ -1223,14 +1236,26 @@ mod purge_free_tests {
             return;
         };
         let mut vm = crate::boot::test_node();
-        // A module whose load did not make it current (a failed on_load) stays published, so
-        // freeing it has to unpublish its exports.
         let id = vm.load_bytes(&beam).unwrap();
-        crate::natives::code::erts_purge_state().hold_stage_permission_for_test(true);
         let released = crate::code_ix::global().update_active(|tables| tables.release(id));
         let native = released.expect("native code of the old version");
+        native.unpublish();
+        crate::natives::code::erts_purge_state().hold_stage_permission_for_test(true);
         drop(native);
         crate::natives::code::erts_purge_state().hold_stage_permission_for_test(false);
+    }
+
+    #[test]
+    fn loading_next_version_rejects_an_existing_old_instance() {
+        let Some(beam) = beam("-module(purge_free_mod).\n-export([f/0]).\nf() -> ok.\n") else {
+            eprintln!("erlc unavailable; skipping old-instance load test");
+            return;
+        };
+        let mut vm = crate::boot::test_node();
+        vm.load_bytes(&beam).unwrap();
+        vm.load_next_version(&beam).unwrap();
+        let error = vm.load_next_version(&beam).unwrap_err();
+        assert!(error.to_string().contains("not_purged"));
     }
 
     // erts_internal:purge_module/2 `complete` queues the old code's literals for release when

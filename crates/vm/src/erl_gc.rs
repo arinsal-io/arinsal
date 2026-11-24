@@ -75,26 +75,16 @@ pub extern "C" fn erts_garbage_collect_nobump(
     process.heap.abi.fcalls = fcalls;
     let nobj = usize::try_from(nobj).expect("erts_garbage_collect_nobump: nobj >= 0");
     if process.gc_must_fetch_signals() {
-        let fetched = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+        arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
             arinsal_sched::RunCtx::with_current(esdp, |ctx| process.fetch_signals(ctx))
         })
-        .flatten();
-        if !matches!(fetched, Some(Ok(()))) {
-            set_system_limit(process);
-            return 0;
-        }
+        .expect("erts_garbage_collect_nobump runs with scheduler data");
     }
     let reds = crate::raw::beam_common_ffi::with_mut_terms(objv, nobj, |roots| {
         process.ensure_uncharged(need, roots)
     })
     .expect("erts_garbage_collect_nobump: objv holds nobj registers");
     i32::try_from(reds).unwrap_or(i32::MAX).min(fcalls.max(0))
-}
-
-fn set_system_limit(process: &mut Process) {
-    process.heap.abi.exc.freason = exc::EXC_SYSTEM_LIMIT;
-    process.heap.abi.exc.fvalue =
-        crate::native_hooks::raw(Term::atom(arinsal_term::atoms::SYSTEM_LIMIT));
 }
 
 #[cfg(test)]

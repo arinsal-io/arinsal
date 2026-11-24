@@ -10,14 +10,19 @@ use crate::natives::ets;
 use crate::proc_create::EtsInsert;
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
+use arinsal_ets::{Heir, Protection, TableType, WriteConcurrency};
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{MagicBin, Term, TermBuilder, atoms};
+use arinsal_term::{MagicBin, Term, TermBuilder, TermKind, atoms};
 
 static ETS_DELETE_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
 static ETS_SELECT_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
 static ETS_COUNT_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static ETS_SELECT_DELETE_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+static ETS_REPLACE_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
 static ETS_INFO_BINARY_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
@@ -38,6 +43,20 @@ pub(crate) fn init_trap_exports() {
         "count_trap",
         1,
         crate::bif_table::bif!(ets_count_trap_1),
+    );
+    crate::bif_traps::init_hidden_export(
+        &ETS_SELECT_DELETE_TRAP_EXPORT,
+        "ets",
+        "select_delete_trap",
+        1,
+        crate::bif_table::bif!(ets_select_delete_trap_1),
+    );
+    crate::bif_traps::init_hidden_export(
+        &ETS_REPLACE_TRAP_EXPORT,
+        "ets",
+        "replace_trap",
+        1,
+        crate::bif_table::bif!(ets_replace_trap_1),
     );
     crate::bif_traps::init_hidden_export(
         &ETS_DELETE_TRAP_EXPORT,
@@ -70,6 +89,18 @@ pub(crate) fn ets_count_trap_export() -> &'static arinsal_term::ExportEntry {
     ETS_COUNT_TRAP_EXPORT
         .get()
         .expect("ets count trap initialized")
+}
+
+pub(crate) fn ets_select_delete_trap_export() -> &'static arinsal_term::ExportEntry {
+    ETS_SELECT_DELETE_TRAP_EXPORT
+        .get()
+        .expect("ets select_delete trap initialized")
+}
+
+pub(crate) fn ets_replace_trap_export() -> &'static arinsal_term::ExportEntry {
+    ETS_REPLACE_TRAP_EXPORT
+        .get()
+        .expect("ets replace trap initialized")
 }
 
 fn ets_info_binary_export() -> &'static arinsal_term::ExportEntry {
@@ -360,13 +391,6 @@ fn ets_body(process: &mut Process, kind: ets::EtsBif, x: &[Term]) -> Result<Term
         (EtsBif::LookupElement, _) => ets::ets_lookup_element(process, x),
         (EtsBif::UpdateCounter, _) => ets::ets_update_counter(process, x),
         (EtsBif::Delete, 2) => ets::ets_delete_2(process, x),
-        (EtsBif::Info, 2) if x[1] == Term::atom(atoms::BINARY) => {
-            // Port of erts/emulator/beam/erl_db.c (ets_info_2: BIF_TRAP1 ets_info_binary_trap).
-            Err(VmError::TrapExport(crate::ExportTrap::new(
-                ets_info_binary_export(),
-                vec![x[0]],
-            )))
-        }
         _ => ets::ets_call(process, kind, x),
     }
 }
@@ -395,21 +419,6 @@ ets_bif!(
     3
 );
 ets_bif!(
-    ets_lookup_binary_info_2,
-    LookupBinaryInfo,
-    "erts_internal",
-    "ets_lookup_binary_info",
-    2
-);
-ets_bif!(
-    ets_raw_first_1,
-    RawFirst,
-    "erts_internal",
-    "ets_raw_first",
-    1
-);
-ets_bif!(ets_raw_next_2, RawNext, "erts_internal", "ets_raw_next", 2);
-ets_bif!(
     ets_super_user_1,
     SuperUser,
     "erts_internal",
@@ -417,10 +426,6 @@ ets_bif!(
     1
 );
 ets_bif!(ets_new_2, New, "ets", "new", 2);
-ets_bif!(ets_whereis_1, Whereis, "ets", "whereis", 1);
-ets_bif!(ets_rename_2, Rename, "ets", "rename", 2);
-ets_bif!(ets_info_1, Info, "ets", "info", 1);
-ets_bif!(ets_info_2, Info, "ets", "info", 2);
 ets_bif!(ets_delete_1, Delete, "ets", "delete", 1);
 ets_bif!(ets_delete_2, Delete, "ets", "delete", 2);
 ets_bif!(
@@ -430,22 +435,975 @@ ets_bif!(
     "internal_delete_all",
     2
 );
-ets_bif!(ets_setopts_2, SetOpts, "ets", "setopts", 2);
-ets_bif!(ets_take_2, Take, "ets", "take", 2);
-ets_bif!(ets_slot_2, Slot, "ets", "slot", 2);
-ets_bif!(ets_first_1, First, "ets", "first", 1);
-ets_bif!(ets_first_lookup_1, FirstLookup, "ets", "first_lookup", 1);
-ets_bif!(ets_last_1, Last, "ets", "last", 1);
-ets_bif!(ets_last_lookup_1, LastLookup, "ets", "last_lookup", 1);
-ets_bif!(ets_next_2, Next, "ets", "next", 2);
-ets_bif!(ets_next_lookup_2, NextLookup, "ets", "next_lookup", 2);
-ets_bif!(ets_prev_2, Prev, "ets", "prev", 2);
-ets_bif!(ets_prev_lookup_2, PrevLookup, "ets", "prev_lookup", 2);
-ets_bif!(ets_safe_fixtable_2, SafeFixtable, "ets", "safe_fixtable", 2);
-ets_bif!(ets_delete_object_2, DeleteObject, "ets", "delete_object", 2);
+/// `erts_internal:ets_lookup_binary_info/2`.
+// Port of erts/emulator/beam/erl_db.c (`erts_internal_ets_lookup_binary_info_2`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_lookup_binary_info_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<2>(reg);
+    let result = (|| {
+        ets::help_busy_table(process, x[0], false)?;
+        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
+        let super_user = ets::ets_super_user(process);
+        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let registry = rt.ets.read().unwrap();
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
+        let table = registry
+            .get_shared(&tid)
+            .map_err(|error| ets::err(&mut *heap.0, error))?;
+        if !ets::allowed(&table, caller, super_user, false) {
+            return Err(ets::badarg_cause(&mut *heap.0, "access"));
+        }
+        let binaries = table
+            .lookup_binary_info(x[1], &mut heap)
+            .map_err(|error| ets::binary_info_err(&mut *heap.0, error))?;
+        TermBuilder::new(&mut heap)
+            .list_from_iter(binaries)
+            .map_err(|_| ets::system_limit())
+    })();
+    finish(
+        c_p,
+        reg,
+        i,
+        || {
+            crate::bif_table::trap_export(crate::bif_table::bif_index(
+                "erts_internal",
+                "ets_lookup_binary_info",
+                2,
+            ))
+        },
+        result,
+    )
+}
+
+/// `erts_internal:ets_raw_first/1`.
+// Port of erts/emulator/beam/erl_db.c (`erts_internal_ets_raw_first_1`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_raw_first_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<1>(reg);
+    let result = (|| {
+        ets::help_busy_table(process, x[0], false)?;
+        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
+        let super_user = ets::ets_super_user(process);
+        let rt = process.runtime.ok_or_else(ets::badarg)?;
+        let registry = rt.ets.read().unwrap();
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
+        let table = registry
+            .get_shared(&tid)
+            .map_err(|error| ets::err(&mut *heap.0, error))?;
+        if !ets::allowed(&table, caller, super_user, false) {
+            return Err(ets::badarg_cause(&mut *heap.0, "access"));
+        }
+        Ok(table
+            .raw_first(&mut heap)
+            .map_err(|error| ets::err(&mut *heap.0, error))?
+            .unwrap_or(Term::atom(atoms::EOT)))
+    })();
+    finish(
+        c_p,
+        reg,
+        i,
+        || {
+            crate::bif_table::trap_export(crate::bif_table::bif_index(
+                "erts_internal",
+                "ets_raw_first",
+                1,
+            ))
+        },
+        result,
+    )
+}
+
+/// `erts_internal:ets_raw_next/2`.
+// Port of erts/emulator/beam/erl_db.c (`erts_internal_ets_raw_next_2`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_raw_next_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<2>(reg);
+    let result = (|| {
+        ets::help_busy_table(process, x[0], false)?;
+        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
+        let super_user = ets::ets_super_user(process);
+        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let registry = rt.ets.read().unwrap();
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
+        let table = registry
+            .get_shared(&tid)
+            .map_err(|error| ets::err(&mut *heap.0, error))?;
+        if !ets::allowed(&table, caller, super_user, false) {
+            return Err(ets::badarg_cause(&mut *heap.0, "access"));
+        }
+        Ok(table
+            .raw_next(x[1], &mut heap)
+            .map_err(|error| ets::err(&mut *heap.0, error))?
+            .unwrap_or(Term::atom(atoms::EOT)))
+    })();
+    finish(
+        c_p,
+        reg,
+        i,
+        || {
+            crate::bif_table::trap_export(crate::bif_table::bif_index(
+                "erts_internal",
+                "ets_raw_next",
+                2,
+            ))
+        },
+        result,
+    )
+}
+
+/// `ets:whereis/1`.
+// Port of erts/emulator/beam/erl_db.c (`ets_whereis_1`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_whereis_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<1>(reg);
+    let result = (|| {
+        let Some(name) = x[0].as_atom() else {
+            return Err(ets::badarg());
+        };
+        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let registry = rt.ets.read().unwrap();
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        match registry.whereis(name) {
+            Some(tid) => registry
+                .tid_term(&tid, &mut heap)
+                .map_err(|error| ets::err(&mut *heap.0, error)),
+            None => Ok(Term::atom(atoms::UNDEFINED)),
+        }
+    })();
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "whereis", 1)),
+        result,
+    )
+}
+
+/// `ets:slot/2`.
+// Port of erts/emulator/beam/erl_db.c (`ets_slot_2`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_slot_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<2>(reg);
+    let result = (|| {
+        ets::help_busy_table(process, x[0], false)?;
+        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
+        let super_user = ets::ets_super_user(process);
+        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let registry = rt.ets.read().unwrap();
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
+        let table = registry
+            .get_shared(&tid)
+            .map_err(|error| ets::err(&mut *heap.0, error))?;
+        if !ets::allowed(&table, caller, super_user, false) {
+            return Err(ets::badarg_cause(&mut *heap.0, "access"));
+        }
+        let slot =
+            usize::try_from(x[1].as_small().ok_or_else(ets::badarg)?).map_err(|_| ets::badarg())?;
+        Ok(table
+            .slot(slot, &mut heap)
+            .map_err(|error| ets::err(&mut *heap.0, error))?
+            .unwrap_or(Term::atom(atoms::EOT)))
+    })();
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "slot", 2)),
+        result,
+    )
+}
+
+/// `ets:first/1`.
+// Port of erts/emulator/beam/erl_db.c (`ets_first_1`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_first_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<1>(reg);
+    let result = (|| {
+        ets::help_busy_table(process, x[0], false)?;
+        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
+        let super_user = ets::ets_super_user(process);
+        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let registry = rt.ets.read().unwrap();
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
+        let table = registry
+            .get_shared(&tid)
+            .map_err(|error| ets::err(&mut *heap.0, error))?;
+        if !ets::allowed(&table, caller, super_user, false) {
+            return Err(ets::badarg_cause(&mut *heap.0, "access"));
+        }
+        Ok(table
+            .edge(false, &mut heap)
+            .map_err(|error| ets::err(&mut *heap.0, error))?
+            .unwrap_or(Term::atom(atoms::EOT)))
+    })();
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "first", 1)),
+        result,
+    )
+}
+
+/// `ets:last/1`.
+// Port of erts/emulator/beam/erl_db.c (`ets_last_1`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_last_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<1>(reg);
+    let result = (|| {
+        ets::help_busy_table(process, x[0], false)?;
+        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
+        let super_user = ets::ets_super_user(process);
+        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let registry = rt.ets.read().unwrap();
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
+        let table = registry
+            .get_shared(&tid)
+            .map_err(|error| ets::err(&mut *heap.0, error))?;
+        if !ets::allowed(&table, caller, super_user, false) {
+            return Err(ets::badarg_cause(&mut *heap.0, "access"));
+        }
+        Ok(table
+            .edge(true, &mut heap)
+            .map_err(|error| ets::err(&mut *heap.0, error))?
+            .unwrap_or(Term::atom(atoms::EOT)))
+    })();
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "last", 1)),
+        result,
+    )
+}
+
+/// `ets:next/2`.
+// Port of erts/emulator/beam/erl_db.c (`ets_next_2`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_next_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<2>(reg);
+    let result = (|| {
+        ets::help_busy_table(process, x[0], false)?;
+        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
+        let super_user = ets::ets_super_user(process);
+        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let registry = rt.ets.read().unwrap();
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
+        let table = ets::table_guard(&registry, &tid, true, &mut *heap.0)?;
+        if !ets::allowed(&table, caller, super_user, false) {
+            return Err(ets::badarg_cause(&mut *heap.0, "access"));
+        }
+        if ets::end_of_table(x[1]) {
+            return Err(ets::badarg());
+        }
+        Ok(table
+            .next(x[1], &mut heap)
+            .map_err(|error| ets::err(&mut *heap.0, error))?
+            .unwrap_or(Term::atom(atoms::EOT)))
+    })();
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "next", 2)),
+        result,
+    )
+}
+
+/// `ets:prev/2`.
+// Port of erts/emulator/beam/erl_db.c (`ets_prev_2`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_prev_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<2>(reg);
+    let result = (|| {
+        ets::help_busy_table(process, x[0], false)?;
+        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
+        let super_user = ets::ets_super_user(process);
+        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let registry = rt.ets.read().unwrap();
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
+        let table = ets::table_guard(&registry, &tid, true, &mut *heap.0)?;
+        if !ets::allowed(&table, caller, super_user, false) {
+            return Err(ets::badarg_cause(&mut *heap.0, "access"));
+        }
+        if ets::end_of_table(x[1]) {
+            return Err(ets::badarg());
+        }
+        Ok(table
+            .prev(x[1], &mut heap)
+            .map_err(|error| ets::err(&mut *heap.0, error))?
+            .unwrap_or(Term::atom(atoms::EOT)))
+    })();
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "prev", 2)),
+        result,
+    )
+}
+
+/// `ets:rename/2`.
+// Port of erts/emulator/beam/erl_db.c (`ets_rename_2`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_rename_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<2>(reg);
+    let result = (|| {
+        ets::help_busy_table(process, x[0], false)?;
+        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
+        let super_user = ets::ets_super_user(process);
+        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let mut registry = rt.ets.write().unwrap();
+        let heap = ProcessHeapHandle(&mut process.heap);
+        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
+        let named = {
+            let table = registry
+                .get(&tid)
+                .map_err(|error| ets::err(&mut *heap.0, error))?;
+            if table.is_busy() {
+                return Err(VmError::Yield);
+            }
+            if !ets::allowed(&table, caller, super_user, true) {
+                return Err(ets::badarg_cause(&mut *heap.0, "access"));
+            }
+            table.options.named_table
+        };
+        let new_name = x[1].as_atom().ok_or_else(ets::badarg)?;
+        registry
+            .rename(&tid, new_name)
+            .map_err(|error| ets::err(&mut *heap.0, error))?;
+        if named { Ok(x[1]) } else { Ok(x[0]) }
+    })();
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "rename", 2)),
+        result,
+    )
+}
+
+/// `ets:info/1`.
+// Port of erts/emulator/beam/erl_db.c (`ets_info_1`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_info_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<1>(reg);
+    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+        arinsal_sched::RunCtx::with_current(esdp, |ctx| {
+            let caller = process.self_pid().ok_or_else(ets::badarg)?;
+            let args = [x[0]];
+            if let Some(value) = ets::info_counters(process, Some(ctx), caller, &args)? {
+                return Ok(value);
+            }
+            let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+            let registry = rt.ets.read().unwrap();
+            let tid = match ets::resolve(&registry, x[0]) {
+                Ok(tid) => tid,
+                Err(ets::ResolveFail::Missing) => {
+                    return Ok(Term::atom(atoms::UNDEFINED));
+                }
+                Err(ets::ResolveFail::BadType) => {
+                    return Err(ets::badarg_cause(&mut process.heap, "type"));
+                }
+            };
+            let mut heap = ProcessHeapHandle(&mut process.heap);
+            let table = ets::table_guard(&registry, &tid, true, &mut *heap.0)?;
+            table
+                .info_list_for_schedulers(
+                    Term::atom(atoms::NONAME),
+                    &mut heap,
+                    rt.scheduler().map_err(|_| ets::badarg())?.scheduler_count(),
+                )
+                .map_err(|error| ets::err(&mut *heap.0, error))
+        })
+    })
+    .flatten()
+    .expect("native code runs inside an executor slice, which publishes its scheduler data");
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_INFO_1),
+        result,
+    )
+}
+
+/// `ets:info/2`.
+// Port of erts/emulator/beam/erl_db.c (`ets_info_2`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_info_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<2>(reg);
+    if x[1] == Term::atom(atoms::BINARY) {
+        return finish(
+            c_p,
+            reg,
+            i,
+            || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_INFO_2),
+            Err(VmError::TrapExport(crate::ExportTrap::new(
+                ets_info_binary_export(),
+                vec![x[0]],
+            ))),
+        );
+    }
+    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+        arinsal_sched::RunCtx::with_current(esdp, |ctx| {
+            let caller = process.self_pid().ok_or_else(ets::badarg)?;
+            let args = [x[0], x[1]];
+            if let Some(value) = ets::info_counters(process, Some(ctx), caller, &args)? {
+                return Ok(value);
+            }
+            let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+            let registry = rt.ets.read().unwrap();
+            let tid = match ets::resolve(&registry, x[0]) {
+                Ok(tid) => tid,
+                Err(ets::ResolveFail::Missing) => {
+                    return Ok(Term::atom(atoms::UNDEFINED));
+                }
+                Err(ets::ResolveFail::BadType) => {
+                    return Err(ets::badarg_cause(&mut process.heap, "type"));
+                }
+            };
+            let key = ets::info_item_name(x[1]).ok_or_else(ets::badarg)?;
+            let mut heap = ProcessHeapHandle(&mut process.heap);
+            let table = ets::table_guard(&registry, &tid, true, &mut *heap.0)?;
+            let schedulers = if key == "memory" {
+                rt.scheduler().map_err(|_| ets::badarg())?.scheduler_count()
+            } else {
+                1
+            };
+            table
+                .info_item_for_schedulers(key, Term::atom(atoms::NONAME), &mut heap, schedulers)
+                .map_err(|error| ets::err(&mut *heap.0, error))
+        })
+    })
+    .flatten()
+    .expect("native code runs inside an executor slice, which publishes its scheduler data");
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_INFO_2),
+        result,
+    )
+}
+
+/// `ets:setopts/2`.
+// Port of erts/emulator/beam/erl_db.c (`ets_setopts_2`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<2>(reg);
+    let result = (|| {
+        ets::help_busy_table(process, x[0], false)?;
+        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
+        let super_user = ets::ets_super_user(process);
+        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let registry = rt.ets.read().unwrap();
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
+        let mut table = registry
+            .get_mut(&tid)
+            .map_err(|error| ets::err(&mut *heap.0, error))?;
+        if !ets::allowed(&table, caller, super_user, true) {
+            return Err(ets::badarg_cause(&mut *heap.0, "access"));
+        }
+        if table.options.owner != caller {
+            return Err(ets::badarg());
+        }
+        let entries = if x[1].classify() == TermKind::Tuple {
+            vec![x[1]]
+        } else {
+            ets::list(x[1]).ok_or_else(ets::badarg)?
+        };
+        let mut protection = None;
+        let mut heir: Option<Option<Heir>> = None;
+        for option in entries {
+            let owned = arinsal_term::to_owned(option).map_err(|_| ets::badarg())?;
+            let arinsal_etf::OwnedTerm::Tuple(fields) = &owned else {
+                return Err(ets::badarg());
+            };
+            if fields.len() < 2 {
+                return Err(ets::badarg());
+            }
+            let arinsal_etf::OwnedTerm::Atom(name) = &fields[0] else {
+                return Err(ets::badarg());
+            };
+            let name = arinsal_term::global_atoms()
+                .intern(name)
+                .map_err(|_| ets::badarg())?;
+            if Some(name) == ets::ETS_ATOMS.get("protection").copied() {
+                if fields.len() != 2 || protection.is_some() {
+                    return Err(ets::badarg());
+                }
+                let arinsal_etf::OwnedTerm::Atom(value) = &fields[1] else {
+                    return Err(ets::badarg());
+                };
+                protection = Some(match value.as_str() {
+                    "private" => Protection::Private,
+                    "protected" => Protection::Protected,
+                    "public" => Protection::Public,
+                    _ => return Err(ets::badarg()),
+                });
+            } else if Some(name) == ets::ETS_ATOMS.get("heir").copied() {
+                if heir.is_some() {
+                    return Err(ets::badarg());
+                }
+                if fields.len() == 2 && fields[1] == arinsal_etf::OwnedTerm::Atom("none".to_owned())
+                {
+                    heir = Some(None);
+                } else if fields.len() == 2 || fields.len() == 3 {
+                    let pid_term = arinsal_term::from_owned(&fields[1], &mut heap)
+                        .map_err(|_| ets::badarg())?;
+                    let pid = arinsal_sched::Pid::from_term(pid_term).ok_or_else(ets::badarg)?;
+                    let data = if fields.len() == 2 {
+                        Term::atom(atoms::UNDEFINED)
+                    } else {
+                        arinsal_term::from_owned(&fields[2], &mut heap)
+                            .map_err(|_| ets::badarg())?
+                    };
+                    let started = rt
+                        .scheduler()
+                        .map_err(|_| ets::badarg())?
+                        .heir_started_interval(pid);
+                    heir = Some(started.map(|started_interval| Heir {
+                        pid: pid_term,
+                        data,
+                        transfer: fields.len() == 3,
+                        started_interval,
+                    }));
+                } else {
+                    return Err(ets::badarg());
+                }
+            } else {
+                return Err(ets::badarg());
+            }
+        }
+        table
+            .set_access_options(protection, heir.flatten())
+            .map_err(|error| ets::err(&mut *heap.0, error))?;
+        if matches!(heir, Some(None)) {
+            table.options.heir = None;
+        }
+        Ok(Term::atom(atoms::TRUE))
+    })();
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "setopts", 2)),
+        result,
+    )
+}
+
+/// `ets:take/2`.
+// Port of erts/emulator/beam/erl_db.c (`ets_take_2`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_take_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<2>(reg);
+    let result = (|| {
+        ets::help_busy_table(process, x[0], false)?;
+        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
+        let super_user = ets::ets_super_user(process);
+        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let registry = rt.ets.read().unwrap();
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
+        if registry
+            .shared(&tid)
+            .map_err(|error| ets::err(&mut *heap.0, error))?
+            .options()
+            .write_concurrency
+            != WriteConcurrency::Disabled
+        {
+            let table = registry
+                .get_shared(&tid)
+                .map_err(|error| ets::err(&mut *heap.0, error))?;
+            if !ets::allowed(&table, caller, super_user, true) {
+                return Err(ets::badarg_cause(&mut *heap.0, "access"));
+            }
+            if table.options.table_type != TableType::OrderedSet {
+                let values = table
+                    .take_shared(x[1], &mut heap)
+                    .map_err(|error| ets::err(&mut *heap.0, error))?;
+                return ets::output_list(&mut heap, values);
+            }
+        }
+        let mut table = registry
+            .get_mut(&tid)
+            .map_err(|error| ets::err(&mut *heap.0, error))?;
+        if !ets::allowed(&table, caller, super_user, true) {
+            return Err(ets::badarg_cause(&mut *heap.0, "access"));
+        }
+        let values = table
+            .take(x[1], &mut heap)
+            .map_err(|error| ets::err(&mut *heap.0, error))?;
+        ets::output_list(&mut heap, values)
+    })();
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "take", 2)),
+        result,
+    )
+}
+
+/// `ets:first_lookup/1`.
+// Port of erts/emulator/beam/erl_db.c (`ets_first_lookup_1`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_first_lookup_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<1>(reg);
+    let result = (|| {
+        ets::help_busy_table(process, x[0], false)?;
+        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
+        let super_user = ets::ets_super_user(process);
+        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let registry = rt.ets.read().unwrap();
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
+        let table = ets::table_guard(&registry, &tid, true, &mut *heap.0)?;
+        if !ets::allowed(&table, caller, super_user, false) {
+            return Err(ets::badarg_cause(&mut *heap.0, "access"));
+        }
+        match table
+            .edge_lookup(false, &mut heap)
+            .map_err(|error| ets::err(&mut *heap.0, error))?
+        {
+            None => Ok(Term::atom(atoms::EOT)),
+            Some((key, objects)) => ets::lookup_pair(&mut heap, key, objects),
+        }
+    })();
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "first_lookup", 1)),
+        result,
+    )
+}
+
+/// `ets:last_lookup/1`.
+// Port of erts/emulator/beam/erl_db.c (`ets_last_lookup_1`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_last_lookup_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<1>(reg);
+    let result = (|| {
+        ets::help_busy_table(process, x[0], false)?;
+        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
+        let super_user = ets::ets_super_user(process);
+        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let registry = rt.ets.read().unwrap();
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
+        let table = ets::table_guard(&registry, &tid, true, &mut *heap.0)?;
+        if !ets::allowed(&table, caller, super_user, false) {
+            return Err(ets::badarg_cause(&mut *heap.0, "access"));
+        }
+        match table
+            .edge_lookup(true, &mut heap)
+            .map_err(|error| ets::err(&mut *heap.0, error))?
+        {
+            None => Ok(Term::atom(atoms::EOT)),
+            Some((key, objects)) => ets::lookup_pair(&mut heap, key, objects),
+        }
+    })();
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "last_lookup", 1)),
+        result,
+    )
+}
+
+/// `ets:next_lookup/2`.
+// Port of erts/emulator/beam/erl_db.c (`ets_next_lookup_2`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_next_lookup_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<2>(reg);
+    let result = (|| {
+        ets::help_busy_table(process, x[0], false)?;
+        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
+        let super_user = ets::ets_super_user(process);
+        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let registry = rt.ets.read().unwrap();
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
+        let table = ets::table_guard(&registry, &tid, true, &mut *heap.0)?;
+        if !ets::allowed(&table, caller, super_user, false) {
+            return Err(ets::badarg_cause(&mut *heap.0, "access"));
+        }
+        if ets::end_of_table(x[1]) {
+            return Err(ets::badarg());
+        }
+        match table
+            .adjacent_lookup(x[1], false, &mut heap)
+            .map_err(|error| ets::err(&mut *heap.0, error))?
+        {
+            None => Ok(Term::atom(atoms::EOT)),
+            Some((found, objects)) => ets::lookup_pair(&mut heap, found, objects),
+        }
+    })();
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "next_lookup", 2)),
+        result,
+    )
+}
+
+/// `ets:prev_lookup/2`.
+// Port of erts/emulator/beam/erl_db.c (`ets_prev_lookup_2`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_prev_lookup_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<2>(reg);
+    let result = (|| {
+        ets::help_busy_table(process, x[0], false)?;
+        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
+        let super_user = ets::ets_super_user(process);
+        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let registry = rt.ets.read().unwrap();
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
+        let table = ets::table_guard(&registry, &tid, true, &mut *heap.0)?;
+        if !ets::allowed(&table, caller, super_user, false) {
+            return Err(ets::badarg_cause(&mut *heap.0, "access"));
+        }
+        if ets::end_of_table(x[1]) {
+            return Err(ets::badarg());
+        }
+        match table
+            .adjacent_lookup(x[1], true, &mut heap)
+            .map_err(|error| ets::err(&mut *heap.0, error))?
+        {
+            None => Ok(Term::atom(atoms::EOT)),
+            Some((found, objects)) => ets::lookup_pair(&mut heap, found, objects),
+        }
+    })();
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "prev_lookup", 2)),
+        result,
+    )
+}
+
+/// `ets:safe_fixtable/2`.
+// Port of erts/emulator/beam/erl_db.c (`ets_safe_fixtable_2`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_safe_fixtable_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<2>(reg);
+    let result = (|| {
+        ets::help_busy_table(process, x[0], false)?;
+        let caller_pid = process.self_pid().ok_or_else(ets::badarg)?;
+        let caller = caller_pid.to_term().ok_or_else(ets::badarg)?;
+        let super_user = ets::ets_super_user(process);
+        let rt = process.runtime.ok_or_else(ets::badarg)?;
+        let registry = rt.ets.read().unwrap();
+        let tid = {
+            let heap = ProcessHeapHandle(&mut process.heap);
+            ets::handle(&mut *heap.0, &registry, x[0])?
+        };
+        if x[1] == Term::atom(atoms::TRUE) {
+            let table = registry
+                .get_shared(&tid)
+                .map_err(|error| ets::err(&mut process.heap, error))?;
+            if !ets::allowed(&table, caller, super_user, false) {
+                return Err(ets::badarg_cause(&mut process.heap, "access"));
+            }
+            ets::with_current_fixed_tables(process, |process_fixations, process| {
+                let mut heap = ProcessHeapHandle(&mut process.heap);
+                ets::fix_table(&mut heap, &table, caller, process_fixations)
+            })?;
+            drop(table);
+            let _ = rt.publish_proc_flag(caller_pid, arinsal_sched::proc_flags::USING_DB);
+        } else {
+            let fine_hash = tid
+                .with_table_lock(|table| table.options().is_fine_locked_hash())
+                .ok_or_else(ets::badarg)?;
+            let mut table = {
+                let heap = ProcessHeapHandle(&mut process.heap);
+                let table = ets::table_guard(&registry, &tid, fine_hash, &mut *heap.0)?;
+                if !ets::allowed(&table, caller, super_user, false) {
+                    return Err(ets::badarg_cause(&mut *heap.0, "access"));
+                }
+                if x[1] != Term::atom(atoms::FALSE) {
+                    return Err(ets::badarg());
+                }
+                table
+            };
+            ets::with_current_fixed_tables(process, |process_fixations, _| {
+                ets::unfix_table_locked(&mut table, caller, process_fixations)
+            })
+            .map_err(|error| ets::err(&mut process.heap, error))?;
+        }
+        Ok(Term::atom(atoms::TRUE))
+    })();
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "safe_fixtable", 2)),
+        result,
+    )
+}
+
+/// `ets:delete_object/2`.
+// Port of erts/emulator/beam/erl_db.c (`ets_delete_object_2`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_delete_object_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<2>(reg);
+    let result = (|| {
+        ets::help_busy_table(process, x[0], false)?;
+        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
+        let super_user = ets::ets_super_user(process);
+        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let registry = rt.ets.read().unwrap();
+        let heap = ProcessHeapHandle(&mut process.heap);
+        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
+        if registry
+            .shared(&tid)
+            .map_err(|error| ets::err(&mut *heap.0, error))?
+            .options()
+            .write_concurrency
+            != WriteConcurrency::Disabled
+        {
+            let table = registry
+                .get_shared(&tid)
+                .map_err(|error| ets::err(&mut *heap.0, error))?;
+            if !ets::allowed(&table, caller, super_user, true) {
+                return Err(ets::badarg_cause(&mut *heap.0, "access"));
+            }
+            if table
+                .delete_object_shared(x[1])
+                .map_err(|error| ets::err(&mut *heap.0, error))?
+            {
+                return Ok(Term::atom(atoms::TRUE));
+            }
+        }
+        let mut table = registry
+            .get_mut(&tid)
+            .map_err(|error| ets::err(&mut *heap.0, error))?;
+        if !ets::allowed(&table, caller, super_user, true) {
+            return Err(ets::badarg_cause(&mut *heap.0, "access"));
+        }
+        table
+            .delete_object(x[1])
+            .map_err(|error| ets::err(&mut *heap.0, error))?;
+        Ok(Term::atom(atoms::TRUE))
+    })();
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "delete_object", 2)),
+        result,
+    )
+}
+
 ets_bif!(ets_give_away_3, GiveAway, "ets", "give_away", 3);
 ets_bif!(ets_select_1, Select, "ets", "select", 1);
-ets_bif!(ets_select_2, Select, "ets", "select", 2);
+/// `ets:select/2` enters its own `ets_select2` path after the common BIF prologue.
+// Port of erts/emulator/beam/erl_db.c:4000-4015 (`ets_select_2`, `ets_select2`), OTP-29.1.1.
+pub(crate) extern "C" fn ets_select_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let args = bif_args::<2>(reg);
+    let result = ets::ets_select2(process, &args);
+    finish(
+        c_p,
+        reg,
+        i,
+        || {
+            const BIF_NUMBER: usize = crate::bif_table::bif_index("ets", "select", 2);
+            crate::bif_table::trap_export(BIF_NUMBER)
+        },
+        result,
+    )
+}
 ets_bif!(ets_select_3, Select, "ets", "select", 3);
 ets_bif!(
     ets_select_reverse_1,
@@ -516,6 +1474,22 @@ ets_bif!(
     "ets",
     "select_replace",
     2
+);
+ets_bif!(
+    ets_select_delete_trap_1,
+    SelectDeleteTrap,
+    "ets",
+    "select_delete_trap",
+    1,
+    ets_select_delete_trap_export
+);
+ets_bif!(
+    ets_replace_trap_1,
+    SelectReplaceTrap,
+    "ets",
+    "replace_trap",
+    1,
+    ets_replace_trap_export
 );
 ets_bif!(
     ets_lookup_element_3,

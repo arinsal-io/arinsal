@@ -293,7 +293,7 @@ pub(super) fn new_match_program_owner(program: MatchProgram) -> MagicBin {
 
 /// Build a continuation reference with the same identity as its predecessor.
 // Port of erts/emulator/beam/erl_db_hash.c (select_chunk_on_loop_ended), OTP-29.1.1.
-fn match_program_reference<H: HeapAlloc>(heap: &mut H, owner: &MagicBin) -> Term {
+pub(super) fn match_program_reference<H: HeapAlloc>(heap: &mut H, owner: &MagicBin) -> Term {
     TermBuilder::new(heap).magic_ref(MagicBin::clone(owner))
 }
 

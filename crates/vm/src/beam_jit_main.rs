@@ -176,16 +176,8 @@ pub(crate) fn beamasm_init() {
     crate::beamasm_integration::beamasm_init();
     #[cfg(target_arch = "x86_64")]
     x86::beamasm_init();
-}
-
-/// Registers the global assembler code after the node's code-index range slots exist.
-// Port of erts/emulator/beam/jit/beam_jit_main.cpp:327-397 (`beamasm_init` registers ranges),
-// OTP-29.1.1.
-pub(crate) fn register_global_code_ranges() {
     #[cfg(target_arch = "aarch64")]
-    crate::beamasm_integration::register_global_code_ranges();
-    #[cfg(target_arch = "x86_64")]
-    x86::register_global_code_ranges();
+    assert_ne!(process_main_ptr(), 0, "beamasm_init: process_main");
 }
 
 /// Emits the `ErtsCodeInfo`, breakpoint trampoline and `call_nif normal_fptr lib dirty_fptr`
@@ -229,6 +221,13 @@ pub(crate) fn beamasm_emit_call_nif(
 pub(crate) use x86::bga;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86::process_main_ptr;
+
+/// `bga->get_process_main()` on the AArch64 backend.
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:413-418 (process_main), OTP-29.1.1.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn process_main_ptr() -> usize {
+    crate::beamasm_integration::process_main_ptr()
+}
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
@@ -295,16 +294,6 @@ mod x86 {
             return_to_trace: jit.stubs.return_to_trace,
             call_trace_return: jit.stubs.call_trace_return,
         });
-    }
-
-    /// The `erts_beamasm` stub module's code is native code a stack word can return into.
-    /// erts does not enter it into the module ranges (`register_metadata` only tells perf and
-    /// gdb), so `erts_find_function_from_pc` finds no function there.
-    // Port of erts/emulator/beam/jit/beam_jit_main.cpp:327-397, OTP-29.1.1.
-    pub(super) fn register_global_code_ranges() {
-        let jit = bga();
-        arinsal_term::register_native_code_range(jit.stubs.normal_exit, jit.stub_end)
-            .expect("register the erts_beamasm stubs");
     }
 
     /// `bga->get_process_main()`: the generated scheduler loop `void

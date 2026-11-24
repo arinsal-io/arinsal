@@ -923,11 +923,7 @@ fn inspect_frames(process: &Process, max_size: usize, hibernation: Option<u8>) -
         // A trace frame's return address is a CP like any other (erts `is_CP`), of no
         // function (erts_internal_fun_description_from_pc); its data words are its slots.
         let trace_frame = crate::trace::TraceFrameKind::of(raw).is_some();
-        if normal_exit
-            || breakpoint_cleanup
-            || trace_frame
-            || crate::native_bridge::is_native_code_address(raw)
-        {
+        if normal_exit || breakpoint_cleanup || trace_frame || arinsal_term::is_cp(raw as u64) {
             push_frame(&mut frames, current, &slots, current_is_return);
             slots.clear();
             current = raw;
@@ -993,7 +989,8 @@ fn function_info_native(address: usize, is_return_address: bool) -> O {
     } else {
         address
     };
-    let fi = crate::beam_ranges::erts_lookup_function_info(lookup, true);
+    let mut fi = std::mem::MaybeUninit::uninit();
+    let fi = crate::beam_ranges::erts_lookup_function_info(&mut fi, lookup, true);
     if !fi.present() {
         return O::Atom("unknown function".into());
     }
@@ -1009,10 +1006,10 @@ fn function_info_native(address: usize, is_return_address: bool) -> O {
         ),
         (
             O::Atom("line".into()),
-            if fi.loc == crate::beam_ranges::LINE_INVALID_LOCATION {
+            if fi.loc() == crate::beam_ranges::LINE_INVALID_LOCATION {
                 O::Atom("undefined".into())
             } else {
-                O::Int(i64::from(crate::beam_ranges::loc_line(fi.loc)))
+                O::Int(i64::from(crate::beam_ranges::loc_line(fi.loc())))
             },
         ),
     ])

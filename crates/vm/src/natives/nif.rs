@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use arinsal_beamasm::ProcessHeader;
-use arinsal_sched::{Pid, RunCtx, Scheduler, SchedulerType};
+use arinsal_sched::{Pid, Scheduler, SchedulerType};
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, TermKind, VecHeap, from_owned};
 
@@ -274,7 +274,9 @@ impl NifBinding {
         if args.len() != function.arity as usize {
             return None;
         }
-        let pid = thread_hub().and_then(|hub| hub.pid.to_term());
+        let pid = crate::natives::raw::process_from_heap(heap)
+            .and_then(|process| process.self_pid())
+            .and_then(Pid::to_term);
         // Port of erts/emulator/beam/emu/bif_instrs.tab:480-543 (call_nif: `fp = $Func`) and
         // erl_nif.c:3437-3471 (static_schedule_dirty_nif), OTP-29.1.1: a dirty NIF's Func is
         // static_schedule_dirty_* on a normal scheduler. The interpreter has no `call_nif`
@@ -400,7 +402,7 @@ pub(crate) fn beam_jit_call_nif(
         return Term::NON_VALUE;
     };
     let lib = crate::natives::raw::nif_mod(nif_mod);
-    let pid = thread_hub().and_then(|hub| hub.pid.to_term());
+    let pid = c_p.self_pid().and_then(Pid::to_term);
     let current = CurrentNif {
         c_p: std::ptr::from_mut(c_p),
         reg: reg.as_mut_ptr(),
@@ -472,9 +474,6 @@ pub(crate) fn instance_nif_functions(id: usize) -> Option<Vec<(String, u32)>> {
 /// `erl_module_instance.nif` of every module instance with a loaded library. Only loading,
 /// purging and halting read it; a NIF call reaches its library through its [`NifBinding`].
 static MODULE_NIFS: Mutex<Vec<Arc<ModuleNif>>> = Mutex::new(Vec::new());
-/// Runtimes whose processes have called NIFs. erts has one runtime and one process
-/// table; a pid is resolved against the tables registered here (see [`hub_for_pid`]).
-static RUNTIME_HUBS: Mutex<Vec<Hub>> = Mutex::new(Vec::new());
 static SOCKET_REACTOR: OnceLock<Arc<NifSelectReactor>> = OnceLock::new();
 
 fn halt_libraries() -> Vec<Arc<ModuleNif>> {
@@ -504,86 +503,27 @@ pub(crate) fn wait_for_halt_calls() {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct Hub {
-    pub(super) scheduler: Weak<Scheduler<Process>>,
-    pub(super) pid: Pid,
-    pub(super) runtime: &'static crate::process::Runtime,
-    /// The hub a scheduler thread installed for itself: it acts for that scheduler's
-    /// `esdp->current_process`; copies handed out carry the resolved `pid` instead.
-    current: bool,
+fn runtime() -> Option<&'static crate::process::Runtime> {
+    crate::erl_init::erts_runtime()
 }
 
-impl Hub {
-    /// The process this hub acts for: `esdp->current_process` (erts_schedule sets it,
-    /// erl_process.c:10180) on the hub of a scheduler thread that runs a process.
-    fn current_pid(&self) -> Pid {
-        if !self.current {
-            return self.pid;
-        }
-        arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
-            arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.pid())
-        })
-        .flatten()
-        .unwrap_or(self.pid)
-    }
-
-    /// A copy that keeps the current process as of now, like the hub value it replaces.
-    fn resolved(&self) -> Hub {
-        Hub {
-            pid: self.current_pid(),
-            current: false,
-            ..self.clone()
-        }
-    }
-
-    fn set_pid(&mut self, pid: Pid) {
-        self.pid = pid;
-    }
+fn scheduler() -> Option<&'static Arc<Scheduler<Process>>> {
+    runtime()?.scheduler().ok()
 }
 
-/// This thread's hub, resolved to its current process.
-fn thread_hub() -> Option<Hub> {
-    HUB.with(|hub| hub.borrow().as_ref().map(Hub::resolved))
-}
-
-/// The hub of the most recent NIF caller: NIF-created threads and the poller have no
-/// thread-local hub, but erts has one global runtime.
-static GLOBAL_HUB: Mutex<Option<Hub>> = Mutex::new(None);
-
-pub(super) fn current_hub() -> Option<Hub> {
-    thread_hub().or_else(|| GLOBAL_HUB.lock().unwrap().clone())
-}
-
-/// The runtime that owns `pid`: the calling thread's runtime when the pid lives there,
-/// else a registered runtime whose process table holds it, else the calling runtime.
-// Port of erts/emulator/beam/erl_process.h (erts_proc_lookup on the one process table),
-// OTP-29.1.1.
-fn hub_for_pid(pid: Pid) -> Option<Hub> {
-    let owns = |hub: &Hub| {
-        hub.scheduler
-            .upgrade()
-            .is_some_and(|scheduler| scheduler.lookup(pid))
-    };
-    let current = current_hub();
-    if let Some(hub) = current.as_ref().filter(|hub| owns(hub)) {
-        return Some(Hub {
-            pid,
-            current: false,
-            ..hub.clone()
-        });
-    }
-    let registered = RUNTIME_HUBS
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|hub| owns(hub))
-        .cloned();
-    registered.or(current).map(|hub| Hub {
-        pid,
-        current: false,
-        ..hub
+/// `esdp->current_process` on the calling scheduler thread.
+// Port of erts/emulator/beam/erl_process.h (`erts_get_scheduler_data`), OTP-29.1.1.
+fn current_scheduler_pid() -> Option<Pid> {
+    arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+        arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.pid())
     })
+    .flatten()
+}
+
+/// Initialize the one runtime's socket NIF reactor alongside the check-io poller.
+pub(crate) fn init_socket_reactor() {
+    let reactor = SOCKET_REACTOR.get_or_init(|| Arc::new(NifSelectReactor));
+    arinsal_nif_socket::set_reactor(Some(reactor.clone()));
 }
 
 fn owned_local_pid(term: &arinsal_etf::OwnedTerm) -> Option<Pid> {
@@ -596,30 +536,11 @@ fn owned_local_pid(term: &arinsal_etf::OwnedTerm) -> Option<Pid> {
     (node == "nonode@nohost").then(|| Pid::new(*id, *serial))
 }
 
-struct SelectRegistration {
-    id: u64,
-    fd: i32,
-    readable: bool,
-    registration: Option<crate::check_io::Registration>,
-}
-
-struct NifSelectReactor {
-    next_id: std::sync::atomic::AtomicU64,
-    pending: Arc<Mutex<Vec<SelectRegistration>>>,
-}
-
-impl Default for NifSelectReactor {
-    fn default() -> Self {
-        Self {
-            next_id: std::sync::atomic::AtomicU64::new(1),
-            pending: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-}
+struct NifSelectReactor;
 
 impl arinsal_nif_socket::Reactor for NifSelectReactor {
     fn self_pid(&self) -> Option<arinsal_etf::OwnedTerm> {
-        let pid = current_hub()?.current_pid();
+        let pid = current_scheduler_pid()?;
         arinsal_term::to_owned(pid.to_term()?).ok()
     }
 
@@ -630,7 +551,12 @@ impl arinsal_nif_socket::Reactor for NifSelectReactor {
         handle: &arinsal_etf::OwnedTerm,
         reference: &arinsal_etf::OwnedTerm,
     ) -> i32 {
-        self.register(fd, pid, handle, reference, true)
+        super::erl_nif::socket_select(
+            fd,
+            super::erl_nif::SELECT_READ,
+            handle,
+            Some((pid, reference)),
+        )
     }
 
     fn register_write(
@@ -640,69 +566,57 @@ impl arinsal_nif_socket::Reactor for NifSelectReactor {
         handle: &arinsal_etf::OwnedTerm,
         reference: &arinsal_etf::OwnedTerm,
     ) -> i32 {
-        self.register(fd, pid, handle, reference, false)
+        super::erl_nif::socket_select(
+            fd,
+            super::erl_nif::SELECT_WRITE,
+            handle,
+            Some((pid, reference)),
+        )
     }
 
-    fn cancel(&self, fd: i32, read: bool, _reference: &arinsal_etf::OwnedTerm) -> i32 {
-        let cancelled = !self
-            .remove(|entry| entry.fd == fd && entry.readable == read)
-            .is_empty();
-        match (cancelled, read) {
-            (false, _) => 0,
-            (true, true) => arinsal_nif_socket::SELECT_READ_CANCELLED,
-            (true, false) => arinsal_nif_socket::SELECT_WRITE_CANCELLED,
-        }
+    fn cancel(
+        &self,
+        fd: i32,
+        read: bool,
+        handle: &arinsal_etf::OwnedTerm,
+        _reference: &arinsal_etf::OwnedTerm,
+    ) -> i32 {
+        use super::erl_nif::{SELECT_CANCEL, SELECT_READ, SELECT_WRITE, socket_select};
+        socket_select(
+            fd,
+            SELECT_CANCEL | if read { SELECT_READ } else { SELECT_WRITE },
+            handle,
+            None,
+        )
     }
 
-    fn stop(&self, fd: i32) -> i32 {
-        let removed = self.remove(|entry| entry.fd == fd);
-        let mut result = arinsal_nif_socket::SELECT_STOP_CALLED;
-        if removed.contains(&true) {
-            result |= arinsal_nif_socket::SELECT_READ_CANCELLED;
-        }
-        if removed.contains(&false) {
-            result |= arinsal_nif_socket::SELECT_WRITE_CANCELLED;
-        }
-        result
+    fn stop(&self, fd: i32, handle: &arinsal_etf::OwnedTerm) -> i32 {
+        super::erl_nif::socket_select(fd, super::erl_nif::SELECT_STOP, handle, None)
     }
 
     fn monitor(
         &self,
         pid: &arinsal_etf::OwnedTerm,
-        make_target: &mut dyn FnMut(u64) -> arinsal_nif::ResourceMonitor,
-    ) -> Option<u64> {
-        let id = arinsal_sched::unique::next_ref_id();
-        let monitor = Arc::new(make_target(id));
-        let target = owned_local_pid(pid)?;
-        let hub = hub_for_pid(target)?;
-        let scheduler = hub.scheduler.upgrade()?;
-        scheduler
-            .signal(
-                Term::atom(arinsal_term::atoms::SYSTEM),
-                target,
-                arinsal_sched::Signal::MonitorOpaque {
-                    reference: id,
-                    shared: Box::new(arinsal_sched::SharedPayload(monitor)),
-                },
-            )
-            .is_ok()
-            .then_some(id)
+        monitor: arinsal_nif::ResourceMonitor,
+    ) -> Result<(), arinsal_nif::ResourceMonitor> {
+        let (Some(scheduler), Some(target)) = (scheduler(), owned_local_pid(pid)) else {
+            return Err(monitor);
+        };
+        send_resource_monitor(scheduler, target, monitor)
     }
 
     fn demonitor(&self, pid: &arinsal_etf::OwnedTerm, monitor: u64) {
         let Some(target) = owned_local_pid(pid) else {
             return;
         };
-        let Some(hub) = hub_for_pid(target) else {
+        let Some(scheduler) = scheduler() else {
             return;
         };
-        if let Some(scheduler) = hub.scheduler.upgrade() {
-            let _ = scheduler.signal(
-                Term::atom(arinsal_term::atoms::SYSTEM),
-                target,
-                arinsal_sched::Signal::Demonitor(monitor),
-            );
-        }
+        let _ = scheduler.signal(
+            Term::atom(arinsal_term::atoms::SYSTEM),
+            target,
+            arinsal_sched::Signal::Demonitor(monitor),
+        );
     }
 
     fn send(&self, pid: &arinsal_etf::OwnedTerm, message: &arinsal_etf::OwnedTerm) -> bool {
@@ -716,12 +630,12 @@ impl arinsal_nif_socket::Reactor for NifSelectReactor {
             return false;
         }
         let pid = Pid::new(*id, *serial);
-        let Some(hub) = hub_for_pid(pid) else {
+        let Some(scheduler) = scheduler() else {
             return false;
         };
-        let Some(scheduler) = hub.scheduler.upgrade() else {
+        if !scheduler.lookup(pid) {
             return false;
-        };
+        }
         let mut heap = VecHeap::new();
         let Ok(term) = from_owned(message, &mut heap) else {
             return false;
@@ -729,114 +643,14 @@ impl arinsal_nif_socket::Reactor for NifSelectReactor {
         let Ok(envelope) = Message::copy_from(term) else {
             return false;
         };
-        let sender = current_hub().map_or(hub.pid, |current| current.current_pid());
+        let sender = current_scheduler_pid()
+            .and_then(Pid::to_term)
+            .unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED));
         scheduler.send(sender, pid, envelope).is_ok()
     }
 }
 
-impl NifSelectReactor {
-    /// Drop the selections `matches` accepts; the result is the `readable` flag of each.
-    fn remove(&self, matches: impl Fn(&SelectRegistration) -> bool) -> Vec<bool> {
-        let (registrations, removed) = {
-            let mut pending = self.pending.lock().unwrap();
-            let mut registrations = Vec::new();
-            let mut removed = Vec::new();
-            pending.retain(|entry| {
-                let keep = !matches(entry);
-                if !keep {
-                    registrations.push(entry.registration);
-                    removed.push(entry.readable);
-                }
-                keep
-            });
-            (registrations, removed)
-        };
-        for registration in registrations.into_iter().flatten() {
-            crate::check_io::deregister(registration);
-        }
-        removed
-    }
-
-    fn register(
-        &self,
-        fd: i32,
-        pid_term: &arinsal_etf::OwnedTerm,
-        handle: &arinsal_etf::OwnedTerm,
-        reference: &arinsal_etf::OwnedTerm,
-        readable: bool,
-    ) -> i32 {
-        let failed = i32::MIN | arinsal_nif_socket::SELECT_FAILED;
-        let arinsal_etf::OwnedTerm::Pid {
-            node, id, serial, ..
-        } = pid_term
-        else {
-            return failed;
-        };
-        if node != "nonode@nohost" {
-            return failed;
-        }
-        let pid = Pid::new(*id, *serial);
-        let Some(hub) = hub_for_pid(pid) else {
-            return failed;
-        };
-        self.remove(|entry| entry.fd == fd && entry.readable == readable);
-        let id = self
-            .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.pending.lock().unwrap().push(SelectRegistration {
-            id,
-            fd,
-            readable,
-            registration: None,
-        });
-        let pending = Arc::clone(&self.pending);
-        let reference = reference.clone();
-        let handle = handle.clone();
-        let pid_sender = hub.pid;
-        let registration = crate::check_io::register(
-            fd,
-            crate::check_io::InterestSet {
-                readable,
-                writable: !readable,
-            },
-            move |_, _| {
-                pending.lock().unwrap().retain(|entry| entry.id != id);
-                let Some(scheduler) = hub.scheduler.upgrade() else {
-                    return;
-                };
-                let message = arinsal_nif_socket::select_message(&handle, &reference);
-                let mut heap = VecHeap::new();
-                let Ok(term) = from_owned(&message, &mut heap) else {
-                    return;
-                };
-                let Ok(envelope) = Message::copy_from(term) else {
-                    return;
-                };
-                let _ = scheduler.send(pid_sender, pid, envelope);
-            },
-        );
-        if let Ok(registration) = registration {
-            if let Some(entry) = self
-                .pending
-                .lock()
-                .unwrap()
-                .iter_mut()
-                .find(|entry| entry.id == id)
-            {
-                entry.registration = Some(registration);
-            }
-            0
-        } else {
-            self.pending.lock().unwrap().retain(|entry| entry.id != id);
-            failed
-        }
-    }
-}
-
 thread_local! {
-    static HUB: std::cell::RefCell<Option<Hub>> = const { std::cell::RefCell::new(None) };
-    /// Runtime whose scheduler `HUB` refers to, so a repeated install can be skipped.
-    static HUB_RUNTIME: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Prevents sends made by a trace callback from recursively tracing that callback.
     static DIRTY_TRACE_EMISSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -1347,7 +1161,6 @@ impl DirtyNifJob {
         let arity = ep.trampoline.info.mfa.arity;
         let lib = crate::natives::raw::nif_mod(ep.m);
         bset_running_dirty_psflg(process, 0);
-        refresh_hub_native(process);
         Self {
             lib,
             dirty_nif: ep.trampoline.dfunc,
@@ -1365,7 +1178,7 @@ impl DirtyNifJob {
         shadow.heap.abi.ftrace = crate::native_hooks::raw(Term::NIL);
         let process = crate::erl_nfunc_sched::shadow_next(shadow)
             .expect("a dirty NIF shadow links to its process");
-        let pid = thread_hub().and_then(|hub| hub.pid.to_term());
+        let pid = shadow.self_pid().and_then(Pid::to_term);
         let current = CurrentNif {
             c_p: std::ptr::null_mut(),
             reg: reg.as_mut_ptr(),
@@ -1698,7 +1511,8 @@ fn finish_stubs(
             .ok_or_else(|| VmError::Unsupported("nif entry".into()))?;
         let code_info = version.as_ref().and_then(|version| {
             let atom = arinsal_term::global_atoms().get(name)?;
-            version.code_info(atom, *arity)
+            let index = get_func_ix(version.code_header(), atom, *arity)?;
+            version.function(index)
         });
         match code_info {
             Some(ci) => beam_stubv.push(beam_stub(ci, lib, function)?),
@@ -1753,6 +1567,21 @@ fn finish_stubs(
     lib.publishing
         .store(false, std::sync::atomic::Ordering::Release);
     Ok(())
+}
+
+/// Finds `function/arity` in `hdr->functions`, as `load_nif` does before using `functions[ix]`.
+// Port of erts/emulator/beam/erl_nif.c:4437-4452 (get_func_ix), OTP-29.1.1.
+pub(crate) fn get_func_ix(
+    code_hdr: usize,
+    function: arinsal_term::Atom,
+    arity: u8,
+) -> Option<usize> {
+    let function = Term::atom(function).tagged_word();
+    let functions = crate::code_ix::raw::code_header_functions(code_hdr);
+    functions[..functions.len() - 1].iter().position(|&ci| {
+        let mfa = crate::natives::raw::code_info(ci).mfa;
+        mfa.function == function && mfa.arity == usize::from(arity)
+    })
 }
 
 /// The stub of `function`, whose native code begins at the `ErtsCodeInfo` `ci`.
@@ -2151,132 +1980,25 @@ pub(crate) fn erts_load_nif(
     Ok(loaded)
 }
 
-#[inline(never)]
-pub(crate) fn refresh_hub(process: &Process, ctx: &RunCtx<'_, crate::Process>) {
-    let pid = ctx.pid();
-    let current = HUB.with(|hub| {
-        hub.borrow()
-            .as_ref()
-            .is_some_and(|hub| hub.current_pid() == pid)
-    });
-    if !current {
-        install_hub(process, ctx);
-    }
-}
-
-fn install_hub(process: &Process, ctx: &RunCtx<'_, crate::Process>) {
-    install_hub_for(process, ctx.pid());
-}
-
-#[inline(never)]
-pub(crate) fn refresh_hub_native(process: &Process) {
-    let Some(ref pid) = process.self_pid() else {
-        return;
-    };
-    // Every native BIF call lands here: update only the current scheduler's process identity
-    // when its runtime is already bound to this thread.
-    let runtime = process
-        .runtime
-        .as_ref()
-        .map_or(0, |rt| *rt as *const crate::process::Runtime as usize);
-    if HUB_RUNTIME.get() == runtime {
-        // The scheduler thread already has this node's hub. Only the current
-        // pid changes; erts does not republish a global process table for that.
-        HUB.with(|hub| {
-            if let Some(hub) = hub.borrow_mut().as_mut() {
-                hub.set_pid(*pid);
-            }
-        });
-        return;
-    }
-    install_hub_for(process, *pid);
-}
-
-/// Install this scheduler thread's hub for `process`'s runtime, once per scheduler thread: the
-/// installed hub reads the scheduler's `esdp->current_process`, so scheduling a process in
-/// stores nothing here.
-#[inline]
-pub(crate) fn bind_scheduler_hub(process: &Process) {
-    let runtime = process
-        .runtime
-        .as_ref()
-        .map_or(0, |rt| *rt as *const crate::process::Runtime as usize);
-    if runtime == 0 || HUB_RUNTIME.get() == runtime {
-        return;
-    }
-    if let Some(pid) = process.self_pid() {
-        install_hub_for(process, pid);
-    }
-}
-
-fn install_hub_for(process: &Process, pid: Pid) {
-    let Some(runtime) = process.runtime.as_ref() else {
-        return;
-    };
-    let Ok(scheduler) = runtime.scheduler() else {
-        return;
-    };
-    // erts hands NIFs the calling process through the env; switching processes on a
-    // scheduler thread registers nothing globally. Only the thread's caller changes.
-    let runtime_id = *runtime as *const crate::process::Runtime as usize;
-    if HUB_RUNTIME.get() == runtime_id
-        && HUB.with(|hub| {
-            hub.borrow_mut()
-                .as_mut()
-                .map(|hub| hub.set_pid(pid))
-                .is_some()
-        })
-    {
-        return;
-    }
-    let hub = Hub {
-        scheduler: Arc::downgrade(scheduler),
-        pid,
-        runtime,
-        current: false,
-    };
-    // A scheduler thread's own hub acts for its `esdp->current_process`; the copies published
-    // to other threads keep `pid`.
-    let on_scheduler = arinsal_sched::erts_get_scheduler_data::<Process, _>(|_| ()).is_some();
-    HUB.with(|current| {
-        *current.borrow_mut() = Some(Hub {
-            current: on_scheduler,
-            ..hub.clone()
-        });
-    });
-    HUB_RUNTIME.set(runtime_id);
-    *GLOBAL_HUB.lock().unwrap() = Some(hub.clone());
-    {
-        let mut runtimes = RUNTIME_HUBS.lock().unwrap();
-        if !runtimes
-            .iter()
-            .any(|known| std::ptr::eq(known.runtime, hub.runtime))
-        {
-            runtimes.push(hub);
-        }
-    }
-    let reactor = SOCKET_REACTOR.get_or_init(|| {
-        let reactor = Arc::new(NifSelectReactor::default());
-        arinsal_nif_socket::set_reactor(Some(reactor.clone()));
-        reactor
-    });
-    arinsal_nif_socket::set_reactor(Some(reactor.clone()));
-}
-
-// Port of erts/emulator/beam/erl_nif.c:3150-3180 (enif_monitor_process: erts_monitor_create and
+// Port of erts/emulator/beam/erl_nif.c:3933-3986 (enif_monitor_process: erts_monitor_create and
 // erts_proc_sig_send_monitor): the target half goes into the monitored process's monitor tree.
 #[unsafe(no_mangle)]
 pub(crate) extern "Rust" fn erts_proc_sig_send_monitor(
     target: Term,
-    id: u64,
-    monitor: std::sync::Arc<arinsal_nif::ResourceMonitor>,
-) -> bool {
-    let (Some(hub), Some(pid)) = (current_hub(), Pid::from_term(target)) else {
-        return false;
+    monitor: arinsal_nif::ResourceMonitor,
+) -> Result<(), arinsal_nif::ResourceMonitor> {
+    let (Some(scheduler), Some(pid)) = (scheduler(), Pid::from_term(target)) else {
+        return Err(monitor);
     };
-    let Some(scheduler) = hub.scheduler.upgrade() else {
-        return false;
-    };
+    send_resource_monitor(scheduler, pid, monitor)
+}
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor), OTP-29.1.1.
+fn send_resource_monitor(
+    scheduler: &Scheduler<Process>,
+    pid: Pid,
+    monitor: arinsal_nif::ResourceMonitor,
+) -> Result<(), arinsal_nif::ResourceMonitor> {
     // erts_proc_sig_send_monitor of a resource monitor: the origin is no process, so the
     // signal is sent as `am_system`.
     scheduler
@@ -2284,26 +2006,30 @@ pub(crate) extern "Rust" fn erts_proc_sig_send_monitor(
             Term::atom(arinsal_term::atoms::SYSTEM),
             pid,
             arinsal_sched::Signal::MonitorOpaque {
-                reference: id,
-                shared: Box::new(arinsal_sched::SharedPayload(monitor)),
+                reference: monitor.id(),
+                shared: Box::new(arinsal_sched::SharedPayload(Arc::new(monitor))),
             },
         )
-        .is_ok()
+        .map_err(|error| {
+            let (_, arinsal_sched::Signal::MonitorOpaque { shared, .. }) = error.into_parts()
+            else {
+                unreachable!("the scheduler returns the rejected monitor signal");
+            };
+            Process::take_resource_monitor(*shared)
+        })
 }
 
 // erl_nif.c: erts_proc_sig_send_demonitor for a resource monitor.
 #[unsafe(no_mangle)]
 pub(crate) extern "Rust" fn erts_proc_sig_send_demonitor(target: Term, id: u64) {
-    let (Some(hub), Some(pid)) = (current_hub(), Pid::from_term(target)) else {
+    let (Some(scheduler), Some(pid)) = (scheduler(), Pid::from_term(target)) else {
         return;
     };
-    if let Some(scheduler) = hub.scheduler.upgrade() {
-        let _ = scheduler.signal(
-            Term::atom(arinsal_term::atoms::SYSTEM),
-            pid,
-            arinsal_sched::Signal::Demonitor(id),
-        );
-    }
+    let _ = scheduler.signal(
+        Term::atom(arinsal_term::atoms::SYSTEM),
+        pid,
+        arinsal_sched::Signal::Demonitor(id),
+    );
 }
 
 // Port of erts/emulator/beam/erl_nif.c:3586 (enif_thread_type / is_scheduler), OTP-29.1.1.
@@ -2322,17 +2048,17 @@ pub(super) fn thread_type() -> std::ffi::c_int {
     }
 }
 
-pub(super) fn is_process_alive(caller: Term, target: Term) -> bool {
-    let (Some(caller), Some(target)) = (Pid::from_term(caller), Pid::from_term(target)) else {
+pub(super) fn is_process_alive(target: Term) -> bool {
+    let Some(target) = Pid::from_term(target) else {
         return false;
     };
-    let Some(hub) = hub_for_pid(caller) else {
+    let Some(runtime) = runtime() else {
         return false;
     };
-    hub.scheduler
-        .upgrade()
+    runtime
+        .scheduler_if_started()
         .is_some_and(|scheduler| scheduler.lookup(target))
-        && !crate::signals::has_begun_exit(hub.runtime, target)
+        && !crate::signals::has_begun_exit(runtime, target)
 }
 
 // Port of erts/emulator/beam/erl_nif.c:860-1075 (enif_send), OTP-29.1.1.
@@ -2341,19 +2067,17 @@ pub(super) fn is_process_alive(caller: Term, target: Term) -> bool {
 // or process-independent env (an `enif_alloc_env` env has `proc->common.id == ERTS_INVALID_PID`),
 // so `from = c_p ? c_p->common.id : am_undefined`. The receiver is looked up against the
 // process table (`erts_proc_lookup` on a normal scheduler, `erts_pid2proc_opt` elsewhere),
-// not against the caller's scheduler. Arinsal's hook carries that `undefined` sender term into
-// the message and resolves the target's runtime with `hub_for_pid`; it never attributes the
-// send to the `GLOBAL_HUB` process.
+// not against the caller's scheduler. Arinsal resolves it in the one runtime's process table.
 pub(super) fn send_message(caller: Option<Term>, target: Term, message: Term) -> bool {
     let Some(pid) = Pid::from_term(target) else {
         return false;
     };
     let sender = caller.unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED));
     let sender_pid = caller.and_then(Pid::from_term);
-    let Some(hub) = hub_for_pid(pid) else {
+    let Some(runtime) = runtime() else {
         return false;
     };
-    let Some(scheduler) = hub.scheduler.upgrade() else {
+    let Ok(scheduler) = runtime.scheduler() else {
         return false;
     };
     let deliverable = scheduler.lookup(pid);
@@ -2365,13 +2089,11 @@ pub(super) fn send_message(caller: Option<Term>, target: Term, message: Term) ->
         return false;
     };
     if let Some(sender_pid) = sender_pid
-        && crate::trace::is_pid_traced_fl(hub.runtime, sender_pid, crate::trace::SEND)
+        && crate::trace::is_pid_traced_fl(runtime, sender_pid, crate::trace::SEND)
     {
-        // Port of erts/emulator/beam/erl_nif.c:998-1007 (trace_send), OTP-29.1.1: only a
-        // resolved caller (`c_p`) is traced. A `NULL` or process-independent env has no
-        // process, so the send is not a traced `send` from `GLOBAL_HUB`'s pid either.
+        // Port of erts/emulator/beam/erl_nif.c:998-1075 (trace_send), OTP-29.1.1.
         let _ = with_dirty_trace_emission(|| {
-            crate::trace::emit_dirty_send(hub.runtime, sender_pid, target, trace_message)
+            crate::trace::emit_dirty_send(runtime, sender_pid, target, trace_message)
         });
     }
     scheduler.send(sender, pid, message).is_ok()
@@ -2392,23 +2114,22 @@ pub(super) fn charge_send_copy(words: usize) {
 // Port of erts/emulator/beam/erl_nif.c:1149 (call_whereis): the process or port a name
 // is registered for; `enif_get_local_pid`/`enif_get_local_port` check the type.
 pub(super) fn whereis_pid(name: Term) -> Option<Term> {
-    let runtime = current_hub()?.runtime;
+    let runtime = runtime()?;
     let pid = runtime.reg.whereis_proc(name.as_atom()?)?;
     pid.to_term()
 }
 
 pub(super) fn whereis_port(name: Term) -> Option<Term> {
-    let runtime = current_hub()?.runtime;
+    let runtime = runtime()?;
     let id = runtime.reg.whereis_port(name.as_atom()?)?;
     Term::port(id)
 }
 
 // Port of erts/emulator/beam/erl_nif.c:2340 (enif_is_port_alive).
 pub(super) fn port_alive(port: Term) -> bool {
-    let Some(hub) = current_hub() else {
+    let Some(runtime) = runtime() else {
         return false;
     };
-    let runtime = hub.runtime;
     let Some(id) = port.as_port() else {
         return false;
     };
@@ -2417,11 +2138,12 @@ pub(super) fn port_alive(port: Term) -> bool {
 
 // Port of erts/emulator/beam/erl_nif.c:1097 (enif_port_command).
 pub(super) fn port_command(from: Option<Term>, port: Term, data: Term) -> bool {
-    let Some(hub) = current_hub() else {
+    let Some(runtime) = runtime() else {
         return false;
     };
-    let runtime = hub.runtime;
-    let from = from.and_then(Pid::from_term).unwrap_or(hub.pid);
+    let Some(from) = from.and_then(Pid::from_term) else {
+        return false;
+    };
     crate::port::nif_port_command(runtime, port, from, data)
 }
 

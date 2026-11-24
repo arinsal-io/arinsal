@@ -1,4 +1,4 @@
-//! Native execution bridge and registered code metadata.
+//! Native execution bridge and loaded module code-range access.
 
 use super::*;
 use std::fs::{File, OpenOptions};
@@ -93,295 +93,186 @@ fn catch_slot(index: u32) -> Option<usize> {
     crate::beam_catches::beam_catches_car(crate::code_ix::global(), index)
 }
 
-/// Whether a stack word is a catch tag registered by native code (`catch`/`try` in a BeamAsm
-/// frame), whose handler only `next_catch` can resolve.
-pub(crate) fn is_native_catch_tag(word: Term) -> bool {
-    let raw = word.tagged_word();
-    raw & 63 == 0x1b && u32::try_from(raw >> 6).is_ok_and(|index| catch_slot(index).is_some())
-}
-
 /// Native handler address of a catch-table index, if it names native code.
 pub(crate) fn native_catch(index: u32) -> Option<usize> {
     catch_slot(index)
 }
 
-/// A catch the scan found. The stack is unchanged until [`commit_catch`].
-#[derive(Clone, Copy)]
-pub(crate) struct LocatedCatch {
-    /// Stack index of the catch tag.
-    index: usize,
-    /// Stack index `E` resumes at: the catching frame's first Y slot.
-    resume: usize,
-    target: usize,
+/// Read the native catch handler from the active code index.
+// Port of erts/emulator/beam/beam_catches.c:146-154 (beam_catches_car), OTP-29.1.1.
+fn catch_target(process: &Process, index: u32) -> Option<usize> {
+    let code = process
+        .runtime
+        .as_ref()
+        .map_or_else(crate::code_ix::global, |runtime| runtime.code_indexes());
+    crate::beam_catches::beam_catches_car(code, index)
 }
 
-/// What `next_catch`'s walk found: the catch, if any, and whether trace frames lie above it
-/// (on the whole stack when there is no catch). Word-sized on purpose: a trailing `bool` made
-/// the compiler move this struct with overlapping sub-word copies, which stall on
-/// store-to-load forwarding at ~25 ns a raise.
-#[derive(Clone, Copy)]
-struct CatchScan {
-    found: Option<LocatedCatch>,
-    traced: usize,
-}
-
-/// Port of erts/emulator/beam/beam_common.c:580-648 (`next_catch` up to `found_catch`),
-/// OTP-29.1.1. The scan only reads the stack and the active catch table. It does not move
-/// `stop`.
-fn locate_catch(process: &mut Process) -> CatchScan {
-    let heap = &process.heap;
-    // Port of erts/emulator/beam/beam_catches.c:146-154 (`beam_catches_car` reads
-    // `bccix[erts_active_code_ix()]`), OTP-29.1.1: the slot is read directly, a raise allocates
-    // nothing on the process.
-    if let Some(runtime) = process.runtime.as_ref() {
-        return scan_catch(heap, runtime.code_indexes());
-    }
-    scan_catch(heap, crate::code_ix::global())
-}
-
-fn scan_catch(heap: &arinsal_term::ProcessHeap, code: &crate::code_ix::CodeIndexes) -> CatchScan {
-    let mut stack = heap.stack_terms().enumerate();
-    let mut previous_cp = 0usize;
-    let mut seen_cp = false;
-    let mut traced = 0usize;
-    let catches = heap.abi.catches != 0;
-    while let Some((index, word)) = stack.next() {
-        let raw = word.tagged_word();
-        if catches
-            && raw & 63 == 0x1b
-            && let Some(catch_index) = u32::try_from(raw >> 6).ok()
-            && let Some(target) = crate::beam_catches::beam_catches_car(code, catch_index)
-        {
-            // A frame keeps the caller-pushed CP above its Y slots (a call pushes the CP,
-            // `allocate` then reserves the Y slots below it), so the
-            // resumed E is the first Y slot after the last CP below the catch, or the stack top
-            // when the catching frame is the topmost one.
-            let resume = if seen_cp {
-                previous_cp + arinsal_term::CP_WORDS
-            } else {
-                0
-            };
-            return CatchScan {
-                found: Some(LocatedCatch {
-                    index,
-                    resume,
-                    target,
-                }),
-                traced,
-            };
-        }
-        // Port of erl_term.h:1378-1379 (`is_CP`), OTP-29.1.1.
-        if arinsal_term::is_cp(raw) {
-            // Port of erts/emulator/beam/beam_common.c:604-635 (next_catch), OTP-29.1.1: a
-            // trace frame is a CP followed by its data words.
-            if let Some(kind) = crate::trace::TraceFrameKind::of(raw as usize) {
-                traced = 1;
-                previous_cp = index;
-                seen_cp = true;
-                for _ in 0..kind.data_words() {
-                    let _ = stack.next();
-                }
-                continue;
-            }
-            previous_cp = index;
-            seen_cp = true;
-            for _ in 0..arinsal_term::CP_WORDS.saturating_sub(1) {
-                let _ = stack.next();
-            }
-        }
-    }
-    CatchScan {
-        found: None,
-        traced,
+/// Decode the class register written by `handle_error` before the catch walk.
+// Port of erts/emulator/beam/beam_common.c:541-544 (exception_tag), OTP-29.1.1.
+fn exception_class_from_tag(tag: Term) -> arinsal_term::exc::Class {
+    if tag == Term::atom(arinsal_term::atoms::THROW) {
+        arinsal_term::exc::Class::Throw
+    } else if tag == Term::atom(arinsal_term::atoms::EXIT) {
+        arinsal_term::exc::Class::Exit
+    } else {
+        debug_assert_eq!(tag, Term::atom(arinsal_term::atoms::ERROR));
+        arinsal_term::exc::Class::Error
     }
 }
 
-/// Port of erts/emulator/beam/beam_common.c:532-678 (`handle_error` once the trace is saved,
-/// `next_catch`, `found_catch`), OTP-29.1.1: one scan of the stack; the trace frames it
-/// passes report their exception events (`next_catch`), then `found_catch` writes the catch
-/// word, `stop`, x0..x3 and the failure words. Returns the native handler, or `None` when the
-/// stack has no catch and `handle_error` terminates the process.
-#[inline]
-pub(crate) fn native_found_catch(
+/// Find and commit the nearest native catch while processing trace frames in that same walk.
+// Port of erts/emulator/beam/beam_common.c:581-678 (`next_catch`), OTP-29.1.1.
+pub(crate) fn next_catch(
+    vm: &mut Vm,
     process: &mut Process,
-    reg: &mut [Term],
-    class: arinsal_term::exc::Class,
-    reason: Term,
-    trace: Term,
-) -> Option<usize> {
-    // Port of erts/emulator/beam/beam_common.c:529-530 (handle_error: `(c_p->catches > 0 ||
-    // c_p->return_trace_frames > 0) && !(c_p->freason & EXF_PANIC)`), OTP-29.1.1.
-    if (process.heap.abi.catches == 0 && process.return_trace_frames == 0)
-        || process.heap.abi.exc.freason & arinsal_term::exc::EXF_PANIC != 0
-    {
-        return None;
-    }
-    let scan = locate_catch(process);
-    if scan.traced != 0 {
-        next_catch_trace(process, class, reason, scan.found);
-    }
-    let Some(found) = scan.found else {
-        // Port of erts/emulator/beam/beam_common.c:568 (handle_error), OTP-29.1.1.
-        assert!(process.heap.abi.catches == 0, "Catch not found");
-        return None;
+    reg: *mut u64,
+    mut ctx: Option<&mut arinsal_sched::RunCtx<'_, crate::Process>>,
+) -> Result<usize, VmError> {
+    let (mut ptr, stack_end) = {
+        let stack = process.heap.stack_raw_words();
+        (
+            stack.as_ptr() as *mut u64,
+            stack.as_ptr().wrapping_add(stack.len()),
+        )
     };
-    found_catch(process, reg, found, class, reason, trace);
-    Some(found.target)
-}
+    let mut prev = ptr;
+    let mut return_address = 0usize;
+    let active_catches = process.heap.abi.catches > 0;
+    let class = exception_class_from_tag(crate::native_hooks::from_raw(
+        crate::raw::beam_common_ffi::read_word(reg.cast_const(), 3),
+    ));
+    let reason =
+        crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(reg.cast_const(), 1));
+    let mut have_return_to_trace = false;
+    let mut found = None;
 
-/// The trace part of `next_catch`: every exception_trace frame between the stack top and the
-/// catch (the whole stack without one) reports `exception_from`, a plain return_trace frame
-/// is released, and the sessions of the return_to frames passed give the catching function
-/// its `return_to` event.
-// Port of erts/emulator/beam/beam_common.c:600-640 (next_catch: erts_trace_exception for
-// exception_trace frames, return_trace_frames--, return_to marking), OTP-29.1.1.
-#[inline(never)]
-fn next_catch_trace(
-    process: &mut Process,
-    class: arinsal_term::exc::Class,
-    reason: Term,
-    found: Option<LocatedCatch>,
-) {
-    let upto = found.map_or(process.heap.stack_words(), |found| found.index);
-    arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        arinsal_sched::RunCtx::with_current(esdp, |ctx| -> Result<(), VmError> {
-            let vm = &mut Vm {};
-            let mut sessions: Vec<u64> = process
-                .cold
-                .as_mut()
-                .map(|cold| std::mem::take(&mut cold.bif_return_to))
-                .unwrap_or_default();
-            let mut index = 0;
-            while index < upto {
-                let Some((frame, frame_words)) = crate::trace::trace_frame_at(&process.heap, index)
-                else {
-                    index += 1;
-                    continue;
-                };
-                match frame {
-                    crate::trace::TraceFrame::Return {
-                        exception: true,
-                        function_pc,
-                        tracer,
-                        session,
-                    } => {
-                        let class_reason = exceptions::trace_class_reason(process, class, reason)?;
+    while ptr.addr() < stack_end.addr() {
+        let word = crate::raw::beam_common_ffi::read_word(ptr, 0);
+        if word & 63 == 0x1b {
+            if active_catches {
+                let index = u32::try_from(word >> 6).expect("Catch not found");
+                found = Some((index, ptr.addr().wrapping_sub(prev.addr()) / 8));
+                break;
+            }
+            ptr = ptr.wrapping_add(1);
+        } else if arinsal_term::is_cp(word) {
+            prev = ptr;
+            return_address = word as usize;
+            let frame = ptr.wrapping_add(arinsal_term::CP_WORDS);
+            match crate::trace::TraceFrameKind::of(return_address) {
+                Some(crate::trace::TraceFrameKind::ExceptionTrace) => {
+                    let function_pc =
+                        crate::trace::function_pc_from_mfa_word(crate::native_hooks::from_raw(
+                            crate::raw::beam_common_ffi::read_word(frame, 0),
+                        ));
+                    let tracer = crate::native_hooks::from_raw(
+                        crate::raw::beam_common_ffi::read_word(frame, 1),
+                    );
+                    let session = crate::native_hooks::from_raw(
+                        crate::raw::beam_common_ffi::read_word(frame, 2),
+                    );
+                    if let Some(trace_ctx) = ctx.as_deref_mut() {
+                        let class_reason =
+                            match exceptions::trace_class_reason(process, class, reason) {
+                                Ok(value) => value,
+                                Err(error) => {
+                                    crate::trace::release_return_frame(process);
+                                    return Err(error);
+                                }
+                            };
                         crate::trace::native_return_event(
                             vm,
                             process,
-                            ctx,
+                            trace_ctx,
                             function_pc,
                             tracer,
                             session,
                             class_reason,
                             true,
                         )?;
-                    }
-                    crate::trace::TraceFrame::Return { .. } => {
+                    } else {
                         crate::trace::release_return_frame(process);
                     }
-                    crate::trace::TraceFrame::ReturnTo { session } => sessions.push(
-                        crate::trace::session_id_from_frame_term(process, session).unwrap_or(0),
-                    ),
-                    crate::trace::TraceFrame::CallAcc => {}
+                    ptr = ptr.wrapping_add(
+                        arinsal_term::CP_WORDS + crate::trace::BEAM_RETURN_TRACE_FRAME_SZ,
+                    );
                 }
-                index += frame_words;
+                Some(crate::trace::TraceFrameKind::ReturnTrace) => {
+                    crate::trace::release_return_frame(process);
+                    ptr = ptr.wrapping_add(
+                        arinsal_term::CP_WORDS + crate::trace::BEAM_RETURN_TRACE_FRAME_SZ,
+                    );
+                }
+                Some(crate::trace::TraceFrameKind::CallTraceReturn) => {
+                    ptr = ptr.wrapping_add(
+                        arinsal_term::CP_WORDS + crate::trace::BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ,
+                    );
+                }
+                Some(crate::trace::TraceFrameKind::ReturnToTrace) => {
+                    let session = crate::native_hooks::from_raw(
+                        crate::raw::beam_common_ffi::read_word(frame, 0),
+                    );
+                    let weak_id = if session == Term::atom(arinsal_term::atoms::DEFAULT) {
+                        Some(-1)
+                    } else {
+                        session.as_small()
+                    };
+                    if let Some(weak_id) = weak_id {
+                        have_return_to_trace |=
+                            crate::trace::mark_return_to_ref(process, ctx.as_deref_mut(), weak_id);
+                    }
+                    ptr = ptr.wrapping_add(
+                        arinsal_term::CP_WORDS + crate::trace::BEAM_RETURN_TO_TRACE_FRAME_SZ,
+                    );
+                }
+                None => ptr = ptr.wrapping_add(arinsal_term::CP_WORDS),
             }
-            if let Some(found) = found {
-                let target =
-                    crate::beam_ranges::erts_find_function_from_pc(found.target).map(|mfa| {
-                        let (module, function, arity) = mfa_names(mfa);
-                        (module.to_owned(), function.to_owned(), arity as u8)
-                    });
-                crate::trace::unwound_return_to(vm, process, ctx, &sessions, target)?;
-            }
-            Ok(())
-        })
-    })
-    .flatten()
-    .expect("next_catch runs in the process's slice")
-    .expect("next_catch: exception trace event");
-}
+        } else {
+            ptr = ptr.wrapping_add(1);
+        }
+    }
 
-fn exception_class_atom(class: arinsal_term::exc::Class) -> Term {
-    // erts `exception_tag[]` (beam_common.c). These atoms are predefined; interning them
-    // on every throw is not part of the catch path.
-    let atom = match class {
-        arinsal_term::exc::Class::Error => arinsal_term::atoms::ERROR,
-        arinsal_term::exc::Class::Exit => arinsal_term::atoms::EXIT,
-        arinsal_term::exc::Class::Throw => arinsal_term::atoms::THROW,
+    let Some((catch_index, catch_offset)) = found else {
+        if have_return_to_trace {
+            crate::trace::clear_return_to_marks(process, ctx.as_deref_mut());
+        }
+        assert!(!active_catches, "Catch not found");
+        return Ok(0);
     };
-    Term::atom(atom)
-}
 
-pub(crate) fn next_catch(
-    process: &mut Process,
-    reg: &mut [Term],
-    class: arinsal_term::exc::Class,
-    reason: Term,
-    trace: Term,
-) -> Option<usize> {
-    let found = locate_catch(process).found?;
-    // The scheduler resumes the handler through `native_prepare`; the native resolver branches to
-    // it directly, so these Rust-side resume records are this caller's, not `found_catch`'s.
-    process.exc_class = Some(class);
-    found_catch(process, reg, found, class, reason, trace);
-    let handler = found.target;
-    process.native_continuation_resume = true;
-    process.set_native_resume_arity(4);
-    Some(handler)
-}
-
-/// Port of erts/emulator/beam/beam_common.c:532-570 (`handle_error` register writes) and
-/// :650-678 (`found_catch`), OTP-29.1.1. The stack and catch word change only once the scan
-/// found the handler.
-// A function of its own, as `found_catch` in beam_common.c: inlined into the exception
-// resolver it made `try … catch` 6% slower (the resolver's frame and register pressure grew).
-#[inline(never)]
-fn found_catch(
-    process: &mut Process,
-    reg: &mut [Term],
-    found: LocatedCatch,
-    class: arinsal_term::exc::Class,
-    reason: Term,
-    trace: Term,
-) {
-    // `found_catch` clears the catch word, then `c_p->stop = prev; c_p->stop += CP_SIZE`.
-    process.heap.stack_set(found.index, Term::NIL);
-    process.heap.release_stack(found.resume);
-    // Port of erts/emulator/beam/beam_common.c:541-544 (handle_error), OTP-29.1.1:
-    // x0 = THE_NON_VALUE, x1 = reason, x2 = raw stacktrace, x3 = class.
-    reg[0] = Term::NON_VALUE;
-    reg[1] = reason;
-    reg[2] = trace;
-    reg[3] = exception_class_atom(class);
-    // `handle_error` leaves PRIMARY_EXCEPTION in `c_p->freason` across `found_catch`; the catch
-    // code consumes it after THE_NON_VALUE in x0 (beam_common.c:517-525, :650-678).
-    process.heap.abi.ftrace = 0;
-}
-
-fn register_bridge_continuation() -> Result<(), &'static str> {
-    static REGISTERED: OnceLock<Result<(), &'static str>> = OnceLock::new();
-    *REGISTERED.get_or_init(|| {
-        // x86 has no bridge CP: the stack bottom is `beam_normal_exit`, registered with the
-        // `erts_beamasm` module (beamasm_init). Trace returns on x86 are the same module.
-        #[cfg(target_arch = "aarch64")]
-        {
-            let address = arinsal_beamasm::rt::arinsal_enter_native_return as *const () as usize;
-            arinsal_term::register_native_code_range(address, address + 4)?;
+    process.heap.set_stack_pointer(prev);
+    if have_return_to_trace {
+        let target = crate::beam_ranges::erts_find_function_from_pc(return_address).map(|mfa| {
+            let (module, function, arity) = mfa_names(mfa);
+            (module.to_owned(), function.to_owned(), arity as u8)
+        });
+        let refs = crate::trace::tracee_ref_count(process, ctx.as_deref_mut());
+        for index in 0..refs {
+            let Some(session) =
+                crate::trace::marked_return_to_ref(process, ctx.as_deref_mut(), index)
+            else {
+                continue;
+            };
+            let result = if let Some(trace_ctx) = ctx.as_deref_mut() {
+                crate::trace::native_return_to_event(
+                    vm,
+                    process,
+                    trace_ctx,
+                    session,
+                    target.clone(),
+                )
+            } else {
+                Ok(())
+            };
+            crate::trace::clear_return_to_mark(process, ctx.as_deref_mut(), index);
+            result?;
         }
-        #[cfg(target_arch = "aarch64")]
-        for kind in [
-            crate::trace::TraceFrameKind::ReturnTrace,
-            crate::trace::TraceFrameKind::ExceptionTrace,
-            crate::trace::TraceFrameKind::ReturnToTrace,
-            crate::trace::TraceFrameKind::CallTraceReturn,
-        ] {
-            let stub = kind.address();
-            arinsal_term::register_native_code_range(stub, stub + 4)?;
-        }
-        Ok(())
-    })
+    }
+
+    let target = catch_target(process, catch_index).expect("Catch not found");
+    assert!(process.heap.stack_set(catch_offset, Term::NIL));
+    Ok(target)
 }
 
 /// The native exit bridge: the return address of a call without a native caller, erts'
@@ -394,23 +285,17 @@ pub(crate) fn bridge_return_address() -> usize {
 /// `BeamCodeHeader` at `code_hdr` describes.
 // Port of erts/emulator/beam/jit/asm_load.c:1172 (`erts_update_ranges(inst_p->code_hdr,
 // code_size)` in beam_load_finalize_code), OTP-29.1.1.
-pub(crate) fn register_native_module(code_hdr: usize, code_end: usize) -> Result<(), &'static str> {
-    if code_hdr >= code_end {
-        return Err("native module range must be non-empty");
-    }
-    arinsal_term::register_native_code_range(code_hdr, code_end)?;
+pub(crate) fn register_native_module(code_hdr: usize, code_end: usize) {
     if perf_map_enabled() {
         update_perf_map(code_hdr, code_end);
     }
     crate::beam_ranges::erts_update_ranges(code_hdr, code_end - code_hdr);
-    Ok(())
 }
 
 /// Removes a purged module's range from the active code index.
 // Port of erts/emulator/beam/beam_bif_load.c:2274 (`erts_remove_from_ranges(modp->old.code_hdr)`),
 // OTP-29.1.1.
-pub(crate) fn unregister_native_module(code_hdr: usize, code_end: usize) {
-    arinsal_term::unregister_native_code_range(code_hdr, code_end);
+pub(crate) fn unregister_native_module(code_hdr: usize) {
     crate::beam_ranges::erts_remove_from_ranges(code_hdr);
 }
 
@@ -452,16 +337,10 @@ pub(crate) fn erts_codemfa_to_code(mfa: &arinsal_term::ErtsCodeMfa) -> usize {
     std::ptr::from_ref(mfa) as usize + std::mem::size_of::<arinsal_term::ErtsCodeMfa>()
 }
 
-/// Whether `address` is a native code address: module code or global assembler code.
-// Port of erts/emulator/beam/erl_term.h:1375-1379 (`is_CP`), OTP-29.1.1.
-pub(crate) fn is_native_code_address(address: usize) -> bool {
-    arinsal_term::is_native_code_pointer(address)
-}
-
 /// A word the interpreter returns into by continuing native code: a native return address, or
 /// the return address of a trace frame.
 pub(crate) fn is_native_continuation(address: usize) -> bool {
-    crate::trace::TraceFrameKind::of(address).is_some() || is_native_code_address(address)
+    crate::trace::TraceFrameKind::of(address).is_some() || arinsal_term::is_cp(address as u64)
 }
 
 /// The native entry [`native_prepare`] set up: what [`native_exit`] needs once the native
@@ -476,8 +355,8 @@ pub(crate) struct NativeEntry {
 
 /// Set up the entry at `code_address`: everything process_main does between `erts_schedule`
 /// returning and `jmp c_p->i` (copy_in_registers, the heap invariant, `c_p->i`/`c_p->arity`).
-/// A native continuation (`native_arity_set`) with no debug knob set needs no registry
-/// lookup, entry-return peek or bridge registration; a function entry does.
+/// A native continuation (`native_arity_set`) with no debug knob set needs no function lookup
+/// or entry-return peek; a function entry does.
 // Port of erts/emulator/beam/jit/x86/process_main.cpp:265-300 and
 // jit/arm/process_main.cpp:235-317 (copy_in_registers, `br c_p->i`), OTP-29.1.1.
 #[inline(always)]
@@ -588,11 +467,6 @@ fn native_prepare_entry(
     // Debug knobs are environment switches held in one byte: read once per entry.
     let debug = crate::debug_env::slice::get();
     let return_trace = debug & crate::debug_env::slice::RETURN_TRACE != 0;
-    let lifetime_trace = debug & crate::debug_env::slice::LIFETIME_TRACE != 0;
-    if debug & crate::debug_env::slice::BRIDGE_REGISTERED == 0 {
-        register_bridge_continuation().map_err(|error| VmError::Unsupported(error.into()))?;
-        crate::debug_env::slice::set_bridge_registered();
-    }
     if return_trace && let Some(mfa) = crate::beam_ranges::erts_find_function_from_pc(code_address)
     {
         let (module, function, arity) = mfa_names(mfa);
@@ -611,7 +485,7 @@ fn native_prepare_entry(
     // Port of erts/emulator/beam/erl_process.c:10550 and jit/arm/process_main.cpp (a process
     // resumes with the `c_p->arity` live registers its yield site saved), OTP-29.1.1: only a
     // call entry needs the function's arity from the code registry.
-    // One registry lookup gives both the arity of a call entry and whether the address
+    // One code-range lookup gives both the arity of a call entry and whether the address
     // starts a function.
     let function = (!arity_set || !resuming_continuation)
         .then(|| {
@@ -679,12 +553,6 @@ fn native_prepare_entry(
     process.heap.set_native_allocation(true);
     // The scheduler set `esdp->current_process` when it scheduled the process in
     // (Executor::run), so the NIF services native code calls already see this process.
-    if lifetime_trace {
-        eprintln!(
-            "[beamasm-lifetime] enter code={code_address:#x} owner={}",
-            crate::beamasm_integration::owns_native_address(code_address)
-        );
-    }
     Ok(NativeEntry {
         code_address,
         debug,
@@ -972,10 +840,11 @@ extern "C" fn crash_dump_handler(
         "place outside"
     };
     write_line(place);
-    let fi = crate::beam_ranges::erts_lookup_function_info(pc as usize, true);
+    let mut fi = std::mem::MaybeUninit::uninit();
+    let fi = crate::beam_ranges::erts_lookup_function_info(&mut fi, pc as usize, true);
     if fi.present() {
         // The filename is a heap term; the dump names the line only.
-        let (file, line_no) = ("?", crate::beam_ranges::loc_line(fi.loc));
+        let (file, line_no) = ("?", crate::beam_ranges::loc_line(fi.loc()));
         let (module, function, arity) = mfa_names(fi.mfa());
         let mut text = [0u8; 240];
         let mut n = 0;

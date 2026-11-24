@@ -421,6 +421,24 @@ pub(crate) fn children(term: Term) -> Children {
         end: 0,
     }
 }
+
+/// Whether `needle` occurs anywhere in the heap terms reachable from `root`.
+///
+/// Port of `prio_queue_check_recv_marks` in erts/emulator/beam/erl_proc_sig_queue.c:9139-9297,
+/// OTP-29.1.1. The explicit work stack follows list cells, tuple fields, function environments,
+/// and map nodes without encoding or copying the message.
+pub fn term_contains(root: Term, needle: Term) -> bool {
+    let mut work = EStack::<16>::new();
+    work.push(root);
+    while let Some(term) = work.pop() {
+        // `prio_queue_check_recv_marks` only compares reference terms against receive marks.
+        if term.classify() == crate::TermKind::Ref && exact_eq(term, needle) {
+            return true;
+        }
+        work.extend(children(term));
+    }
+    false
+}
 /// Number of words needed for a deep copy, counting shared objects each time.
 /// Port of `erts/emulator/beam/copy.c:88` (`size_object_x`), OTP-29.1.1.
 pub fn size_object(root: Term) -> usize {

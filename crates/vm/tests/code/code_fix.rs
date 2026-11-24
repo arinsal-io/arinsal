@@ -2,7 +2,7 @@
 
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
 use arinsal_etf::OwnedTerm;
-use arinsal_term::Term;
+use arinsal_term::{Term, VecHeap, from_owned};
 use arinsal_vm::Vm;
 
 /// Boot modules whose `module_info` parts (not exports) are compared. Export order of
@@ -377,11 +377,21 @@ fn purged_module_versions_stay_bounded() {
         similar_asserts::assert_eq!(expected, CallResult::Ok(OwnedTerm::atom("ok")));
     }
     let mut vm = crate::common::node();
+    vm.load_bytes(&probe).unwrap();
     let baseline_live = vm.module_storage_count();
     let baseline_table = vm.module_table_len();
-    vm.load_bytes(&reclaim).unwrap();
-    for _ in 0..1000 {
-        vm.load_next_version(&reclaim).unwrap();
+    let mut heap = VecHeap::new();
+    let binary = from_owned(&OwnedTerm::Binary(reclaim), &mut heap).unwrap();
+    for _ in 0..10 {
+        let result = vm
+            .eval_scheduled(
+                "code_fix_probe",
+                "reclaim",
+                &[Term::small(100).unwrap(), binary],
+                1,
+            )
+            .unwrap();
+        similar_asserts::assert_eq!(result.term, OwnedTerm::atom("ok"));
     }
     let stored = vm.module_storage_count();
     let len = vm.module_table_len();

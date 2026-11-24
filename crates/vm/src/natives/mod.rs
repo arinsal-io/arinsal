@@ -90,17 +90,23 @@ pub(crate) fn init_trap_exports() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn every_generated_bif_has_a_direct_table_body() {
+    fn generated_bif_table_has_every_declared_body() {
+        let mut body_count = 0;
+        let mut missing = Vec::new();
         for bif in arinsal_spec::BIFS {
-            let body = crate::bif_table::special(bif.module, bif.name, bif.arity);
-            assert!(
-                body.is_some_and(crate::bif_table::is_body),
-                "{}:{}/{} has no direct bif_table body",
-                bif.module,
-                bif.name,
-                bif.arity
-            );
+            let body = crate::bif_table::function(i32::from(bif.index));
+            if body != 0 {
+                body_count += 1;
+            } else {
+                missing.push((bif.module, bif.name, bif.arity));
+            }
         }
+        similar_asserts::assert_eq!(body_count, arinsal_spec::BIFS.len());
+        similar_asserts::assert_eq!(
+            missing,
+            Vec::<(&str, &str, u8)>::new(),
+            "every OTP bif.tab row has a body in the static table"
+        );
     }
 
     #[test]
@@ -130,8 +136,8 @@ mod tests {
             let mfa = (bif.module, bif.name, bif.arity);
             if former_executor.contains(&mfa) {
                 found += 1;
-                let body = crate::bif_table::special(bif.module, bif.name, bif.arity);
-                assert!(body.is_some_and(crate::bif_table::is_body), "{mfa:?}");
+                let body = crate::bif_table::function(i32::from(bif.index));
+                assert!(crate::bif_table::is_body(body), "{mfa:?}");
             }
         }
         similar_asserts::assert_eq!(

@@ -15,13 +15,14 @@ pub(crate) fn prepare_call(
 ) -> Option<&'static ExportEntry> {
     let export =
         crate::beamasm_integration::line_breakpoint_export(registers.active_code_ix as usize)?;
-    let fi = crate::beam_ranges::erts_lookup_function_info(pc, true);
+    let mut fi = std::mem::MaybeUninit::uninit();
+    let fi = crate::beam_ranges::erts_lookup_function_info(&mut fi, pc, true);
     if !fi.present() {
         return None;
     }
     let function = fi.mfa();
     // `LOC_LINE(fi.loc)` is zero when `erts_lookup_function_info` has no source location.
-    let line = crate::beam_ranges::loc_line(fi.loc);
+    let line = crate::beam_ranges::loc_line(fi.loc());
 
     if export.info.mfa.module == function.module
         && export.info.mfa.function == function.function

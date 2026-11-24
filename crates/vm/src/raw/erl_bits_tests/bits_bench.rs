@@ -1,6 +1,7 @@
+use super::{invoke_erts_bs_start_match_3, process_with_heap};
 use arinsal_bits::{
     MatchOps, SegFlags, SegSize, SegType, Segment, SegmentValue, create_bin, init_writable,
-    private_append, start_match,
+    private_append,
 };
 use arinsal_term::{Term, TermBuilder, VecHeap};
 use arinsal_term_test_symbols as _;
@@ -14,14 +15,16 @@ fn report(name: &str, iterations: usize, elapsed: std::time::Duration) {
     );
 }
 
-fn main() {
+#[test]
+fn bits_bench_uses_raw_match_start() {
     const N: usize = 1_000_000;
     let mut heap = VecHeap::new();
     let source = TermBuilder::new(&mut heap)
         .binary(&[0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0])
         .unwrap();
+    let mut process = process_with_heap(16_384);
     for offset in [0usize, 3] {
-        let context = start_match(source, &mut heap).unwrap().unwrap();
+        let context = invoke_erts_bs_start_match_3(&mut process, source);
         let start = Instant::now();
         let mut sum = 0i64;
         for _ in 0..N {

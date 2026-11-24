@@ -7,41 +7,42 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arinsal_a64::enc::Gpr;
 use arinsal_beamasm::{
-    ErtsMessage, ExitReason, ProcessHeader, SchedulerRegisters, enter_native,
+    ErtsMessage, ExitReason, ProcessHeader, SchedulerRegisters,
+    beam_asm_global::{BeamGlobalAssembler, ProcessOffsets},
+    enter_native,
     module::{ArgVal, BeamModuleAssembler, FinalizedModule},
     receive::ReceiveHooks,
-    receive_frag::{MsgOffsets, ReceiveFragments},
     rt::process_header_mut,
-    yield_frag::YieldFragments,
 };
 
 extern "C" fn unreachable_gc() {
     unreachable!("no receive case collects")
 }
 
-fn fragments() -> &'static ReceiveFragments {
-    static FRAGMENTS: OnceLock<(YieldFragments, ReceiveFragments)> = OnceLock::new();
-    &FRAGMENTS
-        .get_or_init(|| {
-            // No case collects: `garbage_collect` is never entered.
-            let yields = YieldFragments::new(unreachable_gc as *const () as usize, 0).unwrap();
-            let receive = ReceiveFragments::new(
-                receive_helper,
-                decode_dist,
-                wait,
-                wait,
-                yields.context_switch(),
-                MsgOffsets {
-                    sig_qs_save: std::mem::offset_of!(TestProcess, save) as u32,
-                    message_term: 8,
-                    state: 0,
-                    def_arg_reg5: 0,
-                },
-            )
-            .unwrap();
-            (yields, receive)
-        })
-        .1
+fn fragments() -> &'static BeamGlobalAssembler {
+    static FRAGMENTS: OnceLock<BeamGlobalAssembler> = OnceLock::new();
+    FRAGMENTS.get_or_init(|| {
+        // No case collects or raises: `garbage_collect` and `handle_error` are never entered.
+        let unreachable = unreachable_gc as *const () as usize;
+        BeamGlobalAssembler::new(
+            ProcessOffsets {
+                sig_qs_save: std::mem::offset_of!(TestProcess, save) as u32,
+                message_term: 8,
+                state: 0,
+                def_arg_reg5: 0,
+            },
+            unreachable,
+            unreachable,
+            unreachable,
+            receive_helper,
+            decode_dist,
+            wait,
+            wait,
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap()
+    })
 }
 
 /// A process block with `sig_qs.save` after the native prefix.

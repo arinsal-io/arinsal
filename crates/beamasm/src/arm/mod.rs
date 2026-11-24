@@ -4,6 +4,7 @@
 
 pub mod arith;
 pub(crate) mod beam_asm;
+pub mod beam_asm_global;
 pub mod bif;
 pub mod bs_construct;
 pub(crate) mod bs_fast;
@@ -28,7 +29,6 @@ pub(crate) mod regcache;
 #[allow(unsafe_code)]
 pub mod rt;
 pub mod select;
-pub mod yield_frag;
 
 pub use beam_asm::*;
 pub use dump::{DumpError, write_global_note};

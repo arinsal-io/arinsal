@@ -486,8 +486,8 @@ pub(crate) extern "C" fn md5_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -
 }
 
 /// `erlang:md5_trap/2`, the hidden trap target of `md5_1`, installed by `erts_init_trap_export`
-/// (`bif_table::trap_function`). The context is always a binary of `sizeof(erts_md5_state)`
-/// bytes because only `md5_1` and this function trap to it.
+/// (`chksum_md5_2_exp`). The context is always a binary of `sizeof(erts_md5_state)` bytes because
+/// only `md5_1` and this function trap to it.
 // Port of erts/emulator/beam/erl_bif_chksum.c (md5_2), OTP-29.1.1.
 pub(crate) extern "C" fn md5_trap_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arinsal_sched::{Pid, RunCtx, SharedPayload, Signal, psflg};
 
-use arinsal_term::Term;
+use arinsal_term::{Term, TermBuilder};
 
 use crate::process::{Message, Runtime};
 use crate::{Process, VmError};
@@ -244,7 +244,7 @@ pub(crate) fn sync_reply(
     reply: u32,
     asynchronous: bool,
     exiting: bool,
-) -> Result<(), VmError> {
+) {
     let state = ctx.proc_state().load(Ordering::Acquire);
     let atom = if exiting || state & psflg::EXITING != 0 {
         Some(if asynchronous { "exited" } else { "badarg" })
@@ -261,11 +261,13 @@ pub(crate) fn sync_reply(
         Some(name) => crate::atom_cache::put(name),
         None => Term::atom(arinsal_term::Atom(reply)),
     };
-    let tag = tag.into_receiver(process)?;
-    let tuple = process.tuple(&[tag, result])?;
-    let message = Message::copy_from(tuple)?;
-    let _ = ctx.send(requester, message);
-    Ok(())
+    let tag = tag.into_receiver(process);
+    let tuple = TermBuilder::new(&mut process.heap).tuple2(tag, result);
+    let message = Message::copy_from_infallible(tuple);
+    match ctx.send(requester, message) {
+        Ok(()) | Err(arinsal_sched::Error::NoProcess) => {}
+        Err(error) => panic!("a suspend reply has no send error except NoProcess: {error}"),
+    }
 }
 
 /// `resume_process_1` (erl_process.c:9181): drops one suspend of `target` this process holds.

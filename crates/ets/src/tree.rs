@@ -105,6 +105,35 @@ impl TreeRoot {
             .expect("only a plain tree table has counters")
     }
 
+    /// Run the ordered mutation traversal with the table's static stack.
+    // Port of erts/emulator/beam/erl_db_tree.c (db_select_delete_tree, db_select_replace_tree),
+    // OTP-29.1.1.
+    pub(super) fn traverse_modify(
+        &mut self,
+        keypos: usize,
+        operation: super::SelectModify,
+        (bound, after): (Option<Term>, Option<Term>),
+        eligible: impl Fn(Term) -> bool,
+        evaluate: impl FnMut(&StoredTerm) -> Result<Option<crate::catree::SelectModifyAction>, EtsError>,
+    ) -> Result<super::TreeModifyEnd, EtsError> {
+        let counters = self
+            .counters
+            .as_ref()
+            .expect("plain ordered table counters");
+        let stack = self.stack.get_mut();
+        self.version += 1;
+        stack.reset(self.version);
+        crate::dbterm::raw_select::traverse_modify(
+            (&mut self.root, stack),
+            counters,
+            keypos,
+            operation,
+            (bound, after),
+            eligible,
+            evaluate,
+        )
+    }
+
     /// Whether the AVL root has fewer than two nodes, as checked before a CA-tree split.
     // Port of erts/emulator/beam/erl_db_catree.c (less_than_two_elements), OTP-29.1.1.
     pub(super) fn has_fewer_than_two_nodes(&self) -> bool {
@@ -421,21 +450,6 @@ impl Node {
         }
     }
 
-    /// Port of erts/emulator/beam/erl_db_tree.c (traverse_forward), OTP-29.1.1.
-    pub(super) fn walk<'a>(root: &'a TreeRoot, out: &mut Vec<&'a StoredTerm>) {
-        let mut pending = TreeStack::new();
-        let mut current = root.link().as_deref();
-        loop {
-            while let Some(node) = current {
-                pending.push(node);
-                current = node.prefix.left.as_deref();
-            }
-            let Some(node) = pending.pop() else { break };
-            out.push(node);
-            current = node.prefix.right.as_deref();
-        }
-    }
-
     /// Visit each object in key order without materializing an object-reference vector.
     // Port of erts/emulator/beam/erl_db_tree.c (traverse_forward), OTP-29.1.1.
     pub(super) fn walk_each<F>(root: &TreeRoot, visit: &mut F) -> Result<(), EtsError>
@@ -537,6 +551,61 @@ impl Node {
             }
         }
         Ok(false)
+    }
+
+    /// Traverse a range with `DbTreeStack`, as `traverse_forward` and `traverse_backwards` do.
+    // Port of erts/emulator/beam/erl_db_tree.c (`traverse_forward`, `traverse_backwards`,
+    // `find_next`, `find_prev`), OTP-29.1.1.
+    pub(super) fn scan_with_stack<F>(
+        root: &TreeRoot,
+        reverse: bool,
+        eligible: &dyn Fn(Term) -> bool,
+        keypos: usize,
+        visit: &mut F,
+    ) -> Result<bool, EtsError>
+    where
+        F: FnMut(&StoredTerm) -> Result<bool, EtsError>,
+    {
+        if let Some(mut stack) = root.stack.try_lock() {
+            stack.reset(root.version);
+            Self::scan_with_stack_using(root, &mut stack, reverse, eligible, keypos, visit)
+        } else {
+            let mut stack = DbTreeStack::new();
+            stack.reset(root.version);
+            Self::scan_with_stack_using(root, &mut stack, reverse, eligible, keypos, visit)
+        }
+    }
+
+    fn scan_with_stack_using<S: StackStorage, F>(
+        root: &TreeRoot,
+        stack: &mut DbTreeStack<S>,
+        reverse: bool,
+        eligible: &dyn Fn(Term) -> bool,
+        keypos: usize,
+        visit: &mut F,
+    ) -> Result<bool, EtsError>
+    where
+        F: FnMut(&StoredTerm) -> Result<bool, EtsError>,
+    {
+        let Some(mut current) = stack.find_first_eligible(root.link(), reverse, keypos, eligible)
+        else {
+            return Ok(false);
+        };
+        loop {
+            let key = current.key(keypos);
+            let next = if reverse {
+                stack.find_prev(root.link(), key, keypos)
+            } else {
+                stack.find_next(root.link(), key, keypos)
+            };
+            if visit(&current.data)? {
+                return Ok(true);
+            }
+            let Some(next) = next else {
+                return Ok(false);
+            };
+            current = next;
+        }
     }
 
     /// Port of erts/emulator/beam/erl_db_tree.c (analyze_pattern), OTP-29.1.1.
@@ -646,12 +715,13 @@ mod tests {
     }
 
     fn keys(root: &TreeRoot) -> Vec<i64> {
-        let mut objects = Vec::new();
-        Node::walk(root, &mut objects);
-        objects
-            .iter()
-            .map(|object| object.key(1).as_small().unwrap())
-            .collect()
+        let mut keys = Vec::new();
+        Node::walk_each(root, &mut |object| {
+            keys.push(object.key(1).as_small().unwrap());
+            Ok(())
+        })
+        .unwrap();
+        keys
     }
 
     /// Random inserts, replacements and deletes keep the AVL invariants, the item count and

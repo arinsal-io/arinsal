@@ -1,9 +1,13 @@
 #![cfg(target_arch = "aarch64")]
 use arinsal_term_test_symbols as _;
 
+mod common;
+
 use arinsal_a64::enc::Gpr;
 use arinsal_beamasm::{
-    ExitReason, ProcessHeader, SchedulerRegisters, enter_native,
+    ExitReason, ProcessHeader, SchedulerRegisters,
+    beam_asm_global::BeamGlobalAssembler,
+    enter_native,
     module::{ArgVal, BeamModuleAssembler, FinalizedModule},
     types::{ArgType, TypedArg},
 };
@@ -77,27 +81,17 @@ type BinaryRun = dyn Fn(u64, u64) -> u64;
 /// fast paths: the slow paths call the erts runtime (erl_arith.c), which needs the VM, and are
 /// tested by the VM's arithmetic differentials.
 fn new_asm() -> BeamModuleAssembler {
-    use arinsal_beamasm::{raise_frag::RaiseFragments, yield_frag::YieldFragments};
     use std::sync::OnceLock;
-    static YIELD: OnceLock<YieldFragments> = OnceLock::new();
-    static RAISE: OnceLock<RaiseFragments> = OnceLock::new();
+    static GLOBAL: OnceLock<BeamGlobalAssembler> = OnceLock::new();
     extern "C" fn unused() {
         unreachable!("byte tests run only fast paths")
     }
-    let raise = RAISE.get_or_init(|| {
-        let context_switch = YIELD
-            // No case collects: `garbage_collect` is never entered.
-            .get_or_init(|| YieldFragments::new(unused as *const () as usize, 0).unwrap())
-            .context_switch();
-        RaiseFragments::new(
-            unused as *const () as usize,
-            unused as *const () as usize,
-            context_switch,
-        )
-        .unwrap()
+    let ga = GLOBAL.get_or_init(|| {
+        // No case collects: `garbage_collect` is never entered.
+        common::global_assembler(0, unused as *const () as usize, Default::default())
     });
     let mut asm = BeamModuleAssembler::new();
-    asm.set_bif_fragments(raise.bif_fragments());
+    asm.set_bif_fragments(ga.bif_fragments());
     asm
 }
 

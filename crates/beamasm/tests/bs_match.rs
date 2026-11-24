@@ -1,6 +1,8 @@
 #![cfg(target_arch = "aarch64")]
 use arinsal_term_test_symbols as _;
 
+mod common;
+
 use arinsal_a64::enc::Gpr;
 use arinsal_beamasm::{
     ExitReason, ProcessHeader, SchedulerRegisters,
@@ -33,12 +35,18 @@ extern "C" fn gc_helper(
 }
 
 /// The process-wide fragments (`ga`), built once as the VM builds them.
-fn yield_entries() -> arinsal_beamasm::yield_frag::YieldEntries {
-    use arinsal_beamasm::yield_frag::YieldFragments;
-    static FRAGMENTS: std::sync::OnceLock<YieldFragments> = std::sync::OnceLock::new();
-    FRAGMENTS
-        .get_or_init(|| YieldFragments::new(gc_helper as *const () as usize, STATE_OFFSET).unwrap())
-        .entries()
+fn yield_entries() -> arinsal_beamasm::beam_asm_global::YieldEntries {
+    use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
+    static GLOBAL: std::sync::OnceLock<BeamGlobalAssembler> = std::sync::OnceLock::new();
+    GLOBAL
+        .get_or_init(|| {
+            common::global_assembler(
+                STATE_OFFSET,
+                gc_helper as *const () as usize,
+                Default::default(),
+            )
+        })
+        .yield_entries()
 }
 
 fn run_native(
@@ -51,7 +59,7 @@ fn run_native(
     let sliced = builder
         .sub_binary(binary, bit_offset, 8000 - bit_offset)
         .unwrap();
-    let context = builder.match_context(sliced).unwrap();
+    let context = sliced;
 
     let mut asm = BeamModuleAssembler::new();
     asm.set_yield_fragments(yield_entries());
@@ -179,7 +187,7 @@ fn native_i_bs_skip_bits2_advances_the_cursor() {
 }
 
 #[test]
-fn native_unaligned_match_context_fails_a_tail_size_check() {
+fn native_unaligned_sub_binary_fails_a_tail_size_check() {
     let (result, _) = run_native(
         |asm| {
             asm.emit_bs_test_tail2(

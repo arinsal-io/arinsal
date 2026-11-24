@@ -1308,18 +1308,14 @@ impl ProcessHeap {
             old_end: self.words.as_ptr() as usize + self.words.len() * 8,
             new_start: next.as_ptr() as usize + next_stop * 8,
         };
-        let code_ranges = crate::native_code::native_code_ranges();
-        let code_ranges = code_ranges
-            .as_deref()
-            .map_or(&[][..], |ranges| ranges.as_slice());
         // Port of erl_gc.c:520 (copy_erlang_stack): frame pointers move with the stack.
         for (destination, &word) in next.words_mut()[next_stop..]
             .iter_mut()
             .zip(&self.words.words()[self.stop_index()..])
         {
-            *destination = match classify_stack_word(word, stack_move, code_ranges) {
+            *destination = match classify_stack_word(word, stack_move) {
                 StackWord::FramePtr(address) => rebase_address(address, stack_move) as u64,
-                StackWord::Term(_) | StackWord::ReturnAddr(_) => word,
+                StackWord::Term(_) => word,
             };
         }
         // erl_gc.c:563-566: the hole above htop is one heap filler (erts_write_heap_filler), not
@@ -1917,11 +1913,7 @@ impl ProcessHeap {
         let copied = self.htop_index() as u64;
         #[cfg(debug_assertions)]
         {
-            let code_ranges = crate::native_code::native_code_ranges();
-            let code_ranges = code_ranges
-                .as_deref()
-                .map_or(&[][..], |ranges| ranges.as_slice());
-            self.verify_stack_words(code_ranges);
+            self.verify_stack_words();
         }
         // Verify all roots after collection so stale pointers fail where they enter.
         #[cfg(debug_assertions)]
@@ -2297,9 +2289,8 @@ impl ProcessHeap {
                 term.0 = offset_word(term.0, heap_move).unwrap_or(term.0)
             });
         }
-        // Untagged stack words inside the old stack are frame pointers. Return
-        // addresses fail that test and `offset_word` leaves them alone, so the
-        // code-range registry is not consulted. Port of erl_gc.c:3368 (`offset_stack`).
+        // Port of erl_gc.c:3368 (`offset_stack`): `is_CP` words are skipped by
+        // `offset_word`, while frame pointers inside the stack move with it.
         offset_stack_slots(
             self.words
                 .as_ptr()
@@ -2309,20 +2300,15 @@ impl ProcessHeap {
             stack,
             heap_move,
             stack_move,
-            &[],
         );
         #[cfg(debug_assertions)]
         {
-            let code_ranges = crate::native_code::native_code_ranges();
-            let code_ranges = code_ranges
-                .as_deref()
-                .map_or(&[][..], |ranges| ranges.as_slice());
-            self.verify_stack_words(code_ranges);
+            self.verify_stack_words();
         }
     }
 
     #[cfg(debug_assertions)]
-    fn verify_stack_words(&self, code_ranges: &[(usize, usize)]) {
+    fn verify_stack_words(&self) {
         let base = self.words.as_ptr() as usize;
         let stack_start = base + self.stop_index() * 8;
         let stack_end = base + self.words.len() * 8;
@@ -2336,13 +2322,8 @@ impl ProcessHeap {
                 .stack_get(index)
                 .expect("live stack word is present")
                 .tagged_word();
-            match classify_stack_word(word, stack_range, code_ranges) {
+            match classify_stack_word(word, stack_range) {
                 StackWord::Term(_) => {}
-                StackWord::ReturnAddr(address) => assert!(
-                    code_ranges
-                        .iter()
-                        .any(|&(start, end)| address >= start && address < end)
-                ),
                 StackWord::FramePtr(address) => {
                     panic!("frame pointer {address:#x} found on the live stack")
                 }
@@ -2400,20 +2381,10 @@ fn offset_word(word: u64, range: MoveRange) -> Option<u64> {
 
 // Port of erts/emulator/beam/erl_gc.c:3366-3400 (offset_stack), OTP-29.1.1.
 #[inline]
-fn classify_stack_word(
-    word: u64,
-    stack_range: MoveRange,
-    code_ranges: &[(usize, usize)],
-) -> StackWord {
+fn classify_stack_word(word: u64, stack_range: MoveRange) -> StackWord {
     let address = word as usize;
-    if word & 3 == 0 && address >= stack_range.old_start && address < stack_range.old_end {
+    if crate::is_cp(word) && address >= stack_range.old_start && address < stack_range.old_end {
         return StackWord::FramePtr(address);
-    }
-    if word & 3 == 0 {
-        let range_index = code_ranges.partition_point(|range| range.0 <= address);
-        if range_index > 0 && address < code_ranges[range_index - 1].1 {
-            return StackWord::ReturnAddr(address);
-        }
     }
     StackWord::Term(Term(word))
 }
@@ -2511,21 +2482,14 @@ fn offset_young_objects(
 }
 
 // Port of erts/emulator/beam/erl_gc.c:3368-3400 (offset_stack), OTP-29.1.1.
-fn offset_stack_slots(
-    base: *mut u64,
-    count: usize,
-    heap_move: MoveRange,
-    stack_move: MoveRange,
-    code_ranges: &[(usize, usize)],
-) {
+fn offset_stack_slots(base: *mut u64, count: usize, heap_move: MoveRange, stack_move: MoveRange) {
     for index in 0..count {
         // SAFETY: `index` is inside the copied stack or root image.
         unsafe {
             let slot = base.add(index);
             let value = *slot;
-            *slot = match classify_stack_word(value, stack_move, code_ranges) {
+            *slot = match classify_stack_word(value, stack_move) {
                 StackWord::Term(term) => offset_word(term.0, heap_move).unwrap_or(term.0),
-                StackWord::ReturnAddr(address) => address as u64,
                 StackWord::FramePtr(address) => rebase_address(address, stack_move) as u64,
             };
         }

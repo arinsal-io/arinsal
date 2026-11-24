@@ -7,6 +7,8 @@ use arinsal_term_test_symbols as _;
 
 mod codec;
 pub mod gens;
+mod nif;
+pub use nif::{start_nif_test_scheduler, wait_for_nif_test_aux_work};
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod raw;

@@ -2,7 +2,7 @@
 //!
 //! Port of erts/emulator/beam/beam_common.c, OTP-29.1.1.
 
-use crate::Process;
+use crate::{Process, Vm};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_maps::MapError;
 use arinsal_term::{Term, TermBuilder, exc};
@@ -76,7 +76,7 @@ pub(crate) fn erts_hibernate(c_p: &mut Process, regs: &mut [Term], arity: usize)
 fn hibernate_mq_empty_after_fetch(c_p: &mut Process) -> bool {
     arinsal_sched::erts_proc_sched_data(c_p, |process, esdp| {
         arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-            let _ = process.fetch_signals(ctx);
+            process.fetch_signals(ctx);
             process.inbox.is_empty()
         })
     })
@@ -147,25 +147,11 @@ pub extern "C" fn handle_error(
     reg: *mut u64,
     bif_mfa: *const arinsal_term::ErtsCodeMfa,
 ) -> usize {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
-    let Some((process, registers)) = crate::native_hooks::scheduler_registers_at(
-        process,
-        arinsal_beamasm::SchedulerRegisters::from_reg(reg),
-    ) else {
-        return 0;
-    };
-    let registers = &mut registers.x_reg_array[..];
+    let process = crate::raw::beam_common_ffi::process_mut(c_p);
     let (mut pc, mut bif_info) = (pc, bif_mfa as usize as u64);
     // Port of erts/emulator/beam/beam_common.c:458-459 (handle_error), OTP-29.1.1.
     if process.heap.abi.exc.freason & arinsal_term::exc::EXF_RESTORE_NFUNC != 0 {
-        crate::erl_nfunc_sched::erts_nfunc_restore_error(
-            process,
-            &mut pc,
-            registers,
-            &mut bif_info,
-        );
+        crate::erl_nfunc_sched::erts_nfunc_restore_error(process, &mut pc, reg, &mut bif_info);
     }
     process.heap.abi.i = pc as *const core::ffi::c_void;
     // Port of erts/emulator/beam/beam_common.c:470-495 (handle_error: an EXF_ARGLIST Value
@@ -186,7 +172,7 @@ pub extern "C" fn handle_error(
         crate::stacktrace::save_stacktrace(
             process,
             pc,
-            registers,
+            reg,
             bif_info as *const arinsal_term::ErtsCodeMfa,
             args,
         );
@@ -207,10 +193,33 @@ pub extern "C" fn handle_error(
     process.heap.abi.exc.fvalue = Term::NIL.tagged_word();
     let class = crate::native_helpers::get_exc_class(process.heap.abi.exc.freason);
     let trace = crate::native_hooks::from_raw(process.heap.abi.ftrace);
-    if let Some(handler) =
-        crate::native_bridge::native_found_catch(process, registers, class, reason, trace)
+    if (process.heap.abi.catches != 0 || process.return_trace_frames != 0)
+        && process.heap.abi.exc.freason & exc::EXF_PANIC == 0
     {
-        return handler;
+        // `handle_error` publishes the exception registers before `next_catch` can trace a
+        // frame, so every exception event reads the same class and reason as the handler.
+        crate::raw::beam_common_ffi::write_error_registers(
+            reg,
+            reason,
+            trace,
+            crate::native_helpers::exception_tag(class),
+        );
+        let handler = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+            arinsal_sched::RunCtx::with_current(esdp, |ctx| {
+                crate::native_bridge::next_catch(&mut Vm {}, process, reg, Some(ctx))
+            })
+        })
+        .flatten()
+        .expect("next_catch runs in the process's slice")
+        .expect("next_catch: exception trace event");
+        if handler != 0 {
+            process
+                .heap
+                .set_stack_pointer(process.heap.abi.stop.wrapping_add(arinsal_term::CP_WORDS));
+            process.heap.abi.ftrace = 0;
+            return handler;
+        }
+        assert_eq!(process.heap.abi.catches, 0, "Catch not found");
     }
     terminate_proc(process, class, reason);
     0
@@ -224,15 +233,11 @@ pub extern "C" fn handle_error(
 fn terminate_proc(process: &mut Process, class: arinsal_term::exc::Class, value: Term) {
     process.heap.abi.exc.fvalue = raw(value);
     let stack = if class == arinsal_term::exc::Class::Error {
-        crate::exceptions::materialize(
+        let trace = crate::stacktrace::build_stacktrace(
             process,
             crate::native_hooks::from_raw(process.heap.abi.ftrace),
-        )
-        .and_then(|trace| {
-            arinsal_term::to_owned(trace)
-                .map_err(|e| crate::VmError::Unsupported(format!("exception stack {e:?}")))
-        })
-        .unwrap_or(arinsal_etf::OwnedTerm::Nil)
+        );
+        arinsal_term::to_owned(trace).unwrap_or(arinsal_etf::OwnedTerm::Nil)
     } else {
         arinsal_etf::OwnedTerm::Nil
     };
@@ -334,15 +339,8 @@ pub extern "C" fn add_stacktrace(c_p: *mut ProcessHeader, value: u64, exception:
     };
     let value = term(value);
     let exception = term(exception);
-    let result = crate::exceptions::materialize(process, exception).and_then(|trace| {
-        TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap))
-            .tuple(&[value, trace])
-            .map_err(|error| crate::VmError::Unsupported(format!("add_stacktrace {error:?}")))
-    });
-    match result {
-        Ok(result) => raw(result),
-        Err(_) => set_system_limit(process),
-    }
+    let trace = crate::stacktrace::build_stacktrace(process, exception);
+    raw(process.heap.halloc_tuple2(value, trace))
 }
 
 /// Restores the primary exception bits from a saved stacktrace.

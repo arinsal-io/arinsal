@@ -10,6 +10,7 @@ use arinsal_term::{ProcessHeap, Term, from_owned, to_owned};
 
 fn load(entry: &'static ErlNifEntry, module: &str) -> NifLibrary {
     arinsal_vm::ensure_nif_exports();
+    arinsal_difftest::start_nif_test_scheduler();
     let image = arinsal_nif::static_nif_image(entry, module).unwrap();
     let library = image.commit(Term::NIL).unwrap();
     library.commit_standalone_types();

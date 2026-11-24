@@ -923,9 +923,10 @@ fn dirty_test_body(
 
 /// `BIF_TRAP_EXPORT(bif)->info.mfa`.
 fn trap_export_mfa(function: &str, arity: u32) -> &'static arinsal_term::ErtsCodeMfa {
-    crate::beamasm_integration::bif_trap_export("erts_debug", function, arity)
-        .expect("erts_debug dirty BIF export")
-        .mfa()
+    let arity = u8::try_from(arity).expect("erts_debug trap BIF arity fits bif.tab");
+    let bif = arinsal_spec::bif_lookup("erts_debug", function, arity)
+        .expect("erts_debug dirty BIF in bif.tab");
+    crate::bif_table::trap_export(usize::from(bif.index)).mfa()
 }
 
 /// `BIF_ERROR(c_p, freason)` for the reason a `dirty_test` body failed with.
@@ -1796,25 +1797,24 @@ fn remote_relations(
             // A handled exit signal makes the target exiting (ERTS_PROC_IS_EXITING):
             // it has no relations to report, and its exit is not the caller's failure.
             if !exiting(target) {
-                let handled = target.fetch_signals(target_ctx).and_then(|()| {
-                    loop {
-                        let mut reds = crate::process::CONTEXT_REDS;
-                        let done = target.handle_incoming(
-                            target_ctx,
-                            &mut reds,
-                            crate::process::CONTEXT_REDS,
-                            true,
-                        )?;
-                        Process::erts_bif_chk_exited(target, target_ctx.scheduler_data())?;
-                        if done || exiting(target) || Process::erts_proc_is_exiting(target_ctx) {
-                            break Ok(());
+                target.fetch_signals(target_ctx);
+                loop {
+                    let mut reds = crate::process::CONTEXT_REDS;
+                    let done = target.handle_incoming(
+                        target_ctx,
+                        &mut reds,
+                        crate::process::CONTEXT_REDS,
+                        true,
+                    );
+                    if let Err(error) = Process::erts_bif_chk_exited(target) {
+                        if !Process::erts_proc_is_exiting(target_ctx) {
+                            signal_error = Some(error);
                         }
+                        break;
                     }
-                });
-                if let Err(error) = handled
-                    && !Process::erts_proc_is_exiting(target_ctx)
-                {
-                    signal_error = Some(error);
+                    if done || exiting(target) || Process::erts_proc_is_exiting(target_ctx) {
+                        break;
+                    }
                 }
             }
             if signal_error.is_none()
@@ -1846,12 +1846,11 @@ fn current_relations(
 ) -> Result<Option<Relations>, VmError> {
     let exiting = |target: &Process| target.dirty_exiting() || target.has_exit_cont();
     if !exiting(process) {
-        process.fetch_signals(ctx)?;
+        process.fetch_signals(ctx);
         loop {
             let mut reds = crate::process::CONTEXT_REDS;
-            let done =
-                process.handle_incoming(ctx, &mut reds, crate::process::CONTEXT_REDS, true)?;
-            Process::erts_bif_chk_exited(process, ctx.scheduler_data())?;
+            let done = process.handle_incoming(ctx, &mut reds, crate::process::CONTEXT_REDS, true);
+            Process::erts_bif_chk_exited(process)?;
             if done || exiting(process) || Process::erts_proc_is_exiting(ctx) {
                 break;
             }

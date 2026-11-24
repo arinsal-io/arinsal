@@ -1,12 +1,15 @@
 //! `cargo run -p arinsal-bits --release --example binary_parse`
 //! Mirrors `tools/bench/kernels/bench.erl`'s 1024-byte frame payload and parsing steps.
-use arinsal_bits::{MatchOps, SegFlags, start_match};
+use super::{invoke_erts_bs_start_match_3, process_with_heap};
+use arinsal_bits::{MatchOps, SegFlags};
 use arinsal_term::{TermBuilder, VecHeap};
 use arinsal_term_test_symbols as _;
+use similar_asserts::assert_eq;
 use std::hint::black_box;
 use std::time::Instant;
 
-fn main() {
+#[test]
+fn binary_parse_uses_raw_match_start() {
     const FRAMES: usize = 10_000;
     const ROUNDS: usize = 20;
     let mut heap = VecHeap::new();
@@ -17,10 +20,11 @@ fn main() {
     let stream = TermBuilder::new(&mut heap)
         .binary(&frame.repeat(FRAMES))
         .unwrap();
+    let mut process = process_with_heap(16_384);
     let begin = Instant::now();
     let mut checksum = 0usize;
     for _ in 0..ROUNDS {
-        let ctx = start_match(stream, &mut heap).unwrap().unwrap();
+        let ctx = invoke_erts_bs_start_match_3(&mut process, stream);
         while ctx.remaining() != 0 {
             assert!(ctx.ensure_at_least(32, 8));
             let length = ctx

@@ -51,12 +51,12 @@ pub(super) fn hibernate_fetch_collect(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
 ) -> Result<bool, VmError> {
-    process.fetch_signals(ctx)?;
+    process.fetch_signals(ctx);
     if !process.inbox.is_empty() {
         return Ok(false);
     }
     hibernate_collect(process);
-    process.fetch_signals(ctx)?;
+    process.fetch_signals(ctx);
     // erts_hibernate: `if (!erts_proc_sig_fetch(c_p))` clear ERTS_PSFLG_ACTIVE, under the msgq
     // lock senders enqueue under.
     Ok(process.inbox.is_empty() && ctx.clear_active_unless_queued())
@@ -142,7 +142,10 @@ impl Process {
         // the task priority the delayed queue kept elevated.
         if let Some(priority) = priority {
             arinsal_sched::erts_proc_sched_data_ref(self, |esdp| {
-                arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.set_active_sys(priority))
+                arinsal_sched::RunCtx::with_current(esdp, |ctx| {
+                    ctx.set_active_sys(priority);
+                    ctx.update_sys_task_state(Some(priority), None);
+                })
             });
         }
         true

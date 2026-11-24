@@ -1,6 +1,8 @@
 #![cfg(target_arch = "aarch64")]
 use arinsal_term_test_symbols as _;
 
+mod common;
+
 use arinsal_a64::enc::Gpr;
 use arinsal_beamasm::{
     ExitReason, ProcessHeader, SchedulerRegisters,
@@ -31,12 +33,18 @@ extern "C" fn gc_stub(_: *mut ProcessHeader, _: usize, _: *mut u64, _: i32, _: i
 }
 
 /// The process-wide fragments (`ga`), built once as the VM builds them.
-fn yield_entries() -> arinsal_beamasm::yield_frag::YieldEntries {
-    use arinsal_beamasm::yield_frag::YieldFragments;
-    static FRAGMENTS: std::sync::OnceLock<YieldFragments> = std::sync::OnceLock::new();
-    FRAGMENTS
-        .get_or_init(|| YieldFragments::new(gc_stub as *const () as usize, STATE_OFFSET).unwrap())
-        .entries()
+fn yield_entries() -> arinsal_beamasm::beam_asm_global::YieldEntries {
+    use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
+    static GLOBAL: std::sync::OnceLock<BeamGlobalAssembler> = std::sync::OnceLock::new();
+    GLOBAL
+        .get_or_init(|| {
+            common::global_assembler(
+                STATE_OFFSET,
+                gc_stub as *const () as usize,
+                Default::default(),
+            )
+        })
+        .yield_entries()
 }
 
 extern "C" fn add_stacktrace_stub(_: *mut ProcessHeader, reason: u64, _: u64) -> u64 {

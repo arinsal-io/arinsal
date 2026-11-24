@@ -6,12 +6,29 @@
 //! [`Tuple`], [`boxed_header`]); it is public so that BIF loops outside this crate can walk
 //! lists and tuples with erts-shaped code while staying in safe Rust.
 
-use crate::{ARITY, BIN_REF, HEAP_BITS, HeapAlloc, ProcessHeap, SUB_BITS, Term, TermError};
+use crate::{
+    ARITY, BIN_REF, HAllocReservation, HEAP_BITS, HeapAlloc, ProcessHeap, SUB_BITS, Term, TermError,
+};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, Ordering};
+
+/// Reserve words after an erts `HeapOnlyAlloc` heap test.
+// Port of erts/emulator/beam/erl_vm.h:202-210 (`HeapOnlyAlloc`), OTP-29.1.1.
+///
+/// # Safety
+///
+/// The caller must have checked that `used_words` fit between the active native `HTOP` and
+/// `E`, published that `HTOP` to `heap.abi.htop`, and must not collect or otherwise change the
+/// heap before calling [`HAllocReservation::allocate`].
+pub unsafe fn reserve_heap_only_alloc(
+    heap: &mut ProcessHeap,
+    used_words: usize,
+) -> HAllocReservation<'_> {
+    HAllocReservation { heap, used_words }
+}
 
 use crate::Atom;
 
@@ -1107,6 +1124,43 @@ pub fn boxed_header(term: Term) -> Option<u64> {
     (term.0 & 3 == 2).then(|| read_tagged(term.0, -2))
 }
 
+/// Copy the raw words of a live boxed object into an erts match-program stream.
+// Port of erts/emulator/beam/erl_db_util.c (dmc_one_term), OTP-29.1.1.
+pub fn copy_boxed_object_words(term: Term, destination: &mut Vec<u64>) {
+    // SAFETY: callers pass a live boxed term and keep its owning heap alive while DMC copies it.
+    let pointer = unsafe { term.raw_ptr() };
+    let words = crate::size_object(term);
+    // SAFETY: callers pass a live boxed term and keep its owning heap alive while DMC copies it.
+    destination.extend_from_slice(unsafe { std::slice::from_raw_parts(pointer, words) });
+}
+
+/// Number of words in an inline reference or bignum object beginning with `header`.
+#[inline(always)]
+pub fn boxed_object_word_count(header: u64) -> Option<usize> {
+    match header & 63 {
+        crate::POS_BIG | crate::NEG_BIG | crate::REF | crate::EXTERNAL_REF => {
+            Some(((header >> 6) as usize).wrapping_add(1))
+        }
+        _ => None,
+    }
+}
+
+/// Compare a live boxed object with the inline words in a match-program instruction.
+#[inline(always)]
+pub fn boxed_object_words_equal(term: Term, words: &[u64]) -> bool {
+    let Some(header) = boxed_header(term) else {
+        return false;
+    };
+    let Some(count) = boxed_object_word_count(header) else {
+        return false;
+    };
+    if words.len() < count {
+        return false;
+    }
+    // SAFETY: `term` is the live boxed object being matched, and its header gives its word span.
+    unsafe { std::slice::from_raw_parts(term.raw_ptr(), count) == &words[..count] }
+}
+
 /// `(start_bit, bit_len)` of a bitstring term without resolving its owner: the start is the
 /// absolute bit offset in the owner's address space, which equals the window offset modulo 8.
 // Port of erts/emulator/beam/erl_bits.h (ERTS_GET_BITSTRING offset and size), OTP-29.1.1.
@@ -1765,21 +1819,32 @@ pub fn pin_writable_bitstring(term: Term) {
     // SAFETY: `term` is a live SUB_BITS; its original word keeps the BinRef and Binary alive.
     unsafe {
         let sub = term.raw_ptr().cast_mut();
-        if *sub.add(1) & crate::bits::SUB_BITS_VOLATILE == 0 {
-            return;
-        }
         let original = Term(*sub.add(4));
-        if !original
+        if original
             .header()
             .is_some_and(|header| header & 63 == crate::BIN_REF)
         {
+            erts_pin_writable_binary(sub, original.raw_ptr().cast_mut());
+        }
+    }
+}
+
+/// Pin a writable binary after the caller resolved the `ErlSubBits` and its `BinRef`.
+///
+/// # Safety
+///
+/// Both pointers must address the live objects, and a volatile sub-bitstring must belong to
+/// the current process and reference its writable binary allocation.
+// Port of erts/emulator/beam/erl_bits.c (erts_pin_writable_binary), OTP-29.1.1.
+#[inline(always)]
+pub unsafe fn erts_pin_writable_binary(sub: *mut u64, bin_ref: *mut u64) {
+    // SAFETY: the caller supplies the validated objects and owns the volatile allocation.
+    unsafe {
+        if *sub.add(1) & crate::bits::SUB_BITS_VOLATILE == 0 {
             return;
         }
-        let bin_ref = original.raw_ptr().cast_mut();
         let value = *bin_ref.add(1);
-        if crate::bits::bin_ref_val_is_external(value) {
-            return;
-        }
+        debug_assert!(!crate::bits::bin_ref_val_is_external(value));
         let binary = value as *mut u64;
         let flags = *binary;
         let mut pinned_header = binary.cast_const();

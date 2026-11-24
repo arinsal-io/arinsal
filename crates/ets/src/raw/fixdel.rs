@@ -1,0 +1,221 @@
+//! Intrusive hash-table fixed-deletion records.
+
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+/// One two-word `FixedDeletion` allocated from a hash table's fixed-deletion list.
+#[repr(C)]
+struct FixedDeletion {
+    slot_flags: usize,
+    next: *mut FixedDeletion,
+}
+
+/// The `slot`, `all`, and `trap` fields from erts' `FixedDeletion`.
+#[derive(Clone, Copy)]
+pub(crate) struct FixedDeletionState {
+    pub(crate) slot: usize,
+    pub(crate) all: bool,
+    pub(crate) trap: bool,
+}
+
+impl FixedDeletionState {
+    const ALL_BIT: usize = 1 << (usize::BITS - 2);
+    const TRAP_BIT: usize = 1 << (usize::BITS - 1);
+    const SLOT_MASK: usize = Self::ALL_BIT - 1;
+
+    fn encode(self) -> usize {
+        debug_assert!(self.slot <= Self::SLOT_MASK);
+        self.slot
+            | if self.all { Self::ALL_BIT } else { 0 }
+            | if self.trap { Self::TRAP_BIT } else { 0 }
+    }
+
+    fn decode(bits: usize) -> Self {
+        Self {
+            slot: bits & Self::SLOT_MASK,
+            all: bits & Self::ALL_BIT != 0,
+            trap: bits & Self::TRAP_BIT != 0,
+        }
+    }
+}
+
+/// The hash table's lock-free `tb->fixdel` head.
+// Port of erts/emulator/beam/erl_db_hash.c (`alloc_fixdel`, `link_fixdel`), OTP-29.1.1.
+pub(crate) struct FixedDeletions {
+    head: AtomicPtr<FixedDeletion>,
+}
+
+/// A detached `tb->fixdel` chain processed by `db_unfix_table_hash`.
+pub(crate) struct DetachedFixedDeletions {
+    head: *mut FixedDeletion,
+}
+
+impl FixedDeletions {
+    /// Create a hash table with no fixed-deletion records.
+    pub(crate) const fn new() -> Self {
+        Self {
+            head: AtomicPtr::new(ptr::null_mut()),
+        }
+    }
+
+    /// Allocate and publish one record unless the BIF's own fixation covers it.
+    // Port of erts/emulator/beam/erl_db_hash.c (`add_fixed_deletion`, `link_fixdel`), OTP-29.1.1.
+    pub(crate) fn link(
+        &self,
+        state: FixedDeletionState,
+        fixed_count: impl Fn() -> usize,
+        fixated_by_me: usize,
+    ) -> bool {
+        let record = Box::into_raw(Box::new(FixedDeletion {
+            slot_flags: state.encode(),
+            next: ptr::null_mut(),
+        }));
+        let mut head = self.head.load(Ordering::Acquire);
+        loop {
+            if fixed_count() <= fixated_by_me {
+                // SAFETY: this record has not been published; the failed link owns it exclusively.
+                drop(unsafe { Box::from_raw(record) });
+                return false;
+            }
+            // SAFETY: only this call owns `record` until its successful compare-exchange publishes
+            // it, so changing its next edge cannot race with a reader.
+            unsafe { (*record).next = head };
+            match self
+                .head
+                .compare_exchange(head, record, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(current) => head = current,
+            }
+        }
+    }
+
+    /// Read the first record while the caller owns the table exclusively.
+    pub(crate) fn head_mut(&mut self) -> Option<FixedDeletionState> {
+        let record = self.head.load(Ordering::Acquire);
+        if record.is_null() {
+            return None;
+        }
+        // SAFETY: exclusive table access prevents a concurrent detach or record update; the list
+        // owns every published allocation until it is detached.
+        Some(FixedDeletionState::decode(unsafe { (*record).slot_flags }))
+    }
+
+    /// Update the first record's resume state while the caller owns the table exclusively.
+    pub(crate) fn set_head_state(&mut self, state: FixedDeletionState) {
+        let record = self.head.load(Ordering::Acquire);
+        assert!(!record.is_null());
+        // SAFETY: exclusive table access keeps the head allocation live and excludes other writers.
+        unsafe { (*record).slot_flags = state.encode() };
+    }
+
+    /// Detach all records for `db_unfix_table_hash`.
+    // Port of erts/emulator/beam/erl_db_hash.c (`db_unfix_table_hash`), OTP-29.1.1.
+    pub(crate) fn detach(&self) -> DetachedFixedDeletions {
+        DetachedFixedDeletions {
+            head: self.head.swap(ptr::null_mut(), Ordering::AcqRel),
+        }
+    }
+
+    /// Reattach unprocessed records ahead of records linked since the detach.
+    // Port of erts/emulator/beam/erl_db_hash.c (`restore_fixdel`), OTP-29.1.1.
+    pub(crate) fn restore(&self, mut detached: DetachedFixedDeletions) {
+        if detached.head.is_null() {
+            return;
+        }
+        // SAFETY: the detached chain is exclusively owned here and each link remains valid.
+        let tail = unsafe {
+            let mut tail = detached.head;
+            while !(*tail).next.is_null() {
+                tail = (*tail).next;
+            }
+            tail
+        };
+        loop {
+            let head = self.head.load(Ordering::Acquire);
+            // SAFETY: the detached chain has no other owner until publication succeeds.
+            unsafe { (*tail).next = head };
+            if self
+                .head
+                .compare_exchange_weak(head, detached.head, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                detached.head = ptr::null_mut();
+                return;
+            }
+        }
+    }
+
+    /// Number of records, for table teardown accounting.
+    pub(crate) fn clear(&mut self) -> usize {
+        let detached = self.detach();
+        detached.len()
+    }
+}
+
+impl Default for FixedDeletions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DetachedFixedDeletions {
+    /// Read the current record during unfix traversal.
+    pub(crate) fn head(&self) -> Option<FixedDeletionState> {
+        if self.head.is_null() {
+            return None;
+        }
+        // SAFETY: this detached list uniquely owns the current record until it is popped or restored.
+        Some(FixedDeletionState::decode(unsafe {
+            (*self.head).slot_flags
+        }))
+    }
+
+    /// Save a partially processed all-slots record's next slot.
+    pub(crate) fn set_head_state(&mut self, state: FixedDeletionState) {
+        assert!(!self.head.is_null());
+        // SAFETY: this detached list uniquely owns its head allocation.
+        unsafe { (*self.head).slot_flags = state.encode() };
+    }
+
+    /// Remove and free the processed record.
+    pub(crate) fn pop_head(&mut self) -> Option<FixedDeletionState> {
+        if self.head.is_null() {
+            return None;
+        }
+        // SAFETY: this detached list uniquely owns the record and its next edge.
+        let (state, next) = unsafe {
+            (
+                FixedDeletionState::decode((*self.head).slot_flags),
+                (*self.head).next,
+            )
+        };
+        let record = std::mem::replace(&mut self.head, next);
+        // SAFETY: the former head is no longer linked from the detached list.
+        drop(unsafe { Box::from_raw(record) });
+        Some(state)
+    }
+
+    fn len(&self) -> usize {
+        let mut count = 0;
+        let mut record = self.head;
+        while !record.is_null() {
+            count += 1;
+            // SAFETY: the detached chain owns every node reachable from its head.
+            record = unsafe { (*record).next };
+        }
+        count
+    }
+}
+
+impl Drop for DetachedFixedDeletions {
+    fn drop(&mut self) {
+        while self.pop_head().is_some() {}
+    }
+}
+
+impl Drop for FixedDeletions {
+    fn drop(&mut self) {
+        drop(self.detach());
+    }
+}

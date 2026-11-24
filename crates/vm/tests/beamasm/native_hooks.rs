@@ -15,8 +15,8 @@ fn run(
     emit: impl FnOnce(&mut BeamModuleAssembler),
 ) -> ExitReason {
     let mut asm = BeamModuleAssembler::new();
-    asm.set_bif_fragments(bif_fragments());
-    asm.set_yield_fragments(yield_fragments().entries());
+    asm.set_bif_fragments(global_assembler().bif_fragments());
+    asm.set_yield_fragments(global_assembler().yield_entries());
     asm.emit_i_func_label(1).unwrap();
     // Fragment calls clobber LR; keep the return address in scratch memory (a stack word
     // would be scanned by the GC cases).
@@ -59,39 +59,56 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-/// The process-wide `ga` fragments, built as the VM builds them.
-fn yield_fragments() -> &'static arinsal_beamasm::yield_frag::YieldFragments {
-    use arinsal_beamasm::yield_frag::YieldFragments;
-    static YIELD: std::sync::OnceLock<YieldFragments> = std::sync::OnceLock::new();
-    YIELD.get_or_init(|| {
-        YieldFragments::new(
+/// The process-wide `ga` fragments, built as the VM builds them. The arithmetic ones call the
+/// VM's erts runtime symbols (erl_arith.rs). No case here raises, so the exception resolver
+/// is never entered.
+fn global_assembler() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
+    use arinsal_beamasm::beam_asm_global::{BeamGlobalAssembler, ProcessOffsets};
+    static GLOBAL: std::sync::OnceLock<BeamGlobalAssembler> = std::sync::OnceLock::new();
+    extern "C" fn unused() {
+        unreachable!("no case raises")
+    }
+    GLOBAL.get_or_init(|| {
+        BeamGlobalAssembler::new(
+            ProcessOffsets {
+                state: arinsal_vm::PROCESS_STATE_OFFSET as u32,
+                sig_qs_save: arinsal_vm::PROCESS_SIGQ_SAVE_OFFSET as u32,
+                message_term: arinsal_vm::ERTS_MESSAGE_TERM_OFFSET as u32,
+                def_arg_reg5: arinsal_vm::PROCESS_DEF_ARG_REG5_OFFSET as u32,
+            },
             erts_garbage_collect_nobump as *const () as usize,
-            arinsal_vm::PROCESS_STATE_OFFSET as u32,
+            unused as *const () as usize,
+            unused as *const () as usize,
+            unused_receive_helper,
+            unused_decode_dist,
+            unused_wait,
+            unused_wait,
+            Default::default(),
+            Default::default(),
         )
         .unwrap()
     })
 }
 
-/// The process-wide fragments; the arithmetic ones call the VM's erts runtime symbols
-/// (erl_arith.rs). No case here raises, so the exception resolver is never entered.
-fn bif_fragments() -> arinsal_beamasm::raise_frag::BifFragments {
-    use arinsal_beamasm::raise_frag::RaiseFragments;
-    use std::sync::OnceLock;
-    static RAISE: OnceLock<RaiseFragments> = OnceLock::new();
-    extern "C" fn unused() {
-        unreachable!("no case raises")
-    }
-    RAISE
-        .get_or_init(|| {
-            let context_switch = yield_fragments().context_switch();
-            RaiseFragments::new(
-                unused as *const () as usize,
-                unused as *const () as usize,
-                context_switch,
-            )
-            .unwrap()
-        })
-        .bif_fragments()
+extern "C" fn unused_receive_helper(
+    _: *mut arinsal_beamasm::ProcessHeader,
+    _: i32,
+    _: i32,
+    _: *mut u64,
+    _: *mut i32,
+) -> i32 {
+    unreachable!("no case loops a mailbox")
+}
+
+extern "C" fn unused_decode_dist(
+    _: *mut arinsal_beamasm::ProcessHeader,
+    _: *mut arinsal_beamasm::ErtsMessage,
+) -> *mut arinsal_beamasm::ErtsMessage {
+    unreachable!("no case loops a mailbox")
+}
+
+extern "C" fn unused_wait(_: *mut arinsal_beamasm::ProcessHeader, _: usize) {
+    unreachable!("no case waits")
 }
 
 fn bits(term: Term) -> u64 {

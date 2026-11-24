@@ -19,10 +19,6 @@ pub(crate) fn load_code(
         crate::code_ix::global(),
         &mut failure,
     ) {
-        // Port of erts/emulator/beam/jit/asm_load.c (beamasm_get_on_load), OTP-29.1.1.
-        if meta.on_load.is_none() {
-            meta.on_load = native.on_load.clone();
-        }
         meta.beamasm = Some(native);
     }
     failure

@@ -1,13 +1,17 @@
-//! Process-wide exception fragments shared by every compiled module.
+//! The exception, BIF-call and arithmetic fragments of the global assembler: port of
+//! erts/emulator/beam/jit/arm/beam_asm_global.cpp (emit_raise_exception*), instr_common.cpp
+//! (emit_raise_shared), instr_bif.cpp, instr_arith.cpp and instr_guard_bifs.cpp, OTP-29.1.1.
 
 use arinsal_a64::{
     buf::{BufferError, CodeBuffer},
     enc::{Cond, Gpr},
-    exec::{CodeMemory, ExecError},
+    exec::ExecError,
 };
 
 use crate::{
-    Update, emit_enter_runtime, emit_leave_runtime,
+    Update,
+    beam_asm_global::{ARITH_LABELS, BeamGlobalAssembler, GlobalLabels, fail},
+    emit_enter_runtime, emit_leave_runtime,
     guard::{EXC_BADKEY, EXC_BADMAP, LENGTH_MFA_INDEX, MAP_GET_MFA_INDEX, MAP_SIZE_MFA_INDEX},
 };
 
@@ -86,42 +90,27 @@ pub struct ArithFragments {
     pub bnot_guard: usize,
 }
 
-/// Shared `raise/2`, exception, and function-info fragments emitted by the ARM global assembler.
-pub struct RaiseFragments {
-    memory: CodeMemory,
-    raise_offset: usize,
-    raise_exception_offset: usize,
-    raise_exception_shared_offset: usize,
-    func_info_shared_offset: usize,
-    map_get_badmap_offset: usize,
-    map_get_badkey_offset: usize,
-    map_size_error_offset: usize,
-    i_length_body_offset: usize,
-    i_length_guard_offset: usize,
-    i_bif_body_offset: usize,
-    i_bif_guard_offset: usize,
-    arith_offsets: [usize; 17],
-}
-
-impl RaiseFragments {
-    /// Emits shared ARM fragments once for the VM. `resolver` is `handle_error`,
-    /// `sanitize_freason` writes the primary exception code from a saved stacktrace and
-    /// `context_switch` is the `context_switch_simplified` entry a trapping `length/1` yields
-    /// through.
+/// Emits every fragment of the exception group, in [`GlobalLabels`] order.
+impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3020-3044 (emit_raise_shared) and
     // beam_asm_global.cpp:300-329 (emit_raise_exception, emit_raise_exception_shared), OTP-29.1.1.
-    pub fn new(
-        resolver: usize,
-        sanitize_freason: usize,
-        context_switch: usize,
-    ) -> Result<Self, ExecError> {
-        let mut code = CodeBuffer::new();
-        let fail = |_: BufferError| ExecError::InvalidSize("raise fragment");
-        let raise = code.new_label();
-        let raise_exception = code.new_label();
-        let raise_exception_null_exp = code.new_label();
-        let raise_exception_shared = code.new_label();
-        let func_info_shared = code.new_label();
+    pub(super) fn emit_raise_fragments(&mut self) -> Result<(), ExecError> {
+        let raise = self.label(GlobalLabels::Raise);
+        let raise_exception = self.label(GlobalLabels::RaiseException);
+        let raise_exception_null_exp = self.label(GlobalLabels::RaiseExceptionNullExp);
+        let raise_exception_shared = self.label(GlobalLabels::RaiseExceptionShared);
+        let func_info_shared = self.label(GlobalLabels::FuncInfoShared);
+        let map_get_badmap = self.label(GlobalLabels::HandleMapGetBadmap);
+        let map_get_badkey = self.label(GlobalLabels::HandleMapGetBadkey);
+        let map_size_error = self.label(GlobalLabels::HandleMapSizeError);
+        let i_length_body = self.label(GlobalLabels::ILengthBodyShared);
+        let i_length_guard = self.label(GlobalLabels::ILengthGuardShared);
+        let i_bif_body = self.label(GlobalLabels::IBifBodyShared);
+        let i_bif_guard = self.label(GlobalLabels::IBifGuardShared);
+        let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
+        let arith_labels = ARITH_LABELS.map(|label| self.label(label));
+        let (resolver, sanitize_freason) = (self.handle_error, self.sanitize_freason);
+        let code = &mut self.code;
         let caught = code.new_label();
 
         code.bind(raise).map_err(fail)?;
@@ -132,14 +121,14 @@ impl RaiseFragments {
             e.str_uoff(TRACE, C_P, PROCESS_FTRACE)
         })
         .map_err(fail)?;
-        emit_enter_runtime(&mut code, 0, Update::NONE).map_err(fail)?;
+        emit_enter_runtime(code, 0, Update::NONE).map_err(fail)?;
         code.emit(|e| {
             e.mov_reg(ARG1, C_P)?;
             e.mov_const(SUPER_TMP, sanitize_freason as u64)?;
             e.blr(SUPER_TMP)
         })
         .map_err(fail)?;
-        emit_leave_runtime(&mut code, 0, Update::NONE).map_err(fail)?;
+        emit_leave_runtime(code, 0, Update::NONE).map_err(fail)?;
         code.emit(|e| {
             e.mov_reg(Gpr::x(3), Gpr::xzr())?;
             e.mov_reg(ARG2, Gpr::x(30))
@@ -192,7 +181,7 @@ impl RaiseFragments {
         })
         .map_err(fail)?;
         let update = Update::HEAP_ALLOC.union(Update::X_REGS);
-        emit_enter_runtime(&mut code, 6, update).map_err(fail)?;
+        emit_enter_runtime(code, 6, update).map_err(fail)?;
         let crash = code.new_label();
         code.emit(|e| e.tst_imm(ARG2, 3)).map_err(fail)?;
         code.b_cond(Cond::Ne, crash).map_err(fail)?;
@@ -203,7 +192,7 @@ impl RaiseFragments {
             e.blr(SUPER_TMP)
         })
         .map_err(fail)?;
-        emit_leave_runtime(&mut code, 6, update).map_err(fail)?;
+        emit_leave_runtime(code, 6, update).map_err(fail)?;
         code.cbnz(ARG1, caught).map_err(fail)?;
         code.emit(|e| {
             e.mov_reg(ARG1, Gpr::xzr())?;
@@ -224,9 +213,6 @@ impl RaiseFragments {
         })
         .map_err(fail)?;
 
-        let map_get_badmap = code.new_label();
-        let map_get_badkey = code.new_label();
-        let map_size_error = code.new_label();
         let bif_error = code.new_label();
         let map_get_mfa = crate::bif::guard_bif_mfa(usize::from(MAP_GET_MFA_INDEX))
             .expect("map_get MFA descriptor");
@@ -273,115 +259,34 @@ impl RaiseFragments {
         code.emit(|e| e.mov_reg(Gpr::x(3), TMP2)).map_err(fail)?;
         code.b(raise_exception).map_err(fail)?;
 
-        let i_length_body = code.new_label();
-        let i_length_guard = code.new_label();
         code.bind(i_length_body).map_err(fail)?;
-        emit_i_length_body_shared(&mut code, context_switch, raise_exception).map_err(fail)?;
+        emit_i_length_body_shared(code, context_switch, raise_exception).map_err(fail)?;
         code.bind(i_length_guard).map_err(fail)?;
-        emit_i_length_guard_shared(&mut code, context_switch).map_err(fail)?;
-        let i_bif_body = code.new_label();
-        let i_bif_guard = code.new_label();
+        emit_i_length_guard_shared(code, context_switch).map_err(fail)?;
         code.bind(i_bif_guard).map_err(fail)?;
-        emit_i_bif_guard_shared(&mut code).map_err(fail)?;
+        emit_i_bif_guard_shared(code).map_err(fail)?;
         code.bind(i_bif_body).map_err(fail)?;
-        emit_i_bif_body_shared(&mut code, raise_exception).map_err(fail)?;
-        let arith_labels = emit_arith_fragments(&mut code, raise_exception).map_err(fail)?;
-
-        let (words, labels) = code.finish_with_labels().map_err(fail)?;
-        let bytes = words
-            .iter()
-            .flat_map(|word| word.to_le_bytes())
-            .collect::<Vec<_>>();
-        let mut memory = CodeMemory::new(bytes.len().max(4))?;
-        let offset = memory.alloc(bytes.len().max(4))?;
-        memory.write_bytes(offset, &bytes)?;
-        Ok(Self {
-            memory,
-            raise_offset: labels[&raise],
-            raise_exception_offset: labels[&raise_exception],
-            raise_exception_shared_offset: labels[&raise_exception_shared],
-            func_info_shared_offset: labels[&func_info_shared],
-            map_get_badmap_offset: labels[&map_get_badmap],
-            map_get_badkey_offset: labels[&map_get_badkey],
-            map_size_error_offset: labels[&map_size_error],
-            i_length_body_offset: labels[&i_length_body],
-            i_length_guard_offset: labels[&i_length_guard],
-            i_bif_body_offset: labels[&i_bif_body],
-            i_bif_guard_offset: labels[&i_bif_guard],
-            arith_offsets: arith_labels.map(|label| labels[&label]),
-        })
+        emit_i_bif_body_shared(code, raise_exception).map_err(fail)?;
+        emit_arith_fragments(code, raise_exception, &arith_labels).map_err(fail)?;
+        Ok(())
     }
+}
 
-    /// Entry of `raise_shared`: value in X0, saved stacktrace in X1; the caller's `x30` is
-    /// the return address of the raising instruction.
-    pub fn raise_shared(&self) -> usize {
-        self.memory.ptr_at(self.raise_offset) as usize
-    }
-
-    /// Entry of `raise_exception`: `x30` is the return address of the raising call, the BIF
-    /// MFA (or zero) is in ARG4 and the exception is in `c_p->freason`/`fvalue`. Never returns.
-    // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:295-298 (emit_raise_exception),
-    // OTP-29.1.1.
-    pub fn raise_exception(&self) -> usize {
-        self.memory.ptr_at(self.raise_exception_offset) as usize
-    }
-
-    /// Entry of `raise_exception_shared`: the PC is in ARG2, the BIF MFA is in ARG4, and
-    /// exception terms are stored in the process header.
-    pub fn raise_exception_shared(&self) -> usize {
-        self.memory.ptr_at(self.raise_exception_shared_offset) as usize
-    }
-
-    /// Entry of `emit_i_func_info_shared`: x30 points four bytes into `ErtsCodeInfo`.
-    pub fn func_info_shared(&self) -> usize {
-        self.memory.ptr_at(self.func_info_shared_offset) as usize
-    }
-
-    /// Entry of `handle_map_get_badmap`: map in X0 (ARG1), key in X1 (ARG2); raises
-    /// `{badmap, Map}` from `erlang:map_get/2`. Never returns.
-    pub fn map_get_badmap(&self) -> usize {
-        self.memory.ptr_at(self.map_get_badmap_offset) as usize
-    }
-
-    /// Entry of `handle_map_get_badkey`: map in X0 (ARG1), key in X1 (ARG2); raises
-    /// `{badkey, Key}` from `erlang:map_get/2`. Never returns.
-    pub fn map_get_badkey(&self) -> usize {
-        self.memory.ptr_at(self.map_get_badkey_offset) as usize
-    }
-
-    /// Entry of `handle_map_size_error`: the argument is in XREG0; raises `{badmap, Term}`
-    /// from `erlang:map_size/1`. Never returns.
-    pub fn map_size_error(&self) -> usize {
-        self.memory.ptr_at(self.map_size_error_offset) as usize
-    }
-
-    /// Entry of `i_length_body_shared`: live X count in ARG2, entry address in ARG3, the trap
-    /// state (list, length so far, original argument) in the X registers from ARG2. The length
-    /// is returned in ARG1; an error raises `badarg` from `erlang:length/1`.
-    pub fn i_length_body_shared(&self) -> usize {
-        self.memory.ptr_at(self.i_length_body_offset) as usize
-    }
-
-    /// Entry of `i_length_guard_shared`: as `i_length_body_shared` without the original
-    /// argument; an error returns THE_NON_VALUE in ARG1.
-    pub fn i_length_guard_shared(&self) -> usize {
-        self.memory.ptr_at(self.i_length_guard_offset) as usize
-    }
-
+impl BeamGlobalAssembler {
     /// The BIF-call fragments a module installs with `set_bif_fragments`.
     pub fn bif_fragments(&self) -> BifFragments {
         BifFragments {
-            i_length_body: self.i_length_body_shared(),
-            i_length_guard: self.i_length_guard_shared(),
-            i_bif_body: self.i_bif_body_shared(),
-            i_bif_guard: self.i_bif_guard_shared(),
+            i_length_body: self.get(GlobalLabels::ILengthBodyShared),
+            i_length_guard: self.get(GlobalLabels::ILengthGuardShared),
+            i_bif_body: self.get(GlobalLabels::IBifBodyShared),
+            i_bif_guard: self.get(GlobalLabels::IBifGuardShared),
             arith: self.arith_fragments(),
         }
     }
 
     /// The instr_arith.cpp global fragments.
     pub fn arith_fragments(&self) -> ArithFragments {
-        let at = |index: usize| self.memory.ptr_at(self.arith_offsets[index]) as usize;
+        let at = |index: usize| self.get(ARITH_LABELS[index]);
         ArithFragments {
             plus_body: at(0),
             minus_body: at(1),
@@ -403,17 +308,22 @@ impl RaiseFragments {
         }
     }
 
-    /// Entry of `i_bif_body_shared`: the arguments in X0..X2 of the register array, the BIF
-    /// function in ARG4. The result is returned in ARG1; an error raises with the BIF's MFA
-    /// (`ubif2mfa`).
-    pub fn i_bif_body_shared(&self) -> usize {
-        self.memory.ptr_at(self.i_bif_body_offset) as usize
+    /// `get_handle_map_get_badmap()`: map in X0 (ARG1), key in X1 (ARG2); raises
+    /// `{badmap, Map}` from `erlang:map_get/2`. Never returns.
+    pub fn map_get_badmap(&self) -> usize {
+        self.get(GlobalLabels::HandleMapGetBadmap)
     }
 
-    /// Entry of `i_bif_guard_shared`: as `i_bif_body_shared`, but an error returns
-    /// THE_NON_VALUE in ARG1.
-    pub fn i_bif_guard_shared(&self) -> usize {
-        self.memory.ptr_at(self.i_bif_guard_offset) as usize
+    /// `get_handle_map_get_badkey()`: map in X0 (ARG1), key in X1 (ARG2); raises
+    /// `{badkey, Key}` from `erlang:map_get/2`. Never returns.
+    pub fn map_get_badkey(&self) -> usize {
+        self.get(GlobalLabels::HandleMapGetBadkey)
+    }
+
+    /// `get_handle_map_size_error()`: the argument is in XREG0; raises `{badmap, Term}` from
+    /// `erlang:map_size/1`. Never returns.
+    pub fn map_size_error(&self) -> usize {
+        self.get(GlobalLabels::HandleMapSizeError)
     }
 }
 
@@ -508,7 +418,7 @@ fn emit_i_length_common(
     code: &mut CodeBuffer,
     fail: arinsal_a64::buf::Label,
     state_size: u16,
-    context_switch: usize,
+    context_switch: arinsal_a64::buf::Label,
 ) -> Result<(), BufferError> {
     let trap_or_error = code.new_label();
     // Save arguments for error/trapping path.
@@ -548,10 +458,9 @@ fn emit_i_length_common(
     code.emit(|e| {
         e.add_imm(ARG2, ARG2, state_size, false)?;
         e.str_uoff(Gpr::xzr(), C_P, PROCESS_CURRENT)?;
-        e.strb_uoff(Gpr::w(1), C_P, PROCESS_ARITY)?;
-        e.mov_const(SUPER_TMP, context_switch as u64)?;
-        e.br(SUPER_TMP)
-    })
+        e.strb_uoff(Gpr::w(1), C_P, PROCESS_ARITY)
+    })?;
+    code.b(context_switch)
 }
 
 /// ARG2 = live registers, ARG3 = entry address; the result is returned in ARG1.
@@ -559,7 +468,7 @@ fn emit_i_length_common(
 // OTP-29.1.1.
 fn emit_i_length_body_shared(
     code: &mut CodeBuffer,
-    context_switch: usize,
+    context_switch: arinsal_a64::buf::Label,
     raise_exception: arinsal_a64::buf::Label,
 ) -> Result<(), BufferError> {
     let error = code.new_label();
@@ -589,7 +498,7 @@ fn emit_i_length_body_shared(
 // OTP-29.1.1.
 fn emit_i_length_guard_shared(
     code: &mut CodeBuffer,
-    context_switch: usize,
+    context_switch: arinsal_a64::buf::Label,
 ) -> Result<(), BufferError> {
     let error = code.new_label();
     emit_i_length_common(code, error, 2, context_switch)?;
@@ -622,12 +531,12 @@ fn mfa_address(mfa: &'static crate::bif::ErtsCodeMfa) -> u64 {
 fn emit_arith_fragments(
     code: &mut CodeBuffer,
     raise_exception: arinsal_a64::buf::Label,
-) -> Result<[arinsal_a64::buf::Label; 17], BufferError> {
+    labels: &[arinsal_a64::buf::Label; 17],
+) -> Result<(), BufferError> {
     use crate::bif::{
         ERLANG_BAND_MFA, ERLANG_BNOT_MFA, ERLANG_BOR_MFA, ERLANG_BSL_MFA, ERLANG_BSR_MFA,
         ERLANG_BXOR_MFA, ERLANG_MINUS_MFA, ERLANG_NEGATE_MFA, ERLANG_PLUS_MFA,
     };
-    let labels: [arinsal_a64::buf::Label; 17] = std::array::from_fn(|_| code.new_label());
     let rt = |f: *const ()| f as u64;
     code.bind(labels[0])?;
     emit_binary_body_shared(
@@ -690,7 +599,7 @@ fn emit_arith_fragments(
     )?;
     code.bind(labels[16])?;
     emit_i_bnot_guard_shared(code)?;
-    Ok(labels)
+    Ok(())
 }
 
 /// ARG2 = LHS, ARG3 = RHS; the module code has executed `emit_enter_runtime`. The result is

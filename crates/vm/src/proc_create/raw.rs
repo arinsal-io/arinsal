@@ -275,11 +275,14 @@ pub(crate) fn initialize_spawned(
         std::ptr::addr_of_mut!((*process).seq_trace_lastcnt).write(0);
         std::ptr::addr_of_mut!((*process).seq_trace_epoch).write(seq_trace_epoch);
         std::ptr::addr_of_mut!((*process).seq_trace_spawn_pending).write(false);
-        std::ptr::addr_of_mut!((*process).initial_mfa).write(None);
+        std::ptr::addr_of_mut!((*process).initial).write(arinsal_term::ErtsCodeMfa {
+            module: 0,
+            function: 0,
+            arity: 0,
+        });
         #[cfg(target_arch = "aarch64")]
         std::ptr::addr_of_mut!((*process).native_pc).write(None);
         std::ptr::addr_of_mut!((*process).slow).write(slow);
-        std::ptr::addr_of_mut!((*process).entry_started).write(false);
         std::ptr::addr_of_mut!((*process).gc_live).write(x_registers);
         std::ptr::addr_of_mut!((*process).reductions_used).write(0);
         std::ptr::addr_of_mut!((*process).gc_deferred).write(false);

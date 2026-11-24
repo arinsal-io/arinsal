@@ -1169,14 +1169,16 @@ pub extern "C" fn erts_generic_breakpoint(
 ) -> usize {
     let ci = info as usize;
     let code = ci + std::mem::size_of::<arinsal_term::ErtsCodeInfo>();
-    // The function's own code info sits in front of its native code; an export entry's is
-    // followed by its trampoline. Arinsal keeps both sites' breakpoints in one chain per
-    // function, so the site selects which flags apply.
-    let (local, function_pc) = if crate::native_bridge::is_native_code_address(code) {
-        (true, code)
+    // A function's code info lies in its loaded module range; `Export.info` lies in the export
+    // table. The breakpoint ABI carries only `info`, so resolve its owner through the same code
+    // ranges and function table used by `erts_find_function_from_pc`.
+    // Port of erts/emulator/beam/beam_ranges.c (erts_find_function_from_pc), OTP-29.1.1.
+    let local = crate::beam_ranges::erts_find_function_from_pc(ci).is_some();
+    let function_pc = if local {
+        code
     } else {
         let export = crate::natives::raw::export_of_info(ci);
-        (false, export.trampoline.address.load(Ordering::Acquire))
+        export.trampoline.address.load(Ordering::Acquire)
     };
     let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(c_p, reg) else {
         return function_pc;

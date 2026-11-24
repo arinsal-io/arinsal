@@ -5,8 +5,6 @@
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::Term;
 
-use crate::beamasm_integration::ExportDispatch;
-
 /// Resolves the on-load function in the process-visible active code tables.
 // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:1136 (get_on_load_address), OTP-29.1.1.
 #[unsafe(no_mangle)]
@@ -44,9 +42,7 @@ pub(crate) extern "C" fn arinsal_beamasm_call_error_handler(
     ep: u64,
     reg: *mut u64,
 ) -> usize {
-    let Some(stub) = crate::beamasm_integration::export_dispatch(ep as usize) else {
-        return 0;
-    };
+    let stub = crate::raw::jit_ffi::export_entry(ep as usize);
     let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(header, reg) else {
         return 0;
     };
@@ -73,10 +69,8 @@ pub(crate) extern "C" fn arinsal_beamasm_save_calls_export(
     _identity: u64,
     ep: u64,
 ) -> u64 {
-    let export = crate::beamasm_integration::export_dispatch(ep as usize);
-    if let Some(export) = export {
-        crate::trace::save_calls(header, export as *const arinsal_term::ExportEntry as usize);
-    }
+    let export = crate::raw::jit_ffi::export_entry(ep as usize);
+    crate::trace::save_calls(header, export as *const arinsal_term::ExportEntry as usize);
     crate::beamasm_integration::save_calls_continuation(export) as u64
 }
 
@@ -145,7 +139,7 @@ pub(crate) fn vbump_reds(process: &mut crate::Process, reds: i32) {
 #[inline(never)]
 fn process_bif_result(
     process: &mut crate::Process,
-    export: ExportDispatch,
+    export: &'static arinsal_term::ExportEntry,
     result: Result<Term, crate::exceptions::Trap>,
 ) -> u64 {
     // The collection after the BIF is the caller's (erts_gc_after_bif_call_lhf in the call
@@ -166,7 +160,7 @@ fn process_bif_result(
 // emit_bif_nif_epilogue) and bif.h (BIF_ERROR, BIF_TRAP*, ERTS_BIF_YIELD*), OTP-29.1.1.
 pub(crate) fn bif_return(
     process: &mut crate::Process,
-    export: ExportDispatch,
+    export: &'static arinsal_term::ExportEntry,
     result: Result<Term, crate::VmError>,
 ) -> u64 {
     let result = match result {
@@ -211,9 +205,10 @@ pub(crate) fn bif_return_current(header: *mut ProcessHeader, error: crate::VmErr
     let Some(process) = crate::native_hooks::process_from_header(header) else {
         return 0;
     };
-    let Some(export) = crate::beamasm_integration::export_dispatch(identity as usize) else {
+    if identity == 0 {
         return 0;
-    };
+    }
+    let export = crate::raw::jit_ffi::export_entry(identity as usize);
     bif_return(process, export, Err(error))
 }
 
@@ -248,7 +243,7 @@ pub(crate) fn bif_error_trap(header: *mut ProcessHeader, trap: crate::exceptions
 #[inline(never)]
 fn bif_scheduler_outcome(
     process: &mut crate::Process,
-    export: ExportDispatch,
+    export: &'static arinsal_term::ExportEntry,
     error: crate::VmError,
 ) -> u64 {
     let crate::VmError::Yield = error else {
@@ -274,7 +269,7 @@ fn bif_scheduler_outcome(
 // `c_p->current`), OTP-29.1.1.
 fn process_bif_error(
     process: &mut crate::Process,
-    export: ExportDispatch,
+    export: &'static arinsal_term::ExportEntry,
     trap: crate::exceptions::Trap,
 ) -> u64 {
     let export = error_trapped_bif(
@@ -293,7 +288,7 @@ fn process_bif_error(
 fn error_trapped_bif(
     trap: &crate::exceptions::Trap,
     current: Option<(arinsal_term::Atom, arinsal_term::Atom, usize)>,
-) -> Option<ExportDispatch> {
+) -> Option<&'static arinsal_term::ExportEntry> {
     let Some(crate::stacktrace::TopFrame::Bif {
         module,
         function,
@@ -308,15 +303,15 @@ fn error_trapped_bif(
         return None;
     }
     let atoms = arinsal_term::global_atoms();
-    let bif = crate::beamasm_integration::bif_mfa_export(
+    let bif = arinsal_spec::bif_lookup(
         atoms.text(*module)?,
         atoms.text(*function)?,
-        terms.len() as u32,
+        u8::try_from(terms.len()).ok()?,
     )?;
     if let Ok(reg) = (crate::Vm {}).x_regs() {
         reg[..terms.len()].copy_from_slice(terms);
     }
-    Some(bif)
+    Some(crate::bif_table::trap_export(usize::from(bif.index)))
 }
 
 /// `BIF_ERROR` from a native BIF body: writes only `freason`, `fvalue` and `ftrace` and
@@ -437,6 +432,17 @@ pub(crate) fn get_exc_class(freason: u64) -> arinsal_term::exc::Class {
         arinsal_beamasm::exc::EXTAG_THROWN => arinsal_term::exc::Class::Throw,
         _ => arinsal_term::exc::Class::Error,
     }
+}
+
+/// The `exception_tag` entry stored in X3 before `next_catch` inspects the stack.
+// Port of erts/emulator/beam/beam_common.c:541-544 (`handle_error`), OTP-29.1.1.
+pub(crate) fn exception_tag(class: arinsal_term::exc::Class) -> Term {
+    let atom = match class {
+        arinsal_term::exc::Class::Error => arinsal_term::atoms::ERROR,
+        arinsal_term::exc::Class::Exit => arinsal_term::atoms::EXIT,
+        arinsal_term::exc::Class::Throw => arinsal_term::atoms::THROW,
+    };
+    Term::atom(atom)
 }
 
 /// Unpacks the `Value = {Reason, Args[, ErrorInfo]}` used by `erlang:error/2,3`; an

@@ -70,6 +70,7 @@ stats_alloc = "0.1.10"
 arinsal-difftest.workspace = true
 arinsal-etf.workspace = true
 arinsal-pterm.workspace = true
+arinsal-term-test-symbols = { path = "../term_test_symbols" }
 libc = "0.2"
 similar-asserts = "2"
 proptest.workspace = true

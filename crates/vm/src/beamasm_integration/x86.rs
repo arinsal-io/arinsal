@@ -17,8 +17,8 @@ use arinsal_etf::BigInt;
 use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, global_atoms};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError, RwLock, Weak};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// `ERTS_DEBUGGER_LINE_BREAKPOINTS`.
 // Port of erts/emulator/beam/erl_debugger.h:27, OTP-29.1.1.
@@ -192,8 +192,12 @@ impl LoaderEnv for X86LoaderEnv<'_> {
             .ok_or_else(|| format!("import index {index} is out of range"))
     }
 
-    fn bif_mfa_function(&self, module: &str, function: &str, arity: u8) -> Result<u64, String> {
-        super::call_bif_mfa_function(module, function, arity)
+    fn bif_export_number(&self, module: u32, function: u32, arity: u32) -> Result<i32, String> {
+        super::bif_export_number(module, function, arity)
+    }
+
+    fn bif_function(&self, bif_number: i32) -> Result<u64, String> {
+        super::bif_function(bif_number)
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:691-705 (emit_send), OTP-29.1.1:
@@ -220,25 +224,18 @@ impl LoaderEnv for X86LoaderEnv<'_> {
 // executable_region, writable_region, catches) and erts/emulator/beam/jit/asm_load.c
 // (LoaderState.ba), OTP-29.1.1.
 pub(crate) struct CompiledVersion {
-    module: String,
-    /// The `-on_load` function the emitter found.
-    pub(crate) on_load: Option<(String, u8)>,
     /// `stp->ba` until the finalize; then deleted.
     ba: Mutex<Option<BeamModuleAssembler>>,
     /// `executable_region` / `writable_region`.
     memory: Mutex<CodeMemory>,
     code_start: usize,
     code_end: usize,
-    installed: AtomicBool,
     /// `inst_p->catches`.
     catch_head: AtomicU32,
     /// `beamasm_get_code(ba, entry->label)` of every export.
     export_addresses: Vec<(Mfa, usize)>,
     /// Each lambda's fun entry and `beamasm_get_lambda` code.
     lambda_targets: Vec<(u32, Arc<arinsal_term::FunEntry>, usize)>,
-    lambda_entries: Vec<Arc<arinsal_term::FunEntry>>,
-    /// `ErtsCodeInfo` address of each function, keyed by name and arity.
-    code_infos: HashMap<(arinsal_term::Atom, u8), usize>,
     literal_heap: Mutex<Option<Arc<VecHeap>>>,
     _module_literals: arinsal_loader::LiteralArea,
     /// `inst_p->code_hdr`: executable address of the module's `BeamCodeHeader`.
@@ -249,51 +246,28 @@ pub(crate) struct CompiledVersion {
     _loc_index_to_cover_id_owner: Option<Vec<u32>>,
 }
 
-fn compiled_versions() -> &'static RwLock<Vec<Weak<CompiledVersion>>> {
-    static VERSIONS: OnceLock<RwLock<Vec<Weak<CompiledVersion>>>> = OnceLock::new();
-    VERSIONS.get_or_init(|| RwLock::new(Vec::new()))
-}
-
-/// Whether `address` lies in the code of a loaded module version.
-// Port of erts/emulator/beam/beam_ranges.c (erts_find_function_from_pc over the ranges),
-// OTP-29.1.1.
-pub(crate) fn owns_native_address(address: usize) -> bool {
-    let Ok(versions) = compiled_versions().read() else {
-        return false;
-    };
-    versions.iter().any(|version| {
-        version
-            .upgrade()
-            .is_some_and(|version| version.contains_code(address))
-    })
-}
-
-fn versions_of(module: &str) -> Vec<Arc<CompiledVersion>> {
-    compiled_versions()
-        .read()
-        .map(|versions| {
-            versions
-                .iter()
-                .filter_map(Weak::upgrade)
-                .filter(|version| version.module == module)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// Sets or clears `ERTS_ASM_BP_FLAG_BP` on the traced functions of `module`.
 // Port of erts/emulator/beam/beam_bp.c (consolidate_bp_data: erts_asm_bp_set_flag /
 // erts_asm_bp_unset_flag with ERTS_ASM_BP_FLAG_BP), OTP-29.1.1.
-pub(crate) fn patch_native_breakpoints(module: &str, wanted: &[(&str, u8, bool)]) {
+pub(crate) fn patch_native_breakpoints(module_id: usize, wanted: &[(&str, u8, bool)]) {
     if wanted.is_empty() {
         return;
     }
-    let atoms = global_atoms();
-    for version in versions_of(module) {
+    let tables = crate::code_ix::code_tables(crate::code_ix::erts_active_code_ix());
+    let Some(module) = tables.loaded.module_code(module_id) else {
+        return;
+    };
+    for id in [module.curr, module.old].into_iter().flatten() {
+        let Some(version) = crate::load::native_code_version(&tables.code_meta, id) else {
+            continue;
+        };
         for &(function, arity, enabled) in wanted {
-            let Some(&ci) = atoms
+            let Some(ci) = global_atoms()
                 .get(function)
-                .and_then(|atom| version.code_infos.get(&(atom, arity)))
+                .and_then(|atom| {
+                    crate::natives::nif::get_func_ix(version.code_header(), atom, arity)
+                })
+                .and_then(|index| version.function(index))
             else {
                 continue;
             };
@@ -402,11 +376,6 @@ impl CompiledVersion {
         (ci != 0).then(|| ci + std::mem::size_of::<ErtsCodeInfo>())
     }
 
-    /// The `ErtsCodeInfo` address of the code of `function/arity`.
-    pub(crate) fn code_info(&self, function: arinsal_term::Atom, arity: u8) -> Option<usize> {
-        self.code_infos.get(&(function, arity)).copied()
-    }
-
     /// Copies `call_nif` code over the function whose `ErtsCodeInfo` is at `ci`, from
     /// `prologue` bytes into its code on.
     // Port of erts/emulator/beam/erl_nif.c:5149-5160 (load_nif_1st_finisher: sys_memcpy behind
@@ -429,6 +398,12 @@ impl CompiledVersion {
         functions[..functions.len() - 1].get(index).copied()
     }
 
+    /// `inst_p->code_hdr`, used by callers that search `code_hdr->functions`.
+    // Port of erts/emulator/beam/module.h (erl_module_instance.code_hdr), OTP-29.1.1.
+    pub(crate) fn code_header(&self) -> usize {
+        self.code_hdr
+    }
+
     /// `beam_load_finalize_code`: ranges, catches, exports, imports and lambdas, then the
     /// module assembler is deleted.
     // Port of erts/emulator/beam/jit/asm_load.c:1135-1235 (beam_load_finalize_code), OTP-29.1.1.
@@ -446,9 +421,7 @@ impl CompiledVersion {
             return false;
         };
         // erts_update_ranges.
-        if crate::native_bridge::register_native_module(self.code_hdr, self.code_end).is_err() {
-            return false;
-        }
+        crate::native_bridge::register_native_module(self.code_hdr, self.code_end);
         let patched = self.with_memory(|rw| -> Result<(), arinsal_beamasm::beam_asm::AsmError> {
             // inst_p->catches = beamasm_patch_catches(stp->ba, stp->writable_region).
             let catches = arinsal_beamjit::beamasm_patch_catches(&ba, rw)?;
@@ -466,11 +439,6 @@ impl CompiledVersion {
         for (_, entry, target) in &self.lambda_targets {
             entry.set_fun_code(code_index, *target);
         }
-        if let Ok(mut versions) = compiled_versions().write() {
-            versions.retain(|version| version.strong_count() != 0);
-            versions.push(Arc::downgrade(self));
-        }
-        self.installed.store(true, Ordering::Release);
         publish_module(module, &self.export_addresses, deferred, |imports| {
             self.with_memory(|rw| {
                 for (index, import) in imports.iter().enumerate() {
@@ -496,6 +464,7 @@ impl CompiledVersion {
             self.code_end - self.code_start,
             code.active(),
         );
+        crate::native_bridge::unregister_native_module(self.code_hdr);
         self.retire_literals();
     }
 
@@ -620,30 +589,6 @@ impl CompiledVersion {
         self.with_memory(|memory| memory.read(address - self.code_start, &mut bytes))
             .expect("address inside the module's code");
         u64::from_le_bytes(bytes)
-    }
-}
-
-impl Drop for CompiledVersion {
-    fn drop(&mut self) {
-        // Port of erts/emulator/beam/erl_fun.c:157-179 (fun_purge_foreach: entries of the
-        // purged code enter beam_unloaded_fun), OTP-29.1.1.
-        let unloaded = arinsal_term::beam_unloaded_fun();
-        for entry in &self.lambda_entries {
-            for ix in 0..arinsal_term::ERTS_NUM_CODE_IX {
-                let target = entry.dispatch_target.address(ix);
-                if self.code_start <= target && target < self.code_end {
-                    if entry.pend_purge_address.load(Ordering::Acquire) == 0 {
-                        entry.set_fun_code(ix, unloaded);
-                    } else {
-                        entry.dispatch_target.set_address(ix, unloaded);
-                    }
-                }
-            }
-        }
-        if self.installed.load(Ordering::Acquire) {
-            self.retire_literals();
-            crate::native_bridge::unregister_native_module(self.code_hdr, self.code_end);
-        }
     }
 }
 
@@ -1090,13 +1035,6 @@ pub(crate) fn compile(
         return None;
     }
     let module = &*module;
-    // `BeamCodeHeader.functions[]` holds the `ErtsCodeInfo` of each function in code order.
-    let mut code_infos = HashMap::with_capacity(functions.len());
-    for function in &functions {
-        let entry = arinsal_beamjit::beamasm_get_code(&ba, function.entry_label)?;
-        let ci = entry - std::mem::size_of::<ErtsCodeInfo>();
-        code_infos.insert((function.atom, function.arity), ci);
-    }
     // Port of erts/emulator/beam/jit/asm_load.c:1177-1195 (exports: beamasm_get_code of each
     // export label). A BIF export is no exception: its body is `call_bif_mfa` (ops.tab
     // is_mfa_bif), so the export enters the module code like any other.
@@ -1112,38 +1050,25 @@ pub(crate) fn compile(
         ));
     }
     // Port of erts/emulator/beam/jit/asm_load.c:1196-1225 (fun entries and their code).
-    let lambda_entries = module
-        .funs
-        .iter()
-        .map(|slot| Arc::clone(&slot.entry))
-        .collect::<Vec<_>>();
     let mut lambda_targets = Vec::with_capacity(beam.lambdas.len());
     for lambda in &beam.lambdas {
-        let entry = lambda_entries
+        let entry = module
+            .funs
             .iter()
-            .find(|entry| entry.old_index == lambda.index)?;
+            .find(|slot| slot.entry.old_index == lambda.index)?
+            .entry
+            .clone();
         let code = arinsal_beamjit::beamasm_get_lambda(&ba, lambda.index)?;
-        lambda_targets.push((lambda.index, Arc::clone(entry), code));
+        lambda_targets.push((lambda.index, entry, code));
     }
-    let on_load = arinsal_beamjit::beamasm_get_on_load(&ba).and_then(|ci| {
-        code_infos
-            .iter()
-            .find(|(_, found)| **found == ci)
-            .and_then(|((atom, arity), _)| Some((global_atoms().text(*atom)?.to_owned(), *arity)))
-    });
     Some(Arc::new(CompiledVersion {
-        module: module.name.clone(),
-        on_load,
         ba: Mutex::new(Some(ba)),
         memory: Mutex::new(memory),
         code_start,
         code_end,
-        installed: AtomicBool::new(false),
         catch_head: AtomicU32::new(crate::beam_catches::BEAM_CATCHES_NIL),
         export_addresses,
         lambda_targets,
-        lambda_entries,
-        code_infos,
         literal_heap: Mutex::new(Some(Arc::from(literal_heap))),
         _module_literals: module.literal_area(),
         code_hdr,

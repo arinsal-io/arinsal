@@ -6,22 +6,22 @@
 use super::*;
 use arinsal_beam::BeamFile;
 use arinsal_beamasm::{
-    dispatch::CompareHelpers, dispatch::DispatchFragments, guard::CompareShared,
+    beam_asm_global::BeamGlobalAssembler, dispatch::CompareHelpers, guard::CompareShared,
 };
 use arinsal_beamjit::{ModuleEnv, compile_parsed_module_with_options};
 use arinsal_etf::BigInt;
 use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, global_atoms};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock, Weak};
 
 /// The arm `beamasm_init`: the shared fragments and the run-process stub, whose code pointers
 /// are published as erts' `beam_*` globals.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:243-397 (beamasm_init), OTP-29.1.1.
 pub(crate) fn beamasm_init() {
     // erts_exit(ERTS_ABORT_EXIT, ...) when the global code cannot be generated.
-    let fragments = fragments().expect("beamasm_init: the arm fragments");
+    let fragments = global_assembler().expect("beamasm_init: the arm fragments");
     crate::beam_jit_main::publish(&crate::beam_jit_main::BeamCodePtrs {
         run_process: fragments.run_process().map_or(0, |(start, _)| start),
         // arm's Rust process_main gives a call with no native caller the exit bridge as LR,
@@ -32,9 +32,8 @@ pub(crate) fn beamasm_init() {
         save_calls_fun: fragments.save_calls_fun(),
         unloaded_fun: fragments.unloaded_fun(),
         i_line_breakpoint_cleanup: fragments.line_breakpoint_cleanup(),
-        // arm runs the Rust process_main shaped like beam_emu.c until its migration, so
-        // `beam_exit` is that loop's `error_action_code` instruction (beam_emu.c `beam_exit_`).
-        exit: crate::process::beam_exit_address(),
+        // `beam_exit = (ErtsCodePtr)bga->get_process_exit()` (beam_jit_main.cpp:395).
+        exit: fragments.get_process_exit(),
         // `beam_bif_export_trap = (ErtsCodePtr)bga->get_bif_export_trap()`
         // (beam_jit_main.cpp:393).
         bif_export_trap: fragments.bif_export_trap(),
@@ -48,20 +47,45 @@ pub(crate) fn beamasm_init() {
     arinsal_beamasm::set_process_main_labels(fragments.dispatch_nif(), fragments.dispatch_bif());
 }
 
-/// The `call_nif_yield_helper` global fragment, which `call_nif` code jumps to.
-pub(crate) fn call_nif_yield_helper() -> Option<usize> {
-    fragments().map(DispatchFragments::call_nif_yield_helper)
+/// `bga->get_process_main()`: the generated loop called by the normal scheduler thread.
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:413-418 (process_main), OTP-29.1.1.
+pub(crate) fn process_main_ptr() -> usize {
+    global_assembler()
+        .expect("beamasm_init emits process_main")
+        .get_process_main()
 }
 
-fn fragments() -> Option<&'static DispatchFragments> {
-    static FRAGMENTS: OnceLock<Option<DispatchFragments>> = OnceLock::new();
-    FRAGMENTS
+/// The `call_nif_yield_helper` global fragment, which `call_nif` code jumps to.
+pub(crate) fn call_nif_yield_helper() -> Option<usize> {
+    global_assembler().map(BeamGlobalAssembler::call_nif_yield_helper)
+}
+
+/// The one `BeamGlobalAssembler`: every global fragment (yield, raise, receive, arithmetic,
+/// dispatch, map).
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:243-290 (`bga = new BeamGlobalAssembler`),
+// OTP-29.1.1.
+fn global_assembler() -> Option<&'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler> {
+    static GLOBAL: OnceLock<Option<arinsal_beamasm::beam_asm_global::BeamGlobalAssembler>> =
+        OnceLock::new();
+    GLOBAL
         .get_or_init(|| {
-            let fragments = DispatchFragments::with_line_breakpoint_helpers(
+            arinsal_beamasm::beam_asm_global::BeamGlobalAssembler::new(
+                arinsal_beamasm::beam_asm_global::ProcessOffsets {
+                    state: crate::PROCESS_STATE_OFFSET as u32,
+                    sig_qs_save: crate::PROCESS_SIGQ_SAVE_OFFSET as u32,
+                    message_term: crate::ERTS_MESSAGE_TERM_OFFSET as u32,
+                    def_arg_reg5: crate::PROCESS_DEF_ARG_REG5_OFFSET as u32,
+                },
+                crate::erl_gc::erts_garbage_collect_nobump as *const () as usize,
+                crate::beam_common::handle_error as *const () as usize,
+                crate::beam_common::erts_sanitize_freason as *const () as usize,
+                crate::receive::erts_proc_sig_receive_helper,
+                crate::beam_jit_common::beam_jit_decode_dist,
+                crate::beam_jit_common::beam_jit_wait_unlocked,
+                crate::beam_jit_common::beam_jit_wait_locked,
                 arinsal_beamasm::dispatch::DispatchRuntimeHelpers {
                     light_bif_gc: crate::raw::gc_ffi::erts_gc_after_bif_call_lhf as *const ()
                         as usize,
-                    exception_resolver: crate::beam_common::handle_error as *const () as usize,
                     save_calls_export: crate::native_helpers::arinsal_beamasm_save_calls_export
                         as *const () as usize,
                     unloaded_fun: crate::native_helpers::arinsal_beamasm_fun_resolver as *const ()
@@ -74,7 +98,6 @@ fn fragments() -> Option<&'static DispatchFragments> {
                         cmp_compound: crate::native_hooks::erts_cmp_compound as *const () as usize,
                     },
                     line_breakpoint: arinsal_beamasm::dispatch::LineBreakpointHelpers {
-                        garbage_collect: yield_fragments()?.garbage_collect(),
                         prepare_call:
                             crate::raw::line_breakpoint::arinsal_beamasm_line_breakpoint_prepare
                                 as *const () as usize,
@@ -91,8 +114,6 @@ fn fragments() -> Option<&'static DispatchFragments> {
                         as usize,
                     erts_call_nif_early: crate::natives::nif::erts_call_nif_early as *const ()
                         as usize,
-                    context_switch: yield_fragments()?.context_switch(),
-                    do_schedule: yield_fragments()?.do_schedule(),
                     the_active_code_index: std::ptr::from_ref(
                         &crate::code_ix::the_active_code_index,
                     ) as usize,
@@ -100,85 +121,26 @@ fn fragments() -> Option<&'static DispatchFragments> {
                         as usize,
                     debug_bp_error_handler: crate::beam_common::call_error_handler_abi as *const ()
                         as usize,
-                    raise_exception_shared: raise_fragments()?.raise_exception_shared(),
                 },
-            )
-            .ok()?;
-            Some(fragments)
-        })
-        .as_ref()
-}
-
-/// The global run-process fragment is native code a stack word can return into; erts does not
-/// enter the `erts_beamasm` stub module into the module ranges.
-// Port of erts/emulator/beam/jit/beam_jit_main.cpp:327-397 (`erts_beamasm` module), OTP-29.1.1.
-pub(crate) fn register_global_code_ranges() {
-    if let Some((start, end)) = fragments()
-        .expect("beamasm_init: the arm fragments")
-        .run_process()
-    {
-        arinsal_term::register_native_code_range(start, end)
-            .expect("register the run-process stub");
-    }
-}
-
-fn yield_fragments() -> Option<&'static arinsal_beamasm::yield_frag::YieldFragments> {
-    static FRAGMENTS: OnceLock<Option<arinsal_beamasm::yield_frag::YieldFragments>> =
-        OnceLock::new();
-    FRAGMENTS
-        .get_or_init(|| {
-            arinsal_beamasm::yield_frag::YieldFragments::new(
-                crate::erl_gc::erts_garbage_collect_nobump as *const () as usize,
-                crate::PROCESS_STATE_OFFSET as u32,
-            )
-            .ok()
-        })
-        .as_ref()
-}
-
-fn raise_fragments() -> Option<&'static arinsal_beamasm::raise_frag::RaiseFragments> {
-    static FRAGMENTS: OnceLock<Option<arinsal_beamasm::raise_frag::RaiseFragments>> =
-        OnceLock::new();
-    FRAGMENTS
-        .get_or_init(|| {
-            arinsal_beamasm::raise_frag::RaiseFragments::new(
-                crate::beam_common::handle_error as *const () as usize,
-                crate::beam_common::erts_sanitize_freason as *const () as usize,
-                yield_fragments().map_or(0, |fragments| fragments.context_switch()),
-            )
-            .ok()
-        })
-        .as_ref()
-}
-
-fn receive_fragments() -> Option<&'static arinsal_beamasm::receive_frag::ReceiveFragments> {
-    static FRAGMENTS: OnceLock<Option<arinsal_beamasm::receive_frag::ReceiveFragments>> =
-        OnceLock::new();
-    FRAGMENTS
-        .get_or_init(|| {
-            arinsal_beamasm::receive_frag::ReceiveFragments::new(
-                crate::receive::erts_proc_sig_receive_helper,
-                crate::beam_jit_common::beam_jit_decode_dist,
-                crate::beam_jit_common::beam_jit_wait_unlocked,
-                crate::beam_jit_common::beam_jit_wait_locked,
-                yield_fragments()?.context_switch(),
-                arinsal_beamasm::receive_frag::MsgOffsets {
-                    sig_qs_save: crate::PROCESS_SIGQ_SAVE_OFFSET as u32,
-                    message_term: crate::ERTS_MESSAGE_TERM_OFFSET as u32,
-                    state: crate::PROCESS_STATE_OFFSET as u32,
-                    def_arg_reg5: crate::PROCESS_DEF_ARG_REG5_OFFSET as u32,
+                arinsal_beamasm::beam_asm_global::ProcessMainRuntime {
+                    schedule: arinsal_beamasm::rt::erts_schedule as *const () as usize,
+                    copy_in_registers: arinsal_beamasm::rt::copy_in_registers as *const () as usize,
+                    copy_out_registers: arinsal_beamasm::rt::copy_out_registers as *const ()
+                        as usize,
+                    psd_get: arinsal_beamasm::rt::erts_psd_get as *const () as usize,
+                    check_monitor_long_schedule: arinsal_beamasm::rt::check_monitor_long_schedule
+                        as *const () as usize,
+                    timestamp_millis: arinsal_beamasm::rt::erts_timestamp_millis as *const ()
+                        as usize,
+                    system_monitor_long_schedule: std::ptr::from_ref(
+                        &arinsal_beamasm::rt::erts_system_monitor_long_schedule,
+                    ) as usize,
+                    active_code_index: std::ptr::from_ref(
+                        &arinsal_beamasm::rt::the_active_code_index,
+                    ) as usize,
                 },
             )
             .ok()
-        })
-        .as_ref()
-}
-
-fn map_fragments() -> Option<&'static arinsal_beamasm::map::MapFragments> {
-    static FRAGMENTS: OnceLock<Option<arinsal_beamasm::map::MapFragments>> = OnceLock::new();
-    FRAGMENTS
-        .get_or_init(|| {
-            arinsal_beamasm::map::MapFragments::new(raise_fragments()?.raise_exception()).ok()
         })
         .as_ref()
 }
@@ -195,24 +157,18 @@ fn lifetime_trace_enabled() -> bool {
 /// Owns a compiled module version and the heap that backs its embedded literals.
 pub(crate) struct CompiledVersion {
     module: String,
-    /// The `-on_load` function the emitter found.
-    pub(crate) on_load: Option<(String, u8)>,
     /// The code-memory offsets of the patch slots of each import-table entry
     /// (`imports[index].patches`), which the install fills with the import's `Export`
     /// (`beamasm_patch_import` of `beam_load_finalize_code`).
     import_patches: HashMap<u32, Vec<usize>>,
-    installed: AtomicBool,
     memory: std::sync::Mutex<arinsal_a64::exec::CodeMemory>,
-    /// The native entry breakpoint of each function: its name atom and arity, the patch site
-    /// and the branch the site holds while the breakpoint is off.
-    trace_breakpoints: Vec<((arinsal_term::Atom, u8), usize, u32)>,
-    // Line breakpoint patch sites: source line, branch word offset, original branch.
-    line_breakpoints: Vec<(u32, usize, u32)>,
     literal_heap: std::sync::Mutex<Option<Arc<VecHeap>>>,
     // The module's literal area, which native code refers to directly.
     _module_literals: arinsal_loader::LiteralArea,
     // Coverage pointers embedded in native code remain valid through the code version's lifetime.
-    _coverage: Option<arinsal_loader::Coverage>,
+    _coverage_owner: Option<arinsal_loader::Coverage>,
+    _line_coverage_valid_owner: Option<Box<[u8]>>,
+    _loc_index_to_cover_id_owner: Option<Box<[u32]>>,
     /// `inst_p->code_hdr`: the address of the `BeamCodeHeader` the module image starts with.
     code_hdr: usize,
     /// The code address of each exported function (`beamasm_get_code` of its label), which
@@ -225,7 +181,6 @@ pub(crate) struct CompiledVersion {
     /// `catches` of the module (`ErtsCodeIndex`-independent list head into `bccix`), set by
     /// `patch_catches` at install.
     catch_head: std::sync::atomic::AtomicU32,
-    lambda_entries: Vec<Arc<arinsal_term::FunEntry>>,
     lambda_targets: Vec<(Arc<arinsal_term::FunEntry>, usize)>,
 }
 
@@ -233,37 +188,38 @@ pub(crate) struct CompiledVersion {
 // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:231-250, OTP-29.1.1.
 // Batched per module: a per-function call rescanned every version's breakpoint table, which made
 // a `{'_','_','_'}` trace pattern quadratic in the loaded code.
-pub(crate) fn patch_native_breakpoints(module: &str, wanted: &[(&str, u8, bool)]) {
+pub(crate) fn patch_native_breakpoints(module_id: usize, wanted: &[(&str, u8, bool)]) {
     if wanted.is_empty() {
         return;
     }
-    let Ok(versions) = compiled_versions().read() else {
+    let tables = crate::code_ix::code_tables(crate::code_ix::erts_active_code_ix());
+    let Some(module) = tables.loaded.module_code(module_id) else {
         return;
     };
-    let atoms = global_atoms();
-    let wanted = wanted
-        .iter()
-        .filter_map(|&(function, arity, enabled)| Some(((atoms.get(function)?, arity), enabled)))
-        .collect::<HashMap<_, _>>();
-    for version in versions
-        .iter()
-        .filter_map(Weak::upgrade)
-        .filter(|version| version.module == module)
-    {
+    for id in [module.curr, module.old].into_iter().flatten() {
+        let Some(version) = crate::load::native_code_version(&tables.code_meta, id) else {
+            continue;
+        };
         let Ok(mut memory) = version.memory.lock() else {
             continue;
         };
-        for (key, offset, branch) in &version.trace_breakpoints {
-            let Some(&enabled) = wanted.get(key) else {
+        for &(function, arity, enabled) in wanted {
+            let Some(ci) = global_atoms()
+                .get(function)
+                .and_then(|atom| {
+                    crate::natives::nif::get_func_ix(version.code_header(), atom, arity)
+                })
+                .and_then(|index| version.function(index))
+            else {
                 continue;
             };
             // Port of erts/emulator/beam/beam_bp.c:625-640 (consolidate_bp_data /
             // uninstall_breakpoint), OTP-29.1.1.
-            let ci = *offset - TRAMPOLINE_BRANCH_OFFSET;
+            let ci = ci - version.code_start;
             let _ = if enabled {
                 erts_asm_bp_set_flag(&mut memory, ci, ERTS_ASM_BP_FLAG_BP)
             } else {
-                erts_asm_bp_unset_flag(&mut memory, ci, *branch, ERTS_ASM_BP_FLAG_BP)
+                erts_asm_bp_unset_flag(&mut memory, ci, ERTS_ASM_BP_FLAG_BP)
             };
         }
     }
@@ -278,6 +234,9 @@ const TRAMPOLINE_BRANCH_OFFSET: usize = arinsal_beamasm::common::beam_asm_h::FUN
 /// `B .enabled`: the trampoline branch rerouted to the `bl` of the shared breakpoint fragment.
 // Port of erts/emulator/beam/jit/beam_asm.h:186-197 (erts_asm_bp_enable), OTP-29.1.1.
 const BP_BRANCH_ENABLED: u32 = 0x1400_0001;
+/// `B .next`, restored when the final breakpoint flag is cleared.
+// Port of erts/emulator/beam/jit/beam_asm.h:199-210 (erts_asm_bp_disable), OTP-29.1.1.
+const BP_BRANCH_DISABLED: u32 = 0x1400_0002;
 
 /// Sets `flag` in the `breakpoint_flag` of the `ErtsCodeInfo` at offset `ci`; the first flag
 /// reroutes the trampoline branch to the shared breakpoint fragment.
@@ -302,13 +261,12 @@ fn erts_asm_bp_set_flag(
 fn erts_asm_bp_unset_flag(
     memory: &mut arinsal_a64::exec::CodeMemory,
     ci: usize,
-    disabled: u32,
     flag: u8,
 ) -> Result<(), arinsal_a64::exec::ExecError> {
     memory.write(ci, TRAMPOLINE_BRANCH_OFFSET + 4, |rw| {
         rw[BREAKPOINT_FLAG_OFFSET] &= !flag;
         if rw[BREAKPOINT_FLAG_OFFSET] == 0 {
-            rw[TRAMPOLINE_BRANCH_OFFSET..].copy_from_slice(&disabled.to_le_bytes());
+            rw[TRAMPOLINE_BRANCH_OFFSET..].copy_from_slice(&BP_BRANCH_DISABLED.to_le_bytes());
         }
     })
 }
@@ -319,41 +277,56 @@ impl CompiledVersion {
         crate::beam_ranges::erts_find_next_code_for_line(self.code_hdr, line, &mut 0).is_some()
     }
 
-    /// Reads the instruction at each line site as `erts_is_line_breakpoint_code` does.
+    /// Finds the line sites in `BeamCodeLineTab` and decodes their trampolines.
     // Port of erts/emulator/beam/beam_bp.c (erts_is_line_breakpoint_code), OTP-29.1.1.
     pub(crate) fn line_breakpoint_enabled(&self, line: u32) -> bool {
-        let Some((_, offset, _)) = self
-            .line_breakpoints
-            .iter()
-            .find(|(site_line, _, _)| *site_line == line)
+        let Some(expected_target) = global_assembler().map(|fragments| fragments.line_breakpoint())
         else {
             return false;
         };
-        let memory = self
+        let _memory = self
             .memory
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::beamasm_integration::raw::read_code_u32(memory.ptr_at(*offset)) == 0xd503_201f
+        let mut index = 0;
+        while let Some(address) =
+            crate::beam_ranges::erts_find_next_code_for_line(self.code_hdr, line, &mut index)
+        {
+            if let Some(enabled) =
+                crate::beamasm_integration::raw::line_breakpoint_state(address, expected_target)
+            {
+                return enabled;
+            }
+        }
+        false
     }
 
     /// Reads and patches each code site, as `line_breakpoint_finisher` does per location.
     // Port of erts/emulator/beam/erl_debugger.c (line_breakpoint_finisher), OTP-29.1.1.
     pub(crate) fn set_line_breakpoint(&self, line: u32, enabled: bool) {
+        let Some(expected_target) = global_assembler().map(|fragments| fragments.line_breakpoint())
+        else {
+            return;
+        };
         let mut memory = self
             .memory
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for &(site_line, offset, branch) in &self.line_breakpoints {
-            if site_line != line {
-                continue;
-            }
-            let current_enabled =
-                crate::beamasm_integration::raw::read_code_u32(memory.ptr_at(offset))
-                    == 0xd503_201f;
-            if current_enabled != enabled {
-                let instruction = if enabled { 0xd503_201f_u32 } else { branch };
+        let mut index = 0;
+        while let Some(address) =
+            crate::beam_ranges::erts_find_next_code_for_line(self.code_hdr, line, &mut index)
+        {
+            if let Some(current_enabled) =
+                crate::beamasm_integration::raw::line_breakpoint_state(address, expected_target)
+                && current_enabled != enabled
+            {
+                let instruction = if enabled {
+                    0x1400_0001_u32
+                } else {
+                    0x1400_0002_u32
+                };
                 memory
-                    .write_bytes(offset, &instruction.to_le_bytes())
+                    .write_bytes(address - self.code_start, &instruction.to_le_bytes())
                     .expect("line breakpoint site inside the module's code");
             }
         }
@@ -379,18 +352,10 @@ impl CompiledVersion {
         functions[..functions.len() - 1].get(index).copied()
     }
 
-    /// The `ErtsCodeInfo` address of the native code of `function/arity`.
-    // Port of erts/emulator/beam/erl_nif.c:4437-4454 (get_func_ix), OTP-29.1.1.
-    pub(crate) fn code_info(&self, function: arinsal_term::Atom, arity: u8) -> Option<usize> {
-        let functions = crate::code_ix::raw::code_header_functions(self.code_hdr);
-        let function = Term::atom(function).tagged_word();
-        functions[..functions.len() - 1]
-            .iter()
-            .copied()
-            .find(|&ci| {
-                let mfa = &crate::natives::raw::code_info(ci).mfa;
-                mfa.function == function && mfa.arity == usize::from(arity)
-            })
+    /// `inst_p->code_hdr`, used by callers that search `code_hdr->functions`.
+    // Port of erts/emulator/beam/module.h (erl_module_instance.code_hdr), OTP-29.1.1.
+    pub(crate) fn code_header(&self) -> usize {
+        self.code_hdr
     }
 
     /// [`erts_asm_bp_set_flag`] on the `ErtsCodeInfo` at address `ci`.
@@ -405,19 +370,11 @@ impl CompiledVersion {
 
     /// [`erts_asm_bp_unset_flag`] on the `ErtsCodeInfo` at address `ci`.
     pub(crate) fn erts_asm_bp_unset_flag(&self, ci: usize, flag: u8) {
-        let offset = ci - self.code_start;
-        let Some(&(_, _, disabled)) = self
-            .trace_breakpoints
-            .iter()
-            .find(|(_, site, _)| *site == offset + TRAMPOLINE_BRANCH_OFFSET)
-        else {
-            return;
-        };
         let mut memory = self
             .memory
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        erts_asm_bp_unset_flag(&mut memory, offset, disabled, flag)
+        erts_asm_bp_unset_flag(&mut memory, ci - self.code_start, flag)
             .expect("code info inside the module's code");
     }
 
@@ -444,19 +401,12 @@ impl CompiledVersion {
         module: &arinsal_loader::Module,
         deferred: bool,
     ) -> bool {
-        if crate::native_bridge::register_native_module(self.code_hdr, self.code_end).is_err() {
-            return false;
-        }
+        crate::native_bridge::register_native_module(self.code_hdr, self.code_end);
         self.patch_catches();
         let code_index = crate::code_ix::global().staging();
         for (entry, target) in &self.lambda_targets {
             entry.set_fun_code(code_index, *target);
         }
-        if let Ok(mut versions) = compiled_versions().write() {
-            versions.retain(|version| version.strong_count() != 0);
-            versions.push(Arc::downgrade(self));
-        }
-        self.installed.store(true, Ordering::Release);
         publish_module(module, &self.export_addresses, deferred, |imports| {
             self.patch_imports(imports);
         });
@@ -481,6 +431,7 @@ impl CompiledVersion {
             self.code_end - self.code_start,
             code.active(),
         );
+        crate::native_bridge::unregister_native_module(self.code_hdr);
         self.retire_literals();
     }
 
@@ -565,20 +516,21 @@ impl CompiledVersion {
     }
 
     /// `hdr->coverage_mode`.
+    // Port of erts/emulator/beam/erl_bif_coverage.c (coverage_mode), OTP-29.1.1.
     pub(crate) fn coverage_mode(&self) -> u64 {
-        self._coverage
-            .as_ref()
-            .map_or(0, |coverage| coverage.mode as u64)
+        crate::code_ix::raw::code_header_coverage_mode(self.code_hdr)
     }
 
     /// `hdr->num_functions`.
+    // Port of erts/emulator/beam/erl_bif_coverage.c (get_function_coverage), OTP-29.1.1.
     pub(crate) fn coverage_num_functions(&self) -> usize {
         crate::code_ix::raw::code_header_functions(self.code_hdr).len() - 1
     }
 
     /// `hdr->line_coverage_len`.
+    // Port of erts/emulator/beam/erl_bif_coverage.c (get_line_coverage), OTP-29.1.1.
     pub(crate) fn line_coverage_len(&self) -> usize {
-        self._coverage.as_ref().map_or(0, |coverage| coverage.len())
+        crate::code_ix::raw::code_header_line_coverage_len(self.code_hdr)
     }
 
     /// `hdr->functions[index]->mfa.{function,arity}`.
@@ -591,128 +543,62 @@ impl CompiledVersion {
     }
 
     /// `hdr->coverage` as a byte table.
+    // Port of erts/emulator/beam/erl_bif_coverage.c (get_function_coverage, get_line_coverage), OTP-29.1.1.
     pub(crate) fn coverage_byte(&self, index: usize) -> u8 {
-        self._coverage
-            .as_ref()
-            .and_then(|coverage| coverage.load(index))
-            .unwrap_or(0) as u8
+        crate::code_ix::raw::code_header_coverage_byte(self.code_hdr, index)
     }
 
     /// `hdr->coverage` as a word table.
+    // Port of erts/emulator/beam/erl_bif_coverage.c (get_function_coverage, get_line_coverage), OTP-29.1.1.
     pub(crate) fn coverage_word(&self, index: usize) -> u64 {
-        self._coverage
-            .as_ref()
-            .and_then(|coverage| coverage.load(index))
-            .unwrap_or(0)
+        crate::code_ix::raw::code_header_coverage_word(self.code_hdr, index)
     }
 
     /// `hdr->line_coverage_valid[index]`.
+    // Port of erts/emulator/beam/erl_bif_coverage.c (get_line_coverage), OTP-29.1.1.
     pub(crate) fn line_coverage_valid(&self, index: usize) -> bool {
-        self._coverage
-            .as_ref()
-            .is_some_and(|coverage| index < coverage.len())
+        crate::code_ix::raw::code_header_line_coverage_valid(self.code_hdr, index)
     }
 
     /// `lt->loc_tab[index]`.
+    // Port of erts/emulator/beam/erl_bif_coverage.c (get_line_coverage), OTP-29.1.1.
     pub(crate) fn line_location(&self, index: usize) -> u32 {
-        self._coverage
-            .as_ref()
-            .and_then(|coverage| coverage.lines.get(index).copied())
-            .unwrap_or(0)
+        let line_table = crate::code_ix::raw::code_header_line_table(self.code_hdr);
+        crate::code_ix::raw::line_tab_loc(line_table, index)
     }
 
     /// `hdr->loc_index_to_cover_id[index]`.
+    // Port of erts/emulator/beam/erl_bif_coverage.c (get_cover_id_line), OTP-29.1.1.
     pub(crate) fn loc_index_to_cover_id(&self, index: usize) -> u32 {
-        self._coverage
-            .as_ref()
-            .and_then(|coverage| coverage.cover_ids.get(index).copied())
-            .unwrap_or(0)
+        crate::code_ix::raw::code_header_loc_index_to_cover_id(self.code_hdr, index)
     }
 
     /// Line-instruction index range of function `index`.
+    // Port of erts/emulator/beam/erl_bif_coverage.c:238-239, OTP-29.1.1.
     pub(crate) fn coverage_func_range(&self, index: usize) -> (usize, usize) {
-        let Some(coverage) = self._coverage.as_ref() else {
-            return (0, 0);
-        };
-        let mut start = None;
-        let mut end = 0;
-        for (probe, owner) in coverage.function_owners.iter().enumerate() {
-            if *owner as usize == index {
-                if start.is_none() {
-                    start = Some(probe);
-                }
-                end = probe + 1;
-            }
-        }
-        (start.unwrap_or(end), end)
+        let line_table = crate::code_ix::raw::code_header_line_table(self.code_hdr);
+        (
+            crate::code_ix::raw::line_tab_func_index(line_table, index),
+            crate::code_ix::raw::line_tab_func_index(line_table, index + 1),
+        )
     }
 
     /// `sys_memset(hdr->coverage, 0, …)`.
+    // Port of erts/emulator/beam/erl_bif_coverage.c:466-478, OTP-29.1.1.
     pub(crate) fn reset_coverage(&self) -> bool {
-        let Some(coverage) = self._coverage.as_ref() else {
-            return false;
+        let bytes = match self.coverage_mode() {
+            1 => self.coverage_num_functions(),
+            2 => self.coverage_num_functions() * 8,
+            3 => self.line_coverage_len(),
+            4 => self.line_coverage_len() * 8,
+            _ => return false,
         };
-        coverage.reset();
+        crate::beamasm_integration::raw::memset(
+            crate::code_ix::raw::code_header_coverage(self.code_hdr),
+            bytes,
+        );
         true
     }
-}
-
-impl Drop for CompiledVersion {
-    fn drop(&mut self) {
-        // Port of erts/emulator/beam/beam_bif_load.c (purge: fun entries of the purged code
-        // dispatch to the unloaded-fun handler), OTP-29.1.1: a cleared slot sends the call
-        // to the call_fun resolver, which raises through the error handler.
-        // Port of erts/emulator/beam/erl_fun.c:157-179 (fun_purge_foreach: entries of the
-        // purged code enter beam_unloaded_fun), OTP-29.1.1.
-        let unloaded = arinsal_term::beam_unloaded_fun();
-        for entry in &self.lambda_entries {
-            for ix in 0..arinsal_term::ERTS_NUM_CODE_IX {
-                let target = entry.dispatch_target.address(ix);
-                if self.code_start <= target && target < self.code_end {
-                    // set_fun_code refuses a pending purge (erl_fun.c erts_set_fun_code).
-                    // fun_purge_foreach already stored the old address in the marker and
-                    // unloaded one index; the other indexes may still enter this area.
-                    if entry
-                        .pend_purge_address
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        == 0
-                    {
-                        entry.set_fun_code(ix, unloaded);
-                    } else {
-                        entry.dispatch_target.set_address(ix, unloaded);
-                    }
-                }
-            }
-        }
-        if self.installed.load(Ordering::Acquire) {
-            self.retire_literals();
-        }
-        if self.installed.load(Ordering::Acquire) {
-            crate::native_bridge::unregister_native_module(self.code_hdr, self.code_end);
-        }
-        if lifetime_trace_enabled() {
-            eprintln!(
-                "[beamasm-lifetime] CodeMemory drop module={} range={:#x}..{:#x}",
-                self.module, self.code_start, self.code_end
-            );
-        }
-    }
-}
-
-fn compiled_versions() -> &'static RwLock<Vec<Weak<CompiledVersion>>> {
-    static VERSIONS: OnceLock<RwLock<Vec<Weak<CompiledVersion>>>> = OnceLock::new();
-    VERSIONS.get_or_init(|| RwLock::new(Vec::new()))
-}
-
-pub(crate) fn owns_native_address(address: usize) -> bool {
-    let Ok(versions) = compiled_versions().read() else {
-        return false;
-    };
-    versions.iter().any(|version| {
-        version
-            .upgrade()
-            .is_some_and(|version| version.code_start <= address && address < version.code_end)
-    })
 }
 
 struct VmModuleEnv<'a> {
@@ -735,6 +621,8 @@ struct VmModuleEnv<'a> {
     string_table_base: usize,
     functions: Vec<(String, u8)>,
     coverage: Option<arinsal_loader::Coverage>,
+    executable_line_indices: Vec<usize>,
+    next_executable_line_index: std::cell::Cell<usize>,
     lambda_targets: std::cell::RefCell<HashMap<u32, usize>>,
     _lifetime: std::marker::PhantomData<&'a BeamFile>,
 }
@@ -746,7 +634,7 @@ impl<'a> VmModuleEnv<'a> {
         literal_heap: &'a mut VecHeap,
         bif_imports: Vec<usize>,
         send_export: usize,
-        fragments: &DispatchFragments,
+        fragments: &BeamGlobalAssembler,
     ) -> Result<Self, String> {
         let mut literals = Vec::with_capacity(beam.literals.len());
         for index in 0..beam.literals.len() {
@@ -819,6 +707,11 @@ impl<'a> VmModuleEnv<'a> {
                     .collect()
             },
             coverage: module.coverage.clone(),
+            executable_line_indices: module
+                .coverage_load_state
+                .as_ref()
+                .map_or_else(Vec::new, |state| state.executable_line_indices.to_vec()),
+            next_executable_line_index: std::cell::Cell::new(0),
             lambda_targets: std::cell::RefCell::new(HashMap::new()),
             _lifetime: std::marker::PhantomData,
         })
@@ -860,20 +753,16 @@ impl ModuleEnv for VmModuleEnv<'_> {
             .functions
             .iter()
             .position(|(name, found_arity)| name == function && *found_arity == arity)?;
-        let index = coverage
-            .function_owners
-            .iter()
-            .position(|owner_index| *owner_index as usize == owner)?;
         Some(arinsal_beamjit::CoverageProbe {
-            address: coverage.probe_address(index)?,
+            address: coverage.probe_address(owner)?,
             flags: coverage.stores_flags(),
         })
     }
 
     fn line_coverage_probe(
         &self,
-        location: u32,
-        cover_id: u32,
+        _location: u32,
+        _cover_id: u32,
     ) -> Option<arinsal_beamjit::CoverageProbe> {
         let coverage = self.coverage.as_ref()?;
         if !matches!(
@@ -882,14 +771,12 @@ impl ModuleEnv for VmModuleEnv<'_> {
         ) {
             return None;
         }
-        let index = coverage.line_probe_mappings.iter().find_map(
-            |(found_location, found_cover_id, counter)| {
-                (*found_location == location && *found_cover_id == cover_id)
-                    .then_some(*counter as usize)
-            },
-        )?;
+        let probe_index = self.next_executable_line_index.get();
+        let index = *self.executable_line_indices.get(probe_index)?;
+        let address = coverage.probe_address(index)?;
+        self.next_executable_line_index.set(probe_index + 1);
         Some(arinsal_beamjit::CoverageProbe {
-            address: coverage.probe_address(index)?,
+            address,
             flags: coverage.stores_flags(),
         })
     }
@@ -1077,14 +964,14 @@ impl ModuleEnv for VmModuleEnv<'_> {
     fn line_breakpoint_fragment(&self) -> usize {
         self.line_breakpoint_fragment
     }
-    fn yield_fragments(&self) -> arinsal_beamasm::yield_frag::YieldEntries {
-        yield_fragments()
-            .expect("VM yield fragments are initialized")
-            .entries()
+    fn yield_fragments(&self) -> arinsal_beamasm::beam_asm_global::YieldEntries {
+        global_assembler()
+            .expect("VM global assembler is initialized")
+            .yield_entries()
     }
 
     fn raise_fragments(&self) -> (usize, usize, usize) {
-        let fragments = raise_fragments().expect("VM raise fragments are initialized");
+        let fragments = global_assembler().expect("VM global assembler is initialized");
         (
             fragments.raise_shared(),
             fragments.raise_exception_shared(),
@@ -1092,7 +979,7 @@ impl ModuleEnv for VmModuleEnv<'_> {
         )
     }
     fn map_error_fragments(&self) -> Option<(usize, usize, usize)> {
-        raise_fragments().map(|fragments| {
+        global_assembler().map(|fragments| {
             (
                 fragments.map_get_badmap(),
                 fragments.map_get_badkey(),
@@ -1105,33 +992,37 @@ impl ModuleEnv for VmModuleEnv<'_> {
     }
 
     fn bif_fragments(&self) -> arinsal_beamasm::raise_frag::BifFragments {
-        raise_fragments()
-            .expect("VM raise fragments are initialized")
+        global_assembler()
+            .expect("VM global assembler is initialized")
             .bif_fragments()
     }
     fn compare_shared(&self) -> CompareShared {
-        let mut shared = fragments().map_or(CompareShared::default(), |fragments| CompareShared {
-            eq_exact: fragments.bif_is_eq_exact_shared(),
-            ne_exact: fragments.bif_is_ne_exact_shared(),
-            arith: fragments.arith_compare_shared(),
-            element_guard: fragments.bif_element_guard_shared(),
-            eq_exact_list: fragments.is_eq_exact_list_shared(),
-            eq: 0,
-        });
+        let mut shared =
+            global_assembler().map_or(CompareShared::default(), |fragments| CompareShared {
+                eq_exact: fragments.bif_is_eq_exact_shared(),
+                ne_exact: fragments.bif_is_ne_exact_shared(),
+                arith: fragments.arith_compare_shared(),
+                element_guard: fragments.bif_element_guard_shared(),
+                eq_exact_list: fragments.is_eq_exact_list_shared(),
+                eq: 0,
+            });
         // The general path of `=:=` / `=/=` calls `eq` directly, with or without fragments.
         shared.eq = crate::utils::eq as *const () as usize;
         shared
     }
     fn call_bif_shared_fragment(&self) -> usize {
-        fragments().map_or(0, DispatchFragments::call_bif_shared)
+        global_assembler().map_or(0, BeamGlobalAssembler::call_bif_shared)
     }
 
-    fn bif_mfa_function(&self, module: &str, function: &str, arity: u8) -> Result<u64, String> {
-        call_bif_mfa_function(module, function, arity)
+    fn bif_function(&self, bif_number: i32) -> Result<u64, String> {
+        super::bif_function(bif_number)
+    }
+    fn bif_export_number(&self, module: u32, function: u32, arity: u32) -> Result<i32, String> {
+        super::bif_export_number(module, function, arity)
     }
     fn map_runtime(&self) -> arinsal_beamasm::map::MapRuntime {
-        map_fragments()
-            .map(arinsal_beamasm::map::MapFragments::runtime)
+        global_assembler()
+            .map(BeamGlobalAssembler::map_runtime)
             .unwrap_or_default()
     }
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:110-151 (i_bif*: `mov ARG, bif->f`) and
@@ -1173,19 +1064,19 @@ impl ModuleEnv for VmModuleEnv<'_> {
             recv_marker_bind: crate::receive::erts_msgq_recv_marker_bind,
             recv_marker_clear: crate::receive::erts_msgq_recv_marker_clear,
             recv_marker_use: crate::receive::erts_msgq_recv_marker_set_save,
-            loop_rec_shared: receive_fragments().map_or(
+            loop_rec_shared: global_assembler().map_or(
                 0,
-                arinsal_beamasm::receive_frag::ReceiveFragments::loop_rec_shared,
+                arinsal_beamasm::beam_asm_global::BeamGlobalAssembler::loop_rec_shared,
             ),
             remove_message: crate::beam_jit_common::beam_jit_remove_message,
             set_save_next: crate::receive::erts_msgq_set_save_next,
-            wait_unlocked_shared: receive_fragments().map_or(
+            wait_unlocked_shared: global_assembler().map_or(
                 0,
-                arinsal_beamasm::receive_frag::ReceiveFragments::wait_unlocked_shared,
+                arinsal_beamasm::beam_asm_global::BeamGlobalAssembler::wait_unlocked_shared,
             ),
-            wait_locked_shared: receive_fragments().map_or(
+            wait_locked_shared: global_assembler().map_or(
                 0,
-                arinsal_beamasm::receive_frag::ReceiveFragments::wait_locked_shared,
+                arinsal_beamasm::beam_asm_global::BeamGlobalAssembler::wait_locked_shared,
             ),
             take_receive_lock: crate::beam_jit_common::beam_jit_take_receive_lock,
             wait_timeout: crate::beam_jit_common::beam_jit_wait_timeout,
@@ -1194,9 +1085,9 @@ impl ModuleEnv for VmModuleEnv<'_> {
         }
     }
     fn apply_runtime(&self) -> arinsal_beamasm::misc::ApplyRuntime {
-        let fragments = fragments();
+        let fragments = global_assembler();
         arinsal_beamasm::misc::ApplyRuntime {
-            apply_fun_shared: fragments.map_or(0, DispatchFragments::apply_fun_shared),
+            apply_fun_shared: fragments.map_or(0, BeamGlobalAssembler::apply_fun_shared),
             fun_resolver: crate::native_helpers::arinsal_beamasm_fun_resolver,
         }
     }
@@ -1218,7 +1109,7 @@ pub(crate) fn compile(
             module.name, module
         );
     }
-    let fragments = fragments()?;
+    let fragments = global_assembler()?;
     arinsal_loader::file_atoms(beam).ok()?;
     let bif_imports = bif_imports(module);
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:612-624 (emit_send: the `send/2`
@@ -1272,6 +1163,10 @@ pub(crate) fn compile(
             return None;
         }
     }
+    // Port of erts/emulator/beam/jit/asm_load.c (beam_load_finalize_code): transfer the
+    // allocations named by the code header and discard their loader-only probe mapping.
+    let coverage_owner = module.coverage.take();
+    let coverage_load_state = module.coverage_load_state.take();
     let module = &*module;
     // Port of erts/emulator/beam/jit/asm_load.c:1177-1195 (beam_load_finalize_code), OTP-29.1.1:
     // every function of the module, a static NIF's call-NIF body included, is native code the
@@ -1296,7 +1191,6 @@ pub(crate) fn compile(
         }
     }
     // Fun entries whose dispatch this version may publish; purging the version resets them.
-    let lambda_entries = env.lambda_entries.values().cloned().collect::<Vec<_>>();
     let lambda_targets = env
         .lambda_targets
         .borrow()
@@ -1396,6 +1290,23 @@ pub(crate) fn compile(
         } else {
             code_hdr + layout.line_tab()
         },
+        coverage: coverage_owner
+            .as_ref()
+            .map_or(0, arinsal_loader::Coverage::base_address),
+        coverage_mode: coverage_owner
+            .as_ref()
+            .map_or(0, |coverage| coverage.mode as u64),
+        line_coverage_valid: coverage_load_state
+            .as_ref()
+            .and_then(|state| state.line_coverage_valid.as_ref())
+            .map_or(0, |valid| valid.as_ptr() as usize),
+        loc_index_to_cover_id: coverage_load_state
+            .as_ref()
+            .and_then(|state| state.loc_index_to_cover_id.as_ref())
+            .map_or(0, |cover_ids| cover_ids.as_ptr() as usize),
+        line_coverage_len: coverage_load_state
+            .as_ref()
+            .map_or(0, |state| state.line_coverage_len as u64),
         ..Default::default()
     };
     for (index, word) in hdr.head_words().into_iter().enumerate() {
@@ -1495,35 +1406,18 @@ pub(crate) fn compile(
             function_infos.len()
         );
     }
-    let by_label = compiled
-        .functions
-        .iter()
-        .map(|function| (function.label, function))
-        .collect::<HashMap<_, _>>();
-    let trace_breakpoints = compiled
-        .native
-        .trace_breakpoints
-        .iter()
-        .filter_map(|(&label, &(offset, branch))| {
-            let function = by_label.get(&label)?;
-            let atom = arinsal_term::Atom(function.atom);
-            Some(((atom, function.arity), offset, branch))
-        })
-        .collect();
+    let (line_coverage_valid_owner, loc_index_to_cover_id_owner) = coverage_load_state
+        .map(|state| (state.line_coverage_valid, state.loc_index_to_cover_id))
+        .unwrap_or_default();
     let version = Arc::new(CompiledVersion {
         module: compiled.name.clone(),
         import_patches: compiled.native.import_patches.clone(),
-        on_load: compiled
-            .on_load
-            .and_then(|index| compiled.functions.get(index))
-            .map(|function| (function.name.to_owned(), function.arity)),
-        installed: AtomicBool::new(false),
         memory: std::sync::Mutex::new(compiled.native.memory),
-        trace_breakpoints,
-        line_breakpoints: compiled.native.line_breakpoints.clone(),
         literal_heap: std::sync::Mutex::new(Some(Arc::from(literal_heap))),
         _module_literals: module.literal_area(),
-        _coverage: module.coverage.clone(),
+        _coverage_owner: coverage_owner,
+        _line_coverage_valid_owner: line_coverage_valid_owner,
+        _loc_index_to_cover_id_owner: loc_index_to_cover_id_owner,
         code_hdr,
         export_addresses,
         code_start,
@@ -1535,7 +1429,6 @@ pub(crate) fn compile(
             .map(|site| (site.patch, site.handler as usize))
             .collect(),
         catch_head: std::sync::atomic::AtomicU32::new(crate::beam_catches::BEAM_CATCHES_NIL),
-        lambda_entries,
         lambda_targets,
     });
     Some(version)

@@ -106,21 +106,6 @@ fn new_export_slot(
         && let Some(bif) = arinsal_spec::bif_lookup(module, function, arity)
     {
         export.set_bif_number(i32::from(bif.index));
-        // Port of erts/emulator/beam/jit/beam_jit_main.cpp (`install_bifs`):
-        // `bif_table[i].f` is selected when the BIF's export receives its index.
-        crate::bif_table::install(
-            i32::from(bif.index),
-            crate::bif_table::special(module, function, arity).unwrap_or(0),
-        );
-    }
-    // Port of erts/emulator/beam/bif.c (erts_init_trap_export: `bif_number = -1`,
-    // `trampoline.common.op = op_call_bif_W`, `trampoline.bif.address = bif`), OTP-29.1.1.
-    if let (Some(module), Some(function)) = (global_atoms().text(mfa.0), global_atoms().text(mfa.1))
-        && let Ok(arity) = u8::try_from(mfa.2)
-        && let Some(function) = crate::bif_table::trap_function(module, function, arity)
-    {
-        export.set_trampoline_op(arinsal_term::OP_CALL_BIF_W);
-        export.set_trampoline_address(function);
     }
     export
 }
@@ -217,52 +202,34 @@ fn bif_imports(module: &arinsal_loader::Module) -> Vec<usize> {
         .collect()
 }
 
-/// `BIF_TRAP_EXPORT(BIF_m_f_a)`: the export-table entry `export_init` made for this MFA.
-///
-/// Port of erts/emulator/beam/erl_bif_table.h (`BIF_TRAP_EXPORT`), OTP-29.1.1. Distinct from
-/// [`bif_mfa_export`], which is the stub export `call_bif_mfa` uses.
-pub(crate) fn bif_trap_export(module: &str, function: &str, arity: u32) -> Option<ExportDispatch> {
-    let atoms = global_atoms();
-    let module_atom = atoms.get(module).or_else(|| atoms.intern(module).ok())?;
-    let function_atom = atoms
-        .get(function)
-        .or_else(|| atoms.intern(function).ok())?;
-    Some(&**crate::export::export_entry_or_stub((
-        module_atom,
-        function_atom,
-        arity,
-    )))
+/// `bif_table[bif_number].f`; the index is the number installed on the export for this BIF.
+// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:820-838 and
+// erts/emulator/beam/jit/x86/instr_bif.cpp:912, OTP-29.1.1.
+pub(crate) fn bif_function(bif_number: i32) -> Result<u64, String> {
+    let function = crate::bif_table::function(bif_number);
+    (function != 0)
+        .then_some(function as u64)
+        .ok_or_else(|| format!("no BIF function at index {bif_number}"))
 }
 
-/// The export the BIF `module:function/arity` runs under when its export entry is called
-/// (`call_bif_mfa`): `c_p->current` while its `bif_table[].f` runs. `None` for an MFA whose
-/// atoms do not exist (no module ever named it).
-// Port of erts/emulator/beam/export.h (erts_active_export_entry) and
-// erts/emulator/beam/jit/beam_jit_main.cpp:117-153 (install_bifs: every bif.tab MFA has its
-// Export from boot), OTP-29.1.1: the one export of the MFA, as every other caller sees it.
-pub(crate) fn bif_mfa_export(module: &str, function: &str, arity: u32) -> Option<ExportDispatch> {
+/// `Export.bif_number` from the active export for the MFA used by `call_bif_mfa`.
+// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:820-838 and
+// erts/emulator/beam/jit/x86/instr_bif.cpp:912-927 (`emit_call_bif_mfa`), OTP-29.1.1.
+pub(crate) fn bif_export_number(module: u32, function: u32, arity: u32) -> Result<i32, String> {
     let mfa = (
-        global_atoms().get(module)?,
-        global_atoms().get(function)?,
+        arinsal_term::Atom(module),
+        arinsal_term::Atom(function),
         arity,
     );
-    crate::export::active_export_entry(mfa).map(|export| &**export)
-}
-
-/// `bif_table[erts_active_export_entry(M,F,A)->bif_number].f`, the function `call_bif_mfa`
-/// calls.
-// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:819-838 and
-// erts/emulator/beam/jit/x86/instr_bif.cpp:912 (emit_call_bif_mfa), OTP-29.1.1.
-pub(crate) fn call_bif_mfa_function(
-    module: &str,
-    function: &str,
-    arity: u8,
-) -> Result<u64, String> {
-    let bif = bif_mfa_export(module, function, u32::from(arity))
-        .map_or(0, |export| crate::bif_table::function(export.bif_number()));
-    (bif != 0)
-        .then_some(bif as u64)
-        .ok_or_else(|| format!("no BIF function for {module}:{function}/{arity}"))
+    let export = crate::export::active_export_entry(mfa)
+        .ok_or_else(|| format!("no active export for {module}:{function}/{arity}"))?;
+    let bif_number = export.bif_number();
+    if bif_number == -1 {
+        return Err(format!(
+            "active export for {module}:{function}/{arity} has no BIF number"
+        ));
+    }
+    Ok(bif_number)
 }
 
 /// The export part of `beam_load_finalize_code`; `patch_imports` gets the `Export` of each
@@ -284,11 +251,9 @@ fn publish_module(
 // Port of erts/emulator/beam/jit/arm/instr_call.cpp:141-147 (emit_dispatch_save_calls_export:
 // "Keep going with the actual code index"), OTP-29.1.1.
 #[cfg(target_arch = "aarch64")]
-pub(crate) fn save_calls_continuation(export: Option<ExportDispatch>) -> usize {
-    export.map_or_else(crate::beam_jit_main::beam_export_trampoline, |target| {
-        let active = crate::code_ix::global().active();
-        target.address(active)
-    })
+pub(crate) fn save_calls_continuation(export: &'static arinsal_term::ExportEntry) -> usize {
+    let active = crate::code_ix::global().active();
+    export.address(active)
 }
 
 /// Publishes `Export.is_bif_traced` on every slot of `module:function/arity`.
@@ -300,16 +265,6 @@ pub(crate) fn set_bif_traced(module: &str, function: &str, arity: u32, traced: b
     if let Some(target) = crate::export::active_export_entry(mfa) {
         target.set_bif_traced(traced);
     }
-}
-
-/// `Export *` passed by the native call fragment.
-pub(crate) type ExportDispatch = &'static arinsal_term::ExportEntry;
-
-/// The export object passed by generated code; its own `info`, `bif_number` and `dispatch`
-/// carry the data the call sites consume.
-// Port of erts/emulator/beam/export.h (`Export`), OTP-29.1.1.
-pub(crate) fn export_dispatch(identity: usize) -> Option<ExportDispatch> {
-    (identity != 0).then(|| crate::raw::jit_ffi::export_entry(identity))
 }
 
 mod raw;

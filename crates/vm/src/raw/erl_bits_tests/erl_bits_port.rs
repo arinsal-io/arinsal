@@ -1,6 +1,6 @@
+use super::{invoke_erts_bs_start_match_3, process_with_heap};
 use arinsal_bits::{
     MatchOps, SegFlags, SegSize, SegType, Segment, SegmentValue, create_bin, private_append,
-    start_match,
 };
 use arinsal_difftest::RefErl;
 use arinsal_etf::OwnedTerm;
@@ -62,6 +62,9 @@ fn term_from_owned<H: HeapAlloc>(value: &OwnedTerm, heap: &mut H) -> Term {
 fn get_integer_all_sizes_signed_unsigned_endian_vs_erl() {
     let Some(reference) = erl() else { return };
     let mut heap = VecHeap::new();
+    // The direct raw entry has the same precondition as `HeapOnlyAlloc`: BeamAsm
+    // checked this many contexts before each call, and this test does not collect.
+    let mut process = process_with_heap(32_768);
     for bits in 1..=130usize {
         for (signed, little) in [(false, false), (true, false), (false, true), (true, true)] {
             let kind = match (signed, little) {
@@ -83,7 +86,7 @@ fn get_integer_all_sizes_signed_unsigned_endian_vs_erl() {
                 let source = TermBuilder::new(&mut heap)
                     .bitstring(bytes, total_bits)
                     .unwrap();
-                let context = start_match(source, &mut heap).unwrap().unwrap();
+                let context = invoke_erts_bs_start_match_3(&mut process, source);
                 let offset = total_bits - bits;
                 assert!(context.skip(offset));
                 let actual = context
@@ -114,6 +117,7 @@ fn match_string_unaligned_and_partial_fields_vs_erl() {
     let Some(reference) = erl() else { return };
     let bytes = [0xa5, 0xd3, 0x6c, 0xf0];
     let mut heap = VecHeap::new();
+    let mut process = process_with_heap(16_384);
 
     for offset in 0..8usize {
         for bits in 1..=(32 - offset) {
@@ -125,7 +129,7 @@ fn match_string_unaligned_and_partial_fields_vs_erl() {
             }
             for candidate in [expected, expected ^ (1 << (bits - 1))] {
                 let source = TermBuilder::new(&mut heap).bitstring(&bytes, 32).unwrap();
-                let context = start_match(source, &mut heap).unwrap().unwrap();
+                let context = invoke_erts_bs_start_match_3(&mut process, source);
                 assert!(context.skip(offset));
 
                 let actual = context.match_string(&(candidate << (64 - bits)).to_be_bytes(), bits);
@@ -187,6 +191,7 @@ fn put_integer_vs_erl() {
 fn utf8_16_32_roundtrip_vs_erl() {
     let Some(reference) = erl() else { return };
     let mut heap = VecHeap::new();
+    let mut process = process_with_heap(16_384);
     for (ty, name, points) in [
         (
             SegType::Utf8,
@@ -232,7 +237,7 @@ fn utf8_16_32_roundtrip_vs_erl() {
                 let source = TermBuilder::new(&mut heap)
                     .bitstring(bytes, bit_len)
                     .unwrap();
-                let context = start_match(source, &mut heap).unwrap().unwrap();
+                let context = invoke_erts_bs_start_match_3(&mut process, source);
                 let decoded = match ty {
                     SegType::Utf8 => context.get_utf8(),
                     SegType::Utf16 => context.get_utf16(SegFlags {

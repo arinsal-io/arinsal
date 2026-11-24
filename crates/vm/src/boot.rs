@@ -137,6 +137,7 @@ pub fn erl_start(
     // OTP-29.1.1: the pollsets and the poll thread exist before the schedulers start, so the
     // standard aux thread sleeps in the fallback pollset from its first wait.
     crate::port::install_poll_backend();
+    crate::natives::nif::init_socket_reactor();
     runtime.erts_start_schedulers()?;
     Ok(vm)
 }

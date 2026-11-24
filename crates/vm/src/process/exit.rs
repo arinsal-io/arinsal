@@ -476,12 +476,9 @@ impl Process {
         crate::suspend::down_on_exit(self, ctx);
         // Port of erts/emulator/beam/erl_process.c:13829 (erts_proc_exit_handle_monitor,
         // ERTS_MON_TYPE_RESOURCE): erts_fire_nif_monitor.
-        if let Some(exiting) = ctx.pid().to_term()
-            && let Some(cold) = self.cold.as_ref()
-            && !cold.resource_monitors.is_empty()
-        {
-            for monitor in cold.resource_monitors.values() {
-                monitor.fire(exiting);
+        if let Some(cold) = self.cold.as_mut() {
+            for (_, monitor) in std::mem::take(&mut cold.resource_monitors) {
+                monitor.fire(ctx.pid().into());
             }
         }
         // Port of erts/emulator/beam/erl_process.c (erts_proc_exit_handle_monitor): the target

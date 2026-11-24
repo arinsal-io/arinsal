@@ -272,11 +272,11 @@ fn idle_process_layout_stays_compact() {
 #[test]
 fn monitor_data_is_one_small_block() {
     // Both halves of a monitor in one allocation (erts `ErtsMonitorData`); each half is
-    // queued as its own signal, so the signal nodes cost nothing. The rare tag and name are
-    // boxed separately.
+    // queued as its own signal, so the signal nodes cost nothing. The inline ordinary
+    // reference thing keeps the block at 144 bytes; the rare tag and name are boxed separately.
     assert_eq!(
         std::mem::size_of::<crate::proc_create::ProcessMonitorData>(),
-        128
+        144
     );
 }
 

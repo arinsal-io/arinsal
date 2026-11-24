@@ -1,9 +1,8 @@
 //! Match program compiler.
 //!
 //! Port of erts/emulator/beam/erl_db_util.c:1717 (db_match_compile) and the `dmc_*` code
-//! generators (:4047-5720), OTP-29.1.1. The program is a flat vector of [`Op`]s, one enum
-//! variant per `matchXxx` opcode; label operands are indices into that vector instead of
-//! word offsets.
+//! generators (:4047-5720), OTP-29.1.1. The program is the `UWord` stream of `MatchOps` and
+//! operands which `db_prog_match` reads with `switch (*pc++)`.
 
 use super::{cons, is_float_term, tuple_view, variable};
 use crate::EtsError;
@@ -296,152 +295,76 @@ fn dmc_lookup_bif(name: &str, arity: usize) -> Option<&'static GuardBif> {
         .find(|bif| bif.name == name && bif.arity == arity)
 }
 
-/// The `matchXxx` instruction set of erl_db_util.h (`MatchOps`).
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Op {
-    TryMeElse(usize),
-    Array(usize),
-    ArrayPrefix(usize),
-    ArrayBind(usize),
-    Tuple(usize),
-    PushT(usize),
-    List,
-    PushL,
-    Map(usize),
-    PushM(usize),
-    Key(Term),
-    Pop,
-    Swap,
-    Bind(usize),
-    Cmp(usize),
-    EqBin(Term),
-    EqFloat(u64),
-    EqRef(Term),
-    EqBig(Term),
-    Eq(Term),
-    Skip,
-    PushC(Term),
-    ConsA,
-    ConsB,
-    MkTuple(usize),
-    MkFlatMap(usize),
-    MkHashMap(usize),
-    Call0(&'static GuardBif),
-    Call1(&'static GuardBif),
-    Call2(&'static GuardBif),
-    Call3(&'static GuardBif),
-    PushVResult(usize),
-    PushV(usize),
-    PushExpr,
-    PushArrayAsList,
-    PushArrayAsListU,
-    True,
-    Or(usize),
-    And(usize),
-    OrElse(usize),
-    AndAlso(usize),
-    Jump(usize),
-    SelfPid,
-    Waste,
-    Return,
-    ProcessDump,
-    Display,
-    SetReturnTrace,
-    SetExceptionTrace,
-    IsSeqTrace,
-    SetSeqToken,
-    SetSeqTokenFake,
-    GetSeqToken,
-    EnableTrace,
-    EnableTrace2,
-    DisableTrace,
-    DisableTrace2,
-    Caller,
-    CallerLine,
-    CurrentStacktrace,
-    Silent,
-    Trace2,
-    Trace3,
-    Catch,
-    Halt,
-}
-
-impl Op {
-    /// Number of `UWord`s emitted for this instruction by OTP's DMC compiler.
-    // Port of erts/emulator/beam/erl_db_util.c (DMC_PUSH/DMC_PUSH2), OTP-29.1.1.
-    pub(super) fn erts_word_size(self) -> usize {
-        match self {
-            Self::TryMeElse(_)
-            | Self::Array(_)
-            | Self::ArrayPrefix(_)
-            | Self::ArrayBind(_)
-            | Self::Tuple(_)
-            | Self::PushT(_)
-            | Self::Map(_)
-            | Self::PushM(_)
-            | Self::Key(_)
-            | Self::Bind(_)
-            | Self::Cmp(_)
-            | Self::EqBin(_)
-            | Self::EqFloat(_)
-            | Self::Eq(_)
-            | Self::PushC(_)
-            | Self::MkTuple(_)
-            | Self::MkFlatMap(_)
-            | Self::MkHashMap(_)
-            | Self::Call0(_)
-            | Self::Call1(_)
-            | Self::Call2(_)
-            | Self::Call3(_)
-            | Self::PushVResult(_)
-            | Self::PushV(_)
-            | Self::Or(_)
-            | Self::And(_)
-            | Self::OrElse(_)
-            | Self::AndAlso(_)
-            | Self::Jump(_) => 2,
-            Self::EqRef(term) | Self::EqBig(term) => 1 + arinsal_term::size_object(term),
-            Self::List
-            | Self::PushL
-            | Self::Pop
-            | Self::Swap
-            | Self::Skip
-            | Self::ConsA
-            | Self::ConsB
-            | Self::PushExpr
-            | Self::PushArrayAsList
-            | Self::PushArrayAsListU
-            | Self::True
-            | Self::SelfPid
-            | Self::Waste
-            | Self::Return
-            | Self::ProcessDump
-            | Self::Display
-            | Self::SetReturnTrace
-            | Self::SetExceptionTrace
-            | Self::IsSeqTrace
-            | Self::SetSeqToken
-            | Self::SetSeqTokenFake
-            | Self::GetSeqToken
-            | Self::EnableTrace
-            | Self::EnableTrace2
-            | Self::DisableTrace
-            | Self::DisableTrace2
-            | Self::Caller
-            | Self::CallerLine
-            | Self::CurrentStacktrace
-            | Self::Silent
-            | Self::Trace2
-            | Self::Trace3
-            | Self::Catch
-            | Self::Halt => 1,
-        }
-    }
-}
+// Port of the MatchOps enum in erts/emulator/beam/erl_db_util.c, OTP-29.1.1.
+pub(super) const MATCH_ARRAY: u64 = 0;
+pub(super) const MATCH_ARRAY_BIND: u64 = 1;
+pub(super) const MATCH_ARRAY_PREFIX: u64 = 2;
+pub(super) const MATCH_TUPLE: u64 = 3;
+pub(super) const MATCH_PUSH_T: u64 = 4;
+pub(super) const MATCH_PUSH_L: u64 = 5;
+pub(super) const MATCH_PUSH_M: u64 = 6;
+pub(super) const MATCH_POP: u64 = 7;
+pub(super) const MATCH_SWAP: u64 = 8;
+pub(super) const MATCH_BIND: u64 = 9;
+pub(super) const MATCH_CMP: u64 = 10;
+pub(super) const MATCH_EQ_BIN: u64 = 11;
+pub(super) const MATCH_EQ_FLOAT: u64 = 12;
+pub(super) const MATCH_EQ_BIG: u64 = 13;
+pub(super) const MATCH_EQ_REF: u64 = 14;
+pub(super) const MATCH_EQ: u64 = 15;
+pub(super) const MATCH_LIST: u64 = 16;
+pub(super) const MATCH_MAP: u64 = 17;
+pub(super) const MATCH_KEY: u64 = 18;
+pub(super) const MATCH_SKIP: u64 = 19;
+pub(super) const MATCH_PUSH_C: u64 = 20;
+pub(super) const MATCH_CONS_A: u64 = 21;
+pub(super) const MATCH_CONS_B: u64 = 22;
+pub(super) const MATCH_MK_TUPLE: u64 = 23;
+pub(super) const MATCH_MK_FLATMAP: u64 = 24;
+pub(super) const MATCH_MK_HASHMAP: u64 = 25;
+pub(super) const MATCH_CALL0: u64 = 26;
+pub(super) const MATCH_CALL1: u64 = 27;
+pub(super) const MATCH_CALL2: u64 = 28;
+pub(super) const MATCH_CALL3: u64 = 29;
+pub(super) const MATCH_PUSH_V: u64 = 30;
+pub(super) const MATCH_PUSH_V_RESULT: u64 = 31;
+pub(super) const MATCH_PUSH_EXPR: u64 = 32;
+pub(super) const MATCH_PUSH_ARRAY_AS_LIST: u64 = 33;
+pub(super) const MATCH_PUSH_ARRAY_AS_LIST_U: u64 = 34;
+pub(super) const MATCH_TRUE: u64 = 35;
+pub(super) const MATCH_OR: u64 = 36;
+pub(super) const MATCH_AND: u64 = 37;
+pub(super) const MATCH_OR_ELSE: u64 = 38;
+pub(super) const MATCH_AND_ALSO: u64 = 39;
+pub(super) const MATCH_JUMP: u64 = 40;
+pub(super) const MATCH_SELF: u64 = 41;
+pub(super) const MATCH_WASTE: u64 = 42;
+pub(super) const MATCH_RETURN: u64 = 43;
+pub(super) const MATCH_PROCESS_DUMP: u64 = 44;
+pub(super) const MATCH_DISPLAY: u64 = 45;
+pub(super) const MATCH_IS_SEQ_TRACE: u64 = 46;
+pub(super) const MATCH_SET_SEQ_TOKEN: u64 = 47;
+pub(super) const MATCH_GET_SEQ_TOKEN: u64 = 48;
+pub(super) const MATCH_SET_RETURN_TRACE: u64 = 49;
+pub(super) const MATCH_SET_EXCEPTION_TRACE: u64 = 50;
+pub(super) const MATCH_CATCH: u64 = 51;
+pub(super) const MATCH_ENABLE_TRACE: u64 = 52;
+pub(super) const MATCH_DISABLE_TRACE: u64 = 53;
+pub(super) const MATCH_ENABLE_TRACE2: u64 = 54;
+pub(super) const MATCH_DISABLE_TRACE2: u64 = 55;
+pub(super) const MATCH_TRY_ME_ELSE: u64 = 56;
+pub(super) const MATCH_CALLER: u64 = 57;
+pub(super) const MATCH_HALT: u64 = 58;
+pub(super) const MATCH_SILENT: u64 = 59;
+pub(super) const MATCH_SET_SEQ_TOKEN_FAKE: u64 = 60;
+pub(super) const MATCH_TRACE2: u64 = 61;
+pub(super) const MATCH_TRACE3: u64 = 62;
+pub(super) const MATCH_CALLER_LINE: u64 = 63;
+pub(super) const MATCH_CURRENT_STACKTRACE: u64 = 64;
 
 /// `MatchProg` minus the saved terms, which live in the program's heap.
 pub(super) struct Compiled {
-    pub text: Vec<Op>,
+    pub text: Vec<u64>,
     pub num_bindings: usize,
     pub stack_need: usize,
 }
@@ -454,7 +377,7 @@ struct DmcVariable {
 
 struct Dmc<'a> {
     heap: &'a mut VecHeap,
-    text: Vec<Op>,
+    text: Vec<u64>,
     vars: Vec<DmcVariable>,
     vars_used: usize,
     cflags: u32,
@@ -534,6 +457,27 @@ fn const_value(term: Term, heap: &mut VecHeap) -> DmcResult<Term> {
 }
 
 impl Dmc<'_> {
+    #[inline]
+    fn emit0(&mut self, op: u64) {
+        self.text.push(op);
+    }
+
+    #[inline]
+    fn emit1(&mut self, op: u64, arg: u64) {
+        self.text.extend([op, arg]);
+    }
+
+    #[inline]
+    fn emit_term(&mut self, op: u64, term: Term) {
+        self.emit1(op, term.tagged_word());
+    }
+
+    #[inline]
+    fn emit_inline_object(&mut self, op: u64, term: Term) {
+        self.emit0(op);
+        arinsal_term::raw::copy_boxed_object_words(term, &mut self.text);
+    }
+
     // Port of erts/emulator/beam/erl_db_util.c (RETURN_ERROR_X), OTP-29.1.1: with error
     // information the error is added and the expression counts as non-constant, without it
     // the compilation fails.
@@ -598,44 +542,44 @@ impl Dmc<'_> {
                     return self.restart_compacted(stack);
                 }
                 if self.vars[n].is_bound {
-                    self.text.push(Op::Cmp(n));
+                    self.emit1(MATCH_CMP, n as u64);
                 } else {
                     if n >= self.vars_used {
                         self.vars_used = n + 1;
                     }
-                    self.text.push(Op::Bind(n));
+                    self.emit1(MATCH_BIND, n as u64);
                     self.vars[n].is_bound = true;
                 }
             } else if atom_is(c, "_") {
-                self.text.push(Op::Skip);
+                self.emit0(MATCH_SKIP);
             } else {
-                self.text.push(Op::Eq(c));
+                self.emit_term(MATCH_EQ, c);
             }
             return Ok(());
         }
         match c.classify() {
             TermKind::List => {
-                self.text.push(Op::PushL);
+                self.emit0(MATCH_PUSH_L);
                 self.stack_used += 1;
                 stack.push(c);
             }
             TermKind::Tuple => {
-                self.text.push(Op::PushT(tuple_items(c).len()));
+                self.emit1(MATCH_PUSH_T, tuple_items(c).len() as u64);
                 self.stack_used += 1;
                 stack.push(c);
             }
             TermKind::Map => {
                 let n = arinsal_maps::size(c).map_err(|_| DmcFail::Fail)?;
-                self.text.push(Op::PushM(n));
+                self.emit1(MATCH_PUSH_M, n as u64);
                 self.stack_used += 1;
                 stack.push(c);
             }
-            TermKind::Ref => self.text.push(Op::EqRef(c)),
+            TermKind::Ref => self.emit_inline_object(MATCH_EQ_REF, c),
             TermKind::Number if is_float_term(c) => {
-                self.text.push(Op::EqFloat(super::float_bits(c)?));
+                self.emit1(MATCH_EQ_FLOAT, super::float_bits(c)?);
             }
-            TermKind::Number => self.text.push(Op::EqBig(c)),
-            _ => self.text.push(Op::EqBin(c)),
+            TermKind::Number => self.emit_inline_object(MATCH_EQ_BIG, c),
+            _ => self.emit_term(MATCH_EQ_BIN, c),
         }
         Ok(())
     }
@@ -643,7 +587,7 @@ impl Dmc<'_> {
     // Port of erts/emulator/beam/erl_db_util.c:4200 (do_emit_constant), OTP-29.1.1.
     fn emit_constant(&mut self, t: Term) -> DmcResult<()> {
         let value = const_value(t, self.heap)?;
-        self.text.push(Op::PushC(value));
+        self.emit_term(MATCH_PUSH_C, value);
         self.stack_used += 1;
         self.bump_need();
         Ok(())
@@ -656,7 +600,7 @@ impl Dmc<'_> {
             values.push(const_value(element, self.heap)?);
         }
         let tuple = TermBuilder::new(self.heap).tuple(&values)?;
-        self.text.push(Op::PushC(tuple));
+        self.emit_term(MATCH_PUSH_C, tuple);
         self.stack_used += 1;
         self.bump_need();
         Ok(())
@@ -676,10 +620,10 @@ impl Dmc<'_> {
             if c2 {
                 self.emit_constant(tail)?;
             }
-            self.text.push(Op::ConsA);
+            self.emit0(MATCH_CONS_A);
         } else {
             self.emit_constant(head)?;
-            self.text.push(Op::ConsB);
+            self.emit0(MATCH_CONS_B);
         }
         self.stack_used -= 1;
         Ok(false)
@@ -734,7 +678,7 @@ impl Dmc<'_> {
         if all_constant {
             return Ok(true);
         }
-        self.text.push(Op::MkTuple(p.len()));
+        self.emit1(MATCH_MK_TUPLE, p.len() as u64);
         self.stack_used -= p.len() as isize - 1;
         Ok(false)
     }
@@ -767,7 +711,7 @@ impl Dmc<'_> {
             } else if constant_keys {
                 self.emit_constant_tuple(&keys)?;
             }
-            self.text.push(Op::MkFlatMap(nelems));
+            self.emit1(MATCH_MK_FLATMAP, nelems as u64);
             self.stack_used -= nelems as isize;
             return Ok(false);
         }
@@ -833,7 +777,7 @@ impl Dmc<'_> {
                 self.emit_constant(value)?;
             }
         }
-        self.text.push(Op::MkHashMap(nelems));
+        self.emit1(MATCH_MK_HASHMAP, nelems as u64);
         self.stack_used -= 2 * nelems as isize - 1;
         Ok(false)
     }
@@ -842,13 +786,13 @@ impl Dmc<'_> {
     fn whole_expression(&mut self) -> bool {
         if self.cflags & DCOMP_TRACE != 0 {
             // Convert the array to a list.
-            self.text.push(if self.special {
-                Op::PushArrayAsListU
+            self.emit0(if self.special {
+                MATCH_PUSH_ARRAY_AS_LIST_U
             } else {
-                Op::PushArrayAsList
+                MATCH_PUSH_ARRAY_AS_LIST
             });
         } else {
-            self.text.push(Op::PushExpr);
+            self.emit0(MATCH_PUSH_EXPR);
         }
         self.stack_used += 1;
         self.bump_need();
@@ -857,12 +801,13 @@ impl Dmc<'_> {
 
     // Port of erts/emulator/beam/erl_db_util.c:4626 (dmc_add_pushv_variant), OTP-29.1.1.
     fn add_pushv_variant(&mut self, n: usize) {
-        let mut instr = Op::PushV(n);
-        if !self.is_guard && !self.vars[n].is_in_body {
-            instr = Op::PushVResult(n);
+        let op = if !self.is_guard && !self.vars[n].is_in_body {
             self.vars[n].is_in_body = true;
-        }
-        self.text.push(instr);
+            MATCH_PUSH_V_RESULT
+        } else {
+            MATCH_PUSH_V
+        };
+        self.emit1(op, n as u64);
     }
 
     // Port of erts/emulator/beam/erl_db_util.c:4643 (dmc_variable), OTP-29.1.1.
@@ -878,11 +823,11 @@ impl Dmc<'_> {
 
     // Port of erts/emulator/beam/erl_db_util.c:4664 (dmc_all_bindings), OTP-29.1.1.
     fn all_bindings(&mut self) -> bool {
-        self.text.push(Op::PushC(Term::NIL));
+        self.emit_term(MATCH_PUSH_C, Term::NIL);
         for i in (0..self.vars_used).rev() {
             if self.vars[i].is_bound {
                 self.add_pushv_variant(i);
-                self.text.push(Op::ConsB);
+                self.emit0(MATCH_CONS_B);
             }
         }
         self.stack_used += 1;
@@ -917,8 +862,7 @@ impl Dmc<'_> {
             );
         }
         self.push_args(p, 1)?;
-        self.text
-            .push(if and { Op::And(a - 1) } else { Op::Or(a - 1) });
+        self.emit1(if and { MATCH_AND } else { MATCH_OR }, (a - 1) as u64);
         self.stack_used -= a as isize - 2;
         Ok(false)
     }
@@ -942,31 +886,28 @@ impl Dmc<'_> {
             if self.expr(element)? {
                 self.emit_constant(element)?;
             }
-            let link = lbl.unwrap_or(usize::MAX);
-            self.text.push(if i == a - 1 {
-                Op::Jump(link)
+            let op = if i == a - 1 {
+                MATCH_JUMP
             } else if andalso {
-                Op::AndAlso(link)
+                MATCH_AND_ALSO
             } else {
-                Op::OrElse(link)
-            });
-            lbl = Some(self.text.len() - 1);
+                MATCH_OR_ELSE
+            };
+            let at = self.text.len();
+            self.emit1(op, lbl.unwrap_or(usize::MAX) as u64);
+            lbl = Some(at);
             self.stack_used -= 1;
         }
-        self.text.push(Op::PushC(super::bool_term(andalso)));
+        self.emit_term(MATCH_PUSH_C, super::bool_term(andalso));
         let lbl_val = self.text.len();
         while let Some(index) = lbl {
             // Back-patch the chain of jump operands with the offset to the end.
-            let next = match self.text[index] {
-                Op::Jump(next) | Op::AndAlso(next) | Op::OrElse(next) => next,
-                _ => return fail(),
-            };
-            let offset = lbl_val - index - 1;
-            self.text[index] = match self.text[index] {
-                Op::Jump(_) => Op::Jump(offset),
-                Op::AndAlso(_) => Op::AndAlso(offset),
-                _ => Op::OrElse(offset),
-            };
+            let op = self.text[index];
+            let next = self.text[index + 1] as usize;
+            if !matches!(op, MATCH_JUMP | MATCH_AND_ALSO | MATCH_OR_ELSE) {
+                return fail();
+            }
+            self.text[index + 1] = (lbl_val - index - 2) as u64;
             lbl = (next != usize::MAX).then_some(next);
         }
         self.stack_used += 1;
@@ -991,8 +932,8 @@ impl Dmc<'_> {
     }
 
     /// A form that pushes one fresh value, like `self` or `return_trace`.
-    fn push_one(&mut self, op: Op) -> bool {
-        self.text.push(op);
+    fn push_one(&mut self, op: u64) -> bool {
+        self.emit0(op);
         self.stack_used += 1;
         self.bump_need();
         false
@@ -1083,22 +1024,22 @@ impl Dmc<'_> {
                         ".",
                     );
                 }
-                return Ok(self.push_one(Op::SelfPid));
+                return Ok(self.push_one(MATCH_SELF));
             }
             "message" => {
                 if !self.message_form(t, "message", a == 2)? {
                     return Ok(false);
                 }
                 self.push_args(&p, 1)?;
-                self.text.push(Op::Return);
-                self.text.push(Op::PushC(super::bool_term(true)));
+                self.emit0(MATCH_RETURN);
+                self.emit_term(MATCH_PUSH_C, super::bool_term(true));
                 return Ok(false);
             }
             "is_seq_trace" => {
                 if !self.trace_form(t, name, name, DCOMP_ALLOW_TRACE_OPS, true, a == 1)? {
                     return Ok(false);
                 }
-                return Ok(self.push_one(Op::IsSeqTrace));
+                return Ok(self.push_one(MATCH_IS_SEQ_TRACE));
             }
             "set_seq_token" => {
                 // The check names the form "set_seq_trace" in erts.
@@ -1113,12 +1054,11 @@ impl Dmc<'_> {
                     return Ok(false);
                 }
                 self.push_args(&p, 1)?;
-                self.text
-                    .push(if self.cflags & DCOMP_FAKE_DESTRUCTIVE != 0 {
-                        Op::SetSeqTokenFake
-                    } else {
-                        Op::SetSeqToken
-                    });
+                self.emit0(if self.cflags & DCOMP_FAKE_DESTRUCTIVE != 0 {
+                    MATCH_SET_SEQ_TOKEN_FAKE
+                } else {
+                    MATCH_SET_SEQ_TOKEN
+                });
                 self.stack_used -= 1;
                 return Ok(false);
             }
@@ -1126,7 +1066,7 @@ impl Dmc<'_> {
                 if !self.trace_form(t, name, name, DCOMP_ALLOW_TRACE_OPS, false, a == 1)? {
                     return Ok(false);
                 }
-                return Ok(self.push_one(Op::GetSeqToken));
+                return Ok(self.push_one(MATCH_GET_SEQ_TOKEN));
             }
             "return_trace" | "exception_trace" => {
                 if self.cflags & DCOMP_TRACE == 0 {
@@ -1145,9 +1085,9 @@ impl Dmc<'_> {
                     );
                 }
                 return Ok(self.push_one(if name == "return_trace" {
-                    Op::SetReturnTrace
+                    MATCH_SET_RETURN_TRACE
                 } else {
-                    Op::SetExceptionTrace
+                    MATCH_SET_EXCEPTION_TRACE
                 }));
             }
             "display" => {
@@ -1155,14 +1095,14 @@ impl Dmc<'_> {
                     return Ok(false);
                 }
                 self.push_args(&p, 1)?;
-                self.text.push(Op::Display);
+                self.emit0(MATCH_DISPLAY);
                 return Ok(false);
             }
             "process_dump" => {
                 if !self.trace_form(t, name, name, DCOMP_ALLOW_TRACE_OPS, false, a == 1)? {
                     return Ok(false);
                 }
-                return Ok(self.push_one(Op::ProcessDump));
+                return Ok(self.push_one(MATCH_PROCESS_DUMP));
             }
             "enable_trace" | "disable_trace" => {
                 if !self.check_trace(name, DCOMP_ALLOW_TRACE_OPS, false)? {
@@ -1172,18 +1112,18 @@ impl Dmc<'_> {
                 match a {
                     2 => {
                         self.push_args(&p, 1)?;
-                        self.text.push(if enable {
-                            Op::EnableTrace
+                        self.emit0(if enable {
+                            MATCH_ENABLE_TRACE
                         } else {
-                            Op::DisableTrace
+                            MATCH_DISABLE_TRACE
                         });
                     }
                     3 => {
                         self.push_args(&p, 1)?;
-                        self.text.push(if enable {
-                            Op::EnableTrace2
+                        self.emit0(if enable {
+                            MATCH_ENABLE_TRACE2
                         } else {
-                            Op::DisableTrace2
+                            MATCH_DISABLE_TRACE2
                         });
                         self.stack_used -= 1;
                     }
@@ -1204,12 +1144,12 @@ impl Dmc<'_> {
                 match a {
                     3 => {
                         self.push_args(&p, 1)?;
-                        self.text.push(Op::Trace2);
+                        self.emit0(MATCH_TRACE2);
                         self.stack_used -= 1;
                     }
                     4 => {
                         self.push_args(&p, 1)?;
-                        self.text.push(Op::Trace3);
+                        self.emit0(MATCH_TRACE3);
                         self.stack_used -= 2;
                     }
                     _ => {
@@ -1234,9 +1174,9 @@ impl Dmc<'_> {
                     return Ok(false);
                 }
                 return Ok(self.push_one(if name == "caller" {
-                    Op::Caller
+                    MATCH_CALLER
                 } else {
-                    Op::CallerLine
+                    MATCH_CALLER_LINE
                 }));
             }
             "current_stacktrace" => {
@@ -1267,7 +1207,7 @@ impl Dmc<'_> {
                     }
                 };
                 self.emit_constant(Term::small(depth as i64).ok_or(DmcFail::Fail)?)?;
-                self.text.push(Op::CurrentStacktrace);
+                self.emit0(MATCH_CURRENT_STACKTRACE);
                 return Ok(false);
             }
             "silent" => {
@@ -1275,8 +1215,8 @@ impl Dmc<'_> {
                     return Ok(false);
                 }
                 self.push_args(&p, 1)?;
-                self.text.push(Op::Silent);
-                self.text.push(Op::PushC(super::bool_term(true)));
+                self.emit0(MATCH_SILENT);
+                self.emit_term(MATCH_PUSH_C, super::bool_term(true));
                 return Ok(false);
             }
             _ => {}
@@ -1300,13 +1240,14 @@ impl Dmc<'_> {
             );
         }
         self.push_args(&p, 1)?;
-        self.text.push(match b.arity {
-            0 => Op::Call0(b),
-            1 => Op::Call1(b),
-            2 => Op::Call2(b),
-            3 => Op::Call3(b),
+        let opcode = match b.arity {
+            0 => MATCH_CALL0,
+            1 => MATCH_CALL1,
+            2 => MATCH_CALL2,
+            3 => MATCH_CALL3,
             _ => return fail(),
-        });
+        };
+        self.emit1(opcode, b as *const GuardBif as usize as u64);
         self.stack_used -= a as isize - 2;
         self.bump_need();
         Ok(false)
@@ -1362,7 +1303,7 @@ impl Dmc<'_> {
                 .map(|_| ());
         }
         if !self.is_guard {
-            self.text.push(Op::Catch);
+            self.emit0(MATCH_CATCH);
         }
         while l.classify() == TermKind::List {
             let (t, rest) = cons(l).ok_or(DmcFail::Fail)?;
@@ -1370,8 +1311,11 @@ impl Dmc<'_> {
                 self.emit_constant(t)?;
             }
             l = rest;
-            self.text
-                .push(if self.is_guard { Op::True } else { Op::Waste });
+            self.emit0(if self.is_guard {
+                MATCH_TRUE
+            } else {
+                MATCH_WASTE
+            });
             self.stack_used -= 1;
         }
         if l != Term::NIL {
@@ -1382,7 +1326,7 @@ impl Dmc<'_> {
         if !self.is_guard && self.cflags & DCOMP_TABLE != 0 {
             // Same impact on the stack as matchWaste.
             self.text.pop();
-            self.text.push(Op::Return);
+            self.emit0(MATCH_RETURN);
         }
         Ok(())
     }
@@ -1404,7 +1348,7 @@ impl Dmc<'_> {
                 TermKind::Map => {
                     let pairs = map_pairs(t)?;
                     if !structure_checked {
-                        self.text.push(Op::Map(pairs.len()));
+                        self.emit1(MATCH_MAP, pairs.len() as u64);
                     }
                     for (key, value) in pairs {
                         if variable(key).is_some() {
@@ -1414,22 +1358,22 @@ impl Dmc<'_> {
                             self.add_head_error("Underscore found in map key.");
                             return fail();
                         }
-                        self.text.push(Op::Key(key));
+                        self.emit_term(MATCH_KEY, key);
                         self.stack_used += 1;
                         let old_stack = self.stack_used;
                         self.one_term(&mut stack, value)?;
                         if old_stack != self.stack_used {
-                            self.text.push(Op::Swap);
+                            self.emit0(MATCH_SWAP);
                         }
                         self.bump_need();
-                        self.text.push(Op::Pop);
+                        self.emit0(MATCH_POP);
                         self.stack_used -= 1;
                     }
                 }
                 TermKind::Tuple => {
                     let items = tuple_items(t);
                     if !structure_checked {
-                        self.text.push(Op::Tuple(items.len()));
+                        self.emit1(MATCH_TUPLE, items.len() as u64);
                     }
                     for element in items {
                         self.one_term(&mut stack, element)?;
@@ -1437,7 +1381,7 @@ impl Dmc<'_> {
                 }
                 TermKind::List => {
                     if !structure_checked {
-                        self.text.push(Op::List);
+                        self.emit0(MATCH_LIST);
                     }
                     structure_checked = false;
                     let (head, tail) = cons(t).ok_or(DmcFail::Fail)?;
@@ -1457,7 +1401,7 @@ impl Dmc<'_> {
             if t == Term::NIL {
                 break;
             }
-            self.text.push(Op::Pop);
+            self.emit0(MATCH_POP);
             structure_checked = true;
             self.stack_used -= 1;
         }
@@ -1628,33 +1572,34 @@ impl Dmc<'_> {
             self.stack_used = 0;
             let mut current_try_label = None;
             if current_match < self.num_match - 1 {
-                self.text.push(Op::TryMeElse(0));
-                current_try_label = Some(self.text.len() - 1);
+                current_try_label = Some(self.text.len());
+                self.emit1(MATCH_TRY_ME_ELSE, 0);
             }
             // The "special" test needs it.
             let clause_start = self.text.len();
             self.compile_head(t)?;
             // There is one single top variable in the match expression iff the text is the
             // single instruction 'matchBind', or it is only a skip.
-            self.special = self.text.len() == clause_start + 1
-                && matches!(self.text[clause_start], Op::Bind(_) | Op::Skip);
-            let special_bind = self.special && matches!(self.text[clause_start], Op::Bind(_));
+            self.special = (self.text[clause_start] == MATCH_BIND
+                && self.text.len() == clause_start + 2)
+                || (self.text[clause_start] == MATCH_SKIP && self.text.len() == clause_start + 1);
+            let special_bind = self.special && self.text[clause_start] == MATCH_BIND;
             if cflags & DCOMP_TRACE != 0 {
                 if self.special {
-                    if special_bind && let Op::Bind(n) = self.text[clause_start] {
-                        self.text[clause_start] = Op::ArrayBind(n);
+                    if special_bind {
+                        self.text[clause_start] = MATCH_ARRAY_BIND;
                     }
                 } else {
-                    let Some(&Op::Tuple(n)) = self.text.get(clause_start) else {
+                    let Some(&MATCH_TUPLE) = self.text.get(clause_start) else {
                         // The head is not a tuple: invalid when matching an array.
                         self.add_head_error("Match head is invalid in this context.");
                         return fail();
                     };
                     self.text[clause_start] =
                         if self.is_prefix.get(current_match).copied().unwrap_or(false) {
-                            Op::ArrayPrefix(n)
+                            MATCH_ARRAY_PREFIX
                         } else {
-                            Op::Array(n)
+                            MATCH_ARRAY
                         };
                 }
             }
@@ -1675,11 +1620,11 @@ impl Dmc<'_> {
                 return fail();
             }
             // If the match program comes here, the match is successful.
-            self.text.push(Op::Halt);
+            self.emit0(MATCH_HALT);
             // Fill in the try-me-else label if there is one.
             if let Some(label) = current_try_label {
                 let end = self.text.len();
-                self.text[label] = Op::TryMeElse(end);
+                self.text[label + 1] = end as u64;
             }
         }
         Ok(())

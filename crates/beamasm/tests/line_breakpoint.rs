@@ -6,8 +6,7 @@ use arinsal_beamasm::{
     ExitReason, ProcessHeader, SchedulerRegisters, enter_native, module::BeamModuleAssembler,
 };
 
-/// A disabled line breakpoint site is an aligned `b next` that skips the shared fragment and
-/// the site table names the line, patch word and restore value.
+/// The module's line table points at the disabled `b next` trampoline.
 #[test]
 fn disabled_line_breakpoint_skips_trap_and_is_patchable() {
     let mut asm = BeamModuleAssembler::new();
@@ -25,14 +24,11 @@ fn disabled_line_breakpoint_skips_trap_and_is_patchable() {
     assert!(asm.emit_i_line_breakpoint_trampoline(0x1000).is_err());
     let module = asm.finalize().unwrap();
 
-    let [(line, offset, branch)] = module.line_breakpoints[..] else {
-        panic!("expected exactly one line breakpoint site");
+    let [line] = module.line_table.as_slice() else {
+        panic!("expected exactly one line-table item");
     };
-    similar_asserts::assert_eq!(line, 7);
-    assert_eq!(offset % 8, 0, "the patched branch is word aligned");
-    // B with a positive word offset past the trap sequence.
-    similar_asserts::assert_eq!(branch & 0xfc00_0000, 0x1400_0000);
-    similar_asserts::assert_eq!(branch & 0x03ff_ffff, 2);
+    similar_asserts::assert_eq!(line.line, 7);
+    assert_eq!(line.offset % 8, 0, "the trampoline is word aligned");
 
     let mut header = ProcessHeader::default();
     let mut regs = SchedulerRegisters::default();

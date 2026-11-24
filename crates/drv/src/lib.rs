@@ -75,7 +75,8 @@ use lock::{ReentrantGuard, ReentrantLock};
 pub use native::{NativeDriver, SELECT_READ, SELECT_USE, SELECT_USE_NO_CALLBACK, SELECT_WRITE};
 pub use select::{
     Action, FdSel, FdTable, NifSelectMessage, NifSelectResource, SelSlot, bad_fd_in_pollset,
-    is_driver_selection, nif_select, poll_event, rejected, selection_counts, set_fd_table, wanted,
+    finish_nif_stop, has_nif_selection, is_driver_selection, nif_select, nif_stop_pending,
+    poll_event, rejected, selection_counts, set_fd_table, wanted,
 };
 
 // Port of erts/emulator/beam/global.h:172-181 (ERL_DE_* load error codes), OTP-29.1.1.
@@ -632,14 +633,11 @@ pub trait PortHost: Send + Sync {
     /// Start a port timer on the scheduler timer wheel (`erts_set_port_timer`): the retained
     /// port header and `epoch` identify the receiver. The result is the `ErtsTimer *` word of
     /// `prt->common.timer`, holding a reference that goes either to the expiry that wins the
-    /// word or to [`PortHost::cancel_port_timer`]; `None` when the host has no scheduler
-    /// timers, which leaves the driver crate's own timer thread to do it.
-    fn start_port_timer(&self, _ms: u64, _request: PortTimerRequest) -> Option<u64> {
-        None
-    }
+    /// word or to [`PortHost::cancel_port_timer`].
+    fn start_port_timer(&self, ms: u64, request: PortTimerRequest) -> u64;
     /// Cancel a timer started by [`PortHost::start_port_timer`] whose expiry has not won it
     /// (`erts_cancel_port_timer -> continue_cancel_ptimer`).
-    fn cancel_port_timer(&self, _handle: u64) {}
+    fn cancel_port_timer(&self, handle: u64);
     /// Trace `timeout` immediately before the driver callback runs.
     fn trace_timeout(&self, _port: &DriverPort) {}
     /// Process-table data of the connected process (`ERTS_PORT_GET_CONNECTED`).

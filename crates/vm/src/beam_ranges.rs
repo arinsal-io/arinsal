@@ -7,6 +7,7 @@
 //! are read from the header, as erts does. The per-code-index `r[ix]` arrays live in
 //! `code_ix` (`start/end_staging_ranges`).
 
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arinsal_term::{ErtsCodeMfa, Term};
@@ -59,27 +60,18 @@ impl Range {
 /// `FunctionInfo`: what `erts_lookup_function_info` found for a PC.
 // Port of erts/emulator/beam/global.h:964-973, OTP-29.1.1.
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub(crate) struct FunctionInfo {
     /// `&ErtsCodeInfo.mfa` of the function, or null.
     pub(crate) mfa: *const ErtsCodeMfa,
     pub(crate) needed: usize,
     /// `MAKE_LOCATION(file, line)`, or `LINE_INVALID_LOCATION`.
-    pub(crate) loc: u32,
+    loc: u32,
     /// The module's filename terms (`BeamCodeLineTab.fname_ptr`).
-    pub(crate) fname_ptr: *const u64,
+    fname_ptr: MaybeUninit<*const u64>,
 }
 
 impl FunctionInfo {
-    /// A `FunctionInfo` with no function, as `erts_lookup_function_info` starts out.
-    pub(crate) fn empty() -> Self {
-        Self {
-            mfa: std::ptr::null(),
-            needed: 5,
-            loc: LINE_INVALID_LOCATION,
-            fname_ptr: std::ptr::null(),
-        }
-    }
-
     /// Whether a function was found.
     pub(crate) fn present(&self) -> bool {
         !self.mfa.is_null()
@@ -90,9 +82,14 @@ impl FunctionInfo {
         crate::natives::raw::code_mfa(self.mfa as usize)
     }
 
+    /// The encoded source location or `LINE_INVALID_LOCATION`.
+    pub(crate) fn loc(&self) -> u32 {
+        self.loc
+    }
+
     /// The filename term of the location (`fi->fname_ptr[LOC_FILE(fi->loc)]`).
     pub(crate) fn file(&self) -> Term {
-        if self.loc == LINE_INVALID_LOCATION || self.fname_ptr.is_null() {
+        if self.loc == LINE_INVALID_LOCATION {
             return Term::NIL;
         }
         hdr::fname_term(self.fname_ptr, loc_file(self.loc))
@@ -159,8 +156,12 @@ pub(crate) fn find_range_with<'a>(
 /// `erts_lookup_function_info(fi, pc, full_info)`: the function containing `pc` in the active
 /// code index, with its source location when `full_info`.
 // Port of erts/emulator/beam/beam_ranges.c:245-289, OTP-29.1.1.
-pub(crate) fn erts_lookup_function_info(pc: usize, full_info: bool) -> FunctionInfo {
-    let mut fi = FunctionInfo::empty();
+pub(crate) fn erts_lookup_function_info(
+    fi: &mut MaybeUninit<FunctionInfo>,
+    pc: usize,
+    full_info: bool,
+) -> &mut FunctionInfo {
+    let fi = erts_set_current_function(fi, std::ptr::null());
     crate::code_ix::global().with_active_code_ranges(|ranges, hint| {
         let Some(rp) = find_range_with(ranges, pc, hint) else {
             return;
@@ -176,7 +177,7 @@ pub(crate) fn erts_lookup_function_info(pc: usize, full_info: bool) -> FunctionI
                 fi.mfa = (functions[mid] + std::mem::offset_of!(arinsal_term::ErtsCodeInfo, mfa))
                     as *const ErtsCodeMfa;
                 if full_info {
-                    lookup_loc(&mut fi, pc, code_hdr, mid);
+                    lookup_loc(fi, pc, code_hdr, mid);
                 }
                 return;
             } else {
@@ -194,7 +195,7 @@ fn lookup_loc(fi: &mut FunctionInfo, pc: usize, code_hdr: usize, idx: usize) {
     if lt == 0 {
         return;
     }
-    fi.fname_ptr = hdr::line_tab_fname_ptr(lt);
+    fi.fname_ptr.write(hdr::line_tab_fname_ptr(lt));
     let (items, first) = hdr::line_tab_function_items(lt, idx);
     let (mut low, mut high) = (0usize, items.len() - 1);
     while high > low {
@@ -216,18 +217,24 @@ fn lookup_loc(fi: &mut FunctionInfo, pc: usize, code_hdr: usize, idx: usize) {
 
 /// `erts_set_current_function(fi, mfa)`: no source location.
 // Port of erts/emulator/beam/beam_ranges.c:288-296, OTP-29.1.1.
-pub(crate) fn erts_set_current_function(mfa: *const ErtsCodeMfa) -> FunctionInfo {
-    FunctionInfo {
+pub(crate) fn erts_set_current_function(
+    fi: &mut MaybeUninit<FunctionInfo>,
+    mfa: *const ErtsCodeMfa,
+) -> &mut FunctionInfo {
+    fi.write(FunctionInfo {
         mfa,
-        ..FunctionInfo::empty()
-    }
+        needed: 5,
+        loc: LINE_INVALID_LOCATION,
+        fname_ptr: MaybeUninit::uninit(),
+    })
 }
 
 /// `erts_find_function_from_pc(pc)`: `{module, function, arity}` of the function containing
 /// `pc`, or `None`.
 // Port of erts/emulator/beam/beam_ranges.c:301-308, OTP-29.1.1.
 pub(crate) fn erts_find_function_from_pc(pc: usize) -> Option<&'static ErtsCodeMfa> {
-    let fi = erts_lookup_function_info(pc, false);
+    let mut fi = MaybeUninit::uninit();
+    let fi = erts_lookup_function_info(&mut fi, pc, false);
     fi.present().then(|| fi.mfa())
 }
 
@@ -364,9 +371,10 @@ mod tests {
     fn lookup_loc_finds_the_location_of_a_pc_in_its_function() {
         let (_image, base) = image();
         let at = |pc: usize, idx: usize| {
-            let mut fi = FunctionInfo::empty();
-            lookup_loc(&mut fi, pc, base, idx);
-            fi
+            let mut fi = MaybeUninit::uninit();
+            let fi = erts_set_current_function(&mut fi, std::ptr::null());
+            lookup_loc(fi, pc, base, idx);
+            *fi
         };
         let fi = at(0x1060, 0);
         similar_asserts::assert_eq!((loc_line(fi.loc), fi.needed), (10, 5 + 3 + 2 + 3 + 2));

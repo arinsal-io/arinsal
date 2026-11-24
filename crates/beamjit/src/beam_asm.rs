@@ -72,10 +72,16 @@ pub trait LoaderEnv {
     fn tuple_literal(&self, elements: &[u64]) -> Result<u64, String>;
     /// `stp->bif_imports[index]->f`: the C function of the BIF the import `index` names.
     fn bif_import(&self, beam: &BeamFile, index: u32) -> Result<u64, String>;
-    /// `bif_table[erts_active_export_entry(M,F,A)->bif_number].f` for `call_bif_mfa`.
-    fn bif_mfa_function(&self, module: &str, function: &str, arity: u8) -> Result<u64, String> {
+    /// `erts_active_export_entry(M, F, A)->bif_number` for `call_bif_mfa`.
+    fn bif_export_number(&self, module: u32, function: u32, arity: u32) -> Result<i32, String> {
         Err(format!(
-            "module environment has no BIF function for {module}:{function}/{arity}"
+            "module environment has no active BIF export for {module}:{function}/{arity}"
+        ))
+    }
+    /// `bif_table[bif_number].f` for `call_bif_mfa`.
+    fn bif_function(&self, bif_number: i32) -> Result<u64, String> {
+        Err(format!(
+            "module environment has no BIF function at index {bif_number}"
         ))
     }
     /// `BIF_TRAP_EXPORT(BIF_send_2)` and `send_2` for the generated `send` instruction.

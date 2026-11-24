@@ -4,6 +4,7 @@
 //! resumes from: the slot, the count and the results so far.
 
 use super::*;
+use crate::hash::HashTableWrite;
 use match_spec::{HeadKey, MatchProgram};
 
 /// Iterations of one traversal cycle before the call traps.
@@ -18,6 +19,15 @@ pub struct Chunk {
     pub size: usize,
     /// Results held before the cycle.
     pub held: usize,
+}
+
+/// The write operation performed by one ETS match traversal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelectModify {
+    /// Remove objects whose match result is `true`.
+    Delete,
+    /// Replace objects whose match result is a value, preserving their key.
+    Replace,
 }
 
 /// How much of a traversal another process may change underneath it.
@@ -196,6 +206,119 @@ impl Table {
         }
     }
 
+    /// Run one bounded write cycle of `match_traverse` on a hash table.
+    // Port of erts/emulator/beam/erl_db_hash.c (db_select_delete_hash, db_select_replace_hash,
+    // match_traverse, next_slot_w), OTP-29.1.1.
+    pub fn hash_modify_cycle(
+        &mut self,
+        plan: &HashScanPlan,
+        program: &MatchProgram,
+        operation: SelectModify,
+        from: usize,
+        fixated_by_me: usize,
+        scheduler_reductions: u64,
+    ) -> Result<(HashScanEnd, usize), EtsError> {
+        let Storage::Hash(storage) = &mut self.storage else {
+            return Err(EtsError::BadArg);
+        };
+        Self::db_select_hash_modify(
+            HashTableWrite::Exclusive(storage),
+            (&self.options, &self.fixed, scheduler_reductions),
+            plan,
+            program,
+            operation,
+            from,
+            fixated_by_me,
+        )
+    }
+
+    /// Run the write callbacks under hash stripe locks with the table read-locked.
+    // Port of erts/emulator/beam/erl_db_hash.c (db_select_delete_hash, db_select_replace_hash,
+    // match_traverse, next_slot_w), OTP-29.1.1.
+    pub fn hash_modify_cycle_shared(
+        &self,
+        plan: &HashScanPlan,
+        program: &MatchProgram,
+        operation: SelectModify,
+        from: usize,
+        fixated_by_me: usize,
+        scheduler_reductions: u64,
+    ) -> Result<(HashScanEnd, usize), EtsError> {
+        let Storage::Hash(storage) = &self.storage else {
+            return Err(EtsError::BadArg);
+        };
+        Self::db_select_hash_modify(
+            HashTableWrite::FineLocked(storage),
+            (&self.options, &self.fixed, scheduler_reductions),
+            plan,
+            program,
+            operation,
+            from,
+            fixated_by_me,
+        )
+    }
+
+    // Port of erts/emulator/beam/erl_db_hash.c (db_select_delete_hash, db_select_replace_hash),
+    // OTP-29.1.1.
+    fn db_select_hash_modify(
+        mut storage: HashTableWrite<'_>,
+        (options, fixed, scheduler_reductions): (
+            &TableOptions,
+            &std::sync::atomic::AtomicUsize,
+            u64,
+        ),
+        plan: &HashScanPlan,
+        program: &MatchProgram,
+        operation: SelectModify,
+        from: usize,
+        fixated_by_me: usize,
+    ) -> Result<(HashScanEnd, usize), EtsError> {
+        if operation == SelectModify::Replace && !program.keeps_key(options.keypos) {
+            return Err(EtsError::BadArg);
+        }
+        let keypos = options.keypos;
+        let compressed = options.compressed;
+        let fixed_count = || fixed.load(AtomicOrdering::Acquire);
+        let key_slots = plan.key_slots.as_deref();
+        let mut runner = program.runner();
+        let mut scratch = VecHeap::new();
+        let (end, changed) = storage.match_traverse_write(
+            from,
+            key_slots,
+            HASH_SELECT_ITERATIONS,
+            fixed_count,
+            fixated_by_me,
+            |object| {
+                let action = object.with_term_for_filter(keypos, |term, size| {
+                    let result = runner.run_sized(term, &mut scratch, size)?;
+                    let action = match (operation, result) {
+                        (SelectModify::Delete, Some(result))
+                            if exact_eq(result, Term::atom(global_true())) =>
+                        {
+                            crate::hash::HashModifyAction::Delete
+                        }
+                        (SelectModify::Replace, Some(result)) => {
+                            let replacement =
+                                StoredTerm::copy_for_table(result, compressed, keypos, 2)?;
+                            crate::hash::HashModifyAction::Replace(replacement)
+                        }
+                        _ => crate::hash::HashModifyAction::Keep,
+                    };
+                    scratch.reset(1024);
+                    Ok(action)
+                })?;
+                Ok(action)
+            },
+        )?;
+        if end.trap_slot.is_none() && operation == SelectModify::Delete && changed != 0 {
+            let hash = (std::ptr::from_ref(&storage) as u64)
+                .wrapping_add(end.iterations_left as u64)
+                .wrapping_add(scheduler_reductions);
+            storage.shrink_after_select_delete(keypos, fixed_count() != 0, hash);
+        }
+        Ok((end, changed))
+    }
+
     /// One traversal cycle: visit objects from slot `from` until the table ends or the
     /// iteration budget is spent at a bucket boundary.
     // Port of erts/emulator/beam/erl_db_hash.c, match_traverse and match_traverse_continue,
@@ -205,110 +328,20 @@ impl Table {
         &self,
         plan: &HashScanPlan,
         from: usize,
-        mut iterations: isize,
+        iterations: isize,
         full: impl Fn() -> bool,
-        mut visit: impl FnMut(&StoredTerm) -> Result<(), EtsError>,
+        visit: impl FnMut(&StoredTerm) -> Result<(), EtsError>,
     ) -> Result<HashScanEnd, EtsError> {
         let Storage::Hash(storage) = &self.storage else {
             return Err(EtsError::BadArg);
         };
-        let mut step = |slot: usize| -> Result<isize, EtsError> {
-            let mut visited = 0;
-            storage.try_with_slot_ordered(slot, false, |object, _| {
-                visit(object)?;
-                visited += 1;
-                Ok::<_, EtsError>(())
-            })?;
-            Ok(visited)
-        };
-        if let Some(slots) = &plan.key_slots {
-            for &slot in slots {
-                iterations -= step(slot)?;
-            }
-            return Ok(HashScanEnd {
-                iterations_left: iterations,
-                trap_slot: None,
-                chunk_slot: None,
-            });
-        }
-        if from >= storage.nactive() {
-            return Err(EtsError::BadArg);
-        }
-        // Port of erts/emulator/beam/erl_db_hash.c, next_slot: a fine-locked table
-        // visits the buckets of one lock after the other.
-        let nlocks = if self.options.write_concurrency == WriteConcurrency::Disabled {
-            1
-        } else {
-            storage.lock_count().max(1)
-        };
-        let mut slot = from;
-        loop {
-            let mut boundary = None;
-            let (next_slot, stopped) = storage.try_with_ordered_stripe(
-                slot,
-                nlocks,
-                false,
-                &mut visit,
-                |current, visited| {
-                    iterations -= visited as isize;
-                    let mut next = current + nlocks;
-                    if next >= storage.nactive() {
-                        next = (next + 1) & (nlocks - 1);
-                        if next == 0 {
-                            boundary = Some(HashScanEnd {
-                                iterations_left: iterations,
-                                trap_slot: None,
-                                chunk_slot: None,
-                            });
-                            return Ok(true);
-                        }
-                    }
-                    if full() {
-                        boundary = Some(HashScanEnd {
-                            iterations_left: iterations,
-                            trap_slot: None,
-                            chunk_slot: Some(next),
-                        });
-                        return Ok(true);
-                    }
-                    if iterations <= 0 {
-                        boundary = Some(HashScanEnd {
-                            iterations_left: iterations,
-                            trap_slot: Some(next),
-                            chunk_slot: None,
-                        });
-                        return Ok(true);
-                    }
-                    Ok(false)
-                },
-            )?;
-            if let Some(end) = boundary {
-                return Ok(end);
-            }
-            if stopped {
-                unreachable!("stopped traversal sets a boundary result");
-            }
-            slot = next_slot;
-            if slot >= storage.nactive() {
-                slot = (slot + 1) & (nlocks - 1);
-                if slot == 0 {
-                    return Ok(HashScanEnd {
-                        iterations_left: iterations,
-                        trap_slot: None,
-                        chunk_slot: None,
-                    });
-                }
-            }
-        }
+        storage.match_traverse_read(from, plan.key_slots.as_deref(), iterations, full, visit)
     }
 
-    /// One `select` cycle: the results in visit order, where the cycle ended and how many
-    /// results a chunked call holds after it. A chunk (`chunk` above zero) ends at the first
-    /// bucket boundary at which `got` results are held; an exhausted `from` ends the cycle
-    /// before it visits anything.
-    // Port of erts/emulator/beam/erl_db_hash.c, select_chunk_on_match_res,
-    // match_traverse and match_traverse_continue, OTP-29.1.1.
-    pub fn hash_select_cycle<H: HeapAlloc>(
+    /// `match_traverse` with `select_chunk_on_match_res` for a hash table.
+    // Port of erts/emulator/beam/erl_db_hash.c:1835-1960 (match_traverse) and :2176-2200
+    // (select_chunk_on_match_res), OTP-29.1.1.
+    pub fn match_traverse<H: HeapAlloc>(
         &self,
         plan: &HashScanPlan,
         program: &MatchProgram,
@@ -372,6 +405,7 @@ impl Table {
     ) -> Result<(HashScanEnd, usize), EtsError> {
         let true_atom = Term::atom(global_true());
         let mut scratch = VecHeap::new();
+        let mut runner = program.runner();
         let mut count = 0;
         let end = self.hash_scan(
             plan,
@@ -379,9 +413,9 @@ impl Table {
             HASH_SELECT_ITERATIONS,
             || false,
             |object| {
-                object.with_term_for_filter(self.options.keypos, |term, _size| {
-                    if program
-                        .run(term, &mut scratch)?
+                object.with_term_for_filter(self.options.keypos, |term, size| {
+                    if runner
+                        .run_sized(term, &mut scratch, size)?
                         .is_some_and(|value| exact_eq(value, true_atom))
                     {
                         count += 1;
