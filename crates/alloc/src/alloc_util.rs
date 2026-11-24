@@ -1,5 +1,5 @@
-//! Safe alloc_util core with OTP block headers and bestfit policies. The one exception is `tn`,
-//! which turns a tree link into a node pointer like the C code does.
+//! Port of erts/emulator/beam/erl_alloc_util.c and erl_ao_firstfit_alloc.c, OTP-29.1.1.
+//! `tn` turns an intrusive allocator tree link into its node pointer.
 
 use crate::mseg::{CacheConfig, CallCount, MsegAllocator, MsegOptions, Segment, SegmentFlags};
 use crate::raw::{CarrierRef, MapError, NODE_WORDS, NodeRef, RawRegion, WordView, page_size};
@@ -3040,12 +3040,13 @@ impl AllocUtil {
     }
 
     /// The tree node at `key`, then its fields are plain loads, like the pointer dereference of
-    /// the C code. Every link of a tree this allocator maintains is the address of a free block
-    /// of an indexed carrier, which holds the whole node; debug builds check that.
+    /// the C code. The tree owns the links until the block or carrier is unlinked.
+    // Port of erts/emulator/beam/erl_ao_firstfit_alloc.c (aoff_unlink_free_block,
+    // lower_max_size), OTP-29.1.1.
     #[inline(always)]
     #[allow(unsafe_code)]
     fn tn<const A: bool>(&self, key: usize) -> TNode<A> {
-        debug_assert!(self.is_tree_node_address(key), "tree link {key:#x}");
+        debug_assert!(key.is_multiple_of(WORD), "unaligned tree link {key:#x}");
         // SAFETY: `key` is a link of a tree this allocator maintains, or the address of the
         // carrier tree node in the header of an indexed carrier. Both are word aligned and lie
         // inside a carrier that stays indexed, and so mapped, while the tree refers to them: a
@@ -3070,7 +3071,7 @@ impl AllocUtil {
     }
 
     /// Whether the `NODE_WORDS` words at `key` lie inside one carrier of the instance, word
-    /// aligned; a walk of the carrier lists for debug checks.
+    /// aligned. The validator uses this before dereferencing potentially corrupt links.
     fn is_tree_node_address(&self, key: usize) -> bool {
         self.carrier_of(key).is_some_and(|crr| {
             key.is_multiple_of(WORD) && key + NODE_WORDS * WORD <= crr.start() + crr.size()

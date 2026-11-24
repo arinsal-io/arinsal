@@ -346,9 +346,8 @@ impl Process {
         let Event { payload } = node.into_value();
         match payload {
             Payload::Timer { reference, message } => {
-                let timer_id = message.timer_id();
                 let term = message.into_receiver(self);
-                let id = timer_id.or(reference.ref_key()).unwrap_or(reference.id());
+                let id = reference.ref_key().unwrap_or(reference.id());
                 let reference = crate::signals::reference(self, id);
                 let tuple = TermBuilder::new(&mut self.heap).tuple3(
                     Term::atom(arinsal_term::atoms::TIMEOUT),

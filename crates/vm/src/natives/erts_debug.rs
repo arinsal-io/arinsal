@@ -1296,7 +1296,6 @@ fn internal_state_tuple_get(
         if !crate::natives::sys::multi_scheduling_blocked(process) {
             return Err(badarg());
         }
-        ctx.block_thread_progress(std::time::Duration::ZERO);
         return node_and_dist_references(process).map(Some);
     }
     let [OwnedTerm::Atom(name), value] = fields.as_slice() else {
@@ -1562,19 +1561,24 @@ fn node_and_dist_references(process: &mut Process) -> Result<Term, VmError> {
     let (ets_identity_counts, timer_identity_counts) = process.runtime.as_ref().map_or_else(
         || (HashMap::new(), HashMap::new()),
         |runtime| {
-            let ets = runtime.ets.read().unwrap();
-            // Timer messages live on their scheduler's wheel; ask the wheels on demand.
+            // erl_node_tables.c (setup_reference_table) visits BIF timers with thread progress
+            // blocked so a remote cancel cannot free a message while it is being inspected.
             let mut timer_counts = HashMap::new();
             if let Ok(scheduler) = runtime.scheduler() {
                 for message in scheduler
-                    .map_bif_timer_messages(|message| arinsal_term::to_owned(message.term()).ok())
+                    .erts_debug_bif_timer_foreach(|message| {
+                        arinsal_term::to_owned(message.term()).ok()
+                    })
                     .into_iter()
                     .flatten()
                 {
                     count_owned_external_identities(&message, &mut timer_counts);
                 }
             }
-            (ets.external_identity_counts(), timer_counts)
+            (
+                runtime.ets.read().unwrap().external_identity_counts(),
+                timer_counts,
+            )
         },
     );
     let mut counts = HashMap::new();
@@ -2096,10 +2100,7 @@ pub(crate) fn internal_state_get(
             }
             list(process, &entries)
         }
-        Some("node_and_dist_references") => {
-            ctx.block_thread_progress(std::time::Duration::ZERO);
-            node_and_dist_references(process)
-        }
+        Some("node_and_dist_references") => node_and_dist_references(process),
         Some("memory") => {
             ctx.block_thread_progress(std::time::Duration::ZERO);
             let values = crate::natives::sys::memory_values(process);

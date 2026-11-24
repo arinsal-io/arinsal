@@ -520,7 +520,7 @@ impl Process {
                 Self::message_node(sender, envelope)
             } else if let crate::seq_trace::SeqState::Token(token) = &mut seq_token.seq {
                 let mut envelope =
-                    Message::copy_counted(value, words, Some(token.as_mut()), &literals, None)?;
+                    Message::copy_counted(value, words, Some(token.as_mut()), &literals)?;
                 if via_prio_alias {
                     envelope = envelope.with_priority();
                 }

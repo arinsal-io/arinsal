@@ -362,7 +362,6 @@ impl Process {
                 && Self::is_ordinary_message(&event.payload)
             {
                 let node = self.pop_sig_cont_signal().expect("front checked");
-                ctx.consume_fetched();
                 let _ = self.move_message(ctx, node);
             }
             if self.sig_cont().is_empty() {
@@ -387,7 +386,6 @@ impl Process {
             // itself and is handled from it; reading a payload would allocate a value for it.
             let tag = node.tag();
             if sigtag::is_host(tag) && sigtag::op(tag) != sigtag::OP_MONITOR_DOWN {
-                ctx.consume_fetched();
                 let op = sigtag::op(tag);
                 if op == sigtag::OP_UNLINK || op == sigtag::OP_UNLINK_ACK {
                     let (unlink_op, from, id, ack) =
@@ -450,7 +448,6 @@ impl Process {
                         result,
                         cnt: cla_cnt,
                     } => {
-                        ctx.consume_fetched();
                         let Event { payload, .. } = node.into_value();
                         let Payload::Signal(Signal::LiteralAreaCopy(copy)) = payload else {
                             unreachable!("the literal-copy signal is preserved while handled");
@@ -468,7 +465,6 @@ impl Process {
                     }
                 }
             }
-            ctx.consume_fetched();
             if matches!(node.payload, Payload::Signal(Signal::Flush)) {
                 // Port of erl_proc_sig_queue.c:6853-6865 (`ERTS_SIG_Q_OP_FLUSH`): set
                 // `FS_FLUSHED_SIGS` and `goto stop`. No `cnt++`.

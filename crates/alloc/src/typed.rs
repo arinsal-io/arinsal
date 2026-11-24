@@ -7,8 +7,11 @@ use std::io::Write;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
+/// `BIN_FLAG_MAGIC` (`erl_binary.h`).
+pub const BIN_FLAG_MAGIC: u64 = 1 << 0;
+
 /// `BIN_FLAG_DRV` (`erl_binary.h`).
-const BIN_FLAG_DRV: u64 = 1 << 1;
+pub const BIN_FLAG_DRV: u64 = 1 << 1;
 
 /// An ERTS allocation type name from `erl_alloc.types`.
 ///
@@ -25,7 +28,7 @@ impl std::fmt::Debug for ErtsAlcType {
 
 /// Name and serving allocator (index in `ALLOCATOR_NAMES`, mapped like erl_alloc.types) of each
 /// type, indexed by the type number.
-const ALC_TYPES: [(&str, u8); 34] = [
+const ALC_TYPES: [(&str, u8); 36] = [
     ("HEAP", 4),
     ("OLD_HEAP", 4),
     ("HEAP_FRAG", 4),
@@ -60,6 +63,8 @@ const ALC_TYPES: [(&str, u8); 34] = [
     ("DIST_TABLE", 2),
     ("DIST_ENTRY", 2),
     ("SAVED_ESTACK", 1),
+    ("DB_TABLES", 3),
+    ("DB_NTAB_ENT", 2),
 ];
 
 impl ErtsAlcType {
@@ -131,6 +136,10 @@ impl ErtsAlcType {
     pub const DIST_ENTRY: Self = Self(32);
     /// Saved ESTACK/WSTACK arrays which can outlive the scheduler slice (`ERTS_ALC_T_SAVED_ESTACK`).
     pub const SAVED_ESTACK: Self = Self(33);
+    /// Named ETS table bucket array (`ERTS_ALC_T_DB_TABLES`).
+    pub const DB_TABLES: Self = Self(34);
+    /// Overflow vectors of named ETS tables (`ERTS_ALC_T_DB_NTAB_ENT`).
+    pub const DB_NTAB_ENT: Self = Self(35);
 
     /// Name generated from `erl_alloc.types`.
     pub const fn name(self) -> &'static str {
@@ -140,6 +149,20 @@ impl ErtsAlcType {
     /// Allocator advertisement string (`ERTS_ALC_A2AD`).
     pub const fn allocator_name(self) -> &'static str {
         ALLOCATOR_NAMES[self.allocator()]
+    }
+
+    /// The type number a block records, as `ErtsMagicBinary.alloc_type` does.
+    pub const fn number(self) -> u32 {
+        self.0 as u32
+    }
+
+    /// The type a recorded number names.
+    pub const fn from_number(number: u32) -> Option<Self> {
+        if (number as usize) < ALC_TYPES.len() {
+            Some(Self(number as u8))
+        } else {
+            None
+        }
     }
 
     /// Human-readable type string (`ERTS_ALC_N2TD` / `type_no_str`).
@@ -178,8 +201,11 @@ pub struct AllocBlock {
     allocators: &'static ThreadSpecificAllocators,
 }
 
-/// One erts `Binary` allocation with its allocator instance stored in a private prefix.
-/// Cloning adjusts the binary header's reference count; no Rust control block is allocated.
+/// One erts `Binary` allocation: the header (`flags`, `apparent_size`, `refc`, `orig_size`) at
+/// the allocator payload address, the bytes after it, as `erts_bin_nrml_alloc_fnf` and
+/// `erts_bin_drv_alloc_fnf` lay them out. The allocator instance is recovered from the block's
+/// carrier when it is freed, so the block has no header of its own. Cloning adjusts the binary
+/// header's reference count; no Rust control block is allocated.
 pub struct BinaryBlock {
     memory: WordView,
     allocators: &'static ThreadSpecificAllocators,
@@ -776,7 +802,7 @@ fn chicken_pad(flags: u64) -> usize {
 }
 
 impl BinaryBlock {
-    const PREFIX_WORDS: usize = 1;
+    /// Words of `struct binary_internals` plus `orig_size`, in front of `orig_bytes`.
     const HEADER_WORDS: usize = 4;
 
     fn words_for(size: usize, flags: u64) -> Result<usize, AllocError> {
@@ -787,9 +813,8 @@ impl BinaryBlock {
             .checked_add(chicken_pad(flags))
             .ok_or(AllocError::OutOfBounds)?;
         let payload_words = payload_bytes.div_ceil(std::mem::size_of::<u64>());
-        Self::PREFIX_WORDS
-            .checked_add(Self::HEADER_WORDS)
-            .and_then(|header| header.checked_add(payload_words))
+        Self::HEADER_WORDS
+            .checked_add(payload_words)
             .ok_or(AllocError::OutOfBounds)
     }
 
@@ -800,14 +825,12 @@ impl BinaryBlock {
     pub fn new_fnf(size: usize, flags: u64, apparent_size: usize) -> Result<Self, AllocError> {
         let words = Self::words_for(size, flags)?;
         let mut allocation = AllocBlock::new(binary_alc_type(flags), words)?;
-        let handle = allocation.handle.ok_or(AllocError::InvalidAllocation)?;
         let memory = &mut allocation.memory;
-        memory.write_word(0, handle.instance() as u64);
         for (index, value) in [flags, apparent_size as u64, 1, size as u64]
             .into_iter()
             .enumerate()
         {
-            memory.write_word(Self::PREFIX_WORDS + index, value);
+            memory.write_word(index, value);
         }
         let allocators = allocation.allocators;
         let memory = WordView::new(allocation.memory.as_mut_ptr(), allocation.memory.len());
@@ -848,12 +871,8 @@ impl BinaryBlock {
             view.fetch_sub(2, 1, Ordering::Relaxed);
             return Err(AllocError::Corrupt);
         }
-        let header = view.header_ptr().wrapping_sub(Self::PREFIX_WORDS);
-        let words = Self::PREFIX_WORDS
-            .checked_add(view.allocation_words())
-            .ok_or(AllocError::OutOfBounds)?;
         // The source view is bounded by a live Binary allocation.
-        let memory = WordView::new(header.cast_mut(), words);
+        let memory = WordView::new(view.header_ptr().cast_mut(), view.allocation_words());
         Ok(Self {
             memory,
             allocators,
@@ -864,12 +883,8 @@ impl BinaryBlock {
     /// Borrow a live binary through its header without changing the erts refcount.
     pub fn borrow_from_view(view: crate::raw::BinaryView<'_>) -> Result<Self, AllocError> {
         let allocators = allocator_for(ErtsAlcType::BINARY)?;
-        let words = Self::PREFIX_WORDS
-            .checked_add(view.allocation_words())
-            .ok_or(AllocError::OutOfBounds)?;
-        let header = view.header_ptr().wrapping_sub(Self::PREFIX_WORDS);
         Ok(Self {
-            memory: WordView::new(header.cast_mut(), words),
+            memory: WordView::new(view.header_ptr().cast_mut(), view.allocation_words()),
             allocators,
             owned: false,
         })
@@ -897,11 +912,8 @@ impl BinaryBlock {
 
     /// A shared view of the binary payload.
     pub fn bytes(&self) -> &[u8] {
-        let size = self
-            .memory
-            .atomic_load(Self::PREFIX_WORDS + 3, Ordering::Relaxed)
-            .unwrap() as usize;
-        let begin = (Self::PREFIX_WORDS + Self::HEADER_WORDS) * std::mem::size_of::<u64>();
+        let size = self.memory.atomic_load(3, Ordering::Relaxed).unwrap() as usize;
+        let begin = (Self::HEADER_WORDS) * std::mem::size_of::<u64>();
         &self.memory.bytes()[begin..begin + size]
     }
 
@@ -912,23 +924,23 @@ impl BinaryBlock {
 
     /// Mutable address of the four-word binary header.
     pub fn as_mut_ptr(&mut self) -> *mut u64 {
-        self.memory.as_mut_ptr().wrapping_add(Self::PREFIX_WORDS)
+        self.memory.as_mut_ptr()
     }
 
     /// Header words followed by the payload capacity.
     pub fn as_slice(&self) -> &[u64] {
-        &self.memory.as_slice()[Self::PREFIX_WORDS..]
+        self.memory.as_slice()
     }
 
     /// Mutably borrow header words and payload capacity.
     pub fn as_mut_slice(&mut self) -> &mut [u64] {
-        &mut self.memory.as_mut_slice()[Self::PREFIX_WORDS..]
+        self.memory.as_mut_slice()
     }
 
     /// Borrow the erts header and payload view.
     pub fn view(&self) -> crate::raw::BinaryView<'_> {
         self.memory
-            .binary_view_at(Self::PREFIX_WORDS)
+            .binary_view_at(0)
             .expect("binary allocation includes its header")
     }
 
@@ -941,11 +953,8 @@ impl BinaryBlock {
 
     /// A shared view of the reserved payload capacity.
     pub fn capacity_bytes(&self) -> &[u8] {
-        let size = self
-            .memory
-            .atomic_load(Self::PREFIX_WORDS + 3, Ordering::Relaxed)
-            .unwrap() as usize;
-        let begin = (Self::PREFIX_WORDS + Self::HEADER_WORDS) * std::mem::size_of::<u64>();
+        let size = self.memory.atomic_load(3, Ordering::Relaxed).unwrap() as usize;
+        let begin = (Self::HEADER_WORDS) * std::mem::size_of::<u64>();
         &self.memory.bytes()[begin..begin + size]
     }
 
@@ -954,68 +963,54 @@ impl BinaryBlock {
         if self.reference_count() != 1 {
             return None;
         }
-        let size = self
-            .memory
-            .atomic_load(Self::PREFIX_WORDS + 3, Ordering::Relaxed)? as usize;
-        let begin = (Self::PREFIX_WORDS + Self::HEADER_WORDS) * std::mem::size_of::<u64>();
+        let size = self.memory.atomic_load(3, Ordering::Relaxed)? as usize;
+        let begin = (Self::HEADER_WORDS) * std::mem::size_of::<u64>();
         Some(&mut self.memory.bytes_mut()[begin..begin + size])
     }
 
     /// Current payload size recorded in the binary header.
     pub fn size(&self) -> usize {
-        self.memory
-            .atomic_load(Self::PREFIX_WORDS + 3, Ordering::Relaxed)
-            .unwrap() as usize
+        self.memory.atomic_load(3, Ordering::Relaxed).unwrap() as usize
     }
 
     /// ERTS apparent size recorded in the binary header.
     pub fn apparent_size(&self) -> usize {
-        self.memory
-            .atomic_load(Self::PREFIX_WORDS + 1, Ordering::Relaxed)
-            .unwrap() as usize
+        self.memory.atomic_load(1, Ordering::Relaxed).unwrap() as usize
     }
 
     /// Set the ERTS apparent size in bytes.
     pub fn set_apparent_size(&self, size: usize) {
-        self.memory
-            .atomic_store(Self::PREFIX_WORDS + 1, size as u64, Ordering::Relaxed);
+        self.memory.atomic_store(1, size as u64, Ordering::Relaxed);
     }
 
     /// Binary flag word.
     pub fn flags(&self) -> u64 {
-        self.memory
-            .atomic_load(Self::PREFIX_WORDS, Ordering::Relaxed)
-            .unwrap()
+        self.memory.atomic_load(0, Ordering::Relaxed).unwrap()
     }
 
     /// Replace the binary flag word.
     pub fn set_flags(&self, flags: u64) {
-        self.memory
-            .atomic_store(Self::PREFIX_WORDS, flags, Ordering::Relaxed);
+        self.memory.atomic_store(0, flags, Ordering::Relaxed);
     }
 
     /// Atomically set binary flags.
     pub fn set_flag_bits(&self, flags: u64) {
-        self.memory
-            .atomic_fetch_or(Self::PREFIX_WORDS, flags, Ordering::Relaxed);
+        self.memory.atomic_fetch_or(0, flags, Ordering::Relaxed);
     }
 
     /// Atomically clear binary flags.
     pub fn clear_flag_bits(&self, flags: u64) {
-        self.memory
-            .atomic_fetch_and(Self::PREFIX_WORDS, !flags, Ordering::Relaxed);
+        self.memory.atomic_fetch_and(0, !flags, Ordering::Relaxed);
     }
 
     /// Refcount stored in the binary header.
     pub fn reference_count(&self) -> u64 {
-        self.memory
-            .atomic_load(Self::PREFIX_WORDS + 2, Ordering::Relaxed)
-            .unwrap()
+        self.memory.atomic_load(2, Ordering::Relaxed).unwrap()
     }
 
     /// Address of the erts `Binary` header.
     pub fn header_ptr(&self) -> *const u64 {
-        self.memory.as_ptr().wrapping_add(Self::PREFIX_WORDS)
+        self.memory.as_ptr()
     }
 
     /// Resize the single allocation while this is its unique owner (`erts_bin_realloc_fnf`).
@@ -1028,16 +1023,12 @@ impl BinaryBlock {
         let bytes = words
             .checked_mul(std::mem::size_of::<u64>())
             .ok_or(AllocError::OutOfBounds)?;
-        let old = InstanceAllocation::from_payload(
-            self.memory.read_word(0).ok_or(AllocError::Corrupt)? as usize,
-            self.memory.as_mut_ptr(),
-            self.memory.len() * std::mem::size_of::<u64>(),
-        );
-        let (handle, ptr) = self.allocators.realloc_with_ptr(old, bytes)?;
+        let old_bytes = self.memory.len() * std::mem::size_of::<u64>();
+        let ptr = self
+            .allocators
+            .realloc_payload(self.memory.as_mut_ptr(), old_bytes, bytes)?;
         self.memory.reset(ptr, words);
-        self.memory.write_word(0, handle.instance() as u64);
-        self.memory
-            .atomic_store(Self::PREFIX_WORDS + 3, size as u64, Ordering::Relaxed);
+        self.memory.atomic_store(3, size as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1058,7 +1049,7 @@ impl Clone for BinaryBlock {
     fn clone(&self) -> Self {
         let old = self
             .memory
-            .atomic_fetch_add(Self::PREFIX_WORDS + 2, 1, Ordering::Relaxed)
+            .atomic_fetch_add(2, 1, Ordering::Relaxed)
             .expect("live binary refcount header");
         assert!(old > 0 && old < u64::MAX, "binary refcount overflow");
         Self {
@@ -1074,21 +1065,14 @@ impl Drop for BinaryBlock {
         if !self.owned {
             return;
         }
-        let Some(previous) =
-            self.memory
-                .atomic_fetch_sub(Self::PREFIX_WORDS + 2, 1, Ordering::Relaxed)
-        else {
+        // `erts_refc_dectest` is a full barrier: the last release sees every earlier write.
+        let Some(previous) = self.memory.atomic_fetch_sub(2, 1, Ordering::AcqRel) else {
             return;
         };
         if previous != 1 {
             return;
         }
-        let handle = InstanceAllocation::from_payload(
-            self.memory.read_word(0).unwrap() as usize,
-            self.memory.as_mut_ptr(),
-            self.memory.len() * std::mem::size_of::<u64>(),
-        );
-        let _ = self.allocators.free(handle);
+        let _ = self.allocators.free_payload(self.memory.as_mut_ptr());
     }
 }
 
@@ -1524,6 +1508,7 @@ struct InstanceConfig {
 }
 
 static CONFIG: OnceLock<InstanceConfig> = OnceLock::new();
+static ALLOCATORS: OnceLock<Vec<Option<ThreadSpecificAllocators>>> = OnceLock::new();
 
 /// The instance configuration was already fixed, by `configure` or by the first allocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1545,6 +1530,29 @@ pub fn configure(schedulers: usize, dirty_instances: usize) -> Result<(), Alread
         .map_err(|_| AlreadyConfigured)
 }
 
+/// Initializes alloc_util instances with startup `+M...sbct` values.
+///
+/// Port of `erts_alloc_init` in `erl_alloc.c`, OTP-29.1.1: `+M` values are applied to each
+/// allocator's init options before its instances are started by `erts_alcu_start`.
+pub fn configure_with_sbct(
+    schedulers: usize,
+    dirty_instances: usize,
+    flags: &[(&str, Option<&str>)],
+) -> Result<(), AlreadyConfigured> {
+    crate::raw::apply_default_sys_alloc_opts();
+    let config = InstanceConfig {
+        schedulers: schedulers.max(1),
+        dirty_instances,
+    };
+    CONFIG.set(config).map_err(|_| AlreadyConfigured)?;
+    // erts_alloc_init has installed `erts_no_schedulers` and
+    // `erts_no_dirty_alloc_instances` before `set_au_allocator` starts instances.
+    // Publish both counts first so each allocator marks only normal scheduler instances as
+    // owner-only; dirty instances use their configured thread-safe allocation path.
+    let allocators = allocator_registry(config, flags);
+    ALLOCATORS.set(allocators).map_err(|_| AlreadyConfigured)
+}
+
 /// Scheduler and dirty instance counts, if `configure` ran or the allocators exist.
 pub(crate) fn configured() -> Option<(usize, usize)> {
     CONFIG
@@ -1561,6 +1569,122 @@ pub fn dirty_alloc_instances() -> usize {
         .unwrap_or(0)
 }
 
+/// Applies startup `+M...sbct` values to already-created allocator instances.
+///
+/// `erts_alloc_init` passes startup values to `erts_alcu_start`; this function uses the same
+/// `erts_alcu_try_set_dyn_param` operation only when the allocator has already started.
+pub fn configure_sbct_options(schedulers: Option<usize>, flags: &[(&str, Option<&str>)]) {
+    let Some(allocators) = ALLOCATORS.get() else {
+        return;
+    };
+    let schedulers = schedulers
+        .filter(|count| *count > 0)
+        .or_else(|| configured().map(|(count, _)| count))
+        .unwrap_or_else(|| crate::cpuinfo::default_schedulers().0);
+    let specs = allocator_specs(schedulers, flags);
+    for spec in specs {
+        let Some(index) = ALLOCATOR_NAMES.iter().position(|known| *known == spec.name) else {
+            continue;
+        };
+        if let Some(allocator) = allocators.get(index).and_then(Option::as_ref) {
+            allocator.try_set_dyn_sbct(spec.options.sbct);
+        }
+    }
+}
+
+fn allocator_specs(
+    schedulers: usize,
+    flags: &[(&str, Option<&str>)],
+) -> Vec<crate::allocator::AllocatorSpec> {
+    let mut specs = crate::allocator::defaults(schedulers);
+    for (name, value) in flags {
+        let Some(value) = value else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("+M") else {
+            continue;
+        };
+        let Some(prefix) = rest.chars().next() else {
+            continue;
+        };
+        let (prefix, switch) = if prefix == 'u' {
+            (None, &rest[prefix.len_utf8()..])
+        } else {
+            (Some(prefix), &rest[prefix.len_utf8()..])
+        };
+        if switch != "sbct" {
+            continue;
+        }
+        let Some(sbct) = parse_sbct_kilobytes(value) else {
+            continue;
+        };
+        for spec in &mut specs {
+            let allocator = spec.name;
+            let applies = match prefix {
+                None => matches!(
+                    allocator,
+                    "binary_alloc"
+                        | "std_alloc"
+                        | "ets_alloc"
+                        | "eheap_alloc"
+                        | "ll_alloc"
+                        | "driver_alloc"
+                        | "fix_alloc"
+                        | "sl_alloc"
+                ),
+                Some('T') => allocator == "temp_alloc",
+                Some('S') => allocator == "sl_alloc",
+                Some('D') => allocator == "std_alloc",
+                Some('L') => allocator == "ll_alloc",
+                Some('H') => allocator == "eheap_alloc",
+                Some('E') => allocator == "ets_alloc",
+                Some('F') => allocator == "fix_alloc",
+                Some('I') => allocator == "literal_alloc",
+                Some('B') => allocator == "binary_alloc",
+                Some('R') => allocator == "driver_alloc",
+                _ => false,
+            };
+            if applies {
+                spec.options.sbct = sbct;
+            }
+        }
+    }
+    specs
+}
+
+// Port of `get_kb_value` and `kb_to_bytes`, erl_alloc.c, OTP-29.1.1.
+fn parse_sbct_kilobytes(value: &str) -> Option<usize> {
+    let value = value.trim_start();
+    let (negative, digits) = if let Some(digits) = value.strip_prefix('-') {
+        (true, digits)
+    } else {
+        (false, value.strip_prefix('+').unwrap_or(value))
+    };
+    let digits = digits
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .collect::<Vec<_>>();
+    if digits.is_empty() {
+        return None;
+    }
+    let kilobytes = digits.iter().try_fold(0usize, |number, digit| {
+        number
+            .checked_mul(10)?
+            .checked_add(usize::from(digit - b'0'))
+    })?;
+    if negative && kilobytes != 0 {
+        return None;
+    }
+    let max = usize::MAX / 1024 + 1;
+    if kilobytes > max {
+        None
+    } else if kilobytes == max {
+        Some(usize::MAX)
+    } else {
+        kilobytes.checked_mul(1024)
+    }
+}
+
 /// Number of instances of the allocator `name`, `None` for an unknown or absent allocator.
 pub fn instance_count(name: &str) -> Option<usize> {
     let index = ALLOCATOR_NAMES.iter().position(|known| *known == name)?;
@@ -1571,31 +1695,37 @@ pub fn instance_count(name: &str) -> Option<usize> {
 }
 
 fn registry() -> &'static Vec<Option<ThreadSpecificAllocators>> {
-    static ALLOCATORS: OnceLock<Vec<Option<ThreadSpecificAllocators>>> = OnceLock::new();
     ALLOCATORS.get_or_init(|| {
         let config = *CONFIG.get_or_init(|| InstanceConfig {
             schedulers: crate::cpuinfo::default_schedulers().0,
             dirty_instances: 0,
         });
-        let schedulers = config.schedulers;
-        let mut registry: Vec<Option<ThreadSpecificAllocators>> =
-            ALLOCATOR_NAMES.iter().map(|_| None).collect();
-        for spec in crate::allocator::defaults(schedulers) {
-            let Some(index) = ALLOCATOR_NAMES.iter().position(|name| *name == spec.name) else {
-                continue;
-            };
-            let count = crate::allocator::instance_count(&spec, schedulers, config.dirty_instances);
-            registry[index] = Some(ThreadSpecificAllocators::new_with_global(
-                count,
-                spec.thread_specific,
-                spec.strategy,
-                spec.global_strategy,
-                spec.options,
-                spec.name,
-            ));
-        }
-        registry
+        allocator_registry(config, &[])
     })
+}
+
+fn allocator_registry(
+    config: InstanceConfig,
+    flags: &[(&str, Option<&str>)],
+) -> Vec<Option<ThreadSpecificAllocators>> {
+    let mut registry: Vec<Option<ThreadSpecificAllocators>> =
+        ALLOCATOR_NAMES.iter().map(|_| None).collect();
+    for spec in allocator_specs(config.schedulers, flags) {
+        let Some(index) = ALLOCATOR_NAMES.iter().position(|name| *name == spec.name) else {
+            continue;
+        };
+        let count =
+            crate::allocator::instance_count(&spec, config.schedulers, config.dirty_instances);
+        registry[index] = Some(ThreadSpecificAllocators::new_with_global(
+            count,
+            spec.thread_specific,
+            spec.strategy,
+            spec.global_strategy,
+            spec.options,
+            spec.name,
+        ));
+    }
+    registry
 }
 
 /// `system_flag(erts_alloc, {Allocator, sbct, Value})` for the alloc_util allocator `name`;
@@ -1782,6 +1912,29 @@ pub fn driver_realloc(ptr: *mut u8, bytes: usize) -> *mut u8 {
     match allocators.realloc_with_ptr(driver_handle(ptr), bytes) {
         Ok((_, base)) => base.cast::<u8>(),
         Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// `erts_alloc_fnf(allocation_type, bytes)`: a block of the allocator serving `allocation_type`,
+/// on the calling thread's instance, with no header of the caller's own.
+// Port of erts/emulator/beam/erl_alloc.h (erts_alloc_fnf), OTP-29.1.1.
+pub fn erts_alloc_fnf(
+    allocation_type: ErtsAlcType,
+    bytes: usize,
+) -> Result<std::ptr::NonNull<u8>, AllocError> {
+    let allocators = allocator_for(allocation_type)?;
+    let base = allocators.alloc_thr_spec(crate::instances::thread_alloc_ix(), bytes)?;
+    std::ptr::NonNull::new(base.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
+}
+
+/// `erts_free(allocation_type, block)`: the owning instance is found from the block's carrier.
+///
+/// `block` must come from [`erts_alloc_fnf`] with the same `allocation_type` and is not used
+/// again, as with `driver_free` and `msg_free`.
+// Port of erts/emulator/beam/erl_alloc.h (erts_free), OTP-29.1.1.
+pub fn erts_free(allocation_type: ErtsAlcType, block: std::ptr::NonNull<u8>) {
+    if let Ok(allocators) = allocator_for(allocation_type) {
+        let _ = allocators.free_payload(block.as_ptr().cast());
     }
 }
 
@@ -2354,5 +2507,58 @@ mod tests {
         let drv = BinaryBlock::drv_alloc(8);
         assert_eq!(drv.size(), 8);
         assert_eq!(drv.flags() & 2, 2);
+    }
+
+    /// `struct binary_internals` and `orig_size` sit at the allocator payload address of
+    /// every Binary variant, the bytes right after them (`offsetof(Binary, orig_bytes)`).
+    #[test]
+    fn binary_header_is_the_allocator_payload() {
+        for (flags, size) in [(0, 40), (super::BIN_FLAG_DRV, 40)] {
+            let block = BinaryBlock::new(size, flags, size);
+            let header = block.header_ptr();
+            assert_eq!(header as usize % 8, 0);
+            let word = |index: usize| block.as_slice()[index];
+            assert_eq!(word(0), flags);
+            assert_eq!(word(1), size as u64);
+            assert_eq!(word(2), 1);
+            assert_eq!(word(3), size as u64);
+            assert_eq!(block.bytes().as_ptr() as usize - header as usize, 32);
+            let (_, _, allocated) = crate::alloc_util::used_block_from_payload(header as usize);
+            assert!(allocated >= 32 + size);
+        }
+    }
+
+    /// `Binary2ErlDrvBinary` / `ErlDrvBinary2Binary`: the driver view starts at `orig_size`, and
+    /// its bytes are the Binary's own `orig_bytes`.
+    #[test]
+    #[allow(unsafe_code)]
+    fn driver_binary_overlaps_orig_size() {
+        let block = BinaryBlock::drv_alloc(24);
+        let view = block.view();
+        let driver = view.driver_binary_ptr();
+        assert_eq!(driver as usize - block.header_ptr() as usize, 24);
+        // SAFETY: `driver` points at the live header's `orig_size` word.
+        assert_eq!(unsafe { driver.cast::<u64>().read() }, 24);
+        assert_eq!(driver as usize + 8, block.bytes().as_ptr() as usize);
+        assert_eq!(
+            crate::raw::header_of_driver_binary(driver),
+            block.header_ptr()
+        );
+    }
+
+    /// `erts_bin_realloc_fnf` runs only at count one and moves `orig_size` alone.
+    #[test]
+    fn binary_realloc_needs_count_one_and_keeps_apparent_size() {
+        let mut block = BinaryBlock::new(8, 0, 8);
+        let other = block.clone();
+        assert_eq!(block.reference_count(), 2);
+        assert!(block.realloc_fnf(64).is_err());
+        assert_eq!(block.size(), 8);
+        drop(other);
+        assert_eq!(block.reference_count(), 1);
+        block.realloc_fnf(64).unwrap();
+        assert_eq!(block.size(), 64);
+        assert_eq!(block.apparent_size(), 8);
+        assert_eq!(block.as_slice()[3], 64);
     }
 }

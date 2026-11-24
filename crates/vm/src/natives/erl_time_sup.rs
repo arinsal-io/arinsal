@@ -23,7 +23,7 @@ fn convert_time_unit_export() -> &'static arinsal_term::ExportEntry {
 }
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{Term, TermBuilder, atoms, global_atoms};
+use arinsal_term::{Term, TermBuilder, atoms, global_atoms, tuple2_at, tuple3_at};
 use libc::{time_t, tm};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -46,10 +46,6 @@ fn integer(process: &mut Process, value: i128) -> Term {
     TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_i128(value)
 }
 
-fn tuple2(process: &mut Process, a: Term, b: Term) -> Term {
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).tuple2(a, b)
-}
-
 fn tuple3(process: &mut Process, a: Term, b: Term, c: Term) -> Term {
     TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).tuple3(a, b, c)
 }
@@ -63,10 +59,20 @@ fn tuple3_i64(process: &mut Process, a: i64, b: i64, c: i64) -> Result<Term, VmE
     Ok(tuple3(process, a, b, c))
 }
 
+// Port of erts/emulator/beam/bif.c (localtime_0, universaltime_0, localtime_to_universaltime_2,
+// universaltime_to_localtime_1, posixtime_to_universaltime_1), OTP-29.1.1.
 fn datetime(process: &mut Process, value: Calendar) -> Result<Term, VmError> {
-    let date = tuple3_i64(process, value.year, value.month, value.day)?;
-    let time = tuple3_i64(process, value.hour, value.minute, value.second)?;
-    Ok(tuple2(process, date, time))
+    let (year, month, day) = (small(value.year)?, small(value.month)?, small(value.day)?);
+    let (hour, minute, second) = (
+        small(value.hour)?,
+        small(value.minute)?,
+        small(value.second)?,
+    );
+    // Keep the whole result in one HAlloc so it moves to a fragment together.
+    let hp = process.heap.alloc_halloc(4 + 4 + 3);
+    let date = tuple3_at(hp, year, month, day);
+    let time = tuple3_at(hp.wrapping_add(4), hour, minute, second);
+    Ok(tuple2_at(hp.wrapping_add(8), date, time))
 }
 
 fn atom_name(term: Term) -> Option<&'static str> {

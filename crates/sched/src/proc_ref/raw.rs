@@ -1,6 +1,8 @@
 use super::ProcRef;
 use super::TaskCell;
 use crate::Task;
+use std::cell::RefCell;
+use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -152,6 +154,13 @@ unsafe impl<C: Send> Sync for ProcLock<C> {}
 /// A held [`ProcLock`].
 pub(crate) struct ProcLockGuard<'a, C> {
     lock: &'a ProcLock<C>,
+    _thread: PhantomData<*mut ()>,
+}
+
+// Port of erts/emulator/beam/erl_lock_check.c (get_my_locked_locks, erts_lc_have_locks),
+// OTP-29.1.1. The records belong to the locking thread, including across a kept guard.
+thread_local! {
+    static HELD_PROC_LOCKS: RefCell<Vec<*const ()>> = const { RefCell::new(Vec::new()) };
 }
 
 impl<C> ProcLock<C> {
@@ -167,14 +176,51 @@ impl<C> ProcLock<C> {
     }
 
     pub(crate) fn lock(&self) -> ProcLockGuard<'_, C> {
-        use parking_lot::lock_api::RawMutex as _;
-        self.raw.lock();
-        ProcLockGuard { lock: self }
+        self.lock_raw();
+        self.guard()
     }
 
     pub(crate) fn try_lock(&self) -> Option<ProcLockGuard<'_, C>> {
         use parking_lot::lock_api::RawMutex as _;
-        self.raw.try_lock().then(|| ProcLockGuard { lock: self })
+        self.raw.try_lock().then(|| {
+            self.record_lock();
+            self.guard()
+        })
+    }
+
+    fn guard(&self) -> ProcLockGuard<'_, C> {
+        ProcLockGuard {
+            lock: self,
+            _thread: PhantomData,
+        }
+    }
+
+    fn lock_raw(&self) {
+        use parking_lot::lock_api::RawMutex as _;
+        self.raw.lock();
+        self.record_lock();
+    }
+
+    fn record_lock(&self) {
+        HELD_PROC_LOCKS.with_borrow_mut(|held| held.push(std::ptr::from_ref(self).cast()));
+    }
+
+    /// Whether this thread holds the lock, as in `erts_proc_lc_my_proc_locks`.
+    pub(crate) fn is_owned(&self) -> bool {
+        HELD_PROC_LOCKS.with_borrow(|held| held.contains(&std::ptr::from_ref(self).cast()))
+    }
+
+    fn unlock_raw(&self) {
+        use parking_lot::lock_api::RawMutex as _;
+        HELD_PROC_LOCKS.with_borrow_mut(|held| {
+            let index = held
+                .iter()
+                .rposition(|&lock| lock == std::ptr::from_ref(self).cast())
+                .expect("process lock is held by this thread");
+            held.remove(index);
+        });
+        // SAFETY: this thread just removed its ownership record for the held mutex.
+        unsafe { self.raw.unlock() };
     }
 
     pub(crate) fn get_mut(&mut self) -> &mut C {
@@ -217,7 +263,7 @@ impl<C> ProcLock<C> {
             std::ptr::eq(held.lock, std::ptr::from_ref(self).cast::<()>()),
             "a held main lock resumes on its own process"
         );
-        ProcLockGuard { lock: self }
+        self.guard()
     }
 }
 
@@ -229,20 +275,13 @@ impl<C> ProcLock<C> {
     // Port of erts/emulator/beam/erl_process_lock.c:690-711 (proc_safelock: unlock the locks
     // in the range that must be retaken in order), OTP-29.1.1.
     pub(crate) fn safelock_unlock(&self) {
-        use parking_lot::lock_api::RawMutex as _;
-        assert!(self.raw.is_locked(), "safelock: c_p holds its main lock");
-        // SAFETY: the lock is held (asserted) by this thread: `RunCtx::c_p_have_locks` has
-        // ERTS_PROC_LOCK_MAIN only while the thread's slice (or a caller acting as `c_p`) holds
-        // it. Until `safelock_relock` this thread reads no data through the lock: it is blocked
-        // in proc_safelock, as erts' thread is, and another locker sees the struct erts would.
-        unsafe { self.raw.unlock() };
+        self.unlock_raw();
     }
 
     /// `erts_proc_lock(c_p, ERTS_PROC_LOCK_MAIN)` inside erts_proc_safelock: retake the main
     /// lock [`Self::safelock_unlock`] released, leaving it held without a guard as before.
     pub(crate) fn safelock_relock(&self) {
-        use parking_lot::lock_api::RawMutex as _;
-        self.raw.lock();
+        self.lock_raw();
     }
 }
 
@@ -263,9 +302,7 @@ impl<C> std::ops::DerefMut for ProcLockGuard<'_, C> {
 
 impl<C> Drop for ProcLockGuard<'_, C> {
     fn drop(&mut self) {
-        use parking_lot::lock_api::RawMutex as _;
-        // SAFETY: this guard was created by a successful lock of `raw` and unlocks it once.
-        unsafe { self.lock.raw.unlock() };
+        self.lock.unlock_raw();
     }
 }
 
@@ -325,4 +362,34 @@ pub(crate) fn release_process<T: crate::Task>(data: *mut ()) {
     // delete left with the process and erts_proc_exit_free hands over once; this later op
     // runs once, after every managed thread passed a progress point.
     drop(unsafe { super::ProcRef::<T>::from_raw(data) });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProcLock;
+    use similar_asserts::assert_eq;
+
+    #[test]
+    fn pid2proc_safelock_rejects_another_threads_main_lock() {
+        let lock = ProcLock::new(());
+        let guard = lock.lock();
+        assert!(lock.is_owned());
+        std::thread::scope(|scope| {
+            let attempted_unlock = scope.spawn(|| {
+                assert!(!lock.is_owned());
+                lock.safelock_unlock();
+            });
+            let panic = attempted_unlock
+                .join()
+                .expect_err("the caller owns no lock");
+            assert_eq!(
+                panic.downcast_ref::<String>().map(String::as_str),
+                Some("process lock is held by this thread")
+            );
+        });
+        assert!(lock.is_owned());
+        assert!(lock.try_lock().is_none());
+        drop(guard);
+        assert!(!lock.is_owned());
+    }
 }

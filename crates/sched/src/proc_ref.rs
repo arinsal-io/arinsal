@@ -541,9 +541,10 @@ impl<'a, T: Task> CP<'a, T> {
         &self.p.shared
     }
 
-    /// The process struct (`c_p`).
+    /// The complete process allocation (`esdp->current_process` at schedule-in).
+    // Port of erts/emulator/beam/erl_process.h (ErtsSchedulerData_.current_process), OTP-29.1.1.
     #[inline(always)]
-    pub(crate) fn process(&self) -> &'a Process<T> {
+    pub fn process(&self) -> &'a Process<T> {
         self.p
     }
 

@@ -1244,9 +1244,8 @@ fn to_owned_copies_aligned_unaligned_and_partial_byte_bitstrings() {
 }
 
 #[test]
-fn magic_binary_block_refc_destructor_and_weak() {
-    // erl_binary.h: the destructor runs once when the last count is released; a weak
-    // reference (erts_refc_inc_unless(.., 0, ..)) cannot revive the binary afterwards.
+fn magic_binary_block_refc_destructor_and_table() {
+    // erl_binary.h: the destructor runs once when the last count is released.
     use arinsal_term::MagicBin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1256,9 +1255,7 @@ fn magic_binary_block_refc_destructor_and_weak() {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
-    #[repr(align(64))]
-    struct Wide(u8);
-    arinsal_term::magic_payload!(Counted => destroy_counted, Wide => destroy_wide);
+    arinsal_term::magic_payload!(Counted => destroy_counted);
     let drops = Arc::new(AtomicUsize::new(0));
     let bin = MagicBin::new(Counted(drops.clone()));
     let copy = bin.clone();
@@ -1266,18 +1263,11 @@ fn magic_binary_block_refc_destructor_and_weak() {
     assert!(bin.downcast_ref::<Counted>().is_some());
     assert!(bin.downcast_ref::<TestU32>().is_none());
     assert!(bin.downcast_ref::<TestUnit>().is_none());
-    let weak = MagicBin::downgrade(&bin);
     drop(bin);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
-    assert!(weak.upgrade().is_some());
+    assert_eq!(copy.refc(), 1);
     drop(copy);
     assert_eq!(drops.load(Ordering::SeqCst), 1);
-    assert!(weak.upgrade().is_none());
-    drop(weak);
-    let wide = MagicBin::new(Wide(7));
-    let payload = wide.downcast_ref::<Wide>().unwrap();
-    assert_eq!(std::ptr::from_ref(payload) as usize % 64, 0);
-    assert_eq!(payload.0, 7);
     // magic_ref_table: a saved binary is found by its numbers until it is freed.
     let saved = MagicBin::new(TestU32(1));
     let id = saved.id();

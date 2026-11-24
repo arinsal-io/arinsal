@@ -35,6 +35,7 @@ dependencies = [
 name = "arinsal-args"
 version = "0.0.1"
 dependencies = [
+ "arinsal-alloc",
  "arinsal-difftest",
  "arinsal-etf",
  "similar-asserts",

@@ -151,48 +151,48 @@ fn bif_timer(
         }
         None => false,
     };
-    // parse_timeout_pos: a small integer, not negative unless absolute.
     let time = time
         .as_small()
+        .or_else(|| crate::natives::raw::integer(time)?.to_i64())
         .ok_or_else(|| badarg_cause(function, arity, "time"))?;
-    let ms = if absolute {
-        let now = arinsal_sched::erl_time_sup::monotonic_time_milliseconds();
-        (i128::from(time) - now).clamp(0, i128::from(u64::MAX)) as u64
-    } else {
-        u64::try_from(time).map_err(|_| badarg_cause(function, arity, "time"))?
-    };
-    // setup_bif_timer: `is_not_internal_pid(rcvr) && is_not_atom(rcvr)`.
-    let pid = Pid::from_term(receiver);
-    let name = match pid {
-        Some(_) => None,
-        None => Some(receiver.as_atom().ok_or_else(badarg)?),
-    };
-    let runtime = process.runtime.ok_or_else(badarg)?;
-    // erts_sched_make_ref_in_buffer(esdp, hp): the reference names the caller's scheduler.
-    let id = process.next_ref();
-    let reference = reference(process, id);
-    // The timeout tuple is the timer's queued message, so expiry enqueues it as it is.
-    let message = if wrap {
-        process.tuple(&[Term::atom(atoms::TIMEOUT), reference, message])?
-    } else {
-        message
-    };
-    let message = Message::copy_from_timer(message, id, process.heap.alloc_ix())?;
-    // setup_bif_timer receives c_p and esdp directly; it creates the timer before looking up
-    // and linking its receiver, as erl_hl_timer.c does.
-    let started = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
-        arinsal_sched::RunCtx::with_current(esdp, |ctx| match (pid, name) {
-            (Some(pid), _) => ctx.schedule_timer(pid, ms, message, false),
-            (None, Some(name)) => ctx.schedule_resolved_timer(ms, message, false, move || {
-                runtime.reg.whereis_proc(name)
-            }),
-            (None, None) => unreachable!("receiver is a pid or an atom"),
+    arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+        let probe = process.signal_probe().copied().ok_or_else(no_scheduler)?;
+        esdp.with_c_p(&probe, process, |process, ctx| {
+            let deadline = ctx
+                .parse_bif_timer_timeout(time, absolute)
+                .ok_or_else(|| badarg_cause(function, arity, "time"))?;
+            let pid = Pid::from_term(receiver);
+            let name = match pid {
+                Some(_) => None,
+                None => Some(receiver.as_atom().ok_or_else(badarg)?),
+            };
+            let runtime = process.runtime.ok_or_else(badarg)?;
+            // erts_sched_make_ref_in_buffer(esdp, hp): the reference names the caller's scheduler.
+            let ref_words = esdp.erts_sched_make_ref_in_array();
+            let reference = Term::local_ref(
+                &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
+                ref_words,
+            );
+            let id = arinsal_sched::unique::ordinary_ref_key(ref_words);
+            // The timeout tuple is the timer's queued message, so expiry enqueues it as it is.
+            let message = if wrap {
+                raw::copy_timeout_tuple(reference, message)?
+            } else {
+                Message::copy_from_timer(message)?
+            };
+            match (pid, name) {
+                (Some(pid), _) => ctx.schedule_timer(pid, deadline, message, false, id),
+                (None, Some(name)) => {
+                    ctx.schedule_resolved_timer(deadline, message, false, id, move || {
+                        runtime.reg.whereis_proc(name)
+                    })
+                }
+                (None, None) => unreachable!("receiver is a pid or an atom"),
+            };
+            Ok(reference)
         })
     })
-    .flatten()
-    .ok_or_else(no_scheduler)?;
-    started.map_err(|error| VmError::Unsupported(format!("timer: {error}")))?;
-    Ok(reference)
+    .ok_or_else(no_scheduler)?
 }
 
 /// A process runs on a normal scheduler, whose data it reaches; any other thread has none.
@@ -221,10 +221,12 @@ fn access_bif_timer(
     };
     // access_sched_local_btm on the own wheel, else try_access_sched_remote_btm through the
     // caller's own tree; only a timer neither reaches is a request to its scheduler.
-    let local = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
-        arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.try_access_bif_timer(key, cancel))
+    let local = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+        let probe = process.signal_probe().copied()?;
+        esdp.with_c_p(&probe, process, |_, ctx| {
+            ctx.try_access_bif_timer(key, cancel)
+        })
     })
-    .flatten()
     .flatten();
     if let Some(remaining) = local {
         if asynchronous && info {

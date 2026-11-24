@@ -169,8 +169,9 @@ pub(crate) fn unload_types(owner: &Arc<ResourceOwner>) {
     drop(removed);
 }
 
-/// Alignment of a resource's user data (`ErtsResource.data`).
-pub(crate) const DATA_ALIGN: usize = 16;
+/// Alignment of a resource's user data (`ErtsResource.data`): the allocator payload alignment, as
+/// erts places it at a fixed offset in the unaligned magic data.
+pub(crate) const DATA_ALIGN: usize = 8;
 
 /// `ErtsResource`: the head of a resource's magic binary data. The user data follows it in the
 /// same block (the trailing bytes of the magic binary), so `obj` pointers handed to C map back
@@ -752,12 +753,12 @@ mod orig_size_tests {
         assert_eq!(enif_sizeof_resource(data), 13);
         let reference = enif_make_resource(&mut env, data);
         let bin = reference.magic_owner().unwrap();
-        let weak = MagicBin::downgrade(&bin);
         let monitor = crate::res_monitor::resource_monitor(&bin, Term::pid(1, 0).unwrap(), 1);
         enif_release_resource(data);
         drop(bin);
         drop(env);
-        assert!(weak.upgrade().is_none());
+        // The last count is gone; the monitor keeps the block allocated for its destructor.
+        assert!(monitor.resource_ref().is_none());
         arinsal_difftest::wait_for_nif_test_aux_work();
         assert_eq!(callback.try_recv(), Err(mpsc::TryRecvError::Empty));
         monitor.demonitored();

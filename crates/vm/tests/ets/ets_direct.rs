@@ -7,7 +7,7 @@ const SOURCE: &str = r#"
 -export([compressed_roundtrip/0, access_and_deleted/0, concurrent_inserts/0, native_loop/0,
          tail_delete/0, tail_delete_in_fun/0, catree_update_counter/0,
          insert_list_trap_cursor/0, overwrite_memory/0, overwrite_binary_refc/0,
-         overwrite_readers/0]).
+         overwrite_readers/0, delete_race_badarg/0, named_rename_race/0]).
 
 sample_terms() ->
     [{"abc", abc, 42, -7, 1.5, <<1,2,3>>, [a|b], {nested, {deep, [1,2,3]}}},
@@ -56,6 +56,80 @@ access_and_deleted() ->
            c(fun() -> ets:insert(Prot, [{k, 9}, bad]) end), c(fun() -> ets:lookup(Prot, k) end),
            c(fun() -> ets:insert(not_a_table, {a}) end), c(fun() -> ets:lookup(12345, k) end)],
     {Remote, After, Bad}.
+
+delete_race_badarg() ->
+    Parent = self(),
+    Owner = spawn_link(fun() ->
+        T = ets:new(t, [public, set]),
+        true = ets:insert(T, [{K, K} || K <- lists:seq(1, 2000)]),
+        Parent ! {table_ready, self(), T},
+        receive go ->
+            true = ets:delete(T),
+            Parent ! {deleted, self()}
+        end
+    end),
+    T = receive {table_ready, Owner, Table} -> Table end,
+    Workers = [spawn_link(fun() ->
+                   Parent ! {worker_ready, self()},
+                   receive go -> race_table_ops(T, 500) end,
+                   receive {check, Ref} -> Parent ! {checked, Ref, self(), stale_table_ops(T)} end
+               end) || _ <- [1, 2]],
+    [receive {worker_ready, Worker} -> ok end || Worker <- Workers],
+    [Worker ! go || Worker <- Workers],
+    Owner ! go,
+    receive {deleted, Owner} -> ok end,
+    Ref = make_ref(),
+    [Worker ! {check, Ref} || Worker <- Workers],
+    Checks = [receive {checked, Ref, Worker, Result} -> Result end || Worker <- Workers],
+    {true, Checks}.
+
+race_table_ops(_T, 0) -> ok;
+race_table_ops(T, N) ->
+    Key = N rem 20 + 1,
+    _ = c(fun() -> ets:lookup(T, Key) end),
+    _ = c(fun() -> ets:insert(T, {Key, N}) end),
+    _ = c(fun() -> ets:update_counter(T, Key, 1, {Key, 0}) end),
+    _ = c(fun() -> ets:delete(T, Key) end),
+    race_table_ops(T, N - 1).
+
+stale_table_ops(T) ->
+    [c(fun() -> ets:lookup(T, 1) end),
+     c(fun() -> ets:insert(T, {1, 1}) end),
+     c(fun() -> ets:update_counter(T, 1, 1, {1, 0}) end),
+     c(fun() -> ets:delete(T, 1) end),
+     c(fun() -> ets:delete(T) end)].
+
+named_rename_race() ->
+    Parent = self(),
+    Readers = [spawn_link(fun() -> named_reader(Parent) end) || _ <- [1, 2]],
+    [receive {ready, Reader} -> ok end || Reader <- Readers],
+    lists:foreach(fun(_) ->
+        named_before = ets:new(named_before, [named_table, public]),
+        true = ets:insert(named_before, {key, before_rename}),
+        named_after = ets:rename(named_before, named_after),
+        true = ets:insert(named_after, {key, after_rename}),
+        true = ets:delete(named_after)
+    end, lists:seq(1, 500)),
+    [Reader ! stop || Reader <- Readers],
+    [receive {done, Reader} -> ok end || Reader <- Readers],
+    {ets:whereis(named_before), ets:whereis(named_after)}.
+
+named_reader(Parent) ->
+    Parent ! {ready, self()},
+    named_reader_loop(Parent).
+
+named_reader_loop(Parent) ->
+    receive stop ->
+        Parent ! {done, self()}
+    after 0 ->
+        try ets:lookup(named_before, key) of
+            [] -> ok;
+            [{key, before_rename}] -> ok
+        catch
+            error:badarg -> ok
+        end,
+        named_reader_loop(Parent)
+    end.
 
 c(F) ->
     try F() of V -> {ok, V}
@@ -227,6 +301,16 @@ fn compressed_objects_round_trip_like_otp_29() {
 #[test]
 fn access_checks_and_deleted_tables_match_otp_29() {
     assert_same("access_and_deleted");
+}
+
+#[test]
+fn stale_tid_operations_racing_with_delete_match_otp_29() {
+    assert_same("delete_race_badarg");
+}
+
+#[test]
+fn named_table_lookup_racing_with_rename_and_delete_matches_otp_29() {
+    assert_same_with_default_schedulers("named_rename_race");
 }
 
 #[test]

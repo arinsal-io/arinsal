@@ -195,18 +195,12 @@ pub(super) fn kqueue_wait(
     events: &mut Vec<kqueue::Event>,
     timeout: Option<&Timespec>,
 ) -> io::Result<()> {
-    loop {
-        // SAFETY: kqueue removes filters when the registered descriptor closes; no Rust
-        // reference is stored in the queue (`udata` is an integer event mask). `spare_capacity`
-        // provides writable event slots for the kernel results.
-        match unsafe {
-            kqueue::kevent_timespec(queue.as_fd(), &[], spare_capacity(events), timeout)
-        } {
-            Ok(_) => return Ok(()),
-            Err(KqueueErrno::INTR) => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
+    // SAFETY: kqueue removes filters when the registered descriptor closes; no Rust
+    // reference is stored in the queue (`udata` is an integer event mask). `spare_capacity`
+    // provides writable event slots for the kernel results.
+    unsafe { kqueue::kevent_timespec(queue.as_fd(), &[], spare_capacity(events), timeout) }
+        .map(|_| ())
+        .map_err(Into::into)
 }
 
 // Port of the kevent syscall steps in erts/emulator/sys/common/erl_poll.c
@@ -291,6 +285,14 @@ pub(super) struct ErtsPollSetUpdateRequestsBlock {
 // erts/emulator/sys/common/erl_poll.c, OTP-29.1.1.
 #[repr(C)]
 pub(super) struct ErtsPollSetFlbk {
+    pub locked: UnsafeCell<PollSetLocked>,
+    pub wakeup_state: AtomicI32,
+    pub wake_fds: [i32; 2],
+}
+
+/// The prefix of the fallback pollset protected by its pthread mutex.
+#[repr(C)]
+pub(super) struct PollSetLocked {
     pub id: i32,
     pub internal_fd_limit: i32,
     pub no_of_user_fds: AtomicI64,
@@ -305,18 +307,16 @@ pub(super) struct ErtsPollSetFlbk {
     pub have_update_requests: AtomicI32,
     pub mtx: libc::pthread_mutex_t,
     pub timeout_time: i64,
-    pub wakeup_state: AtomicI32,
-    pub wake_fds: [i32; 2],
 }
 
 /// Owner of the C-layout pollset and of the arrays `poll_fds` / `fds_status` point into.
 pub(super) struct FallbackSet {
-    pub ps: UnsafeCell<ErtsPollSetFlbk>,
+    pub ps: ErtsPollSetFlbk,
     pub poll_fds: UnsafeCell<Vec<libc::pollfd>>,
     pub fds_status: UnsafeCell<Vec<ErtsFdStatus>>,
 }
 
-// SAFETY: every field is accessed either as an atomic or under `ps.mtx`.
+// SAFETY: mutable fields are accessed atomically or under the pollset mutex.
 unsafe impl Send for FallbackSet {}
 // SAFETY: the pthread mutex serializes mutation of the vectors and pollset pointers.
 unsafe impl Sync for FallbackSet {}
@@ -324,40 +324,58 @@ unsafe impl Sync for FallbackSet {}
 impl FallbackSet {
     pub(super) fn new() -> Box<Self> {
         let set = Box::new(Self {
-            ps: UnsafeCell::new(ErtsPollSetFlbk {
-                id: -1,
-                internal_fd_limit: 0,
-                no_of_user_fds: AtomicI64::new(0),
-                next_poll_fds_ix: 0,
-                no_poll_fds: 0,
-                poll_fds_len: 0,
-                poll_fds: ptr::null_mut(),
-                fds_status: ptr::null_mut(),
-                fds_status_len: 0,
-                update_requests: ErtsPollSetUpdateRequestsBlock {
-                    next: ptr::null_mut(),
-                    len: 0,
-                    fds: [0; ERTS_POLLSET_UPDATE_REQ_BLOCK_SIZE],
-                },
-                curr_upd_req_block: ptr::null_mut(),
-                have_update_requests: AtomicI32::new(0),
-                // SAFETY: storage for `pthread_mutex_init`; not used until `mutex_init` below.
-                mtx: unsafe { std::mem::zeroed() },
-                timeout_time: 0,
+            ps: ErtsPollSetFlbk {
+                locked: UnsafeCell::new(PollSetLocked {
+                    id: -1,
+                    internal_fd_limit: 0,
+                    no_of_user_fds: AtomicI64::new(0),
+                    next_poll_fds_ix: 0,
+                    no_poll_fds: 0,
+                    poll_fds_len: 0,
+                    poll_fds: ptr::null_mut(),
+                    fds_status: ptr::null_mut(),
+                    fds_status_len: 0,
+                    update_requests: ErtsPollSetUpdateRequestsBlock {
+                        next: ptr::null_mut(),
+                        len: 0,
+                        fds: [0; ERTS_POLLSET_UPDATE_REQ_BLOCK_SIZE],
+                    },
+                    curr_upd_req_block: ptr::null_mut(),
+                    have_update_requests: AtomicI32::new(0),
+                    // SAFETY: storage for `pthread_mutex_init`; initialized below.
+                    mtx: unsafe { std::mem::zeroed() },
+                    timeout_time: 0,
+                }),
                 wakeup_state: AtomicI32::new(0),
                 wake_fds: [-1, -1],
-            }),
+            },
             poll_fds: UnsafeCell::new(Vec::new()),
             fds_status: UnsafeCell::new(Vec::new()),
         });
         // SAFETY: unique owner; mutex and self-pointer are written before the set is shared.
         unsafe {
-            let ps = &mut *set.ps.get();
+            let ps = &mut *set.ps.locked.get();
             ps.curr_upd_req_block = ptr::addr_of_mut!(ps.update_requests);
             mutex_init(&mut ps.mtx);
         }
         set
     }
+}
+
+pub(super) fn lock(set: &FallbackSet) {
+    // SAFETY: the mutex was initialized in FallbackSet::new and outlives the set.
+    mutex_lock(unsafe { ptr::addr_of_mut!((*set.ps.locked.get()).mtx) });
+}
+
+pub(super) fn unlock(set: &FallbackSet) {
+    // SAFETY: the calling thread holds the pollset mutex.
+    mutex_unlock(unsafe { ptr::addr_of_mut!((*set.ps.locked.get()).mtx) });
+}
+
+#[allow(clippy::mut_from_ref)]
+pub(super) fn locked(set: &FallbackSet) -> &mut PollSetLocked {
+    // SAFETY: the caller holds the mutex, or is initializing the unpublished pollset.
+    unsafe { &mut *set.ps.locked.get() }
 }
 
 pub(super) fn mutex_init(mtx: &mut libc::pthread_mutex_t) {
@@ -387,19 +405,13 @@ pub(super) fn poll(fds: *mut libc::pollfd, nfds: libc::nfds_t, timeout: i32) -> 
 pub(super) fn wake_write(fd: RawFd) {
     // SAFETY: `fd` is the write end of the fallback wakeup pipe.
     let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    let _ = rustix::io::write(borrowed, &[1]);
+    super::write_wakeup(borrowed).expect("write to fallback wakeup pipe");
 }
 
-pub(super) fn drain_wakeup(fd: RawFd) {
-    let mut buf = [0u8; 32];
-    loop {
-        // SAFETY: `fd` is the non-blocking read end of the fallback wakeup pipe.
-        let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-        match rustix::io::read(borrowed, &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-    }
+pub(super) fn drain_wakeup(fd: RawFd, wakeup_state: &AtomicI32) {
+    // SAFETY: `fd` is the non-blocking read end of the fallback wakeup pipe.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    super::cleanup_wakeup_pipe(borrowed, wakeup_state).expect("drain fallback wakeup pipe");
 }
 
 pub(super) fn set_nonblocking(fd: RawFd) -> io::Result<()> {

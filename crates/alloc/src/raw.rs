@@ -454,6 +454,16 @@ impl WordView {
     }
 }
 
+/// `offsetof(ErtsBinary, driver.binary)`: where the `ErlDrvBinary` (`orig_size`, `orig_bytes`)
+/// of a driver `Binary` starts, from its header, so that it overlaps `Binary.orig_size`.
+// Port of erts/emulator/beam/erl_binary.h (Binary2ErlDrvBinary, ErlDrvBinary2Binary), OTP-29.1.1.
+pub const DRIVER_BINARY_OFFSET: usize = 3 * WORD_BYTES;
+
+/// `ErlDrvBinary2Binary`: the `Binary` header of a pointer to its `ErlDrvBinary`.
+pub fn header_of_driver_binary(driver_binary: *const u8) -> *const u64 {
+    driver_binary.wrapping_sub(DRIVER_BINARY_OFFSET).cast()
+}
+
 /// Borrowed view of an erts `Binary` allocation.
 #[derive(Clone, Copy)]
 pub struct BinaryView<'a> {
@@ -466,9 +476,10 @@ impl<'a> BinaryView<'a> {
     /// Rebuild a view from a live `Binary` header address.
     ///
     /// # Safety
-    /// `header` must point at a live, word-aligned `BinaryBlock` header that remains valid for
-    /// `'a`; the four allocator metadata words immediately precede it, and `words` must cover the
-    /// header and its payload.
+    /// `header` must point at a live, word-aligned `BinaryBlock` header (the allocator payload
+    /// address of an ordinary or driver `Binary`) that remains valid for `'a`, and `words` must
+    /// cover the header and its payload. A magic binary is not an ordinary view: its header has
+    /// `BIN_FLAG_MAGIC` set and no payload bytes of its own.
     pub unsafe fn from_header(header: *const u64, words: usize) -> Self {
         Self {
             ptr: header as usize,
@@ -480,6 +491,14 @@ impl<'a> BinaryView<'a> {
     /// Binary header address stored in a heap `BinRef`.
     pub fn header_ptr(&self) -> *const u64 {
         self.ptr as *const u64
+    }
+
+    /// `Binary2ErlDrvBinary`: the address of the `ErlDrvBinary` inside this Binary, which the
+    /// driver ABI passes around and which reaches the same `orig_size` and bytes.
+    pub fn driver_binary_ptr(&self) -> *const u8 {
+        self.header_ptr()
+            .cast::<u8>()
+            .wrapping_add(DRIVER_BINARY_OFFSET)
     }
 
     /// Number of words from the binary header through its payload allocation.
@@ -522,14 +541,25 @@ impl<'a> BinaryView<'a> {
         self.flags().is_some_and(|current| current & flags == flags)
     }
 
-    /// Clear binary flags atomically.
+    /// Clear binary flags with a plain read-modify-write, as `refc_binary->intern.flags = 0`.
+    ///
+    /// Only the owner of the writable Binary edits `WRITABLE`/`ACTIVE_WRITER`, so erts takes no
+    /// lock-prefixed RMW here.
+    // Port of erts/emulator/beam/erl_bits.c:2066 (`erts_pin_writable_binary`), OTP-29.1.1.
     pub fn clear_flags(&self, flags: u64) -> bool {
-        self.fetch_and(0, !flags, Ordering::Relaxed).is_some()
+        match self.load(0, Ordering::Relaxed) {
+            Some(current) => self.store(0, current & !flags, Ordering::Relaxed),
+            None => false,
+        }
     }
 
-    /// Set binary flags atomically.
+    /// Set binary flags with a plain read-modify-write, as `binp->intern.flags |= ...`.
+    // Port of erts/emulator/beam/erl_bits.c:1813 (`erts_bs_append_checked`), OTP-29.1.1.
     pub fn set_flags(&self, flags: u64) -> bool {
-        self.fetch_or(0, flags, Ordering::Relaxed).is_some()
+        match self.load(0, Ordering::Relaxed) {
+            Some(current) => self.store(0, current | flags, Ordering::Relaxed),
+            None => false,
+        }
     }
 
     /// Replace the apparent binary size.

@@ -189,8 +189,8 @@ impl arinsal_sched::SchedPoll for FlbkPollHook {
     }
 
     // Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io_interrupt), OTP-29.1.1.
-    fn interrupt(&self) {
-        crate::erl_poll::erts_poll_interrupt_flbk();
+    fn interrupt(&self, set: bool) {
+        crate::erl_poll::erts_poll_interrupt_flbk(set);
     }
 }
 
@@ -284,8 +284,21 @@ impl arinsal_sched::SchedPoll for SchedPollHook {
     fn poll(&self, timeout: Option<Duration>) {
         let mut buffers = self.psi.buffers.lock().unwrap();
         let PollThreadBuffers { wait, events } = &mut *buffers;
-        if erts_poll_wait(&self.psi.pollset, wait, timeout, events).is_err() {
-            return;
+        let deadline = timeout
+            .filter(|duration| !duration.is_zero())
+            .and_then(|duration| std::time::Instant::now().checked_add(duration));
+        let mut remaining = timeout;
+        // erts_check_io restarts EAGAIN against the same absolute deadline.
+        loop {
+            match erts_poll_wait(&self.psi.pollset, wait, remaining, events) {
+                Ok(()) => break,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if let Some(end) = deadline {
+                        remaining = Some(end.saturating_duration_since(std::time::Instant::now()));
+                    }
+                }
+                Err(_) => return,
+            }
         }
         for event in events.drain(..) {
             if let Some(fd) = event.fd {
@@ -294,8 +307,9 @@ impl arinsal_sched::SchedPoll for SchedPollHook {
         }
     }
 
-    fn interrupt(&self) {
-        let _ = erts_poll_interrupt(&self.psi.pollset);
+    // Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io_interrupt), OTP-29.1.1.
+    fn interrupt(&self, set: bool) {
+        let _ = erts_poll_interrupt(&self.psi.pollset, set);
     }
 }
 
@@ -452,7 +466,10 @@ fn poll_loop(
         set_poll_state(PollState::Sleep);
         let PollThreadBuffers { wait, events } = &mut *buffers;
         if let Err(error) = erts_poll_wait(&psi.pollset, wait, None, events) {
-            if error.kind() == io::ErrorKind::Interrupted {
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) {
                 arinsal_sched::erts_msacc_set_state(arinsal_sched::MsaccState::Other);
                 continue;
             }
@@ -552,7 +569,7 @@ fn check_event(states: &FdStateTable, fd: RawFd, event: ErtsPollEvent, from: Pol
             fd,
             ErtsPollOp::Del,
             ERTS_POLL_EV_NONE,
-            true,
+            false,
         );
         if let Some(sched_pollset) = &poller.sched_pollset {
             let _ = erts_poll_control(sched_pollset, fd, ErtsPollOp::Del, ERTS_POLL_EV_NONE, false);
@@ -686,7 +703,7 @@ fn watch_interests(watches: &[Watch]) -> InterestSet {
 fn poll_control(kind: PollSetKind, fd: RawFd, op: ErtsPollOp, events: u32) -> io::Result<()> {
     let poller = check_io();
     let result = match kind {
-        PollSetKind::Main => erts_poll_control(poller.get_pollset(fd), fd, op, events, true),
+        PollSetKind::Main => erts_poll_control(poller.get_pollset(fd), fd, op, events, false),
         PollSetKind::Scheduler => erts_poll_control(
             poller
                 .sched_pollset
