@@ -52,7 +52,9 @@ pub(crate) enum ErtsPollOp {
 pub(crate) struct ErtsPollEvent {
     pub fd: Option<RawFd>,
     pub events: u32,
+    #[cfg(test)]
     pub closed: bool,
+    #[cfg(test)]
     pub error: bool,
 }
 
@@ -283,7 +285,9 @@ pub(crate) fn erts_poll_wait(
                 results.push(ErtsPollEvent {
                     fd: None,
                     events: ERTS_POLL_EV_NONE,
+                    #[cfg(test)]
                     closed: false,
+                    #[cfg(test)]
                     error: false,
                 });
                 continue;
@@ -308,7 +312,9 @@ pub(crate) fn erts_poll_wait(
             results.push(ErtsPollEvent {
                 fd: Some(fd),
                 events: flags,
+                #[cfg(test)]
                 closed,
+                #[cfg(test)]
                 error,
             });
         }
@@ -337,17 +343,22 @@ pub(crate) fn erts_poll_wait(
                     results.push(ErtsPollEvent {
                         fd: None,
                         events: ERTS_POLL_EV_NONE,
+                        #[cfg(test)]
                         closed: false,
+                        #[cfg(test)]
                         error: false,
                     });
                     continue;
                 }
             }
+            #[cfg(test)]
             let event_flags = event.flags();
             results.push(ErtsPollEvent {
                 fd: Some(fd),
                 events: event.udata() as usize as u32,
+                #[cfg(test)]
                 closed: event_flags.contains(kqueue::EventFlags::EOF),
+                #[cfg(test)]
                 error: event_flags.contains(kqueue::EventFlags::ERROR),
             });
         }

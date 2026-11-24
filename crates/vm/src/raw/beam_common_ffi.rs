@@ -3,6 +3,15 @@
 // OTP-29.1.1.
 
 use arinsal_beamasm::ProcessHeader;
+use arinsal_term::Term;
+
+/// The live process whose first field is the header passed by generated code.
+// Port of erts/emulator/beam/beam_common.c (`handle_error` receives `Process *`), OTP-29.1.1.
+pub(crate) fn process_mut<'a>(header: *mut ProcessHeader) -> &'a mut crate::Process {
+    // SAFETY: the generated exception ABI passes the active process; `Process.heap.abi` is its
+    // first repr(C) field, so the header and process addresses are identical.
+    unsafe { &mut *header.cast::<crate::Process>() }
+}
 
 /// Scans the RA-layout Erlang stack from `E` to `STACK_START(p)` and returns the first
 /// continuation address outside a trace frame.
@@ -142,6 +151,29 @@ pub(crate) fn write_word(output: *mut u64, value: u64) -> bool {
     // SAFETY: the runtime symbol's C ABI contract supplies one writable Eterm output slot.
     unsafe { output.write(value) };
     true
+}
+
+/// Copies the saved NIF arguments into the live X-register array.
+// Port of erts/emulator/beam/erl_nfunc_sched.h (`erts_nfunc_restore_error`), OTP-29.1.1.
+pub(crate) fn copy_terms_to_registers(registers: *mut u64, values: &[Term]) {
+    // SAFETY: `reg` is the active scheduler X-register array passed to handle_error; NIF argv is
+    // a separate live wrapper buffer and the error restore copies exactly `argc` Eterms.
+    unsafe {
+        std::ptr::copy_nonoverlapping(values.as_ptr(), registers.cast::<Term>(), values.len())
+    }
+}
+
+/// Installs the exception result expected by the generated catch handler.
+// Port of erts/emulator/beam/beam_common.c:541-544 (`handle_error`), OTP-29.1.1.
+pub(crate) fn write_error_registers(registers: *mut u64, reason: Term, trace: Term, class: Term) {
+    // SAFETY: the native exception ABI passes a live X-register array with at least X0..X3.
+    unsafe {
+        let registers = registers.cast::<Term>();
+        registers.write(Term::NON_VALUE);
+        registers.add(1).write(reason);
+        registers.add(2).write(trace);
+        registers.add(3).write(class);
+    }
 }
 
 /// Gives a runtime root range to a closure while keeping its raw-pointer borrow local.

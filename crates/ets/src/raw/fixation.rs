@@ -188,6 +188,11 @@ unsafe impl Send for FixingProcs {}
 unsafe impl Sync for FixingProcs {}
 
 impl FixingProcs {
+    /// Whether no process owns a fixation node.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.root.is_null()
+    }
+
     pub(crate) const fn new() -> Self {
         Self {
             root: std::ptr::null_mut(),
@@ -195,11 +200,16 @@ impl FixingProcs {
     }
 
     /// Increment the process's fixation, inserting its `DbFixation` on first use.
-    pub(crate) fn fix(&mut self, pid: Term, table: &MagicWeak, process: &mut ProcessFixations) {
+    pub(crate) fn fix(
+        &mut self,
+        pid: Term,
+        table: &MagicWeak,
+        process: &mut ProcessFixations,
+    ) -> bool {
         if let Some(node) = self.lookup(pid) {
             // SAFETY: the tree root and node links are protected by the table lock.
             unsafe { (*node).count += 1 };
-            return;
+            return false;
         }
         let node = Box::into_raw(Box::new(DbFixation {
             pid,
@@ -216,22 +226,22 @@ impl FixingProcs {
         }));
         self.insert_node(node);
         process.insert(node);
+        true
     }
 
     /// Decrement one fixation and unlink the process node when its count reaches zero.
-    pub(crate) fn unfix(&mut self, pid: Term, process: &mut ProcessFixations) -> bool {
-        let Some(node) = self.lookup(pid) else {
-            return false;
-        };
+    pub(crate) fn unfix(&mut self, pid: Term, process: &mut ProcessFixations) -> Option<bool> {
+        let node = self.lookup(pid)?;
         // SAFETY: the table lock protects the tree and the process main lock protects its list.
         unsafe {
             (*node).count -= 1;
             if (*node).count == 0 {
                 self.delete_node(node);
                 process.remove_node(node);
+                return Some(true);
             }
         }
-        true
+        Some(false)
     }
 
     /// Drop every table-side node while leaving zero-count nodes for their process cleanup.
@@ -306,19 +316,6 @@ impl FixingProcs {
             }
         }
         rows
-    }
-
-    /// Count the live `DbFixation` nodes without allocating a snapshot.
-    pub(crate) fn len(&self) -> usize {
-        fn count(node: *mut DbFixation) -> usize {
-            if node.is_null() {
-                return 0;
-            }
-            // SAFETY: callers hold the owning table lock while the tree links are read.
-            let (left, right) = unsafe { ((*node).left, (*node).right) };
-            1 + count(left) + count(right)
-        }
-        count(self.root)
     }
 
     fn insert_node(&mut self, node: *mut DbFixation) {

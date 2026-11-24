@@ -134,6 +134,11 @@ impl SessionPointer {
         unsafe { self.ptr.as_ref().key() }
     }
 
+    pub(crate) fn weak_id(&self) -> i64 {
+        // SAFETY: Callers inspect stored links under their tracee lock or use an owning snapshot.
+        unsafe { self.ptr.as_ref().weak_id }
+    }
+
     pub(crate) fn is_alive(&self) -> bool {
         // SAFETY: Callers inspect stored links under their tracee lock or use an owning snapshot.
         unsafe { self.ptr.as_ref().state.load(Ordering::Acquire) == super::TRACE_SESSION_ALIVE }

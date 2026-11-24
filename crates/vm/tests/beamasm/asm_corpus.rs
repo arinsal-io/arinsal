@@ -1,5 +1,8 @@
 use arinsal_beam::BeamFile;
-use arinsal_beamasm::{ProcessHeader, raise_frag::RaiseFragments, yield_frag::YieldFragments};
+use arinsal_beamasm::{
+    ProcessHeader,
+    beam_asm_global::{BeamGlobalAssembler, ProcessOffsets},
+};
 use arinsal_beamjit::{ModuleEnv, compile_module_with_env};
 use arinsal_term::{FunEntry, Term, TermBuilder, VecHeap, from_owned, global_atoms};
 use std::cell::RefCell;
@@ -7,8 +10,28 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-static YIELD_FRAGMENTS: OnceLock<YieldFragments> = OnceLock::new();
-static RAISE_FRAGMENTS: OnceLock<RaiseFragments> = OnceLock::new();
+static GLOBAL_ASSEMBLER: OnceLock<BeamGlobalAssembler> = OnceLock::new();
+
+extern "C" fn unused_receive_helper(
+    _: *mut ProcessHeader,
+    _: i32,
+    _: i32,
+    _: *mut u64,
+    _: *mut i32,
+) -> i32 {
+    unreachable!("no case loops a mailbox")
+}
+
+extern "C" fn unused_decode_dist(
+    _: *mut ProcessHeader,
+    _: *mut arinsal_beamasm::ErtsMessage,
+) -> *mut arinsal_beamasm::ErtsMessage {
+    unreachable!("no case loops a mailbox")
+}
+
+extern "C" fn unused_wait(_: *mut ProcessHeader, _: usize) {
+    unreachable!("no case waits")
+}
 
 #[cfg(feature = "bench-alloc-count")]
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
@@ -70,12 +93,12 @@ extern "C" fn raw_raise_for_compile(
 extern "C" fn raise_class_for_compile(_: *mut ProcessHeader, _: u64) {}
 
 impl ModuleEnv for CorpusEnv {
-    fn yield_fragments(&self) -> arinsal_beamasm::yield_frag::YieldEntries {
-        yield_fragments().entries()
+    fn yield_fragments(&self) -> arinsal_beamasm::beam_asm_global::YieldEntries {
+        global_assembler().yield_entries()
     }
 
     fn raise_fragments(&self) -> (usize, usize, usize) {
-        let fragments = raise_fragments();
+        let fragments = global_assembler();
         (
             fragments.raise_shared(),
             fragments.raise_exception_shared(),
@@ -83,8 +106,17 @@ impl ModuleEnv for CorpusEnv {
         )
     }
 
+    fn map_error_fragments(&self) -> Option<(usize, usize, usize)> {
+        let fragments = global_assembler();
+        Some((
+            fragments.map_get_badmap(),
+            fragments.map_get_badkey(),
+            fragments.map_size_error(),
+        ))
+    }
+
     fn bif_fragments(&self) -> arinsal_beamasm::raise_frag::BifFragments {
-        raise_fragments().bif_fragments()
+        global_assembler().bif_fragments()
     }
 
     fn integer_literal(&self, _value: i64) -> Result<i64, String> {
@@ -223,11 +255,14 @@ impl ModuleEnv for CorpusEnv {
         // Compiled, never run.
         0x0E00
     }
-    fn bif_mfa_function(&self, _module: &str, _function: &str, _arity: u8) -> Result<u64, String> {
+    fn bif_function(&self, _bif_number: i32) -> Result<u64, String> {
         Ok(0x0D00)
     }
+    fn bif_export_number(&self, _module: u32, _function: u32, _arity: u32) -> Result<i32, String> {
+        Ok(0)
+    }
     fn map_runtime(&self) -> arinsal_beamasm::map::MapRuntime {
-        map_fragments().runtime()
+        global_assembler().map_runtime()
     }
 
     fn binary_literal(&self, bytes: &[u8]) -> Result<u64, String> {
@@ -409,13 +444,6 @@ fn extended_x_fixtures_compile_with_beamasm() {
     }
 }
 
-fn map_fragments() -> &'static arinsal_beamasm::map::MapFragments {
-    // One set per process, as the runtime keeps one: the emitters ask for it per instruction.
-    static FRAGMENTS: std::sync::OnceLock<arinsal_beamasm::map::MapFragments> =
-        std::sync::OnceLock::new();
-    FRAGMENTS.get_or_init(|| arinsal_beamasm::map::MapFragments::new(0).unwrap())
-}
-
 /// Per-module BeamAsm compile time over 200 Elixir modules (`--run-ignored all`, release).
 #[test]
 #[ignore = "benchmark"]
@@ -540,22 +568,24 @@ fn beamasm_compile_time_per_module() {
 }
 
 /// The process-wide fragments (`ga`), built once as the VM builds them.
-fn yield_fragments() -> &'static YieldFragments {
-    YIELD_FRAGMENTS.get_or_init(|| {
-        YieldFragments::new(
+fn global_assembler() -> &'static BeamGlobalAssembler {
+    GLOBAL_ASSEMBLER.get_or_init(|| {
+        BeamGlobalAssembler::new(
+            ProcessOffsets {
+                state: arinsal_vm::PROCESS_STATE_OFFSET as u32,
+                sig_qs_save: arinsal_vm::PROCESS_SIGQ_SAVE_OFFSET as u32,
+                message_term: arinsal_vm::ERTS_MESSAGE_TERM_OFFSET as u32,
+                def_arg_reg5: arinsal_vm::PROCESS_DEF_ARG_REG5_OFFSET as u32,
+            },
             gc as *const () as usize,
-            arinsal_vm::PROCESS_STATE_OFFSET as u32,
-        )
-        .unwrap()
-    })
-}
-
-fn raise_fragments() -> &'static RaiseFragments {
-    RAISE_FRAGMENTS.get_or_init(|| {
-        RaiseFragments::new(
             exception as *const () as usize,
             raise_class_for_compile as *const () as usize,
-            yield_fragments().context_switch(),
+            unused_receive_helper,
+            unused_decode_dist,
+            unused_wait,
+            unused_wait,
+            Default::default(),
+            Default::default(),
         )
         .unwrap()
     })

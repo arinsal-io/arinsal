@@ -1,6 +1,8 @@
 #![cfg(target_arch = "aarch64")]
 use arinsal_term_test_symbols as _;
 
+mod common;
+
 use arinsal_beamasm::{
     ExitReason, ProcessHeader, SchedulerRegisters, enter_native,
     module::{ArgVal, BeamModuleAssembler, FinalizedModule},
@@ -34,7 +36,7 @@ fn reply_return(idle: bool) -> (u64, u64, u64) {
         ArgVal::Immediate(atom("idle")),
         ArgVal::Immediate(0),
         ArgVal::X(2),
-        map_fragments().runtime(),
+        map_fragments().map_runtime(),
     )
     .unwrap();
     let mut alternatives = [
@@ -112,8 +114,6 @@ fn reply_return_preserves_reply_and_state_for_both_idle_states() {
     assert_ne!(state, 0);
 }
 
-fn map_fragments() -> &'static arinsal_beamasm::map::MapFragments {
-    Box::leak(Box::new(
-        arinsal_beamasm::map::MapFragments::new(0).unwrap(),
-    ))
+fn map_fragments() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
+    Box::leak(Box::new(common::global_assembler(0, 0, Default::default())))
 }

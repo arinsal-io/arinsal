@@ -80,9 +80,6 @@ impl Task for Process {
                     - std::ptr::from_mut(process.native_header()).addr(),
                 crate::process::PROCESS_STATE_OFFSET
             );
-            // The NIF hub of this scheduler reads `esdp->current_process`, which erts_schedule
-            // set (erl_process.c:10180, OTP-29.1.1).
-            crate::natives::nif::bind_scheduler_hub(process);
             // Port of erts/emulator/beam/erl_process.c:10232 (`p->scheduler_data = esdp`; the
             // scheduler number process_info reports is `esdp->no`), OTP-29.1.1.
             crate::proc_create::raw::erts_psd_set_word(
@@ -130,25 +127,25 @@ impl Task for Process {
                     let _ = ctx.running_sys_to_running();
                 }
             } else {
-                let result = super::executor_run::schedule_in_running_sys(process, ctx);
+                let state = super::executor_run::schedule_in_running_sys(process, ctx);
                 let used = u32::try_from(reds.saturating_sub(process.heap.abi.fcalls)).unwrap_or(0);
                 *calls = used;
-                let outcome = match result {
-                    // Port of erts/emulator/beam/erl_process.c:10436-10440 (`if (reds !=
-                    // context_reds) { actual_reds = context_reds - reds -
-                    // esdp->virtual_reds; ... p->reds += actual_reds; }`), OTP-29.1.1: the
-                    // scheduler resets `esdp->virtual_reds` right after (schedule_in).
-                    Ok(true) => {
-                        let actual_reds = used.saturating_sub(esdp.virtual_reds());
-                        process.add_reds(u64::from(actual_reds));
-                        None
-                    }
-                    Ok(false) => Some(Ok(RunState::Yield)),
-                    Err(error) => Some(Err(error)),
-                };
-                if let Some(outcome) = outcome {
+                let sched_out = process.heap.abi.fcalls <= 0
+                    || state & arinsal_sched::psflg::DIRTY_WORK != 0
+                    || process
+                        .cold
+                        .as_ref()
+                        .is_some_and(|cold| cold.dirty_gc.is_some())
+                    || state & (arinsal_sched::psflg::ACTIVE | arinsal_sched::psflg::SUSPENDED)
+                        != arinsal_sched::psflg::ACTIVE
+                        && state & arinsal_sched::psflg::EXITING == 0;
+                if !sched_out {
+                    // Port of erts/emulator/beam/erl_process.c:10436-10440, OTP-29.1.1.
+                    let actual_reds = used.saturating_sub(esdp.virtual_reds());
+                    process.add_reds(u64::from(actual_reds));
+                } else {
                     // `goto sched_out_proc`: the schedule-in work is the slice's outcome.
-                    process.finish_run(ctx, outcome);
+                    process.finish_run(ctx, Ok(RunState::Yield));
                     return false;
                 }
             }
@@ -319,14 +316,8 @@ impl Task for Process {
                 Payload::Signal(Signal::Monitor { half }) => {
                     monitors.push((half.view().reference(), sender_pid(event_from)));
                 }
-                Payload::Signal(Signal::MonitorOpaque { reference, shared }) => {
-                    if shared
-                        .0
-                        .downcast_ref::<arinsal_nif::ResourceMonitor>()
-                        .is_none()
-                    {
-                        monitors.push((reference, sender_pid(event_from)));
-                    }
+                Payload::Signal(Signal::MonitorOpaque { shared, .. }) => {
+                    Self::take_resource_monitor(*shared).fire(pid.into());
                 }
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:7426 (erts_proc_exit_handle_signal),
                 // OTP-29.1.1: a link that reaches a process after its exit handling gets `noproc`.
@@ -375,11 +366,8 @@ impl Task for Process {
                     let arinsal_sched::LiteralAreaCopyRequest {
                         request, requester, ..
                     } = *copy;
-                    if let Ok(reply) =
-                        request.literal_copy_reply(Term::atom(arinsal_term::atoms::OK))
-                    {
-                        literal_replies.push((requester, reply));
-                    }
+                    let reply = request.literal_copy_reply(Term::atom(arinsal_term::atoms::OK));
+                    literal_replies.push((requester, reply));
                 }
                 _ => {}
             }

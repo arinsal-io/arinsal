@@ -1,6 +1,7 @@
+use super::{invoke_erts_bs_start_match_3, process_with_heap};
 use arinsal_bits::{
     MatchOps, SegFlags, SegSize, SegType, Segment, SegmentValue, append, create_bin, get_position,
-    init_writable, private_append, set_position_term, start_match,
+    init_writable, private_append, set_position_term,
 };
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{
@@ -26,10 +27,11 @@ use std::time::Instant;
 #[test]
 fn bounded_byte_reads_reuse_one_context_without_heap_words() {
     let mut heap = VecHeap::new();
+    let mut process = process_with_heap(16_384);
     let bytes = (0..4096).map(|n| n as u8).collect::<Vec<_>>();
     let source = TermBuilder::new(&mut heap).binary(&bytes).unwrap();
-    let context = start_match(source, &mut heap).unwrap().unwrap();
-    let allocated = heap.used_words();
+    let context = invoke_erts_bs_start_match_3(&mut process, source);
+    let allocated = process.heap.used_words();
     for &byte in &bytes {
         assert_eq!(
             arinsal_bits::match_uint_be(context, 8, 1, 8),
@@ -38,22 +40,23 @@ fn bounded_byte_reads_reuse_one_context_without_heap_words() {
     }
     assert!(context.ensure_exactly(0));
     assert_eq!(
-        heap.used_words(),
+        process.heap.used_words(),
         allocated,
         "byte loop allocated heap words"
     );
     assert_eq!(arinsal_bits::match_uint_be(context, 8, 1, 8), None);
-    assert_eq!(heap.used_words(), allocated);
+    assert_eq!(process.heap.used_words(), allocated);
 }
 
 #[test]
 fn bounded_byte_read_preserves_unaligned_and_failed_match_positions() {
     let mut heap = VecHeap::new();
+    let mut process = process_with_heap(16_384);
     let source = TermBuilder::new(&mut heap).binary(&[0xaa, 0xcc]).unwrap();
     let slice = TermBuilder::new(&mut heap)
         .sub_binary(source, 1, 9)
         .unwrap();
-    let context = start_match(slice, &mut heap).unwrap().unwrap();
+    let context = invoke_erts_bs_start_match_3(&mut process, slice);
     assert_eq!(arinsal_bits::match_uint_be(context, 8, 1, 8), Some(0x55));
     let position = context.position();
     assert_eq!(arinsal_bits::match_uint_be(context, 8, 1, 8), None);
@@ -96,17 +99,20 @@ fn private_append_fallback_uses_a_fragment_and_apparent_vheap_size() {
 }
 
 #[test]
-fn match_context_reuses_term_and_round_trips_absolute_positions() {
+fn raw_match_start_recreates_context_and_round_trips_absolute_positions() {
     let mut heap = VecHeap::new();
+    let mut process = process_with_heap(16_384);
     let source = TermBuilder::new(&mut heap).binary(&[10; 80]).unwrap();
     let slice = TermBuilder::new(&mut heap)
         .sub_binary(source, 16, 40)
         .unwrap();
-    let context = start_match(slice, &mut heap).unwrap().unwrap();
+    let context = invoke_erts_bs_start_match_3(&mut process, slice);
     assert!(is_match_context(context));
     let initial_position = 16 + binary_offset_adjustment(context) * 8;
     assert_eq!(context.position(), initial_position);
-    assert_eq!(start_match(context, &mut heap).unwrap().unwrap(), context);
+    let next = invoke_erts_bs_start_match_3(&mut process, context);
+    assert_ne!(next, context);
+    assert_eq!(next.position(), initial_position);
     assert!(context.skip(8));
     let position = context.position();
     let encoded = get_position(context, &mut heap).unwrap();

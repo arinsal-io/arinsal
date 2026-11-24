@@ -21,7 +21,7 @@ pub const MAGIC_BIN_DATA_OFFSET: usize = 24;
 /// Each payload type has its own named destructor, and the destructor identifies the type.
 /// `true` (erts 1) lets [`MagicBin`] free the block now; `false` (erts 0) means another owner
 /// will call `erts_bin_free` after the payload's deferred lifetime ends.
-pub type MagicDestructor = fn(&mut MagicRef) -> bool;
+pub type MagicDestructor = fn(ZeroCountMagicBin) -> bool;
 
 /// A type that can be the data of a magic binary.
 ///
@@ -83,7 +83,7 @@ macro_rules! magic_payload {
         unsafe impl $crate::MagicPayload for $ty {
             const DESTRUCTOR: $crate::MagicDestructor = {
                 #[inline(never)]
-                fn $name(mb: &mut $crate::MagicRef) -> bool {
+                fn $name(mb: $crate::ZeroCountMagicBin) -> bool {
                     static MARKER: ::std::sync::atomic::AtomicU8 =
                         ::std::sync::atomic::AtomicU8::new(0);
                     ::std::hint::black_box(&MARKER);
@@ -106,7 +106,7 @@ macro_rules! magic_payload {
         unsafe impl $crate::MagicPayload for $ty {
             const DESTRUCTOR: $crate::MagicDestructor = {
                 #[inline(never)]
-                fn $name(mb: &mut $crate::MagicRef) -> bool {
+                fn $name(mb: $crate::ZeroCountMagicBin) -> bool {
                     static MARKER: ::std::sync::atomic::AtomicU8 =
                         ::std::sync::atomic::AtomicU8::new(0);
                     ::std::hint::black_box(&MARKER);
@@ -128,7 +128,7 @@ macro_rules! magic_payload {
         unsafe impl $crate::MagicPayload for $ty {
             const DESTRUCTOR: $crate::MagicDestructor = {
                 #[inline(never)]
-                fn $name(mb: &mut $crate::MagicRef) -> bool {
+                fn $name(mb: $crate::ZeroCountMagicBin) -> bool {
                     static MARKER: ::std::sync::atomic::AtomicU8 =
                         ::std::sync::atomic::AtomicU8::new(0);
                     ::std::hint::black_box(&MARKER);
@@ -143,7 +143,7 @@ macro_rules! magic_payload {
         unsafe impl $crate::MagicPayload for $ty {
             const DESTRUCTOR: $crate::MagicDestructor = {
                 #[inline(never)]
-                fn $name(mb: &mut $crate::MagicRef) -> bool {
+                fn $name(mb: $crate::ZeroCountMagicBin) -> bool {
                     static MARKER: ::std::sync::atomic::AtomicU8 =
                         ::std::sync::atomic::AtomicU8::new(0);
                     ::std::hint::black_box(&MARKER);
@@ -259,32 +259,6 @@ impl MagicRef {
         })
     }
 
-    /// Runs a payload-specific finalizer and drops the payload when it is ready.
-    #[doc(hidden)]
-    pub fn finalize_payload<T: MagicPayload>(
-        &mut self,
-        finalize: impl FnOnce(&MagicRef, &mut T) -> bool,
-    ) -> bool {
-        if !std::ptr::fn_addr_eq(self.destructor, T::DESTRUCTOR) {
-            return false;
-        }
-        let header = std::ptr::from_mut(self);
-        // SAFETY: the named destructor matched above, the header and payload occupy disjoint
-        // parts of the allocation, and `&mut self` excludes all other accesses.
-        unsafe {
-            let (header, payload) = (
-                &*header,
-                &mut *header.cast::<u8>().add(data_offset::<T>()).cast::<T>(),
-            );
-            if !finalize(header, payload) {
-                return false;
-            }
-            // `finalize` returned true to authorize the single payload drop.
-            std::ptr::drop_in_place(payload);
-        }
-        true
-    }
-
     /// The trailing bytes after a `T` payload (`ErtsResource.data`), if the payload is a `T`.
     pub fn trailing_ptr<T: MagicPayload>(&self, trailing_align: usize) -> Option<*mut u8> {
         if !std::ptr::fn_addr_eq(self.destructor, T::DESTRUCTOR)
@@ -305,6 +279,61 @@ impl MagicRef {
     /// Current `intern.refc`, for `erts_debug` introspection.
     pub fn refc(&self) -> usize {
         self.refc.load(Ordering::Relaxed)
+    }
+}
+
+/// The zero-count `Binary *` passed to a magic destructor, with disposal authority.
+// Port of erts/emulator/beam/erl_binary.h (erts_bin_free), OTP-29.1.1.
+pub struct ZeroCountMagicBin(NonNull<MagicRef>);
+
+// SAFETY: the last release delegates disposal once. A destructor may transfer it to an aux
+// thread. Monitor targets can read the existing header until they acknowledge their counts.
+unsafe impl Send for ZeroCountMagicBin {}
+
+impl ZeroCountMagicBin {
+    /// The header remains allocated while this destructor has disposal authority.
+    pub fn header(&self) -> &MagicRef {
+        // SAFETY: the last release or target acknowledgment transferred disposal to us.
+        unsafe { self.0.as_ref() }
+    }
+
+    /// Runs the ordinary magic payload finalizer while no external reader owns the payload.
+    #[doc(hidden)]
+    pub fn finalize_payload<T: MagicPayload>(
+        self,
+        finalize: impl FnOnce(&MagicRef, &mut T) -> bool,
+    ) -> bool {
+        let header = self.header();
+        if !std::ptr::fn_addr_eq(header.destructor, T::DESTRUCTOR) {
+            return false;
+        }
+        // SAFETY: the named destructor proves the payload type and uses this method only
+        // for an exclusive payload. The independently addressable header remains shared.
+        unsafe {
+            let payload = &mut *self
+                .0
+                .as_ptr()
+                .cast::<u8>()
+                .add(data_offset::<T>())
+                .cast::<T>();
+            if !finalize(header, payload) {
+                return false;
+            }
+            std::ptr::drop_in_place(payload);
+        }
+        true
+    }
+
+    /// Complete `erts_magic_binary_free` after a deferred destructor has run.
+    ///
+    /// # Safety
+    /// Every external payload reader must have relinquished access. The matching type `T`
+    /// must still be initialized and its user destructor must already have run.
+    pub unsafe fn free<T: MagicPayload>(self) {
+        let block = self.0;
+        assert!(self.finalize_payload::<T>(|_, _| true));
+        // SAFETY: the payload is dropped and this was the unique disposal authority.
+        unsafe { MagicBin::magic_binary_free(block) };
     }
 }
 
@@ -538,12 +567,11 @@ impl MagicBin {
     /// `block`'s count is zero, and the caller is the one entitled to free it (the destructor
     /// handed the deallocation to it).
     unsafe fn bin_free(block: NonNull<MagicRef>) {
-        // SAFETY: the matching destructor is stored in the live block; `refc` reached zero, so
-        // no counted reference can access the payload. A true result transfers the zero-count
-        // block to `magic_binary_free` after the payload has been dropped.
+        // SAFETY: the matching destructor is stored in the live block and this call owns
+        // disposal. Its return value says whether it retained that authority.
         unsafe {
             let destructor = block.as_ref().destructor;
-            if destructor(&mut *block.as_ptr()) {
+            if destructor(ZeroCountMagicBin(block)) {
                 Self::magic_binary_free(block);
             }
         }

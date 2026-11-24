@@ -167,6 +167,12 @@ impl Message {
         Self::copy_counted(term, words, None, &literals, None)
     }
 
+    /// Copy a live VM term into a freshly sized message fragment.
+    // Port of erts/emulator/beam/erl_message.c:824 (`erts_send_message`), OTP-29.1.1.
+    pub(crate) fn copy_from_infallible(term: Term) -> Self {
+        Self::copy_from(term).expect("a live message term has a valid copy layout")
+    }
+
     /// Copy a timer message into a PROC-allocated timer fragment.
     // Port of erts/emulator/beam/erl_hl_timer.c (setup_bif_timer), OTP-29.1.1.
     pub(crate) fn copy_from_timer(
@@ -426,7 +432,7 @@ impl Message {
 
     /// Append the collector reply to its original request fragment.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:8083 (`send_cla_reply`), OTP-29.1.1.
-    pub(crate) fn literal_copy_reply(mut self, result: Term) -> Result<Self, VmError> {
+    pub(crate) fn literal_copy_reply(mut self, result: Term) -> Self {
         let term = self.term;
         let Some(arinsal_term::message::MessageHeap::Heap(heap)) = self
             .data
@@ -434,14 +440,14 @@ impl Message {
             .and_then(MessageData::as_attached_mut)
             .and_then(|fragment| fragment.heap.as_mut())
         else {
-            return Err(VmError::Unsupported(
-                "literal-copy request lost its heap fragment".into(),
-            ));
+            panic!("a literal-copy signal retains its request heap fragment");
         };
-        self.term = TermBuilder::new(heap)
-            .tuple(&[Term::atom(arinsal_term::atoms::COPY_LITERALS), term, result])
-            .map_err(|error| VmError::Unsupported(format!("literal-copy reply: {error:?}")))?;
-        Ok(self)
+        self.term = TermBuilder::new(heap).tuple3(
+            Term::atom(arinsal_term::atoms::COPY_LITERALS),
+            term,
+            result,
+        );
+        self
     }
 
     /// Mark this envelope for priority insertion at the receiver.
@@ -493,7 +499,7 @@ impl Message {
         }
     }
 
-    pub(crate) fn into_receiver(mut self, process: &mut Process) -> Result<Term, VmError> {
+    pub(crate) fn into_receiver(mut self, process: &mut Process) -> Term {
         debug_assert!(
             !self.combined,
             "a message with inline data stays in its node"
@@ -501,49 +507,42 @@ impl Message {
         if let Some(heap_frag) = self.take_heap_frag() {
             // erts_save_message_in_proc: the fragment is kept with the process.
             process.heap.adopt_message_node(heap_frag);
-            return Ok(self.term);
+            return self.term;
         }
         if self.fragment().is_none() {
             // Immediate, literal, or already placed on this heap
             // (erl_message.c:657, `attached == NULL`).
-            return Ok(self.term);
+            return self.term;
         }
         if process.message_queue_data() == MessageQueueData::OnHeap || process.heap.is_detached() {
             // Port of erts/emulator/beam/erl_message.c:943 (copy_message), OTP-29.1.1.
             // The receiver owns its process lock while draining, so queued terms
             // can be copied directly into its managed heap.
             let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-            let term = if self
+            return if self
                 .fragment()
                 .is_some_and(|fragment| fragment.heap.is_some())
             {
-                arinsal_term::copy_term_litopt(
+                arinsal_term::copy_term_litopt_infallible(
                     self.term,
                     &mut heap,
                     &arinsal_term::copy_literal_areas(),
                 )
             } else {
-                Ok(self.term)
+                self.term
             };
-            return term
-                .map_err(|error| VmError::Unsupported(format!("on-heap message copy: {error:?}")));
         }
         if let Some(fragment) = self.fragment_mut()
             && let Some(heap_fragment) = fragment.heap.take()
         {
-            process
-                .heap
-                .adopt_message_heap(heap_fragment)
-                .map_err(|error| {
-                    VmError::Unsupported(format!("message fragment adoption: {error:?}"))
-                })?;
+            process.heap.adopt_message_heap(heap_fragment);
         }
-        Ok(self.term)
+        self.term
     }
 
     /// Install this envelope on `process` and return the term now rooted there.
     pub(crate) fn decode_into(self, process: &mut Process) -> Result<Term, VmError> {
-        self.into_receiver(process)
+        Ok(self.into_receiver(process))
     }
 }
 

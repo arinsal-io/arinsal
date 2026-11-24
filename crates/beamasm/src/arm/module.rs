@@ -122,11 +122,6 @@ pub struct FinalizedModule {
     pub line_files: Vec<std::sync::Arc<str>>,
     /// Byte offset of the module's `BeamCodeHeader` in `memory`; the code follows the head.
     pub code_header: usize,
-    /// Patch sites for per-function tracing breakpoints: label to entry word and skip branch.
-    pub trace_breakpoints: IdMap<(usize, u32)>,
-    /// Patch sites of line breakpoints: source line, offset of the `b next` word and its
-    /// original encoding (restored when the breakpoint is disabled).
-    pub line_breakpoints: Vec<(u32, usize, u32)>,
     /// Literal patch sites in `literals[index].patches` order.
     literal_patches: std::collections::HashMap<i64, Vec<usize>>,
     /// `imports[index].patches`: the code-memory offsets of the literal-pool words holding the
@@ -315,7 +310,7 @@ pub struct BeamModuleAssembler {
     yield_stubs: Vec<(Label, Label, u8)>,
     /// Process-wide yield fragments: `dispatch_return`, `i_test_yield_shared` and
     /// `context_switch_simplified`. Zero addresses are used only by standalone assembler tests.
-    pub(super) yield_fragments: crate::yield_frag::YieldEntries,
+    pub(super) yield_fragments: crate::beam_asm_global::YieldEntries,
     /// Address of the process-wide `call_nif_yield_helper` fragment that `call_nif` jumps to
     /// (0: not installed).
     call_nif_yield_helper: usize,
@@ -348,11 +343,8 @@ pub struct BeamModuleAssembler {
     last_error_offset: usize,
     /// Location index of the latest line-table entry.
     last_line_location: Option<u64>,
-    trace_breakpoints: IdMap<(usize, Label)>,
     /// Line, live count and word offset recorded by `i_debug_line` until its trampoline.
     pending_debug_line: Option<(u32, u16)>,
-    line_breakpoints: Vec<(u32, usize, Label)>,
-    current_function_label: Option<u32>,
     next_fresh_label: u32,
     dump_module: Option<String>,
     dump_functions: Vec<crate::dump::FunctionRecord>,
@@ -620,7 +612,7 @@ impl BeamModuleAssembler {
             call_fun_error_stub: None,
             dispatch_fragments: Vec::new(),
             yield_stubs: Vec::new(),
-            yield_fragments: crate::yield_frag::YieldEntries::default(),
+            yield_fragments: crate::beam_asm_global::YieldEntries::default(),
             call_nif_yield_helper: 0,
             arith_compare_shared: 0,
             eq_exact_list_shared: 0,
@@ -640,10 +632,7 @@ impl BeamModuleAssembler {
             last_error_offset: 0,
             last_line_location: None,
             arith_fail: 0,
-            trace_breakpoints: IdMap::default(),
             pending_debug_line: None,
-            line_breakpoints: Vec::new(),
-            current_function_label: None,
             next_fresh_label: 0x7000_0000,
             dump_module: None,
             dump_functions: Vec::new(),
@@ -869,7 +858,6 @@ impl BeamModuleAssembler {
             })?;
         }
         self.emit_label(id)?;
-        self.current_function_label = Some(id);
         Ok(())
     }
 
@@ -944,7 +932,7 @@ impl BeamModuleAssembler {
 
     /// Installs the process-wide fragments (`dispatch_return`, `i_test_yield_shared`,
     /// `context_switch_simplified`, `garbage_collect`) so the module keeps no copy of them.
-    pub fn set_yield_fragments(&mut self, entries: crate::yield_frag::YieldEntries) {
+    pub fn set_yield_fragments(&mut self, entries: crate::beam_asm_global::YieldEntries) {
         self.yield_fragments = entries;
     }
 
@@ -1022,12 +1010,6 @@ impl BeamModuleAssembler {
     // (emit_i_breakpoint_trampoline), OTP-29.1.1.
     pub fn emit_i_breakpoint_trampoline(&mut self, fragment: usize) -> Result<(), ModuleError> {
         self.emit_enter_frame()?;
-        let Some(function) = self.current_function_label else {
-            return Err(ModuleError::InvalidOperand(
-                "breakpoint trampoline has no owning function",
-            ));
-        };
-        let patch = self.code.offset();
         let next = self.code.new_label();
         self.code.b(next)?;
         if fragment != 0 {
@@ -1046,13 +1028,6 @@ impl BeamModuleAssembler {
                 .map(|entry| entry + BEAM_ASM_FUNC_PROLOGUE_SIZE),
             Some(self.code.offset())
         );
-        if self
-            .trace_breakpoints
-            .insert(function, (patch, next))
-            .is_some()
-        {
-            return Err(ModuleError::DuplicateLabel(function));
-        }
         Ok(())
     }
 
@@ -1083,17 +1058,15 @@ impl BeamModuleAssembler {
         &mut self,
         fragment: usize,
     ) -> Result<(), ModuleError> {
-        let Some((line, _live)) = self.pending_debug_line.take() else {
+        let Some(_) = self.pending_debug_line.take() else {
             return Err(ModuleError::InvalidOperand(
                 "line breakpoint trampoline without i_debug_line",
             ));
         };
-        let patch = self.code.offset();
         let next = self.code.new_label();
         self.code.b(next)?;
         self.fragment_call(fragment)?;
         self.code.bind(next)?;
-        self.line_breakpoints.push((line, patch, next));
         Ok(())
     }
 
@@ -1492,7 +1465,7 @@ impl BeamModuleAssembler {
         // like erts' `b.le` to the shared context-switch fragment.
         if self.yield_fragments.i_test_yield_shared != 0
             && let (Some(entry), Some(after_entry)) = (self.entry_label, self.entry_offset)
-            && self.code.offset() == after_entry + crate::yield_frag::FUNC_PROLOGUE_SIZE
+            && self.code.offset() == after_entry + crate::beam_asm_global::FUNC_PROLOGUE_SIZE
         {
             let test_yield_shared = self.yield_fragments.i_test_yield_shared;
             self.code.adr(Gpr::x(2), entry)?;
@@ -2666,29 +2639,6 @@ impl BeamModuleAssembler {
         let code_header = memory.alloc(head + total_bytes.max(4))?;
         let offset = code_header + head;
 
-        // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:231-254,337-349
-        // (emit_i_breakpoint_trampoline, emit_i_line_breakpoint_trampoline), OTP-29.1.1.
-        // Patch sites address the complete image; branch displacements are text-relative.
-        let trace_breakpoints = self
-            .trace_breakpoints
-            .iter()
-            .filter_map(|(&function, &(site, next))| {
-                let next_offset = *labels.get(&next)?;
-                let delta = i64::try_from(next_offset).ok()? - i64::try_from(site).ok()?;
-                let immediate = u32::try_from(delta / 4).ok()?;
-                let branch = 0x1400_0000 | (immediate & 0x03ff_ffff);
-                Some((function, (offset + site, branch)))
-            })
-            .collect::<IdMap<_>>();
-        let line_breakpoints = self
-            .line_breakpoints
-            .iter()
-            .filter_map(|&(line, site, next)| {
-                let delta = i64::try_from(*labels.get(&next)?).ok()? - i64::try_from(site).ok()?;
-                let immediate = u32::try_from(delta / 4).ok()?;
-                Some((line, offset + site, 0x1400_0000 | (immediate & 0x03ff_ffff)))
-            })
-            .collect::<Vec<_>>();
         // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:952-974 (patchCatches), OTP-29.1.1:
         // the handler offsets are kept in `catches` order; the loader numbers them with
         // `beam_catches_cons` and patches the tag (beam_jit_common.cpp:507-530).
@@ -2825,8 +2775,6 @@ impl BeamModuleAssembler {
                     entry
                 })
                 .collect(),
-            trace_breakpoints,
-            line_breakpoints,
             literal_patches,
             import_patches,
         })
@@ -2849,26 +2797,21 @@ mod runtime_sync_tests {
     use super::*;
 
     #[test]
-    fn breakpoint_patch_sites_include_the_code_header() {
+    fn breakpoint_sites_include_the_code_header_line_table() {
         let mut assembler = BeamModuleAssembler::new();
         assembler.set_function_count(1);
         assembler.emit_i_func_label(1).unwrap();
         assembler.emit_i_func_info(1, 0, 0, 0).unwrap();
         assembler.emit_i_entry_label(2).unwrap();
-        let entry_in_text = assembler.code.offset();
         assembler.emit_i_breakpoint_trampoline(0).unwrap();
         assembler.emit_i_debug_line(7, 0).unwrap();
+        assembler.record_line(1, None, 7, true);
+        let line_in_text = assembler.code.offset();
         assembler.emit_i_line_breakpoint_trampoline(0).unwrap();
-        let trace_in_text = assembler.trace_breakpoints.get(&1).unwrap().0;
-        let line_in_text = assembler.line_breakpoints[0].1;
-
         let module = assembler.finalize().unwrap();
-        let text_offset = module.entry_offsets.get(&2).unwrap() - entry_in_text;
-        similar_asserts::assert_eq!(
-            module.trace_breakpoints.get(&1).unwrap().0,
-            text_offset + trace_in_text
-        );
-        similar_asserts::assert_eq!(module.line_breakpoints[0].1, text_offset + line_in_text);
+        let entry_offset = module.entry_offsets.get(&2).unwrap();
+        similar_asserts::assert_eq!(module.line_table[0].offset, entry_offset + line_in_text);
+        similar_asserts::assert_eq!(module.line_table[0].line, 7);
     }
 
     extern "C" fn update_runtime_state(header: *mut crate::ProcessHeader, registers: *mut u64) {

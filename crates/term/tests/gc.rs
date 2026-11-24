@@ -4,9 +4,8 @@ mod test_support;
 use arinsal_term::{BinaryOwner, ExternalBinary, MagicBin};
 use arinsal_term::{
     ExportEntry, FunEntry, HeapAlloc, Node, ProcessHeap, S_REDZONE, S_RESERVED, Term, TermBuilder,
-    VecHeap, binary_owner, copy_term, exact_eq, global_atoms, make_hash2, match_position,
-    set_match_position, size_object, to_owned, writable_bytes_mut, writable_capacity,
-    writable_extend_private,
+    VecHeap, binary_owner, copy_term, exact_eq, global_atoms, make_hash2, size_object, to_owned,
+    writable_bytes_mut, writable_capacity, writable_extend_private,
 };
 use similar_asserts::assert_eq;
 use std::sync::Arc;
@@ -531,25 +530,6 @@ fn hamt_sizes_survive_repeated_collections() {
 }
 
 #[test]
-fn match_context_aliases_keep_one_cursor_and_moved_base() {
-    arinsal_term::init_global_literals();
-    let mut heap = ProcessHeap::with_words(256);
-    let source = TermBuilder::new(&mut heap).binary(&[0xa5; 32]).unwrap();
-    let context = TermBuilder::new(&mut heap).match_context(source).unwrap();
-    assert!(set_match_position(context, 19));
-    let mut roots = [context, context];
-    heap.collect(&mut roots, &mut [], 0);
-    assert_eq!(roots[0], roots[1]);
-    assert_eq!(match_position(roots[0]), Some(19));
-    assert!(set_match_position(roots[0], 37));
-    assert_eq!(match_position(roots[1]), Some(37));
-    // SAFETY: the new heap and its moved HeapBits owner remain live.
-    let view = unsafe { roots[1].binary_ref() }.unwrap();
-    assert_eq!(view.bytes()[0], 0xa5);
-    assert_eq!(view.start_bit(), 37);
-}
-
-#[test]
 fn writable_append_survives_collections_and_releases_dead_owners() {
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(256);
@@ -749,91 +729,6 @@ fn stack_skips_return_addresses_and_catch_markers() {
     heap.collect(&mut [], &mut [], 0);
     assert_eq!(heap.stack_get(0), Some(code));
     assert_eq!(heap.stack_get(1), Some(Term::catch(42)));
-}
-
-#[test]
-fn mixed_boxed_graph_survives_one_hundred_collections() {
-    arinsal_term::init_global_literals();
-    let mut heap = ProcessHeap::with_words(32_768);
-    let module = global_atoms().intern("gc_graph_module").unwrap();
-    let name = global_atoms().intern("gc_graph_name").unwrap();
-    let node = Node::new(module, 3);
-    let number = TermBuilder::new(&mut heap).int_from_i128(1_i128 << 100);
-    let float = TermBuilder::new(&mut heap).float(1.25);
-    let local_ref = TermBuilder::new(&mut heap).local_ref([1, 2, 3]);
-    let heap_bits = TermBuilder::new(&mut heap)
-        .bitstring(&[0xab; 32], 253)
-        .unwrap();
-    let context = TermBuilder::new(&mut heap)
-        .match_context(heap_bits)
-        .unwrap();
-    let off_heap = TermBuilder::new(&mut heap).binary(&[0xcd; 100]).unwrap();
-    let sub_bits = TermBuilder::new(&mut heap)
-        .sub_binary(off_heap, 5, 700)
-        .unwrap();
-    let flatmap = TermBuilder::new(&mut heap)
-        .flatmap_from_pairs(&[
-            (Term::small(1).unwrap(), number),
-            (Term::small(2).unwrap(), float),
-        ])
-        .unwrap();
-    let pairs = (0..40)
-        .map(|i| (Term::small(i).unwrap(), Term::small(i * 3).unwrap()))
-        .collect::<Vec<_>>();
-    let hamt = TermBuilder::new(&mut heap)
-        .flatmap_from_pairs(&pairs)
-        .unwrap();
-    let record = TermBuilder::new(&mut heap)
-        .native_record(module, name, true, &[(name, flatmap)])
-        .unwrap();
-    let fun_entry = Arc::new(FunEntry {
-        dispatch_target: Default::default(),
-        pend_purge_address: Default::default(),
-        module,
-        arity: 1,
-        uniq: [7; 16],
-        index: 2,
-        old_index: 2,
-        old_uniq: 7,
-        pid: Term::pid(1, 0).unwrap(),
-        dispatch: Default::default(),
-        dispatch_epoch: Default::default(),
-    });
-    let fun = TermBuilder::new(&mut heap)
-        .local_fun(&fun_entry, &[record, hamt])
-        .unwrap();
-    let export =
-        TermBuilder::new(&mut heap).export_fun(Arc::new(ExportEntry::new(module, name, 2)));
-    let pid = TermBuilder::new(&mut heap).external_pid(node.clone(), 10, 2);
-    let port = TermBuilder::new(&mut heap).external_port(node.clone(), 999);
-    let reference = TermBuilder::new(&mut heap)
-        .external_ref(node, &[1, 2, 3])
-        .unwrap();
-    let samples = [
-        number, float, local_ref, heap_bits, context, off_heap, sub_bits, flatmap, hamt, record,
-        fun, export, pid, port, reference,
-    ];
-    let mut root = TermBuilder::new(&mut heap).tuple(&samples).unwrap();
-    let mut seed = 0x9e37_79b9_u64;
-    for _ in 0..if cfg!(miri) { 6 } else { 32 } {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        let leaf = samples[(seed as usize) % samples.len()];
-        root = if seed & 1 == 0 {
-            TermBuilder::new(&mut heap).tuple(&[leaf, root]).unwrap()
-        } else {
-            TermBuilder::new(&mut heap).cons(leaf, root)
-        };
-    }
-    let mut reference_heap = VecHeap::new();
-    let expected = copy_term(root, &mut reference_heap).unwrap();
-    let mut roots = [root];
-    for _ in 0..if cfg!(miri) { 10 } else { 100 } {
-        heap.collect(&mut roots, &mut [], 0);
-        assert!(heap.old_generation_is_closed());
-        assert!(exact_eq(roots[0], expected));
-    }
 }
 
 #[test]

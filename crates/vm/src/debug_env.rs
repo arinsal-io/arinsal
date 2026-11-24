@@ -54,8 +54,6 @@ pub(crate) mod slice {
     pub(crate) const XREG_POISON: u8 = 1 << 4;
     /// `ARINSAL_BEAMASM_STATS=1`: count native calls and yields.
     pub(crate) const BEAMASM_STATS: u8 = 1 << 5;
-    /// The native exit bridge ranges are registered.
-    pub(crate) const BRIDGE_REGISTERED: u8 = 1 << 6;
     const INIT: u8 = 1 << 7;
 
     static FLAGS: AtomicU8 = AtomicU8::new(0);
@@ -87,11 +85,10 @@ pub(crate) mod slice {
         FLAGS.load(Ordering::Relaxed)
     }
 
-    /// Whether no debug knob is set and the exit bridge is registered: nothing in the native
-    /// entry path needs the slow, logging variant.
+    /// Whether no debug knob is set, so the native entry path can avoid its logging variant.
     #[inline(always)]
     pub(crate) fn plain_entry(flags: u8) -> bool {
-        flags & !INIT == BRIDGE_REGISTERED
+        flags & !INIT == 0
     }
 
     /// The switches, sampled from the environment on first use.
@@ -99,10 +96,5 @@ pub(crate) mod slice {
     pub(crate) fn get() -> u8 {
         let flags = FLAGS.load(Ordering::Relaxed);
         if flags & INIT != 0 { flags } else { init() }
-    }
-
-    /// Records that the native exit bridge ranges are registered.
-    pub(crate) fn set_bridge_registered() {
-        FLAGS.fetch_or(BRIDGE_REGISTERED, Ordering::Relaxed);
     }
 }

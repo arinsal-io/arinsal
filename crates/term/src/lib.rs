@@ -44,8 +44,6 @@ mod test_support_tables;
 pub mod validate;
 mod views;
 
-mod native_code;
-
 pub use arinsal_alloc::raw::OwnedBinaryRef;
 pub use atom::{
     Atom, AtomEncoding, AtomEntryRef, AtomError, AtomMemory, AtomTable, DEFAULT_ATOM_TABLE_LIMIT,
@@ -60,7 +58,8 @@ pub use bits::{
 };
 pub use copy::{
     SharedCopyCache, copy_ets_element, copy_flat_tuple, copy_shallow, copy_shared, copy_struct,
-    copy_struct_litopt, copy_term, copy_term_litopt, copy_term_preserving_sharing,
+    copy_struct_litopt, copy_term, copy_term_infallible, copy_term_litopt,
+    copy_term_litopt_infallible, copy_term_preserving_sharing,
     copy_term_preserving_sharing_with_cache, shallow_copyable,
 };
 pub use erl_init::{intern_erl_init_atoms, intern_erl_init_atoms_into};
@@ -116,10 +115,13 @@ pub use literal::{
 };
 pub use literal_decode::decode_literal;
 pub use magic::{magic_handle, magic_handle_owner};
-pub use native_code::{
-    is_cp, is_native_code_pointer, may_be_native_code_pointer, register_native_code_range,
-    unregister_native_code_range,
-};
+/// Whether a word has the continuation-pointer tag bits used by erts.
+// Port of erts/emulator/beam/erl_term.h:1375-1379 (`is_CP`), OTP-29.1.1.
+#[inline]
+pub const fn is_cp(word: u64) -> bool {
+    word & 3 == 0
+}
+
 pub use node_table::{
     ERL_NODE_SYSNAME_OFFSET, ErlNode, Node, erts_this_node_addr, node_table_entries,
     node_table_len, set_this_node, this_node, this_node_dist_entry_addr,
@@ -129,13 +131,14 @@ pub use ops::{
     cmp, cmp_exact, exact_eq, exact_eq_after_word_mismatch, flat_size, integer_magnitude_cmp,
     loose_eq, size_object, size_object_litopt, size_object_preserving_sharing,
     size_object_preserving_sharing_after, size_shared, small_add, small_mul, small_sub,
+    term_contains,
 };
 pub use owned::{from_owned, to_owned};
 pub use process_heap::{ProcessHeapCursor, ProcessHeapHandle};
 pub use raw::erts_bin_bytes_to_list;
 pub use raw::magic_bin::{
     ExclusiveMagicPayload, MAGIC_BIN_DATA_OFFSET, MagicBin, MagicDestructor, MagicPayload,
-    MagicRef, MagicWeak,
+    MagicRef, MagicWeak, ZeroCountMagicBin,
 };
 pub use record::{
     RecordRef, RecordSnapshot, record_map_pairs, term_sequence, term_sequence_frames,

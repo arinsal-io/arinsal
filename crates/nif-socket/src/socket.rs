@@ -1,3 +1,5 @@
+//! Port of erts/emulator/nifs/common/prim_socket_nif.c and nifs/unix/unix_socket_syncio.c.
+
 /// Name of the `prim_socket:p_get/1` snapshot for the OS this crate is built for.
 #[cfg(target_os = "macos")]
 macro_rules! os_supports_fixture {
@@ -51,18 +53,13 @@ impl Fail {
     pub const BADARG: Fail = Fail::Badarg;
 }
 
-use esock_descriptor::{ESOCK_DESCRIPTOR_SIZE, ESockDescriptor, INVALID_SOCKET};
+use esock_descriptor::INVALID_SOCKET;
 pub(crate) use esock_descriptor::{
     RECV_BUFFER_SIZE_DEFAULT, RECV_CTRL_BUFFER_SIZE_DEFAULT, SEND_CTRL_BUFFER_SIZE_DEFAULT,
 };
 use options::bool_atom;
 
 const MAGIC: u32 = 0x534f_434b;
-// Port of prim_socket_nif.c (`esock_alloc_descriptor` → `enif_alloc_resource(esocks,
-// sizeof(ESockDescriptor))`). The socket type has `esock_down`, so orig_size includes
-// `ErtsResourceMonitors` after the aligned user data.
-const SOCKET_MAGIC_ORIG_SIZE: usize =
-    arinsal_nif::resource_magic_orig_size(ESOCK_DESCRIPTOR_SIZE, true);
 static REACTOR: OnceLock<Mutex<Option<Arc<dyn Reactor>>>> = OnceLock::new();
 static DEBUG: AtomicBool = AtomicBool::new(false);
 static SOCKET_DEBUG: AtomicBool = AtomicBool::new(false);
@@ -126,6 +123,7 @@ pub(crate) use esock_descriptor::{DescLock as State, Handle};
 /// descriptor is the data of a NIF resource. The resource destructor runs when the last
 /// reference to the magic reference is released.
 #[derive(Clone)]
+#[repr(transparent)]
 pub(crate) struct Sock(MagicBin);
 
 impl Sock {
@@ -133,21 +131,12 @@ impl Sock {
     pub(crate) fn reference(&self) -> O {
         O::MagicRef(arinsal_term::magic_handle(self.0.clone()))
     }
-
-    fn keep_for_select(&self) {
-        self.0
-            .downcast_ref::<Handle>()
-            .expect("a socket resource holds a Handle")
-            .keep_for_select(&self.0);
-    }
 }
 
 impl std::ops::Deref for Sock {
     type Target = Handle;
     fn deref(&self) -> &Handle {
-        self.0
-            .downcast_ref::<Handle>()
-            .expect("a socket resource holds a Handle")
+        raw::descriptor(&self.0).expect("a socket resource holds a descriptor")
     }
 }
 
@@ -168,33 +157,8 @@ pub(crate) fn release_created(mark: usize) {
     drop(created);
 }
 
-arinsal_term::magic_payload!(ESockDescriptor => socket_resource_destructor, esock_dtor_prologue);
-
-/// `NIF_RESOURCE_DTOR` of a socket descriptor: demonitor, wait for the monitor references,
-/// then run `esock_dtor` (the `Drop` of [`Handle`]) and free the binary.
-// Port of erts/emulator/beam/erl_nif.c (nif_resource_dtor_prologue, run_resource_dtor),
-// OTP-29.1.1, for the resource type of prim_socket_nif.c.
-#[inline(never)]
-fn esock_dtor_prologue(_: &arinsal_term::MagicRef, h: &mut Handle) -> bool {
-    if !h.monitors.dtor_prologue(|pid, id| {
-        if let (Ok(pid), Some(reactor)) = (arinsal_term::to_owned(pid), active_reactor()) {
-            reactor.demonitor(&pid, id);
-        }
-    }) {
-        return false;
-    }
-    true
-}
-
-/// `esock_down`, the `down` callback of the socket resource type.
-fn socket_down(bin: &MagicBin, pid: arinsal_term::Term, monitor: u64) {
-    if let Ok(pid) = arinsal_term::to_owned(pid) {
-        down(
-            &O::MagicRef(arinsal_term::magic_handle(bin.clone())),
-            &pid,
-            monitor,
-        );
-    }
+pub(crate) fn resource_data(bin: &MagicBin) -> Option<*mut std::ffi::c_void> {
+    arinsal_nif::resource_data_for_type(bin, nifs::SOCKET_RESOURCE_TYPE.load(Ordering::Acquire))
 }
 
 /// The owner a socket handle term carries, like the `mb` pointer of an `ErtsMRefThing`.
@@ -206,16 +170,13 @@ fn owner_of(value: &O) -> Option<MagicBin> {
 }
 /// `enif_get_resource`: the descriptor behind a socket reference.
 fn handle(value: &O) -> Result<Sock, Fail> {
-    let magic = owner_of(value).ok_or(Fail::BADARG)?;
-    if magic.downcast_ref::<Handle>().is_none() {
-        return Err(Fail::BADARG);
-    }
-    Ok(Sock(magic))
+    resource(value).map(Sock).ok_or(Fail::BADARG)
 }
 /// The magic reference of the socket `handle`, if the socket is still alive.
 pub(super) fn resource(handle: &O) -> Option<MagicBin> {
     let magic = owner_of(handle)?;
-    magic.downcast_ref::<Handle>().is_some().then_some(magic)
+    resource_data(&magic)?;
+    Some(magic)
 }
 /// `descP->type == SOCK_STREAM`. Domain/type/protocol are set at alloc and not mutated.
 fn is_stream(h: &Handle) -> bool {
@@ -302,24 +263,22 @@ fn reference(
     orig_fd: i32,
     close_on_close: bool,
 ) -> O {
-    let desc = esock_descriptor::alloc(
-        sock,
-        domain,
-        type_,
-        protocol,
-        orig_fd,
-        close_on_close,
-        dbg,
-        use_registry,
-    );
-    if let Some(pid) = owner.as_ref() {
-        raw::store_pid(&desc.ctrl_pid, Some(pid));
-    }
-    let magic = MagicBin::with_orig_size_and_refn(
-        desc,
-        SOCKET_MAGIC_ORIG_SIZE,
-        arinsal_sched::unique::next_ref_words(),
-    );
+    let magic = raw::alloc_descriptor(nifs::SOCKET_RESOURCE_TYPE.load(Ordering::Acquire), || {
+        let desc = esock_descriptor::alloc(
+            sock,
+            domain,
+            type_,
+            protocol,
+            orig_fd,
+            close_on_close,
+            dbg,
+            use_registry,
+        );
+        if let Some(pid) = owner.as_ref() {
+            raw::store_pid(&desc.ctrl_pid, Some(pid));
+        }
+        desc
+    });
     let reference = O::MagicRef(arinsal_term::magic_handle(magic.clone()));
     let h = Sock(magic);
     CREATED.with(|created| created.borrow_mut().push(h.clone()));
@@ -404,7 +363,6 @@ pub(super) fn set_owner(value: &O, pid: O) -> Result<(), Fail> {
     }
     Ok(())
 }
-pub(super) use lifecycle::{down, stop};
 fn active_reactor() -> Option<Arc<dyn Reactor>> {
     reactor().lock().unwrap().clone()
 }
@@ -424,11 +382,7 @@ pub(crate) fn select_read(h: &Sock, fd: i32, pid: Option<&O>, reference: &O) -> 
     let Some(pid) = pid.cloned().or_else(|| reactor.self_pid()) else {
         return select_failed();
     };
-    let result = reactor.register_read(fd, &pid, &h.reference(), reference);
-    if result >= 0 {
-        h.keep_for_select();
-    }
-    result
+    reactor.register_read(fd, &pid, &h.reference(), reference)
 }
 /// `esock_select_write`; see [`select_read`].
 pub(crate) fn select_write(h: &Sock, fd: i32, pid: Option<&O>, reference: &O) -> i32 {
@@ -438,33 +392,29 @@ pub(crate) fn select_write(h: &Sock, fd: i32, pid: Option<&O>, reference: &O) ->
     let Some(pid) = pid.cloned().or_else(|| reactor.self_pid()) else {
         return select_failed();
     };
-    let result = reactor.register_write(fd, &pid, &h.reference(), reference);
-    if result >= 0 {
-        h.keep_for_select();
-    }
-    result
+    reactor.register_write(fd, &pid, &h.reference(), reference)
 }
 /// `esock_select_stop`.
-pub(crate) fn select_stop(h: &Handle, fd: i32) -> i32 {
-    let result = active_reactor().map_or(crate::SELECT_STOP_CALLED, |reactor| reactor.stop(fd));
-    if result >= 0 && result & crate::SELECT_STOP_CALLED != 0 {
-        h.release_for_select();
-    }
-    result
+pub(crate) fn select_stop(h: &Sock, fd: i32) -> i32 {
+    active_reactor().map_or(crate::SELECT_STOP_CALLED, |reactor| {
+        reactor.stop(fd, &h.reference())
+    })
 }
 /// `esock_select_cancel`.
-pub(crate) fn select_cancel(fd: i32, read: bool, reference: &O) -> i32 {
-    active_reactor().map_or(0, |reactor| reactor.cancel(fd, read, reference))
+pub(crate) fn select_cancel(h: &Sock, fd: i32, read: bool, reference: &O) -> i32 {
+    active_reactor().map_or(0, |reactor| {
+        reactor.cancel(fd, read, &h.reference(), reference)
+    })
 }
 /// `esock_cancel_mode_select`: `ok` when the select was cancelled, `select_sent`
 /// when its message was already sent.
-pub(crate) fn cancel_mode_select(fd: i32, read: bool, reference: &O) -> O {
+pub(crate) fn cancel_mode_select(h: &Sock, fd: i32, read: bool, reference: &O) -> O {
     let cancelled = if read {
         crate::SELECT_READ_CANCELLED
     } else {
         crate::SELECT_WRITE_CANCELLED
     };
-    let result = select_cancel(fd, read, reference);
+    let result = select_cancel(h, fd, read, reference);
     if result < 0 {
         atom("not_found")
     } else if result & cancelled != 0 {
@@ -474,12 +424,12 @@ pub(crate) fn cancel_mode_select(fd: i32, read: bool, reference: &O) -> O {
     }
 }
 /// `esock_cancel_read_select`.
-pub(crate) fn cancel_read_select(fd: i32, reference: &O) -> O {
-    cancel_mode_select(fd, true, reference)
+pub(crate) fn cancel_read_select(h: &Sock, fd: i32, reference: &O) -> O {
+    cancel_mode_select(h, fd, true, reference)
 }
 /// `esock_cancel_write_select`.
-pub(crate) fn cancel_write_select(fd: i32, reference: &O) -> O {
-    cancel_mode_select(fd, false, reference)
+pub(crate) fn cancel_write_select(h: &Sock, fd: i32, reference: &O) -> O {
+    cancel_mode_select(h, fd, false, reference)
 }
 /// The exception `{Tag, Sres}` raised when a select fails (`select_read`, `select_write`).
 pub(crate) fn raise_select(tag: &str, sres: i32) -> Fail {
@@ -522,24 +472,19 @@ pub(crate) fn monitor_process(h: &Sock, pid: &O) -> Option<u64> {
         return None;
     };
     let target = arinsal_term::Term::pid(*id, *serial)?;
-    let mut taken = None;
-    let result = reactor.monitor(pid, &mut |monitor| {
-        taken = Some(monitor);
-        let count = h.monitors.add(target, monitor, &h.0);
-        arinsal_nif::ResourceMonitor::new::<ESockDescriptor>(monitor, &h.0, count, socket_down)
-    });
-    if result.is_none()
-        && let Some(monitor) = taken
-    {
-        h.monitors.remove(monitor);
+    let id = arinsal_sched::unique::next_ref_id();
+    let monitor = arinsal_nif::resource_monitor(&h.0, target, id);
+    if let Err(monitor) = reactor.monitor(pid, monitor) {
+        monitor.not_sent();
+        return None;
     }
-    result
+    Some(id)
 }
 /// `DEMONP`: `enif_demonitor_process(env, descP, &mon)`.
 // Port of erts/emulator/beam/erl_nif.c (enif_demonitor_process), OTP-29.1.1.
-pub(crate) fn demonitor_process(h: &Handle, pid: &O, monitor: Option<u64>) {
+pub(crate) fn demonitor_process(h: &Sock, pid: &O, monitor: Option<u64>) {
     if let Some(monitor) = monitor
-        && h.monitors.remove(monitor).is_some()
+        && arinsal_nif::remove_resource_monitor(&h.0, monitor).is_some()
         && let Some(reactor) = active_reactor()
     {
         reactor.demonitor(pid, monitor);
@@ -1162,7 +1107,7 @@ fn accept_accepting_current(h: &Sock, st: &mut State, fd: i32, reference: &O) ->
             let Some(current) = st.current_acceptor() else {
                 return Err(Fail::BADARG);
             };
-            let result = cancel_read_select(fd, &current.reference);
+            let result = cancel_read_select(h, fd, &current.reference);
             if result != atom("ok") {
                 return Ok(result);
             }
@@ -3246,9 +3191,10 @@ mod tests {
         assert_eq!(parts[0], atom("ok"), "{value:?}");
         parts[1].clone()
     }
-    fn library() -> &'static arinsal_nif::NifLibrary {
+    pub(super) fn library() -> &'static arinsal_nif::NifLibrary {
         static LIBRARY: std::sync::OnceLock<arinsal_nif::NifLibrary> = std::sync::OnceLock::new();
         LIBRARY.get_or_init(|| {
+            arinsal_difftest::start_nif_test_scheduler();
             let library = arinsal_nif::static_nif_image(prim_socket_nif_init(), "prim_socket")
                 .unwrap()
                 .commit(Term::NIL)

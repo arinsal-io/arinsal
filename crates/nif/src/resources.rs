@@ -2,7 +2,7 @@
 use crate::Library;
 use crate::raw::{cstr, deref, deref_mut};
 use crate::{ErlNifEnv, ErlNifResourceTypeInit, put, terms};
-use arinsal_term::{MagicBin, Term, TermBuilder};
+use arinsal_term::{MagicBin, Term, TermBuilder, ZeroCountMagicBin};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void};
 use std::hint::black_box;
@@ -176,42 +176,68 @@ pub(crate) const DATA_ALIGN: usize = 16;
 /// same block (the trailing bytes of the magic binary), so `obj` pointers handed to C map back
 /// to the binary by address (`DATA_TO_RESOURCE`, `ERTS_MAGIC_BIN_FROM_UNALIGNED_DATA`).
 // Port of erts/emulator/beam/global.h (ErtsResource, ErtsResourceMonitors), OTP-29.1.1.
+#[repr(C)]
 pub(crate) struct Resource {
     /// `type`: the resource holds one reference to its type (`erts_refc_inc(&type->refc)`).
     kind: Arc<ResourceType>,
     /// `monitors`: present when the type has a `down` callback.
-    pub(crate) monitors: Option<crate::res_monitor::ResourceMonitors>,
-    /// `monitors->user_data_sz`, kept for every type here.
-    pub(crate) size: usize,
+    pub(crate) monitors: std::cell::UnsafeCell<*mut crate::res_monitor::ResourceMonitors>,
 }
 
-arinsal_term::magic_payload!(
-    Resource => nif_resource_destructor,
-    nif_resource_dtor_prologue
-);
-
-/// `NIF_RESOURCE_DTOR`: the last count of a resource's magic binary is gone.
-// Port of erts/emulator/beam/erl_nif.c (nif_resource_dtor_prologue), OTP-29.1.1. erts
-// schedules `run_resource_dtor` as misc aux work; here it runs in the releasing thread.
+// Port of erts/emulator/beam/erl_nif.c (nif_resource_dtor_prologue), OTP-29.1.1.
 #[inline(never)]
-fn nif_resource_dtor_prologue(bin: &arinsal_term::MagicRef, resource: &mut Resource) -> bool {
-    if let Some(rm) = &resource.monitors
-        && !rm.dtor_prologue(crate::res_monitor::send_demonitor)
-    {
-        return false;
+pub(crate) fn nif_resource_dtor_prologue(bin: ZeroCountMagicBin) -> bool {
+    let scheduler_id = arinsal_sched::erts_get_scheduler_id().max(1);
+    arinsal_sched::erts_schedule_misc_aux_work(scheduler_id, run_resource_dtor, Box::new(bin));
+    false
+}
+
+// Port of erts/emulator/beam/erl_nif.c (run_resource_dtor), OTP-29.1.1.
+fn run_resource_dtor(arg: arinsal_sched::ErtsMiscAuxWorkArgument) {
+    let bin = *arg
+        .downcast::<ZeroCountMagicBin>()
+        .expect("a resource binary aux argument");
+    let detached = bin
+        .header()
+        .downcast_ref::<Resource>()
+        .and_then(crate::raw::resource_monitors)
+        .map(crate::res_monitor::ResourceMonitors::detach_for_destruction);
+    if let Some((origins, remaining)) = detached {
+        // A target can queue the next destructor pass as soon as its signal is sent.
+        for (target, id) in origins {
+            crate::res_monitor::send_demonitor(target, id);
+        }
+        if remaining != 0 {
+            return;
+        }
+        let resource = bin
+            .header()
+            .downcast_ref::<Resource>()
+            .expect("a resource binary");
+        crate::raw::destroy_resource_monitors(resource);
     }
+    let resource = bin
+        .header()
+        .downcast_ref::<Resource>()
+        .expect("a resource binary");
     let kind = &resource.kind;
     if let Some(dtor) = kind.callbacks().dtor {
         let mut env = kind.env();
-        crate::raw::call_resource_destructor(dtor, &mut env, resource_data(bin).cast());
+        crate::raw::call_resource_destructor(dtor, &mut env, resource_data(bin.header()).cast());
     }
-    true
+    crate::raw::free_resource_binary(bin);
 }
 
 /// `resource->data` of a resource binary.
 fn resource_data(bin: &arinsal_term::MagicRef) -> *mut u8 {
     bin.trailing_ptr::<Resource>(DATA_ALIGN)
         .expect("a resource binary")
+}
+
+/// `enif_get_resource` for a magic binary already retained by its caller.
+pub fn resource_data_for_type(bin: &MagicBin, kind: *mut c_void) -> Option<*mut c_void> {
+    let resource = bin.downcast_ref::<Resource>()?;
+    (type_address(&resource.kind) == kind).then(|| resource_data(bin).cast())
 }
 
 /// `mb->orig_size` for a resource of `size` user bytes, with the monitors block that a type
@@ -226,7 +252,6 @@ pub const fn resource_magic_orig_size(size: usize, has_down: bool) -> usize {
     const RESOURCE_DATA_OFFSET: usize = 16;
     // sizeof(ErtsResourceMonitors): erts_mtx_t (`ethr_mutex` = `pthread_mutex_t` on Unix
     // release builds), then `root`, `refc` and `user_data_sz` (global.h).
-    const MONITORS_SIZE: usize = size_of::<libc::pthread_mutex_t>() + 3 * size_of::<usize>();
     // ERTS_ALLOC_ALIGN_BYTES
     const ALLOC_ALIGN: usize = 8;
     let base = MAGIC_DATA_OFFSET + RESOURCE_DATA_OFFSET;
@@ -236,6 +261,8 @@ pub const fn resource_magic_orig_size(size: usize, has_down: bool) -> usize {
         base + size
     }
 }
+
+pub(crate) const MONITORS_SIZE: usize = size_of::<libc::pthread_mutex_t>() + 3 * size_of::<usize>();
 
 /// The resource binary a reference term names, as `enif_get_resource` reads it.
 fn from_reference(reference: Term) -> Option<MagicBin> {
@@ -515,17 +542,20 @@ pub extern "C" fn enif_alloc_resource(kind: *mut c_void, size: usize) -> *mut c_
     };
     let has_down = kind.callbacks().down.is_some();
     let orig_size = resource_magic_orig_size(size, has_down);
+    let trailing = orig_size - resource_magic_orig_size(0, false);
     let bin = MagicBin::with_trailing_and_refn(
         Resource {
             kind,
-            monitors: has_down.then(crate::res_monitor::ResourceMonitors::new),
-            size,
+            monitors: std::cell::UnsafeCell::new(ptr::null_mut()),
         },
-        size.max(1),
+        trailing.max(1),
         DATA_ALIGN,
         orig_size,
         arinsal_sched::unique::next_ref_words(),
     );
+    if has_down {
+        crate::raw::init_resource_monitors(&bin, resource_data(&bin), size);
+    }
     crate::raw::give_resource_count(bin)
 }
 /// Port of erts/emulator/beam/erl_nif.c (enif_keep_resource): `erts_refc_inc`.
@@ -542,9 +572,9 @@ pub extern "C" fn enif_release_resource(data: *mut c_void) {
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_sizeof_resource(data: *mut c_void) -> usize {
     crate::raw::with_resource(data, |bin| {
-        bin.downcast_ref::<Resource>()
-            .expect("a resource binary")
-            .size
+        let resource = bin.downcast_ref::<Resource>().expect("a resource binary");
+        crate::raw::resource_monitor_data_size(resource)
+            .unwrap_or_else(|| bin.orig_size() - resource_magic_orig_size(0, false))
     })
     .unwrap_or(0)
 }
@@ -663,8 +693,11 @@ pub(crate) fn call_down(bin: &MagicBin, pid: Term, monitor: &[u8; 32]) -> bool {
 
 #[cfg(test)]
 mod orig_size_tests {
-    use super::resource_magic_orig_size;
-    use std::mem::size_of;
+    use super::*;
+    use arinsal_drv as _;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     #[test]
     fn orig_size_follows_enif_alloc_resource() {
@@ -675,5 +708,60 @@ mod orig_size_tests {
         const MONITORS: usize = size_of::<libc::pthread_mutex_t>() + 3 * size_of::<usize>();
         assert_eq!(resource_magic_orig_size(4, true), 40 + 8 + MONITORS);
         assert_eq!(resource_magic_orig_size(16, true), 40 + 16 + MONITORS);
+    }
+
+    #[test]
+    fn zero_binary_count_waits_for_the_resource_monitor_target() {
+        static DESTROYED: OnceLock<mpsc::Sender<usize>> = OnceLock::new();
+        static KIND: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        static ENTRY: crate::ErlNifEntry =
+            crate::ErlNifEntry::new(c"monitor_test", &[], Some(load), None, None);
+        extern "C" fn dtor(_: *mut ErlNifEnv, data: *mut c_void) {
+            DESTROYED
+                .get()
+                .unwrap()
+                .send(enif_sizeof_resource(data))
+                .unwrap();
+        }
+        extern "C" fn down(_: *mut ErlNifEnv, _: *mut c_void, _: *mut c_void, _: *mut c_void) {
+            panic!("a demonitor target does not call down");
+        }
+        extern "C" fn load(env: *mut ErlNifEnv, _: *mut *mut c_void, _: Term) -> c_int {
+            let callbacks =
+                ErlNifResourceTypeInit::with_stop_and_down(Some(dtor), None, Some(down));
+            let kind = enif_open_resource_type_x(
+                env,
+                c"monitored".as_ptr(),
+                &callbacks,
+                crate::ERL_NIF_RT_CREATE,
+                ptr::null_mut(),
+            );
+            KIND.store(kind, Ordering::Relaxed);
+            i32::from(kind.is_null())
+        }
+        arinsal_difftest::start_nif_test_scheduler();
+        let (destroyed, callback) = mpsc::channel();
+        DESTROYED.set(destroyed).unwrap();
+        let library = crate::static_nif_image(&ENTRY, "monitor_test")
+            .unwrap()
+            .commit(Term::NIL)
+            .unwrap();
+        library.commit_standalone_types();
+        let mut env = ErlNifEnv::independent();
+        let data = enif_alloc_resource(KIND.load(Ordering::Relaxed), 13);
+        assert_eq!(enif_sizeof_resource(data), 13);
+        let reference = enif_make_resource(&mut env, data);
+        let bin = reference.magic_owner().unwrap();
+        let weak = MagicBin::downgrade(&bin);
+        let monitor = crate::res_monitor::resource_monitor(&bin, Term::pid(1, 0).unwrap(), 1);
+        enif_release_resource(data);
+        drop(bin);
+        drop(env);
+        assert!(weak.upgrade().is_none());
+        arinsal_difftest::wait_for_nif_test_aux_work();
+        assert_eq!(callback.try_recv(), Err(mpsc::TryRecvError::Empty));
+        monitor.demonitored();
+        assert_eq!(callback.recv_timeout(Duration::from_secs(5)).unwrap(), 13);
+        assert_eq!(callback.try_recv(), Err(mpsc::TryRecvError::Empty));
     }
 }

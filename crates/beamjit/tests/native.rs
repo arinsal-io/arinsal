@@ -5,15 +5,37 @@ use arinsal_term_test_symbols as _;
 use arinsal_a64::enc::Gpr;
 use arinsal_beam::BeamFile;
 use arinsal_beamasm::{
-    ExitReason, ProcessHeader, SchedulerRegisters, module::BeamModuleAssembler,
-    raise_frag::RaiseFragments, rt::read_heap_word, yield_frag::YieldFragments,
+    ExitReason, ProcessHeader, SchedulerRegisters,
+    beam_asm_global::{BeamGlobalAssembler, ProcessMainRuntime, ProcessOffsets},
+    module::BeamModuleAssembler,
+    rt::read_heap_word,
 };
 use arinsal_beamjit::{ModuleEnv, compile_module_with_env};
 use similar_asserts::assert_eq;
 use std::{fs, process::Command, sync::OnceLock, time::Instant};
 
-static YIELD_FRAGMENTS: OnceLock<YieldFragments> = OnceLock::new();
-static RAISE_FRAGMENTS: OnceLock<RaiseFragments> = OnceLock::new();
+static GLOBAL_ASSEMBLER: OnceLock<BeamGlobalAssembler> = OnceLock::new();
+
+extern "C" fn unused_receive_helper(
+    _: *mut ProcessHeader,
+    _: i32,
+    _: i32,
+    _: *mut u64,
+    _: *mut i32,
+) -> i32 {
+    unreachable!("no case loops a mailbox")
+}
+
+extern "C" fn unused_decode_dist(
+    _: *mut ProcessHeader,
+    _: *mut arinsal_beamasm::ErtsMessage,
+) -> *mut arinsal_beamasm::ErtsMessage {
+    unreachable!("no case loops a mailbox")
+}
+
+extern "C" fn unused_wait(_: *mut ProcessHeader, _: usize) {
+    unreachable!("no case waits")
+}
 
 extern "C" fn build_stacktrace_for_compile(_header: *mut ProcessHeader, _trace: u64) -> u64 {
     0
@@ -48,23 +70,36 @@ impl TestProcess {
 
 /// The process-wide fragments (`ga`), built once as the VM builds them, with [`gc_hook`] as
 /// `erts_garbage_collect_nobump` and the `state` word of [`TestProcess`].
-fn yield_fragments() -> &'static YieldFragments {
-    YIELD_FRAGMENTS.get_or_init(|| {
-        YieldFragments::new(
+fn global_assembler() -> &'static BeamGlobalAssembler {
+    GLOBAL_ASSEMBLER.get_or_init(|| {
+        BeamGlobalAssembler::new(
+            ProcessOffsets {
+                state: std::mem::offset_of!(TestProcess, state) as u32,
+                sig_qs_save: 0,
+                message_term: 0,
+                def_arg_reg5: 0,
+            },
             gc_hook as *const () as usize,
-            std::mem::offset_of!(TestProcess, state) as u32,
+            exception_resolver as *const () as usize,
+            raise_class_for_compile as *const () as usize,
+            unused_receive_helper,
+            unused_decode_dist,
+            unused_wait,
+            unused_wait,
+            Default::default(),
+            ProcessMainRuntime::default(),
         )
         .unwrap()
     })
 }
 
 impl ModuleEnv for TestEnv {
-    fn yield_fragments(&self) -> arinsal_beamasm::yield_frag::YieldEntries {
-        yield_fragments().entries()
+    fn yield_fragments(&self) -> arinsal_beamasm::beam_asm_global::YieldEntries {
+        global_assembler().yield_entries()
     }
 
     fn raise_fragments(&self) -> (usize, usize, usize) {
-        let fragments = raise_fragments();
+        let fragments = global_assembler();
         (
             fragments.raise_shared(),
             fragments.raise_exception_shared(),
@@ -72,8 +107,17 @@ impl ModuleEnv for TestEnv {
         )
     }
 
+    fn map_error_fragments(&self) -> Option<(usize, usize, usize)> {
+        let fragments = global_assembler();
+        Some((
+            fragments.map_get_badmap(),
+            fragments.map_get_badkey(),
+            fragments.map_size_error(),
+        ))
+    }
+
     fn bif_fragments(&self) -> arinsal_beamasm::raise_frag::BifFragments {
-        raise_fragments().bif_fragments()
+        global_assembler().bif_fragments()
     }
 
     fn raise_class_helper(&self) -> usize {
@@ -151,12 +195,16 @@ impl ModuleEnv for TestEnv {
         0x0E00
     }
 
-    fn bif_mfa_function(&self, _module: &str, _function: &str, _arity: u8) -> Result<u64, String> {
+    fn bif_function(&self, _bif_number: i32) -> Result<u64, String> {
         Ok(0x0D00)
     }
 
+    fn bif_export_number(&self, _module: u32, _function: u32, _arity: u32) -> Result<i32, String> {
+        Ok(0)
+    }
+
     fn map_runtime(&self) -> arinsal_beamasm::map::MapRuntime {
-        map_fragments().runtime()
+        global_assembler().map_runtime()
     }
 
     fn exception_resolver(&self) -> arinsal_beamasm::catch::ExceptionResolver {
@@ -626,12 +674,6 @@ fn extended_x_fixtures_cover_op_families() {
     }
 }
 
-fn map_fragments() -> &'static arinsal_beamasm::map::MapFragments {
-    static FRAGMENTS: std::sync::OnceLock<arinsal_beamasm::map::MapFragments> =
-        std::sync::OnceLock::new();
-    FRAGMENTS.get_or_init(|| arinsal_beamasm::map::MapFragments::new(0).unwrap())
-}
-
 /// What the emitter reports of the functions (names, arities, entry labels, NIF stubs and the
 /// `-on_load` function) is what the decoded instructions give: the module code header of erts
 /// (`are_nifs`, `on_load`) is built from the same operations.
@@ -696,15 +738,4 @@ fn emitter_reports_functions_entry_labels_nif_stubs_and_on_load() {
         expected.iter().any(|function| function.3),
         "the fixture has a NIF stub"
     );
-}
-
-fn raise_fragments() -> &'static RaiseFragments {
-    RAISE_FRAGMENTS.get_or_init(|| {
-        RaiseFragments::new(
-            exception_resolver as *const () as usize,
-            raise_class_for_compile as *const () as usize,
-            yield_fragments().context_switch(),
-        )
-        .unwrap()
-    })
 }

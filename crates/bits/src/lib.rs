@@ -17,35 +17,12 @@
 //! assert_eq!(unsafe { binary.binary_ref() }.unwrap().bytes(), &[42]);
 //! ```
 //!
-//! `bs_start_match4` maps to [`start_match`], which returns a `SUB_BITS` term.
+//! The VM creates match contexts with `erts_bs_start_match_3` on a process heap.
 //! Import [`MatchOps`] for `bs_match` commands and the legacy get/skip forms.
 //! The term's mutable offset follows register copies and can be read through
 //! [`get_position`] or restored through [`set_position_term`].
 //! `bs_init_writable` maps to [`init_writable`].
 //!
-//! ```
-//! use arinsal_bits::{start_match, SegFlags, MatchOps};
-//! use arinsal_term::{TermBuilder, VecHeap};
-//! let mut heap = VecHeap::new();
-//! let binary = TermBuilder::new(&mut heap).binary(&[0, 0, 0, 3, 9, 8, 7]).unwrap();
-//! let ctx = start_match(binary, &mut heap).unwrap().unwrap();
-//! // {ensure_at_least,32,8}; the interpreter supplies the fail label.
-//! assert!(ctx.ensure_at_least(32, 8));
-//! // {integer,Live,Flags,32,1,Dst}: Live/Dst are handled by the interpreter.
-//! let len = ctx.get_integer(32, SegFlags::default(), &mut heap).unwrap().unwrap();
-//! let saved = ctx.position(); // bs_get_position
-//! assert!(ctx.match_integer(8, 9)); // {'=:=',nil,8,9}
-//! assert!(ctx.set_position(saved)); // bs_set_position
-//! // {binary,Live,Flags,Len,8,Dst}
-//! let payload = ctx.get_binary(len.as_small().unwrap() as usize * 8, &mut heap).unwrap().unwrap();
-//! assert_eq!(unsafe { payload.binary_ref() }.unwrap().bit_len(), 24);
-//! assert!(ctx.ensure_exactly(0)); // {ensure_exactly,0} / bs_test_tail2
-//! let tail = ctx.get_tail_unit(8, &mut heap).unwrap().unwrap(); // {get_tail,Live,8,Dst}
-//! assert_eq!(unsafe { tail.binary_ref() }.unwrap().bit_len(), 0);
-//! assert!(ctx.set_position(saved));
-//! assert!(ctx.skip(24)); // {skip,24} / bs_skip_bits2
-//! assert!(ctx.test_unit(8)); // bs_test_unit
-//! ```
 
 use arinsal_arith::{ArithError, big};
 use arinsal_term::{
@@ -1345,18 +1322,6 @@ fn f16_to_f64(raw: u16) -> f64 {
         }
         _ => sign * f64::from(1024 + mantissa) * 2f64.powi(i32::from(exponent) - 25),
     }
-}
-
-/// Start `bs_start_match4`, returning a heap term that survives register moves.
-pub fn start_match<H: HeapAlloc>(source: Term, heap: &mut H) -> Result<Option<Term>, BitsError> {
-    // Port of erts/emulator/beam/erl_bits.c:81 (erts_bs_start_match_3), OTP-29.1.1.
-    if source.classify() != arinsal_term::TermKind::Bitstring {
-        return Ok(None);
-    }
-    TermBuilder::new(heap)
-        .match_context(source)
-        .map(Some)
-        .map_err(|e| term_error(e, 0))
 }
 
 /// Encode `bs_get_position` as a small integer, or a positive bignum if needed.

@@ -342,10 +342,6 @@ pub(crate) fn erl_create_process(
     ) else {
         return Err(CreateError::Badarg);
     };
-    // `p->u.initial.arity` is a byte here (`Process::initial_mfa`).
-    if arity > usize::from(u8::MAX) {
-        return Err(CreateError::SystemLimit);
-    }
     let monitor_id = so.monitor.as_ref().and(monitor_id);
     let UnscheduledChild {
         mut spawned,
@@ -593,8 +589,13 @@ fn create_child(
         if let Some(off_heap) = so.off_heap_msgq {
             child.cold_mut().off_heap_msgq = off_heap;
         }
-        // `p->current = &p->u.initial`.
-        child.initial_mfa = Some((m, f, arity as u8));
+        // Port of erl_process.c:12614 (`p->current = &p->u.initial`), OTP-29.1.1.
+        child.initial = arinsal_term::ErtsCodeMfa {
+            module: Term::atom(m).tagged_word(),
+            function: Term::atom(f).tagged_word(),
+            arity,
+        };
+        child.heap.abi.current = std::ptr::from_ref(&child.initial).cast();
         child.group_leader = Some(group_leader);
         child.parent = Some(parent_pid);
         // `args` is copied with copy_struct_litopt and the three arg registers take mod, func

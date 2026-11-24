@@ -2205,15 +2205,16 @@ impl arinsal_drv::PortHost for DrvHost {
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c:3031 (erts_set_port_timer), OTP-29.1.1.
-    fn start_port_timer(&self, ms: u64, request: arinsal_drv::PortTimerRequest) -> Option<u64> {
+    fn start_port_timer(&self, ms: u64, request: arinsal_drv::PortTimerRequest) -> u64 {
         raw::start_port_timer(self.runtime, ms, request)
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c:3063 (erts_cancel_port_timer), OTP-29.1.1.
     fn cancel_port_timer(&self, handle: u64) {
-        if let Ok(scheduler) = self.runtime.scheduler() {
-            scheduler.cancel_port_timer(handle);
-        }
+        self.runtime
+            .scheduler()
+            .expect("VM ports are created after scheduler startup")
+            .cancel_port_timer(handle);
     }
 
     fn enqueue_port(&self, port: arinsal_drv::PortRef) {
@@ -2383,11 +2384,15 @@ fn send_open_reply(handle: &PortHandle, result: Result<(), Term>) {
 struct VmFdTable;
 
 impl arinsal_drv::FdTable for VmFdTable {
-    fn with_slot(&self, fd: i32, f: &mut dyn FnMut(&mut arinsal_drv::SelSlot)) -> i32 {
+    fn with_slot(&self, fd: i32, f: &mut dyn FnMut(&mut arinsal_drv::SelSlot, bool)) -> i32 {
         crate::check_io::with_sel(fd, f)
     }
 
-    fn input_task_executed(&self, fd: i32, f: &mut dyn FnMut(&mut arinsal_drv::SelSlot)) -> i32 {
+    fn input_task_executed(
+        &self,
+        fd: i32,
+        f: &mut dyn FnMut(&mut arinsal_drv::SelSlot, bool),
+    ) -> i32 {
         crate::check_io::input_task_executed(fd, f)
     }
 }
@@ -2900,11 +2905,8 @@ fn wake_suspended(scheduler: &Scheduler<Process>, pids: Vec<Pid>) {
 /// the end of the message queue.
 // Port of erts/emulator/beam/erl_proc_sig_queue.h:2397 (erts_msgq_set_save_end), OTP-29.1.1.
 pub(crate) fn set_save_end(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>) {
-    // erts_proc_sig_fetch(c_p). Fetching links queued messages and cannot fail: `push_message`
-    // only appends, so the Result is an internal invariant.
-    process
-        .fetch_signals(ctx)
-        .expect("fetching signals links queued messages and cannot fail");
+    // Port of erts_proc_sig_fetch(c_p): fetching only links queued messages.
+    process.fetch_signals(ctx);
     process.msgq_set_save_end();
 }
 

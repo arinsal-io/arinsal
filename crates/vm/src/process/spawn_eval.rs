@@ -31,8 +31,7 @@ impl Runtime {
         monitor: Option<crate::proc_create::DistOrigin>,
         parent: Option<&arinsal_etf::OwnedTerm>,
     ) -> Result<arinsal_sched::SpawnedProcess<crate::process::Message>, VmError> {
-        let arity = u8::try_from(args.len())
-            .map_err(|_| VmError::Unsupported("spawn: too many arguments".into()))?;
+        let arity = args.len();
         let (module_atom, function_atom, _) = mfa_atoms(module, function, arity)
             .ok_or_else(|| VmError::Unsupported("spawn: bad module or function name".into()))?;
         // Port of erts/emulator/beam/erl_process.c (erl_create_process: `arg_size =
@@ -155,8 +154,7 @@ impl Vm {
                 })?,
             );
         }
-        let arity = u8::try_from(args.len())
-            .map_err(|_| VmError::Load(format!("system process {module} arguments")))?;
+        let arity = args.len();
         let (module_atom, function_atom, _) = mfa_atoms(module, function, arity)
             .ok_or_else(|| VmError::Load(format!("{module}:{function}/{arity} name")))?;
         let args = arinsal_term::TermBuilder::new(&mut process.heap)
@@ -699,8 +697,8 @@ fn decode_carrier_reply(reply: arinsal_etf::OwnedTerm) -> Result<ScheduledResult
 fn mfa_atoms(
     module: &str,
     function: &str,
-    arity: u8,
-) -> Option<(arinsal_term::Atom, arinsal_term::Atom, u8)> {
+    arity: usize,
+) -> Option<(arinsal_term::Atom, arinsal_term::Atom, usize)> {
     let module = crate::atom_cache::put(module).as_atom()?;
     let function = crate::atom_cache::put(function).as_atom()?;
     Some((module, function, arity))

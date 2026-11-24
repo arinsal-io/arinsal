@@ -939,6 +939,27 @@ unsafe extern "C" {
         code: *const c_void,
         exit: *mut NativeExit,
     );
+    /// `Process *erts_schedule(ErtsSchedulerData *esdp, Process *p, int calls)`.
+    // Port of erts/emulator/beam/jit/arm/process_main.cpp (schedule_next), OTP-29.1.1.
+    pub fn erts_schedule(
+        esdp: *mut c_void,
+        p: *mut ProcessHeader,
+        calls: i32,
+    ) -> *mut ProcessHeader;
+    /// `void *erts_psd_get(Process *p, int ix)`.
+    pub fn erts_psd_get(c_p: *mut ProcessHeader, ix: i32) -> *mut c_void;
+    /// `void check_monitor_long_schedule(Process *, Uint64, ErtsCodePtr)`.
+    pub fn check_monitor_long_schedule(c_p: *mut ProcessHeader, start_time: u64, i: usize);
+    /// `Uint64 erts_timestamp_millis(void)`.
+    pub fn erts_timestamp_millis() -> u64;
+    /// `void copy_in_registers(Process *, Eterm *)`.
+    pub fn copy_in_registers(c_p: *mut ProcessHeader, registers: *mut u64);
+    /// `void copy_out_registers(Process *, Eterm *)`.
+    pub fn copy_out_registers(c_p: *mut ProcessHeader, registers: *mut u64);
+    /// `Uint erts_system_monitor_long_schedule`.
+    pub safe static erts_system_monitor_long_schedule: u64;
+    /// `erts_atomic32_t the_active_code_index`.
+    pub safe static the_active_code_index: u32;
 }
 
 /// `f_reg_array` lies past `add`'s 12-bit immediate: the bridge adds this 4 KiB-page part

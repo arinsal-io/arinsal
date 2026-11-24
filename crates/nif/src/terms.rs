@@ -857,7 +857,7 @@ pub extern "C" fn enif_inspect_iolist_as_binary(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_self(e: *mut ErlNifEnv, out: *mut Term) -> *mut Term {
-    let Some(pid) = env(e).pid else {
+    let Some(pid) = env(e).process_pid() else {
         return ptr::null_mut();
     };
     if out.is_null() {

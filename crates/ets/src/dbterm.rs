@@ -15,6 +15,8 @@ use std::cmp::Ordering;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
+pub(crate) mod raw_select;
+
 const PSEUDO_DELETED_BIT: u64 = 1 << 63;
 
 const TERM_WORDS_BITS: u32 = 48;
@@ -1198,8 +1200,8 @@ impl StackStorage for OwnedStackSlots {
         self.0.pop()
     }
 
-    fn top(&self, _pos: usize) -> Option<NonNull<TreeNode>> {
-        self.0.last().copied()
+    fn top(&self, pos: usize) -> Option<NonNull<TreeNode>> {
+        self.0.get(pos.checked_sub(1)?).copied()
     }
 }
 
@@ -1289,8 +1291,8 @@ impl<S: StackStorage> DbTreeStack<S> {
         self.pos = 0;
     }
 
-    fn push(&mut self, node: &TreeNode) {
-        self.entries.push(self.pos, NonNull::from(node));
+    fn push(&mut self, node: &TreeDbTerm) {
+        self.entries.push(self.pos, node.ptr);
         self.pos += 1;
     }
 
@@ -1327,10 +1329,10 @@ impl<S: StackStorage> DbTreeStack<S> {
     /// Push the path from `root` down to its first object (`db_first_tree_common`'s walk);
     /// false for an empty tree.
     pub(crate) fn push_left_spine(&mut self, root: &Link) -> bool {
-        let Some(mut this) = root.as_deref() else {
+        let Some(mut this) = root.as_ref() else {
             return false;
         };
-        while let Some(left) = this.prefix.left.as_deref() {
+        while let Some(left) = this.prefix.left.as_ref() {
             self.push(this);
             this = left;
         }
@@ -1340,15 +1342,48 @@ impl<S: StackStorage> DbTreeStack<S> {
 
     /// Push the path from `root` down to its last object (`db_last_tree_common`'s walk).
     pub(crate) fn push_right_spine(&mut self, root: &Link) -> bool {
-        let Some(mut this) = root.as_deref() else {
+        let Some(mut this) = root.as_ref() else {
             return false;
         };
-        while let Some(right) = this.prefix.right.as_deref() {
+        while let Some(right) = this.prefix.right.as_ref() {
             self.push(this);
             this = right;
         }
         self.push(this);
         true
+    }
+
+    /// Find the first key accepted by a monotone bound while building the path used by
+    /// `find_next` or `find_prev` for the rest of the traversal.
+    // Port of erts/emulator/beam/erl_db_tree.c (`find_next_from_pb_key`,
+    // `find_prev_from_pb_key`), OTP-29.1.1.
+    pub(crate) fn find_first_eligible<'a>(
+        &mut self,
+        root: &'a Link,
+        reverse: bool,
+        keypos: usize,
+        eligible: impl Fn(Term) -> bool,
+    ) -> Option<&'a TreeNode> {
+        self.clear();
+        self.slot = 0;
+        let mut this = root.as_ref();
+        let mut candidate = 0;
+        while let Some(node) = this {
+            self.push(node);
+            let accepted = eligible(node.key(keypos));
+            if accepted {
+                candidate = self.pos;
+            }
+            this = if accepted == reverse {
+                node.prefix.right.as_ref()
+            } else {
+                node.prefix.left.as_ref()
+            };
+        }
+        while self.pos > candidate {
+            self.pop();
+        }
+        self.top(root)
     }
 
     /// Move the stack top to `slot`, forward or back, inside the tree whose nodes the stack
@@ -1359,13 +1394,13 @@ impl<S: StackStorage> DbTreeStack<S> {
         let mut this = self.top(tree)?;
         while self.slot != slot {
             if slot > self.slot {
-                if let Some(right) = this.prefix.right.as_deref() {
-                    this = right;
-                    while let Some(left) = this.prefix.left.as_deref() {
-                        self.push(this);
-                        this = left;
+                if let Some(mut child) = this.prefix.right.as_ref() {
+                    while let Some(left) = child.prefix.left.as_ref() {
+                        self.push(child);
+                        child = left;
                     }
-                    self.push(this);
+                    self.push(child);
+                    this = child;
                 } else {
                     loop {
                         let tmp = self.pop().expect("stack is not empty here");
@@ -1382,13 +1417,13 @@ impl<S: StackStorage> DbTreeStack<S> {
                 }
                 self.slot += 1;
             } else {
-                if let Some(left) = this.prefix.left.as_deref() {
-                    this = left;
-                    while let Some(right) = this.prefix.right.as_deref() {
-                        self.push(this);
-                        this = right;
+                if let Some(mut child) = this.prefix.left.as_ref() {
+                    while let Some(right) = child.prefix.right.as_ref() {
+                        self.push(child);
+                        child = right;
                     }
-                    self.push(this);
+                    self.push(child);
+                    this = child;
                 } else {
                     loop {
                         let tmp = self.pop().expect("stack is not empty here");
@@ -1417,25 +1452,24 @@ impl<S: StackStorage> DbTreeStack<S> {
         key: Term,
         keypos: usize,
     ) -> Option<&'a TreeNode> {
-        let mut this = match self.top(root) {
-            Some(node) if cmp(key, node.key(keypos)) == Ordering::Equal => node,
-            Some(_) => {
-                self.clear();
-                self.slot = 0;
-                root.as_deref()?
-            }
-            None => root.as_deref()?,
-        };
+        if self
+            .top(root)
+            .is_some_and(|node| cmp(key, node.key(keypos)) != Ordering::Equal)
+        {
+            self.clear();
+            self.slot = 0;
+        }
         let mut found_next = false;
         if self.is_empty() {
+            let mut this = root.as_ref()?;
             loop {
                 self.push(this);
                 match cmp(key, this.key(keypos)) {
-                    Ordering::Greater => match this.prefix.right.as_deref() {
+                    Ordering::Greater => match this.prefix.right.as_ref() {
                         Some(right) => this = right,
                         None => break,
                     },
-                    Ordering::Less => match this.prefix.left.as_deref() {
+                    Ordering::Less => match this.prefix.left.as_ref() {
                         Some(left) => this = left,
                         None => {
                             found_next = true;
@@ -1447,14 +1481,15 @@ impl<S: StackStorage> DbTreeStack<S> {
             }
         }
 
+        let mut this = self.top(root)?;
         if !found_next {
-            if let Some(right) = this.prefix.right.as_deref() {
-                this = right;
-                self.push(this);
-                while let Some(left) = this.prefix.left.as_deref() {
-                    this = left;
-                    self.push(this);
+            if let Some(mut child) = this.prefix.right.as_ref() {
+                self.push(child);
+                while let Some(left) = child.prefix.left.as_ref() {
+                    child = left;
+                    self.push(child);
                 }
+                this = child;
             } else {
                 let mut child = self.pop()?;
                 loop {
@@ -1490,25 +1525,24 @@ impl<S: StackStorage> DbTreeStack<S> {
         key: Term,
         keypos: usize,
     ) -> Option<&'a TreeNode> {
-        let mut this = match self.top(root) {
-            Some(node) if cmp(key, node.key(keypos)) == Ordering::Equal => node,
-            Some(_) => {
-                self.clear();
-                self.slot = 0;
-                root.as_deref()?
-            }
-            None => root.as_deref()?,
-        };
+        if self
+            .top(root)
+            .is_some_and(|node| cmp(key, node.key(keypos)) != Ordering::Equal)
+        {
+            self.clear();
+            self.slot = 0;
+        }
         let mut found_prev = false;
         if self.is_empty() {
+            let mut this = root.as_ref()?;
             loop {
                 self.push(this);
                 match cmp(key, this.key(keypos)) {
-                    Ordering::Less => match this.prefix.left.as_deref() {
+                    Ordering::Less => match this.prefix.left.as_ref() {
                         Some(left) => this = left,
                         None => break,
                     },
-                    Ordering::Greater => match this.prefix.right.as_deref() {
+                    Ordering::Greater => match this.prefix.right.as_ref() {
                         Some(right) => this = right,
                         None => {
                             found_prev = true;
@@ -1520,14 +1554,15 @@ impl<S: StackStorage> DbTreeStack<S> {
             }
         }
 
+        let mut this = self.top(root)?;
         if !found_prev {
-            if let Some(left) = this.prefix.left.as_deref() {
-                this = left;
-                self.push(this);
-                while let Some(right) = this.prefix.right.as_deref() {
-                    this = right;
-                    self.push(this);
+            if let Some(mut child) = this.prefix.left.as_ref() {
+                self.push(child);
+                while let Some(right) = child.prefix.right.as_ref() {
+                    child = right;
+                    self.push(child);
                 }
+                this = child;
             } else {
                 let mut child = self.pop()?;
                 loop {

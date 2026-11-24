@@ -4,22 +4,22 @@
 //! as its safety argument, so call sites stay free of repeated blocks.
 use crate::ErlNifEnv;
 use crate::binref::NifBinary;
+use crate::res_monitor::ResourceMonitors;
+use crate::resources::{MONITORS_SIZE, Resource};
 use arinsal_term::raw::magic_bin::MagicMonitor;
 use arinsal_term::{
-    BinaryOwner, BinaryRef, ExternalBinary, FloatRef, ListIter, MagicBin, MagicPayload, MagicRef,
-    Term, TermBuilder, TupleRef,
+    BinaryOwner, BinaryRef, ExternalBinary, FloatRef, ListIter, MagicBin, MagicDestructor,
+    MagicPayload, MagicRef, Term, TermBuilder, TupleRef, ZeroCountMagicBin,
 };
 use std::ffi::{CStr, c_char, c_uint, c_void};
-use std::sync::Arc;
 
 // `erl_nif.c` calls these emulator functions through declarations in its headers. The NIF
 // crate uses the same link-time contract for the two process-signal operations it owns.
 unsafe extern "Rust" {
     fn erts_proc_sig_send_monitor(
         target: Term,
-        id: u64,
-        monitor: Arc<crate::res_monitor::ResourceMonitor>,
-    ) -> bool;
+        monitor: crate::res_monitor::ResourceMonitor,
+    ) -> Result<(), crate::res_monitor::ResourceMonitor>;
     #[link_name = "erts_proc_sig_send_demonitor"]
     fn c_erts_proc_sig_send_demonitor(target: Term, id: u64);
 }
@@ -32,12 +32,11 @@ pub(crate) extern "Rust" fn erts_proc_sig_send_demonitor(_target: Term, _id: u64
 /// Send the target half of a resource monitor through the emulator signal path.
 pub(crate) fn send_resource_monitor(
     target: Term,
-    id: u64,
-    monitor: Arc<crate::res_monitor::ResourceMonitor>,
-) -> bool {
+    monitor: crate::res_monitor::ResourceMonitor,
+) -> Result<(), crate::res_monitor::ResourceMonitor> {
     // SAFETY: the VM executable defines this symbol with the matching Rust ABI and owns the
-    // process signal path; the Arc transfers the target half to that path.
-    unsafe { erts_proc_sig_send_monitor(target, id, monitor) }
+    // process signal path, which accepts ownership or returns the rejected target.
+    unsafe { erts_proc_sig_send_monitor(target, monitor) }
 }
 
 /// Send the demonitor signal through the emulator signal path.
@@ -47,38 +46,79 @@ pub(crate) fn send_resource_demonitor(target: Term, id: u64) {
     unsafe { c_erts_proc_sig_send_demonitor(target, id) }
 }
 
-/// A magic payload whose destructor defers payload destruction until its monitor state reaches
-/// zero, and whose monitor state stays at a stable address inside the payload.
-///
-/// # Safety
-/// `monitor_state` must return the same state that the payload's magic destructor checks before
-/// dropping the payload. The state must remain allocated until all counts added through it have
-/// been released.
-pub unsafe trait MonitoredResourcePayload: MagicPayload {
-    /// The payload's monitor state, if this resource supports process monitors.
-    fn monitor_state(&self) -> Option<&crate::res_monitor::ResourceMonitors>;
+// SAFETY: the pointer is initialized before the binary is published and the monitor state
+// is protected by its mutex until the last target acknowledgment.
+unsafe impl Send for crate::resources::Resource {}
+// SAFETY: the monitor pointer is immutable after publication and only read with a binary
+// count or monitor count. Resource type access is synchronized by the type itself.
+unsafe impl Sync for crate::resources::Resource {}
 
-    /// The monitor state reached from an already protected target half.
-    fn monitor_state_from_bin(bin: &MagicMonitor) -> &crate::res_monitor::ResourceMonitors {
-        Self::monitor_state(
-            bin.downcast_ref::<Self>()
-                .expect("a resource monitor holds its payload type"),
-        )
-        .expect("a monitored payload has monitor state")
-    }
+// SAFETY: this destructor identifies Resource and transfers its zero-count binary to
+// run_resource_dtor, which finalizes it only after the last monitor acknowledgment.
+unsafe impl MagicPayload for Resource {
+    const DESTRUCTOR: MagicDestructor = crate::resources::nif_resource_dtor_prologue;
+}
 
-    /// The monitor state reached from a counted owner, if this payload supports monitors.
-    fn monitor_state_from_owner(owner: &MagicBin) -> Option<&crate::res_monitor::ResourceMonitors> {
-        owner.downcast_ref::<Self>().and_then(Self::monitor_state)
+const _: () = assert!(std::mem::size_of::<ResourceMonitors>() <= MONITORS_SIZE);
+const _: () = assert!(std::mem::align_of::<ResourceMonitors>() <= 8);
+
+/// Port of erts/emulator/beam/erl_nif.c (enif_alloc_resource), OTP-29.1.1.
+pub(crate) fn init_resource_monitors(bin: &MagicBin, data: *mut u8, size: usize) {
+    let resource = bin.downcast_ref::<Resource>().expect("a resource binary");
+    // SAFETY: the fresh allocation has room for the aligned state after its user bytes.
+    // The only binary count belongs to the allocating thread and has not been published.
+    unsafe {
+        let monitors = data
+            .add(size.next_multiple_of(8))
+            .cast::<ResourceMonitors>();
+        monitors.write(ResourceMonitors::new(size));
+        resource.monitors.get().write(monitors);
     }
 }
 
-// SAFETY: the resource destructor reads this same embedded monitor state before it may drop the
-// payload; the magic block keeps the state at a stable address until its monitor count is zero.
-unsafe impl MonitoredResourcePayload for crate::resources::Resource {
-    fn monitor_state(&self) -> Option<&crate::res_monitor::ResourceMonitors> {
-        self.monitors.as_ref()
+pub(crate) fn resource_monitors(resource: &Resource) -> Option<&ResourceMonitors> {
+    // SAFETY: the allocation initialized this pointer before it published the resource.
+    // Its monitor state remains live through the borrow, which holds a binary or monitor count.
+    unsafe { (*resource.monitors.get()).as_ref() }
+}
+
+/// Read `user_data_sz` while the binary is allocated, including inside its user destructor.
+pub(crate) fn resource_monitor_data_size(resource: &Resource) -> Option<usize> {
+    // SAFETY: `user_data_size` is initialized independently of the monitor lock and does not
+    // need a reference to the monitor state, whose lock may already have been destroyed.
+    unsafe {
+        let monitors = *resource.monitors.get();
+        (!monitors.is_null()).then(|| (&raw const (*monitors).user_data_size).read())
     }
+}
+
+pub(crate) fn destroy_resource_monitors(resource: &Resource) {
+    // SAFETY: the destructor owns the zero-count binary and has observed the last target
+    // acknowledgment under the monitor mutex. No reader can reach the trailing state now.
+    unsafe { (*resource.monitors.get()).drop_in_place() };
+}
+
+/// Port of erts/emulator/beam/erl_nif.c (run_resource_dtor), OTP-29.1.1.
+pub(crate) fn free_resource_binary(bin: ZeroCountMagicBin) {
+    // SAFETY: this pass drained the monitors and returned from the user destructor.
+    unsafe { bin.free::<Resource>() };
+}
+
+/// Adopt the count returned by `enif_alloc_resource`.
+///
+/// # Safety
+/// `data` must be the live data pointer carrying the allocation's count, transferred once.
+pub unsafe fn adopt_allocated_resource(data: *mut c_void) -> MagicBin {
+    // SAFETY: the caller transferred the allocation count by contract.
+    unsafe { adopt_resource_count(data) }.expect("an allocated NIF resource")
+}
+
+/// Borrow the resource count that keeps an NIF callback's data live.
+///
+/// # Safety
+/// The callback caller must keep one live resource count throughout `visit`.
+pub unsafe fn with_callback_resource(data: *mut c_void, visit: impl FnOnce(&MagicBin)) {
+    with_resource(data, visit).expect("a live callback resource");
 }
 
 /// Port of erts/emulator/beam/erl_nif.c:3206 (`enif_make_resource_binary`), OTP-29.1.1.
@@ -199,25 +239,17 @@ pub(crate) fn release_resource(data: *mut c_void) {
 
 /// Makes a weak monitor handle after the corresponding `ErtsResourceMonitors.refc` count was
 /// added for `owner`.
-pub(crate) fn monitor_ref<T: MagicPayload>(
-    owner: &MagicBin,
-    count: &crate::res_monitor::ResourceMonitorCount,
-    monitor_state: &crate::res_monitor::ResourceMonitors,
-) -> Option<MagicMonitor> {
-    if !count.matches(owner, monitor_state) {
-        return None;
-    }
-    // SAFETY: `ResourceMonitorCount` proves the external monitor count keeps this payload live.
-    unsafe { owner.monitor_ref::<T>() }
+pub(crate) fn monitor_ref(owner: &MagicBin, target: Term, id: u64) -> MagicMonitor {
+    let resource = owner.downcast_ref::<Resource>().expect("a resource binary");
+    let state = resource_monitors(resource).expect("a resource with monitors");
+    state.add(target, id);
+    // SAFETY: the count just inserted into this payload keeps it live until the target event.
+    unsafe { owner.monitor_ref::<Resource>() }.expect("a monitored resource matches its binary")
 }
 
 /// Runs the deferred resource destructor after the final monitor count was released.
-pub(crate) fn finish_dead_monitor(
-    bin: &MagicMonitor,
-    dead: crate::res_monitor::DeadResourceMonitor,
-) {
-    assert_eq!(bin.block_address(), dead.block);
-    // SAFETY: the token is created only after `ResourceMonitors` reaches zero while dying.
+pub(crate) fn finish_dead_monitor(bin: &MagicMonitor) {
+    // SAFETY: the target event only calls this after releasing the last count while dying.
     unsafe { bin.finish_dead() };
 }
 
@@ -271,6 +303,11 @@ pub(crate) fn environment_pid(env: *mut ErlNifEnv) -> Option<Term> {
         return None;
     }
     deref(env).process_pid()
+}
+
+/// Whether a live environment carries the process pointer from `erts_pre_nif`.
+pub(crate) fn environment_is_process_bound(env: *mut ErlNifEnv) -> bool {
+    !env.is_null() && deref(env).is_process_bound()
 }
 
 /// The NUL-terminated string a NIF passed.

@@ -153,7 +153,43 @@ impl MonLnkNode {
 
 /// Order of keys in a tree (erts `ml_cmp_keys` for the key kinds this tree holds).
 pub(crate) trait KeyOrder {
-    fn compare(left: u64, right: u64) -> Ordering;
+    type Key: Copy;
+
+    fn from_id(id: u64) -> Self::Key;
+    fn compare(left: Self::Key, right: Self::Key) -> Ordering;
+}
+
+/// The inline reference-number bytes compared by `ml_cmp_keys`'s `sys_memcmp`.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(crate) struct ReferenceKey([u8; 3 * std::mem::size_of::<u32>()]);
+
+impl ReferenceKey {
+    fn from_id(id: u64) -> Self {
+        let words = arinsal_sched::unique::ordinary_ref_words(id);
+        let mut bytes = [0; 3 * std::mem::size_of::<u32>()];
+        for (index, word) in words.into_iter().enumerate() {
+            bytes[index * 4..index * 4 + 4].copy_from_slice(&word.to_ne_bytes());
+        }
+        Self(bytes)
+    }
+
+    fn id(self) -> u64 {
+        let words = std::array::from_fn(|index| {
+            u32::from_ne_bytes(self.0[index * 4..index * 4 + 4].try_into().unwrap())
+        });
+        arinsal_sched::unique::ordinary_ref_key(words)
+    }
+}
+
+/// The ordinary reference thing copied into `ErtsMonitorDataHeap.ref_heap`.
+// Port of erts/emulator/beam/erl_term.h (ERTS_REF_THING_HEADER, ERTS_ORDINARY_REF_MARKER), OTP-29.1.1.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InlineReference {
+    header: u64,
+    marker: u32,
+    numbers: ReferenceKey,
 }
 
 /// References compare as erts compares internal references: `ml_cmp_keys` uses `sys_memcmp` on
@@ -161,12 +197,18 @@ pub(crate) trait KeyOrder {
 pub(crate) struct ReferenceOrder;
 
 impl KeyOrder for ReferenceOrder {
+    type Key = ReferenceKey;
+
     /// Port of erts/emulator/beam/erl_monitor_link.c (`ml_cmp_keys`), OTP-29.1.1: compare the
-    /// same in-memory reference-number bytes as `sys_memcmp` without building byte iterators.
-    fn compare(left: u64, right: u64) -> Ordering {
-        let left = arinsal_sched::unique::ordinary_ref_words(left).map(u32::to_le_bytes);
-        let right = arinsal_sched::unique::ordinary_ref_words(right).map(u32::to_le_bytes);
-        left.cmp(&right)
+    /// inline reference-number bytes in the same order as `sys_memcmp`.
+    #[inline(always)]
+    fn from_id(id: u64) -> Self::Key {
+        ReferenceKey::from_id(id)
+    }
+
+    #[inline(always)]
+    fn compare(left: Self::Key, right: Self::Key) -> Ordering {
+        left.0.cmp(&right.0)
     }
 }
 
@@ -174,12 +216,19 @@ impl KeyOrder for ReferenceOrder {
 pub(crate) struct PidOrder;
 
 impl KeyOrder for PidOrder {
+    type Key = u64;
+
     /// Port of erts/emulator/beam/erl_monitor_link.c (ml_cmp_keys), OTP-29.1.1: immediate
     /// keys by value before boxed external pid keys, which compare by their contents. The
     /// external tag is the top two bits, so a plain `u64` compare already orders an internal
     /// key before an external one; only two external keys need the boxed compare.
     #[inline(always)]
-    fn compare(left: u64, right: u64) -> Ordering {
+    fn from_id(id: u64) -> Self::Key {
+        id
+    }
+
+    #[inline(always)]
+    fn compare(left: Self::Key, right: Self::Key) -> Ordering {
         if left & right & EXTERNAL_KEY == EXTERNAL_KEY {
             return external_keys_cmp(left, right);
         }
@@ -215,7 +264,7 @@ pub(crate) struct ContainedNode<H> {
 }
 
 /// Read a node's key through its key offset (`ml_get_key`).
-fn node_key(node: NodePtr) -> u64 {
+fn node_key<K: Copy>(node: NodePtr) -> K {
     // SAFETY: `node` points to a live node inside the allocation it was created in, with the
     // full provenance of that allocation; `key_offset` was set at creation to the distance from
     // the node to a `u64` key in the same allocation that is never written after creation.
@@ -224,7 +273,7 @@ fn node_key(node: NodePtr) -> u64 {
         node.as_ptr()
             .cast::<u8>()
             .add(key_offset)
-            .cast::<u64>()
+            .cast::<K>()
             .read()
     }
 }
@@ -352,7 +401,7 @@ impl<H: NodeHandle> MonLnkTree<H> {
     /// `mon_lnk_rbt_lookup`.
     // Port of erts/emulator/beam/erl_rbtree.h:1252 (`mon_lnk_rbt_lookup`), OTP-29.1.1.
     #[inline]
-    fn lookup_node(&self, key: u64) -> Option<NodePtr> {
+    fn lookup_node(&self, key: <H::Order as KeyOrder>::Key) -> Option<NodePtr> {
         let mut x = self.root?;
         loop {
             match H::Order::compare(key, node_key(x)) {
@@ -487,7 +536,7 @@ impl<H: NodeHandle> MonLnkTree<H> {
     // Port of erts/emulator/beam/erl_rbtree.h:1056 (`mon_lnk_rbt_insert_aux__`), OTP-29.1.1.
     #[inline]
     fn insert_aux(&mut self, n: NodePtr, lookup: bool) -> Option<NodePtr> {
-        let key = node_key(n);
+        let key = node_key::<<H::Order as KeyOrder>::Key>(n);
         *tree_links_mut(n) = TreeLinks {
             parent: 0,
             right: None,
@@ -535,7 +584,10 @@ impl<H: NodeHandle> MonLnkTree<H> {
     pub(crate) fn insert(&mut self, handle: H) {
         let node = handle.into_node();
         debug_assert_eq!(node_flags(node) & node_flag::IN_TABLE, 0);
-        debug_assert!(self.lookup_node(node_key(node)).is_none());
+        debug_assert!(
+            self.lookup_node(node_key::<<H::Order as KeyOrder>::Key>(node))
+                .is_none()
+        );
         self.insert_aux(node, false);
         set_node_flags(node, node_flags(node) | node_flag::IN_TABLE);
     }
@@ -687,7 +739,7 @@ impl<H: NodeHandle> MonLnkTree<H> {
 
     /// `erts_monitor_tree_delete` / `erts_link_tree_delete` of the node with `key`.
     pub(crate) fn remove(&mut self, key: u64) -> Option<H> {
-        let node = self.lookup_node(key)?;
+        let node = self.lookup_node(H::Order::from_id(key))?;
         self.delete_node(node);
         set_node_flags(node, node_flags(node) & !node_flag::IN_TABLE);
         Some(H::from_node(ContainedNode {
@@ -703,7 +755,7 @@ impl<H: NodeHandle> MonLnkTree<H> {
         key: u64,
         predicate: impl FnOnce(u32) -> bool,
     ) -> Result<Option<H>, u32> {
-        let Some(node) = self.lookup_node(key) else {
+        let Some(node) = self.lookup_node(H::Order::from_id(key)) else {
             return Ok(None);
         };
         let flags = node_flags(node);
@@ -974,8 +1026,8 @@ pub struct MonitorData<I: MonitorDataPart, O: MonitorDataPart, S = ()> {
     /// may read the shared fields, so they are interior-mutable.
     origin: UnsafeCell<MonLnkNode>,
     target: UnsafeCell<MonLnkNode>,
-    /// `ref`: the key of both halves.
-    reference: u64,
+    /// The copied ordinary reference thing (`ErtsMonitorDataHeap.ref_heap`).
+    reference: InlineReference,
     /// References held by both halves and any in-flight signal (`ErtsMonitorData.refc`).
     reference_count: AtomicU32,
     info: std::mem::ManuallyDrop<I>,
@@ -1556,32 +1608,25 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
         }
         let origin_flags = data_flags | reference.flags;
         let target_flags = data_flags | (reference.flags & node_flag::PID_REF);
-        let key_offset = offset_of!(MonitorData<I, O, S>, reference);
+        let key_offset =
+            offset_of!(MonitorData<I, O, S>, reference) + offset_of!(InlineReference, numbers);
         let origin_offset = offset_of!(MonitorData<I, O, S>, origin);
         let target_offset = offset_of!(MonitorData<I, O, S>, target);
-        let init = || MonitorData {
-            origin: UnsafeCell::new(MonLnkNode::new(
-                target,
-                origin_offset,
-                key_offset - origin_offset,
-                kind | origin_flags,
-            )),
-            target: UnsafeCell::new(MonLnkNode::new(
-                origin,
-                target_offset,
-                key_offset - target_offset,
-                kind | target_flags | node_flag::TARGET,
-            )),
-            reference: reference.id,
-            reference_count: AtomicU32::new(2),
-            info: std::mem::ManuallyDrop::new(info),
-            origin_state: UnsafeCell::new(std::mem::ManuallyDrop::new(origin_state)),
-            _signal: PhantomData,
-        };
-        let (origin_owner, target_owner) = match ix {
-            Some(ix) => arinsal_alloc::typed::FixAllocArc::new_pair_with_at(ix, init),
-            None => arinsal_alloc::typed::FixAllocArc::new_pair_with(init),
-        }
+        let owner_ix = ix.unwrap_or_else(arinsal_alloc::instances::thread_alloc_ix);
+        let (origin_owner, target_owner) = raw::create_monitor_pair(
+            owner_ix,
+            reference.id,
+            target,
+            origin,
+            kind | origin_flags,
+            kind | target_flags | node_flag::TARGET,
+            u16::try_from(origin_offset).expect("monitor origin offset fits"),
+            u16::try_from(target_offset).expect("monitor target offset fits"),
+            u16::try_from(key_offset - origin_offset).expect("monitor origin key offset fits"),
+            u16::try_from(key_offset - target_offset).expect("monitor target key offset fits"),
+            info,
+            origin_state,
+        )
         .expect("the MONITOR fixed-size allocation must be available");
         (
             Self {
@@ -1682,7 +1727,10 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
     }
 
     pub(crate) fn reference(self) -> u64 {
-        MonitorData::<I, O, S>::from_node(self.node).reference
+        MonitorData::<I, O, S>::from_node(self.node)
+            .reference
+            .numbers
+            .id()
     }
 
     pub(crate) fn reference_creator(self) -> Option<u64> {
@@ -1775,18 +1823,42 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorMut<'a, I, O, S> {
 }
 
 impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
+    /// Look up, check the demonitor flags, and delete the found origin half as `bif.c` does.
+    // Port of erts/emulator/beam/bif.c:437 (`demonitor`) and erl_monitor_link.c
+    // (`erts_monitor_tree_lookup`, `erts_monitor_tree_delete`), OTP-29.1.1.
+    pub(crate) fn remove_for_demonitor(
+        &mut self,
+        reference: u64,
+    ) -> Result<Option<Monitor<I, O, S>>, u32> {
+        let Some(node) = self.lookup_node(ReferenceOrder::from_id(reference)) else {
+            return Ok(None);
+        };
+        let flags = node_flags(node);
+        if flags & node_flag::TYPE_MASK == node_type::MONITOR_ALIAS {
+            return Err(flags);
+        }
+        if flags & node_flag::SPAWN_PENDING != 0 {
+            return Ok(None);
+        }
+        self.delete_node(node);
+        set_node_flags(node, node_flags(node) & !node_flag::IN_TABLE);
+        Ok(Some(Monitor::from_node(ContainedNode {
+            node,
+            _handle: PhantomData,
+        })))
+    }
+
     /// Take the target half of `origin`'s monitor out of this tree, if it is here: the
-    /// `ERTS_MON_TYPE_DIST_PROC` case of a demonitor signal carrying the origin half
-    /// (erl_proc_sig_queue.c, ERTS_SIG_Q_OP_DEMONITOR).
+    /// `ERTS_MON_TYPE_DIST_PROC` case of a demonitor signal carrying the origin half.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:6229
+    // (`erts_proc_sig_handle_incoming`, ERTS_SIG_Q_OP_DEMONITOR), OTP-29.1.1.
     pub(crate) fn remove_target_of(
         &mut self,
         origin: &Monitor<I, O, S>,
     ) -> Option<Monitor<I, O, S>> {
         let data = MonitorData::<I, O, S>::from_node(origin.node);
         let target = data.target_node();
-        if node_flags(target) & node_flag::IN_TABLE == 0
-            || self.lookup_node(data.reference) != Some(target)
-        {
+        if node_flags(target) & node_flag::IN_TABLE == 0 {
             return None;
         }
         self.delete_node(target);
@@ -1799,17 +1871,19 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
 
     /// `erts_monitor_tree_lookup`.
     pub(crate) fn get(&self, reference: u64) -> Option<MonitorRef<'_, I, O, S>> {
-        self.lookup_node(reference).map(|node| MonitorRef {
-            node,
-            _monitor: PhantomData,
-        })
+        self.lookup_node(ReferenceOrder::from_id(reference))
+            .map(|node| MonitorRef {
+                node,
+                _monitor: PhantomData,
+            })
     }
 
     pub(crate) fn get_mut(&mut self, reference: u64) -> Option<MonitorMut<'_, I, O, S>> {
-        self.lookup_node(reference).map(|node| MonitorMut {
-            node,
-            _monitor: PhantomData,
-        })
+        self.lookup_node(ReferenceOrder::from_id(reference))
+            .map(|node| MonitorMut {
+                node,
+                _monitor: PhantomData,
+            })
     }
 
     /// The origin state of the origin half with `reference`; `None` when there is none or the
@@ -2555,17 +2629,19 @@ impl LinkMut<'_> {
 impl MonLnkTree<Link> {
     /// `erts_link_tree_lookup`.
     pub(crate) fn get(&self, other: u64) -> Option<LinkRef<'_>> {
-        self.lookup_node(other).map(|node| LinkRef {
-            node,
-            _link: PhantomData,
-        })
+        self.lookup_node(PidOrder::from_id(other))
+            .map(|node| LinkRef {
+                node,
+                _link: PhantomData,
+            })
     }
 
     pub(crate) fn get_mut(&mut self, other: u64) -> Option<LinkMut<'_>> {
-        self.lookup_node(other).map(|node| LinkMut {
-            node,
-            _link: PhantomData,
-        })
+        self.lookup_node(PidOrder::from_id(other))
+            .map(|node| LinkMut {
+                node,
+                _link: PhantomData,
+            })
     }
 
     /// Port of erts/emulator/beam/erl_monitor_link.c (erts_link_internal_tree_lookup_create),
@@ -2576,7 +2652,7 @@ impl MonLnkTree<Link> {
         other: u64,
         create: impl FnOnce() -> Link,
     ) -> (LinkMut<'_>, bool) {
-        if let Some(node) = self.lookup_node(other) {
+        if let Some(node) = self.lookup_node(PidOrder::from_id(other)) {
             return (
                 LinkMut {
                     node,
@@ -2607,7 +2683,7 @@ impl MonLnkTree<Link> {
         other: u64,
         delete: impl FnOnce(LinkRef<'_>) -> bool,
     ) -> Option<Link> {
-        let node = self.lookup_node(other)?;
+        let node = self.lookup_node(PidOrder::from_id(other))?;
         if !delete(LinkRef {
             node,
             _link: PhantomData,
@@ -2624,17 +2700,19 @@ impl MonLnkTree<Link> {
 
     /// `erts_link_tree_lookup` of an external pid key.
     pub(crate) fn get_external(&self, pid: &ExternalPid) -> Option<LinkRef<'_>> {
-        self.lookup_node(external_key(pid)).map(|node| LinkRef {
-            node,
-            _link: PhantomData,
-        })
+        self.lookup_node(PidOrder::from_id(external_key(pid)))
+            .map(|node| LinkRef {
+                node,
+                _link: PhantomData,
+            })
     }
 
     pub(crate) fn get_external_mut(&mut self, pid: &ExternalPid) -> Option<LinkMut<'_>> {
-        self.lookup_node(external_key(pid)).map(|node| LinkMut {
-            node,
-            _link: PhantomData,
-        })
+        self.lookup_node(PidOrder::from_id(external_key(pid)))
+            .map(|node| LinkMut {
+                node,
+                _link: PhantomData,
+            })
     }
 
     pub(crate) fn remove_external(&mut self, pid: &ExternalPid) -> Option<Link> {
@@ -2651,7 +2729,7 @@ impl MonLnkTree<Link> {
         this: u64,
         other: ExternalPid,
     ) -> (LinkMut<'_>, Option<Link>) {
-        if let Some(node) = self.lookup_node(external_key(&other)) {
+        if let Some(node) = self.lookup_node(PidOrder::from_id(external_key(&other))) {
             return (
                 LinkMut {
                     node,
@@ -3127,6 +3205,9 @@ mod tests {
         let low = arinsal_sched::unique::ordinary_ref_key([0x0100, 0, 0]);
         let high = arinsal_sched::unique::ordinary_ref_key([0x0001, 0, 0]);
         // Little-endian memcmp: the low byte of the first word decides first.
-        assert_eq!(ReferenceOrder::compare(low, high), Ordering::Less);
+        assert_eq!(
+            ReferenceOrder::compare(ReferenceKey::from_id(low), ReferenceKey::from_id(high)),
+            Ordering::Less
+        );
     }
 }

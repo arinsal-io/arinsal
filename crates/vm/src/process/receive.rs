@@ -10,9 +10,8 @@ pub(crate) enum MessageQueueData {
 
 impl Process {
     /// A priority message the process built itself enters the prio queue.
-    pub(crate) fn push_priority_message(&mut self, term: Term) -> Result<(), VmError> {
-        self.insert_prio_message(MessageQueue::node_for(term))
-            .map(|_| ())
+    pub(crate) fn push_priority_message(&mut self, term: Term) {
+        self.insert_prio_message(MessageQueue::node_for(term));
     }
 
     // Port of erts/emulator/beam/erl_proc_sig_queue.h (FS_OFF_HEAP_MSGQ in sig_qs.flags),
@@ -186,10 +185,10 @@ impl Process {
             // The run context the signal handlers take is built only here, where signals are
             // handled (erts passes `c_p` and reads `esdp` through it).
             let exiting = arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-                self.handle_incoming(ctx, &mut reds, max_reds, true)?;
-                Ok::<_, VmError>(Self::erts_proc_is_exiting(ctx))
+                self.handle_incoming(ctx, &mut reds, max_reds, true);
+                Self::erts_proc_is_exiting(ctx)
             })
-            .expect("the helper runs on the scheduler's current process")?;
+            .expect("the helper runs on the scheduler's current process");
             consumed_reds += reds;
             left_reds -= reds;
             // erl_proc_sig_queue.c:7826-7846: exited by an incoming signal, the process must
@@ -220,13 +219,11 @@ impl Process {
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
         alias: u64,
-    ) -> Result<Option<(bool, bool)>, VmError> {
+    ) -> Option<(bool, bool)> {
         if alias == 0 {
-            return Ok(Some((false, false)));
+            return Some((false, false));
         }
-        if self.monitors.get_state(alias).is_none() {
-            return Ok(None);
-        }
+        self.monitors.get_state(alias)?;
         let monitor = self.monitors.get(alias).expect("monitor state has a node");
         let priority = monitor.alias_priority();
         let mut prio_alias_deactivated = false;
@@ -271,7 +268,7 @@ impl Process {
                 | None => {}
             }
         }
-        Ok(Some((priority, prio_alias_deactivated)))
+        Some((priority, prio_alias_deactivated))
     }
 
     /// Check alias state for an exit signal without applying `handle_alias_message`'s
@@ -293,15 +290,15 @@ impl Process {
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
         mut node: MessageNode,
-    ) -> Result<bool, VmError> {
+    ) -> bool {
         let from = node.from();
         if let Payload::Message(message) = &mut node.payload {
             let (alias, mut priority) = (message.alias, message.is_priority());
             {
                 let Some((alias_priority, prio_alias_deactivated)) =
-                    self.alias_message_accepted(ctx, alias)?
+                    self.alias_message_accepted(ctx, alias)
                 else {
-                    return Ok(false);
+                    return false;
                 };
                 // erl_proc_sig_queue.c:6021-6045: only a priority alias delivers a priority
                 // message.
@@ -321,12 +318,12 @@ impl Process {
                     if prio_alias_deactivated {
                         self.prio_item_deleted(crate::receive::PrioItemType::Alias);
                     }
-                    return Ok(false);
+                    return false;
                 }
                 let before = self.message_words_before();
                 // ERTS_SIG_Q_OP_ALTACT_MSG with a priority: insert_prepared_prio_msg.
                 let term = if priority {
-                    let term = self.insert_prio_message(node)?;
+                    let term = self.insert_prio_message(node);
                     self.uncount_message_words(before);
                     term
                 } else {
@@ -344,22 +341,25 @@ impl Process {
                     self.prio_item_deleted(crate::receive::PrioItemType::Alias);
                 }
             }
-            return Ok(true);
+            return true;
         }
         let Event { payload } = node.into_value();
         match payload {
             Payload::Timer { reference, message } => {
                 let timer_id = message.timer_id();
-                let term = message.into_receiver(self)?;
+                let term = message.into_receiver(self);
                 let id = timer_id.or(reference.ref_key()).unwrap_or(reference.id());
                 let reference = crate::signals::reference(self, id);
-                let tuple =
-                    self.tuple(&[Term::atom(arinsal_term::atoms::TIMEOUT), reference, term])?;
+                let tuple = TermBuilder::new(&mut self.heap).tuple3(
+                    Term::atom(arinsal_term::atoms::TIMEOUT),
+                    reference,
+                    term,
+                );
                 self.inbox.push_back(tuple);
                 self.trace_converted_signal(ctx, tuple, from);
             }
             _ => unreachable!("move_message takes message signals"),
         }
-        Ok(true)
+        true
     }
 }

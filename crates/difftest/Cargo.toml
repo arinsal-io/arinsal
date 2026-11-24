@@ -17,6 +17,7 @@ full-etf = []
 [dependencies]
 arinsal-arith.workspace = true
 arinsal-etf.workspace = true
+arinsal-sched.workspace = true
 arinsal-term.workspace = true
 libc = "0.2.189"
 proptest.workspace = true

@@ -1,19 +1,6 @@
 use super::executor_after_native::context_switch;
 use super::*;
 
-/// `beam_exit_`: the one instruction `beam_exit` points to while arm runs this Rust
-/// process_main; its address only identifies `error_action_code`.
-// Port of erts/emulator/beam/emu/beam_emu.c (`static BeamInstr beam_exit_[1]`, set to
-// `OpCode(error_action_code)`, `beam_exit = &beam_exit_[0]`), OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-static BEAM_EXIT_: u64 = 0;
-
-/// The address of [`BEAM_EXIT_`], published as `beam_exit` by the arm `beamasm_init`.
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn beam_exit_address() -> usize {
-    std::ptr::addr_of!(BEAM_EXIT_) as usize
-}
-
 /// Whether the process continues at `beam_exit` (`c_p->i == beam_exit`): an exit signal made
 /// it exiting.
 pub(super) fn at_beam_exit(process: &Process) -> bool {
@@ -29,12 +16,13 @@ pub(super) fn error_action_code(
     process: &mut Process,
     reg: &mut SchedulerRegisters,
 ) -> Result<RunState, VmError> {
-    let c_p = std::ptr::from_mut(process).cast::<arinsal_beamasm::ProcessHeader>();
-    let x_reg_array = std::ptr::from_mut(reg)
-        .cast::<u8>()
-        .wrapping_add(std::mem::offset_of!(SchedulerRegisters, x_reg_array))
-        .cast::<u64>();
-    let handler = crate::beam_common::handle_error(c_p, 0, x_reg_array, std::ptr::null());
+    let c_p = std::ptr::from_mut(&mut process.heap.abi);
+    let handler = crate::beam_common::handle_error(
+        c_p,
+        0,
+        reg.x_reg_array.as_mut_ptr().cast(),
+        std::ptr::null(),
+    );
     debug_assert_eq!(handler, 0, "beam_exit: the exiting process has no catch");
     Err(VmError::Yield)
 }
@@ -174,9 +162,6 @@ pub(super) fn slice_begin(
     #[cfg(target_arch = "aarch64")]
     let schedule_started =
         crate::natives::erts_debug::long_schedule_monitored(process).then(std::time::Instant::now);
-    // A spawned process entered at `p->i = beam_run_process` (erl_create_process); from its
-    // first run on, `p->current` is no longer `&p->u.initial`.
-    process.replace_entry_started(true);
     // The scheduler loop has loaded the `c_p->arity` saved registers into `reg`, the
     // scheduler's one X register array the slice runs on (copy_in_registers).
     let saved_len = process.x.saved_arity();
@@ -292,7 +277,7 @@ fn full_loop(
             {
                 debug_assert_eq!(ctx.scheduler_type(), arinsal_sched::SchedulerType::DirtyCpu);
                 process.run_dirty_gc();
-                crate::signals::execute_dirty_sys_tasks(process, ctx)?;
+                crate::signals::execute_dirty_sys_tasks(process, ctx);
                 // The signals are handled on the normal scheduler the process returns to.
                 break 'execution Ok(RunState::Yield);
             }
@@ -663,14 +648,12 @@ pub(super) fn schedule_out_native(
 /// The `ERTS_PSFLG_RUNNING_SYS` part of a normal scheduler's `erts_schedule` schedule-in,
 /// after `p->fcalls = reds`: signal handling and system tasks, the `RUNNING_SYS` to `RUNNING`
 /// transition (or, without Erlang work, the GC check and `goto sched_out_proc`), then the GC
-/// check. `Ok(false)` is `goto sched_out_proc` (the reductions are used up, dirty work is
-/// pending, the process has no Erlang work, or the collection asked for it); an error is the
-/// slice's outcome without running Erlang code.
+/// check. The returned word is the state that erts_schedule carries into its schedule-out tests.
 // Port of erts/emulator/beam/erl_process.c:10318-10427 (erts_schedule), OTP-29.1.1.
 pub(super) fn schedule_in_running_sys(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
-) -> Result<bool, VmError> {
+) -> u32 {
     use arinsal_sched::psflg;
     let state = ctx.proc_state().load(Ordering::Acquire);
     if state & psflg::RUNNING_SYS != 0 {
@@ -682,11 +665,10 @@ pub(super) fn schedule_in_running_sys(
             if sys_tasks {
                 process.cold_mut().sys_task_point = true;
             }
-            let handled = schedule_in_signals(process, ctx, state);
+            schedule_in_signals(process, ctx, state);
             if sys_tasks {
                 process.cold_mut().sys_task_point = false;
             }
-            handled?;
         }
         // `if ((state & (ERTS_PSFLG_SYS_TASKS | ERTS_PSFLG_EXITING)) == ERTS_PSFLG_SYS_TASKS)`
         // with `!(p->flags & F_DELAY_GC)`: a process scheduled out with a delayed GC (the hand
@@ -697,21 +679,22 @@ pub(super) fn schedule_in_running_sys(
             && *process.inbox.flags_mut() & crate::receive::FS_FLUSHING_SIGS == 0
         {
             process.cold_mut().sys_task_point = true;
-            let executed = crate::signals::execute_sys_tasks(process, ctx);
+            let reds = process.heap.abi.fcalls;
+            let executed = crate::signals::execute_sys_tasks(process, ctx, reds);
             process.cold_mut().sys_task_point = false;
-            executed?;
+            process.heap.abi.fcalls = reds.saturating_sub(executed);
         }
         // `if (reds <= 0 || (state & ERTS_PSFLGS_DIRTY_WORK)) goto sched_out_proc;`
         if process.heap.abi.fcalls <= 0
             || ctx.proc_state().load(Ordering::Acquire) & psflg::DIRTY_WORK != 0
         {
-            return Ok(false);
+            return ctx.proc_state().load(Ordering::Acquire);
         }
         // The cmpxchg loop: without Erlang work (`ACTIVE`, not suspended) and not exiting, the
         // process is collected if desired and scheduled out.
-        if ctx.running_sys_to_running().is_err() {
+        if let Err(state) = ctx.running_sys_to_running() {
             collect_on_schedule_in(process);
-            return Ok(false);
+            return state;
         }
     }
     // An exit signal made the process exiting: it continues at `beam_exit` or its exit
@@ -719,14 +702,14 @@ pub(super) fn schedule_in_running_sys(
     if process.has_exit_cont()
         || ctx.proc_state().load(Ordering::Acquire) & (psflg::EXITING | psflg::FREE) != 0
     {
-        return Ok(true);
+        return ctx.proc_state().load(Ordering::Acquire);
     }
     // `if (ERTS_IS_GC_DESIRED(p)) { if (!(state & ERTS_PSFLG_EXITING) ...) scheduler_gc_proc`;
     // `reds <= 0` or a dirty collection goes to sched_out_proc.
     if collect_on_schedule_in(process) {
-        return Ok(false);
+        return ctx.proc_state().load(Ordering::Acquire);
     }
-    Ok(true)
+    ctx.proc_state().load(Ordering::Acquire)
 }
 
 /// The signal handling of a `RUNNING_SYS` schedule-in: at most
@@ -738,7 +721,7 @@ pub(crate) fn schedule_in_signals(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     state: u32,
-) -> Result<(), VmError> {
+) {
     use arinsal_sched::psflg;
     let reds = process.heap.abi.fcalls;
     // `sig_reds = reds`, limited to ERTS_SIG_HANDLE_REDS_MAX_PREFERED when the process has
@@ -752,12 +735,11 @@ pub(crate) fn schedule_in_signals(
         reds
     };
     let max_reds = sig_reds;
-    let handled = process.handle_incoming(ctx, &mut sig_reds, max_reds, false);
+    process.handle_incoming(ctx, &mut sig_reds, max_reds, false);
     // Port of erts/emulator/beam/erl_process.c (schedule: `reds -= sig_reds`,
     // then `p->fcalls = reds`; the process's reductions are what the slice
     // used), OTP-29.1.1: the signal handling is the process's own work.
     super::executor::bump_fcalls(process, sig_reds);
-    handled.map(|_| ())
 }
 
 /// The dirty run queue `ERTS_PSFLG_DIRTY_CPU_PROC` / `ERTS_PSFLG_DIRTY_IO_PROC` in the process

@@ -301,9 +301,7 @@ impl MessageQueue {
             .fragment_mut()
             .and_then(|fragment| fragment.heap.take())
         {
-            heap.adopt_message_heap(heap_fragment).map_err(|error| {
-                VmError::Unsupported(format!("message fragment adoption: {error:?}"))
-            })?;
+            heap.adopt_message_heap(heap_fragment);
         }
         debug_assert!(self.entries.save_is_first());
         if let Some(node) = self.entries.unlink_at_save() {
@@ -328,9 +326,7 @@ impl MessageQueue {
                     state = crate::seq_trace::SeqState::Token(token);
                 }
                 if let Some(heap_fragment) = fragment.heap.take() {
-                    heap.adopt_message_heap(heap_fragment).map_err(|error| {
-                        VmError::Unsupported(format!("message fragment adoption: {error:?}"))
-                    })?;
+                    heap.adopt_message_heap(heap_fragment);
                 }
             }
         }

@@ -37,16 +37,16 @@ pub use ioq::{
     enif_ioq_enqv, enif_ioq_peek, enif_ioq_size,
 };
 pub use iovec::{ErlNifIOVec, SysIOVec, enif_inspect_iovec};
-pub use raw::MonitoredResourcePayload;
+pub use raw::{adopt_allocated_resource, with_callback_resource};
 pub use res_monitor::{
-    DownFn, MonitorsOf, ResourceMonitor, ResourceMonitorCount, ResourceMonitors,
-    enif_demonitor_process, enif_monitor_process,
+    ResourceMonitor, enif_demonitor_process, enif_monitor_process, remove_resource_monitor,
+    resource_monitor,
 };
 pub use resources::{
     LibraryRefs, enif_alloc_resource, enif_get_resource, enif_init_resource_type,
     enif_keep_resource, enif_make_resource, enif_open_resource_type, enif_open_resource_type_x,
-    enif_release_resource, resource_down, resource_magic_orig_size, resource_stop,
-    resource_stop_data, resource_term, resource_type_name,
+    enif_release_resource, resource_data_for_type, resource_down, resource_magic_orig_size,
+    resource_stop, resource_stop_data, resource_term, resource_type_name,
 };
 
 // C ABI entry points implemented by shim.c and resolved by dynamically loaded NIFs.
@@ -330,6 +330,15 @@ pub(crate) struct ProcEnv {
     heap_frag: *mut u64,
 }
 impl ProcEnv {
+    fn process_pid(&self) -> Option<Term> {
+        let word = self.proc_ref().abi.self_pid;
+        if word & 15 != 3 {
+            return None;
+        }
+        let data = arinsal_term::ptab::process_table_layout().pixdata2data(word >> 4);
+        arinsal_sched::Pid::from_data(data).to_term()
+    }
+
     pub(crate) fn proc_mut(&mut self) -> &mut ProcessHeap {
         // SAFETY: `erts_pre_nif` ties `proc` to the running process for the whole callback.
         deref_mut(self.proc)
@@ -453,6 +462,17 @@ impl EnvHeap {
             EnvHeap::Owned(..) => None,
             EnvHeap::Proc(p) => Some(p),
         }
+    }
+
+    fn process_pid(&self) -> Option<Term> {
+        match self {
+            EnvHeap::Owned(..) => None,
+            EnvHeap::Proc(p) => p.process_pid(),
+        }
+    }
+
+    fn is_process_bound(&self) -> bool {
+        matches!(self, EnvHeap::Proc(_))
     }
 }
 impl HeapAlloc for EnvHeap {
@@ -587,7 +607,15 @@ pub struct ErlNifEnv {
 impl ErlNifEnv {
     /// Process identifier associated with this environment, if it belongs to a process call.
     pub fn process_pid(&self) -> Option<Term> {
-        self.pid
+        if self.heap.is_process_bound() {
+            self.heap.process_pid()
+        } else {
+            self.pid
+        }
+    }
+    /// Whether this environment carries the process pointer used by an active NIF call.
+    pub fn is_process_bound(&self) -> bool {
+        self.heap.is_process_bound()
     }
     fn with_heap(heap: EnvHeap, pid: Option<Term>, independent: bool) -> Self {
         Self {
@@ -651,6 +679,11 @@ impl ErlNifEnv {
 /// Return the process identifier associated with a live NIF environment.
 pub fn env_pid(env: *mut ErlNifEnv) -> Option<Term> {
     raw::environment_pid(env)
+}
+
+/// Whether a live NIF environment is bound to an active process heap.
+pub fn env_is_process_bound(env: *mut ErlNifEnv) -> bool {
+    raw::environment_is_process_bound(env)
 }
 impl Drop for ErlNifEnv {
     fn drop(&mut self) {

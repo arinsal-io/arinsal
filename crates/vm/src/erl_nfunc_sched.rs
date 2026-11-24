@@ -192,7 +192,7 @@ pub(crate) fn erts_nfunc_restore(current: &mut *const core::ffi::c_void, ep: &mu
 pub(crate) fn erts_nfunc_restore_error(
     c_p: &mut Process,
     pc: &mut usize,
-    reg: &mut [Term],
+    reg: *mut u64,
     nif_mfa: &mut u64,
 ) {
     let mut current = c_p.heap.abi.current;
@@ -200,7 +200,7 @@ pub(crate) fn erts_nfunc_restore_error(
     *pc = nep.get().pc;
     *nif_mfa = nep.get().mfa as u64;
     let argc = nep.get().argc.max(0) as usize;
-    reg[..argc].copy_from_slice(&nep.argv_mut()[..argc]);
+    crate::raw::beam_common_ffi::copy_terms_to_registers(reg, &nep.argv_mut()[..argc]);
     erts_nfunc_restore(&mut current, nep.get_mut());
     c_p.heap.abi.current = current;
 }

@@ -1,6 +1,6 @@
+use super::{invoke_erts_bs_start_match_3, process_with_heap};
 use arinsal_bits::{
     MatchOps, SegFlags, SegSize, SegType, Segment, SegmentValue, create_bin, create_bin_size,
-    start_match,
 };
 use arinsal_difftest::RefErl;
 use arinsal_etf::OwnedTerm;
@@ -117,6 +117,7 @@ fn integer_widths_and_endianness_against_erl() {
         return;
     };
     let mut heap = VecHeap::new();
+    let mut process = process_with_heap(16_384);
     for bits in 1..=128u64 {
         for (suffix, flags) in [
             ("big", SegFlags::default()),
@@ -140,7 +141,7 @@ fn integer_widths_and_endianness_against_erl() {
             let expected = reference_bytes(reference.eval(&expression).unwrap());
             let got = create_bin(&[int(value, bits, flags)], &mut heap).unwrap();
             similar_asserts::assert_eq!(bytes_and_bits(got), expected, "{bits} {suffix}");
-            let ctx = start_match(got, &mut heap).unwrap().unwrap();
+            let ctx = invoke_erts_bs_start_match_3(&mut process, got);
             let decoded = ctx
                 .get_integer(
                     bits as usize,
@@ -170,6 +171,7 @@ fn binary_utf_float_and_unaligned_slices() {
         return;
     };
     let mut heap = VecHeap::new();
+    let mut process = process_with_heap(16_384);
     let source = TermBuilder::new(&mut heap)
         .bitstring(&[0b1010_1010, 0b1100_0000], 10)
         .unwrap();
@@ -229,7 +231,7 @@ fn binary_utf_float_and_unaligned_slices() {
             bytes_and_bits(got),
             reference_bytes(reference.eval(&format!("<<1.5:{bits}/float>>")).unwrap())
         );
-        let ctx = start_match(got, &mut heap).unwrap().unwrap();
+        let ctx = invoke_erts_bs_start_match_3(&mut process, got);
         let extracted = ctx
             .get_float(bits as usize, SegFlags::default(), &mut heap)
             .unwrap()
@@ -278,6 +280,7 @@ fn hundred_thousand_integer_matches_against_erl() {
     let (expected, bits) = reference_bytes(reference.eval(expression).unwrap());
     similar_asserts::assert_eq!(bits, 100_000 * 32);
     let mut heap = VecHeap::new();
+    let mut process = process_with_heap(1_000_000);
     for n in 1..=100_000usize {
         let value = n as i64 * 2_654_435_761;
         let source = match n % 8 {
@@ -350,7 +353,7 @@ fn hundred_thousand_integer_matches_against_erl() {
             ],
         };
         let binary = create_bin(&source, &mut heap).unwrap();
-        let ctx = start_match(binary, &mut heap).unwrap().unwrap();
+        let ctx = invoke_erts_bs_start_match_3(&mut process, binary);
         assert!(ctx.ensure_at_least(32, 1));
         let (size, flags) = match n % 8 {
             0 => (
@@ -408,6 +411,7 @@ fn unsigned_widths_bignums_and_errors() {
         return;
     };
     let mut heap = VecHeap::new();
+    let mut process = process_with_heap(16_384);
     for bits in 1..=128u64 {
         let value = bits as i64 * 123_456_789;
         for (suffix, flags) in [
@@ -438,7 +442,7 @@ fn unsigned_widths_bignums_and_errors() {
                 expected,
                 "unsigned {bits} {suffix}"
             );
-            let ctx = start_match(binary, &mut heap).unwrap().unwrap();
+            let ctx = invoke_erts_bs_start_match_3(&mut process, binary);
             let got = ctx
                 .get_integer(bits as usize, flags, &mut heap)
                 .unwrap()
@@ -480,7 +484,7 @@ fn unsigned_widths_bignums_and_errors() {
                 .unwrap(),
         );
         similar_asserts::assert_eq!(bytes_and_bits(binary), expected);
-        let ctx = start_match(binary, &mut heap).unwrap().unwrap();
+        let ctx = invoke_erts_bs_start_match_3(&mut process, binary);
         let matched = ctx.get_integer(160, flags, &mut heap).unwrap().unwrap();
         let owned = arinsal_term::to_owned(matched).unwrap();
         similar_asserts::assert_eq!(
@@ -562,10 +566,11 @@ fn matching_binary_tail_utf_and_float_rounding() {
         return;
     };
     let mut heap = VecHeap::new();
+    let mut process = process_with_heap(16_384);
     let binary = TermBuilder::new(&mut heap)
         .binary(&[0xaa, 0xbb, 0xcc, 0xdd])
         .unwrap();
-    let ctx = start_match(binary, &mut heap).unwrap().unwrap();
+    let ctx = invoke_erts_bs_start_match_3(&mut process, binary);
     assert!(ctx.ensure_at_least(8, 8));
     similar_asserts::assert_eq!(
         ctx.get_integer(8, SegFlags::default(), &mut heap)
@@ -615,7 +620,7 @@ fn matching_binary_tail_utf_and_float_rounding() {
         };
         let got = create_bin(&[segment], &mut heap).unwrap();
         similar_asserts::assert_eq!(bytes_and_bits(got), expected, "{expr}");
-        let ctx = start_match(got, &mut heap).unwrap().unwrap();
+        let ctx = invoke_erts_bs_start_match_3(&mut process, got);
         assert!(
             ctx.get_float(bits as usize, flags, &mut heap)
                 .unwrap()
@@ -623,7 +628,7 @@ fn matching_binary_tail_utf_and_float_rounding() {
         );
     }
     let invalid = TermBuilder::new(&mut heap).binary(&[0xc0, 0xaf]).unwrap();
-    let ctx = start_match(invalid, &mut heap).unwrap().unwrap();
+    let ctx = invoke_erts_bs_start_match_3(&mut process, invalid);
     assert!(ctx.get_utf8().is_none());
     similar_asserts::assert_eq!(ctx.position(), 0);
 }
@@ -635,6 +640,7 @@ fn utf_match_boundaries_against_erl() {
         return;
     };
     let mut heap = VecHeap::new();
+    let mut process = process_with_heap(16_384);
     for codepoint in [
         0, 0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xe000, 0xffff, 0x10000, 0x10ffff,
     ] {
@@ -665,7 +671,7 @@ fn utf_match_boundaries_against_erl() {
             let binary = TermBuilder::new(&mut heap)
                 .bitstring(&bytes, count)
                 .unwrap();
-            let ctx = start_match(binary, &mut heap).unwrap().unwrap();
+            let ctx = invoke_erts_bs_start_match_3(&mut process, binary);
             let got = if suffix == "utf8" {
                 ctx.get_utf8()
             } else if suffix.starts_with("utf16") {

@@ -1,6 +1,8 @@
 #![cfg(target_arch = "aarch64")]
 use arinsal_term_test_symbols as _;
 
+mod common;
+
 use std::process::Command;
 
 use arinsal_a64::enc::Gpr;
@@ -12,10 +14,7 @@ use arinsal_beamasm::{
 use arinsal_term::{ProcessHeap, Term, TermBuilder};
 
 fn runtime() -> MapRuntime {
-    Box::leak(Box::new(
-        arinsal_beamasm::map::MapFragments::new(0).unwrap(),
-    ))
-    .runtime()
+    Box::leak(Box::new(common::global_assembler(0, 0, Default::default()))).map_runtime()
 }
 fn bits(term: Term) -> u64 {
     arinsal_beamasm::rt::term_bits(term)

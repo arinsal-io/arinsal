@@ -59,6 +59,11 @@ impl Vm {
         }
         let mut process = Process::new();
         let frame = format!("{module}:{function}/{}", args.len());
+        let bif_number = u8::try_from(args.len())
+            .ok()
+            .and_then(|arity| arinsal_spec::bif_lookup(module, function, arity))
+            .map(|bif| i32::from(bif.index));
+        let bif_body = bif_number.map_or(0, crate::bif_table::function);
         let atoms = arinsal_term::global_atoms();
         let active_bif_export = atoms
             .get(module)
@@ -67,19 +72,49 @@ impl Vm {
                 crate::export::active_export_entry((module, function, args.len() as u32))
             })
             .filter(|export| export.bif_number() >= 0);
-        let result = if active_bif_export.is_some() {
+        let result = if let Some(export) = active_bif_export {
+            if bif_body == 0 {
+                return Err(VmError::Unsupported(format!("BIF {frame}")));
+            }
             // A BIF reads its arguments from the scheduler's register file (`esdp->registers`,
             // cache-line aligned) and may write the scratch words beside the X registers.
             let mut registers = Box::<arinsal_beamasm::SchedulerRegisters>::default();
             registers.x_reg_array[..args.len()].copy_from_slice(args);
-            let result = crate::bif_table::call_from_executor(
-                &mut process,
-                &mut registers.x_reg_array[..],
-                module,
-                function,
-                args.len(),
-            )
-            .ok_or_else(|| VmError::Unsupported(format!("BIF {frame}")))?;
+            process.heap.abi.current = std::ptr::from_ref(export.mfa()).cast();
+            let reg_ptr = registers.x_reg_array.as_mut_ptr().cast::<u64>();
+            if let Some(scheduler_registers) = crate::native_hooks::registers_at(
+                arinsal_beamasm::SchedulerRegisters::from_reg(reg_ptr),
+            ) {
+                scheduler_registers.extra_tmp[1] = process.native_call_pc as u64;
+            }
+            let bif = crate::bif_table::bif_at(bif_body);
+            let c_p = std::ptr::from_mut(&mut process).cast::<arinsal_beamasm::ProcessHeader>();
+            let raw = crate::beam_jit_common::beam_jit_call_bif(c_p, reg_ptr, 0, bif, args.len());
+            let result = if raw != arinsal_term::THE_NON_VALUE {
+                Ok(crate::native_hooks::from_raw(raw))
+            } else {
+                let named =
+                    crate::raw::beam_common_ffi::code_mfa(process.heap.abi.current as usize as u64)
+                        .and_then(|(module, function, arity)| {
+                            let atoms = arinsal_term::global_atoms();
+                            Some((atoms.text(module)?, atoms.text(function)?, arity as usize))
+                        });
+                let (module, function, arity) = named.unwrap_or((module, function, args.len()));
+                let freason = process.heap.abi.exc.freason;
+                if freason != 0 && freason != arinsal_term::exc::TRAP {
+                    Err(VmError::Freason(freason))
+                } else {
+                    match crate::bif_traps::take_export_trap(
+                        &mut process,
+                        &registers.x_reg_array[..],
+                    ) {
+                        Some(trap) => Err(VmError::TrapExport(trap)),
+                        None => Err(VmError::Unsupported(format!(
+                            "{module}:{function}/{arity}: BIF_TRAP from eval"
+                        ))),
+                    }
+                }
+            };
             Some(result?)
         } else {
             None
@@ -92,7 +127,7 @@ impl Vm {
                 _process: process,
             });
         }
-        if arinsal_spec::bif_lookup(module, function, args.len() as u8).is_some() {
+        if bif_number.is_some() {
             return Err(VmError::Unsupported(format!("BIF {frame}")));
         }
         Err(VmError::Unsupported(format!(

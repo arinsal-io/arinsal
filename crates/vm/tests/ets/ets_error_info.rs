@@ -2,10 +2,11 @@
 //! update/select/rename edge cases they guard behave like OTP 29.1.1.
 
 use arinsal_difftest::{CallResult, RefErl};
+use similar_asserts::assert_eq;
 
 const SOURCE: &str = r#"
 -module(ets_error_info_diff).
--export([causes/0, updates/0, selects/0, fixations/0]).
+-export([causes/0, updates/0, selects/0, fixations/0, navigation_order/0]).
 
 top(F) ->
     try F() of
@@ -121,6 +122,10 @@ fixations() ->
     receive fixed -> ok end,
     receive {'DOWN', Ref, process, Pid, _} -> ok end,
     ets:info(T, fixed).
+
+navigation_order() ->
+    {top(fun() -> ets:next(no_such_table, '$end_of_table') end),
+     top(fun() -> ets:prev(no_such_table, '$end_of_table') end)}.
 "#;
 
 #[test]
@@ -141,6 +146,11 @@ fn ets_select_edges_match_otp_29() {
 #[test]
 fn ets_exit_releases_fixations_like_otp_29() {
     assert_same("fixations");
+}
+
+#[test]
+fn ets_navigation_resolves_table_before_end_marker_like_otp_29() {
+    assert_same("navigation_order");
 }
 
 fn assert_same(function: &str) {

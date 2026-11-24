@@ -1,10 +1,11 @@
 //! Map construction, lookup, update, and boolean emitters.
 
 use super::beam_asm::NUM_REGISTER_BACKED_XREGS;
+use crate::beam_asm_global::{BeamGlobalAssembler, GlobalLabels, fail};
 use arinsal_a64::{
     buf::{BufferError, CodeBuffer, Label},
     enc::{Cond, Gpr, Shift, Shifted, VecReg},
-    exec::{CodeMemory, ExecError},
+    exec::ExecError,
 };
 
 use crate::common::process;
@@ -35,7 +36,7 @@ const fn logical_xreg(index: u8) -> Gpr {
     Gpr::x(index)
 }
 
-/// The process-wide map fragments a module calls ([`MapFragments`] entries).
+/// The process-wide map fragments a module calls (the map fragments of the `BeamGlobalAssembler`).
 #[derive(Clone, Copy, Default)]
 pub struct MapRuntime {
     /// Shared map construction fragment (`new_map_shared`).
@@ -51,9 +52,9 @@ pub struct MapRuntime {
     pub update_exact_guard_shared: usize,
     /// Shared multi-pair exact update fragment of a body (`update_map_exact_body_shared`).
     pub update_exact_shared: usize,
-    /// `i_get_map_element_shared` fragment ([`MapFragments::get_element_shared`]).
+    /// `i_get_map_element_shared` fragment (`BeamGlobalAssembler::get_element_shared`).
     pub get_element_shared: usize,
-    /// `i_get_map_element_hash_shared` fragment ([`MapFragments::get_element_hash_shared`]).
+    /// `i_get_map_element_hash_shared` fragment (`BeamGlobalAssembler::get_element_hash_shared`).
     pub get_element_hash_shared: usize,
 }
 
@@ -69,104 +70,62 @@ pub fn literal_key_hash(word: u64) -> u64 {
     }
 }
 
-/// Process-wide map lookup fragments shared by every compiled module.
-pub struct MapFragments {
-    memory: CodeMemory,
-    new_map_offset: usize,
-    get_element_offset: usize,
-    get_element_hash_offset: usize,
-    update_single_exact_offset: usize,
-    update_single_assoc_offset: usize,
-    update_assoc_offset: usize,
-    update_exact_guard_offset: usize,
-    update_exact_offset: usize,
-}
-
-impl MapFragments {
+impl BeamGlobalAssembler {
     /// Emits the shared map lookup, construction and update fragments. Each calls the erts
     /// runtime function itself (`erts_gc_new_map`, `erts_maps_put`, `erts_maps_update`,
     /// `erts_gc_update_map_assoc`, `erts_gc_update_map_exact`); a failed update in a body (no
-    /// failure label) raises through `raise_exception`, the global fragment erts branches to
-    /// (`labels[raise_exception]`).
+    /// failure label) raises through `labels[raise_exception]`.
     // Port of erts/emulator/beam/jit/arm/instr_map.cpp:228-243, 316-361, 493-509, 540-583,
     // 604-683, OTP-29.1.1.
-    pub fn new(raise_exception: usize) -> Result<Self, ExecError> {
-        let mut code = CodeBuffer::new();
-        let new_map = code.new_label();
-        let get_element = code.new_label();
-        let get_element_hash = code.new_label();
-        let update_single_exact = code.new_label();
-        let update_single_assoc = code.new_label();
-        let update_assoc_label = code.new_label();
-        let update_exact_guard_label = code.new_label();
-        let update_exact_label = code.new_label();
-        let fail = |_: BufferError| ExecError::InvalidSize("map fragment");
+    pub(super) fn emit_map_fragments(&mut self) -> Result<(), ExecError> {
+        let raise_exception = self.label(GlobalLabels::RaiseException);
         let vector_update = Update::HEAP_ALLOC
             .union(Update::X_REGS)
             .union(Update::REDUCTIONS);
-        code.bind(new_map).map_err(fail)?;
+        self.bind(GlobalLabels::NewMapShared)?;
         emit_vector_map_shared(
-            &mut code,
+            &mut self.code,
             addr(crate::rt::erts_gc_new_map as *const ()),
             vector_update,
             None,
         )
         .map_err(fail)?;
-        code.bind(get_element).map_err(fail)?;
-        emit_i_get_map_element_shared(&mut code).map_err(fail)?;
-        code.bind(get_element_hash).map_err(fail)?;
-        emit_i_get_map_element_hash_shared(&mut code).map_err(fail)?;
-        code.bind(update_single_exact).map_err(fail)?;
-        emit_update_map_single_exact_body_shared(&mut code, raise_exception).map_err(fail)?;
-        code.bind(update_single_assoc).map_err(fail)?;
-        emit_update_map_single_assoc_shared(&mut code).map_err(fail)?;
-        code.bind(update_assoc_label).map_err(fail)?;
+        self.bind(GlobalLabels::IGetMapElementShared)?;
+        emit_i_get_map_element_shared(&mut self.code).map_err(fail)?;
+        self.bind(GlobalLabels::IGetMapElementHashShared)?;
+        emit_i_get_map_element_hash_shared(&mut self.code).map_err(fail)?;
+        self.bind(GlobalLabels::UpdateMapSingleExactBodyShared)?;
+        emit_update_map_single_exact_body_shared(&mut self.code, raise_exception).map_err(fail)?;
+        self.bind(GlobalLabels::UpdateMapSingleAssocShared)?;
+        emit_update_map_single_assoc_shared(&mut self.code).map_err(fail)?;
+        self.bind(GlobalLabels::UpdateMapAssocShared)?;
         emit_vector_map_shared(
-            &mut code,
+            &mut self.code,
             addr(crate::rt::erts_gc_update_map_assoc as *const ()),
             vector_update,
             None,
         )
         .map_err(fail)?;
-        code.bind(update_exact_guard_label).map_err(fail)?;
+        self.bind(GlobalLabels::UpdateMapExactGuardShared)?;
         emit_vector_map_shared(
-            &mut code,
+            &mut self.code,
             addr(crate::rt::erts_gc_update_map_exact as *const ()),
             vector_update,
             None,
         )
         .map_err(fail)?;
-        code.bind(update_exact_label).map_err(fail)?;
+        self.bind(GlobalLabels::UpdateMapExactBodyShared)?;
         emit_vector_map_shared(
-            &mut code,
+            &mut self.code,
             addr(crate::rt::erts_gc_update_map_exact as *const ()),
             vector_update,
             Some(raise_exception),
         )
-        .map_err(fail)?;
-        let (words, labels) = code.finish_with_labels().map_err(fail)?;
-        let bytes = words
-            .iter()
-            .flat_map(|word| word.to_le_bytes())
-            .collect::<Vec<_>>();
-        let mut memory = CodeMemory::new(bytes.len().max(4))?;
-        let offset = memory.alloc(bytes.len().max(4))?;
-        memory.write_bytes(offset, &bytes)?;
-        Ok(Self {
-            memory,
-            new_map_offset: labels[&new_map],
-            get_element_offset: labels[&get_element],
-            get_element_hash_offset: labels[&get_element_hash],
-            update_single_exact_offset: labels[&update_single_exact],
-            update_single_assoc_offset: labels[&update_single_assoc],
-            update_assoc_offset: labels[&update_assoc_label],
-            update_exact_guard_offset: labels[&update_exact_guard_label],
-            update_exact_offset: labels[&update_exact_label],
-        })
+        .map_err(fail)
     }
 
     /// The [`MapRuntime`] a module uses: every fragment entry.
-    pub fn runtime(&self) -> MapRuntime {
+    pub fn map_runtime(&self) -> MapRuntime {
         MapRuntime {
             new_map_shared: self.new_map_shared(),
             update_single_exact_shared: self.update_single_exact_shared(),
@@ -182,49 +141,49 @@ impl MapFragments {
     /// Entry of `new_map_shared`: live X count in X2, number of key/value terms in X3, the
     /// operand vector in X4. Returns the new map in X0.
     pub fn new_map_shared(&self) -> usize {
-        self.memory.ptr_at(self.new_map_offset) as usize
+        self.get(GlobalLabels::NewMapShared)
     }
 
     /// Entry of `i_get_map_element_shared`: map in X0, key in X1; ZF set and the value in X0
     /// on success.
     pub fn get_element_shared(&self) -> usize {
-        self.memory.ptr_at(self.get_element_offset) as usize
+        self.get(GlobalLabels::IGetMapElementShared)
     }
 
     /// Entry of `i_get_map_element_hash_shared`: map in X0, immediate key in X1, its internal
     /// hash in X2; ZF set and the value in X0 on success.
     pub fn get_element_hash_shared(&self) -> usize {
-        self.memory.ptr_at(self.get_element_hash_offset) as usize
+        self.get(GlobalLabels::IGetMapElementHashShared)
     }
 
     /// Entry of `update_map_single_exact_body_shared`: key in X1, value in X2, map in X3.
     /// Returns the updated map in X0; a missing key raises `{badkey, Key}`.
     pub fn update_single_exact_shared(&self) -> usize {
-        self.memory.ptr_at(self.update_single_exact_offset) as usize
+        self.get(GlobalLabels::UpdateMapSingleExactBodyShared)
     }
 
     /// Entry of `update_map_single_assoc_shared`: key in X1, value in X2, map in X3. Returns
     /// the updated map in X0.
     pub fn update_single_assoc_shared(&self) -> usize {
-        self.memory.ptr_at(self.update_single_assoc_offset) as usize
+        self.get(GlobalLabels::UpdateMapSingleAssocShared)
     }
 
     /// Entry of `update_map_assoc_shared`: the map in X[live], live X count in X2, number of
     /// update terms in X3, the operand vector in X4. Returns the updated map in X0.
     pub fn update_assoc_shared(&self) -> usize {
-        self.memory.ptr_at(self.update_assoc_offset) as usize
+        self.get(GlobalLabels::UpdateMapAssocShared)
     }
 
     /// Entry of `update_map_exact_guard_shared`: as [`Self::update_assoc_shared`]. Returns the
     /// updated map in X0, or `THE_NON_VALUE` when the update fails.
     pub fn update_exact_guard_shared(&self) -> usize {
-        self.memory.ptr_at(self.update_exact_guard_offset) as usize
+        self.get(GlobalLabels::UpdateMapExactGuardShared)
     }
 
     /// Entry of `update_map_exact_body_shared`: as [`Self::update_exact_guard_shared`]; a
     /// failed update raises.
     pub fn update_exact_shared(&self) -> usize {
-        self.memory.ptr_at(self.update_exact_offset) as usize
+        self.get(GlobalLabels::UpdateMapExactBodyShared)
     }
 }
 
@@ -951,7 +910,7 @@ fn is_scratch_x(dst: ArgVal) -> bool {
 // (emit_update_map_single_exact_body_shared), OTP-29.1.1.
 fn emit_update_map_single_exact_body_shared(
     code: &mut CodeBuffer,
-    raise_exception: usize,
+    raise_exception: Label,
 ) -> Result<(), BufferError> {
     let error = code.new_label();
     let tmp_mem1 = crate::arm::beam_asm::tmp_mem_ref(0);
@@ -980,9 +939,9 @@ fn emit_update_map_single_exact_body_shared(
     code.emit(|e| {
         e.ldr_uoff(TMP2, Gpr::x(19), tmp_mem2)?;
         e.mov_const(TMP1, crate::guard::EXC_BADKEY)?;
-        e.stp(TMP1, TMP2, Gpr::x(21), freason as i16)?;
-        emit_raise_without_bif(e, raise_exception)
-    })
+        e.stp(TMP1, TMP2, Gpr::x(21), freason as i16)
+    })?;
+    emit_raise_without_bif(code, raise_exception)
 }
 
 // Port of erts/emulator/beam/jit/arm/instr_map.cpp:228-243 (emit_new_map_shared), 540-559
@@ -995,7 +954,7 @@ fn emit_vector_map_shared(
     code: &mut CodeBuffer,
     runtime: usize,
     update: Update,
-    raise_exception: Option<usize>,
+    raise_exception: Option<Label>,
 ) -> Result<(), BufferError> {
     code.emit(|e| {
         e.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -16)?;
@@ -1017,7 +976,7 @@ fn emit_vector_map_shared(
     code.cbz(ARG1, error)?;
     code.emit(|e| e.ret(Gpr::x(30)))?;
     code.bind(error)?;
-    code.emit(|e| emit_raise_without_bif(e, raise_exception))
+    emit_raise_without_bif(code, raise_exception)
 }
 
 // Port of erts/emulator/beam/jit/arm/instr_map.cpp:561-577
@@ -1042,10 +1001,9 @@ fn emit_update_map_single_assoc_shared(code: &mut CodeBuffer) -> Result<(), Buff
 
 /// `mov_imm(ARG4, 0); a.b(labels[raise_exception])`.
 fn emit_raise_without_bif(
-    e: &mut arinsal_a64::enc::Emitter,
-    raise_exception: usize,
-) -> Result<(), arinsal_a64::enc::EncodeError> {
-    e.mov_const(ARG4, 0)?;
-    e.mov_const(Gpr::x(17), raise_exception as u64)?;
-    e.br(Gpr::x(17))
+    code: &mut CodeBuffer,
+    raise_exception: Label,
+) -> Result<(), BufferError> {
+    code.emit(|e| e.mov_const(ARG4, 0))?;
+    code.b(raise_exception)
 }

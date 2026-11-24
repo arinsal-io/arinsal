@@ -602,7 +602,9 @@ pub(crate) extern "C" fn erts_internal_check_process_code_1(
 ) -> u64 {
     crate::natives::bif::bif_process::<1>(c_p, reg, i, |process, [module]| {
         let name = module_name(module).ok_or_else(badarg)?;
-        Ok(Term::atom(if check_process_code(process, &name) {
+        let (references, reds) = check_process_code(process, &name);
+        process.heap.abi.fcalls = process.heap.abi.fcalls.saturating_sub(reds);
+        Ok(Term::atom(if references {
             atoms::TRUE
         } else {
             atoms::FALSE
@@ -1034,7 +1036,11 @@ fn prepare(vm: &Vm, process: &mut Process, args: &[Term]) -> Result<Term, VmErro
     }
     vm.release_loaded_tables(&mut meta);
     let prepared = Prepared {
-        has_on_load: meta.on_load.is_some(),
+        has_on_load: meta
+            .beamasm
+            .as_ref()
+            .and_then(|native| native.on_load_address())
+            .is_some(),
         bytes: Mutex::new(bytes),
         module: Mutex::new(Some(module)),
         meta: Mutex::new(Some(meta)),
@@ -1199,9 +1205,12 @@ fn finish_stage(
         prepared_modules.push((module, meta));
     }
     if prepared_modules.len() > 1
-        && prepared_modules
-            .iter()
-            .any(|(_, meta)| meta.on_load.is_some())
+        && prepared_modules.iter().any(|(_, meta)| {
+            meta.beamasm
+                .as_ref()
+                .and_then(|native| native.on_load_address())
+                .is_some()
+        })
     {
         return Err(VmError::Trap(exceptions::Trap::error(Term::atom(
             arinsal_term::atoms::SYSTEM_LIMIT,
@@ -1338,22 +1347,27 @@ pub(crate) fn apply_on_load_patterns(vm: &mut Vm, process: &Process, name: &str)
 
 /// Port of erts/emulator/beam/beam_bif_load.c:593-613 (`erts_check_process_code`):
 /// `Module.old` of `erts_get_module(module, erts_active_code_ix())` at check time.
-pub(crate) fn check_process_code(process: &mut Process, name: &str) -> bool {
+pub(crate) fn check_process_code(process: &mut Process, name: &str) -> (bool, i32) {
     let Some(old) = code_tables(erts_active_code_ix()).loaded.old(name) else {
-        return false;
+        return (false, 1);
     };
     let native =
         crate::load::native_code_version(&code_tables(erts_active_code_ix()).code_meta, old);
+    let in_native = |address| crate::load::native_code_contains(native.map(Arc::as_ref), address);
+    // Port of erts/emulator/beam/beam_bif_load.c:1160-1166, OTP-29.1.1:
+    // the current instruction pointer is checked after the two fixed reductions.
+    if process.native_pc().is_some_and(in_native) {
+        return (true, 2);
+    }
     // Port of erts/emulator/beam/beam_bif_load.c (check_process_code:
     // erts_check_nfunc_in_area), OTP-29.1.1.
-    if crate::erl_nfunc_sched::erts_check_nfunc_in_area(process, |address| {
-        crate::load::native_code_contains(native.map(Arc::as_ref), address)
-    }) {
-        return true;
+    if crate::erl_nfunc_sched::erts_check_nfunc_in_area(process, in_native) {
+        return (true, 2);
     }
-    process.references_code(old, |address| {
-        crate::load::native_code_contains(native.map(Arc::as_ref), address)
-    })
+    let stack_words = process.heap.stack_words();
+    let references = process.references_code(old, in_native);
+    let stack_reds = (stack_words / 32).min((i32::MAX - 3) as usize) as i32;
+    (references, 3 + stack_reds)
 }
 
 fn beamfile_chunk(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {

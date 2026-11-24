@@ -13,14 +13,14 @@ impl Process {
     /// erts_proc_sig_handle_incoming, ERTS_SIG_Q_OP_MONITOR): a remote origin's half goes into
     /// the monitor tree, a local one into the `ERTS_P_LT_MONITORS` list; or the
     /// `ERTS_MON_TYPE_RESOURCE` monitor of a NIF resource.
-    pub(crate) fn insert_target_monitor(
-        &mut self,
-        reference: u64,
+    pub(crate) fn take_resource_monitor(
         shared: arinsal_sched::SharedPayload,
-    ) {
-        if let Ok(monitor) = shared.0.downcast::<arinsal_nif::ResourceMonitor>() {
-            self.cold_mut().resource_monitors.insert(reference, monitor);
-        }
+    ) -> arinsal_nif::ResourceMonitor {
+        let monitor = shared
+            .0
+            .downcast::<arinsal_nif::ResourceMonitor>()
+            .expect("a resource monitor signal carries its target half");
+        std::sync::Arc::into_inner(monitor).expect("the signal owns the target half")
     }
 
     pub(super) fn insert_target_process_monitor_half(
@@ -36,9 +36,16 @@ impl Process {
 
     /// A demonitor by reference of a NIF resource; true when the target half was still there.
     pub(super) fn remove_target_monitor(&mut self, reference: u64) -> bool {
-        self.cold
+        let target = self
+            .cold
             .as_deref_mut()
-            .is_some_and(|cold| cold.resource_monitors.remove(&reference).is_some())
+            .and_then(|cold| cold.resource_monitors.remove(&reference));
+        if let Some(target) = target {
+            target.demonitored();
+            true
+        } else {
+            false
+        }
     }
 
     /// The demonitor signal of a local monitor carries its origin half; the target half is
@@ -117,8 +124,8 @@ impl Process {
                         let _ = ctx.signal(from, Signal::MonitorDownHalf { half });
                     }
                 }
-                Payload::Signal(Signal::Demonitor(reference)) => {
-                    self.remove_target_monitor(reference);
+                Payload::Signal(Signal::MonitorOpaque { shared, .. }) => {
+                    Self::take_resource_monitor(*shared).fire(ctx.pid().into());
                 }
                 Payload::Signal(Signal::DistDemonitor(reference)) => {
                     crate::dist::handle_dist_demonitor(self, reference);
@@ -157,10 +164,10 @@ impl Process {
                 // Port of erl_proc_sig_queue.c:7400 area (process_info request of an exiting
                 // process): the requester gets `undefined`.
                 Payload::Signal(Signal::ProcessInfo(request)) => {
-                    let _ = crate::signals::reply_request_failure(self, ctx, from, request.id);
+                    crate::signals::reply_request_failure(self, ctx, from, request.id);
                 }
                 Payload::Signal(Signal::GroupLeader(request)) => {
-                    let _ = crate::signals::reply_failure(
+                    crate::signals::reply_failure(
                         self,
                         ctx,
                         from,
@@ -179,7 +186,7 @@ impl Process {
                     crate::signals::sys_task_signal_failed(self, ctx, &task);
                 }
                 Payload::Signal(Signal::IsAlive(id)) => {
-                    let _ = crate::signals::alive_response(self, ctx, from, id, false);
+                    crate::signals::alive_response(self, ctx, from, id, false);
                 }
                 Payload::Signal(Signal::Unlink(id)) => {
                     self.links.remove(from.data());
@@ -207,8 +214,7 @@ impl Process {
                         reply,
                         async_,
                     } = *sync;
-                    let _ =
-                        crate::suspend::sync_reply(self, ctx, requester, tag, reply, async_, true);
+                    crate::suspend::sync_reply(self, ctx, requester, tag, reply, async_, true);
                 }
                 // Port of erl_proc_sig_queue.c:7418 (erts_proc_exit_handle_signal,
                 // ERTS_SIG_Q_OP_DIST_SPAWN_REPLY), OTP-29.1.1.
@@ -228,11 +234,7 @@ impl Process {
 impl Process {
     /// Queues a DOWN message the sender built, if the origin monitor is still active.
     /// Port of erts/emulator/beam/erl_proc_sig_queue.c:6355 (ERTS_SIG_Q_OP_MONITOR_DOWN).
-    pub(super) fn deliver_monitor_down_message(
-        &mut self,
-        reference: u64,
-        message: Message,
-    ) -> Result<(), VmError> {
+    pub(super) fn deliver_monitor_down_message(&mut self, reference: u64, message: Message) {
         let origin = crate::signals::take_origin_monitor_down(self, reference);
         let active = origin.is_some();
         let priority = origin
@@ -246,26 +248,20 @@ impl Process {
             crate::dist::release_origin(origin);
         }
         if !active {
-            return Ok(());
+            return;
         }
-        let tuple = message.into_receiver(self)?;
+        let tuple = message.into_receiver(self);
         if priority {
-            self.push_priority_message(tuple)?;
+            self.push_priority_message(tuple);
             // erl_proc_sig_queue.c:6496-6504: deleted after the message is inserted, so the
             // prio queue is still installed for it.
             self.prio_item_deleted(crate::receive::PrioItemType::Monitor);
         } else {
             self.inbox.push_back(tuple);
         }
-        Ok(())
     }
 
-    pub(super) fn deliver_monitor_down(
-        &mut self,
-        from: Pid,
-        reference: u64,
-        reason: Term,
-    ) -> Result<(), VmError> {
+    pub(super) fn deliver_monitor_down(&mut self, from: Pid, reference: u64, reason: Term) {
         #[cfg(feature = "pf-mem-counters")]
         {
             let count = PF_MONITOR_DOWN.fetch_add(1, Ordering::Relaxed) + 1;
@@ -289,13 +285,13 @@ impl Process {
                 .get(reference)
                 .is_some_and(|omon| !omon.is_target() && omon.spawn_pending())
         {
-            return Ok(());
+            return;
         }
         let entry = crate::signals::take_origin_monitor_down(self, reference);
         let active = entry.is_some();
         let priority = entry.as_ref().is_some_and(|entry| entry.view().prio_ml());
         if !active {
-            return Ok(());
+            return;
         }
         if let Some(entry) = entry.as_ref()
             && entry.view().spawn_pending()
@@ -307,17 +303,17 @@ impl Process {
             // error messages are off. The target half already left the connection.
             use crate::monitor_link::node_flag;
             if entry.view().flags() & (node_flag::SPAWN_ABANDONED | node_flag::SPAWN_NO_EMSG) != 0 {
-                return Ok(());
+                return;
             }
             let message =
-                crate::dist::spawn_down_message(self, entry.view().info(), reference, reason)?;
+                crate::dist::spawn_down_message(self, entry.view().info(), reference, reason);
             if priority {
-                self.push_priority_message(message)?;
+                self.push_priority_message(message);
                 self.prio_item_deleted(crate::receive::PrioItemType::Monitor);
             } else {
                 self.inbox.push_back(message);
             }
-            return Ok(());
+            return;
         }
         let (info, port_object) = match entry.as_ref().and_then(|entry| entry.state()) {
             Some(
@@ -336,8 +332,7 @@ impl Process {
         // (erts_monitor_create(.., tag); convert_to_down_message reads `mdep->heap`).
         let tag = if let Some(tag) = entry.as_ref().and_then(|entry| entry.view().info().tag()) {
             let mut heap = arinsal_term::ProcessHeapHandle(&mut self.heap);
-            arinsal_term::copy_term(tag, &mut heap)
-                .map_err(|error| VmError::Unsupported(format!("monitor tag: {error:?}")))?
+            arinsal_term::copy_term_infallible(tag, &mut heap)
         } else {
             Term::atom(arinsal_term::atoms::DOWN)
         };
@@ -346,7 +341,8 @@ impl Process {
             .as_ref()
             .and_then(|entry| entry.view().reference_creator())
         {
-            Some(owner) => crate::signals::pid_reference(self, reference, Pid::from_data(owner))?,
+            Some(owner) => crate::signals::pid_reference(self, reference, Pid::from_data(owner))
+                .expect("a monitor reference creator is a representable pid"),
             None => crate::signals::reference(self, reference),
         };
         let (from_type, from) = if let Some(object) = port_object {
@@ -355,13 +351,11 @@ impl Process {
             let mut heap = arinsal_term::ProcessHeapHandle(&mut self.heap);
             let object = match object {
                 PortObject::Local(port_id, name) => {
-                    crate::signals::port_monitor_object(&mut heap, port_id, name)?
+                    crate::signals::port_monitor_object(&mut heap, port_id, name)
+                        .expect("a live port monitor has a valid object term")
                 }
-                PortObject::Dist(object) => {
-                    arinsal_term::from_owned(&object, &mut heap).map_err(|error| {
-                        VmError::Unsupported(format!("port monitor object: {error:?}"))
-                    })?
-                }
+                PortObject::Dist(object) => arinsal_term::from_owned(&object, &mut heap)
+                    .expect("a live distribution port monitor has a valid term layout"),
             };
             (Term::atom(arinsal_term::atoms::PORT), object)
         } else if let Some(object) = info.and_then(crate::dist::remote_object) {
@@ -371,18 +365,20 @@ impl Process {
             let mut heap = arinsal_term::ProcessHeapHandle(&mut self.heap);
             let object = object
                 .build(&mut heap)
-                .map_err(|error| VmError::Unsupported(format!("monitor object: {error:?}")))?;
+                .expect("a live distribution monitor object has a valid term layout");
             (Term::atom(arinsal_term::atoms::PROCESS), object)
         } else {
             let from = from
                 .to_term()
-                .ok_or_else(|| VmError::Unsupported("invalid monitor sender pid".into()))?;
+                .expect("a process monitor sender is a representable pid");
             (
                 Term::atom(arinsal_term::atoms::PROCESS),
-                crate::signals::monitor_object(self, name.as_deref(), from)?,
+                crate::signals::monitor_object(self, name.as_deref(), from)
+                    .expect("a live process monitor has a valid object term"),
             )
         };
-        let tuple = self.tuple(&[tag, reference, from_type, from, reason])?;
+        let tuple =
+            TermBuilder::new(&mut self.heap).tuple5(tag, reference, from_type, from, reason);
         // The monitor of a remote process leaves its connection (erts_monitor_dist_delete).
         if let Some(entry) = entry
             && entry.view().info().dist_target().is_some()
@@ -390,13 +386,12 @@ impl Process {
             crate::dist::release_origin(entry);
         }
         if priority {
-            self.push_priority_message(tuple)?;
+            self.push_priority_message(tuple);
             // erl_proc_sig_queue.c:6496-6504: deleted after the message is inserted.
             self.prio_item_deleted(crate::receive::PrioItemType::Monitor);
         } else {
             self.inbox.push_back(tuple);
         }
-        Ok(())
     }
 }
 

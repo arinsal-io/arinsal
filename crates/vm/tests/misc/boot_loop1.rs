@@ -1,6 +1,7 @@
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{VecHeap, from_owned, to_owned};
+use similar_asserts::assert_eq;
 
 #[test]
 fn re_native_binding_matches_otp() {
@@ -317,14 +318,19 @@ fn undef_stacktrace_names_missing_dynamic_target() {
         return;
     };
     let source = "-module(boot_loop1_undef). -export([run/0]).
-        run() -> try apply(boot_loop1_undef,absent,[7]) of
-                     _ -> unexpected
-                 catch error:undef:Stack ->
-                     case Stack of
-                         [{boot_loop1_undef,absent,[7],_}|_] -> ok;
-                         _ -> wrong_stack
-                     end
-                 end.";
+        run() -> Hidden = try erlang:md5_trap(a,b) of
+                              _ -> unexpected
+                          catch error:undef -> hidden_trap_undef
+                          end,
+                 Dynamic = try apply(boot_loop1_undef,absent,[7]) of
+                               _ -> unexpected
+                           catch error:undef:Stack ->
+                               case Stack of
+                                   [{boot_loop1_undef,absent,[7],_}|_] -> ok;
+                                   _ -> wrong_stack
+                               end
+                           end,
+                 {Hidden, Dynamic}.";
     let beam = reference
         .compile_named("boot_loop1_undef", source, &[])
         .unwrap();

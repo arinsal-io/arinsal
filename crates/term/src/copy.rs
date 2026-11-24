@@ -74,6 +74,15 @@ pub fn copy_term<H: HeapAlloc + ?Sized>(root: Term, dst: &mut H) -> Result<Term,
     copy_struct_x(root, size, dst, None)
 }
 
+/// Copy a valid live term into an erts-style HAlloc destination.
+///
+/// Port of `copy_object_x` in erts/emulator/beam/copy.c, OTP-29.1.1. Signal payloads are
+/// runtime-owned valid terms and their exact size is computed before the copy; malformed
+/// object layouts are an invariant violation, not a signal-handler failure.
+pub fn copy_term_infallible<H: HeapAlloc + ?Sized>(root: Term, dst: &mut H) -> Term {
+    copy_term(root, dst).expect("a live term has a valid copy layout")
+}
+
 /// `copy_struct` into `dst` using a size already returned by [`crate::size_object`] for `root`.
 /// Port of erts/emulator/beam/copy.c:647 (`copy_struct_x`), OTP-29.1.1.
 pub fn copy_struct<H: HeapAlloc + ?Sized>(
@@ -216,6 +225,18 @@ pub fn copy_term_litopt<H: HeapAlloc + ?Sized>(
     }
     let size = crate::size_object_litopt(root, literals);
     copy_struct_x(root, size, dst, Some(literals))
+}
+
+/// Copy a valid live term while retaining literals outside the purge area.
+///
+/// Port of `copy_struct_x` in erts/emulator/beam/copy.c, OTP-29.1.1.
+pub fn copy_term_litopt_infallible<H: HeapAlloc + ?Sized>(
+    root: Term,
+    dst: &mut H,
+    literals: &LiteralAreas,
+) -> Term {
+    copy_term_litopt(root, dst, literals)
+        .expect("a live literal-aware term has a valid copy layout")
 }
 
 /// `copy_struct` into `dst` using a size already returned by [`crate::size_object_litopt`]

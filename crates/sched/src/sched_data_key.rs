@@ -12,7 +12,7 @@ mod raw;
 pub use raw::ProcSchedData;
 pub(crate) use raw::with_head;
 
-use crate::{ErtsSchedulerData, Task};
+use crate::{ErtsSchedulerData, SchedulerType, Task};
 
 /// The binding of one scheduler thread's data to the thread; dropping it clears the key, as
 /// a scheduler thread's data is torn down with the thread.
@@ -40,6 +40,21 @@ pub fn erts_get_scheduler_data<T: Task, R>(
     f: impl for<'a> FnOnce(&'a ErtsSchedulerData<T>) -> R,
 ) -> Option<R> {
     raw::with::<T, R>(f)
+}
+
+/// `erts_get_scheduler_id()`: one-based for a normal scheduler, zero for dirty schedulers and
+/// threads with no scheduler data.
+// Port of erts/emulator/beam/erl_process.h:2649-2657, OTP-29.1.1.
+#[inline]
+pub fn erts_get_scheduler_id() -> usize {
+    raw::with_head(|esdp| {
+        if esdp.sched_type == SchedulerType::Normal {
+            esdp.worker.map_or(0, |worker| worker + 1)
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
 }
 
 impl<T: Task> Default for ProcSchedData<T> {

@@ -1,5 +1,6 @@
 use arinsal_nif::{LoadInfo, load_nif};
 use arinsal_term::{ProcessHeap, Term, to_owned};
+use similar_asserts::assert_eq;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -64,6 +65,7 @@ fn c_api_groups_match_otp() {
         String::from_utf8_lossy(&reference.stderr)
     );
     let expected = arinsal_etf::decode(&std::fs::read(expected_path).unwrap()).unwrap();
+    arinsal_difftest::start_nif_test_scheduler();
     let nif = load_nif(
         &library,
         LoadInfo {
@@ -112,6 +114,7 @@ fn c_api_groups_match_otp() {
     };
     assert_eq!(actual, expected);
     drop(heap);
+    arinsal_difftest::wait_for_nif_test_aux_work();
     let mut check_heap = ProcessHeap::with_words(1024);
     let destroyed = nif
         .lookup("dtor_count", 0)

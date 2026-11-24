@@ -325,7 +325,7 @@ pub(super) fn schedule_hibernate(
     if process.hibernate_sched() {
         // Port of beam_common.c:1586-1596 (`erts_hibernate`): fetch only; do not drain the
         // middle queue. `erts_proc_sig_fetch` returns `mq_len`.
-        process.fetch_signals(ctx)?;
+        process.fetch_signals(ctx);
         if process.inbox.is_empty() {
             // Signals queued since the drain keep the process active for the next one.
             return Ok(Some(if ctx.clear_active_unless_queued() {
@@ -448,14 +448,19 @@ impl Process {
         module: arinsal_term::Atom,
         function: arinsal_term::Atom,
         args: Term,
-        arity: u8,
+        arity: usize,
     ) -> Result<(), VmError> {
         self.x[0] = Term::atom(module);
         self.x[1] = Term::atom(function);
         self.x[2] = args;
         self.gc_live = 3;
         self.heap.abi.arity = 3;
-        self.initial_mfa = Some((module, function, arity));
+        self.initial = arinsal_term::ErtsCodeMfa {
+            module: Term::atom(module).tagged_word(),
+            function: Term::atom(function).tagged_word(),
+            arity,
+        };
+        self.heap.abi.current = std::ptr::from_ref(&self.initial).cast();
         self.erl_create_process_stack()?;
         self.set_run_process_entry()
     }

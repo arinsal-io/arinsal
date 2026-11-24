@@ -3,13 +3,20 @@ use arinsal_term_test_symbols as _;
 
 use arinsal_a64::enc::Gpr;
 use arinsal_beamasm::{
-    ExitReason, ProcessHeader, SchedulerRegisters,
-    dispatch::DispatchFragments,
-    enter_native,
+    ExitReason, ProcessHeader, SchedulerRegisters, enter_native,
     misc::{self, ApplyKind, ApplyRuntime},
     module::{ArgVal, BeamModuleAssembler, FinalizedModule},
 };
 use similar_asserts::assert_eq;
+
+mod common;
+
+/// The process-wide fragments (`ga`), built once with zero runtime helpers.
+fn fragments() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
+    static GLOBAL: std::sync::OnceLock<arinsal_beamasm::beam_asm_global::BeamGlobalAssembler> =
+        std::sync::OnceLock::new();
+    GLOBAL.get_or_init(|| common::global_assembler(0, 0, Default::default()))
+}
 
 extern "C" fn fun_hook(_: *mut ProcessHeader, _: u64, _: u32, _: *mut u64) -> usize {
     0
@@ -75,7 +82,7 @@ extern "C" fn send_2(_: *mut ProcessHeader, _: *mut u64, _: u64) -> u64 {
 fn native_send() {
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:612-624 (emit_send), OTP-29.1.1:
     // `call_light_bif_shared` with ARG4 = the send/2 export and ARG8 = bif_table[send_2].f.
-    let fragments = DispatchFragments::new(0, 0).unwrap();
+    let fragments = fragments();
     let export = Box::leak(Box::new(arinsal_beamasm::bif::ExportEntry::with_addresses(
         arinsal_term::atoms::ERLANG,
         arinsal_term::atoms::ERLANG,
@@ -190,7 +197,9 @@ extern "C" fn capture_bif_mfa(_: *mut ProcessHeader, _: u64, _: *mut u64, bif_mf
     0
 }
 
-fn apply_fun_module(fragments: &DispatchFragments) -> FinalizedModule {
+fn apply_fun_module(
+    fragments: &arinsal_beamasm::beam_asm_global::BeamGlobalAssembler,
+) -> FinalizedModule {
     let runtime = ApplyRuntime {
         apply_fun_shared: fragments.apply_fun_shared(),
         fun_resolver: apply_fun_hook,
@@ -220,8 +229,8 @@ fn apply_fun_module(fragments: &DispatchFragments) -> FinalizedModule {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn native_apply_fun_unpacks_arguments() {
-    let fragments = DispatchFragments::new(0, 0).unwrap();
-    let module = apply_fun_module(&fragments);
+    let fragments = fragments();
+    let module = apply_fun_module(fragments);
     let header = ProcessHeader {
         self_pid: module.entries[&2] as usize as u64,
         ..ProcessHeader::default()
@@ -254,8 +263,8 @@ fn native_apply_fun_unpacks_arguments() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn native_apply_fun_improper_list_raises_badarg() {
-    let fragments = DispatchFragments::new(0, 0).unwrap();
-    let module = apply_fun_module(&fragments);
+    let fragments = fragments();
+    let module = apply_fun_module(fragments);
     let cells = [tagged(7), tagged(8)];
     let list = cells.as_ptr() as u64 | 1;
     let (header, regs, _) = execute(&module, ProcessHeader::default(), [tagged(1), list, 0]);

@@ -571,7 +571,7 @@ fn term(process: &mut Process, owned: &OwnedTerm) -> Result<Term, VmError> {
 }
 fn emit(
     process: &mut Process,
-    mut ctx: Option<&mut RunCtx<'_, crate::Process>>,
+    ctx: Option<&mut RunCtx<'_, crate::Process>>,
     tracee: Pid,
     token: &Token,
     event: SeqEvent,
@@ -647,7 +647,7 @@ fn emit(
     if let Some(target_pid) = Pid::from_term(target_term)
         && let Ok(message) = Message::copy_from(event)
     {
-        if let Some(ctx) = ctx.as_deref_mut() {
+        if let Some(ctx) = ctx {
             let _ = ctx.send(target_pid, message);
         } else if let (Some(runtime), Some(sender)) = (&process.runtime, process.self_pid())
             && let Ok(scheduler) = runtime.scheduler()
@@ -661,9 +661,6 @@ fn emit(
         && let OwnedTerm::Atom(module) = &parts[0]
         && let Some(state) = from_owned(&parts[1], &mut scratch).ok()
     {
-        if let Some(ctx) = ctx {
-            crate::natives::nif::refresh_hub(process, ctx);
-        }
         let Some(tracee) = process.self_pid().and_then(Pid::to_term) else {
             return;
         };

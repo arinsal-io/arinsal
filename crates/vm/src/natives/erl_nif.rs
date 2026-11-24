@@ -8,11 +8,53 @@ use std::sync::Arc;
 
 const ERL_NIF_THR_UNDEFINED: c_int = 0;
 const ERL_NIF_THR_NORMAL_SCHEDULER: c_int = 1;
-const SELECT_READ: c_int = 1;
-const SELECT_WRITE: c_int = 1 << 1;
-const SELECT_STOP: c_int = 1 << 2;
-const SELECT_CANCEL: c_int = 1 << 3;
+pub(super) const SELECT_READ: c_int = 1;
+pub(super) const SELECT_WRITE: c_int = 1 << 1;
+pub(super) const SELECT_STOP: c_int = 1 << 2;
+pub(super) const SELECT_CANCEL: c_int = 1 << 3;
 const SELECT_CUSTOM_MSG: c_int = 1 << 4;
+
+// Port of nifs/unix/unix_socket_syncio.c (esock_select_read/esock_select_write), OTP-29.1.1.
+pub(super) fn socket_select(
+    fd: c_int,
+    flags: c_int,
+    handle: &arinsal_etf::OwnedTerm,
+    ready: Option<(&arinsal_etf::OwnedTerm, &arinsal_etf::OwnedTerm)>,
+) -> c_int {
+    let Some(owner) = arinsal_nif_socket::resource(handle) else {
+        return i32::MIN | SELECT_FAILED;
+    };
+    let data = arinsal_nif_socket::resource_data(&owner).expect("a socket resource");
+    if let Some((pid, reference)) = ready {
+        let mut heap = VecHeap::new();
+        let message = arinsal_nif_socket::select_message(handle, reference);
+        let (Ok(pid), Ok(message)) = (
+            arinsal_term::from_owned(pid, &mut heap),
+            arinsal_term::from_owned(&message, &mut heap),
+        ) else {
+            return i32::MIN | SELECT_FAILED;
+        };
+        enif_select_x(
+            std::ptr::null_mut(),
+            fd,
+            flags | SELECT_CUSTOM_MSG,
+            data,
+            &pid,
+            message,
+            std::ptr::null_mut(),
+        )
+    } else {
+        enif_select_x(
+            std::ptr::null_mut(),
+            fd,
+            flags,
+            data,
+            std::ptr::null(),
+            Term::NIL,
+            std::ptr::null_mut(),
+        )
+    }
+}
 const SELECT_FAILED: c_int = 1 << 3;
 
 /// Keep the VM's NIF entry points in the executable symbol table for `dlopen` resolution.
@@ -99,16 +141,13 @@ pub extern "C" fn enif_whereis_port(
 // Port of erts/emulator/beam/erl_nif.c (enif_is_process_alive), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_is_process_alive(
-    env: *mut arinsal_nif::ErlNifEnv,
+    _env: *mut arinsal_nif::ErlNifEnv,
     pid: *const Term,
 ) -> c_int {
-    let (Some(caller), Some(target)) = (
-        arinsal_nif::env_pid(env),
-        crate::natives::raw::nif_term(pid),
-    ) else {
+    let Some(target) = crate::natives::raw::nif_term(pid) else {
         return 0;
     };
-    c_int::from(super::nif::is_process_alive(caller, target))
+    c_int::from(super::nif::is_process_alive(target))
 }
 
 /// Test whether a local port is present in the caller's runtime.
@@ -126,7 +165,7 @@ pub extern "C" fn enif_is_port_alive(
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_is_current_process_alive(env: *mut arinsal_nif::ErlNifEnv) -> c_int {
     if env.is_null()
-        || arinsal_nif::env_pid(env).is_none()
+        || !arinsal_nif::env_is_process_bound(env)
         || enif_thread_type() == ERL_NIF_THR_UNDEFINED
     {
         return 0;
@@ -223,20 +262,26 @@ impl arinsal_drv::NifSelectResource for SelectedResource {
 
 /// Deliver a selected event through the target process's message queue.
 struct SelectEvent {
-    hub: super::nif::Hub,
     recipient: arinsal_sched::Pid,
     message: PreparedSelectMessage,
 }
 
 impl arinsal_drv::NifSelectMessage for SelectEvent {
     fn deliver(self: Box<Self>) {
-        let Some(scheduler) = self.hub.scheduler.upgrade() else {
+        let Some(runtime) = crate::erl_init::erts_runtime() else {
+            return;
+        };
+        let Some(scheduler) = runtime.scheduler_if_started() else {
             return;
         };
         let Ok(message) = crate::process::Message::copy_from(self.message.message) else {
             return;
         };
-        let _ = scheduler.send(self.hub.pid, self.recipient, message);
+        let _ = scheduler.send(
+            Term::atom(arinsal_term::atoms::SYSTEM),
+            self.recipient,
+            message,
+        );
     }
 
     fn recipient(&self) -> String {
@@ -256,7 +301,7 @@ pub extern "C" fn enif_select_x(
     msg: Term,
     _msg_env: *mut arinsal_nif::ErlNifEnv,
 ) -> c_int {
-    let Some(hub) = super::nif::current_hub() else {
+    let Some(runtime) = crate::erl_init::erts_runtime() else {
         return i32::MIN | 8;
     };
     let mut messages: [Option<Box<dyn arinsal_drv::NifSelectMessage>>; 2] = [None, None];
@@ -280,18 +325,14 @@ pub extern "C" fn enif_select_x(
                 let Some(recipient) = arinsal_sched::Pid::from_term(message.recipient) else {
                     return i32::MIN | SELECT_FAILED;
                 };
-                *slot = Some(Box::new(SelectEvent {
-                    hub: hub.clone(),
-                    recipient,
-                    message,
-                }));
+                *slot = Some(Box::new(SelectEvent { recipient, message }));
             }
         }
     }
     crate::port::install_poll_backend();
     let resource = Arc::new(SelectedResource {
         data: obj as usize,
-        runtime: hub.runtime,
+        runtime,
     });
     arinsal_drv::nif_select(resource, event, flags, messages)
 }

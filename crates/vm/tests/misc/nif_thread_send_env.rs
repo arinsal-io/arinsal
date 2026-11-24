@@ -88,6 +88,166 @@ fn reference(erl: &RefErl, module: &str) -> OwnedTerm {
     }
 }
 
+// Port of erts/emulator/beam/erl_nif.c (erts_fire_nif_monitor, erts_nif_demonitored),
+// OTP-29.1.1. The callback messages expose delivery count and destruction order.
+#[test]
+fn nif_resource_monitor_exit_and_demonitor_match_erts() {
+    let Ok(erl) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping NIF resource monitor differential test");
+        return;
+    };
+    let dir = work_dir("resource_monitor");
+    let nif = compile_so(
+        &dir,
+        "nif_rmon",
+        r#"
+        #include "erl_nif.h"
+        typedef struct {
+            ErlNifPid receiver;
+            ErlNifMonitor monitor;
+        } Resource;
+        static ErlNifResourceType *type;
+        static void event(ErlNifEnv *env, Resource *r, const char *tag) {
+            ErlNifEnv *msg_env = enif_alloc_env();
+            enif_send(env, &r->receiver, msg_env, enif_make_atom(msg_env, tag));
+            enif_free_env(msg_env);
+        }
+        static void down(ErlNifEnv *env, void *ptr, ErlNifPid *pid, ErlNifMonitor *mon) {
+            event(env, ptr, "resource_down");
+        }
+        static void dtor(ErlNifEnv *env, void *ptr) {
+            event(env, ptr, "resource_dtor");
+        }
+        static int load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info) {
+            ErlNifResourceTypeInit callbacks = {.dtor = dtor, .down = down, .members = 3};
+            type = enif_init_resource_type(env, "rmon", &callbacks, ERL_NIF_RT_CREATE, NULL);
+            return type ? 0 : -1;
+        }
+        static ERL_NIF_TERM monitor(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+            ErlNifPid target;
+            if (!enif_get_local_pid(env, argv[0], &target)) return enif_make_badarg(env);
+            Resource *r = enif_alloc_resource(type, sizeof(*r));
+            enif_self(env, &r->receiver);
+            int result = enif_monitor_process(env, r, &target, &r->monitor);
+            ERL_NIF_TERM term = result ? enif_make_int(env, result) : enif_make_resource(env, r);
+            enif_release_resource(r);
+            return term;
+        }
+        static ERL_NIF_TERM demonitor(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+            Resource *r;
+            if (!enif_get_resource(env, argv[0], type, (void **)&r)) return enif_make_badarg(env);
+            return enif_make_int(env, enif_demonitor_process(env, r, &r->monitor));
+        }
+        static ErlNifFunc funcs[] = {
+            {"watch", 1, monitor, 0}, {"unwatch", 1, demonitor, 0}};
+        ERL_NIF_INIT(nif_rmon, funcs, load, NULL, NULL, NULL)
+        "#,
+    );
+    let source = format!(
+        r#"-module(nif_rmon).
+        -export([run/0, watch/1, unwatch/1]).
+        -nifs([watch/1, unwatch/1]).
+        watch(_) -> erlang:nif_error(not_loaded).
+        unwatch(_) -> erlang:nif_error(not_loaded).
+        worker() -> receive stop -> ok end.
+        stopped(Pid, Mon) ->
+            receive {{'DOWN', Mon, process, Pid, normal}} -> ok
+            after 5000 -> error(owner_exit_timeout)
+            end.
+        lifecycle(Mode) ->
+            {{Pid, Mon}} = spawn_monitor(fun worker/0),
+            Ref = watch(Pid),
+            true = is_reference(Ref),
+            case Mode of
+                exit_first ->
+                    Pid ! stop,
+                    stopped(Pid, Mon),
+                    receive resource_down -> ok after 5000 -> error(down_timeout) end,
+                    1 = unwatch(Ref),
+                    0;
+                remove_first ->
+                    0 = unwatch(Ref),
+                    Pid ! stop,
+                    stopped(Pid, Mon),
+                    0;
+                race ->
+                    Pid ! stop,
+                    Removed = unwatch(Ref),
+                    stopped(Pid, Mon),
+                    Removed;
+                release_first ->
+                    {{Pid, Mon}}
+            end.
+        await_dtor(Down) ->
+            receive
+                resource_down -> await_dtor(Down + 1);
+                resource_dtor ->
+                    receive
+                        resource_down -> error(down_after_dtor);
+                        resource_dtor -> error(duplicate_dtor)
+                    after 0 -> Down
+                    end
+            after 5000 -> error(dtor_timeout)
+            end.
+        check(Mode) ->
+            Expected = lifecycle(Mode),
+            true = erlang:garbage_collect(),
+            Expected = await_dtor(0),
+            ok.
+        release_first() ->
+            {{Pid, Mon}} = lifecycle(release_first),
+            true = erlang:garbage_collect(),
+            0 = await_dtor(0),
+            %% The live process has already consumed the target half when destruction runs.
+            {{monitored_by, [Parent]}} = process_info(Pid, monitored_by),
+            Parent = self(),
+            Pid ! stop,
+            stopped(Pid, Mon).
+        dead_target() ->
+            {{Pid, Mon}} = spawn_monitor(fun worker/0),
+            Pid ! stop,
+            stopped(Pid, Mon),
+            1 = watch(Pid),
+            0 = await_dtor(0),
+            ok.
+        run() ->
+            ok = erlang:load_nif("{}", 0),
+            ok = check(exit_first),
+            ok = check(remove_first),
+            ok = release_first(),
+            ok = dead_target(),
+            lists:foreach(fun(_) -> check(race) end, lists:seq(1, 32)),
+            ok."#,
+        nif.display()
+    );
+    compile_beam(&erl, &dir, "nif_rmon", &source);
+    let expected = reference(&erl, "nif_rmon");
+    similar_asserts::assert_eq!(expected, OwnedTerm::Atom("ok".to_owned()));
+    similar_asserts::assert_eq!(scheduled(&dir, "nif_rmon"), expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nif_resource_destructors_run_on_normal_aux_work_like_erts() {
+    let erl = RefErl::start().expect("OTP 29.1.1");
+    let dir = work_dir("resource_aux");
+    let module = "resource_aux_probe";
+    let nif = compile_so(
+        &dir,
+        module,
+        include_str!("../fixtures/resource_aux_probe.c"),
+    );
+    let source = include_str!("../fixtures/resource_aux_probe.erl").replace(
+        "os:getenv(\"RESOURCE_AUX_PROBE\")",
+        &format!("\"{}\"", nif.display()),
+    );
+    compile_beam(&erl, &dir, module, &source);
+    let expected = reference(&erl, module);
+    similar_asserts::assert_eq!(expected, OwnedTerm::Atom("ok".to_owned()));
+    similar_asserts::assert_eq!(scheduled(&dir, module), expected);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn nif_thread_send_null_and_alloc_env_match_erts() {
     let Ok(erl) = RefErl::start() else {

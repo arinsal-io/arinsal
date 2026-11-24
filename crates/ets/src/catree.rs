@@ -116,6 +116,13 @@ struct RouteSnapshot {
     root: Box<RouteNode>,
 }
 
+/// One mutation requested by the ordered match traversal.
+pub(crate) enum SelectModifyAction {
+    Keep,
+    Delete,
+    Replace(TreeDbTerm),
+}
+
 enum RouteNode {
     Base(Arc<BaseNode>),
     Branch {
@@ -620,6 +627,125 @@ impl CATree {
         }
     }
 
+    /// Find the preceding key in the CA-tree's route and AVL order.
+    // Port of erts/emulator/beam/erl_db_catree.c (catree_find_prev_root) and
+    // erl_db_tree.c (find_prev), OTP-29.1.1.
+    pub(crate) fn previous_key(&self, key: Term) -> Option<Term> {
+        'retry: loop {
+            let routes = self.routes.load();
+            let first = routes
+                .entries
+                .partition_point(|entry| {
+                    entry
+                        .first_key
+                        .as_ref()
+                        .is_none_or(|first| cmp(first.key(1), key) != Ordering::Greater)
+                })
+                .saturating_sub(1);
+            let mut stack_slots = DbTreeStack::inline_storage();
+            let mut stack = DbTreeStack::with_inline(&mut stack_slots);
+            for index in (0..=first).rev() {
+                let route = &routes.entries[index];
+                let root = route.base.read();
+                if !route.base.is_valid.load(AtomicOrdering::Acquire) {
+                    drop(root);
+                    drop(routes);
+                    std::thread::yield_now();
+                    continue 'retry;
+                }
+                let object = if index == first {
+                    root.find_next_prev_with_stack(key, true, self.keypos, &mut stack)
+                } else {
+                    Node::edge(&root, true)
+                };
+                if let Some(object) = object {
+                    return Some(object.key(self.keypos));
+                }
+            }
+            return None;
+        }
+    }
+
+    /// Test whether the route selected by `key` contains an object with that key.
+    // Port of erts/emulator/beam/erl_db_catree.c (db_lookup_catree), OTP-29.1.1.
+    pub(crate) fn contains_key(&self, key: Term) -> bool {
+        loop {
+            let routes = self.routes.load();
+            let base = routes.find_base(key);
+            let root = base.read();
+            if !base.is_valid.load(AtomicOrdering::Acquire) {
+                drop(root);
+                drop(routes);
+                std::thread::yield_now();
+                continue;
+            }
+            return Node::get(&root, key, self.keypos).is_some();
+        }
+    }
+
+    /// Apply one `select_delete` or `select_replace` callback while the key's CA-tree route is
+    /// write locked.
+    // Port of erts/emulator/beam/erl_db_catree.c (db_select_delete_catree,
+    // db_select_replace_catree) and erl_db_tree.c (linkout_tree / tree_insert), OTP-29.1.1.
+    pub(crate) fn select_modify_key(
+        &self,
+        key: Term,
+        action: impl FnOnce(&StoredTerm) -> Result<SelectModifyAction, EtsError>,
+    ) -> Result<bool, EtsError> {
+        let mut action = Some(action);
+        loop {
+            let routes = self.routes.load();
+            let base = routes.find_base(key);
+            let mut root = base.write();
+            if !base.is_valid.load(AtomicOrdering::Acquire) {
+                drop(root);
+                drop(routes);
+                std::thread::yield_now();
+                continue;
+            }
+            let decision = match Node::get(&root, key, self.keypos) {
+                Some(object) => {
+                    action
+                        .take()
+                        .expect("CA-tree match callback is called once")(object)?
+                }
+                None => SelectModifyAction::Keep,
+            };
+            let changed = match decision {
+                SelectModifyAction::Keep => false,
+                SelectModifyAction::Delete => {
+                    let removed = root.remove_matching(key, self.keypos, |_| true);
+                    if let Some(words) = removed {
+                        self.version.fetch_add(1, AtomicOrdering::Release);
+                        self.counters.add(NITEMS_COUNTER_ID, -1);
+                        self.counters.add(MEM_COUNTER_ID, -(words as isize));
+                        true
+                    } else {
+                        false
+                    }
+                }
+                SelectModifyAction::Replace(replacement) => {
+                    let old_words = match root.insert_with_key(replacement, key, self.keypos, false)
+                    {
+                        InsertResult::Replaced(words) => words,
+                        _ => unreachable!("select_replace keeps the existing key"),
+                    };
+                    let new_words = Node::get(&root, key, self.keypos)
+                        .expect("replacement remains at its key")
+                        .db_size_words();
+                    self.version.fetch_add(1, AtomicOrdering::Release);
+                    self.counters
+                        .add(MEM_COUNTER_ID, new_words as isize - old_words as isize);
+                    true
+                }
+            };
+            let stat = base.lock_statistics.load(AtomicOrdering::Relaxed);
+            drop(root);
+            self.adapt(base, stat);
+            return Ok(changed);
+        }
+    }
+
     /// Port of erts/emulator/beam/erl_db_catree.c (db_erase_catree), OTP-29.1.1.
     pub(crate) fn delete(&self, key: Term) {
         loop {
@@ -768,14 +894,14 @@ impl CATree {
         if reverse {
             for route in routes.iter().rev() {
                 let root = route.base.read();
-                if Node::scan_where(&root, reverse, eligible, self.keypos, &mut visit)? {
+                if Node::scan_with_stack(&root, reverse, eligible, self.keypos, &mut visit)? {
                     return Ok(true);
                 }
             }
         } else {
             for route in routes.iter() {
                 let root = route.base.read();
-                if Node::scan_where(&root, reverse, eligible, self.keypos, &mut visit)? {
+                if Node::scan_with_stack(&root, reverse, eligible, self.keypos, &mut visit)? {
                     return Ok(true);
                 }
             }
@@ -945,7 +1071,7 @@ impl CATree {
         if reverse {
             for route in routes.iter().rev() {
                 let root = route.base.read();
-                Node::scan_where(&root, reverse, &|_| true, self.keypos, &mut |object| {
+                Node::scan_with_stack(&root, reverse, &|_| true, self.keypos, &mut |object| {
                     out.push(object.copy_out(dst)?);
                     Ok(false)
                 })?;
@@ -953,7 +1079,7 @@ impl CATree {
         } else {
             for route in routes.iter() {
                 let root = route.base.read();
-                Node::scan_where(&root, reverse, &|_| true, self.keypos, &mut |object| {
+                Node::scan_with_stack(&root, reverse, &|_| true, self.keypos, &mut |object| {
                     out.push(object.copy_out(dst)?);
                     Ok(false)
                 })?;

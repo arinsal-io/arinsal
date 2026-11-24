@@ -9,7 +9,8 @@ use super::esock_descriptor::{
     ESockRequestor, ErlNifBinary, ErlNifMonitor, ErlNifPid, INVALID_SOCKET, Socket,
 };
 use arinsal_etf::OwnedTerm as O;
-use arinsal_nif::{ErlNifEnv, MonitoredResourcePayload, ResourceMonitors};
+use arinsal_nif::ErlNifEnv;
+use arinsal_term::MagicBin;
 use arinsal_term::{Term, to_owned};
 use socket2::{SockAddr, SockRef};
 use std::cell::UnsafeCell;
@@ -20,16 +21,43 @@ use std::ptr;
 use std::sync::Mutex;
 
 // SAFETY: `readMtx`/`writeMtx` serialize every field access of an `ESockDescriptor` the same
-// way erts `ErlNifMutex` does; `monitors` and `selector` have their own locks.
+// way erts `ErlNifMutex` does.
 unsafe impl Send for ESockDescriptor {}
 // SAFETY: same mutex split as the `Send` impl: threads only touch fields they locked.
 unsafe impl Sync for ESockDescriptor {}
 
-// SAFETY: `Handle::esock_dtor_prologue` checks this same field before dropping the descriptor;
-// the field stays in the magic block until its monitor count is zero.
-unsafe impl MonitoredResourcePayload for ESockDescriptor {
-    fn monitor_state(&self) -> Option<&ResourceMonitors> {
-        Some(&self.monitors)
+/// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_alloc_descriptor), OTP-29.1.1.
+pub(super) fn alloc_descriptor(
+    kind: *mut c_void,
+    initialize: impl FnOnce() -> ESockDescriptor,
+) -> MagicBin {
+    let data = arinsal_nif::enif_alloc_resource(kind, size_of::<ESockDescriptor>());
+    assert!(
+        !data.is_null(),
+        "socket resource type is installed by on_load"
+    );
+    // SAFETY: `enif_alloc_resource` returned the aligned, unpublished descriptor storage
+    // and the allocation's count. Transfer that count after initializing the descriptor.
+    unsafe {
+        data.cast::<ESockDescriptor>().write(initialize());
+        arinsal_nif::adopt_allocated_resource(data)
+    }
+}
+
+pub(super) fn descriptor(owner: &MagicBin) -> Option<&ESockDescriptor> {
+    let data = super::resource_data(owner)?;
+    // SAFETY: the registered socket type identifies the initialized descriptor and the
+    // shared borrow of the counted owner keeps that data live.
+    Some(unsafe { &*data.cast::<ESockDescriptor>() })
+}
+
+fn with_callback_socket(data: *mut c_void, visit: impl FnOnce(&super::Sock)) {
+    // SAFETY: the resource API holds a count around a registered stop or down callback.
+    // `Sock` is transparent over the counted `MagicBin` borrowed for that call.
+    unsafe {
+        arinsal_nif::with_callback_resource(data, |owner| {
+            visit(&*ptr::from_ref(owner).cast::<super::Sock>());
+        });
     }
 }
 
@@ -567,13 +595,11 @@ pub(crate) extern "C" fn esock_stop(
     _env: *mut ErlNifEnv,
     obj: *mut c_void,
     _fd: c_int,
-    _direct: c_int,
+    direct: c_int,
 ) {
-    // SAFETY: a `sockets` resource holds the `ESockDescriptor` written at alloc.
-    let Some(desc) = (unsafe { obj.cast::<ESockDescriptor>().as_ref() }) else {
-        return;
-    };
-    desc.release_for_select();
+    if direct == 0 {
+        with_callback_socket(obj, super::lifecycle::stop_callback);
+    }
 }
 
 /// Port of erts/emulator/nifs/common/socket_util.c:1394 (esock_decode_sockaddr_un), OTP-29.1.1.
@@ -639,8 +665,18 @@ pub(crate) fn decode_sockaddr_native(family: i32, bytes: &[u8]) -> Option<SockAd
 // Port of erts/emulator/nifs/common/prim_socket_nif.c:18639 (esock_down), OTP-29.1.1.
 pub(crate) extern "C" fn esock_down(
     _env: *mut ErlNifEnv,
-    _obj: *mut c_void,
-    _pid: *mut c_void,
-    _mon: *mut c_void,
+    obj: *mut c_void,
+    pid: *mut c_void,
+    mon: *mut c_void,
 ) {
+    // SAFETY: the resource API passes a live pid and an initialized monitor to `down`.
+    let (pid, id) = unsafe {
+        (
+            pid.cast::<Term>().read(),
+            mon.cast::<u64>().read_unaligned(),
+        )
+    };
+    if let Ok(pid) = to_owned(pid) {
+        with_callback_socket(obj, |socket| super::lifecycle::essio_down(socket, &pid, id));
+    }
 }

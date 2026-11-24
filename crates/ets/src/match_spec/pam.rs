@@ -1,111 +1,18 @@
 //! Match program interpreter.
 //!
-//! Port of erts/emulator/beam/erl_db_util.c:2172 (db_prog_match), OTP-29.1.1. The C code walks
-//! raw `Eterm*` cursors; here a [`Cursor`] names the tuple, list cell, map or array a cursor
-//! points into, and the evaluation stack is a vector.
+//! Port of erts/emulator/beam/erl_db_util.c:2172 (db_prog_match), OTP-29.1.1.
 
-use super::dmc::{Fast, GuardBif, Op};
+use super::dmc::{self, Fast, GuardBif};
 use super::{MatchContext, MatchProgram, bool_term, boolean, builtin, float_bits, is_float_term};
 use super::{cons, tuple_view};
 use crate::EtsError;
-use arinsal_term::{Term, TermBuilder, TermKind, TupleRef, VecHeap, cmp, exact_eq};
+use arinsal_term::{Term, TermBuilder, TermKind, VecHeap, cmp, exact_eq};
 use std::cmp::Ordering;
-
-/// The `Eterm*` cursors of db_prog_match: where the next match instruction reads.
-enum Cursor<'a> {
-    /// The object itself, or the value found by `matchKey`.
-    Single(Term),
-    /// Element `index` of a tuple.
-    Tuple { tuple: TupleRef<'a>, index: usize },
-    /// The head (index 0) or tail (index 1) of a cons cell.
-    Cell {
-        head: Term,
-        tail: Term,
-        index: usize,
-    },
-    /// The map matched by `matchMap`, the base of `matchKey` lookups.
-    Map(Term),
-    /// Argument `index` of the trace argument array.
-    Array(usize),
-    /// Past the last element: erts reads nothing from it.
-    Past,
-}
-
-/// Safe instruction pointer over the compiled DMC stream.
-// Port of erts/emulator/beam/erl_db_util.c (db_prog_match `pc`), OTP-29.1.1.
-struct InstructionCursor<'a> {
-    remaining: &'a [super::dmc::Op],
-}
-
-impl<'a> InstructionCursor<'a> {
-    fn new(text: &'a [super::dmc::Op], start: usize) -> Self {
-        Self {
-            remaining: text.get(start..).unwrap_or_default(),
-        }
-    }
-
-    #[inline]
-    fn next(&mut self) -> Option<super::dmc::Op> {
-        let (op, remaining) = self.remaining.split_first()?;
-        self.remaining = remaining;
-        Some(*op)
-    }
-
-    #[inline]
-    fn advance(&mut self, count: usize) {
-        self.remaining = self.remaining.get(count..).unwrap_or_default();
-    }
-}
-
-impl Cursor<'_> {
-    // Port of erts/emulator/beam/erl_db_util.c:2313 (matchPushT), OTP-29.1.1: retain the
-    // current tuple element view until the next DMC instruction advances `ep`.
-    fn get(&self, array: &[Term]) -> Option<Term> {
-        match self {
-            Self::Single(term) => Some(*term),
-            Self::Tuple { tuple, index } => tuple.get(*index),
-            Self::Cell { head, tail, index } => match index {
-                0 => Some(*head),
-                1 => Some(*tail),
-                _ => None,
-            },
-            Self::Array(index) => array.get(*index).copied(),
-            Self::Map(_) | Self::Past => None,
-        }
-    }
-
-    /// `ep++`.
-    // Port of erts/emulator/beam/erl_db_util.c (db_prog_match), OTP-29.1.1.
-    fn next(&mut self) {
-        match self {
-            Self::Tuple { index, .. } | Self::Cell { index, .. } | Self::Array(index) => {
-                *index += 1;
-            }
-            Self::Single(_) | Self::Map(_) | Self::Past => *self = Self::Past,
-        }
-    }
-}
-
-/// A cursor saved across DMC instructions without borrowing from the current object.
-#[derive(Clone, Copy)]
-enum SavedCursor {
-    Tuple {
-        tuple: Term,
-        index: usize,
-    },
-    Cell {
-        head: Term,
-        tail: Term,
-        index: usize,
-    },
-    Map(Term),
-}
 
 /// The match pseudo process: heap, evaluation stack and variable table, reused per thread.
 pub(super) struct PamState {
     pub heap: VecHeap,
-    esp: Vec<Term>,
-    sp: Vec<SavedCursor>,
+    stack: Box<[u64]>,
     variables: Vec<Term>,
 }
 
@@ -115,20 +22,18 @@ impl PamState {
             // Port of erl_db_util.c:431-455 (ERTS_DEFAULT_MS_HEAP_SIZE and
             // match-pseudo-process cleanup), OTP-29.1.1.
             heap: VecHeap::with_initial_chunk_words(128),
-            esp: Vec::with_capacity(stack_need),
-            sp: Vec::with_capacity(stack_need),
+            stack: vec![Term::NIL.word(); stack_need.max(1)].into_boxed_slice(),
             variables: vec![Term::NIL; num_bindings],
         }
     }
 
-    /// Size the arrays for another program, as `get_match_pseudo_process` does when the
+    /// Size the stack for another program, as `get_match_pseudo_process` does when the
     /// thread's process is reused. A state made by `new` for the program needs no call.
     pub fn prepare(&mut self, stack_need: usize, num_bindings: usize) {
-        if self.esp.capacity() < stack_need {
-            self.esp.reserve(stack_need);
-        }
-        if self.sp.capacity() < stack_need {
-            self.sp.reserve(stack_need);
+        if self.stack.len() < stack_need {
+            let mut stack = Vec::from(std::mem::take(&mut self.stack));
+            stack.resize(stack_need, Term::NIL.word());
+            self.stack = stack.into_boxed_slice();
         }
         if self.variables.len() != num_bindings {
             self.variables.resize(num_bindings, Term::NIL);
@@ -340,12 +245,11 @@ pub(super) fn db_prog_match<C: MatchContext>(
     array: &[Term],
     context: &C,
 ) -> Result<Option<Outcome>, EtsError> {
-    let text = &prog.text;
+    let program = prog.text.as_ptr();
     let arity = array.len();
     let PamState {
         heap,
-        esp,
-        sp,
+        stack,
         variables,
     } = state;
     // Port of erts/emulator/beam/erl_db_util.c (db_prog_match): the pseudo-process retains
@@ -354,301 +258,328 @@ pub(super) fn db_prog_match<C: MatchContext>(
     let false_term = bool_term(false);
     let fail_term = exit_atom();
     let mut start = 0;
+    let stack_base = stack.as_mut_ptr();
     'restart: loop {
-        let mut pc = InstructionCursor::new(text, start);
-        let mut ep = Cursor::Single(term);
-        esp.clear();
-        sp.clear();
+        let mut pc = program.wrapping_add(start);
+        let term_root = term;
+        let mut ep = std::ptr::from_ref(&term_root).cast::<u64>();
+        let mut esp = stack_base;
+        let mut sp = stack_base.cast::<*const u64>();
         let mut ret = true_term;
         let mut returned = false;
         let mut do_catch = false;
-        let mut fail_label: Option<usize> = None;
+        let mut fail_label = -1_isize;
         // `FAIL()`: leave the instruction loop with `false`.
         let success = 'exec: loop {
-            let Some(op) = pc.next() else {
-                break 'exec false;
-            };
+            let op = super::raw::word_at(pc);
+            pc = pc.wrapping_add(1);
             macro_rules! fail {
                 () => {
                     break 'exec false
                 };
             }
+            macro_rules! operand {
+                () => {{
+                    let word = super::raw::word_at(pc);
+                    pc = pc.wrapping_add(1);
+                    word
+                }};
+            }
+            macro_rules! push_esp {
+                ($value:expr) => {{
+                    super::raw::write_term(esp, $value);
+                    esp = esp.wrapping_add(1);
+                }};
+            }
+            macro_rules! push_sp {
+                ($value:expr) => {{
+                    super::raw::write_pointer(sp.cast::<u64>(), $value);
+                    sp = sp.wrapping_add(1);
+                }};
+            }
+            macro_rules! top_esp {
+                () => {{ super::raw::term_mut(esp.wrapping_sub(1)) }};
+            }
             macro_rules! deref {
-                () => {
-                    match ep.get(array) {
-                        Some(value) => value,
-                        None => fail!(),
-                    }
-                };
+                () => {{ super::raw::term_at(ep) }};
             }
             macro_rules! pop {
-                () => {
-                    match esp.pop() {
-                        Some(value) => value,
-                        None => fail!(),
-                    }
-                };
+                () => {{
+                    esp = esp.wrapping_sub(1);
+                    super::raw::term_at(esp)
+                }};
             }
             match op {
-                Op::TryMeElse(label) => fail_label = Some(label),
-                Op::Array(n) => {
+                dmc::MATCH_TRY_ME_ELSE => fail_label = operand!() as isize,
+                dmc::MATCH_ARRAY => {
+                    let n = operand!() as usize;
                     // Only when tracing: always the first instruction.
                     if n != arity {
                         fail!();
                     }
-                    ep = Cursor::Array(0);
+                    ep = array.as_ptr().cast::<u64>();
                 }
-                Op::ArrayPrefix(n) => {
+                dmc::MATCH_ARRAY_PREFIX => {
+                    let n = operand!() as usize;
                     if n > arity {
                         fail!();
                     }
-                    ep = Cursor::Array(0);
+                    ep = array.as_ptr().cast::<u64>();
                 }
-                Op::ArrayBind(n) => variables[n] = array_to_list(array, heap)?,
-                Op::Tuple(n) => {
+                dmc::MATCH_ARRAY_BIND => {
+                    let n = operand!() as usize;
+                    variables[n] = array_to_list(array, heap)?
+                }
+                dmc::MATCH_TUPLE => {
+                    let n = operand!() as usize;
+                    let value = deref!();
+                    match tuple_view(value) {
+                        Some(view) if view.len() == n => ep = view.words().as_ptr(),
+                        _ => fail!(),
+                    }
+                }
+                dmc::MATCH_PUSH_T => {
+                    let n = operand!() as usize;
                     let value = deref!();
                     match tuple_view(value) {
                         Some(view) if view.len() == n => {
-                            ep = Cursor::Tuple {
-                                tuple: view,
-                                index: 0,
-                            }
+                            push_sp!(view.words().as_ptr());
+                            ep = ep.wrapping_add(1);
                         }
                         _ => fail!(),
                     }
                 }
-                Op::PushT(n) => {
-                    let value = deref!();
-                    match tuple_view(value) {
-                        Some(view) if view.len() == n => {
-                            sp.push(SavedCursor::Tuple {
-                                tuple: value,
-                                index: 0,
-                            });
-                            ep.next();
-                        }
-                        _ => fail!(),
-                    }
-                }
-                Op::List => {
+                dmc::MATCH_LIST => {
                     let value = deref!();
                     match cons(value) {
-                        Some((head, tail)) => {
-                            ep = Cursor::Cell {
-                                head,
-                                tail,
-                                index: 0,
-                            }
+                        Some(_) => ep = (value.word() & !7) as *const u64,
+                        None => fail!(),
+                    }
+                }
+                dmc::MATCH_PUSH_L => {
+                    let value = deref!();
+                    match cons(value) {
+                        Some(_) => {
+                            push_sp!((value.word() & !7) as *const u64);
+                            ep = ep.wrapping_add(1);
                         }
                         None => fail!(),
                     }
                 }
-                Op::PushL => {
-                    let value = deref!();
-                    match cons(value) {
-                        Some((head, tail)) => {
-                            sp.push(SavedCursor::Cell {
-                                head,
-                                tail,
-                                index: 0,
-                            });
-                            ep.next();
-                        }
-                        None => fail!(),
-                    }
-                }
-                Op::Map(n) => {
+                dmc::MATCH_MAP => {
+                    let n = operand!() as usize;
                     let value = deref!();
                     if value.classify() != TermKind::Map
                         || arinsal_maps::size(value).map_err(|_| EtsError::BadArg)? < n
                     {
                         fail!();
                     }
-                    ep = Cursor::Map(value);
+                    ep = (value.word() & !7) as *const u64;
                 }
-                Op::PushM(n) => {
+                dmc::MATCH_PUSH_M => {
+                    let n = operand!() as usize;
                     let value = deref!();
                     if value.classify() != TermKind::Map
                         || arinsal_maps::size(value).map_err(|_| EtsError::BadArg)? < n
                     {
                         fail!();
                     }
-                    sp.push(SavedCursor::Map(value));
-                    ep.next();
+                    push_sp!((value.word() & !7) as *const u64);
+                    ep = ep.wrapping_add(1);
                 }
-                Op::Key(key) => {
-                    let Cursor::Map(map) = &ep else { fail!() };
-                    match arinsal_maps::get(*map, key).map_err(|_| EtsError::BadArg)? {
+                dmc::MATCH_KEY => {
+                    let key = super::raw::term(operand!());
+                    let map = super::raw::boxed_term(ep);
+                    match arinsal_maps::get_ptr(map, key).map_err(|_| EtsError::BadArg)? {
                         Some(value) => {
-                            sp.push(SavedCursor::Map(*map));
-                            ep = Cursor::Single(value);
+                            push_sp!(ep);
+                            ep = value;
                         }
                         None => fail!(),
                     }
                 }
-                Op::Pop => match sp.pop() {
-                    Some(SavedCursor::Tuple { tuple, index }) => match tuple_view(tuple) {
-                        Some(tuple) => ep = Cursor::Tuple { tuple, index },
-                        None => fail!(),
-                    },
-                    Some(SavedCursor::Cell { head, tail, index }) => {
-                        ep = Cursor::Cell { head, tail, index }
-                    }
-                    Some(SavedCursor::Map(map)) => ep = Cursor::Map(map),
-                    None => fail!(),
-                },
-                Op::Swap => {
-                    let len = sp.len();
-                    if len < 2 {
-                        fail!();
-                    }
-                    sp.swap(len - 1, len - 2);
+                dmc::MATCH_POP => {
+                    sp = sp.wrapping_sub(1);
+                    ep = super::raw::pointer_at(sp.cast::<u64>());
                 }
-                Op::Bind(n) => {
+                dmc::MATCH_SWAP => {
+                    let top = sp.wrapping_sub(1).cast::<u64>();
+                    let below = sp.wrapping_sub(2).cast::<u64>();
+                    let top_value = super::raw::pointer_at(top);
+                    let below_value = super::raw::pointer_at(below);
+                    super::raw::write_pointer(top, below_value);
+                    super::raw::write_pointer(below, top_value);
+                }
+                dmc::MATCH_BIND => {
+                    let n = operand!() as usize;
                     variables[n] = deref!();
-                    ep.next();
+                    ep = ep.wrapping_add(1);
                 }
-                Op::Cmp(n) => {
+                dmc::MATCH_CMP => {
+                    let n = operand!() as usize;
                     if !exact_eq(variables[n], deref!()) {
                         fail!();
                     }
-                    ep.next();
+                    ep = ep.wrapping_add(1);
                 }
-                Op::EqBin(t) | Op::EqRef(t) | Op::EqBig(t) => {
+                dmc::MATCH_EQ_BIN => {
+                    let t = super::raw::term(operand!());
                     if !exact_eq(t, deref!()) {
                         fail!();
                     }
-                    ep.next();
+                    ep = ep.wrapping_add(1);
                 }
-                Op::EqFloat(bits) => {
+                dmc::MATCH_EQ_REF | dmc::MATCH_EQ_BIG => {
+                    let header = super::raw::word_at(pc);
+                    let words = arinsal_term::raw::boxed_object_word_count(header)
+                        .expect("compiled match literal has a valid boxed header");
+                    let value = deref!();
+                    let kind_matches = if op == dmc::MATCH_EQ_REF {
+                        value.classify() == TermKind::Ref
+                    } else {
+                        value.classify() == TermKind::Number && !is_float_term(value)
+                    };
+                    if !kind_matches || !super::raw::boxed_words_equal(value, pc, words) {
+                        fail!();
+                    }
+                    pc = pc.wrapping_add(words);
+                    ep = ep.wrapping_add(1);
+                }
+                dmc::MATCH_EQ_FLOAT => {
+                    let bits = operand!();
                     let value = deref!();
                     if !is_float_term(value) || float_bits(value)? != bits {
                         fail!();
                     }
-                    ep.next();
+                    ep = ep.wrapping_add(1);
                 }
-                Op::Eq(t) => {
+                dmc::MATCH_EQ => {
+                    let t = super::raw::term(operand!());
                     if t != deref!() {
                         fail!();
                     }
-                    ep.next();
+                    ep = ep.wrapping_add(1);
                 }
-                Op::Skip => ep.next(),
+                dmc::MATCH_SKIP => ep = ep.wrapping_add(1),
                 // Here come the guard and body instructions.
-                Op::PushC(t) => esp.push(t),
-                Op::ConsA => {
+                dmc::MATCH_PUSH_C => push_esp!(super::raw::term(operand!())),
+                dmc::MATCH_CONS_A => {
                     let tail = pop!();
-                    let Some(head) = esp.last_mut() else { fail!() };
+                    let head = top_esp!();
                     *head = TermBuilder::new(heap).cons(*head, tail);
                 }
-                Op::ConsB => {
+                dmc::MATCH_CONS_B => {
                     let head = pop!();
-                    let Some(tail) = esp.last_mut() else { fail!() };
+                    let tail = top_esp!();
                     *tail = TermBuilder::new(heap).cons(head, *tail);
                 }
-                Op::MkTuple(n) => {
-                    if esp.len() < n {
-                        fail!();
-                    }
-                    let base = esp.len() - n;
-                    esp[base..].reverse();
-                    let tuple = TermBuilder::new(heap).tuple(&esp[base..])?;
-                    esp.truncate(base);
-                    esp.push(tuple);
+                dmc::MATCH_MK_TUPLE => {
+                    let n = operand!() as usize;
+                    let base_esp = esp.wrapping_sub(n);
+                    super::raw::reverse_terms(base_esp, n);
+                    let tuple = TermBuilder::new(heap).tuple(super::raw::terms(base_esp, n))?;
+                    esp = base_esp;
+                    push_esp!(tuple);
                 }
-                Op::MkFlatMap(n) => {
+                dmc::MATCH_MK_FLATMAP => {
+                    let n = operand!() as usize;
                     let keys_term = pop!();
                     let Some(keys) = tuple_view(keys_term) else {
                         fail!()
                     };
-                    if esp.len() < n {
-                        fail!();
-                    }
-                    let base = esp.len() - n;
-                    esp[base..].reverse();
+                    let base_esp = esp.wrapping_sub(n);
+                    super::raw::reverse_terms(base_esp, n);
                     for index in 0..n {
                         if keys.get(index).is_none() {
                             fail!();
                         }
                     }
                     let map = TermBuilder::new(heap)
-                        .flatmap_with_key_tuple_usort(keys_term, &esp[base..])?;
-                    esp.truncate(base);
-                    esp.push(map);
+                        .flatmap_with_key_tuple_usort(keys_term, super::raw::terms(base_esp, n))?;
+                    esp = base_esp;
+                    push_esp!(map);
                 }
-                Op::MkHashMap(n) => {
-                    if esp.len() < 2 * n {
-                        fail!();
-                    }
-                    let base = esp.len() - 2 * n;
-                    let pairs: Vec<(Term, Term)> = esp[base..]
+                dmc::MATCH_MK_HASHMAP => {
+                    let n = operand!() as usize;
+                    let base_esp = esp.wrapping_sub(2 * n);
+                    let pairs: Vec<(Term, Term)> = super::raw::terms(base_esp, 2 * n)
                         .as_chunks::<2>()
                         .0
                         .iter()
                         .map(|[key, value]| (*key, *value))
                         .collect();
-                    esp.truncate(base);
+                    esp = base_esp;
                     let mut random = || arinsal_sched::erts_sched_local_random(0);
-                    esp.push(
+                    push_esp!(
                         TermBuilder::new(heap)
-                            .flatmap_from_pairs_with_random(&pairs, &mut random)?,
+                            .flatmap_from_pairs_with_random(&pairs, &mut random)?
                     );
                 }
-                Op::Call0(bif) => match call_bif(bif, &[], heap, context) {
-                    Ok(value) => esp.push(value),
-                    Err(_) if do_catch => esp.push(fail_term),
-                    Err(_) => fail!(),
-                },
-                Op::Call1(bif) => {
-                    let Some(&a) = esp.last() else { fail!() };
+                dmc::MATCH_CALL0 => {
+                    match call_bif(super::raw::guard_bif(operand!()), &[], heap, context) {
+                        Ok(value) => push_esp!(value),
+                        Err(_) if do_catch => push_esp!(fail_term),
+                        Err(_) => fail!(),
+                    }
+                }
+                dmc::MATCH_CALL1 => {
+                    let bif = super::raw::guard_bif(operand!());
+                    let a = *top_esp!();
                     match call_bif(bif, &[a], heap, context) {
-                        Ok(value) => *esp.last_mut().unwrap() = value,
-                        Err(_) if do_catch => *esp.last_mut().unwrap() = fail_term,
+                        Ok(value) => *top_esp!() = value,
+                        Err(_) if do_catch => *top_esp!() = fail_term,
                         Err(_) => fail!(),
                     }
                 }
-                Op::Call2(bif) => {
-                    let len = esp.len();
-                    if len < 2 {
-                        fail!();
-                    }
-                    let args = [esp[len - 1], esp[len - 2]];
+                dmc::MATCH_CALL2 => {
+                    let bif = super::raw::guard_bif(operand!());
+                    let args = [
+                        super::raw::term_at(esp.wrapping_sub(1)),
+                        super::raw::term_at(esp.wrapping_sub(2)),
+                    ];
                     let result = call_bif(bif, &args, heap, context);
                     let value = match result {
                         Ok(value) => value,
                         Err(_) if do_catch => fail_term,
                         Err(_) => fail!(),
                     };
-                    esp.pop();
-                    *esp.last_mut().unwrap() = value;
+                    esp = esp.wrapping_sub(1);
+                    super::raw::write_term(esp.wrapping_sub(1), value);
                 }
-                Op::Call3(bif) => {
-                    let len = esp.len();
-                    if len < 3 {
-                        fail!();
-                    }
-                    let args = [esp[len - 1], esp[len - 2], esp[len - 3]];
+                dmc::MATCH_CALL3 => {
+                    let bif = super::raw::guard_bif(operand!());
+                    let args = [
+                        super::raw::term_at(esp.wrapping_sub(1)),
+                        super::raw::term_at(esp.wrapping_sub(2)),
+                        super::raw::term_at(esp.wrapping_sub(3)),
+                    ];
                     let result = call_bif(bif, &args, heap, context);
                     let value = match result {
                         Ok(value) => value,
                         Err(_) if do_catch => fail_term,
                         Err(_) => fail!(),
                     };
-                    esp.truncate(len - 2);
-                    *esp.last_mut().unwrap() = value;
+                    esp = esp.wrapping_sub(2);
+                    super::raw::write_term(esp.wrapping_sub(1), value);
                 }
                 // Results are copied to the caller's heap when the run ends, so both variants
                 // of matchPushV(Result) read the variable.
-                Op::PushVResult(n) | Op::PushV(n) => esp.push(variables[n]),
-                Op::PushExpr => esp.push(term),
-                Op::PushArrayAsList | Op::PushArrayAsListU => esp.push(array_to_list(array, heap)?),
-                Op::True => {
+                dmc::MATCH_PUSH_V_RESULT | dmc::MATCH_PUSH_V => {
+                    let n = operand!() as usize;
+                    push_esp!(variables[n]);
+                }
+                dmc::MATCH_PUSH_EXPR => push_esp!(term),
+                dmc::MATCH_PUSH_ARRAY_AS_LIST | dmc::MATCH_PUSH_ARRAY_AS_LIST_U => {
+                    push_esp!(array_to_list(array, heap)?);
+                }
+                dmc::MATCH_TRUE => {
                     if pop!() != true_term {
                         fail!();
                     }
                 }
-                Op::Or(n) | Op::And(n) => {
-                    let and = matches!(op, Op::And(_));
+                dmc::MATCH_OR | dmc::MATCH_AND => {
+                    let n = operand!() as usize;
+                    let and = op == dmc::MATCH_AND;
                     let (neutral, absorbing) = if and {
                         (true_term, false_term)
                     } else {
@@ -663,8 +594,7 @@ pub(super) fn db_prog_match<C: MatchContext>(
                             result = absorbing;
                         } else if value != neutral {
                             // `esp -= n`: drop the operands not yet looked at.
-                            let keep = esp.len().saturating_sub(remaining);
-                            esp.truncate(keep);
+                            esp = esp.wrapping_sub(remaining);
                             if do_catch {
                                 result = fail_term;
                                 break;
@@ -672,156 +602,167 @@ pub(super) fn db_prog_match<C: MatchContext>(
                             fail!();
                         }
                     }
-                    esp.push(result);
+                    push_esp!(result);
                 }
-                Op::OrElse(n) => {
+                dmc::MATCH_OR_ELSE => {
+                    let n = operand!() as usize;
                     let value = pop!();
                     if value == true_term {
-                        esp.push(value);
-                        pc.advance(n);
+                        push_esp!(value);
+                        pc = pc.wrapping_add(n);
                     } else if value != false_term {
                         if do_catch {
-                            esp.push(fail_term);
-                            pc.advance(n);
+                            push_esp!(fail_term);
+                            pc = pc.wrapping_add(n);
                         } else {
                             fail!();
                         }
                     }
                 }
-                Op::AndAlso(n) => {
+                dmc::MATCH_AND_ALSO => {
+                    let n = operand!() as usize;
                     let value = pop!();
                     if value == false_term {
-                        esp.push(value);
-                        pc.advance(n);
+                        push_esp!(value);
+                        pc = pc.wrapping_add(n);
                     } else if value != true_term {
                         if do_catch {
-                            esp.push(fail_term);
-                            pc.advance(n);
+                            push_esp!(fail_term);
+                            pc = pc.wrapping_add(n);
                         } else {
                             fail!();
                         }
                     }
                 }
-                Op::Jump(n) => {
-                    pc.advance(n);
+                dmc::MATCH_JUMP => {
+                    let n = operand!() as usize;
+                    pc = pc.wrapping_add(n);
                 }
-                Op::SelfPid => match context.self_pid() {
-                    Some(pid) => esp.push(pid),
+                dmc::MATCH_SELF => match context.self_pid() {
+                    Some(pid) => push_esp!(pid),
                     None => fail!(),
                 },
-                Op::Waste => {
+                dmc::MATCH_WASTE => {
                     pop!();
                 }
-                Op::Return => {
+                dmc::MATCH_RETURN => {
                     ret = pop!();
                     returned = true;
                 }
-                Op::ProcessDump => match context.trace_operation("process_dump", &[]) {
-                    Ok(value) => esp.push(value),
+                dmc::MATCH_PROCESS_DUMP => match context.trace_operation("process_dump", &[]) {
+                    Ok(value) => push_esp!(value),
                     Err(_) => fail!(),
                 },
-                Op::Display => {
-                    let Some(&value) = esp.last() else { fail!() };
+                dmc::MATCH_DISPLAY => {
+                    let value = *top_esp!();
                     match context.trace_operation("display", &[value]) {
-                        Ok(result) => *esp.last_mut().unwrap() = result,
+                        Ok(result) => *top_esp!() = result,
                         Err(_) => fail!(),
                     }
                 }
-                Op::SetReturnTrace => match context.trace_operation("return_trace", &[]) {
-                    Ok(value) => esp.push(value),
+                dmc::MATCH_SET_RETURN_TRACE => match context.trace_operation("return_trace", &[]) {
+                    Ok(value) => push_esp!(value),
                     Err(_) => fail!(),
                 },
-                Op::SetExceptionTrace => match context.trace_operation("exception_trace", &[]) {
-                    Ok(value) => esp.push(value),
-                    Err(_) => fail!(),
-                },
-                Op::IsSeqTrace => match context.trace_operation("is_seq_trace", &[]) {
-                    Ok(value) => esp.push(value),
+                dmc::MATCH_SET_EXCEPTION_TRACE => {
+                    match context.trace_operation("exception_trace", &[]) {
+                        Ok(value) => push_esp!(value),
+                        Err(_) => fail!(),
+                    }
+                }
+                dmc::MATCH_IS_SEQ_TRACE => match context.trace_operation("is_seq_trace", &[]) {
+                    Ok(value) => push_esp!(value),
                     Err(_) => fail!(),
                 },
                 // Both read the token through the context; the fake one is the test dialect's.
-                Op::SetSeqToken | Op::SetSeqTokenFake => {
-                    let len = esp.len();
-                    if len < 2 {
-                        fail!();
-                    }
-                    let args = [esp[len - 1], esp[len - 2]];
-                    esp.pop();
-                    esp[len - 2] = context
-                        .trace_operation("set_seq_token", &args)
-                        .unwrap_or(fail_term);
+                dmc::MATCH_SET_SEQ_TOKEN | dmc::MATCH_SET_SEQ_TOKEN_FAKE => {
+                    let args = [
+                        super::raw::term_at(esp.wrapping_sub(1)),
+                        super::raw::term_at(esp.wrapping_sub(2)),
+                    ];
+                    esp = esp.wrapping_sub(1);
+                    super::raw::write_term(
+                        esp.wrapping_sub(1),
+                        context
+                            .trace_operation("set_seq_token", &args)
+                            .unwrap_or(fail_term),
+                    );
                 }
-                Op::GetSeqToken => match context.trace_operation("get_seq_token", &[]) {
-                    Ok(value) => esp.push(value),
+                dmc::MATCH_GET_SEQ_TOKEN => match context.trace_operation("get_seq_token", &[]) {
+                    Ok(value) => push_esp!(value),
                     Err(_) => fail!(),
                 },
-                Op::EnableTrace | Op::DisableTrace => {
-                    let name = if matches!(op, Op::EnableTrace) {
+                dmc::MATCH_ENABLE_TRACE | dmc::MATCH_DISABLE_TRACE => {
+                    let name = if op == dmc::MATCH_ENABLE_TRACE {
                         "enable_trace"
                     } else {
                         "disable_trace"
                     };
-                    let Some(&flag) = esp.last() else { fail!() };
-                    *esp.last_mut().unwrap() =
-                        context.trace_operation(name, &[flag]).unwrap_or(fail_term);
+                    let flag = *top_esp!();
+                    *top_esp!() = context.trace_operation(name, &[flag]).unwrap_or(fail_term);
                 }
-                Op::EnableTrace2 | Op::DisableTrace2 => {
-                    let name = if matches!(op, Op::EnableTrace2) {
+                dmc::MATCH_ENABLE_TRACE2 | dmc::MATCH_DISABLE_TRACE2 => {
+                    let name = if op == dmc::MATCH_ENABLE_TRACE2 {
                         "enable_trace"
                     } else {
                         "disable_trace"
                     };
-                    let len = esp.len();
-                    if len < 2 {
-                        fail!();
-                    }
-                    let args = [esp[len - 1], esp[len - 2]];
-                    esp.pop();
-                    *esp.last_mut().unwrap() =
-                        context.trace_operation(name, &args).unwrap_or(fail_term);
+                    let args = [
+                        super::raw::term_at(esp.wrapping_sub(1)),
+                        super::raw::term_at(esp.wrapping_sub(2)),
+                    ];
+                    esp = esp.wrapping_sub(1);
+                    super::raw::write_term(
+                        esp.wrapping_sub(1),
+                        context.trace_operation(name, &args).unwrap_or(fail_term),
+                    );
                 }
-                Op::Caller => match context.trace_operation("caller", &[]) {
-                    Ok(value) => esp.push(value),
+                dmc::MATCH_CALLER => match context.trace_operation("caller", &[]) {
+                    Ok(value) => push_esp!(value),
                     Err(_) => fail!(),
                 },
-                Op::CallerLine => match context.trace_operation("caller_line", &[]) {
-                    Ok(value) => esp.push(value),
+                dmc::MATCH_CALLER_LINE => match context.trace_operation("caller_line", &[]) {
+                    Ok(value) => push_esp!(value),
                     Err(_) => fail!(),
                 },
-                Op::CurrentStacktrace => {
+                dmc::MATCH_CURRENT_STACKTRACE => {
                     let depth = pop!();
                     match context.trace_operation("current_stacktrace", &[depth]) {
-                        Ok(value) => esp.push(value),
+                        Ok(value) => push_esp!(value),
                         Err(_) => fail!(),
                     }
                 }
-                Op::Silent => {
+                dmc::MATCH_SILENT => {
                     let value = pop!();
                     let _ = context.trace_operation("silent", &[value]);
                 }
-                Op::Trace2 => {
-                    let len = esp.len();
-                    if len < 2 {
-                        fail!();
-                    }
-                    let args = [esp[len - 1], esp[len - 2]];
-                    esp.pop();
-                    *esp.last_mut().unwrap() =
-                        context.trace_operation("trace", &args).unwrap_or(fail_term);
+                dmc::MATCH_TRACE2 => {
+                    let args = [
+                        super::raw::term_at(esp.wrapping_sub(1)),
+                        super::raw::term_at(esp.wrapping_sub(2)),
+                    ];
+                    esp = esp.wrapping_sub(1);
+                    super::raw::write_term(
+                        esp.wrapping_sub(1),
+                        context.trace_operation("trace", &args).unwrap_or(fail_term),
+                    );
                 }
-                Op::Trace3 => {
-                    let len = esp.len();
-                    if len < 3 {
-                        fail!();
-                    }
-                    let args = [esp[len - 1], esp[len - 2], esp[len - 3]];
-                    esp.truncate(len - 2);
-                    *esp.last_mut().unwrap() =
-                        context.trace_operation("trace", &args).unwrap_or(fail_term);
+                dmc::MATCH_TRACE3 => {
+                    let args = [
+                        super::raw::term_at(esp.wrapping_sub(1)),
+                        super::raw::term_at(esp.wrapping_sub(2)),
+                        super::raw::term_at(esp.wrapping_sub(3)),
+                    ];
+                    esp = esp.wrapping_sub(2);
+                    super::raw::write_term(
+                        esp.wrapping_sub(1),
+                        context.trace_operation("trace", &args).unwrap_or(fail_term),
+                    );
                 }
                 // Match success, now build the result.
-                Op::Catch => do_catch = true,
-                Op::Halt => break 'exec true,
+                dmc::MATCH_CATCH => do_catch = true,
+                dmc::MATCH_HALT => break 'exec true,
+                _ => fail!(),
             }
         };
         if success {
@@ -830,9 +771,9 @@ pub(super) fn db_prog_match<C: MatchContext>(
                 returned,
             }));
         }
-        if let Some(label) = fail_label {
+        if fail_label >= 0 {
             // We failed during a "TryMeElse": restart with the next match program.
-            start = label;
+            start = fail_label as usize;
             continue 'restart;
         }
         return Ok(None);

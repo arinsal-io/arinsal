@@ -1,4 +1,5 @@
 //! Match specification compilation and execution, independent of ETS storage.
+//! Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1.
 
 use crate::{EtsError, arithmetic_error, integer_is_negative};
 use arinsal_arith::big;
@@ -12,6 +13,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 mod dmc;
 mod pam;
+mod raw;
 
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -61,7 +63,7 @@ pub struct MatchProgram {
     heap: VecHeap,
     clauses: Vec<Clause>,
     /// The flat match program (`MatchProg::text`) and its binding count.
-    text: Vec<dmc::Op>,
+    text: Vec<u64>,
     num_bindings: usize,
     stack_need: usize,
     id: u64,
@@ -73,7 +75,21 @@ pub struct MatchProgram {
 // match state for each DbTerm), OTP-29.1.1.
 pub(crate) struct MatchRunner<'a> {
     program: &'a MatchProgram,
-    state: pam::PamState,
+    state: Option<Box<pam::PamState>>,
+}
+
+// Port of erts/emulator/beam/erl_db_util.c (get_match_pseudo_process), OTP-29.1.1.
+thread_local! {
+    static MATCH_PSEUDO_PROCESS_KEY: Cell<Option<Box<pam::PamState>>> = const { Cell::new(None) };
+}
+
+impl Drop for MatchRunner<'_> {
+    fn drop(&mut self) {
+        let state = self.state.take().expect("live match pseudo process");
+        if let Err(state) = arinsal_sched::erts_put_match_pseudo_process(state) {
+            MATCH_PSEUDO_PROCESS_KEY.set(Some(state));
+        }
+    }
 }
 
 static NEXT_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
@@ -659,18 +675,17 @@ impl MatchProgram {
     // Port of erts/emulator/beam/erl_db_util.c (match program allocation), OTP-29.1.1.
     pub fn erts_magic_payload_size(&self) -> usize {
         // sizeof(MatchProg) - sizeof(UWord) is 56 bytes on macOS arm64.
-        56 + self
-            .text
-            .iter()
-            .map(|op| op.erts_word_size())
-            .sum::<usize>()
-            * 8
+        56 + self.text.len() * std::mem::size_of::<u64>()
     }
 
     pub(crate) fn runner(&self) -> MatchRunner<'_> {
+        let mut state = arinsal_sched::erts_take_match_pseudo_process::<pam::PamState>()
+            .unwrap_or_else(|| MATCH_PSEUDO_PROCESS_KEY.take())
+            .unwrap_or_else(|| Box::new(pam::PamState::new(self.stack_need, self.num_bindings)));
+        state.prepare(self.stack_need, self.num_bindings);
         MatchRunner {
             program: self,
-            state: pam::PamState::new(self.stack_need, self.num_bindings),
+            state: Some(state),
         }
     }
 
@@ -858,25 +873,8 @@ impl MatchProgram {
         dst: &mut H,
         context: &C,
     ) -> Result<Option<Term>, EtsError> {
-        // Port of erts/emulator/beam/erl_db_util.c:498 (get_match_pseudo_process),
-        // OTP-29.1.1: a scheduler keeps it in `esdp->match_pseudo_process`, any other thread
-        // under `match_pseudo_process_key`.
-        thread_local! {
-            static MATCH_PSEUDO_PROCESS_KEY: Cell<Option<Box<pam::PamState>>> =
-                const { Cell::new(None) };
-        }
-        let mut state = arinsal_sched::erts_take_match_pseudo_process::<pam::PamState>()
-            .unwrap_or_else(|| MATCH_PSEUDO_PROCESS_KEY.take())
-            .unwrap_or_else(|| Box::new(pam::PamState::new(self.stack_need, self.num_bindings)));
-        state.prepare(self.stack_need, self.num_bindings);
-        let result = self.run_program(object, dst, context, &mut state, None);
-        if state.heap.used_words() != 0 {
-            state.heap.reset(128);
-        }
-        if let Err(state) = arinsal_sched::erts_put_match_pseudo_process(state) {
-            MATCH_PSEUDO_PROCESS_KEY.set(Some(state));
-        }
-        result
+        self.runner()
+            .run_with_context_sized(object, dst, context, None)
     }
 
     #[inline(always)]
@@ -981,6 +979,24 @@ impl MatchProgram {
             (BOUND | PARTIAL, Some(least), Some(most)) => TreeKeys::Partial { least, most },
             _ => TreeKeys::Unbound,
         }
+    }
+
+    /// The shared fully bound ordered key retained by `analyze_pattern` when every clause names
+    /// the same key.
+    // Port of erts/emulator/beam/erl_db_tree.c (analyze_pattern), OTP-29.1.1.
+    pub(crate) fn tree_bound_key(&self, keypos: usize) -> Option<Term> {
+        let mut bound = None;
+        for clause in &self.clauses {
+            let head = clause.head;
+            let key = keypos
+                .checked_sub(1)
+                .and_then(|index| tuple_view(head)?.get(index))?;
+            if !is_fully_bound(key) || bound.is_some_and(|previous| !exact_eq(previous, key)) {
+                return None;
+            }
+            bound = Some(key);
+        }
+        bound
     }
 
     /// How each clause head names the key, as `analyze_pattern` classifies it for a hash table.
@@ -1191,11 +1207,15 @@ impl MatchRunner<'_> {
         context: &C,
         object_size: Option<KnownObject<'_>>,
     ) -> Result<Option<Term>, EtsError> {
+        let state = self
+            .state
+            .as_deref_mut()
+            .expect("live match pseudo process");
         let result = self
             .program
-            .run_program(object, dst, context, &mut self.state, object_size);
-        if self.state.heap.used_words() != 0 {
-            self.state.heap.reset(128);
+            .run_program(object, dst, context, state, object_size);
+        if state.heap.used_words() != 0 {
+            state.heap.reset(128);
         }
         result
     }

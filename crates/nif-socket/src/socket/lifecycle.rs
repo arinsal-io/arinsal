@@ -176,18 +176,8 @@ fn send_close_msg(h: &Sock, closer: &O, close_ref: O) {
     }
 }
 
-/// The stop callback (`esock_stop` with `is_direct_call` false): the select machinery
-/// has let go of the descriptor. The closer is told to finalize, and without a closer
-/// the descriptor is closed here.
-pub(crate) fn stop(value: &O) {
-    let Ok(h) = handle(value) else {
-        return;
-    };
-    stop_callback(&h);
-    h.release_for_select();
-}
-
-fn stop_callback(h: &Sock) {
+/// `esock_stop` with `is_direct_call` false, called while check-I/O holds its count.
+pub(super) fn stop_callback(h: &Sock) {
     let mut st = h.lock_both();
     if let Some(closer) = st.closer() {
         let close_ref = st.take_close_ref().unwrap_or_else(|| atom("undefined"));
@@ -197,7 +187,6 @@ fn stop_callback(h: &Sock) {
         let socket = st.take_sock();
         let sendfile = st.take_sendfile_handle();
         let registered = st.use_reg();
-        drop(st);
         close_socket_fd(h, socket, sendfile, registered);
     }
 }
@@ -213,15 +202,7 @@ pub(super) fn down_ctrl(h: &Sock, st: &mut State) {
     }
 }
 
-/// The process monitor of `pid` fired: `esock_down` and `essio_down`.
-pub(crate) fn down(value: &O, pid: &O, monitor: u64) {
-    let Ok(h) = handle(value) else {
-        return;
-    };
-    essio_down(&h, pid, monitor);
-}
-
-fn essio_down(h: &Sock, pid: &O, monitor: u64) {
+pub(super) fn essio_down(h: &Sock, pid: &O, monitor: u64) {
     let mut st = h.lock_both();
     if st.closer().as_ref() == Some(pid) {
         st.set_closer(None);
@@ -291,29 +272,17 @@ pub(super) fn dtor(h: &mut Handle) {
     st.or_read_state(state_bits::DTOR | state_bits::CLOSED);
     st.or_write_state(state_bits::DTOR | state_bits::CLOSED);
     st.set_pattern(PATTERN_DTOR | state_bits::CLOSED);
-    if let Some(owner) = st.ctrl_pid() {
-        demonitor_process(h, &owner, st.take_ctrl_mon());
-    }
-    if let Some(closer) = st.closer() {
-        demonitor_process(h, &closer, st.take_closer_mon());
-    }
-    let current = [
+    drop([
         st.take_connector(),
         st.take_current(Kind::Reader),
         st.take_current(Kind::Writer),
         st.take_current(Kind::Acceptor),
-    ];
-    for requestor in current.into_iter().flatten() {
-        demonitor_process(h, &requestor.pid, requestor.mon);
-    }
-    let queued = [
+    ]);
+    drop([
         st.drain_queue(Kind::Reader),
         st.drain_queue(Kind::Writer),
         st.drain_queue(Kind::Acceptor),
-    ];
-    for requestor in queued.into_iter().flatten() {
-        demonitor_process(h, &requestor.pid, requestor.mon);
-    }
+    ]);
     let fd = st.take_sock();
     let sendfile = st.take_sendfile_handle();
     drop(st);
@@ -366,9 +335,10 @@ fn cancel_connect(h: &Sock, op_ref: &O) -> Result<O, Fail> {
     }
     match st.connector() {
         Some(connector) if connector.pid == me && &connector.reference == op_ref => {
-            let result = st
-                .sock()
-                .map_or_else(|| atom("not_found"), |fd| cancel_write_select(fd, op_ref));
+            let result = st.sock().map_or_else(
+                || atom("not_found"),
+                |fd| cancel_write_select(h, fd, op_ref),
+            );
             if let Some(req) = st.take_connector() {
                 demonitor_process(h, &req.pid, req.mon);
             }
@@ -415,9 +385,9 @@ fn cancel_requestor(h: &Sock, kind: Kind, op_ref: &O) -> Result<O, Fail> {
     };
     demonitor_process(h, &current.pid, current.mon);
     let result = if kind == Kind::Writer {
-        cancel_write_select(fd, &current.reference)
+        cancel_write_select(h, fd, &current.reference)
     } else {
-        cancel_read_select(fd, &current.reference)
+        cancel_read_select(h, fd, &current.reference)
     };
     if !activate_next(h, &mut st, fd, kind) {
         if kind == Kind::Acceptor {

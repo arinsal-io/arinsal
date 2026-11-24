@@ -139,15 +139,23 @@ const ASSEMBLER: &str = "clang";
 const ASSEMBLER_ARGS: &[&str] = &["-target", "arm64-apple-macos", "-c"];
 #[cfg(target_vendor = "apple")]
 const OBJDUMP: &str = "/usr/bin/objdump";
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+const OBJDUMP: &str = "aarch64-linux-gnu-objdump";
+#[cfg(all(not(target_arch = "aarch64"), not(target_vendor = "apple")))]
 const OBJDUMP: &str = "objdump";
 #[cfg(target_vendor = "apple")]
 const OBJDUMP_ARCH: &[&str] = &["--arch=arm64"];
-#[cfg(not(target_vendor = "apple"))]
-const ASSEMBLER: &str = "cc";
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+const OBJDUMP_ARCH: &[&str] = &[];
+#[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+const ASSEMBLER: &str = "aarch64-linux-gnu-gcc";
+#[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
 const ASSEMBLER_ARGS: &[&str] = &["-c"];
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(all(not(target_arch = "aarch64"), not(target_vendor = "apple")))]
+const ASSEMBLER: &str = "cc";
+#[cfg(all(not(target_arch = "aarch64"), not(target_vendor = "apple")))]
+const ASSEMBLER_ARGS: &[&str] = &["-c"];
+#[cfg(all(not(target_arch = "aarch64"), not(target_vendor = "apple")))]
 const OBJDUMP_ARCH: &[&str] = &[];
 
 #[cfg(target_vendor = "apple")]
@@ -156,7 +164,7 @@ const DUMP_PROLOGUE: &str =
 #[cfg(not(target_vendor = "apple"))]
 const DUMP_PROLOGUE: &str = ".text\n.globl arinsal_dump\narinsal_dump:\n";
 
-fn disassemble(bytes: &[u8]) -> Result<BTreeMap<usize, (String, String)>, DumpError> {
+pub(super) fn disassemble(bytes: &[u8]) -> Result<BTreeMap<usize, (String, String)>, DumpError> {
     let temp = TempDirectory::new()?;
     let assembly = temp.path.join("code.s");
     let object = temp.path.join("code.o");

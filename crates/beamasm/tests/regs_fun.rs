@@ -1,6 +1,8 @@
 #![cfg(target_arch = "aarch64")]
 use arinsal_term_test_symbols as _;
 
+mod common;
+
 use std::sync::{
     Mutex,
     atomic::{AtomicPtr, Ordering},
@@ -9,7 +11,7 @@ use std::sync::{
 use arinsal_a64::enc::Gpr;
 use arinsal_beamasm::{
     ExitReason, ProcessHeader, SchedulerRegisters,
-    dispatch::DispatchFragments,
+    dispatch::DispatchRuntimeHelpers,
     enter_native,
     fun::{FunCallTag, FunResolver},
     module::{ArgVal, BeamModuleAssembler, FinalizedModule, ModuleError},
@@ -163,9 +165,15 @@ fn run_with_literals(
 // left it: with the caller's frame for `i_call_fun2`, without it for `i_call_fun2_last`,
 // which deallocates before `br` (instr_fun.cpp:425-455).
 fn unloaded_fun_term() -> u64 {
-    let fragments: &'static DispatchFragments = Box::leak(Box::new(
-        DispatchFragments::with_fun_helpers(0, 0, resolve_fun as *const () as usize, 0).unwrap(),
-    ));
+    let fragments: &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler =
+        Box::leak(Box::new(common::global_assembler(
+            0,
+            0,
+            DispatchRuntimeHelpers {
+                unloaded_fun: resolve_fun as *const () as usize,
+                ..DispatchRuntimeHelpers::default()
+            },
+        )));
     let dispatch: &'static [u64; 4] = Box::leak(Box::new([fragments.unloaded_fun() as u64; 4]));
     let thing: &'static [u64; 2] = Box::leak(Box::new([(1 << 8) | 0x14, dispatch.as_ptr() as u64]));
     thing.as_ptr() as u64 | 2

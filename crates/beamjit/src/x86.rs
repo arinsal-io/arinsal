@@ -664,18 +664,13 @@ impl<E: LoaderEnv + ?Sized> LoaderState<'_, E> {
                 else {
                     return Err("call_bif_mfa operands".into());
                 };
-                // The transformed operands name global atoms (`SpecificOperand::Atom`).
-                let atoms = arinsal_term::global_atoms();
-                let module = atoms
-                    .text(arinsal_term::Atom(*module))
-                    .ok_or("call_bif_mfa module atom")?;
-                let function = atoms
-                    .text(arinsal_term::Atom(*function))
-                    .ok_or("call_bif_mfa function atom")?;
                 let arity = u8::try_from(*arity).map_err(|_| "call_bif_mfa arity")?;
+                let bif_number =
+                    self.env
+                        .bif_export_number(*module, *function, u32::from(arity))?;
                 let function = self
                     .env
-                    .bif_mfa_function(module, function, arity)?
+                    .bif_function(bif_number)?
                     .try_into()
                     .map_err(|_| "call_bif_mfa function pointer")?;
                 self.ba.set_call_bif_mfa_function(function);

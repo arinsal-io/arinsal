@@ -907,9 +907,8 @@ pub(crate) fn code_tables(code_ix: usize) -> &'static CodeTables {
 }
 
 static CODE_IX: OnceLock<Arc<CodeIndexes>> = OnceLock::new();
-static GLOBAL_RANGES_INITIALIZED: OnceLock<()> = OnceLock::new();
 
-/// The code indexes once initialized; boot fragments are registered into their active/staging slot.
+/// The code indexes once initialized.
 pub(crate) fn existing() -> Option<&'static Arc<CodeIndexes>> {
     CODE_IX.get()
 }
@@ -917,14 +916,11 @@ pub(crate) fn existing() -> Option<&'static Arc<CodeIndexes>> {
 /// The process's code indexes. Port of erts/emulator/beam/code_ix.c (the_active_code_index,
 /// the_staging_code_index, and the per-index tables): one set per OS process.
 pub(crate) fn global() -> &'static Arc<CodeIndexes> {
-    let indexes = CODE_IX.get_or_init(|| {
-        // Export table initialization needs the stubs produced by beamasm_init. Global native
-        // ranges are then inserted into these code-index slots before global() returns.
+    CODE_IX.get_or_init(|| {
+        // Export table initialization needs the stubs produced by beamasm_init.
         crate::beam_jit_main::beamasm_init();
         Arc::new(CodeIndexes::new())
-    });
-    GLOBAL_RANGES_INITIALIZED.get_or_init(crate::beam_jit_main::register_global_code_ranges);
-    indexes
+    })
 }
 
 #[cfg(test)]

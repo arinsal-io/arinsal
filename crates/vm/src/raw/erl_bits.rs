@@ -15,6 +15,7 @@ const ERTS_HEADER_BIN_REF: u64 = (2 << 6) | 0x28;
 const ERTS_BOXED_TAG: u64 = 2;
 const ERTS_SUB_BITS_FLAG_MUTABLE: u64 = 1 << 0;
 const ERTS_SUB_BITS_FLAG_VOLATILE: u64 = 1 << 1;
+const ERTS_SUB_BITS_FLAG_MASK: u64 = ERTS_SUB_BITS_FLAG_MUTABLE | ERTS_SUB_BITS_FLAG_VOLATILE;
 const ERTS_SUB_BITS_FLAGS_WRITABLE: u64 = ERTS_SUB_BITS_FLAG_MUTABLE | ERTS_SUB_BITS_FLAG_VOLATILE;
 const ERTS_BINARY_FLAG_WRITABLE: u64 = 1 << 2;
 const ERTS_BINARY_FLAG_ACTIVE_WRITER: u64 = 1 << 3;
@@ -386,15 +387,69 @@ pub extern "C" fn erts_bs_put_string(ebs: *mut u64, source: *const u8, num_bytes
 // Port of erts/emulator/beam/erl_bits.c:81-101 (erts_bs_start_match_3), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bs_start_match_3(c_p: *mut ProcessHeader, value: u64) -> *mut u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return core::ptr::null_mut();
+    // SAFETY: the BeamAsm helper receives the active process's first-member ProcessHeader.
+    let process = unsafe { &mut *c_p.cast::<crate::Process>() };
+
+    // `emit_i_bs_start_match3` checked the current native HTOP against E. `eHeapOnlyAlloc`
+    // publishes HTOP but not E, so do not recheck the stale `c_p->stop` here.
+    // SAFETY: the JIT heap test reserved five words and runtime entry published its HTOP.
+    let hp = unsafe { arinsal_term::raw::reserve_heap_only_alloc(&mut process.heap, 5).allocate() };
+
+    // `bitstring_val` is the boxed pointer; the tag is not part of the address.
+    let bits = (value & !7) as *mut u64;
+    // SAFETY: BeamAsm supplies a live bitstring term.
+    let header = unsafe { *bits };
+    let (base, offset, size, orig) = if header == ERTS_SUB_BITS_HEADER {
+        let sb = bits;
+        // SAFETY: HEADER_SUB_BITS establishes the ErlSubBits word layout.
+        let original_word = unsafe { *sb.add(4) };
+        let original = (original_word & !7) as *mut u64;
+        // SAFETY: `orig` is the live boxed term stored in ErlSubBits.
+        let original_header = unsafe { *original };
+        let br = if original_header == ERTS_HEADER_BIN_REF {
+            original
+        } else {
+            core::ptr::null_mut()
+        };
+        if !br.is_null() {
+            // SAFETY: the headers identify the live ErlSubBits and its BinRef. A volatile
+            // bitstring is owned by the current process.
+            unsafe { arinsal_term::raw::erts_pin_writable_binary(sb, br) };
+        }
+        // SAFETY: sb and orig remain live; pinning may update sb->base_flags and br->val.
+        let (base, offset, end, orig) = unsafe {
+            (
+                *sb.add(1) & !ERTS_SUB_BITS_FLAG_MASK,
+                *sb.add(2),
+                *sb.add(3),
+                if br.is_null() {
+                    value
+                } else {
+                    br as u64 | (original_word & 7)
+                },
+            )
+        };
+        (base, offset, end.wrapping_sub(offset), orig)
+    } else {
+        // SAFETY: the non-SUB_BITS boxed bitstring is an ErlHeapBits object.
+        let size = unsafe { *bits.add(1) };
+        // SAFETY: this is the data word following the ErlHeapBits header and size.
+        (unsafe { bits.add(2) as u64 }, 0, size, value)
     };
-    let value = crate::native_hooks::from_raw(value);
-    let mut heap = crate::ProcessHeapHandle(&mut process.heap);
-    match arinsal_bits::start_match(value, &mut heap) {
-        Ok(Some(context)) => (context.tagged_word() & !7) as *mut u64,
-        Ok(None) | Err(_) => core::ptr::null_mut(),
+
+    // Port of erl_sub_bits_init in erts/emulator/beam/erl_bits.h:490-506, OTP-29.1.1.
+    let adjustment = (base as usize & 3) as u64;
+    let start = offset.wrapping_add(adjustment * 8);
+    // SAFETY: `hp` is the five-word HAllocReservation; `orig` is the rooted input or its BinRef.
+    unsafe {
+        hp.write(ERTS_SUB_BITS_HEADER);
+        hp.add(1)
+            .write(base.wrapping_sub(adjustment) | ERTS_SUB_BITS_FLAG_MUTABLE);
+        hp.add(2).write(start);
+        hp.add(3).write(start.wrapping_add(size));
+        hp.add(4).write(orig);
     }
+    hp
 }
 
 fn set_bs_append_error(process: &mut crate::Process, detail: &str, reason: &str) {

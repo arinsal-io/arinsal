@@ -6,9 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 mod fixation;
+mod fixdel;
 pub use fixation::DetachedFixation;
 pub(crate) use fixation::FixingProcs;
 pub use fixation::ProcessFixations;
+pub(crate) use fixdel::{FixedDeletionState, FixedDeletions};
 
 /// Intrusive `DbTable.common.all` or `DbTable.common.owned` links.
 // Port of erts/emulator/beam/erl_db.c (`save_sched_table`, `save_owned_table`), OTP-29.1.1.

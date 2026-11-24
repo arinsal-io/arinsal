@@ -22,13 +22,15 @@ pub(super) fn start_port_timer(
     runtime: &'static crate::process::Runtime,
     ms: u64,
     request: arinsal_drv::PortTimerRequest,
-) -> Option<u64> {
-    let scheduler = runtime.scheduler().ok()?;
+) -> u64 {
+    let scheduler = runtime
+        .scheduler()
+        .expect("VM ports are created after scheduler startup");
     let (port, epoch, owner) = request.into_parts();
     // SAFETY: `PortTimerRequest` is made from the embedded `DriverPort` pointer and owns a
     // `PortRef` to its enclosing port header; converting that owner preserves the allocation.
     let receiver = unsafe { arinsal_sched::PortTimerReceiver::new(port, epoch, owner.into_run()) };
-    Some(scheduler.start_port_timer(ms, receiver))
+    scheduler.start_port_timer(ms, receiver)
 }
 
 /// `SET_CLOEXEC(fd)`: `fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC)`.

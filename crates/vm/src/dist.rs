@@ -12,7 +12,7 @@ use arinsal_external::dist::{
     erts_encode_ext_dist_header_finalize,
 };
 use arinsal_sched::{Pid, RunCtx, Signal};
-use arinsal_term::{Term, TermBuilder, copy_term, from_owned, global_atoms, to_owned};
+use arinsal_term::{Term, TermBuilder, from_owned, global_atoms, to_owned};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -227,8 +227,7 @@ fn create_channel(
                 setup_pid: ctx.pid(),
             };
             if ctrlr == ctx.pid() {
-                let res =
-                    setup_connection_distctrl(process, ctx, Some(Box::new(scdc)), None, None)?;
+                let res = setup_connection_distctrl(process, ctx, Some(Box::new(scdc)), None, None);
                 // BUMP_REDS(BIF_P, 5)
                 bump_reds(process, 5);
                 if res == Term::atom(arinsal_term::atoms::BADARG) {
@@ -397,11 +396,11 @@ fn setup_connection_distctrl(
     arg: Option<Box<dyn std::any::Any + Send>>,
     mut redsp: Option<&mut i32>,
     bpp: Option<&mut Option<arinsal_term::message::MessageHeapBlock>>,
-) -> Result<Term, VmError> {
+) -> Term {
     let scdcp = *arg
         .and_then(|arg| arg.downcast::<SetupConnDistCtrl>().ok())
         .expect("setup_connection_distctrl argument");
-    let badarg_res = Ok(Term::atom(arinsal_term::atoms::BADARG));
+    let badarg_res = Term::atom(arinsal_term::atoms::BADARG);
     if let Some(redsp) = redsp.as_deref_mut() {
         *redsp = 1;
     }
@@ -440,7 +439,10 @@ fn setup_connection_distctrl(
     if let Some(redsp) = redsp {
         *redsp = 5;
     }
-    let ctrlr = ctx.pid().to_term().ok_or_else(badarg)?;
+    let ctrlr = ctx
+        .pid()
+        .to_term()
+        .expect("a process executing a distribution request has a representable pid");
     let connected = setup_connection_epiloge_rwunlock(
         c_p,
         ctx,
@@ -461,12 +463,12 @@ fn setup_connection_distctrl(
             crate::proc_create::raw::ERTS_PSD_DIST_ENTRY,
             None,
         );
-        connected?;
         return badarg_res;
     }
     let Some(bpp) = bpp else {
         // called directly...
-        return dhandle_term(c_p, conn_id, entry_ref);
+        return dhandle_term(c_p, conn_id, entry_ref)
+            .expect("a connected distribution entry has a valid dhandle term");
     };
     // *bpp = new_message_buffer(ERTS_DHANDLE_SIZE)
     let mut bp = arinsal_term::message::MessageHeapBlock::with_words(3 + 3);
@@ -474,11 +476,9 @@ fn setup_connection_distctrl(
         &mut bp,
         arinsal_sched::unique::ordinary_ref_words(entry_ref),
     );
-    let dhandle = TermBuilder::new(&mut bp)
-        .tuple(&[integer(u64::from(conn_id)), reference])
-        .map_err(|error| VmError::Unsupported(format!("dhandle: {error:?}")))?;
+    let dhandle = TermBuilder::new(&mut bp).tuple2(integer(u64::from(conn_id)), reference);
     *bpp = Some(bp);
-    Ok(dhandle)
+    dhandle
 }
 
 fn notify_dist_ctrlr(
@@ -1269,9 +1269,9 @@ fn remote_proxy(handle: u64, remote: crate::monitor_link::ExternalPid) -> Result
 pub(crate) fn remote_pid_term<H: arinsal_term::HeapAlloc>(
     heap: &mut H,
     proxy: Pid,
-) -> Result<Option<Term>, VmError> {
+) -> Option<Term> {
     if !may_be_proxy() {
-        return Ok(None);
+        return None;
     }
     let remote = {
         node_tables::dist_entries()
@@ -1282,8 +1282,7 @@ pub(crate) fn remote_pid_term<H: arinsal_term::HeapAlloc>(
             })
     };
     remote
-        .map(|pid| from_owned(&pid, heap).map_err(|_| badarg()))
-        .transpose()
+        .map(|pid| from_owned(&pid, heap).expect("a registered remote pid has a valid term layout"))
 }
 
 /// The key of a reference with numbers `ids` (in ETF order).
@@ -2355,8 +2354,8 @@ pub(crate) fn spawn_reply_tag_of(info: &crate::proc_create::MonitorInfo) -> Term
 
 /// The reply tag of a pending-spawn monitor the process still holds, copied to its heap
 /// (`get_heap_frag_eterm(&tag_hfrag, &mdep->u.name)`).
-pub(crate) fn spawn_reply_tag(process: &mut Process, tag: Term) -> Result<Term, VmError> {
-    copy_term(tag, &mut process.heap).map_err(|_| badarg())
+pub(crate) fn spawn_reply_tag(process: &mut Process, tag: Term) -> Term {
+    arinsal_term::copy_term_infallible(tag, &mut process.heap)
 }
 
 /// The `{Tag, Ref, ok|error, Pid|ErrorAtom}` reply message on the parent's heap
@@ -2365,16 +2364,14 @@ pub(crate) fn spawn_reply_message(
     process: &mut Process,
     tag: Term,
     data: &DistSpawnReplyData,
-) -> Result<Term, VmError> {
+) -> Term {
     let status = if data.is_success() { "ok" } else { "error" };
     // The reference is the request's own local reference (erts `ref` of the spawn request):
     // an owned remote-style copy would not compare equal to it with `=:=`.
     let reference = crate::signals::reference(process, data.id);
-    let result = copy_term(data.result, &mut process.heap).map_err(|_| badarg())?;
+    let result = arinsal_term::copy_term_infallible(data.result, &mut process.heap);
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    TermBuilder::new(&mut heap)
-        .tuple(&[tag, reference, crate::atom_cache::put(status), result])
-        .map_err(|_| badarg())
+    TermBuilder::new(&mut heap).tuple4(tag, reference, crate::atom_cache::put(status), result)
 }
 
 /// The `{Tag, Ref, error, Reason}` message of a pending-spawn monitor whose connection went
@@ -2387,26 +2384,21 @@ pub(crate) fn spawn_down_message(
     info: &crate::proc_create::MonitorInfo,
     id: u64,
     reason: Term,
-) -> Result<Term, VmError> {
-    let tag = spawn_reply_tag(process, spawn_reply_tag_of(info))?;
+) -> Term {
+    let tag = spawn_reply_tag(process, spawn_reply_tag_of(info));
     let reference = crate::signals::reference(process, id);
-    tuple(
-        process,
-        vec![
-            tag,
-            reference,
-            Term::atom(arinsal_term::atoms::ERROR),
-            reason,
-        ],
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+    TermBuilder::new(&mut heap).tuple4(
+        tag,
+        reference,
+        Term::atom(arinsal_term::atoms::ERROR),
+        reason,
     )
 }
 
 /// The child term of a successful reply on the parent's heap, for the `link` trace event.
-pub(crate) fn spawn_reply_child_term(
-    process: &mut Process,
-    data: &DistSpawnReplyData,
-) -> Result<Term, VmError> {
-    copy_term(data.result, &mut process.heap).map_err(|_| badarg())
+pub(crate) fn spawn_reply_child_term(process: &mut Process, data: &DistSpawnReplyData) -> Term {
+    arinsal_term::copy_term_infallible(data.result, &mut process.heap)
 }
 
 /// `erts_dist_pend_spawn_exit_delete(&mdp->u.target)`: take the target half of `origin` out of

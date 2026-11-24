@@ -9,11 +9,9 @@ use super::raw;
 use super::{Kind, Requestor, Sock, state_bits};
 use crate::{atom, pair};
 use arinsal_etf::OwnedTerm as O;
-use arinsal_nif::ResourceMonitors;
-use arinsal_term::MagicBin;
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
-use std::mem::{offset_of, size_of};
+use std::mem::size_of;
 use std::sync::Mutex;
 
 /// `ErlNifPid`.
@@ -111,9 +109,7 @@ pub(crate) struct ESockSendfileCounters {
     pub waits: ESockCounter,
 }
 
-/// Unix `ESockDescriptor` with `HAVE_SENDFILE`. The erts user-data prefix is 840 bytes on
-/// 64-bit; `monitors` and `selector` follow it the way `ErtsResourceMonitors` and the
-/// `enif_select` keep sit outside the descriptor.
+/// Unix `ESockDescriptor` with `HAVE_SENDFILE`.
 #[repr(C)]
 pub struct ESockDescriptor {
     pub(crate) pattern: UnsafeCell<u32>,
@@ -175,40 +171,15 @@ pub struct ESockDescriptor {
     pub(crate) select_read: UnsafeCell<BooleanT>,
     pub(crate) dbg: UnsafeCell<BooleanT>,
     pub(crate) use_reg: UnsafeCell<BooleanT>,
-    /// `resource->monitors`: origin halves of `enif_monitor_process`.
-    pub(crate) monitors: ResourceMonitors,
-    /// The `enif_select` keep until `esock_stop`.
-    pub(crate) selector: Mutex<Option<MagicBin>>,
 }
 
 /// `sizeof(ESockDescriptor)` used as `enif_alloc_resource` `data_sz`.
-pub const ESOCK_DESCRIPTOR_SIZE: usize = offset_of!(ESockDescriptor, monitors);
+pub const ESOCK_DESCRIPTOR_SIZE: usize = size_of::<ESockDescriptor>();
 
 /// The socket resource payload. Same type as [`ESockDescriptor`].
 pub(crate) type Handle = ESockDescriptor;
 
 impl ESockDescriptor {
-    /// `enif_keep_resource` for the select machinery, on the first selection.
-    pub(crate) fn keep_for_select(&self, owner: &MagicBin) {
-        let mut selector = self
-            .selector
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if selector.is_none() {
-            *selector = Some(owner.clone());
-        }
-    }
-
-    /// `enif_release_resource` for the select machinery, when the stop callback has run.
-    pub(crate) fn release_for_select(&self) {
-        let selector = self
-            .selector
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        drop(selector);
-    }
-
     /// `MLOCK(descP->readMtx)`.
     pub(crate) fn lock_read(&self) -> DescLock<'_> {
         DescLock {
@@ -938,8 +909,6 @@ pub(crate) fn alloc(
         select_read: UnsafeCell::new(0),
         dbg: UnsafeCell::new(i32::from(dbg)),
         use_reg: UnsafeCell::new(i32::from(use_reg)),
-        monitors: ResourceMonitors::new(),
-        selector: Mutex::new(None),
     };
     debug_assert_eq!(ESOCK_DESCRIPTOR_SIZE, 840);
     desc
@@ -965,6 +934,5 @@ mod tests {
         assert_eq!(offset_of!(ESockDescriptor, sendfile_handle), 192);
         assert_eq!(offset_of!(ESockDescriptor, sendfile_counters_p), 200);
         assert_eq!(offset_of!(ESockDescriptor, sock), 812);
-        assert_eq!(offset_of!(ESockDescriptor, monitors), 840);
     }
 }

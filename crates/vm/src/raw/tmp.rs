@@ -6,7 +6,9 @@
 
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use std::marker::PhantomData;
-use std::mem::{align_of, size_of};
+use std::mem::{MaybeUninit, align_of, size_of};
+
+use crate::beam_ranges::{FunctionInfo, erts_lookup_function_info};
 
 /// Words of a live heap object borrowed as a C array, without holding a Rust
 /// reference (so the rest of `Process` can be used until the next heap mutation).
@@ -40,7 +42,6 @@ impl BorrowedWords {
 /// `erts_alloc(ERTS_ALC_T_TMP, cap * sizeof(T))`, freed on drop.
 pub(crate) struct TmpBuf<T> {
     block: AllocBlock,
-    len: usize,
     cap: usize,
     _marker: PhantomData<T>,
 }
@@ -52,54 +53,43 @@ impl<T> TmpBuf<T> {
         let words = bytes.div_ceil(size_of::<u64>());
         Self {
             block: AllocBlock::new(ErtsAlcType::TMP, words).expect("erts_alloc ERTS_ALC_T_TMP"),
-            len: 0,
             cap,
             _marker: PhantomData,
         }
-    }
-
-    pub(crate) fn filled(cap: usize, value: T) -> Self
-    where
-        T: Copy,
-    {
-        let mut buf = Self::with_capacity(cap);
-        for _ in 0..cap {
-            buf.push(value);
-        }
-        buf
     }
 
     fn ptr(&self) -> *mut T {
         self.block.as_ptr() as *mut T
     }
 
-    pub(crate) fn push(&mut self, value: T) {
-        debug_assert!(self.len < self.cap);
-        // SAFETY: `len < cap` items fit in the TMP block; this slot is uninit until write.
-        unsafe {
-            self.ptr().add(self.len).write(value);
-        }
-        self.len += 1;
-    }
-
-    pub(crate) fn as_slice(&self) -> &[T] {
-        // SAFETY: `push` initialized `len` values of `T` at the TMP payload.
-        unsafe { std::slice::from_raw_parts(self.ptr(), self.len) }
-    }
-
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
-        // SAFETY: `push` / `filled` initialized `len` values of `T` at the TMP payload.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr(), self.len) }
+    /// Base of the raw TMP allocation, including capacity that has not been initialized as `T`.
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut T {
+        self.ptr()
     }
 }
 
-impl<T> Drop for TmpBuf<T> {
-    fn drop(&mut self) {
-        // SAFETY: the same `len` values `push` wrote; `AllocBlock` then `erts_free`s TMP.
-        unsafe {
-            for index in 0..self.len {
-                std::ptr::drop_in_place(self.ptr().add(index));
+impl TmpBuf<FunctionInfo> {
+    /// Resolve each PC directly into the next TMP slot and keep only found functions.
+    // Port of erts/emulator/beam/beam_common.c (build_stacktrace) and erl_bif_info.c
+    // (erts_build_stacktrace), OTP-29.1.1.
+    pub(crate) fn lookup_stacktrace_functions(
+        &mut self,
+        mut pc_at: impl FnMut(usize) -> usize,
+        heap_size: &mut usize,
+    ) -> &[FunctionInfo] {
+        let base = self.ptr();
+        let mut found = 0;
+        for index in 0..self.cap {
+            // SAFETY: found <= index < cap. The slot may be uninitialized or hold the
+            // last unsuccessful lookup, which is overwritten in place.
+            let slot = unsafe { &mut *base.add(found).cast::<MaybeUninit<FunctionInfo>>() };
+            let info = erts_lookup_function_info(slot, pc_at(index), true);
+            if info.present() {
+                *heap_size += info.needed + 2;
+                found += 1;
             }
         }
+        // SAFETY: only slots initialized by a successful lookup are in the prefix.
+        unsafe { std::slice::from_raw_parts(base, found) }
     }
 }

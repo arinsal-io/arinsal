@@ -4,7 +4,7 @@
 //! [`prim_socket_nif_init`] is the `erts_static_nif_tab` entry. A socket is a resource:
 //! a magic reference whose payload is the descriptor, and whose destructor runs when the
 //! last reference to it is released. The scheduler supplies a [`Reactor`] and calls
-//! [`down`] when a monitored process exits. No socket call waits for readiness on a
+//! the registered resource callback when a monitored process exits. No socket call waits for readiness on a
 //! scheduler thread.
 //!
 //! `prim_net` still binds through the name-matched `lookup` path until its own static
@@ -12,7 +12,7 @@
 #[cfg(test)]
 use arinsal_term_test_symbols as _;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -63,22 +63,19 @@ pub trait Reactor: Send + Sync {
     /// Returns `SELECT_READ_CANCELLED` or `SELECT_WRITE_CANCELLED` when a
     /// selection was still pending (its message not yet sent), else 0. erts
     /// cancels by fd and mode, so `reference` is not used to match.
-    fn cancel(&self, fd: i32, read: bool, reference: &O) -> i32;
+    fn cancel(&self, fd: i32, read: bool, handle: &O, reference: &O) -> i32;
     /// `enif_select(env, fd, ERL_NIF_SELECT_STOP, obj, NULL, undefined)`: drop
     /// every selection of `fd`. Returns `SELECT_STOP_CALLED` or `SELECT_STOP_SCHEDULED`.
-    fn stop(&self, fd: i32) -> i32;
+    fn stop(&self, fd: i32, handle: &O) -> i32;
     /// `enif_send(env, pid, NULL, msg)`. Returns whether the message was sent.
     fn send(&self, pid: &O, message: &O) -> bool;
-    /// `erts_proc_sig_send_monitor` for `enif_monitor_process(env, obj, pid, &mon)`: pick a
-    /// monitor reference, let `target` build the target half for it and deliver that to
-    /// `pid`. Returns the reference, or `None` when `pid` is not a live local process (the
-    /// target half is then dropped, giving back its monitor count).
+    /// `erts_proc_sig_send_monitor`: deliver the target half or return it to the sender.
     fn monitor(
         &self,
         _pid: &O,
-        _target: &mut dyn FnMut(u64) -> arinsal_nif::ResourceMonitor,
-    ) -> Option<u64> {
-        None
+        target: arinsal_nif::ResourceMonitor,
+    ) -> Result<(), arinsal_nif::ResourceMonitor> {
+        Err(target)
     }
     /// `enif_demonitor_process(env, obj, &mon)`; `pid` is the process it was taken on.
     fn demonitor(&self, _pid: &O, _monitor: u64) {}
@@ -96,39 +93,41 @@ struct BlockingSelection {
 #[derive(Default)]
 pub struct BlockingReactor {
     pending: Mutex<Vec<BlockingSelection>>,
+    /// Resource counts held by the simulated descriptor table, through STOP completion.
+    selected: Mutex<Vec<(i32, MagicBin)>>,
     caller: Mutex<Option<O>>,
     sent: Mutex<Vec<(O, O)>>,
     /// Target halves of the monitors taken on each process, as the monitored process's
     /// monitor tree would hold them.
     monitors: Mutex<Vec<(u64, O, arinsal_nif::ResourceMonitor)>>,
-    next_monitor: AtomicU64,
-    /// Target halves whose demonitor signal is not handled yet, while the test defers them.
-    deferred_demonitors: Mutex<Option<Vec<arinsal_nif::ResourceMonitor>>>,
     dead: Mutex<Vec<O>>,
     scheduled_stop: AtomicBool,
 }
 
 impl BlockingReactor {
+    /// Complete a fallback poll deletion, as this reactor's poll loop would do.
+    pub fn complete_stop(&self, fd: i32) {
+        let selected = self
+            .release_selection(fd)
+            .expect("a scheduled STOP owns the resource");
+        let data = resource_data(&selected).expect("a socket resource");
+        arinsal_nif::resource_stop_data(data as usize, fd, false);
+    }
+
+    fn release_selection(&self, fd: i32) -> Option<MagicBin> {
+        let mut selected = self.selected.lock().unwrap();
+        let index = selected.iter().position(|(event, _)| *event == fd)?;
+        Some(selected.swap_remove(index).1)
+    }
+
     /// Set the process reported by [`Reactor::self_pid`].
     pub fn set_caller(&self, pid: O) {
         *self.caller.lock().unwrap() = Some(pid);
     }
 
-    /// Make [`Reactor::stop`] report a scheduled stop, which the test completes with [`stop`].
+    /// Make [`Reactor::stop`] report a scheduled stop.
     pub fn set_scheduled_stop(&self, scheduled: bool) {
         self.scheduled_stop.store(scheduled, Ordering::Relaxed);
-    }
-
-    /// Keep the target halves of later demonitors, like processes that have not handled the
-    /// demonitor signal yet.
-    pub fn defer_demonitors(&self) {
-        *self.deferred_demonitors.lock().unwrap() = Some(Vec::new());
-    }
-
-    /// The deferred demonitor signals are handled: their target halves are released.
-    pub fn handle_demonitors(&self) {
-        let released = self.deferred_demonitors.lock().unwrap().take();
-        drop(released);
     }
 
     /// Processes that [`Reactor::monitor`] reports as not alive.
@@ -146,8 +145,14 @@ impl BlockingReactor {
             .collect()
     }
 
-    /// The process `pid` exits: every monitor of it fires [`down`].
+    /// The process `pid` exits, firing each registered resource monitor.
     pub fn exit(&self, pid: &O) {
+        let O::Pid { id, serial, .. } = pid else {
+            return;
+        };
+        let Some(exiting) = arinsal_term::Term::pid(*id, *serial) else {
+            return;
+        };
         self.dead.lock().unwrap().push(pid.clone());
         let fired: Vec<arinsal_nif::ResourceMonitor> = {
             let mut monitors = self.monitors.lock().unwrap();
@@ -157,13 +162,6 @@ impl BlockingReactor {
             *monitors = kept;
             fired.into_iter().map(|(_, _, monitor)| monitor).collect()
         };
-        let O::Pid { id, serial, .. } = pid else {
-            return;
-        };
-        let Some(exiting) = arinsal_term::Term::pid(*id, *serial) else {
-            return;
-        };
-        // erts_fire_nif_monitor, then the target half is released.
         for monitor in fired {
             monitor.fire(exiting);
         }
@@ -212,8 +210,12 @@ impl BlockingReactor {
         Some((selection.pid, selection.reference))
     }
 
-    fn select(&self, fd: i32, pid: &O, reference: &O, events: i16) -> i32 {
+    fn select(&self, fd: i32, pid: &O, handle: &O, reference: &O, events: i16) -> i32 {
         let mut pending = self.pending.lock().unwrap();
+        let mut selected = self.selected.lock().unwrap();
+        if !selected.iter().any(|(event, _)| *event == fd) {
+            selected.push((fd, resource(handle).expect("a socket resource")));
+        }
         pending.retain(|selection| selection.fd != fd || selection.events != events);
         pending.push(BlockingSelection {
             fd,
@@ -229,13 +231,13 @@ impl Reactor for BlockingReactor {
     fn self_pid(&self) -> Option<O> {
         self.caller.lock().unwrap().clone()
     }
-    fn register_read(&self, fd: i32, pid: &O, _handle: &O, reference: &O) -> i32 {
-        self.select(fd, pid, reference, libc::POLLIN)
+    fn register_read(&self, fd: i32, pid: &O, handle: &O, reference: &O) -> i32 {
+        self.select(fd, pid, handle, reference, libc::POLLIN)
     }
-    fn register_write(&self, fd: i32, pid: &O, _handle: &O, reference: &O) -> i32 {
-        self.select(fd, pid, reference, libc::POLLOUT)
+    fn register_write(&self, fd: i32, pid: &O, handle: &O, reference: &O) -> i32 {
+        self.select(fd, pid, handle, reference, libc::POLLOUT)
     }
-    fn cancel(&self, fd: i32, read: bool, _reference: &O) -> i32 {
+    fn cancel(&self, fd: i32, read: bool, _handle: &O, _reference: &O) -> i32 {
         let events = if read { libc::POLLIN } else { libc::POLLOUT };
         let mut pending = self.pending.lock().unwrap();
         let before = pending.len();
@@ -246,7 +248,7 @@ impl Reactor for BlockingReactor {
             (true, false) => SELECT_WRITE_CANCELLED,
         }
     }
-    fn stop(&self, fd: i32) -> i32 {
+    fn stop(&self, fd: i32, handle: &O) -> i32 {
         let mut result = if self.scheduled_stop.load(Ordering::Relaxed) {
             SELECT_STOP_SCHEDULED
         } else {
@@ -263,6 +265,14 @@ impl Reactor for BlockingReactor {
             };
             false
         });
+        if result & SELECT_STOP_CALLED != 0 {
+            let owner = self
+                .release_selection(fd)
+                .or_else(|| resource(handle))
+                .expect("a socket resource");
+            let data = resource_data(&owner).expect("a socket resource");
+            arinsal_nif::resource_stop_data(data as usize, fd, true);
+        }
         result
     }
     fn send(&self, pid: &O, message: &O) -> bool {
@@ -275,18 +285,17 @@ impl Reactor for BlockingReactor {
     fn monitor(
         &self,
         pid: &O,
-        target: &mut dyn FnMut(u64) -> arinsal_nif::ResourceMonitor,
-    ) -> Option<u64> {
-        let id = self.next_monitor.fetch_add(1, Ordering::Relaxed) + 1;
-        let monitor = target(id);
-        if self.dead.lock().unwrap().contains(pid) {
-            return None;
+        monitor: arinsal_nif::ResourceMonitor,
+    ) -> Result<(), arinsal_nif::ResourceMonitor> {
+        let dead = self.dead.lock().unwrap();
+        if dead.contains(pid) {
+            return Err(monitor);
         }
         self.monitors
             .lock()
             .unwrap()
-            .push((id, pid.clone(), monitor));
-        Some(id)
+            .push((monitor.id(), pid.clone(), monitor));
+        Ok(())
     }
     fn demonitor(&self, _pid: &O, monitor: u64) {
         let removed: Vec<arinsal_nif::ResourceMonitor> = {
@@ -297,10 +306,8 @@ impl Reactor for BlockingReactor {
             *monitors = kept;
             removed.into_iter().map(|(_, _, target)| target).collect()
         };
-        match self.deferred_demonitors.lock().unwrap().as_mut() {
-            Some(deferred) => deferred.extend(removed),
-            // The target half is released outside the reactor's locks.
-            None => drop(removed),
+        for monitor in removed {
+            monitor.demonitored();
         }
     }
 }
@@ -315,17 +322,6 @@ pub fn set_owner(handle: &O, pid: O) -> bool {
     socket::set_owner(handle, pid).is_ok()
 }
 
-/// The resource down callback: the process `pid`, monitored through
-/// [`Reactor::monitor`] with the handle `monitor` for the socket `handle`, has exited.
-pub fn down(handle: &O, pid: &O, monitor: u64) {
-    socket::down(handle, pid, monitor);
-}
-
-/// The resource stop callback for a stop that the select machinery had to schedule.
-pub fn stop(handle: &O) {
-    socket::stop(handle);
-}
-
 /// The `load_nif` info map: the socket registry process and the global defaults.
 pub fn load_info(info: &O) {
     socket::load_info(info);
@@ -336,6 +332,11 @@ pub fn load_info(info: &O) {
 /// resource) and keeps a weak reference for each monitor of the socket.
 pub fn resource(handle: &O) -> Option<MagicBin> {
     socket::resource(handle)
+}
+
+/// `enif_get_resource` for an already-counted socket binary.
+pub fn resource_data(owner: &MagicBin) -> Option<*mut std::ffi::c_void> {
+    socket::resource_data(owner)
 }
 
 /// Build the OTP readiness message for a reactor notification.
