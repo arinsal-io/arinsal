@@ -6,8 +6,6 @@
 mod raw;
 pub use raw::FloatBuffer;
 
-use std::fmt::Write;
-
 /// Size of the stack buffer used by the float formatting BIFs in erts.
 pub const FLOAT_BUFFER_SIZE: usize = 256;
 
@@ -84,88 +82,20 @@ pub fn float_to_raw_buffer(
     }
     match opts.notation {
         FloatNotation::Short => Ok(raw::shortest_into(f, buffer)),
-        FloatNotation::ScientificDefault => scientific_into(f, 20, buffer),
+        FloatNotation::ScientificDefault => {
+            raw::scientific_into(f, 20, buffer).ok_or(FloatFormatError::BadArg)
+        }
         // Port of erts/emulator/sys/unix/sys_float.c (sys_double_to_chars_ext).
         // A negative printf precision selects the default precision of %e.
         FloatNotation::Scientific(d) if d <= 249 => {
-            scientific_into(f, if d < 0 { 6 } else { d as usize }, buffer)
+            raw::scientific_into(f, if d < 0 { 6 } else { d as usize }, buffer)
+                .ok_or(FloatFormatError::BadArg)
         }
         FloatNotation::Decimals(d) if (0..=253).contains(&d) => {
             fixed_into(f, d as usize, opts.compact, buffer)
         }
         _ => Err(FloatFormatError::BadArg),
     }
-}
-
-struct BufferWriter<'a> {
-    bytes: &'a mut FloatBuffer,
-    len: usize,
-}
-
-impl BufferWriter<'_> {
-    fn new(bytes: &mut FloatBuffer) -> BufferWriter<'_> {
-        BufferWriter { bytes, len: 0 }
-    }
-
-    fn bytes(&self) -> &[u8] {
-        self.bytes.as_bytes(self.len)
-    }
-
-    fn truncate(&mut self, len: usize) {
-        self.len = len;
-    }
-
-    fn finish(self) -> Result<usize, FloatFormatError> {
-        if self.len >= FLOAT_BUFFER_SIZE {
-            return Err(FloatFormatError::BadArg);
-        }
-        self.bytes.set(self.len, 0);
-        Ok(self.len)
-    }
-
-    fn trim_compact(&mut self) {
-        while self.len != 0 && self.bytes.as_bytes(self.len)[self.len - 1] == b'0' {
-            self.len -= 1;
-        }
-        if self.len != 0 && self.bytes.as_bytes(self.len)[self.len - 1] == b'.' {
-            self.bytes.set(self.len, b'0');
-            self.len += 1;
-        }
-    }
-}
-
-impl std::fmt::Write for BufferWriter<'_> {
-    fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        let end = self.len.checked_add(text.len()).ok_or(std::fmt::Error)?;
-        if end >= FLOAT_BUFFER_SIZE {
-            return Err(std::fmt::Error);
-        }
-        self.bytes.copy_from(self.len, text.as_bytes());
-        self.len = end;
-        Ok(())
-    }
-}
-
-fn scientific_into(
-    f: f64,
-    decimals: usize,
-    buffer: &mut FloatBuffer,
-) -> Result<usize, FloatFormatError> {
-    // Port of erts/emulator/sys/unix/sys_float.c:55 (sys_double_to_chars_ext), OTP-29.1.1.
-    let mut out = BufferWriter::new(buffer);
-    write!(&mut out, "{f:.decimals$e}").map_err(|_| FloatFormatError::BadArg)?;
-    let e = out
-        .bytes()
-        .iter()
-        .rposition(|&byte| byte == b'e')
-        .expect("Rust scientific format");
-    let exponent = std::str::from_utf8(&out.bytes()[e + 1..])
-        .expect("Rust scientific exponent is ASCII")
-        .parse::<i32>()
-        .expect("Rust scientific exponent");
-    out.truncate(e);
-    write!(&mut out, "e{exponent:+03}").map_err(|_| FloatFormatError::BadArg)?;
-    out.finish()
 }
 
 const POW10: [f64; 19] = [
@@ -183,12 +113,14 @@ fn fixed_into(
     // (sys_double_to_chars_fast), OTP-29.1.1.
     let af = f.abs();
     let has_decimals = decimals != 0;
-    let mut out = BufferWriter::new(buffer);
     if af > 9_007_199_254_740_992.0 || decimals >= POW10.len() {
-        write!(&mut out, "{f:.decimals$}").map_err(|_| FloatFormatError::BadArg)?;
+        let mut len =
+            raw::fixed_fallback_into(f, decimals, buffer).ok_or(FloatFormatError::BadArg)?;
         if compact {
-            out.trim_compact();
+            len = trim_compact(buffer, len);
         }
+        buffer.set(len, 0);
+        Ok(len)
     } else {
         let mut int_part;
         let mut frac_part = 0_u64;
@@ -205,52 +137,62 @@ fn fixed_into(
             int_part = af.round() as u64;
         }
 
-        // The cursor `n` stays in a register like erts' `char *p`; `out.len` is a memory field
-        // (the writer escapes into `write!` above), so a push per digit would chain every store
-        // through a store-to-load forward. The bound holds: at most 18 fraction digits, 16
-        // integer digits, '.' and '-'.
+        // The local cursor mirrors erts' `char *p`. The reference bounds this path to 18
+        // fractional digits, 16 integer digits, '.', a sign, and the terminator.
         let mut n = 0_usize;
         if has_decimals {
             if frac_part == 0 {
                 for _ in 0..decimals {
-                    out.bytes.set(n, b'0');
+                    buffer.set(n, b'0');
                     n += 1;
                 }
             } else {
                 for _ in 0..decimals {
                     let quotient = frac_part / 10;
-                    out.bytes.set(n, (frac_part - quotient * 10) as u8 + b'0');
+                    buffer.set(n, (frac_part - quotient * 10) as u8 + b'0');
                     n += 1;
                     frac_part = quotient;
                 }
             }
-            out.bytes.set(n, b'.');
+            buffer.set(n, b'.');
             n += 1;
         }
 
         if int_part == 0 {
-            out.bytes.set(n, b'0');
+            buffer.set(n, b'0');
             n += 1;
         } else {
             while int_part != 0 {
                 let quotient = int_part / 10;
-                out.bytes.set(n, (int_part - quotient * 10) as u8 + b'0');
+                buffer.set(n, (int_part - quotient * 10) as u8 + b'0');
                 n += 1;
                 int_part = quotient;
             }
         }
         if f.is_sign_negative() {
-            out.bytes.set(n, b'-');
+            buffer.set(n, b'-');
             n += 1;
         }
 
-        out.bytes.reverse(0..n);
-        out.len = n;
+        buffer.reverse(0..n);
         if compact && has_decimals {
-            out.trim_compact();
+            n = trim_compact(buffer, n);
         }
+        buffer.set(n, 0);
+        Ok(n)
     }
-    out.finish()
+}
+
+// Port of erts/emulator/sys/common/erl_sys_common_misc.c (find_first_trailing_zero), OTP-29.1.1.
+fn trim_compact(buffer: &mut FloatBuffer, mut len: usize) -> usize {
+    while len != 0 && buffer.as_bytes(len)[len - 1] == b'0' {
+        len -= 1;
+    }
+    if len != 0 && buffer.as_bytes(len)[len - 1] == b'.' {
+        buffer.set(len, b'0');
+        len += 1;
+    }
+    len
 }
 
 /// Format the shortest round-trip float used by `io_lib_format:fwrite_g/1`.

@@ -1210,11 +1210,9 @@ fn run_request(
         let stats = crate::natives::proc::collect_heap(process, *major, &mut []);
         crate::natives::code::code_mod_permission_after_gc(process, ctx.pid());
         let gc_reds = stats.reductions.min(i32::MAX as u32) as i32;
-        if process
-            .cold
-            .as_ref()
-            .is_some_and(|cold| cold.dirty_gc.is_some())
-        {
+        if process.heap.has_flag(
+            arinsal_term::pflags::F_DIRTY_MAJOR_GC | arinsal_term::pflags::F_DIRTY_MINOR_GC,
+        ) {
             process.cold_mut().dirty_sys_tasks.push(pending);
             ctx.set_dirty_active_sys();
             return gc_reds;

@@ -1790,11 +1790,12 @@ fn remote_relations(
     let mut relations = None;
     let mut signal_error = None;
     let locked = ctx.erts_pid2proc_opt(
+        arinsal_sched::ERTS_PROC_LOCK_MAIN,
         pid,
         arinsal_sched::ERTS_PROC_LOCK_MAIN,
         0,
         |task, target_ctx| {
-            let Some(target) = task.and_then(|task| task.downcast_mut::<Process>()) else {
+            let Some(target) = task else {
                 return;
             };
             let exiting = |target: &Process| target.dirty_exiting() || target.has_exit_cont();

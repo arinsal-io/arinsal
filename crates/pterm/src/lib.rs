@@ -18,8 +18,6 @@ use arinsal_term::{
     HeapAlloc, LiteralArea, Term, TermError, VecHeap, copy_term, exact_eq, internal_hash,
     size_object,
 };
-#[cfg(test)]
-use crossbeam_epoch::pin;
 
 static GLOBAL: OnceLock<Store> = OnceLock::new();
 
@@ -950,21 +948,11 @@ mod tests {
             RlaSwitch::Publish { new_area: false }
         );
         similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Done);
-        // The replaced table still owns an `Arc` of the retired area until thread
-        // progress frees it. This test has no concurrent reader, so reclaim here.
+        // This test has no concurrent reader, so the thread-progress callback can run here.
         store.reclaim_old_tables();
-        for _ in 0..32 {
-            let guard = pin();
-            guard.flush();
-            if weak.upgrade().is_none() {
-                return;
-            }
-            drop(guard);
-            std::thread::yield_now();
-        }
         assert!(
             weak.upgrade().is_none(),
-            "epoch-retired table kept old area"
+            "thread-progress reclamation kept the replaced table's old area"
         );
     }
 }

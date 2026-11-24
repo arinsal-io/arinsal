@@ -1589,7 +1589,13 @@ pub(crate) extern "C" fn ets_delete_trap_1(c_p: *mut ProcessHeader, reg: *mut u6
             arinsal_sched::erts_proc_sched_data(process, |_process, esdp| {
                 arinsal_sched::RunCtx::with_current(esdp, |ctx| {
                     let owner = ctx.pid();
-                    crate::natives::ets::finish_free_table(ctx, deleting, owner, 0);
+                    crate::natives::ets::finish_free_table(
+                        ctx,
+                        arinsal_sched::ERTS_PROC_LOCK_MAIN,
+                        deleting,
+                        owner,
+                        0,
+                    );
                 })
             })
             .flatten()

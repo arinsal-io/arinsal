@@ -137,6 +137,22 @@ pub(crate) struct LockedRunQueue<'a, T: Task> {
 }
 
 impl<T: Task> LockedRunQueue<'_, T> {
+    /// Read the run queue's history sum and selected slot while holding `rq->mtx`.
+    // Port of erts/emulator/beam/erl_process.c:4988-4991 (check_balance), OTP-29.1.1.
+    pub(crate) fn full_reds_history_sample(&self, index: usize) -> (i64, i64) {
+        (
+            self.lists.full_reds_history_sum,
+            self.lists.full_reds_history[index],
+        )
+    }
+
+    /// Write the run queue's history sum and selected slot while holding `rq->mtx`.
+    // Port of erts/emulator/beam/erl_process.c:5443-5446 (check_balance), OTP-29.1.1.
+    pub(crate) fn set_full_reds_history_sample(&mut self, index: usize, sum: i64, change: i64) {
+        self.lists.full_reds_history_sum = sum;
+        self.lists.full_reds_history[index] = change;
+    }
+
     /// Append to the tail of the entry's priority queue (`enqueue_process`); a `Proxy` entry
     /// is the second entry of an already queued process (`ERTS_PSFLG_PROXY`).
     #[inline]

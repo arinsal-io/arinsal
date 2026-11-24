@@ -13,6 +13,7 @@
 //! back through [`poll_event`] while it holds the same lock, so there is no second table.
 
 use std::ffi::c_int;
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -37,13 +38,18 @@ pub trait FdTable: Send + Sync {
     /// set in line with the directions [`FdSel`] wants polled. The result is the mask of
     /// directions the poller rejected (`ERTS_POLL_EV_NVAL`), `READ | WRITE` bits, which the
     /// table has already cleared with [`rejected`]. The boolean argument is true when a
-    /// deletion must be applied by the fallback poller.
-    fn with_slot(&self, fd: i32, f: &mut dyn FnMut(&mut SelSlot, bool)) -> c_int;
+    /// deletion must be applied by the fallback poller. A descriptor outside the table
+    /// limit returns an error before running `f`.
+    fn with_slot(&self, fd: i32, f: &mut dyn FnMut(&mut SelSlot, bool)) -> io::Result<c_int>;
 
     /// Complete and re-arm an input port task under the descriptor lock.
     ///
     /// This is `erts_io_notify_port_task_executed(ERTS_PORT_TASK_INPUT)`.
-    fn input_task_executed(&self, fd: i32, f: &mut dyn FnMut(&mut SelSlot, bool)) -> c_int {
+    fn input_task_executed(
+        &self,
+        fd: i32,
+        f: &mut dyn FnMut(&mut SelSlot, bool),
+    ) -> io::Result<c_int> {
         self.with_slot(fd, f)
     }
 }
@@ -279,6 +285,7 @@ fn locked<R>(fd: i32, f: impl FnOnce(&mut Table) -> R) -> (R, c_int) {
         |table, _| f(table),
         |table, fd, run| table.with_slot(fd, run),
     )
+    .expect("the descriptor already has a table slot")
 }
 
 fn locked_input_task_executed<R>(fd: i32, f: impl FnOnce(&mut Table) -> R) -> (R, c_int) {
@@ -287,13 +294,14 @@ fn locked_input_task_executed<R>(fd: i32, f: impl FnOnce(&mut Table) -> R) -> (R
         |table, _| f(table),
         |table, fd, run| table.input_task_executed(fd, run),
     )
+    .expect("the input task has a descriptor table slot")
 }
 
 fn locked_using<R>(
     fd: i32,
     f: impl FnOnce(&mut Table, bool) -> R,
-    lock_slot: impl FnOnce(&dyn FdTable, i32, &mut dyn FnMut(&mut SelSlot, bool)) -> c_int,
-) -> (R, c_int) {
+    lock_slot: impl FnOnce(&dyn FdTable, i32, &mut dyn FnMut(&mut SelSlot, bool)) -> io::Result<c_int>,
+) -> io::Result<(R, c_int)> {
     let mut f = Some(f);
     let mut out = None;
     let mut run = |slot: &mut SelSlot, lazy_delete| {
@@ -302,7 +310,7 @@ fn locked_using<R>(
         }
     };
     let rejected_mask = match TABLE.get() {
-        Some(table) => lock_slot(table.as_ref(), fd, &mut run),
+        Some(table) => lock_slot(table.as_ref(), fd, &mut run)?,
         // No table (no VM): nothing can be polled.
         None => {
             let mut slot = None;
@@ -310,7 +318,7 @@ fn locked_using<R>(
             rejected(&mut slot)
         }
     };
-    (out.expect("the slot callback ran"), rejected_mask)
+    Ok((out.expect("the slot callback ran"), rejected_mask))
 }
 
 /// `locked` for a driver selection: a rejected descriptor is reported ready at once
@@ -531,7 +539,7 @@ pub(crate) fn driver_select(port: &DriverPort, fd: i32, mode: c_int, on: bool) -
         return -1;
     }
     type Outcome = (Option<bool>, Option<Arc<dyn NifSelectResource>>, bool);
-    let (outcome, rejected_mask): (Outcome, c_int) = locked(fd, |table| {
+    let select = |table: &mut Table, _| -> Outcome {
         let mut mode = mode;
         if !on {
             if !table.contains() {
@@ -613,7 +621,24 @@ pub(crate) fn driver_select(port: &DriverPort, fd: i32, mode: c_int, on: bool) -
             table.remove();
         }
         (None, released, stop_select)
-    });
+    };
+    let (outcome, rejected_mask) =
+        match locked_using(fd, select, |table, fd, run| table.with_slot(fd, run)) {
+            Ok(result) => result,
+            Err(error) => {
+                // Port of erl_check_io.c (drv_select_large_fd_error), OTP-29.1.1.
+                if fd > 0 {
+                    port.host.log_error(&format!(
+                        "driver_select({:#x}, {fd},{}) by {}driver #Port<0.{}> failed: {error}\n",
+                        port.handle() as usize,
+                        mode_text(mode, on),
+                        name_part(port),
+                        port.id
+                    ));
+                }
+                return -1;
+            }
+        };
     let (early_stop, released, stop_select) = outcome;
     if let Some(stop) = early_stop {
         if stop {
@@ -731,7 +756,7 @@ pub fn nif_select(
         return i32::MIN | NOTSUP;
     }
     let mut messages = Some(messages);
-    let (pass, rejected_mask) = locked_using(
+    let result = locked_using(
         fd,
         |table, lazy_delete| {
             let known = table.contains();
@@ -898,6 +923,20 @@ pub fn nif_select(
         },
         |table, fd, run| table.with_slot(fd, run),
     );
+    let (pass, rejected_mask) = match result {
+        Ok(result) => result,
+        Err(error) => {
+            // Port of erl_check_io.c (nif_select_large_fd_error), OTP-29.1.1.
+            if fd > 0 {
+                resource.log_error(&format!(
+                    "enif_select(_, {fd},{}, {}) failed: {error}\n",
+                    nif_mode_text(mode),
+                    resource.type_name(),
+                ));
+            }
+            return i32::MIN | INVALID_EVENT;
+        }
+    };
     let NifPass::Ran {
         on,
         mode,

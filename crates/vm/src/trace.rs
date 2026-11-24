@@ -701,6 +701,7 @@ fn change_tracee_locked<R>(
     change: impl FnOnce(&mut Vec<TracerRef>) -> R,
 ) -> Option<R> {
     ctx.erts_pid2proc_opt(
+        arinsal_sched::ERTS_PROC_LOCK_MAIN,
         pid,
         arinsal_sched::ERTS_PROC_LOCKS_ALL,
         0,
@@ -1323,6 +1324,7 @@ pub(crate) fn start_trace(
         return false;
     };
     ctx.erts_pid2proc_opt(
+        arinsal_sched::ERTS_PROC_LOCK_MAIN,
         pid,
         arinsal_sched::ERTS_PROC_LOCKS_ALL,
         0,

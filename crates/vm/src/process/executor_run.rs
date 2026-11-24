@@ -648,12 +648,12 @@ pub(super) fn schedule_out_native(
 /// The `ERTS_PSFLG_RUNNING_SYS` part of a normal scheduler's `erts_schedule` schedule-in,
 /// after `p->fcalls = reds`: signal handling and system tasks, the `RUNNING_SYS` to `RUNNING`
 /// transition (or, without Erlang work, the GC check and `goto sched_out_proc`), then the GC
-/// check. The returned word is the state that erts_schedule carries into its schedule-out tests.
+/// check. Returns false for the branches that go to `sched_out_proc`.
 // Port of erts/emulator/beam/erl_process.c:10318-10427 (erts_schedule), OTP-29.1.1.
 pub(super) fn schedule_in_running_sys(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
-) -> u32 {
+) -> bool {
     use arinsal_sched::psflg;
     let state = ctx.proc_state().load(Ordering::Acquire);
     if state & psflg::RUNNING_SYS != 0 {
@@ -688,28 +688,24 @@ pub(super) fn schedule_in_running_sys(
         if process.heap.abi.fcalls <= 0
             || ctx.proc_state().load(Ordering::Acquire) & psflg::DIRTY_WORK != 0
         {
-            return ctx.proc_state().load(Ordering::Acquire);
+            return false;
         }
         // The cmpxchg loop: without Erlang work (`ACTIVE`, not suspended) and not exiting, the
         // process is collected if desired and scheduled out.
-        if let Err(state) = ctx.running_sys_to_running() {
+        if ctx.running_sys_to_running().is_err() {
             collect_on_schedule_in(process);
-            return state;
+            return false;
         }
     }
     // An exit signal made the process exiting: it continues at `beam_exit` or its exit
     // continuation, and `ERTS_IS_GC_DESIRED` is not acted on (`!(state & ERTS_PSFLG_EXITING)`).
-    if process.has_exit_cont()
-        || ctx.proc_state().load(Ordering::Acquire) & (psflg::EXITING | psflg::FREE) != 0
-    {
-        return ctx.proc_state().load(Ordering::Acquire);
+    let state = ctx.proc_state().load(Ordering::Acquire);
+    if state & psflg::FREE != 0 {
+        return false;
     }
     // `if (ERTS_IS_GC_DESIRED(p)) { if (!(state & ERTS_PSFLG_EXITING) ...) scheduler_gc_proc`;
     // `reds <= 0` or a dirty collection goes to sched_out_proc.
-    if collect_on_schedule_in(process) {
-        return ctx.proc_state().load(Ordering::Acquire);
-    }
-    ctx.proc_state().load(Ordering::Acquire)
+    process.has_exit_cont() || state & psflg::EXITING != 0 || !collect_on_schedule_in(process)
 }
 
 /// The signal handling of a `RUNNING_SYS` schedule-in: at most

@@ -495,6 +495,12 @@ pub(crate) struct Lists<T: Task> {
     last: [usize; PROC_QUEUES],
     ports: PortList,
     misc: MiscOpList,
+    /// `rq->full_reds_history_sum`, guarded by `rq->mtx`.
+    // Port of erts/emulator/beam/erl_process.h:498, OTP-29.1.1.
+    pub(crate) full_reds_history_sum: i64,
+    /// `rq->full_reds_history`, guarded by `rq->mtx`.
+    // Port of erts/emulator/beam/erl_process.h:499, OTP-29.1.1.
+    pub(crate) full_reds_history: [i64; crate::balance::FULL_REDS_HISTORY_SIZE],
     /// A dirty run queue: its process nodes own a reference.
     counted: bool,
     _marker: std::marker::PhantomData<ProcRef<T>>,
@@ -659,6 +665,11 @@ impl<T: Task> Lists<T> {
             last: [0; PROC_QUEUES],
             ports: PortList::default(),
             misc: MiscOpList::default(),
+            // Port of erts/emulator/beam/erl_process.c:6160-6164 (erts_init_scheduling), OTP-29.1.1.
+            full_reds_history_sum: crate::balance::CHECK_BALANCE_REDS_PER_SCHED
+                * crate::balance::FULL_REDS_HISTORY_SIZE as i64,
+            full_reds_history: [crate::balance::CHECK_BALANCE_REDS_PER_SCHED;
+                crate::balance::FULL_REDS_HISTORY_SIZE],
             counted,
             _marker: std::marker::PhantomData,
         }

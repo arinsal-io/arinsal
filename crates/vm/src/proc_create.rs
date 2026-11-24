@@ -1492,9 +1492,6 @@ pub(crate) struct ProcessCold {
     /// erts `c_p->dirty_sys_tasks`: tasks answered once the dirty scheduler has run the
     /// collection the process was scheduled out for (`save_dirty_task`).
     pub(crate) dirty_sys_tasks: Vec<crate::signals::Pending>,
-    /// erts `F_DIRTY_MAJOR_GC` / `F_DIRTY_MINOR_GC`: a potentially long collection the
-    /// process started itself waits for a dirty CPU scheduler.
-    pub(crate) dirty_gc: Option<DirtyGc>,
     pub(crate) flags: ProcFlags,
     pub(crate) monitor_nodes: usize,
     pub(crate) group_leader: Option<arinsal_sched::Pid>,
@@ -2252,15 +2249,6 @@ impl Default for Process {
     }
 }
 
-/// Kind of a collection scheduled on a dirty CPU scheduler.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DirtyGc {
-    /// erts `F_DIRTY_MAJOR_GC`.
-    Major,
-    /// erts `F_DIRTY_MINOR_GC`.
-    Minor,
-}
-
 /// Port of erts/emulator/beam/erl_db.c:2161-2330 (ets_insert_2_list_info), OTP-29.1.1: the state a
 /// list insert keeps across traps.
 pub(crate) enum EtsInsert {
@@ -2746,7 +2734,6 @@ mod layout_report {
         field!("hibernate", Option<crate::process::HibernateCont>);
         field!("max_heap", crate::process::MaxHeap);
         field!("timer_pause", Option<crate::process::TimerPause>);
-        field!("dirty_gc", Option<DirtyGc>);
         field!("flags", ProcFlags);
         field!("btreeset", std::collections::BTreeSet<u64>);
         field!("suspend_map", std::collections::BTreeMap<arinsal_sched::Pid, std::sync::Arc<crate::suspend::SuspendMonitor>>);

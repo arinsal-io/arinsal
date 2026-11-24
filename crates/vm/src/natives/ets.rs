@@ -138,54 +138,61 @@ fn give_away(
         validate_give_away_table(process, runtime, *target, caller)?;
         return Err(badarg());
     };
-    match ctx.erts_pid2proc_opt(to, arinsal_sched::ERTS_PROC_LOCK_MAIN, 0, |_, locked| {
-        let tid = {
-            let registry = runtime.ets.read().unwrap();
-            handle(&mut process.heap, &registry, *target)
-        }?;
-        let table = tid
-            .lock_write()
-            .map_err(|error| err(&mut process.heap, error))?;
-        if !allowed(&table, caller, ets_super_user(process), true) {
-            return Err(badarg_cause(&mut process.heap, "access"));
-        }
-        if table.options.owner != caller {
-            return Err(badarg_cause(&mut process.heap, "not_owner"));
-        }
-        if *new_owner == caller {
-            return Err(badarg_cause(&mut process.heap, "owner"));
-        }
-        let table_term = if table.options.named_table {
-            Term::atom(table.options.name)
-        } else {
-            table
-                .tid_term(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                .map_err(|error| err(&mut process.heap, error))?
-        };
-        let transfer = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-            .tuple(&[
-                Term::atom(arinsal_term::atoms::ETS_TRANSFER),
-                table_term,
-                caller,
-                *data,
-            ])
-            .map_err(|_| badarg())?;
-        let result = tid.with_table_lock(|table_lock| {
-            transfer_owned_table_locked(
-                runtime,
-                locked,
-                table_lock,
-                table,
-                (caller_pid, 0),
-                (to, *new_owner, Some(transfer)),
-                None,
-            )
-        });
-        result
-            .ok_or_else(|| err(&mut process.heap, EtsError::NoTable))?
-            .map_err(|error| err(&mut process.heap, error))?;
-        Ok(Term::atom(arinsal_term::atoms::TRUE))
-    }) {
+    match ctx.erts_pid2proc_opt(
+        arinsal_sched::ERTS_PROC_LOCK_MAIN,
+        to,
+        arinsal_sched::ERTS_PROC_LOCK_MAIN,
+        0,
+        |_, locked| {
+            let tid = {
+                let registry = runtime.ets.read().unwrap();
+                handle(&mut process.heap, &registry, *target)
+            }?;
+            let table = tid
+                .lock_write()
+                .map_err(|error| err(&mut process.heap, error))?;
+            if !allowed(&table, caller, ets_super_user(process), true) {
+                return Err(badarg_cause(&mut process.heap, "access"));
+            }
+            if table.options.owner != caller {
+                return Err(badarg_cause(&mut process.heap, "not_owner"));
+            }
+            if *new_owner == caller {
+                return Err(badarg_cause(&mut process.heap, "owner"));
+            }
+            let table_term = if table.options.named_table {
+                Term::atom(table.options.name)
+            } else {
+                table
+                    .tid_term(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+                    .map_err(|error| err(&mut process.heap, error))?
+            };
+            let transfer =
+                TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+                    .tuple(&[
+                        Term::atom(arinsal_term::atoms::ETS_TRANSFER),
+                        table_term,
+                        caller,
+                        *data,
+                    ])
+                    .map_err(|_| badarg())?;
+            let result = tid.with_table_lock(|table_lock| {
+                transfer_owned_table_locked(
+                    runtime,
+                    locked,
+                    table_lock,
+                    table,
+                    (caller_pid, 0),
+                    (to, *new_owner, Some(transfer)),
+                    None,
+                )
+            });
+            result
+                .ok_or_else(|| err(&mut process.heap, EtsError::NoTable))?
+                .map_err(|error| err(&mut process.heap, error))?;
+            Ok(Term::atom(arinsal_term::atoms::TRUE))
+        },
+    ) {
         Ok(result) => result,
         Err(_) => {
             validate_give_away_table(process, runtime, *target, caller)?;
@@ -368,6 +375,7 @@ impl RegistryAccess<'_> {
 // erts_proc_lock(p, ERTS_PROC_LOCK_STATUS), erts_psd_get/erts_psd_set), OTP-29.1.1.
 pub(crate) fn with_owned_tables<R>(
     ctx: &mut RunCtx<'_, crate::Process>,
+    c_p_have_locks: arinsal_sched::ErtsProcLocks,
     pid: Pid,
     flags: u32,
     body: impl FnOnce(&mut Option<arinsal_ets::OwnedTable>) -> R,
@@ -375,7 +383,7 @@ pub(crate) fn with_owned_tables<R>(
     use crate::proc_create::raw::{
         ERTS_PSD_ETS_OWNED_TABLES, erts_psd_get_word, erts_psd_set_word,
     };
-    ctx.erts_pid2proc_opt(pid, ERTS_PROC_LOCK_STATUS, flags, |_, p| {
+    ctx.erts_pid2proc_opt(c_p_have_locks, pid, ERTS_PROC_LOCK_STATUS, flags, |_, p| {
         let psd = p
             .erts_psd(ERTS_PSD_ETS_OWNED_TABLES)
             .expect("VM processes have process-specific data");
@@ -398,11 +406,12 @@ pub(crate) fn with_owned_tables<R>(
 // `table_dec_refc`, `schedule_free_dbtable`), OTP-29.1.1.
 pub(crate) fn finish_free_table(
     ctx: &mut RunCtx<'_, crate::Process>,
+    c_p_have_locks: arinsal_sched::ErtsProcLocks,
     deleting: arinsal_ets::DeletingTable,
     owner: Pid,
     flags: u32,
 ) {
-    with_owned_tables(ctx, owner, flags, |first| {
+    with_owned_tables(ctx, c_p_have_locks, owner, flags, |first| {
         arinsal_ets::Registry::delete_deleting_table(first, &deleting)
     })
     .expect("a deleting ETS table's owner stays in the process table")
@@ -463,6 +472,7 @@ pub(crate) fn free_table_fixations(
 pub(crate) fn move_owned_table(
     runtime: &crate::process::Runtime,
     ctx: &mut RunCtx<'_, crate::Process>,
+    c_p_have_locks: arinsal_sched::ErtsProcLocks,
     tid: &Tid,
     source: (Pid, u32),
     target: (Pid, Option<Term>),
@@ -477,6 +487,7 @@ pub(crate) fn move_owned_table(
             // checks owner/heir again before touching either STATUS list.
             let table = tid.lock_write()?;
             let try_move = ctx.erts_pid2proc_opt(
+                c_p_have_locks,
                 to,
                 arinsal_sched::ERTS_PROC_LOCK_MAIN,
                 arinsal_sched::ERTS_P2P_FLG_TRY_LOCK,
@@ -496,6 +507,7 @@ pub(crate) fn move_owned_table(
                 Ok(result) => result?,
                 Err(arinsal_sched::Pid2ProcError::Busy) => {
                     ctx.erts_pid2proc_opt(
+                        c_p_have_locks,
                         to,
                         arinsal_sched::ERTS_PROC_LOCK_MAIN,
                         0,
@@ -517,18 +529,24 @@ pub(crate) fn move_owned_table(
                 Err(_) => return Err(EtsError::BadArg),
             }
         } else {
-            ctx.erts_pid2proc_opt(to, arinsal_sched::ERTS_PROC_LOCK_MAIN, 0, |_, locked| {
-                let table = tid.lock_write()?;
-                transfer_owned_table_locked(
-                    runtime,
-                    locked,
-                    table_lock,
-                    table,
-                    source,
-                    (to, to_term, message),
-                    None,
-                )
-            })
+            ctx.erts_pid2proc_opt(
+                c_p_have_locks,
+                to,
+                arinsal_sched::ERTS_PROC_LOCK_MAIN,
+                0,
+                |_, locked| {
+                    let table = tid.lock_write()?;
+                    transfer_owned_table_locked(
+                        runtime,
+                        locked,
+                        table_lock,
+                        table,
+                        source,
+                        (to, to_term, message),
+                        None,
+                    )
+                },
+            )
             .map_err(|_| EtsError::BadArg)??;
         }
         Ok(())
@@ -563,15 +581,19 @@ fn transfer_owned_table_locked(
         return Err(EtsError::NoTable);
     }
     // db_lock -> source STATUS -> owner update -> target STATUS, with recipient MAIN held.
-    with_owned_tables(locked, from, from_flags, |first| {
-        arinsal_ets::Registry::delete_owned_table(first, table_lock)
-    })
+    with_owned_tables(
+        locked,
+        arinsal_sched::ERTS_PROC_LOCK_MAIN,
+        from,
+        from_flags,
+        |first| arinsal_ets::Registry::delete_owned_table(first, table_lock),
+    )
     .map_err(|_| EtsError::BadArg)??;
     if !runtime.publish_proc_flag(to, arinsal_sched::proc_flags::USING_DB) {
         return Err(EtsError::BadArg);
     }
     table.options.owner = to_term;
-    with_owned_tables(locked, to, 0, |first| {
+    with_owned_tables(locked, arinsal_sched::ERTS_PROC_LOCK_MAIN, to, 0, |first| {
         arinsal_ets::Registry::save_owned_table(first, table_lock)
     })
     .map_err(|_| EtsError::BadArg)??;
@@ -1911,6 +1933,7 @@ fn delete_or_clear(
             // old STATUS list to the deleting process's STATUS list.
             with_owned_tables(
                 ctx.as_mut().ok_or_else(needs_context)?,
+                arinsal_sched::ERTS_PROC_LOCK_MAIN,
                 owner,
                 arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
                 |first| {
@@ -1928,6 +1951,7 @@ fn delete_or_clear(
             table.options.owner = caller;
             with_owned_tables(
                 ctx.as_mut().ok_or_else(needs_context)?,
+                arinsal_sched::ERTS_PROC_LOCK_MAIN,
                 caller_pid,
                 0,
                 |first| {
@@ -1961,7 +1985,13 @@ fn delete_or_clear(
                 vec![state],
             )));
         }
-        finish_free_table(ctx.ok_or_else(needs_context)?, deleting, caller_pid, 0);
+        finish_free_table(
+            ctx.ok_or_else(needs_context)?,
+            arinsal_sched::ERTS_PROC_LOCK_MAIN,
+            deleting,
+            caller_pid,
+            0,
+        );
         bump_direct(process, initial - reds);
         return Ok(Term::atom(arinsal_term::atoms::TRUE));
     }
@@ -3507,13 +3537,19 @@ fn call_inner(
                         } else {
                             arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X
                         };
-                        with_owned_tables(ctx, caller_pid, flags, |first| {
-                            if save {
-                                arinsal_ets::Registry::save_owned_table(first, table_lock)
-                            } else {
-                                arinsal_ets::Registry::delete_owned_table(first, table_lock)
-                            }
-                        })
+                        with_owned_tables(
+                            ctx,
+                            arinsal_sched::ERTS_PROC_LOCK_MAIN,
+                            caller_pid,
+                            flags,
+                            |first| {
+                                if save {
+                                    arinsal_ets::Registry::save_owned_table(first, table_lock)
+                                } else {
+                                    arinsal_ets::Registry::delete_owned_table(first, table_lock)
+                                }
+                            },
+                        )
                         .map_err(|_| EtsError::BadArg)?
                     },
                 )

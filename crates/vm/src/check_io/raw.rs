@@ -45,7 +45,10 @@ impl<T: Default> FdStateTable<T> {
         if index >= self.max_fds {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "descriptor exceeds the ERTS poll limit",
+                format!(
+                    "fd={fd} is larger than the largest allowed fd={}",
+                    self.max_fds - 1
+                ),
             ));
         }
         self.ensure_fd(index)?;

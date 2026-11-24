@@ -12,7 +12,6 @@ workspace = true
 [dependencies]
 arinsal-term.workspace = true
 arinsal-maps.workspace = true
-crossbeam-epoch = "0.9.18"
 
 [dev-dependencies]
 arinsal-term-test-symbols = { path = "../term_test_symbols" }

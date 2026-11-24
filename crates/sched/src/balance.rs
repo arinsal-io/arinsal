@@ -34,7 +34,7 @@ pub(crate) const CALL_CHECK_BALANCE_REDS: i64 = CHECK_BALANCE_REDS_PER_SCHED / 2
 // Port of erts/emulator/beam/erl_process.h:373-379, OTP-29.1.1.
 pub(crate) const RESCHEDULE_LOW: u8 = 8;
 const FULL_REDS_HISTORY_AVG_SHFT: u32 = 3;
-const FULL_REDS_HISTORY_SIZE: usize = (1 << FULL_REDS_HISTORY_AVG_SHFT) - 1;
+pub(crate) const FULL_REDS_HISTORY_SIZE: usize = (1 << FULL_REDS_HISTORY_AVG_SHFT) - 1;
 
 // Port of erts/emulator/beam/erl_process.h:136-187 (run queue flags), OTP-29.1.1.
 const QMASK: u32 = (1 << PRIO_LEVELS) - 1;
@@ -350,22 +350,6 @@ struct PrevRise {
     reds: i64,
 }
 
-#[derive(Clone, Copy)]
-struct FullRedsHistory {
-    entries: [i64; FULL_REDS_HISTORY_SIZE],
-    sum: i64,
-}
-
-impl FullRedsHistory {
-    // Port of erts/emulator/beam/erl_process.c:6159-6164, OTP-29.1.1.
-    fn new() -> Self {
-        Self {
-            entries: [CHECK_BALANCE_REDS_PER_SCHED; FULL_REDS_HISTORY_SIZE],
-            sum: CHECK_BALANCE_REDS_PER_SCHED * FULL_REDS_HISTORY_SIZE as i64,
-        }
-    }
-}
-
 /// Port of erts/emulator/beam/erl_process.c:304-322 (`balance_info` fields guarded by
 /// `update_mtx`), OTP-29.1.1.
 struct BalanceState {
@@ -373,9 +357,6 @@ struct BalanceState {
     last_active_runqs: usize,
     prev_rise: PrevRise,
     full_reds_history_index: usize,
-    /// `rq->full_reds_history` and `rq->full_reds_history_sum`; only check_balance
-    /// touches them.
-    history: Vec<FullRedsHistory>,
     /// Startup-sized `run_queue_info` workspace from `erl_process.c`.
     run_queue_info: Vec<QueueBalance>,
     /// Startup-sized `run_queue_compare` workspace from `erl_process.c`.
@@ -472,7 +453,6 @@ impl<T: Task> Balance<T> {
                 last_active_runqs: schedulers,
                 prev_rise: PrevRise::default(),
                 full_reds_history_index: 0,
-                history: vec![FullRedsHistory::new(); schedulers],
                 run_queue_info: vec![QueueBalance::default(); schedulers],
                 run_queue_compare: vec![(0, 0); schedulers],
             }),
@@ -710,12 +690,12 @@ impl<T: Task> Balance<T> {
         }
         let blnc_no_rqs = blnc_no_rqs.min(self.rqs.len());
         // Read balance information for all run queues.
-        let freds_hist_ix = state.full_reds_history_index;
+        let freds_hist_ix = state.advance_full_reds_history_index();
         for qix in 0..blnc_no_rqs {
             let rq = &self.rqs[qix];
-            let _queue = rq.lock();
-            let full_reds_history_sum = state.history[qix].sum;
-            let full_reds_history_change = state.history[qix].entries[freds_hist_ix];
+            let queue = rq.lock();
+            let (full_reds_history_sum, full_reds_history_change) =
+                queue.full_reds_history_sample(freds_hist_ix);
             let info = &mut state.run_queue_info[qix];
             info.flags = rq.flags.load(Ordering::Acquire);
             for pix in 0..PRIO_LEVELS {
@@ -746,10 +726,13 @@ impl<T: Task> Balance<T> {
         // Reset balance statistics in all online queues.
         for qix in 0..blnc_no_rqs {
             let rq = &self.rqs[qix];
-            let _queue = rq.lock();
-            state.history[qix].sum = state.run_queue_info[qix].full_reds_history_sum;
-            state.history[qix].entries[freds_hist_ix] =
-                state.run_queue_info[qix].full_reds_history_change;
+            let mut queue = rq.lock();
+            let info = &state.run_queue_info[qix];
+            queue.set_full_reds_history_sample(
+                freds_hist_ix,
+                info.full_reds_history_sum,
+                info.full_reds_history_change,
+            );
             let mut flags = self.paths.with_path(qix, |path| path.flags).unwrap_or(0);
             if rq.waiting.load(Ordering::Acquire) {
                 flags |= FLG_OUT_OF_WORK;
@@ -784,6 +767,19 @@ impl<T: Task> Drop for Balance<T> {
     }
 }
 
+impl BalanceState {
+    /// Select the current history slot and advance the index for the next balance pass.
+    // Port of erts/emulator/beam/erl_process.c:4966-4969 (check_balance), OTP-29.1.1.
+    fn advance_full_reds_history_index(&mut self) -> usize {
+        let index = self.full_reds_history_index;
+        self.full_reds_history_index += 1;
+        if self.full_reds_history_index >= FULL_REDS_HISTORY_SIZE {
+            self.full_reds_history_index = 0;
+        }
+        index
+    }
+}
+
 /// The computation part of check_balance: availability, migration limits and migration
 /// paths of the `samples.len()` balanced run queues. Returns the plan and, per run queue,
 /// its new full reductions history sum and history change.
@@ -799,10 +795,6 @@ fn plan(
     let info = &mut state.run_queue_info[..paths.len()];
     let compare = &mut state.run_queue_compare[..paths.len()];
     let blnc_no_rqs = info.len();
-    state.full_reds_history_index += 1;
-    if state.full_reds_history_index >= FULL_REDS_HISTORY_SIZE {
-        state.full_reds_history_index = 0;
-    }
     // Port of erts/emulator/beam/erl_process.c:4756 (ERTS_UPDATE_FULL_REDS), OTP-29.1.1.
     let update_full_reds = |queue: &mut QueueBalance, last_reds: i64| {
         queue.full_reds = (queue.full_reds_history_sum + last_reds) >> FULL_REDS_HISTORY_AVG_SHFT;
@@ -1133,7 +1125,6 @@ mod tests {
             last_active_runqs: schedulers,
             prev_rise: PrevRise::default(),
             full_reds_history_index: 0,
-            history: vec![FullRedsHistory::new(); schedulers],
             run_queue_info: vec![QueueBalance::default(); schedulers],
             run_queue_compare: vec![(0, 0); schedulers],
         }
@@ -1156,11 +1147,14 @@ mod tests {
         compact_load: bool,
     ) -> (Plan, Vec<MigrationPath>) {
         let mut paths = vec![MigrationPath::NONE; samples.len()];
+        let full_reds_history_sum = CHECK_BALANCE_REDS_PER_SCHED * FULL_REDS_HISTORY_SIZE as i64;
+        let history_index = state.advance_full_reds_history_index();
+        let full_reds_history = [CHECK_BALANCE_REDS_PER_SCHED; FULL_REDS_HISTORY_SIZE];
         for (qix, sample) in samples.iter().enumerate() {
             let mut queue = QueueBalance {
                 flags: sample.flags,
-                full_reds_history_sum: state.history[qix].sum,
-                full_reds_history_change: state.history[qix].entries[state.full_reds_history_index],
+                full_reds_history_sum,
+                full_reds_history_change: full_reds_history[history_index],
                 max_len: sample.total_max_len,
                 ..QueueBalance::default()
             };
@@ -1243,13 +1237,23 @@ mod tests {
 
     #[test]
     fn full_reds_history_rotates() {
-        let mut st = state(2);
-        let _ = run_plan(&mut st, &[busy(1), busy(1)], 2, false, true);
-        assert_eq!(st.full_reds_history_index, 1);
+        let balance = Balance::<IdleTask>::new(2, 2, true, false, test_progress());
+        balance.check_balance(0);
+        balance.check_balance(0);
+        let queue = balance.rqs[0].lock();
+        let (history_sum, history_change) = queue.full_reds_history_sample(0);
         assert_eq!(
-            (st.history[0].sum, st.history[0].entries[0]),
-            (FullRedsHistory::new().sum, CHECK_BALANCE_REDS_PER_SCHED)
+            history_sum,
+            CHECK_BALANCE_REDS_PER_SCHED * FULL_REDS_HISTORY_SIZE as i64
+                - CHECK_BALANCE_REDS_PER_SCHED
         );
+        assert_eq!(history_change, 0);
+        assert_eq!(
+            queue.full_reds_history_sample(1),
+            (history_sum, CHECK_BALANCE_REDS_PER_SCHED)
+        );
+        drop(queue);
+        assert_eq!(balance.state.lock().unwrap().full_reds_history_index, 1);
     }
 
     #[test]

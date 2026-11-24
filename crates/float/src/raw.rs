@@ -1,5 +1,6 @@
 //! Raw stack-buffer and Ryu operations used by the OTP float formatter.
 
+use std::ffi::{c_char, c_int};
 use std::mem::MaybeUninit;
 
 pub(crate) mod d2s;
@@ -9,6 +10,11 @@ mod digit_table;
 
 #[allow(unsafe_code)]
 mod ryu_to_chars;
+
+unsafe extern "C" {
+    #[link_name = "snprintf"]
+    fn c_snprintf(buffer: *mut c_char, size: usize, format: *const c_char, ...) -> c_int;
+}
 
 /// Uninitialized erts-sized character buffer used by `do_float_to_charbuf`.
 pub struct FloatBuffer {
@@ -83,6 +89,63 @@ impl Default for FloatBuffer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Format one finite float through the bounded C conversion used by `erts_snprintf`.
+// Port of erts/lib_src/common/erl_printf.c (erts_snprintf) and erl_printf_format.c (fmt_double), OTP-29.1.1.
+fn printf_float(
+    value: f64,
+    decimals: usize,
+    format: &'static [u8],
+    result: &mut FloatBuffer,
+) -> Option<usize> {
+    let precision = c_int::try_from(decimals).ok()?;
+    // SAFETY: `result.bytes` is a writable fixed-size buffer; `format` is a NUL-terminated
+    // constant for the `(int, double)` variadic arguments below. `snprintf` bounds writes to the
+    // supplied size and writes its terminator within the buffer.
+    let length = unsafe {
+        c_snprintf(
+            result.bytes.as_mut_ptr().cast(),
+            result.bytes.len(),
+            format.as_ptr().cast(),
+            precision,
+            value,
+        )
+    };
+    if length < 0 {
+        return None;
+    }
+    let length = length as usize;
+    result.initialized = result.bytes.len().min(length.saturating_add(1));
+    (length < result.bytes.len()).then_some(length)
+}
+
+/// Format scientific notation directly into the caller's erts-sized buffer.
+// Port of erts/emulator/sys/unix/sys_float.c (sys_double_to_chars_ext), OTP-29.1.1.
+pub(crate) fn scientific_into(
+    value: f64,
+    decimals: usize,
+    result: &mut FloatBuffer,
+) -> Option<usize> {
+    let length = printf_float(value, decimals, b"%.*e\0", result)?;
+    if let Some(point) = result
+        .as_bytes(length)
+        .iter()
+        .position(|&byte| byte == b',')
+    {
+        result.set(point, b'.');
+    }
+    Some(length)
+}
+
+/// Format the large-value or high-precision fixed fallback into the caller's buffer.
+// Port of erts/emulator/sys/common/erl_sys_common_misc.c (sys_double_to_chars_fast), OTP-29.1.1.
+pub(crate) fn fixed_fallback_into(
+    value: f64,
+    decimals: usize,
+    result: &mut FloatBuffer,
+) -> Option<usize> {
+    printf_float(value, decimals, b"%.*f\0", result)
 }
 
 /// Write the OTP shortest representation directly into the caller's buffer.

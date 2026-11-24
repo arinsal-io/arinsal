@@ -116,6 +116,7 @@ pub const fn erts_psd_required_locks(ix: usize) -> ErtsLcPSDLocks {
 /// The lock check of erts_psd_get / erts_psd_set (`ERTS_ENABLE_LOCK_CHECK`): `held` must
 /// include every lock `required` names, or be any lock for `ERTS_LC_PSD_ANY_LOCK`.
 // Port of erts/emulator/beam/erl_process.h:2310-2320 and 2336-2347, OTP-29.1.1.
+#[cfg(any(debug_assertions, test))]
 pub(crate) fn erts_psd_lc_check(required: ErtsProcLocks, held: ErtsProcLocks) -> bool {
     if required == ERTS_LC_PSD_ANY_LOCK {
         held != 0

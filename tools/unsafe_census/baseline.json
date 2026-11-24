@@ -16,7 +16,7 @@
     "etf": 0,
     "ets": 135,
     "erts_etc": 244,
-    "float": 12,
+    "float": 14,
     "loader": 0,
     "maps": 45,
     "nif": 269,
@@ -33,7 +33,7 @@
     "spec": 0,
     "term": 461,
     "term_test_symbols": 6,
-    "vm": 730,
+    "vm": 753,
     "x64": 15,
     "drv": 95,
     "zlib-sys": 3
