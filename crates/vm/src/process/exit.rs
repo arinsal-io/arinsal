@@ -188,6 +188,7 @@ impl Process {
             let owner = ctx.pid();
             crate::natives::ets::finish_free_table(
                 ctx,
+                arinsal_sched::ERTS_PROC_LOCK_MAIN,
                 deleting,
                 owner,
                 arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
@@ -201,6 +202,7 @@ impl Process {
             let me = ctx.pid();
             let Some(owned_table) = crate::natives::ets::with_owned_tables(
                 ctx,
+                arinsal_sched::ERTS_PROC_LOCK_MAIN,
                 me,
                 arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
                 |first| first.clone(),
@@ -254,6 +256,7 @@ impl Process {
                         let moved = crate::natives::ets::move_owned_table(
                             runtime,
                             ctx,
+                            arinsal_sched::ERTS_PROC_LOCK_MAIN,
                             &tid,
                             (me, arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X),
                             (pid, None),
@@ -301,6 +304,7 @@ impl Process {
                         let moved = crate::natives::ets::move_owned_table(
                             runtime,
                             ctx,
+                            arinsal_sched::ERTS_PROC_LOCK_MAIN,
                             &tid,
                             (me, arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X),
                             (pid, Some(message_term)),
@@ -335,6 +339,7 @@ impl Process {
             }
             crate::natives::ets::finish_free_table(
                 ctx,
+                arinsal_sched::ERTS_PROC_LOCK_MAIN,
                 deleting,
                 me,
                 arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,

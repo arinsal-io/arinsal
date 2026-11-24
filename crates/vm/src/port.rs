@@ -2384,7 +2384,11 @@ fn send_open_reply(handle: &PortHandle, result: Result<(), Term>) {
 struct VmFdTable;
 
 impl arinsal_drv::FdTable for VmFdTable {
-    fn with_slot(&self, fd: i32, f: &mut dyn FnMut(&mut arinsal_drv::SelSlot, bool)) -> i32 {
+    fn with_slot(
+        &self,
+        fd: i32,
+        f: &mut dyn FnMut(&mut arinsal_drv::SelSlot, bool),
+    ) -> std::io::Result<i32> {
         crate::check_io::with_sel(fd, f)
     }
 
@@ -2392,7 +2396,7 @@ impl arinsal_drv::FdTable for VmFdTable {
         &self,
         fd: i32,
         f: &mut dyn FnMut(&mut arinsal_drv::SelSlot, bool),
-    ) -> i32 {
+    ) -> std::io::Result<i32> {
         crate::check_io::input_task_executed(fd, f)
     }
 }

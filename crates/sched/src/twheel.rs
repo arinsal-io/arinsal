@@ -872,7 +872,6 @@ impl TimerWheel {
         assert!(!timer.is_active(), "timer-wheel timer set twice");
         let p = TimerPtr::from_pin(timer);
         p.set_callback(timeout, arg);
-        p.set_owner(self.sentinel.ptr());
         self.nto += 1;
 
         let slot;
@@ -909,14 +908,11 @@ impl TimerWheel {
     }
 
     /// Port of erts/emulator/beam/time.c (erts_twheel_cancel_timer), OTP-29.1.1: unlinks
-    /// `timer` if it is set; an inactive timer is left alone.
-    pub fn cancel_timer(&mut self, timer: Pin<&TWheelTimer>) {
+    /// `timer` if it is set; an inactive timer is left alone. The owning scheduler supplies the
+    /// wheel explicitly, as erts does; callers must pass the wheel that linked `timer`.
+    pub(crate) fn cancel_timer(&mut self, timer: Pin<&TWheelTimer>) {
         if timer.is_active() {
             let p = TimerPtr::from_pin(timer);
-            assert!(
-                std::ptr::eq(p.owner(), self.sentinel.ptr().as_ptr()),
-                "timer-wheel timer cancelled through another wheel"
-            );
             self.remove_timer(p);
             self.nto -= 1;
         }

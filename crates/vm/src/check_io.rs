@@ -326,7 +326,10 @@ pub(crate) fn register(
 /// Run `f` on the `driver_select` state of `fd` under the descriptor lock, then bring the poll
 /// set in line with the directions the drivers armed (`erts_io_control`). The result is the mask
 /// of directions the poller rejected (`ERTS_POLL_EV_NVAL`).
-pub(crate) fn with_sel(fd: RawFd, f: &mut dyn FnMut(&mut arinsal_drv::SelSlot, bool)) -> i32 {
+pub(crate) fn with_sel(
+    fd: RawFd,
+    f: &mut dyn FnMut(&mut arinsal_drv::SelSlot, bool),
+) -> io::Result<i32> {
     update_selection(fd, f, false)
 }
 
@@ -334,7 +337,7 @@ pub(crate) fn with_sel(fd: RawFd, f: &mut dyn FnMut(&mut arinsal_drv::SelSlot, b
 pub(crate) fn input_task_executed(
     fd: RawFd,
     f: &mut dyn FnMut(&mut arinsal_drv::SelSlot, bool),
-) -> i32 {
+) -> io::Result<i32> {
     update_selection(fd, f, true)
 }
 
@@ -342,16 +345,11 @@ fn update_selection(
     fd: RawFd,
     f: &mut dyn FnMut(&mut arinsal_drv::SelSlot, bool),
     input_task_executed: bool,
-) -> i32 {
+) -> io::Result<i32> {
     // Port of erts/emulator/sys/common/erl_check_io.c:1007 (`driver_select`), OTP-29.1.1.
     let _msacc = arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::CheckIo);
     let poller = check_io();
-    let Ok(mut state) = poller.states.lock_slots(fd) else {
-        // A descriptor the table cannot hold is never polled.
-        let mut slot = None;
-        f(&mut slot, false);
-        return arinsal_drv::rejected(&mut slot);
-    };
+    let mut state = poller.states.lock_slots(fd)?;
     // erl_poll.c:erts_poll_control queues a deletion only for the fallback pollset.
     let lazy_delete = state.fallback && state.main.registered;
     f(&mut state.sel, lazy_delete);
@@ -388,9 +386,9 @@ fn update_selection(
     if result.is_err() {
         let mask = arinsal_drv::rejected(&mut state.sel);
         let _ = sync_pollset(fd, &mut state);
-        return mask;
+        return Ok(mask);
     }
-    0
+    Ok(0)
 }
 
 #[cfg(test)]
@@ -790,6 +788,14 @@ pub(crate) mod tests {
             ) & ERTS_POLL_EV_NVAL,
             0
         );
+    }
+
+    #[test]
+    fn check_io_rejects_descriptors_outside_the_table_before_selection() {
+        init_check_io();
+        let fd = RawFd::try_from(erts_poll_max_fds()).unwrap();
+        let result = super::with_sel(fd, &mut |_, _| panic!("descriptor has no table slot"));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 
     #[cfg(target_os = "linux")]

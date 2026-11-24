@@ -1,4 +1,5 @@
 use super::*;
+use arinsal_term::pflags::{F_DIRTY_GC_HIBERNATE, F_DIRTY_MAJOR_GC, F_DIRTY_MINOR_GC};
 
 impl Process {
     /// `garbage_collect(p, live_hf_end, need, objv, nobj)`: `objv` is the root array the caller
@@ -13,7 +14,25 @@ impl Process {
         min_free: usize,
         hibernate: bool,
     ) -> arinsal_term::GcStats {
+        // Port of erts/emulator/beam/erl_gc.c:1022-1023 (garbage_collect_hibernate),
+        // OTP-29.1.1: a dirty hibernation subsumes the pending collections.
+        let dirty = arinsal_sched::current_scheduler_type().is_dirty();
+        if hibernate && dirty {
+            self.heap.set_flag(
+                F_DIRTY_GC_HIBERNATE | F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC,
+                false,
+            );
+        }
         let stats = self.collect_roots_inner(live_hf_end, objv, extra, min_free, hibernate);
+        // Port of erts/emulator/beam/erl_gc.c:851-864 (garbage_collect), OTP-29.1.1.
+        if dirty {
+            if stats.major_collections != 0 {
+                self.heap
+                    .set_flag(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC, false);
+            } else if stats.minor_collections != 0 {
+                self.heap.set_flag(F_DIRTY_MINOR_GC, false);
+            }
+        }
         // A collection moves the young heap. erts keeps HTOP, STOP, HEAP and HEND as the
         // process's own fields, so they are right the moment the collector returns; here the
         // ABI prefix is a copy, and every path that returns to native code after a collection
@@ -342,12 +361,12 @@ impl Process {
                 self.trace_gc(pid, "gc_minor_end", 0);
             }
         }
-        let cold = self.cold_mut();
-        cold.dirty_gc = Some(if major {
-            crate::proc_create::DirtyGc::Major
+        let flag = if major {
+            F_DIRTY_MAJOR_GC
         } else {
-            crate::proc_create::DirtyGc::Minor
-        });
+            F_DIRTY_MINOR_GC
+        };
+        self.heap.set_flag(flag, true);
         // erts_schedule_dirty_sys_execution publishes the work directly in p->state; schedule-out
         // will route the process from that bit to a dirty CPU scheduler.
         crate::natives::nif::schedule_dirty_sys_execution(self);
@@ -372,10 +391,10 @@ impl Process {
     // Port of erts/emulator/beam/erl_process.c:11196-11201 (erts_execute_dirty_system_task),
     // OTP-29.1.1: the roots are the `arity` registers the process was scheduled out with.
     pub(super) fn run_dirty_gc(&mut self) {
-        let Some(kind) = self.cold.as_mut().and_then(|cold| cold.dirty_gc.take()) else {
+        if !self.heap.has_flag(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC) {
             return;
-        };
-        if kind == crate::proc_create::DirtyGc::Major {
+        }
+        if self.heap.has_flag(F_DIRTY_MAJOR_GC) {
             // F_NEED_FULLSWEEP.
             self.heap.request_full_sweep();
         }

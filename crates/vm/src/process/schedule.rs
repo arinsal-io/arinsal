@@ -127,27 +127,15 @@ impl Task for Process {
                     let _ = ctx.running_sys_to_running();
                 }
             } else {
-                let state = super::executor_run::schedule_in_running_sys(process, ctx);
+                let execute = super::executor_run::schedule_in_running_sys(process, ctx);
                 let used = u32::try_from(reds.saturating_sub(process.heap.abi.fcalls)).unwrap_or(0);
                 *calls = used;
-                let sched_out = process.heap.abi.fcalls <= 0
-                    || state & arinsal_sched::psflg::DIRTY_WORK != 0
-                    || process
-                        .cold
-                        .as_ref()
-                        .is_some_and(|cold| cold.dirty_gc.is_some())
-                    || state & (arinsal_sched::psflg::ACTIVE | arinsal_sched::psflg::SUSPENDED)
-                        != arinsal_sched::psflg::ACTIVE
-                        && state & arinsal_sched::psflg::EXITING == 0;
-                if !sched_out {
-                    // Port of erts/emulator/beam/erl_process.c:10436-10440, OTP-29.1.1.
-                    let actual_reds = used.saturating_sub(esdp.virtual_reds());
-                    process.add_reds(u64::from(actual_reds));
-                } else {
-                    // `goto sched_out_proc`: the schedule-in work is the slice's outcome.
-                    process.finish_run(ctx, Ok(RunState::Yield));
+                if !execute {
                     return false;
                 }
+                // Port of erts/emulator/beam/erl_process.c:10436-10440, OTP-29.1.1.
+                let actual_reds = used.saturating_sub(esdp.virtual_reds());
+                process.add_reds(u64::from(actual_reds));
             }
             // Port of erts/emulator/beam/erl_process.c:10440-10470 (erts_schedule: `return p` to
             // process_main) and jit/x86/process_main.cpp:265-312 (`jmp c_p->i`), OTP-29.1.1: on

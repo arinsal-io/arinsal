@@ -19,20 +19,22 @@ pub(crate) struct HibernateCont {
 // OTP-29.1.1.
 #[inline]
 pub(super) fn collect_on_schedule_in(process: &mut Process) -> bool {
-    // ERTS_IS_GC_DESIRED is tested before anything about the saved registers is computed.
-    if !process.heap.gc_after_bif_desired() {
+    use arinsal_term::pflags::{F_DELAY_GC, F_DIRTY_MAJOR_GC, F_DIRTY_MINOR_GC, F_DISABLE_GC};
+    // A trapping BIF can leave dirty collection pending while it disables GC.
+    let heap = &process.heap;
+    if !heap.is_gc_desired_internal(heap.abi.htop, heap.abi.stop, 0)
+        || heap.has_flag(F_DELAY_GC | F_DISABLE_GC)
+    {
         return false;
     }
     let live = switched_out_live(process);
-    process.collect_bin_vheap_if_due(live);
+    let stats = process.collect_arg_reg(live, &mut [], 0);
+    crate::natives::sys::after_collection(process, stats.collections, stats.words_reclaimed);
+    process.charge_gc_stats(&stats);
     // `calls += cost; reds -= cost; if (reds <= 0) goto sched_out_proc;` and
     // `if (p->flags & (F_DIRTY_MAJOR_GC|F_DIRTY_MINOR_GC)) goto sched_out_proc;`: a delayed
     // collection leaves at once, before the process runs an instruction on this scheduler.
-    process.heap.abi.fcalls <= 0
-        || process
-            .cold
-            .as_ref()
-            .is_some_and(|cold| cold.dirty_gc.is_some())
+    process.heap.abi.fcalls <= 0 || process.heap.has_flag(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC)
 }
 
 // g_proc_sched
@@ -294,25 +296,5 @@ impl Process {
                 crate::trace_bp::adjust_memory_break(self, -delta);
             }
         }
-    }
-
-    /// Collect after a BIF left heap fragments larger than the free area or pushed the
-    /// virtual binary heap over its limit. Exactly `x[..live_x]` are roots; a BIF result
-    /// in X0 needs `live_x >= 1`.
-    // Port of erts/emulator/beam/erl_gc.h:132-139 (ERTS_IS_GC_DESIRED), OTP-29.1.1: the test
-    // is three compares inline, the collection itself is out of line.
-    #[inline(always)]
-    pub(crate) fn collect_bin_vheap_if_due(&mut self, live_x: usize) {
-        if self.heap.gc_after_bif_desired() {
-            self.collect_bin_vheap_now(live_x);
-        }
-    }
-
-    #[inline(never)]
-    fn collect_bin_vheap_now(&mut self, live_x: usize) {
-        let live_x = live_x.min(self.x.len());
-        let stats = self.collect_arg_reg(live_x, &mut [], 0);
-        crate::natives::sys::after_collection(self, stats.collections, stats.words_reclaimed);
-        self.charge_gc_stats(&stats);
     }
 }

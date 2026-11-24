@@ -7,9 +7,9 @@
 //!
 //! Soundness: a [`TimerPtr`] is only dereferenced while its timer is linked into a live wheel
 //! (or is that wheel's sentinel). A linked timer cannot move (it is `!Unpin` and is linked
-//! through `Pin`), cannot be dropped (its `Drop` aborts while linked) and cannot be linked into
-//! or cancelled through another wheel (`owner` names the wheel it is linked into). A wheel that
-//! is dropped first unlinks every timer it holds. All node fields are `Cell`s, so the wheel only
+//! through `Pin`) or be dropped (its `Drop` aborts while linked). The owning scheduler passes
+//! the same explicit wheel to every set, cancel, bump, and teardown operation. A wheel that is
+//! dropped first unlinks every timer it holds. All node fields are `Cell`s, so the wheel only
 //! ever forms shared references to a timer.
 
 use std::cell::Cell;
@@ -29,9 +29,6 @@ pub struct TWheelTimer {
     timeout: Cell<Option<TimeoutProc>>,
     arg: Cell<*mut ()>,
     slot: Cell<i32>,
-    /// Sentinel of the wheel the timer is linked into; null while inactive. Not in erts: the
-    /// C API trusts the caller to cancel through the right wheel, the safe Rust API checks it.
-    owner: Cell<*const TWheelTimer>,
     _pinned: PhantomPinned,
 }
 
@@ -45,7 +42,6 @@ impl TWheelTimer {
             timeout: Cell::new(None),
             arg: Cell::new(std::ptr::null_mut()),
             slot: Cell::new(SLOT_INACTIVE),
-            owner: Cell::new(std::ptr::null()),
             _pinned: PhantomPinned,
         }
     }
@@ -118,9 +114,6 @@ impl TimerPtr {
     pub(super) fn set_slot(self, slot: i32) {
         self.node().slot.set(slot);
     }
-    pub(super) fn owner(self) -> *const TWheelTimer {
-        self.node().owner.get()
-    }
     pub(super) fn set_callback(self, timeout: TimeoutProc, arg: *mut ()) {
         self.node().timeout.set(Some(timeout));
         self.node().arg.set(arg);
@@ -131,7 +124,6 @@ impl TimerPtr {
     pub(super) fn deactivate(self) -> (TimeoutProc, *mut ()) {
         let node = self.node();
         node.slot.set(SLOT_INACTIVE);
-        node.owner.set(std::ptr::null());
         (
             node.timeout.get().expect("active timer has a callback"),
             node.arg.get(),
@@ -144,20 +136,10 @@ impl TimerPtr {
         (node.timeout.get(), node.arg.get())
     }
 
-    /// Links the timer to the wheel whose sentinel is `owner`.
-    pub(super) fn set_owner(self, owner: TimerPtr) {
-        self.node().owner.set(owner.0.as_ptr());
-    }
-
     /// Unlinks the timer without touching any wheel (wheel teardown).
     pub(super) fn detach(self) {
         let node = self.node();
         node.slot.set(SLOT_INACTIVE);
-        node.owner.set(std::ptr::null());
-    }
-
-    pub(super) fn as_ptr(self) -> *const TWheelTimer {
-        self.0.as_ptr()
     }
 }
 

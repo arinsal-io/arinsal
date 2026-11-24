@@ -6,7 +6,8 @@ use similar_asserts::assert_eq;
 const MODULE: &str = "atomics_native_vm_diff";
 const SOURCE: &str = r#"
 -module(atomics_native_vm_diff).
--export([run/2, counters/1, overflow/0, concurrent/1, error_info/1]).
+-export([run/2, counters/1, overflow/0, concurrent/1, error_info/1,
+         counters_layout_wrap/0]).
 
 run(Signed, Ops) ->
     A = atomics:new(4, [{signed, Signed}]),
@@ -30,6 +31,14 @@ counters(Mode) ->
     {counters:get(C, 1), counters:get(C, 2), counters:info(C),
      capture(fun() -> counters:get(C, 0) end),
      capture(fun() -> counters:add(C, 1, 1.5) end)}.
+
+counters_layout_wrap() ->
+    C = counters:new(9, [write_concurrency]),
+    ok = counters:put(C, 1, 9223372036854775807),
+    ok = counters:add(C, 1, 1),
+    ok = counters:put(C, 2, -9223372036854775808),
+    ok = counters:add(C, 2, -1),
+    {counters:info(C), counters:get(C, 1), counters:get(C, 2)}.
 
 overflow() ->
     {capture(fun() -> erts_internal:atomics_new(1 bsl 64, 0) end),
@@ -216,6 +225,32 @@ fn counters_modes_values_errors_and_memory_match_otp() {
             vm_call(&beam, "counters", &args),
             reference_call(reference, "counters", &args),
             "mode={mode}"
+        );
+    }
+}
+
+#[test]
+fn counters_inline_rows_and_signed_wrap_match_scheduler_counts() {
+    let compiler = RefErl::start_with_erl_args(&["+S", "1:1"]).expect("OTP 29.1.1");
+    let beam = compiler
+        .compile_named(MODULE, SOURCE, &[])
+        .expect("compile counters fixture");
+    for schedulers in ["1:1", "2:2"] {
+        let flags = ["+S", schedulers];
+        let reference = RefErl::start_with_erl_args(&flags).expect("start OTP scheduler variant");
+        reference
+            .load(MODULE, &beam)
+            .expect("load counters fixture");
+        let expected = reference.call(MODULE, "counters_layout_wrap", &[]);
+        let actual = crate::common::peer_eval(
+            &flags,
+            &[&beam],
+            &format!("{MODULE}:counters_layout_wrap()"),
+        );
+        assert_eq!(
+            expected,
+            CallResult::Ok(actual),
+            "scheduler count={schedulers}"
         );
     }
 }

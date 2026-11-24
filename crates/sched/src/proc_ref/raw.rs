@@ -1,6 +1,7 @@
 use super::ProcRef;
 use super::TaskCell;
 use crate::Task;
+#[cfg(debug_assertions)]
 use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
@@ -159,6 +160,7 @@ pub(crate) struct ProcLockGuard<'a, C> {
 
 // Port of erts/emulator/beam/erl_lock_check.c (get_my_locked_locks, erts_lc_have_locks),
 // OTP-29.1.1. The records belong to the locking thread, including across a kept guard.
+#[cfg(debug_assertions)]
 thread_local! {
     static HELD_PROC_LOCKS: RefCell<Vec<*const ()>> = const { RefCell::new(Vec::new()) };
 }
@@ -183,6 +185,7 @@ impl<C> ProcLock<C> {
     pub(crate) fn try_lock(&self) -> Option<ProcLockGuard<'_, C>> {
         use parking_lot::lock_api::RawMutex as _;
         self.raw.try_lock().then(|| {
+            #[cfg(debug_assertions)]
             self.record_lock();
             self.guard()
         })
@@ -198,20 +201,24 @@ impl<C> ProcLock<C> {
     fn lock_raw(&self) {
         use parking_lot::lock_api::RawMutex as _;
         self.raw.lock();
+        #[cfg(debug_assertions)]
         self.record_lock();
     }
 
+    #[cfg(debug_assertions)]
     fn record_lock(&self) {
         HELD_PROC_LOCKS.with_borrow_mut(|held| held.push(std::ptr::from_ref(self).cast()));
     }
 
     /// Whether this thread holds the lock, as in `erts_proc_lc_my_proc_locks`.
+    #[cfg(debug_assertions)]
     pub(crate) fn is_owned(&self) -> bool {
         HELD_PROC_LOCKS.with_borrow(|held| held.contains(&std::ptr::from_ref(self).cast()))
     }
 
     fn unlock_raw(&self) {
         use parking_lot::lock_api::RawMutex as _;
+        #[cfg(debug_assertions)]
         HELD_PROC_LOCKS.with_borrow_mut(|held| {
             let index = held
                 .iter()
@@ -219,7 +226,7 @@ impl<C> ProcLock<C> {
                 .expect("process lock is held by this thread");
             held.remove(index);
         });
-        // SAFETY: this thread just removed its ownership record for the held mutex.
+        // SAFETY: the guard or safelock caller releases only a mutex held by this thread.
         unsafe { self.raw.unlock() };
     }
 
@@ -364,7 +371,7 @@ pub(crate) fn release_process<T: crate::Task>(data: *mut ()) {
     drop(unsafe { super::ProcRef::<T>::from_raw(data) });
 }
 
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 mod tests {
     use super::ProcLock;
     use similar_asserts::assert_eq;

@@ -1,4 +1,4 @@
-//! Atomics and write-concurrency counters of erl_bif_atomics.c and erl_bif_counters.c.
+//! Port of erts/emulator/beam/erl_bif_atomics.c and erl_bif_counters.c, OTP-29.1.1.
 //!
 //! The arrays live in the payload of their magic-reference binary, and each BIF is a
 //! `bif_table[].f` body called with `(c_p, reg, I)`.
@@ -8,7 +8,9 @@ use crate::natives::sys::schedulers_total;
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{MAGIC_BIN_DATA_OFFSET, MagicBin, Term, TermBuilder, atoms, global_atoms};
+use arinsal_term::{
+    MAGIC_BIN_DATA_OFFSET, MagicBin, MagicRef, Term, TermBuilder, atoms, global_atoms,
+};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 const ERTS_ATOMIC64_SIZE: usize = 8;
@@ -41,20 +43,11 @@ impl Drop for AtomicsArray {
     }
 }
 
-/// One 64-byte `CountersRef.u[i]` cache line.
+/// Fixed `CountersRef` header; `u[1]` and the remaining lines occupy the magic binary tail.
 // Port of erts/emulator/beam/erl_bif_counters.c (CountersRef), OTP-29.1.1.
-#[repr(C, align(64))]
-struct CounterCacheLine {
-    values: [AtomicI64; ATOMICS_PER_CACHE_LINE],
-}
-
-/// `CountersRef { UWord arity; union { erts_atomic64_t v[8]; byte cache_line[64]; } u[]; }`.
-// Port of erts/emulator/beam/erl_bif_counters.c (CountersRef), OTP-29.1.1.
+#[repr(C)]
 struct CountersArray {
-    lines: Vec<CounterCacheLine>,
-    len: usize,
-    slots: usize,
-    memory: usize,
+    arity: usize,
 }
 
 fn system_limit() -> VmError {
@@ -318,116 +311,191 @@ fn atomics_info(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
 }
 
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_new_1), OTP-29.1.1.
+fn counters_layout(arity: usize, slots: usize) -> Option<(usize, usize, usize)> {
+    let cache_lines = slots.checked_mul(arity.div_ceil(ATOMICS_PER_CACHE_LINE))?;
+    let cell_count = cache_lines.checked_mul(ATOMICS_PER_CACHE_LINE)?;
+    let trailing_bytes = cache_lines.checked_mul(ERTS_CACHE_LINE_SIZE)?;
+    let payload_size = std::mem::size_of::<CountersArray>().checked_add(trailing_bytes)?;
+    let orig_size = MAGIC_BIN_DATA_OFFSET.checked_add(payload_size)?;
+    Some((cell_count, trailing_bytes, orig_size))
+}
+
+// Port of erts/emulator/beam/erl_bif_counters.c (`ATOMICS_PER_COUNTER`), OTP-29.1.1.
+fn scheduler_slots(process: &Process) -> Result<usize, VmError> {
+    schedulers_total(process.runtime())
+        .checked_add(1)
+        .ok_or_else(system_limit)
+}
+
+mod raw {
+    use super::{
+        CountersArray, ERTS_ATOMIC64_SIZE, MAGIC_BIN_DATA_OFFSET, MagicBin, MagicRef, Term,
+    };
+    use std::sync::atomic::AtomicI64;
+
+    // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_new_1), OTP-29.1.1.
+    pub(super) fn initialize_counter_cells(owner: &MagicBin, cell_count: usize) {
+        let cells = owner
+            .trailing_ptr::<CountersArray>(std::mem::align_of::<AtomicI64>())
+            .expect("counter payload trailing cells");
+        for index in 0..cell_count {
+            // SAFETY: `counters_new` allocated exactly `cell_count` aligned trailing slots; this
+            // owner has not escaped or been cloned, so each zeroed slot is initialized once.
+            unsafe {
+                cells
+                    .cast::<AtomicI64>()
+                    .add(index)
+                    .write(AtomicI64::new(0));
+            }
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_bif_counters.c (`get_ref`, `get_ref_cnt`), OTP-29.1.1.
+    pub(super) fn with_counter_reference<R>(
+        reference: Term,
+        slots: usize,
+        visit: impl FnOnce(&CountersArray, &[AtomicI64]) -> R,
+    ) -> Option<R> {
+        // SAFETY: callers pass a live BIF argument, which roots its magic binary for this call.
+        let magic = unsafe { reference.magic_ref() }?;
+        let array = magic.downcast_ref::<CountersArray>()?;
+        let (cell_count, _, memory) = super::counters_layout(array.arity, slots)?;
+        with_counter_cells(magic, cell_count, memory, |cells| visit(array, cells))
+    }
+
+    fn with_counter_cells<R>(
+        magic: &MagicRef,
+        cell_count: usize,
+        memory: usize,
+        visit: impl FnOnce(&[AtomicI64]) -> R,
+    ) -> Option<R> {
+        let cells_bytes = cell_count.checked_mul(ERTS_ATOMIC64_SIZE)?;
+        let expected_memory = MAGIC_BIN_DATA_OFFSET
+            .checked_add(std::mem::size_of::<CountersArray>())?
+            .checked_add(cells_bytes)?;
+        if expected_memory != memory || magic.orig_size() != memory {
+            return None;
+        }
+        let cells = magic.trailing_ptr::<CountersArray>(std::mem::align_of::<AtomicI64>())?;
+        // SAFETY: the destructor identity, original size, and aligned trailing offset prove the
+        // allocation contains `cell_count` initialized AtomicI64 values, and `magic` keeps it
+        // alive until the callback returns.
+        Some(visit(unsafe {
+            std::slice::from_raw_parts(cells.cast::<AtomicI64>(), cell_count)
+        }))
+    }
+}
+
+// Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_new_1), OTP-29.1.1.
+fn new_counter_array(arity: usize, slots: usize) -> Result<MagicBin, VmError> {
+    let (cell_count, trailing_bytes, memory) =
+        counters_layout(arity, slots).ok_or_else(system_limit)?;
+    let owner = MagicBin::with_trailing_and_refn(
+        CountersArray { arity },
+        trailing_bytes,
+        std::mem::align_of::<AtomicI64>(),
+        memory,
+        arinsal_sched::unique::next_ref_words(),
+    );
+    raw::initialize_counter_cells(&owner, cell_count);
+    Ok(owner)
+}
+
+// Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_new_1), OTP-29.1.1.
 fn counters_new(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
     let count = array_size(x[0])?;
     if count == 0 {
         return Err(badarg());
     }
-    let slots = schedulers_total(process.runtime())
-        .checked_add(1)
-        .ok_or_else(system_limit)?;
+    let slots = scheduler_slots(process)?;
     if count > usize::MAX / (ERTS_ATOMIC64_SIZE * 2 * slots) {
         return Err(system_limit());
     }
-    let cache_lines = slots
-        .checked_mul(count.div_ceil(ATOMICS_PER_CACHE_LINE))
-        .ok_or_else(system_limit)?;
-    let payload_size = 8_usize
-        .checked_add(
-            cache_lines
-                .checked_mul(ERTS_CACHE_LINE_SIZE)
-                .ok_or_else(system_limit)?,
-        )
-        .ok_or_else(system_limit)?;
-    let mut lines = Vec::new();
-    lines
-        .try_reserve_exact(cache_lines)
-        .map_err(|_| system_limit())?;
-    lines.extend((0..cache_lines).map(|_| CounterCacheLine {
-        values: std::array::from_fn(|_| AtomicI64::new(0)),
-    }));
-    let array = CountersArray {
-        lines,
-        len: count,
-        slots,
-        memory: MAGIC_BIN_DATA_OFFSET + payload_size,
-    };
-    Ok(new_magic_ref(process, array, payload_size))
+    let owner = new_counter_array(count, slots)?;
+    let mut heap = ProcessHeapHandle(&mut process.heap);
+    Ok(TermBuilder::new(&mut heap).magic_ref(owner))
 }
 
-fn counter_cell(array: &CountersArray, index: usize, scheduler: usize) -> &AtomicI64 {
-    &array.lines[(index / ATOMICS_PER_CACHE_LINE) * array.slots + scheduler].values
-        [index % ATOMICS_PER_CACHE_LINE]
+fn counter_cell(cells: &[AtomicI64], index: usize, scheduler: usize, slots: usize) -> &AtomicI64 {
+    // Port of erts/emulator/beam/erl_bif_counters.c (get_ref_cnt), OTP-29.1.1.
+    let cache_line = (index / ATOMICS_PER_CACHE_LINE) * slots + scheduler;
+    &cells[cache_line * ATOMICS_PER_CACHE_LINE + index % ATOMICS_PER_CACHE_LINE]
 }
 
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_get_2), OTP-29.1.1.
 fn counters_get(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
     let (reference, index_term) = (x[0], x[1]);
-    reference
-        .with_magic_payload::<CountersArray, _>(|array| {
-            let index = unsigned_word(index_term)
-                .filter(|&index| index != 0 && index <= array.len)
-                .ok_or_else(badarg)?
-                - 1;
-            let mut sum = 0_i64;
-            for slot in 0..array.slots {
-                sum = sum.wrapping_add(counter_cell(array, index, slot).load(Ordering::Relaxed));
-            }
-            signed_term(process, sum)
-        })
-        .ok_or_else(badarg)?
+    let slots = scheduler_slots(process)?;
+    raw::with_counter_reference(reference, slots, |array, cells| {
+        let index = unsigned_word(index_term)
+            .filter(|&index| index != 0 && index <= array.arity)
+            .ok_or_else(badarg)?
+            - 1;
+        let mut sum = 0_i64;
+        for slot in 0..slots {
+            sum = sum.wrapping_add(counter_cell(cells, index, slot, slots).load(Ordering::Relaxed));
+        }
+        signed_term(process, sum)
+    })
+    .ok_or_else(badarg)?
 }
 
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_add_3), OTP-29.1.1.
-fn counters_add(_process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
+fn counters_add(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
     let (reference, index_term, increment_term) = (x[0], x[1], x[2]);
-    reference
-        .with_magic_payload::<CountersArray, _>(|array| {
-            let index = unsigned_word(index_term)
-                .filter(|&index| index != 0 && index <= array.len)
-                .ok_or_else(badarg)?
-                - 1;
-            let increment = arithmetic_value(increment_term).ok_or_else(badarg)?;
-            // Port of erts/emulator/beam/erl_bif_counters.c:149-152 (`esdp->no`).
-            let slot = arinsal_sched::current_normal_scheduler()
-                .map(|worker| worker + 1)
-                .unwrap_or(0);
-            let cell = counter_cell(array, index, slot);
-            let value = cell.load(Ordering::Relaxed).wrapping_add(increment);
-            cell.store(value, Ordering::Relaxed);
-            Ok(Term::atom(atoms::OK))
-        })
-        .ok_or_else(badarg)?
+    let slots = scheduler_slots(process)?;
+    raw::with_counter_reference(reference, slots, |array, cells| {
+        let index = unsigned_word(index_term)
+            .filter(|&index| index != 0 && index <= array.arity)
+            .ok_or_else(badarg)?
+            - 1;
+        let increment = arithmetic_value(increment_term).ok_or_else(badarg)?;
+        // Port of erts/emulator/beam/erl_bif_counters.c:149-152 (`esdp->no`).
+        let slot = arinsal_sched::current_normal_scheduler()
+            .map(|worker| worker + 1)
+            .unwrap_or(0);
+        let cell = counter_cell(cells, index, slot, slots);
+        let value = cell.load(Ordering::Relaxed).wrapping_add(increment);
+        cell.store(value, Ordering::Relaxed);
+        Ok(Term::atom(atoms::OK))
+    })
+    .ok_or_else(badarg)?
 }
 
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_put_3), OTP-29.1.1.
-fn counters_put(_process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
+fn counters_put(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
     let (reference, index_term, value_term) = (x[0], x[1], x[2]);
-    reference
-        .with_magic_payload::<CountersArray, _>(|array| {
-            let index = unsigned_word(index_term)
-                .filter(|&index| index != 0 && index <= array.len)
-                .ok_or_else(badarg)?
-                - 1;
-            let value = signed_value(value_term).ok_or_else(badarg)?;
-            let mut others = 0_i64;
-            for slot in 1..array.slots {
-                others =
-                    others.wrapping_add(counter_cell(array, index, slot).load(Ordering::Relaxed));
-            }
-            counter_cell(array, index, 0).store(value.wrapping_sub(others), Ordering::Relaxed);
-            Ok(Term::atom(atoms::OK))
-        })
-        .ok_or_else(badarg)?
+    let slots = scheduler_slots(process)?;
+    raw::with_counter_reference(reference, slots, |array, cells| {
+        let index = unsigned_word(index_term)
+            .filter(|&index| index != 0 && index <= array.arity)
+            .ok_or_else(badarg)?
+            - 1;
+        let value = signed_value(value_term).ok_or_else(badarg)?;
+        let mut others = 0_i64;
+        for slot in 1..slots {
+            others = others
+                .wrapping_add(counter_cell(cells, index, slot, slots).load(Ordering::Relaxed));
+        }
+        counter_cell(cells, index, 0, slots).store(value.wrapping_sub(others), Ordering::Relaxed);
+        Ok(Term::atom(atoms::OK))
+    })
+    .ok_or_else(badarg)?
 }
 
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_info_1), OTP-29.1.1.
 fn counters_info(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
     let reference = x[0];
+    let slots = scheduler_slots(process)?;
     reference
         .with_magic_payload::<CountersArray, _>(|array| {
-            let size = integer_term(process, array.len as u64)?;
-            let memory = integer_term(process, array.memory as u64)?;
+            let size = integer_term(process, array.arity as u64)?;
+            let memory = integer_term(
+                process,
+                counters_layout(array.arity, slots)
+                    .ok_or_else(system_limit)?
+                    .2 as u64,
+            )?;
             let mut heap = ProcessHeapHandle(&mut process.heap);
             arinsal_maps::from_list(
                 &[
@@ -530,6 +598,36 @@ mod tests {
         similar_asserts::assert_eq!(dropped.load(Ordering::SeqCst), 0);
         heap.collect(&mut [], &mut [], 0);
         similar_asserts::assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn counters_rows_share_the_magic_allocation_until_its_last_release() {
+        let (cell_count, _, memory) = counters_layout(9, 3).unwrap();
+        let owner = new_counter_array(9, 3).unwrap();
+        similar_asserts::assert_eq!(cell_count, 3 * 2 * ATOMICS_PER_CACHE_LINE);
+        similar_asserts::assert_eq!(
+            owner.orig_size(),
+            MAGIC_BIN_DATA_OFFSET + std::mem::size_of::<usize>() + 3 * 2 * ERTS_CACHE_LINE_SIZE
+        );
+        similar_asserts::assert_eq!(owner.orig_size(), memory);
+
+        let probe = owner.clone();
+        let mut heap = ProcessHeap::with_words(64);
+        let reference = TermBuilder::new(&mut heap).magic_ref(owner);
+        let sum = raw::with_counter_reference(reference, 3, |array, cells| {
+            similar_asserts::assert_eq!(array.arity, 9);
+            for slot in 0..3 {
+                counter_cell(cells, 8, slot, 3).store((slot + 1) as i64, Ordering::Relaxed);
+            }
+            (0..3)
+                .map(|slot| counter_cell(cells, 8, slot, 3).load(Ordering::Relaxed))
+                .sum::<i64>()
+        })
+        .unwrap();
+        similar_asserts::assert_eq!(sum, 6);
+        heap.collect(&mut [], &mut [], 0);
+        // The heap's reference is released by the sweep; only `probe` holds the block.
+        similar_asserts::assert_eq!(probe.refc(), 1);
     }
 }
 

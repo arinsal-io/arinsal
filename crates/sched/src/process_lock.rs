@@ -15,7 +15,6 @@ use crate::proc_ref::raw::ProcLockGuard;
 use crate::proc_ref::{ProcRef, TaskCell};
 use crate::sig_queue::SignalQueue;
 use crate::{ErtsSchedulerData, Event, Pid, ProcBtm, Process, RunCtx, Task};
-use std::any::Any;
 use std::sync::atomic::Ordering;
 
 /// `ErtsProcLocks`.
@@ -307,12 +306,14 @@ pub fn erts_pid2proc_opt<T: Task, R>(
     pid: Pid,
     pid_need_locks: ErtsProcLocks,
     flags: u32,
-    body: impl FnOnce(Option<&mut dyn Any>, &Process<T>, ErtsProcLocks) -> R,
+    body: impl FnOnce(Option<&mut T>, &Process<T>, ErtsProcLocks) -> R,
 ) -> Result<R, Pid2ProcError> {
     // `erts_proc_lc_might_unlock`: the caller must hold the locks safelock can release.
+    #[cfg(debug_assertions)]
     if c_p_have_locks & ERTS_PROC_LOCK_MAIN != 0 {
         assert!(c_p.cell.is_owned(), "c_p MAIN must be held by this thread");
     }
+    #[cfg(debug_assertions)]
     if c_p_have_locks & ERTS_PROC_LOCK_STATUS != 0 {
         assert!(
             c_p.status.is_owned(),
@@ -328,10 +329,7 @@ pub fn erts_pid2proc_opt<T: Task, R>(
         let need_locks = need_locks & !c_p_have_locks;
         let mut held = ProcLocksHeld::new(c_p);
         held.lock(need_locks);
-        let task = held
-            .main
-            .as_mut()
-            .map(|cell| cell.task_mut() as &mut dyn Any);
+        let task = held.main.as_mut().map(|cell| cell.task_mut());
         let result = body(task, c_p, c_p_have_locks | need_locks);
         held.unlock(need_locks);
         return Ok(result);
@@ -365,33 +363,26 @@ pub fn erts_pid2proc_opt<T: Task, R>(
         held.unlock(need_locks);
         return Err(Pid2ProcError::NoProcess);
     }
-    let task = held
-        .main
-        .as_mut()
-        .map(|cell| cell.task_mut() as &mut dyn Any);
+    let task = held.main.as_mut().map(|cell| cell.task_mut());
     let result = body(task, &proc, need_locks);
     held.unlock(need_locks);
     Ok(result)
 }
 
 impl<T: Task> RunCtx<'_, T> {
-    /// Look up a process and lend a context for the existing callers of `RunCtx`.
+    /// Look up a process with the caller's `c_p` lock mask and lend its context.
     pub fn erts_pid2proc_opt<R>(
         &mut self,
+        c_p_have_locks: ErtsProcLocks,
         pid: Pid,
         pid_need_locks: ErtsProcLocks,
         flags: u32,
-        body: impl FnOnce(Option<&mut dyn Any>, &mut RunCtx<'_, T>) -> R,
+        body: impl FnOnce(Option<&mut T>, &mut RunCtx<'_, T>) -> R,
     ) -> Result<R, Pid2ProcError> {
-        let have = if self.proc.cell.is_owned() {
-            ERTS_PROC_LOCK_MAIN
-        } else {
-            0
-        };
         erts_pid2proc_opt(
             self.esdp,
             self.proc,
-            have,
+            c_p_have_locks,
             pid,
             pid_need_locks,
             flags,
@@ -452,8 +443,9 @@ impl<T: Task> Process<T> {
         &self,
         ix: usize,
     ) -> Option<&std::sync::atomic::AtomicPtr<crate::erl_process_psd::ErtsPSD>> {
-        let required = crate::erl_process_psd::erts_psd_required_locks(ix);
-        if cfg!(debug_assertions) {
+        #[cfg(debug_assertions)]
+        {
+            let required = crate::erl_process_psd::erts_psd_required_locks(ix);
             let mut held = 0;
             if self.cell.is_owned() {
                 held |= ERTS_PROC_LOCK_MAIN;
@@ -466,6 +458,8 @@ impl<T: Task> Process<T> {
                 "PSD slot {ix} needs locks {required:?}, held {held:#x}"
             );
         }
+        #[cfg(not(debug_assertions))]
+        let _ = ix;
         crate::proc_ref::raw::psd(self)
     }
 
@@ -482,6 +476,7 @@ impl<T: Task> Process<T> {
     // Port of erts/emulator/beam/bif.c:2173-2197 (process_flag_2, am_sensitive) and
     // erl_trace.c:3792 (erts_sum_all_trace_flags), OTP-29.1.1.
     pub fn erts_set_sensitive(&self, on: bool, sensitive: u32) {
+        #[cfg(debug_assertions)]
         assert!(self.cell.is_owned(), "written under the main lock");
         let refs = self.tracee.lock();
         let flags = if on {
@@ -503,6 +498,7 @@ impl<T: Task> Process<T> {
         sensitive: u32,
         change: impl FnOnce(&mut crate::ErtsTracerRefs<T::Message>) -> R,
     ) -> R {
+        #[cfg(debug_assertions)]
         assert!(self.cell.is_owned(), "written under the main lock");
         change_tracee(&self.shared, sensitive, change)
     }
@@ -630,7 +626,7 @@ mod tests {
                             |task, target, locks| {
                                 assert_eq!(locks, ERTS_PROC_LOCKS_ALL);
                                 assert_eq!(target.pid(), *holder);
-                                assert!(task.is_some_and(|task| task.is::<Probe>()));
+                                assert!(task.is_some());
                                 seen_done = shared.holder_done.load(Ordering::SeqCst);
                                 target.erts_change_tracee(1 << 3, |refs| {
                                     refs.push(crate::ErtsTracerRef {
