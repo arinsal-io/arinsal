@@ -2,7 +2,7 @@ use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_ets::raw::ProcessFixations;
 use arinsal_ets::{Protection, Registry, TableOptions, TableType, WriteConcurrency};
-use arinsal_term::{Term, TermBuilder, VecHeap, global_atoms, to_owned};
+use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, global_atoms, to_owned};
 use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 use std::thread;
@@ -97,6 +97,72 @@ fn bag_semantics_vs_erl() {
         registry.get_mut(&tid).unwrap().insert(&[item]).unwrap();
     }
     assert_eq!(lookup_values(&registry, tid.clone(), 1), expected);
+}
+
+#[test]
+fn compressed_lookup_list_matches_otp() {
+    let Some(erl) = reference() else { return };
+    for (name, table_type) in [
+        ("set", TableType::Set),
+        ("bag", TableType::Bag),
+        ("duplicate_bag", TableType::DuplicateBag),
+        ("ordered_set", TableType::OrderedSet),
+    ] {
+        let expected = erl.call(
+            "ets_hash_port_fixture",
+            "compressed_lookup",
+            &[OwnedTerm::atom(name)],
+        );
+        let mut table_options = options(table_type, WriteConcurrency::Disabled);
+        table_options.compressed = true;
+        table_options.keypos = 2;
+        let mut registry = Registry::new();
+        let tid = registry.create(table_options).unwrap();
+        for (payload, value) in [
+            (compressed_payload(1), 10),
+            (compressed_payload(2), 11),
+            (compressed_payload(1), 10),
+        ] {
+            let object = OwnedTerm::Tuple(vec![
+                payload,
+                OwnedTerm::atom("lookup_key"),
+                OwnedTerm::Int(value),
+            ]);
+            let mut input = VecHeap::new();
+            let object = from_owned(&object, &mut input).unwrap();
+            registry.get_mut(&tid).unwrap().insert(&[object]).unwrap();
+        }
+        let mut output = VecHeap::new();
+        let actual = to_owned(
+            registry
+                .get(&tid)
+                .unwrap()
+                .lookup_list(
+                    Term::atom(global_atoms().intern("lookup_key").unwrap()),
+                    &mut output,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(expected, CallResult::Ok(actual), "compressed {name}");
+    }
+}
+
+fn compressed_payload(value: i64) -> OwnedTerm {
+    OwnedTerm::Tuple(vec![
+        OwnedTerm::atom("payload"),
+        OwnedTerm::List {
+            elems: (1..=40).map(OwnedTerm::Int).collect(),
+            tail: Box::new(OwnedTerm::Nil),
+        },
+        OwnedTerm::Map(vec![(
+            OwnedTerm::atom("nested"),
+            OwnedTerm::Tuple(vec![
+                OwnedTerm::Int(value),
+                OwnedTerm::Binary((value as u16).to_be_bytes().to_vec()),
+            ]),
+        )]),
+    ])
 }
 
 #[test]

@@ -1,4 +1,5 @@
 //! VM-independent ETS storage. The VM owns access checks and process lifecycle.
+// Port of erts/emulator/beam/erl_db.c, OTP-29.1.1.
 #[cfg(test)]
 use arinsal_term_test_symbols as _;
 
@@ -30,6 +31,7 @@ pub use hash_select::{
     SelectModify,
 };
 pub mod raw;
+pub use raw::NamedTableIndex;
 pub mod rwmtx;
 mod tree;
 mod tree_select;
@@ -44,9 +46,9 @@ pub use tree_select::{
 
 use arinsal_arith::{ArithError, big};
 use arinsal_term::{
-    Atom, BinaryOwner, ExternalBinary, HeapAlloc, Identity, MagicBin, MagicWeak, Node as TermNode,
-    Term, TermBuilder, TermError, TermKind, VecHeap, binary_owner, cmp, copy_term, exact_eq,
-    global_atoms, term_sequence,
+    Atom, BinaryOwner, ExternalBinary, HeapAlloc, HeapReservation, Identity, MagicBin,
+    Node as TermNode, Term, TermBuilder, TermError, TermKind, VecHeap, binary_owner, cmp,
+    copy_term, exact_eq, global_atoms, term_sequence,
 };
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
@@ -99,6 +101,15 @@ impl Tid {
         let magic = term.magic_bin()?;
         magic.downcast_ref::<TableReference>()?;
         Some(Self(SharedTable::from_magic(magic)))
+    }
+
+    /// Use a table referenced by this live tid without retaining its magic binary.
+    // Port of erts/emulator/beam/erl_db.c (tid2tab, btid2tab), OTP-29.1.1.
+    pub fn with_term_table<R>(term: Term, use_table: impl FnOnce(&TableLock) -> R) -> Option<R> {
+        term.with_magic_payload::<TableReference, _>(|reference| {
+            reference.table.read().map(use_table)
+        })
+        .flatten()
     }
 
     /// Whether a magic reference has the table tid destructor, including after deletion.
@@ -1537,34 +1548,67 @@ impl StoredTerm {
         let tuple = term_sequence(self.term()).ok_or(EtsError::BadArg)?;
         let mut elements = Vec::with_capacity(tuple.len());
         for (index, element) in tuple.into_iter().enumerate() {
-            if let Some(bytes) = self
-                .compressed_elements()
+            elements.push(self.copy_compressed_element(index, element, dst)?);
+        }
+        Ok(TermBuilder::new(dst).tuple(&elements)?)
+    }
+
+    fn copy_compressed_element<H: HeapAlloc>(
+        &self,
+        index: usize,
+        element: Term,
+        dst: &mut H,
+    ) -> Result<Term, EtsError> {
+        if let Some(bytes) = self
+            .compressed_elements()
+            .get(index)
+            .and_then(Option::as_ref)
+        {
+            if let Some(owner) = self
+                .compressed_magic_refs()
                 .get(index)
                 .and_then(Option::as_ref)
             {
-                if let Some(owner) = self
-                    .compressed_magic_refs()
-                    .get(index)
-                    .and_then(Option::as_ref)
-                {
-                    elements.push(TermBuilder::new(dst).magic_ref(owner.clone()));
-                    continue;
-                }
-                if ets_fast_supported(bytes) {
-                    elements.push(decode_ets_fast(bytes, dst)?);
-                    continue;
-                }
-                let mut ext = Vec::with_capacity(bytes.len() + 1);
-                ext.push(131);
-                ext.extend_from_slice(bytes);
-                let ext = ets_external_atoms(&ext, false)?;
-                let owned = arinsal_etf::decode(&ext).map_err(|_| EtsError::BadArg)?;
-                elements.push(arinsal_term::from_owned(&owned, dst)?);
-            } else {
-                elements.push(copy_term(element, dst)?);
+                return Ok(TermBuilder::new(dst).magic_ref(owner.clone()));
             }
+            if ets_fast_supported(bytes) {
+                return decode_ets_fast(bytes, dst);
+            }
+            let mut ext = Vec::with_capacity(bytes.len() + 1);
+            ext.push(131);
+            ext.extend_from_slice(bytes);
+            let ext = ets_external_atoms(&ext, false)?;
+            let owned = arinsal_etf::decode(&ext).map_err(|_| EtsError::BadArg)?;
+            return Ok(arinsal_term::from_owned(&owned, dst)?);
         }
-        Ok(TermBuilder::new(dst).tuple(&elements)?)
+        Ok(copy_term(element, dst)?)
+    }
+
+    /// Copy a lookup row with the key-first element order used by `db_copy_from_comp`.
+    // Port of erts/emulator/beam/erl_db_util.c (`db_copy_from_comp`), OTP-29.1.1.
+    fn copy_out_for_lookup<H: HeapAlloc>(
+        &self,
+        keypos: usize,
+        dst: &mut H,
+    ) -> Result<Term, EtsError> {
+        if self.compressed().is_some() {
+            let tuple = term_sequence(self.term()).ok_or(EtsError::BadArg)?;
+            return TermBuilder::new(dst).tuple_from_fn_key_first(
+                tuple.len(),
+                keypos,
+                |index, dst| self.copy_compressed_element(index, tuple[index], dst),
+            );
+        }
+        if self.shallow() {
+            // Port of the uncompressed branch of `db_copy_object_from_ets` in
+            // erts/emulator/beam/erl_db_util.h:425, OTP-29.1.1.
+            return Ok(arinsal_term::copy_shallow(self.term(), self.words(), dst)?);
+        }
+        Ok(arinsal_term::copy_struct(
+            self.term(),
+            dst,
+            self.term_size_words(),
+        )?)
     }
 
     /// Copy one compressed ETS object directly into its contiguous temporary `DbTerm` words.
@@ -1577,46 +1621,17 @@ impl StoredTerm {
     ) -> Result<Term, EtsError> {
         let tuple = term_sequence(self.term()).ok_or(EtsError::BadArg)?;
         dst.tuple_from_fn(tuple.len(), keypos, |index, dst| {
-            let element = tuple[index];
-            let copied = if let Some(bytes) = self
-                .compressed_elements()
-                .get(index)
-                .and_then(Option::as_ref)
-            {
-                if let Some(owner) = self
-                    .compressed_magic_refs()
-                    .get(index)
-                    .and_then(Option::as_ref)
-                {
-                    TermBuilder::new(dst).magic_ref(owner.clone())
-                } else if ets_fast_supported(bytes) {
-                    decode_ets_fast(bytes, dst)?
-                } else {
-                    let mut ext = Vec::with_capacity(bytes.len() + 1);
-                    ext.push(131);
-                    ext.extend_from_slice(bytes);
-                    let ext = ets_external_atoms(&ext, false)?;
-                    let owned = arinsal_etf::decode(&ext).map_err(|_| EtsError::BadArg)?;
-                    arinsal_term::from_owned(&owned, dst)?
-                }
-            } else {
-                copy_term(element, dst)?
-            };
-            Ok(copied)
+            self.copy_compressed_element(index, tuple[index], dst)
         })
     }
 
-    /// Copy this shallow DbTerm and its one result-list cell in the same reservation.
-    // Port of erts/emulator/beam/erl_db_hash.c (db_get_hash/build_term_list) and
-    // erl_db_util.h (db_copy_object_from_ets), OTP-29.1.1.
-    fn copy_cons<H: HeapAlloc>(&self, dst: &mut H) -> Result<Term, EtsError> {
-        if self.shallow() && !self.compressed_elements().iter().any(Option::is_some) {
-            let mut heap = ObjectAndListHeap::new(dst, self.words().len());
-            let copied = self.copy_out(&mut heap)?;
-            return Ok(TermBuilder::new(&mut heap).cons(copied, Term::NIL));
-        }
-        let copied = self.copy_out(dst)?;
-        Ok(TermBuilder::new(dst).cons(copied, Term::NIL))
+    /// Copy this DbTerm and its result-list cell from one `HAlloc` reservation.
+    // Port of erts/emulator/beam/erl_db_hash.c (`build_term_list`) and
+    // erl_db_util.h (`db_copy_object_from_ets`), OTP-29.1.1.
+    fn copy_cons<H: HeapAlloc>(&self, keypos: usize, dst: &mut H) -> Result<Term, EtsError> {
+        let mut heap = HeapReservation::new(dst, self.alloc_words() + 2);
+        let copied = self.copy_out_for_lookup(keypos, &mut heap)?;
+        Ok(TermBuilder::new(&mut heap).cons(copied, Term::NIL))
     }
 
     fn accounted_words(
@@ -1703,159 +1718,6 @@ impl StoredTerm {
                 block: self.shallow().then(|| self.words()),
             }),
         )
-    }
-}
-
-/// One reservation for a shallow ETS object followed by its lookup result cell.
-struct ObjectAndListHeap<'a, H> {
-    dst: &'a mut H,
-    copy_words: usize,
-    used: usize,
-    block: Option<*mut u64>,
-}
-
-impl<'a, H> ObjectAndListHeap<'a, H> {
-    fn new(dst: &'a mut H, copy_words: usize) -> Self {
-        Self {
-            dst,
-            copy_words,
-            used: 0,
-            block: None,
-        }
-    }
-}
-
-impl<H: HeapAlloc> HeapAlloc for ObjectAndListHeap<'_, H> {
-    fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
-        if let Some(block) = self.block {
-            let end = self.used + words;
-            if end <= self.copy_words + 2 {
-                let start = self.used;
-                self.used = end;
-                return block.wrapping_add(start);
-            }
-            return self.dst.alloc_halloc(words);
-        }
-        if words != self.copy_words {
-            return self.dst.alloc_halloc(words);
-        }
-        let total = self
-            .copy_words
-            .checked_add(2)
-            .expect("validated ETS object size");
-        let block = self.dst.alloc_halloc(total);
-        self.used = words;
-        self.block = Some(block);
-        block
-    }
-
-    fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
-        if let Some(block) = self.block {
-            let end = self.used + words;
-            if end <= self.copy_words + 2 {
-                let start = self.used;
-                self.used = end;
-                return block.wrapping_add(start);
-            }
-            return self.dst.alloc_halloc_with_extra(words, extra);
-        }
-        if words != self.copy_words {
-            return self.dst.alloc_halloc_with_extra(words, extra);
-        }
-        let total = self
-            .copy_words
-            .checked_add(2)
-            .expect("validated ETS object size");
-        let block = self.dst.alloc_halloc_with_extra(total, extra);
-        self.used = words;
-        self.block = Some(block);
-        block
-    }
-
-    fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        if let Some(block) = self.block {
-            let end = self.used.checked_add(words)?;
-            if end > self.copy_words + 2 {
-                return None;
-            }
-            let start = self.used;
-            self.used = end;
-            return Some(block.wrapping_add(start));
-        }
-        if words != self.copy_words {
-            return None;
-        }
-        let total = self.copy_words.checked_add(2)?;
-        let block = self.dst.alloc(total)?;
-        self.used = words;
-        self.block = Some(block);
-        Some(block)
-    }
-
-    fn retain_binary(&mut self, binary: Arc<arinsal_term::RefcBinary>) {
-        self.dst.retain_binary(binary);
-    }
-
-    fn link_node(&mut self, thing: *mut u64, node: TermNode) {
-        self.dst.link_node(thing, node);
-    }
-
-    fn link_bin_ref(
-        &mut self,
-        bin_ref: *mut u64,
-        writable: bool,
-        overhead_words: u64,
-        owner: Option<arinsal_term::OwnedBinaryRef>,
-    ) {
-        self.dst
-            .link_bin_ref(bin_ref, writable, overhead_words, owner)
-    }
-
-    fn add_bin_vheap(&mut self, words: u64) {
-        self.dst.add_bin_vheap(words);
-    }
-
-    fn retain_writable_binary(&mut self, binary: Arc<arinsal_term::WritableBinary>) {
-        self.dst.retain_writable_binary(binary)
-    }
-
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        binary: Arc<arinsal_term::WritableBinary>,
-        apparent_size_bits: usize,
-    ) {
-        self.dst
-            .retain_writable_binary_with_apparent_size(binary, apparent_size_bits)
-    }
-
-    fn supports_writable_binary(&self) -> bool {
-        self.dst.supports_writable_binary()
-    }
-
-    fn update_writable_binary_overhead(
-        &mut self,
-        source: Term,
-        old_size_bits: usize,
-        new_size_bits: usize,
-    ) {
-        self.dst
-            .update_writable_binary_overhead(source, old_size_bits, new_size_bits)
-    }
-
-    fn link_external_binary(&mut self, bin_ref: *mut u64, binary: Arc<ExternalBinary>) {
-        self.dst.link_external_binary(bin_ref, binary)
-    }
-
-    fn supports_external_binary(&self) -> bool {
-        self.dst.supports_external_binary()
-    }
-
-    fn link_magic_ref(&mut self, thing: *mut u64, owner: MagicBin) {
-        self.dst.link_magic_ref(thing, owner)
-    }
-
-    fn supports_magic(&self) -> bool {
-        self.dst.supports_magic()
     }
 }
 
@@ -2637,7 +2499,9 @@ impl StoredObject {
 /// One ETS table, with table-owned object heaps.
 pub struct Table {
     /// The magic reference of this table (`tb->common.btid`), set once the table is registered.
-    btid: std::sync::OnceLock<MagicWeak>,
+    btid: std::sync::OnceLock<raw::TableBtid>,
+    /// `DbTableCommon.status & DB_DELETE`, protected by the table lock.
+    delete: bool,
     /// Creation options and owner metadata.
     pub options: TableOptions,
     storage: Storage,
@@ -2695,11 +2559,7 @@ impl Table {
     /// `make_tid` builds from `tb->common.btid`.
     // Port of erts/emulator/beam/erl_db.c (make_tid), OTP-29.1.1.
     pub fn tid_term<H: HeapAlloc>(&self, dst: &mut H) -> Result<Term, EtsError> {
-        let owner = self
-            .btid
-            .get()
-            .and_then(MagicWeak::upgrade)
-            .ok_or(EtsError::NoTable)?;
+        let owner = self.btid.get().ok_or(EtsError::NoTable)?.retain();
         Ok(TermBuilder::new(dst).magic_ref(owner))
     }
 
@@ -2707,23 +2567,15 @@ impl Table {
         Tid::from_magic(
             self.btid
                 .get()
-                .and_then(MagicWeak::upgrade)
-                .expect("a live ETS table has a magic binary"),
+                .expect("a live ETS table has a magic binary")
+                .retain(),
         )
     }
 
-    /// Whether `tid_clear` has nulled this table's reference indirection.
-    // Port of erts/emulator/beam/erl_db.c (`btid2tab`, `tid_clear`), OTP-29.1.1.
+    /// Whether `ets_delete_1` has set `DB_DELETE` for this table.
+    // Port of erts/emulator/beam/erl_db.c (`db_get_table_aux`, `handle_lacking_permission`), OTP-29.1.1.
     pub fn is_detached(&self) -> bool {
-        self.btid
-            .get()
-            .and_then(MagicWeak::upgrade)
-            .and_then(|magic| {
-                magic
-                    .downcast_ref::<TableReference>()
-                    .map(|reference| !reference.table.is_null())
-            })
-            != Some(true)
+        self.delete || self.btid.get().is_none()
     }
 
     fn new(mut options: TableOptions) -> Result<Self, EtsError> {
@@ -2757,6 +2609,7 @@ impl Table {
         }
         Ok(Self {
             btid: std::sync::OnceLock::new(),
+            delete: false,
             options,
             storage,
             fixed: std::sync::atomic::AtomicUsize::new(0),
@@ -3946,13 +3799,10 @@ impl Table {
     ) -> Result<Term, EtsError> {
         match &self.storage {
             Storage::Ordered(root) => Ok(match Node::get(root, key, self.options.keypos) {
-                Some(object) => object.copy_cons(dst)?,
+                Some(object) => object.copy_cons(self.options.keypos, dst)?,
                 None => Term::NIL,
             }),
-            Storage::CATree(_) => Ok(match self.lookup_one_at(key, group, dst)? {
-                Some(object) => TermBuilder::new(dst).cons(object, Term::NIL),
-                None => Term::NIL,
-            }),
+            Storage::CATree(tree) => tree.lookup_list_at(key, group, dst),
             Storage::Hash(storage) => {
                 let hash = ets_hash(key);
                 if self.options.table_type == TableType::Set {
@@ -3961,18 +3811,28 @@ impl Table {
                             object.prefix.hvalue() == (hash >> 1)
                                 && exact_eq(object.key(self.options.keypos), key)
                         }) {
-                        Some(object) => object.copy_cons(dst),
+                        Some(object) => object.copy_cons(self.options.keypos, dst),
                         None => Ok(Term::NIL),
                     });
                 }
                 storage.with_objects_hash_at(hash, group, |objects| {
+                    let sizing = objects;
+                    let size = sizing
+                        .filter(|object| {
+                            object.prefix.hvalue() == (hash >> 1)
+                                && exact_eq(object.key(self.options.keypos), key)
+                        })
+                        .map(|object| object.alloc_words() + 2)
+                        .sum();
+                    let mut heap = HeapReservation::new(dst, size);
                     let mut list = Term::NIL;
                     for object in objects {
                         if object.prefix.hvalue() == (hash >> 1)
                             && exact_eq(object.key(self.options.keypos), key)
                         {
-                            let copied = object.copy_out(dst)?;
-                            list = TermBuilder::new(dst).cons(copied, list);
+                            let copied =
+                                object.copy_out_for_lookup(self.options.keypos, &mut heap)?;
+                            list = TermBuilder::new(&mut heap).cons(copied, list);
                         }
                     }
                     Ok(list)
@@ -4634,7 +4494,7 @@ impl Table {
             state.monotonic_time = Some(StoredTerm::copy(monotonic_time)?);
         }
         let table = self.btid.get().ok_or(EtsError::NoTable)?;
-        if state.fixing_procs.fix(pid, table, process) {
+        if state.fixing_procs.fix(pid, *table, process) {
             self.counters().add(MEM_COUNTER_ID, FIXATION_SIZE_WORDS);
         }
         self.fixed.fetch_add(1, AtomicOrdering::AcqRel);
@@ -5962,9 +5822,10 @@ impl Garbage {
 /// Registry for named and unnamed tables.
 pub struct Registry {
     /// Head of the scheduler's circular `u.ets_tables.clist`; each table holds its own live ref.
-    all_first: Option<MagicWeak>,
+    all_first: Option<raw::TableBtid>,
     table_count: usize,
     named_tables: Arc<NamedTableIndex>,
+    schedule_name_cleanup: raw::ScheduleCleanup,
 }
 
 /// `sizeof(pthread_mutex_t)` in words. erts' `ethr_mutex` wraps a pthread mutex, and the
@@ -5985,130 +5846,6 @@ const MUTEX_SHRINK: usize = 8 - PTHREAD_MUTEX_WORDS;
 const TABLE_HEADER_SHRINK: usize = 2 * MUTEX_SHRINK;
 /// A CA tree base node (erl_db_catree.h) adds one more: its `erts_rwmtx_t lock`.
 const CATREE_BASE_SHRINK: usize = MUTEX_SHRINK;
-const META_NAME_TAB_BUCKET_COUNT: usize = 8192;
-const META_NAME_TAB_LOCK_COUNT: usize = 256;
-
-// Port of erts/emulator/beam/erl_db.c (alloc_meta_name_tab_entries): overflow capacity is
-// at least eight entries and otherwise the next power of two covering the requested size.
-fn meta_name_tab_capacity(size: usize) -> usize {
-    size.next_power_of_two().max(8)
-}
-
-#[derive(Clone)]
-struct NamedTableEntry {
-    name: Atom,
-    table: SharedTable,
-}
-
-struct NamedTableEntries {
-    // Port of erts/emulator/beam/erl_db.c (meta_name_tab_bucket), OTP-29.1.1: one
-    // entry stays inline in the bucket snapshot; only collisions allocate overflow storage.
-    data: smallvec::SmallVec<[NamedTableEntry; 1]>,
-}
-
-/// Lock-free read index for named tables, matching OTP's `meta_name_tab` buckets.
-pub struct NamedTableIndex {
-    mask: usize,
-    buckets: Box<[arc_swap::ArcSwap<NamedTableEntries>]>,
-    empty: Arc<NamedTableEntries>,
-    locks: [parking_lot::Mutex<()>; META_NAME_TAB_LOCK_COUNT],
-}
-
-impl NamedTableIndex {
-    /// Create an empty erts-sized name index.
-    pub fn new() -> Self {
-        let empty = Arc::new(NamedTableEntries {
-            data: smallvec::SmallVec::new(),
-        });
-        Self {
-            mask: META_NAME_TAB_BUCKET_COUNT - 1,
-            buckets: (0..META_NAME_TAB_BUCKET_COUNT)
-                .map(|_| arc_swap::ArcSwap::from(Arc::clone(&empty)))
-                .collect(),
-            empty,
-            locks: std::array::from_fn(|_| parking_lot::Mutex::new(())),
-        }
-    }
-
-    /// Resolve an atom without acquiring the ETS registry lock or allocating.
-    // Port of erts/emulator/beam/erl_db.c (db_get_table_aux), OTP-29.1.1.
-    // Readers scan the atom-hashed immutable bucket snapshot.
-    pub fn lookup(&self, name: Atom) -> Option<SharedTable> {
-        let bucket = name.0 as usize & self.mask;
-        let entries = self.buckets[bucket].load();
-        entries
-            .data
-            .iter()
-            .find(|entry| entry.name == name)
-            .map(|entry| entry.table.clone())
-    }
-
-    /// Resolve a table pointer in an atom-hashed name snapshot.
-    // Port of erts/emulator/beam/erl_db.c (meta_name_tab_bucket, db_get_table_aux), OTP-29.1.1.
-    pub fn with_table<R>(
-        &self,
-        name: Atom,
-        use_table: impl FnOnce(&SharedTable, &TableLock) -> R,
-    ) -> Option<R> {
-        let bucket = name.0 as usize & self.mask;
-        let entries = self.buckets[bucket].load();
-        let entry = entries.data.iter().find(|entry| entry.name == name)?;
-        let table = entry.table.table_ref()?;
-        Some(use_table(&entry.table, table))
-    }
-
-    fn insert(&self, name: Atom, table: SharedTable) -> bool {
-        // Port of erts/emulator/beam/erl_db.c (insert_named_tab), OTP-29.1.1.
-        let bucket_index = name.0 as usize & self.mask;
-        let _lock = self.locks[bucket_index % META_NAME_TAB_LOCK_COUNT].lock();
-        let current = self.buckets[bucket_index].load_full();
-        if current.data.iter().any(|entry| entry.name == name) {
-            return false;
-        }
-
-        let size = current.data.len() + 1;
-        let mut data = if size == 1 {
-            smallvec::SmallVec::new()
-        } else {
-            smallvec::SmallVec::with_capacity(meta_name_tab_capacity(size))
-        };
-        data.extend(current.data.iter().cloned());
-        data.push(NamedTableEntry { name, table });
-        self.buckets[bucket_index].store(Arc::new(NamedTableEntries { data }));
-        true
-    }
-
-    fn remove(&self, name: Atom) -> bool {
-        // Port of erts/emulator/beam/erl_db.c (remove_named_tab), OTP-29.1.1.
-        let bucket_index = name.0 as usize & self.mask;
-        let _lock = self.locks[bucket_index % META_NAME_TAB_LOCK_COUNT].lock();
-        let current = self.buckets[bucket_index].load_full();
-        let Some(index) = current.data.iter().position(|entry| entry.name == name) else {
-            return false;
-        };
-
-        let size = current.data.len() - 1;
-        if size == 0 {
-            self.buckets[bucket_index].store(Arc::clone(&self.empty));
-        } else {
-            let mut data = if size == 1 {
-                smallvec::SmallVec::new()
-            } else {
-                smallvec::SmallVec::with_capacity(meta_name_tab_capacity(size))
-            };
-            data.extend(current.data[..index].iter().cloned());
-            data.extend(current.data[index + 1..].iter().cloned());
-            self.buckets[bucket_index].store(Arc::new(NamedTableEntries { data }));
-        }
-        true
-    }
-}
-
-impl Default for NamedTableIndex {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 /// A table identity backed by its nullable magic-binary table pointer.
 ///
@@ -6174,7 +5911,7 @@ impl SharedTable {
                 size,
             ),
         };
-        let _ = table.btid.set(MagicBin::downgrade(&magic));
+        let _ = table.btid.set(raw::TableBtid::new(&magic));
         let table = Arc::new(TableLock::new(table, frequent_read, magic.clone()));
         magic
             .downcast_ref::<TableReference>()
@@ -6322,15 +6059,23 @@ impl Drop for TableLock {
 impl Registry {
     /// Start an empty registry.
     pub fn new() -> Self {
-        Self::new_with_named_index(Arc::new(NamedTableIndex::new()))
+        Self::init_db(raw::cleanup_without_schedulers)
     }
 
-    /// Start an empty registry using a name index shared with the VM runtime.
-    pub fn new_with_named_index(named_tables: Arc<NamedTableIndex>) -> Self {
+    /// Start an empty registry and publish its name index to the normal schedulers.
+    pub fn new_with_named_index<T: arinsal_sched::Task>() -> (Self, Arc<NamedTableIndex>) {
+        let registry =
+            Self::init_db(arinsal_sched::erts_schedule_thr_prgr_later_cleanup_op_current::<T>);
+        let index = Arc::clone(&registry.named_tables);
+        (registry, index)
+    }
+
+    fn init_db(schedule_name_cleanup: raw::ScheduleCleanup) -> Self {
         Self {
             all_first: None,
             table_count: 0,
-            named_tables,
+            named_tables: Arc::new(NamedTableIndex::new()),
+            schedule_name_cleanup,
         }
     }
 
@@ -6405,10 +6150,16 @@ impl Registry {
         let tid = Tid(shared.clone());
         if let Err(error) = owner_tables(self, &tid, &table_lock, true) {
             let _ = self.remove_sched_table(&tid);
+            // Creation rollback never publishes the table to BIF callers.
             shared.clear_table_pointer();
             return Err(error);
         }
-        if options.named_table && !self.named_tables.insert(options.name, shared.clone()) {
+        if options.named_table
+            && !self
+                .named_tables
+                .insert(options.name, &table_lock, self.schedule_name_cleanup)
+        {
+            // Creation rollback never publishes the table to BIF callers.
             shared.clear_table_pointer();
             self.remove_sched_table_for_table(&tid, &table_lock)?;
             owner_tables(self, &tid, &table_lock, false)?;
@@ -6488,10 +6239,10 @@ impl Registry {
     /// Append a table to the scheduler's circular `u.ets_tables.clist`.
     // Port of erts/emulator/beam/erl_db.c (`save_sched_table`), OTP-29.1.1.
     fn save_sched_table(&mut self, table: &Arc<TableLock>) {
-        let Some(first_magic) = self.all_first.as_ref().and_then(MagicWeak::upgrade) else {
+        let Some(first_magic) = self.all_first.map(raw::TableBtid::retain) else {
             table.all.set_prev(Some(table));
             table.all.set_next(Some(table));
-            self.all_first = Some(MagicBin::downgrade(&table.btid));
+            self.all_first = Some(raw::TableBtid::new(&table.btid));
             self.table_count += 1;
             return;
         };
@@ -6538,13 +6289,8 @@ impl Registry {
         } else {
             prev.all.set_next(Some(&next));
             next.all.set_prev(Some(&prev));
-            if self
-                .all_first
-                .as_ref()
-                .and_then(MagicWeak::upgrade)
-                .is_some_and(|first| MagicBin::ptr_eq(&first, &tid.0.0))
-            {
-                self.all_first = Some(MagicBin::downgrade(&next.btid));
+            if self.all_first.is_some_and(|first| first.is(&tid.0.0)) {
+                self.all_first = Some(raw::TableBtid::new(&next.btid));
             }
         }
         table.all.clear();
@@ -6552,17 +6298,9 @@ impl Registry {
         Ok(())
     }
 
-    /// Resolve a registered table name.
-    // Port of erts/emulator/beam/erl_db.c (ets_whereis_1: db_get_table_aux on the name), OTP-29.1.1:
-    // the name index is the only name map.
-    pub fn whereis(&self, name: Atom) -> Option<Tid> {
-        self.named_tables
-            .with_table(name, |shared, _| Tid(shared.clone()))
-    }
-
     /// Enumerate live table identities.
     pub fn all(&self) -> Vec<Tid> {
-        let Some(first_magic) = self.all_first.as_ref().and_then(MagicWeak::upgrade) else {
+        let Some(first_magic) = self.all_first.map(raw::TableBtid::retain) else {
             return Vec::new();
         };
         let first = Tid::from_magic(first_magic);
@@ -6610,12 +6348,16 @@ impl Registry {
             table: table_ref,
         };
         if table.options.named_table {
-            assert!(self.named_tables.remove(table.options.name));
+            assert!(
+                self.named_tables
+                    .remove(table.options.name, self.schedule_name_cleanup)
+            );
         }
         table._heir_data = None;
         table.options.heir = None;
         let fixations = table.detach_fixations();
         let fixation_nodes = fixations.len();
+        table.delete = true;
         shared.clear_table_pointer();
         self.remove_sched_table_for_table(deleting.tid(), &deleting.table)?;
         let garbage = table.take_garbage(true);
@@ -6739,10 +6481,13 @@ impl Registry {
             // Port of erts/emulator/beam/erl_db.c (insert_named_tab), OTP-29.1.1:
             // any registered name fails, including the table's own.
             let old = table.options.name;
-            if !self.named_tables.insert(name, shared.clone()) {
+            if !self
+                .named_tables
+                .insert(name, table_lock, self.schedule_name_cleanup)
+            {
                 return Err(EtsError::NameTaken);
             }
-            assert!(self.named_tables.remove(old));
+            assert!(self.named_tables.remove(old, self.schedule_name_cleanup));
         }
         table.options.name = name;
         Ok(())
@@ -6780,6 +6525,7 @@ impl Drop for Registry {
             })
             .collect::<Vec<_>>();
         for (tid, _) in &tables {
+            // Registry teardown runs after BIF callers have stopped using these tables.
             tid.0.clear_table_pointer();
         }
         for (_, table) in &tables {
@@ -6829,13 +6575,6 @@ impl Default for Registry {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
-
-    #[test]
-    fn named_bucket_capacity_matches_erts_growth() {
-        assert_eq!(meta_name_tab_capacity(2), 8);
-        assert_eq!(meta_name_tab_capacity(8), 8);
-        assert_eq!(meta_name_tab_capacity(9), 16);
-    }
 
     fn options() -> TableOptions {
         TableOptions {
@@ -6994,8 +6733,9 @@ mod registry_tests {
 
     #[test]
     fn named_bucket_collisions_survive_rename_and_delete() {
-        let index = Arc::new(NamedTableIndex::new());
-        let mut registry = Registry::new_with_named_index(Arc::clone(&index));
+        use raw::META_NAME_TAB_BUCKET_COUNT;
+
+        let mut registry = Registry::new();
         let first_name = Atom(0x1234);
         let second_name = Atom(0x1234 + META_NAME_TAB_BUCKET_COUNT as u32);
         let renamed_name = Atom(0x1234 + 2 * META_NAME_TAB_BUCKET_COUNT as u32);
@@ -7007,29 +6747,33 @@ mod registry_tests {
 
         let first = registry.create(first_options).unwrap();
         let second = registry.create(second_options).unwrap();
-        assert!(SharedTable::ptr_eq(
-            registry.shared(&first).unwrap(),
-            &index.lookup(first_name).unwrap()
-        ));
-        assert!(SharedTable::ptr_eq(
-            registry.shared(&second).unwrap(),
-            &index.lookup(second_name).unwrap()
-        ));
+        assert!(
+            registry
+                .whereis(first_name)
+                .is_some_and(|found| found == first)
+        );
+        assert!(
+            registry
+                .whereis(second_name)
+                .is_some_and(|found| found == second)
+        );
 
         registry.rename(&first, renamed_name).unwrap();
-        assert!(index.lookup(first_name).is_none());
-        assert!(SharedTable::ptr_eq(
-            registry.shared(&first).unwrap(),
-            &index.lookup(renamed_name).unwrap()
-        ));
-        assert!(SharedTable::ptr_eq(
-            registry.shared(&second).unwrap(),
-            &index.lookup(second_name).unwrap()
-        ));
+        assert!(registry.whereis(first_name).is_none());
+        assert!(
+            registry
+                .whereis(renamed_name)
+                .is_some_and(|found| found == first)
+        );
+        assert!(
+            registry
+                .whereis(second_name)
+                .is_some_and(|found| found == second)
+        );
 
         registry.delete(&first).unwrap();
-        assert!(index.lookup(renamed_name).is_none());
-        assert!(index.lookup(second_name).is_some());
+        assert!(registry.whereis(renamed_name).is_none());
+        assert!(registry.whereis(second_name).is_some());
     }
 
     /// The last unfix purges the buckets that `fixdel` names and no others

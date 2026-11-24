@@ -169,7 +169,17 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
             .map_or(cpus, |(total, _)| total);
     // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_init), OTP-29.1.1: the allocator instances
     // are sized from the scheduler count and `+Mdai` before anything allocates.
-    let _ = arinsal_alloc::typed::configure(workers, dirty_instances.unwrap_or(0));
+    let allocator_flags = launch
+        .emulator
+        .allocator_options
+        .iter()
+        .map(|flag| (flag.name.as_str(), flag.value.as_deref()))
+        .collect::<Vec<_>>();
+    let _ = arinsal_alloc::typed::configure_with_sbct(
+        workers,
+        dirty_instances.unwrap_or(0),
+        &allocator_flags,
+    );
     arinsal_args::configure_scheduler_options(arinsal_args::ActiveSchedulerOptions(
         launch.emulator.scheduler.clone(),
     ));

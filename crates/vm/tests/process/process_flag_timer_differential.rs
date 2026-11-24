@@ -166,6 +166,8 @@ timers() ->
         {bad_time_neg, catching(fun() -> erlang:send_after(-1, Self, x) end)},
         {bad_time_float, catching(fun() -> M:send_after(1.0, Self, x) end)},
         {bad_time_big, catching(fun() -> erlang:start_timer(1 bsl 60, Self, x) end)},
+        {abs_before_origin, catching(fun() -> erlang:send_after(-(1 bsl 60), Self, x, [{abs, true}]) end)},
+        {abs_after_end, catching(fun() -> erlang:send_after(1 bsl 60, Self, x, [{abs, true}]) end)},
         {bad_receiver, catching(fun() -> erlang:send_after(1, {a, b}, x) end)},
         {bad_receiver_int, catching(fun() -> erlang:start_timer(1, 42, x) end)},
         {bad_abs, catching(fun() -> erlang:send_after(1, Self, x, [{abs, 1}]) end)},

@@ -186,7 +186,6 @@ impl MessageQueue {
             Some(MessageData::attached(system_fragment(MessageFragment {
                 heap: None,
                 seq_token: Some(token),
-                timer_id: None,
                 dist_ext: None,
             }))),
             false,
@@ -621,7 +620,7 @@ impl arinsal_term::GcMessageQueue for MessageQueue {
                     *token.heap_ref_mut() = refs[1];
                 }
                 // mp->data.heap_frag = NULL
-                clear = fragment.seq_token.is_none() && fragment.timer_id.is_none();
+                clear = fragment.seq_token.is_none();
             }
             if clear {
                 message.data = None;

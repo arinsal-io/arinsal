@@ -533,6 +533,34 @@ impl CATree {
         }
     }
 
+    /// Copy one ordered row and its ETS result-list cell under the base-node read lock.
+    // Port of the copy and list construction in `db_get_tree_common` from
+    // erts/emulator/beam/erl_db_tree.c, OTP-29.1.1.
+    pub(crate) fn lookup_list_at<H: HeapAlloc>(
+        &self,
+        key: Term,
+        group: usize,
+        dst: &mut H,
+    ) -> Result<Term, EtsError> {
+        loop {
+            let routes = self.routes.load();
+            let base = routes.find_base(key);
+            let root = base.read_at(group);
+            if !base.is_valid.load(AtomicOrdering::Acquire) {
+                drop(root);
+                drop(routes);
+                std::thread::yield_now();
+                continue;
+            }
+            let result = Node::get(&root, key, self.keypos)
+                .map(|object| object.copy_cons(self.keypos, dst))
+                .transpose();
+            drop(root);
+            self.random_join();
+            return result.map(|list| list.unwrap_or(Term::NIL));
+        }
+    }
+
     /// `member` in reader group `group`.
     pub(crate) fn member_at(&self, key: Term, group: usize) -> bool {
         loop {

@@ -7,10 +7,40 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 mod fixation;
 mod fixdel;
+mod named_table;
 pub use fixation::DetachedFixation;
 pub(crate) use fixation::FixingProcs;
 pub use fixation::ProcessFixations;
 pub(crate) use fixdel::{FixedDeletionState, FixedDeletions};
+#[cfg(test)]
+pub(crate) use named_table::META_NAME_TAB_BUCKET_COUNT;
+pub use named_table::NamedTableIndex;
+pub(crate) use named_table::{ScheduleCleanup, cleanup_without_schedulers};
+
+/// `DbTableCommon.btid`: the table's `Binary *` without a count of its own. The count that
+/// `make_btid` takes belongs to the table (the `TableLock`), and `free_dbtable` releases it after
+/// the table left the scheduler list, so the pointer is valid wherever a table is reachable.
+// Port of erts/emulator/beam/erl_db.c (`make_btid`, `free_dbtable`), OTP-29.1.1.
+#[derive(Clone, Copy)]
+pub(crate) struct TableBtid(arinsal_term::MagicBinPtr);
+
+impl TableBtid {
+    pub(crate) fn new(btid: &arinsal_term::MagicBin) -> Self {
+        Self(arinsal_term::MagicBin::uncounted(btid))
+    }
+
+    /// `erts_refc_inc(&tb->common.btid->intern.refc, 1)` (`make_tid`, `fix_table_locked`).
+    pub(crate) fn retain(self) -> arinsal_term::MagicBin {
+        // SAFETY: a `TableBtid` is stored in a `Table` or names a table of the scheduler list;
+        // both exist only while their `TableLock` holds the count taken by `make_btid`.
+        unsafe { self.0.retain() }
+    }
+
+    /// Whether this is the btid of `btid`.
+    pub(crate) fn is(self, btid: &arinsal_term::MagicBin) -> bool {
+        self.0.is(btid)
+    }
+}
 
 /// Intrusive `DbTable.common.all` or `DbTable.common.owned` links.
 // Port of erts/emulator/beam/erl_db.c (`save_sched_table`, `save_owned_table`), OTP-29.1.1.

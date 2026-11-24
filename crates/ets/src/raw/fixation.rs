@@ -1,6 +1,6 @@
 //! `DbFixation` intrusive table tree and process list.
 
-use arinsal_term::{MagicBin, MagicWeak, Term, cmp};
+use arinsal_term::{MagicBin, Term, cmp};
 
 use crate::Tid;
 
@@ -203,7 +203,7 @@ impl FixingProcs {
     pub(crate) fn fix(
         &mut self,
         pid: Term,
-        table: &MagicWeak,
+        table: super::TableBtid,
         process: &mut ProcessFixations,
     ) -> bool {
         if let Some(node) = self.lookup(pid) {
@@ -213,9 +213,7 @@ impl FixingProcs {
         }
         let node = Box::into_raw(Box::new(DbFixation {
             pid,
-            table: table
-                .upgrade()
-                .expect("a live table's btid has a strong reference"),
+            table: table.retain(),
             count: 1,
             parent: std::ptr::null_mut(),
             left: std::ptr::null_mut(),

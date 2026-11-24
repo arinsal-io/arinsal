@@ -1835,8 +1835,11 @@ pub fn pin_writable_bitstring(term: Term) {
 ///
 /// Both pointers must address the live objects, and a volatile sub-bitstring must belong to
 /// the current process and reference its writable binary allocation.
-// Port of erts/emulator/beam/erl_bits.c (erts_pin_writable_binary), OTP-29.1.1.
-#[inline(always)]
+// Port of erts/emulator/beam/erl_bits.c (erts_pin_writable_binary), OTP-29.1.1: an out-of-line
+// function there too, which `ERTS_PIN_BITSTRING` calls for every sub-bitstring with a `BinRef`;
+// inlined into `encode_size_struct_int` it drags the allocator lookup of the shrink into the
+// encoder's hot loop.
+#[inline(never)]
 pub unsafe fn erts_pin_writable_binary(sub: *mut u64, bin_ref: *mut u64) {
     // SAFETY: the caller supplies the validated objects and owns the volatile allocation.
     unsafe {

@@ -137,8 +137,8 @@ pub use owned::{from_owned, to_owned};
 pub use process_heap::{ProcessHeapCursor, ProcessHeapHandle};
 pub use raw::erts_bin_bytes_to_list;
 pub use raw::magic_bin::{
-    ExclusiveMagicPayload, MAGIC_BIN_DATA_OFFSET, MagicBin, MagicDestructor, MagicPayload,
-    MagicRef, MagicWeak, ZeroCountMagicBin,
+    ExclusiveMagicPayload, MAGIC_BIN_DATA_OFFSET, MagicBin, MagicBinPtr, MagicDestructor,
+    MagicPayload, MagicRef, ZeroCountMagicBin,
 };
 pub use record::{
     RecordRef, RecordSnapshot, record_map_pairs, term_sequence, term_sequence_frames,

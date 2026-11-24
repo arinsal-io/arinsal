@@ -12,7 +12,12 @@ static LAST_NOW: AtomicI64 = AtomicI64::new(0);
 
 /// Initialize the monotonic clock origin with the VM's other boot statistics.
 pub fn initialize_time_origin() {
-    START.get_or_init(Instant::now);
+    monotonic_origin();
+}
+
+/// Origin shared by the scheduler's timer positions and the external monotonic clock.
+pub(crate) fn monotonic_origin() -> Instant {
+    *START.get_or_init(Instant::now)
 }
 
 /// Milliseconds from the external monotonic clock used by Erlang timers.
@@ -37,7 +42,7 @@ pub const MONOTONIC_TIME_END_EXTERNAL: i64 =
 
 /// Raw nanoseconds since the runtime initialized its monotonic clock.
 pub fn monotonic_time_raw_nanos() -> i64 {
-    START.get_or_init(Instant::now).elapsed().as_nanos() as i64
+    monotonic_origin().elapsed().as_nanos() as i64
 }
 
 /// Next strictly increasing microsecond timestamp, shared with the NIF time API.

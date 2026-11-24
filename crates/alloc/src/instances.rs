@@ -1,4 +1,4 @@
-//! Scheduler-local allocator instances, delayed frees, and shared MBC carriers.
+//! Port of erts/emulator/beam/erl_alloc_util.c (allocator instances and delayed frees).
 
 use crate::alloc_util::{
     AllocError, AllocUtil, AllocUtilOptions, Allocation, AllocatorInfo, BLOCK_HEADER,
@@ -558,13 +558,35 @@ impl ThreadSpecificAllocators {
         handle: InstanceAllocation,
         size: usize,
     ) -> Result<(InstanceAllocation, *mut u64), AllocError> {
+        self.realloc_allocation(handle.allocation, size)
+    }
+
+    /// `erts_realloc(type, ptr, size)`: resizes the block at `payload`, whose owning instance
+    /// comes from its carrier, so the caller keeps no handle. `old_size` is the size it was
+    /// asked for. The block moves when `size` does not fit in place, so the new address is
+    /// returned.
+    pub fn realloc_payload(
+        &self,
+        payload: *mut u64,
+        old_size: usize,
+        size: usize,
+    ) -> Result<*mut u64, AllocError> {
+        let allocation = Allocation::from_payload(payload, old_size);
+        self.realloc_allocation(allocation, size)
+            .map(|(_, ptr)| ptr)
+    }
+
+    fn realloc_allocation(
+        &self,
+        allocation: Allocation,
+        size: usize,
+    ) -> Result<(InstanceAllocation, *mut u64), AllocError> {
         let current = self.current_instance();
-        let allocation = handle.allocation;
         let used = get_used_allctr(allocation.payload_address());
         // A block of this instance's own pooled carrier moves (see Known gaps of
         // alloc_cpool_list: erts reallocs inside the BUSY carrier).
         if used.instance != current || used.flags & CRR_ALCTR_FLG_IN_POOL != 0 {
-            return self.realloc_foreign(handle, allocation, size);
+            return self.realloc_foreign(allocation, size);
         }
         let mut state = self.lock_instance(current);
         if self.has_delayed(current, &state) {
@@ -588,7 +610,6 @@ impl ThreadSpecificAllocators {
     /// the two sizes, then free the old block, which queues it on its owner.
     fn realloc_foreign(
         &self,
-        handle: InstanceAllocation,
         old: Allocation,
         size: usize,
     ) -> Result<(InstanceAllocation, *mut u64), AllocError> {
@@ -598,7 +619,7 @@ impl ThreadSpecificAllocators {
         let source = WordView::new(old.payload_address() as *mut u64, copy.div_ceil(8));
         let mut target = WordView::new(new_ptr, copy.div_ceil(8));
         target.bytes_mut()[..copy].copy_from_slice(&source.bytes()[..copy]);
-        self.free(handle)?;
+        self.free_thr_pref(thread_alloc_ix(), NOT_FIX, old)?;
         Ok((new_handle, new_ptr))
     }
 
@@ -607,6 +628,16 @@ impl ThreadSpecificAllocators {
     #[inline]
     pub fn free(&self, handle: InstanceAllocation) -> Result<(), AllocError> {
         self.free_at(thread_alloc_ix(), handle)
+    }
+
+    /// `erts_free(type, ptr)`: frees the block at `payload`, whose owning instance and size come
+    /// from its carrier and block header, so the caller keeps no handle.
+    ///
+    /// The block must be a live allocation of this allocator that the caller owns.
+    #[inline]
+    pub fn free_payload(&self, payload: *mut u64) -> Result<(), AllocError> {
+        let allocation = Allocation::from_payload(payload, 0);
+        self.free_thr_pref(thread_alloc_ix(), NOT_FIX, allocation)
     }
 
     /// [`ThreadSpecificAllocators::free`] for a caller that already knows its thread's allocator
@@ -1011,6 +1042,7 @@ impl ThreadSpecificAllocators {
             unsafe { payload.write(fix.list as u64) };
             fix.list = payload as usize;
             fix.list_size += 1;
+            sched_fix_shrink(&mut state, true);
             return Ok(());
         }
         let allocation = Allocation::from_payload(payload, size);
@@ -2508,7 +2540,7 @@ mod tests {
             sites,
             [
                 "alloc_thr_spec",
-                "realloc_with_ptr",
+                "realloc_allocation",
                 "free_thr_pref",
                 "handle_owner_work",
                 "run_owner_requests",

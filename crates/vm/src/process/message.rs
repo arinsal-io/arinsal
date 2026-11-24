@@ -36,29 +36,16 @@ pub(super) struct SendMeta {
 pub(super) struct MessageFragment {
     pub(super) heap: Option<arinsal_term::message::MessageHeap>,
     pub(super) seq_token: Option<Box<crate::seq_trace::Token>>,
-    /// The VM timer id a timer-sent message carries until delivery, so expiry and cancellation
-    /// release its message; kept here, not in `Message`, so the common message stays small.
-    pub(super) timer_id: Option<u64>,
     /// The `ErtsDistExternal` of a distribution message not yet decoded (the term is
     /// `THE_NON_VALUE`); erts keeps it in `data.heap_frag` behind the token.
     pub(super) dist_ext: Option<Box<crate::natives::external_dist::ErtsDistExternal>>,
 }
 
-/// A message's fragment: an ordinary box, or for a timer message a `BIF_TIMER` fixed-size
-/// block (`ERTS_ALC_T_BIF_TIMER`) that has a fix list of its own and never shares one with the
-/// `PROC` blocks of another size. One word, so `Message` stays small.
+/// A message's attached data, kept in a pointer-stable allocation.
 pub(super) type MessageFragmentBox = arinsal_alloc::typed::FixOrBox<MessageFragment, 22>;
 
 pub(super) fn system_fragment(fragment: MessageFragment) -> MessageFragmentBox {
     MessageFragmentBox::boxed(fragment)
-}
-
-fn timer_fragment(fragment: MessageFragment, alloc_ix: Option<usize>) -> MessageFragmentBox {
-    match alloc_ix {
-        Some(ix) => MessageFragmentBox::fixed_at(ix, fragment),
-        None => MessageFragmentBox::fixed(fragment),
-    }
-    .expect("timer message fragment allocation")
 }
 
 pub(super) type RemovedMessage = (Term, crate::seq_trace::SeqState);
@@ -164,7 +151,7 @@ impl Message {
         // Literals outside the collector's purge area stay shared (copy_struct_litopt).
         let literals = arinsal_term::copy_literal_areas();
         let words = arinsal_term::size_object_litopt(term, &literals);
-        Self::copy_counted(term, words, None, &literals, None)
+        Self::copy_counted(term, words, None, &literals)
     }
 
     /// Copy a live VM term into a freshly sized message fragment.
@@ -173,29 +160,25 @@ impl Message {
         Self::copy_from(term).expect("a live message term has a valid copy layout")
     }
 
-    /// Copy a timer message into a PROC-allocated timer fragment.
-    // Port of erts/emulator/beam/erl_hl_timer.c (setup_bif_timer), OTP-29.1.1.
-    pub(crate) fn copy_from_timer(
-        term: Term,
-        timer_id: u64,
-        alloc_ix: Option<usize>,
-    ) -> Result<Self, VmError> {
-        if !term.is_pointer() {
-            let mut message = Self::immediate(term);
-            message.set_fragment(timer_fragment(
-                MessageFragment {
-                    heap: None,
-                    seq_token: None,
-                    timer_id: Some(timer_id),
-                    dist_ext: None,
-                },
-                alloc_ix,
-            ));
-            return Ok(message);
+    /// Store a timer's message inline and copy only its non-immediate term into a heap fragment.
+    // Port of erts/emulator/beam/erl_hl_timer.c (init_btm_message), OTP-29.1.1.
+    pub(crate) fn copy_from_timer(term: Term) -> Result<Self, VmError> {
+        let mut message = Self::immediate(term);
+        if term.is_pointer() {
+            let literals = arinsal_term::copy_literal_areas();
+            let words = arinsal_term::size_object_litopt(term, &literals);
+            if words != 0 {
+                let mut fragment = arinsal_term::message::NodeFragment::new_message_buffer(words);
+                let copied =
+                    copy_struct_litopt(term, &mut fragment.fragment_mut(), words, &literals)
+                        .map_err(|error| {
+                            VmError::Unsupported(format!("timer message copy: {error:?}"))
+                        })?;
+                message.term = copied;
+                message.data = Some(MessageData::heap_frag(fragment));
+            }
         }
-        let literals = arinsal_term::copy_literal_areas();
-        let words = arinsal_term::size_object_litopt(term, &literals);
-        Self::copy_counted(term, words, None, &literals, Some((timer_id, alloc_ix)))
+        Ok(message)
     }
 
     /// `copy_from` when `words` is already `size_object_litopt(term, literals)`. A sequential
@@ -208,25 +191,12 @@ impl Message {
         words: usize,
         token: Option<&mut crate::seq_trace::Token>,
         literals: &arinsal_term::LiteralAreas,
-        timer_id: Option<(u64, Option<usize>)>,
     ) -> Result<Self, VmError> {
         let token_words = token
             .as_deref()
             .map_or(0, crate::seq_trace::Token::heap_words);
         if words + token_words == 0 {
-            let mut message = Self::immediate(term);
-            if let Some((timer_id, alloc_ix)) = timer_id {
-                message.set_fragment(timer_fragment(
-                    MessageFragment {
-                        heap: None,
-                        seq_token: None,
-                        timer_id: Some(timer_id),
-                        dist_ext: None,
-                    },
-                    alloc_ix,
-                ));
-            }
-            return Ok(message);
+            return Ok(Self::immediate(term));
         }
         let mut fragment = arinsal_term::message::MessageHeapBlock::with_words(words + token_words);
         // Size was computed by the caller; copy_struct must not walk the term again
@@ -245,26 +215,11 @@ impl Message {
         }
         Ok(Self {
             term,
-            data: Some(MessageData::attached(
-                if let Some((timer_id, alloc_ix)) = timer_id {
-                    timer_fragment(
-                        MessageFragment {
-                            heap: Some(arinsal_term::message::MessageHeap::Heap(fragment)),
-                            seq_token: None,
-                            timer_id: Some(timer_id),
-                            dist_ext: None,
-                        },
-                        alloc_ix,
-                    )
-                } else {
-                    system_fragment(MessageFragment {
-                        heap: Some(arinsal_term::message::MessageHeap::Heap(fragment)),
-                        seq_token: None,
-                        timer_id: None,
-                        dist_ext: None,
-                    })
-                },
-            )),
+            data: Some(MessageData::attached(system_fragment(MessageFragment {
+                heap: Some(arinsal_term::message::MessageHeap::Heap(fragment)),
+                seq_token: None,
+                dist_ext: None,
+            }))),
             priority: false,
             seq_nil: false,
             alias: 0,
@@ -381,7 +336,6 @@ impl Message {
             data: Some(MessageData::attached(system_fragment(MessageFragment {
                 heap: Some(arinsal_term::message::MessageHeap::Heap(heap)),
                 seq_token: None,
-                timer_id: None,
                 dist_ext: None,
             }))),
             ..Self::immediate(term)
@@ -419,7 +373,6 @@ impl Message {
             data: Some(MessageData::attached(system_fragment(MessageFragment {
                 heap: Some(arinsal_term::message::MessageHeap::Heap(heap)),
                 seq_token: None,
-                timer_id: None,
                 dist_ext: None,
             }))),
             priority: false,
@@ -456,11 +409,6 @@ impl Message {
         self
     }
 
-    /// The VM timer id this message carries, if it was sent by a timer.
-    pub(super) fn timer_id(&self) -> Option<u64> {
-        self.fragment().and_then(|fragment| fragment.timer_id)
-    }
-
     pub(crate) fn is_priority(&self) -> bool {
         self.priority
     }
@@ -493,7 +441,6 @@ impl Message {
             self.set_fragment(system_fragment(MessageFragment {
                 heap: None,
                 seq_token: Some(token),
-                timer_id: None,
                 dist_ext: None,
             }));
         }
@@ -564,10 +511,6 @@ impl arinsal_sched::SignalMessage for Message {
     fn is_altact_msg(&self) -> bool {
         self.priority || self.alias != 0
     }
-    fn timer_ref_key(&self) -> Option<u64> {
-        self.timer_id()
-    }
-
     /// `erts_proc_sig_handle_incoming` reads the host structure by `ERTS_PROC_SIG_OP(tag)`: a
     /// monitor, demonitor or monitor-down signal is a monitor half, a link a link half, an
     /// unlink or its acknowledgement an unlink operation.
@@ -727,7 +670,6 @@ impl Message {
         message.set_fragment(system_fragment(MessageFragment {
             heap: None,
             seq_token: token,
-            timer_id: None,
             dist_ext: Some(dist_ext),
         }));
         message

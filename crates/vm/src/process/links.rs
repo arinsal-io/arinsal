@@ -92,10 +92,7 @@ impl Process {
                     arinsal_sched::RecvMarker::from_signal(signal);
                     continue;
                 }
-                Some(signal) => {
-                    ctx.consume_fetched();
-                    (signal.from(), signal.into_value())
-                }
+                Some(signal) => (signal.from(), signal.into_value()),
                 None => match ctx.receive() {
                     Some(node) => (node.from(), node.into_value()),
                     None => break,

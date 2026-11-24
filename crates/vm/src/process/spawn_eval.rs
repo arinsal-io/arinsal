@@ -382,7 +382,7 @@ impl Runtime {
         crate::natives::init_trap_exports();
         let port_layout = arinsal_term::ptab::port_table_layout();
         let port_ids = PtabIdRing::new(port_layout.max());
-        let named_ets = Arc::new(arinsal_ets::NamedTableIndex::new());
+        let (ets, named_ets) = arinsal_ets::Registry::new_with_named_index::<Process>();
         let erts_trace_session_0 = crate::trace::ErtsTraceSession::legacy();
         let trace_session_list = crate::trace::raw::TraceSessionList::new();
         let trace_cleaner_lists = crate::trace::raw::TraceCleanerLists::new();
@@ -411,8 +411,8 @@ impl Runtime {
             system_monitor_flags: AtomicU8::new(0),
             long_message_queues: Mutex::new(Vec::new()),
             port_ids,
-            named_ets: Arc::clone(&named_ets),
-            ets: std::sync::RwLock::new(arinsal_ets::Registry::new_with_named_index(named_ets)),
+            named_ets,
+            ets: std::sync::RwLock::new(ets),
             code_mod_permission: Mutex::new(crate::natives::code::CodeModPermission::default()),
             trace_finish: Mutex::new(None),
             breakpoints: Arc::new(crate::trace_bp::BpNode::new()),

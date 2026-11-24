@@ -689,11 +689,12 @@ fn a_selected_socket_lives_until_its_stop_callback_releases_it() {
         atom("select")
     );
     crate::socket::release_created(0);
-    let weak = arinsal_term::MagicBin::downgrade(&owner_of(&sock).unwrap());
+    // This test's own count: it observes the others going away without keeping the
+    // resource's last count itself (checked through `refc` before it is dropped).
+    let probe = owner_of(&sock).unwrap();
     drop(sock);
-    let sock = O::MagicRef(arinsal_term::magic_handle(
-        weak.upgrade().expect("check-I/O still holds the resource"),
-    ));
+    assert!(probe.refc() > 1, "check-I/O still holds the resource");
+    let sock = O::MagicRef(arinsal_term::magic_handle(probe.clone()));
     assert_eq!(reactor.monitored().len(), 2);
     assert_eq!(call("nif_close", std::slice::from_ref(&sock)), atom("ok"));
     assert_eq!(
@@ -704,7 +705,8 @@ fn a_selected_socket_lives_until_its_stop_callback_releases_it() {
     // socket in a close message, until its receiver consumes it.
     drop(sock);
     drop(reactor.take_sent());
-    assert!(weak.upgrade().is_none(), "the stop callback released it");
+    assert_eq!(probe.refc(), 1, "the stop callback released it");
+    drop(probe);
     assert!(reactor.monitored().is_empty());
     set_reactor(None);
 }
@@ -725,12 +727,11 @@ fn a_selected_socket_with_a_scheduled_stop_lives_until_the_callback_runs() {
         matches!(closed, O::Tuple(_)),
         "a scheduled stop returns a close ref"
     );
-    let weak = arinsal_term::MagicBin::downgrade(&owner_of(&sock).unwrap());
+    let probe = owner_of(&sock).unwrap();
     drop(reactor.take_sent());
     drop(sock);
-    let name = O::MagicRef(arinsal_term::magic_handle(
-        weak.upgrade().expect("the pending STOP owns the resource"),
-    ));
+    assert!(probe.refc() > 1, "the pending STOP owns the resource");
+    let name = O::MagicRef(arinsal_term::magic_handle(probe.clone()));
     reactor.complete_stop(fd);
     assert_eq!(
         call("nif_finalize_close", std::slice::from_ref(&name)),
@@ -740,7 +741,8 @@ fn a_selected_socket_with_a_scheduled_stop_lives_until_the_callback_runs() {
     // the socket are the last references.
     drop(name);
     drop(reactor.take_sent());
-    assert!(weak.upgrade().is_none());
+    assert_eq!(probe.refc(), 1);
+    drop(probe);
     set_reactor(None);
 }
 

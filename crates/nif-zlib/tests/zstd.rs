@@ -672,9 +672,10 @@ fn context_is_freed_with_the_heap_that_holds_its_reference() {
         let mut heap = ProcessHeap::with_words(1024);
         let resource =
             common::zstd_call_owned_as(&mut heap, "init_compress_nif", &[], None).unwrap();
-        arinsal_term::MagicBin::downgrade(&resource_term_owner(&resource, &mut heap))
+        resource_term_owner(&resource, &mut heap)
     };
-    assert!(owner.upgrade().is_none() || owner.upgrade().is_some());
+    // The heap's term and the owned resource are gone: only this handle keeps the context.
+    assert_eq!(owner.refc(), 1);
     drop(owner);
 }
 
