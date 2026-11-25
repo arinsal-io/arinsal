@@ -58,17 +58,36 @@ pub(crate) enum MsgFrag {
 }
 
 impl MsgFrag {
-    pub(crate) fn as_ptr(&self) -> *const u64 {
-        match self {
-            Self::Block { memory, .. } => memory.as_ptr(),
-            Self::Node(fragment) => fragment.as_ptr(),
-        }
-    }
     /// Words that hold objects (`used_size`).
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Block { used, .. } => *used,
             Self::Node(fragment) => fragment.len(),
+        }
+    }
+
+    pub(crate) fn areas(&self) -> MsgFragAreas<'_> {
+        match self {
+            Self::Block { memory, used } => {
+                MsgFragAreas::Block(Some((memory.as_ptr() as usize, *used)))
+            }
+            Self::Node(fragment) => MsgFragAreas::Node(fragment.fragment_areas()),
+        }
+    }
+}
+
+pub(crate) enum MsgFragAreas<'a> {
+    Block(Option<(usize, usize)>),
+    Node(crate::message::NodeFragmentAreas<'a>),
+}
+
+impl Iterator for MsgFragAreas<'_> {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Block(area) => area.take(),
+            Self::Node(areas) => areas.next(),
         }
     }
 }
@@ -3257,11 +3276,7 @@ impl ProcessHeap {
     /// words)`: the `mbuf` fragments, the heap fragments of `msg_frag` and the abandoned heap.
     pub(crate) fn heap_frag_areas(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.mbufs()
-            .chain(
-                self.msg_frag
-                    .iter()
-                    .map(|frag| (frag.as_ptr() as usize, frag.len())),
-            )
+            .chain(self.msg_frag.iter().flat_map(MsgFrag::areas))
             .chain(
                 (!self.abandoned_heap.is_empty())
                     .then(|| (self.abandoned_heap.as_ptr() as usize, self.abandoned_used)),
@@ -3336,8 +3351,10 @@ impl ProcessHeap {
     /// for an `ERTS_MSG_COMBINED_HFRAG` message). The words are not copied.
     // Port of erts/emulator/beam/erl_message.c (erts_save_message_in_proc), OTP-29.1.1.
     pub fn adopt_message_node(&mut self, mut fragment: crate::message::NodeFragment) {
-        let (off_heap, bin_vheap) = fragment.take_owners();
-        self.absorb_off_heap(off_heap, bin_vheap);
+        fragment.for_each_fragment_mut(|fragment| {
+            let (off_heap, bin_vheap) = fragment.take_owners();
+            self.absorb_off_heap(off_heap, bin_vheap);
+        });
         self.abi.mbuf_sz += fragment.len();
         self.msg_frag.push(MsgFrag::Node(fragment));
     }
@@ -3407,10 +3424,10 @@ impl ProcessHeap {
     /// [`ProcessHeap::absorb_fragment_owners`] of the off-heap owners and virtual binary heap
     /// words of a message fragment.
     pub(crate) fn absorb_off_heap(&mut self, mut source: OffHeapLists, bin_vheap: u64) {
+        self.bin_vheap = self.bin_vheap.saturating_add(bin_vheap);
         if source.off_heap_first == 0 && source.wrt_bins == 0 && source.overhead == 0 {
             return;
         }
-        self.bin_vheap = self.bin_vheap.saturating_add(bin_vheap);
         Self::prepend_bin_ref_chain(
             &mut self.abi.off_heap.first,
             std::mem::take(&mut source.off_heap_first),

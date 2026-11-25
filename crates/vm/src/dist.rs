@@ -151,7 +151,7 @@ fn parse_dhandle(term: Term) -> Result<(u32, u64), VmError> {
 
 /// The argument of `setup_connection_distctrl`.
 // Port of erts/emulator/beam/dist.c:5108 (ErtsSetupConnDistCtrl), OTP-29.1.1.
-struct SetupConnDistCtrl {
+pub(crate) struct SetupConnDistCtrl {
     dep: node_tables::DistEntryRef,
     node: Term,
     dflags: u64,
@@ -227,7 +227,13 @@ fn create_channel(
                 setup_pid: ctx.pid(),
             };
             if ctrlr == ctx.pid() {
-                let res = setup_connection_distctrl(process, ctx, Some(Box::new(scdc)), None, None);
+                let res = setup_connection_distctrl(
+                    process,
+                    ctx,
+                    Some(crate::process::RpcArg::SetupConnDistCtrl(scdc)),
+                    None,
+                    None,
+                );
                 // BUMP_REDS(BIF_P, 5)
                 bump_reds(process, 5);
                 if res == Term::atom(arinsal_term::atoms::BADARG) {
@@ -241,7 +247,7 @@ fn create_channel(
                     ctrlr,
                     true,
                     setup_connection_distctrl,
-                    Some(Box::new(scdc)),
+                    Some(crate::process::RpcArg::SetupConnDistCtrl(scdc)),
                 )?
                 else {
                     return badarg_res; // Was not able to send signal...
@@ -393,13 +399,13 @@ fn setup_connection_epiloge_rwunlock(
 fn setup_connection_distctrl(
     c_p: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
-    arg: Option<Box<dyn std::any::Any + Send>>,
+    arg: Option<crate::process::RpcArg>,
     mut redsp: Option<&mut i32>,
     bpp: Option<&mut Option<arinsal_term::message::MessageHeapBlock>>,
 ) -> Term {
-    let scdcp = *arg
-        .and_then(|arg| arg.downcast::<SetupConnDistCtrl>().ok())
-        .expect("setup_connection_distctrl argument");
+    let Some(crate::process::RpcArg::SetupConnDistCtrl(scdcp)) = arg else {
+        unreachable!("setup_connection_distctrl carries ErtsSetupConnDistCtrl");
+    };
     let badarg_res = Term::atom(arinsal_term::atoms::BADARG);
     if let Some(redsp) = redsp.as_deref_mut() {
         *redsp = 1;
@@ -3688,64 +3694,27 @@ pub(crate) fn dsend_continue(
 /// (`dep->dist_cmd_scheduled`, handle in `dep->dist_cmd`). An exiting entry gets the task to
 /// terminate the port.
 fn flush_port_output(runtime: &crate::process::Runtime, port_id: u64) -> Result<(), VmError> {
-    let dep = node_tables::port_dist_entry(runtime, port_id);
-    {
-        let mut entry = dep.as_ref().map(|dep| dep.lock());
-        let Some(state) = entry
-            .as_mut()
-            .and_then(|entry| entry.dist.as_mut())
-            .filter(|state| state.port_id == Some(port_id))
-        else {
-            return Ok(());
-        };
-        // if (!erts_atomic_xchg_mb(&dep->dist_cmd_scheduled, 1)) erts_port_task_schedule(...)
-        if std::mem::replace(&mut state.flushing_output, true) {
-            return Ok(());
-        }
-    }
-    let handle = runtime.ports.get(port_id);
-    let (Some(drv), Some(task_runtime)) = (
-        handle.as_ref().and_then(|handle| handle.drv_port()),
-        handle.as_ref().and_then(|handle| handle.runtime()),
-    ) else {
-        // The port is gone: erts drops the data and the port exit tears the connection down
-        // (dist.c, dist_port_exit / erts_do_net_exits), OTP-29.1.1.
-        dist_cmd_done(runtime, port_id);
+    let Some(dep) = node_tables::port_dist_entry(runtime, port_id) else {
         return Ok(());
     };
-    let task = drv.schedule_dist_cmd(Box::new(move |op, initial_reds| {
-        if op == arinsal_drv::port_task::SigOp::Exec {
-            dist_cmd(task_runtime, port_id, initial_reds)
-        } else {
-            dist_cmd_done(task_runtime, port_id);
-            0
-        }
-    }));
-    if let Some(task) = task
-        && let Some(dep) = dep
-        && let Some(state) = dep
-            .lock()
-            .dist
-            .as_mut()
-            .filter(|state| state.port_id == Some(port_id) && state.flushing_output)
+    let mut entry = dep.lock();
+    let Some(state) = entry
+        .dist
+        .as_mut()
+        .filter(|state| state.port_id == Some(port_id))
+    else {
+        return Ok(());
+    };
+    // Port of erts/emulator/beam/dist.c (erts_schedule_dist_command), OTP-29.1.1.
+    if !std::mem::replace(&mut state.flushing_output, true)
+        && let Some(drv) = runtime
+            .ports
+            .get(port_id)
+            .and_then(|handle| handle.drv_port())
     {
-        state.dist_cmd = Some(task);
+        drv.schedule_dist_cmd(&mut state.dist_cmd);
     }
     Ok(())
-}
-
-/// The dist command task is no longer scheduled or running.
-fn dist_cmd_done(runtime: &crate::process::Runtime, port_id: u64) {
-    if let Some(dep) = node_tables::port_dist_entry(runtime, port_id)
-        && let Some(state) = dep
-            .lock()
-            .dist
-            .as_mut()
-            .filter(|state| state.port_id == Some(port_id))
-    {
-        state.flushing_output = false;
-        state.dist_cmd = None;
-    }
 }
 
 /// Reductions of `erts_dist_command` (dist.c).
@@ -3804,7 +3773,7 @@ fn port_is_busy(handle: Option<&crate::port::PortHandle>) -> bool {
 /// when everything queued has been written and the port is not busy, senders suspended on
 /// the busy entry are resumed. Returns the reductions used, `initial_reds - reds`.
 // Port of erts/emulator/beam/dist.c (erts_dist_command), OTP-29.1.1.
-fn dist_cmd(runtime: &crate::process::Runtime, port_id: u64, initial_reds: i32) -> i32 {
+pub(crate) fn dist_cmd(runtime: &crate::process::Runtime, port_id: u64, initial_reds: i32) -> i32 {
     let initial = i64::from(initial_reds);
     let mut reds = initial - ERTS_PORT_REDS_DIST_CMD_START;
     let ret = |reds: i64| {

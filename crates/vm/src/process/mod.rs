@@ -38,7 +38,8 @@ mod schedule;
 mod send;
 mod sig_queue;
 pub(crate) use sig_queue::{
-    FlushSignals, erts_proc_sig_new_unlink_id, erts_proc_sig_send_rpc_request,
+    FlushSignals, RpcArg, erts_proc_sig_new_unlink_id, erts_proc_sig_send_rpc_request,
+    erts_proc_sig_send_rpc_request_prio,
 };
 mod spawn_eval;
 pub(crate) use self::spawn_eval::eval_carrier_args;

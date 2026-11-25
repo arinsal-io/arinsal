@@ -485,12 +485,13 @@ impl CATree {
     pub(crate) fn lookup<H: HeapAlloc>(
         &self,
         key: Term,
+        group: usize,
         dst: &mut H,
     ) -> Result<Vec<Term>, EtsError> {
         loop {
             let routes = self.routes.load();
             let base = routes.find_base(key);
-            let root = base.read();
+            let root = base.read_at(group);
             if !base.is_valid.load(AtomicOrdering::Acquire) {
                 drop(root);
                 drop(routes);

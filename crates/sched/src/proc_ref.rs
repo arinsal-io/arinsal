@@ -426,8 +426,12 @@ impl<M: SignalMessage> SignalProbe<M> {
     /// Sets the process's user priority; it takes effect when the process is next queued.
     // Port of erts/emulator/beam/erl_process.c (erts_set_process_priority on `c_p`),
     // OTP-29.1.1.
-    pub fn set_user_priority(&self, priority: crate::Priority) {
-        self.field(self.shared).set_user_priority(priority);
+    ///
+    /// `delayed_qmask` is the `qmask` of the process's `ERTS_PSD_DELAYED_GC_TASK_QS`, which `c_p`
+    /// reads under its main lock, as `erts_set_process_priority` does.
+    pub fn set_user_priority(&self, priority: crate::Priority, delayed_qmask: u8) {
+        self.field(self.shared)
+            .set_user_priority(priority, delayed_qmask);
     }
 
     /// Binds the process to the one-based scheduler `scheduler_id` (zero unbinds) and returns

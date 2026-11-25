@@ -8,6 +8,7 @@
 use crate::binary::{self, ErlDrvBinary};
 use crate::mem;
 use crate::{ErlIOVec, SysIOVec};
+use std::ffi::c_char;
 
 /// One queued slice: `iov_base`, `iov_len`.
 type Slot = [usize; 2];
@@ -180,6 +181,26 @@ impl IoQueue {
         }
         let base: *mut Slot = self.iov.as_mut_ptr().wrapping_add(self.head);
         (base.cast::<SysIOVec>(), live as i32)
+    }
+
+    /// Copy the queue's leading iov entries while its port queue lock is held.
+    // Port of erts/emulator/sys/unix/sys_drivers.c:1505-1524 (`fd_async`), OTP-29.1.1.
+    pub(crate) fn copy_iov(
+        &self,
+        max_vsize: usize,
+    ) -> Result<Vec<SysIOVec>, std::collections::TryReserveError> {
+        let count = (self.iov.len() - self.head).min(max_vsize);
+        let mut copied = Vec::new();
+        copied.try_reserve_exact(count)?;
+        copied.extend(
+            self.iov[self.head..self.head + count]
+                .iter()
+                .map(|slot| SysIOVec {
+                    iov_base: slot[0] as *mut c_char,
+                    iov_len: slot[1],
+                }),
+        );
+        Ok(copied)
     }
 
     /// Port of io.c:6852 (driver_enq): queue a copy of `data` at the end. `-1` on

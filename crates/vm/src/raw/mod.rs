@@ -14,5 +14,6 @@ pub(crate) mod jit_ffi;
 pub(crate) mod line_breakpoint;
 pub(crate) mod nfunc_schedule;
 pub(crate) mod runtime_ffi;
+pub(crate) mod spawn_drv_async;
 pub(crate) mod stacktrace;
 pub(crate) mod tmp;

@@ -10,8 +10,14 @@ fn spawn_options_iodata_fd_and_errors_match_otp() {
 -module(port_opts_diff).
 -export([env_cd_stderr/0, argv/0, iodata/0, port_message/0, fd_write/0, bad_option/0, bad_env/0, bad_busy/0, bad_iodata/0, accepted/0]).
 env_cd_stderr() ->
-    P=open_port({spawn,"printf '%s\\n%s\\nerr\\n' \"$X\" \"$PWD\" 1>&2"},[binary,{env,[{"X","value"},{"Y",false}]},{cd,"/tmp"},stderr_to_stdout]),
-    receive {P,{data,D}} -> D after 5000 -> timeout end.
+    P=open_port({spawn,"printf '%s\\n%s\\nerr\\n' \"$X\" \"$PWD\" 1>&2"},[binary,{env,[{"X","value"},{"Y",false}]},{cd,"/tmp"},stderr_to_stdout,exit_status]),
+    collect(P, <<>>).
+%% The shell may write its output in more than one piece, and each piece can be its own
+%% data message (erts does the same): take everything up to the exit status.
+collect(P, Acc) ->
+    receive {P,{data,D}} -> collect(P, <<Acc/binary,D/binary>>);
+            {P,{exit_status,0}} -> Acc
+    after 5000 -> timeout end.
 argv() ->
     P=open_port({spawn_executable,"/bin/sh"},[binary,{arg0,"custom-name"},{args,["-c","printf '%s' \"$0\""]},exit_status]),
     receive {P,{data,D}} -> receive {P,{exit_status,0}} -> D after 5000 -> timeout end after 5000 -> timeout end.

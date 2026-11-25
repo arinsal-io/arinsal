@@ -51,6 +51,7 @@ pub(crate) struct TableListLinks {
 
 /// The nullable, non-owning `DbTable *` indirection stored in an ETS tid magic binary.
 // Port of erts/emulator/beam/erl_db.c (`make_btid`, `btid2tab`, `tid_clear`), OTP-29.1.1.
+#[repr(transparent)]
 pub(crate) struct TablePointer(AtomicPtr<TableLock>);
 
 impl TablePointer {

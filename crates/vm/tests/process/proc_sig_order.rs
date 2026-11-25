@@ -2,7 +2,7 @@
 //! (monitor, demonitor, link, exit): a later message from the same sender is handled after the
 //! earlier signal, as erts orders them. Compared with erl.
 
-use arinsal_difftest::{CallResult, RefErl};
+use arinsal_difftest::{CallOptions, CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, global_atoms};
 
@@ -218,12 +218,23 @@ fn process_signal_order_matches_erl() {
     reference.load(MODULE, &beam).expect("load into erl");
     let expected: Vec<(String, OwnedTerm)> = CASES
         .iter()
-        .map(
-            |case| match reference.call(MODULE, "run", &[OwnedTerm::Atom((*case).into())]) {
+        .map(|case| {
+            // Reference call budget: thousands of spawns per case take far longer than the
+            // default under machine load.
+            let outcome = reference.call_opts(
+                MODULE,
+                "run",
+                &[OwnedTerm::Atom((*case).into())],
+                &CallOptions {
+                    timeout_ms: Some(120_000),
+                    ..CallOptions::default()
+                },
+            );
+            match outcome.result {
                 CallResult::Ok(term) => (case.to_string(), term),
                 other => panic!("{MODULE}:run({case}) on erl: {other:?}"),
-            },
-        )
+            }
+        })
         .collect();
 
     let mut vm = crate::common::node();

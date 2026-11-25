@@ -1339,6 +1339,7 @@ mod tests {
         type TraceSession = std::sync::Arc<dyn std::any::Any + Send + Sync>;
         type TraceSessionOwner = std::sync::Arc<dyn std::any::Any + Send + Sync>;
         type MonitorHalf = ();
+        type SysTask = ();
 
         fn monitor_reference(_: &Self::MonitorHalf) -> u64 {
             0
@@ -1420,7 +1421,6 @@ mod tests {
     fn remote_cancellation_waits_for_queue_progress_and_timer_reclamation_progress() {
         let progress = Arc::new(crate::thr_progress::ThrProgress::new(2));
         let freed = Arc::new(AtomicBool::new(false));
-        let managed = crate::thr_progress::register_managed_thread(&progress, 0);
         let mut wheel = Wheel::new(0, test_schedule_cleanup).for_worker(0);
         let timer_id = refn(77);
         wheel.insert(
@@ -1469,7 +1469,14 @@ mod tests {
             let barrier_ref = Arc::clone(&barrier);
             let freed_ref = &freed;
             scope.spawn(move || {
-                let managed = crate::thr_progress::register_managed_thread(&progress_ref, 1);
+                let managed = crate::thr_progress::register_managed_thread(
+                    &progress_ref,
+                    1,
+                    Arc::new(crate::ssi::ErtsSchedulerSleepInfo::new(
+                        0,
+                        crate::sched_poll_interrupt,
+                    )),
+                );
                 let timer = TimerPtr::<DropMessage>::from_word(timer_word);
                 similar_asserts::assert_eq!(timer.access_btm(true, || 0), Some((100, false)));
                 assert!(freed_ref.load(Ordering::SeqCst));
@@ -1485,6 +1492,14 @@ mod tests {
                 crate::thr_progress::unregister_managed_thread();
             });
 
+            let managed = crate::thr_progress::register_managed_thread(
+                &progress,
+                0,
+                Arc::new(crate::ssi::ErtsSchedulerSleepInfo::new(
+                    0,
+                    crate::sched_poll_interrupt,
+                )),
+            );
             ready_rx.recv().unwrap();
             let handle = || {
                 handle_canceled_queue::<DropMessage>(

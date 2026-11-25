@@ -55,29 +55,27 @@ pub(crate) fn index_lookup_published(
     slot.load(std::sync::atomic::Ordering::Acquire)
 }
 
-static COPY_LITERAL_AREAS: AtomicPtr<crate::LiteralAreas> = AtomicPtr::new(std::ptr::null_mut());
+static COPY_LITERAL_AREAS: AtomicPtr<std::sync::Arc<[(usize, usize)]>> =
+    AtomicPtr::new(std::ptr::null_mut());
 
 /// Publish the collector's copy view, mirroring `ERTS_SET_COPY_LITERAL_AREA`.
-pub(crate) fn publish_copy_literal_areas(areas: Option<&crate::LiteralAreas>) {
+pub(crate) fn publish_copy_literal_areas(areas: Option<&std::sync::Arc<[(usize, usize)]>>) {
     let pointer = areas.map_or(std::ptr::null_mut(), |areas| {
         std::ptr::from_ref(areas).cast_mut()
     });
     COPY_LITERAL_AREAS.store(pointer, Ordering::Release);
 }
 
-/// Clone the view published by the literal-area collector.
-pub(crate) fn copy_literal_areas() -> crate::LiteralAreas {
-    let pointer = COPY_LITERAL_AREAS.load(Ordering::Acquire);
-    if pointer.is_null() {
-        return crate::LiteralAreas::empty();
-    }
+/// The purge ranges the literal-area collector published, or none: `ERTS_COPY_LITERAL_AREA()`,
+/// a plain pointer read with no reference count.
+pub(crate) fn copy_literal_areas() -> &'static [(usize, usize)] {
     // SAFETY: the collector retains a published view until its release handshake has passed
-    // every process that can be copying from it. Runtime callers clone it without yielding.
-    unsafe { (*pointer).clone() }
+    // every process that can be copying from it. Runtime callers read it without yielding.
+    unsafe { COPY_LITERAL_AREAS.load(Ordering::Acquire).as_ref() }.map_or(&[], |areas| &areas[..])
 }
 
 /// Clear the published view only if it still belongs to `areas`.
-pub(crate) fn clear_copy_literal_areas(areas: &crate::LiteralAreas) {
+pub(crate) fn clear_copy_literal_areas(areas: &std::sync::Arc<[(usize, usize)]>) {
     let pointer = std::ptr::from_ref(areas).cast_mut();
     let _ = COPY_LITERAL_AREAS.compare_exchange(
         pointer,
@@ -431,6 +429,106 @@ pub(crate) fn load(address: usize) -> u64 {
 pub(crate) fn store(address: usize, value: u64) {
     // SAFETY: the contract above.
     unsafe { *(address as *mut u64) = value }
+}
+
+/// `bp->next` of a message-owned heap fragment.
+#[inline(always)]
+pub(crate) fn message_fragment_next(
+    header: *mut crate::message::HeapFragment,
+) -> *mut crate::message::HeapFragment {
+    load(header as usize) as *mut crate::message::HeapFragment
+}
+
+/// Set `bp->next` of a message-owned heap fragment.
+#[inline(always)]
+pub(crate) fn message_fragment_set_next(
+    header: *mut crate::message::HeapFragment,
+    next: *mut crate::message::HeapFragment,
+) {
+    store(header as usize, next as u64);
+}
+
+/// `bp->mem` of a message-owned heap fragment.
+#[inline(always)]
+pub(crate) fn message_fragment_mem(header: *mut crate::message::HeapFragment) -> *mut u64 {
+    header
+        .cast::<u8>()
+        .wrapping_add(std::mem::size_of::<crate::message::HeapFragment>())
+        .cast()
+}
+
+/// `bp->alloc_size` of a message-owned heap fragment.
+#[inline(always)]
+pub(crate) fn message_fragment_alloc_size(header: *mut crate::message::HeapFragment) -> usize {
+    load(header as usize + std::mem::offset_of!(crate::message::HeapFragment, alloc_size)) as usize
+}
+
+/// `bp->used_size` of a message-owned heap fragment.
+#[inline(always)]
+pub(crate) fn message_fragment_used_size(header: *mut crate::message::HeapFragment) -> usize {
+    load(header as usize + std::mem::offset_of!(crate::message::HeapFragment, used_size)) as usize
+}
+
+/// Set `bp->used_size` of a message-owned heap fragment.
+#[inline(always)]
+pub(crate) fn message_fragment_set_used_size(
+    header: *mut crate::message::HeapFragment,
+    used: usize,
+) {
+    store(
+        header as usize + std::mem::offset_of!(crate::message::HeapFragment, used_size),
+        used as u64,
+    );
+}
+
+/// Free one message-owned fragment after its successor has been detached by the caller.
+#[inline]
+pub(crate) fn free_message_fragment(
+    header: NonNull<crate::message::HeapFragment>,
+    memory: NonNull<u8>,
+    standalone: bool,
+) {
+    // SAFETY: the caller owns this live fragment, read its successor before this call, and
+    // releases each chain allocation exactly once.
+    unsafe { std::ptr::drop_in_place(header.as_ptr()) };
+    if standalone {
+        arinsal_alloc::typed::heap_frag_free(memory);
+    } else {
+        arinsal_alloc::typed::msg_free(memory);
+    }
+}
+
+/// The initialized words of a message-owned heap fragment.
+///
+/// Contract: `header` is live and exclusively owned for the returned borrow.
+#[inline]
+pub(crate) fn message_fragment_words<'a>(header: *mut crate::message::HeapFragment) -> &'a [u64] {
+    // SAFETY: the caller owns the live fragment for the returned borrow; `used_size` words were
+    // initialized by the fragment's allocator.
+    unsafe {
+        std::slice::from_raw_parts(
+            message_fragment_mem(header),
+            message_fragment_used_size(header),
+        )
+    }
+}
+
+/// Copy heap words as `move_one_frag` does before installing source forwarding words.
+///
+/// Contract: both ranges are live, word-aligned, non-overlapping, and owned by the collector.
+#[inline]
+pub(crate) fn copy_heap_words(source: *const u64, target: *mut u64, words: usize) {
+    // SAFETY: guaranteed by the collector's fragment and destination ownership.
+    unsafe { std::ptr::copy_nonoverlapping(source, target, words) }
+}
+
+/// Number of words in a boxed object at `pointer`.
+///
+/// Contract: `pointer` names a complete, initialized object in a live fragment.
+#[inline(always)]
+pub(crate) fn boxed_object_words(header: u64, pointer: *const u64) -> usize {
+    // SAFETY: guaranteed by the fragment stream walk that calls this helper.
+    unsafe { crate::hamt::boxed_object_words(header, pointer) }
 }
 
 /// Sorts evaluated flatmap keys and their values in place, keeping the last duplicate.

@@ -41,9 +41,15 @@ struct NodeHandle {
 
 // `smq_mtx`, `smq_cnd` and `sys_message_queue`.
 struct SysMessageQueue {
-    queue: Mutex<VecDeque<SysMsgQ>>,
+    state: Mutex<SysMessageQueueState>,
     cnd: Condvar,
-    node: OnceLock<NodeHandle>,
+}
+
+// The dispatcher's `wait` is read and written under `smq_mtx`.
+#[derive(Default)]
+struct SysMessageQueueState {
+    queue: VecDeque<SysMsgQ>,
+    wait: bool,
 }
 
 /// `system_seq_tracer` and `system_profile`, protected by `sys_trace_rwmtx`.
@@ -88,43 +94,36 @@ pub(crate) fn get_system_profile() -> Option<OwnedTerm> {
 
 /// Port of erl_trace.c `init_sys_msg_dispatcher`, called from `erts_init_trace` at node start.
 /// The queue and its thread are process-wide, as in erts.
-pub(crate) fn init_sys_msg_dispatcher() {
-    sys_message_queue();
-}
-
-fn sys_message_queue() -> &'static SysMessageQueue {
-    static SMQ: OnceLock<&'static SysMessageQueue> = OnceLock::new();
-    SMQ.get_or_init(|| {
-        let smq: &'static SysMessageQueue = Box::leak(Box::new(SysMessageQueue {
-            queue: Mutex::new(VecDeque::new()),
-            cnd: Condvar::new(),
-            node: OnceLock::new(),
-        }));
-        std::thread::Builder::new()
-            .name("erts_smsg_disp".into())
-            .spawn(move || sys_msg_dispatcher_func(smq))
-            .expect("system message dispatcher thread");
-        smq
-    })
-}
-
-/// Install the single node's handles once its scheduler has been created.
-pub(crate) fn set_node(runtime: &'static Runtime) {
-    let Some(scheduler) = runtime.scheduler_if_started().cloned() else {
-        return;
+pub(crate) fn init_sys_msg_dispatcher(runtime: &'static Runtime) -> Result<(), crate::VmError> {
+    let node = NodeHandle {
+        scheduler: runtime.scheduler()?.clone(),
+        runtime,
     };
-    let _ = sys_message_queue()
-        .node
-        .set(NodeHandle { scheduler, runtime });
-    sys_message_queue().cnd.notify_one();
+    let smq = sys_message_queue().clone();
+    std::thread::Builder::new()
+        .name("erts_smsg_disp".into())
+        .spawn(move || sys_msg_dispatcher_func(smq, node))
+        .expect("system message dispatcher thread");
+    Ok(())
+}
+
+fn sys_message_queue() -> &'static Arc<SysMessageQueue> {
+    static SMQ: OnceLock<Arc<SysMessageQueue>> = OnceLock::new();
+    SMQ.get_or_init(|| {
+        Arc::new(SysMessageQueue {
+            state: Mutex::default(),
+            cnd: Condvar::new(),
+        })
+    })
 }
 
 /// Port of erl_trace.c `enqueue_sys_msg`: append to the queue and wake the dispatcher.
 pub(crate) fn enqueue_sys_msg(ty: SysMsgType, from: Option<Pid>, to: Term, msg: Message) {
     let smq = sys_message_queue();
-    smq.queue
+    smq.state
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
+        .queue
         .push_back(SysMsgQ { ty, from, to, msg });
     smq.cnd.notify_one();
 }
@@ -153,23 +152,71 @@ pub(crate) fn queue_error_logger_message(
     );
 }
 
-fn sys_msg_dispatcher_func(smq: &'static SysMessageQueue) {
+// Port of erl_trace.c (sys_msg_dispatcher_wakeup, sys_msg_dispatcher_prep_wait,
+// sys_msg_dispatcher_wait, sys_msg_dispatcher_fin_wait), OTP-29.1.1.
+impl arinsal_sched::ManagedThreadCallbacks for SysMessageQueue {
+    fn wakeup(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.wait = false;
+        self.cnd.notify_one();
+    }
+
+    fn prepare_wait(&self) {
+        self.state.lock().unwrap().wait = true;
+    }
+
+    fn wait(&self) {
+        let mut state = self.state.lock().unwrap();
+        while state.wait {
+            state = self.cnd.wait(state).unwrap();
+        }
+    }
+
+    fn finalize_wait(&self) {
+        self.state.lock().unwrap().wait = false;
+    }
+}
+
+// Port of erl_trace.c (sys_msg_dispatcher_func), OTP-29.1.1.
+fn sys_msg_dispatcher_func(smq: Arc<SysMessageQueue>, node: NodeHandle) {
+    use arinsal_sched::{
+        erts_thr_progress_active, erts_thr_progress_finalize_wait, erts_thr_progress_prepare_wait,
+        erts_thr_progress_register_managed_thread, erts_thr_progress_update,
+    };
+
+    erts_thr_progress_register_managed_thread(false, smq.clone());
     loop {
-        let batch = {
-            let mut queue = smq
-                .queue
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            while queue.is_empty() || smq.node.get().is_none() {
-                queue = smq
-                    .cnd
-                    .wait(queue)
-                    .unwrap_or_else(|poison| poison.into_inner());
+        let mut state = smq.state.lock().unwrap();
+        let end_wait = state.queue.is_empty();
+        if end_wait {
+            state.wait = true;
+            drop(state);
+            erts_thr_progress_active(false);
+            erts_thr_progress_prepare_wait();
+            state = smq.state.lock().unwrap();
+        }
+        while state.queue.is_empty() {
+            if state.wait {
+                state = smq.cnd.wait(state).unwrap();
             }
-            std::mem::take(&mut *queue)
-        };
+            if !state.queue.is_empty() {
+                break;
+            }
+            state.wait = true;
+            drop(state);
+            erts_thr_progress_finalize_wait();
+            erts_thr_progress_prepare_wait();
+            state = smq.state.lock().unwrap();
+        }
+        let batch = std::mem::take(&mut state.queue);
+        drop(state);
+        if end_wait {
+            erts_thr_progress_finalize_wait();
+            erts_thr_progress_active(true);
+        }
         for smqp in batch {
-            dispatch(smqp, smq.node.get().expect("node set before dispatch"));
+            erts_thr_progress_update();
+            dispatch(smqp, &node);
         }
     }
 }

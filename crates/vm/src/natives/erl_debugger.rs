@@ -488,9 +488,13 @@ fn debug_bp_finisher(_ignored: *mut ()) {
         let stage = inner.stage;
         inner.stage += 1;
         match stage {
-            0 if inner.enabled => crate::Vm {}.refresh_trace_functions_runtime_staged(
-                inner.runtime.expect("debug breakpoint finisher runtime"),
+            0 if inner.enabled => crate::Vm {}.refresh_trace_functions(
+                &inner
+                    .runtime
+                    .expect("debug breakpoint finisher runtime")
+                    .breakpoints,
                 &inner.functions,
+                true,
             ),
             0 => crate::trace_bp::commit_staged_runtime(
                 inner.runtime.expect("debug breakpoint finisher runtime"),
@@ -498,13 +502,20 @@ fn debug_bp_finisher(_ignored: *mut ()) {
             1 if inner.enabled => crate::trace_bp::commit_staged_runtime(
                 inner.runtime.expect("debug breakpoint finisher runtime"),
             ),
-            1 => crate::Vm {}.refresh_trace_functions_runtime(
-                inner.runtime.expect("debug breakpoint finisher runtime"),
+            1 => crate::Vm {}.refresh_trace_functions(
+                &inner
+                    .runtime
+                    .expect("debug breakpoint finisher runtime")
+                    .breakpoints,
                 &inner.functions,
+                false,
             ),
             2 => crate::trace_bp::consolidate_staged_runtime(
                 inner.runtime.expect("debug breakpoint finisher runtime"),
                 &inner.functions,
+            ),
+            3 => crate::trace_bp::free_breakpoints_runtime(
+                inner.runtime.expect("debug breakpoint finisher runtime"),
             ),
             _ => {}
         }
@@ -1190,13 +1201,22 @@ fn debug_breakpoint(
     let result = Term::small(matches as i64).ok_or_else(badarg)?;
     let Some(runtime) = runtime else {
         if enabled {
-            crate::Vm {}.refresh_trace_functions_staged(process, &functions);
+            crate::Vm {}.refresh_trace_functions(
+                crate::trace_bp::node_of(process),
+                &functions,
+                true,
+            );
             crate::trace_bp::commit_staged(process);
         } else {
             crate::trace_bp::commit_staged(process);
-            crate::Vm {}.refresh_trace_functions(process, &functions);
+            crate::Vm {}.refresh_trace_functions(
+                crate::trace_bp::node_of(process),
+                &functions,
+                false,
+            );
         }
         crate::trace_bp::consolidate_staged(process, &functions);
+        crate::trace_bp::free_breakpoints(process);
         return Ok(result);
     };
     {

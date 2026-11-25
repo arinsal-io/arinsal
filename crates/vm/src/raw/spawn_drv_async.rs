@@ -1,0 +1,99 @@
+//! Async write state passed through `driver_async` as `async_data`.
+//!
+//! Port of erts/emulator/sys/unix/sys_drivers.c (`fd_async`, `fd_ready_async`), OTP-29.1.1.
+
+use std::cell::UnsafeCell;
+use std::ffi::c_void;
+
+use arinsal_drv::DriverPort;
+
+use crate::spawn_drv::{Blocking, MAXIOV, SysDriverData};
+
+// SAFETY: the driver data is owned by the port. `pkey` is accessed by serialized port callbacks;
+// `res`/`err` are written by one async job and read only after `job.invoke.run` then `async_reply`
+// enqueue completion (`crates/drv/src/asyncq.rs`). `ThrQueue::push/pop` supplies the hand-off
+// (`crates/sched/src/thr_queue.rs`), and a new job starts only after the prior ready callback.
+unsafe impl Sync for SysDriverData {}
+
+// Port of erts/emulator/sys/unix/sys_drivers.c:1502 (`fd_async`), OTP-29.1.1.
+extern "C" fn invoke_write(async_data: *mut c_void) {
+    // SAFETY: `submit` passes the port-owned `SysDriverData`. The async job retains a strong
+    // `PortRef` until invocation and completion finish, so both it and its weak handle allocation
+    // remain live while the worker reaches the port queue.
+    let (data, handle) = unsafe {
+        let data = &*async_data.cast::<SysDriverData>();
+        let handle = &*std::sync::Weak::as_ptr(&data.handle);
+        (data, handle)
+    };
+    let port = handle
+        .drv_port_state()
+        .expect("async spawn driver data belongs to a driver port");
+    let fd = data
+        .dd
+        .lock()
+        .ofd()
+        .expect("async fd write has an output descriptor")
+        .fd;
+
+    // `driver_peekq` and its copy are protected by the port queue lock. The queued binaries
+    // remain referenced until `ready_async` dequeues bytes after this worker returns.
+    let (res, err) = match port.copy_queue_iov(MAXIOV) {
+        Err(_) => (-1, libc::ENOMEM),
+        Ok(iov) => loop {
+            // SAFETY: the copied array has `iov.len()` valid C-layout entries, and each base is
+            // backed by a binary still held by the queue until async completion.
+            let res = unsafe {
+                libc::writev(
+                    fd,
+                    iov.as_ptr().cast::<libc::iovec>(),
+                    iov.len() as libc::c_int,
+                )
+            };
+            if res < 0 {
+                let err = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO);
+                if err == libc::EINTR {
+                    continue;
+                }
+                break (res, err);
+            }
+            break (res, 0);
+        },
+    };
+
+    let blocking = data.blocking.as_ref().expect("fd async has blocking state");
+    let blocking = blocking.get();
+    // SAFETY: `asyncq` runs `job.invoke.run` before `async_reply` queues completion; the
+    // scheduler reads after `ThrQueue::push/pop` hand-off. Inline execution is serialized by the
+    // port callback, and `pkey` is a disjoint field from these worker-written values.
+    unsafe {
+        (*blocking).res = res;
+        (*blocking).err = err;
+    }
+}
+
+/// Submit `fd_async` with the port's driver data as `async_data` and no free callback.
+// Port of erts/emulator/beam/erl_async.c:541 (`driver_async`), OTP-29.1.1.
+pub(crate) fn submit(port: &DriverPort, data: &SysDriverData) {
+    let async_data = std::ptr::from_ref(data).cast_mut().cast::<c_void>();
+    let blocking: &UnsafeCell<Blocking> =
+        data.blocking.as_ref().expect("fd async has blocking state");
+    // SAFETY: submissions run in serialized port callbacks. The worker can run inline, but it
+    // writes only the disjoint `res` and `err` fields while this call borrows `pkey`.
+    let pkey = unsafe { &mut (*blocking.get()).pkey };
+    port.driver_async(pkey, invoke_write, async_data, None);
+}
+
+// Port of erts/emulator/sys/unix/sys_drivers.c:1536 (`fd_ready_async`), OTP-29.1.1.
+pub(crate) fn ready_result(async_data: *mut c_void) -> (isize, i32) {
+    // SAFETY: `asyncq` calls `job.invoke.run` before `async_reply` queues this job for
+    // `Job::ready`; `ThrQueue::push/pop` publishes the plain writes. No next job starts until this
+    // completion returns, so this read does not overlap a write.
+    unsafe {
+        let data = &*async_data.cast::<SysDriverData>();
+        let blocking = data.blocking.as_ref().expect("fd async has blocking state");
+        let blocking = &*blocking.get();
+        (blocking.res, blocking.err)
+    }
+}

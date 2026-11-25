@@ -8,6 +8,7 @@
 //! `ErlDrvData` pointer.
 
 use std::any::Any;
+use std::ffi::c_void;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -27,8 +28,10 @@ pub trait NativeDriver: Send + Sync + 'static {
     }
     /// `stop`: the port terminates.
     fn stop(&self, _port: &DriverPort) {}
-    /// `ready_async`: a job of [`DriverPort::driver_async`] finished.
-    fn ready_async(&self, _port: &DriverPort) {}
+    /// `ready_async(drv_data, async_data)`: a job of [`DriverPort::driver_async`] finished.
+    /// The callback owns and releases `async_data`; `async_free` releases it when delivery
+    /// cannot reach this callback.
+    fn ready_async(&self, _port: &DriverPort, _async_data: *mut c_void) {}
     /// `flush`: the port closes with data left in its driver queue (io.c:3653 flush_port).
     fn flush(&self, _port: &DriverPort) {}
     /// `output`/`outputv` with the flattened command data.
@@ -210,6 +213,15 @@ impl DriverPort {
         self.queue().writev_head(fd, max_vsize)
     }
 
+    /// Copy up to `max_vsize` queue iov entries while holding the port queue lock.
+    // Port of erts/emulator/sys/unix/sys_drivers.c:1505-1524 (`fd_async`), OTP-29.1.1.
+    pub fn copy_queue_iov(
+        &self,
+        max_vsize: usize,
+    ) -> Result<Vec<crate::SysIOVec>, std::collections::TryReserveError> {
+        self.queue().copy_iov(max_vsize)
+    }
+
     /// `driver_peekq(port)[0]`: copy the start of the queue's head element into `out`; the
     /// bytes copied.
     pub fn peek_head(&self, out: &mut [u8]) -> usize {
@@ -237,10 +249,24 @@ impl DriverPort {
         .is_some()
     }
 
-    /// `driver_async(port, key, invoke, ...)` (erl_async.c:541): `invoke` runs on the async
-    /// thread of `key`, then [`NativeDriver::ready_async`] runs under the port lock.
-    pub fn driver_async(&self, key: &mut u32, invoke: Box<dyn FnOnce() + Send>) {
-        crate::asyncq::driver_async_native(self.arc(), Some(key), invoke);
+    /// `driver_async(port, key, invoke, async_data, async_free)` (erl_async.c:541).
+    ///
+    /// `async_data` must remain valid until `ready_async` or `async_free` receives it. The
+    /// callback that receives it owns its release, and exactly one of those callbacks runs.
+    pub fn driver_async(
+        &self,
+        key: &mut u32,
+        invoke: extern "C" fn(*mut c_void),
+        async_data: *mut c_void,
+        async_free: Option<extern "C" fn(*mut c_void)>,
+    ) {
+        crate::asyncq::driver_async(
+            self.arc(),
+            Some(key),
+            invoke as crate::DrvFn1,
+            async_data,
+            async_free.map(|free| free as crate::DrvFn1),
+        );
     }
 
     /// `driver_async_port_key(port)` (erl_async.c:518).

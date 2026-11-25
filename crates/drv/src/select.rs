@@ -17,6 +17,7 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use crate::port_task::TaskHandle;
 use crate::task::{call2, event_of};
 use crate::{DriverPort, PortRef, REDS_INPUT, layout};
 
@@ -73,10 +74,8 @@ struct Dir {
     reg: Option<u64>,
     /// The poll set holds this direction (`reg` is set and no readiness was seen yet).
     polled: bool,
-    /// The ready task running or queued (`is_iotask_active`); the event is re-armed after it.
-    running: Option<u64>,
-    /// `ready_input`/`ready_output` has acquired the port lock and entered the callback.
-    executing: bool,
+    /// `ErtsIoTask.task` in `ErtsDrvSelectDataState`.
+    task: Option<TaskHandle>,
 }
 
 /// A message `enif_select` prepared for one direction (`struct erts_nif_select_event`).
@@ -340,38 +339,32 @@ fn locked_driver_after_input_task<R>(fd: i32, f: impl FnOnce(&mut Table) -> R) -
 }
 
 fn ready_now(fd: i32, mask: c_int) {
-    let (scheduled, _) = locked(fd, |table| {
-        let mut scheduled = Vec::new();
-        if let Some(state) = table.get_mut() {
-            for (dir, bit) in DIRS.iter().enumerate() {
-                if mask & bit != 0
-                    && state.nif.is_none()
-                    && let Some(owner) = state.dirs[dir].owner.clone()
-                {
-                    let id = next_registration();
-                    state.dirs[dir].reg = Some(id);
-                    scheduled.push((owner, dir, id));
+    locked(fd, |table| {
+        for (dir, bit) in DIRS.iter().enumerate() {
+            let Some(state) = table.get_mut() else {
+                break;
+            };
+            let slot = &mut state.dirs[dir];
+            if mask & bit != 0
+                && state.nif.is_none()
+                && slot.task.is_none()
+                && let Some(owner) = slot.owner.clone()
+            {
+                slot.reg = Some(next_registration());
+                slot.polled = false;
+                if !schedule_ready(&owner, fd, dir, slot) {
+                    report_stale(&owner, *bit);
+                    deselect(table, *bit);
                 }
             }
         }
-        scheduled
     });
-    for (owner, dir, id) in scheduled {
-        if !owner.schedule_io(fd, dir, id) {
-            clear_reg(fd, dir, id);
-        }
-    }
 }
 
-/// The port is exiting and takes no more tasks (erl_port_task.c:1517 fail).
-fn clear_reg(fd: i32, dir: usize, reg: u64) {
-    locked(fd, |table| {
-        if let Some(state) = table.get_mut()
-            && state.dirs[dir].reg == Some(reg)
-        {
-            state.dirs[dir].reg = None;
-        }
-    });
+// Port of erts/emulator/sys/common/erl_check_io.c (iready, oready), OTP-29.1.1.
+fn schedule_ready(port: &DriverPort, fd: i32, dir: usize, slot: &mut Dir) -> bool {
+    let reg = slot.reg.expect("selected direction has a registration");
+    port.schedule_io(fd, dir, reg, &mut slot.task)
 }
 
 fn next_registration() -> u64 {
@@ -384,7 +377,7 @@ fn next_registration() -> u64 {
 /// the slot is released.
 fn arm_dir(state: &mut FdSel, dir: usize) {
     let slot = &mut state.dirs[dir];
-    if state.events & DIRS[dir] == 0 || slot.reg.is_some() || slot.running.is_some() {
+    if state.events & DIRS[dir] == 0 || slot.reg.is_some() {
         return;
     }
     slot.reg = Some(next_registration());
@@ -392,13 +385,13 @@ fn arm_dir(state: &mut FdSel, dir: usize) {
 }
 
 fn disarm(state: &mut FdSel, dir: usize) {
-    // erl_check_io.c:1161-1164 (`abort_tasks`): deselection cancels a ready task
-    // that has been scheduled but has not acquired the port lock yet.
-    if !state.dirs[dir].executing {
-        state.dirs[dir].running = None;
+    // erl_check_io.c (abort_tasks): abort through ErtsIoTask.task before clearing selection.
+    let slot = &mut state.dirs[dir];
+    if slot.task.as_ref().is_none_or(TaskHandle::abort_io) {
+        slot.task = None;
+        slot.reg = None;
     }
-    state.dirs[dir].reg = None;
-    state.dirs[dir].polled = false;
+    slot.polled = false;
 }
 
 /// Port of erl_check_io.c:878 (deselect): drop `mode` (all when zero); an entry without
@@ -1039,9 +1032,9 @@ pub fn poll_event(
             continue;
         }
         state.dirs[dir].polled = false;
-        let Some(reg) = state.dirs[dir].reg else {
+        if state.dirs[dir].reg.is_none() {
             continue;
-        };
+        }
         if let Some(nif) = state.nif.as_mut() {
             // erl_check_io.c:2121 (`ERTS_EV_TYPE_NIF` in erts_check_io): the selection is
             // one-shot; the prepared message goes to its recipient.
@@ -1056,19 +1049,11 @@ pub fn poll_event(
             state.dirs[dir].reg = None;
             continue;
         };
-        if !owner.live() {
+        if !schedule_ready(&owner, fd, dir, &mut state.dirs[dir]) {
             // erl_check_io.c:1884 (stale_drv_select): the port died with the fd selected.
-            state.dirs[dir].reg = None;
             report_stale(&owner, DIRS[dir]);
             deselect(&mut Table(slot), DIRS[dir]);
-            continue;
         }
-        actions.push(Box::new(move || {
-            if !owner.schedule_io(fd, dir, reg) {
-                // The port is exiting and takes no more tasks (erl_port_task.c:1517 fail).
-                clear_reg(fd, dir, reg);
-            }
-        }));
     }
     actions
 }
@@ -1080,35 +1065,13 @@ pub fn poll_event(
 /// Port of erts/emulator/beam/erl_port_task.c:1776-1806 (ERTS_PORT_TASK_INPUT/OUTPUT),
 /// OTP-29.1.1.
 pub(crate) fn ready(port: &DriverPort, fd: i32, dir: usize, reg: u64) -> i32 {
-    let owner = locked_driver(fd, |table| {
-        let state = table.get_mut()?;
-        if state.dirs[dir].reg != Some(reg) {
-            return None;
-        }
-        state.dirs[dir].reg = None;
-        let owner = state.dirs[dir]
-            .owner
-            .clone()
-            .filter(|owner| owner.id == port.id)?;
-        if !port.live() {
-            // erl_check_io.c:1884 (stale_drv_select): the port died with the fd selected.
-            report_stale(port, DIRS[dir]);
-            deselect(table, DIRS[dir]);
-            return None;
-        }
-        table.get_mut()?.dirs[dir].running = Some(reg);
-        Some(owner)
-    });
-    let Some(owner) = owner else {
-        return 0;
-    };
-    let ran = owner.run_io(dir, fd, reg);
+    port.run_io(dir, fd);
     let rearm = |table: &mut Table| {
         if let Some(state) = table.get_mut()
-            && state.dirs[dir].running == Some(reg)
+            && state.dirs[dir].reg == Some(reg)
         {
-            state.dirs[dir].running = None;
-            state.dirs[dir].executing = false;
+            state.dirs[dir].task = None;
+            state.dirs[dir].reg = None;
             arm_dir(state, dir);
         }
     };
@@ -1118,43 +1081,28 @@ pub(crate) fn ready(port: &DriverPort, fd: i32, dir: usize, reg: u64) -> i32 {
         locked_driver(fd, rearm);
     }
     // ERTS_PORT_REDS_INPUT and ERTS_PORT_REDS_OUTPUT are equal (erl_port.h:365-366).
-    if ran { REDS_INPUT } else { 0 }
+    REDS_INPUT
 }
 
-/// Whether a scheduled ready task still owns the selected direction after taking the
-/// port lock (`abort_tasks` in erl_check_io.c:662-682).
-pub(crate) fn begin_io_task(port: &DriverPort, fd: i32, dir: usize, reg: u64) -> bool {
-    locked(fd, |table| {
-        table.get_mut().is_some_and(|state| {
-            let current = io_task_matches(state, dir, reg)
-                && !state.dirs[dir].executing
-                && state.events & DIRS[dir] != 0
-                && state.dirs[dir]
-                    .owner
-                    .as_ref()
-                    .is_some_and(|owner| owner.id == port.id);
-            if current {
-                state.dirs[dir].executing = true;
-            }
-            current
-        })
-    })
-    .0
-}
-
-fn io_task_matches(state: &FdSel, dir: usize, reg: u64) -> bool {
-    state.dirs[dir].running == Some(reg)
+// Port of erts/emulator/beam/erl_port_task.c (begin_port_cleanup) and
+// erts/emulator/sys/common/erl_check_io.c (erts_stale_drv_select), OTP-29.1.1.
+pub(crate) fn stale_io_task(port: &DriverPort, fd: i32, dir: usize, reg: u64) {
+    locked_driver(fd, |table| {
+        if let Some(state) = table.get_mut()
+            && state.dirs[dir].reg == Some(reg)
+        {
+            state.dirs[dir].task = None;
+            report_stale(port, DIRS[dir]);
+            deselect(table, DIRS[dir]);
+        }
+    });
 }
 
 impl DriverPort {
     /// Port of erl_port_task.c:1776 (ERTS_PORT_TASK_INPUT/OUTPUT) with the default
     /// callbacks of io.c:7517 (no_ready_input_callback/no_ready_output_callback).
-    /// `true` when a callback (or the missing-callback report) ran.
-    pub(crate) fn run_io(&self, dir: usize, fd: i32, reg: u64) -> bool {
-        let _guard = self.guard();
-        if !self.live() || !begin_io_task(self, fd, dir, reg) {
-            return false;
-        }
+    /// The port task executor already holds the port lock and claimed the task.
+    fn run_io(&self, dir: usize, fd: i32) {
         if let Some(native) = &self.driver.native {
             let started = std::time::Instant::now();
             if dir == 0 {
@@ -1165,7 +1113,7 @@ impl DriverPort {
             let op = if dir == 0 { "input" } else { "output" };
             self.host
                 .task_done(self, op, started.elapsed().as_nanos() as u64);
-            return true;
+            return;
         }
         let callback = if dir == 0 {
             self.driver.callbacks.ready_input
@@ -1202,7 +1150,6 @@ impl DriverPort {
                 driver_select(self, fd, bit | USE_NO_CALLBACK, false);
             }
         }
-        true
     }
 
     /// Call `stop_select(event, NULL)` of the driver (io.c:7541 when it has none).
@@ -1222,7 +1169,7 @@ impl DriverPort {
 
 #[cfg(test)]
 mod tests {
-    use super::{FdSel, READ, disarm, io_task_matches};
+    use super::{FdSel, READ, TaskHandle, disarm};
 
     #[test]
     fn deselect_cancels_a_queued_ready_callback() {
@@ -1230,11 +1177,13 @@ mod tests {
             events: READ,
             ..FdSel::default()
         };
-        state.dirs[0].running = Some(17);
+        state.dirs[0].reg = Some(17);
+        state.dirs[0].task = Some(TaskHandle::new_io(0, 0, 17));
 
-        assert!(io_task_matches(&state, 0, 17));
+        assert!(state.dirs[0].task.as_ref().unwrap().is_scheduled());
         disarm(&mut state, 0);
-        assert!(!io_task_matches(&state, 0, 17));
+        assert!(state.dirs[0].task.is_none());
+        assert_eq!(state.dirs[0].reg, None);
     }
 
     #[test]
@@ -1243,11 +1192,12 @@ mod tests {
             events: READ,
             ..FdSel::default()
         };
-        state.dirs[0].running = Some(17);
-        state.dirs[0].executing = true;
+        state.dirs[0].reg = Some(17);
+        let task = state.dirs[0].task.insert(TaskHandle::new_io(0, 0, 17));
+        assert!(task.claim_for_execution());
 
         disarm(&mut state, 0);
-        assert!(io_task_matches(&state, 0, 17));
-        assert!(state.dirs[0].running.is_some());
+        assert_eq!(state.dirs[0].reg, Some(17));
+        assert!(state.dirs[0].task.is_some());
     }
 }

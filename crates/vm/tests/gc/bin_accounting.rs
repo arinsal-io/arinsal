@@ -6,7 +6,21 @@ use arinsal_vm::Vm;
 
 const SOURCE: &str = r#"
 -module(bin_accounting_diff).
--export([run/0, badarg/0]).
+-export([run/0, badarg/0, table_id/0]).
+
+table_id() ->
+    _ = erts_debug:set_internal_state(available_internal_state, true),
+    _ = erlang:memory(binary),
+    _ = erlang:garbage_collect(),
+    _ = erts_debug:set_internal_state(wait, deallocations),
+    Before = erlang:memory(binary),
+    Tid = ets:new(bin_accounting_tid, [set]),
+    AfterNew = erlang:memory(binary),
+    true = ets:delete(Tid),
+    _ = erlang:garbage_collect(),
+    _ = erts_debug:set_internal_state(wait, deallocations),
+    AfterDelete = erlang:memory(binary),
+    {AfterNew - Before, AfterDelete - Before}.
 
 run() ->
     Before = erlang:memory(binary),
@@ -61,6 +75,22 @@ fn binary_memory_lifetime_matches_erts() {
 
     similar_asserts::assert_eq!(expected, call(&mut vm, "run"));
     similar_asserts::assert_eq!(expected_error, call(&mut vm, "badarg"));
+}
+
+#[test]
+fn ets_table_id_binary_memory_matches_erts() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping ETS table ID binary memory differential test");
+        return;
+    };
+    let beam = reference
+        .compile_named("bin_accounting_diff", SOURCE, &[])
+        .unwrap();
+    reference.load("bin_accounting_diff", &beam).unwrap();
+    let expected = reference.call("bin_accounting_diff", "table_id", &[]);
+    let actual = crate::common::peer_eval(&[], &[&beam], "bin_accounting_diff:table_id()");
+
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
 }
 
 #[test]

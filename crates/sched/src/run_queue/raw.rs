@@ -958,17 +958,17 @@ impl<T: Task> Drop for Lists<T> {
     }
 }
 
-/// `rq->mtx`: an `erts_mtx_t` (`ethr_mutex`). On macOS erts builds it on `pthread_mutex_t`
-/// initialised with default attributes, so the lock is the libc mutex; elsewhere the port of the
-/// futex spin implementation is still to do, and a `parking_lot` lock stands in.
-///
-/// Port of erts/lib_src/common/ethr_mutex.c (`ethr_mutex_init`: `pthread_mutex_init(.., NULL)`;
-/// `ethr_mutex_lock`/`trylock`/`unlock` are the pthread calls), OTP-29.1.1.
+/// `rq->mtx`: an `erts_mtx_t` (`ethr_mutex`) using the platform pthread mutex implementation.
+// Port of erts/lib_src/common/ethr_mutex.c (`ethr_mutex_init`, `ethr_mutex_destroy`) and
+// erts/include/internal/ethr_mutex.h (`ethr_mutex_lock`, `ethr_mutex_trylock`, `ethr_mutex_unlock`),
+// OTP-29.1.1.
+// The lock is the first field of the run queue's own cache line, as `erts_mtx_t mtx` is the first
+// field of `ErtsRunQueue` (erl_process.h) inside the cache-line aligned `ErtsAlignedRunQueue`.
+#[repr(C)]
 pub(crate) struct RqMutex<T> {
-    /// Boxed so the mutex does not move after first use.
-    #[cfg(target_os = "macos")]
-    raw: Box<std::cell::UnsafeCell<libc::pthread_mutex_t>>,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(unix)]
+    raw: std::cell::UnsafeCell<libc::pthread_mutex_t>,
+    #[cfg(not(unix))]
     raw: parking_lot::Mutex<()>,
     data: std::cell::UnsafeCell<T>,
 }
@@ -985,16 +985,13 @@ pub(crate) struct RqGuard<'a, T> {
 
 impl<T> RqMutex<T> {
     pub(crate) fn new(data: T) -> Self {
-        #[cfg(target_os = "macos")]
-        let raw = {
-            let raw = Box::new(std::cell::UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER));
-            // SAFETY: the box holds a mutex nothing uses yet; NULL attributes are the defaults
-            // `ethr_mutex_init` passes.
-            let rc = unsafe { libc::pthread_mutex_init(raw.get(), std::ptr::null()) };
-            assert_eq!(rc, 0, "pthread_mutex_init");
-            raw
-        };
-        #[cfg(not(target_os = "macos"))]
+        // PTHREAD_MUTEX_INITIALIZER is POSIX-defined as `pthread_mutex_init(.., NULL)`, the call
+        // `ethr_mutex_init` makes. It is position independent until first locked, so the run
+        // queue can be moved into its final place; erts initialises in place in
+        // `erts_init_scheduling`.
+        #[cfg(unix)]
+        let raw = std::cell::UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER);
+        #[cfg(not(unix))]
         let raw = parking_lot::Mutex::new(());
         Self {
             raw,
@@ -1005,13 +1002,13 @@ impl<T> RqMutex<T> {
     /// `erts_mtx_lock`.
     #[inline]
     pub(crate) fn lock(&self) -> RqGuard<'_, T> {
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         {
             // SAFETY: `raw` was initialised in `new` and lives as long as `self`.
             let rc = unsafe { libc::pthread_mutex_lock(self.raw.get()) };
-            debug_assert_eq!(rc, 0);
+            assert_eq!(rc, 0, "pthread_mutex_lock");
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(unix))]
         std::mem::forget(self.raw.lock());
         RqGuard { mutex: self }
     }
@@ -1019,24 +1016,28 @@ impl<T> RqMutex<T> {
     /// `erts_mtx_trylock`: `None` is EBUSY.
     #[inline]
     pub(crate) fn try_lock(&self) -> Option<RqGuard<'_, T>> {
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         {
-            // SAFETY: as in `lock`.
-            if unsafe { libc::pthread_mutex_trylock(self.raw.get()) } != 0 {
-                return None;
+            // SAFETY: `raw` was initialised in `new` and lives as long as `self`.
+            let rc = unsafe { libc::pthread_mutex_trylock(self.raw.get()) };
+            match rc {
+                0 => {}
+                libc::EBUSY => return None,
+                _ => panic!("pthread_mutex_trylock: {rc}"),
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(unix))]
         std::mem::forget(self.raw.try_lock()?);
         Some(RqGuard { mutex: self })
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 impl<T> Drop for RqMutex<T> {
     fn drop(&mut self) {
         // SAFETY: no guard exists (they borrow the mutex) and it was initialised in `new`.
-        unsafe { libc::pthread_mutex_destroy(self.raw.get()) };
+        let rc = unsafe { libc::pthread_mutex_destroy(self.raw.get()) };
+        assert_eq!(rc, 0, "pthread_mutex_destroy");
     }
 }
 
@@ -1058,15 +1059,55 @@ impl<T> std::ops::DerefMut for RqGuard<'_, T> {
 impl<T> Drop for RqGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         // SAFETY: this guard owns the lock it releases.
         unsafe {
-            libc::pthread_mutex_unlock(self.mutex.raw.get());
+            let rc = libc::pthread_mutex_unlock(self.mutex.raw.get());
+            assert_eq!(rc, 0, "pthread_mutex_unlock");
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(unix))]
         // SAFETY: this guard owns the lock whose guard `lock` forgot.
         unsafe {
             self.mutex.raw.force_unlock();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::thread;
+
+    use similar_asserts::assert_eq;
+
+    use super::RqMutex;
+
+    #[test]
+    fn lock_try_lock_and_unlock() {
+        let mutex = RqMutex::new(0);
+        let mut guard = mutex.lock();
+        assert!(mutex.try_lock().is_none());
+        *guard = 1;
+        drop(guard);
+
+        let guard = mutex.try_lock().expect("unlocked mutex");
+        assert_eq!(*guard, 1);
+    }
+
+    #[test]
+    fn lock_serializes_contended_updates() {
+        let mutex = Arc::new(RqMutex::new(0));
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                let mutex = Arc::clone(&mutex);
+                scope.spawn(move || {
+                    for _ in 0..1_000 {
+                        *mutex.lock() += 1;
+                    }
+                });
+            }
+        });
+
+        assert_eq!(*mutex.lock(), 4_000);
     }
 }

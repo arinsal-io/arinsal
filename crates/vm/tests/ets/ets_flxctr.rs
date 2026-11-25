@@ -1,7 +1,7 @@
 //! `ets:info` size and memory of tables with centralized and decentralized counters, after
 //! concurrent inserts and deletes: the snapshot protocol of erl_flxctr.c, against `erl`.
 
-use arinsal_difftest::{CallResult, RefErl};
+use arinsal_difftest::{CallOptions, CallResult, RefErl};
 use similar_asserts::assert_eq;
 
 const SOURCE: &str = r#"
@@ -96,7 +96,19 @@ fn ets_flxctr_matches_otp_29() {
         "trap_args",
         "info_deleted",
     ] {
-        let expected = reference.call("ets_flxctr_diff", function, &[]);
+        // Reference call budget: the concurrent scenarios take far longer than the default
+        // under machine load.
+        let expected = reference
+            .call_opts(
+                "ets_flxctr_diff",
+                function,
+                &[],
+                &CallOptions {
+                    timeout_ms: Some(120_000),
+                    ..CallOptions::default()
+                },
+            )
+            .result;
         let mut vm = crate::common::node();
         vm.load_bytes(&beam).unwrap();
         let actual = vm

@@ -24,7 +24,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// No poll events are enabled.
 pub(crate) const ERTS_POLL_EV_NONE: u32 = 0;
@@ -269,25 +269,53 @@ pub(crate) fn erts_poll_wait(
 ) -> io::Result<()> {
     results.clear();
     let control = &pollset.control;
-    let timeout = if control.wake_read.is_some()
-        && control.wakeup_state.load(Ordering::Acquire) != ERTS_POLL_NOT_WOKEN
-    {
-        Some(Duration::ZERO)
-    } else {
+    let is_woken = control.wake_read.is_some()
+        && control.wakeup_state.load(Ordering::Acquire) != ERTS_POLL_NOT_WOKEN;
+    let do_wait = !is_woken && timeout != Some(Duration::ZERO);
+    let timeout = if do_wait {
         timeout
+    } else {
+        Some(Duration::ZERO)
     };
-    let timeout = timeout
+    let mut kernel_timeout = timeout
         .map(Timespec::try_from)
         .transpose()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "poll timeout overflow"))?;
-    #[cfg(target_os = "linux")]
-    let polled = epoll::wait(
-        &control.epoll,
-        spare_capacity(&mut wait_buffer.events),
-        timeout.as_ref(),
-    );
-    #[cfg(target_os = "macos")]
-    let polled = raw::kqueue_wait(&control.kqueue, &mut wait_buffer.events, timeout.as_ref());
+        .map_err(|_| Errno::INVAL)?;
+    let deadline = timeout
+        .filter(|_| do_wait)
+        .and_then(|duration| Instant::now().checked_add(duration));
+    if do_wait {
+        arinsal_sched::erts_thr_progress_prepare_wait();
+        arinsal_sched::erts_msacc_set_state(arinsal_sched::MsaccState::Sleep);
+    }
+    let polled = loop {
+        #[cfg(target_os = "linux")]
+        let result = epoll::wait(
+            &control.epoll,
+            spare_capacity(&mut wait_buffer.events),
+            kernel_timeout.as_ref(),
+        );
+        #[cfg(target_os = "macos")]
+        let result = raw::kqueue_wait(
+            &control.kqueue,
+            &mut wait_buffer.events,
+            kernel_timeout.as_ref(),
+        );
+        if result.is_err() || !wait_buffer.events.is_empty() || !do_wait {
+            break result;
+        }
+        if let Some(end) = deadline {
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break result;
+            }
+            kernel_timeout = Some(Timespec::try_from(remaining).expect("shorter poll timeout"));
+        }
+    };
+    if do_wait {
+        arinsal_sched::erts_thr_progress_finalize_wait();
+        arinsal_sched::erts_msacc_set_state(arinsal_sched::MsaccState::CheckIo);
+    }
     if control.wake_read.is_some() {
         woke_up(&control.wakeup_state);
     }
@@ -305,8 +333,7 @@ pub(crate) fn erts_poll_wait(
                 cleanup_wakeup_pipe(wake_read, &control.wakeup_state)?;
                 continue;
             }
-            let fd = i32::try_from(fd)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid epoll fd"))?;
+            let fd = i32::try_from(fd).map_err(|_| Errno::INVAL)?;
             let event_flags = event.flags;
             let readable = event_flags.contains(epoll::EventFlags::IN);
             let writable = event_flags.contains(epoll::EventFlags::OUT);

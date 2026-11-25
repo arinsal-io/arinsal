@@ -14,32 +14,13 @@ use std::io;
 use std::os::fd::RawFd;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 mod raw;
 
 const EVENT_CAPACITY: usize = 512;
-
-#[derive(Clone, Copy)]
-enum PollState {
-    CheckIo,
-    Sleep,
-}
-
-fn set_poll_state(state: PollState) {
-    arinsal_sched::erts_msacc_set_state(match state {
-        PollState::CheckIo => arinsal_sched::MsaccState::CheckIo,
-        PollState::Sleep => arinsal_sched::MsaccState::Sleep,
-    });
-}
-
-/// Start the poll thread so it owns its unmanaged ErtsMsAcc entry.
-// Port of erl_process.c:3356 (poll_thread calls erts_msacc_init_thread), OTP-29.1.1.
-pub(crate) fn ensure_msacc_thread() {
-    let _ = check_io();
-}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[cfg(test)]
@@ -112,7 +93,7 @@ struct CheckIoState {
     /// `pollsetv`, selected by hashing the descriptor.
     pollsetv: Vec<Arc<ErtsPollSet>>,
     /// `psiv`, the poll-thread records holding sets and result buffers.
-    psiv: Vec<Arc<PollThread>>,
+    psiv: Vec<Arc<ErtsPollThread>>,
     /// `sched_pollset`, present only when scheduler polling is enabled.
     sched_pollset: Option<Arc<ErtsPollSet>>,
     /// Parsed from `+IOs` during initialization.
@@ -130,9 +111,46 @@ enum PollSetKind {
 
 /// Per-thread wait state corresponding to `ErtsPollThread`.
 // Port of `ErtsPollThread` in erts/emulator/sys/common/erl_check_io.c, OTP-29.1.1.
-struct PollThread {
+struct ErtsPollThread {
     pollset: Arc<ErtsPollSet>,
-    buffers: Mutex<PollThreadBuffers>,
+    buffers: Mutex<Option<PollThreadBuffers>>,
+}
+
+impl ErtsPollThread {
+    /// Interrupt or reset the pollset's wake state.
+    // Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io_interrupt), OTP-29.1.1.
+    fn erts_check_io_interrupt(&self, set: bool) {
+        let _ = erts_poll_interrupt(&self.pollset, set);
+    }
+}
+
+// Port of erl_process.c (ErtsBlockPollThreadData), OTP-29.1.1.
+struct PollThread {
+    id: usize,
+    blocked: Mutex<bool>,
+    blocked_event: Condvar,
+}
+
+// Port of erl_process.c:3304-3335 (pt_wake, pt_prep_wait, pt_wait, pt_fin_wait), OTP-29.1.1.
+impl arinsal_sched::ManagedThreadCallbacks for PollThread {
+    fn wakeup(&self) {
+        let mut blocked = self.blocked.lock().unwrap();
+        *blocked = false;
+        self.blocked_event.notify_one();
+    }
+
+    fn prepare_wait(&self) {
+        *self.blocked.lock().unwrap() = true;
+    }
+
+    fn wait(&self) {
+        let mut blocked = self.blocked.lock().unwrap();
+        while *blocked {
+            blocked = self.blocked_event.wait(blocked).unwrap();
+        }
+    }
+
+    fn finalize_wait(&self) {}
 }
 
 // Port of `ErtsPollThread.pollres` in erts/emulator/sys/common/erl_check_io.c (erts_init_check_io).
@@ -200,6 +218,12 @@ pub(crate) fn sched_poll_enabled() -> bool {
     check_io().scheduler_polling
 }
 
+/// Number of dedicated I/O threads counted by `erts_thr_progress_init`.
+// Port of erl_check_io.c (erts_init_check_io: erts_no_poll_threads), OTP-29.1.1.
+pub(crate) fn erts_no_poll_threads() -> usize {
+    check_io().pollsetv.len()
+}
+
 /// Create the pollsets before scheduler threads start.
 // Port of erts/emulator/sys/common/erl_check_io.c (erts_init_check_io), OTP-29.1.1.
 pub(crate) fn erts_init_check_io() {
@@ -211,36 +235,35 @@ pub(crate) fn erts_init_check_io() {
     let (main, main_wait) = erts_poll_init(0).expect("create ERTS poll set");
     let main = Arc::new(main);
     let pollsetv = vec![Arc::clone(&main)];
-    let mut psiv = vec![Arc::new(PollThread {
+    let mut psiv = vec![Arc::new(ErtsPollThread {
         pollset: Arc::clone(&main),
-        buffers: Mutex::new(PollThreadBuffers {
+        buffers: Mutex::new(Some(PollThreadBuffers {
             wait: main_wait,
             events: Vec::with_capacity(EVENT_CAPACITY),
-        }),
+        })),
     })];
     let sched_pollset = if scheduler_polling {
         let (sched, wait) = erts_poll_init(-1).expect("create scheduler poll set");
         let sched = Arc::new(sched);
-        psiv.push(Arc::new(PollThread {
+        psiv.push(Arc::new(ErtsPollThread {
             pollset: Arc::clone(&sched),
-            buffers: Mutex::new(PollThreadBuffers {
+            buffers: Mutex::new(Some(PollThreadBuffers {
                 wait,
                 events: Vec::with_capacity(EVENT_CAPACITY),
-            }),
+            })),
         }));
         Some(sched)
     } else {
         None
     };
-    let states = Arc::new(FdStateTable::default());
     assert!(
         CHECK_IO
             .set(CheckIoState {
                 #[cfg(test)]
                 next_registration: AtomicUsize::new(1),
-                states: Arc::clone(&states),
+                states: Arc::new(FdStateTable::default()),
                 pollsetv,
-                psiv: psiv.clone(),
+                psiv,
                 sched_pollset,
                 scheduler_polling,
             })
@@ -249,18 +272,6 @@ pub(crate) fn erts_init_check_io() {
     );
 
     let poller = check_io();
-    let (started, ready) = std::sync::mpsc::channel();
-    thread::Builder::new()
-        .name("erts_poll_0".into())
-        .spawn({
-            let psi = Arc::clone(&poller.psiv[0]);
-            move || poll_loop(psi, states, started)
-        })
-        .expect("start ERTS poll thread");
-    ready
-        .recv()
-        .expect("poll thread initializes its msacc entry");
-
     arinsal_sched::set_aux_poll(Box::new(FlbkPollHook));
     if let Some(sched_psi) = poller.psiv.get(1) {
         arinsal_sched::set_sched_poll(
@@ -273,8 +284,23 @@ pub(crate) fn erts_init_check_io() {
     }
 }
 
+// Port of erts/emulator/beam/erl_process.c (erts_start_schedulers), OTP-29.1.1.
+pub(crate) fn erts_start_poll_threads() {
+    for id in 0..erts_no_poll_threads() {
+        let thread_data = Arc::new(PollThread {
+            id,
+            blocked: Mutex::new(false),
+            blocked_event: Condvar::new(),
+        });
+        thread::Builder::new()
+            .name(format!("erts_poll_{id}"))
+            .spawn(move || poll_thread(thread_data))
+            .expect("start ERTS poll thread");
+    }
+}
+
 struct SchedPollHook {
-    psi: Arc<PollThread>,
+    psi: Arc<ErtsPollThread>,
     states: Arc<FdStateTable>,
 }
 
@@ -283,33 +309,19 @@ impl arinsal_sched::SchedPoll for SchedPollHook {
     // OTP-29.1.1.
     fn poll(&self, timeout: Option<Duration>) {
         let mut buffers = self.psi.buffers.lock().unwrap();
-        let PollThreadBuffers { wait, events } = &mut *buffers;
-        let deadline = timeout
-            .filter(|duration| !duration.is_zero())
-            .and_then(|duration| std::time::Instant::now().checked_add(duration));
-        let mut remaining = timeout;
-        // erts_check_io restarts EAGAIN against the same absolute deadline.
-        loop {
-            match erts_poll_wait(&self.psi.pollset, wait, remaining, events) {
-                Ok(()) => break,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if let Some(end) = deadline {
-                        remaining = Some(end.saturating_duration_since(std::time::Instant::now()));
-                    }
-                }
-                Err(_) => return,
-            }
-        }
-        for event in events.drain(..) {
-            if let Some(fd) = event.fd {
-                check_event(&self.states, fd, event, PollSetKind::Scheduler);
-            }
-        }
+        erts_check_io(
+            &self.psi.pollset,
+            &self.states,
+            buffers.as_mut().expect("scheduler poll buffers"),
+            timeout,
+            false,
+            PollSetKind::Scheduler,
+        );
     }
 
     // Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io_interrupt), OTP-29.1.1.
     fn interrupt(&self, set: bool) {
-        let _ = erts_poll_interrupt(&self.psi.pollset, set);
+        self.psi.erts_check_io_interrupt(set);
     }
 }
 
@@ -449,39 +461,89 @@ pub(crate) fn deregister(registration: Registration) {
     let _ = sync_pollset(registration.fd, &mut state);
 }
 
-fn poll_loop(
-    psi: Arc<PollThread>,
-    states: Arc<FdStateTable>,
-    started: std::sync::mpsc::Sender<()>,
-) {
-    // Port of erts/emulator/sys/common/erl_check_io.c:1940 (`erts_check_io`) and
-    // erl_poll.c:1956-2003 (`erts_poll_wait`), OTP-29.1.1.
-    arinsal_sched::erts_msacc_init_thread("poll", 0, false);
+// Port of erl_process.c (poll_thread), OTP-29.1.1.
+fn poll_thread(thread_data: Arc<PollThread>) {
+    let id = thread_data.id;
+    arinsal_sched::erts_msacc_init_thread("poll", id, false);
+    arinsal_sched::erts_thr_progress_register_managed_thread(true, thread_data);
+    // erl_check_io.c:erts_create_pollset_thread. Each dedicated thread owns its result array.
+    let poller = check_io();
+    let psi = &poller.psiv[id];
+    let mut buffers = psi
+        .buffers
+        .lock()
+        .unwrap()
+        .take()
+        .expect("poll result array");
     arinsal_sched::erts_msacc_set_state(arinsal_sched::MsaccState::Other);
-    let _ = started.send(());
-    let mut buffers = psi.buffers.lock().unwrap();
     loop {
-        set_poll_state(PollState::Sleep);
-        let PollThreadBuffers { wait, events } = &mut *buffers;
-        if let Err(error) = erts_poll_wait(&psi.pollset, wait, None, events) {
-            if matches!(
-                error.kind(),
-                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ) {
-                arinsal_sched::erts_msacc_set_state(arinsal_sched::MsaccState::Other);
-                continue;
-            }
-            arinsal_sched::erts_msacc_set_state(arinsal_sched::MsaccState::Other);
-            thread::sleep(Duration::from_millis(2));
-            continue;
+        psi.erts_check_io_interrupt(false);
+        erts_check_io(
+            &psi.pollset,
+            &poller.states,
+            &mut buffers,
+            None,
+            true,
+            PollSetKind::Main,
+        );
+    }
+}
+
+// Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io), OTP-29.1.1.
+fn erts_check_io(
+    pollset: &ErtsPollSet,
+    states: &FdStateTable,
+    buffers: &mut PollThreadBuffers,
+    timeout: Option<Duration>,
+    needs_thread_progress: bool,
+    from: PollSetKind,
+) {
+    let _msacc = arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::CheckIo);
+    let deadline = timeout
+        .filter(|duration| !duration.is_zero())
+        .and_then(|duration| std::time::Instant::now().checked_add(duration));
+    let PollThreadBuffers { wait, events } = buffers;
+    let mut remaining = timeout;
+    loop {
+        if needs_thread_progress {
+            arinsal_sched::erts_thr_progress_active(false);
         }
-        set_poll_state(PollState::CheckIo);
-        for event in events.drain(..) {
-            if let Some(fd) = event.fd {
-                check_event(&states, fd, event, PollSetKind::Main);
+        let result = erts_poll_wait(pollset, wait, remaining, events);
+        if needs_thread_progress {
+            arinsal_sched::erts_thr_progress_active(true);
+        }
+        match result {
+            Ok(()) => break,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if let Some(end) = deadline {
+                    remaining = Some(end.saturating_duration_since(std::time::Instant::now()));
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return;
+            }
+            Err(error) => {
+                let errno = error.raw_os_error().expect("poll errno");
+                let runtime = crate::erl_init::erts_runtime().expect("initialized runtime");
+                let reason = arinsal_drv::errno_id(errno);
+                crate::utils::send_error_to_logger_nogl(
+                    runtime,
+                    None,
+                    &format!("erts_poll_wait() failed: {reason} ({errno})\n"),
+                );
+                return;
             }
         }
-        arinsal_sched::erts_msacc_set_state(arinsal_sched::MsaccState::Other);
+    }
+    for event in events.drain(..) {
+        if let Some(fd) = event.fd {
+            check_event(states, fd, event, from);
+        }
     }
 }
 
@@ -764,20 +826,16 @@ pub(crate) fn debug_info() -> DebugInfo {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
 
-    fn init_check_io() {
-        super::erts_init_check_io();
-    }
-
     #[test]
     fn erl_poll_control_reports_invalid_fds_as_nval() {
-        init_check_io();
+        let _node = crate::boot::test_node();
         assert_ne!(
             erts_poll_control(
                 &check_io().pollsetv[0],
@@ -792,7 +850,7 @@ pub(crate) mod tests {
 
     #[test]
     fn check_io_rejects_descriptors_outside_the_table_before_selection() {
-        init_check_io();
+        let _node = crate::boot::test_node();
         let fd = RawFd::try_from(erts_poll_max_fds()).unwrap();
         let result = super::with_sel(fd, &mut |_, _| panic!("descriptor has no table slot"));
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
@@ -838,7 +896,6 @@ pub(crate) mod tests {
         }
 
         let _node = crate::boot::test_node();
-        crate::port::install_poll_backend();
         // epoll rejects regular files and check-I/O adds the fd to the fallback set.
         let file = std::fs::File::open("/dev/null").unwrap();
         let fd = file.as_raw_fd();
@@ -868,7 +925,8 @@ pub(crate) mod tests {
 
     #[test]
     fn check_io_deselect_suppresses_delivery() {
-        init_check_io();
+        let _node = crate::boot::test_node();
+        let used_fds = debug_info().used_fds;
         let (reader, mut writer) = UnixStream::pair().unwrap();
         let (tx, rx) = mpsc::channel();
         let registration = register(
@@ -885,12 +943,12 @@ pub(crate) mod tests {
         deregister(registration);
         writer.write_all(b"x").unwrap();
         assert!(rx.recv_timeout(Duration::from_millis(30)).is_err());
-        assert_eq!(debug_info().used_fds, 0);
+        assert_eq!(debug_info().used_fds, used_fds);
     }
 
     #[test]
     fn check_io_stop_is_delivered_once() {
-        init_check_io();
+        let _node = crate::boot::test_node();
         let (reader, writer) = UnixStream::pair().unwrap();
         let (tx, rx) = mpsc::channel();
         let _registration = register(
@@ -912,7 +970,8 @@ pub(crate) mod tests {
 
     #[test]
     fn check_io_deregister_after_ready_is_idempotent() {
-        init_check_io();
+        let _node = crate::boot::test_node();
+        let used_fds = debug_info().used_fds;
         let (reader, mut writer) = UnixStream::pair().unwrap();
         writer.write_all(b"x").unwrap();
         let (tx, rx) = mpsc::channel();
@@ -929,12 +988,13 @@ pub(crate) mod tests {
         .unwrap();
         assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap().readable);
         deregister(registration);
-        assert_eq!(debug_info().used_fds, 0);
+        assert_eq!(debug_info().used_fds, used_fds);
     }
 
     #[test]
     fn check_io_read_and_write_share_one_socket_registration() {
-        init_check_io();
+        let _node = crate::boot::test_node();
+        let used_fds = debug_info().used_fds;
         let (reader, mut writer) = UnixStream::pair().unwrap();
         let (read_tx, read_rx) = mpsc::channel();
         let (write_tx, write_rx) = mpsc::channel();
@@ -966,12 +1026,12 @@ pub(crate) mod tests {
         assert!(read_rx.recv_timeout(Duration::from_secs(2)).unwrap());
         deregister(read_registration);
         deregister(write_registration);
-        assert_eq!(debug_info().used_fds, 0);
+        assert_eq!(debug_info().used_fds, used_fds);
     }
 
     #[test]
     fn check_io_one_shot_callback_runs_after_poll_set_update() {
-        init_check_io();
+        let _node = crate::boot::test_node();
         let (reader, mut writer) = UnixStream::pair().unwrap();
         writer.write_all(b"x").unwrap();
         let fd = reader.as_raw_fd();

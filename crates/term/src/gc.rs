@@ -1038,16 +1038,17 @@ impl ProcessHeap {
     ) -> (bool, usize) {
         let mut scanned = 0_usize;
         for fragment in &self.msg_frag {
-            let words = fragment.len();
-            scanned = scanned.saturating_add(words);
-            if Self::any_heap_reference_words(
-                fragment.as_ptr(),
-                0,
-                words,
-                true,
-                &mut is_area_pointer,
-            ) {
-                return (true, scanned);
+            for (start, words) in fragment.areas() {
+                scanned = scanned.saturating_add(words);
+                if Self::any_heap_reference_words(
+                    start as *const u64,
+                    0,
+                    words,
+                    true,
+                    &mut is_area_pointer,
+                ) {
+                    return (true, scanned);
+                }
             }
         }
         (false, scanned)
@@ -2146,10 +2147,11 @@ impl ProcessHeap {
                 self.absorb_off_heap(std::mem::take(&mut fragment.off_heap), fragment.bin_vheap);
             }
             crate::message::MessageHeap::Node(fragment) => {
-                let range = self.copy_one_frag(fragment.words(), refs);
-                rebase_binref_chains_to_range(fragment.owners_mut(), range);
-                let (off_heap, bin_vheap) = fragment.take_owners();
-                self.absorb_off_heap(off_heap, bin_vheap);
+                if fragment.has_next() {
+                    self.move_multi_message_fragments(fragment, refs);
+                } else {
+                    self.move_node_fragment(fragment.fragment_mut(), refs);
+                }
             }
         }
         // free_message_buffer
@@ -2169,6 +2171,77 @@ impl ProcessHeap {
         rebase_binref_chains_to_range(fragment.owners_mut(), range);
         let (off_heap, bin_vheap) = fragment.take_data();
         self.absorb_off_heap(off_heap, bin_vheap);
+    }
+
+    /// Move every fragment in `data.heap_frag` to the young heap and follow the forwarding
+    /// words that `move_boxed` and `move_cons` leave in the source.
+    // Port of erts/emulator/beam/copy.c:2049-2110 (`erts_move_multi_frags`, `move_one_frag`) and
+    // erl_gc.h:39-119 (`move_cons`, `move_boxed`, `follow_moved`), OTP-29.1.1.
+    fn move_multi_message_fragments(
+        &mut self,
+        fragment: &mut crate::message::NodeFragment,
+        refs: &mut [Term],
+    ) {
+        let words = fragment.len();
+        if self.htop_index() + words > self.stop_index() {
+            crate::erl_init::erts_exit(
+                crate::erl_init::ExitMode::Abort,
+                "erl_gc.c: Overrun stack and heap",
+            );
+        }
+        let at = self.htop_index();
+        let destination = self
+            .words
+            .as_ptr()
+            .cast::<u64>()
+            .cast_mut()
+            .wrapping_add(at);
+        let mut copied = 0usize;
+        fragment.for_each_fragment_mut(|source| {
+            let source_base = source.as_ptr();
+            let source_words = source.used();
+            let mut offset = 0usize;
+            while offset < source_words {
+                let source_word = source_base.wrapping_add(offset);
+                let header = crate::raw::load(source_word as usize);
+                let boxed = header & 3 == 0;
+                let object_words = if boxed {
+                    crate::raw::boxed_object_words(header, source_word)
+                } else {
+                    2
+                };
+                assert!(
+                    offset + object_words <= source_words,
+                    "message fragment ends inside a heap object"
+                );
+                let target = destination.wrapping_add(copied + offset);
+                crate::raw::copy_heap_words(source_word, target, object_words);
+                let moved = Term::from_ptr(target, if boxed { 2 } else { 1 });
+                if boxed {
+                    crate::raw::store(source_word as usize, moved.word());
+                } else {
+                    crate::raw::store(source_word as usize, Term::NON_VALUE.word());
+                    crate::raw::store(source_word.wrapping_add(1) as usize, moved.word());
+                }
+                offset += object_words;
+            }
+            copied += source_words;
+        });
+        debug_assert_eq!(copied, words);
+        self.set_htop_index(at + words);
+
+        for term in refs {
+            *term = follow_moved_message_term(*term);
+        }
+        follow_moved_message_objects(destination, words);
+
+        fragment.for_each_fragment_mut(|source| {
+            let owners = source.owners_mut();
+            rebase_moved_off_heap_chain(&mut owners.off_heap_first);
+            rebase_moved_off_heap_chain(&mut owners.wrt_bins);
+            let (off_heap, bin_vheap) = source.take_data();
+            self.absorb_off_heap(off_heap, bin_vheap);
+        });
     }
 
     /// Copy `block` onto the heap top and offset its pointers and `refs` by the distance.
@@ -2330,6 +2403,74 @@ impl ProcessHeap {
             }
         }
     }
+}
+
+/// Resolve one tagged pointer after a source fragment object was moved.
+// Port of erts/emulator/beam/erl_gc.h:101-119 (`follow_moved`), OTP-29.1.1.
+fn follow_moved_message_term(term: Term) -> Term {
+    let word = term.word();
+    let pointer = (word & !7) as usize;
+    match word & 3 {
+        1 if crate::raw::load(pointer) == Term::NON_VALUE.word() => {
+            Term(crate::raw::load(pointer + 8))
+        }
+        2 => {
+            let first = crate::raw::load(pointer);
+            if first & 3 != 0 { Term(first) } else { term }
+        }
+        _ => term,
+    }
+}
+
+/// Resolve pointers in copied words after every source fragment has forwarding words.
+// Port of erts/emulator/beam/copy.c:2057-2110 (`erts_move_multi_frags`), OTP-29.1.1.
+fn follow_moved_message_objects(base: *mut u64, words: usize) {
+    let mut index = 0usize;
+    while index < words {
+        let slot = base.wrapping_add(index);
+        let word = crate::raw::load(slot as usize);
+        match word & 3 {
+            1 | 2 => {
+                let moved = follow_moved_message_term(Term(word));
+                if moved.word() != word {
+                    crate::raw::store(slot as usize, moved.word());
+                }
+                index += 1;
+            }
+            3 => index += 1,
+            _ => {
+                let object_words = crate::raw::boxed_object_words(word, slot);
+                if word & 63 == crate::ARITY || word & 63 == crate::RECORD {
+                    index += 1;
+                } else {
+                    index += object_words;
+                }
+            }
+        }
+    }
+}
+
+/// Rebase an off-heap chain whose objects were forwarded from a message fragment.
+// Port of erts/emulator/beam/copy.c:2100-2110 (`erts_move_multi_frags`), OTP-29.1.1.
+fn rebase_moved_off_heap_chain(head: &mut usize) {
+    if *head == 0 {
+        return;
+    }
+    let mut node = moved_off_heap_address(*head);
+    *head = node;
+    while node != 0 {
+        let link = node + 2 * std::mem::size_of::<u64>();
+        let next = moved_off_heap_address(crate::raw::load(link) as usize);
+        crate::raw::store(link, next as u64);
+        node = next;
+    }
+}
+
+fn moved_off_heap_address(address: usize) -> usize {
+    if address == 0 {
+        return 0;
+    }
+    (follow_moved_message_term(Term(address as u64 | 2)).word() & !7) as usize
 }
 
 #[derive(Clone, Copy)]
@@ -2664,6 +2805,37 @@ mod tests {
 
         assert!(heap.has_heap_reference(|term| term == literal));
         assert!(!heap.has_heap_reference(|_| false));
+    }
+
+    #[test]
+    fn moving_a_message_fragment_chain_rebases_cross_fragment_terms() {
+        let mut older = crate::message::NodeFragment::new_message_buffer(8);
+        let inner = {
+            let mut fragment = older.fragment_mut();
+            crate::TermBuilder::new(&mut fragment)
+                .tuple(&[Term::small(1).unwrap()])
+                .unwrap()
+        };
+        let mut newer = crate::message::NodeFragment::new_message_buffer(8);
+        let outer = {
+            let mut fragment = newer.fragment_mut();
+            crate::TermBuilder::new(&mut fragment)
+                .tuple(&[inner])
+                .unwrap()
+        };
+        older.prepend(newer);
+        similar_asserts::assert_eq!(older.fragment_areas().count(), 2);
+
+        let mut heap = ProcessHeap::with_words(64);
+        let mut refs = [outer];
+        heap.move_message_heap(crate::message::MessageHeap::Node(older), &mut refs);
+
+        similar_asserts::assert_eq!(
+            crate::to_owned(refs[0]).unwrap(),
+            arinsal_etf::OwnedTerm::tuple(vec![arinsal_etf::OwnedTerm::tuple(vec![
+                arinsal_etf::OwnedTerm::Int(1),
+            ])]),
+        );
     }
 
     #[test]

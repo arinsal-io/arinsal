@@ -76,8 +76,9 @@ pub(crate) fn retain_exports() {
     black_box(exports);
 }
 
-/// `enif_send`: resolve the caller and receiver, enqueue the signal, then consume `msg_env`.
-// Port of erts/emulator/beam/erl_nif.c (execution_state, enif_send), OTP-29.1.1.
+/// `enif_send`: resolve the caller and receiver, transfer `msg_env`'s heap fragments when
+/// present, then enqueue the signal.
+// Port of erts/emulator/beam/erl_nif.c:860-1093 (`enif_send`), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_send(
     env: *mut arinsal_nif::ErlNifEnv,
@@ -96,7 +97,7 @@ pub extern "C" fn enif_send(
     {
         return 0;
     }
-    if !super::nif::send_message(caller, target, msg) {
+    if !super::nif::send_message(caller, target, msg, msg_env) {
         return 0;
     }
     if !msg_env.is_null() {
@@ -329,7 +330,6 @@ pub extern "C" fn enif_select_x(
             }
         }
     }
-    crate::port::install_poll_backend();
     let resource = Arc::new(SelectedResource {
         data: obj as usize,
         runtime,

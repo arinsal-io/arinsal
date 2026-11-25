@@ -108,9 +108,7 @@ pub const C_SHIM_EXPORTS: &[&str] = &[
 
 use crate::raw::{cstr, deref, deref_mut};
 use arinsal_term::exc::ExcFields;
-use arinsal_term::{
-    ExternalBinary, HeapAlloc, MagicBin, Node, ProcessHeap, Term, VecHeap, WritableBinary,
-};
+use arinsal_term::{ExternalBinary, HeapAlloc, MagicBin, Node, ProcessHeap, Term, WritableBinary};
 pub(crate) use libloading::os::unix::Library;
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::path::Path;
@@ -417,7 +415,7 @@ impl ProcEnv {
 /// Where the terms of an environment live: a process (`env->proc`) or the heap of a
 /// process-independent environment with the `freason`/`fvalue` words of its phony process.
 pub(crate) enum EnvHeap {
-    Owned(Box<VecHeap>, ExcFields),
+    Owned(Box<arinsal_term::message::NifEnvHeap>, ExcFields),
     Proc(ProcEnv),
 }
 macro_rules! env_heap_forward {
@@ -638,10 +636,21 @@ impl ErlNifEnv {
     /// Create a process-independent environment with stable owned allocations.
     pub fn independent() -> Self {
         Self::with_heap(
-            EnvHeap::Owned(Box::new(VecHeap::new()), ExcFields::default()),
+            EnvHeap::Owned(
+                arinsal_term::message::NifEnvHeap::new(),
+                ExcFields::default(),
+            ),
             None,
             true,
         )
+    }
+
+    /// Detach the independent environment's `heap_frag` chain for `erts_create_message_from_nif_env`.
+    pub fn take_message_heap(&mut self) -> Option<arinsal_term::message::NodeFragment> {
+        match &mut self.heap {
+            EnvHeap::Owned(heap, _) => heap.take_message_heap(),
+            EnvHeap::Proc(_) => None,
+        }
     }
     /// `erts_pre_nif`: bind an environment to the process heap `p` (`env->proc`) and cache
     /// `HEAP_TOP(p)` / `HEAP_LIMIT(p)` in `hp` / `hp_end`. [`ErlNifEnv::post_nif`] must run
@@ -684,6 +693,14 @@ pub fn env_pid(env: *mut ErlNifEnv) -> Option<Term> {
 /// Whether a live NIF environment is bound to an active process heap.
 pub fn env_is_process_bound(env: *mut ErlNifEnv) -> bool {
     raw::environment_is_process_bound(env)
+}
+
+/// Take the message heap chain from a process-independent environment.
+pub fn take_message_heap(env: *mut ErlNifEnv) -> Option<arinsal_term::message::NodeFragment> {
+    if env.is_null() {
+        return None;
+    }
+    raw::deref_mut(env).take_message_heap()
 }
 impl Drop for ErlNifEnv {
     fn drop(&mut self) {

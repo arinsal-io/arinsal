@@ -12,7 +12,7 @@ use crate::{CodeMeta, Process, Vm, VmError, exceptions};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
 use arinsal_sched::Pid;
-use arinsal_sched::{LiteralCopyHow, RunCtx, Signal};
+use arinsal_sched::{DirtyProcess, LiteralCopyHow, RunCtx, Signal, psflg};
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{MagicBin, Term, TermBuilder, atoms, from_owned, global_atoms, to_owned};
 use std::collections::{HashSet, VecDeque};
@@ -1342,7 +1342,7 @@ pub(crate) fn apply_on_load_patterns(vm: &mut Vm, process: &Process, name: &str)
             &on_load.meta_tracer,
         );
     }
-    vm.refresh_trace_pattern(process, name, "_", None);
+    vm.refresh_trace_functions(crate::trace_bp::node_of(process), &functions, false);
 }
 
 /// Port of erts/emulator/beam/beam_bif_load.c:593-613 (`erts_check_process_code`):
@@ -1767,18 +1767,40 @@ fn check_dirty_process_code_2_body(
         return Err(notsup());
     }
     let pid = Pid::from_term(args[0]).ok_or_else(badarg)?;
-    let _name = module_name(args[1]).ok_or_else(badarg)?;
+    let name = module_name(args[1]).ok_or_else(badarg)?;
     if pid == ctx.pid() {
         return Ok(Term::atom(arinsal_term::atoms::NORMAL));
     }
-    let known = process
-        .runtime
-        .as_ref()
-        .is_some_and(|runtime| runtime.process_alive(pid));
-    if !known {
-        return Ok(Term::atom(atoms::FALSE));
-    }
-    Ok(Term::atom(arinsal_term::atoms::NORMAL))
+    let mut checked = None;
+    let atom = match ctx.lock_dirty_process(pid, &mut |target, target_ctx| {
+        let exiting = target_ctx
+            .proc_state()
+            .load(std::sync::atomic::Ordering::Acquire)
+            & psflg::EXITING
+            != 0;
+        checked = Some(if exiting {
+            (false, 0)
+        } else {
+            check_process_code(target, &name)
+        });
+        true
+    }) {
+        DirtyProcess::NoProc => atoms::FALSE,
+        DirtyProcess::Normal => arinsal_term::atoms::NORMAL,
+        DirtyProcess::Busy => crate::atom_cache::put("busy")
+            .as_atom()
+            .expect("busy is an atom"),
+        DirtyProcess::Locked => {
+            let (references, reds) = checked.expect("the locked target was checked");
+            super::bif::bump_reds(process, reds);
+            if references {
+                atoms::TRUE
+            } else {
+                atoms::FALSE
+            }
+        }
+    };
+    Ok(Term::atom(atom))
 }
 
 fn finish_after_on_load_2_body(

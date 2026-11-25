@@ -6,6 +6,7 @@
 //! selected with `driver_select`, readiness comes back as port tasks on the port's run queue,
 //! and every read, write and end of input runs in a driver callback under the port lock.
 
+use std::cell::UnsafeCell;
 use std::os::fd::RawFd;
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -31,8 +32,8 @@ pub(crate) fn driver() -> Arc<arinsal_drv::Driver> {
 
 /// `ErtsSysFdData`: one descriptor of the port and the packet being assembled from it. A
 /// negative `fd` is closed after the forker handshake (`dd->ifd->fd *= -1` in spawn_start).
-struct FdData {
-    fd: RawFd,
+pub(crate) struct FdData {
+    pub(crate) fd: RawFd,
     /// `buf`/`sz`: the packet whose body is still arriving.
     buf: Vec<u8>,
     /// `remain`: body bytes still missing from `buf`.
@@ -62,7 +63,7 @@ impl FdData {
 }
 
 /// `ErtsSysDriverData` of a spawn port.
-struct Dd {
+pub(crate) struct Dd {
     packet_bytes: usize,
     /// OS pid of the child: 0 until the forker's `Go`, -1 when the fork failed.
     pid: i32,
@@ -77,23 +78,21 @@ struct Dd {
     ofd: Option<FdData>,
     /// `dd->ofd == dd->ifd`: an fd port reading and writing one descriptor.
     ofd_is_ifd: bool,
-    /// `dd->blocking`: output goes through an async thread because the descriptor could not
-    /// be made non-blocking (fd driver only).
-    blocking: Option<Blocking>,
     busy: bool,
     high_watermark: usize,
     low_watermark: usize,
 }
 
-/// `ErtsSysBlocking`: the result of the last async write and the async queue key.
-struct Blocking {
-    result: Arc<Mutex<Result<usize, i32>>>,
-    pkey: u32,
+/// `ErtsSysBlocking`: the last async write result and its async queue key.
+pub(crate) struct Blocking {
+    pub(crate) res: isize,
+    pub(crate) err: i32,
+    pub(crate) pkey: u32,
 }
 
 impl Dd {
     /// `dd->ofd` as erts reads it: the shared descriptor when input and output are one fd.
-    fn ofd(&self) -> Option<&FdData> {
+    pub(crate) fn ofd(&self) -> Option<&FdData> {
         if self.ofd_is_ifd {
             self.ifd.as_ref()
         } else {
@@ -104,9 +103,12 @@ impl Dd {
 
 /// The driver data of a spawn port (`prt->drv_data`).
 pub(crate) struct SysDriverData {
-    dd: Mutex<Dd>,
+    pub(crate) dd: Mutex<Dd>,
+    /// `dd->blocking`, allocated once when blocking output is enabled.
+    // Port of erts/emulator/sys/unix/sys_drivers.c:313 (`set_blocking_data`), OTP-29.1.1.
+    pub(crate) blocking: Option<Box<UnsafeCell<Blocking>>>,
     /// The port record, for `erl_drv_set_os_pid` and `driver_report_exit`.
-    handle: Weak<PortHandle>,
+    pub(crate) handle: Weak<PortHandle>,
 }
 
 /// What `spawn_start` hands the driver once the forker request is on its way.
@@ -164,7 +166,6 @@ fn attach(handle: &Arc<PortHandle>, port: &DriverPort, start: &SpawnStart) {
         status: 0,
         terminating: 0,
         ofd_is_ifd: false,
-        blocking: None,
         ifd: Some(FdData::new(if start.do_read {
             start.ifd
         } else {
@@ -181,6 +182,7 @@ fn attach(handle: &Arc<PortHandle>, port: &DriverPort, start: &SpawnStart) {
     };
     port.start_native(Arc::new(SysDriverData {
         dd: Mutex::new(dd),
+        blocking: None,
         handle: Arc::downgrade(handle),
     }));
 }
@@ -409,7 +411,7 @@ fn port_inp_failure(
         port.select(ifd.fd.abs(), SELECT_READ | SELECT_WRITE, false);
         ifd.clear();
     }
-    if dd.blocking.is_some() && port.sizeq() > 0 {
+    if data.blocking.is_some() && port.sizeq() > 0 {
         // Output is still being written by the async thread: fd_ready_async ends the port.
         dd.terminating = if res == 0 { 2 } else { -err };
         return;
@@ -605,7 +607,7 @@ const TTYSL_DRV_CONTROL_MAGIC_NUMBER: u32 = 0x018b_0900;
 /// `FD_CTRL_OP_GET_WINSIZE`.
 const FD_CTRL_OP_GET_WINSIZE: u32 = 100;
 /// `MAXIOV` of the async write.
-const MAXIOV: usize = 1024;
+pub(crate) const MAXIOV: usize = 1024;
 
 /// What `fd_start` is given.
 pub(crate) struct FdStart {
@@ -640,16 +642,19 @@ fn fd_attach(handle: &Arc<PortHandle>, port: &DriverPort, start: &FdStart) {
         ifd: start.do_read.then(|| FdData::new(start.ifd)),
         ofd: (start.do_write && !same).then(|| FdData::new(start.ofd)),
         ofd_is_ifd: same,
-        blocking: (start.do_write && !non_blocking).then(|| Blocking {
-            result: Arc::new(Mutex::new(Ok(0))),
-            pkey: port.async_port_key(),
-        }),
         busy: false,
         high_watermark: start.high_watermark,
         low_watermark: start.low_watermark,
     };
     port.start_native(Arc::new(SysDriverData {
         dd: Mutex::new(dd),
+        blocking: (start.do_write && !non_blocking).then(|| {
+            Box::new(UnsafeCell::new(Blocking {
+                res: 0,
+                err: 0,
+                pkey: port.async_port_key(),
+            }))
+        }),
         handle: Arc::downgrade(handle),
     }));
 }
@@ -675,7 +680,6 @@ impl NativeDriver for Fd {
         };
         let (ifd, ofd) = {
             let mut dd = data.dd.lock();
-            dd.blocking = None;
             let ofd = if dd.ofd_is_ifd { None } else { dd.ofd.take() };
             (dd.ifd.take(), ofd)
         };
@@ -744,18 +748,15 @@ impl NativeDriver for Fd {
     }
 
     // Port of sys_drivers.c:1536 (fd_ready_async).
-    fn ready_async(&self, port: &DriverPort) {
-        let Some(data) = port.native_data::<SysDriverData>() else {
-            return;
-        };
+    fn ready_async(&self, port: &DriverPort, async_data: *mut std::ffi::c_void) {
+        let (res, err) = crate::raw::spawn_drv_async::ready_result(async_data);
+        let data = port
+            .native_data::<SysDriverData>()
+            .expect("live async fd port retains its driver data");
         let mut dd = data.dd.lock();
-        let Some(blocking) = dd.blocking.as_ref() else {
-            return;
-        };
-        let result = *blocking.result.lock();
-        match result {
-            Ok(n) if n > 0 => {
-                let Some(left) = port.deq(n) else {
+        match res {
+            n if n > 0 => {
+                let Some(left) = port.deq(n as usize) else {
                     drop(dd);
                     port.failure_posix(libc::EINVAL);
                     return;
@@ -776,14 +777,18 @@ impl NativeDriver for Fd {
                     }
                 } else {
                     // Data left to write.
-                    fd_async(port, &mut dd);
+                    drop(dd);
+                    fd_async(port, &data);
                 }
             }
-            Ok(_) => {}
-            Err(errno) if errno == libc::EAGAIN => fd_async(port, &mut dd),
-            Err(errno) => {
+            0 => {}
+            _ if err == libc::EAGAIN => {
                 drop(dd);
-                port.failure_posix(errno);
+                fd_async(port, &data);
+            }
+            _ => {
+                drop(dd);
+                port.failure_posix(err);
             }
         }
     }
@@ -791,27 +796,8 @@ impl NativeDriver for Fd {
 
 /// Queue `fd_async` (sys_drivers.c:1502): write the head of the driver queue on the async
 /// thread of the port's key.
-fn fd_async(port: &DriverPort, dd: &mut Dd) {
-    let Some(ofd) = dd.ofd().map(|ofd| ofd.fd) else {
-        return;
-    };
-    let Some(blocking) = dd.blocking.as_mut() else {
-        return;
-    };
-    let result = Arc::clone(&blocking.result);
-    let target = port.arc();
-    port.driver_async(
-        &mut blocking.pkey,
-        Box::new(move || {
-            let res = loop {
-                match target.writev_queue(ofd, MAXIOV) {
-                    Err(error) if error.raw_os_error() == Some(libc::EINTR) => continue,
-                    other => break other,
-                }
-            };
-            *result.lock() = res.map_err(|error| error.raw_os_error().unwrap_or(libc::EIO));
-        }),
-    );
+fn fd_async(port: &DriverPort, data: &SysDriverData) {
+    crate::raw::spawn_drv_async::submit(port, data);
 }
 
 /// Port of sys_drivers.c:1058 (outputv) for a command already flattened.
@@ -838,7 +824,7 @@ fn fd_outputv(port: &DriverPort, buf: &[u8]) {
             dd.busy = true;
             port.set_busy(true);
         }
-    } else if dd.blocking.is_none() {
+    } else if data.blocking.is_none() {
         // A non-blocking descriptor is written directly.
         let n = match sys::writev2(ofd, &header, buf) {
             Ok(n) if n == size => return,
@@ -868,7 +854,8 @@ fn fd_outputv(port: &DriverPort, buf: &[u8]) {
             dd.busy = true;
             port.set_busy(true);
         }
-        fd_async(port, &mut dd);
+        drop(dd);
+        fd_async(port, &data);
     }
 }
 

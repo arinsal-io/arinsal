@@ -112,6 +112,36 @@ pub(crate) fn common_id<T: Task>(process: &crate::Process<T>) -> u64 {
     unsafe { id.read() }
 }
 
+/// `p->current` and `p->i`: the task's two code-location words at `T::CURRENT_OFFSET` and
+/// `T::CODE_I_OFFSET` from `c_p`, read by another thread without the main lock. A task without
+/// either word reads zero.
+///
+/// Port of erts/emulator/beam/erl_trace.c:2357 (profile_runnable_proc: "We possibly don't have
+/// the MAIN_LOCK for the process p here. We assume that we can read from p->current and p->i
+/// atomically"), OTP-29.1.1.
+pub(crate) fn code_location<T: Task>(process: &crate::Process<T>) -> (usize, usize) {
+    const { assert!(crate::Process::<T>::TASK_OFFSET == 0) };
+    let read = |offset: Option<usize>| {
+        offset.map_or(0, |offset| {
+            let word = std::ptr::from_ref(process)
+                .cast::<u8>()
+                .wrapping_add(offset)
+                .cast::<usize>()
+                .cast_mut();
+            // SAFETY: the task is the first member of the process struct (asserted above) and its
+            // implementation declares a pointer-sized, pointer-aligned word at the offset, written
+            // in place before publication. The running thread rewrites it with plain stores, the
+            // way erts' `p->current` and `p->i` are; the read is one aligned word, so it sees an
+            // old or a new value, which is what erts assumes.
+            unsafe {
+                std::sync::atomic::AtomicUsize::from_ptr(word)
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            }
+        })
+    };
+    (read(T::CURRENT_OFFSET), read(T::CODE_I_OFFSET))
+}
+
 /// `p->psd`: the task's `AtomicPtr<ErtsPSD>` field at `T::PSD_OFFSET` from `c_p`, reached
 /// without the main lock (erts reads `p->psd` with `erts_atomic_read_nob` under whatever lock
 /// the slot needs).

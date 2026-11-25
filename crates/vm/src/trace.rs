@@ -107,8 +107,8 @@ pub(crate) struct CallActions {
 pub(crate) struct CallAcc {
     /// `BPF_TIME_TRACE_ACTIVE` and `BPF_MEM_TRACE_ACTIVE` bits of the breakpoint.
     pub(crate) flags: u32,
-    /// The function the process was accounted to before this call (`trace_bp::func_id`).
-    pub(crate) prev: Option<u32>,
+    /// The `ErtsCodeInfo` of the function the process was accounted to before this call.
+    pub(crate) prev: Option<usize>,
 }
 
 /// Return actions recorded for a native entry frame.
@@ -1149,7 +1149,7 @@ pub(crate) fn trace_cleaner_check(process: &Process) -> bool {
 pub(crate) fn handle_trace_clean_rpc(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
-    _arg: Option<Box<dyn std::any::Any + Send>>,
+    _arg: Option<crate::process::RpcArg>,
     _reds: Option<&mut i32>,
     _heap: Option<&mut Option<arinsal_term::message::MessageHeapBlock>>,
 ) -> Term {
@@ -2330,12 +2330,12 @@ pub(crate) fn call_event(
     vm: &mut Vm,
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
+    ci: usize,
     module: &str,
     function: &str,
     args: &[Term],
-    local: bool,
 ) -> Result<Vec<CallActions>, VmError> {
-    call_event_scope(vm, process, ctx, module, function, args, local, false)
+    call_event_scope(vm, process, ctx, ci, module, function, args)
 }
 
 /// Outcome of running a trace match specification for a call.
@@ -2445,11 +2445,10 @@ fn call_event_scope(
     vm: &mut Vm,
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
+    ci: usize,
     module: &str,
     function: &str,
     args: &[Term],
-    local: bool,
-    bif: bool,
 ) -> Result<Vec<CallActions>, VmError> {
     use crate::trace_bp::{
         BPF_MEM_TRACE_ACTIVE, BPF_TIME_TRACE_ACTIVE, HIT_COUNT_ACTIVE, HIT_GLOBAL, HIT_LOCAL,
@@ -2462,22 +2461,14 @@ fn call_event_scope(
         return Ok(Vec::new());
     }
     let arity = args.len() as u8;
-    let hits = crate::trace_bp::hits(process, module, function, arity);
+    let hits = crate::trace_bp::hits(process, ci);
     if hits.is_empty() {
         return Ok(Vec::new());
     }
     let mut actions = Vec::new();
-    // The export entry holds the global call trace, the function's code the others; a traced
-    // BIF dispatches through both.
-    let site_flags = if bif {
-        u32::MAX
-    } else if local {
-        !HIT_GLOBAL
-    } else {
-        HIT_GLOBAL
-    };
     for hit in hits {
-        let mut bp_flags = hit.flags & site_flags;
+        // The export entry's chain holds the global call trace, the function's code the others.
+        let mut bp_flags = hit.flags;
         let flags = active_session_flags(process, hit.session, pid);
         // Port of erts/emulator/beam/beam_bp.c:1017-1060 (do_session_breakpoint), OTP-29.1.1.
         let acc_flags = BPF_TIME_TRACE_ACTIVE | BPF_MEM_TRACE_ACTIVE;
@@ -2598,7 +2589,6 @@ fn call_event_scope(
             count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if bp_flags & acc_flags != 0 {
-            let ci = crate::trace_bp::func_id(module, function, arity);
             let mut prev = None;
             if bp_flags & BPF_TIME_TRACE_ACTIVE != 0
                 && let Some(bdt) = hit.time.as_ref()
@@ -2952,7 +2942,7 @@ pub(crate) fn call_acc_return(
     pid: Pid,
     session: u64,
     bp_flags: u32,
-    prev: Option<u32>,
+    prev: Option<usize>,
 ) {
     // Port of erts/emulator/beam/beam_bp.c (erts_call_trace_return) and
     // :1022 (get_tracer_ref): the return frame resolves its session through the process.
@@ -3178,12 +3168,12 @@ pub(crate) fn generic_breakpoint_actions(
     vm: &mut Vm,
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
+    ci: usize,
     module: &str,
     function: &str,
     args: &[Term],
-    local: bool,
 ) -> Result<Vec<NativeTraceAction>, VmError> {
-    let actions = call_event(vm, process, ctx, module, function, args, local)?;
+    let actions = call_event(vm, process, ctx, ci, module, function, args)?;
     let actions = dedupe_return_frames(process, actions, StackScan::Top);
     Ok(actions
         .into_iter()
@@ -3332,11 +3322,15 @@ pub(crate) fn return_through_trace_frame(
         TraceFrameKind::CallTraceReturn => {
             let session = session_of(2);
             let flags = data(process, 1) as u32;
+            // `prev_info ? make_cp(erts_codeinfo_to_code(prev_info)) : NIL`.
             let prev = process
                 .heap
                 .stack_get(0)
-                .and_then(Term::as_small)
-                .map(|prev| prev as u32);
+                .filter(|word| *word != Term::NIL)
+                .map(|word| {
+                    (word.tagged_word() as usize)
+                        .wrapping_sub(core::mem::size_of::<arinsal_term::ErtsCodeInfo>())
+                });
             if let Some(pid) = process.self_pid() {
                 call_acc_return(process, pid, session, flags, prev);
             }
@@ -3400,7 +3394,12 @@ pub(crate) fn push_native_trace_frame(
             frames.push((
                 TraceFrameKind::CallTraceReturn,
                 [
-                    acc.prev.map_or(Term::NIL, |prev| small(i64::from(prev))),
+                    // Port of beam_bp.c:1144 (`make_cp(erts_codeinfo_to_code(prev_info))`).
+                    acc.prev.map_or(Term::NIL, |prev| {
+                        crate::proc_create::native_continuation_term(
+                            prev + core::mem::size_of::<arinsal_term::ErtsCodeInfo>(),
+                        )
+                    }),
                     small(i64::from(acc.flags)),
                     session_word(action.session),
                 ],
@@ -4289,22 +4288,9 @@ pub extern "C" fn erts_call_trace_return(
     else {
         return;
     };
-    let previous = if previous_info.is_null() {
-        None
-    } else {
-        let Some((module, function, arity)) =
-            crate::raw::beam_common_ffi::code_mfa(previous_info as usize as u64)
-        else {
-            return;
-        };
-        let names = global_atoms();
-        let (Some(module), Some(function)) = (names.text(module), names.text(function)) else {
-            return;
-        };
-        u8::try_from(arity)
-            .ok()
-            .map(|arity| crate::trace_bp::func_id(module, function, arity))
-    };
+    // Port of erts/emulator/beam/jit/arm/instr_trace.cpp:173-195 (emit_i_call_trace_return): the
+    // fragment passes the `ErtsCodeInfo` of a CP word and null otherwise.
+    let previous = (!previous_info.is_null()).then_some(previous_info as usize);
     call_acc_return(process, pid, session, flags, previous);
 }
 
@@ -5496,16 +5482,14 @@ mod tests {
             Tracer::Pid(Pid::new(7005, 1)),
         );
         let session_id = session.key();
+        // A real export entry holds the global call trace.
+        let functions = crate::natives::proc::bp_functions("erlang", "self", Some(0));
+        assert_eq!(functions.len(), 1);
+        assert_ne!(functions[0].export_ci, 0);
         crate::trace_bp::set_trace_pattern(
             &process,
             session_id,
-            &[crate::trace_bp::BpFunction {
-                module: "trace_test".into(),
-                function: "function".into(),
-                arity: 0,
-                entry: 0,
-                exported: true,
-            }],
+            &functions,
             None,
             None,
             crate::trace_bp::BreakOp::Set,
@@ -5516,9 +5500,7 @@ mod tests {
             crate::trace_bp::function_info(
                 process,
                 session_id,
-                "trace_test",
-                "function",
-                0,
+                &functions[0],
                 crate::trace_bp::WANT_TRACE,
                 false,
             )
@@ -5529,16 +5511,10 @@ mod tests {
         let session_ref = session_object_for_process(&process, session_id).unwrap();
         let runtime = process.runtime.as_ref().unwrap();
         assert!(begin_destroy_session(runtime, session_ref.get()));
-        let functions = [crate::trace_bp::BpFunction {
-            module: "trace_test".into(),
-            function: "function".into(),
-            arity: 0,
-            entry: 0,
-            exported: true,
-        }];
-        let functions = crate::trace_bp::stage_clear_session(&process, session_id, &functions);
+        let cleared = crate::trace_bp::stage_clear_session(&process, session_id, &functions);
         crate::trace_bp::commit_staged(&process);
-        crate::trace_bp::consolidate_staged(&process, &functions);
+        crate::trace_bp::consolidate_staged(&process, &cleared);
+        crate::trace_bp::free_breakpoints(&process);
         finish_destroy_session(runtime, &session_ref);
         similar_asserts::assert_eq!(traced(&process), 0);
         assert!(!begin_destroy_session(runtime, session_ref.get()));

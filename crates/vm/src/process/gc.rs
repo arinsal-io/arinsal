@@ -119,37 +119,20 @@ impl Process {
     // Port of erts/emulator/beam/erl_process.c:11823-11935 (erts_set_gc_state), OTP-29.1.1.
     pub(crate) fn erts_set_gc_state_enable(&mut self) -> bool {
         self.heap.set_gc_enabled(true);
-        let Some(delayed) =
-            crate::proc_create::raw::erts_psd_get_mut::<crate::signals::SysTaskQueues>(
-                &mut self.psd,
-                crate::proc_create::raw::ERTS_PSD_DELAYED_GC_TASK_QS,
-            )
-        else {
-            return false;
-        };
-        if delayed.is_empty() {
-            return false;
-        }
-        let delayed = std::mem::take(delayed);
-        crate::proc_create::raw::erts_psd_set::<crate::signals::SysTaskQueues>(
+        // `dgc_tsk_qs = ERTS_PROC_GET_DELAYED_GC_TASK_QS(c_p); if (!dgc_tsk_qs) return 0;`
+        let Some(delayed) = crate::proc_create::raw::erts_psd_set::<crate::signals::SysTaskQueues>(
             &mut self.psd,
             crate::proc_create::raw::ERTS_PSD_DELAYED_GC_TASK_QS,
             None,
-        );
-        let sys_tasks = &mut self.cold_mut().sys_tasks;
-        sys_tasks.push_delayed_front(delayed);
-        let priority = sys_tasks.highest_priority();
-        // erl_process.c:11921-11927: `erts_atomic32_read_bset_nob(&c_p->state,
-        // DELAYED_SYS | ACTIVE_SYS | SYS_TASKS, ACTIVE_SYS | SYS_TASKS)` on `c_p` itself, at
-        // the task priority the delayed queue kept elevated.
-        if let Some(priority) = priority {
-            arinsal_sched::erts_proc_sched_data_ref(self, |esdp| {
-                arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-                    ctx.set_active_sys(priority);
-                    ctx.update_sys_task_state(Some(priority), None);
-                })
-            });
-        }
+        ) else {
+            return false;
+        };
+        // erl_process.c:11843-11938: under STATUS the delayed tasks go in front of
+        // `c_p->sys_task_qs`, and `erts_atomic32_read_bset_nob(&c_p->state,
+        // DELAYED_SYS | ACTIVE_SYS | SYS_TASKS, ACTIVE_SYS | SYS_TASKS)` follows.
+        arinsal_sched::erts_proc_sched_data_ref(self, |esdp| {
+            arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.move_delayed_gc_tasks(*delayed))
+        });
         true
     }
 

@@ -436,6 +436,8 @@ impl Runtime {
         let scheduler_options = arinsal_args::active_scheduler_options().0;
         let config = Config {
             workers,
+            // erl_init.c (erl_start): count the system message dispatcher and I/O poll threads.
+            additional_managed_threads: 1 + crate::check_io::erts_no_poll_threads(),
             // Port of erl_process.c:9633-9638 (erts_schedule's selected context_reds),
             // OTP-29.1.1.
             reductions: crate::erl_init::modified_timing_context_reds().unwrap_or(4_000),
@@ -496,6 +498,7 @@ impl Runtime {
     // Port of erts/emulator/beam/erl_process.c:8909 (erts_start_schedulers), OTP-29.1.1.
     pub(crate) fn erts_start_schedulers(&self) -> Result<(), VmError> {
         self.scheduler()?.erts_start_schedulers();
+        crate::check_io::erts_start_poll_threads();
         Ok(())
     }
 }

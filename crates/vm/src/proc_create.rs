@@ -347,8 +347,11 @@ pub struct Process {
     /// The arm Rust process_main's next native entry: its `c_p->i` until arm's process_main is
     /// generated. On x86 the one word is `c_p->i` itself (`heap.abi.i`), written by the yield
     /// sites and context_switch* as in erts.
+    ///
+    /// One word, zero for none, which another thread reads without the main lock
+    /// (`profile_runnable_proc` reads `p->i`).
     #[cfg(target_arch = "aarch64")]
-    native_pc: Option<usize>,
+    native_pc: std::sync::atomic::AtomicUsize,
     /// The rare per-slice conditions, one bit each (`SLOW_*`): the slice fast path runs only
     /// while this is zero. Every field behind a bit is private and has setters that keep it.
     // Port of erts/emulator/beam/erl_process.h (`p->state` and `p->flags` as the one word
@@ -1431,8 +1434,6 @@ pub(crate) struct SliceWork {
     /// job may access any term on the heap, literals included, until it stops
     /// (`trap_state->block_rla_ref`, erl_process.c:14374).
     pub(crate) rla_block: Option<arinsal_pterm::RlaBlock>,
-    /// Whether this process currently has a runnable profile activation.
-    pub(crate) profile_active: bool,
     /// Call site (module, ip) of a traced native BIF whose call event was emitted and which
     /// yielded before finishing, with the trace actions its return events still need.
     /// Receive-timeout pause of the active suspends (erts `common.timer` as `ErtsPausedProcTimer`).
@@ -1453,10 +1454,7 @@ impl SliceWork {
     /// Whether any of the fields holds work for the next slice.
     #[inline]
     pub(crate) fn any(&self) -> bool {
-        self.timer_pause.is_some()
-            || self.profile_active
-            || self.dirty_exited
-            || self.rla_block.is_some()
+        self.timer_pause.is_some() || self.dirty_exited || self.rla_block.is_some()
     }
 }
 
@@ -1481,14 +1479,6 @@ pub(crate) struct ProcessCold {
     /// Operand registers of `apply` calls in progress. A callee may collect before it
     /// yields back to re-execute the apply, so these stay GC roots until it returns.
     pub(crate) apply_roots: Vec<Term>,
-    /// Set while the process handles its signals before executing code (erts
-    /// `ERTS_PSFLG_RUNNING_SYS`): the only place system tasks execute (erl_process.c
-    /// execute_sys_tasks), as no Erlang, native or BIF code is half-way done; a potentially
-    /// long GC request there moves the process to a dirty CPU scheduler.
-    pub(crate) sys_task_point: bool,
-    /// erts `p->sys_task_qs`: the system tasks whose ordered signal was handled, until
-    /// `execute_sys_tasks` runs them.
-    pub(crate) sys_tasks: crate::signals::SysTaskQueues,
     /// erts `c_p->dirty_sys_tasks`: tasks answered once the dirty scheduler has run the
     /// collection the process was scheduled out for (`save_dirty_task`).
     pub(crate) dirty_sys_tasks: Vec<crate::signals::Pending>,
@@ -1750,6 +1740,9 @@ impl Process {
     /// No native continuation: the process runs in the interpreter.
     #[cfg(target_arch = "aarch64")]
     pub(crate) const SLOW_NO_NATIVE_PC: u32 = 1 << 6;
+    /// Offset of the `native_pc` word from `c_p`, which `p->i` readers of another thread use.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) const NATIVE_PC_OFFSET: usize = std::mem::offset_of!(Process, native_pc);
     /// The signal probe is not installed yet.
     pub(crate) const SLOW_NO_PROBE: u32 = 1 << 8;
     /// The `SLOW_*` word of a new process.
@@ -1772,7 +1765,7 @@ impl Process {
             slow |= Self::SLOW_SIG_CONT;
         }
         #[cfg(target_arch = "aarch64")]
-        if self.native_pc.is_none() {
+        if self.native_pc.load(std::sync::atomic::Ordering::Relaxed) == 0 {
             slow |= Self::SLOW_NO_NATIVE_PC;
         }
         if self.signal_probe.is_none() {
@@ -1808,7 +1801,10 @@ impl Process {
         #[cfg(target_arch = "x86_64")]
         return (!self.heap.abi.i.is_null()).then_some(self.heap.abi.i as usize);
         #[cfg(target_arch = "aarch64")]
-        return self.native_pc;
+        return std::num::NonZeroUsize::new(
+            self.native_pc.load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .map(std::num::NonZeroUsize::get);
     }
     /// `c_p->i = pc` (see [`Self::native_pc`]).
     #[inline(always)]
@@ -1819,7 +1815,8 @@ impl Process {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            self.native_pc = pc;
+            self.native_pc
+                .store(pc.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
             self.set_slow(Self::SLOW_NO_NATIVE_PC, pc.is_none());
         }
     }
@@ -2079,7 +2076,7 @@ impl Process {
                 arity: 0,
             },
             #[cfg(target_arch = "aarch64")]
-            native_pc: None,
+            native_pc: std::sync::atomic::AtomicUsize::new(0),
             slow: Self::SLOW_INIT,
             gc_live: 0,
             return_trace_frames: 0,

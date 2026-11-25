@@ -120,6 +120,7 @@ pub extern "C" fn arinsal_beamasm_native_trace_return(
 /// `ERTS_VBUMP_REDS`: take `reds` from the slice without counting them in the process's own
 /// reductions; the part beyond what is left ends the slice.
 // Port of erts/emulator/beam/bif.h:85 (ERTS_VBUMP_REDS), OTP-29.1.1.
+#[inline(always)]
 pub(crate) fn vbump_reds(process: &mut crate::Process, reds: i32) {
     if process.heap.abi.fcalls >= reds {
         process.heap.abi.fcalls -= reds;
@@ -813,7 +814,8 @@ pub(crate) fn resolve_apply(
     let mut arity = 0_usize;
     let mut list = args;
     while let Some((head, tail)) = crate::lists::split(list) {
-        if arity == registers.x_reg_array.len() - 1 {
+        // `arity < (MAX_REG - 1)`: the three extra scheduler slots are not argument registers.
+        if arity >= crate::proc_create::MAX_REG - 1 {
             return apply_error(
                 process,
                 registers,

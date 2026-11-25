@@ -3,12 +3,13 @@
 // ERTS_MAGIC_BIN_DESTRUCTOR) and erl_bif_unique.c (magic_ref_table,
 // erts_magic_ref_lookup_bin__, erts_magic_ref_save_bin__, erts_magic_ref_remove_bin), OTP-29.1.1.
 //
-//! The magic binary block: one `ERTS_ALC_T_BINARY` allocation laid out as `ErtsMagicBinary`
+//! The magic binary block: one typed allocation laid out as `ErtsMagicBinary`
 //! (`flags`, `apparent_size`, `refc`, `orig_size`, `destructor`, `refn`, `alloc_type`, then the
 //! payload), and the raw accesses to it. All `unsafe` for magic binaries lives here.
 
 use arinsal_alloc::typed::{
-    BIN_FLAG_MAGIC, ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free,
+    BIN_FLAG_MAGIC, ErtsAlcType, MAGIC_INDIRECTION_SIZE, erts_alloc_enomem, erts_alloc_fnf,
+    erts_free,
 };
 use std::collections::HashMap;
 use std::ptr::NonNull;
@@ -412,10 +413,32 @@ impl MagicBin {
         Self::with_orig_size_and_refn(payload, MAGIC_BIN_DATA_OFFSET + payload_size, refn)
     }
 
+    /// `erts_create_magic_indirection`: a magic binary containing one word in fix_alloc.
+    // Port of erts/emulator/beam/erl_binary.h (erts_create_magic_indirection), OTP-29.1.1.
+    pub fn create_magic_indirection<T: MagicPayload>(payload: T, refn: Option<[u32; 3]>) -> Self {
+        const {
+            assert!(size_of::<T>() == size_of::<usize>());
+            assert!(align_of::<T>() <= align_of::<usize>());
+            assert!(trailing_offset::<T>(1) == MAGIC_INDIRECTION_SIZE);
+        }
+        let mut refn =
+            refn.unwrap_or_else(|| refn_for_key(NEXT_ID.fetch_add(1, Ordering::Relaxed)));
+        refn[1] |= 1 << 17;
+        // On 64-bit targets u.unaligned.data and u.aligned.data have the same offset.
+        Self::create_x(
+            ErtsAlcType::MINDIRECTION,
+            payload,
+            0,
+            1,
+            MAGIC_BIN_DATA_OFFSET + size_of::<T>(),
+            refn,
+        )
+    }
+
     // Port of erts/emulator/beam/erl_binary.h (erts_create_magic_binary_x), OTP-29.1.1: one
     // allocation, header then aligned payload; the creator holds the first count.
     fn create<T: MagicPayload>(payload: T, orig_size: usize, refn: [u32; 3]) -> Self {
-        Self::create_x(payload, 0, 1, orig_size, refn)
+        Self::create_x(ErtsAlcType::BINARY, payload, 0, 1, orig_size, refn)
     }
 
     /// `erts_create_magic_binary_x(size, ...)` for a payload followed by `trailing` zeroed bytes
@@ -428,7 +451,14 @@ impl MagicBin {
         mut refn: [u32; 3],
     ) -> Self {
         refn[1] |= 1 << 17;
-        Self::create_x(payload, trailing, trailing_align, orig_size, refn)
+        Self::create_x(
+            ErtsAlcType::BINARY,
+            payload,
+            trailing,
+            trailing_align,
+            orig_size,
+            refn,
+        )
     }
 
     /// Mutates an inline payload that is confined to this process's trap continuation.
@@ -498,10 +528,11 @@ impl MagicBin {
     }
 
     // Port of erts/emulator/beam/erl_binary.h (erts_create_magic_binary_x), OTP-29.1.1: the
-    // block comes from `erts_alloc_fnf(ERTS_ALC_T_BINARY)` and starts at count zero; the first
+    // block comes from `erts_alloc_fnf(alloc_type)` and starts at count zero; the first
     // count is the `erts_refc_inc` of the caller that makes the reference (`erts_mk_magic_ref`,
     // `enif_alloc_resource`).
     fn create_x<T: MagicPayload>(
+        alloc_type: ErtsAlcType,
         payload: T,
         trailing: usize,
         trailing_align: usize,
@@ -515,7 +546,6 @@ impl MagicBin {
         );
         let tail = trailing_offset::<T>(trailing_align);
         let size = tail.checked_add(trailing).expect("magic binary layout");
-        let alloc_type = ErtsAlcType::BINARY;
         let Ok(raw) = erts_alloc_fnf(alloc_type, size) else {
             erts_alloc_enomem(alloc_type, size)
         };

@@ -294,7 +294,7 @@ impl Process {
     #[inline(always)]
     pub(super) fn fetched(&mut self, queued: usize) {
         if self.inbox.len() > queued {
-            crate::natives::erts_debug::after_message_queue_change(self);
+            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
         }
     }
 
@@ -534,7 +534,7 @@ impl Process {
         if !self.inbox.is_empty() && self.hibernated() {
             Self::erts_proc_notify_new_message(ctx);
         }
-        crate::natives::erts_debug::after_message_queue_change(self);
+        crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
         done
     }
 
@@ -937,11 +937,6 @@ impl Process {
                 // and is_alive_response (:3625), OTP-29.1.1.
                 crate::signals::alive_response(self, ctx, from, id, true);
                 1
-            }
-            arinsal_sched::Signal::SysTask(task) => {
-                // Port of erts/emulator/beam/erl_process.c:11518 (sched_sig_sys_task), OTP-29.1.1.
-                crate::signals::handle_sys_task(self, ctx, &task);
-                8
             }
             arinsal_sched::Signal::DistLink(shared) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_LINK,
@@ -1357,7 +1352,11 @@ impl Process {
 
     /// Port of erts/emulator/beam/erl_proc_sig_queue.c:8585 (getting_linked), OTP-29.1.1.
     fn trace_getting_linked(&mut self, ctx: &mut RunCtx<'_, crate::Process>, linker: Pid) {
-        if let Some(linker) = linker.to_term() {
+        // `trace_proc` tests the tracing flags before it touches `linker`; here the pid term
+        // is built from the pid data, so the flags are tested first.
+        if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS)
+            && let Some(linker) = linker.to_term()
+        {
             crate::trace::emit(
                 None,
                 self,
@@ -1372,7 +1371,11 @@ impl Process {
 
     /// Port of erts/emulator/beam/erl_proc_sig_queue.c:8578 (getting_unlinked), OTP-29.1.1.
     fn trace_getting_unlinked(&mut self, ctx: &mut RunCtx<'_, crate::Process>, unlinker: Pid) {
-        if let Some(unlinker) = unlinker.to_term() {
+        // `trace_proc` tests the tracing flags before it touches `unlinker`; here the pid term
+        // is built from the pid data, so the flags are tested first.
+        if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS)
+            && let Some(unlinker) = unlinker.to_term()
+        {
             crate::trace::emit(
                 None,
                 self,
@@ -1479,16 +1482,27 @@ impl Process {
 pub(crate) type RpcFunc = fn(
     &mut Process,
     &mut RunCtx<'_, crate::Process>,
-    Option<Box<dyn std::any::Any + Send>>,
+    Option<RpcArg>,
     Option<&mut i32>,
     Option<&mut Option<arinsal_term::message::MessageHeapBlock>>,
 ) -> Term;
+
+/// `void *arg` of an `ErtsProcSigRPC`: the argument struct of the rpc function it is sent with.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:213 (ErtsProcSigRPC.arg), OTP-29.1.1.
+pub(crate) enum RpcArg {
+    /// `ErtsSetupConnDistCtrl` of `setup_connection_distctrl` (dist.c).
+    SetupConnDistCtrl(crate::dist::SetupConnDistCtrl),
+    /// `ErtsProcessFlag3Args` of `exec_process_flag_3` (bif.c).
+    ProcessFlag3(crate::natives::proc::ProcessFlag3Args),
+    /// The `ErtsProcSysTask` of `sched_sig_sys_task` (erl_process.c) and its `st->prio`.
+    SysTask(Box<crate::signals::Pending>, arinsal_sched::Priority),
+}
 
 /// The `func` and `arg` of an `ErtsProcSigRPC`, carried by [`arinsal_sched::RpcRequest::call`].
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:213 (ErtsProcSigRPC), OTP-29.1.1.
 pub(crate) struct ProcSigRpc {
     func: RpcFunc,
-    arg: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    arg: Mutex<Option<RpcArg>>,
 }
 
 /// Send `func(arg)` to run in process `to`. With `reply` the result is the reference the caller
@@ -1501,7 +1515,23 @@ pub(crate) fn erts_proc_sig_send_rpc_request(
     to: Pid,
     reply: bool,
     func: RpcFunc,
-    arg: Option<Box<dyn std::any::Any + Send>>,
+    arg: Option<RpcArg>,
+) -> Result<Option<Term>, VmError> {
+    erts_proc_sig_send_rpc_request_prio(c_p, ctx, to, reply, func, arg, None)
+}
+
+/// [`erts_proc_sig_send_rpc_request`] elevating the target's signal handling to `prio` (`None`:
+/// the caller's user priority, `prio == -1`).
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:3378 (erts_proc_sig_send_rpc_request_prio),
+// OTP-29.1.1.
+pub(crate) fn erts_proc_sig_send_rpc_request_prio(
+    c_p: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    to: Pid,
+    reply: bool,
+    func: RpcFunc,
+    arg: Option<RpcArg>,
+    prio: Option<arinsal_sched::Priority>,
 ) -> Result<Option<Term>, VmError> {
     let (id, res) = if reply {
         let id = c_p.next_ref();
@@ -1519,7 +1549,7 @@ pub(crate) fn erts_proc_sig_send_rpc_request(
     match ctx.signal(to, signal) {
         Ok(()) => {
             // maybe_elevate_sig_handling_prio(c_p, -1, to)
-            crate::signals::elevate_for_signal_request(c_p, ctx, to)
+            crate::signals::elevate_for_signal_request(c_p, ctx, to, prio)
                 .expect("elevating a queued RPC signal has no failure path in erts");
             Ok(Some(res))
         }

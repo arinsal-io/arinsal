@@ -41,6 +41,7 @@ impl ErtsSchedulerSleepInfo {
     pub(crate) fn new(flags: u32, psi: fn()) -> Self {
         Self {
             flags: AtomicU32::new(flags),
+            // Port of `ethr_event_init` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
             event: ThreadEvent::new(),
             aux_work: AtomicU32::new(0),
             psi,
@@ -174,34 +175,35 @@ pub(crate) fn sched_wait_clear(ssi: &ErtsSchedulerSleepInfo, flgs: u32) {
     }
 }
 
-/// `erts_tse_twait(ssi->event, timeout)` repeated while it returns EINTR, as scheduler_wait
-/// does: returns when the event is set or `deadline` passes.
-///
-/// macOS coalesces kernel timers (a timed condvar wait overshoots by about 1.5 ms, a full
-/// extra millisecond on every Erlang timer); erts' ethr_event waits there with `select`,
-/// which does not. The coarse part of the wait is shortened by that overshoot and the rest is
-/// spent yielding until the deadline or the set.
-// Port of erts/lib_src/pthread/ethr_event.c (wait__, ethr_event_twait), OTP-29.1.1.
+/// `erts_tse_twait(ssi->event, timeout)` repeated while it returns EINTR, as `scheduler_wait`
+/// does: returns when the event is set or `deadline` passes. The event checks a pending set
+/// before treating a zero timeout as expired, as `wait__` does.
+// Port of erts/emulator/beam/erl_process.c (scheduler_wait) and
+// erts/lib_src/pthread/ethr_event.c (wait__), OTP-29.1.1.
 pub(crate) fn tse_twait_until(ssi: &ErtsSchedulerSleepInfo, deadline: Instant) {
-    const SLACK: Duration = if cfg!(target_os = "macos") {
-        Duration::from_micros(2_500)
-    } else {
-        Duration::ZERO
-    };
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return;
-        }
-        let left = deadline - now;
-        let coarse = left.saturating_sub(SLACK);
-        if coarse >= Duration::from_micros(200) || SLACK.is_zero() {
-            if ssi.event.twait(coarse.max(Duration::from_micros(1))) {
+    #[cfg(target_os = "macos")]
+    {
+        loop {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            if ssi.event.twait(timeout) {
                 return;
             }
-        } else {
-            std::thread::yield_now();
-            if ssi.event.try_take() {
+            if Instant::now() >= deadline {
+                return;
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            if ssi
+                .event
+                .twait((deadline - now).max(Duration::from_micros(1)))
+            {
                 return;
             }
         }

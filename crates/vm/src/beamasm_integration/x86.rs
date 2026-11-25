@@ -246,10 +246,11 @@ pub(crate) struct CompiledVersion {
     _loc_index_to_cover_id_owner: Option<Vec<u32>>,
 }
 
-/// Sets or clears `ERTS_ASM_BP_FLAG_BP` on the traced functions of `module`.
-// Port of erts/emulator/beam/beam_bp.c (consolidate_bp_data: erts_asm_bp_set_flag /
-// erts_asm_bp_unset_flag with ERTS_ASM_BP_FLAG_BP), OTP-29.1.1.
-pub(crate) fn patch_native_breakpoints(module_id: usize, wanted: &[(&str, u8, bool)]) {
+/// Sets or clears `ERTS_ASM_BP_FLAG_BP` on the functions with code info `ci` of module
+/// `module_id`.
+// Port of erts/emulator/beam/beam_bp.c (erts_install_breakpoints, uninstall_breakpoint:
+// erts_asm_bp_set_flag / erts_asm_bp_unset_flag with ERTS_ASM_BP_FLAG_BP), OTP-29.1.1.
+pub(crate) fn patch_native_breakpoints(module_id: usize, wanted: &[(usize, bool)]) {
     if wanted.is_empty() {
         return;
     }
@@ -261,16 +262,10 @@ pub(crate) fn patch_native_breakpoints(module_id: usize, wanted: &[(&str, u8, bo
         let Some(version) = crate::load::native_code_version(&tables.code_meta, id) else {
             continue;
         };
-        for &(function, arity, enabled) in wanted {
-            let Some(ci) = global_atoms()
-                .get(function)
-                .and_then(|atom| {
-                    crate::natives::nif::get_func_ix(version.code_header(), atom, arity)
-                })
-                .and_then(|index| version.function(index))
-            else {
+        for &(ci, enabled) in wanted {
+            if !version.contains_code(ci) {
                 continue;
-            };
+            }
             if enabled {
                 version.erts_asm_bp_set_flag(ci, ERTS_ASM_BP_FLAG_BP);
             } else {
@@ -384,6 +379,15 @@ impl CompiledVersion {
         let code_rw = ci + std::mem::size_of::<ErtsCodeInfo>() - self.code_start;
         self.with_memory(|memory| memory.write(code_rw + prologue, &code[prologue..]))
             .expect("function body inside the module's code");
+    }
+
+    /// `ci_rw->gen_bp = value` through the writable alias of the code.
+    // Port of erts/emulator/beam/beam_bp.c (erts_writable_code_ptr + `ci_rw->gen_bp`),
+    // OTP-29.1.1.
+    pub(crate) fn write_gen_bp(&self, ci: usize, value: usize) {
+        let at = ci + std::mem::offset_of!(ErtsCodeInfo, gen_bp);
+        self.with_memory(|memory| memory.write(at - self.code_start, &value.to_ne_bytes()))
+            .expect("code info inside the module's code");
     }
 
     /// Whether `address` lies in this version's code.

@@ -208,17 +208,36 @@ impl Task for Process {
         })
     }
 
-    // Port of erts/emulator/beam/erl_process.c:6809-6818 (schedule_out_process:
-    // `profile_runnable_proc(p, am_inactive)`), OTP-29.1.1. `profile_active` pairs it with the
-    // `active` the next schedule-in reports.
-    fn profile_runnable_proc(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData, active: bool) {
-        if !crate::natives::misc::profile_runnable_procs() {
-            return;
-        }
-        esdp.with_ctx(c_p, |process, ctx| {
-            crate::natives::misc::profile_process_event(process, ctx, active);
-            process.slice_mut().profile_active = active;
-        })
+    // Port of erts/emulator/beam/erl_trace.c (erts_system_profile_flags.runnable_procs), OTP-29.1.1.
+    fn runnable_procs_profiled() -> bool {
+        crate::natives::misc::profile_runnable_procs()
+    }
+
+    // Port of erts/emulator/beam/erl_process.h (`p->current`, `p->i`), OTP-29.1.1. On aarch64
+    // `p->i` is the word the Rust process_main enters next ([`Process::native_pc`]).
+    const CURRENT_OFFSET: Option<usize> = Some(
+        std::mem::offset_of!(Process, heap)
+            + std::mem::offset_of!(arinsal_term::ProcessHeap, abi)
+            + std::mem::offset_of!(arinsal_term::NativeAbi, current),
+    );
+    #[cfg(target_arch = "x86_64")]
+    const CODE_I_OFFSET: Option<usize> = Some(
+        std::mem::offset_of!(Process, heap)
+            + std::mem::offset_of!(arinsal_term::ProcessHeap, abi)
+            + std::mem::offset_of!(arinsal_term::NativeAbi, i),
+    );
+    #[cfg(target_arch = "aarch64")]
+    const CODE_I_OFFSET: Option<usize> = Some(Process::NATIVE_PC_OFFSET);
+
+    fn profile_runnable_proc(
+        id: Pid,
+        exiting: bool,
+        current: usize,
+        i: usize,
+        active: bool,
+        delay: arinsal_sched::UnmanagedDelay<'_>,
+    ) {
+        crate::natives::misc::profile_runnable_proc(id, exiting, current, i, active, delay);
     }
 
     fn scheduler_shutdown(&mut self) {
@@ -607,16 +626,6 @@ impl Process {
             // run; it ends at once.
             ctx.erts_proc_exit_free(self);
             return false;
-        }
-        // Profiling allocates no side record unless runnable-proc profiling is actually on.
-        // Port of erts/emulator/beam/erl_process.c:6978-6992 (schedule_process_sys_task and
-        // the enqueue paths test erts_system_profile_flags.runnable_procs before
-        // profile_runnable_proc), OTP-29.1.1: without profiling this is one flag test.
-        if crate::natives::misc::profile_runnable_procs()
-            && !self.slice().is_some_and(|work| work.profile_active)
-        {
-            crate::natives::misc::profile_process_event(self, ctx, true);
-            self.slice_mut().profile_active = true;
         }
         if self.dirty_exiting() {
             // Exited by a dirty signal handler while queued for a dirty scheduler: the exit

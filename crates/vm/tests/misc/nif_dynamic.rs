@@ -1813,6 +1813,24 @@ fn nif_thread_send_whereis_and_self_match_erts() {
             enif_free_env(msg_env);
             return sent ? enif_make_atom(env, "ok") : enif_make_atom(env, "not_sent");
         }
+        static ERL_NIF_TERM chain_send(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+            ErlNifPid to;
+            ErlNifEnv* msg_env = enif_alloc_env();
+            ERL_NIF_TERM values = enif_make_list(msg_env, 0);
+            ERL_NIF_TERM msg;
+            int i, sent;
+            (void)argc;
+            if (!enif_get_local_pid(env, argv[0], &to)) {
+                enif_free_env(msg_env);
+                return enif_make_badarg(env);
+            }
+            for (i = 0; i < 600; ++i)
+                values = enif_make_list_cell(msg_env, enif_make_int(msg_env, i), values);
+            msg = enif_make_tuple2(msg_env, enif_make_atom(msg_env, "large_env"), values);
+            sent = enif_send(env, &to, msg_env, msg);
+            enif_free_env(msg_env);
+            return sent ? enif_make_atom(env, "ok") : enif_make_atom(env, "not_sent");
+        }
         static void* thread_main(void* arg) {
             job_t* job = (job_t*)arg;
             ErlNifPid found;
@@ -1845,16 +1863,18 @@ fn nif_thread_send_whereis_and_self_match_erts() {
         static ErlNifFunc funcs[] = {
             {"self_pid", 0, self_pid, 0},
             {"env_send", 1, env_send, 0},
+            {"chain_send", 1, chain_send, 0},
             {"thread_send", 2, thread_send, 0}};
         ERL_NIF_INIT(nifthr, funcs, NULL, NULL, NULL, NULL)
         "#,
     );
     let source = format!(
         r#"-module(nifthr).
-        -export([run/0, self_pid/0, env_send/1, thread_send/2]).
-        -nifs([self_pid/0, env_send/1, thread_send/2]).
+        -export([run/0, self_pid/0, env_send/1, chain_send/1, thread_send/2]).
+        -nifs([self_pid/0, env_send/1, chain_send/1, thread_send/2]).
         self_pid() -> erlang:nif_error(not_loaded).
         env_send(_) -> erlang:nif_error(not_loaded).
+        chain_send(_) -> erlang:nif_error(not_loaded).
         thread_send(_, _) -> erlang:nif_error(not_loaded).
         recv() -> receive M -> M after 2000 -> timeout end.
         run() ->
@@ -1879,8 +1899,11 @@ fn nif_thread_send_whereis_and_self_match_erts() {
                        || W <- Workers],
             FromEnv = [receive {{from_env, W}} -> W after 2000 -> timeout end || W <- Workers],
             Threads = [recv() || _ <- Workers],
+            LargeSent = chain_send(Parent),
+            Large = recv(),
             unregister(nifthr_target),
-            {{SelfOk, Sent, FromThread, Missing, FromThread2, Results, FromEnv =:= Workers, Threads}}."#,
+            {{SelfOk, Sent, FromThread, Missing, FromThread2, Results, FromEnv =:= Workers,
+              Threads, LargeSent, Large}}."#,
         dir.join("nifthr").display()
     );
     compile_beam(&erl, &dir, "nifthr", &source);

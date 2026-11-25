@@ -90,11 +90,6 @@ pub enum SigOp {
 /// `ErtsProc2PortSigCallback`: runs the operation or its abort; returns reductions.
 pub type SigCallback = Box<dyn FnOnce(SigOp) -> i32 + Send>;
 
-/// The `ERTS_PORT_TASK_DIST_CMD` task: `erts_dist_command(pp, initial_reds)` with the
-/// reductions left in the port's run (`CONTEXT_REDS - pp->reds`), or its abort; returns the
-/// reductions used.
-pub type DistCmdCallback = Box<dyn FnOnce(SigOp, i32) -> i32 + Send>;
-
 /// A process to port signal to schedule (`ErtsProc2PortSigData`).
 pub struct ProcSig {
     /// Process data of the sending process, or [`INVALID_CALLER`].
@@ -127,7 +122,7 @@ enum TaskKind {
     },
     /// `ERTS_PORT_TASK_DIST_CMD`: the port drains the distribution output queue of its
     /// connection.
-    DistCmd(Mutex<Option<DistCmdCallback>>),
+    DistCmd,
 }
 
 /// `ErtsPortTask`.
@@ -162,14 +157,14 @@ impl PortTask {
     fn caller(&self) -> u64 {
         match &self.kind {
             TaskKind::ProcSig { caller, .. } => *caller,
-            TaskKind::Timeout(_) | TaskKind::Io { .. } | TaskKind::DistCmd(_) => INVALID_CALLER,
+            TaskKind::Timeout(_) | TaskKind::Io { .. } | TaskKind::DistCmd => INVALID_CALLER,
         }
     }
 
     fn size(&self) -> usize {
         match &self.kind {
             TaskKind::ProcSig { size, .. } => *size,
-            TaskKind::Timeout(_) | TaskKind::Io { .. } | TaskKind::DistCmd(_) => 0,
+            TaskKind::Timeout(_) | TaskKind::Io { .. } | TaskKind::DistCmd => 0,
         }
     }
 
@@ -183,14 +178,7 @@ impl PortTask {
     fn take_callback(&self) -> Option<SigCallback> {
         match &self.kind {
             TaskKind::ProcSig { callback, .. } => callback.lock().take(),
-            TaskKind::Timeout(_) | TaskKind::Io { .. } | TaskKind::DistCmd(_) => None,
-        }
-    }
-
-    fn take_dist_cmd(&self) -> Option<DistCmdCallback> {
-        match &self.kind {
-            TaskKind::DistCmd(callback) => callback.lock().take(),
-            _ => None,
+            TaskKind::Timeout(_) | TaskKind::Io { .. } | TaskKind::DistCmd => None,
         }
     }
 
@@ -212,6 +200,26 @@ impl TaskHandle {
     /// Port of erts/emulator/beam/erl_port_task.h (erts_port_task_is_scheduled), OTP-29.1.1.
     pub fn is_scheduled(&self) -> bool {
         self.0.is_scheduled()
+    }
+
+    // erl_port_task.c (erts_port_task_abort): I/O cancellation has no signal callback.
+    pub(crate) fn abort_io(&self) -> bool {
+        self.0.claim(STATE_ABORTED)
+    }
+
+    pub(crate) fn new_io(fd: i32, dir: usize, reg: u64) -> Self {
+        OUTSTANDING_IO_TASKS.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::new(PortTask {
+            state: AtomicU32::new(STATE_SCHEDULED),
+            flags: 0,
+            kind: TaskKind::Io { fd, dir, reg },
+            queue_link: Link::default(),
+            nosuspend_link: Link::default(),
+        }))
+    }
+
+    pub(crate) fn claim_for_execution(&self) -> bool {
+        self.0.claim(STATE_EXECUTING)
     }
 }
 
@@ -470,9 +478,6 @@ impl DriverPort {
         if let Some(callback) = task.take_callback() {
             callback(op);
         }
-        if let Some(callback) = task.take_dist_cmd() {
-            callback(op, 0);
-        }
         if bpq_data {
             self.aborted_proc2port_data(task.size());
         }
@@ -601,29 +606,17 @@ impl DriverPort {
     }
 
     /// Queue a distribution command task (`ERTS_PORT_TASK_DIST_CMD`, dist.c
-    /// erts_schedule_dist_command). The callback runs with the port locked on a scheduler;
-    /// it is called in an abort mode when the port closes first.
-    /// Returns the task's handle (`dep->dist_cmd`), `None` when the port accepts no more
-    /// tasks (the callback has run in the abort mode).
-    pub fn schedule_dist_cmd(&self, callback: DistCmdCallback) -> Option<TaskHandle> {
+    /// erts_schedule_dist_command). Distribution data stays on the connection's
+    /// DistEntry, which holds `dep->dist_cmd` before the task enters the port queue.
+    pub fn schedule_dist_cmd(&self, handle: &mut Option<TaskHandle>) {
         let task = Arc::new(PortTask {
             state: AtomicU32::new(STATE_SCHEDULED),
             flags: 0,
-            kind: TaskKind::DistCmd(Mutex::new(Some(callback))),
+            kind: TaskKind::DistCmd,
             queue_link: Link::default(),
             nosuspend_link: Link::default(),
         });
-        match self.enqueue_task(&task, false) {
-            Ok(act) => {
-                self.activate(act);
-                Some(TaskHandle(task))
-            }
-            Err(_) => {
-                task.state.store(STATE_ABORTED, Ordering::Release);
-                self.abort_signal_task(&task, SigOp::Abort, false);
-                None
-            }
-        }
+        self.schedule_with_handle(TaskHandle(task), handle);
     }
 
     /// Queue a timeout task (`ERTS_PORT_TASK_TIMEOUT`).
@@ -641,23 +634,30 @@ impl DriverPort {
     }
 
     /// Queue an I/O task for a fired poll registration (`ERTS_PORT_TASK_INPUT` or
-    /// `ERTS_PORT_TASK_OUTPUT`, erl_check_io.c:2102 iready/oready). `false` when the port
-    /// accepts no more tasks.
-    pub(crate) fn schedule_io(&self, fd: i32, dir: usize, reg: u64) -> bool {
-        OUTSTANDING_IO_TASKS.fetch_add(1, Ordering::AcqRel);
-        let task = Arc::new(PortTask {
-            state: AtomicU32::new(STATE_SCHEDULED),
-            flags: 0,
-            kind: TaskKind::Io { fd, dir, reg },
-            queue_link: Link::default(),
-            nosuspend_link: Link::default(),
-        });
-        match self.enqueue_task(&task, false) {
+    /// `ERTS_PORT_TASK_OUTPUT`, erl_check_io.c iready/oready). Publish the selector's
+    /// handle before the task can enter the port's execution queue.
+    pub(crate) fn schedule_io(
+        &self,
+        fd: i32,
+        dir: usize,
+        reg: u64,
+        handle: &mut Option<TaskHandle>,
+    ) -> bool {
+        self.schedule_with_handle(TaskHandle::new_io(fd, dir, reg), handle)
+    }
+
+    // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_schedule, set_handle).
+    fn schedule_with_handle(&self, task: TaskHandle, handle: &mut Option<TaskHandle>) -> bool {
+        let task = handle.insert(task);
+        match self.enqueue_task(&task.0, false) {
             Ok(act) => {
                 self.activate(act);
                 true
             }
-            Err(_) => false,
+            Err(_) => {
+                *handle = None;
+                false
+            }
         }
     }
 
@@ -869,10 +869,15 @@ impl DriverPort {
         }
         let bpq = self.bpq_enabled();
         for task in &tasks {
-            if task.claim(STATE_EXECUTING)
-                && matches!(task.kind, TaskKind::ProcSig { .. } | TaskKind::DistCmd(_))
-            {
-                self.abort_signal_task(task, SigOp::AbortClosed, bpq);
+            if !task.claim(STATE_EXECUTING) {
+                continue;
+            }
+            match task.kind {
+                TaskKind::Io { fd, dir, reg } => crate::select::stale_io_task(self, fd, dir, reg),
+                TaskKind::ProcSig { .. } => {
+                    self.abort_signal_task(task, SigOp::AbortClosed, bpq);
+                }
+                TaskKind::Timeout(_) | TaskKind::DistCmd => {}
             }
         }
         self.sched
@@ -1140,20 +1145,20 @@ fn execute(port: &DriverPort, scheduler_id: usize) -> PortExecution {
         let Some(task) = select_task_for_exec(port) else {
             break;
         };
-        if !task.claim(STATE_EXECUTING) {
+        let handle = TaskHandle(task);
+        if !handle.claim_for_execution() {
             continue;
         }
+        let task = &handle.0;
         let started = std::time::Instant::now();
         let (reds, op) = match &task.kind {
             TaskKind::Timeout(epoch) => (port.run_timeout_task(*epoch), Some("timeout")),
             // The I/O callback reports its own long schedule (select.rs run_io).
             TaskKind::Io { fd, dir, reg } => (crate::select::ready(port, *fd, *dir, *reg), None),
-            TaskKind::DistCmd(_) => {
+            TaskKind::DistCmd => {
                 // erl_port_task.c:1822-1825: erts_dist_command(pp, CONTEXT_REDS - pp->reds).
                 let initial_reds = CONTEXT_REDS - port.reds.load(Ordering::Acquire);
-                let reds = task
-                    .take_dist_cmd()
-                    .map_or(0, |callback| callback(SigOp::Exec, initial_reds));
+                let reds = port.host.dist_command(port, initial_reds);
                 (reds, Some("dist_cmd"))
             }
             TaskKind::ProcSig { size, .. } => {

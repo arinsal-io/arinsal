@@ -1766,7 +1766,6 @@ pub(crate) fn open_sys_driver_port(
     )?;
     // erl_bif_port.c links the opener of open_port; erts_open_driver itself links nobody.
     *handle.links.lock() = crate::proc_create::LinkTree::default();
-    install_poll_backend();
     let drv_port = handle.drv_port().expect("driver state embedded");
     drv_port.init_run_queue(scheduler.current_run_queue());
     drv_port.set_parallelism(parallelism);
@@ -1810,7 +1809,6 @@ fn open_driver_port(
         runtime,
         Some((Arc::clone(&driver), runtime)),
     )?;
-    install_poll_backend();
     let drv_port = handle.drv_port().expect("driver state embedded");
     drv_port.init_run_queue(scheduler.current_run_queue());
     if let Some(handle_id) = handle_id {
@@ -1926,6 +1924,11 @@ impl DrvHost {
 }
 
 impl arinsal_drv::PortHost for DrvHost {
+    // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_execute), OTP-29.1.1.
+    fn dist_command(&self, port: &arinsal_drv::DriverPort, initial_reds: i32) -> i32 {
+        crate::dist::dist_cmd(self.runtime, port.id(), initial_reds)
+    }
+
     // Port of erts/emulator/beam/erl_trace.c:2299-2324 (trace_sched_ports_where), OTP-29.1.1.
     fn trace_sched_port(
         &self,
@@ -2452,13 +2455,11 @@ impl arinsal_drv::SystemHooks for VmHooks {
     }
 }
 
-/// Install the shared poller as the `driver_select`/`enif_select` poll set.
-pub(crate) fn install_poll_backend() {
-    static INSTALLED: std::sync::Once = std::sync::Once::new();
-    INSTALLED.call_once(|| {
-        arinsal_drv::set_fd_table(Arc::new(VmFdTable));
-        crate::check_io::erts_init_check_io();
-    });
+/// Initialize the fd table used by `driver_select` and `enif_select`.
+// Port of erl_init.c (erl_start -> erts_init_check_io), OTP-29.1.1.
+pub(crate) fn erts_init_io() {
+    arinsal_drv::set_fd_table(Arc::new(VmFdTable));
+    crate::check_io::erts_init_check_io();
 }
 
 /// `erts_send_error_to_logger_nogl` for `runtime`.

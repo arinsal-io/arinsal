@@ -8,8 +8,14 @@ struct CountedSend<'a> {
     words: usize,
     /// Words of the sequential trace token copied after the message, 0 without a token.
     token_words: usize,
-    literals: &'a arinsal_term::LiteralAreas,
+    literals: arinsal_term::LiteralAreas<'a>,
 }
+
+/// The sender's scheduler data and the receiver `erts_proc_lookup_raw` found.
+type Found<'a, 'b> = (
+    &'a arinsal_sched::ErtsSchedulerData<crate::Process>,
+    &'a arinsal_sched::RawProc<'b, crate::Process>,
+);
 
 /// Allocate `value` on `receiver`'s young heap when `erts_try_alloc_message_on_heap` would.
 ///
@@ -46,7 +52,7 @@ fn message_on_receiver_heap(
     let term = if words == 0 {
         value
     } else {
-        match copy_struct_litopt(value, &mut receiver.heap, words, literals) {
+        match copy_struct_litopt(value, &mut receiver.heap, words, &literals) {
             Ok(term) => term,
             Err(error) => {
                 return Err(VmError::Unsupported(format!("message copy: {error:?}")));
@@ -97,7 +103,7 @@ impl Process {
     /// `ERTS_PSFLG_OFF_HEAP_MSGQ` as read by the same lookup, which picks the message layout.
     fn try_send_on_receiver_heap(
         &self,
-        esdp: Option<&arinsal_sched::ErtsSchedulerData<crate::Process>>,
+        found: Option<Found<'_, '_>>,
         from: Pid,
         to: Pid,
         counted: CountedSend<'_>,
@@ -109,10 +115,12 @@ impl Process {
         if counted.words + counted.token_words == 0 {
             return Ok(Some(false));
         }
-        let sent = match esdp {
-            Some(esdp) => arinsal_sched::erts_try_send_on_heap(esdp, from, to, |receiver| {
-                message_on_receiver_heap(receiver, counted, priority, seq_token)
-            })?,
+        let sent = match found {
+            Some((esdp, rp)) => {
+                arinsal_sched::erts_try_alloc_message_on_heap(esdp, rp, from, |receiver| {
+                    message_on_receiver_heap(receiver, counted, priority, seq_token)
+                })?
+            }
             None => {
                 let Some(runtime) = self.runtime.as_ref() else {
                     return Ok(Some(false));
@@ -338,7 +346,7 @@ impl Process {
         if hooked {
             self.trace_send(vm, ctx.as_deref_mut(), sender, event, value, target);
         }
-        let seq_token = SendMeta {
+        let mut seq_token = SendMeta {
             alias: via_alias,
             seq: if hooked && crate::seq_trace::has_token(self) {
                 let state = {
@@ -360,13 +368,13 @@ impl Process {
                 crate::seq_trace::SeqState::Nil
             },
         };
-        self.send_counted(
+        self.erts_send_message(
             ctx.map(|ctx| ctx.scheduler_data()),
             sender,
             pid,
             value,
             via_prio_alias,
-            seq_token,
+            &mut seq_token,
         )?;
         Ok(PortSend::Sent)
     }
@@ -380,11 +388,11 @@ impl Process {
             .self_pid()
             .ok_or_else(|| VmError::Unsupported("send requires a scheduled process".into()))?;
         // A sender without a token sends `Nil`: the message clears a token its receiver holds.
-        let seq_token = SendMeta {
+        let mut seq_token = SendMeta {
             alias: 0,
             seq: crate::seq_trace::SeqState::Nil,
         };
-        self.send_counted(None, sender, pid, value, false, seq_token)
+        self.erts_send_message(None, sender, pid, value, false, &mut seq_token)
     }
 
     /// The part of a local send after the destination and the trace hooks are settled: size
@@ -396,41 +404,11 @@ impl Process {
         arinsal_sched::plain_event_node(from.into(), Payload::Message(envelope))
     }
 
-    /// `erts_send_message` with the sender's `c_p->scheduler_data`: a caller that holds the
-    /// scheduler data passes it; otherwise it is read through the process
-    /// (`erts_proc_sched_data`). Only a process off any normal scheduler sends without it.
-    // Port of erts/emulator/beam/bif.c (do_send -> erts_send_message with
+    /// `esdp` is the sender's `c_p->scheduler_data` when the caller holds it; otherwise it is
+    /// read through the process (`erts_proc_sched_data`). Only a process off any normal
+    /// scheduler sends without it.
+    // Port of erts/emulator/beam/erl_message.c (erts_send_message) and bif.c (do_send:
     // `erts_proc_sched_data(p)`), OTP-29.1.1.
-    fn send_counted(
-        &mut self,
-        esdp: Option<&arinsal_sched::ErtsSchedulerData<crate::Process>>,
-        sender: Pid,
-        pid: Pid,
-        value: Term,
-        via_prio_alias: bool,
-        seq_token: SendMeta,
-    ) -> Result<Term, VmError> {
-        // A process sending to itself reaches its own queue through its own struct and
-        // schedules nothing (erts_proc_notify_new_message on a running process), so it needs
-        // no scheduler data.
-        if esdp.is_some() || pid == sender {
-            return self.erts_send_message(esdp, sender, pid, value, via_prio_alias, seq_token);
-        }
-        let mut seq_token = Some(seq_token);
-        let sent = arinsal_sched::erts_proc_sched_data(self, |this, esdp| {
-            let seq_token = seq_token.take().expect("taken once");
-            this.erts_send_message(Some(esdp), sender, pid, value, via_prio_alias, seq_token)
-        });
-        match sent {
-            Some(sent) => sent,
-            None => {
-                let seq_token = seq_token.take().expect("not taken");
-                self.erts_send_message(None, sender, pid, value, via_prio_alias, seq_token)
-            }
-        }
-    }
-
-    // Port of erts/emulator/beam/erl_message.c (erts_send_message), OTP-29.1.1.
     fn erts_send_message(
         &mut self,
         esdp: Option<&arinsal_sched::ErtsSchedulerData<crate::Process>>,
@@ -438,7 +416,71 @@ impl Process {
         pid: Pid,
         value: Term,
         via_prio_alias: bool,
-        mut seq_token: SendMeta,
+        seq_token: &mut SendMeta,
+    ) -> Result<Term, VmError> {
+        // A process sending to itself reaches its own queue through its own struct and
+        // schedules nothing (erts_proc_notify_new_message on a running process), so it needs
+        // no scheduler data.
+        match esdp {
+            Some(esdp) => self.do_send_pid(esdp, sender, pid, value, via_prio_alias, seq_token),
+            None if pid != sender => {
+                match arinsal_sched::erts_proc_sched_data(self, |this, esdp| {
+                    this.do_send_pid(esdp, sender, pid, value, via_prio_alias, seq_token)
+                }) {
+                    Some(sent) => sent,
+                    None => self.erts_send_message_to(
+                        None,
+                        sender,
+                        pid,
+                        value,
+                        via_prio_alias,
+                        seq_token,
+                    ),
+                }
+            }
+            None => self.erts_send_message_to(None, sender, pid, value, via_prio_alias, seq_token),
+        }
+    }
+
+    /// `do_send` of an internal pid from `c_p->scheduler_data`: `erts_proc_lookup_raw`, then
+    /// `erts_send_message` on the receiver found.
+    // Port of erts/emulator/beam/bif.c (do_send: `rp = erts_proc_lookup_raw(to); if (!rp)
+    // return 0;`), OTP-29.1.1: the receiver is looked up before the message is sized,
+    // allocated or copied; a dead pid costs the lookup only.
+    #[inline(always)]
+    fn do_send_pid(
+        &mut self,
+        esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
+        sender: Pid,
+        pid: Pid,
+        value: Term,
+        via_prio_alias: bool,
+        seq_token: &mut SendMeta,
+    ) -> Result<Term, VmError> {
+        arinsal_sched::erts_proc_lookup_raw(esdp, pid, |rp| {
+            self.erts_send_message_to(
+                Some((esdp, rp)),
+                sender,
+                pid,
+                value,
+                via_prio_alias,
+                seq_token,
+            )
+        })
+        .unwrap_or(Ok(value))
+    }
+
+    /// `erts_send_message(c_p, rp, ...)`: size, allocate and queue `value` for the receiver
+    /// `found` by `do_send`, or by pid through the runtime when the sender has no scheduler data.
+    // Port of erts/emulator/beam/erl_message.c (erts_send_message), OTP-29.1.1.
+    fn erts_send_message_to(
+        &mut self,
+        found: Option<Found<'_, '_>>,
+        sender: Pid,
+        pid: Pid,
+        value: Term,
+        via_prio_alias: bool,
+        seq_token: &mut SendMeta,
     ) -> Result<Term, VmError> {
         if arinsal_term::validate::active() {
             arinsal_term::validate::check_roots_if_active(
@@ -474,16 +516,16 @@ impl Process {
             } else {
                 0
             };
-            let token = match &seq_token.seq {
-                crate::seq_trace::SeqState::Token(token) => Some(token.as_ref()),
-                _ => None,
+            // erts_send_message tests `SEQ_TRACE_TOKEN(sender) == NIL` once.
+            let token_words = match &seq_token.seq {
+                crate::seq_trace::SeqState::Token(token) => token.heap_words(),
+                _ => 0,
             };
-            let token_words = token.map_or(0, crate::seq_trace::Token::heap_words);
             let counted = CountedSend {
                 value,
                 words,
                 token_words,
-                literals: &literals,
+                literals,
             };
             let mut on_heap = None;
             // erts_send_message reads `receiver->state` (ERTS_PSFLG_OFF_HEAP_MSGQ) from the
@@ -495,19 +537,18 @@ impl Process {
                     // OTP-29.1.1: a process that sends to itself holds its own main lock, so
                     // the message and its token are allocated on its own young heap when they
                     // fit.
-                    on_heap =
-                        message_on_receiver_heap(self, counted, via_prio_alias, &mut seq_token)?;
+                    on_heap = message_on_receiver_heap(self, counted, via_prio_alias, seq_token)?;
                     on_own_heap = on_heap.is_some();
                 }
                 off_heap
             } else {
                 match self.try_send_on_receiver_heap(
-                    esdp,
+                    found,
                     sender,
                     pid,
                     counted,
                     via_prio_alias,
-                    &mut seq_token,
+                    seq_token,
                 )? {
                     None => {
                         self.bump_send_reds(false, words);
@@ -549,12 +590,12 @@ impl Process {
             (node, words)
         };
         let node = envelope;
-        let delivered = match esdp {
-            Some(esdp) => {
+        let delivered = match found {
+            Some((esdp, rp)) => {
                 let shared = on_own_heap && value.is_pointer();
                 // erts_send_message -> erts_queue_proc_message, a process sending to itself
                 // included: its notify finds it active and schedules nothing.
-                let delivered = arinsal_sched::erts_send_message_node(esdp, pid, node);
+                let delivered = arinsal_sched::erts_queue_message(esdp, rp, node);
                 // A buffered message names a term on this heap. Publish it before anything
                 // can collect, so the signal queue holds it as a root.
                 if shared {

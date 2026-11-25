@@ -29,11 +29,11 @@
     "packet": 0,
     "pterm": 3,
     "re": 18,
-    "sched": 328,
+    "sched": 342,
     "spec": 0,
     "term": 461,
     "term_test_symbols": 6,
-    "vm": 753,
+    "vm": 767,
     "x64": 15,
     "drv": 95,
     "zlib-sys": 3

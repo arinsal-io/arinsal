@@ -953,7 +953,7 @@ impl Process {
             return Ok(false);
         }
         self.set_delay_gc(false);
-        crate::natives::erts_debug::after_message_queue_change(self);
+        crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_off(self);
         // erts_msgq_unlink_msg_set_save_first: SAVE_INFO_FIRST so a later
         // insert_prepared_prio_msg retargets save. A scheduled port-op reply
         // (erts_msgq_set_save_end) leaves LAST until this receive.
@@ -1013,7 +1013,7 @@ impl Process {
         }
         // Port of erts/emulator/beam/erl_proc_sig_queue.h:2367
         // (erts_msgq_unlink_msg_set_save_first), OTP-29.1.1.
-        crate::natives::erts_debug::after_message_queue_change(self);
+        crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_off(self);
         self.msgq_set_save_first();
         self.cancel_receive_timer();
         Ok(())

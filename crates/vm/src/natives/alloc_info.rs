@@ -286,7 +286,7 @@ fn instance_sizes_owned(
     owned_list(sections)
 }
 
-/// The `fix_types` entry for process blocks, monitor data, message references, and the BIF timer.
+/// The `fix_types` entry from fix_alloc's per-type counters.
 // Port of erts/emulator/beam/erl_alloc_util.c:4897 (`sz_info_fix`) and erl_alloc.c:2464
 // (`add_fix_values` for MSG_REF), OTP-29.1.1.
 fn fix_types_owned(instance: usize, timer_count: u64) -> OwnedTerm {
@@ -305,6 +305,9 @@ fn fix_types_owned(instance: usize, timer_count: u64) -> OwnedTerm {
     let (msg_ref_allocated, msg_ref_used) =
         arinsal_alloc::typed::fix_bytes(arinsal_alloc::typed::ErtsAlcType::MSG_REF, instance)
             .unwrap_or((0, 0));
+    let (mindirection_allocated, mindirection_used) =
+        arinsal_alloc::typed::fix_bytes(arinsal_alloc::typed::ErtsAlcType::MINDIRECTION, instance)
+            .unwrap_or((0, 0));
     let types = owned_list(vec![
         owned_tuple(vec![
             OwnedTerm::Atom("proc".into()),
@@ -322,6 +325,11 @@ fn fix_types_owned(instance: usize, timer_count: u64) -> OwnedTerm {
             OwnedTerm::Int(msg_ref_used as i64),
         ]),
         owned_tuple(vec![OwnedTerm::Atom(type_name.into()), size.clone(), size]),
+        owned_tuple(vec![
+            OwnedTerm::Atom("magic_indirection".into()),
+            OwnedTerm::Int(mindirection_allocated as i64),
+            OwnedTerm::Int(mindirection_used as i64),
+        ]),
     ]);
     owned_tuple(vec![OwnedTerm::Atom("fix_types".into()), types])
 }

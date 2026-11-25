@@ -987,161 +987,22 @@ impl Vm {
         })
     }
 
-    /// Patch the breakpoints of several functions of one module, publishing the module once:
-    /// a per-function publication made `return_to` (which touches every loaded function) take
-    /// minutes.
-    pub(crate) fn patch_trace_functions(
-        &mut self,
-        module_id: usize,
-        targets: &[(usize, &str, u8)],
-        process: &Process,
-    ) {
-        Self::patch_trace_functions_with(
-            module_id,
-            targets,
-            &|module, function, arity| {
-                crate::trace_bp::breakpoint_kinds(process, module, function, arity)
-            },
-            &|module, function, arity| {
-                crate::trace_bp::any_breakpoint(process, module, function, arity)
-            },
-        );
-    }
-
-    pub(crate) fn patch_trace_functions_with(
-        module_id: usize,
-        targets: &[(usize, &str, u8)],
-        kinds: &impl Fn(&str, &str, u8) -> (bool, bool),
-        any: &impl Fn(&str, &str, u8) -> bool,
-    ) {
-        let Some(module) = code_tables(erts_active_code_ix())
-            .modules
-            .get(module_id)
-            .cloned()
-        else {
-            return;
-        };
-        let mut global_patches = Vec::new();
-        let mut native_patches = Vec::new();
-        for (entry, function, arity) in targets {
-            let (local, global) = kinds(&module.name, function, *arity);
-            if crate::beamasm_integration::erts_code_hdr_function(module_id, *entry).is_some() {
-                native_patches.push((*function, *arity, local));
-            }
-            global_patches.push((
-                *function,
-                *arity,
-                global,
-                global || any(&module.name, function, *arity),
-            ));
-        }
-        crate::beamasm_integration::patch_native_breakpoints(module_id, &native_patches);
-        let mut exports_retargeted = false;
-        let global_patches = global_patches
-            .into_iter()
-            .map(|(function, arity, global, traced)| ((function, arity), (global, traced)))
-            .collect::<HashMap<_, _>>();
-        for export in module.exports.iter() {
-            if let Some(&(global, bif_traced)) =
-                global_patches.get(&(export.function, export.arity))
-            {
-                exports_retargeted = true;
-                crate::export::set_export_breakpoint(
-                    (
-                        module.name_atom,
-                        export.function_atom,
-                        u32::from(export.arity),
-                    ),
-                    global,
-                    bif_traced,
-                );
-            }
-        }
-        if !exports_retargeted {
-            return;
-        }
-        // The new table generation makes import caches holding the old export target resolve
-        // again.
-        crate::code_ix::global().patch_all(|_| {});
-    }
-
-    /// Patch the code of exactly these functions after their breakpoints changed.
+    /// Patch the code and export entries of exactly these functions after their breakpoint data
+    /// changed: `erts_install_breakpoints` / `install_exp_breakpoints` with `staged` (the new
+    /// breakpoints are still disabled in the active data), `erts_uninstall_breakpoints` /
+    /// `uninstall_exp_breakpoints` otherwise. The functions of one module are patched together,
+    /// publishing the module once: a per-function publication made `return_to` (which touches
+    /// every loaded function) take minutes.
+    // Port of erts/emulator/beam/beam_bp.c:585-760 (erts_install_breakpoints,
+    // erts_uninstall_breakpoints) and erts/emulator/beam/erl_bif_trace.c:2942-2990
+    // (install_exp_breakpoints, uninstall_exp_breakpoints), OTP-29.1.1.
     pub(crate) fn refresh_trace_functions(
         &mut self,
-        process: &Process,
+        node: &crate::trace_bp::BpNode,
         functions: &[crate::trace_bp::BpFunction],
+        staged: bool,
     ) {
-        Self::refresh_trace_functions_with(
-            functions,
-            |module, function, arity| {
-                crate::trace_bp::breakpoint_kinds(process, module, function, arity)
-            },
-            |module, function, arity| {
-                crate::trace_bp::any_breakpoint(process, module, function, arity)
-            },
-        );
-    }
-
-    /// Install code from `erts_finish_breakpointing` using the staged breakpoint index.
-    pub(crate) fn refresh_trace_functions_staged(
-        &mut self,
-        process: &Process,
-        functions: &[crate::trace_bp::BpFunction],
-    ) {
-        Self::refresh_trace_functions_with(
-            functions,
-            |module, function, arity| {
-                crate::trace_bp::breakpoint_kinds_staged(process, module, function, arity)
-            },
-            |module, function, arity| {
-                crate::trace_bp::any_breakpoint_staged(process, module, function, arity)
-            },
-        );
-    }
-
-    /// [`refresh_trace_functions`] from `smp_bp_finisher` (`finish_bp` is node-global).
-    pub(crate) fn refresh_trace_functions_runtime(
-        &mut self,
-        runtime: &crate::process::Runtime,
-        functions: &[crate::trace_bp::BpFunction],
-    ) {
-        Self::refresh_trace_functions_with(
-            functions,
-            |module, function, arity| {
-                crate::trace_bp::breakpoint_kinds_runtime(runtime, module, function, arity)
-            },
-            |module, function, arity| {
-                crate::trace_bp::any_breakpoint_runtime(runtime, module, function, arity)
-            },
-        );
-    }
-
-    /// [`refresh_trace_functions_runtime`] using `erts_staging_bp_ix()` during installation.
-    pub(crate) fn refresh_trace_functions_runtime_staged(
-        &mut self,
-        runtime: &crate::process::Runtime,
-        functions: &[crate::trace_bp::BpFunction],
-    ) {
-        Self::refresh_trace_functions_with(
-            functions,
-            |module, function, arity| {
-                crate::trace_bp::breakpoint_kinds_runtime_staged(runtime, module, function, arity)
-            },
-            |module, function, arity| {
-                crate::trace_bp::any_breakpoint_runtime_staged(runtime, module, function, arity)
-            },
-        );
-    }
-
-    fn refresh_trace_functions_with(
-        functions: &[crate::trace_bp::BpFunction],
-        kinds: impl Fn(&str, &str, u8) -> (bool, bool),
-        any: impl Fn(&str, &str, u8) -> bool,
-    ) {
-        // Port of erts/emulator/beam/beam_bp.c:183-260 (erts_bp_match_functions), OTP-29.1.1:
-        // each matched breakpoint carries its function entry, so refreshing it must not rescan
-        // every loaded function to recover the same MFA.
-        let mut by_module: HashMap<usize, Vec<(usize, String, u8)>> = HashMap::new();
+        let mut by_module: HashMap<usize, Vec<&crate::trace_bp::BpFunction>> = HashMap::new();
         for function in functions {
             if function.entry == 0 {
                 continue;
@@ -1152,55 +1013,57 @@ impl Vm {
             else {
                 continue;
             };
-            if code_tables(erts_active_code_ix())
-                .modules
-                .get(module_id)
-                .is_some_and(|module| module.name == function.module)
-            {
-                by_module.entry(module_id).or_default().push((
-                    function.entry,
-                    function.function.clone(),
-                    function.arity,
-                ));
-            }
+            by_module.entry(module_id).or_default().push(function);
         }
         for (module_id, functions) in by_module {
-            let functions = functions
-                .iter()
-                .map(|(entry, function, arity)| (*entry, function.as_str(), *arity))
-                .collect::<Vec<_>>();
-            Self::patch_trace_functions_with(module_id, &functions, &kinds, &any);
+            Self::patch_trace_functions(node, module_id, &functions, staged);
         }
     }
 
-    pub(crate) fn refresh_trace_pattern(
-        &mut self,
-        process: &Process,
-        module_name: &str,
-        function_name: &str,
-        arity: Option<u8>,
+    fn patch_trace_functions(
+        node: &crate::trace_bp::BpNode,
+        module_id: usize,
+        functions: &[&crate::trace_bp::BpFunction],
+        staged: bool,
     ) {
-        let targets = code_tables(erts_active_code_ix())
+        let Some(module) = code_tables(erts_active_code_ix())
             .modules
-            .iter()
-            .enumerate()
-            .filter(|(_, module)| module_name == "_" || module.name == module_name)
-            .map(|(module_id, module)| {
-                let functions = module
-                    .functions
-                    .iter()
-                    .filter(|(_, function, function_arity)| {
-                        (function_name == "_" || *function == function_name)
-                            && arity.is_none_or(|arity| arity == *function_arity)
-                    })
-                    .map(|(start, function, arity)| (start + 1, *function, *arity))
-                    .collect::<Vec<_>>();
-                (module_id, functions)
-            })
-            .collect::<Vec<_>>();
-        for (module_id, functions) in targets {
-            self.patch_trace_functions(module_id, &functions, process);
+            .get(module_id)
+            .cloned()
+        else {
+            return;
+        };
+        let mut native_patches = Vec::new();
+        let mut exports_retargeted = false;
+        for function in functions {
+            let (local, global) = crate::trace_bp::breakpoint_kinds(node, function, staged);
+            if function.local_ci != 0 {
+                native_patches.push((function.local_ci, local));
+            }
+            if function.exported
+                && let Some(function_atom) = arinsal_term::global_atoms().get(&function.function)
+            {
+                let traced = global || crate::trace_bp::any_breakpoint(node, function, staged);
+                exports_retargeted = true;
+                crate::export::set_export_breakpoint(
+                    (module.name_atom, function_atom, u32::from(function.arity)),
+                    global,
+                    traced,
+                );
+            }
         }
+        crate::beamasm_integration::patch_native_breakpoints(module_id, &native_patches);
+        if staged {
+            for function in functions {
+                crate::trace_bp::install_additional_session_bp(function);
+            }
+        }
+        if !exports_retargeted {
+            return;
+        }
+        // The new table generation makes import caches holding the old export target resolve
+        // again.
+        crate::code_ix::global().patch_all(|_| {});
     }
 }
 

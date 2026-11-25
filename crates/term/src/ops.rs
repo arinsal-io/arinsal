@@ -662,7 +662,7 @@ pub(crate) enum LiteralSkip<'a> {
     /// Copy literals like ordinary heap objects (`size_object`, `copy_struct`).
     None,
     /// Keep literals outside the collector's purge area (`litopt`).
-    Kept(&'a crate::LiteralAreas),
+    Kept(crate::LiteralAreas<'a>),
     /// Keep every literal (`size_shared`).
     All,
 }
@@ -711,7 +711,7 @@ pub(crate) fn size_object_inner(
     if !preserve_sharing {
         return match skip {
             LiteralSkip::None => size_object_x(root, None),
-            LiteralSkip::Kept(areas) => size_object_x(root, Some(areas)),
+            LiteralSkip::Kept(areas) => size_object_x(root, Some(&areas)),
             LiteralSkip::All => {
                 size_object_with_prior(root, false, &mut visited, None, skip, unshared_literals)
             }
