@@ -267,7 +267,7 @@ pub fn copy_shared<H: HeapAlloc + ?Sized>(
     let skip = if copy_literals {
         LiteralSkip::None
     } else {
-        LiteralSkip::Kept(literals)
+        LiteralSkip::Kept(*literals)
     };
     let size = size_object_inner(root, true, Default::default(), skip, Some(literals));
     copy_term_body(

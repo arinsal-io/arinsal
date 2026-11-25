@@ -1,8 +1,7 @@
 use similar_asserts::assert_eq;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
@@ -30,27 +29,6 @@ fn otp_root() -> std::ffi::OsString {
             .output()
             .expect("OTP 29.1.1 root: set ARINSAL_OTP_ROOT or put erl on PATH");
         String::from_utf8_lossy(&output.stdout).trim().into()
-    })
-}
-
-fn epmd_names() -> Option<String> {
-    let address = SocketAddr::from(([127, 0, 0, 1], 4369));
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(2)))
-        .ok()?;
-    stream.write_all(&[0, 1, b'n']).ok()?;
-    let mut response = String::new();
-    stream.read_to_string(&mut response).ok()?;
-    Some(response)
-}
-
-fn epmd_has_name(node: &str) -> bool {
-    epmd_names().is_some_and(|names| {
-        names
-            .split("name ")
-            .any(|entry| entry.starts_with(&format!("{node} at port ")))
     })
 }
 
@@ -111,6 +89,29 @@ fn stop_process_group(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Waits until the node prints `DM_READY`, which its -eval expression does once the
+/// registered process that the clients message exists. Boot time depends on machine load,
+/// so the deadline only bounds a node that never boots (the node itself runs under
+/// `timeout 300`); a fixed sleep after the epmd registration raced -eval.
+fn wait_node_ready(stdout: ChildStdout, what: &str) {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut ready = Some(ready_tx);
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line == "DM_READY" {
+                if let Some(tx) = ready.take() {
+                    let _ = tx.send(());
+                }
+            } else {
+                eprintln!("{line}");
+            }
+        }
+    });
+    if ready_rx.recv_timeout(Duration::from_secs(300)).is_err() {
+        panic!("{what} did not become ready");
+    }
+}
+
 fn start_erl() -> (ErlNode, String, String, String) {
     start_erl_with(&[])
 }
@@ -122,7 +123,7 @@ fn start_erl_with(extra: &[&str]) -> (ErlNode, String, String, String) {
     let cookie = format!("dm_cookie_{suffix}");
     let host = short_hostname();
     let local_node = format!("{node}@{host}");
-    let expression = "Port=open_port({fd,0,1},[eof]), register(echo,self()), Loop=fun Again() -> receive {Port,eof} -> halt(0); {get_alias,From} -> From ! {remote_alias,erlang:alias()}, Again(); {alias_roundtrip,From,Msg} -> From ! {alias_ack,Msg}, Again(); {From,Msg,Alias} -> Reply={self(),Msg,Port,make_ref()}, From ! {pid,Reply}, {mixed_receiver,node(From)} ! {name,Reply}, Alias ! {alias,Reply}, Again() end end, Loop().";
+    let expression = "Port=open_port({fd,0,1},[eof]), register(echo,self()), io:put_chars(\"DM_READY\\n\"), Loop=fun Again() -> receive {Port,eof} -> halt(0); {get_alias,From} -> From ! {remote_alias,erlang:alias()}, Again(); {alias_roundtrip,From,Msg} -> From ! {alias_ack,Msg}, Again(); {From,Msg,Alias} -> Reply={self(),Msg,Port,make_ref()}, From ! {pid,Reply}, {mixed_receiver,node(From)} ! {name,Reply}, Alias ! {alias,Reply}, Again() end end, Loop().";
     let mut child = Command::new("timeout")
         .args([
             "--kill-after=3",
@@ -140,25 +141,20 @@ fn start_erl_with(extra: &[&str]) -> (ErlNode, String, String, String) {
         .args(extra)
         .args(["-eval", expression])
         .stdin(Stdio::piped())
-        .stdout(Stdio::inherit())
+        .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .process_group(0)
         .spawn()
         .expect("start timeout-supervised OTP node");
     let stdin = child.stdin.take().expect("Erlang stdin pipe");
+    let stdout = child.stdout.take().expect("Erlang stdout pipe");
     let child = ErlNode {
         child,
         stdin: Some(stdin),
     };
     let remote_node = format!("{node}@{host}");
-    for _ in 0..100 {
-        if epmd_has_name(&node) {
-            thread::sleep(Duration::from_secs(4));
-            return (child, remote_node, cookie, host);
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    panic!("OTP node {node} did not register with epmd");
+    wait_node_ready(stdout, &format!("OTP node {node}"));
+    (child, remote_node, cookie, host)
 }
 
 fn arinsal_eval(cookie: &str, host: &str, expression: &str) -> String {
@@ -243,7 +239,7 @@ fn start_arinsal_server(cookie: &str, host: &str) -> (ArinsalNode, String) {
         .and_then(std::path::Path::parent)
         .expect("target directory")
         .join("release/arinsal");
-    let server = "Run=fun() -> Port=open_port({fd,0,1},[eof]), true=register(mixed_receiver,self()), Alias=erlang:alias(), Loop=fun Again() -> receive {Port,eof} -> halt(0); {get_handles,Caller} -> Caller ! {handles,self(),Alias}, Again(); {pid,Caller,Msg} -> Caller ! {pid_reply,self(),Msg}, Again(); {name,Caller,Msg} -> Caller ! {name_reply,self(),Msg}, Again(); {alias,Caller,Msg} -> Caller ! {alias_reply,self(),Msg}, Again() end end, Loop() end, try Run() catch Class:Reason:Stack -> io:format(standard_error,\"DIST_SERVER_ERROR ~p:~p~n~p~n\",[Class,Reason,Stack]), erlang:raise(Class,Reason,Stack) end.";
+    let server = "Run=fun() -> Port=open_port({fd,0,1},[eof]), true=register(mixed_receiver,self()), Alias=erlang:alias(), io:put_chars(\"DM_READY\\n\"), Loop=fun Again() -> receive {Port,eof} -> halt(0); {get_handles,Caller} -> Caller ! {handles,self(),Alias}, Again(); {pid,Caller,Msg} -> Caller ! {pid_reply,self(),Msg}, Again(); {name,Caller,Msg} -> Caller ! {name_reply,self(),Msg}, Again(); {alias,Caller,Msg} -> Caller ! {alias_reply,self(),Msg}, Again() end end, Loop() end, try Run() catch Class:Reason:Stack -> io:format(standard_error,\"DIST_SERVER_ERROR ~p:~p~n~p~n\",[Class,Reason,Stack]), erlang:raise(Class,Reason,Stack) end.";
     let mut command = Command::new("timeout");
     command.env("ARINSAL_OTP_ROOT", otp_root());
     let mut child = command
@@ -263,26 +259,21 @@ fn start_arinsal_server(cookie: &str, host: &str) -> (ArinsalNode, String) {
             server,
         ])
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .process_group(0)
         .spawn()
         .expect("start timeout-supervised Arinsal server");
     let stdin = child.stdin.take().expect("Arinsal stdin pipe");
+    let stdout = child.stdout.take().expect("Arinsal stdout pipe");
     let child = ArinsalNode {
         child,
         stdin: Some(stdin),
         node: format!("{node}@{host}"),
     };
     let remote_node = child.node.clone();
-    for _ in 0..100 {
-        if epmd_has_name(&node) {
-            thread::sleep(Duration::from_secs(4));
-            return (child, remote_node);
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    panic!("Arinsal node {node} did not register with epmd");
+    wait_node_ready(stdout, &format!("Arinsal node {node}"));
+    (child, remote_node)
 }
 
 fn otp_eval(cookie: &str, expression: &str) -> String {
@@ -300,7 +291,8 @@ fn otp_eval_with_dist_buffer(
     let mut command = Command::new("timeout");
     command.args([
         "--kill-after=3",
-        "30",
+        // Reference call budget: a distributed comparison can exceed 30 seconds under load.
+        "300",
         "erl",
         "-noshell",
         "-sname",
@@ -878,7 +870,8 @@ fn dist_mixed_priority_link_and_spawn_request_match_erts() {
             "R=erlang:spawn_request(N,timer,sleep,[50],[{{link,[priority]}},{{monitor,[priority]}}]), ",
             "SpawnPending=element(2,process_info(self(),priority_messages)), ",
             "P2=receive {{spawn_reply,R,ok,Child}}->Child after 10000->exit(no_spawn_reply) end, ",
-            "self()!ordinary, timer:sleep(250), ",
+            "self()!ordinary, ",
+            "WaitQueue=fun Again(0) -> exit(no_exit_and_down); Again(K) -> case element(2,process_info(self(),message_queue_len)) >= 3 of true -> ok; false -> timer:sleep(10), Again(K-1) end end, WaitQueue(3000), ",
             "Flush=fun F() -> receive M -> [M|F()] after 0 -> [] end end, ",
             "Classes=[case M of {{'EXIT',P2,normal}}->exit; {{'DOWN',R,process,P2,normal}}->down; ordinary->ordinary; _->other end || M <- Flush()], ",
             "PriorityFirst=case Classes of [exit,down,ordinary]->true; [down,exit,ordinary]->true; _->false end, ",

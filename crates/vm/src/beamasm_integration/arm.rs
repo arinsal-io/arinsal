@@ -188,7 +188,7 @@ pub(crate) struct CompiledVersion {
 // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:231-250, OTP-29.1.1.
 // Batched per module: a per-function call rescanned every version's breakpoint table, which made
 // a `{'_','_','_'}` trace pattern quadratic in the loaded code.
-pub(crate) fn patch_native_breakpoints(module_id: usize, wanted: &[(&str, u8, bool)]) {
+pub(crate) fn patch_native_breakpoints(module_id: usize, wanted: &[(usize, bool)]) {
     if wanted.is_empty() {
         return;
     }
@@ -203,16 +203,10 @@ pub(crate) fn patch_native_breakpoints(module_id: usize, wanted: &[(&str, u8, bo
         let Ok(mut memory) = version.memory.lock() else {
             continue;
         };
-        for &(function, arity, enabled) in wanted {
-            let Some(ci) = global_atoms()
-                .get(function)
-                .and_then(|atom| {
-                    crate::natives::nif::get_func_ix(version.code_header(), atom, arity)
-                })
-                .and_then(|index| version.function(index))
-            else {
+        for &(ci, enabled) in wanted {
+            if !version.contains_code(ci) {
                 continue;
-            };
+            }
             // Port of erts/emulator/beam/beam_bp.c:625-640 (consolidate_bp_data /
             // uninstall_breakpoint), OTP-29.1.1.
             let ci = ci - version.code_start;
@@ -338,6 +332,20 @@ impl CompiledVersion {
         // `erts_codeinfo_to_code(code_hdr->on_load)`.
         let ci = crate::code_ix::raw::code_header_on_load(self.code_hdr);
         (ci != 0).then(|| ci + arinsal_beamasm::common::beam_asm_h::FUNC_INFO_BYTES)
+    }
+
+    /// `ci_rw->gen_bp = value` through the writable alias of the code.
+    // Port of erts/emulator/beam/beam_bp.c (erts_writable_code_ptr + `ci_rw->gen_bp`),
+    // OTP-29.1.1.
+    pub(crate) fn write_gen_bp(&self, ci: usize, value: usize) {
+        let at = ci + std::mem::offset_of!(arinsal_term::ErtsCodeInfo, gen_bp);
+        let mut memory = self
+            .memory
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        memory
+            .write_bytes(at - self.code_start, &value.to_ne_bytes())
+            .expect("code info inside the module's code");
     }
 
     /// Whether `address` lies in this version's generated code.

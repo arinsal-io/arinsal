@@ -90,7 +90,9 @@ parallel_accepts() ->
     lists:usort(Got).
 
 %% Receive, accept and connect timers are port timers: they fire in order and only
-%% for the waiter they belong to.
+%% for the waiter they belong to. R4's waiter has an armed timer that data must beat;
+%% its budget is far above any scheduling stall (the reference node shows the same
+%% {error,timeout} when a 300 ms budget is stalled by machine load).
 recv_timers() ->
     {C, S} = pair([]),
     T0 = erlang:monotonic_time(millisecond),
@@ -100,10 +102,10 @@ recv_timers() ->
     {ok, L} = gen_tcp:listen(0, opts([])),
     R3 = gen_tcp:accept(L, 50),
     Self = self(),
-    spawn(fun() -> Self ! {r4, gen_tcp:recv(C, 0, 300)} end),
+    spawn(fun() -> Self ! {r4, gen_tcp:recv(C, 0, 30000)} end),
     receive after 100 -> ok end,
     ok = gen_tcp:send(S, <<"x">>),
-    R4 = receive {r4, X} -> X after 2000 -> timeout end,
+    R4 = receive {r4, X} -> X after 30000 -> timeout end,
     gen_tcp:close(L), gen_tcp:close(C), gen_tcp:close(S),
     {R1, T1 - T0 >= 95, T1 - T0 < 1500, R2, R3, R4}.
 

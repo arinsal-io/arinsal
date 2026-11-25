@@ -158,6 +158,36 @@ fn misc_bifs_system_profile_emits_runnable_process_events_match_erts() {
 }
 
 #[test]
+fn misc_bifs_system_profile_runnable_events_follow_wait_wake_and_exit_match_erts() {
+    let _guard = PROFILE_TEST_LOCK.lock().unwrap();
+    compare(
+        r#"-module(misc_bifs_profile_cycle). -export([run/0]).
+        run() ->
+            Self = self(),
+            Pid = spawn(fun() -> Self ! ready, receive go -> ok end,
+                                 receive stop -> ok end end),
+            receive ready -> ok end,
+            timer:sleep(50),
+            _ = erlang:system_profile(Self, [runnable_procs]),
+            Pid ! go,
+            timer:sleep(50),
+            Pid ! stop,
+            timer:sleep(50),
+            _ = erlang:system_profile(undefined, []),
+            Events = drain(Pid, []),
+            {Events}.
+        drain(Pid, Acc) ->
+            receive {profile, Pid, Status, Where, _} ->
+                        Shape = case Where of 0 -> none; {_, _, _} -> mfa end,
+                        drain(Pid, [{Status, Shape} | Acc])
+            after 100 -> lists:reverse(Acc)
+            end."#,
+        "misc_bifs_profile_cycle",
+        "run",
+    );
+}
+
+#[test]
 fn misc_bifs_system_profile_emits_scheduler_events_match_erts() {
     let _guard = PROFILE_TEST_LOCK.lock().unwrap();
     let source = r#"-module(misc_bifs_profile_scheduler). -export([run/0]).

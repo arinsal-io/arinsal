@@ -141,6 +141,9 @@ pub(crate) fn erl_init(
     }
     // Port of erts/emulator/beam/erl_init.c:828, 2232-2246 (+T global initialization), OTP-29.1.1.
     init_modified_timing(arinsal_args::active_emulator_flags().modified_timing_level);
+    // Port of erl_init.c (erl_start), OTP-29.1.1: pollset initialization precedes
+    // the thread-progress allocation and the creation of any scheduler thread.
+    crate::port::erts_init_io();
     // The atoms the C initialisers create, in erl_init call order, so that they get the
     // indices erts gives them (flatmap key order, HAMT hash of atom keys).
     crate::boot::erl_init_atoms()?;
@@ -149,8 +152,6 @@ pub(crate) fn erl_init(
     crate::trace_bp::configure_debugger(debugger_support, line_breakpoints);
     // erts_code_ix_init and the time/statistics origins, then argv.
     let vm = crate::Vm::new_with_otp_root(root);
-    // erts_init_trace -> init_sys_msg_dispatcher: the dispatcher thread exists from node start.
-    crate::erl_trace::init_sys_msg_dispatcher();
     // erts_init_process, erts_ptab_init, init_register_table, init_db, erts_init_io.
     let system_flags = crate::natives::sys::SystemFlags::boot();
     let runtime = crate::process::Runtime::erl_init_tables(
@@ -162,6 +163,8 @@ pub(crate) fn erl_init(
         .map_err(|_| VmError::Unsupported("erl_init: runtime set twice".into()))?;
     // erts_init_scheduling: run queues and scheduler data; the threads start in erl_start.
     runtime.erts_init_scheduling(workers.max(1))?;
+    // Port of erl_init.c (erl_start -> erl_init -> erts_init_trace), OTP-29.1.1.
+    crate::erl_trace::init_sys_msg_dispatcher(runtime)?;
     // Must be after erts_init_scheduling (erl_init.c:275).
     runtime
         .cpu_topology
@@ -169,7 +172,6 @@ pub(crate) fn erl_init(
     // Port of erts/emulator/sys/unix/sys_drivers.c:170 (erl_sys_late_init): the forker is the
     // node's first port.
     crate::spawn_drv::open_forker(runtime)?;
-    crate::erl_trace::set_node(runtime);
     Ok((vm, runtime))
 }
 

@@ -146,75 +146,113 @@ struct UnmanagedTpd {
 type UnmanagedWakeupCallback = Arc<dyn Fn() + Send + Sync>;
 type UnmanagedWakeupCallbackSlot = Mutex<Option<UnmanagedWakeupCallback>>;
 
-/// The per-thread event erts exposes as `erts_tse_t`: reset before publishing a sleep, and
-/// retain a signal that races with the wait.
+/// The per-thread event erts exposes as `erts_tse_t`.
 #[derive(Debug)]
+#[cfg(target_os = "macos")]
+pub(crate) struct ThreadEvent {
+    event: raw::DarwinEvent,
+}
+
+/// The per-thread event erts exposes as `erts_tse_t`.
+#[derive(Debug)]
+#[cfg(not(target_os = "macos"))]
 pub(crate) struct ThreadEvent {
     signaled: Mutex<bool>,
     event: Condvar,
 }
 
 impl ThreadEvent {
+    /// Port of `ethr_event_init` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
     pub(crate) fn new() -> Self {
-        Self {
-            signaled: Mutex::new(false),
-            event: Condvar::new(),
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                event: raw::DarwinEvent::new(),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self {
+                signaled: Mutex::new(false),
+                event: Condvar::new(),
+            }
         }
     }
 
+    /// Port of `ethr_event_prepare_timed` in erts/lib_src/pthread/ethr_event.c, called from
+    /// erts/emulator/beam/erl_process.c:sched_thread_func, OTP-29.1.1.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn prepare_timed(&self) {
+        self.event.prepare_timed();
+    }
+
+    /// Port of `ethr_event_reset__` in erts/include/internal/pthread/ethr_event.h, OTP-29.1.1.
     pub(crate) fn reset(&self) {
-        *self
-            .signaled
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = false;
-    }
-
-    pub(crate) fn signal(&self) {
-        let mut signaled = self
-            .signaled
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        *signaled = true;
-        self.event.notify_one();
-    }
-
-    pub(crate) fn wait(&self) {
-        let mut signaled = self
-            .signaled
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        while !*signaled {
-            signaled = self
-                .event
-                .wait(signaled)
-                .unwrap_or_else(|error| error.into_inner());
-        }
-        *signaled = false;
-    }
-
-    /// `erts_tse_twait` for `timeout`: `true` when the event was set (and is consumed),
-    /// `false` on timeout.
-    pub(crate) fn twait(&self, timeout: std::time::Duration) -> bool {
-        let signaled = self
-            .signaled
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let (mut signaled, _) = self
-            .event
-            .wait_timeout_while(signaled, timeout, |signaled| !*signaled)
-            .unwrap_or_else(|error| error.into_inner());
-        std::mem::replace(&mut *signaled, false)
-    }
-
-    /// Consumes a pending set without waiting.
-    pub(crate) fn try_take(&self) -> bool {
-        std::mem::replace(
-            &mut *self
+        #[cfg(target_os = "macos")]
+        self.event.reset();
+        #[cfg(not(target_os = "macos"))]
+        {
+            *self
                 .signaled
                 .lock()
-                .unwrap_or_else(|error| error.into_inner()),
-            false,
-        )
+                .unwrap_or_else(|error| error.into_inner()) = false;
+        }
+    }
+
+    /// Port of `ethr_event_set__` in erts/include/internal/pthread/ethr_event.h, OTP-29.1.1.
+    pub(crate) fn signal(&self) {
+        #[cfg(target_os = "macos")]
+        self.event.signal();
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut signaled = self
+                .signaled
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *signaled = true;
+            self.event.notify_one();
+        }
+    }
+
+    /// Port of `ethr_event_wait` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
+    pub(crate) fn wait(&self) {
+        #[cfg(target_os = "macos")]
+        self.event.wait();
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut signaled = self
+                .signaled
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            while !*signaled {
+                signaled = self
+                    .event
+                    .wait(signaled)
+                    .unwrap_or_else(|error| error.into_inner());
+            }
+            *signaled = false;
+        }
+    }
+
+    /// Port of `ethr_event_twait` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
+    /// Returns true when set; callers reset the event before publishing the next wait.
+    pub(crate) fn twait(&self, timeout: std::time::Duration) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.event.twait(timeout)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let signaled = self
+                .signaled
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let (mut signaled, _) = self
+                .event
+                .wait_timeout_while(signaled, timeout, |signaled| !*signaled)
+                .unwrap_or_else(|error| error.into_inner());
+            std::mem::replace(&mut *signaled, false)
+        }
     }
 }
 
@@ -233,10 +271,12 @@ pub(crate) struct ThrProgress {
     unmanaged_wakeup: [UnmanagedWakeupData; WAKEUP_DATA_SIZE],
     unmanaged_callbacks: Box<[UnmanagedWakeupCallbackSlot]>,
     unmanaged_next: AtomicUsize,
-    /// `intrnl->managed.callbacks[id].arg`: the sleep info of each managed thread (the
-    /// schedulers, then the aux thread), which the managed callbacks wake and wait on
-    /// (erl_process.c thr_prgr_wakeup, thr_prgr_prep_wait, thr_prgr_wait, thr_prgr_fin_wait).
-    callbacks: Box<[Arc<ErtsSchedulerSleepInfo>]>,
+    /// `intrnl->managed.callbacks[id]`: each managed thread's own wake and wait callbacks.
+    callbacks: Box<[OnceLock<Arc<dyn ManagedThreadCallbacks>>]>,
+    /// `intrnl->misc.data.managed_count`: the registration rendezvous.
+    managed_count: AtomicUsize,
+    /// `intrnl->misc.data.managed_id`, for managed threads without scheduler data.
+    managed_id: AtomicUsize,
     /// `intrnl->umrefc`: unmanaged threads delaying progress, counted in one of two slots.
     umrefc: [AtomicUsize; 2],
     /// `intrnl->misc.data.umrefc_ix.current`: the slot new delays count in.
@@ -246,21 +286,54 @@ pub(crate) struct ThrProgress {
     umrefc_waiting: std::sync::atomic::AtomicI32,
 }
 
+/// The four callbacks stored in `ErtsThrPrgrCallbacks` for one managed thread.
+///
+/// Port of `erts/emulator/beam/erl_thr_progress.h` (`ErtsThrPrgrCallbacks`), OTP-29.1.1.
+pub trait ManagedThreadCallbacks: Send + Sync {
+    /// Wake the thread's blocking primitive.
+    fn wakeup(&self);
+
+    /// Publish that the thread is about to wait.
+    fn prepare_wait(&self);
+
+    /// Wait until the thread is woken.
+    fn wait(&self);
+
+    /// Finish the thread's wait.
+    fn finalize_wait(&self);
+}
+
+// Port of erl_process.c:3121-3160 (thr_prgr_wakeup, thr_prgr_prep_wait,
+// thr_prgr_wait, thr_prgr_fin_wait), OTP-29.1.1.
+impl ManagedThreadCallbacks for ErtsSchedulerSleepInfo {
+    fn wakeup(&self) {
+        ssi::erts_sched_poke(self, || self.erts_check_io_interrupt());
+    }
+
+    fn prepare_wait(&self) {
+        ssi::thr_prgr_prep_wait(self);
+    }
+
+    fn wait(&self) {
+        ssi::thr_prgr_wait(self);
+    }
+
+    fn finalize_wait(&self) {
+        ssi::thr_prgr_fin_wait(self);
+    }
+}
+
 /// The thread progress of the OS process (erts `intrnl`, erl_thr_progress.c): one set of managed
 /// threads for the whole process, created once by [`init`].
 static INTRNL: OnceLock<Arc<ThrProgress>> = OnceLock::new();
 
-/// Creates the thread progress of the OS process, managed by the threads whose sleep infos
-/// `callbacks` holds, and gives the allocator's delayed-dealloc queues and pools access to it.
+/// Creates the indexed progress and callback arrays and publishes them to the allocators.
 ///
 /// Port of erts/emulator/beam/erl_thr_progress.c (erts_thr_progress_init), OTP-29.1.1, which
 /// `erl_start` runs once: erts has one runtime per OS process, so a second runtime in the same
 /// process is refused here instead of getting a thread progress of its own.
-pub(crate) fn init(
-    callbacks: Box<[Arc<ErtsSchedulerSleepInfo>]>,
-    unmanaged: usize,
-) -> Arc<ThrProgress> {
-    let progress = Arc::new(ThrProgress::new_with_callbacks(callbacks, unmanaged));
+pub(crate) fn init(schedulers: usize, managed: usize, unmanaged: usize) -> Arc<ThrProgress> {
+    let progress = Arc::new(ThrProgress::new_with_counts(schedulers, managed, unmanaged));
     assert!(
         INTRNL.set(Arc::clone(&progress)).is_ok(),
         "thread progress is initialized once per OS process (erts_thr_progress_init): \
@@ -334,6 +407,8 @@ fn sspa_is_managed() -> bool {
 struct ThrPrgrData {
     progress: Arc<ThrProgress>,
     id: usize,
+    /// `tpd->is_deep_sleeper`: poll threads wake scheduler 1 when entering a wait.
+    deep_sleeper: bool,
     is_blocking: u32,
     leader: bool,
     active: bool,
@@ -452,16 +527,11 @@ impl ThrProgress {
     /// their own.
     #[cfg(test)]
     pub(crate) fn new(managed: usize) -> Self {
-        Self::new_with_callbacks(
-            (0..managed)
-                .map(|_| Arc::new(ErtsSchedulerSleepInfo::new(0, crate::sched_poll_interrupt)))
-                .collect(),
-            0,
-        )
+        Self::new_with_counts(managed, managed, 0)
     }
 
-    fn new_with_callbacks(callbacks: Box<[Arc<ErtsSchedulerSleepInfo>]>, unmanaged: usize) -> Self {
-        let managed = callbacks.len();
+    // Port of erl_thr_progress.c (erts_thr_progress_init), OTP-29.1.1.
+    fn new_with_counts(schedulers: usize, managed: usize, unmanaged: usize) -> Self {
         let wakeup = std::array::from_fn(|_| WakeupData {
             len: AtomicU32::new(0),
             id: (0..managed).map(|_| AtomicUsize::new(0)).collect(),
@@ -484,7 +554,11 @@ impl ThrProgress {
             unmanaged_wakeup,
             unmanaged_callbacks: (0..unmanaged).map(|_| Mutex::new(None)).collect(),
             unmanaged_next: AtomicUsize::new(0),
-            callbacks,
+            callbacks: std::iter::repeat_with(OnceLock::new)
+                .take(managed)
+                .collect(),
+            managed_count: AtomicUsize::new(0),
+            managed_id: AtomicUsize::new(schedulers + 1),
             umrefc: [AtomicUsize::new(0), AtomicUsize::new(0)],
             umrefc_current: AtomicUsize::new(0),
             umrefc_waiting: std::sync::atomic::AtomicI32::new(-1),
@@ -499,8 +573,10 @@ impl ThrProgress {
     // Port of erts/emulator/beam/erl_process.c:3121 (thr_prgr_wakeup: erts_sched_poke),
     // OTP-29.1.1.
     fn wakeup_managed(&self, id: usize) {
-        let ssi = &self.callbacks[id];
-        ssi::erts_sched_poke(ssi, || ssi.erts_check_io_interrupt());
+        self.callbacks[id]
+            .get()
+            .expect("managed thread registered its callbacks")
+            .wakeup();
     }
 
     // Port of erl_thr_progress.c:276 (wakeup_unmanaged), OTP-29.1.1.
@@ -611,20 +687,21 @@ impl ThrProgress {
     }
 }
 
-// Port of erl_thr_progress.c:1308 (block_thread), OTP-29.1.1: the managed `prepare_wait`,
-// `wait` and `finalize_wait` callbacks are the thread's own
-// (`cbp = &intrnl->managed.callbacks[tpd->id]`), on its scheduler sleep info.
+// Port of erl_thr_progress.c:1308 (block_thread), OTP-29.1.1: callbacks belong to the thread
+// (`cbp = &intrnl->managed.callbacks[tpd->id]`).
 fn block_thread(tpd: &mut ThrPrgrData) -> u32 {
     let progress = Arc::clone(&tpd.progress);
-    let cbp = Arc::clone(&progress.callbacks[tpd.id]);
+    let cbp = progress.callbacks[tpd.id]
+        .get()
+        .expect("managed thread registered its callbacks");
     let mut lflgs;
     loop {
         progress.block_count_dec();
         loop {
-            ssi::thr_prgr_prep_wait(&cbp);
+            cbp.prepare_wait();
             lflgs = progress.lflgs.load(Ordering::Acquire);
             if lflgs & LFLG_BLOCK != 0 {
-                ssi::thr_prgr_wait(&cbp);
+                cbp.wait();
             } else {
                 break;
             }
@@ -635,7 +712,7 @@ fn block_thread(tpd: &mut ThrPrgrData) -> u32 {
     }
     // Port of erl_thr_progress.c:1327 (`erts_code_ix_finalize_wait` in `block_thread`).
     erts_code_ix_finalize_wait();
-    ssi::thr_prgr_fin_wait(&cbp);
+    cbp.finalize_wait();
     lflgs
 }
 
@@ -809,7 +886,7 @@ fn prepare_wait(tpd: &mut ThrPrgrData) {
         && progress.got_sched_wakeups()
     {
         // Someone needs to make progress.
-        progress.wakeup_managed(tpd.id);
+        progress.wakeup_managed(if tpd.deep_sleeper { 1 } else { tpd.id });
     }
 }
 
@@ -831,6 +908,8 @@ fn finalize_wait(tpd: &mut ThrPrgrData) {
     }
     if progress.block_count_inc() {
         block_thread(tpd);
+    } else {
+        erts_code_ix_finalize_wait();
     }
     if update(tpd) {
         leader_update(tpd);
@@ -1025,12 +1104,26 @@ pub(crate) struct ManagedThread(std::rc::Rc<RefCell<ThrPrgrData>>);
 
 /// Register the calling thread as managed thread `id` of `progress`.
 // Port of erl_thr_progress.c:576 (erts_thr_progress_register_managed_thread), OTP-29.1.1.
-pub(crate) fn register_managed_thread(progress: &Arc<ThrProgress>, id: usize) -> ManagedThread {
-    progress.lflgs.fetch_add(1, Ordering::Relaxed);
+pub(crate) fn register_managed_thread(
+    progress: &Arc<ThrProgress>,
+    id: usize,
+    callbacks: Arc<dyn ManagedThreadCallbacks>,
+) -> ManagedThread {
+    register_managed_thread_with_callbacks(progress, id, false, callbacks)
+}
+
+fn register_managed_thread_with_callbacks(
+    progress: &Arc<ThrProgress>,
+    id: usize,
+    deep_sleeper: bool,
+    callbacks: Arc<dyn ManagedThreadCallbacks>,
+) -> ManagedThread {
+    assert!(id < progress.managed_no(), "too many managed threads");
     let managed = ManagedThread(std::rc::Rc::new(RefCell::new(ThrPrgrData {
         progress: Arc::clone(progress),
         id,
-        is_blocking: 0,
+        deep_sleeper,
+        is_blocking: UNMANAGED_BLOCKING.replace(0),
         leader: false,
         active: true,
         confirmed: 0,
@@ -1042,9 +1135,86 @@ pub(crate) fn register_managed_thread(progress: &Arc<ThrProgress>, id: usize) ->
         leader_umrefc_waiting: -1,
         leader_umrefc_current: 0,
     })));
-    TPD.with(|tpd| *tpd.borrow_mut() = Some(managed.clone()));
+    TPD.with(|tpd| {
+        assert!(
+            tpd.borrow_mut().replace(managed.clone()).is_none(),
+            "managed thread registered twice"
+        );
+    });
     MANAGED_OF.with(|of| of.set(Arc::as_ptr(progress) as usize));
+    progress.lflgs.fetch_add(1, Ordering::Relaxed);
+    let slot = &progress.callbacks[id];
+    assert!(slot.set(callbacks).is_ok(), "managed id registered twice");
+    let callbacks = slot.get().expect("managed thread registered its callbacks");
+
+    callbacks.prepare_wait();
+    let mut count = progress.managed_count.fetch_add(1, Ordering::AcqRel) + 1;
+    if count == progress.managed_no() {
+        for registered_id in 0..count {
+            if registered_id != id {
+                progress.wakeup_managed(registered_id);
+            }
+        }
+    } else {
+        loop {
+            callbacks.wait();
+            callbacks.prepare_wait();
+            count = progress.managed_count.load(Ordering::Acquire);
+            if count == progress.managed_no() {
+                break;
+            }
+        }
+    }
+    callbacks.finalize_wait();
     managed
+}
+
+/// Register a managed thread without scheduler data in the process thread-progress table.
+///
+/// Port of `erts_thr_progress_register_managed_thread(NULL, callbacks, 0, deep_sleeper)` in
+/// `erts/emulator/beam/erl_thr_progress.c`, OTP-29.1.1. The managed id is allocated after the
+/// scheduler and auxiliary thread slots, as `intrnl->misc.data.managed_id` does.
+pub fn erts_thr_progress_register_managed_thread(
+    deep_sleeper: bool,
+    callbacks: Arc<dyn ManagedThreadCallbacks>,
+) {
+    let progress = Arc::clone(INTRNL.get().expect("thread progress initialized"));
+    let id = progress.managed_id.fetch_add(1, Ordering::Relaxed);
+    register_managed_thread_with_callbacks(&progress, id, deep_sleeper, callbacks);
+}
+
+/// Update progress from a managed thread without a scheduler run queue.
+// Port of erl_trace.c (sys_msg_dispatcher_func -> erts_thr_progress_update,
+// erts_thr_progress_leader_update), OTP-29.1.1.
+pub fn erts_thr_progress_update() {
+    with_tpd(|tpd| {
+        let tpd = tpd.expect("registered managed thread");
+        if update(tpd) {
+            leader_update(tpd);
+        }
+    });
+}
+
+/// Set the calling managed thread's active state.
+// Port of erl_thr_progress.c:952 (erts_thr_progress_active), OTP-29.1.1.
+pub fn erts_thr_progress_active(active: bool) {
+    with_tpd(|tpd| {
+        let tpd = tpd.expect("registered managed thread");
+        debug_assert_ne!(tpd.active, active);
+        set_active(tpd, active);
+    });
+}
+
+/// Mark the calling managed thread as waiting for thread progress.
+// Port of erl_thr_progress.c:884 (erts_thr_progress_prepare_wait), OTP-29.1.1.
+pub fn erts_thr_progress_prepare_wait() {
+    with_tpd(|tpd| prepare_wait(tpd.expect("registered managed thread")));
+}
+
+/// Finalize the calling managed thread's wait for thread progress.
+// Port of erl_thr_progress.c:913 (erts_thr_progress_finalize_wait), OTP-29.1.1.
+pub fn erts_thr_progress_finalize_wait() {
+    with_tpd(|tpd| finalize_wait(tpd.expect("registered managed thread")));
 }
 
 /// Register a dirty scheduler as an unmanaged thread with its SSI poke callback.
@@ -1150,8 +1320,42 @@ fn unmanaged_continue_ix(progress: &ThrProgress, umrefc_ix: usize) {
             && progress.got_sched_wakeups()
         {
             // Others are waiting for us.
-            progress.wakeup_managed(1.min(progress.managed_no().saturating_sub(1)));
+            progress.wakeup_managed(1);
         }
+    }
+}
+
+/// A held [`unmanaged_delay`] that its holder ends with [`UnmanagedDelay::continue_`] (erts
+/// `erts_thr_progress_unmanaged_continue(dhndl)`), or when it drops.
+pub struct UnmanagedDelay<'a> {
+    progress: &'a ThrProgress,
+    handle: Option<DelayHandle>,
+}
+
+impl<'a> UnmanagedDelay<'a> {
+    /// `erts_thr_progress_unmanaged_delay()`.
+    pub(crate) fn new(progress: &'a ThrProgress) -> Self {
+        Self {
+            progress,
+            handle: Some(unmanaged_delay(progress)),
+        }
+    }
+
+    /// `erts_thr_progress_unmanaged_continue(dhndl)`.
+    pub fn continue_(mut self) {
+        self.end();
+    }
+
+    fn end(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            unmanaged_continue(self.progress, handle);
+        }
+    }
+}
+
+impl Drop for UnmanagedDelay<'_> {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
@@ -1289,8 +1493,11 @@ pub(crate) fn haw_thr_prgr_soft_wakeup(
     managed: &ManagedThread,
     value: u64,
 ) {
-    let mut tpd = managed.0.borrow_mut();
-    haw_thr_prgr_wakeup(&mut tpd, awdp, value);
+    if cmp(value, awdp.latest_wakeup) == std::cmp::Ordering::Greater {
+        awdp.latest_wakeup = value;
+        haw_chk_later_cleanup_op_wakeup(awdp, value);
+        request_wakeup_managed(&mut managed.0.borrow_mut(), value);
+    }
 }
 
 // Port of erts/emulator/beam/erl_process.c (haw_thr_prgr_later_cleanup_op_wakeup), OTP-29.1.1:
@@ -1439,28 +1646,13 @@ fn reached(progress: &ThrProgress, val: u64) -> bool {
     progress.has_reached(val)
 }
 
-fn later_list_ready(list: &raw::LaterOpList, current: u64) -> bool {
-    raw::first_later(list).is_some_and(|later| has_reached_this(current, later))
-}
-
-/// Whether the first later operation of this scheduler became runnable: the global
-/// thread progress value reached it.
-///
-/// Port of erts/emulator/beam/erl_process.c:2285-2320 (handle_thr_prgr_later_op compares the
-/// first operation with `erts_thr_progress_current()`), OTP-29.1.1. `scheduler_wait` publishes
-/// its sleeping flags first and then looks at this again, so a wakeup that came before the
-/// flags were set is not lost.
-pub(crate) fn later_op_ready(awdp: &AuxWorkLater, current: u64) -> bool {
-    later_list_ready(&awdp.later_op.list, current)
-}
-
-/// The next thread-progress value for work scheduled by the calling managed thread.
+/// The next thread-progress value for work scheduled by the calling managed thread. It asks for
+/// no wakeup: the caller does that (`haw_thr_prgr_soft_wakeup`).
+// Port of erts/emulator/beam/erl_thr_progress.h:245 (erts_thr_progress_later), OTP-29.1.1.
 pub(crate) fn erts_thr_progress_later(managed: &ManagedThread) -> u64 {
-    let mut tpd = managed.0.borrow_mut();
+    let confirmed = managed.0.borrow().confirmed;
     fence(Ordering::SeqCst);
-    let later = current_to_later(tpd.confirmed);
-    request_wakeup_managed(&mut tpd, later);
-    later
+    current_to_later(confirmed)
 }
 
 /// Whether the global thread-progress value reached `value`.
@@ -1513,15 +1705,67 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
+    fn register_managed_thread(progress: &Arc<ThrProgress>, id: usize) -> ManagedThread {
+        super::register_managed_thread(
+            progress,
+            id,
+            Arc::new(ErtsSchedulerSleepInfo::new(0, crate::sched_poll_interrupt)),
+        )
+    }
+
+    #[test]
+    fn managed_thread_registration_waits_for_all_callbacks() {
+        struct Probe {
+            ssi: ErtsSchedulerSleepInfo,
+            waiting: std::sync::mpsc::Sender<()>,
+        }
+        impl ManagedThreadCallbacks for Probe {
+            fn wakeup(&self) {
+                self.ssi.wakeup();
+            }
+            fn prepare_wait(&self) {
+                self.ssi.prepare_wait();
+            }
+            fn wait(&self) {
+                self.waiting.send(()).unwrap();
+                self.ssi.wait();
+            }
+            fn finalize_wait(&self) {
+                self.ssi.finalize_wait();
+            }
+        }
+
+        let progress = progress(2);
+        let (waiting, wait) = std::sync::mpsc::channel();
+        let probe = Arc::new(Probe {
+            ssi: ErtsSchedulerSleepInfo::new(0, crate::sched_poll_interrupt),
+            waiting,
+        });
+        std::thread::scope(|scope| {
+            let progress_ref = &progress;
+            let first = scope.spawn(move || {
+                let managed = register_managed_thread_with_callbacks(progress_ref, 1, true, probe);
+                assert!(managed.0.borrow().deep_sleeper);
+                unregister_managed_thread();
+            });
+            wait.recv().unwrap();
+            let early_registration = first.is_finished();
+            register_managed_thread(&progress, 0);
+            unregister_managed_thread();
+            assert!(!early_registration);
+            first.join().unwrap();
+        });
+    }
+
     fn progress(managed: usize) -> Arc<ThrProgress> {
         Arc::new(ThrProgress::new(managed))
     }
 
     #[test]
     fn values_wrap_like_erts() {
-        assert_eq!(next_val(VAL_WAITING - 1), 0);
-        assert_eq!(current_to_later(VAL_WAITING - 2), 0);
-        assert_eq!(current_to_later(5), 7);
+        similar_asserts::assert_eq!(next_val(VAL_WAITING - 1), 0);
+        similar_asserts::assert_eq!(current_to_later(VAL_WAITING - 2), 0);
+        similar_asserts::assert_eq!(current_to_later(5), 7);
         assert!(has_passed(1, 3u64 << 62 | 1));
         assert!(has_reached_this(7, 7));
         assert!(!has_reached_this(6, 7));
@@ -1534,8 +1778,8 @@ mod tests {
             scope.spawn(|| {
                 let managed = register_managed_thread(&progress, 0);
                 managed.0.borrow_mut().confirmed = 40;
-                assert_eq!(sspa_current(0), 0);
-                assert_eq!(sspa_later(), 42);
+                similar_asserts::assert_eq!(sspa_current(0), 0);
+                similar_asserts::assert_eq!(sspa_later(), 42);
                 unregister_managed_thread();
             });
         });
@@ -1649,7 +1893,10 @@ mod tests {
                     &mut nodes[2],
                     LATER_CLEANUP_OP_THRESHOLD,
                 );
-                assert_ne!(awdp.latest_wakeup, first, "the threshold requests a wakeup");
+                assert!(
+                    awdp.latest_wakeup != first,
+                    "the threshold requests a wakeup"
+                );
                 similar_asserts::assert_eq!(awdp.later_op.size, LATER_CLEANUP_OP_THRESHOLD);
                 for node in &mut nodes[3..] {
                     schedule_cleanup(&progress, &mut awdp, node, 8);
@@ -1726,7 +1973,7 @@ mod tests {
                 similar_asserts::assert_eq!(awdp.later_op.list_len(), 2);
                 similar_asserts::assert_eq!(awdp.later_op.list.first, first);
                 similar_asserts::assert_eq!(awdp.later_op.list.last, second);
-                similar_asserts::assert_eq!(raw::first_later(&awdp.later_op.list).is_some(), true);
+                similar_asserts::assert_eq!(awdp.is_empty(), false);
                 for _ in 0..8 {
                     scheduler_progress(&managed, &mut ());
                 }
@@ -1926,14 +2173,7 @@ mod tests {
 
     #[test]
     fn unmanaged_registration_uses_erts_wakeup_bitmap() {
-        let progress = Arc::new(ThrProgress::new_with_callbacks(
-            vec![Arc::new(ErtsSchedulerSleepInfo::new(
-                0,
-                crate::sched_poll_interrupt,
-            ))]
-            .into(),
-            1,
-        ));
+        let progress = Arc::new(ThrProgress::new_with_counts(1, 1, 1));
         let woke = Arc::new(AtomicBool::new(false));
         let callback_woke = Arc::clone(&woke);
         let registration = register_unmanaged_thread(&progress, move || {
@@ -2025,7 +2265,10 @@ mod tests {
             if !woke {
                 // Release the lost waiter so the scope can join and the test report.
                 progress.lflgs.fetch_and(!LFLG_BLOCK, Ordering::SeqCst);
-                progress.callbacks[0].event.signal();
+                progress.callbacks[0]
+                    .get()
+                    .expect("scheduler callback installed")
+                    .wakeup();
             }
             woke
         });

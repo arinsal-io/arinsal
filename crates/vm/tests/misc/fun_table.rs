@@ -3,7 +3,9 @@
 use arinsal_difftest::{CallResult, CompareMode, RefErl, Vm as _, compare};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, VecHeap, exact_eq, from_owned, phash2};
+use arinsal_vm::Vm;
 use similar_asserts::assert_eq;
+use std::sync::{Arc, Barrier};
 
 fn call_vm(vm: &mut Vm, module: &str, function: &str, args: &[Term]) -> CallResult {
     match vm.eval_scheduled(module, function, args, 1) {
@@ -50,6 +52,63 @@ fn fun_info_and_export_literals_match_otp() {
         compare(&expected, &actual, CompareMode::Exact)
             .unwrap_or_else(|error| panic!("{function}: {error}; {expected:?} != {actual:?}"));
     }
+}
+
+#[test]
+fn concurrent_export_fun_lookup_matches_otp() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping concurrent export fun differential test");
+        return;
+    };
+    let module = "vm_fun_table_concurrent";
+    let source = "-module(vm_fun_table_concurrent). -export([compare/2]). \
+        compare(A,B) -> {A =:= B,erts_debug:same(A,B),erlang:fun_info(A,module), \
+        erlang:fun_info(A,name),erlang:fun_info(A,arity)}.";
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+
+    let target_module = "vm_fun_table_unloaded_target";
+    let target_function = "missing";
+    let target_args = [
+        OwnedTerm::Atom(target_module.into()),
+        OwnedTerm::Atom(target_function.into()),
+        OwnedTerm::Int(1),
+    ];
+    let first_reference = match reference.call("erlang", "make_fun", &target_args) {
+        CallResult::Ok(fun) => fun,
+        other => panic!("first external fun construction failed: {other:?}"),
+    };
+    let second_reference = match reference.call("erlang", "make_fun", &target_args) {
+        CallResult::Ok(fun) => fun,
+        other => panic!("second external fun construction failed: {other:?}"),
+    };
+    let expected = reference.call(module, "compare", &[first_reference, second_reference]);
+
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    let target_module = arinsal_term::global_atoms().intern(target_module).unwrap();
+    let target_function = arinsal_term::global_atoms()
+        .intern(target_function)
+        .unwrap();
+    let lookups = 16;
+    let barrier = Arc::new(Barrier::new(lookups));
+    let workers = (0..lookups)
+        .map(|_| {
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                arinsal_term::export_lambda(target_module, target_function, 1)
+            })
+        })
+        .collect::<Vec<_>>();
+    let results = workers
+        .into_iter()
+        .map(|lookup| lookup.join().unwrap())
+        .collect::<Vec<_>>();
+    let actual = call_vm(&mut vm, module, "compare", &[results[0], results[1]]);
+    compare(&expected, &actual, CompareMode::Exact)
+        .unwrap_or_else(|error| panic!("concurrent external fun lookup: {error}"));
+    assert!(results.iter().all(|fun| exact_eq(*fun, results[0])));
 }
 
 #[test]

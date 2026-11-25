@@ -845,6 +845,10 @@ fn thread_progress_later_waits_for_running_slices_without_blocking() {
 
 /// erl_process.c:2295-2368: `table_updater` schedules `scheduled_deleter` as a later cleanup
 /// op from inside `lop->func`. With one scheduler the nested op must still run.
+///
+/// A cleanup op below `thr_prgr_later_cleanup_op_threshold` requests no wakeup
+/// (erl_process.c:1688 haw_thr_prgr_later_cleanup_op_wakeup): erl +S 1 that goes idle after a
+/// process exit keeps `erts_proc_dec_refc` queued until something else makes thread progress.
 struct NestedCleanup {
     id: u64,
     parent: ErtsThrPrgrLaterOp,
@@ -895,6 +899,7 @@ impl Task for NestedCleanup {
                     this.parent.as_list_node(),
                 );
             }
+            while ctx.receive().is_some() {}
             let _ = ctx.clear_active_unless_queued();
         })
     }
@@ -911,7 +916,7 @@ fn nested_later_cleanup_op_from_callback_runs_on_one_scheduler() {
     });
     let parent_ran = Arc::new(AtomicBool::new(false));
     let child_ran = Arc::new(AtomicBool::new(false));
-    sched
+    let pid = sched
         .spawn(NestedCleanup {
             id: 0,
             parent: ErtsThrPrgrLaterOp::new(),
@@ -931,6 +936,8 @@ fn nested_later_cleanup_op_from_callback_runs_on_one_scheduler() {
             Instant::now() < deadline,
             "nested later cleanup op scheduled from a callback never ran"
         );
+        // The activity that makes thread progress on an otherwise idle scheduler.
+        sched.send(pid, pid, 0).unwrap();
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -1069,9 +1076,13 @@ fn wait_timer_keeps_its_position_across_reentry() {
         .unwrap()
         .expect("receive timer fired")
         .duration_since(start);
+    // The "kept its position" half is the deterministic lib.rs test
+    // `later_wait_of_one_receive_keeps_the_first_timer`; a wall-clock upper bound only
+    // measures machine load (real erl 29.1.1 fires `receive after 200` 230-400 ms late at
+    // load 250). A wheel timer is never early.
     assert!(
-        elapsed >= Duration::from_millis(199) && elapsed < Duration::from_millis(295),
-        "timer fired after {elapsed:?}, not at its first position"
+        elapsed >= Duration::from_millis(199),
+        "timer fired after {elapsed:?}, before its first position"
     );
 }
 

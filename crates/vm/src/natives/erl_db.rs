@@ -1,16 +1,15 @@
-//! The ETS BIFs of erl_db.c that are `bif_table[].f` bodies: `ets:insert/2`,
-//! `ets:insert_new/2` and `ets:lookup/2`.
+//! The ETS BIFs of erl_db.c that are `bif_table[].f` bodies.
 //!
 //! Each is called with `(c_p, reg, I)` by `call_light_bif_shared`. A value returns in x0, a
 //! failure is `BIF_ERROR`. A list insert traps to its own BIF with a magic-binary state.
+// Port of erts/emulator/beam/erl_db.c, OTP-29.1.1.
 
 use crate::bif_table::bif_args;
 use crate::bif_traps::TrapContext;
 use crate::natives::ets;
-use crate::proc_create::EtsInsert;
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_ets::{Heir, Protection, TableType, WriteConcurrency};
+use arinsal_ets::{Heir, Protection, WriteConcurrency};
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{MagicBin, Term, TermBuilder, TermKind, atoms};
 
@@ -169,30 +168,21 @@ fn db_bif_fail_trap(
     crate::natives::bif::bif_ret(c_p, i, Err(VmError::TrapExport(trap)))
 }
 
-fn insert_body<const NEW: bool>(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
-    process.heap.note_bif_entry();
-    let x = bif_args::<2>(reg);
-    // `is_list(arg2) && CDR(arg2) != NIL || is_internal_magic_ref(arg2)`.
-    if x[1].is_magic_ref() || ets::is_list_insert(x[1]) {
-        return ets_insert_2_list_driver::<NEW>(c_p, reg, i, process, x);
-    }
-    let result = ets::ets_insert_2::<NEW>(process, &x);
-    finish(
-        c_p,
-        reg,
-        i,
-        || crate::bif_table::trap_export(insert_bif_number(NEW)),
-        result,
-    )
+// Port of erts/emulator/beam/erl_process.h (erts_proc_sched_data), OTP-29.1.1.
+#[inline(always)]
+fn scheduler_reader_group(process: &mut Process) -> usize {
+    arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
+        esdp.scheduler_id()
+            .expect("ETS BIF executes on a normal scheduler")
+            - 1
+    })
+    .expect("ETS BIF executes in its process scheduler slice")
 }
 
 /// `ets_insert_2_list_info` in the magic binary a trapped list insert keeps: the slice state and
 /// the list argument the failure names.
 struct ListInfo {
-    state: EtsInsert,
+    state: ets::ListInsertState,
     list: Term,
 }
 
@@ -209,6 +199,7 @@ fn ets_insert_2_list_driver<const NEW: bool>(
     i: u64,
     process: &mut Process,
     x: [Term; 2],
+    group: usize,
 ) -> u64 {
     let [tid, list] = x;
     let mut state_mref = None;
@@ -226,23 +217,7 @@ fn ets_insert_2_list_driver<const NEW: bool>(
     } else {
         (None, list)
     };
-    let own_list_insert = matches!(state, Some(EtsInsert::Global(_)));
-    if let Err(error) = ets::help_busy_table(process, tid, own_list_insert) {
-        return match state {
-            Some(state) => trap_list(c_p, reg, i, process, NEW, tid, objects, state, state_mref),
-            None => finish_error(
-                c_p,
-                reg,
-                i,
-                || crate::bif_table::trap_export(insert_bif_number(NEW)),
-                error,
-            ),
-        };
-    }
-    let Some(caller) = process.self_pid().and_then(|pid| pid.to_term()) else {
-        return crate::natives::bif::bif_badarg(c_p);
-    };
-    match ets::insert_list(process, caller, NEW, tid, objects, state) {
+    match ets::insert_list(process, NEW, tid, objects, state, group) {
         Ok(ets::ListInsert::Value(value)) => crate::native_hooks::raw(value),
         Ok(ets::ListInsert::Trap(state)) => {
             trap_list(c_p, reg, i, process, NEW, tid, objects, state, state_mref)
@@ -274,7 +249,7 @@ fn trap_list(
     insert_new: bool,
     tid: Term,
     list: Term,
-    state: EtsInsert,
+    state: ets::ListInsertState,
     state_mref: Option<Term>,
 ) -> u64 {
     let info = ListInfo { state, list };
@@ -317,13 +292,45 @@ const fn insert_bif_number(insert_new: bool) -> usize {
 /// `ets:insert/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_insert_2), OTP-29.1.1.
 pub(crate) extern "C" fn ets_insert_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    insert_body::<false>(c_p, reg, i)
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<2>(reg);
+    let group = scheduler_reader_group(process);
+    if x[1].is_magic_ref() || ets::is_list_insert(x[1]) {
+        return ets_insert_2_list_driver::<false>(c_p, reg, i, process, x, group);
+    }
+    let result = ets::ets_insert_2(process, x[0], x[1], group);
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_INSERT_2),
+        result,
+    )
 }
 
 /// `ets:insert_new/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_insert_new_2), OTP-29.1.1.
 pub(crate) extern "C" fn ets_insert_new_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    insert_body::<true>(c_p, reg, i)
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<2>(reg);
+    let group = scheduler_reader_group(process);
+    if x[1].is_magic_ref() || ets::is_list_insert(x[1]) {
+        return ets_insert_2_list_driver::<true>(c_p, reg, i, process, x, group);
+    }
+    let result = ets::ets_insert_new_2(process, x[0], x[1], group);
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_INSERT_NEW_2),
+        result,
+    )
 }
 
 /// `ets:lookup/2`.
@@ -334,7 +341,8 @@ pub(crate) extern "C" fn ets_lookup_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
     };
     process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
-    let result = ets::ets_lookup_2(process, &x);
+    let group = scheduler_reader_group(process);
+    let result = ets::ets_lookup_2(process, x[0], x[1], group);
     finish(
         c_p,
         reg,
@@ -388,25 +396,73 @@ macro_rules! ets_bif {
 fn ets_body(process: &mut Process, kind: ets::EtsBif, x: &[Term]) -> Result<Term, VmError> {
     use ets::EtsBif;
     match (kind, x.len()) {
-        (EtsBif::LookupElement, _) => ets::ets_lookup_element(process, x),
         (EtsBif::UpdateCounter, _) => ets::ets_update_counter(process, x),
         (EtsBif::Delete, 2) => ets::ets_delete_2(process, x),
         _ => ets::ets_call(process, kind, x),
     }
 }
 
+/// `ets:member/2`.
+// Port of erts/emulator/beam/erl_db.c (ets_member_2), OTP-29.1.1.
 pub(crate) extern "C" fn ets_member_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
-    let result = ets::ets_member_2(process, &x);
+    let group = scheduler_reader_group(process);
+    let result = ets::ets_member_2(process, x[0], x[1], group);
     finish(
         c_p,
         reg,
         i,
         || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_MEMBER_2),
+        result,
+    )
+}
+
+/// `ets:lookup_element/3`.
+// Port of erts/emulator/beam/erl_db.c (ets_lookup_element_3), OTP-29.1.1.
+pub(crate) extern "C" fn ets_lookup_element_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<3>(reg);
+    let group = scheduler_reader_group(process);
+    let result = ets::ets_lookup_element_3(process, x[0], x[1], x[2], group);
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "lookup_element", 3)),
+        result,
+    )
+}
+
+/// `ets:lookup_element/4`.
+// Port of erts/emulator/beam/erl_db.c (ets_lookup_element_4), OTP-29.1.1.
+pub(crate) extern "C" fn ets_lookup_element_4(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    process.heap.note_bif_entry();
+    let x = bif_args::<4>(reg);
+    let group = scheduler_reader_group(process);
+    let result = ets::ets_lookup_element_4(process, x[0], x[1], x[2], x[3], group);
+    finish(
+        c_p,
+        reg,
+        i,
+        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "lookup_element", 4)),
         result,
     )
 }
@@ -1053,45 +1109,8 @@ pub(crate) extern "C" fn ets_take_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
     };
     process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
-    let result = (|| {
-        ets::help_busy_table(process, x[0], false)?;
-        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
-        let super_user = ets::ets_super_user(process);
-        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
-        let registry = rt.ets.read().unwrap();
-        let mut heap = ProcessHeapHandle(&mut process.heap);
-        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
-        if registry
-            .shared(&tid)
-            .map_err(|error| ets::err(&mut *heap.0, error))?
-            .options()
-            .write_concurrency
-            != WriteConcurrency::Disabled
-        {
-            let table = registry
-                .get_shared(&tid)
-                .map_err(|error| ets::err(&mut *heap.0, error))?;
-            if !ets::allowed(&table, caller, super_user, true) {
-                return Err(ets::badarg_cause(&mut *heap.0, "access"));
-            }
-            if table.options.table_type != TableType::OrderedSet {
-                let values = table
-                    .take_shared(x[1], &mut heap)
-                    .map_err(|error| ets::err(&mut *heap.0, error))?;
-                return ets::output_list(&mut heap, values);
-            }
-        }
-        let mut table = registry
-            .get_mut(&tid)
-            .map_err(|error| ets::err(&mut *heap.0, error))?;
-        if !ets::allowed(&table, caller, super_user, true) {
-            return Err(ets::badarg_cause(&mut *heap.0, "access"));
-        }
-        let values = table
-            .take(x[1], &mut heap)
-            .map_err(|error| ets::err(&mut *heap.0, error))?;
-        ets::output_list(&mut heap, values)
-    })();
+    let group = scheduler_reader_group(process);
+    let result = ets::ets_take_2(process, x[0], x[1], group);
     finish(
         c_p,
         reg,
@@ -1490,20 +1509,6 @@ ets_bif!(
     "replace_trap",
     1,
     ets_replace_trap_export
-);
-ets_bif!(
-    ets_lookup_element_3,
-    LookupElement,
-    "ets",
-    "lookup_element",
-    3
-);
-ets_bif!(
-    ets_lookup_element_4,
-    LookupElement,
-    "ets",
-    "lookup_element",
-    4
 );
 ets_bif!(
     ets_update_element_3,

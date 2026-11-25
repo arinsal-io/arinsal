@@ -2061,14 +2061,20 @@ pub(super) fn is_process_alive(target: Term) -> bool {
         && !crate::signals::has_begun_exit(runtime, target)
 }
 
-// Port of erts/emulator/beam/erl_nif.c:860-1075 (enif_send), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_nif.c:815-840, 860-1093
+// (`erts_create_message_from_nif_env`, `enif_send`), OTP-29.1.1.
 //
 // `execution_state(env, &c_p, &scheduler)` resolves the caller: `c_p == NULL` for a `NULL`
 // or process-independent env (an `enif_alloc_env` env has `proc->common.id == ERTS_INVALID_PID`),
 // so `from = c_p ? c_p->common.id : am_undefined`. The receiver is looked up against the
 // process table (`erts_proc_lookup` on a normal scheduler, `erts_pid2proc_opt` elsewhere),
 // not against the caller's scheduler. Arinsal resolves it in the one runtime's process table.
-pub(super) fn send_message(caller: Option<Term>, target: Term, message: Term) -> bool {
+pub(super) fn send_message(
+    caller: Option<Term>,
+    target: Term,
+    message: Term,
+    msg_env: *mut arinsal_nif::ErlNifEnv,
+) -> bool {
     let Some(pid) = Pid::from_term(target) else {
         return false;
     };
@@ -2085,7 +2091,15 @@ pub(super) fn send_message(caller: Option<Term>, target: Term, message: Term) ->
         return false;
     }
     let trace_message = message;
-    let Ok(message) = Message::copy_from(message) else {
+    let message = if msg_env.is_null() {
+        Message::copy_from(message)
+    } else {
+        Ok(Message::from_nif_env(
+            message,
+            arinsal_nif::take_message_heap(msg_env),
+        ))
+    };
+    let Ok(message) = message else {
         return false;
     };
     if let Some(sender_pid) = sender_pid

@@ -658,17 +658,8 @@ pub(super) fn schedule_in_running_sys(
     let state = ctx.proc_state().load(Ordering::Acquire);
     if state & psflg::RUNNING_SYS != 0 {
         // `if (state & (ERTS_PSFLG_SIG_Q|ERTS_PSFLG_NMSG_SIG_IN_Q))`.
-        // A system task request handled with the signals runs here, at the scheduling point
-        // (`sys_task_point`), as execute_sys_tasks would run it.
-        let sys_tasks = state & psflg::SYS_TASKS != 0;
         if state & (psflg::SIG_Q | psflg::NMSG_SIG_IN_Q) != 0 {
-            if sys_tasks {
-                process.cold_mut().sys_task_point = true;
-            }
             schedule_in_signals(process, ctx, state);
-            if sys_tasks {
-                process.cold_mut().sys_task_point = false;
-            }
         }
         // `if ((state & (ERTS_PSFLG_SYS_TASKS | ERTS_PSFLG_EXITING)) == ERTS_PSFLG_SYS_TASKS)`
         // with `!(p->flags & F_DELAY_GC)`: a process scheduled out with a delayed GC (the hand
@@ -678,10 +669,8 @@ pub(super) fn schedule_in_running_sys(
             && !process.delay_gc()
             && *process.inbox.flags_mut() & crate::receive::FS_FLUSHING_SIGS == 0
         {
-            process.cold_mut().sys_task_point = true;
             let reds = process.heap.abi.fcalls;
             let executed = crate::signals::execute_sys_tasks(process, ctx, reds);
-            process.cold_mut().sys_task_point = false;
             process.heap.abi.fcalls = reds.saturating_sub(executed);
         }
         // `if (reds <= 0 || (state & ERTS_PSFLGS_DIRTY_WORK)) goto sched_out_proc;`

@@ -177,14 +177,15 @@ struct Instance {
     /// `allctr->fix_shrink_scheduled`: the aux work timeout runs the fix shrink of this instance.
     fix_shrink_scheduled: bool,
     allocator: AllocUtil,
-    /// `allctr->fix`: the free lists of the fixed-size types this instance serves.
+    /// `allctr->fix`: the free lists of the fixed-size types, empty (erts' null) in every
+    /// instance but those of `fix_alloc`.
     fix: Vec<FixList>,
     /// The dequeue side of the instance's delayed-dealloc queue (`ddq->head`).
     ddq: DdHead,
 }
 
 /// Number of fixed-size allocation types (`ERTS_ALC_NO_FIXED_SIZES`) the port knows.
-pub const FIX_TYPES: usize = 5;
+pub const FIX_TYPES: usize = 6;
 
 /// Longest free list of one fixed-size type.
 ///
@@ -198,7 +199,8 @@ const FIX_MAX_LIST_SIZE: usize = 1000;
 /// are named by their allocation, so the list keeps those.
 #[derive(Default)]
 struct FixList {
-    /// `type_size`: zero until the type is first allocated.
+    /// `type_size`: set at allocator startup for MINDIRECTION. The older fixed types
+    /// infer their size from the first allocation on this instance.
     type_size: usize,
     /// Intrusive `fix->list` head, linked through the first payload word.
     list: usize,
@@ -229,7 +231,7 @@ const FIX_INFO_SHIFT: usize = 8;
 /// The type field of a queued block that is not of a fixed-size type: it goes back to its
 /// carrier, not to a fix list (erts `handle_delayed_dealloc` tells the two apart by the
 /// `ERTS_ALC_FIX_TYPE` flag of the block's `type` word).
-const NOT_FIX: usize = (1 << FIX_INFO_SHIFT) - 1;
+pub(crate) const NOT_FIX: usize = (1 << FIX_INFO_SHIFT) - 1;
 
 /// How long a requester waits for its owner before it asks the owner again.
 const OWNER_WAIT_SLICE: Duration = Duration::from_micros(200);
@@ -467,7 +469,7 @@ impl ThreadSpecificAllocators {
                         ix: instance,
                         fix_shrink_scheduled: false,
                         allocator,
-                        fix: (0..FIX_TYPES).map(|_| FixList::default()).collect(),
+                        fix: fix_lists(allocation_type),
                         ddq: DdHead::new(&ddq[instance], progress),
                     })),
                 })
@@ -515,7 +517,7 @@ impl ThreadSpecificAllocators {
         ix: usize,
         size: usize,
     ) -> Result<(InstanceAllocation, *mut u64), AllocError> {
-        let ptr = self.alloc_thr_spec(ix, size)?;
+        let ptr = self.alloc_thr_spec(NOT_FIX, ix, size)?;
         let handle = InstanceAllocation::from_payload(self.instance_for(ix), ptr, size);
         Ok((handle, ptr))
     }
@@ -523,15 +525,26 @@ impl ThreadSpecificAllocators {
     /// Allocates `size` bytes on the instance of the calling thread, whose allocator index is
     /// `ix`, and returns the payload pointer, one word like the `void *` of erts.
     ///
-    /// Port of `erts_alcu_alloc_thr_spec` / `erts_alcu_alloc_thr_pref` (erl_alloc_util.c),
-    /// OTP-29.1.1. `ix` must be the index of the calling thread; a debug build rejects others.
+    /// Port of `erts_alcu_alloc_thr_spec` / `erts_alcu_alloc_thr_pref` and
+    /// `do_erts_alcu_alloc` (erl_alloc_util.c), OTP-29.1.1: an instance with fix lists serves the
+    /// request from the list of the type, whose index among the fixed-size types
+    /// (`ERTS_ALC_FIX_TYPE_IX`) is `fix_ix`; any other instance ignores it. `ix` must be the
+    /// index of the calling thread; a debug build rejects others.
     #[inline]
-    pub fn alloc_thr_spec(&self, ix: usize, size: usize) -> Result<*mut u64, AllocError> {
+    pub fn alloc_thr_spec(
+        &self,
+        fix_ix: usize,
+        ix: usize,
+        size: usize,
+    ) -> Result<*mut u64, AllocError> {
         let instance = self.instance_for(ix);
         debug_assert_eq!(instance, self.current_instance());
         let mut state = self.lock_instance(instance);
         if self.has_delayed(instance, &state) {
             self.drain_delayed(instance, &mut state)?;
+        }
+        if !state.fix.is_empty() {
+            return fix_cpool_alloc(&mut state, fix_ix, size);
         }
         let blk = state.allocator.alloc_blk(size)?;
         Ok((blk + BLOCK_HEADER) as *mut u64)
@@ -631,13 +644,18 @@ impl ThreadSpecificAllocators {
     }
 
     /// `erts_free(type, ptr)`: frees the block at `payload`, whose owning instance and size come
-    /// from its carrier and block header, so the caller keeps no handle.
+    /// from its carrier and block header, so the caller keeps no handle. `fix_ix` is the type's
+    /// index among the fixed-size types, or the not-fixed value of other types; it alone
+    /// selects the fix list, so every block of a fixed-size type freed here must have been
+    /// allocated with the type's size.
     ///
     /// The block must be a live allocation of this allocator that the caller owns.
+    // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_free_thr_pref,
+    // do_erts_alcu_free), OTP-29.1.1.
     #[inline]
-    pub fn free_payload(&self, payload: *mut u64) -> Result<(), AllocError> {
+    pub(crate) fn free_payload(&self, fix_ix: usize, payload: *mut u64) -> Result<(), AllocError> {
         let allocation = Allocation::from_payload(payload, 0);
-        self.free_thr_pref(thread_alloc_ix(), NOT_FIX, allocation)
+        self.free_thr_pref(thread_alloc_ix(), fix_ix, allocation)
     }
 
     /// [`ThreadSpecificAllocators::free`] for a caller that already knows its thread's allocator
@@ -904,98 +922,17 @@ impl ThreadSpecificAllocators {
         }
     }
 
-    /// Allocates a block of fixed-size type `fix_ix` (`size` bytes) on the instance of the
-    /// calling thread, whose allocator index is `ix`, taking it from the type's free list when
-    /// the list has one.
-    ///
-    /// Port of erts/emulator/beam/erl_alloc_util.c (fix_cpool_alloc), OTP-29.1.1.
+    /// [`ThreadSpecificAllocators::alloc_thr_spec`] of the fixed-size type `fix_ix`, returning
+    /// the block handle that frees it along with the payload address.
     pub fn fix_alloc_with_ptr_at(
         &self,
         ix: usize,
         fix_ix: usize,
         size: usize,
     ) -> Result<(InstanceAllocation, *mut u64), AllocError> {
-        let instance = self.instance_for(ix);
-        debug_assert_eq!(instance, self.current_instance());
-        let mut state = self.lock_instance(instance);
-        if self.has_delayed(instance, &state) {
-            self.drain_delayed(instance, &mut state)?;
-        }
-        let fix = state
-            .fix
-            .get_mut(fix_ix)
-            .ok_or(AllocError::InvalidAllocation)?;
-        if fix.type_size == 0 {
-            fix.type_size = size;
-        }
-        // erts fixes the size of each type at boot. A process that hosts schedulers of several
-        // task types allocates the other sizes outside the list.
-        let listed = fix.type_size == size;
-        if listed && let Some(allocation) = fix_list_pop(fix) {
-            fix.min_list_size = fix.min_list_size.min(fix.list_size);
-            fix.used += 1;
-            fix_check_shrink(&mut state, fix_ix, &mut None)?;
-            return Ok((
-                InstanceAllocation {
-                    instance,
-                    allocation,
-                },
-                allocation.payload_address() as *mut u64,
-            ));
-        }
-        let allocation = state.allocator.alloc(size)?;
-        let ptr = state.allocator.payload_address(allocation);
-        if listed {
-            let fix = &mut state.fix[fix_ix];
-            fix.used += 1;
-            fix.allocated += 1;
-        }
-        Ok((
-            InstanceAllocation {
-                instance,
-                allocation,
-            },
-            ptr,
-        ))
-    }
-
-    /// Allocates a fixed-size payload for its owner without constructing a routed block handle.
-    #[inline(always)]
-    pub fn fix_alloc_payload_at(
-        &self,
-        ix: usize,
-        fix_ix: usize,
-        size: usize,
-    ) -> Result<*mut u64, AllocError> {
-        let instance = self.instance_for(ix);
-        debug_assert_eq!(instance, self.current_instance());
-        let mut state = self.lock_instance(instance);
-        if self.has_delayed(instance, &state) {
-            self.drain_delayed(instance, &mut state)?;
-        }
-        let fix = state
-            .fix
-            .get_mut(fix_ix)
-            .ok_or(AllocError::InvalidAllocation)?;
-        if fix.type_size == 0 {
-            fix.type_size = size;
-        }
-        let listed = fix.type_size == size;
-        if listed && fix.list != 0 {
-            let payload = fix_list_pop_payload(fix).expect("nonempty fix list");
-            fix.min_list_size = fix.min_list_size.min(fix.list_size);
-            fix.used += 1;
-            fix_check_shrink(&mut state, fix_ix, &mut None)?;
-            return Ok(payload as *mut u64);
-        }
-        let allocation = state.allocator.alloc(size)?;
-        let payload = state.allocator.payload_address(allocation);
-        if listed {
-            let fix = &mut state.fix[fix_ix];
-            fix.used += 1;
-            fix.allocated += 1;
-        }
-        Ok(payload)
+        let ptr = self.alloc_thr_spec(fix_ix, ix, size)?;
+        let handle = InstanceAllocation::from_payload(self.instance_for(ix), ptr, size);
+        Ok((handle, ptr))
     }
 
     /// Frees a fixed-size payload of type `fix_ix` (`size` bytes, the type size) from the calling
@@ -1264,6 +1201,54 @@ impl ThreadSpecificAllocators {
     }
 }
 
+// Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_start) and erl_alloc.c
+// (set_default_fix_alloc_opts, erts_alloc_init), OTP-29.1.1.
+fn fix_lists(allocator: &str) -> Vec<FixList> {
+    if allocator != "fix_alloc" {
+        return Vec::new();
+    }
+    let mut fix: Vec<_> = (0..FIX_TYPES).map(|_| FixList::default()).collect();
+    fix[crate::typed::ErtsAlcType::MINDIRECTION.fix_type_ix()].type_size =
+        crate::typed::MAGIC_INDIRECTION_SIZE;
+    fix
+}
+
+/// A block of fixed-size type `fix_ix` (`size` bytes) for the owner of `state`, taken from the
+/// type's free list when the list has one.
+///
+/// Port of erts/emulator/beam/erl_alloc_util.c (fix_cpool_alloc), OTP-29.1.1.
+#[inline(always)]
+fn fix_cpool_alloc(
+    state: &mut Instance,
+    fix_ix: usize,
+    size: usize,
+) -> Result<*mut u64, AllocError> {
+    let fix = state
+        .fix
+        .get_mut(fix_ix)
+        .ok_or(AllocError::InvalidAllocation)?;
+    if fix.type_size == 0 {
+        fix.type_size = size;
+    }
+    // erts fixes the size of each type at boot. A process that hosts schedulers of several
+    // task types allocates the other sizes outside the list.
+    let listed = fix.type_size == size;
+    if listed && let Some(payload) = fix_list_pop_payload(fix) {
+        fix.min_list_size = fix.min_list_size.min(fix.list_size);
+        fix.used += 1;
+        fix_check_shrink(state, fix_ix, &mut None)?;
+        return Ok(payload as *mut u64);
+    }
+    let allocation = state.allocator.alloc(size)?;
+    let payload = state.allocator.payload_address(allocation);
+    if listed {
+        let fix = &mut state.fix[fix_ix];
+        fix.used += 1;
+        fix.allocated += 1;
+    }
+    Ok(payload)
+}
+
 /// The owner's half of fix_cpool_free: the block goes on the free list unless the list is full.
 ///
 /// Port of erts/emulator/beam/erl_alloc_util.c (fix_cpool_free), OTP-29.1.1: a block put on a
@@ -1281,13 +1266,14 @@ fn fix_free_owned(
         .type_size;
     // The size read back from the block header is the payload capacity of its block, which
     // exceeds the type size for a type smaller than the minimum block (erts compares nothing:
-    // the free list is selected by the type).
-    if allocation.size() != state.allocator.payload_capacity(type_size) {
+    // the free list is selected by the type). Zero is a free that states no size
+    // (`erts_free`): there the type alone selects the list, as in erts.
+    if allocation.size() != 0 && allocation.size() != state.allocator.payload_capacity(type_size) {
         return state.allocator.free_busy(allocation, busy);
     }
     let fix = &mut state.fix[fix_ix];
     fix.used = fix.used.saturating_sub(1);
-    if fix.shrink_list == 0 && fix.list_size < FIX_MAX_LIST_SIZE {
+    if busy.is_none() && fix.shrink_list == 0 && fix.list_size < FIX_MAX_LIST_SIZE {
         fix_list_push(fix, allocation);
         sched_fix_shrink(state, true);
         return Ok(());
@@ -1536,6 +1522,17 @@ mod tests {
         Arc::new(allocators)
     }
 
+    /// [`four_instances`] of `fix_alloc`, the allocator with fix lists.
+    fn four_fix_instances() -> Arc<ThreadSpecificAllocators> {
+        with_scheduler_instances(ThreadSpecificAllocators::new_for_type(
+            4,
+            true,
+            Strategy::AoffCbf,
+            AllocUtilOptions::default(),
+            "fix_alloc",
+        ))
+    }
+
     fn four_instances() -> Arc<ThreadSpecificAllocators> {
         with_scheduler_instances(ThreadSpecificAllocators::new(
             4,
@@ -1589,8 +1586,12 @@ mod tests {
         // The signal node pattern: one scheduler allocates a batch, another frees it. Reports the
         // allocating side (which also drains the frees queued for it) and the freeing side apart.
         let _serial = registration();
-        let allocators = four_instances();
         for fixed in [false, true] {
+            let allocators = if fixed {
+                four_fix_instances()
+            } else {
+                four_instances()
+            };
             let (tx, rx) = std::sync::mpsc::channel::<Vec<InstanceAllocation>>();
             let (back_tx, back_rx) = std::sync::mpsc::channel::<()>();
             let producer = Arc::clone(&allocators);
@@ -1645,17 +1646,17 @@ mod tests {
     #[ignore = "timing: cargo test --release -p arinsal-alloc same_thread_fix_cycle_bench -- --ignored --nocapture"]
     fn same_thread_fix_cycle_bench() {
         let _serial = registration();
-        let allocators = four_instances();
+        let allocators = four_fix_instances();
         thread::spawn(move || {
             assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
             for _ in 0..10_000 {
-                let payload = allocators.fix_alloc_payload_at(1, 0, 80).unwrap();
+                let payload = allocators.alloc_thr_spec(0, 1, 80).unwrap();
                 allocators.fix_free_payload_at(0, payload, 80).unwrap();
             }
             let cycles = 10_000_000usize;
             let started = std::time::Instant::now();
             for index in 0..cycles {
-                let payload = allocators.fix_alloc_payload_at(1, 0, 80).unwrap();
+                let payload = allocators.alloc_thr_spec(0, 1, 80).unwrap();
                 std::hint::black_box(payload);
                 allocators.fix_free_payload_at(0, payload, 80).unwrap();
                 std::hint::black_box(index);
@@ -1679,7 +1680,7 @@ mod tests {
     #[ignore = "timing: cargo test --release -p arinsal-alloc cross_thread_cycle_bench -- --ignored --nocapture"]
     fn cross_thread_cycle_bench() {
         let _serial = registration();
-        let allocators = four_instances();
+        let allocators = four_fix_instances();
         let (tx, rx) = std::sync::mpsc::channel::<Vec<usize>>();
         let (back_tx, back_rx) = std::sync::mpsc::channel::<()>();
         let producer = Arc::clone(&allocators);
@@ -1691,7 +1692,7 @@ mod tests {
             for _ in 0..rounds {
                 let started = std::time::Instant::now();
                 let payloads = (0..batch)
-                    .map(|_| producer.fix_alloc_payload_at(1, 0, 80).unwrap() as usize)
+                    .map(|_| producer.alloc_thr_spec(0, 1, 80).unwrap() as usize)
                     .collect();
                 total += started.elapsed();
                 tx.send(payloads).unwrap();
@@ -1964,7 +1965,7 @@ mod tests {
         // Two scheduler threads and an unmanaged thread free fixed-size blocks of instance 1
         // at once; the owner finds every one back on its free list through the ddq protocol.
         let _serial = registration();
-        let allocators = four_instances();
+        let allocators = four_fix_instances();
         let per_thread = 3_000usize;
         let (ready_sender, ready) = mpsc::channel::<Vec<Vec<InstanceAllocation>>>();
         let (go_sender, go) = mpsc::channel::<()>();
@@ -2547,8 +2548,6 @@ mod tests {
                 "on_owner",
                 "unowned",
                 "unowned",
-                "fix_alloc_with_ptr_at",
-                "fix_alloc_payload_at",
                 "fix_free_payload_at",
                 "fix_shrink_at",
             ]

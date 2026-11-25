@@ -37,27 +37,16 @@ pub fn set_async_threads(threads: usize) {
     CONFIGURED.store(threads, Ordering::Relaxed);
 }
 
-/// What a job runs on the async thread: `async_invoke(async_data)` of a C driver, or the
-/// invoke function a native driver passed with its data captured.
-enum Invoke {
-    C {
-        invoke: DrvFn1,
-        data: usize,
-        free: Option<DrvFn1>,
-    },
-    Native(Option<Box<dyn FnOnce() + Send>>),
+/// The callback and opaque data in one `ErtsAsync` request.
+struct Invoke {
+    invoke: DrvFn1,
+    data: usize,
+    free: Option<DrvFn1>,
 }
 
 impl Invoke {
-    fn run(&mut self) {
-        match self {
-            Invoke::C { invoke, data, .. } => call1(*invoke, *data as *mut c_void),
-            Invoke::Native(invoke) => {
-                if let Some(invoke) = invoke.take() {
-                    invoke();
-                }
-            }
-        }
+    fn run(&self) {
+        call1(self.invoke, self.data as *mut c_void);
     }
 }
 
@@ -106,7 +95,7 @@ pub fn erts_init_async(no_schedulers: usize) {
                     arinsal_sched::erts_msacc_init_thread("async", index + 1, false);
                     let _ = started.send(());
                     while let Ok(message) = rx.recv() {
-                        let AsyncMessage::Job(mut job) = message else {
+                        let AsyncMessage::Job(job) = message else {
                             break;
                         };
                         arinsal_sched::erts_msacc_set_state(arinsal_sched::MsaccState::Port);
@@ -232,45 +221,32 @@ impl Job {
             return true;
         }
         port.start_task();
-        match &self.invoke {
-            Invoke::C { data, .. } => match port.driver.callbacks.ready_async {
-                Some(callback) => {
-                    {
-                        let _msacc = arinsal_sched::erts_msacc_push_and_set_state(
-                            arinsal_sched::MsaccState::Port,
-                        );
-                        call2(callback, port.data(), *data as *mut c_void);
-                    }
-                    port.add_reds(REDS_INPUT);
-                    false
-                }
-                None => true,
-            },
-            Invoke::Native(_) => {
-                if let Some(native) = &port.driver.native {
-                    {
-                        let _msacc = arinsal_sched::erts_msacc_push_and_set_state(
-                            arinsal_sched::MsaccState::Port,
-                        );
-                        native.ready_async(port);
-                    }
-                    port.add_reds(REDS_INPUT);
-                }
-                false
+        if let Some(native) = &port.driver.native {
+            {
+                let _msacc =
+                    arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::Port);
+                native.ready_async(port, self.invoke.data as *mut c_void);
             }
+            port.add_reds(REDS_INPUT);
+            false
+        } else if let Some(callback) = port.driver.callbacks.ready_async {
+            {
+                let _msacc =
+                    arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::Port);
+                call2(callback, port.data(), self.invoke.data as *mut c_void);
+            }
+            port.add_reds(REDS_INPUT);
+            false
+        } else {
+            true
         }
     }
 
     fn free(&self) {
-        if let Invoke::C {
-            data,
-            free: Some(free),
-            ..
-        } = &self.invoke
-        {
+        if let Some(free) = self.invoke.free {
             let _msacc =
                 arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::Port);
-            call1(*free, *data as *mut c_void);
+            call1(free, self.invoke.data as *mut c_void);
         }
     }
 
@@ -295,22 +271,12 @@ pub(crate) fn driver_async(
     data: *mut c_void,
     free: Option<DrvFn1>,
 ) -> c_long {
-    let invoke = Invoke::C {
+    let invoke = Invoke {
         invoke,
         data: data as usize,
         free,
     };
     submit(port, key, invoke)
-}
-
-/// `driver_async` of a native driver: `invoke` runs on the async thread, then the driver's
-/// `ready_async` runs under the port lock on the issuing scheduler.
-pub(crate) fn driver_async_native(
-    port: PortRef,
-    key: Option<&mut c_uint>,
-    invoke: Box<dyn FnOnce() + Send>,
-) -> c_long {
-    submit(port, key, Invoke::Native(Some(invoke)))
 }
 
 fn submit(port: PortRef, key: Option<&mut c_uint>, invoke: Invoke) -> c_long {
@@ -354,7 +320,7 @@ fn submit(port: PortRef, key: Option<&mut c_uint>, invoke: Invoke) -> c_long {
         job.pdl = pdl;
     }
     port.host.ddll_reference(&port);
-    if let Err(mut job) = pool.enqueue(queue, job) {
+    if let Err(job) = pool.enqueue(queue, job) {
         let _msacc = arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::Port);
         job.invoke.run();
         drop(_msacc);

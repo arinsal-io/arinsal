@@ -462,9 +462,8 @@ fn monitor_process(
         // The target half is the signal node itself.
         let node = crate::proc_create::ProcessMonitorData::half_signal(target_half, me.into());
         let sent = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
-            arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.signal_node(pid, node))
+            arinsal_sched::erts_proc_sig_send_signal_node(esdp, me, pid, node)
         })
-        .flatten()
         .ok_or_else(|| VmError::Unsupported("monitor: no scheduler data".into()))?;
         match sent {
             Ok(()) => {
@@ -551,9 +550,8 @@ fn demonitor(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
             let target = Pid::from_data(origin.view().other());
             let node = crate::proc_create::ProcessMonitorData::half_signal(origin, me.into());
             let sent = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
-                arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.signal_node(target, node))
+                arinsal_sched::erts_proc_sig_send_signal_node(esdp, me, target, node)
             })
-            .flatten()
             .ok_or_else(|| VmError::Unsupported("demonitor: no scheduler data".into()))?;
             let _ = sent;
             true
@@ -732,7 +730,7 @@ fn process_flag(
             .and_then(crate::natives::proc::scheduler_priority)
             .ok_or_else(badarg)?;
         if let Some(probe) = process.signal_probe() {
-            probe.set_user_priority(priority);
+            probe.set_user_priority(priority, crate::signals::delayed_gc_qmask(process));
         }
         return Ok(old);
     }
@@ -1437,7 +1435,11 @@ fn link_opt(
         if crate::trace::is_c_p_traced_fl(process, crate::trace::SET_ON_LINK) {
             send_link_trace_changes(process, reg, me, pid);
         }
-        let sent = scheduler.signal_ordered(me, pid, arinsal_sched::Signal::Link);
+        // erts_proc_sig_send_link(&c_p->common, c_p->common.id, other, rlnk)
+        let sent = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
+            arinsal_sched::erts_proc_sig_send_signal(esdp, me, pid, arinsal_sched::Signal::Link)
+        })
+        .ok_or_else(|| VmError::Unsupported("link: no scheduler data".into()))?;
         match sent {
             Ok(()) => {}
             // erts_proc_sig_send_link_exit(NULL, other, rlnk, am_noproc, NIL): the target is
@@ -1615,39 +1617,43 @@ fn unlink_local_pid(
     me: Pid,
     pid: Pid,
 ) -> u64 {
-    // erts_link_tree_lookup; a link already unlinking sends nothing.
-    let Some(mut node) = process.links.get_mut(pid.data()) else {
-        return crate::native_hooks::raw(Term::atom(atoms::TRUE));
-    };
-    if node.view().unlinking() != 0 {
-        return crate::native_hooks::raw(Term::atom(atoms::TRUE));
-    }
-    // erts_proc_sig_send_unlink: erts_proc_sig_make_unlink_op takes `c_p->uniq++`.
-    let id = crate::process::erts_proc_sig_new_unlink_id(&mut process.uniq_counter);
-    let scheduler = match process.runtime {
-        Some(runtime) => match runtime.scheduler() {
-            Ok(scheduler) => scheduler,
-            Err(error) => return bif_ret(c_p, i, Err(error)),
-        },
-        None => return bif_ret(c_p, i, Err(badarg())),
-    };
-    let op = crate::monitor_link::UnlinkOp::signal::<
-        MonitorInfo,
-        OriginMonitor,
-        arinsal_sched::Event<Message>,
-    >(me, id, false);
-    let sent = scheduler.signal_ordered_node(pid, op).is_ok();
-    // unlink_clear_prio, then `ilnk->unlinking = id`, or the link deleted when the target is
-    // gone (erts_proc_sig_send_unlink returned 0).
-    let prio = node.view().is_priority();
-    if sent {
-        node.set_unlinking(id);
-        node.set_priority(false);
-    } else {
-        process.links.remove(pid.data());
-    }
-    if prio {
-        process.prio_item_deleted(crate::receive::PrioItemType::Link);
+    // `erts_proc_sched_data(c_p)`: the scheduler data the signal send needs, taken before the
+    // link node is held (erts keeps `ilnk` as a pointer across the send).
+    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+        // erts_link_tree_lookup; a link already unlinking sends nothing.
+        let Some(mut node) = process.links.get_mut(pid.data()) else {
+            return;
+        };
+        if node.view().unlinking() != 0 {
+            return;
+        }
+        // erts_proc_sig_send_unlink: erts_proc_sig_make_unlink_op takes `c_p->uniq++`.
+        let id = crate::process::erts_proc_sig_new_unlink_id(&mut process.uniq_counter);
+        let op = crate::monitor_link::UnlinkOp::signal::<
+            MonitorInfo,
+            OriginMonitor,
+            arinsal_sched::Event<Message>,
+        >(me, id, false);
+        let sent = arinsal_sched::erts_proc_sig_send_signal_node(esdp, me, pid, op).is_ok();
+        // unlink_clear_prio, then `ilnk->unlinking = id`, or the link deleted when the target
+        // is gone (erts_proc_sig_send_unlink returned 0).
+        let prio = node.view().is_priority();
+        if sent {
+            node.set_unlinking(id);
+            node.set_priority(false);
+        } else {
+            process.links.remove(pid.data());
+        }
+        if prio {
+            process.prio_item_deleted(crate::receive::PrioItemType::Link);
+        }
+    });
+    if result.is_none() {
+        return bif_ret(
+            c_p,
+            i,
+            Err(VmError::Unsupported("unlink: no scheduler data".into())),
+        );
     }
     crate::native_hooks::raw(Term::atom(atoms::TRUE))
 }

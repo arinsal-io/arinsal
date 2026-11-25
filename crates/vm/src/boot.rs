@@ -133,10 +133,6 @@ pub fn erl_start(
         .map_err(|error| VmError::Load(format!("cannot intern init: {error:?}")))?;
     vm.erl_first_process_otp(runtime, Term::atom(init), boot_list)?;
     vm.erl_system_processes_otp(runtime)?;
-    // Port of erts/emulator/beam/erl_init.c (erl_init -> erts_init_io -> erts_init_check_io),
-    // OTP-29.1.1: the pollsets and the poll thread exist before the schedulers start, so the
-    // standard aux thread sleeps in the fallback pollset from its first wait.
-    crate::port::install_poll_backend();
     crate::natives::nif::init_socket_reactor();
     runtime.erts_start_schedulers()?;
     Ok(vm)

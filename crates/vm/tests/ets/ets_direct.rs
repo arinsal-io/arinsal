@@ -1,4 +1,4 @@
-//! Differential tests for the native fast paths of `ets:lookup/2`, `ets:member/2` and
+//! Differential tests for the native bodies of `ets:lookup/2`, `ets:member/2` and
 //! `ets:insert/2` and for the compressed-object decoder, against OTP 29.1.1.
 use arinsal_difftest::{CallResult, RefErl};
 
@@ -7,7 +7,8 @@ const SOURCE: &str = r#"
 -export([compressed_roundtrip/0, access_and_deleted/0, concurrent_inserts/0, native_loop/0,
          tail_delete/0, tail_delete_in_fun/0, catree_update_counter/0,
          insert_list_trap_cursor/0, overwrite_memory/0, overwrite_binary_refc/0,
-         overwrite_readers/0, delete_race_badarg/0, named_rename_race/0]).
+         overwrite_readers/0, delete_race_badarg/0, named_rename_race/0,
+         named_insert_continuation/0]).
 
 sample_terms() ->
     [{"abc", abc, 42, -7, 1.5, <<1,2,3>>, [a|b], {nested, {deep, [1,2,3]}}},
@@ -129,6 +130,30 @@ named_reader_loop(Parent) ->
             error:badarg -> ok
         end,
         named_reader_loop(Parent)
+    end.
+
+named_insert_continuation() ->
+    Parent = self(),
+    process_flag(priority, high),
+    named_insert = ets:new(named_insert, [named_table, public]),
+    Worker = spawn_link(fun() ->
+        process_flag(priority, normal),
+        Objects = lists:duplicate(100000, {key, value}),
+        Parent ! {ready, self()},
+        receive go -> Parent ! {self(), c(fun() -> ets:insert(named_insert, Objects) end)} end
+    end),
+    receive {ready, Worker} -> ok end,
+    1 = erlang:trace(Worker, true, [running]),
+    Worker ! go,
+    receive
+        {trace, Worker, out, {ets, insert, 2}} -> ok
+    after 10000 -> error(insert_did_not_trap)
+    end,
+    renamed_insert = ets:rename(named_insert, renamed_insert),
+    named_insert = ets:new(named_insert, [named_table, public]),
+    receive
+        {Worker, Result} ->
+            {Result, ets:lookup(named_insert, key), ets:lookup(renamed_insert, key)}
     end.
 
 c(F) ->
@@ -311,6 +336,22 @@ fn stale_tid_operations_racing_with_delete_match_otp_29() {
 #[test]
 fn named_table_lookup_racing_with_rename_and_delete_matches_otp_29() {
     assert_same_with_default_schedulers("named_rename_race");
+}
+
+#[test]
+fn trapped_named_insert_keeps_the_original_table_identity() {
+    let reference = RefErl::start_with_erl_args(&["+S", "1"]).expect("OTP 29.1.1 runtime");
+    let beam = reference
+        .compile_named("ets_direct_diff", SOURCE, &[])
+        .unwrap();
+    reference.load("ets_direct_diff", &beam).unwrap();
+    let expected = reference.call("ets_direct_diff", "named_insert_continuation", &[]);
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    let actual = vm
+        .eval_scheduled("ets_direct_diff", "named_insert_continuation", &[], 1)
+        .unwrap();
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
 
 #[test]

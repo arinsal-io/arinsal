@@ -1,8 +1,7 @@
 //! OTP 29 two-word fun head and opaque code-table entries.
-use crate::{Atom, FUN, LiteralArea, Term};
+use crate::{Atom, FUN, Term, TermBuilder};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 /// Number of code indexes (`ERTS_NUM_CODE_IX`): active, staging and the one being retired.
 // Port of erts/emulator/beam/code_ix.h:72-78, OTP-29.1.1.
@@ -285,8 +284,7 @@ pub struct ExportEntry {
     pub bif_number: AtomicI32,
     /// Non-zero when this BIF export is traced (`Export.is_bif_traced`).
     pub is_bif_traced: AtomicI32,
-    /// `Export.lambda`: the globally shared external fun literal, [`crate::THE_NON_VALUE`]
-    /// until it is created.
+    /// `Export.lambda`: the globally shared external fun literal, installed before publication.
     pub lambda: AtomicU64,
     /// `Export.info`.
     pub info: ErtsCodeInfo,
@@ -391,7 +389,7 @@ impl ExportEntry {
             dispatch: ErtsDispatchable::new(address, save_calls),
             bif_number: AtomicI32::new(-1),
             is_bif_traced: AtomicI32::new(0),
-            lambda: AtomicU64::new(crate::THE_NON_VALUE),
+            lambda: AtomicU64::new(0),
             info: ErtsCodeInfo {
                 u: AtomicUsize::new(0),
                 gen_bp: AtomicUsize::new(0),
@@ -478,12 +476,19 @@ impl ExportEntry {
         self.dispatch.set_address(ix, address);
     }
 
-    /// Cached `Export.lambda` literal, if one has been requested.
-    pub(crate) fn lambda(&self) -> Option<Term> {
-        match self.lambda.load(Ordering::Acquire) {
-            crate::THE_NON_VALUE => None,
-            word => Some(Term(word)),
-        }
+    /// Creates the shared external fun literal once this export has a stable address.
+    /// The caller invokes this exactly once before publishing the export.
+    // Port of erts/emulator/beam/export.c:44-56 (`create_shared_lambda`), OTP-29.1.1.
+    pub fn initialize_shared_lambda(&self) {
+        let mut literal = crate::global_literal_allocate(2);
+        let lambda = TermBuilder::new(&mut literal).export_fun_in_heap(self);
+        self.lambda.store(lambda.0, Ordering::Release);
+        literal.register(lambda);
+    }
+
+    /// Returns the shared external fun literal stored in `Export.lambda`.
+    pub(crate) fn shared_lambda(&self) -> Term {
+        Term(self.lambda.load(Ordering::Acquire))
     }
 
     /// Copies the address of code index `src` into `dst`.
@@ -500,26 +505,9 @@ pub fn export_lambda(module: Atom, function: Atom, arity: u32) -> Term {
     export_lambda_entry(entry)
 }
 
-/// Build the shared lambda for the canonical entry returned by the export table.
+/// Read the shared lambda initialized with the canonical export entry.
 pub(crate) fn export_lambda_entry(entry: Arc<ExportEntry>) -> Term {
-    // The table owns the entry for the node lifetime, so a set lambda needs no table lock
-    // (erts: `ep->lambda` is read directly, export.c).
-    if let Some(lambda) = entry.lambda() {
-        return lambda;
-    }
-    static LITERALS: OnceLock<Mutex<LiteralArea>> = OnceLock::new();
-    let literals = LITERALS.get_or_init(|| Mutex::new(LiteralArea::new()));
-    let mut literals = literals
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(lambda) = entry.lambda() {
-        return lambda;
-    }
-    // erts_global_literal_allocate cannot fail: an out-of-memory allocator aborts the node
-    // (erts_alloc_enomem).
-    let lambda = literals.builder().export_fun_in_heap(entry.as_ref());
-    entry.lambda.store(lambda.0, Ordering::Release);
-    lambda
+    entry.shared_lambda()
 }
 
 /// Returns the global entry for a local fun identity, inserting its stub when absent.

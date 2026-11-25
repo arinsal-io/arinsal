@@ -4776,7 +4776,6 @@ fn set_microstate(
         Some("reset") => arinsal_sched::MsAccAction::Reset,
         _ => return Err(badarg()),
     };
-    crate::check_io::ensure_msacc_thread();
     let previous = if action == arinsal_sched::MsAccAction::Reset {
         MSACC.load(Ordering::Relaxed)
     } else {
@@ -5171,7 +5170,6 @@ fn microstate(
 ) -> Result<Term, VmError> {
     // Port of erts/emulator/beam/erl_msacc.c result layout, OTP-29.1.1.
     if let Some(ctx) = ctx {
-        crate::check_io::ensure_msacc_thread();
         let reference = msacc_reference(process);
         let owned_reference = arinsal_term::to_owned(reference)
             .map_err(|error| VmError::Unsupported(format!("msacc reference: {error:?}")))?;

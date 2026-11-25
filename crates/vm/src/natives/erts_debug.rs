@@ -517,24 +517,50 @@ pub(crate) fn after_port_task(
     }
 }
 
-/// Emit long-message-queue events when the mailbox crosses its configured limits.
-// Port of erts/emulator/beam/erl_trace.c:1863-1918, OTP-29.1.1.
-pub(crate) fn after_message_queue_change(process: &mut Process) {
-    // Port of erts/emulator/beam/erl_proc_sig_queue.h:1978-1994 (erts_chk_sys_mon_long_msgq_on/off),
-    // OTP-29.1.1: without a long_message_queue monitor the check is one flag test.
-    if process.runtime.as_ref().is_none_or(|runtime| {
-        runtime.system_monitor_flags.load(Ordering::Relaxed) & MONITOR_LONG_MESSAGE_QUEUE == 0
-    }) {
-        return;
+/// `erts_chk_sys_mon_long_msgq_on`: after messages joined the message queue, one flag test
+/// before the monitor is consulted.
+// Port of erts/emulator/beam/erl_proc_sig_queue.h:1978-1985 (erts_chk_sys_mon_long_msgq_on),
+// OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn erts_chk_sys_mon_long_msgq_on(process: &mut Process) {
+    if long_msgq_monitored(process) {
+        monitor_long_msgq(process);
     }
+}
+
+/// `erts_chk_sys_mon_long_msgq_off`: after messages left the message queue.
+// Port of erts/emulator/beam/erl_proc_sig_queue.h:1987-1994 (erts_chk_sys_mon_long_msgq_off),
+// OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn erts_chk_sys_mon_long_msgq_off(process: &mut Process) {
+    if long_msgq_monitored(process) {
+        monitor_long_msgq(process);
+    }
+}
+
+/// `proc->sig_qs.flags & (FS_MON_MSGQ_LEN_HIGH | FS_MON_MSGQ_LEN_LOW)`: without a
+/// long_message_queue monitor the check is one flag test.
+#[inline(always)]
+fn long_msgq_monitored(process: &Process) -> bool {
+    process.runtime.is_some_and(|runtime| {
+        runtime.system_monitor_flags.load(Ordering::Relaxed) & MONITOR_LONG_MESSAGE_QUEUE != 0
+    })
+}
+
+/// Emit long-message-queue events when the mailbox crosses its configured limits.
+// Port of erts/emulator/beam/erl_trace.c:1878-1918 (monitor_long_msgq_on, monitor_long_msgq_off),
+// OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn monitor_long_msgq(process: &mut Process) {
     if let Some(runtime) = process.runtime {
         for state in monitor_states(runtime) {
-            after_message_queue_change_one(process, &state);
+            monitor_long_msgq_one(process, &state);
         }
     }
 }
 
-fn after_message_queue_change_one(process: &mut Process, state: &SystemMonitorState) {
+fn monitor_long_msgq_one(process: &mut Process, state: &SystemMonitorState) {
     let Some(runtime) = process.runtime else {
         return;
     };
@@ -3162,7 +3188,8 @@ mod check_io_tests {
 
     #[test]
     fn check_io_debug_counts_live_nif_selection() {
-        crate::check_io::erts_init_check_io();
+        let _node = crate::boot::test_node();
+        let initial = crate::check_io::debug_info();
         let previous = INTERNAL_STATE.swap(true, Ordering::Relaxed);
         let (reader, _writer) = UnixStream::pair().unwrap();
         let registration = crate::check_io::register(
@@ -3176,9 +3203,13 @@ mod check_io_tests {
         .unwrap();
         // Same counters the `check_io_debug` selector reports as {0, UsedFds, DriverSelects, NifSelects}.
         let stats = crate::check_io::debug_info();
-        assert_eq!(
+        similar_asserts::assert_eq!(
             (stats.used_fds, stats.driver_selects, stats.nif_selects),
-            (1, 0, 1)
+            (
+                initial.used_fds + 1,
+                initial.driver_selects,
+                initial.nif_selects + 1
+            )
         );
         crate::check_io::deregister(registration);
         INTERNAL_STATE.store(previous, Ordering::Relaxed);

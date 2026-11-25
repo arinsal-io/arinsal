@@ -179,9 +179,6 @@ impl Process {
                     let mut yield_ = false;
                     let _ = self.handle_rpc(ctx, from, *request, 0, 0, &mut yield_);
                 }
-                Payload::Signal(Signal::SysTask(task)) => {
-                    crate::signals::sys_task_signal_failed(self, ctx, &task);
-                }
                 Payload::Signal(Signal::IsAlive(id)) => {
                     crate::signals::alive_response(self, ctx, from, id, false);
                 }

@@ -62,7 +62,7 @@ pub(crate) struct ProcLocksHeld<'p, T: Task> {
     main: Option<ProcLockGuard<'p, TaskCell<T>>>,
     msgq: Option<parking_lot::MutexGuard<'p, SignalQueue<Event<T::Message>>>>,
     btm: Option<parking_lot::MutexGuard<'p, ProcBtm<T::Message>>>,
-    status: Option<ProcLockGuard<'p, ()>>,
+    status: Option<ProcLockGuard<'p, crate::ProcSysTaskQs<T::Message>>>,
 }
 
 impl<'p, T: Task> ProcLocksHeld<'p, T> {

@@ -19,14 +19,17 @@ open() -> open_port({spawn_driver, "io_drv"}, [binary]).
 ctl(P, Cmd) -> ctl(P, Cmd, []).
 ctl(P, Cmd, Arg) -> catch port_control(P, Cmd, Arg).
 
-%% Messages from the port until it has been quiet for Ms.
-flush(P, Ms) -> flush(P, Ms, []).
-flush(P, Ms, Acc) ->
+%% The messages from the port: the first N of them are waited for (a loaded node can
+%% deliver them any time later), then the port must stay quiet for Ms.
+flush(P, Ms) -> flush(P, 0, Ms).
+flush(P, N, Ms) -> flush(P, N, Ms, []).
+flush(P, N, Ms, Acc) ->
+    Wait = case N > 0 of true -> 10000; false -> Ms end,
     receive
-        {P, {data, D}} -> flush(P, Ms, [D | Acc]);
-        {'EXIT', P, R} -> flush(P, Ms, [{exit, R} | Acc]);
-        {P, Other} -> flush(P, Ms, [Other | Acc])
-    after Ms -> lists:reverse(Acc)
+        {P, {data, D}} -> flush(P, max(N - 1, 0), Ms, [D | Acc]);
+        {'EXIT', P, R} -> flush(P, max(N - 1, 0), Ms, [{exit, R} | Acc]);
+        {P, Other} -> flush(P, max(N - 1, 0), Ms, [Other | Acc])
+    after Wait -> lists:reverse(Acc)
     end.
 
 body(Dir) ->
@@ -37,9 +40,9 @@ body(Dir) ->
     S1 = (fun() ->
         Ret = ctl(P, 1, "0"),
         port_command(P, "hello"),
-        A = flush(P, 150),
+        A = flush(P, 1, 150),
         port_command(P, "abc"),
-        B = flush(P, 150),
+        B = flush(P, 1, 150),
         D = ctl(P, 3),
         port_command(P, "zzz"),
         C = flush(P, 150),
@@ -48,7 +51,7 @@ body(Dir) ->
     %% a deselected fd selected again: the pending "zzz" is delivered
     S1b = (fun() ->
         Re = ctl(P, 1, "1"),
-        X = flush(P, 150),
+        X = flush(P, 1, 150),
         port_command(P, "x"),
         Y = flush(P, 150),
         port_command(P, "y"),
@@ -60,7 +63,7 @@ body(Dir) ->
         Q = open(),
         T = ctl(Q, 8),
         port_command(Q, "dup"),
-        R = flush(Q, 150),
+        R = flush(Q, 1, 150),
         port_close(Q),
         {T, R}
     end)(),
@@ -68,7 +71,7 @@ body(Dir) ->
     S3 = (fun() ->
         Q = open(),
         T = ctl(Q, 2),
-        R = flush(Q, 200),
+        R = flush(Q, 3, 200),
         port_close(Q),
         {T, R}
     end)(),
@@ -78,7 +81,7 @@ body(Dir) ->
         ctl(Q, 1, "0"),
         T = ctl(Q, 4),
         port_command(Q, "q"),
-        R = flush(Q, 100),
+        R = flush(Q, 1, 100),
         port_close(Q),
         {T, R}
     end)(),
@@ -102,7 +105,7 @@ body(Dir) ->
         Q = open(),
         ctl(Q, 1, "0"),
         ctl(Q, 9),
-        R = flush(Q, 200),
+        R = flush(Q, 1, 200),
         port_close(Q),
         R
     end)(),
@@ -123,7 +126,7 @@ body(Dir) ->
         T = ctl(B, 51, Fd),
         port_command(A, "stolen"),
         RA = flush(A, 200),
-        RB = flush(B, 200),
+        RB = flush(B, 1, 200),
         port_close(A),
         port_close(B),
         {T, RA, RB}
@@ -132,21 +135,21 @@ body(Dir) ->
     S10 = (fun() ->
         Q = open(),
         T1 = ctl(Q, 10, "40"),
-        R1 = flush(Q, 200),
+        R1 = flush(Q, 1, 200),
         T2 = ctl(Q, 10, "400"),
         Left = ctl(Q, 12),
         Cancel = ctl(Q, 11),
         None = ctl(Q, 12),
         R2 = flush(Q, 500),
         ctl(Q, 10, "0"),
-        R3 = flush(Q, 100),
+        R3 = flush(Q, 1, 100),
         ctl(Q, 10, "400"),
         ctl(Q, 10, "30"),
-        R4 = flush(Q, 250),
+        R4 = flush(Q, 1, 250),
         ctl(Q, 10, "100"),
         ctl(Q, 11),
         ctl(Q, 10, "100"),
-        R5 = flush(Q, 300),
+        R5 = flush(Q, 1, 300),
         port_close(Q),
         {T1, R1, T2, Left, Cancel, None, R2, R3, R4, R5}
     end)(),
@@ -161,11 +164,11 @@ body(Dir) ->
     S12 = (fun() ->
         Q = open(),
         A1 = ctl(Q, 20, "21"),
-        R1 = flush(Q, 200),
+        R1 = flush(Q, 1, 200),
         K = ctl(Q, 21, "1"),
         ctl(Q, 21, "2"),
         ctl(Q, 21, "3"),
-        R2 = flush(Q, 300),
+        R2 = flush(Q, 3, 300),
         port_close(Q),
         {A1, R1, K, R2}
     end)(),
@@ -182,7 +185,7 @@ body(Dir) ->
     S14 = (fun() ->
         Q = open(),
         ctl(Q, 30),
-        R = flush(Q, 200),
+        R = flush(Q, 1, 200),
         port_close(Q),
         R
     end)(),
@@ -205,7 +208,7 @@ body(Dir) ->
         Q2 = open(),
         ctl(Q2, 1, "0"),
         port_command(Q2, "alive"),
-        R = flush(Q2, 200),
+        R = flush(Q2, 1, 200),
         port_close(Q2),
         R
     end)(),

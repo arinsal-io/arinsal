@@ -281,7 +281,7 @@ pub(crate) fn initialize_spawned(
             arity: 0,
         });
         #[cfg(target_arch = "aarch64")]
-        std::ptr::addr_of_mut!((*process).native_pc).write(None);
+        std::ptr::addr_of_mut!((*process).native_pc).write(std::sync::atomic::AtomicUsize::new(0));
         std::ptr::addr_of_mut!((*process).slow).write(slow);
         std::ptr::addr_of_mut!((*process).gc_live).write(x_registers);
         std::ptr::addr_of_mut!((*process).reductions_used).write(0);

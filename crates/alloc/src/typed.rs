@@ -1,7 +1,8 @@
 //! Typed ERTS allocations with pointer-stable ownership.
+// Port of erts/emulator/beam/erl_alloc.c and erl_alloc.h, OTP-29.1.1.
 
 use crate::alloc_util::AllocError;
-use crate::instances::{InstanceAllocation, ThreadSpecificAllocators};
+use crate::instances::{InstanceAllocation, NOT_FIX, ThreadSpecificAllocators};
 use crate::raw::WordView;
 use std::io::Write;
 use std::sync::OnceLock;
@@ -28,7 +29,7 @@ impl std::fmt::Debug for ErtsAlcType {
 
 /// Name and serving allocator (index in `ALLOCATOR_NAMES`, mapped like erl_alloc.types) of each
 /// type, indexed by the type number.
-const ALC_TYPES: [(&str, u8); 36] = [
+const ALC_TYPES: [(&str, u8); 37] = [
     ("HEAP", 4),
     ("OLD_HEAP", 4),
     ("HEAP_FRAG", 4),
@@ -65,7 +66,24 @@ const ALC_TYPES: [(&str, u8); 36] = [
     ("SAVED_ESTACK", 1),
     ("DB_TABLES", 3),
     ("DB_NTAB_ENT", 2),
+    ("MINDIRECTION", 6),
 ];
+
+// Fixed-size type indices encoded in the generated allocation types in erl_alloc.h.
+const ALC_FIX_INDICES: [usize; ALC_TYPES.len()] = {
+    let mut indices = [NOT_FIX; ALC_TYPES.len()];
+    indices[ErtsAlcType::PROC.0 as usize] = 0;
+    indices[ErtsAlcType::MSG_REF.0 as usize] = 1;
+    indices[ErtsAlcType::MONITOR.0 as usize] = 2;
+    indices[ErtsAlcType::BIF_TIMER.0 as usize] = 3;
+    indices[ErtsAlcType::LINK.0 as usize] = 4;
+    indices[ErtsAlcType::MINDIRECTION.0 as usize] = 5;
+    indices
+};
+
+/// Fixed allocation size of an `ErtsMagicBinary` with an `ErtsMagicIndirectionWord`.
+// Port of erts/emulator/beam/erl_alloc.c (erts_alloc_init), OTP-29.1.1.
+pub const MAGIC_INDIRECTION_SIZE: usize = 8 * std::mem::size_of::<usize>();
 
 impl ErtsAlcType {
     /// Process young heap (`ERTS_ALC_T_HEAP`).
@@ -140,6 +158,8 @@ impl ErtsAlcType {
     pub const DB_TABLES: Self = Self(34);
     /// Overflow vectors of named ETS tables (`ERTS_ALC_T_DB_NTAB_ENT`).
     pub const DB_NTAB_ENT: Self = Self(35);
+    /// Word-sized magic indirections (`ERTS_ALC_T_MINDIRECTION`), served by fix_alloc.
+    pub const MINDIRECTION: Self = Self(36);
 
     /// Name generated from `erl_alloc.types`.
     pub const fn name(self) -> &'static str {
@@ -175,15 +195,16 @@ impl ErtsAlcType {
 
     /// Index of this type among the fixed-size types (`ERTS_ALC_FIX_TYPE_IX`), `None` for a type
     /// of another class.
-    const fn fix_index(self) -> Option<usize> {
-        match self.0 {
-            19 => Some(0),
-            8 => Some(1),
-            21 => Some(2),
-            22 => Some(3),
-            23 => Some(4),
-            _ => None,
-        }
+    fn fix_index(self) -> Option<usize> {
+        let index = self.fix_type_ix();
+        (index != NOT_FIX).then_some(index)
+    }
+
+    /// The `type` argument of the alloc_util entry points: the fixed-size type index, or the
+    /// value of a type that has no fix list.
+    #[inline]
+    pub(crate) const fn fix_type_ix(self) -> usize {
+        ALC_FIX_INDICES[self.0 as usize]
     }
 
     /// Index of the allocator serving this type in `ALLOCATOR_NAMES`, mapped like erl_alloc.types.
@@ -1072,7 +1093,9 @@ impl Drop for BinaryBlock {
         if previous != 1 {
             return;
         }
-        let _ = self.allocators.free_payload(self.memory.as_mut_ptr());
+        let _ = self
+            .allocators
+            .free_payload(NOT_FIX, self.memory.as_mut_ptr());
     }
 }
 
@@ -1776,7 +1799,7 @@ pub fn fix_alloc_payload_at(
     let fix_ix = allocation_type
         .fix_index()
         .ok_or(AllocError::InvalidAllocation)?;
-    allocator_for(allocation_type)?.fix_alloc_payload_at(ix, fix_ix, bytes)
+    allocator_for(allocation_type)?.alloc_thr_spec(fix_ix, ix, bytes)
 }
 
 /// Frees a payload allocated by [`fix_alloc_payload_at`] from the calling thread: the instance
@@ -1895,7 +1918,7 @@ pub fn driver_alloc(bytes: usize) -> *mut u8 {
     let Ok(allocators) = allocator_for(ErtsAlcType::DRV) else {
         return std::ptr::null_mut();
     };
-    match allocators.alloc_thr_spec(crate::instances::thread_alloc_ix(), bytes) {
+    match allocators.alloc_thr_spec(NOT_FIX, crate::instances::thread_alloc_ix(), bytes) {
         Ok(base) => base.cast::<u8>(),
         Err(_) => std::ptr::null_mut(),
     }
@@ -1922,19 +1945,23 @@ pub fn erts_alloc_fnf(
     allocation_type: ErtsAlcType,
     bytes: usize,
 ) -> Result<std::ptr::NonNull<u8>, AllocError> {
-    let allocators = allocator_for(allocation_type)?;
-    let base = allocators.alloc_thr_spec(crate::instances::thread_alloc_ix(), bytes)?;
+    let base = allocator_for(allocation_type)?.alloc_thr_spec(
+        allocation_type.fix_type_ix(),
+        crate::instances::thread_alloc_ix(),
+        bytes,
+    )?;
     std::ptr::NonNull::new(base.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
 }
 
 /// `erts_free(allocation_type, block)`: the owning instance is found from the block's carrier.
 ///
 /// `block` must come from [`erts_alloc_fnf`] with the same `allocation_type` and is not used
-/// again, as with `driver_free` and `msg_free`.
+/// again, as with `driver_free` and `msg_free`. A block of a fixed-size type must have been
+/// allocated with the type's size.
 // Port of erts/emulator/beam/erl_alloc.h (erts_free), OTP-29.1.1.
 pub fn erts_free(allocation_type: ErtsAlcType, block: std::ptr::NonNull<u8>) {
     if let Ok(allocators) = allocator_for(allocation_type) {
-        let _ = allocators.free_payload(block.as_ptr().cast());
+        let _ = allocators.free_payload(allocation_type.fix_type_ix(), block.as_ptr().cast());
     }
 }
 
@@ -1967,7 +1994,7 @@ pub fn ets_alloc_words(words: usize) -> Result<*mut u64, AllocError> {
         .checked_mul(std::mem::size_of::<u64>())
         .ok_or(AllocError::OutOfBounds)?;
     let allocators = allocator_for(ErtsAlcType::DB_TERM)?;
-    let base = allocators.alloc_thr_spec(crate::instances::thread_alloc_ix(), bytes)?;
+    let base = allocators.alloc_thr_spec(NOT_FIX, crate::instances::thread_alloc_ix(), bytes)?;
     Ok(base)
 }
 
@@ -2012,7 +2039,7 @@ pub fn ets_free_words(user: *mut u64, words: usize) {
 // Port of erts/emulator/beam/utils.c (erl_grow_estack, erl_grow_wstack), OTP-29.1.1.
 pub fn estack_alloc(bytes: usize) -> Result<std::ptr::NonNull<u8>, AllocError> {
     let allocators = allocator_for(ErtsAlcType::TMP)?;
-    let base = allocators.alloc_thr_spec(crate::instances::thread_alloc_ix(), bytes)?;
+    let base = allocators.alloc_thr_spec(NOT_FIX, crate::instances::thread_alloc_ix(), bytes)?;
     std::ptr::NonNull::new(base.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
 }
 
@@ -2044,7 +2071,7 @@ pub fn estack_free(block: std::ptr::NonNull<u8>, bytes: usize) {
 // Port of erts/emulator/beam/global.h (ESTACK_CHANGE_ALLOCATOR / ESTACK_SAVE), OTP-29.1.1.
 pub fn saved_estack_alloc(bytes: usize) -> Result<std::ptr::NonNull<u8>, AllocError> {
     let allocators = allocator_for(ErtsAlcType::SAVED_ESTACK)?;
-    let base = allocators.alloc_thr_spec(crate::instances::thread_alloc_ix(), bytes)?;
+    let base = allocators.alloc_thr_spec(NOT_FIX, crate::instances::thread_alloc_ix(), bytes)?;
     std::ptr::NonNull::new(base.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
 }
 
@@ -2077,7 +2104,7 @@ pub fn saved_estack_free(block: std::ptr::NonNull<u8>, bytes: usize) {
 // Port of erts/emulator/beam/erl_message.c (erts_alloc_message), OTP-29.1.1.
 pub fn msg_alloc(bytes: usize) -> Result<std::ptr::NonNull<u8>, AllocError> {
     let allocators = msg_allocators()?;
-    let base = allocators.alloc_thr_spec(crate::instances::thread_alloc_ix(), bytes)?;
+    let base = allocators.alloc_thr_spec(NOT_FIX, crate::instances::thread_alloc_ix(), bytes)?;
     std::ptr::NonNull::new(base.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
 }
 
@@ -2158,7 +2185,7 @@ pub fn msg_free(block: std::ptr::NonNull<u8>) {
 // Port of erts/emulator/beam/erl_message.c (new_message_buffer), OTP-29.1.1.
 pub fn heap_frag_alloc(bytes: usize) -> Result<std::ptr::NonNull<u8>, AllocError> {
     let allocators = heap_frag_allocators()?;
-    let base = allocators.alloc_thr_spec(crate::instances::thread_alloc_ix(), bytes)?;
+    let base = allocators.alloc_thr_spec(NOT_FIX, crate::instances::thread_alloc_ix(), bytes)?;
     std::ptr::NonNull::new(base.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
 }
 
@@ -2399,6 +2426,37 @@ mod tests {
         assert_eq!(third_ptr, second_ptr);
         fix_free_at(ix, ErtsAlcType::PROC, third).unwrap();
         assert!(fix_alloc_at(ix, ErtsAlcType::HEAP, 8).is_err());
+    }
+
+    #[test]
+    fn erts_free_of_a_fixed_size_type_returns_the_block_to_its_list() {
+        use super::{
+            ErtsAlcType, MAGIC_INDIRECTION_SIZE, allocator_for, configure, erts_alloc_fnf,
+            erts_free,
+        };
+        use crate::instances::{ThreadKind, register_thread};
+
+        configure(2, 0).unwrap();
+        similar_asserts::assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
+        let ty = ErtsAlcType::MINDIRECTION;
+        let first = erts_alloc_fnf(ty, MAGIC_INDIRECTION_SIZE).unwrap();
+        erts_free(ty, first);
+        let second = erts_alloc_fnf(ty, MAGIC_INDIRECTION_SIZE).unwrap();
+        similar_asserts::assert_eq!(first, second);
+        // A free from another thread queues the block for its owner, which lists it again.
+        let address = second.as_ptr() as usize;
+        std::thread::spawn(move || {
+            similar_asserts::assert_eq!(register_thread(ThreadKind::Scheduler(2)), Ok(2));
+            erts_free(ty, std::ptr::NonNull::new(address as *mut u8).unwrap());
+        })
+        .join()
+        .unwrap();
+        let allocators = allocator_for(ty).unwrap();
+        similar_asserts::assert_eq!(allocators.pending_deallocations(1), 1);
+        similar_asserts::assert_eq!(allocators.drain_deallocations(1).unwrap(), 1);
+        let third = erts_alloc_fnf(ty, MAGIC_INDIRECTION_SIZE).unwrap();
+        similar_asserts::assert_eq!(third.as_ptr() as usize, address);
+        erts_free(ty, third);
     }
 
     #[test]

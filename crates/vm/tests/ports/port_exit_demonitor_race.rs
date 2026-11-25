@@ -1,4 +1,4 @@
-use arinsal_difftest::{CallResult, RefErl};
+use arinsal_difftest::{CallOptions, CallResult, RefErl};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -146,8 +146,15 @@ fn demonitor_flush_drops_a_racing_dynamic_port_down() {
     let beam = reference.compile_named(MODULE, &source, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
 
-    let CallResult::Ok(expected) = reference.call(MODULE, "run", &[]) else {
-        panic!("OTP port monitor race failed");
+    // 1000 rounds of port open, close and eight racing processes: far over the server's
+    // 5 s default call budget when the machine is loaded.
+    let options = CallOptions {
+        timeout_ms: Some(120_000),
+        ..CallOptions::default()
+    };
+    let expected = match reference.call_opts(MODULE, "run", &[], &options).result {
+        CallResult::Ok(term) => term,
+        other => panic!("OTP port monitor race failed: {other:?}"),
     };
     let mut vm = crate::common::node();
     crate::common::load_fresh(&mut vm, &beam);

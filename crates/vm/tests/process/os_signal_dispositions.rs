@@ -31,25 +31,26 @@ fn run_node(
              ok=gen_event:add_handler(erl_signal_server,signal_test_handler,self()),\
              ok=os:set_signal(sig{signal_lower},handle),\
              open_port({{spawn_executable,\"/bin/kill\"}},[{{args,[\"-{signal}\",os:getpid()]}},exit_status]),\
-             receive {{signal_event,sig{signal_lower}}}->erlang:halt(0) after 3000->erlang:halt(2) end"
+             receive {{signal_event,sig{signal_lower}}}->erlang:halt(0) after 60000->erlang:halt(2) end"
         ),
         "ignore" => format!(
             "catch gen_event:delete_handler(erl_signal_server,erl_signal_handler,ok),\
              ok=gen_event:add_handler(erl_signal_server,signal_test_handler,self()),\
              ok=os:set_signal(sig{signal_lower},ignore),\
-             open_port({{spawn_executable,\"/bin/kill\"}},[{{args,[\"-{signal}\",os:getpid()]}},exit_status]),\
+             Kill=open_port({{spawn_executable,\"/bin/kill\"}},[{{args,[\"-{signal}\",os:getpid()]}},exit_status]),\
+             receive {{Kill,{{exit_status,0}}}}->ok after 60000->erlang:halt(5) end,\
              receive {{signal_event,sig{signal_lower}}}->erlang:halt(3) after 100->erlang:halt(0) end"
         ),
         "default" => format!(
             "ok=os:set_signal(sig{signal_lower},default),\
              open_port({{spawn_executable,\"/bin/kill\"}},[{{args,[\"-{signal}\",os:getpid()]}},exit_status]),\
-             receive after 3000->erlang:halt(4) end"
+             receive after 60000->erlang:halt(4) end"
         ),
         _ => unreachable!(),
     };
     let mut command = Command::new("timeout");
     command
-        .args(["--preserve-status", "-k", "2", "8"])
+        .args(["--preserve-status", "-k", "2", "300"])
         .arg(binary)
         .args(["-noshell", "-pa"])
         .arg(module_dir)

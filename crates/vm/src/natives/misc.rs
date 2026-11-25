@@ -5,7 +5,6 @@
 use crate::process::Message;
 use crate::{Process, VmError};
 use arinsal_etf::OwnedTerm as O;
-use arinsal_sched::RunCtx;
 use arinsal_term::{Term, TermBuilder, from_owned, to_owned};
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -221,82 +220,69 @@ pub(crate) fn profile_runnable_procs() -> bool {
     PROFILE_FLAGS.load(Ordering::Relaxed) & PROFILE_RUNNABLE_PROCS != 0
 }
 
-/// Emit the current process's runnable transition to a local profiler process.
+/// Emit the runnable-process profile event of process `id` to the system profiler, from any
+/// thread: the message is built in a heap fragment of its own, never on the process' heap.
+/// `current` and `i` are `p->current` and `p->i` read without the main lock; `delay` keeps the
+/// code they point into from being purged until the function name has been read.
 // Port of erts/emulator/beam/erl_trace.c:2357 (profile_runnable_proc), OTP-29.1.1.
-pub(crate) fn profile_process_event(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+pub(crate) fn profile_runnable_proc(
+    id: arinsal_sched::Pid,
+    exiting: bool,
+    current: usize,
+    i: usize,
     active: bool,
+    delay: arinsal_sched::UnmanagedDelay<'_>,
 ) {
-    let flags = PROFILE_FLAGS.load(Ordering::Relaxed);
-    if flags & PROFILE_RUNNABLE_PROCS == 0 {
+    // `where`: `p->current`, else the function `p->i` is in; an exiting process has none.
+    let cmfa = if exiting {
+        None
+    } else if current != 0 {
+        crate::raw::beam_common_ffi::code_mfa(current as u64).and_then(
+            |(module, function, arity)| {
+                let atoms = arinsal_term::global_atoms();
+                Some((atoms.text(module)?, atoms.text(function)?, arity as usize))
+            },
+        )
+    } else if i != 0 {
+        crate::beam_ranges::erts_find_function_from_pc(i).map(crate::native_bridge::mfa_names)
+    } else {
+        None
+    };
+    let where_mfa = cmfa.map_or(O::Int(0), |(module, function, arity)| {
+        O::Tuple(vec![
+            O::Atom(module.to_owned()),
+            O::Atom(function.to_owned()),
+            O::Int(arity as i64),
+        ])
+    });
+    delay.continue_();
+    let Some(pid) = id.to_term().and_then(|pid| to_owned(pid).ok()) else {
         return;
-    }
+    };
     let Some(profile) = crate::erl_trace::get_system_profile() else {
         return;
     };
-    let O::Pid {
-        node,
-        id,
-        serial,
-        creation,
-    } = &profile
-    else {
+    let Some(target) = profile_target(&profile).and_then(arinsal_sched::Pid::to_term) else {
         return;
     };
-    let local_name = crate::node_tables::this_node().0.to_owned();
-    if *creation != 0 || (node != "nonode@nohost" && node != &local_name) {
-        return;
-    }
-    let Some(target) = Term::pid(*id, *serial).and_then(arinsal_sched::Pid::from_term) else {
-        return;
-    };
-    if ctx.pid() == target {
-        return;
-    }
-    let Some(pid) = ctx.pid().to_term().and_then(|pid| to_owned(pid).ok()) else {
-        return;
-    };
-    // Port of erts/emulator/beam/erl_trace.c (profile_runnable_proc: `p->current`, else the
-    // function of `p->i`), OTP-29.1.1.
-    let where_mfa = process
-        .native_pc()
-        .and_then(crate::beam_ranges::erts_find_function_from_pc)
-        .map_or(O::Int(0), |mfa| {
-            let (module, function, arity) = crate::native_bridge::mfa_names(mfa);
-            O::Tuple(vec![
-                O::Atom(module.to_owned()),
-                O::Atom(function.to_owned()),
-                O::Int(arity as i64),
-            ])
-        });
     let Some(timestamp) = profile_timestamp(profile_timestamp_mode()) else {
         return;
     };
-    let message = O::Tuple(vec![
+    let Ok(message) = Message::from_owned(&O::Tuple(vec![
         O::Atom("profile".into()),
         pid,
         O::Atom(if active { "active" } else { "inactive" }.into()),
         where_mfa,
         timestamp,
-    ]);
-    let Ok(message) = from_owned(
-        &message,
-        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-    ) else {
+    ])) else {
         return;
     };
-    if let Ok(message) = Message::copy_from(message)
-        && process.runtime.is_some()
-        && let Some(to) = target.to_term()
-    {
-        crate::erl_trace::enqueue_sys_msg(
-            crate::erl_trace::SysMsgType::Sysprof,
-            Some(ctx.pid()),
-            to,
-            message,
-        );
-    }
+    crate::erl_trace::enqueue_sys_msg(
+        crate::erl_trace::SysMsgType::Sysprof,
+        Some(id),
+        target,
+        message,
+    );
 }
 
 fn timestamp_flag(timestamp: Timestamp) -> u8 {

@@ -39,14 +39,15 @@ pub extern "Rust" fn erts_export_get_or_make_stub(
     function: Atom,
     arity: u32,
 ) -> Arc<ExportEntry> {
-    Arc::clone(
-        EXPORT_TABLE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry((module, function, arity))
-            .or_insert_with(|| Arc::new(ExportEntry::new(module, function, arity))),
-    )
+    let mut exports = EXPORT_TABLE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(exports.entry((module, function, arity)).or_insert_with(|| {
+        let export = Arc::new(ExportEntry::new(module, function, arity));
+        export.initialize_shared_lambda();
+        export
+    }))
 }
 
 static TEST_DIST_ENTRY: u8 = 0;

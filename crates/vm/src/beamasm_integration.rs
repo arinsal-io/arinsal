@@ -10,7 +10,29 @@ type Mfa = (arinsal_term::Atom, arinsal_term::Atom, u32);
 
 /// The export key of `module:function/arity`; `None` when either name is not an atom yet,
 /// so no export can have it.
-fn existing_mfa(module: &str, function: &str, arity: u32) -> Option<Mfa> {
+/// `ci_rw->gen_bp = value` where `ci` is the `ErtsCodeInfo` of a function of loaded code, which is
+/// written through the module's writable alias; `false` for any other `ErtsCodeInfo` (an
+/// `Export.info`, which is always writable).
+// Port of erts/emulator/beam/beam_bp.c (erts_writable_code_ptr), OTP-29.1.1.
+pub(crate) fn write_gen_bp(ci: usize, value: usize) -> bool {
+    let tables = crate::code_ix::code_tables(crate::code_ix::erts_active_code_ix());
+    for module_id in 0..tables.modules.len() {
+        let Some(module) = tables.loaded.module_code(module_id) else {
+            continue;
+        };
+        for id in [module.curr, module.old].into_iter().flatten() {
+            if let Some(version) = crate::load::native_code_version(&tables.code_meta, id)
+                && version.contains_code(ci)
+            {
+                version.write_gen_bp(ci, value);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn existing_mfa(module: &str, function: &str, arity: u32) -> Option<Mfa> {
     let atoms = global_atoms();
     Some((atoms.get(module)?, atoms.get(function)?, arity))
 }
@@ -99,6 +121,8 @@ fn new_export_slot(
     let export = Box::leak(Box::new(Arc::new(
         arinsal_term::ExportEntry::with_addresses(mfa.0, mfa.1, mfa.2, address, save_calls),
     )));
+    // `export_init` installs the shared lambda while the stable export object is created.
+    export.initialize_shared_lambda();
     // Port of erts/emulator/beam/jit/beam_jit_main.cpp (install_bifs: `ep->bif_number = i`
     // for every BIF table entry), OTP-29.1.1.
     if let (Some(module), Some(function)) = (global_atoms().text(mfa.0), global_atoms().text(mfa.1))
@@ -108,6 +132,24 @@ fn new_export_slot(
         export.set_bif_number(i32::from(bif.index));
     }
     export
+}
+
+#[cfg(test)]
+mod export_entry_tests {
+    use super::new_export_slot;
+    use arinsal_term::global_atoms;
+
+    #[test]
+    fn export_object_has_its_shared_lambda_before_publication() {
+        let module = global_atoms()
+            .intern("export_lambda_creation_test")
+            .unwrap();
+        let function = global_atoms().intern("target").unwrap();
+        let export = new_export_slot((module, function, 1), 0, 0);
+
+        let lambda = export.lambda.load(std::sync::atomic::Ordering::Acquire);
+        assert!(lambda != 0);
+    }
 }
 
 /// Hashes an export key like erts' export table.

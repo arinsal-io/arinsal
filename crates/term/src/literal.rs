@@ -134,17 +134,18 @@ fn contains(ranges: &[(usize, usize)], address: usize) -> bool {
         .any(|&(start, end)| start <= address && address < end)
 }
 
-/// One consistent view of the collector's purge ranges during a copy.
-#[derive(Clone)]
-pub struct LiteralAreas {
-    ranges: Option<Arc<[(usize, usize)]>>,
+/// One consistent view of the collector's purge ranges during a copy: the
+/// `ErtsLiteralArea *` that `ERTS_COPY_LITERAL_AREA()` reads, with no reference count.
+#[derive(Clone, Copy)]
+pub struct LiteralAreas<'a> {
+    ranges: Option<&'a [(usize, usize)]>,
 }
 
-impl LiteralAreas {
+impl<'a> LiteralAreas<'a> {
     /// Construct a copy-local view of the area published by the literal-area collector.
     ///
     /// Port of erts/emulator/beam/global.h:1116 (`INITIALIZE_LITERAL_PURGE_AREA`), OTP-29.1.1.
-    pub fn from_purge_ranges(ranges: Arc<[(usize, usize)]>) -> Self {
+    pub fn from_purge_ranges(ranges: &'a [(usize, usize)]) -> Self {
         Self {
             ranges: (!ranges.is_empty()).then_some(ranges),
         }
@@ -172,16 +173,13 @@ impl LiteralAreas {
             return false;
         }
         self.ranges
-            .as_deref()
             .is_none_or(|ranges| !contains(ranges, address as usize))
     }
 
     /// Whether an address lies inside the literal collector's purge ranges.
     #[inline(always)]
     pub(crate) fn in_purge_area(&self, address: usize) -> bool {
-        self.ranges
-            .as_deref()
-            .is_some_and(|ranges| contains(ranges, address))
+        self.ranges.is_some_and(|ranges| contains(ranges, address))
     }
 
     /// Whether `term`'s object lies in any literal area, including the purge area.
@@ -193,18 +191,18 @@ impl LiteralAreas {
 
 /// Publish the literal purge view selected by the collector.
 // Port of erts/emulator/beam/beam_bif_load.c (`ERTS_SET_COPY_LITERAL_AREA`), OTP-29.1.1.
-pub fn publish_copy_literal_areas(areas: Option<&LiteralAreas>) {
+pub fn publish_copy_literal_areas(areas: Option<&Arc<[(usize, usize)]>>) {
     crate::raw::publish_copy_literal_areas(areas);
 }
 
 /// Read the current literal purge view, or an empty view when no purge is active.
 // Port of erts/emulator/beam/global.h (`INITIALIZE_LITERAL_PURGE_AREA`), OTP-29.1.1.
-pub fn copy_literal_areas() -> LiteralAreas {
-    crate::raw::copy_literal_areas()
+pub fn copy_literal_areas() -> LiteralAreas<'static> {
+    LiteralAreas::from_purge_ranges(crate::raw::copy_literal_areas())
 }
 
 /// Clear the collector's view if it still points at `areas`.
-pub fn clear_copy_literal_areas(areas: &LiteralAreas) {
+pub fn clear_copy_literal_areas(areas: &Arc<[(usize, usize)]>) {
     crate::raw::clear_copy_literal_areas(areas);
 }
 
@@ -229,7 +227,7 @@ mod tests {
         }
         assert!(LiteralAreas::empty().keeps(first as u64));
 
-        let literals = LiteralAreas::from_purge_ranges(Arc::from(ranges.clone()));
+        let literals = LiteralAreas::from_purge_ranges(&ranges);
         assert!(!literals.keeps(first as u64));
         assert!(LiteralAreas::empty().keeps(first as u64));
 

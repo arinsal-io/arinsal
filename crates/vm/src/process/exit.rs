@@ -376,6 +376,7 @@ impl Process {
             let block = self.persistent_terms().block_release(sched_ix);
             self.slice_mut().rla_block = Some(block);
         }
+        crate::signals::cleanup_sys_tasks(self, ctx);
         // delete_all_trace_refs (erl_trace.c:3774) is a no-op when first_ref is NULL.
         if ctx.erts_trace_flags() != 0 {
             crate::trace::delete_unalive_refs(ctx, self);
@@ -673,16 +674,23 @@ impl Process {
     /// Port of erts/emulator/beam/erl_process.c:13519 (erts_set_self_exiting) and :13485
     /// (set_self_exiting: change_proc_schedule_state), OTP-29.1.1.
     pub(crate) fn erts_set_self_exiting(&mut self, ctx: &RunCtx<'_, crate::Process>, reason: Term) {
+        self.set_self_exiting(ctx, reason);
+        self.heap.abi.exc.freason = arinsal_term::exc::EXTAG_EXIT | arinsal_term::exc::EXF_PANIC;
+        // KILL_CATCHES(c_p): handle_error finds no catch.
+        self.heap.abi.catches = 0;
+        self.heap.abi.i = crate::beam_jit_main::beam_exit() as *const core::ffi::c_void;
+    }
+
+    /// `set_self_exiting(c_p, reason, NULL, NULL, NULL)`: `c_p->fvalue = reason`, then EXITING and
+    /// ACTIVE set and SUSPENDED and the dirty work bits cleared in `c_p->state`.
+    // Port of erts/emulator/beam/erl_process.c:13485 (set_self_exiting), OTP-29.1.1.
+    fn set_self_exiting(&mut self, ctx: &RunCtx<'_, crate::Process>, reason: Term) {
         use arinsal_sched::psflg;
         self.heap.abi.exc.fvalue = reason.tagged_word();
         let state = ctx.proc_state();
         let _ = state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |st| {
             Some((st & !(psflg::SUSPENDED | psflg::DIRTY_WORK)) | psflg::EXITING | psflg::ACTIVE)
         });
-        self.heap.abi.exc.freason = arinsal_term::exc::EXTAG_EXIT | arinsal_term::exc::EXF_PANIC;
-        // KILL_CATCHES(c_p): handle_error finds no catch.
-        self.heap.abi.catches = 0;
-        self.heap.abi.i = crate::beam_jit_main::beam_exit() as *const core::ffi::c_void;
     }
 
     /// `erts_set_self_exiting(c_p, reason)` from code that holds only `c_p`
@@ -748,6 +756,9 @@ impl Process {
         }
         // erl_process.c:14173: `p->arity = 0`, no live registers.
         self.heap.abi.arity = 0;
+        // erl_process.c:14191 (`set_self_exiting(p, reason, NULL, NULL, NULL)`): the process is
+        // EXITING from here on, as erts_do_exit_process leaves it for the rest of the exit.
+        self.set_self_exiting(ctx, reason);
         // erts finishes a parked fragmented send in ERTS_CONTINUE_EXIT_DIST_SEND, before the
         // distribution links and monitors are signalled; here that is before any exit work.
         crate::bif_traps::finish_parked_dsend(self, ctx.pid());

@@ -105,11 +105,18 @@ impl Tid {
 
     /// Use a table referenced by this live tid without retaining its magic binary.
     // Port of erts/emulator/beam/erl_db.c (tid2tab, btid2tab), OTP-29.1.1.
-    pub fn with_term_table<R>(term: Term, use_table: impl FnOnce(&TableLock) -> R) -> Option<R> {
+    pub fn with_term_table<R>(
+        term: Term,
+        use_table: impl FnOnce(&TableLock) -> R,
+    ) -> Result<R, EtsError> {
         term.with_magic_payload::<TableReference, _>(|reference| {
-            reference.table.read().map(use_table)
+            reference
+                .table
+                .read()
+                .map(use_table)
+                .ok_or(EtsError::NoTable)
         })
-        .flatten()
+        .unwrap_or(Err(EtsError::BadArgCause("type")))
     }
 
     /// Whether a magic reference has the table tid destructor, including after deletion.
@@ -2498,8 +2505,8 @@ impl StoredObject {
 
 /// One ETS table, with table-owned object heaps.
 pub struct Table {
-    /// The magic reference of this table (`tb->common.btid`), set once the table is registered.
-    btid: std::sync::OnceLock<raw::TableBtid>,
+    /// The magic reference of this table (`tb->common.btid`).
+    btid: raw::TableBtid,
     /// `DbTableCommon.status & DB_DELETE`, protected by the table lock.
     delete: bool,
     /// Creation options and owner metadata.
@@ -2559,26 +2566,25 @@ impl Table {
     /// `make_tid` builds from `tb->common.btid`.
     // Port of erts/emulator/beam/erl_db.c (make_tid), OTP-29.1.1.
     pub fn tid_term<H: HeapAlloc>(&self, dst: &mut H) -> Result<Term, EtsError> {
-        let owner = self.btid.get().ok_or(EtsError::NoTable)?.retain();
+        let owner = self.btid.retain();
         Ok(TermBuilder::new(dst).magic_ref(owner))
     }
 
     fn tid(&self) -> Tid {
-        Tid::from_magic(
-            self.btid
-                .get()
-                .expect("a live ETS table has a magic binary")
-                .retain(),
-        )
+        Tid::from_magic(self.btid.retain())
     }
 
     /// Whether `ets_delete_1` has set `DB_DELETE` for this table.
     // Port of erts/emulator/beam/erl_db.c (`db_get_table_aux`, `handle_lacking_permission`), OTP-29.1.1.
     pub fn is_detached(&self) -> bool {
-        self.delete || self.btid.get().is_none()
+        self.delete
     }
 
-    fn new(mut options: TableOptions) -> Result<Self, EtsError> {
+    // Port of erts/emulator/beam/erl_db.c (`ets_new`, `make_btid`), OTP-29.1.1.
+    fn new(
+        mut options: TableOptions,
+        refn: Option<[u32; 3]>,
+    ) -> Result<(Self, MagicBin), EtsError> {
         if options.keypos == 0 {
             return Err(EtsError::BadArg);
         }
@@ -2607,8 +2613,15 @@ impl Table {
         if let (Some(heir), Some(data)) = (&mut options.heir, &heir_data) {
             heir.data = data.raw_term().unwrap();
         }
-        Ok(Self {
-            btid: std::sync::OnceLock::new(),
+        // Port of erts/emulator/beam/erl_db.c (make_btid), OTP-29.1.1.
+        let magic = MagicBin::create_magic_indirection(
+            TableReference {
+                table: raw::TablePointer::new(),
+            },
+            refn,
+        );
+        let table = Self {
+            btid: raw::TableBtid::new(&magic),
             delete: false,
             options,
             storage,
@@ -2621,7 +2634,8 @@ impl Table {
             _heir_data: heir_data,
             busy: None,
             busy_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        })
+        };
+        Ok((table, magic))
     }
 
     /// OTP-compatible object count, including hash counter wrap behavior.
@@ -3149,8 +3163,13 @@ impl Table {
 
     /// Look up the key in an object without copying the object into table storage.
     pub fn member_object(&self, object: Term) -> Result<bool, EtsError> {
+        self.member_object_at(object, arinsal_term::current_reader_group())
+    }
+
+    /// Look up the key in an object in reader group `group`.
+    pub fn member_object_at(&self, object: Term, group: usize) -> Result<bool, EtsError> {
         let key = key_of(object, self.options.keypos)?;
-        Ok(self.member(key))
+        Ok(self.member_at(key, group))
     }
 
     /// Store a prepared object through a shared reference when the storage synchronizes its own
@@ -3372,10 +3391,15 @@ impl Table {
     /// Look up one already prepared key without copying the object.
     // Port of erts/emulator/beam/erl_db.c (ets_insert_new_2_dbterm_list_has_member), OTP-29.1.1.
     pub fn member_prepared(&self, prepared: &PreparedObject) -> bool {
+        self.member_prepared_at(prepared, arinsal_term::current_reader_group())
+    }
+
+    /// Look up one prepared key in reader group `group`.
+    pub fn member_prepared_at(&self, prepared: &PreparedObject, group: usize) -> bool {
         self.member_hashed(
             prepared.stored.key(self.options.keypos),
             prepared.hash,
-            arinsal_term::current_reader_group(),
+            group,
         )
     }
 
@@ -3480,6 +3504,12 @@ impl Table {
         self.busy.is_some()
     }
 
+    /// Whether this table still owns the calling process's list-insert continuation.
+    // Port of erts/emulator/beam/erl_db.c (ets_insert_2_list_driver), OTP-29.1.1.
+    pub fn has_insert_continuation(&self, outcome: &InsertOutcome) -> bool {
+        matches!(&self.busy, Some(BusyOp::InsertList(ctx)) if Arc::ptr_eq(&ctx.outcome, outcome))
+    }
+
     /// The lock-free mirror of [`Table::is_busy`], for readers that do not hold the table lock.
     pub fn busy_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         Arc::clone(&self.busy_flag)
@@ -3520,7 +3550,7 @@ impl Table {
     /// on return means the slice ran out). Returns whether the table is usable again.
     // Port of erts/emulator/beam/erl_db.c (delete_all_objects_continue) and
     // :2161-2200 (ets_insert_2_list_continuation), OTP-29.1.1.
-    pub fn continue_busy(&mut self, reds: &mut isize) -> bool {
+    pub fn continue_busy(&mut self, reds: &mut isize, group: usize) -> bool {
         let Some(op) = self.busy.take() else {
             return true;
         };
@@ -3546,7 +3576,7 @@ impl Table {
                             self.busy = Some(BusyOp::InsertList(ctx));
                             return false;
                         }
-                        if self.member_prepared(&ctx.pending[index]) {
+                        if self.member_prepared_at(&ctx.pending[index], group) {
                             ctx.member_cursor = None;
                             ctx.destroy_copied = true;
                             break;
@@ -3606,12 +3636,13 @@ impl Table {
     // Port of erts/emulator/beam/erl_db.c (ets_insert_new_2_dbterm_list_has_member),
     // OTP-29.1.1.
     pub fn any_member_prepared(&self, prepared: &[PreparedObject]) -> bool {
+        self.any_member_prepared_at(prepared, arinsal_term::current_reader_group())
+    }
+
+    /// Whether any prepared key is present, in reader group `group`.
+    pub fn any_member_prepared_at(&self, prepared: &[PreparedObject], group: usize) -> bool {
         prepared.iter().any(|object| {
-            self.member_hashed(
-                object.stored.key(self.options.keypos),
-                object.hash,
-                arinsal_term::current_reader_group(),
-            )
+            self.member_hashed(object.stored.key(self.options.keypos), object.hash, group)
         })
     }
 
@@ -3656,15 +3687,30 @@ impl Table {
 
     /// Insert only if every key is absent. Returns `false` without mutation otherwise.
     pub fn insert_new(&mut self, objects: &[Term]) -> Result<bool, EtsError> {
-        self.insert_new_mode(objects, objects.len() == 1)
+        self.insert_new_at(objects, arinsal_term::current_reader_group())
+    }
+
+    /// Insert only if every key is absent, using reader group `group` for key checks.
+    pub fn insert_new_at(&mut self, objects: &[Term], group: usize) -> Result<bool, EtsError> {
+        self.insert_new_mode(objects, objects.len() == 1, group)
     }
 
     /// Insert the list form of `ets:insert_new/2`; OTP dispatches a one-element list as one object.
     pub fn insert_new_list(&mut self, objects: &[Term]) -> Result<bool, EtsError> {
-        self.insert_new_mode(objects, objects.len() == 1)
+        self.insert_new_list_at(objects, arinsal_term::current_reader_group())
     }
 
-    fn insert_new_mode(&mut self, objects: &[Term], single: bool) -> Result<bool, EtsError> {
+    /// Insert the list form of `ets:insert_new/2` in reader group `group`.
+    pub fn insert_new_list_at(&mut self, objects: &[Term], group: usize) -> Result<bool, EtsError> {
+        self.insert_new_mode(objects, objects.len() == 1, group)
+    }
+
+    fn insert_new_mode(
+        &mut self,
+        objects: &[Term],
+        single: bool,
+        group: usize,
+    ) -> Result<bool, EtsError> {
         // Port of erts/emulator/beam/erl_db.c (ets_insert_new_2), OTP-29.1.1.
         if single {
             return self.insert_term(objects[0], true);
@@ -3673,7 +3719,7 @@ impl Table {
             key_of(object, self.options.keypos)?;
         }
         for &object in objects {
-            if self.member(key_of(object, self.options.keypos)?) {
+            if self.member_at(key_of(object, self.options.keypos)?, group) {
                 return Ok(false);
             }
         }
@@ -3765,8 +3811,18 @@ impl Table {
 
     /// Copy all objects at a key into the caller's heap.
     pub fn lookup<H: HeapAlloc>(&self, key: Term, dst: &mut H) -> Result<Vec<Term>, EtsError> {
+        self.lookup_at(key, arinsal_term::current_reader_group(), dst)
+    }
+
+    /// Copy all objects at a key in reader group `group`.
+    pub fn lookup_at<H: HeapAlloc>(
+        &self,
+        key: Term,
+        group: usize,
+        dst: &mut H,
+    ) -> Result<Vec<Term>, EtsError> {
         let mut objects = Vec::new();
-        self.lookup_into(key, dst, &mut objects)?;
+        self.lookup_into_at(key, group, dst, &mut objects)?;
         Ok(objects)
     }
 
@@ -3777,8 +3833,19 @@ impl Table {
         dst: &mut H,
         objects: &mut Vec<Term>,
     ) -> Result<(), EtsError> {
+        self.lookup_into_at(key, arinsal_term::current_reader_group(), dst, objects)
+    }
+
+    /// Copy objects at a key into caller-owned result storage in reader group `group`.
+    pub fn lookup_into_at<H: HeapAlloc>(
+        &self,
+        key: Term,
+        group: usize,
+        dst: &mut H,
+        objects: &mut Vec<Term>,
+    ) -> Result<(), EtsError> {
         objects.clear();
-        self.lookup_hashed_into(key, ets_hash(key), dst, objects)
+        self.lookup_hashed_into(key, ets_hash(key), group, dst, objects)
     }
 
     /// Copy all objects at a key into the caller's heap as an ETS result list, consing each
@@ -3881,6 +3948,7 @@ impl Table {
         &self,
         key: Term,
         hash: u64,
+        group: usize,
         dst: &mut H,
         objects: &mut Vec<Term>,
     ) -> Result<(), EtsError> {
@@ -3890,10 +3958,10 @@ impl Table {
                     objects.push(object.copy_out(dst)?);
                 }
             }
-            Storage::CATree(tree) => objects.extend(tree.lookup(key, dst)?),
+            Storage::CATree(tree) => objects.extend(tree.lookup(key, group, dst)?),
             Storage::Hash(storage) => {
                 let first = objects.len();
-                storage.with_objects_hash(hash, |bucket| {
+                storage.with_objects_hash_at(hash, group, |bucket| {
                     for object in bucket {
                         if object.prefix.hvalue() == (hash >> 1)
                             && exact_eq(object.key(self.options.keypos), key)
@@ -4268,6 +4336,16 @@ impl Table {
 
     /// Return and remove all objects at a key.
     pub fn take<H: HeapAlloc>(&mut self, key: Term, dst: &mut H) -> Result<Vec<Term>, EtsError> {
+        self.take_at(key, arinsal_term::current_reader_group(), dst)
+    }
+
+    /// Return and remove all objects at a key in reader group `group`.
+    pub fn take_at<H: HeapAlloc>(
+        &mut self,
+        key: Term,
+        group: usize,
+        dst: &mut H,
+    ) -> Result<Vec<Term>, EtsError> {
         let fixed = self.is_fixed();
         if let Storage::Hash(storage) = &mut self.storage {
             return storage.take_exclusive(
@@ -4279,7 +4357,7 @@ impl Table {
                 dst,
             );
         }
-        let result = self.lookup(key, dst)?;
+        let result = self.lookup_at(key, group, dst)?;
         self.delete_key(key);
         Ok(result)
     }
@@ -4493,8 +4571,7 @@ impl Table {
             state.system_time = Some(StoredTerm::copy(system_time)?);
             state.monotonic_time = Some(StoredTerm::copy(monotonic_time)?);
         }
-        let table = self.btid.get().ok_or(EtsError::NoTable)?;
-        if state.fixing_procs.fix(pid, *table, process) {
+        if state.fixing_procs.fix(pid, self.btid, process) {
             self.counters().add(MEM_COUNTER_ID, FIXATION_SIZE_WORDS);
         }
         self.fixed.fetch_add(1, AtomicOrdering::AcqRel);
@@ -5855,6 +5932,7 @@ pub struct SharedTable(arinsal_term::MagicBin);
 
 /// The nullable `DbTable *` carried by an ETS tid magic binary.
 // Port of erts/emulator/beam/erl_db.c (`make_btid`, `btid2tab`), OTP-29.1.1.
+#[repr(transparent)]
 struct TableReference {
     table: raw::TablePointer,
 }
@@ -5893,32 +5971,20 @@ arinsal_term::magic_payload!(TableReference => db_table_tid_destructor, finalize
 
 impl SharedTable {
     /// Create the tid indirection and publish the fully initialized table pointer.
-    // Port of erts/emulator/beam/erl_db.c (`db_create_table`, `make_btid`), OTP-29.1.1.
-    fn new(table: Table, frequent_read: bool, refn: Option<[u32; 3]>) -> (Self, Arc<TableLock>) {
-        let size = std::mem::size_of::<usize>();
-        let magic = match refn {
-            Some(refn) => arinsal_term::MagicBin::with_erts_payload_size_and_refn(
-                TableReference {
-                    table: raw::TablePointer::new(),
-                },
-                size,
-                refn,
-            ),
-            None => arinsal_term::MagicBin::with_erts_payload_size(
-                TableReference {
-                    table: raw::TablePointer::new(),
-                },
-                size,
-            ),
-        };
-        let _ = table.btid.set(raw::TableBtid::new(&magic));
+    // Port of erts/emulator/beam/erl_db.c (`ets_new`, `make_btid`), OTP-29.1.1.
+    fn new(
+        options: TableOptions,
+        frequent_read: bool,
+        refn: Option<[u32; 3]>,
+    ) -> Result<(Self, Arc<TableLock>), EtsError> {
+        let (table, magic) = Table::new(options, refn)?;
         let table = Arc::new(TableLock::new(table, frequent_read, magic.clone()));
         magic
             .downcast_ref::<TableReference>()
             .expect("a table tid magic binary has its indirection payload")
             .table
             .store(Some(&table));
-        (Self(magic), table)
+        Ok((Self(magic), table))
     }
 
     fn from_magic(magic: MagicBin) -> Self {
@@ -5998,6 +6064,12 @@ pub type TableReadGuard<'a, T> = rwmtx::RwMtxReadGuard<'a, T>;
 pub type TableWriteGuard<'a, T> = rwmtx::RwMtxWriteGuard<'a, T>;
 
 impl TableLock {
+    /// Retain `DbTable.common.btid` for a list insert that can yield before locking the table.
+    // Port of erts/emulator/beam/erl_db.c (ets_insert_2_list_driver), OTP-29.1.1.
+    pub fn tid(&self) -> Tid {
+        Tid::from_magic(self.btid.clone())
+    }
+
     /// The creation options (see the field note for which of them may be stale).
     pub fn options(&self) -> &TableOptions {
         &self.creation
@@ -6140,12 +6212,11 @@ impl Registry {
         F: FnMut(&mut Registry, &Tid, &TableLock, bool) -> Result<(), EtsError>,
     {
         options.normalize_erts_lock_flags()?;
-        let table = Table::new(options)?;
         let (shared, table_lock) = SharedTable::new(
-            table,
+            options,
             options.read_concurrency || options.write_concurrency != WriteConcurrency::Disabled,
             refn,
-        );
+        )?;
         self.save_sched_table(&table_lock);
         let tid = Tid(shared.clone());
         if let Err(error) = owner_tables(self, &tid, &table_lock, true) {

@@ -2511,7 +2511,7 @@ pub(crate) fn process_info_call(
         esdp.with_c_p(&probe, process, |process, ctx| {
             match ctx.signal(pid, signal) {
                 Ok(()) => {
-                    crate::signals::elevate_for_signal_request(process, ctx, pid)?;
+                    crate::signals::elevate_for_signal_request(process, ctx, pid, None)?;
                     let reference = crate::signals::reference(process, id);
                     Err(VmError::TrapExport(crate::ExportTrap::new(
                         crate::natives::sys::await_result_export(),
@@ -2864,7 +2864,7 @@ pub(crate) fn process_flag_3(
         pid,
         true,
         exec_process_flag_3,
-        Some(Box::new(args)),
+        Some(crate::process::RpcArg::ProcessFlag3(args)),
     )? {
         Some(res) => Ok(res),
         None => Ok(Term::atom(arinsal_term::atoms::BADTYPE)),
@@ -2872,7 +2872,7 @@ pub(crate) fn process_flag_3(
 }
 
 /// `ErtsProcessFlag3Args`.
-struct ProcessFlag3Args {
+pub(crate) struct ProcessFlag3Args {
     flag: Message,
     value: Message,
 }
@@ -2908,7 +2908,7 @@ pub(crate) fn group_leader_3(
     }));
     match ctx.signal(pid, signal) {
         Ok(()) => {
-            crate::signals::elevate_for_signal_request(process, ctx, pid)?;
+            crate::signals::elevate_for_signal_request(process, ctx, pid, None)?;
             Ok(Term::atom(arinsal_term::atoms::OK))
         }
         // `!res`: destroy_sig_group_leader. A target that is gone (no longer in the process
@@ -2973,7 +2973,7 @@ fn proc_is_exiting(ctx: &mut RunCtx<'_, crate::Process>) -> bool {
 fn process_display(
     c_p: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
-    _arg: Option<Box<dyn std::any::Any + Send>>,
+    _arg: Option<crate::process::RpcArg>,
     redsp: Option<&mut i32>,
     _bpp: Option<&mut Option<arinsal_term::message::MessageHeapBlock>>,
 ) -> Term {
@@ -2994,13 +2994,13 @@ fn process_display(
 fn exec_process_flag_3(
     c_p: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
-    arg: Option<Box<dyn std::any::Any + Send>>,
+    arg: Option<crate::process::RpcArg>,
     _redsp: Option<&mut i32>,
     _bpp: Option<&mut Option<arinsal_term::message::MessageHeapBlock>>,
 ) -> Term {
-    let args = arg
-        .and_then(|arg| arg.downcast::<ProcessFlag3Args>().ok())
-        .expect("process_flag/3 rpc carries ErtsProcessFlag3Args");
+    let Some(crate::process::RpcArg::ProcessFlag3(args)) = arg else {
+        unreachable!("process_flag/3 rpc carries ErtsProcessFlag3Args");
+    };
     if proc_is_exiting(ctx) {
         return Term::atom(arinsal_term::atoms::BADARG);
     }
@@ -3049,7 +3049,7 @@ pub(crate) fn suspend_process(
         // Port of erts/emulator/beam/erl_proc_sig_queue.c:3192-3233
         // (`erts_proc_sig_send_sync_suspend`), OTP-29.1.1: prioritize the target after queuing
         // the synchronous or tagged suspend reply request.
-        crate::signals::elevate_for_signal_request(process, ctx, target_pid)?;
+        crate::signals::elevate_for_signal_request(process, ctx, target_pid, None)?;
     }
     Ok(result)
 }
@@ -4206,12 +4206,26 @@ fn trace_info_function(
         WANT_META, WANT_TIME, WANT_TRACE,
     };
     let key = atom_name(item).unwrap_or_default();
+    // Port of erts/emulator/beam/erl_bif_trace.c:1913-1960 (trace_info_func: erts_find_function
+    // and the active export entry), OTP-29.1.1.
+    let bp_function = bp_functions(&module, &function, Some(arity))
+        .into_iter()
+        .find(|candidate| candidate.function == function && candidate.module == module)
+        .unwrap_or(crate::trace_bp::BpFunction {
+            module: module.clone(),
+            function: function.clone(),
+            arity,
+            entry: 0,
+            exported: false,
+            local_ci: 0,
+            export_ci: 0,
+        });
     if key == "session" {
         // Port of erts/emulator/beam/erl_bif_trace.c:2427-2468 (trace_info_sessions), OTP-29.1.1.
         if !function_exists(&module, &function, arity) {
             return make_tuple(process, &[item, Term::atom(arinsal_term::atoms::UNDEFINED)]);
         }
-        let refs = crate::trace_bp::sessions_for_function(process, &module, &function, arity)
+        let refs = crate::trace_bp::sessions_for_function(process, &bp_function)
             .into_iter()
             .filter_map(|session| crate::trace::session_ref(process, session))
             .collect();
@@ -4231,8 +4245,7 @@ fn trace_info_function(
     if !function_exists(&module, &function, arity) {
         return make_tuple(process, &[item, Term::atom(arinsal_term::atoms::UNDEFINED)]);
     }
-    let mut info =
-        crate::trace_bp::function_info(process, session, &module, &function, arity, want, false);
+    let mut info = crate::trace_bp::function_info(process, session, &bp_function, want, false);
     if info.counters_active {
         // erts stages the breakpoint data without the active counters and waits for a code
         // barrier per phase, so no scheduler updates a counter while it is collected.
@@ -4256,23 +4269,12 @@ fn trace_info_function(
         let counters = if let Some(finish) = finish {
             (finish.timem_time, finish.timem_memory)
         } else {
-            crate::trace_bp::prepare_timem_info(process, session, &module, &function, arity, want);
-            let finish = crate::trace_bp::TraceFinish::timem(
-                crate::trace_bp::BpFunction {
-                    module: module.clone(),
-                    function: function.clone(),
-                    arity,
-                    entry: 0,
-                    exported: false,
-                },
-                session,
-            );
+            crate::trace_bp::prepare_timem_info(process, session, bp_function.local_ci, want);
+            let finish = crate::trace_bp::TraceFinish::timem(bp_function.clone(), session);
             let finish = advance_timem_trace_finish(process, ctx, finish)?;
             (finish.timem_time.clone(), finish.timem_memory.clone())
         };
-        info = crate::trace_bp::function_info(
-            process, session, &module, &function, arity, want, false,
-        );
+        info = crate::trace_bp::function_info(process, session, &bp_function, want, false);
         if let Some(time) = counters.0 {
             info.time = Some(time);
         }
@@ -4850,22 +4852,14 @@ fn run_timem_finish_stage(
         match stage {
             crate::trace_bp::FinishStage::TimemCommitBack => {
                 (finish.timem_time_base, finish.timem_memory_base) =
-                    crate::trace_bp::collect_timem_info(
-                        process,
-                        session,
-                        &function.module,
-                        &function.function,
-                        function.arity,
-                    );
+                    crate::trace_bp::collect_timem_info(process, session, function.local_ci);
                 crate::trace_bp::commit_staged(process);
             }
             crate::trace_bp::FinishStage::TimemConsolidate => {
                 (finish.timem_time, finish.timem_memory) = crate::trace_bp::consolidate_timem_info(
                     process,
                     session,
-                    &function.module,
-                    &function.function,
-                    function.arity,
+                    function.local_ci,
                     finish.timem_time_base.take(),
                     finish.timem_memory_base.take(),
                 );
@@ -4887,9 +4881,7 @@ fn run_timem_finish_stage_runtime(
                     crate::trace_bp::collect_timem_info_runtime(
                         runtime,
                         session,
-                        &function.module,
-                        &function.function,
-                        function.arity,
+                        function.local_ci,
                     );
                 crate::trace_bp::commit_staged_runtime(runtime);
             }
@@ -4898,9 +4890,7 @@ fn run_timem_finish_stage_runtime(
                     crate::trace_bp::consolidate_timem_info_runtime(
                         runtime,
                         session,
-                        &function.module,
-                        &function.function,
-                        function.arity,
+                        function.local_ci,
                         finish.timem_time_base.take(),
                         finish.timem_memory_base.take(),
                     );
@@ -4920,13 +4910,14 @@ fn run_finish_stage(
     use crate::trace_bp::FinishStage;
     match stage {
         FinishStage::Install => {
-            vm.refresh_trace_functions_staged(process, functions);
+            vm.refresh_trace_functions(crate::trace_bp::node_of(process), functions, true);
         }
         FinishStage::Commit => crate::trace_bp::commit_staged(process),
         FinishStage::Uninstall => {
-            vm.refresh_trace_functions(process, functions);
+            vm.refresh_trace_functions(crate::trace_bp::node_of(process), functions, false);
         }
         FinishStage::Consolidate => crate::trace_bp::consolidate_staged(process, functions),
+        FinishStage::Free => crate::trace_bp::free_breakpoints(process),
         FinishStage::TimemCommitBack | FinishStage::TimemConsolidate => {
             unreachable!("call-counter phases are handled by run_timem_finish_stage")
         }
@@ -4942,13 +4933,14 @@ fn run_finish_stage_runtime(
     use crate::trace_bp::FinishStage;
     match stage {
         FinishStage::Install => {
-            Vm {}.refresh_trace_functions_runtime_staged(runtime, functions);
+            Vm {}.refresh_trace_functions(&runtime.breakpoints, functions, true);
         }
         FinishStage::Commit => crate::trace_bp::commit_staged_runtime(runtime),
         FinishStage::Uninstall => {
-            Vm {}.refresh_trace_functions_runtime(runtime, functions);
+            Vm {}.refresh_trace_functions(&runtime.breakpoints, functions, false);
         }
         FinishStage::Consolidate => crate::trace_bp::consolidate_staged_runtime(runtime, functions),
+        FinishStage::Free => crate::trace_bp::free_breakpoints_runtime(runtime),
         FinishStage::TimemCommitBack | FinishStage::TimemConsolidate => {
             unreachable!("call-counter phases are handled by run_timem_finish_stage")
         }
@@ -5210,6 +5202,14 @@ pub(crate) fn trace_pattern(
     Term::small(count).ok_or_else(badarg)
 }
 
+/// `&ep->info` of the active export entry of `module:function/arity`, zero without one.
+// Port of erts/emulator/beam/beam_bp.c:262-310 (erts_bp_match_export), OTP-29.1.1.
+fn export_info(module: &str, function: &str, arity: u8) -> usize {
+    crate::beamasm_integration::existing_mfa(module, function, u32::from(arity))
+        .and_then(crate::export::active_export_entry)
+        .map_or(0, |ep| std::ptr::from_ref(&ep.info) as usize)
+}
+
 /// The functions of the current code of the selected modules.
 // Port of erts/emulator/beam/beam_bp.c:183-260 (erts_bp_match_functions), OTP-29.1.1.
 pub(crate) fn bp_functions(
@@ -5238,15 +5238,23 @@ pub(crate) fn bp_functions(
             let key = (loaded.name.clone(), (*name).to_owned(), *function_arity);
             let index = functions.len();
             positions.insert(key, index);
+            let exported = loaded
+                .exports
+                .iter()
+                .any(|export| export.function == *name && export.arity == *function_arity);
             functions.push(crate::trace_bp::BpFunction {
                 module: loaded.name.clone(),
                 function: (*name).to_owned(),
                 arity: *function_arity,
                 entry: entry + 1,
-                exported: loaded
-                    .exports
-                    .iter()
-                    .any(|export| export.function == *name && export.arity == *function_arity),
+                exported,
+                local_ci: crate::beamasm_integration::erts_code_hdr_function(id, entry + 1)
+                    .unwrap_or(0),
+                export_ci: if exported {
+                    export_info(&loaded.name, name, *function_arity)
+                } else {
+                    0
+                },
             });
         }
     }
@@ -5262,6 +5270,7 @@ pub(crate) fn bp_functions(
         let key = (bif.module.to_owned(), bif.name.to_owned(), bif.arity);
         if let Some(&index) = positions.get(&key) {
             functions[index].exported = true;
+            functions[index].export_ci = export_info(bif.module, bif.name, bif.arity);
         } else {
             positions.insert(key, functions.len());
             functions.push(crate::trace_bp::BpFunction {
@@ -5271,6 +5280,8 @@ pub(crate) fn bp_functions(
                 // BIF exports have no interpreted code entry to patch.
                 entry: 0,
                 exported: true,
+                local_ci: 0,
+                export_ci: export_info(bif.module, bif.name, bif.arity),
             });
         }
     }

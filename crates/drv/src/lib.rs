@@ -589,6 +589,8 @@ pub type ControlBytes = smallvec::SmallVec<[u8; ERL_ONHEAP_BINARY_LIMIT]>;
 
 /// Message delivery and exit handling supplied by the VM for one port.
 pub trait PortHost: Send + Sync {
+    /// `erts_dist_command` (dist.c), called by the port task executor with the port locked.
+    fn dist_command(&self, port: &DriverPort, initial_reds: i32) -> i32;
     /// A port task (`op` is `timeout`, `input` or `output`) ran for `elapsed_ns`; the host
     /// reports it to `erlang:system_monitor` long_schedule (erl_port_task.c:1838).
     fn task_done(&self, _port: &DriverPort, _op: &str, _elapsed_ns: u64) {}

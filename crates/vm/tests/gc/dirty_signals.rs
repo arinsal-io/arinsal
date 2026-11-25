@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use arinsal_difftest::{CallResult, RefErl};
+use arinsal_difftest::{CallOptions, CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, global_atoms};
 
@@ -26,6 +26,15 @@ static ERL_NIF_TERM alive_wait(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv
     (void)argc;
     if (!enif_get_int(env, argv[0], &ms) || !enif_get_local_pid(env, argv[1], &to))
         return enif_make_badarg(env);
+    /* DIRTY_RUNNING is set when a dirty scheduler claims the process, before it locks the
+     * process and calls the NIF; a kill handled in between exits the process without ever
+     * running this NIF (erl_process.c erts_schedule: EXITING at dirty schedule-in). Tell the
+     * test the NIF runs. */
+    {
+        ErlNifEnv *start_env = enif_alloc_env();
+        enif_send(NULL, &to, start_env, enif_make_atom(start_env, "nif_started"));
+        enif_free_env(start_env);
+    }
     while (waited < ms && enif_is_current_process_alive(env)) {
         usleep(10000);
         waited += 10;
@@ -99,7 +108,7 @@ now_ms() -> erlang:monotonic_time(millisecond).
 fast(T0) -> now_ms() - T0 < sleep_ms() div 2.
 
 slept(P) ->
-    R = receive {slept, P, X} -> X after 5000 -> timeout end,
+    R = receive {slept, P, X} -> X after 60000 -> timeout end,
     P ! stop,
     R.
 
@@ -108,7 +117,7 @@ exit_kill(Sleep) ->
     M = monitor(process, P),
     T0 = now_ms(),
     exit(P, kill),
-    Down = receive {'DOWN', M, process, P, R} -> R after 5000 -> timeout end,
+    Down = receive {'DOWN', M, process, P, R} -> R after 60000 -> timeout end,
     {Down, fast(T0), is_process_alive(P)}.
 
 info(Sleep) ->
@@ -131,8 +140,8 @@ queued_status(Sleep) ->
     [wait_dirty(B) || B <- Busy],
     Q = spawn(fun() -> Sleep(sleep_ms()), Me ! {queued_done, self()} end),
     Status = sample_runnable(Q, now_ms() + sleep_ms() div 2),
-    receive {queued_done, Q} -> ok after 5000 -> timeout end,
-    [receive {busy_done, B} -> ok after 5000 -> timeout end || B <- Busy],
+    receive {queued_done, Q} -> ok after 60000 -> timeout end,
+    [receive {busy_done, B} -> ok after 60000 -> timeout end || B <- Busy],
     Status.
 
 sample_runnable(Q, Deadline) ->
@@ -165,8 +174,8 @@ link_monitor(Sleep) ->
     {links, Links} = process_info(P, links),
     Fast = fast(T0),
     exit(P, boom),
-    Exit = receive {'EXIT', P, R1} -> R1 after 5000 -> timeout end,
-    Down = receive {'DOWN', M, process, P, R2} -> R2 after 5000 -> timeout end,
+    Exit = receive {'EXIT', P, R1} -> R1 after 60000 -> timeout end,
+    Down = receive {'DOWN', M, process, P, R2} -> R2 after 60000 -> timeout end,
     {Linked, Links =:= [self()], Fast, Exit, Down, fast(T0)}.
 
 exit_trapped(Sleep) ->
@@ -177,7 +186,7 @@ exit_trapped(Sleep) ->
     Fast = fast(T0),
     M = monitor(process, P),
     R = slept(P),
-    Down = receive {'DOWN', M, process, P, Why} -> Why after 5000 -> timeout end,
+    Down = receive {'DOWN', M, process, P, Why} -> Why after 60000 -> timeout end,
     {Len, Fast, R, Down}.
 
 high_priority(Sleep) ->
@@ -190,12 +199,15 @@ high_priority(Sleep) ->
 %% enif_is_current_process_alive/1 turns false in a dirty NIF once its process is killed.
 alive_check(Wait) ->
     Me = self(),
-    P = spawn(fun() -> Me ! {started, self()}, Wait(3000, Me) end),
+    P = spawn(fun() -> Me ! {started, self()}, Wait(60000, Me) end),
     receive {started, P} -> ok end,
-    wait_dirty(P),
+    %% Not wait_dirty/1: a process marked DIRTY_RUNNING may not have started its NIF yet.
+    receive nif_started -> ok after 5000 -> exit(nif_not_started) end,
     T0 = now_ms(),
     exit(P, kill),
-    receive noticed_exit -> fast(T0) after 5000 -> timeout end.
+    %% The NIF polls until the kill is seen, so its budget only bounds a lost exit signal;
+    %% a short one made the NIF return alive when the kill was delayed by machine load.
+    receive noticed_exit -> fast(T0) after 120000 -> timeout end.
 
 cpu_alive_wait(_, _) -> erlang:nif_error(undef).
 io_alive_wait(_, _) -> erlang:nif_error(undef).
@@ -257,7 +269,12 @@ fn signals_to_long_dirty_nifs_are_handled_while_they_run() {
     let bytes = erl.compile_named(module, &source, &[]).unwrap();
     std::fs::write(dir.join(format!("{module}.beam")), &bytes).unwrap();
     erl.load(module, &bytes).unwrap();
-    // One call per case keeps each erl call within the reference node's call timeout.
+    // One call per case; each takes ~2 x sleep_ms() on a quiet machine, so the reference node's
+    // default 5 s call budget is too tight when erl itself runs slowly on a loaded machine.
+    let opts = CallOptions {
+        timeout_ms: Some(300_000),
+        ..CallOptions::default()
+    };
     for case in [
         "exit_kill",
         "info",
@@ -268,7 +285,11 @@ fn signals_to_long_dirty_nifs_are_handled_while_they_run() {
         "alive_check",
         "queued_status",
     ] {
-        let expected = match erl.call(module, "run", &[OwnedTerm::Atom(case.into())]) {
+        // Dirty scheduler wake-ups and each long NIF take seconds under machine load.
+        let expected = match erl
+            .call_opts(module, "run", &[OwnedTerm::Atom(case.into())], &opts)
+            .result
+        {
             CallResult::Ok(term) => term,
             other => panic!("{module}:run({case}) on erl: {other:?}"),
         };

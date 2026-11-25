@@ -21,6 +21,9 @@ pub(crate) use raw::RqLink;
 pub(crate) const MISC_OPS_PER_PASS: usize = 4;
 
 /// Process queues of a scheduler's run queue.
+// `repr(C)`: the lock leads the cache-line aligned run queue, as `mtx` leads `ErtsRunQueue` in
+// `ErtsAlignedRunQueue` (erl_process.h), with `len`/`flags` behind it.
+#[repr(C)]
 pub(crate) struct ProcQueues<T: Task> {
     /// `rq->mtx` as far as the process lists are concerned.
     lists: raw::RqMutex<raw::Lists<T>>,

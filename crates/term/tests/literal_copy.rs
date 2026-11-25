@@ -7,7 +7,6 @@ use arinsal_term::{
     LiteralArea, LiteralAreas, Term, TermBuilder, VecHeap, copy_shared, copy_term,
     copy_term_litopt, size_object, size_object_litopt, size_shared,
 };
-use std::sync::Arc;
 
 fn small(n: i64) -> Term {
     Term::small(n).unwrap()
@@ -76,7 +75,7 @@ fn purge_area_literals_are_copied() {
     let mut source = VecHeap::new();
     let (literal, outer) = fixture(&mut area, &mut source);
     let ranges = area.pointer_ranges();
-    let literals = LiteralAreas::from_purge_ranges(Arc::from(ranges.clone()));
+    let literals = LiteralAreas::from_purge_ranges(&ranges);
     similar_asserts::assert_eq!(size_object_litopt(outer, &literals), size_object(outer));
     let mut target = VecHeap::new();
     let copy = copy_term_litopt(outer, &mut target, &literals).unwrap();

@@ -256,7 +256,7 @@ impl MessageQueue {
         self.with_inline_words()
             .map(|(entry, inline)| {
                 inline.map_or(0, <[u64]>::len)
-                    + entry.heap_frag_words().map_or(0, <[u64]>::len)
+                    + entry.heap_frag_size()
                     + entry
                         .fragment()
                         .and_then(|fragment| fragment.heap.as_ref())
@@ -422,9 +422,7 @@ impl MessageQueue {
             || inline.is_some_and(|words| {
                 arinsal_term::message::words_have_heap_reference(words, |term| area.contains(term))
             })
-            || entry.heap_frag_words().is_some_and(|words| {
-                arinsal_term::message::words_have_heap_reference(words, |term| area.contains(term))
-            })
+            || entry.heap_frag_references_area(|term| area.contains(term))
             || entry
                 .fragment()
                 .and_then(|fragment| fragment.heap.as_ref())
@@ -436,7 +434,7 @@ impl MessageQueue {
         self.with_inline_words()
             .map(|(entry, inline)| {
                 1 + inline.map_or(0, <[u64]>::len)
-                    + entry.heap_frag_words().map_or(0, <[u64]>::len)
+                    + entry.heap_frag_size()
                     + entry
                         .fragment()
                         .and_then(|fragment| fragment.heap.as_ref())
@@ -561,7 +559,7 @@ impl arinsal_term::GcMessageQueue for MessageQueue {
                 let message = queued(event);
                 // erl_gc.c (young_gen_usage): a combined message stays in its node.
                 let _ = inline;
-                message.heap_frag_words().map_or(0, <[u64]>::len)
+                message.heap_frag_size()
                     + message
                         .fragment()
                         .and_then(|fragment| fragment.heap.as_ref())

@@ -72,6 +72,24 @@ impl Message {
         self.data.as_ref().and_then(MessageData::heap_frag_words)
     }
 
+    /// Total words owned by the message's heap-fragment chain.
+    pub(super) fn heap_frag_size(&self) -> usize {
+        self.data
+            .as_ref()
+            .and_then(MessageData::heap_frag_size)
+            .unwrap_or(0)
+    }
+
+    /// Whether any word in the message's heap-fragment chain refers to `area`.
+    pub(super) fn heap_frag_references_area(
+        &self,
+        is_area_pointer: impl FnMut(Term) -> bool,
+    ) -> bool {
+        self.data
+            .as_ref()
+            .is_some_and(|data| data.heap_frag_has_heap_reference(is_area_pointer))
+    }
+
     /// Whether `data` is a heap fragment (`data.heap_frag`).
     pub(super) fn has_heap_frag(&self) -> bool {
         self.heap_frag_words().is_some()
@@ -152,6 +170,21 @@ impl Message {
         let literals = arinsal_term::copy_literal_areas();
         let words = arinsal_term::size_object_litopt(term, &literals);
         Self::copy_counted(term, words, None, &literals)
+    }
+
+    /// A message whose term and heap-fragment chain were built in a process-independent NIF
+    /// environment. The NIF environment relinquishes this chain when `enif_send` succeeds.
+    // Port of erts/emulator/beam/erl_nif.c:815-840 (`erts_create_message_from_nif_env`),
+    // OTP-29.1.1.
+    pub(crate) fn from_nif_env(
+        term: Term,
+        heap_frag: Option<arinsal_term::message::NodeFragment>,
+    ) -> Self {
+        let mut message = Self::immediate(term);
+        if let Some(heap_frag) = heap_frag {
+            message.data = Some(MessageData::heap_frag(heap_frag));
+        }
+        message
     }
 
     /// Copy a live VM term into a freshly sized message fragment.
@@ -415,6 +448,7 @@ impl Message {
 
     /// A priority message or one sent through an alias: an `ERTS_SIG_Q_OP_ALTACT_MSG` signal
     /// that is handled, not spliced into the message queue, when the outer queue is fetched.
+    #[inline]
     pub(crate) fn is_altact_msg(&self) -> bool {
         self.priority || self.alias != 0
     }
@@ -499,6 +533,7 @@ impl arinsal_sched::SignalMessage for Message {
     type TraceSession = crate::TraceSessionPointer;
     type TraceSessionOwner = crate::TraceSessionRef;
     type MonitorHalf = crate::proc_create::ProcessMonitor;
+    type SysTask = crate::signals::Pending;
 
     fn monitor_reference(half: &Self::MonitorHalf) -> u64 {
         half.view().reference()
@@ -508,6 +543,7 @@ impl arinsal_sched::SignalMessage for Message {
         session.reference()
     }
 
+    #[inline]
     fn is_altact_msg(&self) -> bool {
         self.priority || self.alias != 0
     }

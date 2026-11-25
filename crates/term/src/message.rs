@@ -187,10 +187,12 @@ pub struct SignalNode<T> {
 /// (`off_heap`), `alloc_size`, `used_size`, then the words (`mem`).
 #[repr(C)]
 pub(crate) struct HeapFragment {
+    /// Next fragment of `data.heap_frag`, newest first.
+    pub(crate) next: *mut HeapFragment,
     pub(crate) off_heap: crate::heap::OffHeapLists,
     pub(crate) bin_vheap: u64,
-    alloc_size: usize,
-    used_size: usize,
+    pub(crate) alloc_size: usize,
+    pub(crate) used_size: usize,
 }
 
 /// A standalone message heap fragment with its terms and linked off-heap owners.
@@ -531,6 +533,7 @@ impl<T: SignalHost> OwnedSignal<T> {
                     .add(header_offset)
                     .cast::<HeapFragment>()
                     .write(HeapFragment {
+                        next: std::ptr::null_mut(),
                         off_heap: crate::heap::OffHeapLists::default(),
                         bin_vheap: 0,
                         alloc_size: words,
@@ -907,6 +910,37 @@ impl<T, const TYPE: u8> MessageData<T, TYPE> {
         }
     }
 
+    /// Total initialized words in the heap-fragment chain.
+    pub fn heap_frag_size(&self) -> Option<usize> {
+        let mut header = self.header()?.as_ptr();
+        let mut words = 0usize;
+        while !header.is_null() {
+            words = words.saturating_add(crate::raw::message_fragment_used_size(header));
+            header = crate::raw::message_fragment_next(header);
+        }
+        Some(words)
+    }
+
+    /// Whether any fragment in the chain points into `area`.
+    pub fn heap_frag_has_heap_reference(
+        &self,
+        mut is_area_pointer: impl FnMut(Term) -> bool,
+    ) -> bool {
+        let Some(mut header) = self.header().map(NonNull::as_ptr) else {
+            return false;
+        };
+        while !header.is_null() {
+            if crate::ProcessHeap::words_have_heap_reference(
+                crate::raw::message_fragment_words(header),
+                &mut is_area_pointer,
+            ) {
+                return true;
+            }
+            header = crate::raw::message_fragment_next(header);
+        }
+        false
+    }
+
     /// The heap fragment, to move its data out.
     pub fn heap_frag_mut(&mut self) -> Option<FragmentMut<'_>> {
         self.header().map(|header| FragmentMut {
@@ -959,6 +993,21 @@ impl NodeFragment {
     /// message refers to it as `data.heap_frag`.
     // Port of erts/emulator/beam/erl_message.c (new_message_buffer), OTP-29.1.1.
     pub fn new_message_buffer(words: usize) -> Self {
+        Self::new_message_buffer_with_used(words, 0)
+    }
+
+    /// A new message fragment with `used` initialized words and `extra` free words.
+    // Port of `new_heap_frag` used by `alloc_heap_heavy` in erts/emulator/beam/erl_nif.c,
+    // OTP-29.1.1.
+    pub fn new_message_buffer_with_extra(used: usize, extra: usize) -> Self {
+        Self::new_message_buffer_with_used(
+            used.checked_add(extra).expect("heap fragment size fits"),
+            used,
+        )
+    }
+
+    fn new_message_buffer_with_used(words: usize, used: usize) -> Self {
+        debug_assert!(used <= words);
         let (layout, _) = Layout::new::<HeapFragment>()
             .extend(Layout::array::<u64>(words).expect("message size fits"))
             .expect("message size fits");
@@ -971,10 +1020,11 @@ impl NodeFragment {
         // then `words` words.
         unsafe {
             header.as_ptr().write(HeapFragment {
+                next: std::ptr::null_mut(),
                 off_heap: crate::heap::OffHeapLists::default(),
                 bin_vheap: 0,
                 alloc_size: words,
-                used_size: 0,
+                used_size: used,
             });
         }
         Self { memory, header }
@@ -1001,8 +1051,9 @@ impl NodeFragment {
 
     /// Words that hold objects (`used_size`).
     pub fn len(&self) -> usize {
-        // SAFETY: the fragment owns its header.
-        unsafe { (*self.header.as_ptr()).used_size }
+        self.fragment_areas()
+            .map(|(_, used)| used)
+            .fold(0, usize::saturating_add)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1011,42 +1062,297 @@ impl NodeFragment {
 
     /// The used words.
     pub fn words(&self) -> &[u64] {
-        // SAFETY: the first `used_size` words were written by allocations of the fragment.
-        unsafe { std::slice::from_raw_parts(self.as_ptr(), self.len()) }
+        crate::raw::message_fragment_words(self.header.as_ptr())
     }
 
-    /// The off-heap owners and virtual binary heap words, taken over by a receiver.
-    pub(crate) fn take_owners(&mut self) -> (crate::heap::OffHeapLists, u64) {
-        // SAFETY: the fragment owns its header exclusively.
-        unsafe {
-            let header = &mut *self.header.as_ptr();
-            (
-                std::mem::take(&mut header.off_heap),
-                std::mem::take(&mut header.bin_vheap),
-            )
+    /// Walk the fragments in `data.heap_frag`, newest first.
+    pub(crate) fn for_each_fragment(&self, mut visit: impl FnMut(&[u64])) {
+        let mut header = self.header.as_ptr();
+        while !header.is_null() {
+            visit(crate::raw::message_fragment_words(header));
+            header = crate::raw::message_fragment_next(header);
         }
     }
 
-    /// The off-heap owners, for rebasing their chain after the words moved.
-    pub(crate) fn owners_mut(&mut self) -> &mut crate::heap::OffHeapLists {
-        // SAFETY: the fragment owns its header exclusively.
-        unsafe { &mut (*self.header.as_ptr()).off_heap }
+    /// Walk and mutate the fragments in `data.heap_frag`, newest first.
+    pub(crate) fn for_each_fragment_mut(&mut self, mut visit: impl FnMut(&mut FragmentMut<'_>)) {
+        let mut header = self.header.as_ptr();
+        while !header.is_null() {
+            let next = crate::raw::message_fragment_next(header);
+            let mut fragment = FragmentMut {
+                header: NonNull::new(header).expect("message fragment chain has a head"),
+                _node: PhantomData,
+            };
+            visit(&mut fragment);
+            header = next;
+        }
+    }
+
+    /// The used word ranges of the fragments, newest first.
+    pub(crate) fn fragment_areas(&self) -> NodeFragmentAreas<'_> {
+        NodeFragmentAreas {
+            next: self.header.as_ptr(),
+            _fragment: PhantomData,
+        }
+    }
+
+    /// Whether the fragment is followed by another message fragment.
+    pub(crate) fn has_next(&self) -> bool {
+        !crate::raw::message_fragment_next(self.header.as_ptr()).is_null()
+    }
+
+    /// Put a newer standalone fragment in front of this chain.
+    pub fn prepend(&mut self, fragment: NodeFragment) {
+        debug_assert!(fragment.is_message_buffer());
+        crate::raw::message_fragment_set_next(fragment.header.as_ptr(), self.header.as_ptr());
+        self.header = fragment.header;
+        self.memory = fragment.memory;
+        std::mem::forget(fragment);
+    }
+
+    /// The word allocation bounds of the head fragment.
+    pub fn head_bounds(&self) -> (*mut u64, usize) {
+        let header = self.header.as_ptr();
+        (
+            crate::raw::message_fragment_mem(header),
+            crate::raw::message_fragment_alloc_size(header),
+        )
+    }
+
+    /// Set the head fragment's `used_size` to the environment's current heap pointer.
+    pub fn set_head_used(&mut self, used: usize) {
+        crate::raw::message_fragment_set_used_size(self.header.as_ptr(), used);
+    }
+
+    pub(crate) fn take_over_owners(&mut self, owners: &mut OffHeapLists, bin_vheap: u64) {
+        self.fragment_mut().take_over_owners(owners, bin_vheap);
     }
 }
 
 impl Drop for NodeFragment {
     fn drop(&mut self) {
-        // SAFETY: the fragment owns the header, which is dropped once before the node memory
-        // goes back to the allocator.
-        unsafe {
-            std::ptr::drop_in_place(self.header.as_ptr());
+        let standalone = self.is_message_buffer();
+        let mut header = self.header.as_ptr();
+        while !header.is_null() {
+            let next = crate::raw::message_fragment_next(header);
+            debug_assert!(
+                standalone || next.is_null(),
+                "inline message fragments are not chained"
+            );
+            crate::raw::free_message_fragment(
+                NonNull::new(header).expect("message fragment chain has a head"),
+                if standalone {
+                    NonNull::new(header.cast()).expect("message fragment memory is non-null")
+                } else {
+                    self.memory
+                },
+                standalone,
+            );
+            header = next;
         }
-        if self.is_message_buffer() {
-            // `free_message_buffer`.
-            arinsal_alloc::typed::heap_frag_free(self.memory);
+    }
+}
+
+/// The process-independent NIF environment heap: a phony process heap cursor followed by
+/// a newest-first `ErlHeapFragment` chain.
+///
+/// Port of `setup_nif_env`, `alloc_heap_heavy`, and `enif_clear_env` in
+/// erts/emulator/beam/erl_nif.c, OTP-29.1.1.
+pub struct NifEnvHeap {
+    phony_heap: [u64; 32],
+    hp: *mut u64,
+    hp_end: *mut u64,
+    heap_frag: Option<NodeFragment>,
+    off_heap: OffHeapLists,
+    bin_vheap: u64,
+}
+
+impl NifEnvHeap {
+    /// Start at the empty phony-process heap; its first allocation creates an `ErlHeapFragment`.
+    pub fn new() -> Box<Self> {
+        let mut heap = Box::new(Self {
+            phony_heap: [0; 32],
+            hp: std::ptr::null_mut(),
+            hp_end: std::ptr::null_mut(),
+            heap_frag: None,
+            off_heap: OffHeapLists::default(),
+            bin_vheap: 0,
+        });
+        let top = heap.phony_heap.as_mut_ptr();
+        heap.hp = top;
+        heap.hp_end = top;
+        heap
+    }
+
+    /// Detach `env->heap_frag`, transfer the phony process' off-heap list to its head, and reset
+    /// the cursor as `enif_clear_env` does after freeing message buffers.
+    pub fn take_message_heap(&mut self) -> Option<NodeFragment> {
+        self.flush_env();
+        let mut heap_frag = self.heap_frag.take();
+        if let Some(fragment) = heap_frag.as_mut() {
+            fragment.take_over_owners(&mut self.off_heap, self.bin_vheap);
+        }
+        self.off_heap = OffHeapLists::default();
+        self.bin_vheap = 0;
+        let top = self.phony_heap.as_mut_ptr();
+        self.hp = top;
+        self.hp_end = top;
+        heap_frag
+    }
+
+    fn flush_env(&mut self) {
+        if let Some(fragment) = self.heap_frag.as_mut() {
+            let (mem, _) = fragment.head_bounds();
+            let used = (self.hp as usize - mem as usize) / std::mem::size_of::<u64>();
+            fragment.set_head_used(used);
+        }
+    }
+
+    #[inline(always)]
+    fn alloc_heap(&mut self, need: usize) -> *mut u64 {
+        let hp = self.hp;
+        let end = hp.wrapping_add(need);
+        if (end as usize) <= self.hp_end as usize {
+            self.hp = end;
+            return hp;
+        }
+        self.alloc_heap_heavy(need, hp)
+    }
+
+    /// Commit the old fragment cursor, then put a newly allocated `ErlHeapFragment` in front.
+    // Port of `alloc_heap_heavy` in erts/emulator/beam/erl_nif.c:217-237, OTP-29.1.1.
+    #[cold]
+    fn alloc_heap_heavy(&mut self, need: usize, hp: *mut u64) -> *mut u64 {
+        self.hp = hp;
+        if let Some(fragment) = self.heap_frag.as_mut() {
+            let (mem, _) = fragment.head_bounds();
+            let used = (hp as usize - mem as usize) / std::mem::size_of::<u64>();
+            fragment.set_head_used(used);
+        }
+
+        let fragment = NodeFragment::new_message_buffer_with_extra(need, 200);
+        let (mem, alloc_size) = fragment.head_bounds();
+        if let Some(head) = self.heap_frag.as_mut() {
+            head.prepend(fragment);
         } else {
-            arinsal_alloc::typed::msg_free(self.memory);
+            self.heap_frag = Some(fragment);
         }
+        self.hp = mem.wrapping_add(need);
+        self.hp_end = mem.wrapping_add(alloc_size);
+        mem
+    }
+}
+
+impl HeapAlloc for NifEnvHeap {
+    fn alloc(&mut self, words: usize) -> Option<*mut u64> {
+        Some(self.alloc_heap(words))
+    }
+
+    fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
+        self.bin_vheap = self.bin_vheap.saturating_add((binary.len() / 8) as u64);
+    }
+
+    fn link_bin_ref(
+        &mut self,
+        bin_ref: *mut u64,
+        writable: bool,
+        overhead_words: u64,
+        owner: Option<arinsal_alloc::raw::OwnedBinaryRef>,
+    ) {
+        let head = if writable {
+            &mut self.off_heap.wrt_bins
+        } else {
+            &mut self.off_heap.off_heap_first
+        };
+        store(bin_ref.wrapping_add(2), *head as u64);
+        *head = bin_ref as usize;
+        if let Some(owner) = owner {
+            owner.transfer_to_bin_ref(bin_ref);
+        }
+        self.off_heap.overhead = self.off_heap.overhead.saturating_add(overhead_words);
+    }
+
+    fn add_bin_vheap(&mut self, words: u64) {
+        self.bin_vheap = self.bin_vheap.saturating_add(words);
+    }
+
+    fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
+        self.bin_vheap = self
+            .bin_vheap
+            .saturating_add((binary.capacity() / 8) as u64);
+    }
+
+    fn retain_writable_binary_with_apparent_size(
+        &mut self,
+        _binary: Arc<WritableBinary>,
+        apparent_size_bits: usize,
+    ) {
+        self.bin_vheap = self
+            .bin_vheap
+            .saturating_add((apparent_size_bits.div_ceil(8) / 8) as u64);
+    }
+
+    fn update_writable_binary_overhead(
+        &mut self,
+        _source: Term,
+        old_size_bits: usize,
+        new_size_bits: usize,
+    ) {
+        if new_size_bits > old_size_bits {
+            let increase = (new_size_bits.div_ceil(8) / 8 - old_size_bits.div_ceil(8) / 8) as u64;
+            self.off_heap.overhead = self.off_heap.overhead.wrapping_add(increase);
+        }
+    }
+
+    fn supports_writable_binary(&self) -> bool {
+        true
+    }
+
+    fn link_external_binary(&mut self, bin_ref: *mut u64, binary: Arc<ExternalBinary>) {
+        link_external_bin_ref(&mut self.off_heap.off_heap_first, bin_ref, binary);
+    }
+
+    fn supports_external_binary(&self) -> bool {
+        true
+    }
+
+    fn link_node(&mut self, thing: *mut u64, node: Node) {
+        link_node_thing(&mut self.off_heap.off_heap_first, thing, node);
+    }
+
+    fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
+        link_magic_thing(
+            &mut self.off_heap.off_heap_first,
+            &mut self.off_heap.overhead,
+            thing,
+            owner,
+        );
+    }
+
+    fn supports_magic(&self) -> bool {
+        true
+    }
+}
+
+/// Iterator over the used word ranges of a message heap-fragment chain.
+pub(crate) struct NodeFragmentAreas<'a> {
+    next: *mut HeapFragment,
+    _fragment: PhantomData<&'a NodeFragment>,
+}
+
+impl Iterator for NodeFragmentAreas<'_> {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let header = self.next;
+        if header.is_null() {
+            return None;
+        }
+        self.next = crate::raw::message_fragment_next(header);
+        Some((
+            crate::raw::message_fragment_mem(header) as usize,
+            crate::raw::message_fragment_used_size(header),
+        ))
     }
 }
 
@@ -1067,6 +1373,11 @@ impl FragmentMut<'_> {
         self.fragment().used_size
     }
 
+    /// The first word of this fragment's term storage.
+    pub(crate) fn as_ptr(&self) -> *mut u64 {
+        fragment_words_ptr(self.header)
+    }
+
     /// The used words.
     pub(crate) fn words(&self) -> &[u64] {
         // SAFETY: the view borrows the node; the first `used_size` words were written by
@@ -1080,6 +1391,26 @@ impl FragmentMut<'_> {
     /// The off-heap owners, for rebasing their chain after the words moved.
     pub(crate) fn owners_mut(&mut self) -> &mut crate::heap::OffHeapLists {
         &mut self.fragment().off_heap
+    }
+
+    pub(crate) fn take_owners(&mut self) -> (crate::heap::OffHeapLists, u64) {
+        let fragment = self.fragment();
+        (
+            std::mem::take(&mut fragment.off_heap),
+            std::mem::take(&mut fragment.bin_vheap),
+        )
+    }
+
+    pub(crate) fn take_over_owners(
+        &mut self,
+        owners: &mut crate::heap::OffHeapLists,
+        bin_vheap: u64,
+    ) {
+        let fragment = self.fragment();
+        debug_assert_eq!(fragment.off_heap.off_heap_first, 0);
+        debug_assert_eq!(fragment.off_heap.wrt_bins, 0);
+        fragment.off_heap = std::mem::take(owners);
+        fragment.bin_vheap = bin_vheap;
     }
 
     /// Give up the data after it was copied out: the off-heap owners and virtual binary heap
@@ -1250,13 +1581,18 @@ impl MessageHeap {
     }
 
     /// Whether the data holds a direct pointer that `is_area_pointer` accepts.
-    pub fn has_heap_reference(&self, is_area_pointer: impl FnMut(Term) -> bool) -> bool {
+    pub fn has_heap_reference(&self, mut is_area_pointer: impl FnMut(Term) -> bool) -> bool {
         match self {
             Self::Heap(heap) => {
                 crate::ProcessHeap::words_have_heap_reference(heap.words(), is_area_pointer)
             }
             Self::Node(fragment) => {
-                crate::ProcessHeap::words_have_heap_reference(fragment.words(), is_area_pointer)
+                let mut found = false;
+                fragment.for_each_fragment(|words| {
+                    found |=
+                        crate::ProcessHeap::words_have_heap_reference(words, &mut is_area_pointer);
+                });
+                found
             }
         }
     }
