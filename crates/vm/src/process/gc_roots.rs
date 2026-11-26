@@ -411,7 +411,7 @@ impl Process {
         if !arinsal_term::validate::active() {
             return;
         }
-        let roots: Vec<Term> = self.x[..live.min(self.x.len())].to_vec();
+        let roots: Vec<Term> = self.arg_reg()[..live.min(self.arg_reg().len())].to_vec();
         arinsal_term::validate::check_roots_if_active(&self.heap, &roots, &[], when);
     }
 

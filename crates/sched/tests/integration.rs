@@ -623,9 +623,13 @@ fn timer_firing() {
     let cancelled = common::on_scheduler(&sched, 1, move |sched| {
         sched.start_timer(pid, 60_000, ()).unwrap()
     });
-    let (reply, answer) = std::sync::mpsc::channel();
-    sched.cancel_timer_async(cancelled, reply);
-    let remaining = answer.recv_timeout(Duration::from_secs(10)).unwrap();
+    // The owning scheduler accesses its timer (`access_sched_local_btm`).
+    let remaining = common::on_scheduler(&sched, 1, move |_| {
+        arinsal_sched::erts_get_scheduler_data::<CountTask, _>(|esdp| {
+            arinsal_sched::erts_access_sched_local_btm(esdp, cancelled, true)
+        })
+        .unwrap()
+    });
     assert!(matches!(remaining, Some(ms) if ms <= 60_000));
     common::on_scheduler(&sched, 1, move |sched| {
         sched.start_timer(pid, 10, ()).unwrap();

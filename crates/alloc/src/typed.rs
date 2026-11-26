@@ -29,7 +29,7 @@ impl std::fmt::Debug for ErtsAlcType {
 
 /// Name and serving allocator (index in `ALLOCATOR_NAMES`, mapped like erl_alloc.types) of each
 /// type, indexed by the type number.
-const ALC_TYPES: [(&str, u8); 38] = [
+const ALC_TYPES: [(&str, u8); 40] = [
     ("HEAP", 4),
     ("OLD_HEAP", 4),
     ("HEAP_FRAG", 4),
@@ -68,6 +68,8 @@ const ALC_TYPES: [(&str, u8); 38] = [
     ("DB_NTAB_ENT", 2),
     ("MINDIRECTION", 6),
     ("THR_Q_EL_SL", 6),
+    ("LL_PTIMER", 6),
+    ("HL_PTIMER", 6),
 ];
 
 // Fixed-size type indices encoded in the generated allocation types in erl_alloc.h.
@@ -80,6 +82,8 @@ const ALC_FIX_INDICES: [usize; ALC_TYPES.len()] = {
     indices[ErtsAlcType::LINK.0 as usize] = 4;
     indices[ErtsAlcType::MINDIRECTION.0 as usize] = 5;
     indices[ErtsAlcType::THR_Q_EL_SL.0 as usize] = 6;
+    indices[ErtsAlcType::LL_PTIMER.0 as usize] = 7;
+    indices[ErtsAlcType::HL_PTIMER.0 as usize] = 8;
     indices
 };
 
@@ -164,6 +168,10 @@ impl ErtsAlcType {
     pub const MINDIRECTION: Self = Self(36);
     /// Scheduler-preferred short-lived thread-queue elements (`ERTS_ALC_T_THR_Q_EL_SL`).
     pub const THR_Q_EL_SL: Self = Self(37);
+    /// Receive, port and callback wheel timers (`ERTS_ALC_T_LL_PTIMER`), served by fix_alloc.
+    pub const LL_PTIMER: Self = Self(38);
+    /// The same too far ahead for the wheel (`ERTS_ALC_T_HL_PTIMER`), served by fix_alloc.
+    pub const HL_PTIMER: Self = Self(39);
 
     /// Name generated from `erl_alloc.types`.
     pub const fn name(self) -> &'static str {
@@ -1957,11 +1965,11 @@ pub fn erts_alloc_fnf(
     std::ptr::NonNull::new(base.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
 }
 
-/// `erts_free(allocation_type, block)`: the owning instance is found from the block's carrier.
+/// `erts_free(allocation_type, block)` dispatches to the type's allocator free entry.
 ///
 /// `block` must come from [`erts_alloc_fnf`] with the same `allocation_type` and is not used
 /// again, as with `driver_free` and `msg_free`. A block of a fixed-size type must have been
-/// allocated with the type's size.
+/// allocated with the type's size. Free a temporary allocation from its allocating thread.
 // Port of erts/emulator/beam/erl_alloc.h (erts_free), OTP-29.1.1.
 pub fn erts_free(allocation_type: ErtsAlcType, block: std::ptr::NonNull<u8>) {
     if let Ok(allocators) = allocator_for(allocation_type) {
@@ -2063,12 +2071,8 @@ pub fn estack_realloc(
 
 /// `DESTROY_ESTACK`: `erts_free(ERTS_ALC_T_ESTACK, start)` of an [`estack_alloc`] block.
 // Port of erts/emulator/beam/global.h (DESTROY_ESTACK), OTP-29.1.1.
-pub fn estack_free(block: std::ptr::NonNull<u8>, bytes: usize) {
-    let (instance, id, _) = crate::alloc_util::used_block_from_payload(block.as_ptr() as usize);
-    let handle = InstanceAllocation::from_parts(instance, id, bytes);
-    if let Ok(allocators) = allocator_for(ErtsAlcType::TMP) {
-        let _ = allocators.free_at(crate::instances::thread_alloc_ix(), handle);
-    }
+pub fn estack_free(block: std::ptr::NonNull<u8>, _bytes: usize) {
+    erts_free(ErtsAlcType::TMP, block);
 }
 
 /// `erts_alloc(ERTS_ALC_T_SAVED_ESTACK, bytes)`: an ESTACK saved across a process yield.
@@ -2484,6 +2488,35 @@ mod tests {
         similar_asserts::assert_eq!(ty.allocator_name(), "fix_alloc");
         let block = super::thr_q_element_alloc(2 * std::mem::size_of::<usize>()).unwrap();
         super::thr_q_element_free(block);
+    }
+
+    #[test]
+    fn erts_free_returns_tmp_blocks_to_the_current_instance() {
+        use super::{ErtsAlcType, allocator_for, configure, erts_alloc_fnf, erts_free};
+        use crate::instances::{ThreadKind, register_thread};
+
+        configure(2, 1).unwrap();
+        let ty = ErtsAlcType::TMP;
+        let allocators = allocator_for(ty).unwrap();
+        for thread in [ThreadKind::Scheduler(1), ThreadKind::DirtyCpu(1)] {
+            std::thread::spawn(move || {
+                let ix = register_thread(thread).unwrap();
+                let blocks_size = || {
+                    let info = allocators.info(ix);
+                    info.mbcs.blocks_size + info.sbcs.blocks_size
+                };
+                let bytes = blocks_size();
+                for size in [160, 1024 * 1024] {
+                    let block = erts_alloc_fnf(ty, size).unwrap();
+                    assert!(blocks_size() > bytes);
+                    erts_free(ty, block);
+                    similar_asserts::assert_eq!(blocks_size(), bytes);
+                    similar_asserts::assert_eq!(allocators.pending_deallocations(ix), 0);
+                }
+            })
+            .join()
+            .unwrap();
+        }
     }
 
     #[test]

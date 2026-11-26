@@ -148,16 +148,6 @@ impl<T: Task> ProcRef<T> {
         f(&borrowed)
     }
 
-    /// Erase the process type, for values that cross the `Task`-generic boundary.
-    pub(crate) fn erase(self) -> ErasedProcRef {
-        ErasedProcRef {
-            raw: self.into_raw(),
-            type_id: TypeId::of::<T>(),
-            retain: retain_raw::<T>,
-            release: release_raw::<T>,
-        }
-    }
-
     /// Schedule `release_process` of the table's reference at `raw` after thread progress.
     ///
     /// Port of erts/emulator/beam/erl_ptab.c (`erts_ptab_delete_element`:
@@ -270,50 +260,6 @@ impl<T: Task> std::ops::Deref for ProcRef<T> {
 
     fn deref(&self) -> &Process<T> {
         &self.block().process
-    }
-}
-
-fn retain_raw<T: Task>(raw: *mut ()) {
-    // SAFETY: `raw` belongs to a live `ErasedProcRef` of type `T`, whose reference keeps the
-    // block alive while the count is raised.
-    unsafe { ProcRef::<T>::with_borrowed(raw, |process| std::mem::forget(process.clone())) };
-}
-
-fn release_raw<T: Task>(raw: *mut ()) {
-    // SAFETY: `raw` was produced by `ProcRef::<T>::erase` and is released once, by the
-    // `ErasedProcRef` that owns it.
-    drop(unsafe { ProcRef::<T>::from_raw(raw) });
-}
-
-/// A [`ProcRef`] whose process type is not named, as `SpawnedProcess` carries it.
-pub(crate) struct ErasedProcRef {
-    raw: *mut (),
-    type_id: TypeId,
-    retain: fn(*mut ()),
-    release: fn(*mut ()),
-}
-
-impl Clone for ErasedProcRef {
-    fn clone(&self) -> Self {
-        (self.retain)(self.raw);
-        Self {
-            raw: self.raw,
-            type_id: self.type_id,
-            retain: self.retain,
-            release: self.release,
-        }
-    }
-}
-
-// SAFETY: it owns one counted reference to a `Process<T>` that is `Send` and `Sync`, and only
-// gives it back as a `ProcRef<T>` of the same type.
-unsafe impl Send for ErasedProcRef {}
-// SAFETY: shared access exposes nothing of the process.
-unsafe impl Sync for ErasedProcRef {}
-
-impl Drop for ErasedProcRef {
-    fn drop(&mut self) {
-        (self.release)(self.raw);
     }
 }
 

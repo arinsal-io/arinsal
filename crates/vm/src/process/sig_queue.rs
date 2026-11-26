@@ -304,7 +304,6 @@ impl Process {
     fn is_ordinary_message(payload: &Payload<Message>) -> bool {
         match payload {
             Payload::Message(message) => !message.is_altact_msg(),
-            Payload::Timer { .. } => true,
             Payload::Signal(_) => false,
         }
     }

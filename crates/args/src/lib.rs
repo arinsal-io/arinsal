@@ -119,7 +119,8 @@ pub fn arguments_from_boot(tokens: &[String]) -> InitArgs {
     parse_init(tokens)
 }
 
-/// A total and optional online scheduler count.
+/// A total and optional online scheduler count. For `+S`/`+SP` the parser stores both counts
+/// resolved and checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchedulerCount {
     /// Requested total schedulers.
@@ -138,7 +139,6 @@ pub fn resolve_scheduler_count(
 
 /// Like [`resolve_scheduler_count`] with a separate default for the online count, which on
 /// Linux is limited by the affinity mask and the cgroup CPU quota.
-// Port of erts/emulator/beam/erl_init.c (erl_start, `+S` and `+SDcpu` parsing), OTP-29.1.1.
 pub fn resolve_scheduler_count_online(
     count: Option<SchedulerCount>,
     cpus: usize,
@@ -147,27 +147,142 @@ pub fn resolve_scheduler_count_online(
     let Some(count) = count else {
         return Some((cpus, cpus_online));
     };
-    let resolve = |value: i32, base: usize| {
-        let base = i32::try_from(base).unwrap_or(i32::MAX);
-        let count = if value > 0 {
-            value
-        } else {
-            base.saturating_add(value)
+    let cpus = i32::try_from(cpus).unwrap_or(i32::MAX);
+    let cpus_online = i32::try_from(cpus_online).unwrap_or(i32::MAX);
+    let online = count.online.unwrap_or(count.total.min(cpus_online));
+    let (total, online) = chk_s(count.total, online, cpus, cpus_online).ok()?;
+    Some((usize::try_from(total).ok()?, usize::try_from(online).ok()?))
+}
+
+/// `ERTS_MAX_NO_OF_SCHEDULERS` (erts/emulator/beam/erl_process.h).
+const ERTS_MAX_NO_OF_SCHEDULERS: i32 = 1024;
+
+/// Total and online schedulers for the counts `tot` and `onln` of `+S`, or the diagnostic.
+/// A count that is not positive is relative to the processors.
+// Port of erts/emulator/beam/erl_init.c (erl_early_init, `case 'S'`: chk_S), OTP-29.1.1.
+fn chk_s(
+    tot: i32,
+    onln: i32,
+    no_schedulers: i32,
+    no_schedulers_online: i32,
+) -> Result<(i32, i32), String> {
+    let schdlrs = if tot > 0 {
+        tot
+    } else {
+        no_schedulers.saturating_add(tot)
+    };
+    let schdlrs_onln = if onln > 0 {
+        onln
+    } else {
+        no_schedulers_online.saturating_add(onln)
+    };
+    if !(1..=ERTS_MAX_NO_OF_SCHEDULERS).contains(&schdlrs) {
+        return Err(format!("bad amount of schedulers {tot}"));
+    }
+    if schdlrs_onln < 1 || schdlrs < schdlrs_onln {
+        return Err(format!(
+            "bad amount of schedulers online {schdlrs_onln} (total amount of schedulers {schdlrs})"
+        ));
+    }
+    Ok((schdlrs, schdlrs_onln))
+}
+
+/// The scheduler counts of the emulator's early argument loop: each `+S` and `+SP` updates
+/// them in order and the percentages are applied after the last argument.
+// Port of erts/emulator/beam/erl_init.c (erl_early_init), OTP-29.1.1.
+struct SchedulerArgs {
+    no_schedulers: i32,
+    no_schedulers_online: i32,
+    schdlrs: i32,
+    schdlrs_onln: i32,
+    schdlrs_percentage: i32,
+    schdlrs_onln_percentage: i32,
+    /// Whether any `+S` or `+SP` was given.
+    given: bool,
+}
+
+impl SchedulerArgs {
+    fn new() -> Self {
+        let (cpus, online) = arinsal_alloc::cpuinfo::default_schedulers();
+        let no_schedulers = i32::try_from(cpus).unwrap_or(i32::MAX);
+        let no_schedulers_online = i32::try_from(online).unwrap_or(i32::MAX);
+        Self {
+            no_schedulers,
+            no_schedulers_online,
+            schdlrs: no_schedulers,
+            schdlrs_onln: no_schedulers_online,
+            schdlrs_percentage: 100,
+            schdlrs_onln_percentage: 100,
+            given: false,
+        }
+    }
+
+    /// `+S Schedulers:SchedulersOnline`.
+    fn s(&mut self, arg: &str) -> Result<(), ArgsError> {
+        let (tot, onln) = match sscanf_pair(arg) {
+            Some(ScanPair::Both(tot, onln)) => (tot, onln),
+            Some(ScanPair::First(tot)) => (tot, tot.min(self.schdlrs_onln)),
+            Some(ScanPair::Second(onln)) => (self.no_schedulers, onln),
+            None => {
+                return Err(scheduler_diagnostic(format!(
+                    "bad amount of schedulers {arg}"
+                )));
+            }
         };
-        usize::try_from(count).ok().filter(|count| *count > 0)
-    };
-    let total = resolve(count.total, cpus)?;
-    // `+S Total` alone: online = min(Total as scanned, default online), then as below.
-    let online = match count.online {
-        Some(value) => resolve(value, cpus_online)?,
-        None => resolve(
-            count
-                .total
-                .min(i32::try_from(cpus_online).unwrap_or(i32::MAX)),
-            cpus_online,
-        )?,
-    };
-    (online <= total).then_some((total, online))
+        (self.schdlrs, self.schdlrs_onln) =
+            chk_s(tot, onln, self.no_schedulers, self.no_schedulers_online)
+                .map_err(scheduler_diagnostic)?;
+        self.given = true;
+        Ok(())
+    }
+
+    /// `+SP SchedulersPercentage:SchedulersOnlinePercentage`.
+    fn sp(&mut self, arg: &str) -> Result<(), ArgsError> {
+        let (ptot, ponln) = match sscanf_pair(arg) {
+            Some(ScanPair::Both(ptot, ponln)) if ptot >= 0 && ponln >= 0 => (ptot, ponln),
+            Some(ScanPair::First(ptot)) if ptot >= 0 => (ptot, ptot.min(100)),
+            Some(ScanPair::Second(ponln)) if ponln >= 0 => (100, ponln),
+            _ => {
+                return Err(scheduler_diagnostic(format!(
+                    "bad schedulers percentage specifier {arg}"
+                )));
+            }
+        };
+        self.schdlrs_percentage = ptot;
+        self.schdlrs_onln_percentage = ponln;
+        self.given = true;
+        Ok(())
+    }
+
+    /// "apply any scheduler percentages"; the counts `+S`/`+SP` selected, if either was given.
+    fn finish(mut self) -> Result<Option<SchedulerCount>, ArgsError> {
+        if self.schdlrs_percentage != 100 || self.schdlrs_onln_percentage != 100 {
+            self.schdlrs = self.schdlrs.wrapping_mul(self.schdlrs_percentage) / 100;
+            self.schdlrs_onln = self.schdlrs_onln.wrapping_mul(self.schdlrs_onln_percentage) / 100;
+            if self.schdlrs < 1 {
+                self.schdlrs = 1;
+            }
+            if ERTS_MAX_NO_OF_SCHEDULERS < self.schdlrs {
+                return Err(scheduler_diagnostic(format!(
+                    "bad schedulers percentage {} (total amount of schedulers {})",
+                    self.schdlrs_percentage, self.schdlrs
+                )));
+            }
+            if self.schdlrs_onln < 1 {
+                self.schdlrs_onln = 1;
+            }
+            if self.schdlrs < self.schdlrs_onln {
+                return Err(scheduler_diagnostic(format!(
+                    "bad schedulers online percentage {} (total amount of schedulers {}, online {})",
+                    self.schdlrs_onln_percentage, self.schdlrs, self.schdlrs_onln
+                )));
+            }
+        }
+        Ok(self.given.then_some(SchedulerCount {
+            total: self.schdlrs,
+            online: Some(self.schdlrs_onln),
+        }))
+    }
 }
 
 /// An OTP process or port limit.
@@ -261,7 +376,7 @@ pub struct EmulatorFlags {
     pub debugger_line_breakpoints: Option<bool>,
     /// `+A` async thread count.
     pub async_threads: Option<u32>,
-    /// `+S`.
+    /// `+S` and `+SP`.
     pub schedulers: Option<SchedulerCount>,
     /// `+SDcpu`.
     pub dirty_cpu_schedulers: Option<SchedulerCount>,
@@ -853,6 +968,7 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
     args.extend(ending_start);
 
     let mut emulator = EmulatorFlags::default();
+    let mut scheduler_args = SchedulerArgs::new();
     let mut set_env = BTreeMap::new();
     let mut init_tokens = Vec::new();
     if let Some(home) = env.get("HOME") {
@@ -946,7 +1062,7 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
             break;
         }
         if token.starts_with('+') {
-            i += parse_emulator_flag(&args, i, &mut emulator)?;
+            i += parse_emulator_flag(&args, i, &mut emulator, &mut scheduler_args)?;
             continue;
         }
         init_tokens.push(token.clone());
@@ -961,6 +1077,8 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
             emu_flavor.as_deref().unwrap_or("smp"),
         )?;
     }
+    // beam.smp's part: erlexec's own diagnostics above come first.
+    emulator.schedulers = scheduler_args.finish()?;
     let mut boot_tokens = vec![
         "-root".into(),
         root_dir.clone(),
@@ -1250,6 +1368,7 @@ fn parse_emulator_flag(
     args: &[String],
     i: usize,
     out: &mut EmulatorFlags,
+    scheduler_args: &mut SchedulerArgs,
 ) -> Result<usize, ArgsError> {
     let token = &args[i];
     let (name, inline) = split_emulator_flag(token);
@@ -1423,14 +1542,11 @@ fn parse_emulator_flag(
                 _ => return Err(invalid(token, &v)),
             });
         }
-        "+S" | "+SDPcpu" => {
+        "+S" => scheduler_args.s(&require_plus_value(args, i, token, &mut consumed)?)?,
+        "+SP" => scheduler_args.sp(&require_plus_value(args, i, token, &mut consumed)?)?,
+        "+SDPcpu" => {
             let v = value(true, &mut consumed)?.unwrap();
-            let count = scheduler_count(token, &v)?;
-            if name == "+S" {
-                out.schedulers = Some(count);
-            } else {
-                out.dirty_cpu_schedulers = Some(count);
-            }
+            out.dirty_cpu_schedulers = Some(scheduler_count(token, &v)?);
         }
         "+SDcpu" => {
             // Port of erts/emulator/beam/erl_init.c:1031 (erl_start -SDcpu), OTP-29.1.1.
@@ -1812,7 +1928,6 @@ fn ignored_kind(name: &str) -> Option<bool> {
         "+sws",
         "+spp",
         "+sub",
-        "+SP",
     ];
     if VALUE.contains(&name) {
         return Some(true);
@@ -1949,13 +2064,13 @@ fn dirty_cpu_schedulers(_flag: &str, value: &str) -> Result<SchedulerCount, Args
             .unwrap_or(1),
     )
     .unwrap_or(i32::MAX);
-    let parsed = parse_dirty_cpu(value).ok_or_else(|| {
+    let parsed = sscanf_pair(value).ok_or_else(|| {
         ArgsError::ErlDiagnostic(format!("bad amount of dirty CPU schedulers {value}"))
     })?;
     let (check_total, check_online) = match parsed {
-        DirtyCpu::Both(total, online) => (total, online),
-        DirtyCpu::Total(total) => (total, if total < cpus { total } else { cpus }),
-        DirtyCpu::Online(online) => (cpus, online),
+        ScanPair::Both(total, online) => (total, online),
+        ScanPair::First(total) => (total, if total < cpus { total } else { cpus }),
+        ScanPair::Second(online) => (cpus, online),
     };
     let dirty = if check_total > 0 {
         check_total
@@ -1978,43 +2093,40 @@ fn dirty_cpu_schedulers(_flag: &str, value: &str) -> Result<SchedulerCount, Args
         )));
     }
     Ok(match parsed {
-        DirtyCpu::Both(total, online) => SchedulerCount {
+        ScanPair::Both(total, online) => SchedulerCount {
             total,
             online: Some(online),
         },
-        DirtyCpu::Total(total) => SchedulerCount {
+        ScanPair::First(total) => SchedulerCount {
             total,
             online: None,
         },
-        DirtyCpu::Online(online) => SchedulerCount {
+        ScanPair::Second(online) => SchedulerCount {
             total: 0,
             online: Some(online),
         },
     })
 }
 
+/// What `sscanf(arg, "%d:%d", ..)`, or then `sscanf(arg, ":%d", ..)`, converted.
 #[derive(Clone, Copy)]
-enum DirtyCpu {
+enum ScanPair {
     Both(i32, i32),
-    Total(i32),
-    Online(i32),
+    First(i32),
+    Second(i32),
 }
 
-fn parse_dirty_cpu(value: &str) -> Option<DirtyCpu> {
-    if let Some((total, rest)) = scan_i32(value) {
+fn sscanf_pair(value: &str) -> Option<ScanPair> {
+    if let Some((first, rest)) = scan_i32(value) {
         if let Some(rest) = rest.strip_prefix(':')
-            && let Some((online, _)) = scan_i32(rest)
+            && let Some((second, _)) = scan_i32(rest)
         {
-            return Some(DirtyCpu::Both(total, online));
+            return Some(ScanPair::Both(first, second));
         }
-        return Some(DirtyCpu::Total(total));
+        return Some(ScanPair::First(first));
     }
-    sscanf_colon(value).map(DirtyCpu::Online)
-}
-
-fn sscanf_colon(value: &str) -> Option<i32> {
-    let rest = value.trim_start().strip_prefix(':')?;
-    scan_i32(rest).map(|(n, _)| n)
+    let (second, _) = scan_i32(value.strip_prefix(':')?)?;
+    Some(ScanPair::Second(second))
 }
 
 // C `atoi`: optional sign and digits, with a zero result when none are present.

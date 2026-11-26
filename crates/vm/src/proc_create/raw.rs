@@ -219,6 +219,7 @@ pub(crate) fn destroy_psd(process_psd: &mut AtomicPtr<ErtsPSD>) {
 
 impl Drop for Process {
     fn drop(&mut self) {
+        arg_reg_free(&mut self.heap.abi);
         destroy_psd(&mut self.psd);
     }
 }
@@ -236,8 +237,7 @@ pub(crate) fn initialize_spawned(
     let started = std::time::Instant::now();
 
     // Construct every owning or fallible value before the first field write. If any of these
-    // operations panics, the allocated slot is still wholly uninitialized. `ArgRegs` is bound
-    // to `p->def_arg_reg` after the heap write (erl_create_process: `p->arg_reg = p->def_arg_reg`).
+    // operations panics, the allocated slot is still wholly uninitialized.
     let seq_trace_epoch = crate::seq_trace::current_epoch();
     let stats = ProcessStats::default();
     let inbox = process::MessageQueue::default();
@@ -265,8 +265,7 @@ pub(crate) fn initialize_spawned(
             x_registers.min(usize::from(u8::MAX)) as u8,
         ));
         // Port of erts/emulator/beam/erl_process.c:12630 (`p->arg_reg = p->def_arg_reg`).
-        let def = (*process).heap.abi.def_arg_reg.as_mut_ptr();
-        std::ptr::addr_of_mut!((*process).x).write(ArgRegs::in_block(def, x_registers));
+        (*process).heap.abi.arg_reg = (*process).heap.abi.def_arg_reg.as_mut_ptr().cast();
         std::ptr::addr_of_mut!((*process).psd).write(AtomicPtr::new(std::ptr::null_mut()));
         std::ptr::addr_of_mut!((*process).dictionary).write(None);
         std::ptr::addr_of_mut!((*process).seq_trace_token).write(None);
@@ -325,7 +324,9 @@ pub(crate) fn initialize_spawned(
             );
         }
 
-        &mut *process
+        let process = &mut *process;
+        process.set_arity_arg_reg(x_registers);
+        process
     }
 }
 
@@ -339,29 +340,81 @@ fn process_fields_are_initialized(process: Process) {
 // erts stores the raw reduction count in the register slot.
 pub(super) fn reds_in_word(reds: i32) -> Term {
     // SAFETY: the slot holds REDS_IN only while the process runs or past the saved arity; no
-    // reader takes a term from it then (Deref, GC roots and copies see `len` registers), and
-    // `copy_out` / `grow_owned` overwrite it before it becomes a register again.
+    // reader takes a term from it then (`arg_reg` and GC roots see `arity` registers), and
+    // `copy_out_registers` overwrites it before it becomes a register again.
     unsafe { Term::from_raw_bits(u64::from(reds as u32)) }
 }
 
-// SAFETY: `def` addresses `NativeAbi.def_arg_reg` of the owning process, which moves with the
-// process as a whole the same way `arg_reg` does in erts.
-unsafe impl Send for ArgRegs {}
-// SAFETY: as `Send`; shared references only read the prefix word through `def`.
-unsafe impl Sync for ArgRegs {}
-
-/// Overlay `p->def_arg_reg[6]`.
-pub(super) fn def_regs<'a>(def: *mut Term) -> &'a [Term; 6] {
-    debug_assert!(!def.is_null(), "def_arg_reg is bound in the process block");
-    // SAFETY: `bind_def_arg_reg` set this to `NativeAbi.def_arg_reg` of the owning process.
-    unsafe { &*(def as *const [Term; 6]) }
+/// `p->arg_reg[0..p->arity]`. `arg_reg` is `def_arg_reg` while `max_arg_reg` is the inline
+/// six; it is read through the field so that a `Process` value moved before its block bind
+/// still finds its own registers.
+// Port of erts/emulator/beam/erl_process.h (`Process.arg_reg`, `max_arg_reg`), OTP-29.1.1.
+pub(super) fn arg_reg(abi: &arinsal_term::NativeAbi) -> &[Term] {
+    let len = usize::from(abi.arity);
+    if usize::from(abi.max_arg_reg) <= DEF_ARG_REG {
+        &abi.def_arg_reg[..len]
+    } else {
+        assert!(
+            len <= usize::from(abi.max_arg_reg),
+            "c_p->arity exceeds max_arg_reg"
+        );
+        // SAFETY: `arg_reg_grow` allocated `max_arg_reg` initialized terms at `arg_reg`, owned
+        // by this process until `arg_reg_free`; `len` is within the block.
+        unsafe { std::slice::from_raw_parts(abi.arg_reg.cast::<Term>(), len) }
+    }
 }
 
-/// Overlay `p->def_arg_reg[6]`, mutably.
-pub(super) fn def_regs_mut<'a>(def: *mut Term) -> &'a mut [Term; 6] {
-    debug_assert!(!def.is_null(), "def_arg_reg is bound in the process block");
-    // SAFETY: as `def_regs`.
-    unsafe { &mut *(def as *mut [Term; 6]) }
+/// `p->arg_reg[0..p->arity]`, mutably.
+pub(super) fn arg_reg_mut(abi: &mut arinsal_term::NativeAbi) -> &mut [Term] {
+    let len = usize::from(abi.arity);
+    if usize::from(abi.max_arg_reg) <= DEF_ARG_REG {
+        &mut abi.def_arg_reg[..len]
+    } else {
+        assert!(
+            len <= usize::from(abi.max_arg_reg),
+            "c_p->arity exceeds max_arg_reg"
+        );
+        // SAFETY: as `arg_reg`; `abi` is borrowed mutably, so the block has no other borrow.
+        unsafe { std::slice::from_raw_parts_mut(abi.arg_reg.cast::<Term>(), len) }
+    }
+}
+
+/// `erts_alloc`/`erts_realloc(ERTS_ALC_T_ARG_REG, arg_reg, arity)` and `max_arg_reg = arity`,
+/// keeping the saved registers as `erts_realloc` does.
+// Port of erts/emulator/beam/beam_common.c:306-328 (copy_out_registers), OTP-29.1.1.
+#[cold]
+pub(super) fn arg_reg_grow(abi: &mut arinsal_term::NativeAbi, arity: u8) {
+    let max = usize::from(abi.max_arg_reg);
+    let mut block = vec![Term::NIL; usize::from(arity)].into_boxed_slice();
+    if max <= DEF_ARG_REG {
+        block[..max].copy_from_slice(&abi.def_arg_reg[..max]);
+    } else {
+        // SAFETY: the old block holds `max` initialized terms (see `arg_reg`).
+        block[..max].copy_from_slice(unsafe {
+            std::slice::from_raw_parts(abi.arg_reg.cast::<Term>(), max)
+        });
+        arg_reg_free(abi);
+    }
+    abi.arg_reg = Box::into_raw(block).cast::<u64>();
+    abi.max_arg_reg = arity;
+}
+
+/// `if (p->arg_reg != p->def_arg_reg) erts_free(ERTS_ALC_T_ARG_REG, p->arg_reg)`.
+// Port of erts/emulator/beam/erl_process.c:13455-13457 (delete_process), OTP-29.1.1.
+fn arg_reg_free(abi: &mut arinsal_term::NativeAbi) {
+    let max = usize::from(abi.max_arg_reg);
+    if max > DEF_ARG_REG {
+        // SAFETY: `arg_reg_grow` leaked a boxed slice of exactly `max` terms at `arg_reg`;
+        // it is reclaimed once, and `max_arg_reg` returns to the inline six below.
+        drop(unsafe {
+            Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                abi.arg_reg.cast::<Term>(),
+                max,
+            ))
+        });
+        abi.arg_reg = abi.def_arg_reg.as_mut_ptr().cast();
+        abi.max_arg_reg = DEF_ARG_REG as u8;
+    }
 }
 
 #[cfg(test)]

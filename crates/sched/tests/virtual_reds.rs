@@ -69,7 +69,10 @@ fn reductions_of(consumed: u32, virtual_reds: u32) -> u64 {
 // One case per test: erts has one runtime per OS process.
 #[test]
 fn virtual_reductions_are_not_counted() {
-    assert_eq!(reductions_of(3000, 2900), 100);
+    // erl_process.c:9678-9687 and :9739: `reds = calls - esdp->virtual_reds` = 100, raised to
+    // ERTS_PROC_MIN_CONTEXT_SWITCH_REDS_COST (CONTEXT_REDS / 10 = 400) before
+    // `esdp->reductions += reds`.
+    assert_eq!(reductions_of(3000, 2900), 400);
 }
 
 #[test]

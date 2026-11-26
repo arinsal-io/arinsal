@@ -28,7 +28,6 @@ impl Task for Sink {
         esdp.with_ctx(c_p, |this, ctx| {
             while let Some(event) = ctx.receive() {
                 match event.into_value().payload {
-                    Payload::Timer { message, .. } => this.0.lock().unwrap().push(*message),
                     Payload::Message(message) => this.0.lock().unwrap().push(message),
                     _ => unreachable!(),
                 }
@@ -107,7 +106,11 @@ fn one_million_timers_insert_cancel() {
         let start = Instant::now();
         for _ in 0..1_000_000 {
             let timer = scheduler.start_timer(pid, 60_000, 1).unwrap();
-            assert!(matches!(cancel_timer(scheduler, timer), Some(ms) if ms <= 60_000));
+            let left = arinsal_sched::erts_get_scheduler_data::<Sink, _>(|esdp| {
+                arinsal_sched::erts_access_sched_local_btm(esdp, timer, true)
+            })
+            .unwrap();
+            assert!(matches!(left, Some(ms) if ms <= 60_000));
         }
         start.elapsed().as_nanos() / 1_000_000
     });
@@ -173,9 +176,10 @@ impl Task for ReentrantTimerTask {
                 };
             };
             // The owner accesses its own wheel at once (access_sched_local_btm).
-            let remaining = read_timer(&scheduler, timer);
-            let canceled = cancel_timer(&scheduler, timer);
-            let after_cancel = read_timer(&scheduler, timer);
+            let _ = &scheduler;
+            let remaining = arinsal_sched::erts_access_sched_local_btm(esdp, timer, false);
+            let canceled = arinsal_sched::erts_access_sched_local_btm(esdp, timer, true);
+            let after_cancel = arinsal_sched::erts_access_sched_local_btm(esdp, timer, false);
             let _ = this.result.send((remaining, canceled, after_cancel));
             {
                 ctx.erts_proc_exit_free(this);
@@ -218,7 +222,7 @@ fn owner_worker_timer_facade_is_reentrant() {
     assert_eq!(after_cancel, None);
 }
 
-type TimerSlots = Arc<Mutex<[Option<arinsal_sched::TimerRef>; 2]>>;
+type TimerSlots = Arc<Mutex<[Option<u64>; 2]>>;
 
 /// Cancels the timer of the task bound to the other worker while that task does the same.
 struct CrossCancelTask {
@@ -272,11 +276,11 @@ impl Task for CrossCancelTask {
             let me = this.me;
             let read = this.result.clone();
             let (read_reply, read_answer) = mpsc::channel();
-            scheduler.read_timer_async(other, read_reply);
+            request_timer_access::<CrossCancelTask>(other, false, read_reply);
             let _ = read.send((me, false, read_answer));
             let canceled = this.result.clone();
             let (cancel_reply, cancel_answer) = mpsc::channel();
-            scheduler.cancel_timer_async(other, cancel_reply);
+            request_timer_access::<CrossCancelTask>(other, true, cancel_reply);
             let _ = canceled.send((me, true, cancel_answer));
             {
                 ctx.erts_proc_exit_free(this);
@@ -327,7 +331,7 @@ fn cross_scheduler_requests_do_not_deadlock() {
 /// like the VM's exit path.
 struct Victim {
     id: u64,
-    own: mpsc::Sender<arinsal_sched::TimerRef>,
+    own: mpsc::Sender<u64>,
     done: mpsc::Sender<()>,
     started: bool,
 }
@@ -387,11 +391,11 @@ fn exit_cancels_target_timers_on_every_wheel() {
         })
         .unwrap();
     let own = own_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    let other = if own.worker_id() == 1 { 2 } else { 1 };
+    let other = if (own >> 48) == 1 { 2 } else { 1 };
     let remote = on_scheduler(&scheduler, other, move |scheduler| {
         scheduler.start_timer(pid, 60_000, 2).unwrap()
     });
-    assert_ne!(own.worker_id(), remote.worker_id());
+    assert_ne!((own >> 48), (remote >> 48));
     assert!(read_timer(&scheduler, own).is_some());
     assert!(read_timer(&scheduler, remote).is_some());
     scheduler.send(pid, pid, 0).unwrap();
@@ -405,17 +409,39 @@ fn exit_cancels_target_timers_on_every_wheel() {
 
 /// The answer of an asynchronous read: a thread outside the owner gets it from the owner's
 /// misc aux work (bif_timer_access_request).
-fn read_timer<T: Task>(scheduler: &Scheduler<T>, timer: arinsal_sched::TimerRef) -> Option<u64> {
+fn read_timer<T: Task>(_: &Scheduler<T>, timer: u64) -> Option<u64> {
+    access_timer::<T>(timer, false)
+}
+
+fn cancel_timer<T: Task>(_: &Scheduler<T>, timer: u64) -> Option<u64> {
+    access_timer::<T>(timer, true)
+}
+
+fn access_timer<T: Task>(timer: u64, cancel: bool) -> Option<u64> {
     let (reply, answer) = mpsc::channel();
-    scheduler.read_timer_async(timer, reply);
+    request_timer_access::<T>(timer, cancel, reply);
     answer.recv_timeout(Duration::from_secs(10)).unwrap()
 }
 
-/// The answer of an asynchronous cancel, as [`read_timer`].
-fn cancel_timer<T: Task>(scheduler: &Scheduler<T>, timer: arinsal_sched::TimerRef) -> Option<u64> {
-    let (reply, answer) = mpsc::channel();
-    scheduler.cancel_timer_async(timer, reply);
-    answer.recv_timeout(Duration::from_secs(10)).unwrap()
+/// `ErtsBifTimerRequest` of a test: the owning scheduler (the reference's thread id)
+/// accesses its timer from misc aux work.
+fn request_timer_access<T: Task>(timer: u64, cancel: bool, reply: mpsc::Sender<Option<u64>>) {
+    fn access<T: Task>(arg: arinsal_sched::ErtsMiscAuxWorkArgument) {
+        let (timer, cancel, reply) = *arg
+            .downcast::<(u64, bool, mpsc::Sender<Option<u64>>)>()
+            .unwrap();
+        arinsal_sched::erts_get_scheduler_data::<T, _>(|esdp| {
+            let _ = reply.send(arinsal_sched::erts_access_sched_local_btm(
+                esdp, timer, cancel,
+            ));
+        })
+        .unwrap();
+    }
+    arinsal_sched::erts_schedule_misc_aux_work(
+        (timer >> 48) as usize,
+        access::<T>,
+        Box::new((timer, cancel, reply)),
+    );
 }
 
 /// A scheduler started the way `erl_start` starts one: erl_process.c:6090

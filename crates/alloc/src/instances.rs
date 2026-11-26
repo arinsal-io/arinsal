@@ -185,7 +185,7 @@ struct Instance {
 }
 
 /// Number of fixed-size allocation types (`ERTS_ALC_NO_FIXED_SIZES`) the port knows.
-pub const FIX_TYPES: usize = 7;
+pub const FIX_TYPES: usize = 9;
 
 /// Longest free list of one fixed-size type.
 ///
@@ -362,6 +362,8 @@ pub struct ThreadSpecificAllocators {
     #[cfg(test)]
     cpool: Arc<CarrierPool>,
     thread_specific: bool,
+    /// `set_au_allocator`: temp_alloc uses the thread-specific free entry.
+    thread_specific_free: bool,
 }
 
 impl ThreadSpecificAllocators {
@@ -410,6 +412,9 @@ impl ThreadSpecificAllocators {
         allocation_type: &'static str,
     ) -> Self {
         let count = instance_count.max(1);
+        // Port of erl_alloc.c (set_default_temp_alloc_opts, set_au_allocator), OTP-29.1.1.
+        // temp_alloc has positive thr_spec and does not migrate carriers.
+        let thread_specific_free = allocation_type == "temp_alloc";
         let scheduler_instances = if thread_specific {
             crate::typed::configured()
                 .map_or(count - 1, |(schedulers, _)| schedulers)
@@ -437,7 +442,8 @@ impl ThreadSpecificAllocators {
                     options,
                     allocation_type,
                     instance,
-                    pooled.then(|| (Arc::clone(&cpool), Arc::clone(&ddq))),
+                    (pooled && !thread_specific_free)
+                        .then(|| (Arc::clone(&cpool), Arc::clone(&ddq))),
                 );
                 // Port of the `ix != 0 || init->mmbc0` condition in `erts_alcu_start`,
                 // erl_alloc_util.c:6927-6944, OTP-29.1.1. `mmbc0` defaults on in
@@ -479,6 +485,7 @@ impl ThreadSpecificAllocators {
             #[cfg(test)]
             cpool,
             thread_specific,
+            thread_specific_free,
         }
     }
 
@@ -636,26 +643,30 @@ impl ThreadSpecificAllocators {
         Ok((new_handle, new_ptr))
     }
 
-    /// Frees immediately on the current instance or queues the free for its owner.
-    /// Port of erl_alloc_util.c:6216 (erts_alcu_free_thr_pref) delayed-dealloc enqueue, OTP-29.1.1.
+    /// Frees a block. Temporary allocations must be freed on their allocating instance.
+    /// A thread-preferred allocator queues a foreign block for its owner.
     #[inline]
     pub fn free(&self, handle: InstanceAllocation) -> Result<(), AllocError> {
         self.free_at(thread_alloc_ix(), handle)
     }
 
-    /// `erts_free(type, ptr)`: frees the block at `payload`, whose owning instance and size come
-    /// from its carrier and block header, so the caller keeps no handle. `fix_ix` is the type's
+    /// `erts_free(type, ptr)`: frees the block at `payload`, so the caller keeps no handle.
+    /// Temporary allocations must be freed by the allocating thread. `fix_ix` is the type's
     /// index among the fixed-size types, or the not-fixed value of other types; it alone
     /// selects the fix list, so every block of a fixed-size type freed here must have been
     /// allocated with the type's size.
     ///
     /// The block must be a live allocation of this allocator that the caller owns.
-    // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_free_thr_pref,
-    // do_erts_alcu_free), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_alloc.c (set_au_allocator), OTP-29.1.1.
     #[inline]
     pub(crate) fn free_payload(&self, fix_ix: usize, payload: *mut u64) -> Result<(), AllocError> {
         let allocation = Allocation::from_payload(payload, 0);
-        self.free_thr_pref(thread_alloc_ix(), fix_ix, allocation)
+        let ix = thread_alloc_ix();
+        if self.thread_specific_free {
+            self.free_thr_spec(self.instance_for(ix), allocation)
+        } else {
+            self.free_thr_pref(ix, fix_ix, allocation)
+        }
     }
 
     /// [`ThreadSpecificAllocators::free`] for a caller that already knows its thread's allocator
@@ -664,7 +675,19 @@ impl ThreadSpecificAllocators {
     /// `ix` must be the index of the calling thread; a debug build rejects any other value.
     #[inline]
     pub fn free_at(&self, ix: usize, handle: InstanceAllocation) -> Result<(), AllocError> {
-        self.free_thr_pref(ix, NOT_FIX, handle.allocation)
+        if self.thread_specific_free {
+            let instance = self.instance_for(ix);
+            assert_eq!(instance, handle.instance, "temporary allocation owner");
+            self.free_thr_spec(instance, handle.allocation)
+        } else {
+            self.free_thr_pref(ix, NOT_FIX, handle.allocation)
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_alloc_util.c:6194 (erts_alcu_free_thr_spec), OTP-29.1.1.
+    #[inline]
+    fn free_thr_spec(&self, instance: usize, allocation: Allocation) -> Result<(), AllocError> {
+        self.lock_instance(instance).allocator.free(allocation)
     }
 
     /// Frees `allocation` from the thread with allocator index `ix`: the owner frees it at once
@@ -2542,6 +2565,7 @@ mod tests {
             [
                 "alloc_thr_spec",
                 "realloc_allocation",
+                "free_thr_spec",
                 "free_thr_pref",
                 "handle_owner_work",
                 "run_owner_requests",

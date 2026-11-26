@@ -49,149 +49,69 @@ impl ProcessStats {
 /// more (`ERTS_X_REGS_ALLOCATED`).
 pub const MAX_REG: usize = 1024;
 
-/// Initial inline register block. A named constant is copied from read-only data; the array
-/// repeat expression compiles to a `memset_pattern16` library call, since NIL is not zero.
-const NIL_REGS: [Term; 6] = [
-    Term::NIL,
-    Term::NIL,
-    Term::NIL,
-    Term::NIL,
-    Term::NIL,
-    Term::NIL,
-];
+/// `sizeof(p->def_arg_reg)/sizeof(p->def_arg_reg[0])` (erl_process.h:1079).
+pub(crate) const DEF_ARG_REG: usize = 6;
 
-/// The saved argument registers of a switched-out process (`p->arg_reg`, `p->arity`).
-///
-/// The first six live in the process, like `def_arg_reg[6]` (erl_process.h:1079); a longer
-/// file is a separate block, like `arg_reg` when `max_arg_reg` exceeds `sizeof(def_arg_reg)`.
-/// The slice is `arity` registers long. Running code never reaches this file: it uses the
-/// scheduler's `reg` (`esdp->registers->x_reg_array`), which `copy_in_registers` fills from
-/// here at schedule-in and `copy_out_registers` saves back at schedule-out.
-pub struct ArgRegs {
-    /// `p->def_arg_reg`, bound once the process sits in its block.
-    def: *mut Term,
-    /// Local `def_arg_reg` until [`Self::bind_def_arg_reg`] points at the process prefix.
-    def_owner: Option<Box<[Term; 6]>>,
-    extra: Box<[Term]>,
-    len: usize,
-}
-
-impl ArgRegs {
-    /// `len` registers, all `NIL`. Lengths up to 6 do not allocate.
-    pub fn new(len: usize) -> Self {
-        let mut owner = Box::new(NIL_REGS);
-        let def = owner.as_mut_ptr();
-        if len <= 6 {
-            Self {
-                def,
-                def_owner: Some(owner),
-                extra: Box::from([]),
-                len,
-            }
-        } else {
-            Self {
-                def,
-                def_owner: Some(owner),
-                extra: vec![Term::NIL; len].into_boxed_slice(),
-                len,
-            }
-        }
-    }
-
-    /// `p->arg_reg = p->def_arg_reg` on a process that already sits in its table block.
-    // Port of erts/emulator/beam/erl_process.c:12630 (erl_create_process), OTP-29.1.1.
-    pub(crate) fn in_block(def: *mut Term, len: usize) -> Self {
-        debug_assert!(!def.is_null());
-        if len <= 6 {
-            Self {
-                def,
-                def_owner: None,
-                extra: Box::from([]),
-                len,
-            }
-        } else {
-            Self {
-                def,
-                def_owner: None,
-                extra: vec![Term::NIL; len].into_boxed_slice(),
-                len,
-            }
-        }
-    }
-
-    /// Point the inline file at `p->def_arg_reg` in the process block.
-    // Port of erts/emulator/beam/erl_process.c (erl_create_process: `p->arg_reg = p->def_arg_reg`),
-    // OTP-29.1.1.
-    pub(crate) fn bind_def_arg_reg(&mut self, def: *mut Term) {
-        if let Some(owner) = self.def_owner.take() {
-            raw::def_regs_mut(def).copy_from_slice(&*owner);
-        }
-        self.def = def;
-    }
-
-    pub fn empty() -> Self {
-        Self::new(0)
-    }
-
-    /// The saved argument count (`c_p->arity` at the last `copy_out_registers`).
+impl Process {
+    /// `c_p->arg_reg[0..c_p->arity]`: the saved argument registers of a switched-out process.
+    /// Running code never reaches this file: it uses the scheduler's `reg`
+    /// (`esdp->registers->x_reg_array`), which `copy_in_registers` fills from here at
+    /// schedule-in and `copy_out_registers` saves back at schedule-out.
     #[inline]
-    pub fn saved_arity(&self) -> usize {
-        self.len
+    pub fn arg_reg(&self) -> &[Term] {
+        raw::arg_reg(&self.heap.abi)
     }
 
-    /// True while the saved registers fit the inline block, `arg_reg == def_arg_reg`. A file
-    /// that once grew past six keeps its separate block, as `arg_reg` does until the process
-    /// is freed.
+    /// `c_p->arg_reg[0..c_p->arity]`, mutably.
     #[inline]
-    pub fn is_def_arg_reg(&self) -> bool {
-        self.extra.is_empty()
+    pub fn arg_reg_mut(&mut self) -> &mut [Term] {
+        raw::arg_reg_mut(&mut self.heap.abi)
     }
 
-    /// Bytes `erts_process_memory` adds for the saved registers: `arity` words, and only when
-    /// `arg_reg` is not the inline default.
-    // Port of erts/emulator/beam/erl_process_dump.c (`erts_process_memory`), OTP-29.1.1.
+    /// `c_p->arity = arity` with room for `arity` saved registers: the `arity > max_arg_reg`
+    /// growth of `copy_out_registers`, used where erts writes `p->arg_reg[i]` directly
+    /// (erl_create_process, `erts_hibernate`).
+    // Port of erts/emulator/beam/beam_common.c:306-328 (copy_out_registers), OTP-29.1.1.
+    #[inline]
+    pub fn set_arity_arg_reg(&mut self, arity: usize) {
+        let arity = u8::try_from(arity).expect("arity fits c_p->arity");
+        if arity > self.heap.abi.max_arg_reg {
+            raw::arg_reg_grow(&mut self.heap.abi, arity);
+        }
+        self.heap.abi.arity = arity;
+    }
+
+    /// Save the `c_p->arity` live registers of `reg` (the scheduler's `x_reg_array`) into
+    /// `c_p->arg_reg`, growing it past `def_arg_reg` when needed.
+    // Port of erts/emulator/beam/beam_common.c:306-334 (copy_out_registers), OTP-29.1.1.
+    #[inline]
+    pub fn copy_out_registers(&mut self, reg: &[Term]) {
+        let arity = self.heap.abi.arity;
+        if arity > self.heap.abi.max_arg_reg {
+            raw::arg_reg_grow(&mut self.heap.abi, arity);
+        }
+        let arity = usize::from(arity);
+        raw::arg_reg_mut(&mut self.heap.abi).copy_from_slice(&reg[..arity]);
+    }
+
+    /// Load the `c_p->arity` saved registers into `reg`.
+    // Port of erts/emulator/beam/beam_common.c:336-345 (copy_in_registers), OTP-29.1.1.
+    #[inline]
+    pub fn copy_in_registers(&self, reg: &mut [Term]) {
+        let saved = self.arg_reg();
+        reg[..saved.len()].copy_from_slice(saved);
+    }
+
+    /// Bytes `erts_process_memory` adds for the saved registers: `arity` words, only when
+    /// `arg_reg` is not `def_arg_reg`.
+    // Port of erts/emulator/beam/erl_process_dump.c:182-184 (erts_process_memory), OTP-29.1.1.
     #[inline]
     pub fn arg_reg_bytes(&self) -> usize {
-        if self.is_def_arg_reg() {
+        if usize::from(self.heap.abi.max_arg_reg) > DEF_ARG_REG {
+            usize::from(self.heap.abi.arity) * std::mem::size_of::<Term>()
+        } else {
             0
-        } else {
-            self.len * std::mem::size_of::<Term>()
         }
-    }
-
-    /// Schedule-in (`copy_in_registers`): copy the `saved_arity` saved registers into `reg`
-    /// (the scheduler's `x_reg_array`). The saved file stays as it is: running code uses `reg`.
-    // Port of erts/emulator/beam/beam_common.c:336 (copy_in_registers), OTP-29.1.1.
-    pub fn copy_in(&self, reg: &mut [Term]) {
-        let len = self.len;
-        assert!(len <= reg.len(), "saved arity {len} exceeds the X array");
-        let saved: &[Term] = if len <= 6 {
-            &self.def_regs()[..len]
-        } else {
-            &self.extra[..len]
-        };
-        reg[..len].copy_from_slice(saved);
-    }
-
-    /// Schedule-out (`copy_out_registers`): copy the first `arity` registers of `reg` (the
-    /// scheduler's `x_reg_array`) into the saved file, growing it past six like `arg_reg`,
-    /// and record `arity`. A pure copy as erts': a second call with the same `reg` stores the
-    /// same words.
-    // Port of erts/emulator/beam/beam_common.c:306-334 (copy_out_registers), OTP-29.1.1.
-    pub fn copy_out(&mut self, reg: &[Term], arity: usize) {
-        assert!(arity <= reg.len(), "arity {arity} exceeds the X array");
-        if arity <= 6 {
-            // Only the `arity` live registers move; zero live registers is a length store.
-            self.def_regs_mut()[..arity].copy_from_slice(&reg[..arity]);
-        } else {
-            let mut block = std::mem::take(&mut self.extra);
-            if block.len() < arity {
-                block = vec![Term::NIL; arity].into_boxed_slice();
-            }
-            block[..arity].copy_from_slice(&reg[..arity]);
-            self.extra = block;
-        }
-        self.len = arity;
     }
 
     /// `REDS_IN` (`c_p->def_arg_reg[5]`): FCALLS at the start of the running slice. The slot
@@ -201,117 +121,37 @@ impl ArgRegs {
     // (`def_arg_reg[5] = REDS_IN = FCALLS` after copy_in_registers), OTP-29.1.1.
     #[inline]
     pub fn reds_in(&self) -> i32 {
-        self.def_regs()[5].tagged_word() as i32
+        self.heap.abi.def_arg_reg[5].tagged_word() as i32
     }
 
     /// Store `REDS_IN` in `c_p->def_arg_reg[5]` at schedule-in.
     #[inline]
     pub fn set_reds_in(&mut self, reds: i32) {
-        self.def_regs_mut()[5] = raw::reds_in_word(reds);
+        self.heap.abi.def_arg_reg[5] = raw::reds_in_word(reds);
     }
 
-    fn def_regs(&self) -> &[Term; 6] {
-        raw::def_regs(self.def)
-    }
-
-    fn def_regs_mut(&mut self) -> &mut [Term; 6] {
-        raw::def_regs_mut(self.def)
-    }
-
-    /// Make at least `n` saved registers addressable: grow, keeping the registers and
-    /// filling the new ones with `NIL`.
-    #[inline]
-    pub fn ensure_x(&mut self, n: usize) {
-        if n > self.len {
-            self.grow_owned(n);
-        }
-    }
-
-    #[cold]
-    fn grow_owned(&mut self, n: usize) {
-        let len = self.len;
-        if n > 6 {
-            if self.extra.len() < n {
-                let mut grown = vec![Term::NIL; n];
-                let old: &[Term] = if len <= 6 {
-                    &self.def_regs()[..len]
-                } else {
-                    &self.extra[..len]
-                };
-                grown[..len].copy_from_slice(old);
-                self.extra = grown.into_boxed_slice();
-            } else {
-                if len <= 6 {
-                    let saved = self.def_regs()[..len].to_vec();
-                    self.extra[..len].copy_from_slice(&saved);
-                }
-                self.extra[len..n].fill(Term::NIL);
-            }
+    /// Run `f` with a copy of `arg_reg[..live]` as its root array and store the result back:
+    /// erts passes `p->arg_reg` itself to `erts_garbage_collect`, which a Rust `&mut self`
+    /// borrow cannot alias.
+    // Port of erts/emulator/beam/erl_gc.c (garbage_collect with `p->arg_reg`, `p->arity`),
+    // OTP-29.1.1.
+    pub(crate) fn with_arg_reg_roots<R>(
+        &mut self,
+        live: usize,
+        f: impl FnOnce(&mut Self, &mut [Term]) -> R,
+    ) -> R {
+        let mut def = [Term::NIL; DEF_ARG_REG];
+        let mut long;
+        let roots: &mut [Term] = if live <= DEF_ARG_REG {
+            def[..live].copy_from_slice(&self.arg_reg()[..live]);
+            &mut def[..live]
         } else {
-            self.def_regs_mut()[len..n].fill(Term::NIL);
-        }
-        self.len = n;
-    }
-
-    /// Pointer to the extra `arg_reg` block, when the file has grown past six.
-    pub(crate) fn extra_as_mut_ptr(&mut self) -> *mut u64 {
-        self.extra.as_mut_ptr().cast()
-    }
-
-    /// Length of the extra `arg_reg` block.
-    pub(crate) fn extra_len(&self) -> usize {
-        self.extra.len()
-    }
-}
-
-impl From<Vec<Term>> for ArgRegs {
-    fn from(values: Vec<Term>) -> Self {
-        let len = values.len();
-        let mut owner = Box::new(NIL_REGS);
-        if len <= 6 {
-            owner[..len].copy_from_slice(&values);
-        }
-        let def = owner.as_mut_ptr();
-        if len <= 6 {
-            Self {
-                def,
-                def_owner: Some(owner),
-                extra: Box::from([]),
-                len,
-            }
-        } else {
-            Self {
-                def,
-                def_owner: Some(owner),
-                extra: values.into_boxed_slice(),
-                len,
-            }
-        }
-    }
-}
-
-impl std::ops::Deref for ArgRegs {
-    type Target = [Term];
-
-    #[inline]
-    fn deref(&self) -> &[Term] {
-        if self.len <= 6 {
-            &self.def_regs()[..self.len]
-        } else {
-            &self.extra[..self.len]
-        }
-    }
-}
-
-impl std::ops::DerefMut for ArgRegs {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [Term] {
-        let len = self.len;
-        if len <= 6 {
-            &mut self.def_regs_mut()[..len]
-        } else {
-            &mut self.extra[..len]
-        }
+            long = self.arg_reg()[..live].to_vec();
+            &mut long[..]
+        };
+        let result = f(self, roots);
+        self.arg_reg_mut()[..live].copy_from_slice(roots);
+        result
     }
 }
 
@@ -320,9 +160,6 @@ impl std::ops::DerefMut for ArgRegs {
 pub struct Process {
     /// The first member of the process is the fixed native ABI prefix.
     pub heap: ProcessHeap,
-    /// Saved argument registers (`p->arg_reg`): inline for the erts default of six
-    /// (`def_arg_reg`). Only touched at a swap or while the process is switched out.
-    pub x: ArgRegs,
     /// Nullable `p->psd` (`ErtsPSD *`), allocated when a non-null PSD value is first stored.
     // Port of erts/emulator/beam/erl_process.h (`Process.psd`), OTP-29.1.1.
     pub(crate) psd: std::sync::atomic::AtomicPtr<raw::ErtsPSD>,
@@ -1519,23 +1356,11 @@ impl Process {
     // `p->arg_reg = p->def_arg_reg`, `p->sig_qs.last = p->sig_qs.save = &p->sig_qs.first`),
     // OTP-29.1.1.
     pub(crate) fn bind_erts_prefix(&mut self) {
-        let def = self.heap.abi.def_arg_reg.as_mut_ptr();
-        self.x.bind_def_arg_reg(def);
-        self.publish_arg_reg();
+        if usize::from(self.heap.abi.max_arg_reg) <= DEF_ARG_REG {
+            self.heap.abi.arg_reg = self.heap.abi.def_arg_reg.as_mut_ptr().cast();
+        }
         self.inbox.entries.bind(&mut self.heap.abi.sig_qs);
         self.sig_cont.bind(&mut self.heap.abi.sig_qs);
-    }
-
-    /// `p->arg_reg` / `p->max_arg_reg`: `def_arg_reg` until the file grows past six.
-    // Port of erts/emulator/beam/beam_common.c:306-334 (copy_out_registers), OTP-29.1.1.
-    pub(crate) fn publish_arg_reg(&mut self) {
-        if self.x.is_def_arg_reg() {
-            self.heap.abi.arg_reg = self.heap.abi.def_arg_reg.as_mut_ptr().cast();
-            self.heap.abi.max_arg_reg = 6;
-        } else {
-            self.heap.abi.arg_reg = self.x.extra_as_mut_ptr();
-            self.heap.abi.max_arg_reg = u8::try_from(self.x.extra_len()).unwrap_or(u8::MAX);
-        }
     }
 
     /// `p->common.id`, the one copy of the process's own pid: the word native code reads at
@@ -1690,7 +1515,7 @@ impl Process {
     /// saved file.
     #[inline]
     pub(crate) fn saved_arity(&self) -> usize {
-        usize::from(self.heap.abi.arity).min(self.x.len())
+        usize::from(self.heap.abi.arity)
     }
 
     /// Satisfy `need` words in a fresh heap fragment without collecting, keeping the call_memory
@@ -1988,7 +1813,7 @@ impl Process {
 
     /// Construct a process with the erts minimum heap size.
     pub fn new() -> Self {
-        Self::with_registers_and_min_heap(1024, 233)
+        Self::with_min_heap(233)
     }
     pub(crate) fn with_spawn_registers(x_registers: usize) -> Self {
         Self::with_spawn_registers_heap(x_registers, Self::initial_heap(233))
@@ -2013,15 +1838,15 @@ impl Process {
     /// Build a spawned process after its process slot has been allocated.
     #[inline(always)]
     pub(crate) fn spawn_registers_and_heap(x_registers: usize, heap: ProcessHeap) -> Self {
-        let mut process = Self::write_registers_and_heap(x_registers, heap);
+        let mut process = Self::write_heap(heap);
         // Port of erts/emulator/beam/erl_process.c (erl_create_process: c_p->arity = arg
         // count): a collection before the first run must keep the initial arguments alive.
         process.gc_live = x_registers;
-        process.heap.abi.arity = x_registers.min(usize::from(u8::MAX)) as u8;
+        process.set_arity_arg_reg(x_registers);
         process
     }
-    pub(crate) fn with_registers_and_min_heap(x_registers: usize, min_heap: usize) -> Self {
-        Self::with_registers_and_heap(x_registers, Self::initial_heap(min_heap))
+    fn with_min_heap(min_heap: usize) -> Self {
+        Self::write_heap(Self::initial_heap(min_heap))
     }
     /// A heap of `min_heap` words with the boot GC defaults; 64 builds the zero-word heap.
     fn initial_heap(min_heap: usize) -> ProcessHeap {
@@ -2035,11 +1860,8 @@ impl Process {
         heap.set_min_heap_size(min_heap);
         heap
     }
-    fn with_registers_and_heap(x_registers: usize, heap: ProcessHeap) -> Self {
-        Self::write_registers_and_heap(x_registers, heap)
-    }
     #[inline(always)]
-    fn write_registers_and_heap(x_registers: usize, heap: ProcessHeap) -> Self {
+    fn write_heap(heap: ProcessHeap) -> Self {
         #[cfg(feature = "pf-mem-counters")]
         let started = std::time::Instant::now();
         #[cfg(feature = "pf-mem-counters")]
@@ -2049,9 +1871,6 @@ impl Process {
         heap.abi.fcalls = crate::process::CONTEXT_REDS;
         let mut process = Self {
             heap,
-            // erts' x_reg_array always has at least X0..X3 for `found_catch` to install
-            // the exception registers without growing the process on the raise path.
-            x: ArgRegs::new(x_registers.max(4)),
             psd: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             dictionary: None,
             seq_trace_token: None,
@@ -2113,10 +1932,12 @@ impl Process {
     /// [`Process::ensure_objv`] with the no-collection case inline, for the native entry that runs
     /// once per scheduling turn.
     // Port of erts/emulator/beam/erl_gc.h:132-139 (ERTS_IS_GC_DESIRED), OTP-29.1.1: the
-    // entry check only reads the heap cursors unless a collection is wanted.
+    // entry check only reads the heap cursors unless a collection is wanted. The process is not
+    // running generated code yet, so the room left is erl_process.h's HeapWordsLeft (the
+    // S_REDZONE that HEAP_LIMIT keeps).
     #[inline]
     pub(crate) fn ensure_entry(&mut self, words: usize, objv: &mut [Term]) {
-        if self.heap.free_words() >= words + self.heap.check_reserve()
+        if self.heap.free_words() >= words + arinsal_term::S_REDZONE
             && !self.heap.bin_vheap_gc_due()
             && !crate::interp::gc_stress_enabled()
         {
@@ -2149,7 +1970,7 @@ impl Process {
     // `force_reschedule`, and `erts_gc_after_bif_call_lhf` bumps the process by it),
     // OTP-29.1.1. The part of it that is not the process's own work is already in `esdp->virtual_reds`.
     pub(crate) fn charge_gc_stats(&mut self, stats: &arinsal_term::GcStats) {
-        if stats.collections == 0 && self.heap.native_active() {
+        if stats.collections == 0 {
             self.heap.abi.fcalls = 0;
             return;
         }
@@ -2160,7 +1981,7 @@ impl Process {
     ///
     /// Port of erts/emulator/beam/erl_bits.c:1769-1840 (`erts_bs_append_checked`), OTP-29.1.1.
     pub(crate) fn ensure_native_roots(&mut self, words: usize, objv: &mut [Term]) -> bool {
-        let allocation_words = words + self.heap.check_reserve();
+        let allocation_words = words + arinsal_term::S_RESERVED;
         if self.heap.free_words() >= allocation_words
             && !self.heap.bin_vheap_gc_due()
             && !gc_stress_enabled()
@@ -2185,7 +2006,7 @@ impl Process {
     fn ensure_objv_cost(&mut self, words: usize, objv: &mut [Term]) -> u32 {
         let live = objv.len();
         self.gc_live = live;
-        let allocation_words = words + self.heap.check_reserve();
+        let allocation_words = words + arinsal_term::S_RESERVED;
         // Port of erts/emulator/beam/erl_gc.h:132-139 (ERTS_IS_GC_DESIRED), OTP-29.1.1.
         if self.heap.free_words() >= allocation_words
             && !self.heap.bin_vheap_gc_due()
@@ -2426,147 +2247,6 @@ impl ProcFlags {
 }
 
 #[cfg(test)]
-mod arg_regs_tests {
-    use super::ArgRegs;
-    use arinsal_beamasm::SchedulerRegisters;
-    use arinsal_term::Term;
-
-    fn int(n: i64) -> Term {
-        Term::small(n).unwrap()
-    }
-
-    fn registers() -> Box<SchedulerRegisters> {
-        Box::<SchedulerRegisters>::default()
-    }
-
-    fn owned(values: &[i64]) -> ArgRegs {
-        ArgRegs::from(values.iter().map(|&n| int(n)).collect::<Vec<_>>())
-    }
-
-    #[test]
-    fn owned_len_is_the_arity() {
-        let regs = owned(&[1, 2, 3]);
-        assert_eq!(regs.len(), 3);
-        assert_eq!(regs.saved_arity(), 3);
-        let wide = owned(&[1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(wide.len(), 8);
-        assert_eq!(wide[7], int(8));
-    }
-
-    #[test]
-    fn copy_in_copies_exactly_the_saved_registers_and_keeps_the_saved_file() {
-        let mut sched = registers();
-        sched.x_reg_array[0] = int(77);
-        sched.x_reg_array[2] = int(78);
-        sched.x_reg_array[8] = int(79);
-        let regs = owned(&[1, 2, 3, 4, 5, 6, 7, 8]);
-        regs.copy_in(&mut sched.x_reg_array);
-        assert_eq!(sched.x_reg_array[7], int(8));
-        assert_eq!(sched.x_reg_array[0], int(1));
-        assert_eq!(sched.x_reg_array[8], int(79));
-        assert_eq!(regs.len(), 8);
-        sched.x_reg_array[0] = int(5);
-        assert_eq!(regs[0], int(1));
-    }
-
-    #[test]
-    fn copy_out_saves_arity_registers_of_the_array() {
-        let mut sched = registers();
-        let mut regs = owned(&[9]);
-        regs.copy_in(&mut sched.x_reg_array);
-        for i in 0..4 {
-            sched.x_reg_array[i] = int(10 + i as i64);
-        }
-        regs.copy_out(&sched.x_reg_array, 3);
-        assert_eq!(regs.len(), 3);
-        assert_eq!(regs.saved_arity(), 3);
-        assert_eq!(&regs[..], &[int(10), int(11), int(12)]);
-    }
-
-    #[test]
-    fn copy_out_grows_past_the_inline_registers() {
-        let mut sched = registers();
-        let mut regs = owned(&[1]);
-        for i in 0..9 {
-            sched.x_reg_array[i] = int(100 + i as i64);
-        }
-        regs.copy_out(&sched.x_reg_array, 9);
-        assert_eq!(regs.len(), 9);
-        let expect: Vec<Term> = (0..9).map(|i| int(100 + i)).collect();
-        assert_eq!(&regs[..], &expect[..]);
-
-        regs.copy_in(&mut sched.x_reg_array);
-        regs.copy_out(&sched.x_reg_array, 2);
-        assert_eq!(&regs[..], &expect[..2]);
-        regs.copy_out(&sched.x_reg_array, 7);
-        assert_eq!(&regs[..], &expect[..7]);
-    }
-
-    #[test]
-    fn process_memory_counts_the_saved_registers_only_past_the_inline_default() {
-        let sched = registers();
-        let mut regs = owned(&[1, 2, 3]);
-        assert!(regs.is_def_arg_reg());
-        assert_eq!(regs.arg_reg_bytes(), 0);
-        regs.copy_out(&sched.x_reg_array, 6);
-        assert_eq!(regs.arg_reg_bytes(), 0);
-        regs.copy_out(&sched.x_reg_array, 9);
-        assert!(!regs.is_def_arg_reg());
-        assert_eq!(regs.arg_reg_bytes(), 9 * std::mem::size_of::<Term>());
-        regs.copy_out(&sched.x_reg_array, 2);
-        assert!(!regs.is_def_arg_reg());
-        assert_eq!(regs.arg_reg_bytes(), 2 * std::mem::size_of::<Term>());
-    }
-
-    #[test]
-    fn copy_out_is_isolated_from_later_array_changes() {
-        let mut sched = registers();
-        let mut regs = owned(&[]);
-        sched.x_reg_array[0] = int(1);
-        sched.x_reg_array[1] = int(2);
-        regs.copy_out(&sched.x_reg_array, 2);
-        sched.x_reg_array[0] = int(99);
-        assert_eq!(&regs[..], &[int(1), int(2)]);
-    }
-
-    #[test]
-    fn ensure_x_grows_the_saved_file_and_keeps_registers() {
-        let mut regs = owned(&[1, 2]);
-        regs.ensure_x(1);
-        assert_eq!(regs.len(), 2);
-        regs.ensure_x(5);
-        assert_eq!(regs.len(), 5);
-        assert_eq!(&regs[..2], &[int(1), int(2)]);
-        assert_eq!(&regs[2..], &[Term::NIL; 3]);
-        regs.ensure_x(10);
-        assert_eq!(regs.len(), 10);
-        assert_eq!(&regs[..2], &[int(1), int(2)]);
-        assert_eq!(&regs[2..], &[Term::NIL; 8]);
-        regs.ensure_x(12);
-        assert_eq!(regs.len(), 12);
-        assert_eq!(regs[1], int(2));
-        assert_eq!(regs[11], Term::NIL);
-        assert_eq!(regs.saved_arity(), 12);
-    }
-
-    #[test]
-    fn ensure_x_after_a_smaller_save_does_not_resurrect_stale_registers() {
-        let mut sched = registers();
-        let mut regs = owned(&[]);
-        for i in 0..8 {
-            sched.x_reg_array[i] = int(50 + i as i64);
-        }
-        regs.copy_out(&sched.x_reg_array, 8);
-        regs.copy_out(&sched.x_reg_array, 2);
-        regs.ensure_x(4);
-        assert_eq!(&regs[..], &[int(50), int(51), Term::NIL, Term::NIL]);
-        regs.ensure_x(8);
-        assert_eq!(regs.len(), 8);
-        assert_eq!(&regs[2..], &[Term::NIL; 6]);
-    }
-}
-
-#[cfg(test)]
 mod layout_report {
     use super::*;
     use std::mem::size_of;
@@ -2578,7 +2258,6 @@ mod layout_report {
         let process = Process::new();
         eprintln!("Process {}", size_of::<Process>());
         eprintln!("  Process.heap.abi {}", size_of_val(&process.heap.abi));
-        eprintln!("  Process.x {}", size_of_val(&process.x));
         eprintln!("  Process.psd {}", size_of_val(&process.psd));
         eprintln!("  Process.heap {}", size_of_val(&process.heap));
         eprintln!("  Process.dictionary {}", size_of_val(&process.dictionary));
@@ -2682,7 +2361,6 @@ mod layout_report {
             size_of_val(&process.native_arity_set)
         );
         eprintln!("ProcessHeader {}", size_of::<ProcessHeader>());
-        eprintln!("ArgRegs {}", size_of::<ArgRegs>());
         eprintln!("ProcessHeap {}", size_of::<ProcessHeap>());
         eprintln!("Option<ProcDict> {}", size_of::<Option<ProcDict>>());
         eprintln!("ProcessStats {}", size_of::<ProcessStats>());

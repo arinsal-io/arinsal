@@ -4,7 +4,8 @@ use arinsal_term::{Term, VecHeap, from_owned, to_owned};
 
 const SOURCE: &str = r#"
 -module(raise_stacktrace_differential).
--export([explicit/0, explicit_classes/0, reraise_after_bif_trap/0, limited/1, invalid_frame/0,
+-export([explicit/0, explicit_classes/0, explicit_fun_frames/0,
+         reraise_after_bif_trap/0, limited/1, invalid_frame/0,
          error3_none/2, error3_list/2, error3_empty/2, error_none/0]).
 
 explicit() ->
@@ -19,6 +20,17 @@ explicit_classes() ->
     [try erlang:raise(Class, {raised, Class}, [])
      catch C:R:S -> {C, R, S}
      end || Class <- [error, exit, throw]].
+
+explicit_fun_frames() ->
+    Fun = fun lists:reverse/1,
+    Frames = [{Fun, [[value]]}, {Fun, [[other]], [{line, 7}]}],
+    try erlang:raise(error, reason, Frames)
+    catch error:reason:Stack ->
+        [case Frame of
+             {Fun, Args, Location} -> {Args, Location};
+             Other -> Other
+         end || Frame <- Stack]
+    end.
 
 reraise_after_bif_trap() ->
     Bytes = lists:duplicate(400000, $a),
@@ -36,7 +48,14 @@ limited(Depth) ->
     after erlang:system_flag(backtrace_depth, Old)
     end.
 
-invalid_frame() -> erlang:raise(error, reason, [invalid_frame]).
+invalid_frame() ->
+    Fun = fun lists:reverse/1,
+    [erlang:raise(error, reason, Stack) ||
+        Stack <- [[invalid_frame],
+                  [{not_a_fun, []}],
+                  [{Fun, [], not_a_location}],
+                  [{module, function, 0, not_a_location}],
+                  [{module, function, 0, []} | improper_tail]]].
 
 error3_none(_Left, _Right) ->
     try erlang:error(reason, none, [{error_info, #{module => raise_stacktrace_differential}}])
@@ -110,6 +129,7 @@ fn legacy_raise_frames_and_depth_match_otp() {
     for function in [
         "explicit",
         "explicit_classes",
+        "explicit_fun_frames",
         "invalid_frame",
         "error_none",
     ] {

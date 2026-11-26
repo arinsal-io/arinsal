@@ -207,7 +207,7 @@ pub(crate) fn finish_parked_dsend(process: &mut Process, sender: arinsal_sched::
         return;
     }
     // arg_reg[0] is the argument of dsend_continue_trap_export.
-    let context = process.x[0];
+    let context = process.arg_reg()[0];
     let _ = context.with_magic_payload_mut::<TrapContext<crate::dist::DsigSendContext>, _>(|ctx| {
         let ctx = &mut ctx.0;
         crate::dist::dsend_exit(process, ctx, sender);
@@ -246,10 +246,11 @@ mod export_trap_tests {
         // A collection while the process is scheduled out (copy_out_registers, then
         // copy_in_registers at the next schedule-in): the saved X registers are the roots.
         let live = process.gc_live;
-        process.x.copy_out(&reg, live);
+        process.heap.abi.arity = live as u8;
+        process.copy_out_registers(&reg);
         process.collect_arg_reg(live, &mut [], 0);
         reg.fill(Term::NIL);
-        process.x.copy_in(&mut reg);
+        process.copy_in_registers(&mut reg);
 
         let Some(resumed) = take_export_trap(&mut process, &reg) else {
             panic!("the export trap resumes as an export call");

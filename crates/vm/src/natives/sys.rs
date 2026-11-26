@@ -430,7 +430,7 @@ fn check_copy_literal_area_gc_need(process: &mut Process, area: &RetiredArea) ->
     }
     let live = crate::process::switched_out_live(process);
     scanned = scanned.saturating_add(live);
-    if process.x[..live]
+    if process.arg_reg()[..live]
         .iter()
         .copied()
         .any(|term| area.contains(term))
@@ -548,7 +548,6 @@ pub(crate) extern "C" fn term_to_string_2(c_p: *mut ProcessHeader, reg: *mut u64
 fn current_reductions(process: &Process) -> u64 {
     u64::try_from(
         process
-            .x
             .reds_in()
             .saturating_sub(process.heap.abi.fcalls)
             .saturating_sub(i32::try_from(process.sched_virtual_reds()).unwrap_or(i32::MAX)),
@@ -4829,11 +4828,11 @@ fn rewrite_roots(
     let mut copied = 0_u32;
     let mut shared_copy = SharedCopyCache::default();
     let mut frag_index = FragmentIndex::default();
-    let live = live_x.min(process.x.len());
+    let live = live_x.min(process.arg_reg().len());
     for index in 0..live {
-        let term = process.x[index];
+        let term = process.arg_reg()[index];
         let (term, did) = rewrite_root(process, term, areas, &mut shared_copy, &mut frag_index)?;
-        process.x[index] = term;
+        process.arg_reg_mut()[index] = term;
         copied += u32::from(did);
     }
     let depth = process.heap.stack_words();

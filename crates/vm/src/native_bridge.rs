@@ -355,7 +355,6 @@ pub(crate) fn native_prepare(
     {
         registers.tmp_mem[3] = 0;
     }
-    process.heap.set_native_allocation(true);
     Ok(NativeEntry {
         code_address,
         debug,
@@ -367,10 +366,9 @@ pub(crate) fn native_prepare(
 // Port of erts/emulator/beam/jit/x86/process_main.cpp:265-312 (schedule_next after
 // erts_schedule: copy_in_registers, REDS_IN, `jmp c_p->i`), OTP-29.1.1.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn native_schedule_in(process: &mut Process, registers: &mut SchedulerRegisters) {
+pub(crate) fn native_schedule_in(registers: &mut SchedulerRegisters) {
     registers.extra_tmp[1] = 0;
     registers.entry_return = 0;
-    process.heap.set_native_allocation(true);
 }
 
 /// Enter native code at the prepared `c_p->i`; returns when the native code leaves to the
@@ -506,7 +504,6 @@ fn native_prepare_entry(
     {
         registers.tmp_mem[3] = 0;
     }
-    process.heap.set_native_allocation(true);
     // The scheduler set `esdp->current_process` when it scheduled the process in
     // (Executor::run), so the NIF services native code calls already see this process.
     Ok(NativeEntry {
@@ -542,7 +539,6 @@ pub(crate) fn native_exit(
         code_address,
         debug,
     } = entry;
-    process.heap.set_native_allocation(false);
     let return_trace = debug & crate::debug_env::slice::RETURN_TRACE != 0;
     let exception_trace = debug & crate::debug_env::slice::EXCEPTION_TRACE != 0;
     if exception_trace {

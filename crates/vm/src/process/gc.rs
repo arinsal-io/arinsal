@@ -30,7 +30,9 @@ pub(super) fn collect_on_schedule_in(process: &mut Process) -> bool {
     let live = switched_out_live(process);
     let stats = process.collect_arg_reg(live, &mut [], 0);
     crate::natives::sys::after_collection(process, stats.collections, stats.words_reclaimed);
-    process.charge_gc_stats(&stats);
+    // erl_process.c:10415 (`reds -= erts_garbage_collect_nobump(...)`): the cost, clamped to
+    // the reductions left.
+    process.bump_gc_reds(stats.reductions);
     // `calls += cost; reds -= cost; if (reds <= 0) goto sched_out_proc;` and
     // `if (p->flags & (F_DIRTY_MAJOR_GC|F_DIRTY_MINOR_GC)) goto sched_out_proc;`: a delayed
     // collection leaves at once, before the process runs an instruction on this scheduler.
@@ -143,7 +145,7 @@ impl Process {
             self.gc_deferred = true;
             return;
         }
-        let live = live.min(self.x.len());
+        let live = live.min(self.arg_reg().len());
         let gc = self.collect_arg_reg(live, &mut [], 0);
         crate::natives::sys::after_collection(self, gc.collections, gc.words_reclaimed);
     }
@@ -182,15 +184,14 @@ impl Process {
         extra: &mut [Term],
         min_free: usize,
     ) -> arinsal_term::GcStats {
-        let mut x = self.take_arg_reg();
-        let collected = self.collect_heap_roots_objv(
-            arinsal_term::raw::INVALID_HFRAG_PTR,
-            &mut x[..live_x],
-            extra,
-            min_free,
-        );
-        self.x = x;
-        collected
+        self.with_arg_reg_roots(live_x, |process, roots| {
+            process.collect_heap_roots_objv(
+                arinsal_term::raw::INVALID_HFRAG_PTR,
+                roots,
+                extra,
+                min_free,
+            )
+        })
     }
 
     /// `erts_garbage_collect(p, need, objv, nobj)` with the root array the caller holds.
@@ -207,23 +208,18 @@ impl Process {
         self.collect_roots(live_hf_end, objv, extra, min_free, false)
     }
 
-    /// The saved `c_p->arg_reg`, taken out while a collection roots it.
-    pub(crate) fn take_arg_reg(&mut self) -> crate::proc_create::ArgRegs {
-        std::mem::replace(&mut self.x, crate::proc_create::ArgRegs::empty())
-    }
-
     /// Shrink the heap to the live data of `x[..live_x]` and the mailbox.
     // Port of erts/emulator/beam/erl_gc.c:1004 (garbage_collect_hibernate), OTP-29.1.1.
     pub(crate) fn garbage_collect_hibernate(&mut self, live_x: usize) -> arinsal_term::GcStats {
-        let mut x = self.take_arg_reg();
-        let stats = self.collect_roots(
-            arinsal_term::raw::INVALID_HFRAG_PTR,
-            &mut x[..live_x],
-            &mut [],
-            0,
-            true,
-        );
-        self.x = x;
+        let stats = self.with_arg_reg_roots(live_x, |process, roots| {
+            process.collect_roots(
+                arinsal_term::raw::INVALID_HFRAG_PTR,
+                roots,
+                &mut [],
+                0,
+                true,
+            )
+        });
         self.set_hibernated(true);
         stats
     }

@@ -64,7 +64,7 @@ pub use self::spawn_eval::EntryProcess;
 // OTP-29.1.1.
 pub const PROCESS_STATE_OFFSET: usize = arinsal_sched::process_state_offset::<crate::Process>();
 /// Offset of `c_p->def_arg_reg[5]` from `c_p`: the slot process_main keeps `REDS_IN` in
-/// ([`crate::proc_create::ArgRegs::reds_in`]).
+/// ([`crate::Process::reds_in`]).
 // Port of erts/emulator/beam/erl_process.h (`Eterm def_arg_reg[6]` in `struct process`),
 // OTP-29.1.1.
 pub const PROCESS_DEF_ARG_REG5_OFFSET: usize = arinsal_term::ProcessHeap::DEF_ARG_REG5_OFFSET;

@@ -832,7 +832,7 @@ fn peek_xreg(
     let runtime = process.runtime.ok_or_else(badarg)?;
     let Some(value) = runtime.inspect_suspended(pid, |target, _| {
         (register < crate::process::switched_out_live(target))
-            .then(|| target.x[register])
+            .then(|| target.arg_reg()[register])
             .map(|term| limit_term(term, max_size))
     }) else {
         return Ok(Term::atom(arinsal_term::atoms::RUNNING));

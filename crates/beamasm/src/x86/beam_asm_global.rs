@@ -1273,50 +1273,34 @@ mod tests {
     }
 
     /// The schedule-out half of erts' `process_main` text, from `do_schedule_local` to the
-    /// `copy_out_registers` call and the restore of reds_used that follows. erts'
-    /// `do_schedule_local` computes reds_used and jumps to `schedule_next`; the port jumps to
-    /// the `not_exiting` tail instead (see `x86::process_main`). `fill` is the byte the
-    /// displacements to code elsewhere are written with.
+    /// `schedule_next` label after the `copy_out_registers` call and the restore of reds_used.
+    /// `fill` is the byte the displacements to code elsewhere are written with.
     fn schedule_out_text(dump: &str, fill: u8) -> Vec<String> {
         let main = fragment_lines(dump, "process_main");
         let from = |text: &str| main.iter().position(|l| *l == text).unwrap();
         let at = |i: usize| crate::x86::jdump::erts_to_arinsal(main[i]);
-        // L215 (context_switch_local) up to `short jmp L217` after `Process exiting`.
-        let local = from("movzx edi, byte ptr [rdx-8]") - 1;
-        let exiting = from("mov qword ptr [r13+464], 0");
-        let do_schedule_local = main[exiting + 1].strip_prefix("short jmp ").unwrap();
-        let not_exiting = main[local..]
-            .iter()
-            .find_map(|l| l.strip_prefix("short jz "))
+        // do_schedule_local: the label, reds_used and `jmp schedule_next`, right before
+        // context_switch_local.
+        let context_switch_local = from("movzx edi, byte ptr [rdx-8]") - 1;
+        let do_schedule_local = context_switch_local - 4;
+        assert!(main[do_schedule_local].ends_with(':'));
+        let call = (context_switch_local..main.len())
+            .find(|&i| main[i].starts_with("call "))
             .unwrap();
+        let schedule_next = call + 2;
+        assert!(main[schedule_next].ends_with(':'));
         let fill_disp = if fill == 0 { "rip+0" } else { "rip-1" };
-        let mut text = vec![
-            format!("{do_schedule_local}:"),
-            format!("{{disp32}} jmp {not_exiting}"),
-        ];
-        for i in local..=exiting + 1 {
-            let line = at(i);
-            text.push(match line.as_str() {
+        (do_schedule_local..=schedule_next)
+            .map(|i| match at(i).as_str() {
                 "lea rdi, qword ptr [global::process_exit]" => format!("lea rdi, [{fill_disp}]"),
-                _ => line,
-            });
-        }
-        // The not_exiting tail: reds_used, copy_out_registers, the restore of reds_used.
-        let tail = exiting + 3;
-        assert_eq!(main[tail - 1], format!("{not_exiting}:"));
-        let call = tail + 5;
-        assert!(main[call].starts_with("call "), "{}", main[call]);
-        text.push(format!("{not_exiting}:"));
-        text.extend(
-            main[tail..call]
-                .iter()
-                .map(|l| crate::x86::jdump::erts_to_arinsal(l)),
-        );
-        text.push(format!(
-            ".byte 0x40, 0xe8, {fill:#04x}, {fill:#04x}, {fill:#04x}, {fill:#04x}"
-        ));
-        text.push(at(call + 1));
-        text
+                // A forward `jmp` to a label not yet bound is the near form in AsmJit.
+                line if i == context_switch_local - 1 => format!("{{disp32}} {line}"),
+                _ if i == call => {
+                    format!(".byte 0x40, 0xe8, {fill:#04x}, {fill:#04x}, {fill:#04x}, {fill:#04x}")
+                }
+                line => line.to_owned(),
+            })
+            .collect()
     }
 
     /// Finds `zeros` in `code` where the bytes `zeros` and `ones` agree on (the others are

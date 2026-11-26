@@ -283,3 +283,107 @@ fn flag_family_rejections_match_erl() {
         }
     }
 }
+
+/// `+S`/`+SP` diagnostics: the same exit status and stderr bytes as `erl`.
+#[test]
+fn scheduler_count_rejections_match_erl() {
+    if !erl_available() {
+        eprintln!("skipping scheduler_count_rejections_match_erl: erl is unavailable");
+        return;
+    }
+    let env = setup_env();
+    let cases: &[&[&str]] = &[
+        &["+S", "1025"],
+        &["+S", "1025:2"],
+        &["+S1025"],
+        &["+S", "2000000000"],
+        &["+S", "-100000"],
+        &["+S", "foo"],
+        &["+S", ""],
+        &["+Sx", "4"],
+        &["+S", "4:5"],
+        &["+S", "4:0"],
+        &["+S", ":1025"],
+        &["+S", "1025", "+S", "4"],
+        &["+S"],
+        &["+SP", "100000"],
+        &["+S", "1024", "+SP", "200"],
+        &["+S", "4:2", "+SP", "50:300"],
+        &["+SP", "foo"],
+        &["+SP", "-1"],
+        &["+SP", ":-1"],
+        &["+SP"],
+    ];
+    for args in cases {
+        let mut owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let mut argv = vec!["erl".to_owned()];
+        argv.extend(owned.iter().cloned());
+        let mut command = reference_erl();
+        // erlexec takes the argument after a bare `+S`, so a bare one stays last.
+        if owned.len() > 1 {
+            owned.extend(["-noshell", "-eval", "halt()."].map(str::to_owned));
+        }
+        command.args(&owned);
+        apply_env(&mut command, &env);
+        let erl = command.output().unwrap();
+        let (status, text) = parse(&argv, &env)
+            .expect_err(&format!("{args:?}: accepted"))
+            .exit_report();
+        assert_eq!(erl.status.code(), Some(status), "{args:?}");
+        similar_asserts::assert_eq!(String::from_utf8_lossy(&erl.stderr), text, "{args:?}");
+    }
+}
+
+/// Accepted `+S`/`+SP`: the parsed counts are the ones `erl` runs with.
+#[test]
+fn scheduler_counts_match_erl() {
+    if !erl_available() {
+        eprintln!("skipping scheduler_counts_match_erl: erl is unavailable");
+        return;
+    }
+    let env = setup_env();
+    let cases: &[&[&str]] = &[
+        &["+S", "1024"],
+        &["+S", "0"],
+        &["+S", "0:0"],
+        &["+S", ":0"],
+        &["+S", "4:3x"],
+        &["+S", "4x"],
+        &["+S:4"],
+        &["+S4:2"],
+        &["+S", "-1:-2"],
+        &["+S", "2", "+S", "4"],
+        &["+S", "8", "+SP", "50"],
+        &["+SP", "50", "+S", "8"],
+        &["+SP", "50:50"],
+        &["+SP50:50"],
+        &["+SP", "0"],
+        &["+SP", ":50"],
+        &["+SP", "150"],
+    ];
+    for args in cases {
+        let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let mut argv = vec!["erl".to_owned()];
+        argv.extend(owned.iter().cloned());
+        let mut command = reference_erl();
+        command.args(&owned).args([
+            "-noshell",
+            "-eval",
+            "io:format(\"~b:~b\",[erlang:system_info(schedulers),\
+             erlang:system_info(schedulers_online)]),halt().",
+        ]);
+        apply_env(&mut command, &env);
+        let erl = command.output().unwrap();
+        assert!(erl.status.success(), "{args:?}");
+        let count = parse(&argv, &env)
+            .unwrap_or_else(|error| panic!("{args:?}: {error}"))
+            .emulator
+            .schedulers
+            .expect("+S given");
+        assert_eq!(
+            format!("{}:{}", count.total, count.online.expect("resolved online")),
+            String::from_utf8_lossy(&erl.stdout),
+            "{args:?}"
+        );
+    }
+}

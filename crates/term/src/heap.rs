@@ -2006,7 +2006,6 @@ pub struct ProcessHeap {
     /// run; [`NO_ALLOC_IX`] otherwise, when allocations read it from thread-local storage.
     pub(crate) alloc_ix: u16,
     pub(crate) bin_vheap: u64,
-    pub(crate) native_allocation: bool,
     /// Words at the top of the stack that erts does not have while a BIF body runs: the native
     /// continuation the executor pushed before it ran a native BIF. HAlloc and the post-BIF
     /// collection test see `E` above them.
@@ -2361,7 +2360,6 @@ impl ProcessHeap {
             minor_since_major: 0,
             alloc_ix: NO_ALLOC_IX,
             bin_vheap: 0,
-            native_allocation: false,
             bif_hidden_words: 0,
             detached: false,
             abandoned_heap: WordBlock::default(),
@@ -2894,24 +2892,6 @@ impl ProcessHeap {
             return ptr;
         }
         self.heap_fragment_with_extra(words, extra)
-    }
-    /// Whether generated code is running on this heap (set by the native bridge).
-    pub fn native_active(&self) -> bool {
-        self.native_allocation
-    }
-    /// Words a collection check must leave free for an allocation: the redzone and the CP while
-    /// generated code runs (the JIT's `need + S_RESERVED`), the redzone `HEAP_LIMIT` keeps
-    /// otherwise (`HeapWordsLeft`).
-    pub fn check_reserve(&self) -> usize {
-        if self.native_allocation {
-            crate::S_RESERVED
-        } else {
-            crate::S_REDZONE
-        }
-    }
-    /// Record whether generated Erlang code is active on this heap.
-    pub fn set_native_allocation(&mut self, active: bool) {
-        self.native_allocation = active;
     }
     /// Return the current heap top and stack boundary for a VM-local bump cursor.
     /// The pointers remain valid until this heap collects or grows.
