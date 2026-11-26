@@ -206,6 +206,8 @@ fn list_term(ptr: *mut u64) -> Term {
 
 /// Validate and store the explicit trace used by `raise/3` in one HAlloc block.
 // Port of erts/emulator/beam/bif.c:1549-1696 (`raise_3`), OTP-29.1.1.
+// This is the raw heap-writing part of the BIF body and runs in its call frame.
+#[inline(always)]
 pub(crate) fn raise_3_store(heap: &mut ProcessHeap, reason: u64, stacktrace: Term) -> Option<Term> {
     use arinsal_term::raw::{Cons, Tuple};
 
@@ -218,10 +220,7 @@ pub(crate) fn raise_3_store(heap: &mut ProcessHeap, reason: u64, stacktrace: Ter
         };
         let location = match tuple.arity() {
             2 => {
-                if tuple
-                    .get(0)
-                    .is_some_and(|term| term.classify() == arinsal_term::TermKind::Fun)
-                {
+                if tuple.get(0)?.fun_arity().is_some() {
                     must_copy = true;
                     Term::NIL
                 } else {
@@ -230,7 +229,7 @@ pub(crate) fn raise_3_store(heap: &mut ProcessHeap, reason: u64, stacktrace: Ter
             }
             3 => {
                 let first = tuple.get(0)?;
-                if first.classify() == arinsal_term::TermKind::Fun {
+                if first.fun_arity().is_some() {
                     tuple.get(2)?
                 } else if first.as_atom().is_some()
                     && tuple.get(1).and_then(Term::as_atom).is_some()
@@ -251,10 +250,7 @@ pub(crate) fn raise_3_store(heap: &mut ProcessHeap, reason: u64, stacktrace: Ter
             }
             _ => return None,
         };
-        if !matches!(
-            location.classify(),
-            arinsal_term::TermKind::List | arinsal_term::TermKind::Nil
-        ) {
+        if Cons::try_from(location).is_err() && location != Term::NIL {
             return None;
         }
         list = cons.tail();

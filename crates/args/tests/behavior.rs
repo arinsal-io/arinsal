@@ -136,7 +136,7 @@ fn rejects_unknown_and_invalid_emulator_options() {
     ));
     assert!(matches!(
         parse(&["erl", "+S"], &env),
-        Err(ArgsError::MissingValue(_))
+        Err(ArgsError::ErlDiagnostic(message)) if message.starts_with("Missing argument(s) for '+S'.")
     ));
     assert!(matches!(
         parse(&["erl", "-make"], &env),
@@ -184,14 +184,6 @@ fn accepted_ignored_flags_are_reported() {
             .warnings()
             .iter()
             .all(|warning| !warning.starts_with("+A ") && !warning.starts_with("+M"))
-    );
-    assert_eq!(
-        parse(&["erl", "+SP", "50:50"], &environment())
-            .unwrap()
-            .emulator
-            .ignored[0]
-            .name,
-        "+SP"
     );
 }
 

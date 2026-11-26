@@ -4,9 +4,9 @@
 //! erts/emulator/beam/beam_common.c (`build_stacktrace`) and
 //! erts/emulator/beam/erl_bif_info.c (`erts_build_stacktrace`), OTP-29.1.1.
 
-use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
-use std::marker::PhantomData;
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use std::mem::{MaybeUninit, align_of, size_of};
+use std::ptr::NonNull;
 
 use crate::beam_ranges::{FunctionInfo, erts_lookup_function_info};
 
@@ -41,30 +41,35 @@ impl BorrowedWords {
 
 /// `erts_alloc(ERTS_ALC_T_TMP, cap * sizeof(T))`, freed on drop.
 pub(crate) struct TmpBuf<T> {
-    block: AllocBlock,
+    base: NonNull<T>,
     cap: usize,
-    _marker: PhantomData<T>,
 }
 
 impl<T> TmpBuf<T> {
     pub(crate) fn with_capacity(cap: usize) -> Self {
         debug_assert!(align_of::<T>() <= align_of::<u64>());
-        let bytes = cap.saturating_mul(size_of::<T>());
-        let words = bytes.div_ceil(size_of::<u64>());
+        let bytes = cap * size_of::<T>();
+        let base = erts_alloc_fnf(ErtsAlcType::TMP, bytes)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::TMP, bytes));
         Self {
-            block: AllocBlock::new(ErtsAlcType::TMP, words).expect("erts_alloc ERTS_ALC_T_TMP"),
+            base: base.cast(),
             cap,
-            _marker: PhantomData,
         }
     }
 
     fn ptr(&self) -> *mut T {
-        self.block.as_ptr() as *mut T
+        self.base.as_ptr()
     }
 
     /// Base of the raw TMP allocation, including capacity that has not been initialized as `T`.
     pub(crate) fn as_mut_ptr(&mut self) -> *mut T {
         self.ptr()
+    }
+}
+
+impl<T> Drop for TmpBuf<T> {
+    fn drop(&mut self) {
+        erts_free(ErtsAlcType::TMP, self.base.cast());
     }
 }
 

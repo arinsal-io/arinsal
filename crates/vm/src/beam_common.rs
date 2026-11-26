@@ -11,7 +11,7 @@ use arinsal_term::{Term, TermBuilder, exc};
 /// the slice runs on.
 // Port of erts/emulator/beam/beam_common.c:336 (copy_in_registers), OTP-29.1.1.
 pub(crate) fn copy_in_registers(c_p: &Process, reg: &mut [Term]) {
-    c_p.x.copy_in(reg);
+    c_p.copy_in_registers(reg);
 }
 
 /// `erts_proc_sched_data(c_p)->registers->x_reg_array`: the X register array of the scheduler
@@ -34,9 +34,7 @@ pub(crate) fn erts_proc_sched_x_reg_array<'a>(c_p: &Process) -> &'a mut [Term] {
 /// process (`arg_reg`, growing it past `def_arg_reg` when needed) and give the array back.
 // Port of erts/emulator/beam/beam_common.c:306 (copy_out_registers), OTP-29.1.1.
 pub(crate) fn copy_out_registers(c_p: &mut Process, reg: &[Term]) {
-    let arity = usize::from(c_p.heap.abi.arity);
-    c_p.x.copy_out(reg, arity);
-    c_p.publish_arg_reg();
+    c_p.copy_out_registers(reg);
 }
 
 /// Copy live X registers into `arg_reg`, fetch, maybe hibernate-GC, maybe clear ACTIVE, set
@@ -45,8 +43,7 @@ pub(crate) fn copy_out_registers(c_p: &mut Process, reg: &[Term]) {
 pub(crate) fn erts_hibernate(c_p: &mut Process, regs: &mut [Term], arity: usize) {
     c_p.heap.abi.arity = arity as u8;
     c_p.gc_live = arity;
-    c_p.x.copy_out(regs, arity);
-    c_p.publish_arg_reg();
+    c_p.copy_out_registers(regs);
 
     // `erts_proc_lock(MSGQ|STATUS)`; `if (!erts_proc_sig_fetch(c_p))` collect and maybe
     // clear `ERTS_PSFLG_ACTIVE`. Fetch returns `sig_qs.mq_len`.
@@ -60,15 +57,6 @@ pub(crate) fn erts_hibernate(c_p: &mut Process, regs: &mut [Term], arity: usize)
         }
     }
 
-    // Arinsal `do_schedule` still `copy_out_registers` (erts jumps to `schedule_next`
-    // without it). Write the GC'd `arg_reg` back so that extra copy_out keeps the hibernate
-    // heap. Harmless once process_main matches erts (x86_slice_out).
-    let live = usize::from(c_p.heap.abi.arity)
-        .min(c_p.x.len())
-        .min(regs.len());
-    if live > 0 {
-        regs[..live].copy_from_slice(&c_p.x[..live]);
-    }
     c_p.set_hibernate_sched(true);
 }
 

@@ -31,9 +31,9 @@ fn run(
     })
     .unwrap();
     let module = asm.finalize().unwrap();
-    let saved = process.x.saved_arity();
+    let saved = process.heap.abi.arity;
     // copy_in_registers / copy_out_registers around the slice, as process_main does.
-    process.x.copy_in(&mut registers.x_reg_array);
+    process.copy_in_registers(&mut registers.x_reg_array);
     // SAFETY: The code follows the BeamAsm ABI and the process plus register
     // storage remain exclusively borrowed for this synchronous native call.
     let result = unsafe {
@@ -43,7 +43,8 @@ fn run(
             module.entries[&1].cast(),
         )
     };
-    process.x.copy_out(&registers.x_reg_array, saved);
+    process.heap.abi.arity = saved;
+    process.copy_out_registers(&registers.x_reg_array);
     result
 }
 
@@ -130,8 +131,9 @@ fn arith_overflow_makes_bignum() {
     let mut process = Process::new();
     let lhs = make_big(&mut process.heap, (1_i128 << 59) - 1);
     let rhs = Term::small(1).unwrap();
-    process.x[0] = lhs;
-    process.x[1] = rhs;
+    process.set_arity_arg_reg(2);
+    process.arg_reg_mut()[0] = lhs;
+    process.arg_reg_mut()[1] = rhs;
     let mut registers = SchedulerRegisters::default();
     registers.x_reg_array[0] = arinsal_beamasm::rt::fixture_term(bits(lhs));
     registers.x_reg_array[1] = arinsal_beamasm::rt::fixture_term(bits(rhs));
@@ -159,8 +161,9 @@ fn guard_badarith_branches_to_the_fail_label() {
     let mut process = Process::new();
     let lhs = Term::atom(arinsal_term::atoms::TRUE);
     let rhs = Term::small(1).unwrap();
-    process.x[0] = lhs;
-    process.x[1] = rhs;
+    process.set_arity_arg_reg(2);
+    process.arg_reg_mut()[0] = lhs;
+    process.arg_reg_mut()[1] = rhs;
     let mut registers = SchedulerRegisters::default();
     registers.x_reg_array[0] = arinsal_beamasm::rt::fixture_term(bits(lhs));
     registers.x_reg_array[1] = arinsal_beamasm::rt::fixture_term(bits(rhs));

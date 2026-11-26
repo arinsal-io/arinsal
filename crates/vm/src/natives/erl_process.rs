@@ -605,9 +605,10 @@ fn create_child(
             arinsal_term::copy_struct_litopt(args, &mut heap, arg_size.get(), &literals)
                 .map_err(|error| VmError::Unsupported(format!("spawn arguments: {error:?}")))?
         };
-        child.x[0] = module;
-        child.x[1] = function;
-        child.x[2] = copied_args;
+        let arg_reg = child.arg_reg_mut();
+        arg_reg[0] = module;
+        arg_reg[1] = function;
+        arg_reg[2] = copied_args;
         // Port of erts/emulator/beam/erl_process.c:12616 (erl_create_process: `p->i =
         // beam_run_process; p->arity = 3`), OTP-29.1.1: the stub applies X0..X2.
         child.erl_create_process_stack()?;

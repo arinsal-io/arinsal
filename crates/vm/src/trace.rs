@@ -3413,12 +3413,7 @@ pub(crate) fn push_native_trace_frame(
     // Port of erts/emulator/beam/beam_bp.c:1206-1219 (erts_generic_breakpoint), OTP-29.1.1:
     // collect with the function's arguments as roots when the trace frames do not fit.
     let heap_words = frame_words + tracer_words;
-    let needed = heap_words
-        + if process.heap.native_active() {
-            arinsal_term::S_RESERVED
-        } else {
-            0
-        };
+    let needed = heap_words + arinsal_term::S_RESERVED;
     if !process.heap.gc_enabled() && process.heap.free_words() < needed {
         // Port of erts/emulator/beam/erl_gc.c:780-783 (garbage_collect with F_DISABLE_GC):
         // the need is satisfied in a fresh heap fragment and the collection is left for later.

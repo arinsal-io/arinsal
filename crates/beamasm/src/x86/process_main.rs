@@ -39,7 +39,6 @@ impl BeamGlobalAssembler {
         let context_switch_simplified_local = self.asm.new_label();
         let do_schedule_local = self.asm.new_label();
         let schedule_next = self.asm.new_label();
-        let copy_out = self.asm.new_label();
         let process_exit = self.label(GlobalLabels::ProcessExit);
         let dispatch_nif = self.label(GlobalLabels::DispatchNif);
         let dispatch_bif = self.label(GlobalLabels::DispatchBif);
@@ -70,11 +69,12 @@ impl BeamGlobalAssembler {
         a.jmp(schedule_next)?;
 
         a.bind(do_schedule_local)?;
-        // Deviation: erts computes reds_used and jumps to schedule_next without
-        // copy_out_registers (every do_schedule site left `c_p->arity` = 0). Arinsal's
-        // copy_out_registers also ends the X file's attachment to `esdp->registers`
-        // (`XRegs::copy_out`), which copy_in_registers asserts at the next schedule-in.
-        a.jmp(copy_out)?;
+        {
+            // Figure out reds_used. def_arg_reg[5] = REDS_IN.
+            a.emit(|e| e.mov_rm(ARG3, def_arg_reg5))?;
+            a.emit(|e| e.sub_rr(ARG3D, FCALLS))?;
+            a.jmp(schedule_next)?;
+        }
 
         a.bind(context_switch_local)?;
         // Context switch, unknown arity/MFA.
@@ -113,9 +113,6 @@ impl BeamGlobalAssembler {
             a.bind(not_exiting)?;
         }
 
-        // The tail of context_switch_simplified; also where do_schedule continues (see the
-        // deviation there).
-        a.bind(copy_out)?;
         {
             // Figure out reds_used. def_arg_reg[5] = REDS_IN.
             a.emit(|e| e.mov_rm(ARG3, def_arg_reg5))?;

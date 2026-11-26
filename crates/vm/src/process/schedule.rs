@@ -157,7 +157,7 @@ impl Task for Process {
             // (beam_common.c:179-300) never does: its DIRTY_RUNNING_SYS task runs on the
             // switched-out process, whose saved `arg_reg` includes `def_arg_reg[5]`.
             if ctx.scheduler_type() == arinsal_sched::SchedulerType::Normal {
-                process.x.set_reds_in(process.heap.abi.fcalls);
+                process.set_reds_in(process.heap.abi.fcalls);
             }
             // Port of erts/emulator/beam/beam_common.c (erts_dirty_process_main: `start_time`),
             // OTP-29.1.1: a dirty CPU scheduler charges the time from picking the process up.
@@ -242,6 +242,12 @@ impl Task for Process {
 
     fn scheduler_profile_event(scheduler_id: u32, active: bool, active_schedulers: u32) {
         crate::natives::misc::profile_scheduler_event(scheduler_id, active, active_schedulers)
+    }
+
+    // Port of erts/emulator/beam/register.c (erts_whereis_name_to_id with a NULL c_p),
+    // OTP-29.1.1.
+    fn erts_whereis_name_to_id(name: arinsal_term::Atom) -> Option<arinsal_sched::Pid> {
+        crate::erl_init::erts_runtime()?.reg.whereis_proc(name)
     }
 
     fn erts_check_async_ready(sched_id: usize) -> bool {
@@ -442,20 +448,6 @@ impl Process {
             .expect("erts_proc_sched_data: called on a scheduler thread")
     }
 
-    /// The x86 generated process_main's `do_schedule` of the slice the process ran natively,
-    /// before it calls erts_schedule. The generated code stored `c_p->i`, `c_p->arity` and
-    /// `c_p->fcalls`; the outcome erts_schedule's schedule-out reads is in `p->state` (a wait
-    /// cleared ACTIVE, dirty work set DIRTY_*_PROC, a terminated process is FREE or keeps
-    /// `p->u.terminate`). Only the heap's generated-code mark ends here.
-    // Port of erts/emulator/beam/jit/x86/process_main.cpp (context_switch /
-    // context_switch_simplified / do_schedule store `c_p->i`, `c_p->arity`, `c_p->fcalls`,
-    // then `calls = REDS_IN - FCALLS`, `erts_schedule(NULL, c_p, calls)`), OTP-29.1.1.
-    #[cfg(target_arch = "x86_64")]
-    #[inline(always)]
-    pub(crate) fn do_schedule(&mut self) {
-        self.heap.set_native_allocation(false);
-    }
-
     /// `erts_proc_sched_data(c_p)->virtual_reds += reds`.
     // Port of erts/emulator/beam/bif.h:85-112 (ERTS_VBUMP_*), OTP-29.1.1.
     #[inline]
@@ -574,7 +566,7 @@ impl Process {
         let virtual_reds = ctx.esdp().virtual_reds();
         match ctx.scheduler_type() {
             arinsal_sched::SchedulerType::Normal => {
-                u32::try_from(self.x.reds_in().saturating_sub(self.heap.abi.fcalls)).unwrap_or(0)
+                u32::try_from(self.reds_in().saturating_sub(self.heap.abi.fcalls)).unwrap_or(0)
             }
             arinsal_sched::SchedulerType::DirtyIo => virtual_reds.saturating_add(1),
             arinsal_sched::SchedulerType::DirtyCpu => {

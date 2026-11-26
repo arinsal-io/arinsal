@@ -149,6 +149,11 @@ timers() ->
                        erlang:cancel_timer(R, [{async, true}]), msg(1000)}
                   end)()},
         {unknown_ref, erlang:cancel_timer(make_ref()), erlang:read_timer(make_ref())},
+        {foreign_ref, begin
+             F = binary_to_term(<<131,90,0,3,119,3,"a@b",0,0,0,1,0,0,0,1,0,0,0,2,0,0,0,3>>),
+             {erlang:cancel_timer(F, [{info, false}]), erlang:cancel_timer(F),
+              erlang:read_timer(F)}
+         end},
         {other_scheduler, (fun() ->
                               Parent = self(),
                               P = spawn_opt(fun() ->

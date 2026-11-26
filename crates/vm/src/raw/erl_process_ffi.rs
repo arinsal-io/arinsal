@@ -28,11 +28,8 @@ pub extern "C" fn erts_schedule(
     // `c_p->arity` and `c_p->fcalls`; the outcome of the slice is in `p->state`.
     // `esdp = p->scheduler_data` (erl_process.c:9630-9640), read before the process
     // reference ends: erts_schedule reaches `p` again through the main lock it holds.
-    let scheduler_data = crate::native_hooks::process_from_header(p).map(|process| {
-        #[cfg(target_arch = "x86_64")]
-        process.do_schedule();
-        process.scheduler_data.addr()
-    });
+    let scheduler_data =
+        crate::native_hooks::process_from_header(p).map(|process| process.scheduler_data.addr());
     // ProcessHeader is the first repr(C) field of the VM Process: the two addresses are one.
     arinsal_sched::erts_schedule_c_abi::<crate::proc_create::Process>(
         p.cast(),

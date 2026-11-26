@@ -190,7 +190,7 @@ fn schedule_next(
     data.registers_addr
         .set(std::ptr::from_mut(&mut *reg) as usize);
     if crate::xreg_poison_enabled() {
-        let saved_len = process.x.saved_arity();
+        let saved_len = usize::from(process.heap.abi.arity);
         reg.x_reg_array[saved_len..].fill(crate::XREG_POISON);
     }
     // Port of jit/arm/process_main.cpp:236-247 and jit/x86/process_main.cpp:289-300,
@@ -212,7 +212,7 @@ pub(super) fn schedule_in_native(
     reg: &mut SchedulerRegisters,
 ) {
     schedule_next(process, ctx, reg);
-    crate::native_bridge::native_schedule_in(process, reg);
+    crate::native_bridge::native_schedule_in(reg);
 }
 
 /// One pass of the process_main loop body. `exit` is the native exit of the previous

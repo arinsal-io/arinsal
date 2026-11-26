@@ -343,22 +343,6 @@ impl Process {
             }
             return true;
         }
-        let Event { payload } = node.into_value();
-        match payload {
-            Payload::Timer { reference, message } => {
-                let term = message.into_receiver(self);
-                let id = reference.ref_key().unwrap_or(reference.id());
-                let reference = crate::signals::reference(self, id);
-                let tuple = TermBuilder::new(&mut self.heap).tuple3(
-                    Term::atom(arinsal_term::atoms::TIMEOUT),
-                    reference,
-                    term,
-                );
-                self.inbox.push_back(tuple);
-                self.trace_converted_signal(ctx, tuple, from);
-            }
-            _ => unreachable!("move_message takes message signals"),
-        }
-        true
+        unreachable!("move_message takes message signals")
     }
 }

@@ -12,13 +12,12 @@
 pub(crate) mod raw;
 
 use crate::process::Message;
-use crate::signals::{ref_id, reference};
+use crate::signals::reference;
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
 use arinsal_sched::Pid;
 use arinsal_term::{Term, atoms, to_owned};
-use std::sync::Mutex;
 
 fn badarg() -> VmError {
     VmError::Trap(crate::exceptions::Trap::error(Term::atom(atoms::BADARG)))
@@ -160,34 +159,24 @@ fn bif_timer(
             let deadline = ctx
                 .parse_bif_timer_timeout(time, absolute)
                 .ok_or_else(|| badarg_cause(function, arity, "time"))?;
-            let pid = Pid::from_term(receiver);
-            let name = match pid {
-                Some(_) => None,
-                None => Some(receiver.as_atom().ok_or_else(badarg)?),
-            };
-            let runtime = process.runtime.ok_or_else(badarg)?;
+            // setup_bif_timer: `is_not_internal_pid(rcvr) && is_not_atom(rcvr)`.
+            if Pid::from_term(receiver).is_none() && receiver.as_atom().is_none() {
+                return Err(badarg());
+            }
             // erts_sched_make_ref_in_buffer(esdp, hp): the reference names the caller's scheduler.
             let ref_words = esdp.erts_sched_make_ref_in_array();
             let reference = Term::local_ref(
                 &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
                 ref_words,
             );
-            let id = arinsal_sched::unique::ordinary_ref_key(ref_words);
+            let refn = arinsal_sched::unique::ordinary_ref_key(ref_words);
             // The timeout tuple is the timer's queued message, so expiry enqueues it as it is.
             let message = if wrap {
                 raw::copy_timeout_tuple(reference, message)?
             } else {
                 Message::copy_from_timer(message)?
             };
-            match (pid, name) {
-                (Some(pid), _) => ctx.schedule_timer(pid, deadline, message, false, id),
-                (None, Some(name)) => {
-                    ctx.schedule_resolved_timer(deadline, message, false, id, move || {
-                        runtime.reg.whereis_proc(name)
-                    })
-                }
-                (None, None) => unreachable!("receiver is a pid or an atom"),
-            };
+            ctx.setup_bif_timer(receiver, deadline, message, refn);
             Ok(reference)
         })
     })
@@ -199,11 +188,12 @@ fn no_scheduler() -> VmError {
     VmError::Unsupported("BIF timer outside a normal scheduler".into())
 }
 
-/// `access_bif_timer`: the timer on the caller's own wheel answers at once; one on another
-/// scheduler's wheel is a request to that scheduler, answered by message (`async`) or awaited
-/// in `erts_internal:await_result/1`.
-// Port of erts/emulator/beam/erl_hl_timer.c (access_bif_timer, access_sched_local_btm,
-// try_access_sched_remote_btm, bif_timer_access_request), OTP-29.1.1.
+/// `access_bif_timer`: the timer on the caller's own wheel answers at once, as does one
+/// aimed at the caller (through its tree); any other is an `ErtsBifTimerRequest` to the
+/// owning scheduler, which answers by message: the synchronous form traps to
+/// `erts_internal:await_result/1`.
+// Port of erts/emulator/beam/erl_hl_timer.c (access_bif_timer, access_sched_local_btm),
+// OTP-29.1.1.
 fn access_bif_timer(
     process: &mut Process,
     tref: Term,
@@ -211,63 +201,129 @@ fn access_bif_timer(
     asynchronous: bool,
     info: bool,
 ) -> Result<Term, VmError> {
-    let Some(key) = ref_id(tref) else {
-        // `is_not_ref(tref)` is badarg; a ref of another node names no timer.
+    // `is_not_internal_ref(tref)`: a ref of another node names no timer, whatever its
+    // numbers.
+    let Some(refn) = tref
+        .local_ref_numbers()
+        .map(arinsal_sched::unique::ordinary_ref_key)
+    else {
+        // `is_not_ref(tref)` is badarg.
         if !matches!(to_owned(tref), Ok(OwnedTerm::Ref { .. })) {
             return Err(badarg());
         }
         return no_timer_result(process, tref, cancel, asynchronous, info);
     };
-    // access_sched_local_btm on the own wheel, else try_access_sched_remote_btm through the
-    // caller's own tree; only a timer neither reaches is a request to its scheduler.
-    let local = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    let me = process.self_pid().ok_or_else(badarg)?;
+    // The sid and what this scheduler can answer at once: its own wheel, or a timer aimed
+    // at the caller.
+    let found = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
         let probe = process.signal_probe().copied()?;
         esdp.with_c_p(&probe, process, |_, ctx| {
-            ctx.try_access_bif_timer(key, cancel)
+            let (sid, own) = ctx.bif_timer_sid(refn)?;
+            let time_left = if own {
+                Some(ctx.access_sched_local_btm(refn, cancel))
+            } else {
+                ctx.try_access_sched_remote_btm(refn, cancel)
+            };
+            Some((sid, time_left))
         })
     })
-    .flatten();
-    if let Some(remaining) = local {
-        if asynchronous && info {
-            return send_async_info(process, tref, cancel, remaining);
+    .ok_or_else(no_scheduler)?;
+    let Some((sid, time_left)) = found else {
+        return no_timer_result(process, tref, cancel, asynchronous, info);
+    };
+    if let Some(time_left) = time_left {
+        if !info {
+            return Ok(Term::atom(atoms::OK));
         }
-        return Ok(timer_result(remaining, info));
-    }
-    let scheduler = std::sync::Arc::clone(process.runtime.ok_or_else(badarg)?.scheduler()?);
-    let timer = scheduler.timer_for_ref_key(key);
-    if asynchronous {
-        let me = process.self_pid().ok_or_else(badarg)?;
-        let reply = info
-            .then(|| to_owned(tref))
-            .transpose()
-            .map_err(|error| VmError::Unsupported(format!("timer reference: {error:?}")))?;
-        let tag = if cancel { "cancel_timer" } else { "read_timer" };
-        let sender = std::sync::Arc::clone(&scheduler);
-        let answer = move |remaining: Option<u64>| {
-            let Some(reference) = reply else {
-                return;
-            };
-            let term = OwnedTerm::Tuple(vec![
-                OwnedTerm::atom(tag),
-                reference,
-                owned_result(remaining, true),
-            ]);
-            if let Ok(message) = Message::from_owned(&term) {
-                let _ = sender.send(me, me, message);
-            }
-        };
-        if cancel {
-            scheduler.cancel_timer_with_callback(timer, answer);
-        } else {
-            scheduler.read_timer_with_callback(timer, answer);
+        if asynchronous {
+            return send_async_info(process, tref, cancel, time_left);
         }
-        return Ok(Term::atom(atoms::OK));
+        return Ok(return_info(time_left));
     }
-    let me = process.self_pid().ok_or_else(badarg)?;
-    await_timer_access(process, me, tref, scheduler, timer, cancel, info)
+    let mut request = Box::new(BifTimerRequest {
+        pid: me,
+        trefn: refn,
+        rrefn: None,
+        cancel,
+        asynchronous,
+        info,
+    });
+    let result = if asynchronous {
+        Ok(Term::atom(atoms::OK))
+    } else {
+        let id = process.next_ref();
+        request.rrefn = Some(id);
+        let rref = reference(process, id);
+        // erts_msgq_set_save_end: no message with `rref` can be in the queue yet.
+        process.msgq_set_save_end();
+        Err(VmError::TrapExport(crate::ExportTrap::new(
+            crate::natives::sys::await_result_export(),
+            vec![rref],
+        )))
+    };
+    arinsal_sched::erts_schedule_misc_aux_work(sid, bif_timer_access_request, request);
+    result
 }
 
-/// `no_timer_result`: `false` (or `ok` without info); the asynchronous form queues
+/// `ErtsBifTimerRequest`.
+// Port of erts/emulator/beam/erl_hl_timer.c (ErtsBifTimerRequest), OTP-29.1.1.
+struct BifTimerRequest {
+    pid: Pid,
+    trefn: u64,
+    /// The reference the synchronous caller waits for.
+    rrefn: Option<u64>,
+    cancel: bool,
+    asynchronous: bool,
+    info: bool,
+}
+
+/// `bif_timer_access_request`: the owning scheduler accesses its timer
+/// (`access_sched_local_btm` without `c_p`) and queues the answer to the caller from
+/// `am_clock_service`: `{Rref, Result}` (`send_sync_info`) or
+/// `{cancel_timer | read_timer, Tref, Result}` (`send_async_info`).
+// Port of erts/emulator/beam/erl_hl_timer.c (bif_timer_access_request,
+// access_sched_local_btm, send_sync_info, send_async_info), OTP-29.1.1.
+fn bif_timer_access_request(arg: arinsal_sched::ErtsMiscAuxWorkArgument) {
+    let Ok(request) = arg.downcast::<BifTimerRequest>() else {
+        unreachable!("bif_timer_access_request takes an ErtsBifTimerRequest");
+    };
+    arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+        let time_left =
+            arinsal_sched::erts_access_sched_local_btm(esdp, request.trefn, request.cancel);
+        if request.asynchronous && !request.info {
+            return;
+        }
+        let message = match request.rrefn {
+            Some(rrefn) => {
+                let result = if request.info {
+                    return_info(time_left)
+                } else {
+                    Term::atom(atoms::OK)
+                };
+                raw::ref_tuple_message(None, rrefn, result)
+            }
+            None => {
+                let tag = crate::atom_cache::put(if request.cancel {
+                    "cancel_timer"
+                } else {
+                    "read_timer"
+                });
+                raw::ref_tuple_message(Some(tag), request.trefn, return_info(time_left))
+            }
+        };
+        // `if (proc)`: a caller that exited gets no answer.
+        let _ = arinsal_sched::erts_send_message(
+            esdp,
+            Term::atom(atoms::CLOCK_SERVICE),
+            request.pid,
+            message,
+        );
+    })
+    .expect("a timer access request runs on a scheduler thread");
+}
+
+/// `no_timer_result`: `false`; the asynchronous form queues
 /// `{cancel_timer | read_timer, Ref, false}` to the caller.
 // Port of erts/emulator/beam/erl_hl_timer.c (no_timer_result), OTP-29.1.1.
 fn no_timer_result(
@@ -278,12 +334,12 @@ fn no_timer_result(
     info: bool,
 ) -> Result<Term, VmError> {
     if !asynchronous {
-        return Ok(timer_result(None, info));
+        return Ok(Term::atom(atoms::FALSE));
     }
-    if info {
-        return send_async_info(process, tref, cancel, None);
+    if !info {
+        return Ok(Term::atom(atoms::OK));
     }
-    Ok(Term::atom(atoms::OK))
+    send_async_info(process, tref, cancel, None)
 }
 
 /// `send_async_info(c_p, ..)`: `{cancel_timer | read_timer, Ref, Result}` to the caller.
@@ -292,10 +348,10 @@ fn send_async_info(
     process: &mut Process,
     tref: Term,
     cancel: bool,
-    remaining: Option<u64>,
+    time_left: Option<u64>,
 ) -> Result<Term, VmError> {
     let tag = crate::atom_cache::put(if cancel { "cancel_timer" } else { "read_timer" });
-    let message = process.tuple(&[tag, tref, timer_result(remaining, true)])?;
+    let message = process.tuple(&[tag, tref, return_info(time_left)])?;
     // `erts_queue_message(c_p, .., am_clock_service)`: through the caller's own signal
     // in-queue, so the answer lands behind a receive marker reserved before the call.
     let me = process.self_pid().ok_or_else(badarg)?;
@@ -308,94 +364,10 @@ fn send_async_info(
     Ok(Term::atom(atoms::OK))
 }
 
-fn timer_result(remaining: Option<u64>, info: bool) -> Term {
-    if !info {
-        return Term::atom(atoms::OK);
-    }
-    remaining
+/// `return_info`: `false` for no timer, else the milliseconds left.
+// Port of erts/emulator/beam/erl_hl_timer.c (return_info), OTP-29.1.1.
+fn return_info(time_left: Option<u64>) -> Term {
+    time_left
         .and_then(|ms| Term::small(ms as i64))
         .unwrap_or_else(|| Term::atom(atoms::FALSE))
-}
-
-fn owned_result(remaining: Option<u64>, info: bool) -> OwnedTerm {
-    if !info {
-        return OwnedTerm::atom("ok");
-    }
-    remaining.map_or_else(
-        || OwnedTerm::atom("false"),
-        |ms| match i64::try_from(ms) {
-            Ok(value) => OwnedTerm::Int(value),
-            Err(_) => OwnedTerm::BigInt(arinsal_etf::BigInt::from(ms)),
-        },
-    )
-}
-
-/// Where the answer of a synchronous access of another scheduler's timer goes.
-enum TimerAccess {
-    /// The owning scheduler has not answered yet and the caller is still in the BIF.
-    Pending,
-    /// Answered before the caller trapped.
-    Done(Option<u64>),
-    /// The caller waits in `erts_internal:await_result/1` for `{Rref, Result}`.
-    Awaiting { target: Pid, reply: OwnedTerm },
-}
-
-/// The request half of `access_bif_timer` for a timer on another scheduler's wheel: the
-/// request goes to the owner (`erts_schedule_misc_aux_work(sid, bif_timer_access_request)`),
-/// and the caller traps to `erts_internal:await_result(Rref)`.
-// Port of erts/emulator/beam/erl_hl_timer.c (access_bif_timer: the request arm,
-// ERTS_BIF_PREP_TRAP1(erts_await_result, c_p, rref)), OTP-29.1.1.
-fn await_timer_access(
-    process: &mut Process,
-    me: Pid,
-    tref: Term,
-    scheduler: std::sync::Arc<arinsal_sched::Scheduler<Process>>,
-    timer: arinsal_sched::TimerRef,
-    cancel: bool,
-    info: bool,
-) -> Result<Term, VmError> {
-    let state = std::sync::Arc::new(Mutex::new(TimerAccess::Pending));
-    let answer = std::sync::Arc::clone(&state);
-    let sender = std::sync::Arc::clone(&scheduler);
-    let callback = move |remaining: Option<u64>| {
-        let mut state = answer.lock().unwrap();
-        let TimerAccess::Awaiting { target, reply } =
-            std::mem::replace(&mut *state, TimerAccess::Done(remaining))
-        else {
-            return;
-        };
-        let term = OwnedTerm::Tuple(vec![reply, owned_result(remaining, info)]);
-        if let Ok(message) = Message::from_owned(&term) {
-            let _ = sender.send(target, target, message);
-        }
-    };
-    if cancel {
-        scheduler.cancel_timer_with_callback(timer, callback);
-    } else {
-        scheduler.read_timer_with_callback(timer, callback);
-    }
-    let mut guard = state.lock().unwrap();
-    if let TimerAccess::Done(remaining) = *guard {
-        return Ok(timer_result(remaining, info));
-    }
-    // erts_sched_make_ref_in_buffer: the reply reference shares node and creation with the
-    // (local) timer reference.
-    let id = process.next_ref();
-    let reply = match to_owned(tref) {
-        Ok(OwnedTerm::Ref {
-            ref node, creation, ..
-        }) => OwnedTerm::Ref {
-            node: node.clone(),
-            creation,
-            ids: arinsal_sched::unique::ordinary_ref_words(id).to_vec(),
-        },
-        _ => return Err(badarg()),
-    };
-    let rref = reference(process, id);
-    *guard = TimerAccess::Awaiting { target: me, reply };
-    drop(guard);
-    Err(VmError::TrapExport(crate::ExportTrap::new(
-        crate::natives::sys::await_result_export(),
-        vec![rref],
-    )))
 }
