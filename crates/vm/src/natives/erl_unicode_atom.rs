@@ -23,7 +23,6 @@ pub(crate) extern "C" fn atom_to_binary_2(c_p: *mut ProcessHeader, reg: *mut u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [term, encoding_term] = crate::bif_table::bif_args::<2>(reg);
     let (Some(atom), Some(encoding)) = (term.as_atom(), encoding(encoding_term)) else {
         return bif_badarg(c_p);
@@ -70,10 +69,6 @@ pub(crate) extern "C" fn binary_to_existing_atom_2(
 }
 
 fn atom_from_binary(c_p: *mut ProcessHeader, reg: *mut u64, existing: bool) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
-    process.heap.note_bif_entry();
     let [binary, encoding_term] = crate::bif_table::bif_args::<2>(reg);
     let Some(encoding) = encoding(encoding_term) else {
         return bif_badarg(c_p);

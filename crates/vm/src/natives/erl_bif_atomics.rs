@@ -541,7 +541,6 @@ macro_rules! native_bif {
             let Some(process) = crate::native_hooks::process_from_header(c_p) else {
                 return 0;
             };
-            process.heap.note_bif_entry();
             let x = crate::bif_table::bif_args::<$arity>(reg);
             let result = $body(process, &x);
             bif_ret(c_p, i, result)

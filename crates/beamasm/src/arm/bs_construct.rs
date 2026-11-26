@@ -368,7 +368,7 @@ fn emit_bs_create_bin_generic(
         }
         if let Some(bits) = static_bits.and_then(|_| static_segment_size_bits(segment)) {
             asm.code.emit(|e| e.mov_const(SEG_BITS, bits as u64))?;
-        } else {
+        } else if segment.kind != BsSegmentKind::Utf32 {
             emit_segment_size(asm, segment, false, segment_failures)?;
         }
         // Re-load the value after allocation, since allocation can collect the process heap.
@@ -672,21 +672,17 @@ fn gcd(mut lhs: u32, mut rhs: u32) -> u32 {
 }
 
 /// Carries compile-time-known segment sizes into the cursor alignment state.
-// Port of erts/emulator/beam/jit/arm/instr_bs.cpp:2460-2494 (`emit_i_bs_create_bin`), OTP-29.1.1.
+// Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1488-1502 and 2460-2494
+// (`emit_i_bs_create_bin`), OTP-29.1.1.
 fn static_segment_size_bits(segment: &BsSegment) -> Option<i64> {
-    let units = if segment.size_is_all {
+    // Unicode segments use unit zero so the sizing pass can validate UTF-32 before allocation.
+    if segment.size_is_all || segment.unit == 0 {
         return None;
+    }
+    let units = if segment.size_is_units {
+        i64::try_from(segment.size.word()?).ok()?
     } else {
-        match segment.kind {
-            BsSegmentKind::Utf8 | BsSegmentKind::Utf16 => return None,
-            BsSegmentKind::Utf32 => return Some(32),
-            _ => {}
-        }
-        if segment.size_is_units {
-            i64::try_from(segment.size.word()?).ok()?
-        } else {
-            segment.size.small_signed()?
-        }
+        segment.size.small_signed()?
     };
     units.checked_mul(i64::from(segment.unit))
 }
@@ -704,9 +700,6 @@ fn static_binary_size_bits(segments: &[BsSegment]) -> Option<u64> {
             return None;
         }
         let size = u64::try_from(static_segment_size_bits(segment)?).ok()?;
-        if segment.unit == 0 && segment.kind != BsSegmentKind::Utf32 {
-            return None;
-        }
         bits = bits.checked_add(size)?;
     }
     Some(bits)
@@ -718,9 +711,7 @@ fn static_binary_size_bits(segments: &[BsSegment]) -> Option<u64> {
 fn estimated_binary_size_bits(asm: &BeamModuleAssembler, segments: &[BsSegment]) -> u64 {
     let mut estimated = 0_u64;
     for segment in segments {
-        if let Some(bits) = static_segment_size_bits(segment)
-            && (segment.unit != 0 || segment.kind == BsSegmentKind::Utf32)
-        {
+        if let Some(bits) = static_segment_size_bits(segment) {
             if bits < 0 {
                 estimated = estimated.wrapping_add(ONHEAP_BITS_LIMIT + 8);
             } else {
@@ -1087,6 +1078,7 @@ fn emit_construct_utf8(
     Ok(())
 }
 
+// Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1577-1806 (`emit_i_bs_create_bin`), OTP-29.1.1.
 fn emit_segment_size(
     asm: &mut BeamModuleAssembler,
     segment: &BsSegment,
@@ -1157,7 +1149,7 @@ fn emit_segment_size(
                 let next = asm.code.new_label();
                 let word = |value: u64| (value << 4) | 0xf;
                 asm.code.emit(|e| {
-                    e.mov_const(SEG_BITS, 32)?;
+                    e.add_imm(BITS, BITS, 32, false)?;
                     e.and_imm(SCRATCH, source, 0xf)?;
                     e.cmp_imm(SCRATCH, 0xf, false)
                 })?;
@@ -1175,6 +1167,7 @@ fn emit_segment_size(
                     .emit(|e| e.cmp_reg(source, SCRATCH, Shift::Lsl, 0))?;
                 branch_if_condition(asm, Cond::Hi, invalid)?;
                 asm.code.bind(next)?;
+                return Ok(());
             }
             _ => unreachable!(),
         }

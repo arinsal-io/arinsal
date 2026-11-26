@@ -843,18 +843,21 @@ fn thread_progress_later_waits_for_running_slices_without_blocking() {
     }
 }
 
-/// erl_process.c:2295-2368: `table_updater` schedules `scheduled_deleter` as a later cleanup
-/// op from inside `lop->func`. With one scheduler the nested op must still run.
+/// A later cleanup op scheduled from inside a later-op callback (erl_process.c:2295-2368:
+/// `table_updater` schedules `scheduled_deleter`).
 ///
-/// A cleanup op below `thr_prgr_later_cleanup_op_threshold` requests no wakeup
-/// (erl_process.c:1688 haw_thr_prgr_later_cleanup_op_wakeup): erl +S 1 that goes idle after a
-/// process exit keeps `erts_proc_dec_refc` queued until something else makes thread progress.
+/// `haw_thr_prgr_later_cleanup_op_wakeup` subtracts cleanup bytes from the budget and requests
+/// a wakeup when the budget is exhausted (erl_process.c:1688-1700). On an idle scheduler a
+/// child below that budget waits for the next thread-progress wakeup.
 struct NestedCleanup {
     id: u64,
     parent: ErtsThrPrgrLaterOp,
     child: ErtsThrPrgrLaterOp,
     parent_ran: Arc<AtomicBool>,
     child_ran: Arc<AtomicBool>,
+    child_size: usize,
+    /// A plain later op whose only purpose is its thread-progress wakeup.
+    trigger: bool,
     scheduled: bool,
 }
 
@@ -866,9 +869,15 @@ fn nested_cleanup_parent(data: *mut ()) {
         nested_cleanup_child,
         data,
         this.child.as_list_node(),
-        8,
+        this.child_size,
     );
     similar_asserts::assert_eq!(scheduled, true);
+}
+
+fn nested_cleanup_trigger(data: *mut ()) {
+    // SAFETY: `data` is the live `NestedCleanup` task until `parent_ran`.
+    let this = unsafe { &*data.cast::<NestedCleanup>() };
+    this.parent_ran.store(true, Ordering::Release);
 }
 
 fn nested_cleanup_child(data: *mut ()) {
@@ -894,19 +903,26 @@ impl Task for NestedCleanup {
             if !this.scheduled {
                 this.scheduled = true;
                 ctx.erts_schedule_thr_prgr_later_op(
-                    nested_cleanup_parent,
+                    if this.trigger {
+                        nested_cleanup_trigger
+                    } else {
+                        nested_cleanup_parent
+                    },
                     std::ptr::from_mut(this).cast(),
                     this.parent.as_list_node(),
                 );
             }
-            while ctx.receive().is_some() {}
             let _ = ctx.clear_active_unless_queued();
         })
     }
 }
 
-#[test]
-fn nested_later_cleanup_op_from_callback_runs_on_one_scheduler() {
+/// `ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_MEDIUM` (erl_process.c:146).
+const LATER_CLEANUP_OP_THRESHOLD: usize = 64 * 1024;
+
+type NestedCleanupRun = (Scheduler<NestedCleanup>, Arc<AtomicBool>, Arc<AtomicBool>);
+
+fn start_nested_cleanup(child_size: usize) -> NestedCleanupRun {
     let sched = start_scheduler(Config {
         workers: 1,
         max_processes: 16,
@@ -916,13 +932,15 @@ fn nested_later_cleanup_op_from_callback_runs_on_one_scheduler() {
     });
     let parent_ran = Arc::new(AtomicBool::new(false));
     let child_ran = Arc::new(AtomicBool::new(false));
-    let pid = sched
+    sched
         .spawn(NestedCleanup {
             id: 0,
             parent: ErtsThrPrgrLaterOp::new(),
             child: ErtsThrPrgrLaterOp::new(),
             parent_ran: Arc::clone(&parent_ran),
             child_ran: Arc::clone(&child_ran),
+            child_size,
+            trigger: false,
             scheduled: false,
         })
         .unwrap();
@@ -931,13 +949,59 @@ fn nested_later_cleanup_op_from_callback_runs_on_one_scheduler() {
         assert!(Instant::now() < deadline, "parent later op never ran");
         std::thread::sleep(Duration::from_millis(1));
     }
+    (sched, parent_ran, child_ran)
+}
+
+/// Cleanup bytes at the threshold make `haw_thr_prgr_later_cleanup_op_wakeup` call
+/// `erts_thr_progress_wakeup` (erl_process.c:1693-1698): the nested op runs on one scheduler.
+#[test]
+fn nested_later_cleanup_op_at_threshold_runs_on_one_scheduler() {
+    let (_sched, _parent_ran, child_ran) = start_nested_cleanup(LATER_CLEANUP_OP_THRESHOLD);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while !child_ran.load(Ordering::Acquire) {
         assert!(
             Instant::now() < deadline,
-            "nested later cleanup op scheduled from a callback never ran"
+            "nested later cleanup op at the threshold never ran"
         );
-        // The activity that makes thread progress on an otherwise idle scheduler.
-        sched.send(pid, pid, 0).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A small nested cleanup op requests no thread-progress wakeup (erl_process.c:1688-1700), so
+/// an idle scheduler keeps it queued; the next `erts_schedule_thr_prgr_later_op` wakeup
+/// (`haw_thr_prgr_wakeup`, erl_process.c:1664) advances progress past the child's value and
+/// `handle_thr_prgr_later_op` runs the child before the newer op.
+#[test]
+fn nested_later_cleanup_op_below_threshold_waits_for_next_wakeup() {
+    let (sched, _parent_ran, child_ran) = start_nested_cleanup(8);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !child_ran.load(Ordering::Acquire),
+        "a below-threshold nested cleanup op ran without a thread-progress wakeup"
+    );
+    let trigger_ran = Arc::new(AtomicBool::new(false));
+    sched
+        .spawn(NestedCleanup {
+            id: 0,
+            parent: ErtsThrPrgrLaterOp::new(),
+            child: ErtsThrPrgrLaterOp::new(),
+            parent_ran: Arc::clone(&trigger_ran),
+            child_ran: Arc::new(AtomicBool::new(false)),
+            child_size: 0,
+            trigger: true,
+            scheduled: false,
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !child_ran.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "nested later cleanup op never ran after a later op requested a wakeup"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    while !trigger_ran.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "trigger later op never ran");
         std::thread::sleep(Duration::from_millis(1));
     }
 }

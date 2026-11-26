@@ -254,6 +254,22 @@ pub fn copy_struct_litopt<H: HeapAlloc + ?Sized>(
     copy_struct_x(root, size, dst, Some(literals))
 }
 
+/// Copy a valid live term into an HAlloc destination using a previously computed size.
+///
+/// A live message term and its `size_object_litopt` result describe the same graph, so the
+/// `copy_struct_x` layout checks cannot fail. HAlloc itself is infallible in erts.
+// Port of erts/emulator/beam/copy.c:647 (`copy_struct_x`), OTP-29.1.1.
+#[inline]
+pub fn copy_struct_litopt_infallible<H: HeapAlloc + ?Sized>(
+    root: Term,
+    dst: &mut H,
+    size: usize,
+    literals: &LiteralAreas,
+) -> Term {
+    copy_struct_litopt(root, dst, size, literals)
+        .expect("a live message term has a valid literal-aware copy layout")
+}
+
 /// `erts_debug:copy_shared/2`: preserve sharing and keep literal references
 /// unless `copy_literals` is set or they lie in the purge area.
 /// Port of erts/emulator/beam/copy.c:1111 (copy_shared_calculate) and

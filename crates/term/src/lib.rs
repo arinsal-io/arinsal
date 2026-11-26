@@ -58,8 +58,8 @@ pub use bits::{
 };
 pub use copy::{
     SharedCopyCache, copy_ets_element, copy_flat_tuple, copy_shallow, copy_shared, copy_struct,
-    copy_struct_litopt, copy_term, copy_term_infallible, copy_term_litopt,
-    copy_term_litopt_infallible, copy_term_preserving_sharing,
+    copy_struct_litopt, copy_struct_litopt_infallible, copy_term, copy_term_infallible,
+    copy_term_litopt, copy_term_litopt_infallible, copy_term_preserving_sharing,
     copy_term_preserving_sharing_with_cache, shallow_copyable,
 };
 pub use erl_init::{intern_erl_init_atoms, intern_erl_init_atoms_into};
@@ -94,18 +94,18 @@ pub use hamt_yield::{
     hashmap_leaf_pair,
 };
 pub use hash::{
-    HASH2_ITERATIONS_PER_RED, Hash2Progress, Hash2Run, hash2_immediate, make_hash, make_hash2,
-    phash, phash2, phash2_range,
+    ErtsMakeHash2Context, HASH2_ITERATIONS_PER_RED, Hash2Progress, hash2_immediate, make_hash,
+    make_hash2, phash, phash2, phash2_range, resume_make_hash2, trapping_make_hash2,
 };
 pub use heap::{
-    AdoptError, BinaryRef, CP_WORDS, ConsHeapBuilder, ConsHeapChain, ConsHeapSegment,
-    ConsListBuilder, ErlOffHeap, ErtsSignalPrivQueues, FrameLayout, HAllocReservation, HeapAlloc,
-    HeapBinaryWriter, HeapBlockBuilder, HeapFactory, HeapFactoryBuilder, HeapFactoryMark,
-    HeapReservation, HeapReservationState, HeapTermSlot, LiteralArea, MfaLocation, NativeAbi,
-    NifCallSaved, ProcessHeap, S_REDZONE, S_RESERVED, StackWord, TemporaryHeap,
-    TemporaryHeapFactory, TemporaryTermBuffer, TermBuilder, Tuple3Chain, TupleBuilder, VecHeap,
-    cons_at, flat_key_cmp, heap_bits_size, neg_bignum_prefix_at, pflags, pos_bignum_prefix_at,
-    release_halloc_tail, tuple2_at, tuple3_at, tuple4_at, write_heap_bitstring,
+    AdoptError, BinaryRef, CP_WORDS, ConsHeapChain, ConsListBuilder, ErlOffHeap,
+    ErtsSignalPrivQueues, FrameLayout, HAllocReservation, HeapAlloc, HeapBinaryWriter,
+    HeapBlockBuilder, HeapFactory, HeapFactoryBuilder, HeapFactoryMark, HeapReservation,
+    HeapReservationState, HeapTermSlot, LiteralArea, MfaLocation, NativeAbi, NifCallSaved,
+    ProcessHeap, S_REDZONE, S_RESERVED, StackWord, TemporaryHeap, TemporaryHeapFactory,
+    TemporaryTermBuffer, TermBuilder, Tuple3Chain, TupleBuilder, VecHeap, cons_at, flat_key_cmp,
+    heap_bits_size, neg_bignum_prefix_at, pflags, pos_bignum_prefix_at, release_halloc_tail,
+    tuple2_at, tuple3_at, tuple4_at, write_heap_bitstring,
 };
 pub use identity::Identity;
 pub use index_table::{Hash, HashBucket, HashEntry, HashFunctions, HashValue};

@@ -66,6 +66,9 @@ pub const EXC_NULL: u64 = 0;
 const EXC_PRIMARY: u64 = EXF_SAVETRACE;
 /// Generic error, reason in `fvalue`.
 pub const EXC_ERROR: u64 = EXC_PRIMARY | EXTAG_ERROR | EXF_LOG;
+/// Internal runtime error that bypasses `try`/`catch` handlers.
+// Port of erts/emulator/beam/error.h (`EXC_INTERNAL_ERROR`), OTP-29.1.1.
+pub const EXC_INTERNAL_ERROR: u64 = (2 << EXC_OFFSET) | EXC_ERROR | EXF_PANIC;
 /// Generic exit, reason in `fvalue`.
 pub const EXC_EXIT: u64 = EXC_PRIMARY | EXTAG_EXIT;
 /// Generic nonlocal return, thrown term in `fvalue`.

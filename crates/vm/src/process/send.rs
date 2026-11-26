@@ -19,14 +19,15 @@ type Found<'a, 'b> = (
 
 /// Allocate `value` on `receiver`'s young heap when `erts_try_alloc_message_on_heap` would.
 ///
-/// `Ok(None)` means the caller should build a heap fragment. The seq-trace token
+/// `None` means the caller should build a heap fragment. The seq-trace token
 /// stays with the caller in that case.
+// Port of erts/emulator/beam/erl_message.c:621 (`erts_try_alloc_message_on_heap`), OTP-29.1.1.
 fn message_on_receiver_heap(
     receiver: &mut Process,
     counted: CountedSend<'_>,
     priority: bool,
     seq_token: &mut SendMeta,
-) -> Result<Option<Message>, VmError> {
+) -> Option<Message> {
     let CountedSend {
         value,
         words,
@@ -39,35 +40,22 @@ fn message_on_receiver_heap(
         || !receiver.heap.gc_enabled()
         || receiver.heap.is_detached()
     {
-        return Ok(None);
+        return None;
     }
     // erl_message.c:640: `HEAP_LIMIT - HEAP_TOP <= sz` uses a fragment.
     // One word stricter than `HAlloc`'s `HeapWordsLeft < sz`. Does not grow the heap.
-    let Some(left) = receiver.heap.halloc_words_left() else {
-        return Ok(None);
-    };
+    let left = receiver.heap.halloc_words_left()?;
     if left <= total_words {
-        return Ok(None);
+        return None;
     }
     let term = if words == 0 {
         value
     } else {
-        match copy_struct_litopt(value, &mut receiver.heap, words, &literals) {
-            Ok(term) => term,
-            Err(error) => {
-                return Err(VmError::Unsupported(format!("message copy: {error:?}")));
-            }
-        }
+        arinsal_term::copy_struct_litopt_infallible(value, &mut receiver.heap, words, &literals)
     };
     if let crate::seq_trace::SeqState::Token(token) = &mut seq_token.seq {
-        match token.build_on(&mut arinsal_term::ProcessHeapHandle(&mut receiver.heap)) {
-            Ok(copy) => *token.heap_ref_mut() = copy,
-            Err(error) => {
-                return Err(VmError::Unsupported(format!(
-                    "message token copy: {error:?}"
-                )));
-            }
-        }
+        *token.heap_ref_mut() =
+            token.build_on(&mut arinsal_term::ProcessHeapHandle(&mut receiver.heap));
     }
     let mut envelope = Message {
         term,
@@ -83,7 +71,7 @@ fn message_on_receiver_heap(
     }
     envelope.apply_seq_state(std::mem::take(&mut seq_token.seq));
     envelope.alias = seq_token.alias;
-    Ok(Some(envelope))
+    Some(envelope)
 }
 
 /// Words of a sent message that cost one reduction of the sender.
@@ -109,34 +97,34 @@ impl Process {
         counted: CountedSend<'_>,
         priority: bool,
         seq_token: &mut SendMeta,
-    ) -> Result<Option<bool>, VmError> {
+    ) -> Option<bool> {
         use arinsal_sched::OnHeapSend;
         // No data: a message reference either way, whatever the queue mode.
         if counted.words + counted.token_words == 0 {
-            return Ok(Some(false));
+            return Some(false);
         }
         let sent = match found {
             Some((esdp, rp)) => {
                 arinsal_sched::erts_try_alloc_message_on_heap(esdp, rp, from, |receiver| {
                     message_on_receiver_heap(receiver, counted, priority, seq_token)
-                })?
+                })
             }
             None => {
                 let Some(runtime) = self.runtime.as_ref() else {
-                    return Ok(Some(false));
+                    return Some(false);
                 };
                 let Ok(scheduler) = runtime.scheduler() else {
-                    return Ok(Some(false));
+                    return Some(false);
                 };
                 scheduler.try_send_on_heap(from, to, |receiver| {
                     message_on_receiver_heap(receiver, counted, priority, seq_token)
-                })?
+                })
             }
         };
         match sent {
-            OnHeapSend::Unavailable | OnHeapSend::Declined => Ok(Some(false)),
-            OnHeapSend::OffHeapMsgq => Ok(Some(true)),
-            OnHeapSend::Queued => Ok(None),
+            OnHeapSend::Unavailable | OnHeapSend::Declined => Some(false),
+            OnHeapSend::OffHeapMsgq => Some(true),
+            OnHeapSend::Queued => None,
         }
     }
 
@@ -375,7 +363,7 @@ impl Process {
             value,
             via_prio_alias,
             &mut seq_token,
-        )?;
+        );
         Ok(PortSend::Sent)
     }
 
@@ -383,10 +371,7 @@ impl Process {
     /// `trace::send_hooks_idle`) and an internal pid as the destination: no destination
     /// resolution, no trace or token work.
     // Port of erts/emulator/beam/bif.c (do_send) and erl_message.c (erts_send_message), OTP-29.1.1.
-    pub(crate) fn send_to_pid_idle(&mut self, pid: Pid, value: Term) -> Result<Term, VmError> {
-        let sender = self
-            .self_pid()
-            .ok_or_else(|| VmError::Unsupported("send requires a scheduled process".into()))?;
+    pub(crate) fn send_to_pid_idle(&mut self, sender: Pid, pid: Pid, value: Term) {
         // A sender without a token sends `Nil`: the message clears a token its receiver holds.
         let mut seq_token = SendMeta {
             alias: 0,
@@ -417,25 +402,19 @@ impl Process {
         value: Term,
         via_prio_alias: bool,
         seq_token: &mut SendMeta,
-    ) -> Result<Term, VmError> {
+    ) {
         // A process sending to itself reaches its own queue through its own struct and
         // schedules nothing (erts_proc_notify_new_message on a running process), so it needs
         // no scheduler data.
         match esdp {
             Some(esdp) => self.do_send_pid(esdp, sender, pid, value, via_prio_alias, seq_token),
             None if pid != sender => {
-                match arinsal_sched::erts_proc_sched_data(self, |this, esdp| {
+                if arinsal_sched::erts_proc_sched_data(self, |this, esdp| {
                     this.do_send_pid(esdp, sender, pid, value, via_prio_alias, seq_token)
-                }) {
-                    Some(sent) => sent,
-                    None => self.erts_send_message_to(
-                        None,
-                        sender,
-                        pid,
-                        value,
-                        via_prio_alias,
-                        seq_token,
-                    ),
+                })
+                .is_none()
+                {
+                    self.erts_send_message_to(None, sender, pid, value, via_prio_alias, seq_token);
                 }
             }
             None => self.erts_send_message_to(None, sender, pid, value, via_prio_alias, seq_token),
@@ -456,8 +435,8 @@ impl Process {
         value: Term,
         via_prio_alias: bool,
         seq_token: &mut SendMeta,
-    ) -> Result<Term, VmError> {
-        arinsal_sched::erts_proc_lookup_raw(esdp, pid, |rp| {
+    ) {
+        let _ = arinsal_sched::erts_proc_lookup_raw(esdp, pid, |rp| {
             self.erts_send_message_to(
                 Some((esdp, rp)),
                 sender,
@@ -466,8 +445,7 @@ impl Process {
                 via_prio_alias,
                 seq_token,
             )
-        })
-        .unwrap_or(Ok(value))
+        });
     }
 
     /// `erts_send_message(c_p, rp, ...)`: size, allocate and queue `value` for the receiver
@@ -481,7 +459,7 @@ impl Process {
         value: Term,
         via_prio_alias: bool,
         seq_token: &mut SendMeta,
-    ) -> Result<Term, VmError> {
+    ) {
         if arinsal_term::validate::active() {
             arinsal_term::validate::check_roots_if_active(
                 &self.heap,
@@ -537,7 +515,7 @@ impl Process {
                     // OTP-29.1.1: a process that sends to itself holds its own main lock, so
                     // the message and its token are allocated on its own young heap when they
                     // fit.
-                    on_heap = message_on_receiver_heap(self, counted, via_prio_alias, seq_token)?;
+                    on_heap = message_on_receiver_heap(self, counted, via_prio_alias, seq_token);
                     on_own_heap = on_heap.is_some();
                 }
                 off_heap
@@ -549,10 +527,10 @@ impl Process {
                     counted,
                     via_prio_alias,
                     seq_token,
-                )? {
+                ) {
                     None => {
                         self.bump_send_reds(false, words);
-                        return Ok(value);
+                        return;
                     }
                     Some(off_heap) => off_heap,
                 }
@@ -561,7 +539,7 @@ impl Process {
                 Self::message_node(sender, envelope)
             } else if let crate::seq_trace::SeqState::Token(token) = &mut seq_token.seq {
                 let mut envelope =
-                    Message::copy_counted(value, words, Some(token.as_mut()), &literals)?;
+                    Message::copy_counted(value, words, Some(token.as_mut()), &literals);
                 if via_prio_alias {
                     envelope = envelope.with_priority();
                 }
@@ -575,9 +553,9 @@ impl Process {
                 // receiver that did not take the data on its heap gets a message reference with
                 // a heap fragment of its own (`in_message_fragment`).
                 let mut node = if receiver_off_heap {
-                    Message::node_counted(sender, value, words, &literals)?
+                    Message::node_counted(sender, value, words, &literals)
                 } else {
-                    Message::node_heap_frag(sender, value, words, &literals)?
+                    Message::node_heap_frag(sender, value, words, &literals)
                 };
                 if let Payload::Message(envelope) = &mut node.payload {
                     envelope.priority = via_prio_alias;
@@ -613,21 +591,18 @@ impl Process {
                 {
                     probe.send_self_node(pid, node)
                 } else {
-                    self.runtime
+                    let scheduler = self
+                        .runtime
                         .as_ref()
-                        .ok_or_else(|| VmError::Unsupported("send requires a scheduler".into()))?
-                        .scheduler()?
-                        .send_node(pid, node)
+                        .expect("a live process send has a runtime")
+                        .scheduler()
+                        .expect("a live process send has a scheduler");
+                    scheduler.send_node(pid, node)
                 }
             }
         };
-        match delivered {
-            Ok(()) | Err(arinsal_sched::Error::NoProcess) => {
-                self.bump_send_reds(pid == sender, words);
-                Ok(value)
-            }
-            Err(error) => Err(VmError::Unsupported(format!("send: {error}"))),
-        }
+        let _ = delivered;
+        self.bump_send_reds(pid == sender, words);
     }
 
     /// Charge the sender one reduction per `ERTS_MSG_COPY_WORDS_PER_REDUCTION` words copied,

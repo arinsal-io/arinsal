@@ -16,8 +16,8 @@ use crate::hooks::hooks;
 use crate::queue::skip_in_place;
 use crate::termspec::{self, NIL};
 use crate::{
-    ErlDrvMonitor, ErlIOVec, SysIOVec, ddll_error, dl_close, dl_open, dl_sym, layout, mem, port_of,
-    threads,
+    ErlDrvMonitor, ErlIOVec, SysIOVec, VecPart, ddll_error, dl_close, dl_open, dl_sym, layout, mem,
+    port_of, threads,
 };
 
 /// Whether `port` names a live port, for functions that return a default.
@@ -25,16 +25,22 @@ fn port_id_of(word: usize) -> Option<crate::PortRef> {
     crate::port_by_id(termspec::port_id(word)?)
 }
 
-/// The segments of `ev` after `skip` leading bytes, as bytes (driver_outputv).
-fn segments_after(ev: &ErlIOVec, skip: usize) -> Vec<Vec<u8>> {
+/// Port of io.c:6442 (driver_outputv, the skip loop): `binv`/`iov` of `ev` after `skip`
+/// leading bytes.
+fn parts_after(ev: &ErlIOVec, skip: usize) -> Vec<VecPart<'_>> {
     let Some(first) = skip_in_place(ev, skip) else {
         return Vec::new();
     };
     let count = usize::try_from(ev.vsize).unwrap_or(0);
-    mem::slice(ev.iov.cast_const(), count)[first..]
-        .iter()
-        .map(|segment| {
-            mem::slice(segment.iov_base.cast_const().cast::<u8>(), segment.iov_len).to_vec()
+    let iov = &mem::slice(ev.iov.cast_const(), count)[first..];
+    let binv = &mem::slice(ev.binv.cast_const(), count)[first..];
+    iov.iter()
+        .zip(binv)
+        .map(|(segment, &bin)| {
+            VecPart::new(
+                bin,
+                mem::slice(segment.iov_base.cast_const().cast::<u8>(), segment.iov_len),
+            )
         })
         .collect()
 }
@@ -287,10 +293,9 @@ export! {
         let Some(port) = port_of(port) else {
             return -1;
         };
-        port.output_vec(
-            mem::slice(hbuf.cast::<u8>(), hlen),
-            &[binary::read(bin, offs, len)],
-        )
+        // deliver_bin_message: one element, `binv[0]` the driver's binary.
+        let part = VecPart::new(bin, mem::slice(binary::bytes_ptr(bin).wrapping_add(offs), len));
+        port.output_vec(mem::slice(hbuf.cast::<u8>(), hlen), &[part])
     }
 
     /// Port of io.c:6442 (driver_outputv).
@@ -310,7 +315,7 @@ export! {
         let Some(port) = port_of(port) else {
             return -1;
         };
-        port.output_vec(mem::slice(hbuf.cast::<u8>(), hlen), &segments_after(ev, skip))
+        port.output_vec(mem::slice(hbuf.cast::<u8>(), hlen), &parts_after(ev, skip))
     }
 
     /// Port of io.c:6504 (driver_vec_to_buf).

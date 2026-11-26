@@ -41,7 +41,6 @@ macro_rules! timer_bif {
             let Some(process) = crate::native_hooks::process_from_header(c_p) else {
                 return 0;
             };
-            process.heap.note_bif_entry();
             let args = crate::bif_table::bif_args::<$arity>(reg);
             let body: fn(&mut Process, &[Term]) -> Result<Term, VmError> = $body;
             let result = body(process, &args);

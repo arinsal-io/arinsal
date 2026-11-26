@@ -6,6 +6,9 @@ fn spawn_options_iodata_fd_and_errors_match_otp() {
         eprintln!("erl unavailable; skipping port option differential scenarios");
         return;
     };
+    // `fd_write` opens its fd port `out` only: with input, the port reads fd 0, which is a pipe
+    // for RefErl but /dev/null under nextest, and both erts and Arinsal exit the port on that
+    // EOF (sys_drivers.c ready_input, port_inp_failure) racing the port_command.
     let source = r#"
 -module(port_opts_diff).
 -export([env_cd_stderr/0, argv/0, iodata/0, port_message/0, fd_write/0, bad_option/0, bad_env/0, bad_busy/0, bad_iodata/0, accepted/0]).
@@ -28,7 +31,7 @@ iodata() ->
     true=port_close(P),
     Result.
 port_message() -> P=open_port({spawn_executable,"/bin/cat"},[]), P ! {self(),{command,[1,[2,<<3>>]|<<4>>]}}, true=port_close(P), ok.
-fd_write() -> P=open_port({fd,0,2},[]), true=port_command(P,<<"fd-port-write\n">>), ok.
+fd_write() -> P=open_port({fd,0,2},[out]), true=port_command(P,<<"fd-port-write\n">>), ok.
 bad_option() -> try open_port({spawn,"true"},[{parallelism,invalid}]) catch error:R -> R end.
 bad_env() -> try open_port({spawn,"true"},[{env,[{"BAD=NAME","x"}]}]) catch error:R -> R end.
 bad_busy() -> try open_port({spawn,"true"},[{busy_limits_port,{0,10}}]) catch error:R -> R end.

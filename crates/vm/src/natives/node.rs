@@ -27,7 +27,6 @@ pub(crate) extern "C" fn nodes_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     crate::natives::bif::bif_ret(
         c_p,
         i,
@@ -42,7 +41,6 @@ pub(crate) extern "C" fn nodes_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64)
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     crate::natives::bif::bif_ret(c_p, i, nodes(process, types, Some(options)))
 }
 
@@ -395,7 +393,6 @@ pub(crate) extern "C" fn setnode_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u6
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
         setnode(process, esdp, name, creation)
     })

@@ -64,7 +64,6 @@ pub(crate) extern "C" fn records_create_4(c_p: *mut ProcessHeader, reg: *mut u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [module, name, fs, opts] = crate::bif_table::bif_args::<4>(reg);
     let (Some(module_atom), Some(name_atom)) = (module.as_atom(), name.as_atom()) else {
         return bif_error_value(c_p, arinsal_term::exc::EXC_BADRECORD, name);
@@ -125,7 +124,6 @@ pub(crate) extern "C" fn records_update_4(c_p: *mut ProcessHeader, reg: *mut u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let args = crate::bif_table::bif_args::<4>(reg);
     ret(c_p, update(process, &args))
 }
@@ -242,7 +240,6 @@ pub(crate) extern "C" fn records_get_field_names_1(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [record] = crate::bif_table::bif_args::<1>(reg);
     let Some(snapshot) = record.record_snapshot() else {
         return bif_error_value(c_p, arinsal_term::exc::EXC_BADRECORD, record);
@@ -283,7 +280,6 @@ pub(crate) extern "C" fn records_get_definition_2(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [module, name] = crate::bif_table::bif_args::<2>(reg);
     let (Some(module), Some(name)) = (module.as_atom(), name.as_atom()) else {
         return bif_badarg(c_p);

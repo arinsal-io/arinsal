@@ -1285,9 +1285,10 @@ fn process_info_aux(
                 .as_ref()
                 .map_or(0, crate::seq_trace::Token::heap_words);
             info_produce(factory, process, *reserve, words, |block| {
-                token
-                    .as_ref()
-                    .map_or(Ok(Term::NIL), |token| token.build_on(block.heap_alloc()))
+                token.as_ref().map_or(
+                    Ok(Term::NIL),
+                    |token| Ok(token.build_on(block.heap_alloc())),
+                )
             })
             .map_err(process_info_term_error)?
         }

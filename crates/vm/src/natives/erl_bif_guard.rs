@@ -38,7 +38,6 @@ pub(crate) extern "C" fn length_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     // args[0] = BIF_ARG_1; args[1] = make_small(0); args[2] = BIF_ARG_1 (kept for the error).
     let [list] = crate::bif_table::bif_args::<1>(reg);
     length_run(c_p, reg, i, process, list, 0, list)
@@ -50,7 +49,6 @@ pub(crate) extern "C" fn erlang_length_trap(c_p: *mut ProcessHeader, reg: *mut u
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [list, acc, original] = crate::bif_table::bif_args::<3>(reg);
     let Some(acc) = acc.as_small().and_then(|acc| usize::try_from(acc).ok()) else {
         return bif_badarg(c_p);
@@ -193,7 +191,6 @@ pub(crate) extern "C" fn size_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64)
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [term] = crate::bif_table::bif_args::<1>(reg);
     let size = match term.classify() {
         TermKind::Tuple | TermKind::Record => arinsal_term::raw::Tuple::try_from(term)
@@ -242,7 +239,6 @@ fn number_bif(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [arg] = crate::bif_table::bif_args::<1>(reg);
     let mut heap = FragmentOnlyHeap(&mut process.heap);
     match body(arg, &mut heap) {
@@ -317,7 +313,6 @@ fn bitstring_size(
         Some(small) => crate::native_hooks::raw(small),
         None => {
             // `erts_make_integer` of a size above the small range.
-            process.heap.note_bif_entry();
             let mut heap = FragmentOnlyHeap(&mut process.heap);
             let term = arinsal_term::TermBuilder::new(&mut heap).int_from_u64(value as u64);
             crate::native_hooks::raw(term)

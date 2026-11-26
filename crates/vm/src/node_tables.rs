@@ -280,13 +280,7 @@ pub(crate) fn encode_pending(
     message: Option<Term>,
     from: u64,
 ) -> Result<ErtsDistOutputBuf, EncodeError> {
-    let mut enc = DsigEncode::new(
-        control,
-        message,
-        DFLAG_PENDING_DFLAGS,
-        from,
-        arinsal_term::this_node,
-    );
+    let mut enc = DsigEncode::new(control, message, DFLAG_PENDING_DFLAGS, from);
     let mut obufs = encode_no_trap(&mut enc, None)?;
     debug_assert_eq!(obufs.len(), 1);
     Ok(obufs.pop().expect("a pending signal is one buffer"))

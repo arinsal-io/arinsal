@@ -613,7 +613,7 @@ pub(crate) fn get_data(
 const ERTS_PORT_REDS_DIST_CMD_RESUMED: i64 = 5;
 
 /// `ERL_REFC_BITS_SIZE` (erl_bits.h): the heap words of a BinRef and its SubBits.
-const ERL_REFC_BITS_SIZE: usize = 3 + 5;
+pub(crate) const ERL_REFC_BITS_SIZE: usize = 3 + 5;
 
 pub(crate) fn put_data(
     process: &mut Process,
@@ -1495,13 +1495,7 @@ pub(crate) fn queue_outgoing_with_options(
         // erts_dsig_send with `ctx->no_trap = !trap` and `ctx->no_suspend = !suspend`, for a
         // port or a process controller alike: the encode phases run on the sender's
         // reductions and a trapping send continues in dsend_continue_trap/1.
-        let mut encode = DsigEncode::new(
-            control,
-            message,
-            state.flags,
-            dsig_from(Some(ctx.pid())),
-            arinsal_term::this_node,
-        );
+        let mut encode = DsigEncode::new(control, message, state.flags, dsig_from(Some(ctx.pid())));
         let initial_reds = dsig_initial_reds(process);
         let mut reds = initial_reds;
         let res = encode.step(Some(&state.acmp), &mut reds, !trap);
@@ -3623,13 +3617,7 @@ fn dsig_send_no_proc_locked(
     control: Term,
     message: Option<Term>,
 ) -> Result<DistCmdKick, VmError> {
-    let mut encode = DsigEncode::new(
-        control,
-        message,
-        state.flags,
-        dsig_from(None),
-        arinsal_term::this_node,
-    );
+    let mut encode = DsigEncode::new(control, message, state.flags, dsig_from(None));
     let mut obufs: VecDeque<_> = node_tables::encode_no_trap(&mut encode, Some(&state.acmp))
         .map_err(|_| badarg())?
         .into();

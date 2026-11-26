@@ -122,7 +122,6 @@ enum CommandData {
     Flat(Vec<u8>),
     /// A native driver's vector with referenced refc binaries (`outputv`).
     Iov(arinsal_drv::CommandVector),
-    Pieces(Vec<(Vec<u8>, bool)>),
 }
 
 impl CommandData {
@@ -130,22 +129,8 @@ impl CommandData {
         match self {
             CommandData::Flat(bytes) => bytes.len(),
             CommandData::Iov(pieces) => pieces.iter().map(|piece| piece.bytes().len()).sum(),
-            CommandData::Pieces(pieces) => pieces.iter().map(|(bytes, _)| bytes.len()).sum(),
         }
     }
-}
-
-fn io_views(pieces: &[(Vec<u8>, bool)]) -> Vec<arinsal_drv::IoPiece<'_>> {
-    pieces
-        .iter()
-        .map(|(bytes, refc)| {
-            if *refc {
-                arinsal_drv::IoPiece::Refc(bytes)
-            } else {
-                arinsal_drv::IoPiece::Copied(bytes)
-            }
-        })
-        .collect()
 }
 
 /// Port of erts/emulator/beam/io.c:1468 (call_driver_output) and io.c:1354
@@ -167,7 +152,6 @@ fn call_driver_output(
     let done = match data {
         CommandData::Flat(bytes) => drv.output_owned(bytes, caller_data),
         CommandData::Iov(pieces) => drv.outputv_owned(pieces, caller_data),
-        CommandData::Pieces(pieces) => drv.output(&io_views(&pieces), caller_data),
     };
     if done {
         handle.add_bytes_out(size);
@@ -236,23 +220,12 @@ pub(crate) fn output(
     }
     let async_nosuspend = asynchronous && flags.nosuspend && !flags.force;
     let try_call = sched_flags & (invalid_flags | PTS_FLGS_FORCE_SCHEDULE_OP) == 0;
-    // A driver with outputv receives the iovec directly, as erts_port_output does.
-    let command = if drv.driver().is_native() {
-        command_pieces(data).map(|mut pieces| {
-            if drv.driver().has_outputv() {
-                CommandData::Iov(pieces)
-            } else {
-                match pieces.as_mut_slice() {
-                    [arinsal_drv::CommandPiece::Bytes(bytes)] => {
-                        CommandData::Flat(std::mem::take(bytes))
-                    }
-                    _ => CommandData::Iov(pieces),
-                }
-            }
-        })
+    // Port of erts/emulator/beam/io.c:1778 (erts_port_output): a driver with outputv receives
+    // the ErlIOVec, any other driver the flattened buffer.
+    let command = if drv.driver().has_outputv() {
+        command_pieces(data).map(CommandData::Iov)
     } else {
-        let mut pieces = Vec::new();
-        io_pieces(data, &mut pieces).map(|()| CommandData::Pieces(pieces))
+        super::iodata(data).map(CommandData::Flat)
     };
     let Some(command) = command else {
         // io.c:2160 bad_value: bad_port_signal with ERTS_PORT_SIG_FLG_BAD_OUTPUT;
@@ -274,18 +247,12 @@ pub(crate) fn output(
     if crate::trace::is_port_handle_traced_fl(handle, crate::trace::RECEIVE) {
         let views = match &command {
             CommandData::Flat(bytes) => vec![arinsal_drv::IoPiece::Copied(bytes)],
-            CommandData::Iov(pieces) => pieces
-                .iter()
-                .map(|piece| match piece {
-                    arinsal_drv::CommandPiece::Bytes(bytes) => arinsal_drv::IoPiece::Copied(bytes),
-                    arinsal_drv::CommandPiece::Refc(segment) => {
-                        arinsal_drv::IoPiece::Refc(segment.bytes())
-                    }
-                })
-                .collect(),
-            CommandData::Pieces(pieces) => io_views(pieces),
+            CommandData::Iov(pieces) => command_views(pieces),
         };
-        let segments = drv.outputv_trace_segments(&views);
+        let segments = match &command {
+            CommandData::Iov(pieces) => drv.outputv_trace_segments(pieces),
+            CommandData::Flat(_) => None,
+        };
         let tracer = if flags.bang { from } else { caller };
         trace_command_received(process, tracer, handle.id, &views, segments);
     }

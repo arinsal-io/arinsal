@@ -511,10 +511,6 @@ pub(crate) extern "C" fn has_prepared_code_on_load_1(
     i: u64,
 ) -> u64 {
     let [prepared] = crate::bif_table::bif_args::<1>(reg);
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
-    process.heap.note_bif_entry();
     crate::natives::bif::bif_ret(c_p, i, has_prepared_code_on_load(prepared))
 }
 

@@ -191,7 +191,6 @@ pub(crate) extern "C" fn iolist_size_1(c_p: *mut ProcessHeader, reg: *mut u64, i
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [arg] = crate::bif_table::bif_args::<1>(reg);
     let mut state = SizeState {
         iolist: IolistState::new(arg),
@@ -212,7 +211,6 @@ pub(crate) extern "C" fn iolist_size_continue_1(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [mref] = crate::bif_table::bif_args::<1>(reg);
     let state = mref
         .with_magic_payload_mut::<SizeHolder, _>(|holder| holder.0.take())
@@ -397,7 +395,6 @@ fn list_to_bitstring_bif(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [arg] = crate::bif_table::bif_args::<1>(reg);
     if iolist_to_binary && let Ok(view) = BinRef::try_from(arg) {
         return if view.bit_len() % 8 == 0 {
@@ -470,7 +467,6 @@ pub(crate) extern "C" fn list_to_bitstring_continue_1(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [mref] = crate::bif_table::bif_args::<1>(reg);
     let state = mref
         .with_magic_payload_mut::<L2bHolder, _>(|holder| holder.0.take())
@@ -573,7 +569,6 @@ pub(crate) extern "C" fn iolist_to_iovec_1(c_p: *mut ProcessHeader, reg: *mut u6
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [arg] = crate::bif_table::bif_args::<1>(reg);
     let badarg = || crate::natives::bif::bif_badarg(c_p);
     // `[]`, `Bin` and `[Bin]` need no traversal.
@@ -635,7 +630,6 @@ pub(crate) extern "C" fn iolist_to_iovec_continue_1(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [mref] = crate::bif_table::bif_args::<1>(reg);
     let state = mref
         .with_magic_payload_mut::<VecHolder, _>(|holder| holder.0.take())

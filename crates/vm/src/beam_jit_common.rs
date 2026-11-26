@@ -22,8 +22,7 @@ pub extern "C" fn beam_jit_call_bif(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return arinsal_term::THE_NON_VALUE;
     };
-    process.heap.note_bif_entry();
-    let live_hf_end = process.heap.bif_live_hf_end();
+    let live_hf_end = process.heap.mbuf_addr();
 
     let result = vbf(c_p, reg, instruction as u64);
 

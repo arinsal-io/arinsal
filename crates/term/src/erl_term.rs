@@ -1,7 +1,88 @@
 //! Tuple and list accessors of `erl_term.h`.
 
 use crate::Term;
-use crate::raw::{Cons, Tuple, Tuple2};
+use crate::raw::{Cons, Tuple, Tuple2, boxed_header};
+
+/// The type of a valid term, `tag_val_def`.
+// Port of the *_DEF numbers in erts/emulator/beam/erl_term.h, OTP-29.1.1.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TagValDef {
+    /// `LIST_DEF`.
+    List,
+    /// `TUPLE_DEF`.
+    Tuple,
+    /// `RECORD_DEF`.
+    Record,
+    /// `BIG_DEF`.
+    Big,
+    /// `REF_DEF`.
+    Ref,
+    /// `FLOAT_DEF`.
+    Float,
+    /// `FUN_DEF`.
+    Fun,
+    /// `EXTERNAL_PID_DEF`.
+    ExternalPid,
+    /// `EXTERNAL_PORT_DEF`.
+    ExternalPort,
+    /// `EXTERNAL_REF_DEF`.
+    ExternalRef,
+    /// `MAP_DEF`.
+    Map,
+    /// `BIN_REF_DEF`.
+    BinRef,
+    /// `BITSTRING_DEF`.
+    Bitstring,
+    /// `PID_DEF`.
+    Pid,
+    /// `PORT_DEF`.
+    Port,
+    /// `ATOM_DEF`.
+    Atom,
+    /// `NIL_DEF`.
+    Nil,
+    /// `SMALL_DEF`.
+    Small,
+    /// No valid term has this tag (`erl_assert_error("tag_val_def error")`).
+    Invalid,
+}
+
+/// `tag_val_def(x)`.
+// Port of erts/emulator/beam/erl_term.h (tag_val_def), OTP-29.1.1.
+#[inline(always)]
+pub fn tag_val_def(x: Term) -> TagValDef {
+    let word = x.bits();
+    if word & 3 == 1 {
+        return TagValDef::List;
+    }
+    if let Some(header) = boxed_header(x) {
+        return match header & 63 {
+            crate::ARITY => TagValDef::Tuple,
+            crate::RECORD => TagValDef::Record,
+            crate::POS_BIG | crate::NEG_BIG => TagValDef::Big,
+            crate::REF => TagValDef::Ref,
+            crate::FLOAT => TagValDef::Float,
+            crate::FUN => TagValDef::Fun,
+            crate::EXTERNAL_PID => TagValDef::ExternalPid,
+            crate::EXTERNAL_PORT => TagValDef::ExternalPort,
+            crate::EXTERNAL_REF => TagValDef::ExternalRef,
+            crate::MAP => TagValDef::Map,
+            crate::BIN_REF => TagValDef::BinRef,
+            crate::HEAP_BITS | crate::SUB_BITS => TagValDef::Bitstring,
+            _ => TagValDef::Invalid,
+        };
+    }
+    match word & 15 {
+        15 => TagValDef::Small,
+        3 => TagValDef::Pid,
+        7 => TagValDef::Port,
+        _ => match word & 63 {
+            0x0b => TagValDef::Atom,
+            0x3b => TagValDef::Nil,
+            _ => TagValDef::Invalid,
+        },
+    }
+}
 
 /// A list walk stopped at an improper tail or because its visitor returned an error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

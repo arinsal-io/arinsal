@@ -304,6 +304,15 @@ static void op_terms(ErlDrvPort port, State *st) {
     say("badext=%d;", erl_drv_output_term(me, ext2, N(ext2)));
     ErlDrvTermData deadport[] = {ERL_DRV_NIL};
     say("noport=%d;", erl_drv_output_term(ERL_DRV_PORT, deadport, N(deadport)));
+    /* A part of the binary over the heap limit references it; the message outlives the
+       driver's reference. A map with a duplicate key fails after the binary was built. */
+    ErlDrvTermData sub[] = {ERL_DRV_BINARY, (ErlDrvTermData)b, 80, 10};
+    say("sub=%d;", erl_drv_output_term(me, sub, N(sub)));
+    ErlDrvTermData dupbin[] = {
+        ERL_DRV_ATOM, driver_mk_atom("k"), ERL_DRV_BINARY, (ErlDrvTermData)b, 90, 0,
+        ERL_DRV_ATOM, driver_mk_atom("k"), ERL_DRV_INT, 2, ERL_DRV_MAP, 2};
+    say("dupbin=%d;", erl_drv_output_term(me, dupbin, N(dupbin)));
+    say("refc=%ld;", (long)driver_binary_get_refc(b));
     driver_free_binary(b);
 }
 

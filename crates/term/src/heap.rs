@@ -900,104 +900,6 @@ impl Default for Tuple3Chain {
     }
 }
 
-/// Build a list in input order inside one pre-reserved heap block.
-pub struct ConsHeapBuilder<'a, H: HeapAlloc + ?Sized> {
-    reservation: HeapReservation<'a, H>,
-    cur: *mut u64,
-    head: Term,
-    last: Option<*mut u64>,
-}
-impl<'a, H: HeapAlloc + ?Sized> ConsHeapBuilder<'a, H> {
-    /// Reserve space for at most `max_cells` cons cells.
-    /// Port of `HAlloc(p, 2 * max_cells)` in `erl_bif_lists.c:145-147`, OTP-29.1.1.
-    pub fn new(heap: &'a mut H, max_cells: usize) -> Result<Self, TermError> {
-        let words = max_cells.checked_mul(2).ok_or(TermError::SystemLimit)?;
-        let reservation = HeapReservation::new(heap, words);
-        let cur = reservation.cursor();
-        Ok(Self {
-            reservation,
-            cur,
-            head: Term::NIL,
-            last: None,
-        })
-    }
-
-    /// Append a cell after the previous cell in input order.
-    #[inline(always)]
-    pub fn push(&mut self, head: Term) {
-        let cell = self.cur;
-        assert!(
-            cell < self.reservation.limit(),
-            "cons builder exceeded reservation"
-        );
-        self.cur = cell.wrapping_add(2);
-        let term = Term::from_ptr(cell, 1);
-        match self.last {
-            Some(last) => store(last.wrapping_add(1), term.bits()),
-            None => self.head = term,
-        }
-        self.last = Some(cell);
-        // Port of the `CAR(hp) = value` store in `erl_bif_lists.c:750-756` and
-        // `:896-899`; the open CDR is written by the next push or `finish`.
-        store(cell, head.bits());
-    }
-
-    /// Close the list with `tail` and release unused reserved heap words.
-    /// Port of final RHS linking and `HEAP_TOP` advancement in `erl_bif_lists.c:148-163`.
-    pub fn finish(mut self, tail: Term) -> Term {
-        let result = match self.last.take() {
-            Some(last) => {
-                store(last.wrapping_add(1), tail.bits());
-                self.head
-            }
-            None => tail,
-        };
-        self.reservation.set_cursor(self.cur);
-        result
-    }
-
-    /// Finish a nonempty segment with an open tail so another heap block can follow it.
-    /// Port of the retained `result_cdr` slot in `erl_bif_lists.c:52-58`, OTP-29.1.1.
-    pub fn finish_open(mut self) -> Option<ConsHeapSegment> {
-        let segment = self.last.take().map(|last| ConsHeapSegment {
-            head: self.head,
-            last_cdr: last.wrapping_add(1) as usize,
-        });
-        self.reservation.set_cursor(self.cur);
-        segment
-    }
-}
-impl<H: HeapAlloc + ?Sized> Drop for ConsHeapBuilder<'_, H> {
-    fn drop(&mut self) {
-        if let Some(last) = self.last.take() {
-            store(last.wrapping_add(1), Term::NIL.bits());
-            self.reservation.set_cursor(self.cur);
-        }
-    }
-}
-
-/// A contiguous list segment whose final CDR can be linked to another segment.
-pub struct ConsHeapSegment {
-    head: Term,
-    last_cdr: usize,
-}
-
-impl ConsHeapSegment {
-    /// The cells written at the start of the free young-heap window
-    /// ([`ProcessHeap::halloc_window`]), in input order with each CDR naming the next cell; the
-    /// last CDR stays open. `None` when no cell was written.
-    // Port of the `result_cdr` chaining in erts/emulator/beam/erl_bif_lists.c
-    // (lists_append_onheap), OTP-29.1.1.
-    pub fn from_window_cells(cells: &mut [[u64; 2]]) -> Option<Self> {
-        let head = Term::from_ptr(cells.as_mut_ptr().cast(), 1);
-        let last = cells.last_mut()?;
-        Some(Self {
-            head,
-            last_cdr: &raw mut last[1] as usize,
-        })
-    }
-}
-
 /// An append-only list whose open tail can survive a BIF reduction trap.
 ///
 /// The caller must keep the heap stable while the chain is open. Trapping BIFs
@@ -1015,17 +917,6 @@ impl ConsHeapChain {
             head: Term::NIL,
             result_cdr: None,
         }
-    }
-
-    /// Join a completed contiguous segment to this list and keep its tail open.
-    /// Port of the result CDR link in `erl_bif_lists.c:121-132`, OTP-29.1.1.
-    pub fn append_segment(&mut self, segment: ConsHeapSegment) {
-        if let Some(result_cdr) = self.result_cdr {
-            store(result_cdr as *mut u64, segment.head.bits());
-        } else {
-            self.head = segment.head;
-        }
-        self.result_cdr = Some(segment.last_cdr);
     }
 
     /// Append one input-order cell with the same heap-fragment slack as `HAllocX`.
@@ -2145,10 +2036,6 @@ pub struct ProcessHeap {
     /// `p->msg_frag`: received messages whose data stays in their heap fragments until the
     /// next collection.
     pub(crate) msg_frag: Vec<MsgFrag>,
-    /// `c_p->mbuf` at the entry of the BIF whose epilogue collects: every fragment in front
-    /// of it was allocated by that BIF (the JIT's spilled `live_hf_end`), or
-    /// `ERTS_INVALID_HFRAG_PTR`.
-    live_frag_mark: std::cell::Cell<usize>,
     /// `c_p->live_hf_end`: the mark saved when a BIF trapped with collection disabled, or
     /// `ERTS_INVALID_HFRAG_PTR`; the collection that follows the continuation uses it instead
     /// of that call's own mark.
@@ -2342,7 +2229,6 @@ impl ProcessHeap {
             self.words = WordBlock::default();
         }
         self.old_words = WordBlock::default();
-        self.live_frag_mark.set(INVALID_HFRAG);
         self.live_frag_saved.set(INVALID_HFRAG);
     }
 
@@ -2493,7 +2379,6 @@ impl ProcessHeap {
             abandoned_used: 0,
             abandoned_high_water: 0,
             msg_frag: Vec::new(),
-            live_frag_mark: std::cell::Cell::new(INVALID_HFRAG),
             live_frag_saved: std::cell::Cell::new(INVALID_HFRAG),
             owners: LazyOwners::default(),
         }
@@ -2671,7 +2556,7 @@ impl ProcessHeap {
     /// Port of erts/emulator/beam/erl_process.h:997-999 (`HEAP_LIMIT`), OTP-29.1.1. Uses only
     /// `c_p->htop` and `c_p->stop` so the HAlloc fast path stays in the erts process prefix.
     #[inline(always)]
-    fn heap_limit_addr(&self) -> usize {
+    pub fn heap_limit_addr(&self) -> usize {
         let top = self.abi.htop as usize;
         let red = (self.abi.stop as usize).wrapping_sub(crate::S_REDZONE << 3);
         if red < top { top } else { red }
@@ -2723,32 +2608,12 @@ impl ProcessHeap {
         self.abi.stop = (self.abi.stop as usize).wrapping_add_signed(delta) as *mut u64;
         self.bif_hidden_words = words;
     }
-    /// The free young-heap window `[HEAP_TOP, HEAP_LIMIT)` of the process as a slice, for BIF
-    /// loops that fill cells by index and then publish `HEAP_TOP` once with
-    /// [`ProcessHeap::commit_window`]. `None` for a detached heap, whose allocations never touch
-    /// the young heap.
-    // Port of erts/emulator/beam/erl_process.h:990-998 (HEAP_LIMIT), OTP-29.1.1.
+    /// `HeapWordsLeft(p)` of a process that owns a heap.
+    // Port of erts/emulator/beam/erl_vm.h (HeapWordsLeft), OTP-29.1.1.
     #[inline(always)]
-    pub fn halloc_window(&mut self) -> Option<&mut [u64]> {
-        if self.abi.heap.is_null() {
-            return None;
-        }
-        let base = self.abi.heap as usize;
-        let top = self.abi.htop as usize;
-        let limit = self.heap_limit_addr();
-        let (lo, hi) = (top.wrapping_sub(base) >> 3, limit.wrapping_sub(base) >> 3);
-        self.words.words_mut().get_mut(lo..hi)
-    }
-    /// Publish `words` window words as allocated: `HEAP_TOP += words`.
-    #[inline(always)]
-    pub fn commit_window(&mut self, words: usize) {
-        self.abi.htop = self.abi.htop.wrapping_add(words);
-    }
-    /// The list term of the cons cell `word_offset` words above the current `HEAP_TOP`; it
-    /// designates window cells that the caller has written (and commits before use).
-    #[inline(always)]
-    pub fn window_list_term(&self, word_offset: usize) -> Term {
-        Term((self.abi.htop as u64).wrapping_add((word_offset as u64) << 3) | 1)
+    pub fn heap_words_left(&self) -> usize {
+        debug_assert!(!self.abi.heap.is_null());
+        self.heap_limit_addr().wrapping_sub(self.abi.htop as usize) >> 3
     }
     /// Young-heap words available to `HAlloc` before it uses a fragment.
     // Port of erts/emulator/beam/erl_vm.h:150-175 (HAllocX/HeapWordsLeft), OTP-29.1.1.
@@ -2944,7 +2809,7 @@ impl ProcessHeap {
         let hp = self.alloc_halloc(words);
         store(hp, ((len as u64) << 6) | ARITY);
         let mut dst = hp.wrapping_add(1);
-        while let Ok(cons) = crate::raw::Cons::try_from(list) {
+        while let Some(cons) = crate::raw::Cons::list_val(list) {
             store(dst, cons.head().bits());
             dst = dst.wrapping_add(1);
             list = cons.tail();
@@ -3593,36 +3458,24 @@ impl ProcessHeap {
         self.abi.off_heap.overhead > self.abi.bin_vheap_sz
     }
 
-    /// Whether the epilogue of a BIF call collects: collection is enabled and heap fragments
-    /// outgrew the free young area or the off-heap binary overhead passed its limit.
-    // Port of erts/emulator/beam/erl_gc.h (ERTS_IS_GC_DESIRED) and erl_gc.c
-    // (erts_gc_after_bif_call_lhf), OTP-29.1.1: one decision for both conditions, so a BIF
-    // that trips both is collected once.
+    /// Whether the epilogue of a BIF call enters `erts_gc_after_bif_call_lhf`: heap fragments
+    /// outgrew the free young area, the off-heap binary overhead passed its limit, or
+    /// `F_FORCE_GC`/`F_DISABLE_GC` is set (disabled collection still books `live_hf_end`
+    /// there on the first trap).
+    // Port of erts/emulator/beam/erl_gc.h:131-142 (ERTS_IS_GC_AFTER_BIF_DESIRED), OTP-29.1.1.
     #[inline(always)]
     pub fn gc_after_bif_desired(&self) -> bool {
-        let desired =
-            self.gc_enabled() & (self.gc_desired() | self.bin_vheap_gc_due() | self.force_gc());
-        if !desired {
-            self.live_frag_mark.set(INVALID_HFRAG);
-        }
-        desired
+        self.gc_desired()
+            | self.bin_vheap_gc_due()
+            | (self.abi.flags & (pflags::F_FORCE_GC | pflags::F_DISABLE_GC) != 0)
     }
 
-    /// Record the fragment list as a BIF starts: the fragments added after this point are
-    /// the BIF's and completely live when its epilogue collects.
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:385 (`mbuf` spilled in
-    // `emit_call_light_bif_shared`), OTP-29.1.1.
+    /// `c_p->mbuf` as an address: the `live_hf_end` a BIF call spills before the BIF runs.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:598 (beam_jit_call_bif:
+    // `live_hf_end = c_p->mbuf`), OTP-29.1.1.
     #[inline(always)]
-    pub fn note_bif_entry(&self) {
-        self.live_frag_mark.set(self.abi.mbuf.as_ptr() as usize);
-    }
-
-    /// `c_p->mbuf` as the running BIF found it at its entry: the `live_hf_end` its call
-    /// fragment spilled.
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:385 (`mbuf` spilled in
-    // `emit_call_light_bif_shared`), OTP-29.1.1.
-    pub fn bif_live_hf_end(&self) -> usize {
-        self.live_frag_mark.get()
+    pub fn mbuf_addr(&self) -> usize {
+        self.abi.mbuf.as_ptr() as usize
     }
 
     /// A BIF disables collection to trap: keep its `live_hf_end` as `c_p->live_hf_end`.

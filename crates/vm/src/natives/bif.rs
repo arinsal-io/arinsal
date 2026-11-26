@@ -125,14 +125,10 @@ pub(crate) fn erts_bif_prep_trap(
     let arity = trap.args.len();
     debug_assert!(arity <= 4, "BIF_TRAP passes at most four arguments");
     // `erts_set_gc_state(c_p, 0)` of a body whose trap state holds heap terms (bif.c
-    // erts_dsend_export_trap_context); erl_gc.c erts_gc_after_bif_call_lhf: the first trap
-    // with F_DISABLE_GC saves live_hf_end.
+    // erts_dsend_export_trap_context). The call fragment's erts_gc_after_bif_call_lhf saves
+    // live_hf_end on the first trap with F_DISABLE_GC.
     if trap.gc_disabled {
         process.set_gc_enabled(false);
-    }
-    if !process.heap.gc_enabled() {
-        let live_hf_end = process.heap.bif_live_hf_end();
-        process.heap.save_live_frags_mark(live_hf_end);
     }
     reg[..arity].copy_from_slice(&trap.args);
     process.gc_live = arity;
@@ -297,7 +293,6 @@ pub(crate) extern "C" fn monitor_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u6
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let args = crate::bif_table::bif_args::<2>(reg);
     let result = monitor(process, reg, &args);
     bif_ret(c_p, i, result)
@@ -309,7 +304,6 @@ pub(crate) extern "C" fn monitor_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u6
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let args = crate::bif_table::bif_args::<3>(reg);
     let result = monitor(process, reg, &args);
     bif_ret(c_p, i, result)
@@ -321,7 +315,6 @@ pub(crate) extern "C" fn demonitor_1(c_p: *mut ProcessHeader, reg: *mut u64, i: 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let args = crate::bif_table::bif_args::<1>(reg);
     let result = demonitor(process, &args);
     bif_ret(c_p, i, result)
@@ -333,7 +326,6 @@ pub(crate) extern "C" fn demonitor_2(c_p: *mut ProcessHeader, reg: *mut u64, i: 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let args = crate::bif_table::bif_args::<2>(reg);
     let result = demonitor(process, &args);
     bif_ret(c_p, i, result)
@@ -659,7 +651,6 @@ pub(crate) extern "C" fn erts_internal_group_leader_2(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [leader, target] = crate::bif_table::bif_args::<2>(reg);
     let result = group_leader_2(process, leader, target);
     bif_ret(c_p, i, result)
@@ -687,7 +678,6 @@ pub(crate) extern "C" fn process_flag_2(c_p: *mut ProcessHeader, reg: *mut u64, 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [flag, value] = crate::bif_table::bif_args::<2>(reg);
     let result = process_flag(process, reg, flag, value);
     bif_ret(c_p, i, result)
@@ -904,21 +894,43 @@ fn erl_send(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [to, msg] = crate::bif_table::bif_args::<2>(reg);
-    let result = match do_send(process, reg, to, msg, SendOptions::default()) {
-        Ok(Sent::Done) => send_return(process, msg),
-        Ok(Sent::NoConnect) => Ok(msg),
-        // The sender is suspended on the busy port; the send is redone through the send/2
-        // export once it is resumed.
-        Ok(Sent::Yield) => Err(send_yield(
-            process,
-            crate::bif_table::BIF_ERLANG_SEND_2,
-            vec![to, msg],
-        )),
-        Ok(Sent::YieldReturn) => send_yield_return(process, msg),
-        Ok(Sent::YieldContinue(ctx)) => send_yield_continue(process, ctx, msg),
-        Err(error) => Err(error),
+    let mut refp = Term::NIL;
+    let mut ctxp = None;
+    let result = do_send(
+        process,
+        reg,
+        to,
+        msg,
+        SendOptions::default(),
+        &mut refp,
+        &mut ctxp,
+    );
+    let result = if result >= 0 {
+        send_return(process, msg)
+    } else {
+        match result {
+            SEND_NOCONNECT => Ok(msg),
+            // The sender is suspended on the busy port; the send is redone through the send/2
+            // export once it is resumed.
+            SEND_YIELD => Err(send_yield(
+                process,
+                crate::bif_table::BIF_ERLANG_SEND_2,
+                vec![to, msg],
+            )),
+            SEND_YIELD_RETURN => send_yield_return(process, msg),
+            SEND_AWAIT_RESULT => send_await_result(process, refp, msg, msg),
+            SEND_BADARG => Err(badarg()),
+            SEND_SYSTEM_LIMIT => Err(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT)),
+            SEND_USER_ERROR => Err(VmError::Freason(arinsal_term::exc::EXC_ERROR)),
+            SEND_INTERNAL_ERROR => Err(VmError::Freason(arinsal_term::exc::EXC_INTERNAL_ERROR)),
+            SEND_YIELD_CONTINUE => send_yield_continue(
+                process,
+                ctxp.expect("SEND_YIELD_CONTINUE carries its dist context"),
+                msg,
+            ),
+            _ => unreachable!("invalid send result code {result}"),
+        }
     };
     bif_ret(c_p, i, result)
 }
@@ -951,7 +963,6 @@ pub(crate) extern "C" fn dsend_continue_trap_1(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [context] = bif_args::<1>(reg);
     let Some(sender) = process.self_pid() else {
         return bif_badarg(c_p);
@@ -1032,11 +1043,47 @@ fn send_yield_return(process: &mut Process, value: Term) -> Result<Term, VmError
     )))
 }
 
+/// Trap to the preloaded `erts_internal:await_port_send_result/3` export with the reference
+/// and the BIF-specific busy and success values.
+// Port of erts/emulator/beam/bif.c (`erl_send`, `send_3`: SEND_AWAIT_RESULT) and
+// erts/preloaded/src/erts_internal.erl (`await_port_send_result/3`), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn send_await_result(
+    _process: &mut Process,
+    reference: Term,
+    busy: Term,
+    ok: Term,
+) -> Result<Term, VmError> {
+    let entry = crate::export::active_export_entry((
+        atoms::ERTS_INTERNAL,
+        atoms::AWAIT_PORT_SEND_RESULT,
+        3,
+    ))
+    .expect("erts_internal:await_port_send_result/3 is preloaded")
+    .as_ref();
+    Err(VmError::TrapExport(crate::ExportTrap::new(
+        entry,
+        vec![reference, busy, ok],
+    )))
+}
+
 /// `do_send`: every local destination (internal pid, alias, registered name, `{Name, node()}`,
 /// port) is sent from `c_p`; only `remote_send` reaches the scheduler's distribution state.
 /// A sender with trace hooks (`trace_send`, seq trace, `save_calls`) evaluates them with the
 /// scheduler's data, which Arinsal's trace evaluation needs.
 // Port of erts/emulator/beam/bif.c (do_send, remote_send), OTP-29.1.1.
+const SEND_NOCONNECT: isize = -1;
+const SEND_YIELD: isize = -2;
+const SEND_YIELD_RETURN: isize = -3;
+const SEND_BADARG: isize = -4;
+const SEND_USER_ERROR: isize = -5;
+const SEND_INTERNAL_ERROR: isize = -6;
+const SEND_AWAIT_RESULT: isize = -7;
+const SEND_YIELD_CONTINUE: isize = -8;
+const SEND_SYSTEM_LIMIT: isize = -9;
+
+// Port of erts/emulator/beam/bif.c (`do_send`), OTP-29.1.1.
 #[inline(always)]
 fn do_send(
     process: &mut Process,
@@ -1044,23 +1091,27 @@ fn do_send(
     to: Term,
     msg: Term,
     opts: SendOptions,
-) -> Result<Sent, VmError> {
-    if !crate::trace::send_hooks_idle(process) {
-        return do_send_hooked(process, reg, to, msg, opts);
-    }
-    // is_internal_pid(to): erts_proc_lookup_raw, then erts_send_message.
-    if !opts.priority
+    refp: &mut Term,
+    ctxp: &mut Option<crate::dist::DsigSendContext>,
+) -> isize {
+    let result = if !crate::trace::send_hooks_idle(process) {
+        do_send_hooked(process, reg, to, msg, opts, refp, ctxp)
+    } else if !opts.priority
         && let Some(pid) = Pid::from_term(to)
     {
-        return match process.send_to_pid_idle(pid, msg) {
-            Ok(_) => Ok(Sent::Done),
-            Err(_) => Err(badarg()),
+        let Some(sender) = process.self_pid() else {
+            return SEND_INTERNAL_ERROR;
         };
-    }
-    if crate::dist::is_remote_target(to)? {
-        return remote_send(process, reg, to, msg, opts);
-    }
-    do_send_local(process, to, msg, opts)
+        process.send_to_pid_idle(sender, pid, msg);
+        return 0;
+    } else {
+        match crate::dist::is_remote_target(to) {
+            Ok(true) => remote_send(process, reg, to, msg, opts, ctxp),
+            Ok(false) => do_send_local(process, to, msg, opts, refp),
+            Err(error) => Err(error),
+        }
+    };
+    result.unwrap_or_else(send_code_from_error)
 }
 
 /// The local arms of `do_send` other than an internal pid without `priority`: an alias, a
@@ -1072,9 +1123,10 @@ fn do_send_local(
     to: Term,
     msg: Term,
     opts: SendOptions,
-) -> Result<Sent, VmError> {
+    refp: &mut Term,
+) -> Result<isize, VmError> {
     let sent = process.send_message_prio(None, None, to, msg, opts.priority, !opts.nosuspend)?;
-    Ok(Sent::from_port(sent))
+    Ok(send_code_from_port(sent, refp))
 }
 
 /// `do_send` of a sender with trace hooks: `trace_send`, the seq trace token and
@@ -1088,12 +1140,14 @@ fn do_send_hooked(
     to: Term,
     msg: Term,
     opts: SendOptions,
-) -> Result<Sent, VmError> {
+    refp: &mut Term,
+    ctxp: &mut Option<crate::dist::DsigSendContext>,
+) -> Result<isize, VmError> {
     if crate::trace::saves_calls(process) {
         crate::trace::save_call(process, crate::trace::SavedCall::Send);
     }
     if crate::dist::is_remote_target(to)? {
-        return remote_send(process, reg, to, msg, opts);
+        return remote_send(process, reg, to, msg, opts, ctxp);
     }
     with_sched(process, reg, |vm, process, ctx| {
         let sent = process.send_message_prio(
@@ -1104,7 +1158,7 @@ fn do_send_hooked(
             opts.priority,
             !opts.nosuspend,
         )?;
-        Ok(Sent::from_port(sent))
+        Ok(send_code_from_port(sent, refp))
     })?
 }
 
@@ -1119,7 +1173,8 @@ fn remote_send(
     to: Term,
     msg: Term,
     opts: SendOptions,
-) -> Result<Sent, VmError> {
+    ctxp: &mut Option<crate::dist::DsigSendContext>,
+) -> Result<isize, VmError> {
     use crate::dist::RemoteSendOutcome;
     with_sched(
         process,
@@ -1142,7 +1197,7 @@ fn remote_send(
                     "send",
                     &[msg, to],
                 );
-                Ok(Sent::Done)
+                Ok(0)
             }
             RemoteSendOutcome::Continue(send_ctx) => {
                 crate::trace::emit_process(
@@ -1152,41 +1207,39 @@ fn remote_send(
                     "send",
                     &[msg, to],
                 );
-                Ok(Sent::YieldContinue(send_ctx))
+                *ctxp = Some(send_ctx);
+                Ok(SEND_YIELD_CONTINUE)
             }
-            RemoteSendOutcome::Yield => Ok(Sent::YieldReturn),
-            RemoteSendOutcome::NotConnected => Ok(Sent::NoConnect),
-            RemoteSendOutcome::WouldSuspend => Ok(Sent::Yield),
+            RemoteSendOutcome::Yield => Ok(SEND_YIELD_RETURN),
+            RemoteSendOutcome::NotConnected => Ok(SEND_NOCONNECT),
+            RemoteSendOutcome::WouldSuspend => Ok(SEND_YIELD),
             RemoteSendOutcome::NotRemote => Err(badarg()),
         },
     )?
 }
 
-/// The non-error results of `do_send` (its `Sint` result codes).
-enum Sent {
-    /// `result >= 0`.
-    Done,
-    /// `SEND_NOCONNECT`: dropped, the node is not connected.
-    NoConnect,
-    /// `SEND_YIELD`: nothing was sent; with `suspend` on the sender is suspended on the busy
-    /// port (`erts_suspend`).
-    Yield,
-    /// `SEND_YIELD_RETURN`: sent, and the sender is suspended on the busy port.
-    YieldReturn,
-    /// `SEND_YIELD_CONTINUE`: fragments of a distributed signal are left in the context.
-    YieldContinue(crate::dist::DsigSendContext),
+/// `port_common`'s `erts_port_command` outcome and `do_send` error translation.
+// Port of erts/emulator/beam/bif.c (do_send: port_common), OTP-29.1.1.
+#[inline(always)]
+fn send_code_from_port(sent: crate::port::PortSend, _refp: &mut Term) -> isize {
+    match sent {
+        crate::port::PortSend::Sent => 0,
+        crate::port::PortSend::SentSuspended => SEND_YIELD_RETURN,
+        crate::port::PortSend::Busy => SEND_YIELD,
+    }
 }
 
-impl Sent {
-    /// `port_common`'s mapping of the `erts_port_command` result (`ERTS_PORT_OP_*`).
-    // Port of erts/emulator/beam/bif.c (do_send: port_common), OTP-29.1.1.
-    #[inline(always)]
-    fn from_port(sent: crate::port::PortSend) -> Self {
-        match sent {
-            crate::port::PortSend::Sent => Self::Done,
-            crate::port::PortSend::SentSuspended => Self::YieldReturn,
-            crate::port::PortSend::Busy => Self::Yield,
+/// Convert the existing scheduler/helper errors to the `SEND_*` result consumed by `erl_send`.
+// Port of erts/emulator/beam/bif.c (do_send result codes), OTP-29.1.1.
+fn send_code_from_error(error: VmError) -> isize {
+    match error {
+        VmError::Trap(_) => SEND_BADARG,
+        VmError::Freason(reason) if reason == arinsal_term::exc::EXC_SYSTEM_LIMIT => {
+            SEND_SYSTEM_LIMIT
         }
+        VmError::Freason(reason) if reason == arinsal_term::exc::EXC_ERROR => SEND_USER_ERROR,
+        VmError::Yield => SEND_YIELD,
+        _ => SEND_INTERNAL_ERROR,
     }
 }
 
@@ -1196,7 +1249,6 @@ pub(crate) extern "C" fn send_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [to, msg, list] = crate::bif_table::bif_args::<3>(reg);
     let Some(opts) = send_options(list) else {
         // `BIF_P->fvalue = am_badopt; BADARG | EXF_HAS_EXT_INFO`.
@@ -1204,23 +1256,38 @@ pub(crate) extern "C" fn send_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) 
         return bif_ret(c_p, i, Err(error));
     };
     let ok = Term::atom(atoms::OK);
-    let result = match do_send(process, reg, to, msg, opts) {
-        Ok(Sent::Done) => send_return(process, ok),
-        Ok(Sent::NoConnect) => Ok(Term::atom(if opts.noconnect {
-            atoms::NOCONNECT
-        } else {
-            atoms::OK
-        })),
-        Ok(Sent::Yield) if opts.nosuspend => Ok(Term::atom(atoms::NOSUSPEND)),
-        Ok(Sent::Yield) => Err(send_yield(
-            process,
-            crate::bif_table::BIF_ERLANG_SEND_3,
-            vec![to, msg, list],
-        )),
-        Ok(Sent::YieldReturn) if opts.nosuspend => Ok(Term::atom(atoms::NOSUSPEND)),
-        Ok(Sent::YieldReturn) => send_yield_return(process, ok),
-        Ok(Sent::YieldContinue(ctx)) => send_yield_continue(process, ctx, ok),
-        Err(error) => Err(error),
+    let mut refp = Term::NIL;
+    let mut ctxp = None;
+    let code = do_send(process, reg, to, msg, opts, &mut refp, &mut ctxp);
+    let result = if code >= 0 {
+        send_return(process, ok)
+    } else {
+        match code {
+            SEND_NOCONNECT => Ok(Term::atom(if opts.noconnect {
+                atoms::NOCONNECT
+            } else {
+                atoms::OK
+            })),
+            SEND_YIELD if opts.nosuspend => Ok(Term::atom(atoms::NOSUSPEND)),
+            SEND_YIELD => Err(send_yield(
+                process,
+                crate::bif_table::BIF_ERLANG_SEND_3,
+                vec![to, msg, list],
+            )),
+            SEND_YIELD_RETURN if opts.nosuspend => Ok(Term::atom(atoms::NOSUSPEND)),
+            SEND_YIELD_RETURN => send_yield_return(process, ok),
+            SEND_AWAIT_RESULT => send_await_result(process, refp, Term::atom(atoms::NOSUSPEND), ok),
+            SEND_BADARG => Err(badarg()),
+            SEND_SYSTEM_LIMIT => Err(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT)),
+            SEND_USER_ERROR => Err(VmError::Freason(arinsal_term::exc::EXC_ERROR)),
+            SEND_INTERNAL_ERROR => Err(VmError::Freason(arinsal_term::exc::EXC_INTERNAL_ERROR)),
+            SEND_YIELD_CONTINUE => send_yield_continue(
+                process,
+                ctxp.expect("SEND_YIELD_CONTINUE carries its dist context"),
+                ok,
+            ),
+            _ => unreachable!("invalid send result code {code}"),
+        }
     };
     bif_ret(c_p, i, result)
 }
@@ -1294,7 +1361,6 @@ pub(crate) fn bif_process<const N: usize>(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let args = bif_args::<N>(reg);
     bif_ret(c_p, i, body(process, args))
 }
@@ -1314,7 +1380,6 @@ pub(crate) fn bif_sched<const N: usize>(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let args = bif_args::<N>(reg);
     let result = with_sched(process, reg, |vm, process, ctx| {
         body(vm, process, ctx, args)
@@ -2173,7 +2238,6 @@ pub(crate) extern "C" fn error_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [reason, arguments] = bif_args::<2>(reg);
     error_with_value(
         c_p,
@@ -2195,7 +2259,6 @@ pub(crate) extern "C" fn nif_error_2(c_p: *mut ProcessHeader, reg: *mut u64, _i:
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [reason, arguments] = bif_args::<2>(reg);
     error_with_value(
         c_p,
@@ -2211,7 +2274,6 @@ pub(crate) extern "C" fn error_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [reason, arguments, options] = bif_args::<3>(reg);
     if let Some(info) = crate::exceptions::error_info_term(options) {
         error_with_value(
@@ -2256,7 +2318,6 @@ pub(crate) extern "C" fn atom_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64, 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [term] = bif_args::<1>(reg);
     let Some(name) = term.as_atom().and_then(|atom| global_atoms().text(atom)) else {
         return bif_badarg(c_p);
@@ -2330,10 +2391,6 @@ pub(crate) extern "C" fn list_to_existing_atom_1(
 }
 
 fn atom_from_list(c_p: *mut ProcessHeader, reg: *mut u64, existing: bool) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
-    process.heap.note_bif_entry();
     let [list] = bif_args::<1>(reg);
     let mut bytes = [0; MAX_ATOM_BYTES];
     let written = match unicode_list_bytes(list, &mut bytes) {
@@ -2362,7 +2419,6 @@ pub(crate) extern "C" fn phash_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [term, range_term] = bif_args::<2>(reg);
     let Some(range) = crate::natives::raw::integer(range_term).and_then(|n| n.to_u64()) else {
         return bif_badarg(c_p);
@@ -2485,7 +2541,6 @@ fn float_to_list_output(c_p: *mut ProcessHeader, args: &[Term]) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let mut buffer = arinsal_float::FloatBuffer::new();
     let option_list = args.get(1).copied().unwrap_or(Term::NIL);
     let Some(length) = float_to_charbuf(args[0], option_list, &mut buffer) else {
@@ -2514,7 +2569,6 @@ fn float_to_binary_output(c_p: *mut ProcessHeader, args: &[Term]) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let mut buffer = arinsal_float::FloatBuffer::new();
     let option_list = args.get(1).copied().unwrap_or(Term::NIL);
     let Some(length) = float_to_charbuf(args[0], option_list, &mut buffer) else {
@@ -2534,7 +2588,6 @@ pub(crate) extern "C" fn list_to_float(c_p: *mut ProcessHeader, reg: *mut u64, _
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [list] = bif_args::<1>(reg);
     let mut bytes = Vec::new();
     let mut tail = list;
@@ -2569,7 +2622,6 @@ pub(crate) extern "C" fn binary_to_float(c_p: *mut ProcessHeader, reg: *mut u64,
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [binary] = bif_args::<1>(reg);
     let Some(bytes) = arinsal_term::raw::BinRef::try_from(binary)
         .ok()
@@ -2615,7 +2667,6 @@ fn integer_to_binary_for_base(c_p: *mut ProcessHeader, args: &[Term]) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let result = if args.len() == 1 {
         arinsal_arith::integer_to_binary_decimal(
             args[0],
@@ -2725,7 +2776,6 @@ pub(crate) extern "C" fn make_tuple_2(c_p: *mut ProcessHeader, reg: *mut u64, _i
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [n, initial] = bif_args::<2>(reg);
     let Some(n) = make_tuple_arity(n) else {
         return bif_badarg(c_p);
@@ -2739,7 +2789,6 @@ pub(crate) extern "C" fn make_tuple_3(c_p: *mut ProcessHeader, reg: *mut u64, _i
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [n, initial, list] = bif_args::<3>(reg);
     let Some(limit) = make_tuple_arity(n) else {
         return bif_badarg(c_p);
@@ -2756,7 +2805,6 @@ pub(crate) extern "C" fn append_element_2(c_p: *mut ProcessHeader, reg: *mut u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [tuple, value] = bif_args::<2>(reg);
     let Some(source) = arinsal_term::raw::Tuple::try_from(tuple)
         .ok()
@@ -2773,7 +2821,6 @@ pub(crate) extern "C" fn delete_element_2(c_p: *mut ProcessHeader, reg: *mut u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [index, tuple] = bif_args::<2>(reg);
     let Ok(source) = arinsal_term::raw::Tuple::try_from(tuple) else {
         return bif_badarg(c_p);
@@ -2793,7 +2840,6 @@ pub(crate) extern "C" fn insert_element_3(c_p: *mut ProcessHeader, reg: *mut u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [index, tuple, value] = bif_args::<3>(reg);
     let Ok(source) = arinsal_term::raw::Tuple::try_from(tuple) else {
         return bif_badarg(c_p);
@@ -2941,7 +2987,6 @@ pub(crate) extern "C" fn list_to_pid_1(c_p: *mut ProcessHeader, reg: *mut u64, _
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [chars] = bif_args::<1>(reg);
     match crate::natives::proc::list_to_pid(process, chars) {
         Ok(term) => crate::native_hooks::raw(term),

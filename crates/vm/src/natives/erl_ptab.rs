@@ -252,7 +252,6 @@ pub(crate) extern "C" fn ptab_list_continue_2(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let reds_left = process.heap.abi.fcalls.max(0) as u32;
     let result = magic_ref.with_magic_payload_mut::<TrapContext<PtabListBifData>, _>(|state| {
         let state = &mut state.0;
@@ -288,7 +287,6 @@ fn ptab_list(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, processes: bool) ->
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let reds_left = process.heap.abi.fcalls.max(0) as u32;
 
     let Some(runtime) = process.runtime.as_ref() else {

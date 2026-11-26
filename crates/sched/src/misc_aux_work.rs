@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::sync::{Arc, OnceLock};
 
-use crate::{ErtsSchedulerSleepInfo, ssi, thr_queue::ThrQueue};
+use crate::{ErtsSchedulerSleepInfo, thr_queue::ThrQueue};
 
 /// An owned, type-erased aux-work argument. The queue entry consumes it exactly once.
 pub type Argument = Box<dyn Any + Send + 'static>;
@@ -28,15 +28,13 @@ pub(crate) struct ErtsMiscAuxWorkInfo {
 // Port of erts/emulator/beam/erl_process.c:1815-1842 (init_misc_aux_work), OTP-29.1.1.
 pub(crate) struct ErtsMiscAuxWorkQueues {
     queues: Vec<ThrQueue<ErtsMiscAuxWorkInfo>>,
-    ssi: Vec<Arc<ErtsSchedulerSleepInfo>>,
 }
 
 impl ErtsMiscAuxWorkQueues {
     /// Build tids in OTP order: standard aux thread 0, then normal schedulers 1..N.
     pub(crate) fn new(ssi: Vec<Arc<ErtsSchedulerSleepInfo>>) -> Self {
         Self {
-            queues: (0..ssi.len()).map(|_| ThrQueue::new()).collect(),
-            ssi,
+            queues: ssi.into_iter().map(ThrQueue::with_notify).collect(),
         }
     }
 
@@ -47,26 +45,7 @@ impl ErtsMiscAuxWorkQueues {
             .queues
             .get(tid)
             .expect("misc aux work tid is in the initialized queue array");
-        let ssi = &self.ssi[tid];
         queue.push(ErtsMiscAuxWorkInfo { func, arg });
-
-        let flags = super::ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC;
-        if ssi.aux_work.load(std::sync::atomic::Ordering::Relaxed) & flags != flags {
-            let previous = ssi
-                .aux_work
-                .fetch_or(flags, std::sync::atomic::Ordering::Release);
-            if previous & flags != flags {
-                ssi::erts_sched_poke(ssi, || ssi.erts_check_io_interrupt());
-            }
-        }
-    }
-
-    /// Whether the selected queue has any published work.
-    pub(crate) fn is_empty(&self, tid: usize) -> bool {
-        self.queues
-            .get(tid)
-            .expect("misc aux work tid is in the initialized queue array")
-            .is_empty()
     }
 
     /// Dequeue one entry from the selected queue.
@@ -75,6 +54,23 @@ impl ErtsMiscAuxWorkQueues {
             .get(tid)
             .expect("misc aux work tid is in the initialized queue array")
             .pop()
+    }
+
+    /// Run `misc_aux_work_clean` after a consumer drains its selected queue.
+    // Port of erts/emulator/beam/erl_process.c:1845-1861 (misc_aux_work_clean), OTP-29.1.1.
+    pub(crate) fn clean(&self, tid: usize) -> crate::thr_queue::CleanState {
+        self.queues
+            .get(tid)
+            .expect("misc aux work tid is in the initialized queue array")
+            .clean()
+    }
+
+    /// The cleanup epoch reported by the selected queue.
+    pub(crate) fn need_thr_progress(&self, tid: usize) -> u64 {
+        self.queues
+            .get(tid)
+            .expect("misc aux work tid is in the initialized queue array")
+            .need_thr_progress()
     }
 }
 
@@ -129,9 +125,61 @@ where
     (invoke_callback::<F>, boxed_arg(callback))
 }
 
+/// The `func` of a shared callback: every queue entry holds one `Arc` clone of the callback.
+pub(crate) fn run_shared_callback(arg: Argument) {
+    (*take_boxed_arg::<Arc<dyn Fn() + Send + Sync + 'static>>(arg))();
+}
+
 fn invoke_callback<F>(arg: Argument)
 where
     F: FnOnce() + Send + 'static,
 {
     take_boxed_arg::<F>(arg)();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ssi, thr_progress};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static POLL_INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
+
+    fn count_poll_interrupt() {
+        POLL_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn discard(_: Argument) {}
+
+    fn init_progress() {
+        static INIT: OnceLock<()> = OnceLock::new();
+        INIT.get_or_init(|| {
+            let _ = thr_progress::init(0, 1, 4);
+            crate::thr_queue::erts_thr_q_init(1);
+        });
+    }
+
+    #[test]
+    fn notification_pokes_once_for_each_misc_flag_transition() {
+        init_progress();
+        POLL_INTERRUPTS.store(0, Ordering::Relaxed);
+        let ssi = Arc::new(ErtsSchedulerSleepInfo::new(0, count_poll_interrupt));
+        let queues = ErtsMiscAuxWorkQueues::new(vec![Arc::clone(&ssi)]);
+        let sleeping = ssi::ERTS_SSI_FLG_SLEEPING | ssi::ERTS_SSI_FLG_POLL_SLEEPING;
+
+        ssi.flags.store(sleeping, Ordering::SeqCst);
+        queues.push(0, discard, Box::new(()));
+        queues.push(0, discard, Box::new(()));
+        similar_asserts::assert_eq!(POLL_INTERRUPTS.load(Ordering::Relaxed), 1);
+
+        drop(queues.pop(0).unwrap());
+        drop(queues.pop(0).unwrap());
+        let misc = crate::ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC;
+        ssi.aux_work.fetch_and(!misc, Ordering::AcqRel);
+
+        ssi.flags.store(sleeping, Ordering::SeqCst);
+        queues.push(0, discard, Box::new(()));
+        similar_asserts::assert_eq!(POLL_INTERRUPTS.load(Ordering::Relaxed), 2);
+        drop(queues.pop(0).unwrap());
+    }
 }

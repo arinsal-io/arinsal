@@ -416,7 +416,6 @@ impl Runtime {
             code_mod_permission: Mutex::new(crate::natives::code::CodeModPermission::default()),
             trace_finish: Mutex::new(None),
             breakpoints: Arc::new(crate::trace_bp::BpNode::new()),
-            debug_wait_active: AtomicBool::new(false),
             system_flags: Mutex::new(system_flags),
             gc_defaults: crate::natives::sys::GcDefaults::boot(),
             persistent_terms: arinsal_pterm::init_global_store(schedulers),

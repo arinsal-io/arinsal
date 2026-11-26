@@ -73,10 +73,15 @@ run(Index) ->
     %% The decoder is parked in its receive before tracing starts, so the one schedule-in of
     %% `start` is counted whichever way the parent's own slice ends.
     receive {ready, Pid} -> ok end,
+    MRef = monitor(process, Pid),
     1 = erlang:trace(Pid, true, [running, {tracer, Parent}]),
     Pid ! start,
     receive
         {done, Pid, Delta, Res} ->
+            %% trace_delivered/1 covers only the trace messages generated before the call
+            %% (erl_bif_trace.c trace_delivered_1): the schedule-in after the yielding `!`
+            %% races with its reply unless the decoder has exited first.
+            receive {'DOWN', MRef, process, Pid, _} -> ok end,
             Ref = erlang:trace_delivered(Pid),
             Ins = count_in(Pid, Ref, 0),
             Check = case Res of
@@ -131,8 +136,8 @@ fn binary_to_term_matches_otp_on_big_inputs() {
             (e_reds - a_reds).abs() <= e_reds / 50 + 10,
             "case {index}: reductions erl {e_reds} arinsal {a_reds}"
         );
-        // Schedule-ins are exact: the `!` of the result yields as in erts and the
-        // `trace_delivered` reply goes through the system message dispatcher.
+        // Schedule-ins are exact: the `!` of the result yields as in erts, and every
+        // schedule-in precedes `trace_delivered` since the decoder is down by then.
         let (OwnedTerm::Int(e_in), OwnedTerm::Int(a_in)) = (&e[2], &a[2]) else {
             panic!("case {index}: schedule-ins");
         };

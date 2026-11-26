@@ -9,16 +9,17 @@ use arinsal_term::Term;
 /// Initialize `TTBContext c_buff` inside its final stack storage.
 // Port of erts/emulator/beam/external.c (ERTS_INIT_TTBSizeContext,
 // ERTS_INIT_TTBEncodeContext), OTP-29.1.1.
+#[inline(always)]
 pub(crate) fn initialize_ttb_storage(
     storage: &mut std::mem::MaybeUninit<super::TtbContextStorage>,
     term: Term,
-    opts: super::EncodeOpts,
+    dflags: u64,
+    level: u8,
     iovec: bool,
-    node_source: Option<fn() -> (arinsal_term::Atom, u32)>,
 ) -> &mut super::TtbContextStorage {
     let storage = storage.as_mut_ptr();
     // Compression makes TTBSize use the binary path even for term_to_iovec.
-    let iovec = iovec && opts.compressed.unwrap_or(0) == 0;
+    let iovec = iovec && level == 0;
     // SAFETY: `storage` points to uninitialized, aligned storage for TtbContextStorage. Every
     // field, including the embedded TtbContext, is initialized once before the returned borrow.
     unsafe {
@@ -26,7 +27,7 @@ pub(crate) fn initialize_ttb_storage(
         std::ptr::addr_of_mut!((*storage).initialized).write(false);
         let context = std::ptr::addr_of_mut!((*storage).context).cast::<super::TtbContext>();
         let mut encoded = 1;
-        if opts.local {
+        if dflags & super::DFLAG_LOCAL_EXT != 0 {
             encoded += 5;
         }
         std::ptr::addr_of_mut!((*context).state).write(if iovec {
@@ -34,7 +35,8 @@ pub(crate) fn initialize_ttb_storage(
         } else {
             super::TtbState::Size
         });
-        std::ptr::addr_of_mut!((*context).opts).write(opts);
+        std::ptr::addr_of_mut!((*context).dflags).write(dflags);
+        std::ptr::addr_of_mut!((*context).level).write(level);
         std::ptr::addr_of_mut!((*context).size).write(super::TtbSizeContext {
             work: arinsal_term::raw::SavedWordStack::new(),
             current: Some(term),
@@ -47,12 +49,10 @@ pub(crate) fn initialize_ttb_storage(
             current: Some(term),
             written: 0,
             direct_started: false,
-            free_first: true,
         });
         std::ptr::addr_of_mut!((*context).iovec).write(iovec);
         std::ptr::addr_of_mut!((*context).cold).write(None);
         std::ptr::addr_of_mut!((*context).record_splits).write(iovec);
-        std::ptr::addr_of_mut!((*context).node_source).write(node_source);
         std::ptr::addr_of_mut!((*storage).initialized).write(true);
         &mut *storage
     }
@@ -130,37 +130,123 @@ pub(crate) fn record_value_ptr(term: Term, index: usize) -> Option<u64> {
     Some(unsafe { term.raw_ptr().add(2 + index) as u64 })
 }
 
-#[inline(always)]
-pub(crate) fn write_byte_validated(output: &mut [u8], at: usize, value: u8) {
-    debug_assert!(at < output.len());
-    // SAFETY: the encode-size pass reserved the full output and the encoder cursor stays in it.
-    unsafe { output.as_mut_ptr().add(at).write(value) }
-}
+/// `byte *ep`: the encoder's position in the output buffer. The size pass
+/// (`encode_size_struct_int`) has reserved every byte `enc_term_int` writes through it, and
+/// the buffer (the result binary, the dist output buffer) does not move while a walk is
+/// suspended, so positions saved on the work stack stay valid, as in erts.
+// Port of `byte *ep` and put_int8/16/32/64 of erts/emulator/beam/external.c (enc_term_int) and
+// erts/emulator/beam/sys.h, OTP-29.1.1.
+#[derive(Clone, Copy)]
+pub(crate) struct Ep(*mut u8);
 
-#[inline(always)]
-pub(crate) fn write_validated(output: &mut [u8], at: usize, bytes: &[u8]) {
-    debug_assert!(at <= output.len() && bytes.len() <= output.len() - at);
-    // SAFETY: the encode-size pass reserved this range; immutable source bytes cannot alias the
-    // exclusively borrowed destination slice.
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), output.as_mut_ptr().add(at), bytes.len())
+impl Ep {
+    /// `output + at`.
+    #[inline(always)]
+    pub(crate) fn new(output: &mut [u8], at: usize) -> Self {
+        debug_assert!(at <= output.len());
+        Self(output.as_mut_ptr().wrapping_add(at))
     }
-}
 
-#[inline(always)]
-pub(crate) fn zero_validated(output: &mut [u8], at: usize, len: usize) {
-    debug_assert!(at <= output.len() && len <= output.len() - at);
-    // SAFETY: the encode-size pass reserved this range in the final output buffer.
-    unsafe { std::ptr::write_bytes(output.as_mut_ptr().add(at), 0, len) }
-}
+    /// `(byte *) WSTACK_POP(s)`.
+    #[inline(always)]
+    pub(crate) fn from_word(word: u64) -> Self {
+        Self(word as *mut u8)
+    }
 
-#[inline(always)]
-pub(crate) fn mask_validated(output: &mut [u8], at: usize, mask: u8) {
-    debug_assert!(at < output.len());
-    // SAFETY: the encoder masks the final byte it has just written inside the reserved output.
-    unsafe {
-        let byte = output.as_mut_ptr().add(at);
-        byte.write(byte.read() & mask);
+    /// `(UWord) ep`.
+    #[inline(always)]
+    pub(crate) fn word(self) -> u64 {
+        self.0 as u64
+    }
+
+    /// `ep + len`.
+    #[inline(always)]
+    pub(crate) fn add(self, len: usize) -> Self {
+        Self(self.0.wrapping_add(len))
+    }
+
+    /// `ep - base`.
+    #[inline(always)]
+    pub(crate) fn offset_from(self, base: Self) -> usize {
+        self.0 as usize - base.0 as usize
+    }
+
+    /// `sys_memcpy(ep, bytes, n); ep += n`.
+    #[inline(always)]
+    pub(crate) fn put(self, bytes: &[u8]) -> Self {
+        // SAFETY: the size pass reserved this range of the output (see the type); the source
+        // is a live term, atom name or local value, which the private output cannot overlap.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.0, bytes.len()) }
+        self.add(bytes.len())
+    }
+
+    /// `put_int8(v, ep); ep++`.
+    #[inline(always)]
+    pub(crate) fn put_int8(self, value: u8) -> Self {
+        self.put(&[value])
+    }
+
+    /// `put_int16(v, ep); ep += 2`.
+    #[inline(always)]
+    pub(crate) fn put_int16(self, value: u16) -> Self {
+        self.put(&value.to_be_bytes())
+    }
+
+    /// `put_int32(v, ep); ep += 4`.
+    #[inline(always)]
+    pub(crate) fn put_int32(self, value: u32) -> Self {
+        self.put(&value.to_be_bytes())
+    }
+
+    /// `put_int64(v, ep); ep += 8`.
+    #[inline(always)]
+    pub(crate) fn put_int64(self, value: u64) -> Self {
+        self.put(&value.to_be_bytes())
+    }
+
+    /// `copy_binary_to_buffer(ep, dst_offset, src, src_offset, size)`.
+    #[inline(always)]
+    pub(crate) fn copy_binary_to_buffer(
+        self,
+        dst_offset: usize,
+        src: u64,
+        src_offset: usize,
+        size: usize,
+    ) {
+        // SAFETY: `src` is the base of a live bitstring that `ERTS_PIN_BITSTRING` pinned and
+        // `src_offset + size` lies inside it.
+        let source = unsafe {
+            std::slice::from_raw_parts(
+                (src as *const u8).wrapping_add(src_offset / 8),
+                (src_offset % 8 + size).div_ceil(8),
+            )
+        };
+        let destination = self.add(dst_offset / 8);
+        if (dst_offset | src_offset | size).is_multiple_of(8) {
+            destination.put(source);
+            return;
+        }
+        let dst_offset = dst_offset % 8;
+        // SAFETY: as in `put`.
+        let destination = unsafe {
+            std::slice::from_raw_parts_mut(destination.0, (dst_offset + size).div_ceil(8))
+        };
+        arinsal_term::erl_bits::copy_binary_to_buffer(
+            destination,
+            dst_offset,
+            source,
+            src_offset % 8,
+            size,
+        )
+        .expect("the windows hold the copied range");
+    }
+
+    /// The `len` encoded bytes at this position (the body `LOCAL_EXT` hashes).
+    #[inline]
+    pub(crate) fn bytes<'a>(self, len: usize) -> &'a [u8] {
+        // SAFETY: the walk has written these bytes of its output buffer and writes nothing
+        // while the hash reads them.
+        unsafe { std::slice::from_raw_parts(self.0, len) }
     }
 }
 

@@ -382,6 +382,50 @@ fn sspa_current(_: usize) -> u64 {
         .map_or(0, |progress| progress.current.load(Ordering::Acquire))
 }
 
+/// The process-wide `erts_thr_progress_current()` value used by `ErtsThrQ_t` cleanup.
+// Port of erts/emulator/beam/erl_thr_progress.h:183-187, OTP-29.1.1.
+pub(crate) fn current_value() -> u64 {
+    INTRNL
+        .get()
+        .expect("thread progress is initialized before scheduler queues")
+        .current
+        .load(Ordering::Acquire)
+}
+
+/// `erts_thr_progress_later(NULL)`, using the calling managed thread's confirmed value when set.
+// Port of erts/emulator/beam/erl_thr_progress.h:245-260, OTP-29.1.1.
+pub(crate) fn later_value() -> u64 {
+    with_tpd(|tpd| {
+        if let Some(tpd) = tpd {
+            fence(Ordering::SeqCst);
+            current_to_later(tpd.confirmed)
+        } else {
+            current_to_later(
+                INTRNL
+                    .get()
+                    .expect("thread progress is initialized before scheduler queues")
+                    .current
+                    .load(Ordering::SeqCst),
+            )
+        }
+    })
+}
+
+/// Whether process-wide thread progress has reached `value`.
+// Port of erts/emulator/beam/erl_thr_progress.h:305-308, OTP-29.1.1.
+pub(crate) fn has_reached_value(value: u64) -> bool {
+    INTRNL
+        .get()
+        .expect("thread progress is initialized before scheduler queues")
+        .reached(value)
+}
+
+/// Whether the caller is registered as a managed thread of the process-wide progress domain.
+// Port of erts/emulator/beam/erl_thr_progress.c (erts_thr_progress_is_managed_thread), OTP-29.1.1.
+pub(crate) fn is_managed_thread() -> bool {
+    MANAGED_OF.with(Cell::get) != 0
+}
+
 // Port of erts_thr_progress_later(NULL), erl_thr_progress.h:245, OTP-29.1.1.
 fn sspa_later() -> u64 {
     if sspa_is_managed() {
@@ -1848,6 +1892,58 @@ mod tests {
                 drain(&mut awdp, progress.current.load(Ordering::Acquire));
                 similar_asserts::assert_eq!(op.flag.load(Ordering::SeqCst), true);
                 assert!(reached(&progress, 2));
+                unregister_managed_thread();
+            });
+        });
+    }
+
+    /// erl_process.c (handle_thr_prgr_later_op): a later op whose progress value is still ahead
+    /// keeps `ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP` set in `ssi->aux_work` and is reported as
+    /// `Waiting`, which `handle_aux_work` masks from its return value; once progress reached it
+    /// the op runs and the flag is cleared (`Empty`).
+    #[test]
+    fn later_op_waiting_keeps_flag_and_ready_op_clears_it() {
+        let progress = progress(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let managed = register_managed_thread(&progress, 0);
+                let mut awdp = AuxWorkLater::new();
+                let mut op = FlagOp {
+                    later_op: ErtsThrPrgrLaterOp::new(),
+                    flag: Arc::new(AtomicBool::new(false)),
+                };
+                AUX_WORK_FLAGS.store(0, Ordering::SeqCst);
+                schedule_flag(&progress, &mut awdp, &mut op);
+                let later = op.later_op.later;
+                let before = progress.current.load(Ordering::Acquire);
+                assert!(!has_reached_this(before, later));
+                let handled = handle_thr_prgr_later_op(
+                    UnsafeCell::from_mut(&mut awdp),
+                    before,
+                    &AUX_WORK_FLAGS,
+                );
+                assert!(matches!(handled, LaterOpHandle::Waiting));
+                similar_asserts::assert_eq!(op.flag.load(Ordering::SeqCst), false);
+                similar_asserts::assert_eq!(
+                    AUX_WORK_FLAGS.load(Ordering::SeqCst) & SSI_AUX_WORK_THR_PRGR_LATER_OP,
+                    SSI_AUX_WORK_THR_PRGR_LATER_OP
+                );
+                for _ in 0..8 {
+                    scheduler_progress(&managed, &mut ());
+                }
+                let current = progress.current.load(Ordering::Acquire);
+                assert!(has_reached_this(current, later));
+                let handled = handle_thr_prgr_later_op(
+                    UnsafeCell::from_mut(&mut awdp),
+                    current,
+                    &AUX_WORK_FLAGS,
+                );
+                assert!(matches!(handled, LaterOpHandle::Empty));
+                similar_asserts::assert_eq!(op.flag.load(Ordering::SeqCst), true);
+                similar_asserts::assert_eq!(
+                    AUX_WORK_FLAGS.load(Ordering::SeqCst) & SSI_AUX_WORK_THR_PRGR_LATER_OP,
+                    0
+                );
                 unregister_managed_thread();
             });
         });

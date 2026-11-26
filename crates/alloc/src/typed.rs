@@ -29,7 +29,7 @@ impl std::fmt::Debug for ErtsAlcType {
 
 /// Name and serving allocator (index in `ALLOCATOR_NAMES`, mapped like erl_alloc.types) of each
 /// type, indexed by the type number.
-const ALC_TYPES: [(&str, u8); 37] = [
+const ALC_TYPES: [(&str, u8); 38] = [
     ("HEAP", 4),
     ("OLD_HEAP", 4),
     ("HEAP_FRAG", 4),
@@ -67,6 +67,7 @@ const ALC_TYPES: [(&str, u8); 37] = [
     ("DB_TABLES", 3),
     ("DB_NTAB_ENT", 2),
     ("MINDIRECTION", 6),
+    ("THR_Q_EL_SL", 6),
 ];
 
 // Fixed-size type indices encoded in the generated allocation types in erl_alloc.h.
@@ -78,6 +79,7 @@ const ALC_FIX_INDICES: [usize; ALC_TYPES.len()] = {
     indices[ErtsAlcType::BIF_TIMER.0 as usize] = 3;
     indices[ErtsAlcType::LINK.0 as usize] = 4;
     indices[ErtsAlcType::MINDIRECTION.0 as usize] = 5;
+    indices[ErtsAlcType::THR_Q_EL_SL.0 as usize] = 6;
     indices
 };
 
@@ -160,6 +162,8 @@ impl ErtsAlcType {
     pub const DB_NTAB_ENT: Self = Self(35);
     /// Word-sized magic indirections (`ERTS_ALC_T_MINDIRECTION`), served by fix_alloc.
     pub const MINDIRECTION: Self = Self(36);
+    /// Scheduler-preferred short-lived thread-queue elements (`ERTS_ALC_T_THR_Q_EL_SL`).
+    pub const THR_Q_EL_SL: Self = Self(37);
 
     /// Name generated from `erl_alloc.types`.
     pub const fn name(self) -> &'static str {
@@ -2139,6 +2143,35 @@ pub fn msg_ref_free(block: MessageRefBlock) {
     let _ = fix_free_at(ix, ErtsAlcType::MSG_REF, handle);
 }
 
+/// Allocate an `ErtsThrQElement_t` from the scheduler-preferred pool, then `THR_Q_EL_SL` fix_alloc.
+// Port of `ERTS_SCHED_PREF_QUICK_ALLOC_IMPL(sl_element, ...)`, erl_thr_queue.c, OTP-29.1.1.
+pub fn thr_q_element_alloc(bytes: usize) -> Result<std::ptr::NonNull<u8>, AllocError> {
+    let (ix, scheduler) = crate::instances::thread_alloc_ix_and_scheduler();
+    if ix != 0
+        && scheduler
+        && let Some(pool) = THR_Q_ELEMENT_POOL.get()
+        && let Some(block) = pool.alloc(ix - 1)
+    {
+        return Ok(block);
+    }
+    let (_, payload) = fix_alloc_at(ix, ErtsAlcType::THR_Q_EL_SL, bytes)?;
+    std::ptr::NonNull::new(payload.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
+}
+
+/// Free an element to its scheduler pool or to the `THR_Q_EL_SL` fix_alloc free list.
+// Port of `sl_element_free`, erl_thr_queue.c, OTP-29.1.1.
+pub fn thr_q_element_free(block: std::ptr::NonNull<u8>) {
+    let (ix, scheduler) = crate::instances::thread_alloc_ix_and_scheduler();
+    let cix = if scheduler { (ix - 1) as isize } else { -1 };
+    if let Some(pool) = THR_Q_ELEMENT_POOL.get()
+        && pool.free(cix, block)
+    {
+        return;
+    }
+    let handle = driver_handle(block.as_ptr());
+    let _ = fix_free_at(ix, ErtsAlcType::THR_Q_EL_SL, handle);
+}
+
 pub(crate) fn pre_alloc_data_alloc(
     bytes: usize,
 ) -> Result<(InstanceAllocation, *mut u64), AllocError> {
@@ -2153,6 +2186,7 @@ pub(crate) fn pre_alloc_data_free(handle: InstanceAllocation) {
 }
 
 static MSG_REF_POOL: OnceLock<crate::sspa::SspaPool> = OnceLock::new();
+static THR_Q_ELEMENT_POOL: OnceLock<crate::sspa::SspaPool> = OnceLock::new();
 
 fn msg_ref_pool(bytes: usize) -> Option<&'static crate::sspa::SspaPool> {
     if let Some(pool) = MSG_REF_POOL.get() {
@@ -2169,6 +2203,19 @@ fn msg_ref_pool(bytes: usize) -> Option<&'static crate::sspa::SspaPool> {
     let pool = crate::sspa::SspaPool::new(bytes, prealloc_size, schedulers)?;
     let _ = MSG_REF_POOL.set(pool);
     MSG_REF_POOL.get().filter(|pool| pool.block_size() == bytes)
+}
+
+/// Create the scheduler-preferred pool of `ErtsThrQElement_t`, once; false if already created
+/// or the pool cannot be created.
+// Port of `init_sl_element_alloc` (ERTS_SCHED_PREF_QUICK_ALLOC_IMPL(sl_element, ..., 1000, ...)),
+// run by `erts_thr_q_init`, erl_thr_queue.c, OTP-29.1.1.
+pub fn init_thr_q_element_alloc(bytes: usize, schedulers: usize) -> bool {
+    // erl_alloc.h ERTS_PRE_ALLOC_SIZE(1000): `(SZ) < 1000 ? (SZ)/10 + 10 : 100` under DEBUG.
+    let prealloc_size = if cfg!(debug_assertions) { 100 } else { 1000 };
+    match crate::sspa::SspaPool::new(bytes, prealloc_size, schedulers) {
+        Some(pool) => THR_Q_ELEMENT_POOL.set(pool).is_ok(),
+        None => false,
+    }
 }
 
 /// `erts_free(ERTS_ALC_T_MSG, block)` of a block from [`msg_alloc`].
@@ -2426,6 +2473,17 @@ mod tests {
         assert_eq!(third_ptr, second_ptr);
         fix_free_at(ix, ErtsAlcType::PROC, third).unwrap();
         assert!(fix_alloc_at(ix, ErtsAlcType::HEAP, 8).is_err());
+    }
+
+    #[test]
+    fn thread_queue_element_type_uses_fix_alloc() {
+        use super::ErtsAlcType;
+
+        let ty = ErtsAlcType::THR_Q_EL_SL;
+        similar_asserts::assert_eq!(ty.name(), "THR_Q_EL_SL");
+        similar_asserts::assert_eq!(ty.allocator_name(), "fix_alloc");
+        let block = super::thr_q_element_alloc(2 * std::mem::size_of::<usize>()).unwrap();
+        super::thr_q_element_free(block);
     }
 
     #[test]

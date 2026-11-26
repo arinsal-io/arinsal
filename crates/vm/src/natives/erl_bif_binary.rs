@@ -1518,7 +1518,6 @@ pub(crate) extern "C" fn binary_compile_pattern_1(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [pattern] = crate::bif_table::bif_args::<1>(reg);
     let mut heap = ProcessHeapHandle(&mut process.heap);
     match compile_pattern_result(&mut heap, pattern) {
@@ -1548,7 +1547,6 @@ fn binary_find(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let args = crate::bif_table::bif_arg_vec(reg, arity);
     let mut search = match BinarySearchWalk::new(kind, &args) {
         Ok(search) => search,
@@ -1621,7 +1619,6 @@ pub(crate) extern "C" fn binary_find_trap(c_p: *mut ProcessHeader, reg: *mut u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [subject, mref, pattern] = crate::bif_table::bif_args::<3>(reg);
     let initial = get_reds(process);
     let Some(pat_bin) = pattern.magic_owner() else {
@@ -1670,7 +1667,6 @@ macro_rules! byte_bif {
         let Some($process) = crate::native_hooks::process_from_header($c_p) else {
             return 0;
         };
-        $process.heap.note_bif_entry();
         let [bin] = crate::bif_table::bif_args::<1>($reg);
         match with_binary_input(bin, |$bytes| Ok($body)) {
             Ok(Some(value)) => crate::native_hooks::raw(value),
@@ -1740,7 +1736,6 @@ pub(crate) extern "C" fn binary_referenced_byte_size_1(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [bin] = crate::bif_table::bif_args::<1>(reg);
     let Ok(view) = BinRef::try_from(bin) else {
         return bif_badarg(c_p);
@@ -1875,7 +1870,6 @@ fn longest_common(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, suffix: bool) 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [list] = crate::bif_table::bif_args::<1>(reg);
     let mut smallest_size = usize::MAX;
     let mut binaries = Vec::new();
@@ -1906,7 +1900,6 @@ fn longest_common_trap(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, suffix: b
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [binaries, index, size, position] = crate::bif_table::bif_args::<4>(reg);
     let to_uint = |term: Term| term.as_small().and_then(|n| usize::try_from(n).ok());
     let (Some(index), Some(size), Some(position)) =
@@ -1970,7 +1963,6 @@ fn encode_unsigned(c_p: *mut ProcessHeader, reg: *mut u64, arity: usize) -> u64 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let args = crate::bif_table::bif_arg_vec(reg, arity);
     let Some(little) = little_endian(args.get(1).copied()) else {
         return bif_badarg(c_p);
@@ -2028,7 +2020,6 @@ fn decode_unsigned(c_p: *mut ProcessHeader, reg: *mut u64, arity: usize) -> u64 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let args = crate::bif_table::bif_arg_vec(reg, arity);
     let Some(little) = little_endian(args.get(1).copied()) else {
         return bif_badarg(c_p);
@@ -2151,7 +2142,6 @@ fn do_binary_copy(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, arity: usize) 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let (bin, count) = if arity == 1 {
         let [bin] = crate::bif_table::bif_args::<1>(reg);
         (bin, Some(1))
@@ -2221,7 +2211,6 @@ pub(crate) extern "C" fn binary_copy_trap(c_p: *mut ProcessHeader, reg: *mut u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [bin, result, copied_term] = crate::bif_table::bif_args::<3>(reg);
     let (Some(copied_bits), Ok(target)) = (
         copied_term.as_small().and_then(|n| usize::try_from(n).ok()),
@@ -2263,7 +2252,6 @@ fn binary_part(c_p: *mut ProcessHeader, reg: *mut u64, arity: usize) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let (bin, mut position, mut length) = if arity == 2 {
         let [bin, range] = crate::bif_table::bif_args::<2>(reg);
         let pair = arinsal_term::erl_term::tuple_arity(range)

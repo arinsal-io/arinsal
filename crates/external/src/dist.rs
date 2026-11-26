@@ -11,7 +11,8 @@ use std::cell::Cell;
 
 use arinsal_term::{Atom, Term, global_atoms};
 
-use crate::{ByteOutput, EncodeError, EncodeOpts, TtbContext, raw};
+use crate::raw::Ep;
+use crate::{EncodeError, TtbContext, raw};
 
 /// `ERTS_ATOM_CACHE_SIZE`.
 pub const ERTS_ATOM_CACHE_SIZE: usize = 2048;
@@ -163,16 +164,6 @@ fn erts_dist_hdr_atom_cache_flag_bytes(no_atoms: usize) -> usize {
     no_atoms / 2 + 1
 }
 
-/// The encoder options of a dist encode: the mandatory OTP 29 dflags (`UTF8_ATOMS`,
-/// `NEW_FLOATS`, `V4_NC`, ...) are those of `minor_version` 2.
-fn dist_opts() -> EncodeOpts {
-    EncodeOpts {
-        minor: 2,
-        dist: true,
-        ..EncodeOpts::default()
-    }
-}
-
 /// `ErtsExtSzRes`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErtsExtSzRes {
@@ -195,13 +186,11 @@ struct TtbDistSizeContext {
     iov: TtbIovSize,
     /// `wstack.wstart != NULL`: the walk of the term being sized.
     walk: Option<Box<TtbContext>>,
-    /// Where the walk reads this node's name and creation (`erts_this_node`).
-    node_source: fn() -> (Atom, u32),
 }
 
 impl TtbDistSizeContext {
     /// `ERTS_INIT_TTBSizeContext`.
-    fn new(dflags: u64, node_source: fn() -> (Atom, u32)) -> Self {
+    fn new(dflags: u64) -> Self {
         Self {
             dflags,
             fragment_size: usize::MAX,
@@ -211,7 +200,6 @@ impl TtbDistSizeContext {
                 vlen: -1,
             },
             walk: None,
-            node_source,
         }
     }
 }
@@ -255,11 +243,14 @@ fn erts_encode_dist_ext_size(
         if ctx.dflags & (DFLAG_DIST_HDR_ATOM_CACHE | DFLAG_FRAGMENTS) == 0 {
             sz += 1; // VERSION_MAGIC
         }
-        ctx.walk = Some(Box::new(TtbContext::start(term, dist_opts())));
+        ctx.walk = Some(Box::new(TtbContext::start(
+            term,
+            crate::TERM_TO_BINARY_DFLAGS,
+            0,
+        )));
         ctx.iov.last_result = 0;
     }
     let walk = ctx.walk.as_mut().expect("size walk started above");
-    walk.set_local_node_source(ctx.node_source);
     // encode_size_struct_int handles at least one object per call (`--r <= 0`).
     let budget = (*redsp).max(1) as usize;
     let (done, consumed) = match walk.step_size_acmp(acmp, Some(&mut ctx.iov), budget) {
@@ -342,7 +333,6 @@ pub(crate) struct TtbDistEncodeContext {
     data_base: usize,
     /// `payload_ixp` of a pending-connection encode.
     payload_ixp: Option<usize>,
-    node_source: fn() -> (Atom, u32),
 }
 
 /// The I/O vector records of a dist encode as the encoder reaches them: the context and the
@@ -361,23 +351,40 @@ impl DistIovSink<'_> {
     ) {
         self.ctx.store_in_vec(&mut self.meta, ep, refc_binary);
     }
+
+    /// The bytes of a fun from its size field `size_p` up to `ep`, whose referenced binaries
+    /// are only in the I/O vector.
+    // Port of erts/emulator/beam/external.c (enc_term_int, ENC_PATCH_FUN_SIZE, and
+    // calc_iovec_fun_size), OTP-29.1.1.
+    pub(crate) fn fun_size(&self, base: Ep, ep: Ep, size_p: Ep) -> usize {
+        let ep = ep.offset_from(base);
+        let size_p = size_p.offset_from(base);
+        if size_p >= self.ctx.cptr {
+            // Still in the same iovec buffer as the start of the fun.
+            return ep - size_p;
+        }
+        let size_p = self.ctx.data_base + size_p;
+        let mut fun_size = ep - self.ctx.cptr;
+        for ix in (0..self.ctx.vlen).rev() {
+            let iov_base = self.meta.word(self.ctx.iov + SYSIOVEC_SZ * ix);
+            let iov_len = self.meta.iov_len(ix);
+            if (iov_base..iov_base + iov_len).contains(&size_p) {
+                return fun_size + iov_base + iov_len - size_p;
+            }
+            fun_size += iov_len;
+        }
+        unreachable!("the fun's size field lies in the I/O vector")
+    }
 }
 
 impl TtbDistEncodeContext {
     /// `ERTS_INIT_TTBEncodeContext` + `erts_ttb_iov_init` at payload offset `ptr`.
-    fn new(
-        ptr: usize,
-        vlen: usize,
-        fragment_size: usize,
-        data_base: usize,
-        node_source: fn() -> (Atom, u32),
-    ) -> Self {
+    fn new(ptr: usize, vlen: usize, fragment_size: usize, data_base: usize) -> Self {
         let iov = ptr;
         let binv = iov + SYSIOVEC_SZ * vlen;
         // `sizeof(ErlIOVec *) * fragments` of erts_ttb_iov_size stays unused here, as in erts.
         let fragment_eiovs = binv + BINV_SZ * vlen;
         Self {
-            node_source,
             walk: None,
             cptr: 0,
             vlen: 0,
@@ -527,7 +534,7 @@ fn erts_encode_dist_ext(
                 buf[at..at + 4].copy_from_slice(&(payload_ix as u32).to_be_bytes());
             }
         }
-        let mut walk = Box::new(TtbContext::start(term, dist_opts()));
+        let mut walk = Box::new(TtbContext::start(term, crate::TERM_TO_BINARY_DFLAGS, 0));
         // The size pass ran in erts_encode_dist_ext_size.
         walk.size.done = true;
         // `use_iov = !!ctx->iov`: a dist encode has an I/O vector, so a large byte-aligned
@@ -537,40 +544,32 @@ fn erts_encode_dist_ext(
         ctx.walk = Some(walk);
     }
     let mut walk = ctx.walk.take().expect("encode walk started above");
-    walk.set_local_node_source(ctx.node_source);
-    let budget = (*reds).max(1) as usize;
-    let mut out = crate::OutputSlice::new(buf, *ext);
-    out.iov = Some(DistIovSink {
+    let base = Ep::new(buf, 0);
+    let dflags = walk.dflags;
+    let record_splits = walk.record_splits;
+    let (encode, cold) = (&mut walk.encode, &mut walk.cold);
+    let mut iov = DistIovSink {
         ctx: &mut *ctx,
         meta: meta.reborrow(),
-    });
-    let opts = walk.opts;
-    let node_source = walk.node_source;
-    let record_splits = walk.record_splits;
-    let iovec = walk.iovec;
-    let expected_size = walk.size.output;
-    let (encode, cold) = (&mut walk.encode, &mut walk.cold);
+    };
     let pass = crate::enc_term_int(
         Some(encode),
-        None,
-        opts,
-        node_source,
-        record_splits,
-        iovec,
-        expected_size,
-        cold,
         acmp,
-        budget,
-        &mut out,
-        0,
+        None,
+        base,
+        base.add(*ext),
+        dflags,
+        record_splits,
+        Some(&mut iov),
+        cold,
+        (*reds).max(1),
     )?;
     let done = pass.done;
-    walk.opts = pass.opts;
-    if out.failed() {
+    *ext = pass.ep.offset_from(base);
+    if *ext > buf.len() {
         return Err(EncodeError::SystemLimit);
     }
-    *ext = out.len();
-    *reds -= pass.consumed as i64;
+    *reds = if done { pass.reds } else { 0 };
     if done {
         ctx.store_in_vec(meta, *ext, None);
     } else {
@@ -1323,7 +1322,6 @@ pub struct DsigEncode {
     /// `ctx->obuf->bin`: the signal's buffer, uniquely owned until `FIN`.
     bin: Option<raw::ObufBlock>,
     obufs: Vec<ErtsDistOutputBuf>,
-    node_source: fn() -> (Atom, u32),
 }
 
 impl std::fmt::Debug for DsigEncode {
@@ -1340,15 +1338,10 @@ const CONTEXT_REDS: i64 = 4000;
 
 impl DsigEncode {
     /// A context in `ERTS_DSIG_SEND_PHASE_INIT` for `ctl` and `msg` with the connection's
-    /// `dflags`; `from` names the fragments of the signal. `node_source` gives this node's
-    /// name and creation (`erts_this_node`) when a local pid, port or reference is encoded.
-    pub fn new(
-        ctl: Term,
-        msg: Option<Term>,
-        dflags: u64,
-        from: u64,
-        node_source: fn() -> (Atom, u32),
-    ) -> Self {
+    /// `dflags`; `from` names the fragments of the signal. This
+    /// node's name and creation are `erts_this_node`'s when a local pid, port or reference is
+    /// encoded.
+    pub fn new(ctl: Term, msg: Option<Term>, dflags: u64, from: u64) -> Self {
         Self {
             phase: DsigSendPhase::Init,
             ctl,
@@ -1365,11 +1358,10 @@ impl DsigEncode {
             alloced_fragments: 0,
             fragments: 0,
             vlen: 0,
-            sc: TtbDistSizeContext::new(dflags, node_source),
+            sc: TtbDistSizeContext::new(dflags),
             ec: None,
             bin: None,
             obufs: Vec::new(),
-            node_source,
         }
     }
 
@@ -1441,7 +1433,7 @@ impl DsigEncode {
                     if let Some(acmp) = acmp {
                         acmp.reset();
                     }
-                    self.sc = TtbDistSizeContext::new(self.dflags, self.node_source);
+                    self.sc = TtbDistSizeContext::new(self.dflags);
                     loop {
                         let mut reds = CONTEXT_REDS;
                         let res = erts_encode_dist_ext_size(
@@ -1518,13 +1510,7 @@ impl DsigEncode {
                         usize::MAX
                     };
                     let data_base = meta.data_base();
-                    let mut ec = TtbDistEncodeContext::new(
-                        obsz,
-                        vlen,
-                        fragment_size,
-                        data_base,
-                        self.node_source,
-                    );
+                    let mut ec = TtbDistEncodeContext::new(obsz, vlen, fragment_size, data_base);
                     for ix in 0..self.fragments {
                         // obuf[ix].eiov = &ctx->fragment_eiovs[ix].
                         meta.set_word(OBUF_SZ * ix, ec.fragment_eiovs + ERLIOVEC_SZ * ix);
@@ -1691,10 +1677,6 @@ mod tests {
 
     const DFLAGS: u64 = DFLAG_DIST_HDR_ATOM_CACHE | DFLAG_FRAGMENTS;
 
-    fn node() -> (Atom, u32) {
-        (global_atoms().intern("n@h").unwrap(), 7)
-    }
-
     /// Encode a signal to the end and finalize its buffers against `cache`, as the output
     /// path does.
     fn encode_signal(
@@ -1705,7 +1687,8 @@ mod tests {
         map: &ErtsAtomCacheMap,
         from: u64,
     ) -> Vec<Vec<u8>> {
-        let mut enc = DsigEncode::new(ctl, msg, dflags, from, node);
+        arinsal_term::set_this_node(global_atoms().intern("n@h").unwrap(), 7);
+        let mut enc = DsigEncode::new(ctl, msg, dflags, from);
         let mut reds = CONTEXT_REDS;
         assert_eq!(
             enc.step(Some(map), &mut reds, true).unwrap(),
@@ -1725,7 +1708,8 @@ mod tests {
 
     /// A signal encoded toward a pending connection: its one output buffer.
     fn pending(ctl: Term, msg: Option<Term>) -> ErtsDistOutputBuf {
-        let mut enc = DsigEncode::new(ctl, msg, DFLAG_PENDING_CONNECT, 1, node);
+        arinsal_term::set_this_node(global_atoms().intern("n@h").unwrap(), 7);
+        let mut enc = DsigEncode::new(ctl, msg, DFLAG_PENDING_CONNECT, 1);
         let mut reds = CONTEXT_REDS;
         assert_eq!(
             enc.step(None, &mut reds, true).unwrap(),
@@ -1853,7 +1837,7 @@ mod tests {
             (pass, DistHeaderFinalize::Done)
         );
         // Signals encoded for a connected peer without a dist header are left alone.
-        let mut enc = DsigEncode::new(ctl, None, 0, 1, node);
+        let mut enc = DsigEncode::new(ctl, None, 0, 1);
         let mut reds = CONTEXT_REDS;
         enc.step(None, &mut reds, true).unwrap();
         let mut ob = enc.take_obufs().pop().unwrap();
@@ -2055,7 +2039,7 @@ mod tests {
         let refs = owner.ref_count().unwrap();
         let ctl = ctl(&mut heap, "a");
         let map = ErtsAtomCacheMap::default();
-        let mut enc = DsigEncode::new(ctl, Some(msg), DFLAGS, 3, node);
+        let mut enc = DsigEncode::new(ctl, Some(msg), DFLAGS, 3);
         let mut reds = CONTEXT_REDS;
         assert_eq!(
             enc.step(Some(&map), &mut reds, true).unwrap(),
@@ -2104,7 +2088,7 @@ mod tests {
         );
         let ctl = ctl(&mut heap, "a");
         let map = ErtsAtomCacheMap::default();
-        let mut enc = DsigEncode::new(ctl, Some(bin), DFLAGS, 3, node);
+        let mut enc = DsigEncode::new(ctl, Some(bin), DFLAGS, 3);
         let mut reds = CONTEXT_REDS;
         assert_eq!(
             enc.step(Some(&map), &mut reds, true).unwrap(),
@@ -2136,7 +2120,7 @@ mod tests {
         let referenced = crate::raw::refc_payload(msg).is_some();
         let ctl = ctl(&mut heap, "a");
         let map = ErtsAtomCacheMap::default();
-        let mut enc = DsigEncode::new(ctl, Some(msg), DFLAGS, 3, node);
+        let mut enc = DsigEncode::new(ctl, Some(msg), DFLAGS, 3);
         let mut reds = CONTEXT_REDS;
         assert_eq!(
             enc.step(Some(&map), &mut reds, true).unwrap(),
@@ -2167,7 +2151,7 @@ mod tests {
         let msg = TermBuilder::new(&mut heap).list_from_slice(&elems).unwrap();
         let ctl = ctl(&mut heap, "a");
         let map = ErtsAtomCacheMap::default();
-        let mut enc = DsigEncode::new(ctl, Some(msg), DFLAGS, 1, node);
+        let mut enc = DsigEncode::new(ctl, Some(msg), DFLAGS, 1);
         let mut continues = 0;
         loop {
             let mut reds = 1000;

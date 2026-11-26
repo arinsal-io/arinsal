@@ -64,7 +64,6 @@ pub(crate) extern "C" fn env_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let env = crate::erl_osenv::read();
     let mut result = Term::NIL;
     for (key, value) in env.iter() {
@@ -89,7 +88,6 @@ pub(crate) extern "C" fn getpid_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let mut buf = [0u8; 21];
     let len = sys_get_pid(&mut buf);
     let mut heap = crate::ProcessHeapHandle(&mut process.heap);
@@ -122,7 +120,6 @@ pub(crate) extern "C" fn getenv_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let env = crate::erl_osenv::read();
     let key = match native_bytes(crate::bif_table::bif_args::<1>(reg)[0], true) {
         Ok(key) => key,
@@ -140,10 +137,6 @@ pub(crate) extern "C" fn getenv_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64
 /// `os:putenv/2`.
 // Port of erts/emulator/beam/erl_bif_os.c:113-127 (os_putenv_2), OTP-29.1.1.
 pub(crate) extern "C" fn putenv_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
-    process.heap.note_bif_entry();
     let mut env = crate::erl_osenv::write();
     let key = match native_bytes(crate::bif_table::bif_args::<1>(reg)[0], true) {
         Ok(key) => key,
@@ -160,10 +153,6 @@ pub(crate) extern "C" fn putenv_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64
 /// `os:unsetenv/1`.
 // Port of erts/emulator/beam/erl_bif_os.c:129-143 (os_unsetenv_1), OTP-29.1.1.
 pub(crate) extern "C" fn unsetenv_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
-    process.heap.note_bif_entry();
     let mut env = crate::erl_osenv::write();
     let key = match native_bytes(crate::bif_table::bif_args::<1>(reg)[0], true) {
         Ok(key) => key,
@@ -179,7 +168,6 @@ pub(crate) extern "C" fn set_signal_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [signal, action] = crate::bif_table::bif_args::<2>(reg);
     if action != Term::atom(atoms::IGNORE)
         && action != Term::atom(atoms::DEFAULT)

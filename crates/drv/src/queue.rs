@@ -310,9 +310,13 @@ mod tests {
         assert_eq!(binary::get_refc(bin), 2);
         let ev = vector(bin, 2, &mut iov, &mut binv);
         assert_eq!(queue.pushqv(&ev, 0), 0);
+        // Two queue elements reference one Binary: one count each (erts_ioq_inc_refc).
+        assert_eq!(binary::get_refc(bin), 3);
         assert_eq!(contents(&mut queue), b"abcdef");
         assert!(!queue.deq(7));
         assert!(queue.deq(3));
+        // The pushed element is released; the cut one keeps its count.
+        assert_eq!(binary::get_refc(bin), 2);
         assert_eq!(contents(&mut queue), b"def");
         assert_eq!(queue.size(), 3);
         queue.clear();

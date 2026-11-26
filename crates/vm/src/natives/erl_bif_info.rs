@@ -240,7 +240,6 @@ pub(crate) extern "C" fn process_info_2(c_p: *mut ProcessHeader, reg: *mut u64, 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [pid, item] = crate::bif_table::bif_args::<2>(reg);
     let result = crate::natives::proc::process_info_call(process, pid, Some(item));
     bif_ret(c_p, i, result)
@@ -253,7 +252,6 @@ pub(crate) extern "C" fn system_info_1(c_p: *mut ProcessHeader, reg: *mut u64, i
         return 0;
     };
     let [selector] = crate::bif_table::bif_args::<1>(reg);
-    process.heap.note_bif_entry();
     let item = system_info_body(process, selector);
     bif_ret(c_p, i, item)
 }
@@ -875,7 +873,6 @@ pub(crate) extern "C" fn process_info_1(c_p: *mut ProcessHeader, reg: *mut u64, 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [pid] = crate::bif_table::bif_args::<1>(reg);
     let result = crate::natives::proc::process_info_call(process, pid, None);
     bif_ret(c_p, i, result)
@@ -891,7 +888,6 @@ pub(crate) extern "C" fn erts_internal_is_process_alive_2(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [pid, reference] = crate::bif_table::bif_args::<2>(reg);
     if Pid::from_term(pid).is_none() || reference.local_ref_numbers().is_none() {
         return crate::natives::bif::bif_badarg(c_p);
@@ -909,7 +905,6 @@ pub(crate) extern "C" fn get_module_info_1(c_p: *mut ProcessHeader, reg: *mut u6
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let args = crate::bif_table::bif_args::<1>(reg);
     bif_ret(c_p, i, crate::natives::code::module_info(process, &args))
 }
@@ -920,7 +915,6 @@ pub(crate) extern "C" fn get_module_info_2(c_p: *mut ProcessHeader, reg: *mut u6
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let args = crate::bif_table::bif_args::<2>(reg);
     bif_ret(c_p, i, crate::natives::code::module_info(process, &args))
 }
@@ -966,7 +960,6 @@ pub(crate) extern "C" fn erts_internal_process_display_2(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [target, display] = crate::bif_table::bif_args::<2>(reg);
     let result = crate::natives::bif::with_sched(process, reg, |_vm, process, ctx| {
         crate::natives::proc::process_display_call("erts_internal", process, ctx, target, display)
@@ -985,7 +978,6 @@ pub(crate) extern "C" fn erts_internal_system_check_1(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [selector] = crate::bif_table::bif_args::<1>(reg);
     if selector != crate::atom_cache::put("schedulers") {
         return crate::natives::bif::bif_badarg(c_p);
@@ -1089,7 +1081,6 @@ pub(crate) extern "C" fn erts_debug_get_internal_state_1(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [selector] = crate::bif_table::bif_args::<1>(reg);
     let result = crate::natives::bif::with_sched(process, reg, |vm, process, ctx| {
         crate::natives::erts_debug::internal_state_get(vm, process, ctx, selector)
@@ -1108,7 +1099,6 @@ pub(crate) extern "C" fn erts_debug_set_internal_state_2(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [selector, value] = crate::bif_table::bif_args::<2>(reg);
     let result = crate::natives::bif::with_sched(process, reg, |_vm, process, ctx| {
         crate::natives::erts_debug::internal_state_set(process, ctx, selector, value)

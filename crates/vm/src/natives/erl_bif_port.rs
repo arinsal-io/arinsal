@@ -108,7 +108,6 @@ pub(crate) extern "C" fn erts_internal_open_port_2(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [spec, opts] = crate::bif_table::bif_args::<2>(reg);
     let result = with_sched(process, reg, |vm, process, ctx| {
         let result = crate::port::start(vm, process, ctx, spec, opts);
@@ -145,7 +144,6 @@ pub(crate) extern "C" fn erts_internal_port_call_3(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [port, op, data] = crate::bif_table::bif_args::<3>(reg);
     let Some(caller) = process.self_pid() else {
         return bif_ret(c_p, i, Ok(Term::atom(atoms::BADARG)));
@@ -169,7 +167,6 @@ pub(crate) extern "C" fn erts_internal_port_control_3(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [port, op, data] = crate::bif_table::bif_args::<3>(reg);
     let result = with_sched(process, reg, |_, process, ctx| {
         let prt = crate::port::resolved_port_term(process, port);
@@ -190,7 +187,6 @@ pub(crate) extern "C" fn erts_internal_port_close_1(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [port] = crate::bif_table::bif_args::<1>(reg);
     let result = with_sched(process, reg, |_, process, ctx| {
         let prt = crate::port::resolved_port_term(process, port);
@@ -212,7 +208,6 @@ pub(crate) extern "C" fn erts_internal_port_connect_2(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [port, pid] = crate::bif_table::bif_args::<2>(reg);
     let result = with_sched(process, reg, |_, process, ctx| {
         let prt = crate::port::resolved_port_term(process, port);
@@ -233,7 +228,6 @@ pub(crate) extern "C" fn erts_internal_port_info_1(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [port] = crate::bif_table::bif_args::<1>(reg);
     let result = with_sched(process, reg, |_, process, ctx| {
         let prt = crate::port::resolved_port_term(process, port);
@@ -254,7 +248,6 @@ pub(crate) extern "C" fn erts_internal_port_info_2(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [port, item] = crate::bif_table::bif_args::<2>(reg);
     let result = with_sched(process, reg, |_, process, ctx| {
         let prt = crate::port::resolved_port_term(process, port);
@@ -300,7 +293,6 @@ pub(crate) extern "C" fn port_set_data_2(c_p: *mut ProcessHeader, reg: *mut u64,
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [port, data] = crate::bif_table::bif_args::<2>(reg);
     bif_ret(c_p, i, crate::port::port_set_data(process, port, data))
 }
@@ -311,7 +303,6 @@ pub(crate) extern "C" fn port_get_data_1(c_p: *mut ProcessHeader, reg: *mut u64,
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [port] = crate::bif_table::bif_args::<1>(reg);
     bif_ret(c_p, i, crate::port::port_get_data(process, port))
 }
@@ -322,7 +313,6 @@ pub(crate) extern "C" fn decode_packet_3(c_p: *mut ProcessHeader, reg: *mut u64,
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [ty, data, opts] = crate::bif_table::bif_args::<3>(reg);
     let mut heap = ProcessHeapHandle(&mut process.heap);
     match decode_packet_on(&mut heap, ty, data, opts) {

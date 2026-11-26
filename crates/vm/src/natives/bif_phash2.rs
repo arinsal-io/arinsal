@@ -11,7 +11,7 @@ use crate::bif_traps::TrapContext;
 use crate::natives::bif::bif_badarg;
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{Hash2Progress, Hash2Run, MagicBin, Term, TermBuilder};
+use arinsal_term::{ErtsMakeHash2Context, Hash2Progress, MagicBin, Term, TermBuilder};
 
 /// `sizeof(ErtsMakeHash2Context)` on a 64-bit build: the magic binary's `orig_size`.
 // Port of erts/emulator/beam/erl_term_hashing.c (ErtsMakeHash2Context), OTP-29.1.1.
@@ -23,7 +23,6 @@ pub(crate) extern "C" fn phash2_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [term] = crate::bif_table::bif_args::<1>(reg);
     let result = trapping_make_hash2(process, term, None, crate::bif_table::BIF_ERLANG_PHASH2_1)
         .map(phash2_1_result);
@@ -36,7 +35,6 @@ pub(crate) extern "C" fn phash2_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [term, range_term] = crate::bif_table::bif_args::<2>(reg);
     let Some(range) = phash2_range_arg(range_term) else {
         return bif_badarg(c_p);
@@ -67,17 +65,24 @@ fn trapping_make_hash2(
     let iterations = i64::from(process.heap.abi.fcalls.max(0))
         .saturating_mul(arinsal_term::HASH2_ITERATIONS_PER_RED);
     if term.is_magic_ref()
-        && let Some(progress) = term.with_magic_payload_mut::<TrapContext<Hash2Run>, _>(|context| {
-            process.set_gc_enabled(true);
-            context.0.run_after_immediate_check(Some(iterations))
-        })
+        && let Some(progress) =
+            term.with_magic_payload_mut::<TrapContext<ErtsMakeHash2Context>, _>(|context| {
+                process.set_gc_enabled(true);
+                match arinsal_term::resume_make_hash2(&mut context.0, iterations) {
+                    Hash2Progress::Yield(state) => {
+                        context.0 = state;
+                        None
+                    }
+                    Hash2Progress::Done { hash, used } => Some((hash, used)),
+                }
+            })
     {
         return match progress {
-            Hash2Progress::Done { hash, used } => {
+            Some((hash, used)) => {
                 bump_reds(process, used);
                 Ok(hash)
             }
-            Hash2Progress::Yield => {
+            None => {
                 process.set_gc_enabled(false);
                 bump_all_reds(process);
                 Err(bif_trap(
@@ -88,14 +93,13 @@ fn trapping_make_hash2(
         };
     }
 
-    let mut run = Hash2Run::new(term);
-    match run.run_after_immediate_check(Some(iterations)) {
+    match arinsal_term::trapping_make_hash2(term, iterations) {
         Hash2Progress::Done { hash, used } => {
             bump_reds(process, used);
             Ok(hash)
         }
-        Hash2Progress::Yield => {
-            let state = save_trap_state(process, run);
+        Hash2Progress::Yield(context) => {
+            let state = save_trap_state(process, context);
             Err(bif_trap(
                 trap_export(bif_number),
                 trap_args(state, trap_range),
@@ -133,9 +137,9 @@ fn bump_all_reds(process: &mut Process) {
     process.heap.abi.fcalls = 0;
 }
 
-fn save_trap_state(process: &mut Process, run: Hash2Run) -> Term {
+fn save_trap_state(process: &mut Process, context: ErtsMakeHash2Context) -> Term {
     let state = MagicBin::with_erts_payload_size_and_refn(
-        TrapContext::new(run),
+        TrapContext::new(context),
         ERTS_HASH2_CONTEXT_SIZE,
         arinsal_sched::unique::next_ref_words(),
     );

@@ -176,7 +176,6 @@ fn call(
     let Some(process) = process(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     bif_ret(c_p, i, f(process))
 }
 
@@ -186,7 +185,6 @@ pub(crate) extern "C" fn monotonic_time_0(c_p: *mut ProcessHeader, _reg: *mut u6
     let Some(process) = process(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let value = monotonic_nanos();
     if let Ok(value) = i64::try_from(value)
         && let Some(term) = Term::small(value)

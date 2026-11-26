@@ -43,11 +43,6 @@ pub(crate) unsafe extern "C" fn arinsal_beamasm_line_breakpoint_prepare(
     assert!(live <= u64::from(MAX_REG));
     let live = usize::try_from(live).expect("MAX_REG fits usize");
 
-    {
-        let process = crate::native_hooks::process_from_header(header)
-            .expect("line-breakpoint trampoline has an active process");
-        process.heap.note_bif_entry();
-    }
     let registers = crate::native_hooks::registers_at(SchedulerRegisters::from_reg(registers))
         .expect("line-breakpoint trampoline has an active register array");
     let export = {
