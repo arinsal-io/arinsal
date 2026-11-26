@@ -76,6 +76,9 @@ norm(T) when is_reference(T) -> '$ref';
 norm(T) when is_tuple(T) -> list_to_tuple([norm(E) || E <- tuple_to_list(T)]);
 norm([H | T]) -> [norm(H) | norm(T)];
 norm(T) when is_map(T) -> maps:from_list([{norm(K), norm(V)} || {K, V} <- maps:to_list(T)]);
+%% A refc binary from the driver names the driver's own Binary (deliver_vec_message,
+%% driver_deliver_term ERL_DRV_BINARY) or a copy: the referenced size tells them apart.
+norm(T) when is_binary(T), byte_size(T) > 64 -> {T, {referenced, binary:referenced_byte_size(T)}};
 norm(T) -> T.
 
 in_helper(Fun) ->

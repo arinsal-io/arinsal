@@ -133,12 +133,6 @@ impl PairIter {
         result.push_root(map);
         result
     }
-    fn root_children_at(map: Term, skipped: usize) -> Self {
-        let mut result = Self::root_children(map);
-        let index_slot = result.nodes.len() - 2;
-        result.nodes[index_slot] += skipped as u64;
-        result
-    }
     fn push_root(&mut self, node: Term) {
         let header = node.header().unwrap();
         let first = iterator_child_start(header);
@@ -256,29 +250,6 @@ pub fn hashmap_node_children(node: Term) -> Option<Vec<Term>> {
             .map(|(child, _)| child)
             .collect(),
     )
-}
-
-/// Iterate the direct child terms of an OTP-layout hashmap node in storage order.
-///
-/// The hash walk pushes one frame of a HAMT at a time, like `make_hash2_helper`.
-pub(crate) struct HashNodeChildren(PairIter);
-impl Iterator for HashNodeChildren {
-    type Item = Term;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().map(|(child, _)| child)
-    }
-}
-
-/// Resume the direct-child iterator after `skipped` children.
-pub(crate) fn hash_node_children_at(node: Term, skipped: usize) -> Option<HashNodeChildren> {
-    let is_map_node = node.is_hashmap();
-    let is_collision = node
-        .header()
-        .is_some_and(|header| header & 63 == crate::ARITY);
-    (is_map_node || is_collision)
-        .then(|| HashNodeChildren(PairIter::root_children_at(node, skipped)))
 }
 
 /// Return the stored flatmap keys in their tuple order.

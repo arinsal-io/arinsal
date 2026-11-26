@@ -1,10 +1,11 @@
 //! Stable external `phash2` hashing for implemented term kinds.
+use crate::raw::Cons;
+use crate::raw::estack::{ErtsEStack, ErtsSavedEStack};
 use crate::{
     ARITY, BIN_REF, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, FLOAT, FUN, HEAP_BITS, MAP, NEG_BIG,
     POS_BIG, RECORD, REF, SUB_BITS, Term, TermKind, global_atoms,
 };
 const H: u32 = 0x9e37_79b9;
-type BinaryResume = (usize, (u32, u32, u32), Option<Vec<u8>>);
 
 // Port of erts/emulator/beam/erl_term_hashing.c:426 (MIX), OTP-29.1.1.
 #[inline(always)]
@@ -67,46 +68,45 @@ fn mix_state(mut a: u32, mut b: u32, mut c: u32) -> (u32, u32, u32) {
 const HASH_MAP_TAIL: Term = Term(1 << 6);
 const HASH_MAP_PAIR: Term = Term(2 << 6);
 
-enum Hash2Resume {
-    /// A byte run in a list that trapped part way.
-    ListRun { tail: Term, packed: u32, count: u8 },
-    /// A binary hashed in several slices.
+/// `ErtsMakeHash2TrapLocation` with its member of the `trap_location_state` union.
+// Port of erts/emulator/beam/erl_term_hashing.c (ErtsMakeHash2TrapLocation,
+// ErtsMakeHash2Context), OTP-29.1.1.
+enum TrapLocation {
+    /// `hash2_common_1` and `hash2_common_2`, which resume at `hash2_common`.
+    Common,
+    /// `hash2_common_3`, which resumes with the saved term.
+    Common3,
+    /// `tag_primary_list`: `ctx.ptr`, `ctx.sh` and `ctx.c`.
+    List { ptr: Term, sh: u32, c: u32 },
+    /// `record_subtag`: the fields below `i` are left.
+    Record { i: usize },
+    /// `arityval_subtag`: the elements below `i` are left.
+    Arityval { i: usize },
+    /// `hamt_subtag_head_flatmap`: the pairs below `i` are left.
+    Flatmap { i: usize },
+    /// `map_subtag`: the first `i` node slots are pushed.
+    Map { i: usize },
+    /// `fun_subtag`: the environment words below `num_free` are left.
+    Fun { num_free: usize },
+    /// `neg_big_subtag`: the first `i` digits are hashed.
+    Big { i: usize },
+    /// `sub_binary_subtag_1` and, with a copy buffer, `sub_binary_subtag_2`.
     Binary(BinaryJob),
-    /// Remaining words in a tuple, record, or local function environment.
-    Fields {
-        parent: Term,
-        kind: FieldKind,
-        next: usize,
-    },
-    /// Remaining digits in a bignum.
-    Big { term: Term, next: usize },
-    /// Remaining flatmap pairs after a trap in its array loop.
-    FlatMap { term: Term, next: usize },
-    /// Remaining direct children after a trap in a HAMT node loop.
-    MapChildren { term: Term, next: usize },
-    /// Map pair setup completed immediately before the helper trapped.
-    Common,
-}
-
-#[derive(Clone, Copy)]
-enum FieldKind {
-    Tuple,
-    Record,
-    Fun,
-}
-
-enum FieldProgress {
-    Common,
-    Compound(Term),
-    Yield(usize),
 }
 
 /// The saved state of a binary hashed in several slices.
+// Port of ErtsMakeHash2Context_SUB_BINARY_SUBTAG, OTP-29.1.1.
 struct BinaryJob {
-    term: Term,
     processed: usize,
     state: (u32, u32, u32),
-    buffer: Option<Vec<u8>>,
+    /// `buf` and `done`, used only when the binary starts inside a byte.
+    copy: Option<(Vec<u8>, bool)>,
+}
+
+/// What one call of the trapping binary case produced: the hash, or the trap location.
+enum BinaryStep {
+    Done { hash: u32, left: i64 },
+    Trap(BinaryJob),
 }
 
 /// Bytes of a binary hashed per iteration.
@@ -122,51 +122,77 @@ const BINARY_BUFFER_SIZE: usize = BLOCK_HASH_BYTES_PER_ITER * 256;
 // OTP-29.1.1.
 pub const HASH2_ITERATIONS_PER_RED: i64 = 64;
 
-/// Progress of a resumable `make_hash2`.
+/// Progress of [`make_hash2_helper`].
 pub enum Hash2Progress {
     /// The hash, and the iterations the run consumed.
-    Done { hash: u32, used: i64 },
-    /// The iteration budget ran out; call [`Hash2Run::run`] again.
-    Yield,
+    Done {
+        /// The hash value.
+        hash: u32,
+        /// `max_iterations - iterations_until_trap`.
+        used: i64,
+    },
+    /// The iteration budget ran out: the state to save in the magic binary.
+    Yield(ErtsMakeHash2Context),
 }
 
-/// A `make_hash2` that can stop when its iteration budget runs out and continue later.
-///
-/// Port of the trapping `make_hash2_helper` (`trapping_make_hash2`) in
-/// erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1: the work stack is the saved state and
-/// every loop iteration, and the inner loops over tuple, record, fun and bignum parts, count as
-/// one iteration.
-pub struct Hash2Run {
+/// The state of a trapped `make_hash2_helper`, kept in the magic binary.
+// Port of erts/emulator/beam/erl_term_hashing.c (ErtsMakeHash2Context), OTP-29.1.1.
+pub struct ErtsMakeHash2Context {
+    trap_location: TrapLocation,
+    term: Term,
+    hash: u32,
+    hash_xor_pairs: u32,
+    /// `ESTACK_SAVE`d stack.
+    stack: ErtsSavedEStack<Term, 16>,
+}
+
+/// `hash2_save_trap_state`; the caller creates or rewrites the magic binary.
+// Port of erts/emulator/beam/erl_term_hashing.c (hash2_save_trap_state), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn hash2_save_trap_state(
+    hash_xor_pairs: u32,
     hash: u32,
     term: Term,
-    stack: crate::stack::EStack<16>,
-    hash_xor_pairs: u32,
-    resume: Option<Hash2Resume>,
+    s: ErtsEStack<'_, Term, 16>,
+    trap_location: TrapLocation,
+) -> Hash2Progress {
+    let mut stack = ErtsSavedEStack::new();
+    s.save(&mut stack);
+    Hash2Progress::Yield(ErtsMakeHash2Context {
+        trap_location,
+        term,
+        hash,
+        hash_xor_pairs,
+        stack,
+    })
 }
 
-struct Hash2Walk<'a> {
-    stack: &'a mut crate::stack::EStack<16>,
-    left: &'a mut i64,
-    can_trap: bool,
-}
-
-fn small_hash(n: i64) -> u32 {
-    let mut hash = 0;
-    if (-(1 << 27)..(1 << 27)).contains(&n) {
+/// `SINT32_HASH` or `NOT_SSMALL28_HASH` of a small integer.
+// Port of erts/emulator/beam/erl_term_hashing.c (IS_SSMALL28, SINT32_HASH, NOT_SSMALL28_HASH),
+// OTP-29.1.1.
+#[inline(always)]
+fn small_hash_into(hash: &mut u32, n: i64) {
+    if ((n >> 27).wrapping_add(1) as u64) < 2 {
         let signed = n as i32;
         if signed < 0 {
-            combine(&mut hash, signed.wrapping_neg() as u32, 0, H);
+            combine(hash, signed.wrapping_neg() as u32, 0, H);
         }
-        combine(&mut hash, signed as u32, 0, H);
+        combine(hash, signed as u32, 0, H);
     } else {
         let mag = n.unsigned_abs();
         combine(
-            &mut hash,
+            hash,
             mag as u32,
             (mag >> 32) as u32,
             H.wrapping_mul(if n < 0 { 10 } else { 11 }),
         );
     }
+}
+
+fn small_hash(n: i64) -> u32 {
+    let mut hash = 0;
+    small_hash_into(&mut hash, n);
     hash
 }
 
@@ -255,819 +281,632 @@ fn block_hash_final_bytes(state: (u32, u32, u32), remaining: &[u8], full_length:
     mix(a, b, c)
 }
 
-impl Hash2Run {
-    // Port of the tuple, record, and local-fun field loops in
-    // erts/emulator/beam/erl_term_hashing.c (make_hash2_helper), OTP-29.1.1.
-    #[inline(always)]
-    fn push_fields(
-        hash: &mut u32,
-        parent: Term,
-        kind: FieldKind,
-        next: Option<usize>,
-        walk: &mut Hash2Walk<'_>,
-        initial: bool,
-    ) -> FieldProgress {
-        match kind {
-            FieldKind::Tuple => {
-                // SAFETY: the owning heap remains live during the walk.
-                let tuple = unsafe { parent.tuple_ref().unwrap() };
-                if initial {
-                    combine(hash, tuple.len() as u32, 0, H.wrapping_mul(9));
-                }
-                if tuple.is_empty() {
-                    return FieldProgress::Common;
-                }
-                let mut index = next.unwrap_or(tuple.len() - 1);
-                while index > 0 {
-                    walk.stack.push(Term(tuple.words()[index]));
-                    if walk.can_trap {
-                        *walk.left -= 1;
-                        if *walk.left <= 0 {
-                            return FieldProgress::Yield(index - 1);
-                        }
-                    }
-                    index -= 1;
-                }
-                FieldProgress::Compound(Term(tuple.words()[0]))
+/// `atom_tab(atom_val(term))->slot.bucket.hvalue` as a `Uint32`.
+#[inline(always)]
+fn atom_hvalue(atom: crate::Atom) -> u32 {
+    global_atoms().hash(atom).unwrap()
+}
+
+/// `tuple_val` of a live tuple.
+#[inline(always)]
+fn tuple_of<'a>(term: Term) -> crate::TupleRef<'a> {
+    // SAFETY: the owning heap remains live and unmoved during the walk.
+    unsafe { term.tuple_ref() }.expect("a tuple")
+}
+
+/// `RECORD_INST_P` of a live native record.
+#[inline(always)]
+fn record_of<'a>(term: Term) -> crate::RecordRef<'a> {
+    // SAFETY: the record instance and definition remain live during the walk.
+    unsafe { term.record_ref() }.expect("a record")
+}
+
+/// `fun_val` of a live fun.
+#[inline(always)]
+fn fun_of<'a>(term: Term) -> crate::FunRef<'a> {
+    // SAFETY: the owning heap and process-lifetime fun entry remain live during the walk.
+    unsafe { term.fun_ref() }.expect("a fun")
+}
+
+/// `ERTS_GET_BITSTRING` of a live bitstring.
+#[inline(always)]
+fn bitstring_of<'a>(term: Term) -> crate::BinaryRef<'a> {
+    // SAFETY: the source heap and the binary's backing store remain live during the walk.
+    unsafe { term.binary_ref() }.expect("a bitstring")
+}
+
+/// Push a flatmap or leaf pair behind its `HASH_MAP_PAIR` marker.
+#[inline(always)]
+fn push_map_pair(s: &mut ErtsEStack<'_, Term, 16>, pair: Term) {
+    let (key, value) = Cons::try_from(pair)
+        .expect("a hashmap leaf is a cons")
+        .pair();
+    s.push(HASH_MAP_PAIR);
+    s.push(value);
+    s.push(key);
+}
+
+/// Push one slot of a HAMT node: a leaf, a collision node or a subtree.
+// Port of the MAP_SUBTAG loop body of make_hash2_helper,
+// erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1.
+#[inline(always)]
+fn push_map_child(s: &mut ErtsEStack<'_, Term, 16>, child: Term) {
+    if child.bits() & 3 == 1 {
+        push_map_pair(s, child);
+    } else if child.header().is_some_and(|header| header & 63 == ARITY) {
+        for leaf in crate::ops::children(child) {
+            push_map_pair(s, leaf);
+        }
+    } else {
+        s.push(child);
+    }
+}
+
+/// Hash `term_param`, or go on from `context`, with `max_iterations` before a trap.
+// Port of erts/emulator/beam/erl_term_hashing.c:858 (make_hash2_helper), OTP-29.1.1. The simple
+// cases before the estack are `hash2_immediate`. The hash, the term, the iteration count and the
+// ESTACK pointers are locals; a trap copies them into the context.
+#[inline(always)]
+fn make_hash2_helper<const CAN_TRAP: bool>(
+    term_param: Term,
+    context: Option<&mut ErtsMakeHash2Context>,
+    max_iterations: i64,
+) -> Hash2Progress {
+    let mut default = [const { std::mem::MaybeUninit::uninit() }; 16];
+    let mut s: ErtsEStack<'_, Term, 16>;
+    let mut left = max_iterations;
+    let mut term = term_param;
+    let mut hash = 0;
+    let mut hash_xor_pairs = 0;
+
+    macro_rules! trap_location_no_red {
+        ($location:expr) => {{
+            if CAN_TRAP && left <= 0 {
+                return hash2_save_trap_state(hash_xor_pairs, hash, term, s, $location);
             }
-            FieldKind::Record => {
-                // SAFETY: the record instance and definition remain live during the walk.
-                let record = unsafe { parent.record_ref().unwrap() };
-                if initial {
-                    combine(
+        }};
+    }
+    macro_rules! trap_location {
+        ($location:expr) => {{
+            if CAN_TRAP {
+                left -= 1;
+                trap_location_no_red!($location);
+            }
+        }};
+    }
+    // hash2_common: combine the last hash with the stack's top and leave the next term in `term`.
+    macro_rules! hash2_common {
+        () => {{
+            loop {
+                if s.is_empty() {
+                    return Hash2Progress::Done {
                         hash,
-                        record.len() as u32,
-                        record.definition_hash(),
-                        H.wrapping_mul(23),
+                        used: max_iterations - left,
+                    };
+                }
+                term = s.pop();
+                if term == HASH_MAP_TAIL {
+                    hash = s.pop().word() as u32;
+                    combine(&mut hash, hash_xor_pairs, 0, H.wrapping_mul(19));
+                    hash_xor_pairs = s.pop().word() as u32;
+                    trap_location!(TrapLocation::Common);
+                } else if term == HASH_MAP_PAIR {
+                    hash_xor_pairs ^= hash;
+                    hash = 0;
+                    trap_location!(TrapLocation::Common);
+                } else {
+                    break;
+                }
+            }
+        }};
+    }
+    // The loops of the compound cases, from their start or from a trap location. Each leaves the
+    // next term in `term`, or goes to hash2_common by breaking `$common`.
+    macro_rules! list {
+        ($cell:expr, $sh:expr, $c:expr) => {{
+            let mut cell: Cons<'_> = $cell;
+            let (mut sh, mut c): (u32, u32) = ($sh, $c);
+            loop {
+                let (head, tail) = cell.pair();
+                let byte = head.word() >> 4;
+                if head.word() & 15 != 15 || byte > u64::from(u8::MAX) {
+                    if c > 0 {
+                        combine(&mut hash, sh, 0, H.wrapping_mul(4));
+                    }
+                    s.push(tail);
+                    term = head;
+                    break;
+                }
+                sh = (sh << 8).wrapping_add(byte as u32);
+                if c == 3 {
+                    combine(&mut hash, sh, 0, H.wrapping_mul(4));
+                    c = 0;
+                    sh = 0;
+                } else {
+                    c += 1;
+                }
+                term = tail;
+                let Ok(next) = Cons::try_from(tail) else {
+                    if c > 0 {
+                        combine(&mut hash, sh, 0, H.wrapping_mul(4));
+                    }
+                    break;
+                };
+                cell = next;
+                trap_location!(TrapLocation::List { ptr: term, sh, c });
+            }
+        }};
+    }
+    macro_rules! elements {
+        ($words:expr, $i:expr, $location:ident :: $field:ident) => {{
+            let words: &[u64] = $words;
+            let mut i: usize = $i;
+            while i > 1 {
+                i -= 1;
+                s.push(Term(words[i]));
+                trap_location!(TrapLocation::$location { $field: i });
+            }
+            term = Term(words[0]);
+        }};
+    }
+    macro_rules! record_fields {
+        ($record:expr, $i:expr) => {{
+            let record: crate::RecordRef<'_> = $record;
+            let mut i: usize = $i;
+            while i > 1 {
+                i -= 1;
+                s.push(record.value(i).unwrap());
+                trap_location!(TrapLocation::Record { i });
+            }
+            term = record.value(0).unwrap();
+        }};
+    }
+    macro_rules! flatmap_pairs {
+        ($map:expr, $i:expr) => {{
+            // SAFETY: the owning heap remains live and unmoved during the walk.
+            let map = unsafe { $map.flatmap_ref() }.expect("a flatmap");
+            let (keys, values) = map.arrays();
+            let mut i: usize = $i.unwrap_or(keys.len());
+            while i > 0 {
+                i -= 1;
+                s.push(HASH_MAP_PAIR);
+                s.push(Term(values[i]));
+                s.push(Term(keys[i]));
+                trap_location!(TrapLocation::Flatmap { i });
+            }
+        }};
+    }
+    macro_rules! map_children {
+        ($node:expr, $i:expr) => {{
+            let node: Term = $node;
+            let mut i: usize = $i;
+            for child in crate::ops::children(node).skip(i) {
+                push_map_child(&mut s, child);
+                i += 1;
+                trap_location!(TrapLocation::Map { i });
+            }
+        }};
+    }
+    macro_rules! big_digits {
+        ($big:expr, $i:expr) => {{
+            let big: Term = $big;
+            let header = big.header().unwrap();
+            let constant = H.wrapping_mul(if header & 63 == NEG_BIG { 10 } else { 11 });
+            let digits = (header >> 6) as usize;
+            let mut i: usize = $i;
+            while i < digits {
+                // SAFETY: `i` is below the digit count of the live bignum's header.
+                let digit = unsafe { *big.raw_ptr().add(i + 1) };
+                i += 1;
+                combine(&mut hash, digit as u32, (digit >> 32) as u32, constant);
+                trap_location!(TrapLocation::Big { i });
+            }
+        }};
+    }
+    macro_rules! binary_step {
+        ($step:expr) => {{
+            match $step {
+                BinaryStep::Done {
+                    hash: value,
+                    left: rest,
+                } => {
+                    hash = value;
+                    left = rest;
+                }
+                BinaryStep::Trap(job) => {
+                    return hash2_save_trap_state(
+                        hash_xor_pairs,
+                        hash,
+                        term,
+                        s,
+                        TrapLocation::Binary(job),
                     );
                 }
-                if record.is_empty() {
-                    return FieldProgress::Common;
-                }
-                let mut index = next.unwrap_or(record.len() - 1);
-                while index > 0 {
-                    walk.stack.push(record.value(index).unwrap());
-                    if walk.can_trap {
-                        *walk.left -= 1;
-                        if *walk.left <= 0 {
-                            return FieldProgress::Yield(index - 1);
-                        }
-                    }
-                    index -= 1;
-                }
-                FieldProgress::Compound(record.value(0).unwrap())
             }
-            FieldKind::Fun => {
-                // SAFETY: the owning heap and process-lifetime fun entry remain live.
-                let fun = unsafe { parent.fun_ref().unwrap() };
-                match fun {
-                    crate::FunRef::Local { entry, free_vars } => {
-                        if initial {
-                            let module = global_atoms().text(entry.module).unwrap();
-                            combine(hash, free_vars.len() as u32, atom_hash(module), H);
-                            combine(hash, entry.index, entry.old_uniq, H);
-                        }
-                        if free_vars.is_empty() {
-                            return FieldProgress::Common;
-                        }
-                        let mut index = next.unwrap_or(free_vars.len() - 1);
-                        while index > 0 {
-                            walk.stack.push(Term(free_vars[index]));
-                            if walk.can_trap {
-                                *walk.left -= 1;
-                                if *walk.left <= 0 {
-                                    return FieldProgress::Yield(index - 1);
-                                }
-                            }
-                            index -= 1;
-                        }
-                        FieldProgress::Compound(Term(free_vars[0]))
-                    }
-                    crate::FunRef::Export { entry } => {
-                        if initial {
-                            let module = global_atoms().text(entry.module()).unwrap();
-                            let function = global_atoms().text(entry.function()).unwrap();
-                            combine(hash, entry.arity(), atom_hash(module), H);
-                            combine(hash, atom_hash(function), 0, H.wrapping_mul(14));
-                        }
-                        FieldProgress::Common
-                    }
-                }
-            }
-        }
+        }};
     }
-
-    // Port of the POS_BIG_SUBTAG and NEG_BIG_SUBTAG loops in make_hash2_helper,
-    // erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1.
-    #[inline(always)]
-    fn push_big_digits(
-        hash: &mut u32,
-        term: Term,
-        next: usize,
-        walk: &mut Hash2Walk<'_>,
-    ) -> Option<usize> {
-        let header = term.header().unwrap();
-        let digits = (header >> 6) as usize;
-        let constant = H.wrapping_mul(if header & 63 == NEG_BIG { 10 } else { 11 });
-        for index in next..digits {
-            // SAFETY: index is below the digit count encoded in the live bignum header.
-            let digit = unsafe { *term.raw_ptr().add(index + 1) };
-            combine(hash, digit as u32, (digit >> 32) as u32, constant);
-            if walk.can_trap {
-                *walk.left -= 1;
-                if *walk.left <= 0 {
-                    return Some(index + 1);
+    // Each arm goes on behind the trap location it names, and leaves the next term in `term`.
+    if let Some(context) = context {
+        s = ErtsEStack::restore(&mut default, &mut context.stack);
+        hash = context.hash;
+        hash_xor_pairs = context.hash_xor_pairs;
+        term = context.term;
+        let location = std::mem::replace(&mut context.trap_location, TrapLocation::Common);
+        'resumed: {
+            match location {
+                TrapLocation::Common3 => break 'resumed,
+                TrapLocation::Common => hash2_common!(),
+                TrapLocation::List { ptr, sh, c } => {
+                    list!(Cons::try_from(ptr).expect("ctx.ptr is a list"), sh, c);
                 }
-            }
-        }
-        None
-    }
-
-    // Port of flatmap and HAMT child pushes in make_hash2_helper,
-    // erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1.
-    #[inline(always)]
-    fn push_map_child(child: Term, stack: &mut crate::stack::EStack<16>) {
-        if child.bits() & 3 == 1 {
-            let mut pair = crate::ops::children(child);
-            let key = pair.next().unwrap();
-            let value = pair.next().unwrap();
-            stack.push(HASH_MAP_PAIR);
-            stack.push(value);
-            stack.push(key);
-        } else if child.header().is_some_and(|header| header & 63 == ARITY) {
-            for leaf in crate::ops::children(child) {
-                let mut pair = crate::ops::children(leaf);
-                let key = pair.next().unwrap();
-                let value = pair.next().unwrap();
-                stack.push(HASH_MAP_PAIR);
-                stack.push(value);
-                stack.push(key);
-            }
-        } else {
-            stack.push(child);
-        }
-    }
-
-    #[inline(always)]
-    fn push_flatmap_pairs(term: Term, next: usize, walk: &mut Hash2Walk<'_>) -> Option<usize> {
-        crate::hamt::with_flatmap_arrays(term, |keys, values| {
-            let mut index = next;
-            while index != usize::MAX && index < keys.len() {
-                walk.stack.push(HASH_MAP_PAIR);
-                walk.stack.push(Term(values[index]));
-                walk.stack.push(Term(keys[index]));
-                if walk.can_trap {
-                    *walk.left -= 1;
-                    if *walk.left <= 0 {
-                        return Some(index.checked_sub(1).unwrap_or(usize::MAX));
-                    }
+                TrapLocation::Record { i } => {
+                    record_fields!(record_of(term), i);
                 }
-                if index == 0 {
-                    break;
+                TrapLocation::Arityval { i } => {
+                    let tuple = tuple_of(term);
+                    elements!(tuple.words(), i, Arityval::i);
                 }
-                index -= 1;
-            }
-            None
-        })
-        .expect("map branch distinguishes flatmaps from HAMTs")
-    }
-
-    #[inline(always)]
-    fn push_map_children(term: Term, next: usize, walk: &mut Hash2Walk<'_>) -> Option<usize> {
-        let children = crate::hamt::hash_node_children_at(term, next)
-            .expect("bitmap node has direct HAMT children");
-        let mut next = next;
-        for child in children {
-            Self::push_map_child(child, walk.stack);
-            next += 1;
-            if walk.can_trap {
-                *walk.left -= 1;
-                if *walk.left <= 0 {
-                    return Some(next);
-                }
-            }
-        }
-        None
-    }
-
-    /// Start the compound walk after checking `hash2_immediate`.
-    #[inline]
-    pub fn new(term: Term) -> Self {
-        Self {
-            hash: 0,
-            term,
-            stack: crate::stack::EStack::new(),
-            hash_xor_pairs: 0,
-            resume: None,
-        }
-    }
-
-    /// Hash until done, or until `iterations` is used up (`None` never stops).
-    // Port of erts/emulator/beam/erl_term_hashing.c:858 (make_hash2_helper), OTP-29.1.1.
-    #[inline(always)]
-    pub fn run(&mut self, iterations: Option<i64>) -> Hash2Progress {
-        self.run_after_immediate_check(iterations)
-    }
-
-    /// Run the compound walk after the caller has checked `make_hash2_helper`'s immediate cases.
-    // Port of erts/emulator/beam/erl_term_hashing.c:974-1000, OTP-29.1.1.
-    #[inline(always)]
-    pub fn run_after_immediate_check(&mut self, iterations: Option<i64>) -> Hash2Progress {
-        let can_trap = iterations.is_some();
-        let max_iterations = iterations.unwrap_or(0);
-        let mut left = max_iterations;
-        let mut running = self.hash;
-        let hash = &mut running;
-        let mut walk = Hash2Walk {
-            stack: &mut self.stack,
-            left: &mut left,
-            can_trap,
-        };
-        let mut hash_xor_pairs = self.hash_xor_pairs;
-        let mut term = self.term;
-
-        macro_rules! direct_iteration {
-            () => {{
-                if can_trap {
-                    *walk.left -= 1;
-                    if *walk.left <= 0 {
-                        self.hash = *hash;
-                        self.hash_xor_pairs = hash_xor_pairs;
-                        self.term = term;
-                        return Hash2Progress::Yield;
-                    }
-                }
-            }};
-        }
-
-        macro_rules! next_common {
-            () => {{
-                loop {
-                    if walk.stack.is_empty() {
-                        self.hash = *hash;
-                        self.hash_xor_pairs = hash_xor_pairs;
-                        return Hash2Progress::Done {
-                            hash: *hash,
-                            used: max_iterations - *walk.left,
-                        };
-                    }
-                    term = walk.stack.pop().unwrap();
-                    if term == HASH_MAP_PAIR {
-                        hash_xor_pairs ^= *hash;
-                        *hash = 0;
-                    } else if term == HASH_MAP_TAIL {
-                        *hash = walk.stack.pop().unwrap().word() as u32;
-                        combine(hash, hash_xor_pairs, 0, H.wrapping_mul(19));
-                        hash_xor_pairs = walk.stack.pop().unwrap().word() as u32;
-                    } else if can_trap {
-                        *walk.left -= 1;
-                        if *walk.left <= 0 {
-                            self.hash = *hash;
-                            self.hash_xor_pairs = hash_xor_pairs;
-                            self.term = term;
-                            return Hash2Progress::Yield;
-                        }
-                    }
-                    if term == HASH_MAP_PAIR || term == HASH_MAP_TAIL {
-                        if can_trap {
-                            *walk.left -= 1;
-                            if *walk.left <= 0 {
-                                self.hash = *hash;
-                                self.hash_xor_pairs = hash_xor_pairs;
-                                self.term = term;
-                                self.resume = Some(Hash2Resume::Common);
-                                return Hash2Progress::Yield;
-                            }
-                        }
-                        continue;
-                    }
-                    break;
-                }
-            }};
-        }
-
-        if let Some(resume) = self.resume.take() {
-            match resume {
-                Hash2Resume::ListRun {
-                    tail,
-                    packed,
-                    count,
-                } => {
-                    let Some(active) =
-                        Self::list(hash, tail, packed, count, &mut walk, &mut self.resume)
-                    else {
-                        self.hash = *hash;
-                        self.hash_xor_pairs = hash_xor_pairs;
-                        self.term = term;
-                        return Hash2Progress::Yield;
+                TrapLocation::Fun { num_free } => {
+                    let crate::FunRef::Local { free_vars, .. } = fun_of(term) else {
+                        unreachable!("a fun_subtag trap holds a local fun")
                     };
-                    term = active;
-                    direct_iteration!();
+                    elements!(free_vars, num_free, Fun::num_free);
                 }
-                Hash2Resume::Binary(job) => {
-                    let BinaryJob {
-                        term: parent,
-                        processed,
-                        state,
-                        buffer,
-                    } = job;
-                    if Self::binary(
-                        hash,
-                        parent,
-                        Some((processed, state, buffer)),
-                        walk.left,
-                        walk.can_trap,
-                        &mut self.resume,
-                    ) {
-                        self.hash = *hash;
-                        self.hash_xor_pairs = hash_xor_pairs;
-                        self.term = parent;
-                        return Hash2Progress::Yield;
-                    }
-                    next_common!();
+                TrapLocation::Flatmap { i } => {
+                    flatmap_pairs!(term, Some(i));
+                    hash2_common!();
                 }
-                Hash2Resume::Fields { parent, kind, next } => {
-                    match Self::push_fields(hash, parent, kind, Some(next), &mut walk, false) {
-                        FieldProgress::Yield(next) => {
-                            self.hash = *hash;
-                            self.hash_xor_pairs = hash_xor_pairs;
-                            self.term = parent;
-                            self.resume = Some(Hash2Resume::Fields { parent, kind, next });
-                            return Hash2Progress::Yield;
-                        }
-                        FieldProgress::Compound(active) => {
-                            term = active;
-                            direct_iteration!();
-                        }
-                        FieldProgress::Common => next_common!(),
-                    }
+                TrapLocation::Map { i } => {
+                    map_children!(term, i);
+                    hash2_common!();
                 }
-                Hash2Resume::Big { term: parent, next } => {
-                    if let Some(next) = Self::push_big_digits(hash, parent, next, &mut walk) {
-                        self.hash = *hash;
-                        self.hash_xor_pairs = hash_xor_pairs;
-                        self.term = parent;
-                        self.resume = Some(Hash2Resume::Big { term: parent, next });
-                        return Hash2Progress::Yield;
-                    }
-                    next_common!();
+                TrapLocation::Big { i } => {
+                    big_digits!(term, i);
+                    hash2_common!();
                 }
-                Hash2Resume::FlatMap { term: parent, next } => {
-                    if let Some(next) = Self::push_flatmap_pairs(parent, next, &mut walk) {
-                        self.hash = *hash;
-                        self.hash_xor_pairs = hash_xor_pairs;
-                        self.term = parent;
-                        self.resume = Some(Hash2Resume::FlatMap { term: parent, next });
-                        return Hash2Progress::Yield;
-                    }
-                    next_common!();
+                TrapLocation::Binary(job) => {
+                    binary_step!(trapping_binary(hash, term, Some(job), left));
+                    hash2_common!();
                 }
-                Hash2Resume::MapChildren { term: parent, next } => {
-                    if let Some(next) = Self::push_map_children(parent, next, &mut walk) {
-                        self.hash = *hash;
-                        self.hash_xor_pairs = hash_xor_pairs;
-                        self.term = parent;
-                        self.resume = Some(Hash2Resume::MapChildren { term: parent, next });
-                        return Hash2Progress::Yield;
-                    }
-                    next_common!();
-                }
-                Hash2Resume::Common => next_common!(),
             }
+            trap_location!(TrapLocation::Common3);
         }
-        'walk: loop {
-            macro_rules! hash_fields {
-                ($kind:expr) => {{
-                    match Self::push_fields(hash, term, $kind, None, &mut walk, true) {
-                        FieldProgress::Yield(next) => {
-                            self.hash = *hash;
-                            self.hash_xor_pairs = hash_xor_pairs;
-                            self.term = term;
-                            self.resume = Some(Hash2Resume::Fields {
-                                parent: term,
-                                kind: $kind,
-                                next,
-                            });
-                            return Hash2Progress::Yield;
-                        }
-                        FieldProgress::Compound(active) => {
-                            term = active;
-                            direct_iteration!();
-                            continue 'walk;
-                        }
-                        FieldProgress::Common => {}
-                    }
-                }};
-            }
+    } else {
+        s = ErtsEStack::new(&mut default);
+    }
+    'walk: loop {
+        'common: {
             let word = term.word();
             match word & 3 {
                 1 => {
-                    let Some(active) = Self::list(hash, term, 0, 0, &mut walk, &mut self.resume)
-                    else {
-                        self.hash = *hash;
-                        self.hash_xor_pairs = hash_xor_pairs;
-                        self.term = term;
-                        return Hash2Progress::Yield;
-                    };
-                    term = active;
-                    direct_iteration!();
+                    list!(Cons::try_from(term).expect("a list"), 0, 0);
+                    trap_location!(TrapLocation::Common3);
                     continue 'walk;
                 }
                 2 => match term.header().unwrap() & 63 {
-                    ARITY => hash_fields!(FieldKind::Tuple),
-                    RECORD => hash_fields!(FieldKind::Record),
-                    FUN => hash_fields!(FieldKind::Fun),
-                    POS_BIG | NEG_BIG => {
-                        if let Some(next) = Self::push_big_digits(hash, term, 0, &mut walk) {
-                            self.hash = *hash;
-                            self.hash_xor_pairs = hash_xor_pairs;
-                            self.term = term;
-                            self.resume = Some(Hash2Resume::Big { term, next });
-                            return Hash2Progress::Yield;
+                    ARITY => {
+                        let tuple = tuple_of(term);
+                        combine(&mut hash, tuple.len() as u32, 0, H.wrapping_mul(9));
+                        if tuple.is_empty() {
+                            break 'common;
                         }
+                        elements!(tuple.words(), tuple.len(), Arityval::i);
+                    }
+                    RECORD => {
+                        let record = record_of(term);
+                        combine(
+                            &mut hash,
+                            record.len() as u32,
+                            record.definition_hash(),
+                            H.wrapping_mul(23),
+                        );
+                        if record.is_empty() {
+                            break 'common;
+                        }
+                        let fields = record.len();
+                        record_fields!(record, fields);
+                    }
+                    FUN => match fun_of(term) {
+                        crate::FunRef::Local { entry, free_vars } => {
+                            combine(
+                                &mut hash,
+                                free_vars.len() as u32,
+                                atom_hvalue(entry.module),
+                                H,
+                            );
+                            combine(&mut hash, entry.index, entry.old_uniq, H);
+                            if free_vars.is_empty() {
+                                break 'common;
+                            }
+                            elements!(free_vars, free_vars.len(), Fun::num_free);
+                        }
+                        crate::FunRef::Export { entry } => {
+                            combine(&mut hash, entry.arity(), atom_hvalue(entry.module()), H);
+                            combine(
+                                &mut hash,
+                                atom_hvalue(entry.function()),
+                                0,
+                                H.wrapping_mul(14),
+                            );
+                            break 'common;
+                        }
+                    },
+                    POS_BIG | NEG_BIG => {
+                        big_digits!(term, 0);
+                        break 'common;
                     }
                     FLOAT => {
                         let mut bits = crate::raw::float_value(term).unwrap().to_bits();
                         if f64::from_bits(bits) == 0.0 {
                             bits = 0;
                         }
-                        combine(hash, (bits >> 32) as u32, bits as u32, H.wrapping_mul(12));
+                        combine(
+                            &mut hash,
+                            (bits >> 32) as u32,
+                            bits as u32,
+                            H.wrapping_mul(12),
+                        );
+                        break 'common;
                     }
                     REF | EXTERNAL_REF | EXTERNAL_PID | EXTERNAL_PORT => {
                         match term.identity().unwrap() {
                             crate::Identity::Pid { index, .. } => {
-                                combine(hash, index, 0, H.wrapping_mul(5))
+                                combine(&mut hash, index, 0, H.wrapping_mul(5))
                             }
                             crate::Identity::Port { id, .. } => {
-                                combine(hash, id as u32, (id >> 32) as u32, H.wrapping_mul(6))
+                                combine(&mut hash, id as u32, (id >> 32) as u32, H.wrapping_mul(6))
                             }
                             crate::Identity::Ref { ids, .. } => {
-                                combine(hash, ids[0], 0, H.wrapping_mul(7))
+                                combine(&mut hash, ids[0], 0, H.wrapping_mul(7))
                             }
                         }
+                        break 'common;
                     }
                     MAP => {
                         let header = term.header().unwrap();
-                        match (header >> 6) & 3 {
-                            0 => {
-                                let size = crate::hamt::len(term);
-                                combine(hash, size as u32, 0, H.wrapping_mul(16));
-                                if size > 0 {
-                                    let saved = *hash;
-                                    walk.stack.push(Term(hash_xor_pairs as u64));
-                                    walk.stack.push(Term(saved as u64));
-                                    walk.stack.push(HASH_MAP_TAIL);
-                                    *hash = 0;
-                                    hash_xor_pairs = 0;
-                                    if let Some(next) =
-                                        Self::push_flatmap_pairs(term, size - 1, &mut walk)
-                                    {
-                                        self.hash = *hash;
-                                        self.hash_xor_pairs = hash_xor_pairs;
-                                        self.term = term;
-                                        self.resume = Some(Hash2Resume::FlatMap { term, next });
-                                        return Hash2Progress::Yield;
-                                    }
-                                }
+                        let subtag = (header >> 6) & 3;
+                        // HAMT_SUBTAG_NODE_BITMAP has no size word.
+                        if subtag != 1 {
+                            let size = crate::hamt::len(term);
+                            combine(&mut hash, size as u32, 0, H.wrapping_mul(16));
+                            if size == 0 {
+                                break 'common;
                             }
-                            1 => {
-                                if let Some(next) = Self::push_map_children(term, 0, &mut walk) {
-                                    self.hash = *hash;
-                                    self.hash_xor_pairs = hash_xor_pairs;
-                                    self.term = term;
-                                    self.resume = Some(Hash2Resume::MapChildren { term, next });
-                                    return Hash2Progress::Yield;
-                                }
-                            }
-                            2 | 3 => {
-                                let size = crate::hamt::len(term);
-                                combine(hash, size as u32, 0, H.wrapping_mul(16));
-                                if size > 0 {
-                                    let saved = *hash;
-                                    walk.stack.push(Term(hash_xor_pairs as u64));
-                                    walk.stack.push(Term(saved as u64));
-                                    walk.stack.push(HASH_MAP_TAIL);
-                                    *hash = 0;
-                                    hash_xor_pairs = 0;
-                                    if let Some(next) = Self::push_map_children(term, 0, &mut walk)
-                                    {
-                                        self.hash = *hash;
-                                        self.hash_xor_pairs = hash_xor_pairs;
-                                        self.term = term;
-                                        self.resume = Some(Hash2Resume::MapChildren { term, next });
-                                        return Hash2Progress::Yield;
-                                    }
-                                }
-                            }
-                            _ => unreachable!("map header subtype is two bits"),
+                            s.push(Term(u64::from(hash_xor_pairs)));
+                            s.push(Term(u64::from(hash)));
+                            s.push(HASH_MAP_TAIL);
+                            hash = 0;
+                            hash_xor_pairs = 0;
                         }
+                        if subtag == 0 {
+                            flatmap_pairs!(term, None);
+                        } else {
+                            map_children!(term, 0);
+                        }
+                        break 'common;
                     }
                     BIN_REF | HEAP_BITS | SUB_BITS => {
-                        if Self::binary(
-                            hash,
-                            term,
-                            None,
-                            walk.left,
-                            walk.can_trap,
-                            &mut self.resume,
-                        ) {
-                            self.hash = *hash;
-                            self.hash_xor_pairs = hash_xor_pairs;
-                            self.term = term;
-                            return Hash2Progress::Yield;
+                        let view = bitstring_of(term);
+                        let bit_len = view.bit_len();
+                        let size = (bit_len / 8) & 0xFFFF_FFFF;
+                        let bitsize = bit_len % 8;
+                        let iters_for_bin = ((size / BLOCK_HASH_BYTES_PER_ITER) as i64).max(1);
+                        let con = H.wrapping_mul(13).wrapping_add(hash);
+                        if size == 0 && bitsize == 0 {
+                            hash = con;
+                        } else if view.start_bit().is_multiple_of(8)
+                            && (!CAN_TRAP || left - iters_for_bin > 0)
+                        {
+                            if CAN_TRAP {
+                                left -= iters_for_bin;
+                            }
+                            let data = aligned_binary(&view, size, bitsize);
+                            hash = block_hash(&data[..size], con);
+                            if bitsize > 0 {
+                                hash = binary_tail_byte(hash, data[size], bitsize);
+                            }
+                        } else if !CAN_TRAP || left - iters_for_bin > 0 {
+                            if CAN_TRAP {
+                                left -= iters_for_bin;
+                            }
+                            hash = copied_binary_hash(&view, size, bitsize, con);
+                        } else {
+                            binary_step!(trapping_binary(hash, term, None, left));
                         }
+                        break 'common;
                     }
                     _ => panic!("unsupported boxed tag in make_hash2"),
                 },
-                3 => match word & 15 {
-                    3 => match term.identity().unwrap() {
-                        crate::Identity::Pid { index, .. } => {
-                            combine(hash, index, 0, H.wrapping_mul(5))
-                        }
-                        _ => unreachable!(),
-                    },
-                    7 => match term.identity().unwrap() {
-                        crate::Identity::Port { id, .. } => {
-                            combine(hash, id as u32, (id >> 32) as u32, H.wrapping_mul(6))
-                        }
-                        _ => unreachable!(),
-                    },
-                    11 => match word & 63 {
-                        11 => {
-                            let value = global_atoms()
-                                .hash(crate::Atom((word >> 6) as u32))
-                                .unwrap();
-                            if *hash == 0 {
-                                *hash = value;
-                            } else {
-                                combine(hash, value, 0, H.wrapping_mul(3));
+                3 => {
+                    match word & 15 {
+                        3 => match term.identity().unwrap() {
+                            crate::Identity::Pid { index, .. } => {
+                                combine(&mut hash, index, 0, H.wrapping_mul(5))
                             }
-                        }
-                        59 => {
-                            if *hash == 0 {
-                                *hash = 3_468_870_702;
-                            } else {
-                                combine(hash, 2, 0, H.wrapping_mul(2));
+                            _ => unreachable!(),
+                        },
+                        7 => match term.identity().unwrap() {
+                            crate::Identity::Port { id, .. } => {
+                                combine(&mut hash, id as u32, (id >> 32) as u32, H.wrapping_mul(6))
                             }
-                        }
-                        _ => panic!("unsupported immediate2 tag in make_hash2"),
-                    },
-                    15 => {
-                        let n = (word as i64) >> 4;
-                        if (-(1 << 27)..(1 << 27)).contains(&n) {
-                            let signed = n as i32;
-                            if signed < 0 {
-                                combine(hash, signed.wrapping_neg() as u32, 0, H);
+                            _ => unreachable!(),
+                        },
+                        11 => match word & 63 {
+                            11 => {
+                                let value = atom_hvalue(crate::Atom((word >> 6) as u32));
+                                if hash == 0 {
+                                    hash = value;
+                                } else {
+                                    combine(&mut hash, value, 0, H.wrapping_mul(3));
+                                }
                             }
-                            combine(hash, signed as u32, 0, H);
-                        } else {
-                            let mag = n.unsigned_abs();
-                            combine(
-                                hash,
-                                mag as u32,
-                                (mag >> 32) as u32,
-                                H.wrapping_mul(if n < 0 { 10 } else { 11 }),
-                            );
-                        }
+                            59 => {
+                                if hash == 0 {
+                                    hash = 3_468_870_702;
+                                } else {
+                                    combine(&mut hash, 2, 0, H.wrapping_mul(2));
+                                }
+                            }
+                            _ => panic!("unsupported immediate2 tag in make_hash2"),
+                        },
+                        15 => small_hash_into(&mut hash, (word as i64) >> 4),
+                        _ => panic!("unsupported immediate tag in make_hash2"),
                     }
-                    _ => panic!("unsupported immediate tag in make_hash2"),
-                },
+                    break 'common;
+                }
                 _ => panic!("unsupported primary tag in make_hash2"),
             }
-            next_common!();
+            // A compound case: its first part is the next term.
+            trap_location!(TrapLocation::Common3);
+            continue 'walk;
         }
+        hash2_common!();
+        trap_location!(TrapLocation::Common3);
     }
+}
 
-    /// The byte-run loop of the list case. Returns whether it trapped part way.
-    // Port of the `TAG_PRIMARY_LIST` case of `make_hash2_helper`,
-    // erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1.
-    #[inline(always)]
-    fn list(
-        hash: &mut u32,
-        term: Term,
-        mut packed: u32,
-        mut count: u8,
-        walk: &mut Hash2Walk<'_>,
-        resume: &mut Option<Hash2Resume>,
-    ) -> Option<Term> {
-        let mut tail = term;
-        // SAFETY: the list remains live throughout hashing.
-        while let Some((head, next, next_is_cons)) = unsafe {
-            tail.cons_ref()
-                .map(|(head, next)| (head, next, next.word() & 3 == 1))
-        } {
-            let word = head.word();
-            if word & 15 != 15 {
-                break;
-            }
-            let byte = word >> 4;
-            if byte > u64::from(u8::MAX) {
-                break;
-            }
-            packed = (packed << 8) | byte as u32;
-            count += 1;
-            if count == 4 {
-                combine(hash, packed, 0, H.wrapping_mul(4));
-                packed = 0;
-                count = 0;
-            }
-            tail = next;
-            if walk.can_trap && next_is_cons {
-                *walk.left -= 1;
-                if *walk.left <= 0 {
-                    *resume = Some(Hash2Resume::ListRun {
-                        tail,
-                        packed,
-                        count,
-                    });
-                    return None;
-                }
-            }
-        }
-        if count != 0 {
-            combine(hash, packed, 0, H.wrapping_mul(4));
-        }
-        // SAFETY: the list remains live throughout hashing.
-        if let Some((head, next)) = unsafe { tail.cons_ref() } {
-            walk.stack.push(next);
-            Some(head)
-        } else {
-            Some(tail)
-        }
+/// The bit-offset binary that needs no trap: copied whole, then hashed.
+// Port of the third binary branch of make_hash2_helper (ERTS_ALC_T_TMP buffer),
+// erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1.
+fn copied_binary_hash(view: &crate::BinaryRef<'_>, size: usize, bitsize: usize, con: u32) -> u32 {
+    let mut scratch = vec![0; size + usize::from(bitsize != 0)];
+    copy_bit_range(
+        view.bytes(),
+        view.start_bit(),
+        &mut scratch,
+        size * 8 + bitsize,
+    );
+    let hash = block_hash(&scratch[..size], con);
+    if bitsize > 0 {
+        binary_tail_byte(hash, scratch[size], bitsize)
+    } else {
+        hash
     }
+}
 
-    /// The binary case. Returns whether it trapped part way.
-    // Port of the `BIN_REF_SUBTAG`, `HEAP_BITS_SUBTAG` and `SUB_BITS_SUBTAG` case of
-    // `make_hash2_helper`, erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1.
-    #[inline(always)]
-    fn binary(
-        hash: &mut u32,
-        term: Term,
-        resumed: Option<BinaryResume>,
-        left: &mut i64,
-        can_trap: bool,
-        resume_out: &mut Option<Hash2Resume>,
-    ) -> bool {
-        // SAFETY: source heap and binary backing remain live.
-        let view = unsafe { term.binary_ref().unwrap() };
-        let bit_len = view.bit_len();
-        let size = (bit_len / 8) & 0xFFFF_FFFF;
-        let bitsize = bit_len % 8;
-        let iters_for_bin = ((size / BLOCK_HASH_BYTES_PER_ITER) as i64).max(1);
-        let con = H.wrapping_mul(13).wrapping_add(*hash);
-
-        if size == 0 && bitsize == 0 {
-            *hash = con;
-            return false;
-        }
-
-        if view.start_bit().is_multiple_of(8) {
-            let data = aligned_binary(&view, size, bitsize);
-            let (mut processed, mut state) = match resumed {
-                Some((processed, state, None)) => (processed, state),
-                Some((_, _, Some(_))) => unreachable!("aligned binary has no copy buffer"),
-                None => {
-                    if !can_trap || *left - iters_for_bin > 0 {
-                        if can_trap {
-                            *left -= iters_for_bin;
-                        }
-                        *hash = block_hash(&data[..size], con);
-                        Self::binary_tail(hash, data, size, bitsize);
-                        return false;
-                    }
-                    (0, (H, H, con))
-                }
-            };
+/// The binary branches that trap while hashing, from their start or from a trap.
+// Port of the second and fourth binary branches of make_hash2_helper,
+// erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1.
+#[inline(never)]
+fn trapping_binary(hash: u32, term: Term, resumed: Option<BinaryJob>, mut left: i64) -> BinaryStep {
+    let view = bitstring_of(term);
+    let bit_len = view.bit_len();
+    let size = (bit_len / 8) & 0xFFFF_FFFF;
+    let bitsize = bit_len % 8;
+    let con = H.wrapping_mul(13).wrapping_add(hash);
+    if view.start_bit().is_multiple_of(8) {
+        let data = aligned_binary(&view, size, bitsize);
+        let (mut processed, mut state) = match &resumed {
+            Some(job) => (job.processed, job.state),
+            None => (0, (H, H, con)),
+        };
+        // After a trap the C code goes on behind the trap location, at the loop condition.
+        if resumed.is_none() || size - processed >= BLOCK_HASH_BYTES_PER_ITER {
             loop {
-                let max_bytes = if *left <= 0 {
+                let max_bytes = if left <= 0 {
                     BLOCK_HASH_BYTES_PER_ITER
                 } else {
-                    (*left as usize).saturating_mul(BLOCK_HASH_BYTES_PER_ITER)
+                    (left as usize).saturating_mul(BLOCK_HASH_BYTES_PER_ITER)
                 };
                 let bytes_left = size - processed;
                 let even_left = bytes_left - bytes_left % BLOCK_HASH_BYTES_PER_ITER;
                 let to_process = max_bytes.min(even_left);
                 block_hash_buffer(&mut state, &data[processed..processed + to_process]);
                 processed += to_process;
-                *left -= ((to_process / BLOCK_HASH_BYTES_PER_ITER) as i64).max(1);
-                if *left <= 0 {
-                    *resume_out = Some(Hash2Resume::Binary(BinaryJob {
-                        term,
+                left -= ((to_process / BLOCK_HASH_BYTES_PER_ITER) as i64).max(1);
+                if left <= 0 {
+                    return BinaryStep::Trap(BinaryJob {
                         processed,
                         state,
-                        buffer: None,
-                    }));
-                    return true;
+                        copy: None,
+                    });
                 }
                 if size - processed < BLOCK_HASH_BYTES_PER_ITER {
                     break;
                 }
             }
-            *hash = block_hash_final_bytes(state, &data[processed..size], size);
-            Self::binary_tail(hash, data, size, bitsize);
-            return false;
         }
-
-        if resumed.is_none() && (!can_trap || *left - iters_for_bin > 0) {
-            let mut scratch = Vec::new();
-            let needed = size + usize::from(bitsize != 0);
-            scratch.resize(needed, 0);
-            copy_bit_range(
-                view.bytes(),
-                view.start_bit(),
-                &mut scratch,
-                size * 8 + bitsize,
-            );
-            let data = &scratch;
-            if can_trap {
-                *left -= iters_for_bin;
-            }
-            *hash = block_hash(&data[..size], con);
-            Self::binary_tail(hash, data, size, bitsize);
-            return false;
-        }
-
-        let was_resumed = resumed.is_some();
-        let (mut processed, mut state, saved_buffer) = resumed.unwrap_or_else(|| {
-            (
-                0,
-                (H, H, con),
-                Some(vec![
-                    0;
-                    (size + usize::from(bitsize != 0))
-                        .min(BINARY_BUFFER_SIZE)
-                ]),
-            )
-        });
-        let mut buffer = saved_buffer
-            .unwrap_or_else(|| vec![0; (size + usize::from(bitsize != 0)).min(BINARY_BUFFER_SIZE)]);
-        let nr_bits = size * 8 + bitsize;
-        // Port of the bit-offset branch of make_hash2_helper, including its fixed-size
-        // copy buffer, so a trap resumes from the next source window instead of copying
-        // the full sub-binary again.
-        loop {
-            if was_resumed && size - processed < BLOCK_HASH_BYTES_PER_ITER {
-                break;
-            }
-            let bytes_left = size - processed;
-            let even_left = bytes_left - bytes_left % BLOCK_HASH_BYTES_PER_ITER;
-            let to_process = BINARY_BUFFER_SIZE.min(even_left);
-            let bits_left = nr_bits - processed * 8;
-            let bits_to_copy = bits_left.min(BINARY_BUFFER_SIZE * 8);
-            copy_bit_range(
-                view.bytes(),
-                view.start_bit() + processed * 8,
-                &mut buffer,
-                bits_to_copy,
-            );
-            block_hash_buffer(&mut state, &buffer[..to_process]);
-            processed += to_process;
-            *left -= ((to_process / BLOCK_HASH_BYTES_PER_ITER) as i64).max(1);
-            if *left <= 0 {
-                *resume_out = Some(Hash2Resume::Binary(BinaryJob {
-                    term,
-                    processed,
-                    state,
-                    buffer: Some(buffer),
-                }));
-                return true;
-            }
-            if size - processed < BLOCK_HASH_BYTES_PER_ITER {
-                break;
-            }
-        }
-
-        let nr_bytes = size + usize::from(bitsize != 0);
-        let last_buffer_start = ((nr_bytes - 1) / BINARY_BUFFER_SIZE) * BINARY_BUFFER_SIZE;
-        let buffer_offset = processed - last_buffer_start;
-        let remaining = size - processed;
-        *hash = block_hash_final_bytes(
-            state,
-            &buffer[buffer_offset..buffer_offset + remaining],
-            size,
-        );
+        let mut hash = block_hash_final_bytes(state, &data[processed..size], size);
         if bitsize > 0 {
-            let last_byte_index = nr_bytes - last_buffer_start - 1;
-            Self::binary_tail_byte(hash, buffer[last_byte_index], bitsize);
+            hash = binary_tail_byte(hash, data[size], bitsize);
         }
-        false
+        return BinaryStep::Done { hash, left };
     }
 
-    #[inline(always)]
-    fn binary_tail(hash: &mut u32, data: &[u8], size: usize, bitsize: usize) {
-        if bitsize > 0 {
-            Self::binary_tail_byte(hash, data[size], bitsize);
+    let nr_bytes = size + usize::from(bitsize != 0);
+    let nr_bits = size * 8 + bitsize;
+    let (mut processed, mut state, mut buffer, mut done) = match resumed {
+        Some(job) => {
+            let (buffer, done) = job.copy.expect("a bit-offset binary keeps its copy buffer");
+            (job.processed, job.state, buffer, done)
         }
-    }
-
-    fn binary_tail_byte(hash: &mut u32, byte: u8, bitsize: usize) {
-        combine(
-            hash,
-            bitsize as u32,
-            (byte >> (8 - bitsize)) as u32,
-            H.wrapping_mul(15),
+        None => (
+            0,
+            (H, H, con),
+            vec![0; nr_bytes.min(BINARY_BUFFER_SIZE)],
+            false,
+        ),
+    };
+    // The last window, which leaves the tail in `buffer`, is always copied: `while (!ctx.done)`.
+    while !done {
+        let bytes_left = size - processed;
+        let even_left = bytes_left - bytes_left % BLOCK_HASH_BYTES_PER_ITER;
+        let to_process = BINARY_BUFFER_SIZE.min(even_left);
+        let bits_left = nr_bits - processed * 8;
+        let bits_to_copy = bits_left.min(BINARY_BUFFER_SIZE * 8);
+        done = bits_left == bits_to_copy;
+        copy_bit_range(
+            view.bytes(),
+            view.start_bit() + processed * 8,
+            &mut buffer,
+            bits_to_copy,
         );
+        block_hash_buffer(&mut state, &buffer[..to_process]);
+        processed += to_process;
+        left -= ((to_process / BLOCK_HASH_BYTES_PER_ITER) as i64).max(1);
+        if left <= 0 {
+            return BinaryStep::Trap(BinaryJob {
+                processed,
+                state,
+                copy: Some((buffer, done)),
+            });
+        }
     }
+    let last_buffer_start = ((nr_bytes - 1) / BINARY_BUFFER_SIZE) * BINARY_BUFFER_SIZE;
+    let buffer_offset = processed - last_buffer_start;
+    let remaining = size - processed;
+    let mut hash = block_hash_final_bytes(
+        state,
+        &buffer[buffer_offset..buffer_offset + remaining],
+        size,
+    );
+    if bitsize > 0 {
+        hash = binary_tail_byte(hash, buffer[nr_bytes - last_buffer_start - 1], bitsize);
+    }
+    BinaryStep::Done { hash, left }
+}
+
+#[inline(always)]
+fn binary_tail_byte(mut hash: u32, byte: u8, bitsize: usize) -> u32 {
+    combine(
+        &mut hash,
+        bitsize as u32,
+        u32::from(byte >> (8 - bitsize)),
+        H.wrapping_mul(15),
+    );
+    hash
+}
+
+/// Start `make_hash2_helper` on a term, after `hash2_immediate` did not decide it.
+#[inline(always)]
+pub fn trapping_make_hash2(term: Term, max_iterations: i64) -> Hash2Progress {
+    make_hash2_helper::<true>(term, None, max_iterations)
+}
+
+/// Go on with the state a trap saved.
+#[inline(never)]
+pub fn resume_make_hash2(context: &mut ErtsMakeHash2Context, max_iterations: i64) -> Hash2Progress {
+    make_hash2_helper::<true>(Term::NON_VALUE, Some(context), max_iterations)
 }
 
 /// Compute OTP's `make_hash2` for supported term kinds.
@@ -1076,9 +915,9 @@ pub fn make_hash2(term: Term) -> u32 {
     if let Some(hash) = simple_hash(term) {
         return hash;
     }
-    match Hash2Run::new(term).run(None) {
+    match make_hash2_helper::<false>(term, None, 0) {
         Hash2Progress::Done { hash, .. } => hash,
-        Hash2Progress::Yield => unreachable!("an unbounded run never yields"),
+        Hash2Progress::Yield(_) => unreachable!("make_hash2 cannot trap"),
     }
 }
 /// OTP `phash2/1`, using its fixed 27-bit range.

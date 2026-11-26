@@ -5,8 +5,6 @@ use parking_lot::MutexGuard;
 use std::ffi::c_int;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arinsal_etf::OwnedTerm;
-
 use crate::PortRef;
 use crate::queue::IoQueue;
 use crate::{
@@ -158,13 +156,13 @@ impl DriverPort {
 
     /// Port of io.c:3496/6333 (deliver_vec_message, driver_output_binary): deliver
     /// the segments as one message; `0` when the port is closing.
-    pub(crate) fn output_vec(&self, header: &[u8], segments: &[Vec<u8>]) -> c_int {
+    pub(crate) fn output_vec(&self, header: &[u8], parts: &[crate::VecPart<'_>]) -> c_int {
         let state = self.state.load(Ordering::Acquire);
         if state & SFLG_TERMINATING != 0 {
             return 0;
         }
         self.host
-            .deliver_vec(self, header, segments, state & SFLG_BINARY_IO != 0);
+            .deliver_vec(self, header, parts, state & SFLG_BINARY_IO != 0);
         0
     }
 
@@ -182,12 +180,10 @@ impl DriverPort {
     }
 
     /// Port of io.c:6265/6301 (driver_output_term, driver_send_term): `-1`
-    /// for an invalid specification, `0` when the receiver is gone.
+    /// for an invalid specification, `0` when the receiver is gone, `1` when delivered.
+    /// `to` is a pid word, `None` for the connected process.
     pub(crate) fn send_spec(&self, to: Option<usize>, spec: &[usize]) -> c_int {
-        let Some(term) = termspec::decode(spec) else {
-            return -1;
-        };
-        self.deliver(to, &term)
+        self.host.deliver_term(self, to, spec, self.trace_deliver())
     }
 
     /// Port of io.c:6044-6077 (deliver_term_check_port): a send is traced only from a
@@ -200,21 +196,6 @@ impl DriverPort {
                 .as_deref()
                 .or(self.driver.lock.as_ref())
                 .is_some_and(lock::ReentrantLock::held_here)
-    }
-
-    /// Hand a built term to the host: to `to` (a pid word) or the connected process.
-    pub(crate) fn deliver(&self, to: Option<usize>, term: &OwnedTerm) -> c_int {
-        let target = match to {
-            Some(word) => match termspec::pid_data(word) {
-                Some(data) => Some(data),
-                None => return 0,
-            },
-            None => None,
-        };
-        c_int::from(
-            self.host
-                .deliver_term(self, target, term, self.trace_deliver()),
-        )
     }
 
     /// Port of io.c:7006 (do_driver_monitor_process): `-1` without a

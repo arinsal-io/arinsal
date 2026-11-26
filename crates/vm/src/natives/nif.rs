@@ -2167,7 +2167,6 @@ pub(crate) extern "C" fn load_nif_2(c_p: *mut ProcessHeader, _reg: *mut u64, i: 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     crate::natives::bif::bif_ret(c_p, i, load_nif_bif_error(process))
 }
 

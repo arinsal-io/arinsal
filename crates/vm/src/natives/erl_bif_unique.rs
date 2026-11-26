@@ -18,7 +18,6 @@ pub(crate) extern "C" fn make_ref_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     // `erts_make_ref(BIF_P)` reaches the counter through `erts_proc_sched_data(p)`, not TLS.
     let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
         Term::local_ref_with_process_heap(&mut process.heap, || esdp.erts_sched_make_ref_in_array())
@@ -70,7 +69,6 @@ pub(crate) extern "C" fn unique_integer_0(c_p: *mut ProcessHeader, _reg: *mut u6
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let value =
         arinsal_sched::erts_proc_sched_data_ref(process, |esdp| esdp.next_unique_integer(false))
             .unwrap_or_else(|| arinsal_sched::unique::next_unique_integer(false));
@@ -93,7 +91,6 @@ fn call_unique(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, has_options: bool
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let options = has_options.then(|| bif_args::<1>(reg)[0]);
     let result = if let Some(options) = options {
         option_flags(options)

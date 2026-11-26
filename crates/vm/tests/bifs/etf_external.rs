@@ -66,7 +66,9 @@ run() ->
                [{minor_version,2},{minor_version,3}],
                [{minor_version,1 bsl 80},{minor_version,1}],
                [{minor_version,0},{minor_version,2}],
-               [{minor_version,2},{minor_version,0}]],
+               [{minor_version,2},{minor_version,0}],
+               [deterministic,local], [local,deterministic],
+               [deterministic,{minor_version,1}]],
     {try_opts(fun erlang:float_to_binary/2, FloatOpts),
      try_opts(fun erlang:float_to_list/2, FloatOpts),
      try_opts(fun erlang:term_to_binary/2, EtfOpts)}.
@@ -102,6 +104,39 @@ run() ->
     reference.load(module, &beam).unwrap();
     let CallResult::Ok(expected) = reference.call(module, "run", &[]) else {
         panic!("OTP direct output call failed");
+    };
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
+    assert_eq!(actual.term, expected);
+}
+
+/// `term_to_iovec` references only byte-aligned payloads over the on-heap limit, without their
+/// trailing bits; unaligned ones are copied (external.c enc_term_int, BITSTRING_DEF).
+#[test]
+fn term_to_iovec_segments_match_erts() {
+    let reference = RefErl::start().expect("OTP 29.1.1 reference");
+    let module = "etf_iovec_segments_diff";
+    let source = r#"
+-module(etf_iovec_segments_diff).
+-export([run/0]).
+run() ->
+    B = list_to_binary(lists:seq(1, 200)),
+    <<_:3, U:150/binary, _/bits>> = B,
+    <<A:150/binary, _/binary>> = B,
+    <<Bt:1003/bits, _/bits>> = B,
+    Big = binary:copy(<<"abcdefgh">>, 5000),
+    <<_:3, Ub:30000/binary, _/bits>> = Big,
+    F = fun() -> {A, U, Big} end,
+    Terms = [A, U, Big, Ub, Bt, {A, U, Big, Ub, Bt}, [A | U], F, {F, 1}],
+    [{[byte_size(X) || X <- term_to_iovec(T)], iolist_to_binary(term_to_iovec(T)),
+      iolist_to_binary(term_to_iovec(T, [deterministic])) =:= term_to_binary(T, [deterministic])}
+     || T <- Terms].
+"#;
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let CallResult::Ok(expected) = reference.call(module, "run", &[]) else {
+        panic!("OTP term_to_iovec call failed");
     };
     let mut vm = crate::common::node();
     vm.load_bytes(&beam).unwrap();

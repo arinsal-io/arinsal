@@ -38,7 +38,7 @@ pub fn copy_binary_range(term: Term, start: usize, output: &mut [u8]) -> Result<
 }
 
 /// Copy a bit range into a destination at an arbitrary bit offset, preserving its other bits.
-// Port of erts/emulator/beam/erl_bits.c:2389-2505 (`erts_copy_bits_fwd`), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_bits.c (erts_copy_bits_fwd), OTP-29.1.1.
 pub fn copy_bitstring_range_to(
     term: Term,
     source_start: usize,
@@ -47,34 +47,71 @@ pub fn copy_bitstring_range_to(
     bit_count: usize,
 ) -> Result<(), BadRange> {
     let view = BinRef::try_from(term).map_err(|_| BadRange)?;
-    let destination_bits = destination.len().checked_mul(8).ok_or(BadRange)?;
-    let destination_end = destination_start
-        .checked_add(bit_count)
-        .filter(|&end| end <= destination_bits)
-        .ok_or(BadRange)?;
     source_start
         .checked_add(bit_count)
         .filter(|&end| end <= view.bit_len())
         .ok_or(BadRange)?;
     let source_start = view.start_bit().checked_add(source_start).ok_or(BadRange)?;
+    copy_binary_to_buffer(
+        destination,
+        destination_start,
+        view.window(),
+        source_start,
+        bit_count,
+    )
+}
+
+/// `copy_binary_to_buffer`: copy `bit_count` bits of `source` from bit `source_start` to bit
+/// `destination_start` of `destination`, preserving the other bits.
+// Port of erts/emulator/beam/erl_bits.h (copy_binary_to_buffer) and erl_bits.c
+// (erts_copy_bits_fwd), OTP-29.1.1.
+#[inline]
+pub fn copy_binary_to_buffer(
+    destination: &mut [u8],
+    destination_start: usize,
+    source: &[u8],
+    source_start: usize,
+    bit_count: usize,
+) -> Result<(), BadRange> {
+    let destination_bits = destination.len().checked_mul(8).ok_or(BadRange)?;
+    let destination_end = destination_start
+        .checked_add(bit_count)
+        .filter(|&end| end <= destination_bits)
+        .ok_or(BadRange)?;
     if bit_count == 0 {
         return Ok(());
     }
-    if source_start.is_multiple_of(8)
-        && destination_start.is_multiple_of(8)
-        && bit_count.is_multiple_of(8)
-    {
-        // Port of erts/emulator/beam/erl_bits.h:541-552 (`copy_binary_to_buffer`), OTP-29.1.1.
+    if (destination_start | source_start | bit_count).is_multiple_of(8) {
         let byte_count = bit_count / 8;
         let source_byte = source_start / 8;
         let destination_byte = destination_start / 8;
-        let source_end = source_byte.checked_add(byte_count).ok_or(BadRange)?;
-        let destination_end = destination_byte.checked_add(byte_count).ok_or(BadRange)?;
-        destination[destination_byte..destination_end]
-            .copy_from_slice(&view.window()[source_byte..source_end]);
+        destination[destination_byte..destination_byte + byte_count].copy_from_slice(
+            source
+                .get(source_byte..source_byte + byte_count)
+                .ok_or(BadRange)?,
+        );
         return Ok(());
     }
-    let source = view.window().get(source_start / 8..).ok_or(BadRange)?;
+    erts_copy_bits_fwd(
+        destination,
+        destination_start,
+        destination_end,
+        source,
+        source_start,
+        bit_count,
+    )
+}
+
+// Port of erts/emulator/beam/erl_bits.c (erts_copy_bits_fwd), OTP-29.1.1.
+fn erts_copy_bits_fwd(
+    destination: &mut [u8],
+    destination_start: usize,
+    destination_end: usize,
+    source: &[u8],
+    source_start: usize,
+    bit_count: usize,
+) -> Result<(), BadRange> {
+    let source = source.get(source_start / 8..).ok_or(BadRange)?;
     let destination = destination
         .get_mut(destination_start / 8..)
         .ok_or(BadRange)?;

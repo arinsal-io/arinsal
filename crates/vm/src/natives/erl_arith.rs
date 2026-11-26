@@ -69,7 +69,6 @@ macro_rules! arithmetic_bif {
             let Some(process) = crate::native_hooks::process_from_header(c_p) else {
                 return 0;
             };
-            process.heap.note_bif_entry();
             let args = crate::bif_table::bif_args::<$arity>(reg);
             let result = run_arith(process, $operation, &args);
             finish(c_p, i, result)
@@ -113,7 +112,6 @@ pub(crate) extern "C" fn integer_to_list_1(c_p: *mut ProcessHeader, reg: *mut u6
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [num] = crate::bif_table::bif_args::<1>(reg);
     let result =
         arinsal_arith::integer_to_list_decimal(num, &mut ProcessHeapHandle(&mut process.heap));
@@ -126,7 +124,6 @@ pub(crate) extern "C" fn integer_to_list_2(c_p: *mut ProcessHeader, reg: *mut u6
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [num, base] = crate::bif_table::bif_args::<2>(reg);
     let result =
         arinsal_arith::integer_to_list(num, base, &mut ProcessHeapHandle(&mut process.heap));
@@ -164,7 +161,6 @@ pub(crate) extern "C" fn list_to_integer_2(c_p: *mut ProcessHeader, reg: *mut u6
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [cursor, base_term] = crate::bif_table::bif_args::<2>(reg);
     let result = if cursor == Term::NIL {
         status("no_integer")
@@ -238,10 +234,6 @@ pub(crate) extern "C" fn binary_to_integer_2(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
-    process.heap.note_bif_entry();
     let [input, base_term] = crate::bif_table::bif_args::<2>(reg);
     let result = if let Some(base) = valid_base(base_term) {
         parse_binary_integer(input, base)

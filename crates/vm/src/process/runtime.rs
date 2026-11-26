@@ -57,7 +57,6 @@ pub(crate) struct Runtime {
     pub(crate) trace_finish: Mutex<Option<Box<crate::trace_bp::TraceFinish>>>,
     /// This node's breakpoint tables and active breakpoint index.
     pub(crate) breakpoints: Arc<crate::trace_bp::BpNode>,
-    pub(crate) debug_wait_active: AtomicBool,
     /// `erlang:system_flag/2` settings of this runtime.
     pub(crate) system_flags: Mutex<crate::natives::sys::SystemFlags>,
     /// Spawn GC defaults, read without a lock (erts' `H_MIN_SIZE` and friends).

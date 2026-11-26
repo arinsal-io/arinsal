@@ -92,7 +92,6 @@ macro_rules! unary_bifs {
                 let Some(process) = crate::native_hooks::process_from_header(c_p) else {
                     return 0;
                 };
-                process.heap.note_bif_entry();
                 let [argument] = crate::bif_table::bif_args::<1>(reg);
                 bif_ret(c_p, i, math_call_1(process, $function, argument))
             }
@@ -138,7 +137,6 @@ macro_rules! unary_errno_bifs {
                 let Some(process) = crate::native_hooks::process_from_header(c_p) else {
                     return 0;
                 };
-                process.heap.note_bif_entry();
                 let [argument] = crate::bif_table::bif_args::<1>(reg);
                 bif_ret(c_p, i, math_call_errno_1(process, $function, argument))
             }
@@ -167,7 +165,6 @@ macro_rules! binary_bifs {
                 let Some(process) = crate::native_hooks::process_from_header(c_p) else {
                     return 0;
                 };
-                process.heap.note_bif_entry();
                 let [first, second] = crate::bif_table::bif_args::<2>(reg);
                 bif_ret(c_p, i, math_call_2(process, $function, first, second))
             }

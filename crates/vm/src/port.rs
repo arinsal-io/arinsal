@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 mod drv_sig;
+mod drv_term;
 mod raw;
 
 // Port of erts/emulator/beam/erl_bif_port.c:824 (open_port defaults), OTP-29.1.1.
@@ -898,59 +899,79 @@ fn filename_bytes(t: Term, allow_empty: bool, allow_atom: bool) -> Option<Vec<u8
     }
     Some(out.into_bytes())
 }
-/// An off-heap, non-writable binary of more than `ERL_ONHEAP_BINARY_LIMIT` bytes as a kept
-/// reference, instead of a copy of its bytes.
-// Port of erts/emulator/beam/erl_iolist.c (erts_ioq_iolist_to_vec: `binv` holds the Binary of
-// a refc binary and its `iov` entry points into it), OTP-29.1.1.
-fn refc_segment(term: Term) -> Option<arinsal_drv::RefcSegment> {
+/// Byte length of a binary that `erts_ioq_iolist_to_vec` may reference instead of copying: a
+/// byte-aligned bitstring behind a BinRef (`br != NULL && BIT_OFFSET(offset) == 0`).
+// Port of erts/emulator/beam/erl_io_queue.c:643 (erts_ioq_iolist_vec_len, io_list_vec_count),
+// OTP-29.1.1.
+fn vec_binary_len(term: Term) -> Option<usize> {
     let bits = arinsal_term::erl_bits::bitstring_bit_len(term)?;
-    let len = bits / 8;
-    if !bits.is_multiple_of(8) || len <= arinsal_drv::ERL_ONHEAP_BINARY_LIMIT {
-        return None;
-    }
-    let (off_heap, base, start_bit) = arinsal_term::erl_bits::with_binary_bytes(term, |view| {
-        (
-            view.is_off_heap(),
-            view.bytes().as_ptr() as usize,
-            view.start_bit(),
-        )
+    let (off_heap, start_bit) = arinsal_term::erl_bits::with_binary_bytes(term, |view| {
+        (view.is_off_heap(), view.start_bit())
     })?;
-    if !off_heap || !start_bit.is_multiple_of(8) {
-        return None;
-    }
+    (off_heap && start_bit.is_multiple_of(8)).then_some(bits / 8)
+}
+
+/// A binary that `erts_ioq_iolist_to_vec` places in its own `iov` entry: `binv` names its
+/// Binary and the entry points into its bytes.
+// Port of erts/emulator/beam/erl_io_queue.c:442 (erts_ioq_iolist_to_vec, handle_binary),
+// OTP-29.1.1.
+fn refc_segment(term: Term, len: usize) -> Option<arinsal_drv::RefcSegment> {
+    // ERTS_PIN_BITSTRING: a writable Binary is shrunk and made immutable before it is shared.
+    arinsal_term::raw::erts_pin_bitstring(term);
+    let (base, start_bit) = arinsal_term::erl_bits::with_binary_bytes(term, |view| {
+        (view.bytes().as_ptr() as usize, view.start_bit())
+    })?;
     let arinsal_term::BinaryOwner::Binary(owner) = arinsal_term::binary_owner(term)? else {
         return None;
     };
-    if owner.is_writable() {
-        return None;
-    }
     let offset = (base + start_bit / 8).checked_sub(owner.payload_ptr() as usize)?;
     arinsal_drv::RefcSegment::new(owner, offset, len)
 }
 
-/// The command iolist as a vector: bytes copied, refc binaries referenced. A command without
-/// a refc binary is one `Bytes` element, as `iodata` gives it.
-// Port of erts/emulator/beam/io.c:1715 (erts_port_output builds the ErlIOVec with
-// erts_ioq_iolist_to_vec), OTP-29.1.1.
+/// The command iolist as a driver `ErlIOVec`: bytes copied, referenceable binaries kept by
+/// reference. A command without one is one `Bytes` element, as `iodata` gives it.
+// Port of erts/emulator/beam/io.c:1778-1830 (erts_port_output: erts_ioq_iodata_vec_len, the
+// SMALL_WRITE_VEC packing decision, then erts_ioq_iodata_to_vec), OTP-29.1.1.
 fn command_pieces(t: Term) -> Option<arinsal_drv::CommandVector> {
-    use arinsal_drv::CommandPiece;
-    // The bytes that will be copied, so the buffer is allocated once (erts_iolist_size);
-    // binaries over the on-heap limit may be referenced instead.
-    let mut copied = 0usize;
+    use arinsal_drv::{CommandPiece, ERL_SMALL_IO_BIN_LIMIT, SMALL_WRITE_VEC};
+    // erts_ioq_iolist_vec_len: unpacked (vsize, csize) and packed csize (pcsize) counts.
+    let (mut vsize, mut csize, mut pcsize) = (0usize, 0usize, 0usize);
+    let mut in_clist = false;
     walk_iodata(t, false, &mut |chunk| {
-        copied += match chunk {
-            IoChunk::Byte(_) => 1,
+        match chunk {
+            IoChunk::Byte(_) => {
+                csize += 1;
+                pcsize += 1;
+                vsize += usize::from(!in_clist);
+                in_clist = true;
+            }
             IoChunk::Binary(term) => {
-                let len = arinsal_term::erl_bits::bitstring_bit_len(term)? / 8;
-                if len <= arinsal_drv::ERL_ONHEAP_BINARY_LIMIT {
-                    len
-                } else {
-                    0
+                let size = arinsal_term::erl_bits::bitstring_bit_len(term)? / 8;
+                match vec_binary_len(term) {
+                    Some(len) => {
+                        vsize += 1;
+                        in_clist = false;
+                        if len < ERL_SMALL_IO_BIN_LIMIT {
+                            pcsize += len;
+                        }
+                    }
+                    None => {
+                        csize += size;
+                        pcsize += size;
+                        vsize += usize::from(!in_clist);
+                        in_clist = true;
+                    }
                 }
             }
-        };
+        }
         Some(())
     })?;
+    // To pack or not to pack (small binaries).
+    let (blimit, copied) = if vsize < SMALL_WRITE_VEC {
+        (0, csize)
+    } else {
+        (ERL_SMALL_IO_BIN_LIMIT, pcsize)
+    };
     let mut out = smallvec::SmallVec::new();
     let mut current = Vec::with_capacity(copied);
     walk_iodata(t, false, &mut |chunk| match chunk {
@@ -959,7 +980,10 @@ fn command_pieces(t: Term) -> Option<arinsal_drv::CommandVector> {
             Some(())
         }
         IoChunk::Binary(term) => {
-            if let Some(segment) = refc_segment(term) {
+            if let Some(segment) = vec_binary_len(term)
+                .filter(|len| *len >= blimit)
+                .and_then(|len| refc_segment(term, len))
+            {
                 if !current.is_empty() {
                     out.push(CommandPiece::Bytes(std::mem::take(&mut current)));
                 }
@@ -974,6 +998,17 @@ fn command_pieces(t: Term) -> Option<arinsal_drv::CommandVector> {
         out.push(CommandPiece::Bytes(current));
     }
     Some(out)
+}
+
+/// The command vector as trace views: copied runs and referenced binaries in order.
+fn command_views(pieces: &[arinsal_drv::CommandPiece]) -> Vec<arinsal_drv::IoPiece<'_>> {
+    pieces
+        .iter()
+        .map(|piece| match piece {
+            arinsal_drv::CommandPiece::Bytes(bytes) => arinsal_drv::IoPiece::Copied(bytes),
+            arinsal_drv::CommandPiece::Refc(segment) => arinsal_drv::IoPiece::Refc(segment.bytes()),
+        })
+        .collect()
 }
 
 /// One leaf of an iolist.
@@ -2073,11 +2108,12 @@ impl arinsal_drv::PortHost for DrvHost {
     }
 
     // Port of erts/emulator/beam/io.c:3496 (deliver_vec_message), OTP-29.1.1.
+    // Port of erts/emulator/beam/io.c:3496 (deliver_vec_message), OTP-29.1.1.
     fn deliver_vec(
         &self,
         port: &arinsal_drv::DriverPort,
         header: &[u8],
-        segments: &[Vec<u8>],
+        parts: &[arinsal_drv::VecPart<'_>],
         binary: bool,
     ) {
         let Some(handle) = self.handle(port.id()) else {
@@ -2086,30 +2122,38 @@ impl arinsal_drv::PortHost for DrvHost {
         let Some(port_term) = Term::port(port.id()) else {
             return;
         };
-        let total: usize = segments.iter().map(Vec::len).sum();
-        handle.add_bytes_in(header.len() + total);
-        let words = if binary {
-            total / 4 + segments.len() * 12
+        let csize: usize = parts.iter().map(|part| part.bytes.len()).sum();
+        handle.add_bytes_in(header.len() + csize);
+        // The exact number of heap words, as erts computes `need`.
+        let mut need = 3 + 3;
+        if binary {
+            for part in parts {
+                need += if part.bytes.len() <= arinsal_drv::ERL_ONHEAP_BINARY_LIMIT {
+                    arinsal_term::heap_bits_size(part.bytes.len() * 8)
+                } else {
+                    crate::dist::ERL_REFC_BITS_SIZE
+                };
+            }
+            need += parts.len().saturating_sub(1) * 2 + header.len() * 2;
         } else {
-            total * 2
-        } + header.len() * 2
-            + 32;
-        let mut heap = ProcessHeap::with_words(words);
+            need += (header.len() + csize) * 2;
+        }
+        let mut heap = ProcessHeap::with_words(need);
         let build = |heap: &mut ProcessHeap| -> Result<Term, arinsal_term::TermError> {
             let mut list = Term::NIL;
             if binary {
-                // erts conses every binary but the last onto it, so the tail of the
-                // list is the last binary itself and a single binary is not a list.
-                for (at, segment) in segments.iter().enumerate().rev() {
-                    let bin = TermBuilder::new(heap).binary(segment)?;
-                    list = if at + 1 == segments.len() {
+                for (at, part) in parts.iter().enumerate().rev() {
+                    let bin = drv_term::part_term(heap, part)?;
+                    // erts conses every binary but the last onto it, so the tail of the
+                    // list is the last binary itself and a single binary is not a list.
+                    list = if at + 1 == parts.len() {
                         bin
                     } else {
                         TermBuilder::new(heap).cons(bin, list)
                     };
                 }
             } else {
-                for byte in segments.iter().flatten().rev() {
+                for byte in parts.iter().rev().flat_map(|part| part.bytes.iter().rev()) {
                     list =
                         TermBuilder::new(heap).cons(Term::small(i64::from(*byte)).unwrap(), list);
                 }
@@ -2128,23 +2172,36 @@ impl arinsal_drv::PortHost for DrvHost {
         }
     }
 
-    // Port of erts/emulator/beam/io.c:5658 (driver_deliver_term, message queueing), OTP-29.1.1.
+    // Port of erts/emulator/beam/io.c:5658 (driver_deliver_term), OTP-29.1.1.
     fn deliver_term(
         &self,
         port: &arinsal_drv::DriverPort,
-        to: Option<u64>,
-        term: &OwnedTerm,
+        to: Option<usize>,
+        spec: &[usize],
         trace: bool,
-    ) -> bool {
-        let Some(handle) = self.handle(port.id()) else {
-            return false;
+    ) -> std::ffi::c_int {
+        // The term is checked before the port and the process.
+        let Some(checked) = drv_term::check(spec) else {
+            return -1;
         };
-        let target = to.map_or_else(|| handle.owner_pid(), Pid::from_data);
-        let mut heap = VecHeap::new();
-        let Ok(built) = from_owned(term, &mut heap) else {
-            return false;
+        let Some(handle) = self.handle(port.id()) else {
+            return 0;
+        };
+        let target = match to {
+            None => handle.owner_pid(),
+            Some(word) => match arinsal_drv::termspec::pid_data(word) {
+                Some(data) => Pid::from_data(data),
+                None => return 0,
+            },
         };
         let exists = handle.scheduler.lookup(target);
+        if !exists && !trace {
+            return 0;
+        }
+        let mut heap = ProcessHeap::with_words(checked.need);
+        let Ok(built) = drv_term::build(spec, checked, &mut heap) else {
+            return -1;
+        };
         if trace && let Some(receiver) = target.to_term() {
             crate::trace::emit_port_event_scoped(
                 &handle,
@@ -2159,12 +2216,12 @@ impl arinsal_drv::PortHost for DrvHost {
             );
         }
         if !exists {
-            return false;
+            return 0;
         }
         let Ok(message) = Message::copy_from(built) else {
-            return false;
+            return 0;
         };
-        handle.scheduler.send(target, target, message).is_ok()
+        std::ffi::c_int::from(handle.scheduler.send(target, target, message).is_ok())
     }
 
     fn trace_timeout(&self, port: &arinsal_drv::DriverPort) {
@@ -3143,40 +3200,6 @@ pub(crate) fn port_call(
 
 const ERL_DRV_FLAG_SOFT_BUSY: i32 = 1 << 1;
 
-/// Port of erts/emulator/beam/erl_io_queue.c:441 (erts_ioq_iolist_to_vec) input walk:
-/// pieces in order, `true` for a reference-counted binary (larger than
-/// ERL_ONHEAP_BINARY_LIMIT).
-fn io_pieces(term: Term, out: &mut Vec<(Vec<u8>, bool)>) -> Option<()> {
-    fn walk(term: &OwnedTerm, tail: bool, out: &mut Vec<(Vec<u8>, bool)>) -> Option<()> {
-        match term {
-            OwnedTerm::Nil => Some(()),
-            OwnedTerm::List { elems, tail: rest } => {
-                for elem in elems {
-                    walk(elem, false, out)?;
-                }
-                walk(rest, true, out)
-            }
-            OwnedTerm::Binary(bytes) => {
-                let refc = bytes.len() > arinsal_drv::ERL_ONHEAP_BINARY_LIMIT;
-                out.push((bytes.clone(), refc));
-                Some(())
-            }
-            OwnedTerm::Int(value) if !tail && (0..=255).contains(value) => {
-                match out.last_mut() {
-                    Some((bytes, false)) => bytes.push(*value as u8),
-                    _ => out.push((vec![*value as u8], false)),
-                }
-                Some(())
-            }
-            _ => None,
-        }
-    }
-    if term.as_small().is_some() {
-        return None;
-    }
-    walk(&to_owned(term).ok()?, false, out)
-}
-
 // Port of erts/emulator/beam/erl_bif_port.c:322 (erts_internal_port_control_3) and
 // io.c:4268 (erts_port_control) for a loaded driver.
 fn driver_control(
@@ -4074,34 +4097,44 @@ fn output_command(
     tracer: Option<&Process>,
 ) {
     if let Some(drv_port) = handle.driver.as_ref() {
-        // Port of erts/emulator/beam/io.c:1715 (erts_port_output) for `Port ! {Pid, {command, D}}`.
-        let mut pieces = Vec::new();
-        if io_pieces(data, &mut pieces).is_none() {
-            signal_badsig(handle, id);
-            return;
-        }
-        let bytes_out = pieces.iter().map(|(bytes, _)| bytes.len()).sum();
-        let pieces = pieces
-            .iter()
-            .map(|(bytes, refc)| {
-                if *refc {
-                    arinsal_drv::IoPiece::Refc(bytes)
-                } else {
-                    arinsal_drv::IoPiece::Copied(bytes)
-                }
-            })
-            .collect::<Vec<_>>();
-        if let Some(process) = tracer {
-            trace_command_received(
-                process,
-                from,
-                id,
-                &pieces,
-                drv_port.outputv_trace_segments(&pieces),
-            );
-        }
-        let output = drv_port.output(&pieces, packed_pid(from));
-        if output {
+        // Port of erts/emulator/beam/io.c:1715 (erts_port_output) for `Port ! {Pid, {command, D}}`:
+        // the ErlIOVec for a driver with outputv, else the flattened buffer.
+        let caller = packed_pid(from);
+        let output = if drv_port.driver().has_outputv() {
+            let Some(pieces) = command_pieces(data) else {
+                signal_badsig(handle, id);
+                return;
+            };
+            let bytes_out = pieces.iter().map(|piece| piece.bytes().len()).sum();
+            if let Some(process) = tracer {
+                let views = command_views(&pieces);
+                trace_command_received(
+                    process,
+                    from,
+                    id,
+                    &views,
+                    drv_port.outputv_trace_segments(&pieces),
+                );
+            }
+            drv_port.outputv_owned(pieces, caller).then_some(bytes_out)
+        } else {
+            let Some(bytes) = iodata(data) else {
+                signal_badsig(handle, id);
+                return;
+            };
+            let bytes_out = bytes.len();
+            if let Some(process) = tracer {
+                trace_command_received(
+                    process,
+                    from,
+                    id,
+                    &[arinsal_drv::IoPiece::Copied(&bytes)],
+                    None,
+                );
+            }
+            drv_port.output_owned(bytes, caller).then_some(bytes_out)
+        };
+        if let Some(bytes_out) = output {
             handle.add_bytes_out(bytes_out);
         } else if runtime.ports.contains(id) {
             signal_badsig(handle, id);
@@ -4172,7 +4205,7 @@ pub(crate) fn nif_port_command(
     }
     // The in-tree ram_file port has no driver record; validate the iodata before its port
     // command, as erts_port_output_async does before creating the output task.
-    if io_pieces(data, &mut Vec::new()).is_none() {
+    if iodata(data).is_none() {
         crate::utils::send_error_to_logger_nogl(
             runtime,
             None,

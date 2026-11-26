@@ -105,10 +105,6 @@ pub(crate) extern "C" fn re_run_trap_3(c_p: *mut ProcessHeader, reg: *mut u64, i
     let [subject, pattern, restart] = bif_args::<3>(reg);
     let prior = restart.with_magic_payload_mut::<RestartContext, _>(|context| context.0.take());
     let Some(Some(prior)) = prior else {
-        let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-            return 0;
-        };
-        process.heap.note_bif_entry();
         return bif_badarg(c_p);
     };
     run(
@@ -132,7 +128,6 @@ fn run(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let reds_initial = process.heap.abi.fcalls.clamp(1, CONTEXT_REDS);
     let loop_limit = arinsal_re::loop_limit_for_reductions(reds_initial);
     let restart_term = resume.as_ref().map(|(restart, _)| *restart);
@@ -235,7 +230,6 @@ pub(crate) extern "C" fn re_version_0(c_p: *mut ProcessHeader, _reg: *mut u64, _
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let mut heap = ProcessHeapHandle(&mut process.heap);
     match arinsal_re::version(&mut heap) {
         Ok(value) => crate::native_hooks::raw(value),
@@ -263,7 +257,6 @@ pub(crate) extern "C" fn re_inspect_2(c_p: *mut ProcessHeader, reg: *mut u64, _i
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let args = bif_args::<2>(reg);
     let mut heap = ProcessHeapHandle(&mut process.heap);
     match arinsal_re::inspect(&mut heap, &args) {
@@ -278,7 +271,6 @@ pub(crate) extern "C" fn re_import_1(c_p: *mut ProcessHeader, reg: *mut u64, _i:
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let args = bif_args::<1>(reg);
     let mut heap = ProcessHeapHandle(&mut process.heap);
     match arinsal_re::import(&mut heap, &args) {
@@ -291,7 +283,6 @@ fn compile(c_p: *mut ProcessHeader, i: u64, pattern: Term, options: Term) -> u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let parsed_options = match arinsal_re::parse_options_term(options) {
         Ok(parsed_options) => parsed_options,
         Err(TermError::SystemLimit) => return bif_system_limit(c_p),

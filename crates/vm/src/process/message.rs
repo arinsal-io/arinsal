@@ -169,7 +169,7 @@ impl Message {
         // Literals outside the collector's purge area stay shared (copy_struct_litopt).
         let literals = arinsal_term::copy_literal_areas();
         let words = arinsal_term::size_object_litopt(term, &literals);
-        Self::copy_counted(term, words, None, &literals)
+        Ok(Self::copy_counted(term, words, None, &literals))
     }
 
     /// A message whose term and heap-fragment chain were built in a process-independent NIF
@@ -224,12 +224,12 @@ impl Message {
         words: usize,
         token: Option<&mut crate::seq_trace::Token>,
         literals: &arinsal_term::LiteralAreas,
-    ) -> Result<Self, VmError> {
+    ) -> Self {
         let token_words = token
             .as_deref()
             .map_or(0, crate::seq_trace::Token::heap_words);
         if words + token_words == 0 {
-            return Ok(Self::immediate(term));
+            return Self::immediate(term);
         }
         let mut fragment = arinsal_term::message::MessageHeapBlock::with_words(words + token_words);
         // Size was computed by the caller; copy_struct must not walk the term again
@@ -237,16 +237,13 @@ impl Message {
         let term = if words == 0 {
             term
         } else {
-            copy_struct_litopt(term, &mut fragment, words, literals)
-                .map_err(|error| VmError::Unsupported(format!("message copy: {error:?}")))?
+            arinsal_term::copy_struct_litopt_infallible(term, &mut fragment, words, literals)
         };
         if let Some(token) = token {
-            let copy = token
-                .build_on(&mut fragment)
-                .map_err(|error| VmError::Unsupported(format!("message token copy: {error:?}")))?;
+            let copy = token.build_on(&mut fragment);
             *token.heap_ref_mut() = copy;
         }
-        Ok(Self {
+        Self {
             term,
             data: Some(MessageData::attached(system_fragment(MessageFragment {
                 heap: Some(arinsal_term::message::MessageHeap::Heap(fragment)),
@@ -258,7 +255,7 @@ impl Message {
             alias: 0,
             normal_kills: false,
             combined: false,
-        })
+        }
     }
 
     /// The message node of a send: `erts_alloc_message(sz, &hp)` then `copy_struct` into the
@@ -271,13 +268,10 @@ impl Message {
         term: Term,
         words: usize,
         literals: &arinsal_term::LiteralAreas,
-    ) -> Result<MessageNode, VmError> {
+    ) -> MessageNode {
         let mut message = Self::immediate(term);
         if words == 0 {
-            return Ok(arinsal_sched::plain_event_node(
-                from.into(),
-                Payload::Message(message),
-            ));
+            return arinsal_sched::plain_event_node(from.into(), Payload::Message(message));
         }
         message.combined = true;
         let mut node = arinsal_sched::plain_event_node_with_fragment(
@@ -287,13 +281,12 @@ impl Message {
         );
         let copied = {
             let mut fragment = node.heap_fragment().expect("inline heap fragment");
-            copy_struct_litopt(term, &mut fragment, words, literals)
-                .map_err(|error| VmError::Unsupported(format!("message copy: {error:?}")))?
+            arinsal_term::copy_struct_litopt_infallible(term, &mut fragment, words, literals)
         };
         if let Payload::Message(message) = &mut node.payload {
             message.term = copied;
         }
-        Ok(node)
+        node
     }
 
     /// The message of a send to an on-heap receiver that could not take it on its heap:
@@ -307,18 +300,19 @@ impl Message {
         term: Term,
         words: usize,
         literals: &arinsal_term::LiteralAreas,
-    ) -> Result<MessageNode, VmError> {
+    ) -> MessageNode {
         let mut message = Self::immediate(term);
         if words != 0 {
             let mut heap_frag = arinsal_term::message::NodeFragment::new_message_buffer(words);
-            message.term = copy_struct_litopt(term, &mut heap_frag.fragment_mut(), words, literals)
-                .map_err(|error| VmError::Unsupported(format!("message copy: {error:?}")))?;
+            message.term = arinsal_term::copy_struct_litopt_infallible(
+                term,
+                &mut heap_frag.fragment_mut(),
+                words,
+                literals,
+            );
             message.data = Some(MessageData::heap_frag(heap_frag));
         }
-        Ok(arinsal_sched::plain_event_node(
-            from.into(),
-            Payload::Message(message),
-        ))
+        arinsal_sched::plain_event_node(from.into(), Payload::Message(message))
     }
 
     /// A node for a message built directly in its own inline heap fragment: the driver's

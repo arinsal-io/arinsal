@@ -568,19 +568,22 @@ impl Copier<'_> {
         use crate::raw::{copy_words, load, store};
         let mut at = start;
         let end = start + words * 8;
+        // `n_htop` stays in a local while the area is moved, as move_one_area's own
+        // `n_htop` parameter, and is written back once.
+        let mut top = n_htop.at;
         // The area is a live fragment holding complete objects (`used_size`); the destination
         // was sized for all fragment words before the copy and does not overlap it.
         while at != end {
             let val = load(at);
-            let destination = n_htop.at;
+            let destination = top;
             if val & 3 == 0 {
                 let object_words = if val & 63 == ARITY || val & 63 == RECORD {
                     1 + (val >> 6) as usize
                 } else {
                     crate::raw::boxed_words(val, at)
                 };
-                debug_assert!(n_htop.end - n_htop.at >= object_words * 8);
-                n_htop.at += object_words * 8;
+                debug_assert!(n_htop.end - top >= object_words * 8);
+                top += object_words * 8;
                 store(destination, val);
                 copy_words(at + 8, destination + 8, object_words - 1);
                 let moved = destination as u64 | 2;
@@ -590,8 +593,8 @@ impl Copier<'_> {
                 }
                 at += object_words * 8;
             } else {
-                debug_assert!(n_htop.end - n_htop.at >= 16);
-                n_htop.at += 16;
+                debug_assert!(n_htop.end - top >= 16);
+                top += 16;
                 store(destination, val);
                 store(destination + 8, load(at + 8));
                 store(at, 0);
@@ -599,6 +602,7 @@ impl Copier<'_> {
                 at += 16;
             }
         }
+        n_htop.at = top;
     }
 
     /// Sweep the objects copied to `n_htop` (or, with `INTO_OLD`, to `old_htop`) from
@@ -718,7 +722,10 @@ impl Copier<'_> {
                     n_hp += 8;
                     continue;
                 }
-                if gval & 3 == 3 {
+                // Neither list nor boxed: the tag is TAG_PRIMARY_IMMED1 or the header tag, and
+                // bit 0 tells them apart. Testing it, not `gval & 3 == 3`, keeps the dispatch
+                // the compare chain of do_minor's switch instead of a jump table on the tag.
+                if gval & 1 != 0 {
                     n_hp += 8;
                     continue;
                 }
@@ -2544,35 +2551,21 @@ fn offset_young_objects(
     old_end: usize,
     new_start: usize,
 ) {
+    // `offs` and `area_size` of offset_heap: a pointer moves when `ErtsInArea` (one unsigned
+    // compare of `ptr - area`), and the moved word is `val + offs` (the offset is word aligned,
+    // so the tag survives).
+    let offs = (new_start as u64).wrapping_sub(old_start as u64);
+    let area_size = old_end.wrapping_sub(old_start);
     let mut index = 0;
     while index < htop {
         // SAFETY: `index` stays below the initialized young top of `base`.
         let first = unsafe { *base.add(index) };
-        if first & 3 == 1 {
-            let address = (first & !7) as usize;
-            if address >= old_start && address < old_end {
-                let updated = new_start + (address - old_start);
-                crate::raw::store(
-                    base.wrapping_add(index) as usize,
-                    (updated as u64) | (first & 7),
-                );
+        let tag = first & 3;
+        if tag != 0 {
+            // TAG_PRIMARY_LIST and TAG_PRIMARY_BOXED; an immediate stays.
+            if tag != 3 && ((first & !7) as usize).wrapping_sub(old_start) < area_size {
+                crate::raw::store(base.wrapping_add(index) as usize, first.wrapping_add(offs));
             }
-            index += 1;
-            continue;
-        }
-        if first & 3 == 2 {
-            let address = (first & !7) as usize;
-            if address >= old_start && address < old_end {
-                let updated = new_start + (address - old_start);
-                crate::raw::store(
-                    base.wrapping_add(index) as usize,
-                    (updated as u64) | (first & 7),
-                );
-            }
-            index += 1;
-            continue;
-        }
-        if first & 3 == 3 {
             index += 1;
             continue;
         }

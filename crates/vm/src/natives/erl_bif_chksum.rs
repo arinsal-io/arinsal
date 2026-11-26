@@ -373,7 +373,6 @@ pub(crate) extern "C" fn crc32_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64)
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let result = zlib_1(process, reg, false, crate::bif_table::BIF_ERLANG_CRC32_2);
     bif_ret(c_p, i, result)
 }
@@ -384,7 +383,6 @@ pub(crate) extern "C" fn crc32_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64)
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let result = zlib_2(process, reg, false, crate::bif_table::BIF_ERLANG_CRC32_2);
     bif_ret(c_p, i, result)
 }
@@ -395,7 +393,6 @@ pub(crate) extern "C" fn adler32_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u6
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let result = zlib_1(process, reg, true, crate::bif_table::BIF_ERLANG_ADLER32_2);
     bif_ret(c_p, i, result)
 }
@@ -406,7 +403,6 @@ pub(crate) extern "C" fn adler32_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u6
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let result = zlib_2(process, reg, true, crate::bif_table::BIF_ERLANG_ADLER32_2);
     bif_ret(c_p, i, result)
 }
@@ -421,10 +417,6 @@ fn combine(reg: *mut u64, adler: bool) -> Result<Term, VmError> {
 /// `erlang:crc32_combine/3`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (crc32_combine_3), OTP-29.1.1.
 pub(crate) extern "C" fn crc32_combine_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
-    process.heap.note_bif_entry();
     let result = combine(reg, false);
     bif_ret(c_p, i, result)
 }
@@ -432,10 +424,6 @@ pub(crate) extern "C" fn crc32_combine_3(c_p: *mut ProcessHeader, reg: *mut u64,
 /// `erlang:adler32_combine/3`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (adler32_combine_3), OTP-29.1.1.
 pub(crate) extern "C" fn adler32_combine_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
-    process.heap.note_bif_entry();
     let result = combine(reg, true);
     bif_ret(c_p, i, result)
 }
@@ -479,7 +467,6 @@ pub(crate) extern "C" fn md5_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [data] = crate::bif_table::bif_args::<1>(reg);
     let result = md5_run(process, Md5State::new(), data);
     bif_ret(c_p, i, result)
@@ -493,7 +480,6 @@ pub(crate) extern "C" fn md5_trap_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [context, data] = crate::bif_table::bif_args::<2>(reg);
     let result = md5_state_arg(context)
         .map_err(|_| badarg())
@@ -507,7 +493,6 @@ pub(crate) extern "C" fn md5_init_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let result = binary(process, &Md5State::new().bytes());
     bif_ret(c_p, i, result)
 }
@@ -518,7 +503,6 @@ pub(crate) extern "C" fn md5_update_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [context, data] = crate::bif_table::bif_args::<2>(reg);
     let result = md5_update(process, context, data);
     bif_ret(c_p, i, result)
@@ -554,7 +538,6 @@ pub(crate) extern "C" fn md5_final_1(c_p: *mut ProcessHeader, reg: *mut u64, i: 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [context] = crate::bif_table::bif_args::<1>(reg);
     let result = md5_state_arg(context)
         .map_err(|_| badarg())

@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::thread::JoinHandle;
 
-use arinsal_sched::{AsyncReadyClean, ThrQueue};
+use arinsal_sched::{AsyncReadyClean, CleanState, ThrQueue};
 
 use crate::task::{call1, call2};
 use crate::threads;
@@ -155,15 +155,19 @@ pub fn erts_check_async_ready(sched_id: usize) -> bool {
 }
 
 /// Whether the ready queue of normal scheduler `sched_id` (one-based) is clean.
-// Port of erts/emulator/beam/erl_async.c:488 (erts_async_ready_clean), OTP-29.1.1: a job
-// still queued keeps the queue dirty; this queue has no dequeued elements waiting for thread
-// progress (see `AsyncReadyClean`).
+// Port of erts/emulator/beam/erl_async.c:488 (erts_async_ready_clean), OTP-29.1.1.
 pub fn erts_async_ready_clean(sched_id: usize) -> AsyncReadyClean {
     match POOL
         .get()
         .and_then(|pool| pool.ready_queues.get(sched_id - 1))
     {
-        Some(arq) if !arq.is_empty() => AsyncReadyClean::Dirty,
+        Some(arq) => match arq.clean() {
+            CleanState::Clean => AsyncReadyClean::Clean,
+            CleanState::Dirty => AsyncReadyClean::Dirty,
+            CleanState::NeedThrProgress => {
+                AsyncReadyClean::NeedThrProgress(arq.need_thr_progress())
+            }
+        },
         _ => AsyncReadyClean::Clean,
     }
 }

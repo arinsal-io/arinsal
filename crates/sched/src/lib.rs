@@ -75,6 +75,7 @@ use arinsal_term_test_symbols as _;
 
 mod aux_work_tmo;
 mod balance;
+mod debug_wait_raw;
 pub mod erl_process_psd;
 pub mod erl_time_sup;
 mod mailbox;
@@ -102,7 +103,7 @@ mod sys_task_qs;
 pub mod sys_time;
 mod thr_progress;
 mod thr_queue;
-pub use thr_queue::ThrQueue;
+pub use thr_queue::{CleanState, ThrQueue};
 mod timer;
 pub mod twheel;
 pub mod unique;
@@ -328,6 +329,19 @@ mod ssi_aux_work_flags {
     pub const ERTS_SSI_AUX_WORK_DEBUG_WAIT_COMPLETED: u32 = 1 << 16;
 }
 
+/// Wait kinds of `erts_debug:set_internal_state(wait, _)`.
+// Port of erts/emulator/beam/erl_process.h:2220-2223 (ERTS_DEBUG_WAIT_COMPLETED_*), OTP-29.1.1.
+pub mod debug_wait_flags {
+    /// `ERTS_DEBUG_WAIT_COMPLETED_DEALLOCATIONS`.
+    pub const ERTS_DEBUG_WAIT_COMPLETED_DEALLOCATIONS: u32 = 1 << 0;
+    /// `ERTS_DEBUG_WAIT_COMPLETED_TIMER_CANCELLATIONS`.
+    pub const ERTS_DEBUG_WAIT_COMPLETED_TIMER_CANCELLATIONS: u32 = 1 << 1;
+    /// `ERTS_DEBUG_WAIT_COMPLETED_AUX_WORK`.
+    pub const ERTS_DEBUG_WAIT_COMPLETED_AUX_WORK: u32 = 1 << 2;
+    /// `ERTS_DEBUG_WAIT_COMPLETED_THREAD_PROGRESS`.
+    pub const ERTS_DEBUG_WAIT_COMPLETED_THREAD_PROGRESS: u32 = 1 << 3;
+}
+
 /// Queue one function and owned opaque argument on auxiliary thread `tid`.
 ///
 /// TID 0 is the standard auxiliary thread; TIDs 1 and above are normal scheduler IDs.
@@ -351,6 +365,30 @@ struct ErtsAuxWorkData {
     dd_thr_prgr: Cell<Option<u64>>,
     /// `awdp->cncld_tmrs.thr_prgr`; present while CNCLD_TMRS_THR_PRGR is set.
     cncld_tmrs_thr_prgr: Cell<Option<u64>>,
+    /// `awdp->misc.thr_prgr`; present while MISC_THR_PRGR is awaiting progress.
+    misc_thr_prgr: Cell<Option<u64>>,
+    /// `awdp->async_ready.thr_prgr`; present while async ready cleanup awaits progress.
+    async_ready_thr_prgr: Cell<Option<u64>>,
+    /// `awdp->debug.wait_completed`: the SSI flags still to clear and the callback to run then.
+    debug_wait_completed: RefCell<DebugWaitCompleted>,
+}
+
+/// `awdp->debug.wait_completed.{flags,callback,arg}`.
+// Port of erts/emulator/beam/erl_process.h (ErtsAuxWorkData.debug.wait_completed), OTP-29.1.1.
+struct DebugWaitCompleted {
+    flags: u32,
+    callback: Option<fn(*mut ())>,
+    arg: *mut (),
+}
+
+impl Default for DebugWaitCompleted {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            callback: None,
+            arg: std::ptr::null_mut(),
+        }
+    }
 }
 
 impl ErtsAuxWorkData {
@@ -360,6 +398,9 @@ impl ErtsAuxWorkData {
             later: UnsafeCell::new(thr_progress::AuxWorkLater::new()),
             dd_thr_prgr: Cell::new(None),
             cncld_tmrs_thr_prgr: Cell::new(None),
+            misc_thr_prgr: Cell::new(None),
+            async_ready_thr_prgr: Cell::new(None),
+            debug_wait_completed: RefCell::new(DebugWaitCompleted::default()),
         }
     }
 
@@ -4050,6 +4091,14 @@ struct Inner<T: Task> {
     worker_stats: Vec<WorkerCounters>,
     /// TID 0 in `erts_schedule_misc_aux_work` belongs to the standard aux thread.
     aux_ssi: Arc<ErtsSchedulerSleepInfo>,
+    /// `aligned_aux_work_data[0]` of the standard aux thread, published by `aux_thread` once its
+    /// state exists; scheduler threads reach theirs through `esdp`.
+    aux_thread_awd: AtomicPtr<ErtsAuxWorkData>,
+    /// `debug_wait_completed_count`: threads still to finish `erts_debug_wait_completed`, plus
+    /// one while a waiter is registered (zero when idle).
+    debug_wait_completed_count: AtomicU32,
+    /// `debug_wait_completed_flags`: the `ERTS_DEBUG_WAIT_COMPLETED_*` of the running wait.
+    debug_wait_completed_flags: AtomicU32,
     /// One cache-aligned SSI per scheduler; it owns the scheduler's ERTS aux-work word.
     // Port of erts/emulator/beam/erl_process.c:6231 (aligned scheduler sleep info), OTP-29.1.1.
     ssi: Vec<Arc<ErtsSchedulerSleepInfo>>,
@@ -4554,6 +4603,128 @@ impl DirtySchedulerWallTime {
                 total_ns,
             };
         }
+    }
+}
+
+/// The `Process *vproc` of `erts_debug_wait_completed`: the suspended caller and the runtime
+/// its aux-work functions run in (erts reads the latter from file statics). Allocated once;
+/// whichever thread brings `debug_wait_completed_count` to zero takes it back, resumes the
+/// caller and frees it, as `erts_resume` + `erts_proc_dec_refc` do.
+struct DebugWaitProc<T: Task> {
+    inner: Arc<Inner<T>>,
+    proc: SuspendedProcess<T>,
+}
+
+/// `struct debug_lop`: the later-op node and the `proc` it carries.
+struct DebugWaitLaterOp {
+    later_op: ErtsThrPrgrLaterOp,
+    proc: *mut (),
+}
+
+/// Run once thread progress passed every scheduler's flushed later-ops: set up the waits on all
+/// aux-work threads.
+// Port of erts/emulator/beam/erl_process.c:2460-2477 (later_thr_debug_wait_completed), OTP-29.1.1.
+fn later_thr_debug_wait_completed<T: Task>(data: *mut ()) {
+    let lop = debug_wait_raw::take_later_op(data);
+    let inner = debug_wait_raw::proc_inner::<T>(lop.proc);
+    if inner
+        .debug_wait_completed_count
+        .fetch_sub(1, Ordering::SeqCst)
+        == 2
+    {
+        let threads = inner.config.workers as u32 + 1;
+        inner
+            .debug_wait_completed_count
+            .store(threads, Ordering::Relaxed);
+        // All scheduler threads as well as all aux threads.
+        inner.erts_schedule_multi_misc_aux_work_fn(
+            false,
+            0,
+            inner.config.workers,
+            setup_thr_debug_wait_completed::<T>,
+            debug_wait_raw::DebugWaitArg(lop.proc),
+        );
+    }
+}
+
+/// `thr_debug_wait_completed`: the thread that brings the count to zero resumes the caller.
+// Port of erts/emulator/beam/erl_process.c:2403-2410 (thr_debug_wait_completed), OTP-29.1.1.
+fn thr_debug_wait_completed<T: Task>(vproc: *mut ()) {
+    let inner = debug_wait_raw::proc_inner::<T>(vproc);
+    if inner
+        .debug_wait_completed_count
+        .fetch_sub(1, Ordering::SeqCst)
+        == 1
+    {
+        drop(inner);
+        debug_wait_raw::take_proc::<T>(vproc).proc.erts_resume();
+    }
+}
+
+/// `init_thr_debug_wait_completed`, run as misc aux work on every normal scheduler.
+// Port of erts/emulator/beam/erl_process.c:2479-2496, OTP-29.1.1.
+fn init_thr_debug_wait_completed<T: Task>(arg: ErtsMiscAuxWorkArgument) {
+    let vproc = misc_aux_work::take_boxed_arg::<debug_wait_raw::DebugWaitArg>(arg).0;
+    let inner = debug_wait_raw::proc_inner::<T>(vproc);
+    if inner.debug_wait_completed_flags.load(Ordering::Relaxed)
+        == debug_wait_flags::ERTS_DEBUG_WAIT_COMPLETED_AUX_WORK
+    {
+        if inner
+            .debug_wait_completed_count
+            .fetch_sub(1, Ordering::SeqCst)
+            == 2
+        {
+            inner.debug_wait_completed_count.store(0, Ordering::Relaxed);
+            drop(inner);
+            debug_wait_raw::take_proc::<T>(vproc).proc.erts_resume();
+        }
+    } else {
+        let lop = Box::into_raw(Box::new(DebugWaitLaterOp {
+            later_op: ErtsThrPrgrLaterOp::new(),
+            proc: vproc,
+        }));
+        let scheduled = erts_schedule_thr_prgr_later_op_current::<T>(
+            later_thr_debug_wait_completed::<T>,
+            lop.cast(),
+            debug_wait_raw::later_op_node(lop),
+        );
+        debug_assert!(scheduled, "debug wait init runs on a normal scheduler");
+    }
+}
+
+/// `setup_thr_debug_wait_completed`, run as misc aux work on every aux-work thread.
+// Port of erts/emulator/beam/erl_process.c:2412-2457, OTP-29.1.1.
+fn setup_thr_debug_wait_completed<T: Task>(arg: ErtsMiscAuxWorkArgument) {
+    let vproc = misc_aux_work::take_boxed_arg::<debug_wait_raw::DebugWaitArg>(arg).0;
+    let inner = debug_wait_raw::proc_inner::<T>(vproc);
+    let setup = |aux_work_data: &ErtsAuxWorkData| {
+        let tid = aux_work_data.sched_id;
+        let flags = inner.debug_wait_completed_flags.load(Ordering::Relaxed);
+        let mut wait_flags = 0;
+        let mut aux_work_flags = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DEBUG_WAIT_COMPLETED;
+        if flags & debug_wait_flags::ERTS_DEBUG_WAIT_COMPLETED_DEALLOCATIONS != 0 {
+            arinsal_alloc::typed::erts_alloc_fix_alloc_shrink(tid, 0);
+            wait_flags |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD
+                | ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD_THR_PRGR;
+            aux_work_flags |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD;
+        }
+        if flags & debug_wait_flags::ERTS_DEBUG_WAIT_COMPLETED_TIMER_CANCELLATIONS != 0 {
+            wait_flags |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_CNCLD_TMRS
+                | ssi_aux_work_flags::ERTS_SSI_AUX_WORK_CNCLD_TMRS_THR_PRGR;
+            if tid != 0 {
+                aux_work_flags |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_CNCLD_TMRS;
+            }
+        }
+        inner.set_aux_work_flags_wakeup_tid(tid, aux_work_flags);
+        *aux_work_data.debug_wait_completed.borrow_mut() = DebugWaitCompleted {
+            flags: wait_flags,
+            callback: Some(thr_debug_wait_completed::<T>),
+            arg: vproc,
+        };
+    };
+    // A normal scheduler finds its data in `esdp`, the aux thread through its own slot.
+    if erts_get_scheduler_data::<T, _>(|esdp| setup(&esdp.aux_work_data)).is_none() {
+        debug_wait_raw::with_aux_thread_awd(&inner.aux_thread_awd, setup);
     }
 }
 
@@ -5074,6 +5245,26 @@ impl<T: Task> Inner<T> {
         max_tid: usize,
         work: Arc<dyn Fn() + Send + Sync + 'static>,
     ) {
+        self.erts_schedule_multi_misc_aux_work_fn(
+            ignore_self,
+            min_tid,
+            max_tid,
+            misc_aux_work::run_shared_callback,
+            work,
+        );
+    }
+
+    /// `erts_schedule_multi_misc_aux_work(ignore_self, min_tid, max_tid, func, arg)`: the one
+    /// loop; each queue entry owns its own copy of `arg`.
+    // Port of erts/emulator/beam/erl_process.c:1948-1987, OTP-29.1.1.
+    fn erts_schedule_multi_misc_aux_work_fn<A: Clone + Send + 'static>(
+        &self,
+        ignore_self: bool,
+        min_tid: usize,
+        max_tid: usize,
+        func: ErtsMiscAuxWorkFunction,
+        arg: A,
+    ) {
         let self_tid = if ignore_self {
             self.current_worker()
                 .map(|worker| worker + 1)
@@ -5085,8 +5276,11 @@ impl<T: Task> Inner<T> {
             if tid == self_tid {
                 continue;
             }
-            let work = Arc::clone(&work);
-            self.erts_schedule_misc_aux_work(tid, move || work());
+            misc_aux_work::erts_schedule_misc_aux_work(
+                tid,
+                func,
+                misc_aux_work::boxed_arg(arg.clone()),
+            );
         }
     }
 
@@ -5171,8 +5365,11 @@ impl<T: Task> Inner<T> {
         esdp: Option<&ErtsSchedulerData<T>>,
         aux_work_data: &ErtsAuxWorkData,
         managed: &thr_progress::ManagedThread,
+        orig_aux_work: u32,
         waiting: bool,
     ) -> u32 {
+        // ERTS_MSACC_PUSH_AND_SET_STATE_M(ERTS_MSACC_STATE_AUX) and its POP (erl_process.c:2676, 2683, 2765).
+        let _msacc = crate::msacc::erts_msacc_push_and_set_state(MsaccState::Aux);
         let tid = aux_work_data.sched_id;
         let ssi = if tid == 0 {
             &self.aux_ssi
@@ -5181,7 +5378,7 @@ impl<T: Task> Inner<T> {
         };
         let later = aux_work_data.later_cell();
         thr_progress::haw_thr_prgr_current_reset(later);
-        let mut aux_work = ssi.aux_work.load(Ordering::Acquire);
+        let mut aux_work = orig_aux_work;
         let mut ignore = 0u32;
 
         // HANDLE_AUX_WORK: keep flags in expected frequency order (erl_process.c:2705-2757).
@@ -5261,7 +5458,7 @@ impl<T: Task> Inner<T> {
         // on the aux and dirty threads, erl_process.c:8782/8844/8894).
         ignore |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY;
         if aux_work & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY != 0 {
-            aux_work = self.handle_async_ready(tid, aux_work);
+            aux_work = self.handle_async_ready(aux_work_data, tid, aux_work);
             if aux_work & !ignore == 0 {
                 return aux_work;
             }
@@ -5269,29 +5466,33 @@ impl<T: Task> Inner<T> {
         // ASYNC_READY must be before ASYNC_READY_CLEAN.
         ignore |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY_CLEAN;
         if aux_work & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY_CLEAN != 0 {
-            aux_work = self.handle_async_ready_clean(tid, aux_work);
+            aux_work = self.handle_async_ready_clean(aux_work_data, managed, tid, aux_work);
             if aux_work & !ignore == 0 {
                 return aux_work;
             }
         }
-        // Misc aux progress gating (`handle_misc_aux_work_thr_prgr`) belongs to the misc-queue
-        // task, which owns `ErtsAuxWorkData.misc` and its queue progress marker.
         ignore |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC_THR_PRGR;
+        if aux_work & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC_THR_PRGR != 0 {
+            aux_work = self.handle_misc_aux_work_thr_prgr(aux_work_data, managed, aux_work);
+            if aux_work & !ignore == 0 {
+                return aux_work;
+            }
+        }
         ignore |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC;
-        if aux_work & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC != 0
-            || misc_aux_work::with_queues(|queues| !queues.is_empty(tid))
-        {
+        if aux_work & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC != 0 {
             misc_aux_work::with_queues(|queues| {
                 self.unset_aux_work_flags_tid(tid, ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC);
                 while let Some(work) = queues.pop(tid) {
                     (work.func)(work.arg);
                 }
-                aux_work &= !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC;
-                // Port of erl_process.c:1845 (misc_aux_work_clean, ERTS_THR_Q_DIRTY).
-                if !queues.is_empty(tid) {
-                    self.set_aux_work_flags_tid(tid, ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC);
-                    aux_work |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC;
-                }
+                let state = queues.clean(tid);
+                aux_work = self.misc_aux_work_clean(
+                    aux_work_data,
+                    managed,
+                    aux_work & !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC,
+                    state,
+                    queues.need_thr_progress(tid),
+                );
             });
             if aux_work & !ignore == 0 {
                 return aux_work;
@@ -5308,10 +5509,20 @@ impl<T: Task> Inner<T> {
                 return aux_work;
             }
         }
-        // `handle_mseg_cache_check`, `handle_yield`, `handle_reap_ports` and
-        // `handle_debug_wait_completed` are not ported: nothing sets their flags.
-        // `if (waiting && !aux_work) haw_thr_prgr_current_check_progress(awdp)`: a current
-        // value read earlier in this pass is stale; poke ourselves so no wakeup is lost.
+        // `handle_mseg_cache_check` belongs to the allocator mseg-cache task.
+        ignore |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MSEG_CACHE_CHECK;
+        // `handle_yield` and `handle_reap_ports` belong to scheduler-yield and port-reaper tasks.
+        ignore |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_YIELD;
+        ignore |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_REAP_PORTS;
+        // ERTS_SSI_AUX_WORK_DEBUG_WAIT_COMPLETED *need* to be the last flag checked
+        // (erl_process.c:2750-2757).
+        ignore |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DEBUG_WAIT_COMPLETED;
+        if aux_work & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DEBUG_WAIT_COMPLETED != 0 {
+            aux_work = self.handle_debug_wait_completed(aux_work_data, aux_work);
+            if aux_work & !ignore == 0 {
+                return aux_work;
+            }
+        }
         if waiting && aux_work == 0 {
             let current = aux_work_data.later_ref().current_thr_prgr();
             if thr_progress::haw_thr_prgr_current_check_progress(current, &self.progress) {
@@ -5325,8 +5536,146 @@ impl<T: Task> Inner<T> {
         aux_work
     }
 
+    /// Run the wait callback once the flags it waits for have cleared.
+    // Port of erts/emulator/beam/erl_process.c:2372-2398 (handle_debug_wait_completed), OTP-29.1.1.
+    fn handle_debug_wait_completed(&self, aux_work_data: &ErtsAuxWorkData, aux_work: u32) -> u32 {
+        let tid = aux_work_data.sched_id;
+        let done = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DEBUG_WAIT_COMPLETED;
+        let flags = aux_work_data.debug_wait_completed.borrow().flags;
+        if aux_work & flags != 0 {
+            return aux_work;
+        }
+        let saved_aux_work = self.aux_work_flags_tid(tid).load(Ordering::Acquire);
+        if saved_aux_work & flags != 0 {
+            return aux_work & !done;
+        }
+        let (callback, arg) = {
+            let mut wait = aux_work_data.debug_wait_completed.borrow_mut();
+            wait.flags = 0;
+            (wait.callback.take(), wait.arg)
+        };
+        if let Some(callback) = callback {
+            callback(arg);
+        }
+        self.aux_work_flags_tid(tid)
+            .fetch_and(!done, Ordering::SeqCst);
+        aux_work & !done
+    }
+
+    /// Claim the single global wait, as the cmpxchg on `debug_wait_completed_count`.
+    // Port of erts/emulator/beam/erl_process.c:2499-2509 (erts_debug_wait_completed), OTP-29.1.1.
+    fn reserve_debug_wait_completed(&self, flags: u32) -> bool {
+        // +1 to mark as busy.
+        let count = self.config.workers as u32 + 1;
+        if self
+            .debug_wait_completed_count
+            .compare_exchange(0, count, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        self.debug_wait_completed_flags
+            .store(flags, Ordering::Relaxed);
+        true
+    }
+
+    /// Suspend the caller and flush later-ops on every scheduler, then wait for `flags`.
+    // Port of erts/emulator/beam/erl_process.c:2499-2522 (erts_debug_wait_completed), OTP-29.1.1.
+    fn erts_debug_wait_completed(
+        self: &Arc<Self>,
+        flags: u32,
+        suspend: impl FnOnce() -> SuspendedProcess<T>,
+    ) -> bool {
+        if !self.reserve_debug_wait_completed(flags) {
+            return false;
+        }
+        let vproc = debug_wait_raw::new_proc(DebugWaitProc {
+            inner: Arc::clone(self),
+            proc: suspend(),
+        });
+        // First flush later-ops on all scheduler threads.
+        self.erts_schedule_multi_misc_aux_work_fn(
+            false,
+            1,
+            self.config.workers,
+            init_thr_debug_wait_completed::<T>,
+            debug_wait_raw::DebugWaitArg(vproc),
+        );
+        true
+    }
+
+    /// Retry queue cleanup after `awdp->misc.thr_prgr` becomes reachable.
+    // Port of erts/emulator/beam/erl_process.c:1888-1905 (handle_misc_aux_work_thr_prgr), OTP-29.1.1.
+    fn handle_misc_aux_work_thr_prgr(
+        &self,
+        aux_work_data: &ErtsAuxWorkData,
+        managed: &thr_progress::ManagedThread,
+        mut aux_work: u32,
+    ) -> u32 {
+        let tid = aux_work_data.sched_id;
+        let flag = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC_THR_PRGR;
+        let target = aux_work_data
+            .misc_thr_prgr
+            .get()
+            .expect("misc aux work thread-progress flag has a target");
+        let current =
+            thr_progress::haw_thr_prgr_current(aux_work_data.later_cell(), &self.progress);
+        if !thr_progress::erts_thr_progress_has_reached_this(current, target) {
+            return aux_work & !flag;
+        }
+        self.unset_aux_work_flags_tid(tid, flag);
+        aux_work_data.misc_thr_prgr.set(None);
+        misc_aux_work::with_queues(|queues| {
+            let state = queues.clean(tid);
+            aux_work = self.misc_aux_work_clean(
+                aux_work_data,
+                managed,
+                aux_work & !flag,
+                state,
+                queues.need_thr_progress(tid),
+            );
+        });
+        aux_work
+    }
+
+    /// Applies the `misc_aux_work_clean` result to SSI flags and thread-progress wakeups.
+    // Port of erts/emulator/beam/erl_process.c:1845-1861 (misc_aux_work_clean), OTP-29.1.1.
+    fn misc_aux_work_clean(
+        &self,
+        aux_work_data: &ErtsAuxWorkData,
+        managed: &thr_progress::ManagedThread,
+        mut aux_work: u32,
+        state: thr_queue::CleanState,
+        thr_progress: u64,
+    ) -> u32 {
+        let tid = aux_work_data.sched_id;
+        match state {
+            thr_queue::CleanState::Clean => {}
+            thr_queue::CleanState::Dirty => {
+                self.set_aux_work_flags_tid(tid, ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC);
+                aux_work |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC;
+            }
+            thr_queue::CleanState::NeedThrProgress => {
+                let flag = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC_THR_PRGR;
+                self.set_aux_work_flags_tid(tid, flag);
+                aux_work_data.misc_thr_prgr.set(Some(thr_progress));
+                thr_progress::haw_thr_prgr_soft_wakeup(
+                    aux_work_data.later_mut(),
+                    managed,
+                    thr_progress,
+                );
+            }
+        }
+        aux_work
+    }
+
     // Port of erts/emulator/beam/erl_process.c:2000 (handle_async_ready), OTP-29.1.1.
-    fn handle_async_ready(&self, tid: usize, mut aux_work: u32) -> u32 {
+    fn handle_async_ready(
+        &self,
+        aux_work_data: &ErtsAuxWorkData,
+        tid: usize,
+        mut aux_work: u32,
+    ) -> u32 {
         let flags = self.aux_work_flags_tid(tid);
         flags.fetch_and(
             !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY,
@@ -5347,6 +5696,7 @@ impl<T: Task> Inner<T> {
             }
             return aux_work;
         }
+        aux_work_data.async_ready_thr_prgr.set(None);
         flags.fetch_or(
             ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY_CLEAN,
             Ordering::AcqRel,
@@ -5356,16 +5706,33 @@ impl<T: Task> Inner<T> {
     }
 
     // Port of erts/emulator/beam/erl_process.c:2024 (handle_async_ready_clean), OTP-29.1.1.
-    fn handle_async_ready_clean(&self, tid: usize, aux_work: u32) -> u32 {
+    fn handle_async_ready_clean(
+        &self,
+        aux_work_data: &ErtsAuxWorkData,
+        managed: &thr_progress::ManagedThread,
+        tid: usize,
+        aux_work: u32,
+    ) -> u32 {
+        let flag = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY_CLEAN;
+        if let Some(target) = aux_work_data.async_ready_thr_prgr.get() {
+            let current =
+                thr_progress::haw_thr_prgr_current(aux_work_data.later_cell(), &self.progress);
+            if !thr_progress::erts_thr_progress_has_reached_this(current, target) {
+                return aux_work & !flag;
+            }
+        }
+        aux_work_data.async_ready_thr_prgr.set(None);
         match T::erts_async_ready_clean(tid) {
             AsyncReadyClean::Clean => {
-                self.unset_aux_work_flags_tid(
-                    tid,
-                    ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY_CLEAN,
-                );
-                aux_work & !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY_CLEAN
+                self.unset_aux_work_flags_tid(tid, flag);
+                aux_work & !flag
             }
             AsyncReadyClean::Dirty => aux_work,
+            AsyncReadyClean::NeedThrProgress(target) => {
+                aux_work_data.async_ready_thr_prgr.set(Some(target));
+                thr_progress::haw_thr_prgr_soft_wakeup(aux_work_data.later_mut(), managed, target);
+                aux_work & !flag
+            }
         }
     }
 
@@ -5516,7 +5883,7 @@ impl<T: Task> Inner<T> {
         aux_work & !thr_progress_flag
     }
 
-    // Port of erl_process.c:2103 (handle_delayed_dealloc), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_process.c:2101-2135 (handle_delayed_dealloc), OTP-29.1.1.
     fn handle_allocator_dd(
         &self,
         aux_work_data: &ErtsAuxWorkData,
@@ -5544,7 +5911,8 @@ impl<T: Task> Inner<T> {
         aux_work & !dd_flag
     }
 
-    // Port of erl_process.c:2141 (handle_delayed_dealloc_thr_prgr), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_process.c:2141-2182 (handle_delayed_dealloc_thr_prgr),
+    // OTP-29.1.1.
     fn handle_allocator_dd_thr_progress(
         &self,
         aux_work_data: &ErtsAuxWorkData,
@@ -7701,6 +8069,16 @@ impl<T: Task> RunCtx<'_, T> {
     pub fn erts_suspend(&mut self, task: &mut T) -> SuspendedProcess<T> {
         self.proc.erts_suspend(self.esdp, task)
     }
+    /// `erts_debug_wait_completed(c_p, flags)`: false when another wait is running, otherwise
+    /// `c_p` is suspended and resumed once every thread finished the `ERTS_DEBUG_WAIT_COMPLETED_*`
+    /// wait.
+    // Port of erts/emulator/beam/erl_process.c:2499 (erts_debug_wait_completed), OTP-29.1.1.
+    pub fn erts_debug_wait_completed(&mut self, task: &mut T, flags: u32) -> bool {
+        let esdp = self.esdp;
+        let proc = self.proc;
+        esdp.run_queue
+            .erts_debug_wait_completed(flags, || proc.erts_suspend(esdp, task))
+    }
     /// See [`Process::begin_exit`].
     pub fn begin_exit(&mut self) {
         self.proc.begin_exit(self.esdp);
@@ -9287,24 +9665,24 @@ pub fn erts_proc_lookup_raw<T: Task, R>(
 // erts_try_alloc_message_on_heap under the receiver's main lock, then
 // erts_queue_proc_message), OTP-29.1.1: the scheduler data is the sender's
 // `c_p->scheduler_data`, so no thread-local read is made here.
-pub fn erts_try_alloc_message_on_heap<T: Task, E>(
+pub fn erts_try_alloc_message_on_heap<T: Task>(
     esdp: &ErtsSchedulerData<T>,
     rp: &RawProc<'_, T>,
     from: Pid,
-    prepare: impl FnOnce(&mut T) -> Result<Option<T::Message>, E>,
-) -> Result<OnHeapSend, E> {
+    prepare: impl FnOnce(&mut T) -> Option<T::Message>,
+) -> OnHeapSend {
     let process = rp.process;
     if receiver_off_heap_msgq(process) {
-        return Ok(OnHeapSend::OffHeapMsgq);
+        return OnHeapSend::OffHeapMsgq;
     }
     let Some(mut cell) = process.cell.try_lock() else {
-        return Ok(OnHeapSend::Unavailable);
+        return OnHeapSend::Unavailable;
     };
     if receiver_volatile_heap(process) {
-        return Ok(OnHeapSend::Unavailable);
+        return OnHeapSend::Unavailable;
     }
-    let Some(message) = prepare(cell.task_mut())? else {
-        return Ok(OnHeapSend::Declined);
+    let Some(message) = prepare(cell.task_mut()) else {
+        return OnHeapSend::Declined;
     };
     let node = plain_event_node(from.into(), Payload::Message(message));
     // erts_queue_proc_message under the receiver's main lock; a receiver that exited
@@ -9312,7 +9690,7 @@ pub fn erts_try_alloc_message_on_heap<T: Task, E>(
     let _ = esdp
         .run_queue
         .erts_queue_proc_message(process, node, esdp.local.as_deref());
-    Ok(OnHeapSend::Queued)
+    OnHeapSend::Queued
 }
 
 /// `erts_queue_proc_message` of a message node the sender allocated, on the receiver `rp` the
@@ -9847,6 +10225,7 @@ impl<T: Task> Scheduler<T> {
             workers + 1 + config.additional_managed_threads,
             dirty_cpu + dirty_io,
         );
+        thr_queue::erts_thr_q_init(workers);
         let mut misc_aux_ssi = Vec::with_capacity(workers + 1);
         misc_aux_ssi.push(Arc::clone(&aux_ssi));
         misc_aux_ssi.extend(ssi.iter().cloned());
@@ -9893,6 +10272,9 @@ impl<T: Task> Scheduler<T> {
                 })
                 .collect(),
             aux_ssi,
+            aux_thread_awd: AtomicPtr::new(std::ptr::null_mut()),
+            debug_wait_completed_count: AtomicU32::new(0),
+            debug_wait_completed_flags: AtomicU32::new(0),
             ssi,
             online_schedulers: AtomicUsize::new(workers),
             next_queue: AtomicUsize::new(0),
@@ -10808,31 +11190,31 @@ impl<T: Task> Scheduler<T> {
     ///
     /// Port of erts/emulator/beam/erl_message.c:874 (`erts_queue_proc_message` while
     /// the main lock is held), OTP-29.1.1.
-    pub fn try_send_on_heap<E>(
+    pub fn try_send_on_heap(
         &self,
         from: impl Into<arinsal_term::Term>,
         to: Pid,
-        prepare: impl FnOnce(&mut T) -> Result<Option<T::Message>, E>,
-    ) -> Result<OnHeapSend, E> {
+        prepare: impl FnOnce(&mut T) -> Option<T::Message>,
+    ) -> OnHeapSend {
         let from = from.into();
         let Some(process) = self.inner.table.lookup(to) else {
-            return Ok(OnHeapSend::Unavailable);
+            return OnHeapSend::Unavailable;
         };
         if receiver_off_heap_msgq(&process) {
-            return Ok(OnHeapSend::OffHeapMsgq);
+            return OnHeapSend::OffHeapMsgq;
         }
         if receiver_volatile_heap(&process) {
-            return Ok(OnHeapSend::Unavailable);
+            return OnHeapSend::Unavailable;
         }
         let mut cell = match process.cell.try_lock() {
             Some(cell) => cell,
-            None => return Ok(OnHeapSend::Unavailable),
+            None => return OnHeapSend::Unavailable,
         };
         if receiver_volatile_heap(&process) {
-            return Ok(OnHeapSend::Unavailable);
+            return OnHeapSend::Unavailable;
         }
-        let Some(message) = prepare(cell.task_mut())? else {
-            return Ok(OnHeapSend::Declined);
+        let Some(message) = prepare(cell.task_mut()) else {
+            return OnHeapSend::Declined;
         };
         // erts_queue_proc_message under the receiver's main lock; the notify reaches the
         // calling scheduler through `erts_get_scheduler_data()` (erts_schedule_process), and a
@@ -10850,7 +11232,7 @@ impl<T: Task> Scheduler<T> {
         if queued.is_none() {
             let _ = inner.erts_queue_proc_message(&process, node.take().expect("not taken"), None);
         }
-        Ok(OnHeapSend::Queued)
+        OnHeapSend::Queued
     }
     /// Number of live process table elements, O(1) like `erts_ptab_count`.
     pub fn process_count(&self) -> usize {
@@ -11731,9 +12113,7 @@ mod dirty_state_tests {
         // A queued receiver is not executing. Collection fetches the outer queue
         // before scanning, so the on-heap term is a root by then.
         assert!(matches!(
-            scheduler
-                .try_send_on_heap(from, to, |_| Ok::<_, ()>(Some(())))
-                .unwrap(),
+            scheduler.try_send_on_heap(from, to, |_| Some(())),
             OnHeapSend::Queued
         ));
         target
@@ -11741,9 +12121,7 @@ mod dirty_state_tests {
             .state()
             .fetch_and(!RUN_STATE_MASK, Ordering::Release);
         assert!(matches!(
-            scheduler
-                .try_send_on_heap(from, to, |_| Ok::<_, ()>(Some(())))
-                .unwrap(),
+            scheduler.try_send_on_heap(from, to, |_| Some(())),
             OnHeapSend::Queued
         ));
         // ERTS_PSFLGS_VOLATILE_HEAP: an exiting receiver's heap is not used.
@@ -11752,9 +12130,7 @@ mod dirty_state_tests {
             .state()
             .fetch_or(psflg::EXITING, Ordering::Release);
         assert!(matches!(
-            scheduler
-                .try_send_on_heap(from, to, |_| Ok::<_, ()>(Some(())))
-                .unwrap(),
+            scheduler.try_send_on_heap(from, to, |_| Some(())),
             OnHeapSend::Unavailable
         ));
         target
@@ -11780,9 +12156,7 @@ mod dirty_state_tests {
             .state()
             .fetch_or(psflg::OFF_HEAP_MSGQ, Ordering::AcqRel);
         assert_eq!(
-            scheduler
-                .try_send_on_heap(from, to, |_| Ok::<_, ()>(Some(())))
-                .unwrap(),
+            scheduler.try_send_on_heap(from, to, |_| Some(())),
             OnHeapSend::OffHeapMsgq
         );
         assert_eq!(
@@ -13104,17 +13478,15 @@ fn erts_set_aux_work_timeout<T: Task>(ix: usize, type_: u32, enable: bool) -> u3
     old
 }
 
-/// Result of [`Task::erts_async_ready_clean`] (`ERTS_ASYNC_READY_CLEAN` /
-/// `ERTS_ASYNC_READY_DIRTY`, erl_async.h).
-///
-/// erts also has `ERTS_ASYNC_READY_NEED_THR_PRGR`: its ready queue is a lock-free `ErtsThrQ`
-/// whose dequeued elements wait for thread progress before they are freed. The ready queue
-/// here takes a lock ([`ThrQueue`]), so a dequeued job is free at once and that state does
-/// not arise.
+/// Result of [`Task::erts_async_ready_clean`] (`ERTS_ASYNC_READY_*`, erl_async.h).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AsyncReadyClean {
+    /// The ready queue and its retired nodes are clean.
     Clean,
+    /// The queue has work that can be drained immediately.
     Dirty,
+    /// Queue node reclamation waits for the saved thread-progress value.
+    NeedThrProgress(u64),
 }
 
 /// `erts_break_requested` (sys.c): set by the signal dispatcher on SIGINT, handled by the
@@ -13366,13 +13738,17 @@ fn erts_schedule<T: Task>(
             // }`), OTP-29.1.1.
             thr_progress::scheduler_progress(managed_thread, &mut rq);
             erts_sched_wall_time_change(esdp, true);
-            if inner.ssi[id].aux_work.load(Ordering::Acquire) != 0 {
+            let aux_work = inner.ssi[id].aux_work.load(Ordering::Acquire);
+            if aux_work != 0 {
                 rq.unlock();
-                local.set_msacc_state(MsaccState::Aux);
-                // erl_process.c:9865 discards what is left: this pass goes on to run work.
-                let _ =
-                    inner.handle_aux_work(Some(esdp), &esdp.aux_work_data, managed_thread, false);
-                local.set_msacc_state(MsaccState::Other);
+                // erl_process.c:9864 discards the result before selecting runnable work.
+                let _ = inner.handle_aux_work(
+                    Some(esdp),
+                    &esdp.aux_work_data,
+                    managed_thread,
+                    aux_work,
+                    false,
+                );
                 rq.lock();
             }
             // erl_process.c:9871 (`flags = ERTS_RUNQ_FLGS_GET_NOB(rq)`) and :9881
@@ -13469,9 +13845,10 @@ fn erts_schedule<T: Task>(
                                 Some(esdp),
                                 &esdp.aux_work_data,
                                 managed_thread,
+                                aux_work,
                                 true,
                             );
-                            // erl_process.c:3511-3513 (`if (aux_work && erts_thr_progress_update(tpd))
+                            // erl_process.c:3517-3518 (`if (aux_work && erts_thr_progress_update(tpd))
                             // erts_thr_progress_leader_update(tpd)`).
                             if aux_work != 0 {
                                 thr_progress::scheduler_progress(managed_thread, &mut rq);
@@ -13714,9 +14091,13 @@ fn suspend_scheduler<T: Task>(
         let mut aux_work = ssi.aux_work.load(Ordering::Acquire);
         let evacuate = id != 0 && inner.run_queues[id].has_runnable_work();
         if aux_work != 0 {
-            local.set_msacc_state(MsaccState::Aux);
-            aux_work = inner.handle_aux_work(Some(esdp), &esdp.aux_work_data, managed_thread, true);
-            local.set_msacc_state(MsaccState::Other);
+            aux_work = inner.handle_aux_work(
+                Some(esdp),
+                &esdp.aux_work_data,
+                managed_thread,
+                aux_work,
+                true,
+            );
             // Port of erts/emulator/beam/erl_process.c:8016-8017 (suspend_scheduler: `if
             // (aux_work && erts_thr_progress_update(tpd)) erts_thr_progress_leader_update(tpd)`),
             // OTP-29.1.1.
@@ -14036,6 +14417,10 @@ fn aux_thread_loop<T: Task>(inner: Arc<Inner<T>>) -> ! {
     *AUX_THREAD_SSI.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&inner.aux_ssi);
     let aux_work_data = ErtsAuxWorkData::new(0);
     let managed = thr_progress::register_managed_thread(&inner.progress, 0, inner.aux_ssi.clone());
+    inner.aux_thread_awd.store(
+        std::ptr::from_ref(&aux_work_data).cast_mut(),
+        Ordering::Release,
+    );
 
     // Port of erl_process.c:3232 (aux_thread: sched_prep_spin_wait before the loop and at
     // the end of each turn).
@@ -14044,10 +14429,8 @@ fn aux_thread_loop<T: Task>(inner: Arc<Inner<T>>) -> ! {
         // Port of erl_process.c:3239 (aux_thread: handle_aux_work when ssi->aux_work is
         // set, including ERTS_SSI_AUX_WORK_MISC re-armed by misc_aux_work_clean DIRTY).
         let mut aux_work = inner.aux_ssi.aux_work.load(Ordering::Acquire);
-        if aux_work != 0 || misc_aux_work::with_queues(|queues| !queues.is_empty(0)) {
-            crate::msacc::erts_msacc_set_state(MsaccState::Aux);
-            aux_work = inner.handle_aux_work(None, &aux_work_data, &managed, true);
-            crate::msacc::erts_msacc_set_state(MsaccState::Other);
+        if aux_work != 0 {
+            aux_work = inner.handle_aux_work(None, &aux_work_data, &managed, aux_work, true);
             if aux_work != 0 {
                 thr_progress::scheduler_progress(&managed, &mut ());
             }
@@ -14055,7 +14438,7 @@ fn aux_thread_loop<T: Task>(inner: Arc<Inner<T>>) -> ! {
         if inner.stopped.load(Ordering::Acquire) {
             stop_suspended_aux_thread(&inner);
         }
-        // erl_process.c:3242 (`if (!aux_work)` sleep): otherwise prep_spin_wait and go round.
+        // erl_process.c:3249,3298: sleep only with no runnable aux work, then re-arm either way.
         if aux_work != 0 {
             ssi::sched_prep_spin_wait(ssi);
             continue;

@@ -345,7 +345,6 @@ pub(crate) extern "C" fn code_get_coverage_2(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let args = crate::bif_table::bif_args::<2>(reg);
     ret(c_p, i, get_coverage(process, &args))
 }

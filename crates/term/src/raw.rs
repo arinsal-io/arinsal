@@ -9,8 +9,9 @@
 use crate::{
     ARITY, BIN_REF, HAllocReservation, HEAP_BITS, HeapAlloc, ProcessHeap, SUB_BITS, Term, TermError,
 };
+use std::cell::UnsafeCell;
 use std::marker::PhantomData;
-use std::mem::MaybeUninit;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::num::NonZeroUsize;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -309,102 +310,81 @@ pub fn bif_arg_binary_ref<'a>(term: Term) -> Option<crate::BinaryRef<'a>> {
     unsafe { term.binary_ref() }
 }
 
-/// Fixed-capacity stack storage for terms whose populated prefix is known at runtime.
+/// `union { Eterm elements[N]; struct {..} rhs_set; } u` of a list BIF context.
 ///
-/// The backing array has no capacity field and does not initialize unused slots.
-pub struct UninitTermArray<const N: usize> {
-    words: [MaybeUninit<Term>; N],
-    len: usize,
+/// The owner's stage says which member is live, as in C. Access goes through a shared
+/// reference because the context also holds a pointer into itself (`result_cdr`).
+///
+/// Contract of the element accessors: `index` (and `index + len`) is below `N`, the elements
+/// member is live and every element read was stored before. Contract of the set accessors: the
+/// set member is live and no other access to it is in progress.
+// Port of erts/emulator/beam/erl_bif_lists.c (ErtsSubtractContext.u), OTP-29.1.1.
+#[repr(transparent)]
+pub struct SubtractUnion<const N: usize, S>(UnsafeCell<SubtractUnionMembers<N, S>>);
+
+#[repr(C)]
+union SubtractUnionMembers<const N: usize, S> {
+    elements: [MaybeUninit<Term>; N],
+    rhs_set: ManuallyDrop<S>,
 }
 
-impl<const N: usize> UninitTermArray<N> {
-    /// Creates empty storage without initializing its term slots.
+impl<const N: usize, S> SubtractUnion<N, S> {
+    /// An uninitialized union.
     #[inline(always)]
     pub fn new() -> Self {
-        // SAFETY: an array of `MaybeUninit<Term>` is valid with every slot uninitialized.
-        let words = unsafe { MaybeUninit::<[MaybeUninit<Term>; N]>::uninit().assume_init() };
-        Self { words, len: 0 }
+        Self(UnsafeCell::new(SubtractUnionMembers {
+            elements: [const { MaybeUninit::uninit() }; N],
+        }))
     }
 
-    /// Fills `count` slots from a callback, checking the fixed bound once.
+    /// `u.elements[index]`.
     #[inline(always)]
-    pub fn fill_with(&mut self, count: usize, mut next: impl FnMut() -> Option<Term>) -> bool {
-        assert!(count <= N - self.len);
-        for _ in 0..count {
-            let Some(value) = next() else {
-                return false;
-            };
-            // SAFETY: the upfront count check bounds every slot written in this loop.
-            unsafe { self.words.get_unchecked_mut(self.len).write(value) };
-            self.len += 1;
-        }
-        true
+    pub fn element(&self, index: usize) -> Term {
+        debug_assert!(index < N);
+        // SAFETY: the type's contract: an in-bounds element stored before.
+        unsafe { self.0.get().cast::<Term>().add(index).read() }
     }
 
-    /// Appends one term when the fixed array has a free slot.
+    /// `u.elements[index] = term`.
     #[inline(always)]
-    pub fn push(&mut self, value: Term) -> bool {
-        if self.len == N {
-            return false;
-        }
-        // SAFETY: the capacity check above proves this slot is in the backing array.
-        unsafe { self.words.get_unchecked_mut(self.len).write(value) };
-        self.len += 1;
-        true
+    pub fn set_element(&self, index: usize, term: Term) {
+        debug_assert!(index < N);
+        // SAFETY: the type's contract: an in-bounds slot of the live elements member.
+        unsafe { self.0.get().cast::<Term>().add(index).write(term) }
     }
 
-    /// Returns a copied term from the populated prefix.
+    /// `sys_memmove(&u.elements[index], &u.elements[index + 1], len * sizeof(Eterm))`.
     #[inline(always)]
-    pub fn get(&self, index: usize) -> Term {
-        assert!(index < self.len);
-        // SAFETY: `push` initializes every slot below `len`, and `index < len`.
-        unsafe { self.words[index].assume_init_read() }
+    pub fn shift_elements_down(&self, index: usize, len: usize) {
+        debug_assert!(index + len < N);
+        let to = self.0.get().cast::<Term>().wrapping_add(index);
+        // SAFETY: the type's contract: both ranges are stored elements of the live member;
+        // `ptr::copy` permits overlap.
+        unsafe { std::ptr::copy(to.wrapping_add(1), to, len) }
     }
 
-    /// Replaces one initialized term in the populated prefix.
+    /// Make `rhs_set` the live member.
     #[inline(always)]
-    pub fn set(&mut self, index: usize, value: Term) {
-        assert!(index < self.len);
-        self.words[index].write(value);
+    pub fn enter_set(&self, set: S) {
+        // SAFETY: the owner leaves the elements member, which needs no drop.
+        unsafe { self.0.get().cast::<S>().write(set) }
     }
 
-    /// Number of terms in the initialized prefix.
+    /// Run `visit` on the live `rhs_set`.
     #[inline(always)]
-    pub fn len(&self) -> usize {
-        self.len
+    pub fn with_set<R>(&self, visit: impl FnOnce(&mut S) -> R) -> R {
+        // SAFETY: the type's contract: the set is live and this is the only access to it.
+        visit(unsafe { &mut *self.0.get().cast::<S>() })
     }
 
-    /// Whether the initialized prefix is empty.
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Returns the initialized prefix as a slice.
-    #[inline(always)]
-    pub fn as_slice(&self) -> &[Term] {
-        // SAFETY: `push` initializes every slot below `len`; the backing array is aligned
-        // for `Term` and remains borrowed for the returned slice lifetime.
-        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<Term>(), self.len) }
-    }
-
-    /// Removes one initialized entry while preserving the order of the remaining prefix.
-    #[inline(always)]
-    pub fn shift_down(&mut self, index: usize) {
-        assert!(index < self.len);
-        // SAFETY: both ranges are within the initialized prefix and `ptr::copy` permits overlap.
-        unsafe {
-            std::ptr::copy(
-                self.words.as_ptr().add(index + 1).cast::<Term>(),
-                self.words.as_mut_ptr().add(index).cast::<Term>(),
-                self.len - index - 1,
-            );
-        }
-        self.len -= 1;
+    /// Move the members out; the source must not use a live `rhs_set` again.
+    pub fn take(&self) -> Self {
+        // SAFETY: a bitwise move of the live member; the caller drops the source's claim on it.
+        unsafe { std::ptr::read(self) }
     }
 }
 
-impl<const N: usize> Default for UninitTermArray<N> {
+impl<const N: usize, S> Default for SubtractUnion<N, S> {
     fn default() -> Self {
         Self::new()
     }
@@ -759,16 +739,17 @@ impl TryFrom<Term> for Cons<'_> {
 }
 
 impl Cons<'_> {
-    /// The list cell after an `is_list` check; the assertion keeps this safe API valid for other
-    /// callers and is redundant inside the tag-conditioned loops in the list BIFs.
-    // Port of `list_val` in erts/emulator/beam/erl_term.h, OTP-29.1.1.
+    /// `is_list(term)` then `list_val(term)`, with erts' one-bit test: a term is never a header
+    /// word, so `is_not_list` is `x & (_TAG_PRIMARY_MASK - TAG_PRIMARY_LIST)`.
+    ///
+    /// Contract: `term` is an Erlang term, not a raw heap word that may be a header.
+    // Port of erts/emulator/beam/erl_term.h (is_not_list, list_val), OTP-29.1.1.
     #[inline(always)]
-    pub fn expect_list(term: Term) -> Self {
-        assert!(term.0 & 3 == 1, "list term required");
-        Self {
+    pub fn list_val(term: Term) -> Option<Self> {
+        (term.0 & 2 == 0).then_some(Self {
             word: term.0,
             heap: PhantomData,
-        }
+        })
     }
 
     /// The list term of this cell.
@@ -1903,26 +1884,51 @@ pub fn atom_literal_bytes(bin: Term, len: usize) -> &'static [u8] {
     bytes.unwrap_or(&[])
 }
 
-/// Inline `ERTS_PIN_BITSTRING` for the encoder's size walk.
-// Port of erts/emulator/beam/erl_bits.h (ERTS_PIN_BITSTRING) and
-// erts/emulator/beam/erl_bits.c (erts_pin_writable_binary), OTP-29.1.1.
+/// The window `ERTS_PIN_BITSTRING` extracts from a bitstring term.
+// Port of the output parameters of ERTS_PIN_BITSTRING in erts/emulator/beam/erl_bits.h,
+// OTP-29.1.1.
+#[derive(Clone, Copy)]
+pub struct PinnedBitstring {
+    /// `Base`: the address the bit offset counts from.
+    pub base: u64,
+    /// `Offset`: the first bit.
+    pub offset: usize,
+    /// `Size`: the number of bits.
+    pub size: usize,
+    /// `Ref != NULL`: the bytes belong to an off-heap binary.
+    pub off_heap: bool,
+}
+
+/// `ERTS_PIN_BITSTRING(Bin, RefFlags, Ref, Base, Offset, Size)` of a live bitstring: extracts
+/// the window and pins a writable binary in place.
+// Port of erts/emulator/beam/erl_bits.h (ERTS_PIN_BITSTRING), OTP-29.1.1.
 #[inline(always)]
-pub fn pin_writable_bitstring(term: Term) {
-    if !term
-        .header()
-        .is_some_and(|header| header & 63 == crate::SUB_BITS)
-    {
-        return;
-    }
-    // SAFETY: `term` is a live SUB_BITS; its original word keeps the BinRef and Binary alive.
-    unsafe {
-        let sub = term.raw_ptr().cast_mut();
-        let original = Term(*sub.add(4));
-        if original
-            .header()
-            .is_some_and(|header| header & 63 == crate::BIN_REF)
-        {
-            erts_pin_writable_binary(sub, original.raw_ptr().cast_mut());
+pub fn erts_pin_bitstring(term: Term) -> PinnedBitstring {
+    let header = read_tagged(term.0, -2);
+    if header & 63 == crate::SUB_BITS {
+        let original = Term(read_tagged(term.0, 32 - 2));
+        let off_heap = read_tagged(original.0, -2) & 63 == crate::BIN_REF;
+        if off_heap {
+            // SAFETY: `term` is a live SUB_BITS of the running encode, whose original word
+            // keeps the BinRef and its Binary alive.
+            unsafe {
+                erts_pin_writable_binary(term.raw_ptr().cast_mut(), original.raw_ptr().cast_mut());
+            }
+        }
+        let start = read_tagged(term.0, 16 - 2) as usize;
+        PinnedBitstring {
+            base: read_tagged(term.0, 8 - 2) & !3,
+            offset: start,
+            size: read_tagged(term.0, 24 - 2) as usize - start,
+            off_heap,
+        }
+    } else {
+        debug_assert_eq!(header & 63, crate::HEAP_BITS);
+        PinnedBitstring {
+            base: term.0 + (16 - 2),
+            offset: 0,
+            size: read_tagged(term.0, 8 - 2) as usize,
+            off_heap: false,
         }
     }
 }

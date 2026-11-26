@@ -16,7 +16,7 @@ use arinsal_term::{
     Atom, ProcessHeap, SharedCopyCache, Term, TermBuilder, copy_struct_litopt, copy_term,
     copy_term_preserving_sharing_with_cache, global_atoms, size_object,
 };
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod executor;

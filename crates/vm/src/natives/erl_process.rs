@@ -740,7 +740,6 @@ pub(crate) extern "C" fn resume_process_1(c_p: *mut ProcessHeader, reg: *mut u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [target] = crate::bif_table::bif_args::<1>(reg);
     bif_ret(c_p, i, resume_process(process, target))
 }
@@ -767,7 +766,6 @@ pub(crate) extern "C" fn erts_internal_is_process_executing_dirty_1(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [pid] = crate::bif_table::bif_args::<1>(reg);
     bif_ret(c_p, i, is_process_executing_dirty(process, pid))
 }
@@ -795,7 +793,6 @@ pub(crate) extern "C" fn erts_internal_no_aux_work_threads_0(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     // Port of erts/emulator/beam/erl_process.c:9234-9236: `BIF_RET(make_small(erts_no_aux_work_threads))`.
     let n = u64::from(arinsal_sched::erts_no_aux_work_threads());
     bif_ret(c_p, i, crate::natives::sys::non_neg(process, n))
@@ -811,7 +808,6 @@ pub(crate) extern "C" fn erts_internal_request_system_task_3(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [target, priority, operation] = crate::bif_table::bif_args::<3>(reg);
     let args = [target, priority, operation];
     let result = with_sched(process, reg, |_, process, ctx| {
@@ -830,7 +826,6 @@ pub(crate) extern "C" fn erts_internal_request_system_task_4(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [requester, target, priority, operation] = crate::bif_table::bif_args::<4>(reg);
     let args = [requester, target, priority, operation];
     let result = with_sched(process, reg, |_, process, ctx| {

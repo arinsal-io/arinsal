@@ -1,6 +1,10 @@
 //! A collection that erts_schedule delays to a dirty scheduler at schedule-in sends the process
 //! out at once: it runs no instruction on the normal scheduler. Compared with erts through the
-//! scheduling, receive and GC trace (the dirty collection's reductions are time-based).
+//! scheduling, receive and GC trace up to the schedule-out that ends the dirty collection.
+//!
+//! The slices after that point are only checked to alternate `in`/`out`: their count follows wall
+//! time in erts too: `erl` 29.1.1 itself reports one partial slice more in about a quarter of
+//! the runs (more often under load), so the count is not an invariant.
 //!
 //! The `in` event precedes the collection: erts_schedule calls `trace_schedule_in` (line 10292)
 //! before the GC block, so a delayed collection yields `in`, then `out`, and no instruction runs
@@ -45,8 +49,25 @@ case_(N) ->
         erlang:trace(P, false, ['receive', garbage_collection, running]),
         Events = flush([]),
         P ! stop,
-        {N, Len, MLen, R1 > R0, Events}
+        {N, Len, MLen, R1 > R0, until_dirty_gc_out(Events, [])}
     end.
+
+%% The events up to the schedule-out after the last GC event; the rest must be in/out slices.
+until_dirty_gc_out([out | Rest], Acc) ->
+    case lists:any(fun is_gc/1, Rest) of
+        true -> until_dirty_gc_out(Rest, [out | Acc]);
+        false -> lists:reverse([out | Acc], [{slices, slices(Rest)}])
+    end;
+until_dirty_gc_out([E | Rest], Acc) ->
+    until_dirty_gc_out(Rest, [E | Acc]);
+until_dirty_gc_out([], Acc) ->
+    lists:reverse(Acc, [no_out]).
+
+is_gc(E) -> E =/= in andalso E =/= out andalso E =/= 'receive'.
+
+slices([in, out | Rest]) -> slices(Rest);
+slices([]) -> alternate;
+slices(Other) -> Other.
 
 spin(0) -> ok;
 spin(N) -> spin(N - 1).

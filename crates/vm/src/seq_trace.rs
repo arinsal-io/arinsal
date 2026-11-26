@@ -245,9 +245,7 @@ fn token_term(process: &mut Process, token: Option<&Token>) -> Result<Term, VmEr
     let Some(token) = token else {
         return Ok(Term::NIL);
     };
-    token
-        .build_on(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-        .map_err(|e| VmError::Unsupported(format!("seq token: {e:?}")))
+    Ok(token.build_on(&mut arinsal_term::ProcessHeapHandle(&mut process.heap)))
 }
 
 impl Token {
@@ -325,10 +323,9 @@ impl Token {
     }
 
     /// The five-tuple built on `heap`.
-    pub(crate) fn build_on<H: arinsal_term::HeapAlloc>(
-        &self,
-        heap: &mut H,
-    ) -> Result<Term, arinsal_term::TermError> {
+    // Port of erts/emulator/beam/erl_message.c (`erts_send_message`, copying `SEQ_TRACE_TOKEN`),
+    // OTP-29.1.1.
+    pub(crate) fn build_on<H: arinsal_term::HeapAlloc>(&self, heap: &mut H) -> Term {
         let fields = [
             OwnedTerm::Int(self.flags as i64),
             self.label.clone(),
@@ -338,9 +335,11 @@ impl Token {
         ];
         let mut values = Vec::with_capacity(fields.len());
         for field in &fields {
-            values.push(from_owned(field, heap)?);
+            values.push(from_owned(field, heap).expect("a live seq-trace token is representable"));
         }
-        TermBuilder::new(heap).tuple(&values)
+        TermBuilder::new(heap)
+            .tuple(&values)
+            .expect("a five-element seq-trace token fits its HAlloc heap")
     }
 
     /// Words the token takes on a heap: `size_object` of the five-tuple a send copies along
@@ -348,8 +347,7 @@ impl Token {
     // Port of erts/emulator/beam/erl_message.c (erts_send_message, seq_trace_size), OTP-29.1.1.
     pub(crate) fn heap_words(&self) -> usize {
         let mut scratch = arinsal_term::VecHeap::new();
-        self.build_on(&mut scratch)
-            .map_or(0, arinsal_term::size_object)
+        arinsal_term::size_object(self.build_on(&mut scratch))
     }
 }
 
@@ -763,10 +761,9 @@ impl Local {
             // new token is a tuple built on the process heap.
             if let Some(token) = process.seq_trace_token.as_deref()
                 && !process.seq_token_root.is_pointer()
-                && let Ok(root) =
-                    token.build_on(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
             {
-                process.seq_token_root = root;
+                process.seq_token_root =
+                    token.build_on(&mut arinsal_term::ProcessHeapHandle(&mut process.heap));
             }
         }
     }

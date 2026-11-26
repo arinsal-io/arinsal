@@ -163,6 +163,9 @@ pub(crate) fn erl_init(
         .map_err(|_| VmError::Unsupported("erl_init: runtime set twice".into()))?;
     // erts_init_scheduling: run queues and scheduler data; the threads start in erl_start.
     runtime.erts_init_scheduling(workers.max(1))?;
+    // Port of erts/emulator/beam/erl_init.c:306 (erts_init_async, after erts_init_scheduling),
+    // OTP-29.1.1: async ready queues snapshot the initialized thread-progress value.
+    arinsal_drv::erts_init_async(workers.max(1));
     // Port of erl_init.c (erl_start -> erl_init -> erts_init_trace), OTP-29.1.1.
     crate::erl_trace::init_sys_msg_dispatcher(runtime)?;
     // Must be after erts_init_scheduling (erl_init.c:275).

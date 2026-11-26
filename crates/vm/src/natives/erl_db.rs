@@ -295,7 +295,6 @@ pub(crate) extern "C" fn ets_insert_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let group = scheduler_reader_group(process);
     if x[1].is_magic_ref() || ets::is_list_insert(x[1]) {
@@ -317,7 +316,6 @@ pub(crate) extern "C" fn ets_insert_new_2(c_p: *mut ProcessHeader, reg: *mut u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let group = scheduler_reader_group(process);
     if x[1].is_magic_ref() || ets::is_list_insert(x[1]) {
@@ -339,7 +337,6 @@ pub(crate) extern "C" fn ets_lookup_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let group = scheduler_reader_group(process);
     let result = ets::ets_lookup_2(process, x[0], x[1], group);
@@ -377,7 +374,6 @@ macro_rules! ets_bif {
             let Some(process) = crate::native_hooks::process_from_header(c_p) else {
                 return 0;
             };
-            process.heap.note_bif_entry();
             let x = bif_args::<$arity>(reg);
             let result = ets_body(process, ets::EtsBif::$kind, &x);
             finish(
@@ -408,7 +404,6 @@ pub(crate) extern "C" fn ets_member_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let group = scheduler_reader_group(process);
     let result = ets::ets_member_2(process, x[0], x[1], group);
@@ -431,7 +426,6 @@ pub(crate) extern "C" fn ets_lookup_element_3(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<3>(reg);
     let group = scheduler_reader_group(process);
     let result = ets::ets_lookup_element_3(process, x[0], x[1], x[2], group);
@@ -454,7 +448,6 @@ pub(crate) extern "C" fn ets_lookup_element_4(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<4>(reg);
     let group = scheduler_reader_group(process);
     let result = ets::ets_lookup_element_4(process, x[0], x[1], x[2], x[3], group);
@@ -501,7 +494,6 @@ pub(crate) extern "C" fn ets_lookup_binary_info_2(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let result = (|| {
         ets::help_busy_table(process, x[0], false)?;
@@ -545,7 +537,6 @@ pub(crate) extern "C" fn ets_raw_first_1(c_p: *mut ProcessHeader, reg: *mut u64,
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<1>(reg);
     let result = (|| {
         ets::help_busy_table(process, x[0], false)?;
@@ -587,7 +578,6 @@ pub(crate) extern "C" fn ets_raw_next_2(c_p: *mut ProcessHeader, reg: *mut u64, 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let result = (|| {
         ets::help_busy_table(process, x[0], false)?;
@@ -629,7 +619,6 @@ pub(crate) extern "C" fn ets_whereis_1(c_p: *mut ProcessHeader, reg: *mut u64, i
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<1>(reg);
     let result = (|| {
         let Some(name) = x[0].as_atom() else {
@@ -660,7 +649,6 @@ pub(crate) extern "C" fn ets_slot_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let result = (|| {
         ets::help_busy_table(process, x[0], false)?;
@@ -698,7 +686,6 @@ pub(crate) extern "C" fn ets_first_1(c_p: *mut ProcessHeader, reg: *mut u64, i: 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<1>(reg);
     let result = (|| {
         ets::help_busy_table(process, x[0], false)?;
@@ -734,7 +721,6 @@ pub(crate) extern "C" fn ets_last_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<1>(reg);
     let result = (|| {
         ets::help_busy_table(process, x[0], false)?;
@@ -770,7 +756,6 @@ pub(crate) extern "C" fn ets_next_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let result = (|| {
         ets::help_busy_table(process, x[0], false)?;
@@ -807,7 +792,6 @@ pub(crate) extern "C" fn ets_prev_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let result = (|| {
         ets::help_busy_table(process, x[0], false)?;
@@ -844,7 +828,6 @@ pub(crate) extern "C" fn ets_rename_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let result = (|| {
         ets::help_busy_table(process, x[0], false)?;
@@ -887,7 +870,6 @@ pub(crate) extern "C" fn ets_info_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<1>(reg);
     let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
         arinsal_sched::RunCtx::with_current(esdp, |ctx| {
@@ -935,7 +917,6 @@ pub(crate) extern "C" fn ets_info_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     if x[1] == Term::atom(atoms::BINARY) {
         return finish(
@@ -997,7 +978,6 @@ pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, i
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let result = (|| {
         ets::help_busy_table(process, x[0], false)?;
@@ -1107,7 +1087,6 @@ pub(crate) extern "C" fn ets_take_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let group = scheduler_reader_group(process);
     let result = ets::ets_take_2(process, x[0], x[1], group);
@@ -1126,7 +1105,6 @@ pub(crate) extern "C" fn ets_first_lookup_1(c_p: *mut ProcessHeader, reg: *mut u
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<1>(reg);
     let result = (|| {
         ets::help_busy_table(process, x[0], false)?;
@@ -1163,7 +1141,6 @@ pub(crate) extern "C" fn ets_last_lookup_1(c_p: *mut ProcessHeader, reg: *mut u6
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<1>(reg);
     let result = (|| {
         ets::help_busy_table(process, x[0], false)?;
@@ -1200,7 +1177,6 @@ pub(crate) extern "C" fn ets_next_lookup_2(c_p: *mut ProcessHeader, reg: *mut u6
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let result = (|| {
         ets::help_busy_table(process, x[0], false)?;
@@ -1240,7 +1216,6 @@ pub(crate) extern "C" fn ets_prev_lookup_2(c_p: *mut ProcessHeader, reg: *mut u6
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let result = (|| {
         ets::help_busy_table(process, x[0], false)?;
@@ -1284,7 +1259,6 @@ pub(crate) extern "C" fn ets_safe_fixtable_2(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let result = (|| {
         ets::help_busy_table(process, x[0], false)?;
@@ -1351,7 +1325,6 @@ pub(crate) extern "C" fn ets_delete_object_2(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let x = bif_args::<2>(reg);
     let result = (|| {
         ets::help_busy_table(process, x[0], false)?;
@@ -1409,7 +1382,6 @@ pub(crate) extern "C" fn ets_select_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let args = bif_args::<2>(reg);
     let result = ets::ets_select2(process, &args);
     finish(
@@ -1568,7 +1540,6 @@ pub(crate) extern "C" fn ets_delete_trap_1(c_p: *mut ProcessHeader, reg: *mut u6
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [state] = bif_args::<1>(reg);
     let initial = process.heap.abi.fcalls.max(0) as isize;
     let mut reds = initial;
@@ -1637,7 +1608,6 @@ pub(crate) extern "C" fn ets_reverse_3(c_p: *mut ProcessHeader, reg: *mut u64, i
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [a1, a2, a3] = bif_args::<3>(reg);
     let mut heap = ProcessHeapHandle(&mut process.heap);
     if a1 == Term::NIL {

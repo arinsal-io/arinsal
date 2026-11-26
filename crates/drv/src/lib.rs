@@ -37,7 +37,7 @@ pub fn flush_async_exit() {
 }
 mod mem;
 mod queue;
-mod termspec;
+pub mod termspec;
 mod threads;
 
 /// Initialize OTP's Darwin main-thread callback pipes before starting the VM worker.
@@ -108,8 +108,10 @@ const DRIVER_CALL_KEEP_BUFFER: c_uint = layout::DRIVER_CALL_KEEP_BUFFER as c_uin
 /// `ERL_ONHEAP_BINARY_LIMIT` (erl_bits.h): binaries above it are reference counted.
 pub const ERL_ONHEAP_BINARY_LIMIT: usize = 64;
 // Port of erts/emulator/beam/io.c:106-107, OTP-29.1.1.
-const ERL_SMALL_IO_BIN_LIMIT: usize = 4 * ERL_ONHEAP_BINARY_LIMIT;
-const SMALL_WRITE_VEC: usize = 16;
+/// `ERL_SMALL_IO_BIN_LIMIT` (io.c): binaries below it are packed into the copy binary.
+pub const ERL_SMALL_IO_BIN_LIMIT: usize = 4 * ERL_ONHEAP_BINARY_LIMIT;
+/// `SMALL_WRITE_VEC` (io.c): vectors this long or longer are packed.
+pub const SMALL_WRITE_VEC: usize = 16;
 // Port of erts/emulator/beam/erl_vm.h:53 (CONTEXT_REDS) and erl_port.h:362-366
 // (ERTS_PORT_REDS_*), OTP-29.1.1.
 const CONTEXT_REDS: i32 = 4000;
@@ -205,6 +207,26 @@ pub struct ErlIOVec {
     pub iov: *mut SysIOVec,
     /// Binary owning each segment.
     pub binv: *mut *mut ErlDrvBinary,
+}
+
+/// One element of a vector the driver outputs: `binv[i]` and `iov[i]` of io.c
+/// deliver_vec_message.
+pub struct VecPart<'a> {
+    binv: *mut ErlDrvBinary,
+    /// `iov[i]`: the bytes, inside the binary when it has one.
+    pub bytes: &'a [u8],
+}
+
+impl<'a> VecPart<'a> {
+    pub(crate) fn new(binv: *mut ErlDrvBinary, bytes: &'a [u8]) -> Self {
+        Self { binv, bytes }
+    }
+
+    /// `ErlDrvBinary2Binary(binv[i])`, `None` for a NULL entry. Only the refc arm of
+    /// deliver_vec_message reads it.
+    pub fn binary(&self) -> Option<arinsal_alloc::raw::BinaryView<'a>> {
+        (!self.binv.is_null()).then(|| binary::view(self.binv))
+    }
 }
 
 const _: () = assert!(size_of::<SysIOVec>() == layout::SIZE_SysIOVec);
@@ -546,6 +568,16 @@ impl RefcSegment {
             .payload(self.offset, self.len)
             .unwrap_or_default()
     }
+
+    /// `Binary2ErlDrvBinary` of the owner, the `binv` entry of this segment.
+    fn driver_binary(&self) -> *mut ErlDrvBinary {
+        self.owner
+            .header_ptr()
+            .cast::<u8>()
+            .wrapping_add(arinsal_alloc::raw::DRIVER_BINARY_OFFSET)
+            .cast_mut()
+            .cast()
+    }
 }
 
 /// One element of a command vector: bytes copied out of the iolist, or a binary kept by
@@ -619,19 +651,22 @@ pub trait PortHost: Send + Sync {
     /// `erts_ddll_dereference_driver`.
     fn ddll_dereference(&self, port: &DriverPort);
     /// Port of io.c:3496 (deliver_vec_message): `{Port, {data, Data}}` where `Data`
-    /// is `header` followed by the segments (one binary each with `binary`, else all
-    /// bytes as one flat list; a single binary segment is not wrapped in a list).
-    fn deliver_vec(&self, port: &DriverPort, header: &[u8], segments: &[Vec<u8>], binary: bool);
-    /// Port of io.c:5658 (driver_deliver_term end): queue `{Port, Term}`-less
-    /// `term` as a message from the port to process `to` (process-table data) or
-    /// the connected process. `false` when the receiver does not exist.
+    /// is `header` followed by the parts (one binary each with `binary`, else all
+    /// bytes as one flat list; a single binary part is not wrapped in a list). A part over
+    /// `ERL_ONHEAP_BINARY_LIMIT` references its [`VecPart::binary`] (`driver_binary_inc_refc`;
+    /// the driver frees its own reference) or is copied into a new Binary when it has none.
+    fn deliver_vec(&self, port: &DriverPort, header: &[u8], parts: &[VecPart<'_>], binary: bool);
+    /// Port of io.c:5658 (driver_deliver_term): build the term of the specification `spec`
+    /// (words read with [`termspec`]) and queue it as a message from the port to `to` (a
+    /// pid word) or the connected process. `-1` for an invalid specification, `0` when the
+    /// receiver does not exist, `1` when delivered.
     fn deliver_term(
         &self,
         port: &DriverPort,
-        to: Option<u64>,
-        term: &arinsal_etf::OwnedTerm,
+        to: Option<usize>,
+        spec: &[usize],
         trace: bool,
-    ) -> bool;
+    ) -> c_int;
     /// Start a port timer on the scheduler timer wheel (`erts_set_port_timer`): the retained
     /// port header and `epoch` identify the receiver. The result is the `ErtsTimer *` word of
     /// `prt->common.timer`, holding a reference that goes either to the expiry that wins the
@@ -1156,7 +1191,12 @@ impl DriverPort {
             }
             native.output(self, &buf);
         } else if let Some(outputv) = self.driver.callbacks.outputv {
-            self.call_outputv(outputv, pieces);
+            let mut data = Vec::new();
+            for piece in pieces {
+                let (IoPiece::Copied(bytes) | IoPiece::Refc(bytes)) = piece;
+                data.extend_from_slice(bytes);
+            }
+            self.call_outputv(outputv, &[CommandPiece::Bytes(data)]);
         } else if let Some(output) = self.driver.callbacks.output {
             let mut buf = Vec::new();
             for piece in pieces {
@@ -1203,6 +1243,8 @@ impl DriverPort {
         self.set_caller(caller);
         if let Some(native) = &self.driver.native {
             native.outputv_owned(self, pieces);
+        } else if let Some(outputv) = self.driver.callbacks.outputv {
+            self.call_outputv(outputv, &pieces);
         } else {
             let mut data = Vec::new();
             for piece in &pieces {
@@ -1214,60 +1256,78 @@ impl DriverPort {
         true
     }
 
-    /// Return the `outputv` segments represented by this output, when the driver uses `outputv`.
+    /// The `outputv` segments of this command vector, for the `receive` trace.
     ///
     /// Port of erts/emulator/beam/io.c:1380 and erl_trace.c:2172, OTP-29.1.1.
-    pub fn outputv_trace_segments(&self, pieces: &[IoPiece<'_>]) -> Option<Vec<Vec<u8>>> {
+    pub fn outputv_trace_segments(&self, pieces: &[CommandPiece]) -> Option<Vec<Vec<u8>>> {
         self.driver.callbacks.outputv?;
         Some(
-            vec_segments(pieces)
-                .into_iter()
-                .map(|segment| segment.bytes)
+            pieces
+                .iter()
+                .map(CommandPiece::bytes)
+                .filter(|bytes| !bytes.is_empty())
+                .map(<[u8]>::to_vec)
                 .collect(),
         )
     }
 
-    fn call_outputv(&self, outputv: OutputvFn, pieces: &[IoPiece<'_>]) {
-        let segments = vec_segments(pieces);
-        let csize: usize = segments
+    /// Port of erts/emulator/beam/io.c:1354 (call_driver_outputv) with the `ErlIOVec` that
+    /// io.c:1778-1830 (erts_port_output, erts_ioq_iodata_to_vec) builds: element 0 is the
+    /// driver's header slot, copied bytes share one driver binary (`cbin`) and every
+    /// referenced binary's `binv` entry is `Binary2ErlDrvBinary` of its own Binary. The
+    /// segments hold their Binary for the call; the driver keeps one past it only through
+    /// `driver_binary_inc_refc`.
+    fn call_outputv(&self, outputv: OutputvFn, pieces: &[CommandPiece]) {
+        let csize: usize = pieces
             .iter()
-            .filter(|s| !s.own)
-            .map(|s| s.bytes.len())
+            .map(|piece| match piece {
+                CommandPiece::Bytes(bytes) => bytes.len(),
+                CommandPiece::Refc(_) => 0,
+            })
             .sum();
-        let total: usize = segments.iter().map(|s| s.bytes.len()).sum();
+        let total: usize = pieces.iter().map(|piece| piece.bytes().len()).sum();
         let cbin = if csize > 0 {
-            binary::alloc_binary(csize)
+            let cbin = binary::alloc_binary(csize);
+            if cbin.is_null() {
+                arinsal_alloc::typed::erts_alloc_enomem(
+                    arinsal_alloc::typed::ErtsAlcType::DRV_BINARY,
+                    csize,
+                );
+            }
+            cbin
         } else {
             std::ptr::null_mut()
         };
-        let mut iov = vec![SysIOVec {
-            iov_base: std::ptr::null_mut(),
-            iov_len: 0,
-        }];
-        let mut binv: Vec<*mut ErlDrvBinary> = vec![std::ptr::null_mut()];
-        let mut owned = Vec::new();
+        let mut iov: smallvec::SmallVec<[SysIOVec; SMALL_WRITE_VEC]> =
+            smallvec::smallvec![SysIOVec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            }];
+        let mut binv: smallvec::SmallVec<[*mut ErlDrvBinary; SMALL_WRITE_VEC]> =
+            smallvec::smallvec![std::ptr::null_mut()];
         let mut offset = 0;
-        for segment in &segments {
-            if segment.own {
-                let bin = binary::from_bytes(&segment.bytes);
-                owned.push(bin);
-                iov.push(SysIOVec {
-                    iov_base: binary::bytes_ptr(bin).cast(),
-                    iov_len: segment.bytes.len(),
-                });
-                binv.push(bin);
-            } else {
-                let base = binary::bytes_ptr(cbin).wrapping_add(offset);
-                // SAFETY: cbin holds csize bytes and the copied segments sum to csize.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(segment.bytes.as_ptr(), base, segment.bytes.len())
-                };
-                offset += segment.bytes.len();
-                iov.push(SysIOVec {
-                    iov_base: base.cast(),
-                    iov_len: segment.bytes.len(),
-                });
-                binv.push(cbin);
+        for piece in pieces {
+            match piece {
+                CommandPiece::Bytes(bytes) if bytes.is_empty() => {}
+                CommandPiece::Bytes(bytes) => {
+                    let base = binary::bytes_ptr(cbin).wrapping_add(offset);
+                    // SAFETY: cbin holds csize bytes and the copied pieces sum to csize.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base, bytes.len()) };
+                    offset += bytes.len();
+                    iov.push(SysIOVec {
+                        iov_base: base.cast(),
+                        iov_len: bytes.len(),
+                    });
+                    binv.push(cbin);
+                }
+                CommandPiece::Refc(segment) => {
+                    let bytes = segment.bytes();
+                    iov.push(SysIOVec {
+                        iov_base: bytes.as_ptr().cast_mut().cast(),
+                        iov_len: bytes.len(),
+                    });
+                    binv.push(segment.driver_binary());
+                }
             }
         }
         let mut ev = ErlIOVec {
@@ -1276,13 +1336,9 @@ impl DriverPort {
             iov: iov.as_mut_ptr(),
             binv: binv.as_mut_ptr(),
         };
-        // SAFETY: the vectors and binaries outlive the call; drivers keep binaries
-        // past it only through driver_binary_inc_refc.
+        // SAFETY: the vectors, cbin and the segments' Binaries outlive the call.
         unsafe { outputv(self.data(), &mut ev) };
         binary::free_binary(cbin);
-        for bin in owned {
-            binary::free_binary(bin);
-        }
     }
 
     /// Port of io.c:4018 (call_driver_control) and io.c:4268 (erts_port_control).
@@ -1520,66 +1576,6 @@ impl DriverPort {
         }
         0
     }
-}
-
-/// One `outputv` segment before it is laid out.
-struct Segment {
-    bytes: Vec<u8>,
-    /// Its own binary (a reference-counted binary) rather than the common one.
-    own: bool,
-}
-
-/// Port of erts/emulator/beam/erl_io_queue.c:441 (erts_ioq_iolist_to_vec) with the
-/// packing decision of io.c:1790 (erts_port_output, SMALL_WRITE_VEC), OTP-29.1.1.
-fn vec_segments(pieces: &[IoPiece<'_>]) -> Vec<Segment> {
-    // Port of erl_io_queue.c:568 (io_list_vec_count): unpacked segment count.
-    let mut vsize = 0;
-    let mut in_clist = false;
-    for piece in pieces {
-        match piece {
-            IoPiece::Refc(_) => {
-                vsize += 1;
-                in_clist = false;
-            }
-            IoPiece::Copied(_) => {
-                if !in_clist {
-                    in_clist = true;
-                    vsize += 1;
-                }
-            }
-        }
-    }
-    let blimit = if vsize < SMALL_WRITE_VEC {
-        0
-    } else {
-        ERL_SMALL_IO_BIN_LIMIT
-    };
-    let mut out = Vec::new();
-    let mut run = Vec::new();
-    for piece in pieces {
-        match *piece {
-            IoPiece::Refc(bytes) if bytes.len() >= blimit => {
-                if !run.is_empty() {
-                    out.push(Segment {
-                        bytes: std::mem::take(&mut run),
-                        own: false,
-                    });
-                }
-                out.push(Segment {
-                    bytes: bytes.to_vec(),
-                    own: true,
-                });
-            }
-            IoPiece::Copied(bytes) | IoPiece::Refc(bytes) => run.extend_from_slice(bytes),
-        }
-    }
-    if !run.is_empty() {
-        out.push(Segment {
-            bytes: run,
-            own: false,
-        });
-    }
-    out
 }
 
 /// `erl_errno_id` names for this platform (erts/emulator/beam/erl_errno_str.c:1229).

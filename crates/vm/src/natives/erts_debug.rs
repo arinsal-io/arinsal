@@ -1119,7 +1119,6 @@ pub(crate) extern "C" fn flat_size_1(c_p: *mut ProcessHeader, reg: *mut u64, _i:
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    process.heap.note_bif_entry();
     let [term] = crate::bif_table::bif_args::<1>(reg);
     crate::native_hooks::raw(
         TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
@@ -2200,75 +2199,6 @@ pub(crate) fn internal_state_get(
     }
 }
 
-/// The waiter of `erts_debug:set_internal_state(wait, _)`: the process `erts_suspend`ed in
-/// erts_debug_wait_completed, taken once by the scheduler that finishes the last round
-/// (`erts_resume(vproc, 0); erts_proc_dec_refc(vproc)`).
-type DebugWaiter =
-    std::sync::Arc<std::sync::Mutex<Option<arinsal_sched::SuspendedProcess<Process>>>>;
-
-/// One scheduler-wide round of `erts_debug:set_internal_state(wait, _)`.
-///
-/// Port of erts/emulator/beam/erl_process.c:2372-2530 (init_thr_debug_wait_completed,
-/// later_thr_debug_wait_completed, setup_thr_debug_wait_completed, thr_debug_wait_completed),
-/// OTP-29.1.1. erts flushes later-ops on every scheduler, waits for thread progress, sets up
-/// the wait flags on every scheduler and finally lets each scheduler run the flagged work (which
-/// drains its delayed deallocations and canceled timers first); the last scheduler resumes the
-/// waiter. For `deallocations` every scheduler drains the delayed frees of its own allocator
-/// instance in each round, and the waiter drains the instances no scheduler owns. Each phase needs every scheduler to reach its aux-work point, so a phase is one round.
-fn debug_wait_round(
-    owner: &'static crate::process::Runtime,
-    schedulers: usize,
-    waiter: DebugWaiter,
-    rounds_left: u32,
-    drain_owned: bool,
-    request: &mut dyn FnMut(Box<dyn Fn(usize) + Send + Sync>),
-) {
-    let remaining = std::sync::atomic::AtomicUsize::new(schedulers);
-    let retry = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    request(Box::new(move |worker| {
-        if drain_owned {
-            let status = arinsal_alloc::typed::flush_owned_deallocations(worker + 1);
-            if status.more_work || status.need_thr_progress {
-                retry.store(true, Ordering::Release);
-            }
-        }
-        if remaining.fetch_sub(1, Ordering::AcqRel) != 1 {
-            return;
-        }
-        let Ok(scheduler) = owner.scheduler() else {
-            return;
-        };
-        if drain_owned && retry.load(Ordering::Acquire) {
-            debug_wait_round(
-                owner,
-                schedulers,
-                waiter.clone(),
-                rounds_left,
-                drain_owned,
-                &mut |work| scheduler.erts_schedule_multi_misc_aux_work(work),
-            );
-            return;
-        }
-        if rounds_left > 1 {
-            debug_wait_round(
-                owner,
-                schedulers,
-                waiter.clone(),
-                rounds_left - 1,
-                drain_owned,
-                &mut |work| scheduler.erts_schedule_multi_misc_aux_work(work),
-            );
-            return;
-        }
-        // thr_debug_wait_completed: the count reached zero; the busy mark is released and the
-        // waiter resumed.
-        owner.debug_wait_active.store(false, Ordering::Release);
-        if let Some(suspended) = waiter.lock().unwrap().take() {
-            suspended.erts_resume();
-        }
-    }));
-}
-
 /// Port of erts/emulator/beam/erl_bif_info.c:5036-5500, OTP-29.1.1.
 pub(crate) fn internal_state_set(
     process: &mut Process,
@@ -2363,35 +2293,23 @@ pub(crate) fn internal_state_set(
         if drain_owned {
             arinsal_alloc::typed::drain_shared_deallocations();
         }
-        let runtime = process.runtime.ok_or_else(badarg)?;
-        // Port of erts/emulator/beam/erl_process.c:2499 (erts_debug_wait_completed),
-        // OTP-29.1.1: only one process at a time can wait (the cmpxchg on
-        // `debug_wait_completed_count`); the caller is suspended here (`erts_suspend(c_p,
-        // ERTS_PROC_LOCK_MAIN, NULL)` plus the refc the resume drops) and returns `ok`, and
-        // schedule_out_process leaves the suspended process out of the run queue until the
-        // last round resumes it.
-        if runtime
-            .debug_wait_active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        // Port of erts/emulator/beam/erl_bif_info.c:5260 and erl_process.c:2499
+        // (erts_debug_wait_completed), OTP-29.1.1: only one process at a time can wait; the
+        // caller is suspended and the last thread to finish its wait resumes it, so `ok` is
+        // returned to a process that schedule_out_process leaves out of the run queue.
+        let flags = match kind.as_str() {
+            "deallocations" => {
+                arinsal_sched::debug_wait_flags::ERTS_DEBUG_WAIT_COMPLETED_DEALLOCATIONS
+            }
+            "timer_cancellations" => {
+                arinsal_sched::debug_wait_flags::ERTS_DEBUG_WAIT_COMPLETED_TIMER_CANCELLATIONS
+            }
+            "aux_work" => arinsal_sched::debug_wait_flags::ERTS_DEBUG_WAIT_COMPLETED_AUX_WORK,
+            _ => arinsal_sched::debug_wait_flags::ERTS_DEBUG_WAIT_COMPLETED_THREAD_PROGRESS,
+        };
+        if !ctx.erts_debug_wait_completed(process, flags) {
             return Err(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
         }
-        let waiter: DebugWaiter =
-            std::sync::Arc::new(std::sync::Mutex::new(Some(ctx.erts_suspend(process))));
-        let rounds = if kind == "aux_work" || drain_owned {
-            1
-        } else {
-            4
-        };
-        debug_wait_round(
-            runtime,
-            ctx.scheduler_count(),
-            waiter,
-            rounds,
-            drain_owned,
-            &mut |work| ctx.erts_schedule_multi_misc_aux_work(work),
-        );
         // erl_bif_info.c:5260-5261: ERTS_BIF_YIELD_RETURN (ERTS_VBUMP_ALL_REDS).
         crate::bif_traps::vbump_all_reds(process);
         return Ok(Term::atom(arinsal_term::atoms::OK));
