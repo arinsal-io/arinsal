@@ -70,6 +70,8 @@ pub struct DispatchRuntimeHelpers {
     pub beam_jit_call_nif: usize,
     /// `beam_jit_call_bif(c_p, reg, I, func, arity) -> Eterm`, called by `call_bif_shared`.
     pub beam_jit_call_bif: usize,
+    /// `add_stacktrace(c_p, Value, Trace)`, called by `catch_end_shared`.
+    pub add_stacktrace: usize,
     /// `erts_call_nif_early(c_p, ci) -> ErtsCodePtr`, called by `call_nif_early`.
     pub erts_call_nif_early: usize,
     /// Address of `the_active_code_index`, reloaded by `emit_leave_runtime<eCodeIndex>`.
@@ -104,6 +106,7 @@ impl BeamGlobalAssembler {
             the_active_code_index,
             erts_generic_breakpoint,
             debug_bp_error_handler,
+            ..
         } = self.dispatch;
         let exception_resolver = self.handle_error;
         let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);

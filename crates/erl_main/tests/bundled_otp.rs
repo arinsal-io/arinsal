@@ -123,7 +123,7 @@ fn release_bundle_boots_without_erl_and_matches_otp() {
     let helper = binary.with_file_name("erl_child_setup");
     assert!(
         helper.is_file(),
-        "build it with `cargo build -p arinsal-vm --bin erl_child_setup` (release when {} is): {}",
+        "build it with `cargo build -p arinsal_vm --bin erl_child_setup` (release when {} is): {}",
         binary.display(),
         helper.display()
     );

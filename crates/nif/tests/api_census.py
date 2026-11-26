@@ -21,7 +21,7 @@ declared = set(
     )
 )
 if not args.binary.is_file():
-    print(f"missing host executable: {args.binary}; build arinsal-cli first", file=sys.stderr)
+    print(f"missing host executable: {args.binary}; build arinsal_erl_main first", file=sys.stderr)
     sys.exit(2)
 nm = subprocess.run(["nm", str(args.binary)], check=True, capture_output=True, text=True)
 implemented = set(re.findall(r"\b_?(enif_[A-Za-z0-9_]+)$", nm.stdout, re.MULTILINE))

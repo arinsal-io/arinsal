@@ -1,5 +1,5 @@
 [package]
-name = "arinsal-nif-zlib"
+name = "arinsal_nif_zlib"
 description = "OTP 29.1.1 zlib and zstd native operations"
 version.workspace = true
 edition.workspace = true
@@ -10,14 +10,14 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-arinsal-nif.workspace = true
-arinsal-term.workspace = true
-arinsal-zlib-sys.workspace = true
+arinsal_nif.workspace = true
+arinsal_term.workspace = true
+arinsal_zlib_sys.workspace = true
 zstd-sys = { version = "=2.1.0", default-features = false, features = ["experimental"] }
 
 [dev-dependencies]
-arinsal-term-test-symbols = { path = "../term_test_symbols" }
-arinsal-difftest.workspace = true
-arinsal-etf.workspace = true
-arinsal-vm = { path = "../vm" }
+arinsal_term_test_symbols = { path = "../term_test_symbols" }
+arinsal_difftest.workspace = true
+arinsal_etf.workspace = true
+arinsal_vm = { path = "../vm" }
 similar-asserts = "2"

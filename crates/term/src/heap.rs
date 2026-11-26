@@ -7305,7 +7305,7 @@ mod heap_block_tests {
     }
 
     #[test]
-    #[ignore = "timing: cargo test --release -p arinsal-term heap_fragment_cycle_bench -- --ignored --nocapture"]
+    #[ignore = "timing: cargo test --release -p arinsal_term heap_fragment_cycle_bench -- --ignored --nocapture"]
     fn heap_fragment_cycle_bench() {
         std::thread::spawn(|| {
             similar_asserts::assert_eq!(

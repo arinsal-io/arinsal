@@ -749,7 +749,7 @@ impl<I: Iterator<Item = (Term, Term)>> Iterator for ExactPairs<I> {
 impl<I: Iterator<Item = (Term, Term)>> ExactSizeIterator for ExactPairs<I> {}
 
 /// Construct an OTP-layout HAMT from distinct pairs; callers handle duplicate keys.
-/// This is the shared bulk-construction entry point for `arinsal-maps`.
+/// This is the shared bulk-construction entry point for `arinsal_maps`.
 pub fn build_hamt_from_unique<H: HeapAlloc + ?Sized>(
     entries: &[(Term, Term)],
     heap: &mut H,

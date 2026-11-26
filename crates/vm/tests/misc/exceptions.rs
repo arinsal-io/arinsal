@@ -2,6 +2,7 @@ use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, VecHeap, from_owned, global_atoms, to_owned};
 use arinsal_vm::{Vm, VmError};
+use similar_asserts::assert_eq;
 
 #[test]
 fn direct_bif_raise_preserves_class_and_reason() {
@@ -313,7 +314,7 @@ fn exception_smoke_against_otp() {
     let source = r#"
 -module(vm_exc_smoke).
 -export([run/1, captured/1, native/1, depth/1, gc_catch/1, failed_clause/1,
-         error_info_invalid/0, class_change/0, bs_invalid_size/1]).
+         error_info_invalid/0, bif_error_info/1, class_change/0, bs_invalid_size/1]).
 run(N) -> try trigger(N) catch C:R:S -> {C,R,S} end.
 captured(N) -> catch trigger(N).
 native(X) -> try helper(X) catch C:R:S -> {C,R,S} end.
@@ -336,6 +337,15 @@ error_info_invalid() ->
     try erlang:error(reason, [], [{error_info, not_map}])
     catch error:reason:Stack -> lists:keyfind(error_info, 1, element(4, hd(Stack)))
     end.
+bif_error_info(Bad) ->
+    Plain = try erlang:element(Bad, {})
+            catch error:badarg:Stack1 -> error_info_after_gc(Stack1) end,
+    Extended = try erlang:register(Bad, self())
+               catch error:badarg:Stack2 -> error_info_after_gc(Stack2) end,
+    {Plain, Extended}.
+error_info_after_gc([{_, _, _, Location} | _]) ->
+    erlang:garbage_collect(),
+    lists:keyfind(error_info, 1, Location).
 class_change() ->
     try
         try throw(arne)
@@ -397,6 +407,10 @@ bs_invalid_size(Size) ->
         let actual = vm_call(&mut vm, function, &[], "vm_exc_smoke");
         assert_eq!(expected, actual, "{function}");
     }
+    let args = [OwnedTerm::Int(42)];
+    let expected = reference.call("vm_exc_smoke", "bif_error_info", &args);
+    let actual = vm_call(&mut vm, "bif_error_info", &args, "vm_exc_smoke");
+    assert_eq!(expected, actual, "bif_error_info");
     let args = [OwnedTerm::Atom("bad_size".into())];
     let expected = reference.call("vm_exc_smoke", "bs_invalid_size", &args);
     let actual = vm_call(&mut vm, "bs_invalid_size", &args, "vm_exc_smoke");

@@ -352,7 +352,7 @@ pub(crate) fn current_process_held<T: Task>(
     esdp: &crate::ErtsSchedulerData<T>,
     p: *mut T,
 ) -> (crate::ProcPtr<T>, HeldMainLock) {
-    assert!(esdp.worker.is_some(), "erts_schedule: a normal scheduler");
+    debug_assert!(esdp.worker.is_some(), "erts_schedule: a normal scheduler");
     let current = esdp
         .current_process
         .borrow()
@@ -361,7 +361,7 @@ pub(crate) fn current_process_held<T: Task>(
     // SAFETY: `cell` addresses the live task cell of `current` (the reference above keeps the
     // block); the projection reads no data.
     let task = unsafe { (&raw mut (*cell).task).cast::<T>() };
-    assert!(
+    debug_assert!(
         std::ptr::eq(task, p),
         "erts_schedule: p is esdp->current_process"
     );

@@ -1,5 +1,5 @@
 [package]
-name = "arinsal-a64"
+name = "arinsal_a64"
 description = "AArch64 encoder, code buffer and executable memory for the BeamAsm port"
 version.workspace = true
 edition.workspace = true

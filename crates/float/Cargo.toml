@@ -1,5 +1,5 @@
 [package]
-name = "arinsal-float"
+name = "arinsal_float"
 description = "Erlang-compatible float formatting and parsing"
 version.workspace = true
 edition.workspace = true

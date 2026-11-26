@@ -24,17 +24,22 @@ pub extern "C" fn erts_schedule(
         esdp.is_null(),
         "erts_schedule: process_main passes esdp = NULL"
     );
-    // jit/x86/process_main.cpp (do_schedule): the slice's state is stored before the call.
-    #[cfg(target_arch = "x86_64")]
-    if let Some(process) = crate::native_hooks::process_from_header(p) {
-        arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-            arinsal_sched::RunCtx::with_current(esdp, |ctx| process.do_schedule(ctx))
-        })
-        .flatten()
-        .expect("erts_schedule: p is the process the scheduler ran");
-    }
+    // jit/x86/process_main.cpp (do_schedule): the generated code stored `c_p->i`,
+    // `c_p->arity` and `c_p->fcalls`; the outcome of the slice is in `p->state`.
+    // `esdp = p->scheduler_data` (erl_process.c:9630-9640), read before the process
+    // reference ends: erts_schedule reaches `p` again through the main lock it holds.
+    let scheduler_data = crate::native_hooks::process_from_header(p).map(|process| {
+        #[cfg(target_arch = "x86_64")]
+        process.do_schedule();
+        process.scheduler_data.addr()
+    });
     // ProcessHeader is the first repr(C) field of the VM Process: the two addresses are one.
-    arinsal_sched::erts_schedule_c_abi::<crate::proc_create::Process>(p.cast(), calls).cast()
+    arinsal_sched::erts_schedule_c_abi::<crate::proc_create::Process>(
+        p.cast(),
+        scheduler_data,
+        calls,
+    )
+    .cast()
 }
 
 /// `void *erts_psd_get(Process *p, int ix)`: the process-specific pointer at `ix`, or null.

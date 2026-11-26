@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "arinsal-a64"
+name = "arinsal_a64"
 version = "0.0.1"
 dependencies = [
  "libc",
@@ -11,7 +11,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "arinsal-alloc"
+name = "arinsal_alloc"
 version = "0.0.1"
 dependencies = [
  "libc",
@@ -23,92 +23,92 @@ dependencies = [
 ]
 
 [[package]]
-name = "arinsal-args"
+name = "arinsal_args"
 version = "0.0.1"
 dependencies = [
- "arinsal-alloc",
- "arinsal-difftest",
- "arinsal-etf",
+ "arinsal_alloc",
+ "arinsal_difftest",
+ "arinsal_etf",
  "similar-asserts",
  "thiserror",
 ]
 
 [[package]]
-name = "arinsal-arith"
+name = "arinsal_arith"
 version = "0.0.1"
 dependencies = [
- "arinsal-difftest",
- "arinsal-etf",
- "arinsal-term",
- "arinsal-term-test-symbols",
+ "arinsal_difftest",
+ "arinsal_etf",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
  "proptest",
  "similar-asserts",
 ]
 
 [[package]]
-name = "arinsal-beam"
+name = "arinsal_beam"
 version = "0.0.1"
 dependencies = [
- "arinsal-etf",
- "arinsal-spec",
+ "arinsal_etf",
+ "arinsal_spec",
  "flate2",
  "thiserror",
 ]
 
 [[package]]
-name = "arinsal-beamasm"
+name = "arinsal_beamasm"
 version = "0.0.1"
 dependencies = [
- "arinsal-a64",
- "arinsal-beam",
- "arinsal-beamasm",
- "arinsal-beamops",
- "arinsal-term",
- "arinsal-term-test-symbols",
- "arinsal-x64",
+ "arinsal_a64",
+ "arinsal_beam",
+ "arinsal_beamasm",
+ "arinsal_beamops",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
+ "arinsal_x64",
  "similar-asserts",
 ]
 
 [[package]]
-name = "arinsal-beamjit"
+name = "arinsal_beamjit"
 version = "0.0.1"
 dependencies = [
- "arinsal-a64",
- "arinsal-beam",
- "arinsal-beamasm",
- "arinsal-beamops",
- "arinsal-etf",
- "arinsal-spec",
- "arinsal-term",
- "arinsal-term-test-symbols",
- "arinsal-x64",
+ "arinsal_a64",
+ "arinsal_beam",
+ "arinsal_beamasm",
+ "arinsal_beamops",
+ "arinsal_etf",
+ "arinsal_spec",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
+ "arinsal_x64",
  "similar-asserts",
  "smallvec",
  "thiserror",
 ]
 
 [[package]]
-name = "arinsal-beamops"
+name = "arinsal_beamops"
 version = "0.0.1"
 dependencies = [
- "arinsal-beam",
- "arinsal-etf",
- "arinsal-spec",
- "arinsal-term",
- "arinsal-term-test-symbols",
+ "arinsal_beam",
+ "arinsal_etf",
+ "arinsal_spec",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
  "similar-asserts",
  "smallvec",
 ]
 
 [[package]]
-name = "arinsal-bits"
+name = "arinsal_bits"
 version = "0.0.1"
 dependencies = [
- "arinsal-arith",
- "arinsal-difftest",
- "arinsal-etf",
- "arinsal-term",
- "arinsal-term-test-symbols",
+ "arinsal_arith",
+ "arinsal_difftest",
+ "arinsal_etf",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
  "num-bigint",
  "num-traits",
  "proptest",
@@ -116,45 +116,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "arinsal-cli"
+name = "arinsal_difftest"
 version = "0.0.1"
 dependencies = [
- "arinsal-alloc",
- "arinsal-args",
- "arinsal-beam",
- "arinsal-difftest",
- "arinsal-drv",
- "arinsal-etf",
- "arinsal-float",
- "arinsal-nif",
- "arinsal-term",
- "arinsal-vm",
- "rustix",
- "similar-asserts",
-]
-
-[[package]]
-name = "arinsal-difftest"
-version = "0.0.1"
-dependencies = [
- "arinsal-arith",
- "arinsal-etf",
- "arinsal-sched",
- "arinsal-term",
- "arinsal-term-test-symbols",
+ "arinsal_arith",
+ "arinsal_etf",
+ "arinsal_sched",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
  "libc",
  "proptest",
  "thiserror",
 ]
 
 [[package]]
-name = "arinsal-drv"
+name = "arinsal_drv"
 version = "0.0.1"
 dependencies = [
- "arinsal-alloc",
- "arinsal-etf",
- "arinsal-sched",
- "arinsal-term-test-symbols",
+ "arinsal_alloc",
+ "arinsal_etf",
+ "arinsal_sched",
+ "arinsal_term_test_symbols",
  "cc",
  "libc",
  "libloading",
@@ -163,7 +145,36 @@ dependencies = [
 ]
 
 [[package]]
-name = "arinsal-etf"
+name = "arinsal_erl_main"
+version = "0.0.1"
+dependencies = [
+ "arinsal_alloc",
+ "arinsal_args",
+ "arinsal_beam",
+ "arinsal_difftest",
+ "arinsal_drv",
+ "arinsal_etf",
+ "arinsal_float",
+ "arinsal_nif",
+ "arinsal_term",
+ "arinsal_vm",
+ "rustix",
+ "similar-asserts",
+]
+
+[[package]]
+name = "arinsal_erts_etc"
+version = "0.0.1"
+dependencies = [
+ "arinsal_difftest",
+ "cc",
+ "libc",
+ "rustix",
+ "similar-asserts",
+]
+
+[[package]]
+name = "arinsal_etf"
 version = "0.0.1"
 dependencies = [
  "flate2",
@@ -172,38 +183,38 @@ dependencies = [
 ]
 
 [[package]]
-name = "arinsal-ets"
+name = "arinsal_ets"
 version = "0.0.1"
 dependencies = [
- "arinsal-alloc",
- "arinsal-arith",
- "arinsal-difftest",
- "arinsal-drv",
- "arinsal-etf",
- "arinsal-maps",
- "arinsal-sched",
- "arinsal-term",
- "arinsal-term-test-symbols",
+ "arinsal_alloc",
+ "arinsal_arith",
+ "arinsal_difftest",
+ "arinsal_drv",
+ "arinsal_etf",
+ "arinsal_maps",
+ "arinsal_sched",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
  "parking_lot",
  "similar-asserts",
  "smallvec",
 ]
 
 [[package]]
-name = "arinsal-external"
+name = "arinsal_external"
 version = "0.0.1"
 dependencies = [
- "arinsal-alloc",
- "arinsal-maps",
- "arinsal-term",
- "arinsal-term-test-symbols",
+ "arinsal_alloc",
+ "arinsal_maps",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
  "flate2",
  "rustix",
  "smallvec",
 ]
 
 [[package]]
-name = "arinsal-float"
+name = "arinsal_float"
 version = "0.0.1"
 dependencies = [
  "proptest",
@@ -212,44 +223,44 @@ dependencies = [
 ]
 
 [[package]]
-name = "arinsal-loader"
+name = "arinsal_loader"
 version = "0.0.1"
 dependencies = [
- "arinsal-beam",
- "arinsal-spec",
- "arinsal-term",
- "arinsal-term-test-symbols",
+ "arinsal_beam",
+ "arinsal_spec",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
  "md-5",
  "thiserror",
 ]
 
 [[package]]
-name = "arinsal-maps"
+name = "arinsal_maps"
 version = "0.0.1"
 dependencies = [
- "arinsal-difftest",
- "arinsal-etf",
- "arinsal-sched",
- "arinsal-term",
- "arinsal-term-test-symbols",
+ "arinsal_difftest",
+ "arinsal_etf",
+ "arinsal_sched",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
  "proptest",
  "similar-asserts",
  "smallvec",
 ]
 
 [[package]]
-name = "arinsal-nif"
+name = "arinsal_nif"
 version = "0.0.1"
 dependencies = [
- "arinsal-alloc",
- "arinsal-difftest",
- "arinsal-drv",
- "arinsal-etf",
- "arinsal-external",
- "arinsal-maps",
- "arinsal-sched",
- "arinsal-term",
- "arinsal-term-test-symbols",
+ "arinsal_alloc",
+ "arinsal_difftest",
+ "arinsal_drv",
+ "arinsal_etf",
+ "arinsal_external",
+ "arinsal_maps",
+ "arinsal_sched",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
  "cc",
  "libc",
  "libloading",
@@ -257,28 +268,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "arinsal-nif-buffer"
+name = "arinsal_nif_buffer"
 version = "0.0.1"
 dependencies = [
- "arinsal-difftest",
- "arinsal-etf",
- "arinsal-nif",
- "arinsal-term",
- "arinsal-term-test-symbols",
- "arinsal-vm",
+ "arinsal_difftest",
+ "arinsal_etf",
+ "arinsal_nif",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
+ "arinsal_vm",
  "similar-asserts",
 ]
 
 [[package]]
-name = "arinsal-nif-file"
+name = "arinsal_nif_file"
 version = "0.0.1"
 dependencies = [
- "arinsal-difftest",
- "arinsal-etf",
- "arinsal-nif",
- "arinsal-term",
- "arinsal-term-test-symbols",
- "arinsal-vm",
+ "arinsal_difftest",
+ "arinsal_etf",
+ "arinsal_nif",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
+ "arinsal_vm",
  "libc",
  "nix",
  "rustix",
@@ -287,18 +298,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "arinsal-nif-socket"
+name = "arinsal_nif_socket"
 version = "0.0.1"
 dependencies = [
- "arinsal-difftest",
- "arinsal-drv",
- "arinsal-etf",
- "arinsal-nif",
- "arinsal-nif-file",
- "arinsal-sched",
- "arinsal-term",
- "arinsal-term-test-symbols",
- "arinsal-vm",
+ "arinsal_difftest",
+ "arinsal_drv",
+ "arinsal_etf",
+ "arinsal_nif",
+ "arinsal_nif_file",
+ "arinsal_sched",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
+ "arinsal_vm",
  "libc",
  "rustix",
  "similar-asserts",
@@ -306,88 +317,88 @@ dependencies = [
 ]
 
 [[package]]
-name = "arinsal-nif-tracer"
+name = "arinsal_nif_tracer"
 version = "0.0.1"
 dependencies = [
- "arinsal-nif",
- "arinsal-term",
- "arinsal-term-test-symbols",
- "arinsal-vm",
+ "arinsal_nif",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
+ "arinsal_vm",
  "similar-asserts",
 ]
 
 [[package]]
-name = "arinsal-nif-tty"
+name = "arinsal_nif_tty"
 version = "0.0.1"
 dependencies = [
- "arinsal-difftest",
- "arinsal-etf",
- "arinsal-nif",
- "arinsal-term",
- "arinsal-term-test-symbols",
- "arinsal-vm",
+ "arinsal_difftest",
+ "arinsal_etf",
+ "arinsal_nif",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
+ "arinsal_vm",
  "libc",
  "similar-asserts",
 ]
 
 [[package]]
-name = "arinsal-nif-zlib"
+name = "arinsal_nif_zlib"
 version = "0.0.1"
 dependencies = [
- "arinsal-difftest",
- "arinsal-etf",
- "arinsal-nif",
- "arinsal-term",
- "arinsal-term-test-symbols",
- "arinsal-vm",
- "arinsal-zlib-sys",
+ "arinsal_difftest",
+ "arinsal_etf",
+ "arinsal_nif",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
+ "arinsal_vm",
+ "arinsal_zlib_sys",
  "similar-asserts",
  "zstd-sys",
 ]
 
 [[package]]
-name = "arinsal-packet"
+name = "arinsal_packet"
 version = "0.0.1"
 dependencies = [
- "arinsal-difftest",
- "arinsal-etf",
- "arinsal-term",
- "arinsal-term-test-symbols",
+ "arinsal_difftest",
+ "arinsal_etf",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
 ]
 
 [[package]]
-name = "arinsal-pterm"
+name = "arinsal_pterm"
 version = "0.0.1"
 dependencies = [
- "arinsal-difftest",
- "arinsal-etf",
- "arinsal-maps",
- "arinsal-term",
- "arinsal-term-test-symbols",
+ "arinsal_difftest",
+ "arinsal_etf",
+ "arinsal_maps",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
  "similar-asserts",
 ]
 
 [[package]]
-name = "arinsal-re"
+name = "arinsal_re"
 version = "0.0.1"
 dependencies = [
- "arinsal-alloc",
- "arinsal-difftest",
- "arinsal-etf",
- "arinsal-sched",
- "arinsal-term",
- "arinsal-term-test-symbols",
+ "arinsal_alloc",
+ "arinsal_difftest",
+ "arinsal_etf",
+ "arinsal_sched",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
  "cc",
  "similar-asserts",
 ]
 
 [[package]]
-name = "arinsal-sched"
+name = "arinsal_sched"
 version = "0.0.1"
 dependencies = [
- "arinsal-alloc",
- "arinsal-term",
- "arinsal-term-test-symbols",
+ "arinsal_alloc",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
  "libc",
  "parking_lot",
  "rustix",
@@ -395,15 +406,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "arinsal-spec"
+name = "arinsal_spec"
 version = "0.0.1"
 
 [[package]]
-name = "arinsal-term"
+name = "arinsal_term"
 version = "0.0.1"
 dependencies = [
- "arinsal-alloc",
- "arinsal-etf",
+ "arinsal_alloc",
+ "arinsal_etf",
  "arrayvec",
  "num-bigint",
  "proptest",
@@ -412,47 +423,47 @@ dependencies = [
 ]
 
 [[package]]
-name = "arinsal-term-test-symbols"
+name = "arinsal_term_test_symbols"
 version = "0.0.1"
 dependencies = [
- "arinsal-term",
+ "arinsal_term",
 ]
 
 [[package]]
-name = "arinsal-vm"
+name = "arinsal_vm"
 version = "0.0.1"
 dependencies = [
- "arinsal-a64",
- "arinsal-alloc",
- "arinsal-args",
- "arinsal-arith",
- "arinsal-beam",
- "arinsal-beamasm",
- "arinsal-beamjit",
- "arinsal-bits",
- "arinsal-difftest",
- "arinsal-drv",
- "arinsal-etf",
- "arinsal-ets",
- "arinsal-external",
- "arinsal-float",
- "arinsal-loader",
- "arinsal-maps",
- "arinsal-nif",
- "arinsal-nif-buffer",
- "arinsal-nif-file",
- "arinsal-nif-socket",
- "arinsal-nif-tracer",
- "arinsal-nif-tty",
- "arinsal-nif-zlib",
- "arinsal-packet",
- "arinsal-pterm",
- "arinsal-re",
- "arinsal-sched",
- "arinsal-spec",
- "arinsal-term",
- "arinsal-term-test-symbols",
- "arinsal-zlib-sys",
+ "arinsal_a64",
+ "arinsal_alloc",
+ "arinsal_args",
+ "arinsal_arith",
+ "arinsal_beam",
+ "arinsal_beamasm",
+ "arinsal_beamjit",
+ "arinsal_bits",
+ "arinsal_difftest",
+ "arinsal_drv",
+ "arinsal_etf",
+ "arinsal_ets",
+ "arinsal_external",
+ "arinsal_float",
+ "arinsal_loader",
+ "arinsal_maps",
+ "arinsal_nif",
+ "arinsal_nif_buffer",
+ "arinsal_nif_file",
+ "arinsal_nif_socket",
+ "arinsal_nif_tracer",
+ "arinsal_nif_tty",
+ "arinsal_nif_zlib",
+ "arinsal_packet",
+ "arinsal_pterm",
+ "arinsal_re",
+ "arinsal_sched",
+ "arinsal_spec",
+ "arinsal_term",
+ "arinsal_term_test_symbols",
+ "arinsal_zlib_sys",
  "flate2",
  "libc",
  "memchr",
@@ -470,7 +481,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "arinsal-x64"
+name = "arinsal_x64"
 version = "0.0.1"
 dependencies = [
  "rustix",
@@ -478,21 +489,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "arinsal-zlib-sys"
+name = "arinsal_zlib_sys"
 version = "0.0.1"
 dependencies = [
  "cc",
-]
-
-[[package]]
-name = "arinsal_erts_etc"
-version = "0.0.1"
-dependencies = [
- "arinsal-difftest",
- "cc",
- "libc",
- "rustix",
- "similar-asserts",
 ]
 
 [[package]]
@@ -678,13 +678,13 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 name = "gap-report"
 version = "0.0.1"
 dependencies = [
- "arinsal-nif",
- "arinsal-nif-buffer",
- "arinsal-nif-file",
- "arinsal-nif-socket",
- "arinsal-nif-tty",
- "arinsal-nif-zlib",
- "arinsal-vm",
+ "arinsal_nif",
+ "arinsal_nif_buffer",
+ "arinsal_nif_file",
+ "arinsal_nif_socket",
+ "arinsal_nif_tty",
+ "arinsal_nif_zlib",
+ "arinsal_vm",
 ]
 
 [[package]]

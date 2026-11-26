@@ -10,10 +10,10 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-arinsal-nif.workspace = true
-arinsal-nif-file.workspace = true
-arinsal-nif-tty.workspace = true
-arinsal-nif-buffer.workspace = true
-arinsal-nif-socket.workspace = true
-arinsal-nif-zlib.workspace = true
-arinsal-vm.workspace = true
+arinsal_nif.workspace = true
+arinsal_nif_file.workspace = true
+arinsal_nif_tty.workspace = true
+arinsal_nif_buffer.workspace = true
+arinsal_nif_socket.workspace = true
+arinsal_nif_zlib.workspace = true
+arinsal_vm.workspace = true

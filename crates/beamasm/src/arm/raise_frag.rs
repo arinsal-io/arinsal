@@ -17,6 +17,7 @@ use crate::{
 
 const E: Gpr = Gpr::x(20);
 const C_P: Gpr = Gpr::x(21);
+const HTOP: Gpr = Gpr::x(23);
 const SCHEDULER_REGS: Gpr = Gpr::x(19);
 const ARG1: Gpr = Gpr::x(0);
 const ARG2: Gpr = Gpr::x(1);
@@ -32,7 +33,6 @@ const PROCESS_FREASON: u32 = crate::common::process::FREASON as u32;
 const PROCESS_FVALUE: u32 = crate::common::process::FVALUE as u32;
 const PROCESS_FTRACE: u32 = crate::common::process::FTRACE as u32;
 const PROCESS_CURRENT: u32 = crate::common::process::CURRENT as u32;
-const PROCESS_HTOP_STOP: u32 = crate::common::process::STOP as u32;
 const NATIVE_ERROR_PC_SLOT: u32 = crate::arm::beam_asm::tmp_mem_ref(6);
 const SCHEDULER_RETURN_SLOT: u32 = crate::arm::beam_asm::tmp_mem_ref(4);
 
@@ -201,11 +201,7 @@ impl BeamGlobalAssembler {
         })
         .map_err(fail)?;
         code.bind(caught).map_err(fail)?;
-        code.emit(|e| {
-            e.ldr_uoff(E, C_P, PROCESS_HTOP_STOP)?;
-            e.br(ARG1)
-        })
-        .map_err(fail)?;
+        code.emit(|e| e.br(ARG1)).map_err(fail)?;
         code.bind(crash).map_err(fail)?;
         code.emit(|e| {
             e.udf(0xbad);
@@ -269,6 +265,83 @@ impl BeamGlobalAssembler {
         emit_i_bif_body_shared(code, raise_exception).map_err(fail)?;
         emit_arith_fragments(code, raise_exception, &arith_labels).map_err(fail)?;
         Ok(())
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2864-2935, OTP-29.1.1.
+    pub(super) fn emit_catch_end_shared(&mut self, add_stacktrace: usize) -> Result<(), ExecError> {
+        use arinsal_term::{Term, atoms};
+
+        self.bind(GlobalLabels::CatchEndShared)?;
+        let garbage_collect = self.label(GlobalLabels::GarbageCollect);
+        let code = &mut self.code;
+        let not_throw = code.new_label();
+        let not_error = code.new_label();
+        let after_gc = code.new_label();
+        let xreg3 = Gpr::x(28);
+        let arg4 = Gpr::x(3);
+        let lr = Gpr::x(30);
+
+        code.emit(|e| {
+            e.mov_reg(XREG0, XREG1)?;
+            e.cmp_imm(xreg3, Term::atom(atoms::THROW).word() as u16, false)
+        })
+        .map_err(fail)?;
+        code.b_cond(Cond::Ne, not_throw).map_err(fail)?;
+        code.emit(|e| e.ret(lr)).map_err(fail)?;
+
+        code.bind(not_throw).map_err(fail)?;
+        enter_runtime_frame(code).map_err(fail)?;
+        code.emit(|e| {
+            e.mov_reg(ARG1, XREG0)?;
+            e.cmp_imm(xreg3, Term::atom(atoms::ERROR).word() as u16, false)
+        })
+        .map_err(fail)?;
+        code.b_cond(Cond::Ne, not_error).map_err(fail)?;
+        code.emit(|e| {
+            e.mov_reg(ARG2, XREG0)?;
+            e.mov_reg(ARG3, TRACE)
+        })
+        .map_err(fail)?;
+        emit_enter_runtime(code, 2, Update::HEAP_ALLOC).map_err(fail)?;
+        code.emit(|e| {
+            e.mov_reg(ARG1, C_P)?;
+            e.mov_const(SUPER_TMP, add_stacktrace as u64)?;
+            e.blr(SUPER_TMP)
+        })
+        .map_err(fail)?;
+        emit_leave_runtime(code, 2, Update::HEAP_ALLOC).map_err(fail)?;
+
+        code.bind(not_error).map_err(fail)?;
+        code.emit(|e| {
+            e.add_imm(
+                ARG3,
+                HTOP,
+                ((3 + arinsal_term::S_RESERVED) * 8) as u16,
+                false,
+            )?;
+            e.cmp_reg(ARG3, E, arinsal_a64::enc::Shift::Lsl, 0)
+        })
+        .map_err(fail)?;
+        code.b_cond(Cond::Ls, after_gc).map_err(fail)?;
+        code.emit(|e| {
+            e.mov_reg(XREG0, ARG1)?;
+            e.mov_const(arg4, 1)
+        })
+        .map_err(fail)?;
+        code.bl(garbage_collect).map_err(fail)?;
+        code.emit(|e| e.mov_reg(ARG1, XREG0)).map_err(fail)?;
+
+        code.bind(after_gc).map_err(fail)?;
+        code.emit(|e| {
+            e.add_imm(XREG0, HTOP, 2, false)?;
+            e.mov_const(TMP1, 2 << 6)?;
+            e.mov_const(TMP2, Term::atom(atoms::EXIT_2).word())?;
+            e.stp_post(TMP1, TMP2, HTOP, 16)?;
+            e.str_post(ARG1, HTOP, 8)
+        })
+        .map_err(fail)?;
+        leave_runtime_frame(code).map_err(fail)?;
+        code.emit(|e| e.ret(lr)).map_err(fail)
     }
 }
 

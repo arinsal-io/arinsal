@@ -1,5 +1,5 @@
 [package]
-name = "arinsal-spec"
+name = "arinsal_spec"
 description = "Opcode and BIF tables generated from OTP 29.1.1 spec files"
 version.workspace = true
 edition.workspace = true

@@ -506,21 +506,10 @@ pub(crate) fn expand_error_value(process: &mut crate::Process, freason: u64, val
         0 => value,
         // Some common exceptions: value -> {atom, value}.
         5 | 7 | 10 | 11 | 16 | 18 | 19 | 20 | 21 | 22 => {
-            halloc_tuple2(process, Term::atom(ERROR_ATOM[r]), value)
+            process.heap.halloc_tuple2(Term::atom(ERROR_ATOM[r]), value)
         }
         // Other exceptions just use an atom as descriptor.
         _ => Term::atom(ERROR_ATOM[r]),
-    }
-}
-
-/// `hp = HAlloc(c_p, 3); TUPLE2(hp, a, b)`: the young heap, else a heap fragment
-/// (erts_heap_alloc, utils.c); never fails.
-// Port of erts/emulator/beam/erl_vm.h (HAlloc) and erl_term.h (TUPLE2), OTP-29.1.1.
-pub(crate) fn halloc_tuple2(process: &mut crate::Process, a: Term, b: Term) -> Term {
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    match arinsal_term::TermBuilder::new(&mut heap).tuple(&[a, b]) {
-        Ok(tuple) => tuple,
-        Err(error) => unreachable!("HAlloc falls back to a heap fragment: {error:?}"),
     }
 }
 

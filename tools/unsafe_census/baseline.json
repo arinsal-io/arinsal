@@ -11,7 +11,7 @@
     "beamops": 0,
     "external": 25,
     "bits": 2,
-    "cli": 0,
+    "erl_main": 0,
     "difftest": 5,
     "etf": 0,
     "ets": 155,

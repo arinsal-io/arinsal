@@ -3,7 +3,7 @@
 //! recorded hashes stand for: a change of the transform engine that alters any output of any of
 //! these modules fails here.
 //!
-//! `BEAMOPS_GOLDEN_WRITE=1 cargo test --release -p arinsal-beamops --test golden` rewrites the
+//! `BEAMOPS_GOLDEN_WRITE=1 cargo test --release -p arinsal_beamops --test golden` rewrites the
 //! fixtures from the current engine.
 use arinsal_term_test_symbols as _;
 

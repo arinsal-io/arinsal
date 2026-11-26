@@ -417,10 +417,6 @@ pub struct Process {
     /// `ProcessCold.apply_roots`.
     pub(crate) apply_inline: [Term; 3],
     pub(crate) apply_inline_len: u8,
-    /// Class of the exception currently being handled. `raise/2` re-raises
-    /// this after an `after` block, because that block may clobber X registers.
-    /// mix_loop1. Port of the freason kept across `i_raise` (beam_emu), OTP-29.1.1.
-    pub(crate) exc_class: Option<arinsal_term::exc::Class>,
     /// The next native entry resumes a raw continuation already on the stack.
     pub(crate) native_continuation_resume: bool,
     /// `header.arity` already holds the live X register count of the resumed native
@@ -1466,12 +1462,6 @@ pub(crate) struct ProcessCold {
     pub(crate) max_heap: crate::process::MaxHeap,
     /// `next` of a dirty shadow process (`None` on a real process).
     pub(crate) next: Option<crate::raw::dirty_shadow::ProcessLink>,
-    /// A tail `apply` has deallocated its caller's frame and runs its callee: a BIF that raises
-    /// there has no caller continuation of its own (BeamAsm `emit_i_apply_last` deallocates first).
-    // Deviation (interpreter only): erts has no such flag; the interpreter derives a BIF's return
-    // address from `ip` instead of an explicit continuation. Remove once interpreter BIF calls
-    // carry their return address the way erts does.
-    pub(crate) apply_frame_released: u8,
     /// `message_queue_data` is `off_heap` (erts `FS_OFF_HEAP_MSGQ` in `sig_qs.flags`).
     pub(crate) off_heap_msgq: bool,
     /// Stable snapshot and cursor for a trapped `persistent_term:get/0` call.
@@ -2106,7 +2096,6 @@ impl Process {
             exit_cont: None,
             apply_inline: [Term::NIL, Term::NIL, Term::NIL],
             apply_inline_len: 0,
-            exc_class: None,
             native_continuation_resume: false,
             native_arity_set: false,
         };
@@ -2684,7 +2673,6 @@ mod layout_report {
             "  Process.apply_inline_len {}",
             size_of_val(&process.apply_inline_len)
         );
-        eprintln!("  Process.exc_class {}", size_of_val(&process.exc_class));
         eprintln!(
             "  Process.native_continuation_resume {}",
             size_of_val(&process.native_continuation_resume)

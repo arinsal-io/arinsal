@@ -5,7 +5,7 @@
 //! (erl_alloc_util.c) over the one thread progress of the process (erl_thr_progress.c).
 //!
 //! Ignored by default: it is a stress test, run with
-//! `DDQ_STRESS_SECS=20 cargo test -p arinsal-sched --test ddq_cross_thread -- --ignored`.
+//! `DDQ_STRESS_SECS=20 cargo test -p arinsal_sched --test ddq_cross_thread -- --ignored`.
 use arinsal_term_test_symbols as _;
 
 pub mod common;
@@ -40,7 +40,7 @@ impl Task for Idle {
 }
 
 #[test]
-#[ignore = "stress: DDQ_STRESS_SECS=20 cargo test -p arinsal-sched --test ddq_cross_thread -- --ignored"]
+#[ignore = "stress: DDQ_STRESS_SECS=20 cargo test -p arinsal_sched --test ddq_cross_thread -- --ignored"]
 fn managed_and_unmanaged_frees_reach_the_owner() {
     let scheduler = start_scheduler::<Idle>(Config {
         workers: 2,

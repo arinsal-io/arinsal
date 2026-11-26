@@ -112,6 +112,7 @@ fn global_assembler() -> Option<&'static arinsal_beamasm::beam_asm_global::BeamG
                         as usize,
                     beam_jit_call_bif: crate::beam_jit_common::beam_jit_call_bif as *const ()
                         as usize,
+                    add_stacktrace: crate::beam_common::add_stacktrace as *const () as usize,
                     erts_call_nif_early: crate::natives::nif::erts_call_nif_early as *const ()
                         as usize,
                     the_active_code_index: std::ptr::from_ref(
@@ -1032,8 +1033,10 @@ impl ModuleEnv for VmModuleEnv<'_> {
     fn fun_resolver(&self) -> arinsal_beamasm::fun::FunResolver {
         crate::native_helpers::arinsal_beamasm_fun_resolver
     }
-    fn add_stacktrace_helper(&self) -> arinsal_beamasm::catch::AddStacktraceHook {
-        crate::beam_common::add_stacktrace
+    fn catch_end_shared(&self) -> usize {
+        global_assembler()
+            .expect("global fragments are initialized")
+            .catch_end_shared()
     }
     fn big_to_float_helper(&self) -> arinsal_beamasm::float::BigToFloat {
         crate::big::big_to_double

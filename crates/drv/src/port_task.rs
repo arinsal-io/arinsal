@@ -4,7 +4,7 @@
 //! Port of erts/emulator/beam/erl_port_task.c and erl_port_task.h, OTP-29.1.1. Process to
 //! port signals that cannot run immediately on the caller's thread are queued as tasks of
 //! the port; the port is put on its run queue and a normal scheduler runs its tasks with
-//! the port lock held (arinsal-sched executes [`RunPort`] entries between processes).
+//! the port lock held (arinsal_sched executes [`RunPort`] entries between processes).
 
 use parking_lot::{Mutex, MutexGuard};
 use std::sync::Arc;

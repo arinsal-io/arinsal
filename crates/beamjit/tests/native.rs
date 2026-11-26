@@ -94,6 +94,10 @@ fn global_assembler() -> &'static BeamGlobalAssembler {
 }
 
 impl ModuleEnv for TestEnv {
+    fn catch_end_shared(&self) -> usize {
+        global_assembler().catch_end_shared()
+    }
+
     fn yield_fragments(&self) -> arinsal_beamasm::beam_asm_global::YieldEntries {
         global_assembler().yield_entries()
     }

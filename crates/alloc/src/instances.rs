@@ -1543,7 +1543,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "timing: cargo test --release -p arinsal-alloc instance_cycle_bench -- --ignored --nocapture"]
+    #[ignore = "timing: cargo test --release -p arinsal_alloc instance_cycle_bench -- --ignored --nocapture"]
     fn instance_cycle_bench() {
         let _serial = registration();
         let allocators = four_instances();
@@ -1581,7 +1581,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "timing: cargo test --release -p arinsal-alloc cross_thread_handle_bench -- --ignored --nocapture"]
+    #[ignore = "timing: cargo test --release -p arinsal_alloc cross_thread_handle_bench -- --ignored --nocapture"]
     fn cross_thread_handle_bench() {
         // The signal node pattern: one scheduler allocates a batch, another frees it. Reports the
         // allocating side (which also drains the frees queued for it) and the freeing side apart.
@@ -1643,7 +1643,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "timing: cargo test --release -p arinsal-alloc same_thread_fix_cycle_bench -- --ignored --nocapture"]
+    #[ignore = "timing: cargo test --release -p arinsal_alloc same_thread_fix_cycle_bench -- --ignored --nocapture"]
     fn same_thread_fix_cycle_bench() {
         let _serial = registration();
         let allocators = four_fix_instances();
@@ -1677,7 +1677,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "timing: cargo test --release -p arinsal-alloc cross_thread_cycle_bench -- --ignored --nocapture"]
+    #[ignore = "timing: cargo test --release -p arinsal_alloc cross_thread_cycle_bench -- --ignored --nocapture"]
     fn cross_thread_cycle_bench() {
         let _serial = registration();
         let allocators = four_fix_instances();

@@ -156,7 +156,7 @@ fn check(flags: &[&str], name: &str) {
         return;
     }
     let bin = arinsal();
-    assert!(bin.is_file(), "build arinsal-cli before this test");
+    assert!(bin.is_file(), "build arinsal_erl_main before this test");
     let expected = run(Path::new("erl"), flags, &dir);
     let actual = run(&bin, flags, &dir);
     for (line, (want, got)) in expected.lines().zip(actual.lines()).enumerate() {

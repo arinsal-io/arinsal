@@ -200,7 +200,7 @@ fn bounds_and_syntax() {
 }
 
 #[test]
-#[ignore = "Run with cargo test -p arinsal-float --test differential million_short_proptest -- --ignored --nocapture"]
+#[ignore = "Run with cargo test -p arinsal_float --test differential million_short_proptest -- --ignored --nocapture"]
 fn million_short_proptest() {
     use proptest::prelude::*;
     let mut child = Command::new("escript")

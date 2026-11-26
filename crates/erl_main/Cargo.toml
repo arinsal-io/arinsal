@@ -1,0 +1,33 @@
+[package]
+name = "arinsal_erl_main"
+description = "The arinsal binary (erl replacement)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+instr-count = ["arinsal_vm/instr-count"]
+
+[dependencies]
+arinsal_alloc = { path = "../alloc" }
+arinsal_args.workspace = true
+arinsal_beam.workspace = true
+arinsal_etf.workspace = true
+arinsal_term.workspace = true
+arinsal_vm.workspace = true
+arinsal_drv.workspace = true
+arinsal_float.workspace = true
+arinsal_nif.workspace = true
+rustix = { version = "1.1.5", features = ["process"] }
+
+[dev-dependencies]
+arinsal_difftest.workspace = true
+similar-asserts = "2"
+
+[[bin]]
+name = "arinsal"
+path = "src/main.rs"

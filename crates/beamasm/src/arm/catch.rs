@@ -1,4 +1,5 @@
 //! Catch records, exception transfer, and error instructions.
+// Port of erts/emulator/beam/jit/arm/instr_common.cpp:2855-3078, OTP-29.1.1.
 
 use arinsal_a64::enc::Gpr;
 
@@ -10,7 +11,6 @@ use crate::{
 
 const E: Gpr = Gpr::x(20);
 const C_P: Gpr = Gpr::x(21);
-const HTOP: Gpr = Gpr::x(23);
 const SCHEDULER_REGS: Gpr = Gpr::x(19);
 const XREGS: [Gpr; 6] = [
     Gpr::x(25),
@@ -36,8 +36,6 @@ const TAG_IMMED2_CATCH: u64 = 0x1b;
 /// process.
 pub type ExceptionResolver =
     extern "C" fn(*mut ProcessHeader, usize, *mut u64, *const arinsal_term::ErtsCodeMfa) -> usize;
-/// Runtime callback that pairs an error reason with its materialized stacktrace.
-pub type AddStacktraceHook = extern "C" fn(*mut ProcessHeader, u64, u64) -> u64;
 /// Runtime callback that materializes a raw stacktrace term.
 pub type BuildStacktraceHook = extern "C" fn(*mut ProcessHeader, u64) -> u64;
 
@@ -87,54 +85,16 @@ impl BeamModuleAssembler {
     ///
     /// `X0` is the value of the catch body, or `THE_NON_VALUE` when an exception was
     /// caught, with the reason in `X1`, the raw stacktrace in `X2` and the class in `X3`.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2937-2949 and
-    // beam_asm_global.cpp (emit_catch_end_shared), OTP-29.1.1
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2937-2949, OTP-29.1.1.
     pub fn emit_catch_end(
         &mut self,
         y: ArgVal,
-        add_stacktrace: AddStacktraceHook,
+        catch_end_shared: usize,
     ) -> Result<(), ModuleError> {
         let done = self.code.new_label();
-        let have_reason = self.code.new_label();
         self.emit_try_end(y)?;
-        self.code
-            .emit(|e| e.cmp_imm(XREGS[0], arinsal_term::THE_NON_VALUE as u16, false))?;
-        self.code.b_cond(arinsal_a64::enc::Cond::Ne, done)?;
-        self.code.emit(|e| {
-            e.mov_reg(XREGS[0], XREGS[1])?;
-            e.mov_const(TMP, atom_word("throw"))?;
-            e.cmp_reg(XREGS[3], TMP, arinsal_a64::enc::Shift::Lsl, 0)
-        })?;
-        // A thrown value is the result of the catch.
-        self.code.b_cond(arinsal_a64::enc::Cond::Eq, done)?;
-        self.code.emit(|e| {
-            e.mov_const(TMP, atom_word("error"))?;
-            e.cmp_reg(XREGS[3], TMP, arinsal_a64::enc::Shift::Lsl, 0)
-        })?;
-        self.code.b_cond(arinsal_a64::enc::Cond::Ne, have_reason)?;
-        // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp (add_stacktrace call), OTP-29.1.1.
-        let update = crate::Update::HEAP_ALLOC;
-        crate::emit_enter_runtime(&mut self.code, 2, update)?;
-        self.code.emit(|e| {
-            e.mov_reg(Gpr::x(0), C_P)?;
-            e.mov_reg(Gpr::x(1), XREGS[0])?;
-            e.mov_reg(Gpr::x(2), XREGS[2])
-        })?;
-        self.fragment_call(add_stacktrace as usize)?;
-        crate::emit_leave_runtime(&mut self.code, 2, update)?;
-        self.code.emit(|e| e.mov_reg(XREGS[0], Gpr::x(0)))?;
-        self.code.bind(have_reason)?;
-        // The reason or {Reason, Stacktrace} stays live in X0 across the possible GC.
-        self.emit_test_heap(3, 1)?;
-        let exit_atom = atom_word("EXIT");
-        self.code.emit(|e| {
-            e.mov_reg(TMP2, XREGS[0])?;
-            e.add_imm(XREGS[0], HTOP, 2, false)?;
-            e.mov_const(TMP3, 2 << 6)?;
-            e.mov_const(TMP, exit_atom)?;
-            e.stp_post(TMP3, TMP, HTOP, 16)?;
-            e.str_post(TMP2, HTOP, 8)
-        })?;
+        self.code.cbnz(XREGS[0], done)?;
+        self.fragment_call(catch_end_shared)?;
         self.code.bind(done)?;
         Ok(())
     }

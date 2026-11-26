@@ -67,7 +67,7 @@ fn deleted_module_autoloads_replacement() {
         .expect("erl");
     assert!(erl.success(), "erl reload");
     let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/arinsal");
-    assert!(bin.is_file(), "build arinsal-cli before this test");
+    assert!(bin.is_file(), "build arinsal_erl_main before this test");
     let mut child = std::process::Command::new(&bin)
         .args(["-noshell", "-eval", &expr(&actual_out)])
         .spawn()

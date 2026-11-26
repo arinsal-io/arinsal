@@ -72,10 +72,6 @@ pub struct SchedulerData {
     pub(crate) registers_addr: std::cell::Cell<usize>,
     /// `esdp->current_nif`: the NIF call running on this scheduler (erts_pre_nif).
     pub(crate) current_nif: std::cell::Cell<Option<crate::natives::nif::CurrentNif>>,
-    /// The locals of the generated x86 `process_main` the Rust slice keeps between two
-    /// native entries of one slice (`Task::run_step`).
-    #[cfg(target_arch = "x86_64")]
-    pub(super) slice: std::cell::Cell<Option<super::executor_run::Slice>>,
     /// `esdp->dirty_shadow_process` of a dirty scheduler (`None` on a normal one, and while a
     /// dirty job runs on it).
     pub(crate) dirty_shadow_process: std::cell::Cell<Option<Box<crate::Process>>>,
@@ -116,8 +112,6 @@ impl SchedulerData {
             registers,
             registers_addr: std::cell::Cell::new(0),
             current_nif: std::cell::Cell::new(None),
-            #[cfg(target_arch = "x86_64")]
-            slice: std::cell::Cell::new(None),
             dirty_shadow_process: std::cell::Cell::new(None),
             ets_tables: arinsal_ets::SchedulerTables::default(),
             ets_all: std::cell::RefCell::default(),
@@ -262,7 +256,7 @@ pub(super) fn process_main_dispatch(
         let outcome = match native {
             Ok(outcome) => outcome,
             Err(VmError::Trap(trap)) => {
-                match crate::exceptions::resume(&mut Vm {}, process, Some(ctx), trap) {
+                match crate::exceptions::resume(&mut Vm {}, process, trap) {
                     Err(error) => return Some(SliceStep::End(Err(error))),
                     Ok(Some(error)) => {
                         return Some(SliceStep::End(Err(error)));

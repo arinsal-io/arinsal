@@ -372,10 +372,6 @@ pub(crate) struct PortList {
 }
 
 impl PortList {
-    fn is_empty(&self) -> bool {
-        self.first.is_none()
-    }
-
     fn push_back(&mut self, port: Arc<dyn crate::RunPort>) {
         let next = port.run_queue().next.replace(None);
         debug_assert!(next.is_none());
@@ -673,10 +669,6 @@ impl<T: Task> Lists<T> {
             counted,
             _marker: std::marker::PhantomData,
         }
-    }
-
-    pub(crate) fn ports_is_empty(&self) -> bool {
-        self.ports.is_empty()
     }
 
     pub(crate) fn enqueue_port(&mut self, port: Arc<dyn crate::RunPort>) {

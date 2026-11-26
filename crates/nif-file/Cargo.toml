@@ -1,5 +1,5 @@
 [package]
-name = "arinsal-nif-file"
+name = "arinsal_nif_file"
 description = "Native prim_file NIF implementations"
 version.workspace = true
 edition.workspace = true
@@ -10,16 +10,16 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-arinsal-nif.workspace = true
-arinsal-term.workspace = true
-arinsal-etf.workspace = true
+arinsal_nif.workspace = true
+arinsal_term.workspace = true
+arinsal_etf.workspace = true
 nix = { version = "0.29.0", features = ["fs"] }
 libc = "0.2.175"
 rustix = { version = "1.1.5", features = ["fs", "process"] }
 
 [dev-dependencies]
-arinsal-term-test-symbols = { path = "../term_test_symbols" }
-arinsal-difftest.workspace = true
-arinsal-vm = { path = "../vm" }
+arinsal_term_test_symbols = { path = "../term_test_symbols" }
+arinsal_difftest.workspace = true
+arinsal_vm = { path = "../vm" }
 similar-asserts = "2"
 tempfile = "3.27.0"

@@ -1,5 +1,5 @@
 [package]
-name = "arinsal-drv"
+name = "arinsal_drv"
 description = "OTP 29 linked-in (erl_driver.h) driver ABI hosted by the Arinsal executable"
 version.workspace = true
 edition.workspace = true
@@ -12,14 +12,14 @@ workspace = true
 [dependencies]
 libloading = "0.8.9"
 libc = "0.2"
-arinsal-alloc = { path = "../alloc" }
+arinsal_alloc = { path = "../alloc" }
 smallvec = "1.15.1"
 parking_lot = "0.12.5"
-arinsal-etf.workspace = true
-arinsal-sched.workspace = true
+arinsal_etf.workspace = true
+arinsal_sched.workspace = true
 
 [build-dependencies]
 cc = "1.4.7"
 
 [dev-dependencies]
-arinsal-term-test-symbols = { path = "../term_test_symbols" }
+arinsal_term_test_symbols = { path = "../term_test_symbols" }

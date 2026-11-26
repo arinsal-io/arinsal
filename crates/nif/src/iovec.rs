@@ -8,7 +8,8 @@
 use crate::ErlNifEnv;
 use crate::binref::{alloc_block, handle_clone, handle_free, owner_from_handle};
 use crate::raw::{binary_view, cons, deref_mut};
-use arinsal_term::{Term, TermBuilder, binary_owner, writable_finalize};
+use arinsal_term::raw::bitstring_br_val;
+use arinsal_term::{Term, TermBuilder, writable_finalize};
 use std::ffi::{c_int, c_void};
 
 unsafe extern "C" {
@@ -214,10 +215,8 @@ fn fill(env: *mut ErlNifEnv, slice: &Slice, iovec: &mut ErlNifIOVec) -> Option<(
         // marshal_iovec_binary: an aligned off-heap binary is named by `br->val` and its
         // bytes in place; any other is copied into the common buffer.
         let (mut base, ref_bin) = if referenced {
-            let owner = binary_owner(binary)?;
-            let ref_bin = owner.header_ptr().cast_mut().cast::<c_void>();
             // The term keeps `br->val` alive; this function takes no count of its own.
-            drop(owner);
+            let ref_bin = bitstring_br_val(binary)?.as_ptr().cast::<c_void>();
             // SAFETY: `binary` is an argument of the running NIF call.
             let view = binary_view(binary)?;
             let base = view.bytes().as_ptr().wrapping_add(start / 8).cast_mut();

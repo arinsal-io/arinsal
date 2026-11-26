@@ -1,4 +1,4 @@
-//! Cases of the retired arinsal-bifs differential tests whose BIF bodies live in the VM:
+//! Cases of the retired arinsal_bifs differential tests whose BIF bodies live in the VM:
 //! `erlang:length/1`, the `maps` BIFs of erl_map.c and `binary_to_list/1`, `binary:at/2`,
 //! `binary:match/2`, `binary:split/2` on an unaligned sub-binary, against OTP 29.1.1.
 

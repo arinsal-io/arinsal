@@ -154,32 +154,17 @@ pub(super) fn slice_begin(
     ctx: &mut RunCtx<'_, crate::Process>,
     reg: &mut SchedulerRegisters,
 ) -> Slice {
-    let esdp = ctx.esdp();
-    let data = arinsal_sched::erts_sched_registers(esdp);
     // Port of jit/x86/process_main.cpp:200-230 and beam_emu.c (process_main: `start_time =
     // erts_timestamp_millis()` after erts_schedule returns, when long_schedule is monitored),
     // OTP-29.1.1.
     #[cfg(target_arch = "aarch64")]
     let schedule_started =
         crate::natives::erts_debug::long_schedule_monitored(process).then(std::time::Instant::now);
-    // The scheduler loop has loaded the `c_p->arity` saved registers into `reg`, the
-    // scheduler's one X register array the slice runs on (copy_in_registers).
-    let saved_len = process.x.saved_arity();
-    // `esdp->registers` of this scheduler: the VM paths the slice runs reach `reg` here.
-    data.registers_addr
-        .set(std::ptr::from_mut(&mut *reg) as usize);
-    if crate::xreg_poison_enabled() {
-        reg.x_reg_array[saved_len..].fill(crate::XREG_POISON);
-    }
+    schedule_next(process, ctx, reg);
     // erts_schedule's `state & ERTS_PSFLG_SYS_TASKS` of this schedule-in, a local. The
     // RUNNING_SYS signal handling, system tasks and GC check already ran inside erts_schedule
     // (`Task::schedule_in`, `schedule_in_running_sys`).
     let sys_task_run = ctx.sys_task_run();
-    // Port of jit/arm/process_main.cpp:236-247 and jit/x86/process_main.cpp:289-300,
-    // OTP-29.1.1: resolve once per schedule_next. x86 generated process_main then loads the
-    // same value into `active_code_ix` (r12) from `erts_psd_get` / `the_active_code_index`.
-    reg.active_code_ix =
-        crate::code_ix::global().process_code_ix(crate::trace::saves_calls(process)) as u64;
     Slice {
         #[cfg(target_arch = "aarch64")]
         schedule_started,
@@ -189,9 +174,35 @@ pub(super) fn slice_begin(
     }
 }
 
+/// `schedule_next` after `erts_schedule` returned, up to `jmp c_p->i`: `esdp->registers`
+/// (the X registers copy_in_registers loaded) and the code index of the process.
+// Port of erts/emulator/beam/jit/x86/process_main.cpp:265-312 and
+// jit/arm/process_main.cpp:223-247 (schedule_next: copy_in_registers, the code-index
+// sequence), OTP-29.1.1.
+#[inline(always)]
+fn schedule_next(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    reg: &mut SchedulerRegisters,
+) {
+    let data = arinsal_sched::erts_sched_registers(ctx.esdp());
+    // `esdp->registers` of this scheduler: the VM paths the slice runs reach `reg` here.
+    data.registers_addr
+        .set(std::ptr::from_mut(&mut *reg) as usize);
+    if crate::xreg_poison_enabled() {
+        let saved_len = process.x.saved_arity();
+        reg.x_reg_array[saved_len..].fill(crate::XREG_POISON);
+    }
+    // Port of jit/arm/process_main.cpp:236-247 and jit/x86/process_main.cpp:289-300,
+    // OTP-29.1.1: resolve once per schedule_next. x86 generated process_main then loads the
+    // same value into `active_code_ix` (r12) from `erts_psd_get` / `the_active_code_index`.
+    reg.active_code_ix =
+        crate::code_ix::global().process_code_ix(crate::trace::saves_calls(process)) as u64;
+}
+
 /// The end of x86 erts_schedule's schedule-in of a process that runs Erlang code: the
-/// [`slice_begin`] state, then the resume at `c_p->i`, which the generated process_main jumps
-/// to. The returned slice is the one [`schedule_out_native`] ends.
+/// `schedule_next` state, then the resume at `c_p->i`, which the generated process_main
+/// jumps to.
 // Port of erts/emulator/beam/jit/x86/process_main.cpp:265-312 (schedule_next after
 // erts_schedule returns: copy_in_registers, REDS_IN, `jmp c_p->i`), OTP-29.1.1.
 #[cfg(target_arch = "x86_64")]
@@ -199,11 +210,9 @@ pub(super) fn schedule_in_native(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     reg: &mut SchedulerRegisters,
-) -> Slice {
-    let mut slice = slice_begin(process, ctx, reg);
-    let entry = crate::native_bridge::native_schedule_in(process, reg);
-    let _ = slice.enter(entry);
-    slice
+) {
+    schedule_next(process, ctx, reg);
+    crate::native_bridge::native_schedule_in(process, reg);
 }
 
 /// One pass of the process_main loop body. `exit` is the native exit of the previous
@@ -483,8 +492,7 @@ fn full_loop(
                                 arinsal_term::to_owned(trap.reason)
                             );
                         }
-                        let resumed =
-                            crate::exceptions::resume(&mut Vm {}, process, Some(ctx), trap)?;
+                        let resumed = crate::exceptions::resume(&mut Vm {}, process, trap)?;
                         if let Some(error) = resumed {
                             break Err(error);
                         }
@@ -528,9 +536,7 @@ fn full_loop(
             let outcome = match native {
                 Ok(outcome) => outcome,
                 Err(VmError::Trap(trap)) => {
-                    if let Some(error) =
-                        crate::exceptions::resume(&mut Vm {}, process, Some(ctx), trap)?
-                    {
+                    if let Some(error) = crate::exceptions::resume(&mut Vm {}, process, trap)? {
                         break Err(error);
                     }
                     process.heap.abi.exc.freason = 0;
@@ -621,28 +627,6 @@ fn slice_end_arm_arity(process: &mut Process) {
         );
     }
     // The scheduler loop's copy_out_registers saves these `c_p->arity` registers.
-}
-
-/// The schedule-out of a slice whose native code went to `context_switch*` / `do_schedule`
-/// (x86 generated process_main), run by `erts_schedule` before its state transition: the
-/// native exit at `c_p->i`, then the outcome read from `p->state`.
-// Port of erts/emulator/beam/erl_process.c:9660-9760 (erts_schedule: the schedule-out of `p`,
-// schedule_out_process reading `p->state`), OTP-29.1.1.
-#[cfg(target_arch = "x86_64")]
-pub(super) fn schedule_out_native(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    reg: &mut SchedulerRegisters,
-    mut slice: Slice,
-) -> Result<RunState, VmError> {
-    let pending = slice
-        .pending
-        .take()
-        .expect("a native schedule-out follows the entry the slice handed out");
-    let exit = arinsal_beamasm::ExitReason::Yield;
-    let result = crate::native_bridge::native_exit(process, reg, pending.entry, exit)
-        .and_then(|_| super::executor::do_schedule_outcome(ctx));
-    slice_end(process, result)
 }
 
 /// The `ERTS_PSFLG_RUNNING_SYS` part of a normal scheduler's `erts_schedule` schedule-in,

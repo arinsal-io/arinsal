@@ -1,4 +1,4 @@
-//! Link symbols for binaries that use `arinsal-term` without the VM (crate tests, examples).
+//! Link symbols for binaries that use `arinsal_term` without the VM (crate tests, examples).
 //! The VM defines these in erl_fun.c / export.c / erl_hl_timer.c / erl_node_tables.c ports;
 //! a test binary links this crate instead (`use arinsal_term_test_symbols as _;`).
 

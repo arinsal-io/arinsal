@@ -1,4 +1,4 @@
-//! Native execution bridge and loaded module code-range access.
+//! Native execution bridge. Catch unwinding ports erts/emulator/beam/beam_common.c (next_catch), OTP-29.1.1.
 
 use super::*;
 use std::fs::{File, OpenOptions};
@@ -87,27 +87,6 @@ fn update_perf_map(code_hdr: usize, code_end: usize) {
     let _ = file.flush();
 }
 
-/// Port of erts/emulator/beam/beam_catches.c:146 (`beam_catches_car`), OTP-29.1.1.
-/// Indexes `bccix[erts_active_code_ix()]`. The active index is the node's atomic.
-fn catch_slot(index: u32) -> Option<usize> {
-    crate::beam_catches::beam_catches_car(crate::code_ix::global(), index)
-}
-
-/// Native handler address of a catch-table index, if it names native code.
-pub(crate) fn native_catch(index: u32) -> Option<usize> {
-    catch_slot(index)
-}
-
-/// Read the native catch handler from the active code index.
-// Port of erts/emulator/beam/beam_catches.c:146-154 (beam_catches_car), OTP-29.1.1.
-fn catch_target(process: &Process, index: u32) -> Option<usize> {
-    let code = process
-        .runtime
-        .as_ref()
-        .map_or_else(crate::code_ix::global, |runtime| runtime.code_indexes());
-    crate::beam_catches::beam_catches_car(code, index)
-}
-
 /// Decode the class register written by `handle_error` before the catch walk.
 // Port of erts/emulator/beam/beam_common.c:541-544 (exception_tag), OTP-29.1.1.
 fn exception_class_from_tag(tag: Term) -> arinsal_term::exc::Class {
@@ -123,45 +102,37 @@ fn exception_class_from_tag(tag: Term) -> arinsal_term::exc::Class {
 
 /// Find and commit the nearest native catch while processing trace frames in that same walk.
 // Port of erts/emulator/beam/beam_common.c:581-678 (`next_catch`), OTP-29.1.1.
-pub(crate) fn next_catch(
-    vm: &mut Vm,
-    process: &mut Process,
-    reg: *mut u64,
-    mut ctx: Option<&mut arinsal_sched::RunCtx<'_, crate::Process>>,
-) -> Result<usize, VmError> {
-    let (mut ptr, stack_end) = {
-        let stack = process.heap.stack_raw_words();
-        (
-            stack.as_ptr() as *mut u64,
-            stack.as_ptr().wrapping_add(stack.len()),
-        )
+pub(crate) fn next_catch(process: &mut Process, reg: *mut u64) -> Result<usize, VmError> {
+    use crate::beam_catches::{catch_pc, is_catch};
+    use crate::beam_jit_main::{
+        beam_call_trace_return, beam_exception_trace, beam_return_to_trace, beam_return_trace,
     };
+    use crate::trace::{
+        BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ, BEAM_RETURN_TO_TRACE_FRAME_SZ,
+        BEAM_RETURN_TRACE_FRAME_SZ,
+    };
+    use arinsal_term::{CP_WORDS, is_cp};
+
+    let mut ptr = process.heap.abi.stop;
+    let stack_start = process.heap.abi.hend;
     let mut prev = ptr;
     let mut return_address = 0usize;
     let active_catches = process.heap.abi.catches > 0;
-    let class = exception_class_from_tag(crate::native_hooks::from_raw(
-        crate::raw::beam_common_ffi::read_word(reg.cast_const(), 3),
-    ));
-    let reason =
-        crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(reg.cast_const(), 1));
     let mut have_return_to_trace = false;
-    let mut found = None;
 
-    while ptr.addr() < stack_end.addr() {
+    while ptr < stack_start {
         let word = crate::raw::beam_common_ffi::read_word(ptr, 0);
-        if word & 63 == 0x1b {
+        if is_catch(word) {
             if active_catches {
-                let index = u32::try_from(word >> 6).expect("Catch not found");
-                found = Some((index, ptr.addr().wrapping_sub(prev.addr()) / 8));
                 break;
             }
             ptr = ptr.wrapping_add(1);
-        } else if arinsal_term::is_cp(word) {
+        } else if is_cp(word) {
             prev = ptr;
             return_address = word as usize;
-            let frame = ptr.wrapping_add(arinsal_term::CP_WORDS);
-            match crate::trace::TraceFrameKind::of(return_address) {
-                Some(crate::trace::TraceFrameKind::ExceptionTrace) => {
+            let frame = ptr.wrapping_add(CP_WORDS);
+            if return_address == beam_return_trace() || return_address == beam_exception_trace() {
+                if return_address == beam_exception_trace() {
                     let function_pc =
                         crate::trace::function_pc_from_mfa_word(crate::native_hooks::from_raw(
                             crate::raw::beam_common_ffi::read_word(frame, 0),
@@ -172,106 +143,98 @@ pub(crate) fn next_catch(
                     let session = crate::native_hooks::from_raw(
                         crate::raw::beam_common_ffi::read_word(frame, 2),
                     );
-                    if let Some(trace_ctx) = ctx.as_deref_mut() {
-                        let class_reason =
-                            match exceptions::trace_class_reason(process, class, reason) {
-                                Ok(value) => value,
-                                Err(error) => {
-                                    crate::trace::release_return_frame(process);
-                                    return Err(error);
-                                }
-                            };
-                        crate::trace::native_return_event(
-                            vm,
-                            process,
-                            trace_ctx,
-                            function_pc,
-                            tracer,
-                            session,
-                            class_reason,
-                            true,
-                        )?;
-                    } else {
-                        crate::trace::release_return_frame(process);
-                    }
-                    ptr = ptr.wrapping_add(
-                        arinsal_term::CP_WORDS + crate::trace::BEAM_RETURN_TRACE_FRAME_SZ,
+                    let class = exception_class_from_tag(crate::native_hooks::from_raw(
+                        crate::raw::beam_common_ffi::read_word(reg, 3),
+                    ));
+                    let reason = crate::native_hooks::from_raw(
+                        crate::raw::beam_common_ffi::read_word(reg, 1),
                     );
-                }
-                Some(crate::trace::TraceFrameKind::ReturnTrace) => {
+                    let class_reason = exceptions::trace_class_reason(process, class, reason)
+                        .inspect_err(|_| crate::trace::release_return_frame(process))?;
+                    arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+                        arinsal_sched::RunCtx::with_current(esdp, |ctx| {
+                            crate::trace::native_return_event(
+                                &mut Vm {},
+                                process,
+                                ctx,
+                                function_pc,
+                                tracer,
+                                session,
+                                class_reason,
+                                true,
+                            )
+                        })
+                    })
+                    .flatten()
+                    .expect("exception trace runs in the process's slice")?;
+                } else {
                     crate::trace::release_return_frame(process);
-                    ptr = ptr.wrapping_add(
-                        arinsal_term::CP_WORDS + crate::trace::BEAM_RETURN_TRACE_FRAME_SZ,
-                    );
                 }
-                Some(crate::trace::TraceFrameKind::CallTraceReturn) => {
-                    ptr = ptr.wrapping_add(
-                        arinsal_term::CP_WORDS + crate::trace::BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ,
-                    );
+                ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_TRACE_FRAME_SZ);
+            } else if return_address == beam_call_trace_return() {
+                ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ);
+            } else if return_address == beam_return_to_trace() {
+                let session =
+                    crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(frame, 0));
+                let weak_id = if session == Term::atom(arinsal_term::atoms::DEFAULT) {
+                    Some(-1)
+                } else {
+                    session.as_small()
+                };
+                if let Some(weak_id) = weak_id {
+                    have_return_to_trace |=
+                        crate::trace::mark_return_to_ref(process, None, weak_id);
                 }
-                Some(crate::trace::TraceFrameKind::ReturnToTrace) => {
-                    let session = crate::native_hooks::from_raw(
-                        crate::raw::beam_common_ffi::read_word(frame, 0),
-                    );
-                    let weak_id = if session == Term::atom(arinsal_term::atoms::DEFAULT) {
-                        Some(-1)
-                    } else {
-                        session.as_small()
-                    };
-                    if let Some(weak_id) = weak_id {
-                        have_return_to_trace |=
-                            crate::trace::mark_return_to_ref(process, ctx.as_deref_mut(), weak_id);
-                    }
-                    ptr = ptr.wrapping_add(
-                        arinsal_term::CP_WORDS + crate::trace::BEAM_RETURN_TO_TRACE_FRAME_SZ,
-                    );
-                }
-                None => ptr = ptr.wrapping_add(arinsal_term::CP_WORDS),
+                ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_TO_TRACE_FRAME_SZ);
+            } else {
+                ptr = ptr.wrapping_add(CP_WORDS);
             }
         } else {
             ptr = ptr.wrapping_add(1);
         }
     }
 
-    let Some((catch_index, catch_offset)) = found else {
+    if ptr >= stack_start {
         if have_return_to_trace {
-            crate::trace::clear_return_to_marks(process, ctx.as_deref_mut());
+            crate::trace::clear_return_to_marks(process, None);
         }
-        assert!(!active_catches, "Catch not found");
         return Ok(0);
-    };
+    }
 
-    process.heap.set_stack_pointer(prev);
+    process.heap.abi.stop = prev;
     if have_return_to_trace {
         let target = crate::beam_ranges::erts_find_function_from_pc(return_address).map(|mfa| {
             let (module, function, arity) = mfa_names(mfa);
             (module.to_owned(), function.to_owned(), arity as u8)
         });
-        let refs = crate::trace::tracee_ref_count(process, ctx.as_deref_mut());
-        for index in 0..refs {
-            let Some(session) =
-                crate::trace::marked_return_to_ref(process, ctx.as_deref_mut(), index)
-            else {
-                continue;
-            };
-            let result = if let Some(trace_ctx) = ctx.as_deref_mut() {
-                crate::trace::native_return_to_event(
-                    vm,
-                    process,
-                    trace_ctx,
-                    session,
-                    target.clone(),
-                )
-            } else {
-                Ok(())
-            };
-            crate::trace::clear_return_to_mark(process, ctx.as_deref_mut(), index);
-            result?;
-        }
+        arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+            arinsal_sched::RunCtx::with_current(esdp, |ctx| {
+                let refs = crate::trace::tracee_ref_count(process, Some(ctx));
+                for index in 0..refs {
+                    let Some(session) =
+                        crate::trace::marked_return_to_ref(process, Some(ctx), index)
+                    else {
+                        continue;
+                    };
+                    let result = crate::trace::native_return_to_event(
+                        &mut Vm {},
+                        process,
+                        ctx,
+                        session,
+                        target.clone(),
+                    );
+                    crate::trace::clear_return_to_mark(process, Some(ctx), index);
+                    result?;
+                }
+                Ok::<(), VmError>(())
+            })
+        })
+        .flatten()
+        .expect("return_to trace runs in the process's slice")?;
     }
 
-    let target = catch_target(process, catch_index).expect("Catch not found");
-    assert!(process.heap.stack_set(catch_offset, Term::NIL));
+    let target = catch_pc(crate::raw::beam_common_ffi::read_word(ptr, 0));
+    crate::raw::beam_common_ffi::write_word(ptr, Term::NIL.word());
     Ok(target)
 }
 
@@ -404,17 +367,10 @@ pub(crate) fn native_prepare(
 // Port of erts/emulator/beam/jit/x86/process_main.cpp:265-312 (schedule_next after
 // erts_schedule: copy_in_registers, REDS_IN, `jmp c_p->i`), OTP-29.1.1.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn native_schedule_in(
-    process: &mut Process,
-    registers: &mut SchedulerRegisters,
-) -> NativeEntry {
+pub(crate) fn native_schedule_in(process: &mut Process, registers: &mut SchedulerRegisters) {
     registers.extra_tmp[1] = 0;
     registers.entry_return = 0;
     process.heap.set_native_allocation(true);
-    NativeEntry {
-        code_address: process.heap.abi.i as usize,
-        debug: crate::debug_env::slice::get(),
-    }
 }
 
 /// Enter native code at the prepared `c_p->i`; returns when the native code leaves to the

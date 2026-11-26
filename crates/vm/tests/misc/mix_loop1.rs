@@ -132,7 +132,7 @@ fn code_path_autoload_matches_otp() {
         .expect("erl");
     assert!(erl.success(), "erl autoload");
     let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/arinsal");
-    assert!(bin.is_file(), "build arinsal-cli before this test");
+    assert!(bin.is_file(), "build arinsal_erl_main before this test");
     let mut child = std::process::Command::new(&bin)
         .args(["-noshell", "-eval", &expr])
         .spawn()

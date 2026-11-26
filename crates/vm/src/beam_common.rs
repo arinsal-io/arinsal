@@ -2,7 +2,7 @@
 //!
 //! Port of erts/emulator/beam/beam_common.c, OTP-29.1.1.
 
-use crate::{Process, Vm};
+use crate::Process;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_maps::MapError;
 use arinsal_term::{Term, TermBuilder, exc};
@@ -204,19 +204,11 @@ pub extern "C" fn handle_error(
             trace,
             crate::native_helpers::exception_tag(class),
         );
-        let handler = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-            arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-                crate::native_bridge::next_catch(&mut Vm {}, process, reg, Some(ctx))
-            })
-        })
-        .flatten()
-        .expect("next_catch runs in the process's slice")
-        .expect("next_catch: exception trace event");
+        let handler =
+            crate::native_bridge::next_catch(process, reg).expect("next_catch: trace event");
         if handler != 0 {
-            process
-                .heap
-                .set_stack_pointer(process.heap.abi.stop.wrapping_add(arinsal_term::CP_WORDS));
-            process.heap.abi.ftrace = 0;
+            process.heap.abi.stop = process.heap.abi.stop.wrapping_add(arinsal_term::CP_WORDS);
+            process.heap.abi.ftrace = Term::NIL.word();
             return handler;
         }
         assert_eq!(process.heap.abi.catches, 0, "Catch not found");

@@ -54,7 +54,7 @@ pub(crate) struct Iovec<'a> {
     _storage: std::marker::PhantomData<&'a mut ErlNifIOVec>,
 }
 
-// SAFETY: these declarations match the NIF ABI symbols exported by arinsal-nif.
+// SAFETY: these declarations match the NIF ABI symbols exported by arinsal_nif.
 unsafe extern "C" {
     fn enif_alloc_binary(size: usize, out: *mut ErlNifBinary) -> c_int;
     fn enif_realloc_binary(binary: *mut ErlNifBinary, size: usize) -> c_int;

@@ -2,6 +2,7 @@
 mod test_support;
 
 use arinsal_term::MagicBin;
+use arinsal_term::raw::bitstring_br_val;
 use arinsal_term::{
     ExportEntry, FunEntry, HeapAlloc, Node, ProcessHeap, S_REDZONE, S_RESERVED, Term, TermBuilder,
     VecHeap, binary_owner, copy_term, exact_eq, global_atoms, make_hash2, size_object, to_owned,
@@ -617,6 +618,25 @@ fn live_binary_keeps_one_reference_per_binref_through_collections() {
     assert_eq!(heap.off_heap_count(), 1);
     heap.collect(&mut [], &mut [], 0);
     assert_eq!(token.ref_count(), Some(1));
+}
+
+#[test]
+fn br_val_names_the_binary_without_taking_a_count() {
+    arinsal_term::init_global_literals();
+    let mut heap = ProcessHeap::with_words(256);
+    let binary = TermBuilder::new(&mut heap).binary(&[7; 100]).unwrap();
+    let small = TermBuilder::new(&mut heap).binary(&[7; 8]).unwrap();
+    let br_val = bitstring_br_val(binary).expect("a 100 byte binary is reference counted");
+    let Some(owner) = binary_owner(binary) else {
+        panic!("a 100 byte binary is reference counted");
+    };
+    assert_eq!(br_val.as_ptr().cast_const(), owner.header_ptr());
+    let _again = bitstring_br_val(binary);
+    // The BinRef and `owner`: reading `br->val` added none.
+    assert_eq!(owner.ref_count(), Some(2));
+    // A heap bitstring has no `br`.
+    assert_eq!(bitstring_br_val(small), None);
+    assert_eq!(bitstring_br_val(Term::NIL), None);
 }
 
 #[test]

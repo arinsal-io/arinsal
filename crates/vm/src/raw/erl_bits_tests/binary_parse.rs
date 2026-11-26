@@ -1,4 +1,4 @@
-//! `cargo run -p arinsal-bits --release --example binary_parse`
+//! `cargo run -p arinsal_bits --release --example binary_parse`
 //! Mirrors `tools/bench/kernels/bench.erl`'s 1024-byte frame payload and parsing steps.
 use super::{invoke_erts_bs_start_match_3, process_with_heap};
 use arinsal_bits::{MatchOps, SegFlags};

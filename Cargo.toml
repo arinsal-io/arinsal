@@ -33,7 +33,7 @@ members = [
     "crates/sched",
     "crates/ets",
     "crates/pterm",
-    "crates/cli",
+    "crates/erl_main",
     "crates/args",
     "crates/erts_etc",
     "tools/gap_report",
@@ -46,32 +46,32 @@ license = "Apache-2.0"
 rust-version = "1.98"
 
 [workspace.dependencies]
-arinsal-spec = { path = "crates/spec" }
-arinsal-etf = { path = "crates/etf" }
-arinsal-beam = { path = "crates/beam" }
-arinsal-float = { path = "crates/float" }
-arinsal-term = { path = "crates/term" }
-arinsal-difftest = { path = "crates/difftest" }
-arinsal-arith = { path = "crates/arith" }
-arinsal-maps = { path = "crates/maps" }
-arinsal-bits = { path = "crates/bits" }
-arinsal-packet = { path = "crates/packet" }
-arinsal-nif-file = { path = "crates/nif-file" }
-arinsal-nif-buffer = { path = "crates/nif-buffer" }
-arinsal-nif-tty = { path = "crates/nif-tty" }
-arinsal-nif-tracer = { path = "crates/nif-tracer" }
-arinsal-nif-socket = { path = "crates/nif-socket" }
-arinsal-re = { path = "crates/re" }
-arinsal-zlib-sys = { path = "crates/zlib-sys" }
-arinsal-nif-zlib = { path = "crates/nif-zlib" }
-arinsal-nif = { path = "crates/nif" }
-arinsal-drv = { path = "crates/drv" }
-arinsal-loader = { path = "crates/loader" }
-arinsal-vm = { path = "crates/vm" }
-arinsal-sched = { path = "crates/sched" }
-arinsal-args = { path = "crates/args" }
-arinsal-ets = { path = "crates/ets" }
-arinsal-pterm = { path = "crates/pterm" }
+arinsal_spec = { path = "crates/spec" }
+arinsal_etf = { path = "crates/etf" }
+arinsal_beam = { path = "crates/beam" }
+arinsal_float = { path = "crates/float" }
+arinsal_term = { path = "crates/term" }
+arinsal_difftest = { path = "crates/difftest" }
+arinsal_arith = { path = "crates/arith" }
+arinsal_maps = { path = "crates/maps" }
+arinsal_bits = { path = "crates/bits" }
+arinsal_packet = { path = "crates/packet" }
+arinsal_nif_file = { path = "crates/nif-file" }
+arinsal_nif_buffer = { path = "crates/nif-buffer" }
+arinsal_nif_tty = { path = "crates/nif-tty" }
+arinsal_nif_tracer = { path = "crates/nif-tracer" }
+arinsal_nif_socket = { path = "crates/nif-socket" }
+arinsal_re = { path = "crates/re" }
+arinsal_zlib_sys = { path = "crates/zlib-sys" }
+arinsal_nif_zlib = { path = "crates/nif-zlib" }
+arinsal_nif = { path = "crates/nif" }
+arinsal_drv = { path = "crates/drv" }
+arinsal_loader = { path = "crates/loader" }
+arinsal_vm = { path = "crates/vm" }
+arinsal_sched = { path = "crates/sched" }
+arinsal_args = { path = "crates/args" }
+arinsal_ets = { path = "crates/ets" }
+arinsal_pterm = { path = "crates/pterm" }
 
 num-bigint = "0.4"
 num-traits = "0.2"
@@ -111,11 +111,11 @@ opt-level = 2
 
 # BeamAsm (the default execution mode) compiles every loaded module at load time; unoptimized
 # compiler crates made a debug VM boot take over ten seconds.
-[profile.dev.package.arinsal-a64]
+[profile.dev.package.arinsal_a64]
 opt-level = 2
-[profile.dev.package.arinsal-beamops]
+[profile.dev.package.arinsal_beamops]
 opt-level = 2
-[profile.dev.package.arinsal-beamasm]
+[profile.dev.package.arinsal_beamasm]
 opt-level = 2
-[profile.dev.package.arinsal-beamjit]
+[profile.dev.package.arinsal_beamjit]
 opt-level = 2

@@ -128,6 +128,7 @@ global_labels! {
     RaiseException = "raise_exception",
     RaiseExceptionNullExp = "raise_exception_null_exp",
     RaiseExceptionShared = "raise_exception_shared",
+    CatchEndShared = "catch_end_shared",
     FuncInfoShared = "i_func_info_shared",
     HandleMapGetBadmap = "handle_map_get_badmap",
     HandleMapGetBadkey = "handle_map_get_badkey",
@@ -318,6 +319,7 @@ impl BeamGlobalAssembler {
         ga.emit_i_test_yield_shared()?;
         ga.emit_context_switch_simplified()?;
         ga.emit_raise_fragments()?;
+        ga.emit_catch_end_shared(dispatch.add_stacktrace)?;
         ga.emit_receive_fragments()?;
         ga.emit_dispatch_fragments()?;
         ga.emit_map_fragments()?;
@@ -467,6 +469,11 @@ impl BeamGlobalAssembler {
     /// process exit.
     pub fn garbage_collect(&self) -> usize {
         self.get(GlobalLabels::GarbageCollect)
+    }
+
+    /// `get_catch_end_shared()`: completes a catch that received an exception.
+    pub fn catch_end_shared(&self) -> usize {
+        self.get(GlobalLabels::CatchEndShared)
     }
 
     /// `get_context_switch_simplified()`: ARG3 is stored in `c_p->i`; the live X count is in

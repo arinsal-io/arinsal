@@ -1,5 +1,5 @@
 [package]
-name = "arinsal-term"
+name = "arinsal_term"
 description = "Runtime term representation, atoms, heap building, ordering, hashing"
 version.workspace = true
 edition.workspace = true
@@ -13,8 +13,8 @@ workspace = true
 validate-terms = []
 
 [dependencies]
-arinsal-alloc = { path = "../alloc" }
-arinsal-etf.workspace = true
+arinsal_alloc = { path = "../alloc" }
+arinsal_etf.workspace = true
 arrayvec = "0.7.6"
 smallvec = "1.15.1"
 

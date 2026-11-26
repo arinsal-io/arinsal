@@ -220,17 +220,8 @@ pub(crate) fn error_info_term(options: Term) -> Option<Term> {
 pub(super) fn resume(
     vm: &mut Vm,
     p: &mut Process,
-    ctx: Option<&mut arinsal_sched::RunCtx<'_, crate::Process>>,
     mut trap: Trap,
 ) -> Result<Option<VmError>, VmError> {
-    // `save_stacktrace` consumes the flag; a trace that is not saved from the raising BIF must not
-    // leave it for a later exception.
-    if trap.trace.is_some() || trap.untrappable {
-        // A process without a cold part has nothing to clear: a raise allocates nothing.
-        if let Some(cold) = p.cold.as_mut() {
-            cold.apply_frame_released = 0;
-        }
-    }
     // Port of erts/emulator/beam/beam_common.c (`handle_error`), OTP-29.1.1: fvalue is the
     // process-heap root for the exception value while save_stacktrace may collect.
     p.heap.abi.exc.fvalue = trap.reason.tagged_word();
@@ -277,9 +268,8 @@ pub(super) fn resume(
             trace,
             crate::native_helpers::exception_tag(trap.class),
         );
-        let handler = crate::native_bridge::next_catch(vm, p, reg, ctx)?;
+        let handler = crate::native_bridge::next_catch(p, reg)?;
         if handler != 0 {
-            p.exc_class = Some(trap.class);
             // `next_catch` leaves `stop` at its last inspected CP, or at the initial
             // interpreter E when this stack contains no CP. The native handle_error caller
             // has an implicit LR continuation to pop; this interpreter caller does not.

@@ -5,12 +5,14 @@
 
 use crate::{Process, VmError};
 use arinsal_etf::OwnedTerm;
+#[cfg(test)]
+use arinsal_term::TermBuilder;
 use arinsal_term::exc::Class;
 use arinsal_term::{
     Atom, ErtsCodeMfa, HeapAlloc, HeapFactory, ProcessHeapHandle, TemporaryHeapFactory, Term,
-    TermBuilder, TermKind, cons_at, from_owned, global_atoms, to_owned, tuple2_at, tuple4_at,
+    TermKind, atoms, cons_at, from_owned, global_atoms, to_owned, tuple2_at, tuple4_at,
 };
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// `struct StackTrace` words after the bignum header: `freason`, `pc`, `current`, and `depth`
 /// with `max_depth` sharing one word (two C `int`s), as in erts/emulator/beam/error.h:222-230.
@@ -25,13 +27,6 @@ fn stacktrace_depth_word(depth: usize, max_depth: usize) -> u64 {
 /// `(depth, max_depth)` of a `StackTrace` depth word.
 fn stacktrace_depths(word: u64) -> (usize, usize) {
     ((word as u32) as usize, (word >> 32) as usize)
-}
-
-fn halloc<T>(result: Result<T, arinsal_term::TermError>, what: &str) -> T {
-    match result {
-        Ok(value) => value,
-        Err(error) => unreachable!("HAlloc {what}: {error:?}"),
-    }
 }
 
 /// Fields stored in OTP's `struct StackTrace` bignum allocation.
@@ -183,11 +178,21 @@ pub(crate) fn make_arglist(p: &mut Process, registers: *const u64, arity: usize)
     args
 }
 
-/// Port of erts/emulator/beam/beam_common.c:782 (gather_stacktrace), OTP-29.1.1.
+// Port of erts/emulator/beam/beam_common.c:782-837 (gather_stacktrace), OTP-29.1.1.
 fn gather_stacktrace(p: &Process, trace: crate::raw::stacktrace::StackTrace) {
+    use crate::beam_jit_main::{
+        beam_call_trace_return, beam_exception_trace, beam_return_to_trace, beam_return_trace,
+    };
+    use crate::trace::{
+        BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ, BEAM_RETURN_TO_TRACE_FRAME_SZ,
+        BEAM_RETURN_TRACE_FRAME_SZ,
+    };
+    use arinsal_term::CP_WORDS;
+
     let max_depth = trace.max_depth();
-    let mut depth = trace.depth();
+    let depth = trace.depth();
     if depth >= max_depth {
+        debug_assert_eq!(depth, max_depth);
         return;
     }
     let mut prev = if depth > 0 {
@@ -195,28 +200,31 @@ fn gather_stacktrace(p: &Process, trace: crate::raw::stacktrace::StackTrace) {
     } else {
         trace.pc()
     };
-    let words = p.heap.stack_raw_words();
-    let mut index = 0usize;
-    while let Some(&word) = words.get(index) {
-        index += 1;
+    let mut ptr = p.heap.abi.stop;
+    let stack_start = p.heap.abi.hend;
+    while ptr < stack_start {
+        let word = crate::raw::beam_common_ffi::read_word(ptr, 0);
         if !arinsal_term::is_cp(word) {
+            ptr = ptr.wrapping_add(1);
             continue;
         }
         let return_address = word as usize;
-        if let Some(kind) = crate::trace::TraceFrameKind::of(return_address) {
-            index = index.saturating_add(kind.data_words());
-            continue;
-        }
-        if return_address == prev {
-            continue;
-        }
-        prev = return_address;
-        // BEAMASM: continuation pointers point after the call; subtract one byte so the
-        // location is inside the call instruction (beam_common.c:823-834).
-        trace.push(return_address.wrapping_sub(1));
-        depth += 1;
-        if depth == max_depth {
-            break;
+        if return_address == beam_return_trace() || return_address == beam_exception_trace() {
+            ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_TRACE_FRAME_SZ);
+        } else if return_address == beam_call_trace_return() {
+            ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ);
+        } else if return_address == beam_return_to_trace() {
+            ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_TO_TRACE_FRAME_SZ);
+        } else {
+            if return_address != prev {
+                prev = return_address;
+                // BEAMASM return addresses point after the call. Save a PC inside it.
+                trace.push(return_address.wrapping_sub(1));
+                if trace.depth() == max_depth {
+                    break;
+                }
+            }
+            ptr = ptr.wrapping_add(CP_WORDS);
         }
     }
 }
@@ -246,52 +254,64 @@ fn is_non_bif_exception(mfa: &ErtsCodeMfa) -> bool {
         || (function == tagged_atom(arinsal_term::atoms::THROW) && arity == 1)
 }
 
+// Port of erts/emulator/beam/beam_common.c:924-987 (save_stacktrace), OTP-29.1.1.
 fn format_module_for(module: u64) -> Option<Atom> {
-    let module = crate::native_hooks::from_raw(module).as_atom()?;
-    trace_atoms()
-        .format_modules
-        .iter()
-        .find(|(bif, _)| *bif == module)
-        .map(|(_, format)| *format)
+    match crate::native_hooks::from_raw(module).as_atom()? {
+        atoms::ATOMICS
+        | atoms::COUNTERS
+        | atoms::ERLANG
+        | atoms::ERTS_INTERNAL
+        | atoms::PERSISTENT_TERM => Some(atoms::ERL_ERTS_ERRORS),
+        atoms::CODE | atoms::OS => Some(atoms::ERL_KERNEL_ERRORS),
+        atoms::BINARY
+        | atoms::ETS
+        | atoms::LISTS
+        | atoms::MAPS
+        | atoms::MATH
+        | atoms::RE
+        | atoms::UNICODE => Some(atoms::ERL_STDLIB_ERRORS),
+        _ => None,
+    }
 }
 
 /// Port of erts/emulator/beam/beam_common.c:880 (`save_stacktrace`), OTP-29.1.1.
 ///
-/// Fills `c_p->ftrace` with `{StackTrace, Args, ErrorInfo}` and returns that term.
+/// Fills `c_p->ftrace` with `{StackTrace, Args, ErrorInfo}`.
 pub(super) fn save_stacktrace(
     p: &mut Process,
     pc: usize,
     registers: *const u64,
     bif_mfa: *const ErtsCodeMfa,
     mut args: Term,
-) -> Term {
-    if let Some(cold) = p.cold.as_mut() {
-        cold.apply_frame_released = 0;
-    }
+) {
+    use crate::raw::stacktrace::{STACKTRACE_TRACE_OFFSET_WORDS, StackTrace};
+    use arinsal_term::exc::{EXC_ERROR_3, EXF_HAS_EXT_INFO};
+
     let max_depth = crate::erl_init::erts_backtrace_depth().saturating_sub(1);
     let freason = p.heap.abi.exc.freason;
-    let (saved_trace, stack_trace) =
-        crate::raw::stacktrace::StackTrace::allocate(&mut p.heap, freason, max_depth);
+    let words = STACKTRACE_TRACE_OFFSET_WORDS + max_depth;
+    let saved_trace = StackTrace::initialize(p.heap.alloc_halloc(words), freason, max_depth);
     let mut error_info = Term::NON_VALUE;
 
-    let mut bif = false;
-    if !bif_mfa.is_null() {
-        let mfa = crate::natives::raw::code_mfa(bif_mfa as usize);
-        if !is_non_bif_exception(mfa) {
-            bif = true;
-            saved_trace.set_current(bif_mfa);
-            if max_depth > 0 {
-                saved_trace.push(pc);
-            }
-            saved_trace.set_pc(0);
-            if let Some(format_module) = format_module_for(mfa.module) {
-                error_info = bif_format_error_info(p, format_module);
-            }
-            args = make_arglist(p, registers, mfa.arity);
+    let mfa = (!bif_mfa.is_null()).then(|| crate::natives::raw::code_mfa(bif_mfa as usize));
+    if let Some(mfa) = mfa.filter(|mfa| !is_non_bif_exception(mfa)) {
+        saved_trace.set_current(bif_mfa);
+        if max_depth > 0 {
+            saved_trace.push(pc);
         }
-    }
-    if !bif {
-        if p.heap.abi.exc.freason & arinsal_term::exc::EXF_HAS_EXT_INFO != 0 {
+        saved_trace.set_pc(0);
+        if let Some(format_module) = format_module_for(mfa.module) {
+            let cause = (freason & EXF_HAS_EXT_INFO != 0)
+                .then(|| crate::native_hooks::from_raw(p.heap.abi.exc.fvalue));
+            error_info = crate::raw::stacktrace::format_error_info(
+                &mut p.heap,
+                Term::atom(format_module),
+                cause,
+            );
+        }
+        args = make_arglist(p, registers, mfa.arity);
+    } else {
+        if bif_mfa.is_null() && freason & EXF_HAS_EXT_INFO != 0 {
             let value = crate::native_hooks::from_raw(p.heap.abi.exc.fvalue);
             if value.classify() == TermKind::Map {
                 error_info = value;
@@ -311,49 +331,15 @@ pub(super) fn save_stacktrace(
             saved_trace.set_pc(pc);
         }
     }
-    if freason == arinsal_term::exc::EXC_ERROR_3 {
+    if freason == EXC_ERROR_3 {
         error_info = crate::native_hooks::from_raw(p.heap.abi.exc.fvalue);
     }
 
     let package_words = 4 + if error_info.is_non_value() { 0 } else { 5 };
     let mut hp = p.heap.alloc_halloc(package_words);
-    let ftrace = crate::raw::stacktrace::package(
-        &mut hp,
-        stack_trace,
-        args,
-        error_info,
-        Term::atom(trace_atoms().error_info),
-    );
+    let ftrace = crate::raw::stacktrace::package(&mut hp, saved_trace.boxed(), args, error_info);
     p.heap.abi.ftrace = crate::native_hooks::raw(ftrace);
     gather_stacktrace(p, saved_trace);
-    ftrace
-}
-
-fn bif_format_error_info(p: &mut Process, format_module: Atom) -> Term {
-    let atoms = trace_atoms();
-    let ext_info = p.heap.abi.exc.freason & arinsal_term::exc::EXF_HAS_EXT_INFO != 0;
-    let cause = crate::native_hooks::from_raw(p.heap.abi.exc.fvalue);
-    let mut heap = ProcessHeapHandle(&mut p.heap);
-    let mut builder = TermBuilder::new(&mut heap);
-    if ext_info {
-        let keys = halloc(
-            builder.tuple(&[Term::atom(atoms.cause), Term::atom(atoms.module)]),
-            "BIF error_info keys",
-        );
-        halloc(
-            builder.flatmap_with_key_tuple(keys, &[cause, Term::atom(format_module)]),
-            "BIF error_info map",
-        )
-    } else {
-        let keys = halloc(
-            builder.tuple(&[Term::atom(atoms.module)]),
-            "BIF error_info keys",
-        );
-        halloc(
-            builder.flatmap_with_key_tuple(keys, &[Term::atom(format_module)]),
-            "BIF error_info map",
-        )
-    }
 }
 
 /// Convert a live `TopFrame` into erts' `save_stacktrace` arguments.
@@ -416,7 +402,8 @@ pub(super) fn save_from_top(
     } else {
         owned_regs.as_slice()
     };
-    save_stacktrace(p, pc, regs.as_ptr().cast(), bif_mfa, args)
+    save_stacktrace(p, pc, regs.as_ptr().cast(), bif_mfa, args);
+    crate::native_hooks::from_raw(p.heap.abi.ftrace)
 }
 
 fn apply_top_error_info(p: &mut Process, info: BifErrorInfo) {
@@ -550,43 +537,6 @@ pub(super) fn set_raw_class(_p: &mut Process, term: Term, class: Class) -> bool 
             true
         })
         .unwrap_or(false)
-}
-
-struct TraceAtoms {
-    module: Atom,
-    cause: Atom,
-    format_modules: [(Atom, Atom); 14],
-    error_info: Atom,
-}
-
-fn trace_atoms() -> &'static TraceAtoms {
-    static ATOMS: OnceLock<TraceAtoms> = OnceLock::new();
-    ATOMS.get_or_init(|| {
-        let table = global_atoms();
-        let intern = |name| table.intern(name).expect("stacktrace atom is valid");
-        TraceAtoms {
-            module: intern("module"),
-            cause: intern("cause"),
-            format_modules: [
-                ("atomics", "erl_erts_errors"),
-                ("counters", "erl_erts_errors"),
-                ("erlang", "erl_erts_errors"),
-                ("erts_internal", "erl_erts_errors"),
-                ("persistent_term", "erl_erts_errors"),
-                ("code", "erl_kernel_errors"),
-                ("os", "erl_kernel_errors"),
-                ("binary", "erl_stdlib_errors"),
-                ("ets", "erl_stdlib_errors"),
-                ("lists", "erl_stdlib_errors"),
-                ("maps", "erl_stdlib_errors"),
-                ("math", "erl_stdlib_errors"),
-                ("re", "erl_stdlib_errors"),
-                ("unicode", "erl_stdlib_errors"),
-            ]
-            .map(|(bif, format)| (intern(bif), intern(format))),
-            error_info: intern("error_info"),
-        }
-    })
 }
 
 use crate::beam_ranges::{FunctionInfo, erts_lookup_function_info, erts_set_current_function};
@@ -789,15 +739,8 @@ pub(super) fn build_for_process_info(
 
 /// Handler address of a stack word that is a catch tag of native code.
 pub(crate) fn native_catch_address(term: Term) -> Option<usize> {
-    if term.tagged_word() & 63 != 0x1b || term.classify() != TermKind::Catch {
-        return None;
-    }
-    // SAFETY: CATCH is an immediate and carries no heap pointer.
-    let payload = unsafe { term.raw_bits() } >> 6;
-    if payload >> 32 != 0 {
-        return None;
-    }
-    crate::native_bridge::native_catch(u32::try_from(payload).ok()?)
+    let word = term.tagged_word();
+    crate::beam_catches::is_catch(word).then(|| crate::beam_catches::catch_pc(word))
 }
 
 fn atom(name: &str) -> Result<Term, VmError> {
