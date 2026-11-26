@@ -16,7 +16,6 @@ use arinsal_beamjit::LoaderEnv;
 use arinsal_etf::BigInt;
 use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, global_atoms};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -37,7 +36,7 @@ struct X86LoaderEnv<'a> {
     dynamic_integer_literals: RefCell<Vec<u64>>,
     literals: Vec<u64>,
     added_literals: RefCell<Vec<Option<u64>>>,
-    zero_capture_funs: HashMap<u32, u64>,
+    lambda_literals: RefCell<Vec<Option<u64>>>,
     bif_imports: Vec<usize>,
 }
 
@@ -58,26 +57,12 @@ impl<'a> X86LoaderEnv<'a> {
         // Port of erts/emulator/beam/generators.tab:255-295 (gen.create_local_record): the
         // definition literal of every record follows the BEAM literals.
         literals.extend(module.record_defs.iter().map(|cons| raw_word(*cons)));
-        // Port of erts/emulator/beam/jit/asm_load.c:1213-1222 (a lambda without free variables
-        // is a literal fun of its fun entry), OTP-29.1.1.
-        let mut zero_capture_funs = HashMap::new();
-        for lambda in beam.lambdas.iter().filter(|lambda| lambda.num_free == 0) {
-            let slot = module
-                .funs
-                .iter()
-                .find(|slot| slot.entry.old_index == lambda.index)
-                .ok_or_else(|| format!("zero-capture fun {} has no loaded entry", lambda.index))?;
-            let term = TermBuilder::new(literal_heap)
-                .local_fun(&slot.entry, &[])
-                .map_err(|error| format!("zero-capture fun {}: {error:?}", lambda.index))?;
-            zero_capture_funs.insert(lambda.index, raw_word(term));
-        }
         Ok(Self {
             literal_heap: RefCell::new(literal_heap),
             dynamic_integer_literals: RefCell::new(Vec::new()),
             literals,
             added_literals: RefCell::new(Vec::new()),
-            zero_capture_funs,
+            lambda_literals: RefCell::new(vec![None; beam.lambdas.len()]),
             bif_imports,
         })
     }
@@ -166,11 +151,13 @@ impl LoaderEnv for X86LoaderEnv<'_> {
         self.make_integer(value)
     }
 
-    fn zero_capture_fun(&self, _beam: &BeamFile, lambda: u32) -> Result<u64, String> {
-        self.zero_capture_funs
-            .get(&lambda)
-            .copied()
-            .ok_or_else(|| format!("lambda {lambda} has no fun without free variables"))
+    // Port of erts/emulator/beam/generators.tab (MakeLiteralFun), OTP-29.1.1.
+    fn zero_capture_fun(&self, beam: &BeamFile, lambda: u32) -> Result<u64, String> {
+        let mut literals = self.lambda_literals.borrow_mut();
+        let (literal, arity) = lambda_literal(&mut literals, beam, lambda)?;
+        Ok(*literal.get_or_insert_with(|| {
+            arinsal_term::raw::unbound_lambda_literal(&mut self.literal_heap.borrow_mut(), arity)
+        }))
     }
 
     fn tuple_literal(&self, elements: &[u64]) -> Result<u64, String> {
@@ -225,7 +212,7 @@ impl LoaderEnv for X86LoaderEnv<'_> {
 // (LoaderState.ba), OTP-29.1.1.
 pub(crate) struct CompiledVersion {
     /// `stp->ba` until the finalize; then deleted.
-    ba: Mutex<Option<BeamModuleAssembler>>,
+    ba: Option<BeamModuleAssembler>,
     /// `executable_region` / `writable_region`.
     memory: Mutex<CodeMemory>,
     code_start: usize,
@@ -234,10 +221,9 @@ pub(crate) struct CompiledVersion {
     catch_head: AtomicU32,
     /// `beamasm_get_code(ba, entry->label)` of every export.
     export_addresses: Vec<(Mfa, usize)>,
-    /// Each lambda's fun entry and `beamasm_get_lambda` code.
-    lambda_targets: Vec<(u32, Arc<arinsal_term::FunEntry>, usize)>,
-    literal_heap: Mutex<Option<Arc<VecHeap>>>,
-    _module_literals: arinsal_loader::LiteralArea,
+    /// `stp->lambda_literals` until the finalizer fills the entry words.
+    lambda_literals: Vec<Option<u64>>,
+    literal_area: arinsal_loader::LiteralArea,
     /// `inst_p->code_hdr`: executable address of the module's `BeamCodeHeader`.
     code_hdr: usize,
     /// The coverage tables the code header points at (`hdr->coverage`).
@@ -412,50 +398,61 @@ impl CompiledVersion {
     /// module assembler is deleted.
     // Port of erts/emulator/beam/jit/asm_load.c:1135-1235 (beam_load_finalize_code), OTP-29.1.1.
     pub(crate) fn install(
-        self: &Arc<Self>,
+        &mut self,
+        staging: &crate::code_ix::Staging,
         module: &arinsal_loader::Module,
+        beam: &BeamFile,
+        uniq: [u8; 16],
         deferred: bool,
-    ) -> bool {
-        let Some(ba) = self
-            .ba
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        else {
-            return false;
-        };
+    ) {
+        let ba = self.ba.take().expect("prepared module assembler");
         // erts_update_ranges.
         crate::native_bridge::register_native_module(self.code_hdr, self.code_end);
-        let patched = self.with_memory(|rw| -> Result<(), arinsal_beamasm::beam_asm::AsmError> {
-            // inst_p->catches = beamasm_patch_catches(stp->ba, stp->writable_region).
-            let catches = arinsal_beamjit::beamasm_patch_catches(&ba, rw)?;
-            self.catch_head.store(catches, Ordering::Relaxed);
-            for (index, entry, _) in &self.lambda_targets {
-                let fe = Arc::as_ptr(entry) as usize;
-                arinsal_beamjit::beamasm_patch_lambda(&ba, rw, *index, fe)?;
-            }
-            Ok(())
-        });
-        if patched.is_err() {
-            return false;
-        }
-        let code_index = crate::code_ix::global().staging();
-        for (_, entry, target) in &self.lambda_targets {
-            entry.set_fun_code(code_index, *target);
-        }
-        publish_module(module, &self.export_addresses, deferred, |imports| {
+        let catches = self
+            .with_memory(|rw| arinsal_beamjit::beamasm_patch_catches(&ba, rw))
+            .expect("catch sites are in the prepared code");
+        self.catch_head.store(catches, Ordering::Relaxed);
+        crate::export::finish_loading(
+            staging,
+            module,
+            &self.export_addresses,
+            deferred,
+            |imports| {
+                self.with_memory(|rw| {
+                    for (index, import) in imports.iter().enumerate() {
+                        let import = Arc::as_ptr(import) as usize;
+                        arinsal_beamjit::beamasm_patch_import(&ba, rw, index as u32, import)
+                            .expect("import slot is inside the module's code");
+                    }
+                });
+            },
+        );
+        let literals = std::mem::take(&mut self.lambda_literals);
+        let code_ix = staging.ix();
+        staging.with(|tables| {
             self.with_memory(|rw| {
-                for (index, import) in imports.iter().enumerate() {
-                    let import = Arc::as_ptr(import) as usize;
-                    arinsal_beamjit::beamasm_patch_import(&ba, rw, index as u32, import)
-                        .expect("import slot is inside the module's code");
+                for (index, (lambda, literal)) in beam.lambdas.iter().zip(literals).enumerate() {
+                    let index = index as u32;
+                    let entry = put_lambda(tables, module.name_atom, uniq, index, lambda);
+                    if let Some(literal) = literal {
+                        raw::bind_lambda_literal(literal, &entry);
+                    }
+                    let target = arinsal_beamjit::beamasm_get_lambda(&ba, index)
+                        .expect("prepared lambda trampoline");
+                    entry.set_fun_code(code_ix, target);
+                    arinsal_beamjit::beamasm_patch_lambda(
+                        &ba,
+                        rw,
+                        index,
+                        Arc::as_ptr(&entry) as usize,
+                    )
+                    .expect("lambda patch sites are in the prepared code");
                 }
             });
         });
-        true
     }
 
-    /// Releases the version's catches and queues its literals for release.
+    /// Releases the version's catches and code range and queues its literal area.
     // Port of erts/emulator/beam/beam_bif_load.c:2269-2341 (purge complete:
     // beam_catches_delmod, erts_queue_release_literals), OTP-29.1.1.
     pub(crate) fn unpublish(&self) {
@@ -469,17 +466,8 @@ impl CompiledVersion {
             code.active(),
         );
         crate::native_bridge::unregister_native_module(self.code_hdr);
-        self.retire_literals();
-    }
-
-    fn retire_literals(&self) {
-        let heap = self
-            .literal_heap
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(heap) = heap {
-            arinsal_pterm::global_store().retire_module_area(heap);
+        if let Some(area) = self.literal_area.take() {
+            arinsal_pterm::global_store().retire_module_area(area);
         }
     }
 
@@ -823,8 +811,15 @@ pub(crate) fn compile(
 ) -> Option<Arc<CompiledVersion>> {
     arinsal_loader::file_atoms(beam).ok()?;
     let bif_imports = bif_imports(module);
-    let mut literal_heap = Box::new(VecHeap::new_literal());
-    let env = X86LoaderEnv::new(beam, module, &mut literal_heap, bif_imports).ok()?;
+    let literal_area = module.literal_area();
+    let mut literal_heap = literal_area.take().expect("prepared literal heap");
+    let env = X86LoaderEnv::new(
+        beam,
+        module,
+        Arc::get_mut(&mut literal_heap).expect("loader owns its literals"),
+        bif_imports,
+    )
+    .ok()?;
     let debugger_flags = if line_breakpoints {
         ERTS_DEBUGGER_LINE_BREAKPOINTS
     } else {
@@ -1031,6 +1026,7 @@ pub(crate) fn compile(
         let string_table = ba.get_rodata("str")?;
         arinsal_beamjit::beamasm_patch_strings(&ba, &mut memory, string_table).ok()?;
     }
+    let lambda_literals = env.lambda_literals.replace(Vec::new());
     drop(env);
     if module.awaits_native_functions()
         && let Err(error) = module.finish_native(beam, &functions)
@@ -1053,28 +1049,16 @@ pub(crate) fn compile(
             arinsal_beamjit::beamasm_get_code(&ba, export.label)?,
         ));
     }
-    // Port of erts/emulator/beam/jit/asm_load.c:1196-1225 (fun entries and their code).
-    let mut lambda_targets = Vec::with_capacity(beam.lambdas.len());
-    for lambda in &beam.lambdas {
-        let entry = module
-            .funs
-            .iter()
-            .find(|slot| slot.entry.old_index == lambda.index)?
-            .entry
-            .clone();
-        let code = arinsal_beamjit::beamasm_get_lambda(&ba, lambda.index)?;
-        lambda_targets.push((lambda.index, entry, code));
-    }
+    literal_area.install(literal_heap);
     Some(Arc::new(CompiledVersion {
-        ba: Mutex::new(Some(ba)),
+        ba: Some(ba),
         memory: Mutex::new(memory),
         code_start,
         code_end,
         catch_head: AtomicU32::new(crate::beam_catches::BEAM_CATCHES_NIL),
         export_addresses,
-        lambda_targets,
-        literal_heap: Mutex::new(Some(Arc::from(literal_heap))),
-        _module_literals: module.literal_area(),
+        lambda_literals,
+        literal_area,
         code_hdr,
         _coverage_owner: coverage,
         _line_coverage_valid_owner: line_coverage_valid,

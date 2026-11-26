@@ -7,7 +7,7 @@ use arinsal_beamasm::{
     fun::{FunCallTag, FunResolver},
     module::{ArgVal, BeamModuleAssembler, FinalizedModule},
 };
-use arinsal_term::{ExportEntry, ProcessHeap, TermBuilder, global_atoms};
+use arinsal_term::{ERTS_ADDRESSV_SIZE, export_get_or_make_stub, export_lambda, global_atoms};
 use similar_asserts::assert_eq;
 
 extern "C" fn resolve_normal(
@@ -118,7 +118,7 @@ fn native_i_make_fun3() {
     asm.emit_i_func_label(1).unwrap();
     asm.emit_i_make_fun3(
         ArgVal::X(1),
-        0x1234,
+        0,
         3,
         &[ArgVal::Immediate(79), ArgVal::Immediate(111)],
     )
@@ -128,7 +128,8 @@ fn native_i_make_fun3() {
         e.ret(Gpr::x(30))
     })
     .unwrap();
-    let module = asm.finalize().unwrap();
+    let mut module = asm.finalize().unwrap();
+    FinalizedModule::patch_lambda(&mut module.memory, &module.lambda_patches[&0], 0x1234).unwrap();
     let mut heap = [0u64; 16];
     let mut header = ProcessHeader {
         htop: heap.as_mut_ptr(),
@@ -163,9 +164,9 @@ fn native_i_make_fun3_entry_matches_interpreter_layout() {
     let mut asm = BeamModuleAssembler::new();
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
-    asm.emit_i_make_fun3_entry(
+    asm.emit_i_make_fun3(
         ArgVal::X(1),
-        entry_ptr as usize,
+        0,
         1,
         &[ArgVal::Immediate(79), ArgVal::Immediate(111)],
     )
@@ -176,7 +177,13 @@ fn native_i_make_fun3_entry_matches_interpreter_layout() {
         e.ret(Gpr::x(30))
     })
     .unwrap();
-    let module = asm.finalize().unwrap();
+    let mut module = asm.finalize().unwrap();
+    FinalizedModule::patch_lambda(
+        &mut module.memory,
+        &module.lambda_patches[&0],
+        entry_ptr as usize,
+    )
+    .unwrap();
     let mut heap = [0u64; 16];
     let mut header = ProcessHeader {
         htop: heap.as_mut_ptr(),
@@ -335,21 +342,16 @@ fn native_i_call_fun2_exported_fun_m_f_1() {
     target_code(&mut asm, 2, true, false);
     let module = asm.finalize().unwrap();
 
-    let mut term_heap = ProcessHeap::with_words(8);
-    let mut builder = TermBuilder::new(&mut term_heap);
     let module_atom = global_atoms().intern("m").unwrap();
     let function_atom = global_atoms().intern("f").unwrap();
     // A node-owned export entry: its addresses enter the target in every code index, like
     // erts' `Export.dispatch`, and a fun of it is called through them.
     let target = module.entries[&2] as usize;
-    let entry = std::sync::Arc::new(ExportEntry::with_addresses(
-        module_atom,
-        function_atom,
-        1,
-        target,
-        target,
-    ));
-    let export_term = builder.export_fun(entry);
+    let entry = export_get_or_make_stub(module_atom, function_atom, 1);
+    for ix in 0..ERTS_ADDRESSV_SIZE {
+        entry.set_address(ix, target);
+    }
+    let export_term = export_lambda(module_atom, function_atom, 1);
     let export_bits = arinsal_beamasm::rt::term_bits(export_term);
 
     let mut header = ProcessHeader {

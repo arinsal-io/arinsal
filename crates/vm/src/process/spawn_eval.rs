@@ -382,7 +382,8 @@ impl Runtime {
         crate::natives::init_trap_exports();
         let port_layout = arinsal_term::ptab::port_table_layout();
         let port_ids = PtabIdRing::new(port_layout.max());
-        let (ets, named_ets) = arinsal_ets::Registry::new_with_named_index::<Process>();
+        arinsal_ets::init_db();
+        let ets = arinsal_ets::Db::new();
         let erts_trace_session_0 = crate::trace::ErtsTraceSession::legacy();
         let trace_session_list = crate::trace::raw::TraceSessionList::new();
         let trace_cleaner_lists = crate::trace::raw::TraceCleanerLists::new();
@@ -411,7 +412,6 @@ impl Runtime {
             system_monitor_flags: AtomicU8::new(0),
             long_message_queues: Mutex::new(Vec::new()),
             port_ids,
-            named_ets,
             ets: std::sync::RwLock::new(ets),
             code_mod_permission: Mutex::new(crate::natives::code::CodeModPermission::default()),
             trace_finish: Mutex::new(None),
@@ -437,6 +437,7 @@ impl Runtime {
             workers,
             // erl_init.c (erl_start): count the system message dispatcher and I/O poll threads.
             additional_managed_threads: 1 + crate::check_io::erts_no_poll_threads(),
+            additional_unmanaged_threads: 0,
             // Port of erl_process.c:9633-9638 (erts_schedule's selected context_reds),
             // OTP-29.1.1.
             reductions: crate::erl_init::modified_timing_context_reds().unwrap_or(4_000),

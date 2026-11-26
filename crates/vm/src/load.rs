@@ -1,4 +1,5 @@
 //! Module loading and code index management.
+//! Port of erts/emulator/beam/beam_load.c, OTP-29.1.1.
 
 use super::*;
 use crate::code_ix::{code_tables, erts_active_code_ix};
@@ -156,12 +157,51 @@ pub(crate) fn native_code_contains(
 impl CodeMeta {
     /// The metadata of a module that takes over its parsed file.
     /// The bytes themselves are not kept: erts discards the file after `beam_load`.
-    pub(crate) fn from_beam_owned(beam: BeamFile, bytes: &[u8]) -> Self {
+    fn from_beam_owned(beam: BeamFile, md5: [u8; 16]) -> Self {
         Self {
-            md5: arinsal_loader::module_uniq(bytes).ok(),
+            md5: Some(md5),
             beamasm: None,
             debug_table: beam.debug_table(),
             beam,
+        }
+    }
+}
+
+/// Loader-owned code between `erts_prepare_loading` and `erts_finish_loading`.
+// Port of erts/emulator/beam/beam_load.c:125-239 and jit/asm_load.c:47-215,221,
+// OTP-29.1.1. Dropping the owner releases its parsed tables and uncommitted native code.
+pub(crate) struct PreparedLoading {
+    pub(crate) module: Module,
+    pub(crate) meta: CodeMeta,
+}
+
+impl PreparedLoading {
+    /// Whether the emitted code has an `on_load` entry point.
+    pub(crate) fn has_on_load(&self) -> bool {
+        self.meta
+            .beamasm
+            .as_ref()
+            .and_then(|native| native.on_load_address())
+            .is_some()
+    }
+}
+
+/// Failure while preparing BEAM code before staging.
+pub(crate) enum PrepareLoadingError {
+    Decode(arinsal_beam::BeamError),
+    Module(VmError),
+    Compile(arinsal_beamjit::CompileError),
+    MissingNative,
+}
+
+impl PrepareLoadingError {
+    /// Converts a host loader failure to the VM's module-load error.
+    pub(crate) fn into_vm_error(self) -> VmError {
+        match self {
+            Self::Decode(error) => VmError::Load(error.to_string()),
+            Self::Module(error) => error,
+            Self::Compile(error) => VmError::Load(error.to_string()),
+            Self::MissingNative => VmError::Load("native code generation failed".into()),
         }
     }
 }
@@ -368,10 +408,6 @@ pub(crate) fn parse_bif_mfa(line: &str) -> Option<(String, String, u8)> {
     Some((module.to_owned(), name.to_owned(), arity.parse().ok()?))
 }
 
-pub(crate) fn path_charlist(path: &Path) -> arinsal_etf::OwnedTerm {
-    arinsal_etf::OwnedTerm::charlist(&path.display().to_string())
-}
-
 // g_code_fix
 struct SlotTable<'a> {
     modules: &'a mut Vec<Arc<Module>>,
@@ -505,11 +541,11 @@ impl CodeTables {
         self.funs.get(&FunKey::from(candidate)).cloned()
     }
 
-    /// Canonicalizes the module's lambda slots through the staged global fun table.
-    pub(crate) fn intern_fun_entries(&mut self, module: &mut Module) {
-        for slot in &mut module.funs {
-            slot.entry = self.intern_fun_entry(Arc::clone(&slot.entry));
-        }
+    /// Puts a loader template into the staging fun table, allocating only a new entry.
+    // Port of erts/emulator/beam/erl_fun.c:286-296 (erts_fun_entry_put), OTP-29.1.1.
+    pub(crate) fn put_fun_entry(&mut self, template: FunEntry) -> Arc<FunEntry> {
+        let key = FunKey::from(&template);
+        Arc::clone(self.funs.entry(key).or_insert_with(|| Arc::new(template)))
     }
 
     /// Applies `fun_stage` to every active-table entry when code staging starts.
@@ -573,11 +609,12 @@ impl CodeTables {
         if self.module_live.get(id).copied() == Some(true)
             && let Some(module) = self.modules.get(id)
         {
-            crate::code_ix::global().release_native_fns(module);
             let key = nif_key(&module.name, id);
             self.loaded_nifs.remove(&key);
             crate::natives::nif::unload_instance(id);
-            if let Some(area) = self.modules[id].literal_area().take() {
+            if native.is_none()
+                && let Some(area) = module.literal_area().take()
+            {
                 arinsal_pterm::global_store().retire_module_area(area);
             }
         }
@@ -617,16 +654,6 @@ pub(crate) fn retract_module_records(module: &str) {
 }
 
 // VM load implementation.
-
-/// Modules of `erlang:finish_loading/1` staged in an ended staging area, waiting for the
-/// loader's code barrier before the commit.
-pub(crate) struct StagedLoad {
-    /// `None` when the staging area was nested in an outer one, which commits it.
-    pub(crate) ended: Option<crate::code_ix::EndedStaging>,
-    /// Names of the staged modules.
-    pub(crate) names: Vec<String>,
-    pub(crate) on_load: Vec<String>,
-}
 
 impl Vm {
     /// The node's code-loading handle, built once by `erl_init` (erl_init.c) after the global
@@ -697,23 +724,29 @@ impl Vm {
         Ok(())
     }
 
-    /// Prepares a module instance for BeamAsm from a parsed BEAM file: its tables, the
-    /// coverage table and debugger lines, the fun identities and the import targets.
-    pub(crate) fn prepare_module(
+    /// Parses and emits a BEAM module before a code index is staged.
+    // Port of erts/emulator/beam/beam_load.c:125-239 (erts_prepare_loading/load_code) and
+    // jit/asm_load.c:47-215 (beam_load_prepare_emit/beam_load_finish_emit), OTP-29.1.1.
+    pub(crate) fn prepare_loading(
         &self,
-        beam: &BeamFile,
+        beam: BeamFile,
         bytes: &[u8],
-        uniq: Option<[u8; 16]>,
-    ) -> Result<Module, VmError> {
-        let mut module =
-            arinsal_loader::load_native(beam).map_err(|e| VmError::Load(e.to_string()))?;
+    ) -> Result<PreparedLoading, PrepareLoadingError> {
+        let checksum = arinsal_loader::module_uniq(bytes)
+            .map_err(|error| PrepareLoadingError::Module(VmError::Load(error.to_string())))?;
+        let mut meta = CodeMeta::from_beam_owned(beam, checksum);
+        self.decode_for_native_tables(&mut meta.beam)
+            .map_err(PrepareLoadingError::Decode)?;
+        let beam = &meta.beam;
+        let mut module = arinsal_loader::load_native(beam)
+            .map_err(|error| PrepareLoadingError::Module(VmError::Load(error.to_string())))?;
         // Port of erts/emulator/beam/jit/asm_load.c:73-135, OTP-29.1.1: on ARM the emitter
         // writes the loader coverage table; on x86 `beam_load_prepare_emit` allocates
         // `hdr->coverage` and `code:get_coverage/2` reads that.
         #[cfg(target_arch = "aarch64")]
         {
             let coverage = arinsal_loader::native_coverage(beam, self.coverage_mode())
-                .map_err(|e| VmError::Load(e.to_string()))?;
+                .map_err(|error| PrepareLoadingError::Module(VmError::Load(error.to_string())))?;
             if let Some((coverage, load_state)) = coverage {
                 module.coverage = Some(coverage);
                 module.coverage_load_state = Some(load_state);
@@ -722,46 +755,71 @@ impl Vm {
         if crate::trace_bp::line_breakpoints_instrumented() {
             arinsal_loader::set_native_debug_lines(&mut module, beam);
         }
-        // The checksum is computed once per file, like erts' beamfile_read does.
-        let uniq = match uniq {
-            Some(uniq) => uniq,
-            None => arinsal_loader::module_uniq(bytes).map_err(|e| VmError::Load(e.to_string()))?,
-        };
-        funs::set_module_uniq(&mut module, uniq);
-        Ok(module)
-    }
-
-    /// Gives prepared native code the node-canonical entries that the staged module will use.
-    // Port of erts/emulator/beam/jit/asm_load.c:1218 (erts_fun_entry_put), OTP-29.1.1.
-    pub(crate) fn intern_prepared_fun_entries(&self, module: &mut Module) {
-        crate::code_ix::global().intern_module_fun_entries(module);
-    }
-
-    /// Port of beam_load.c (beam_load_finalize): the decoded ops and tables are freed once the
-    /// code is in the code area.
-    pub(crate) fn release_loaded_tables(&self, meta: &mut CodeMeta) {
-        if meta.beamasm.is_some() {
-            meta.beam.release_decoded();
+        if let Some(error) = crate::beam_load::load_code(&mut module, &mut meta) {
+            return Err(PrepareLoadingError::Compile(error));
         }
+        if meta.beamasm.is_none() {
+            return Err(PrepareLoadingError::MissingNative);
+        }
+        // Port of erts/emulator/beam/jit/asm_load.c:1084-1105, OTP-29.1.1.
+        for (chunk, name) in [
+            (&meta.beam.attributes, "attributes"),
+            (&meta.beam.compile_info, "compilation information"),
+        ] {
+            if let Some(chunk) = chunk.as_ref().filter(|chunk| !chunk.is_empty())
+                && arinsal_etf::decode_ext_size(chunk).is_err()
+            {
+                return Err(PrepareLoadingError::Module(VmError::Load(format!(
+                    "bad external term representation of {name}"
+                ))));
+            }
+        }
+        Ok(PreparedLoading { module, meta })
     }
 
-    // Port of erts/emulator/beam/beam_load.c:258 (install only during finish_loading), OTP-29.1.1.
-    /// `on_load` is set when the module is left pending until erlang:finish_after_on_load/2.
-    pub(crate) fn install_native(
-        &self,
-        module: &Module,
-        meta: &mut CodeMeta,
+    /// Installs prepared code into the open staging code index.
+    // Port of erts/emulator/beam/beam_load.c:243-332 (erts_finish_loading) and
+    // jit/asm_load.c:1141-1242 (beam_load_finalize_code), OTP-29.1.1.
+    pub(crate) fn finish_loading(
+        staging: &crate::code_ix::Staging,
+        prepared: PreparedLoading,
         on_load: bool,
-    ) -> bool {
-        let Some(native) = meta.beamasm.as_ref() else {
-            return true;
-        };
-        if native.install(module, on_load) {
-            true
-        } else {
-            meta.beamasm = None;
-            false
-        }
+    ) -> usize {
+        let PreparedLoading { module, mut meta } = prepared;
+        let name = module.name.clone();
+        let ix = staging.ix();
+        staging.with(|tables| {
+            tables.loaded.put_module(&name);
+            if on_load {
+                for export in tables.exports.exports_of(module.name_atom) {
+                    crate::export::clear_export_break(export, ix);
+                    export.set_bif_traced(false);
+                }
+            } else if tables.loaded.contains_key(&name) {
+                crate::export::delete_code(tables, module.name_atom, ix);
+                tables.loaded.make_current_old(&name);
+            }
+        });
+        let native = Arc::get_mut(meta.beamasm.as_mut().expect("prepared native code"))
+            .expect("loader owns uncommitted code");
+        native.install(
+            staging,
+            &module,
+            &meta.beam,
+            meta.md5.expect("prepared checksum"),
+            on_load,
+        );
+        meta.beam.release_decoded();
+        staging.with(|tables| {
+            let id = tables.alloc(Arc::new(module), Some(meta));
+            if on_load {
+                tables.loaded.set_on_load(&name, id);
+                tables.known_modules.insert(name);
+            } else {
+                tables.make_current(&name, id);
+            }
+            id
+        })
     }
 
     /// Install the next version of a module after its old version has been purged.
@@ -769,224 +827,46 @@ impl Vm {
     /// `erts_finish_loading` rejects a module that still has old code. Purge completion
     /// owns removing that instance and releasing its native resources.
     pub fn load_next_version(&mut self, bytes: &[u8]) -> Result<(), VmError> {
-        let mut beam = arinsal_beam::read(bytes).map_err(|e| VmError::Load(e.to_string()))?;
-        self.decode_for_native_tables(&mut beam)
-            .map_err(|error| VmError::Load(error.to_string()))?;
-        let mut meta = CodeMeta::from_beam_owned(beam, bytes);
-        let mut module = self.prepare_module(&meta.beam, bytes, meta.md5)?;
-        let name = module.name.clone();
+        let beam = arinsal_beam::read(bytes).map_err(|e| VmError::Load(e.to_string()))?;
+        let name = beam.module.clone();
+        let prepared = self
+            .prepare_loading(beam, bytes)
+            .map_err(PrepareLoadingError::into_vm_error)?;
         let staging = crate::code_ix::global().start_staging();
         let not_purged = staging.with(|tables| tables.loaded.has_old(&name));
         if not_purged {
             staging.abort();
             return Err(VmError::Load(format!("{name}: not_purged")));
         }
-        staging.with(|tables| {
-            tables.intern_fun_entries(&mut module);
-        });
-        let mut module = module;
-        let compile_error = crate::beam_load::load_code(&mut module, &mut meta);
-        if meta.beamasm.is_none() {
-            staging.abort();
-            return Err(VmError::Load(format!(
-                "{name}: {}",
-                compile_error
-                    .map(|cause| cause.to_string())
-                    .unwrap_or_else(|| "native code generation failed".into())
-            )));
-        }
-        self.release_loaded_tables(&mut meta);
-        if !self.install_native(&module, &mut meta, false) {
-            staging.abort();
-            return Err(VmError::Load(format!(
-                "{name}: native code installation failed"
-            )));
-        }
-        let module = Arc::new(module);
-        staging.with(|tables| {
-            let id = tables.alloc(module, Some(meta));
-            if let Some(previous) = tables.make_current(&name, id) {
-                tables.loaded.set_old(&name, previous);
-            }
-        });
+        Self::finish_loading(&staging, prepared, false);
         drop(staging);
         Ok(())
     }
 
     /// Load bytes without executing module-level code.
     pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<usize, VmError> {
-        // Port of erts/emulator/beam/beam_file.c (beamfile_read): the tables, not the
-        // instructions, which BeamAsm emits from the code chunk.
         let beam = arinsal_beam::read(bytes).map_err(|e| VmError::Load(e.to_string()))?;
-        self.load_current(beam, bytes, None)
-    }
-    /// Loads `beam` as the current code of its module unless it already has current or
-    /// pending on_load code, staging it and committing the staging code index. A module with
-    /// `-on_load` stays pending until erlang:finish_after_on_load/2.
-    fn load_current(
-        &mut self,
-        beam: BeamFile,
-        bytes: &[u8],
-        file: Option<(&str, &Path)>,
-    ) -> Result<usize, VmError> {
-        if let Some(&id) = code_tables(erts_active_code_ix()).loaded.get(&beam.module) {
+        let name = beam.module.clone();
+        if let Some(&id) = code_tables(erts_active_code_ix()).loaded.get(&name) {
             return Ok(id);
         }
-        if let Some(id) = code_tables(erts_active_code_ix())
-            .loaded
-            .on_load(&beam.module)
-        {
+        if let Some(id) = code_tables(erts_active_code_ix()).loaded.on_load(&name) {
             return Ok(id);
         }
-        let module_name = beam.module.clone();
-        let mut meta = CodeMeta::from_beam_owned(beam, bytes);
-        // erts has no interpreter form of a module: its code goes from the transform straight
-        // to the emitter.
-        self.decode_for_native_tables(&mut meta.beam)
-            .map_err(|error| VmError::Load(error.to_string()))?;
-        let mut module = self.prepare_module(&meta.beam, bytes, meta.md5)?;
+        let prepared = self
+            .prepare_loading(beam, bytes)
+            .map_err(PrepareLoadingError::into_vm_error)?;
         let staging = crate::code_ix::global().start_staging();
-        // Another scheduler may have loaded the module since this one looked.
-        if let Some(id) = staging.with(|tables| tables.loaded.get(&module_name).copied()) {
+        // Another scheduler may have loaded the module since preparation began.
+        if let Some(id) = staging.with(|tables| tables.loaded.get(&name).copied()) {
             staging.abort();
             return Ok(id);
         }
-        staging.with(|tables| {
-            tables.intern_fun_entries(&mut module);
-        });
-        let compile_error = crate::beam_load::load_code(&mut module, &mut meta);
-        if meta.beamasm.is_none() {
-            // Port of erts/emulator/beam/beam_load.c:417 (load_code failing): the JIT
-            // flavor has no other way to run the module.
-            staging.abort();
-            return Err(VmError::Load(format!(
-                "{module_name}: {}",
-                compile_error
-                    .map(|cause| cause.to_string())
-                    .unwrap_or_else(|| "native code generation failed".into())
-            )));
-        }
-        self.release_loaded_tables(&mut meta);
-        let on_load = meta
-            .beamasm
-            .as_ref()
-            .and_then(|native| native.on_load_address())
-            .is_some();
-        if !self.install_native(&module, &mut meta, on_load) {
-            staging.abort();
-            return Err(VmError::Load(format!(
-                "{module_name}: native code installation failed"
-            )));
-        }
-        let module = Arc::new(module);
-        let name = module.name.clone();
-        let id = staging.with(|tables| {
-            let id = tables.alloc(module, Some(meta));
-            // Port of erts/emulator/beam/beam_load.c:259-330 (erts_finish_loading), OTP-29.1.1:
-            // a module with `-on_load` is not made current; its code waits in the module's
-            // on_load slot until erlang:finish_after_on_load/2 keeps it.
-            if on_load {
-                tables.loaded.set_on_load(&name, id);
-            } else if let Some(previous) = tables.make_current(&name, id) {
-                tables.loaded.set_old(&name, previous);
-            }
-            if let Some((requested, path)) = file {
-                tables
-                    .module_files
-                    .insert(requested.to_owned(), path_charlist(path));
-            }
-            id
-        });
+        let on_load = prepared.has_on_load();
+        let id = Self::finish_loading(&staging, prepared, on_load);
         drop(staging);
         Ok(id)
     }
-
-    /// Stages the prepared modules of `erlang:finish_loading/1` and ends staging; committing
-    /// the returned [`StagedLoad::ended`] makes them current (commit_code_ix).
-    pub(crate) fn stage_prepared(
-        &mut self,
-        prepared: Vec<(Module, CodeMeta)>,
-    ) -> Result<StagedLoad, (&'static str, Vec<String>)> {
-        let names: Vec<_> = prepared
-            .iter()
-            .map(|(module, _)| module.name.clone())
-            .collect();
-        let mut seen = std::collections::HashSet::new();
-        let duplicates: Vec<_> = names
-            .iter()
-            .filter(|name| !seen.insert(*name))
-            .cloned()
-            .collect();
-        if !duplicates.is_empty() {
-            return Err(("duplicated", duplicates));
-        }
-        if prepared.len() > 1
-            && prepared.iter().any(|(_, meta)| {
-                meta.beamasm
-                    .as_ref()
-                    .and_then(|native| native.on_load_address())
-                    .is_some()
-            })
-        {
-            return Err(("system_limit", names));
-        }
-        // Port of erts/emulator/beam/beam_bif_load.c:422 and 511-548 (finish_loading:
-        // erts_start_staging_code_ix, then end and commit in staging_epilogue, or
-        // erts_abort_staging_code_ix), OTP-29.1.1: the modules of this load become current
-        // together.
-        let staging = crate::code_ix::global().start_staging();
-        let not_purged: Vec<_> = staging.with(|tables| {
-            // Port of erts/emulator/beam/beam_bif_load.c:424-427 (finish_loading_1:
-            // `erts_put_module` for every prepared name before the not_purged check).
-            for name in &names {
-                tables.loaded.put_module(name);
-            }
-            names
-                .iter()
-                .filter(|name| tables.loaded.contains_key(*name) && tables.loaded.has_old(*name))
-                .cloned()
-                .collect()
-        });
-        if !not_purged.is_empty() {
-            staging.abort();
-            return Err(("not_purged", not_purged));
-        }
-        let mut on_load = Vec::new();
-        for (mut module, mut meta) in prepared {
-            let name = module.name.clone();
-            let pending = meta
-                .beamasm
-                .as_ref()
-                .and_then(|native| native.on_load_address())
-                .is_some();
-            staging.with(|tables| {
-                tables.intern_fun_entries(&mut module);
-            });
-            if !self.install_native(&module, &mut meta, pending) {
-                staging.abort();
-                return Err(("badfile", vec![name]));
-            }
-            let module = Arc::new(module);
-            staging.with(|tables| {
-                let id = tables.alloc(module, Some(meta));
-                tables.known_modules.insert(name.clone());
-                if pending {
-                    tables.loaded.set_on_load(&name, id);
-                } else if let Some(previous) = tables.make_current(&name, id) {
-                    tables.loaded.set_old(&name, previous);
-                }
-            });
-            if pending {
-                on_load.push(name);
-            }
-        }
-        Ok(StagedLoad {
-            ended: staging.end(),
-            names,
-            on_load,
-        })
-    }
-
     /// Patch the code and export entries of exactly these functions after their breakpoint data
     /// changed: `erts_install_breakpoints` / `install_exp_breakpoints` with `staged` (the new
     /// breakpoints are still disabled in the active data), `erts_uninstall_breakpoints` /
@@ -1163,11 +1043,12 @@ mod purge_free_tests {
                 .exports
                 .is_empty()
         );
-        assert!(
-            !code_tables(erts_active_code_ix()).modules[id]
-                .funs
-                .is_empty()
-        );
+        let module = code_tables(erts_active_code_ix()).modules[id].name_atom;
+        let fun_entry = code_tables(erts_active_code_ix())
+            .fun_entries()
+            .find(|entry| entry.module == module)
+            .cloned()
+            .expect("finalized lambda entry in the fun table");
         let export_count = code_tables(erts_active_code_ix()).exports.order.len();
         let fun_count = code_tables(erts_active_code_ix()).fun_entries().count();
 
@@ -1186,9 +1067,9 @@ mod purge_free_tests {
                 .is_empty()
         );
         assert!(
-            !code_tables(erts_active_code_ix()).modules[id]
-                .funs
-                .is_empty()
+            code_tables(erts_active_code_ix())
+                .fun_entries()
+                .any(|entry| std::sync::Arc::ptr_eq(entry, &fun_entry))
         );
         similar_asserts::assert_eq!(
             code_tables(erts_active_code_ix()).exports.order.len(),

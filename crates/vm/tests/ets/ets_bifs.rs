@@ -4,12 +4,30 @@ use similar_asserts::assert_eq;
 const SOURCE: &str = r#"
 -module(ets_bifs_diff).
 -export([match_spec/0, raw_walk/0, tid_ref_roundtrip/0, setopts_delete/0, bad_super_user/0,
-         super_user_access/0, binary_info/0, setopts_heir/0]).
+         super_user_access/0, binary_info/0, setopts_heir/0, request_all_schedulers/0,
+         request_all_yield/0, match_spec_run_r/0, new_options/0]).
 
 match_spec() ->
   MS = [{{'$1','_'}, [], [{{'$1',ok}}]}],
   {erlang:match_spec_test({a,1}, MS, table),
    erlang:match_spec_test([{a,1},{b,2}], [{{'$1','_'},[],[return_trace]}], trace)}.
+
+match_spec_run_r() ->
+  Program = ets:match_spec_compile([{{'$1'}, [{'>', '$1', 0}], ['$1']}]),
+  Objects = [{0}|[{I} || I <- lists:seq(1, 4100)]],
+  [4100|_] = Result = ets:match_spec_run_r(Objects, Program, [accumulator]),
+  BadTail = try ets:match_spec_run_r(Objects ++ improper, Program, [])
+    catch error:badarg -> badarg end,
+  {ets:is_compiled_ms(Program), ets:is_compiled_ms(make_ref()),
+   length(Result), lists:last(Result), BadTail}.
+
+new_options() ->
+  T = ets:new(ets_new_options, [bag, set, public, protected, compressed,
+      {heir,self(),gift}, {heir,none}]),
+  BadCompressed = try ets:new(ets_new_options, [{compressed,true}])
+    catch error:badarg -> badarg end,
+  {ets:info(T,type), ets:info(T,protection), ets:info(T,compressed),
+   ets:info(T,heir), BadCompressed}.
 
 raw_walk() ->
   T = ets:new(raw_bifs, [ordered_set, private]),
@@ -70,6 +88,59 @@ setopts_heir() ->
     receive {'ETS-TRANSFER', T, Child, gift} -> ets:info(T, owner) =:= self()
     after 1000 -> timeout end
   after 1000 -> {timeout, Child} end.
+
+request_all_schedulers() ->
+  2 = erlang:system_info(schedulers),
+  Parent = self(),
+  Owners = [spawn_opt(fun() ->
+      T = ets:new(ets_all_probe, [public]),
+      Parent ! {ready, self(), T},
+      ets_all_owner(Parent)
+    end, [{scheduler, S}]) || S <- [1,2]],
+  [First, Second] = Owners,
+  A = receive {ready, First, FirstTable} -> FirstTable end,
+  B = receive {ready, Second, SecondTable} -> SecondTable end,
+  Separate = ets_all_counts([A,B]),
+  First ! {delete, B},
+  receive deleted -> ok end,
+  AfterDelete = ets_all_counts([A,B]),
+  Monitor = monitor(process, First),
+  First ! stop,
+  receive {'DOWN', Monitor, process, First, normal} -> ok end,
+  Second ! stop,
+  {Separate, AfterDelete, ets_all_counts([A,B])}.
+
+ets_all_owner(Parent) ->
+  receive
+    {delete, Table} -> true = ets:delete(Table), Parent ! deleted, ets_all_owner(Parent);
+    stop -> ok
+  end.
+
+ets_all_counts(Tables) ->
+  Ref = ets:internal_request_all(),
+  ets_all_counts(Ref, Tables).
+
+ets_all_counts(Ref, Tables) ->
+  lists:sort([receive {Ref, Reply} ->
+    length([Table || Table <- Tables, lists:member(Table, Reply)])
+  end || _ <- [1,2]]).
+
+request_all_yield() ->
+  2 = erlang:system_info(schedulers),
+  Parent = self(),
+  Child = spawn_opt(fun() ->
+      Tables = [ets:new(ets_all_yield, []) || _ <- lists:seq(1, 425)],
+      Named = ets:new(ets_all_yield, [named_table]),
+      already_exists = try ets:new(Named, [named_table])
+        catch error:badarg -> already_exists end,
+      Parent ! {ready, [Named|Tables]},
+      receive stop -> ok end
+    end, [{scheduler, 2}]),
+  Tables = receive {ready, Ts} -> Ts end,
+  Refs = [ets:internal_request_all() || _ <- [1,2,3]],
+  Counts = [ets_all_counts(Ref, Tables) || Ref <- Refs],
+  Child ! stop,
+  Counts.
 "#;
 
 fn run(function: &str, reference: &RefErl, beam: &[u8]) {
@@ -90,6 +161,7 @@ fn ets_bifs_match_spec_test_matches_otp_29() {
         .unwrap();
     reference.load("ets_bifs_diff", &beam).unwrap();
     run("match_spec", &reference, &beam);
+    run("match_spec_run_r", &reference, &beam);
 }
 
 #[test]
@@ -120,8 +192,31 @@ fn ets_bifs_setopts_and_delete_all_match_otp_29() {
         .unwrap();
     reference.load("ets_bifs_diff", &beam).unwrap();
     run("setopts_delete", &reference, &beam);
+    run("new_options", &reference, &beam);
     run("bad_super_user", &reference, &beam);
     run("super_user_access", &reference, &beam);
     run("binary_info", &reference, &beam);
     run("setopts_heir", &reference, &beam);
+}
+
+#[test]
+fn ets_internal_request_all_lists_tables_on_their_creating_schedulers() {
+    arinsal_vm::Vm::request_eval_plus_s(2);
+    let reference = RefErl::start_with_erl_args(&["+S", "2:2"]).expect("OTP 29 reference runtime");
+    let beam = reference
+        .compile_named("ets_bifs_diff", SOURCE, &[])
+        .unwrap();
+    reference.load("ets_bifs_diff", &beam).unwrap();
+    run("request_all_schedulers", &reference, &beam);
+}
+
+#[test]
+fn ets_internal_request_all_resumes_scheduler_auxiliary_work() {
+    arinsal_vm::Vm::request_eval_plus_s(2);
+    let reference = RefErl::start_with_erl_args(&["+S", "2:2"]).expect("OTP 29 reference runtime");
+    let beam = reference
+        .compile_named("ets_bifs_diff", SOURCE, &[])
+        .unwrap();
+    reference.load("ets_bifs_diff", &beam).unwrap();
+    run("request_all_yield", &reference, &beam);
 }

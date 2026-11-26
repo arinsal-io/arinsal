@@ -1,4 +1,5 @@
 use arinsal_difftest::{CallResult, RefErl};
+use arinsal_drv as _;
 use arinsal_etf::OwnedTerm;
 use arinsal_ets::raw::ProcessFixations;
 use arinsal_ets::{
@@ -465,6 +466,7 @@ fn reference() -> Option<&'static RefErl> {
 
 #[test]
 fn table_memory_concurrency_options_match_otp() {
+    let _registration = arinsal_difftest::register_ets_test_thread();
     let Some(erl) = reference() else { return };
     let schedulers = match erl.eval("erlang:system_info(schedulers)").unwrap() {
         OwnedTerm::Int(count) => count as usize,
@@ -826,6 +828,7 @@ fn fixed_hash_delete_object_and_take_match_otp() {
 
 #[test]
 fn table_memory_counter_tracks_concurrent_writes_like_otp() {
+    let _registration = arinsal_difftest::register_ets_test_thread();
     let Some(erl) = reference() else { return };
     let schedulers = match erl.eval("erlang:system_info(schedulers)").unwrap() {
         OwnedTerm::Int(count) => count as usize,
@@ -838,21 +841,48 @@ fn table_memory_counter_tracks_concurrent_writes_like_otp() {
         (TableType::Set, "set"),
         (TableType::OrderedSet, "ordered_set"),
     ] {
+        // Keep the same base-node memory in both runs. Each worker still writes to its
+        // own CA-tree base while sharing the table's centralized counters with the others.
+        let configure = if kind == TableType::OrderedSet {
+            format!(
+                "erts_debug:set_internal_state(available_internal_state,true), \
+             erts_debug:set_internal_state(ets_force_split,{{T,true}}), \
+             [ets:insert(T,{{I,I}}) || I <- lists:seq(1,{max_key},{PER_WORKER})], \
+             erts_debug:set_internal_state(ets_force_split,{{T,false}}), "
+            )
+        } else {
+            String::new()
+        };
         let expected = erl
             .eval(&format!(
-                "T=ets:new(t,[public,{name},{{write_concurrency,true}},{{decentralized_counters,false}}]), ets:insert(T,[{{I,I}} || I <- lists:seq(1,{max_key})]), ets:info(T,memory)"
+                "T=ets:new(t,[public,{name},{{write_concurrency,true}},{{decentralized_counters,false}}]), {configure}ets:insert(T,[{{I,I}} || I <- lists:seq(1,{max_key})]), {{ets:info(T,stats),ets:info(T,memory)}}"
             ))
             .unwrap();
+        let OwnedTerm::Tuple(ref expected) = expected else {
+            panic!("OTP table info")
+        };
         let mut settings = options(kind);
         settings.protection = Protection::Public;
         settings.write_concurrency = WriteConcurrency::Enabled;
         let mut registry = Registry::new();
         let tid = registry.create(settings).unwrap();
+        if kind == TableType::OrderedSet {
+            let mut table = registry.get_mut(&tid).unwrap();
+            assert!(table.debug_force_split(true));
+            let mut heap = VecHeap::new();
+            for worker in 0..WORKERS {
+                let key = Term::small(worker * PER_WORKER + 1).unwrap();
+                let row = TermBuilder::new(&mut heap).tuple(&[key, key]).unwrap();
+                table.insert(&[row]).unwrap();
+            }
+            assert!(table.debug_force_split(false));
+        }
         let shared = registry.shared(&tid).unwrap().clone();
         std::thread::scope(|scope| {
             for worker in 0..WORKERS {
                 let shared = shared.clone();
                 scope.spawn(move || {
+                    let _registration = arinsal_difftest::register_ets_test_thread();
                     for offset in 1..=PER_WORKER {
                         let key = worker * PER_WORKER + offset;
                         let mut heap = VecHeap::new();
@@ -866,11 +896,17 @@ fn table_memory_counter_tracks_concurrent_writes_like_otp() {
                 });
             }
         });
-        let actual = registry
-            .get(&tid)
-            .unwrap()
-            .memory_words_for_schedulers(schedulers);
-        assert_eq!(expected, OwnedTerm::Int(actual as i64), "{name}");
+        let table = registry.get(&tid).unwrap();
+        if kind == TableType::OrderedSet {
+            let mut heap = VecHeap::new();
+            let stats = table.info_item("stats", Term::NIL, &mut heap).unwrap();
+            assert_eq!(expected[0], to_owned(stats).unwrap());
+        }
+        assert_eq!(
+            expected[1],
+            OwnedTerm::Int(table.memory_words_for_schedulers(schedulers) as i64),
+            "{name}"
+        );
     }
 }
 
@@ -1903,6 +1939,7 @@ fn guard_bif_table_against_otp_29() {
 
 #[test]
 fn concurrent_catree_writers_and_loose_numeric_keys() {
+    let _registration = arinsal_difftest::register_ets_test_thread();
     let mut settings = options(TableType::OrderedSet);
     settings.write_concurrency = WriteConcurrency::Enabled;
     let mut registry = Registry::new();
@@ -1913,6 +1950,7 @@ fn concurrent_catree_writers_and_loose_numeric_keys() {
         .map(|worker| {
             let table = table.clone();
             std::thread::spawn(move || {
+                let _registration = arinsal_difftest::register_ets_test_thread();
                 let mut heap = VecHeap::new();
                 for index in 0..per_worker {
                     if index % 1024 == 0 {
@@ -3075,152 +3113,118 @@ fn empty_trace_body_against_otp_29() {
     }
 }
 
-/// The in-place small counter update must agree with the general path, and must leave the
-/// table untouched whenever it declines.
 #[test]
-fn in_place_counter_update_matches_general_path() {
+fn counter_record_updates_and_errors_match_otp_29() {
+    let reference = RefErl::start().expect("OTP 29 reference runtime");
+    let beam = reference
+        .compile_named(
+            "ets_counter_record",
+            r#"
+-module(ets_counter_record).
+-export([run/3]).
+run(Type, Rows, Ops) ->
+    T = ets:new(ets_counter_record, [Type]),
+    true = ets:insert(T, Rows),
+    Result = try ets:update_counter(T, k, Ops) catch error:badarg -> badarg end,
+    Sizes = case Result of badarg -> []; _ -> [erts_debug:flat_size(N) || N <- Result] end,
+    {Result, Sizes, ets:lookup(T, k)}.
+"#,
+            &[],
+        )
+        .unwrap();
+    reference.load("ets_counter_record", &beam).unwrap();
     let op = |position, increment, threshold| CounterOp {
         position,
         increment,
         threshold,
     };
     let near_max = arinsal_term::MAX_SMALL - 1;
-    let cases: Vec<(Vec<CounterOp>, bool)> = vec![
-        (vec![op(2, 1, None)], true),
-        (vec![op(3, -7, None)], true),
-        (vec![op(2, 1, None), op(2, 1, None), op(3, -1, None)], true),
-        (vec![op(2, 10, Some((5, 0)))], true),
-        (vec![op(3, -50, Some((-5, 7)))], true),
-        (vec![], true),
-        // Declined: key position, past the tuple, a non-integer element, small overflow.
-        (vec![op(1, 1, None)], false),
-        (vec![op(2, 1, None), op(9, 1, None)], false),
-        (vec![op(4, 1, None)], false),
-        (vec![op(5, near_max, None)], false),
+    let cases = [
+        vec![op(2, 1, None)],
+        vec![op(3, -7, None)],
+        vec![op(2, 1, None), op(2, 1, None), op(3, -1, None)],
+        vec![op(2, 10, Some((5, 0)))],
+        vec![op(3, -50, Some((-5, 7)))],
+        vec![],
+        vec![op(1, 1, None)],
+        vec![op(2, 1, None), op(9, 1, None)],
+        vec![op(4, 1, None)],
+        vec![op(5, 2, None)],
+        vec![op(5, near_max, None)],
+        vec![op(5, near_max, None), op(5, -near_max, None)],
+        vec![op(5, i64::MAX, None)],
     ];
-    for kind in [TableType::Set, TableType::OrderedSet] {
-        for (pair, (operations, applies)) in [true, false]
-            .into_iter()
-            .flat_map(|pair| cases.iter().map(move |case| (pair, case)))
-        {
-            let mut registry = Registry::new();
-            let fast_tid = registry.create(options(kind)).unwrap();
-            let slow_tid = registry.create(options(kind)).unwrap();
-            let mut input = VecHeap::new();
-            let key = from_owned(&atom("k"), &mut input).unwrap();
-            let object = if pair {
-                from_owned(&tuple(vec![atom("k"), int(1)]), &mut input).unwrap()
-            } else {
-                let elements = vec![
-                    atom("k"),
-                    int(1),
-                    int(40),
-                    OwnedTerm::Binary(b"bin".to_vec()),
-                    int(near_max - 1),
-                ];
-                from_owned(&tuple(elements), &mut input).unwrap()
-            };
-            registry
-                .get_mut(&slow_tid)
-                .unwrap()
-                .insert(&[object])
-                .unwrap();
-            let mut fast = registry.get_mut(&fast_tid).unwrap();
-            fast.insert(&[object]).unwrap();
-            let mut output = VecHeap::new();
-            let before = fast.lookup(key, &mut output).unwrap();
-            let in_place = fast.update_counter_in_place(key, operations);
-            let fast_rows = fast.lookup(key, &mut output).unwrap();
-            let owned = |terms: &[Term]| -> Vec<OwnedTerm> {
-                terms.iter().map(|term| to_owned(*term).unwrap()).collect()
-            };
-            let width = if pair { 2 } else { 5 };
-            let applicable = *applies && operations.iter().all(|op| op.position <= width);
-            match in_place {
-                Some(values) => {
-                    assert!(
-                        applicable,
-                        "{kind:?} pair={pair} {operations:?} applied in place"
-                    );
-                    let mut slow = registry.get_mut(&slow_tid).unwrap();
-                    let mut counter_heap = VecHeap::new();
-                    let expected = slow
-                        .update_counter(key, operations, None, &mut counter_heap)
-                        .unwrap();
-                    let slow_rows = slow.lookup(key, &mut output).unwrap();
-                    assert_eq!(owned(&values), owned(&expected));
-                    assert_eq!(owned(&fast_rows), owned(&slow_rows));
-                }
-                None => {
-                    assert!(!applicable, "{kind:?} pair={pair} {operations:?} declined");
-                    assert_eq!(owned(&fast_rows), owned(&before));
-                }
-            }
-        }
-    }
+    let rows = [
+        vec![],
+        vec![tuple(vec![atom("k"), int(1)])],
+        vec![tuple(vec![
+            atom("k"),
+            int(1),
+            int(40),
+            OwnedTerm::Binary(b"bin".to_vec()),
+            int(near_max - 1),
+        ])],
+    ];
     let mut registry = Registry::new();
-    let tid = registry.create(options(TableType::Bag)).unwrap();
-    let mut table = registry.get_mut(&tid).unwrap();
     let mut input = VecHeap::new();
     let key = from_owned(&atom("k"), &mut input).unwrap();
-    let object = from_owned(&tuple(vec![atom("k"), int(1)]), &mut input).unwrap();
-    table.insert(&[object]).unwrap();
-    assert!(
-        table
-            .update_counter_in_place(key, &[op(2, 1, None)])
-            .is_none()
-    );
-    drop(table);
-    let missing = from_owned(&atom("missing"), &mut input).unwrap();
-    let set = registry.create(options(TableType::Set)).unwrap();
-    let mut table = registry.get_mut(&set).unwrap();
-    assert!(
-        table
-            .update_counter_in_place(missing, &[op(2, 1, None)])
-            .is_none()
-    );
-}
-
-#[test]
-fn single_counter_increment_matches_general_path() {
-    for kind in [TableType::Set, TableType::OrderedSet] {
-        let mut registry = Registry::new();
-        let fast_tid = registry.create(options(kind)).unwrap();
-        let slow_tid = registry.create(options(kind)).unwrap();
-        let mut input = VecHeap::new();
-        let key = from_owned(&atom("k"), &mut input).unwrap();
-        let object = from_owned(&tuple(vec![atom("k"), int(10)]), &mut input).unwrap();
-        registry
-            .get_mut(&fast_tid)
-            .unwrap()
-            .insert(&[object])
-            .unwrap();
-        registry
-            .get_mut(&slow_tid)
-            .unwrap()
-            .insert(&[object])
-            .unwrap();
-        let actual = registry
-            .get_mut(&fast_tid)
-            .unwrap()
-            .update_counter_one_in_place(key, -2)
-            .unwrap();
-        let mut counter_heap = VecHeap::new();
-        let expected = registry
-            .get_mut(&slow_tid)
-            .unwrap()
-            .update_counter(
-                key,
-                &[CounterOp {
-                    position: 2,
-                    increment: -2,
-                    threshold: None,
-                }],
-                None,
-                &mut counter_heap,
-            )
-            .unwrap()[0];
-        assert_eq!(actual, expected);
+    for (kind, name) in [
+        (TableType::Set, "set"),
+        (TableType::OrderedSet, "ordered_set"),
+        (TableType::Bag, "bag"),
+    ] {
+        for objects in &rows {
+            for operations in &cases {
+                let specification = operations
+                    .iter()
+                    .map(|op| {
+                        let mut fields = vec![int(op.position as i64), int(op.increment)];
+                        if let Some((threshold, reset)) = op.threshold {
+                            fields.extend([int(threshold), int(reset)]);
+                        }
+                        tuple(fields)
+                    })
+                    .collect();
+                let expected = reference.call(
+                    "ets_counter_record",
+                    "run",
+                    &[atom(name), list(objects.clone()), list(specification)],
+                );
+                let tid = registry.create(options(kind)).unwrap();
+                let mut table = registry.get_mut(&tid).unwrap();
+                let input_rows = objects
+                    .iter()
+                    .map(|object| from_owned(object, &mut input).unwrap())
+                    .collect::<Vec<_>>();
+                table.insert(&input_rows).unwrap();
+                let mut output = VecHeap::new();
+                let owned_list = |terms: &[Term]| {
+                    list(terms.iter().map(|term| to_owned(*term).unwrap()).collect())
+                };
+                let (result, sizes) = match table.update_counter(key, operations, None, &mut output)
+                {
+                    Ok(values) => (
+                        owned_list(&values),
+                        list(
+                            values
+                                .iter()
+                                .map(|value| int(arinsal_term::size_object(*value) as i64))
+                                .collect(),
+                        ),
+                    ),
+                    Err(arinsal_ets::EtsError::BadArg | arinsal_ets::EtsError::BadArgCause(_)) => {
+                        (atom("badarg"), list(vec![]))
+                    }
+                    Err(error) => panic!("unexpected counter error: {error:?}"),
+                };
+                let lookup = table.lookup(key, &mut output).unwrap();
+                assert_eq!(
+                    expected,
+                    CallResult::Ok(tuple(vec![result, sizes, owned_list(&lookup)])),
+                    "{kind:?} {objects:?} {operations:?}"
+                );
+            }
+        }
     }
 }
 

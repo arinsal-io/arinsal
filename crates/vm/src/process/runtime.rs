@@ -44,8 +44,7 @@ pub(crate) struct Runtime {
     /// Port identifier table's free id ring, like `erts_port.ptab`.
     pub(crate) port_ids: PtabIdRing,
     /// `meta_name_tab`, read without taking the global ETS registry lock.
-    pub(crate) named_ets: Arc<arinsal_ets::NamedTableIndex>,
-    pub(crate) ets: std::sync::RwLock<arinsal_ets::Registry>,
+    pub(crate) ets: std::sync::RwLock<arinsal_ets::Db>,
     // g_proc_sched: suspend counts and the status other processes can observe.
     /// Asynchronous suspends of a running process that it has not yet acted on.
     // Port of erts/emulator/beam/erl_process.c:9013 (`erts_internal_suspend_process_2` pending suspend), OTP-29.1.1.

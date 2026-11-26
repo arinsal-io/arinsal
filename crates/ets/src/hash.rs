@@ -5,10 +5,10 @@ use crate::flxctr::FlxCtr;
 use crate::raw::{FixedDeletionState, FixedDeletions};
 use crate::rwmtx::{RwMtxLock, RwMtxReadGuard, RwMtxWriteGuard};
 use crate::{
-    EtsError, HashDbTerm, HashScanEnd, MEM_COUNTER_ID, NITEMS_COUNTER_ID, StoredTerm, TableType,
-    WriteConcurrency,
+    EtsError, HashDbTerm, HashScanEnd, MEM_COUNTER_ID, NITEMS_COUNTER_ID, StoredTerm, TableOptions,
+    TableType, WriteConcurrency, default_object_fields,
 };
-use arinsal_term::{HeapAlloc, Term, global_atoms, internal_hash};
+use arinsal_term::{HeapAlloc, Term, TermBuilder, VecHeap, global_atoms, internal_hash};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 
 const FIRST_SEGMENT: usize = 256;
@@ -104,7 +104,8 @@ fn match_traverse(
 
 /// Port of erts/emulator/beam/erl_term_hashing.c (make_internal_hash), OTP-29.1.1.
 /// The scalar path avoids constructing the term-walk stack for immediate integers.
-#[inline]
+// MAKE_HASH is a macro in erl_db_hash.c.
+#[inline(always)]
 pub(super) fn ets_hash(term: Term) -> u64 {
     if let Some(atom) = term.as_atom() {
         // Port of erl_db_hash.c (MAKE_HASH atom fast path), OTP-29.1.1.
@@ -129,16 +130,6 @@ fn mix64(mut hash: u64) -> u64 {
 /// Port of `HashNode` in erl_db_hash.h:41-49, OTP-29.1.1: the bucket link, the hash value and
 /// the `HashDbTerm` are one block.
 pub(super) type HashNode = crate::dbterm::Node<crate::dbterm::HashPrefix>;
-
-/// What an update closure did with the object it was given.
-pub(super) enum StoreOutcome {
-    /// Nothing changed.
-    Nothing,
-    /// The found block was rewritten in place.
-    InPlace,
-    /// A new block replaces the found one, or is inserted when none was found.
-    New(HashDbTerm),
-}
 
 /// Storage policy for one synchronous source-term insertion into a hash table.
 #[derive(Clone, Copy)]
@@ -259,7 +250,8 @@ impl SegmentedBuckets {
 impl std::ops::Index<usize> for SegmentedBuckets {
     type Output = HashBucket;
 
-    #[inline]
+    // BUCKET is a macro in erl_db_hash.c.
+    #[inline(always)]
     fn index(&self, index: usize) -> &Self::Output {
         let first_len = self.first.len();
         if index < first_len {
@@ -272,7 +264,8 @@ impl std::ops::Index<usize> for SegmentedBuckets {
 }
 
 impl std::ops::IndexMut<usize> for SegmentedBuckets {
-    #[inline]
+    // BUCKET is a macro in erl_db_hash.c.
+    #[inline(always)]
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         let first_len = self.first.len();
         if index < first_len {
@@ -323,6 +316,148 @@ pub(super) enum HashTableWrite<'a> {
     Exclusive(&'a mut HashStorage),
 }
 
+/// What `db_lookup_dbterm_hash` did to produce the handle's record (erts `DB_NEW_OBJECT`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HashNewObject {
+    No,
+    /// The default was linked in as a new bucket entry.
+    Appended,
+    /// The default overwrote a pseudo-deleted entry of the same key.
+    Revived,
+}
+
+/// The held record of a hash table from `db_lookup_dbterm_hash` to `db_finalize_dbterm_hash`.
+// Port of erts/emulator/beam/erl_db_util.h (DbUpdateHandle) and erl_db_hash.c
+// (db_lookup_dbterm_hash), OTP-29.1.1.
+pub(super) struct HashDbHandle<'b> {
+    /// erts `handle->bp`: the bucket link of the record.
+    link: &'b mut Option<HashDbTerm>,
+    new: HashNewObject,
+    hash: u64,
+    slot: usize,
+    fixed: &'b AtomicUsize,
+    fixdel: &'b FixedDeletions,
+    counters: &'b FlxCtr,
+}
+
+/// The table work `db_finalize_dbterm_hash` leaves for after the stripe unlock.
+#[must_use]
+pub(super) struct HashDbFinalized {
+    hash: u64,
+    items: isize,
+    grow: bool,
+    shrink: bool,
+    free: Option<HashDbTerm>,
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_lookup_dbterm_hash), OTP-29.1.1.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn db_lookup_dbterm_hash<'b>(
+    bucket: &'b mut HashBucket,
+    key: Term,
+    hash: u64,
+    slot: usize,
+    options: &TableOptions,
+    default: Option<Term>,
+    fixed: &'b AtomicUsize,
+    fixdel: &'b FixedDeletions,
+    counters: &'b FlxCtr,
+) -> Result<Option<HashDbHandle<'b>>, EtsError> {
+    let hvalue = hash >> 1;
+    let keypos = options.keypos;
+    let mut link = &mut bucket.head;
+    while link
+        .as_ref()
+        .is_some_and(|node| node.prefix.hvalue() != hvalue || !exact_key(node.key(keypos), key))
+    {
+        link = &mut link.as_mut().expect("the current hash link").prefix.next;
+    }
+    let handle = |link, new| HashDbHandle {
+        link,
+        new,
+        hash,
+        slot,
+        fixed,
+        fixdel,
+        counters,
+    };
+    if link
+        .as_ref()
+        .is_some_and(|node| !node.prefix.pseudo_deleted())
+    {
+        return Ok(Some(handle(link, HashNewObject::No)));
+    }
+    let Some(default) = default else {
+        return Ok(None);
+    };
+    let fields = default_object_fields(keypos, key, default)?;
+    let mut temp = VecHeap::new();
+    let object = TermBuilder::new(&mut temp).tuple(&fields)?;
+    if let Some(node) = link.as_mut() {
+        let old_words = node.db_size_words();
+        StoredTerm::replace_from_input(node, object, options.compressed, keypos, 2)?;
+        counters.add(
+            MEM_COUNTER_ID,
+            node.db_size_words() as isize - old_words as isize,
+        );
+        node.prefix.set_pseudo_deleted(false);
+        return Ok(Some(handle(link, HashNewObject::Revived)));
+    }
+    let mut node =
+        StoredTerm::copy_for_table::<crate::HashPrefix>(object, options.compressed, keypos, 2)?;
+    node.prefix.set_hvalue(hvalue);
+    counters.add(MEM_COUNTER_ID, node.db_size_words() as isize);
+    *link = Some(node);
+    Ok(Some(handle(link, HashNewObject::Appended)))
+}
+
+impl HashDbHandle<'_> {
+    /// erts `handle->dbterm`.
+    #[inline(always)]
+    pub(super) fn dbterm(&mut self) -> &mut HashDbTerm {
+        self.link.as_mut().expect("the handle holds its record")
+    }
+
+    /// Account a successful update, or undo the default insertion of a failed one.
+    // Port of erts/emulator/beam/erl_db_hash.c (db_finalize_dbterm_hash), OTP-29.1.1.
+    #[inline(always)]
+    pub(super) fn finalize(mut self, ok: bool, resized: isize) -> HashDbFinalized {
+        let mut finalized = HashDbFinalized {
+            hash: self.hash,
+            items: 0,
+            grow: false,
+            shrink: false,
+            free: None,
+        };
+        if ok || self.new == HashNewObject::No {
+            if resized != 0 {
+                self.counters.add(MEM_COUNTER_ID, resized);
+            }
+            if ok && self.new != HashNewObject::No {
+                finalized.items = 1;
+                finalized.grow = self.new == HashNewObject::Appended;
+            }
+            return finalized;
+        }
+        let fixed_count = || self.fixed.load(Ordering::Acquire);
+        if fixed_count() != 0
+            && add_fixed_deletion(self.fixdel, self.counters, self.slot, fixed_count, 0)
+        {
+            self.dbterm().prefix.set_pseudo_deleted(true);
+        } else {
+            let mut node = self
+                .link
+                .take()
+                .expect("the failed update inserted this row");
+            *self.link = node.prefix.next.take();
+            finalized.free = Some(node);
+        }
+        finalized.shrink = true;
+        finalized
+    }
+}
+
 enum WriteStripes<'a> {
     FineLocked(&'a [Stripe]),
     Exclusive(&'a mut [Stripe]),
@@ -338,6 +473,13 @@ impl WriteStripes<'_> {
 }
 
 impl HashTableWrite<'_> {
+    pub(super) fn as_ref(&self) -> &HashStorage {
+        match self {
+            Self::FineLocked(table) => table,
+            Self::Exclusive(table) => table,
+        }
+    }
+
     fn with_stripes<R>(
         &mut self,
         f: impl FnOnce(WriteStripes<'_>, &AtomicUsize, usize, u32, &FixedDeletions, &FlxCtr) -> R,
@@ -720,7 +862,7 @@ impl HashStorage {
 
     /// `ADD_NITEMS`.
     // Port of erts/emulator/beam/erl_db_hash.c (ADD_NITEMS), OTP-29.1.1.
-    #[inline]
+    #[inline(always)]
     pub(super) fn add_items(&self, hval: u64, delta: isize) {
         if self.is_decentralized_ctrs() {
             let counter = &self.stripes[hval as usize % NLOCKS_WITH_ITEM_COUNTERS].nitems;
@@ -765,6 +907,106 @@ impl HashStorage {
         let stripe = &self.stripes[self.stripe_index(slot)];
         let buckets = stripe.buckets.read();
         (slot < self.nactive()).then(|| visit(&buckets[slot >> self.lock_shift]))
+    }
+
+    /// `WLOCK_HASH` then `db_lookup_dbterm_hash` on a fine-locked table. The stripe stays
+    /// locked in `lck` until the caller drops it after [`HashDbHandle::finalize`].
+    // Port of erts/emulator/beam/erl_db_hash.c (db_lookup_dbterm_hash), OTP-29.1.1.
+    #[inline(always)]
+    pub(super) fn db_lookup_dbterm_shared<'s: 'l, 'l>(
+        &'s self,
+        lck: &'l mut Option<StripeWriteGuard<'s>>,
+        key: Term,
+        default: Option<Term>,
+        options: &TableOptions,
+        fixed: &'l AtomicUsize,
+    ) -> Result<Option<HashDbHandle<'l>>, EtsError> {
+        let hash = ets_hash(key);
+        let hvalue = hash >> 1;
+        loop {
+            let slot = self.slot_index(hvalue);
+            let guard = self.stripes[self.stripe_index(slot)].buckets.write();
+            if self.slot_index(hvalue) == slot {
+                let buckets = lck.insert(guard);
+                return db_lookup_dbterm_hash(
+                    &mut buckets[slot >> self.lock_shift],
+                    key,
+                    hash,
+                    slot,
+                    options,
+                    default,
+                    fixed,
+                    &self.fixdel,
+                    &self.counters,
+                );
+            }
+        }
+    }
+
+    /// `db_lookup_dbterm_hash` under the table write lock.
+    // Port of erts/emulator/beam/erl_db_hash.c (db_lookup_dbterm_hash), OTP-29.1.1.
+    #[inline(always)]
+    pub(super) fn db_lookup_dbterm<'l>(
+        &'l mut self,
+        key: Term,
+        default: Option<Term>,
+        options: &TableOptions,
+        fixed: &'l AtomicUsize,
+    ) -> Result<Option<HashDbHandle<'l>>, EtsError> {
+        let hash = ets_hash(key);
+        let slot = self.slot_index(hash >> 1);
+        let stripe = self.stripe_index(slot);
+        let bucket = &mut self.stripes[stripe].buckets.get_mut()[slot >> self.lock_shift];
+        db_lookup_dbterm_hash(
+            bucket,
+            key,
+            hash,
+            slot,
+            options,
+            default,
+            fixed,
+            &self.fixdel,
+            &self.counters,
+        )
+    }
+
+    /// The tail of `db_finalize_dbterm_hash` after `WUNLOCK_HASH` on a fine-locked table.
+    // Port of erts/emulator/beam/erl_db_hash.c (db_finalize_dbterm_hash), OTP-29.1.1.
+    #[inline(always)]
+    pub(super) fn db_finalize_dbterm_shared(&self, finalized: HashDbFinalized, fixed: bool) {
+        if finalized.items != 0 {
+            self.add_items(finalized.hash, finalized.items);
+        }
+        if finalized.grow {
+            self.grow_after_insert(finalized.hash, fixed);
+        } else if finalized.shrink {
+            self.shrink_after_delete_shared(self.estimated_items(finalized.hash), fixed);
+        }
+        if let Some(node) = finalized.free {
+            self.add_object_memory(-(node.db_size_words() as isize));
+        }
+    }
+
+    /// The tail of `db_finalize_dbterm_hash` under the table write lock.
+    // Port of erts/emulator/beam/erl_db_hash.c (db_finalize_dbterm_hash), OTP-29.1.1.
+    #[inline(always)]
+    pub(super) fn db_finalize_dbterm(
+        &mut self,
+        finalized: HashDbFinalized,
+        fixed: bool,
+        keypos: usize,
+    ) {
+        if finalized.items != 0 {
+            self.add_items(finalized.hash, finalized.items);
+        }
+        if finalized.grow {
+            self.maybe_grow(fixed, keypos);
+        } else if finalized.shrink {
+            self.shrink_after_delete(keypos, fixed);
+        }
+        if let Some(node) = finalized.free {
+            self.add_object_memory(-(node.db_size_words() as isize));
+        }
     }
 
     /// Keep the key's write stripe held through the complete bucket mutation.
@@ -969,220 +1211,6 @@ impl HashStorage {
             }
         }
         free_term_list(free_us);
-    }
-
-    // Port of erts/emulator/beam/erl_db.c (do_update_counter), OTP-29.1.1.
-    pub(super) fn update_counter_shared(
-        &self,
-        key: Term,
-        hash: u64,
-        keypos: usize,
-        operations: &[crate::CounterOp],
-    ) -> Option<smallvec::SmallVec<[Term; 4]>> {
-        self.with_hash_bucket_mut(hash >> 1, |_slot, bucket| {
-            let mut node = bucket.head.as_deref_mut();
-            let object = loop {
-                let current = node?;
-                if !current.prefix.pseudo_deleted()
-                    && current.prefix.hvalue() == hash >> 1
-                    && exact_key(current.key(keypos), key)
-                {
-                    break current;
-                }
-                node = current.prefix.next.as_deref_mut();
-            };
-            if !object.compressed_elements().is_empty() {
-                return None;
-            }
-            let mut updated: smallvec::SmallVec<[(usize, i64); 4]> = smallvec::SmallVec::new();
-            let mut results = smallvec::SmallVec::new();
-            for operation in operations {
-                if operation.position == keypos || operation.position == 0 {
-                    return None;
-                }
-                let index = operation.position - 1;
-                let old = match updated.iter().rev().find(|(at, _)| *at == index) {
-                    Some(&(_, value)) => value,
-                    None => object.tuple_element(index)?.as_small()?,
-                };
-                let mut next = old.checked_add(operation.increment)?;
-                if let Some((threshold, reset)) = operation.threshold
-                    && if operation.increment < 0 {
-                        next < threshold
-                    } else {
-                        next > threshold
-                    }
-                {
-                    next = reset;
-                }
-                results.push(Term::small(next)?);
-                updated.push((index, next));
-            }
-            for (index, value) in updated {
-                if !object.set_immediate_element(index, Term::small(value)?) {
-                    return None;
-                }
-            }
-            Some(results)
-        })
-    }
-
-    // Port of erts/emulator/beam/erl_db_hash.c (db_lookup_dbterm_hash) and
-    // erl_db.c (do_update_counter), OTP-29.1.1.
-    pub(super) fn update_counter_one_shared(
-        &self,
-        key: Term,
-        hash: u64,
-        keypos: usize,
-        increment: i64,
-    ) -> Option<Term> {
-        self.with_hash_bucket_mut(hash >> 1, |_slot, bucket| {
-            let mut node = bucket.head.as_deref_mut();
-            let object = loop {
-                let current = node?;
-                if !current.prefix.pseudo_deleted()
-                    && current.prefix.hvalue() == hash >> 1
-                    && exact_key(current.key(keypos), key)
-                {
-                    break current;
-                }
-                node = current.prefix.next.as_deref_mut();
-            };
-            if !object.compressed_elements().is_empty() {
-                return None;
-            }
-            let index = keypos;
-            let old = object.tuple_element(index)?.as_small()?;
-            let next = Term::small(old.checked_add(increment)?)?;
-            object.set_immediate_element(index, next).then_some(next)
-        })
-    }
-
-    // Port of erts/emulator/beam/erl_db.c (do_update_element) and :1494-1683
-    // (do_update_counter), OTP-29.1.1.
-    pub(super) fn update_or_insert_shared<E>(
-        &self,
-        key: Term,
-        hash: u64,
-        keypos: usize,
-        fixed: bool,
-        update: impl FnOnce(Option<&mut HashDbTerm>) -> Result<StoreOutcome, E>,
-    ) -> Result<bool, E> {
-        let hvalue = hash >> 1;
-        let mut update = Some(update);
-        let (changed, inserted, memory_delta) =
-            self.with_hash_bucket_mut(hvalue, |_slot, bucket| {
-                let mut link = &mut bucket.head;
-                while link.as_ref().is_some_and(|node| {
-                    node.prefix.hvalue() != hvalue || !exact_key(node.key(keypos), key)
-                }) {
-                    link = &mut link.as_mut().unwrap().prefix.next;
-                }
-                let found = link.as_mut().filter(|node| !node.prefix.pseudo_deleted());
-                let old_words = found.as_ref().map(|node| node.db_size_words());
-                let outcome = update.take().unwrap()(found)?;
-                let mut replacement = match outcome {
-                    StoreOutcome::Nothing => return Ok((false, false, 0)),
-                    StoreOutcome::InPlace => {
-                        // The found block was rewritten (`replace_dbterm`).
-                        let node = link.as_ref().expect("an in-place update found a node");
-                        let delta = node.db_size_words() as isize
-                            - old_words.expect("an in-place update found a node") as isize;
-                        return Ok((true, false, delta));
-                    }
-                    StoreOutcome::New(replacement) => replacement,
-                };
-                replacement.prefix.set_hvalue(hvalue);
-                if let Some(node) = link.as_mut() {
-                    let revived = node.prefix.pseudo_deleted();
-                    let memory_delta = replacement.db_size_words() as isize
-                        - if revived {
-                            0
-                        } else {
-                            node.db_size_words() as isize
-                        };
-                    // Port of erl_db_hash.c (db_put_hash): the new block takes the old one's
-                    // place in the chain.
-                    replacement.prefix.next = node.prefix.next.take();
-                    *link = Some(replacement);
-                    if revived {
-                        self.add_items(hash, 1);
-                        return Ok((true, true, memory_delta));
-                    }
-                    return Ok((true, false, memory_delta));
-                }
-                let memory_delta = replacement.db_size_words() as isize;
-                replacement.prefix.next = link.take();
-                *link = Some(replacement);
-                self.add_items(hash, 1);
-                Ok((true, true, memory_delta))
-            })?;
-        self.add_object_memory(memory_delta);
-        if inserted {
-            self.grow_after_insert(hash, fixed);
-        }
-        Ok(changed)
-    }
-
-    /// `update_or_insert_shared` while the caller owns the table's exclusive lock.
-    // Port of erts/emulator/beam/erl_db_hash.c (db_lookup_dbterm_hash/db_finalize_dbterm_hash),
-    // OTP-29.1.1.
-    pub(super) fn update_or_insert_exclusive<E>(
-        &mut self,
-        key: Term,
-        hash: u64,
-        keypos: usize,
-        fixed: bool,
-        update: impl FnOnce(Option<&mut HashDbTerm>) -> Result<StoreOutcome, E>,
-    ) -> Result<bool, E> {
-        let hvalue = hash >> 1;
-        let slot = self.slot_index(hvalue);
-        let stripe = self.stripe_index(slot);
-        let mut link = &mut self.stripes[stripe].buckets.get_mut()[slot >> self.lock_shift].head;
-        while link
-            .as_ref()
-            .is_some_and(|node| node.prefix.hvalue() != hvalue || !exact_key(node.key(keypos), key))
-        {
-            link = &mut link.as_mut().unwrap().prefix.next;
-        }
-        let found = link.as_mut().filter(|node| !node.prefix.pseudo_deleted());
-        let old_words = found.as_ref().map(|node| node.db_size_words());
-        let outcome = update(found)?;
-        let mut replacement = match outcome {
-            StoreOutcome::Nothing => return Ok(false),
-            StoreOutcome::InPlace => {
-                let node = link.as_ref().expect("an in-place update found a node");
-                let delta = node.db_size_words() as isize
-                    - old_words.expect("an in-place update found a node") as isize;
-                self.add_object_memory(delta);
-                return Ok(true);
-            }
-            StoreOutcome::New(replacement) => replacement,
-        };
-        replacement.prefix.set_hvalue(hvalue);
-        let (inserted, memory_delta) = if let Some(node) = link.as_mut() {
-            let revived = node.prefix.pseudo_deleted();
-            let memory_delta = replacement.db_size_words() as isize
-                - if revived {
-                    0
-                } else {
-                    node.db_size_words() as isize
-                };
-            replacement.prefix.next = node.prefix.next.take();
-            *link = Some(replacement);
-            (revived, memory_delta)
-        } else {
-            let memory_delta = replacement.db_size_words() as isize;
-            replacement.prefix.next = link.take();
-            *link = Some(replacement);
-            (true, memory_delta)
-        };
-        self.add_object_memory(memory_delta);
-        if inserted {
-            self.add_items(hash, 1);
-            self.maybe_grow(fixed, keypos);
-        }
-        Ok(true)
     }
 
     pub(super) fn delete_object_shared(
@@ -1452,6 +1480,23 @@ impl HashStorage {
         self.with_objects_hash_at(hval, arinsal_term::current_reader_group(), visit)
     }
 
+    // Port of erts/emulator/beam/erl_db_hash.c (analyze_pattern, RLOCK_HASH), OTP-29.1.1.
+    pub(super) fn prefound_slot(&self, keypos: usize, key: Term) -> Option<usize> {
+        let hash = Self::make_hash(key);
+        let stripe = &self.stripes[self.stripe_index(hash as usize)];
+        if let StripeBuckets::Plain(buckets) = &stripe.buckets {
+            let slot = self.slot_index(hash);
+            let mut objects = HashIter {
+                next: buckets[slot >> self.lock_shift].head.as_deref(),
+            };
+            return objects
+                .any(|node| node.prefix.hvalue() == hash && exact_key(node.key(keypos), key))
+                .then_some(slot);
+        }
+        let _guard = stripe.buckets.read();
+        Some(self.slot_index(hash))
+    }
+
     /// `with_objects_hash` in reader group `group`.
     #[inline]
     pub(super) fn with_objects_hash_at<R>(
@@ -1559,25 +1604,6 @@ impl HashStorage {
             }
         }
         Ok(())
-    }
-
-    /// The live object at `key` in a set table, for an update in place.
-    ///
-    /// Port of erts/emulator/beam/erl_db_hash.c (db_lookup_dbterm_hash), OTP-29.1.1.
-    pub(super) fn find_mut(&mut self, key: Term, keypos: usize) -> Option<&mut StoredTerm> {
-        let hval = ets_hash(key);
-        let slot = self.slot_index(hval >> 1);
-        let mut next = self.segment_bucket_mut(slot).head.as_deref_mut();
-        while let Some(node) = next {
-            if !node.prefix.pseudo_deleted()
-                && node.prefix.hvalue() == hval >> 1
-                && arinsal_term::exact_eq(node.key(keypos), key)
-            {
-                return Some(node);
-            }
-            next = node.prefix.next.as_deref_mut();
-        }
-        None
     }
 
     /// Return the first live key in OTP's bucket order.

@@ -1482,8 +1482,8 @@ fn link_opt(
         if pid == me {
             return ok;
         }
-        let runtime = process.runtime.ok_or_else(badarg)?;
-        if !process.trap_exit() && !runtime.scheduler()?.lookup(pid) {
+        let scheduler = process.runtime.ok_or_else(badarg)?.scheduler()?;
+        if !process.trap_exit() && !scheduler.lookup(pid) {
             return link_no_proc(process);
         }
         // erts_link_internal_tree_lookup_create; a link that exists and is not unlinking sends
@@ -1496,13 +1496,16 @@ fn link_opt(
         ) {
             return ok;
         }
-        let scheduler = runtime.scheduler()?;
         if crate::trace::is_c_p_traced_fl(process, crate::trace::SET_ON_LINK) {
             send_link_trace_changes(process, reg, me, pid);
         }
-        // erts_proc_sig_send_link(&c_p->common, c_p->common.id, other, rlnk)
+        // rlnk = erts_link_internal_create(ERTS_LNK_TYPE_PROC, c_p->common.id);
+        // erts_proc_sig_send_link(&c_p->common, c_p->common.id, other, rlnk): the ErtsLink
+        // itself is the signal.
+        let rlnk = crate::proc_create::process_link(me, false);
+        let node = crate::proc_create::ProcessMonitorData::link_signal(rlnk, me.into());
         let sent = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
-            arinsal_sched::erts_proc_sig_send_signal(esdp, me, pid, arinsal_sched::Signal::Link)
+            arinsal_sched::erts_proc_sig_send_signal_node(esdp, me, pid, node)
         })
         .ok_or_else(|| VmError::Unsupported("link: no scheduler data".into()))?;
         match sent {

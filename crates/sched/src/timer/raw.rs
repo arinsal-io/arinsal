@@ -11,10 +11,12 @@ use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering, fence};
 
 use parking_lot::Mutex;
 
+use arinsal_alloc::sspa::SspaPool;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, fix_alloc_payload_at, fix_free_payload_at};
 
 use crate::thr_progress::ErtsThrPrgrLaterOp;
@@ -31,10 +33,56 @@ use super::cq::{CanceledQueueHead, CanceledTimerQueue};
 // bits of `roflgs` are the id of the scheduler whose service owns the timer.
 const ERTS_TMR_ROFLG_HLT: u32 = 1 << 11;
 const ERTS_TMR_ROFLG_BIF_TMR: u32 = 1 << 12;
+const ERTS_TMR_ROFLG_PRE_ALC: u32 = 1 << 13;
 const ERTS_TMR_ROFLG_PROC: u32 = 1 << 15;
 const ERTS_TMR_ROFLG_PORT: u32 = 1 << 16;
 const ERTS_TMR_ROFLG_CALLBACK: u32 = 1 << 17;
 const ERTS_TMR_ROFLG_SID_MASK: u32 = ERTS_TMR_ROFLG_HLT - 1;
+
+const BIF_TIMER_PREALC_SZ: usize = 100;
+
+/// `bif_timer_pre`: the scheduler-preferred pool of short BIF timers.
+// Port of erts/emulator/beam/erl_hl_timer.c (ERTS_SCHED_PREF_PALLOC_IMPL(bif_timer_pre,
+// ErtsBifTimer, BIF_TIMER_PREALC_SZ)), OTP-29.1.1.
+static BIF_TIMER_PRE: OnceLock<SspaPool> = OnceLock::new();
+
+// Port of erts/emulator/beam/erl_hl_timer.c (erts_hl_timer_init: init_bif_timer_pre_alloc) and
+// erl_alloc.h (ERTS_PRE_ALLOC_SIZE), OTP-29.1.1.
+pub(super) fn init_bif_timer_pre_alloc<M: SignalMessage>(schedulers: usize) {
+    // Pool blocks are 8-byte aligned.
+    const { assert!(std::mem::align_of::<Entry<M>>() <= 8) };
+    let size = if cfg!(debug_assertions) {
+        BIF_TIMER_PREALC_SZ / 10 + 10
+    } else {
+        BIF_TIMER_PREALC_SZ
+    };
+    let pool = SspaPool::new(std::mem::size_of::<Entry<M>>(), size, schedulers)
+        .expect("erts_hl_timer_init runs after erts_thr_progress_init");
+    assert!(
+        BIF_TIMER_PRE.set(pool).is_ok(),
+        "erts_hl_timer_init runs once"
+    );
+}
+
+// Port of erts/emulator/beam/erl_alloc.h (ERTS_SCHED_PREF_PRE_ALLOC_IMPL: NAME##_alloc, NULL
+// off a normal scheduler), OTP-29.1.1.
+fn bif_timer_pre_alloc(bytes: usize) -> Option<NonNull<u8>> {
+    let (ix, scheduler) = arinsal_alloc::instances::thread_alloc_ix_and_scheduler();
+    let pool = BIF_TIMER_PRE
+        .get()
+        .filter(|pool| scheduler && ix != 0 && bytes <= pool.block_size())?;
+    pool.alloc(ix - 1)
+}
+
+// Port of erts/emulator/beam/erl_alloc.h (ERTS_SCHED_PREF_PRE_ALLOC_IMPL: NAME##_free),
+// OTP-29.1.1.
+fn bif_timer_pre_free(block: NonNull<u8>) -> bool {
+    let (ix, scheduler) = arinsal_alloc::instances::thread_alloc_ix_and_scheduler();
+    let cix = if scheduler { ix as isize - 1 } else { -1 };
+    BIF_TIMER_PRE
+        .get()
+        .is_some_and(|pool| pool.free(cix, block))
+}
 
 // Port of erts/emulator/beam/erl_hl_timer.c (ERTS_HLT_PFLG_RED,
 // ERTS_HLT_PFLG_SAME_TIME, ERTS_HLT_PFIELD_NOT_IN_TABLE), OTP-29.1.1.
@@ -557,12 +605,14 @@ impl<M: SignalMessage> std::fmt::Debug for TimerPtr<M> {
 }
 
 impl<M: SignalMessage> TimerPtr<M> {
-    // Port of erts/emulator/beam/erl_hl_timer.c (create_tw_timer, create_hl_timer: BIF timers
-    // use one ERTS_ALC_T_BIF_TIMER block), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_hl_timer.c (create_tw_timer, create_hl_timer: a short
+    // BIF timer is a `bif_timer_pre` block, any other, or one finding the pool empty, an
+    // ERTS_ALC_T_BIF_TIMER block), OTP-29.1.1.
     pub(super) fn create(
         id: u64,
         deadline: u64,
         hlt: bool,
+        short_time: bool,
         sid: usize,
         payload: TimerPayload<M>,
         port_receiver: Option<PortTimerReceiver>,
@@ -572,19 +622,29 @@ impl<M: SignalMessage> TimerPtr<M> {
             TimerPayload::Message(..) | TimerPayload::ResolvedMessage(..)
         );
         let raw = if is_bif_timer {
-            let block = fix_alloc_payload_at(
-                arinsal_alloc::thread_alloc_ix(),
-                ErtsAlcType::BIF_TIMER,
-                std::mem::size_of::<Entry<M>>(),
-            )
-            .expect("ERTS_ALC_T_BIF_TIMER allocation");
-            let raw = block.cast::<Entry<M>>();
-            // SAFETY: fix_alloc returned aligned storage for this exact timer size; the entry is
+            let bytes = std::mem::size_of::<Entry<M>>();
+            let pre = short_time.then(|| bif_timer_pre_alloc(bytes)).flatten();
+            let raw = match pre {
+                Some(block) => block.as_ptr().cast::<Entry<M>>(),
+                None => fix_alloc_payload_at(
+                    arinsal_alloc::thread_alloc_ix(),
+                    ErtsAlcType::BIF_TIMER,
+                    bytes,
+                )
+                .expect("ERTS_ALC_T_BIF_TIMER allocation")
+                .cast::<Entry<M>>(),
+            };
+            // SAFETY: either allocator returned aligned storage of the timer size; the entry is
             // initialized here before its address is published to the wheel or BTM tree.
             unsafe { raw.write(Entry::empty()) };
             // SAFETY: the fixed-size block is stable until `scheduled_timer_destroy` frees it.
-            let entry = unsafe { Pin::new_unchecked(&mut *raw) };
-            entry.initialize(id, deadline, hlt, sid, payload, port_receiver);
+            let mut entry = unsafe { Pin::new_unchecked(&mut *raw) };
+            entry
+                .as_mut()
+                .initialize(id, deadline, hlt, sid, payload, port_receiver);
+            if pre.is_some() {
+                entry.set_pre_allocated();
+            }
             raw
         } else {
             let mut entry = Entry::new();
@@ -1118,14 +1178,21 @@ fn scheduled_timer_destroy<M: SignalMessage>(data: *mut ()) {
     let raw = data.cast::<Entry<M>>();
     // SAFETY: the later-op runs once after the timer's final reference has passed thread
     // progress, so its allocation class and entry fields are still readable here.
-    if unsafe { (*raw).is_bif_timer() } {
-        // SAFETY: this pointer came from the BIF_TIMER fix allocator and is no longer shared.
+    let (is_bif_timer, pre_allocated) =
+        unsafe { ((*raw).is_bif_timer(), (*raw).is_pre_allocated()) };
+    if is_bif_timer {
+        // SAFETY: this pointer came from a BIF timer allocator and is no longer shared.
         unsafe { std::ptr::drop_in_place(raw) };
-        let _ = fix_free_payload_at(
-            ErtsAlcType::BIF_TIMER,
-            raw.cast(),
-            std::mem::size_of::<Entry<M>>(),
-        );
+        if pre_allocated {
+            let freed = NonNull::new(raw.cast::<u8>()).is_some_and(bif_timer_pre_free);
+            debug_assert!(freed, "a pre-allocated timer is a bif_timer_pre block");
+        } else {
+            let _ = fix_free_payload_at(
+                ErtsAlcType::BIF_TIMER,
+                raw.cast(),
+                std::mem::size_of::<Entry<M>>(),
+            );
+        }
     } else {
         // SAFETY: non-BIF entries came from `Box::into_raw` in `TimerPtr::create`.
         drop(unsafe { Box::from_raw(raw) });
@@ -1254,6 +1321,17 @@ impl<M: SignalMessage> Entry<M> {
     /// `roflgs & ERTS_TMR_ROFLG_BIF_TMR`: a timer started by `send_after`/`start_timer`.
     pub(super) fn is_bif_timer(&self) -> bool {
         self.head.roflgs.get() & ERTS_TMR_ROFLG_BIF_TMR != 0
+    }
+
+    /// `roflgs & ERTS_TMR_ROFLG_PRE_ALC`: the allocation is a `bif_timer_pre` block.
+    fn is_pre_allocated(&self) -> bool {
+        self.head.roflgs.get() & ERTS_TMR_ROFLG_PRE_ALC != 0
+    }
+
+    fn set_pre_allocated(&self) {
+        self.head
+            .roflgs
+            .set(self.head.roflgs.get() | ERTS_TMR_ROFLG_PRE_ALC);
     }
 
     /// Drop a reference other than the wheel's (a receive-timer handle, or the process-tree

@@ -1,21 +1,8 @@
-//! Lambda table resolution.
+//! BEAM module checksum and chunk access.
+//! Port of erts/emulator/beam/beam_file.c and beam_bif_load.c, OTP-29.1.1.
 
 use crate::LoadError;
-use arinsal_beam::BeamFile;
-use arinsal_term::{FunEntry, Term, global_atoms};
 use md5::{Digest, Md5};
-use std::sync::Arc;
-
-/// A retained local fun entry and its code address.
-#[derive(Clone)]
-pub struct FunSlot {
-    /// Identity and arity exposed to the term heap.
-    pub entry: Arc<FunEntry>,
-    /// Entry instruction in this module.
-    pub target: usize,
-    /// Number of environment values appended after arguments.
-    pub num_free: usize,
-}
 
 /// Compute the OTP 29 module checksum carried by local fun identities.
 pub fn module_uniq(bytes: &[u8]) -> Result<[u8; 16], LoadError> {
@@ -102,36 +89,4 @@ pub fn beamfile_chunk(bytes: &[u8], chunk_id: [u8; 4]) -> Result<Option<Vec<u8>>
         offset = end.checked_add((4 - len % 4) % 4).ok_or(LoadError::Limit)?;
     }
     Ok(None)
-}
-
-/// The lambda table; the targets come later (`Module::finish_native`).
-pub(crate) fn load_funs(file: &BeamFile) -> Result<Vec<FunSlot>, LoadError> {
-    let module = global_atoms()
-        .intern(&file.module)
-        .map_err(|_| LoadError::Atom(file.module.clone()))?;
-    let mut slots = Vec::with_capacity(file.lambdas.len());
-    for lambda in &file.lambdas {
-        let total = usize::try_from(lambda.arity).map_err(|_| LoadError::Limit)?;
-        let free = usize::try_from(lambda.num_free).map_err(|_| LoadError::Limit)?;
-        let arity = total.checked_sub(free).ok_or(LoadError::Limit)?;
-        let arity = u8::try_from(arity).map_err(|_| LoadError::Limit)?;
-        slots.push(FunSlot {
-            entry: Arc::new(FunEntry {
-                dispatch_target: Default::default(),
-                pend_purge_address: Default::default(),
-                module,
-                arity,
-                index: lambda.index,
-                uniq: [0; 16],
-                old_uniq: lambda.old_uniq,
-                old_index: lambda.index,
-                pid: Term::pid(0, 0).expect("initial process pid fits"),
-                dispatch: Default::default(),
-                dispatch_epoch: Default::default(),
-            }),
-            target: 0,
-            num_free: free,
-        });
-    }
-    Ok(slots)
 }

@@ -1,7 +1,7 @@
 #[path = "../src/test_support.rs"]
 mod test_support;
 
-use arinsal_term::{ExternalBinary, MagicBin, MagicRef, TermBuilder, VecHeap};
+use arinsal_term::{MagicBin, TermBuilder, VecHeap};
 
 struct Payload;
 arinsal_term::magic_payload!(Payload => destroy_payload);
@@ -43,19 +43,4 @@ fn exclusive_payload_mutation_uses_the_inline_magic_data() {
         term.with_magic_payload_mut::<TrapState, _>(|state| state.0),
         Some(7)
     );
-}
-
-struct BytePayload([u8; 4]);
-fn byte_payload_data<'a>(payload: &'a BytePayload, _: &'a MagicRef) -> Option<&'a [u8]> {
-    Some(&payload.0)
-}
-arinsal_term::magic_payload!(BytePayload => destroy_byte_payload, data = byte_payload_data);
-
-#[test]
-fn external_binary_requires_bytes_owned_by_its_typed_magic_payload() {
-    let owner = MagicBin::new(BytePayload([1, 2, 3, 4]));
-    let bytes = owner.downcast_ref::<BytePayload>().unwrap().0.as_ptr();
-    assert!(ExternalBinary::new::<BytePayload>(bytes, 4, owner.clone()).is_some());
-    assert!(ExternalBinary::new::<BytePayload>(bytes, 5, owner.clone()).is_none());
-    assert!(ExternalBinary::new::<Payload>(bytes, 1, owner).is_none());
 }

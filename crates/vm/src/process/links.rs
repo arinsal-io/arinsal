@@ -1,4 +1,5 @@
 use super::*;
+use arinsal_term::message::sigtag;
 
 // Uncaught errors leave `{Reason, Stack}` so links and monitors match erts.
 // boot_loop2: OTP sends that pair; other raised classes send the reason alone.
@@ -86,19 +87,29 @@ impl Process {
         // OTP-29.1.1: the signals left in the inner queue come before the outer queue's.
         let mut unhandled = std::mem::take(&mut *self.sig_cont_mut());
         loop {
-            let (from, Event { payload }) = match unhandled.pop_front_signal() {
+            let signal = match unhandled.pop_front_signal() {
                 // A receive marker goes with the marker block (erts_proc_sig_cleanup_queues).
                 Some(signal) if arinsal_sched::RecvMarker::is_marker(&signal) => {
                     arinsal_sched::RecvMarker::from_signal(signal);
                     continue;
                 }
-                Some(signal) => (signal.from(), signal.into_value()),
+                Some(signal) => signal,
                 None => match ctx.receive() {
-                    Some(node) => (node.from(), node.into_value()),
+                    Some(node) => node,
                     None => break,
                 },
             };
-            let from = sender_pid(from);
+            // Port of erl_proc_sig_queue.c (erts_proc_sig_handle_exit, ERTS_SIG_Q_OP_LINK),
+            // OTP-29.1.1: the node is the ErtsLink itself; a link reaching an exiting
+            // process gets `noproc`.
+            let tag = signal.tag();
+            if sigtag::is_host(tag) && sigtag::op(tag) == sigtag::OP_LINK {
+                let link = crate::monitor_link::Link::from_signal_header(signal.into_raw().cast());
+                self.erts_proc_exit_handle_link(ctx, link, Term::atom(arinsal_term::atoms::NOPROC));
+                continue;
+            }
+            let from = sender_pid(signal.from());
+            let Event { payload } = signal.into_value();
             match payload {
                 Payload::Signal(Signal::Monitor { half }) => {
                     // Port of erl_proc_sig_queue.c:7426 (erts_proc_exit_handle_signal),
@@ -145,15 +156,6 @@ impl Process {
                 Payload::Signal(Signal::DistUnlink(op)) => {
                     if let Some(runtime) = self.runtime {
                         crate::dist::reply_dist_unlink_ack(runtime, &op);
-                    }
-                }
-                Payload::Signal(Signal::Link) => {
-                    // Port of erts/emulator/beam/erl_proc_sig_queue.c:7426
-                    // (erts_proc_exit_handle_signal), OTP-29.1.1: a link reaching an
-                    // exiting process is rejected with `noproc`.
-                    if let Ok(reason) = Message::copy_from(Term::atom(arinsal_term::atoms::NOPROC))
-                    {
-                        let _ = ctx.signal(from, Signal::ExitLinked(Box::new(reason)));
                     }
                 }
                 // Port of erl_proc_sig_queue.c:7400 (erts_proc_exit_handle_signal,

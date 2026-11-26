@@ -1289,11 +1289,32 @@ pub(crate) fn register_unmanaged_thread(
     }
 }
 
-/// The dirty scheduler's process-local thread-progress registration.
-pub(crate) struct UnmanagedRegistration {
+/// The calling thread's registration with the runtime's thread-progress domain.
+pub struct UnmanagedRegistration {
     progress: Arc<ThrProgress>,
     id: usize,
     _same_thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Register an unmanaged thread for the lifetime of the returned registration.
+// Port of erts/emulator/beam/erl_thr_progress.c (erts_thr_progress_register_unmanaged_thread),
+// OTP-29.1.1.
+pub fn erts_thr_progress_register_unmanaged_thread(
+    wakeup: impl Fn() + Send + Sync + 'static,
+) -> UnmanagedRegistration {
+    register_unmanaged_thread(INTRNL.get().expect("thread progress initialized"), wakeup)
+}
+
+/// Hold the current progress point while looking up unreferenced data, as
+/// `erts_thr_progress_unmanaged_delay()` does on managed and unmanaged threads.
+#[inline]
+pub fn erts_thr_progress_unmanaged_delay() -> UnmanagedDelay<'static> {
+    let progress = INTRNL.get().expect("thread progress initialized");
+    assert!(
+        is_managed_thread_of(progress) || UNMANAGED_TPD.with(|tpd| tpd.borrow().is_some()),
+        "the caller is registered with thread progress"
+    );
+    UnmanagedDelay::new(progress)
 }
 
 impl Drop for UnmanagedRegistration {
@@ -1653,14 +1674,13 @@ pub(crate) fn enqueue_later_op(
 /// `poke` is `erts_sched_poke` of `set_aux_work_flags_wakeup_nob` when the later-op flag
 /// was not already set.
 pub(crate) fn enqueue_later_op_args(
-    progress: &ThrProgress,
     awdp: &mut AuxWorkLater,
     aux_work: &AtomicU32,
     poke: impl FnOnce(),
     args: raw::LaterOpArgs,
 ) {
     with_tpd(|tpd| {
-        let Some(tpd) = tpd.filter(|tpd| std::ptr::eq(Arc::as_ptr(&tpd.progress), progress)) else {
+        let Some(tpd) = tpd else {
             debug_assert!(
                 false,
                 "enqueue_later_op requires a normal scheduler (erts ASSERT esdp && !dirty)"

@@ -162,7 +162,10 @@ set_on_link_ordering() ->
     Child = spawn(fun() -> receive stop -> ok end end),
     true = link(Child),
     Disabled = trace:process(Session, Child, false, [procs, set_on_link]),
-    Events = lists:sort([link_event(Parent, Child, Event) || Event <- collect([])]),
+    %% `getting_linked` waits for the child to run, which the quiet window of `collect/1`
+    %% does not bound. A missing event still fails the comparison.
+    Linked = receive {trace, Child, getting_linked, Parent} = L -> [L] after 3000 -> [] end,
+    Events = lists:sort([link_event(Parent, Child, Event) || Event <- Linked ++ collect([])]),
     unlink(Child),
     exit(Child, kill),
     true = trace:session_destroy(Session),

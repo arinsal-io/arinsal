@@ -3,7 +3,9 @@
 #[path = "../src/test_support.rs"]
 mod test_support;
 
-use arinsal_term::{HeapFactory, ProcessHeap};
+use arinsal_term::{
+    HeapAlloc, HeapFactory, HeapReservation, ProcessHeap, Term, cons_at, tuple2_at,
+};
 use similar_asserts::assert_eq;
 
 fn fill(block: &mut arinsal_term::HeapReservation<'_, ProcessHeap>, words: usize) {
@@ -24,6 +26,20 @@ fn close_releases_the_unused_tail() {
     factory.park(block);
     factory.close(&mut heap);
     assert_eq!(heap.used_words(), before + 5);
+}
+
+#[test]
+fn release_inside_a_heap_fragment_leaves_contiguous_objects() {
+    let mut heap = ProcessHeap::with_words(8);
+    let mut reservation = HeapReservation::new(&mut heap, 100);
+    let first = reservation.alloc_halloc(4);
+    let tuple = tuple2_at(first, Term::NIL, Term::NIL);
+    reservation.release(first.wrapping_add(4), first.wrapping_add(3));
+    let second = reservation.alloc_halloc(2);
+    assert_eq!(second, first.wrapping_add(3));
+    cons_at(second, tuple, Term::NIL);
+    drop(reservation);
+    assert_eq!(heap.fragment_words(), 5);
 }
 
 #[test]

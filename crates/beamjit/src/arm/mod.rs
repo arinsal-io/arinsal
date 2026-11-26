@@ -88,10 +88,6 @@ pub trait ModuleEnv {
             _ => 0,
         }
     }
-    /// Return the retained `FunEntry` pointer for a lambda-table index.
-    fn lambda_fun_entry(&self, _beam: &BeamFile, index: u32) -> Result<(usize, u8), String> {
-        Err(format!("module environment has no lambda entry {index}"))
-    }
     /// Return the runtime hook that restores the exception class for `raise/2`.
     fn raise_class_helper(&self) -> usize {
         0
@@ -112,15 +108,6 @@ pub trait ModuleEnv {
     /// Return the runtime hook that materializes an Erlang stacktrace.
     fn build_stacktrace_helper(&self) -> Option<arinsal_beamasm::catch::BuildStacktraceHook> {
         None
-    }
-    /// Publish a native trampoline while preserving the interpreter dispatch entry.
-    fn publish_lambda_target(
-        &self,
-        _beam: &BeamFile,
-        _index: u32,
-        _target: usize,
-    ) -> Result<(), String> {
-        Ok(())
     }
     /// Return the process-wide export trampoline emitted by the VM.
     fn export_trampoline(&self) -> usize {
@@ -1691,7 +1678,7 @@ fn compile_parsed_module_with_options_in_arena(
 
     // The lambdas of functions that are emitted get their table entries first, so the
     // `make_fun` and `call_fun` operations find them.
-    for lambda in &beam.lambdas {
+    for (index, lambda) in beam.lambdas.iter().enumerate() {
         let total_arity = u8::try_from(lambda.arity).map_err(|_| {
             fail(format!(
                 "lambda {} has invalid total arity {}",
@@ -1706,8 +1693,8 @@ fn compile_parsed_module_with_options_in_arena(
         })?;
         compiler
             .assembler
-            .register_lambda(lambda.index, lambda.label, total_arity, num_free)
-            .map_err(|error| fail(format!("lambda {}: {error:?}", lambda.index)))?;
+            .register_lambda(index as u32, lambda.label, total_arity, num_free)
+            .map_err(|error| fail(format!("lambda {index}: {error:?}")))?;
     }
     beamops::load_code(beam, line_breakpoints, true, transform_arena, &mut compiler)
         .map_err(|error| fail(error.to_string()))?;
@@ -1737,10 +1724,6 @@ fn compile_parsed_module_with_options_in_arena(
         native
             .patch_literal(index, word)
             .map_err(|error| fail(format!("literal {index}: {error:?}")))?;
-    }
-    for (&index, &target) in &native.lambda_entries {
-        env.publish_lambda_target(beam, index, target as usize)
-            .map_err(&fail)?;
     }
     for function in &compiled {
         if !native.entries.contains_key(&function.label) {
@@ -3414,15 +3397,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                         "fun environment size mismatch".to_owned(),
                     ));
                 }
-                let (entry, entry_arity) = env
-                    .lambda_fun_entry(beam, n(0)?)
-                    .map_err(EmitError::Operand)?;
-                if entry_arity != n(2)?.min(u8::MAX as u32) as u8 {
-                    return Err(EmitError::Operand(
-                        "lambda table arity differs from make_fun3".to_owned(),
-                    ));
-                }
-                assembler.emit_i_make_fun3_entry(value(1)?, entry, entry_arity, &environment_values)
+                assembler.emit_i_make_fun3(value(1)?, n(0)?, n(2)? as u8, &environment_values)
             }
             erts_tables::GENOP_I_CALL_FUN_1 => {
                 count(1)?;

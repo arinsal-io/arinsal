@@ -97,7 +97,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 pub(crate) use interp::{RunState, XREG_POISON, gc_stress_enabled, xreg_poison_enabled};
-pub(crate) use load::CodeMeta;
 pub use native_bridge::arinsal_native_raise;
 pub use proc_create::Process;
 #[cfg(feature = "instr-count")]

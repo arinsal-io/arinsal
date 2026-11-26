@@ -1,21 +1,19 @@
 //! Match specification compilation and execution, independent of ETS storage.
 //! Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1.
 
-use crate::{EtsError, arithmetic_error, integer_is_negative};
+use crate::{EtsError, StoredTerm, arithmetic_error, integer_is_negative};
 use arinsal_arith::big;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{
-    Atom, HeapAlloc, Identity, MAX_SMALL, MIN_SMALL, Term, TermBuilder, TermKind, VecHeap, cmp,
-    copy_shallow, copy_struct, copy_term, exact_eq, global_atoms, to_owned,
+    Atom, HeapAlloc, Identity, MAX_SMALL, MIN_SMALL, MagicBin, Term, TermBuilder, TermKind,
+    VecHeap, cmp, copy_term, exact_eq, global_atoms, to_owned,
 };
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 mod dmc;
 mod pam;
 mod raw;
-
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 /// One clause of the specification as written, kept for the key analysis.
 struct Clause {
@@ -47,34 +45,35 @@ pub(crate) enum TreeKeys {
     /// Every key a clause names lies between `least` and `most`, both possibly partly bound.
     Partial { least: Term, most: Term },
     /// Every clause names the same fully bound key.
-    Bound,
-}
-
-/// A stored object whose size is known, and its block when that can be copied word by word.
-#[derive(Clone, Copy)]
-pub(crate) struct KnownObject<'a> {
-    pub(crate) size: usize,
-    pub(crate) block: Option<&'a [u64]>,
+    Bound(Term),
 }
 
 /// An immutable match program reusable by ETS and tracing.
-pub struct MatchProgram {
+pub struct MatchProgram(MagicBin);
+
+// Port of erts/emulator/beam/erl_db_util.h (MatchProg), OTP-29.1.1.
+// The DMC words follow this header in the same magic binary.
+#[repr(C)]
+struct MatchProg {
     // Clauses point into this stable, private heap.
-    heap: VecHeap,
+    heap: Box<VecHeap>,
     clauses: Vec<Clause>,
-    /// The flat match program (`MatchProg::text`) and its binding count.
-    text: Vec<u64>,
     num_bindings: usize,
     stack_need: usize,
-    id: u64,
     trace: bool,
 }
+
+const _: () = assert!(std::mem::size_of::<MatchProg>() == 56);
+
+// Port of erts/emulator/beam/erl_db_util.c (erts_db_match_prog_destructor), OTP-29.1.1.
+arinsal_term::magic_payload!(MatchProg => erts_db_match_prog_destructor);
 
 /// Match pseudo-process state kept for one whole table traversal.
 // Port of erts/emulator/beam/erl_db_hash.c (match_traverse reuses the process
 // match state for each DbTerm), OTP-29.1.1.
 pub(crate) struct MatchRunner<'a> {
-    program: &'a MatchProgram,
+    program: &'a MatchProg,
+    text: *const u64,
     state: Option<Box<pam::PamState>>,
 }
 
@@ -91,8 +90,6 @@ impl Drop for MatchRunner<'_> {
         }
     }
 }
-
-static NEXT_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Process and tracing values supplied by the VM when a match program runs.
 pub trait MatchContext {
@@ -383,43 +380,6 @@ fn db_match_set_lint<H: HeapAlloc>(
     err_info.format(dst)
 }
 
-/// Key interval inferred from a single ordered-table match clause.
-#[derive(Clone, Copy)]
-pub struct KeyBounds {
-    /// Lower key and whether it is inclusive.
-    pub lower: Option<(Term, bool)>,
-    /// Upper key and whether it is inclusive.
-    pub upper: Option<(Term, bool)>,
-    /// Lowest key pattern any clause head can match (possibly partly bound).
-    pub least: Option<Term>,
-    /// Highest key pattern any clause head can match (possibly partly bound).
-    pub most: Option<Term>,
-}
-
-impl KeyBounds {
-    /// Whether `key` sorts before every key the match specification can select.
-    #[inline]
-    pub fn is_below(&self, key: Term) -> bool {
-        self.lower.is_some_and(|(bound, inclusive)| {
-            let order = cmp(key, bound);
-            order == Ordering::Less || (order == Ordering::Equal && !inclusive)
-        }) || self
-            .least
-            .is_some_and(|least| cmp_partly_bound(least, key) > 0)
-    }
-
-    /// Whether `key` sorts after every key the match specification can select.
-    #[inline]
-    pub fn is_above(&self, key: Term) -> bool {
-        self.upper.is_some_and(|(bound, inclusive)| {
-            let order = cmp(key, bound);
-            order == Ordering::Greater || (order == Ordering::Equal && !inclusive)
-        }) || self
-            .most
-            .is_some_and(|most| cmp_partly_bound(most, key) < 0)
-    }
-}
-
 /// Whether a term is `'_'` or a `'$N'` match variable.
 fn is_match_variable(term: Term) -> bool {
     let Some(atom) = term.as_atom() else {
@@ -671,20 +631,29 @@ pub(crate) fn stack_guard(limit: usize) -> bool {
 }
 
 impl MatchProgram {
-    /// Payload bytes used by OTP's `MatchProg` magic binary for this program.
-    // Port of erts/emulator/beam/erl_db_util.c (match program allocation), OTP-29.1.1.
-    pub fn erts_magic_payload_size(&self) -> usize {
-        // sizeof(MatchProg) - sizeof(UWord) is 56 bytes on macOS arm64.
-        56 + self.text.len() * std::mem::size_of::<u64>()
+    #[inline]
+    fn data(&self) -> &MatchProg {
+        self.0
+            .downcast_ref::<MatchProg>()
+            .expect("match program binary")
     }
 
     pub(crate) fn runner(&self) -> MatchRunner<'_> {
+        let program = self.data();
         let mut state = arinsal_sched::erts_take_match_pseudo_process::<pam::PamState>()
             .unwrap_or_else(|| MATCH_PSEUDO_PROCESS_KEY.take())
-            .unwrap_or_else(|| Box::new(pam::PamState::new(self.stack_need, self.num_bindings)));
-        state.prepare(self.stack_need, self.num_bindings);
+            .unwrap_or_else(|| {
+                Box::new(pam::PamState::new(program.stack_need, program.num_bindings))
+            });
+        state.prepare(program.stack_need, program.num_bindings);
+        let text = self
+            .0
+            .trailing_ptr::<MatchProg>(8)
+            .expect("match program words")
+            .cast::<u64>();
         MatchRunner {
-            program: self,
+            program,
+            text,
             state: Some(state),
         }
     }
@@ -693,7 +662,7 @@ impl MatchProgram {
     pub fn external_identity_counts(&self) -> HashMap<(Atom, u32), usize> {
         let mut counts = HashMap::new();
         let mut pending = Vec::new();
-        for clause in &self.clauses {
+        for clause in &self.data().clauses {
             pending.push(clause.head);
             pending.extend(clause.guards.iter().copied());
             pending.extend(clause.body.iter().copied());
@@ -806,44 +775,33 @@ impl MatchProgram {
                 body: proper_list(parts.bodies[index])?,
             });
         }
-        Ok(Self {
-            heap,
+        let payload = MatchProg {
+            heap: Box::new(heap),
             clauses,
-            text: compiled.text,
             num_bindings: compiled.num_bindings,
             stack_need: compiled.stack_need,
-            id: NEXT_PROGRAM_ID.fetch_add(1, AtomicOrdering::Relaxed),
             trace,
-        })
+        };
+        Ok(Self(raw::make_match_program(payload, &compiled.text)))
     }
 
     /// Opaque reference for the compiled program in a continuation term.
-    pub fn reference<H: HeapAlloc>(&self, dst: &mut H) -> Result<Term, EtsError> {
-        Ok(TermBuilder::new(dst).local_ref([0x4554_534d, self.id as u32, (self.id >> 32) as u32]))
+    // Port of erts/emulator/beam/erl_db_util.h (erts_db_make_match_prog_ref), OTP-29.1.1.
+    pub fn reference<H: HeapAlloc>(&self, dst: &mut H) -> Term {
+        TermBuilder::new(dst).magic_ref(self.0.clone())
     }
 
     pub(crate) fn matches_reference(&self, term: Term) -> bool {
-        matches!(term.identity(), Some(arinsal_term::Identity::Ref { ids, .. }) if ids.as_slice() == [0x4554_534d, self.id as u32, (self.id >> 32) as u32])
+        term.magic_owner()
+            .is_some_and(|owner| MagicBin::ptr_eq(&owner, &self.0))
     }
 
-    /// Return the stable identifier carried by this compiled program's reference.
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
-    /// Decode a reference created by `reference`.
-    pub fn reference_id(term: Term) -> Option<u64> {
-        match term.identity()? {
-            arinsal_term::Identity::Ref { ids, .. } if ids.len() == 3 && ids[0] == 0x4554_534d => {
-                Some(ids[1] as u64 | ((ids[2] as u64) << 32))
-            }
-            _ => None,
-        }
-    }
-
-    /// Whether a term is a reference produced by a compiled match program.
-    pub fn is_compiled_reference(term: Term) -> bool {
-        Self::reference_id(term).is_some()
+    /// Retain the compiled match program in a magic reference.
+    // Port of erts/emulator/beam/erl_db_util.h (erts_db_get_match_prog_binary), OTP-29.1.1.
+    pub fn from_reference(term: Term) -> Option<Self> {
+        let owner = term.magic_owner()?;
+        owner.downcast_ref::<MatchProg>()?;
+        Some(Self(owner))
     }
 
     /// Run the first matching clause and copy its result into the caller's heap.
@@ -877,67 +835,6 @@ impl MatchProgram {
             .run_with_context_sized(object, dst, context, None)
     }
 
-    #[inline(always)]
-    fn run_program<H: HeapAlloc, C: MatchContext>(
-        &self,
-        object: Term,
-        dst: &mut H,
-        context: &C,
-        state: &mut pam::PamState,
-        object_size: Option<KnownObject<'_>>,
-    ) -> Result<Option<Term>, EtsError> {
-        let _keep_live = &self.heap;
-        let outcome = if self.trace {
-            // The trace argument list is the array the program matches.
-            let array = proper_list(object)?;
-            pam::db_prog_match(self, state, Term::NIL, &array, context)?
-        } else {
-            pam::db_prog_match(self, state, object, &[], context)?
-        };
-        let Some(outcome) = outcome else {
-            return Ok(None);
-        };
-        if self.trace && outcome.returned {
-            // erts_call_trace reads the program's return value; the VM's context takes it as
-            // the `{message, Term}` payload.
-            let _ = context.trace_operation("message", &[outcome.value]);
-        }
-        let result = if outcome.value == object {
-            match object_size {
-                // Port of erts/emulator/beam/erl_db_util.c (db_prog_match, `$_` of the
-                // object itself: copy_shallow of the stored block), OTP-29.1.1.
-                Some(KnownObject {
-                    block: Some(block), ..
-                }) => copy_shallow(outcome.value, block, dst)?,
-                Some(known) => copy_struct(outcome.value, dst, known.size)?,
-                None => copy_term(outcome.value, dst)?,
-            }
-        } else {
-            copy_term(outcome.value, dst)?
-        };
-        Ok(Some(result))
-    }
-
-    /// Infer a key interval only when one clause has direct key comparisons.
-    // Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1 (db_getkey).
-    pub fn key_bounds(&self, keypos: usize) -> Option<KeyBounds> {
-        let mut bounds = self.guard_bounds(keypos).unwrap_or(KeyBounds {
-            lower: None,
-            upper: None,
-            least: None,
-            most: None,
-        });
-        if let Some((least, most)) = self.head_key_range(keypos) {
-            bounds.least = Some(least);
-            bounds.most = Some(most);
-        }
-        (bounds.lower.is_some()
-            || bounds.upper.is_some()
-            || bounds.least.is_some()
-            || bounds.most.is_some())
-        .then_some(bounds)
-    }
-
     /// How the clause heads bound the key of an ordered table.
     // Port of erts/emulator/beam/erl_db_tree.c, analyze_pattern and key_boundness, OTP-29.1.1.
     pub(crate) fn tree_keys(&self, keypos: usize) -> TreeKeys {
@@ -948,7 +845,7 @@ impl MatchProgram {
         let mut boundness = IMPOSSIBLE;
         let mut least: Option<Term> = None;
         let mut most: Option<Term> = None;
-        for clause in &self.clauses {
+        for clause in &self.data().clauses {
             let head = clause.head;
             let (kind, key) = if is_match_variable(head) {
                 (UNBOUND, None)
@@ -975,142 +872,37 @@ impl MatchProgram {
         }
         match (boundness, least, most) {
             (IMPOSSIBLE, ..) => TreeKeys::Impossible,
-            (BOUND, Some(least), Some(most)) if exact_eq(least, most) => TreeKeys::Bound,
+            (BOUND, Some(least), Some(most)) if cmp(least, most) == Ordering::Equal => {
+                TreeKeys::Bound(least)
+            }
             (BOUND | PARTIAL, Some(least), Some(most)) => TreeKeys::Partial { least, most },
             _ => TreeKeys::Unbound,
         }
     }
 
-    /// The shared fully bound ordered key retained by `analyze_pattern` when every clause names
-    /// the same key.
-    // Port of erts/emulator/beam/erl_db_tree.c (analyze_pattern), OTP-29.1.1.
-    pub(crate) fn tree_bound_key(&self, keypos: usize) -> Option<Term> {
-        let mut bound = None;
-        for clause in &self.clauses {
-            let head = clause.head;
-            let key = keypos
-                .checked_sub(1)
-                .and_then(|index| tuple_view(head)?.get(index))?;
-            if !is_fully_bound(key) || bound.is_some_and(|previous| !exact_eq(previous, key)) {
-                return None;
-            }
-            bound = Some(key);
-        }
-        bound
-    }
-
     /// How each clause head names the key, as `analyze_pattern` classifies it for a hash table.
     // Port of erts/emulator/beam/erl_db_hash.c, analyze_pattern, OTP-29.1.1.
-    pub(crate) fn head_keys(&self, keypos: usize) -> Vec<HeadKey> {
-        self.clauses
-            .iter()
-            .map(|clause| {
-                let head = clause.head;
-                if is_match_variable(head) {
-                    return HeadKey::Variable;
-                }
-                let key = keypos
-                    .checked_sub(1)
-                    .and_then(|index| tuple_view(head)?.get(index));
-                match key {
-                    None => HeadKey::Missing,
-                    Some(key) if is_fully_bound(key) => HeadKey::Bound(key),
-                    Some(_) => HeadKey::Unbound,
-                }
-            })
-            .collect()
-    }
-
-    /// Return the key pattern when the sole clause binds it completely.
-    // Port of erts/emulator/beam/erl_db_hash.c (analyze_pattern) and
-    // erl_db_util.c (db_is_fully_bound), OTP-29.1.1.
-    pub fn exact_key_pattern(&self, keypos: usize) -> Option<Term> {
-        let [clause] = self.clauses.as_slice() else {
-            return None;
-        };
-        let items = tuple_view(clause.head)?;
-        let key = items.get(keypos.checked_sub(1)?)?;
-        is_fully_bound(key).then_some(key)
-    }
-
-    /// Least and most key pattern over all clause heads when the keys are bound or
-    /// partly bound in every clause that can match at all.
-    // Port of erts/emulator/beam/erl_db_tree.c (analyze_pattern) and :3828
-    // (key_boundness), OTP-29.1.1.
-    fn head_key_range(&self, keypos: usize) -> Option<(Term, Term)> {
-        let (mut least, mut most): (Option<Term>, Option<Term>) = (None, None);
-        let mut ranged = false;
-        for clause in &self.clauses {
+    pub(crate) fn head_keys(&self, keypos: usize) -> impl Iterator<Item = HeadKey> + '_ {
+        self.data().clauses.iter().map(move |clause| {
             let head = clause.head;
             if is_match_variable(head) {
-                return None;
+                return HeadKey::Variable;
             }
-            let Some(items) = tuple_view(head) else {
-                continue;
-            };
-            let Some(key) = items.get(keypos.checked_sub(1)?) else {
-                continue;
-            };
-            if !is_fully_bound(key) && (is_match_variable(key) || has_map(key)) {
-                return None;
+            let key = keypos
+                .checked_sub(1)
+                .and_then(|index| tuple_view(head)?.get(index));
+            match key {
+                None => HeadKey::Missing,
+                Some(key) if is_fully_bound(key) => HeadKey::Bound(key),
+                Some(_) => HeadKey::Unbound,
             }
-            ranged = true;
-            if least.is_none_or(|l| partly_bound_can_match_lesser(key, l)) {
-                least = Some(key);
-            }
-            if most.is_none_or(|m| partly_bound_can_match_greater(key, m)) {
-                most = Some(key);
-            }
-        }
-        if !ranged {
-            return None;
-        }
-        Some((least?, most?))
-    }
-
-    fn guard_bounds(&self, keypos: usize) -> Option<KeyBounds> {
-        let [clause] = self.clauses.as_slice() else {
-            return None;
-        };
-        let head = tuple(clause.head).ok()?;
-        let key_var = variable(*head.get(keypos - 1)?)?;
-        let mut bounds = KeyBounds {
-            lower: None,
-            upper: None,
-            least: None,
-            most: None,
-        };
-        for &guard in &clause.guards {
-            let expr = tuple(guard).ok()?;
-            if expr.len() != 3 {
-                continue;
-            }
-            let op = atom_name(expr[0])?;
-            if variable(expr[1]) != Some(key_var)
-                || variable(expr[2]).is_some()
-                || expr[2].classify() == TermKind::Tuple
-            {
-                continue;
-            }
-            match op.as_str() {
-                ">" => bounds.lower = Some((expr[2], false)),
-                ">=" => bounds.lower = Some((expr[2], true)),
-                "<" => bounds.upper = Some((expr[2], false)),
-                "=<" => bounds.upper = Some((expr[2], true)),
-                _ => {}
-            }
-        }
-        if bounds.lower.is_some() || bounds.upper.is_some() {
-            Some(bounds)
-        } else {
-            None
-        }
+        })
     }
 
     /// Whether every compiled clause reconstructs the matched object with the same key.
     pub(crate) fn keeps_key(&self, keypos: usize) -> bool {
         // Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1 (db_match_keeps_key).
-        self.clauses.iter().all(|clause| {
+        self.data().clauses.iter().all(|clause| {
             if clause.body.len() != 1 {
                 return false;
             }
@@ -1149,85 +941,79 @@ impl MatchProgram {
                 && atom_name(element[2]).as_deref() == Some("$_")
         })
     }
-
-    /// Return the constant result when the inferred key interval proves a clause matches.
-    // This shortcut applies only when the inferred key interval covers every match condition.
-    pub(crate) fn range_result(&self, keypos: usize) -> Option<Term> {
-        let [clause] = self.clauses.as_slice() else {
-            return None;
-        };
-        let head = tuple(clause.head).ok()?;
-        let key_index = keypos.checked_sub(1)?;
-        let key_variable = variable(*head.get(key_index)?)?;
-        let mut seen = HashSet::from([key_variable]);
-        if head.iter().enumerate().any(|(index, term)| {
-            if index == key_index {
-                return false;
-            }
-            match variable(*term) {
-                Some(index) => !seen.insert(index),
-                None => atom_name(*term).as_deref() != Some("_"),
-            }
-        }) || clause.guards.len() != 1
-        {
-            return None;
-        }
-        let guard = tuple(clause.guards[0]).ok()?;
-        if guard.len() != 3
-            || variable(guard[1]) != Some(key_variable)
-            || variable(guard[2]).is_some()
-            || atom_name(guard[0]).is_none_or(|op| !matches!(op.as_str(), ">" | ">=" | "<" | "=<"))
-            || clause.body.len() != 1
-            || atom_name(clause.body[0]).as_deref() != Some("true")
-        {
-            return None;
-        }
-        self.guard_bounds(keypos)?;
-        Some(Term::atom(global_atoms().intern("true").ok()?))
-    }
 }
 
 impl MatchRunner<'_> {
-    pub(crate) fn run_with_context<H: HeapAlloc, C: MatchContext>(
-        &mut self,
-        object: Term,
-        dst: &mut H,
-        context: &C,
-    ) -> Result<Option<Term>, EtsError> {
-        self.run_with_context_sized(object, dst, context, None)
-    }
-
-    /// Run a stored ETS object, reusing its known size if the clause returns that object.
-    // Port of erts/emulator/beam/erl_db_util.h:425 (db_copy_object_from_ets), OTP-29.1.1.
+    /// Run the match program and copy the result when the program matched.
+    // Port of erts/emulator/beam/erl_db_util.c (db_match_dbterm_uncompressed and
+    // db_prog_match's matchPushExpr), OTP-29.1.1. Only a returned row needs its copy layout.
     #[inline(always)]
     pub(crate) fn run_with_context_sized<H: HeapAlloc, C: MatchContext>(
         &mut self,
         object: Term,
         dst: &mut H,
         context: &C,
-        object_size: Option<KnownObject<'_>>,
+        stored: Option<&StoredTerm>,
     ) -> Result<Option<Term>, EtsError> {
-        let state = self
-            .state
-            .as_deref_mut()
-            .expect("live match pseudo process");
-        let result = self
-            .program
-            .run_program(object, dst, context, state, object_size);
-        if state.heap.used_words() != 0 {
-            state.heap.reset(128);
-        }
+        let (outcome, state) = self.run_program(object, context);
+        let result = match outcome {
+            Ok(Some(result)) => {
+                let copy = if result == object
+                    && let Some(stored) = stored
+                {
+                    stored.copy_uncompressed(result, dst)
+                } else {
+                    copy_term(result, dst).map_err(EtsError::from)
+                };
+                copy.map(Some)
+            }
+            other => other,
+        };
+        state.cleanup_match_pseudo_process();
+        result
+    }
+
+    /// Consume the result before resetting the match pseudo-process heap.
+    // Port of erts/emulator/beam/erl_db_util.c (db_prog_match, ERTS_PAM_TMP_RESULT), OTP-29.1.1.
+    pub(crate) fn run_temporary<R>(
+        &mut self,
+        object: Term,
+        consume: impl FnOnce(Option<Term>) -> Result<R, EtsError>,
+    ) -> Result<R, EtsError> {
+        let (outcome, state) = self.run_program(object, &EmptyContext);
+        let result = outcome.and_then(consume);
+        state.cleanup_match_pseudo_process();
         result
     }
 
     #[inline(always)]
-    pub(crate) fn run_sized<H: HeapAlloc>(
+    fn run_program<C: MatchContext>(
         &mut self,
         object: Term,
-        dst: &mut H,
-        object_size: Option<KnownObject<'_>>,
-    ) -> Result<Option<Term>, EtsError> {
-        self.run_with_context_sized(object, dst, &EmptyContext, object_size)
+        context: &C,
+    ) -> (Result<Option<Term>, EtsError>, &mut pam::PamState) {
+        let state = self
+            .state
+            .as_deref_mut()
+            .expect("live match pseudo process");
+        let program = self.program;
+        let _keep_live = &program.heap;
+        let outcome = if program.trace {
+            // The trace argument list is the array the program matches.
+            proper_list(object)
+                .and_then(|array| pam::db_prog_match(self.text, state, Term::NIL, &array, context))
+        } else {
+            pam::db_prog_match(self.text, state, object, &[], context)
+        };
+        let result = outcome.map(|outcome| {
+            let outcome = outcome?;
+            if program.trace && outcome.returned {
+                // erts_call_trace uses the program's return value as the message payload.
+                let _ = context.trace_operation("message", &[outcome.value]);
+            }
+            Some(outcome.value)
+        });
+        (result, state)
     }
 }
 
@@ -1418,22 +1204,31 @@ fn map_get(key: Term, map: Term, _scratch: &mut VecHeap) -> Result<Option<Term>,
     arinsal_maps::get(map, key).map_err(|_| EtsError::BadArg)
 }
 
-// Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1 (dmc_expr).
+// Port of erts/emulator/beam/erl_utils.h (erts_cmp), OTP-29.1.1.
+#[inline(always)]
+fn guard_cmp(left: Term, right: Term) -> Ordering {
+    match (left.as_small(), right.as_small()) {
+        (Some(left), Some(right)) => left.cmp(&right),
+        _ => cmp(left, right),
+    }
+}
+
 /// Evaluate an already-argument-evaluated guard BIF.
 // Port of erts/emulator/beam/erl_db_util.c (guard_tab), OTP-29.1.1.
+#[inline(always)]
 fn builtin(name: &str, args: &[Term], scratch: &mut VecHeap) -> Result<Term, EtsError> {
     let a = args[0];
     let result = match name {
         // Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1 (matchCmp).
-        "==" => truth(cmp(a, args[1]) == Ordering::Equal),
-        "/=" => truth(cmp(a, args[1]) != Ordering::Equal),
+        "==" => truth(guard_cmp(a, args[1]) == Ordering::Equal),
+        "/=" => truth(guard_cmp(a, args[1]) != Ordering::Equal),
         // Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1 (matchEq).
         "=:=" => truth(exact_eq(a, args[1])),
         "=/=" => truth(!exact_eq(a, args[1])),
-        ">" => truth(cmp(a, args[1]) == Ordering::Greater),
-        ">=" => truth(cmp(a, args[1]) != Ordering::Less),
-        "<" => truth(cmp(a, args[1]) == Ordering::Less),
-        "=<" => truth(cmp(a, args[1]) != Ordering::Greater),
+        ">" => truth(guard_cmp(a, args[1]) == Ordering::Greater),
+        ">=" => truth(guard_cmp(a, args[1]) != Ordering::Less),
+        "<" => truth(guard_cmp(a, args[1]) == Ordering::Less),
+        "=<" => truth(guard_cmp(a, args[1]) != Ordering::Greater),
         "+" | "-" | "*" => {
             if args.len() == 1 {
                 if name == "+" {

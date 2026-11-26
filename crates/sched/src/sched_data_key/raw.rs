@@ -2,7 +2,8 @@
 // Port of erts/emulator/beam/erl_process.h (erts_get_scheduler_data), OTP-29.1.1.
 
 use crate::{
-    ErtsSchedulerData, MatchPseudoProcess, PendingSlot, SchedulerType, Task, unique::SchedRefUnique,
+    ErtsAuxWorkData, ErtsSchedulerData, MatchPseudoProcess, PendingSlot, SchedulerType, Task,
+    unique::SchedRefUnique,
 };
 use std::any::TypeId;
 use std::cell::Cell;
@@ -32,6 +33,7 @@ pub(crate) struct Head {
     pub(crate) worker_count: usize,
     pub(crate) virtual_reds: Cell<u32>,
     pub(crate) rand_state: Cell<u64>,
+    pub(crate) aux_work_data: ErtsAuxWorkData,
 }
 
 pub(super) fn set<T: Task>(esdp: &ErtsSchedulerData<T>) -> Previous {
@@ -75,6 +77,11 @@ pub(super) fn set<T: Task>(esdp: &ErtsSchedulerData<T>) -> Previous {
                 std::ptr::addr_of!(esdp.rand_state),
                 // SAFETY: as above.
                 unsafe { std::ptr::addr_of!((*base).rand_state) }
+            )
+            && std::ptr::eq(
+                std::ptr::addr_of!(esdp.aux_work_data),
+                // SAFETY: as above.
+                unsafe { std::ptr::addr_of!((*base).aux_work_data) }
             ),
         "ErtsSchedulerData starts with the fields of Head"
     );

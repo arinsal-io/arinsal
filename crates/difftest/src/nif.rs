@@ -1,7 +1,7 @@
 //! Scheduler initialization for standalone NIF tests.
 //! Port of erts/emulator/beam/erl_process.c (erts_init_scheduling, erts_start_schedulers).
 
-use arinsal_sched::{CP, Config, ErtsSchedulerData, Scheduler, Task};
+use arinsal_sched::{CP, Config, ErtsSchedulerData, Scheduler, Task, UnmanagedRegistration};
 use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
@@ -31,6 +31,7 @@ pub fn start_nif_test_scheduler() {
                 max_processes: 16,
                 dirty_cpu_schedulers: 1,
                 dirty_io_schedulers: 1,
+                additional_unmanaged_threads: 16,
                 ..Config::default()
             },
             1,
@@ -38,6 +39,12 @@ pub fn start_nif_test_scheduler() {
         scheduler.erts_start_schedulers();
         scheduler
     });
+}
+
+/// Register an external ETS caller with the real test scheduler's thread progress.
+pub fn register_ets_test_thread() -> UnmanagedRegistration {
+    start_nif_test_scheduler();
+    arinsal_sched::erts_thr_progress_register_unmanaged_thread(|| {})
 }
 
 /// Wait until scheduler 1 processes the aux work already queued by the test thread.

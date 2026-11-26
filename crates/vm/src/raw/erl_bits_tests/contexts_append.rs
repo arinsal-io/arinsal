@@ -5,8 +5,8 @@ use arinsal_bits::{
 };
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{
-    ProcessHeap, Term, TermBuilder, VecHeap, binary_offset_adjustment, copy_term, is_match_context,
-    is_writable_binary, sub_bits_flags, to_owned, writable_capacity, writable_gc_visit,
+    ProcessHeap, Term, TermBuilder, VecHeap, copy_term, is_match_context, is_writable_binary,
+    sub_bits_flags, to_owned, writable_capacity, writable_gc_visit,
 };
 use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
@@ -108,7 +108,7 @@ fn raw_match_start_recreates_context_and_round_trips_absolute_positions() {
         .unwrap();
     let context = invoke_erts_bs_start_match_3(&mut process, slice);
     assert!(is_match_context(context));
-    let initial_position = 16 + binary_offset_adjustment(context) * 8;
+    let initial_position = 16;
     assert_eq!(context.position(), initial_position);
     let next = invoke_erts_bs_start_match_3(&mut process, context);
     assert_ne!(next, context);

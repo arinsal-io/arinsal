@@ -819,11 +819,7 @@ pub(crate) extern "C" fn erts_debug_dist_ext_to_term_2(
         return bif_badarg(c_p);
     }
     let mut ede = ErtsDistExternal {
-        data: ErtsDistExternalData {
-            extp: 0,
-            ext_endp: bytes.len(),
-            binp: bytes.into(),
-        },
+        data: ErtsDistExternalData::input(bytes.into()),
         flags: ERTS_DIST_EXT_ATOM_TRANS_TAB,
         connection_id: 0,
         heap_size: -1,

@@ -215,6 +215,59 @@ fn aux_work_abs_timer_cancellation_at_deadline_matches_erts() {
 }
 
 #[test]
+fn aux_work_short_bif_timers_are_outside_fix_alloc() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping aux_work short-timer differential test");
+        return;
+    };
+    // A BIF timer under 5 s is a `bif_timer_pre` block; fix_alloc only counts the others.
+    let source = r#"-module(aux_work_short_timers).
+        -export([run/0]).
+        run() ->
+            erts_debug:set_internal_state(available_internal_state, true),
+            _ = mem(),
+            Base = mem(),
+            First = erlang:start_timer(100000000, self(), x),
+            One = mem() - Base,
+            Short = [erlang:start_timer(T, self(), x) || T <- [1000, 4000, 4999]],
+            AfterShort = (mem() - Base) div One,
+            Long = [erlang:start_timer(T, self(), x) || T <- [5000, 60000, 100000]],
+            AfterLong = (mem() - Base) div One,
+            _ = [erlang:cancel_timer(R) || R <- [First | Short ++ Long]],
+            {One > 0, AfterShort, AfterLong, mem() - Base}.
+        mem() ->
+            erts_debug:set_internal_state(wait, timer_cancellations),
+            erts_debug:set_internal_state(wait, deallocations),
+            Ref = make_ref(),
+            erlang:system_info({memory_internal, Ref, [fix_alloc]}),
+            mem_recv(erts_internal:no_aux_work_threads() - 1, Ref, 0).
+        mem_recv(0, _Ref, Used) -> Used;
+        mem_recv(N, Ref, Used) ->
+            receive {Ref, _, Instances} ->
+                mem_recv(N - 1, Ref, lists:foldl(fun mem_instance/2, Used, Instances))
+            after 5000 -> exit(memory_internal_timeout) end.
+        mem_instance({fix_alloc, _, Info}, Used) ->
+            case lists:keyfind(fix_types, 1, Info) of
+                {fix_types, Types} -> Used + mem_types(Types);
+                {fix_types, Mask, Types} -> (Used + mem_types(Types)) band Mask
+            end.
+        mem_types(Types) ->
+            lists:sum([Used || {bif_timer, _Allocated, Used} <- Types])."#;
+    let beam = reference
+        .compile_named("aux_work_short_timers", source, &[])
+        .unwrap();
+    reference.load("aux_work_short_timers", &beam).unwrap();
+    let expected = reference.call("aux_work_short_timers", "run", &[]);
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    let actual = vm
+        .eval_scheduled("aux_work_short_timers", "run", &[], 2)
+        .unwrap();
+    let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
+    assert_eq!(expected, CallResult::Ok(canonical));
+}
+
+#[test]
 fn aux_work_process_exit_cancels_owned_timer_memory() {
     let Ok(reference) = RefErl::start() else {
         eprintln!("erl unavailable; skipping aux_work timer memory differential test");
@@ -224,14 +277,14 @@ fn aux_work_process_exit_cancels_owned_timer_memory() {
         -export([run/0]).
         run() ->
             erts_debug:set_internal_state(available_internal_state, true),
-            %% Warm fixed-size timer allocator bins before measuring the baseline.
+            %% One whole owner cycle before the baseline.
             warm_up(),
             Baseline = mem(),
             Parent = self(),
             Pid = spawn(fun() -> start_owner(Parent) end),
             receive timers_started -> ok after 30000 -> exit(start_timeout) end,
             During = mem(),
-            Larger = Baseline =:= -1 orelse During > Baseline,
+            Larger = During > Baseline,
             stop_owner(Pid),
             RestoreDeadline = erlang:monotonic_time(millisecond) + 60000,
             Restored = wait_until(fun() -> mem() =:= Baseline end, RestoreDeadline),
@@ -256,31 +309,27 @@ fn aux_work_process_exit_cancels_owned_timer_memory() {
             exit(Pid, kill),
             receive {'DOWN', Monitor, process, Pid, killed} -> ok
             after 30000 -> exit(process_exit_timeout) end.
+        %% erts/emulator/test/timer_bif_SUITE.erl mem/0: the used bytes of every
+        %% allocator instance. The requesting scheduler's reply also holds the
+        %% global instance; allocated bytes include the free fix-block cache.
         mem() ->
             erts_debug:set_internal_state(wait, timer_cancellations),
             erts_debug:set_internal_state(wait, deallocations),
             Ref = make_ref(),
             erlang:system_info({memory_internal, Ref, [fix_alloc]}),
             mem_recv(erts_internal:no_aux_work_threads() - 1, Ref, 0).
-        mem_recv(0, _Ref, Memory) -> Memory;
-        mem_recv(N, Ref, Memory) ->
-            receive {Ref, _, Data} ->
-                Value = mem_fix(Data),
-                case Value of
-                    -1 -> mem_recv(N - 1, Ref, -1);
-                    _ when Memory =:= -1 -> mem_recv(N - 1, Ref, -1);
-                    _ -> mem_recv(N - 1, Ref, Memory + Value)
-                end
-            after 5000 -> timeout end.
-        mem_fix([{fix_alloc, false}]) -> -1;
-        mem_fix([{fix_alloc, _, Data}]) -> mem_find_fix_types(Data);
-        mem_fix(_) -> 0.
-        mem_find_fix_types([{fix_types, Types} | _]) -> mem_types(Types);
-        mem_find_fix_types([{fix_types, _Mask, Types} | _]) -> mem_types(Types);
-        mem_find_fix_types([_ | Rest]) -> mem_find_fix_types(Rest);
-        mem_find_fix_types([]) -> 0.
-        mem_types(Types) -> lists:sum(
-            [Allocated + Used || {Type, Allocated, Used} <- Types,
+        mem_recv(0, _Ref, Used) -> Used;
+        mem_recv(N, Ref, Used) ->
+            receive {Ref, _, Instances} ->
+                mem_recv(N - 1, Ref, lists:foldl(fun mem_instance/2, Used, Instances))
+            after 5000 -> exit(memory_internal_timeout) end.
+        mem_instance({fix_alloc, _, Info}, Used) ->
+            case lists:keyfind(fix_types, 1, Info) of
+                {fix_types, Types} -> Used + mem_types(Types);
+                {fix_types, Mask, Types} -> (Used + mem_types(Types)) band Mask
+            end.
+        mem_types(Types) ->
+            lists:sum([Used || {Type, _Allocated, Used} <- Types,
                 Type =:= bif_timer orelse Type =:= accessor_bif_timer]).
         wait_until(Predicate, Deadline) ->
             case catch Predicate() of

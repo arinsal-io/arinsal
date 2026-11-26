@@ -1,4 +1,5 @@
-use arinsal_difftest::{CallResult, RefErl};
+use arinsal_difftest::{CallResult, RefErl, register_ets_test_thread};
+use arinsal_drv as _;
 use arinsal_etf::OwnedTerm;
 use arinsal_ets::{
     Protection, Registry, Table, TableOptions, TableType, WriteConcurrency,
@@ -87,6 +88,7 @@ fn op(name: &str, argument: OwnedTerm) -> OwnedTerm {
 
 #[test]
 fn split_under_contention() {
+    let _registration = register_ets_test_thread();
     let (registry, tid) = table(WriteConcurrency::Enabled);
     let mut stored = registry.get_mut(&tid).unwrap();
     insert_range(&mut stored, 0, 512);
@@ -100,6 +102,7 @@ fn split_under_contention() {
 // base node statistics, so a single writer never splits the tree.
 #[test]
 fn uncontended_writes_never_split() {
+    let _registration = register_ets_test_thread();
     let (registry, tid) = table(WriteConcurrency::Enabled);
     let mut stored = registry.get_mut(&tid).unwrap();
     insert_range(&mut stored, 0, 3000);
@@ -109,6 +112,7 @@ fn uncontended_writes_never_split() {
 
 #[test]
 fn join_when_quiet() {
+    let _registration = register_ets_test_thread();
     let (registry, tid) = table(WriteConcurrency::Enabled);
     let mut stored = registry.get_mut(&tid).unwrap();
     insert_range(&mut stored, 0, 512);
@@ -117,6 +121,92 @@ fn join_when_quiet() {
     assert_eq!(stored.catree_debug_base_count(), Some(1));
     assert!(stored.avl_invariants_hold());
     assert_eq!(stored.len(), 512);
+}
+
+#[test]
+fn boxed_route_keys_and_allocation_counts_match_otp() {
+    let erl = RefErl::start_with_erl_args(&["+S", "8"]).expect("reference Erlang node");
+    let expected = erl
+        .eval(
+            r#"
+        erts_debug:set_internal_state(available_internal_state, true),
+        T = ets:new(t, [ordered_set, public, {write_concurrency, true},
+                        {decentralized_counters, false}]),
+        M0 = ets:info(T, memory),
+        Snapshot = fun() ->
+            {ets:info(T, stats), ets:info(T, memory) - M0, ets:tab2list(T)}
+        end,
+        erts_debug:set_internal_state(ets_force_split, {T, true}),
+        Insert = [begin ets:insert(T, {{I, boxed}, I}), Snapshot() end
+                  || I <- lists:seq(1, 12)],
+        erts_debug:set_internal_state(ets_force_split, {T, false}),
+        Replace = [{{'$1','$2'}, [], [{{'$1',{'+','$2',100}}}]}],
+        Select = [{{{'$1',boxed},'_'}, [{'>=','$1',6}], [true]}],
+        Replaced = {ets:select_replace(T, Replace), Snapshot()},
+        Removed = {ets:select_count(T, Select), ets:select_delete(T, Select), Snapshot()},
+        Delete = [begin ets:delete(T, {I, boxed}), Snapshot() end
+                  || I <- lists:seq(1, 12)],
+        {Replace, Select, Insert ++ [Replaced, Removed] ++ Delete}
+    "#,
+        )
+        .unwrap();
+    let OwnedTerm::Tuple(ref expected) = expected else {
+        panic!("expected OTP results")
+    };
+    let [replace, select, expected] = expected.as_slice() else {
+        panic!("expected OTP match specs and results")
+    };
+    let _registration = register_ets_test_thread();
+    let (registry, tid) = table(WriteConcurrency::Enabled);
+    let mut table = registry.get_mut(&tid).unwrap();
+    let initial = table.memory_words_for_schedulers(8);
+    let snapshot = |table: &Table| {
+        let mut heap = VecHeap::new();
+        let stats = table.info_item("stats", Term::NIL, &mut heap).unwrap();
+        let rows = table.tab2list(&mut heap).unwrap();
+        OwnedTerm::Tuple(vec![
+            to_owned(stats).unwrap(),
+            OwnedTerm::Int((table.memory_words_for_schedulers(8) - initial) as i64),
+            OwnedTerm::list(rows.into_iter().map(|row| to_owned(row).unwrap()).collect()),
+        ])
+    };
+    let mut source = VecHeap::new();
+    let mut builder = TermBuilder::new(&mut source);
+    let boxed = Term::atom(global_atoms().intern("boxed").unwrap());
+    let rows: Vec<_> = (1..=12)
+        .map(|i| {
+            let number = Term::small(i).unwrap();
+            let key = builder.tuple(&[number, boxed]).unwrap();
+            let row = builder.tuple(&[key, number]).unwrap();
+            (key, row)
+        })
+        .collect();
+    let mut snapshots = Vec::new();
+    assert!(table.debug_force_split(true));
+    for &(_, row) in &rows {
+        table.insert(&[row]).unwrap();
+        snapshots.push(snapshot(&table));
+    }
+    assert!(table.debug_force_split(false));
+    let replace = MatchProgram::compile(from_owned(replace, &mut source).unwrap()).unwrap();
+    let select = MatchProgram::compile(from_owned(select, &mut source).unwrap()).unwrap();
+    let replaced = table.select_replace(&replace).unwrap();
+    snapshots.push(OwnedTerm::Tuple(vec![
+        OwnedTerm::Int(replaced as i64),
+        snapshot(&table),
+    ]));
+    let counted = table.select_count(&select).unwrap();
+    let removed = table.select_delete(&select).unwrap();
+    snapshots.push(OwnedTerm::Tuple(vec![
+        OwnedTerm::Int(counted as i64),
+        OwnedTerm::Int(removed as i64),
+        snapshot(&table),
+    ]));
+    for (key, _) in rows {
+        table.delete_key(key);
+        snapshots.push(snapshot(&table));
+    }
+    assert_eq!(*expected, OwnedTerm::list(snapshots));
 }
 
 fn reference() -> Option<RefErl> {
@@ -136,6 +226,7 @@ fn reference() -> Option<RefErl> {
 
 #[test]
 fn range_select_across_bases_vs_erl() {
+    let _registration = register_ets_test_thread();
     let (registry, tid) = table(WriteConcurrency::Enabled);
     let mut stored = registry.get_mut(&tid).unwrap();
     insert_range(&mut stored, 0, 1000);
@@ -182,6 +273,7 @@ fn range_select_across_bases_vs_erl() {
 
 #[test]
 fn concurrent_mixed_ops_8_threads() {
+    let _registration = register_ets_test_thread();
     let mut registry = Registry::new();
     let tid = registry.create(options(WriteConcurrency::Enabled)).unwrap();
     let table = registry.shared(&tid).unwrap().clone();
@@ -189,6 +281,7 @@ fn concurrent_mixed_ops_8_threads() {
         .map(|worker| {
             let table = table.clone();
             thread::spawn(move || {
+                let _registration = register_ets_test_thread();
                 let mut heap = VecHeap::new();
                 for offset in 0..12_000 {
                     if offset % 128 == 0 {
@@ -213,6 +306,7 @@ fn concurrent_mixed_ops_8_threads() {
 
 #[test]
 fn order_matches_avl() {
+    let _registration = register_ets_test_thread();
     let (avl_registry, avl_tid) = table(WriteConcurrency::Disabled);
     let (ca_registry, ca_tid) = table(WriteConcurrency::Enabled);
     let mut avl = avl_registry.get_mut(&avl_tid).unwrap();
@@ -250,6 +344,7 @@ fn order_matches_avl() {
 #[test]
 fn next_prev_across_several_bases_vs_erl() {
     let erl = reference().expect("reference Erlang node");
+    let _registration = register_ets_test_thread();
     let (registry, tid) = table(WriteConcurrency::Enabled);
     let mut stored = registry.get_mut(&tid).unwrap();
     insert_range(&mut stored, 0, 1024);
@@ -380,6 +475,7 @@ fn next_prev_across_several_bases_vs_erl() {
 /// after changes, it agrees with the plain AVL table.
 #[test]
 fn slot_walk_across_bases_matches_avl() {
+    let _registration = register_ets_test_thread();
     let (avl_registry, avl_tid) = table(WriteConcurrency::Disabled);
     let (ca_registry, ca_tid) = table(WriteConcurrency::Enabled);
     let mut avl = avl_registry.get_mut(&avl_tid).unwrap();
@@ -415,21 +511,19 @@ fn slot_walk_across_bases_matches_avl() {
     }
 }
 
-// Regression for a lock-order inversion: `adapt` held the adaptation mutex while it blocked on
-// a base-node lock, and `adapt_locked` (reached from `insert_term_shared` and
-// `insert_new_prepared_shared`) holds a base-node lock while it takes the adaptation mutex.
-// erts adapts only while the caller holds the base-node lock (wunlock_adapt_base_node).
+// Concurrent adaptation follows the base and route lock order of wunlock_adapt_base_node.
 #[test]
 fn concurrent_insert_term_and_delete_do_not_deadlock() {
+    let _registration = register_ets_test_thread();
     let (registry, tid) = table(WriteConcurrency::Enabled);
-    let registry = Arc::new(registry);
+    let table = registry.shared(&tid).unwrap();
     let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let workers = (0..8)
         .map(|worker| {
-            let registry = Arc::clone(&registry);
+            let table = table.clone();
             let done = Arc::clone(&done);
-            let tid = tid.clone();
             thread::spawn(move || {
+                let _registration = register_ets_test_thread();
                 let mut heap = VecHeap::new();
                 for offset in 0..20_000u64 {
                     if offset % 64 == 0 {
@@ -438,7 +532,7 @@ fn concurrent_insert_term_and_delete_do_not_deadlock() {
                     let raw = ((worker * 7919 + offset * 31) % 1000) as i64;
                     let key = Term::small(raw).unwrap();
                     let object = TermBuilder::new(&mut heap).tuple(&[key, key]).unwrap();
-                    let table = registry.get_shared(&tid).unwrap();
+                    let table = table.read();
                     match offset % 3 {
                         0 => {
                             table.insert_term_shared(object, false).unwrap();

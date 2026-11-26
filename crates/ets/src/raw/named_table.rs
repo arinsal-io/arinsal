@@ -1,8 +1,8 @@
 //! Port of erts/emulator/beam/erl_db.c (meta_name_tab), OTP-29.1.1.
 
-use crate::{Registry, TableLock, Tid};
+use crate::{Db, TableLock, Tid};
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc_enomem};
-use arinsal_sched::ErtsThrPrgrLaterOp;
+use arinsal_sched::{ErtsThrPrgrLaterOp, erts_schedule_thr_prgr_later_cleanup_op_from_thread};
 use arinsal_term::{Atom, Term};
 use std::mem::{offset_of, size_of};
 use std::ptr::{self, NonNull};
@@ -10,8 +10,6 @@ use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 pub(crate) const META_NAME_TAB_BUCKET_COUNT: usize = 8192;
 const META_NAME_TAB_LOCK_COUNT: usize = 256;
-
-pub(crate) type ScheduleCleanup = fn(fn(*mut ()), *mut (), *mut ErtsThrPrgrLaterOp, usize) -> bool;
 
 #[repr(C)]
 struct Entry {
@@ -47,192 +45,196 @@ struct Bucket {
     inline: Entries,
 }
 
+// Port of erts/emulator/beam/erl_db.c:374 (meta_name_tab_locks): cache-line padded mutexes.
 #[repr(align(64))]
 struct BucketLock(parking_lot::Mutex<()>);
 
-/// ETS `meta_name_tab`. The registry is the sole writer and normal schedulers scan it.
-pub struct NamedTableIndex {
-    buckets: AllocBlock,
-    locks: [BucketLock; META_NAME_TAB_LOCK_COUNT],
+/// `meta_name_tab`: the bucket array, allocated once by [`init_db`] before any scheduler runs.
+// Port of erts/emulator/beam/erl_db.c:395 (meta_name_tab), OTP-29.1.1.
+static META_NAME_TAB: AtomicPtr<Bucket> = AtomicPtr::new(ptr::null_mut());
+
+// Port of erts/emulator/beam/erl_db.c:378 (meta_name_tab_locks), OTP-29.1.1.
+static META_NAME_TAB_LOCKS: [BucketLock; META_NAME_TAB_LOCK_COUNT] =
+    [const { BucketLock(parking_lot::const_mutex(())) }; META_NAME_TAB_LOCK_COUNT];
+
+/// Allocate and publish `meta_name_tab`. The emulator calls this once from `erl_init` before
+/// the schedulers start; standalone registries call it before their first table. A second call
+/// keeps the published table.
+// Port of erts/emulator/beam/erl_db.c:4801 (init_db: meta_name_tab), OTP-29.1.1.
+pub fn init_db() {
+    if !META_NAME_TAB.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    let bytes = META_NAME_TAB_BUCKET_COUNT * size_of::<Bucket>();
+    let buckets = AllocBlock::new(ErtsAlcType::DB_TABLES, bytes / size_of::<u64>())
+        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DB_TABLES, bytes));
+    let base = buckets.into_raw().cast::<Bucket>().as_ptr();
+    for index in 0..META_NAME_TAB_BUCKET_COUNT {
+        // SAFETY: DB_TABLES owns this entire array of aligned, as-yet uninitialized buckets.
+        unsafe {
+            let bucket = base.add(index);
+            bucket.write(Bucket {
+                entries: AtomicPtr::new(&raw mut (*bucket).inline),
+                inline: Entries {
+                    size: AtomicU32::new(0),
+                    capacity: 1,
+                    data: [Entry::new(Term::NIL.word(), ptr::null_mut())],
+                },
+            });
+        }
+    }
+    if META_NAME_TAB
+        .compare_exchange(ptr::null_mut(), base, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        // SAFETY: the losing allocation was never published.
+        drop(unsafe {
+            AllocBlock::from_raw(
+                NonNull::new_unchecked(base.cast()),
+                ErtsAlcType::DB_TABLES,
+                bytes / size_of::<u64>(),
+            )
+        });
+    }
 }
 
-impl NamedTableIndex {
-    // Port of erts/emulator/beam/erl_db.c:4801 (init_db), OTP-29.1.1.
-    pub(crate) fn new() -> Self {
-        let bytes = META_NAME_TAB_BUCKET_COUNT * size_of::<Bucket>();
-        let mut buckets = AllocBlock::new(ErtsAlcType::DB_TABLES, bytes / size_of::<u64>())
-            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DB_TABLES, bytes));
-        let base = buckets.as_mut_ptr().cast::<Bucket>();
-        for index in 0..META_NAME_TAB_BUCKET_COUNT {
-            // SAFETY: DB_TABLES owns this entire array of aligned, as-yet uninitialized buckets.
-            unsafe {
-                let bucket = base.add(index);
-                bucket.write(Bucket {
-                    entries: AtomicPtr::new(&raw mut (*bucket).inline),
-                    inline: Entries {
-                        size: AtomicU32::new(0),
-                        capacity: 1,
-                        data: [Entry::new(Term::NIL.word(), ptr::null_mut())],
-                    },
-                });
+// Port of erts/emulator/beam/erl_db.c:404,417 (meta_name_tab_bucket_and_lock,
+// meta_name_tab_bucket), OTP-29.1.1.
+#[inline(always)]
+fn meta_name_tab_bucket(name: Atom) -> (&'static Bucket, usize) {
+    let index = name.0 as usize & (META_NAME_TAB_BUCKET_COUNT - 1);
+    let base = META_NAME_TAB.load(Ordering::Relaxed);
+    debug_assert!(!base.is_null());
+    // SAFETY: init_db published the fixed, initialized bucket array before any table existed,
+    // and it is never freed. Every masked index is within it.
+    (unsafe { &*base.add(index) }, index)
+}
+
+/// Resolve the current table for this name. The caller locks it and rechecks the name.
+///
+/// # Safety
+/// If the table can be mutated concurrently, the caller must stay on a normal scheduler while
+/// it scans and while it uses the returned table, and all removed entries and tables must be
+/// released after thread progress in that scheduler's domain.
+// Port of erts/emulator/beam/erl_db.c:417,823 (meta_name_tab_bucket, db_get_table_aux),
+// OTP-29.1.1.
+#[inline(always)]
+pub unsafe fn meta_name_tab_lookup(name: Atom) -> Option<NonNull<TableLock>> {
+    let (bucket, _) = meta_name_tab_bucket(name);
+    let entries = bucket.entries.load(Ordering::Acquire);
+    let name = Term::atom(name).word();
+    // SAFETY: the caller keeps the bucket vector live through the scan. The size load pairs
+    // with append publication. Atomics also cover the inline slot being reused while an
+    // earlier reader is scanning it.
+    unsafe {
+        let size = (*entries).size.load(Ordering::Acquire);
+        for index in 0..size {
+            let slot = &*entry_at(entries, index);
+            if slot.name.load(Ordering::Relaxed) == name {
+                return NonNull::new(slot.table.load(Ordering::Relaxed));
             }
         }
-        Self {
-            buckets,
-            locks: std::array::from_fn(|_| BucketLock(parking_lot::Mutex::new(()))),
-        }
     }
+    None
+}
 
-    #[inline]
-    fn bucket(&self, index: usize) -> &Bucket {
-        // SAFETY: every masked index is within the fixed, initialized DB_TABLES allocation.
-        unsafe { &*self.buckets.as_ptr().cast::<Bucket>().add(index) }
-    }
-
-    /// Resolve the current table for this name. The caller locks it and rechecks the name.
-    ///
-    /// # Safety
-    /// The registry must stay live. If it can be mutated concurrently, the caller must stay on
-    /// a normal scheduler through `use_table`, and all removed entries and tables must be
-    /// released after thread progress in that scheduler's domain.
-    // Port of erts/emulator/beam/erl_db.c:417,823 (meta_name_tab_bucket, db_get_table_aux),
-    // OTP-29.1.1.
-    #[inline]
-    pub unsafe fn with_table<R>(
-        &self,
-        name: Atom,
-        use_table: impl FnOnce(&TableLock) -> R,
-    ) -> Option<R> {
-        let index = name.0 as usize & (META_NAME_TAB_BUCKET_COUNT - 1);
-        let entries = self.bucket(index).entries.load(Ordering::Acquire);
-        let name = Term::atom(name).word();
-        // SAFETY: the caller keeps the bucket vector and table allocations live through the
-        // operation. The size load pairs with append publication. Atomics also cover the inline
-        // slot being reused while an earlier reader is scanning it.
-        unsafe {
-            let size = (*entries).size.load(Ordering::Acquire);
-            for index in 0..size {
-                let slot = &*entry_at(entries, index);
-                if slot.name.load(Ordering::Relaxed) == name {
-                    let table = slot.table.load(Ordering::Relaxed);
-                    return Some(use_table(&*table));
-                }
+// Port of erts/emulator/beam/erl_db.c:1000 (insert_named_tab), OTP-29.1.1.
+pub(crate) fn insert_named_tab(name: Atom, table: &TableLock) -> bool {
+    let (bucket, index) = meta_name_tab_bucket(name);
+    let _lock = META_NAME_TAB_LOCKS[index % META_NAME_TAB_LOCK_COUNT]
+        .0
+        .lock();
+    let current = bucket.entries.load(Ordering::Relaxed);
+    let inline = ptr::from_ref(&bucket.inline).cast_mut();
+    let name = Term::atom(name).word();
+    let table = ptr::from_ref(table).cast_mut();
+    // SAFETY: the bucket lock serializes writers. A published slot is only overwritten in
+    // the inline vector, using atomic writes. Overflow entries are initialized before
+    // publishing the new size or pointer with release ordering.
+    unsafe {
+        let size = (*current).size.load(Ordering::Relaxed);
+        for i in 0..size {
+            if (*entry_at(current, i)).name.load(Ordering::Relaxed) == name {
+                return false;
             }
         }
-        None
-    }
-
-    // Port of erts/emulator/beam/erl_db.c:1000 (insert_named_tab), OTP-29.1.1.
-    pub(crate) fn insert(&self, name: Atom, table: &TableLock, schedule: ScheduleCleanup) -> bool {
-        let index = name.0 as usize & (META_NAME_TAB_BUCKET_COUNT - 1);
-        let bucket = self.bucket(index);
-        let _lock = self.locks[index % META_NAME_TAB_LOCK_COUNT].0.lock();
-        let current = bucket.entries.load(Ordering::Relaxed);
-        let inline = ptr::from_ref(&bucket.inline).cast_mut();
-        let name = Term::atom(name).word();
-        let table = ptr::from_ref(table).cast_mut();
-        // SAFETY: the bucket lock serializes writers. A published slot is only overwritten in
-        // the inline vector, using atomic writes. Overflow entries are initialized before
-        // publishing the new size or pointer with release ordering.
-        unsafe {
-            let size = (*current).size.load(Ordering::Relaxed);
-            for i in 0..size {
-                if (*entry_at(current, i)).name.load(Ordering::Relaxed) == name {
-                    return false;
-                }
-            }
-            if size < (*current).capacity {
-                let slot = entry_at(current, size);
-                if current == inline {
-                    write_inline(slot, name, table);
-                } else {
-                    slot.write(Entry::new(name, table));
-                }
-                (*current).size.store(size + 1, Ordering::Release);
+        if size < (*current).capacity {
+            let slot = entry_at(current, size);
+            if current == inline {
+                write_inline(slot, name, table);
             } else {
-                let new = allocate_entries(size + 1);
-                for i in 0..size {
+                slot.write(Entry::new(name, table));
+            }
+            (*current).size.store(size + 1, Ordering::Release);
+        } else {
+            let new = allocate_entries(size + 1);
+            for i in 0..size {
+                entry_at(new, i).write(copy_entry(entry_at(current, i)));
+            }
+            entry_at(new, size).write(Entry::new(name, table));
+            bucket.entries.store(new, Ordering::Release);
+            if current != inline {
+                retire_entries(current);
+            }
+        }
+    }
+    true
+}
+
+// Port of erts/emulator/beam/erl_db.c:1049 (remove_named_tab), OTP-29.1.1.
+pub(crate) fn remove_named_tab(name: Atom) -> bool {
+    let (bucket, index) = meta_name_tab_bucket(name);
+    let _lock = META_NAME_TAB_LOCKS[index % META_NAME_TAB_LOCK_COUNT]
+        .0
+        .lock();
+    let current = bucket.entries.load(Ordering::Relaxed);
+    let inline = ptr::from_ref(&bucket.inline).cast_mut();
+    let name = Term::atom(name).word();
+    // SAFETY: the bucket lock serializes writers. Readers may still scan the current vector
+    // until the later op, so removal copies survivors or atomically reuses the inline slot.
+    unsafe {
+        let size = (*current).size.load(Ordering::Relaxed);
+        let Some(removed) =
+            (0..size).find(|&i| (*entry_at(current, i)).name.load(Ordering::Relaxed) == name)
+        else {
+            return false;
+        };
+        if current == inline {
+            bucket.inline.size.store(0, Ordering::Relaxed);
+        } else {
+            let new = if size == 2 {
+                let survivor = &*entry_at(current, 1 - removed);
+                write_inline(
+                    entry_at(inline, 0),
+                    survivor.name.load(Ordering::Relaxed),
+                    survivor.table.load(Ordering::Relaxed),
+                );
+                inline
+            } else {
+                let new = allocate_entries(size - 1);
+                for i in 0..removed {
                     entry_at(new, i).write(copy_entry(entry_at(current, i)));
                 }
-                entry_at(new, size).write(Entry::new(name, table));
-                bucket.entries.store(new, Ordering::Release);
-                if current != inline {
-                    retire_entries(current, schedule);
+                for i in removed..size - 1 {
+                    entry_at(new, i).write(copy_entry(entry_at(current, i + 1)));
                 }
-            }
-        }
-        true
-    }
-
-    // Port of erts/emulator/beam/erl_db.c:1049 (remove_named_tab), OTP-29.1.1.
-    pub(crate) fn remove(&self, name: Atom, schedule: ScheduleCleanup) -> bool {
-        let index = name.0 as usize & (META_NAME_TAB_BUCKET_COUNT - 1);
-        let bucket = self.bucket(index);
-        let _lock = self.locks[index % META_NAME_TAB_LOCK_COUNT].0.lock();
-        let current = bucket.entries.load(Ordering::Relaxed);
-        let inline = ptr::from_ref(&bucket.inline).cast_mut();
-        let name = Term::atom(name).word();
-        // SAFETY: the bucket lock serializes writers. Readers may still scan the current vector
-        // until the later op, so removal copies survivors or atomically reuses the inline slot.
-        unsafe {
-            let size = (*current).size.load(Ordering::Relaxed);
-            let Some(removed) =
-                (0..size).find(|&i| (*entry_at(current, i)).name.load(Ordering::Relaxed) == name)
-            else {
-                return false;
+                new
             };
-            if current == inline {
-                bucket.inline.size.store(0, Ordering::Relaxed);
-            } else {
-                let new = if size == 2 {
-                    let survivor = &*entry_at(current, 1 - removed);
-                    write_inline(
-                        entry_at(inline, 0),
-                        survivor.name.load(Ordering::Relaxed),
-                        survivor.table.load(Ordering::Relaxed),
-                    );
-                    inline
-                } else {
-                    let new = allocate_entries(size - 1);
-                    for i in 0..removed {
-                        entry_at(new, i).write(copy_entry(entry_at(current, i)));
-                    }
-                    for i in removed..size - 1 {
-                        entry_at(new, i).write(copy_entry(entry_at(current, i + 1)));
-                    }
-                    new
-                };
-                bucket.entries.store(new, Ordering::Release);
-                retire_entries(current, schedule);
-            }
-        }
-        true
-    }
-}
-
-impl Drop for NamedTableIndex {
-    fn drop(&mut self) {
-        for index in 0..META_NAME_TAB_BUCKET_COUNT {
-            let bucket = self.bucket(index);
-            let entries = bucket.entries.load(Ordering::Relaxed);
-            if !ptr::eq(entries, &bucket.inline) {
-                // SAFETY: the last owner is tearing down the index, and this is the overflow
-                // vector still owned by the bucket.
-                free_entries(unsafe { allocated_entries(entries) }.cast());
-            }
+            bucket.entries.store(new, Ordering::Release);
+            retire_entries(current);
         }
     }
+    true
 }
 
-impl Registry {
+impl Db {
     /// Resolve a registered table name while the registry is borrowed for reading.
     // Port of erts/emulator/beam/erl_db.c (ets_whereis_1, db_get_table_aux), OTP-29.1.1.
     pub fn whereis(&self, name: Atom) -> Option<Tid> {
-        // SAFETY: the shared borrow excludes mutation of this registry, the index's sole
-        // writer. Each published table is retained by the registry's table list.
+        let _progress = arinsal_sched::erts_thr_progress_unmanaged_delay();
+        // SAFETY: thread progress keeps old bucket entries and the table live through the lookup.
         unsafe {
-            self.named_tables
-                .with_table(name, |table| Tid::from_magic(table.btid.clone()))
+            meta_name_tab_lookup(name).map(|table| Tid::from_magic(table.as_ref().btid.clone()))
         }
     }
 }
@@ -303,7 +305,7 @@ unsafe fn allocated_entries(entries: *mut Entries) -> *mut AllocatedEntries {
 
 // Port of erts/emulator/beam/erl_db.c:969 (schedule_meta_name_tab_entries_for_deletion),
 // OTP-29.1.1.
-unsafe fn retire_entries(entries: *mut Entries, schedule: ScheduleCleanup) {
+unsafe fn retire_entries(entries: *mut Entries) {
     // SAFETY: an overflow vector removed under the writer lock belongs to this single later op.
     let (allocated, op, bytes) = unsafe {
         let allocated = allocated_entries(entries);
@@ -313,14 +315,14 @@ unsafe fn retire_entries(entries: *mut Entries, schedule: ScheduleCleanup) {
             allocation_size((*entries).capacity),
         )
     };
-    assert!(schedule(free_entries, allocated.cast(), op, bytes));
+    erts_schedule_thr_prgr_later_cleanup_op_from_thread(free_entries, allocated.cast(), op, bytes);
 }
 
 // Port of erts/emulator/beam/erl_db.c:956 (free_meta_name_tab_entries), OTP-29.1.1.
 fn free_entries(data: *mut ()) {
     let allocation = data.cast::<AllocatedEntries>();
     // SAFETY: data is the live DB_NTAB_ENT allocation passed to the once-only cleanup callback.
-    // Thread progress (or the exclusive standalone registry) excludes all readers at this point.
+    // Thread progress excludes all readers at this point.
     drop(unsafe {
         AllocBlock::from_raw(
             NonNull::new_unchecked(data.cast()),
@@ -328,17 +330,6 @@ fn free_entries(data: *mut ()) {
             allocation_size((*allocation).entries.capacity) / size_of::<u64>(),
         )
     });
-}
-
-// Standalone registries have one reader/writer borrow and no scheduler threads.
-pub(crate) fn cleanup_without_schedulers(
-    free: fn(*mut ()),
-    data: *mut (),
-    _: *mut ErtsThrPrgrLaterOp,
-    _: usize,
-) -> bool {
-    free(data);
-    true
 }
 
 #[cfg(test)]

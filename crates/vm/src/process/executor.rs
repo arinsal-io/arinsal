@@ -79,6 +79,10 @@ pub struct SchedulerData {
     /// `esdp->dirty_shadow_process` of a dirty scheduler (`None` on a normal one, and while a
     /// dirty job runs on it).
     pub(crate) dirty_shadow_process: std::cell::Cell<Option<Box<crate::Process>>>,
+    /// `esdp->u.ets_tables`: tables linked by the scheduler that created them.
+    pub(crate) ets_tables: arinsal_ets::SchedulerTables,
+    /// `esdp->aux_work_data.yield.ets_all`: yielded ETS listing work.
+    pub(crate) ets_all: std::cell::RefCell<crate::natives::erl_db::EtsAllYieldData>,
 }
 
 impl Default for SchedulerData {
@@ -115,6 +119,8 @@ impl SchedulerData {
             #[cfg(target_arch = "x86_64")]
             slice: std::cell::Cell::new(None),
             dirty_shadow_process: std::cell::Cell::new(None),
+            ets_tables: arinsal_ets::SchedulerTables::default(),
+            ets_all: std::cell::RefCell::default(),
         }
     }
 }

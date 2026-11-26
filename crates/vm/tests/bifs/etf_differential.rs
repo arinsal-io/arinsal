@@ -9,7 +9,24 @@ const MODULE: &str = "etf_vm_differential";
 const SOURCE: &str = r#"
 -module(etf_vm_differential).
 -export([run/3, run_raw/3, run_encoded/3, fun_encode/1, local_fun/0,
-         stress/1, fun_identity/1]).
+         stress/1, fun_identity/1, iovec_shape/0]).
+
+%% Port of erts/emulator/beam/external.c (erts_term_to_binary_int, return_normal): which
+%% elements reference the input binaries and which slice the one result binary.
+iovec_shape() ->
+    Big = binary:copy(<<7>>, 4000),
+    <<_:100/binary, Sub:2000/binary, _/binary>> = Big,
+    <<_:3, Unal:1000/binary, _/bits>> = Big,
+    <<BitSub:8001/bits, _/bits>> = Big,
+    Ts = [Big, Sub, [Sub, Big], Unal, BitSub, binary:copy(<<1>>, 64),
+          binary:copy(<<1>>, 65), {a, Sub}, a, {Big, a}],
+    Shape = fun(V, T) ->
+                {length(V), [{byte_size(E), binary:referenced_byte_size(E)} || E <- V],
+                 iolist_to_binary(V) =:= term_to_binary(T)}
+            end,
+    {[Shape(erlang:term_to_iovec(T), T) || T <- Ts],
+     [[byte_size(E) || E <- erlang:term_to_iovec(T, [local])] || T <- Ts],
+     [is_binary(erlang:term_to_iovec(T, [compressed])) || T <- Ts]}.
 
 run(encode, Term, Options) ->
     try erlang:term_to_binary(Term, Options) of Value -> {ok, Value}
@@ -343,6 +360,20 @@ fn collect_error_info(term: &O, output: &mut Vec<O>) {
         }
         _ => {}
     }
+}
+
+#[test]
+fn vm_etf_term_to_iovec_references_like_otp() {
+    let reference = RefErl::start().expect("OTP 29.1.1 reference");
+    let beam = reference
+        .compile_named(MODULE, SOURCE, &[])
+        .expect("compile ETF fixture");
+    reference.load(MODULE, &beam).unwrap();
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    let expected = reference.call(MODULE, "iovec_shape", &[]);
+    assert!(matches!(expected, CallResult::Ok(_)), "{expected:?}");
+    assert_eq!(run_vm(&mut vm, "iovec_shape", &[]), expected);
 }
 
 #[test]

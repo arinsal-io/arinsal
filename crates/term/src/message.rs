@@ -13,10 +13,8 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use crate::bits::{ExternalBinary, RefcBinary, WritableBinary};
-use crate::heap::{
-    HeapAlloc, OffHeapLists, link_external_bin_ref, link_magic_thing, link_node_thing, store,
-};
+use crate::bits::{RefcBinary, WritableBinary};
+use crate::heap::{HeapAlloc, OffHeapLists, link_magic_thing, link_node_thing, store};
 use crate::{Node, Term};
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, FixOrBox};
 use std::num::NonZeroUsize;
@@ -232,6 +230,36 @@ impl MessageHeapBlock {
         &self.memory.as_slice()[..self.used]
     }
 
+    /// Preserve the partial reply at the next allocation word while auxiliary work yields.
+    // Port of erts/emulator/beam/erl_db.c (ets_all_reply), OTP-29.1.1.
+    pub fn store_yielded_term(&mut self, term: Term) {
+        self.memory.as_mut_slice()[self.used] = term.0;
+    }
+
+    /// Read the partial reply before the next allocation overwrites its saved word.
+    pub fn yielded_term(&self) -> Term {
+        Term(self.memory.as_slice()[self.used])
+    }
+
+    /// Shrink a completed message buffer, updating pointers if the fragment moves.
+    // Port of erts/emulator/beam/erl_message.c (erts_resize_message_buffer), OTP-29.1.1.
+    pub fn resize_to_used(&mut self, root: &mut Term) {
+        let allocated = self.memory.len();
+        if self.used < allocated - allocated / 16 {
+            let old_start = self.memory.as_ptr() as usize;
+            self.memory
+                .realloc(self.used)
+                .expect("message fragment resize");
+            crate::gc::offset_message_fragment(
+                self.memory.as_mut_slice().as_mut_ptr(),
+                self.used,
+                old_start,
+                &mut self.off_heap,
+                root,
+            );
+        }
+    }
+
     pub(crate) fn into_parts(self) -> (AllocBlock, usize, OffHeapLists, u64) {
         (self.memory, self.used, self.off_heap, self.bin_vheap)
     }
@@ -306,12 +334,6 @@ impl HeapAlloc for MessageHeapBlock {
         self.bin_vheap = self.bin_vheap.saturating_add((bits.div_ceil(8) / 8) as u64);
     }
     fn supports_writable_binary(&self) -> bool {
-        true
-    }
-    fn link_external_binary(&mut self, bin_ref: *mut u64, binary: Arc<ExternalBinary>) {
-        link_external_bin_ref(&mut self.off_heap.off_heap_first, bin_ref, binary);
-    }
-    fn supports_external_binary(&self) -> bool {
         true
     }
     fn link_node(&mut self, thing: *mut u64, node: Node) {
@@ -416,12 +438,6 @@ impl HeapAlloc for InlineHeapAlloc<'_> {
         self.owners.0.overhead = self.owners.0.overhead.saturating_add(overhead_words);
     }
     fn supports_writable_binary(&self) -> bool {
-        true
-    }
-    fn link_external_binary(&mut self, bin_ref: *mut u64, binary: Arc<ExternalBinary>) {
-        link_external_bin_ref(&mut self.owners.0.off_heap_first, bin_ref, binary);
-    }
-    fn supports_external_binary(&self) -> bool {
         true
     }
     fn link_node(&mut self, thing: *mut u64, node: Node) {
@@ -1308,14 +1324,6 @@ impl HeapAlloc for NifEnvHeap {
         true
     }
 
-    fn link_external_binary(&mut self, bin_ref: *mut u64, binary: Arc<ExternalBinary>) {
-        link_external_bin_ref(&mut self.off_heap.off_heap_first, bin_ref, binary);
-    }
-
-    fn supports_external_binary(&self) -> bool {
-        true
-    }
-
     fn link_node(&mut self, thing: *mut u64, node: Node) {
         link_node_thing(&mut self.off_heap.off_heap_first, thing, node);
     }
@@ -1516,18 +1524,6 @@ impl HeapAlloc for FragmentMut<'_> {
     }
 
     fn supports_writable_binary(&self) -> bool {
-        true
-    }
-
-    fn link_external_binary(&mut self, bin_ref: *mut u64, binary: Arc<ExternalBinary>) {
-        link_external_bin_ref(
-            &mut self.fragment().off_heap.off_heap_first,
-            bin_ref,
-            binary,
-        );
-    }
-
-    fn supports_external_binary(&self) -> bool {
         true
     }
 

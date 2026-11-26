@@ -1,4 +1,4 @@
-use arinsal_a64::buf::CodeBuffer;
+use arinsal_a64::buf::{CodeBuffer, Label, LabelTable};
 #[cfg(target_arch = "aarch64")]
 use arinsal_a64::enc::Shift;
 use arinsal_a64::enc::{Cond, Gpr};
@@ -16,6 +16,18 @@ fn disp(words: &[u32], index: usize, shift: u8, bits: u8) -> i64 {
 fn adr_disp(word: u32) -> i64 {
     let raw = ((word >> 29) & 3) | (((word >> 5) & 0x7ffff) << 2);
     (((raw << 11) as i32) >> 11) as i64
+}
+
+fn assert_forward_veneer(words: &[u32], labels: &LabelTable, veneer: usize, target: Label) {
+    assert_eq!(words[veneer] & 0xff00_001f, 0x5800_0011);
+    assert_eq!(words[veneer + 1], 0xd61f_0220);
+    let site = veneer * 4 + disp(words, veneer, 5, 19) as usize;
+    assert_eq!(site % 8, 0);
+    let mut image: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let base = 0x1000_0000;
+    labels.relocate(&mut image, base);
+    let pointer = u64::from_le_bytes(image[site..site + 8].try_into().unwrap());
+    assert_eq!(pointer as usize, base + labels[&target]);
 }
 
 #[test]
@@ -82,12 +94,11 @@ fn short_branch_uses_veneer_when_target_is_too_far() {
     }
     b.check_pending_stubs().unwrap();
     b.bind(target).unwrap();
-    let words = b.finish().unwrap();
+    let (words, labels) = b.finish_with_labels().unwrap();
     let veneer_delta = disp(&words, 0, 5, 14);
     assert!(veneer_delta.abs() < 32 * 1024);
     let veneer = veneer_delta as usize / 4;
-    assert_eq!(words[veneer] & 0xfc00_0000, 0x1400_0000);
-    assert!(disp(&words, veneer, 0, 26).abs() < 128 * 1024 * 1024);
+    assert_forward_veneer(&words, &labels, veneer, target);
 }
 
 #[test]
@@ -103,12 +114,11 @@ fn beam_label_tbnz_uses_reach_limited_veneer() {
         }
     }
     b.bind(target).unwrap();
-    let words = b.finish().unwrap();
+    let (words, labels) = b.finish_with_labels().unwrap();
     let delta = disp(&words, 0, 5, 14);
     assert!(delta.abs() < 32 * 1024);
     let veneer = delta as usize / 4;
-    assert_eq!(words[veneer] & 0xfc00_0000, 0x1400_0000);
-    assert!(disp(&words, veneer, 0, 26).abs() < 128 * 1024 * 1024);
+    assert_forward_veneer(&words, &labels, veneer, target);
 }
 
 #[test]
@@ -138,10 +148,10 @@ fn conditional_branch_uses_veneer_past_one_megabyte() {
         }
     }
     b.bind(target).unwrap();
-    let words = b.finish().unwrap();
+    let (words, labels) = b.finish_with_labels().unwrap();
     let veneer = disp(&words, 0, 5, 19) as usize / 4;
-    assert_eq!(words[veneer] & 0xfc00_0000, 0x1400_0000);
-    assert!(disp(&words, veneer, 0, 26).abs() < 128 * 1024 * 1024);
+    assert!(veneer * 4 < 1024 * 1024);
+    assert_forward_veneer(&words, &labels, veneer, target);
 }
 
 #[test]
@@ -249,8 +259,8 @@ fn function_boundary_flush_keeps_stubs_out_of_the_next_prologue() {
             }
         }
         b.bind(target).unwrap();
-        let words = b.finish().unwrap();
+        let (words, labels) = b.finish_with_labels().unwrap();
         let veneer = disp(&words, 0, 5, 14) as usize / 4;
-        assert_eq!(words[veneer] & 0xfc00_0000, 0x1400_0000);
+        assert_forward_veneer(&words, &labels, veneer, target);
     }
 }

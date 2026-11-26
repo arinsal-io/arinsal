@@ -601,7 +601,7 @@ pub extern "C" fn enif_get_resource(
     // SAFETY: the term's heap is live through the callback.
     let Some(magic) = (unsafe {
         t.magic_ref()
-            .or_else(|| arinsal_term::external_binary_magic(t))
+            .or_else(|| arinsal_term::bitstring_magic_binary(t))
     }) else {
         return 0;
     };

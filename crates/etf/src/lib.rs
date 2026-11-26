@@ -423,6 +423,14 @@ pub enum OwnedTerm {
 }
 
 impl OwnedTerm {
+    /// Construct an integer in the smallest owned ETF representation.
+    pub fn integer(value: BigInt) -> Self {
+        match value.to_i64() {
+            Some(value) => Self::Int(value),
+            None => Self::BigInt(value),
+        }
+    }
+
     /// Construct an atom.
     pub fn atom(value: impl Into<String>) -> Self {
         Self::Atom(value.into())
@@ -1574,13 +1582,7 @@ fn parse(
                     return Err(invalid(at, "invalid bignum sign"));
                 }
                 let b = r.take(n)?;
-                let value = BigInt::from_bytes_le(sign != 0, b);
-                Some(
-                    value
-                        .to_i64()
-                        .map(OwnedTerm::Int)
-                        .unwrap_or(OwnedTerm::BigInt(value)),
-                )
+                Some(OwnedTerm::integer(BigInt::from_bytes_le(sign != 0, b)))
             }
             116 => {
                 let n = r.u32()? as usize;

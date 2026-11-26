@@ -196,7 +196,8 @@ pub fn beamasm_new_assembler(
         beam_types(beam),
         beam.lambdas
             .iter()
-            .map(|lambda| (lambda.index, lambda.label, lambda.num_free)),
+            .enumerate()
+            .map(|(index, lambda)| (index as u32, lambda.label, lambda.num_free)),
         Some(module),
         logger_file,
         named_labels.as_ref(),

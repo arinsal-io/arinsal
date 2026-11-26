@@ -4,8 +4,8 @@ use std::fs;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arinsal_etf::{OwnedTerm, decode};
@@ -251,6 +251,33 @@ fn erl_stdout(stdin: &[u8], body: &str) -> Vec<u8> {
     output.stdout
 }
 
+/// Drains the pipe while the writer runs. `tty_write_nif` returns only after the
+/// last byte is written, so an empty pipe after `writer_returned` is the end of
+/// the output; no deadline, which would also have to cover the node boot.
+fn read_while_writing(fd: RawFd, writer_returned: &AtomicBool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        // Loaded before the read: an empty pipe seen afterwards is final.
+        let returned = writer_returned.load(Ordering::Acquire);
+        // SAFETY: buf is writable and fd is the pipe read end kept open by the caller.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            out.extend_from_slice(&buf[..n as usize]);
+        } else if n == 0 {
+            return out;
+        } else {
+            let err = std::io::Error::last_os_error();
+            match err.kind() {
+                std::io::ErrorKind::WouldBlock if returned => return out,
+                std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(1)),
+                std::io::ErrorKind::Interrupted => {}
+                _ => panic!("{err}"),
+            }
+        }
+    }
+}
+
 fn read_available(fd: RawFd, exact: usize) -> Vec<u8> {
     let start = Instant::now();
     let mut out = Vec::new();
@@ -418,13 +445,15 @@ fn write_finishes_after_partial_nonblocking_pipe() {
         &[],
         "ok = prim_tty:load(), register(tty_parent, self()), S = prim_tty:init(#{input => disabled, output => raw}), #{write := WriterRef} = prim_tty:handles(S), {ok, _} = prim_tty:write(S, [binary:copy(<<16#5a>>, 131072)], self()), receive {WriterRef, ok} -> ok after 10000 -> timeout end, halt().",
     );
-    let expected_len = expected.len();
     let read_fd = read.as_raw_fd();
-    let reader = std::thread::spawn(move || read_available(read_fd, expected_len));
+    let returned = Arc::new(AtomicBool::new(false));
+    let writer_returned = Arc::clone(&returned);
+    let reader = std::thread::spawn(move || read_while_writing(read_fd, &writer_returned));
     let actual = {
         let _saved = redirect(1, write.as_raw_fd());
         scheduled("write_big")
     };
+    returned.store(true, Ordering::Release);
     let got = reader.join().unwrap();
     similar_asserts::assert_eq!(actual, atom("ok"));
     similar_asserts::assert_eq!(got, expected);

@@ -10,7 +10,7 @@ use std::alloc::{Layout, handle_alloc_error};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use crate::bits::{ExternalBinary, RefcBinary, WritableBinary};
+use crate::bits::{RefcBinary, WritableBinary};
 use crate::{HeapAlloc, MagicBin, Node};
 use arinsal_alloc::raw::OwnedBinaryRef;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
@@ -386,19 +386,6 @@ impl HeapAlloc for TemporaryHeapFactory {
     }
 
     fn supports_writable_binary(&self) -> bool {
-        true
-    }
-
-    fn link_external_binary(&mut self, bin_ref: *mut u64, binary: Arc<ExternalBinary>) {
-        let fragment = self
-            .current()
-            .expect("temporary binary follows its allocation");
-        let mut first = fragment.off_heap_first();
-        crate::heap::link_external_bin_ref(&mut first, bin_ref, binary);
-        fragment.set_off_heap_first(first);
-    }
-
-    fn supports_external_binary(&self) -> bool {
         true
     }
 

@@ -5,8 +5,7 @@ use super::{DbTreeStack, Link, StackStorage, TreeNode, tree_linkout};
 use crate::catree::SelectModifyAction;
 use crate::flxctr::FlxCtr;
 use crate::{
-    EtsError, MEM_COUNTER_ID, NITEMS_COUNTER_ID, SavedKey, SelectModify, StoredTerm,
-    TREE_SELECT_ITERATIONS, TreeModifyEnd,
+    EtsError, MEM_COUNTER_ID, NITEMS_COUNTER_ID, SavedKey, SelectModify, StoredTerm, TreeModifyEnd,
 };
 use arinsal_term::{Term, cmp};
 use std::cmp::Ordering;
@@ -63,18 +62,18 @@ fn find_ptr<'tree, S: StackStorage>(
     }
 }
 
-/// Traverse an ordered tree under its write lock, retaining the next node over an AVL deletion.
+/// Traverse an ordered tree under its write lock. Return whether the call's traversal is done.
 // Port of erts/emulator/beam/erl_db_tree.c (traverse_backwards, traverse_update_backwards,
 // doit_select_delete, doit_select_replace), OTP-29.1.1.
 pub(crate) fn traverse_modify<S: StackStorage>(
     (root, stack): (&mut Link, &mut DbTreeStack<S>),
     counters: &FlxCtr,
-    keypos: usize,
-    operation: SelectModify,
-    (bound, after): (Option<Term>, Option<Term>),
+    (keypos, operation): (usize, SelectModify),
+    (bound, after, search): (Option<Term>, Option<Term>, Option<&mut Option<SavedKey>>),
     eligible: impl Fn(Term) -> bool,
     mut evaluate: impl FnMut(&StoredTerm) -> Result<Option<SelectModifyAction>, EtsError>,
-) -> Result<TreeModifyEnd, EtsError> {
+    end: &mut TreeModifyEnd,
+) -> Result<bool, EtsError> {
     let prev = |stack: &mut DbTreeStack<S>, root: &Link, key| {
         stack.find_prev(root, key, keypos)?;
         stack.entries.top(stack.pos)
@@ -87,12 +86,8 @@ pub(crate) fn traverse_modify<S: StackStorage>(
         stack.find_first_eligible(root, true, keypos, eligible);
         stack.entries.top(stack.pos)
     };
-    let mut end = TreeModifyEnd {
-        iterations_left: TREE_SELECT_ITERATIONS,
-        resume_key: None,
-        changed: 0,
-    };
     let mut removed = None;
+    let mut last_key = None;
     while let Some(current) = next {
         // SAFETY: this owner pointer is either the stack top or the predecessor saved before
         // linkout. AVL rebalancing changes links without relocating other row allocations.
@@ -105,7 +100,7 @@ pub(crate) fn traverse_modify<S: StackStorage>(
         };
         drop(removed.take());
         let Some(action) = evaluate(&node.data)? else {
-            break;
+            return Ok(true);
         };
         match action {
             SelectModifyAction::Keep => {}
@@ -135,16 +130,22 @@ pub(crate) fn traverse_modify<S: StackStorage>(
             }
         }
         if bound.is_some() {
-            break;
+            return Ok(true);
         }
         end.iterations_left -= 1;
         if end.iterations_left == 0 {
             end.resume_key = Some(SavedKey::new(key)?);
-            break;
+            return Ok(true);
         }
+        last_key = Some(key);
         if bound.is_none() && operation == SelectModify::Replace {
             next = prev(stack, root, key);
         }
     }
-    Ok(end)
+    if let (Some(search), Some(key)) = (search, last_key) {
+        // The iterator releases the base lock before crossing to the next root. Keep the
+        // key alive across that unlock, including when it belongs to the last removed row.
+        *search = Some(SavedKey::new(key)?);
+    }
+    Ok(false)
 }

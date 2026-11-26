@@ -1242,7 +1242,8 @@ pub(crate) fn system_info_process_item(
             process
                 .runtime
                 .as_ref()
-                .map(|runtime| runtime.ets.read().unwrap().table_count())
+                .and_then(|runtime| runtime.scheduler().ok())
+                .map(|scheduler| scheduler.erts_ets_table_count())
                 .unwrap_or(0) as u64,
         )),
         // Port of erts/emulator/beam/erl_bif_info.c:3547-3548, OTP-29.1.1.
@@ -3087,12 +3088,18 @@ pub(crate) fn persistent_owner(pid: arinsal_sched::Pid) -> u64 {
 // and segment structures Arinsal keeps outside the `ets_alloc` allocator; the object blocks
 // (`DbTerm`s) are real `ets_alloc` blocks and counted by the allocator itself.
 fn ets_structure_bytes(process: &Process) -> u64 {
-    let Some(runtime) = &process.runtime else {
+    let Some(scheduler) = process.runtime.and_then(|runtime| runtime.scheduler().ok()) else {
         return 0;
     };
-    let schedulers = runtime.scheduler().map_or(1, |s| s.scheduler_count());
-    let registry = runtime.ets.read().expect("ets registry");
-    registry.total_structure_memory_words(schedulers) as u64 * std::mem::size_of::<usize>() as u64
+    let mut words = 0;
+    scheduler.erts_db_foreach_scheduler(|data| {
+        data.ets_tables.foreach_table(|table| {
+            words += table
+                .read()
+                .structure_memory_words_for_schedulers(scheduler.scheduler_count());
+        });
+    });
+    words as u64 * std::mem::size_of::<usize>() as u64
 }
 
 pub(crate) fn statistics(

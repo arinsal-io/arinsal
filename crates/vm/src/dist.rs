@@ -592,13 +592,11 @@ pub(crate) fn get_data(
     let mut builder = arinsal_term::TermBuilder::new(&mut hp);
     let mut parts = Vec::with_capacity(elems.len());
     for elem in elems {
-        parts.push(
-            {
-                let (bin, offset, len) = elem.into_parts();
-                builder.wrap_refc_bitstring(bin, offset, len)
-            }
-            .map_err(|_| badarg())?,
-        );
+        parts.push({
+            let base = elem.bytes().as_ptr();
+            let (bin, _, len) = elem.into_parts();
+            builder.wrap_refc_bitstring(bin, base, 0, len * 8)
+        });
     }
     let list = builder.list_from_slice(&parts).map_err(|_| badarg())?;
     if sized {
@@ -797,7 +795,7 @@ fn dist_ext(
     packet: arinsal_etf::DistributionPacket,
     sysname: &str,
     connection_id: u32,
-) -> Box<crate::natives::external_dist::ErtsDistExternal> {
+) -> crate::natives::external_dist::ErtsDistExternal {
     use crate::natives::external_dist::{
         ERTS_DIST_EXT_ATOM_TRANS_TAB, ERTS_DIST_EXT_DFLAG_HDR, ErtsDistExternal,
         ErtsDistExternalData,
@@ -810,13 +808,9 @@ fn dist_ext(
             .collect(),
         DistributionHeader::Continuation { .. } => Box::default(),
     };
-    let binp = packet.payload.into_boxed_slice();
-    Box::new(ErtsDistExternal {
-        data: ErtsDistExternalData {
-            extp: 0,
-            ext_endp: binp.len(),
-            binp,
-        },
+    ErtsDistExternal {
+        // `binp = NULL`: the bytes are the input buffer.
+        data: ErtsDistExternalData::input(packet.payload.into_boxed_slice()),
         flags: ERTS_DIST_EXT_DFLAG_HDR | ERTS_DIST_EXT_ATOM_TRANS_TAB,
         connection_id,
         heap_size: -1,
@@ -825,7 +819,7 @@ fn dist_ext(
             .unwrap_or(arinsal_term::atoms::NONAME),
         attab,
         size_state: Default::default(),
-    })
+    }
 }
 
 /// `erts_net_message(prt, dep, conn_id, ...)`: one complete distribution signal from either
@@ -893,7 +887,7 @@ fn net_message_dispatch(
     sysname: &str,
     op: i64,
     parts: &[Term],
-    edep: Box<crate::natives::external_dist::ErtsDistExternal>,
+    edep: crate::natives::external_dist::ErtsDistExternal,
 ) -> Result<(), VmError> {
     const FLG_PRIO: u64 = 1 << 0;
     const FLG_TOKEN: u64 = 1 << 1;
@@ -1176,7 +1170,7 @@ fn net_message_dispatch(
 fn dist_exit_reason(
     in_control: bool,
     parts: &[Term],
-    edep: Box<crate::natives::external_dist::ErtsDistExternal>,
+    edep: crate::natives::external_dist::ErtsDistExternal,
     token: Option<Box<crate::seq_trace::Token>>,
 ) -> Result<Message, VmError> {
     if !in_control {
@@ -2161,11 +2155,7 @@ fn transcode_spawn_notsup(runtime: &crate::process::Runtime, handle: u64, ctl: &
         erts_decode_dist_ext_size,
     };
     let mut edep = ErtsDistExternal {
-        data: ErtsDistExternalData {
-            extp: 0,
-            ext_endp: ctl.len(),
-            binp: ctl.into(),
-        },
+        data: ErtsDistExternalData::input(ctl.into()),
         flags: ERTS_DIST_EXT_DFLAG_HDR,
         connection_id: 0,
         heap_size: -1,
@@ -2680,7 +2670,7 @@ fn handle_spawn_request(
     runtime: &'static crate::process::Runtime,
     handle: u64,
     parts: &[Term],
-    mut edep: Box<crate::natives::external_dist::ErtsDistExternal>,
+    mut edep: crate::natives::external_dist::ErtsDistExternal,
 ) -> Result<(), VmError> {
     use crate::natives::external_dist::{erts_decode_dist_ext, erts_decode_dist_ext_size};
     let (ref_term, from_term, gl, mfa, opts) = (parts[1], parts[2], parts[3], parts[4], parts[5]);

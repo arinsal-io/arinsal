@@ -158,7 +158,7 @@ pub fn locale_is_utf8() -> bool {
 pub fn create_with_fds(heap: &mut ProcessHeap, input: RawFd, output: RawFd) -> io::Result<Term> {
     let ifd = raw::duplicate(input)?;
     let ofd = raw::duplicate(output)?;
-    let mut env = ErlNifEnv::pre_nif(heap, None);
+    let mut env = ErlNifEnv::pre_nif(heap);
     let term = raw::new_tty(&mut env, rt(), ifd, ofd);
     let _ = env.post_nif();
     term.ok_or_else(|| io::Error::from_raw_os_error(libc::ENOMEM))

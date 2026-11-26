@@ -11,7 +11,7 @@
 //! dispatch fragment.
 
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub(crate) mod raw;
 use raw::{CodeRanges, RawSlot, RetireOp};
@@ -162,9 +162,6 @@ pub(crate) struct CodeIndexes {
     pending_retired: Mutex<Vec<RetireOp>>,
     permission: Mutex<Permission>,
     released: Condvar,
-    /// Bodies of loader-bound static NIFs and `load_nif` functions. `NativeBody` instructions
-    /// patched into code index them; released slots are reused after code purge.
-    native_fns: RwLock<Arc<Vec<Option<crate::natives::nif::NativeFn>>>>,
     /// `erts_coverage_mode`: applies to modules loaded after it is set.
     coverage_mode: Mutex<arinsal_loader::CoverageMode>,
     /// `committer_state.barrier` of beam_bif_load.c: the later-op node of a staged commit.
@@ -191,7 +188,6 @@ impl CodeIndexes {
             pending_retired: Mutex::new(Vec::new()),
             permission: Mutex::default(),
             released: Condvar::new(),
-            native_fns: RwLock::default(),
             coverage_mode: Mutex::new(arinsal_loader::CoverageMode::None),
             barrier: ErtsCodeBarrier::new(),
             commit_ticket: AtomicU64::new(0),
@@ -619,45 +615,6 @@ impl CodeIndexes {
         result
     }
 
-    /// [`intern_fun_entry`](Self::intern_fun_entry) for every lambda slot of a module with one
-    /// copy of the fun table, as `erts_fun_entry_put` puts all of a module's funs into the
-    /// staged table.
-    pub(crate) fn intern_module_fun_entries(&self, module: &mut arinsal_loader::Module) {
-        if module.funs.is_empty() {
-            return;
-        }
-        let nested = self.seize(true);
-        let (work, ended) = {
-            let mut permission = self.lock_permission();
-            let ended = permission.ended.is_some();
-            (
-                (nested || ended).then(|| permission.work.take()).flatten(),
-                ended,
-            )
-        };
-        match work {
-            Some(mut work) if !ended => {
-                work.intern_fun_entries(module);
-                self.lock_permission().work = Some(work);
-            }
-            mut work => {
-                if let Some(staging) = work.as_mut() {
-                    staging.intern_fun_entries(module);
-                }
-                let mut tables = self.tables[self.active()].read(CodeTables::clone);
-                tables.intern_fun_entries(module);
-                self.store_raw_slot(&self.tables[self.active()], Arc::new(tables));
-                if let Some(mut staging) = work {
-                    for slot in &module.funs {
-                        staging.intern_fun_entry(Arc::clone(&slot.entry));
-                    }
-                    self.lock_permission().work = Some(staging);
-                }
-            }
-        }
-        self.release();
-    }
-
     /// Applies a change of code memory, which every code index shares (breakpoints and NIF
     /// bodies are patched in place in erts), to the active tables and an open staging area.
     pub(crate) fn patch_all(&self, mut change: impl FnMut(&mut CodeTables)) {
@@ -683,40 +640,6 @@ impl CodeIndexes {
         let tables = Arc::new(tables);
         for ix in 0..ERTS_NUM_CODE_IX {
             self.store_slot(ix, Arc::clone(&tables));
-        }
-    }
-
-    /// Stores a NIF body in a free slot or appends one and returns its index.
-    // Port of erts/emulator/beam/erl_nif.c:5334-5360 (erts_unload_nif), OTP-29.1.1.
-    pub(crate) fn push_native_fn(&self, function: crate::natives::nif::NativeFn) -> Option<u32> {
-        let mut table = self
-            .native_fns
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        let functions = Arc::make_mut(&mut table);
-        if let Some(index) = functions.iter().position(Option::is_none) {
-            functions[index] = Some(function);
-            return u32::try_from(index).ok();
-        }
-        let index = u32::try_from(functions.len()).ok()?;
-        functions.push(Some(function));
-        Some(index)
-    }
-
-    /// Releases bodies patched into a code instance that has completed purge.
-    // Port of erts/emulator/beam/erl_nif.c:5334-5360 (erts_unload_nif), OTP-29.1.1.
-    pub(crate) fn release_native_fns(&self, module: &arinsal_loader::Module) {
-        let mut table = self
-            .native_fns
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        let functions = Arc::make_mut(&mut table);
-        for ordinal in 0..module.nif_bodies.len() {
-            if let Some(index) = module.nif_body(ordinal)
-                && let Some(function) = functions.get_mut(index as usize)
-            {
-                *function = None;
-            }
         }
     }
 

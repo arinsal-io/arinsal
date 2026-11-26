@@ -489,18 +489,6 @@ impl Process {
                 cnt += cost + 1;
                 continue;
             }
-            if let Payload::Signal(Signal::Link) = payload {
-                if let Err(duplicate) = self
-                    .links
-                    .lookup_insert(crate::proc_create::process_link(sender_pid(from), false))
-                {
-                    drop(duplicate);
-                } else {
-                    self.trace_getting_linked(ctx, sender_pid(from));
-                }
-                cnt += 1;
-                continue;
-            }
             let from = sender_pid(node.from());
             let Event { payload } = node.into_value();
             if let Payload::Signal(Signal::Rpc(rpc)) = payload {
@@ -563,19 +551,6 @@ impl Process {
                     .downcast_ref::<crate::trace::LinkedTraceChange>()
                     .expect("trace-change signal carries its trace state");
                 crate::trace::apply_linked_trace_change(self, ctx, ctx.pid(), change);
-                0
-            }
-            arinsal_sched::Signal::Link => {
-                // Port of erts/emulator/beam/erl_proc_sig_queue.c:6636-6646 (ERTS_SIG_Q_OP_LINK):
-                // the receiver reports getting_linked in signal order, for a new link only.
-                if let Err(duplicate) = self
-                    .links
-                    .lookup_insert(crate::proc_create::process_link(from, false))
-                {
-                    drop(duplicate);
-                } else {
-                    self.trace_getting_linked(ctx, from);
-                }
                 0
             }
             // Port of erts/emulator/beam/erl_proc_sig_queue.c:6636-6646 (ERTS_SIG_Q_OP_LINK) for a
@@ -1005,6 +980,9 @@ impl Process {
             // counts the signal itself, so the caller's `cnt++` is taken back.
             arinsal_sched::Signal::DistSpawnReply(shared) => {
                 self.handle_dist_spawn_reply(ctx, &shared) - 1
+            }
+            arinsal_sched::Signal::Link => {
+                unreachable!("a local link signal is its ErtsLink node, handled by its tag")
             }
             arinsal_sched::Signal::LiteralAreaCopy(_) => {
                 unreachable!("handle_cla preserves the literal-copy signal while it yields")

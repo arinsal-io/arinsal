@@ -171,6 +171,9 @@ pub(crate) struct DecFlags<'e> {
     pub(crate) internal_nc: bool,
     pub(crate) this_node: (Atom, u32),
     pub(crate) attab: Option<&'e [Atom]>,
+    /// `edep->data->binp` and the offset in its bytes of the input's first byte; `None` for
+    /// `edep == NULL` or a NULL `binp`.
+    pub(crate) binp: Option<(&'e RefcBinary, usize)>,
 }
 
 /// The parts of `B2TContext` that `dec_term` uses when it is resumable.
@@ -659,7 +662,22 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                         }
                         size_in_bits -= 8 - trailing_bits;
                     }
-                    if size_in_bits <= ERL_ONHEAP_BITS_LIMIT {
+                    if let Some((binp, base)) = flags.binp
+                        && size_in_bits > ERL_ONHEAP_BITS_LIMIT
+                        && nu > binp.len() / 4
+                    {
+                        // A large binary from a distribution data entry references the entry's
+                        // Binary, which then lives until this binary goes; only done when it
+                        // is more than a quarter of the entry.
+                        let data = base + r.at();
+                        r.take(nu)?;
+                        fac.set_cursor(hp.as_ptr());
+                        let term = TermBuilder::new(&mut *fac)
+                            .refc_bits(binp, data * 8, size_in_bits)
+                            .map_err(map_term_build_error)?;
+                        hp = HeapSlotPtr::from_ptr(fac.cursor()).ok_or(TermError::BadArg)?;
+                        objp.store(term.word());
+                    } else if size_in_bits <= ERL_ONHEAP_BITS_LIMIT {
                         if ctx.is_some() {
                             // Count reductions but don't bother trying to trap in the
                             // middle, it's short enough not to matter.

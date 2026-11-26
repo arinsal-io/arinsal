@@ -921,9 +921,7 @@ fn refc_segment(term: Term, len: usize) -> Option<arinsal_drv::RefcSegment> {
     let (base, start_bit) = arinsal_term::erl_bits::with_binary_bytes(term, |view| {
         (view.bytes().as_ptr() as usize, view.start_bit())
     })?;
-    let arinsal_term::BinaryOwner::Binary(owner) = arinsal_term::binary_owner(term)? else {
-        return None;
-    };
+    let owner = arinsal_term::binary_owner(term)?;
     let offset = (base + start_bit / 8).checked_sub(owner.payload_ptr() as usize)?;
     arinsal_drv::RefcSegment::new(owner, offset, len)
 }

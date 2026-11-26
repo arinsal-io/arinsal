@@ -5,7 +5,7 @@ use arinsal_beamasm::{
     types::{ArgType, TypedArg},
 };
 use arinsal_difftest::RefErl;
-use arinsal_term::{ProcessHeap, Term, TermBuilder, TermKind, to_owned};
+use arinsal_term::{ProcessHeap, Term, TermBuilder, TermKind, raw::bignum_to_i128};
 use arinsal_vm::Process;
 use similar_asserts::assert_eq;
 
@@ -148,10 +148,8 @@ fn arith_overflow_makes_bignum() {
     );
     let result = from_bits(registers.x_reg_array[1].tagged_word());
     assert_eq!(result.classify(), TermKind::Number);
-    assert!(matches!(
-        to_owned(result).unwrap(),
-        arinsal_etf::OwnedTerm::BigInt(_)
-    ));
+    // Observe the boxed result before the owned ETF conversion narrows it to i64.
+    assert_eq!(bignum_to_i128(result), Some(1_i128 << 59));
 }
 
 // erts emit_i_plus with a failure label: `erts_mixed_plus` returns THE_NON_VALUE with

@@ -425,6 +425,32 @@ slots(T, Lo, Hi) ->
     catch error:badarg -> slots(T, Lo, Mid)
     end.
 
+%% Ordered continuations retain the table argument and the match's end condition.
+named_ordered_continuation() ->
+    T = ets:new(named_ordered_continuation, [named_table, ordered_set]),
+    true = ets:insert(T, [{{one, I}, I} || I <- lists:seq(1, 4)]),
+    Spec = [{{{one, '_'}, '$1'}, [], ['$1']}],
+    {First, C1} = ets:select(T, Spec, 1),
+    {Second, C2} = ets:select(C1),
+    {Last, Reverse} = ets:select_reverse(T, Spec, 1),
+    Bound = ets:select(T, [{{}, [], ['$_']}, {{{one, 1}, '_'}, [], ['$_']}], 1),
+    Compiled = {ets:is_compiled_ms(element(5, C1)), element(5, C1) =:= element(5, C2)},
+    ets:rename(T, renamed_ordered_continuation),
+    After = try ets:select(C2) of
+        {Rows, _} -> Rows
+    catch
+        error:badarg -> badarg
+    end,
+    {First, Second, Last, element(1, C1), element(3, C2), element(7, Reverse), Bound, Compiled, After}.
+
+%% The final hash replace slice charges for the accumulated count from earlier traps.
+hash_replace_reductions() ->
+    Spec = [{{'$1', '_'}, [], [{{'$1', replaced}}]}],
+    measure(2250,
+        fun(N) -> ets_fill(ets:new(t, [set, public]), N, fun(I) -> {I, I} end) end,
+        fun(T) -> ets:select_replace(T, Spec) end,
+        fun post_id/1).
+
 %% A collection after a yielded slice moves the call's arguments; boxed results survive it.
 gc_after_trap() ->
     T = ets:new(t, [set, public]),
@@ -563,7 +589,7 @@ fn source() -> String {
         .map(|(_, body, ..)| body.as_str())
         .collect::<String>();
     format!(
-        "-module({MODULE}).\n-export([{exports}, trap_mfa/0, ordered_results/0, ordered_writers/0, gc_after_trap/0, chunk_pages/0, chunk_edges/0, shapes/0, orders/0, writers_set/0, writers_bag/0, owner_unfixed/0, deleted_while_trapped/0]).\n\nwriters_set() -> writers(set, public).\nwriters_bag() -> writers(bag, public).\n\n{bodies}{COMMON}"
+        "-module({MODULE}).\n-export([{exports}, trap_mfa/0, ordered_results/0, ordered_writers/0, gc_after_trap/0, chunk_pages/0, chunk_edges/0, shapes/0, orders/0, writers_set/0, writers_bag/0, owner_unfixed/0, deleted_while_trapped/0, named_ordered_continuation/0, hash_replace_reductions/0]).\n\nwriters_set() -> writers(set, public).\nwriters_bag() -> writers(bag, public).\n\n{bodies}{COMMON}"
     )
 }
 
@@ -593,10 +619,15 @@ fn chunked_selects_charge_and_trap_like_otp() {
 }
 
 fn family(chunked: bool) {
-    let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
+    // Start both nodes with one normal scheduler. On multiple
+    // schedulers OTP queues trace-message flush tasks on the measured worker. Their
+    // schedule-in charge shifts which pages hit the BUMP_REDS clamp in erl_db_hash.c.
+    let reference =
+        RefErl::start_with_erl_args(&["+S", "1"]).expect("OTP 29.1.1 is required for this test");
     let source = source();
     let beam = reference.compile_named(MODULE, &source, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
+    arinsal_vm::Vm::request_eval_plus_s(1);
     let mut vm = crate::common::node();
     crate::common::load_fresh(&mut vm, &beam);
 
@@ -626,17 +657,11 @@ fn family(chunked: bool) {
             "{function}: erl reds {expected_reds} ins {expected_ins} gcs {expected_gcs}; \
              arinsal reds {actual_reds} ins {actual_ins} gcs {actual_gcs}"
         );
-        // OTP's own count of a call that traps a hundred times or more drifts upward, by up to one
-        // reduction per schedule-in (80 over 102 schedule-ins seen at load 2); the value
-        // measured here is the floor.
-        let drift = if expected_ins > 10 { expected_ins } else { 0 };
-        let tolerance = SLACK + 4 * expected_ins.min(10) + drift;
+        let tolerance = SLACK + 4 * expected_ins.min(10);
         if expected_value != actual_value {
             failures.push(format!("{function}: the result differs from OTP"));
         }
-        // OTP itself varies by one schedule-in between runs of a call that traps a hundred times.
-        let ins_slack = i64::from(expected_ins > 10);
-        if (expected_ins - actual_ins).abs() > ins_slack
+        if expected_ins != actual_ins
             || !(expected_reds - tolerance..=expected_reds + tolerance).contains(&actual_reds)
         {
             failures.push(format!(
@@ -705,6 +730,25 @@ fn chunk_pages_match_otp() {
 fn chunk_errors_and_end_markers_match_otp() {
     let (expected, actual) = both("chunk_edges", 1);
     assert_eq!(expected, actual);
+}
+
+#[test]
+fn named_ordered_continuation_matches_otp() {
+    let (expected, actual) = both("named_ordered_continuation", 1);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn hash_select_replace_charges_accumulated_count_like_otp() {
+    let (expected, actual) = both("hash_replace_reductions", 1);
+    let (expected_reds, expected_ins, _, expected_value) = measured(&expected);
+    let (actual_reds, actual_ins, _, actual_value) = measured(&actual);
+    assert_eq!(expected_value, actual_value);
+    assert_eq!(expected_ins, actual_ins);
+    assert!(
+        (expected_reds - actual_reds).abs() <= SLACK,
+        "OTP charged {expected_reds} reductions, Arinsal charged {actual_reds}",
+    );
 }
 
 #[test]

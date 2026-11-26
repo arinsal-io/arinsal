@@ -5,11 +5,11 @@
 //! queue holds `SysIOVec` segments in order, each with the `Binary*` handle that keeps its
 //! bytes alive; erts' ring of two pointer arrays is a `Vec` with a head index, which
 //! restarts at the front when the queue empties as erts_ioq_deq does.
-use crate::binref::{NifBinary, adopt_block, copy_to_block, handle_clone, handle_free};
+use crate::binref::{copy_to_block, handle_clone, handle_free, owner_from_handle};
 use crate::iovec::{ErlNifIOVec, SysIOVec};
 use crate::raw::{deref, deref_mut, slice};
 use crate::{ErlNifBinary, ErlNifEnv};
-use arinsal_term::{MagicBin, Term, TermBuilder};
+use arinsal_term::{Term, TermBuilder};
 use std::ffi::{c_int, c_void};
 use std::ptr;
 
@@ -138,22 +138,13 @@ pub extern "C" fn enif_ioq_enq_binary(
     }
     // SAFETY: the NIF passes a live binary.
     let b = deref_mut(bin);
-    // The Binary* of the vector: a binary from enif_alloc_binary owns its malloc block; one
-    // from enif_inspect_binary has none and is copied by the queue.
-    let owned = !b.ref_bin.is_null();
-    let handle = if owned {
-        adopt_block(b.data, b.size)
-    } else {
-        ptr::null_mut()
-    };
-    let mut vec = ErlNifIOVec::single(b.data.cast(), b.size, handle);
+    // Port of erts/emulator/beam/erl_nif.c (enif_ioq_enq_binary): the vector names the NIF's
+    // Binary (NULL for an inspected binary, which the queue copies), then
+    // `enif_release_binary` drops the NIF's count once the queue holds its own.
+    let mut vec = ErlNifIOVec::single(b.data.cast(), b.size, b.ref_bin);
     vec.link();
     let result = enif_ioq_enqv(queue, &mut vec, skip);
-    // enif_release_binary: the queue holds its own reference now.
-    handle_free(handle);
-    if owned {
-        *b = ErlNifBinary::default();
-    }
+    crate::terms::enif_release_binary(bin);
     result
 }
 
@@ -221,24 +212,11 @@ pub extern "C" fn enif_ioq_peek_head(
     }
     let mut builder = TermBuilder::new(&mut env.heap);
     let term = if entry.iov_len > ERL_ONHEAP_BINARY_LIMIT {
-        // A refc binary term sharing the segment's binary.
-        // SAFETY: the segment's handle is live while it is queued.
-        let held: NifBinary = unsafe { &*handle.cast::<NifBinary>() }.clone();
-        let orig_size = held.orig_size();
-        // Port of erts/emulator/beam/erl_nif.c (enif_ioq_peek_head), OTP-29.1.1: this wraps
-        // the retained refc Binary, whose orig_size is its allocation size.
-        let Some(external) = arinsal_term::ExternalBinary::new::<NifBinary>(
-            entry.iov_base.cast(),
-            entry.iov_len,
-            MagicBin::with_orig_size_and_refn(
-                held,
-                orig_size,
-                arinsal_sched::unique::next_ref_words(),
-            ),
-        ) else {
-            return 0;
-        };
-        builder.external_binary(external)
+        // Port of erts/emulator/beam/erl_nif.c (enif_ioq_peek_head): `erts_refc_inc` on the
+        // segment's own Binary, wrapped over the exact iov span.
+        // SAFETY: the new count is owned by the term built from it.
+        let owner = unsafe { owner_from_handle(handle_clone(handle)) };
+        Ok(builder.wrap_refc_bitstring(owner, entry.iov_base.cast(), 0, entry.iov_len * 8))
     } else {
         // SAFETY: the segment holds `iov_len` readable bytes.
         let bytes = slice(entry.iov_base.cast::<u8>(), entry.iov_len);

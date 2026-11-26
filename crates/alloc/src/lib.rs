@@ -7,6 +7,7 @@ pub mod cpuinfo;
 pub(crate) mod ddq;
 pub mod ethr;
 pub mod instances;
+pub mod magic_ref;
 pub mod mmap;
 pub mod mseg;
 #[allow(unsafe_code)]

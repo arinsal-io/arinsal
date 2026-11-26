@@ -8,7 +8,7 @@ use arinsal_etf::OwnedTerm;
 const SOURCE: &str = r#"
 -module(stats_diff).
 -export([logger_time/0, shapes/0, errors/0, enabled/0, toggle/0, gc_snapshot/0, grow/0, retire/0,
-         double_enable/0, default_states/0]).
+         double_enable/0, default_states/0, suspended_wall/0]).
 
 shapes() ->
     ensure_kernel_refc(),
@@ -137,6 +137,22 @@ logger_time() ->
     end,
     erlang:system_flag(system_logger, Old),
     Res.
+
+%% Schedulers taken offline sleep in suspend_scheduler: their scheduler_wall_time
+%% active time stops growing while the total keeps growing.
+suspended_wall() ->
+    N = erlang:system_info(schedulers_online),
+    erlang:system_flag(scheduler_wall_time, true),
+    _ = erlang:system_flag(schedulers_online, 1),
+    receive after 50 -> ok end,
+    W0 = lists:sort(erlang:statistics(scheduler_wall_time)),
+    receive after 300 -> ok end,
+    W1 = lists:sort(erlang:statistics(scheduler_wall_time)),
+    _ = erlang:system_flag(schedulers_online, N),
+    erlang:system_flag(scheduler_wall_time, false),
+    Idle = [(A1 - A0) * 10 < (T1 - T0)
+            || {{I, A0, T0}, {I, A1, T1}} <- lists:zip(W0, W1), I > 1, I =< N],
+    {N > 1, lists:all(fun(B) -> B end, Idle)}.
 
 double_enable() ->
     False = erlang:system_flag(microstate_accounting, false),
@@ -529,5 +545,16 @@ fn logger_event_time_is_os_system_time() {
     };
     let (expected, actual) = run(&reference, "logger_time");
     similar_asserts::assert_eq!(expected, CallResult::Ok(OwnedTerm::atom("true")));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
+}
+
+#[test]
+fn sched_acct_suspended_scheduler_wall_time_is_idle() {
+    let _guard = guard();
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping suspended scheduler wall time test");
+        return;
+    };
+    let (expected, actual) = run(&reference, "suspended_wall");
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
 }

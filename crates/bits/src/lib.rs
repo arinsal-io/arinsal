@@ -1870,16 +1870,7 @@ impl MatchOps for Term {
         if !is_match_context(*self) {
             return false;
         }
-        let adjustment = arinsal_term::binary_offset_adjustment(*self) * 8;
-        self.update(|cursor| {
-            let Some(position) =
-                match_position(*self).and_then(|position| position.checked_sub(adjustment))
-            else {
-                return false;
-            };
-            cursor.position = position;
-            cursor.match_string(expected, bits)
-        })
+        self.update(|cursor| cursor.match_string(expected, bits))
     }
     fn get_integer<H: HeapAlloc>(
         &self,
@@ -1943,10 +1934,7 @@ impl UpdateContext for Term {
     fn update<R>(&self, f: impl FnOnce(&mut Cursor<'_>) -> R) -> R {
         with_cursor(*self, |cursor| {
             let result = f(cursor);
-            assert!(set_match_position(
-                *self,
-                cursor.position + arinsal_term::binary_offset_adjustment(*self) * 8
-            ));
+            assert!(set_match_position(*self, cursor.position));
             result
         })
     }

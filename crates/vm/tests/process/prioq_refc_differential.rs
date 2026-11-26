@@ -29,6 +29,16 @@ all() -> [{S, run(S)} || S <- [two_aliases, monitor_alias_not_prio, prio_monitor
 flush() -> receive M -> [M | flush()] after 0 -> [] end.
 %% Handle all pending signals without taking a message.
 sync() -> receive '$never' -> ok after 0 -> ok end.
+%% Wait until N messages are queued: when a signal arrives depends on when its sender runs.
+%% A message that never comes ends the wait, and the missing item fails the comparison.
+queued(N) -> queued(N, erlang:monotonic_time(millisecond) + 3000).
+queued(N, Deadline) ->
+    {message_queue_len, Len} = process_info(self(), message_queue_len),
+    case Len >= N orelse erlang:monotonic_time(millisecond) >= Deadline of
+        true -> ok;
+        false -> erlang:yield(), queued(N, Deadline)
+    end.
+dead(P) -> case is_process_alive(P) of true -> erlang:yield(), dead(P); false -> ok end.
 
 scenario(two_aliases) ->
     Self = self(),
@@ -57,42 +67,42 @@ scenario(prio_monitors) ->
     M2 = monitor(process, P2, [priority]),
     true = demonitor(M1),
     self() ! n1, P1 ! stop, P2 ! stop,
-    timer:sleep(50),
+    queued(2),
     R1 = [case X of {'DOWN', M2, process, P2, normal} -> down2; _ -> X end || X <- flush()],
     P3 = spawn(fun() -> receive stop -> ok end end),
     self() ! n2, P3 ! stop, timer:sleep(50),
     R2 = [case X of {'DOWN', _, process, P3, normal} -> down3; _ -> X end || X <- flush()],
     {R1, R2};
 scenario(noproc_down) ->
-    P = spawn(fun() -> ok end), timer:sleep(20),
+    P = spawn(fun() -> ok end), dead(P),
     self() ! n1,
     M = monitor(process, P, [priority]),
-    [case X of {'DOWN', M, process, P, noproc} -> down; _ -> X end || X <- begin timer:sleep(20), flush() end];
+    [case X of {'DOWN', M, process, P, noproc} -> down; _ -> X end || X <- begin queued(2), flush() end];
 scenario(link_sides) ->
     process_flag(trap_exit, true),
     Q = self(),
     P1 = spawn(fun() -> link(Q, [priority]), Q ! linked, receive go -> exit(boom) end end),
     receive linked -> ok end,
-    Q ! a, P1 ! go, timer:sleep(50),
+    Q ! a, P1 ! go, queued(2),
     R1 = [case X of {'EXIT', P1, boom} -> exit1; _ -> X end || X <- flush()],
     P2 = spawn(fun() -> receive go -> exit(boom) end end),
     true = link(P2, [priority]),
-    Q ! b, P2 ! go, timer:sleep(50),
+    Q ! b, P2 ! go, queued(2),
     R2 = [case X of {'EXIT', P2, boom} -> exit2; _ -> X end || X <- flush()],
     {R1, R2};
 scenario(link_option_change) ->
     process_flag(trap_exit, true),
     P = spawn(fun() -> receive go -> exit(boom) end end),
     true = link(P, [priority]), true = link(P),
-    self() ! a, P ! go, timer:sleep(50),
+    self() ! a, P ! go, queued(2),
     R1 = [case X of {'EXIT', P, boom} -> exit; _ -> X end || X <- flush()],
     P2 = spawn(fun() -> receive go -> exit(boom) end end),
     true = link(P2, [priority]), true = unlink(P2), true = link(P2),
-    self() ! b, P2 ! go, timer:sleep(50),
+    self() ! b, P2 ! go, queued(2),
     R2 = [case X of {'EXIT', P2, boom} -> exit; _ -> X end || X <- flush()],
     P3 = spawn(fun() -> receive go -> exit(boom) end end),
     true = link(P3), true = link(P3, [priority]),
-    self() ! c, P3 ! go, timer:sleep(50),
+    self() ! c, P3 ! go, queued(2),
     R3 = [case X of {'EXIT', P3, boom} -> exit; _ -> X end || X <- flush()],
     {R1, R2, R3};
 scenario(items_gone_queue_kept) ->
@@ -156,7 +166,8 @@ scenario(spawn_link_prio) ->
     process_flag(trap_exit, true),
     P = spawn_opt(fun() -> receive go -> exit(boom) end end, [{link, [priority]}]),
     {P2, M} = spawn_opt(fun() -> receive go -> exit(boom2) end end, [{monitor, [priority]}]),
-    self() ! a, P ! go, P2 ! go, timer:sleep(50),
+    %% Two processes exit independently: P2 starts only once P's EXIT is queued.
+    self() ! a, P ! go, queued(2), P2 ! go, queued(3),
     [case X of {'EXIT', P, boom} -> exit; {'DOWN', M, process, P2, boom2} -> down; _ -> X end
      || X <- flush()];
 scenario(selective_marker) ->

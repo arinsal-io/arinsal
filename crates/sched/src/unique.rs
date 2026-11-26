@@ -118,6 +118,12 @@ pub fn ordinary_ref_key(ids: [u32; 3]) -> u64 {
     ref_key(thr_id, value)
 }
 
+/// Scheduler identity encoded in the reference's three numbers.
+// Port of erts/emulator/beam/erl_bif_unique.h (erts_get_ref_numbers_thr_id), OTP-29.1.1.
+pub fn ref_numbers_thr_id(key: u64) -> usize {
+    (key >> VALUE_BITS) as usize
+}
+
 #[inline]
 fn set_ref_numbers(thr_id: u32, value: u64) -> [u32; 3] {
     [

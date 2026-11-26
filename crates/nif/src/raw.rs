@@ -3,13 +3,12 @@
 //! Each helper holds the one `unsafe` block for its pattern, with the contract of the NIF API
 //! as its safety argument, so call sites stay free of repeated blocks.
 use crate::ErlNifEnv;
-use crate::binref::NifBinary;
 use crate::res_monitor::ResourceMonitors;
 use crate::resources::{MONITORS_SIZE, Resource};
 use arinsal_term::raw::magic_bin::MagicMonitor;
 use arinsal_term::{
-    BinaryOwner, BinaryRef, ExternalBinary, FloatRef, ListIter, MagicBin, MagicDestructor,
-    MagicPayload, MagicRef, Term, TermBuilder, TupleRef, ZeroCountMagicBin,
+    BinaryRef, FloatRef, ListIter, MagicBin, MagicDestructor, MagicPayload, Term, TermBuilder,
+    TupleRef, ZeroCountMagicBin,
 };
 use std::ffi::{CStr, c_char, c_uint, c_void};
 
@@ -121,9 +120,8 @@ pub unsafe fn with_callback_resource(data: *mut c_void, visit: impl FnOnce(&Magi
     with_resource(data, visit).expect("a live callback resource");
 }
 
-/// Port of erts/emulator/beam/erl_nif.c:3206 (`enif_make_resource_binary`), OTP-29.1.1.
-/// The NIF raw boundary retains the magic block and uses the C API's external-byte lifetime
-/// contract to construct a typed, owner-carrying span.
+/// Port of erts/emulator/beam/erl_nif.c:3206 (`enif_make_resource_binary`), OTP-29.1.1:
+/// a BinRef on the resource's magic Binary and a SubBits over the caller's bytes.
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_make_resource_binary(
     e: *mut ErlNifEnv,
@@ -131,55 +129,20 @@ pub extern "C" fn enif_make_resource_binary(
     bytes: *const c_void,
     size: usize,
 ) -> Term {
-    if bytes.is_null() && size > 0 {
-        return crate::terms::enif_make_badarg(e);
-    }
+    // `erts_refc_inc(&bin->intern.refc, 1)` on the resource's magic Binary.
     let Some(bin) = with_resource(data, MagicBin::clone) else {
         return crate::terms::enif_make_badarg(e);
     };
-    // SAFETY: erl_nif.md's enif_make_resource_binary contract requires the byte span to remain
-    // readable and unchanged until this resource's destructor; the resource pointer has a live
-    // count held by its C caller, retained by `with_resource` above.
-    let Some(bytes) =
-        (unsafe { bin.external_data::<crate::resources::Resource>(bytes.cast(), size) })
-    else {
-        return crate::terms::enif_make_badarg(e);
-    };
-    let external = ExternalBinary::from_magic_data::<crate::resources::Resource>(bytes);
     // SAFETY: the NIF passes a live environment to this C ABI entry point.
     let env = crate::raw::deref_mut(e);
-    TermBuilder::new(&mut env.heap)
-        .external_binary(external)
-        .unwrap_or_else(|_| crate::terms::enif_make_badarg(e))
-}
-
-/// The bytes owned by one NIF `Binary*` handle.
-// Port of erts/emulator/beam/erl_nif.c (enif_ioq_peek_head), OTP-29.1.1.
-pub(crate) fn nif_binary_data_bytes<'a>(
-    binary: &'a NifBinary,
-    _: &'a MagicRef,
-) -> Option<&'a [u8]> {
-    if let NifBinary::Owner(BinaryOwner::Binary(owner)) = binary {
-        return owner.payload(0, owner.capacity()?);
-    }
-    let (data, len) = match binary {
-        NifBinary::Owner(BinaryOwner::External(external)) => {
-            let range = external.data_range();
-            (
-                range.start as *const u8,
-                range.end.checked_sub(range.start)?,
-            )
-        }
-        NifBinary::Block(block) => (block.data.cast_const(), block.orig_size),
-        NifBinary::Owner(BinaryOwner::Binary(_)) => unreachable!(),
-    };
-    if len == 0 {
-        return Some(&[]);
-    }
-    if data.is_null() {
-        return None;
-    }
-    Some(slice(data, len))
+    // erl_nif.md: the bytes stay readable and unchanged until the resource's destructor, so
+    // the term's BinRef on the magic Binary keeps them alive.
+    TermBuilder::new(&mut env.heap).wrap_refc_bitstring(
+        MagicBin::into_binary_ref(bin),
+        bytes.cast(),
+        0,
+        size * 8,
+    )
 }
 
 /// Adopts the resource count owned by an `enif_*_resource` C pointer.

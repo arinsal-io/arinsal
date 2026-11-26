@@ -464,6 +464,87 @@ pub fn header_of_driver_binary(driver_binary: *const u8) -> *const u64 {
     driver_binary.wrapping_sub(DRIVER_BINARY_OFFSET).cast()
 }
 
+/// `ERTS_MAGIC_BIN_DESTRUCTOR` as `erts_bin_free` calls it: the zero-count magic `Binary *`.
+/// `true` (erts 1) lets `erts_bin_free` free the block; `false` (erts 0) means the destructor
+/// took over the deallocation.
+pub type MagicDestructorFn = fn(std::ptr::NonNull<u64>) -> bool;
+
+/// Byte offsets of `ErtsMagicBinary` fields on 64-bit targets (erl_binary.h `struct
+/// magic_binary`): `destructor`, `refn` and `alloc_type`.
+const MAGIC_DESTRUCTOR_OFFSET: usize = 32;
+const MAGIC_REFN_OFFSET: usize = 40;
+const MAGIC_ATYPE_OFFSET: usize = 52;
+
+/// `erts_bin_release`: drop one count of the `Binary` at `bp` and free it at zero.
+///
+/// # Safety
+/// `bp` is a live `Binary` header (ordinary, driver or magic) and the caller owns one count.
+// Port of erts/emulator/beam/erl_binary.h (erts_bin_release), OTP-29.1.1.
+#[inline]
+pub unsafe fn erts_bin_release(bp: std::ptr::NonNull<u64>) {
+    // SAFETY: the caller's count keeps the header live; `refc` is word 2 of every Binary.
+    let refc = unsafe { &*bp.as_ptr().add(2).cast::<AtomicU64>() };
+    // `erts_refc_dectest` is a full barrier, so the freeing release sees every earlier use.
+    if refc.fetch_sub(1, Ordering::AcqRel) == 1 {
+        // SAFETY: the count reached zero here, so this release is the one that frees.
+        unsafe { erts_bin_free(bp) }
+    }
+}
+
+/// `erts_bin_free`: free a `Binary` whose count is zero. A magic binary runs its destructor
+/// first, which may take over the deallocation.
+///
+/// # Safety
+/// The count of `bp` is zero and the caller is the one entitled to free it.
+// Port of erts/emulator/beam/erl_binary.h (erts_bin_free), OTP-29.1.1.
+#[inline]
+pub unsafe fn erts_bin_free(bp: std::ptr::NonNull<u64>) {
+    // SAFETY: the zero-count header stays allocated until this call frees it.
+    let flags = unsafe { bp.as_ptr().read() };
+    if flags & crate::typed::BIN_FLAG_MAGIC != 0 {
+        // SAFETY: a magic header stores its `MagicDestructorFn` at this offset
+        // (`erts_create_magic_binary_x`); the destructor gets the disposal authority.
+        let destructor = unsafe {
+            bp.as_ptr()
+                .cast::<u8>()
+                .add(MAGIC_DESTRUCTOR_OFFSET)
+                .cast::<MagicDestructorFn>()
+                .read()
+        };
+        if !destructor(bp) {
+            // The destructor took control of the deallocation.
+            return;
+        }
+        // SAFETY: the destructor returned the authority with the payload finalized.
+        unsafe { erts_magic_binary_free(bp) }
+    } else if flags & crate::typed::BIN_FLAG_DRV != 0 {
+        crate::typed::erts_free(crate::typed::ErtsAlcType::DRV_BINARY, bp.cast());
+    } else {
+        crate::typed::erts_free(crate::typed::ErtsAlcType::BINARY, bp.cast());
+    }
+}
+
+/// `erts_magic_binary_free`: remove the block's reference numbers from the magic reference
+/// table, then free it with its own allocation type.
+///
+/// # Safety
+/// `bp` is a zero-count magic header whose payload has been finalized; nothing else frees it.
+// Port of erts/emulator/beam/erl_binary.h (erts_magic_binary_free), OTP-29.1.1.
+pub unsafe fn erts_magic_binary_free(bp: std::ptr::NonNull<u64>) {
+    let base = bp.as_ptr().cast::<u8>();
+    // SAFETY: the header is still allocated; `refn` and `alloc_type` are plain fields.
+    let (refn, atype) = unsafe {
+        (
+            base.add(MAGIC_REFN_OFFSET).cast::<[u32; 3]>().read(),
+            base.add(MAGIC_ATYPE_OFFSET).cast::<u32>().read(),
+        )
+    };
+    crate::magic_ref::erts_magic_ref_remove_bin(crate::magic_ref::refn_key(refn));
+    let alloc_type =
+        crate::typed::ErtsAlcType::from_number(atype).expect("magic binary allocation type");
+    crate::typed::erts_free(alloc_type, bp.cast());
+}
+
 /// Borrowed view of an erts `Binary` allocation.
 #[derive(Clone, Copy)]
 pub struct BinaryView<'a> {
@@ -486,6 +567,17 @@ impl<'a> BinaryView<'a> {
             words,
             _owner: PhantomData,
         }
+    }
+
+    /// `erts_bin_release` of the count the caller owns on this Binary: ordinary, driver and
+    /// magic Binaries alike.
+    // Port of erts/emulator/beam/erl_binary.h (erts_bin_release), OTP-29.1.1.
+    #[inline]
+    pub fn release_count(self) {
+        let header = std::ptr::NonNull::new(self.ptr as *mut u64).expect("Binary header");
+        // SAFETY: the view's constructor contract keeps the header live, and releasing is
+        // only asked by the owner of one count (a swept BinRef, a dropped handle).
+        unsafe { erts_bin_release(header) }
     }
 
     /// Binary header address stored in a heap `BinRef`.
@@ -664,6 +756,33 @@ impl OwnedBinaryRef {
         }
     }
 
+    /// Take over one count the caller already holds on the `Binary` at `header`: the
+    /// `erts_refc_inc` before `erts_wrap_refc_bitstring` was made by the caller. A magic
+    /// Binary has no payload of its own, so its view covers only the header words.
+    ///
+    /// # Safety
+    /// `header` is a live ordinary, driver or magic `Binary` with one count owned by the caller.
+    pub unsafe fn from_raw_held(header: *const u64) -> Self {
+        // SAFETY: the caller supplies a live Binary header.
+        let flags = unsafe { *header };
+        let words = if flags & crate::typed::BIN_FLAG_MAGIC != 0 {
+            4
+        } else {
+            // SAFETY: an ordinary Binary stores `orig_size` in header word three.
+            4 + (unsafe { *header.add(3) } as usize).div_ceil(WORD_BYTES)
+        };
+        // SAFETY: the forwarded contract keeps the header and its payload live.
+        Self::from_owned_view(unsafe { BinaryView::from_header(header, words) })
+    }
+
+    /// Give up this count without releasing it: the `Binary*` a NIF `ref_bin`, an I/O vector
+    /// entry or a queue element holds. [`Self::from_raw_held`] takes it back.
+    pub fn into_raw(self) -> *const u64 {
+        let header = self.header_ptr();
+        std::mem::forget(self);
+        header
+    }
+
     /// Retain one reference to a binary view and own its eventual release.
     pub fn clone_from_view(view: BinaryView<'_>) -> Option<Self> {
         let previous = view.fetch_add(2, 1, Ordering::Relaxed)?;
@@ -718,6 +837,11 @@ impl OwnedBinaryRef {
     pub fn transfer_to_bin_ref(mut self, bin_ref: *mut u64) {
         self.attach_to_bin_ref(bin_ref);
         std::mem::forget(self);
+    }
+
+    /// The retained Binary's header and payload.
+    pub fn view(&self) -> BinaryView<'_> {
+        self.view
     }
 
     /// Header address stored in the associated BinRef.

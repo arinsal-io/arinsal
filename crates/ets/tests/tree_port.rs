@@ -1,4 +1,5 @@
 use arinsal_difftest::{CallResult, RefErl};
+use arinsal_drv as _;
 use arinsal_etf::OwnedTerm;
 use arinsal_ets::{
     Protection, Registry, TableOptions, TableType, WriteConcurrency, match_spec::MatchProgram,
@@ -150,6 +151,7 @@ fn assert_reference(ops: Vec<OwnedTerm>) {
 
 fn assert_reference_with_concurrency(ops: Vec<OwnedTerm>, write_concurrency: WriteConcurrency) {
     let Some(erl) = reference() else { return };
+    let _registration = arinsal_difftest::register_ets_test_thread();
     let write_enabled = write_concurrency != WriteConcurrency::Disabled;
     let write_concurrency_term = atom(if write_enabled { "true" } else { "false" });
     let expected = erl.call(

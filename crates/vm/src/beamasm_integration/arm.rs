@@ -156,15 +156,13 @@ fn lifetime_trace_enabled() -> bool {
 
 /// Owns a compiled module version and the heap that backs its embedded literals.
 pub(crate) struct CompiledVersion {
-    module: String,
     /// The code-memory offsets of the patch slots of each import-table entry
     /// (`imports[index].patches`), which the install fills with the import's `Export`
     /// (`beamasm_patch_import` of `beam_load_finalize_code`).
     import_patches: HashMap<u32, Vec<usize>>,
     memory: std::sync::Mutex<arinsal_a64::exec::CodeMemory>,
-    literal_heap: std::sync::Mutex<Option<Arc<VecHeap>>>,
     // The module's literal area, which native code refers to directly.
-    _module_literals: arinsal_loader::LiteralArea,
+    literal_area: arinsal_loader::LiteralArea,
     // Coverage pointers embedded in native code remain valid through the code version's lifetime.
     _coverage_owner: Option<arinsal_loader::Coverage>,
     _line_coverage_valid_owner: Option<Box<[u8]>>,
@@ -181,7 +179,11 @@ pub(crate) struct CompiledVersion {
     /// `catches` of the module (`ErtsCodeIndex`-independent list head into `bccix`), set by
     /// `patch_catches` at install.
     catch_head: std::sync::atomic::AtomicU32,
-    lambda_targets: Vec<(Arc<arinsal_term::FunEntry>, usize)>,
+    /// Assembler lambda trampolines and `ArgLambda` patch sites until finalization.
+    lambda_entries: arinsal_a64::buf::IdMap<usize>,
+    lambda_patches: arinsal_a64::buf::IdMap<Vec<usize>>,
+    /// `stp->lambda_literals` until the finalizer fills the entry words.
+    lambda_literals: Vec<Option<u64>>,
 }
 
 /// Enable or remove native entry breakpoints for traced functions of one module.
@@ -405,23 +407,52 @@ impl CompiledVersion {
     /// `deferred` is set for code with an on_load function: its exports are written into
     /// `trampoline.not_loaded.deferred` until erlang:finish_after_on_load/2.
     pub(crate) fn install(
-        self: &Arc<Self>,
+        &mut self,
+        staging: &crate::code_ix::Staging,
         module: &arinsal_loader::Module,
+        beam: &BeamFile,
+        uniq: [u8; 16],
         deferred: bool,
-    ) -> bool {
+    ) {
         crate::native_bridge::register_native_module(self.code_hdr, self.code_end);
         self.patch_catches();
-        let code_index = crate::code_ix::global().staging();
-        for (entry, target) in &self.lambda_targets {
-            entry.set_fun_code(code_index, *target);
-        }
-        publish_module(module, &self.export_addresses, deferred, |imports| {
-            self.patch_imports(imports);
+        crate::export::finish_loading(
+            staging,
+            module,
+            &self.export_addresses,
+            deferred,
+            |imports| {
+                self.patch_imports(imports);
+            },
+        );
+        self.import_patches = HashMap::new();
+        let literals = std::mem::take(&mut self.lambda_literals);
+        let entries = std::mem::take(&mut self.lambda_entries);
+        let patches = std::mem::take(&mut self.lambda_patches);
+        let code_ix = staging.ix();
+        staging.with(|tables| {
+            let mut memory = self
+                .memory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (index, (lambda, literal)) in beam.lambdas.iter().zip(literals).enumerate() {
+                let index = index as u32;
+                let entry = put_lambda(tables, module.name_atom, uniq, index, lambda);
+                if let Some(literal) = literal {
+                    raw::bind_lambda_literal(literal, &entry);
+                }
+                entry.set_fun_code(code_ix, entries[&index]);
+                arinsal_beamasm::module::FinalizedModule::patch_lambda(
+                    &mut memory,
+                    patches.get(&index).map(Vec::as_slice).unwrap_or_default(),
+                    Arc::as_ptr(&entry) as usize,
+                )
+                .expect("lambda patch sites are in the prepared code");
+            }
         });
-        true
     }
-    /// Queues the version's literals for release; its exports were redirected by
-    /// `delete_code` when it stopped being current. Run when the version is freed explicitly (purge
+    /// Releases the version's catches and code range and queues its literal area.
+    /// Run when the version is freed explicitly (purge
     /// `complete`, a load that reclaims it), never from drop: the code is gone at that point
     /// whatever else still holds this value, like the explicit free of the old code header in
     /// erts.
@@ -440,7 +471,9 @@ impl CompiledVersion {
             code.active(),
         );
         crate::native_bridge::unregister_native_module(self.code_hdr);
-        self.retire_literals();
+        if let Some(area) = self.literal_area.take() {
+            arinsal_pterm::global_store().retire_module_area(area);
+        }
     }
 
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:507-530 (patchCatches) and
@@ -493,26 +526,6 @@ impl CompiledVersion {
         self.catch_head.store(catch_no, Ordering::Relaxed);
     }
 
-    fn retire_literals(&self) {
-        let heap = self
-            .literal_heap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(heap) = heap {
-            // Port of erts/emulator/beam/beam_bif_load.c:2341
-            // (erts_queue_release_literals), OTP-29.1.1: purged code literals
-            // are copied out by the same collector as interpreter literals.
-            if lifetime_trace_enabled() {
-                eprintln!(
-                    "[beamasm-lifetime] retire literal heap module={} words={}",
-                    self.module,
-                    heap.used_words()
-                );
-            }
-            arinsal_pterm::global_store().retire_module_area(heap);
-        }
-    }
     /// The half-open address range of this version's native code.
     pub(crate) fn code_range(&self) -> (usize, usize) {
         (self.code_start, self.code_end)
@@ -616,8 +629,7 @@ struct VmModuleEnv<'a> {
     /// The literals the load added after those of the file, by literal index.
     /// The words of the added literals, by literal index minus `literals.len()`.
     added_literals: std::cell::RefCell<Vec<Option<u64>>>,
-    zero_capture_funs: HashMap<u32, u64>,
-    lambda_entries: HashMap<u32, Arc<arinsal_term::FunEntry>>,
+    lambda_literals: std::cell::RefCell<Vec<Option<u64>>>,
     /// `stp->bif_imports`: the BIF function of each import, zero for a non-BIF.
     bif_imports: Vec<usize>,
     export_trampoline: usize,
@@ -631,7 +643,6 @@ struct VmModuleEnv<'a> {
     coverage: Option<arinsal_loader::Coverage>,
     executable_line_indices: Vec<usize>,
     next_executable_line_index: std::cell::Cell<usize>,
-    lambda_targets: std::cell::RefCell<HashMap<u32, usize>>,
     _lifetime: std::marker::PhantomData<&'a BeamFile>,
 }
 
@@ -657,30 +668,12 @@ impl<'a> VmModuleEnv<'a> {
         // Port of erts/emulator/beam/generators.tab:255-295 (gen.create_local_record): the
         // definition literal of every record follows the BEAM literals.
         literals.extend(module.record_defs.iter().map(|cons| raw_word(*cons)));
-        let mut zero_capture_funs = HashMap::new();
-        let lambda_entries = module
-            .funs
-            .iter()
-            .map(|slot| (slot.entry.old_index, Arc::clone(&slot.entry)))
-            .collect();
-        for lambda in beam.lambdas.iter().filter(|lambda| lambda.num_free == 0) {
-            let slot = module
-                .funs
-                .iter()
-                .find(|slot| slot.entry.old_index == lambda.index)
-                .ok_or_else(|| format!("zero-capture fun {} has no loaded entry", lambda.index))?;
-            let term = TermBuilder::new(literal_heap)
-                .local_fun(&slot.entry, &[])
-                .map_err(|error| format!("zero-capture fun {}: {error:?}", lambda.index))?;
-            zero_capture_funs.insert(lambda.index, raw_word(term));
-        }
         Ok(Self {
             literal_heap: std::cell::RefCell::new(literal_heap),
             dynamic_integer_literals: std::cell::RefCell::new(Vec::new()),
             literals,
             added_literals: std::cell::RefCell::new(Vec::new()),
-            zero_capture_funs,
-            lambda_entries,
+            lambda_literals: std::cell::RefCell::new(vec![None; beam.lambdas.len()]),
             bif_imports,
             export_trampoline: fragments.export_trampoline(),
             light_bif_fragment: fragments.call_light_bif(),
@@ -720,7 +713,6 @@ impl<'a> VmModuleEnv<'a> {
                 .as_ref()
                 .map_or_else(Vec::new, |state| state.executable_line_indices.to_vec()),
             next_executable_line_index: std::cell::Cell::new(0),
-            lambda_targets: std::cell::RefCell::new(HashMap::new()),
             _lifetime: std::marker::PhantomData,
         })
     }
@@ -886,11 +878,13 @@ impl ModuleEnv for VmModuleEnv<'_> {
         self.dynamic_integer_literals.borrow().len()
     }
 
-    fn zero_capture_fun(&self, _beam: &BeamFile, lambda: u32) -> Result<u64, String> {
-        self.zero_capture_funs
-            .get(&lambda)
-            .copied()
-            .ok_or_else(|| format!("lambda {lambda} has no fun without free variables"))
+    // Port of erts/emulator/beam/generators.tab (MakeLiteralFun), OTP-29.1.1.
+    fn zero_capture_fun(&self, beam: &BeamFile, lambda: u32) -> Result<u64, String> {
+        let mut literals = self.lambda_literals.borrow_mut();
+        let (literal, arity) = lambda_literal(&mut literals, beam, lambda)?;
+        Ok(*literal.get_or_insert_with(|| {
+            arinsal_term::raw::unbound_lambda_literal(&mut self.literal_heap.borrow_mut(), arity)
+        }))
     }
 
     fn import(&self, beam: &BeamFile, index: u32) -> Result<u32, String> {
@@ -905,13 +899,6 @@ impl ModuleEnv for VmModuleEnv<'_> {
         // Preserve the BEAM import slot; OTP patches this slot after export publication
         // in `jit/asm_load.c:532-547` (OTP-29.1.1).
         Ok(index)
-    }
-
-    fn lambda_fun_entry(&self, _beam: &BeamFile, index: u32) -> Result<(usize, u8), String> {
-        self.lambda_entries
-            .get(&index)
-            .map(|entry| (Arc::as_ptr(entry) as usize, entry.arity))
-            .ok_or_else(|| format!("lambda {index} has no loaded fun entry"))
     }
 
     fn raise_class_helper(&self) -> usize {
@@ -936,21 +923,6 @@ impl ModuleEnv for VmModuleEnv<'_> {
 
     fn process_dictionary_get_helper(&self) -> usize {
         crate::natives::erl_process_dict::erts_pd_hash_get as *const () as usize
-    }
-
-    fn publish_lambda_target(
-        &self,
-        _beam: &BeamFile,
-        index: u32,
-        target: usize,
-    ) -> Result<(), String> {
-        let _entry = self
-            .lambda_entries
-            .get(&index)
-            .ok_or_else(|| format!("lambda {index} has no loaded fun entry"))?;
-        // Port of erts/emulator/beam/erl_fun.c:48-53 (erts_set_fun_code), OTP-29.1.1.
-        self.lambda_targets.borrow_mut().insert(index, target);
-        Ok(())
     }
 
     fn export_trampoline(&self) -> usize {
@@ -1127,12 +1099,12 @@ pub(crate) fn compile(
         arinsal_term::atoms::SEND,
         2,
     ))?) as usize;
-    // Literals no loaded instruction uses; a literal heap so literal checks see them as such.
-    let mut literal_heap = Box::new(VecHeap::new_literal());
+    let literal_area = module.literal_area();
+    let mut literal_heap = literal_area.take().expect("prepared literal heap");
     let env = VmModuleEnv::new(
         beam,
         module,
-        &mut literal_heap,
+        Arc::get_mut(&mut literal_heap).expect("loader owns its literals"),
         bif_imports,
         send_export,
         fragments,
@@ -1198,18 +1170,7 @@ pub(crate) fn compile(
             );
         }
     }
-    // Fun entries whose dispatch this version may publish; purging the version resets them.
-    let lambda_targets = env
-        .lambda_targets
-        .borrow()
-        .iter()
-        .filter_map(|(index, target)| {
-            env.lambda_entries
-                .get(index)
-                .cloned()
-                .map(|entry| (entry, *target))
-        })
-        .collect();
+    let lambda_literals = env.lambda_literals.replace(Vec::new());
     drop(env);
     MODULES.fetch_add(1, Ordering::Relaxed);
     NATIVE.fetch_add(runtime_functions.len() as u64, Ordering::Relaxed);
@@ -1238,21 +1199,13 @@ pub(crate) fn compile(
             compiled.name, code_start, code_end
         );
     }
-    let export_addresses = runtime_functions
-        .iter()
-        .filter_map(|function| {
-            // Port of erts/emulator/beam/jit/asm_load.c:1177-1195 (exports: beamasm_get_code of
-            // each export label), OTP-29.1.1. A BIF export is no exception: its body is
-            // `call_bif_mfa` (ops.tab is_mfa_bif).
-            let name = arinsal_term::Atom(function.atom);
-            module.export_slot_atom(name, u32::from(function.arity))?;
-            let entry = compiled.native.entries.get(&function.label)?;
-            Some((
-                (module.name_atom, name, u32::from(function.arity)),
-                *entry as usize + arinsal_beamasm::common::beam_asm_h::FUNC_INFO_BYTES,
-            ))
-        })
-        .collect::<Vec<_>>();
+    // Port of erts/emulator/beam/jit/asm_load.c:1177-1195 (beamasm_get_code), OTP-29.1.1.
+    let mut export_addresses = Vec::with_capacity(beam.exports.len());
+    for export in &beam.exports {
+        let name = global_atoms().get(beam.atom(export.function_atom)?)?;
+        let entry = *compiled.native.entries.get(&export.label)? as usize;
+        export_addresses.push(((module.name_atom, name, export.arity), entry));
+    }
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp (BeamModuleAssembler::codegen: the
     // header, `functions[]`, `on_load`) and jit/asm_load.c:795-889 (finish_line_table): the
     // image's head holds the module's `BeamCodeHeader` and `BeamCodeLineTab`, which the range
@@ -1417,12 +1370,11 @@ pub(crate) fn compile(
     let (line_coverage_valid_owner, loc_index_to_cover_id_owner) = coverage_load_state
         .map(|state| (state.line_coverage_valid, state.loc_index_to_cover_id))
         .unwrap_or_default();
+    literal_area.install(literal_heap);
     let version = Arc::new(CompiledVersion {
-        module: compiled.name.clone(),
-        import_patches: compiled.native.import_patches.clone(),
+        import_patches: compiled.native.import_patches,
         memory: std::sync::Mutex::new(compiled.native.memory),
-        literal_heap: std::sync::Mutex::new(Some(Arc::from(literal_heap))),
-        _module_literals: module.literal_area(),
+        literal_area,
         _coverage_owner: coverage_owner,
         _line_coverage_valid_owner: line_coverage_valid_owner,
         _loc_index_to_cover_id_owner: loc_index_to_cover_id_owner,
@@ -1437,7 +1389,14 @@ pub(crate) fn compile(
             .map(|site| (site.patch, site.handler as usize))
             .collect(),
         catch_head: std::sync::atomic::AtomicU32::new(crate::beam_catches::BEAM_CATCHES_NIL),
-        lambda_targets,
+        lambda_entries: compiled
+            .native
+            .lambda_entries
+            .into_iter()
+            .map(|(index, target)| (index, target as usize))
+            .collect(),
+        lambda_patches: compiled.native.lambda_patches,
+        lambda_literals,
     });
     Some(version)
 }

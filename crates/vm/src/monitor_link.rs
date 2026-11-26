@@ -1907,23 +1907,18 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
     }
 }
 
-/// A local link (`ErtsILink`).
+/// A local link (`ErtsILink`): one `ERTS_ALC_T_LINK` block owned by whoever holds the link
+/// (a link tree or a signal queue), without a reference count.
+// Port of erts/emulator/beam/erl_monitor_link.h (ErtsILink), OTP-29.1.1.
 #[repr(C)]
 struct ILink {
     link: MonLnkNode,
     /// The id of the unlink operation in progress, 0 when none.
     unlinking: u64,
-    reference_count: AtomicU32,
 }
 
-impl arinsal_alloc::typed::FixAllocRefCount for ILink {
-    const ALLOCATION_TYPE: arinsal_alloc::typed::ErtsAlcType =
-        arinsal_alloc::typed::ErtsAlcType::LINK;
-
-    fn reference_count(&self) -> &AtomicU32 {
-        &self.reference_count
-    }
-}
+/// `ERTS_ALC_T_LINK`, as the fix_alloc type parameter of [`ILink`] blocks.
+const ILINK_ALC_TYPE: u8 = arinsal_alloc::typed::ErtsAlcType::LINK.number() as u8;
 
 /// Tag of a link key that is a boxed external pid (erts: a boxed `Eterm` key pointing into
 /// `ErtsELink::heap`). Internal pid keys are 60-bit table data and port keys set only bit 63
@@ -2275,11 +2270,14 @@ impl Drop for Link {
         if node_flags(self.node) & node_flag::EXTENDED != 0 {
             elink_release(self.node, 1);
         } else {
-            // SAFETY: an unextended link node is the first field of an `ILink` that
-            // `Link::create` allocated, and this handle owns one transferred reference to it.
-            drop(unsafe {
-                arinsal_alloc::typed::FixAllocArc::<ILink>::from_raw(node_to_main(self.node).cast())
-            });
+            // erts_link_internal_release: erts_free(ERTS_ALC_T_LINK, lnk). An unextended
+            // link node is the first field of the `ILink` block `Link::create` allocated, and
+            // this handle is its only owner; `ILink` holds no resources to drop.
+            let _ = arinsal_alloc::typed::fix_free_payload_at(
+                arinsal_alloc::typed::ErtsAlcType::LINK,
+                node_to_main(self.node).as_ptr().cast(),
+                std::mem::size_of::<ILink>(),
+            );
         }
     }
 }
@@ -2304,13 +2302,16 @@ impl Link {
         debug_assert!((node_type::LINK_PROC..=node_type::LINK_DIST_PORT).contains(&kind));
         debug_assert_eq!(flags & node_flag::RESERVED, 0);
         debug_assert!(!is_external_key(other));
-        let data = arinsal_alloc::typed::FixAllocArc::new_with(|| ILink {
+        // Port of erts/emulator/beam/erl_monitor_link.h (erts_link_internal_create):
+        // erts_alloc(ERTS_ALC_T_LINK, sizeof(ErtsILink)), no reference count.
+        let data = arinsal_alloc::typed::FixAllocBox::<ILink, ILINK_ALC_TYPE>::new_with(|| ILink {
             link: MonLnkNode::new(other, 0, offset_of!(MonLnkNode, other), kind | flags),
             unlinking: 0,
-            reference_count: AtomicU32::new(0),
         })
         .expect("fixed-size link allocation");
-        let main = data.into_raw();
+        // The handle takes over the block; `Drop for Link` frees it.
+        let main = NonNull::from(&*data);
+        std::mem::forget(data);
         Self {
             node: main.cast::<MonLnkNode>(),
         }

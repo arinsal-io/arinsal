@@ -215,7 +215,7 @@ impl Process {
                 let registry = runtime.ets.read().unwrap();
                 registry.get(&tid).ok().map(|table| {
                     (
-                        table.options.named_table.then_some(table.options.name),
+                        table.options.named_table.then(|| table.name()),
                         table.options.heir,
                     )
                 })
@@ -324,7 +324,9 @@ impl Process {
             let (mut garbage, fixations, fixation_nodes, deleting) = {
                 let mut registry = runtime.ets.write().unwrap();
                 registry
-                    .detach(&tid)
+                    .detach(&tid, |deleting| {
+                        crate::natives::erl_db::delete_sched_table(ctx.esdp(), deleting);
+                    })
                     .expect("an owned table is in the ETS registry")
             };
             let fixation_work =
@@ -441,41 +443,7 @@ impl Process {
         let spawn_replies = self.absorb_exit_signals(ctx);
         let links = self.links.drain();
         for node in links {
-            if node.view().is_external() {
-                crate::dist::proc_exit_handle_link(self.runtime, ctx.pid(), node, reason);
-                continue;
-            }
-            if node.view().unlinking() != 0 {
-                continue;
-            }
-            if node.view().kind() == crate::monitor_link::node_type::LINK_PORT {
-                if let Some(runtime) = self.runtime {
-                    crate::port::owner_exit(
-                        runtime,
-                        ctx.pid(),
-                        reason,
-                        &[crate::proc_create::port_of_link_key(node.view().other())],
-                    );
-                }
-                continue;
-            }
-            let pid = Pid::from_data(node.view().other());
-            if self.runtime.as_ref().is_some_and(|runtime| {
-                crate::dist::forward_link_exit_if_proxy(runtime, pid, ctx.pid(), reason)
-            }) {
-                continue;
-            }
-            if let Ok(mut message) = Message::copy_from(reason) {
-                // Port of erts/emulator/beam/erl_proc_sig_queue.c:1700-1703 and :1827
-                // (send_gen_exit_signal), OTP-29.1.1: the exit signal carries the exiting
-                // process's token and counts as a send.
-                if crate::seq_trace::has_token(self)
-                    && let Some(token) = crate::seq_trace::on_exit_signal(self, ctx, pid, reason)
-                {
-                    message.attach_seq_token(token);
-                }
-                let _ = ctx.signal(pid, arinsal_sched::Signal::ExitLinked(Box::new(message)));
-            }
+            self.erts_proc_exit_handle_link(ctx, node, reason);
         }
         // Suspend monitors are handled with the process monitor phase, after links.
         crate::suspend::release_on_exit(self, ctx);
@@ -617,6 +585,52 @@ impl Process {
             }
         }
         pend_spawn_monitors
+    }
+
+    /// One link of an exiting process: a link of its tree, with the exit reason, or a link
+    /// signal still queued, with `noproc`. The link is released when this returns.
+    // Port of erts/emulator/beam/erl_process.c (erts_proc_exit_handle_link), OTP-29.1.1.
+    pub(super) fn erts_proc_exit_handle_link(
+        &mut self,
+        ctx: &mut RunCtx<'_, crate::Process>,
+        node: crate::monitor_link::Link,
+        reason: Term,
+    ) {
+        if node.view().is_external() {
+            crate::dist::proc_exit_handle_link(self.runtime, ctx.pid(), node, reason);
+            return;
+        }
+        if node.view().unlinking() != 0 {
+            return;
+        }
+        if node.view().kind() == crate::monitor_link::node_type::LINK_PORT {
+            if let Some(runtime) = self.runtime {
+                crate::port::owner_exit(
+                    runtime,
+                    ctx.pid(),
+                    reason,
+                    &[crate::proc_create::port_of_link_key(node.view().other())],
+                );
+            }
+            return;
+        }
+        let pid = Pid::from_data(node.view().other());
+        if self.runtime.as_ref().is_some_and(|runtime| {
+            crate::dist::forward_link_exit_if_proxy(runtime, pid, ctx.pid(), reason)
+        }) {
+            return;
+        }
+        if let Ok(mut message) = Message::copy_from(reason) {
+            // Port of erts/emulator/beam/erl_proc_sig_queue.c (send_gen_exit_signal),
+            // OTP-29.1.1: the exit signal carries the exiting process's token and counts as
+            // a send.
+            if crate::seq_trace::has_token(self)
+                && let Some(token) = crate::seq_trace::on_exit_signal(self, ctx, pid, reason)
+            {
+                message.attach_seq_token(token);
+            }
+            let _ = ctx.signal(pid, arinsal_sched::Signal::ExitLinked(Box::new(message)));
+        }
     }
 }
 
