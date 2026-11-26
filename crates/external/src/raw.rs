@@ -30,11 +30,7 @@ pub(crate) fn initialize_ttb_storage(
         if dflags & super::DFLAG_LOCAL_EXT != 0 {
             encoded += 5;
         }
-        std::ptr::addr_of_mut!((*context).state).write(if iovec {
-            super::TtbState::Iovec
-        } else {
-            super::TtbState::Size
-        });
+        std::ptr::addr_of_mut!((*context).state).write(super::TtbState::Size);
         std::ptr::addr_of_mut!((*context).dflags).write(dflags);
         std::ptr::addr_of_mut!((*context).level).write(level);
         std::ptr::addr_of_mut!((*context).size).write(super::TtbSizeContext {
@@ -52,7 +48,6 @@ pub(crate) fn initialize_ttb_storage(
         });
         std::ptr::addr_of_mut!((*context).iovec).write(iovec);
         std::ptr::addr_of_mut!((*context).cold).write(None);
-        std::ptr::addr_of_mut!((*context).record_splits).write(iovec);
         std::ptr::addr_of_mut!((*storage).initialized).write(true);
         &mut *storage
     }
@@ -250,10 +245,10 @@ impl Ep {
     }
 }
 
-/// The refc Binary that holds the payload of a byte-aligned off-heap bitstring and the
-/// payload's byte offset in it, with one reference taken (`erts_refc_inc` of
+/// The Binary (`br->val`) that keeps the payload of a byte-aligned off-heap bitstring alive
+/// and the payload's address, with one reference taken (`erts_refc_inc` of
 /// `store_in_vec_aux`). `None` when the payload is not referenceable: on heap, not
-/// byte-aligned, a NIF resource binary, or a binary still writable. The encoder pins the
+/// byte-aligned, or a binary still writable. The encoder pins the
 /// term's writable binary first (`ERTS_PIN_BITSTRING`), so only a binary whose writer is not
 /// this term stays writable.
 // Port of erts/emulator/beam/external.c (enc_term_int, BITSTRING_DEF: ERTS_PIN_BITSTRING
@@ -261,9 +256,7 @@ impl Ep {
 pub(crate) fn refc_payload(
     term: arinsal_term::Term,
 ) -> Option<(arinsal_alloc::raw::OwnedBinaryRef, usize)> {
-    let arinsal_term::BinaryOwner::Binary(owner) = arinsal_term::binary_owner(term)? else {
-        return None;
-    };
+    let owner = arinsal_term::binary_owner(term)?;
     if owner.is_writable() {
         return None;
     }
@@ -274,14 +267,15 @@ pub(crate) fn refc_payload(
         return None;
     }
     let base = view.bytes().as_ptr() as usize + view.start_bit() / 8;
-    let offset = base.checked_sub(owner.payload_ptr() as usize)?;
-    Some((owner, offset))
+    Some((owner, base))
 }
 
 /// `SysIOVec` (erl_driver.h): `iov_base`, `iov_len`.
 pub(crate) const SYSIOVEC_SZ: usize = 16;
 /// `ErlDrvBinary *` (erl_driver.h): one `binv` slot.
 pub(crate) const BINV_SZ: usize = 8;
+/// `Eterm`: one `termv` slot.
+pub(crate) const TERMV_SZ: usize = 8;
 
 /// Where the `iov[vlen]` and `binv[vlen]` arrays lie among the records in front of the data
 /// of a signal's driver Binary (`erts_ttb_iov_init` on the memory of `alloc_dist_obufs`).
@@ -293,6 +287,8 @@ pub(crate) const BINV_SZ: usize = 8;
 struct IovArrays {
     iov: usize,
     vlen: usize,
+    /// `ctx->termv != NULL`: the `termv[vlen]` array follows `binv` (`term_to_iovec`).
+    termv: bool,
 }
 
 impl IovArrays {
@@ -300,8 +296,12 @@ impl IovArrays {
         self.iov + SYSIOVEC_SZ * self.vlen
     }
 
-    fn end(self) -> usize {
+    fn termv(self) -> usize {
         self.binv() + BINV_SZ * self.vlen
+    }
+
+    fn end(self) -> usize {
+        self.termv() + if self.termv { TERMV_SZ * self.vlen } else { 0 }
     }
 
     /// Panics when `at .. at + len` touches the arrays: they are written only through the
@@ -394,7 +394,11 @@ impl ObufBlock {
     /// `erts_bin_drv_alloc(size)` with the arrays of `vlen` slots at payload offset `iov`,
     /// cleared, and the data from `data_off`.
     pub(crate) fn alloc(size: usize, iov: usize, vlen: usize, data_off: usize) -> Self {
-        let arrays = IovArrays { iov, vlen };
+        let arrays = IovArrays {
+            iov,
+            vlen,
+            termv: false,
+        };
         assert!(arrays.end() <= data_off && data_off <= size);
         // erts_bin_drv_alloc never fails (it aborts on out of memory).
         let mut block = arinsal_alloc::typed::BinaryBlock::drv_alloc(size);
@@ -485,6 +489,72 @@ pub(crate) struct ObufMeta<'a> {
     data: std::ops::Range<usize>,
 }
 
+/// The `ERTS_ALC_T_T2B_VEC` block of a `term_to_iovec` encode: `iov[vlen]`, `binv[vlen]`,
+/// `termv[vlen]` and the fragments' `ErlIOVec`s (`erts_ttb_iov_init(ctx, !0, ...)`). A
+/// referenced slot keeps its term in `termv` instead of a count (`binv` is not counted), so
+/// the block is freed without touching the Binaries (`erts_free(ERTS_ALC_T_T2B_VEC, iov)`).
+// Port of erts/emulator/beam/external.c (erts_ttb_iov_size, erts_ttb_iov_init,
+// erts_term_to_binary_int TTBSize), OTP-29.1.1.
+pub(crate) struct T2bVecBlock {
+    meta: Box<[u8]>,
+    arrays: IovArrays,
+}
+
+impl T2bVecBlock {
+    /// `erts_alloc(ERTS_ALC_T_T2B_VEC, erts_ttb_iov_size(!0, vlen, fragments))`, with the
+    /// arrays at offset 0.
+    pub(crate) fn alloc(size: usize, vlen: usize) -> Self {
+        let arrays = IovArrays {
+            iov: 0,
+            vlen,
+            termv: true,
+        };
+        assert!(arrays.end() <= size);
+        Self {
+            meta: vec![0; size].into_boxed_slice(),
+            arrays,
+        }
+    }
+
+    /// The records with the result binary's data at addresses `data`.
+    pub(crate) fn meta(&mut self, data: std::ops::Range<usize>) -> ObufMeta<'_> {
+        ObufMeta {
+            meta: &mut self.meta,
+            arrays: self.arrays,
+            data,
+        }
+    }
+
+    /// `iov[ix]` as `(iov_base, iov_len)` and `termv[ix]`.
+    pub(crate) fn slot(&self, ix: usize) -> (usize, usize, Term) {
+        let (b, l, _) = self.arrays.slot(ix);
+        let term = arinsal_term::raw::term_from_bits(get_word(
+            &self.meta,
+            self.arrays.termv() + TERMV_SZ * ix,
+        ) as u64);
+        (get_word(&self.meta, b), get_word(&self.meta, l), term)
+    }
+
+    /// The bytes of `iov[ix]`. An own element lies in `own` (the result binary's data, at
+    /// the address `own.as_ptr()`); a referenced one in the Binary of its `termv` term.
+    pub(crate) fn iov_bytes<'a>(&self, ix: usize, own: &'a [u8]) -> &'a [u8] {
+        let (base, len, term) = self.slot(ix);
+        if len == 0 {
+            return &[];
+        }
+        if term.is_non_value() {
+            let at = base - own.as_ptr() as usize;
+            return &own[at..at + len];
+        }
+        // SAFETY: slot invariant: a referenced slot was written by `ObufMeta::set_ref` with a
+        // range checked inside the payload of the Binary the bitstring `termv[ix]` references.
+        // The term is reachable from the encoded term (the trap state holds it) and the
+        // process has GC disabled while the encode traps (erts_set_gc_state(p, 0)), so the
+        // Binary stays live and unwritten for the borrow.
+        unsafe { std::slice::from_raw_parts(base as *const u8, len) }
+    }
+}
+
 impl ObufMeta<'_> {
     /// The same records for a shorter borrow.
     pub(crate) fn reborrow(&mut self) -> ObufMeta<'_> {
@@ -531,14 +601,20 @@ impl ObufMeta<'_> {
         );
         put_word(self.meta, b, base);
         put_word(self.meta, l, len);
+        if self.arrays.termv {
+            // `ctx->termv[vlen] = THE_NON_VALUE`.
+            self.put_term(ix, Term::NON_VALUE);
+        }
     }
 
-    /// `iov[ix]` = `len` bytes at `offset` of `bin`, `binv[ix]` = `bin` with
+    /// `iov[ix]` = `len` bytes at `offset` of `bin`, then `termv[ix] = term` when the block
+    /// has `termv` (`binv[ix]` = `bin` uncounted), else `binv[ix]` = `bin` with
     /// `erts_refc_inc`.
     pub(crate) fn set_ref(
         &mut self,
         ix: usize,
         bin: &arinsal_alloc::raw::OwnedBinaryRef,
+        term: Term,
         offset: usize,
         len: usize,
     ) {
@@ -550,7 +626,21 @@ impl ObufMeta<'_> {
         assert_eq!(get_word(self.meta, binv), 0, "the slot is free");
         put_word(self.meta, b, bin.payload_ptr() as usize + offset);
         put_word(self.meta, l, len);
-        put_word(self.meta, binv, binv_count(bin));
+        if self.arrays.termv {
+            put_word(self.meta, binv, bin.header_ptr() as usize);
+            self.put_term(ix, term);
+        } else {
+            put_word(self.meta, binv, binv_count(bin));
+        }
+    }
+
+    fn put_term(&mut self, ix: usize, term: Term) {
+        assert!(ix < self.arrays.vlen);
+        put_word(
+            self.meta,
+            self.arrays.termv() + TERMV_SZ * ix,
+            term.tagged_word() as usize,
+        );
     }
 
     /// Releases the references the slots hold (an encode that failed).

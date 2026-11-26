@@ -1,6 +1,6 @@
 //! Stable word allocations. Every pointer remains valid until its heap is dropped.
 //! Heap factory port of `erts/emulator/beam/erl_message.c`, OTP-29.1.1.
-use crate::bits::{ExternalBinary, RefcBinary, WritableBinary, binary_data, owner_adjustment};
+use crate::bits::{RefcBinary, WritableBinary};
 use crate::identity::check_external_ref;
 use crate::record::RecordSnapshot;
 use crate::record_table::RecordLayout;
@@ -486,19 +486,6 @@ pub trait HeapAlloc {
     fn supports_writable_binary(&self) -> bool {
         false
     }
-    /// Link a BinRef over a resource-backed binary into this heap's off-heap list. The BinRef's
-    /// `val` word already names `binary`, and the list entry takes over the counted reference.
-    ///
-    /// Port of `erts_wrap_refc_bitstring` in `erts/emulator/beam/erl_nif.c`
-    /// (`enif_make_resource_binary`), OTP-29.1.1.
-    fn link_external_binary(&mut self, bin_ref: *mut u64, binary: Arc<ExternalBinary>) {
-        std::mem::forget(binary);
-        store(bin_ref.wrapping_add(2), 0);
-    }
-    /// Whether the heap retains external binary owners across collection.
-    fn supports_external_binary(&self) -> bool {
-        false
-    }
     /// Link an external pid, port or reference thing into this heap's off-heap list. The
     /// thing's node word names `node`, and the list entry takes over the counted reference.
     // Port of erts/emulator/beam/external.c (erts_ref_node_entry with `ohp->first`), OTP-29.1.1.
@@ -527,6 +514,11 @@ pub trait HeapAlloc {
     /// Give back the unused words `[start, end)` at the end of the latest allocation.
     // Port of erts/emulator/beam/erl_vm.h:164-173 (HRelease), OTP-29.1.1.
     fn release(&mut self, _end: *mut u64, _start: *mut u64) {}
+    /// Return the unused tail of an HAlloc reservation.
+    #[inline]
+    fn release_halloc_tail(&mut self, end: *mut u64, start: *mut u64) {
+        release_with_filler(self, end, start);
+    }
     /// Trim a result built in the most recent fragment-only allocation.
     ///
     /// Port of `maybe_shrink` in `erts/emulator/beam/erl_arith.c:43-49`, OTP-29.1.1.
@@ -631,12 +623,6 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for &mut H {
     fn supports_writable_binary(&self) -> bool {
         (**self).supports_writable_binary()
     }
-    fn link_external_binary(&mut self, bin_ref: *mut u64, binary: Arc<ExternalBinary>) {
-        (**self).link_external_binary(bin_ref, binary)
-    }
-    fn supports_external_binary(&self) -> bool {
-        (**self).supports_external_binary()
-    }
     fn link_node(&mut self, thing: *mut u64, node: Node) {
         (**self).link_node(thing, node)
     }
@@ -651,6 +637,10 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for &mut H {
     }
     fn release(&mut self, end: *mut u64, start: *mut u64) {
         (**self).release(end, start)
+    }
+    #[inline(always)]
+    fn release_halloc_tail(&mut self, end: *mut u64, start: *mut u64) {
+        (**self).release_halloc_tail(end, start);
     }
 }
 
@@ -746,6 +736,11 @@ pub fn neg_bignum_prefix_at<const N: usize>(hp: *mut u64, digits: usize, prefix:
 // (`erts_write_heap_filler`), OTP-29.1.1.
 #[inline(always)]
 pub fn release_halloc_tail(heap: &mut ProcessHeap, end: *mut u64, used: *mut u64) {
+    heap.release_halloc_tail(end, used);
+}
+
+#[inline]
+fn release_with_filler<H: HeapAlloc + ?Sized>(heap: &mut H, end: *mut u64, used: *mut u64) {
     let words = (end as usize - used as usize) / std::mem::size_of::<u64>();
     if words > 0 {
         if HeapAlloc::release_needs_filler(heap, end, used) {
@@ -825,20 +820,6 @@ pub(crate) fn off_heap_node_kind(node: usize) -> OffHeapKind {
 #[inline]
 pub(crate) fn off_heap_node_is_bin_ref(node: usize) -> bool {
     off_heap_node_kind(node) == OffHeapKind::BinRef
-}
-
-/// Link a BinRef over a resource-backed binary at the head of an off-heap list, which takes
-/// over `binary`'s counted reference. The BinRef's `val` word was tagged by the builder.
-// Port of erts/emulator/beam/erl_nif.c (enif_make_resource_binary: `erts_wrap_refc_bitstring`
-// links the BinRef at `ohp->first`), OTP-29.1.1.
-pub(crate) fn link_external_bin_ref(
-    head: &mut usize,
-    bin_ref: *mut u64,
-    binary: Arc<ExternalBinary>,
-) {
-    std::mem::forget(binary);
-    store(bin_ref.wrapping_add(2), *head as u64);
-    *head = bin_ref as usize;
 }
 
 /// Link an external thing at the head of an off-heap list, which takes over `node`'s counted
@@ -1233,6 +1214,7 @@ impl HeapBinaryWriter {
 
 impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
     /// Reserve `words` words from `heap`.
+    #[inline(always)]
     pub fn new(heap: &'a mut H, words: usize) -> Self {
         Self::with_extra(heap, words, 0)
     }
@@ -1242,6 +1224,7 @@ impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
     /// and its `erts_reserve_heap__` in erl_message.c (`HAllocX`), OTP-29.1.1: the block lands
     /// on the young heap when it fits and otherwise whole in one heap fragment sized
     /// `words + extra`.
+    #[inline(always)]
     pub fn with_extra(heap: &'a mut H, words: usize, extra: usize) -> Self {
         let cur = heap.alloc_halloc_with_extra(words, extra);
         let end = cur.wrapping_add(words);
@@ -1290,6 +1273,13 @@ impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
     pub fn set_cursor(&mut self, cur: *mut u64) {
         self.cur = cur;
     }
+    /// Release the unused tail at the end of a completed heap build.
+    // Port of erts/emulator/beam/erl_vm.h:164-173 (HRelease), OTP-29.1.1.
+    #[inline(always)]
+    pub fn finish(mut self) {
+        self.release_tail();
+        std::mem::forget(self);
+    }
     /// Give back the unused tail and reserve a fresh block of `words` words.
     pub fn regrow(&mut self, words: usize) {
         self.release_tail();
@@ -1300,15 +1290,10 @@ impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
     }
     /// Port of erts/emulator/beam/erl_vm.h:164-173 (HRelease) with erl_term.h:1500
     /// (erts_write_heap_filler), OTP-29.1.1.
+    #[inline(always)]
     fn release_tail(&mut self) {
-        let words = (self.end as usize - self.cur as usize) / 8;
-        if words > 0 {
-            if self.heap.release_needs_filler(self.end, self.cur) {
-                store(self.cur, ((words as u64 - 1) << 6) | POS_BIG);
-            }
-            self.heap.release(self.end, self.cur);
-            self.cur = self.end;
-        }
+        self.heap.release_halloc_tail(self.end, self.cur);
+        self.cur = self.end;
     }
 }
 
@@ -1553,14 +1538,6 @@ impl HeapAlloc for HeapFactoryBuilder<'_> {
         HeapAlloc::supports_writable_binary(self.heap)
     }
 
-    fn link_external_binary(&mut self, bin_ref: *mut u64, binary: Arc<ExternalBinary>) {
-        HeapAlloc::link_external_binary(self.heap, bin_ref, binary);
-    }
-
-    fn supports_external_binary(&self) -> bool {
-        HeapAlloc::supports_external_binary(self.heap)
-    }
-
     fn link_node(&mut self, thing: *mut u64, node: Node) {
         HeapAlloc::link_node(self.heap, thing, node);
     }
@@ -1585,6 +1562,7 @@ impl HeapAlloc for HeapFactoryBuilder<'_> {
 }
 
 impl<H: HeapAlloc + ?Sized> Drop for HeapReservation<'_, H> {
+    #[inline(always)]
     fn drop(&mut self) {
         self.release_tail();
     }
@@ -1632,6 +1610,23 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapReservation<'_, H> {
             Some(ptr)
         } else {
             self.heap.alloc_with_extra(words, extra_words)
+        }
+    }
+    // Port of erts/emulator/beam/erl_vm.h (HRelease): trim the latest cursor, either in
+    // the reserved block or in the backing heap when an allocation used that heap directly.
+    #[inline]
+    fn release(&mut self, end: *mut u64, start: *mut u64) {
+        if end == self.cur && (self.start as usize..=end as usize).contains(&(start as usize)) {
+            self.cur = start;
+        } else {
+            self.heap.release(end, start);
+        }
+    }
+    fn release_needs_filler(&self, end: *mut u64, start: *mut u64) -> bool {
+        if end == self.cur && (self.start as usize..=end as usize).contains(&(start as usize)) {
+            false
+        } else {
+            self.heap.release_needs_filler(end, start)
         }
     }
     fn alloc_fragment_only(&mut self, words: usize) -> Option<*mut u64> {
@@ -1687,12 +1682,6 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapReservation<'_, H> {
     }
     fn supports_writable_binary(&self) -> bool {
         self.heap.supports_writable_binary()
-    }
-    fn link_external_binary(&mut self, bin_ref: *mut u64, binary: Arc<ExternalBinary>) {
-        self.heap.link_external_binary(bin_ref, binary)
-    }
-    fn supports_external_binary(&self) -> bool {
-        self.heap.supports_external_binary()
     }
     fn link_node(&mut self, thing: *mut u64, node: Node) {
         self.heap.link_node(thing, node)
@@ -3353,11 +3342,7 @@ impl ProcessHeap {
         while head != 0 {
             if off_heap_node_is_bin_ref(head) {
                 let val = load((head as *const u64).wrapping_add(1));
-                bytes = bytes.saturating_add(if crate::bits::bin_ref_val_is_external(val) {
-                    crate::bits::external_val_len(val) as u64
-                } else {
-                    load((val as *const u64).wrapping_add(3))
-                });
+                bytes = bytes.saturating_add(load((val as *const u64).wrapping_add(3)));
             }
             head = load((head as *const u64).wrapping_add(2)) as usize;
         }
@@ -3375,20 +3360,12 @@ impl ProcessHeap {
                 let bin_ref = head as *const u64;
                 if off_heap_node_is_bin_ref(head) {
                     let val = load(bin_ref.wrapping_add(1));
-                    if crate::bits::bin_ref_val_is_external(val) {
-                        out.push((
-                            crate::bits::external_val_ptr(val) as usize,
-                            crate::bits::external_val_len(val),
-                            crate::bits::external_val_strong_count(val),
-                        ));
-                    } else {
-                        let binary = val as *const u64;
-                        out.push((
-                            binary as usize,
-                            load(binary.wrapping_add(3)) as usize,
-                            load(binary.wrapping_add(2)) as usize,
-                        ));
-                    }
+                    let binary = val as *const u64;
+                    out.push((
+                        binary as usize,
+                        load(binary.wrapping_add(3)) as usize,
+                        load(binary.wrapping_add(2)) as usize,
+                    ));
                 }
                 head = load(bin_ref.wrapping_add(2)) as usize;
             }
@@ -3545,6 +3522,18 @@ impl HeapAlloc for ProcessHeap {
         let address = start as usize;
         !(address >= base && address < top && end as usize == top)
     }
+    // Port of erts/emulator/beam/erl_vm.h:164-173 (HRelease), OTP-29.1.1.
+    #[inline(always)]
+    fn release_halloc_tail(&mut self, end: *mut u64, start: *mut u64) {
+        if start == end {
+            return;
+        }
+        if end == self.abi.htop && start >= self.abi.heap && start < end {
+            self.abi.htop = start;
+        } else {
+            release_with_filler(self, end, start);
+        }
+    }
     fn release(&mut self, end: *mut u64, start: *mut u64) {
         if self.detached {
             if let Some(heap) = self.owners.detached.as_deref_mut() {
@@ -3591,11 +3580,12 @@ impl HeapAlloc for ProcessHeap {
         self.abi.htop = end as *mut u64;
         Some(top as *mut u64)
     }
-    #[inline]
+    // HAlloc / HAllocX are macros in erl_vm.h.
+    #[inline(always)]
     fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
         ProcessHeap::alloc_halloc(self, words)
     }
-    #[inline]
+    #[inline(always)]
     fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
         ProcessHeap::alloc_halloc_with_extra(self, words, extra)
     }
@@ -3740,17 +3730,6 @@ impl HeapAlloc for ProcessHeap {
         }
     }
     fn supports_writable_binary(&self) -> bool {
-        true
-    }
-    fn link_external_binary(&mut self, bin_ref: *mut u64, binary: Arc<ExternalBinary>) {
-        if self.detached
-            && let Some(heap) = self.owners.detached.as_deref_mut()
-        {
-            return heap.link_external_binary(bin_ref, binary);
-        }
-        link_external_bin_ref(&mut self.abi.off_heap.first, bin_ref, binary);
-    }
-    fn supports_external_binary(&self) -> bool {
         true
     }
     fn link_node(&mut self, thing: *mut u64, node: Node) {
@@ -3983,12 +3962,6 @@ impl HeapAlloc for VecHeap {
     fn supports_writable_binary(&self) -> bool {
         true
     }
-    fn link_external_binary(&mut self, bin_ref: *mut u64, binary: Arc<ExternalBinary>) {
-        link_external_bin_ref(&mut self.off_heap_first, bin_ref, binary);
-    }
-    fn supports_external_binary(&self) -> bool {
-        true
-    }
     fn link_node(&mut self, thing: *mut u64, node: Node) {
         link_node_thing(&mut self.off_heap_first, thing, node);
     }
@@ -4128,14 +4101,6 @@ impl HeapAlloc for TemporaryHeap {
         true
     }
 
-    fn link_external_binary(&mut self, bin_ref: *mut u64, binary: Arc<ExternalBinary>) {
-        link_external_bin_ref(&mut self.off_heap_first, bin_ref, binary);
-    }
-
-    fn supports_external_binary(&self) -> bool {
-        true
-    }
-
     fn link_node(&mut self, thing: *mut u64, node: Node) {
         link_node_thing(&mut self.off_heap_first, thing, node);
     }
@@ -4267,6 +4232,24 @@ impl Default for LiteralArea {
 /// Build terms in any stable heap. Methods report exhaustion without moving objects.
 pub struct TermBuilder<'a, H: HeapAlloc + ?Sized> {
     pub(crate) heap: &'a mut H,
+}
+
+/// One used element of a `term_to_iovec` I/O vector (`iov[ix]` with `termv[ix]`).
+pub enum IovecSegment {
+    /// `termv[ix]`: the input bitstring whose Binary the element references, `len` bytes.
+    Term {
+        /// The referenced bitstring term.
+        term: Term,
+        /// `iov_len`.
+        len: usize,
+    },
+    /// `len` bytes at `offset` of the result binary.
+    Own {
+        /// The byte offset in `result_bin` (after `realloc_offset`).
+        offset: usize,
+        /// `iov_len`.
+        len: usize,
+    },
 }
 
 /// A reserved tuple whose elements can be filled in place before it is returned.
@@ -5538,13 +5521,32 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         if offset.checked_add(len).is_none_or(|end| end > binary.len()) {
             return Err(TermError::BadArg);
         }
+        self.refc_bits(binary, offset * 8, len * 8)
+    }
+
+    /// `erts_refc_inc(&bin->intern.refc, 1)` then `erts_wrap_refc_bitstring(.., bin, data,
+    /// offset, size)`: a bitstring of `bit_len` bits at bit `start_bit` of `binary`, the term
+    /// holding one more reference to it.
+    // Port of erts/emulator/beam/erl_bits.c (erts_wrap_refc_bitstring), OTP-29.1.1.
+    pub fn refc_bits(
+        &mut self,
+        binary: &RefcBinary,
+        start_bit: usize,
+        bit_len: usize,
+    ) -> Result<Term, TermError> {
+        if start_bit
+            .checked_add(bit_len)
+            .is_none_or(|end| end > binary.len().saturating_mul(8))
+        {
+            return Err(TermError::BadArg);
+        }
         let owner = binary.share().ok_or(TermError::SystemLimit)?;
         Ok(self.install_refc_owner(
             owner,
-            binary.as_ptr() as usize & 3,
+            binary.as_ptr(),
             (binary.len() / 8) as u64,
-            offset * 8,
-            len * 8,
+            start_bit,
+            bit_len,
         ))
     }
 
@@ -5557,40 +5559,127 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         Ok(self.install_refc_binary(binary, bit_len))
     }
 
-    /// `erts_wrap_refc_bitstring`: a binary term of `len` bytes at byte `offset` of the
-    /// Binary `owner` references; the term's BinRef takes over that reference.
+    /// `erts_wrap_refc_bitstring`: a bitstring of `size` bits at bit `offset` of `bytes`, which
+    /// the Binary `owner` keeps alive; the term's BinRef takes over that reference. `bytes` is
+    /// the Binary's own payload, or for a magic Binary (`enif_make_resource_binary`) memory its
+    /// resource keeps alive. Always off-heap, whatever the size.
     // Port of erts/emulator/beam/erl_bits.c (erts_wrap_refc_bitstring), OTP-29.1.1.
     pub fn wrap_refc_bitstring(
         &mut self,
         owner: arinsal_alloc::raw::OwnedBinaryRef,
+        bytes: *const u8,
         offset: usize,
-        len: usize,
-    ) -> Result<Term, TermError> {
-        let capacity = owner.capacity().ok_or(TermError::BadArg)?;
-        if offset.checked_add(len).is_none_or(|end| end > capacity) {
-            return Err(TermError::BadArg);
-        }
-        let adjustment = owner.payload_ptr() as usize & 3;
+        size: usize,
+    ) -> Term {
         // The overhead is the allocated size of the Binary (`bin->orig_size`).
-        let size_words = (capacity / 8) as u64;
-        Ok(self.install_refc_owner(owner, adjustment, size_words, offset * 8, len * 8))
+        let size_words = (owner.capacity().expect("live Binary") / 8) as u64;
+        self.install_refc_owner(owner, bytes, size_words, offset, size)
+    }
+
+    /// The list of a `term_to_iovec` result: `count` is the most elements the I/O vector
+    /// can give (`vlen - 2*fragments`), `segments` its used elements from the last. A
+    /// [`IovecSegment::Term`] reuses its input bitstring, shrunk to the element's length; a
+    /// [`IovecSegment::Own`] is a sub bitstring of one speculative BinRef to `result_bin`,
+    /// linked only when used (else `result_bin` is freed). One `HAlloc` with `HRelease` of
+    /// the rest.
+    // Port of erts/emulator/beam/external.c (erts_term_to_binary_int, return_normal),
+    // OTP-29.1.1.
+    pub fn iovec_list(
+        &mut self,
+        result_bin: RefcBinary,
+        segments: impl Iterator<Item = IovecSegment>,
+        count: usize,
+    ) -> Term {
+        const BIN_REF_SIZE: usize = 3;
+        const SUB_BITS_SIZE: usize = 5;
+        // Max per vec entry, cons + sub binary; then the BinRef for the result bin.
+        let hsz = (2 + SUB_BITS_SIZE) * count + BIN_REF_SIZE;
+        let start = self.heap.alloc_halloc(hsz);
+        let hp_end = start.wrapping_add(hsz);
+        let adjustment = result_bin.as_ptr() as usize & 3;
+        let size_words = (result_bin.len() / 8) as u64;
+        let result_bin = result_bin.into_reference();
+        let binary_header = result_bin.header_ptr();
+        let result_ref = start;
+        let mut hp = start.wrapping_add(BIN_REF_SIZE);
+        let mut result = Term::NIL;
+        let mut referenced_cbin = false;
+        // SAFETY: `[start, hp_end)` is one reservation; each write below stays before
+        // `hp_end` (at most `count` segments of cons + sub bitstring after the BinRef). A
+        // `Term` segment is a live SubBits of the encoded term (five words).
+        unsafe {
+            // Speculatively create a BinRef to hold any direct references into the
+            // result_bin; it is linked into the off-heap list only when used.
+            *result_ref = (2 << 6) | BIN_REF;
+            *result_ref.add(1) = binary_header as u64;
+            for segment in segments {
+                let segment = match segment {
+                    IovecSegment::Term { term, len } => {
+                        let from = term.raw_ptr();
+                        debug_assert_eq!(*from & 63, SUB_BITS);
+                        if (len * 8) as u64 != *from.add(3) - *from.add(2) {
+                            // A shrunken copy.
+                            std::ptr::copy_nonoverlapping(from, hp, SUB_BITS_SIZE);
+                            *hp.add(3) = *hp.add(2) + (len * 8) as u64;
+                            let segment = Term::from_ptr(hp, 2);
+                            hp = hp.add(SUB_BITS_SIZE);
+                            segment
+                        } else {
+                            term
+                        }
+                    }
+                    IovecSegment::Own { offset, len } => {
+                        *hp = (4 << 6) | SUB_BITS;
+                        *hp.add(1) = binary_header.wrapping_add(4) as u64 & !3;
+                        *hp.add(2) = ((adjustment + offset) * 8) as u64;
+                        *hp.add(3) = ((adjustment + offset + len) * 8) as u64;
+                        *hp.add(4) = Term::from_ptr(result_ref, 2).bits();
+                        let segment = Term::from_ptr(hp, 2);
+                        hp = hp.add(SUB_BITS_SIZE);
+                        referenced_cbin = true;
+                        segment
+                    }
+                };
+                *hp = segment.bits();
+                *hp.add(1) = result.bits();
+                result = Term::from_ptr(hp, 1);
+                hp = hp.add(2);
+            }
+        }
+        assert!(hp <= hp_end);
+        let words = (hp_end as usize - hp as usize) / 8;
+        if words > 0 {
+            if self.heap.release_needs_filler(hp_end, hp) {
+                store(hp, ((words as u64 - 1) << 6) | POS_BIG);
+            }
+            self.heap.release(hp_end, hp);
+        }
+        if referenced_cbin {
+            // Ownership has been transferred to the result_ref.
+            self.heap
+                .link_bin_ref(result_ref, false, size_words, Some(result_bin));
+        }
+        result
     }
 
     fn install_refc_binary(&mut self, binary: RefcBinary, bit_len: usize) -> Term {
-        let adjustment = binary.as_ptr() as usize & 3;
+        let bytes = binary.as_ptr();
         let size_words = (binary.len() / 8) as u64;
-        self.install_refc_owner(binary.into_reference(), adjustment, size_words, 0, bit_len)
+        self.install_refc_owner(binary.into_reference(), bytes, size_words, 0, bit_len)
     }
 
+    // Port of erts/emulator/beam/erl_bits.c (erts_wrap_refc_bitstring) and erl_bits.h
+    // (erl_sub_bits_init: an unaligned base is rounded down and the start shifted), OTP-29.1.1.
     fn install_refc_owner(
         &mut self,
         binary_owner: arinsal_alloc::raw::OwnedBinaryRef,
-        adjustment: usize,
+        bytes: *const u8,
         size_words: u64,
         start_bit: usize,
         bit_len: usize,
     ) -> Term {
         let binary_header = binary_owner.header_ptr();
+        let adjustment = bytes as usize & 3;
         // erts_term_to_binary_int reserves the BinRef with HAlloc before
         // erts_wrap_refc_bitstring; the heap-fragment path is needed when young space is full.
         let ref_ptr = self.heap.alloc_halloc(8);
@@ -5601,7 +5690,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             *ref_ptr = (2 << 6) | BIN_REF;
             *ref_ptr.add(1) = binary_header as u64;
             *sub_ptr = (4 << 6) | SUB_BITS;
-            *sub_ptr.add(1) = binary_header.wrapping_add(4) as u64 & !3;
+            *sub_ptr.add(1) = bytes as u64 & !3;
             *sub_ptr.add(2) = (adjustment * 8 + start_bit) as u64;
             *sub_ptr.add(3) = (adjustment * 8 + start_bit + bit_len) as u64;
             *sub_ptr.add(4) = Term::from_ptr(ref_ptr, 2).bits();
@@ -5609,6 +5698,50 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         self.heap
             .link_bin_ref(ref_ptr, false, size_words, Some(binary_owner));
         Term::from_ptr(sub_ptr, 2)
+    }
+
+    /// A BinRef that only keeps `owner` alive until the next collection sweeps it, linked
+    /// into the off-heap list with its overhead, followed by `extra_words` reserved words in
+    /// the same allocation (returned). `enif_make_binary` puts the HeapBits copy of a small
+    /// NIF binary there; `fill_iovec_with_slice` attaches its copy buffer with none.
+    // Port of erts/emulator/beam/erl_nif.c (enif_make_binary, fill_iovec_with_slice: the
+    // dummy BinRef on `MSO(env->proc).first` with ERTS_BR_OVERHEAD), OTP-29.1.1.
+    pub fn dummy_bin_ref(
+        &mut self,
+        owner: arinsal_alloc::raw::OwnedBinaryRef,
+        extra_words: usize,
+    ) -> *mut u64 {
+        let size_words = (owner.capacity().expect("live Binary") / 8) as u64;
+        let ref_ptr = self.heap.alloc_halloc(3 + extra_words);
+        // SAFETY: the allocation reserves the three BinRef words.
+        unsafe {
+            *ref_ptr = (2 << 6) | BIN_REF;
+            *ref_ptr.add(1) = owner.header_ptr() as u64;
+        }
+        self.heap
+            .link_bin_ref(ref_ptr, false, size_words, Some(owner));
+        ref_ptr.wrapping_add(3)
+    }
+
+    /// `enif_make_binary` of a NIF binary of at most `ERL_ONHEAP_BINARY_LIMIT` bytes: the
+    /// Binary moves to a dummy BinRef (so `bytes` stays readable until the NIF returns) and
+    /// the term is a HeapBits copy in the same allocation.
+    // Port of erts/emulator/beam/erl_nif.c (enif_make_binary, `bin->size <=
+    // ERL_ONHEAP_BINARY_LIMIT`), OTP-29.1.1.
+    pub fn heap_bits_with_dummy_bin_ref(
+        &mut self,
+        owner: arinsal_alloc::raw::OwnedBinaryRef,
+        bytes: &[u8],
+    ) -> Term {
+        let words = 2 + bytes.len().div_ceil(8);
+        let p = self.dummy_bin_ref(owner, words);
+        // SAFETY: `dummy_bin_ref` reserved `words` words at `p` after the BinRef.
+        unsafe {
+            *p = (((words - 1) as u64) << 6) | HEAP_BITS;
+            *p.add(1) = (bytes.len() * 8) as u64;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(2).cast::<u8>(), bytes.len());
+        }
+        Term::from_ptr(p, 2)
     }
 
     /// Build an on-heap bitstring by copying two byte ranges directly into its payload.
@@ -5825,7 +5958,6 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             self.heap.alloc_halloc(words)
         };
         let absolute = view.start_bit() + start;
-        let adjustment = owner_adjustment(owner);
         // SAFETY: `words` reserves one five-word SUB_BITS; its original term is the
         // existing BinRef, which the source heap keeps live.
         unsafe {
@@ -5839,9 +5971,11 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
                 0
             };
             *p = (4 << 6) | SUB_BITS;
-            *p.add(1) = (binary_data(owner.raw_ptr()) as u64 & !3) | volatile;
-            *p.add(2) = (absolute + adjustment * 8) as u64;
-            *p.add(3) = (absolute + bit_len + adjustment * 8) as u64;
+            // `base` is the source's resolved ERTS_GET_BITSTRING base: already aligned, and
+            // `absolute` already includes the source's alignment adjustment.
+            *p.add(1) = view.bytes().as_ptr() as u64 | volatile;
+            *p.add(2) = absolute as u64;
+            *p.add(3) = (absolute + bit_len) as u64;
             *p.add(4) = owner.bits();
             Ok(Term::from_ptr(p, 2))
         }
@@ -7035,41 +7169,52 @@ impl Term {
                 refc: false,
             })
         } else if header & 63 == SUB_BITS {
-            // SAFETY: SUB_BITS stores start/end and a live original in word four.
-            let (start, end, original) =
-                unsafe { (*p.add(2) as usize, *p.add(3) as usize, Term(*p.add(4))) };
-            let adjustment = owner_adjustment(original) * 8;
+            // SAFETY: SUB_BITS stores base_flags, start/end and a live original in words 1-4.
+            let (base_flags, start, end, original) = unsafe {
+                (
+                    *p.add(1),
+                    *p.add(2) as usize,
+                    *p.add(3) as usize,
+                    Term(*p.add(4)),
+                )
+            };
             let off_heap = original.header().is_some_and(|h| h & 63 == BIN_REF);
-            let mut refc = false;
-            let (base, referenced_size) = if off_heap {
+            let (refc, referenced_size) = if off_heap {
                 // Port of erts/emulator/beam/erl_bif_binary.c:2520-2530, OTP-29.1.1.
                 // SAFETY: original is a retained BinRef and the caller prevents mutation.
                 unsafe {
-                    let bin_ref = original.raw_ptr();
-                    let owner = *bin_ref.add(1);
-                    refc = !crate::bits::bin_ref_val_is_external(owner);
-                    let size = if !refc {
-                        (&*crate::bits::external_val_ptr(owner)).len()
-                    } else {
-                        *(owner as *const u64).add(3) as usize
-                    };
-                    (binary_data(bin_ref), size)
+                    let owner = *original.raw_ptr().add(1);
+                    (true, *(owner as *const u64).add(3) as usize)
                 }
             } else {
                 // SAFETY: a match context may refer directly to live HeapBits data.
+                (false, unsafe {
+                    (*original.raw_ptr().add(1) as usize).div_ceil(8)
+                })
+            };
+            let base = if base_flags & crate::bits::SUB_BITS_VOLATILE == 0 {
+                (base_flags & !3) as *const u8
+            } else {
+                // `ERTS_LIKELY(!erl_sub_bits_was_writable(_sb))`: this arm is the cold one.
+                std::hint::cold_path();
+                // A writable source may move at any point: follow `br->val->orig_bytes`, and
+                // cache it once the Binary is no longer writable.
+                // SAFETY: a volatile SUB_BITS always refers to a live BinRef whose `val` is a
+                // plain Binary header, and the owning process is the only writer of this term.
                 unsafe {
-                    let original_ptr = original.raw_ptr();
-                    (
-                        original_ptr.add(2).cast::<u8>(),
-                        (*original_ptr.add(1) as usize).div_ceil(8),
-                    )
+                    let binary = *original.raw_ptr().add(1) as *const u64;
+                    let base = binary.add(crate::bits::BINARY_HEADER_WORDS).cast::<u8>();
+                    if *binary & crate::bits::BINARY_FLAG_WRITABLE == 0 {
+                        *p.cast_mut().add(1) = base as u64;
+                    }
+                    base
                 }
             };
-            // SAFETY: The original allocation keeps this bit interval live.
-            let bytes = unsafe { std::slice::from_raw_parts(base, (end - adjustment).div_ceil(8)) };
+            // SAFETY: The original allocation keeps this bit interval live from `base`.
+            let bytes = unsafe { std::slice::from_raw_parts(base, end.div_ceil(8)) };
             Some(BinaryRef {
                 bytes,
-                start: start - adjustment,
+                start,
                 bits: end - start,
                 referenced_size,
                 off_heap,

@@ -2,12 +2,11 @@
 //!
 //! Port of erts/emulator/beam/erl_db_util.c:2172 (db_prog_match), OTP-29.1.1.
 
-use super::dmc::{self, Fast, GuardBif};
-use super::{MatchContext, MatchProgram, bool_term, boolean, builtin, float_bits, is_float_term};
+use super::dmc::{self, GuardBif};
+use super::{MatchContext, bool_term, float_bits, is_float_term};
 use super::{cons, tuple_view};
 use crate::EtsError;
-use arinsal_term::{Term, TermBuilder, TermKind, VecHeap, cmp, exact_eq};
-use std::cmp::Ordering;
+use arinsal_term::{Term, TermBuilder, TermKind, VecHeap, exact_eq};
 
 /// The match pseudo process: heap, evaluation stack and variable table, reused per thread.
 pub(super) struct PamState {
@@ -39,6 +38,14 @@ impl PamState {
             self.variables.resize(num_bindings, Term::NIL);
         }
     }
+
+    // Port of erts/emulator/beam/erl_db_util.c (cleanup_match_pseudo_process), OTP-29.1.1.
+    #[inline(always)]
+    pub(super) fn cleanup_match_pseudo_process(&mut self) {
+        if self.heap.used_words() != 0 {
+            self.heap.reset(128);
+        }
+    }
 }
 
 /// `am_EXIT`, the result of a failed guard BIF under `catch`. `EXIT_2` is the atom `EXIT`;
@@ -47,178 +54,23 @@ const fn exit_atom() -> Term {
     Term::atom(arinsal_term::atoms::EXIT_2)
 }
 
-fn small_pair(a: Term, b: Term) -> Option<(i64, i64)> {
-    Some((a.as_small()?, b.as_small()?))
-}
-
-/// Run a guard BIF found in the program's `Call0..3` instruction.
-// Port of erts/emulator/beam/erl_db_util.c (db_prog_match matchCall0..matchCall3), OTP-29.1.1:
-// the compiler-selected BIF entry is invoked directly.
+// Port of erts/emulator/beam/erl_db_util.c (db_prog_match matchCall0, matchCall1),
+// OTP-29.1.1. Process-dependent BIFs take their values from the caller's match context.
 fn call_bif<C: MatchContext>(
     bif: &GuardBif,
     args: &[Term],
     heap: &mut VecHeap,
     context: &C,
-) -> Result<Term, EtsError> {
-    if let Some(fast_fn) = bif.fast_fn
-        && let Some(value) = fast_fn(args)
-    {
-        return Ok(value);
-    }
+) -> Term {
     match (bif.name, bif.arity) {
-        ("node", 0) => {
-            return context
-                .node_name()
-                .ok_or(EtsError::Unsupported("node context"));
-        }
-        ("node", 1) => return context.node_of(args[0]).ok_or(EtsError::BadArg),
-        ("get_tcw", 0) => {
-            return context
-                .trace_control_word()
-                .ok_or(EtsError::Unsupported("trace control word"));
-        }
-        ("set_tcw", 1) => return context.trace_operation("set_tcw", args),
-        _ => {}
+        ("node", 0) => context.node_name().unwrap_or(Term::NON_VALUE),
+        ("node", 1) => context.node_of(args[0]).unwrap_or(Term::NON_VALUE),
+        ("get_tcw", 0) => context.trace_control_word().unwrap_or(Term::NON_VALUE),
+        ("set_tcw", 1) => context
+            .trace_operation("set_tcw", args)
+            .unwrap_or(Term::NON_VALUE),
+        _ => (bif.function)(args, heap),
     }
-    builtin(bif.name, args, heap)
-}
-
-/// A guard operation selected while compiling its DMC call instruction.
-pub(super) type FastBifFn = fn(&[Term]) -> Option<Term>;
-
-/// Port of erts/emulator/beam/erl_db_util.c (`matchCall0..matchCall3`), OTP-29.1.1: DMC
-/// instructions carry the selected BIF entry, so dispatch does not inspect its name per object.
-pub(super) const fn fast_fn_for(fast: Fast) -> Option<FastBifFn> {
-    match fast {
-        Fast::Eq => Some(fast_eq),
-        Fast::Ne => Some(fast_ne),
-        Fast::ExactEq => Some(fast_exact_eq),
-        Fast::ExactNe => Some(fast_exact_ne),
-        Fast::Gt => Some(fast_gt),
-        Fast::Ge => Some(fast_ge),
-        Fast::Lt => Some(fast_lt),
-        Fast::Le => Some(fast_le),
-        Fast::Add => Some(fast_add),
-        Fast::Sub => Some(fast_sub),
-        Fast::Mul => Some(fast_mul),
-        Fast::Div => Some(fast_div),
-        Fast::Rem => Some(fast_rem),
-        Fast::Band => Some(fast_band),
-        Fast::Bor => Some(fast_bor),
-        Fast::Bxor => Some(fast_bxor),
-        Fast::IsAtom => Some(fast_is_atom),
-        Fast::IsInteger => Some(fast_is_integer),
-        Fast::IsTuple => Some(fast_is_tuple),
-        Fast::IsList => Some(fast_is_list),
-        Fast::IsNumber => Some(fast_is_number),
-        Fast::Not => Some(fast_not),
-        Fast::Element => Some(fast_element),
-        Fast::TupleSize => Some(fast_tuple_size),
-        Fast::None => None,
-    }
-}
-
-#[inline(always)]
-fn fast_compare(args: &[Term], predicate: impl FnOnce(Ordering) -> bool) -> Option<Term> {
-    let order = match small_pair(args[0], args[1]) {
-        Some((a, b)) => a.cmp(&b),
-        None => cmp(args[0], args[1]),
-    };
-    Some(bool_term(predicate(order)))
-}
-
-macro_rules! fast_compare {
-    ($name:ident, $predicate:expr) => {
-        fn $name(args: &[Term]) -> Option<Term> {
-            fast_compare(args, $predicate)
-        }
-    };
-}
-
-fast_compare!(fast_eq, |order| order == Ordering::Equal);
-fast_compare!(fast_ne, |order| order != Ordering::Equal);
-fast_compare!(fast_gt, |order| order == Ordering::Greater);
-fast_compare!(fast_ge, |order| order != Ordering::Less);
-fast_compare!(fast_lt, |order| order == Ordering::Less);
-fast_compare!(fast_le, |order| order != Ordering::Greater);
-
-fn fast_exact_eq(args: &[Term]) -> Option<Term> {
-    Some(bool_term(exact_eq(args[0], args[1])))
-}
-
-fn fast_exact_ne(args: &[Term]) -> Option<Term> {
-    Some(bool_term(!exact_eq(args[0], args[1])))
-}
-
-#[inline(always)]
-fn fast_arith(args: &[Term], f: impl FnOnce(i64, i64) -> Option<i64>) -> Option<Term> {
-    small_pair(args[0], args[1])
-        .and_then(|(a, b)| f(a, b))
-        .and_then(Term::small)
-}
-
-macro_rules! fast_arith {
-    ($name:ident, $operation:path) => {
-        fn $name(args: &[Term]) -> Option<Term> {
-            fast_arith(args, $operation)
-        }
-    };
-}
-
-fast_arith!(fast_add, i64::checked_add);
-fast_arith!(fast_sub, i64::checked_sub);
-fast_arith!(fast_mul, i64::checked_mul);
-fast_arith!(fast_div, i64::checked_div);
-fast_arith!(fast_rem, i64::checked_rem);
-
-fn fast_band(args: &[Term]) -> Option<Term> {
-    fast_arith(args, |a, b| Some(a & b))
-}
-
-fn fast_bor(args: &[Term]) -> Option<Term> {
-    fast_arith(args, |a, b| Some(a | b))
-}
-
-fn fast_bxor(args: &[Term]) -> Option<Term> {
-    fast_arith(args, |a, b| Some(a ^ b))
-}
-
-fn fast_is_atom(args: &[Term]) -> Option<Term> {
-    Some(bool_term(args[0].classify() == TermKind::Atom))
-}
-
-fn fast_is_integer(args: &[Term]) -> Option<Term> {
-    args[0].as_small().map(|_| bool_term(true))
-}
-
-fn fast_is_tuple(args: &[Term]) -> Option<Term> {
-    Some(bool_term(args[0].classify() == TermKind::Tuple))
-}
-
-fn fast_is_list(args: &[Term]) -> Option<Term> {
-    Some(bool_term(matches!(
-        args[0].classify(),
-        TermKind::List | TermKind::Nil
-    )))
-}
-
-fn fast_is_number(args: &[Term]) -> Option<Term> {
-    Some(bool_term(args[0].classify() == TermKind::Number))
-}
-
-fn fast_not(args: &[Term]) -> Option<Term> {
-    boolean(args[0]).map(|value| bool_term(!value))
-}
-
-fn fast_element(args: &[Term]) -> Option<Term> {
-    args[0].as_small().and_then(|index| {
-        let index = usize::try_from(index.checked_sub(1)?).ok()?;
-        tuple_view(args[1])?.get(index)
-    })
-}
-
-fn fast_tuple_size(args: &[Term]) -> Option<Term> {
-    tuple_view(args[0]).and_then(|view| Term::small(view.len() as i64))
 }
 
 /// `dpm_array_to_list`.
@@ -239,13 +91,12 @@ pub(super) struct Outcome {
 /// programs. Returns `None` when no clause matched (`THE_NON_VALUE`). Results live in
 /// `state.heap`.
 pub(super) fn db_prog_match<C: MatchContext>(
-    prog: &MatchProgram,
+    program: *const u64,
     state: &mut PamState,
     term: Term,
     array: &[Term],
     context: &C,
 ) -> Result<Option<Outcome>, EtsError> {
-    let program = prog.text.as_ptr();
     let arity = array.len();
     let PamState {
         heap,
@@ -307,6 +158,19 @@ pub(super) fn db_prog_match<C: MatchContext>(
                 () => {{
                     esp = esp.wrapping_sub(1);
                     super::raw::term_at(esp)
+                }};
+            }
+            macro_rules! bif_result {
+                ($call:expr) => {{
+                    let result = $call;
+                    if result.is_non_value() {
+                        if !do_catch {
+                            fail!();
+                        }
+                        fail_term
+                    } else {
+                        result
+                    }
                 }};
             }
             match op {
@@ -516,49 +380,34 @@ pub(super) fn db_prog_match<C: MatchContext>(
                     );
                 }
                 dmc::MATCH_CALL0 => {
-                    match call_bif(super::raw::guard_bif(operand!()), &[], heap, context) {
-                        Ok(value) => push_esp!(value),
-                        Err(_) if do_catch => push_esp!(fail_term),
-                        Err(_) => fail!(),
-                    }
+                    let bif = super::raw::guard_bif(operand!());
+                    let value = bif_result!(call_bif(bif, &[], heap, context));
+                    push_esp!(value);
                 }
                 dmc::MATCH_CALL1 => {
                     let bif = super::raw::guard_bif(operand!());
                     let a = *top_esp!();
-                    match call_bif(bif, &[a], heap, context) {
-                        Ok(value) => *top_esp!() = value,
-                        Err(_) if do_catch => *top_esp!() = fail_term,
-                        Err(_) => fail!(),
-                    }
+                    let value = bif_result!(call_bif(bif, &[a], heap, context));
+                    *top_esp!() = value;
                 }
                 dmc::MATCH_CALL2 => {
-                    let bif = super::raw::guard_bif(operand!());
+                    let bif = super::raw::guard_entry(operand!());
                     let args = [
-                        super::raw::term_at(esp.wrapping_sub(1)),
-                        super::raw::term_at(esp.wrapping_sub(2)),
+                        super::raw::bif_arg_at(esp.wrapping_sub(1)),
+                        super::raw::bif_arg_at(esp.wrapping_sub(2)),
                     ];
-                    let result = call_bif(bif, &args, heap, context);
-                    let value = match result {
-                        Ok(value) => value,
-                        Err(_) if do_catch => fail_term,
-                        Err(_) => fail!(),
-                    };
+                    let value = bif_result!(bif(&args, heap));
                     esp = esp.wrapping_sub(1);
                     super::raw::write_term(esp.wrapping_sub(1), value);
                 }
                 dmc::MATCH_CALL3 => {
-                    let bif = super::raw::guard_bif(operand!());
+                    let bif = super::raw::guard_entry(operand!());
                     let args = [
-                        super::raw::term_at(esp.wrapping_sub(1)),
-                        super::raw::term_at(esp.wrapping_sub(2)),
-                        super::raw::term_at(esp.wrapping_sub(3)),
+                        super::raw::bif_arg_at(esp.wrapping_sub(1)),
+                        super::raw::bif_arg_at(esp.wrapping_sub(2)),
+                        super::raw::bif_arg_at(esp.wrapping_sub(3)),
                     ];
-                    let result = call_bif(bif, &args, heap, context);
-                    let value = match result {
-                        Ok(value) => value,
-                        Err(_) if do_catch => fail_term,
-                        Err(_) => fail!(),
-                    };
+                    let value = bif_result!(bif(&args, heap));
                     esp = esp.wrapping_sub(2);
                     super::raw::write_term(esp.wrapping_sub(1), value);
                 }

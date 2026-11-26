@@ -1,3 +1,4 @@
+use arinsal_drv as _;
 use arinsal_ets::{Protection, Registry, Table, TableOptions, TableType, WriteConcurrency};
 use arinsal_term::{Term, TermBuilder, VecHeap, global_atoms};
 use arinsal_term_test_symbols as _;
@@ -80,6 +81,7 @@ fn stats(values: &mut [f64; SAMPLES]) -> (f64, f64, f64) {
 }
 
 fn main() {
+    let _registration = arinsal_difftest::register_ets_test_thread();
     for size in [1_000, 100_000] {
         for (name, concurrency) in [
             ("plain", WriteConcurrency::Disabled),

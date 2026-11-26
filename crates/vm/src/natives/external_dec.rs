@@ -12,8 +12,8 @@ use super::external_dec_term::{
     B2tDecodeContext, DecCtx, DecFlags, dec_term, map_term_build_error,
 };
 use arinsal_term::{
-    BinaryOwner, BinaryRef, HeapFactory, OwnedBinaryRef, ProcessHeap, Term, TermBuilder, TermError,
-    binary_owner, global_atoms,
+    BinaryRef, BinarySpan, HeapFactory, ProcessHeap, Term, TermBuilder, TermError, binary_span,
+    global_atoms,
 };
 use flate2::{Decompress, FlushDecompress, Status};
 use smallvec::SmallVec;
@@ -107,14 +107,9 @@ enum DecodeInput<'a> {
     Borrowed {
         bytes: &'a [u8],
         term: Term,
-        offset: usize,
-        len: usize,
     },
-    Refc {
-        owner: OwnedBinaryRef,
-        offset: usize,
-        len: usize,
-    },
+    /// The bytes of a refc or resource binary, kept alive by their `Binary*` across traps.
+    Refc(BinarySpan),
 }
 
 fn decode_binary_view(args: &[Term]) -> Result<(Term, BinaryRef<'_>), TermError> {
@@ -128,9 +123,7 @@ impl DecodeInput<'_> {
         match self {
             Self::Inline(bytes) => bytes,
             Self::Borrowed { bytes, .. } => bytes,
-            Self::Refc { owner, offset, len } => owner
-                .payload(*offset, *len)
-                .expect("retained ETF bytes remain within the Binary allocation"),
+            Self::Refc(span) => span.bytes(),
         }
     }
 }
@@ -149,8 +142,6 @@ fn decode_input(args: &[Term]) -> Result<DecodeInput<'_>, TermError> {
         Ok(DecodeInput::Borrowed {
             bytes: &view.bytes()[offset..offset + len],
             term,
-            offset,
-            len,
         })
     } else {
         Ok(DecodeInput::Inline(
@@ -314,20 +305,13 @@ impl<'a> B2tContext<'a> {
         } = self;
         let input = match input {
             DecodeInput::Inline(bytes) => DecodeInput::Inline(bytes),
-            DecodeInput::Refc { owner, offset, len } => DecodeInput::Refc { owner, offset, len },
+            DecodeInput::Refc(span) => DecodeInput::Refc(span),
             // A heap binary lives in the process heap, which a trap leaves: the context keeps
             // its own bytes (the trapped export holds no pointer into the heap).
-            DecodeInput::Borrowed {
-                bytes,
-                term,
-                offset,
-                len,
-            } => match binary_owner(term) {
-                // `new` excluded active writable handles. The process can still expose an
-                // immutable bitstring backed by a writable owner; pin it like the BIF argument
-                // root held by erts across a trap.
-                Some(BinaryOwner::Binary(owner)) => DecodeInput::Refc { owner, offset, len },
-                _ => DecodeInput::Inline(Box::from(bytes)),
+            // The BIF argument root erts keeps across a trap: the Binary behind the bytes.
+            DecodeInput::Borrowed { bytes, term } => match binary_span(term) {
+                Some(span) => DecodeInput::Refc(span),
+                None => DecodeInput::Inline(Box::from(bytes)),
             },
         };
         Ok(B2tContext {
@@ -505,6 +489,7 @@ impl<'a> B2tContext<'a> {
             internal_nc: self.internal_nc,
             this_node: self.local_node.unwrap_or((arinsal_term::atoms::NONAME, 0)),
             attab: None,
+            binp: None,
         };
         let ep = self.dc.ep;
         let result = dec_term(

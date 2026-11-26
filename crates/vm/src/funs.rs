@@ -3,19 +3,9 @@
 #[cfg(target_arch = "aarch64")]
 use crate::Process;
 use crate::{EvalResult, Vm, VmError};
-use arinsal_loader::Module;
 use arinsal_term::Term;
 #[cfg(target_arch = "aarch64")]
 use arinsal_term::{TermBuilder, TermKind, global_atoms};
-use std::sync::Arc;
-
-pub(super) fn set_module_uniq(module: &mut Module, uniq: [u8; 16]) {
-    for slot in &mut module.funs {
-        if let Some(entry) = Arc::get_mut(&mut slot.entry) {
-            entry.uniq = uniq;
-        }
-    }
-}
 
 /// Build the Erlang exception reason before the exception handler formats it.
 #[cfg(target_arch = "aarch64")]

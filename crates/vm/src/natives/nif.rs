@@ -39,7 +39,7 @@ const TRACER_FUNCTIONS: &[(&str, u8)] = &[
     ("enabled_ports", 3),
 ];
 
-type TracerCallbacks = HashMap<(String, u8), NativeFn>;
+type TracerCallbacks = HashMap<(String, u8), NifBinding>;
 type TracerNifCache = HashMap<String, TracerCallbacks>;
 
 static TRACER_CALLBACKS: OnceLock<Mutex<TracerNifCache>> = OnceLock::new();
@@ -58,7 +58,7 @@ pub(crate) fn invalidate_tracer_callbacks() {
         .clear();
 }
 
-fn tracer_callback(module_name: &str, function: &str, arity: u8) -> Option<NativeFn> {
+fn tracer_callback(module_name: &str, function: &str, arity: u8) -> Option<NifBinding> {
     let code = crate::code_ix::global().active_tables();
     let key = module_name.to_owned();
     {
@@ -76,26 +76,27 @@ fn tracer_callback(module_name: &str, function: &str, arity: u8) -> Option<Nativ
     let mut callbacks = HashMap::new();
     let current = code.loaded.get(module_name).copied();
     if let Some(lib) = current.and_then(instance_nif) {
-        for (index, function) in lib.library.functions().into_iter().enumerate() {
-            let (name, arity, _, _) = function;
+        let module = crate::atom_cache::put(lib.library.module_name());
+        for (name, arity, fptr, flags) in lib.library.functions() {
             if !TRACER_FUNCTIONS
                 .iter()
                 .any(|&(wanted, wanted_arity)| name == wanted && arity == u32::from(wanted_arity))
             {
                 continue;
             }
-            let Ok(index) = u32::try_from(index) else {
-                continue;
-            };
             let Ok(arity) = u8::try_from(arity) else {
                 continue;
             };
             callbacks.insert(
-                (name, arity),
-                NativeFn::Nif(NifBinding {
+                (name.clone(), arity),
+                NifBinding {
                     lib: Arc::clone(&lib),
-                    index,
-                }),
+                    module,
+                    function: crate::atom_cache::put(&name),
+                    arity: u32::from(arity),
+                    fptr,
+                    flags,
+                },
             );
         }
     }
@@ -219,34 +220,18 @@ pub(crate) struct ErtsNifFinish {
     beam_stubv: Vec<Box<ErtsNifBeamStub>>,
 }
 
-/// The `call_nif` operands patched into the code of one NIF function.
-// Port of erts/emulator/beam/erl_nif.c:4903-4940 (stub->code.call_nif), OTP-29.1.1:
-// `call_nif[1]` is the function called on a normal scheduler, `call_nif[2]` the library and
-// `call_nif[3]` the dirty function. For a dirty NIF `call_nif[1]` is
-// static_schedule_dirty_{io,cpu}_nif (erl_nif.c:3437-3483), which `flags` selects here.
+/// A tracer callback's direct `ErlNifFunc` and its module lifetime.
+// Port of erts/emulator/beam/erl_trace.c:3017-3060 (load_tracer_nif) and erl_nif.c:3437-3483
+// (static_schedule_dirty_nif), OTP-29.1.1: the callback retains its function pointer and dirty
+// metadata; the code containing the callback retains the loaded NIF module.
 #[derive(Clone)]
 pub(crate) struct NifBinding {
     lib: Arc<ModuleNif>,
-    /// The `ErlNifFunc` of the library entry.
-    index: u32,
-}
-
-/// What a `NativeBody` instruction runs: a Rust body or a NIF of a loaded library.
-#[derive(Clone)]
-pub(crate) enum NativeFn {
-    /// A function of a library loaded by `load_nif`.
-    Nif(NifBinding),
-}
-
-/// Invoke a native body with the arguments of the function it replaces.
-pub(crate) fn call_native(
-    heap: &mut arinsal_term::ProcessHeap,
-    native: &NativeFn,
-    args: &[Term],
-) -> Option<Term> {
-    match native {
-        NativeFn::Nif(binding) => binding.call(heap, args),
-    }
+    module: Term,
+    function: Term,
+    arity: u32,
+    fptr: arinsal_nif::NifFn,
+    flags: u32,
 }
 
 impl NifBinding {
@@ -269,20 +254,11 @@ impl NifBinding {
                     .unwrap_or_else(|poison| poison.into_inner()),
             );
         }
-        let index = self.index as usize;
-        let function = lib.function(index)?;
-        if args.len() != function.arity as usize {
+        if args.len() != self.arity as usize {
             return None;
         }
-        let pid = crate::natives::raw::process_from_heap(heap)
-            .and_then(|process| process.self_pid())
-            .and_then(Pid::to_term);
-        // Port of erts/emulator/beam/emu/bif_instrs.tab:480-543 (call_nif: `fp = $Func`) and
-        // erl_nif.c:3437-3471 (static_schedule_dirty_nif), OTP-29.1.1: a dirty NIF's Func is
-        // static_schedule_dirty_* on a normal scheduler. The interpreter has no `call_nif`
-        // words to read `ep->func` from, so this is that wrapper: set the dirty psflg and
-        // `schedule(direct_fp)` with the NIF as `direct_fp`. A tracer callback (no scheduler)
-        // is called directly, as erts_nif_call_function does.
+        // Port of erts/emulator/beam/erl_nif.c:3437-3483 (static_schedule_dirty_nif), OTP-29.1.1:
+        // a dirty callback schedules its `ErlNifFunc` pointer with the corresponding flag.
         let value = match crate::natives::raw::process_from_heap(heap) {
             Some(process) if process.runtime.is_some() => {
                 let mut reg = args.to_vec();
@@ -294,33 +270,34 @@ impl NifBinding {
                     dirty: None,
                 };
                 with_current_nif(current, || {
-                    if function.flags != 0 && !arinsal_sched::current_scheduler_type().is_dirty() {
-                        let flag = if function.flags == arinsal_nif::ERL_NIF_DIRTY_JOB_IO_BOUND {
+                    if self.flags != 0 && !arinsal_sched::current_scheduler_type().is_dirty() {
+                        let flag = if self.flags == arinsal_nif::ERL_NIF_DIRTY_JOB_IO_BOUND {
                             arinsal_sched::psflg::DIRTY_IO_PROC
                         } else {
                             arinsal_sched::psflg::DIRTY_CPU_PROC
                         };
-                        let module = crate::atom_cache::put(lib.library.module_name());
-                        let func = crate::atom_cache::put(&function.name);
                         schedule(
-                            function.fptr as usize,
+                            self.fptr as usize,
                             0,
-                            Some(module),
-                            func,
+                            Some(self.module),
+                            self.function,
                             (reg.as_ptr(), reg.len()),
                             Some(flag),
                         )
                     } else {
                         lib.library.call(
                             &mut process.heap,
-                            (function.fptr, current.reg, args.len()),
-                            pid,
-                            false,
+                            (self.fptr, current.reg, args.len()),
+                            self.flags != 0,
                         )
                     }
                 })
             }
-            _ => function.call_with_pid(heap, args, pid),
+            _ => lib.library.call(
+                heap,
+                (self.fptr, args.as_ptr(), args.len()),
+                self.flags != 0,
+            ),
         };
         nif_outcome(heap, value)
     }
@@ -402,7 +379,6 @@ pub(crate) fn beam_jit_call_nif(
         return Term::NON_VALUE;
     };
     let lib = crate::natives::raw::nif_mod(nif_mod);
-    let pid = c_p.self_pid().and_then(Pid::to_term);
     let current = CurrentNif {
         c_p: std::ptr::from_mut(c_p),
         reg: reg.as_mut_ptr(),
@@ -413,7 +389,7 @@ pub(crate) fn beam_jit_call_nif(
     // `(*fp)(&env, arity, reg)`: the arguments are the register array itself.
     with_current_nif(current, || {
         lib.library
-            .call(&mut c_p.heap, (fptr, current.reg, arity), pid, false)
+            .call(&mut c_p.heap, (fptr, current.reg, arity), false)
     })
 }
 
@@ -1178,7 +1154,6 @@ impl DirtyNifJob {
         shadow.heap.abi.ftrace = crate::native_hooks::raw(Term::NIL);
         let process = crate::erl_nfunc_sched::shadow_next(shadow)
             .expect("a dirty NIF shadow links to its process");
-        let pid = shadow.self_pid().and_then(Pid::to_term);
         let current = CurrentNif {
             c_p: std::ptr::null_mut(),
             reg: reg.as_mut_ptr(),
@@ -1190,12 +1165,9 @@ impl DirtyNifJob {
             }),
         };
         let result = with_current_nif(current, || {
-            self.lib.library.call(
-                &mut shadow.heap,
-                (fptr, reg.as_ptr(), self.arity),
-                pid,
-                true,
-            )
+            self.lib
+                .library
+                .call(&mut shadow.heap, (fptr, reg.as_ptr(), self.arity), true)
         });
         if !result.is_non_value() {
             DirtyNifResult::Value(result)
@@ -1305,9 +1277,7 @@ pub(crate) fn invoke_tracer(
     let native = specialized
         .and_then(|specialized| tracer_callback(module, specialized, arity))
         .or_else(|| tracer_callback(module, function, arity))?;
-    erts_nif_call_function(process, |process| {
-        call_native(&mut process.heap, &native, args)
-    })
+    erts_nif_call_function(process, |process| native.call(&mut process.heap, args))
 }
 
 pub(crate) fn has_tracer_nifs(module_name: &str) -> bool {
@@ -1330,12 +1300,6 @@ fn patch_native(module: &arinsal_loader::Module, entry: usize, index: u32) -> Re
     };
     module.set_nif_body(ordinal, index);
     Ok(())
-}
-
-fn push_native(function: NativeFn) -> Result<u32, VmError> {
-    crate::code_ix::global()
-        .push_native_fn(function)
-        .ok_or_else(|| VmError::Unsupported("native table".into()))
 }
 
 fn nif_open_error(
@@ -1446,8 +1410,8 @@ fn validate_image(
 // Port of erts/emulator/beam/erl_nif.c:4840-4942 (the ErtsNifBeamStub of every function, built
 // by beamasm_emit_call_nif and hashed in erts_nif_call_tab) and 4993-5011 (`this_mi->nif =
 // lib`, patch_call_nif_early under erts_nif_call_tab_lock, then the code barrier to
-// load_nif_1st_finisher), OTP-29.1.1. Functions without native code run in the interpreter,
-// whose entries get the library's `NifBinding` under the same lock.
+// load_nif_1st_finisher), OTP-29.1.1. Functions without native code retain their ErlNifFunc
+// ordinal in the loader's function metadata.
 fn install_stubs(
     module_id: usize,
     library: arinsal_nif::NifLibrary,
@@ -1517,12 +1481,10 @@ fn finish_stubs(
         match code_info {
             Some(ci) => beam_stubv.push(beam_stub(ci, lib, function)?),
             None => {
-                let binding = NativeFn::Nif(NifBinding {
-                    lib: Arc::clone(lib),
-                    index: u32::try_from(index)
-                        .map_err(|_| VmError::Unsupported("nif index".into()))?,
-                });
-                interpreted.push((entry, push_native(binding)?));
+                interpreted.push((
+                    entry,
+                    u32::try_from(index).map_err(|_| VmError::Unsupported("nif index".into()))?,
+                ));
             }
         }
     }

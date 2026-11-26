@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 // ---- vm_funs ----
 mod funs;
-pub use funs::{FunSlot, beamfile_chunk, module_uniq};
+pub use funs::{beamfile_chunk, module_uniq};
 
 fn is_line_debug_instruction(file: &BeamFile, instruction: &BeamInstr) -> bool {
     instruction.op == Opcode::DebugLine
@@ -103,9 +103,6 @@ pub struct Module {
     pub debug_line_items: Vec<(u32, u32)>,
     /// Synthetic `error_handler:breakpoint/3` import used by debug breakpoints.
     pub debug_breakpoint_import: u32,
-    // ---- vm_funs ----
-    /// Local lambda entries retained by closures.
-    pub funs: Vec<FunSlot>,
     _literals: LiteralArea,
     /// Module literals by BEAM literal index, in this module's literal area. Native code
     /// of the module refers to these same terms, like erts' single literal area per module.
@@ -145,7 +142,6 @@ impl Clone for Module {
             debug_line_points: self.debug_line_points.clone(),
             debug_line_items: self.debug_line_items.clone(),
             debug_breakpoint_import: self.debug_breakpoint_import,
-            funs: self.funs.iter().map(FunSlot::clone).collect(),
             _literals: self._literals.clone(),
             literal_terms: Arc::clone(&self.literal_terms),
         }
@@ -172,6 +168,14 @@ impl LiteralArea {
     /// Removes the literal heap from the module; `None` when it was already released.
     pub fn take(&self) -> Option<Arc<VecHeap>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Transfers the loader's literal heap to the code header when emission finishes.
+    // Port of erts/emulator/beam/jit/asm_load.c (beam_load_finish_emit), OTP-29.1.1.
+    pub fn install(&self, heap: Arc<VecHeap>) {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(slot.is_none(), "the loader still owns the literal heap");
+        *slot = Some(heap);
     }
 }
 
@@ -675,7 +679,6 @@ pub fn load_native(file: &BeamFile) -> Result<Module, LoadError> {
     let atom_ids = file_atoms(file)?;
     let name_atom = Atom(atom_ids[0]);
     let (mut literals, literal_terms) = decode_literals(file)?;
-    let funs = funs::load_funs(file)?;
     let mut imports = build_imports(file)?;
     let debug_breakpoint_import = push_breakpoint_import(&mut imports)?;
     // The file names of the line table, as the terms stack traces carry.
@@ -724,7 +727,6 @@ pub fn load_native(file: &BeamFile) -> Result<Module, LoadError> {
         debug_line_points: Vec::new(),
         debug_line_items: Vec::new(),
         debug_breakpoint_import,
-        funs,
         _literals: LiteralArea::new(literals),
         literal_terms: Arc::new(literal_terms),
     })
@@ -770,10 +772,15 @@ impl Module {
             }
             labels.insert(function.entry_label, start + 1);
         }
-        for (slot, lambda) in self.funs.iter_mut().zip(&file.lambdas) {
-            slot.target = *labels
-                .get(&lambda.label)
-                .ok_or(LoadError::Index("label", lambda.label))?;
+        for lambda in &file.lambdas {
+            if !labels.contains_key(&lambda.label) {
+                return Err(LoadError::Index("label", lambda.label));
+            }
+            let arity = lambda
+                .arity
+                .checked_sub(lambda.num_free)
+                .ok_or(LoadError::Limit)?;
+            u8::try_from(arity).map_err(|_| LoadError::Limit)?;
         }
         let exports = build_exports(file, &labels)?;
         self.export_atoms = exports

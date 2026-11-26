@@ -28,7 +28,8 @@ run(5) ->
     Get1 = erlang:port_get_data(P),
     SetI = erlang:port_set_data(P, hi),
     GetI = erlang:port_get_data(P),
-    Ctrl = erts_internal:port_control(P, 1, <<>>),
+    %% A reference when `true`'s end of file already queued a port task.
+    Ctrl = port_reply(erts_internal:port_control(P, 1, <<>>)),
     CtrlE = err(fun() -> erlang:port_control(P, 1, <<>>) end),
     Bad = err(fun() -> erlang:port_get_data(self()) end),
     port_close(P),
@@ -147,6 +148,11 @@ member_self(Iter) ->
         {Pid, _} when Pid =:= self() -> true;
         {_, Next} -> member_self(Next)
     end.
+%% erlang.erl port_control/3: `erts_internal:port_control/3` answers at once, or returns
+%% a reference and sends `{Ref, Reply}` when the port was busy.
+port_reply(Ref) when is_reference(Ref) -> receive {Ref, Reply} -> Reply end;
+port_reply(Reply) -> Reply.
+
 err(F) ->
     try F() of
         Value -> {ok, Value}

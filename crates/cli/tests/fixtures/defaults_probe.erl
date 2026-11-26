@@ -6,6 +6,10 @@ value(Fun) ->
 
 print(Key, Value) -> io:format("~p=~w~n", [Key, Value]).
 
+print_env(App, Key) ->
+    %% Boot can intern atom keys in nested maps in a different order.
+    io:format("~p=~kw~n", [Key, lists:sort(application:get_all_env(App))]).
+
 dirty_target_after_normal_change(New, OldNormal) ->
     DirtyBefore = erlang:system_info(dirty_cpu_schedulers_online),
     DirtyTotal = erlang:system_info(dirty_cpu_schedulers),
@@ -47,8 +51,8 @@ run() ->
     print(plain_arguments, init:get_plain_arguments()),
     print(code_mode, code:get_mode()),
     print(code_path, code:get_path()),
-    print(kernel_env, lists:sort(application:get_all_env(kernel))),
-    print(stdlib_env, lists:sort(application:get_all_env(stdlib))),
+    print_env(kernel, kernel_env),
+    print_env(stdlib, stdlib_env),
     Parent = self(),
     Pid = spawn(fun() -> Parent ! {ready, self()}, receive stop -> ok end end),
     receive {ready, Pid} -> ok end,

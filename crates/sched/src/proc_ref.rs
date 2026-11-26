@@ -32,7 +32,7 @@ struct ProcessBlock<T: Task> {
 /// A counted reference to a process (erts `Process *` with a reference taken by
 /// erts_proc_inc_refc).
 #[repr(transparent)]
-pub(crate) struct ProcRef<T: Task> {
+pub struct ProcRef<T: Task> {
     block: NonNull<ProcessBlock<T>>,
 }
 

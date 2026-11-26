@@ -1,7 +1,7 @@
 #[path = "../src/test_support.rs"]
 mod test_support;
 
-use arinsal_term::{BinaryOwner, ExternalBinary, MagicBin};
+use arinsal_term::MagicBin;
 use arinsal_term::{
     ExportEntry, FunEntry, HeapAlloc, Node, ProcessHeap, S_REDZONE, S_RESERVED, Term, TermBuilder,
     VecHeap, binary_owner, copy_term, exact_eq, global_atoms, make_hash2, size_object, to_owned,
@@ -278,31 +278,34 @@ struct ExternalPayload {
     bytes: Box<[u8]>,
     _counter: DropCounter,
 }
-fn external_payload_data_bytes<'a>(
-    payload: &'a ExternalPayload,
-    _: &'a arinsal_term::MagicRef,
-) -> Option<&'a [u8]> {
-    Some(&payload.bytes)
-}
-arinsal_term::magic_payload!(
-    ExternalPayload => destroy_external_payload,
-    data = external_payload_data_bytes
-);
+arinsal_term::magic_payload!(ExternalPayload => destroy_external_payload);
+// Port of erts/emulator/beam/erl_nif.c (enif_make_resource_binary) and erl_bits.c
+// (erts_wrap_refc_bitstring), OTP-29.1.1: the BinRef names the magic Binary itself, whose
+// count keeps the resource's bytes alive through a copy and a collection.
 #[test]
-fn external_binary_keeps_resource_through_copy_and_gc() {
+fn resource_binary_keeps_magic_binary_through_copy_and_gc() {
     arinsal_term::init_global_literals();
     let count = Arc::new(AtomicUsize::new(0));
     let owner = MagicBin::new(ExternalPayload {
         bytes: vec![1, 2, 3].into_boxed_slice(),
         _counter: DropCounter(count.clone()),
     });
-    let bytes = &owner.downcast_ref::<ExternalPayload>().unwrap().bytes;
-    let external =
-        ExternalBinary::new::<ExternalPayload>(bytes.as_ptr(), bytes.len(), owner.clone()).unwrap();
+    let bytes = owner
+        .downcast_ref::<ExternalPayload>()
+        .unwrap()
+        .bytes
+        .as_ptr();
     let mut source = VecHeap::new();
-    let term = TermBuilder::new(&mut source)
-        .external_binary(external)
-        .unwrap();
+    let term = TermBuilder::new(&mut source).wrap_refc_bitstring(
+        MagicBin::into_binary_ref(owner.clone()),
+        bytes,
+        0,
+        3 * 8,
+    );
+    assert!(std::ptr::eq(
+        arinsal_term::bitstring_magic_binary(term).unwrap(),
+        MagicBin::as_ptr(&owner)
+    ));
     let mut heap = ProcessHeap::with_words(128);
     let mut roots = [copy_term(term, &mut heap).unwrap()];
     drop(owner);
@@ -310,7 +313,9 @@ fn external_binary_keeps_resource_through_copy_and_gc() {
     heap.collect(&mut roots, &mut [], 0);
     // SAFETY: collection retained the external owner for the live root.
     let view = unsafe { roots[0].binary_ref() }.unwrap();
-    assert_eq!(view.bytes(), &[1, 2, 3]);
+    let start = view.start_bit() / 8;
+    assert_eq!(view.bit_len(), 24);
+    assert_eq!(&view.bytes()[start..start + 3], &[1, 2, 3]);
     assert_eq!(count.load(Ordering::SeqCst), 0);
     heap.collect(&mut [], &mut [], 0);
     assert_eq!(count.load(Ordering::SeqCst), 1);
@@ -597,7 +602,7 @@ fn live_binary_keeps_one_reference_per_binref_through_collections() {
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(256);
     let binary = TermBuilder::new(&mut heap).binary(&[7; 100]).unwrap();
-    let Some(BinaryOwner::Binary(token)) = binary_owner(binary) else {
+    let Some(token) = binary_owner(binary) else {
         panic!("a 100 byte binary is reference counted");
     };
     // The BinRef and the token.
@@ -641,7 +646,7 @@ fn heaps_do_not_count_fun_or_export_entries() {
     let fun_owners = Arc::strong_count(&fun);
     let export_owners = Arc::strong_count(&export);
     let binary = TermBuilder::new(&mut heap).binary(&[9; 100]).unwrap();
-    let Some(BinaryOwner::Binary(binary_owner)) = binary_owner(binary) else {
+    let Some(binary_owner) = binary_owner(binary) else {
         panic!("a 100 byte binary is reference counted");
     };
     assert_eq!(binary_owner.ref_count(), Some(2));
@@ -700,7 +705,7 @@ fn sub_binary_of_writable_owner_shares_the_binref_and_owner_is_released() {
     let writable = TermBuilder::new(&mut heap)
         .writable_binary(&[5; 100], 800, 1_024)
         .unwrap();
-    let Some(BinaryOwner::Binary(witness)) = binary_owner(writable) else {
+    let Some(witness) = binary_owner(writable) else {
         panic!("a writable binary is owned by an erts Binary");
     };
     let sub = TermBuilder::new(&mut heap)

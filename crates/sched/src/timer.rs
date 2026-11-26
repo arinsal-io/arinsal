@@ -31,6 +31,26 @@ const RED: usize = raw::TIME_RBT_RED;
 const SAME_TIME: usize = raw::TIME_RBT_SAME_TIME;
 const NOT_IN_TABLE: usize = raw::TIME_RBT_NOT_IN_TABLE;
 const TIMEOUT_YIELD_LIMIT: usize = 100;
+/// BIF timers shorter than this many milliseconds come from `bif_timer_pre`.
+// Port of erts/emulator/beam/erl_hl_timer.c (ERTS_BIF_TIMER_SHORT_TIME), OTP-29.1.1.
+pub(crate) const BIF_TIMER_SHORT_TIME: i64 = 5000;
+
+/// A parsed BIF timer timeout: the position, whether it goes to the high-level tree and
+/// whether it is a short timer.
+// Port of erts/emulator/beam/erl_hl_timer.c (parse_timeout_pos: `tposp`, `stimep`;
+// setup_bif_timer: `tmo < ERTS_TIMER_WHEEL_MSEC`), OTP-29.1.1.
+#[derive(Clone, Copy, Debug)]
+pub struct TimeoutPos {
+    pub(crate) pos: u64,
+    pub(crate) hlt: bool,
+    pub(crate) short_time: bool,
+}
+
+/// Creates the timer pools; run once, after `erts_thr_progress_init`.
+// Port of erts/emulator/beam/erl_hl_timer.c (erts_hl_timer_init), OTP-29.1.1.
+pub(crate) fn erts_hl_timer_init<M: crate::SignalMessage>(schedulers: usize) {
+    raw::init_bif_timer_pre_alloc::<M>(schedulers);
+}
 
 /// The `time_rbt_*` instance of `erl_rbtree.h`, with every node embedded in its timer.
 struct TimerTree<M: crate::SignalMessage> {
@@ -751,8 +771,13 @@ impl<M: crate::SignalMessage> WheelData<M> {
         deadline: u64,
         payload: TimerPayload<M>,
     ) -> TimerPtr<M> {
-        let hlt = deadline.saturating_sub(self.now) >= TIMER_WHEEL_MSEC as u64;
-        self.insert_with_port_receiver(tw, id, deadline, hlt, payload, None)
+        let tmo = deadline.saturating_sub(self.now);
+        let position = TimeoutPos {
+            pos: deadline,
+            hlt: tmo >= TIMER_WHEEL_MSEC as u64,
+            short_time: tmo < BIF_TIMER_SHORT_TIME as u64,
+        };
+        self.insert_with_port_receiver(tw, id, position, payload, None)
     }
 
     /// A port timer (`create_tw_timer` / `create_hl_timer` with `ERTS_TMR_PORT`): the returned
@@ -764,7 +789,12 @@ impl<M: crate::SignalMessage> WheelData<M> {
         receiver: PortTimerReceiver,
     ) -> u64 {
         let hlt = deadline.saturating_sub(self.now) >= TIMER_WHEEL_MSEC as u64;
-        self.insert_with_port_receiver(tw, 0, deadline, hlt, TimerPayload::Port, Some(receiver))
+        let position = TimeoutPos {
+            pos: deadline,
+            hlt,
+            short_time: false,
+        };
+        self.insert_with_port_receiver(tw, 0, position, TimerPayload::Port, Some(receiver))
             .to_word()
     }
 
@@ -773,7 +803,12 @@ impl<M: crate::SignalMessage> WheelData<M> {
     /// the timer's two references.
     pub(crate) fn insert_proc_on(&mut self, tw: &mut TimerWheel, deadline: u64, pid: Pid) -> u64 {
         let hlt = deadline.saturating_sub(self.now) >= TIMER_WHEEL_MSEC as u64;
-        self.insert_with_port_receiver(tw, 0, deadline, hlt, TimerPayload::Wake(pid), None)
+        let position = TimeoutPos {
+            pos: deadline,
+            hlt,
+            short_time: false,
+        };
+        self.insert_with_port_receiver(tw, 0, position, TimerPayload::Wake(pid), None)
             .to_word()
     }
 
@@ -781,12 +816,24 @@ impl<M: crate::SignalMessage> WheelData<M> {
         &mut self,
         tw: &mut TimerWheel,
         id: u64,
-        deadline: u64,
-        hlt: bool,
+        position: TimeoutPos,
         payload: TimerPayload<M>,
         port_receiver: Option<PortTimerReceiver>,
     ) -> TimerPtr<M> {
-        let index = TimerPtr::create(id, deadline, hlt, self.worker + 1, payload, port_receiver);
+        let TimeoutPos {
+            pos: deadline,
+            hlt,
+            short_time,
+        } = position;
+        let index = TimerPtr::create(
+            id,
+            deadline,
+            hlt,
+            short_time,
+            self.worker + 1,
+            payload,
+            port_receiver,
+        );
         // Receive and port timers are reached through `common.timer`; callback timers are
         // never reached after their creation.
         if !index.get().is_bif_timer() {
@@ -1107,12 +1154,11 @@ impl<M: crate::SignalMessage> Wheel<M> {
     pub(crate) fn insert_bif_timer(
         &mut self,
         id: u64,
-        deadline: u64,
-        hlt: bool,
+        position: TimeoutPos,
         payload: TimerPayload<M>,
     ) -> TimerPtr<M> {
         self.data
-            .insert_with_port_receiver(&mut self.tw, id, deadline, hlt, payload, None)
+            .insert_with_port_receiver(&mut self.tw, id, position, payload, None)
     }
 
     /// A receive timer; returns the `ErtsTimer *` word for `c_p->common.timer`.
@@ -1241,14 +1287,6 @@ impl<M: crate::SignalMessage> Wheel<M> {
             }
         });
         messages
-    }
-
-    pub(crate) fn bif_timer_count(&self) -> usize {
-        let mut count = 0;
-        self.btm_tree.for_each_timer(|index| {
-            count += usize::from(index.get().bif_node_ref().is_active());
-        });
-        count
     }
 
     #[cfg(test)]
@@ -1437,6 +1475,9 @@ mod tests {
         };
         service.canceled_queue.init(progress.current_value());
 
+        // Each process stays alive until both have cancelled: a process that exits first
+        // cancels its own timer (erl_hl_timer.c erts_cancel_proc_timers via erts_do_exit_process),
+        // and the peer's cancel_timer then returns false in erts too.
         let reference = Command::new("timeout")
             .args([
                 "60",
@@ -1445,7 +1486,7 @@ mod tests {
                 "2:2",
                 "-noshell",
                 "-eval",
-                "Parent=self(), A=spawn_opt(fun() -> receive {peer,B} -> R=erlang:send_after(60000,self(),tick), B!{timer,self(),R}, receive {timer,_,Other} -> C=erlang:cancel_timer(Other), Parent!{done,is_reference(R),is_integer(C)} end end end,[{scheduler,1}]), B=spawn_opt(fun() -> receive {peer,A} -> R=erlang:send_after(60000,self(),tick), A!{timer,self(),R}, receive {timer,_,Other} -> C=erlang:cancel_timer(Other), Parent!{done,is_reference(R),is_integer(C)} end end end,[{scheduler,2}]), A!{peer,B}, B!{peer,A}, D1=receive {done,X1,Y1}->{X1,Y1} end, D2=receive {done,X2,Y2}->{X2,Y2} end, io:format(\"~tp\",[lists:sort([D1,D2])]), halt().",
+                "Parent=self(), A=spawn_opt(fun() -> receive {peer,B} -> R=erlang:send_after(60000,self(),tick), B!{timer,self(),R}, receive {timer,_,Other} -> C=erlang:cancel_timer(Other), Parent!{done,is_reference(R),is_integer(C)}, receive stop -> ok end end end end,[{scheduler,1}]), B=spawn_opt(fun() -> receive {peer,A} -> R=erlang:send_after(60000,self(),tick), A!{timer,self(),R}, receive {timer,_,Other} -> C=erlang:cancel_timer(Other), Parent!{done,is_reference(R),is_integer(C)}, receive stop -> ok end end end end,[{scheduler,2}]), A!{peer,B}, B!{peer,A}, D1=receive {done,X1,Y1}->{X1,Y1} end, D2=receive {done,X2,Y2}->{X2,Y2} end, A!stop, B!stop, io:format(\"~tp\",[lists:sort([D1,D2])]), halt().",
             ])
             .output();
         match reference {
@@ -1462,12 +1503,14 @@ mod tests {
         }
 
         let barrier = Arc::new(Barrier::new(2));
+        let target = std::sync::atomic::AtomicU64::new(0);
         let (ready_tx, ready_rx) = mpsc::channel();
         let (first, last) = std::thread::scope(|scope| {
             let progress_ref = Arc::clone(&progress);
             let queue_ref = &service.canceled_queue;
             let barrier_ref = Arc::clone(&barrier);
             let freed_ref = &freed;
+            let target_ref = &target;
             scope.spawn(move || {
                 let managed = crate::thr_progress::register_managed_thread(
                     &progress_ref,
@@ -1484,8 +1527,10 @@ mod tests {
                 ready_tx.send(()).unwrap();
                 for _ in 0..8 {
                     barrier_ref.wait();
-                    for _ in 0..8 {
+                    let target = target_ref.load(Ordering::SeqCst);
+                    while progress_ref.current_value() < target {
                         crate::thr_progress::scheduler_progress(&managed, &mut ());
+                        std::thread::yield_now();
                     }
                     barrier_ref.wait();
                 }
@@ -1519,10 +1564,16 @@ mod tests {
             let first = handle();
 
             let mut last_need_thr_progress = first.need_thr_progress;
+            // erl_thr_progress.c: only the leader advances the value, once every other managed
+            // thread confirmed it, and erts schedulers keep updating until it does. A round
+            // with a fixed number of updates can end with the leader done before the other
+            // thread confirmed, so each round runs until the value moved two steps.
             for _ in 0..8 {
+                target.store(progress.later_value(), Ordering::SeqCst);
                 barrier.wait();
-                for _ in 0..8 {
+                while progress.current_value() < target.load(Ordering::SeqCst) {
                     crate::thr_progress::scheduler_progress(&managed, &mut ());
+                    std::thread::yield_now();
                 }
                 barrier.wait();
                 last_need_thr_progress = handle().need_thr_progress;

@@ -50,11 +50,11 @@ pub use atom::{
     HashInfo, IndexInfo, atoms, global_atoms, set_atom_table_limit,
 };
 pub use bits::{
-    BinaryOwner, ExternalBinary, RefcBinary, SUB_BITS_MUTABLE, SUB_BITS_VOLATILE, WritableBinary,
-    binary_memory_bytes, binary_offset_adjustment, binary_owner, external_binary_magic,
-    is_match_context, is_writable_binary, match_position, set_match_position, sub_bits_flags,
-    writable_bytes_mut, writable_capacity, writable_extend_private, writable_finalize,
-    writable_gc_visit, writable_resize_private,
+    BinaryOwner, BinarySpan, RefcBinary, SUB_BITS_MUTABLE, SUB_BITS_VOLATILE, WritableBinary,
+    binary_memory_bytes, binary_owner, binary_span, bitstring_magic_binary, is_match_context,
+    is_writable_binary, match_position, set_match_position, sub_bits_flags, writable_bytes_mut,
+    writable_capacity, writable_extend_private, writable_finalize, writable_gc_visit,
+    writable_resize_private,
 };
 pub use copy::{
     SharedCopyCache, copy_ets_element, copy_flat_tuple, copy_shallow, copy_shared, copy_struct,
@@ -101,11 +101,11 @@ pub use heap::{
     AdoptError, BinaryRef, CP_WORDS, ConsHeapChain, ConsListBuilder, ErlOffHeap,
     ErtsSignalPrivQueues, FrameLayout, HAllocReservation, HeapAlloc, HeapBinaryWriter,
     HeapBlockBuilder, HeapFactory, HeapFactoryBuilder, HeapFactoryMark, HeapReservation,
-    HeapReservationState, HeapTermSlot, LiteralArea, MfaLocation, NativeAbi, NifCallSaved,
-    ProcessHeap, S_REDZONE, S_RESERVED, StackWord, TemporaryHeap, TemporaryHeapFactory,
-    TemporaryTermBuffer, TermBuilder, Tuple3Chain, TupleBuilder, VecHeap, cons_at, flat_key_cmp,
-    heap_bits_size, neg_bignum_prefix_at, pflags, pos_bignum_prefix_at, release_halloc_tail,
-    tuple2_at, tuple3_at, tuple4_at, write_heap_bitstring,
+    HeapReservationState, HeapTermSlot, IovecSegment, LiteralArea, MfaLocation, NativeAbi,
+    NifCallSaved, ProcessHeap, S_REDZONE, S_RESERVED, StackWord, TemporaryHeap,
+    TemporaryHeapFactory, TemporaryTermBuffer, TermBuilder, Tuple3Chain, TupleBuilder, VecHeap,
+    cons_at, flat_key_cmp, heap_bits_size, neg_bignum_prefix_at, pflags, pos_bignum_prefix_at,
+    release_halloc_tail, tuple2_at, tuple3_at, tuple4_at, write_heap_bitstring,
 };
 pub use identity::Identity;
 pub use index_table::{Hash, HashBucket, HashEntry, HashFunctions, HashValue};

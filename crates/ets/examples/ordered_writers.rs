@@ -1,9 +1,11 @@
+use arinsal_drv as _;
 use arinsal_ets::{Protection, Registry, TableOptions, TableType, WriteConcurrency};
 use arinsal_term::{Term, TermBuilder, VecHeap, global_atoms};
 use arinsal_term_test_symbols as _;
 use std::time::Instant;
 
 fn main() {
+    let _registration = arinsal_difftest::register_ets_test_thread();
     let operations: usize = std::env::args()
         .nth(1)
         .as_deref()
@@ -32,6 +34,7 @@ fn main() {
         .map(|worker| {
             let table = table.clone();
             std::thread::spawn(move || {
+                let _registration = arinsal_difftest::register_ets_test_thread();
                 let mut heap = VecHeap::new();
                 for index in 0..operations / 4 {
                     if index % 1024 == 0 {

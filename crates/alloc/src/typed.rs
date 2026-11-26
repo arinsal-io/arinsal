@@ -916,10 +916,10 @@ impl BinaryBlock {
     }
 
     /// Release one Binary reference after its BinRef is swept.
+    // Port of erts/emulator/beam/erl_binary.h (erts_bin_release), OTP-29.1.1: ordinary,
+    // driver and magic Binaries release through the same count and `erts_bin_free`.
     pub fn release_view(view: crate::raw::BinaryView<'_>) -> Result<(), AllocError> {
-        let mut handle = Self::borrow_from_view(view)?;
-        handle.owned = true;
-        drop(handle);
+        view.release_count();
         Ok(())
     }
 

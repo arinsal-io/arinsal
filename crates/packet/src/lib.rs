@@ -75,16 +75,6 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for Heap<'_, H> {
         self.0
             .update_writable_binary_overhead(source, old_size_bits, new_size_bits)
     }
-    fn link_external_binary(
-        &mut self,
-        bin_ref: *mut u64,
-        binary: Arc<arinsal_term::ExternalBinary>,
-    ) {
-        self.0.link_external_binary(bin_ref, binary)
-    }
-    fn supports_external_binary(&self) -> bool {
-        self.0.supports_external_binary()
-    }
     fn link_node(&mut self, thing: *mut u64, value: Node) {
         self.0.link_node(thing, value)
     }

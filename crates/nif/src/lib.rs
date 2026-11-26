@@ -108,7 +108,7 @@ pub const C_SHIM_EXPORTS: &[&str] = &[
 
 use crate::raw::{cstr, deref, deref_mut};
 use arinsal_term::exc::ExcFields;
-use arinsal_term::{ExternalBinary, HeapAlloc, MagicBin, Node, ProcessHeap, Term, WritableBinary};
+use arinsal_term::{HeapAlloc, MagicBin, Node, ProcessHeap, Term, WritableBinary};
 pub(crate) use libloading::os::unix::Library;
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::path::Path;
@@ -552,12 +552,6 @@ impl HeapAlloc for EnvHeap {
     fn supports_writable_binary(&self) -> bool {
         env_heap_forward_ref!(self, h => h.supports_writable_binary())
     }
-    fn link_external_binary(&mut self, bin_ref: *mut u64, x: Arc<ExternalBinary>) {
-        env_heap_forward!(self, h => h.link_external_binary(bin_ref, x))
-    }
-    fn supports_external_binary(&self) -> bool {
-        env_heap_forward_ref!(self, h => h.supports_external_binary())
-    }
     fn link_node(&mut self, thing: *mut u64, x: Node) {
         env_heap_forward!(self, h => h.link_node(thing, x))
     }
@@ -594,13 +588,10 @@ pub struct ErlNifEnv {
     exception_thrown: bool,
     independent: bool,
     scratch: Vec<Vec<u8>>,
-    owned_binary_allocations: Vec<usize>,
     /// `opened_rt_list`: resource types this load callback created or took over.
     opened: Vec<resources::OpenedType>,
     /// I/O vectors attached to this environment by `enif_inspect_iovec` (`alloc_tmp_obj`).
     tmp_iovecs: Vec<Vec<u64>>,
-    /// `Binary*` handles attached to this environment: freed with it.
-    tmp_handles: Vec<usize>,
 }
 impl ErlNifEnv {
     /// Process identifier associated with this environment, if it belongs to a process call.
@@ -627,10 +618,8 @@ impl ErlNifEnv {
             exception_thrown: false,
             independent,
             scratch: Vec::new(),
-            owned_binary_allocations: Vec::new(),
             opened: Vec::new(),
             tmp_iovecs: Vec::new(),
-            tmp_handles: Vec::new(),
         }
     }
     /// Create a process-independent environment with stable owned allocations.
@@ -657,7 +646,7 @@ impl ErlNifEnv {
     /// before anything else allocates on `p`.
     ///
     /// Port of erts/emulator/beam/erl_nif.c:249-282 (erts_pre_nif), OTP-29.1.1.
-    pub fn pre_nif(p: &mut ProcessHeap, pid: Option<Term>) -> Self {
+    pub fn pre_nif(p: &mut ProcessHeap) -> Self {
         let hp = p.abi.htop;
         let hp_end = p.heap_limit();
         Self::with_heap(
@@ -667,7 +656,7 @@ impl ErlNifEnv {
                 hp_end,
                 heap_frag: ptr::null_mut(),
             }),
-            pid,
+            None,
             false,
         )
     }
@@ -701,22 +690,6 @@ pub fn take_message_heap(env: *mut ErlNifEnv) -> Option<arinsal_term::message::N
         return None;
     }
     raw::deref_mut(env).take_message_heap()
-}
-impl Drop for ErlNifEnv {
-    fn drop(&mut self) {
-        for allocation in self.owned_binary_allocations.drain(..) {
-            let mut binary = ErlNifBinary {
-                size: 0,
-                data: allocation as *mut u8,
-                ref_bin: allocation as *mut c_void,
-                spare: [ptr::null_mut(); 2],
-            };
-            terms::enif_release_binary(&mut binary);
-        }
-        for handle in self.tmp_handles.drain(..) {
-            binref::handle_free(handle as *mut c_void);
-        }
-    }
 }
 /// Module name and argument term passed to the load callback.
 pub struct LoadInfo<'a> {
@@ -765,27 +738,22 @@ impl NifFunction {
     /// Continuations scheduled with `enif_schedule_nif` run inline; use
     /// [`NifFunction::call_on`] where they may have to move to another scheduler.
     pub fn call(&self, p: &mut ProcessHeap, args: &[Term]) -> Term {
-        self.call_with_pid(p, args, None)
-    }
-    /// Invoke with the calling process ID for `enif_self` and `enif_send`.
-    pub fn call_with_pid(&self, p: &mut ProcessHeap, args: &[Term], pid: Option<Term>) -> Term {
         if args.len() != self.arity as usize {
             // BIF_ERROR(p, BADARG) (bif.h).
             p.abi.exc.freason = arinsal_term::exc::EXC_BADARG;
             return Term::NON_VALUE;
         }
-        self.step(p, self.fptr, args, pid)
+        self.step(p, self.fptr, args)
     }
     /// One call of `fptr` between `erts_pre_nif` and `erts_post_nif`.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:623-677 (beam_jit_call_nif: pre_nif,
     // `fp(&env, arity, reg)`, `exception_thrown` -> THE_NON_VALUE, post_nif), OTP-29.1.1.
-    fn step(&self, p: &mut ProcessHeap, fptr: NifFn, args: &[Term], pid: Option<Term>) -> Term {
+    fn step(&self, p: &mut ProcessHeap, fptr: NifFn, args: &[Term]) -> Term {
         step(
             (&self.priv_data, &self.halt_calls, self.flags != 0),
             p,
             fptr,
             (args.as_ptr(), args.len()),
-            pid,
         )
     }
 }
@@ -799,10 +767,9 @@ fn step(
     p: &mut ProcessHeap,
     fptr: NifFn,
     (argv, argc): (*const Term, usize),
-    pid: Option<Term>,
 ) -> Term {
     let _call = dirty.then(|| halt_calls.enter()).flatten();
-    let mut env = ErlNifEnv::pre_nif(p, pid);
+    let mut env = ErlNifEnv::pre_nif(p);
     env.priv_data = priv_data.load(Ordering::Acquire);
     // SAFETY: the pointer belongs to a loaded library; `argv` holds `argc` live terms (the
     // caller's argument registers, which a scheduling NIF may overwrite as in erts).
@@ -984,7 +951,6 @@ impl NifLibrary {
         &self,
         p: &mut ProcessHeap,
         (fptr, argv, argc): (NifFn, *const Term, usize),
-        pid: Option<Term>,
         dirty: bool,
     ) -> Term {
         step(
@@ -992,7 +958,6 @@ impl NifLibrary {
             p,
             fptr,
             (argv, argc),
-            pid,
         )
     }
     /// Run the callback registered with `ERL_NIF_OPT_ON_HALT`.

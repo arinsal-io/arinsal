@@ -6,9 +6,9 @@
 //! their owner is retained per entry; on-heap and unaligned binaries are copied into one
 //! shared block that every entry referencing it retains.
 use crate::ErlNifEnv;
-use crate::binref::{NifBinary, alloc_block, handle_clone, handle_free, handle_new};
+use crate::binref::{alloc_block, handle_clone, handle_free, owner_from_handle};
 use crate::raw::{binary_view, cons, deref_mut};
-use arinsal_term::{Term, binary_owner, writable_finalize};
+use arinsal_term::{Term, TermBuilder, binary_owner, writable_finalize};
 use std::ffi::{c_int, c_void};
 
 unsafe extern "C" {
@@ -194,10 +194,10 @@ fn put_entry(
     }
 }
 
-// Port of erts/emulator/beam/erl_nif.c:4210-4290 (marshal_iovec_binary and
-// fill_iovec_with_slice). Returns the handles taken for an environment to keep.
-fn fill(env: *mut ErlNifEnv, slice: &Slice, iovec: &mut ErlNifIOVec) -> Option<Vec<usize>> {
-    // Set up a common block for all on-heap and unaligned binaries.
+// Port of erts/emulator/beam/erl_nif.c:4154-4256 (marshal_iovec_binary and
+// fill_iovec_with_slice), OTP-29.1.1.
+fn fill(env: *mut ErlNifEnv, slice: &Slice, iovec: &mut ErlNifIOVec) -> Option<()> {
+    // Set up a common refc binary for all on-heap and unaligned binaries.
     let copy = if slice.copied_size > 0 {
         Some(alloc_block(slice.copied_size)?)
     } else {
@@ -206,61 +206,64 @@ fn fill(env: *mut ErlNifEnv, slice: &Slice, iovec: &mut ErlNifIOVec) -> Option<V
     let mut copy_offset = 0;
     let mut index = 0;
     let mut cursor = slice.sublist_start;
-    let mut kept = Vec::new();
     while cursor != slice.sublist_end {
         let (binary, tail) = cell(cursor)?;
         // ERTS_PIN_BITSTRING: a writable binary is shrunk in place, never reallocated.
         writable_finalize(binary);
         let (size, start, referenced) = describe(binary)?;
-        if size == 0 {
-            // Port of erts/emulator/beam/erl_nif.c:4154-4218 (marshal_iovec_binary,
-            // fill_iovec_with_slice): an empty binary adds no iovec entries.
-            cursor = tail;
-            continue;
-        }
-        let (mut base, part, part_handle) = if referenced {
+        // marshal_iovec_binary: an aligned off-heap binary is named by `br->val` and its
+        // bytes in place; any other is copied into the common buffer.
+        let (mut base, ref_bin) = if referenced {
             let owner = binary_owner(binary)?;
+            let ref_bin = owner.header_ptr().cast_mut().cast::<c_void>();
+            // The term keeps `br->val` alive; this function takes no count of its own.
+            drop(owner);
             // SAFETY: `binary` is an argument of the running NIF call.
             let view = binary_view(binary)?;
             let base = view.bytes().as_ptr().wrapping_add(start / 8).cast_mut();
-            (base, size, handle_new(NifBinary::Owner(owner)))
+            (base, ref_bin)
         } else {
-            // If this isn't an *aligned* refc binary, copy its contents to the block and
-            // reference that instead.
-            let (copy_handle, block) = copy?;
+            // erts leaves `copy_buffer` zeroed when `copied_size == 0`; an empty heap binary
+            // then names that NULL buffer with size 0 and adds no entries.
+            let (copy_bin, block) = copy.unwrap_or((std::ptr::null_mut(), std::ptr::null_mut()));
             let bytes = arinsal_term::erl_bits::binary_bytes(binary)?;
-            // SAFETY: `copy_offset + size <= copied_size`, the block's length.
-            let base = unsafe { block.add(copy_offset) };
-            // SAFETY: as above; `bytes` holds `size` bytes.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base, size) };
+            let base = block.wrapping_add(copy_offset);
+            if size > 0 {
+                // SAFETY: `copy_offset + size <= copied_size`, the buffer's length, and
+                // `bytes` holds `size` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base, size) };
+            }
             copy_offset += size;
-            (base, size, handle_clone(copy_handle))
+            (base, copy_bin)
         };
-        let mut remaining = part;
+        let mut remaining = size;
         while remaining > 0 {
             let chunk = remaining.min(MAX_SYSIOVEC_IOVLEN);
-            let entry = handle_clone(part_handle);
-            put_entry(iovec, index, base.cast(), chunk, entry);
-            if !env.is_null() {
-                kept.push(entry as usize);
-            }
+            put_entry(iovec, index, base.cast(), chunk, ref_bin);
             base = base.wrapping_add(chunk);
             remaining -= chunk;
             index += 1;
         }
-        handle_free(part_handle);
         cursor = tail;
     }
-    if let Some((copy_handle, _)) = copy {
-        if env.is_null() {
-            // The entries hold their own references; release the creation reference.
-            handle_free(copy_handle);
-        } else {
-            // Attach the block to the environment; entries are borrowed from it.
-            kept.push(copy_handle as usize);
+    if env.is_null() {
+        for entry in 0..index {
+            // SAFETY: `ref_bins` holds `iovcnt >= index` entries, each a live Binary.
+            let slot = unsafe { &mut *iovec.ref_bins.add(entry) };
+            *slot = handle_clone(*slot);
         }
+        if let Some((copy_bin, _)) = copy {
+            // Transfer ownership to the iovec; the loop above took its references.
+            handle_free(copy_bin);
+        }
+    } else if let Some((copy_bin, _)) = copy {
+        // Attach the binary to our environment and let the next minor GC get rid of it.
+        let env = deref_mut(env);
+        // SAFETY: the buffer's single count moves to the dummy BinRef.
+        let owner = unsafe { owner_from_handle(copy_bin) };
+        TermBuilder::new(&mut env.heap).dummy_bin_ref(owner, 0);
     }
-    Some(kept)
+    Some(())
 }
 
 // Port of erts/emulator/beam/erl_nif.c:4258-4335 (create_iovec_from_slice).
@@ -306,16 +309,12 @@ fn create(env: *mut ErlNifEnv, slice: &Slice, result: *mut *mut ErlNifIOVec) -> 
     let v = deref_mut(iovec);
     v.size = slice.referenced_size + slice.copied_size;
     v.iovcnt = c_int::try_from(slice.iovec_len).ok()?;
-    let Some(kept) = fill(env, slice, v) else {
+    if fill(env, slice, v).is_none() {
         if env.is_null() && v.flags & ERL_NIF_IOVEC_FLAGS_PREALLOC == 0 {
             // SAFETY: the block came from malloc above.
             unsafe { free(iovec.cast()) };
         }
         return None;
-    };
-    if !env.is_null() {
-        // SAFETY: the NIF passes its live environment.
-        deref_mut(env).tmp_handles.extend(kept);
     }
     // SAFETY: the NIF passes a writable slot.
     unsafe { *result = iovec };

@@ -3,12 +3,13 @@
 //!
 //! Port of erts/emulator/beam/external.h (`ErtsDistExternal`, `ErtsDistExternalData`,
 //! `ERTS_DIST_EXT_*`) and erts/emulator/beam/external.c (`erts_decode_dist_ext_size`,
-//! `erts_decode_dist_ext`, `bad_dist_ext`), OTP-29.1.1.
+//! `erts_decode_dist_ext`, `bad_dist_ext`, `erts_make_dist_ext_copy`, `erts_dist_ext_frag`),
+//! OTP-29.1.1.
 
 use super::external_dec_size::{B2tSizeState, decoded_size};
 use super::external_dec_term::{DecFlags, dec_term};
 use arinsal_term::raw::{HeapSlotPtr, term_from_bits};
-use arinsal_term::{Atom, HeapReservation, Term};
+use arinsal_term::{Atom, HeapReservation, RefcBinary, Term};
 
 /// `ERTS_DIST_EXT_DFLAG_HDR`: the payload follows a distribution header, without a
 /// `VERSION_MAGIC` byte.
@@ -19,14 +20,38 @@ pub(crate) const ERTS_DIST_EXT_ATOM_TRANS_TAB: u32 = 0x2;
 /// `VERSION_MAGIC`.
 const VERSION_MAGIC: u8 = 131;
 
-/// `ErtsDistExternalData`: the received bytes (`binp`) and the part not yet decoded
-/// (`extp`..`ext_endp`, as offsets into `binp`). The fragments of a fragmented message are
-/// joined by the dist entry before the message is queued (`reassemble_port_fragment`), so one
-/// data block with `frag_id == 1` is all a message carries and `seq_id`/`frag_id` are not kept.
+/// `ErtsDistExternalData`: the bytes and the part not yet decoded (`extp`..`ext_endp`, as
+/// offsets into them). `binp` is the Binary the bytes live in; it is NULL (`None`) for an
+/// `ErtsDistExternal` on the stack over the input buffer, whose bytes are then `input`. A
+/// queued message always has a `binp` (`erts_make_dist_ext_copy`). The fragments of a
+/// fragmented message are joined by the dist entry before the message is queued
+/// (`reassemble_port_fragment`), so one data block with `frag_id == 1` is all a message
+/// carries and `seq_id`/`frag_id` are not kept.
 pub(crate) struct ErtsDistExternalData {
     pub(crate) extp: usize,
     pub(crate) ext_endp: usize,
-    pub(crate) binp: Box<[u8]>,
+    pub(crate) binp: Option<RefcBinary>,
+    /// The input buffer a NULL `binp` stands for; empty when `binp` is set.
+    pub(crate) input: Box<[u8]>,
+}
+
+impl ErtsDistExternalData {
+    /// The stack data over the input buffer `input` (`binp = NULL`).
+    pub(crate) fn input(input: Box<[u8]>) -> Self {
+        Self {
+            extp: 0,
+            ext_endp: input.len(),
+            binp: None,
+            input,
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match &self.binp {
+            Some(binp) => binp.bytes(),
+            None => &self.input,
+        }
+    }
 }
 
 /// `ErtsDistExternal` (external.h): what `erts_queue_dist_message` attaches to a message whose
@@ -49,7 +74,7 @@ pub(crate) struct ErtsDistExternal {
 impl ErtsDistExternal {
     /// The bytes not yet decoded (`extp`..`ext_endp`).
     fn ext(&self) -> &[u8] {
-        &self.data.binp[self.data.extp..self.data.ext_endp]
+        &self.data.bytes()[self.data.extp..self.data.ext_endp]
     }
 
     /// The term bytes after the optional `VERSION_MAGIC`: with `ERTS_DIST_EXT_DFLAG_HDR` the
@@ -63,6 +88,55 @@ impl ErtsDistExternal {
             (first == VERSION_MAGIC).then_some((1, &ext[1..]))
         }
     }
+}
+
+/// `erts_make_dist_ext_copy(edep, new_edep)`: the `ErtsDistExternal` a queued signal carries.
+/// Its data keeps the Binary of `edep` (`erts_refc_inc`) or, for a NULL `binp`, a new Binary
+/// holding the bytes not yet decoded (`erts_dist_ext_frag`), so a large binary in the payload
+/// can reference it when it is decoded (`dec_term`, `BINARY_EXT`).
+// Port of erts/emulator/beam/external.c (erts_make_dist_ext_copy, erts_dist_ext_frag),
+// OTP-29.1.1.
+pub(crate) fn erts_make_dist_ext_copy(edep: &mut ErtsDistExternal) -> Box<ErtsDistExternal> {
+    let (data, heap_size, size_state) = match &edep.data.binp {
+        // The bytes stay where `heap_size` and its `decoded_size` walk saw them.
+        Some(binp) => (
+            ErtsDistExternalData {
+                extp: edep.data.extp,
+                ext_endp: edep.data.ext_endp,
+                binp: Some(binp.clone()),
+                input: Box::default(),
+            },
+            edep.heap_size,
+            std::mem::take(&mut edep.size_state),
+        ),
+        // The bytes move to the new Binary, so they are sized there again.
+        None => {
+            let ext = edep.ext();
+            let mut binp = RefcBinary::new_uninit(ext.len());
+            binp.bytes_mut_unique()
+                .expect("a new Binary is unique")
+                .copy_from_slice(ext);
+            (
+                ErtsDistExternalData {
+                    extp: 0,
+                    ext_endp: ext.len(),
+                    binp: Some(binp),
+                    input: Box::default(),
+                },
+                -1,
+                B2tSizeState::default(),
+            )
+        }
+    };
+    Box::new(ErtsDistExternal {
+        data,
+        flags: edep.flags,
+        connection_id: edep.connection_id,
+        heap_size,
+        dep: edep.dep,
+        attab: edep.attab.clone(),
+        size_state,
+    })
 }
 
 /// `bad_dist_ext`: a payload that does not decode takes the connection down.
@@ -142,6 +216,12 @@ fn decode_term<H: arinsal_term::HeapAlloc + ?Sized>(
         internal_nc: false,
         this_node: arinsal_term::this_node(),
         attab: (edep.flags & ERTS_DIST_EXT_ATOM_TRANS_TAB != 0).then_some(&edep.attab[..]),
+        // `ep` of the term bytes is `extp + magic` in `binp`.
+        binp: edep
+            .data
+            .binp
+            .as_ref()
+            .map(|binp| (binp, edep.data.extp + magic)),
     };
     let mut obj: u64 = 0;
     let slot = HeapSlotPtr::from_ptr(&mut obj)?;
@@ -157,11 +237,7 @@ mod tests {
 
     fn edep(payload: &[u8], attab: &[Atom]) -> ErtsDistExternal {
         ErtsDistExternal {
-            data: ErtsDistExternalData {
-                extp: 0,
-                ext_endp: payload.len(),
-                binp: payload.into(),
-            },
+            data: ErtsDistExternalData::input(payload.into()),
             flags: ERTS_DIST_EXT_DFLAG_HDR | ERTS_DIST_EXT_ATOM_TRANS_TAB,
             connection_id: 0,
             heap_size: -1,

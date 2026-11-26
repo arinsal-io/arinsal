@@ -1,67 +1,16 @@
 //! Mutable sub-bitstring state and growable off-heap binary owners.
 use crate::{BIN_REF, HAllocReservation, HeapAlloc, SUB_BITS, Term, TermBuilder, TermError};
 use arinsal_alloc::raw::BinaryView;
-use arinsal_alloc::typed::{BinaryBlock, binary_allocation_bytes};
-use std::sync::Arc;
+use arinsal_alloc::typed::{BIN_FLAG_MAGIC, BinaryBlock, binary_allocation_bytes};
 use std::sync::atomic::Ordering;
 
 /// The context cursor or active writer may modify this `SUB_BITS` object.
 pub const SUB_BITS_MUTABLE: u64 = 1;
 /// The binary data may have moved, so readers must resolve the BinRef.
 pub const SUB_BITS_VOLATILE: u64 = 2;
-/// Flags marker `clone_binary_owner` returns for a resource-backed binary.
-pub(crate) const EXTERNAL_OWNER: u64 = 0x100;
-/// Tag bit of `BinRef.val` naming an `Arc<ExternalBinary>` instead of a `Binary` header.
-const EXTERNAL_VAL_TAG: u64 = 1;
-const BINARY_HEADER_WORDS: usize = 4;
+pub(crate) const BINARY_HEADER_WORDS: usize = 4;
 pub(crate) const BINARY_FLAG_WRITABLE: u64 = 1 << 2;
 pub(crate) const BINARY_FLAG_ACTIVE_WRITER: u64 = 1 << 3;
-
-/// Whether a BinRef's `val` word names a resource-backed binary.
-#[inline(always)]
-pub(crate) fn bin_ref_val_is_external(val: u64) -> bool {
-    val & EXTERNAL_VAL_TAG != 0
-}
-
-/// The `val` word of a BinRef over `binary`, tagged as resource-backed.
-#[inline(always)]
-pub(crate) fn external_val_word(binary: &Arc<ExternalBinary>) -> u64 {
-    Arc::as_ptr(binary) as u64 | EXTERNAL_VAL_TAG
-}
-
-/// The `ExternalBinary` a resource-backed BinRef's `val` word names.
-#[inline(always)]
-pub(crate) fn external_val_ptr(val: u64) -> *const ExternalBinary {
-    (val & !EXTERNAL_VAL_TAG) as *const ExternalBinary
-}
-
-/// Uncounted handle to the `Arc<ExternalBinary>` a resource-backed BinRef's tagged `val`
-/// word names; dropping it does not release the reference.
-///
-/// `val` must come from a BinRef whose off-heap list entry still holds its counted reference.
-fn external_val_handle(val: u64) -> std::mem::ManuallyDrop<Arc<ExternalBinary>> {
-    // SAFETY: the list entry's counted `Arc::into_raw` reference keeps the binary alive, and
-    // the `ManuallyDrop` keeps this handle from releasing it.
-    std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(external_val_ptr(val)) })
-}
-
-/// Length of the resource-backed binary a BinRef's tagged `val` word names.
-pub(crate) fn external_val_len(val: u64) -> usize {
-    external_val_handle(val).len()
-}
-
-/// Strong count of the `Arc<ExternalBinary>` a live BinRef's tagged `val` word names.
-pub(crate) fn external_val_strong_count(val: u64) -> usize {
-    Arc::strong_count(&external_val_handle(val))
-}
-
-/// Take over the counted reference of a resource-backed BinRef's tagged `val` word.
-///
-/// The caller must own that reference: an unforwarded list entry being released, or a
-/// forwarded one whose copy takes the reference over.
-pub(crate) fn external_val_take(val: u64) -> Arc<ExternalBinary> {
-    std::mem::ManuallyDrop::into_inner(external_val_handle(val))
-}
 
 /// Return live allocated bytes for erts' `BINARY` allocation type.
 pub fn binary_memory_bytes() -> u64 {
@@ -116,7 +65,9 @@ pub(crate) fn shrink_writable_binary(allocation: &mut BinaryBlock) -> Result<(),
     Ok(())
 }
 
-/// A refcounted binary owner with the same allocation shape as an erts `Binary`.
+/// A refcounted binary owner with the same allocation shape as an erts `Binary`. Cloning is
+/// `erts_refc_inc` on the same Binary.
+#[derive(Clone)]
 pub struct RefcBinary {
     allocation: BinaryBlock,
 }
@@ -196,59 +147,6 @@ impl RefcBinary {
     /// Whether the binary payload is empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-}
-
-/// Bytes borrowed from a native resource whose owner remains live with the term.
-pub struct ExternalBinary {
-    data: usize,
-    len: usize,
-    _owner: crate::MagicBin,
-}
-impl ExternalBinary {
-    /// Keep a byte range owned by a typed magic payload alive through a magic reference.
-    // Port of erts/emulator/beam/erl_nif.c (enif_make_resource_binary), OTP-29.1.1.
-    pub fn new<T: crate::MagicPayload>(
-        data: *const u8,
-        len: usize,
-        owner: crate::MagicBin,
-    ) -> Option<Arc<Self>> {
-        let data = owner.validated_data_pointer::<T>(data, len)?;
-        Some(Arc::new(Self {
-            data: data as usize,
-            len,
-            _owner: owner,
-        }))
-    }
-
-    /// Keep a byte span whose destructor contract was established at a raw resource boundary.
-    pub fn from_magic_data<T: crate::MagicPayload>(
-        data: crate::raw::magic_bin::MagicBinaryData<T>,
-    ) -> Arc<Self> {
-        let (data, len, owner) = data.into_parts();
-        Arc::new(Self {
-            data,
-            len,
-            _owner: owner,
-        })
-    }
-    /// Length of the resource-backed byte range.
-    pub fn len(&self) -> usize {
-        self.len
-    }
-    /// Whether the resource-backed range is empty.
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// `Binary.orig_size` of the retained owner.
-    pub fn owner_orig_size(&self) -> usize {
-        self._owner.orig_size()
-    }
-
-    /// Address span retained by this external binary.
-    pub fn data_range(&self) -> std::ops::Range<usize> {
-        self.data..self.data + self.len
     }
 }
 
@@ -399,10 +297,10 @@ fn owner_any(term: Term) -> Option<(*const u64, BinaryView<'static>)> {
     // SAFETY: the heap owns a live BinRef and its `val` points to a retained Binary allocation.
     unsafe {
         let p = original.raw_ptr();
-        if bin_ref_val_is_external(*p.add(1)) {
+        let header = *p.add(1) as *const u64;
+        if *header & BIN_FLAG_MAGIC != 0 {
             return None;
         }
-        let header = *p.add(1) as *const u64;
         let capacity = *header.add(3) as usize;
         let words = BINARY_HEADER_WORDS + capacity.div_ceil(8);
         Some((p, BinaryView::from_header(header, words)))
@@ -428,9 +326,6 @@ pub unsafe fn writable_gc_visit(term: Term) {
     // SAFETY: the caller supplies a live BinRef retained by this process.
     unsafe {
         let p = bin_ref.raw_ptr();
-        if bin_ref_val_is_external(*p.add(1)) {
-            return;
-        }
         let header = *p.add(1) as *const u64;
         if *header & BINARY_FLAG_WRITABLE == 0 {
             return;
@@ -455,23 +350,6 @@ pub unsafe fn writable_gc_visit(term: Term) {
     }
 }
 
-/// The initial byte displacement recorded by a BinRef. It remains stable
-/// even if a writable Vec later reallocates at a differently aligned address.
-pub(crate) fn owner_adjustment(term: Term) -> usize {
-    let original = if term.header().is_some_and(|h| h & 63 == SUB_BITS) {
-        // SAFETY: SUB_BITS word four is its original term.
-        sub_bits_original(term)
-    } else {
-        term
-    };
-    if original.header().is_some_and(|h| h & 63 == BIN_REF) {
-        // SAFETY: the live BinRef's val points to its Binary header.
-        unsafe { binary_data(original.raw_ptr()) as usize & 3 }
-    } else {
-        0
-    }
-}
-
 pub(crate) fn binary_owner_is_writable(term: Term) -> bool {
     if term.header().is_none_or(|h| h & 63 != BIN_REF) {
         return false;
@@ -479,13 +357,8 @@ pub(crate) fn binary_owner_is_writable(term: Term) -> bool {
     // SAFETY: a live BinRef stores its Binary header, or a tagged resource owner, in word one.
     unsafe {
         let val = *term.raw_ptr().add(1);
-        !bin_ref_val_is_external(val) && *(val as *const u64) & BINARY_FLAG_WRITABLE != 0
+        *(val as *const u64) & BINARY_FLAG_WRITABLE != 0
     }
-}
-
-/// Byte offset folded into `SUB_BITS` positions to reserve low pointer bits.
-pub fn binary_offset_adjustment(term: Term) -> usize {
-    owner_adjustment(term)
 }
 
 /// Return the current absolute bit offset of a match context.
@@ -535,27 +408,9 @@ pub fn writable_finalize(term: Term) {
 }
 
 /// A retained reference to the owner of an off-heap binary (erts `Binary*` with its refc
-/// raised): it keeps the bytes of the binary alive, whatever happens to the term.
-pub enum BinaryOwner {
-    /// An erts `Binary` (reference-counted or writable).
-    Binary(arinsal_alloc::raw::OwnedBinaryRef),
-    /// A NIF resource binary.
-    External(Arc<ExternalBinary>),
-}
-
-impl Clone for BinaryOwner {
-    /// `erts_refc_inc` on the binary.
-    fn clone(&self) -> Self {
-        match self {
-            Self::Binary(binary) => Self::Binary(
-                binary
-                    .try_clone()
-                    .expect("retained Binary has a live count"),
-            ),
-            Self::External(external) => Self::External(Arc::clone(external)),
-        }
-    }
-}
+/// raised): it keeps the bytes of the binary alive, whatever happens to the term. An ordinary,
+/// writable or driver Binary, or the magic Binary of a NIF resource binary.
+pub type BinaryOwner = arinsal_alloc::raw::OwnedBinaryRef;
 
 /// The owner of an off-heap binary term, with its reference count raised; `None` for a heap
 /// binary, which has no owner (erts: `br == NULL`).
@@ -568,21 +423,65 @@ pub fn binary_owner(term: Term) -> Option<BinaryOwner> {
     if original.header()? & 63 != BIN_REF {
         return None;
     }
-    // SAFETY: a live BinRef owns the Binary or Arc it names; the clone is handed to the caller.
+    // SAFETY: a live BinRef owns the Binary it names; the clone is handed to the caller.
     unsafe {
-        let (ptr, _, _, owner) = clone_binary_owner(original).ok()?;
-        Some(match owner {
-            Some(owner) => BinaryOwner::Binary(owner),
-            None => BinaryOwner::External(Arc::from_raw(ptr as *const ExternalBinary)),
-        })
+        clone_binary_owner(original)
+            .ok()
+            .map(|(_, _, _, owner)| owner)
     }
 }
 
-/// The magic reference that owns the bytes of a resource-backed binary term
-/// (`enif_make_resource_binary`), as `enif_get_resource` finds it through the term's BinRef.
+/// A retained `Binary*` (`br->val`) and the bytes of one byte-aligned bitstring it keeps
+/// alive, resolved from the term's base as `ERTS_GET_BITSTRING_REF` does. For a magic Binary
+/// (`enif_make_resource_binary`) the bytes are not inside the Binary, so they are never
+/// addressed through the Binary's own payload.
+pub struct BinarySpan {
+    owner: BinaryOwner,
+    base: usize,
+    len: usize,
+}
+
+impl BinarySpan {
+    /// The referenced bytes, valid while this span holds its count.
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: `base..base + len` was read from a live bitstring whose Binary `owner`
+        // retains it (a plain Binary's payload or a resource's memory, kept until its
+        // destructor), and the Binary is not writable.
+        unsafe { std::slice::from_raw_parts(self.base as *const u8, self.len) }
+    }
+    /// The retained Binary.
+    pub fn owner(&self) -> &BinaryOwner {
+        &self.owner
+    }
+}
+
+/// The [`BinarySpan`] of a byte-aligned off-heap bitstring whose Binary is not writable.
+// Port of erts/emulator/beam/erl_bits.h (ERTS_GET_BITSTRING_REF: `br->val`, `base`, `offset`,
+// `size`), OTP-29.1.1.
+pub fn binary_span(term: Term) -> Option<BinarySpan> {
+    let owner = binary_owner(term)?;
+    if owner.is_writable() {
+        return None;
+    }
+    // SAFETY: the term is live; the view is dropped before returning.
+    let view = unsafe { term.binary_ref() }?;
+    if !view.start_bit().is_multiple_of(8) || !view.bit_len().is_multiple_of(8) {
+        return None;
+    }
+    Some(BinarySpan {
+        owner,
+        base: view.bytes().as_ptr() as usize + view.start_bit() / 8,
+        len: view.bit_len() / 8,
+    })
+}
+
+/// The magic Binary behind a bitstring's BinRef (`br->val` with `BIN_FLAG_MAGIC`), as
+/// `enif_get_resource` finds a resource through a binary made by `enif_make_resource_binary`.
 ///
 /// The term's heap and its off-heap owners must stay live for the borrow.
-pub fn external_binary_magic<'a>(term: Term) -> Option<&'a crate::MagicRef> {
+// Port of erts/emulator/beam/erl_nif.c (enif_get_resource: ERTS_GET_BITSTRING_REF, then
+// `br->val->intern.flags & BIN_FLAG_MAGIC`), OTP-29.1.1.
+pub fn bitstring_magic_binary<'a>(term: Term) -> Option<&'a crate::MagicRef> {
     if term.header()? & 63 != SUB_BITS {
         return None;
     }
@@ -590,33 +489,14 @@ pub fn external_binary_magic<'a>(term: Term) -> Option<&'a crate::MagicRef> {
     if original.header()? & 63 != BIN_REF {
         return None;
     }
-    // SAFETY: a BinRef with the external tag holds the Arc-owned ExternalBinary in word one.
+    // SAFETY: a live BinRef names a live Binary header in word one; a magic one is laid out
+    // as `ErtsMagicBinary`, which `MagicRef` addresses.
     unsafe {
-        let p = original.raw_ptr();
-        if !bin_ref_val_is_external(*p.add(1)) {
+        let val = *original.raw_ptr().add(1) as *const u64;
+        if *val & BIN_FLAG_MAGIC == 0 {
             return None;
         }
-        Some(&*crate::MagicBin::as_ptr(
-            &(*external_val_ptr(*p.add(1)))._owner,
-        ))
-    }
-}
-
-/// Raw bytes and length for a live BinRef, resolving a growable owner's current address.
-///
-/// # Safety
-/// The BinRef and its retained owner must be live; no writer may run while the
-/// returned pointer is used.
-pub(crate) unsafe fn binary_data(bin_ref: *const u64) -> *const u8 {
-    // SAFETY: caller guarantees a live BinRef and retained owner.
-    unsafe {
-        if bin_ref_val_is_external(*bin_ref.add(1)) {
-            (&*external_val_ptr(*bin_ref.add(1))).data as *const u8
-        } else {
-            (*bin_ref.add(1) as *const u64)
-                .wrapping_add(BINARY_HEADER_WORDS)
-                .cast::<u8>()
-        }
+        Some(&*val.cast::<crate::MagicRef>())
     }
 }
 
@@ -626,19 +506,18 @@ pub(crate) unsafe fn binary_data(bin_ref: *const u64) -> *const u8 {
 /// The source BinRef and owner must remain live.
 pub(crate) unsafe fn clone_binary_owner(
     bin_ref: Term,
-) -> Result<(u64, u64, u64, Option<arinsal_alloc::raw::OwnedBinaryRef>), TermError> {
+) -> Result<(u64, u64, u64, arinsal_alloc::raw::OwnedBinaryRef), TermError> {
     // SAFETY: source is a live BinRef and its Binary is retained by the source heap.
     unsafe {
         let p = bin_ref.raw_ptr();
-        let val = *p.add(1);
-        if bin_ref_val_is_external(val) {
-            let ptr = external_val_ptr(val);
-            Arc::increment_strong_count(ptr);
-            return Ok((ptr as u64, EXTERNAL_OWNER, 0, None));
-        }
-        let header = val as *const u64;
+        let header = *p.add(1) as *const u64;
         let capacity = *header.add(3) as usize;
-        let view = BinaryView::from_header(header, BINARY_HEADER_WORDS + capacity.div_ceil(8));
+        let payload_words = if *header & BIN_FLAG_MAGIC != 0 {
+            0
+        } else {
+            capacity.div_ceil(8)
+        };
+        let view = BinaryView::from_header(header, BINARY_HEADER_WORDS + payload_words);
         let flags = view.flags().ok_or(TermError::BadArg)?;
         let owner = arinsal_alloc::raw::OwnedBinaryRef::clone_from_view(view)
             .ok_or(TermError::SystemLimit)?;
@@ -646,7 +525,7 @@ pub(crate) unsafe fn clone_binary_owner(
             owner.header_ptr() as u64,
             flags,
             (capacity / 8) as u64,
-            Some(owner),
+            owner,
         ))
     }
 }
@@ -661,20 +540,12 @@ pub(crate) unsafe fn retain_cloned_binary_owner<H: HeapAlloc + ?Sized>(
     ptr: u64,
     flags: u64,
     overhead_words: u64,
-    owner: Option<arinsal_alloc::raw::OwnedBinaryRef>,
+    owner: arinsal_alloc::raw::OwnedBinaryRef,
 ) {
-    // SAFETY: external owner pointer was incremented by clone_binary_owner.
-    unsafe {
-        if flags == EXTERNAL_OWNER {
-            let binary = Arc::from_raw(ptr as *const ExternalBinary);
-            *bin_ref.add(1) = external_val_word(&binary);
-            heap.link_external_binary(bin_ref, binary);
-        } else {
-            *bin_ref.add(1) = ptr;
-            let writable = flags & BINARY_FLAG_WRITABLE != 0;
-            heap.link_bin_ref(bin_ref, writable, overhead_words, owner);
-        }
-    }
+    // SAFETY: the caller reserved the BinRef's words; the count is the clone's.
+    unsafe { *bin_ref.add(1) = ptr };
+    let writable = flags & BINARY_FLAG_WRITABLE != 0;
+    heap.link_bin_ref(bin_ref, writable, overhead_words, Some(owner));
 }
 
 /// Return a mutable slice of reserved data; the caller must hold the unique
@@ -856,31 +727,6 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
         Ok(self.install_writable_binary(binary, visible_bits, visible_bits, true))
     }
 
-    /// Box a byte range owned by an opaque native resource without copying it.
-    pub fn external_binary(&mut self, owner: Arc<ExternalBinary>) -> Result<Term, TermError> {
-        let adjustment = owner.data & 3;
-        let len = owner.len();
-        let end = len
-            .checked_add(adjustment)
-            .and_then(|bytes| bytes.checked_mul(8))
-            .ok_or(TermError::SystemLimit)?;
-        let p = self.heap.alloc_halloc(8);
-        // SAFETY: eight allocated words hold a BinRef and a SubBits head.
-        unsafe {
-            let sub = p.add(3);
-            *p = (2 << 6) | BIN_REF;
-            *p.add(1) = external_val_word(&owner);
-            *p.add(2) = 0;
-            *sub = (4 << 6) | SUB_BITS;
-            *sub.add(1) = owner.data as u64 & !3;
-            *sub.add(2) = (adjustment * 8) as u64;
-            *sub.add(3) = end as u64;
-            *sub.add(4) = Term::from_ptr(p, 2).0;
-        }
-        self.heap.link_external_binary(p, owner);
-        // SAFETY: the BinRef occupies the first three words of this allocation.
-        Ok(Term::from_ptr(unsafe { p.add(3) }, 2))
-    }
     /// Build a writable off-heap bitstring with an initial capacity in bytes.
     pub fn writable_binary(
         &mut self,

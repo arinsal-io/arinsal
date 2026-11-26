@@ -7,10 +7,9 @@ use crate::{Process, VmError};
 use arinsal_ets::match_spec::MatchDialect;
 use arinsal_ets::match_spec::MatchProgram;
 use arinsal_ets::{
-    BigCounterOp, CounterOp, EtsError, Heir, Protection, Table, TableOptions, TableType, Tid,
-    WriteConcurrency,
+    EtsError, Heir, Protection, Table, TableOptions, TableType, Tid, WriteConcurrency,
 };
-use arinsal_sched::{ERTS_PROC_LOCK_STATUS, ErtsThrPrgrLaterOp, Pid, RunCtx};
+use arinsal_sched::{ERTS_PROC_LOCK_MAIN, ERTS_PROC_LOCK_STATUS, ErtsThrPrgrLaterOp, Pid, RunCtx};
 use arinsal_term::{
     HeapAlloc, MagicBin, ProcessHeap, Term, TermBuilder, TermKind, copy_term, global_atoms,
 };
@@ -121,105 +120,266 @@ fn needs_context() -> VmError {
     VmError::Unsupported("ETS BIF needs the scheduler context".into())
 }
 
-/// The target MAIN lock precedes `db_lock`; `ets_give_away_3` then takes each owner STATUS lock
-/// while changing the intrusive owner list.
-// Port of erts/emulator/beam/erl_db.c::ets_give_away_3, OTP-29.1.1.
-fn give_away(
+/// Initialize a table, link it on the caller's scheduler and owner lists, and publish its name.
+// Port of erts/emulator/beam/erl_db.c (ets_new_2), OTP-29.1.1.
+pub(crate) fn ets_new_2(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    caller: Term,
-    caller_pid: Pid,
-    args: &[Term],
+    esdp: &arinsal_sched::ErtsSchedulerData<Process>,
+    name: Term,
+    mut options: Term,
 ) -> Result<Term, VmError> {
-    let [target, new_owner, data] = args else {
-        return Err(badarg());
+    use arinsal_term::atoms;
+    let rt = process.runtime.ok_or_else(badarg)?;
+    let caller_pid = process.self_pid().ok_or_else(badarg)?;
+    let mut opts = TableOptions {
+        name: name.as_atom().ok_or_else(badarg)?,
+        named_table: false,
+        table_type: TableType::Set,
+        keypos: 1,
+        protection: Protection::Protected,
+        owner: caller_pid.to_term().ok_or_else(badarg)?,
+        heir: None,
+        read_concurrency: false,
+        write_concurrency: WriteConcurrency::Disabled,
+        decentralized_counters: false,
+        compressed: false,
     };
-    let runtime = process.runtime.ok_or_else(badarg)?;
-    let Some(to) = Pid::from_term(*new_owner) else {
-        validate_give_away_table(process, runtime, *target, caller)?;
-        return Err(badarg());
-    };
-    match ctx.erts_pid2proc_opt(
-        arinsal_sched::ERTS_PROC_LOCK_MAIN,
-        to,
-        arinsal_sched::ERTS_PROC_LOCK_MAIN,
-        0,
-        |_, locked| {
-            let tid = {
-                let registry = runtime.ets.read().unwrap();
-                handle(&mut process.heap, &registry, *target)
-            }?;
-            let table = tid
-                .lock_write()
-                .map_err(|error| err(&mut process.heap, error))?;
-            if !allowed(&table, caller, ets_super_user(process), true) {
-                return Err(badarg_cause(&mut process.heap, "access"));
+    let mut decentralized_counters = None;
+    let mut heir = None;
+    while let Some((option, tail)) = list_next(options) {
+        match option.as_atom() {
+            Some(atoms::NAMED_TABLE) => opts.named_table = true,
+            Some(atoms::SET | atoms::PROTECTED) => {}
+            Some(atoms::ORDERED_SET) => {
+                opts.table_type = TableType::OrderedSet;
+                opts.decentralized_counters = true;
             }
-            if table.options.owner != caller {
-                return Err(badarg_cause(&mut process.heap, "not_owner"));
+            Some(atoms::BAG) => opts.table_type = TableType::Bag,
+            Some(atoms::DUPLICATE_BAG) => opts.table_type = TableType::DuplicateBag,
+            Some(atoms::PRIVATE) => opts.protection = Protection::Private,
+            Some(atoms::PUBLIC) => opts.protection = Protection::Public,
+            Some(atoms::COMPRESSED) => opts.compressed = true,
+            _ => {
+                let pair = tuple_items(option).ok_or_else(badarg)?;
+                match pair.as_slice() {
+                    [key, value] if key.as_atom() == ETS_ATOMS.get("keypos").copied() => {
+                        opts.keypos = position(*value)
+                            .filter(|position| *position > 0)
+                            .ok_or_else(badarg)?;
+                    }
+                    [key, value] if key.as_atom() == ETS_ATOMS.get("read_concurrency").copied() => {
+                        opts.read_concurrency = boolean(*value)?;
+                    }
+                    [key, value]
+                        if key.as_atom() == ETS_ATOMS.get("write_concurrency").copied() =>
+                    {
+                        opts.write_concurrency = match value.as_atom() {
+                            Some(atoms::TRUE) => {
+                                if opts.table_type != TableType::OrderedSet {
+                                    opts.decentralized_counters = false;
+                                }
+                                WriteConcurrency::Enabled
+                            }
+                            Some(atoms::FALSE) => WriteConcurrency::Disabled,
+                            Some(atom) if Some(atom) == ETS_ATOMS.get("auto").copied() => {
+                                opts.decentralized_counters = true;
+                                WriteConcurrency::Auto
+                            }
+                            _ => {
+                                let fixed = tuple_items(*value).ok_or_else(badarg)?;
+                                let [option, count] = fixed.as_slice() else {
+                                    return Err(badarg());
+                                };
+                                if option.as_atom()
+                                    != ETS_ATOMS.get("debug_hash_fixed_number_of_locks").copied()
+                                {
+                                    return Err(badarg());
+                                }
+                                let count = count
+                                    .as_small()
+                                    .filter(|count| (1..=32_768).contains(count))
+                                    .ok_or_else(badarg)?
+                                    as usize;
+                                opts.decentralized_counters = true;
+                                // erl_db_hash.c rounds the lock array down to a power of two.
+                                WriteConcurrency::Fixed(
+                                    1 << (usize::BITS - 1 - count.leading_zeros()),
+                                )
+                            }
+                        };
+                        // Port of erl_db.c (ets_new_2) and erl_db_util.h (DB_LOCK_FREE),
+                        // OTP-29.1.1. One normal scheduler selects the unfine-locked table.
+                        if esdp.scheduler_count() == 1 {
+                            opts.write_concurrency = WriteConcurrency::Disabled;
+                        }
+                    }
+                    [key, value] if key.as_atom() == ETS_ATOMS.get("heir").copied() => {
+                        heir = if *value == Term::atom(atoms::NONE) {
+                            None
+                        } else {
+                            Some((Pid::from_term(*value).ok_or_else(badarg)?, *value, None))
+                        };
+                    }
+                    [key, value, gift] if key.as_atom() == ETS_ATOMS.get("heir").copied() => {
+                        heir = Some((
+                            Pid::from_term(*value).ok_or_else(badarg)?,
+                            *value,
+                            Some(*gift),
+                        ));
+                    }
+                    [key, value]
+                        if key.as_atom() == ETS_ATOMS.get("decentralized_counters").copied() =>
+                    {
+                        decentralized_counters = Some(boolean(*value)?);
+                    }
+                    _ => return Err(badarg()),
+                }
             }
-            if *new_owner == caller {
-                return Err(badarg_cause(&mut process.heap, "owner"));
-            }
-            let table_term = if table.options.named_table {
-                Term::atom(table.options.name)
-            } else {
-                table
-                    .tid_term(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                    .map_err(|error| err(&mut process.heap, error))?
-            };
-            let transfer =
-                TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                    .tuple(&[
-                        Term::atom(arinsal_term::atoms::ETS_TRANSFER),
-                        table_term,
-                        caller,
-                        *data,
-                    ])
-                    .map_err(|_| badarg())?;
-            let result = tid.with_table_lock(|table_lock| {
-                transfer_owned_table_locked(
-                    runtime,
-                    locked,
-                    table_lock,
-                    table,
-                    (caller_pid, 0),
-                    (to, *new_owner, Some(transfer)),
-                    None,
-                )
-            });
-            result
-                .ok_or_else(|| err(&mut process.heap, EtsError::NoTable))?
-                .map_err(|error| err(&mut process.heap, error))?;
-            Ok(Term::atom(arinsal_term::atoms::TRUE))
-        },
-    ) {
-        Ok(result) => result,
-        Err(_) => {
-            validate_give_away_table(process, runtime, *target, caller)?;
-            Err(badarg())
         }
+        options = tail;
+    }
+    if options != Term::NIL {
+        return Err(badarg());
+    }
+    if let Some(enabled) = decentralized_counters {
+        opts.decentralized_counters = enabled;
+    }
+    if let Some((heir_pid, pid, gift)) = heir
+        && let Some(started_interval) = rt.scheduler()?.heir_started_interval(heir_pid)
+    {
+        opts.heir = Some(Heir {
+            started_interval,
+            pid,
+            data: gift.unwrap_or(Term::atom(atoms::UNDEFINED)),
+            transfer: gift.is_some(),
+        });
+    }
+
+    let data = arinsal_sched::erts_sched_registers(esdp);
+    let mut state = data.ets_all.borrow_mut();
+    let refn = esdp.erts_sched_make_ref_in_array();
+    let tid = RunCtx::with_current(esdp, |ctx| {
+        let tid = rt.ets.write().unwrap().create_with_magic_ref_numbers(
+            &data.ets_tables,
+            &mut state.tab,
+            opts,
+            refn,
+            |table, save| {
+                with_owned_tables(ctx, ERTS_PROC_LOCK_MAIN, caller_pid, 0, |first| {
+                    if save {
+                        arinsal_ets::Db::save_owned_table(first, table)
+                    } else {
+                        arinsal_ets::Db::delete_owned_table(first, table)
+                    }
+                })
+                .expect("the creating process holds MAIN and is alive")
+            },
+        )?;
+        ctx.exit_flags()
+            .fetch_or(arinsal_sched::proc_flags::USING_DB, AtomicOrdering::Relaxed);
+        Ok(tid)
+    })
+    .expect("ets:new runs in the process scheduler slice")
+    .map_err(|error| match error {
+        EtsError::NameTaken => badarg_cause(&mut process.heap, "already_exists"),
+        error => err(&mut process.heap, error),
+    })?;
+    if opts.named_table {
+        Ok(name)
+    } else {
+        Ok(tid.to_term(&mut arinsal_term::ProcessHeapHandle(&mut process.heap)))
     }
 }
 
-/// `db_get_table` and access checking precede `erts_pid2proc` failure in `ets_give_away_3`.
-fn validate_give_away_table(
+/// The target MAIN lock precedes `db_lock`; `ets_give_away_3` then takes each owner STATUS lock
+/// while changing the intrusive owner list.
+// Port of erts/emulator/beam/erl_db.c (ets_give_away_3), OTP-29.1.1.
+pub(crate) fn ets_give_away(
     process: &mut Process,
-    runtime: &crate::process::Runtime,
+    ctx: &mut RunCtx<'_, Process>,
     target: Term,
-    caller: Term,
-) -> Result<(), VmError> {
-    let tid = {
-        let registry = runtime.ets.read().unwrap();
-        handle(&mut process.heap, &registry, target)?
+    new_owner: Term,
+    gift: Term,
+) -> Result<Term, VmError> {
+    let runtime = process.runtime.ok_or_else(badarg)?;
+    let caller = direct_caller(process).ok_or_else(badarg)?;
+    let caller_pid = ctx.pid();
+    let group = ctx.esdp().no() - 1;
+    let give = |process: &mut Process, recipient: Option<&mut RunCtx<'_, Process>>| {
+        with_table(process, target, |shared, name, process| {
+            let mut table = shared.write();
+            let access = db_check_access(shared, &table, process, name, true);
+            if access == Err(EtsError::Busy) {
+                continue_busy_table(process, &mut table, group);
+            }
+            access?;
+            let recipient = recipient.ok_or(EtsError::BadArg)?;
+            if table.options.owner != caller {
+                return Err(EtsError::BadArgCause("not_owner"));
+            }
+            if new_owner == caller {
+                return Err(EtsError::BadArgCause("owner"));
+            }
+            let to = recipient.pid();
+            transfer_owned_table_locked(
+                runtime,
+                recipient,
+                shared,
+                table,
+                (caller_pid, 0),
+                (to, new_owner, None),
+                None,
+            )?;
+            send_ets_transfer_message(recipient, shared, caller, gift)?;
+            Ok(Term::atom(arinsal_term::atoms::TRUE))
+        })
     };
-    let table = tid
-        .lock_write()
-        .map_err(|error| err(&mut process.heap, error))?;
-    if !allowed(&table, caller, ets_super_user(process), true) {
-        return Err(badarg_cause(&mut process.heap, "access"));
-    }
-    Ok(())
+    let result = if let Some(to) = Pid::from_term(new_owner) {
+        match ctx.erts_pid2proc_opt(
+            ERTS_PROC_LOCK_MAIN,
+            to,
+            ERTS_PROC_LOCK_MAIN,
+            0,
+            |_, recipient| give(process, Some(recipient)),
+        ) {
+            Ok(result) => result,
+            Err(_) => give(process, None),
+        }
+    } else {
+        give(process, None)
+    };
+    result.map_err(|error| err(&mut process.heap, error))
+}
+
+// Port of erts/emulator/beam/erl_db.c (send_ets_transfer_message), OTP-29.1.1.
+fn send_ets_transfer_message(
+    recipient: &RunCtx<'_, Process>,
+    table: &arinsal_ets::TableLock,
+    caller: Term,
+    gift: Term,
+) -> Result<(), EtsError> {
+    let named = table.options().named_table;
+    let words = 5 + if named { 0 } else { 3 } + arinsal_term::size_object(gift);
+    let mut heap = arinsal_term::message::MessageHeapBlock::with_words(words);
+    let tid = if named {
+        Term::atom(table.name())
+    } else {
+        table.tid().to_term(&mut heap)
+    };
+    let gift = copy_term(gift, &mut heap)?;
+    let message = TermBuilder::new(&mut heap).tuple(&[
+        Term::atom(arinsal_term::atoms::ETS_TRANSFER),
+        tid,
+        caller,
+        gift,
+    ])?;
+    arinsal_sched::erts_send_message(
+        recipient.esdp(),
+        caller,
+        recipient.pid(),
+        Message::from_heap_block(message, heap),
+    )
+    .map_err(|_| EtsError::BadArg)
 }
 
 /// `BIF_ERROR(BIF_P, BADARG)`.
@@ -300,9 +460,6 @@ fn boolean(term: Term) -> Result<bool, VmError> {
         _ => Err(badarg()),
     }
 }
-fn integer(term: Term) -> Option<Term> {
-    (term.as_small().is_some() || term.bignum_digit_count().is_some()).then_some(term)
-}
 pub(crate) fn err(heap: &mut ProcessHeap, error: EtsError) -> VmError {
     match error {
         EtsError::NoTable => badarg_cause(heap, "id"),
@@ -317,47 +474,11 @@ pub(crate) fn err(heap: &mut ProcessHeap, error: EtsError) -> VmError {
     }
 }
 
-/// Translate `SavedKey::new` errors, which can only come from copying its term into a local heap.
-pub(super) fn saved_key_error(error: EtsError) -> VmError {
-    match error {
-        EtsError::Term(arinsal_term::TermError::SystemLimit) => system_limit(),
-        EtsError::Term(_) => badarg(),
-        _ => unreachable!("SavedKey::new only reports term-copy errors"),
-    }
-}
 pub(crate) enum ResolveFail {
     /// Not an atom and not an ETS table reference.
     BadType,
     /// Atom or table reference that does not name a live table.
     Missing,
-}
-
-/// The registry lock held by one ETS BIF.
-enum RegistryAccess<'a> {
-    Shared(std::sync::RwLockReadGuard<'a, arinsal_ets::Registry>),
-    Exclusive(std::sync::RwLockWriteGuard<'a, arinsal_ets::Registry>),
-}
-
-impl std::ops::Deref for RegistryAccess<'_> {
-    type Target = arinsal_ets::Registry;
-
-    fn deref(&self) -> &arinsal_ets::Registry {
-        match self {
-            Self::Shared(registry) => registry,
-            Self::Exclusive(registry) => registry,
-        }
-    }
-}
-
-impl RegistryAccess<'_> {
-    fn exclusive(&mut self) -> Result<&mut arinsal_ets::Registry, VmError> {
-        match self {
-            Self::Exclusive(registry) => Ok(registry),
-            Self::Shared(_) => Err(VmError::Unsupported(
-                "ETS registry change under a shared lock".into(),
-            )),
-        }
-    }
 }
 
 /// Run `body` on the `ERTS_PSD_ETS_OWNED_TABLES` head of process `pid` (`c_p` or another
@@ -405,7 +526,7 @@ pub(crate) fn finish_free_table(
     flags: u32,
 ) {
     with_owned_tables(ctx, c_p_have_locks, owner, flags, |first| {
-        arinsal_ets::Registry::delete_deleting_table(first, &deleting)
+        arinsal_ets::Db::delete_deleting_table(first, &deleting)
     })
     .expect("a deleting ETS table's owner stays in the process table")
     .expect("a deleting ETS table stays linked until free_table_continue completes");
@@ -579,7 +700,7 @@ fn transfer_owned_table_locked(
         arinsal_sched::ERTS_PROC_LOCK_MAIN,
         from,
         from_flags,
-        |first| arinsal_ets::Registry::delete_owned_table(first, table_lock),
+        |first| arinsal_ets::Db::delete_owned_table(first, table_lock),
     )
     .map_err(|_| EtsError::BadArg)??;
     if !runtime.publish_proc_flag(to, arinsal_sched::proc_flags::USING_DB) {
@@ -587,7 +708,7 @@ fn transfer_owned_table_locked(
     }
     table.options.owner = to_term;
     with_owned_tables(locked, arinsal_sched::ERTS_PROC_LOCK_MAIN, to, 0, |first| {
-        arinsal_ets::Registry::save_owned_table(first, table_lock)
+        arinsal_ets::Db::save_owned_table(first, table_lock)
     })
     .map_err(|_| EtsError::BadArg)??;
     drop(table);
@@ -629,7 +750,7 @@ impl std::ops::DerefMut for TableGuard<'_> {
 
 // Port of erts/emulator/beam/erl_db.c (db_lock read/write modes), OTP-29.1.1.
 pub(crate) fn table_guard<'a>(
-    registry: &'a arinsal_ets::Registry,
+    registry: &'a arinsal_ets::Db,
     tid: &'a Tid,
     shared: bool,
     heap: &mut ProcessHeap,
@@ -645,7 +766,7 @@ pub(crate) fn table_guard<'a>(
     }
 }
 
-pub(crate) fn resolve(registry: &arinsal_ets::Registry, term: Term) -> Result<Tid, ResolveFail> {
+pub(crate) fn resolve(registry: &arinsal_ets::Db, term: Term) -> Result<Tid, ResolveFail> {
     if Tid::is_reference(term) {
         return match Tid::from_term(term) {
             Some(tid) if registry.shared(&tid).is_ok() => Ok(tid),
@@ -662,7 +783,7 @@ pub(crate) fn resolve(registry: &arinsal_ets::Registry, term: Term) -> Result<Ti
 // (db_get_table_aux), OTP-29.1.1.
 pub(crate) fn handle(
     heap: &mut ProcessHeap,
-    registry: &arinsal_ets::Registry,
+    registry: &arinsal_ets::Db,
     term: Term,
 ) -> Result<Tid, VmError> {
     resolve(registry, term).map_err(|fail| match fail {
@@ -683,14 +804,13 @@ fn with_table<R>(
         &mut Process,
     ) -> Result<R, EtsError>,
 ) -> Result<R, EtsError> {
-    if let Some(name) = target.as_atom() {
-        let runtime = process.runtime.as_ref().ok_or(EtsError::BadArg)?;
-        return crate::raw::ets::with_named_table(&runtime.named_ets, name, |table| {
-            body(table, Some(name), process)
-        })
-        .unwrap_or(Err(EtsError::NoTable));
-    }
-    Tid::with_term_table(target, |table| body(table, None, process))?
+    let (table, name) = if let Some(name) = target.as_atom() {
+        let table = crate::raw::ets::name_tab_lookup(name);
+        (table.ok_or(EtsError::NoTable)?, Some(name))
+    } else {
+        (crate::raw::ets::tid2tab(target)?, None)
+    };
+    table.with(|table| body(table, name, process))
 }
 
 // Port of erts/emulator/beam/erl_db.c (DB_BIF_GET_TABLE, db_get_table_aux), OTP-29.1.1.
@@ -703,7 +823,7 @@ fn db_get_read_table<R>(
 ) -> Result<R, EtsError> {
     with_table(process, target, move |shared, name, process| {
         let table = shared.read_at(group);
-        match db_check_access(&table, process, name, false) {
+        match db_check_access(shared, &table, process, name, false) {
             Ok(()) => body(&table, process),
             Err(EtsError::Busy) => {
                 drop(table);
@@ -722,12 +842,14 @@ fn db_get_write_table<R>(
     target: Term,
     group: usize,
     lock: impl for<'a> FnOnce(&'a arinsal_ets::TableLock, usize) -> TableGuard<'a>,
-    body: impl FnOnce(TableGuard<'_>, &mut Process) -> Result<R, EtsError>,
+    body: impl FnOnce(&mut TableGuard<'_>, &mut Process) -> Result<R, EtsError>,
 ) -> Result<R, EtsError> {
     with_table(process, target, move |shared, name, process| {
-        let table = lock(shared, group);
-        match db_check_access(&table, process, name, true) {
-            Ok(()) => body(table, process),
+        // `DbTable *tb` stays in this frame and the body works on it in place; the guard is
+        // dropped here after the body, as `db_unlock(tb, kind)` ends the erts BIF body.
+        let mut table = lock(shared, group);
+        match db_check_access(shared, &table, process, name, true) {
+            Ok(()) => body(&mut table, process),
             Err(EtsError::Busy) => Err(handle_busy_table(process, shared, table, group)),
             Err(error) => Err(error),
         }
@@ -737,17 +859,32 @@ fn db_get_write_table<R>(
 // Port of erts/emulator/beam/erl_db.c (db_get_table_aux, handle_lacking_permission), OTP-29.1.1.
 #[inline(always)]
 fn db_check_access(
+    shared: &arinsal_ets::TableLock,
     table: &Table,
     process: &Process,
     name: Option<arinsal_term::Atom>,
     write: bool,
 ) -> Result<(), EtsError> {
-    check_table_id(table, name)?;
+    if name.is_some_and(|name| shared.name() != name) {
+        return Err(EtsError::NoTable);
+    }
+    if table.permits_access(write) {
+        return Ok(());
+    }
+    handle_lacking_permission(table, process)
+}
+
+// Port of erts/emulator/beam/erl_db.c (handle_lacking_permission), OTP-29.1.1.
+#[cold]
+fn handle_lacking_permission(table: &Table, process: &Process) -> Result<(), EtsError> {
     if table.is_busy() {
         return Err(EtsError::Busy);
     }
+    if table.is_detached() {
+        return Err(EtsError::NoTable);
+    }
     let caller = direct_caller(process).ok_or(EtsError::BadArg)?;
-    if !allowed(table, caller, ets_super_user(process), write) {
+    if caller != table.options.owner && !ets_super_user(process) {
         return Err(EtsError::BadArgCause("access"));
     }
     Ok(())
@@ -773,34 +910,6 @@ fn handle_busy_table(
     EtsError::Busy
 }
 
-/// `erlang:system_info(schedulers)`. `ets:all/0` receives exactly this many replies.
-fn scheduler_count() -> usize {
-    arinsal_alloc::cpuinfo::default_schedulers().0
-}
-
-/// Live tables as `ets:all/0` prints them: names for named tables, ids otherwise.
-fn live_table_terms(
-    registry: &arinsal_ets::Registry,
-    heap: &mut ProcessHeap,
-) -> Result<Vec<Term>, VmError> {
-    let mut heap = arinsal_term::ProcessHeapHandle(heap);
-    registry
-        .all()
-        .into_iter()
-        .map(|tid| {
-            let table = registry
-                .get(&tid)
-                .map_err(|error| err(&mut *heap.0, error))?;
-            if table.options.named_table {
-                Ok(Term::atom(table.options.name))
-            } else {
-                table
-                    .tid_term(&mut heap)
-                    .map_err(|error| err(&mut *heap.0, error))
-            }
-        })
-        .collect()
-}
 #[inline(always)]
 pub(crate) fn allowed(
     table: &arinsal_ets::Table,
@@ -825,75 +934,19 @@ fn position(term: Term) -> Option<usize> {
     Some(usize::try_from(value).unwrap_or(0))
 }
 
-/// Parse an update_counter `Incr | Op | [Op]` whose operands are all small integers, for
-/// [`Table::update_counter_in_place`]; `None` leaves the call to the general path. The flag
-/// is set when the result is a single counter rather than a list.
-// Port of erts/emulator/beam/erl_db.c (do_update_counter, the UpdateOp forms),
-// OTP-29.1.1.
-fn small_counter_ops(
-    keypos: usize,
-    operation: Term,
-) -> Option<(smallvec::SmallVec<[CounterOp; 4]>, bool)> {
-    if let Some(increment) = operation.as_small() {
-        let op = CounterOp {
-            position: keypos + 1,
-            increment,
-            threshold: None,
-        };
-        return Some((smallvec::smallvec![op], true));
-    }
-    let parse = |entry: Term| -> Option<CounterOp> {
-        let items = tuple_items(entry)?;
-        let threshold = match items.as_slice() {
-            [_, _] => None,
-            [_, _, threshold, warp] => Some((threshold.as_small()?, warp.as_small()?)),
-            _ => return None,
-        };
-        Some(CounterOp {
-            position: position(items[0])?,
-            increment: items[1].as_small()?,
-            threshold,
-        })
-    };
-    let single = operation.classify() == TermKind::Tuple;
-    let mut ops = smallvec::SmallVec::new();
-    if single {
-        ops.push(parse(operation)?);
-    } else {
-        let mut rest = operation;
-        while rest != Term::NIL {
-            let (entry, tail) = list_next(rest)?;
-            ops.push(parse(entry)?);
-            rest = tail;
-        }
-    }
-    Some((ops, single))
-}
-
-/// Return the counters of an in-place update in the shape the operation asked for.
-fn counter_results<H: HeapAlloc>(
-    heap: &mut H,
-    values: &[Term],
-    single: bool,
-) -> Result<Term, VmError> {
-    if single {
-        values.first().copied().ok_or_else(badarg)
-    } else {
-        output_list_slice(heap, values)
-    }
-}
-
 /// Parse `Op | [Op]` for update_element/update_counter. A malformed entry or an
 /// improper tail ends the list with `None`, as the erts verification loop stops there.
-fn update_list<T>(spec: Term, mut parse: impl FnMut(Term) -> Option<T>) -> Vec<Option<T>> {
+fn update_list<T>(
+    spec: Term,
+    mut parse: impl FnMut(Term) -> Option<T>,
+) -> smallvec::SmallVec<[Option<T>; 4]> {
     if spec.classify() == TermKind::Tuple {
-        return vec![parse(spec)];
+        return smallvec::smallvec![parse(spec)];
     }
-    let mut parsed = Vec::new();
+    let mut parsed = smallvec::SmallVec::new();
     let mut rest = spec;
     while rest != Term::NIL {
-        // SAFETY: list cells are rooted in the caller's process heap.
-        let Some((head, tail)) = (unsafe { rest.cons_ref() }) else {
+        let Some((head, tail)) = list_next(rest) else {
             parsed.push(None);
             break;
         };
@@ -911,16 +964,15 @@ fn update_list<T>(spec: Term, mut parse: impl FnMut(Term) -> Option<T>) -> Vec<O
 /// Check the `Default` argument of update_element/4 and update_counter/4.
 // Port of erts/emulator/beam/erl_db.c and :1718-1726, OTP-29.1.1.
 fn default_object(
-    heap: &mut ProcessHeap,
     table: &arinsal_ets::Table,
     default: Option<Term>,
-) -> Result<Option<Term>, VmError> {
+) -> Result<Option<Term>, EtsError> {
     let Some(default) = default else {
         return Ok(None);
     };
-    match tuple_items(default) {
-        Some(items) if items.len() >= table.options.keypos => Ok(Some(default)),
-        _ => Err(badarg_cause(heap, "default")),
+    match arinsal_term::erl_term::tuple_arity(default) {
+        Some(arity) if arity >= table.options.keypos => Ok(Some(default)),
+        _ => Err(EtsError::BadArgCause("default")),
     }
 }
 
@@ -943,12 +995,6 @@ fn output_list_slice<H: HeapAlloc>(heap: &mut H, items: &[Term]) -> Result<Term,
         .map_err(|_| badarg())
 }
 
-/// The reader group of the calling scheduler: `erts_get_scheduler_id() - 1`.
-#[inline]
-fn reader_group() -> usize {
-    arinsal_term::current_reader_group()
-}
-
 /// `c_p->common.id`: the pid term the header already holds, compared with the table owner as
 /// erl_db.c's `p->common.id == tb->common.owner` does, with no process-table decode and re-encode.
 // Port of erts/emulator/beam/erl_db.c (db_get_table_aux, handle_lacking_permission), OTP-29.1.1.
@@ -956,23 +1002,6 @@ fn reader_group() -> usize {
 pub(crate) fn direct_caller(process: &Process) -> Option<Term> {
     let id = process.heap.abi.self_pid;
     (id & 15 == 3).then(|| crate::native_hooks::from_raw(id))
-}
-
-/// Run `body` on a live table tid. The magic binary's atomic indirection supplies the table;
-/// the retained handle keeps that allocation stable through the operation.
-// Port of erts/emulator/beam/erl_db.c (`tid2tab`, `btid2tab`), OTP-29.1.1.
-#[inline(always)]
-fn with_cached_table<R>(
-    process: &mut Process,
-    target: Term,
-    body: impl FnOnce(&arinsal_ets::TableLock, &TableOptions, &mut Process) -> Option<R>,
-) -> Option<R> {
-    arinsal_ets::Tid::with_term_table(target, |lock| {
-        let options = lock.options();
-        body(lock, options, process)
-    })
-    .ok()
-    .flatten()
 }
 
 /// `ets:lookup/2`.
@@ -1047,11 +1076,12 @@ fn lookup_element_result(
 }
 
 fn check_table_id(
+    shared: &arinsal_ets::TableLock,
     table: &arinsal_ets::Table,
     name: Option<arinsal_term::Atom>,
 ) -> Result<(), EtsError> {
     if table.is_detached()
-        || name.is_some_and(|name| !table.options.named_table || table.options.name != name)
+        || name.is_some_and(|name| !table.options.named_table || shared.name() != name)
     {
         return Err(EtsError::NoTable);
     }
@@ -1060,11 +1090,29 @@ fn check_table_id(
 
 /// `ets:delete/2` through the table lock and the storage's key-level write lock.
 // Port of erts/emulator/beam/erl_db.c (ets_delete_2), OTP-29.1.1.
-pub(crate) fn ets_delete_2(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
-    if let Some(value) = direct_delete_cached(process, args) {
-        return Ok(value);
+pub(crate) fn ets_delete_2(
+    process: &mut Process,
+    target: Term,
+    key: Term,
+    group: usize,
+) -> Result<Term, VmError> {
+    let result = db_get_write_table(process, target, group, db_lock_write_rec, |table, _| {
+        match table {
+            TableGuard::Read(table) => table.delete_key_shared(key),
+            TableGuard::Write(table) => table.delete_key(key),
+        }
+        Ok(Term::atom(arinsal_term::atoms::TRUE))
+    });
+    result.map_err(|error| err(&mut process.heap, error))
+}
+
+// Port of erts/emulator/beam/erl_db.c (db_lock, LCK_WRITE_REC), OTP-29.1.1.
+fn db_lock_write_rec(table: &arinsal_ets::TableLock, group: usize) -> TableGuard<'_> {
+    if table.options().write_concurrency == WriteConcurrency::Disabled {
+        TableGuard::Write(table.write())
+    } else {
+        TableGuard::Read(table.read_at(group))
     }
-    ets_call(process, EtsBif::Delete, args)
 }
 
 /// `ets:take/2`.
@@ -1092,75 +1140,13 @@ pub(crate) fn ets_take_2(
             let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             match table {
                 TableGuard::Read(table) => table.take_shared(key, &mut heap),
-                TableGuard::Write(mut table) => table.take_at(key, group, &mut heap),
+                TableGuard::Write(table) => table.take_at(key, group, &mut heap),
             }
         },
     )
     .map_err(|error| err(&mut process.heap, error))?;
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     output_list(&mut heap, values)
-}
-
-fn direct_delete_cached(process: &mut Process, args: &[Term]) -> Option<Term> {
-    let super_user = ets_super_user(process);
-    let caller = direct_caller(process)?;
-    let target = args[0];
-    let key = args[1];
-    if target.is_magic_ref() {
-        with_cached_table(process, target, |shared, options, _| {
-            direct_delete_from_shared(shared, options, caller, super_user, key, None)
-        })
-    } else if let Some(name) = target.as_atom() {
-        let rt = process.runtime.as_ref()?;
-        crate::raw::ets::with_named_table(&rt.named_ets, name, |shared| {
-            direct_delete_from_shared(
-                shared,
-                shared.options(),
-                caller,
-                super_user,
-                key,
-                Some(name),
-            )
-        })
-        .flatten()
-    } else {
-        None
-    }
-}
-
-fn direct_delete_from_shared(
-    shared: &arinsal_ets::TableLock,
-    options: &TableOptions,
-    caller: Term,
-    super_user: bool,
-    key: Term,
-    name: Option<arinsal_term::Atom>,
-) -> Option<Term> {
-    if options.write_concurrency != WriteConcurrency::Disabled {
-        let table = shared.read_at(reader_group());
-        if table.is_detached()
-            || name.is_some_and(|name| table.options.name != name)
-            || table.is_busy()
-            || !allowed(&table, caller, super_user, true)
-        {
-            return None;
-        }
-        let deleted = table.delete_key_shared(key);
-        drop(table);
-        if deleted {
-            return Some(Term::atom(arinsal_term::atoms::TRUE));
-        }
-    }
-    let mut table = shared.write();
-    if table.is_detached()
-        || name.is_some_and(|name| table.options.name != name)
-        || table.is_busy()
-        || !allowed(&table, caller, super_user, true)
-    {
-        return None;
-    }
-    table.delete_key(key);
-    Some(Term::atom(arinsal_term::atoms::TRUE))
 }
 
 /// `ets:insert/2`.
@@ -1183,171 +1169,6 @@ pub(crate) fn ets_insert_new_2(
     group: usize,
 ) -> Result<Term, VmError> {
     insert_args::<true>(process, target, objects, group)
-}
-
-/// Run one ETS BIF on the scheduler's data, as erts runs it through `c_p`'s scheduler.
-// Port of erts/emulator/beam/erl_db.c (the ets BIF bodies reach `esdp` through
-// `erts_proc_sched_data(c_p)`), OTP-29.1.1.
-pub(crate) fn ets_call(
-    process: &mut Process,
-    function: EtsBif,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    let pid = process.self_pid().ok_or_else(badarg)?;
-    arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-            call_inner(process, Some(ctx), pid, function, args)
-        })
-    })
-    .flatten()
-    .expect("native code runs inside an executor slice, which publishes its scheduler data")
-}
-
-/// `ets:update_counter/3,4` on small counters, updated in place under the table lock.
-// Port of erts/emulator/beam/erl_db.c (do_update_counter, ets_update_counter_3/4),
-// OTP-29.1.1.
-pub(crate) fn ets_update_counter(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
-    if let Some(result) = direct_update_counter_cached(process, args) {
-        return result;
-    }
-    ets_call(process, EtsBif::UpdateCounter, args)
-}
-
-fn direct_update_counter_cached(
-    process: &mut Process,
-    args: &[Term],
-) -> Option<Result<Term, VmError>> {
-    let caller = direct_caller(process)?;
-    let target = args[0];
-    if target.is_magic_ref() {
-        with_cached_table(process, target, |shared, options, process| {
-            direct_update_counter_from_shared(
-                shared,
-                options,
-                caller,
-                None,
-                args,
-                &mut process.heap,
-            )
-        })
-    } else if let Some(name) = target.as_atom() {
-        let rt = process.runtime.as_ref()?;
-        match crate::raw::ets::with_named_table(&rt.named_ets, name, |shared| {
-            direct_update_counter_from_shared(
-                shared,
-                shared.options(),
-                caller,
-                Some(name),
-                args,
-                &mut process.heap,
-            )
-        }) {
-            Some(result) => result,
-            None => Some(Err(badarg_cause(&mut process.heap, "id"))),
-        }
-    } else {
-        None
-    }
-}
-
-fn direct_update_counter_from_shared(
-    shared: &arinsal_ets::TableLock,
-    options: &TableOptions,
-    caller: Term,
-    name: Option<arinsal_term::Atom>,
-    args: &[Term],
-    heap: &mut arinsal_term::ProcessHeap,
-) -> Option<Result<Term, VmError>> {
-    let super_user = heap.has_flag(arinsal_term::pflags::F_ETS_SUPER_USER);
-    if options.write_concurrency != WriteConcurrency::Disabled {
-        let table = shared.read_at(reader_group());
-        if table.is_detached()
-            || name.is_some_and(|name| table.options.name != name)
-            || table.is_busy()
-        {
-            return None;
-        }
-        if let Some(increment) = args.get(2).and_then(|operation| operation.as_small()) {
-            if let Err(error) = validate_counter_request(heap, &table, caller, super_user, args) {
-                return Some(Err(error));
-            }
-            if let Some(value) = table.update_counter_one_in_place_shared(args[1], increment) {
-                return Some(Ok(value));
-            }
-        }
-        let request = match counter_request(heap, &table, caller, super_user, args) {
-            Ok(Some(request)) => request,
-            Ok(None) => return None,
-            Err(error) => return Some(Err(error)),
-        };
-        let values = table.update_counter_in_place_shared(request.0, &request.1)?;
-        let mut process_heap = arinsal_term::ProcessHeapHandle(heap);
-        return Some(counter_results(&mut process_heap, &values, request.2));
-    }
-
-    let mut table = shared.write();
-    if table.is_detached() || name.is_some_and(|name| table.options.name != name) || table.is_busy()
-    {
-        return None;
-    }
-    if let Some(increment) = args.get(2).and_then(|operation| operation.as_small()) {
-        if let Err(error) = validate_counter_request(heap, &table, caller, super_user, args) {
-            return Some(Err(error));
-        }
-        if let Some(value) = table.update_counter_one_in_place(args[1], increment) {
-            return Some(Ok(value));
-        }
-    }
-    let request = match counter_request(heap, &table, caller, super_user, args) {
-        Ok(Some(request)) => request,
-        Ok(None) => return None,
-        Err(error) => return Some(Err(error)),
-    };
-    let values = table.update_counter_in_place(request.0, &request.1)?;
-    let mut process_heap = arinsal_term::ProcessHeapHandle(heap);
-    Some(counter_results(&mut process_heap, &values, request.2))
-}
-
-/// Key, counter operations, and whether the caller asked for a single result.
-type CounterRequest = (Term, smallvec::SmallVec<[CounterOp; 4]>, bool);
-
-fn counter_request(
-    heap: &mut ProcessHeap,
-    table: &arinsal_ets::Table,
-    caller: Term,
-    super_user: bool,
-    args: &[Term],
-) -> Result<Option<CounterRequest>, VmError> {
-    validate_counter_request(heap, table, caller, super_user, args)?;
-    let Some((operations, single)) = small_counter_ops(table.options.keypos, args[2]) else {
-        return Ok(None);
-    };
-    Ok(Some((args[1], operations, single)))
-}
-
-fn validate_counter_request(
-    heap: &mut ProcessHeap,
-    table: &arinsal_ets::Table,
-    caller: Term,
-    super_user: bool,
-    args: &[Term],
-) -> Result<(), VmError> {
-    if !allowed(table, caller, super_user, true) {
-        return Err(badarg_cause(heap, "access"));
-    }
-    // ets_update_counter_4 validates Default before do_update_counter checks table type.
-    if let Some(default) = args.get(3).copied()
-        && tuple_items(default).is_none_or(|items| items.len() < table.options.keypos)
-    {
-        return Err(badarg_cause(heap, "default"));
-    }
-    if !matches!(
-        table.options.table_type,
-        TableType::Set | TableType::OrderedSet
-    ) {
-        return Err(badarg_cause(heap, "table_type"));
-    }
-    Ok(())
 }
 
 // Port of erts/emulator/beam/erl_db.c (ets_insert_2, ets_insert_new_2), OTP-29.1.1.
@@ -1375,7 +1196,7 @@ fn insert_args<const NEW: bool>(
             }
             let inserted = match table {
                 TableGuard::Read(table) => table.insert_term_shared(object, NEW)?,
-                TableGuard::Write(mut table) => table.insert_term(object, NEW)?,
+                TableGuard::Write(table) => table.insert_term(object, NEW)?,
             };
             Ok(boolean_term(!NEW || inserted))
         },
@@ -1610,12 +1431,12 @@ fn with_list_insert_table<R>(
     let result = btid
         .with_table_lock(|shared| {
             let mut table = shared.write();
-            let access = db_check_access(&table, process, None, true);
+            let access = db_check_access(shared, &table, process, None, true);
             if access == Err(EtsError::Busy) {
                 continue_busy_table(process, &mut table, group);
             }
             access?;
-            check_table_id(&table, target.as_atom())?;
+            check_table_id(shared, &table, target.as_atom())?;
             Ok(body(&mut table, process))
         })
         .unwrap_or(Err(EtsError::NoTable));
@@ -1708,23 +1529,85 @@ pub(crate) fn bump_direct(process: &mut Process, used: isize) {
     process.heap.abi.fcalls = live;
 }
 
-/// Whether the BIF looks its first argument up as a table (`db_get_table`), and so has to wait
-/// for a busy table.
-fn gated_by_busy(function: EtsBif) -> bool {
-    !matches!(
-        function,
-        EtsBif::MatchSpecTest
-            | EtsBif::SuperUser
-            | EtsBif::New
-            | EtsBif::MatchSpecCompile
-            | EtsBif::IsCompiledMs
-            | EtsBif::MatchSpecRunR
+/// Test a table or trace match specification against a term.
+// Port of erts/emulator/beam/erl_db_util.c (match_spec_test_3, match_spec_test), OTP-29.1.1.
+pub(crate) fn match_spec_test(
+    process: &mut Process,
+    against: Term,
+    specification: Term,
+    dialect: Term,
+) -> Result<Term, VmError> {
+    let dialect = match dialect.as_atom() {
+        Some(value) if Some(value) == ETS_ATOMS.get("table").copied() => MatchDialect::Table,
+        Some(value) if Some(value) == ETS_ATOMS.get("trace").copied() => MatchDialect::Trace,
+        _ => return Err(badarg()),
+    };
+    let caller_pid = process.self_pid().ok_or_else(badarg)?;
+    let caller = caller_pid.to_term().ok_or_else(badarg)?;
+    let seq_token = crate::seq_trace::get_token_term(process, caller_pid)?;
+    let trace_control_word =
+        Term::small(crate::natives::sys::trace_control_word_value(process)).ok_or_else(badarg)?;
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+    arinsal_ets::match_spec::match_spec_test(
+        against,
+        specification,
+        dialect,
+        &mut heap,
+        &ProcessMatchContext(caller, trace_control_word, seq_token),
     )
+    .map_err(|error| err(&mut *heap.0, error))
 }
 
-// Port of erts/emulator/beam/erl_db_util.h (erts_db_get_match_prog_binary), OTP-29.1.1.
-fn compiled_match_program(reference: Term) -> Option<MagicBin> {
-    select_chunk::match_program_from_reference(reference)
+/// Compile a table match specification into a reference-counted program.
+// Port of erts/emulator/beam/erl_db.c (ets_match_spec_compile_1), OTP-29.1.1.
+pub(crate) fn ets_match_spec_compile(process: &mut Process, spec: Term) -> Result<Term, VmError> {
+    let program = MatchProgram::compile(spec).map_err(|error| err(&mut process.heap, error))?;
+    Ok(program.reference(&mut arinsal_term::ProcessHeapHandle(&mut process.heap)))
+}
+
+/// Whether a magic reference owns an ETS match program.
+// Port of erts/emulator/beam/erl_db.c (ets_is_compiled_ms_1), OTP-29.1.1.
+pub(crate) fn ets_is_compiled_ms(value: Term) -> Term {
+    boolean_term(MatchProgram::from_reference(value).is_some())
+}
+
+/// Run a compiled program, consing each match onto the accumulator and trapping with the tail.
+// Port of erts/emulator/beam/erl_db.c (ets_match_spec_run_r_3), OTP-29.1.1.
+pub(crate) fn ets_match_spec_run_r(
+    process: &mut Process,
+    mut objects: Term,
+    compiled: Term,
+    mut accumulator: Term,
+) -> Result<Term, VmError> {
+    if objects != Term::NIL && objects.classify() != TermKind::List {
+        return Err(badarg());
+    }
+    let program = MatchProgram::from_reference(compiled).ok_or_else(badarg)?;
+    let mut count = 0;
+    while let Some((object, tail)) = list_next(objects) {
+        if count == crate::process::CONTEXT_REDS as isize {
+            bump_direct(process, isize::MAX);
+            const BIF: usize = crate::bif_table::bif_index("ets", "match_spec_run_r", 3);
+            return Err(VmError::TrapExport(crate::ExportTrap::new(
+                crate::bif_table::trap_export(BIF),
+                vec![objects, compiled, accumulator],
+            )));
+        }
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+        if let Some(value) = program
+            .run(object, &mut heap)
+            .map_err(|error| err(&mut *heap.0, error))?
+        {
+            accumulator = TermBuilder::new(&mut heap).cons(value, accumulator);
+        }
+        objects = tail;
+        count += 1;
+    }
+    if objects != Term::NIL {
+        return Err(badarg());
+    }
+    bump_direct(process, count);
+    Ok(accumulator)
 }
 
 /// Help finish the operation a busy table waits for, then trap so that the BIF runs again.
@@ -1737,7 +1620,9 @@ pub(crate) fn help_busy_table(
     target: Term,
     own_list_insert: bool,
 ) -> Result<(), VmError> {
-    help_busy_table_at(process, target, own_list_insert, reader_group())
+    let group = arinsal_sched::erts_proc_sched_data_ref(process, |esdp| esdp.no() - 1)
+        .expect("ETS BIF runs on a normal scheduler");
+    help_busy_table_at(process, target, own_list_insert, group)
 }
 
 fn help_busy_table_at(
@@ -1785,136 +1670,116 @@ fn continue_busy_table(process: &mut Process, table: &mut Table, group: usize) -
 /// at a time. `ets:delete/1` traps to `ets:delete_trap/1` with its state binary,
 /// `ets:internal_delete_all/2` to itself with `(Tid, NItems)`.
 ///
-/// Port of erts/emulator/beam/erl_db.c (ets_delete_1), :3234 (ets_internal_delete_all_2),
-/// :5378 (ets_delete_trap) and :5405 (free_table_continue), OTP-29.1.1.
-fn delete_or_clear(
+/// Mark a table deleted, detach it under LCK_WRITE, and free it in reduction-bounded slices.
+// Port of erts/emulator/beam/erl_db.c (ets_delete_1, free_table_continue), OTP-29.1.1.
+pub(crate) fn ets_delete_1(
     process: &mut Process,
-    mut ctx: Option<&mut RunCtx<'_, crate::Process>>,
-    function: EtsBif,
-    args: &[Term],
-    caller: Term,
-    caller_pid: Pid,
+    ctx: &mut RunCtx<'_, Process>,
+    target: Term,
 ) -> Result<Term, VmError> {
-    let super_user = ets_super_user(process);
     let rt = process.runtime.ok_or_else(badarg)?;
+    let caller = direct_caller(process).ok_or_else(badarg)?;
+    let caller_pid = ctx.pid();
     let initial = process.heap.abi.fcalls.max(0) as isize;
     let mut reds = initial;
-    if function == EtsBif::Delete {
-        let mut registry = rt.ets.write().unwrap();
-        let tid = handle(&mut process.heap, &registry, args[0])?;
-        let mut table = registry
-            .get(&tid)
-            .map_err(|error| err(&mut process.heap, error))?;
-        if !allowed(&table, caller, super_user, true) {
-            return Err(badarg_cause(&mut process.heap, "access"));
-        }
-        let owner = Pid::from_term(table.options.owner).expect("a table owner is a local pid");
-        if owner != caller_pid {
-            // Port of erl_db.c::ets_delete_1: db_lock is held while ownership moves from the
-            // old STATUS list to the deleting process's STATUS list.
-            with_owned_tables(
-                ctx.as_mut().ok_or_else(needs_context)?,
-                arinsal_sched::ERTS_PROC_LOCK_MAIN,
-                owner,
-                arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
-                |first| {
-                    tid.with_table_lock(|table_lock| {
-                        arinsal_ets::Registry::delete_owned_table(first, table_lock)
-                    })
-                    .unwrap_or(Err(EtsError::NoTable))
-                },
-            )
-            .expect("the owner of a live table is in the process table")
-            .map_err(|error| err(&mut process.heap, error))?;
-            if !rt.publish_proc_flag(caller_pid, arinsal_sched::proc_flags::USING_DB) {
-                return Err(badarg());
+    let esdp = ctx.esdp();
+    let mut registry = rt.ets.write().unwrap();
+    let (mut garbage, fixations, fixation_nodes, deleting) =
+        with_table(process, target, |shared, name, process| {
+            let mut table = shared.write();
+            let access = db_check_access(shared, &table, process, name, true);
+            if access == Err(EtsError::Busy) {
+                continue_busy_table(process, &mut table, esdp.no() - 1);
             }
-            table.options.owner = caller;
-            with_owned_tables(
-                ctx.as_mut().ok_or_else(needs_context)?,
-                arinsal_sched::ERTS_PROC_LOCK_MAIN,
-                caller_pid,
-                0,
-                |first| {
-                    tid.with_table_lock(|table_lock| {
-                        arinsal_ets::Registry::save_owned_table(first, table_lock)
-                    })
-                    .unwrap_or(Err(EtsError::NoTable))
-                },
-            )
-            .expect("the deleting process is in the process table")
-            .map_err(|error| err(&mut process.heap, error))?;
-        }
-        drop(table);
-        let (mut garbage, fixations, fixation_nodes, deleting) = registry
-            .detach(&tid)
-            .map_err(|error| err(&mut process.heap, error))?;
-        drop(registry);
-        let fixation_work = free_table_fixations(
-            process,
-            ctx.as_mut().ok_or_else(needs_context)?,
-            caller_pid,
-            fixation_nodes,
-        )?;
-        debug_assert_eq!(fixation_work, fixations);
-        reds -= fixation_work as isize;
-        if !garbage.step(&mut reds) {
-            bump_direct(process, isize::MAX);
-            let state = crate::natives::erl_db::new_free_state(process, deleting, garbage);
-            return Err(VmError::TrapExport(crate::ExportTrap::new(
-                crate::natives::erl_db::ets_delete_trap_export(),
-                vec![state],
-            )));
-        }
-        finish_free_table(
-            ctx.ok_or_else(needs_context)?,
-            arinsal_sched::ERTS_PROC_LOCK_MAIN,
-            deleting,
-            caller_pid,
-            0,
-        );
-        bump_direct(process, initial - reds);
-        return Ok(Term::atom(arinsal_term::atoms::TRUE));
-    }
-    let registry = rt.ets.read().unwrap();
-    let tid = handle(&mut process.heap, &registry, args[0])?;
-    let mut table = registry
-        .get_mut(&tid)
+            access?;
+            table.mark_deleted();
+            let owner = Pid::from_term(table.options.owner).expect("a table owner is a local pid");
+            if owner != caller_pid {
+                with_owned_tables(
+                    ctx,
+                    ERTS_PROC_LOCK_MAIN,
+                    owner,
+                    arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
+                    |first| arinsal_ets::Db::delete_owned_table(first, shared),
+                )
+                .expect("the owner stays in the process table while its table is locked")
+                .expect("the table is linked to its owner");
+                ctx.exit_flags()
+                    .fetch_or(arinsal_sched::proc_flags::USING_DB, AtomicOrdering::Relaxed);
+                table.options.owner = caller;
+                with_owned_tables(ctx, ERTS_PROC_LOCK_MAIN, caller_pid, 0, |first| {
+                    arinsal_ets::Db::save_owned_table(first, shared)
+                })
+                .expect("the deleting process is in the process table")
+                .expect("the deleting process can link the table");
+            }
+            Ok(registry.detach_locked(shared, table, |deleting| {
+                crate::natives::erl_db::delete_sched_table(esdp, deleting);
+            }))
+        })
         .map_err(|error| err(&mut process.heap, error))?;
-    if !allowed(&table, caller, super_user, true) {
-        return Err(badarg_cause(&mut process.heap, "access"));
-    }
-    // `BIF_ARG_2 != undefined`: this is the continuation, and the table is no longer busy.
-    if args[1] != Term::atom(arinsal_term::atoms::UNDEFINED) {
-        return Ok(args[1]);
-    }
-    let nitems = table.len();
-    let mut garbage = table.take_garbage(false);
-    let done = table.free_garbage(&mut garbage, &mut reds);
-    if !done {
-        // Port of erts/emulator/beam/erl_db.c (ets_internal_delete_all_2): the
-        // table turns busy and every process that meets it continues the release.
-        table.begin_busy_delete_all(garbage);
-    }
-    let tid_term = if args[0].as_atom().is_some() {
-        registry
-            .tid_term(
-                &tid,
-                &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-            )
-            .map_err(|error| err(&mut process.heap, error))?
-    } else {
-        args[0]
-    };
-    drop(table);
     drop(registry);
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    let holder = TermBuilder::new(&mut heap).int_from_i128(nitems as i128);
-    if !done {
+    let fixation_work = free_table_fixations(process, ctx, caller_pid, fixation_nodes)?;
+    debug_assert_eq!(fixation_work, fixations);
+    reds -= fixation_work as isize;
+    if !garbage.step(&mut reds) {
+        bump_direct(process, isize::MAX);
+        let state = crate::natives::erl_db::new_free_state(process, deleting, garbage);
+        return Err(VmError::TrapExport(crate::ExportTrap::new(
+            crate::natives::erl_db::ets_delete_trap_export(),
+            vec![state],
+        )));
+    }
+    finish_free_table(ctx, ERTS_PROC_LOCK_MAIN, deleting, caller_pid, 0);
+    bump_direct(process, initial - reds);
+    Ok(Term::atom(arinsal_term::atoms::TRUE))
+}
+
+/// Delete all objects under LCK_WRITE or return the count held by a resumed deletion.
+// Port of erts/emulator/beam/erl_db.c (ets_internal_delete_all_2), OTP-29.1.1.
+pub(crate) fn ets_internal_delete_all_2(
+    process: &mut Process,
+    target: Term,
+    count: Term,
+    group: usize,
+) -> Result<Term, VmError> {
+    let initial = process.heap.abi.fcalls.max(0) as isize;
+    let mut reds = initial;
+    let (holder, continued_tid) = db_get_write_table(
+        process,
+        target,
+        group,
+        |shared, _| TableGuard::Write(shared.write()),
+        |table, process| {
+            if count != Term::atom(arinsal_term::atoms::UNDEFINED) {
+                return Ok((count, None));
+            }
+            let TableGuard::Write(table) = table else {
+                unreachable!("deleting all objects takes LCK_WRITE");
+            };
+            let nitems = table.len();
+            let mut garbage = table.take_garbage(false);
+            let done = table.free_garbage(&mut garbage, &mut reds);
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+            let holder = TermBuilder::new(&mut heap).int_from_i128(nitems as i128);
+            if done {
+                return Ok((holder, None));
+            }
+            table.begin_busy_delete_all(garbage);
+            let tid = if target.as_atom().is_some() {
+                table.tid_term(&mut heap)?
+            } else {
+                target
+            };
+            Ok((holder, Some(tid)))
+        },
+    )
+    .map_err(|error| err(&mut process.heap, error))?;
+    if let Some(tid) = continued_tid {
         bump_direct(process, isize::MAX);
         return Err(VmError::TrapExport(crate::ExportTrap::new(
             crate::bif_table::trap_export(crate::bif_table::BIF_ETS_INTERNAL_DELETE_ALL_2),
-            vec![tid_term, holder],
+            vec![tid, holder],
         )));
     }
     bump_direct(process, initial - reds);
@@ -1950,88 +1815,6 @@ pub(crate) fn fix_table(
 
 mod select_chunk;
 
-/// Results of one cycle of a table traversal.
-struct SelectCycle {
-    /// Objects left of the budget; below zero when the last bucket ran past it.
-    iterations_left: isize,
-    /// Where a trapped call resumes: the slot of a hash table, or on an ordered table the key
-    /// of the last object visited when the cycle stopped before the table or the range ended.
-    resume: Option<arinsal_ets::ScanPosition>,
-    /// The bucket a hash table's chunk filled in, as the slot after it.
-    chunk_slot: Option<usize>,
-    /// Hash traversal's result list, consed as matches arrive.
-    matches: Term,
-    results: Vec<Term>,
-    counted: usize,
-    /// Results a chunked call holds once the cycle is over.
-    held: usize,
-}
-
-/// What a call does with the cycle it just ran.
-enum Next {
-    /// The call returns its result.
-    Return,
-    /// The call traps and continues from the position.
-    Trap(arinsal_ets::ScanPosition),
-    /// An ordered table's chunk traps to `ets:reverse/3`, which returns the results and the
-    /// continuation after the key, or the end of the table.
-    Reverse(Option<arinsal_ets::SavedKey>),
-}
-
-/// Where a call starts.
-struct Start {
-    tid: Tid,
-    program_owner: MagicBin,
-    count: bool,
-    chunk: usize,
-    backwards: bool,
-    position: Option<arinsal_ets::ScanPosition>,
-    got: usize,
-    accum: (Term, usize),
-    safety: arinsal_ets::IterSafety,
-    tree_plan: Option<arinsal_ets::TreeScanPlan>,
-    continued: bool,
-    /// A trap continuation: the call is the resumption of a trapped traversal.
-    trapped: bool,
-}
-
-/// What an ordered table's chunk does after a cycle.
-// Port of erts/emulator/beam/erl_db_tree.c, db_select_chunk_tree_common and
-// db_select_continue_tree_common, OTP-29.1.1.
-fn tree_chunk_next(
-    plan: &arinsal_ets::TreeScanPlan,
-    chunk: usize,
-    backwards: bool,
-    continued: bool,
-    cycle: &mut SelectCycle,
-) -> Next {
-    let key = cycle.resume.take();
-    let held = cycle.held;
-    let finished = |held: usize| {
-        if held == 0 {
-            Next::Return
-        } else {
-            Next::Reverse(None)
-        }
-    };
-    if cycle.iterations_left > 0 || held == chunk {
-        return match key {
-            Some(arinsal_ets::ScanPosition::After(key)) if held == chunk => {
-                Next::Reverse(Some(key))
-            }
-            _ => finished(held),
-        };
-    }
-    match key {
-        Some(arinsal_ets::ScanPosition::After(key))
-            if !(continued && plan.past_end(backwards, key.term())) =>
-        {
-            Next::Trap(arinsal_ets::ScanPosition::After(key))
-        }
-        _ => finished(held),
-    }
-}
-
 /// `ets:select/1,2,3`, `select_reverse/2,3`, `match/1,2,3`, `match_object/1,2,3` and
 /// `select_count/2`: a cycle visits up to 1000 objects, charges a reduction for each and
 /// traps as `ets:select_trap/1` (`ets:count_trap/1`) on a hash table and as `ets:select/1`
@@ -2046,22 +1829,24 @@ fn tree_chunk_next(
 /// callbacks, db_select_continue_hash) and erl_db_tree.c (db_select_tree_common,
 /// db_select_chunk_tree_common, db_select_continue_tree_common, db_select_count_tree_common,
 /// db_select_count_continue_tree_common, ets_select_reverse), OTP-29.1.1.
-fn hash_select(
+fn ets_select(
     process: &mut Process,
-    caller_pid: Pid,
-    function: EtsBif,
-    args: &[Term],
-) -> Result<Option<Term>, VmError> {
-    let super_user = ets_super_user(process);
-    use arinsal_ets::{IterSafety, ScanPosition};
+    target: Term,
+    specification: Option<(Term, Option<Term>)>,
+    reverse: bool,
+    count: bool,
+    compile: impl FnOnce(Term) -> Result<Option<MatchProgram>, EtsError>,
+) -> Result<Term, VmError> {
+    use arinsal_ets::IterSafety;
+    use select_chunk::{HashSelectContext, TreeSelectContext};
+    let caller_pid = process.self_pid().ok_or_else(badarg)?;
     let caller = caller_pid.to_term().ok_or_else(badarg)?;
     let rt = process.runtime.ok_or_else(badarg)?;
-    let count = function == EtsBif::SelectCount;
-    let items = if args.len() == 1 {
-        if end_of_table(args[0]) {
-            return Ok(Some(Term::atom(arinsal_term::atoms::EOT)));
+    let items = if specification.is_none() {
+        if end_of_table(target) {
+            return Ok(Term::atom(arinsal_term::atoms::EOT));
         }
-        Some(select_chunk::continuation_items(args[0])?)
+        Some(select_chunk::continuation_items(target)?)
     } else {
         None
     };
@@ -2074,61 +1859,14 @@ fn hash_select(
             Ok(Term::NIL)
         }
     };
-    let iterations = arinsal_ets::HASH_SELECT_ITERATIONS;
-
-    // Cycle under the table's read lock.
-    let (start, hash, cycle, fixed_now) = {
-        let registry = rt.ets.read().unwrap();
-        let tid = match items.as_ref() {
-            Some(items) => handle(&mut process.heap, &registry, items[0])?,
-            None => handle(&mut process.heap, &registry, args[0])?,
-        };
-        let table = match registry.get_shared(&tid) {
-            Ok(table) => table,
-            // The trap target runs again with the same continuation once the table is idle.
-            Err(EtsError::Busy) => return Err(VmError::Yield),
-            Err(error) => return Err(err(&mut process.heap, error)),
-        };
-        if !allowed(&table, caller, super_user, false) {
-            return Err(badarg_cause(&mut process.heap, "access"));
-        }
-        let hash = table.is_hash();
-        let start = match () {
-            _ if items.is_some() => {
-                let items = items.as_deref().ok_or_else(badarg)?;
-                let run = if count {
-                    select_chunk::decode_count(hash, items)?
-                } else if hash {
-                    select_chunk::decode_hash(items)?
-                } else {
-                    select_chunk::decode_tree(items)?
-                };
-                let tree_plan = if hash {
-                    None
-                } else {
-                    Some(table.tree_scan_plan(run.program()?))
-                };
-                Start {
-                    tid: tid.clone(),
-                    program_owner: run.program_owner,
-                    count: run.count,
-                    chunk: run.chunk,
-                    backwards: run.backwards,
-                    position: Some(run.position),
-                    got: run.got,
-                    accum: run.accum,
-                    safety: match run.safety {
-                        Some(safety) => safety,
-                        None if hash => table.iteration_safety(caller),
-                        None => IterSafety::Safe,
-                    },
-                    tree_plan,
-                    continued: true,
-                    trapped: run.safety.is_some(),
-                }
-            }
-            _ => {
-                let chunk = match args.get(2) {
+    let group = arinsal_sched::erts_proc_sched_data_ref(process, |esdp| esdp.no() - 1)
+        .expect("ETS selection runs on a normal scheduler");
+    let target = items.as_ref().map_or(target, |items| items[0]);
+    let mut unfix = None;
+    let result = db_get_read_table(process, target, group, |table, process| {
+        Ok((|| {
+            let initial = if let Some((spec, limit)) = specification {
+                let chunk = match limit {
                     Some(limit) => limit
                         .as_small()
                         .and_then(|n| usize::try_from(n).ok())
@@ -2136,408 +1874,290 @@ fn hash_select(
                         .ok_or_else(badarg)?,
                     None => 0,
                 };
-                if args[1] == Term::NIL
-                    && function != EtsBif::Match
-                    && function != EtsBif::MatchObject
-                {
-                    return empty_result(chunk > 0).map(Some);
-                }
-                let program = match function {
-                    EtsBif::Match => MatchProgram::from_pattern(args[1], false),
-                    EtsBif::MatchObject => MatchProgram::from_pattern(args[1], true),
-                    _ => MatchProgram::compile(args[1]),
-                }
-                .map_err(|error| err(&mut process.heap, error))?;
-                let program_owner = select_chunk::new_match_program_owner(program);
-                let program = select_chunk::match_program(&program_owner).ok_or_else(badarg)?;
-                let (tree_plan, safety) = if hash {
-                    (None, table.iteration_safety(caller))
-                } else {
-                    let plan = table.tree_scan_plan(program);
-                    if plan.impossible() {
-                        return empty_result(chunk > 0).map(Some);
-                    }
-                    if plan.key_bound() {
-                        if chunk == 0 {
-                            if function != EtsBif::Select {
-                                return Ok(None);
-                            }
-                            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-                            let rows = table
-                                .select(program, false, &mut heap)
-                                .map_err(|error| err(&mut *heap.0, error))?;
-                            return TermBuilder::new(&mut heap)
-                                .list_from_iter(rows)
-                                .map(Some)
-                                .map_err(|_| badarg());
-                        }
-                        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-                        let rows = table
-                            .select_limit(program, false, usize::MAX, &mut heap)
-                            .map_err(|error| err(&mut *heap.0, error))?;
-                        if rows.is_empty() {
-                            return Ok(Some(Term::atom(arinsal_term::atoms::EOT)));
-                        }
-                        let rows = TermBuilder::new(&mut heap)
-                            .list_from_iter(rows)
-                            .map_err(|_| badarg())?;
-                        return TermBuilder::new(&mut heap)
-                            .tuple(&[rows, Term::atom(arinsal_term::atoms::EOT)])
-                            .map(Some)
-                            .map_err(|_| badarg());
-                    }
-                    (Some(plan), IterSafety::Safe)
+                let Some(program) = compile(spec).map_err(|error| err(&mut process.heap, error))?
+                else {
+                    return empty_result(chunk > 0);
                 };
-                Start {
-                    tid: tid.clone(),
-                    program_owner,
-                    count,
-                    chunk,
-                    backwards: if chunk > 0 {
-                        function == EtsBif::SelectReverse
-                    } else {
-                        function != EtsBif::SelectReverse
+                Some((program, chunk))
+            } else {
+                None
+            };
+            if table.is_hash() {
+                let context = match initial {
+                    Some((program, chunk)) => HashSelectContext {
+                        slot: None,
+                        matches: Term::NIL,
+                        got: 0,
+                        safety: None,
+                        reference: None,
+                        program,
+                        chunk,
                     },
-                    position: None,
-                    got: 0,
-                    accum: (Term::NIL, 0),
-                    safety,
-                    tree_plan,
-                    continued: false,
-                    trapped: false,
+                    None if count => select_chunk::decode_count(items.as_deref().unwrap())?,
+                    None => select_chunk::decode_hash(items.as_deref().unwrap())?,
+                };
+                let result = db_select_hash(process, table, target, &context, count, caller);
+                if context
+                    .safety
+                    .is_some_and(|safety| safety != IterSafety::Safe)
+                    && !matches!(result, Err(VmError::TrapExport(_)))
+                {
+                    unfix = Some(table.tid());
                 }
-            }
-        };
-        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-        let program = select_chunk::match_program(&start.program_owner).ok_or_else(badarg)?;
-        let mut fixed_now = false;
-        let cycle = if hash {
-            let from = match start.position.as_ref() {
-                Some(ScanPosition::Slot(slot)) => *slot,
-                Some(ScanPosition::After(_)) => return Err(badarg()),
-                None => 0,
-            };
-            let local_fix = !start.trapped && start.safety == IterSafety::Unsafe;
-            if local_fix {
-                table.local_fix_hash();
-            }
-            let plan = if start.continued {
-                arinsal_ets::HashScanPlan::all_slots()
+                result
             } else {
-                table.hash_scan_plan(program)
-            };
-            if !plan.something_can_match() {
-                if local_fix {
-                    table.local_unfix_hash();
-                }
-                return empty_result(start.chunk > 0).map(Some);
-            }
-            let cycle = if count {
-                table
-                    .hash_count_cycle(&plan, program, from)
-                    .map(|(end, counted)| SelectCycle {
-                        iterations_left: end.iterations_left,
-                        resume: end.trap_slot.map(ScanPosition::Slot),
-                        chunk_slot: end.chunk_slot,
-                        matches: Term::NIL,
-                        results: Vec::new(),
-                        counted,
-                        held: 0,
-                    })
-            } else {
-                table
-                    .match_traverse(
-                        &plan,
+                let context = match initial {
+                    Some((program, chunk)) => TreeSelectContext {
+                        last_key: None,
+                        end_condition: Term::NIL,
+                        accum: Term::NIL,
+                        got: 0,
+                        reference: None,
                         program,
-                        from,
-                        arinsal_ets::Chunk {
-                            size: start.chunk,
-                            held: start.accum.1,
-                        },
-                        start.accum.0,
-                        &mut heap,
-                    )
-                    .map(|(end, matches, held)| SelectCycle {
-                        iterations_left: end.iterations_left,
-                        resume: end.trap_slot.map(ScanPosition::Slot),
-                        chunk_slot: end.chunk_slot,
-                        matches,
-                        results: Vec::new(),
-                        counted: 0,
-                        held,
-                    })
-            };
-            // ets_select2/ets_select3 keep the table lock and local fixation until the
-            // process fixation has been installed for a trap.
-            let fix = if !start.trapped
-                && start.safety != IterSafety::Safe
-                && cycle.as_ref().is_ok_and(|cycle| cycle.resume.is_some())
-            {
-                fixed_now = true;
-                with_current_fixed_tables(process, |process_fixations, process| {
-                    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-                    fix_table(&mut heap, &table, caller, process_fixations)
-                })
-            } else {
-                Ok(())
-            };
-            if local_fix {
-                table.local_unfix_hash();
-            }
-            fix?;
-            cycle
-        } else {
-            let plan = start.tree_plan.as_ref().ok_or_else(badarg)?;
-            let after = match start.position.as_ref() {
-                Some(ScanPosition::After(key)) => Some(key.term()),
-                Some(ScanPosition::Slot(_)) => return Err(badarg()),
-                None => None,
-            };
-            if count {
-                table
-                    .tree_count_cycle(plan, program, after)
-                    .map(|(end, counted)| SelectCycle {
-                        iterations_left: end.iterations_left,
-                        resume: end.resume_key.map(ScanPosition::After),
-                        chunk_slot: None,
-                        matches: Term::NIL,
-                        results: Vec::new(),
-                        counted,
-                        held: 0,
-                    })
-            } else if start.chunk == 0 {
-                table
-                    .tree_select_cycle(plan, program, start.backwards, after, &mut heap)
-                    .map(|(end, results)| SelectCycle {
-                        iterations_left: end.iterations_left,
-                        resume: end.resume_key.map(ScanPosition::After),
-                        chunk_slot: None,
-                        matches: Term::NIL,
-                        held: results.len(),
-                        results,
-                        counted: 0,
-                    })
-            } else {
-                table
-                    .tree_chunk_cycle(
-                        plan,
-                        program,
-                        start.backwards,
-                        after,
-                        arinsal_ets::Chunk {
-                            size: start.chunk,
-                            held: start.accum.1,
-                        },
-                        &mut heap,
-                    )
-                    .map(|(end, results, held)| SelectCycle {
-                        iterations_left: end.iterations_left,
-                        resume: end.resume_key.map(ScanPosition::After),
-                        chunk_slot: None,
-                        matches: Term::NIL,
-                        results,
-                        counted: 0,
-                        held,
-                    })
-            }
-        };
-        (start, hash, cycle, fixed_now)
-    };
-    let Start {
-        tid,
-        program_owner,
-        count,
-        chunk,
-        backwards,
-        position: _,
-        got,
-        accum,
-        safety,
-        tree_plan,
-        continued,
-        trapped: was_resumed,
-    } = start;
-    let mut cycle = match cycle {
-        Ok(cycle) => cycle,
-        Err(error) => {
-            if was_resumed && safety != IterSafety::Safe {
-                unfix_table(process, rt, tid, caller);
-            }
-            return Err(err(&mut process.heap, error));
-        }
-    };
-    let next_of = |cycle: &mut SelectCycle| -> Next {
-        if let Some(plan) = &tree_plan
-            && chunk > 0
-            && !count
-        {
-            return tree_chunk_next(plan, chunk, backwards, continued, cycle);
-        }
-        match cycle.resume.take() {
-            Some(position) => Next::Trap(position),
-            None => Next::Return,
-        }
-    };
-    let next = next_of(&mut cycle);
-    if fixed_now {
-        // erl_db.c, fix_table_locked: a fixation sets F_USING_DB on the fixing process.
-        let _ = rt.publish_proc_flag(caller_pid, arinsal_sched::proc_flags::USING_DB);
-    }
-    let used = iterations - cycle.iterations_left.min(iterations);
-    match next {
-        Next::Trap(position) => {
-            let tree = matches!(position, ScanPosition::After(_));
-            let got = got + cycle.counted;
-            // A hash traversal charges all the reductions it has left (BUMP_ALL_REDS), an
-            // ordered one the objects it visited.
-            bump_direct(process, if tree { used } else { isize::MAX });
-            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-            let tid_term = rt
-                .ets
-                .read()
-                .unwrap()
-                .tid_term(&tid, &mut heap)
-                .map_err(|error| err(&mut *heap.0, error))?;
-            // Hash traversal already carries its process-heap list; ordered traversal adds its
-            // rows here because its scanner returns a page of terms.
-            let matches = if count {
-                (Term::NIL, 0)
-            } else if hash {
-                (cycle.matches, cycle.held)
-            } else {
-                accumulated(&mut heap, accum, &cycle.results)?
-            };
-            let (continuation, export) = match (&position, count) {
-                (_, true) => (
-                    select_chunk::count_trap_continuation(
-                        &mut heap,
-                        tid_term,
-                        &program_owner,
-                        &position,
-                        got,
-                        safety,
-                    )?,
-                    crate::natives::erl_db::ets_count_trap_export(),
-                ),
-                (ScanPosition::Slot(slot), false) => (
-                    select_chunk::hash_trap_continuation(
-                        &mut heap,
-                        tid_term,
-                        &program_owner,
-                        *slot,
                         chunk,
-                        matches,
-                        safety,
-                    )?,
-                    crate::natives::erl_db::ets_select_trap_export(),
-                ),
-                (ScanPosition::After(key), false) => (
-                    select_chunk::tree_trap_continuation(
-                        &mut heap,
-                        tid_term,
-                        &program_owner,
-                        chunk,
-                        backwards,
-                        key,
-                        matches,
-                    )?,
-                    crate::bif_table::trap_export(crate::bif_table::BIF_ETS_SELECT_1),
-                ),
-            };
-            return Err(VmError::TrapExport(crate::ExportTrap::new(
-                export,
-                vec![continuation],
-            )));
-        }
-        Next::Reverse(key) => {
-            let end = match (&tree_plan, &key) {
-                (Some(plan), Some(_)) => plan
-                    .end_condition_term(backwards)
-                    .map(arinsal_ets::SavedKey::new)
-                    .transpose()
-                    .map_err(saved_key_error)?,
-                _ => None,
-            };
-            bump_direct(process, used);
-            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-            let tid_term = rt
-                .ets
-                .read()
-                .unwrap()
-                .tid_term(&tid, &mut heap)
-                .map_err(|error| err(&mut *heap.0, error))?;
-            let continuation = match &key {
-                Some(key) => select_chunk::tree_continuation(
-                    &mut heap,
-                    tid_term,
-                    &program_owner,
-                    chunk,
-                    backwards,
-                    key,
-                    end.as_ref(),
-                )?,
-                None => Term::atom(arinsal_term::atoms::EOT),
-            };
-            // `bif_trap3(&ets_select_reverse_exp, p, sc.accum, NIL, continuation)`: the
-            // results newest first.
-            let (accum, _) = accumulated(&mut heap, accum, &cycle.results)?;
-            return Err(VmError::TrapExport(crate::ExportTrap::new(
-                ets_reverse_export(),
-                vec![accum, Term::NIL, continuation],
-            )));
-        }
-        Next::Return => {}
-    }
-    let unfix = was_resumed && safety != IterSafety::Safe;
-    let nothing_visited = !continued && cycle.iterations_left == iterations;
-    if !(hash && chunk > 0 && nothing_visited) {
-        bump_direct(process, used);
-    }
-    if count {
-        if unfix {
-            unfix_table(process, rt, tid, caller);
-        }
-        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-        return Ok(Some(
-            TermBuilder::new(&mut heap).int_from_i128((got + cycle.counted) as i128),
-        ));
-    }
-    let result = {
-        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-        if chunk == 0 && hash {
-            cycle.matches
-        } else if chunk == 0 {
-            // The list of an unchunked call is newest first: the results of this cycle go on the
-            // front of what the trapped cycles left.
-            let mut list = accum.0;
-            for result in cycle.results {
-                list = TermBuilder::new(&mut heap).cons(result, list);
+                        reverse,
+                    },
+                    None if count => select_chunk::decode_tree_count(items.as_deref().unwrap())?,
+                    None => select_chunk::decode_tree(items.as_deref().unwrap())?,
+                };
+                db_select_tree(process, table, target, &context, count)
             }
-            list
-        } else if !hash || nothing_visited {
-            Term::atom(arinsal_term::atoms::EOT)
-        } else {
-            let tid_term = rt
-                .ets
-                .read()
-                .unwrap()
-                .tid_term(&tid, &mut heap)
-                .map_err(|error| err(&mut *heap.0, error))?;
-            select_chunk::hash_loop_ended(
-                &mut heap,
-                tid_term,
-                &program_owner,
-                chunk,
-                (cycle.matches, cycle.held),
-                cycle.chunk_slot,
-                continued,
-            )?
-        }
-    };
-    if unfix {
+        })())
+    })
+    .map_err(|error| err(&mut process.heap, error))?;
+    if let Some(tid) = unfix {
         unfix_table(process, rt, tid, caller);
     }
-    Ok(Some(result))
+    result
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_select_hash, db_select_continue_hash,
+// db_select_count_hash, select_chunk_on_loop_ended, on_simple_trap), OTP-29.1.1.
+fn db_select_hash(
+    process: &mut Process,
+    table: &Table,
+    target: Term,
+    context: &select_chunk::HashSelectContext,
+    count: bool,
+    caller: Term,
+) -> Result<Term, VmError> {
+    use arinsal_ets::{HASH_SELECT_ITERATIONS, IterSafety};
+
+    let program = &context.program;
+    let safety = context
+        .safety
+        .unwrap_or_else(|| table.iteration_safety(caller));
+    let local_fix = context.safety.is_none() && safety == IterSafety::Unsafe;
+    if local_fix {
+        table.local_fix_hash();
+    }
+    let scan = if count {
+        table
+            .db_select_count_hash(program, context.slot)
+            .map(|(end, counted)| (end, Term::NIL, context.got + counted))
+    } else {
+        table.db_select_hash(
+            program,
+            context.slot,
+            arinsal_ets::Chunk {
+                size: context.chunk,
+                held: context.got,
+            },
+            context.matches,
+            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
+        )
+    };
+    // ets_select2/3 install the process fixation while the local fixation is held.
+    let fixed = if context.safety.is_none()
+        && safety != IterSafety::Safe
+        && scan.as_ref().is_ok_and(|(end, ..)| end.trap_slot.is_some())
+    {
+        with_current_fixed_tables(process, |fixations, process| {
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+            fix_table(&mut heap, table, caller, fixations)
+        })
+        .map(|()| true)
+    } else {
+        Ok(false)
+    };
+    if local_fix {
+        table.local_unfix_hash();
+    }
+    if fixed? {
+        let runtime = process.runtime.ok_or_else(badarg)?;
+        let pid = process.self_pid().ok_or_else(badarg)?;
+        let _ = runtime.publish_proc_flag(pid, arinsal_sched::proc_flags::USING_DB);
+    }
+    let (end, matches, got) = scan.map_err(|error| err(&mut process.heap, error))?;
+    let visited = HASH_SELECT_ITERATIONS - end.iterations_left;
+    let eot = Term::atom(arinsal_term::atoms::EOT);
+    if let Some(slot) = end.trap_slot {
+        bump_direct(process, isize::MAX);
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+        let tid = if context.reference.is_none() && target.as_atom().is_some() {
+            table
+                .tid_term(&mut heap)
+                .map_err(|error| err(&mut *heap.0, error))?
+        } else {
+            target
+        };
+        let reference = context
+            .reference
+            .unwrap_or_else(|| program.reference(&mut heap));
+        let (continuation, export) = if count {
+            let continuation = select_chunk::count_trap_continuation(
+                &mut heap, tid, reference, slot, got, safety,
+            )?;
+            (
+                continuation,
+                crate::natives::erl_db::ets_count_trap_export(),
+            )
+        } else {
+            let continuation = select_chunk::hash_trap_continuation(
+                &mut heap,
+                tid,
+                reference,
+                slot,
+                context.chunk,
+                (matches, got),
+                safety,
+            )?;
+            (
+                continuation,
+                crate::natives::erl_db::ets_select_trap_export(),
+            )
+        };
+        return Err(VmError::TrapExport(crate::ExportTrap::new(
+            export,
+            vec![continuation],
+        )));
+    }
+    if context.chunk != 0 && context.reference.is_none() && visited == 0 {
+        return Ok(eot);
+    }
+    bump_direct(process, visited);
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+    if count {
+        return Ok(TermBuilder::new(&mut heap).int_from_i128(got as i128));
+    }
+    if context.chunk == 0 {
+        return Ok(matches);
+    }
+    let tid = if context.reference.is_none() && target.as_atom().is_some() {
+        table
+            .tid_term(&mut heap)
+            .map_err(|error| err(&mut *heap.0, error))?
+    } else {
+        target
+    };
+    select_chunk::hash_loop_ended(
+        &mut heap,
+        tid,
+        program,
+        context.chunk,
+        (matches, got),
+        end.chunk_slot,
+        context.reference,
+    )
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_tree_common, db_select_chunk_tree_common,
+// db_select_continue_tree_common, db_select_count_tree_common), OTP-29.1.1.
+fn db_select_tree(
+    process: &mut Process,
+    table: &Table,
+    target: Term,
+    context: &select_chunk::TreeSelectContext,
+    count: bool,
+) -> Result<Term, VmError> {
+    use arinsal_ets::TREE_SELECT_ITERATIONS;
+
+    let program = &context.program;
+    let chunk = context.chunk;
+    let backwards = context.reverse != (chunk == 0);
+    let (end, accum, got) = if count {
+        table
+            .db_select_count_tree(program, context.last_key)
+            .map(|(end, counted)| (end, Term::NIL, context.got + counted))
+    } else {
+        table.db_select_tree(
+            program,
+            backwards,
+            context.last_key,
+            (chunk, context.got, context.accum),
+            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
+        )
+    }
+    .map_err(|error| err(&mut process.heap, error))?;
+    bump_direct(process, TREE_SELECT_ITERATIONS - end.iterations_left);
+    let page_full = chunk > 0 && got == chunk;
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+    let eot = Term::atom(arinsal_term::atoms::EOT);
+    let mut continuation = eot;
+    if let Some(key) = &end.resume_key
+        && (page_full
+            || context.reference.is_none()
+            || !arinsal_ets::past_end_condition(context.end_condition, backwards, key.term()))
+    {
+        let bound = if context.reference.is_some() {
+            context.end_condition
+        } else {
+            copy_term(end.end_condition, &mut heap).map_err(|_| badarg())?
+        };
+        let reference = context
+            .reference
+            .unwrap_or_else(|| program.reference(&mut heap));
+        let (term, export) = if count {
+            let term = select_chunk::tree_count_continuation(
+                &mut heap, target, reference, key, bound, got,
+            )?;
+            (term, crate::natives::erl_db::ets_count_trap_export())
+        } else {
+            let term = select_chunk::tree_continuation(
+                &mut heap,
+                target,
+                reference,
+                chunk,
+                context.reverse,
+                key,
+                bound,
+                if page_full {
+                    (Term::NIL, 0)
+                } else {
+                    (accum, got)
+                },
+            )?;
+            (
+                term,
+                crate::bif_table::trap_export(crate::bif_table::BIF_ETS_SELECT_1),
+            )
+        };
+        if !page_full {
+            return Err(VmError::TrapExport(crate::ExportTrap::new(
+                export,
+                vec![term],
+            )));
+        }
+        continuation = term;
+    }
+    if count {
+        return Ok(TermBuilder::new(&mut heap).int_from_i128(got as i128));
+    }
+    if chunk == 0 {
+        return Ok(accum);
+    }
+    if got == 0 {
+        return Ok(eot);
+    }
+    if end.key_bound {
+        return TermBuilder::new(&mut heap)
+            .tuple(&[accum, eot])
+            .map_err(|_| badarg());
+    }
+    Err(VmError::TrapExport(crate::ExportTrap::new(
+        ets_reverse_export(),
+        vec![accum, Term::NIL, continuation],
+    )))
 }
 
 /// Run the OTP hash or ordered `select_delete` / `select_replace` traversal.
@@ -2545,289 +2165,279 @@ fn hash_select(
 // ets_select_delete_trap_1, ets_select_replace_2, ets_select_replace_1),
 // erl_db_hash.c (db_select_delete_hash, db_select_replace_hash), and erl_db_tree.c
 // (db_select_delete_tree_common, db_select_replace_tree_common), OTP-29.1.1.
-fn select_modify(
+pub(crate) fn ets_select_modify(
     process: &mut Process,
-    caller_pid: Pid,
-    function: EtsBif,
-    args: &[Term],
+    target: Term,
+    specification: Option<Term>,
+    operation: arinsal_ets::SelectModify,
 ) -> Result<Term, VmError> {
     use arinsal_ets::{IterSafety, ScanPosition, SelectModify};
-    let operation = match function {
-        EtsBif::InternalSelectDelete | EtsBif::SelectDeleteTrap => SelectModify::Delete,
-        EtsBif::SelectReplace | EtsBif::SelectReplaceTrap => SelectModify::Replace,
-        _ => return Err(badarg()),
-    };
-    let continuing = matches!(
-        function,
-        EtsBif::SelectDeleteTrap | EtsBif::SelectReplaceTrap
-    );
+    let continuing = specification.is_none();
     let continuation_items = if continuing {
-        Some(select_chunk::continuation_items(args[0])?)
+        Some(select_chunk::continuation_items(target)?)
     } else {
         None
     };
     let rt = process.runtime.ok_or_else(badarg)?;
+    let caller_pid = process.self_pid().ok_or_else(badarg)?;
     let caller = caller_pid.to_term().ok_or_else(badarg)?;
-    let registry = rt.ets.read().unwrap();
-    let target = continuation_items
-        .as_ref()
-        .map_or(args[0], |items| items[0]);
-    let tid = handle(&mut process.heap, &registry, target)?;
-    let read_locked = tid
-        .with_table_lock(|table| table.options().is_fine_locked_hash())
-        .ok_or_else(badarg)?;
-    let lock = if read_locked {
-        registry.get_shared(&tid).map(TableGuard::Read)
-    } else {
-        registry.get_mut(&tid).map(TableGuard::Write)
-    };
-    let mut table = match lock {
-        Ok(table) => table,
-        Err(EtsError::Busy) if continuing => {
-            let export = match operation {
-                SelectModify::Delete => crate::natives::erl_db::ets_select_delete_trap_export(),
-                SelectModify::Replace => crate::natives::erl_db::ets_replace_trap_export(),
-            };
-            return Err(VmError::TrapExport(crate::ExportTrap::new(
-                export,
-                vec![args[0]],
-            )));
-        }
-        Err(error) => return Err(err(&mut process.heap, error)),
-    };
-    if !allowed(&table, caller, ets_super_user(process), true) {
-        return Err(badarg_cause(&mut process.heap, "access"));
-    }
-    if operation == SelectModify::Replace && table.options.table_type == TableType::Bag {
-        return Err(badarg_cause(&mut process.heap, "table_type"));
-    }
-    if table.is_busy() {
-        return Err(VmError::Yield);
-    }
-
-    let hash = table.is_hash();
-    let (program_owner, mut total, safety, hash_from, tree_after) = if let Some(items) =
-        continuation_items.as_ref()
-    {
-        if hash {
-            let run = select_chunk::decode_count(true, items)?;
-            let safety = run.safety.ok_or_else(badarg)?;
-            let ScanPosition::Slot(slot) = run.position else {
-                return Err(badarg());
-            };
-            (run.program_owner, run.got, safety, slot, None)
-        } else {
-            if items.len() != 5 {
-                return Err(badarg());
+    let target = continuation_items.as_ref().map_or(target, |items| items[0]);
+    let group = arinsal_sched::erts_proc_sched_data_ref(process, |esdp| esdp.no() - 1)
+        .expect("ETS selection runs on a normal scheduler");
+    let result = db_get_write_table(
+        process,
+        target,
+        group,
+        |shared, group| {
+            if shared.options().is_fine_locked_hash() {
+                TableGuard::Read(shared.read_at(group))
+            } else {
+                TableGuard::Write(shared.write())
             }
-            let total = items[4]
-                .as_small()
-                .map(i128::from)
-                .or_else(|| arinsal_term::raw::bignum_to_i128(items[4]))
-                .and_then(|value| usize::try_from(value).ok())
-                .ok_or_else(badarg)?;
-            let owner = select_chunk::match_program_from_reference(items[3]).ok_or_else(badarg)?;
-            (
-                owner,
-                total,
-                IterSafety::Safe,
-                usize::MAX,
-                Some(arinsal_ets::SavedKey::new(items[1]).map_err(saved_key_error)?),
-            )
-        }
-    } else {
-        let [_, specification] = args else {
-            return Err(badarg());
-        };
-        if *specification == Term::NIL {
-            return Term::small(0).ok_or_else(badarg);
-        }
-        if function == EtsBif::SelectReplace && table.options.table_type == TableType::Bag {
-            return Err(badarg_cause(&mut process.heap, "table_type"));
-        }
-        let program =
-            MatchProgram::compile(*specification).map_err(|error| err(&mut process.heap, error))?;
-        let owner = select_chunk::new_match_program_owner(program);
-        (
-            owner,
-            0,
-            if hash {
-                table.iteration_safety(caller)
-            } else {
-                IterSafety::Safe
-            },
-            0,
-            None,
-        )
-    };
-    let program = select_chunk::match_program(&program_owner).ok_or_else(badarg)?;
-    let tree_plan = (!hash).then(|| table.tree_scan_plan(program));
-    if tree_plan
-        .as_ref()
-        .is_some_and(arinsal_ets::TreeScanPlan::impossible)
-    {
-        return Ok(
-            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                .int_from_i128(total as i128),
-        );
-    }
+        },
+        |table, process| {
+            Ok((|| {
+                if operation == SelectModify::Replace && table.options.table_type == TableType::Bag
+                {
+                    return Err(badarg_cause(&mut process.heap, "table_type"));
+                }
 
-    let (trap_position, iterations_left, changed) = if hash {
-        let fixated_by_me = if continuing {
-            usize::from(
-                table.options.protection == Protection::Public
-                    || !arinsal_term::exact_eq(table.options.owner, caller),
-            )
-        } else {
-            usize::from(table.options.write_concurrency != WriteConcurrency::Disabled)
-        };
-        let local_fix = !continuing && safety == IterSafety::Unsafe;
-        if local_fix {
-            table.local_fix_hash();
-        }
-        let cycle = (|| {
-            let plan = if continuing {
-                arinsal_ets::HashScanPlan::all_slots()
-            } else {
-                table.hash_scan_plan(program)
-            };
-            let scheduler_reductions =
-                if operation == SelectModify::Delete && table.options.decentralized_counters {
-                    arinsal_sched::erts_proc_sched_data_ref(process, |esdp| esdp.reductions())
-                        .unwrap_or_default()
+                let hash = table.is_hash();
+                let (program, reference, mut total, safety, hash_from, tree_after) =
+                    if let Some(items) = continuation_items.as_ref() {
+                        if hash {
+                            let run = select_chunk::decode_count(items)?;
+                            let safety = run.safety.ok_or_else(badarg)?;
+                            (run.program, run.reference, run.got, safety, run.slot, None)
+                        } else {
+                            let run = select_chunk::decode_tree_count(items)?;
+                            (
+                                run.program,
+                                run.reference,
+                                run.got,
+                                IterSafety::Safe,
+                                None,
+                                run.last_key.map(|key| (key, run.end_condition)),
+                            )
+                        }
+                    } else {
+                        let specification =
+                            specification.expect("initial ETS selection has a specification");
+                        if specification == Term::NIL {
+                            return Term::small(0).ok_or_else(badarg);
+                        }
+                        let program = MatchProgram::compile(specification)
+                            .map_err(|error| err(&mut process.heap, error))?;
+                        (
+                            program,
+                            None,
+                            0,
+                            if hash {
+                                table.iteration_safety(caller)
+                            } else {
+                                IterSafety::Safe
+                            },
+                            None,
+                            None,
+                        )
+                    };
+                let (trap_position, iterations_left, changed, end_condition, key_bound) = if hash {
+                    let fixated_by_me = if continuing {
+                        usize::from(
+                            table.options.protection == Protection::Public
+                                || !arinsal_term::exact_eq(table.options.owner, caller),
+                        )
+                    } else {
+                        usize::from(table.options.write_concurrency != WriteConcurrency::Disabled)
+                    };
+                    let local_fix = !continuing && safety == IterSafety::Unsafe;
+                    if local_fix {
+                        table.local_fix_hash();
+                    }
+                    let cycle = (|| {
+                        let scheduler_reductions = if operation == SelectModify::Delete
+                            && table.options.decentralized_counters
+                        {
+                            arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+                                esdp.reductions()
+                            })
+                            .unwrap_or_default()
+                        } else {
+                            0
+                        };
+                        let (end, changed) = match &mut *table {
+                            TableGuard::Read(table) => table.hash_modify_cycle_shared(
+                                &program,
+                                operation,
+                                hash_from,
+                                fixated_by_me,
+                                scheduler_reductions,
+                                total,
+                            ),
+                            TableGuard::Write(table) => table.hash_modify_cycle(
+                                &program,
+                                operation,
+                                hash_from,
+                                fixated_by_me,
+                                scheduler_reductions,
+                                total,
+                            ),
+                        }
+                        .map_err(|error| err(&mut process.heap, error))?;
+                        if end.trap_slot.is_some() && !continuing && safety != IterSafety::Safe {
+                            with_current_fixed_tables(process, |process_fixations, process| {
+                                let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+                                fix_table(&mut heap, table, caller, process_fixations)
+                            })?;
+                            let _ = rt
+                                .publish_proc_flag(caller_pid, arinsal_sched::proc_flags::USING_DB);
+                        }
+                        Ok::<_, VmError>((end, changed))
+                    })();
+                    if local_fix {
+                        table.local_unfix_hash();
+                    }
+                    let (end, changed) = cycle?;
+                    (
+                        end.trap_slot.map(ScanPosition::Slot),
+                        end.iterations_left,
+                        changed,
+                        Term::NIL,
+                        false,
+                    )
                 } else {
-                    0
+                    let (end, end_condition) = table
+                        .tree_modify_cycle(&program, operation, tree_after)
+                        .map_err(|error| err(&mut process.heap, error))?;
+                    let changed = end.changed;
+                    (
+                        end.resume_key.map(ScanPosition::After),
+                        end.iterations_left,
+                        changed,
+                        end_condition,
+                        end.key_bound,
+                    )
                 };
-            let (end, changed) = match &mut table {
-                TableGuard::Read(table) => table.hash_modify_cycle_shared(
-                    &plan,
-                    program,
-                    operation,
-                    hash_from,
-                    fixated_by_me,
-                    scheduler_reductions,
-                ),
-                TableGuard::Write(table) => table.hash_modify_cycle(
-                    &plan,
-                    program,
-                    operation,
-                    hash_from,
-                    fixated_by_me,
-                    scheduler_reductions,
-                ),
-            }
-            .map_err(|error| err(&mut process.heap, error))?;
-            if end.trap_slot.is_some() && !continuing && safety != IterSafety::Safe {
-                with_current_fixed_tables(process, |process_fixations, process| {
+                total += changed;
+                let used = arinsal_ets::HASH_SELECT_ITERATIONS - iterations_left;
+                let charge = if key_bound {
+                    0
+                } else if operation == SelectModify::Replace {
+                    let replaced = if hash { total } else { changed };
+                    (used + replaced.min(2000) as isize).min(2000)
+                } else {
+                    used
+                };
+                if let Some(position) = trap_position {
+                    bump_direct(process, if hash { isize::MAX } else { charge });
                     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-                    fix_table(&mut heap, &table, caller, process_fixations)
-                })?;
-                let _ = rt.publish_proc_flag(caller_pid, arinsal_sched::proc_flags::USING_DB);
+                    // on_simple_trap converts a name using the table already locked by the BIF.
+                    let tid_term = if hash && reference.is_none() && target.as_atom().is_some() {
+                        table
+                            .tid_term(&mut heap)
+                            .map_err(|error| err(&mut *heap.0, error))?
+                    } else {
+                        target
+                    };
+                    let reference = reference.unwrap_or_else(|| program.reference(&mut heap));
+                    let continuation = match position {
+                        ScanPosition::Slot(slot) => select_chunk::count_trap_continuation(
+                            &mut heap, tid_term, reference, slot, total, safety,
+                        )?,
+                        ScanPosition::After(key) => {
+                            let end = if continuing {
+                                end_condition
+                            } else {
+                                copy_term(end_condition, &mut heap).map_err(|_| badarg())?
+                            };
+                            select_chunk::tree_count_continuation(
+                                &mut heap, tid_term, reference, &key, end, total,
+                            )?
+                        }
+                    };
+                    let export = match operation {
+                        SelectModify::Delete => {
+                            crate::natives::erl_db::ets_select_delete_trap_export()
+                        }
+                        SelectModify::Replace => crate::natives::erl_db::ets_replace_trap_export(),
+                    };
+                    return Err(VmError::TrapExport(crate::ExportTrap::new(
+                        export,
+                        vec![continuation],
+                    )));
+                }
+                bump_direct(process, charge);
+                if continuing && hash && safety != IterSafety::Safe {
+                    with_current_fixed_tables(process, |process_fixations, _| {
+                        unfix_table_locked(table, caller, process_fixations)
+                    })
+                    .map_err(|error| err(&mut process.heap, error))?;
+                }
+                Ok(
+                    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+                        .int_from_i128(total as i128),
+                )
+            })())
+        },
+    );
+    result.map_err(|error| err(&mut process.heap, error))?
+}
+
+/// Resume selection with the continuation's table and match program.
+// Port of erts/emulator/beam/erl_db.c (ets_select1, ets_select_trap_1, ets_select_count_1), OTP-29.1.1.
+pub(crate) fn ets_select1(
+    process: &mut Process,
+    continuation: Term,
+    count: bool,
+) -> Result<Term, VmError> {
+    ets_select(process, continuation, None, false, count, |spec| {
+        MatchProgram::compile(spec).map(Some)
+    })
+}
+
+/// Start a full or chunked selection.
+// Port of erts/emulator/beam/erl_db.c (ets_select2, ets_select3, ets_select_reverse_2/3, ets_select_count_2), OTP-29.1.1.
+pub(crate) fn ets_select2(
+    process: &mut Process,
+    table: Term,
+    spec: Term,
+    chunk: Option<Term>,
+    reverse: bool,
+    count: bool,
+) -> Result<Term, VmError> {
+    ets_select(
+        process,
+        table,
+        Some((spec, chunk)),
+        reverse,
+        count,
+        |spec| {
+            if spec == Term::NIL {
+                Ok(None)
+            } else {
+                MatchProgram::compile(spec).map(Some)
             }
-            Ok::<_, VmError>((end, changed))
-        })();
-        if local_fix {
-            table.local_unfix_hash();
-        }
-        let (end, changed) = cycle?;
-        (
-            end.trap_slot.map(ScanPosition::Slot),
-            end.iterations_left,
-            changed,
-        )
-    } else {
-        let plan = tree_plan.as_ref().ok_or_else(badarg)?;
-        let end = table
-            .tree_modify_cycle(
-                plan,
-                program,
-                operation,
-                tree_after.as_ref().map(arinsal_ets::SavedKey::term),
-            )
-            .map_err(|error| err(&mut process.heap, error))?;
-        let changed = end.changed;
-        (
-            end.resume_key.map(ScanPosition::After),
-            end.iterations_left,
-            changed,
-        )
-    };
-    total += changed;
-    let used = arinsal_ets::HASH_SELECT_ITERATIONS - iterations_left;
-    if let Some(position) = trap_position {
-        let charge = if hash {
-            isize::MAX
-        } else if operation == SelectModify::Replace {
-            (used + changed as isize).min(2000)
-        } else {
-            used
-        };
-        bump_direct(process, charge);
-        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-        // on_simple_trap converts a name using the table already locked by the BIF.
-        let tid_term = if target.as_atom().is_some() {
-            table
-                .tid_term(&mut heap)
-                .map_err(|error| err(&mut *heap.0, error))?
-        } else {
-            target
-        };
-        let reference = select_chunk::match_program_reference(&mut heap, &program_owner);
-        let continuation = match position {
-            ScanPosition::Slot(slot) => select_chunk::count_trap_continuation(
-                &mut heap,
-                tid_term,
-                &program_owner,
-                &ScanPosition::Slot(slot),
-                total,
-                safety,
-            )?,
-            ScanPosition::After(key) => {
-                let key = copy_term(key.term(), &mut heap).map_err(|_| badarg())?;
-                let end = tree_plan
-                    .as_ref()
-                    .and_then(|plan| plan.end_condition_term(true))
-                    .map(|end| copy_term(end, &mut heap).map_err(|_| badarg()))
-                    .transpose()?
-                    .unwrap_or(Term::NIL);
-                let total = TermBuilder::new(&mut heap).int_from_i128(total as i128);
-                TermBuilder::new(&mut heap)
-                    .tuple(&[tid_term, key, end, reference, total])
-                    .map_err(|_| badarg())?
-            }
-        };
-        let export = match operation {
-            SelectModify::Delete => crate::natives::erl_db::ets_select_delete_trap_export(),
-            SelectModify::Replace => crate::natives::erl_db::ets_replace_trap_export(),
-        };
-        return Err(VmError::TrapExport(crate::ExportTrap::new(
-            export,
-            vec![continuation],
-        )));
-    }
-    if operation == SelectModify::Replace {
-        let charge = (used + changed as isize).min(2000);
-        bump_direct(process, charge);
-    } else {
-        bump_direct(process, used);
-    }
-    if continuing && hash && safety != IterSafety::Safe {
-        with_current_fixed_tables(process, |process_fixations, _| {
-            unfix_table_locked(&mut table, caller, process_fixations)
-        })
-        .map_err(|error| err(&mut process.heap, error))?;
-    }
-    Ok(
-        TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-            .int_from_i128(total as i128),
+        },
     )
 }
 
-/// `ets_select2`: run `ets:select/2` through `db_select_hash` or `db_select_tree`.
-// Port of erts/emulator/beam/erl_db.c (`ets_select2`), OTP-29.1.1.
-pub(crate) fn ets_select2(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
-    let caller = process.self_pid().ok_or_else(badarg)?;
-    hash_select(process, caller, EtsBif::Select, args)?.ok_or_else(badarg)
+/// Select pattern bindings or their complete matching objects.
+// Port of erts/emulator/beam/erl_db.c (ets_match_2/3, ets_match_object_2/3), OTP-29.1.1.
+pub(crate) fn ets_match(
+    process: &mut Process,
+    table: Term,
+    pattern: Term,
+    chunk: Option<Term>,
+    objects: bool,
+) -> Result<Term, VmError> {
+    ets_select(
+        process,
+        table,
+        Some((pattern, chunk)),
+        false,
+        false,
+        |pattern| MatchProgram::from_pattern(pattern, objects).map(Some),
+    )
 }
 
 // Port of erts/emulator/beam/erl_db.c (unfix_table_locked), OTP-29.1.1.
@@ -2842,19 +2452,6 @@ pub(crate) fn unfix_table_locked(
             table.safe_fixtable_for_at(caller, false, Term::NIL, Term::NIL, process)
         }
     }
-}
-
-/// Add ordered-table rows to a trapped call's list; hash traversal already built its list.
-fn accumulated<H: HeapAlloc>(
-    heap: &mut H,
-    accum: (Term, usize),
-    results: &[Term],
-) -> Result<(Term, usize), VmError> {
-    let mut list = accum.0;
-    for &result in results {
-        list = TermBuilder::new(heap).cons(result, list);
-    }
-    Ok((list, accum.1 + results.len()))
 }
 
 /// Release the fixation a trapped traversal held.
@@ -3045,7 +2642,7 @@ pub(crate) fn info_counters(
         [table, _] => (*table, None),
         _ => return Ok(None),
     };
-    let registry = RegistryAccess::Shared(rt.ets.read().unwrap());
+    let registry = rt.ets.read().unwrap();
     let tid = match resolve(&registry, table_arg) {
         Ok(tid) => tid,
         Err(ResolveFail::Missing) => {
@@ -3150,657 +2747,74 @@ pub(crate) fn info_counters(
         .map_err(|error| err(&mut process.heap, error))
 }
 
-/// Run one ETS BIF. `ctx` is only present on the scheduler path: erts sends messages
-/// (give_away, request_all) and traps (delete) through the process, so those need it; every
-/// other table operation runs from the caller pid alone, as erts runs them from BeamAsm.
-fn call_inner(
+/// Apply element replacements inside the table's write-record lock.
+// Port of erts/emulator/beam/erl_db.c (do_update_element, ets_update_element_3/4), OTP-29.1.1.
+pub(crate) fn ets_update_element(
     process: &mut Process,
-    mut ctx: Option<&mut RunCtx<'_, crate::Process>>,
-    caller_pid: Pid,
-    function: EtsBif,
-    args: &[Term],
+    target: Term,
+    key: Term,
+    operations: Term,
+    default: Option<Term>,
+    group: usize,
 ) -> Result<Term, VmError> {
-    let super_user = ets_super_user(process);
-    let caller = caller_pid.to_term().ok_or_else(badarg)?;
-    if function == EtsBif::MatchSpecTest {
-        // Port of erts/emulator/beam/erl_db_util.c
-        // (`match_spec_test_3`, `match_spec_test`), OTP-29.1.1.
-        let [against, specification, dialect] = args else {
-            return Err(badarg());
-        };
-        let dialect = match dialect.as_atom() {
-            Some(value) if Some(value) == ETS_ATOMS.get("table").copied() => MatchDialect::Table,
-            Some(value) if Some(value) == ETS_ATOMS.get("trace").copied() => MatchDialect::Trace,
-            _ => return Err(badarg()),
-        };
-        let seq_token = crate::seq_trace::get_token_term(process, caller_pid)?;
-        let trace_control_word =
-            Term::small(crate::natives::sys::trace_control_word_value(process))
-                .ok_or_else(badarg)?;
-        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-        return arinsal_ets::match_spec::match_spec_test(
-            *against,
-            *specification,
-            dialect,
-            &mut heap,
-            &ProcessMatchContext(caller, trace_control_word, seq_token),
-        )
-        .map_err(|error| err(&mut *heap.0, error));
-    }
-    if function == EtsBif::SuperUser {
-        let [flag] = args else {
-            return Err(badarg());
-        };
-        // Port of erts/emulator/beam/erl_db.c:4712-4721 (erts_internal_ets_super_user_1),
-        // OTP-29.1.1.
-        let on = if *flag == Term::atom(arinsal_term::atoms::TRUE) {
-            true
-        } else if *flag == Term::atom(arinsal_term::atoms::FALSE) {
-            false
-        } else {
-            return Err(badarg());
-        };
-        process
-            .heap
-            .set_flag(arinsal_term::pflags::F_ETS_SUPER_USER, on);
-        return Ok(Term::atom(arinsal_term::atoms::OK));
-    }
-    if ctx.is_some()
-        && gated_by_busy(function)
-        && let Some(&target) = args.first()
-    {
-        help_busy_table(process, target, false)?;
-    }
-    if matches!(
-        (function, args.len()),
-        (EtsBif::Delete, 1) | (EtsBif::InternalDeleteAll, 2)
-    ) {
-        return delete_or_clear(
-            process,
-            ctx.as_deref_mut(),
-            function,
-            args,
-            caller,
-            caller_pid,
-        );
-    }
-    if function == EtsBif::GiveAway {
-        return give_away(
-            process,
-            ctx.as_deref_mut().ok_or_else(needs_context)?,
-            caller,
-            caller_pid,
-            args,
-        );
-    }
-    if matches!(
-        (function, args.len()),
-        (
-            EtsBif::Select
-                | EtsBif::SelectReverse
-                | EtsBif::Match
-                | EtsBif::MatchObject
-                | EtsBif::SelectCount,
-            2
-        ) | (
-            EtsBif::Select | EtsBif::SelectReverse | EtsBif::Match | EtsBif::MatchObject,
-            1 | 3
-        ) | (EtsBif::SelectCount, 1)
-    ) && let Some(value) = hash_select(process, caller_pid, function, args)?
-    {
-        return Ok(value);
-    }
-    if matches!(
-        (function, args.len()),
-        (EtsBif::InternalSelectDelete | EtsBif::SelectReplace, 2)
-            | (EtsBif::SelectDeleteTrap | EtsBif::SelectReplaceTrap, 1)
-    ) {
-        return select_modify(process, caller_pid, function, args);
-    }
-    let rt = process.runtime.as_ref().ok_or_else(badarg)?;
-    // Port of erts/emulator/beam/erl_db.c (db_lock), OTP-29.1.1: table operations
-    // lock only their table; the registry is exclusive only while its maps change.
-    let exclusive = matches!(
-        (function, args.len()),
-        (EtsBif::New, _) | (EtsBif::Delete, 1)
-    );
-    let mut registry = if exclusive {
-        RegistryAccess::Exclusive(rt.ets.write().unwrap())
-    } else {
-        RegistryAccess::Shared(rt.ets.read().unwrap())
-    };
-    let table_refn = (function == EtsBif::New)
-        .then(|| arinsal_sched::unique::ordinary_ref_words(process.next_ref()));
-    let match_program_refn = (function == EtsBif::MatchSpecCompile)
-        .then(|| arinsal_sched::unique::ordinary_ref_words(process.next_ref()));
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    match (function, args) {
-        (EtsBif::New, [name, options]) => {
-            // Port of erts/emulator/beam/erl_db.c (ets_new_2 option state), OTP-29.1.1.
-            let mut opts = TableOptions {
-                name: name.as_atom().ok_or_else(badarg)?,
-                named_table: false,
-                table_type: TableType::Set,
-                keypos: 1,
-                protection: Protection::Protected,
-                owner: caller,
-                heir: None,
-                read_concurrency: false,
-                write_concurrency: WriteConcurrency::Disabled,
-                decentralized_counters: false,
-                compressed: false,
-            };
-            let mut decentralized_counters_option = None;
-            for option in list(*options).ok_or_else(badarg)? {
-                if option == Term::atom(arinsal_term::atoms::NAMED_TABLE) {
-                    opts.named_table = true;
-                } else if option == Term::atom(arinsal_term::atoms::SET) {
-                    opts.table_type = TableType::Set;
-                } else if option == Term::atom(arinsal_term::atoms::ORDERED_SET) {
-                    opts.table_type = TableType::OrderedSet;
-                    opts.decentralized_counters = true;
-                } else if option == Term::atom(arinsal_term::atoms::BAG) {
-                    opts.table_type = TableType::Bag;
-                } else if option == Term::atom(arinsal_term::atoms::DUPLICATE_BAG) {
-                    opts.table_type = TableType::DuplicateBag;
-                } else if option == Term::atom(arinsal_term::atoms::PRIVATE) {
-                    opts.protection = Protection::Private;
-                } else if option == Term::atom(arinsal_term::atoms::PROTECTED) {
-                    opts.protection = Protection::Protected;
-                } else if option == Term::atom(arinsal_term::atoms::PUBLIC) {
-                    opts.protection = Protection::Public;
-                } else if option == Term::atom(arinsal_term::atoms::COMPRESSED) {
-                    opts.compressed = true;
-                // SAFETY: this option is still in the caller's live process heap.
-                } else if let Some(pair) = unsafe { option.tuple_ref() } {
-                    if pair.len() < 2 || pair.len() > 3 {
-                        return Err(badarg());
-                    }
-                    let key = pair.get(0).unwrap().as_atom().ok_or_else(badarg)?;
-                    let value = pair.get(1).unwrap();
-                    if pair.len() == 3 && Some(key) != ETS_ATOMS.get("heir").copied() {
-                        return Err(badarg());
-                    }
-                    if Some(key) == ETS_ATOMS.get("keypos").copied() {
-                        opts.keypos = usize::try_from(value.as_small().ok_or_else(badarg)?)
-                            .map_err(|_| badarg())?
-                    } else if Some(key) == ETS_ATOMS.get("read_concurrency").copied() {
-                        opts.read_concurrency = boolean(value)?;
-                    } else if Some(key) == ETS_ATOMS.get("write_concurrency").copied() {
-                        opts.write_concurrency = if value.as_atom()
-                            == Some(arinsal_term::atoms::TRUE)
-                        {
-                            WriteConcurrency::Enabled
-                        } else if value.as_atom() == ETS_ATOMS.get("auto").copied() {
-                            WriteConcurrency::Auto
-                        } else if let Ok(arinsal_etf::OwnedTerm::Tuple(ref parts)) =
-                            arinsal_term::to_owned(value)
-                            && let [
-                                arinsal_etf::OwnedTerm::Atom(name),
-                                arinsal_etf::OwnedTerm::Int(count),
-                            ] = parts.as_slice()
-                            && name == "debug_hash_fixed_number_of_locks"
-                            && (1..=32_768).contains(count)
-                        {
-                            // Port of erts/emulator/beam/erl_db.c, OTP-29.1.1.
-                            opts.decentralized_counters = true;
-                            let count = *count as usize;
-                            // Port of erts/emulator/beam/erl_db_hash.c:
-                            // lock arrays round down to the nearest power of two.
-                            WriteConcurrency::Fixed(1 << (usize::BITS - 1 - count.leading_zeros()))
-                        } else if value.as_atom() == Some(arinsal_term::atoms::FALSE) {
-                            WriteConcurrency::Disabled
-                        } else {
-                            return Err(badarg());
-                        };
-                        if opts.write_concurrency == WriteConcurrency::Auto {
-                            opts.decentralized_counters = true;
-                        } else if opts.write_concurrency == WriteConcurrency::Enabled
-                            && opts.table_type != TableType::OrderedSet
-                        {
-                            opts.decentralized_counters = false;
-                        }
-                    } else if Some(key) == ETS_ATOMS.get("heir").copied() {
-                        if !(2..=3).contains(&pair.len()) {
-                            return Err(badarg());
-                        }
-                        let pid = value;
-                        if pid != Term::atom(arinsal_term::atoms::NONE) {
-                            let heir_pid = Pid::from_term(pid).ok_or_else(badarg)?;
-                            // Port of erts/emulator/beam/erl_db.c (set_heir),
-                            // OTP-29.1.1: a dead heir leaves the table without one.
-                            opts.heir = None;
-                            if let Some(started_interval) = rt
-                                .scheduler()
-                                .map_err(|_| badarg())?
-                                .heir_started_interval(heir_pid)
-                            {
-                                opts.heir = Some(Heir {
-                                    started_interval,
-                                    pid,
-                                    data: if pair.len() == 3 {
-                                        pair.get(2).unwrap()
-                                    } else {
-                                        Term::atom(arinsal_term::atoms::UNDEFINED)
-                                    },
-                                    transfer: pair.len() == 3,
-                                });
-                            }
-                        } else if pair.len() != 2 {
-                            return Err(badarg());
-                        }
-                    } else if Some(key) == ETS_ATOMS.get("decentralized_counters").copied() {
-                        decentralized_counters_option = Some(boolean(value)?);
-                    } else if Some(key) == ETS_ATOMS.get("compressed").copied() {
-                        opts.compressed = boolean(value)?;
-                    } else {
-                        return Err(badarg());
-                    }
-                } else {
-                    return Err(badarg());
-                }
-            }
-            opts.decentralized_counters =
-                decentralized_counters_option.unwrap_or(opts.decentralized_counters);
-            opts.normalize_erts_lock_flags()
-                .map_err(|error| err(&mut *heap.0, error))?;
-            // Port of erts/emulator/beam/erl_db.c (ets_new_2), OTP-29.1.1.
-            // db_create_table allocates its btid magic binary on this scheduler.
-            let ctx = ctx.as_deref_mut().ok_or_else(needs_context)?;
-            let tid = registry
-                .exclusive()?
-                .create_with_magic_ref_numbers(
-                    opts,
-                    table_refn.unwrap(),
-                    |_registry, _tid, table_lock, save| {
-                        let flags = if save {
-                            0
-                        } else {
-                            arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X
-                        };
-                        with_owned_tables(
-                            ctx,
-                            arinsal_sched::ERTS_PROC_LOCK_MAIN,
-                            caller_pid,
-                            flags,
-                            |first| {
-                                if save {
-                                    arinsal_ets::Registry::save_owned_table(first, table_lock)
-                                } else {
-                                    arinsal_ets::Registry::delete_owned_table(first, table_lock)
-                                }
-                            },
-                        )
-                        .map_err(|_| EtsError::BadArg)?
-                    },
-                )
-                .map_err(|error| match error {
-                    EtsError::NameTaken => badarg_cause(&mut *heap.0, "already_exists"),
-                    error => err(&mut *heap.0, error),
-                })?;
-            // Port of erts/emulator/beam/erl_db.c:2834 (ets_new_2): set F_USING_DB on
-            // the running owner, which holds its main lock and cannot be in exit cleanup.
-            ctx.exit_flags().fetch_or(
-                arinsal_sched::proc_flags::USING_DB,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            if registry
-                .get(&tid)
-                .map_err(|error| err(&mut *heap.0, error))?
-                .options
-                .named_table
-            {
-                Ok(Term::atom(name.as_atom().unwrap()))
-            } else {
-                registry
-                    .tid_term(&tid, &mut heap)
-                    .map_err(|error| err(&mut *heap.0, error))
-            }
+    let result = db_get_write_table(process, target, group, db_lock_write_rec, |table, _| {
+        let default = default_object(table, default)?;
+        let operations = update_list(operations, |entry| match tuple_items(entry)?.as_slice() {
+            [position_term, value] => Some((position(*position_term)?, *value)),
+            _ => None,
+        });
+        match table {
+            TableGuard::Read(table) => table.update_element_shared(key, &operations, default),
+            TableGuard::Write(table) => table.update_element(key, &operations, default),
         }
-        (EtsBif::Delete, [target, key]) => {
-            let tid = handle(&mut *heap.0, &registry, *target)?;
-            if registry
-                .shared(&tid)
-                .map_err(|error| err(&mut *heap.0, error))?
-                .options()
-                .write_concurrency
-                != WriteConcurrency::Disabled
-            {
-                let table = registry
-                    .get_shared(&tid)
-                    .map_err(|error| err(&mut *heap.0, error))?;
-                if !allowed(&table, caller, super_user, true) {
-                    return Err(badarg_cause(&mut *heap.0, "access"));
-                }
-                if table.delete_key_shared(*key) {
-                    return Ok(Term::atom(arinsal_term::atoms::TRUE));
-                }
-            }
-            let mut table = registry
-                .get_mut(&tid)
-                .map_err(|error| err(&mut *heap.0, error))?;
-            if !allowed(&table, caller, super_user, true) {
-                return Err(badarg_cause(&mut *heap.0, "access"));
-            }
-            table.delete_key(*key);
-            Ok(Term::atom(arinsal_term::atoms::TRUE))
-        }
-        (EtsBif::Select | EtsBif::SelectReverse, [target, spec])
-        | (EtsBif::Match, [target, spec])
-        | (EtsBif::MatchObject, [target, spec]) => {
-            let tid = handle(&mut *heap.0, &registry, *target)?;
-            let table = table_guard(&registry, &tid, true, &mut *heap.0)?;
-            if !allowed(&table, caller, super_user, false) {
-                return Err(badarg_cause(&mut *heap.0, "access"));
-            }
-            if matches!(function, EtsBif::Select | EtsBif::SelectReverse) && *spec == Term::NIL {
-                return Ok(Term::NIL);
-            }
-            let program = if matches!(function, EtsBif::Select | EtsBif::SelectReverse) {
-                MatchProgram::compile(*spec)
-            } else {
-                MatchProgram::from_pattern(*spec, function == EtsBif::MatchObject)
-            }
-            .map_err(|error| err(&mut *heap.0, error))?;
-            let values = if function == EtsBif::Match {
-                table.match_pattern(*spec, &mut heap)
-            } else if function == EtsBif::MatchObject {
-                table.match_object(*spec, &mut heap)
-            } else {
-                table.select(&program, function == EtsBif::SelectReverse, &mut heap)
-            }
-            .map_err(|error| err(&mut *heap.0, error))?;
-            TermBuilder::new(&mut heap)
-                .list_from_iter(values)
-                .map_err(|_| badarg())
-        }
-        (EtsBif::MatchSpecCompile, [spec]) => {
-            // Port of erts/emulator/beam/erl_db.c
-            // (ets_match_spec_compile_1), OTP-29.1.1. The program lifetime follows
-            // the magic reference through the process heap and its garbage collector.
-            let program = MatchProgram::compile(*spec).map_err(|error| err(&mut *heap.0, error))?;
-            Ok(
-                TermBuilder::new(&mut heap).magic_ref(select_chunk::make_match_program_owner(
-                    program,
-                    match_program_refn.expect("match-spec compile reference numbers"),
-                )),
-            )
-        }
-        (EtsBif::IsCompiledMs, [value]) => {
-            // Port of erts/emulator/beam/erl_db.c
-            // (ets_is_compiled_ms_1), OTP-29.1.1.
-            // Continuation references retain their program through the magic reference, as
-            // does a reference returned by match_spec_compile/1.
-            Ok(boolean_term(compiled_match_program(*value).is_some()))
-        }
-        (EtsBif::InternalRequestAll, []) => {
-            // Port of erts/emulator/beam/erl_db.c (ets_internal_request_all_0)
-            // and lib/stdlib/src/ets.erl:318 (all/0), OTP-29.1.1.
-            // Each scheduler sends `{Ref, Tables}`. This VM keeps every table in
-            // one registry, so one reply carries them and the rest are empty.
-            // `ets:all/0` waits for `erlang:system_info(schedulers)` replies.
-            let id = rt.next_ref();
-            let reference =
-                Term::local_ref(&mut heap, arinsal_sched::unique::ordinary_ref_words(id));
-            let tables = live_table_terms(&registry, &mut *heap.0)?;
-            let table_list = TermBuilder::new(&mut heap)
-                .list_from_iter(tables)
-                .map_err(|_| badarg())?;
-            let caller = caller_pid;
-            let ctx = ctx.ok_or_else(needs_context)?;
-            for index in 0..scheduler_count() {
-                let payload = if index == 0 { table_list } else { Term::NIL };
-                let message = TermBuilder::new(&mut heap)
-                    .tuple(&[reference, payload])
-                    .map_err(|_| badarg())?;
-                ctx.send(caller, Message::copy_from(message)?)
-                    .map_err(|_| badarg())?;
-            }
-            Ok(reference)
-        }
-        (EtsBif::MatchSpecRunR, [objects, compiled, accumulator]) => {
-            // Port of erts/emulator/beam/erl_db.c (ets_match_spec_run_r_3), OTP-29.1.1.
-            // The return value is the accumulator with each match consed in front.
-            if objects.classify() != TermKind::List && *objects != Term::NIL {
-                return Err(badarg());
-            }
-            let owner = compiled_match_program(*compiled).ok_or_else(badarg)?;
-            let program = select_chunk::match_program(&owner).ok_or_else(badarg)?;
-            if *objects == Term::NIL {
-                return Ok(*accumulator);
-            }
-            let objects = list(*objects).ok_or_else(badarg)?;
-            let mut matched = Vec::new();
-            for object in objects {
-                if let Some(result) = program
-                    .run(object, &mut heap)
-                    .map_err(|error| err(&mut *heap.0, error))?
-                {
-                    matched.push(result);
-                }
-            }
-            let mut out = *accumulator;
-            for result in matched {
-                out = TermBuilder::new(&mut heap).cons(result, out);
-            }
-            Ok(out)
-        }
-        (EtsBif::SelectCount, [target, spec]) => {
-            let tid = handle(&mut *heap.0, &registry, *target)?;
-            let table = registry
-                .get_shared(&tid)
-                .map_err(|error| err(&mut *heap.0, error))?;
-            if !allowed(&table, caller, super_user, false) {
-                return Err(badarg_cause(&mut *heap.0, "access"));
-            }
-            if *spec == Term::NIL {
-                return Term::small(0).ok_or_else(badarg);
-            }
-            let program = MatchProgram::compile(*spec).map_err(|error| err(&mut *heap.0, error))?;
-            let count = table
-                .select_count(&program)
-                .map_err(|error| err(&mut *heap.0, error))?;
-            Ok(TermBuilder::new(&mut heap).int_from_i128(count as i128))
-        }
-        (EtsBif::UpdateElement, [target, key, updates])
-        | (EtsBif::UpdateElement, [target, key, updates, _]) => {
-            let tid = handle(&mut *heap.0, &registry, *target)?;
-            if registry
-                .shared(&tid)
-                .map_err(|error| err(&mut *heap.0, error))?
-                .options()
-                .write_concurrency
-                != WriteConcurrency::Disabled
-            {
-                let table = registry
-                    .get_shared(&tid)
-                    .map_err(|error| err(&mut *heap.0, error))?;
-                if table.options.table_type == TableType::Set {
-                    if !allowed(&table, caller, super_user, true) {
-                        return Err(badarg_cause(&mut *heap.0, "access"));
-                    }
-                    let default = default_object(&mut *heap.0, &table, args.get(3).copied())?;
-                    let parsed =
-                        update_list(*updates, |entry| match tuple_items(entry)?.as_slice() {
-                            [position_term, value] => Some((position(*position_term)?, *value)),
-                            _ => None,
-                        });
-                    return Ok(boolean_term(
-                        table
-                            .update_element_shared(*key, &parsed, default)
-                            .map_err(|error| err(&mut *heap.0, error))?,
-                    ));
-                }
-            }
-            let mut table = registry
-                .get_mut(&tid)
-                .map_err(|error| err(&mut *heap.0, error))?;
-            if !allowed(&table, caller, super_user, true) {
-                return Err(badarg_cause(&mut *heap.0, "access"));
-            }
-            let default = default_object(&mut *heap.0, &table, args.get(3).copied())?;
-            // Port of erts/emulator/beam/erl_db.c (do_update_element), OTP-29.1.1:
-            // a malformed `{Pos, Value}` fails only after the key lookup.
-            let parsed = update_list(*updates, |entry| match tuple_items(entry)?.as_slice() {
-                [position_term, value] => Some((position(*position_term)?, *value)),
-                _ => None,
-            });
-            let updated = table
-                .update_element(*key, &parsed, default)
-                .map_err(|error| err(&mut *heap.0, error))?;
-            Ok(boolean_term(updated))
-        }
-        (EtsBif::UpdateCounter, [target, key, operation])
-        | (EtsBif::UpdateCounter, [target, key, operation, _]) => {
-            let tid = handle(&mut *heap.0, &registry, *target)?;
-            if registry
-                .shared(&tid)
-                .map_err(|error| err(&mut *heap.0, error))?
-                .options()
-                .write_concurrency
-                != WriteConcurrency::Disabled
-            {
-                let table = registry
-                    .get_shared(&tid)
-                    .map_err(|error| err(&mut *heap.0, error))?;
-                if matches!(
-                    table.options.table_type,
-                    TableType::Set | TableType::OrderedSet
-                ) {
-                    if !allowed(&table, caller, super_user, true) {
-                        return Err(badarg_cause(&mut *heap.0, "access"));
-                    }
-                    let default = default_object(&mut *heap.0, &table, args.get(3).copied())?;
-                    let single =
-                        integer(*operation).is_some() || operation.classify() == TermKind::Tuple;
-                    if let Some((operations, _)) =
-                        small_counter_ops(table.options.keypos, *operation)
-                        && let Some(values) =
-                            table.update_counter_in_place_shared(*key, &operations)
-                    {
-                        return counter_results(&mut heap, &values, single);
-                    }
-                    let parse = |entry: Term| -> Option<BigCounterOp> {
-                        let (position_term, increment, threshold) =
-                            match tuple_items(entry)?.as_slice() {
-                                [position_term, increment] => (*position_term, *increment, None),
-                                [position_term, increment, threshold, warp] => (
-                                    *position_term,
-                                    *increment,
-                                    Some((integer(*threshold)?, integer(*warp)?)),
-                                ),
-                                _ => return None,
-                            };
-                        Some(BigCounterOp {
-                            position: position(position_term)?,
-                            increment: integer(increment)?,
-                            threshold,
-                        })
-                    };
-                    let operations = if let Some(increment) = integer(*operation) {
-                        vec![Some(BigCounterOp {
-                            position: table.options.keypos + 1,
-                            increment,
-                            threshold: None,
-                        })]
-                    } else {
-                        update_list(*operation, parse)
-                    };
-                    let values = table
-                        .update_counter_big_shared(*key, &operations, default, &mut heap)
-                        .map_err(|error| err(&mut *heap.0, error))?
-                        .ok_or_else(badarg)?;
-                    return if single {
-                        values.first().copied().ok_or_else(badarg)
-                    } else {
-                        output_list(&mut heap, values)
-                    };
-                }
-            }
-            let mut table = registry
-                .get_mut(&tid)
-                .map_err(|error| err(&mut *heap.0, error))?;
-            if !allowed(&table, caller, super_user, true) {
-                return Err(badarg_cause(&mut *heap.0, "access"));
-            }
-            let default = default_object(&mut *heap.0, &table, args.get(3).copied())?;
-            if let Some((operations, single)) = small_counter_ops(table.options.keypos, *operation)
-                && let Some(values) = table.update_counter_in_place(*key, &operations)
-            {
-                return counter_results(&mut heap, &values, single);
-            }
-            // Port of erts/emulator/beam/erl_db.c (do_update_counter), OTP-29.1.1.
-            // An integer increments the element after the key; a list returns a list.
-            let parse = |entry: Term| -> Option<BigCounterOp> {
-                let (position_term, increment, threshold) = match tuple_items(entry)?.as_slice() {
-                    [position_term, increment] => (*position_term, *increment, None),
-                    [position_term, increment, threshold, warp] => (
-                        *position_term,
-                        *increment,
-                        Some((integer(*threshold)?, integer(*warp)?)),
-                    ),
-                    _ => return None,
-                };
-                Some(BigCounterOp {
-                    position: position(position_term)?,
-                    increment: integer(increment)?,
-                    threshold,
-                })
-            };
-            let single = integer(*operation).is_some() || operation.classify() == TermKind::Tuple;
-            let operations = if let Some(increment) = integer(*operation) {
-                vec![Some(BigCounterOp {
-                    position: table.options.keypos + 1,
-                    increment,
-                    threshold: None,
-                })]
-            } else {
-                update_list(*operation, parse)
-            };
-            let values = table
-                .update_counter_big(*key, &operations, default, &mut heap)
-                .map_err(|error| err(&mut *heap.0, error))?;
-            if single {
-                values.first().copied().ok_or_else(badarg)
-            } else {
-                TermBuilder::new(&mut heap)
-                    .list_from_iter(values)
-                    .map_err(|_| badarg())
-            }
-        }
-        _ => {
-            debug_assert!(
-                false,
-                "ets BIF {function:?}/{} has no match arm",
-                args.len()
-            );
-            Err(badarg())
-        }
-    }
+    });
+    result
+        .map(boolean_term)
+        .map_err(|error| err(&mut process.heap, error))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub(crate) enum EtsBif {
-    MatchSpecTest,
-    SuperUser,
-    New,
-    Delete,
-    InternalDeleteAll,
-    GiveAway,
-    Select,
-    SelectReverse,
-    Match,
-    MatchObject,
-    MatchSpecCompile,
-    IsCompiledMs,
-    InternalRequestAll,
-    MatchSpecRunR,
-    SelectCount,
-    InternalSelectDelete,
-    SelectReplace,
-    SelectDeleteTrap,
-    SelectReplaceTrap,
-    UpdateElement,
-    UpdateCounter,
+/// Verify and apply counter operations through the table's write-record lock.
+// Port of erts/emulator/beam/erl_db.c (do_update_counter, ets_update_counter_3/4), OTP-29.1.1.
+pub(crate) fn ets_update_counter(
+    process: &mut Process,
+    target: Term,
+    key: Term,
+    operation: Term,
+    default: Option<Term>,
+    group: usize,
+) -> Result<Term, VmError> {
+    let result = db_get_write_table(
+        process,
+        target,
+        group,
+        db_lock_write_rec,
+        #[inline(always)]
+        |table, process| {
+            let default = default_object(table, default)?;
+            let mut cell = std::mem::MaybeUninit::<[u64; 5]>::uninit();
+            let cell = cell.as_mut_ptr().cast::<u64>();
+            let (operations, return_list) =
+                if operation.as_small().is_some() || operation.bignum_digit_count().is_some() {
+                    let position = Term::small((table.options.keypos + 1) as i64)
+                        .expect("the counter position is a small integer");
+                    let tuple = arinsal_term::tuple2_at(cell.wrapping_add(2), position, operation);
+                    (arinsal_term::cons_at(cell, tuple, Term::NIL), false)
+                } else if operation.classify() == TermKind::Tuple {
+                    (arinsal_term::cons_at(cell, operation, Term::NIL), false)
+                } else {
+                    (operation, true)
+                };
+            // HAlloc(p, ...) in do_update_counter: the process heap itself, no handle.
+            let heap = &mut process.heap;
+            match table {
+                TableGuard::Read(table) => {
+                    table.update_counter_ops_shared(key, operations, return_list, default, heap)
+                }
+                TableGuard::Write(table) => {
+                    table.update_counter_ops(key, operations, return_list, default, heap)
+                }
+            }
+        },
+    );
+    result.map_err(|error| err(&mut process.heap, error))
 }

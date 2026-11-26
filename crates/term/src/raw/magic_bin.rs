@@ -9,12 +9,9 @@
 
 use arinsal_alloc::typed::{
     BIN_FLAG_MAGIC, ErtsAlcType, MAGIC_INDIRECTION_SIZE, erts_alloc_enomem, erts_alloc_fnf,
-    erts_free,
 };
-use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{OnceLock, RwLock};
 
 /// `ERTS_MAGIC_DATA_OFFSET` on 64-bit targets: what `ERTS_MAGIC_BIN_ORIG_SIZE` adds to the
 /// payload size.
@@ -33,20 +30,10 @@ pub type MagicDestructor = fn(ZeroCountMagicBin) -> bool;
 /// [`MagicRef::downcast_ref`]), that finalizes and drops the payload exactly once before the
 /// block is freed, and that returns `false` only when another owner will finish deallocation.
 /// The unique named destructor is the invariant that permits safe typed payload access.
-/// If [`MagicPayload::external_data_bytes`] returns `Some`, those bytes must remain
-/// readable and immutable or synchronized until the payload is dropped.
 /// [`crate::magic_payload!`] defines a distinct non-inlined destructor per type.
 pub unsafe trait MagicPayload: Send + Sync + Sized + 'static {
     /// `ERTS_MAGIC_BIN_DESTRUCTOR` of binaries holding a `Self`.
     const DESTRUCTOR: MagicDestructor;
-
-    /// Bytes whose storage is kept alive by this payload, if it owns external bytes.
-    ///
-    /// Implementations returning `Some` must keep the complete slice readable and immutable or
-    /// synchronized while this payload remains live.
-    fn external_data_bytes<'a>(&'a self, _block: &'a MagicRef) -> Option<&'a [u8]> {
-        None
-    }
 }
 
 /// A magic payload that can only be mutated by the one process that owns its trap reference.
@@ -80,52 +67,6 @@ macro_rules! exclusive_magic_payload {
 /// payload types into one address.
 #[macro_export]
 macro_rules! magic_payload {
-    ($ty:ty => $name:ident, finalize = $finalize:path, data = $bytes:path) => {
-        // SAFETY: the destructor below is defined once for this type and only finalizes it;
-        // the byte view is borrowed from storage kept valid by this payload.
-        unsafe impl $crate::MagicPayload for $ty {
-            const DESTRUCTOR: $crate::MagicDestructor = {
-                #[inline(never)]
-                fn $name(mb: $crate::ZeroCountMagicBin) -> bool {
-                    static MARKER: ::std::sync::atomic::AtomicU8 =
-                        ::std::sync::atomic::AtomicU8::new(0);
-                    ::std::hint::black_box(&MARKER);
-                    mb.finalize_payload::<$ty>($finalize)
-                }
-                $name
-            };
-
-            fn external_data_bytes<'a>(
-                &'a self,
-                block: &'a $crate::MagicRef,
-            ) -> Option<&'a [u8]> {
-                $bytes(self, block)
-            }
-        }
-    };
-    ($ty:ty => $name:ident, data = $bytes:path) => {
-        // SAFETY: the destructor below is defined once for this type and only drops it; the
-        // byte view is borrowed from storage kept valid by this payload.
-        unsafe impl $crate::MagicPayload for $ty {
-            const DESTRUCTOR: $crate::MagicDestructor = {
-                #[inline(never)]
-                fn $name(mb: $crate::ZeroCountMagicBin) -> bool {
-                    static MARKER: ::std::sync::atomic::AtomicU8 =
-                        ::std::sync::atomic::AtomicU8::new(0);
-                    ::std::hint::black_box(&MARKER);
-                    mb.finalize_payload::<$ty>(|_, _| true)
-                }
-                $name
-            };
-
-            fn external_data_bytes<'a>(
-                &'a self,
-                block: &'a $crate::MagicRef,
-            ) -> Option<&'a [u8]> {
-                $bytes(self, block)
-            }
-        }
-    };
     ($($ty:ty => $name:ident),+ $(,)?) => {$(
         // SAFETY: the destructor below is defined once for this type and only drops it.
         unsafe impl $crate::MagicPayload for $ty {
@@ -142,7 +83,7 @@ macro_rules! magic_payload {
         }
     )+};
     ($ty:ty => $name:ident, $finalize:path) => {
-        // SAFETY: the destructor below is defined once for this type and only finalizes it;
+        // SAFETY: the destructor below is defined once for this type and only finalizes it.
         unsafe impl $crate::MagicPayload for $ty {
             const DESTRUCTOR: $crate::MagicDestructor = {
                 #[inline(never)]
@@ -313,7 +254,14 @@ impl MagicRef {
 
 /// The zero-count `Binary *` passed to a magic destructor, with disposal authority.
 // Port of erts/emulator/beam/erl_binary.h (erts_bin_free), OTP-29.1.1.
+#[repr(transparent)]
 pub struct ZeroCountMagicBin(NonNull<MagicRef>);
+
+// `erts_bin_free` (arinsal_alloc::raw) calls the stored destructor as a
+// `fn(NonNull<u64>) -> bool`: `ZeroCountMagicBin` is a transparent `NonNull`, so the two
+// function types are ABI-compatible.
+const _: () =
+    assert!(size_of::<MagicDestructor>() == size_of::<arinsal_alloc::raw::MagicDestructorFn>());
 
 // SAFETY: the last release delegates disposal once. A destructor may transfer it to an aux
 // thread. Monitor targets can read the existing header until they acknowledge their counts.
@@ -473,60 +421,6 @@ impl MagicBin {
         block.with_payload_mut(visit)
     }
 
-    /// The pointer for a byte span inside the payload's retained data, preserving its provenance.
-    pub(crate) fn validated_data_pointer<T: MagicPayload>(
-        &self,
-        data: *const u8,
-        len: usize,
-    ) -> Option<*const u8> {
-        if len == 0 {
-            return self
-                .downcast_ref::<T>()
-                .map(|_| std::ptr::NonNull::<u8>::dangling().as_ptr().cast_const());
-        }
-        if data.is_null() {
-            return None;
-        }
-        let payload = self.downcast_ref::<T>()?;
-        let bytes = payload.external_data_bytes(self)?;
-        let end = (data as usize).checked_add(len)?;
-        let start = bytes.as_ptr() as usize;
-        let bytes_end = start.checked_add(bytes.len())?;
-        let address = data as usize;
-        if address < start || end > bytes_end {
-            return None;
-        }
-        Some(bytes.as_ptr().wrapping_add(address - start))
-    }
-
-    /// Retain bytes managed by a resource binary's destructor.
-    ///
-    /// # Safety
-    /// For non-empty spans, `data..data + len` must stay readable and unchanged until this
-    /// resource payload is dropped. This is the `enif_make_resource_binary` contract.
-    // Port of erts/emulator/beam/erl_nif.c:3206 (`enif_make_resource_binary`), OTP-29.1.1.
-    pub unsafe fn external_data<T: MagicPayload>(
-        self,
-        data: *const u8,
-        len: usize,
-    ) -> Option<MagicBinaryData<T>> {
-        self.downcast_ref::<T>()?;
-        let data = if len == 0 {
-            std::ptr::NonNull::<u8>::dangling().as_ptr()
-        } else {
-            if data.is_null() || (data as usize).checked_add(len).is_none() {
-                return None;
-            }
-            data.cast_mut()
-        };
-        Some(MagicBinaryData {
-            data: data as usize,
-            len,
-            owner: self,
-            _payload: std::marker::PhantomData,
-        })
-    }
-
     // Port of erts/emulator/beam/erl_binary.h (erts_create_magic_binary_x), OTP-29.1.1: the
     // block comes from `erts_alloc_fnf(alloc_type)` and starts at count zero; the first
     // count is the `erts_refc_inc` of the caller that makes the reference (`erts_mk_magic_ref`,
@@ -619,21 +513,14 @@ impl MagicBin {
         Some(data)
     }
 
-    /// `erts_bin_free`: run the destructor of a block whose count reached zero and free it
-    /// unless the destructor returned zero to defer deallocation.
+    /// `erts_bin_free` of a block whose count reached zero.
     ///
     /// # Safety
     /// `block`'s count is zero, and the caller is the one entitled to free it (the destructor
     /// handed the deallocation to it).
     unsafe fn bin_free(block: NonNull<MagicRef>) {
-        // SAFETY: the matching destructor is stored in the live block and this call owns
-        // disposal. Its return value says whether it retained that authority.
-        unsafe {
-            let destructor = block.as_ref().destructor;
-            if destructor(ZeroCountMagicBin(block)) {
-                Self::magic_binary_free(block);
-            }
-        }
+        // SAFETY: forwarded caller contract; the header is a magic `Binary`.
+        unsafe { arinsal_alloc::raw::erts_bin_free(block.cast()) }
     }
 
     /// `erts_magic_binary_free`: remove the block's reference numbers from the magic ref table
@@ -643,14 +530,8 @@ impl MagicBin {
     /// # Safety
     /// The count is zero, the payload is dropped, and no other code frees this block.
     unsafe fn magic_binary_free(block: NonNull<MagicRef>) {
-        // SAFETY: by contract the header memory is still allocated.
-        let header = unsafe { block.as_ref() };
-        magic_ref_remove_bin(header.id());
-        let alloc_type =
-            ErtsAlcType::from_number(header.alloc_type).expect("magic binary allocation type");
-        // The block came from `erts_alloc_fnf(alloc_type)` in `create_x` and, by contract,
-        // nothing else frees it or reads it after this call.
-        erts_free(alloc_type, block.cast());
+        // SAFETY: forwarded caller contract.
+        unsafe { arinsal_alloc::raw::erts_magic_binary_free(block.cast()) }
     }
 
     /// Whether two references name the same magic binary.
@@ -679,6 +560,16 @@ impl MagicBin {
         ptr
     }
 
+    /// Give up this count to a `Binary*` holder: the `erts_refc_inc` of
+    /// `enif_make_resource_binary` before `erts_wrap_refc_bitstring` hands the magic Binary
+    /// to a BinRef, whose release is `erts_bin_release`.
+    pub fn into_binary_ref(this: Self) -> arinsal_alloc::raw::OwnedBinaryRef {
+        let ptr = Self::into_raw(this);
+        // SAFETY: the count this owner held moves to the result; the block is a live magic
+        // Binary whose header starts with the `Binary` words.
+        unsafe { arinsal_alloc::raw::OwnedBinaryRef::from_raw_held(ptr.cast()) }
+    }
+
     /// The owner behind a magic reference thing's pointer word. With `clone` the thing keeps
     /// its counted reference and the result is a new one; without it the thing's own count
     /// moves to the result (an `erts_bin_release` when the result is dropped).
@@ -692,31 +583,6 @@ impl MagicBin {
                 .fetch_add(1, Ordering::Relaxed);
         }
         Self(block.as_ptr() as usize)
-    }
-
-    // Port of erts/emulator/beam/erl_binary.h (erts_bin_free for BIN_FLAG_MAGIC,
-    // erts_magic_binary_free), OTP-29.1.1.
-    #[cold]
-    fn free(block: NonNull<MagicRef>) {
-        // SAFETY: refc reached zero in `drop`, so this release is the one that frees.
-        unsafe { Self::bin_free(block) }
-    }
-}
-
-/// An owner-carrying byte span whose lifetime is guaranteed by a magic payload destructor.
-///
-/// Values can only be created by [`MagicBin::external_data`] after its caller upholds that
-/// method's resource binary contract.
-pub struct MagicBinaryData<T: MagicPayload> {
-    data: usize,
-    len: usize,
-    owner: MagicBin,
-    _payload: std::marker::PhantomData<T>,
-}
-
-impl<T: MagicPayload> MagicBinaryData<T> {
-    pub(crate) fn into_parts(self) -> (usize, usize, MagicBin) {
-        (self.data, self.len, self.owner)
     }
 }
 
@@ -742,11 +608,8 @@ impl Drop for MagicBin {
     /// `erts_bin_release`.
     #[inline]
     fn drop(&mut self) {
-        // `erts_refc_dectest` is a full barrier, so the freeing release sees every earlier use.
-        if self.refc.fetch_sub(1, Ordering::AcqRel) != 1 {
-            return;
-        }
-        Self::free(self.block());
+        // SAFETY: this handle owns one count of the live magic `Binary`.
+        unsafe { arinsal_alloc::raw::erts_bin_release(self.block().cast()) }
     }
 }
 
@@ -884,52 +747,23 @@ impl crate::Term {
     }
 }
 
-// Port of erts/emulator/beam/erl_bif_unique.c (magic_ref_table), OTP-29.1.1: reference
-// numbers to the magic binary, sharded like erts' per-scheduler tables. Creating a magic
-// reference never touches it. It is filled only when the numbers leave the term
-// (`term_to_binary`, `ref_to_list`), so that decoding or `list_to_ref` on this node finds the
-// binary again, and the entry goes away when the binary is freed.
-const TABLE_SHARDS: usize = 64;
-
-struct Entry(usize);
-
-type Shard = RwLock<HashMap<u64, Entry>>;
-
-fn magic_ref_table(id: u64) -> &'static Shard {
-    static TABLE: OnceLock<Vec<Shard>> = OnceLock::new();
-    &TABLE.get_or_init(|| (0..TABLE_SHARDS).map(|_| RwLock::default()).collect())
-        [(id as usize) % TABLE_SHARDS]
-}
-
+// Port of erts/emulator/beam/erl_bif_unique.c (erts_magic_ref_save_bin,
+// erts_magic_ref_lookup_bin), OTP-29.1.1: the table itself is `arinsal_alloc::magic_ref`, where
+// `erts_magic_binary_free` removes the entries of freed blocks. Creating a magic reference never
+// touches it. It is filled only when the numbers leave the term (`term_to_binary`,
+// `ref_to_list`), so that decoding or `list_to_ref` on this node finds the binary again.
 impl MagicBin {
     /// `erts_magic_ref_save_bin`: make the reference numbers resolvable on this node.
     pub fn save_in_table(&self) {
-        let id = self.id();
-        let shard = magic_ref_table(id);
-        if shard
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(&id)
-        {
-            return;
-        }
-        shard
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(id)
-            .or_insert(Entry(self.0));
+        arinsal_alloc::magic_ref::erts_magic_ref_save_bin(self.id(), self.0);
     }
 
     /// `erts_magic_ref_lookup_bin`: the live magic binary saved under this identity.
     pub fn lookup_saved(id: u64) -> Option<Self> {
-        let shard = magic_ref_table(id)
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SAFETY: an entry is removed under the write lock before its block is freed, so the
-        // block is valid while the read lock is held.
-        shard.get(&id).and_then(|entry| {
-            let block = NonNull::new(entry.0 as *mut MagicRef).expect("magic table block");
-            // SAFETY: an entry is removed under the write lock before its block is freed.
+        arinsal_alloc::magic_ref::erts_magic_ref_lookup_bin(id, |block| {
+            let block = NonNull::new(block as *mut MagicRef).expect("magic table block");
+            // SAFETY: an entry is removed under the write lock before its block is freed, and
+            // the lookup runs under the read lock.
             unsafe { retain_unless_dead(block) }
         })
     }
@@ -940,39 +774,7 @@ impl MagicBin {
     }
 }
 
-/// `erts_magic_ref_remove_bin`: a read-locked lookup first, the write lock only for a saved entry.
-fn magic_ref_remove_bin(id: u64) {
-    let shard = magic_ref_table(id);
-    if !shard
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains_key(&id)
-    {
-        return;
-    }
-    shard
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&id);
-}
-
-// Port of erl_bif_unique.h (erts_get_ref_numbers_value/erts_set_ref_numbers), OTP-29.1.1.
-fn refn_key(refn: [u32; 3]) -> u64 {
-    (u64::from(refn[1] & 0xffff) << 48)
-        | (u64::from(refn[2]) << 32)
-        | u64::from(refn[1] & 0xfffc_0000)
-        | u64::from(refn[0] & 0x3ffff)
-}
-
-fn refn_for_key(id: u64) -> [u32; 3] {
-    let value = id & 0x0000_ffff_ffff_ffff;
-    let thr_id = (id >> 48) as u32;
-    [
-        value as u32 & 0x3ffff,
-        (value as u32 & 0xfffc_0000) | thr_id | (1 << 17),
-        (value >> 32) as u32,
-    ]
-}
+use arinsal_alloc::magic_ref::{refn_for_key, refn_key};
 
 #[cfg(test)]
 mod tests {

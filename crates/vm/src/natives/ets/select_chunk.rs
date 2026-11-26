@@ -10,31 +10,31 @@
 use super::{badarg, tuple_items};
 use crate::VmError;
 use arinsal_ets::match_spec::MatchProgram;
-use arinsal_ets::{IterSafety, SavedKey, ScanPosition};
+use arinsal_ets::{IterSafety, SavedKey};
 use arinsal_term::raw::Cons;
-use arinsal_term::{HeapAlloc, MagicBin, Term, TermBuilder, copy_term};
+use arinsal_term::{HeapAlloc, Term, TermBuilder, copy_term};
 
-/// What a call starts from: a continuation the caller handed in.
-pub(super) struct Run {
-    /// `select_count/2` continuation.
-    pub(super) count: bool,
-    /// Objects counted so far (`select_count/2`).
+// Port of erts/emulator/beam/erl_db_hash.c (select_chunk_context_t), OTP-29.1.1.
+pub(super) struct HashSelectContext {
+    pub(super) slot: Option<usize>,
+    pub(super) matches: Term,
     pub(super) got: usize,
-    /// The iteration safety a trap continuation carries; a chunk continuation has none.
     pub(super) safety: Option<IterSafety>,
-    pub(super) program_owner: MagicBin,
+    pub(super) reference: Option<Term>,
+    pub(super) program: MatchProgram,
     pub(super) chunk: usize,
-    pub(super) backwards: bool,
-    pub(super) position: ScanPosition,
-    /// The results so far, newest first, and how many: the list of the continuation, which
-    /// grows without being rebuilt.
-    pub(super) accum: (Term, usize),
 }
 
-impl Run {
-    pub(super) fn program(&self) -> Result<&MatchProgram, VmError> {
-        match_program(&self.program_owner).ok_or_else(badarg)
-    }
+// Port of erts/emulator/beam/erl_db_tree.c (select_context), OTP-29.1.1.
+pub(super) struct TreeSelectContext {
+    pub(super) last_key: Option<Term>,
+    pub(super) end_condition: Term,
+    pub(super) accum: Term,
+    pub(super) got: usize,
+    pub(super) reference: Option<Term>,
+    pub(super) program: MatchProgram,
+    pub(super) chunk: usize,
+    pub(super) reverse: bool,
 }
 
 fn small(term: Term) -> Option<i64> {
@@ -43,7 +43,7 @@ fn small(term: Term) -> Option<i64> {
 
 /// Decode the continuation of a hash table: a 6-tuple, or a 7-tuple trap continuation.
 // Port of erts/emulator/beam/erl_db_hash.c, db_select_continue_hash, OTP-29.1.1.
-pub(super) fn decode_hash(items: &[Term]) -> Result<Run, VmError> {
+pub(super) fn decode_hash(items: &[Term]) -> Result<HashSelectContext, VmError> {
     let arity = items.len();
     if !(arity == 6 || (arity == 7 && small(items[6]).is_some())) {
         return Err(badarg());
@@ -54,29 +54,28 @@ pub(super) fn decode_hash(items: &[Term]) -> Result<Run, VmError> {
     if chunk < 0 || got < 0 {
         return Err(badarg());
     }
-    let accum = accumulator(items[4], got as usize)?;
-    let program_owner = match_program_from_reference(items[3]).ok_or_else(badarg)?;
+    let reference = items[3];
+    let program = MatchProgram::from_reference(reference).ok_or_else(badarg)?;
     let safety = match items.get(6) {
         Some(&safety) => Some(decode_safety(safety)?),
         None => None,
     };
-    Ok(Run {
-        count: false,
-        got: 0,
+    Ok(HashSelectContext {
+        got: got as usize,
         safety,
-        program_owner,
+        reference: Some(reference),
+        program,
         chunk: chunk as usize,
-        backwards: false,
-        position: ScanPosition::Slot(if slot < 0 { usize::MAX } else { slot as usize }),
-        accum,
+        slot: Some(if slot < 0 { usize::MAX } else { slot as usize }),
+        matches: accumulator(items[4])?,
     })
 }
 
-fn accumulator(list: Term, got: usize) -> Result<(Term, usize), VmError> {
+fn accumulator(list: Term) -> Result<Term, VmError> {
     if list != Term::NIL && list.classify() != arinsal_term::TermKind::List {
         return Err(badarg());
     }
-    Ok((list, got))
+    Ok(list)
 }
 
 /// `make_small(ctx->safety)` of a trap continuation.
@@ -97,61 +96,73 @@ fn encode_safety(safety: IterSafety) -> i64 {
     }
 }
 
-/// Decode the continuation `ets:count_trap/1` receives: `{Tid, Slot|Key, MatchProgram, Got,
-/// Safety}`.
+/// Decode a simple hash trap continuation: `{Tid, Slot, MatchProgram, Got, Safety}`.
 // Port of erts/emulator/beam/erl_db_hash.c (unpack_simple_continuation), OTP-29.1.1.
-pub(super) fn decode_count(hash: bool, items: &[Term]) -> Result<Run, VmError> {
-    if items.len() != 5 {
+pub(super) fn decode_count(items: &[Term]) -> Result<HashSelectContext, VmError> {
+    let [_, slot, reference, got, safety] = *items else {
         return Err(badarg());
-    }
-    let got = small(items[3]).ok_or_else(badarg)?;
-    if got < 0 {
-        return Err(badarg());
-    }
-    let safety = decode_safety(items[4])?;
-    let program_owner = match_program_from_reference(items[2]).ok_or_else(badarg)?;
-    let position = if hash {
-        let slot = small(items[1]).ok_or_else(badarg)?;
-        ScanPosition::Slot(if slot < 0 { usize::MAX } else { slot as usize })
-    } else {
-        ScanPosition::After(SavedKey::new(items[1]).map_err(super::saved_key_error)?)
     };
-    Ok(Run {
-        count: true,
-        got: got as usize,
-        safety: Some(safety),
-        program_owner,
+    let got = count(got)?;
+    let slot = small(slot).ok_or_else(badarg)?;
+    Ok(HashSelectContext {
+        got,
+        safety: Some(decode_safety(safety)?),
+        reference: Some(reference),
+        program: MatchProgram::from_reference(reference).ok_or_else(badarg)?,
         chunk: 0,
-        backwards: false,
-        position,
-        accum: (Term::NIL, 0),
+        slot: Some(if slot < 0 { usize::MAX } else { slot as usize }),
+        matches: Term::NIL,
     })
+}
+
+/// Decode a tree count trap: `{Tid, LastKey, EndCondition, MatchProgram, Got}`.
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_count_continue_tree_common), OTP-29.1.1.
+pub(super) fn decode_tree_count(items: &[Term]) -> Result<TreeSelectContext, VmError> {
+    let [_, key, end_condition, reference, got] = *items else {
+        return Err(badarg());
+    };
+    Ok(TreeSelectContext {
+        got: count(got)?,
+        reference: Some(reference),
+        program: MatchProgram::from_reference(reference).ok_or_else(badarg)?,
+        chunk: 0,
+        reverse: false,
+        end_condition,
+        last_key: Some(key),
+        accum: Term::NIL,
+    })
+}
+
+fn count(got: Term) -> Result<usize, VmError> {
+    small(got)
+        .map(i128::from)
+        .or_else(|| arinsal_term::raw::bignum_to_i128(got))
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(badarg)
 }
 
 /// Decode the continuation of an ordered table: an 8-tuple.
 // Port of erts/emulator/beam/erl_db_tree.c, db_select_continue_tree_common, OTP-29.1.1.
-pub(super) fn decode_tree(items: &[Term]) -> Result<Run, VmError> {
-    if items.len() != 8 {
+pub(super) fn decode_tree(items: &[Term]) -> Result<TreeSelectContext, VmError> {
+    let [_, key, end_condition, chunk, reference, accum, reverse, got] = *items else {
         return Err(badarg());
-    }
-    let chunk = small(items[3]).ok_or_else(badarg)?;
-    let reverse = small(items[6]).ok_or_else(badarg)?;
-    let got = small(items[7]).ok_or_else(badarg)?;
-    let program_owner = match_program_from_reference(items[4]).ok_or_else(badarg)?;
+    };
+    let chunk = small(chunk).ok_or_else(badarg)?;
+    let reverse = small(reverse).ok_or_else(badarg)?;
+    let got = small(got).ok_or_else(badarg)?;
+    let program = MatchProgram::from_reference(reference).ok_or_else(badarg)?;
     if chunk < 0 || got < 0 {
         return Err(badarg());
     }
-    let key = SavedKey::new(items[1]).map_err(super::saved_key_error)?;
-    let accum = accumulator(items[5], got as usize)?;
-    Ok(Run {
-        count: false,
-        got: 0,
-        safety: None,
-        program_owner,
+    Ok(TreeSelectContext {
+        got: got as usize,
+        reference: Some(reference),
+        program,
         chunk: chunk as usize,
-        backwards: reverse != 0,
-        position: ScanPosition::After(key),
-        accum,
+        reverse: reverse != 0,
+        end_condition,
+        last_key: Some(key),
+        accum: accumulator(accum)?,
     })
 }
 
@@ -174,18 +185,18 @@ pub(super) fn continuation_items(term: Term) -> Result<Vec<Term>, VmError> {
 pub(super) fn hash_loop_ended<H: HeapAlloc>(
     heap: &mut H,
     tid: Term,
-    program_owner: &MagicBin,
+    program: &MatchProgram,
     chunk: usize,
     (mut matches, got): (Term, usize),
     slot: Option<usize>,
-    continued: bool,
+    previous_reference: Option<Term>,
 ) -> Result<Term, VmError> {
     // Port of select_chunk_on_loop_ended and select_chunk_continue_on_loop_ended in
     // erts/emulator/beam/erl_db_hash.c, OTP-29.1.1. Matches were already consed during traversal.
     let rest_size = got.saturating_sub(chunk);
     let mut rest = Term::NIL;
     if rest_size != 0 {
-        if continued {
+        if previous_reference.is_some() {
             for _ in 0..rest_size {
                 let cell = Cons::try_from(matches).map_err(|_| badarg())?;
                 rest = TermBuilder::new(heap).cons(cell.head(), rest);
@@ -203,7 +214,7 @@ pub(super) fn hash_loop_ended<H: HeapAlloc>(
         }
     }
     if rest != Term::NIL || slot.is_some() {
-        let reference = match_program_reference(heap, program_owner);
+        let reference = previous_reference.unwrap_or_else(|| program.reference(heap));
         let slot = slot.map_or(-1, |slot| slot as i64);
         let continuation = TermBuilder::new(heap)
             .tuple(&[
@@ -229,74 +240,6 @@ pub(super) fn hash_loop_ended<H: HeapAlloc>(
     Ok(Term::atom(arinsal_term::atoms::EOT))
 }
 
-/// The continuation an ordered table's chunk returns once `ets:reverse/3` has its results.
-// Port of erts/emulator/beam/erl_db_tree.c, db_select_chunk_tree_common, OTP-29.1.1.
-pub(super) fn tree_continuation<H: HeapAlloc>(
-    heap: &mut H,
-    tid: Term,
-    program_owner: &MagicBin,
-    chunk: usize,
-    reverse: bool,
-    key: &SavedKey,
-    end: Option<&SavedKey>,
-) -> Result<Term, VmError> {
-    let key = copy_term(key.term(), heap).map_err(|_| badarg())?;
-    let end = match end {
-        Some(end) => copy_term(end.term(), heap).map_err(|_| badarg())?,
-        None => Term::NIL,
-    };
-    let reference = match_program_reference(heap, program_owner);
-    TermBuilder::new(heap)
-        .tuple(&[
-            tid,
-            key,
-            end,
-            Term::small(chunk as i64).ok_or_else(badarg)?,
-            reference,
-            Term::NIL,
-            Term::small(i64::from(reverse)).ok_or_else(badarg)?,
-            Term::small(0).ok_or_else(badarg)?,
-        ])
-        .map_err(|_| badarg())
-}
-
-/// The data of a compiled match specification's magic binary.
-pub(crate) struct MatchProgRef(pub(crate) MatchProgram);
-// Port of erts/emulator/beam/erl_db_util.c (erts_db_match_prog_destructor), OTP-29.1.1.
-arinsal_term::magic_payload!(MatchProgRef => erts_db_match_prog_destructor);
-
-/// Resolve the match-program Binary carried by an ETS continuation reference.
-// Port of erts/emulator/beam/erl_db_util.h (erts_db_get_match_prog_binary), OTP-29.1.1.
-pub(super) fn match_program_from_reference(reference: Term) -> Option<MagicBin> {
-    let owner = reference.magic_owner()?;
-    match_program(&owner)?;
-    Some(owner)
-}
-
-pub(super) fn match_program(owner: &MagicBin) -> Option<&MatchProgram> {
-    owner
-        .downcast_ref::<MatchProgRef>()
-        .map(|program| &program.0)
-}
-
-/// Build the magic binary and reference returned for a compiled match specification.
-// Port of erts/emulator/beam/erl_db_util.h (erts_db_make_match_prog_ref), OTP-29.1.1.
-pub(super) fn make_match_program_owner(program: MatchProgram, refn: [u32; 3]) -> MagicBin {
-    let payload_size = program.erts_magic_payload_size();
-    MagicBin::with_erts_payload_size_and_refn(MatchProgRef(program), payload_size, refn)
-}
-
-/// Allocate the magic reference owned by a table traversal.
-pub(super) fn new_match_program_owner(program: MatchProgram) -> MagicBin {
-    make_match_program_owner(program, arinsal_sched::unique::next_ref_words())
-}
-
-/// Build a continuation reference with the same identity as its predecessor.
-// Port of erts/emulator/beam/erl_db_hash.c (select_chunk_on_loop_ended), OTP-29.1.1.
-pub(super) fn match_program_reference<H: HeapAlloc>(heap: &mut H, owner: &MagicBin) -> Term {
-    TermBuilder::new(heap).magic_ref(MagicBin::clone(owner))
-}
-
 /// The continuation a trapped hash traversal passes to `ets:select_trap/1`: `{Tid, Slot,
 /// Chunk, MatchProgram, MatchList, Got, Safety}`, the list newest first.
 // Port of erts/emulator/beam/erl_db_hash.c (select_chunk_on_trap), OTP-29.1.1.
@@ -304,13 +247,12 @@ pub(super) fn match_program_reference<H: HeapAlloc>(heap: &mut H, owner: &MagicB
 pub(super) fn hash_trap_continuation<H: HeapAlloc>(
     heap: &mut H,
     tid: Term,
-    program_owner: &MagicBin,
+    reference: Term,
     slot: usize,
     chunk: usize,
     (list, got): (Term, usize),
     safety: IterSafety,
 ) -> Result<Term, VmError> {
-    let reference = match_program_reference(heap, program_owner);
     TermBuilder::new(heap)
         .tuple(&[
             tid,
@@ -329,22 +271,22 @@ pub(super) fn hash_trap_continuation<H: HeapAlloc>(
 // Port of erts/emulator/beam/erl_db_tree.c (db_select_chunk_tree_common, db_select_tree_common),
 // OTP-29.1.1.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tree_trap_continuation<H: HeapAlloc>(
+pub(super) fn tree_continuation<H: HeapAlloc>(
     heap: &mut H,
     tid: Term,
-    program_owner: &MagicBin,
+    reference: Term,
     chunk: usize,
     reverse: bool,
     key: &SavedKey,
+    end_condition: Term,
     (list, got): (Term, usize),
 ) -> Result<Term, VmError> {
     let key = copy_term(key.term(), heap).map_err(|_| badarg())?;
-    let reference = match_program_reference(heap, program_owner);
     TermBuilder::new(heap)
         .tuple(&[
             tid,
             key,
-            Term::NIL,
+            end_condition,
             Term::small(chunk as i64).ok_or_else(badarg)?,
             reference,
             list,
@@ -354,31 +296,39 @@ pub(super) fn tree_trap_continuation<H: HeapAlloc>(
         .map_err(|_| badarg())
 }
 
-/// The continuation of a trapped `select_count`: `{Tid, Slot|Key, MatchProgram, Got, Safety}`.
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_count_tree_common;
+// db_select_count_continue_tree_common), OTP-29.1.1.
+pub(super) fn tree_count_continuation<H: HeapAlloc>(
+    heap: &mut H,
+    tid: Term,
+    reference: Term,
+    key: &SavedKey,
+    end_condition: Term,
+    got: usize,
+) -> Result<Term, VmError> {
+    let key = copy_term(key.term(), heap).map_err(|_| badarg())?;
+    let got = TermBuilder::new(heap).int_from_i128(got as i128);
+    TermBuilder::new(heap)
+        .tuple(&[tid, key, end_condition, reference, got])
+        .map_err(|_| badarg())
+}
+
+/// The continuation of a simple hash trap: `{Tid, Slot, MatchProgram, Got, Safety}`.
 // Port of erts/emulator/beam/erl_db_hash.c (on_simple_trap), OTP-29.1.1.
 pub(super) fn count_trap_continuation<H: HeapAlloc>(
     heap: &mut H,
     tid: Term,
-    program_owner: &MagicBin,
-    position: &ScanPosition,
+    reference: Term,
+    slot: usize,
     got: usize,
     safety: IterSafety,
 ) -> Result<Term, VmError> {
-    let position = match position {
-        ScanPosition::Slot(slot) => Term::small(if *slot == usize::MAX {
-            -1
-        } else {
-            *slot as i64
-        })
-        .ok_or_else(badarg)?,
-        ScanPosition::After(key) => copy_term(key.term(), heap).map_err(|_| badarg())?,
-    };
-    let reference = match_program_reference(heap, program_owner);
+    let slot = Term::small(if slot == usize::MAX { -1 } else { slot as i64 }).ok_or_else(badarg)?;
     let got = TermBuilder::new(heap).int_from_i128(got as i128);
     TermBuilder::new(heap)
         .tuple(&[
             tid,
-            position,
+            slot,
             reference,
             got,
             Term::small(encode_safety(safety)).ok_or_else(badarg)?,

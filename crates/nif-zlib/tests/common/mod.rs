@@ -38,6 +38,18 @@ fn default_pid() -> Option<Term> {
     Term::pid(1, 0)
 }
 
+/// `function(terms...)` run by the process whose id is `pid`: `enif_self` reads the id of
+/// `env->proc`, so the test process carries it as the emulator's process does.
+pub fn call_as_process(
+    function: &arinsal_nif::NifFunction,
+    heap: &mut ProcessHeap,
+    terms: &[Term],
+    pid: Option<Term>,
+) -> Term {
+    heap.abi.self_pid = pid.map_or(0, Term::word);
+    function.call(heap, terms)
+}
+
 /// `name(terms...)` on the heap of `heap` as process `pid`.
 pub fn call_terms_as(
     heap: &mut ProcessHeap,
@@ -48,7 +60,7 @@ pub fn call_terms_as(
     let function = library()
         .lookup(name, terms.len())
         .unwrap_or_else(|| panic!("zlib:{name}/{}", terms.len()));
-    let result = function.call_with_pid(heap, terms, pid);
+    let result = call_as_process(function, heap, terms, pid);
     if result.is_non_value() {
         let reason = arinsal_term::raw::term_from_bits(heap.abi.exc.fvalue);
         heap.abi.exc.freason = 0;
@@ -95,7 +107,7 @@ fn call_terms_on(
     let function = library
         .lookup(name, terms.len())
         .unwrap_or_else(|| panic!("{}:{name}/{}", library.module_name(), terms.len()));
-    let result = function.call_with_pid(heap, terms, pid);
+    let result = call_as_process(function, heap, terms, pid);
     if result.is_non_value() {
         let reason = arinsal_term::raw::term_from_bits(heap.abi.exc.fvalue);
         heap.abi.exc.freason = 0;

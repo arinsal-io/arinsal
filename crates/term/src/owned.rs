@@ -287,7 +287,7 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                             BigInt::from_digits(digits.to_vec(), negative)
                         })
                         .ok_or(TermError::BadArg)?;
-                        values.push(OwnedTerm::BigInt(number));
+                        values.push(OwnedTerm::integer(number));
                     }
                 }
                 TermKind::Atom => values.push(OwnedTerm::Atom(

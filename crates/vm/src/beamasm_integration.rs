@@ -1,6 +1,7 @@
 //! Loading and registration for the incremental BeamAsm compiler: the export entries and
 //! dispatch targets every backend shares. The backend's own module environment lives in
 //! `arm` (jit/arm); the code pointers of the global code in [`crate::beam_jit_main`].
+//! Port of erts/emulator/beam/jit/asm_load.c, OTP-29.1.1.
 use arinsal_term::global_atoms;
 use std::sync::Arc;
 
@@ -274,18 +275,43 @@ pub(crate) fn bif_export_number(module: u32, function: u32, arity: u32) -> Resul
     Ok(bif_number)
 }
 
-/// The export part of `beam_load_finalize_code`; `patch_imports` gets the `Export` of each
-/// import, in import-table order, for `beamasm_patch_import`.
-// Port of erts/emulator/beam/jit/asm_load.c:1177-1206 (beam_load_finalize_code: exports then
-// imports through erts_export_put into the staging export table; each export's code address
-// is written into `addresses[staging_ix]`), OTP-29.1.1.
-fn publish_module(
-    module: &arinsal_loader::Module,
-    native: &[(Mfa, usize)],
-    deferred: bool,
-    patch_imports: impl FnOnce(&[&'static Arc<arinsal_term::ExportEntry>]),
-) {
-    crate::export::finish_loading(module, native, deferred, patch_imports);
+// Port of erts/emulator/beam/erl_fun.c:270-296 (erts_fun_entry_put), OTP-29.1.1.
+fn put_lambda(
+    tables: &mut crate::load::CodeTables,
+    module: arinsal_term::Atom,
+    uniq: [u8; 16],
+    index: u32,
+    lambda: &arinsal_beam::Lambda,
+) -> Arc<arinsal_term::FunEntry> {
+    tables.put_fun_entry(arinsal_term::FunEntry {
+        dispatch_target: Default::default(),
+        pend_purge_address: Default::default(),
+        module,
+        arity: (lambda.arity - lambda.num_free) as u8,
+        index: lambda.index,
+        uniq,
+        old_uniq: lambda.old_uniq,
+        old_index: index,
+        pid: arinsal_term::Term::pid(0, 0).expect("initial process pid fits"),
+        dispatch: Default::default(),
+        dispatch_epoch: Default::default(),
+    })
+}
+
+// Port of erts/emulator/beam/generators.tab (MakeLiteralFun), OTP-29.1.1.
+fn lambda_literal<'a>(
+    literals: &'a mut [Option<u64>],
+    beam: &arinsal_beam::BeamFile,
+    index: u32,
+) -> Result<(&'a mut Option<u64>, u8), String> {
+    let index = index as usize;
+    let lambda = beam
+        .lambdas
+        .get(index)
+        .filter(|lambda| lambda.num_free == 0)
+        .ok_or_else(|| format!("lambda {index} has no fun without free variables"))?;
+    let arity = u8::try_from(lambda.arity).map_err(|_| format!("lambda {index} arity"))?;
+    Ok((&mut literals[index], arity))
 }
 
 /// The address a process saving calls continues with after recording the call of the export

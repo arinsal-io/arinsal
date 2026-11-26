@@ -8,11 +8,11 @@
 //! current stack block are rebased; code pointers and CATCH words remain intact.
 
 use crate::VecHeap;
-use crate::bits::{binary_data, writable_gc_visit};
+use crate::bits::writable_gc_visit;
 use crate::hamt::{boxed_object_words, boxed_term_range};
 use crate::{
-    ARITY, BIN_REF, ExternalBinary, FUN, HEAP_BITS, HeapAlloc, MAP, MagicBin, Node, ProcessHeap,
-    RECORD, RefcBinary, S_RESERVED, SUB_BITS, StackWord, Term, WritableBinary,
+    ARITY, FUN, HEAP_BITS, HeapAlloc, MAP, MagicBin, Node, ProcessHeap, RECORD, RefcBinary,
+    S_RESERVED, SUB_BITS, StackWord, Term, WritableBinary,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -247,12 +247,6 @@ impl HeapAlloc for FragmentAlloc<'_> {
     fn supports_writable_binary(&self) -> bool {
         true
     }
-    fn link_external_binary(&mut self, bin_ref: *mut u64, binary: Arc<ExternalBinary>) {
-        HeapAlloc::link_external_binary(self.0, bin_ref, binary)
-    }
-    fn supports_external_binary(&self) -> bool {
-        true
-    }
     fn link_node(&mut self, thing: *mut u64, node: Node) {
         HeapAlloc::link_node(self.0, thing, node);
     }
@@ -343,10 +337,6 @@ fn release_off_heap_node(node: usize) {
             // An unforwarded external thing's list entry owns its node reference
             // (erts_cleanup_offheap: erts_deref_node_entry).
             drop(Node::from_raw(word))
-        }
-        crate::heap::OffHeapKind::BinRef if crate::bits::bin_ref_val_is_external(word) => {
-            // An unforwarded resource-backed BinRef's list entry owns its count.
-            drop(crate::bits::external_val_take(word))
         }
         crate::heap::OffHeapKind::BinRef => release_binary_ref(node),
     }
@@ -802,19 +792,18 @@ impl Copier<'_> {
                 }
             }
         }
-        // Match contexts pin their owner before becoming mutable; a volatile SUB_BITS
-        // resolves the current byte pointer through its BinRef after any realloc.
+        // Port of erts/emulator/beam/erl_bits.h (erl_sub_bits_update_moved), OTP-29.1.1: only
+        // a match context over a moved HeapBits gets a new base. A BinRef's Binary does not
+        // move, and a volatile SUB_BITS follows `br->val` in ERTS_GET_BITSTRING.
         for &sub in &self.sub_bits {
             // SAFETY: Its orig field has been rewritten by the scan; the owner is live.
             unsafe {
                 let ptr = sub.raw_ptr().cast_mut();
                 let orig = Term(*ptr.add(4));
-                let base = match orig.header().map(|h| h & 63) {
-                    Some(HEAP_BITS) => orig.raw_ptr().add(2).cast::<u8>(),
-                    Some(BIN_REF) => binary_data(orig.raw_ptr()),
-                    _ => continue,
-                };
-                *ptr.add(1) = (base as u64 & !3) | (*ptr.add(1) & 3);
+                if orig.header().map(|h| h & 63) == Some(HEAP_BITS) {
+                    let base = orig.raw_ptr().add(2) as u64;
+                    *ptr.add(1) = base | (*ptr.add(1) & 3);
+                }
             }
         }
     }
@@ -912,9 +901,6 @@ fn off_heap_node_overhead_words(node: usize) -> u64 {
             // SAFETY: the list entry owns the counted reference the thing's pointer word names.
             let owner = std::mem::ManuallyDrop::new(MagicBin::thing_owner(word, false));
             owner.orig_size() as u64 / 8
-        }
-        crate::heap::OffHeapKind::BinRef if crate::bits::bin_ref_val_is_external(word) => {
-            crate::bits::external_val_len(word) as u64 / 8
         }
         // A refc BinRef's word one is its live Binary header; word three is orig_size.
         crate::heap::OffHeapKind::BinRef => {
@@ -2485,6 +2471,31 @@ struct MoveRange {
     old_start: usize,
     old_end: usize,
     new_start: usize,
+}
+
+/// Rebase a resized message fragment and the root that points into it.
+// Port of erts/emulator/beam/erl_message.c (erts_resize_message_buffer), OTP-29.1.1.
+pub(crate) fn offset_message_fragment(
+    base: *mut u64,
+    words: usize,
+    old_start: usize,
+    owners: &mut crate::heap::OffHeapLists,
+    root: &mut Term,
+) {
+    let new_start = base as usize;
+    if new_start != old_start {
+        let old_end = old_start + words * std::mem::size_of::<u64>();
+        let range = MoveRange {
+            old_start,
+            old_end,
+            new_start,
+        };
+        rebase_binref_chains_to_range(owners, range);
+        offset_young_objects(base, words, old_start, old_end, new_start);
+        if let Some(word) = offset_word(root.word(), range) {
+            *root = Term(word);
+        }
+    }
 }
 
 // Port of erts/emulator/beam/erl_gc.c:2514-2611 (erts_copy_one_frag off-heap links),

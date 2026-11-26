@@ -5,10 +5,11 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::enc::{Cond, Emitter, EncodeError, Gpr, Shift};
+use crate::enc::{Cond, Emitter, EncodeError, Gpr};
 
 /// Maximum byte interval between checks for code stubs.
 pub const STUB_CHECK_INTERVAL: usize = 4 << 10;
+const STUB_CHECK_INTERVAL_UNREACHABLE: usize = STUB_CHECK_INTERVAL - 128;
 const TB_RANGE: i64 = 1 << 15;
 const COND_RANGE: i64 = 1 << 20;
 /// Reach of an 8-byte literal load: ERTS embeds constants with `disp32K`.
@@ -53,11 +54,21 @@ pub type LabelMap<V> = HashMap<Label, V, BuildHasherDefault<LabelHasher>>;
 #[derive(Clone, Debug, Default)]
 pub struct LabelTable {
     offsets: Vec<usize>,
+    relocations: Vec<(usize, Label)>,
 }
 
 const UNBOUND: usize = usize::MAX;
 
 impl LabelTable {
+    /// Writes the absolute addresses emitted by `embed_label` into the allocated code image.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:932, OTP-29.1.1.
+    pub fn relocate(&self, image: &mut [u8], base: usize) {
+        for &(site, label) in &self.relocations {
+            let address = base + self[&label];
+            image[site..site + 8].copy_from_slice(&(address as u64).to_le_bytes());
+        }
+    }
+
     /// The offset `label` is bound at.
     pub fn get(&self, label: &Label) -> Option<&usize> {
         self.offsets
@@ -160,6 +171,8 @@ pub enum BufferError {
     AdrOutOfRange { from: usize, to: usize },
     /// An unresolved label remained at finish.
     UnboundLabel(Label),
+    /// The code contains absolute label relocations and needs a load address.
+    NeedsRelocation,
 }
 
 impl fmt::Display for BufferError {
@@ -294,7 +307,7 @@ impl CodeBuffer {
         self.labels.get(&label).copied()
     }
 
-    /// Marks a label created from a BEAM label so branches to it get OTP-style veneers.
+    /// Routes branches to a BEAM or fragment dispatch label through veneer resolution.
     pub fn mark_beam_label(&mut self, label: Label) {
         self.beam_labels.insert(label);
     }
@@ -574,14 +587,17 @@ impl CodeBuffer {
     /// Emits all stubs approaching their architecture reach limits.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:796-814, OTP-29.1.1
     pub fn check_pending_stubs(&mut self) -> Result<(), BufferError> {
-        if self.offset().saturating_sub(self.last_check) < STUB_CHECK_INTERVAL {
-            if self.is_unreachable() {
-                self.flush_label_relocations_unreachable()?;
-            }
-            return Ok(());
+        let offset = self.offset();
+        let elapsed = offset - self.last_check;
+        if elapsed > STUB_CHECK_INTERVAL
+            || (self.is_unreachable() && elapsed > STUB_CHECK_INTERVAL_UNREACHABLE)
+        {
+            self.last_check = offset;
+            self.flush_pending_stubs(STUB_CHECK_INTERVAL * 2)?;
         }
-        self.flush_pending_stubs(STUB_CHECK_INTERVAL * 2)?;
-        self.last_check = self.offset();
+        if self.is_unreachable() {
+            self.flush_label_relocations_unreachable()?;
+        }
         Ok(())
     }
 
@@ -644,17 +660,6 @@ impl CodeBuffer {
         if !stub_due && !veneer_due && !literal_due && !labels_pending {
             return Ok(());
         }
-        let mut due_veneers = Vec::new();
-        while self
-            .pending_veneers
-            .peek()
-            .is_some_and(|veneer| veneer.0.latest_offset <= effective_offset)
-        {
-            let veneer = self.pending_veneers.pop().expect("peeked veneer").0;
-            if self.label_offset(veneer.anchor).is_none() {
-                due_veneers.push(veneer);
-            }
-        }
         // Drop the resolved branches and renumber the waiting lists.
         if self.fixups.iter().any(|fixup| fixup.resolved) {
             for fixup in &self.fixups {
@@ -687,7 +692,7 @@ impl CodeBuffer {
                         <= now
                 })
         });
-        if due_fixups.is_empty() && due_veneers.is_empty() && !due_literals && !labels_pending {
+        if due_fixups.is_empty() && !veneer_due && !due_literals && !labels_pending {
             self.due_fixups = due_fixups;
             self.recompute_stub_bounds();
             return Ok(());
@@ -708,9 +713,16 @@ impl CodeBuffer {
             self.emitter.embed_uint64(literal.value);
             self.literal_relocations[literal.relocation.expect("relocated literal")] = Some(offset);
         }
-        for veneer in due_veneers {
-            self.bind(veneer.anchor)?;
-            self.emit_veneer(veneer.target)?;
+        while self
+            .pending_veneers
+            .peek()
+            .is_some_and(|veneer| veneer.0.latest_offset <= self.offset().saturating_add(range))
+        {
+            let veneer = self.pending_veneers.pop().expect("peeked veneer").0;
+            if self.label_offset(veneer.anchor).is_none() {
+                self.bind(veneer.anchor)?;
+                self.emit_veneer(veneer.target)?;
+            }
         }
         for &idx in &due_fixups {
             let site = self.fixups[idx].site;
@@ -775,28 +787,26 @@ impl CodeBuffer {
             .min();
     }
 
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:903, OTP-29.1.1.
     fn emit_veneer(&mut self, target: Label) -> Result<(), BufferError> {
         let site = self.offset();
-        if let Some(&to) = self.labels.get(&target) {
-            if (to as i64 - site as i64).abs() < BRANCH_RANGE {
-                return self.emit_branch_raw(target, BranchKind::B);
-            }
-            self.emit_long_veneer(to as i64 - site as i64)?;
-        } else {
-            self.emit_branch_raw(target, BranchKind::B)?;
+        if let Some(&to) = self.labels.get(&target)
+            && branch_fits(BranchKind::B, site, to)
+        {
+            return self.emit_branch_raw(target, BranchKind::B);
         }
-        Ok(())
-    }
 
-    fn emit_long_veneer(&mut self, delta: i64) -> Result<(), BufferError> {
-        let mut e = Emitter::new();
-        // x15 and x16 hold X4 and X5 across native BEAM code.
-        e.ldr_literal(Gpr::x(17), 4)?; // +16: displacement payload
-        e.adr(Gpr::x(14), 4)?; // address of the origin used by the payload
-        e.add_reg(Gpr::x(17), Gpr::x(17), Gpr::x(14), Shift::Lsl, 0)?;
-        e.br(Gpr::x(17))?;
-        self.emitter.words.extend(e.words);
-        self.emitter.embed_uint64((delta - 4) as u64);
+        let pointer = self.new_label();
+        let scratch = Gpr::x(17);
+        self.emit_branch_raw(pointer, BranchKind::Literal(scratch))?;
+        self.emitter.br(scratch)?;
+        if !self.offset().is_multiple_of(8) {
+            self.emitter.nop();
+        }
+        self.bind(pointer)?;
+        let site = self.offset();
+        self.labels.relocations.push((site, target));
+        self.emitter.embed_uint64(0);
         Ok(())
     }
 
@@ -851,10 +861,14 @@ impl CodeBuffer {
         }
     }
 
-    /// Finalizes the buffer and returns encoded words. Unresolved labels are errors.
+    /// Finalizes position-independent code in the buffer and returns its words.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:829-900, OTP-29.1.1
     pub fn finish(self) -> Result<Vec<u32>, BufferError> {
-        self.finish_with_labels().map(|(words, _)| words)
+        let (words, labels) = self.finish_with_labels()?;
+        if !labels.relocations.is_empty() {
+            return Err(BufferError::NeedsRelocation);
+        }
+        Ok(words)
     }
 
     /// Finalizes the buffer and returns both words and the label offset map.
@@ -870,6 +884,14 @@ impl CodeBuffer {
         self.flush_pending_stubs(usize::MAX / 2)?;
         if let Some(fixup) = self.fixups.iter().find(|fixup| !fixup.resolved) {
             return Err(BufferError::UnboundLabel(fixup.label));
+        }
+        if let Some(&(_, label)) = self
+            .labels
+            .relocations
+            .iter()
+            .find(|(_, label)| !self.labels.contains_key(label))
+        {
+            return Err(BufferError::UnboundLabel(label));
         }
         Ok((
             self.emitter.words,
@@ -969,15 +991,15 @@ mod tests {
     #[test]
     fn long_veneer_preserves_beam_x4_and_x5_registers() {
         let mut buffer = CodeBuffer::new();
-        buffer.emit_long_veneer(128 * 1024 * 1024).unwrap();
+        let target = buffer.new_label();
+        buffer.emit_veneer(target).unwrap();
+        buffer.bind(target).unwrap();
+        let (words, labels) = buffer.finish_with_labels().unwrap();
 
-        let words = &buffer.emitter.words;
-        assert_eq!(words.len(), 6);
-        let written = [words[0] & 0x1f, words[1] & 0x1f, words[2] & 0x1f];
-        assert_eq!(written, [17, 14, 17]);
-        assert_eq!(words[2] >> 5 & 0x1f, 17);
-        assert_eq!(words[2] >> 16 & 0x1f, 14);
-        assert_eq!(words[3] >> 5 & 0x1f, 17);
+        assert_eq!(words, [0x5800_0051, 0xd61f_0220, 0, 0]);
+        assert_eq!(labels.relocations, [(8, target)]);
+        assert_eq!(words[1] >> 5 & 0x1f, 17);
+        let written = [words[0] & 0x1f];
         assert!(!written.contains(&15));
         assert!(!written.contains(&16));
     }

@@ -145,7 +145,6 @@ pub(crate) struct Module {
     /// `Module.module` (atom index).
     pub(crate) module: Atom,
     /// `Module.seen` (`finish_loading`).
-    #[allow(dead_code)]
     pub(crate) seen: i32,
     /// Current code instance (`Module.curr`).
     pub(crate) curr: Option<usize>,
@@ -286,7 +285,8 @@ impl ModuleIndex {
         self.slots.get(ix)
     }
 
-    fn entry_mut<K: ModuleKey + ?Sized>(&mut self, key: &K) -> Option<&mut Module> {
+    /// Borrows the staging module entry by its atom for updates under code-load permission.
+    pub(crate) fn entry_mut<K: ModuleKey + ?Sized>(&mut self, key: &K) -> Option<&mut Module> {
         let atom = key.atom()?;
         let ix = self.hash_get(atom)?;
         self.slots.get_mut(ix)

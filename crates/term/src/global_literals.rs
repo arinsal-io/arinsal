@@ -148,25 +148,6 @@ impl HeapAlloc for GlobalLiteralBuild {
         true
     }
 
-    fn link_external_binary(
-        &mut self,
-        bin_ref: *mut u64,
-        binary: Arc<crate::bits::ExternalBinary>,
-    ) {
-        let slot = self
-            .chunks
-            .last()
-            .expect("global literal chunk")
-            .off_heap_slot();
-        let mut head = crate::heap::load(slot) as usize;
-        crate::heap::link_external_bin_ref(&mut head, bin_ref, binary);
-        store(slot, head as u64);
-    }
-
-    fn supports_external_binary(&self) -> bool {
-        true
-    }
-
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
         let slot = self
             .chunks

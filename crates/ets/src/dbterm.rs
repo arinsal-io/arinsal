@@ -8,9 +8,7 @@
 
 use super::{Compressed, EtsError, OffHeap};
 use arinsal_alloc::typed::{ets_alloc_words, ets_free_words, ets_realloc_words};
-use arinsal_term::{
-    ExternalBinary, HeapAlloc, MagicBin, Node as TermNode, Term, TermError, WritableBinary, cmp,
-};
+use arinsal_term::{HeapAlloc, MagicBin, Node as TermNode, Term, TermError, WritableBinary, cmp};
 use std::cmp::Ordering;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -163,25 +161,6 @@ impl StoredTerm {
             | ((prefix_words as u64) << PREFIX_WORDS_SHIFT)
             | if shallow { SHALLOW_BIT } else { 0 }
             | root_bit;
-    }
-
-    pub(crate) fn set_copied_meta(
-        &mut self,
-        prefix_words: usize,
-        term_size_words: usize,
-        db_size_words: usize,
-        shallow: bool,
-    ) {
-        self.set_uncompressed_meta(prefix_words, term_size_words, shallow);
-        if db_size_words != prefix_words + 2 + term_size_words {
-            self.meta &= !ROOT_AT_BASE_BIT;
-            let term = self.term();
-            let extra = self.extra_mut();
-            if extra.alt_term.is_none() {
-                extra.alt_term = Some(term);
-            }
-            extra.db_size_words_override = Some(db_size_words);
-        }
     }
 
     pub(crate) fn set_compressed_meta(
@@ -378,6 +357,15 @@ impl<P: Prefix> DbTerm<P> {
         }
     }
 
+    /// The inline `DbTerm.tpl` in the allocation that owns this record.
+    #[inline(always)]
+    pub(crate) fn tpl_ptr(&mut self) -> *mut u64 {
+        self.ptr
+            .as_ptr()
+            .cast::<u64>()
+            .wrapping_add(Self::HEAD_WORDS)
+    }
+
     /// Make the block hold `nwords` words of term data, keeping the header.
     // Port of erts/emulator/beam/erl_db_util.c (db_realloc_term), OTP-29.1.1.
     fn resize(&mut self, old_nwords: usize, nwords: usize) {
@@ -495,6 +483,22 @@ impl BlockHeap {
         }
     }
 
+    /// Use the unpublished trailing heap words of a `DbRouteKey`.
+    // Port of erts/emulator/beam/erl_db_catree.c (copy_route_key), OTP-29.1.1.
+    pub(crate) fn over_uninit(words: &mut [std::mem::MaybeUninit<u64>]) -> Self {
+        Self {
+            base: words.as_mut_ptr().cast(),
+            cap: words.len(),
+            used: 0,
+            off_heap: None,
+        }
+    }
+
+    /// Transfer the copied term's off-heap ownership to its enclosing allocation.
+    pub(crate) fn into_off_heap(self) -> Option<Box<OffHeap>> {
+        self.off_heap
+    }
+
     pub(crate) fn used_words(&self) -> usize {
         self.used
     }
@@ -557,13 +561,6 @@ impl HeapAlloc for BlockHeap {
         drop(binary);
     }
     fn supports_writable_binary(&self) -> bool {
-        true
-    }
-    fn link_external_binary(&mut self, bin_ref: *mut u64, binary: Arc<ExternalBinary>) {
-        let _ = self.chain_first_oh(bin_ref as usize);
-        self.off_heap().external.push(binary);
-    }
-    fn supports_external_binary(&self) -> bool {
         true
     }
     // The DbTerm's first_oh chain links the thing; the token stands in for the counted
@@ -1387,12 +1384,17 @@ impl<S: StackStorage> DbTreeStack<S> {
     }
 
     /// Move the stack top to `slot`, forward or back, inside the tree whose nodes the stack
-    /// holds; `None` when the tree has no such object (the stack is then left empty).
+    /// holds. On exhaustion return the last row visited and leave the stack empty.
     // Port of erts/emulator/beam/erl_db_tree.c (slot_search, the `while (stack->slot != slot)`
     // loop), OTP-29.1.1.
-    pub(crate) fn walk_to<'a>(&mut self, slot: usize, tree: &'a Link) -> Option<&'a TreeNode> {
-        let mut this = self.top(tree)?;
+    pub(crate) fn walk_to<'a>(
+        &mut self,
+        slot: usize,
+        tree: &'a Link,
+    ) -> Result<&'a TreeNode, Option<&'a TreeNode>> {
+        let mut this = self.top(tree).ok_or(None)?;
         while self.slot != slot {
+            let last = this;
             if slot > self.slot {
                 if let Some(mut child) = this.prefix.right.as_ref() {
                     while let Some(left) = child.prefix.left.as_ref() {
@@ -1404,7 +1406,7 @@ impl<S: StackStorage> DbTreeStack<S> {
                 } else {
                     loop {
                         let tmp = self.pop().expect("stack is not empty here");
-                        this = self.top(tree)?;
+                        this = self.top(tree).ok_or(Some(last))?;
                         if this
                             .prefix
                             .left
@@ -1427,7 +1429,7 @@ impl<S: StackStorage> DbTreeStack<S> {
                 } else {
                     loop {
                         let tmp = self.pop().expect("stack is not empty here");
-                        this = self.top(tree)?;
+                        this = self.top(tree).ok_or(Some(last))?;
                         if this
                             .prefix
                             .right
@@ -1441,7 +1443,7 @@ impl<S: StackStorage> DbTreeStack<S> {
                 self.slot -= 1;
             }
         }
-        Some(this)
+        Ok(this)
     }
 
     /// Find the strict successor, reusing the path when its top is the supplied key.
@@ -1619,7 +1621,7 @@ pub(crate) fn slot_search<'a, S: StackStorage>(
         stack.slot += 1;
     }
     match stack.walk_to(slot, root) {
-        Some(found) => SlotSearch::Found(found),
-        None => end(stack),
+        Ok(found) => SlotSearch::Found(found),
+        Err(_) => end(stack),
     }
 }

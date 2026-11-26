@@ -1,4 +1,4 @@
-//! The `term_to_binary` encoder: size pass, encoding pass, compression and iovec splits.
+//! The `term_to_binary` encoder: size pass, encoding pass, compression and the I/O vector.
 #[cfg(test)]
 use arinsal_term_test_symbols as _;
 // Port of erts/emulator/beam/external.c (erts_encode_ext_size, encode_size_struct_int,
@@ -144,6 +144,146 @@ impl BlockHashWalk {
         self.c = block_hash_mix(self.a, self.b, self.c).2;
         self.hash = Some(self.c);
         (true, full + remaining_bytes.len())
+    }
+}
+
+/// `ErtsIovBlockHashState`: the block hash of an I/O vector, equal to [`BlockHashWalk`] over
+/// the flattened bytes.
+// Port of erts/emulator/beam/erl_term_hashing.c (erts_iov_block_hash_init,
+// erts_iov_block_hash), OTP-29.1.1.
+struct IovBlockHashWalk {
+    a: u32,
+    b: u32,
+    c: u32,
+    /// `state->iov`: the first element hashed.
+    first: usize,
+    tot_len: usize,
+    vix: usize,
+    ix: usize,
+}
+
+impl IovBlockHashWalk {
+    /// `erts_iov_block_hash_init(&state, &iov[first], vlen - first, local_node_hash)`.
+    fn local(first: usize) -> Self {
+        Self {
+            a: 0x9e37_79b9,
+            b: 0x9e37_79b9,
+            c: local_node_hash(),
+            first,
+            tot_len: 0,
+            vix: 0,
+            ix: 0,
+        }
+    }
+
+    fn block_hash_buffer(&mut self, bytes: &[u8]) {
+        let (chunks, rest) = bytes.as_chunks::<12>();
+        debug_assert!(rest.is_empty());
+        for chunk in chunks {
+            self.a = self
+                .a
+                .wrapping_add(u32::from_le_bytes(chunk[0..4].try_into().unwrap()));
+            self.b = self
+                .b
+                .wrapping_add(u32::from_le_bytes(chunk[4..8].try_into().unwrap()));
+            self.c = self
+                .c
+                .wrapping_add(u32::from_le_bytes(chunk[8..12].try_into().unwrap()));
+            (self.a, self.b, self.c) = block_hash_mix(self.a, self.b, self.c);
+        }
+    }
+
+    /// `block_hash_final_bytes`.
+    fn final_bytes(&mut self, bytes: &[u8]) -> u32 {
+        self.c = self.c.wrapping_add(self.tot_len as u32);
+        for (index, byte) in bytes.iter().enumerate() {
+            match index {
+                0..=3 => self.a = self.a.wrapping_add((*byte as u32) << (8 * index)),
+                4..=7 => self.b = self.b.wrapping_add((*byte as u32) << (8 * (index - 4))),
+                _ => self.c = self.c.wrapping_add((*byte as u32) << (8 * (index - 7))),
+            }
+        }
+        block_hash_mix(self.a, self.b, self.c).2
+    }
+
+    /// `erts_iov_block_hash` with `*sizep = size` over `iov[first..vlen]` of `block`, whose
+    /// own elements lie in `own`: the hash when done, and the bytes hashed.
+    fn step(
+        &mut self,
+        block: &raw::T2bVecBlock,
+        vlen: usize,
+        own: &[u8],
+        size: usize,
+    ) -> (Option<u32>, usize) {
+        const N: usize = 12;
+        let first = self.first;
+        let iov = |vix: usize| block.iov_bytes(first + vix, own);
+        let vlen = vlen - first;
+        let mut buf = [0u8; N];
+        let mut vix = self.vix;
+        let mut ix = self.ix;
+        let mut cix = 0;
+        let chunk_sz = (size - size % N).saturating_add(N);
+        let final_len;
+        'done: {
+            loop {
+                // We may have empty vectors...
+                while ix == iov(vix).len() {
+                    vix += 1;
+                    if vix == vlen {
+                        final_len = 0;
+                        break 'done;
+                    }
+                    ix = 0;
+                }
+                let csz = chunk_sz - cix;
+                let bytes = iov(vix);
+                let left = bytes.len() - ix;
+                if left >= N {
+                    let bsz = if csz <= left { csz } else { left - left % N };
+                    self.block_hash_buffer(&bytes[ix..ix + bsz]);
+                    cix += bsz;
+                    ix += bsz;
+                } else {
+                    let mut bix = 0;
+                    let mut bytes = bytes;
+                    let mut bsz = left;
+                    loop {
+                        buf[bix..bix + bsz].copy_from_slice(&bytes[ix..ix + bsz]);
+                        bix += bsz;
+                        cix += bsz;
+                        ix += bsz;
+                        if bix == N {
+                            let full = buf;
+                            self.block_hash_buffer(&full);
+                            break;
+                        }
+                        vix += 1;
+                        if vix == vlen {
+                            // `no_final_bytes = bsz`, as erts: only the last copy's bytes
+                            // are final (a buffer filled from several elements loses the
+                            // earlier ones; erl's own decoder then rejects the hash).
+                            final_len = bsz;
+                            break 'done;
+                        }
+                        ix = 0;
+                        bytes = iov(vix);
+                        bsz = bytes.len().min(N - bix);
+                    }
+                }
+                if cix >= chunk_sz {
+                    break;
+                }
+            }
+            // yield
+            self.tot_len += cix;
+            self.vix = vix;
+            self.ix = ix;
+            return (None, cix);
+        }
+        self.tot_len += cix;
+        let hash = self.final_bytes(&buf[..final_len]);
+        (Some(hash), cix)
     }
 }
 
@@ -1070,16 +1210,6 @@ pub enum TtbStep {
     Failed(EncodeError, usize),
 }
 
-/// The reductions `term_to_binary` charges for `work` units: one for an encoding that fits an
-/// on-heap binary, `work / TERM_TO_BINARY_LOOP_FACTOR` otherwise.
-fn charge_for(context: &TtbContext, work: usize) -> usize {
-    if context.finishes_simple() {
-        1
-    } else {
-        work / TERM_TO_BINARY_LOOP_FACTOR
-    }
-}
-
 impl TtbContext {
     /// Releases the resources owned by a context when its stack copy finishes.
     // Port of erts/emulator/beam/external.c (ttb_context_destructor), OTP-29.1.1.
@@ -1089,7 +1219,7 @@ impl TtbContext {
             // `TTBSize`: only `s.sc.wstack` can be saved.
             TtbState::Size => self.size.work = SavedWordStack::new(),
             // `TTBEncode`, `TTBCompress`: the result binaries.
-            TtbState::Encode(_) | TtbState::Iovec | TtbState::Compress(_) => {
+            TtbState::Encode(_) | TtbState::Compress(_) => {
                 self.release_encode();
             }
         }
@@ -1194,7 +1324,28 @@ pub fn erts_term_to_binary_int<H: HeapAlloc>(
                 }
                 let size = tri!(context.output_size().ok_or(EncodeError::SystemLimit));
                 // erts_bin_nrml_alloc(size): the encode pass writes into orig_bytes.
-                context.state = TtbState::Encode(Some(RefcBinary::new_uninit(size)));
+                let mut result_bin = RefcBinary::new_uninit(size);
+                if let Some(cold) = context.cold.as_deref_mut()
+                    && let Some(iov) = cold.iov_size.take()
+                {
+                    // `vlen >= 0`: fragments, then the T2B_VEC block for the I/O vector.
+                    let total_size = size + iov.extra_size;
+                    let fragments = (total_size - 1) / usize::MAX + 1;
+                    let vlen = iov.vlen as usize + 3 * fragments;
+                    let sz = dist::erts_ttb_iov_size(true, vlen, fragments);
+                    let data = result_bin
+                        .bytes_mut_unique()
+                        .expect("private result binary")
+                        .as_ptr() as usize;
+                    // `ctx->cptr = &result_bin->orig_bytes[0]`.
+                    cold.vec = Some(Box::new(T2bVec {
+                        block: raw::T2bVecBlock::alloc(sz, vlen),
+                        ec: dist::TtbDistEncodeContext::new(0, true, vlen, usize::MAX, data),
+                        lext_vlen: 0,
+                        lext_hash: None,
+                    }));
+                }
+                context.state = TtbState::Encode(Some(result_bin));
             }
             TtbState::Encode(result) => {
                 let mut binary = result.take().expect("TTBEncode owns the result binary");
@@ -1207,8 +1358,18 @@ pub fn erts_term_to_binary_int<H: HeapAlloc>(
                     return TtbStep::Yield;
                 }
                 let size = context.encode.written;
+                let tmp = binary.bytes().as_ptr() as usize;
                 binary.realloc(size);
+                let realloc_offset = (binary.bytes().as_ptr() as usize).wrapping_sub(tmp);
                 let level = context.level;
+                if let Some(vec) = context.cold.as_deref_mut().and_then(|cold| cold.vec.take()) {
+                    // return_normal with `ctx->iov`.
+                    let bump = work / TERM_TO_BINARY_LOOP_FACTOR;
+                    return TtbStep::Done(
+                        return_normal_iov(heap, *vec, binary, realloc_offset),
+                        bump,
+                    );
+                }
                 if level == 0 || size < 6 {
                     break (binary, work / TERM_TO_BINARY_LOOP_FACTOR);
                 }
@@ -1220,16 +1381,6 @@ pub fn erts_term_to_binary_int<H: HeapAlloc>(
                     source: binary,
                     destination,
                 });
-            }
-            TtbState::Iovec => {
-                let (done, step_work) = tri!(context.step(chunk.saturating_sub(work)));
-                work += step_work;
-                if !done {
-                    return TtbStep::Yield;
-                }
-                let bump = charge_for(context, work);
-                let value = tri!(finish_iovec(heap, context));
-                return TtbStep::Done(value, bump);
             }
             TtbState::Compress(compress) => {
                 let encode_reds = work / TERM_TO_BINARY_LOOP_FACTOR;
@@ -1289,18 +1440,52 @@ pub fn erts_term_to_binary_int<H: HeapAlloc>(
     TtbStep::Done(value, bump)
 }
 
-/// The `iovec` branch of `return_normal`: the parts of the encoding as a list of binaries.
+/// The `T2B_VEC` state of a `term_to_iovec` encode: the I/O vector block, its encode context
+/// (`s.ec.iov`, `binv`, `termv`, `fragment_eiovs`, `vlen`, `frag_ix`, `cptr`) and the
+/// `LOCAL_EXT` hash over the vector (`lext_vlen`, `lext_state.iov_block`).
+// Port of erts/emulator/beam/dist.h (TTBEncodeContext), external.c (erts_ttb_iov_init),
+// OTP-29.1.1.
+struct T2bVec {
+    block: raw::T2bVecBlock,
+    ec: dist::TtbDistEncodeContext,
+    lext_vlen: usize,
+    lext_hash: Option<IovBlockHashWalk>,
+}
+
+/// The `ctx->iov` branch of `return_normal`: a list with one bitstring per used element,
+/// the referenced input bitstrings reused or shrunk, the own elements sub bitstrings of one
+/// speculative BinRef to `result_bin`, which is linked only when one of them uses it.
 // Port of erts/emulator/beam/external.c (erts_term_to_binary_int, return_normal), OTP-29.1.1.
-fn finish_iovec<H: HeapAlloc>(heap: &mut H, context: &mut TtbContext) -> Result<Term, EncodeError> {
+fn return_normal_iov<H: HeapAlloc>(
+    heap: &mut H,
+    vec: T2bVec,
+    result_bin: RefcBinary,
+    realloc_offset: usize,
+) -> Term {
+    let T2bVec { block, ec, .. } = vec;
+    let vlen = ec.vlen();
+    let fragments = ec.fragments();
+    debug_assert!(vlen >= 3 * fragments);
+    let orig = result_bin.bytes().as_ptr() as usize;
     let mut builder = TermBuilder::new(heap);
-    let parts = context.finish_iovec();
-    let terms = parts
-        .iter()
-        .map(|bytes| builder.binary(bytes).map_err(|_| EncodeError::SystemLimit))
-        .collect::<Result<Vec<_>, _>>()?;
-    builder
-        .list_from_iter(terms)
-        .map_err(|_| EncodeError::SystemLimit)
+    builder.iovec_list(
+        result_bin,
+        (2..vlen).rev().filter_map(|ix| {
+            let (base, len, term) = block.slot(ix);
+            // An empty slot for a header.
+            (base != 0).then(|| {
+                if term.is_non_value() {
+                    arinsal_term::IovecSegment::Own {
+                        offset: base.wrapping_add(realloc_offset) - orig,
+                        len,
+                    }
+                } else {
+                    arinsal_term::IovecSegment::Term { term, len }
+                }
+            })
+        }),
+        vlen - 2 * fragments,
+    )
 }
 
 /// Build the heap term of a refc binary that holds a finished encoding of `size` bytes.
@@ -1353,8 +1538,6 @@ enum TtbState {
     Size,
     /// `TTBEncode` into `s.ec.result_bin`, a refc binary of the sized length.
     Encode(Option<RefcBinary>),
-    /// `TTBEncode` of `term_to_iovec`, whose parts are cut from the encoded bytes.
-    Iovec,
     /// `TTBCompress`: `s.cc.result_bin` (the plain encoding) and `s.cc.destination_bin`.
     Compress(TtbCompressContext),
 }
@@ -1371,11 +1554,9 @@ pub struct TtbContext {
     size: TtbSizeContext,
     encode: TtbEncodeContext,
     iovec: bool,
-    /// State that the plain `term_to_binary` path never touches (`s.cc`, the iovec splits, the
+    /// State that the plain `term_to_binary` path never touches (`s.cc`, the I/O vector, the
     /// deterministic map sort and the local hash), out of line so that the context stays small.
     cold: Option<Box<EncodeCold>>,
-    /// Whether to record the boundaries of large binaries for `term_to_iovec`.
-    record_splits: bool,
 }
 
 /// The rarely used parts of an [`TtbContext`]: the owned output buffer of `step`, the iovec
@@ -1383,9 +1564,12 @@ pub struct TtbContext {
 #[derive(Default)]
 struct EncodeCold {
     out: Vec<u8>,
-    splits: Vec<(usize, usize)>,
     map_sort: Option<Box<MapSort>>,
     local_hash: Option<BlockHashWalk>,
+    /// `s.sc.last_result`, `extra_size`, `vlen` of a `term_to_iovec` size pass (`vlen >= 0`).
+    iov_size: Option<dist::TtbIovSize>,
+    /// The I/O vector of a `term_to_iovec` encode.
+    vec: Option<Box<T2bVec>>,
 }
 
 impl TtbContext {
@@ -1414,7 +1598,6 @@ impl TtbContext {
             },
             iovec: false,
             cold: None,
-            record_splits: false,
         }
     }
 
@@ -1458,14 +1641,7 @@ impl TtbContext {
             },
             iovec: false,
             cold: None,
-            record_splits: false,
         }
-    }
-
-    /// Mark the walk as `term_to_iovec`, which references large aligned binaries in place.
-    pub fn set_iovec(&mut self, iovec: bool) {
-        self.iovec = iovec;
-        self.record_splits = iovec;
     }
 
     /// Size reported by `encode_size_struct_int` after its pass.
@@ -1501,19 +1677,54 @@ impl TtbContext {
         if self.size.done {
             return Ok((true, 0));
         }
+        let iov = match iov {
+            None if self.iovec => {
+                // `s.sc.vlen = iovec ? 0 : -1` of a term_to_iovec size pass.
+                let cold = self.cold.get_or_insert_with(Default::default);
+                Some(cold.iov_size.get_or_insert(dist::TtbIovSize {
+                    last_result: 0,
+                    extra_size: 0,
+                    vlen: 0,
+                }))
+            }
+            iov => iov,
+        };
         let mut default = WStackDefault::new();
         let mut stack = WStack::declare(&mut default);
-        let dflags = self.dflags;
+        Self::size_walk(&mut self.size, self.dflags, &mut stack, acmp, iov, budget)
+    }
+
+    #[inline(always)]
+    fn size_walk(
+        size: &mut TtbSizeContext,
+        dflags: u64,
+        stack: &mut WStack<'_>,
+        acmp: Option<&dist::ErtsAtomCacheMap>,
+        mut iov: Option<&mut dist::TtbIovSize>,
+        budget: usize,
+    ) -> Result<(bool, usize), EncodeError> {
         let pass = encode_size_struct_int(
-            Some(&mut self.size),
+            Some(&mut *size),
             dflags,
             None,
-            &mut stack,
+            stack,
             acmp,
-            iov,
+            iov.as_deref_mut(),
             sint_reds(budget),
         )?;
-        self.size.done = pass.done;
+        size.done = pass.done;
+        if pass.done
+            && let Some(iov) = iov
+        {
+            // The bytes after the last referenced binary are more elements of the vector.
+            // Port of erts/emulator/beam/external.c (encode_size_struct_int: `if (vlen >= 0)
+            // { csz = result - ctx->last_result; if (csz) vlen += csz/MAX_SYSIOVEC_IOVLEN + 1;
+            // }`), OTP-29.1.1.
+            let csz = size.output - iov.last_result;
+            if csz != 0 {
+                iov.vlen += (csz / MAX_SYSIOVEC_IOVLEN + 1) as isize;
+            }
+        }
         Ok((pass.done, reds_used(budget, pass.reds)))
     }
 
@@ -1542,13 +1753,28 @@ impl TtbContext {
         budget: usize,
         size_work: usize,
     ) -> Result<(bool, usize), EncodeError> {
+        let data = output.as_ptr() as usize..output.as_ptr() as usize + output.len();
         let base = Ep::new(output, 0);
+        // `use_iov = !!ctx->iov`: the I/O vector of a term_to_iovec encode.
+        let mut vec = self.cold.as_deref_mut().and_then(|cold| cold.vec.take());
         if !self.encode.direct_started {
             let ep = enc_header(base, self.dflags);
             self.encode.written = ep.offset_from(base);
             self.encode.direct_started = true;
+            if self.dflags & DFLAG_LOCAL_EXT != 0
+                && let Some(vec) = vec.as_deref_mut()
+            {
+                vec.ec
+                    .store_in_vec(&mut vec.block.meta(data.clone()), self.encode.written, None);
+                // The current vlen is where the hash starts.
+                vec.lext_vlen = vec.ec.vlen();
+            }
         }
         let ep = base.add(self.encode.written);
+        let mut sink = vec.as_deref_mut().map(|vec| dist::DistIovSink {
+            ctx: &mut vec.ec,
+            meta: vec.block.meta(data.clone()),
+        });
         let pass = enc_term_int(
             Some(&mut self.encode),
             None,
@@ -1556,14 +1782,20 @@ impl TtbContext {
             base,
             ep,
             self.dflags,
-            self.record_splits,
-            None,
+            sink.as_mut(),
             &mut self.cold,
             sint_reds(budget) - sint_reds(size_work),
         )?;
         self.encode.written = pass.ep.offset_from(base);
         if pass.done && self.encode.written > self.size.output {
             return Err(EncodeError::SystemLimit);
+        }
+        if let Some(mut vec) = vec {
+            if pass.done {
+                vec.ec
+                    .store_in_vec(&mut vec.block.meta(data), self.encode.written, None);
+            }
+            self.cold().vec = Some(vec);
         }
         Ok((pass.done, reds_used(budget, pass.reds)))
     }
@@ -1582,6 +1814,35 @@ impl TtbContext {
             return Err(EncodeError::SystemLimit);
         }
         let (mut done, used) = self.encode_into(output, budget, size_work)?;
+        if done
+            && self.dflags & DFLAG_LOCAL_EXT != 0
+            && let Some(vec) = self
+                .cold
+                .as_deref_mut()
+                .and_then(|cold| cold.vec.as_deref_mut())
+        {
+            // Port of erts/emulator/beam/external.c (enc_term_int, use_iov:
+            // erts_iov_block_hash_init over iov[lext_vlen..vlen], continue_make_lext_hash_iov),
+            // OTP-29.1.1.
+            let T2bVec {
+                block,
+                ec,
+                lext_vlen,
+                lext_hash,
+            } = vec;
+            let walk = lext_hash.get_or_insert_with(|| IovBlockHashWalk::local(*lext_vlen));
+            // Do 128 bytes per reduction...
+            let remaining_work = budget.saturating_sub(used);
+            let hash_budget = (remaining_work / 32).saturating_mul(128);
+            let (hash_done, hash_work) = walk.step(block, ec.vlen(), output, hash_budget);
+            let consumed = (hash_work / 128).saturating_mul(32);
+            if let Some(hash) = hash_done {
+                output[2..6].copy_from_slice(&hash.to_be_bytes());
+            } else {
+                done = false;
+            }
+            return Ok((done, used.saturating_add(consumed)));
+        }
         if done && self.dflags & DFLAG_LOCAL_EXT != 0 {
             let body = &output[6..self.encode.written];
             let hash_walk = self
@@ -1670,7 +1931,6 @@ impl TtbContext {
             base,
             enc_header(base, self.dflags),
             self.dflags,
-            self.record_splits,
             None,
             &mut self.cold,
             i64::MAX,
@@ -1710,25 +1970,6 @@ impl TtbContext {
             let hash = local_term_hash(&out[6..]);
             out[2..6].copy_from_slice(&hash.to_be_bytes());
         }
-    }
-
-    /// Finish as `term_to_iovec/1,2`, preserving large-binary split boundaries.
-    fn finish_iovec(&mut self) -> Vec<Vec<u8>> {
-        self.patch_local_hash();
-        let EncodeCold { out, splits, .. } = *self.cold.take().unwrap_or_default();
-        let mut at = 0;
-        let mut parts = Vec::new();
-        for (start, end) in splits {
-            if start > at {
-                parts.push(out[at..start].to_vec());
-            }
-            parts.push(out[start..end].to_vec());
-            at = end;
-        }
-        if at < out.len() {
-            parts.push(out[at..].to_vec());
-        }
-        parts
     }
 }
 
@@ -2022,7 +2263,6 @@ fn enc_term_int(
     base: Ep,
     mut ep: Ep,
     dflags: u64,
-    record_splits: bool,
     mut iov: Option<&mut dist::DistIovSink<'_>>,
     cold: &mut Option<Box<EncodeCold>>,
     mut r: i64,
@@ -2031,7 +2271,7 @@ fn enc_term_int(
         table: global_atoms(),
         acmp,
     };
-    let use_iov = record_splits || iov.is_some();
+    let use_iov = iov.is_some();
     // The stack, the object and `ep` live in locals so that the output writes cannot alias
     // them; erts keeps them in registers (`DECLARE_WSTACK`, `obj`, `ep`).
     let mut default = WStackDefault::new();
@@ -2146,13 +2386,12 @@ fn enc_term_int(
                 let wire_size = size.div_ceil(8);
                 let copy_payload =
                     size <= ERL_ONHEAP_BITS_LIMIT || !offset.is_multiple_of(8) || !use_iov;
-                // `br->val` of a payload the dist I/O vector references. A payload that is not
-                // in a refc binary (NIF resource binaries) is copied.
+                // `br->val` of a payload the dist I/O vector references.
                 let referenced = match iov {
                     Some(_) if !copy_payload => raw::refc_payload(term),
                     _ => None,
                 };
-                let in_vec = !copy_payload && (record_splits || referenced.is_some());
+                let in_vec = referenced.is_some();
                 if tail_bits == 0 {
                     ep = ep.put_int8(109).put_int32(wire_size as u32);
                 } else {
@@ -2166,7 +2405,7 @@ fn enc_term_int(
                         ep.add(wire_size - 1).put_int8(0);
                     }
                 }
-                if let Some((bin, bin_offset)) = referenced {
+                if let Some((bin, bin_base)) = referenced {
                     // Reference the stored data directly; the trailing bits, which the I/O
                     // vector cannot address, are copied.
                     let sink = iov.as_deref_mut().ok_or(EncodeError::BadArg)?;
@@ -2174,19 +2413,8 @@ fn enc_term_int(
                         ep.put_int8(0);
                         ep.copy_binary_to_buffer(0, src, offset + size - tail_bits, tail_bits);
                     }
-                    sink.store_in_vec(ep.offset_from(base), Some((bin, bin_offset, size / 8)));
+                    sink.store_in_vec(ep.offset_from(base), Some((bin, term, bin_base, size / 8)));
                     ep = ep.add(usize::from(tail_bits != 0));
-                } else if in_vec {
-                    // `term_to_iovec`: the segment ends before the trailing bits.
-                    let start = ep.offset_from(base);
-                    if tail_bits != 0 {
-                        ep.add(wire_size - 1).put_int8(0);
-                    }
-                    ep.copy_binary_to_buffer(0, src, offset, size);
-                    ep = ep.add(wire_size);
-                    cold.get_or_insert_with(Default::default)
-                        .splits
-                        .push((start, start + size / 8));
                 } else {
                     let data_dst = ep;
                     ep = ep.add(wire_size);
@@ -2314,14 +2542,13 @@ mod map_sort_tests {
     fn reports_encode_walk_layout() {
         use super::*;
         eprintln!(
-            "TtbContext={} WStack={} EncodeCold={} BlockHashWalk={} Compress={} out={} splits={} work={}",
+            "TtbContext={} WStack={} EncodeCold={} BlockHashWalk={} Compress={} out={} work={}",
             std::mem::size_of::<TtbContext>(),
             std::mem::size_of::<WordStack<'_>>(),
             std::mem::size_of::<EncodeCold>(),
             std::mem::size_of::<BlockHashWalk>(),
             std::mem::size_of::<Option<Compress>>(),
             std::mem::size_of::<Vec<u8>>(),
-            std::mem::size_of::<Vec<(usize, usize)>>(),
             std::mem::size_of::<Vec<Term>>(),
         );
     }

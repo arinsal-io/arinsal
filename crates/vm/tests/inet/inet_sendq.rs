@@ -81,8 +81,10 @@ many_queued() ->
     receive after 200 -> ok end,
     Total = iolist_size(Msgs),
     Got = recv_n(S, Total, []),
-    Sent = sent(Sender),
-    {ok, Stat} = inet:getstat(C, [send_cnt, send_oct, send_pend]),
+    %% getstat while the sender still owns the socket: its exit closes the port,
+    %% unordered with a later getstat from this process (erts: einval).
+    {Sent, {ok, Stat}} = sent(Sender,
+        fun() -> inet:getstat(C, [send_cnt, send_oct, send_pend]) end),
     gen_tcp:close(C),
     gen_tcp:close(S),
     {Sent, Stat, erlang:md5(Got) =:= erlang:md5(Msgs)}.
@@ -110,9 +112,14 @@ spawn_send(C, Msgs) ->
 
 %% The sender stays alive (owning the socket) until the reader has everything.
 sent(Pid) ->
-    R = receive {sent, Pid, Res} -> Res after 20000 -> no_sent end,
-    Pid ! done,
+    {R, ok} = sent(Pid, fun() -> ok end),
     R.
+
+sent(Pid, WhileOwned) ->
+    R = receive {sent, Pid, Res} -> Res after 20000 -> no_sent end,
+    X = WhileOwned(),
+    Pid ! done,
+    {R, X}.
 
 recv_n(_S, 0, Acc) -> iolist_to_binary(lists:reverse(Acc));
 recv_n(S, Left, Acc) when Left > 0 ->

@@ -582,17 +582,11 @@ impl arinsal_sched::SignalMessage for Message {
         signal: arinsal_sched::Signal<Self>,
     ) -> arinsal_sched::OwnedSignal<Event<Self>> {
         use crate::proc_create::ProcessMonitorData;
-        // Monitor, link and unlink halves are keyed by the sender's pid; a signal sent as
+        // Monitor and unlink halves are keyed by the sender's pid; a signal sent as
         // `am_system` (a NIF resource monitor) or by a port is queued as an ordinary node.
         let Some(from) = Pid::from_term(from_term) else {
             return arinsal_sched::plain_event_node(from_term, Payload::Signal(signal));
         };
-        if let arinsal_sched::Signal::Link = signal {
-            return ProcessMonitorData::link_signal(
-                crate::proc_create::process_link(from, false),
-                from_term,
-            );
-        }
         if let arinsal_sched::Signal::Unlink(id) = signal {
             return crate::monitor_link::UnlinkOp::signal::<
                 crate::proc_create::MonitorInfo,
@@ -688,11 +682,12 @@ impl Message {
 impl Message {
     /// A distribution message whose payload is still encoded: `ERL_MESSAGE_TERM(mp) =
     /// THE_NON_VALUE` with the `ErtsDistExternal` attached.
+    /// The message keeps `erts_make_dist_ext_copy(dist_ext)`.
     // Port of erts/emulator/beam/erl_message.c (erts_queue_dist_message, the message it
     // builds), OTP-29.1.1.
     // `ERL_MESSAGE_TOKEN(mp) = token`: `NIL` when the operation carried none.
     pub(crate) fn dist_external(
-        dist_ext: Box<crate::natives::external_dist::ErtsDistExternal>,
+        mut dist_ext: crate::natives::external_dist::ErtsDistExternal,
         token: Option<Box<crate::seq_trace::Token>>,
     ) -> Self {
         let mut message = Self::immediate(Term::NON_VALUE);
@@ -700,7 +695,9 @@ impl Message {
         message.set_fragment(system_fragment(MessageFragment {
             heap: None,
             seq_token: token,
-            dist_ext: Some(dist_ext),
+            dist_ext: Some(crate::natives::external_dist::erts_make_dist_ext_copy(
+                &mut dist_ext,
+            )),
         }));
         message
     }
@@ -718,7 +715,7 @@ impl Message {
 pub(crate) fn erts_queue_dist_message(
     sched: &arinsal_sched::Scheduler<Process>,
     rcvr: Pid,
-    dist_ext: Box<crate::natives::external_dist::ErtsDistExternal>,
+    dist_ext: crate::natives::external_dist::ErtsDistExternal,
     token: Option<Box<crate::seq_trace::Token>>,
     from: Pid,
 ) -> Result<(), VmError> {

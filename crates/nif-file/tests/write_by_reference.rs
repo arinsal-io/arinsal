@@ -11,9 +11,7 @@ use std::time::Instant;
 
 mod common;
 use arinsal_etf::OwnedTerm as O;
-use arinsal_term::{
-    ExternalBinary, MagicBin, ProcessHeap, Term, TermBuilder, from_owned, to_owned,
-};
+use arinsal_term::{MagicBin, ProcessHeap, Term, TermBuilder, from_owned, to_owned};
 use common::call_owned;
 
 const MIB: usize = 1024 * 1024;
@@ -92,14 +90,15 @@ fn write_of_resource_binary_references_its_bytes() {
     let handle = open(&mut heap, &file);
     let bytes: Arc<Vec<u8>> = Arc::new(pattern(64 * MIB + 3));
     let owner = MagicBin::new(ResourceBytes(Arc::clone(&bytes)));
-    let external =
-        ExternalBinary::new::<ResourceBytes>(bytes.as_ptr(), bytes.len(), owner).unwrap();
     let (handle_term, list) = {
         let alloc = &mut heap;
         let handle_term = from_owned(&handle, &mut *alloc).unwrap();
-        let binary = TermBuilder::new(&mut *alloc)
-            .external_binary(external)
-            .unwrap();
+        let binary = TermBuilder::new(&mut *alloc).wrap_refc_bitstring(
+            MagicBin::into_binary_ref(owner),
+            bytes.as_ptr(),
+            0,
+            bytes.len() * 8,
+        );
         let small = TermBuilder::new(&mut *alloc).binary(b"tail").unwrap();
         let mut builder = TermBuilder::new(&mut *alloc);
         let rest = builder.cons(small, Term::NIL);
@@ -177,13 +176,4 @@ fn partial_writes_continue_with_the_unwritten_remainder() {
 
 /// The resource whose bytes `enif_make_resource_binary` exposes.
 struct ResourceBytes(#[allow(dead_code)] Arc<Vec<u8>>);
-fn resource_bytes_data<'a>(
-    resource: &'a ResourceBytes,
-    _: &'a arinsal_term::MagicRef,
-) -> Option<&'a [u8]> {
-    Some(resource.0.as_slice())
-}
-arinsal_term::magic_payload!(
-    ResourceBytes => resource_bytes_dtor,
-    data = resource_bytes_data
-);
+arinsal_term::magic_payload!(ResourceBytes => resource_bytes_dtor);

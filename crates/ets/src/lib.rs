@@ -25,37 +25,44 @@ mod dbterm;
 pub mod flxctr;
 mod hash;
 mod hash_select;
+mod sched_tables;
+pub use sched_tables::{EtsAllCursor, SchedulerTables};
 pub mod match_spec;
 pub use hash_select::{
-    Chunk, HASH_SELECT_ITERATIONS, HashScanEnd, HashScanPlan, IterSafety, SavedMatches,
-    SelectModify,
+    Chunk, HASH_SELECT_ITERATIONS, HashScanEnd, IterSafety, SavedMatches, SelectModify,
 };
 pub mod raw;
-pub use raw::NamedTableIndex;
+pub use raw::init_db;
 pub mod rwmtx;
 mod tree;
 mod tree_select;
+#[cfg(test)]
+use arinsal_drv as _;
 use catree::CATree;
+#[cfg(test)]
+use dbterm::TreePrefix;
 pub(crate) use dbterm::{
-    DbTerm, HashDbTerm, HashPrefix, PlainDbTerm, Prefix, StoredTerm, TreeDbTerm, TreePrefix,
+    DbTerm, HashDbTerm, HashPrefix, PlainDbTerm, Prefix, StoredTerm, TreeDbTerm,
 };
 use tree::{InsertResult, Node, TreeRoot};
 pub use tree_select::{
-    SavedKey, ScanPosition, TREE_SELECT_ITERATIONS, TreeModifyEnd, TreeScanEnd, TreeScanPlan,
+    SavedKey, ScanPosition, TREE_SELECT_ITERATIONS, TreeModifyEnd, TreeScanEnd, past_end_condition,
 };
 
 use arinsal_arith::{ArithError, big};
 use arinsal_term::{
-    Atom, BinaryOwner, ExternalBinary, HeapAlloc, HeapReservation, Identity, MagicBin,
-    Node as TermNode, Term, TermBuilder, TermError, TermKind, VecHeap, binary_owner, cmp,
-    copy_term, exact_eq, global_atoms, term_sequence,
+    Atom, HeapAlloc, HeapReservation, Identity, MagicBin, Node as TermNode, Term, TermBuilder,
+    TermError, TermKind, VecHeap, binary_owner, cmp, copy_term, exact_eq, global_atoms,
+    term_sequence,
 };
+use raw::update_counter_record;
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
-use hash::{HashGarbage, HashStorage, SourceInsertOptions, StoreOutcome, ets_hash};
+use hash::{HashGarbage, HashStorage, SourceInsertOptions, ets_hash};
 
 /// A strong handle to a table's magic binary, which is the table identity in erts.
 #[derive(Clone)]
@@ -95,6 +102,11 @@ impl Tid {
         self.0.table_address()
     }
 
+    /// Build the table's magic reference on the process heap (`make_tid`).
+    pub fn to_term<H: HeapAlloc>(&self, heap: &mut H) -> Term {
+        self.0.to_term(heap)
+    }
+
     /// Decode a live table handle through its magic binary's nullable table pointer.
     // Port of erts/emulator/beam/erl_db.c (`tid2tab`, `btid2tab`), OTP-29.1.1.
     pub fn from_term(term: Term) -> Option<Self> {
@@ -103,18 +115,12 @@ impl Tid {
         Some(Self(SharedTable::from_magic(magic)))
     }
 
-    /// Use a table referenced by this live tid without retaining its magic binary.
+    /// The table pointer of a live tid, without retaining its magic binary or the table.
     // Port of erts/emulator/beam/erl_db.c (tid2tab, btid2tab), OTP-29.1.1.
-    pub fn with_term_table<R>(
-        term: Term,
-        use_table: impl FnOnce(&TableLock) -> R,
-    ) -> Result<R, EtsError> {
+    #[inline]
+    pub fn term_table(term: Term) -> Result<NonNull<TableLock>, EtsError> {
         term.with_magic_payload::<TableReference, _>(|reference| {
-            reference
-                .table
-                .read()
-                .map(use_table)
-                .ok_or(EtsError::NoTable)
+            reference.table.pointer().ok_or(EtsError::NoTable)
         })
         .unwrap_or(Err(EtsError::BadArgCause("type")))
     }
@@ -191,6 +197,24 @@ pub enum Protection {
     Protected,
     /// Anyone may read and write.
     Public,
+}
+
+// Port of erts/emulator/beam/erl_db_util.h (DbTableCommon.status), OTP-29.1.1.
+const DB_PRIVATE: u32 = 1 << 0;
+const DB_PROTECTED: u32 = 1 << 1;
+const DB_PUBLIC: u32 = 1 << 2;
+const DB_DELETE: u32 = 1 << 3;
+const DB_BUSY: u32 = 1 << 12;
+const DB_PROTECTION: u32 = DB_PRIVATE | DB_PROTECTED | DB_PUBLIC;
+
+impl Protection {
+    fn status_bits(self) -> u32 {
+        match self {
+            Self::Private => DB_PRIVATE,
+            Self::Protected => DB_PROTECTED,
+            Self::Public => DB_PUBLIC,
+        }
+    }
 }
 
 /// ETS write concurrency request.
@@ -308,7 +332,7 @@ pub struct CounterOp {
 }
 
 /// Counter operation with integer term operands.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BigCounterOp {
     /// One-based tuple element position.
     pub position: usize,
@@ -354,6 +378,7 @@ pub struct SelectContinuation {
     limit: usize,
     reverse: bool,
     last_key: Option<Term>,
+    end_condition: Term,
     slot: usize,
     rest: Vec<Term>,
     started: bool,
@@ -374,7 +399,8 @@ pub struct CountContinuation {
     program_ref: Term,
     total: usize,
     last_key: Option<Term>,
-    slot: usize,
+    slot: Option<usize>,
+    end_condition: Term,
     _heap: VecHeap,
 }
 
@@ -389,14 +415,13 @@ impl CountContinuation {
         let total = TermBuilder::new(dst).int_from_i128(self.total as i128);
         if table.options.table_type == TableType::OrderedSet {
             let key = copy_term(self.last_key.ok_or(EtsError::BadArg)?, dst)?;
-            Ok(TermBuilder::new(dst).tuple(&[tid, key, Term::NIL, program, total])?)
+            let end_condition = copy_term(self.end_condition, dst)?;
+            Ok(TermBuilder::new(dst).tuple(&[tid, key, end_condition, program, total])?)
         } else {
-            let slot = Term::small(if self.slot == usize::MAX {
-                -1
-            } else {
-                self.slot as i64
-            })
-            .ok_or(EtsError::BadArg)?;
+            let slot = self
+                .slot
+                .and_then(|slot| Term::small(slot as i64))
+                .ok_or(EtsError::BadArg)?;
             Ok(TermBuilder::new(dst).tuple(&[
                 tid,
                 slot,
@@ -429,17 +454,18 @@ impl CountContinuation {
             .ok_or(EtsError::BadArg)?;
         let mut heap = VecHeap::new();
         let program_ref = copy_term(parts[if ordered { 3 } else { 2 }], &mut heap)?;
-        let (last_key, slot) = if ordered {
-            if parts[2] != Term::NIL {
-                return Err(EtsError::BadArg);
-            }
-            (Some(copy_term(parts[1], &mut heap)?), 0)
+        let (last_key, slot, end_condition) = if ordered {
+            (
+                Some(copy_term(parts[1], &mut heap)?),
+                None,
+                copy_term(parts[2], &mut heap)?,
+            )
         } else {
             let slot = parts[1].as_small().ok_or(EtsError::BadArg)?;
             if slot < 0 || parts[4].as_small().is_none() {
                 return Err(EtsError::BadArg);
             }
-            (None, slot as usize)
+            (None, Some(slot as usize), Term::NIL)
         };
         Ok(Self {
             tid: table.tid(),
@@ -447,6 +473,7 @@ impl CountContinuation {
             total,
             last_key,
             slot,
+            end_condition,
             _heap: heap,
         })
     }
@@ -463,10 +490,11 @@ impl SelectContinuation {
         let limit = Term::small(self.limit as i64).ok_or(EtsError::BadArg)?;
         if table.options.table_type == TableType::OrderedSet {
             let key = copy_term(self.last_key.ok_or(EtsError::BadArg)?, dst)?;
+            let end_condition = copy_term(self.end_condition, dst)?;
             Ok(TermBuilder::new(dst).tuple(&[
                 tid,
                 key,
-                Term::NIL,
+                end_condition,
                 limit,
                 program,
                 Term::NIL,
@@ -563,6 +591,11 @@ impl SelectContinuation {
             limit: limit as usize,
             reverse,
             last_key,
+            end_condition: if ordered {
+                copy_term(parts[2], &mut heap)?
+            } else {
+                Term::NIL
+            },
             slot,
             rest,
             started: true,
@@ -590,6 +623,22 @@ fn arithmetic_error(error: ArithError) -> EtsError {
     match error {
         ArithError::SystemLimit => EtsError::Term(TermError::SystemLimit),
         ArithError::Badarith | ArithError::Badarg => EtsError::BadArg,
+    }
+}
+
+// Port of erts/emulator/beam/erl_db_util.c (db_add_counter), OTP-29.1.1.
+#[inline(always)]
+fn db_add_counter<H: HeapAlloc>(
+    old: Term,
+    increment: Term,
+    heap: &mut H,
+) -> Result<Term, EtsError> {
+    match (old.as_small(), increment.as_small()) {
+        (Some(old), Some(increment)) => {
+            let sum = old + increment;
+            Ok(Term::small(sum).unwrap_or_else(|| TermBuilder::new(heap).int_from_i64(sum)))
+        }
+        _ => big::add(old, increment, heap).map_err(arithmetic_error),
     }
 }
 
@@ -1019,7 +1068,6 @@ fn ets_external_atoms(bytes: &[u8], compress: bool) -> Result<Vec<u8>, EtsError>
 pub(crate) struct Compressed {
     pub(crate) elements: Vec<Option<Vec<u8>>>,
     pub(crate) magic_refs: Vec<Option<MagicBin>>,
-    pub(crate) bytes: usize,
 }
 
 #[derive(Default)]
@@ -1027,7 +1075,6 @@ pub(crate) struct OffHeap {
     // Per-object DbTerm.first_oh; dropping its tokens ports db_free_term cleanup.
     pub(crate) first_oh: usize,
     pub(crate) binary_refs: Vec<arinsal_term::OwnedBinaryRef>,
-    pub(crate) external: Vec<Arc<ExternalBinary>>,
     pub(crate) nodes: Vec<TermNode>,
     pub(crate) magic: Vec<MagicBin>,
 }
@@ -1225,10 +1272,7 @@ impl StoredTerm {
                     let owned = arinsal_term::to_owned(element)?;
                     let whole_binary = match &owned {
                         arinsal_etf::OwnedTerm::Binary(bytes) => {
-                            let owner_bytes = match &owner {
-                                BinaryOwner::Binary(binary) => binary.capacity().unwrap_or(0),
-                                BinaryOwner::External(binary) => binary.len(),
-                            };
+                            let owner_bytes = owner.capacity().unwrap_or(0);
                             bytes.len() == owner_bytes
                         }
                         _ => false,
@@ -1266,18 +1310,24 @@ impl StoredTerm {
             }
         }
         let block = store(old, fresh, nwords, |heap| {
-            let mut elements = Vec::with_capacity(tuple.len());
+            // copy_to_comp leaves tpl at the start of the record and copies the key
+            // after it. The update methods can then write tpl[position] in place.
+            let mut stored = TermBuilder::new(heap).reserve_tuple_block(tuple.len())?;
+            let key = copy_term(tuple[keypos - 1], heap)?;
             for (index, &element) in tuple.iter().enumerate() {
-                if compressed_elements[index].is_some() {
+                let value = if index + 1 == keypos {
+                    key
+                } else if compressed_elements[index].is_some() {
                     if compressed_magic_copies[index] {
                         copy_term(element, heap)?;
                     }
-                    elements.push(Term::NIL);
+                    Term::NIL
                 } else {
-                    elements.push(copy_term(element, heap)?);
-                }
+                    copy_term(element, heap)?
+                };
+                stored.write_term(value)?;
             }
-            Ok(TermBuilder::new(heap).tuple(&elements)?)
+            Ok(stored.finish()?)
         })?;
         // A compressed object stores a placeholder tuple; its copy size is that of the stored
         // term, not of the uncompressed source.
@@ -1294,7 +1344,6 @@ impl StoredTerm {
             Compressed {
                 elements: compressed_elements,
                 magic_refs: compressed_magic_refs,
-                bytes: compressed_bytes,
             },
         );
         Ok(())
@@ -1302,36 +1351,6 @@ impl StoredTerm {
 
     fn copy_heap<P: Prefix>(term: Term) -> Result<DbTerm<P>, EtsError> {
         Self::copy_heap_for_table(term, false, 1, 1)
-    }
-
-    pub(crate) fn copy_stored<P: Prefix>(&self) -> Result<DbTerm<P>, EtsError> {
-        if self.compressed_elements().iter().any(Option::is_some) {
-            let mut copy = Self::copy_heap::<P>(self.term())?;
-            if let Some(c) = self.compressed() {
-                let alloc_words = copy.alloc_words();
-                let term_size_words = copy.term_size_words();
-                let shallow = copy.shallow();
-                copy.set_compressed_meta(
-                    term_size_words,
-                    alloc_words,
-                    self.db_size_words(),
-                    shallow,
-                    Compressed {
-                        elements: c.elements.clone(),
-                        magic_refs: c.magic_refs.clone(),
-                        bytes: c.bytes,
-                    },
-                );
-            }
-            return Ok(copy);
-        }
-        let size = self.term_size_words();
-        let mut copy = dbterm::build_block::<P>(size, |heap| {
-            arinsal_term::copy_struct(self.term(), heap, size).map_err(EtsError::from)
-        })?;
-        let shallow = arinsal_term::shallow_copyable(copy.term(), copy.words());
-        copy.set_copied_meta(self.prefix_words(), size, self.db_size_words(), shallow);
-        Ok(copy)
     }
 
     pub(crate) fn exact_eq_input(&self, other: Term) -> bool {
@@ -1347,7 +1366,7 @@ impl StoredTerm {
     }
 
     fn arity(&self) -> usize {
-        term_sequence(self.term()).map_or(0, |tuple| tuple.len())
+        arinsal_term::erl_term::tuple_arity(self.term()).unwrap_or(0)
     }
 
     pub(crate) fn compressed_elements(&self) -> &[Option<Vec<u8>>] {
@@ -1356,11 +1375,6 @@ impl StoredTerm {
 
     fn compressed_magic_refs(&self) -> &[Option<MagicBin>] {
         self.compressed().map_or(&[], |c| &c.magic_refs)
-    }
-
-    pub(crate) fn key(&self, keypos: usize) -> Term {
-        self.tuple_element(keypos - 1)
-            .expect("validated key position")
     }
 
     /// Overwrite the immediate element at zero-based `index` with another immediate, as
@@ -1537,19 +1551,8 @@ impl StoredTerm {
     }
 
     fn copy_out<H: HeapAlloc>(&self, dst: &mut H) -> Result<Term, EtsError> {
-        if self.shallow() && !self.compressed_elements().iter().any(Option::is_some) {
-            // Port of erts/emulator/beam/erl_db_util.h (db_copy_object_from_ets): the stored
-            // block is copied word by word with the pointers offset.
-            return Ok(arinsal_term::copy_shallow(self.term(), self.words(), dst)?);
-        }
         if !self.compressed_elements().iter().any(Option::is_some) {
-            // Port of erts/emulator/beam/erl_db_util.h:425 (db_copy_object_from_ets):
-            // DbTerm.size is already known, so do not size the object again before copying it.
-            return Ok(arinsal_term::copy_struct(
-                self.term(),
-                dst,
-                self.term_size_words(),
-            )?);
+            return self.copy_uncompressed(self.term(), dst);
         }
         // SAFETY: this object owns the heap containing its tuple.
         let tuple = term_sequence(self.term()).ok_or(EtsError::BadArg)?;
@@ -1606,13 +1609,17 @@ impl StoredTerm {
                 |index, dst| self.copy_compressed_element(index, tuple[index], dst),
             );
         }
+        self.copy_uncompressed(self.term(), dst)
+    }
+
+    // Port of erts/emulator/beam/erl_db_util.h (db_copy_object_from_ets), OTP-29.1.1.
+    #[inline]
+    fn copy_uncompressed<H: HeapAlloc>(&self, term: Term, dst: &mut H) -> Result<Term, EtsError> {
         if self.shallow() {
-            // Port of the uncompressed branch of `db_copy_object_from_ets` in
-            // erts/emulator/beam/erl_db_util.h:425, OTP-29.1.1.
-            return Ok(arinsal_term::copy_shallow(self.term(), self.words(), dst)?);
+            return Ok(arinsal_term::copy_shallow(term, self.words(), dst)?);
         }
         Ok(arinsal_term::copy_struct(
-            self.term(),
+            term,
             dst,
             self.term_size_words(),
         )?)
@@ -1681,18 +1688,10 @@ impl StoredTerm {
     }
 
     fn term_for_filter<H: HeapAlloc>(&self, scratch: &mut H) -> Result<Term, EtsError> {
-        self.term_for_filter_with_size(scratch)
-            .map(|(term, _size)| term)
-    }
-
-    fn term_for_filter_with_size<H: HeapAlloc>(
-        &self,
-        scratch: &mut H,
-    ) -> Result<(Term, Option<match_spec::KnownObject<'_>>), EtsError> {
         if !self.compressed_elements().iter().any(Option::is_some) {
-            return Ok(self.term_uncompressed_with_size());
+            return Ok(self.term());
         }
-        Ok((self.term_for_match(scratch)?, None))
+        self.term_for_match(scratch)
     }
 
     /// Run a match operation while a compressed row's decoded tuple is resident in `temp_alloc`.
@@ -1702,29 +1701,15 @@ impl StoredTerm {
     fn with_term_for_filter<R>(
         &self,
         keypos: usize,
-        run: impl FnOnce(Term, Option<match_spec::KnownObject<'_>>) -> Result<R, EtsError>,
+        run: impl FnOnce(Term, Option<&StoredTerm>) -> Result<R, EtsError>,
     ) -> Result<R, EtsError> {
         if self.compressed().is_none() {
-            let (term, size) = self.term_uncompressed_with_size();
-            return run(term, size);
+            return run(self.term(), Some(self));
         }
         let mut temporary = arinsal_term::TemporaryHeap::new(self.alloc_words())
             .map_err(|_| EtsError::Term(TermError::SystemLimit))?;
         let term = self.copy_out_temporary(keypos, &mut temporary)?;
         run(term, None)
-    }
-
-    /// The object of a table without `compressed`, as `match_traverse` hands it to
-    /// `db_match_dbterm_uncompressed` without testing the object.
-    #[inline(always)]
-    fn term_uncompressed_with_size(&self) -> (Term, Option<match_spec::KnownObject<'_>>) {
-        (
-            self.term(),
-            Some(match_spec::KnownObject {
-                size: self.term_size_words(),
-                block: self.shallow().then(|| self.words()),
-            }),
-        )
     }
 }
 
@@ -1734,155 +1719,87 @@ fn key_of(object: Term, keypos: usize) -> Result<Term, EtsError> {
     tuple.get(keypos - 1).ok_or(EtsError::BadArg)
 }
 
-fn default_object_values<H: HeapAlloc>(
+// Port of erts/emulator/beam/erl_db_hash.c (db_lookup_dbterm_hash) and erl_db_tree.c
+// (db_lookup_dbterm_tree_common), OTP-29.1.1.
+fn default_object_fields(
     keypos: usize,
     key: Term,
     default: Term,
-    heap: &mut H,
-) -> Result<Vec<Term>, EtsError> {
-    // SAFETY: the caller holds the default term heap through insertion.
-    let tuple = unsafe { default.tuple_ref() }.ok_or(EtsError::BadArgCause("default"))?;
-    if tuple.len() < keypos {
-        return Err(EtsError::BadArgCause("default"));
-    }
-    let mut values = tuple
-        .iter()
-        .map(|value| copy_term(value, heap))
-        .collect::<Result<Vec<_>, _>>()?;
-    values[keypos - 1] = copy_term(key, heap)?;
+) -> Result<smallvec::SmallVec<[Term; 4]>, EtsError> {
+    let tuple = arinsal_term::raw::Tuple::try_from(default)
+        .ok()
+        .filter(|tuple| tuple.arity() >= keypos)
+        .ok_or(EtsError::BadArgCause("default"))?;
+    let mut values: smallvec::SmallVec<_> = tuple.elements().collect();
+    values[keypos - 1] = key;
     Ok(values)
 }
 
-/// Next value of a small-integer counter after one operation, when neither the operands nor
-/// the result need a bignum.
-fn small_counter_step(old: Term, operation: &BigCounterOp) -> Option<i64> {
-    let old = old.as_small()?;
-    let increment = big::to_i64(operation.increment)?;
-    let mut next = old.checked_add(increment)?;
-    if let Some((threshold, reset)) = &operation.threshold {
-        let threshold = big::to_i64(*threshold)?;
-        if (increment >= 0 && next > threshold) || (increment < 0 && next < threshold) {
-            next = big::to_i64(*reset)?;
-        }
-    }
-    Some(next)
-}
-
-/// One updated tuple element: its position, the stored term before the update and the term
-/// after it (built on the process heap, as `do_update_counter` does), plus the value of a boxed
-/// result for the same-size overwrite.
-struct CounterElement {
-    index: usize,
-    original: Term,
-    updated: Term,
-    big: Option<Term>,
-}
-
-struct CounterUpdatePlan {
-    returned: Vec<Term>,
-    updated: smallvec::SmallVec<[CounterElement; 4]>,
-    resize: bool,
-}
-
-/// Validate and calculate the result terms before changing the stored tuple.
-// Port of erts/emulator/beam/erl_db.c:do_update_counter (verification and update loops),
-// OTP-29.1.1.
-fn prepare_counter_update<R: HeapAlloc>(
-    object: &StoredTerm,
-    keypos: usize,
-    operations: &[Option<BigCounterOp>],
-    result_heap: &mut R,
-) -> Result<CounterUpdatePlan, EtsError> {
-    for operation in operations {
-        let Some(operation) = operation else {
+// Port of erts/emulator/beam/erl_db.c (do_update_element) and erl_db_util.c
+// (db_do_update_element), OTP-29.1.1.
+fn update_element_record<P: Prefix>(
+    object: &mut DbTerm<P>,
+    updates: &[Option<(usize, Term)>],
+    options: TableOptions,
+    prefix_words: usize,
+) -> Result<((), isize), EtsError> {
+    let arity = object.arity();
+    for &update in updates {
+        let Some((position, _)) = update else {
             return Err(EtsError::BadArg);
         };
-        if operation.position == keypos {
+        if position == options.keypos {
             return Err(EtsError::BadArgCause("keypos"));
         }
-        if operation.position == 0 || operation.position > object.arity() {
+        if position == 0 || position > arity {
             return Err(EtsError::BadArgCause("position"));
         }
-        if integer_value(
-            object
-                .tuple_element(operation.position - 1)
-                .ok_or(EtsError::BadArg)?,
-        )
-        .is_none()
-        {
-            return Err(EtsError::BadArg);
-        }
     }
-
-    let mut returned = Vec::with_capacity(operations.len());
-    let mut updated: smallvec::SmallVec<[CounterElement; 4]> = smallvec::SmallVec::new();
-    let mut resize = false;
-    for operation in operations.iter().flatten() {
-        let index = operation.position - 1;
-        let old_term = updated
-            .iter()
-            .rev()
-            .find(|element| element.index == index)
-            .map(|element| element.updated)
-            .unwrap_or(object.tuple_element(index).ok_or(EtsError::BadArg)?);
-        let old = integer_value(old_term).ok_or(EtsError::BadArg)?;
-        let mut next = big::add(old, operation.increment, result_heap).map_err(arithmetic_error)?;
-        if let Some((threshold, reset)) = operation.threshold {
-            let comparison = big::compare(next, threshold).ok_or(EtsError::BadArg)?;
-            let crossed = if integer_is_negative(operation.increment) {
-                comparison == Ordering::Less
-            } else {
-                comparison == Ordering::Greater
-            };
-            if crossed {
-                next = copy_term(reset, result_heap)?;
-            }
+    let in_place = object.compressed_elements().is_empty()
+        && updates.iter().flatten().all(|&(position, value)| {
+            !value.is_pointer()
+                && object
+                    .tuple_element(position - 1)
+                    .is_some_and(|value| !value.is_pointer())
+        });
+    if in_place {
+        for &(position, value) in updates.iter().flatten() {
+            let written = object.set_immediate_element(position - 1, value);
+            debug_assert!(written);
         }
-        let next_term = next;
-        let changes_size = match (old_term.is_pointer(), next_term.is_pointer()) {
-            (false, false) => false,
-            (true, true) => {
-                arinsal_term::size_object(old_term) != arinsal_term::size_object(next_term)
-            }
-            _ => true,
-        };
-        resize |= changes_size;
-        returned.push(next_term);
-        let big = next_term
-            .bignum_digit_count()
-            .is_some()
-            .then_some(next_term);
-        if let Some(element) = updated.iter_mut().find(|element| element.index == index) {
-            element.updated = next_term;
-            element.big = big;
-        } else {
-            updated.push(CounterElement {
-                index,
-                original: old_term,
-                updated: next_term,
-                big,
-            });
-        }
+        return Ok(((), 0));
     }
-    Ok(CounterUpdatePlan {
-        returned,
-        updated,
-        resize,
-    })
+    let mut heap = VecHeap::new();
+    let mut values = (0..arity)
+        .map(|index| object.copy_element_out(index, &mut heap))
+        .collect::<Result<Vec<_>, _>>()?;
+    for &(position, value) in updates.iter().flatten() {
+        values[position - 1] = value;
+    }
+    let tuple = TermBuilder::new(&mut heap).tuple(&values)?;
+    let old_words = object.db_size_words();
+    StoredTerm::overwrite_from_input(
+        object,
+        tuple,
+        options.compressed,
+        options.keypos,
+        prefix_words,
+    )?;
+    Ok(((), object.db_size_words() as isize - old_words as isize))
 }
 
-/// Collect the final top-level fields that `db_finalize_resize` copies into the replacement.
-fn updated_counter_values(
-    object: &StoredTerm,
-    plan: &CounterUpdatePlan,
-) -> Result<Vec<Term>, EtsError> {
-    let mut values = (0..object.arity())
-        .map(|index| object.tuple_element(index).ok_or(EtsError::BadArg))
-        .collect::<Result<Vec<_>, _>>()?;
-    for element in &plan.updated {
-        values[element.index] = element.updated;
-    }
-    Ok(values)
+// Port of erts/emulator/beam/erl_db_catree.c (db_lookup_dbterm_catree, db_finalize_dbterm_catree).
+fn update_element_catree(
+    tree: &CATree,
+    key: Term,
+    updates: &[Option<(usize, Term)>],
+    default: Option<Term>,
+    options: TableOptions,
+) -> Result<bool, EtsError> {
+    tree.update_dbterm(key, default, options.compressed, |object| {
+        update_element_record(object, updates, options, 3).map(drop)
+    })
+    .map(|result| result.is_some())
 }
 
 /// Size one uncompressed ETS tuple element from its start to the next top-level element.
@@ -1903,139 +1820,6 @@ fn db_element_size<P: Prefix>(object: &DbTerm<P>, tuple: &[Term], index: usize) 
         .unwrap_or_else(|| words.as_ptr() as usize + words.len() * 8);
     debug_assert!(end >= start);
     (end - start) / 8
-}
-
-/// Apply immediate or equal-sized boxed updates without replacing the stored DbTerm.
-// Port of erts/emulator/beam/erl_db_util.c (db_do_update_element's in-place cases),
-// OTP-29.1.1.
-fn apply_counter_update_in_place(
-    object: &mut StoredTerm,
-    plan: &CounterUpdatePlan,
-) -> Result<(), EtsError> {
-    for CounterElement {
-        index,
-        original,
-        updated,
-        ..
-    } in &plan.updated
-    {
-        match (original.is_pointer(), updated.is_pointer()) {
-            (false, false) => {}
-            (true, true)
-                if arinsal_term::size_object(*original) == arinsal_term::size_object(*updated) => {}
-            _ => return Err(EtsError::BadArg),
-        }
-        if object.tuple_element(*index) != Some(*original) {
-            return Err(EtsError::BadArg);
-        }
-    }
-    for element in &plan.updated {
-        let changed = match &element.big {
-            Some(big) => object.overwrite_boxed_element(element.index, *big),
-            None => object.set_immediate_element(element.index, element.updated),
-        };
-        if !changed {
-            return Err(EtsError::BadArg);
-        }
-    }
-    Ok(())
-}
-
-/// Apply operations to a default tuple that is not yet stored in the table.
-fn update_counter_values<H: HeapAlloc>(
-    values: &mut [Term],
-    keypos: usize,
-    operations: &[Option<BigCounterOp>],
-    result_heap: &mut H,
-) -> Result<Vec<Term>, EtsError> {
-    for operation in operations {
-        let Some(operation) = operation else {
-            return Err(EtsError::BadArg);
-        };
-        if operation.position == keypos {
-            return Err(EtsError::BadArgCause("keypos"));
-        }
-        if operation.position == 0 || operation.position > values.len() {
-            return Err(EtsError::BadArgCause("position"));
-        }
-        if integer_value(values[operation.position - 1]).is_none() {
-            return Err(EtsError::BadArg);
-        }
-    }
-    let mut returned = Vec::with_capacity(operations.len());
-    for operation in operations.iter().flatten() {
-        let index = operation.position - 1;
-        let old = integer_value(values[index]).ok_or(EtsError::BadArg)?;
-        let mut next = big::add(old, operation.increment, result_heap).map_err(arithmetic_error)?;
-        if let Some((threshold, reset)) = operation.threshold {
-            let comparison = big::compare(next, threshold).ok_or(EtsError::BadArg)?;
-            let crossed = if integer_is_negative(operation.increment) {
-                comparison == Ordering::Less
-            } else {
-                comparison == Ordering::Greater
-            };
-            if crossed {
-                next = copy_term(reset, result_heap)?;
-            }
-        }
-        values[index] = next;
-        returned.push(next);
-    }
-    Ok(returned)
-}
-
-fn update_counter_object_in_place(
-    object: &mut StoredTerm,
-    keypos: usize,
-    operations: &[CounterOp],
-) -> Option<smallvec::SmallVec<[Term; 4]>> {
-    if !object.compressed_elements().is_empty() {
-        return None;
-    }
-    let mut updated: smallvec::SmallVec<[(usize, i64); 4]> = smallvec::SmallVec::new();
-    let mut results = smallvec::SmallVec::new();
-    for operation in operations {
-        if operation.position == keypos || operation.position == 0 {
-            return None;
-        }
-        let index = operation.position - 1;
-        let old = match updated.iter().rev().find(|(at, _)| *at == index) {
-            Some(&(_, value)) => value,
-            None => object.tuple_element(index)?.as_small()?,
-        };
-        let mut next = old.checked_add(operation.increment)?;
-        if let Some((threshold, reset)) = operation.threshold
-            && (if operation.increment < 0 {
-                next < threshold
-            } else {
-                next > threshold
-            })
-        {
-            next = reset;
-        }
-        results.push(Term::small(next)?);
-        updated.push((index, next));
-    }
-    for (index, value) in updated {
-        if !object.set_immediate_element(index, Term::small(value)?) {
-            debug_assert!(false, "verified counter element is not writable in place");
-            return None;
-        }
-    }
-    Some(results)
-}
-
-// Port of erts/emulator/beam/erl_db.c (do_update_counter), OTP-29.1.1: the
-// integer-Incr form is one synthesized operation at keypos + 1.
-fn update_counter_object_one_in_place(
-    object: &mut StoredTerm,
-    keypos: usize,
-    increment: i64,
-) -> Option<Term> {
-    let index = keypos;
-    let old = object.tuple_element(index)?.as_small()?;
-    let next = Term::small(old.checked_add(increment)?)?;
-    object.set_immediate_element(index, next).then_some(next)
 }
 
 fn global_true() -> Atom {
@@ -2219,52 +2003,6 @@ mod _obsolete_ordered_treap {
             }
             Self::scan_after(second, cursor, reverse, keypos, visit)
         }
-
-        fn select_range<H: HeapAlloc>(
-            root: &Option<Box<Self>>,
-            state: &mut RangeSelection<'_, '_, H>,
-        ) -> Result<(), EtsError> {
-            let Some(node) = root else {
-                return Ok(());
-            };
-            let key = node.object.key(state.keypos);
-            let below = state.bounds.is_below(key);
-            let above = state.bounds.is_above(key);
-            let first = if state.reverse {
-                &node.right
-            } else {
-                &node.left
-            };
-            let second = if state.reverse {
-                &node.left
-            } else {
-                &node.right
-            };
-            let visit_first = if state.reverse { !above } else { !below };
-            let visit_second = if state.reverse { !below } else { !above };
-            if visit_first {
-                Self::select_range(first, state)?;
-            }
-            if state.out.len() >= state.limit {
-                return Ok(());
-            }
-            if !below && !above {
-                node.object
-                    .with_term_for_filter(self.options.keypos, |term, _size| {
-                        if let Some(result) = state.runner.run(term, state.dst)? {
-                            state.out.push(result);
-                        }
-                        Ok(())
-                    })?;
-            }
-            if state.out.len() >= state.limit {
-                return Ok(());
-            }
-            if visit_second {
-                Self::select_range(second, state)?;
-            }
-            Ok(())
-        }
     }
 }
 
@@ -2376,59 +2114,6 @@ mod _obsolete_hashmap_store {
     }
 }
 
-pub(crate) struct RangeSelection<'a, 'program, H: HeapAlloc> {
-    pub(crate) keypos: usize,
-    pub(crate) bounds: match_spec::KeyBounds,
-    pub(crate) runner: &'a mut match_spec::MatchRunner<'program>,
-    pub(crate) reverse: bool,
-    pub(crate) limit: usize,
-    pub(crate) dst: &'a mut H,
-    pub(crate) out: Vec<Term>,
-}
-
-struct ConstantRangeSelection<'a, H: HeapAlloc> {
-    keypos: usize,
-    bounds: match_spec::KeyBounds,
-    result: Term,
-    reverse: bool,
-    limit: usize,
-    dst: &'a mut H,
-    out: Vec<Term>,
-}
-
-fn select_range_constant<H: HeapAlloc>(
-    root: &dbterm::Link,
-    state: &mut ConstantRangeSelection<'_, H>,
-) -> Result<(), EtsError> {
-    let Some(node) = root else {
-        return Ok(());
-    };
-    let key = node.key(state.keypos);
-    let below = state.bounds.is_below(key);
-    let above = state.bounds.is_above(key);
-    let (first, second) = if state.reverse {
-        (&node.prefix.right, &node.prefix.left)
-    } else {
-        (&node.prefix.left, &node.prefix.right)
-    };
-    if if state.reverse { !above } else { !below } {
-        select_range_constant(first, state)?;
-    }
-    if state.out.len() >= state.limit {
-        return Ok(());
-    }
-    if !below && !above {
-        state.out.push(copy_term(state.result, state.dst)?);
-    }
-    if state.out.len() >= state.limit {
-        return Ok(());
-    }
-    if if state.reverse { !below } else { !above } {
-        select_range_constant(second, state)?;
-    }
-    Ok(())
-}
-
 enum Storage {
     Hash(HashStorage),
     Ordered(TreeRoot),
@@ -2507,8 +2192,8 @@ impl StoredObject {
 pub struct Table {
     /// The magic reference of this table (`tb->common.btid`).
     btid: raw::TableBtid,
-    /// `DbTableCommon.status & DB_DELETE`, protected by the table lock.
-    delete: bool,
+    /// Permission and transition bits in `DbTableCommon.status`, under the table lock.
+    status: u32,
     /// Creation options and owner metadata.
     pub options: TableOptions,
     storage: Storage,
@@ -2570,14 +2255,39 @@ impl Table {
         Ok(TermBuilder::new(dst).magic_ref(owner))
     }
 
-    fn tid(&self) -> Tid {
+    /// Retain the table's btid while dropping and reacquiring its lock.
+    // Port of erts/emulator/beam/erl_db.c (unfix_table_locked), OTP-29.1.1.
+    pub fn tid(&self) -> Tid {
         Tid::from_magic(self.btid.retain())
     }
 
     /// Whether `ets_delete_1` has set `DB_DELETE` for this table.
     // Port of erts/emulator/beam/erl_db.c (`db_get_table_aux`, `handle_lacking_permission`), OTP-29.1.1.
     pub fn is_detached(&self) -> bool {
-        self.delete
+        self.status & DB_DELETE != 0
+    }
+
+    /// Set `DB_DELETE` under the table's write lock before changing ownership or identity.
+    // Port of erts/emulator/beam/erl_db.c (ets_delete_1), OTP-29.1.1.
+    pub fn mark_deleted(&mut self) {
+        self.status = (self.status & !(DB_PROTECTION | DB_BUSY)) | DB_DELETE;
+    }
+
+    /// Check `DB_WRITE` or `DB_READ` before inspecting the caller or transition state.
+    // Port of erts/emulator/beam/erl_db.c (db_get_table_aux), OTP-29.1.1.
+    #[inline]
+    pub fn permits_access(&self, write: bool) -> bool {
+        let what = if write {
+            DB_PUBLIC
+        } else {
+            DB_PROTECTED | DB_PUBLIC
+        };
+        self.status & what != 0
+    }
+
+    /// `DbTable.common.the_name` during a live table operation.
+    pub fn name(&self) -> Atom {
+        SharedTable::from_magic(self.btid.retain()).name()
     }
 
     // Port of erts/emulator/beam/erl_db.c (`ets_new`, `make_btid`), OTP-29.1.1.
@@ -2622,7 +2332,7 @@ impl Table {
         );
         let table = Self {
             btid: raw::TableBtid::new(&magic),
-            delete: false,
+            status: options.protection.status_bits(),
             options,
             storage,
             fixed: std::sync::atomic::AtomicUsize::new(0),
@@ -2892,7 +2602,7 @@ impl Table {
         };
         match key {
             "id" => Ok(self.tid_term(dst)?),
-            "name" => Ok(Term::atom(self.options.name)),
+            "name" => Ok(Term::atom(self.name())),
             "type" => Ok(atom(match self.options.table_type {
                 TableType::Set => "set",
                 TableType::OrderedSet => "ordered_set",
@@ -3039,12 +2749,10 @@ impl Table {
                 Ok(TermBuilder::new(dst).tuple(&[zero, one, zero])?)
             }
             Storage::CATree(tree) => {
-                let bases = Term::small(tree.base_count() as i64).ok_or(EtsError::BadArg)?;
-                let routes = Term::small(tree.base_count().saturating_sub(1) as i64)
-                    .ok_or(EtsError::BadArg)?;
-                let base_count = tree.base_count();
-                let depth = Term::small((usize::BITS - (base_count - 1).leading_zeros()) as i64)
-                    .ok_or(EtsError::BadArg)?;
+                let (bases, depth) = tree.stats();
+                let routes = Term::small((bases - 1) as i64).ok_or(EtsError::BadArg)?;
+                let bases = Term::small(bases as i64).ok_or(EtsError::BadArg)?;
+                let depth = Term::small(depth as i64).ok_or(EtsError::BadArg)?;
                 Ok(TermBuilder::new(dst).tuple(&[routes, bases, depth])?)
             }
             Storage::Hash(storage) => {
@@ -3203,17 +2911,15 @@ impl Table {
     /// Delete all objects at a key through the table's hash stripe or CA-tree base lock.
     // Port of erts/emulator/beam/erl_db_hash.c (db_erase_hash) and
     // erl_db_catree.c (db_erase_catree), OTP-29.1.1.
-    pub fn delete_key_shared(&self, key: Term) -> bool {
+    pub fn delete_key_shared(&self, key: Term) {
         match &self.storage {
             Storage::Hash(storage) => {
                 storage.delete_key_shared(key, ets_hash(key), self.options.keypos, self.is_fixed());
-                true
             }
             Storage::CATree(tree) => {
                 tree.delete(key);
-                true
             }
-            Storage::Ordered(_) => false,
+            Storage::Ordered(_) => unreachable!("ordered trees take an exclusive table lock"),
         }
     }
 
@@ -3234,147 +2940,51 @@ impl Table {
         Ok(true)
     }
 
-    /// Update small tuple counters under the key's hash stripe or CA-tree base lock.
-    // Port of erts/emulator/beam/erl_db.c (do_update_counter), OTP-29.1.1.
-    pub fn update_counter_in_place_shared(
+    /// Apply counter operations under the hash stripe or CA-tree base lock.
+    pub fn update_counter_ops_shared<H: HeapAlloc>(
         &self,
         key: Term,
-        operations: &[CounterOp],
-    ) -> Option<smallvec::SmallVec<[Term; 4]>> {
-        match (&self.storage, self.options.table_type) {
-            (Storage::Hash(storage), TableType::Set) => {
-                storage.update_counter_shared(key, ets_hash(key), self.options.keypos, operations)
-            }
-            (Storage::CATree(tree), TableType::OrderedSet) => tree.with_object_mut(key, |object| {
-                update_counter_object_in_place(object, self.options.keypos, operations)
-            }),
-            _ => None,
-        }
-    }
-
-    /// Apply the integer increment form without materializing an operation or result vector.
-    // Port of erts/emulator/beam/erl_db.c (do_update_counter), OTP-29.1.1.
-    pub fn update_counter_one_in_place_shared(&self, key: Term, increment: i64) -> Option<Term> {
-        match (&self.storage, self.options.table_type) {
-            (Storage::Hash(storage), TableType::Set) => storage.update_counter_one_shared(
-                key,
-                ets_hash(key),
-                self.options.keypos,
-                increment,
-            ),
-            (Storage::CATree(tree), TableType::OrderedSet) => tree.with_object_mut(key, |object| {
-                update_counter_object_one_in_place(object, self.options.keypos, increment)
-            }),
-            _ => None,
-        }
-    }
-
-    /// Apply arbitrary precision counter operations under the hash key's write stripe.
-    pub fn update_counter_big_shared<H: HeapAlloc>(
-        &self,
-        key: Term,
-        operations: &[Option<BigCounterOp>],
+        operations: Term,
+        return_list: bool,
         default: Option<Term>,
         dst: &mut H,
-    ) -> Result<Option<Vec<Term>>, EtsError> {
+    ) -> Result<Term, EtsError> {
+        let options = &self.options;
         if self.options.table_type == TableType::OrderedSet {
             let Storage::CATree(tree) = &self.storage else {
-                return Ok(None);
+                unreachable!("ordered trees take an exclusive table lock");
             };
-            let keypos = self.options.keypos;
-            let compressed = self.options.compressed;
-            let mut results = None;
-            tree.update_counter(key, |found| {
-                if let Some(existing) = found {
-                    let old_words = existing.db_size_words();
-                    let returned = if !compressed && existing.compressed_elements().is_empty() {
-                        let mut plan = prepare_counter_update(existing, keypos, operations, dst)?;
-                        if plan.resize {
-                            let values = updated_counter_values(existing, &plan)?;
-                            StoredTerm::overwrite_counter_values(existing, &values, 3)?;
-                        } else {
-                            apply_counter_update_in_place(existing, &plan)?;
-                        }
-                        std::mem::take(&mut plan.returned)
-                    } else {
-                        let current = existing.term_for_filter(&mut *dst)?;
-                        let mut values = term_sequence(current).ok_or(EtsError::BadArg)?;
-                        let returned = update_counter_values(&mut values, keypos, operations, dst)?;
-                        let updated = TermBuilder::new(&mut *dst).tuple(&values)?;
-                        StoredTerm::overwrite_from_input(existing, updated, compressed, keypos, 3)?;
-                        returned
-                    };
-                    let delta = existing.db_size_words() as isize - old_words as isize;
-                    results = Some(returned);
-                    Ok((None, delta))
-                } else {
-                    let Some(default) = default else {
-                        return Err(EtsError::BadArgCause("badkey"));
-                    };
-                    let mut values = default_object_values(keypos, key, default, &mut *dst)?;
-                    let returned = update_counter_values(&mut values, keypos, operations, dst)?;
-                    let updated = TermBuilder::new(&mut *dst).tuple(&values)?;
-                    let stored =
-                        StoredTerm::copy_for_table::<TreePrefix>(updated, compressed, keypos, 3)?;
-                    let delta = stored.db_size_words() as isize;
-                    results = Some(returned);
-                    Ok((Some(stored), delta))
-                }
-            })?;
-            return Ok(Some(results.unwrap_or_default()));
+            return tree
+                .update_dbterm(key, default, options.compressed, |object| {
+                    update_counter_record(object, options, operations, return_list, dst, &mut 0)
+                })?
+                .ok_or(EtsError::BadArgCause("badkey"));
         }
         if self.options.table_type != TableType::Set {
-            return Ok(None);
+            return Err(EtsError::BadArgCause("table_type"));
         }
         let Storage::Hash(storage) = &self.storage else {
-            return Ok(None);
+            unreachable!("a set uses hash storage");
         };
-        let keypos = self.options.keypos;
-        let compressed = self.options.compressed;
-        let mut results = None;
-        let changed = storage.update_or_insert_shared(
-            key,
-            ets_hash(key),
-            keypos,
-            self.is_fixed(),
-            |found| match found {
-                Some(existing) if compressed || !existing.compressed_elements().is_empty() => {
-                    let current = existing.term_for_filter(&mut *dst)?;
-                    let mut values = term_sequence(current).ok_or(EtsError::BadArg)?;
-                    let returned = update_counter_values(&mut values, keypos, operations, dst)?;
-                    let updated = TermBuilder::new(&mut *dst).tuple(&values)?;
-                    results = Some(returned);
-                    StoredTerm::overwrite_from_input(existing, updated, compressed, keypos, 2)?;
-                    Ok(StoreOutcome::InPlace)
-                }
-                Some(existing) => {
-                    let mut plan = prepare_counter_update(existing, keypos, operations, dst)?;
-                    if plan.resize {
-                        let values = updated_counter_values(existing, &plan)?;
-                        StoredTerm::overwrite_counter_values(existing, &values, 2)?;
-                        results = Some(std::mem::take(&mut plan.returned));
-                        Ok(StoreOutcome::InPlace)
-                    } else {
-                        apply_counter_update_in_place(existing, &plan)?;
-                        results = Some(std::mem::take(&mut plan.returned));
-                        Ok(StoreOutcome::InPlace)
-                    }
-                }
-                None => {
-                    let Some(default) = default else {
-                        return Err(EtsError::BadArgCause("badkey"));
-                    };
-                    let mut values = self.default_object(key, default, &mut *dst)?;
-                    let returned = update_counter_values(&mut values, keypos, operations, dst)?;
-                    let updated = TermBuilder::new(&mut *dst).tuple(&values)?;
-                    results = Some(returned);
-                    Ok(StoreOutcome::New(StoredTerm::copy_for_table::<HashPrefix>(
-                        updated, compressed, keypos, 2,
-                    )?))
-                }
-            },
-        )?;
-        Ok(changed.then(|| results.unwrap_or_default()))
+        let mut lck = None;
+        let Some(mut handle) =
+            storage.db_lookup_dbterm_shared(&mut lck, key, default, options, &self.fixed)?
+        else {
+            return Err(EtsError::BadArgCause("badkey"));
+        };
+        let mut resized = 0;
+        let result = update_counter_record(
+            handle.dbterm(),
+            options,
+            operations,
+            return_list,
+            dst,
+            &mut resized,
+        );
+        let finalized = handle.finalize(result.is_ok(), resized);
+        drop(lck);
+        storage.db_finalize_dbterm_shared(finalized, self.is_fixed());
+        result
     }
 
     /// Store an object built by [`Table::prepare_object`] like `insert` of a single object.
@@ -3501,7 +3111,7 @@ impl Table {
 
     /// Whether another operation must be helped to completion before this table may be used.
     pub fn is_busy(&self) -> bool {
-        self.busy.is_some()
+        self.status & DB_BUSY != 0
     }
 
     /// Whether this table still owns the calling process's list-insert continuation.
@@ -3516,6 +3126,12 @@ impl Table {
     }
 
     fn set_busy(&mut self, busy: Option<BusyOp>) {
+        self.status &= !(DB_BUSY | DB_PROTECTION);
+        if busy.is_some() {
+            self.status |= DB_BUSY;
+        } else if !self.is_detached() {
+            self.status |= self.options.protection.status_bits();
+        }
         self.busy_flag
             .store(busy.is_some(), AtomicOrdering::Release);
         self.busy = busy;
@@ -3749,10 +3365,13 @@ impl Table {
                 }
             }
             Storage::CATree(tree) => {
-                for object in tree.matching(key)? {
-                    visit(&object)?;
-                    count += 1;
-                }
+                count = tree.with_matching(key, |object| {
+                    if let Some(object) = object {
+                        visit(object)?;
+                        return Ok::<_, EtsError>(1);
+                    }
+                    Ok(0)
+                })?;
             }
             Storage::Hash(storage) => {
                 let hash = ets_hash(key);
@@ -3770,43 +3389,6 @@ impl Table {
             }
         }
         Ok(count)
-    }
-
-    /// Visit the newest live object under `key` while its bucket lock is held.
-    fn try_matching_first(
-        &self,
-        key: Term,
-        mut visit: impl FnMut(&StoredTerm) -> Result<(), EtsError>,
-    ) -> Result<bool, EtsError> {
-        let mut found = false;
-        match &self.storage {
-            Storage::Ordered(root) => {
-                if let Some(object) = Node::get(root, key, self.options.keypos) {
-                    visit(object)?;
-                    found = true;
-                }
-            }
-            Storage::CATree(tree) => {
-                if let Some(object) = tree.matching(key)?.first() {
-                    visit(object)?;
-                    found = true;
-                }
-            }
-            Storage::Hash(storage) => {
-                let hash = ets_hash(key);
-                storage.with_objects_hash(hash, |objects| {
-                    if let Some(node) = objects.into_iter().find(|node| {
-                        node.prefix.hvalue() == (hash >> 1)
-                            && exact_eq(node.key(self.options.keypos), key)
-                    }) {
-                        visit(node)?;
-                        found = true;
-                    }
-                    Ok::<_, EtsError>(())
-                })?;
-            }
-        }
-        Ok(found)
     }
 
     /// Copy all objects at a key into the caller's heap.
@@ -4259,6 +3841,9 @@ impl Table {
     ) -> Result<(), EtsError> {
         if let Some(protection) = protection {
             self.options.protection = protection;
+            if self.status & DB_PROTECTION != 0 {
+                self.status = (self.status & !DB_PROTECTION) | protection.status_bits();
+            }
         }
         if let Some(mut heir) = heir {
             let data = StoredTerm::copy(heir.data)?;
@@ -4721,124 +4306,67 @@ impl Table {
             // DB_ERROR_BADPARAM reaches the plain `BIF_ERROR(p, BADARG)` here.
             return Err(EtsError::BadArg);
         }
-        let mut heap = VecHeap::new();
-        let mut stored_values = None;
-        self.try_matching_first(key, |found| {
-            let tuple_len = term_sequence(found.term()).ok_or(EtsError::BadArg)?.len();
-            stored_values = Some(
-                (0..tuple_len)
-                    .map(|index| found.copy_element_out(index, &mut heap))
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
-            Ok(())
-        })?;
-        let mut values = if let Some(values) = stored_values {
-            values
-        } else if let Some(default) = default {
-            self.default_object(key, default, &mut heap)?
-        } else {
-            return Ok(false);
-        };
-        for update in updates {
-            let Some((position, _)) = *update else {
-                return Err(EtsError::BadArg);
-            };
-            if position == self.options.keypos {
-                return Err(EtsError::BadArgCause("keypos"));
+        let options = self.options;
+        match &mut self.storage {
+            Storage::Hash(storage) => {
+                let Some(mut handle) =
+                    storage.db_lookup_dbterm(key, default, &options, &self.fixed)?
+                else {
+                    return Ok(false);
+                };
+                let result = update_element_record(handle.dbterm(), updates, options, 2);
+                let resized = result.as_ref().map_or(0, |((), size_delta)| *size_delta);
+                let finalized = handle.finalize(result.is_ok(), resized);
+                let fixed = self.fixed.load(std::sync::atomic::Ordering::Acquire) != 0;
+                storage.db_finalize_dbterm(finalized, fixed, options.keypos);
+                result.map(|_| true)
             }
-            if position == 0 || position > values.len() {
-                return Err(EtsError::BadArgCause("position"));
-            }
+            Storage::Ordered(root) => root
+                .update_dbterm(
+                    key,
+                    options.keypos,
+                    default,
+                    options.compressed,
+                    None,
+                    |object| update_element_record(object, updates, options, 3).map(drop),
+                )
+                .map(|result| result.is_some()),
+            Storage::CATree(tree) => update_element_catree(tree, key, updates, default, options),
         }
-        for &(position, value) in updates.iter().flatten() {
-            values[position - 1] = copy_term(value, &mut heap)?;
-        }
-        let result = TermBuilder::new(&mut heap).tuple(&values)?;
-        self.insert(&[result])?;
-        Ok(true)
     }
 
-    /// Apply tuple element replacements while holding the hash key's write stripe.
+    /// Apply tuple element replacements under the hash stripe or CA-tree base lock.
     pub fn update_element_shared(
         &self,
         key: Term,
         updates: &[Option<(usize, Term)>],
         default: Option<Term>,
     ) -> Result<bool, EtsError> {
-        if self.options.table_type != TableType::Set {
-            return Err(EtsError::BadArg);
-        }
-        let Storage::Hash(storage) = &self.storage else {
-            return Err(EtsError::BadArg);
-        };
-        let mut heap = VecHeap::new();
-        storage.update_or_insert_shared(
-            key,
-            ets_hash(key),
-            self.options.keypos,
-            self.is_fixed(),
-            |mut found| {
-                let mut values = if let Some(found) = found.as_deref() {
-                    (0..found.arity())
-                        .map(|index| found.copy_element_out(index, &mut heap))
-                        .collect::<Result<Vec<_>, _>>()?
-                } else if let Some(default) = default {
-                    self.default_object(key, default, &mut heap)?
-                } else {
-                    return Ok(StoreOutcome::Nothing);
+        match (&self.storage, self.options.table_type) {
+            (Storage::Hash(storage), TableType::Set) => {
+                let mut lck = None;
+                let Some(mut handle) = storage.db_lookup_dbterm_shared(
+                    &mut lck,
+                    key,
+                    default,
+                    &self.options,
+                    &self.fixed,
+                )?
+                else {
+                    return Ok(false);
                 };
-                for update in updates {
-                    let Some((position, _)) = *update else {
-                        return Err(EtsError::BadArg);
-                    };
-                    if position == self.options.keypos {
-                        return Err(EtsError::BadArgCause("keypos"));
-                    }
-                    if position == 0 || position > values.len() {
-                        return Err(EtsError::BadArgCause("position"));
-                    }
-                }
-                // Port of erts/emulator/beam/erl_db_util.c (db_do_update_element: an immediate
-                // over an immediate is written into the stored tuple).
-                if let Some(found) = found.as_deref_mut() {
-                    let in_place = updates.iter().flatten().all(|&(position, value)| {
-                        !value.is_pointer()
-                            && found
-                                .tuple_element(position - 1)
-                                .is_some_and(|e| !e.is_pointer())
-                    }) && found.compressed_elements().is_empty();
-                    if in_place {
-                        for &(position, value) in updates.iter().flatten() {
-                            let written = found.set_immediate_element(position - 1, value);
-                            debug_assert!(written);
-                        }
-                        return Ok(StoreOutcome::InPlace);
-                    }
-                }
-                for &(position, value) in updates.iter().flatten() {
-                    values[position - 1] = copy_term(value, &mut heap)?;
-                }
-                let tuple = TermBuilder::new(&mut heap).tuple(&values)?;
-                match found {
-                    Some(found) => {
-                        StoredTerm::overwrite_from_input(
-                            found,
-                            tuple,
-                            self.options.compressed,
-                            self.options.keypos,
-                            2,
-                        )?;
-                        Ok(StoreOutcome::InPlace)
-                    }
-                    None => Ok(StoreOutcome::New(StoredTerm::copy_for_table(
-                        tuple,
-                        self.options.compressed,
-                        self.options.keypos,
-                        2,
-                    )?)),
-                }
-            },
-        )
+                let result = update_element_record(handle.dbterm(), updates, self.options, 2);
+                let resized = result.as_ref().map_or(0, |((), size_delta)| *size_delta);
+                let finalized = handle.finalize(result.is_ok(), resized);
+                drop(lck);
+                storage.db_finalize_dbterm_shared(finalized, self.is_fixed());
+                result.map(|_| true)
+            }
+            (Storage::CATree(tree), TableType::OrderedSet) => {
+                update_element_catree(tree, key, updates, default, self.options)
+            }
+            _ => Err(EtsError::BadArg),
+        }
     }
 
     /// Return and remove all objects at a key while holding its write stripe.
@@ -4854,17 +4382,6 @@ impl Table {
             self.is_fixed(),
             dst,
         )
-    }
-
-    /// The elements of `default` with the key element replaced, as
-    /// `db_lookup_dbterm` inserts it (erl_db_hash.c, erl_db_tree.c), OTP-29.1.1.
-    fn default_object<H: HeapAlloc>(
-        &self,
-        key: Term,
-        default: Term,
-        heap: &mut H,
-    ) -> Result<Vec<Term>, EtsError> {
-        default_object_values(self.options.keypos, key, default, heap)
     }
 
     /// Atomically apply counter operations to a set tuple. The VM chooses the return shape.
@@ -4891,62 +4408,7 @@ impl Table {
             }));
         }
         self.update_counter_big(key, &converted, default, dst)
-    }
-
-    /// Apply counter operations in place when every operand, counter and result is a small
-    /// integer, which needs no copy of the object; returns `None`, with the table untouched,
-    /// when any operation needs [`Table::update_counter_big`] (a missing key, an error, a
-    /// bignum or compressed object).
-    ///
-    /// Port of erts/emulator/beam/erl_db.c (do_update_counter), OTP-29.1.1.
-    pub fn update_counter_in_place(
-        &mut self,
-        key: Term,
-        operations: &[CounterOp],
-    ) -> Option<smallvec::SmallVec<[Term; 4]>> {
-        if !matches!(
-            self.options.table_type,
-            TableType::Set | TableType::OrderedSet
-        ) {
-            return None;
-        }
-        let keypos = self.options.keypos;
-        match &mut self.storage {
-            Storage::Hash(storage) => {
-                update_counter_object_in_place(storage.find_mut(key, keypos)?, keypos, operations)
-            }
-            Storage::Ordered(root) => {
-                update_counter_object_in_place(root.get_mut(key, keypos)?, keypos, operations)
-            }
-            Storage::CATree(tree) => tree.with_object_mut(key, |object| {
-                update_counter_object_in_place(object, keypos, operations)
-            }),
-        }
-    }
-
-    /// Apply the integer increment form to one tuple field in place.
-    // Port of erts/emulator/beam/erl_db.c (do_update_counter), OTP-29.1.1.
-    pub fn update_counter_one_in_place(&mut self, key: Term, increment: i64) -> Option<Term> {
-        if !matches!(
-            self.options.table_type,
-            TableType::Set | TableType::OrderedSet
-        ) {
-            return None;
-        }
-        let keypos = self.options.keypos;
-        match &mut self.storage {
-            Storage::Hash(storage) => update_counter_object_one_in_place(
-                storage.find_mut(key, keypos)?,
-                keypos,
-                increment,
-            ),
-            Storage::Ordered(root) => {
-                update_counter_object_one_in_place(root.get_mut(key, keypos)?, keypos, increment)
-            }
-            Storage::CATree(tree) => tree.with_object_mut(key, |object| {
-                update_counter_object_one_in_place(object, keypos, increment)
-            }),
-        }
+            .map(smallvec::SmallVec::into_vec)
     }
 
     /// Atomically apply arbitrary precision counter operations. A `None` entry is a
@@ -4959,257 +4421,84 @@ impl Table {
         operations: &[Option<BigCounterOp>],
         default: Option<Term>,
         dst: &mut H,
-    ) -> Result<Vec<Term>, EtsError> {
-        if !matches!(
-            self.options.table_type,
-            TableType::Set | TableType::OrderedSet
-        ) {
+    ) -> Result<smallvec::SmallVec<[Term; 4]>, EtsError> {
+        let mut heap = VecHeap::new();
+        let mut builder = TermBuilder::new(&mut heap);
+        let mut list = Term::NIL;
+        for operation in operations.iter().rev() {
+            let term = if let Some(op) = operation {
+                let position = i64::try_from(op.position)
+                    .ok()
+                    .and_then(Term::small)
+                    .unwrap_or_else(|| Term::small(0).expect("zero is a small integer"));
+                match op.threshold {
+                    Some((threshold, reset)) => {
+                        builder.tuple4(position, op.increment, threshold, reset)
+                    }
+                    None => builder.tuple2(position, op.increment),
+                }
+            } else {
+                Term::NIL
+            };
+            list = builder.cons(term, list);
+        }
+        let result = self.update_counter_ops(key, list, true, default, dst)?;
+        Ok(arinsal_term::term_sequence_small(result).expect("counter operations return a list"))
+    }
+
+    /// Apply counter operations and build the BIF result before unlocking the record.
+    #[inline(always)]
+    pub fn update_counter_ops<H: HeapAlloc>(
+        &mut self,
+        key: Term,
+        operations: Term,
+        return_list: bool,
+        default: Option<Term>,
+        dst: &mut H,
+    ) -> Result<Term, EtsError> {
+        let options = &self.options;
+        if !matches!(options.table_type, TableType::Set | TableType::OrderedSet) {
             return Err(EtsError::BadArgCause("table_type"));
         }
-        {
-            let keypos = self.options.keypos;
-            let compressed = self.options.compressed;
-            let fixed = self.is_fixed();
-            let storage = &mut self.storage;
-            let fast_result = match storage {
-                Storage::Hash(storage) => {
-                    let mut results = None;
-                    let changed = storage.update_or_insert_exclusive(
-                        key,
-                        ets_hash(key),
-                        keypos,
-                        fixed,
-                        |found| {
-                            if let Some(existing) = found {
-                                if !compressed && existing.compressed_elements().is_empty() {
-                                    let mut plan = prepare_counter_update(
-                                        existing, keypos, operations, &mut *dst,
-                                    )?;
-                                    if plan.resize {
-                                        let values = updated_counter_values(existing, &plan)?;
-                                        StoredTerm::overwrite_counter_values(existing, &values, 2)?;
-                                        results = Some(std::mem::take(&mut plan.returned));
-                                        Ok(StoreOutcome::InPlace)
-                                    } else {
-                                        apply_counter_update_in_place(existing, &plan)?;
-                                        results = Some(std::mem::take(&mut plan.returned));
-                                        Ok(StoreOutcome::InPlace)
-                                    }
-                                } else {
-                                    let current = existing.term_for_filter(&mut *dst)?;
-                                    let mut values =
-                                        term_sequence(current).ok_or(EtsError::BadArg)?;
-                                    let returned = update_counter_values(
-                                        &mut values,
-                                        keypos,
-                                        operations,
-                                        &mut *dst,
-                                    )?;
-                                    let updated = TermBuilder::new(&mut *dst).tuple(&values)?;
-                                    results = Some(returned);
-                                    StoredTerm::overwrite_from_input(
-                                        existing, updated, compressed, keypos, 2,
-                                    )?;
-                                    Ok(StoreOutcome::InPlace)
-                                }
-                            } else {
-                                let Some(default) = default else {
-                                    return Err(EtsError::BadArgCause("badkey"));
-                                };
-                                let mut values =
-                                    default_object_values(keypos, key, default, &mut *dst)?;
-                                let returned = update_counter_values(
-                                    &mut values,
-                                    keypos,
-                                    operations,
-                                    &mut *dst,
-                                )?;
-                                let updated = TermBuilder::new(&mut *dst).tuple(&values)?;
-                                results = Some(returned);
-                                Ok(StoreOutcome::New(StoredTerm::copy_for_table::<HashPrefix>(
-                                    updated, compressed, keypos, 2,
-                                )?))
-                            }
-                        },
-                    )?;
-                    changed.then(|| results.unwrap_or_default())
-                }
-                Storage::Ordered(root) => {
-                    let mut results = None;
-                    root.update_counter(key, keypos, |found| {
-                        if let Some(existing) = found {
-                            if !compressed && existing.compressed_elements().is_empty() {
-                                let mut plan = prepare_counter_update(
-                                    existing, keypos, operations, &mut *dst,
-                                )?;
-                                if plan.resize {
-                                    let values = updated_counter_values(existing, &plan)?;
-                                    StoredTerm::overwrite_counter_values(existing, &values, 3)?;
-                                } else {
-                                    apply_counter_update_in_place(existing, &plan)?;
-                                }
-                                results = Some(std::mem::take(&mut plan.returned));
-                            } else {
-                                let current = existing.term_for_filter(&mut *dst)?;
-                                let mut values = term_sequence(current).ok_or(EtsError::BadArg)?;
-                                let returned = update_counter_values(
-                                    &mut values,
-                                    keypos,
-                                    operations,
-                                    &mut *dst,
-                                )?;
-                                let updated = TermBuilder::new(&mut *dst).tuple(&values)?;
-                                results = Some(returned);
-                                StoredTerm::overwrite_from_input(
-                                    existing, updated, compressed, keypos, 3,
-                                )?;
-                            }
-                            Ok(None)
-                        } else {
-                            let Some(default) = default else {
-                                return Err(EtsError::BadArgCause("badkey"));
-                            };
-                            let mut values =
-                                default_object_values(keypos, key, default, &mut *dst)?;
-                            let returned =
-                                update_counter_values(&mut values, keypos, operations, &mut *dst)?;
-                            let updated = TermBuilder::new(&mut *dst).tuple(&values)?;
-                            results = Some(returned);
-                            Ok(Some(StoredTerm::copy_for_table::<TreePrefix>(
-                                updated, compressed, keypos, 3,
-                            )?))
-                        }
-                    })?;
-                    Some(results.unwrap_or_default())
-                }
-                Storage::CATree(tree) => {
-                    let mut results = None;
-                    tree.update_counter(key, |found| {
-                        if let Some(existing) = found {
-                            let old_words = existing.db_size_words();
-                            let returned = if !compressed
-                                && existing.compressed_elements().is_empty()
-                            {
-                                let mut plan = prepare_counter_update(
-                                    existing, keypos, operations, &mut *dst,
-                                )?;
-                                if plan.resize {
-                                    let values = updated_counter_values(existing, &plan)?;
-                                    StoredTerm::overwrite_counter_values(existing, &values, 3)?;
-                                } else {
-                                    apply_counter_update_in_place(existing, &plan)?;
-                                }
-                                std::mem::take(&mut plan.returned)
-                            } else {
-                                let current = existing.term_for_filter(&mut *dst)?;
-                                let mut values = term_sequence(current).ok_or(EtsError::BadArg)?;
-                                let returned = update_counter_values(
-                                    &mut values,
-                                    keypos,
-                                    operations,
-                                    &mut *dst,
-                                )?;
-                                let updated = TermBuilder::new(&mut *dst).tuple(&values)?;
-                                StoredTerm::overwrite_from_input(
-                                    existing, updated, compressed, keypos, 3,
-                                )?;
-                                returned
-                            };
-                            let delta = existing.db_size_words() as isize - old_words as isize;
-                            results = Some(returned);
-                            Ok((None, delta))
-                        } else {
-                            let Some(default) = default else {
-                                return Err(EtsError::BadArgCause("badkey"));
-                            };
-                            let mut values =
-                                default_object_values(keypos, key, default, &mut *dst)?;
-                            let returned =
-                                update_counter_values(&mut values, keypos, operations, &mut *dst)?;
-                            let updated = TermBuilder::new(&mut *dst).tuple(&values)?;
-                            let stored = StoredTerm::copy_for_table::<TreePrefix>(
-                                updated, compressed, keypos, 3,
-                            )?;
-                            let delta = stored.db_size_words() as isize;
-                            results = Some(returned);
-                            Ok((Some(stored), delta))
-                        }
-                    })?;
-                    Some(results.unwrap_or_default())
-                }
-            };
-            if let Some(results) = fast_result {
-                return Ok(results);
-            }
-        }
-        let mut stored_values = None;
-        self.try_matching_first(key, |found| {
-            // erts reads and updates the stored object in place under the write lock
-            // (erl_db.c db_lookup_dbterm, erl_db_catree.c). A CA tree hands
-            // the visitor a copy that is dropped when the lookup returns, so the elements
-            // are copied into the local heap rather than borrowed from `found`.
-            let current = found.term_for_match(&mut *dst)?;
-            // SAFETY: current is owned by the local heap until the replacement is inserted.
-            let values = unsafe { current.tuple_ref() }.ok_or(EtsError::BadArg)?;
-            // A CA tree hands out a copy that dies with this call, so the elements move to `heap`.
-            stored_values = Some(
-                values
-                    .iter()
-                    .map(|value| copy_term(value, &mut *dst))
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
-            Ok(())
-        })?;
-        let mut values = if let Some(values) = stored_values {
-            values
-        } else if let Some(default) = default {
-            self.default_object(key, default, &mut *dst)?
-        } else {
-            return Err(EtsError::BadArgCause("badkey"));
-        };
-        // Validate everything first: erts never rolls back a partial update.
-        for operation in operations {
-            let Some(operation) = operation else {
-                return Err(EtsError::BadArg);
-            };
-            if operation.position == self.options.keypos {
-                return Err(EtsError::BadArgCause("keypos"));
-            }
-            if operation.position == 0 || operation.position > values.len() {
-                return Err(EtsError::BadArgCause("position"));
-            }
-            if integer_value(values[operation.position - 1]).is_none() {
-                return Err(EtsError::BadArg);
-            }
-        }
-        let mut results = Vec::with_capacity(operations.len());
-        for operation in operations.iter().flatten() {
-            if let Some(small) = small_counter_step(values[operation.position - 1], operation)
-                && let Some(next) = Term::small(small)
-            {
-                values[operation.position - 1] = next;
-                results.push(next);
-                continue;
-            }
-            let old = integer_value(values[operation.position - 1]).ok_or(EtsError::BadArg)?;
-            let mut next = big::add(old, operation.increment, dst).map_err(arithmetic_error)?;
-            if let Some((threshold, set_value)) = operation.threshold {
-                let comparison = big::compare(next, threshold).ok_or(EtsError::BadArg)?;
-                let crossed = if integer_is_negative(operation.increment) {
-                    comparison == Ordering::Less
-                } else {
-                    comparison == Ordering::Greater
+        match &mut self.storage {
+            Storage::Hash(storage) => {
+                let Some(mut handle) =
+                    storage.db_lookup_dbterm(key, default, options, &self.fixed)?
+                else {
+                    return Err(EtsError::BadArgCause("badkey"));
                 };
-                if crossed {
-                    next = copy_term(set_value, dst)?;
-                }
+                let mut resized = 0;
+                let result = update_counter_record(
+                    handle.dbterm(),
+                    options,
+                    operations,
+                    return_list,
+                    dst,
+                    &mut resized,
+                );
+                let finalized = handle.finalize(result.is_ok(), resized);
+                let fixed = self.fixed.load(std::sync::atomic::Ordering::Acquire) != 0;
+                storage.db_finalize_dbterm(finalized, fixed, options.keypos);
+                result
             }
-            values[operation.position - 1] = next;
-            results.push(next);
+            Storage::Ordered(root) => root
+                .update_dbterm(
+                    key,
+                    options.keypos,
+                    default,
+                    options.compressed,
+                    None,
+                    |object| {
+                        update_counter_record(object, options, operations, return_list, dst, &mut 0)
+                    },
+                )?
+                .ok_or(EtsError::BadArgCause("badkey")),
+            Storage::CATree(tree) => tree
+                .update_dbterm(key, default, options.compressed, |object| {
+                    update_counter_record(object, options, operations, return_list, dst, &mut 0)
+                })?
+                .ok_or(EtsError::BadArgCause("badkey")),
         }
-        let updated = TermBuilder::new(&mut *dst).tuple(&values)?;
-        self.insert(&[updated])?;
-        Ok(results)
     }
 
     /// Evaluate a compiled match specification on table objects.
@@ -5230,59 +4519,14 @@ impl Table {
         dst: &mut H,
         context: &C,
     ) -> Result<Vec<Term>, EtsError> {
-        let mut runner = program.runner();
-        if let Storage::CATree(tree) = &self.storage {
-            let mut results = Vec::new();
-            // Port of erts/emulator/beam/erl_db_catree.c (db_select_catree) and
-            // erl_db_tree.c (db_select_tree_common): match a stored DbTerm under its
-            // base-node read lock and copy only the selected result to the process heap.
-            tree.scan_where(reverse, &|_| true, |object| {
-                object.with_term_for_filter(self.options.keypos, |term, size| {
-                    if let Some(result) = runner.run_with_context_sized(term, dst, context, size)? {
-                        results.push(result);
-                    }
-                    Ok(false)
-                })
-            })?;
-            return Ok(results);
-        }
-        if let Storage::Hash(storage) = &self.storage {
-            // Port of erts/emulator/beam/erl_db_hash.c (db_select_chunk_hash).
-            let mut results = Vec::new();
-            storage.try_for_each_value(|object| {
-                object.with_term_for_filter(self.options.keypos, |term, size| {
-                    if let Some(result) = runner.run_with_context_sized(term, dst, context, size)? {
-                        results.push(result);
-                    }
-                    Ok(())
-                })
-            })?;
-            results.reverse();
-            return Ok(results);
-        }
-        let mut results = Vec::new();
-        match &self.storage {
-            Storage::Ordered(root) => {
-                Node::scan_where(
-                    root,
-                    reverse,
-                    &|_| true,
-                    self.options.keypos,
-                    &mut |object| {
-                        object.with_term_for_filter(self.options.keypos, |term, size| {
-                            if let Some(result) =
-                                runner.run_with_context_sized(term, dst, context, size)?
-                            {
-                                results.push(result);
-                            }
-                            Ok(false)
-                        })
-                    },
-                )?;
-            }
-            Storage::Hash(_) | Storage::CATree(_) => unreachable!("storage handled above"),
-        }
-        Ok(results)
+        self.select_chunk_with_context(
+            program,
+            reverse,
+            arinsal_term::MAX_SMALL as usize,
+            dst,
+            context,
+        )
+        .map(|batch| batch.rows)
     }
 
     /// Return variable bindings for each object matching a pattern.
@@ -5329,7 +4573,7 @@ impl Table {
             return Err(EtsError::BadArg);
         }
         let mut heap = VecHeap::new();
-        let program_ref = program.reference(&mut heap)?;
+        let program_ref = program.reference(&mut heap);
         self.select_chunk_continue_with_context(
             program,
             SelectContinuation {
@@ -5338,6 +4582,7 @@ impl Table {
                 limit,
                 reverse,
                 last_key: None,
+                end_condition: Term::NIL,
                 slot: 0,
                 rest: Vec::new(),
                 started: false,
@@ -5412,96 +4657,89 @@ impl Table {
             return Err(EtsError::BadArg);
         }
         let limit = continuation.limit;
-        let mut runner = program.runner();
-        let mut rows = Vec::with_capacity(limit.min(1024));
-        match &self.storage {
-            Storage::Ordered(root) => {
-                let cursor = continuation.last_key;
-                Node::scan_after(
-                    root,
-                    cursor,
-                    continuation.reverse,
-                    self.options.keypos,
-                    &mut |object| {
-                        let key = object.key(self.options.keypos);
-                        continuation.last_key = Some(copy_term(key, &mut continuation._heap)?);
-                        object.with_term_for_filter(self.options.keypos, |term, size| {
-                            if let Some(result) =
-                                runner.run_with_context_sized(term, dst, context, size)?
-                            {
-                                rows.push(result);
-                            }
-                            Ok(rows.len() == limit)
-                        })
+        if self.is_hash() {
+            let mut got = continuation.rest.len();
+            let mut accum =
+                TermBuilder::new(&mut continuation._heap).list_from_slice(&continuation.rest)?;
+            let mut slot = continuation.started.then_some(continuation.slot);
+            loop {
+                let (end, matches, matched) = self.db_select_hash_with_context(
+                    program,
+                    slot,
+                    Chunk {
+                        size: limit,
+                        held: got,
                     },
+                    accum,
+                    &mut continuation._heap,
+                    context,
                 )?;
-                Ok(SelectBatch {
-                    continuation: (rows.len() == limit).then_some(continuation),
-                    rows,
-                })
-            }
-            Storage::CATree(tree) => {
-                let cursor = continuation.last_key;
-                tree.scan_after(cursor, continuation.reverse, |object| {
-                    let key = object.key(self.options.keypos);
-                    continuation.last_key = Some(copy_term(key, &mut continuation._heap)?);
-                    object.with_term_for_filter(self.options.keypos, |term, size| {
-                        if let Some(result) =
-                            runner.run_with_context_sized(term, dst, context, size)?
-                        {
-                            rows.push(result);
-                        }
-                        Ok(rows.len() == limit)
-                    })
-                })?;
-                Ok(SelectBatch {
-                    continuation: (rows.len() == limit).then_some(continuation),
-                    rows,
-                })
-            }
-            Storage::Hash(storage) => {
-                let mut match_list: VecDeque<_> = std::mem::take(&mut continuation.rest).into();
-                if continuation.started
-                    && continuation.slot != usize::MAX
-                    && continuation.slot >= storage.nactive()
-                    && match_list.len() < limit
-                {
-                    return Err(EtsError::BadArg);
+                if let Some(next) = end.trap_slot {
+                    slot = Some(next);
+                    accum = matches;
+                    got = matched;
+                    continue;
                 }
-                let mut next_slot = continuation.slot;
-                while match_list.len() < limit && next_slot < storage.nactive() {
-                    storage.try_with_slot_ordered(next_slot, false, |object, _| {
-                        let term = object.copy_out(&mut continuation._heap)?;
-                        if let Some(result) =
-                            runner.run_with_context(term, &mut continuation._heap, context)?
-                        {
-                            match_list.push_front(result);
-                        }
-                        Ok::<_, EtsError>(())
-                    })?;
-                    next_slot += 1;
+                let matches = term_sequence(matches).ok_or(EtsError::BadArg)?;
+                let excess = matched.saturating_sub(limit);
+                let (rest, page) = matches.split_at(excess);
+                continuation.rest = rest.to_vec();
+                if slot.is_some() {
+                    continuation.rest.reverse();
                 }
-                let excess = match_list.len().saturating_sub(limit);
-                let mut rest = match_list.drain(..excess).collect::<Vec<_>>();
-                if continuation.started {
-                    rest.reverse();
-                }
-                for &result in &match_list {
-                    rows.push(copy_term(result, dst)?);
-                }
-                continuation.rest = rest;
-                continuation.slot = if next_slot >= storage.nactive() {
-                    usize::MAX
-                } else {
-                    next_slot
-                };
+                continuation.slot = end.chunk_slot.unwrap_or(usize::MAX);
                 continuation.started = true;
-                let more = !continuation.rest.is_empty() || next_slot < storage.nactive();
-                Ok(SelectBatch {
-                    continuation: (more && !rows.is_empty()).then_some(continuation),
+                let rows = page
+                    .iter()
+                    .map(|&result| copy_term(result, dst))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let more = !continuation.rest.is_empty() || end.chunk_slot.is_some();
+                return Ok(SelectBatch {
+                    continuation: more.then_some(continuation),
                     rows,
-                })
+                });
             }
+        }
+        let mut accum = Term::NIL;
+        let mut got = 0;
+        let mut after = continuation.last_key;
+        loop {
+            let (end, matches, matched) = self.db_select_tree_with_context(
+                program,
+                continuation.reverse,
+                after,
+                (limit, got, accum),
+                dst,
+                context,
+            )?;
+            if after.is_none() {
+                continuation.end_condition = copy_term(end.end_condition, &mut continuation._heap)?;
+            }
+            let mut next = None;
+            if let Some(key) = end.resume_key
+                && (matched == limit
+                    || after.is_none()
+                    || !past_end_condition(
+                        continuation.end_condition,
+                        continuation.reverse,
+                        key.term(),
+                    ))
+            {
+                next = Some(copy_term(key.term(), &mut continuation._heap)?);
+                if matched < limit {
+                    after = next;
+                    accum = matches;
+                    got = matched;
+                    continue;
+                }
+            }
+            continuation.last_key = next;
+            let mut rows = term_sequence(matches).ok_or(EtsError::BadArg)?;
+            rows.reverse();
+            return Ok(SelectBatch {
+                continuation: next.is_some().then_some(continuation),
+                rows,
+            });
         }
     }
 
@@ -5513,101 +4751,13 @@ impl Table {
         limit: usize,
         dst: &mut H,
     ) -> Result<Vec<Term>, EtsError> {
-        if limit == 0 {
-            return Err(EtsError::BadArg);
-        }
-        let mut runner = program.runner();
-        if let Storage::Ordered(root) = &self.storage
-            && let Some(bounds) = program.key_bounds(self.options.keypos)
-        {
-            if let Some(result) = program.range_result(self.options.keypos) {
-                let mut state = ConstantRangeSelection {
-                    keypos: self.options.keypos,
-                    bounds,
-                    result,
-                    reverse,
-                    limit,
-                    dst,
-                    out: Vec::new(),
-                };
-                select_range_constant(root.link(), &mut state)?;
-                return Ok(state.out);
-            }
-            let mut state = RangeSelection {
-                keypos: self.options.keypos,
-                bounds,
-                runner: &mut runner,
-                reverse,
-                limit,
-                dst,
-                out: Vec::new(),
-            };
-            Node::select_range(root, &mut state)?;
-            return Ok(state.out);
-        }
-        if let Storage::CATree(tree) = &self.storage
-            && let Some(bounds) = program.key_bounds(self.options.keypos)
-        {
-            let mut state = RangeSelection {
-                keypos: self.options.keypos,
-                bounds,
-                runner: &mut runner,
-                reverse,
-                limit,
-                dst,
-                out: Vec::new(),
-            };
-            tree.select_range(&mut state)?;
-            return Ok(state.out);
-        }
-        if let Storage::CATree(tree) = &self.storage {
-            let mut results = Vec::new();
-            // Port of erts/emulator/beam/erl_db_catree.c (db_select_catree), OTP-29.1.1.
-            tree.scan_where(reverse, &|_| true, |object| {
-                object.with_term_for_filter(self.options.keypos, |term, size| {
-                    if let Some(result) = runner.run_sized(term, dst, size)? {
-                        results.push(result);
-                    }
-                    Ok(results.len() >= limit)
-                })
-            })?;
-            return Ok(results);
-        }
-        if let Storage::Hash(storage) = &self.storage {
-            // Port of erts/emulator/beam/erl_db_hash.c (db_select_chunk_hash).
-            let mut results = Vec::new();
-            storage.try_for_each_value_while(|object| {
-                object.with_term_for_filter(self.options.keypos, |candidate, size| {
-                    if let Some(result) = runner.run_sized(candidate, dst, size)? {
-                        results.push(result);
-                    }
-                    Ok(results.len() < limit)
-                })
-            })?;
-            results.reverse();
-            return Ok(results);
-        }
-        match &self.storage {
-            Storage::Ordered(root) => {
-                let mut results = Vec::new();
-                Node::scan_where(
-                    root,
-                    reverse,
-                    &|_| true,
-                    self.options.keypos,
-                    &mut |object| {
-                        object.with_term_for_filter(self.options.keypos, |candidate, size| {
-                            if let Some(result) = runner.run_sized(candidate, dst, size)? {
-                                results.push(result);
-                            }
-                            Ok(results.len() >= limit)
-                        })
-                    },
-                )?;
-                Ok(results)
-            }
-            Storage::Hash(_) | Storage::CATree(_) => unreachable!("storage handled above"),
-        }
+        self.select_chunk(
+            program,
+            reverse,
+            limit.min(arinsal_term::MAX_SMALL as usize),
+            dst,
+        )
+        .map(|batch| batch.rows)
     }
 
     /// Count objects selected by a match specification.
@@ -5620,7 +4770,7 @@ impl Table {
             return Err(EtsError::BadArg);
         }
         let mut heap = VecHeap::new();
-        let program_ref = program.reference(&mut heap)?;
+        let program_ref = program.reference(&mut heap);
         self.select_count_continue(
             program,
             CountContinuation {
@@ -5628,7 +4778,8 @@ impl Table {
                 program_ref,
                 total: 0,
                 last_key: None,
-                slot: 0,
+                slot: None,
+                end_condition: Term::NIL,
                 _heap: heap,
             },
             budget,
@@ -5648,69 +4799,28 @@ impl Table {
         {
             return Err(EtsError::BadArg);
         }
-        let true_atom = Term::atom(global_true());
-        let mut scratch = VecHeap::new();
-        let mut runner = program.runner();
-        let mut visited = 0;
-        let more = match &self.storage {
-            Storage::Ordered(root) => {
-                let cursor = continuation.last_key;
-                Node::scan_after(root, cursor, false, self.options.keypos, &mut |object| {
-                    let key = object.key(self.options.keypos);
-                    continuation.last_key = Some(copy_term(key, &mut continuation._heap)?);
-                    object.with_term_for_filter(self.options.keypos, |term, size| {
-                        if runner
-                            .run_sized(term, &mut scratch, size)?
-                            .is_some_and(|value| exact_eq(value, true_atom))
-                        {
-                            continuation.total += 1;
-                        }
-                        visited += 1;
-                        Ok(visited >= budget)
-                    })
-                })?
+        let budget = isize::try_from(budget).unwrap_or(isize::MAX);
+        let more = if self.is_hash() {
+            let (end, count) =
+                self.db_select_count_hash_budget(program, continuation.slot, budget)?;
+            continuation.total += count;
+            continuation.slot = end.trap_slot;
+            continuation.slot.is_some()
+        } else {
+            let (end, count) =
+                self.db_select_count_tree_budget(program, continuation.last_key, budget)?;
+            continuation.total += count;
+            if continuation.last_key.is_none() {
+                continuation.end_condition = copy_term(end.end_condition, &mut continuation._heap)?;
             }
-            Storage::CATree(tree) => {
-                let cursor = continuation.last_key;
-                tree.scan_after(cursor, false, |object| {
-                    let key = object.key(self.options.keypos);
-                    continuation.last_key = Some(copy_term(key, &mut continuation._heap)?);
-                    object.with_term_for_filter(self.options.keypos, |term, size| {
-                        if runner
-                            .run_sized(term, &mut scratch, size)?
-                            .is_some_and(|value| exact_eq(value, true_atom))
-                        {
-                            continuation.total += 1;
-                        }
-                        visited += 1;
-                        Ok(visited >= budget)
-                    })
-                })?
-            }
-            Storage::Hash(storage) => {
-                if continuation.slot >= storage.nactive() {
-                    return Err(EtsError::BadArg);
-                }
-                while continuation.slot < storage.nactive() {
-                    storage.try_with_slot_ordered(continuation.slot, false, |object, _| {
-                        object.with_term_for_filter(self.options.keypos, |term, size| {
-                            if runner
-                                .run_sized(term, &mut scratch, size)?
-                                .is_some_and(|value| exact_eq(value, true_atom))
-                            {
-                                continuation.total += 1;
-                            }
-                            visited += 1;
-                            Ok(())
-                        })
-                    })?;
-                    continuation.slot += 1;
-                    if visited >= budget {
-                        break;
-                    }
-                }
-                continuation.slot < storage.nactive()
-            }
+            let resume = end.resume_key.filter(|key| {
+                continuation.last_key.is_none()
+                    || !past_end_condition(continuation.end_condition, true, key.term())
+            });
+            continuation.last_key = resume
+                .map(|key| copy_term(key.term(), &mut continuation._heap))
+                .transpose()?;
+            continuation.last_key.is_some()
         };
         let count = continuation.total;
         Ok(CountBatch {
@@ -5723,38 +4833,12 @@ impl Table {
     // Port of erts/emulator/beam/erl_db_hash.c (db_select_count_hash),
     // erl_db_tree.c (db_select_count_tree), OTP-29.1.1.
     pub fn select_count(&self, program: &match_spec::MatchProgram) -> Result<usize, EtsError> {
-        let mut heap = VecHeap::new();
-        let mut runner = program.runner();
-        let true_atom = Term::atom(global_true());
-        let mut count = 0;
-        {
-            let mut visit = |object: &StoredTerm| -> Result<(), EtsError> {
-                object.with_term_for_filter(self.options.keypos, |term, size| {
-                    if runner
-                        .run_sized(term, &mut heap, size)?
-                        .is_some_and(|result| exact_eq(result, true_atom))
-                    {
-                        count += 1;
-                    }
-                    Ok(())
-                })
-            };
-            if let Some(key) = program.exact_key_pattern(self.options.keypos) {
-                self.try_for_matching(key, &mut visit)?;
-            } else {
-                match &self.storage {
-                    Storage::Hash(storage) => storage.try_for_each_value(&mut visit)?,
-                    Storage::Ordered(root) => Node::walk_each(root, &mut visit)?,
-                    Storage::CATree(tree) => {
-                        tree.scan_where(false, &|_| true, |object| {
-                            visit(object)?;
-                            Ok(false)
-                        })?;
-                    }
-                }
-            }
+        let budget = TREE_SELECT_ITERATIONS as usize;
+        let mut batch = self.select_count_chunk(program, budget)?;
+        while let Some(continuation) = batch.continuation {
+            batch = self.select_count_continue(program, continuation, budget)?;
         }
-        Ok(count)
+        Ok(batch.count)
     }
 
     /// Delete objects selected by a match specification and return the count.
@@ -5763,38 +4847,31 @@ impl Table {
     pub fn select_delete(&mut self, program: &match_spec::MatchProgram) -> Result<usize, EtsError> {
         let mut total = 0;
         if self.is_hash() {
-            let plan = self.hash_scan_plan(program);
-            if !plan.something_can_match() {
-                return Ok(0);
-            }
-            let mut slot = 0;
+            let mut slot = None;
             loop {
                 let (end, changed) =
-                    self.hash_modify_cycle(&plan, program, SelectModify::Delete, slot, 0, 0)?;
+                    self.hash_modify_cycle(program, SelectModify::Delete, slot, 0, 0, total)?;
                 total += changed;
                 let Some(next) = end.trap_slot else {
                     return Ok(total);
                 };
-                slot = next;
+                slot = Some(next);
             }
         }
-        let plan = self.tree_scan_plan(program);
-        if plan.impossible() {
-            return Ok(0);
-        }
-        let mut cursor = None;
+        let mut cursor: Option<SavedKey> = None;
+        let mut end_condition = Term::NIL;
         loop {
-            let end = self.tree_modify_cycle(
-                &plan,
+            let (end, bound) = self.tree_modify_cycle(
                 program,
                 SelectModify::Delete,
-                cursor.as_ref().map(SavedKey::term),
+                cursor.as_ref().map(|key| (key.term(), end_condition)),
             )?;
             total += end.changed;
             let Some(next) = end.resume_key else {
                 return Ok(total);
             };
             cursor = Some(next);
+            end_condition = bound;
         }
     }
 
@@ -5809,45 +4886,33 @@ impl Table {
         if self.options.table_type == TableType::Bag {
             return Err(EtsError::BadArgCause("table_type"));
         }
-        // `analyze_pattern` rejects specifications whose result may change the key
-        // (db_match_keeps_key), so replacement never moves an object.
-        if !program.keeps_key(self.options.keypos) {
-            return Err(EtsError::BadArg);
-        }
         let mut total = 0;
         if self.is_hash() {
-            let plan = self.hash_scan_plan(program);
-            if !plan.something_can_match() {
-                return Ok(0);
-            }
-            let mut slot = 0;
+            let mut slot = None;
             loop {
                 let (end, changed) =
-                    self.hash_modify_cycle(&plan, program, SelectModify::Replace, slot, 0, 0)?;
+                    self.hash_modify_cycle(program, SelectModify::Replace, slot, 0, 0, total)?;
                 total += changed;
                 let Some(next) = end.trap_slot else {
                     return Ok(total);
                 };
-                slot = next;
+                slot = Some(next);
             }
         }
-        let plan = self.tree_scan_plan(program);
-        if plan.impossible() {
-            return Ok(0);
-        }
-        let mut cursor = None;
+        let mut cursor: Option<SavedKey> = None;
+        let mut end_condition = Term::NIL;
         loop {
-            let end = self.tree_modify_cycle(
-                &plan,
+            let (end, bound) = self.tree_modify_cycle(
                 program,
                 SelectModify::Replace,
-                cursor.as_ref().map(SavedKey::term),
+                cursor.as_ref().map(|key| (key.term(), end_condition)),
             )?;
             total += end.changed;
             let Some(next) = end.resume_key else {
                 return Ok(total);
             };
             cursor = Some(next);
+            end_condition = bound;
         }
     }
 }
@@ -5896,13 +4961,14 @@ impl Garbage {
     }
 }
 
-/// Registry for named and unnamed tables.
+/// Access to the process-global ETS metadata and scheduler table lists.
+#[derive(Default)]
+pub struct Db;
+
+/// Standalone ETS with a single scheduler's table list.
 pub struct Registry {
-    /// Head of the scheduler's circular `u.ets_tables.clist`; each table holds its own live ref.
-    all_first: Option<raw::TableBtid>,
-    table_count: usize,
-    named_tables: Arc<NamedTableIndex>,
-    schedule_name_cleanup: raw::ScheduleCleanup,
+    db: Db,
+    tables: SchedulerTables,
 }
 
 /// `sizeof(pthread_mutex_t)` in words. erts' `ethr_mutex` wraps a pthread mutex, and the
@@ -5950,6 +5016,15 @@ impl DeletingTable {
     /// The magic table identity passed through `free_table_continue`.
     pub fn tid(&self) -> &Tid {
         &self.tid
+    }
+
+    /// The scheduler that holds the list reference and the table to unlink.
+    // Port of erts/emulator/beam/erl_db.c (delete_sched_table), OTP-29.1.1.
+    pub fn scheduler_table(&self) -> (usize, Arc<TableLock>) {
+        (
+            arinsal_sched::unique::ref_numbers_thr_id(self.table.btid.id()),
+            Arc::clone(&self.table),
+        )
     }
 
     /// Transfer the final table reference to its `free_dbtable` later-op.
@@ -6041,7 +5116,7 @@ impl std::ops::Deref for SharedTable {
 /// Port of erts/emulator/beam/erl_db.c (`db_init_lock`) and :446-500 (`db_lock`),
 /// OTP-29.1.1.
 pub struct TableLock {
-    /// `DbTable.common.all`, changed while the ETS registry lock serializes scheduler listing.
+    /// `DbTable.common.all`, changed only by the creating scheduler.
     all: raw::TableListLinks,
     /// `DbTable.common.owned`, changed under the owning process STATUS lock.
     owned: raw::TableListLinks,
@@ -6051,6 +5126,8 @@ pub struct TableLock {
     /// type, key position, compression and write concurrency never change; the name and the
     /// protection do, so callers needing those read the table itself.
     creation: TableOptions,
+    /// `DbTable.common.the_name`, read by the creating scheduler without the table lock.
+    name: std::sync::atomic::AtomicU32,
     /// `DbTable.common.btid`: released after table storage and locks during `free_dbtable`.
     btid: MagicBin,
     /// Embedded node for `schedule_free_dbtable` after owner unlink.
@@ -6075,6 +5152,11 @@ impl TableLock {
         &self.creation
     }
 
+    /// Current name of the table, also available to the scheduler table listing.
+    pub fn name(&self) -> Atom {
+        Atom(self.name.load(AtomicOrdering::Relaxed))
+    }
+
     /// Whether the table is waiting for its users to finish a trapped operation; readable
     /// without taking the table lock.
     pub fn is_busy(&self) -> bool {
@@ -6089,6 +5171,7 @@ impl TableLock {
             retire_lop: arinsal_sched::ErtsThrPrgrLaterOp::new(),
             busy: table.busy_flag(),
             creation: table.options,
+            name: std::sync::atomic::AtomicU32::new(table.options.name.0),
             lock: if frequent_read {
                 rwmtx::RwMtxLock::new_freq_read(table)
             } else {
@@ -6128,64 +5211,10 @@ impl Drop for TableLock {
     }
 }
 
-impl Registry {
-    /// Start an empty registry.
-    pub fn new() -> Self {
-        Self::init_db(raw::cleanup_without_schedulers)
-    }
-
-    /// Start an empty registry and publish its name index to the normal schedulers.
-    pub fn new_with_named_index<T: arinsal_sched::Task>() -> (Self, Arc<NamedTableIndex>) {
-        let registry =
-            Self::init_db(arinsal_sched::erts_schedule_thr_prgr_later_cleanup_op_current::<T>);
-        let index = Arc::clone(&registry.named_tables);
-        (registry, index)
-    }
-
-    fn init_db(schedule_name_cleanup: raw::ScheduleCleanup) -> Self {
-        Self {
-            all_first: None,
-            table_count: 0,
-            named_tables: Arc::new(NamedTableIndex::new()),
-            schedule_name_cleanup,
-        }
-    }
-
-    /// Return the number of live tables in this registry.
-    pub fn table_count(&self) -> usize {
-        self.table_count
-    }
-
-    /// Return the sum of OTP table/segment/lock header words across all live tables.
-    pub fn total_structure_memory_words(&self, schedulers: usize) -> usize {
-        self.all()
-            .into_iter()
-            .map(|tid| {
-                tid.0
-                    .read()
-                    .structure_memory_words_for_schedulers(schedulers)
-            })
-            .sum()
-    }
-
-    /// Count external pid, port, and reference terms retained by all table objects.
-    pub fn external_identity_counts(&self) -> HashMap<(Atom, u32), usize> {
-        let mut counts = HashMap::new();
-        for tid in self.all() {
-            let table = tid.0.write();
-            let mut heap = VecHeap::new();
-            if let Ok(objects) = table.tab2list(&mut heap) {
-                for object in objects {
-                    count_external_identities(object, &mut counts);
-                }
-            }
-        }
-        counts
-    }
-
-    /// Create a table and reserve its name if requested.
-    pub fn create(&mut self, options: TableOptions) -> Result<Tid, EtsError> {
-        self.create_inner(options, None, |_, _, _, _| Ok(()))
+impl Db {
+    /// Start the emulator's registry; `meta_name_tab` must already be set up by [`init_db`].
+    pub const fn new() -> Self {
+        Self
     }
 
     /// Create a table with scheduler reference numbers and link it into its owner's list before
@@ -6195,21 +5224,27 @@ impl Registry {
     // (erts_create_magic_binary_x), OTP-29.1.1.
     pub fn create_with_magic_ref_numbers(
         &mut self,
+        tables: &SchedulerTables,
+        cursor: &mut EtsAllCursor,
         options: TableOptions,
         refn: [u32; 3],
-        mut owner_tables: impl FnMut(&mut Registry, &Tid, &TableLock, bool) -> Result<(), EtsError>,
+        mut owner_tables: impl FnMut(&TableLock, bool) -> Result<(), EtsError>,
     ) -> Result<Tid, EtsError> {
-        self.create_inner(options, Some(refn), &mut owner_tables)
+        self.create_inner(tables, cursor, options, Some(refn), |_, table, save| {
+            owner_tables(table, save)
+        })
     }
 
     fn create_inner<F>(
-        &mut self,
+        &self,
+        tables: &SchedulerTables,
+        cursor: &mut EtsAllCursor,
         mut options: TableOptions,
         refn: Option<[u32; 3]>,
         mut owner_tables: F,
     ) -> Result<Tid, EtsError>
     where
-        F: FnMut(&mut Registry, &Tid, &TableLock, bool) -> Result<(), EtsError>,
+        F: FnMut(&Tid, &TableLock, bool) -> Result<(), EtsError>,
     {
         options.normalize_erts_lock_flags()?;
         let (shared, table_lock) = SharedTable::new(
@@ -6217,23 +5252,19 @@ impl Registry {
             options.read_concurrency || options.write_concurrency != WriteConcurrency::Disabled,
             refn,
         )?;
-        self.save_sched_table(&table_lock);
+        tables.save_sched_table(&table_lock);
         let tid = Tid(shared.clone());
-        if let Err(error) = owner_tables(self, &tid, &table_lock, true) {
-            let _ = self.remove_sched_table(&tid);
+        if let Err(error) = owner_tables(&tid, &table_lock, true) {
             // Creation rollback never publishes the table to BIF callers.
             shared.clear_table_pointer();
+            tables.remove_sched_table(&table_lock, cursor);
             return Err(error);
         }
-        if options.named_table
-            && !self
-                .named_tables
-                .insert(options.name, &table_lock, self.schedule_name_cleanup)
-        {
+        if options.named_table && !raw::insert_named_tab(options.name, &table_lock) {
             // Creation rollback never publishes the table to BIF callers.
             shared.clear_table_pointer();
-            self.remove_sched_table_for_table(&tid, &table_lock)?;
-            owner_tables(self, &tid, &table_lock, false)?;
+            tables.remove_sched_table(&table_lock, cursor);
+            owner_tables(&tid, &table_lock, false)?;
             return Err(EtsError::NameTaken);
         }
         Ok(tid)
@@ -6307,94 +5338,6 @@ impl Registry {
         })
     }
 
-    /// Append a table to the scheduler's circular `u.ets_tables.clist`.
-    // Port of erts/emulator/beam/erl_db.c (`save_sched_table`), OTP-29.1.1.
-    fn save_sched_table(&mut self, table: &Arc<TableLock>) {
-        let Some(first_magic) = self.all_first.map(raw::TableBtid::retain) else {
-            table.all.set_prev(Some(table));
-            table.all.set_next(Some(table));
-            self.all_first = Some(raw::TableBtid::new(&table.btid));
-            self.table_count += 1;
-            return;
-        };
-
-        let first = Tid::from_magic(first_magic);
-        let first_table = first
-            .0
-            .table_ref()
-            .expect("a table in the scheduler list has its allocation");
-        let first_arc = first_table
-            .all
-            .prev()
-            .and_then(|prev| prev.all.next())
-            .expect("a table in the scheduler list has an owning edge");
-        debug_assert!(std::ptr::eq(first_arc.as_ref(), first_table));
-        let last = first_table
-            .all
-            .prev()
-            .expect("a table in the ETS list has a previous table");
-        last.all.set_next(Some(table));
-        first_table.all.set_prev(Some(table));
-        table.all.set_prev(Some(&last));
-        table.all.set_next(Some(&first_arc));
-        debug_assert!(first.0.is_live());
-        self.table_count += 1;
-    }
-
-    /// Remove a table from the scheduler's circular `u.ets_tables.clist`.
-    // Port of erts/emulator/beam/erl_db.c (`remove_sched_table`), OTP-29.1.1.
-    fn remove_sched_table(&mut self, tid: &Tid) -> Result<(), EtsError> {
-        let table = tid.0.table_ref().ok_or(EtsError::NoTable)?;
-        self.remove_sched_table_for_table(tid, table)
-    }
-
-    fn remove_sched_table_for_table(
-        &mut self,
-        tid: &Tid,
-        table: &TableLock,
-    ) -> Result<(), EtsError> {
-        let prev = table.all.prev().ok_or(EtsError::NoTable)?;
-        let next = table.all.next().ok_or(EtsError::NoTable)?;
-        if std::ptr::eq(prev.as_ref(), table) && std::ptr::eq(next.as_ref(), table) {
-            self.all_first = None;
-        } else {
-            prev.all.set_next(Some(&next));
-            next.all.set_prev(Some(&prev));
-            if self.all_first.is_some_and(|first| first.is(&tid.0.0)) {
-                self.all_first = Some(raw::TableBtid::new(&next.btid));
-            }
-        }
-        table.all.clear();
-        self.table_count -= 1;
-        Ok(())
-    }
-
-    /// Enumerate live table identities.
-    pub fn all(&self) -> Vec<Tid> {
-        let Some(first_magic) = self.all_first.map(raw::TableBtid::retain) else {
-            return Vec::new();
-        };
-        let first = Tid::from_magic(first_magic);
-        let mut current = first.clone();
-        let mut tables = Vec::with_capacity(self.table_count);
-        loop {
-            tables.push(current.clone());
-            let Some(next) = current.0.table_ref().and_then(|table| table.all.next()) else {
-                break;
-            };
-            current = Tid::from_table_lock(next);
-            if current == first {
-                break;
-            }
-        }
-        tables
-    }
-
-    /// Remove a table from the registry.
-    pub fn delete(&mut self, tid: &Tid) -> Result<(), EtsError> {
-        self.detach(tid).map(|_| ())
-    }
-
     /// Remove a table from the registry and return its storage, to be released incrementally,
     /// with the number of fixations it dropped.
     ///
@@ -6404,36 +5347,42 @@ impl Registry {
     pub fn detach(
         &mut self,
         tid: &Tid,
+        delete_sched_table: impl FnOnce(&DeletingTable),
     ) -> Result<(Garbage, usize, Vec<raw::DetachedFixation>, DeletingTable), EtsError> {
-        let shared = tid.0.clone();
-        let table_lock = shared.table_ref().ok_or(EtsError::NoTable)?;
+        let table_lock = tid.0.table_ref().ok_or(EtsError::NoTable)?;
         let mut table = table_lock.write();
         if table.is_detached() {
             return Err(EtsError::NoTable);
         }
-        let prev = table_lock.all.prev().ok_or(EtsError::NoTable)?;
-        let table_ref = prev.all.next().ok_or(EtsError::NoTable)?;
-        debug_assert!(std::ptr::eq(table_ref.as_ref(), table_lock));
+        table.mark_deleted();
+        Ok(self.detach_locked(table_lock, table, delete_sched_table))
+    }
+
+    /// Clear a table's identity and detach its storage while the deleting process holds LCK_WRITE.
+    // Port of erts/emulator/beam/erl_db.c (ets_delete_1, tid_clear), OTP-29.1.1.
+    pub fn detach_locked(
+        &mut self,
+        table_lock: &TableLock,
+        mut table: TableWriteGuard<'_, Table>,
+        delete_sched_table: impl FnOnce(&DeletingTable),
+    ) -> (Garbage, usize, Vec<raw::DetachedFixation>, DeletingTable) {
+        let tid = table_lock.tid();
         let deleting = DeletingTable {
-            tid: tid.clone(),
-            table: table_ref,
+            tid,
+            table: raw::retain_table(table_lock),
         };
         if table.options.named_table {
-            assert!(
-                self.named_tables
-                    .remove(table.options.name, self.schedule_name_cleanup)
-            );
+            assert!(raw::remove_named_tab(table_lock.name()));
         }
         table._heir_data = None;
         table.options.heir = None;
         let fixations = table.detach_fixations();
         let fixation_nodes = fixations.len();
-        table.delete = true;
-        shared.clear_table_pointer();
-        self.remove_sched_table_for_table(deleting.tid(), &deleting.table)?;
+        deleting.tid.0.clear_table_pointer();
+        delete_sched_table(&deleting);
         let garbage = table.take_garbage(true);
         drop(table);
-        Ok((garbage, fixation_nodes, fixations, deleting))
+        (garbage, fixation_nodes, fixations, deleting)
     }
 
     /// The tables of one owner's list, oldest first, from the head its
@@ -6467,12 +5416,7 @@ impl Registry {
         first: &mut Option<OwnedTable>,
         table: &TableLock,
     ) -> Result<(), EtsError> {
-        let table_arc = table
-            .all
-            .prev()
-            .and_then(|prev| prev.all.next())
-            .ok_or(EtsError::NoTable)?;
-        debug_assert!(std::ptr::eq(table_arc.as_ref(), table));
+        let table_arc = raw::retain_table(table);
         if let Some(head) = first.as_ref() {
             let head_table = head.0.as_ref();
             let tail_table = head_table.owned.prev().ok_or(EtsError::NoTable)?;
@@ -6543,7 +5487,7 @@ impl Registry {
     pub fn rename(&mut self, tid: &Tid, name: Atom) -> Result<(), EtsError> {
         let shared = self.shared(tid)?.clone();
         let table_lock = shared.table_ref().ok_or(EtsError::NoTable)?;
-        let mut table = table_lock.write();
+        let table = table_lock.write();
         if table.is_detached() {
             return Err(EtsError::NoTable);
         }
@@ -6551,16 +5495,13 @@ impl Registry {
         if named {
             // Port of erts/emulator/beam/erl_db.c (insert_named_tab), OTP-29.1.1:
             // any registered name fails, including the table's own.
-            let old = table.options.name;
-            if !self
-                .named_tables
-                .insert(name, table_lock, self.schedule_name_cleanup)
-            {
+            let old = table_lock.name();
+            if !raw::insert_named_tab(name, table_lock) {
                 return Err(EtsError::NameTaken);
             }
-            assert!(self.named_tables.remove(old, self.schedule_name_cleanup));
+            assert!(raw::remove_named_tab(old));
         }
-        table.options.name = name;
+        table_lock.name.store(name.0, AtomicOrdering::Relaxed);
         Ok(())
     }
 
@@ -6581,30 +5522,70 @@ impl Registry {
     }
 }
 
-impl Drop for Registry {
-    fn drop(&mut self) {
-        // Keep each allocation alive while the Arc-backed rings are being dismantled. In erts,
-        // the independent DbTable refcount keeps successors alive while their non-owning links
-        // are removed (`table_dec_refc`, `free_dbtable`).
-        let tables = self
-            .all()
-            .into_iter()
-            .filter_map(|tid| {
-                let table = tid.0.table_ref()?;
-                let retained = table.all.prev()?.all.next()?;
-                Some((tid, retained))
-            })
-            .collect::<Vec<_>>();
-        for (tid, _) in &tables {
-            // Registry teardown runs after BIF callers have stopped using these tables.
-            tid.0.clear_table_pointer();
+impl Registry {
+    /// Create a thread-local scheduler table list. Concurrent table access must take place
+    /// on threads registered with the runtime's thread progress.
+    pub fn new() -> Self {
+        Self {
+            db: {
+                raw::init_db();
+                Db
+            },
+            tables: SchedulerTables::default(),
         }
-        for (_, table) in &tables {
-            table.all.clear();
-            table.owned.clear();
-        }
-        self.all_first = None;
-        self.table_count = 0;
+    }
+
+    /// Create a table and reserve its name if requested.
+    pub fn create(&mut self, options: TableOptions) -> Result<Tid, EtsError> {
+        self.db.create_inner(
+            &self.tables,
+            &mut EtsAllCursor::default(),
+            options,
+            None,
+            |_, _, _| Ok(()),
+        )
+    }
+
+    /// Unlink the table from the local scheduler and begin releasing its storage.
+    pub fn detach(
+        &mut self,
+        tid: &Tid,
+    ) -> Result<(Garbage, usize, Vec<raw::DetachedFixation>, DeletingTable), EtsError> {
+        let tables = &self.tables;
+        self.db.detach(tid, |deleting| {
+            tables.remove_sched_table(&deleting.table, &mut EtsAllCursor::default());
+        })
+    }
+
+    /// Remove a table from standalone ETS.
+    pub fn delete(&mut self, tid: &Tid) -> Result<(), EtsError> {
+        self.detach(tid).map(|_| ())
+    }
+
+    /// The table count on the local scheduler.
+    pub fn table_count(&self) -> usize {
+        self.tables.table_count()
+    }
+
+    /// Enumerate live table identities on the local scheduler.
+    pub fn all(&self) -> Vec<Tid> {
+        let mut tables = Vec::with_capacity(self.table_count());
+        self.tables.foreach_table(|table| tables.push(table.tid()));
+        tables
+    }
+}
+
+impl std::ops::Deref for Registry {
+    type Target = Db;
+
+    fn deref(&self) -> &Self::Target {
+        &self.db
+    }
+}
+
+impl std::ops::DerefMut for Registry {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.db
     }
 }
 
@@ -6683,50 +5664,72 @@ mod registry_tests {
 
     #[test]
     fn named_table_is_published_after_owner_link_callback() {
+        let _registration = arinsal_difftest::register_ets_test_thread();
         let name = global_atoms().intern("registry_named_publish").unwrap();
         let mut options = options();
         options.named_table = true;
         options.name = name;
-        let mut registry = Registry::new();
+        let registry = Registry::new();
         let tid = registry
-            .create_inner(options, None, |registry, tid, _table_lock, save_owner| {
-                assert!(save_owner);
-                assert!(registry.all().iter().any(|table| table == tid));
-                assert!(registry.whereis(name).is_none());
-                Ok(())
-            })
+            .db
+            .create_inner(
+                &registry.tables,
+                &mut EtsAllCursor::default(),
+                options,
+                None,
+                |tid, _table_lock, save_owner| {
+                    assert!(save_owner);
+                    assert!(registry.all().iter().any(|table| table == tid));
+                    assert!(registry.whereis(name).is_none());
+                    Ok(())
+                },
+            )
             .unwrap();
         assert!(registry.whereis(name).is_some_and(|found| found == tid));
     }
 
     #[test]
     fn duplicate_named_table_cleanup_unlinks_by_table_after_tid_clear() {
+        let _registration = arinsal_difftest::register_ets_test_thread();
         let name = global_atoms().intern("registry_duplicate_cleanup").unwrap();
         let owner = Term::small(7).unwrap();
         let mut options = options();
         options.owner = owner;
         options.named_table = true;
         options.name = name;
-        let mut registry = Registry::new();
+        let registry = Registry::new();
         let mut head = None;
         let first = registry
-            .create_inner(options, None, |_, _, table, save| {
-                if save {
-                    Registry::save_owned_table(&mut head, table)
-                } else {
-                    Registry::delete_owned_table(&mut head, table)
-                }
-            })
+            .db
+            .create_inner(
+                &registry.tables,
+                &mut EtsAllCursor::default(),
+                options,
+                None,
+                |_, table, save| {
+                    if save {
+                        Db::save_owned_table(&mut head, table)
+                    } else {
+                        Db::delete_owned_table(&mut head, table)
+                    }
+                },
+            )
             .unwrap();
 
         assert!(matches!(
-            registry.create_inner(options, None, |_, _, table, save| {
-                if save {
-                    Registry::save_owned_table(&mut head, table)
-                } else {
-                    Registry::delete_owned_table(&mut head, table)
+            registry.db.create_inner(
+                &registry.tables,
+                &mut EtsAllCursor::default(),
+                options,
+                None,
+                |_, table, save| {
+                    if save {
+                        Db::save_owned_table(&mut head, table)
+                    } else {
+                        Db::delete_owned_table(&mut head, table)
+                    }
                 }
-            }),
+            ),
             Err(EtsError::NameTaken)
         ));
         assert_eq!(head.as_ref().map(OwnedTable::tid), Some(first.clone()));
@@ -6742,14 +5745,14 @@ mod registry_tests {
             .create(TableOptions { owner, ..options() })
             .unwrap();
         first
-            .with_table_lock(|table| Registry::save_owned_table(&mut head, table))
+            .with_table_lock(|table| Db::save_owned_table(&mut head, table))
             .unwrap()
             .unwrap();
         let second = registry
             .create(TableOptions { owner, ..options() })
             .unwrap();
         second
-            .with_table_lock(|table| Registry::save_owned_table(&mut head, table))
+            .with_table_lock(|table| Db::save_owned_table(&mut head, table))
             .unwrap()
             .unwrap();
 
@@ -6760,7 +5763,7 @@ mod registry_tests {
         );
 
         first
-            .with_table_lock(|table| Registry::delete_owned_table(&mut head, table))
+            .with_table_lock(|table| Db::delete_owned_table(&mut head, table))
             .unwrap()
             .unwrap();
         registry.detach(&first).unwrap();
@@ -6770,7 +5773,7 @@ mod registry_tests {
             std::slice::from_ref(&second)
         );
         second
-            .with_table_lock(|table| Registry::delete_owned_table(&mut head, table))
+            .with_table_lock(|table| Db::delete_owned_table(&mut head, table))
             .unwrap()
             .unwrap();
         assert!(head.is_none());
@@ -6784,7 +5787,7 @@ mod registry_tests {
         let tid = registry
             .create(TableOptions { owner, ..options() })
             .unwrap();
-        tid.with_table_lock(|table| Registry::save_owned_table(&mut head, table))
+        tid.with_table_lock(|table| Db::save_owned_table(&mut head, table))
             .unwrap()
             .unwrap();
         let table_address = tid.address();
@@ -6798,12 +5801,13 @@ mod registry_tests {
         let mut reds = isize::MAX;
         assert!(garbage.step(&mut reds));
 
-        Registry::delete_deleting_table(&mut head, &deleting).unwrap();
+        Db::delete_deleting_table(&mut head, &deleting).unwrap();
         assert!(head.is_none());
     }
 
     #[test]
     fn named_bucket_collisions_survive_rename_and_delete() {
+        let _registration = arinsal_difftest::register_ets_test_thread();
         use raw::META_NAME_TAB_BUCKET_COUNT;
 
         let mut registry = Registry::new();

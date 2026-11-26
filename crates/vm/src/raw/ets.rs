@@ -1,18 +1,160 @@
 //! Raw ETS table pointers.
 // Port of erts/emulator/beam/erl_db.c, OTP-29.1.1.
 
-/// Resolve an atom on a normal scheduler through its thread-progress-protected name bucket.
+use crate::Process;
+use arinsal_sched::ProcRef;
+use std::cell::Cell;
+use std::sync::Arc;
+
+/// `ErtsEtsAllReq` retains one process reference for each scheduler's reply.
+pub(crate) struct EtsAllRequest {
+    pub(crate) refn: [u32; 3],
+    links: Box<[EtsAllRequestLink]>,
+}
+
+struct EtsAllRequestLink {
+    next: Cell<*const EtsAllRequest>,
+    prev: Cell<*const EtsAllRequest>,
+    recipient: Cell<Option<ProcRef<Process>>>,
+}
+
+// SAFETY: the slot belongs to one scheduler. It alone reads and writes the links and takes
+// its recipient reference. Once all schedulers are suspended, teardown owns all slots.
+unsafe impl Sync for EtsAllRequestLink {}
+
+// SAFETY: the raw links name requests retained by the owning scheduler's ring. Moving a
+// reference to the request between schedulers does not move the allocation or its links.
+unsafe impl Send for EtsAllRequestLink {}
+
+impl EtsAllRequest {
+    // Port of erts/emulator/beam/erl_db.c (ets_internal_request_all_0), OTP-29.1.1.
+    pub(crate) fn new(recipient: ProcRef<Process>, refn: [u32; 3], schedulers: usize) -> Arc<Self> {
+        let mut links = Vec::with_capacity(schedulers);
+        for _ in 1..schedulers {
+            links.push(EtsAllRequestLink::new(recipient.clone()));
+        }
+        links.push(EtsAllRequestLink::new(recipient));
+        Arc::new(Self {
+            refn,
+            links: links.into_boxed_slice(),
+        })
+    }
+
+    pub(crate) fn take_recipient(&self, ix: usize) -> ProcRef<Process> {
+        self.links[ix]
+            .recipient
+            .take()
+            .expect("one reply per scheduler")
+    }
+}
+
+impl EtsAllRequestLink {
+    fn new(recipient: ProcRef<Process>) -> Self {
+        Self {
+            next: Cell::new(std::ptr::null()),
+            prev: Cell::new(std::ptr::null()),
+            recipient: Cell::new(Some(recipient)),
+        }
+    }
+}
+
+/// Circular `ErtsEtsAllYieldData.queue`, using the current scheduler's links in each request.
+pub(crate) struct EtsAllRequests(*const EtsAllRequest);
+
+impl Default for EtsAllRequests {
+    fn default() -> Self {
+        Self(std::ptr::null())
+    }
+}
+
+impl EtsAllRequests {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_null()
+    }
+
+    // Port of erts/emulator/beam/erl_db.c (handle_ets_all_request), OTP-29.1.1.
+    pub(crate) fn push(&mut self, ix: usize, request: Arc<EtsAllRequest>) {
+        let ptr = Arc::into_raw(request);
+        // SAFETY: the queue owns the Arc just converted to a raw pointer and owns each
+        // preexisting request in the ring. Only scheduler ix accesses these links.
+        unsafe {
+            let request = &*ptr;
+            let link = &request.links[ix];
+            if self.is_empty() {
+                link.next.set(ptr);
+                link.prev.set(ptr);
+                self.0 = ptr;
+            } else {
+                let first = &self
+                    .0
+                    .as_ref()
+                    .expect("nonempty ETS all request queue")
+                    .links[ix];
+                let last = first.prev.get();
+                link.next.set(self.0);
+                link.prev.set(last);
+                first.prev.set(ptr);
+                (&*last).links[ix].next.set(ptr);
+            }
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_db.c (erts_handle_yielded_ets_all_request), OTP-29.1.1.
+    pub(crate) fn pop(&mut self, ix: usize) -> Option<Arc<EtsAllRequest>> {
+        if self.is_empty() {
+            return None;
+        }
+        let ptr = self.0;
+        // SAFETY: all pointers name Arcs owned by this scheduler's ring. Unlinking the
+        // head transfers precisely its ring reference to the returned Arc.
+        unsafe {
+            let link = &(&*ptr).links[ix];
+            let next = link.next.get();
+            if next == ptr {
+                self.0 = std::ptr::null();
+            } else {
+                let prev = link.prev.get();
+                (&*next).links[ix].prev.set(prev);
+                (&*prev).links[ix].next.set(next);
+                self.0 = next;
+            }
+            Some(Arc::from_raw(ptr))
+        }
+    }
+}
+
+/// The `DbTable *` that `db_get_table_aux` resolved on this normal scheduler.
+///
+/// Built only by [`tid2tab`] and [`name_tab_lookup`]; not `Send`, so it is used on the scheduler
+/// that resolved it, before that scheduler can report thread progress.
+pub(crate) struct DbTablePtr(std::ptr::NonNull<arinsal_ets::TableLock>);
+
+impl DbTablePtr {
+    /// Run the BIF body on the resolved table.
+    #[inline(always)]
+    pub(crate) fn with<R>(self, body: impl FnOnce(&arinsal_ets::TableLock) -> R) -> R {
+        // SAFETY: the pointer was read from a tid or name bucket on this normal scheduler during
+        // the current BIF. Unlinked tables are freed only by a later-op after thread progress,
+        // which this scheduler does not report before the BIF returns.
+        body(unsafe { self.0.as_ref() })
+    }
+}
+
+/// Resolve a tid term (`tid2tab`).
+// Port of erts/emulator/beam/erl_db.c (tid2tab, btid2tab), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn tid2tab(term: arinsal_term::Term) -> Result<DbTablePtr, arinsal_ets::EtsError> {
+    arinsal_ets::Tid::term_table(term).map(DbTablePtr)
+}
+
+/// Resolve an atom through its thread-progress-protected name bucket.
 // Port of erts/emulator/beam/erl_db.c (meta_name_tab_bucket, db_get_table_aux), OTP-29.1.1.
-#[inline]
-pub(crate) fn with_named_table<R>(
-    index: &arinsal_ets::NamedTableIndex,
-    name: arinsal_term::Atom,
-    use_table: impl FnOnce(&arinsal_ets::TableLock) -> R,
-) -> Option<R> {
+#[inline(always)]
+pub(crate) fn name_tab_lookup(name: arinsal_term::Atom) -> Option<DbTablePtr> {
     debug_assert_ne!(arinsal_sched::erts_get_scheduler_id(), 0);
-    // SAFETY: ETS BIFs run on this runtime's normal scheduler. Their table operation
-    // finishes before the scheduler can report progress and free an unlinked allocation.
-    unsafe { index.with_table(name, use_table) }
+    // SAFETY: ETS BIFs run on a normal scheduler. The bucket vector and the table it names are
+    // freed only after this scheduler passes thread progress, after the BIF.
+    unsafe { arinsal_ets::raw::meta_name_tab_lookup(name) }.map(DbTablePtr)
 }
 
 /// Retain the table pointer stored in `ERTS_PSD_ETS_OWNED_TABLES` as the list's direct identity.

@@ -1,4 +1,5 @@
 //! Closure allocation, lambda entry trampolines, and fun calls.
+//! Port of erts/emulator/beam/jit/arm/instr_fun.cpp, OTP-29.1.1.
 
 use arinsal_a64::enc::{Cond, Gpr};
 
@@ -63,12 +64,12 @@ impl BeamModuleAssembler {
         Ok(())
     }
 
-    /// Allocates a closure whose entry is a trampoline label in this module.
-    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:211-251, OTP-29.1.1.
-    pub fn emit_i_make_fun3_label(
+    /// Allocates a local fun with an `ArgLambda` slot resolved by the loader.
+    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:211, OTP-29.1.1.
+    pub fn emit_i_make_fun3(
         &mut self,
         dst: ArgVal,
-        entry_label: u32,
+        lambda: u32,
         arity: u8,
         env: &[ArgVal],
     ) -> Result<(), ModuleError> {
@@ -79,64 +80,13 @@ impl BeamModuleAssembler {
         }
         let (destination, spill) = self.fun_destination(dst)?;
         let header = FUN_SUBTAG | (u64::from(arity) << 8) | ((env.len() as u64) << 16);
-        let entry = self.lambda_label(entry_label);
         self.code.emit(|e| {
             e.mov_const(Gpr::x(9), header)?;
             e.str_uoff(Gpr::x(9), Gpr::x(23), 0)
         })?;
-        self.code.adr(Gpr::x(9), entry)?;
+        let relocation = self.code.ldr_literal_reloc(Gpr::x(9))?;
+        self.lambdas.entry(lambda).or_default().push(relocation);
         self.code.emit(|e| e.str_uoff(Gpr::x(9), Gpr::x(23), 8))?;
-        for (index, source) in env.iter().copied().enumerate() {
-            let value = self.source_reg(source)?;
-            self.code
-                .emit(|e| e.str_uoff(value, Gpr::x(23), 16 + index as u32 * 8))?;
-        }
-        self.code.emit(|e| {
-            e.add_imm(destination, Gpr::x(23), 2, false)?;
-            e.add_imm(
-                Gpr::x(23),
-                Gpr::x(23),
-                ((2 + env.len() as u32) * 8) as u16,
-                false,
-            )
-        })?;
-        self.finish_fun_destination(dst, spill)
-    }
-
-    /// Allocates an OTP local fun using its permanent module lambda entry.
-    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:211-251, OTP-29.1.1.
-    pub fn emit_i_make_fun3_entry(
-        &mut self,
-        dst: ArgVal,
-        entry: usize,
-        arity: u8,
-        env: &[ArgVal],
-    ) -> Result<(), ModuleError> {
-        self.emit_i_make_fun3(dst, entry, arity, env)
-    }
-
-    /// Allocates an OTP two-word fun header and copies its environment terms.
-    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:211-251, OTP-29.1.1
-    pub fn emit_i_make_fun3(
-        &mut self,
-        dst: ArgVal,
-        entry: usize,
-        arity: u8,
-        env: &[ArgVal],
-    ) -> Result<(), ModuleError> {
-        if env.len() > u8::MAX as usize || arity as usize + env.len() >= 64 {
-            return Err(ModuleError::InvalidOperand(
-                "invalid fun arity or environment size",
-            ));
-        }
-        let (destination, spill) = self.fun_destination(dst)?;
-        let header = FUN_SUBTAG | (u64::from(arity) << 8) | ((env.len() as u64) << 16);
-        self.code.emit(|e| {
-            e.mov_const(Gpr::x(9), header)?;
-            e.str_uoff(Gpr::x(9), Gpr::x(23), 0)?;
-            e.mov_const(Gpr::x(9), entry as u64)?;
-            e.str_uoff(Gpr::x(9), Gpr::x(23), 8)
-        })?;
         for (index, source) in env.iter().copied().enumerate() {
             let value = self.source_reg(source)?;
             let offset = 16 + index as u32 * 8;

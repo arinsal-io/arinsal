@@ -345,12 +345,13 @@ impl BeamGlobalAssembler {
         let (words, table) = std::mem::take(&mut self.code)
             .finish_with_labels()
             .map_err(fail)?;
-        let bytes = words
+        let mut bytes = words
             .iter()
             .flat_map(|word| word.to_le_bytes())
             .collect::<Vec<_>>();
         let mut memory = CodeMemory::new(bytes.len().max(4))?;
         let offset = memory.alloc(bytes.len().max(4))?;
+        table.relocate(&mut bytes, memory.ptr_at(offset) as usize);
         memory.write_bytes(offset, &bytes)?;
         self.ptrs = self
             .labels

@@ -109,7 +109,7 @@ pub fn erl_start(
     // (init_break_handler): the signal dispatcher and dispositions exist before init runs.
     crate::sys_signals::install_boot_signals(runtime)?;
 
-    load_preloaded(&mut vm, &erts_ebin)?;
+    load_preloaded(&vm, &erts_ebin)?;
 
     let mut input_heap = VecHeap::new();
     let boot_list =
@@ -139,7 +139,7 @@ pub fn erl_start(
 // Port of erts/emulator/beam/erl_init.c:508 (load_preloaded) and erl_start's
 // `erts_end_staging_code_ix(); erts_commit_staging_code_ix();`, OTP-29.1.1: modules load in
 // the generated preload.c order, each name interned first.
-fn load_preloaded(vm: &mut Vm, erts_ebin: &Path) -> Result<(), VmError> {
+fn load_preloaded(vm: &Vm, erts_ebin: &Path) -> Result<(), VmError> {
     let staging = crate::code_ix::global().start_staging();
     for module in PRELOADED {
         let path = erts_ebin.join(format!("{module}.beam"));
@@ -150,7 +150,14 @@ fn load_preloaded(vm: &mut Vm, erts_ebin: &Path) -> Result<(), VmError> {
             .intern(module)
             .map_err(|error| VmError::Load(format!("cannot intern {module}: {error:?}")))?;
         let bytes = std::fs::read(&path).map_err(|e| VmError::Load(e.to_string()))?;
-        vm.load_bytes(&preload_strip(&bytes))?;
+        let bytes = preload_strip(&bytes);
+        // Port of erts/emulator/beam/beam_load.c:103-122 (erts_preload_module), OTP-29.1.1.
+        let beam = arinsal_beam::read(&bytes).map_err(|error| VmError::Load(error.to_string()))?;
+        let prepared = vm
+            .prepare_loading(beam, &bytes)
+            .map_err(crate::load::PrepareLoadingError::into_vm_error)?;
+        let on_load = prepared.has_on_load();
+        Vm::finish_loading(&staging, prepared, on_load);
     }
     staging
         .end()

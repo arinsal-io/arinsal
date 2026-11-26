@@ -41,51 +41,31 @@ pub enum ScanPosition {
     After(SavedKey),
 }
 
-/// The keys a traversal of an ordered table visits.
-// Port of `struct mp_info` and analyze_pattern in erts/emulator/beam/erl_db_tree.c,
-// OTP-29.1.1.
-pub struct TreeScanPlan {
-    keys: TreeKeys,
-    bound_key: Option<Term>,
-}
-
-impl TreeScanPlan {
-    /// Whether no clause head can match any object.
-    pub fn impossible(&self) -> bool {
-        matches!(self.keys, TreeKeys::Impossible)
-    }
-
-    /// Whether every clause names the same fully bound key, so one lookup finds the only
-    /// candidate and the call never traps.
-    pub fn key_bound(&self) -> bool {
-        matches!(self.keys, TreeKeys::Bound)
-    }
-
-    /// Whether a resumed traversal that stopped on the budget at `key` is done anyway because
-    /// `key` lies beyond the range the clause heads name.
-    // Port of erts/emulator/beam/erl_db_tree.c, db_select_continue_tree_common and
-    // db_select_count_continue_tree_common, OTP-29.1.1.
-    pub fn past_end(&self, backwards: bool, key: Term) -> bool {
-        self.end_condition(backwards).is_some_and(|end| {
-            let order = cmp_partly_bound(end, key);
-            (backwards && order > 0) || (!backwards && order < 0)
-        })
-    }
-
-    /// The key a chunked traversal in the given direction stops beyond, as its continuation
-    /// carries it.
-    pub fn end_condition_term(&self, backwards: bool) -> Option<Term> {
-        self.end_condition(backwards)
-    }
-
+impl TreeKeys {
     /// Where a traversal in the given direction stops. A traversal that starts at the high
     /// end stops below `least`, one that starts at the low end stops above `most`.
-    fn end_condition(&self, backwards: bool) -> Option<Term> {
-        match self.keys {
-            TreeKeys::Partial { least, most } => Some(if backwards { least } else { most }),
-            _ => None,
+    fn end_condition(&self, backwards: bool) -> Term {
+        match *self {
+            TreeKeys::Partial { least, most } => {
+                if backwards {
+                    least
+                } else {
+                    most
+                }
+            }
+            _ => Term::NIL,
         }
     }
+}
+
+/// Test a continuation's end condition against the last key visited.
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_continue_tree_common), OTP-29.1.1.
+pub fn past_end_condition(end: Term, backwards: bool, key: Term) -> bool {
+    if end == Term::NIL {
+        return false;
+    }
+    let order = cmp_partly_bound(end, key);
+    (backwards && order > 0) || (!backwards && order < 0)
 }
 
 /// Where one traversal cycle ended.
@@ -95,20 +75,10 @@ pub struct TreeScanEnd {
     /// The key the next cycle resumes after, when the cycle stopped before the table or the
     /// range ended.
     pub resume_key: Option<SavedKey>,
-}
-
-impl TreeScanEnd {
-    /// A resumed cycle that stopped on the budget beyond the key range ends the call.
-    fn finish_resumed(&mut self, plan: &TreeScanPlan, backwards: bool, resumed: bool) {
-        if resumed
-            && self
-                .resume_key
-                .as_ref()
-                .is_some_and(|key| plan.past_end(backwards, key.term()))
-        {
-            self.resume_key = None;
-        }
-    }
+    /// The match pattern's end condition on the initial traversal.
+    pub end_condition: Term,
+    /// A single bound key used the one-record path.
+    pub key_bound: bool,
 }
 
 /// One write cycle of the ordered `match_traverse` walk.
@@ -121,6 +91,8 @@ pub struct TreeModifyEnd {
     pub resume_key: Option<SavedKey>,
     /// Objects whose match result changed the table.
     pub changed: usize,
+    /// The one-record bound-key path returns without charging reductions.
+    pub key_bound: bool,
 }
 
 impl Table {
@@ -129,146 +101,98 @@ impl Table {
         matches!(self.storage, Storage::Ordered(_) | Storage::CATree(_))
     }
 
-    /// Classify the keys a program's clause heads name.
-    // Port of erts/emulator/beam/erl_db_tree.c, analyze_pattern, OTP-29.1.1.
-    pub fn tree_scan_plan(&self, program: &MatchProgram) -> TreeScanPlan {
-        let keys = program.tree_keys(self.options.keypos);
-        TreeScanPlan {
-            bound_key: matches!(keys, TreeKeys::Bound)
-                .then(|| program.tree_bound_key(self.options.keypos))
-                .flatten(),
-            keys,
-        }
-    }
-
     /// Run one bounded ordered-table `select_delete` or `select_replace` cycle.
     // Port of erts/emulator/beam/erl_db_tree.c (traverse_backwards,
     // traverse_update_backwards, doit_select_delete, doit_select_replace), OTP-29.1.1.
     pub fn tree_modify_cycle(
         &mut self,
-        plan: &TreeScanPlan,
         program: &MatchProgram,
         operation: SelectModify,
-        after: Option<Term>,
-    ) -> Result<TreeModifyEnd, EtsError> {
-        if operation == SelectModify::Replace && !program.keeps_key(self.options.keypos) {
+        continuation: Option<(Term, Term)>,
+    ) -> Result<(TreeModifyEnd, Term), EtsError> {
+        if continuation.is_none()
+            && operation == SelectModify::Replace
+            && !program.keeps_key(self.options.keypos)
+        {
             return Err(EtsError::BadArg);
         }
         let keypos = self.options.keypos;
         let compressed = self.options.compressed;
-        let bound_key = plan.bound_key;
+        let keys = if continuation.is_some() {
+            TreeKeys::Unbound
+        } else {
+            program.tree_keys(keypos)
+        };
+        let (after, end_condition) = match continuation {
+            Some((key, end)) => (Some(key), end),
+            None => (None, keys.end_condition(true)),
+        };
+        if matches!(keys, TreeKeys::Impossible) {
+            return Ok((
+                TreeModifyEnd {
+                    iterations_left: TREE_SELECT_ITERATIONS,
+                    resume_key: None,
+                    changed: 0,
+                    key_bound: false,
+                },
+                end_condition,
+            ));
+        }
+        let bound_key = match keys {
+            TreeKeys::Bound(key) => Some(key),
+            _ => None,
+        };
         let mut runner = program.runner();
-        let mut scratch = VecHeap::new();
+        let true_atom = Term::atom(global_true());
         let mut evaluate = |object: &StoredTerm| {
-            object.with_term_for_filter(keypos, |term, size| {
-                let result = runner.run_sized(term, &mut scratch, size)?;
-                let action = match (operation, result) {
-                    (SelectModify::Delete, Some(result))
-                        if exact_eq(result, Term::atom(global_true())) =>
-                    {
-                        catree::SelectModifyAction::Delete
-                    }
-                    (SelectModify::Replace, Some(result)) => catree::SelectModifyAction::Replace(
-                        StoredTerm::copy_for_table(result, compressed, keypos, 3)?,
-                    ),
-                    _ => catree::SelectModifyAction::Keep,
-                };
-                scratch.reset(1024);
-                Ok(action)
+            object.with_term_for_filter(keypos, |term, _| {
+                runner.run_temporary(term, |result| {
+                    Ok(match (operation, result) {
+                        (SelectModify::Delete, Some(result)) if result == true_atom => {
+                            catree::SelectModifyAction::Delete
+                        }
+                        (SelectModify::Replace, Some(result)) => {
+                            catree::SelectModifyAction::Replace(StoredTerm::copy_for_table(
+                                result, compressed, keypos, 3,
+                            )?)
+                        }
+                        _ => catree::SelectModifyAction::Keep,
+                    })
+                })
             })
         };
-        if let Storage::Ordered(root) = &mut self.storage {
-            let upper = match plan.keys {
-                TreeKeys::Partial { most, .. } => Some(most),
-                _ => None,
-            };
-            let mut end = root.traverse_modify(
+        let upper = match keys {
+            TreeKeys::Partial { most, .. } => Some(most),
+            _ => None,
+        };
+        let visit = |object: &StoredTerm| {
+            if after.is_none() && past_end_condition(end_condition, true, object.key(keypos)) {
+                return Ok(None);
+            }
+            evaluate(object).map(Some)
+        };
+        let mut end = match &mut self.storage {
+            Storage::Ordered(root) => root.traverse_modify(
                 keypos,
                 operation,
                 (bound_key, after),
                 |key| upper.is_none_or(|upper| cmp_partly_bound(upper, key) >= 0),
-                |object| {
-                    if after.is_none() && plan.past_end(true, object.key(keypos)) {
-                        return Ok(None);
-                    }
-                    evaluate(object).map(Some)
-                },
-            )?;
-            if after.is_some()
-                && end
-                    .resume_key
-                    .as_ref()
-                    .is_some_and(|key| plan.past_end(true, key.term()))
-            {
-                end.resume_key = None;
-            }
-            return Ok(end);
-        }
-        let Storage::CATree(tree) = &self.storage else {
-            return Err(EtsError::BadArg);
-        };
-        let mut current = if let Some(after) = after {
-            tree.previous_key(after)
-        } else if let Some(key) = bound_key {
-            tree.contains_key(key).then_some(key)
-        } else {
-            self.tree_first_key(plan)?
-        };
-        let mut remaining = TREE_SELECT_ITERATIONS;
-        let mut changed = 0;
-        let mut resume_key = None;
-        while let Some(key) = current {
-            if plan
-                .end_condition(true)
-                .is_some_and(|end| cmp_partly_bound(end, key) > 0)
-            {
-                break;
-            }
-            let previous = if bound_key.is_some() {
-                None
-            } else {
-                tree.previous_key(key)
-            };
-            let resume_after_visit = remaining == 1 && previous.is_some();
-            if resume_after_visit {
-                resume_key = Some(SavedKey::new(key)?);
-            }
-            let did_change = tree.select_modify_key(key, &mut evaluate)?;
-            changed += usize::from(did_change);
-            remaining -= 1;
-            if resume_after_visit {
-                break;
-            }
-            current = previous;
-        }
-        Ok(TreeModifyEnd {
-            iterations_left: remaining,
-            resume_key,
-            changed,
-        })
-    }
-
-    fn tree_first_key(&self, plan: &TreeScanPlan) -> Result<Option<Term>, EtsError> {
-        let bound = match &plan.keys {
-            TreeKeys::Partial { most, .. } => Some(*most),
-            _ => None,
-        };
-        let eligible = |key| bound.is_none_or(|bound| cmp_partly_bound(bound, key) >= 0);
-        let mut first = None;
-        let mut visit = |object: &StoredTerm| {
-            first = Some(object.key(self.options.keypos));
-            Ok(true)
-        };
-        match &self.storage {
-            Storage::Ordered(root) => {
-                Node::scan_where(root, true, &eligible, self.options.keypos, &mut visit)?;
-            }
+                visit,
+            )?,
             Storage::CATree(tree) => {
-                tree.scan_where(true, &eligible, &mut visit)?;
+                tree.traverse_modify(operation, (bound_key, after, upper), visit)?
             }
-            Storage::Hash(_) => {}
+            Storage::Hash(_) => return Err(EtsError::BadArg),
+        };
+        if after.is_some()
+            && end
+                .resume_key
+                .as_ref()
+                .is_some_and(|key| past_end_condition(end_condition, true, key.term()))
+        {
+            end.resume_key = None;
         }
-        Ok(first)
+        Ok((end, end_condition))
     }
 
     /// One traversal cycle. `visit` returns true to stop after the object it was given (a
@@ -277,20 +201,37 @@ impl Table {
     /// cycle (`after` is given) runs on through objects outside the range.
     // Port of erts/emulator/beam/erl_db_tree.c, traverse_backwards, traverse_forward,
     // doit_select, doit_select_count and doit_select_chunk, OTP-29.1.1.
-    pub(crate) fn tree_scan(
+    fn tree_scan(
         &self,
-        plan: &TreeScanPlan,
+        program: &MatchProgram,
         backwards: bool,
         after: Option<Term>,
-        mut max: isize,
-        visit: &mut dyn FnMut(&StoredTerm) -> Result<bool, EtsError>,
+        budget: isize,
+        mut visit: impl FnMut(&StoredTerm) -> Result<bool, EtsError>,
     ) -> Result<TreeScanEnd, EtsError> {
         let keypos = self.options.keypos;
-        let end = plan.end_condition(backwards).filter(|_| after.is_none());
-        let start = match (after, &plan.keys) {
-            (None, TreeKeys::Partial { least, most }) => {
-                Some(if backwards { *most } else { *least })
+        let keys = if after.is_some() {
+            TreeKeys::Unbound
+        } else {
+            program.tree_keys(keypos)
+        };
+        let end_condition = keys.end_condition(backwards);
+        let mut end = TreeScanEnd {
+            iterations_left: budget,
+            resume_key: None,
+            end_condition,
+            key_bound: matches!(keys, TreeKeys::Bound(_)),
+        };
+        match keys {
+            TreeKeys::Impossible => return Ok(end),
+            TreeKeys::Bound(key) => {
+                self.try_for_matching(key, |object| visit(object).map(|_| ()))?;
+                return Ok(end);
             }
+            _ => {}
+        }
+        let start = match keys {
+            TreeKeys::Partial { least, most } => Some(if backwards { most } else { least }),
             _ => None,
         };
         let eligible = |key: Term| -> bool {
@@ -313,20 +254,16 @@ impl Table {
                 (None, None) => true,
             }
         };
-        let mut resume_key = None;
         let mut step = |object: &StoredTerm| -> Result<bool, EtsError> {
             let key = object.key(keypos);
-            if let Some(end) = end {
-                let order = cmp_partly_bound(end, key);
-                if (backwards && order > 0) || (!backwards && order < 0) {
-                    return Ok(true);
-                }
+            if past_end_condition(end_condition, backwards, key) {
+                return Ok(true);
             }
             let full = visit(object)?;
-            max -= 1;
-            let stop = full || max <= 0;
+            end.iterations_left -= 1;
+            let stop = full || end.iterations_left == 0;
             if stop {
-                resume_key = Some(SavedKey::new(key)?);
+                end.resume_key = Some(SavedKey::new(key)?);
             }
             Ok(stop)
         };
@@ -335,108 +272,92 @@ impl Table {
                 Node::scan_with_stack(root, backwards, &eligible, keypos, &mut step)?;
             }
             Storage::CATree(tree) => {
-                tree.scan_where(backwards, &eligible, &mut step)?;
+                tree.scan_where(backwards, (after, start), &eligible, &mut step)?;
             }
             Storage::Hash(_) => return Err(EtsError::BadArg),
         }
-        Ok(TreeScanEnd {
-            iterations_left: max,
-            resume_key,
-        })
+        Ok(end)
     }
 
-    /// One `select` cycle: the results in visit order and where the cycle ended.
-    // Port of erts/emulator/beam/erl_db_tree.c, doit_select, OTP-29.1.1.
-    pub fn tree_select_cycle<H: HeapAlloc>(
+    /// Run the ordered match traversal, consing each result onto its accumulator.
+    // Port of erts/emulator/beam/erl_db_tree.c (doit_select, doit_select_chunk), OTP-29.1.1.
+    pub fn db_select_tree<H: HeapAlloc>(
         &self,
-        plan: &TreeScanPlan,
         program: &MatchProgram,
         backwards: bool,
         after: Option<Term>,
+        chunk: (usize, usize, Term),
         dst: &mut H,
-    ) -> Result<(TreeScanEnd, Vec<Term>), EtsError> {
-        let mut runner = program.runner();
-        let mut results = Vec::new();
-        let mut end = self.tree_scan(
-            plan,
+    ) -> Result<(TreeScanEnd, Term, usize), EtsError> {
+        self.db_select_tree_with_context(
+            program,
             backwards,
             after,
-            TREE_SELECT_ITERATIONS,
-            &mut |object| {
-                object.with_term_for_filter(self.options.keypos, |term, size| {
-                    if let Some(result) = runner.run_sized(term, dst, size)? {
-                        results.push(result);
-                    }
-                    Ok(false)
-                })
-            },
-        )?;
-        end.finish_resumed(plan, backwards, after.is_some());
-        Ok((end, results))
+            chunk,
+            dst,
+            &match_spec::EmptyContext,
+        )
     }
 
-    /// One chunked `select` cycle: the results in visit order, where the cycle ended and how
-    /// many results the call holds after it. The cycle stops when the chunk is full, and a
-    /// resumed one does not stop at the end of the key range.
-    // Port of erts/emulator/beam/erl_db_tree.c, doit_select_chunk, OTP-29.1.1.
-    pub fn tree_chunk_cycle<H: HeapAlloc>(
+    pub(crate) fn db_select_tree_with_context<H: HeapAlloc, C: match_spec::MatchContext>(
         &self,
-        plan: &TreeScanPlan,
         program: &MatchProgram,
         backwards: bool,
         after: Option<Term>,
-        chunk: Chunk,
+        (chunk_size, mut got, mut accum): (usize, usize, Term),
         dst: &mut H,
-    ) -> Result<(TreeScanEnd, Vec<Term>, usize), EtsError> {
-        let Chunk {
-            size: chunk,
-            held: got,
-        } = chunk;
+        context: &C,
+    ) -> Result<(TreeScanEnd, Term, usize), EtsError> {
         let mut runner = program.runner();
-        let mut results = Vec::new();
-        let mut held = got;
         let end = self.tree_scan(
-            plan,
+            program,
             backwards,
             after,
             TREE_SELECT_ITERATIONS,
-            &mut |object| {
-                object.with_term_for_filter(self.options.keypos, |term, size| {
-                    if let Some(result) = runner.run_sized(term, dst, size)? {
-                        results.push(result);
-                        held += 1;
+            |object| {
+                object.with_term_for_filter(self.options.keypos, |term, stored| {
+                    if let Some(result) =
+                        runner.run_with_context_sized(term, dst, context, stored)?
+                    {
+                        accum = TermBuilder::new(dst).cons(result, accum);
+                        if chunk_size != 0 {
+                            got += 1;
+                        }
                     }
-                    Ok(held == chunk)
+                    Ok(chunk_size != 0 && got == chunk_size)
                 })
             },
         )?;
-        Ok((end, results, held))
+        Ok((end, accum, got))
     }
 
     /// One `select_count` cycle: the objects the program selected and where the cycle ended.
     // Port of erts/emulator/beam/erl_db_tree.c, doit_select_count, OTP-29.1.1.
-    pub fn tree_count_cycle(
+    pub fn db_select_count_tree(
         &self,
-        plan: &TreeScanPlan,
         program: &MatchProgram,
         after: Option<Term>,
     ) -> Result<(TreeScanEnd, usize), EtsError> {
+        self.db_select_count_tree_budget(program, after, TREE_SELECT_ITERATIONS)
+    }
+
+    pub(crate) fn db_select_count_tree_budget(
+        &self,
+        program: &MatchProgram,
+        after: Option<Term>,
+        budget: isize,
+    ) -> Result<(TreeScanEnd, usize), EtsError> {
         let true_atom = Term::atom(global_true());
-        let mut scratch = VecHeap::new();
         let mut runner = program.runner();
         let mut count = 0;
-        let mut end = self.tree_scan(plan, true, after, TREE_SELECT_ITERATIONS, &mut |object| {
-            object.with_term_for_filter(self.options.keypos, |term, size| {
-                if runner
-                    .run_sized(term, &mut scratch, size)?
-                    .is_some_and(|value| exact_eq(value, true_atom))
-                {
-                    count += 1;
-                }
-                Ok(false)
+        let end = self.tree_scan(program, true, after, budget, |object| {
+            object.with_term_for_filter(self.options.keypos, |term, _| {
+                runner.run_temporary(term, |result| {
+                    count += usize::from(result == Some(true_atom));
+                    Ok(false)
+                })
             })
         })?;
-        end.finish_resumed(plan, true, after.is_some());
         Ok((end, count))
     }
 }

@@ -57,6 +57,9 @@ fn binary_bytes(t: Term) -> Option<&'static [u8]> {
         },
     )
 }
+/// `ERL_ONHEAP_BINARY_LIMIT` (erl_bits.h).
+const ERL_ONHEAP_BINARY_LIMIT: usize = 64;
+
 fn built(
     e: &mut ErlNifEnv,
     f: impl FnOnce(&mut TermBuilder<'_, super::EnvHeap>) -> Result<Term, arinsal_term::TermError>,
@@ -70,11 +73,6 @@ pub extern "C" fn enif_priv_data(e: *mut ErlNifEnv) -> *mut c_void {
         Some(cell) => cell.load(std::sync::atomic::Ordering::Relaxed),
         None => env.priv_data,
     }
-}
-unsafe extern "C" {
-    fn malloc(n: usize) -> *mut c_void;
-    fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
-    fn free(p: *mut c_void);
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_alloc(n: usize) -> *mut c_void {
@@ -674,56 +672,55 @@ pub extern "C" fn enif_is_exception(e: *mut ErlNifEnv, t: Term) -> c_int {
     c_int::from(env(e).exception_thrown && t.is_non_value())
 }
 
+// Port of erts/emulator/beam/erl_nif.c:1409 (enif_alloc_binary: `erts_bin_drv_alloc_fnf`,
+// `ref_bin` is the Binary and `data` its `orig_bytes`), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_alloc_binary(size: usize, out: *mut ErlNifBinary) -> c_int {
     if out.is_null() {
         return 0;
     };
-    // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
-    let data = unsafe { malloc(size.max(1)) }.cast::<u8>();
-    if data.is_null() {
+    let Some((ref_bin, data)) = crate::binref::alloc_block(size) else {
         return 0;
     };
-    // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
+    // SAFETY: The NIF caller provides ABI-valid storage.
     unsafe {
         // Only the fields erts writes: libraries built for API 2.4 have a smaller struct.
         (*out).size = size;
         (*out).data = data;
-        (*out).ref_bin = data.cast();
+        (*out).ref_bin = ref_bin;
     };
     1
 }
+// Port of erts/emulator/beam/erl_nif.c:1424 (enif_realloc_binary), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_realloc_binary(bin: *mut ErlNifBinary, size: usize) -> c_int {
-    // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
-    if bin.is_null() || unsafe { (*bin).ref_bin.is_null() } {
-        return 0;
-    };
-    // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
-    let new = unsafe { realloc((*bin).data.cast(), size.max(1)) }.cast::<u8>();
-    if new.is_null() {
-        return 0;
-    };
-    // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
-    unsafe {
-        (*bin).data = new;
-        (*bin).ref_bin = new.cast();
-        (*bin).size = size
-    };
+    let b = deref_mut(bin);
+    if !b.ref_bin.is_null() {
+        let new = crate::binref::realloc_block(b.ref_bin, size);
+        if new.is_null() {
+            return 0;
+        }
+        b.ref_bin = new;
+        b.data = crate::binref::orig_bytes(new);
+        b.size = size;
+    } else {
+        let old_data = b.data;
+        let cpy_sz = size.min(b.size);
+        if enif_alloc_binary(size, bin) == 0 {
+            return 0;
+        }
+        // SAFETY: the old bytes stay readable (the NIF owns them) and the new Binary holds
+        // `size >= cpy_sz` bytes.
+        unsafe { ptr::copy_nonoverlapping(old_data, (*bin).data, cpy_sz) };
+    }
     1
 }
+// Port of erts/emulator/beam/erl_nif.c:1451 (enif_release_binary: `erts_bin_release`),
+// OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_release_binary(bin: *mut ErlNifBinary) {
-    if bin.is_null() {
-        return;
-    };
-    // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
-    unsafe {
-        if !(*bin).ref_bin.is_null() {
-            free((*bin).data.cast())
-        };
-        *bin = ErlNifBinary::default()
-    }
+    let b = deref_mut(bin);
+    crate::binref::handle_free(b.ref_bin);
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_inspect_binary(e: *mut ErlNifEnv, t: Term, out: *mut ErlNifBinary) -> c_int {
@@ -761,34 +758,35 @@ pub extern "C" fn enif_inspect_binary(e: *mut ErlNifEnv, t: Term, out: *mut ErlN
     write_inspected_binary(out, data.as_ptr().cast_mut(), data.len());
     1
 }
+// Port of erts/emulator/beam/erl_nif.c:1698 (enif_make_binary), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_make_binary(e: *mut ErlNifEnv, bin: *mut ErlNifBinary) -> Term {
-    if bin.is_null() {
-        return enif_make_badarg(e);
-    };
-    // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
     let b = deref_mut(bin);
-    if b.data.is_null() && b.size > 0 {
-        return enif_make_badarg(e);
-    };
-    // Port of erts/emulator/beam/erl_nif.c:1698 (enif_make_binary), OTP-29.1.1.
-    // A zero-length NIF binary may legally carry a null data pointer.
-    let data = if b.data.is_null() {
-        ptr::NonNull::<u8>::dangling().as_ptr()
-    } else {
-        b.data
-    };
-    // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
-    let bytes = slice(data, b.size);
-    let result = built(env(e), |builder| builder.binary(bytes));
     if !b.ref_bin.is_null() {
-        let allocations = &mut env(e).owned_binary_allocations;
-        if !allocations.contains(&(b.data as usize)) {
-            allocations.push(b.data as usize);
-        }
+        // SAFETY: `ref_bin` is the NIF's Binary; its count moves to the term.
+        let owner = unsafe { crate::binref::owner_from_handle(b.ref_bin) };
+        let env = env(e);
+        let mut builder = TermBuilder::new(&mut env.heap);
+        let term = if b.size <= ERL_ONHEAP_BINARY_LIMIT {
+            // A heap binary, while a dummy BinRef keeps the Binary (and so `data`) readable
+            // until the next minor collection.
+            builder.heap_bits_with_dummy_bin_ref(owner, slice(b.data, b.size))
+        } else {
+            builder.wrap_refc_bitstring(owner, b.data, 0, b.size * 8)
+        };
+        // Our (possibly shared) ownership has been transferred to the term.
         b.ref_bin = ptr::null_mut();
-    };
-    result
+        term
+    } else {
+        // A zero-length NIF binary may legally carry a null data pointer.
+        let data = if b.data.is_null() {
+            ptr::NonNull::<u8>::dangling().as_ptr()
+        } else {
+            b.data
+        };
+        let bytes = slice(data, b.size);
+        built(env(e), |builder| builder.binary(bytes))
+    }
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_make_new_binary(e: *mut ErlNifEnv, size: usize, out: *mut Term) -> *mut u8 {

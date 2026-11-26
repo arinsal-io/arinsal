@@ -1,21 +1,42 @@
 //! Raw ETS table-pointer access, kept at the boundary where erts stores `DbTable *` values.
 
-use crate::{OwnedTable, TableLock};
+use crate::{OwnedTable, StoredTerm, TableLock};
 use arinsal_sched::ErtsThrPrgrLaterOp;
+use arinsal_term::Term;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
+mod counter;
 mod fixation;
 mod fixdel;
 mod named_table;
+pub(crate) use counter::update_counter_record;
 pub use fixation::DetachedFixation;
 pub(crate) use fixation::FixingProcs;
 pub use fixation::ProcessFixations;
 pub(crate) use fixdel::{FixedDeletionState, FixedDeletions};
 #[cfg(test)]
 pub(crate) use named_table::META_NAME_TAB_BUCKET_COUNT;
-pub use named_table::NamedTableIndex;
-pub(crate) use named_table::{ScheduleCleanup, cleanup_without_schedulers};
+pub use named_table::{init_db, meta_name_tab_lookup};
+pub(crate) use named_table::{insert_named_tab, remove_named_tab};
+
+impl StoredTerm {
+    /// The validated key field of a stored table object.
+    // Port of erts/emulator/beam/erl_db_util.h (GETKEY), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn key(&self, keypos: usize) -> Term {
+        let tuple = self.term();
+        // SAFETY: An ETS row owns its live tuple. The arity bounds the read even for
+        // callers using the Rust API, where TableOptions is mutable. Compressed rows
+        // retain the key as a term in that same tuple position.
+        unsafe {
+            let tpl = (tuple.tagged_word() & !7) as *const u64;
+            let arity = (tpl.read() >> 6) as usize;
+            assert!((1..=arity).contains(&keypos), "validated key position");
+            Term::from_raw_bits(tpl.add(keypos).read())
+        }
+    }
+}
 
 /// `DbTableCommon.btid`: the table's `Binary *` without a count of its own. The count that
 /// `make_btid` takes belongs to the table (the `TableLock`), and `free_dbtable` releases it after
@@ -35,10 +56,18 @@ impl TableBtid {
         // both exist only while their `TableLock` holds the count taken by `make_btid`.
         unsafe { self.0.retain() }
     }
+}
 
-    /// Whether this is the btid of `btid`.
-    pub(crate) fn is(self, btid: &arinsal_term::MagicBin) -> bool {
-        self.0.is(btid)
+/// Take a table reference while the scheduler list owns it, or before tid_clear under
+/// the table's write lock.
+// Port of erts/emulator/beam/erl_db.c (table_inc_refc), OTP-29.1.1.
+pub(crate) fn retain_table(table: &TableLock) -> Arc<TableLock> {
+    let table = std::ptr::from_ref(table);
+    // SAFETY: every TableLock is Arc-allocated. The calling scheduler retains an existing
+    // list reference or holds the lock that prevents tid_clear and list removal.
+    unsafe {
+        Arc::increment_strong_count(table);
+        Arc::from_raw(table)
     }
 }
 
@@ -79,6 +108,14 @@ impl TablePointer {
         // managed progress point. Callers take the table lock and inspect its delete state before
         // performing a table operation.
         unsafe { ptr.as_ref() }
+    }
+
+    /// Read the table pointer for a scheduler-local `db_get_table_aux`; dereferencing it carries
+    /// the same thread-progress argument as [`Self::read`].
+    // Port of erts/emulator/beam/erl_db.c (`btid2tab`, `tid2tab`), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn pointer(&self) -> Option<std::ptr::NonNull<TableLock>> {
+        std::ptr::NonNull::new(self.0.load(Ordering::Acquire))
     }
 
     /// Whether `tid_clear` has published NULL.

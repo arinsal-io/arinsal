@@ -265,13 +265,6 @@ fn erts_encode_dist_ext_size(
         return ErtsExtSzRes::Yield;
     }
     let output = walk.output_size().expect("size pass done");
-    // The bytes after the last referenced binary are one more element of the I/O vector.
-    // Port of erts/emulator/beam/external.c (encode_size_struct_int, the end of the walk:
-    // `vlen += csz/MAX_SYSIOVEC_IOVLEN + 1`), OTP-29.1.1.
-    let csz = output - ctx.iov.last_result;
-    if csz != 0 {
-        ctx.iov.vlen += (csz / crate::MAX_SYSIOVEC_IOVLEN + 1) as isize;
-    }
     // The walk counts the VERSION_MAGIC of a term_to_binary; the dist encode counted its own.
     sz += output - 1;
     ctx.walk = None;
@@ -294,11 +287,16 @@ use raw::{BINV_SZ, SYSIOVEC_SZ};
 const ERLIOVEC_PTR_SZ: usize = 8; // ErlIOVec *
 const ERLIOVEC_SZ: usize = 32; // ErlIOVec: vsize, size, iov, binv
 
-/// `erts_ttb_iov_size(0, vlen, fragments)`.
+/// `erts_ttb_iov_size(use_termv, vlen, fragments)`.
 // Port of erts/emulator/beam/external.c (erts_ttb_iov_size), OTP-29.1.1.
-fn erts_ttb_iov_size(vlen: usize, fragments: usize) -> usize {
+pub(crate) fn erts_ttb_iov_size(use_termv: bool, vlen: usize, fragments: usize) -> usize {
     debug_assert!(vlen > 0 && fragments > 0);
-    SYSIOVEC_SZ * vlen + BINV_SZ * vlen + ERLIOVEC_PTR_SZ * fragments + ERLIOVEC_SZ * fragments
+    let termv = if use_termv { raw::TERMV_SZ * vlen } else { 0 };
+    SYSIOVEC_SZ * vlen
+        + BINV_SZ * vlen
+        + termv
+        + ERLIOVEC_PTR_SZ * fragments
+        + ERLIOVEC_SZ * fragments
 }
 
 /// Field offsets inside an `ErlIOVec` record.
@@ -343,11 +341,11 @@ pub(crate) struct DistIovSink<'a> {
 }
 
 impl DistIovSink<'_> {
-    /// `store_in_vec` at the encoder's position `ep`.
+    /// `store_in_vec` at the encoder's position `ep`, with the referenced bitstring term.
     pub(crate) fn store_in_vec(
         &mut self,
         ep: usize,
-        refc_binary: Option<(arinsal_alloc::raw::OwnedBinaryRef, usize, usize)>,
+        refc_binary: Option<(arinsal_alloc::raw::OwnedBinaryRef, Term, usize, usize)>,
     ) {
         self.ctx.store_in_vec(&mut self.meta, ep, refc_binary);
     }
@@ -379,11 +377,18 @@ impl DistIovSink<'_> {
 
 impl TtbDistEncodeContext {
     /// `ERTS_INIT_TTBEncodeContext` + `erts_ttb_iov_init` at payload offset `ptr`.
-    fn new(ptr: usize, vlen: usize, fragment_size: usize, data_base: usize) -> Self {
+    pub(crate) fn new(
+        ptr: usize,
+        use_termv: bool,
+        vlen: usize,
+        fragment_size: usize,
+        data_base: usize,
+    ) -> Self {
         let iov = ptr;
         let binv = iov + SYSIOVEC_SZ * vlen;
+        let termv = if use_termv { raw::TERMV_SZ * vlen } else { 0 };
         // `sizeof(ErlIOVec *) * fragments` of erts_ttb_iov_size stays unused here, as in erts.
-        let fragment_eiovs = binv + BINV_SZ * vlen;
+        let fragment_eiovs = binv + BINV_SZ * vlen + termv;
         Self {
             walk: None,
             cptr: 0,
@@ -403,11 +408,11 @@ impl TtbDistEncodeContext {
     /// referenced binary `refc_binary` (`len` bytes at `offset`), go into the fragments' I/O
     /// vectors.
     // Port of erts/emulator/beam/external.c (store_in_vec), OTP-29.1.1.
-    fn store_in_vec(
+    pub(crate) fn store_in_vec(
         &mut self,
         meta: &mut raw::ObufMeta<'_>,
         ep: usize,
-        refc_binary: Option<(arinsal_alloc::raw::OwnedBinaryRef, usize, usize)>,
+        refc_binary: Option<(arinsal_alloc::raw::OwnedBinaryRef, Term, usize, usize)>,
     ) {
         let cp = self.cptr;
         if cp != ep {
@@ -415,11 +420,20 @@ impl TtbDistEncodeContext {
             self.store_in_vec_aux(meta, None, self.data_base + cp, ep - cp);
             self.cptr = ep;
         }
-        if let Some((bin, offset, len)) = refc_binary {
+        if let Some((bin, term, base, len)) = refc_binary {
             // Save the off-heap binary.
-            let base = bin.payload_ptr() as usize + offset;
-            self.store_in_vec_aux(meta, Some(&bin), base, len);
+            self.store_in_vec_aux(meta, Some((&bin, term)), base, len);
         }
+    }
+
+    /// `ctx->vlen`.
+    pub(crate) fn vlen(&self) -> usize {
+        self.vlen
+    }
+
+    /// `ctx->frag_ix + 1`.
+    pub(crate) fn fragments(&self) -> usize {
+        (self.frag_ix + 1) as usize
     }
 
     /// `store_in_vec_aux`: `len` bytes at address `ptr` of `bin` (`None`: the signal's
@@ -432,7 +446,7 @@ impl TtbDistEncodeContext {
     fn store_in_vec_aux(
         &mut self,
         meta: &mut raw::ObufMeta<'_>,
-        bin: Option<&arinsal_alloc::raw::OwnedBinaryRef>,
+        bin: Option<(&arinsal_alloc::raw::OwnedBinaryRef, Term)>,
         mut ptr: usize,
         mut len: usize,
     ) {
@@ -469,7 +483,7 @@ impl TtbDistEncodeContext {
     fn store_iov_data(
         &mut self,
         meta: &mut raw::ObufMeta<'_>,
-        bin: Option<&arinsal_alloc::raw::OwnedBinaryRef>,
+        bin: Option<(&arinsal_alloc::raw::OwnedBinaryRef, Term)>,
         ptr: &mut usize,
         len: &mut usize,
         mut iov_len: usize,
@@ -482,9 +496,13 @@ impl TtbDistEncodeContext {
             match bin {
                 None => meta.set_own(self.vlen, *ptr, iov_len),
                 // The slot keeps the count (released by free_dist_obuf).
-                Some(bin) => {
-                    meta.set_ref(self.vlen, bin, *ptr - bin.payload_ptr() as usize, iov_len)
-                }
+                Some((bin, term)) => meta.set_ref(
+                    self.vlen,
+                    bin,
+                    term,
+                    *ptr - bin.payload_ptr() as usize,
+                    iov_len,
+                ),
             }
             let vsize = meta.word(feiovp + EIOV_VSIZE);
             meta.set_word(feiovp + EIOV_VSIZE, vsize + 1);
@@ -546,7 +564,6 @@ fn erts_encode_dist_ext(
     let mut walk = ctx.walk.take().expect("encode walk started above");
     let base = Ep::new(buf, 0);
     let dflags = walk.dflags;
-    let record_splits = walk.record_splits;
     let (encode, cold) = (&mut walk.encode, &mut walk.cold);
     let mut iov = DistIovSink {
         ctx: &mut *ctx,
@@ -559,7 +576,6 @@ fn erts_encode_dist_ext(
         base,
         base.add(*ext),
         dflags,
-        record_splits,
         Some(&mut iov),
         cold,
         (*reds).max(1),
@@ -1499,7 +1515,7 @@ impl DsigEncode {
                         + (self.fragments - 1) * ERTS_DIST_FRAGMENT_HEADER_SIZE;
                     let vlen = usize::try_from(self.vlen).expect("the size pass set vlen");
                     let obsz = OBUF_SZ * self.fragments;
-                    let iov_sz = erts_ttb_iov_size(vlen, self.fragments);
+                    let iov_sz = erts_ttb_iov_size(false, vlen, self.fragments);
                     let size = obsz + iov_sz + data_size;
                     self.data_off = obsz + iov_sz;
                     let mut block = raw::ObufBlock::alloc(size, obsz, vlen, self.data_off);
@@ -1510,7 +1526,8 @@ impl DsigEncode {
                         usize::MAX
                     };
                     let data_base = meta.data_base();
-                    let mut ec = TtbDistEncodeContext::new(obsz, vlen, fragment_size, data_base);
+                    let mut ec =
+                        TtbDistEncodeContext::new(obsz, false, vlen, fragment_size, data_base);
                     for ix in 0..self.fragments {
                         // obuf[ix].eiov = &ctx->fragment_eiovs[ix].
                         meta.set_word(OBUF_SZ * ix, ec.fragment_eiovs + ERLIOVEC_SZ * ix);
@@ -2035,7 +2052,8 @@ mod tests {
         let mut builder = TermBuilder::new(&mut heap);
         let bin = builder.binary(&data).unwrap();
         let msg = builder.tuple(&[bin, Term::small(5).unwrap()]).unwrap();
-        let (owner, offset) = crate::raw::refc_payload(bin).expect("a refc binary");
+        let (owner, base) = crate::raw::refc_payload(bin).expect("a refc binary");
+        let offset = base - owner.payload_ptr() as usize;
         let refs = owner.ref_count().unwrap();
         let ctl = ctl(&mut heap, "a");
         let map = ErtsAtomCacheMap::default();

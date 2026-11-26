@@ -261,6 +261,18 @@ impl Task for Process {
         arinsal_drv::erts_async_ready_clean(sched_id)
     }
 
+    fn erts_handle_yielded_ets_all_request(esdp: &arinsal_sched::ErtsSchedulerData<Self>) -> bool {
+        crate::natives::erl_db::erts_handle_yielded_ets_all_request(esdp)
+    }
+
+    fn erts_ets_table_count(data: &SchedulerData) -> usize {
+        data.ets_tables.table_count()
+    }
+
+    fn erts_db_shutdown(esdp: &arinsal_sched::ErtsSchedulerData<Self>) {
+        crate::natives::erl_db::erts_db_shutdown(esdp);
+    }
+
     fn erts_do_break_handling() {
         crate::natives::tty::erts_do_break_handling()
     }

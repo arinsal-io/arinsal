@@ -201,10 +201,21 @@ fn owner_worker_timer_facade_is_reentrant() {
             result: sender,
         })
         .unwrap();
-    assert_eq!(
-        receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
-        (Some(60_000), Some(60_000), None)
+    // erl_hl_timer.c (get_time_left) reads the clock at every access: read_timer and
+    // cancel_timer give 59999 once a millisecond tick passed since start_timer, as erl does.
+    let (remaining, canceled, after_cancel) =
+        receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+    let remaining = remaining.expect("read_timer of a live timer");
+    let canceled = canceled.expect("cancel_timer of a live timer");
+    assert!(
+        (59_000..=60_000).contains(&remaining),
+        "read_timer {remaining}"
     );
+    assert!(
+        canceled <= remaining,
+        "cancel_timer {canceled} after read {remaining}"
+    );
+    assert_eq!(after_cancel, None);
 }
 
 type TimerSlots = Arc<Mutex<[Option<arinsal_sched::TimerRef>; 2]>>;

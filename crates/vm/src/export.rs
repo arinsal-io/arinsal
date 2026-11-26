@@ -115,7 +115,7 @@ pub(crate) fn export_start_staging(
 /// restoring the address it saved.
 // Port of erts/emulator/beam/beam_load.c:283-296 and beam_bp.c:904-921
 // (erts_clear_all_export_break), OTP-29.1.1.
-fn clear_export_break(ep: &ExportEntry, ix: usize) {
+pub(crate) fn clear_export_break(ep: &ExportEntry, ix: usize) {
     if is_export_trampoline_active(ep, ix) && has_export_breakpoint(ep) {
         ep.set_trampoline_op(TRAMPOLINE_NONE);
         ep.set_address(ix, ep.trampoline_address());
@@ -137,49 +137,29 @@ pub(crate) fn delete_code(tables: &crate::load::CodeTables, module: Atom, ix: us
     }
 }
 
-/// The export part of `erts_finish_loading` / `beam_load_finalize_code` for one module:
-/// the current code of `module`, if any, becomes old (`delete_code`), or with an on_load
-/// function its exports only lose their breakpoints; then exports and imports are entered
-/// in the staging export table and each exported function's address is written into
+/// The export and import part of `beam_load_finalize_code` for one module.
+/// Each exported function's address is written into
 /// `addresses[staging_ix]`, or into `trampoline.not_loaded.deferred` for on_load code.
-// Port of erts/emulator/beam/beam_load.c:242-330 (erts_finish_loading) and
-// jit/asm_load.c:1177-1206 (beam_load_finalize_code), OTP-29.1.1.
+// Port of erts/emulator/beam/jit/asm_load.c:1177-1206 (beam_load_finalize_code), OTP-29.1.1.
 pub(crate) fn finish_loading(
+    staging: &crate::code_ix::Staging,
     module: &arinsal_loader::Module,
     addresses: &[(Mfa, usize)],
     on_load: bool,
     patch_imports: impl FnOnce(&[&'static Arc<ExportEntry>]),
 ) {
-    let code = crate::code_ix::global();
-    let staging = code.start_staging();
     let ix = staging.ix();
     let imports = staging.with(|tables| {
-        if on_load {
-            for ep in tables.exports.exports_of(module.name_atom) {
-                clear_export_break(ep, ix);
-                ep.set_bif_traced(false);
+        for &(mfa, address) in addresses {
+            let ep = export_put(tables, mfa);
+            if on_load {
+                ep.set_trampoline_address(address);
+            } else {
+                ep.set_address(ix, address);
             }
-        } else if tables.loaded.get(module.name.as_str()).is_some() {
-            // Port of erts/emulator/beam/beam_bif_load.c:2459-2480 (beam_make_current_old):
-            // exports of the current instance go to the error handler, then `modp->old =
-            // modp->curr` and `curr` is emptied so the new instance can occupy `curr`.
-            delete_code(tables, module.name_atom, ix);
-            tables.loaded.make_current_old(module.name.as_str());
         }
-        let exports: Vec<_> = module
-            .exports
-            .iter()
-            .map(|export| {
-                let mfa = (
-                    module.name_atom,
-                    export.function_atom,
-                    u32::from(export.arity),
-                );
-                (mfa, export_put(tables, mfa))
-            })
-            .collect();
         // The imports are entered after the exports: the module may remote-call itself.
-        let imports: Vec<_> = module
+        module
             .imports
             .iter()
             .map(|import| {
@@ -192,18 +172,7 @@ pub(crate) fn finish_loading(
                     ),
                 )
             })
-            .collect();
-        for (mfa, address) in addresses {
-            let Some((_, ep)) = exports.iter().find(|(key, _)| key == mfa) else {
-                continue;
-            };
-            if on_load {
-                ep.set_trampoline_address(*address);
-            } else {
-                ep.set_address(ix, *address);
-            }
-        }
-        imports
+            .collect::<Vec<_>>()
     });
     // `beamasm_patch_import` of each import, still inside the staging area.
     patch_imports(&imports);

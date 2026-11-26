@@ -129,6 +129,8 @@ pub struct FinalizedModule {
     /// (`patchImport`).
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:533-543 (patchImport), OTP-29.1.1.
     pub import_patches: std::collections::HashMap<u32, Vec<usize>>,
+    /// `lambdas[index].patches`: the literal-pool words loaded by `ArgLambda` operands.
+    pub lambda_patches: IdMap<Vec<usize>>,
 }
 
 /// Where an embedded literal word lives (`literals[index].patches` of a data word).
@@ -212,6 +214,19 @@ pub struct ModuleLine {
 }
 
 impl FinalizedModule {
+    /// `patchLambda(rw_base, index, entry)` writes the lambda's literal-pool words.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp (patchLambda), OTP-29.1.1.
+    pub fn patch_lambda(
+        memory: &mut CodeMemory,
+        sites: &[usize],
+        entry: usize,
+    ) -> Result<(), ExecError> {
+        for &offset in sites {
+            memory.write_bytes(offset, &entry.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
     /// Callable entry of the function at `label`: the code after its `i_func_info` slot.
     pub fn function_entry(&self, label: u32) -> Option<crate::NativeEntry<'_>> {
         self.entry_offsets
@@ -259,6 +274,7 @@ pub struct BeamModuleAssembler {
     pub(super) literals: std::collections::HashMap<i64, Vec<usize>>,
     /// `imports[index].patches`: import table index to literal-pool relocation IDs.
     pub(super) imports: std::collections::HashMap<u32, Vec<usize>>,
+    pub(super) lambdas: IdMap<Vec<usize>>,
     /// `literals[index].patches` entries that are embedded data words rather than literal-pool
     /// loads: inline text data (byte offset) or read-only words (word index).
     literal_data_patches: Vec<(i64, LiteralDataSite)>,
@@ -591,6 +607,7 @@ impl BeamModuleAssembler {
             rodata_pointer_patches: Vec::new(),
             literals: std::collections::HashMap::new(),
             imports: std::collections::HashMap::new(),
+            lambdas: IdMap::default(),
             literal_data_patches: Vec::new(),
             beam_literals: Vec::new(),
             dynamic_literals: Vec::new(),
@@ -937,7 +954,7 @@ impl BeamModuleAssembler {
     }
 
     /// Emits `b.cond` to this module's dispatch stub of the process-wide fragment `target`.
-    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp (resolve_fragment), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:724, OTP-29.1.1.
     pub(super) fn fragment_branch_cond(
         &mut self,
         cond: Cond,
@@ -949,7 +966,7 @@ impl BeamModuleAssembler {
     }
 
     /// Emits a non-linking branch to a process-wide fragment through this module's dispatch stub.
-    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp (resolve_fragment), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:724, OTP-29.1.1.
     pub(super) fn fragment_branch(&mut self, target: usize) -> Result<(), ModuleError> {
         let label = self.fragment_label(target);
         self.code.b(label)?;
@@ -976,6 +993,7 @@ impl BeamModuleAssembler {
         self.fragment_branch_cond(Cond::Ne, do_schedule)
     }
 
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:724, OTP-29.1.1.
     fn fragment_label(&mut self, target: usize) -> Label {
         match self
             .dispatch_fragments
@@ -985,13 +1003,19 @@ impl BeamModuleAssembler {
             Some(&(_, label)) => label,
             None => {
                 let label = self.code.new_label();
+                self.code.mark_beam_label(label);
                 self.dispatch_fragments.push((target, label));
                 label
             }
         }
     }
 
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:585, OTP-29.1.1.
     fn flush_dispatch_fragments(&mut self) -> Result<(), ModuleError> {
+        const DISP_UNKNOWN: usize = (32 << 10) - 4 - arinsal_a64::buf::STUB_CHECK_INTERVAL;
+        self.code.mark_unreachable();
+        self.code
+            .flush_pending_stubs(self.dispatch_fragments.len() * 32 + DISP_UNKNOWN)?;
         for (target, label) in std::mem::take(&mut self.dispatch_fragments) {
             self.code.bind(label)?;
             self.code.emit(|e| {
@@ -999,6 +1023,7 @@ impl BeamModuleAssembler {
                 e.br(Gpr::x(17))
             })?;
         }
+        self.code.mark_unreachable();
         Ok(())
     }
 
@@ -1637,6 +1662,7 @@ impl BeamModuleAssembler {
             let dispatch_return = self.yield_fragments.dispatch_return;
             self.fragment_branch_cond(Cond::Mi, dispatch_return)?;
             self.code.emit(|e| e.ret(Gpr::x(30)))?;
+            self.code.mark_unreachable();
             return Ok(());
         }
         let stub = self.code.new_label();
@@ -2668,6 +2694,7 @@ impl BeamModuleAssembler {
             chunk.copy_from_slice(&word.to_le_bytes());
         }
         let code_base = memory.ptr_at(offset) as usize;
+        labels.relocate(&mut bytes, code_base);
         for (site, label) in self.code_label_patches {
             let address = code_base + *labels.get(&label).expect("select label is bound");
             bytes[site..site + 8].copy_from_slice(&(address as u64).to_le_bytes());
@@ -2748,6 +2775,17 @@ impl BeamModuleAssembler {
                 )
             })
             .collect();
+        let lambda_patches = self
+            .lambdas
+            .into_iter()
+            .map(|(index, relocations)| {
+                let sites = relocations
+                    .into_iter()
+                    .map(|relocation| offset + literal_relocations[relocation])
+                    .collect();
+                (index, sites)
+            })
+            .collect();
         for (index, site) in self.literal_data_patches {
             let site = match site {
                 LiteralDataSite::Text(site) => site,
@@ -2777,6 +2815,7 @@ impl BeamModuleAssembler {
                 .collect(),
             literal_patches,
             import_patches,
+            lambda_patches,
         })
     }
 }

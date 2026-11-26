@@ -1226,3 +1226,41 @@ fn dist_mixed_external_monitors_origin_side_match_otp() {
         expected
     );
 }
+
+/// The client of [`dist_mixed_received_binaries_reference_payload_like_otp`]: a receiver on
+/// `N` reports `binary:referenced_byte_size` of the binaries in each message an OTP node
+/// sends it.
+const RECEIVED_BINARY_CLIENT: &str = concat!(
+    "N=@N@, pong=net_adm:ping(N), Me=self(), ",
+    "P=erpc:call(N,erlang,spawn,[fun() -> (fun L() -> receive {F,X} -> ",
+    "F ! {r,[{byte_size(E),binary:referenced_byte_size(E)} || E <- X]}, L() end end)() end]), ",
+    "Msgs=[[binary:copy(<<1>>,64)],[binary:copy(<<1>>,65)],[binary:copy(<<1>>,100)],",
+    "[binary:copy(<<1>>,100),binary:copy(<<2>>,400)],[binary:copy(<<3>>,400),binary:copy(<<4>>,1300)],",
+    "[binary:copy(<<5>>,1000)],[binary:part(binary:copy(<<6>>,3000),7,2000)]], ",
+    "R=[begin P ! {Me,M}, receive {r,S} -> S after 10000 -> timeout end end || M <- Msgs], ",
+    "io:format(\"RECEIVED_BINARIES ~w~n\",[R]), ",
+    "io:format(\"DIST_MIXED_OK received_binaries~n\")"
+);
+
+/// A large binary in a received distribution message references the receive buffer when it is
+/// more than a quarter of it, and is copied otherwise (external.c `dec_term` `BINARY_EXT`
+/// with `edep->data->binp`, `erts_make_dist_ext_copy`). Compared against an OTP receiver.
+#[test]
+fn dist_mixed_received_binaries_reference_payload_like_otp() {
+    let _serial = serial_test();
+    let (_erl, erl_node, cookie, host) = start_erl();
+    let (_arinsal, arinsal_node) = start_arinsal_server(&cookie, &host);
+    let run = |node: &str| {
+        let output = otp_eval(
+            &cookie,
+            &RECEIVED_BINARY_CLIENT.replace("@N@", &node_literal(node)),
+        );
+        output
+            .lines()
+            .find(|line| line.starts_with("RECEIVED_BINARIES"))
+            .unwrap_or_else(|| panic!("{output}"))
+            .to_owned()
+    };
+    let expected = run(&erl_node);
+    assert_eq!(run(&arinsal_node), expected);
+}

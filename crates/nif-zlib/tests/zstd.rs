@@ -561,15 +561,19 @@ fn unaligned_byte_sized_bitstring_is_a_dictionary_like_erts() {
     let unaligned = unaligned_binary(&mut heap, dict);
     let level = arinsal_term::from_owned(&O::Int(3), &mut heap).unwrap();
     let library = common::zstd_library();
-    let cdict = library
-        .lookup("create_cdict_nif", 2)
-        .unwrap()
-        .call_with_pid(&mut heap, &[unaligned, level], Term::pid(1, 0));
+    let cdict = common::call_as_process(
+        library.lookup("create_cdict_nif", 2).unwrap(),
+        &mut heap,
+        &[unaligned, level],
+        Term::pid(1, 0),
+    );
     assert!(!cdict.is_non_value(), "create_cdict of unaligned dict");
-    let ddict = library
-        .lookup("create_ddict_nif", 1)
-        .unwrap()
-        .call_with_pid(&mut heap, &[unaligned], Term::pid(1, 0));
+    let ddict = common::call_as_process(
+        library.lookup("create_ddict_nif", 1).unwrap(),
+        &mut heap,
+        &[unaligned],
+        Term::pid(1, 0),
+    );
     assert!(!ddict.is_non_value(), "create_ddict of unaligned dict");
 }
 

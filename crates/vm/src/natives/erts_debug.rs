@@ -1588,8 +1588,13 @@ fn node_and_dist_references(process: &mut Process) -> Result<Term, VmError> {
         |runtime| {
             // erl_node_tables.c (setup_reference_table) visits BIF timers with thread progress
             // blocked so a remote cancel cannot free a message while it is being inspected.
+            let mut ets_counts = HashMap::new();
             let mut timer_counts = HashMap::new();
             if let Ok(scheduler) = runtime.scheduler() {
+                scheduler.erts_db_foreach_scheduler(|data| {
+                    data.ets_tables
+                        .foreach_table(|table| table.count_external_identities(&mut ets_counts));
+                });
                 for message in scheduler
                     .erts_debug_bif_timer_foreach(|message| {
                         arinsal_term::to_owned(message.term()).ok()
@@ -1600,10 +1605,7 @@ fn node_and_dist_references(process: &mut Process) -> Result<Term, VmError> {
                     count_owned_external_identities(&message, &mut timer_counts);
                 }
             }
-            (
-                runtime.ets.read().unwrap().external_identity_counts(),
-                timer_counts,
-            )
+            (ets_counts, timer_counts)
         },
     );
     let mut counts = HashMap::new();

@@ -556,17 +556,6 @@ impl<T: Task> Balance<T> {
             .flatten()
     }
 
-    /// Port of erts/emulator/beam/erl_process.c:2930 (sched_waiting) and erl_process.c:2942
-    /// (sched_active) run queue part, OTP-29.1.1.
-    pub(crate) fn set_waiting(&self, ix: usize, waiting: bool) {
-        let rq = &self.rqs[ix];
-        if waiting {
-            rq.flags
-                .fetch_or(FLG_OUT_OF_WORK | FLG_HALFTIME_OUT_OF_WORK, Ordering::AcqRel);
-        }
-        rq.waiting.store(waiting, Ordering::Release);
-    }
-
     /// Port of erts/emulator/beam/erl_process.h:2486 (erts_check_emigration_need),
     /// OTP-29.1.1.
     #[inline]

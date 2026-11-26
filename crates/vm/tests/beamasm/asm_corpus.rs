@@ -4,11 +4,10 @@ use arinsal_beamasm::{
     beam_asm_global::{BeamGlobalAssembler, ProcessOffsets},
 };
 use arinsal_beamjit::{ModuleEnv, compile_module_with_env};
-use arinsal_term::{FunEntry, Term, TermBuilder, VecHeap, from_owned, global_atoms};
+use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, global_atoms};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 static GLOBAL_ASSEMBLER: OnceLock<BeamGlobalAssembler> = OnceLock::new();
 
@@ -44,7 +43,6 @@ static GLOBAL_ALLOCATOR: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
 struct CorpusEnv {
     literal_heap: RefCell<VecHeap>,
-    lambda_entries: HashMap<u32, Arc<FunEntry>>,
     plain_bifs: std::collections::HashSet<u32>,
 }
 
@@ -68,11 +66,6 @@ impl CorpusEnv {
                 .map(|(index, _)| index as u32)
                 .collect(),
             literal_heap: RefCell::new(VecHeap::new()),
-            lambda_entries: module
-                .funs
-                .iter()
-                .map(|slot| (slot.entry.old_index, Arc::clone(&slot.entry)))
-                .collect(),
         }
     }
 }
@@ -154,16 +147,16 @@ impl ModuleEnv for CorpusEnv {
         Ok(())
     }
 
-    fn zero_capture_fun(&self, _beam: &BeamFile, lambda: u32) -> Result<u64, String> {
-        let entry = self
-            .lambda_entries
-            .get(&lambda)
+    fn zero_capture_fun(&self, beam: &BeamFile, lambda: u32) -> Result<u64, String> {
+        let entry = beam
+            .lambdas
+            .get(lambda as usize)
             .ok_or_else(|| format!("lambda {lambda} is missing"))?;
-        let mut heap = self.literal_heap.borrow_mut();
-        TermBuilder::new(&mut *heap)
-            .local_fun(entry, &[])
-            .map(Term::tagged_word)
-            .map_err(|error| format!("zero-capture fun {lambda}: {error:?}"))
+        let arity = u8::try_from(entry.arity).map_err(|error| error.to_string())?;
+        Ok(arinsal_term::raw::unbound_lambda_literal(
+            &mut self.literal_heap.borrow_mut(),
+            arity,
+        ))
     }
 
     fn literal(&self, beam: &BeamFile, index: i64) -> Result<u64, String> {
@@ -198,14 +191,6 @@ impl ModuleEnv for CorpusEnv {
     fn send_export_entry(&self) -> usize {
         // Compilation only: an opaque entry, like the import exports above.
         usize::MAX - 7
-    }
-
-    fn lambda_fun_entry(&self, beam: &BeamFile, index: u32) -> Result<(usize, u8), String> {
-        let _ = beam;
-        self.lambda_entries
-            .get(&index)
-            .map(|entry| (Arc::as_ptr(entry) as usize, entry.arity))
-            .ok_or_else(|| format!("lambda {index} is missing"))
     }
 
     fn raise_class_helper(&self) -> usize {

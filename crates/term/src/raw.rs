@@ -145,6 +145,37 @@ pub(crate) fn fun_entry_get_or_make_stub(
     unsafe { erts_fun_entry_get_or_make_stub(candidate) }
 }
 
+/// Allocates the word for a zero-capture `ErlFunThing` before the loader publishes it.
+/// The returned word may only be emitted as a code operand until its entry is bound.
+// Port of erts/emulator/beam/generators.tab (MakeLiteralFun), OTP-29.1.1.
+pub fn unbound_lambda_literal(heap: &mut crate::VecHeap, arity: u8) -> u64 {
+    let header = crate::fun::local_header(arity, 0).expect("empty fun environment");
+    let words = heap.alloc_halloc(2);
+    // SAFETY: the allocation returned two writable heap words.
+    unsafe {
+        words.write(header);
+        words.add(1).write(0);
+    }
+    Term::from_ptr(words, 2).tagged_word()
+}
+
+/// Puts the canonical entry into a loader-owned zero-capture literal.
+///
+/// # Safety
+///
+/// `literal` must come from `unbound_lambda_literal`, in a live literal heap
+/// inaccessible to running code. The fun table must retain `entry`.
+// Port of erts/emulator/beam/jit/asm_load.c:1225-1237, OTP-29.1.1.
+pub unsafe fn bind_lambda_literal(literal: u64, entry: &std::sync::Arc<crate::FunEntry>) {
+    let words = (literal & !7) as *mut u64;
+    // SAFETY: the caller owns this unpublished two-word heap object.
+    unsafe {
+        let slot = words.add(1);
+        assert_eq!(slot.read(), 0);
+        slot.write(std::sync::Arc::as_ptr(entry) as u64);
+    }
+}
+
 /// Calls the runtime's code-indexed export table.
 pub(crate) fn export_get_or_make_stub(
     module: crate::Atom,
@@ -1951,7 +1982,6 @@ pub unsafe fn erts_pin_writable_binary(sub: *mut u64, bin_ref: *mut u64) {
             return;
         }
         let value = *bin_ref.add(1);
-        debug_assert!(!crate::bits::bin_ref_val_is_external(value));
         let binary = value as *mut u64;
         let flags = *binary;
         let mut pinned_header = binary.cast_const();

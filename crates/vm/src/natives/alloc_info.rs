@@ -111,11 +111,7 @@ fn request_allocators(
         .erts_schedule_multi_misc_aux_work(move |worker| {
             // Port of erts/emulator/beam/erl_alloc.c (reply_alloc_info), OTP-29.1.1: the counts
             // are read when this scheduler executes the request, not when it was issued.
-            let timer_count = runtime
-                .scheduler()
-                .map_or(0, |scheduler| scheduler.bif_timer_count(worker))
-                as u64;
-            let data = allocator_data_owned(&names, &sources, worker, timer_count);
+            let data = allocator_data_owned(&names, &sources, worker);
             let reply = OwnedTerm::Tuple(vec![
                 reference.clone(),
                 OwnedTerm::Int(worker as i64 + 1),
@@ -161,12 +157,7 @@ fn validate_request<'a>(
 /// reports, as `{Allocator, Instance, SizeInfo}`. The first scheduler also reports the global
 /// instance 0 and the dirty instances, which no scheduler owns.
 // Port of erts/emulator/beam/erl_alloc.c:3102 (reply_alloc_info with `air->only_sz`), OTP-29.1.1.
-fn allocator_data_owned(
-    names: &[String],
-    sources: &MemorySources,
-    worker: usize,
-    timer_count: u64,
-) -> OwnedTerm {
+fn allocator_data_owned(names: &[String], sources: &MemorySources, worker: usize) -> OwnedTerm {
     let mut entries = Vec::new();
     for name in names {
         let Some(count) = arinsal_alloc::typed::instance_count(name) else {
@@ -201,7 +192,7 @@ fn allocator_data_owned(
             entries.push(OwnedTerm::Tuple(vec![
                 OwnedTerm::Atom(name.clone()),
                 OwnedTerm::Int(instance as i64),
-                instance_sizes_owned(name, instance, external, timer_count),
+                instance_sizes_owned(name, instance, external),
             ]));
         }
     }
@@ -213,12 +204,7 @@ fn allocator_data_owned(
 // Port of erts/emulator/beam/erl_alloc_util.c:5765 (erts_alcu_sz_info), :4897 (sz_info_fix) and
 // :4969 (sz_info_carriers), OTP-29.1.1. `external` are the bytes Arinsal keeps outside this
 // allocator that erts allocates from it.
-fn instance_sizes_owned(
-    allocator: &str,
-    instance: usize,
-    external: u64,
-    timer_count: u64,
-) -> OwnedTerm {
+fn instance_sizes_owned(allocator: &str, instance: usize, external: u64) -> OwnedTerm {
     use arinsal_alloc::alloc_util::AllocatorClassInfo;
     let Some(info) = arinsal_alloc::typed::allocator_info(allocator, instance) else {
         return OwnedTerm::Nil;
@@ -264,7 +250,7 @@ fn instance_sizes_owned(
     };
     let mut sections = Vec::new();
     if allocator == "fix_alloc" {
-        sections.push(fix_types_owned(instance, timer_count));
+        sections.push(fix_types_owned(instance));
     }
     sections.push(class("mbcs", &info.mbcs, external));
     if let Some(pool) = info.mbcs_pool {
@@ -289,13 +275,10 @@ fn instance_sizes_owned(
 /// The `fix_types` entry from fix_alloc's per-type counters.
 // Port of erts/emulator/beam/erl_alloc_util.c:4897 (`sz_info_fix`) and erl_alloc.c:2464
 // (`add_fix_values` for MSG_REF), OTP-29.1.1.
-fn fix_types_owned(instance: usize, timer_count: u64) -> OwnedTerm {
-    let type_name = if timer_count == 0 {
-        "accessor_bif_timer"
-    } else {
-        "bif_timer"
-    };
-    let size = OwnedTerm::Int(timer_count.min(i64::MAX as u64) as i64);
+fn fix_types_owned(instance: usize) -> OwnedTerm {
+    let (timer_allocated, timer_used) =
+        arinsal_alloc::typed::fix_bytes(arinsal_alloc::typed::ErtsAlcType::BIF_TIMER, instance)
+            .unwrap_or((0, 0));
     let (allocated, used) =
         arinsal_alloc::typed::fix_bytes(arinsal_alloc::typed::ErtsAlcType::PROC, instance)
             .unwrap_or((0, 0));
@@ -324,7 +307,11 @@ fn fix_types_owned(instance: usize, timer_count: u64) -> OwnedTerm {
             OwnedTerm::Int(msg_ref_allocated as i64),
             OwnedTerm::Int(msg_ref_used as i64),
         ]),
-        owned_tuple(vec![OwnedTerm::Atom(type_name.into()), size.clone(), size]),
+        owned_tuple(vec![
+            OwnedTerm::Atom("bif_timer".into()),
+            OwnedTerm::Int(timer_allocated as i64),
+            OwnedTerm::Int(timer_used as i64),
+        ]),
         owned_tuple(vec![
             OwnedTerm::Atom("magic_indirection".into()),
             OwnedTerm::Int(mindirection_allocated as i64),

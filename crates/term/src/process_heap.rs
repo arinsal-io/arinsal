@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use crate::{ExternalBinary, HeapAlloc, MagicBin, NativeAbi, Node, ProcessHeap, Term};
+use crate::{HeapAlloc, MagicBin, NativeAbi, Node, ProcessHeap, Term};
 
 mod raw;
 
@@ -96,6 +96,10 @@ impl HeapAlloc for ProcessHeapHandle<'_> {
         HeapAlloc::release(self.0, end, start)
     }
     #[inline(always)]
+    fn release_halloc_tail(&mut self, end: *mut u64, start: *mut u64) {
+        HeapAlloc::release_halloc_tail(self.0, end, start);
+    }
+    #[inline(always)]
     fn shrink_fragment_tail(&mut self, start: *mut u64, allocated: usize, used: usize) {
         HeapAlloc::shrink_fragment_tail(self.0, start, allocated, used)
     }
@@ -137,12 +141,6 @@ impl HeapAlloc for ProcessHeapHandle<'_> {
     }
     fn supports_writable_binary(&self) -> bool {
         HeapAlloc::supports_writable_binary(self.0)
-    }
-    fn link_external_binary(&mut self, bin_ref: *mut u64, binary: Arc<ExternalBinary>) {
-        HeapAlloc::link_external_binary(self.0, bin_ref, binary)
-    }
-    fn supports_external_binary(&self) -> bool {
-        true
     }
     fn link_node(&mut self, thing: *mut u64, node: Node) {
         HeapAlloc::link_node(self.0, thing, node)

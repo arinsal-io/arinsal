@@ -207,8 +207,12 @@ pub(super) fn part_term(heap: &mut ProcessHeap, part: &VecPart<'_>) -> Result<Te
         && let Some(view) = part.binary()
     {
         let owner = OwnedBinaryRef::clone_from_view(view).ok_or(TermError::BadArg)?;
-        let offset = bytes.as_ptr() as usize - owner.payload_ptr() as usize;
-        return TermBuilder::new(heap).wrap_refc_bitstring(owner, offset, bytes.len());
+        return Ok(TermBuilder::new(heap).wrap_refc_bitstring(
+            owner,
+            bytes.as_ptr(),
+            0,
+            bytes.len() * 8,
+        ));
     }
     TermBuilder::new(heap).binary(bytes)
 }
