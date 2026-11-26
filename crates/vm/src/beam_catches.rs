@@ -12,7 +12,27 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::code_ix::CodeIndexes;
-use arinsal_term::ERTS_NUM_CODE_IX;
+use arinsal_term::{ERTS_NUM_CODE_IX, Term};
+
+const TAG_IMMED2_SIZE: u32 = 6;
+const TAG_IMMED2_MASK: u64 = (1 << TAG_IMMED2_SIZE) - 1;
+const TAG_IMMED2_CATCH: u64 = Term::catch(0).word();
+
+/// Test the immediate catch tag on a stack word.
+// Port of erts/emulator/beam/erl_term.h:1385-1389 (is_catch), OTP-29.1.1.
+#[inline]
+pub(crate) const fn is_catch(word: u64) -> bool {
+    word & TAG_IMMED2_MASK == TAG_IMMED2_CATCH
+}
+
+/// The handler PC named by a catch-tagged stack word.
+// Port of erts/emulator/beam/beam_catches.h:42 (catch_pc) and
+// erl_term.h:1388-1390 (catch_val), OTP-29.1.1.
+#[inline]
+pub(crate) fn catch_pc(word: u64) -> usize {
+    debug_assert!(is_catch(word));
+    beam_catches_car((word >> TAG_IMMED2_SIZE) as u32)
+}
 
 /// R14B04 has about 380 catches when starting erlang.
 const DEFAULT_TABSIZE: usize = 1024;
@@ -21,10 +41,13 @@ const DEFAULT_TABSIZE: usize = 1024;
 pub(crate) const BEAM_CATCHES_NIL: u32 = u32::MAX;
 
 /// `beam_catch_t`: the handler address and the next slot of the module's list or the free list.
+#[repr(C)]
 struct BeamCatch {
     cp: AtomicUsize,
     cdr: AtomicU32,
 }
+
+const _: () = assert!(std::mem::size_of::<BeamCatch>() == 16);
 
 /// The `beam_catches` area of a pool, `tabsize` slots. Shared by pools through the `Arc`;
 /// the last pool that drops it frees it (`gc_old_vec`).
@@ -142,16 +165,16 @@ pub extern "C" fn beam_catches_cons(cp: usize, cdr: u32, _cdrpp: *mut *mut usize
 }
 
 // Port of erts/emulator/beam/beam_catches.c:146-154 (beam_catches_car), OTP-29.1.1.
-/// Handler address of catch `i` in `bccix[erts_active_code_ix()]`. `None` for a slot that is
-/// out of range or empty: erts exits there, but this scan also meets catch tags of interpreter
-/// frames, which are not in this table.
-pub(crate) fn beam_catches_car(code: &CodeIndexes, i: u32) -> Option<usize> {
-    let cp = code.with_active_catch_vec(|vec| {
-        vec.0
-            .get(usize::try_from(i).ok()?)
-            .map(|c| c.cp.load(Ordering::Acquire))
-    })?;
-    (cp != 0).then_some(cp)
+/// Handler address of catch `i` in `bccix[erts_active_code_ix()]`.
+fn beam_catches_car(i: u32) -> usize {
+    crate::code_ix::global().with_active_catch_vec(|vec| {
+        let Some(slot) = vec.0.get(i as usize) else {
+            crate::natives::node::erts_exit_dump(&format!(
+                "beam_catches_delmod: index {i:#x} is out of range"
+            ));
+        };
+        slot.cp.load(Ordering::Acquire)
+    })
 }
 
 // Port of erts/emulator/beam/beam_catches.c:166-205 (beam_catches_delmod), OTP-29.1.1.

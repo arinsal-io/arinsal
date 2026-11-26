@@ -1,5 +1,5 @@
 [package]
-name = "arinsal-beamasm"
+name = "arinsal_beamasm"
 description = "BeamAsm runtime ABI and native entry bridge"
 version.workspace = true
 edition.workspace = true
@@ -13,13 +13,13 @@ test-runtime-stubs = []
 workspace = true
 
 [dependencies]
-arinsal-a64 = { path = "../a64" }
-arinsal-term = { path = "../term" }
-arinsal-x64 = { path = "../x64" }
+arinsal_a64 = { path = "../a64" }
+arinsal_term = { path = "../term" }
+arinsal_x64 = { path = "../x64" }
 
 [dev-dependencies]
-arinsal-term-test-symbols = { path = "../term_test_symbols" }
-arinsal-beamasm = { path = ".", features = ["test-runtime-stubs"] }
-arinsal-beam.workspace = true
-arinsal-beamops = { path = "../beamops" }
+arinsal_term_test_symbols = { path = "../term_test_symbols" }
+arinsal_beamasm = { path = ".", features = ["test-runtime-stubs"] }
+arinsal_beam.workspace = true
+arinsal_beamops = { path = "../beamops" }
 similar-asserts = "2"

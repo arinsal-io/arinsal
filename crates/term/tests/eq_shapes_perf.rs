@@ -1,5 +1,5 @@
 //! Release micro gate for `=:=`, `==` and `<` on the shapes the compiler compares most.
-//! Run with `cargo test -p arinsal-term --release --test eq_shapes_perf -- --ignored --nocapture`.
+//! Run with `cargo test -p arinsal_term --release --test eq_shapes_perf -- --ignored --nocapture`.
 
 #[path = "../src/test_support.rs"]
 mod test_support;

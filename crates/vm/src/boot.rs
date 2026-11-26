@@ -312,7 +312,7 @@ fn find_erl_child_setup() -> std::path::PathBuf {
         }
     }
     panic!(
-        "erl_child_setup missing; build it with `cargo build -p arinsal-vm --bin erl_child_setup`"
+        "erl_child_setup missing; build it with `cargo build -p arinsal_vm --bin erl_child_setup`"
     );
 }
 

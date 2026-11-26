@@ -171,7 +171,6 @@ impl<T: Task> LockedRunQueue<'_, T> {
         let prio = item.prio;
         self.owner.info.add_len(usize::from(prio), 1);
         self.lists.push_back(queue, item, proxy);
-        self.owner.info.set_rq_flag(1 << u32::from(prio));
     }
 
     /// `unqueue_process`: the entry leaves the lengths at the priority it was counted at
@@ -180,9 +179,6 @@ impl<T: Task> LockedRunQueue<'_, T> {
     fn uncount(&self, item: &Scheduled<T>) {
         let prio = usize::from(item.prio);
         self.owner.info.sub_len(prio, 1);
-        if self.owner.info.len(prio) == 0 {
-            self.owner.info.clear_rq_flag(1 << prio);
-        }
     }
 
     /// The next entry of `pick_next_process` in `erts_schedule`: the first entry of the highest
@@ -237,9 +233,6 @@ impl<T: Task> LockedRunQueue<'_, T> {
         for (prio, count) in chain.counts().iter().copied().enumerate() {
             if count != 0 {
                 self.owner.info.sub_len(prio, count as i32);
-                if self.owner.info.len(prio) == 0 {
-                    self.owner.info.clear_rq_flag(1 << prio);
-                }
             }
         }
         chain
@@ -250,7 +243,6 @@ impl<T: Task> LockedRunQueue<'_, T> {
         for (prio, count) in chain.counts().iter().copied().enumerate() {
             if count != 0 {
                 self.owner.info.add_len(prio, count as i32);
-                self.owner.info.set_rq_flag(1 << prio);
             }
         }
         self.lists.append_chain(&mut chain);
@@ -259,15 +251,11 @@ impl<T: Task> LockedRunQueue<'_, T> {
     pub(crate) fn enqueue_port(&mut self, port: Arc<dyn RunPort>) {
         self.lists.enqueue_port(port);
         self.owner.info.add_len(crate::balance::PORT_PRIO_LEVEL, 1);
-        self.owner.info.set_rq_flag(crate::balance::PORT_BIT);
     }
 
     pub(crate) fn pop_port(&mut self) -> Option<Arc<dyn RunPort>> {
         let port = self.lists.pop_port()?;
         self.owner.info.sub_len(crate::balance::PORT_PRIO_LEVEL, 1);
-        if self.lists.ports_is_empty() {
-            self.owner.info.clear_rq_flag(crate::balance::PORT_BIT);
-        }
         Some(port)
     }
 

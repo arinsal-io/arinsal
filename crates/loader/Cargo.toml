@@ -1,5 +1,5 @@
 [package]
-name = "arinsal-loader"
+name = "arinsal_loader"
 description = "Loads BeamFile into executable module code"
 version.workspace = true
 edition.workspace = true
@@ -10,11 +10,11 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-arinsal-spec.workspace = true
-arinsal-beam.workspace = true
-arinsal-term.workspace = true
+arinsal_spec.workspace = true
+arinsal_beam.workspace = true
+arinsal_term.workspace = true
 thiserror.workspace = true
 md-5 = "0.10.6"
 
 [dev-dependencies]
-arinsal-term-test-symbols = { path = "../term_test_symbols" }
+arinsal_term_test_symbols = { path = "../term_test_symbols" }

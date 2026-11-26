@@ -5028,7 +5028,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "timing: cargo test --release -p arinsal-alloc abandon_check_bench -- --ignored --nocapture"]
+    #[ignore = "timing: cargo test --release -p arinsal_alloc abandon_check_bench -- --ignored --nocapture"]
     fn abandon_check_bench() {
         let mut allocator = AllocUtil::new_for_instance(
             Strategy::AoffCbf,
@@ -5078,7 +5078,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "timing: cargo test --release -p arinsal-alloc fragment_cycle_bench -- --ignored --nocapture"]
+    #[ignore = "timing: cargo test --release -p arinsal_alloc fragment_cycle_bench -- --ignored --nocapture"]
     fn fragment_cycle_bench() {
         for strategy in [Strategy::AoffCbf, Strategy::Aoff] {
             let mut allocator = AllocUtil::new(strategy, AllocUtilOptions::default());

@@ -149,15 +149,16 @@ pub(crate) fn erl_init(
     crate::boot::erl_init_atoms()?;
     // os_info_init, init_dist, beamfile_init.
     crate::boot::erl_init_global_literals();
+    let system_flags = crate::natives::sys::SystemFlags::boot();
+    let no_schedulers = workers.max(system_flags.schedulers_total());
+    // Port of erl_init.c:262 (erts_bif_unique_init), OTP-29.1.1: its init_magic_ref_tables;
+    // the reference counters of init_reference are `arinsal_sched::unique`'s.
+    arinsal_alloc::magic_ref::init_magic_ref_tables(no_schedulers);
     crate::trace_bp::configure_debugger(debugger_support, line_breakpoints);
     // erts_code_ix_init and the time/statistics origins, then argv.
     let vm = crate::Vm::new_with_otp_root(root);
     // erts_init_process, erts_ptab_init, init_register_table, init_db, erts_init_io.
-    let system_flags = crate::natives::sys::SystemFlags::boot();
-    let runtime = crate::process::Runtime::erl_init_tables(
-        workers.max(system_flags.schedulers_total()),
-        system_flags,
-    );
+    let runtime = crate::process::Runtime::erl_init_tables(no_schedulers, system_flags);
     ERTS_RUNTIME
         .set(runtime)
         .map_err(|_| VmError::Unsupported("erl_init: runtime set twice".into()))?;

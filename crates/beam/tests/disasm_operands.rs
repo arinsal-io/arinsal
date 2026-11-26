@@ -1,6 +1,6 @@
 //! Whole-installation operand differential test against OTP's `beam_disasm`.
 
-#[path = "../../cli/src/disasm.rs"]
+#[path = "../../erl_main/src/disasm.rs"]
 mod disasm;
 
 #[test]

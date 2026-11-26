@@ -126,7 +126,7 @@ fn otp_compiler_beams_match_erl_byte_for_byte() {
         .expect("OTP root must contain kernel headers");
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let sources = [
-        repository.join("crates/cli/tests/fixtures/compiler_byte_identity/t1.erl"),
+        repository.join("crates/erl_main/tests/fixtures/compiler_byte_identity/t1.erl"),
         repository.join("tests/otp/erts/emulator/test/hello_SUITE_data/hello.erl"),
         stdlib.join("lists.erl"),
         stdlib.join("maps.erl"),

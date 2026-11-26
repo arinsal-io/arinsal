@@ -1,4 +1,4 @@
-# `arinsal-bits` (OTP 29.1.1)
+# `arinsal_bits` (OTP 29.1.1)
 
 The crate root documents the instruction-to-API mapping. A caller resolves BEAM
 register operands into `Term` values, calls `create_bin_size` before GC, then
@@ -38,11 +38,11 @@ the sole observable handle, matching the compiler's private append contract.
 
 ## Validation and performance
 
-`cargo test -p arinsal-bits` compares 100,000 deterministic pseudo-random
+`cargo test -p arinsal_bits` compares 100,000 deterministic pseudo-random
 constructions and 100,000 matches to OTP, plus widths 1..128, endianness,
 floats, UTF, bignums, binary slices, and error cases.
 
-`cargo run -p arinsal-bits --release --example binary_parse` performs the
+`cargo run -p arinsal_bits --release --example binary_parse` performs the
 1024-byte frame parse from `tools/bench/kernels/bench.erl` through this API. On the Apple M1
 Pro, 10,000 frames over 20 rounds measured 42.6 ns/frame in a release run after
 the term-backed context change. That figure excludes

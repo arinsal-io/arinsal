@@ -1,5 +1,5 @@
 [package]
-name = "arinsal-nif"
+name = "arinsal_nif"
 description = "OTP 29 native function ABI hosted by the Arinsal executable"
 version.workspace = true
 edition.workspace = true
@@ -10,12 +10,12 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-arinsal-term.workspace = true
-arinsal-sched.workspace = true
-arinsal-external = { path = "../external" }
-arinsal-maps.workspace = true
-arinsal-alloc = { path = "../alloc" }
-arinsal-etf.workspace = true
+arinsal_term.workspace = true
+arinsal_sched.workspace = true
+arinsal_external = { path = "../external" }
+arinsal_maps.workspace = true
+arinsal_alloc = { path = "../alloc" }
+arinsal_etf.workspace = true
 libloading = "0.8.9"
 libc = "0.2.175"
 num-traits.workspace = true
@@ -24,6 +24,6 @@ num-traits.workspace = true
 cc = "1.4.7"
 
 [dev-dependencies]
-arinsal-difftest.workspace = true
-arinsal-drv.workspace = true
-arinsal-term-test-symbols = { path = "../term_test_symbols" }
+arinsal_difftest.workspace = true
+arinsal_drv.workspace = true
+arinsal_term_test_symbols = { path = "../term_test_symbols" }

@@ -86,6 +86,10 @@ extern "C" fn raw_raise_for_compile(
 extern "C" fn raise_class_for_compile(_: *mut ProcessHeader, _: u64) {}
 
 impl ModuleEnv for CorpusEnv {
+    fn catch_end_shared(&self) -> usize {
+        global_assembler().catch_end_shared()
+    }
+
     fn yield_fragments(&self) -> arinsal_beamasm::beam_asm_global::YieldEntries {
         global_assembler().yield_entries()
     }

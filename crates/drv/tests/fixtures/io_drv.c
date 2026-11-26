@@ -1,4 +1,4 @@
-/* I/O test driver for the arinsal-drv differential test: driver_select (read/write,
+/* I/O test driver for the arinsal_drv differential test: driver_select (read/write,
  * USE, USE_NO_CALLBACK, stealing, stale owners), port timers, driver_async and
  * erl_drv_consume_timeslice. Commands arrive through port_control/3; `output` writes
  * to the driver's pipe. Replies are decimal strings in the preallocated buffer. */

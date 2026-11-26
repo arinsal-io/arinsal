@@ -1,5 +1,5 @@
 [package]
-name = "arinsal-zlib-sys"
+name = "arinsal_zlib_sys"
 description = "OTP 29.1.1 bundled zlib API and static library"
 version.workspace = true
 edition.workspace = true

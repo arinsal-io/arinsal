@@ -18,7 +18,7 @@ pub(crate) use arinsal_sched::erl_process_psd::{
     ERTS_PSD_CALL_MEMORY_BP, ERTS_PSD_CALL_TIME_BP, ERTS_PSD_DELAYED_GC_TASK_QS,
     ERTS_PSD_DIST_ENTRY, ERTS_PSD_ERROR_HANDLER, ERTS_PSD_ETS_FIXED_TABLES,
     ERTS_PSD_ETS_OWNED_TABLES, ERTS_PSD_NFUNC_TRAP_WRAPPER, ERTS_PSD_PRIO_Q_INFO,
-    ERTS_PSD_SAVED_CALLS_BUF, ERTS_PSD_SCHED_ID, ERTS_PSD_SIZE, ErtsPSD,
+    ERTS_PSD_SAVED_CALLS_BUF, ERTS_PSD_SIZE, ErtsPSD,
 };
 
 /// The raw slot pointer `erts_psd_get` returns, or null when the process has no PSD.
@@ -311,7 +311,6 @@ pub(crate) fn initialize_spawned(
         std::ptr::addr_of_mut!((*process).exit_cont).write(None);
         std::ptr::addr_of_mut!((*process).apply_inline).write(apply_inline);
         std::ptr::addr_of_mut!((*process).apply_inline_len).write(0);
-        std::ptr::addr_of_mut!((*process).exc_class).write(None);
         std::ptr::addr_of_mut!((*process).native_continuation_resume).write(false);
         std::ptr::addr_of_mut!((*process).native_arity_set).write(false);
         // erl_process.c:12604 (erl_create_process: `p->return_trace_frames = 0`).
@@ -368,6 +367,7 @@ pub(super) fn def_regs_mut<'a>(def: *mut Term) -> &'a mut [Term; 6] {
 #[cfg(test)]
 mod psd_tests {
     use super::*;
+    use arinsal_sched::erl_process_psd::ERTS_PSD_SCHED_ID;
     use arinsal_sched::erl_process_psd::ERTS_PSD_TS_EVENT;
     use similar_asserts::assert_eq;
 

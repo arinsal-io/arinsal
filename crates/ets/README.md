@@ -1,6 +1,6 @@
-# arinsal-ets
+# arinsal_ets
 
-This crate provides VM-independent ETS storage and match specifications over `arinsal-term`. The VM must enforce table protection, process ownership, and owner lifecycle.
+This crate provides VM-independent ETS storage and match specifications over `arinsal_term`. The VM must enforce table protection, process ownership, and owner lifecycle.
 
 `Registry` creates and resolves table handles. Each handle owns one `Table`; its hash, ordered-tree, and concurrency-adaptive tree storage implement the ETS operations. The table lock and storage locks protect shared access. General stored objects own exact-size allocations, and lookups copy results into the caller heap.
 

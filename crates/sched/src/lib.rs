@@ -138,8 +138,8 @@ use proc_ref::raw::{HeldMainLock, ProcLock, ProcLockGuard};
 pub use proc_ref::{CP, ProcRef, SignalProbe};
 use proc_ref::{ErasedProcPtr, ErasedProcRef, ProcPtr, TaskCell};
 pub use sched_data_key::{
-    ProcSchedData, erts_get_scheduler_data, erts_get_scheduler_id, erts_proc_sched_data,
-    erts_proc_sched_data_ref,
+    ProcSchedData, SchedDataAddr, erts_get_scheduler_data, erts_get_scheduler_id,
+    erts_proc_sched_data, erts_proc_sched_data_ref,
 };
 use scheduler_proc_list::{SchedulerProcList, SchedulerProcListEntry};
 use ssi::{ERTS_SSI_FLG_SUSPENDED, ErtsSchedulerSleepInfo};
@@ -4031,7 +4031,6 @@ struct LocalInit {
     /// OTP-29.1.1: the time of this scheduler's latest clock read.
     last_monotonic_ms: u64,
     profile_active: bool,
-    last_process: Option<Pid>,
 }
 
 impl LocalInit {
@@ -4044,7 +4043,6 @@ impl LocalInit {
             suspend_counted: Cell::new(false),
             current_online: Cell::new(true),
             profile_active: Cell::new(self.profile_active),
-            last_process: Cell::new(self.last_process),
             wakeup_other: Cell::new(0),
             wakeup_other_reds: Cell::new(0),
             timer_walk: TimerWalk::new(),
@@ -7619,7 +7617,6 @@ struct Local<T: Task> {
     // Port of erts/emulator/beam/erl_process.c (`suspend_scheduler`), OTP-29.1.1.
     current_online: Cell<bool>,
     profile_active: Cell<bool>,
-    last_process: Cell<Option<Pid>>,
     /// Port of erts/emulator/beam/erl_process.h:501-502 (`wakeup_other`,
     /// `wakeup_other_reds`), OTP-29.1.1.
     wakeup_other: Cell<i64>,
@@ -10373,7 +10370,6 @@ impl<T: Task> Scheduler<T> {
                 check_time_reds: 0,
                 last_monotonic_ms: now,
                 profile_active: false,
-                last_process: None,
             });
         }
         let inner = Arc::new(Inner {
@@ -14016,7 +14012,6 @@ fn erts_schedule<T: Task>(
                 local.profile_active.set(true);
                 profile_scheduler_transition::<T>(id, true, count);
             }
-            local.last_process.set(Some(process.pid()));
             *esdp.current_process.borrow_mut() = Some(process);
             let mut in_calls = 0;
             let (held, execute) = schedule_in(esdp, &process, &mut in_calls);
@@ -14035,22 +14030,31 @@ fn erts_schedule<T: Task>(
 /// `Process *erts_schedule(ErtsSchedulerData *esdp, Process *p, int calls)` as the generated
 /// `process_main` calls it: `esdp` is NULL (a normal scheduler, found with
 /// `erts_get_scheduler_data()`), `p` the process whose slice just ended with its main lock
-/// held (NULL in the first call), `calls` its reductions. Returns the next process with its
-/// main lock held; never NULL.
+/// held (NULL in the first call), `scheduler_data` the `p->scheduler_data` the caller read
+/// (`None` with `p` NULL), `calls` its reductions. Returns the next process with its main
+/// lock held; never NULL.
 // Port of erts/emulator/beam/erl_process.c:9607-9660 (erts_schedule: `is_normal_sched =
 // !esdp`, `esdp = p->scheduler_data` or erts_get_scheduler_data(), `ASSERT(esdp->current_process
 // == p)`), OTP-29.1.1.
-pub fn erts_schedule_c_abi<T: Task>(p: *mut T, calls: i32) -> *mut T {
-    sched_data_key::erts_get_scheduler_data::<T, _>(|esdp| {
+pub fn erts_schedule_c_abi<T: Task>(
+    p: *mut T,
+    scheduler_data: Option<SchedDataAddr<T>>,
+    calls: i32,
+) -> *mut T {
+    let schedule = |esdp: &ErtsSchedulerData<T>| {
         let previous = (!p.is_null()).then(|| proc_ref::raw::current_process_held(esdp, p));
-        let calls = u32::try_from(calls).expect("erts_schedule: calls >= 0");
-        let (next, held) = erts_schedule(esdp, previous, calls);
+        debug_assert!(calls >= 0, "erts_schedule: calls >= 0");
+        let (next, held) = erts_schedule(esdp, previous, calls as u32);
         let mut cell = next.cell.resume_locked(held);
         let task: *mut T = CP::new(&next, &mut cell).task();
         // `esdp->current_process` keeps the process; its main lock stays held.
         let _ = cell.keep_locked();
         task
-    })
+    };
+    match scheduler_data {
+        Some(esdp) => sched_data_key::erts_proc_sched_data_addr(esdp, schedule),
+        None => sched_data_key::erts_get_scheduler_data::<T, _>(schedule),
+    }
     .expect("erts_schedule runs on a normal scheduler thread")
 }
 

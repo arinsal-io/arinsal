@@ -186,7 +186,7 @@ fn external_size_local_identities_match_term_to_binary_on_named_node() {
     };
     let expected = run(Path::new("erl"));
     let arinsal = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/arinsal");
-    assert!(arinsal.is_file(), "build arinsal-cli before this test");
+    assert!(arinsal.is_file(), "build arinsal_erl_main before this test");
     let actual = run(&arinsal);
     assert_eq!(actual, expected);
 }

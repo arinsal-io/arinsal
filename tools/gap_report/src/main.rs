@@ -407,7 +407,7 @@ fn render(scenarios: &BTreeMap<&str, Vec<Entry>>, opcodes: &BTreeMap<String, usi
             }
         }
     }
-    out.push_str("\n## Unsupported opcodes\n\nAggregated from `cargo test -p arinsal-loader --test corpus -- --nocapture`:\n\n");
+    out.push_str("\n## Unsupported opcodes\n\nAggregated from `cargo test -p arinsal_loader --test corpus -- --nocapture`:\n\n");
     if opcodes.is_empty() {
         out.push_str("No unsupported opcodes reported.\n");
     } else {
@@ -428,7 +428,7 @@ fn unsupported_opcodes(root: &Path) -> Result<BTreeMap<String, usize>> {
         .args([
             "test",
             "-p",
-            "arinsal-loader",
+            "arinsal_loader",
             "--test",
             "corpus",
             "--",

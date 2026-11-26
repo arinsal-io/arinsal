@@ -1,5 +1,5 @@
 [package]
-name = "arinsal-etf"
+name = "arinsal_etf"
 description = "Erlang External Term Format on owned Rust values"
 version.workspace = true
 edition.workspace = true

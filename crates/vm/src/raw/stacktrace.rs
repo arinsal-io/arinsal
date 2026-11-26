@@ -1,7 +1,9 @@
 //! Raw positive StackTrace and ftrace package layout.
 // Port of erts/emulator/beam/error.h:222-230 and beam_common.c:880-1055, OTP-29.1.1.
 
-use arinsal_term::{ErtsCodeMfa, ProcessHeap, Term, neg_bignum_prefix_at, release_halloc_tail};
+use arinsal_term::{
+    ErtsCodeMfa, ProcessHeap, Term, atoms, neg_bignum_prefix_at, release_halloc_tail, tuple2_at,
+};
 use std::ffi::c_void;
 
 #[repr(C)]
@@ -24,25 +26,26 @@ const _: () = assert!(STACKTRACE_TRACE_OFFSET_WORDS == 5);
 pub(crate) struct StackTrace(*mut StackTraceLayout);
 
 impl StackTrace {
-    /// Allocate the positive bignum that owns the raw `StackTrace` fields and trace array.
+    /// Initialize the bignum header, exception word and depth in the HAlloc block.
     // Port of erts/emulator/beam/beam_common.c:880-893 (save_stacktrace), OTP-29.1.1.
-    pub(crate) fn allocate(heap: &mut ProcessHeap, freason: u64, max_depth: usize) -> (Self, Term) {
-        let digits = 4 + max_depth;
-        let words = STACKTRACE_TRACE_OFFSET_WORDS + max_depth;
-        let start = heap.alloc_halloc(words);
+    pub(crate) fn initialize(start: *mut u64, freason: u64, max_depth: usize) -> Self {
+        let digits = STACKTRACE_TRACE_OFFSET_WORDS - 1 + max_depth;
         let ptr = start.cast::<StackTraceLayout>();
         // SAFETY: HAlloc reserved `5 + max_depth` aligned words. The C layout stores four
         // fixed digit words after the bignum header and `max_depth` continuation words.
         unsafe {
             ptr::addr_of_mut!((*ptr).header).write(((digits as u64) << 6) | 0x08);
             ptr::addr_of_mut!((*ptr).freason).write(freason);
-            ptr::addr_of_mut!((*ptr).pc).write(std::ptr::null());
-            ptr::addr_of_mut!((*ptr).current).write(std::ptr::null());
             ptr::addr_of_mut!((*ptr).depth).write(0);
             ptr::addr_of_mut!((*ptr).max_depth).write(max_depth as i32);
         }
-        let stack_trace = Self(ptr);
-        (stack_trace, boxed_term(start))
+        Self(ptr)
+    }
+
+    /// `make_big((Eterm *) s)` when packaging the initialized trace.
+    #[inline(always)]
+    pub(crate) fn boxed(self) -> Term {
+        boxed_term(self.0.cast())
     }
 
     /// Initialize the fields used by `erts_save_stacktrace` in a TMP `StackTrace` block.
@@ -125,21 +128,49 @@ impl StackTrace {
     }
 }
 
+/// Allocate a BIF error-info flatmap and its trailing key tuple in one HAlloc.
+// Port of erts/emulator/beam/beam_common.c:1000-1012 (save_stacktrace) and
+// erl_term.h:1326-1346 (MAP1, MAP2), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn format_error_info(
+    heap: &mut ProcessHeap,
+    format_module: Term,
+    cause: Option<Term>,
+) -> Term {
+    const MAP_HEADER_FLATMAP: u64 = 0x12c;
+    let module_key = Term::atom(atoms::MODULE);
+    let hp = if let Some(cause) = cause {
+        let hp = heap.alloc_halloc(8);
+        let keys = tuple2_at(hp.wrapping_add(5), Term::atom(atoms::CAUSE), module_key);
+        store_word(hp, 0, MAP_HEADER_FLATMAP);
+        store_word(hp, 1, 2);
+        store_word(hp, 2, keys.word());
+        store_word(hp, 3, cause.word());
+        store_word(hp, 4, format_module.word());
+        hp
+    } else {
+        let hp = heap.alloc_halloc(6);
+        let keys = hp.wrapping_add(4);
+        store_word(keys, 0, 1 << 6);
+        store_word(keys, 1, module_key.word());
+        store_word(hp, 0, MAP_HEADER_FLATMAP);
+        store_word(hp, 1, 1);
+        store_word(hp, 2, boxed_term(keys).word());
+        store_word(hp, 3, format_module.word());
+        hp
+    };
+    boxed_term(hp)
+}
+
 /// Write `{StackTrace, Args, ErrorInfo}` into the second HAlloc block.
 // Port of erts/emulator/beam/beam_common.c:1036-1052, OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn package(
-    hp: &mut *mut u64,
-    stack_trace: Term,
-    args: Term,
-    error_info: Term,
-    error_info_atom: Term,
-) -> Term {
+pub(crate) fn package(hp: &mut *mut u64, stack_trace: Term, args: Term, error_info: Term) -> Term {
     let error_info = if error_info.is_non_value() {
         Term::NIL
     } else {
         store_word(*hp, 0, 2 << 6);
-        store_word(*hp, 1, error_info_atom.word());
+        store_word(*hp, 1, Term::atom(arinsal_term::atoms::ERROR_INFO).word());
         store_word(*hp, 2, error_info.word());
         let entry = boxed_term(*hp);
         *hp = (*hp).wrapping_add(3);

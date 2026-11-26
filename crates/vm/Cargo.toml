@@ -1,5 +1,5 @@
 [package]
-name = "arinsal-vm"
+name = "arinsal_vm"
 description = "The Arinsal interpreter"
 version.workspace = true
 edition.workspace = true
@@ -11,46 +11,46 @@ workspace = true
 
 [features]
 instr-count = []
-difftest = ["dep:arinsal-difftest"]
-validate-terms = ["arinsal-term/validate-terms"]
+difftest = ["dep:arinsal_difftest"]
+validate-terms = ["arinsal_term/validate-terms"]
 pf-mem-counters = []
 bench-alloc-count = []
 
 [dependencies]
-arinsal-alloc = { path = "../alloc" }
-arinsal-spec.workspace = true
-arinsal-beam.workspace = true
-arinsal-etf.workspace = true
-arinsal-ets.workspace = true
+arinsal_alloc = { path = "../alloc" }
+arinsal_spec.workspace = true
+arinsal_beam.workspace = true
+arinsal_etf.workspace = true
+arinsal_ets.workspace = true
 flate2.workspace = true
 num-traits.workspace = true
-arinsal-zlib-sys.workspace = true
-arinsal-term.workspace = true
-arinsal-args.workspace = true
-arinsal-arith.workspace = true
-arinsal-maps.workspace = true
-arinsal-bits.workspace = true
+arinsal_zlib_sys.workspace = true
+arinsal_term.workspace = true
+arinsal_args.workspace = true
+arinsal_arith.workspace = true
+arinsal_maps.workspace = true
+arinsal_bits.workspace = true
 memchr = "2.7.6"
-arinsal-external = { path = "../external" }
-arinsal-re.workspace = true
-arinsal-nif.workspace = true
-arinsal-drv.workspace = true
-arinsal-nif-file.workspace = true
-arinsal-nif-buffer.workspace = true
-arinsal-nif-zlib.workspace = true
-arinsal-nif-tty.workspace = true
-arinsal-nif-tracer.workspace = true
-arinsal-nif-socket.workspace = true
-arinsal-pterm.workspace = true
-arinsal-float.workspace = true
-arinsal-loader.workspace = true
-arinsal-beamasm = { path = "../beamasm" }
-arinsal-a64 = { path = "../a64" }
-arinsal-beamjit = { path = "../beamjit" }
-arinsal-sched.workspace = true
-arinsal-packet.workspace = true
+arinsal_external = { path = "../external" }
+arinsal_re.workspace = true
+arinsal_nif.workspace = true
+arinsal_drv.workspace = true
+arinsal_nif_file.workspace = true
+arinsal_nif_buffer.workspace = true
+arinsal_nif_zlib.workspace = true
+arinsal_nif_tty.workspace = true
+arinsal_nif_tracer.workspace = true
+arinsal_nif_socket.workspace = true
+arinsal_pterm.workspace = true
+arinsal_float.workspace = true
+arinsal_loader.workspace = true
+arinsal_beamasm = { path = "../beamasm" }
+arinsal_a64 = { path = "../a64" }
+arinsal_beamjit = { path = "../beamjit" }
+arinsal_sched.workspace = true
+arinsal_packet.workspace = true
 smallvec = { version = "1.15.1", features = ["union"] }
-arinsal-difftest = { workspace = true, optional = true }
+arinsal_difftest = { workspace = true, optional = true }
 libc = "0.2"
 rustix = { version = "1.1.5", features = ["event", "fs", "net", "pipe", "process", "stdio", "termios", "time"] }
 signal-hook-mio = { version = "0.2.5", features = ["support-v1_0"] }
@@ -65,12 +65,12 @@ bench = false
 
 [dev-dependencies]
 num-bigint.workspace = true
-arinsal-beamjit = { path = "../beamjit" }
+arinsal_beamjit = { path = "../beamjit" }
 stats_alloc = "0.1.10"
-arinsal-difftest.workspace = true
-arinsal-etf.workspace = true
-arinsal-pterm.workspace = true
-arinsal-term-test-symbols = { path = "../term_test_symbols" }
+arinsal_difftest.workspace = true
+arinsal_etf.workspace = true
+arinsal_pterm.workspace = true
+arinsal_term_test_symbols = { path = "../term_test_symbols" }
 libc = "0.2"
 similar-asserts = "2"
 proptest.workspace = true

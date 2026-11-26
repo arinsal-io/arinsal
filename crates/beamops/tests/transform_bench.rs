@@ -1,5 +1,5 @@
 //! Timing of the generic-op transformation on OTP modules, the largest part of the JIT compile
-//! of the boot modules: `cargo test --release -p arinsal-beamops --test transform_bench --
+//! of the boot modules: `cargo test --release -p arinsal_beamops --test transform_bench --
 //! --ignored --nocapture`.
 use arinsal_term_test_symbols as _;
 

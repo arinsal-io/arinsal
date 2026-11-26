@@ -1,19 +1,19 @@
 [package]
-name = "arinsal-sched"
+name = "arinsal_sched"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-arinsal-alloc = { path = "../alloc" }
-arinsal-term.workspace = true
+arinsal_alloc = { path = "../alloc" }
+arinsal_term.workspace = true
 libc = "0.2.189"
 parking_lot = "0.12.5"
 rustix = { version = "1.1.5", features = ["thread"] }
 
 [dev-dependencies]
-arinsal-term-test-symbols = { path = "../term_test_symbols" }
+arinsal_term_test_symbols = { path = "../term_test_symbols" }
 similar-asserts = "2"
 
 [lints]

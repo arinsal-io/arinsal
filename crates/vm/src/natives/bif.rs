@@ -2216,16 +2216,14 @@ pub(crate) extern "C" fn setelement_3(c_p: *mut ProcessHeader, reg: *mut u64, _i
 }
 
 /// `BIF_P->fvalue = BIF_ARG_1; BIF_ERROR(BIF_P, freason)`.
+// Port of erts/emulator/beam/bif.c:1436-1440,1536-1541,4132-4136
+// (error_1, exit_1, throw_1), OTP-29.1.1.
 #[inline(always)]
 fn primary_exception(c_p: *mut ProcessHeader, reg: *mut u64, freason: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::raw::beam_common_ffi::process_mut(c_p);
     let [reason] = bif_args::<1>(reg);
-    let abi = &mut process.heap.abi;
-    abi.exc.freason = freason;
-    abi.exc.fvalue = reason.word();
-    abi.ftrace = 0;
+    process.heap.abi.exc.fvalue = reason.word();
+    process.heap.abi.exc.freason = freason;
     arinsal_term::THE_NON_VALUE
 }
 
@@ -2707,27 +2705,21 @@ pub(crate) extern "C" fn throw_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
 // Port of erts/emulator/beam/bif.c:1549-1696 (raise_3), OTP-29.1.1.
 pub(crate) extern "C" fn raise_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     use arinsal_term::exc::{EXC_ERROR, EXC_EXIT, EXC_THROWN, EXF_SAVETRACE};
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::raw::beam_common_ffi::process_mut(c_p);
     let [class, value, stacktrace] = bif_args::<3>(reg);
-    let reason = match class.as_atom() {
-        Some(atom) if atom == atoms::ERROR => {
-            process.heap.abi.exc.fvalue = value.word();
-            EXC_ERROR
-        }
-        Some(atom) if atom == atoms::EXIT => {
-            process.heap.abi.exc.fvalue = value.word();
-            EXC_EXIT
-        }
-        Some(atom) if atom == atoms::THROW => {
-            process.heap.abi.exc.fvalue = value.word();
-            EXC_THROWN
-        }
-        _ => return crate::native_hooks::raw(Term::atom(atoms::BADARG)),
-    } & !EXF_SAVETRACE;
+    let reason = if class == Term::atom(atoms::ERROR) {
+        EXC_ERROR
+    } else if class == Term::atom(atoms::EXIT) {
+        EXC_EXIT
+    } else if class == Term::atom(atoms::THROW) {
+        EXC_THROWN
+    } else {
+        return Term::atom(atoms::BADARG).word();
+    };
+    process.heap.abi.exc.fvalue = value.word();
+    let reason = reason & !EXF_SAVETRACE;
     if crate::raw::stacktrace::raise_3_store(&mut process.heap, reason, stacktrace).is_none() {
-        return crate::native_hooks::raw(Term::atom(atoms::BADARG));
+        return Term::atom(atoms::BADARG).word();
     }
     process.heap.abi.exc.freason = reason;
     arinsal_term::THE_NON_VALUE

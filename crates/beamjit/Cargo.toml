@@ -1,5 +1,5 @@
 [package]
-name = "arinsal-beamjit"
+name = "arinsal_beamjit"
 description = "Function-level BEAM to BeamAsm native compiler"
 version.workspace = true
 edition.workspace = true
@@ -11,21 +11,21 @@ build = "build.rs"
 workspace = true
 
 [dependencies]
-arinsal-beam.workspace = true
-arinsal-term.workspace = true
-arinsal-beamops = { path = "../beamops" }
-arinsal-etf.workspace = true
-arinsal-beamasm = { path = "../beamasm" }
-arinsal-a64 = { path = "../a64" }
-arinsal-x64 = { path = "../x64" }
+arinsal_beam.workspace = true
+arinsal_term.workspace = true
+arinsal_beamops = { path = "../beamops" }
+arinsal_etf.workspace = true
+arinsal_beamasm = { path = "../beamasm" }
+arinsal_a64 = { path = "../a64" }
+arinsal_x64 = { path = "../x64" }
 thiserror.workspace = true
 smallvec = "1.15.1"
 
 [build-dependencies]
-arinsal-beamops = { path = "../beamops" }
+arinsal_beamops = { path = "../beamops" }
 
 [dev-dependencies]
-arinsal-term-test-symbols = { path = "../term_test_symbols" }
-arinsal-spec.workspace = true
+arinsal_term_test_symbols = { path = "../term_test_symbols" }
+arinsal_spec.workspace = true
 similar-asserts = "2"
-arinsal-beamasm = { path = "../beamasm", features = ["test-runtime-stubs"] }
+arinsal_beamasm = { path = "../beamasm", features = ["test-runtime-stubs"] }

@@ -166,23 +166,46 @@ impl RunQueueBalance {
         }
     }
 
-    /// Port of erts/emulator/beam/erl_process.h:798 (erts_add_runq_len), OTP-29.1.1: the
-    /// run queue's first entry marks it non-empty (`erts_non_empty_runq`).
+    /// `erts_add_runq_len`, with `rq->mtx` held: the lengths change by plain loads and stores
+    /// (the lock orders the writers); the run queue's first entry marks it non-empty
+    /// (`erts_non_empty_runq`), the first entry of a priority sets its `rq->flags` bit.
+    // Port of erts/emulator/beam/erl_process.h:798-827 (erts_add_runq_len), OTP-29.1.1.
     pub(crate) fn add_len(&self, prio: usize, n: i32) {
-        let previous = self.total_len.fetch_add(n, Ordering::Relaxed);
-        if previous == 0 {
+        let mut len = self.total_len.load(Ordering::Relaxed);
+        if len == 0 {
             self.non_empty_runq();
         }
-        let len = previous + n;
-        raise(&self.total_max_len, len);
-        let len = self.len[prio].fetch_add(n, Ordering::Relaxed) + n;
-        raise(&self.max_len[prio], len);
+        len += n;
+        if self.total_max_len.load(Ordering::Relaxed) < len {
+            self.total_max_len.store(len, Ordering::Relaxed);
+        }
+        self.total_len.store(len, Ordering::Relaxed);
+        let mut len = self.len[prio].load(Ordering::Relaxed);
+        if len == 0 {
+            debug_assert_eq!(self.flags.load(Ordering::Relaxed) & (1 << prio), 0);
+            self.flags.fetch_or(1 << prio, Ordering::Release);
+        }
+        len += n;
+        if self.max_len[prio].load(Ordering::Relaxed) < len {
+            self.max_len[prio].store(len, Ordering::Relaxed);
+        }
+        self.len[prio].store(len, Ordering::Release);
     }
 
-    /// Port of erts/emulator/beam/erl_process.h:836 (erts_sub_runq_len), OTP-29.1.1.
+    /// `erts_sub_runq_len`, with `rq->mtx` held: plain loads and stores; the last entry of a
+    /// priority clears its `rq->flags` bit.
+    // Port of erts/emulator/beam/erl_process.h:836-858 (erts_sub_runq_len), OTP-29.1.1.
     pub(crate) fn sub_len(&self, prio: usize, n: i32) {
-        self.total_len.fetch_sub(n, Ordering::Relaxed);
-        self.len[prio].fetch_sub(n, Ordering::Relaxed);
+        let len = self.total_len.load(Ordering::Relaxed) - n;
+        debug_assert!(len >= 0);
+        self.total_len.store(len, Ordering::Relaxed);
+        let len = self.len[prio].load(Ordering::Relaxed) - n;
+        debug_assert!(len >= 0);
+        if len == 0 {
+            debug_assert_ne!(self.flags.load(Ordering::Relaxed) & (1 << prio), 0);
+            self.flags.fetch_and(!(1 << prio), Ordering::Release);
+        }
+        self.len[prio].store(len, Ordering::Release);
     }
 
     /// Publish one priority bit in `rq->flags` while the run-queue mutex is held.
@@ -297,13 +320,6 @@ impl RunQueueBalance {
         }
         let len = self.total_len.load(Ordering::Relaxed);
         self.total_max_len.store(len, Ordering::Relaxed);
-    }
-}
-
-/// `max = max(max, len)` without a write when the maximum already covers `len`.
-fn raise(max: &AtomicI32, len: i32) {
-    if len > max.load(Ordering::Relaxed) {
-        max.fetch_max(len, Ordering::Relaxed);
     }
 }
 

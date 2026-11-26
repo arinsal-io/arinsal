@@ -9,7 +9,7 @@
 #include <pthread.h>
 
 /* Port of erts/emulator/beam/utils.c (erts_get_stacklimit), OTP-29.1.1: the Rust side
- * (arinsal-re ar_re_get_stacklimit) returns the ethr stack limit of the calling thread. */
+ * (arinsal_re ar_re_get_stacklimit) returns the ethr stack limit of the calling thread. */
 extern char *ar_re_get_stacklimit(void);
 
 #define ERTS_PCRE_STACK_MARGIN (10*1024)

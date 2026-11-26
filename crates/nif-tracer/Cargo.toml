@@ -1,5 +1,5 @@
 [package]
-name = "arinsal-nif-tracer"
+name = "arinsal_nif_tracer"
 description = "OTP 29.1.1 erl_tracer NIF library"
 version.workspace = true
 edition.workspace = true
@@ -10,10 +10,10 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-arinsal-nif.workspace = true
-arinsal-term.workspace = true
+arinsal_nif.workspace = true
+arinsal_term.workspace = true
 
 [dev-dependencies]
-arinsal-term-test-symbols = { path = "../term_test_symbols" }
-arinsal-vm = { path = "../vm" }
+arinsal_term_test_symbols = { path = "../term_test_symbols" }
+arinsal_vm = { path = "../vm" }
 similar-asserts = "2"

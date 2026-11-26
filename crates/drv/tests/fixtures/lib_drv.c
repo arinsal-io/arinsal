@@ -1,4 +1,4 @@
-/* Library API driver for the arinsal-drv differential test: exercises driver_alloc,
+/* Library API driver for the arinsal_drv differential test: exercises driver_alloc,
  * driver binaries, the port queue, outputv/output_binary, erl_drv_output_term /
  * send_term, process monitors, threads and locks, port data locks, system info,
  * time, environment, dynamic library calls, add/remove_driver_entry, lock_driver

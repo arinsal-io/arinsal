@@ -80,13 +80,6 @@ impl Task for Process {
                     - std::ptr::from_mut(process.native_header()).addr(),
                 crate::process::PROCESS_STATE_OFFSET
             );
-            // Port of erts/emulator/beam/erl_process.c:10232 (`p->scheduler_data = esdp`; the
-            // scheduler number process_info reports is `esdp->no`), OTP-29.1.1.
-            crate::proc_create::raw::erts_psd_set_word(
-                &process.psd,
-                crate::proc_create::raw::ERTS_PSD_SCHED_ID,
-                ctx.scheduler_id().unwrap_or(0),
-            );
             // `c_p->common` is already present when `erts_schedule` traces the first schedule-in.
             // Attach its direct view before trace emission, which reads trace flags and refs.
             if process.signal_probe().is_none()
@@ -146,11 +139,9 @@ impl Task for Process {
                 if !process.schedule_in_admit(ctx) {
                     return false;
                 }
-                let data = arinsal_sched::erts_sched_registers(esdp);
-                let slice = data
+                arinsal_sched::erts_sched_registers(esdp)
                     .registers
                     .with(|reg| super::executor_run::schedule_in_native(process, ctx, reg));
-                data.slice.set(Some(slice));
             }
             true
         })
@@ -452,22 +443,17 @@ impl Process {
     }
 
     /// The x86 generated process_main's `do_schedule` of the slice the process ran natively,
-    /// before it calls erts_schedule: the native exit of the slice's last entry, with the
-    /// outcome left in `p->state`, `c_p->i`, `c_p->arity` and `c_p->fcalls`.
+    /// before it calls erts_schedule. The generated code stored `c_p->i`, `c_p->arity` and
+    /// `c_p->fcalls`; the outcome erts_schedule's schedule-out reads is in `p->state` (a wait
+    /// cleared ACTIVE, dirty work set DIRTY_*_PROC, a terminated process is FREE or keeps
+    /// `p->u.terminate`). Only the heap's generated-code mark ends here.
     // Port of erts/emulator/beam/jit/x86/process_main.cpp (context_switch /
     // context_switch_simplified / do_schedule store `c_p->i`, `c_p->arity`, `c_p->fcalls`,
     // then `calls = REDS_IN - FCALLS`, `erts_schedule(NULL, c_p, calls)`), OTP-29.1.1.
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fn do_schedule(&mut self, ctx: &mut RunCtx<'_, crate::Process>) {
-        let data = arinsal_sched::erts_sched_registers(ctx.esdp());
-        let slice = data
-            .slice
-            .take()
-            .expect("do_schedule: the process ran a native slice");
-        let result = data
-            .registers
-            .with(|reg| super::executor_run::schedule_out_native(self, ctx, reg, slice));
-        self.slice_out(ctx, result);
+    #[inline(always)]
+    pub(crate) fn do_schedule(&mut self) {
+        self.heap.set_native_allocation(false);
     }
 
     /// `erts_proc_sched_data(c_p)->virtual_reds += reds`.

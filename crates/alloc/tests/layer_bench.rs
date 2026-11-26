@@ -1,5 +1,5 @@
 //! Timing of each allocator layer on one workload, through the public API only so the library is
-//! built without its test-only counters: `cargo test --release -p arinsal-alloc --test layer_bench
+//! built without its test-only counters: `cargo test --release -p arinsal_alloc --test layer_bench
 //! -- --ignored --nocapture`.
 
 use arinsal_alloc::alloc_util::{AllocUtil, AllocUtilOptions, Strategy};
@@ -246,7 +246,7 @@ fn alloc_util_split(background: bool) -> (f64, f64) {
 }
 
 #[test]
-#[ignore = "timing: cargo test --release -p arinsal-alloc --test layer_bench -- --ignored --nocapture"]
+#[ignore = "timing: cargo test --release -p arinsal_alloc --test layer_bench -- --ignored --nocapture"]
 fn layer_bench() {
     std::thread::spawn(|| {
         assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
@@ -284,7 +284,7 @@ fn layer_bench() {
 
 /// The `enif_alloc(160)` + `enif_free` pair of issue #49 at each layer, in ns per pair.
 #[test]
-#[ignore = "timing: cargo test --release -p arinsal-alloc --test layer_bench pair160 -- --ignored --nocapture"]
+#[ignore = "timing: cargo test --release -p arinsal_alloc --test layer_bench pair160 -- --ignored --nocapture"]
 fn pair160() {
     std::thread::spawn(|| {
         assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));

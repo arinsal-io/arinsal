@@ -215,10 +215,8 @@ pub trait ModuleEnv {
     fn big_to_float_helper(&self) -> arinsal_beamasm::float::BigToFloat {
         unused_big_to_float
     }
-    /// Runtime hook pairing an error reason with its stacktrace for `catch_end`.
-    fn add_stacktrace_helper(&self) -> arinsal_beamasm::catch::AddStacktraceHook {
-        unused_add_stacktrace
-    }
+    /// Process-wide `catch_end_shared` fragment.
+    fn catch_end_shared(&self) -> usize;
     /// Runtime entry points for `apply/2`. `apply` / `fixed_apply` are the erts C symbols.
     fn apply_runtime(&self) -> arinsal_beamasm::misc::ApplyRuntime {
         arinsal_beamasm::misc::ApplyRuntime {
@@ -283,14 +281,6 @@ impl<E: ModuleEnv + ?Sized> crate::beam_asm::LoaderEnv for E {
             .then_some((export as u64, bif as u64))
             .ok_or_else(|| "no erlang:send/2 BIF entry".into())
     }
-}
-
-extern "C" fn unused_add_stacktrace(
-    _process: *mut ProcessHeader,
-    _reason: u64,
-    _trace: u64,
-) -> u64 {
-    0
 }
 
 extern "C" fn unused_recv_reserve(_process: *mut ProcessHeader) -> u64 {
@@ -3311,7 +3301,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 }
                 erts_tables::GENOP_CATCH_END_1 => {
                     count(1)?;
-                    assembler.emit_catch_end(value(0)?, env.add_stacktrace_helper())
+                    assembler.emit_catch_end(value(0)?, env.catch_end_shared())
                 }
                 erts_tables::GENOP_TRY_CASE_1 => {
                     count(1)?;

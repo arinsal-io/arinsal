@@ -143,6 +143,40 @@ impl<T: Task> ProcSchedData<T> {
     pub(super) fn is_set(&self) -> bool {
         !self.0.get().is_null()
     }
+
+    /// The value of `p->scheduler_data`, to reach the scheduler data after the borrow of the
+    /// process ends (the C caller of `erts_schedule` holds only `Process *`).
+    pub fn addr(&self) -> SchedDataAddr<T> {
+        SchedDataAddr(self.0.get())
+    }
+}
+
+/// A value read from `p->scheduler_data` (possibly null).
+pub struct SchedDataAddr<T: Task>(*const ErtsSchedulerData<T>);
+
+impl<T: Task> Clone for SchedDataAddr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: Task> Copy for SchedDataAddr<T> {}
+
+/// Runs `f` on the scheduler data at `data`, or returns `None` when it is null.
+#[inline]
+pub(super) fn with_addr<T: Task, R>(
+    data: SchedDataAddr<T>,
+    f: impl for<'a> FnOnce(&'a ErtsSchedulerData<T>) -> R,
+) -> Option<R> {
+    if data.0.is_null() {
+        return None;
+    }
+    // SAFETY: a `SchedDataAddr` is only read from `p->scheduler_data` (`ProcSchedData::addr`),
+    // which `set` stores at the schedule-in of a slice (erts_schedule) and clears at its
+    // schedule-out; the process is reached only by the code of its slice on that scheduler
+    // thread, which keeps its data in place, reached only by shared reference, for its whole
+    // life. The reference cannot outlive `f`.
+    Some(f(unsafe { &*data.0 }))
 }
 
 /// Runs `f` on `c_p` and the scheduler data `c_p->scheduler_data` points to, or returns
@@ -174,11 +208,9 @@ where
 {
     let data = c_p
         .scheduler_data()
-        .map_or(std::ptr::null(), |slot| slot.0.get());
-    if data.is_null() {
+        .map_or(SchedDataAddr(std::ptr::null()), ProcSchedData::addr);
+    if data.0.is_null() {
         return Err(f);
     }
-    // SAFETY: `with_proc`'s scheduler lifetime applies; this shared form only passes the
-    // scheduler data by shared reference.
-    Ok(f(unsafe { &*data }))
+    Ok(with_addr(data, f).expect("p->scheduler_data is set"))
 }

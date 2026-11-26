@@ -6,14 +6,22 @@ use arinsal_difftest::{CallResult, RefErl};
 
 const TARGET_V1: &str = r#"
 -module(hot_load_target).
--export([value/0]).
+-export([value/0, caught/1]).
 value() -> one.
+caught(Fun) ->
+    try Fun()
+    catch throw:Reason -> {one, Reason}
+    end.
 "#;
 
 const TARGET_V2: &str = r#"
 -module(hot_load_target).
--export([value/0]).
+-export([value/0, caught/1]).
 value() -> two.
+caught(Fun) ->
+    try Fun()
+    catch throw:Reason -> {two, Reason}
+    end.
 "#;
 
 const DRIVER: &str = r#"
@@ -25,13 +33,17 @@ run() -> run(?V1, ?V2).
 run(V1, V2) ->
     {module, hot_load_target} = erlang:load_module(hot_load_target, V1),
     One = hot_load_target:value(),
-    {module, hot_load_target} = erlang:load_module(hot_load_target, V2),
+    OldCatch = hot_load_target:caught(fun() ->
+        {module, hot_load_target} = erlang:load_module(hot_load_target, V2),
+        throw(old_catch)
+    end),
     Two = hot_load_target:value(),
+    NewCatch = hot_load_target:caught(fun() -> throw(new_catch) end),
     Old = erlang:check_old_code(hot_load_target),
     Deleted = code:delete(hot_load_target),
     Purged = code:purge(hot_load_target),
     After = catch hot_load_target:value(),
-    {One, Two, Old, Deleted, Purged, After}.
+    {One, Two, OldCatch, NewCatch, Old, Deleted, Purged, After}.
 "#;
 
 #[test]

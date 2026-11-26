@@ -1,5 +1,5 @@
 [package]
-name = "arinsal-difftest"
+name = "arinsal_difftest"
 description = "Differential testing against the reference erl"
 version.workspace = true
 edition.workspace = true
@@ -15,13 +15,13 @@ default = ["full-etf"]
 full-etf = []
 
 [dependencies]
-arinsal-arith.workspace = true
-arinsal-etf.workspace = true
-arinsal-sched.workspace = true
-arinsal-term.workspace = true
+arinsal_arith.workspace = true
+arinsal_etf.workspace = true
+arinsal_sched.workspace = true
+arinsal_term.workspace = true
 libc = "0.2.189"
 proptest.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-arinsal-term-test-symbols = { path = "../term_test_symbols" }
+arinsal_term_test_symbols = { path = "../term_test_symbols" }

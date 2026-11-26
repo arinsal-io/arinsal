@@ -86,7 +86,7 @@ fn net_kernel_start_stop_start_matches_erl() {
     let binary = arinsal_binary();
     assert!(
         binary.exists(),
-        "build the release binary first: cargo build --release -p arinsal-cli"
+        "build the release binary first: cargo build --release -p arinsal_erl_main"
     );
     let expected = run(std::path::Path::new("erl"), &script("e"));
     let actual = run(&binary, &script("a"));

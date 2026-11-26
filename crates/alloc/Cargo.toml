@@ -1,5 +1,5 @@
 [package]
-name = "arinsal-alloc"
+name = "arinsal_alloc"
 description = "ERTS memory mapping and segment allocation"
 version.workspace = true
 edition.workspace = true

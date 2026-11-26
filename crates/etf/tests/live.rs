@@ -1,4 +1,4 @@
-//! Run with `cargo test -p arinsal-etf --test live -- --ignored`.
+//! Run with `cargo test -p arinsal_etf --test live -- --ignored`.
 use arinsal_etf::{EncodeOptions, OwnedTerm, decode, encode};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};

@@ -190,7 +190,7 @@ mod alloc_atoms;
 #[path = "alloc_info.rs"]
 pub(crate) mod alloc_info;
 
-// Header subtags from arinsal-term/src/lib.rs. They are crate-private there.
+// Header subtags from arinsal_term/src/lib.rs. They are crate-private there.
 const ARITY: u64 = 0x00;
 const FUN: u64 = 0x14;
 const RECORD: u64 = 0x1c;

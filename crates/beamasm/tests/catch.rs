@@ -33,18 +33,23 @@ extern "C" fn gc_stub(_: *mut ProcessHeader, _: usize, _: *mut u64, _: i32, _: i
 }
 
 /// The process-wide fragments (`ga`), built once as the VM builds them.
-fn yield_entries() -> arinsal_beamasm::beam_asm_global::YieldEntries {
+fn global_assembler() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
     use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
     static GLOBAL: std::sync::OnceLock<BeamGlobalAssembler> = std::sync::OnceLock::new();
-    GLOBAL
-        .get_or_init(|| {
-            common::global_assembler(
-                STATE_OFFSET,
-                gc_stub as *const () as usize,
-                Default::default(),
-            )
-        })
-        .yield_entries()
+    GLOBAL.get_or_init(|| {
+        common::global_assembler(
+            STATE_OFFSET,
+            gc_stub as *const () as usize,
+            arinsal_beamasm::dispatch::DispatchRuntimeHelpers {
+                add_stacktrace: add_stacktrace_stub as *const () as usize,
+                ..Default::default()
+            },
+        )
+    })
+}
+
+fn yield_entries() -> arinsal_beamasm::beam_asm_global::YieldEntries {
+    global_assembler().yield_entries()
 }
 
 extern "C" fn add_stacktrace_stub(_: *mut ProcessHeader, reason: u64, _: u64) -> u64 {
@@ -148,7 +153,7 @@ fn native_catch() {
     asm.emit_i_func_label(1).unwrap();
     asm.allocate(3, 0).unwrap();
     asm.emit_catch(ArgVal::Y(0), 2).unwrap();
-    asm.emit_catch_end(ArgVal::Y(0), add_stacktrace_stub)
+    asm.emit_catch_end(ArgVal::Y(0), global_assembler().catch_end_shared())
         .unwrap();
     asm.deallocate(3).unwrap();
     finish(&mut asm);
@@ -278,7 +283,7 @@ fn native_catch_returns_exit_tuple_from_handler() {
     )
     .unwrap();
     asm.emit_i_func_label(2).unwrap();
-    asm.emit_catch_end(ArgVal::Y(0), add_stacktrace_stub)
+    asm.emit_catch_end(ArgVal::Y(0), global_assembler().catch_end_shared())
         .unwrap();
     asm.deallocate(3).unwrap();
     finish(&mut asm);
@@ -317,7 +322,7 @@ fn native_catch_end() {
     asm.emit_i_func_label(1).unwrap();
     asm.allocate(3, 0).unwrap();
     asm.emit_catch(ArgVal::Y(0), 2).unwrap();
-    asm.emit_catch_end(ArgVal::Y(0), add_stacktrace_stub)
+    asm.emit_catch_end(ArgVal::Y(0), global_assembler().catch_end_shared())
         .unwrap();
     asm.deallocate(3).unwrap();
     finish(&mut asm);

@@ -29,7 +29,7 @@ fn standard_io_port_is_registered_and_orders_below_binary() {
 
 fn compare_boot_ports(eval: &str, label: &str) {
     let arinsal = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/arinsal");
-    assert!(arinsal.is_file(), "build arinsal-cli before this test");
+    assert!(arinsal.is_file(), "build arinsal_erl_main before this test");
     let run = |program: &Path| {
         let output = Command::new("timeout")
             .args(["--kill-after=3", "90"])

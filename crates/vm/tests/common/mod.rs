@@ -130,11 +130,11 @@ pub(crate) fn erl_once(module: &str, source: &str, expr: &str) -> Option<arinsal
 
 /// The arinsal result of `expr` in a one-shot CLI with the `beam` of `module` on the code path.
 /// The CLI is the `arinsal` binary next to the test executable, as `port_exec_helper` finds it.
-/// Panics when that binary is missing: build it with `cargo build -p arinsal-cli`.
+/// Panics when that binary is missing: build it with `cargo build -p arinsal_erl_main`.
 #[allow(dead_code)]
 pub(crate) fn arinsal_once(module: &str, beam: &[u8], expr: &str) -> arinsal_etf::OwnedTerm {
     let cli =
-        arinsal_cli_binary().expect("arinsal CLI not built; run `cargo build -p arinsal-cli`");
+        arinsal_binary().expect("arinsal CLI not built; run `cargo build -p arinsal_erl_main`");
     let dir =
         std::env::temp_dir().join(format!("arinsal-cli-once-{}-{module}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create one-shot code dir");
@@ -184,7 +184,7 @@ fn replace_symlink(src: &std::path::Path, dest: &std::path::Path) {
         .unwrap_or_else(|error| panic!("link {} -> {}: {error}", dest.display(), src.display()));
 }
 
-fn arinsal_cli_binary() -> Option<std::path::PathBuf> {
+fn arinsal_binary() -> Option<std::path::PathBuf> {
     let executable = std::env::current_exe().ok()?;
     let mut directory = executable.parent();
     while let Some(parent) = directory {
@@ -319,12 +319,12 @@ pub(crate) fn load_fresh(vm: &mut arinsal_vm::Vm, beam: &[u8]) {
 /// Run `expr` in a separate `arinsal` OS process, as an erts test runs a peer node: `flags` are
 /// emulator flags (`+D`), `beams` are put on the code path. For cases that need a fresh node or
 /// different emulator flags; the test binary's own node stays untouched. Panics when the
-/// `arinsal` binary is missing (`cargo build -p arinsal-cli`).
+/// `arinsal` binary is missing (`cargo build -p arinsal_erl_main`).
 #[allow(dead_code)]
 pub(crate) fn peer_eval(flags: &[&str], beams: &[&[u8]], expr: &str) -> arinsal_etf::OwnedTerm {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let cli =
-        arinsal_cli_binary().expect("arinsal CLI not built; run `cargo build -p arinsal-cli`");
+        arinsal_binary().expect("arinsal CLI not built; run `cargo build -p arinsal_erl_main`");
     let dir = std::env::temp_dir().join(format!(
         "arinsal-peer-{}-{}",
         std::process::id(),
@@ -364,6 +364,6 @@ pub(crate) fn peer_eval_dir(
     expr: &str,
 ) -> arinsal_etf::OwnedTerm {
     let cli =
-        arinsal_cli_binary().expect("arinsal CLI not built; run `cargo build -p arinsal-cli`");
+        arinsal_binary().expect("arinsal CLI not built; run `cargo build -p arinsal_erl_main`");
     eval_once(&cli, flags, dir, expr).unwrap_or_else(|| panic!("arinsal peer failed for {expr}"))
 }

@@ -1,5 +1,5 @@
 [package]
-name = "arinsal-beamops"
+name = "arinsal_beamops"
 description = "BeamAsm specific-op rewriting rules"
 version.workspace = true
 edition.workspace = true
@@ -11,12 +11,12 @@ build = "build.rs"
 workspace = true
 
 [dependencies]
-arinsal-beam.workspace = true
-arinsal-etf.workspace = true
-arinsal-spec.workspace = true
-arinsal-term.workspace = true
+arinsal_beam.workspace = true
+arinsal_etf.workspace = true
+arinsal_spec.workspace = true
+arinsal_term.workspace = true
 smallvec = "1.15.1"
 
 [dev-dependencies]
-arinsal-term-test-symbols = { path = "../term_test_symbols" }
+arinsal_term_test_symbols = { path = "../term_test_symbols" }
 similar-asserts = "2"

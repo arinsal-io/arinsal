@@ -1,4 +1,4 @@
-/* Smoke driver for the arinsal-drv differential test. Built as `smoke_drv`
+/* Smoke driver for the arinsal_drv differential test. Built as `smoke_drv`
  * (output), with -DSMOKE_OUTPUTV as `smoke_v_drv` (outputv), and with
  * -DDRV_NAME / -DDRV_MAJOR overrides for load error cases. */
 #include <erl_driver.h>

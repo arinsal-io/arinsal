@@ -9,8 +9,8 @@
 
 mod raw;
 
-pub use raw::ProcSchedData;
 pub(crate) use raw::with_head;
+pub use raw::{ProcSchedData, SchedDataAddr};
 
 use crate::{ErtsSchedulerData, SchedulerType, Task};
 
@@ -100,6 +100,18 @@ pub fn erts_proc_sched_data<T: Task, R>(
         Ok(result) => Some(result),
         Err(f) => raw::with::<T, R>(|esdp| f(c_p, esdp)),
     }
+}
+
+/// `erts_proc_sched_data(p)` for the `Process *` of a C caller on a normal scheduler: `f` on
+/// the `p->scheduler_data` the caller read, `None` when it is null.
+// Port of erts/emulator/beam/erl_process.c:9630-9640 (erts_schedule: `esdp =
+// p->scheduler_data` when `p` is non-NULL), OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_proc_sched_data_addr<T: Task, R>(
+    esdp: raw::SchedDataAddr<T>,
+    f: impl for<'a> FnOnce(&'a ErtsSchedulerData<T>) -> R,
+) -> Option<R> {
+    raw::with_addr(esdp, f)
 }
 
 /// Runs `f` on the scheduler data reached through `c_p->scheduler_data`, or through the

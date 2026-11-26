@@ -269,6 +269,25 @@ pub(crate) fn copy_shallow<H: HeapAlloc + ?Sized>(
     Ok(Term(root.0.wrapping_add(offset)))
 }
 
+/// `br->val` of an off-heap bitstring: the address of its `Binary`, read without taking a
+/// count; `None` for a heap bitstring (erts: `br == NULL`). The term keeps the `Binary` alive,
+/// so the address may be used only while the term is live, or after an own count was taken.
+// Port of erts/emulator/beam/erl_bits.h (ERTS_GET_BITSTRING_REF / ERTS_PIN_BITSTRING:
+// `br->val`), OTP-29.1.1.
+#[inline]
+pub fn bitstring_br_val(term: Term) -> Option<NonNull<u64>> {
+    if term.header()? & 63 != SUB_BITS {
+        return None;
+    }
+    // SAFETY: a live SUB_BITS holds its original term in word four.
+    let original = Term(unsafe { *term.raw_ptr().add(4) });
+    if original.header()? & 63 != BIN_REF {
+        return None;
+    }
+    // SAFETY: a live BinRef holds the address of its Binary in word one.
+    NonNull::new(unsafe { *original.raw_ptr().add(1) } as *mut u64)
+}
+
 /// Allocate an ordinary local reference before invoking the callback that returns its numbers.
 // Port of erts/emulator/beam/erl_bif_unique.c (`make_ref_0`), OTP-29.1.1.
 pub fn local_ref_with_ids(
