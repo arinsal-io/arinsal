@@ -653,12 +653,11 @@ fn compare_in(module: &str, source: &str, function: &str) -> Option<(String, Str
     let beam = reference
         .compile_named(module, source, &[])
         .unwrap_or_else(|error| panic!("compile {module}: {error:?}"));
-    let dir = std::env::temp_dir().join(format!("{module}_{}_{function}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = arinsal_difftest::ScratchDir::new(&format!("{module}_{function}"));
     std::fs::write(dir.join(format!("{module}.beam")), beam).unwrap();
     let (erl_ok, expected) = run(Path::new("erl"), &dir, module, function);
     let (ok, actual) = run(&arinsal, &dir, module, function);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(dir);
     assert!(erl_ok, "erl failed in {function}: {expected}");
     assert!(ok, "arinsal failed in {function}: {actual}");
     similar_asserts::assert_eq!(expected, actual, "{function}");

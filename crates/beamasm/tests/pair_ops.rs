@@ -18,6 +18,7 @@ fn run(
     setup: impl FnOnce(&mut [u64; 64], &mut SchedulerRegisters),
 ) -> ([u64; 1024], [u64; 64], *const u64) {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_raw(|e| e.mov_reg(Gpr::x(24), Gpr::x(30))).unwrap();
     emit(&mut asm);
@@ -207,6 +208,7 @@ fn get_tuple_element_swap_is_a_move_and_a_load() {
 
 fn tail_call_through_frame(deallocate: u32, src_index: u32, expected_bytes: usize) {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.allocate(deallocate, 0).unwrap();

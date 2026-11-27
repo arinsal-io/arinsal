@@ -481,7 +481,6 @@ impl ThreadSpecificAllocators {
                 request_count: AtomicUsize::new(0),
             })
             .collect();
-        let progress = crate::sspa::progress_ops();
         Self {
             scheduler_instances,
             instances: allocators
@@ -494,7 +493,7 @@ impl ThreadSpecificAllocators {
                         fix_shrink_scheduled: false,
                         allocator,
                         fix: fix_lists(allocation_type),
-                        ddq: DdHead::new(&ddq[instance], progress),
+                        ddq: DdHead::new(&ddq[instance]),
                     })),
                 })
                 .collect(),
@@ -811,12 +810,11 @@ impl ThreadSpecificAllocators {
     pub fn drain_deallocations(&self, instance: usize) -> Result<usize, AllocError> {
         self.on_owner(instance, move |this, state| {
             let mut count = 0;
-            let progress = crate::sspa::progress_ops();
             let tail = &this.ddq[instance];
             loop {
-                let (freed, _) = this.drain_limited(instance, state, usize::MAX, true)?;
-                count += freed;
-                if !tail.pending(&state.ddq) || !state.ddq.can_advance(tail, progress) {
+                let mut status = DdStatus::default();
+                count += this.drain_limited(instance, state, usize::MAX, Some(&mut status))?;
+                if !tail.pending(&state.ddq) || !state.ddq.can_advance(tail) {
                     break;
                 }
             }
@@ -828,10 +826,11 @@ impl ThreadSpecificAllocators {
     ///
     /// Port of `erts_alcu_check_delayed_dealloc` and `handle_delayed_dealloc` in
     /// erl_alloc_util.c, OTP-29.1.1. The caller must re-arm owner work after thread progress when
-    /// `need_thr_progress` is set; repeating the pass immediately cannot advance `unref_end`.
+    /// `need_thr_progress` is set, using the reported pending epoch when available.
     pub fn flush_deallocations(&self, instance: usize) -> Result<DdStatus, AllocError> {
         self.on_owner(instance, move |this, state| {
-            let (_, status) = this.drain_limited(instance, state, usize::MAX, true)?;
+            let mut status = DdStatus::default();
+            this.drain_limited(instance, state, usize::MAX, Some(&mut status))?;
             Ok(status)
         })
     }
@@ -844,14 +843,18 @@ impl ThreadSpecificAllocators {
     /// erl_alloc.c) and of `erts_alloc_notify_delayed_dealloc`, OTP-29.1.1: the owner calls this
     /// from its aux work and keeps the flag set while queued frees remain. A thread that does
     /// not own a scheduler instance does nothing.
-    pub fn handle_owner_work(&self, instance: usize) -> Result<DdStatus, AllocError> {
+    pub fn handle_owner_work(
+        &self,
+        instance: usize,
+        status: &mut DdStatus,
+    ) -> Result<(), AllocError> {
         if self.lock_free(instance) && thread_alloc_ix() != instance {
-            return Ok(DdStatus::default());
+            return Ok(());
         }
         let mut state = self.lock_instance(instance);
         self.run_requests_on(instance, &mut state);
-        let (_, status) = self.drain_limited(instance, &mut state, OWNER_WORK_DD_LIMIT, true)?;
-        Ok(status)
+        self.drain_limited(instance, &mut state, OWNER_WORK_DD_LIMIT, Some(status))?;
+        Ok(())
     }
 
     /// Runs the requests other threads queued for `instance`, without handling delayed frees.
@@ -1113,7 +1116,7 @@ impl ThreadSpecificAllocators {
 
     #[inline(always)]
     fn drain_delayed(&self, instance: usize, state: &mut Instance) -> Result<(), AllocError> {
-        self.drain_limited(instance, state, DD_OPS_LIM_LOW, false)?;
+        self.drain_limited(instance, state, DD_OPS_LIM_LOW, None)?;
         Ok(())
     }
 
@@ -1140,7 +1143,6 @@ impl ThreadSpecificAllocators {
             allocation.payload_address(),
             Some(dd_info(fix_ix, allocation.size())),
             instance.wrapping_sub(current),
-            crate::sspa::progress_ops(),
         ) {
             notify_owner(instance);
         }
@@ -1152,7 +1154,7 @@ impl ThreadSpecificAllocators {
     /// Port of `handle_delayed_dealloc` (erl_alloc_util.c, OTP-29.1.1): a block is freed here, or
     /// redirected to the instance that owns its carrier now; a homecoming marker takes the
     /// carrier back. A block of a pooled or homecoming carrier takes the carrier back first.
-    /// `want_progress` is `need_thr_progress != NULL`. Blocks of fixed-size types come from the
+    /// `status` carries the optional output parameters. Blocks of fixed-size types come from the
     /// instance's `ddq` (`ddq_dequeue`, then `ddq_check_incoming` once the queue runs dry); the
     /// others and the homecoming markers from the plain queue.
     fn drain_limited(
@@ -1160,18 +1162,19 @@ impl ThreadSpecificAllocators {
         instance: usize,
         state: &mut Instance,
         limit: usize,
-        want_progress: bool,
-    ) -> Result<(usize, DdStatus), AllocError> {
+        mut status: Option<&mut DdStatus>,
+    ) -> Result<usize, AllocError> {
         let mut freed = 0;
-        let mut status = DdStatus::default();
-        let progress = crate::sspa::progress_ops();
+        let mut need_thr_progress = false;
+        let mut more_work = false;
         let tail = &self.ddq[instance];
         let mut ops = 0usize;
         let mut have_checked_incoming = false;
         loop {
             ops = ops.saturating_add(1);
             if ops > limit {
-                if state.ddq.has_dequeueable() {
+                more_work = state.ddq.has_dequeueable();
+                if more_work && let Some(status) = status.as_deref_mut() {
                     status.more_work = true;
                 }
                 break;
@@ -1180,8 +1183,10 @@ impl ThreadSpecificAllocators {
                 if have_checked_incoming {
                     break;
                 }
-                let need = state.ddq.check_incoming(tail, progress);
-                status.need_thr_progress |= need && want_progress;
+                need_thr_progress = state.ddq.check_incoming(tail);
+                if need_thr_progress && let Some(status) = status.as_deref_mut() {
+                    state.ddq.store_earliest_thr_prgr(status);
+                }
                 have_checked_incoming = true;
                 // `goto dequeue`: the check does not count as an operation.
                 ops -= 1;
@@ -1221,16 +1226,17 @@ impl ThreadSpecificAllocators {
             released?;
             freed += 1;
         }
-        if want_progress && !status.need_thr_progress && !status.more_work {
-            let need = state.ddq.check_incoming(tail, progress);
-            status.need_thr_progress |= need;
+        if let Some(status) = status.as_deref_mut()
+            && !need_thr_progress
+            && !more_work
+            && state.ddq.check_incoming(tail)
+        {
+            state.ddq.store_earliest_thr_prgr(status);
         }
         if state.allocator.cpool_enabled() {
-            state
-                .allocator
-                .check_pending_dealloc_carrier(want_progress.then_some(&mut status));
+            state.allocator.check_pending_dealloc_carrier(status);
         }
-        Ok((freed, status))
+        Ok(freed)
     }
 }
 
@@ -1536,6 +1542,7 @@ fn payload_view(handle: InstanceAllocation) -> WordView {
 mod tests {
     use super::*;
     use crate::alloc_util::CRR_ALCTR_FLG_HOMECOMING;
+    use crate::test_progress::{Schedulers, advance, register_current};
     use std::sync::{Arc, Barrier};
     use std::thread;
 
@@ -1789,6 +1796,8 @@ mod tests {
         const OWNERS: usize = 3;
         const ROUNDS: usize = 2000;
         let _serial = registration();
+        arinsal_thr_progress::erts_thr_progress_pre_init();
+        let progress = arinsal_thr_progress::init(OWNERS, OWNERS, 0);
         let allocators = four_instances();
         let start = Arc::new(Barrier::new(OWNERS));
         let all_freed = Arc::new(Barrier::new(OWNERS));
@@ -1800,6 +1809,7 @@ mod tests {
         let workers: Vec<_> = (0..OWNERS)
             .map(|index| {
                 let allocators = Arc::clone(&allocators);
+                let progress = Arc::clone(&progress);
                 let next = senders[(index + 1) % OWNERS].clone();
                 let inbox = receivers[index].take().unwrap();
                 let (start, all_freed, drained) = (
@@ -1810,6 +1820,7 @@ mod tests {
                 thread::spawn(move || {
                     let own = index + 1;
                     assert_eq!(register_thread(ThreadKind::Scheduler(own)), Ok(own));
+                    crate::test_progress::register(&progress, index);
                     start.wait();
                     let mut kept = Vec::new();
                     for round in 0..ROUNDS {
@@ -1834,19 +1845,27 @@ mod tests {
                             allocators.free(handle).unwrap();
                         }
                         if round % 7 == 0 {
-                            allocators.handle_owner_work(own).unwrap();
+                            allocators
+                                .handle_owner_work(own, &mut DdStatus::default())
+                                .unwrap();
+                            arinsal_thr_progress::erts_thr_progress_update();
                         }
                     }
                     drop(next);
-                    for handle in inbox {
+                    while let Ok(handle) =
+                        arinsal_thr_progress::thread_progress_wait(|| inbox.recv())
+                    {
                         allocators.free(handle).unwrap();
                     }
-                    all_freed.wait();
+                    arinsal_thr_progress::thread_progress_wait(|| all_freed.wait());
                     while allocators.pending_deallocations(own) != 0 {
-                        allocators.handle_owner_work(own).unwrap();
+                        allocators
+                            .handle_owner_work(own, &mut DdStatus::default())
+                            .unwrap();
+                        arinsal_thr_progress::erts_thr_progress_update();
                     }
                     allocators.drain_deallocations(own).unwrap();
-                    drained.wait();
+                    arinsal_thr_progress::thread_progress_wait(|| drained.wait());
                 })
             })
             .collect();
@@ -2009,6 +2028,7 @@ mod tests {
             let allocators = Arc::clone(&allocators);
             thread::spawn(move || {
                 assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
+                register_current();
                 let mut parts = vec![Vec::new(), Vec::new(), Vec::new()];
                 for part in &mut parts {
                     for _ in 0..per_thread {
@@ -2019,8 +2039,11 @@ mod tests {
                 go.recv().unwrap();
                 let mut rounds = 0;
                 while allocators.fix_bytes(1, 0).1 != 0 {
-                    allocators.handle_owner_work(1).unwrap();
+                    allocators
+                        .handle_owner_work(1, &mut DdStatus::default())
+                        .unwrap();
                     allocators.drain_deallocations(1).unwrap();
+                    advance();
                     rounds += 1;
                     assert!(rounds < 1_000, "queued blocks never reach the owner");
                 }
@@ -2059,6 +2082,7 @@ mod tests {
     #[test]
     fn passed_index_allocates_on_the_owner_and_queues_a_foreign_free() {
         let _serial = registration();
+        register_current();
         let allocators = four_instances();
         let owner_allocators = Arc::clone(&allocators);
         let (handle, ptr) = thread::spawn(move || {
@@ -2086,7 +2110,7 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(allocators.pending_deallocations(1), 1);
-        assert_eq!(allocators.drain_deallocations(1).unwrap(), 1);
+        similar_asserts::assert_eq!(drain_with_progress(&allocators, 1, advance), 1);
         assert_eq!(allocators.current_blocks_size(), 0);
     }
 
@@ -2099,6 +2123,7 @@ mod tests {
             AllocUtilOptions::default(),
         ));
         let _serial = registration();
+        register_current();
         let allocation = allocators.alloc(24).unwrap();
         let owner = allocation.instance;
         assert_eq!(owner, 0);
@@ -2115,18 +2140,7 @@ mod tests {
         barrier.wait();
         barrier.wait();
         assert_eq!(worker.join().unwrap(), 1);
-        assert_eq!(allocators.drain_deallocations(owner).unwrap(), 1);
-    }
-
-    fn within<T: Send + 'static>(
-        timeout: Duration,
-        work: impl FnOnce() -> T + Send + 'static,
-    ) -> Option<T> {
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = sender.send(work());
-        });
-        receiver.recv_timeout(timeout).ok()
+        similar_asserts::assert_eq!(drain_with_progress(&allocators, owner, advance), 1);
     }
 
     #[test]
@@ -2182,11 +2196,15 @@ mod tests {
             let allocators = Arc::clone(&allocators);
             thread::spawn(move || {
                 assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
+                register_current();
                 let handles: Vec<_> = (0..3).map(|_| allocators.alloc(24).unwrap()).collect();
                 ready_sender.send(handles).unwrap();
                 go.recv().unwrap();
                 while stop.try_recv().is_err() {
-                    allocators.handle_owner_work(1).unwrap();
+                    allocators
+                        .handle_owner_work(1, &mut DdStatus::default())
+                        .unwrap();
+                    arinsal_thr_progress::erts_thr_progress_update();
                     thread::sleep(Duration::from_micros(100));
                 }
             })
@@ -2209,7 +2227,7 @@ mod tests {
 
         allocators.free(handles[0]).unwrap();
         allocators.free(handles[1]).unwrap();
-        assert!(allocators.drain_deallocations(1).unwrap() <= 2);
+        assert!(drain_with_progress(&allocators, 1, || {}) <= 2);
         assert_eq!(allocators.pending_deallocations(1), 0);
         stop_sender.send(()).unwrap();
         owner.join().unwrap();
@@ -2227,6 +2245,7 @@ mod tests {
             let allocators = Arc::clone(&allocators);
             thread::spawn(move || {
                 assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
+                register_current();
                 let handles: Vec<_> = (0..25).map(|_| allocators.alloc(24).unwrap()).collect();
                 ready_sender.send(handles).unwrap();
                 done.recv().unwrap();
@@ -2235,10 +2254,12 @@ mod tests {
                 let mut passes = Vec::new();
                 let mut left = allocators.pending_deallocations(1);
                 while left != 0 && passes.len() < 16 {
-                    let status = allocators.handle_owner_work(1).unwrap();
+                    let mut status = DdStatus::default();
+                    allocators.handle_owner_work(1, &mut status).unwrap();
                     let now = allocators.pending_deallocations(1);
                     passes.push((left - now, status.more_work));
                     left = now;
+                    advance();
                 }
                 (passes, left)
             })
@@ -2276,15 +2297,7 @@ mod tests {
         allocators.free(allocation).unwrap();
     }
 
-    fn pooling_allocators(instances: usize) -> Arc<ThreadSpecificAllocators> {
-        // One managed thread whose progress has passed every value: the pool fetches
-        // (`erts_thr_progress_is_managed_thread`) and empty carriers are released at once.
-        let _ = crate::sspa::install_progress_ops(crate::sspa::ProgressOps {
-            current: |_| 0,
-            later: || 2,
-            has_reached: |_, _| true,
-            is_managed: || true,
-        });
+    fn pooling_allocators(instances: usize) -> (Arc<ThreadSpecificAllocators>, Schedulers) {
         let options = AllocUtilOptions {
             sbct: 32 * 1024 * 1024,
             mmbcs: 4096,
@@ -2298,31 +2311,48 @@ mod tests {
             cpool: Some('H'),
             ..AllocUtilOptions::default()
         };
-        with_scheduler_instances(ThreadSpecificAllocators::new(
+        let schedulers = Schedulers::new(instances - 1);
+        let allocators = with_scheduler_instances(ThreadSpecificAllocators::new(
             instances,
             true,
             Strategy::AoffCbf,
             options,
-        ))
+        ));
+        (allocators, schedulers)
     }
 
-    /// Runs `work` on a thread registered as scheduler `no`, which owns instance `no`.
-    fn on_scheduler<T: Send + 'static>(no: usize, work: impl FnOnce() -> T + Send + 'static) -> T {
-        thread::spawn(move || {
-            assert_eq!(register_thread(ThreadKind::Scheduler(no)), Ok(no));
-            work()
+    fn drain_with_progress(
+        allocators: &ThreadSpecificAllocators,
+        instance: usize,
+        progress: impl Fn(),
+    ) -> usize {
+        let mut freed = 0;
+        while allocators.pending_deallocations(instance) != 0 {
+            freed += allocators.drain_deallocations(instance).unwrap();
+            progress();
+        }
+        freed
+    }
+
+    fn drain_pool_owner(
+        schedulers: &Schedulers,
+        allocators: &Arc<ThreadSpecificAllocators>,
+        instance: usize,
+    ) -> usize {
+        let allocators = Arc::clone(allocators);
+        schedulers.run(instance - 1, move || {
+            drain_with_progress(&allocators, instance, advance)
         })
-        .join()
-        .unwrap()
     }
 
     /// Scheduler instance 1 owns `live` in a non-main carrier, then drains 100 free operations so
     /// `check_abandon_carrier` can run after the `alloc_block` counter reset.
     fn pooled_carrier(
         allocators: &Arc<ThreadSpecificAllocators>,
+        schedulers: &Schedulers,
     ) -> (InstanceAllocation, InstanceAllocation) {
         let allocators = Arc::clone(allocators);
-        on_scheduler(1, move || {
+        schedulers.run(0, move || {
             let first = allocators.alloc(15_500_000).unwrap();
             let live = allocators.alloc(14_000_000).unwrap();
             allocators.write(live, 0, b"carrier migration").unwrap();
@@ -2338,16 +2368,17 @@ mod tests {
     #[test]
     fn abandoned_carrier_migrates_and_its_header_names_the_owner() {
         let _serial = registration();
-        let allocators = pooling_allocators(3);
-        let (first, live) = pooled_carrier(&allocators);
-        let pool_info = allocators.info(1).mbcs_pool.unwrap();
+        let (allocators, schedulers) = pooling_allocators(3);
+        let (first, live) = pooled_carrier(&allocators, &schedulers);
+        let owner_allocators = Arc::clone(&allocators);
+        let pool_info = schedulers.run(0, move || owner_allocators.info(1).mbcs_pool.unwrap());
         assert_eq!(pool_info.carriers, 1);
         assert_eq!(pool_info.blocks, 1);
         // Instance 0 is thread safe, so it has no carrier pool (erts_alcu_start, `ts`).
         assert!(allocators.info(0).mbcs_pool.is_none());
 
         let worker_allocators = Arc::clone(&allocators);
-        on_scheduler(2, move || {
+        schedulers.run(1, move || {
             let mut bytes = [0; 17];
             let used = get_used_allctr(live.allocation.payload_address());
             similar_asserts::assert_eq!((used.instance, used.flags), (1, CRR_ALCTR_FLG_IN_POOL));
@@ -2360,6 +2391,7 @@ mod tests {
             similar_asserts::assert_eq!(worker_allocators.pooled_carrier_count(), 0);
             let used = get_used_allctr(live.allocation.payload_address());
             similar_asserts::assert_eq!((used.instance, used.flags), (2, 0));
+            advance();
             // Abandoned by another instance: back in the pool, and sent home.
             worker_allocators.free(next).unwrap();
             for trigger in triggers {
@@ -2375,16 +2407,17 @@ mod tests {
             similar_asserts::assert_eq!(&bytes, b"carrier migration");
         });
         similar_asserts::assert_eq!(allocators.pending_deallocations(1), 1);
-        similar_asserts::assert_eq!(allocators.drain_deallocations(1).unwrap(), 0);
+        similar_asserts::assert_eq!(drain_pool_owner(&schedulers, &allocators, 1), 0);
         similar_asserts::assert_eq!(allocators.pending_deallocations(1), 0);
         let used = get_used_allctr(live.allocation.payload_address());
         similar_asserts::assert_eq!((used.instance, used.flags), (1, CRR_ALCTR_FLG_IN_POOL));
         similar_asserts::assert_eq!(allocators.pooled_carrier_count(), 1);
-        let pool_info = allocators.info(2).mbcs_pool.unwrap();
+        let worker = Arc::clone(&allocators);
+        let pool_info = schedulers.run(1, move || worker.info(2).mbcs_pool.unwrap());
         similar_asserts::assert_eq!(pool_info.fetch.count, 1);
         similar_asserts::assert_eq!(pool_info.fetch.giga, 0);
         let home = Arc::clone(&allocators);
-        on_scheduler(1, move || {
+        schedulers.run(0, move || {
             // The origin frees into its pooled carrier in place; the emptied carrier leaves
             // the pool.
             home.free(live).unwrap();
@@ -2396,11 +2429,10 @@ mod tests {
     #[test]
     fn foreign_free_of_pooled_block_is_queued_on_origin() {
         let _serial = registration();
-        let allocators = pooling_allocators(3);
-        let (first, live) = pooled_carrier(&allocators);
+        let (allocators, schedulers) = pooling_allocators(3);
+        let (first, live) = pooled_carrier(&allocators, &schedulers);
         let worker_allocators = Arc::clone(&allocators);
-        let queued = within(Duration::from_secs(5), move || {
-            assert_eq!(register_thread(ThreadKind::Scheduler(2)), Ok(2));
+        let queued = schedulers.dispatch(1, move || {
             worker_allocators.free(live).unwrap();
             (
                 worker_allocators.pending_deallocations(1),
@@ -2408,42 +2440,48 @@ mod tests {
             )
         });
         assert_eq!(
-            queued.expect("a foreign free must not wait for the origin"),
+            queued
+                .recv_timeout(Duration::from_secs(5))
+                .expect("a foreign free must not wait for the origin"),
             (1, 1)
         );
-        assert_eq!(allocators.drain_deallocations(1).unwrap(), 1);
+        similar_asserts::assert_eq!(drain_pool_owner(&schedulers, &allocators, 1), 1);
         assert_eq!(allocators.pending_deallocations(1), 0);
         assert_eq!(allocators.pooled_carrier_count(), 0);
         let home = Arc::clone(&allocators);
-        on_scheduler(1, move || home.free(first).unwrap());
+        schedulers.run(0, move || home.free(first).unwrap());
     }
 
     #[test]
     fn foreign_free_does_not_fetch_the_pooled_carrier() {
         let _serial = registration();
-        let allocators = pooling_allocators(3);
-        let (first, live) = pooled_carrier(&allocators);
+        let (allocators, schedulers) = pooling_allocators(3);
+        let (first, live) = pooled_carrier(&allocators, &schedulers);
         let worker_allocators = Arc::clone(&allocators);
-        on_scheduler(2, move || worker_allocators.free(live).unwrap());
+        schedulers.run(1, move || worker_allocators.free(live).unwrap());
         assert_eq!(allocators.pooled_carrier_count(), 1);
-        assert_eq!(allocators.info(2).mbcs_pool.unwrap().fetch.count, 0);
-        allocators.drain_deallocations(1).unwrap();
+        let worker = Arc::clone(&allocators);
+        assert_eq!(
+            schedulers.run(1, move || worker.info(2).mbcs_pool.unwrap().fetch.count),
+            0
+        );
+        drain_pool_owner(&schedulers, &allocators, 1);
         let home = Arc::clone(&allocators);
-        on_scheduler(1, move || home.free(first).unwrap());
+        schedulers.run(0, move || home.free(first).unwrap());
     }
 
     #[test]
     fn homecoming_goes_through_the_origin_queue() {
         let _serial = registration();
-        let allocators = pooling_allocators(3);
-        let (first, live) = pooled_carrier(&allocators);
+        let (allocators, schedulers) = pooling_allocators(3);
+        let (first, live) = pooled_carrier(&allocators, &schedulers);
         let worker_allocators = Arc::clone(&allocators);
-        let result = within(Duration::from_secs(5), move || {
-            assert_eq!(register_thread(ThreadKind::Scheduler(2)), Ok(2));
+        let result = schedulers.dispatch(1, move || {
             let next = worker_allocators.alloc(1_500_000).unwrap();
             let triggers: Vec<_> = (0..99)
                 .map(|_| worker_allocators.alloc(4096).unwrap())
                 .collect();
+            advance();
             worker_allocators.free(next).unwrap();
             for trigger in triggers {
                 worker_allocators.free(trigger).unwrap();
@@ -2455,15 +2493,16 @@ mod tests {
             worker_allocators.free(live).unwrap();
             (sent_home, worker_allocators.pending_deallocations(1))
         });
-        let (sent_home, queued) =
-            result.expect("sending a carrier home must not wait for the origin");
+        let (sent_home, queued) = result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("sending a carrier home must not wait for the origin");
         similar_asserts::assert_eq!(sent_home, (1, 1));
         similar_asserts::assert_eq!(queued, 2);
-        similar_asserts::assert_eq!(allocators.drain_deallocations(1).unwrap(), 1);
+        similar_asserts::assert_eq!(drain_pool_owner(&schedulers, &allocators, 1), 1);
         similar_asserts::assert_eq!(allocators.pending_deallocations(1), 0);
         similar_asserts::assert_eq!(allocators.pooled_carrier_count(), 0);
         let home = Arc::clone(&allocators);
-        on_scheduler(1, move || home.free(first).unwrap());
+        schedulers.run(0, move || home.free(first).unwrap());
     }
 
     #[test]
@@ -2471,15 +2510,16 @@ mod tests {
         static HOME: AtomicUsize = AtomicUsize::new(usize::MAX);
         let _ = set_owner_notifier(|instance| HOME.store(instance, Ordering::Relaxed), |_| {});
         let _serial = registration();
-        let allocators = pooling_allocators(3);
-        let (first, live) = pooled_carrier(&allocators);
+        let (allocators, schedulers) = pooling_allocators(3);
+        let (first, live) = pooled_carrier(&allocators, &schedulers);
         HOME.store(usize::MAX, Ordering::Relaxed);
         let worker_allocators = Arc::clone(&allocators);
-        let queued = on_scheduler(2, move || {
+        let queued = schedulers.run(1, move || {
             let next = worker_allocators.alloc(1_500_000).unwrap();
             let triggers: Vec<_> = (0..99)
                 .map(|_| worker_allocators.alloc(4096).unwrap())
                 .collect();
+            advance();
             worker_allocators.free(next).unwrap();
             for trigger in triggers {
                 worker_allocators.free(trigger).unwrap();
@@ -2488,9 +2528,9 @@ mod tests {
         });
         similar_asserts::assert_eq!(queued, 1);
         similar_asserts::assert_eq!(HOME.load(Ordering::Relaxed), 1);
-        allocators.drain_deallocations(1).unwrap();
+        drain_pool_owner(&schedulers, &allocators, 1);
         let home = Arc::clone(&allocators);
-        on_scheduler(1, move || {
+        schedulers.run(0, move || {
             home.free(live).unwrap();
             home.free(first).unwrap();
         });
@@ -2499,14 +2539,15 @@ mod tests {
     #[test]
     fn last_block_of_a_carrier_abandoned_again_goes_to_the_origin() {
         let _serial = registration();
-        let allocators = pooling_allocators(3);
-        let (first, live) = pooled_carrier(&allocators);
+        let (allocators, schedulers) = pooling_allocators(3);
+        let (first, live) = pooled_carrier(&allocators, &schedulers);
         let worker_allocators = Arc::clone(&allocators);
-        let queued = on_scheduler(2, move || {
+        let queued = schedulers.run(1, move || {
             let next = worker_allocators.alloc(1_500_000).unwrap();
             let triggers: Vec<_> = (0..99)
                 .map(|_| worker_allocators.alloc(4096).unwrap())
                 .collect();
+            advance();
             for trigger in triggers {
                 worker_allocators.free(trigger).unwrap();
             }
@@ -2522,32 +2563,32 @@ mod tests {
             worker_allocators.pending_deallocations(1)
         });
         similar_asserts::assert_eq!(queued, 2, "the homecoming carrier and its last block");
-        similar_asserts::assert_eq!(allocators.drain_deallocations(1).unwrap(), 1);
+        similar_asserts::assert_eq!(drain_pool_owner(&schedulers, &allocators, 1), 1);
         similar_asserts::assert_eq!(allocators.pending_deallocations(1), 0);
         similar_asserts::assert_eq!(allocators.pooled_carrier_count(), 0);
         let home = Arc::clone(&allocators);
-        on_scheduler(1, move || home.free(first).unwrap());
+        schedulers.run(0, move || home.free(first).unwrap());
     }
 
     #[test]
     fn block_queued_on_origin_is_redirected_when_the_carrier_moved_on() {
         let _serial = registration();
-        let allocators = pooling_allocators(4);
-        let (first, live) = pooled_carrier(&allocators);
+        let (allocators, schedulers) = pooling_allocators(4);
+        let (first, live) = pooled_carrier(&allocators, &schedulers);
         let freer_allocators = Arc::clone(&allocators);
-        on_scheduler(2, move || freer_allocators.free(live).unwrap());
+        schedulers.run(1, move || freer_allocators.free(live).unwrap());
         assert_eq!(allocators.pending_deallocations(1), 1);
         let taker_allocators = Arc::clone(&allocators);
-        let next = on_scheduler(3, move || taker_allocators.alloc(1_500_000).unwrap());
+        let next = schedulers.run(2, move || taker_allocators.alloc(1_500_000).unwrap());
         assert_eq!(allocators.pooled_carrier_count(), 0);
-        assert_eq!(allocators.drain_deallocations(1).unwrap(), 0);
+        similar_asserts::assert_eq!(drain_pool_owner(&schedulers, &allocators, 1), 0);
         assert_eq!(allocators.pending_deallocations(1), 0);
         assert_eq!(allocators.pending_deallocations(3), 1);
-        assert_eq!(allocators.drain_deallocations(3).unwrap(), 1);
+        similar_asserts::assert_eq!(drain_pool_owner(&schedulers, &allocators, 3), 1);
         let taker_allocators = Arc::clone(&allocators);
-        on_scheduler(3, move || taker_allocators.free(next).unwrap());
+        schedulers.run(2, move || taker_allocators.free(next).unwrap());
         let home = Arc::clone(&allocators);
-        on_scheduler(1, move || home.free(first).unwrap());
+        schedulers.run(0, move || home.free(first).unwrap());
     }
 
     /// Every place that takes an instance lock, with the reason the caller owns the instance.
@@ -2600,13 +2641,14 @@ mod tests {
         let owner_allocators = Arc::clone(&allocators);
         let owner = thread::spawn(move || {
             assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
+            register_current();
             let handle = owner_allocators.alloc(64).unwrap();
             let pattern: Vec<u8> = (0..64).collect();
             owner_allocators.write(handle, 0, &pattern).unwrap();
             owned_tx.send((handle, pattern)).unwrap();
             done_rx.recv().unwrap();
             assert_eq!(owner_allocators.pending_deallocations(1), 1);
-            assert_eq!(owner_allocators.drain_deallocations(1).unwrap(), 1);
+            similar_asserts::assert_eq!(drain_with_progress(&owner_allocators, 1, advance), 1);
             assert_eq!(owner_allocators.pending_deallocations(1), 0);
         });
         let (handle, pattern) = owned_rx.recv().unwrap();

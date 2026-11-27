@@ -15,7 +15,15 @@ mod common;
 fn fragments() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
     static GLOBAL: std::sync::OnceLock<arinsal_beamasm::beam_asm_global::BeamGlobalAssembler> =
         std::sync::OnceLock::new();
-    GLOBAL.get_or_init(|| common::global_assembler(0, 0, Default::default()))
+    GLOBAL.get_or_init(|| {
+        common::global_assembler_with_handler(
+            0,
+            0,
+            Default::default(),
+            capture_bif_mfa as *const () as usize,
+            0,
+        )
+    })
 }
 
 extern "C" fn fun_hook(_: *mut ProcessHeader, _: u64, _: u32, _: *mut u64) -> usize {
@@ -91,6 +99,7 @@ fn native_send() {
         0,
     )));
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.emit_send(
@@ -115,6 +124,7 @@ fn native_send() {
 #[test]
 fn native_apply() {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     misc::emit_apply_call(&mut asm, ApplyKind::Fixed(1), runtime()).unwrap();
@@ -139,6 +149,7 @@ fn native_apply() {
 #[test]
 fn native_apply_last() {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.allocate(2, 0).unwrap();
@@ -161,6 +172,7 @@ fn native_apply_last() {
 #[test]
 fn native_bs_set_position() {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_bs_set_position(ArgVal::X(0), ArgVal::X(1))
         .unwrap();
@@ -205,7 +217,7 @@ fn apply_fun_module(
         fun_resolver: apply_fun_hook,
     };
     let mut asm = BeamModuleAssembler::new();
-    asm.set_exception_resolver(capture_bif_mfa as *const () as usize);
+    asm.set_yield_fragments(fragments.yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     misc::emit_apply_call(&mut asm, ApplyKind::Apply2, runtime).unwrap();
@@ -247,7 +259,9 @@ fn native_apply_fun_unpacks_arguments() {
     // Native code reads the cells through `base`.
     std::hint::black_box(&cells);
     let (header, regs, outcome) = execute(&module, header, [tagged(1), base | 1, 0]);
-    assert_eq!(outcome, ExitReason::Returned);
+    // The fun resolver fixture finds no code: no catch takes the exception, so the process
+    // leaves through `do_schedule`.
+    assert_eq!(outcome, ExitReason::Yield);
     assert_eq!(header.exc.fvalue, 3);
     for (index, value) in [7, 8, 9].into_iter().enumerate() {
         assert_eq!(

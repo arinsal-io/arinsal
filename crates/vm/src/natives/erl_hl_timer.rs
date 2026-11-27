@@ -24,13 +24,8 @@ fn badarg() -> VmError {
 }
 
 /// `BIF_ERROR(BIF_P, BADARG | EXF_HAS_EXT_INFO)` with `BIF_P->fvalue = cause`.
-fn badarg_cause(function: &str, arity: usize, cause: &str) -> VmError {
-    crate::natives::bif::badarg_ext(
-        atoms::ERLANG,
-        function,
-        arity,
-        crate::atom_cache::put(cause),
-    )
+fn badarg_cause(cause: &str) -> VmError {
+    crate::natives::bif::badarg_ext(crate::atom_cache::put(cause))
 }
 
 macro_rules! timer_bif {
@@ -49,23 +44,13 @@ macro_rules! timer_bif {
 }
 
 // Port of erts/emulator/beam/erl_hl_timer.c (send_after_3), OTP-29.1.1.
-timer_bif!(send_after_3, 3, |p, a| bif_timer(p, a, false, "send_after"));
+timer_bif!(send_after_3, 3, |p, a| bif_timer(p, a, false));
 // Port of erts/emulator/beam/erl_hl_timer.c (send_after_4), OTP-29.1.1.
-timer_bif!(send_after_4, 4, |p, a| bif_timer(p, a, false, "send_after"));
+timer_bif!(send_after_4, 4, |p, a| bif_timer(p, a, false));
 // Port of erts/emulator/beam/erl_hl_timer.c (start_timer_3), OTP-29.1.1.
-timer_bif!(start_timer_3, 3, |p, a| bif_timer(
-    p,
-    a,
-    true,
-    "start_timer"
-));
+timer_bif!(start_timer_3, 3, |p, a| bif_timer(p, a, true));
 // Port of erts/emulator/beam/erl_hl_timer.c (start_timer_4), OTP-29.1.1.
-timer_bif!(start_timer_4, 4, |p, a| bif_timer(
-    p,
-    a,
-    true,
-    "start_timer"
-));
+timer_bif!(start_timer_4, 4, |p, a| bif_timer(p, a, true));
 // Port of erts/emulator/beam/erl_hl_timer.c (cancel_timer_1), OTP-29.1.1.
 timer_bif!(cancel_timer_1, 1, |p, a| access_bif_timer(
     p, a[0], true, false, true
@@ -133,18 +118,12 @@ fn parse_bif_timer_options(
 /// `setup_bif_timer` on the calling scheduler's wheel.
 // Port of erts/emulator/beam/erl_hl_timer.c (send_after_4, start_timer_4, parse_timeout_pos,
 // setup_bif_timer), OTP-29.1.1.
-fn bif_timer(
-    process: &mut Process,
-    args: &[Term],
-    wrap: bool,
-    function: &str,
-) -> Result<Term, VmError> {
-    let arity = args.len();
+fn bif_timer(process: &mut Process, args: &[Term], wrap: bool) -> Result<Term, VmError> {
     let (time, receiver, message) = (args[0], args[1], args[2]);
     let absolute = match args.get(3) {
         Some(options) => {
             parse_bif_timer_options(*options, false, false, true)
-                .ok_or_else(|| badarg_cause(function, arity, "badopt"))?
+                .ok_or_else(|| badarg_cause("badopt"))?
                 .absolute
         }
         None => false,
@@ -152,13 +131,13 @@ fn bif_timer(
     let time = time
         .as_small()
         .or_else(|| crate::natives::raw::integer(time)?.to_i64())
-        .ok_or_else(|| badarg_cause(function, arity, "time"))?;
+        .ok_or_else(|| badarg_cause("time"))?;
     arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
         let probe = process.signal_probe().copied().ok_or_else(no_scheduler)?;
         esdp.with_c_p(&probe, process, |process, ctx| {
             let deadline = ctx
                 .parse_bif_timer_timeout(time, absolute)
-                .ok_or_else(|| badarg_cause(function, arity, "time"))?;
+                .ok_or_else(|| badarg_cause("time"))?;
             // setup_bif_timer: `is_not_internal_pid(rcvr) && is_not_atom(rcvr)`.
             if Pid::from_term(receiver).is_none() && receiver.as_atom().is_none() {
                 return Err(badarg());

@@ -3102,7 +3102,7 @@ fn close_atom(inner: &Inner) -> &'static str {
 const _: () = assert!(std::mem::size_of::<Sock>() <= 368);
 
 pub(crate) struct Sock {
-    id: u64,
+    id: Term,
     runtime: &'static Runtime,
     handle: Weak<PortHandle>,
     /// `tcp_inet_stop` ran: the port no longer has socket data.
@@ -3124,7 +3124,7 @@ impl Sock {
     }
 
     fn new(
-        id: u64,
+        id: Term,
         runtime: &'static Runtime,
         handle: &Arc<PortHandle>,
         port: &DriverPort,
@@ -3141,7 +3141,7 @@ impl Sock {
     }
 
     fn with_inner(
-        id: u64,
+        id: Term,
         runtime: &'static Runtime,
         handle: &Arc<PortHandle>,
         inner: Inner,
@@ -4076,7 +4076,7 @@ enum Out {
     AsyncPort {
         caller: Pid,
         aref: u16,
-        port: u64,
+        port: Term,
     },
     AsyncData {
         caller: Pid,
@@ -4255,7 +4255,7 @@ fn output_message(sock: &Sock, out: Out) -> Option<(Pid, MessageNode)> {
         Out::TcpMessage { to, message } => return Some((to, message)),
         out => out,
     };
-    let port = Term::port(sock.id).unwrap();
+    let port = sock.id;
     // The hot shapes are built in the node's own heap fragment, sized exactly as
     // driver_deliver_term sizes its term specification (io.c erts_factory_message_create).
     match &out {
@@ -4326,7 +4326,7 @@ fn output_message(sock: &Sock, out: Out) -> Option<(Pid, MessageNode)> {
             aref,
             port: born,
         } => {
-            let born = Term::port(*born).unwrap();
+            let born = *born;
             let status = TermBuilder::new(heap)
                 .tuple(&[Term::atom(arinsal_term::atoms::OK), born])
                 .ok();
@@ -4877,7 +4877,7 @@ fn satisfy(sock: &Arc<Sock>) {
     let (outs, abandon) = {
         let mut inner = sock.inner.lock();
         let mut outs = Outs::new();
-        let port = Term::port(sock.id).unwrap();
+        let port = sock.id;
         let abandon = take_packets(&sock.handle(), port, &mut inner, &mut outs);
         (outs, abandon)
     };

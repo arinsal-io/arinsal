@@ -1059,6 +1059,12 @@ pub trait MonitorDataPart {
     fn monitor_flags(&self) -> u32 {
         0
     }
+
+    /// Bytes this part keeps outside the monitor block: the extended data `erts_monitor_size`
+    /// adds for an `ERTS_ML_FLG_EXTENDED` monitor.
+    fn extended_bytes(&self) -> usize {
+        0
+    }
 }
 
 impl<T: Copy> MonitorDataPart for T {
@@ -1740,6 +1746,18 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
     /// `other.item`: the far end.
     pub(crate) fn other(self) -> Term {
         node_other(self.node)
+    }
+
+    /// `erts_monitor_size(mon)`: this half's share of the monitor block and its extended data.
+    // Port of erts/emulator/beam/erl_monitor_link.c:1205 (erts_monitor_size), OTP-29.1.1.
+    pub(crate) fn size(self) -> usize {
+        let data = MonitorData::<I, O, S>::from_node(self.node);
+        let mut size = std::mem::size_of::<MonitorData<I, O, S>>() + data.info.extended_bytes();
+        if !self.is_target() {
+            // SAFETY: the view borrows the origin half, the only path to `origin_state`.
+            size += unsafe { &*data.origin_state.get() }.extended_bytes();
+        }
+        size / data.reference_count.load(AtomicOrdering::Relaxed) as usize
     }
 
     pub(crate) fn reference(self) -> u64 {
@@ -2533,6 +2551,22 @@ impl<'a> LinkRef<'a> {
     pub(crate) fn unlinking(self) -> u64 {
         // SAFETY: the view borrows the link, so the field is live and not written meanwhile.
         unsafe { ilink_unlinking(self.node).read() }
+    }
+
+    /// `erts_link_size(lnk)`: an internal link is one `ErtsLink`; an external link is its
+    /// share of the `ErtsELink` block, the inline external pid included.
+    // Port of erts/emulator/beam/erl_monitor_link.c:1589 (erts_link_size), OTP-29.1.1.
+    pub(crate) fn size(self) -> usize {
+        match elink_of(self.node) {
+            None => std::mem::size_of::<MonLnkNode>(),
+            Some(elink) => {
+                // SAFETY: the view borrows the link, so its `ErtsELink` block is live.
+                let refc = unsafe { elink.as_ref() }
+                    .reference_count
+                    .load(AtomicOrdering::Relaxed);
+                std::mem::size_of::<ELink>() / refc as usize
+            }
+        }
     }
 
     /// `ERTS_ML_FLG_EXTENDED`: a half of an external link.

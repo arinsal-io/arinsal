@@ -14,6 +14,7 @@ dependencies = [
 name = "arinsal_alloc"
 version = "0.0.1"
 dependencies = [
+ "arinsal_thr_progress",
  "libc",
  "parking_lot",
  "proptest",
@@ -136,6 +137,7 @@ dependencies = [
  "arinsal_alloc",
  "arinsal_etf",
  "arinsal_sched",
+ "arinsal_term",
  "arinsal_term_test_symbols",
  "cc",
  "libc",
@@ -400,6 +402,7 @@ dependencies = [
  "arinsal_alloc",
  "arinsal_term",
  "arinsal_term_test_symbols",
+ "arinsal_thr_progress",
  "libc",
  "parking_lot",
  "rustix",
@@ -428,6 +431,14 @@ name = "arinsal_term_test_symbols"
 version = "0.0.1"
 dependencies = [
  "arinsal_term",
+]
+
+[[package]]
+name = "arinsal_thr_progress"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "similar-asserts",
 ]
 
 [[package]]

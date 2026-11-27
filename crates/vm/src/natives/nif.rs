@@ -301,6 +301,29 @@ impl NifBinding {
         };
         nif_outcome(heap, value)
     }
+
+    /// Run a tracer callback with no process: `env->proc` is the phony one, so
+    /// `enif_self` fails, `enif_send` has no sender and nothing is built on a process heap.
+    // Port of erts/emulator/beam/erl_nif.c:5469-5482 (erts_nif_call_function, `p == NULL`),
+    // OTP-29.1.1.
+    fn call_noproc(&self, args: &[Term]) -> Option<Term> {
+        if args.len() != self.arity as usize {
+            return None;
+        }
+        let current = CurrentNif {
+            c_p: std::ptr::null_mut(),
+            reg: std::ptr::null_mut(),
+            reg_len: 0,
+            mod_nif: Arc::as_ptr(&self.lib) as usize,
+            dirty: None,
+        };
+        let value = with_current_nif(current, || {
+            self.lib
+                .library
+                .call_noproc((self.fptr, args.as_ptr(), args.len()))
+        });
+        (!value.is_non_value()).then_some(value)
+    }
 }
 
 /// `esdp->current_nif` with `esdp->registers`: the NIF call running on this thread, which
@@ -1265,9 +1288,13 @@ pub(crate) fn erts_nif_call_function<R>(
     result
 }
 
-/// Invoke one patched tracer NIF synchronously on the tracee's scheduler.
+/// Invoke one patched tracer NIF synchronously: on `c_p`'s environment when the traced
+/// process itself reports the event, with no process (`None`) for `enabled` callbacks and
+/// for events reported about a process, which may be running a dirty NIF.
+// Port of erts/emulator/beam/erl_trace.c:3181-3250 (send_to_tracer_nif_raw) and
+// :3270-3290 (call_enabled_tracer: `erts_nif_call_function(NULL, NULL, ...)`), OTP-29.1.1.
 pub(crate) fn invoke_tracer(
-    process: &mut Process,
+    c_p: Option<&mut Process>,
     module: &str,
     function: &str,
     specialized: Option<&str>,
@@ -1277,7 +1304,12 @@ pub(crate) fn invoke_tracer(
     let native = specialized
         .and_then(|specialized| tracer_callback(module, specialized, arity))
         .or_else(|| tracer_callback(module, function, arity))?;
-    erts_nif_call_function(process, |process| native.call(&mut process.heap, args))
+    match c_p {
+        Some(process) => {
+            erts_nif_call_function(process, |process| native.call(&mut process.heap, args))
+        }
+        None => native.call_noproc(args),
+    }
 }
 
 pub(crate) fn has_tracer_nifs(module_name: &str) -> bool {
@@ -2097,8 +2129,7 @@ pub(super) fn whereis_pid(name: Term) -> Option<Term> {
 
 pub(super) fn whereis_port(name: Term) -> Option<Term> {
     let runtime = runtime()?;
-    let id = runtime.reg.whereis_port(name.as_atom()?)?;
-    Term::port(id)
+    runtime.reg.whereis_port(name.as_atom()?)
 }
 
 // Port of erts/emulator/beam/erl_nif.c:2340 (enif_is_port_alive).
@@ -2106,10 +2137,7 @@ pub(super) fn port_alive(port: Term) -> bool {
     let Some(runtime) = runtime() else {
         return false;
     };
-    let Some(id) = port.as_port() else {
-        return false;
-    };
-    crate::port::runtime_port_live(runtime, id)
+    port.is_port() && crate::port::runtime_port_live(runtime, port)
 }
 
 // Port of erts/emulator/beam/erl_nif.c:1097 (enif_port_command).

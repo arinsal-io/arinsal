@@ -33,8 +33,6 @@ const PROCESS_FREASON: u32 = crate::common::process::FREASON as u32;
 const PROCESS_FVALUE: u32 = crate::common::process::FVALUE as u32;
 const PROCESS_FTRACE: u32 = crate::common::process::FTRACE as u32;
 const PROCESS_CURRENT: u32 = crate::common::process::CURRENT as u32;
-const NATIVE_ERROR_PC_SLOT: u32 = crate::arm::beam_asm::tmp_mem_ref(6);
-const SCHEDULER_RETURN_SLOT: u32 = crate::arm::beam_asm::tmp_mem_ref(4);
 
 /// Addresses of the BIF-call global fragments a module calls (0: not installed).
 #[derive(Clone, Copy, Debug, Default)]
@@ -108,10 +106,10 @@ impl BeamGlobalAssembler {
         let i_bif_body = self.label(GlobalLabels::IBifBodyShared);
         let i_bif_guard = self.label(GlobalLabels::IBifGuardShared);
         let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
+        let do_schedule = self.label(GlobalLabels::DoSchedule);
         let arith_labels = ARITH_LABELS.map(|label| self.label(label));
         let (resolver, sanitize_freason) = (self.handle_error, self.sanitize_freason);
         let code = &mut self.code;
-        let caught = code.new_label();
 
         code.bind(raise).map_err(fail)?;
         code.emit(|e| {
@@ -174,12 +172,8 @@ impl BeamGlobalAssembler {
         code.bind(raise_exception_shared).map_err(fail)?;
         // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:295-330
         // (emit_raise_exception_shared), OTP-29.1.1.
-        code.emit(|e| {
-            // The fake CP makes a catch in the raising frame visible to handle_error.
-            e.str_pre(ARG2, E, -8)?;
-            e.str_uoff(ARG2, SCHEDULER_REGS, NATIVE_ERROR_PC_SLOT)
-        })
-        .map_err(fail)?;
+        // The fake CP makes a catch in the raising frame visible to handle_error.
+        code.emit(|e| e.str_pre(ARG2, E, -8)).map_err(fail)?;
         let update = Update::HEAP_ALLOC.union(Update::X_REGS);
         emit_enter_runtime(code, 6, update).map_err(fail)?;
         let crash = code.new_label();
@@ -193,14 +187,7 @@ impl BeamGlobalAssembler {
         })
         .map_err(fail)?;
         emit_leave_runtime(code, 6, update).map_err(fail)?;
-        code.cbnz(ARG1, caught).map_err(fail)?;
-        code.emit(|e| {
-            e.mov_reg(ARG1, Gpr::xzr())?;
-            e.ldr_uoff(Gpr::x(30), SCHEDULER_REGS, SCHEDULER_RETURN_SLOT)?;
-            e.br(Gpr::x(30))
-        })
-        .map_err(fail)?;
-        code.bind(caught).map_err(fail)?;
+        code.cbz(ARG1, do_schedule).map_err(fail)?;
         code.emit(|e| e.br(ARG1)).map_err(fail)?;
         code.bind(crash).map_err(fail)?;
         code.emit(|e| {
@@ -463,7 +450,7 @@ fn emit_i_bif_body_shared(
 
 /// `emit_enter_runtime_frame`.
 // Port of erts/emulator/beam/jit/arm/beam_asm.hpp (emit_enter_runtime_frame), OTP-29.1.1.
-fn enter_runtime_frame(code: &mut CodeBuffer) -> Result<(), BufferError> {
+pub(super) fn enter_runtime_frame(code: &mut CodeBuffer) -> Result<(), BufferError> {
     code.emit(|e| {
         e.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -16)?;
         e.mov_reg(Gpr::x(29), Gpr::sp())
@@ -472,7 +459,7 @@ fn enter_runtime_frame(code: &mut CodeBuffer) -> Result<(), BufferError> {
 
 /// `emit_leave_runtime_frame`.
 // Port of erts/emulator/beam/jit/arm/beam_asm.hpp (emit_leave_runtime_frame), OTP-29.1.1.
-fn leave_runtime_frame(code: &mut CodeBuffer) -> Result<(), BufferError> {
+pub(super) fn leave_runtime_frame(code: &mut CodeBuffer) -> Result<(), BufferError> {
     code.emit(|e| {
         e.mov_reg(Gpr::sp(), Gpr::x(29))?;
         e.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 16)
@@ -588,11 +575,9 @@ const ARITH_UPDATE: Update = Update::HEAP_ALLOC.union(Update::REDUCTIONS);
 const ARG5: Gpr = Gpr::x(4);
 const TMP3: Gpr = Gpr::x(10);
 const TMP4: Gpr = Gpr::x(11);
-// erts TMP_MEM3q and TMP_MEM4q. TMP_MEM4q/5q (`tmp_mem[3]`/`[4]`) hold the native bridge's exit
-// marker and exit fragment here, so the fourth and fifth scratch words are `tmp_mem[7]` and
-// `tmp_mem[2]`; see `emit_int_div_rem_generic`.
+// erts TMP_MEM3q and TMP_MEM4q (`tmp_mem[2]`, `tmp_mem[3]`); see `emit_int_div_rem_generic`.
 const TMP_MEM3: u32 = crate::arm::beam_asm::tmp_mem_ref(2);
-const TMP_MEM4: u32 = crate::arm::beam_asm::tmp_mem_ref(7);
+const TMP_MEM4: u32 = crate::arm::beam_asm::tmp_mem_ref(3);
 const MAKE_SMALL_0: u64 = 0xf;
 const SMALL_BITS: u8 = 60;
 
@@ -946,8 +931,8 @@ fn emit_int_div_rem_small(
 
 /// `erts_int_div_rem(c_p, ARG2, ARG3, &q, &r)`; leaves `tst` of its result in the flags (Z set
 /// on error) and the quotient and remainder in ARG1/ARG2. The two result words are TMP_MEM4q
-/// and TMP_MEM3q here (erts: TMP_MEM4q/TMP_MEM5q, held by the native bridge); `erts_int_div_rem`
-/// writes them only on success, so the body fragment's saved MFA in TMP_MEM3q survives an error.
+/// and TMP_MEM3q here (erts: TMP_MEM4q/TMP_MEM5q); `erts_int_div_rem` writes them only on
+/// success, so the body fragment's saved MFA in TMP_MEM3q survives an error.
 // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:777-797 and :841-857, OTP-29.1.1.
 fn emit_int_div_rem_generic(code: &mut CodeBuffer) -> Result<(), BufferError> {
     use arinsal_a64::enc::Shift;

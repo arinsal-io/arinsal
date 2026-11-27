@@ -42,6 +42,7 @@ fn run(
     regs1: u64,
 ) -> u64 {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     // Like a compiled function: CP lives on the stack because fragment calls clobber LR.
     asm.emit_raw(|e| e.str_pre(Gpr::x(30), Gpr::x(20), -8))

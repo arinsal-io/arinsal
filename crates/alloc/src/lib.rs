@@ -14,6 +14,8 @@ pub mod mseg;
 pub mod raw;
 #[allow(unsafe_code)]
 pub mod sspa;
+#[cfg(test)]
+mod test_progress;
 pub mod typed;
 pub mod types;
 

@@ -27,6 +27,7 @@ fn reply_return(idle: bool) -> (u64, u64, u64) {
         .unwrap();
 
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.emit_is_map(ArgVal::X(1), 90).unwrap();

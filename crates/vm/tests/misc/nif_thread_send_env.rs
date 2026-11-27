@@ -36,12 +36,8 @@ fn otp_include() -> std::path::PathBuf {
     root.join("usr/include")
 }
 
-fn work_dir(name: &str) -> std::path::PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("arinsal-nifthr-env-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn work_dir(name: &str) -> arinsal_difftest::ScratchDir {
+    arinsal_difftest::ScratchDir::new(&format!("arinsal-nifthr-env-{name}"))
 }
 
 fn compile_so(dir: &Path, name: &str, source: &str) -> std::path::PathBuf {

@@ -271,7 +271,7 @@ impl DriverPort {
 
     /// `driver_async_port_key(port)` (erl_async.c:518).
     pub fn async_port_key(&self) -> u32 {
-        self.id() as u32
+        self.number() as u32
     }
 
     /// `erl_drv_set_os_pid(port, pid)` (io.c:2965).

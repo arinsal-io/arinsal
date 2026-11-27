@@ -362,7 +362,7 @@ thread_local! {
 /// Port of erts/emulator/beam/erl_threads.h (`erts_tse_fetch`), OTP-29.1.1.
 ///
 /// The thread-local `erts_tse` lives until thread exit (`ethr_get_ts_event`).
-pub(crate) fn erts_tse_fetch() -> &'static super::ThreadEvent {
+pub fn erts_tse_fetch() -> &'static super::ThreadEvent {
     TSE.with(|event| {
         let p = ptr::from_ref(event);
         // SAFETY: `TSE` is this thread's `erts_tse`; erts keeps that object until the
@@ -372,29 +372,29 @@ pub(crate) fn erts_tse_fetch() -> &'static super::ThreadEvent {
 }
 
 /// Port of erts/emulator/beam/erl_threads.h (`erts_tse_reset`), OTP-29.1.1.
-pub(crate) fn erts_tse_reset(event: &super::ThreadEvent) {
+pub fn erts_tse_reset(event: &super::ThreadEvent) {
     event.reset();
 }
 
 /// Port of erts/emulator/beam/erl_threads.h (`erts_tse_set`), OTP-29.1.1.
-pub(crate) fn erts_tse_set(event: &super::ThreadEvent) {
+pub fn erts_tse_set(event: &super::ThreadEvent) {
     event.signal();
 }
 
 /// Port of erts/emulator/beam/erl_threads.h (`erts_tse_wait`), OTP-29.1.1.
-pub(crate) fn erts_tse_wait(event: &super::ThreadEvent) {
+pub fn erts_tse_wait(event: &super::ThreadEvent) {
     event.wait();
 }
 
 /// Port of erts/emulator/beam/erl_threads.h (`erts_tse_return`), OTP-29.1.1: the thread-local
 /// event stays with the thread, as `ethr_leave_ts_event` of a fetch from `ethr_get_ts_event`.
-pub(crate) fn erts_tse_return(_event: &super::ThreadEvent) {}
+pub fn erts_tse_return(_event: &super::ThreadEvent) {}
 
 /// A process lock waiter link (`lck->queue[ix]`, `wtr->next`, `wtr->prev`): a possibly-null
 /// tse, read under the pix lock that guards every write of it.
 // Port of erts/emulator/beam/erl_process_lock.c:189-232 (enqueue_waiter, dequeue_waiter),
 // OTP-29.1.1.
-pub(crate) fn proc_lock_waiter_load(
+pub fn proc_lock_waiter_load(
     slot: &AtomicPtr<super::ThreadEvent>,
 ) -> Option<&'static super::ThreadEvent> {
     // A linked tse belongs to a thread blocked in wait_for_locks until a transfer_locks
@@ -438,16 +438,14 @@ fn tse_from_ptr(event: *mut super::ThreadEvent) -> Option<&'static super::Thread
 /// `UnsafeCell` is the erts `awdp` pointer: `&self` on the owning `esdp` yields `&mut` of
 /// the inline later-op state.
 #[expect(clippy::mut_from_ref)]
-pub(crate) fn aux_work_later_mut(
-    later: &UnsafeCell<super::AuxWorkLater>,
-) -> &mut super::AuxWorkLater {
+pub fn aux_work_later_mut(later: &UnsafeCell<super::AuxWorkLater>) -> &mut super::AuxWorkLater {
     // SAFETY: `later` is the inline `ErtsAuxWorkData` cell; the scheduler thread that owns
     // this `esdp` is the only mutator (`enqueue_later_op` asserts `esdp && !dirty`).
     unsafe { &mut *later.get() }
 }
 
 /// Shared read of the owning scheduler's `AuxWorkLater`.
-pub(crate) fn aux_work_later_ref(later: &UnsafeCell<super::AuxWorkLater>) -> &super::AuxWorkLater {
+pub fn aux_work_later_ref(later: &UnsafeCell<super::AuxWorkLater>) -> &super::AuxWorkLater {
     // SAFETY: as `aux_work_later_mut`; readers are that same scheduler thread.
     unsafe { &*later.get() }
 }
@@ -549,7 +547,7 @@ impl Default for LaterOpList {
 }
 
 /// Result of draining later operations from `ErtsAuxWorkData`.
-pub(crate) enum LaterOpHandle {
+pub enum LaterOpHandle {
     /// The drain reached its limit and more nodes remain.
     More,
     /// The first node waits for a later progress value.
@@ -743,7 +741,7 @@ fn exec(lop: *mut ErtsThrPrgrLaterOp) {
 /// Arguments of `enqueue_later_op` moved to a normal scheduler via
 /// `erts_schedule_misc_aux_work` (erl_process.c: dirty / non-scheduler callers).
 #[derive(Debug)]
-pub(crate) struct LaterOpArgs {
+pub struct LaterOpArgs {
     pub func: fn(*mut ()),
     pub data: *mut (),
     pub lop: *mut ErtsThrPrgrLaterOp,

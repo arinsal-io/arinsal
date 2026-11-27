@@ -191,7 +191,7 @@ impl Drop for DistEntryRef {
 pub(crate) struct DistState {
     pub(crate) handle: u64,
     /// Real inet TCP port acting as DistCtrlr, when using the port-controller path.
-    pub(crate) port_id: Option<u64>,
+    pub(crate) port_id: Option<Term>,
     pub(crate) owner: Pid,
     pub(crate) input_handler: Pid,
     pub(crate) output: VecDeque<ErtsDistOutputBuf>,
@@ -688,13 +688,13 @@ pub(crate) fn erts_this_dist_entry() -> Option<DistEntryRef> {
 
 pub(crate) fn port_dist_entry(
     runtime: &crate::process::Runtime,
-    port_id: u64,
+    port_id: Term,
 ) -> Option<DistEntryRef> {
     runtime.ports.get(port_id)?.dist_entry()
 }
 
 /// `dep->cid == port`: `port_id` is the controller of the entry's current connection.
-pub(crate) fn dep_controls_port(dep: &DistEntry, port_id: u64) -> bool {
+pub(crate) fn dep_controls_port(dep: &DistEntry, port_id: Term) -> bool {
     dep.lock()
         .dist
         .as_ref()

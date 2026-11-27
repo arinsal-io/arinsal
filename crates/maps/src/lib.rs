@@ -22,6 +22,7 @@ pub use merge::{
     HashmapFromPairs, HashmapMergeContext, MAP_MERGE_LOOP_FACTOR, flatmap_merge, from_keys,
     from_list, from_small_pairs, hashmap_merge, map_merge_mixed_hashmap, merge,
 };
+pub use raw::update;
 
 const MAP: u64 = 0x2c;
 /// Port of erts/emulator/beam/erl_map.h:185 (MAP_HEADER_FLATMAP), OTP-29.1.1.
@@ -1360,76 +1361,6 @@ fn put_grow_to_hashmap<H: HeapAlloc + ?Sized>(
     heap: &mut H,
 ) -> MapResult<Term> {
     hashmap_from_ks_and_vs_extra(ks, vs, Some((key, value)), heap)
-}
-
-/// `Map#{Key := Value}` / `maps:update/3`; `Badkey` when the key is absent.
-// Port of erts/emulator/beam/erl_map.c:2036-2103 (erts_maps_update), OTP-29.1.1.
-// Keep the flatmap body in the runtime entry point, as it is in `erts_maps_update`.
-#[inline(always)]
-pub fn update<H: HeapAlloc + ?Sized>(
-    map: Term,
-    key: Term,
-    value: Term,
-    heap: &mut H,
-) -> MapResult<Term> {
-    // `erts_maps_update` checks the boxed map subtype once, then branches on
-    // the flatmap header; avoid classifying the term and rereading that header.
-    // Port of is_flatmap/is_hashmap in erts/emulator/beam/erl_term.h:1307-1313,
-    // OTP-29.1.1.
-    let Some(header) = map.header().filter(|header| header & 63 == MAP) else {
-        return Err(MapError::Badmap(map));
-    };
-    if header & 0xc0 != 0 {
-        return hashmap_insert(map, key, value, true, heap);
-    }
-    // SAFETY: the header test above selected a flatmap; writes stay inside the
-    // allocation of header plus n values.
-    unsafe {
-        let mp = map.raw_ptr();
-        let n = *mp.add(1) as usize;
-        if n == 0 {
-            return Err(MapError::Badkey(key));
-        }
-        let ks = term(*mp.add(2)).raw_ptr().add(1);
-        let vs = mp.add(FLATMAP_HEADER_WORDS);
-        let need_words = FLATMAP_HEADER_WORDS + n;
-        let shp = heap.alloc_halloc(need_words);
-        *shp = MAP_HEADER_FLATMAP;
-        *shp.add(1) = n as u64;
-        *shp.add(2) = *mp.add(2);
-        let hp = shp.add(FLATMAP_HEADER_WORDS);
-        let raw_key = bits(key);
-        let immed = is_immed(key);
-        let mut i = 0;
-        if immed {
-            while i < n {
-                if *ks.add(i) == raw_key {
-                    break;
-                }
-                *hp.add(i) = *vs.add(i);
-                i += 1;
-            }
-        } else {
-            while i < n {
-                if exact_eq(term(*ks.add(i)), key) {
-                    break;
-                }
-                *hp.add(i) = *vs.add(i);
-                i += 1;
-            }
-        }
-        if i < n {
-            if *vs.add(i) == bits(value) {
-                release!(heap, shp.add(need_words), shp);
-                return Ok(map);
-            }
-            *hp.add(i) = bits(value);
-            std::ptr::copy_nonoverlapping(vs.add(i + 1), hp.add(i + 1), n - i - 1);
-            return Ok(boxed(shp));
-        }
-        release!(heap, shp.add(need_words), shp);
-        Err(MapError::Badkey(key))
-    }
 }
 
 /// Heap words `erts_gc_new_map` requires before building from `n` vector entries.

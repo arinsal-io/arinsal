@@ -458,19 +458,16 @@ fn call_driver_control(
     trace_port_receive_indexed_rt(runtime, caller, id, "control", op, bytes);
     let started = std::time::Instant::now();
     let reply = drv.control(op, bytes, caller_data(caller));
-    if let Some(port) = Term::port(id) {
-        crate::natives::erts_debug::after_port_task(
-            runtime,
-            port,
-            caller,
-            "proc_sig",
-            started.elapsed().as_nanos() as u64,
-        );
-    }
+    crate::natives::erts_debug::after_port_task(
+        runtime,
+        id,
+        caller,
+        "proc_sig",
+        started.elapsed().as_nanos() as u64,
+    );
     let reply = reply?;
     if let Some(handle) = runtime.ports.get(id)
         && crate::trace::is_port_handle_traced_fl(&handle, crate::trace::SEND)
-        && let Some(port) = Term::port(id)
     {
         let response = match &reply {
             arinsal_drv::ControlReply::Nil => &[][..],
@@ -482,7 +479,7 @@ fn call_driver_control(
         if let Ok(binary) = TermBuilder::new(&mut trace_heap).binary(response)
             && let Ok(control) = TermBuilder::new(&mut trace_heap)
                 .tuple(&[Term::atom(arinsal_term::atoms::CONTROL), binary])
-            && let Ok(message) = TermBuilder::new(&mut trace_heap).tuple(&[port, control])
+            && let Ok(message) = TermBuilder::new(&mut trace_heap).tuple(&[id, control])
         {
             trace_port_send(&handle.scheduler, &handle, caller, message);
         }
@@ -528,7 +525,7 @@ fn deliver_exit(
 }
 
 /// `trace_port_receive(prt, from, am_close)` (io.c:2196).
-fn trace_close_receive(runtime: &crate::process::Runtime, id: u64, from: Pid) {
+fn trace_close_receive(runtime: &crate::process::Runtime, id: Term, from: Pid) {
     let Some(caller) = from.to_term() else {
         return;
     };
@@ -734,10 +731,9 @@ pub(crate) fn link(
                         .lock()
                         .lookup_insert(crate::proc_create::port_peer_link(pid));
                     trace_link(task_runtime, handle.id, pid, "getting_linked");
-                } else if let (Some(port), Ok(reason)) = (
-                    Term::port(handle.id),
-                    Message::copy_from(Term::atom(arinsal_term::atoms::NOPROC)),
-                ) && let Ok(port) = Message::copy_from(port)
+                } else if let Ok(reason) =
+                    Message::copy_from(Term::atom(arinsal_term::atoms::NOPROC))
+                    && let Ok(port) = Message::copy_from(handle.id)
                 {
                     let _ = handle.scheduler.signal(
                         pid,
@@ -818,7 +814,7 @@ pub(crate) fn demonitor_now(
 }
 
 /// `trace_port(prt, am_getting_linked | am_getting_unlinked, Pid, F_TRACE_PORTS)`.
-fn trace_link(runtime: &crate::process::Runtime, id: u64, pid: Pid, what: &str) {
+fn trace_link(runtime: &crate::process::Runtime, id: Term, pid: Pid, what: &str) {
     if let Some(pid_term) = pid.to_term() {
         crate::trace::emit_port_event(runtime, id, crate::trace::PORTS, what, &[pid_term]);
     }

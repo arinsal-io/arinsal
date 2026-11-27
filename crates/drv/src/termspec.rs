@@ -61,14 +61,9 @@ pub fn pid_data(word: usize) -> Option<u64> {
     (word & 15 == 3).then_some(word as u64 >> 4)
 }
 
-/// Port word of the port-table number `id`.
-pub(crate) fn mk_port(id: u64) -> usize {
-    (id << 4 | 7) as usize
-}
-
-/// Port-table number of a port word.
-pub fn port_id(word: usize) -> Option<u64> {
-    (word & 15 == 7).then_some(word as u64 >> 4)
+/// The port id an `ErlDrvTermData` word holds, when it is one (`is_internal_port`).
+pub fn port_id(word: usize) -> Option<arinsal_term::Term> {
+    arinsal_term::Term::from_immed_word(word as u64).filter(|term| term.is_port())
 }
 
 /// `*(Sint64 *) ptr` of an `ERL_DRV_INT64` argument, `None` for NULL.
@@ -115,7 +110,8 @@ mod tests {
         let pid = mk_pid((7 << 28) | 5);
         assert_eq!(pid_data(pid), Some((7 << 28) | 5));
         assert_eq!(port_id(pid), None);
-        assert_eq!(port_id(mk_port(9)), Some(9));
+        let port = arinsal_term::Term::port(9).unwrap();
+        assert_eq!(port_id(port.tagged_word() as usize), Some(port));
         assert_eq!(atom_name(mk_atom(b"ok")).as_deref(), Some("ok"));
         assert_eq!(atom_name(mk_pid(1)), None);
     }

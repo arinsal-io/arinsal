@@ -1,6 +1,6 @@
 //! Scheduler adapter and message envelopes for BEAM processes.
 
-use crate::{Process, RunState, Vm, VmError};
+use crate::{Process, Vm, VmError};
 use arinsal_beamasm::SchedulerRegisters;
 use arinsal_pterm::RetiredArea;
 use arinsal_sched::{Config, Event, Payload, Pid, RunCtx, Scheduler, Signal, Task, proc_flags};
@@ -13,15 +13,14 @@ pub(crate) type CP<'a> = arinsal_sched::CP<'a, Process>;
 pub(crate) type ErtsSchedulerData = arinsal_sched::ErtsSchedulerData<Process>;
 use arinsal_term::ptab::PtabIdRing;
 use arinsal_term::{
-    Atom, ProcessHeap, SharedCopyCache, Term, TermBuilder, copy_struct_litopt, copy_term,
-    copy_term_preserving_sharing_with_cache, global_atoms, size_object,
+    Atom, ProcessHeap, Term, TermBuilder, copy_struct_litopt, copy_term, global_atoms, size_object,
 };
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod executor;
-mod executor_after_native;
 mod executor_run;
+pub(crate) use executor_run::{XREG_POISON, xreg_poison_enabled};
 mod exit;
 mod gc;
 mod gc_roots;

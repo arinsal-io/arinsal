@@ -1220,7 +1220,7 @@ mod tests {
     }
 
     fn test_progress() -> Progress {
-        Progress(Arc::new(thr_progress::ThrProgress::new(0)))
+        Progress(thr_progress::init(0, 0, 0))
     }
 
     use crate::sig_queue::test_value::Val;

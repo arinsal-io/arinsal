@@ -117,6 +117,22 @@ pub(crate) fn reference(process: &mut Process, id: u64) -> Term {
     Term::local_ref(&mut heap, arinsal_sched::unique::ordinary_ref_words(id))
 }
 
+/// The reference of the monitor `id` built in `heap`: a pid reference when it has a
+/// `creator`.
+// Port of erts/emulator/beam/erl_message.h (STORE_NC of `mdp->ref`), OTP-29.1.1.
+pub(crate) fn monitor_reference_term<H: arinsal_term::HeapAlloc + ?Sized>(
+    heap: &mut H,
+    id: u64,
+    creator: Option<Term>,
+) -> Result<Term, VmError> {
+    let ids = arinsal_sched::unique::ordinary_ref_words(id);
+    let Some(owner) = creator else {
+        return Ok(Term::local_ref(heap, ids));
+    };
+    Term::local_pid_ref(heap, ids, owner)
+        .map_err(|error| VmError::Unsupported(format!("PID reference allocation: {error:?}")))
+}
+
 /// Create a local PID reference whose creator is `owner`.
 // Port of erts_make_pid_ref (erl_bif_unique.c), OTP-29.1.1.
 pub(crate) fn pid_reference(process: &mut Process, id: u64, owner: Pid) -> Result<Term, VmError> {
@@ -265,7 +281,7 @@ pub(crate) enum OriginDemonitor {
     Alias,
     /// The origin half of a local process monitor, to be sent to its target.
     Process(crate::proc_create::ProcessMonitor),
-    Port(Option<u64>, Option<crate::proc_create::ProcessMonitor>),
+    Port(Option<Term>, Option<crate::proc_create::ProcessMonitor>),
     /// The origin half of a monitor of a remote process.
     Distributed(crate::proc_create::ProcessMonitor),
 }
@@ -300,7 +316,7 @@ fn finish_demonitor_origin(
     // The type of the deleted node (`ERTS_ML_GET_TYPE(mon)`), read in place.
     enum Kind {
         Process,
-        Port(Option<u64>),
+        Port(Option<Term>),
         DistPort,
         Distributed,
     }
@@ -336,8 +352,8 @@ pub(crate) fn monitor_port(
     };
     // Port of erts/emulator/beam/bif.c:895-945 (monitor/3, type `port`), OTP-29.1.1.
     let local_node = || global_atoms().get(crate::node_tables::this_node().0);
-    let (port_id, name) = if let Some(id) = target.as_port() {
-        (Some(id), None)
+    let (port_id, name) = if target.is_port() {
+        (Some(target), None)
     } else if let Some(name) = target.as_atom() {
         (runtime.reg.whereis_port(name), Some(name))
     } else if let Some(name) = named_on_this_node(target, local_node()) {
@@ -1345,7 +1361,11 @@ pub(crate) fn send_noproc_down(
             .map_err(|error| VmError::Unsupported(format!("monitor: {error}")));
     }
     // A pid of another incarnation of this node: no local sender to report it.
-    let object = monitor_object(process, name, target)?;
+    let object = monitor_object(
+        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
+        name,
+        target,
+    )?;
     let reference = if alias_mode.is_some() {
         pid_reference(process, id, me)?
     } else {
@@ -1415,8 +1435,8 @@ pub(crate) fn send_noproc_down_half(
         .map_err(|error| VmError::Unsupported(format!("monitor: {error}")))
 }
 
-pub(crate) fn monitor_object(
-    process: &mut Process,
+pub(crate) fn monitor_object<H: arinsal_term::HeapAlloc + ?Sized>(
+    heap: &mut H,
     name: Option<&str>,
     target: Term,
 ) -> Result<Term, VmError> {
@@ -1424,7 +1444,7 @@ pub(crate) fn monitor_object(
         return Ok(target);
     };
     let node = crate::node_tables::this_node().0.to_owned();
-    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+    TermBuilder::new(heap)
         .tuple(&[crate::atom_cache::put(name), crate::atom_cache::put(&node)])
         .map_err(|error| VmError::Unsupported(format!("monitor object: {error:?}")))
 }
@@ -1434,7 +1454,7 @@ pub(crate) fn monitor_object(
 // a monitor created by name reports `{Name, node()}`, otherwise the port id.
 pub(crate) fn port_monitor_object<H: arinsal_term::HeapAlloc + ?Sized>(
     heap: &mut H,
-    port_id: Option<u64>,
+    port_id: Option<Term>,
     name: Option<Atom>,
 ) -> Result<Term, VmError> {
     if let Some(name) = name {
@@ -1443,23 +1463,22 @@ pub(crate) fn port_monitor_object<H: arinsal_term::HeapAlloc + ?Sized>(
             .tuple(&[Term::atom(name), crate::atom_cache::put(&node)])
             .map_err(|error| VmError::Unsupported(format!("monitor object: {error:?}")));
     }
-    port_id
-        .and_then(Term::port)
-        .ok_or_else(|| VmError::Unsupported("port monitor without a port id".into()))
+    port_id.ok_or_else(|| VmError::Unsupported("port monitor without a port id".into()))
 }
 
 /// The target's answer to an `ERTS_SIG_Q_OP_IS_ALIVE` signal: `{Ref, Alive}` as an ordinary
 /// message to the requester.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:3625 (is_alive_response), OTP-29.1.1.
 pub(crate) fn alive_response(
-    process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     requester: Pid,
     id: u64,
     alive: bool,
 ) {
-    let reference = reference(process, id);
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+    // erts patches the reply the requester prepared in the signal's fragment; the target's
+    // heap is not used.
+    let mut heap = arinsal_term::message::MessageHeapBlock::with_words(3 + 3);
+    let reference = Term::local_ref(&mut heap, arinsal_sched::unique::ordinary_ref_words(id));
     let tuple = TermBuilder::new(&mut heap).tuple2(
         reference,
         Term::atom(if alive {
@@ -1468,7 +1487,7 @@ pub(crate) fn alive_response(
             arinsal_term::atoms::FALSE
         }),
     );
-    let message = Message::copy_from_infallible(tuple);
+    let message = Message::from_heap_block(tuple, heap);
     match ctx.send(requester, message) {
         Ok(()) | Err(arinsal_sched::Error::NoProcess) => {}
         Err(error) => panic!("an is_alive reply has no send error except NoProcess: {error}"),
@@ -1588,8 +1607,8 @@ pub(crate) fn trace_cleaner_send(
             arinsal_term::atoms::FALSE
         }));
     }
-    if let Some(port) = to.as_port() {
-        crate::trace::delete_unalive_port_refs(runtime, port);
+    if to.is_port() {
+        crate::trace::delete_unalive_port_refs(runtime, to);
         return Ok(Term::atom(arinsal_term::atoms::FALSE));
     }
     Err(badarg("send_trace_clean_signal/1"))

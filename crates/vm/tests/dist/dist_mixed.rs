@@ -677,13 +677,8 @@ fn dist_mixed_large_fragmented_send_yields() {
 
 /// OTP's `gen_tcp_dist` example (lib/kernel/examples), compiled into a fresh directory: a
 /// distribution carrier whose controller is a process (`dist_ctrl_get_data`).
-fn gen_tcp_dist_dir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "arinsal_gen_tcp_dist_{}_{}",
-        std::process::id(),
-        NEXT_CASE.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("gen_tcp_dist build directory");
+fn gen_tcp_dist_dir() -> arinsal_difftest::ScratchDir {
+    let dir = arinsal_difftest::ScratchDir::new("arinsal_gen_tcp_dist");
     let source =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gen_tcp_dist.erl");
     let status = Command::new("erlc")

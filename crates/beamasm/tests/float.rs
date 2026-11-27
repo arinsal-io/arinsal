@@ -48,6 +48,27 @@ fn execute(
     terms: [u64; 2],
     float_regs: [f64; 8],
 ) -> (ProcessHeader, SchedulerRegisters, [u64; 16], usize) {
+    execute_to(asm, terms, float_regs, ExitReason::Returned)
+}
+
+/// [`execute`] of a function that raises: no catch takes the exception, so handle_error
+/// returns NULL and the process leaves through `do_schedule`.
+#[cfg(target_arch = "aarch64")]
+fn execute_raising(
+    asm: BeamModuleAssembler,
+    terms: [u64; 2],
+    float_regs: [f64; 8],
+) -> (ProcessHeader, SchedulerRegisters, [u64; 16], usize) {
+    execute_to(asm, terms, float_regs, ExitReason::Yield)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn execute_to(
+    asm: BeamModuleAssembler,
+    terms: [u64; 2],
+    float_regs: [f64; 8],
+    exit: ExitReason,
+) -> (ProcessHeader, SchedulerRegisters, [u64; 16], usize) {
     let module = asm.finalize().unwrap();
     let mut heap = [0_u64; 16];
     let mut stack = [0_u64; 32];
@@ -65,7 +86,7 @@ fn execute(
     };
     assert_eq!(
         enter_native(&mut header, &mut registers, &module.entry(1).unwrap()),
-        ExitReason::Returned
+        exit
     );
     let result_offset = registers.x_reg_array[1]
         .tagged_word()
@@ -91,6 +112,7 @@ fn native_fadd_boxed() {
     let lhs = boxed_float(&mut left, 1.25);
     let rhs = boxed_float(&mut right, 2.5);
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     emit_fload(&mut asm, ArgVal::X(0), 0).unwrap();
@@ -109,6 +131,7 @@ fn native_fadd_boxed() {
 #[test]
 fn native_fconv_small() {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     emit_fconv(&mut asm, ArgVal::X(0), 0, big_to_float).unwrap();
@@ -127,6 +150,7 @@ fn native_fconv_bignum() {
     let mut big = [HEADER_POS_BIG, 0];
     let term = big.as_mut_ptr() as u64 + 2;
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     emit_fconv(&mut asm, ArgVal::X(0), 0, big_to_float).unwrap();
@@ -142,11 +166,12 @@ fn native_fconv_bignum() {
 #[test]
 fn native_fconv_bad_number() {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     emit_fconv(&mut asm, ArgVal::X(0), 0, big_to_float).unwrap();
     finish(&mut asm);
-    let (header, _, _, _) = execute(asm, [11, 0], [0.0; 8]);
+    let (header, _, _, _) = execute_raising(asm, [11, 0], [0.0; 8]);
     assert_eq!(header.exc.freason, BADARITH);
 }
 
@@ -154,11 +179,12 @@ fn native_fconv_bad_number() {
 #[test]
 fn native_fdiv_zero_badarith() {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.emit_i_fdiv(0, 1, 2).unwrap();
     finish(&mut asm);
-    let (header, _, _, _) = execute(asm, [0, 0], [3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    let (header, _, _, _) = execute_raising(asm, [0, 0], [3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     assert_eq!(header.exc.freason, BADARITH);
 }
 
@@ -166,11 +192,13 @@ fn native_fdiv_zero_badarith() {
 #[test]
 fn native_fmul_overflow_badarith() {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.emit_i_fmul(0, 1, 2).unwrap();
     finish(&mut asm);
-    let (header, _, _, _) = execute(asm, [0, 0], [f64::MAX, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    let (header, _, _, _) =
+        execute_raising(asm, [0, 0], [f64::MAX, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     assert_eq!(header.exc.freason, BADARITH);
 }
 
@@ -178,6 +206,7 @@ fn native_fmul_overflow_badarith() {
 #[test]
 fn native_fnegate() {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.emit_i_fnegate(0, 1).unwrap();

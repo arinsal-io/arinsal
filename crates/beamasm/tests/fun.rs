@@ -103,18 +103,28 @@ fn execute(
     regs: &mut SchedulerRegisters,
     stack: &mut [u64; 64],
 ) {
+    execute_to(module, header, regs, stack, ExitReason::Returned);
+}
+
+/// [`execute`] for a function leaving with `exit`: an exception no catch takes leaves
+/// through `do_schedule` (handle_error returned NULL).
+fn execute_to(
+    module: &FinalizedModule,
+    header: &mut ProcessHeader,
+    regs: &mut SchedulerRegisters,
+    stack: &mut [u64; 64],
+    exit: ExitReason,
+) {
     header.stop = stack.as_mut_ptr().wrapping_add(stack.len());
     header.fcalls = 100;
-    assert_eq!(
-        enter_native(header, regs, &module.entry(1).unwrap()),
-        ExitReason::Returned
-    );
+    assert_eq!(enter_native(header, regs, &module.entry(1).unwrap()), exit);
 }
 
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn native_i_make_fun3() {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_i_make_fun3(
         ArgVal::X(1),
@@ -162,6 +172,7 @@ fn native_i_make_fun3_entry_matches_interpreter_layout() {
     });
     let entry_ptr = std::sync::Arc::as_ptr(&entry) as u64;
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.emit_i_make_fun3(
@@ -202,6 +213,7 @@ fn native_i_make_fun3_entry_matches_interpreter_layout() {
 #[test]
 fn native_i_lambda_trampoline() {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.emit_i_make_fun3(
@@ -244,6 +256,7 @@ extern "C" fn unused_resolver(_: *mut ProcessHeader, _: u64, _: u32, _: *mut u64
 #[test]
 fn native_i_call_fun() {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.emit_i_call_fun(1, resolve_normal).unwrap();
@@ -274,6 +287,7 @@ fn native_i_call_fun() {
 #[test]
 fn native_i_call_fun_last() {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.emit_i_call_fun_last(1, 0, resolve_tail).unwrap();
@@ -298,6 +312,7 @@ fn native_i_call_fun_last() {
 #[test]
 fn native_i_call_fun2() {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.emit_i_call_fun2(FunCallTag::Dynamic, 1, ArgVal::X(1), resolve_normal)
@@ -329,6 +344,7 @@ fn native_i_call_fun2() {
 #[test]
 fn native_i_call_fun2_exported_fun_m_f_1() {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.emit_i_call_fun2(FunCallTag::Dynamic, 1, ArgVal::X(1), resolve_export)
@@ -374,6 +390,7 @@ fn native_i_call_fun2_exported_fun_m_f_1() {
 #[test]
 fn native_i_call_fun2_last() {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.emit_i_call_fun2_last(FunCallTag::Dynamic, 1, ArgVal::X(1), 0, resolve_tail)
@@ -399,6 +416,7 @@ fn native_i_call_fun2_last() {
 #[test]
 fn native_call_fun_errors_badfun_and_badarity() {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_i_call_fun(1, resolve_badfun).unwrap();
     let module = asm.finalize().unwrap();
@@ -406,7 +424,13 @@ fn native_call_fun_errors_badfun_and_badarity() {
     let mut regs = SchedulerRegisters::default();
     regs.x_reg_array[1] = arinsal_beamasm::rt::fixture_term(15);
     let mut stack = [0u64; 64];
-    execute(&module, &mut header, &mut regs, &mut stack);
+    execute_to(
+        &module,
+        &mut header,
+        &mut regs,
+        &mut stack,
+        ExitReason::Yield,
+    );
     assert_eq!(
         header.exc.freason,
         arinsal_beamasm::exc::EXC_ERROR,
@@ -414,6 +438,7 @@ fn native_call_fun_errors_badfun_and_badarity() {
     );
 
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_i_call_fun(2, resolve_badfun).unwrap();
     let module = asm.finalize().unwrap();
@@ -430,7 +455,13 @@ fn native_call_fun_errors_badfun_and_badarity() {
     regs.x_reg_array[2] =
         arinsal_beamasm::rt::fixture_term(local_fun_words(&mut thing, &mut dispatch, 0, 1));
     stack = [0u64; 64];
-    execute(&module, &mut header, &mut regs, &mut stack);
+    execute_to(
+        &module,
+        &mut header,
+        &mut regs,
+        &mut stack,
+        ExitReason::Yield,
+    );
     assert_eq!(
         header.exc.freason,
         arinsal_beamasm::exc::EXC_EXIT,

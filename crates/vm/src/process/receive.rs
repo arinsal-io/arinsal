@@ -14,6 +14,18 @@ impl Process {
         self.insert_prio_message(MessageQueue::node_for(term));
     }
 
+    /// A signal converted into `message` enters the prio queue or the message queue.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3804 (convert_to_msg) and
+    // insert_prepared_prio_msg_attached, OTP-29.1.1.
+    pub(crate) fn push_converted_message(&mut self, message: Message, priority: bool) {
+        let node = MessageQueue::node_of(message);
+        if priority {
+            self.insert_prio_message(node);
+        } else {
+            self.inbox.push_message_node(node);
+        }
+    }
+
     // Port of erts/emulator/beam/erl_proc_sig_queue.h (FS_OFF_HEAP_MSGQ in sig_qs.flags),
     // OTP-29.1.1: the queue mode is a process flag bit.
     pub(crate) fn message_queue_data(&self) -> MessageQueueData {

@@ -1757,7 +1757,7 @@ enum Out {
 
 fn emit(sock: &Sock, out: Out) {
     let sched = sock.handle().scheduler();
-    let port = Term::port(sock.id).unwrap();
+    let port = sock.id;
     let words = 256
         + match &out {
             Out::AsyncData { packet, .. } | Out::Udp { packet, .. } => packet.data.len() * 2,
@@ -1972,13 +1972,13 @@ fn anc_term(heap: &mut ProcessHeap, anc: &[Anc]) -> Option<Term> {
 }
 
 pub(crate) struct Sock {
-    id: u64,
+    id: Term,
     handle: Weak<PortHandle>,
     inner: Mutex<Inner>,
 }
 
 impl Sock {
-    fn new(id: u64, handle: &Arc<PortHandle>, port: &DriverPort) -> Self {
+    fn new(id: Term, handle: &Arc<PortHandle>, port: &DriverPort) -> Self {
         Self {
             id,
             handle: Arc::downgrade(handle),

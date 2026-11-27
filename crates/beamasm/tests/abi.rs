@@ -23,6 +23,7 @@ fn runtime_sync_emitters_encode_process_and_register_pairs() {
 #[test]
 fn finalized_entry_runs_through_native_abi() {
     let mut assembler = BeamModuleAssembler::new();
+    assembler.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     assembler.emit_i_func_label(1).unwrap();
     assembler
         .emit_raw(|emitter| {

@@ -265,10 +265,7 @@ fn check_entry(module: &str, c_source: &str, erl_source: &str, entry: &str) {
         eprintln!("erl unavailable; skipping dirty NIF differential test");
         return;
     };
-    let dir =
-        std::env::temp_dir().join(format!("arinsal-dirtynif-{}-{module}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = arinsal_difftest::ScratchDir::new(&format!("arinsal-dirtynif-{module}"));
     let object = compile_so(&dir, module, c_source);
     let source = format!(
         "{erl_source}\nrun() -> {entry}(\"{}\").\n",
@@ -287,7 +284,6 @@ fn check_entry(module: &str, c_source: &str, erl_source: &str, entry: &str) {
         Err(error) => panic!("{module}:run/0 failed on Arinsal: {error}"),
     };
     assert_eq!(actual, expected, "{module}:run/0");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn check(module: &str, c_source: &str, erl_source: &str) {

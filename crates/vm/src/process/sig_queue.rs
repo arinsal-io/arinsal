@@ -555,10 +555,7 @@ impl Process {
             // Port of erts/emulator/beam/erl_proc_sig_queue.c:6636-6646 (ERTS_SIG_Q_OP_LINK) for a
             // link whose origin is a port.
             arinsal_sched::Signal::PortLink(id) => {
-                let port = Term::port(id).expect("a port link signal carries a port number");
-                if let Err(duplicate) = self
-                    .links
-                    .lookup_insert(crate::proc_create::port_link(port))
+                if let Err(duplicate) = self.links.lookup_insert(crate::proc_create::port_link(id))
                 {
                     drop(duplicate);
                 } else if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS)
@@ -570,25 +567,23 @@ impl Process {
                         ctx.pid(),
                         crate::trace::PROCS,
                         "getting_linked",
-                        &[port],
+                        &[id],
                     );
                 }
                 0
             }
             // Port of erl_proc_sig_queue.c:6693-6713 (ERTS_SIG_Q_OP_UNLINK) for a port origin.
             arinsal_sched::Signal::PortUnlink(id) => {
-                self.links
-                    .remove(Term::port(id).expect("a port unlink signal carries a port number"));
+                self.links.remove(id);
                 0
             }
             arinsal_sched::Signal::PortUnlinkAck { port, unlink_id } => {
-                let key = Term::port(port).expect("a port unlink ack carries a port number");
                 if self
                     .links
-                    .get(key)
+                    .get(port)
                     .is_some_and(|link| link.unlinking() == unlink_id)
                 {
-                    self.links.remove(key);
+                    self.links.remove(port);
                 }
                 0
             }
@@ -627,7 +622,7 @@ impl Process {
                     reply,
                     async_,
                 } = *sync;
-                crate::suspend::sync_reply(self, ctx, requester, tag, reply, async_, false);
+                crate::suspend::sync_reply(ctx, requester, tag, reply, async_, false);
                 2
             }
             arinsal_sched::Signal::Monitor { half } => {
@@ -816,7 +811,12 @@ impl Process {
             }
             arinsal_sched::Signal::MonitorNoproc(reference) => {
                 let queued = self.inbox.len();
-                self.deliver_monitor_down(from, reference, Term::atom(arinsal_term::atoms::NOPROC));
+                self.deliver_monitor_down(
+                    ctx.proc_state().load(Ordering::Acquire),
+                    from,
+                    reference,
+                    Term::atom(arinsal_term::atoms::NOPROC),
+                );
                 self.notify_converted(ctx, queued);
                 self.trace_new_message(ctx, queued, from);
                 // convert_to_down_message (erl_proc_sig_queue.c:4838-5056).
@@ -840,7 +840,12 @@ impl Process {
                 }
                 let reason = reason.into_receiver(self);
                 let queued = self.inbox.len();
-                self.deliver_monitor_down(from, reference, reason);
+                self.deliver_monitor_down(
+                    ctx.proc_state().load(Ordering::Acquire),
+                    from,
+                    reference,
+                    reason,
+                );
                 self.notify_converted(ctx, queued);
                 self.trace_new_message(ctx, queued, from);
                 8
@@ -848,7 +853,12 @@ impl Process {
             arinsal_sched::Signal::MonitorDownImmediate { reference, reason } => {
                 let reason = Term::from_immed_word(reason).expect("an immediate reason");
                 let queued = self.inbox.len();
-                self.deliver_monitor_down(from, reference, reason);
+                self.deliver_monitor_down(
+                    ctx.proc_state().load(Ordering::Acquire),
+                    from,
+                    reference,
+                    reason,
+                );
                 self.notify_converted(ctx, queued);
                 self.trace_new_message(ctx, queued, from);
                 8
@@ -857,7 +867,12 @@ impl Process {
                 let reference = half.view().reference();
                 drop(half);
                 let queued = self.inbox.len();
-                self.deliver_monitor_down(from, reference, Term::atom(arinsal_term::atoms::NOPROC));
+                self.deliver_monitor_down(
+                    ctx.proc_state().load(Ordering::Acquire),
+                    from,
+                    reference,
+                    Term::atom(arinsal_term::atoms::NOPROC),
+                );
                 self.notify_converted(ctx, queued);
                 self.trace_new_message(ctx, queued, from);
                 8
@@ -907,7 +922,7 @@ impl Process {
             arinsal_sched::Signal::IsAlive(id) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:6787 (ERTS_SIG_Q_OP_IS_ALIVE)
                 // and is_alive_response (:3625), OTP-29.1.1.
-                crate::signals::alive_response(self, ctx, from, id, true);
+                crate::signals::alive_response(ctx, from, id, true);
                 1
             }
             arinsal_sched::Signal::DistLink(shared) => {
@@ -1015,9 +1030,10 @@ impl Process {
             return cnt + 1;
         };
         let flags = omon.flags();
-        // The tag to patch into the resulting message (`mdep->u.name`).
+        // The tag to patch into the resulting message (`mdep->u.name`). The message is built in
+        // a fragment of its own, as erts converts the signal and its fragment into it.
         let tag = crate::dist::spawn_reply_tag_of(omon.info());
-        let tag = crate::dist::spawn_reply_tag(self, tag);
+        let (tag, heap) = crate::dist::spawn_reply_fragment(tag, data);
         let mut convert_to_message = true;
         let adjust_monitor;
         if !data.is_success() {
@@ -1061,7 +1077,6 @@ impl Process {
                     }
                     if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS) {
                         // linking(c_p, result)
-                        let result = crate::dist::spawn_reply_child_term(self, data);
                         crate::trace::emit(
                             None,
                             self,
@@ -1069,7 +1084,7 @@ impl Process {
                             ctx.pid(),
                             crate::trace::PROCS,
                             "link",
-                            &[result],
+                            &[data.result()],
                         );
                     }
                 }
@@ -1096,8 +1111,8 @@ impl Process {
             cnt += 2;
         }
         if convert_to_message {
-            let message = crate::dist::spawn_reply_message(self, tag, data);
-            self.inbox.push_back(message);
+            let message = crate::dist::spawn_reply_message(heap, tag, data);
+            self.push_converted_message(message, false);
             // erl_proc_sig_queue.c:5910 (handle_dist_spawn_reply).
             Self::erts_proc_notify_new_message(ctx);
         }

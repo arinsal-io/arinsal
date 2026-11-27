@@ -46,7 +46,44 @@ static ERL_NIF_TERM alive_wait(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv
     }
     return enif_make_int(env, waited);
 }
+/* Builds its result on the process heap, then sleeps while signals arrive. */
+static ERL_NIF_TERM build_sleep(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+    ERL_NIF_TERM list = enif_make_list(env, 0);
+    ErlNifPid to;
+    int ms, i;
+    (void)argc;
+    if (!enif_get_int(env, argv[0], &ms) || !enif_get_local_pid(env, argv[1], &to))
+        return enif_make_badarg(env);
+    for (i = 200; i > 0; i--)
+        list = enif_make_list_cell(env, enif_make_int(env, i), list);
+    {
+        ErlNifEnv *msg_env = enif_alloc_env();
+        enif_send(NULL, &to, msg_env, enif_make_atom(msg_env, "nif_built"));
+        enif_free_env(msg_env);
+    }
+    usleep(ms * 1000);
+    return list;
+}
+static ERL_NIF_TERM tracer_enabled(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    (void)argv;
+    return enif_make_atom(env, "trace");
+}
+/* erl_tracer trace/5 with the receiver of the events as the tracer state. */
+static ERL_NIF_TERM tracer_trace(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+    ErlNifPid to;
+    (void)argc;
+    if (enif_get_local_pid(env, argv[1], &to))
+        enif_send(env, &to, NULL,
+                  enif_make_tuple4(env, enif_make_atom(env, "module_trace"), argv[2], argv[0],
+                                   argv[3]));
+    return enif_make_atom(env, "ok");
+}
 static ErlNifFunc funcs[] = {
+    {"enabled", 3, tracer_enabled},
+    {"trace", 5, tracer_trace},
+    {"cpu_build_sleep", 2, build_sleep, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"io_build_sleep", 2, build_sleep, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"cpu_alive_wait", 2, alive_wait, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"io_alive_wait", 2, alive_wait, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"cpu_sleep", 1, sleep_type, ERL_NIF_DIRTY_JOB_CPU_BOUND},
@@ -57,8 +94,9 @@ ERL_NIF_INIT(dirty_signals, funcs, NULL, NULL, NULL, NULL)
 
 const ERL_SOURCE: &str = r#"
 -module(dirty_signals).
--export([run/1, run/2, cpu_sleep/1, io_sleep/1, cpu_alive_wait/2, io_alive_wait/2]).
--nifs([cpu_sleep/1, io_sleep/1, cpu_alive_wait/2, io_alive_wait/2]).
+-export([enabled/3, trace/5, cpu_build_sleep/2, io_build_sleep/2, run/1, run/2, cpu_sleep/1, io_sleep/1, cpu_alive_wait/2, io_alive_wait/2]).
+-nifs([cpu_sleep/1, io_sleep/1, cpu_alive_wait/2, io_alive_wait/2, enabled/3, trace/5,
+       cpu_build_sleep/2, io_build_sleep/2]).
 
 sleep_ms() -> 1500.
 
@@ -78,7 +116,10 @@ run(Path, Case) ->
         exit_trapped -> {exit_trapped(Cpu), exit_trapped(Io)};
         high_priority -> high_priority(Cpu);
         alive_check -> {alive_check(fun cpu_alive_wait/2), alive_check(fun io_alive_wait/2)};
-        queued_status -> queued_status(fun cpu_sleep/1)
+        queued_status -> queued_status(fun cpu_sleep/1);
+        converted -> {converted(Cpu), converted(Io)};
+        module_traced ->
+            {module_traced(fun cpu_build_sleep/2), module_traced(fun io_build_sleep/2)}
     end.
 
 start(Sleep) -> start(Sleep, fun() -> ok end).
@@ -209,9 +250,113 @@ alive_check(Wait) ->
     %% a short one made the NIF return alive when the kill was delayed by machine load.
     receive noticed_exit -> fast(T0) after 120000 -> timeout end.
 
+%% Signals that become messages while the NIF runs must not use the heap the NIF builds its
+%% result on (erts allocates them in heap fragments): the NIF result and every message must
+%% arrive intact. One signal per process, so each conversion is checked on its own.
+converted(Sleep) ->
+    [converted(Sleep, Case)
+     || Case <- [down, down_compound, down_tag, down_name, exit_compound, alive,
+                 traced, traced_match_spec]].
+
+converted(Sleep, Case) ->
+    Me = self(),
+    Q = spawn(fun() -> receive {stop, Why} -> exit(Why) end end),
+    Name = dirty_signals_q,
+    true = register(Name, Q),
+    P = spawn(fun() ->
+                      process_flag(trap_exit, true),
+                      Check = converted_setup(Case, Q, Name),
+                      Me ! {started, self()},
+                      R = Sleep(sleep_ms()),
+                      Filler = lists:seq(1, 100),
+                      Me ! {done, self(), R, Check(), lists:sum(Filler)}
+              end),
+    receive {started, P} -> ok end,
+    wait_dirty(P),
+    Reason = case Case of
+                 down_compound -> {gone, [1, 2, 3], <<"reason">>};
+                 exit_compound -> {gone, [1, 2, 3], <<"reason">>};
+                 _ -> gone
+             end,
+    Stop = monitor(process, Q),
+    %% The reply to an is_alive request, and the receive trace events of a signal, are built
+    %% by the dirty process itself. A message sent first makes is_alive a request signal.
+    Alive = case Case of
+                alive -> P ! noise, is_process_alive(P);
+                traced -> receive_traced(P, true);
+                traced_match_spec ->
+                    erlang:trace_pattern('receive', [{['_', '_', '_'], [], [{message, {{extra, '$_'}}}]}], []),
+                    Traced = receive_traced(P, true),
+                    erlang:trace_pattern('receive', true, []),
+                    Traced;
+                _ -> false
+            end,
+    Q ! {stop, Reason},
+    receive {'DOWN', Stop, _, _, _} -> ok end,
+    receive {done, P, R, Got, Sum} -> {Case, Alive, R, Got, Sum}
+    after 60000 -> {Case, timeout}
+    end.
+
+converted_setup(down, Q, _) -> down_check(monitor(process, Q), 'DOWN');
+converted_setup(down_compound, Q, _) -> down_check(monitor(process, Q), 'DOWN');
+converted_setup(down_tag, Q, _) ->
+    Tag = {my_down, [tag]},
+    down_check(monitor(process, Q, [{tag, Tag}]), Tag);
+converted_setup(down_name, _, Name) -> down_check(monitor(process, Name), 'DOWN');
+converted_setup(exit_compound, Q, _) ->
+    link(Q),
+    fun() -> receive {'EXIT', Q, Why} -> Why after 60000 -> timeout end end;
+converted_setup(Case, _, _) when Case =:= alive; Case =:= traced; Case =:= traced_match_spec ->
+    fun() -> ok end.
+
+receive_traced(P, Timestamp) ->
+    1 = erlang:trace(P, Timestamp, ['receive', timestamp]),
+    P ! hello,
+    %% A signal that is not a message, so the dirty signal handler runs.
+    M = monitor(process, P),
+    Event = receive
+                {trace_ts, P, 'receive', hello, {Mega, _, _}} -> {event, is_integer(Mega)};
+                {trace_ts, P, 'receive', hello, {extra, [Node, From, Msg]}, {Mega, _, _}} ->
+                    {event, Node =:= node(), is_pid(From), Msg, is_integer(Mega)}
+            after 60000 -> no_event
+            end,
+    demonitor(M, [flush]),
+    1 = erlang:trace(P, false, ['receive', timestamp]),
+    Event.
+
+%% A tracer module's callbacks for signals of a dirty process run without its heap: the terms
+%% the NIF built before the signals arrived stay intact.
+module_traced(Build) ->
+    Me = self(),
+    P = spawn(fun() ->
+                      R = Build(sleep_ms(), Me),
+                      Me ! {done, self(), R =:= lists:seq(1, 200)}
+              end),
+    receive nif_built -> ok end,
+    1 = erlang:trace(P, true, ['receive', {tracer, dirty_signals, Me}]),
+    P ! hello,
+    M = monitor(process, P),
+    Event = receive {module_trace, P, 'receive', hello} -> event
+            after 60000 -> no_event
+            end,
+    receive
+        {done, P, Intact} -> demonitor(M, [flush]), {Event, Intact}
+    after 60000 -> {Event, timeout}
+    end.
+
+down_check(M, Tag) ->
+    fun() -> receive {Tag, M, process, From, Why} -> {name_or_pid(From), Why} after 60000 -> timeout end end.
+
+name_or_pid(Pid) when is_pid(Pid) -> pid;
+name_or_pid({Name, Node}) -> {Name, Node =:= node()}.
+
 cpu_alive_wait(_, _) -> erlang:nif_error(undef).
 io_alive_wait(_, _) -> erlang:nif_error(undef).
 cpu_sleep(_) -> erlang:nif_error(undef).
+cpu_build_sleep(_, _) -> erlang:nif_error(undef).
+io_build_sleep(_, _) -> erlang:nif_error(undef).
+enabled(_, _, _) -> erlang:nif_error(undef).
+trace(_, _, _, _, _) -> erlang:nif_error(undef).
 io_sleep(_) -> erlang:nif_error(undef).
 "#;
 
@@ -284,6 +429,8 @@ fn signals_to_long_dirty_nifs_are_handled_while_they_run() {
         "high_priority",
         "alive_check",
         "queued_status",
+        "converted",
+        "module_traced",
     ] {
         // Dirty scheduler wake-ups and each long NIF take seconds under machine load.
         let expected = match erl

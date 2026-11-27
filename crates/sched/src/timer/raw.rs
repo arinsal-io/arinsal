@@ -1224,9 +1224,7 @@ fn cq_check_incoming<T: Task>(
             return;
         }
 
-        if head.next.thr_progress_reached != 0
-            || crate::thr_progress::erts_thr_progress_has_reached(progress, head.next.thr_progress)
-        {
+        if head.next.thr_progress_reached != 0 || progress.reached(head.next.thr_progress) {
             head.next.thr_progress_reached = 1;
             fence(Ordering::Acquire);
             head.unref_end = head.next.unref_end;

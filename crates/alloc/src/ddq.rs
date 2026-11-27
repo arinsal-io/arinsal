@@ -11,7 +11,9 @@
 //! This is the module that owns the raw memory access of the queue, so callers stay safe: a
 //! node is named by the payload address of a block the caller owns and has just freed.
 
-use crate::sspa::ProgressOps;
+use arinsal_thr_progress::{
+    current_value, erts_thr_progress_cmp, has_reached_value, is_managed_thread, later_value,
+};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
 
 const NULL: usize = 0;
@@ -56,8 +58,22 @@ pub(crate) struct DdHead {
 pub struct DdStatus {
     /// A block waits behind the limit of the pass (`need_more_work`).
     pub more_work: bool,
-    /// Blocks wait for thread progress (`need_thr_progress`).
+    /// Deferred frees need another pass after thread progress (`need_thr_progress`).
     pub need_thr_progress: bool,
+    /// Earliest pending queue or carrier epoch (`thr_prgr_p`).
+    pub earliest_thr_progress: Option<u64>,
+}
+
+impl DdStatus {
+    // Port of erl_alloc_util.c (store_earliest_thr_prgr), OTP-29.1.1.
+    pub(crate) fn store_earliest_thr_prgr(&mut self, value: u64) {
+        if self
+            .earliest_thr_progress
+            .is_none_or(|prev| erts_thr_progress_cmp(value, prev).is_lt())
+        {
+            self.earliest_thr_progress = Some(value);
+        }
+    }
 }
 
 impl DdTail {
@@ -106,15 +122,9 @@ impl DdTail {
     /// caller notifies the owner). `info` is stored in the node's second word first, as
     /// `enqueue_dealloc_other_instance` sets `type`/`flags`; a homecoming carrier (`None`,
     /// `enqueue_homecoming`) is told apart by its block header and its second word is left alone.
-    pub(crate) fn enqueue(
-        &self,
-        node: usize,
-        info: Option<usize>,
-        cinit: usize,
-        progress: &ProgressOps,
-    ) -> bool {
+    pub(crate) fn enqueue(&self, node: usize, info: Option<usize>, cinit: usize) -> bool {
         debug_assert!(node.is_multiple_of(std::mem::align_of::<DdBlock>()));
-        let managed = (progress.is_managed)();
+        let managed = is_managed_thread();
         let mut um_refc_ix = 0;
         if !managed {
             um_refc_ix = self.um_refc_ix.load(Ordering::Acquire) as usize;
@@ -207,12 +217,12 @@ impl DdTail {
 
 impl DdHead {
     /// Port of `init_dd_queue` (head half) for the queue whose tail is `tail`.
-    pub(crate) fn new(tail: &DdTail, progress: &ProgressOps) -> Self {
+    pub(crate) fn new(tail: &DdTail) -> Self {
         let marker = tail.marker_address();
         Self {
             first: marker,
             unref_end: marker,
-            next_thr_progress: (progress.current)(0),
+            next_thr_progress: current_value(),
             next_thr_progress_reached: true,
             next_um_refc_ix: 1,
             next_unref_end: marker,
@@ -256,14 +266,14 @@ impl DdHead {
     /// Port of `ddq_check_incoming`: moves `unref_end` forward when the producers that could
     /// reference the nodes before it are gone. Returns whether blocks still wait for thread
     /// progress (the `need_thr_progress` result).
-    pub(crate) fn check_incoming(&mut self, tail: &DdTail, progress: &ProgressOps) -> bool {
+    pub(crate) fn check_incoming(&mut self, tail: &DdTail) -> bool {
         let marker = tail.marker_address();
         let mut ilast = tail.last.load(Ordering::Relaxed);
         if ilast == marker && self.first == marker {
             // Nothing more to do...
             return false;
         }
-        if self.next_thr_progress_reached || (progress.has_reached)(0, self.next_thr_progress) {
+        if self.next_thr_progress_reached || has_reached_value(self.next_thr_progress) {
             self.next_thr_progress_reached = true;
             let um_refc_ix = self.next_um_refc_ix;
             if tail.um_refc[um_refc_ix].load(Ordering::Relaxed) == 0 {
@@ -273,7 +283,7 @@ impl DdHead {
                 ilast = self.check_insert_marker(tail, ilast);
                 if self.unref_end != ilast {
                     self.next_unref_end = ilast;
-                    self.next_thr_progress = crate::sspa::progress_later((progress.current)(0));
+                    self.next_thr_progress = later_value();
                     tail.um_refc_ix.store(um_refc_ix as u32, Ordering::Release);
                     self.next_um_refc_ix = if um_refc_ix == 0 { 1 } else { 0 };
                     self.next_thr_progress_reached = false;
@@ -283,10 +293,18 @@ impl DdHead {
         true
     }
 
+    // Port of erl_alloc_util.c (store_earliest_thr_prgr), OTP-29.1.1.
+    pub(crate) fn store_earliest_thr_prgr(&self, status: &mut DdStatus) {
+        status.need_thr_progress = true;
+        if !self.next_thr_progress_reached {
+            status.store_earliest_thr_prgr(self.next_thr_progress);
+        }
+    }
+
     /// Whether another pass can move the safety boundary without waiting for more scheduler
     /// progress or an unmanaged producer to leave the queue.
-    pub(crate) fn can_advance(&self, tail: &DdTail, progress: &ProgressOps) -> bool {
-        (self.next_thr_progress_reached || (progress.has_reached)(0, self.next_thr_progress))
+    pub(crate) fn can_advance(&self, tail: &DdTail) -> bool {
+        (self.next_thr_progress_reached || has_reached_value(self.next_thr_progress))
             && tail.um_refc[self.next_um_refc_ix].load(Ordering::Acquire) == 0
     }
 
@@ -340,18 +358,11 @@ unsafe fn node_ref<'a>(node: usize) -> &'a DdBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn no_progress() -> ProgressOps {
-        ProgressOps {
-            current: |_| 0,
-            later: || 2,
-            has_reached: |_, _| true,
-            is_managed: || false,
-        }
-    }
+    use crate::test_progress::{advance, advance_to, register_current};
+    use similar_asserts::assert_eq;
 
     /// Passes of `check_incoming` and `dequeue`, as `handle_delayed_dealloc` runs them.
-    fn pass(head: &mut DdHead, tail: &DdTail, progress: &ProgressOps) -> Vec<usize> {
+    fn pass(head: &mut DdHead, tail: &DdTail) -> Vec<usize> {
         let mut out = Vec::new();
         let mut checked = false;
         loop {
@@ -359,7 +370,7 @@ mod tests {
                 Some(node) => out.push(node),
                 None if checked => return out,
                 None => {
-                    head.check_incoming(tail, progress);
+                    head.check_incoming(tail);
                     checked = true;
                 }
             }
@@ -368,20 +379,21 @@ mod tests {
 
     #[test]
     fn queue_delivers_in_order_after_the_unref_protocol() {
-        let progress = no_progress();
+        register_current();
         let tail = Box::new(DdTail::new());
         tail.init();
-        let mut head = DdHead::new(&tail, &progress);
+        let mut head = DdHead::new(&tail);
         assert!(!tail.pending(&head));
         let nodes: Vec<Box<[usize; 2]>> = (0..5).map(|_| Box::new([0usize; 2])).collect();
         let addresses: Vec<usize> = nodes.iter().map(|node| node.as_ptr() as usize).collect();
         for (index, &node) in addresses.iter().enumerate() {
-            assert!(tail.enqueue(node, Some(index + 100), 0, &progress));
+            assert!(tail.enqueue(node, Some(index + 100), 0));
         }
         assert!(tail.pending(&head));
         let mut got = Vec::new();
         for _ in 0..4 {
-            got.extend(pass(&mut head, &tail, &progress));
+            got.extend(pass(&mut head, &tail));
+            advance();
         }
         assert_eq!(got, addresses);
         for (index, &node) in got.iter().enumerate() {
@@ -392,35 +404,41 @@ mod tests {
 
     #[test]
     fn a_node_stays_queued_until_progress_passes() {
+        register_current();
+        arinsal_thr_progress::erts_thr_progress_update();
         let tail = Box::new(DdTail::new());
         tail.init();
-        let gate = ProgressOps {
-            current: |_| 0,
-            later: || 2,
-            has_reached: |_, _| false,
-            is_managed: || true,
-        };
-        let mut head = DdHead::new(&tail, &gate);
+        let mut head = DdHead::new(&tail);
         let node = Box::new([0usize; 2]);
-        tail.enqueue(node.as_ptr() as usize, Some(1), 0, &gate);
+        tail.enqueue(node.as_ptr() as usize, Some(1), 0);
         for _ in 0..5 {
-            assert!(pass(&mut head, &tail, &gate).is_empty());
+            assert!(pass(&mut head, &tail).is_empty());
         }
         assert!(head.waiting_for_progress());
-        let open = no_progress();
+        assert_eq!(head.next_thr_progress, later_value());
+        assert_eq!(head.next_thr_progress, current_value() + 3);
+        let mut status = DdStatus::default();
+        status.store_earliest_thr_prgr(head.next_thr_progress + 1);
+        head.store_earliest_thr_prgr(&mut status);
+        assert!(status.need_thr_progress);
+        assert_eq!(status.earliest_thr_progress, Some(head.next_thr_progress));
+        advance_to(head.next_thr_progress - 1);
+        assert!(pass(&mut head, &tail).is_empty());
+        advance_to(head.next_thr_progress);
         let mut got = Vec::new();
         for _ in 0..4 {
-            got.extend(pass(&mut head, &tail, &open));
+            got.extend(pass(&mut head, &tail));
+            advance();
         }
         assert_eq!(got, vec![node.as_ptr() as usize]);
     }
 
     #[test]
     fn concurrent_producers_lose_nothing() {
-        let progress = no_progress();
+        register_current();
         let tail = std::sync::Arc::new(DdTail::new());
         tail.init();
-        let mut head = DdHead::new(&tail, &progress);
+        let mut head = DdHead::new(&tail);
         let per_thread = 20_000usize;
         let threads = 4usize;
         let storage: Vec<Vec<[usize; 2]>> = (0..threads)
@@ -433,9 +451,8 @@ mod tests {
             .map(|(t, base)| {
                 let tail = std::sync::Arc::clone(&tail);
                 std::thread::spawn(move || {
-                    let progress = no_progress();
                     for i in 0..per_thread {
-                        tail.enqueue(base + i * NODE_BYTES, Some(t), t, &progress);
+                        tail.enqueue(base + i * NODE_BYTES, Some(t), t);
                     }
                 })
             })
@@ -444,7 +461,7 @@ mod tests {
         let mut seen_nodes = std::collections::HashSet::new();
         let mut done = false;
         while seen < per_thread * threads {
-            for node in pass(&mut head, &tail, &progress) {
+            for node in pass(&mut head, &tail) {
                 let t = node_info(node);
                 let base = storage[t].as_ptr() as usize;
                 let index = (node - base) / NODE_BYTES;
@@ -452,6 +469,7 @@ mod tests {
                 assert!(seen_nodes.insert(node), "a node is delivered once");
                 seen += 1;
             }
+            advance();
             if !done && handles.iter().all(|handle| handle.is_finished()) {
                 done = true;
             }

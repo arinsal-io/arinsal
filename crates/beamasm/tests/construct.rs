@@ -262,7 +262,8 @@ fn native_get_list_alias_survives_y_frame_return() {
             ]);
             header.htop = word_ptr(heap, 7);
             header.stop = word_ptr(heap, 126);
-            heap[126] = arinsal_beamasm::rt::arinsal_enter_native_return as *const () as u64;
+            // The stack bottom's CP (erts `beam_normal_exit`); the test never returns to it.
+            heap[126] = 0x1_0000;
             regs.x_reg_array[0] = arinsal_beamasm::rt::fixture_term(base as u64 | 2);
         },
     );

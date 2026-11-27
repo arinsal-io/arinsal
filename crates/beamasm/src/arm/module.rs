@@ -8,7 +8,6 @@ use arinsal_a64::buf::IdMap;
 use std::path::Path;
 
 pub use crate::common::args::ArgVal;
-use crate::rt::arinsal_enter_native_return;
 use arinsal_a64::{
     buf::{BufferError, CodeBuffer, Label},
     enc::{Cond, Emitter, Gpr, Shift, VecReg},
@@ -298,14 +297,6 @@ pub struct BeamModuleAssembler {
     function_arity: u8,
     /// Whether this host can execute AArch64 Large System Extension atomics.
     coverage_lse: bool,
-    pub(super) error_label: Label,
-    /// Module-local stub that turns the `bl` return address of a raise site into the raising pc
-    /// and continues at `error_label`.
-    error_pc_label: Label,
-    /// Address of `raise_exception_shared`'s resolver. `error_label` returns to the
-    /// scheduler instead; the light-BIF fragment calls this when a catch is active.
-    #[allow(dead_code)]
-    exception_resolver: usize,
     catch_patches: Vec<(usize, Label)>,
     /// Shared `call_fun` error handler and its resolver, bound in `finalize` when used.
     call_fun_error_stub: Option<(Label, usize)>,
@@ -330,11 +321,6 @@ pub struct BeamModuleAssembler {
     /// Address of the process-wide `call_nif_yield_helper` fragment that `call_nif` jumps to
     /// (0: not installed).
     call_nif_yield_helper: usize,
-    /// Process-wide `raise_shared`, `raise_exception_shared`, and `i_func_info_shared` fragments.
-    /// A zero `i_func_info_shared` address means the code header is invalid, as in NIF stub
-    /// assembly and standalone assembler tests.
-    /// Zero addresses are used only by standalone assembler tests.
-    pub(super) raise_fragments: (usize, usize, usize),
     /// Process-wide `handle_map_get_badmap`, `handle_map_get_badkey` and
     /// `handle_map_size_error` fragments. Unset in assemblers that run without a VM.
     pub(super) map_error_fragments: Option<(usize, usize, usize)>,
@@ -356,7 +342,7 @@ pub struct BeamModuleAssembler {
     /// The file of a location that names none: `<module>.erl`.
     default_line_file: String,
     /// Return address of the latest emitted native exception branch, as used by `emit_line`.
-    last_error_offset: usize,
+    pub(super) last_error_offset: usize,
     /// Location index of the latest line-table entry.
     last_line_location: Option<u64>,
     /// Line, live count and word offset recorded by `i_debug_line` until its trampoline.
@@ -425,8 +411,6 @@ pub fn beamasm_emit_call_nif(
 }
 
 type BsColdEmit = Box<dyn FnOnce(&mut BeamModuleAssembler) -> Result<(), ModuleError>>;
-/// `tmp_mem[6]`: the native pc an exception is attributed to.
-const NATIVE_ERROR_PC_SLOT: u32 = crate::arm::beam_asm::tmp_mem_ref(6);
 
 /// erts `EXC_FUNCTION_CLAUSE` (error.h: `(6 << EXC_OFFSET) | EXC_ERROR`), OTP-29.1.1.
 pub use crate::exc::EXC_FUNCTION_CLAUSE;
@@ -598,8 +582,6 @@ impl BeamModuleAssembler {
     pub fn new() -> Self {
         let mut code = CodeBuffer::new();
         let yield_label = code.new_label();
-        let error_label = code.new_label();
-        let error_pc_label = code.new_label();
         Self {
             code,
             rodata_words: Vec::new(),
@@ -622,9 +604,6 @@ impl BeamModuleAssembler {
             yield_label,
             function_arity: 0,
             coverage_lse: has_lse_at_runtime(),
-            error_label,
-            error_pc_label,
-            exception_resolver: 0,
             catch_patches: Vec::new(),
             call_fun_error_stub: None,
             dispatch_fragments: Vec::new(),
@@ -635,7 +614,6 @@ impl BeamModuleAssembler {
             eq_exact_list_shared: 0,
             element_guard_shared: 0,
             element_error: None,
-            raise_fragments: (0, 0, 0),
             map_error_fragments: None,
             bif_fragments: crate::raise_frag::BifFragments::default(),
             entry_offset: None,
@@ -654,18 +632,6 @@ impl BeamModuleAssembler {
             dump_module: None,
             dump_functions: Vec::new(),
             dump_recording_function: false,
-        }
-    }
-
-    /// Address of `handle_error`, used by the shared `error_label`.
-    pub fn set_exception_resolver(&mut self, resolver: usize) {
-        self.exception_resolver = resolver;
-    }
-
-    /// Points `error_label` at `resolver` when the module has not set one yet.
-    pub(super) fn ensure_exception_resolver(&mut self, resolver: usize) {
-        if self.exception_resolver == 0 && resolver != 0 {
-            self.exception_resolver = resolver;
         }
     }
 
@@ -923,16 +889,6 @@ impl BeamModuleAssembler {
     /// its constant-position fast path inline.
     pub fn set_element_guard_shared(&mut self, fragment: usize) {
         self.element_guard_shared = fragment;
-    }
-
-    /// Installs the process-wide exception fragments emitted by the ARM global assembler.
-    pub fn set_raise_fragments(
-        &mut self,
-        raise_shared: usize,
-        raise_exception: usize,
-        func_info_shared: usize,
-    ) {
-        self.raise_fragments = (raise_shared, raise_exception, func_info_shared);
     }
 
     /// Installs the process-wide `i_length_*_shared` and `i_bif_*_shared` fragments.
@@ -1213,7 +1169,7 @@ impl BeamModuleAssembler {
         arity: u8,
     ) -> Result<(), ModuleError> {
         self.function_arity = arity;
-        let func_info_shared = self.raise_fragments.2;
+        let func_info_shared = self.yield_fragments.i_func_info_shared;
         let start = self.code.offset();
         if func_info_shared == 0 {
             // `code_header.is_valid()` is false when erts builds the temporary NIF stub.
@@ -1316,28 +1272,6 @@ impl BeamModuleAssembler {
         crate::emit_validate_native_cursor(&mut self.code)?;
         let target = self.label(target);
         self.code.b(target)?;
-        Ok(())
-    }
-
-    /// Records this pc as the call site that names the calling function if the callee is a
-    /// BIF that raises (erts keeps it in `c_p->i` for the BIF's stack frame).
-    pub(crate) fn record_call_site(&mut self) -> Result<(), ModuleError> {
-        let call_site = self.code.new_label();
-        self.code.bind(call_site)?;
-        self.code.adr(Gpr::x(9), call_site)?;
-        self.code
-            .emit(|e| e.str_uoff(Gpr::x(9), SCHEDULER_REGS, NATIVE_ERROR_PC_SLOT))?;
-        Ok(())
-    }
-
-    /// Records the return address `ret` of a non-tail call as its error pc: erts attributes a
-    /// raising BIF to the call's return address (`erts_printable_return_address`), which also
-    /// hides that same continuation from the stacktrace (beam_common.c:413-437 and 792-835,
-    /// OTP-29.1.1).
-    pub(crate) fn record_return_site(&mut self, ret: Label) -> Result<(), ModuleError> {
-        self.code.adr(Gpr::x(9), ret)?;
-        self.code
-            .emit(|e| e.str_uoff(Gpr::x(9), SCHEDULER_REGS, NATIVE_ERROR_PC_SLOT))?;
         Ok(())
     }
 
@@ -1653,8 +1587,21 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:30-66 (emit_dispatch_return,
     // emit_return), OTP-29.1.1.
     pub fn return_(&mut self) -> Result<(), ModuleError> {
+        self.emit_return_do(false)
+    }
+
+    /// `emit_return_do(set_I)`: pops the continuation and returns through
+    /// `emit_dispatch_return`; `set_I` also stores it in `c_p->i`.
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp:38-66 (emit_dispatch_return,
+    // emit_return_do), OTP-29.1.1.
+    pub fn emit_return_do(&mut self, set_i: bool) -> Result<(), ModuleError> {
         crate::emit_validate_native_cursor(&mut self.code)?;
         self.emit_leave_frame()?;
+        if set_i {
+            // See emit_i_test_yield.
+            self.code
+                .emit(|e| e.str_uoff(Gpr::x(30), C_P, process::I as u32))?;
+        }
         // The yield path is the forward `b.mi`, so a return with reductions left falls
         // through to `ret`. erts keeps that sequence in the shared dispatch_return fragment.
         self.code.emit(|e| e.subs_imm(FCALLS, FCALLS, 1, false))?;
@@ -2348,13 +2295,12 @@ impl BeamModuleAssembler {
         }
     }
 
-    /// Calls the module's raise stub, which never returns: the return address of this `bl` is
-    /// the pc the raised exception names its source line by.
-    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp (emit_raise_exception ARG2 = pc), OTP-29.1.1.
+    /// `emit_raise_exception()`: the return address of the fragment call is the error address.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:239-254
+    // (BeamModuleAssembler::emit_raise_exception), OTP-29.1.1.
     pub(super) fn branch_error(&mut self) -> Result<(), ModuleError> {
-        self.code.emit(|e| e.mov_reg(Gpr::x(3), Gpr::xzr()))?;
-        self.code.bl(self.error_pc_label)?;
-        // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp, OTP-29.1.1.
+        self.fragment_call(self.yield_fragments.raise_exception_null_exp)?;
+        // `line` instructions need the latest offset that may throw an exception.
         self.last_error_offset = self.code.offset();
         Ok(())
     }
@@ -2364,21 +2310,24 @@ impl BeamModuleAssembler {
     // (BeamModuleAssembler::emit_raise_exception), OTP-29.1.1.
     pub(super) fn branch_error_with_mfa(&mut self, mfa: usize) -> Result<(), ModuleError> {
         self.code.emit(|e| e.mov_const(Gpr::x(3), mfa as u64))?;
-        self.code.bl(self.error_pc_label)?;
+        self.fragment_call(self.yield_fragments.raise_exception)?;
         self.last_error_offset = self.code.offset();
         Ok(())
     }
 
-    /// Branches to the shared error exit with LR already holding the raising pc.
+    /// `b raise_exception_null_exp` with x30 already holding the error address (a shared
+    /// fragment that was `bl`-called from the raising instruction).
+    // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:288-292
+    // (emit_raise_exception_null_exp), OTP-29.1.1.
     pub(super) fn branch_error_from_lr(&mut self) -> Result<(), ModuleError> {
-        self.code.emit(|e| e.mov_reg(Gpr::x(3), Gpr::xzr()))?;
-        self.code.b(self.error_label)?;
-        Ok(())
+        self.fragment_branch(self.yield_fragments.raise_exception_null_exp)
     }
 
+    /// `b raise_exception` with x30 holding the error address and ARG4 the BIF MFA.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:294-298 (emit_raise_exception),
+    // OTP-29.1.1.
     pub(super) fn branch_error_from_lr_preserving_bif(&mut self) -> Result<(), ModuleError> {
-        self.code.b(self.error_label)?;
-        Ok(())
+        self.fragment_branch(self.yield_fragments.raise_exception)
     }
 
     /// The module's shared `call_fun` error handler (`handle_call_fun_error`).
@@ -2584,70 +2533,11 @@ impl BeamModuleAssembler {
         }
         let entry_label = self.yield_label;
         self.code.bind(entry_label)?;
-        if self.yield_fragments.context_switch != 0 {
-            let context_switch = self.yield_fragments.context_switch;
-            self.code.emit(|e| {
-                e.mov_const(Gpr::x(17), context_switch as u64)?;
-                e.br(Gpr::x(17))
-            })?;
-        } else {
-            crate::emit_enter_runtime(
-                &mut self.code,
-                6,
-                crate::Update::HEAP_ALLOC
-                    .union(crate::Update::REDUCTIONS)
-                    .union(crate::Update::X_REGS),
-            )?;
-            self.code.emit(|e| {
-                e.mov_const(Gpr::x(0), 1)?;
-                e.str_uoff(
-                    Gpr::x(0),
-                    SCHEDULER_REGS,
-                    crate::arm::beam_asm::tmp_mem_ref(3),
-                )?;
-                e.mov_const(Gpr::x(30), arinsal_enter_native_return as *const () as u64)?;
-                e.ret(Gpr::x(30))
-            })?;
-        }
-        self.code.bind(self.error_pc_label)?;
-        self.code.bind(self.error_label)?;
-        // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp,
-        // OTP-29.1.1: save a fake CP for a catch in the raising frame, then resolve it before
-        // returning to the scheduler.
+        let context_switch = self.yield_fragments.context_switch;
         self.code.emit(|e| {
-            e.str_pre(Gpr::x(30), E, -8)?;
-            e.str_uoff(Gpr::x(30), SCHEDULER_REGS, NATIVE_ERROR_PC_SLOT)
+            e.mov_const(Gpr::x(17), context_switch as u64)?;
+            e.br(Gpr::x(17))
         })?;
-        let error_update = crate::Update::HEAP_ALLOC.union(crate::Update::X_REGS);
-        crate::emit_enter_runtime(&mut self.code, 6, error_update)?;
-        let native_catch = self.code.new_label();
-        let scheduler_exit = self.code.new_label();
-        if self.exception_resolver != 0 {
-            let resolver = self.exception_resolver;
-            self.code.emit(|e| {
-                e.mov_reg(Gpr::x(0), C_P)?;
-                e.ldr_uoff(Gpr::x(1), SCHEDULER_REGS, NATIVE_ERROR_PC_SLOT)?;
-                crate::arm::beam_asm::load_x_reg_array(e, Gpr::x(2))?;
-                // ARG4 was set by the raise site: null for a plain error or `bif_mfa` for a BIF.
-                e.mov_const(Gpr::x(17), resolver as u64)?;
-                e.blr(Gpr::x(17))?;
-                e.mov_reg(Gpr::x(14), Gpr::x(0))
-            })?;
-            crate::emit_leave_runtime(&mut self.code, 6, error_update)?;
-            self.code.cbnz(Gpr::x(14), native_catch)?;
-        }
-        self.code.bind(scheduler_exit)?;
-        self.code.emit(|e| {
-            e.str_uoff(
-                Gpr::xzr(),
-                SCHEDULER_REGS,
-                crate::arm::beam_asm::tmp_mem_ref(3),
-            )?;
-            e.mov_const(Gpr::x(30), arinsal_enter_native_return as *const () as u64)?;
-            e.br(Gpr::x(30))
-        })?;
-        self.code.bind(native_catch)?;
-        self.code.emit(|e| e.br(Gpr::x(14)))?;
         self.flush_dispatch_fragments()?;
         let (words, labels, literal_relocations) =
             self.code.finish_with_labels_and_relocations()?;

@@ -13,7 +13,9 @@ pub use nif::{register_ets_test_thread, start_nif_test_scheduler, wait_for_nif_t
 #[allow(unsafe_code)]
 mod raw;
 pub mod reference;
+mod scratch;
 pub mod suites;
+pub use scratch::{ScratchDir, test_bindir};
 
 use arinsal_etf::OwnedTerm;
 use std::collections::HashMap;

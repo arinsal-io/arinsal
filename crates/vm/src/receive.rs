@@ -1074,12 +1074,7 @@ impl Process {
         // ERTS_PTMR_CLEAR; F_INSLPQUEUE becomes F_TIMO (`receive_timeout_pos` stays set until
         // `timeout` runs).
         probe.receive_timer().clear();
-        #[cfg(target_arch = "aarch64")]
-        self.set_native_pc(Some(next));
-        #[cfg(target_arch = "x86_64")]
-        {
-            self.heap.abi.i = next as *const _;
-        }
+        self.heap.abi.i = next as *const _;
     }
 
     /// `i_wait_timeout`: sets the receive timer once per receive. `Some(0)` takes the

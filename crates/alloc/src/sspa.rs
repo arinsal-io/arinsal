@@ -3,59 +3,13 @@
 //! Port of `erl_sched_spec_pre_alloc.c` and `erl_sched_spec_pre_alloc.h`, OTP-29.1.1.
 
 use crate::instances::InstanceAllocation;
+use arinsal_thr_progress::{current_value, has_reached_value, is_managed_thread, later_value};
 use std::ptr::NonNull;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 const CACHE_LINE: usize = 64;
 const FORCE_PROGRESS: i32 = 10;
 const MAX_REMOTE: i32 = 5;
-
-pub(crate) fn progress_later(value: u64) -> u64 {
-    if value == u64::MAX - 2 {
-        0
-    } else if value == u64::MAX - 1 {
-        1
-    } else {
-        value + 2
-    }
-}
-
-/// Scheduler progress operations used by remote-list reclamation.
-#[derive(Clone, Copy)]
-pub struct ProgressOps {
-    /// Current global progress value for the runtime owning `scheduler`.
-    pub current: fn(scheduler: usize) -> u64,
-    /// The next progress value after this calling thread's confirmed value, or global progress
-    /// when it is unmanaged (`erts_thr_progress_later(NULL)`).
-    pub later: fn() -> u64,
-    /// Whether that runtime has reached a progress value.
-    pub has_reached: fn(scheduler: usize, value: u64) -> bool,
-    /// Whether this caller is a managed scheduler.
-    pub is_managed: fn() -> bool,
-}
-
-static PROGRESS_OPS: OnceLock<ProgressOps> = OnceLock::new();
-
-/// The thread progress operations of a runtime without managed threads: every thread is
-/// unmanaged, so the reference counters of the delayed-dealloc queues alone protect its nodes,
-/// and progress is always reached.
-static UNMANAGED_OPS: ProgressOps = ProgressOps {
-    current: |_| 0,
-    later: || progress_later(0),
-    has_reached: |_, _| true,
-    is_managed: || false,
-};
-
-/// The installed thread progress bridge, or the one of a process with no managed threads.
-pub(crate) fn progress_ops() -> &'static ProgressOps {
-    PROGRESS_OPS.get().unwrap_or(&UNMANAGED_OPS)
-}
-
-/// Install the scheduler's thread-progress bridge before creating the message-ref pool.
-pub fn install_progress_ops(ops: ProgressOps) -> Result<(), ProgressOps> {
-    PROGRESS_OPS.set(ops)
-}
 
 #[repr(C)]
 struct SspaDataHeader {
@@ -118,7 +72,6 @@ pub struct SspaPool {
     block_size: usize,
     block_count: usize,
     threads: usize,
-    progress: ProgressOps,
 }
 
 // SAFETY: only the owner mutates a chunk's head and local list; the tail is atomic.
@@ -130,7 +83,6 @@ impl SspaPool {
     /// Allocate one aligned arena and initialize the per-scheduler chunks.
     // Port of `erts_sspa_create`, erl_sched_spec_pre_alloc.c, OTP-29.1.1.
     pub fn new(block_size: usize, requested: usize, threads: usize) -> Option<Self> {
-        let progress = *PROGRESS_OPS.get()?;
         if threads == 0 || block_size == 0 || requested == 0 {
             return None;
         }
@@ -176,7 +128,6 @@ impl SspaPool {
             block_size,
             block_count,
             threads,
-            progress,
         };
         for ix in 0..threads {
             // SAFETY: each chunk is within the allocated arena and cache-line aligned.
@@ -204,7 +155,7 @@ impl SspaPool {
                 }
             }
             if local.count <= local.limit {
-                self.process_remote(header, ix, &mut result);
+                self.process_remote(header, &mut result);
             } else {
                 let head = &mut *header.head.get();
                 if head.no_progress_check < FORCE_PROGRESS {
@@ -279,7 +230,7 @@ impl SspaPool {
                     used_marker: 1,
                     first: marker,
                     unref_end: marker,
-                    next_progress: (self.progress.current)(ix),
+                    next_progress: current_value(),
                     next_progress_reached: 1,
                     next_um_refc_ix: 1,
                     next_unref_end: marker,
@@ -298,7 +249,7 @@ impl SspaPool {
     // Port of `erts_sspa_remote_free`, erl_sched_spec_pre_alloc.c, OTP-29.1.1.
     #[allow(unsafe_op_in_unsafe_fn)]
     unsafe fn remote_free(&self, header: &ChunkHeader, block: usize, cinit: isize) {
-        let managed = (self.progress.is_managed)();
+        let managed = is_managed_thread();
         let refc_ix = if managed {
             None
         } else {
@@ -363,8 +314,8 @@ impl SspaPool {
     // SAFETY: called only by the thread that owns this chunk.
     // Port of `erts_sspa_process_remote_frees`, erl_sched_spec_pre_alloc.c, OTP-29.1.1.
     #[allow(unsafe_op_in_unsafe_fn)]
-    unsafe fn process_remote(&self, header: &ChunkHeader, owner: usize, result: &mut usize) {
-        self.fetch_remote(header, owner);
+    unsafe fn process_remote(&self, header: &ChunkHeader, result: &mut usize) {
+        self.fetch_remote(header);
         if *result == 0 {
             let local = &mut *header.local.get();
             *result = local.first;
@@ -381,7 +332,7 @@ impl SspaPool {
     // SAFETY: called only by the thread that owns `header`.
     // Port of `fetch_remote`, erl_sched_spec_pre_alloc.c, OTP-29.1.1.
     #[allow(unsafe_op_in_unsafe_fn)]
-    unsafe fn fetch_remote(&self, header: &ChunkHeader, owner: usize) {
+    unsafe fn fetch_remote(&self, header: &ChunkHeader) {
         let head = &mut *header.head.get();
         let mut new_local = 0;
         if head.no_progress_check < FORCE_PROGRESS {
@@ -393,8 +344,7 @@ impl SspaPool {
             if last == marker && head.first == marker {
                 return;
             }
-            let reached = head.next_progress_reached != 0
-                || (self.progress.has_reached)(owner, head.next_progress);
+            let reached = head.next_progress_reached != 0 || has_reached_value(head.next_progress);
             if reached {
                 head.next_progress_reached = 1;
                 let refc_ix = head.next_um_refc_ix as usize;
@@ -415,7 +365,7 @@ impl SspaPool {
                     }
                     if head.unref_end != last {
                         head.next_unref_end = last;
-                        head.next_progress = progress_later((self.progress.current)(owner));
+                        head.next_progress = later_value();
                         header
                             .tail
                             .um_refc_ix
@@ -517,27 +467,10 @@ fn align_up(value: usize, alignment: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Block, CACHE_LINE, ChunkHeader, Head, LocalFreeList, ProgressOps, SspaPool, Tail,
-        install_progress_ops,
-    };
+    use super::{Block, CACHE_LINE, ChunkHeader, Head, LocalFreeList, SspaPool, Tail};
+    use crate::test_progress::{advance, register_current};
     use similar_asserts::assert_eq;
-    use std::cell::Cell;
     use std::collections::HashSet;
-
-    thread_local! {
-        static MANAGED: Cell<bool> = const { Cell::new(true) };
-    }
-
-    fn current(_: usize) -> u64 {
-        0
-    }
-    fn reached(_: usize, _: u64) -> bool {
-        true
-    }
-    fn managed() -> bool {
-        MANAGED.with(Cell::get)
-    }
 
     #[test]
     fn remote_frees_return_to_the_owner_chunk() {
@@ -546,12 +479,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<Head>(), 48);
         assert_eq!(std::mem::size_of::<LocalFreeList>(), 24);
         assert_eq!(std::mem::size_of::<ChunkHeader>(), 192);
-        let _ = install_progress_ops(ProgressOps {
-            current,
-            later: || 2,
-            has_reached: reached,
-            is_managed: managed,
-        });
+        crate::typed::configure(1, 0).unwrap();
+        register_current();
         let pool = SspaPool::new(40, 12, 1).unwrap();
         let blocks: Vec<_> = (0..12).map(|_| pool.alloc(0).unwrap()).collect();
         assert!(pool.alloc(0).is_none());
@@ -560,7 +489,6 @@ mod tests {
         std::thread::scope(|scope| {
             for (scheduler, batch) in addresses.chunks(3).enumerate() {
                 scope.spawn(move || {
-                    MANAGED.with(|managed| managed.set(false));
                     for address in batch {
                         let block = std::ptr::NonNull::new(*address as *mut u8).unwrap();
                         assert!(pool_ref.free(scheduler as isize + 1, block));
@@ -573,6 +501,7 @@ mod tests {
         let mut actual = HashSet::new();
         let mut recycled = Vec::new();
         for _ in 0..256 {
+            advance();
             if let Some(block) = pool.alloc(0) {
                 actual.insert(block.as_ptr() as usize);
                 recycled.push(block);

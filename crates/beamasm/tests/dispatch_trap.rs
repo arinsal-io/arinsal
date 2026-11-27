@@ -59,6 +59,10 @@ fn target_code() -> CodeMemory {
     memory
 }
 
+/// `extra_tmp[2]`: the test caller's return address across the light-BIF call.
+#[cfg(target_arch = "aarch64")]
+const CP_SLOT: u32 = std::mem::offset_of!(SchedulerRegisters, extra_tmp) as u32 + 2 * 8;
+
 #[cfg(target_arch = "aarch64")]
 fn run(
     bif: usize,
@@ -84,23 +88,19 @@ fn run(
     )));
     let export_addr = std::ptr::from_ref(export) as u64;
     let mut assembler = BeamModuleAssembler::new();
+    assembler.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     assembler.emit_i_func_label(1).unwrap();
     assembler
         .emit_raw(|encoder| {
+            // This caller has no Erlang frame: keep its return address in scratch memory.
+            encoder.str_uoff(Gpr::x(30), Gpr::x(19), CP_SLOT)?;
             // ARG4 = export, ARG3 = entry, ARG8 = the BIF `(c_p, reg, I)`.
             encoder.mov_const(Gpr::x(3), export_addr)?;
             encoder.mov_reg(Gpr::x(2), Gpr::xzr())?;
             encoder.mov_const(Gpr::x(7), bif as u64)?;
             encoder.mov_const(Gpr::x(17), fragments.call_light_bif() as u64)?;
             encoder.blr(Gpr::x(17))?;
-            // `bl`/`blr` leaves x30 at this instruction. A real function saved the
-            // scheduler bridge on E in the breakpoint trampoline; this caller did not,
-            // so the continuation returns through the bridge slot enter_native published.
-            encoder.ldr_uoff(
-                Gpr::x(30),
-                Gpr::x(19),
-                std::mem::offset_of!(SchedulerRegisters, tmp_mem) as u32 + 4 * 8,
-            )?;
+            encoder.ldr_uoff(Gpr::x(30), Gpr::x(19), CP_SLOT)?;
             encoder.br(Gpr::x(30))
         })
         .unwrap();
@@ -146,7 +146,8 @@ fn light_bif_non_trap_error_keeps_master_return_behavior() {
     let target = target_code();
     let address = target.ptr_at(0) as usize;
     let (outcome, header, _, _) = run(error_bif as *const () as usize, address);
-    assert_eq!(outcome, ExitReason::Returned);
+    // handle_error found no catch: the process leaves through `do_schedule`.
+    assert_eq!(outcome, ExitReason::Yield);
     assert_eq!(header.exc.freason, 0x55);
     assert_eq!(header.exc.fvalue, 0xfeed);
 }
@@ -160,34 +161,4 @@ fn light_bif_normal_return_uses_caller_continuation() {
     let (outcome, header, _, _) = run(normal_bif as *const () as usize, address);
     assert_eq!(outcome, ExitReason::Returned);
     assert_eq!(header.exc.freason, 0);
-}
-
-#[cfg(target_arch = "aarch64")]
-#[test]
-fn scheduler_entry_restores_xreg0_into_native_x0() {
-    let _guard = TEST_LOCK.lock().unwrap();
-    let mut assembler = BeamModuleAssembler::new();
-    assembler.emit_i_func_label(1).unwrap();
-    assembler
-        .emit_raw(|encoder| {
-            encoder.str_uoff(Gpr::x(0), Gpr::x(21), 48)?;
-            encoder.mov_const(Gpr::x(0), 0)?;
-            encoder.ret(Gpr::x(30))
-        })
-        .unwrap();
-    let module = assembler.finalize().unwrap();
-    let entry = module.entry(1).unwrap();
-    let expected = 0x1234_5678_9abc_def0;
-    let mut header = ProcessHeader {
-        fcalls: 100,
-        ..ProcessHeader::default()
-    };
-    let mut registers = SchedulerRegisters::default();
-    registers.x_reg_array[0] = arinsal_beamasm::rt::fixture_term(expected);
-
-    assert_eq!(
-        enter_native(&mut header, &mut registers, &entry),
-        ExitReason::Returned
-    );
-    assert_eq!(header.exc.fvalue, expected);
 }

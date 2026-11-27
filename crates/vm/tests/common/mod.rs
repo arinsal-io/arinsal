@@ -149,39 +149,9 @@ pub(crate) fn arinsal_once(module: &str, beam: &[u8], expr: &str) -> arinsal_etf
 fn test_bindir() -> std::path::PathBuf {
     static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("arinsal-bindir-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create test BINDIR");
-        let helper = std::path::Path::new(env!("CARGO_BIN_EXE_erl_child_setup"));
-        assert!(
-            helper.is_file(),
-            "erl_child_setup missing: {}",
-            helper.display()
-        );
-        replace_symlink(helper, &dir.join("erl_child_setup"));
-        if let Some(root) = arinsal_difftest::reference::otp_root() {
-            let src = root.join("erts-17.1/bin/inet_gethost");
-            if src.is_file() {
-                replace_symlink(&src, &dir.join("inet_gethost"));
-            }
-        }
-        dir
+        arinsal_difftest::test_bindir(std::path::Path::new(env!("CARGO_BIN_EXE_erl_child_setup")))
     })
     .clone()
-}
-
-/// Place `src` at `dest` as a symlink, replacing a leftover name.
-///
-/// `Path::exists` follows the link, so a dangling `erl_child_setup` left in
-/// `/tmp/arinsal-bindir-<pid>` after PID reuse looks absent and `symlink`
-/// then fails with EEXIST. `symlink_metadata` sees the directory entry.
-fn replace_symlink(src: &std::path::Path, dest: &std::path::Path) {
-    if dest.symlink_metadata().is_ok() {
-        std::fs::remove_file(dest).unwrap_or_else(|error| {
-            panic!("remove stale BINDIR entry {}: {error}", dest.display())
-        });
-    }
-    std::os::unix::fs::symlink(src, dest)
-        .unwrap_or_else(|error| panic!("link {} -> {}: {error}", dest.display(), src.display()));
 }
 
 fn arinsal_binary() -> Option<std::path::PathBuf> {

@@ -101,7 +101,7 @@ mod sig_queue;
 mod ssi;
 mod sys_task_qs;
 pub mod sys_time;
-mod thr_progress;
+use arinsal_thr_progress as thr_progress;
 mod thr_queue;
 pub use thr_queue::{CleanState, ThrQueue};
 mod timer;
@@ -1358,17 +1358,20 @@ pub enum Signal<M: SignalMessage> {
     /// Boxed: the signal is rare and would otherwise widen every queued event.
     PortExit(Box<PortExitSignal<M>>),
     /// A port links the receiver: the receiver inserts its half of the link, keyed by the port
-    /// id `Eterm` made from this port number. A port has no pid to send `Link` from.
+    /// id (`prt->common.id`). A port has no pid to send `Link` from.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_LINK with a port origin),
     // OTP-29.1.1.
-    PortLink(u64),
+    PortLink(arinsal_term::Term),
     /// A port drops its link to the receiver: the receiver removes its half.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_UNLINK with a port origin),
     // OTP-29.1.1.
-    PortUnlink(u64),
+    PortUnlink(arinsal_term::Term),
     /// A port confirms an unlink operation, identified so a stale acknowledgement cannot remove
     /// a newer link to the same port (erts `ERTS_SIG_Q_OP_UNLINK_ACK`).
-    PortUnlinkAck { port: u64, unlink_id: u64 },
+    PortUnlinkAck {
+        port: arinsal_term::Term,
+        unlink_id: u64,
+    },
     /// Monitor DOWN signal carrying an opaque reason envelope.
     MonitorDown { reference: u64, reason: Box<M> },
     /// Monitor DOWN signal whose reason is an immediate term, carried by value.
@@ -5733,7 +5736,7 @@ impl<T: Task> Inner<T> {
         }
         ignore |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP;
         if aux_work & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP != 0 {
-            let current = thr_progress::haw_thr_prgr_current(later, &self.progress);
+            let current = thr_progress::haw_thr_prgr_current(later);
             match thr_progress::handle_thr_prgr_later_op(later, current, &ssi.aux_work) {
                 thr_progress::LaterOpHandle::More => {}
                 thr_progress::LaterOpHandle::Waiting => {
@@ -5853,7 +5856,7 @@ impl<T: Task> Inner<T> {
         }
         if waiting && aux_work == 0 {
             let current = aux_work_data.later_ref().current_thr_prgr();
-            if thr_progress::haw_thr_prgr_current_check_progress(current, &self.progress) {
+            if thr_progress::haw_thr_prgr_current_check_progress(current) {
                 ssi::erts_sched_poke(ssi, || ssi.erts_check_io_interrupt());
             }
         }
@@ -5953,8 +5956,7 @@ impl<T: Task> Inner<T> {
             .misc_thr_prgr
             .get()
             .expect("misc aux work thread-progress flag has a target");
-        let current =
-            thr_progress::haw_thr_prgr_current(aux_work_data.later_cell(), &self.progress);
+        let current = thr_progress::haw_thr_prgr_current(aux_work_data.later_cell());
         if !thr_progress::erts_thr_progress_has_reached_this(current, target) {
             return aux_work & !flag;
         }
@@ -6050,8 +6052,7 @@ impl<T: Task> Inner<T> {
     ) -> u32 {
         let flag = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY_CLEAN;
         if let Some(target) = aux_work_data.async_ready_thr_prgr.get() {
-            let current =
-                thr_progress::haw_thr_prgr_current(aux_work_data.later_cell(), &self.progress);
+            let current = thr_progress::haw_thr_prgr_current(aux_work_data.later_cell());
             if !thr_progress::erts_thr_progress_has_reached_this(current, target) {
                 return aux_work & !flag;
             }
@@ -6192,8 +6193,7 @@ impl<T: Task> Inner<T> {
             .cncld_tmrs_thr_prgr
             .get()
             .expect("the canceled-timer progress flag has a target");
-        let current =
-            thr_progress::haw_thr_prgr_current(aux_work_data.later_cell(), &self.progress);
+        let current = thr_progress::haw_thr_prgr_current(aux_work_data.later_cell());
         if !thr_progress::erts_thr_progress_has_reached_this(current, target) {
             return aux_work & !thr_progress_flag;
         }
@@ -6237,21 +6237,24 @@ impl<T: Task> Inner<T> {
         mut aux_work: u32,
     ) -> u32 {
         let tid = aux_work_data.sched_id;
+        let flags = self.aux_work_flags_tid(tid);
         let dd_flag = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD;
         let thr_progress_flag = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD_THR_PRGR;
-        self.unset_aux_work_flags_tid(tid, dd_flag);
+        flags.fetch_and(!dd_flag, Ordering::SeqCst);
         let status = arinsal_alloc::typed::handle_owner_work(tid);
         if status.more_work {
-            if self.set_aux_work_flags_tid(tid, dd_flag) & thr_progress_flag != 0 {
-                self.unset_aux_work_flags_tid(tid, thr_progress_flag);
+            if flags.fetch_or(dd_flag, Ordering::Relaxed) & thr_progress_flag != 0 {
+                flags.fetch_and(!thr_progress_flag, Ordering::Relaxed);
                 aux_work &= !thr_progress_flag;
             }
             return aux_work;
         }
         if status.need_thr_progress {
-            let wakeup = thr_progress::erts_thr_progress_later(managed);
+            let wakeup = status
+                .earliest_thr_progress
+                .unwrap_or_else(|| thr_progress::erts_thr_progress_later(managed));
             aux_work_data.dd_thr_prgr.set(Some(wakeup));
-            self.set_aux_work_flags_tid(tid, thr_progress_flag);
+            flags.fetch_or(thr_progress_flag, Ordering::Relaxed);
             thr_progress::haw_thr_prgr_soft_wakeup(aux_work_data.later_mut(), managed, wakeup);
         }
         aux_work & !dd_flag
@@ -6272,24 +6275,25 @@ impl<T: Task> Inner<T> {
             .dd_thr_prgr
             .get()
             .expect("the delayed-dealloc progress flag has a target");
-        let current =
-            thr_progress::haw_thr_prgr_current(aux_work_data.later_cell(), &self.progress);
+        let current = thr_progress::haw_thr_prgr_current(aux_work_data.later_cell());
         if !thr_progress::erts_thr_progress_has_reached_this(current, target) {
             return aux_work & !thr_progress_flag;
         }
+        let flags = self.aux_work_flags_tid(tid);
         let status = arinsal_alloc::typed::handle_owner_work(tid);
         if status.more_work {
-            self.set_aux_work_flags_tid(tid, dd_flag);
-            self.unset_aux_work_flags_tid(tid, thr_progress_flag);
+            flags.fetch_or(dd_flag, Ordering::Relaxed);
+            flags.fetch_and(!thr_progress_flag, Ordering::Relaxed);
             return (aux_work & !thr_progress_flag) | dd_flag;
         }
         if status.need_thr_progress {
-            let wakeup = thr_progress::erts_thr_progress_later(managed);
+            let wakeup = status
+                .earliest_thr_progress
+                .unwrap_or_else(|| thr_progress::erts_thr_progress_later(managed));
             aux_work_data.dd_thr_prgr.set(Some(wakeup));
             thr_progress::haw_thr_prgr_soft_wakeup(aux_work_data.later_mut(), managed, wakeup);
         } else {
-            self.unset_aux_work_flags_tid(tid, thr_progress_flag);
-            aux_work_data.dd_thr_prgr.set(None);
+            flags.fetch_and(!thr_progress_flag, Ordering::Relaxed);
         }
         aux_work & !thr_progress_flag
     }
