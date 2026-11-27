@@ -32,33 +32,6 @@ pub extern "C" fn get_on_load_address(header: *mut ProcessHeader, module_raw: u6
     }
 }
 
-/// `call_error_handler` of the export trampoline: the export of
-/// `error_handler:undefined_function/3` (the process's error handler module), with X0..X2 set
-/// to the stub's module, function and argument list; zero when there is no such function.
-// Port of erts/emulator/beam/beam_common.c:1294-1345 (call_error_handler), OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-pub(crate) extern "C" fn arinsal_beamasm_call_error_handler(
-    header: *mut ProcessHeader,
-    ep: u64,
-    reg: *mut u64,
-) -> usize {
-    let stub = crate::raw::jit_ffi::export_entry(ep as usize);
-    let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(header, reg) else {
-        return 0;
-    };
-    let Ok(undefined_function) = arinsal_term::global_atoms().intern("undefined_function") else {
-        return 0;
-    };
-    let mfa_pointer = std::ptr::from_ref(stub.mfa());
-    crate::beam_common::call_error_handler_core(
-        process,
-        registers,
-        (stub.module(), stub.function(), stub.arity()),
-        mfa_pointer,
-        undefined_function,
-    )
-}
-
 /// Records the remote call of a process saving calls (the export entry is `identity`) and
 /// returns the address the call continues with.
 // Port of erts/emulator/beam/jit/arm/instr_call.cpp:123-148 (emit_dispatch_save_calls_export),
@@ -72,49 +45,6 @@ pub(crate) extern "C" fn arinsal_beamasm_save_calls_export(
     let export = crate::raw::jit_ffi::export_entry(ep as usize);
     crate::trace::save_calls(header, export as *const arinsal_term::ExportEntry as usize);
     crate::beamasm_integration::save_calls_continuation(export) as u64
-}
-
-/// Returns through the trace frame of kind `kind` (passed by its return stub), sends its
-/// trace event, and resumes at the caller's return address.
-// Port of erts/emulator/beam/jit/arm/instr_trace.cpp (emit_return_trace,
-// emit_i_return_to_trace, emit_i_call_trace_return), OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-pub extern "C" fn arinsal_beamasm_native_trace_return(
-    header: *mut ProcessHeader,
-    kind: u64,
-    reg: *mut u64,
-) -> u64 {
-    let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(header, reg) else {
-        return 0;
-    };
-    let Some(kind) = crate::trace::TraceFrameKind::from_index(kind) else {
-        return 0;
-    };
-    let Some((event, caller)) = crate::trace::return_through_trace_frame(
-        process,
-        registers.x_reg_array[0],
-        kind,
-        |p, words| {
-            p.heap
-                .set_stack_pointer(p.heap.abi.stop.wrapping_add(words));
-        },
-    ) else {
-        return 0;
-    };
-    if let Some(event) = event {
-        // Port of erts/emulator/beam/jit/beam_jit_common.cpp (beam_jit_return_to_trace) and
-        // beam_bp.c (erts_trace_return): the runtime call sends the event itself, with
-        // `c_p`, and the stub returns to the caller.
-        arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-            arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-                crate::process::trace_native_return_event(process, ctx, event)
-            })
-        })
-        .flatten()
-        .expect("native code runs inside an executor slice, which publishes its scheduler data")
-        .expect("a trace event of a native return cannot fail");
-    }
-    caller.tagged_word()
 }
 
 /// `ERTS_VBUMP_REDS`: take `reds` from the slice without counting them in the process's own

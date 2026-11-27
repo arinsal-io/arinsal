@@ -88,10 +88,6 @@ pub trait ModuleEnv {
             _ => 0,
         }
     }
-    /// Return the runtime hook that restores the exception class for `raise/2`.
-    fn raise_class_helper(&self) -> usize {
-        0
-    }
     /// Return the runtime hook implementing `raw_raise/4`'s failure-word updates.
     fn raw_raise_helper(&self) -> usize {
         0
@@ -128,11 +124,9 @@ pub trait ModuleEnv {
     fn breakpoint_fragment(&self) -> usize {
         self.light_bif_fragment()
     }
-    /// Process-wide `dispatch_return`, `i_test_yield_shared`, `context_switch_simplified` and
-    /// `garbage_collect` fragments.
+    /// The process-wide fragments every module calls (`ga->get_*()`), the exception
+    /// fragments included.
     fn yield_fragments(&self) -> arinsal_beamasm::beam_asm_global::YieldEntries;
-    /// Process-wide `(raise_shared, raise_exception_shared, i_func_info_shared)` fragments.
-    fn raise_fragments(&self) -> (usize, usize, usize);
     /// Process-wide `(handle_map_get_badmap, handle_map_get_badkey, handle_map_size_error)`
     /// fragments, or `None` when the environment has none (each failing `map_get/2` and
     /// `map_size/1` then carries its error path inline).
@@ -191,8 +185,6 @@ pub trait ModuleEnv {
     fn binary_literal(&self, _bytes: &[u8]) -> Result<u64, String> {
         Err("module environment cannot build binary literals".into())
     }
-    /// Resolves native exception records and returns zero for scheduler dispatch.
-    fn exception_resolver(&self) -> arinsal_beamasm::catch::ExceptionResolver;
     /// Runtime callbacks of the receive instructions.
     fn receive_hooks(&self) -> arinsal_beamasm::receive::ReceiveHooks {
         arinsal_beamasm::receive::ReceiveHooks {
@@ -1637,7 +1629,6 @@ fn compile_parsed_module_with_options_in_arena(
         let word = env.literal(beam, index).map_err(&fail)?;
         assembler.set_beam_literal(index, word);
     }
-    assembler.set_exception_resolver(env.exception_resolver() as usize);
     assembler.set_yield_fragments(env.yield_fragments());
     let shared = env.compare_shared();
     if shared.arith != 0 {
@@ -1649,8 +1640,6 @@ fn compile_parsed_module_with_options_in_arena(
     if shared.element_guard != 0 {
         assembler.set_element_guard_shared(shared.element_guard);
     }
-    let (raise_shared, raise_exception, func_info_shared) = env.raise_fragments();
-    assembler.set_raise_fragments(raise_shared, raise_exception, func_info_shared);
     assembler.set_bif_fragments(env.bif_fragments());
     if let Some((badmap, badkey, size_error)) = env.map_error_fragments() {
         assembler.set_map_error_fragments(badmap, badkey, size_error);
@@ -3291,79 +3280,74 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             .map_err(EmitError::from)?;
             Ok(())
         }
-        EmitterKind::Catch => {
-            use arinsal_beamasm::catch::ExceptionResolver;
-            let resolver: ExceptionResolver = env.exception_resolver();
-            match GENERIC {
-                erts_tables::GENOP_CATCH_2 | erts_tables::GENOP_TRY_2 => {
-                    count(2)?;
-                    assembler.emit_catch(value(0)?, n(1)?)
-                }
-                erts_tables::GENOP_CATCH_END_1 => {
-                    count(1)?;
-                    assembler.emit_catch_end(value(0)?, env.catch_end_shared())
-                }
-                erts_tables::GENOP_TRY_CASE_1 => {
-                    count(1)?;
-                    assembler.emit_try_case(value(0)?)
-                }
-                erts_tables::GENOP_TRY_END_1 => {
-                    count(1)?;
-                    assembler.emit_try_end(value(0)?)
-                }
-                erts_tables::GENOP_TRY_END_DEALLOCATE_1 => {
-                    count(1)?;
-                    assembler.emit_try_end_deallocate(n(0)?)
-                }
-                erts_tables::GENOP_TRY_END_MOVE_DEALLOCATE_3 => {
-                    count(3)?;
-                    assembler.emit_try_end_move_deallocate(value(0)?, value(1)?, n(2)?)
-                }
-                erts_tables::GENOP_TRY_CASE_END_1 => {
-                    count(1)?;
-                    assembler.emit_try_case_end(value(0)?, resolver)
-                }
-                erts_tables::GENOP_BADMATCH_1 => {
-                    count(1)?;
-                    assembler.emit_badmatch(value(0)?, resolver)
-                }
-                erts_tables::GENOP_CASE_END_1 => {
-                    count(1)?;
-                    assembler.emit_case_end(value(0)?, resolver)
-                }
-                erts_tables::GENOP_IF_END_0 => {
-                    count(0)?;
-                    assembler.emit_if_end(resolver)
-                }
-                erts_tables::GENOP_BADRECORD_1 => {
-                    count(1)?;
-                    assembler.emit_badrecord(value(0)?, resolver)
-                }
-                erts_tables::GENOP_RAISE_2 => {
-                    count(2)?;
-                    assembler.emit_i_raise(value(0)?, value(1)?, env.raise_class_helper(), resolver)
-                }
-                erts_tables::GENOP_RAW_RAISE_0 => {
-                    count(0)?;
-                    assembler.emit_raw_raise(env.raw_raise_helper(), resolver)
-                }
-                erts_tables::GENOP_NODE_1 => {
-                    count(1)?;
-                    assembler.emit_node(value(0)?, env.erts_this_node())
-                }
-                erts_tables::GENOP_BUILD_STACKTRACE_0 => {
-                    count(0)?;
-                    assembler.emit_build_stacktrace(
-                        env.build_stacktrace_helper().ok_or_else(|| {
-                            EmitError::Operand("missing stacktrace helper".into())
-                        })?,
-                    )
-                }
-                _ => Err(arinsal_beamasm::module::ModuleError::InvalidOperand(
-                    "unknown exception op",
-                )),
+        EmitterKind::Catch => match GENERIC {
+            erts_tables::GENOP_CATCH_2 | erts_tables::GENOP_TRY_2 => {
+                count(2)?;
+                assembler.emit_catch(value(0)?, n(1)?)
             }
-        }
+            erts_tables::GENOP_CATCH_END_1 => {
+                count(1)?;
+                assembler.emit_catch_end(value(0)?, env.catch_end_shared())
+            }
+            erts_tables::GENOP_TRY_CASE_1 => {
+                count(1)?;
+                assembler.emit_try_case(value(0)?)
+            }
+            erts_tables::GENOP_TRY_END_1 => {
+                count(1)?;
+                assembler.emit_try_end(value(0)?)
+            }
+            erts_tables::GENOP_TRY_END_DEALLOCATE_1 => {
+                count(1)?;
+                assembler.emit_try_end_deallocate(n(0)?)
+            }
+            erts_tables::GENOP_TRY_END_MOVE_DEALLOCATE_3 => {
+                count(3)?;
+                assembler.emit_try_end_move_deallocate(value(0)?, value(1)?, n(2)?)
+            }
+            erts_tables::GENOP_TRY_CASE_END_1 => {
+                count(1)?;
+                assembler.emit_try_case_end(value(0)?)
+            }
+            erts_tables::GENOP_BADMATCH_1 => {
+                count(1)?;
+                assembler.emit_badmatch(value(0)?)
+            }
+            erts_tables::GENOP_CASE_END_1 => {
+                count(1)?;
+                assembler.emit_case_end(value(0)?)
+            }
+            erts_tables::GENOP_IF_END_0 => {
+                count(0)?;
+                assembler.emit_if_end()
+            }
+            erts_tables::GENOP_BADRECORD_1 => {
+                count(1)?;
+                assembler.emit_badrecord(value(0)?)
+            }
+            erts_tables::GENOP_RAISE_2 => {
+                count(2)?;
+                assembler.emit_i_raise(value(0)?, value(1)?)
+            }
+            erts_tables::GENOP_RAW_RAISE_0 => {
+                count(0)?;
+                assembler.emit_raw_raise(env.raw_raise_helper())
+            }
+            erts_tables::GENOP_NODE_1 => {
+                count(1)?;
+                assembler.emit_node(value(0)?, env.erts_this_node())
+            }
+            erts_tables::GENOP_BUILD_STACKTRACE_0 => {
+                count(0)?;
+                assembler.emit_build_stacktrace(
+                    env.build_stacktrace_helper()
+                        .ok_or_else(|| EmitError::Operand("missing stacktrace helper".into()))?,
+                )
+            }
+            _ => Err(arinsal_beamasm::module::ModuleError::InvalidOperand(
+                "unknown exception op",
+            )),
+        },
         EmitterKind::Fun => match GENERIC {
             erts_tables::GENOP_I_LAMBDA_TRAMPOLINE_4 => {
                 count(4)?;
@@ -4228,19 +4212,6 @@ impl std::fmt::Display for EmitError {
         }
     }
 }
-/// Calls a compiled function through the safe BeamAsm process bridge.
-pub fn enter_native(
-    module: &CompiledModule,
-    function: &CompiledFunction,
-    header: &mut arinsal_beamasm::ProcessHeader,
-    registers: &mut arinsal_beamasm::SchedulerRegisters,
-) -> arinsal_beamasm::ExitReason {
-    let entry = module
-        .entry(function)
-        .expect("compiled function label must exist in its owning module");
-    arinsal_beamasm::enter_native(header, registers, &entry)
-}
-
 /// Operation-to-emitter lookup used by coverage consumers.
 pub fn emitter_for(name: &str) -> bool {
     ported(name).is_some()

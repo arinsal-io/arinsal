@@ -203,6 +203,16 @@ impl MessageQueue {
         QueuedMessage::node(term, None, false)
     }
 
+    /// A node for a signal converted into `message`, which keeps its attached data.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3804 (convert_to_msg), OTP-29.1.1.
+    pub(crate) fn node_of(message: Message) -> MessageNode {
+        debug_assert!(
+            !message.combined,
+            "a message with inline data stays in its node"
+        );
+        QueuedMessage::node(message.term, message.data, message.seq_nil)
+    }
+
     /// Link an ordinary message node at the end of the queue.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming: a
     // message signal is moved onto the message queue as it is), OTP-29.1.1.
@@ -443,16 +453,16 @@ impl MessageQueue {
             .sum()
     }
 
-    /// Move affected detached message terms into the process heap before releasing their area.
-    // Port of erts/emulator/beam/erl_gc.c:1136 (`erts_garbage_collect_literals`), OTP-29.1.1.
+    /// Copy the terms of the messages that refer to a retiring literal area into heap fragments
+    /// attached to those messages, so each stays self-contained. Nothing is built on the process
+    /// heap: the request is also handled while the process runs on a dirty scheduler.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:8128 (handle_cla), OTP-29.1.1.
     pub(crate) fn copy_literal_area_references(
         &mut self,
-        heap: &mut ProcessHeap,
         area: &RetiredArea,
     ) -> Result<LiteralCopyWork, VmError> {
         let messages_scanned = self.len();
         let words_scanned = self.literal_scan_words();
-        let mut shared_copy = SharedCopyCache::default();
         let mut copied = 0_u32;
         let mut words_copied = 0_usize;
         let mut failure = None;
@@ -464,19 +474,24 @@ impl MessageQueue {
             if !Self::references_area(queued(&node), inline, area) {
                 return node;
             }
-            words_copied =
-                words_copied.saturating_add(arinsal_term::size_object(queued(&node).term));
-            match copy_term_preserving_sharing_with_cache(
-                queued(&node).term,
-                &mut arinsal_term::ProcessHeapHandle(heap),
-                &mut shared_copy,
-            ) {
+            let term = queued(&node).term;
+            let words = arinsal_term::size_object(term);
+            words_copied = words_copied.saturating_add(words);
+            let mut block = arinsal_term::message::MessageHeapBlock::with_words(words);
+            match arinsal_term::copy_term(term, &mut block) {
                 Ok(updated) => {
                     let entry = queued_mut(&mut node);
                     entry.term = updated;
                     drop(entry.take_heap_frag());
+                    let heap = Some(arinsal_term::message::MessageHeap::Heap(block));
                     if let Some(fragment) = entry.fragment_mut() {
-                        fragment.heap = None;
+                        fragment.heap = heap;
+                    } else {
+                        entry.set_fragment(system_fragment(MessageFragment {
+                            heap,
+                            seq_token: None,
+                            dist_ext: None,
+                        }));
                     }
                     copied += 1;
                     QueuedMessage(node).detach_inline().0

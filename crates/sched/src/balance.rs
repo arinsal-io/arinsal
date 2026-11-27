@@ -1115,7 +1115,7 @@ mod tests {
     use similar_asserts::assert_eq;
 
     fn test_progress() -> Arc<crate::thr_progress::ThrProgress> {
-        Arc::new(crate::thr_progress::ThrProgress::new(0))
+        crate::thr_progress::init(0, 0, 0)
     }
 
     /// A task type for the run queues the balance tests create.

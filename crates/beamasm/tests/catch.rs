@@ -6,7 +6,7 @@ mod common;
 use arinsal_a64::enc::Gpr;
 use arinsal_beamasm::{
     ExitReason, ProcessHeader, SchedulerRegisters,
-    catch::{ExceptionResolver, make_catch},
+    catch::make_catch,
     enter_native,
     module::{ArgVal, BeamModuleAssembler, FinalizedModule},
 };
@@ -22,8 +22,9 @@ struct TestProcess {
 
 const STATE_OFFSET: u32 = std::mem::offset_of!(TestProcess, state) as u32;
 
-extern "C" fn raise_class_for_test(_header: *mut ProcessHeader, trace: u64, _value: u64) -> u64 {
-    trace
+/// `erts_sanitize_freason(c_p, exc)` of these cases: the raised trace word is the class.
+extern "C" fn sanitize_from_trace(header: *mut ProcessHeader, _exc: u64) {
+    arinsal_beamasm::rt::process_header_mut(header, |header| header.exc.freason = header.ftrace);
 }
 use arinsal_term::{ProcessHeap, Term, TermBuilder, global_atoms};
 
@@ -36,20 +37,50 @@ extern "C" fn gc_stub(_: *mut ProcessHeader, _: usize, _: *mut u64, _: i32, _: i
 fn global_assembler() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
     use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
     static GLOBAL: std::sync::OnceLock<BeamGlobalAssembler> = std::sync::OnceLock::new();
-    GLOBAL.get_or_init(|| {
-        common::global_assembler(
-            STATE_OFFSET,
-            gc_stub as *const () as usize,
-            arinsal_beamasm::dispatch::DispatchRuntimeHelpers {
-                add_stacktrace: add_stacktrace_stub as *const () as usize,
-                ..Default::default()
-            },
-        )
-    })
+    GLOBAL.get_or_init(|| raising_global_assembler(uncaught))
+}
+
+/// The process-wide fragments with `handle_error` = `handler`.
+fn raising_global_assembler(
+    handler: extern "C" fn(
+        *mut ProcessHeader,
+        usize,
+        *mut u64,
+        *const arinsal_term::ErtsCodeMfa,
+    ) -> usize,
+) -> arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
+    common::global_assembler_with_handler(
+        STATE_OFFSET,
+        gc_stub as *const () as usize,
+        arinsal_beamasm::dispatch::DispatchRuntimeHelpers {
+            add_stacktrace: add_stacktrace_stub as *const () as usize,
+            ..Default::default()
+        },
+        handler as *const () as usize,
+        sanitize_from_trace as *const () as usize,
+    )
 }
 
 fn yield_entries() -> arinsal_beamasm::beam_asm_global::YieldEntries {
     global_assembler().yield_entries()
+}
+
+/// Fragments whose `handle_error` routes to the catch handler at `c_p->self_pid`.
+fn routed_yield_entries() -> arinsal_beamasm::beam_asm_global::YieldEntries {
+    use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
+    static GLOBAL: std::sync::OnceLock<BeamGlobalAssembler> = std::sync::OnceLock::new();
+    GLOBAL
+        .get_or_init(|| raising_global_assembler(route_to_header_handler))
+        .yield_entries()
+}
+
+/// Fragments whose `handle_error` unwinds one callee frame to the caller's catch handler.
+fn unwinding_yield_entries() -> arinsal_beamasm::beam_asm_global::YieldEntries {
+    use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
+    static GLOBAL: std::sync::OnceLock<BeamGlobalAssembler> = std::sync::OnceLock::new();
+    GLOBAL
+        .get_or_init(|| raising_global_assembler(unwind_and_route_to_header_handler))
+        .yield_entries()
 }
 
 extern "C" fn add_stacktrace_stub(_: *mut ProcessHeader, reason: u64, _: u64) -> u64 {
@@ -102,6 +133,21 @@ fn execute(
     SchedulerRegisters,
     [u64; 64],
 ) {
+    execute_to(asm, label, ExitReason::Returned)
+}
+
+/// [`execute`] for a function that leaves the scheduler with `exit`: an exception no catch
+/// takes leaves through `do_schedule` (handle_error returned NULL), as a yield does.
+fn execute_to(
+    asm: BeamModuleAssembler,
+    label: u32,
+    exit: ExitReason,
+) -> (
+    FinalizedModule,
+    ProcessHeader,
+    SchedulerRegisters,
+    [u64; 64],
+) {
     let module = asm.finalize().expect("module finalize");
     let mut heap = [0u64; 64];
     let mut stack = [0u64; 64];
@@ -124,8 +170,10 @@ fn execute(
             &mut regs,
             &module.entry(label).unwrap()
         ),
-        ExitReason::Returned
+        exit
     );
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = exit;
     #[cfg(not(target_arch = "aarch64"))]
     assert_eq!(
         enter_native(
@@ -167,17 +215,12 @@ fn native_catch() {
 #[test]
 fn native_try_catches_throw_and_returns_catch_value() {
     let mut asm = BeamModuleAssembler::new();
-    asm.set_yield_fragments(yield_entries());
+    asm.set_yield_fragments(routed_yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.allocate(3, 0).unwrap();
     asm.emit_try(ArgVal::Y(0), 2).unwrap();
-    asm.emit_i_raise(
-        ArgVal::Immediate(0x1b),
-        ArgVal::Immediate(77),
-        raise_class_for_test as *const () as usize,
-        route_to_header_handler,
-    )
-    .unwrap();
+    asm.emit_i_raise(ArgVal::Immediate(0x1b), ArgVal::Immediate(77))
+        .unwrap();
     asm.emit_i_func_label(2).unwrap();
     asm.emit_try_case(ArgVal::Y(0)).unwrap();
     asm.deallocate(3).unwrap();
@@ -202,7 +245,7 @@ fn native_try_catches_throw_and_returns_catch_value() {
     #[cfg(target_arch = "aarch64")]
     assert_eq!(
         enter_native(&mut process.header, &mut regs, &module.entry(1).unwrap()),
-        ExitReason::Returned
+        ExitReason::Yield
     );
     // try_case leaves the reason in X1 (the harness routes to the handler directly).
     assert_eq!(regs.x_reg_array[1], arinsal_beamasm::rt::fixture_term(77));
@@ -212,7 +255,7 @@ fn native_try_catches_throw_and_returns_catch_value() {
 #[test]
 fn native_callee_error_unwinds_to_caller_try() {
     let mut asm = BeamModuleAssembler::new();
-    asm.set_yield_fragments(yield_entries());
+    asm.set_yield_fragments(unwinding_yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.allocate(3, 0).unwrap();
@@ -228,13 +271,8 @@ fn native_callee_error_unwinds_to_caller_try() {
     finish(&mut asm);
     asm.emit_i_func_label(3).unwrap();
     asm.emit_enter_frame().unwrap();
-    asm.emit_raise(
-        ArgVal::Immediate(0x5b),
-        ArgVal::Immediate(99),
-        ArgVal::Immediate(0x3b),
-        unwind_and_route_to_header_handler,
-    )
-    .unwrap();
+    asm.emit_i_raise(ArgVal::Immediate(0x5b), ArgVal::Immediate(99))
+        .unwrap();
     let module = asm.finalize().unwrap();
     let mut heap = [0u64; 64];
     let mut stack = [0u64; 64];
@@ -271,17 +309,12 @@ fn native_catch_returns_exit_tuple_from_handler() {
 
     let mut asm = BeamModuleAssembler::new();
 
-    asm.set_yield_fragments(yield_entries());
+    asm.set_yield_fragments(routed_yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.allocate(3, 0).unwrap();
     asm.emit_catch(ArgVal::Y(0), 2).unwrap();
-    asm.emit_i_raise(
-        ArgVal::Immediate(0x5b),
-        ArgVal::Immediate(9),
-        raise_class_for_test as *const () as usize,
-        route_to_header_handler,
-    )
-    .unwrap();
+    asm.emit_i_raise(ArgVal::Immediate(0x5b), ArgVal::Immediate(9))
+        .unwrap();
     asm.emit_i_func_label(2).unwrap();
     asm.emit_catch_end(ArgVal::Y(0), global_assembler().catch_end_shared())
         .unwrap();
@@ -307,7 +340,7 @@ fn native_catch_returns_exit_tuple_from_handler() {
     #[cfg(target_arch = "aarch64")]
     assert_eq!(
         enter_native(&mut process.header, &mut regs, &module.entry(1).unwrap()),
-        ExitReason::Returned
+        ExitReason::Yield
     );
     assert_eq!(
         regs.x_reg_array[0],
@@ -384,12 +417,13 @@ fn native_try_case_end() {
     asm.allocate(3, 0).unwrap();
     asm.emit_try(ArgVal::Y(0), 2).unwrap();
     asm.emit_try_case(ArgVal::Y(0)).unwrap();
-    asm.emit_try_case_end(ArgVal::Immediate(42), uncaught)
-        .unwrap();
+    asm.emit_try_case_end(ArgVal::Immediate(42)).unwrap();
     finish(&mut asm);
     asm.emit_i_func_label(2).unwrap();
     finish(&mut asm);
-    let (_, header, _, _) = execute(asm, 1);
+    // No catch takes the exception: handle_error returns NULL and the process leaves through
+    // `do_schedule` (the fixture handler, or a handler that returns into the raise with x0 = 0).
+    let (_, header, _, _) = execute_to(asm, 1, ExitReason::Yield);
     // erts EXC_TRY_CLAUSE: the runtime wraps the value as {try_clause, 42}.
     assert_eq!(header.exc.freason, (16 << 10) | 0x50);
     assert_eq!(header.exc.fvalue, 42);
@@ -400,33 +434,15 @@ fn native_i_raise() {
     let mut asm = BeamModuleAssembler::new();
     asm.set_yield_fragments(yield_entries());
     asm.emit_i_func_label(1).unwrap();
-    asm.emit_i_raise(
-        ArgVal::Immediate(0x5b),
-        ArgVal::Immediate(12),
-        raise_class_for_test as *const () as usize,
-        uncaught,
-    )
-    .unwrap();
+    asm.emit_i_raise(ArgVal::Immediate(0x5b), ArgVal::Immediate(12))
+        .unwrap();
     finish(&mut asm);
-    let (_, header, _, _) = execute(asm, 1);
+    // No catch takes the exception: handle_error returns NULL and the process leaves through
+    // `do_schedule`.
+    let (_, header, _, _) = execute_to(asm, 1, ExitReason::Yield);
     assert_eq!(header.exc.freason, 0x5b);
-}
-
-#[test]
-fn native_raise() {
-    let mut asm = BeamModuleAssembler::new();
-    asm.set_yield_fragments(yield_entries());
-    asm.emit_i_func_label(1).unwrap();
-    asm.emit_raise(
-        ArgVal::Immediate(0x5b),
-        ArgVal::Immediate(12),
-        ArgVal::Immediate(0x3b),
-        uncaught,
-    )
-    .unwrap();
-    finish(&mut asm);
-    let (_, header, _, _) = execute(asm, 1);
-    assert_eq!(header.exc.freason, 0x5b);
+    assert_eq!(header.exc.fvalue, 12);
+    assert_eq!(header.ftrace, 0x5b);
 }
 
 fn atom_word(name: &str) -> u64 {
@@ -465,10 +481,12 @@ fn native_raw_raise() {
         .unwrap();
     asm.move_(ArgVal::Immediate(12), ArgVal::X(1)).unwrap();
     asm.move_(ArgVal::Immediate(0x3b), ArgVal::X(2)).unwrap();
-    asm.emit_raw_raise(raw_raise_for_test as *const () as usize, uncaught)
+    asm.emit_raw_raise(raw_raise_for_test as *const () as usize)
         .unwrap();
     finish(&mut asm);
-    let (_, header, _, _) = execute(asm, 1);
+    // No catch takes the exception: handle_error returns NULL and the process leaves through
+    // `do_schedule` (the fixture handler, or a handler that returns into the raise with x0 = 0).
+    let (_, header, _, _) = execute_to(asm, 1, ExitReason::Yield);
     assert_eq!(
         header.exc.freason,
         arinsal_beamasm::exc::EXC_EXIT & !arinsal_beamasm::exc::EXF_SAVETRACE
@@ -486,10 +504,12 @@ fn native_raw_raise_invalid_class_continues_with_badarg() {
     asm.emit_i_func_label(1).unwrap();
     asm.move_(ArgVal::Immediate(atom_word("nonclass")), ArgVal::X(0))
         .unwrap();
-    asm.emit_raw_raise(raw_raise_for_test as *const () as usize, uncaught)
+    asm.emit_raw_raise(raw_raise_for_test as *const () as usize)
         .unwrap();
     finish(&mut asm);
-    let (_, header, regs, _) = execute(asm, 1);
+    // No catch takes the exception: handle_error returns NULL and the process leaves through
+    // `do_schedule` (the fixture handler, or a handler that returns into the raise with x0 = 0).
+    let (_, header, regs, _) = execute_to(asm, 1, ExitReason::Yield);
     assert_eq!(header.exc.freason, 0);
     assert_eq!(
         regs.x_reg_array[0],
@@ -519,19 +539,19 @@ fn native_build_stacktrace() {
 
 #[test]
 fn native_badmatch() {
-    error_test(|a| a.emit_badmatch(ArgVal::Immediate(1), uncaught));
+    error_test(|a| a.emit_badmatch(ArgVal::Immediate(1)));
 }
 #[test]
 fn native_case_end() {
-    error_test(|a| a.emit_case_end(ArgVal::Immediate(1), uncaught));
+    error_test(|a| a.emit_case_end(ArgVal::Immediate(1)));
 }
 #[test]
 fn native_if_end() {
-    error_test(|a| a.emit_if_end(uncaught));
+    error_test(|a| a.emit_if_end());
 }
 #[test]
 fn native_badrecord() {
-    error_test(|a| a.emit_badrecord(ArgVal::Immediate(1), uncaught));
+    error_test(|a| a.emit_badrecord(ArgVal::Immediate(1)));
 }
 #[test]
 fn native_try_end_deallocate() {
@@ -555,9 +575,6 @@ fn error_test(
     asm.emit_i_func_label(1).unwrap();
     emit(&mut asm).unwrap();
     finish(&mut asm);
-    let (_, header, _, _) = execute(asm, 1);
+    let (_, header, _, _) = execute_to(asm, 1, ExitReason::Yield);
     assert_eq!(header.exc.freason != 0, true);
 }
-
-// Compile-time use also pins the resolver ABI for fixtures that catch errors in a caller.
-const _: Option<ExceptionResolver> = None;

@@ -2,20 +2,12 @@
 
 use similar_asserts::assert_eq;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 const PROBE: &str = include_str!("fixtures/defaults_probe.erl");
-static NEXT_PROBE: AtomicUsize = AtomicUsize::new(0);
 
-fn probe_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "arinsal-defaults-{}-{}",
-        std::process::id(),
-        NEXT_PROBE.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("create probe directory");
+fn probe_dir() -> arinsal_difftest::ScratchDir {
+    let dir = arinsal_difftest::ScratchDir::new("arinsal-defaults");
     std::fs::write(dir.join("defaults_probe.erl"), PROBE).expect("write probe");
     let output = Command::new("erlc")
         .args([

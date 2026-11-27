@@ -712,7 +712,7 @@ export! {
 
     /// Port of io.c:7289 (driver_mk_port).
     fn driver_mk_port(port: *mut c_void) -> usize {
-        port_of(port).map_or(NIL, |port| termspec::mk_port(port.id()))
+        port_of(port).map_or(NIL, |port| port.id().tagged_word() as usize)
     }
 
     /// Port of io.c:7298 (driver_connected).

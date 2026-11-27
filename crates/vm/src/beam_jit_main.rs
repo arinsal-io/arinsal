@@ -22,7 +22,6 @@ static BEAM_EXCEPTION_TRACE: AtomicUsize = AtomicUsize::new(0);
 static BEAM_RETURN_TRACE: AtomicUsize = AtomicUsize::new(0);
 static BEAM_RETURN_TO_TRACE: AtomicUsize = AtomicUsize::new(0);
 static BEAM_CALL_TRACE_RETURN: AtomicUsize = AtomicUsize::new(0);
-#[cfg(target_arch = "x86_64")]
 static BEAM_CONTINUE_EXIT: AtomicUsize = AtomicUsize::new(0);
 
 /// The code pointers `beamasm_init` of a backend publishes (beam_jit_main.cpp:373-397).
@@ -31,6 +30,8 @@ pub(crate) struct BeamCodePtrs {
     pub(crate) run_process: usize,
     /// `beam_normal_exit`.
     pub(crate) normal_exit: usize,
+    /// `beam_continue_exit`.
+    pub(crate) continue_exit: usize,
     /// `beam_export_trampoline`.
     pub(crate) export_trampoline: usize,
     /// `beam_save_calls_export`.
@@ -63,6 +64,8 @@ pub(crate) fn publish(ptrs: &BeamCodePtrs) {
     // erl_create_process puts `make_cp(beam_normal_exit)` at every stack bottom.
     assert_ne!(ptrs.normal_exit, 0, "beamasm_init: beam_normal_exit");
     BEAM_NORMAL_EXIT.store(ptrs.normal_exit, Ordering::Relaxed);
+    assert_ne!(ptrs.continue_exit, 0, "beamasm_init: beam_continue_exit");
+    BEAM_CONTINUE_EXIT.store(ptrs.continue_exit, Ordering::Relaxed);
     BEAM_EXPORT_TRAMPOLINE.store(ptrs.export_trampoline, Ordering::Relaxed);
     BEAM_SAVE_CALLS_EXPORT.store(ptrs.save_calls_export, Ordering::Relaxed);
     BEAM_SAVE_CALLS_FUN.store(ptrs.save_calls_fun, Ordering::Relaxed);
@@ -105,7 +108,6 @@ pub(crate) fn beam_run_process() -> usize {
 /// `beam_continue_exit`: where a process whose exit yielded (`p->u.terminate`) resumes; it
 /// calls `erts_continue_exit_process` and goes to `do_schedule`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:59 (beam_continue_exit), OTP-29.1.1.
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn beam_continue_exit() -> usize {
     BEAM_CONTINUE_EXIT.load(Ordering::Relaxed)
 }
@@ -176,8 +178,6 @@ pub(crate) fn beamasm_init() {
     crate::beamasm_integration::beamasm_init();
     #[cfg(target_arch = "x86_64")]
     x86::beamasm_init();
-    #[cfg(target_arch = "aarch64")]
-    assert_ne!(process_main_ptr(), 0, "beamasm_init: process_main");
 }
 
 /// Emits the `ErtsCodeInfo`, breakpoint trampoline and `call_nif normal_fptr lib dirty_fptr`
@@ -266,18 +266,14 @@ mod x86 {
             return;
         }
         let get = |label| jit.bga.get_ptr(label).unwrap_or(0);
-        // `beam_continue_exit` is the `continue_exit/0` stub of `erts_beamasm`
-        // (beam_jit_main.cpp:327-381).
-        assert_ne!(
-            jit.stubs.continue_exit, 0,
-            "beamasm_init: beam_continue_exit"
-        );
-        super::BEAM_CONTINUE_EXIT.store(jit.stubs.continue_exit, super::Ordering::Relaxed);
         super::publish(&super::BeamCodePtrs {
             // `beam_run_process` is code of the `erts_beamasm` stub module, which
             // beamasm_init emits after `bga` (beam_jit_main.cpp:327-381).
             run_process: jit.stubs.run_process,
             normal_exit: jit.stubs.normal_exit,
+            // `beam_continue_exit` is the `continue_exit/0` stub of `erts_beamasm`
+            // (beam_jit_main.cpp:327-381).
+            continue_exit: jit.stubs.continue_exit,
             export_trampoline: get(GlobalLabels::ExportTrampoline),
             save_calls_export: get(GlobalLabels::DispatchSaveCallsExport),
             save_calls_fun: get(GlobalLabels::DispatchSaveCallsFun),

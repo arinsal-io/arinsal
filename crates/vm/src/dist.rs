@@ -169,10 +169,12 @@ fn create_channel(
         return badarg_res;
     }
     // Distribution controller...
-    let port_controller = match owned(args[1])? {
-        OwnedTerm::Port { id, .. } => Some(id),
-        OwnedTerm::Pid { .. } => None,
-        _ => return badarg_res,
+    let port_controller = if args[1].is_port() {
+        Some(args[1])
+    } else if let OwnedTerm::Pid { .. } = owned(args[1])? {
+        None
+    } else {
+        return badarg_res;
     };
     let OwnedTerm::Tuple(ref options) = owned(args[2])? else {
         return badarg_res;
@@ -314,7 +316,7 @@ fn setup_connection_epiloge_rwunlock(
     ctx: &mut RunCtx<'_, crate::Process>,
     mut entry: parking_lot::MutexGuard<'_, node_tables::NodeEntry>,
     ctrlr: Term,
-    port_id: Option<u64>,
+    port_id: Option<Term>,
     node: Term,
     flags: u64,
     creation: u32,
@@ -326,14 +328,17 @@ fn setup_connection_epiloge_rwunlock(
     let Some(net_kernel) = runtime.reg.whereis_proc_str("net_kernel") else {
         return Ok(false);
     };
-    notify_dist_ctrlr(c_p, ctx, net_kernel, ctrlr, node, setup_pid)?;
+    notify_dist_ctrlr(ctx, net_kernel, ctrlr, node, setup_pid)?;
     entry.creation = creation;
     let visible = flags & 0x01 != 0; // DFLAG_PUBLISHED
     let owner = match port_id {
         Some(_) => setup_pid,
         None => Pid::from_term(ctrlr).ok_or_else(badarg)?,
     };
-    let handle = port_id.unwrap_or_else(|| NEXT_HANDLE.fetch_add(1, Ordering::Relaxed));
+    let handle = port_id.map_or_else(
+        || NEXT_HANDLE.fetch_add(1, Ordering::Relaxed),
+        Term::tagged_word,
+    );
     // erts_set_dist_entry_connected(dep, ctrlr, flags); create_cache with the atom cache flag.
     let mut state = DistState::new(handle, owner, flags);
     state.busy_limit = busy_limit;
@@ -475,14 +480,20 @@ fn setup_connection_distctrl(
 }
 
 fn notify_dist_ctrlr(
-    process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     net_kernel: Pid,
     ctrlr: Term,
     node: Term,
     setup_pid: Pid,
 ) -> Result<(), VmError> {
-    let msg = TermBuilder::new(&mut process.heap)
+    // erts builds the notification for net_kernel (erts_alloc_message_heap(net_kernel)), not
+    // on c_p's heap: this also runs as an rpc while c_p is dirty.
+    let mut heap = arinsal_term::message::MessageHeapBlock::with_words(
+        5 + arinsal_term::size_object(ctrlr) + arinsal_term::size_object(node),
+    );
+    let ctrlr = arinsal_term::copy_term_infallible(ctrlr, &mut heap);
+    let node = arinsal_term::copy_term_infallible(node, &mut heap);
+    let msg = TermBuilder::new(&mut heap)
         .tuple(&[
             Term::atom(arinsal_term::atoms::DIST_CTRLR),
             ctrlr,
@@ -490,7 +501,7 @@ fn notify_dist_ctrlr(
             setup_pid.to_term().ok_or_else(badarg)?,
         ])
         .map_err(|_| badarg())?;
-    ctx.send(net_kernel, Message::copy_from(msg)?)
+    ctx.send(net_kernel, Message::from_heap_block(msg, heap))
         .map_err(|error| VmError::Unsupported(format!("dist_ctrlr notify: {error}")))?;
     Ok(())
 }
@@ -1488,11 +1499,7 @@ pub(crate) fn net_kernel_exited(
     for cid in dist_ctrl {
         match cid {
             (None, pid) => schedule_kill_dist_ctrl_proc(runtime, pid)?,
-            (Some(port_id), _) => {
-                if let Some(port) = Term::port(port_id) {
-                    crate::port::exit_port(process, port, reason_term)?;
-                }
-            }
+            (Some(port), _) => crate::port::exit_port(process, port, reason_term)?,
         }
     }
     for (name, conn_id, entry_ref) in pending {
@@ -1509,7 +1516,7 @@ pub(crate) fn net_kernel_exited(
 pub(crate) fn ingest_port_data(
     runtime: &'static crate::process::Runtime,
     dep: &node_tables::DistEntry,
-    port_id: u64,
+    port_id: Term,
     bytes: &[u8],
 ) -> Result<(), VmError> {
     // A zero-length body is a distribution tick (packet header length 0).
@@ -2190,53 +2197,77 @@ pub(crate) fn spawn_reply_tag_of(info: &crate::proc_create::MonitorInfo) -> Term
         .unwrap_or(Term::atom(arinsal_term::atoms::SPAWN_REPLY))
 }
 
-/// The reply tag of a pending-spawn monitor the process still holds, copied to its heap
-/// (`get_heap_frag_eterm(&tag_hfrag, &mdep->u.name)`).
-pub(crate) fn spawn_reply_tag(process: &mut Process, tag: Term) -> Term {
-    arinsal_term::copy_term_infallible(tag, &mut process.heap)
-}
-
-/// The `{Tag, Ref, ok|error, Pid|ErrorAtom}` reply message on the parent's heap
-/// (erl_proc_sig_queue.c:5741 patch point plus convert_prepared_sig_to_msg).
-pub(crate) fn spawn_reply_message(
-    process: &mut Process,
+/// The fragment of a spawn reply message, with the reply tag of the pending-spawn monitor
+/// already copied into it (`get_heap_frag_eterm(&tag_hfrag, &mdep->u.name)`).
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:5690 (handle_dist_spawn_reply), OTP-29.1.1.
+pub(crate) fn spawn_reply_fragment(
     tag: Term,
     data: &DistSpawnReplyData,
-) -> Term {
+) -> (Term, arinsal_term::message::MessageHeapBlock) {
+    // 4-tuple, the request reference, the tag and the result.
+    let words = 5 + 3 + arinsal_term::size_object(tag) + arinsal_term::size_object(data.result);
+    let mut heap = arinsal_term::message::MessageHeapBlock::with_words(words);
+    let tag = arinsal_term::copy_term_infallible(tag, &mut heap);
+    (tag, heap)
+}
+
+/// The `{Tag, Ref, ok|error, Pid|ErrorAtom}` reply message in its fragment
+/// (erl_proc_sig_queue.c:5741 patch point plus convert_prepared_sig_to_msg).
+pub(crate) fn spawn_reply_message(
+    mut heap: arinsal_term::message::MessageHeapBlock,
+    tag: Term,
+    data: &DistSpawnReplyData,
+) -> crate::process::Message {
     let status = if data.is_success() { "ok" } else { "error" };
     // The reference is the request's own local reference (erts `ref` of the spawn request):
     // an owned remote-style copy would not compare equal to it with `=:=`.
-    let reference = crate::signals::reference(process, data.id);
-    let result = arinsal_term::copy_term_infallible(data.result, &mut process.heap);
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    TermBuilder::new(&mut heap).tuple4(tag, reference, crate::atom_cache::put(status), result)
+    let reference = Term::local_ref(
+        &mut heap,
+        arinsal_sched::unique::ordinary_ref_words(data.id),
+    );
+    let result = arinsal_term::copy_term_infallible(data.result, &mut heap);
+    let tuple =
+        TermBuilder::new(&mut heap).tuple4(tag, reference, crate::atom_cache::put(status), result);
+    crate::process::Message::from_heap_block(tuple, heap)
 }
 
 /// The `{Tag, Ref, error, Reason}` message of a pending-spawn monitor whose connection went
-/// down, on the parent's heap.
+/// down. `state` is `c_p->state`.
 ///
 /// Port of erts/emulator/beam/erl_proc_sig_queue.c:4864-4900 (convert_to_down_message for a
 /// spawn-pending monitor), OTP-29.1.1.
 pub(crate) fn spawn_down_message(
     process: &mut Process,
+    state: u32,
     info: &crate::proc_create::MonitorInfo,
     id: u64,
     reason: Term,
-) -> Term {
-    let tag = spawn_reply_tag(process, spawn_reply_tag_of(info));
-    let reference = crate::signals::reference(process, id);
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    TermBuilder::new(&mut heap).tuple4(
-        tag,
-        reference,
-        Term::atom(arinsal_term::atoms::ERROR),
-        reason,
-    )
-}
-
-/// The child term of a successful reply on the parent's heap, for the `link` trace event.
-pub(crate) fn spawn_reply_child_term(process: &mut Process, data: &DistSpawnReplyData) -> Term {
-    arinsal_term::copy_term_infallible(data.result, &mut process.heap)
+) -> crate::process::Message {
+    fn build<H: arinsal_term::HeapAlloc + ?Sized>(
+        heap: &mut H,
+        tag: Term,
+        id: u64,
+        reason: Term,
+    ) -> Term {
+        let tag = arinsal_term::copy_term_infallible(tag, heap);
+        let reference = Term::local_ref(heap, arinsal_sched::unique::ordinary_ref_words(id));
+        TermBuilder::new(heap).tuple4(
+            tag,
+            reference,
+            Term::atom(arinsal_term::atoms::ERROR),
+            reason,
+        )
+    }
+    let tag = spawn_reply_tag_of(info);
+    // hsz = 5 (4-tuple) + reference, plus the tag.
+    let hsz = 5 + 3 + arinsal_term::size_object(tag);
+    match crate::process::erts_alloc_message_heap(process, state, hsz) {
+        None => crate::process::Message::immediate(build(&mut process.heap, tag, id, reason)),
+        Some(mut heap) => {
+            let tuple = build(&mut heap, tag, id, reason);
+            crate::process::Message::from_heap_block(tuple, heap)
+        }
+    }
 }
 
 /// `erts_dist_pend_spawn_exit_delete(&mdp->u.target)`: take the target half of `origin` out of
@@ -3237,7 +3268,7 @@ fn dsig_send(
 /// process controller that asked for it when its queue was empty (`notify_dist_data`).
 #[derive(Clone, Copy, Debug)]
 enum DistCmdKick {
-    Port(u64),
+    Port(Term),
     Notify(Pid),
     None,
 }
@@ -3387,7 +3418,7 @@ pub(crate) fn dsend_continue(
 /// a `ERTS_PORT_TASK_DIST_CMD` task of the connection's port, at most one scheduled at a time
 /// (`dep->dist_cmd_scheduled`, handle in `dep->dist_cmd`). An exiting entry gets the task to
 /// terminate the port.
-fn flush_port_output(runtime: &crate::process::Runtime, port_id: u64) -> Result<(), VmError> {
+fn flush_port_output(runtime: &crate::process::Runtime, port_id: Term) -> Result<(), VmError> {
     let Some(dep) = node_tables::port_dist_entry(runtime, port_id) else {
         return Ok(());
     };
@@ -3432,7 +3463,7 @@ fn erts_port_reds_dist_cmd_data(size: usize) -> i64 {
 // Port of erts/emulator/beam/dist.c (dist_port_commandv), OTP-29.1.1.
 fn dist_port_commandv(
     runtime: &crate::process::Runtime,
-    port_id: u64,
+    port_id: Term,
     obuf: ErtsDistOutputBuf,
 ) -> (usize, bool, bool) {
     let size = obuf.size();
@@ -3467,7 +3498,7 @@ fn port_is_busy(handle: Option<&crate::port::PortHandle>) -> bool {
 /// when everything queued has been written and the port is not busy, senders suspended on
 /// the busy entry are resumed. Returns the reductions used, `initial_reds - reds`.
 // Port of erts/emulator/beam/dist.c (erts_dist_command), OTP-29.1.1.
-pub(crate) fn dist_cmd(runtime: &crate::process::Runtime, port_id: u64, initial_reds: i32) -> i32 {
+pub(crate) fn dist_cmd(runtime: &crate::process::Runtime, port_id: Term, initial_reds: i32) -> i32 {
     let initial = i64::from(initial_reds);
     let mut reds = initial - ERTS_PORT_REDS_DIST_CMD_START;
     let ret = |reds: i64| {
@@ -3683,7 +3714,7 @@ fn resume_dist_senders(runtime: &crate::process::Runtime, senders: Vec<Pid>) -> 
 /// the dist command task writes the finalized queue and resumes the senders suspended on the
 /// entry once everything is written.
 // Port of erts/emulator/beam/dist.c (erts_dist_port_not_busy), OTP-29.1.1.
-pub(crate) fn erts_dist_port_not_busy(runtime: &crate::process::Runtime, port_id: u64) {
+pub(crate) fn erts_dist_port_not_busy(runtime: &crate::process::Runtime, port_id: Term) {
     let _ = flush_port_output(runtime, port_id);
 }
 

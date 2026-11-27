@@ -264,10 +264,7 @@ pub(super) fn build(
                 let value = termspec::arg_u64(arg(0)).ok_or(TermError::BadArg)?;
                 (TermBuilder::new(heap).int_from_u64(value), 1)
             }
-            PORT => {
-                let id = termspec::port_id(arg(0)).ok_or(TermError::BadArg)?;
-                (Term::port(id).ok_or(TermError::BadArg)?, 1)
-            }
+            PORT => (termspec::port_id(arg(0)).ok_or(TermError::BadArg)?, 1),
             PID => {
                 let data = termspec::pid_data(arg(0)).ok_or(TermError::BadArg)?;
                 (Term::pid_from_data(data), 1)

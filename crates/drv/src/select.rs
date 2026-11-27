@@ -201,7 +201,7 @@ pub fn bad_fd_in_pollset(slot: &mut SelSlot, fd: i32) {
         let name = port.command_name();
         let name = if name.is_empty() { "<unknown>" } else { &name };
         (
-            format!("#Port<0.{}>", port.id),
+            format!("#Port<0.{}>", port.number()),
             port.driver.name().to_owned(),
             name.to_owned(),
         )
@@ -460,7 +460,7 @@ fn report_stale(owner: &DriverPort, mode: c_int) {
     let name = if name.is_empty() { "<unknown>" } else { &name };
     owner.host.log_error(&format!(
         "#Port<0.{}>: {name}: {kind} driver gone away without deselecting!\n",
-        owner.id
+        owner.number()
     ));
 }
 
@@ -496,7 +496,7 @@ fn steal(table: &mut Table, fd: i32, port: &DriverPort, mode: c_int, on: bool) {
         port.handle() as usize,
         mode_text(mode, on),
         name_part(port),
-        port.id
+        port.number()
     );
     let mut deselect_mode = 0;
     if let Some(state) = table.get() {
@@ -513,7 +513,7 @@ fn steal(table: &mut Table, fd: i32, port: &DriverPort, mode: c_int, on: bool) {
                 } else {
                     "output driver "
                 });
-                text.push_str(&format!("{}#Port<0.{}> ", name_part(owner), owner.id));
+                text.push_str(&format!("{}#Port<0.{}> ", name_part(owner), owner.number()));
                 deselect_mode |= bit;
             }
         }
@@ -626,7 +626,7 @@ pub(crate) fn driver_select(port: &DriverPort, fd: i32, mode: c_int, on: bool) -
                         port.handle() as usize,
                         mode_text(mode, on),
                         name_part(port),
-                        port.id
+                        port.number()
                     ));
                 }
                 return -1;
@@ -698,7 +698,7 @@ fn steal_from_nif(
         port.handle() as usize,
         mode_text(mode, on),
         name_part(port),
-        port.id
+        port.number()
     );
     let released = deselect_nif(table);
     port.host.log_error(&text);
@@ -824,7 +824,11 @@ pub fn nif_select(
                             } else {
                                 "output driver "
                             });
-                            text.push_str(&format!("{}#Port<0.{}> ", name_part(owner), owner.id));
+                            text.push_str(&format!(
+                                "{}#Port<0.{}> ",
+                                name_part(owner),
+                                owner.number()
+                            ));
                             deselect_mode |= bit;
                         }
                     }
@@ -1136,7 +1140,7 @@ impl DriverPort {
                 };
                 self.host.log_error(&format!(
                     "#Port<0.{}>: {kind} driver '{}' {}does not implement the {callback} callback!\n",
-                    self.id,
+                    self.number(),
                     self.driver.name(),
                     {
                         let name = self.command_name();

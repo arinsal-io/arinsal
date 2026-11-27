@@ -31,12 +31,9 @@ pub(crate) fn badarg() -> VmError {
 }
 
 /// `BIF_ERROR(c_p, BADARG | EXF_HAS_EXT_INFO)` with `c_p->fvalue = cause`.
-fn badarg_cause(arity: usize, cause: arinsal_term::Atom) -> VmError {
+fn badarg_cause(cause: arinsal_term::Atom) -> VmError {
     let mut trap = crate::exceptions::Trap::error(Term::atom(atoms::BADARG));
     trap.top = Some(crate::stacktrace::TopFrame::BifRegisters {
-        module: atoms::ERLANG,
-        function: atoms::MONITOR,
-        arity,
         info: crate::stacktrace::BifErrorInfo::Cause(Term::atom(cause)),
     });
     VmError::Trap(trap)
@@ -336,7 +333,7 @@ pub(crate) extern "C" fn demonitor_2(c_p: *mut ProcessHeader, reg: *mut u64, i: 
 // OTP-29.1.1.
 fn monitor(process: &mut Process, reg: *mut u64, args: &[Term]) -> Result<Term, VmError> {
     let (tag, alias_mode, priority) = if args.len() == 3 {
-        crate::signals::monitor_options(args).map_err(|_| badarg_cause(3, atoms::BADOPT))?
+        crate::signals::monitor_options(args).map_err(|_| badarg_cause(atoms::BADOPT))?
     } else {
         (Term::atom(atoms::DOWN), None, false)
     };
@@ -402,7 +399,7 @@ fn monitor(process: &mut Process, reg: *mut u64, args: &[Term]) -> Result<Term, 
         let id = process.next_ref();
         return Ok(crate::signals::reference(process, id));
     }
-    Err(badarg_cause(args.len(), atoms::BADTYPE))
+    Err(badarg_cause(atoms::BADTYPE))
 }
 
 /// The `local_process` arm of `monitor`: one `erts_monitor_create` for both halves, the origin
@@ -574,20 +571,9 @@ fn demonitor(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
 }
 
 /// `BIF_ERROR(c_p, BADARG | EXF_HAS_EXT_INFO)` with `c_p->fvalue = cause`, for `module:function`.
-pub(crate) fn badarg_ext(
-    module: arinsal_term::Atom,
-    function: &str,
-    arity: usize,
-    cause: Term,
-) -> VmError {
+pub(crate) fn badarg_ext(cause: Term) -> VmError {
     let mut trap = crate::exceptions::Trap::error(Term::atom(atoms::BADARG));
-    let function = crate::atom_cache::put(function)
-        .as_atom()
-        .expect("BIF name is an atom");
     trap.top = Some(crate::stacktrace::TopFrame::BifRegisters {
-        module,
-        function,
-        arity,
         info: crate::stacktrace::BifErrorInfo::Cause(cause),
     });
     VmError::Trap(trap)
@@ -815,12 +801,7 @@ fn process_flag(
     if flag == Term::atom(atoms::SAVE_CALLS) {
         return crate::natives::proc::save_calls_flag(process, value);
     }
-    Err(badarg_ext(
-        atoms::ERLANG,
-        "process_flag",
-        2,
-        Term::atom(atoms::BADOPT),
-    ))
+    Err(badarg_ext(Term::atom(atoms::BADOPT)))
 }
 
 /// `CONTEXT_REDS`.
@@ -1246,7 +1227,7 @@ pub(crate) extern "C" fn send_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) 
     let [to, msg, list] = crate::bif_table::bif_args::<3>(reg);
     let Some(opts) = send_options(list) else {
         // `BIF_P->fvalue = am_badopt; BADARG | EXF_HAS_EXT_INFO`.
-        let error = badarg_ext(atoms::ERLANG, "send", 3, Term::atom(atoms::BADOPT));
+        let error = badarg_ext(Term::atom(atoms::BADOPT));
         return bif_ret(c_p, i, Err(error));
     };
     let ok = Term::atom(atoms::OK);
@@ -1389,7 +1370,7 @@ pub(crate) extern "C" fn link_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) 
         return 0;
     };
     let [other] = crate::bif_table::bif_args::<1>(reg);
-    let result = link_opt(process, reg, other, Term::NIL, 1);
+    let result = link_opt(process, reg, other, Term::NIL);
     bif_ret(c_p, i, result)
 }
 
@@ -1400,7 +1381,7 @@ pub(crate) extern "C" fn link_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) 
         return 0;
     };
     let [other, opts] = crate::bif_table::bif_args::<2>(reg);
-    let result = link_opt(process, reg, other, opts, 2);
+    let result = link_opt(process, reg, other, opts);
     bif_ret(c_p, i, result)
 }
 
@@ -1457,19 +1438,13 @@ fn link_opt(
     reg: *mut u64,
     other: Term,
     opts: Term,
-    arity: usize,
 ) -> Result<Term, VmError> {
     let me = process.self_pid().ok_or_else(badarg)?;
     if crate::trace::is_c_p_traced_fl(process, crate::trace::PROCS) {
         trace_procs(process, reg, me, "link", other);
     }
     let Some(priority) = erts_link_opts(opts) else {
-        return Err(badarg_ext(
-            atoms::ERLANG,
-            "link",
-            arity,
-            Term::atom(atoms::BADOPT),
-        ));
+        return Err(badarg_ext(Term::atom(atoms::BADOPT)));
     };
     let ok = Ok(Term::atom(atoms::TRUE));
     if let Some(pid) = Pid::from_term(other) {
@@ -1521,9 +1496,9 @@ fn link_opt(
         }
         return ok;
     }
-    if let Some(id) = other.as_port() {
+    if other.is_port() {
         // `!prt && !(c_p->flags & F_TRAP_EXIT)`: res_no_proc.
-        let live = crate::port::is_live(process, id);
+        let live = crate::port::is_live(process, other);
         if !live && !process.trap_exit() {
             return link_no_proc(process);
         }
@@ -1725,9 +1700,9 @@ fn unlink_local_pid(
 
 fn unlink(process: &mut Process, reg: *mut u64, other: Term, me: Pid) -> Result<Term, VmError> {
     let ok = Ok(Term::atom(atoms::TRUE));
-    if let Some(id) = other.as_port() {
+    if other.is_port() {
         // A port that is gone has its link deleted.
-        if crate::port::is_live(process, id) {
+        if crate::port::is_live(process, other) {
             crate::port::link(process, other, me, false)?;
         } else if let Some(link) = process.links.remove(other)
             && link.view().is_priority()
@@ -1792,7 +1767,7 @@ fn exit_signal_bif(
     } else {
         Term::NIL
     };
-    let result = send_exit_signal_bif(process, reg, id, reason, opts, exit2, arity);
+    let result = send_exit_signal_bif(process, reg, id, reason, opts, exit2);
     bif_ret(c_p, i, result)
 }
 
@@ -1805,16 +1780,9 @@ fn send_exit_signal_bif(
     reason: Term,
     opts: Term,
     exit2: bool,
-    arity: usize,
 ) -> Result<Term, VmError> {
     let Some(prio) = erts_link_opts(opts) else {
-        let function = if exit2 { "exit" } else { "exit_signal" };
-        return Err(badarg_ext(
-            atoms::ERLANG,
-            function,
-            arity,
-            Term::atom(atoms::BADOPT),
-        ));
+        return Err(badarg_ext(Term::atom(atoms::BADOPT)));
     };
     let ok = Ok(Term::atom(atoms::TRUE));
     let me = process.self_pid().ok_or_else(badarg)?;
@@ -1865,9 +1833,9 @@ fn send_exit_signal_bif(
         }
         return ok;
     }
-    if let Some(port_id) = id.as_port() {
+    if id.is_port() {
         // An exit signal to a port that is gone is dropped.
-        if crate::port::is_live(process, port_id) {
+        if crate::port::is_live(process, id) {
             crate::port::exit_port(process, id, reason)?;
         }
         return ok;
@@ -1940,12 +1908,7 @@ fn spawn_opt(
     let mut so = ErlSpawnOpts::new(process.runtime());
     if erts_parse_spawn_opts(&mut so, process.runtime(), opts, None, false) != ParseResult::Ok {
         // The arity cannot exceed MAX_SMALL here, so every failure is BADARG with badopt.
-        return Err(badarg_ext(
-            atoms::ERLANG,
-            "spawn_opt",
-            4,
-            Term::atom(atoms::BADOPT),
-        ));
+        return Err(badarg_ext(Term::atom(atoms::BADOPT)));
     }
     so.opts = opts;
     so.tag = Term::atom(atoms::SPAWN_REPLY);
@@ -3125,17 +3088,6 @@ fn schedule(
         (module, function),
         argv,
     );
-}
-
-/// `dispatch_bif`: `c_p->i` is `&nep->trampoline.call_bif_nif`; run `nep->trampoline.dfunc`.
-// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:791-809 (emit_dispatch_bif) then
-// call_bif_shared / emit_bif_nif_epilogue, OTP-29.1.1.
-pub(crate) fn dispatch_call_bif(c_p: &mut Process, reg: &mut [Term]) -> u64 {
-    let i = c_p.heap.abi.i as usize;
-    let nep = crate::erl_nfunc_sched::i_beam_op_to_nfunc(i);
-    let bf = crate::bif_table::bif_at(crate::erl_nfunc_sched::nfunc_at(nep).trampoline.dfunc);
-    let header = std::ptr::from_mut(c_p).cast::<ProcessHeader>();
-    bf(header, reg.as_mut_ptr().cast::<u64>(), i as u64)
 }
 
 /// `erts_internal:dirty_bif_result/1`: the value a dirty BIF returned, on the normal scheduler.

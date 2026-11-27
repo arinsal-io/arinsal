@@ -6,7 +6,7 @@ use arinsal_a64::enc::Gpr;
 use arinsal_beam::BeamFile;
 use arinsal_beamasm::{
     ExitReason, ProcessHeader, SchedulerRegisters,
-    beam_asm_global::{BeamGlobalAssembler, ProcessMainRuntime, ProcessOffsets},
+    beam_asm_global::{BeamGlobalAssembler, ProcessOffsets},
     module::BeamModuleAssembler,
     rt::read_heap_word,
 };
@@ -77,7 +77,7 @@ fn global_assembler() -> &'static BeamGlobalAssembler {
                 state: std::mem::offset_of!(TestProcess, state) as u32,
                 sig_qs_save: 0,
                 message_term: 0,
-                def_arg_reg5: 0,
+                def_arg_reg5: arinsal_beamasm::test_sched::DEF_ARG_REG5_OFFSET,
             },
             gc_hook as *const () as usize,
             exception_resolver as *const () as usize,
@@ -87,7 +87,7 @@ fn global_assembler() -> &'static BeamGlobalAssembler {
             unused_wait,
             unused_wait,
             Default::default(),
-            ProcessMainRuntime::default(),
+            arinsal_beamasm::test_sched::process_main_runtime(),
         )
         .unwrap()
     })
@@ -102,15 +102,6 @@ impl ModuleEnv for TestEnv {
         global_assembler().yield_entries()
     }
 
-    fn raise_fragments(&self) -> (usize, usize, usize) {
-        let fragments = global_assembler();
-        (
-            fragments.raise_shared(),
-            fragments.raise_exception_shared(),
-            fragments.func_info_shared(),
-        )
-    }
-
     fn map_error_fragments(&self) -> Option<(usize, usize, usize)> {
         let fragments = global_assembler();
         Some((
@@ -122,10 +113,6 @@ impl ModuleEnv for TestEnv {
 
     fn bif_fragments(&self) -> arinsal_beamasm::raise_frag::BifFragments {
         global_assembler().bif_fragments()
-    }
-
-    fn raise_class_helper(&self) -> usize {
-        1
     }
 
     fn raw_raise_helper(&self) -> usize {
@@ -195,10 +182,6 @@ impl ModuleEnv for TestEnv {
 
     fn map_runtime(&self) -> arinsal_beamasm::map::MapRuntime {
         global_assembler().map_runtime()
-    }
-
-    fn exception_resolver(&self) -> arinsal_beamasm::catch::ExceptionResolver {
-        exception_resolver
     }
 
     fn fun_resolver(&self) -> arinsal_beamasm::fun::FunResolver {
@@ -549,7 +532,10 @@ fn otp_logger_reply_return_returns_the_reply_map() {
     let mut registers = SchedulerRegisters::default();
     registers.x_reg_array[0] = arinsal_beamasm::rt::fixture_term(reply);
     registers.x_reg_array[1] = arinsal_beamasm::rt::fixture_term(state);
-    let exit = arinsal_beamjit::enter_native(&module, function, header, &mut registers);
+    let entry = module
+        .entry(function)
+        .expect("compiled function label must exist in its owning module");
+    let exit = arinsal_beamasm::enter_native(header, &mut registers, &entry);
     assert_eq!(
         exit,
         ExitReason::Returned,

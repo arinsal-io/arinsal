@@ -310,21 +310,6 @@ fn send_system_monitor_event(
     }
 }
 
-/// Emit long-schedule events after a scheduler execution slice.
-// Port of erts/emulator/beam/erl_trace.c:1510-1595, OTP-29.1.1.
-/// Whether a long_schedule system monitor is active, so a schedule-in records its start time.
-// Port of erts/emulator/beam/jit/arm/process_main.cpp:84-85,173-180 (start_time only set when
-// erts_system_monitor_long_schedule != 0), OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn long_schedule_monitored(process: &Process) -> bool {
-    process.runtime.system_monitor_flags.load(Ordering::Relaxed) & MONITOR_LONG_SCHEDULE != 0
-}
-
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn after_schedule(process: &mut Process, elapsed_nanoseconds: u64) {
-    after_schedule_mfa(process, elapsed_nanoseconds, [None, None]);
-}
-
 /// The `{in, MFA}` / `{out, MFA}` of a long_schedule event: `undefined` without a function.
 type ScheduleMfas = [Option<(&'static str, &'static str, u8)>; 2];
 
@@ -752,7 +737,7 @@ fn monitor_long_msgq_event(process: &mut Process, state: &SystemMonitorState, va
 
 /// Emit the event when a sender is suspended on a busy local port.
 // Port of erts/emulator/beam/erl_process.c:9396-9397 and erl_trace.c:1928-1937, OTP-29.1.1.
-pub(crate) fn notify_busy_port(process: &Process, sender: arinsal_sched::Pid, port_id: u64) {
+pub(crate) fn notify_busy_port(process: &Process, sender: arinsal_sched::Pid, port_id: Term) {
     let runtime = process.runtime;
     for state in monitor_states(runtime) {
         notify_busy_port_one(process, sender, port_id, &state);
@@ -762,7 +747,7 @@ pub(crate) fn notify_busy_port(process: &Process, sender: arinsal_sched::Pid, po
 fn notify_busy_port_one(
     process: &Process,
     sender: arinsal_sched::Pid,
-    port_id: u64,
+    port: Term,
     state: &SystemMonitorState,
 ) {
     let runtime = process.runtime;
@@ -788,9 +773,6 @@ fn notify_busy_port_one(
         return;
     }
     let receiver = arinsal_sched::Pid::new(*receiver_id, *receiver_generation);
-    let Some(port) = Term::port(port_id) else {
-        return;
-    };
     let mut heap = arinsal_term::ProcessHeap::with_words(16);
     let Ok(event) = TermBuilder::new(&mut heap).tuple(&[
         Term::atom(arinsal_term::atoms::MONITOR),
@@ -809,7 +791,7 @@ fn notify_busy_port_one(
 /// or, for a process controller, its pid (`dep->cid`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum DistCid {
-    Port(u64),
+    Port(Term),
     Pid(arinsal_sched::Pid),
 }
 
@@ -864,7 +846,7 @@ fn monitor_busy_dist_port_one(
         match spec {
             DistCid::Port(port_id) => OwnedTerm::Port {
                 node: "nonode@nohost".into(),
-                id: port_id,
+                id: crate::port::internal_port_data(port_id),
                 creation: 0,
             },
             DistCid::Pid(cid) => OwnedTerm::Pid {
@@ -1565,12 +1547,10 @@ fn internal_state_tuple_get(
             let controller = crate::node_tables::find_dist_entry(node).and_then(|dep| {
                 let entry = dep.lock();
                 entry.connected.then(|| {
-                    entry.dist.as_ref().and_then(|state| {
-                        state
-                            .port_id
-                            .and_then(Term::port)
-                            .or_else(|| state.owner.to_term())
-                    })
+                    entry
+                        .dist
+                        .as_ref()
+                        .and_then(|state| state.port_id.or_else(|| state.owner.to_term()))
                 })?
             });
             Ok(Some(controller.unwrap_or_else(|| {

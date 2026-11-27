@@ -106,6 +106,9 @@ impl Update {
     pub const REDUCTIONS: Self = Self(1 << 2);
     /// Synchronize the six register-backed X values.
     pub const X_REGS: Self = Self(1 << 4);
+    /// Reload the local `active_code_ix` from `the_active_code_index` on leave, keeping
+    /// `ERTS_SAVE_CALLS_CODE_IX` (erts `Update::eCodeIndex`).
+    pub const CODE_INDEX: Self = Self(1 << 5);
     /// Synchronize stack and heap pointers together.
     pub const HEAP_ALLOC: Self = Self(Self::HEAP.0 | Self::STACK.0);
 
@@ -210,6 +213,23 @@ pub fn emit_leave_runtime(
         }
         if update.contains(Update::REDUCTIONS) {
             e.ldr_uoff(Gpr::w(22), Gpr::x(21), process::FCALLS as u32)?;
+        }
+        if update.contains(Update::CODE_INDEX) {
+            // Updates the local copy of the active code index, retaining save_calls if active.
+            let active = &raw const crate::raw::the_active_code_index;
+            e.mov_const(Gpr::x(17), active as u64)?;
+            e.ldr_uoff(Gpr::w(17), Gpr::x(17), 0)?;
+            e.cmp_imm(
+                Gpr::x(24),
+                arinsal_term::ERTS_SAVE_CALLS_CODE_IX as u16,
+                false,
+            )?;
+            e.csel(
+                Gpr::x(24),
+                Gpr::x(24),
+                Gpr::x(17),
+                arinsal_a64::enc::Cond::Eq,
+            )?;
         }
         for (first, second) in cached_x_regs(live, update) {
             let offset = x_ref(first as u32);

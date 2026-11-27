@@ -33,10 +33,10 @@ mod erl_map;
 mod erl_nfunc_sched;
 mod erl_osenv;
 mod erl_poll;
+mod erl_process_dump;
 mod erl_trace;
 mod exceptions;
 mod export;
-mod interp;
 mod load;
 mod module;
 mod native_bridge;
@@ -87,20 +87,21 @@ pub fn ensure_nif_exports() {
 mod stacktrace;
 
 use arinsal_beam::BeamFile;
-use arinsal_beamasm::{ExitReason, ProcessHeader, SchedulerRegisters};
+use arinsal_beamasm::{ProcessHeader, SchedulerRegisters};
 // vm_binparse2
 use arinsal_loader::Module;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{GcStats, ProcessHeap, Term};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-pub(crate) use interp::{RunState, XREG_POISON, gc_stress_enabled, xreg_poison_enabled};
+pub(crate) use erl_gc::gc_stress_enabled;
 pub use native_bridge::arinsal_native_raise;
 pub use proc_create::Process;
 #[cfg(feature = "instr-count")]
 pub(crate) use proc_create::ProcessStats;
+pub(crate) use process::{XREG_POISON, xreg_poison_enabled};
 
 #[cfg(test)]
 mod boot_loop1_shared_tests {

@@ -2,11 +2,12 @@ use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::Term;
 use arinsal_vm::VmError;
+use similar_asserts::assert_eq;
 
 const MODULE: &str = "vm_map_update_exact";
 const SOURCE: &str = r#"
 -module(vm_map_update_exact).
--export([run/1, run_size/2, missing/0]).
+-export([run/1, run_size/2, missing/0, copy_and_reuse/0]).
 
 run(N) -> loop(N, #{count => 0}).
 run_size(N, Size) -> maps:get(count, loop(N, initial(Size))).
@@ -17,8 +18,13 @@ loop(N, Map) ->
     #{count := Count} = Map,
     loop(N - 1, Map#{count := Count + 1}).
 missing() ->
-    Map = #{},
-    Map#{count := 1}.
+    replace(#{}, count, 1).
+copy_and_reuse() ->
+    Map = #{0 => zero, {key} => original, done => tail},
+    Missing = try replace(Map, count, 1) catch error:Reason -> Reason end,
+    {Map, replace(Map, {key}, changed), replace(Map, {key}, original), Missing}.
+replace(Map, Key, Value) ->
+    Map#{Key := Value}.
 "#;
 
 #[test]
@@ -60,6 +66,15 @@ fn atom_key_single_exact_updates_match_otp() {
             }
             (expected, actual) => panic!("map size {size}: reference {expected:?}, VM {actual:?}"),
         }
+    }
+
+    let expected = reference.call(MODULE, "copy_and_reuse", &[]);
+    let actual = vm
+        .eval_exported(MODULE, "copy_and_reuse", &[])
+        .map(|outcome| arinsal_term::to_owned(outcome.term).unwrap());
+    match (expected, actual) {
+        (CallResult::Ok(expected), Ok(actual)) => assert_eq!(actual, expected),
+        (expected, actual) => panic!("reference {expected:?}, VM {actual:?}"),
     }
 
     let expected = reference.call(MODULE, "missing", &[]);

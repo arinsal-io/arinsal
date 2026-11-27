@@ -328,6 +328,20 @@ pub(crate) fn now_tuple(process: &mut Process) -> Result<Term, VmError> {
     timestamp_tuple(process, i128::from(micros))
 }
 
+/// [`now_tuple`] built in `heap`, for a trace event that is not on a process heap.
+// Port of erts/emulator/beam/erl_time_sup.c (get_now), OTP-29.1.1.
+pub(crate) fn now_tuple_on<H: arinsal_term::HeapAlloc + ?Sized>(
+    heap: &mut H,
+) -> Result<Term, VmError> {
+    let micros = arinsal_sched::erl_time_sup::next_now_micros().ok_or_else(system_limit)?;
+    let small = |value: i64| Term::small(value).ok_or_else(system_limit);
+    Ok(arinsal_term::TermBuilder::new(heap).tuple3(
+        small(micros / 1_000_000_000_000)?,
+        small(micros / 1_000_000 % 1_000_000)?,
+        small(micros % 1_000_000)?,
+    ))
+}
+
 /// `erlang:now/0`.
 // Port of erts/emulator/beam/bif.c (now_0) and erl_time_sup.c (get_now), OTP-29.1.1.
 pub(crate) extern "C" fn now_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {

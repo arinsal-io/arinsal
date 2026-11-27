@@ -771,13 +771,18 @@ fn step(
     let _call = dirty.then(|| halt_calls.enter()).flatten();
     let mut env = ErlNifEnv::pre_nif(p);
     env.priv_data = priv_data.load(Ordering::Acquire);
-    // SAFETY: the pointer belongs to a loaded library; `argv` holds `argc` live terms (the
-    // caller's argument registers, which a scheduling NIF may overwrite as in erts).
-    let result = unsafe { fptr(&mut env, argc as c_int, argv) };
+    let result = call_fptr(&mut env, fptr, (argv, argc));
     if env.post_nif() {
         return Term::NON_VALUE;
     }
     result
+}
+
+/// `(*fp)(&env, argc, argv)`.
+fn call_fptr(env: &mut ErlNifEnv, fptr: NifFn, (argv, argc): (*const Term, usize)) -> Term {
+    // SAFETY: the pointer belongs to a loaded library; `argv` holds `argc` live terms (the
+    // caller's argument registers, which a scheduling NIF may overwrite as in erts).
+    unsafe { fptr(env, argc as c_int, argv) }
 }
 
 /// `ERL_NIF_DIRTY_JOB_CPU_BOUND` from erl_nif.h.
@@ -959,6 +964,20 @@ impl NifLibrary {
             fptr,
             (argv, argc),
         )
+    }
+    /// One call of `fptr` without a process context: the environment is process independent
+    /// (the "phony" one), so nothing the call allocates is on a process heap and only an
+    /// immediate result outlives it. An exception returns `THE_NON_VALUE`.
+    // Port of erts/emulator/beam/erl_nif.c:5469-5482 (erts_nif_call_function, `p == NULL`:
+    // pre_nif_noproc, `fptr(&msg_env.env, argc, argv)`, post_nif_noproc), OTP-29.1.1.
+    pub fn call_noproc(&self, (fptr, argv, argc): (NifFn, *const Term, usize)) -> Term {
+        let mut env = ErlNifEnv::independent();
+        env.priv_data = self.priv_data.load(Ordering::Acquire);
+        let result = call_fptr(&mut env, fptr, (argv, argc));
+        if env.exception_thrown {
+            return Term::NON_VALUE;
+        }
+        result
     }
     /// Run the callback registered with `ERL_NIF_OPT_ON_HALT`.
     pub fn execute_on_halt(&self) {

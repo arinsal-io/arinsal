@@ -5,6 +5,11 @@ use arinsal_alloc::typed::FixAllocBox;
 
 pub(crate) mod raw;
 
+#[cfg(feature = "pf-mem-counters")]
+static PF_SPAWN_CONSTRUCTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "pf-mem-counters")]
+static PF_SPAWN_CONSTRUCT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Default)]
 pub(crate) struct ProcessStats {
     pub(crate) instructions: u64,
@@ -197,8 +202,6 @@ pub struct Process {
     ///
     /// One word, zero for none, which another thread reads without the main lock
     /// (`profile_runnable_proc` reads `p->i`).
-    #[cfg(target_arch = "aarch64")]
-    native_pc: std::sync::atomic::AtomicUsize,
     // Last BEAM live operand or call arity for allocation instructions without one.
     pub(crate) gc_live: usize,
     /// `p->return_trace_frames`: live return and exception trace frames on the stack.
@@ -796,6 +799,13 @@ impl crate::monitor_link::MonitorDataPart for MonitorInfo {
         }
         flags
     }
+
+    /// The extension box stands for the fields `ErtsMonitorDataExtended` adds to a monitor.
+    fn extended_bytes(&self) -> usize {
+        self.0
+            .as_ref()
+            .map_or(0, |_| std::mem::size_of::<MonitorExtension>())
+    }
 }
 
 #[derive(Debug)]
@@ -1174,7 +1184,7 @@ pub enum OriginMonitor {
     /// `ERTS_MON_TYPE_PORT`: the port id (none when `name` is not registered) and the
     /// registered name the monitor was created with.
     Port {
-        port_id: Option<u64>,
+        port_id: Option<Term>,
         name: Option<arinsal_term::Atom>,
     },
     /// `ERTS_MON_TYPE_DIST_PORT`: an external port of an old incarnation of this node.
@@ -1193,6 +1203,15 @@ impl crate::monitor_link::MonitorDataPart for OriginMonitor {
     fn release(&mut self) {
         if let Self::DistPort { object } = self {
             raw::drop_dist_port_monitor_object(object);
+        }
+    }
+
+    /// `NC_HEAP_SIZE(mdep->md.origin.other.item)` of a `ERTS_MON_TYPE_DIST_PORT` monitor: the
+    /// external port is kept in its own box.
+    fn extended_bytes(&self) -> usize {
+        match self {
+            Self::DistPort { .. } => std::mem::size_of::<arinsal_etf::OwnedTerm>(),
+            _ => 0,
         }
     }
 }
@@ -1494,35 +1513,16 @@ impl Process {
         adjustment + self.heap.words_since_high_water() as i64 + info.mbuf_size as i64
     }
 
-    /// Offset of the `native_pc` word from `c_p`, which `p->i` readers of another thread use.
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) const NATIVE_PC_OFFSET: usize = std::mem::offset_of!(Process, native_pc);
-
-    /// The process's code address, erts `c_p->i`: on x86 that word itself; on arm the Rust
-    /// process_main's next entry, which stands in for it until arm's process_main is generated.
+    /// The process's code address, erts `c_p->i`.
     // Port of erts/emulator/beam/erl_process.h (`Process.i`), OTP-29.1.1.
     #[inline(always)]
     pub(crate) fn native_pc(&self) -> Option<usize> {
-        #[cfg(target_arch = "x86_64")]
-        return (!self.heap.abi.i.is_null()).then_some(self.heap.abi.i as usize);
-        #[cfg(target_arch = "aarch64")]
-        return std::num::NonZeroUsize::new(
-            self.native_pc.load(std::sync::atomic::Ordering::Relaxed),
-        )
-        .map(std::num::NonZeroUsize::get);
+        (!self.heap.abi.i.is_null()).then_some(self.heap.abi.i as usize)
     }
     /// `c_p->i = pc` (see [`Self::native_pc`]).
     #[inline(always)]
     pub(crate) fn set_native_pc(&mut self, pc: Option<usize>) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            self.heap.abi.i = pc.unwrap_or(0) as *const std::ffi::c_void;
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            self.native_pc
-                .store(pc.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
-        }
+        self.heap.abi.i = pc.unwrap_or(0) as *const std::ffi::c_void;
     }
     /// Whether a yielded exit waits (ERTS_CONTINUE_EXIT_DIST_PEND_SPAWN_MONITORS suspends the
     /// process) rather than yields with reductions used up: the phase in `p->u.terminate`.
@@ -1771,8 +1771,6 @@ impl Process {
                 function: 0,
                 arity: 0,
             },
-            #[cfg(target_arch = "aarch64")]
-            native_pc: std::sync::atomic::AtomicUsize::new(0),
             gc_live: 0,
             return_trace_frames: 0,
             reductions_used: 0,
@@ -1814,23 +1812,6 @@ impl Process {
             );
         }
         process
-    }
-    /// [`Process::ensure_objv`] with the no-collection case inline, for the native entry that runs
-    /// once per scheduling turn.
-    // Port of erts/emulator/beam/erl_gc.h:132-139 (ERTS_IS_GC_DESIRED), OTP-29.1.1: the
-    // entry check only reads the heap cursors unless a collection is wanted. The process is not
-    // running generated code yet, so the room left is erl_process.h's HeapWordsLeft (the
-    // S_REDZONE that HEAP_LIMIT keeps).
-    #[inline]
-    pub(crate) fn ensure_entry(&mut self, words: usize, objv: &mut [Term]) {
-        if self.heap.free_words() >= words + arinsal_term::S_REDZONE
-            && !self.heap.bin_vheap_gc_due()
-            && !crate::interp::gc_stress_enabled()
-        {
-            self.gc_live = objv.len();
-            return;
-        }
-        self.ensure_objv(words, objv);
     }
     /// [`Process::ensure_objv`] that returns the collection's reduction cost instead of charging it,
     /// for `arinsal_beamasm_gc_sync`, whose generated code subtracts the cost from FCALLS.
@@ -2114,8 +2095,6 @@ mod layout_report {
             size_of_val(&process.seq_trace_spawn_pending)
         );
         eprintln!("  Process.initial {}", size_of_val(&process.initial));
-        #[cfg(target_arch = "aarch64")]
-        eprintln!("  Process.native_pc {}", size_of_val(&process.native_pc));
         eprintln!("  Process.gc_live {}", size_of_val(&process.gc_live));
         eprintln!(
             "  Process.reductions {}",

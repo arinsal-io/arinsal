@@ -42,10 +42,6 @@ pub(crate) mod slice {
     use std::ffi::OsStr;
     use std::sync::atomic::{AtomicU8, Ordering};
 
-    /// `ARINSAL_BEAMASM_RETURN_TRACE`: log native entries and exits.
-    pub(crate) const RETURN_TRACE: u8 = 1;
-    /// `ARINSAL_BEAMASM_EXCEPTION_TRACE`: log native exceptions.
-    pub(crate) const EXCEPTION_TRACE: u8 = 1 << 1;
     /// `ARINSAL_BEAMASM_LIFETIME=1`: log native code memory lifetimes.
     pub(crate) const LIFETIME_TRACE: u8 = 1 << 2;
     /// `ARINSAL_TRACE_BOOT`: log scheduler boot events.
@@ -69,8 +65,6 @@ pub(crate) mod slice {
             }
         };
         let mut flags = INIT;
-        flags |= set("ARINSAL_BEAMASM_RETURN_TRACE", |_| true, RETURN_TRACE);
-        flags |= set("ARINSAL_BEAMASM_EXCEPTION_TRACE", |_| true, EXCEPTION_TRACE);
         flags |= set(
             "ARINSAL_BEAMASM_LIFETIME",
             |value| value == "1",
@@ -83,12 +77,6 @@ pub(crate) mod slice {
         flags |= set("ARINSAL_BEAMASM_STATS", |value| value == "1", BEAMASM_STATS);
         FLAGS.fetch_or(flags, Ordering::Relaxed);
         FLAGS.load(Ordering::Relaxed)
-    }
-
-    /// Whether no debug knob is set, so the native entry path can avoid its logging variant.
-    #[inline(always)]
-    pub(crate) fn plain_entry(flags: u8) -> bool {
-        flags & !INIT == 0
     }
 
     /// The switches, sampled from the environment on first use.

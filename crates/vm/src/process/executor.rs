@@ -36,13 +36,6 @@ pub(crate) fn bump_fcalls(process: &mut Process, reds: i32) {
     process.heap.abi.fcalls = process.heap.abi.fcalls.saturating_sub(reds.max(0)).max(0);
 }
 
-/// Whether an interpreted step yielded only to hand control to native code, which
-/// erts does without a scheduling point. Native FCALLS stay within this slice's
-/// quantum so that its reductions are charged to the scheduler.
-pub(super) fn native_transfer_continues(process: &mut Process) -> bool {
-    std::mem::take(&mut process.native_transfer) && process.heap.abi.fcalls > 0
-}
-
 #[inline]
 pub(super) fn trace_boot_enabled() -> bool {
     crate::calls::trace_boot_enabled()
@@ -95,18 +88,10 @@ impl SchedulerData {
     /// init_scheduler_registers does for every scheduler that is not ERTS_SCHED_NORMAL (a
     /// normal one's lives in its process_main frame).
     pub(crate) fn dirty() -> Self {
-        #[cfg(target_arch = "x86_64")]
-        let registers = super::registers::RegisterBlock::permanent();
-        #[cfg(not(target_arch = "x86_64"))]
-        let registers = super::registers::RegisterBlock::default();
-        Self::with_registers(registers)
+        Self::with_registers(super::registers::RegisterBlock::permanent())
     }
 
     fn with_registers(registers: super::registers::RegisterBlock) -> Self {
-        // The arm trace-return stub address is a per-scheduler constant (process_main sets it
-        // once).
-        #[cfg(target_arch = "aarch64")]
-        registers.with(crate::beamasm_integration::set_trace_return_hook);
         Self {
             registers,
             registers_addr: std::cell::Cell::new(0),
@@ -135,92 +120,12 @@ pub(crate) fn erts_dirty_sched_x_reg_array<R>(f: impl FnOnce(&mut [Term]) -> R) 
     .expect("a dirty call runs on a dirty scheduler")
 }
 
-/// How the entry loop goes on after a native call's exit was dispatched.
-pub(super) enum Flow {
-    /// Take the next iteration of the entry loop.
-    Continue,
-    /// Leave the entry loop with this result.
-    Break(Result<RunState, VmError>),
-}
-
-/// Emit the trace event a return through a trace frame left for the scheduler.
-pub(crate) fn trace_native_return_event(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    event: crate::trace::NativeReturnEvent,
-) -> Result<(), VmError> {
-    match event {
-        crate::trace::NativeReturnEvent::Return {
-            function_pc,
-            tracer,
-            session,
-            value,
-        } => crate::trace::native_return_event(
-            &mut Vm {},
-            process,
-            ctx,
-            function_pc,
-            tracer,
-            session,
-            value,
-            false,
-        ),
-        crate::trace::NativeReturnEvent::ReturnTo { session, target } => {
-            crate::trace::native_return_to_event(&mut Vm {}, process, ctx, session, target)
-        }
-    }
-}
-
-/// The outcome of a slice whose native code went to `context_switch*` / `do_schedule`, as
-/// `schedule_out_process` reads it from `p->state`: a receive's wait cleared
-/// ERTS_PSFLG_ACTIVE (beam_jit_wait_locked); dirty work set ERTS_PSFLG_DIRTY_*_PROC
-/// (static_schedule_dirty_nif / enif_schedule_nif); anything else is a context switch.
-// Port of erts/emulator/beam/erl_process.c:6695-6840 (schedule_out_process: `state & (ACTIVE
-// | DIRTY_*)`), OTP-29.1.1.
-pub(super) fn do_schedule_outcome(ctx: &RunCtx<'_, crate::Process>) -> Result<RunState, VmError> {
-    let state = ctx.proc_state().load(std::sync::atomic::Ordering::Acquire);
-    if state & arinsal_sched::psflg::ACTIVE == 0 {
-        return Ok(RunState::Wait);
-    }
-    if !ctx.scheduler_type().is_dirty()
-        && let Some(kind) = super::executor_run::dirty_proc_kind(ctx.proc_state())
-    {
-        return Err(VmError::Dirty(kind));
-    }
-    Ok(RunState::Yield)
-}
-
 /// Exact live X register count of a switched-out process, erts `c_p->arity`. Every
 /// producer of a saved register file stores it in `header.arity`: the native yield
 /// sites and trap continuations directly, an interpreted switch-out through the
 /// executor epilogue, a spawn or hibernate when it fills the file.
 pub(crate) fn switched_out_live(process: &Process) -> usize {
     process.saved_arity()
-}
-
-pub(super) fn resume_after_native_return(process: &mut Process) -> bool {
-    // Only an arm64 bridge CP repeats the loop.
-    #[cfg_attr(not(target_arch = "aarch64"), allow(clippy::never_loop))]
-    loop {
-        let Some(word) = process.heap.stack_get(0) else {
-            return false;
-        };
-        // SAFETY: A live stack slot contains a tagged term or a raw native CP.
-        let raw = unsafe { word.raw_bits() } as usize;
-        #[cfg(target_arch = "aarch64")]
-        if raw == arinsal_beamasm::rt::arinsal_enter_native_return as *const () as usize {
-            process.heap.release_stack(1);
-            continue;
-        }
-        if crate::native_bridge::is_native_continuation(raw) {
-            process.heap.release_stack(1);
-            process.native_continuation_resume = true;
-            process.set_native_resume_arity(1);
-            process.set_native_pc(Some(raw));
-            return true;
-        }
-        return false;
-    }
 }
 
 // g_proc_sched. `erlang:apply/3` is the continuation erts installs after
@@ -237,17 +142,8 @@ impl Process {
     /// resuming at its code address with three live registers.
     // Port of erts/emulator/beam/erl_process.c:12616 (erl_create_process), OTP-29.1.1.
     pub(crate) fn set_run_process_entry(&mut self) -> Result<(), VmError> {
-        #[cfg(target_arch = "aarch64")]
-        {
-            self.set_native_pc(Some(crate::beam_jit_main::beam_run_process()));
-            self.native_continuation_resume = true;
-            self.set_native_resume_arity(3);
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            self.heap.abi.i = crate::beam_jit_main::beam_run_process() as *const _;
-            self.heap.abi.arity = 3;
-        }
+        self.heap.abi.i = crate::beam_jit_main::beam_run_process() as *const _;
+        self.heap.abi.arity = 3;
         Ok(())
     }
 
@@ -281,25 +177,21 @@ impl Process {
     /// The stack of a new process: `p->stop[0] = make_cp(beam_normal_exit)`, the return
     /// address of its first function (ERTS_FRAME_LAYOUT_RA).
     // Port of erts/emulator/beam/erl_process.c:12598-12620 (erl_create_process), OTP-29.1.1.
-    // arm's Rust process_main still gives the first call the exit bridge as LR instead.
     pub(crate) fn erl_create_process_stack(&mut self) -> Result<(), VmError> {
-        #[cfg(target_arch = "x86_64")]
-        {
-            debug_assert_eq!(
-                self.heap.stack_words(),
+        debug_assert_eq!(
+            self.heap.stack_words(),
+            0,
+            "a new process has an empty stack"
+        );
+        if !self.heap.reserve_stack(1)
+            || !self.heap.stack_set(
                 0,
-                "a new process has an empty stack"
-            );
-            if !self.heap.reserve_stack(1)
-                || !self.heap.stack_set(
-                    0,
-                    crate::proc_create::native_continuation_term(
-                        crate::beam_jit_main::beam_normal_exit(),
-                    ),
-                )
-            {
-                return Err(VmError::Unsupported("new process stack".into()));
-            }
+                crate::proc_create::native_continuation_term(
+                    crate::beam_jit_main::beam_normal_exit(),
+                ),
+            )
+        {
+            return Err(VmError::Unsupported("new process stack".into()));
         }
         Ok(())
     }

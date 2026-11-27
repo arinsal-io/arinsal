@@ -66,30 +66,6 @@ pub(crate) fn erts_init_proc_lock(cpus: Option<usize>, no_schedulers: usize) {
     AUX_THR_PROC_LOCK_SPIN_COUNT.store(aux, Ordering::Relaxed);
 }
 
-/// The process lock waiter fields of `erts_tse_t` (`uflgs`, `uaflgs`, `next`, `prev`): a
-/// thread waits for at most one process's locks at a time, so its thread event is its waiter.
-/// Every field but `uaflgs` is written under the pix lock of the process waited on.
-#[derive(Debug)]
-pub(crate) struct ErtsProcLockWaiter {
-    /// `uflgs`: the locks this thread still waits for.
-    uflgs: AtomicU32,
-    /// `uaflgs`: 1 while the thread waits; the transferring thread clears it.
-    uaflgs: AtomicU32,
-    next: AtomicPtr<ThreadEvent>,
-    prev: AtomicPtr<ThreadEvent>,
-}
-
-impl ErtsProcLockWaiter {
-    pub(crate) const fn new() -> Self {
-        Self {
-            uflgs: AtomicU32::new(0),
-            uaflgs: AtomicU32::new(0),
-            next: AtomicPtr::new(std::ptr::null_mut()),
-            prev: AtomicPtr::new(std::ptr::null_mut()),
-        }
-    }
-}
-
 /// `erts_proc_lock_t`: the lock bits and waiter bits of every process lock in one word, and
 /// the circular waiter queue of each lock (`queue[lock_ix]` is the first waiter,
 /// `queue[lock_ix]->prev` the last).

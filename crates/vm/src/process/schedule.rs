@@ -1,4 +1,3 @@
-use super::executor_run::process_main;
 use super::*;
 
 impl Task for Process {
@@ -123,10 +122,9 @@ impl Task for Process {
                 process.add_reds(u64::from(actual_reds));
             }
             // Port of erts/emulator/beam/erl_process.c:10440-10470 (erts_schedule: `return p` to
-            // process_main) and jit/x86/process_main.cpp:265-312 (`jmp c_p->i`), OTP-29.1.1: on
-            // x86 the generated process_main jumps to `c_p->i` next, so the resume is set up
-            // here; on a dirty scheduler, and on arm, `Task::run` runs the slice.
-            #[cfg(target_arch = "x86_64")]
+            // process_main) and jit/x86/process_main.cpp:265-312 (`jmp c_p->i`), OTP-29.1.1:
+            // the generated process_main jumps to `c_p->i` next, so the resume is set up here;
+            // on a dirty scheduler `Task::run` runs the job.
             if !dirty {
                 if !process.schedule_in_admit(ctx) {
                     return false;
@@ -161,8 +159,7 @@ impl Task for Process {
     }
 
     // Port of erts/emulator/beam/erl_process.c (sched_thread_func: `process_main(esdp)`) and
-    // jit/x86/process_main.cpp (emit_process_main), OTP-29.1.1.
-    #[cfg(target_arch = "x86_64")]
+    // jit/x86/process_main.cpp and jit/arm/process_main.cpp (emit_process_main), OTP-29.1.1.
     fn process_main(esdp: &ErtsSchedulerData) -> ! {
         arinsal_sched::erts_sched_registers(esdp)
             .registers
@@ -196,21 +193,17 @@ impl Task for Process {
         crate::natives::misc::profile_runnable_procs()
     }
 
-    // Port of erts/emulator/beam/erl_process.h (`p->current`, `p->i`), OTP-29.1.1. On aarch64
-    // `p->i` is the word the Rust process_main enters next ([`Process::native_pc`]).
+    // Port of erts/emulator/beam/erl_process.h (`p->current`, `p->i`), OTP-29.1.1.
     const CURRENT_OFFSET: Option<usize> = Some(
         std::mem::offset_of!(Process, heap)
             + std::mem::offset_of!(arinsal_term::ProcessHeap, abi)
             + std::mem::offset_of!(arinsal_term::NativeAbi, current),
     );
-    #[cfg(target_arch = "x86_64")]
     const CODE_I_OFFSET: Option<usize> = Some(
         std::mem::offset_of!(Process, heap)
             + std::mem::offset_of!(arinsal_term::ProcessHeap, abi)
             + std::mem::offset_of!(arinsal_term::NativeAbi, i),
     );
-    #[cfg(target_arch = "aarch64")]
-    const CODE_I_OFFSET: Option<usize> = Some(Process::NATIVE_PC_OFFSET);
 
     fn profile_runnable_proc(
         id: Pid,
@@ -567,9 +560,7 @@ impl Process {
         if !self.run_task_begin(ctx) {
             return;
         }
-        let esdp = ctx.esdp();
-        let data = arinsal_sched::erts_sched_registers(esdp);
-        let result = data.registers.with(|reg| process_main(self, ctx, reg));
+        let result = super::executor_run::erts_dirty_process_main(self, ctx);
         self.slice_out(ctx, result)
     }
 
@@ -602,22 +593,13 @@ impl Process {
         true
     }
 
-    /// The process ends with `reason`: `erts_do_exit_process` runs on this scheduler's VM view.
-    fn exit_with(&mut self, ctx: &mut RunCtx<'_, crate::Process>, reason: Term) {
-        self.erts_do_exit_process(&mut Vm {}, ctx, reason);
-    }
-
     /// The end of the slice process_main ran, as the outcome erts_schedule's schedule-out
     /// reads from `p->state`: a BIF trap's backtrace PC, the deferred system tasks of a slice
     /// that yields or waits, a debug wait, then the terminated / dirty-exited / normal ends.
     // Port of erts/emulator/beam/jit/x86/process_main.cpp (context_switch / do_schedule leave
     // the slice's outcome in `p->state` for erts_schedule) and beam_jit_common.cpp
     // (beam_jit_handle_error -> terminate_proc, `jmp do_schedule`), OTP-29.1.1.
-    fn slice_out(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        result: Result<RunState, VmError>,
-    ) {
+    fn slice_out(&mut self, ctx: &mut RunCtx<'_, crate::Process>, result: Result<(), VmError>) {
         if self.has_exit_cont()
             || ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::FREE != 0
         {
@@ -638,52 +620,14 @@ impl Process {
         self.finish_run(ctx, result)
     }
 
-    fn finish_run(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        result: Result<RunState, VmError>,
-    ) {
+    fn finish_run(&mut self, ctx: &mut RunCtx<'_, crate::Process>, result: Result<(), VmError>) {
         match result {
             // Port of erts/emulator/beam/erl_process.c:6695-6840 (schedule_out_process),
             // OTP-29.1.1: a process with ERTS_PSFLG_DIRTY_ACTIVE_SYS is enqueued on the dirty
             // CPU run queue.
             // The schedule-out sets the ACTIVE bit others read (remote_status) instead of
             // publishing a status under the runtime lock.
-            Ok(RunState::Yield) => {}
-            // The wait site cleared ERTS_PSFLG_ACTIVE under the msgq lock
-            // (beam_jit_wait_locked, erts_hibernate).
-            Ok(RunState::Wait) => {}
-            Ok(RunState::Done(term)) => {
-                if trace_boot_enabled() {
-                    eprintln!(
-                        "arinsal boot: process {:?} done pc={:?} value={term:?} {:?}",
-                        ctx.pid(),
-                        self.native_pc(),
-                        arinsal_term::to_owned(term).ok()
-                    );
-                }
-                #[cfg(feature = "pf-mem-counters")]
-                {
-                    eprintln!(
-                        "PF_MEM entry_done markers={} monitors={} spawn_constructs={} spawn_construct_ns={} spawn_fun_load_ns={} spawn_fun_setup_ns={} spawn_fun_sched_ns={}",
-                        self.receive_marker_block
-                            .as_ref()
-                            .map_or(0, |markers| markers.len()),
-                        self.monitors.iter().count(),
-                        crate::PF_SPAWN_CONSTRUCTS.load(Ordering::Relaxed),
-                        crate::PF_SPAWN_CONSTRUCT_NS.load(Ordering::Relaxed),
-                        crate::signals::PF_SPAWN_FUN_LOAD_NS.load(Ordering::Relaxed),
-                        crate::signals::PF_SPAWN_FUN_SETUP_NS.load(Ordering::Relaxed),
-                        crate::signals::PF_SPAWN_FUN_SCHED_NS.load(Ordering::Relaxed)
-                    );
-                }
-                crate::signals::process_exiting(self, ctx);
-                self.exit_with(
-                    ctx,
-                    // erts passes `am_normal` (beam_common.c, `erts_do_exit_process(c_p, am_normal)`).
-                    Term::atom(arinsal_term::atoms::NORMAL),
-                )
-            }
+            Ok(()) => {}
             // The BIF or NIF call that asked for a dirty scheduler set ERTS_PSFLG_DIRTY_CPU_PROC /
             // ERTS_PSFLG_DIRTY_IO_PROC in `p->state` (bif.c erts_schedule_bif, erl_nif.c
             // schedule_dirty_nif); `VmError::Dirty` only carries what was read from there.

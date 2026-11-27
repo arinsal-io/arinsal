@@ -184,7 +184,7 @@ pub(crate) fn set_system_tracer(process: &mut Process, value: Term) -> Result<Te
     };
     if value != Term::atom(arinsal_term::atoms::FALSE)
         && Pid::from_term(value).is_none()
-        && value.as_port().is_none()
+        && !value.is_port()
         && !module_state
     {
         return Err(badarg());
@@ -652,7 +652,7 @@ fn emit(
         {
             let _ = scheduler.send(sender, target_pid, message);
         }
-    } else if target_term.as_port().is_some() {
+    } else if target_term.is_port() {
         let _ = crate::port::trace_command(process, target_term, event);
     } else if let OwnedTerm::Tuple(parts) = &*target
         && parts.len() == 2
@@ -663,8 +663,9 @@ fn emit(
             return;
         };
         let tag = Term::atom(arinsal_term::atoms::SEQ_TRACE);
+        // erl_trace.c (seq_trace_output_generic): both callbacks run with no process.
         let action = crate::natives::nif::invoke_tracer(
-            process,
+            None,
             module,
             "enabled",
             None,
@@ -697,7 +698,7 @@ fn emit(
             return;
         };
         let _ = crate::natives::nif::invoke_tracer(
-            process,
+            None,
             module,
             "trace",
             None,

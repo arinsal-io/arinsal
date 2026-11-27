@@ -189,8 +189,7 @@ fn fun_roots_and_export_literals_match_erts_through_purge_and_reload() {
         other => panic!("build local fun literal: {other:?}"),
     };
 
-    let files = std::env::temp_dir().join(format!("purge_roots_{}", std::process::id()));
-    std::fs::create_dir_all(&files).unwrap();
+    let files = arinsal_difftest::ScratchDir::new("purge_roots");
     let v1_path = files.join("purge_roots_target_v1.beam");
     let v2_path = files.join("purge_roots_target_v2.beam");
     std::fs::write(&v1_path, target_v1).unwrap();

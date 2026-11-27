@@ -729,7 +729,8 @@ const SFLG_CLOSING: u32 = 128;
 /// The driver side of one port (`Port` fields used by drivers in erts).
 pub struct DriverPort {
     driver: Arc<Driver>,
-    id: u64,
+    /// `prt->common.id`.
+    id: arinsal_term::Term,
     host: Box<dyn PortHost>,
     drv_data: AtomicUsize,
     control_flags: AtomicI32,
@@ -951,8 +952,8 @@ pub(crate) fn port_of(handle: DrvPortPtr) -> Option<PortRef> {
     port.is_valid().then_some(port)
 }
 
-/// Live port by VM port number (`erts_port_lookup_raw`).
-pub(crate) fn port_by_id(id: u64) -> Option<PortRef> {
+/// Live port by its id (`erts_port_lookup_raw`).
+pub(crate) fn port_by_id(id: arinsal_term::Term) -> Option<PortRef> {
     registry()
         .lock()
         .entries
@@ -973,7 +974,12 @@ impl Drop for DriverPort {
 impl DriverPort {
     /// The driver state of a port of `driver` with VM port id `id`, to be embedded in the
     /// record `me` points to; [`DriverPort::start`] runs the driver.
-    pub fn new(driver: Arc<Driver>, id: u64, host: Box<dyn PortHost>, me: WeakPortRef) -> Self {
+    pub fn new(
+        driver: Arc<Driver>,
+        id: arinsal_term::Term,
+        host: Box<dyn PortHost>,
+        me: WeakPortRef,
+    ) -> Self {
         let lock = driver.lock.is_none().then(Box::<ReentrantLock>::default);
         let slot = registry().lock().insert(me.clone());
         DriverPort {
@@ -1021,9 +1027,16 @@ impl DriverPort {
         self.name.lock().as_deref().unwrap_or_default().to_owned()
     }
 
-    /// VM port id.
-    pub fn id(&self) -> u64 {
+    /// `prt->common.id`.
+    pub fn id(&self) -> arinsal_term::Term {
         self.id
+    }
+
+    /// `internal_port_number(prt->common.id)`, as `#Port<0.N>` prints it.
+    // Port of erts/emulator/beam/erl_node_container_utils.h:205 (internal_port_number),
+    // OTP-29.1.1.
+    pub fn number(&self) -> u64 {
+        arinsal_term::ptab::port_table_layout().pixdata2data(self.id.tagged_word() >> 4)
     }
 
     /// The port's driver.

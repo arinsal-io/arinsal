@@ -18,6 +18,8 @@ pub(crate) mod dump;
 pub mod float;
 pub mod fun;
 pub mod guard;
+pub mod instr_common;
+pub mod instr_trace;
 pub mod map;
 pub mod misc;
 pub mod module;
@@ -33,21 +35,30 @@ pub mod select;
 pub use beam_asm::*;
 pub use dump::{DumpError, write_global_note};
 
-use crate::{ExitReason, ProcessHeader, SchedulerRegisters};
+#[cfg(any(test, feature = "test-runtime-stubs"))]
+#[allow(unsafe_code)]
+pub mod test_sched;
 
-pub use rt::{enter_native_raw, set_process_main_labels};
-
-/// Enters finalized generated code through the reviewed native ABI bridge.
+/// Runs finalized generated code at `entry` for a byte test, through the test scheduler's
+/// generated `process_main` (see [`test_sched`]).
+#[cfg(any(test, feature = "test-runtime-stubs"))]
 pub fn enter_native(
-    header: &mut ProcessHeader,
-    regs: &mut SchedulerRegisters,
+    header: &mut crate::ProcessHeader,
+    regs: &mut crate::SchedulerRegisters,
     entry: &NativeEntry<'_>,
-) -> ExitReason {
-    rt::enter_native(header, regs, entry)
+) -> crate::ExitReason {
+    test_sched::enter(header, regs, entry.address())
 }
 
 /// A native function whose executable mapping is kept alive by this borrow.
 pub struct NativeEntry<'a> {
     pub(crate) memory: &'a arinsal_a64::exec::CodeMemory,
     pub(crate) offset: usize,
+}
+
+impl NativeEntry<'_> {
+    /// The executable address of the function, alive as long as this borrow.
+    pub fn address(&self) -> usize {
+        self.memory.ptr_at(self.offset) as usize
+    }
 }

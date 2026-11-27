@@ -197,10 +197,10 @@ export! {
         c_int::from(port.consume_timeslice(percent))
     }
 
-    /// Port of erl_async.c:518 (driver_async_port_key): the port number spreads ports
-    /// over the async queues.
+    /// Port of erl_async.c:518 (driver_async_port_key): `internal_port_data` of the id
+    /// spreads ports over the async queues.
     fn driver_async_port_key(port: *mut c_void) -> c_uint {
-        port_of(port).map_or(0, |port| port.id as c_uint)
+        port_of(port).map_or(0, |port| port.number() as c_uint)
     }
 
     /// Port of erl_async.c:541 (driver_async).

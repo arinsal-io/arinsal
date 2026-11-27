@@ -21,6 +21,7 @@ fn run(
     tuple_arity: Option<u64>,
 ) -> u64 {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     emit(&mut asm).unwrap();
     for (index, label) in TARGETS.iter().copied().enumerate() {
@@ -283,6 +284,7 @@ fn native_i_jump_on_val_large_otp_table() {
         .map(ArgVal::Label)
         .collect::<Vec<_>>();
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_i_jump_on_val_zero(ArgVal::X(0), ArgVal::Label(999_999), count, &table)
         .unwrap();

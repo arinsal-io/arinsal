@@ -312,8 +312,7 @@ fn code_server_ops_async_check_and_onload_match_erts() {
         call_ok("onload", &[OwnedTerm::Binary(onload.clone())]),
     ]);
 
-    let temp = std::env::temp_dir().join(format!("arinsal_code_fix_{}", std::process::id()));
-    std::fs::create_dir_all(&temp).unwrap();
+    let temp = arinsal_difftest::ScratchDir::new("arinsal_code_fix");
     let output = temp.join("actual.etf");
     std::fs::write(temp.join("code_fix_probe.beam"), &probe).unwrap();
     std::fs::write(temp.join("code_fix_reclaim.beam"), &reclaim).unwrap();

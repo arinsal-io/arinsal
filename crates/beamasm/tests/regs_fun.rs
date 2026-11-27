@@ -78,6 +78,7 @@ fn run_with_literals(
 ) -> (Seen, [u64; 6], ProcessHeader) {
     *SEEN.lock().unwrap() = None;
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     for &(index, word) in literals {
         asm.set_beam_literal(index, word);
     }

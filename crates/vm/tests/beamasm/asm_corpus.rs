@@ -94,15 +94,6 @@ impl ModuleEnv for CorpusEnv {
         global_assembler().yield_entries()
     }
 
-    fn raise_fragments(&self) -> (usize, usize, usize) {
-        let fragments = global_assembler();
-        (
-            fragments.raise_shared(),
-            fragments.raise_exception_shared(),
-            fragments.func_info_shared(),
-        )
-    }
-
     fn map_error_fragments(&self) -> Option<(usize, usize, usize)> {
         let fragments = global_assembler();
         Some((
@@ -197,10 +188,6 @@ impl ModuleEnv for CorpusEnv {
         usize::MAX - 7
     }
 
-    fn raise_class_helper(&self) -> usize {
-        1
-    }
-
     fn raw_raise_helper(&self) -> usize {
         raw_raise_for_compile as *const () as usize
     }
@@ -262,9 +249,6 @@ impl ModuleEnv for CorpusEnv {
             .map_err(|error| format!("binary literal: {error:?}"))
     }
 
-    fn exception_resolver(&self) -> arinsal_beamasm::catch::ExceptionResolver {
-        exception
-    }
     fn fun_resolver(&self) -> arinsal_beamasm::fun::FunResolver {
         fun
     }

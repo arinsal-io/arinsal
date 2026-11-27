@@ -39,6 +39,7 @@ fn execute(
 #[cfg(target_arch = "aarch64")]
 fn module_with_export(export: &'static ExportEntry, value: u64, tail_kind: u8) -> FinalizedModule {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     if tail_kind != 0 {

@@ -18,8 +18,6 @@ mod jit_update_record;
 mod jit_xmem;
 mod native_abi;
 mod native_coverage_differential;
-#[cfg(target_arch = "aarch64")]
-mod native_hooks;
 mod native_regress;
 mod native_sig_fetch;
 mod records_jit;

@@ -157,6 +157,7 @@ fn module_with_literals(
     emit: impl FnOnce(&mut BeamModuleAssembler) -> Result<(), ModuleError>,
 ) -> arinsal_beamasm::module::FinalizedModule {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     for &(index, word) in literals {
         asm.set_beam_literal(index, word);
     }
@@ -1232,6 +1233,7 @@ fn generic_literal_takes_the_eq_call() {
 fn exact_comparison_runtime_call_keeps_x4_and_x5() {
     let fixture = terms();
     let mut clobber = BeamModuleAssembler::new();
+    clobber.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     clobber
         .emit_raw(|e| {
             e.mov_const(Gpr::x(15), 0xdead_0015)?;

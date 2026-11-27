@@ -310,16 +310,9 @@ pub(crate) extern "C" fn decode_packet_3(c_p: *mut ProcessHeader, reg: *mut u64,
     let mut heap = ProcessHeapHandle(&mut process.heap);
     match decode_packet_on(&mut heap, ty, data, opts) {
         Ok(value) => crate::native_hooks::raw(value),
-        Err(DecodePacketError::Badopt) => bif_ret(
-            c_p,
-            i,
-            Err(badarg_ext(
-                atoms::ERLANG,
-                "decode_packet",
-                3,
-                Term::atom(atoms::BADOPT),
-            )),
-        ),
+        Err(DecodePacketError::Badopt) => {
+            bif_ret(c_p, i, Err(badarg_ext(Term::atom(atoms::BADOPT))))
+        }
         Err(DecodePacketError::Badarg) => bif_badarg(c_p),
     }
 }

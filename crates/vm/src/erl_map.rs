@@ -3,7 +3,6 @@
 //! Port of erts/emulator/beam/erl_map.c, OTP-29.1.1.
 
 use arinsal_beamasm::ProcessHeader;
-use arinsal_maps::MapError;
 use arinsal_term::Term;
 
 fn term(raw: u64) -> Term {
@@ -34,21 +33,14 @@ pub extern "C" fn erts_maps_update(
     map: u64,
     result: *mut u64,
 ) -> i32 {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return 0;
-    };
+    let process = crate::raw::beam_common_ffi::process_mut(c_p);
     // HAlloc: the young heap, else a heap fragment; erts_maps_update never fails to allocate.
     let mut heap = crate::ProcessHeapHandle(&mut process.heap);
-    match arinsal_maps::update(term(map), term(key), term(value), &mut heap) {
-        Ok(updated) => {
-            crate::raw::beam_common_ffi::write_word(result, raw(updated));
-            1
-        }
-        Err(MapError::Badkey(_)) => 0,
-        Err(error) => {
-            crate::beam_common::set_map_error(process, error);
-            0
-        }
+    if let Ok(updated) = arinsal_maps::update(term(map), term(key), term(value), &mut heap) {
+        crate::raw::beam_common_ffi::write_word(result, raw(updated));
+        1
+    } else {
+        0
     }
 }
 
