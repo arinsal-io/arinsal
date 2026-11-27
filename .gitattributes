@@ -1,0 +1,5 @@
+# Vendored sources: OTP test suites, bundled C libraries erts also ships.
+tests/otp/** linguist-vendored
+crates/re/pcre2/** linguist-vendored
+crates/zlib-sys/** linguist-vendored
+crates/erts_etc/c/** linguist-vendored
