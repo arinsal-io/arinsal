@@ -10,7 +10,7 @@ fn port_lifecycle_matches_otp() {
 -module(port_life).
 -export([connect/0, linked/0, monitored/0, demonitor/0, info/0, exit_port/0,
          bad_connect/0, bad_close/0, bang_connect/0, owner_exit/0, detached_child_survives/0,
-         bad_port_connect/0, bad_port_info/0]).
+         bad_port_connect/0, bad_port_info/0, id_index/0]).
 connect() ->
     P = open_port({spawn, "cat"}, []),
     true = port_connect(P, self()),
@@ -131,6 +131,16 @@ bad_port_connect() ->
     try port_connect(self(), self()) catch error:badarg -> badarg end.
 bad_port_info() ->
     try erlang:port_info(self()) catch error:badarg -> badarg end.
+%% `port_info(P, id)` is the table index of the port id (erl_bif_info.c), not the number that
+%% `#Port<0.N>` prints: consecutive ports are a cache line of indices apart.
+id_index() ->
+    Ps = [open_port({spawn, "cat"}, []) || _ <- lists:seq(1, 3)],
+    Ids = [element(2, erlang:port_info(P, id)) || P <- Ps],
+    Nums = [list_to_integer(lists:nth(2, string:tokens(erlang:port_to_list(P), ".>")))
+            || P <- Ps],
+    [true = port_close(P) || P <- Ps],
+    {[B - A || {A, B} <- lists:zip(lists:droplast(Ids), tl(Ids))],
+     [B - A || {A, B} <- lists:zip(lists:droplast(Nums), tl(Nums))]}.
 "#;
     let beam = reference.compile_named("port_life", source, &[]).unwrap();
     reference.load("port_life", &beam).unwrap();
@@ -146,6 +156,7 @@ bad_port_info() ->
         "bang_connect",
         "bad_port_connect",
         "bad_port_info",
+        "id_index",
         "detached_child_survives",
     ] {
         let expected = reference.call("port_life", function, &[]);

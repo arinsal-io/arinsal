@@ -10,6 +10,7 @@ use arinsal_beamasm::{
 #[test]
 fn disabled_line_breakpoint_skips_trap_and_is_patchable() {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_i_debug_line(7, 9).unwrap();
     // 0x1000 is never called: the branch skips the trampoline body.

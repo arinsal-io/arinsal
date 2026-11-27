@@ -168,7 +168,8 @@ fn pty_io_modes_geometry_and_selection() {
 #[test]
 fn descriptor_kinds() {
     let (_master, slave) = pty();
-    let path = std::env::temp_dir().join(format!("arinsal-tty-{}", std::process::id()));
+    let scratch = arinsal_difftest::ScratchDir::new("arinsal-tty");
+    let path = scratch.join("descriptor");
     let file = fs::File::create(&path).unwrap();
     let mut pipe = [-1; 2];
     // SAFETY: pipe initializes both descriptors on success.

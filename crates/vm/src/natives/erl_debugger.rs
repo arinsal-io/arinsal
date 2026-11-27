@@ -859,13 +859,12 @@ fn inspect_frames(process: &Process, max_size: usize) -> Vec<O> {
     let mut current_is_return = false;
     let mut slots = Vec::new();
     let mut stack_index = 0;
-    // The bottom frame's return address is the exit bridge (erts' `beam_normal_exit`) once the
-    // process runs; a process that has not run yet has an empty stack.
+    // The bottom frame's return address is `beam_normal_exit` (erl_create_process).
     let mut reached_exit = false;
     while let Some(word) = process.heap.stack_get(stack_index) {
         stack_index += 1;
         let raw = word.tagged_word() as usize;
-        let normal_exit = raw == crate::native_bridge::bridge_return_address();
+        let normal_exit = raw == crate::beam_jit_main::beam_normal_exit();
         reached_exit |= normal_exit;
         let breakpoint_cleanup = raw == crate::beam_jit_main::beam_i_line_breakpoint_cleanup();
         // A trace frame's return address is a CP like any other (erts `is_CP`), of no
@@ -923,7 +922,7 @@ fn renumber_frames(frames: &mut [O]) {
 /// Function info of a native pc; a return address is moved back into its call instruction.
 // Port of erts/emulator/beam/erl_debugger.c:660-716 (stack_frame_fun_info), OTP-29.1.1.
 fn function_info_native(address: usize, is_return_address: bool) -> O {
-    if address == crate::native_bridge::bridge_return_address() {
+    if address == crate::beam_jit_main::beam_normal_exit() {
         // Port of erts/emulator/beam/erl_process.c:14938-14953
         // (erts_internal_fun_description_from_pc), OTP-29.1.1.
         return O::Atom("<terminate process normally>".into());

@@ -1,9 +1,77 @@
 //! Raw heap layout operations ported from `erts/emulator/beam/erl_map.c`.
 
-use crate::{MAP_HEADER_FLATMAP, bits, boxed, key_cmp, term};
+use crate::{
+    FLATMAP_HEADER_WORDS, MAP, MAP_HEADER_FLATMAP, MapError, MapResult, bits, boxed,
+    hashmap_insert, key_cmp, term,
+};
 use arinsal_term::{HeapAlloc, Term, TermError, exact_eq, internal_hash};
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
+
+/// `Map#{Key := Value}` / `maps:update/3`. Reports `Badkey` when the key is absent.
+// Port of erts/emulator/beam/erl_map.c:2036-2103 (erts_maps_update), OTP-29.1.1.
+#[inline(always)]
+pub fn update<H: HeapAlloc + ?Sized>(
+    map: Term,
+    key: Term,
+    value: Term,
+    heap: &mut H,
+) -> MapResult<Term> {
+    match map.header() {
+        Some(header) if header & 0xff == MAP => {}
+        Some(header) if header & 63 == MAP => return hashmap_insert(map, key, value, true, heap),
+        _ => return Err(MapError::Badmap(map)),
+    }
+    // SAFETY: the header selects a live flatmap. HAlloc reserves the header and every value
+    // slot without collecting, so the source and destination stay live and disjoint.
+    unsafe {
+        let mp = map.raw_ptr();
+        let n = *mp.add(1) as usize;
+        if n == 0 {
+            return Err(MapError::Badkey(key));
+        }
+        let keys = *mp.add(2);
+        let ks = term(keys).raw_ptr().add(1);
+        let mut vs = mp.add(FLATMAP_HEADER_WORDS);
+        let need = FLATMAP_HEADER_WORDS + n;
+        let start = heap.alloc_halloc(need);
+        *start = MAP_HEADER_FLATMAP;
+        *start.add(1) = n as u64;
+        *start.add(2) = keys;
+        let mut hp = start.add(FLATMAP_HEADER_WORDS);
+
+        let mut i = 0;
+        if key.is_immed() {
+            while i < n && *ks.add(i) != bits(key) {
+                *hp = *vs;
+                hp = hp.add(1);
+                vs = vs.add(1);
+                i += 1;
+            }
+        } else {
+            while i < n && !exact_eq(term(*ks.add(i)), key) {
+                *hp = *vs;
+                hp = hp.add(1);
+                vs = vs.add(1);
+                i += 1;
+            }
+        }
+        if i == n {
+            heap.release_halloc_tail(start.add(need), start);
+            return Err(MapError::Badkey(key));
+        }
+        if *vs == bits(value) {
+            heap.release_halloc_tail(start.add(need), start);
+            return Ok(map);
+        }
+        *hp = bits(value);
+        i += 1;
+        if i < n {
+            std::ptr::copy_nonoverlapping(vs.add(1), hp.add(1), n - i);
+        }
+        Ok(boxed(start))
+    }
+}
 
 /// Returns the address of a value in a live flatmap or HAMT.
 // Port of erts/emulator/beam/erl_map.c:186-217 (erts_maps_get), OTP-29.1.1: only the HAMT arm

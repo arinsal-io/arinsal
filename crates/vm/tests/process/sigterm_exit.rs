@@ -9,12 +9,11 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn shim_dir() -> PathBuf {
+fn shim_dir() -> arinsal_difftest::ScratchDir {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let binary = root.join("target/release/arinsal");
     assert!(binary.is_file(), "build target/release/arinsal first");
-    let dir = std::env::temp_dir().join(format!("arinsal-sigterm-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = arinsal_difftest::ScratchDir::new("arinsal-sigterm");
     let link = dir.join("erl");
     let _ = std::fs::remove_file(&link);
     #[cfg(unix)]
@@ -36,10 +35,10 @@ impl Drop for KillOnDrop {
 /// `erl_signal_server` is registered: erts drops a SIGTERM notification before that, see
 /// sys.c signal_notify_requested), then sends SIGTERM as `timeout` would and reports the
 /// exit status `timeout --preserve-status -k 4` reports plus the time from SIGTERM to exit.
-fn run(shim: Option<&PathBuf>, expression: &str) -> (Option<i32>, f64) {
+fn run(shim: Option<&std::path::Path>, expression: &str) -> (Option<i32>, f64) {
     let mut path = Vec::new();
     if let Some(dir) = shim {
-        path.push(dir.clone());
+        path.push(dir.to_path_buf());
     }
     path.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
@@ -111,7 +110,7 @@ fn sigterm_matches_erts_when_the_vm_is_stalled() {
 
     for (name, expression) in cases {
         let (reference, reference_elapsed) = run(None, expression);
-        let (arinsal, arinsal_elapsed) = run(Some(&shim), expression);
+        let (arinsal, arinsal_elapsed) = run(Some(shim.path()), expression);
         eprintln!(
             "{name}: SIGTERM to exit: arinsal {arinsal_elapsed:.2}s, erts {reference_elapsed:.2}s"
         );

@@ -471,7 +471,6 @@ impl Process {
                 let pid = Pid::from_internal(half.other());
                 if reason.is_pointer() {
                     if let Ok(message) = down_message_on_sender(
-                        self,
                         reference,
                         half.reference_creator(),
                         half.info(),
@@ -540,7 +539,6 @@ impl Process {
             let pid = Pid::from_internal(half.other());
             if reason.is_pointer() {
                 if let Ok(message) = down_message_on_sender(
-                    self,
                     reference,
                     half.reference_creator(),
                     half.info(),
@@ -599,16 +597,7 @@ impl Process {
         }
         if node.view().kind() == crate::monitor_link::node_type::LINK_PORT {
             let runtime = self.runtime;
-            crate::port::owner_exit(
-                runtime,
-                ctx.pid(),
-                reason,
-                &[node
-                    .view()
-                    .other()
-                    .as_port()
-                    .expect("a port link holds an internal port")],
-            );
+            crate::port::owner_exit(runtime, ctx.pid(), reason, &[node.view().other()]);
             return;
         }
         let pid = Pid::from_internal(node.view().other());
@@ -838,10 +827,7 @@ impl Process {
                         arinsal_alloc::typed::FixAllocBox::new(state)
                             .expect("exit continuation allocation"),
                     ));
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        self.heap.abi.i = crate::beam_jit_main::beam_continue_exit() as *const _;
-                    }
+                    self.heap.abi.i = crate::beam_jit_main::beam_continue_exit() as *const _;
                     return;
                 }
             }
@@ -850,10 +836,7 @@ impl Process {
                     arinsal_alloc::typed::FixAllocBox::new(state)
                         .expect("exit continuation allocation"),
                 ));
-                #[cfg(target_arch = "x86_64")]
-                {
-                    self.heap.abi.i = crate::beam_jit_main::beam_continue_exit() as *const _;
-                }
+                self.heap.abi.i = crate::beam_jit_main::beam_continue_exit() as *const _;
                 return;
             }
             // Port of erts/emulator/beam/erl_process.c (erts_continue_exit_process: `reds =
@@ -870,10 +853,7 @@ impl Process {
                         .expect("exit continuation allocation"),
                 ));
                 // `p->i = (ErtsCodePtr) beam_continue_exit` (erl_process.c:14819).
-                #[cfg(target_arch = "x86_64")]
-                {
-                    self.heap.abi.i = crate::beam_jit_main::beam_continue_exit() as *const _;
-                }
+                self.heap.abi.i = crate::beam_jit_main::beam_continue_exit() as *const _;
                 return;
             }
             crate::trace::emit(
@@ -925,10 +905,7 @@ impl Process {
                         .expect("exit continuation allocation"),
                 ));
                 // `p->i = (ErtsCodePtr) beam_continue_exit` (erl_process.c:14819).
-                #[cfg(target_arch = "x86_64")]
-                {
-                    self.heap.abi.i = crate::beam_jit_main::beam_continue_exit() as *const _;
-                }
+                self.heap.abi.i = crate::beam_jit_main::beam_continue_exit() as *const _;
                 return;
             }
         }

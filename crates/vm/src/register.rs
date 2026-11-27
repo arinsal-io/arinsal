@@ -8,7 +8,7 @@
 
 use arinsal_sched::Pid;
 use arinsal_term::FrequentReadRwLock;
-use arinsal_term::{Atom, global_atoms};
+use arinsal_term::{Atom, Term, global_atoms};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -26,7 +26,7 @@ const FIB64: u64 = 11_400_714_819_323_198_485;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RegId {
     Proc(Pid),
-    Port(u64),
+    Port(Term),
 }
 
 struct Entry {
@@ -40,7 +40,7 @@ struct Entry {
 enum Kind {
     Vacant,
     Proc(Pid),
-    Port { id: u64, word: Arc<AtomicU32> },
+    Port { id: Term, word: Arc<AtomicU32> },
 }
 
 /// `struct hash process_reg` specialized to `RegProc`.
@@ -88,7 +88,7 @@ impl RegisterTable {
         }
     }
 
-    pub(crate) fn whereis_port(&self, name: Atom) -> Option<u64> {
+    pub(crate) fn whereis_port(&self, name: Atom) -> Option<Term> {
         match self.whereis(name) {
             Some(RegId::Port(id)) => Some(id),
             _ => None,
@@ -174,7 +174,7 @@ impl ProcessReg {
         self.insert(name, Kind::Proc(pid))
     }
 
-    pub(crate) fn insert_port(&mut self, name: Atom, id: u64, word: Arc<AtomicU32>) -> bool {
+    pub(crate) fn insert_port(&mut self, name: Atom, id: Term, word: Arc<AtomicU32>) -> bool {
         self.insert(name, Kind::Port { id, word })
     }
 

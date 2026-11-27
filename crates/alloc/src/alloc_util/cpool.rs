@@ -40,7 +40,7 @@ const MAX_FETCH_INSPECT: isize = 100;
 const MAX_BACKOFF: u32 = 1 << 8;
 
 /// `ERTS_THR_PRGR_INVALID`.
-const THR_PRGR_INVALID: usize = usize::MAX;
+pub(super) const THR_PRGR_INVALID: usize = usize::MAX;
 
 /// `crr->cpool.state`.
 const MBC_IS_HOME: usize = 0;
@@ -371,13 +371,13 @@ fn cpool_unlink(unlink: CpoolRef) {
 /// `erts_thr_progress_later(NULL)`.
 #[inline]
 fn thr_progress_later() -> usize {
-    (crate::sspa::progress_ops().later)() as usize
+    arinsal_thr_progress::later_value() as usize
 }
 
 /// `erts_thr_progress_has_reached`.
 #[inline]
 fn thr_progress_has_reached(value: usize) -> bool {
-    (crate::sspa::progress_ops().has_reached)(0, value as u64)
+    arinsal_thr_progress::has_reached_value(value as u64)
 }
 
 /// The carrier pool fields of the carrier header (`crr->cpool`, `crr->allctr`).
@@ -402,7 +402,7 @@ impl CarrierRef {
 
     /// `crr->cpool.thr_prgr`.
     #[inline(always)]
-    fn thr_prgr(self) -> usize {
+    pub(super) fn thr_prgr(self) -> usize {
         self.load(self.start() + CPOOL_BYTE + CPD_THR_PRGR)
     }
 
@@ -717,12 +717,7 @@ impl AllocUtil {
             HOMECOMING_MBC_BLK_HDR
         );
         let queues = self.dd_queues.as_deref().expect("carrier pool enabled");
-        if queues[orig].enqueue(
-            crr.homecoming_node(),
-            None,
-            cinit,
-            crate::sspa::progress_ops(),
-        ) {
+        if queues[orig].enqueue(crr.homecoming_node(), None, cinit) {
             crate::instances::notify_owner(orig);
         }
     }
@@ -933,7 +928,6 @@ impl AllocUtil {
             allocation.payload_address(),
             Some(info),
             used.instance.wrapping_sub(self.instance_index),
-            crate::sspa::progress_ops(),
         ) {
             crate::instances::notify_owner(used.instance);
         }
@@ -999,10 +993,14 @@ impl AllocUtil {
         if next == 0 {
             return;
         }
+        let current = arinsal_thr_progress::current_value();
         let mut i = 0;
         loop {
             let crr = Self::crr_unlinked(next);
-            if !thr_progress_has_reached(crr.thr_prgr()) {
+            if !arinsal_thr_progress::erts_thr_progress_has_reached_this(
+                current,
+                crr.thr_prgr() as u64,
+            ) {
                 break;
             }
             next = crr.next();
@@ -1019,10 +1017,12 @@ impl AllocUtil {
             let crr = Self::crr_unlinked(next);
             crr.set_prev(0);
             if let Some(status) = status {
-                if thr_progress_has_reached(crr.thr_prgr()) {
+                let target = crr.thr_prgr() as u64;
+                if arinsal_thr_progress::erts_thr_progress_has_reached_this(current, target) {
                     status.more_work = true;
                 } else {
                     status.need_thr_progress = true;
+                    status.store_earliest_thr_prgr(target);
                 }
             }
         }

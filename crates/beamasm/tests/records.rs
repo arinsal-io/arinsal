@@ -45,6 +45,7 @@ fn run_native_with_literals(
     setup: impl FnOnce(&mut [u64; 128], &mut ProcessHeader, &mut SchedulerRegisters),
 ) -> (ExitReason, ProcessHeader, [u64; 1024], [u64; 128]) {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     for &(index, word) in literals {
         asm.set_beam_literal(index, word);
     }

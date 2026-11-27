@@ -173,12 +173,7 @@ pub(crate) extern "C" fn set_signal_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
         && action != Term::atom(atoms::DEFAULT)
         && action != Term::atom(atoms::HANDLE)
     {
-        let error = super::bif::badarg_ext(
-            crate::atom_cache::put("os").as_atom().expect("os atom"),
-            "set_signal",
-            2,
-            Term::atom(atoms::BADOPT),
-        );
+        let error = super::bif::badarg_ext(Term::atom(atoms::BADOPT));
         return super::bif::bif_ret(c_p, i, Err(error));
     }
     match crate::sys_signals::set_signal(process, signal, action) {

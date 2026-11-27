@@ -34,8 +34,7 @@ fn run_children(function: &str, cycles: u32) {
     let beam = reference
         .compile_named("sock_race", SOURCE, &[])
         .unwrap_or_else(|error| panic!("compile sock_race: {error:?}"));
-    let dir = std::env::temp_dir().join(format!("sock_race_{}_{function}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = arinsal_difftest::ScratchDir::new(&format!("sock_race_{function}"));
     std::fs::write(dir.join("sock_race.beam"), beam).unwrap();
     let eval = format!("sock_race:{function}({cycles}), halt().");
     let mut children: Vec<Child> = (0..CHILDREN)

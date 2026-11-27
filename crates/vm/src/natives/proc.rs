@@ -1124,16 +1124,11 @@ fn process_info_aux(
             info_uint(factory, process, *reserve, value)
         }
         13 => Term::small(src.read(process).observed_stack_words() as i64).ok_or_else(badarg)?,
-        14 => Term::small(
-            (std::mem::size_of::<Process>()
-                + process.heap.total_heap_size_words() * 8
-                + src.read(process).inbox.memory_bytes()
-                + process
-                    .dictionary
-                    .as_ref()
-                    .map_or(0, |dictionary| dictionary.memory_bytes())) as i64,
-        )
-        .ok_or_else(badarg)?,
+        // Port of erts/emulator/beam/erl_bif_info.c:2060 (ERTS_PI_IX_MEMORY), OTP-29.1.1.
+        14 => {
+            let size = crate::erl_process_dump::erts_process_memory(src.read(process));
+            info_uint(factory, process, *reserve, size)
+        }
         17 => {
             // Port of erts/emulator/beam/beam_common.c:2394 (`erts_current_reductions`)
             // and erl_bif_info.c:2115, OTP-29.1.1: the caller itself adds `REDS_IN - FCALLS`
@@ -1516,7 +1511,7 @@ fn process_info_item_monitors(
             )),
             Some(crate::proc_create::OriginMonitor::Port {
                 port_id: Some(id), ..
-            }) => Term::port(*id).map(Object::Term),
+            }) => Some(Object::Term(*id)),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -2296,9 +2291,9 @@ fn backtrace_with(process: &Process) -> Vec<u8> {
         let raw = word.tagged_word() as usize;
         let native_return = arinsal_term::is_cp(raw as u64);
         // Port of erts/emulator/beam/erl_process.c:14938-14953
-        // (erts_internal_fun_description_from_pc), OTP-29.1.1: the exit bridge is the
-        // return address of a process's first call, erts' `beam_normal_exit`.
-        let normal_exit = raw == crate::native_bridge::bridge_return_address();
+        // (erts_internal_fun_description_from_pc), OTP-29.1.1: `beam_normal_exit` is the
+        // return address of a process's first call.
+        let normal_exit = raw == crate::beam_jit_main::beam_normal_exit();
         // A trace frame's return address is a CP of no function
         // (erts_internal_fun_description_from_pc).
         let trace_frame = crate::trace::TraceFrameKind::of(raw).is_some();
@@ -3457,12 +3452,11 @@ pub(crate) fn trace(
                 return Err(badarg());
             }
             tracer = crate::trace::Tracer::Pid(pid);
-        } else if target.as_port().is_some() {
-            let id = target.as_port().unwrap();
-            if !process.runtime.ports.contains(id) {
+        } else if target.is_port() {
+            if !process.runtime.ports.contains(target) {
                 return Err(badarg());
             }
-            tracer = crate::trace::Tracer::Port(id);
+            tracer = crate::trace::Tracer::Port(target);
         } else {
             return Err(badarg());
         }
@@ -3503,16 +3497,15 @@ pub(crate) fn trace(
             return Err(badarg());
         }
         1
-    } else if spec.as_port().is_some() {
-        let id = spec.as_port().unwrap();
-        let known = process.runtime.ports.contains(id);
+    } else if spec.is_port() {
+        let known = process.runtime.ports.contains(spec);
         if !known {
             return Err(badarg());
         }
-        if on && crate::trace::traced_port_by_other(process, session, id, &tracer) {
+        if on && crate::trace::traced_port_by_other(process, session, spec, &tracer) {
             return Err(badarg());
         }
-        crate::trace::configure_port(process, session, id, on, port_mask, tracer.clone());
+        crate::trace::configure_port(process, session, spec, on, port_mask, tracer.clone());
         1
     } else {
         match atom_name(spec).as_deref() {
@@ -3534,7 +3527,7 @@ pub(crate) fn trace(
                     );
                 }
                 if matches!(spec_name, "all" | "existing") {
-                    let mut ports: Vec<u64> = Vec::new();
+                    let mut ports: Vec<Term> = Vec::new();
                     ports.extend(process.runtime.ports.ids());
                     for port in &ports {
                         crate::trace::configure_port(
@@ -3579,7 +3572,7 @@ pub(crate) fn trace(
                 0
             }
             Some("ports" | "existing_ports") => {
-                let mut ports: Vec<u64> = Vec::new();
+                let mut ports: Vec<Term> = Vec::new();
                 ports.extend(process.runtime.ports.ids());
                 for port in &ports {
                     crate::trace::configure_port(
@@ -3630,11 +3623,11 @@ pub(crate) fn trace_session_create(
             return Err(badarg());
         }
         crate::trace::Tracer::Pid(pid)
-    } else if let Some(id) = tracer_term.as_port() {
-        if !process.runtime.ports.contains(id) {
+    } else if tracer_term.is_port() {
+        if !process.runtime.ports.contains(tracer_term) {
             return Err(badarg());
         }
-        crate::trace::Tracer::Port(id)
+        crate::trace::Tracer::Port(tracer_term)
     } else if let Some((module, state)) = tuple2(tracer_term) {
         module_tracer(module, state)?
     } else {
@@ -3717,7 +3710,7 @@ fn trace_tracer_term(process: &mut Process, tracer: crate::trace::Tracer) -> Res
     Ok(match tracer {
         crate::trace::Tracer::Default => Term::NIL,
         crate::trace::Tracer::Pid(pid) => pid.to_term().unwrap_or(Term::NIL),
-        crate::trace::Tracer::Port(id) => Term::port(id).unwrap_or(Term::NIL),
+        crate::trace::Tracer::Port(id) => id,
         crate::trace::Tracer::Module { module, state, .. } => {
             let module = Term::atom(global_atoms().intern(&module).map_err(|_| badarg())?);
             let state = arinsal_term::from_owned(
@@ -3883,12 +3876,12 @@ pub(crate) fn trace_session_info(
     if let Some(mfa) = trace_mfa(spec) {
         return trace_info_function(process, ctx, session, mfa, item);
     }
-    if let Some(port) = spec.as_port() {
-        if !crate::port::is_live(process, port) {
+    if spec.is_port() {
+        if !crate::port::is_live(process, spec) {
             return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
         }
         if session == 0 && atom_name(item).as_deref() == Some("session") {
-            let refs = crate::trace::port_session_refs(process, port)
+            let refs = crate::trace::port_session_refs(process, spec)
                 .into_iter()
                 .map(|(name, weak_id)| {
                     let name = Term::atom(global_atoms().intern(&name).expect("session name atom"));
@@ -3903,7 +3896,7 @@ pub(crate) fn trace_session_info(
             let refs = make_list(process, refs)?;
             return make_tuple(process, &[item, refs]);
         }
-        let flags = crate::trace::port_flags(process, session, port);
+        let flags = crate::trace::port_flags(process, session, spec);
         let value = match atom_name(item).as_deref() {
             Some("flags") => make_list(
                 process,
@@ -3911,7 +3904,7 @@ pub(crate) fn trace_session_info(
                     .filter(|(_, bit)| flags & bit != 0)
                     .map(|(name, _)| crate::atom_cache::put(name)),
             )?,
-            Some("tracer") => crate::trace::port_tracer(process, session, port)
+            Some("tracer") => crate::trace::port_tracer(process, session, spec)
                 .map(|tracer| trace_tracer_term(process, tracer))
                 .transpose()?
                 .unwrap_or(Term::NIL),
@@ -3945,9 +3938,7 @@ pub(crate) fn trace_session_info(
                         .to_term()
                         .unwrap_or_else(|| Term::atom(arinsal_term::atoms::UNDEFINED)),
                     crate::trace::Tracer::Default => Term::NIL,
-                    crate::trace::Tracer::Port(id) => {
-                        Term::port(id).unwrap_or_else(|| Term::atom(arinsal_term::atoms::UNDEFINED))
-                    }
+                    crate::trace::Tracer::Port(id) => id,
                     crate::trace::Tracer::Module { module, state, .. } => {
                         let module =
                             Term::atom(global_atoms().intern(&module).expect("tracer module atom"));
@@ -4033,12 +4024,12 @@ pub(crate) fn trace_info(
     if let Some(mfa) = trace_mfa(spec) {
         return trace_info_function(process, ctx, 0, mfa, item);
     }
-    if let Some(port) = spec.as_port() {
-        if !crate::port::is_live(process, port) {
+    if spec.is_port() {
+        if !crate::port::is_live(process, spec) {
             return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
         }
         if atom_name(item).as_deref() == Some("session") {
-            let refs = crate::trace::port_session_refs(process, port)
+            let refs = crate::trace::port_session_refs(process, spec)
                 .into_iter()
                 .map(|(name, weak_id)| {
                     let name = Term::atom(global_atoms().intern(&name).expect("session name atom"));
@@ -4053,7 +4044,7 @@ pub(crate) fn trace_info(
             let refs = make_list(process, refs)?;
             return make_tuple(process, &[item, refs]);
         }
-        let flags = crate::trace::port_flags(process, 0, port);
+        let flags = crate::trace::port_flags(process, 0, spec);
         let value = match atom_name(item).as_deref() {
             Some("flags") => make_list(
                 process,
@@ -4061,7 +4052,7 @@ pub(crate) fn trace_info(
                     .filter(|(_, bit)| flags & bit != 0)
                     .map(|(name, _)| crate::atom_cache::put(name)),
             )?,
-            Some("tracer") => crate::trace::port_tracer(process, 0, port)
+            Some("tracer") => crate::trace::port_tracer(process, 0, spec)
                 .map(|tracer| trace_tracer_term(process, tracer))
                 .transpose()?
                 .unwrap_or(Term::NIL),
@@ -4093,9 +4084,7 @@ pub(crate) fn trace_info(
                     .to_term()
                     .unwrap_or_else(|| Term::atom(arinsal_term::atoms::UNDEFINED)),
                 Some(crate::trace::Tracer::Default) => Term::NIL,
-                Some(crate::trace::Tracer::Port(id)) => {
-                    Term::port(id).unwrap_or_else(|| Term::atom(arinsal_term::atoms::UNDEFINED))
-                }
+                Some(crate::trace::Tracer::Port(id)) => id,
                 Some(crate::trace::Tracer::Module { module, state, .. }) => {
                     let module =
                         Term::atom(global_atoms().intern(&module).expect("tracer module atom"));
@@ -4127,8 +4116,8 @@ fn meta_tracer_from_term(flag: Term) -> Result<crate::trace::Tracer, VmError> {
     let from_state = |term: Term| {
         if let Some(pid) = Pid::from_term(term) {
             Ok(crate::trace::Tracer::Pid(pid))
-        } else if let Some(id) = term.as_port() {
-            Ok(crate::trace::Tracer::Port(id))
+        } else if term.is_port() {
+            Ok(crate::trace::Tracer::Port(term))
         } else {
             Err(badarg())
         }
@@ -5383,12 +5372,7 @@ pub(crate) fn process_dump(
         BIN_VHEAP_SIZE.saturating_sub(bin_vheap)
     );
     let _ = writeln!(text, "OldBinVHeap unused: {BIN_VHEAP_SIZE}");
-    let memory = std::mem::size_of::<Process>()
-        + process.heap.total_heap_size_words() * 8
-        + process
-            .dictionary
-            .as_ref()
-            .map_or(0, |dictionary| dictionary.memory_bytes());
+    let memory = crate::erl_process_dump::erts_process_memory(process);
     let _ = writeln!(text, "Memory: {memory}");
     let _ = writeln!(text, "Stack dump:");
     let _ = write!(

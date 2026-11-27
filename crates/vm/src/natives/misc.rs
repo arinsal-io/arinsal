@@ -157,7 +157,7 @@ pub(crate) fn profile_ports_enabled() -> bool {
     PROFILE_FLAGS.load(Ordering::Relaxed) & PROFILE_RUNNABLE_PORTS != 0
 }
 
-pub(crate) fn profile_port_event(port_id: u64, active: bool) {
+pub(crate) fn profile_port_event(port_id: Term, active: bool) {
     if PROFILE_FLAGS.load(Ordering::Relaxed) & PROFILE_RUNNABLE_PORTS == 0 {
         return;
     }
@@ -174,7 +174,7 @@ pub(crate) fn profile_port_event(port_id: u64, active: bool) {
         O::Atom("profile".into()),
         O::Port {
             node: "nonode@nohost".into(),
-            id: port_id,
+            id: crate::port::internal_port_data(port_id),
             creation: 0,
         },
         O::Atom(if active { "active" } else { "inactive" }.into()),

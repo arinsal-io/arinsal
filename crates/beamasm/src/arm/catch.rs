@@ -11,7 +11,6 @@ use crate::{
 
 const E: Gpr = Gpr::x(20);
 const C_P: Gpr = Gpr::x(21);
-const SCHEDULER_REGS: Gpr = Gpr::x(19);
 const XREGS: [Gpr; 6] = [
     Gpr::x(25),
     Gpr::x(26),
@@ -21,7 +20,6 @@ const XREGS: [Gpr; 6] = [
     Gpr::x(16),
 ];
 const TMP: Gpr = Gpr::x(9);
-const TMP2: Gpr = Gpr::x(10);
 const TMP3: Gpr = Gpr::x(11);
 
 // Port of erts/emulator/beam/error.h:111-170, OTP-29.1.1: `(index << EXC_OFFSET) | EXC_ERROR`.
@@ -31,11 +29,6 @@ pub const RAW_RAISE: u64 = crate::exc::EXF_HAS_EXT_INFO;
 const NIL: u64 = 0x3b;
 const TAG_IMMED2_CATCH: u64 = 0x1b;
 
-/// `ErtsCodePtr handle_error(Process *c_p, ErtsCodePtr pc, Eterm *reg, const ErtsCodeMFA
-/// *bif_mfa)` (beam_common.h): the handler to continue at, or null after it terminated the
-/// process.
-pub type ExceptionResolver =
-    extern "C" fn(*mut ProcessHeader, usize, *mut u64, *const arinsal_term::ErtsCodeMfa) -> usize;
 /// Runtime callback that materializes a raw stacktrace term.
 pub type BuildStacktraceHook = extern "C" fn(*mut ProcessHeader, u64) -> u64;
 
@@ -166,12 +159,8 @@ impl BeamModuleAssembler {
 
     /// Raises the `try_clause` error for a failed `try ... of` clause.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3012-3014, OTP-29.1.1
-    pub fn emit_try_case_end(
-        &mut self,
-        reason: ArgVal,
-        resolver: ExceptionResolver,
-    ) -> Result<(), ModuleError> {
-        self.emit_error(reason, EXC_TRY_CLAUSE, resolver)
+    pub fn emit_try_case_end(&mut self, reason: ArgVal) -> Result<(), ModuleError> {
+        self.emit_error(reason, EXC_TRY_CLAUSE)
     }
 
     /// Calls the runtime stacktrace builder and places its result in X0.
@@ -194,95 +183,29 @@ impl BeamModuleAssembler {
         Ok(())
     }
 
-    /// Raises class, value, and trace terms through the runtime exception resolver.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3020-3034 and beam_asm_global.cpp:300-329, OTP-29.1.1
-    pub fn emit_raise(
-        &mut self,
-        class: ArgVal,
-        value: ArgVal,
-        trace: ArgVal,
-        resolver: ExceptionResolver,
-    ) -> Result<(), ModuleError> {
-        let class = self.source_reg(class)?;
-        self.code.emit(|e| e.mov_reg(TMP3, class))?;
-        let value = self.source_reg(value)?;
-        self.code.emit(|e| e.mov_reg(TMP2, value))?;
-        let trace = self.source_reg(trace)?;
-        self.code.emit(|e| e.mov_reg(TMP, trace))?;
-        self.emit_exception_transfer(TMP3, TMP2, TMP, resolver)
-    }
-
-    /// Emits OTP's generated `i_raise` instruction form.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3020-3034, OTP-29.1.1
-    pub fn emit_i_raise(
-        &mut self,
-        trace: ArgVal,
-        value: ArgVal,
-        sanitize_freason: usize,
-        resolver: ExceptionResolver,
-    ) -> Result<(), ModuleError> {
-        if sanitize_freason == 0 {
-            return Err(ModuleError::InvalidOperand("freason sanitizer is missing"));
-        }
-        if self.raise_fragments.0 != 0 {
-            let raise_shared = self.raise_fragments.0;
-            // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3032-3044 (emit_raise),
-            // OTP-29.1.1: the value and the trace go to ARG1 and ARG2 and the shared fragment
-            // raises. The fragment never returns here.
-            let value = self.source_reg_into(value, Gpr::x(0))?;
-            self.code.emit(|e| e.mov_reg(Gpr::x(0), value))?;
-            let trace = self.source_reg_into(trace, Gpr::x(1))?;
-            self.code.emit(|e| e.mov_reg(Gpr::x(1), trace))?;
-            return self.fragment_call(raise_shared);
-        }
-        let value = self.source_reg(value)?;
-        self.code.emit(|e| e.mov_reg(TMP2, value))?;
-        let trace = self.source_reg(trace)?;
-        self.code.emit(|e| e.mov_reg(TMP, trace))?;
-        self.code.emit(|e| {
-            e.mov_reg(XREGS[2], TMP)?;
-            e.mov_reg(XREGS[1], TMP2)
-        })?;
-
-        // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3020-3044, OTP-29.1.1:
-        // `erts_sanitize_freason` writes `PRIMARY_EXCEPTION` to `c_p->freason`.
-        let update = crate::Update::NONE;
-        self.code
-            .emit(|e| e.str_uoff(XREGS[1], C_P, process::FVALUE as u32))?;
-        self.code
-            .emit(|e| e.str_uoff(XREGS[2], C_P, process::FTRACE as u32))?;
-        crate::emit_enter_runtime(&mut self.code, 2, update)?;
-        self.code.emit(|e| {
-            e.mov_reg(Gpr::x(0), C_P)?;
-            e.mov_reg(Gpr::x(1), XREGS[2])
-        })?;
-        self.fragment_call(sanitize_freason)?;
-        crate::emit_leave_runtime(&mut self.code, 2, update)?;
-        self.code.emit(|e| {
-            e.ldr_uoff(TMP3, C_P, process::FREASON as u32)?;
-            e.ldr_uoff(TMP2, C_P, process::FVALUE as u32)
-        })?;
-        self.emit_exception_transfer(TMP3, TMP2, XREGS[2], resolver)
+    /// `raise Trace Value`: the value and the stacktrace go to ARG1 and ARG2 and the shared
+    /// fragment raises; it never returns here.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3032-3044 (emit_raise), OTP-29.1.1.
+    pub fn emit_i_raise(&mut self, trace: ArgVal, value: ArgVal) -> Result<(), ModuleError> {
+        let value = self.source_reg_into(value, Gpr::x(0))?;
+        self.code.emit(|e| e.mov_reg(Gpr::x(0), value))?;
+        let trace = self.source_reg_into(trace, Gpr::x(1))?;
+        self.code.emit(|e| e.mov_reg(Gpr::x(1), trace))?;
+        self.fragment_call(self.yield_fragments.raise_shared)?;
+        // `line` instructions need the latest offset that may throw an exception.
+        self.last_error_offset = self.code.offset();
+        Ok(())
     }
 
     /// Re-raises the raw class, value, and trace in X0-X2.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3037-3044, OTP-29.1.1
-    // and erts/emulator/beam/beam_common.c:1148-1178 (raw_raise): an invalid class leaves
-    // `badarg` in X0 and execution continues.
-    pub fn emit_raw_raise(
-        &mut self,
-        raw_raise_helper: usize,
-        resolver: ExceptionResolver,
-    ) -> Result<(), ModuleError> {
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3057-3076 (emit_raw_raise)
+    // and erts/emulator/beam/beam_common.c:1148-1178 (raw_raise), OTP-29.1.1: an invalid
+    // class leaves `badarg` in X0 and execution continues.
+    pub fn emit_raw_raise(&mut self, raw_raise_helper: usize) -> Result<(), ModuleError> {
         if raw_raise_helper == 0 {
             return Err(ModuleError::InvalidOperand("raw raise helper is missing"));
         }
-        let instruction = self.code.new_label();
-        self.code.bind(instruction)?;
         let next = self.code.new_label();
-        // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3061-3076
-        // and beam_common.c:1148-1178 (`raw_raise`), OTP-29.1.1.
-        crate::emit_enter_runtime(&mut self.code, 3, crate::Update::NONE)?;
         self.code.emit(|e| {
             // `raw_raise(stacktrace, exc_class, value, c_p)`
             e.mov_reg(Gpr::x(0), XREGS[2])?;
@@ -290,180 +213,46 @@ impl BeamModuleAssembler {
             e.mov_reg(Gpr::x(2), XREGS[1])?;
             e.mov_reg(Gpr::x(3), C_P)
         })?;
+        crate::emit_enter_runtime(&mut self.code, 0, crate::Update::NONE)?;
         self.fragment_call(raw_raise_helper)?;
-        crate::emit_leave_runtime(&mut self.code, 3, crate::Update::NONE)?;
+        crate::emit_leave_runtime(&mut self.code, 0, crate::Update::NONE)?;
         self.code.cbnz(Gpr::x(0), next)?;
-        if self.raise_fragments.1 != 0 {
-            let raise_exception = self.raise_fragments.1;
-            self.code.adr(Gpr::x(1), instruction)?;
-            self.code.emit(|e| e.mov_reg(Gpr::x(3), Gpr::xzr()))?;
-            self.fragment_branch(raise_exception)?;
-        } else {
-            self.code.emit(|e| {
-                e.ldr_uoff(TMP3, C_P, process::FREASON as u32)?;
-                e.ldr_uoff(TMP2, C_P, process::FVALUE as u32)?;
-                e.ldr_uoff(TMP, C_P, process::FTRACE as u32)
-            })?;
-            self.emit_exception_transfer(TMP3, TMP2, TMP, resolver)?;
-        }
+        self.branch_error()?;
         self.code.bind(next)?;
         self.code
             .emit(|e| e.mov_const(XREGS[0], atom_word("badarg")))?;
         Ok(())
     }
 
-    /// Raises class, reason, and trace by following the active catch record directly.
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:506-531 and beam_asm_global.cpp:300-329, OTP-29.1.1
-    pub fn emit_native_raise(
-        &mut self,
-        class: ArgVal,
-        value: ArgVal,
-        trace: ArgVal,
-    ) -> Result<(), ModuleError> {
-        let class = self.source_reg(class)?;
-        self.code.emit(|e| e.mov_reg(TMP3, class))?;
-        let value = self.source_reg(value)?;
-        self.code.emit(|e| e.mov_reg(TMP2, value))?;
-        let trace = self.source_reg(trace)?;
-        self.code.emit(|e| e.mov_reg(TMP, trace))?;
-        let caught = self.code.new_label();
-        self.code.emit(|e| {
-            e.str_uoff(TMP3, C_P, process::FREASON as u32)?;
-            e.str_uoff(TMP2, C_P, process::FVALUE as u32)?;
-            e.str_uoff(TMP, C_P, process::FTRACE as u32)?;
-            e.ldr_uoff(Gpr::x(0), C_P, process::CATCHES as u32)
-        })?;
-        self.code.cbnz(Gpr::x(0), caught)?;
-        self.code.emit(|e| {
-            e.mov_reg(Gpr::x(0), Gpr::xzr())?;
-            e.ret(Gpr::x(30))
-        })?;
-        self.code.bind(caught)?;
-        self.code.emit(|e| {
-            // Port of erts/emulator/beam/beam_common.c:541-544 (handle_error), OTP-29.1.1.
-            e.ldr_uoff(XREGS[3], C_P, process::FREASON as u32)?;
-            e.ldr_uoff(XREGS[1], C_P, process::FVALUE as u32)?;
-            e.ldr_uoff(XREGS[2], C_P, process::FTRACE as u32)?;
-            e.mov_const(XREGS[0], arinsal_term::THE_NON_VALUE)?;
-            e.ldr_uoff(E, Gpr::x(0), 24)?;
-            e.ldr_uoff(Gpr::x(17), Gpr::x(0), 8)?;
-            e.br(Gpr::x(17))
-        })?;
-        Ok(())
-    }
-
-    // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:300-329, OTP-29.1.1
-    fn emit_exception_transfer(
-        &mut self,
-        class: Gpr,
-        value: Gpr,
-        trace: Gpr,
-        resolver: ExceptionResolver,
-    ) -> Result<(), ModuleError> {
-        let resolver_address = resolver as usize;
-        let caught = self.code.new_label();
-        // The exception's source position: the address of this instruction.
-        let here = self.code.new_label();
-        self.code.bind(here)?;
-        self.code.adr(Gpr::x(1), here)?;
-        self.code.emit(|e| {
-            e.str_pre(Gpr::x(1), E, -8)?;
-            e.str_uoff(
-                Gpr::x(1),
-                SCHEDULER_REGS,
-                crate::arm::beam_asm::tmp_mem_ref(6),
-            )
-        })?;
-        // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:311-326, OTP-29.1.1.
-        let update = crate::Update::HEAP_ALLOC.union(crate::Update::X_REGS);
-        crate::emit_enter_runtime(&mut self.code, 6, update)?;
-        self.code.emit(|e| {
-            e.str_uoff(class, C_P, process::FREASON as u32)?;
-            e.str_uoff(value, C_P, process::FVALUE as u32)?;
-            e.str_uoff(trace, C_P, process::FTRACE as u32)?;
-            e.mov_reg(Gpr::x(0), C_P)?;
-            e.ldr_uoff(
-                Gpr::x(1),
-                SCHEDULER_REGS,
-                crate::arm::beam_asm::tmp_mem_ref(6),
-            )?;
-            crate::arm::beam_asm::load_x_reg_array(e, Gpr::x(2))?;
-            e.ldr_uoff(
-                Gpr::x(3),
-                C_P,
-                std::mem::offset_of!(ProcessHeader, current) as u32,
-            )
-        })?;
-        self.fragment_call(resolver_address)?;
-        crate::emit_leave_runtime(&mut self.code, 6, update)?;
-        self.code.cbnz(Gpr::x(0), caught)?;
-        // Port of beam_asm_global.cpp:328 (`cbz ARG1, do_schedule`): an uncaught
-        // exception must leave native via the enter_native bridge, not `ret` to
-        // the caller's LR (nested native frames would re-enter and spin).
-        self.code.emit(|e| {
-            e.mov_reg(Gpr::x(0), Gpr::xzr())?;
-            e.ldr_uoff(
-                Gpr::x(30),
-                SCHEDULER_REGS,
-                crate::arm::beam_asm::tmp_mem_ref(4),
-            )?;
-            e.br(Gpr::x(30))
-        })?;
-        self.code.bind(caught)?;
-        self.code.emit(|e| {
-            e.ldr_uoff(E, C_P, process::STOP as u32)?;
-            e.br(Gpr::x(0))
-        })?;
-        Ok(())
-    }
-
     /// Raises `badmatch` with the supplied value.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2830-2833, OTP-29.1.1
-    pub fn emit_badmatch(
-        &mut self,
-        value: ArgVal,
-        resolver: ExceptionResolver,
-    ) -> Result<(), ModuleError> {
-        self.emit_error(value, EXC_BADMATCH, resolver)
+    pub fn emit_badmatch(&mut self, value: ArgVal) -> Result<(), ModuleError> {
+        self.emit_error(value, EXC_BADMATCH)
     }
 
     /// Raises `case_clause` with the supplied value.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2835-2838, OTP-29.1.1
-    pub fn emit_case_end(
-        &mut self,
-        value: ArgVal,
-        resolver: ExceptionResolver,
-    ) -> Result<(), ModuleError> {
-        self.emit_error(value, EXC_CASE_CLAUSE, resolver)
+    pub fn emit_case_end(&mut self, value: ArgVal) -> Result<(), ModuleError> {
+        self.emit_error(value, EXC_CASE_CLAUSE)
     }
 
     /// Raises `if_clause`.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2845-2847, OTP-29.1.1
-    pub fn emit_if_end(&mut self, resolver: ExceptionResolver) -> Result<(), ModuleError> {
-        self.emit_error(ArgVal::Immediate(NIL), EXC_IF_CLAUSE, resolver)
+    pub fn emit_if_end(&mut self) -> Result<(), ModuleError> {
+        self.emit_error(ArgVal::Immediate(NIL), EXC_IF_CLAUSE)
     }
 
     /// Raises `badrecord` with the supplied value.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2850-2853, OTP-29.1.1
-    pub fn emit_badrecord(
-        &mut self,
-        value: ArgVal,
-        resolver: ExceptionResolver,
-    ) -> Result<(), ModuleError> {
-        self.emit_error(value, EXC_BADRECORD, resolver)
+    pub fn emit_badrecord(&mut self, value: ArgVal) -> Result<(), ModuleError> {
+        self.emit_error(value, EXC_BADRECORD)
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:81-87 (`emit_error`) and
     // beam_asm_global.cpp:239-249 (`emit_raise_exception` → the shared fragment), OTP-29.1.1.
-    // `freason` and `fvalue` are stored, then control goes to `error_label`
-    // (`raise_exception_shared`). The fragment is not entered inline at the site.
-    fn emit_error(
-        &mut self,
-        reason: ArgVal,
-        freason: u64,
-        resolver: ExceptionResolver,
-    ) -> Result<(), ModuleError> {
-        self.ensure_exception_resolver(resolver as usize);
+    // `freason` and `fvalue` are stored, then the global `raise_exception_null_exp` fragment
+    // is called; it is not entered inline at the site.
+    fn emit_error(&mut self, reason: ArgVal, freason: u64) -> Result<(), ModuleError> {
         let value = self.source_reg(reason)?;
         self.code.emit(|e| {
             e.mov_const(TMP3, freason)?;

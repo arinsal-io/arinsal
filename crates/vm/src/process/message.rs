@@ -339,7 +339,7 @@ impl Message {
         Some((to, node))
     }
 
-    pub(super) const fn immediate(term: Term) -> Self {
+    pub(crate) const fn immediate(term: Term) -> Self {
         Self {
             term,
             data: None,
@@ -474,6 +474,10 @@ impl Message {
         }
     }
 
+    /// The term of a signal handled by `process`, its data kept with the process
+    /// (`erts_save_message_in_proc`). The words are never copied onto the young heap: signals
+    /// are also handled while a dirty scheduler builds at `HEAP_TOP`.
+    // Port of erts/emulator/beam/erl_message.c:965 (erts_save_message_in_proc), OTP-29.1.1.
     pub(crate) fn into_receiver(mut self, process: &mut Process) -> Term {
         debug_assert!(
             !self.combined,
@@ -489,10 +493,9 @@ impl Message {
             // (erl_message.c:657, `attached == NULL`).
             return self.term;
         }
-        if process.message_queue_data() == MessageQueueData::OnHeap || process.heap.is_detached() {
-            // Port of erts/emulator/beam/erl_message.c:943 (copy_message), OTP-29.1.1.
-            // The receiver owns its process lock while draining, so queued terms
-            // can be copied directly into its managed heap.
+        if process.heap.is_detached() {
+            // The reply being built in the detached heap (handle_process_info) owns its terms:
+            // erts frees the request's fragment, so nothing is kept with the process.
             let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             return if self
                 .fragment()
@@ -673,6 +676,25 @@ impl
             }),
         }
     }
+}
+
+/// Where a message `c_p` builds to itself, `sz` words long, goes while it handles a signal:
+/// `None` is its young heap, which has room; otherwise a heap fragment of the message's own.
+/// `state` is `c_p->state`. The heap of an exiting or dirty running process is volatile (a
+/// dirty scheduler builds at `HEAP_TOP` without the main lock), so such a message never
+/// touches it.
+// Port of erts/emulator/beam/erl_process.h:2879 (erts_alloc_message_heap_state) and
+// erl_message.c:621 (erts_try_alloc_message_on_heap, main lock held), OTP-29.1.1.
+pub(crate) fn erts_alloc_message_heap(
+    c_p: &Process,
+    state: u32,
+    sz: usize,
+) -> Option<arinsal_term::message::MessageHeapBlock> {
+    use arinsal_sched::psflg;
+    let on_heap = state & (psflg::OFF_HEAP_MSGQ | psflg::VOLATILE_HEAP) == 0
+        && c_p.heap.gc_enabled()
+        && c_p.heap.halloc_words_left().is_some_and(|left| left > sz);
+    (!on_heap).then(|| arinsal_term::message::MessageHeapBlock::with_words(sz))
 }
 
 impl Message {

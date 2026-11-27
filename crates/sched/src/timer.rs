@@ -1387,7 +1387,7 @@ mod tests {
 
     #[test]
     fn remote_cancellation_waits_for_queue_progress_and_timer_reclamation_progress() {
-        let progress = Arc::new(crate::thr_progress::ThrProgress::new(2));
+        let progress = crate::thr_progress::init(2, 2, 0);
         let freed = Arc::new(AtomicBool::new(false));
         let mut wheel = Wheel::new(0, test_schedule_cleanup).for_worker(0);
         let timer_id = refn(77);
@@ -1459,7 +1459,6 @@ mod tests {
                     }
                     barrier_ref.wait();
                 }
-                crate::thr_progress::unregister_managed_thread();
             });
 
             let managed = crate::thr_progress::register_managed_thread(
@@ -1518,7 +1517,6 @@ mod tests {
         );
         similar_asserts::assert_eq!(thread_progress(), 1);
         similar_asserts::assert_eq!(pending_cleanup_ops(), 0);
-        crate::thr_progress::unregister_managed_thread();
     }
 
     /// `btm.refn` of a BIF timer as its reference key.

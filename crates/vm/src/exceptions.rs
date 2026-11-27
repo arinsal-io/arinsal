@@ -1,10 +1,10 @@
 //! BEAM exception tags, handlers, and exception terms.
 
-use crate::{Process, Vm, VmError, stacktrace};
+use crate::{Process, VmError, stacktrace};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::exc::Class;
-use arinsal_term::{Atom, Term, TermBuilder, global_atoms, to_owned};
+use arinsal_term::{Atom, Term, TermBuilder, global_atoms};
 use std::fmt;
 
 /// A BEAM exception before handler dispatch.
@@ -14,7 +14,6 @@ pub struct Trap {
     pub(super) reason: Term,
     pub(super) trace: Option<Term>,
     pub(super) top: Option<stacktrace::TopFrame>,
-    pub(super) raw_rethrow: bool,
     pub(super) untrappable: bool,
 }
 
@@ -112,7 +111,6 @@ impl Trap {
             reason,
             trace: None,
             top: None,
-            raw_rethrow: false,
             untrappable: false,
         }
     }
@@ -123,7 +121,6 @@ impl Trap {
             reason,
             trace: None,
             top: None,
-            raw_rethrow: false,
             untrappable: true,
         }
     }
@@ -177,22 +174,6 @@ pub(super) fn class_term(class: Class) -> Result<Term, VmError> {
     })
 }
 
-pub(crate) fn empty_trace_handle(class: Class) -> Term {
-    let class = match class {
-        Class::Error => 0,
-        Class::Exit => 1,
-        Class::Throw => 2,
-    };
-    let index = ((u32::MAX >> 2) << 2) | class;
-    Term::catch((((1_u64 << 26) - 1) << 32) | u64::from(index))
-}
-
-pub(super) fn empty_trace_class(term: Term) -> Option<Class> {
-    [Class::Error, Class::Exit, Class::Throw]
-        .into_iter()
-        .find(|&class| term == empty_trace_handle(class))
-}
-
 /// The last `{error_info, Map}` map of a proper, non-empty option list, kept as a heap term.
 // Port of erts/emulator/beam/bif.c (error_3 option validation), OTP-29.1.1.
 pub(crate) fn error_info_term(options: Term) -> Option<Term> {
@@ -214,136 +195,6 @@ pub(crate) fn error_info_term(options: Term) -> Option<Term> {
         return None;
     }
     info
-}
-
-/// Port of erts/emulator/beam/beam_common.c:449 (handle_error), OTP-29.1.1.
-pub(super) fn resume(
-    vm: &mut Vm,
-    p: &mut Process,
-    mut trap: Trap,
-) -> Result<Option<VmError>, VmError> {
-    // Port of erts/emulator/beam/beam_common.c (`handle_error`), OTP-29.1.1: fvalue is the
-    // process-heap root for the exception value while save_stacktrace may collect.
-    p.heap.abi.exc.fvalue = trap.reason.tagged_word();
-    if trap.untrappable {
-        p.heap.abi.ftrace = 0;
-        let reason = to_owned(trap.reason)
-            .map_err(|e| VmError::Unsupported(format!("exception reason {e:?}")))?;
-        return Ok(Some(VmError::Raised(Box::new(Raised {
-            class: trap.class,
-            reason,
-            stack: OwnedTerm::Nil,
-        }))));
-    }
-    let trace = if let Some(trace) = trap.trace {
-        // OTP's raise/3 accepts an empty explicit stacktrace; it needs no raw
-        // handle because materializing that handle would return the same nil.
-        if trace == Term::NIL {
-            empty_trace_handle(trap.class)
-        } else if empty_trace_class(trace).is_some() || stacktrace::is_saved(trace) {
-            trace
-        } else {
-            save_explicit(p, trace, trap.class)?
-        }
-    } else {
-        // `reg`, the scheduler's register array (`esdp->registers`), as handle_error passes it.
-        let registers = vm.reg_prefix(crate::proc_create::MAX_REG)?;
-        save_raw(p, registers, trap.class, trap.top.as_ref())?
-    };
-    p.heap.abi.ftrace = crate::native_hooks::raw(trace);
-    trap.reason = crate::native_hooks::from_raw(p.heap.abi.exc.fvalue);
-    let trace = if trap.raw_rethrow && trap.reason == atom("function_clause")? {
-        let cooked = stacktrace::build_stacktrace(p, trace);
-        let stripped = strip_top_location(p, cooked)?;
-        save_explicit(p, stripped, trap.class)?
-    } else {
-        trace
-    };
-    if p.heap.abi.catches != 0 || p.return_trace_frames != 0 {
-        let registers = vm.x_regs()?;
-        let reg = registers.as_mut_ptr().cast();
-        crate::raw::beam_common_ffi::write_error_registers(
-            reg,
-            trap.reason,
-            trace,
-            crate::native_helpers::exception_tag(trap.class),
-        );
-        let handler = crate::native_bridge::next_catch(p, reg)?;
-        if handler != 0 {
-            // `next_catch` leaves `stop` at its last inspected CP, or at the initial
-            // interpreter E when this stack contains no CP. The native handle_error caller
-            // has an implicit LR continuation to pop; this interpreter caller does not.
-            // Port of erts/emulator/beam/beam_common.c:581-678 (`next_catch`'s `prev`),
-            // OTP-29.1.1.
-            if p.heap
-                .stack_get(0)
-                .is_some_and(|word| arinsal_term::is_cp(word.tagged_word()))
-            {
-                p.heap
-                    .set_stack_pointer(p.heap.abi.stop.wrapping_add(arinsal_term::CP_WORDS));
-            }
-            p.heap.abi.ftrace = 0;
-            p.set_native_pc(Some(handler));
-            p.native_continuation_resume = true;
-            p.set_native_resume_arity(4);
-            return Ok(None);
-        }
-        assert_eq!(p.heap.abi.catches, 0, "Catch not found");
-    }
-    // Port of erts/emulator/beam/beam_common.c (`handle_error`, nocatch): the saved trace is
-    // built before `{nocatch, Value}` is allocated, because that allocation can collect and the
-    // local `trace` is not a root (erts keeps it in `c_p->ftrace`).
-    let thrown = trap.class == Class::Throw;
-    let stack = if trap.class == Class::Error || thrown {
-        let trace = stacktrace::build_stacktrace(p, trace);
-        trap.reason = crate::native_hooks::from_raw(p.heap.abi.exc.fvalue);
-        to_owned(trace).map_err(|e| VmError::Unsupported(format!("exception stack {e:?}")))?
-    } else {
-        OwnedTerm::Nil
-    };
-    if thrown {
-        trap.class = Class::Error;
-        trap.reason = tuple(p, &[atom("nocatch")?, trap.reason])?;
-        p.heap.abi.exc.fvalue = trap.reason.tagged_word();
-    }
-    let reason = to_owned(trap.reason)
-        .map_err(|e| VmError::Unsupported(format!("exception reason {e:?}")))?;
-    Ok(Some(VmError::Raised(Box::new(Raised {
-        class: trap.class,
-        reason,
-        stack,
-    }))))
-}
-
-// Port of erts/emulator/beam/beam_common.c:581-680 (next_catch), OTP-29.1.1.
-/// Port of erts/emulator/beam/beam_common.c:880 (save_stacktrace), OTP-29.1.1.
-fn save_raw(
-    p: &mut Process,
-    registers: &[Term],
-    class: Class,
-    top: Option<&stacktrace::TopFrame>,
-) -> Result<Term, VmError> {
-    if stacktrace::class_from_freason(p.heap.abi.exc.freason) != Some(class) {
-        p.heap.abi.exc.freason = stacktrace::class_to_freason(Some(class));
-    }
-    Ok(stacktrace::save_from_top(p, 0, registers, top))
-}
-
-fn save_explicit(p: &mut Process, trace: Term, class: Class) -> Result<Term, VmError> {
-    stacktrace::save_explicit(p, class, trace)
-}
-
-fn strip_top_location(p: &mut Process, trace: Term) -> Result<Term, VmError> {
-    // The symbolic trace is process-owned; fragment allocation below cannot collect it.
-    let Some((head, tail)) = crate::raw::jit_ffi::stacktrace_cons_parts(trace) else {
-        return Ok(trace);
-    };
-    // Stack frames are tuples allocated on a live process heap.
-    let Some(frame) = crate::raw::jit_ffi::stacktrace_frame_fields(head) else {
-        return Ok(trace);
-    };
-    let frame = tuple(p, &[frame[0], frame[1], frame[2], Term::NIL])?;
-    Ok(TermBuilder::new(&mut ProcessHeapHandle(&mut p.heap)).cons(frame, tail))
 }
 
 pub(super) fn from_legacy(reason: &str) -> Result<Trap, VmError> {

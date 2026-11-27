@@ -768,17 +768,16 @@ pub(crate) extern "C" fn maps_put_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
 /// `maps:update/3`.
 // Port of erts/emulator/beam/erl_map.c (maps_update_3, erts_maps_update), OTP-29.1.1.
 pub(crate) extern "C" fn maps_update_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
     let [key, value, map] = crate::bif_table::bif_args::<3>(reg);
-    let result = {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
-        arinsal_maps::update(map, key, value, &mut heap)
-    };
-    match result {
-        Ok(res) => crate::native_hooks::raw(res),
-        Err(error) => map_failure(c_p, error),
+    if let Err(error) = arinsal_maps::checked_map(map) {
+        return map_failure(c_p, error);
+    }
+    let mut result = 0;
+    if crate::erl_map::erts_maps_update(c_p, key.word(), value.word(), map.word(), &mut result) != 0
+    {
+        result
+    } else {
+        map_failure(c_p, MapError::Badkey(key))
     }
 }
 

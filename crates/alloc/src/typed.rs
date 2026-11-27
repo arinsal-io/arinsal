@@ -1568,7 +1568,10 @@ pub fn configure(schedulers: usize, dirty_instances: usize) -> Result<(), Alread
             schedulers: schedulers.max(1),
             dirty_instances,
         })
-        .map_err(|_| AlreadyConfigured)
+        .map_err(|_| AlreadyConfigured)?;
+    // Port of erts/emulator/beam/erl_init.c (early_init), OTP-29.1.1.
+    arinsal_thr_progress::erts_thr_progress_pre_init();
+    Ok(())
 }
 
 /// Initializes alloc_util instances with startup `+M...sbct` values.
@@ -1586,6 +1589,8 @@ pub fn configure_with_sbct(
         dirty_instances,
     };
     CONFIG.set(config).map_err(|_| AlreadyConfigured)?;
+    // Port of erts/emulator/beam/erl_init.c (early_init), OTP-29.1.1.
+    arinsal_thr_progress::erts_thr_progress_pre_init();
     // erts_alloc_init has installed `erts_no_schedulers` and
     // `erts_no_dirty_alloc_instances` before `set_au_allocator` starts instances.
     // Publish both counts first so each allocator marks only normal scheduler instances as
@@ -1737,9 +1742,12 @@ pub fn instance_count(name: &str) -> Option<usize> {
 
 fn registry() -> &'static Vec<Option<ThreadSpecificAllocators>> {
     ALLOCATORS.get_or_init(|| {
-        let config = *CONFIG.get_or_init(|| InstanceConfig {
-            schedulers: crate::cpuinfo::default_schedulers().0,
-            dirty_instances: 0,
+        let config = *CONFIG.get_or_init(|| {
+            arinsal_thr_progress::erts_thr_progress_pre_init();
+            InstanceConfig {
+                schedulers: crate::cpuinfo::default_schedulers().0,
+                dirty_instances: 0,
+            }
         });
         allocator_registry(config, &[])
     })
@@ -2271,6 +2279,9 @@ pub fn flush_owned_deallocations(instance: usize) -> crate::DdStatus {
             let status = allocators.flush_deallocations(instance).unwrap_or_default();
             total.more_work |= status.more_work;
             total.need_thr_progress |= status.need_thr_progress;
+            if let Some(value) = status.earliest_thr_progress {
+                total.store_earliest_thr_prgr(value);
+            }
         }
     });
     total
@@ -2278,7 +2289,7 @@ pub fn flush_owned_deallocations(instance: usize) -> crate::DdStatus {
 
 /// Runs the owner work of scheduler instance `instance` for every allocator: queued requests and
 /// a bounded number of delayed frees. The result says whether any allocator still has frees queued
-/// behind the limit, and whether any waits for thread progress.
+/// behind the limit, and whether any waits for thread progress, with its earliest pending epoch.
 ///
 /// Port of `erts_alloc_handle_delayed_dealloc`, OTP-29.1.1, as run by the owner's aux work after
 /// [`notify_owner`](crate::notify_owner).
@@ -2286,9 +2297,7 @@ pub fn handle_owner_work(instance: usize) -> crate::DdStatus {
     let mut total = crate::DdStatus::default();
     for_each_allocator(|allocators| {
         if instance < allocators.instance_count() {
-            let status = allocators.handle_owner_work(instance).unwrap_or_default();
-            total.more_work |= status.more_work;
-            total.need_thr_progress |= status.need_thr_progress;
+            let _ = allocators.handle_owner_work(instance, &mut total);
         }
     });
     total
@@ -2489,6 +2498,7 @@ mod tests {
         use crate::instances::{ThreadKind, register_thread};
 
         configure(2, 0).unwrap();
+        crate::test_progress::register_current();
         similar_asserts::assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
         let ty = ErtsAlcType::MINDIRECTION;
         let first = erts_alloc_fnf(ty, MAGIC_INDIRECTION_SIZE).unwrap();
@@ -2505,6 +2515,12 @@ mod tests {
         .unwrap();
         let allocators = allocator_for(ty).unwrap();
         similar_asserts::assert_eq!(allocators.pending_deallocations(1), 1);
+        // erl_alloc_util.c:ddq_check_incoming first ends the batch at the only node,
+        // then inserts the marker so the next pass can move the end past that node.
+        similar_asserts::assert_eq!(allocators.drain_deallocations(1).unwrap(), 0);
+        crate::test_progress::advance();
+        similar_asserts::assert_eq!(allocators.drain_deallocations(1).unwrap(), 0);
+        crate::test_progress::advance();
         similar_asserts::assert_eq!(allocators.drain_deallocations(1).unwrap(), 1);
         let third = erts_alloc_fnf(ty, MAGIC_INDIRECTION_SIZE).unwrap();
         similar_asserts::assert_eq!(third.as_ptr() as usize, address);

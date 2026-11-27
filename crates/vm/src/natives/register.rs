@@ -25,7 +25,7 @@ pub(crate) extern "C" fn register_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
     let [name, id] = crate::bif_table::bif_args::<2>(reg);
     let result = match erts_register_name(process, reg, name, id) {
         Ok(()) => Ok(Term::atom(atoms::TRUE)),
-        Err(cause) => Err(badarg_ext(atoms::ERLANG, "register", 2, Term::atom(cause))),
+        Err(cause) => Err(badarg_ext(Term::atom(cause))),
     };
     bif_ret(c_p, i, result)
 }
@@ -69,13 +69,13 @@ fn erts_register_name(
         }
         return Ok(());
     }
-    let Some(port_id) = id.as_port() else {
+    if !id.is_port() {
         return Err(none);
-    };
+    }
     // erts_id2port: a port that is gone is `am_none`.
     let handle = {
         let _ports = rt.ports.lock().unwrap();
-        let handle = rt.ports.get(port_id).ok_or(none)?;
+        let handle = rt.ports.get(id).ok_or(none)?;
         if handle.exit_complete() {
             return Err(none);
         }
@@ -88,16 +88,10 @@ fn erts_register_name(
     if handle.reg_closing() || table.contains(name) {
         return Err(none);
     }
-    table.insert_port(name, port_id, handle.reg_word());
+    table.insert_port(name, id, handle.reg_word());
     handle.set_registered_atom(name);
     drop(table);
-    crate::trace::emit_port_event(
-        rt,
-        port_id,
-        crate::trace::PORTS,
-        "register",
-        &[Term::atom(name)],
-    );
+    crate::trace::emit_port_event(rt, id, crate::trace::PORTS, "register", &[Term::atom(name)]);
     Ok(())
 }
 
@@ -192,7 +186,7 @@ pub(crate) fn erts_whereis_name_to_id(process: &Process, name: Atom) -> Term {
     let rt = process.runtime;
     match rt.reg.whereis(name) {
         Some(RegId::Proc(pid)) => pid.to_term().unwrap_or(undefined),
-        Some(RegId::Port(id)) => Term::port(id).unwrap_or(undefined),
+        Some(RegId::Port(id)) => id,
         None => undefined,
     }
 }

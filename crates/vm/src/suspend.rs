@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arinsal_sched::{Pid, RunCtx, SharedPayload, Signal, psflg};
 
-use arinsal_term::{Term, TermBuilder};
+use arinsal_term::{Term, TermBuilder, size_object};
 
 use crate::process::{Message, Runtime};
 use crate::{Process, VmError};
@@ -223,7 +223,6 @@ pub(crate) fn send_sync_suspend(
 /// `sync_suspend_reply` (erl_proc_sig_queue.c:5480): the target answers with its state at the
 /// time it handles the request.
 pub(crate) fn sync_reply(
-    process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     requester: Pid,
     tag: Message,
@@ -247,9 +246,12 @@ pub(crate) fn sync_reply(
         Some(name) => crate::atom_cache::put(name),
         None => Term::atom(arinsal_term::Atom(reply)),
     };
-    let tag = tag.into_receiver(process);
-    let tuple = TermBuilder::new(&mut process.heap).tuple2(tag, result);
-    let message = Message::copy_from_infallible(tuple);
+    // erts patches the reply the requester prepared in the signal's fragment; the target's
+    // heap is not used.
+    let mut heap = arinsal_term::message::MessageHeapBlock::with_words(3 + size_object(tag.term()));
+    let tag = arinsal_term::copy_term_infallible(tag.term(), &mut heap);
+    let tuple = TermBuilder::new(&mut heap).tuple2(tag, result);
+    let message = Message::from_heap_block(tuple, heap);
     match ctx.send(requester, message) {
         Ok(()) | Err(arinsal_sched::Error::NoProcess) => {}
         Err(error) => panic!("a suspend reply has no send error except NoProcess: {error}"),

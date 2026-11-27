@@ -14,7 +14,7 @@ use arinsal_a64::{
 use crate::beam_asm_global::{BeamGlobalAssembler, GlobalLabels, fail};
 use crate::common::beam_asm_h::{BREAKPOINT_FLAG_OFFSET, ERTS_ASM_BP_FLAG_BP_NIF_CALL_NIF_EARLY};
 use crate::common::process;
-use crate::{Update, emit_enter_runtime, emit_leave_runtime, rt::arinsal_enter_native_return};
+use crate::{Update, emit_enter_runtime, emit_leave_runtime};
 
 const RUNTIME_UPDATE: Update = Update::HEAP_ALLOC
     .union(Update::STACK)
@@ -60,11 +60,8 @@ pub struct DispatchRuntimeHelpers {
     pub compare: CompareHelpers,
     /// Native line-breakpoint helpers.
     pub line_breakpoint: LineBreakpointHelpers,
-    /// `apply()` of the run-process stub (`beam_common.c apply`, `op_i_apply_only`). Zero builds
-    /// no stub.
-    pub apply: usize,
-    /// `call_error_handler` of the export trampoline: `(c_p, Export.info) -> Export*` of
-    /// `error_handler:undefined_function/3` with X0..X2 set up, or zero. Zero builds none.
+    /// erts `call_error_handler(c_p, mfa, reg, func) -> Export*`, called by the export
+    /// trampoline (`error_handler`) and `debug_bp`. Zero builds no `error_handler` path.
     pub call_error_handler: usize,
     /// `beam_jit_call_nif(c_p, I, reg, fp, NifMod) -> Eterm`, called by `call_nif_shared`.
     pub beam_jit_call_nif: usize,
@@ -74,12 +71,10 @@ pub struct DispatchRuntimeHelpers {
     pub add_stacktrace: usize,
     /// `erts_call_nif_early(c_p, ci) -> ErtsCodePtr`, called by `call_nif_early`.
     pub erts_call_nif_early: usize,
-    /// Address of `the_active_code_index`, reloaded by `emit_leave_runtime<eCodeIndex>`.
-    pub the_active_code_index: usize,
     /// `erts_generic_breakpoint(c_p, ci, reg)`, called by `generic_bp_local`.
     pub erts_generic_breakpoint: usize,
-    /// erts `call_error_handler(c_p, mfa, reg, func)`, called by `debug_bp`.
-    pub debug_bp_error_handler: usize,
+    /// `erts_printable_return_address(c_p, E)`, called by `emit_bif_nif_epilogue`'s error path.
+    pub erts_printable_return_address: usize,
 }
 
 impl BeamGlobalAssembler {
@@ -98,22 +93,19 @@ impl BeamGlobalAssembler {
             save_calls_fun: save_calls_fun_helper,
             compare,
             line_breakpoint: line_breakpoint_helpers,
-            apply,
             call_error_handler,
             beam_jit_call_nif,
             beam_jit_call_bif,
             erts_call_nif_early,
-            the_active_code_index,
             erts_generic_breakpoint,
-            debug_bp_error_handler,
+            erts_printable_return_address,
             ..
         } = self.dispatch;
-        let exception_resolver = self.handle_error;
         let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
         let do_schedule = self.label(GlobalLabels::DoSchedule);
         let garbage_collect = self.label(GlobalLabels::GarbageCollect);
         let raise_exception_shared = self.label(GlobalLabels::RaiseExceptionShared);
-        let raise_exception = self.label(GlobalLabels::RaiseExceptionFrame);
+        let raise_exception = self.label(GlobalLabels::RaiseException);
         let nif = NifFragmentLabels {
             call_nif_early: self.label(GlobalLabels::CallNifEarly),
             call_nif_shared: self.label(GlobalLabels::CallNifShared),
@@ -148,7 +140,7 @@ impl BeamGlobalAssembler {
             &mut self.code,
             BreakpointRuntime {
                 generic_breakpoint: erts_generic_breakpoint,
-                call_error_handler: debug_bp_error_handler,
+                call_error_handler,
                 raise_exception_shared,
             },
             nif.call_nif_early,
@@ -163,12 +155,6 @@ impl BeamGlobalAssembler {
             line_breakpoint_cleanup,
         )
         .map_err(fail)?;
-        // Port of erts/emulator/beam/beam_emu.c:693-694 (beam_run_process = op_i_apply_only): the
-        // start stub applies X0..X2 and branches to the resolved code, as a tail call.
-        self.bind(GlobalLabels::RunProcess)?;
-        if apply != 0 {
-            emit_run_process_fragment(&mut self.code, apply, raise_exception).map_err(fail)?;
-        }
         self.bind(GlobalLabels::SaveCallsExport)?;
         emit_save_calls_export_fragment(&mut self.code, save_calls_helper).map_err(fail)?;
         self.bind(GlobalLabels::ApplyFunShared)?;
@@ -187,13 +173,11 @@ impl BeamGlobalAssembler {
                 erts_call_nif_early,
                 context_switch,
                 do_schedule,
-                the_active_code_index,
+                raise_exception_shared,
+                erts_printable_return_address,
             },
-            raise_exception,
         )
         .map_err(fail)?;
-        self.bind(GlobalLabels::RaiseExceptionFrame)?;
-        emit_raise_exception_fragment(&mut self.code, exception_resolver).map_err(fail)?;
         self.bind(GlobalLabels::BifIsEqExactShared)?;
         emit_bif_is_eq_exact_shared(&mut self.code, compare.eq).map_err(fail)?;
         self.bind(GlobalLabels::BifIsNeExactShared)?;
@@ -278,16 +262,6 @@ impl BeamGlobalAssembler {
     /// Return address of the shared breakpoint-handler call's cleanup continuation.
     pub fn line_breakpoint_cleanup(&self) -> usize {
         self.get(GlobalLabels::ILineBreakpointCleanup)
-    }
-
-    /// The beam_run_process stub: `(start, end)` addresses, or `None` when it was not built.
-    pub fn run_process(&self) -> Option<(usize, usize)> {
-        (self.dispatch.apply != 0).then(|| {
-            (
-                self.get(GlobalLabels::RunProcess),
-                self.get(GlobalLabels::SaveCallsExport),
-            )
-        })
     }
 
     /// `apply_fun_shared`: unpacks the `apply/2` argument list in X1 into the X registers.
@@ -705,15 +679,16 @@ fn emit_gc_desired_test(
 }
 
 /// `erts_gc_after_bif_call_lhf(c_p, live_hf_end, result, reg, arity)` with the BIF's result
-/// in x0, inside an entered runtime; the frame holds the Export* at sp+16 and the
-/// `live_hf_end` spilled before the BIF at sp+24. The result returns in x0.
+/// in x0, inside an entered runtime; the Export* is in `export_mem` (TMP_MEM2q) and the
+/// `live_hf_end` spilled before the BIF in `mbuf_mem` (TMP_MEM3q). The result returns in x0.
 // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:549-570 (gc_after_bif_call), OTP-29.1.1.
 fn emit_gc_after_bif_call(code: &mut CodeBuffer, gc_helper: usize) -> Result<(), BufferError> {
     code.emit(|encoder| {
         encoder.mov_reg(Gpr::x(2), Gpr::x(0))?;
         encoder.mov_reg(Gpr::x(0), Gpr::x(21))?;
-        encoder.ldp(Gpr::x(4), Gpr::x(1), Gpr::sp(), 16)?;
+        encoder.ldr_uoff(Gpr::x(1), Gpr::x(19), crate::arm::beam_asm::tmp_mem_ref(2))?;
         crate::arm::beam_asm::load_x_reg_array(encoder, Gpr::x(3))?;
+        encoder.ldr_uoff(Gpr::x(4), Gpr::x(19), crate::arm::beam_asm::tmp_mem_ref(1))?;
         encoder.ldrb_uoff(Gpr::w(4), Gpr::x(4), crate::bif::EXPORT_ARITY_OFFSET as u16)?;
         encoder.mov_const(Gpr::x(17), gc_helper as u64)?;
         encoder.blr(Gpr::x(17))
@@ -748,11 +723,12 @@ fn emit_export_fragment(
         code.b_cond(Cond::Eq, generic_bp_global)?;
     }
     if error_handler_helper != 0 {
-        // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:157-232
-        // (emit_export_trampoline, `error_handler`), OTP-29.1.1: a stub calls
-        // `call_error_handler`, which leaves `error_handler:undefined_function/3`'s
-        // arguments in X0..X2, and the trampoline enters that export like any
-        // dispatchable call. The caller's return address stays in x30.
+        // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:201-232
+        // (emit_export_trampoline, `error_handler`), OTP-29.1.1: `call_error_handler(c_p,
+        // &ep->info.mfa, reg, am_undefined_function)` leaves
+        // `error_handler:undefined_function/3`'s arguments in X0..X2 and the trampoline enters
+        // that export like any dispatchable call; the caller's return address stays in LR.
+        // Without a handler, `raise_exception` raises `undef` with ARG4 = the stub's MFA.
         let not_error_handler = code.new_label();
         code.emit(|encoder| {
             encoder.ldr_uoff(
@@ -764,33 +740,37 @@ fn emit_export_fragment(
         })?;
         code.b_cond(Cond::Ne, not_error_handler)?;
         code.emit(|encoder| {
-            encoder.str_pre(Gpr::x(30), Gpr::x(20), -8)?;
-            encoder.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -32)?;
-            encoder.mov_reg(Gpr::x(29), Gpr::sp())?;
-            encoder.str_uoff(Gpr::x(0), Gpr::sp(), 16)
+            encoder.add_imm(
+                Gpr::x(1),
+                Gpr::x(0),
+                crate::bif::EXPORT_MFA_OFFSET as u16,
+                false,
+            )?;
+            encoder.str_uoff(Gpr::x(1), Gpr::x(19), crate::arm::beam_asm::tmp_mem_ref(0))?;
+            // emit_enter_runtime_frame.
+            encoder.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -16)?;
+            encoder.mov_reg(Gpr::x(29), Gpr::sp())
         })?;
         emit_enter_runtime(code, 6, RUNTIME_UPDATE)?;
         code.emit(|encoder| {
-            encoder.mov_reg(Gpr::x(1), Gpr::x(0))?;
             encoder.mov_reg(Gpr::x(0), Gpr::x(21))?;
             crate::arm::beam_asm::load_x_reg_array(encoder, Gpr::x(2))?;
+            encoder.mov_const(
+                Gpr::x(3),
+                arinsal_term::Term::atom(arinsal_term::atoms::UNDEFINED_FUNCTION).word(),
+            )?;
             encoder.mov_const(Gpr::x(17), error_handler_helper as u64)?;
             encoder.blr(Gpr::x(17))
         })?;
         emit_leave_runtime(code, 6, RUNTIME_UPDATE)?;
-        code.emit(|encoder| encoder.mov_reg(Gpr::x(9), Gpr::x(0)))?;
-        // Keep the export trampoline frame for the shared raise fragment: it
-        // restores the BEAM continuation before calling handle_error.
-        // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:207-223,
-        // OTP-29.1.1.
-        code.cbz(Gpr::x(9), raise_exception)?;
         code.emit(|encoder| {
-            encoder.ldr_uoff(Gpr::x(0), Gpr::sp(), 16)?;
-            encoder.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 32)?;
-            encoder.ldr_post(Gpr::x(10), Gpr::x(20), 8)
+            // emit_leave_runtime_frame.
+            encoder.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 16)?;
+            encoder.ldr_uoff(Gpr::x(3), Gpr::x(19), crate::arm::beam_asm::tmp_mem_ref(0))
         })?;
+        code.cbz(Gpr::x(0), raise_exception)?;
+        // emit_setup_dispatchable_call(ARG1).
         code.emit(|encoder| {
-            encoder.mov_reg(Gpr::x(0), Gpr::x(9))?;
             encoder.ldr_regoff(Gpr::x(14), Gpr::x(0), Gpr::x(24), 3)?;
             encoder.br(Gpr::x(14))
         })?;
@@ -980,77 +960,6 @@ fn emit_save_calls_fun_fragment(code: &mut CodeBuffer, helper: usize) -> Result<
     })
 }
 
-// Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:220-286, OTP-29.1.1.
-fn emit_raise_exception_fragment(
-    code: &mut CodeBuffer,
-    resolver: usize,
-) -> Result<(), BufferError> {
-    let exit = code.new_label();
-    // The export trampoline's BEAM continuation remains on E as the current
-    // exception PC; only its host ABI frame is removed here.
-    code.emit(|encoder| {
-        encoder.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 32)?;
-        encoder.mov_reg(Gpr::x(0), Gpr::x(21))?;
-        encoder.mov_reg(Gpr::x(1), Gpr::x(30))?;
-        crate::arm::beam_asm::load_x_reg_array(encoder, Gpr::x(2))?;
-        // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:300-321
-        // (raise_exception_shared: process, PC, registers, current MFA), OTP-29.1.1.
-        encoder.ldr_uoff(
-            Gpr::x(3),
-            Gpr::x(21),
-            std::mem::offset_of!(crate::ProcessHeader, current) as u32,
-        )?;
-        encoder.mov_const(Gpr::x(17), resolver as u64)?;
-        encoder.blr(Gpr::x(17))
-    })?;
-    code.cbz(Gpr::x(0), exit)?;
-    // handle_error wrote reg[0..3] (non-value, reason, raw trace, class) and
-    // the catch frame's E. Reload them: the resolver is a runtime call, so the
-    // X cache and the heap/stack cursors are stale.
-    // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:327-334
-    // (leave_runtime then br to the handler) and beam_common.c:541-561, OTP-29.1.1.
-    code.emit(|encoder| {
-        encoder.ldr_uoff(Gpr::x(25), Gpr::x(19), crate::arm::beam_asm::x_ref(0))?;
-        encoder.ldr_uoff(Gpr::x(26), Gpr::x(19), crate::arm::beam_asm::x_ref(1))?;
-        encoder.ldr_uoff(Gpr::x(27), Gpr::x(19), crate::arm::beam_asm::x_ref(2))?;
-        encoder.ldr_uoff(Gpr::x(28), Gpr::x(19), crate::arm::beam_asm::x_ref(3))?;
-        encoder.ldr_uoff(Gpr::x(20), Gpr::x(21), process::STOP as u32)?;
-        encoder.ldr_uoff(Gpr::x(23), Gpr::x(21), process::HTOP as u32)?;
-        encoder.br(Gpr::x(0))
-    })?;
-    code.bind(exit)?;
-    // The host frame was already popped above; only the exit bridge remains. `handle_error`
-    // saved the stacktrace on the heap through `c_p->htop`; the bridge spills the cached HTOP
-    // and E, so reload them or the trace ends up above the top and is overwritten.
-    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp (emit_leave_runtime, eHeapAlloc).
-    code.emit(|encoder| {
-        encoder.ldr_uoff(Gpr::x(20), Gpr::x(21), process::STOP as u32)?;
-        encoder.ldr_uoff(Gpr::x(23), Gpr::x(21), process::HTOP as u32)?;
-        encoder.str_uoff(Gpr::x(0), Gpr::x(19), crate::arm::beam_asm::tmp_mem_ref(3))?;
-        encoder.mov_const(Gpr::x(17), arinsal_enter_native_return as *const () as u64)?;
-        encoder.br(Gpr::x(17))
-    })
-}
-
-/// `emit_leave_runtime<eReductions | eHeapAlloc | eXRegs>` after a light BIF, with HTOP and E
-/// reloaded by two word loads instead of one `ldp`. A BIF publishes HTOP with a single word
-/// store; a 16-byte pair load that spans that fresh store and the stack word cannot be
-/// forwarded from the store queue and waits for it to drain, which a short BIF (a three-cell
-/// list reversal) exposes as a stall on the first instruction after the call.
-// Port of erts/emulator/beam/jit/arm/beam_asm.hpp:539-601 (emit_leave_runtime), OTP-29.1.1,
-// with the heap/stack reload split for the Apple core's store-to-load forwarding.
-fn emit_leave_light_bif(code: &mut CodeBuffer) -> Result<(), BufferError> {
-    code.emit(|encoder| {
-        encoder.ldr_uoff(Gpr::x(23), Gpr::x(21), process::HTOP as u32)?;
-        encoder.ldr_uoff(Gpr::x(20), Gpr::x(21), process::STOP as u32)
-    })?;
-    emit_leave_runtime(
-        code,
-        MAX_BIF_ARITY,
-        Update::REDUCTIONS.union(Update::X_REGS),
-    )
-}
-
 /// Shared body of every `call_light_bif`.
 ///
 /// On entry ARG3 (`x2`) is the call's entry address, ARG4 (`x3`) is the export and ARG8
@@ -1073,13 +982,14 @@ fn emit_call_light_bif_shared(
     let gc_after_bif = code.new_label();
     let not_value = code.new_label();
     let trap = code.new_label();
-    // Host frame: x29, x30, the Export* (x4, reloaded by the GC path), and the result
-    // (spilled only on the GC path). It is 32 bytes so the pops below use one offset.
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:384-387, OTP-29.1.1:
-    // spill the entry before the trace check. The trace path never returns here, and
-    // the scheduler names the caller from this slot (`native_error_pc` / `tmp_mem[6]`).
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:379-386, OTP-29.1.1: spill everything
+    // the error and GC paths need: `entry_mem` (TMP_MEM1q) = ARG3, `export_mem` (TMP_MEM2q) =
+    // ARG4, `mbuf_mem` (TMP_MEM3q) = `c_p->mbuf`.
     code.emit(|encoder| {
-        encoder.str_uoff(Gpr::x(2), Gpr::x(19), crate::arm::beam_asm::tmp_mem_ref(6))
+        encoder.ldr_uoff(Gpr::x(9), Gpr::x(21), process::MBUF as u32)?;
+        encoder.str_uoff(Gpr::x(2), Gpr::x(19), crate::arm::beam_asm::tmp_mem_ref(0))?;
+        encoder.str_uoff(Gpr::x(3), Gpr::x(19), crate::arm::beam_asm::tmp_mem_ref(1))?;
+        encoder.str_uoff(Gpr::x(9), Gpr::x(19), crate::arm::beam_asm::tmp_mem_ref(2))
     })?;
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:388-397, OTP-29.1.1:
     // a traced BIF, or a process saving calls, dispatches through the export entry.
@@ -1100,16 +1010,11 @@ fn emit_call_light_bif_shared(
     code.b_cond(Cond::Eq, trace)?;
     code.emit(|encoder| encoder.subs_imm(Gpr::w(22), Gpr::w(22), 1, false))?;
     code.b_cond(Cond::Le, yield_bif)?;
-    // `emit_enter_runtime` runs before the host frame is made, as in erts.
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:437-440 (emit_enter_runtime_frame),
     // OTP-29.1.1.
+    crate::raise_frag::enter_runtime_frame(code)?;
     emit_enter_runtime(code, MAX_BIF_ARITY, RUNTIME_UPDATE)?;
     code.emit(|encoder| {
-        encoder.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -32)?;
-        // The Export* and `c_p->mbuf` before the BIF (`live_hf_end`, erts' TMP_MEM2q/3q).
-        // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:384-386, OTP-29.1.1.
-        encoder.ldr_uoff(Gpr::x(9), Gpr::x(21), process::MBUF as u32)?;
-        encoder.stp(Gpr::x(3), Gpr::x(9), Gpr::sp(), 16)?;
         encoder.add_imm(
             Gpr::x(10),
             Gpr::x(3),
@@ -1120,11 +1025,8 @@ fn emit_call_light_bif_shared(
             Gpr::x(10),
             Gpr::x(21),
             std::mem::offset_of!(crate::ProcessHeader, current) as u32,
-        )?;
-        encoder.mov_reg(Gpr::x(29), Gpr::sp())?;
-        Ok(())
+        )
     })?;
-    let after_bif = code.new_label();
     code.emit(|encoder| {
         // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:434-445, OTP-29.1.1:
         // `dynamic_runtime_call<3>(ARG8)` of the BIF itself: `(c_p, reg, I)`. x19 is the
@@ -1134,14 +1036,20 @@ fn emit_call_light_bif_shared(
         crate::arm::beam_asm::load_x_reg_array(encoder, Gpr::x(1))?;
         encoder.blr(Gpr::x(7))
     })?;
-    code.bind(after_bif)?;
-    emit_leave_light_bif(code)?;
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:475-486, OTP-29.1.1: the active code
+    // index is reloaded in case another process has loaded new code, as the result of this
+    // BIF may be observable on both ends.
+    emit_leave_runtime(
+        code,
+        MAX_BIF_ARITY,
+        RUNTIME_UPDATE.union(Update::CODE_INDEX),
+    )?;
+    crate::raise_frag::leave_runtime_frame(code)?;
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:488-523 (ERTS_IS_GC_DESIRED_INTERNAL),
     // OTP-29.1.1: the test runs before the result is looked at, so a BIF that fails or traps
     // also collects the heap fragments that outgrew the free heap (erts_gc_after_bif_call_lhf
-    // takes the non-value too). It reads the live process fields (`F_DISABLE_GC`, `mbuf_sz`,
-    // `off_heap.overhead`, `bin_vheap_sz`) and the header's `htop`/`stop`, as erts does.
-    // Without a collection helper no test is emitted (test fragments use zero sizes).
+    // takes the non-value too). Without a collection helper no test is emitted (test
+    // fragments use zero sizes).
     if gc_helper != 0 {
         emit_gc_desired_test(code, gc_after_bif)?;
     }
@@ -1154,56 +1062,44 @@ fn emit_call_light_bif_shared(
         encoder.cmp_imm(Gpr::x(9), TRAP_REASON, false)
     })?;
     code.b_cond(Cond::Eq, trap)?;
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:539-545 (`raise_exception_shared`),
-    // OTP-29.1.1: preserve the BIF's current PC and MFA, then let the shared exception fragment
-    // push the fake CP before handle_error performs its native-frame adjustment.
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:539-545 (`error`), OTP-29.1.1:
+    // raise_exception_shared expects the current PC in ARG2 and the MFA in ARG4.
     code.emit(|encoder| {
-        // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:539-545, OTP-29.1.1:
-        // handle_error(c_p, pc, reg, &export->info.mfa); the entry (pc) was spilled to
-        // tmp_mem[6] and the Export* to the host frame.
-        encoder.ldr_uoff(Gpr::x(3), Gpr::sp(), 16)?;
+        encoder.ldr_uoff(Gpr::x(1), Gpr::x(19), crate::arm::beam_asm::tmp_mem_ref(0))?;
+        encoder.ldr_uoff(Gpr::x(3), Gpr::x(19), crate::arm::beam_asm::tmp_mem_ref(1))?;
         encoder.add_imm(
             Gpr::x(3),
             Gpr::x(3),
             crate::bif::EXPORT_MFA_OFFSET as u16,
             false,
-        )?;
-        encoder.ldr_uoff(Gpr::x(1), Gpr::x(19), crate::arm::beam_asm::tmp_mem_ref(6))?;
-        encoder.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 32)?;
-        Ok(())
+        )
     })?;
     code.b(raise_exception_shared)?;
     code.bind(store)?;
     code.emit(|encoder| {
         // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:518-523, OTP-29.1.1.
-        // FCALLS may be 0 (`ERTS_VBUMP_ALL_REDS`); the next checked instruction
-        // yields. Returning here keeps the current code index, so the call that
-        // follows `process_flag(save_calls, _)` is not itself recorded.
         encoder.mov_reg(Gpr::x(25), Gpr::x(0))?;
-        encoder.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 32)?;
         encoder.ret(Gpr::x(30))
     })?;
     if gc_helper != 0 {
         // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:549-570 (gc_after_bif_call), OTP-29.1.1:
-        // the result (a term or the non-value) is spilled, the runtime is entered as for the
-        // BIF, and the collection roots the result, or the arguments when there is none; then
-        // check_bif_return looks at what it returned.
+        // the runtime is entered as for the BIF, and the collection roots the result, or the
+        // arguments when there is none; then check_bif_return looks at what it returned.
         code.bind(gc_after_bif)?;
+        crate::raise_frag::enter_runtime_frame(code)?;
         emit_enter_runtime(code, MAX_BIF_ARITY, RUNTIME_UPDATE)?;
         emit_gc_after_bif_call(code, gc_helper)?;
         emit_leave_runtime(code, MAX_BIF_ARITY, RUNTIME_UPDATE)?;
+        crate::raise_frag::leave_runtime_frame(code)?;
         code.b(check_return)?;
     }
     code.bind(trap)?;
     code.emit(|encoder| {
         // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:525-536 (check_bif_return, `trap`):
-        // push our return address to the Erlang stack (`emit_enter_erlang_frame`; the bl that
-        // entered this fragment left it in the host frame) and trap out: the BIF_TRAP macros
-        // all set up c_p->arity and c_p->current, so ARG3 = c_p->i for the simplified context
-        // switch.
-        encoder.ldr_uoff(Gpr::x(17), Gpr::sp(), 8)?;
-        encoder.str_pre(Gpr::x(17), Gpr::x(20), -8)?;
-        encoder.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 32)?;
+        // push our return address to the Erlang stack (`emit_enter_erlang_frame`) and trap
+        // out: the BIF_TRAP macros all set up c_p->arity and c_p->current, so ARG3 = c_p->i
+        // for the simplified context switch.
+        encoder.str_pre(Gpr::x(30), Gpr::x(20), -8)?;
         encoder.ldr_uoff(Gpr::x(2), Gpr::x(21), process::I as u32)
     })?;
     code.b(context_switch)?;
@@ -1418,8 +1314,10 @@ struct BifNifRuntime {
     context_switch: Label,
     /// `labels[do_schedule]`.
     do_schedule: Label,
-    /// Address of `the_active_code_index`.
-    the_active_code_index: usize,
+    /// `labels[raise_exception_shared]` (ARG2 = pc, ARG4 = MFA).
+    raise_exception_shared: Label,
+    /// `erts_printable_return_address(c_p, E)`, the error address of a raising BIF/NIF.
+    erts_printable_return_address: usize,
 }
 
 /// Emits `call_nif_early`, `call_nif_shared`, `call_bif_shared` (each with
@@ -1431,7 +1329,6 @@ fn emit_nif_fragments(
     code: &mut CodeBuffer,
     labels: NifFragmentLabels,
     runtime: BifNifRuntime,
-    raise_exception: arinsal_a64::buf::Label,
 ) -> Result<(), BufferError> {
     const ARG3: Gpr = Gpr::x(2);
     const PROCESS_I: u32 = process::I as u32;
@@ -1449,12 +1346,14 @@ fn emit_nif_fragments(
         erts_call_nif_early,
         context_switch,
         do_schedule,
-        the_active_code_index,
+        raise_exception_shared,
+        erts_printable_return_address,
     } = runtime;
     let runtime_tail = EpilogueTargets {
         context_switch,
         do_schedule,
-        the_active_code_index,
+        raise_exception_shared,
+        erts_printable_return_address,
     };
     let prologue = crate::common::beam_asm_h::BEAM_ASM_FUNC_PROLOGUE_SIZE;
 
@@ -1494,7 +1393,7 @@ fn emit_nif_fragments(
         encoder.mov_const(Gpr::x(17), beam_jit_call_nif as u64)?;
         encoder.blr(Gpr::x(17))
     })?;
-    emit_bif_nif_epilogue(code, &runtime_tail, raise_exception)?;
+    emit_bif_nif_epilogue(code, &runtime_tail)?;
 
     // call_bif_shared: ARG2 = BIF MFA, ARG3 = I (need not point past an MFA), ARG4 = the
     // function to call. "Heavy" BIFs need up-to-date `c_p->i`, `c_p->current` and
@@ -1522,7 +1421,7 @@ fn emit_nif_fragments(
         // emit_leave_runtime_frame.
         encoder.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 16)
     })?;
-    emit_bif_nif_epilogue(code, &runtime_tail, raise_exception)?;
+    emit_bif_nif_epilogue(code, &runtime_tail)?;
 
     // dispatch_bif: c_p->i points into the trampoline of an ErtsNativeFunc, right after the
     // `info` structure.
@@ -1577,36 +1476,19 @@ fn emit_nif_fragments(
 struct EpilogueTargets {
     context_switch: Label,
     do_schedule: Label,
-    the_active_code_index: usize,
+    raise_exception_shared: Label,
+    erts_printable_return_address: usize,
 }
 
-fn emit_bif_nif_epilogue(
-    code: &mut CodeBuffer,
-    tail: &EpilogueTargets,
-    raise_exception: arinsal_a64::buf::Label,
-) -> Result<(), BufferError> {
+fn emit_bif_nif_epilogue(code: &mut CodeBuffer, tail: &EpilogueTargets) -> Result<(), BufferError> {
     const ARG3: Gpr = Gpr::x(2);
     const PROCESS_I: u32 = process::I as u32;
     const PROCESS_FREASON: u32 = process::FREASON as u32;
     const PROCESS_FLAGS: u32 = process::FLAGS as u32;
-    // `active_code_ix` (beam_asm.hpp) and SUPER_TMP.
-    const ACTIVE_CODE_IX: Gpr = Gpr::x(24);
     const SUPER_TMP: Gpr = Gpr::x(17);
     // Another process may have loaded new code and notified this one through the call, so the
     // active code index is reloaded with the rest (`Update::eCodeIndex`).
-    emit_leave_runtime(code, 6, RUNTIME_UPDATE)?;
-    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:559-568 (emit_leave_runtime,
-    // `eCodeIndex`), OTP-29.1.1: keep ERTS_SAVE_CALLS_CODE_IX while saving calls.
-    code.emit(|encoder| {
-        encoder.mov_const(SUPER_TMP, tail.the_active_code_index as u64)?;
-        encoder.ldr_uoff(Gpr::w(17), SUPER_TMP, 0)?;
-        encoder.cmp_imm(
-            ACTIVE_CODE_IX,
-            crate::bif::ERTS_SAVE_CALLS_CODE_IX as u16,
-            false,
-        )?;
-        encoder.csel(ACTIVE_CODE_IX, ACTIVE_CODE_IX, SUPER_TMP, Cond::Eq)
-    })?;
+    emit_leave_runtime(code, 6, RUNTIME_UPDATE.union(Update::CODE_INDEX))?;
     let check_trap = code.new_label();
     let trap = code.new_label();
     let error = code.new_label();
@@ -1648,18 +1530,22 @@ fn emit_bif_nif_epilogue(
     code.emit(|encoder| encoder.ldr_uoff(ARG3, Gpr::x(21), PROCESS_I))?;
     code.b(tail.context_switch)?;
     code.bind(error)?;
-    // raise_exception_shared with bif_mfa = c_p->current (set by call_bif_shared or
-    // beam_jit_call_nif); the
-    // exception pc is the continuation on E (erts_printable_return_address), which the raise
-    // fragment reads behind its host frame.
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:705-718 (emit_bif_nif_epilogue,
+    // `error`), OTP-29.1.1: the error address is the printable return address on E and the
+    // BIF MFA is `c_p->current` (set by call_bif_shared or beam_jit_call_nif).
+    code.emit(|encoder| encoder.mov_reg(Gpr::x(1), Gpr::x(20)))?;
+    emit_enter_runtime(code, 6, Update::NONE)?;
     code.emit(|encoder| {
-        encoder.ldr_uoff(Gpr::x(9), Gpr::x(20), 0)?;
-        encoder.str_uoff(Gpr::x(9), Gpr::x(19), tmp_mem_offset(6))?;
-        encoder.ldr_uoff(Gpr::x(30), Gpr::x(20), 0)?;
-        encoder.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -32)?;
-        encoder.mov_reg(Gpr::x(29), Gpr::sp())
+        encoder.mov_reg(Gpr::x(0), Gpr::x(21))?;
+        encoder.mov_const(SUPER_TMP, tail.erts_printable_return_address as u64)?;
+        encoder.blr(SUPER_TMP)
     })?;
-    code.b(raise_exception)?;
+    emit_leave_runtime(code, 6, Update::NONE)?;
+    code.emit(|encoder| {
+        encoder.mov_reg(Gpr::x(1), Gpr::x(0))?;
+        encoder.ldr_uoff(Gpr::x(3), Gpr::x(21), process::CURRENT as u32)
+    })?;
+    code.b(tail.raise_exception_shared)?;
 
     Ok(())
 }
@@ -1678,7 +1564,6 @@ fn emit_line_breakpoint_shared(
     let live_slot = tmp_mem_offset(0);
     let pc_slot = tmp_mem_offset(1);
     let stack_needed_slot = tmp_mem_offset(3);
-    let native_error_pc_slot = tmp_mem_offset(6);
 
     code.emit(|encoder| {
         // This Erlang frame keeps the call site's native continuation on E while the
@@ -1687,7 +1572,6 @@ fn emit_line_breakpoint_shared(
         encoder.str_uoff(Gpr::x(8), Gpr::x(19), live_slot)?;
         encoder.sub_imm(Gpr::x(0), Gpr::x(30), 8, false)?;
         encoder.str_uoff(Gpr::x(0), Gpr::x(19), pc_slot)?;
-        encoder.str_uoff(Gpr::x(0), Gpr::x(19), native_error_pc_slot)?;
         encoder.lsl_imm(Gpr::x(9), Gpr::x(8), 3)?;
         encoder.str_uoff(Gpr::x(9), Gpr::x(19), stack_needed_slot)?;
         // ARG4 = live; ARG3 = stack-needed + S_RESERVED * sizeof(Eterm) + HTOP.
@@ -1758,56 +1642,4 @@ fn emit_line_breakpoint_shared(
 
 fn tmp_mem_offset(index: usize) -> u32 {
     crate::arm::beam_asm::tmp_mem_ref(index)
-}
-
-/// The beam_run_process stub: `apply/3` on X0..X2 through `apply()`, then a tail branch
-/// to `Export.dispatch.addresses[active_code_ix]` (`emit_variable_apply(true)` +
-/// `emit_i_apply_only`, without leaving an Erlang frame: this stub is entered with the
-/// exit continuation in x30).
-// Port of erts/emulator/beam/jit/arm/instr_call.cpp:205-261 (emit_variable_apply,
-// emit_i_apply_only), erts/emulator/beam/beam_emu.c:693-694 (beam_run_process), OTP-29.1.1.
-fn emit_run_process_fragment(
-    code: &mut CodeBuffer,
-    apply: usize,
-    raise_exception: arinsal_a64::buf::Label,
-) -> Result<(), BufferError> {
-    let entry = code.new_label();
-    let dispatch = code.new_label();
-    code.bind(entry)?;
-    // Preserve LR across `apply()`: there is no Erlang frame to restore it from.
-    code.emit(|encoder| {
-        encoder.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -16)?;
-        encoder.mov_reg(Gpr::x(29), Gpr::sp())
-    })?;
-    let update = Update::HEAP_ALLOC
-        .union(Update::REDUCTIONS)
-        .union(Update::X_REGS);
-    emit_enter_runtime(code, 3, update)?;
-    code.emit(|encoder| {
-        encoder.mov_reg(Gpr::x(0), Gpr::x(21))?;
-        crate::arm::beam_asm::load_x_reg_array(encoder, Gpr::x(1))
-    })?;
-    code.adr(Gpr::x(2), entry)?;
-    code.emit(|encoder| {
-        encoder.mov_const(Gpr::x(3), 0)?;
-        encoder.mov_const(Gpr::x(17), apply as u64)?;
-        encoder.blr(Gpr::x(17))
-    })?;
-    emit_leave_runtime(code, 6, update)?;
-    code.emit(|encoder| encoder.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 16))?;
-    // A failed apply raised (current = erlang:apply/3), with the caller's continuation as the
-    // exception pc and the host frame the raise fragment pops, as the export trampoline does.
-    code.cbnz(Gpr::x(0), dispatch)?;
-    code.emit(|encoder| {
-        encoder.str_pre(Gpr::x(30), Gpr::x(20), -8)?;
-        encoder.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -32)?;
-        encoder.mov_reg(Gpr::x(29), Gpr::sp())
-    })?;
-    code.b(raise_exception)?;
-    code.bind(dispatch)?;
-    code.emit(|encoder| {
-        encoder.ldr_regoff(Gpr::x(14), Gpr::x(0), Gpr::x(24), 3)?;
-        encoder.br(Gpr::x(14))
-    })?;
-    Ok(())
 }

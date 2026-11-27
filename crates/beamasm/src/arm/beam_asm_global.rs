@@ -48,18 +48,6 @@ pub struct ProcessMainRuntime {
     pub active_code_index: usize,
 }
 
-#[derive(Clone, Copy)]
-struct ProcessMainLocalLabels {
-    context_switch_simplified: Label,
-    do_schedule: Label,
-}
-
-#[derive(Clone, Copy)]
-struct ProcessMainLocalOffsets {
-    context_switch_simplified: usize,
-    do_schedule: usize,
-}
-
 const C_P: Gpr = Gpr::x(21);
 const HTOP: Gpr = Gpr::x(23);
 const FCALLS: Gpr = Gpr::w(22);
@@ -162,7 +150,6 @@ global_labels! {
     IBreakpointTrampolineShared = "i_breakpoint_trampoline_shared",
     ILineBreakpointTrampolineShared = "i_line_breakpoint_trampoline_shared",
     ILineBreakpointCleanup = "i_line_breakpoint_cleanup",
-    RunProcess = "beam_run_process",
     SaveCallsExport = "save_calls_export",
     ApplyFunShared = "apply_fun_shared",
     UnloadedFun = "unloaded_fun",
@@ -173,8 +160,6 @@ global_labels! {
     CallNifYieldHelper = "call_nif_yield_helper",
     CallBifShared = "call_bif_shared",
     DispatchBif = "dispatch_bif",
-    // The export trampoline's raise path: pops its host frame, then `handle_error`.
-    RaiseExceptionFrame = "raise_exception_frame",
     BifIsEqExactShared = "bif_is_eq_exact_shared",
     BifIsNeExactShared = "bif_is_ne_exact_shared",
     IsEqExactListShared = "is_eq_exact_list_shared",
@@ -193,6 +178,8 @@ global_labels! {
     ProcessExit = "process_exit",
     ProcessMain = "process_main",
     ContextSwitch = "context_switch",
+    // Code of the `erts_beamasm` stub module (beam_jit_main.cpp:327-381), emitted with the
+    // global code here as `beam_run_process` is.
 }
 
 /// The arithmetic fragments, in the order [`crate::raise_frag::ArithFragments`] lists them.
@@ -217,7 +204,9 @@ pub(crate) const ARITH_LABELS: [GlobalLabels; 17] = [
 ];
 
 /// `ga->get_*()` entries every module calls: `dispatch_return`, `i_test_yield_shared`,
-/// `context_switch_simplified`, `do_schedule`, `garbage_collect` and `bs_init_bits_shared`.
+/// `context_switch_simplified`, `do_schedule`, `garbage_collect`, `bs_init_bits_shared`
+/// and the exception fragments (`raise_shared`, `raise_exception`,
+/// `raise_exception_null_exp`, `raise_exception_shared`, `i_func_info_shared`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct YieldEntries {
     /// `dispatch_return`.
@@ -232,6 +221,16 @@ pub struct YieldEntries {
     pub do_schedule: usize,
     /// `bs_init_bits_shared`, including the exiting-state handoff.
     pub bs_init_bits_shared: usize,
+    /// `raise_shared`: value in ARG1, stacktrace in ARG2.
+    pub raise_shared: usize,
+    /// `raise_exception`: x30 is the error address, ARG4 the BIF MFA.
+    pub raise_exception: usize,
+    /// `raise_exception_null_exp`: x30 is the error address.
+    pub raise_exception_null_exp: usize,
+    /// `raise_exception_shared`: ARG2 is the error address, ARG4 the BIF MFA.
+    pub raise_exception_shared: usize,
+    /// `i_func_info_shared`: x30 points four bytes into `ErtsCodeInfo`.
+    pub i_func_info_shared: usize,
 }
 
 /// erts `class BeamGlobalAssembler`: the one assembler of every global fragment.
@@ -262,9 +261,6 @@ pub struct BeamGlobalAssembler {
     pub(super) dispatch: DispatchRuntimeHelpers,
     /// Runtime addresses embedded by `emit_process_main`.
     process_main_runtime: ProcessMainRuntime,
-    /// The scheduler loop's `context_switch_simplified` and `do_schedule` entries.
-    process_main_local_labels: Option<ProcessMainLocalLabels>,
-    process_main_local_offsets: Option<ProcessMainLocalOffsets>,
     memory: Option<CodeMemory>,
     /// The offset of every bound label in `memory`, indexed by [`GlobalLabels`].
     ptrs: Vec<Option<usize>>,
@@ -307,8 +303,6 @@ impl BeamGlobalAssembler {
             wait_locked,
             dispatch,
             process_main_runtime,
-            process_main_local_labels: None,
-            process_main_local_offsets: None,
             memory: None,
             ptrs: Vec::new(),
         };
@@ -316,7 +310,6 @@ impl BeamGlobalAssembler {
         ga.emit_bs_init_bits_shared()?;
         ga.emit_dispatch_return()?;
         ga.emit_i_test_yield_shared()?;
-        ga.emit_context_switch_simplified()?;
         ga.emit_raise_fragments()?;
         ga.emit_catch_end_shared(dispatch.add_stacktrace)?;
         ga.emit_receive_fragments()?;
@@ -359,12 +352,6 @@ impl BeamGlobalAssembler {
             .iter()
             .map(|label| table.get(label).copied())
             .collect();
-        self.process_main_local_offsets =
-            self.process_main_local_labels
-                .map(|labels| ProcessMainLocalOffsets {
-                    context_switch_simplified: table[&labels.context_switch_simplified],
-                    do_schedule: table[&labels.do_schedule],
-                });
         // `ARINSAL_BEAMASM_DUMP`: the global fragments' code image and entry offsets, so the
         // fragments a profile samples can be listed like a module's code.
         if let Some(directory) = crate::dump::dump_directory() {
@@ -418,34 +405,6 @@ impl BeamGlobalAssembler {
         self.get(GlobalLabels::ProcessExit)
     }
 
-    /// The scheduler loop's `context_switch_simplified` entry.
-    // Port of erts/emulator/beam/jit/arm/process_main.cpp:269-290
-    // (BeamGlobalAssembler::emit_process_main), OTP-29.1.1.
-    pub fn get_process_main_context_switch_simplified(&self) -> usize {
-        let offset = self
-            .process_main_local_offsets
-            .expect("process_main entries are emitted")
-            .context_switch_simplified;
-        self.memory
-            .as_ref()
-            .expect("global code is placed")
-            .ptr_at(offset) as usize
-    }
-
-    /// The scheduler loop's `do_schedule` entry.
-    // Port of erts/emulator/beam/jit/arm/process_main.cpp:257-267
-    // (BeamGlobalAssembler::emit_process_main), OTP-29.1.1.
-    pub fn get_process_main_do_schedule(&self) -> usize {
-        let offset = self
-            .process_main_local_offsets
-            .expect("process_main entries are emitted")
-            .do_schedule;
-        self.memory
-            .as_ref()
-            .expect("global code is placed")
-            .ptr_at(offset) as usize
-    }
-
     /// The entries a module assembler calls (`BeamModuleAssembler::set_yield_fragments`).
     pub fn yield_entries(&self) -> YieldEntries {
         YieldEntries {
@@ -455,6 +414,11 @@ impl BeamGlobalAssembler {
             garbage_collect: self.get(GlobalLabels::GarbageCollect),
             do_schedule: self.get(GlobalLabels::DoSchedule),
             bs_init_bits_shared: self.get(GlobalLabels::BsInitBitsShared),
+            raise_shared: self.get(GlobalLabels::Raise),
+            raise_exception: self.get(GlobalLabels::RaiseException),
+            raise_exception_null_exp: self.get(GlobalLabels::RaiseExceptionNullExp),
+            raise_exception_shared: self.get(GlobalLabels::RaiseExceptionShared),
+            i_func_info_shared: self.get(GlobalLabels::FuncInfoShared),
         }
     }
 
@@ -539,8 +503,8 @@ impl BeamGlobalAssembler {
         let process_exit = self.label(GlobalLabels::ProcessExit);
         let process_main = self.label(GlobalLabels::ProcessMain);
         let context_switch = self.label(GlobalLabels::ContextSwitch);
-        let context_switch_simplified_entry = self.code.new_label();
-        let do_schedule_entry = self.code.new_label();
+        let context_switch_simplified = self.label(GlobalLabels::ContextSwitchSimplified);
+        let do_schedule = self.label(GlobalLabels::DoSchedule);
         let start_time_i = std::mem::offset_of!(crate::SchedulerRegisters, start_time_i) as u32;
         let start_time = std::mem::offset_of!(crate::SchedulerRegisters, start_time) as u32;
         let registers_size = std::mem::size_of::<crate::SchedulerRegisters>();
@@ -693,13 +657,12 @@ impl BeamGlobalAssembler {
         code.b_cond(Cond::Eq, dispatch_bif).map_err(fail)?;
         code.emit(|e| e.br(ARG1)).map_err(fail)?;
 
+        // Processes jump to the exported entries below on the Erlang stack; they are separate
+        // from the `_local` labels so the loop never has to know which stack it is on.
         for (entry, local) in [
             (context_switch, context_switch_local),
-            (
-                context_switch_simplified_entry,
-                context_switch_simplified_local,
-            ),
-            (do_schedule_entry, do_schedule_local),
+            (context_switch_simplified, context_switch_simplified_local),
+            (do_schedule, do_schedule_local),
         ] {
             code.bind(entry).map_err(fail)?;
             emit_enter_runtime(
@@ -710,11 +673,6 @@ impl BeamGlobalAssembler {
             .map_err(fail)?;
             code.b(local).map_err(fail)?;
         }
-
-        self.process_main_local_labels = Some(ProcessMainLocalLabels {
-            context_switch_simplified: context_switch_simplified_entry,
-            do_schedule: do_schedule_entry,
-        });
         Ok(())
     }
 
@@ -722,10 +680,7 @@ impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:268-286
     // (BeamGlobalAssembler::emit_process_exit), OTP-29.1.1.
     fn emit_process_exit(&mut self) -> Result<(), ExecError> {
-        let do_schedule = self
-            .process_main_local_labels
-            .expect("process_main entries are emitted")
-            .do_schedule;
+        let do_schedule = self.label(GlobalLabels::DoSchedule);
         self.bind(GlobalLabels::ProcessExit)?;
         let update = Update::HEAP_ALLOC.union(Update::REDUCTIONS);
         emit_enter_runtime(&mut self.code, 6, update).map_err(fail)?;
@@ -863,100 +818,22 @@ impl BeamGlobalAssembler {
         self.code.b(context_switch).map_err(fail)
     }
 
-    /// Emits `i_test_yield_shared`: x2 holds the function's entry address. It falls through
-    /// into `context_switch_simplified`.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_i_test_yield_shared),
+    /// Emits `i_test_yield_shared`: x2 holds the function's entry address.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3086-3095 (emit_i_test_yield_shared),
     // OTP-29.1.1.
     fn emit_i_test_yield_shared(&mut self) -> Result<(), ExecError> {
+        let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
         self.bind(GlobalLabels::ITestYieldShared)?;
         self.code
             .emit(|e| {
                 e.sub_imm(ARG2, ARG3, CODE_MFA_BYTES, false)?;
                 e.add_imm(ARG3, ARG3, TEST_YIELD_RETURN_OFFSET as u16, false)?;
-                e.str_uoff(ARG3, C_P, PROCESS_I)?;
                 e.str_uoff(ARG2, C_P, PROCESS_CURRENT)?;
                 e.ldr_uoff(Gpr::w(9), ARG2, CODE_MFA_ARITY)?;
                 e.strb_uoff(TMP2, C_P, PROCESS_ARITY)
             })
-            .map_err(fail)
-    }
-
-    /// Emits `context_switch_simplified` (ARG3 is the resume PC) and `do_schedule`, the two
-    /// ways native code leaves to the scheduler loop. `context_switch_simplified` stores
-    /// `c_p->i`; an exiting process continues at `process_exit` with no live register,
-    /// any other saves its `c_p->arity` live X registers (copy_out_registers). `do_schedule`
-    /// saves nothing: `c_p->i`, `c_p->arity` and `c_p->arg_reg` are whatever the code that
-    /// jumped there left (erts_set_self_exiting points `c_p->i` at `beam_exit`; erts_hibernate
-    /// saved its three registers and collected with them as roots). Both then return to the
-    /// Rust scheduler loop, the stand-in for process_main's `schedule_next`, which takes
-    /// reds_used from `c_p->fcalls`.
-    // Port of erts/emulator/beam/jit/arm/process_main.cpp:93-99 (do_schedule_local), 119-162
-    // (context_switch_simplified_local) and 291-317 (`context_switch_simplified`,
-    // `do_schedule`), OTP-29.1.1.
-    fn emit_context_switch_simplified(&mut self) -> Result<(), ExecError> {
-        const TMP1_X: Gpr = Gpr::x(8);
-        let state = self.offsets.state;
-        let copy_out_registers = self.process_main_runtime.copy_out_registers;
-        let process_exit = self.label(GlobalLabels::ProcessExit);
-        let do_schedule = self.label(GlobalLabels::DoSchedule);
-        let not_exiting = self.code.new_label();
-        let do_schedule_local = self.code.new_label();
-        let update = Update::HEAP_ALLOC
-            .union(Update::REDUCTIONS)
-            .union(Update::X_REGS);
-        self.bind(GlobalLabels::ContextSwitchSimplified)?;
-        let code = &mut self.code;
-        emit_enter_runtime(code, 6, update).map_err(fail)?;
-        code.emit(|e| {
-            e.str_uoff(ARG3, C_P, PROCESS_I)?;
-            e.ldr_uoff(TMP1, C_P, state)?;
-            e.tst_imm(
-                TMP1,
-                u64::from(crate::common::process_offsets::ERTS_PSFLG_EXITING),
-            )
-        })
-        .map_err(fail)?;
-        code.b_cond(Cond::Eq, not_exiting).map_err(fail)?;
-        // Process exiting.
-        code.adr(TMP1_X, process_exit).map_err(fail)?;
-        code.emit(|e| {
-            e.str_uoff(TMP1_X, C_P, PROCESS_I)?;
-            e.strb_uoff(Gpr::wzr(), C_P, PROCESS_ARITY)?;
-            e.str_uoff(Gpr::xzr(), C_P, PROCESS_CURRENT)
-        })
-        .map_err(fail)?;
-        code.b(do_schedule_local).map_err(fail)?;
-        code.bind(not_exiting).map_err(fail)?;
-        // Copy out X registers.
-        code.emit(|e| {
-            e.mov_reg(ARG1, C_P)?;
-            crate::arm::beam_asm::load_x_reg_array(e, ARG2)?;
-            e.mov_const(SUPER_TMP, copy_out_registers as u64)?;
-            e.blr(SUPER_TMP)
-        })
-        .map_err(fail)?;
-        // The exit bridge spills the register-backed X registers again (XREG4/XREG5 are
-        // caller-saved): reload them so it stores what copy_out_registers saved.
-        emit_leave_runtime(code, 6, Update::X_REGS).map_err(fail)?;
-        code.b(do_schedule_local).map_err(fail)?;
-
-        code.bind(do_schedule).map_err(fail)?;
-        emit_enter_runtime(code, 6, update).map_err(fail)?;
-        code.bind(do_schedule_local).map_err(fail)?;
-        code.emit(|e| {
-            e.mov_const(Gpr::x(0), 1)?;
-            e.str_uoff(
-                Gpr::x(0),
-                SCHEDULER_REGS,
-                crate::arm::beam_asm::tmp_mem_ref(3),
-            )?;
-            e.mov_const(
-                Gpr::x(30),
-                crate::rt::arinsal_enter_native_return as *const () as u64,
-            )?;
-            e.ret(Gpr::x(30))
-        })
-        .map_err(fail)
+            .map_err(fail)?;
+        self.code.b(context_switch).map_err(fail)
     }
 }
 
@@ -1017,8 +894,6 @@ mod tests {
                 system_monitor_long_schedule: 0x7000,
                 active_code_index: 0x8000,
             },
-            process_main_local_labels: None,
-            process_main_local_offsets: None,
             memory: None,
             ptrs: Vec::new(),
         };
@@ -1033,15 +908,16 @@ mod tests {
         let main = assembler.label(GlobalLabels::ProcessMain);
         let exit = assembler.label(GlobalLabels::ProcessExit);
         let context_switch = assembler.label(GlobalLabels::ContextSwitch);
-        let local = assembler.process_main_local_labels.unwrap();
+        let context_switch_simplified = assembler.label(GlobalLabels::ContextSwitchSimplified);
+        let do_schedule = assembler.label(GlobalLabels::DoSchedule);
         let (words, table) = assembler.code.finish_with_labels().unwrap();
         let mut actual = format!(
             "# entries process_main={} process_exit={} context_switch={} context_switch_simplified={} do_schedule={}\n",
             table[&main],
             table[&exit],
             table[&context_switch],
-            table[&local.context_switch_simplified],
-            table[&local.do_schedule],
+            table[&context_switch_simplified],
+            table[&do_schedule],
         );
         let bytes = words
             .iter()

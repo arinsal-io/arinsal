@@ -136,10 +136,8 @@ impl PtabListBifData {
                             pid.push(*port_zero);
                         },
                         |id| {
-                            if id != 0
-                                && let Some(term) = Term::port(id)
-                            {
-                                pid.borrow_mut().push(term);
+                            if id != *port_zero {
+                                pid.borrow_mut().push(id);
                             }
                         },
                     );
@@ -176,12 +174,10 @@ impl PtabListBifData {
                         self.pid.push(term);
                     }
                 }),
-            (PtabListTable::Ports { .. }, PtabListSnapshot::Ports(snapshot)) => snapshot
+            (PtabListTable::Ports { port_zero, .. }, PtabListSnapshot::Ports(snapshot)) => snapshot
                 .scan_chunk_with(first, end, |id| {
-                    if id != 0
-                        && let Some(term) = Term::port(id)
-                    {
-                        self.pid.push(term);
+                    if id != *port_zero {
+                        self.pid.push(id);
                     }
                 }),
             _ => unreachable!("ptab list table and snapshot kinds match"),
@@ -201,6 +197,10 @@ impl PtabListBifData {
     fn inspect_deleted(&mut self, max_reds: u32) -> (u32, bool) {
         let chunks = &self.chunk;
         let pid = &mut self.pid;
+        let port_zero = match self.ptab.as_ref() {
+            Some(PtabListTable::Ports { port_zero, .. }) => Some(*port_zero),
+            _ => None,
+        };
         let (spent, done) = match self.snapshot.as_mut().unwrap() {
             PtabListSnapshot::Processes(snapshot) => {
                 snapshot.inspect_deleted_with(chunks, max_reds, |process_id| {
@@ -211,10 +211,8 @@ impl PtabListBifData {
             }
             PtabListSnapshot::Ports(snapshot) => {
                 snapshot.inspect_deleted_with(chunks, max_reds, |id| {
-                    if id != 0
-                        && let Some(term) = Term::port(id)
-                    {
-                        pid.push(term);
+                    if Some(id) != port_zero {
+                        pid.push(id);
                     }
                 })
             }

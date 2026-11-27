@@ -67,7 +67,7 @@ impl Vm {
         self.reg_prefix(crate::proc_create::MAX_REG)
     }
 
-    pub(super) fn eval_erlang_fun_builtin(
+    pub(crate) fn eval_erlang_fun_builtin(
         &mut self,
         function: &str,
         args: &[Term],

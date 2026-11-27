@@ -1278,7 +1278,7 @@ impl AllocUtil {
     fn new_mbc_block(&mut self, block_size: usize) -> Result<(usize, CarrierRef), AllocError> {
         self.cpool_alloc_block();
         if self.abandon
-            && (crate::sspa::progress_ops().is_managed)()
+            && arinsal_thr_progress::is_managed_thread()
             && let Some(crr) = self.cpool_fetch(block_size)
         {
             self.stat_mbc_cpool_fetch(crr);
@@ -1774,6 +1774,8 @@ impl AllocUtil {
             .unwrap_or(0);
         mbc_allocated <= percent_limit(mbc_size, self.options.acul)
             && allocated <= percent_limit(crr.size(), self.options.acul)
+            && (crr.thr_prgr() == cpool::THR_PRGR_INVALID
+                || arinsal_thr_progress::has_reached_value(crr.thr_prgr() as u64))
             && largest_free >= self.options.acfml
     }
 
@@ -4244,10 +4246,15 @@ impl Drop for AllocUtil {
     /// Port of the carrier destruction of erts_alcu_stop, erl_alloc_util.c, OTP-29.1.1: every
     /// carrier still on `mbc_list` / `sbc_list` is unmapped.
     fn drop(&mut self) {
-        let mut carriers = self.all_carriers();
-        carriers.extend(self.carriers_of(self.dc_list));
-        for crr in carriers {
+        for crr in self.all_carriers() {
             drop(carrier_region(crr));
+        }
+        // Port of erl_alloc_util.c (check_pending_dealloc_carrier), OTP-29.1.1.
+        // Retired carriers are outside the live lists. Drop has exclusive ownership of the list.
+        while self.dc_list.first != 0 {
+            let crr = Self::crr_unlinked(self.dc_list.first);
+            carrier_list_unlink(&mut self.dc_list, crr);
+            self.dealloc_mbc(crr);
         }
     }
 }
@@ -4868,19 +4875,9 @@ mod tests {
         }
     }
 
-    /// Thread progress of one managed thread that always has passed every value, so the pool
-    /// fetches (`erts_thr_progress_is_managed_thread`) and releases at once.
-    fn managed_progress() {
-        let _ = crate::sspa::install_progress_ops(crate::sspa::ProgressOps {
-            current: |_| 0,
-            later: || 2,
-            has_reached: |_, _| true,
-            is_managed: || true,
-        });
-    }
-
     /// A carrier pool and delayed-dealloc queues for `instances` instances.
     fn pool_parts(instances: usize) -> (Arc<CarrierPool>, Arc<[DdTail]>) {
+        crate::test_progress::register_current();
         let queues: Arc<[DdTail]> = (0..instances).map(|_| DdTail::new()).collect();
         for tail in queues.iter() {
             tail.init();
@@ -4894,7 +4891,6 @@ mod tests {
         ix: usize,
         parts: &(Arc<CarrierPool>, Arc<[DdTail]>),
     ) -> AllocUtil {
-        managed_progress();
         AllocUtil::new_for_instance(
             strategy,
             options,
@@ -4917,17 +4913,17 @@ mod tests {
     /// Hands the homecoming carriers queued for instance `ix` to it
     /// (`handle_delayed_dealloc`).
     fn take_homecomings(allocator: &mut AllocUtil, queues: &[DdTail]) -> usize {
-        let progress = crate::sspa::progress_ops();
         let tail = &queues[allocator.instance_index];
-        let mut head = crate::ddq::DdHead::new(tail, progress);
+        let mut head = crate::ddq::DdHead::new(tail);
         let mut taken = 0;
         for _ in 0..4 {
-            head.check_incoming(tail, progress);
+            head.check_incoming(tail);
             while let Some(node) = head.dequeue(tail) {
                 let carrier = homecoming_carrier(node).expect("only carriers were queued");
                 allocator.handle_homecoming(carrier);
                 taken += 1;
             }
+            crate::test_progress::advance();
         }
         taken
     }
@@ -5326,6 +5322,7 @@ mod tests {
 
         // Instance 7 frees until it abandons the carrier: it goes into the pool again and is
         // sent home, so crr->allctr names origin 3 with IN_POOL and HOMECOMING.
+        crate::test_progress::advance();
         b.free(big).unwrap();
         for allocation in fillers.iter().take(99) {
             b.free(*allocation).unwrap();
@@ -5362,15 +5359,6 @@ mod tests {
 
     #[test]
     fn emptied_pooled_carrier_waits_on_dc_list_for_thread_progress() {
-        static CURRENT: AtomicUsize = AtomicUsize::new(10);
-        crate::sspa::install_progress_ops(crate::sspa::ProgressOps {
-            current: |_| CURRENT.load(Ordering::Relaxed) as u64,
-            later: || 14,
-            has_reached: |_, value| CURRENT.load(Ordering::Relaxed) as u64 >= value,
-            is_managed: || true,
-        })
-        .ok()
-        .expect("first progress ops of this test process");
         let opts = AllocUtilOptions {
             sbct: 256 * 1024,
             mmbcs: 128 * 1024,
@@ -5382,6 +5370,7 @@ mod tests {
             ..Default::default()
         };
         let parts = pool_parts(4);
+        arinsal_thr_progress::erts_thr_progress_update();
         let mut a = pooled_instance(Strategy::AoffCbf, opts, 1, &parts);
         // Keep more than 100 allocated blocks in the non-main carrier: alloc_block resets the
         // counter to 1000, then each MBC free subtracts 10 before abandonment is checked.
@@ -5417,11 +5406,13 @@ mod tests {
         a.check_pending_dealloc_carrier(Some(&mut status));
         similar_asserts::assert_eq!(a.dc_list.first, carrier);
         assert!(status.need_thr_progress);
-        CURRENT.fetch_add(2, Ordering::Relaxed);
+        let target = AllocUtil::crr_unlinked(carrier).thr_prgr() as u64;
+        similar_asserts::assert_eq!(status.earliest_thr_progress, Some(target));
+        crate::test_progress::advance_to(target - 1);
         a.check_pending_dealloc_carrier(Some(&mut status));
         similar_asserts::assert_eq!(a.dc_list.first, carrier);
         assert!(status.need_thr_progress);
-        CURRENT.fetch_add(4, Ordering::Relaxed);
+        crate::test_progress::advance_to(target);
         a.check_pending_dealloc_carrier(None);
         similar_asserts::assert_eq!(a.dc_list.first, 0);
         similar_asserts::assert_eq!(

@@ -8,6 +8,7 @@ use arinsal_beamasm::{
 
 fn catch_module(labels: [u32; 2]) -> arinsal_beamasm::module::FinalizedModule {
     let mut assembler = BeamModuleAssembler::new();
+    assembler.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     assembler.emit_i_func_label(labels[0]).unwrap();
     assembler.allocate_zero(2, 0).unwrap();
     assembler.emit_catch(ArgVal::Y(0), labels[1]).unwrap();

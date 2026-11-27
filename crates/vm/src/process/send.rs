@@ -198,7 +198,7 @@ impl Process {
         let sender = self
             .self_pid()
             .ok_or_else(|| VmError::Unsupported("send requires a scheduled process".into()))?;
-        if target.as_port().is_some() {
+        if target.is_port() {
             crate::trace::emit_process(self, sender, crate::trace::SEND, "send", &[value, target]);
             return crate::port::process_send(self, ctx, target, value, suspend);
         }
@@ -266,13 +266,8 @@ impl Process {
                     Some(pid)
                 }
                 Some(crate::register::RegId::Port(id)) if crate::port::is_live(self, id) => {
-                    let port = Term::port(id).ok_or_else(|| {
-                        VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-                            arinsal_term::atoms::BADARG,
-                        )))
-                    })?;
                     let sent =
-                        crate::port::process_send(self, ctx.as_deref_mut(), port, value, suspend)?;
+                        crate::port::process_send(self, ctx.as_deref_mut(), id, value, suspend)?;
                     crate::trace::emit_process(
                         self,
                         sender,

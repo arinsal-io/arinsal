@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::thr_progress::ThreadEvent;
+use arinsal_thr_progress::ManagedThreadCallbacks;
 
 pub(crate) const ERTS_SSI_FLG_SLEEPING: u32 = 1 << 0;
 pub(crate) const ERTS_SSI_FLG_POLL_SLEEPING: u32 = 1 << 1;
@@ -52,6 +53,26 @@ impl ErtsSchedulerSleepInfo {
     /// `erts_check_io_interrupt(ssi->psi, 1)`.
     pub(crate) fn erts_check_io_interrupt(&self) {
         (self.psi)()
+    }
+}
+
+// Port of erl_process.c:3121-3160 (thr_prgr_wakeup, thr_prgr_prep_wait,
+// thr_prgr_wait, thr_prgr_fin_wait), OTP-29.1.1.
+impl ManagedThreadCallbacks for ErtsSchedulerSleepInfo {
+    fn wakeup(&self) {
+        erts_sched_poke(self, || self.erts_check_io_interrupt());
+    }
+
+    fn prepare_wait(&self) {
+        thr_prgr_prep_wait(self);
+    }
+
+    fn wait(&self) {
+        thr_prgr_wait(self);
+    }
+
+    fn finalize_wait(&self) {
+        thr_prgr_fin_wait(self);
     }
 }
 

@@ -10,7 +10,6 @@ use arinsal_beamasm::{
     module::{ArgVal, BeamModuleAssembler},
 };
 use similar_asserts::assert_eq;
-use std::cell::RefCell;
 
 /// `erts_garbage_collect_nobump` of these cases: their heaps always have room.
 extern "C" fn unreachable_gc() {
@@ -29,12 +28,11 @@ fn new_asm() -> BeamModuleAssembler {
     asm
 }
 
-thread_local! {
-    static SEEN: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-}
+/// What `float_hook` saw. A static: the hook runs on the test scheduler's thread.
+static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 
 extern "C" fn float_hook(_value: u64, resp: *mut f64) -> i32 {
-    SEEN.with(|seen| *seen.borrow_mut() = vec![0xfeed]);
+    *SEEN.lock().unwrap() = vec![0xfeed];
     // SAFETY: the fconv fragment passes the address of its temporary result slot.
     unsafe { resp.write(f64::from_bits(0x4009_21fb_5444_2d18)) };
     0
@@ -85,7 +83,7 @@ fn float_runtime_preserves_register_backed_values() {
     emit_fconv(&mut asm, ArgVal::X(0), 0, float_hook as BigToFloat).unwrap();
     finish(&mut asm);
     let registers = execute(asm, &[term, 0x222, 0x333, 0x444, 0x555, 0x666]);
-    SEEN.with(|seen| assert_eq!(&*seen.borrow(), &[0xfeed]));
+    assert_eq!(&*SEEN.lock().unwrap(), &[0xfeed]);
     assert_eq!(
         arinsal_beamasm::rt::fixture_words(&registers.x_reg_array[1..6]),
         [0x222, 0x333, 0x444, 0x555, 0x666]

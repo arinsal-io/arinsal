@@ -275,7 +275,7 @@ pub(crate) fn handle_cla(
         // `handle_cla` first makes the messages before this signal self-contained.
         let work = process
             .inbox
-            .copy_literal_area_references(&mut process.heap, &area)
+            .copy_literal_area_references(&area)
             .expect("a live literal-copy request has a valid message layout");
         cnt = cnt.saturating_add(
             (work.messages_scanned / 25)
@@ -2694,12 +2694,7 @@ fn dist_ctrl_info(process: &mut Process) -> Result<Term, VmError> {
                 .dist
                 .as_ref()
                 .filter(|_| entry.connected)
-                .and_then(|state| {
-                    state
-                        .port_id
-                        .and_then(Term::port)
-                        .or_else(|| state.owner.to_term())
-                })?;
+                .and_then(|state| state.port_id.or_else(|| state.owner.to_term()))?;
             Some((entry.name.clone(), cid))
         })
         .map(|(node, cid)| {

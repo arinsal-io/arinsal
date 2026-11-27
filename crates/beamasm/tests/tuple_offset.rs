@@ -18,6 +18,7 @@ fn native_get_tuple_element_handles_offset_past_ldr_range() {
     tuple[4096] = value;
 
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_raw(|e| e.mov_reg(Gpr::x(24), Gpr::x(30))).unwrap();
     asm.emit_i_get_tuple_element2(ArgVal::X(0), 4096 * 8, ArgVal::X(1))

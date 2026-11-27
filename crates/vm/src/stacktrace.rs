@@ -4,15 +4,13 @@
 //! `build_stacktrace`, `expand_error_value`) and error.h (`struct StackTrace`), OTP-29.1.1.
 
 use crate::{Process, VmError};
-use arinsal_etf::OwnedTerm;
 #[cfg(test)]
 use arinsal_term::TermBuilder;
 use arinsal_term::exc::Class;
 use arinsal_term::{
-    Atom, ErtsCodeMfa, HeapAlloc, HeapFactory, ProcessHeapHandle, TemporaryHeapFactory, Term,
-    TermKind, atoms, cons_at, from_owned, global_atoms, to_owned, tuple2_at, tuple4_at,
+    Atom, ErtsCodeMfa, HeapAlloc, HeapFactory, TemporaryHeapFactory, Term, TermKind, atoms,
+    cons_at, global_atoms, tuple2_at, tuple4_at,
 };
-use std::sync::Arc;
 
 /// `struct StackTrace` words after the bignum header: `freason`, `pc`, `current`, and `depth`
 /// with `max_depth` sharing one word (two C `int`s), as in erts/emulator/beam/error.h:222-230.
@@ -81,8 +79,8 @@ pub(super) enum BifArgs {
         values: [Term; 4],
         len: u8,
     },
-    /// Shared so a rebuilt trace never deep-clones a deeply nested argument.
-    Owned(Arc<OwnedTerm>),
+    /// More than four arguments: `save_stacktrace` takes them from `reg`.
+    Spilled,
 }
 
 impl BifArgs {
@@ -95,17 +93,7 @@ impl BifArgs {
                 len: args.len() as u8,
             });
         }
-        let elems = args
-            .iter()
-            .map(|term| {
-                to_owned(*term)
-                    .map_err(|error| VmError::Unsupported(format!("exception arg {error:?}")))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self::Owned(Arc::new(OwnedTerm::List {
-            elems,
-            tail: Box::new(OwnedTerm::Nil),
-        })))
+        Ok(Self::Spilled)
     }
 
     /// The argument terms when they are held inline (up to four).
@@ -113,19 +101,6 @@ impl BifArgs {
         match self {
             Self::Inline { values, len } => Some(&values[..usize::from(*len)]),
             _ => None,
-        }
-    }
-
-    fn to_terms(&self, heap: &mut impl HeapAlloc) -> Result<Vec<Term>, VmError> {
-        match self {
-            Self::Inline { values, len } => Ok(values[..usize::from(*len)].to_vec()),
-            Self::Owned(args) => {
-                let list = from_owned(args, heap)
-                    .map_err(|error| VmError::Unsupported(format!("exception args {error:?}")))?;
-                Ok(arinsal_term::term_sequence(list)
-                    .map(|terms| terms.to_vec())
-                    .unwrap_or_default())
-            }
         }
     }
 }
@@ -154,13 +129,7 @@ pub(super) enum TopFrame {
         info: BifErrorInfo,
     },
     /// A native BIF frame whose arguments are still live in the scheduler X registers.
-    BifRegisters {
-        module: Atom,
-        function: Atom,
-        arity: usize,
-        info: BifErrorInfo,
-    },
-    CurrentArgsWithInfo(Option<Term>, Box<OwnedTerm>),
+    BifRegisters { info: BifErrorInfo },
 }
 
 /// The first `arity` argument registers as a list on the process heap (HAlloc: young heap,
@@ -342,94 +311,6 @@ pub(super) fn save_stacktrace(
     gather_stacktrace(p, saved_trace);
 }
 
-/// Convert a live `TopFrame` into erts' `save_stacktrace` arguments.
-///
-/// Interpreter BIF failures still pass a `TopFrame` until they write only `freason`/`fvalue`.
-pub(super) fn save_from_top(
-    p: &mut Process,
-    pc: usize,
-    registers: &[Term],
-    top: Option<&TopFrame>,
-) -> Term {
-    let true_atom = Term::atom(arinsal_term::atoms::TRUE);
-    let mut owned_regs: Vec<Term> = Vec::new();
-    let mut bif_mfa: *const ErtsCodeMfa = std::ptr::null();
-    let mut args = true_atom;
-    match top {
-        Some(TopFrame::Bif {
-            module,
-            function,
-            args: bif_args,
-            info,
-        }) => {
-            apply_top_error_info(p, *info);
-            if let Ok(terms) = bif_args.to_terms(&mut ProcessHeapHandle(&mut p.heap)) {
-                owned_regs = terms;
-            }
-            let arity = owned_regs.len() as u32;
-            bif_mfa = export_mfa_ptr(*module, *function, arity);
-            args = true_atom;
-        }
-        Some(TopFrame::BifRegisters {
-            module,
-            function,
-            arity,
-            info,
-        }) => {
-            apply_top_error_info(p, *info);
-            bif_mfa = export_mfa_ptr(*module, *function, *arity as u32);
-            args = true_atom;
-        }
-        Some(TopFrame::CurrentArgsWithInfo(value, info)) => {
-            let info_term = {
-                let mut heap = ProcessHeapHandle(&mut p.heap);
-                from_owned(info.as_ref(), &mut heap).ok()
-            };
-            if let Some(info) = info_term {
-                p.heap.abi.exc.fvalue = crate::native_hooks::raw(info);
-                p.heap.abi.exc.freason |= arinsal_term::exc::EXF_HAS_EXT_INFO;
-            }
-            if value.is_some() {
-                p.heap.abi.exc.freason |= arinsal_term::exc::EXF_ARGLIST;
-            }
-            bif_mfa = std::ptr::null();
-            args = value.unwrap_or(true_atom);
-        }
-        None => {}
-    }
-    let regs = if owned_regs.is_empty() {
-        registers
-    } else {
-        owned_regs.as_slice()
-    };
-    save_stacktrace(p, pc, regs.as_ptr().cast(), bif_mfa, args);
-    crate::native_hooks::from_raw(p.heap.abi.ftrace)
-}
-
-fn apply_top_error_info(p: &mut Process, info: BifErrorInfo) {
-    match info {
-        BifErrorInfo::None | BifErrorInfo::Plain => {}
-        BifErrorInfo::Cause(cause) => {
-            p.heap.abi.exc.freason |= arinsal_term::exc::EXF_HAS_EXT_INFO;
-            p.heap.abi.exc.fvalue = crate::native_hooks::raw(cause);
-        }
-    }
-}
-
-fn export_mfa_ptr(module: Atom, function: Atom, arity: u32) -> *const ErtsCodeMfa {
-    let entry = arinsal_term::export_get_or_make_stub(module, function, arity);
-    std::ptr::from_ref(entry.mfa())
-}
-
-/// Preserve the supplied `raise/3` trace in Args behind erts' negative StackTrace marker.
-///
-/// Port of erts/emulator/beam/bif.c (`raise_3`), OTP-29.1.1.
-pub(super) fn save_explicit(p: &mut Process, class: Class, trace: Term) -> Result<Term, VmError> {
-    let reason = class_to_freason(Some(class)) & !arinsal_beamasm::exc::EXF_SAVETRACE;
-    crate::raw::stacktrace::raise_3_store(&mut p.heap, reason, trace)
-        .ok_or_else(|| VmError::Unsupported("raise stacktrace list".into()))
-}
-
 /// The generic exit code of a class (`EXC_ERROR`, `EXC_EXIT`, `EXC_THROWN`), zero for none.
 // Port of erts/emulator/beam/error.h (EXC_ERROR, EXC_EXIT, EXC_THROWN), OTP-29.1.1.
 pub(crate) fn class_to_freason(class: Option<Class>) -> u64 {
@@ -440,19 +321,6 @@ pub(crate) fn class_to_freason(class: Option<Class>) -> u64 {
         Some(Class::Exit) => EXC_EXIT,
         Some(Class::Throw) => EXC_THROWN,
     }
-}
-
-/// The class of an exit code (`GET_EXC_CLASS`), `None` for no exception.
-pub(crate) fn class_from_freason(value: u64) -> Option<Class> {
-    use arinsal_beamasm::exc::{EXTAG_EXIT, EXTAG_THROWN, exc_class};
-    if value == 0 {
-        return None;
-    }
-    Some(match exc_class(value) {
-        EXTAG_EXIT => Class::Exit,
-        EXTAG_THROWN => Class::Throw,
-        _ => Class::Error,
-    })
 }
 
 /// Whether the saved `ftrace` tuple's `pc`, `current` or `trace[]` names `module`.
@@ -506,11 +374,6 @@ fn ftrace_parts(term: Term) -> Option<(Term, Term, Term)> {
         return None;
     }
     Some((tuple.get(0)?, tuple.get(1)?, tuple.get(2)?))
-}
-
-/// True when `term` is a saved raw trace.
-pub(super) fn is_saved(term: Term) -> bool {
-    ftrace_parts(term).is_some_and(|(stack, _, _)| stack.bignum_digit_count().is_some())
 }
 
 /// Reads the saved exception word carried by the raw stacktrace in an exception tuple.
@@ -757,6 +620,8 @@ pub(super) fn atom_term(name: &str) -> Result<Term, VmError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arinsal_etf::OwnedTerm;
+    use arinsal_term::to_owned;
 
     #[test]
     fn erts_ftrace_uses_stacktrace_bignum_fields_and_three_tuple() {

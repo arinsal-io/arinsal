@@ -16,17 +16,17 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// The arm `beamasm_init`: the shared fragments and the run-process stub, whose code pointers
+/// The arm `beamasm_init`: the shared fragments and the `erts_beamasm` stub module, whose code pointers
 /// are published as erts' `beam_*` globals.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:243-397 (beamasm_init), OTP-29.1.1.
 pub(crate) fn beamasm_init() {
     // erts_exit(ERTS_ABORT_EXIT, ...) when the global code cannot be generated.
     let fragments = global_assembler().expect("beamasm_init: the arm fragments");
+    let stubs = erts_beamasm_module(fragments);
     crate::beam_jit_main::publish(&crate::beam_jit_main::BeamCodePtrs {
-        run_process: fragments.run_process().map_or(0, |(start, _)| start),
-        // arm's Rust process_main gives a call with no native caller the exit bridge as LR,
-        // the stack bottom erts marks with `beam_normal_exit`.
-        normal_exit: arinsal_beamasm::rt::arinsal_enter_native_return as *const () as usize,
+        run_process: stubs.run_process,
+        normal_exit: stubs.normal_exit,
+        continue_exit: stubs.continue_exit,
         export_trampoline: fragments.export_trampoline(),
         save_calls_export: fragments.save_calls_export(),
         save_calls_fun: fragments.save_calls_fun(),
@@ -37,14 +37,106 @@ pub(crate) fn beamasm_init() {
         // `beam_bif_export_trap = (ErtsCodePtr)bga->get_bif_export_trap()`
         // (beam_jit_main.cpp:393).
         bif_export_trap: fragments.bif_export_trap(),
-        // arm still enters these through the `raw.rs` global_asm stubs until its own
-        // erts_beamasm port; they are the `beam_*` CPs of BeamIsReturn*.
-        exception_trace: arinsal_beamasm::rt::arinsal_exception_trace as *const () as usize,
-        return_trace: arinsal_beamasm::rt::arinsal_return_trace as *const () as usize,
-        return_to_trace: arinsal_beamasm::rt::arinsal_return_to_trace as *const () as usize,
-        call_trace_return: arinsal_beamasm::rt::arinsal_call_trace_return as *const () as usize,
+        exception_trace: stubs.exception_trace,
+        return_trace: stubs.return_trace,
+        return_to_trace: stubs.return_to_trace,
+        call_trace_return: stubs.call_trace_return,
     });
-    arinsal_beamasm::set_process_main_labels(fragments.dispatch_nif(), fragments.dispatch_bif());
+}
+
+/// The `beam_*` addresses that are entries of the `erts_beamasm` stub module.
+struct BeamAsmStubs {
+    run_process: usize,
+    normal_exit: usize,
+    continue_exit: usize,
+    exception_trace: usize,
+    return_trace: usize,
+    return_to_trace: usize,
+    call_trace_return: usize,
+}
+
+/// The `erts_beamasm` module of `beamasm_init`: per stub a function of its own
+/// (`aligned_label` + `i_func_info(erts_beamasm, Name, Arity)` + entry label + the stub
+/// instruction), whose entry label is the stub's address. The module lives as long as the
+/// emulator (erts never frees `bma`).
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:256-381 (beamasm_init: `operands`,
+// `bma->emit(...)`, `bma->codegen`, `*op.target = bma->getCode(op.operand)`), OTP-29.1.1.
+fn erts_beamasm_module(fragments: &BeamGlobalAssembler) -> BeamAsmStubs {
+    use arinsal_beamasm::module::BeamModuleAssembler;
+    use arinsal_term::atoms;
+    #[derive(Clone, Copy)]
+    enum Op {
+        IApplyOnly,
+        NormalExit,
+        ContinueExit,
+        ReturnTrace,
+        ReturnToTrace,
+        CallTraceReturn,
+    }
+    let operands = [
+        (atoms::RUN_PROCESS, 3, Op::IApplyOnly),
+        (atoms::NORMAL_EXIT, 0, Op::NormalExit),
+        (atoms::CONTINUE_EXIT, 0, Op::ContinueExit),
+        (atoms::EXCEPTION_TRACE, 0, Op::ReturnTrace),
+        (atoms::RETURN_TRACE, 0, Op::ReturnTrace),
+        (atoms::RETURN_TO_TRACE, 0, Op::ReturnToTrace),
+        (atoms::CALL_TRACE_RETURN, 0, Op::CallTraceReturn),
+    ];
+    // `ERTS_DECL_AM(erts_beamasm)`.
+    let mod_name = global_atoms()
+        .intern("erts_beamasm")
+        .expect("beamasm_init: the erts_beamasm atom");
+    let mut bma = BeamModuleAssembler::new();
+    bma.set_function_count(operands.len());
+    bma.set_yield_fragments(fragments.yield_entries());
+    let mut label = 1;
+    let mut entries = [0_u32; 7];
+    for (entry, &(name, arity, op)) in entries.iter_mut().zip(&operands) {
+        let func_label = label;
+        let entry_label = label + 1;
+        label += 2;
+        let emitted = bma
+            .emit_i_func_label(func_label)
+            .and_then(|()| {
+                bma.emit_i_func_info(
+                    func_label,
+                    raw_word(Term::atom(mod_name)),
+                    raw_word(Term::atom(name)),
+                    arity,
+                )
+            })
+            .and_then(|()| bma.emit_i_entry_label(entry_label))
+            .and_then(|()| match op {
+                Op::IApplyOnly => bma.emit_i_apply_only(),
+                Op::NormalExit => bma.emit_normal_exit(),
+                Op::ContinueExit => bma.emit_continue_exit(),
+                Op::ReturnTrace => bma.emit_return_trace(),
+                Op::ReturnToTrace => bma.emit_i_return_to_trace(),
+                Op::CallTraceReturn => bma.emit_i_call_trace_return(),
+            });
+        // erts_exit(ERTS_ABORT_EXIT, ...) when the stubs cannot be generated.
+        emitted.unwrap_or_else(|error| panic!("beamasm_init: erts_beamasm stub: {error:?}"));
+        *entry = entry_label;
+    }
+    let module = Box::leak(Box::new(bma.finalize().unwrap_or_else(|error| {
+        panic!("beamasm_init: erts_beamasm codegen: {error:?}")
+    })));
+    let code = |index: usize| {
+        let label: u32 = entries[index];
+        *module
+            .entries
+            .get(&label)
+            .expect("erts_beamasm entry label") as usize
+    };
+    BeamAsmStubs {
+        run_process: code(0),
+        normal_exit: code(1),
+        continue_exit: code(2),
+        exception_trace: code(3),
+        return_trace: code(4),
+        return_to_trace: code(5),
+        call_trace_return: code(6),
+    }
 }
 
 /// `bga->get_process_main()`: the generated loop called by the normal scheduler thread.
@@ -105,9 +197,8 @@ fn global_assembler() -> Option<&'static arinsal_beamasm::beam_asm_global::BeamG
                             crate::raw::line_breakpoint::arinsal_beamasm_line_breakpoint_cleanup
                                 as *const () as usize,
                     },
-                    apply: crate::raw::beam_common_ffi::apply as *const () as usize,
-                    call_error_handler: crate::native_helpers::arinsal_beamasm_call_error_handler
-                        as *const () as usize,
+                    call_error_handler: crate::beam_common::call_error_handler_abi as *const ()
+                        as usize,
                     beam_jit_call_nif: crate::beam_jit_common::beam_jit_call_nif as *const ()
                         as usize,
                     beam_jit_call_bif: crate::beam_jit_common::beam_jit_call_bif as *const ()
@@ -115,13 +206,10 @@ fn global_assembler() -> Option<&'static arinsal_beamasm::beam_asm_global::BeamG
                     add_stacktrace: crate::beam_common::add_stacktrace as *const () as usize,
                     erts_call_nif_early: crate::natives::nif::erts_call_nif_early as *const ()
                         as usize,
-                    the_active_code_index: std::ptr::from_ref(
-                        &crate::code_ix::the_active_code_index,
-                    ) as usize,
                     erts_generic_breakpoint: crate::trace_bp::erts_generic_breakpoint as *const ()
                         as usize,
-                    debug_bp_error_handler: crate::beam_common::call_error_handler_abi as *const ()
-                        as usize,
+                    erts_printable_return_address:
+                        crate::beam_jit_common::erts_printable_return_address as *const () as usize,
                 },
                 arinsal_beamasm::beam_asm_global::ProcessMainRuntime {
                     schedule: arinsal_beamasm::rt::erts_schedule as *const () as usize,
@@ -148,8 +236,6 @@ fn global_assembler() -> Option<&'static arinsal_beamasm::beam_asm_global::BeamG
 
 static MODULES: AtomicU64 = AtomicU64::new(0);
 static NATIVE: AtomicU64 = AtomicU64::new(0);
-static NATIVE_CALLS: AtomicU64 = AtomicU64::new(0);
-static NATIVE_YIELDS: AtomicU64 = AtomicU64::new(0);
 static PRINTED: AtomicBool = AtomicBool::new(false);
 fn lifetime_trace_enabled() -> bool {
     crate::native_bridge::lifetime_trace_enabled()
@@ -902,10 +988,6 @@ impl ModuleEnv for VmModuleEnv<'_> {
         Ok(index)
     }
 
-    fn raise_class_helper(&self) -> usize {
-        crate::beam_common::erts_sanitize_freason as *const () as usize
-    }
-
     fn raw_raise_helper(&self) -> usize {
         crate::exceptions::raw_raise as *const () as usize
     }
@@ -951,14 +1033,6 @@ impl ModuleEnv for VmModuleEnv<'_> {
             .yield_entries()
     }
 
-    fn raise_fragments(&self) -> (usize, usize, usize) {
-        let fragments = global_assembler().expect("VM global assembler is initialized");
-        (
-            fragments.raise_shared(),
-            fragments.raise_exception_shared(),
-            fragments.func_info_shared(),
-        )
-    }
     fn map_error_fragments(&self) -> Option<(usize, usize, usize)> {
         global_assembler().map(|fragments| {
             (
@@ -1026,9 +1100,6 @@ impl ModuleEnv for VmModuleEnv<'_> {
             .bitstring(bytes, bytes.len() * 8)
             .map(raw_word)
             .map_err(|error| format!("binary literal: {error:?}"))
-    }
-    fn exception_resolver(&self) -> arinsal_beamasm::catch::ExceptionResolver {
-        crate::beam_common::handle_error
     }
     fn fun_resolver(&self) -> arinsal_beamasm::fun::FunResolver {
         crate::native_helpers::arinsal_beamasm_fun_resolver
@@ -1408,38 +1479,13 @@ fn raw_word(term: Term) -> u64 {
     term.tagged_word()
 }
 
-/// Installs the arm trace-return hook in `extra_tmp[0]` (former `tmp_mem[5]`): arm's `return_trace`,
-/// `i_return_to_trace` and `i_call_trace_return` stubs call it (erts calls
-/// `beam_jit_return_to_trace` and friends by address instead).
-pub(crate) fn set_trace_return_hook(registers: &mut arinsal_beamasm::SchedulerRegisters) {
-    registers.extra_tmp[0] =
-        crate::native_helpers::arinsal_beamasm_native_trace_return as *const () as usize as u64;
-}
-
-pub(crate) fn count_native_call() {
-    // Debug statistics only: a counter shared by every scheduler thread is a contended
-    // cache line on the scheduling path.
-    if crate::debug_env::beamasm_stats() {
-        NATIVE_CALLS.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-pub(crate) fn count_native_yield() {
-    // Debug statistics only: a counter shared by every scheduler thread is a contended
-    // cache line on the scheduling path.
-    if crate::debug_env::beamasm_stats() {
-        NATIVE_YIELDS.fetch_add(1, Ordering::Relaxed);
-    }
-}
 pub(crate) fn print_stats() {
     if !crate::debug_env::beamasm_stats() || PRINTED.swap(true, Ordering::Relaxed) {
         return;
     }
     eprintln!(
-        "ARINSAL_BEAMASM_STATS modules={} native_functions={} native_calls={} native_yields={}",
+        "ARINSAL_BEAMASM_STATS modules={} native_functions={}",
         MODULES.load(Ordering::Relaxed),
         NATIVE.load(Ordering::Relaxed),
-        NATIVE_CALLS.load(Ordering::Relaxed),
-        NATIVE_YIELDS.load(Ordering::Relaxed),
     );
 }

@@ -29,7 +29,7 @@ fn fragments() -> &'static BeamGlobalAssembler {
                 sig_qs_save: std::mem::offset_of!(TestProcess, save) as u32,
                 message_term: 8,
                 state: 0,
-                def_arg_reg5: 0,
+                def_arg_reg5: arinsal_beamasm::test_sched::DEF_ARG_REG5_OFFSET,
             },
             unreachable,
             unreachable,
@@ -39,7 +39,7 @@ fn fragments() -> &'static BeamGlobalAssembler {
             wait,
             wait,
             Default::default(),
-            Default::default(),
+            arinsal_beamasm::test_sched::process_main_runtime(),
         )
         .unwrap()
     })
@@ -53,10 +53,17 @@ struct TestProcess {
     save: *const AtomicU64,
 }
 
-thread_local! {
-    /// The `next` field `sig_qs.save` names: the address of a message node `[next, term]`, or 0
-    /// at the end of the queue.
-    static SAVE_FIELD: AtomicU64 = const { AtomicU64::new(0) };
+/// The `next` field `sig_qs.save` names: the address of a message node `[next, term]`, or 0
+/// at the end of the queue. A static, not a thread local: the receive runs on the test
+/// scheduler's thread; [`serial`] keeps the tests of this binary apart.
+static SAVE_FIELD: AtomicU64 = AtomicU64::new(0);
+
+/// One receive test at a time: they share the queue fixtures.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// A queue of message nodes `[next, term]` with the save pointer at the first.
@@ -65,37 +72,34 @@ fn queue(terms: &[u64]) -> TestProcess {
     for &term in terms.iter().rev() {
         let node: &'static [AtomicU64; 2] =
             Box::leak(Box::new([AtomicU64::new(next), AtomicU64::new(term)]));
-        NODES.with(|nodes| nodes.borrow_mut().push(node));
+        NODES.lock().unwrap().push(node);
         next = std::ptr::from_ref(node).expose_provenance() as u64;
     }
-    SAVE_FIELD.with(|field| field.store(next, Ordering::Relaxed));
+    SAVE_FIELD.store(next, Ordering::Relaxed);
     TestProcess {
         header: ProcessHeader {
             fcalls: 10,
             ..ProcessHeader::default()
         },
-        save: SAVE_FIELD.with(std::ptr::from_ref),
+        save: std::ptr::from_ref(&SAVE_FIELD),
     }
 }
 
 /// The node at the save pointer.
 fn save_node() -> Option<&'static [AtomicU64; 2]> {
-    let address = SAVE_FIELD.with(|field| field.load(Ordering::Relaxed));
+    let address = SAVE_FIELD.load(Ordering::Relaxed);
     (address != 0).then(|| node_ref(std::ptr::with_exposed_provenance(address as usize)))
 }
 
 fn node_ref(node: *const [AtomicU64; 2]) -> &'static [AtomicU64; 2] {
-    let nodes = NODES.with(|nodes| nodes.borrow().clone());
+    let nodes = NODES.lock().unwrap().clone();
     nodes
         .into_iter()
         .find(|known| std::ptr::eq(*known, node))
         .expect("a node of the queue")
 }
 
-thread_local! {
-    static NODES: std::cell::RefCell<Vec<&'static [AtomicU64; 2]>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
+static NODES: std::sync::Mutex<Vec<&'static [AtomicU64; 2]>> = std::sync::Mutex::new(Vec::new());
 
 fn hooks() -> ReceiveHooks {
     ReceiveHooks {
@@ -157,10 +161,8 @@ extern "C" fn receive_helper(
 /// The term `decode_dist` gives an external message (term THE_NON_VALUE, 0).
 const DECODED: u64 = 0x404;
 
-thread_local! {
-    /// External messages `decode_dist` still treats as corrupt.
-    static CORRUPT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
+/// External messages `decode_dist` still treats as corrupt.
+static CORRUPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// `beam_jit_decode_dist`: writes [`DECODED`] as the term, or unlinks a corrupt message (the
 /// save pointer moves to the next node) and returns NULL.
@@ -171,9 +173,15 @@ extern "C" fn decode_dist(_: *mut ProcessHeader, msgp: *mut ErtsMessage) -> *mut
         0,
         "only external messages are decoded"
     );
-    if CORRUPT.with(|corrupt| corrupt.replace(corrupt.get().saturating_sub(1))) > 0 {
+    if CORRUPT
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            Some(n.saturating_sub(1))
+        })
+        .unwrap_or(0)
+        > 0
+    {
         let next = node[0].load(Ordering::Relaxed);
-        SAVE_FIELD.with(|field| field.store(next, Ordering::Relaxed));
+        SAVE_FIELD.store(next, Ordering::Relaxed);
         return std::ptr::null_mut();
     }
     node[1].store(DECODED, Ordering::Relaxed);
@@ -198,7 +206,7 @@ extern "C" fn remove(
 /// `erts_msgq_set_save_next`.
 extern "C" fn save_next(_: *mut ProcessHeader) {
     let next = save_node().expect("a message at the save pointer")[0].load(Ordering::Relaxed);
-    SAVE_FIELD.with(|field| field.store(next, Ordering::Relaxed));
+    SAVE_FIELD.store(next, Ordering::Relaxed);
 }
 
 extern "C" fn wait(process: *mut ProcessHeader, destination: usize) {
@@ -236,7 +244,9 @@ fn run(module: &FinalizedModule, label: u32, process: &mut TestProcess) -> ExitR
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn native_first_message() {
+    let _serial = serial();
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.emit_i_loop_rec(2, hooks()).unwrap();
@@ -256,6 +266,7 @@ fn native_first_message() {
 
 fn first_message_module() -> FinalizedModule {
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.emit_i_loop_rec(2, hooks()).unwrap();
@@ -277,6 +288,7 @@ fn first_message_module() -> FinalizedModule {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn native_decodes_external_message() {
+    let _serial = serial();
     let module = first_message_module();
     let mut process = queue(&[0]);
     assert_eq!(run(&module, 1, &mut process), ExitReason::Returned);
@@ -290,10 +302,11 @@ fn native_decodes_external_message() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn native_restarts_after_corrupt_external_message() {
+    let _serial = serial();
     let module = first_message_module();
     let mut process = queue(&[0, 0x505]);
     process.header.fcalls = 20;
-    CORRUPT.with(|corrupt| corrupt.set(1));
+    CORRUPT.store(1, Ordering::Relaxed);
     assert_eq!(run(&module, 1, &mut process), ExitReason::Returned);
     assert_eq!(process.header.exc.fvalue, 0x505);
     assert_eq!(process.header.fcalls, 20 - 10 - 1);
@@ -302,7 +315,9 @@ fn native_restarts_after_corrupt_external_message() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn native_skip_then_match() {
+    let _serial = serial();
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(10).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.emit_i_loop_rec(11, hooks()).unwrap();
@@ -328,7 +343,9 @@ fn native_skip_then_match() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn native_wait_suspends_and_resumes() {
+    let _serial = serial();
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(20).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.emit_i_loop_rec(21, hooks()).unwrap();
@@ -355,7 +372,9 @@ fn native_wait_suspends_and_resumes() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn native_after_zero_timeout() {
+    let _serial = serial();
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(30).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.emit_wait_timeout_locked(ArgVal::Immediate(0), 31, hooks())
@@ -377,7 +396,9 @@ fn native_after_zero_timeout() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn native_recv_marker() {
+    let _serial = serial();
     let mut asm = BeamModuleAssembler::new();
+    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(40).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.emit_recv_marker_reserve(ArgVal::X(0), hooks()).unwrap();
@@ -405,5 +426,6 @@ fn native_recv_marker() {
 #[cfg(not(target_arch = "aarch64"))]
 #[test]
 fn native_first_message() {
+    let _serial = serial();
     assert_eq!(core::mem::size_of::<usize>(), 8);
 }

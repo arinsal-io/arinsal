@@ -437,6 +437,76 @@ await_waiting(Pid) ->
     similar_asserts::assert_eq!(expected, CallResult::Ok(OwnedTerm::Atom("true".into())));
 }
 
+/// `erts_process_memory` counts the target's own heap, its links and its monitors: the
+/// differences, not the sizes, are compared with erts.
+#[test]
+fn process_info_memory_counts_heap_links_and_monitors_match_otp_29() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping process_info memory differential test");
+        return;
+    };
+    let source = r#"
+-module(pinfo_memory_diff).
+-export([run/0]).
+run() ->
+    Self = self(),
+    Peers = [spawn(fun() -> receive stop -> ok end end) || _ <- lists:seq(1, 20)],
+    P = spawn_opt(fun() -> holder(Self) end, [{min_heap_size, 20000}]),
+    Big = spawn(fun() -> L = lists:seq(1, 50000), Self ! {big, self()},
+                         receive stop -> length(L) end end),
+    receive {big, Big} -> ok end,
+    M0 = mem(P),
+    call(P, {link, Peers}),
+    M1 = mem(P),
+    call(P, {unlink, Peers}),
+    M2 = mem(P),
+    call(P, {monitor, Peers}),
+    M3 = mem(P),
+    call(P, demonitor),
+    M4 = mem(P),
+    Result = {M1 > M0, M2 =:= M0, M3 > M0, M4 =:= M0, mem(Big) > mem(P) + 400000},
+    [Pid ! stop || Pid <- [P, Big | Peers]],
+    Result.
+mem(P) -> {memory, M} = process_info(P, memory), M.
+call(P, Req) -> P ! {Req, self()}, receive {done, P} -> ok end.
+holder(Parent) -> holder(Parent, []).
+holder(Parent, Refs) ->
+    receive
+        {{link, Ps}, From} -> [link(X) || X <- Ps], done(From), holder(Parent, Refs);
+        {{unlink, Ps}, From} -> [unlink(X) || X <- Ps], sync(), done(From), holder(Parent, Refs);
+        {{monitor, Ps}, From} ->
+            R = [monitor(process, X) || X <- Ps], done(From), holder(Parent, R);
+        {demonitor, From} -> [demonitor(R) || R <- Refs], done(From), holder(Parent, []);
+        stop -> ok
+    end.
+%% The unlink acknowledgements arrive as signals; a receive with a timeout handles them.
+sync() -> receive never -> ok after 20 -> ok end.
+done(From) -> From ! {done, self()}.
+"#;
+    let beam = reference
+        .compile_named("pinfo_memory_diff", source, &[])
+        .unwrap();
+    reference.load("pinfo_memory_diff", &beam).unwrap();
+    let expected = reference.call("pinfo_memory_diff", "run", &[]);
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    let actual = vm
+        .eval_scheduled("pinfo_memory_diff", "run", &[], 1)
+        .unwrap_or_else(|error| panic!("process_info memory scenario: {error}"));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
+    let t = OwnedTerm::Atom("true".into());
+    similar_asserts::assert_eq!(
+        expected,
+        CallResult::Ok(OwnedTerm::Tuple(vec![
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t
+        ]))
+    );
+}
+
 #[test]
 fn otp_6237_owner_exit_100_cycles_match_otp_29() {
     let Ok(reference) = RefErl::start() else {

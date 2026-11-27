@@ -288,7 +288,7 @@ impl BeamModuleAssembler {
     /// Passes a BEAM instruction PC and MFA to the shared exception fragment.
     // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:256-268
     // (emit_raise_exception(Label, const ErtsCodeMFA *)), OTP-29.1.1.
-    fn emit_raise_exception(
+    pub(super) fn emit_raise_exception(
         &mut self,
         instruction: arinsal_a64::buf::Label,
         mfa: &'static ErtsCodeMfa,
@@ -296,7 +296,7 @@ impl BeamModuleAssembler {
         self.code.adr(Gpr::x(1), instruction)?;
         self.code
             .emit(|e| e.mov_const(Gpr::x(3), mfa as *const ErtsCodeMfa as u64))?;
-        self.fragment_branch(self.raise_fragments.1)
+        self.fragment_branch(self.yield_fragments.raise_exception_shared)
     }
 
     /// Emits an external call through the current address in an export entry.

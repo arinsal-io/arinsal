@@ -90,7 +90,15 @@ fn forker_deq(port: &DriverPort, proto: &[u8; FORKER_FRAME_LEN]) -> usize {
 
 /// Port of sys_drivers.c:1713 (forker_sigchld): an asynchronous control of the spawn port
 /// `port_id`, as `command` is already the spawn driver's output.
-fn forker_sigchld(runtime: &crate::process::Runtime, port_id: u64, error: i32) {
+fn forker_sigchld(
+    runtime: &crate::process::Runtime,
+    port_id: Option<arinsal_term::Term>,
+    error: i32,
+) {
+    // erl_drv_port_control of THE_NON_VALUE finds no port.
+    let Some(port_id) = port_id else {
+        return;
+    };
     if let Some(port) = runtime
         .ports
         .get(port_id)
