@@ -502,10 +502,7 @@ fn erts_send_local_spawn_reply(
     if let Some(token) = token {
         envelope.attach_seq_token(Box::new(token));
     }
-    let scheduler = parent
-        .runtime
-        .ok_or_else(|| VmError::Unsupported("spawn requires a scheduler".into()))?
-        .scheduler()?;
+    let scheduler = parent.runtime.scheduler()?;
     scheduler
         .send(child, parent_pid, envelope)
         .map_err(|error| VmError::Unsupported(format!("spawn_reply: {error}")))
@@ -527,9 +524,7 @@ fn create_child(
     let (m, f, arity) = so.mfa.unwrap_or(mfa);
     // Port of erts/emulator/beam/erl_process.c (erl_create_process: erts_get_runq), OTP-29.1.1:
     // resolve the parent's run queue once and keep its non-owning runtime borrow through enqueue.
-    let runtime = parent
-        .runtime
-        .ok_or_else(|| VmError::Unsupported("spawn requires a scheduler".into()))?;
+    let runtime = parent.runtime;
     let scheduler = runtime.scheduler()?;
     let defaults = crate::natives::sys::gc_spawn_defaults(runtime);
     // `SPO_USE_ARGS`: the parsed values; otherwise H_MIN_SIZE, BIN_VH_MIN_SIZE, H_MAX_SIZE and
@@ -562,7 +557,7 @@ fn create_child(
     // in place.
     let system_proc = so.system_proc;
     let init_child = |child_pid: Pid, child: &mut Process| -> Result<(), VmError> {
-        child.set_runtime_with_min_bin_vheap_size(Some(runtime), min_bin_vheap as u64);
+        child.heap.set_min_bin_vheap_size(min_bin_vheap as u64);
         // Both active and user priority come from so->priority; a normal priority is the
         // absent flag (process_info reports `normal` for it).
         if priority != Priority::Normal {
@@ -628,8 +623,8 @@ fn create_child(
                     crate::proc_create::monitor_reference(id, monitor.alias, false),
                     monitor.priority,
                 ),
-                parent_pid.data(),
-                child_pid.data(),
+                parent_pid.into(),
+                child_pid.into(),
                 crate::proc_create::MonitorInfo::new(monitor.tag, None),
                 crate::proc_create::OriginMonitor::Process(crate::proc_create::OriginHalf),
             );
@@ -654,6 +649,7 @@ fn create_child(
         |heap_words, slot| {
             crate::proc_create::raw::initialize_spawned(
                 slot,
+                runtime,
                 3,
                 heap_words,
                 parent_alloc_ix,
@@ -777,9 +773,7 @@ fn is_process_executing_dirty(process: &Process, pid: Term) -> Result<Term, VmEr
     let Some(pid) = Pid::from_term(pid) else {
         return Err(badarg());
     };
-    let runtime = process
-        .runtime
-        .ok_or_else(|| VmError::Unsupported("process BIF requires a scheduler".into()))?;
+    let runtime = process.runtime;
     let dirty = runtime.scheduler()?.is_executing_dirty(pid);
     Ok(Term::atom(if dirty { atoms::TRUE } else { atoms::FALSE }))
 }

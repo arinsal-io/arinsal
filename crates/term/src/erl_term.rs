@@ -3,6 +3,9 @@
 use crate::Term;
 use crate::raw::{Cons, Tuple, Tuple2, boxed_header};
 
+/// `BIG_ARITY_MAX`. Defined next to the external format, which this crate builds on.
+pub use arinsal_etf::BIG_ARITY_MAX;
+
 /// The type of a valid term, `tag_val_def`.
 // Port of the *_DEF numbers in erts/emulator/beam/erl_term.h, OTP-29.1.1.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

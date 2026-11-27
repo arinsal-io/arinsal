@@ -188,7 +188,7 @@ fn lists_module_info_matches_erts_export_order() {
         let loaded = vm
             .eval_scheduled("code", "ensure_loaded", &[name], 1)
             .ok()
-            .is_some_and(|result| result.text.starts_with("{module,"));
+            .is_some_and(|result| result.text().starts_with("{module,"));
         if !loaded {
             assert_ne!(*module, "lists", "lists must load on both nodes");
             continue;

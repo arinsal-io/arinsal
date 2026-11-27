@@ -113,8 +113,8 @@ pub(crate) fn beam_catches_start_staging(code: &CodeIndexes) {
     let mut pools = code.bccix().pools();
     debug_assert!(!pools[src].is_staging && !pools[dst].is_staging);
     pools[dst] = pools[src].clone();
-    // The previous table of `dst` is dropped by the publish (`gc_old_vec`).
-    code.store_catch_vec(dst, Arc::clone(&pools[dst].beam_catches));
+    // The previous table of `dst` is dropped by both owners here (`gc_old_vec`).
+    code.store_staging_catch_vec(dst, Arc::clone(&pools[dst].beam_catches));
     pools[dst].is_staging = true;
 }
 
@@ -152,7 +152,7 @@ pub extern "C" fn beam_catches_cons(cp: usize, cdr: u32, _cdrpp: *mut *mut usize
                     .store(old.cdr.load(Ordering::Relaxed), Ordering::Relaxed);
             }
             let grown = Arc::new(grown);
-            code.store_catch_vec(code.staging(), Arc::clone(&grown));
+            code.store_staging_catch_vec(code.staging(), Arc::clone(&grown));
             p.beam_catches = grown;
         }
         let i = p.high_mark as usize;

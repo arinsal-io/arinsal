@@ -14,8 +14,8 @@ impl Task for Process {
     const STATE_IN_PREFIX: bool = true;
     const STATE_WORD_OFFSET: usize = arinsal_term::ProcessHeap::STATE_OFFSET;
 
-    fn state_word(&self) -> Option<&std::sync::atomic::AtomicU32> {
-        Some(&self.heap.abi.state)
+    fn set_signal_probe(&mut self, probe: arinsal_sched::SignalProbe<crate::process::Message>) {
+        crate::Process::set_signal_probe(self, Some(probe));
     }
 
     // Port of erts/emulator/beam/erl_process.h (`erts_atomic_t psd`), OTP-29.1.1.
@@ -39,23 +39,19 @@ impl Task for Process {
     fn init_in_place(&mut self, _pid: Pid) {
         self.bind_erts_prefix();
         self.inbox.init_in_place();
+        self.sig_cont_mut().init_in_place();
     }
 
-    // A process without a runtime exits at once in `run_task` and never reaches Erlang code.
     fn copy_in_registers(c_p: &mut CP<'_>, reg: &SchedulerData) {
         let process = c_p.task();
-        if process.runtime.is_some() {
-            reg.registers
-                .with(|reg| crate::beam_common::copy_in_registers(process, &mut reg.x_reg_array));
-        }
+        reg.registers
+            .with(|reg| crate::beam_common::copy_in_registers(process, &mut reg.x_reg_array));
     }
 
     fn copy_out_registers(c_p: &mut CP<'_>, reg: &SchedulerData) {
         let process = c_p.task();
-        if process.runtime.is_some() {
-            reg.registers
-                .with(|reg| crate::beam_common::copy_out_registers(process, &reg.x_reg_array));
-        }
+        reg.registers
+            .with(|reg| crate::beam_common::copy_out_registers(process, &reg.x_reg_array));
     }
 
     fn gc_nanoseconds(&self) -> u64 {
@@ -80,13 +76,9 @@ impl Task for Process {
                     - std::ptr::from_mut(process.native_header()).addr(),
                 crate::process::PROCESS_STATE_OFFSET
             );
-            // `c_p->common` is already present when `erts_schedule` traces the first schedule-in.
-            // Attach its direct view before trace emission, which reads trace flags and refs.
-            if process.signal_probe().is_none()
-                && let Some(probe) = ctx.signal_probe()
-            {
-                process.set_signal_probe(Some(probe));
-            }
+            // Port of erts/emulator/beam/erl_process.c:10195-10204 (erts_schedule: the
+            // long_message_queue flags under the main lock), OTP-29.1.1.
+            crate::natives::erts_debug::schedule_in_long_msgq(process);
             // Port of erts/emulator/beam/erl_process.c:10292 (erts_schedule: `if
             // (ERTS_IS_P_TRACED_FL(p, F_TRACE_SCHED...) || exiting) trace_schedule_in(p,
             // state)`), OTP-29.1.1.
@@ -109,7 +101,7 @@ impl Task for Process {
             // a dirty scheduler's job), OTP-29.1.1. A process that is exiting resumes its
             // exit (`p->i = beam_continue_exit`) without it.
             let dirty = ctx.scheduler_type().is_dirty();
-            if dirty || process.runtime.is_none() || process.dirty_exiting() || exiting {
+            if dirty || process.dirty_exiting() || exiting {
                 // An exiting process claimed for system work (ERTS_PSFLG_RUNNING_SYS) goes to
                 // ERTS_PSFLG_RUNNING: the cmpxchg of erl_process.c:10377-10404 never refuses an
                 // exiting process.
@@ -292,7 +284,10 @@ impl Task for Process {
     fn dirty_scheduler_data() -> SchedulerData {
         let esdp = SchedulerData::dirty();
         esdp.dirty_shadow_process
-            .set(Some(crate::erl_nfunc_sched::erts_init_dirty_shadow_proc()));
+            .set(Some(crate::erl_nfunc_sched::erts_init_dirty_shadow_proc(
+                crate::erl_init::erts_runtime()
+                    .expect("erl_init builds the runtime before init_scheduler_data"),
+            )));
         esdp
     }
 
@@ -302,7 +297,7 @@ impl Task for Process {
     fn delete_process(&mut self) {
         // erts_proc_sig_cleanup_queues frees pending messages before PSD and heap state.
         self.inbox = MessageQueue::default();
-        *self.sig_cont_mut() = Default::default();
+        self.sig_cont_mut().clear();
         // Port of erl_process.c:13415-13461 (delete_process): PSD data precedes off-heap and
         // heap cleanup; nfunc cleanup runs while its wrapper is still in the PSD.
         crate::trace::clear_save_calls(self);
@@ -349,18 +344,14 @@ impl Task for Process {
                     }
                 }
                 Payload::Signal(Signal::DistUnlink(op)) => {
-                    if let Some(runtime) = self.runtime {
-                        crate::dist::reply_dist_unlink_ack(runtime, &op);
-                    }
+                    let runtime = self.runtime;
+                    crate::dist::reply_dist_unlink_ack(runtime, &op);
                 }
                 // A spawn reply that reached the queue after exit handling: answered as when
                 // erts_proc_sig_send_dist_spawn_reply fails (dist.c:3090-3121).
                 Payload::Signal(Signal::DistSpawnReply(shared)) => {
-                    if let (Some(runtime), Some(data)) = (
-                        self.runtime,
-                        shared.0.downcast_ref::<crate::dist::DistSpawnReplyData>(),
-                    ) {
-                        crate::dist::spawn_reply_send_failed(runtime, data);
+                    if let Some(data) = shared.0.downcast_ref::<crate::dist::DistSpawnReplyData>() {
+                        crate::dist::spawn_reply_send_failed(self.runtime, data);
                     }
                 }
                 Payload::Signal(Signal::Unlink(id)) => {
@@ -395,15 +386,7 @@ impl Task for Process {
         {
             return;
         }
-        let Ok(scheduler) = self
-            .runtime
-            .as_ref()
-            .map(|runtime| runtime.scheduler())
-            .transpose()
-        else {
-            return;
-        };
-        let Some(scheduler) = scheduler else {
+        let Ok(scheduler) = self.runtime.scheduler() else {
             return;
         };
         for (requester, reply) in literal_replies {
@@ -607,16 +590,9 @@ impl Process {
         true
     }
 
-    /// The schedule-in checks before a process runs: a process with no runtime (the
-    /// in-process test harness) or one a dirty signal handler already exited is freed at
-    /// once (`false`); runnable-proc profiling records the process active.
+    /// The schedule-in checks before a process runs: one a dirty signal handler already
+    /// exited is freed at once (`false`); runnable-proc profiling records the process active.
     fn schedule_in_admit(&mut self, ctx: &mut RunCtx<'_, crate::Process>) -> bool {
-        if self.runtime.is_none() {
-            // A process with no node runtime (the in-process test harness) has no code to
-            // run; it ends at once.
-            ctx.erts_proc_exit_free(self);
-            return false;
-        }
         if self.dirty_exiting() {
             // Exited by a dirty signal handler while queued for a dirty scheduler: the exit
             // ran there, only the process structure remains to be released.
@@ -747,7 +723,7 @@ fn trace_schedule_in_procs(
     trace_flags: u32,
     exiting: bool,
 ) {
-    if process.runtime.is_some() && !process.dirty_exiting() {
+    if !process.dirty_exiting() {
         Process::trace_schedule_in(process, ctx, exiting);
     }
     if trace_flags & crate::trace::F_SENSITIVE == 0
@@ -776,9 +752,7 @@ fn trace_schedule_out_procs(
     {
         crate::trace::emit_process(process, ctx.pid(), crate::trace::RUNNING_PROCS, "out", &[]);
     }
-    if process.runtime.is_some()
-        && ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::FREE == 0
-    {
+    if ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::FREE == 0 {
         Process::trace_schedule_out(process, ctx, exiting);
     }
 }

@@ -161,3 +161,53 @@ fn demonitor_flush_drops_a_racing_dynamic_port_down() {
     let actual = vm.eval_scheduled(MODULE, "run", &[], 10).unwrap();
     similar_asserts::assert_eq!(expected, actual.term);
 }
+
+#[test]
+fn port_reply_fragment_words_match_otp() {
+    let reference = RefErl::start().expect("start OTP reference");
+    let scratch = ScratchDir::new();
+    let _driver = compile_driver(scratch.path(), &otp_root());
+    let driver_dir = scratch.path().to_str().expect("scratch path is UTF-8");
+    assert!(driver_dir.is_ascii() && !driver_dir.contains('"'));
+    let module = "port_reply_fragment_words_diff";
+    let source = r#"
+-module(port_reply_fragment_words_diff).
+-export([run/0]).
+
+run() ->
+    ok = erl_ddll:load_driver("{driver_dir}", "port_exit_race_drv"),
+    Parent = self(),
+    {Pid, Ref} = spawn_opt(fun() -> Parent ! {self(), probe()} end,
+                           [monitor, {message_queue_data, off_heap}, {min_heap_size, 28690}]),
+    Result = receive {Pid, Stats} -> Stats end,
+    receive {'DOWN', Ref, process, Pid, normal} -> Result end.
+
+probe() ->
+    Port = open_port({spawn_driver, "port_exit_race_drv"}, [binary]),
+    Before = stats(),
+    true = erlang:port_command(Port, <<"echo">>),
+    receive {Port, {data, <<"echo">>}} -> ok end,
+    After = stats(),
+    true = erlang:port_close(Port),
+    {Before, After}.
+
+stats() ->
+    {garbage_collection_info, Info} = process_info(self(), garbage_collection_info),
+    {garbage_collection, Gc} = process_info(self(), garbage_collection),
+    {proplists:get_value(mbuf_size, Info), proplists:get_value(minor_gcs, Gc)}.
+"#
+    .replace("{driver_dir}", driver_dir);
+    let beam = reference.compile_named(module, &source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let expected = match reference
+        .call_opts(module, "run", &[], &CallOptions::default())
+        .result
+    {
+        CallResult::Ok(term) => term,
+        other => panic!("OTP port reply failed: {other:?}"),
+    };
+    let mut vm = crate::common::node();
+    crate::common::load_fresh(&mut vm, &beam);
+    let actual = vm.eval_scheduled(module, "run", &[], 10).unwrap();
+    similar_asserts::assert_eq!(expected, actual.term);
+}

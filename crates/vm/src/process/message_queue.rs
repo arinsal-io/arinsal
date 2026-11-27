@@ -505,7 +505,7 @@ impl MessageQueue {
     /// queue (`remove_innerq_m_sig`) and freed (`erts_cleanup_messages`).
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_prep_msgq_for_inspection),
     // OTP-29.1.1.
-    pub(crate) fn prep_msgq_for_inspection(&mut self, runtime: Option<&Runtime>) {
+    pub(crate) fn prep_msgq_for_inspection(&mut self, runtime: &Runtime) {
         let mut field = self.entries.first_field();
         loop {
             let bad = match self.entries.at_mut(field) {
@@ -514,7 +514,7 @@ impl MessageQueue {
                 Some(Some(event)) => {
                     let message = queued_mut(event);
                     message.is_external()
-                        && !super::message::erts_proc_sig_decode_dist(runtime, message, true)
+                        && !super::message::erts_proc_sig_decode_dist(Some(runtime), message, true)
                 }
             };
             if bad {

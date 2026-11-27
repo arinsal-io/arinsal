@@ -6,11 +6,11 @@
 //! erl_process.c (erts_proc_exit_handle_link) and bif.c (link_opt, unlink_1), OTP-29.1.1.
 
 use super::{CtlHeap, badarg, local_pid_term};
-use crate::monitor_link::{ExternalPid, Link, node_type};
+use crate::monitor_link::{Link, node_type};
 use crate::node_tables;
 use crate::process::Message;
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::{Pid, Signal};
+use arinsal_sched::{Payload, Pid, Signal, plain_event_node};
 use arinsal_term::{Term, global_atoms};
 use std::sync::Arc;
 
@@ -65,57 +65,15 @@ pub(super) fn spawn_reply_link(
     runtime: &crate::process::Runtime,
     handle: u64,
     parent: Pid,
-    remote: ExternalPid,
+    remote: Term,
 ) -> Result<DistLinkHalf, crate::VmError> {
     let (_node, _connection_id, mld) = connection_of_handle(handle).ok_or_else(badarg)?;
     let (proc_half, dist_half) =
-        Link::create_external(node_type::LINK_DIST_PROC, parent.data(), remote);
+        Link::create_external(node_type::LINK_DIST_PROC, parent.into(), remote);
     if let Err(dist_half) = dist_half.dist_insert(&mld) {
         send_link_exit_noconnection(runtime, dist_half);
     }
     Ok(DistLinkHalf::new(proc_half))
-}
-
-/// `STORE_NC` of a decoded external pid: the key an external link has.
-pub(crate) fn external_pid(term: &OwnedTerm) -> Option<ExternalPid> {
-    let OwnedTerm::Pid {
-        node,
-        id,
-        serial,
-        creation,
-    } = term
-    else {
-        return None;
-    };
-    let sysname = global_atoms().intern(node).ok()?.0;
-    Some(ExternalPid {
-        sysname,
-        creation: *creation,
-        number: *id,
-        serial: *serial,
-    })
-}
-
-/// The pid term of an external pid, for the wire.
-pub(crate) fn external_pid_owned(pid: ExternalPid) -> Option<OwnedTerm> {
-    let node = global_atoms()
-        .text(arinsal_term::Atom(pid.sysname))?
-        .to_owned();
-    Some(OwnedTerm::Pid {
-        node,
-        id: pid.number,
-        serial: pid.serial,
-        creation: pid.creation,
-    })
-}
-
-/// The external pid term on a process heap (erts copies it out of the signal's fragment).
-pub(crate) fn external_pid_term<H: arinsal_term::HeapAlloc>(
-    heap: &mut H,
-    pid: ExternalPid,
-) -> Result<Term, crate::VmError> {
-    let owned = external_pid_owned(pid).ok_or_else(badarg)?;
-    arinsal_term::from_owned(&owned, heap).map_err(|_| badarg())
 }
 
 /// The node name, connection id and `mld` of the connection with handle `handle`.
@@ -186,7 +144,7 @@ pub(super) fn send_exit(
     nodename: u32,
     connection_id: u32,
     local: Pid,
-    remote: ExternalPid,
+    remote: Term,
     reason: Term,
 ) {
     send_exit_from(
@@ -207,13 +165,10 @@ fn send_exit_from(
     nodename: u32,
     connection_id: u32,
     from: Term,
-    remote: ExternalPid,
+    remote: Term,
     reason: Term,
 ) {
     let mut ctl = CtlHeap::new();
-    let Ok(remote) = ctl.external_pid(remote) else {
-        return;
-    };
     let built = if exit_payload_flag(nodename) {
         ctl.control(24, &[from, remote]).map(|c| (c, Some(reason)))
     } else {
@@ -231,19 +186,23 @@ fn send_exit_from(
 pub(super) fn incoming_link(
     runtime: &crate::process::Runtime,
     handle: u64,
-    proxy: Pid,
-    remote: ExternalPid,
+    remote: Term,
     to: Term,
 ) -> Result<(), crate::VmError> {
     let (_node, connection_id, mld) = connection_of_handle(handle).ok_or_else(badarg)?;
-    if let Some(to) = to.as_pid_data().map(Pid::from_data) {
+    if let Some(to) = Pid::from_term(to) {
         let (proc_half, dist_half) =
-            Link::create_external(node_type::LINK_DIST_PROC, to.data(), remote);
+            Link::create_external(node_type::LINK_DIST_PROC, to.into(), remote);
         let not_inserted = dist_half.dist_insert(&mld).err();
         let signal = Signal::DistLink(arinsal_sched::SharedPayload(Arc::new(DistLinkHalf::new(
             proc_half,
         ))));
-        if runtime.scheduler()?.signal(proxy, to, signal).is_ok() {
+        let node = Term::atom(arinsal_term::Atom(mld.nodename));
+        if runtime
+            .scheduler()?
+            .signal_ordered_node(remote, to, plain_event_node(node, Payload::Signal(signal)))
+            .is_ok()
+        {
             if let Some(dist_half) = not_inserted {
                 // Race: connection already down => send link exit.
                 send_link_exit_noconnection(runtime, dist_half);
@@ -274,22 +233,13 @@ pub(crate) fn send_link_exit_noconnection(runtime: &crate::process::Runtime, dis
         return;
     };
     let connection_id = view.external_dist().map_or(!0, |dist| dist.connection_id);
-    let to = Pid::from_data(local);
-    drop(dist_half);
+    let to = Pid::from_internal(local);
     let Ok(reason) = Message::copy_from(Term::atom(arinsal_term::atoms::NOCONNECTION)) else {
         return;
     };
     if let Ok(scheduler) = runtime.scheduler() {
-        let _ = scheduler.signal(
-            to,
-            to,
-            Signal::DistExit(Box::new(arinsal_sched::DistExitSignal {
-                from,
-                linked: true,
-                connection_lost: Some(connection_id),
-                reason,
-            })),
-        );
+        let node = Term::atom(super::ctl_external_pid(from).expect("external link PID"));
+        send_dist_exit(scheduler, node, from, to, true, Some(connection_id), reason);
     }
 }
 
@@ -310,26 +260,29 @@ pub(super) fn links_connection_down(
 /// Incoming `DOP_EXIT`/`DOP_PAYLOAD_EXIT` (`linked`) or `DOP_EXIT2`/`DOP_PAYLOAD_EXIT2`.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_link_exit and
 // erts_proc_sig_send_dist_exit), OTP-29.1.1.
-pub(super) fn incoming_exit(
-    runtime: &crate::process::Runtime,
-    proxy: Pid,
-    from: ExternalPid,
+pub(super) fn send_dist_exit(
+    scheduler: &arinsal_sched::Scheduler<crate::Process>,
+    node: Term,
+    from: Term,
     to: Pid,
     linked: bool,
+    connection_lost: Option<u32>,
     reason: Message,
-) -> Result<(), crate::VmError> {
+) {
     // A dead process takes the signal along (dist.c: "Process not alive").
-    let _ = runtime.scheduler()?.signal(
-        proxy,
+    let _ = scheduler.signal_ordered_node(
+        from,
         to,
-        Signal::DistExit(Box::new(arinsal_sched::DistExitSignal {
-            from,
-            linked,
-            connection_lost: None,
-            reason,
-        })),
+        plain_event_node(
+            node,
+            Payload::Signal(Signal::DistExit(Box::new(arinsal_sched::DistExitSignal {
+                from: arinsal_term::raw::InlineExternalPid::copy_from(from),
+                linked,
+                connection_lost,
+                reason,
+            }))),
+        ),
     );
-    Ok(())
 }
 
 /// Incoming `DOP_UNLINK_ID` (`ack == false`) or `DOP_UNLINK_ID_ACK`.
@@ -338,9 +291,8 @@ pub(super) fn incoming_exit(
 pub(super) fn incoming_unlink(
     runtime: &crate::process::Runtime,
     handle: u64,
-    proxy: Pid,
     id: u64,
-    remote: ExternalPid,
+    remote: Term,
     to: Pid,
     ack: bool,
 ) -> Result<(), crate::VmError> {
@@ -349,15 +301,21 @@ pub(super) fn incoming_unlink(
         nodename: mld.nodename,
         connection_id,
         local: to,
-        remote,
+        remote: arinsal_term::raw::InlineExternalPid::copy_from(remote),
         id,
     });
     let signal = if ack {
-        Signal::DistUnlinkAck(op.clone())
+        Signal::DistUnlinkAck(op)
     } else {
-        Signal::DistUnlink(op.clone())
+        Signal::DistUnlink(op)
     };
-    if runtime.scheduler()?.signal(proxy, to, signal).is_err() && !ack {
+    let node = Term::atom(arinsal_term::Atom(mld.nodename));
+    if let Err(error) = runtime.scheduler()?.signal_ordered_node(
+        remote,
+        to,
+        plain_event_node(node, Payload::Signal(signal)),
+    ) && let Signal::DistUnlink(op) = error.into_parts().1
+    {
         reply_dist_unlink_ack(runtime, &op);
     }
     Ok(())
@@ -374,9 +332,7 @@ pub(crate) fn reply_dist_unlink_ack(
     }
     // erts_dsig_send_unlink_ack: {DOP_UNLINK_ID_ACK, Id, Local, Remote}.
     let mut ctl = CtlHeap::new();
-    let Ok(remote) = ctl.external_pid(op.remote) else {
-        return;
-    };
+    let remote = op.remote.term();
     let Ok(id) = ctl.owned(&OwnedTerm::Int(op.id as i64)) else {
         return;
     };
@@ -390,7 +346,7 @@ pub(crate) fn reply_dist_unlink_ack(
 /// signal over the connection the link was made on, unless an unlink is pending.
 // Port of erts/emulator/beam/erl_process.c (erts_proc_exit_handle_link), OTP-29.1.1.
 pub(crate) fn proc_exit_handle_link(
-    runtime: Option<&crate::process::Runtime>,
+    runtime: &crate::process::Runtime,
     local: Pid,
     link: Link,
     reason: Term,
@@ -402,15 +358,10 @@ pub(crate) fn proc_exit_handle_link(
         .external_dist()
         .map(|dist| (dist.nodename, dist.connection_id));
     let deleted = link.dist_delete_other();
-    link.release_external(deleted);
-    if unlinking {
-        return;
+    if !unlinking && let (Some(remote), Some((nodename, connection_id))) = (remote, dist) {
+        send_exit(runtime, nodename, connection_id, local, remote, reason);
     }
-    let (Some(runtime), Some(remote), Some((nodename, connection_id))) = (runtime, remote, dist)
-    else {
-        return;
-    };
-    send_exit(runtime, nodename, connection_id, local, remote, reason);
+    link.release_external(deleted);
 }
 
 /// `link(Pid, Options)` for an external pid.
@@ -418,11 +369,11 @@ pub(crate) fn proc_exit_handle_link(
 pub(super) fn link_external(
     process: &mut crate::Process,
     ctx: &mut arinsal_sched::RunCtx<'_, crate::Process>,
-    node: &str,
-    target: OwnedTerm,
+    dep: &node_tables::DistEntryRef,
+    target: Term,
     priority: bool,
 ) -> Result<Term, crate::VmError> {
-    let remote = external_pid(&target).ok_or_else(badarg)?;
+    let remote = target;
     let me = ctx.pid();
     // `created` comes with the new link's dist half; an existing link being unlinked comes
     // with the connection it was made on and a prepared replacement (`pelnk`).
@@ -430,7 +381,7 @@ pub(super) fn link_external(
         let (mut link, dist_half) =
             process
                 .links
-                .lookup_create_external(node_type::LINK_DIST_PROC, me.data(), remote);
+                .lookup_create_external(node_type::LINK_DIST_PROC, me.into(), remote);
         let was_priority = link.view().is_priority();
         let unlinking = link.view().unlinking() != 0;
         link.set_priority(priority);
@@ -442,7 +393,7 @@ pub(super) fn link_external(
                 } else {
                     let old_connection = link.view().external_dist().map(|dist| dist.connection_id);
                     let (mut proc_half, dist_half) =
-                        Link::create_external(node_type::LINK_DIST_PROC, me.data(), remote);
+                        Link::create_external(node_type::LINK_DIST_PROC, me.into(), remote);
                     proc_half.view_mut().set_priority(priority);
                     (
                         None,
@@ -463,21 +414,20 @@ pub(super) fn link_external(
     if dist_half.is_none() && prepared.is_none() && !unlinking {
         return Ok(Term::atom(arinsal_term::atoms::TRUE));
     }
-    let runtime = process.runtime.ok_or_else(badarg)?;
-    match super::dsig_prepare(process, ctx, node)? {
+    let runtime = process.runtime;
+    match super::dsig_prepare(process, ctx, dep, true, true)? {
         super::DsigPrepare::NotAlive | super::DsigPrepare::NotConnected => {
-            let nodename = global_atoms().intern(node).map_err(|_| badarg())?.0;
             let mut dist_half = match (dist_half, prepared) {
                 (Some(dist_half), _) => dist_half,
                 // Unlinking an old link of an old connection: replace it with the prepared
                 // one (`erts_link_tree_replace`, then `erts_link_release(rlnk)`).
                 (None, Some((proc_half, dist_half))) => {
-                    replace_proc_half(process, &remote, proc_half, false);
+                    replace_proc_half(process, remote, proc_half, false);
                     dist_half
                 }
                 (None, None) => unreachable!("an existing link is replaced"),
             };
-            dist_half.view_mut().set_dead_dist(nodename);
+            dist_half.view_mut().set_dead_dist(dep.sysname.0);
             send_link_exit_noconnection(runtime, dist_half);
         }
         super::DsigPrepare::Connected {
@@ -488,7 +438,7 @@ pub(super) fn link_external(
                 (None, Some((proc_half, dist_half))) if old_connection != Some(connection_id) => {
                     // Unlinking an old link of an old connection: replace it, taking the old
                     // dist half out of its connection (`erts_link_dist_delete`).
-                    replace_proc_half(process, &remote, proc_half, true);
+                    replace_proc_half(process, remote, proc_half, true);
                     Some(dist_half)
                 }
                 (None, prepared) => {
@@ -496,7 +446,7 @@ pub(super) fn link_external(
                     if let Some((proc_half, dist_half)) = prepared {
                         Link::release_both(proc_half, dist_half);
                     }
-                    if let Some(mut link) = process.links.get_external_mut(&remote) {
+                    if let Some(mut link) = process.links.get_external_mut(remote) {
                         link.set_unlinking(0);
                     }
                     None
@@ -510,10 +460,10 @@ pub(super) fn link_external(
             }
             // erts_dsig_send_link: {DOP_LINK, Local, Remote}.
             let mut ctl = CtlHeap::new();
-            let target = ctl.owned(&target)?;
             let control = ctl.control(1, &[local_pid_term(me), target])?;
-            super::queue_outgoing_on(process, ctx, node, connection_id, control, None)?;
+            super::queue_outgoing_on(process, ctx, dep, connection_id, control, None)?;
         }
+        super::DsigPrepare::WouldSuspend => unreachable!("link allows suspension"),
     }
     Ok(Term::atom(arinsal_term::atoms::TRUE))
 }
@@ -523,7 +473,7 @@ pub(super) fn link_external(
 /// connection (`erts_link_release_both`), else alone (`erts_link_release`).
 fn replace_proc_half(
     process: &mut crate::Process,
-    remote: &ExternalPid,
+    remote: Term,
     proc_half: Link,
     delete_dist: bool,
 ) {
@@ -539,15 +489,12 @@ fn replace_proc_half(
 pub(super) fn unlink_external(
     process: &mut crate::Process,
     ctx: &mut arinsal_sched::RunCtx<'_, crate::Process>,
-    node: &str,
-    target: OwnedTerm,
+    dep: &node_tables::DistEntryRef,
+    target: Term,
 ) -> Result<Term, crate::VmError> {
-    let Some(remote) = external_pid(&target) else {
-        return Ok(Term::atom(arinsal_term::atoms::TRUE));
-    };
     let id = process.next_ref();
     let (connection_id, was_priority) = {
-        let Some(mut link) = process.links.get_external_mut(&remote) else {
+        let Some(mut link) = process.links.get_external_mut(target) else {
             return Ok(Term::atom(arinsal_term::atoms::TRUE));
         };
         if link.view().unlinking() != 0 {
@@ -566,26 +513,28 @@ pub(super) fn unlink_external(
     if was_priority {
         process.prio_item_deleted(crate::receive::PrioItemType::Link);
     }
-    let current = node_tables::find_dist_entry(node).and_then(|dep| {
+    let current = {
         let entry = dep.lock();
         matches!(
             entry.state,
             node_tables::ConnState::Connected | node_tables::ConnState::Pending
         )
         .then_some(entry.connection_id)
-    });
+    };
     // Not connected, or connected over another connection than the one the link was set up
     // on: nothing is sent and the link waits, unlinking, for its `noconnection` exit.
-    if current.is_some() && current == connection_id {
+    if let Some(cur_id) = current
+        && current == connection_id
+    {
         // erts_dsig_send_unlink: {DOP_UNLINK_ID, Id, Local, Remote}.
         let mut ctl = CtlHeap::new();
         let fields = [
             ctl.owned(&OwnedTerm::Int(id as i64))?,
             local_pid_term(ctx.pid()),
-            ctl.owned(&target)?,
+            target,
         ];
         let control = ctl.control(35, &fields)?;
-        super::queue_outgoing(process, ctx, node, control, None)?;
+        super::queue_outgoing_on(process, ctx, dep, cur_id, control, None)?;
     }
     Ok(Term::atom(arinsal_term::atoms::TRUE))
 }

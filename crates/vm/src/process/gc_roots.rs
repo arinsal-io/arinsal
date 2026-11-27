@@ -250,7 +250,11 @@ impl Process {
             }
             roots.push(&mut cold.apply_roots);
         }
-        for event in &mut self.sig_cont {
+        let sig_cont = arinsal_sched::SigCont::<arinsal_sched::Event<Message>>::new(
+            &mut self.heap.abi.sig_qs,
+            &mut self.sig_cont,
+        );
+        for event in sig_cont.into_iter_mut() {
             if let Some(message) = Self::sig_cont_message_mut(&mut event.payload) {
                 message.append_heap_roots_mut(&mut roots);
             }
@@ -297,8 +301,8 @@ impl Process {
     // Port of erts/emulator/beam/erl_gc.c:780-792 (garbage_collect), 688-715
     // (check_for_possibly_long_gc) and 500-603 (delay_garbage_collection), OTP-29.1.1.
     fn delay_for_dirty_gc(&mut self, need: usize) -> Option<u32> {
-        // Only a scheduled process can move to a dirty scheduler; a dirty scheduler collects.
-        if self.runtime.is_none() || arinsal_sched::current_scheduler_type().is_dirty() {
+        // A dirty scheduler collects in place.
+        if arinsal_sched::current_scheduler_type().is_dirty() {
             return None;
         }
         // erl_gc.h:26 (ERTS_POTENTIALLY_LONG_GC_HSIZE).

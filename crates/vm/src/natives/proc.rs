@@ -1161,15 +1161,12 @@ fn process_info_aux(
             // Suspend count wins over the waiting/runnable/running atom the
             // caller (local BIF or remote request) passed in.
             let rp = src.read(process);
-            match (rp.runtime.as_ref(), src) {
+            let runtime = rp.runtime;
+            match src {
                 // Port of erts/emulator/beam/erl_process.c:9304 (erts_process_state2status),
                 // OTP-29.1.1: another process is classified from its state word.
-                (Some(runtime), InfoSource::Other(_)) => {
-                    crate::atom_cache::put(runtime.remote_status(pid))
-                }
-                (Some(runtime), InfoSource::Caller | InfoSource::CallerForOther)
-                    if runtime.suspend_active(pid) =>
-                {
+                InfoSource::Other(_) => crate::atom_cache::put(runtime.remote_status(pid)),
+                InfoSource::Caller | InfoSource::CallerForOther if runtime.suspend_active(pid) => {
                     crate::atom_cache::put(runtime.remote_status(pid))
                 }
                 _ => status,
@@ -1425,7 +1422,6 @@ fn process_info_item_links(
     const MI_INC: usize = 50;
     let mut links = Vec::<ProcessInfoLinkInfo>::new();
     let mut heap_words = 0usize;
-    let kind_port = crate::monitor_link::node_type::LINK_PORT;
     let mut external = Vec::new();
     for node in process.links.iter() {
         if node.unlinking() != 0 {
@@ -1437,11 +1433,7 @@ fn process_info_item_links(
             heap_words += 2 + 4;
             continue;
         }
-        let entity = if node.kind() == kind_port {
-            Term::port(crate::proc_create::port_of_link_key(node.other()))
-        } else {
-            Pid::from_data(node.other()).to_term()
-        };
+        let entity = Some(node.other());
         if let Some(entity) = entity {
             if links.len() == links.capacity() {
                 links.reserve_exact(MI_INC);
@@ -1472,8 +1464,9 @@ fn process_info_item_links(
     for pid in external {
         info_unreserve(reserve, 6);
         result = info_produce(factory, process, *reserve, 6, |block| {
-            let node = arinsal_term::Node::new(arinsal_term::Atom(pid.sysname), pid.creation);
-            let entity = block.external_pid(node, pid.number, pid.serial);
+            let entity = block
+                .copy_struct(pid, 4)
+                .expect("an external PID occupies four heap words");
             block.cons(entity, result)
         });
     }
@@ -1498,7 +1491,7 @@ fn process_info_item_monitors(
         .iter()
         .filter_map(|monitor| match monitor.origin_state() {
             Some(crate::proc_create::OriginMonitor::Process(_)) => {
-                Pid::from_data(monitor.other()).to_term().map(Object::Term)
+                Some(Object::Term(monitor.other()))
             }
             Some(crate::proc_create::OriginMonitor::Distributed) if !monitor.spawn_pending() => {
                 crate::dist::remote_object(monitor.info()).map(Object::Remote)
@@ -1568,20 +1561,13 @@ fn process_info_item_monitored_by(
 ) -> Result<Term, VmError> {
     enum Item {
         Term(Term),
-        ExternalPid(arinsal_sched::ExternalPid),
+        ExternalPid(Term),
         Magic(arinsal_term::MagicBin),
     }
     let mut items = process
         .lt_monitors
         .iter()
-        .filter_map(|monitor| {
-            let term = if monitor.kind() == crate::monitor_link::node_type::MONITOR_PORT {
-                Term::port(monitor.other())
-            } else {
-                Pid::from_data(monitor.other()).to_term()
-            };
-            term.map(Item::Term)
-        })
+        .map(|monitor| Item::Term(monitor.other()))
         .collect::<Vec<_>>();
     for monitor in process
         .monitors
@@ -1593,7 +1579,7 @@ fn process_info_item_monitored_by(
                 items.push(Item::ExternalPid(origin.watcher));
             }
             None => {
-                if let Some(pid) = Pid::from_data(monitor.other()).to_term() {
+                if let Some(pid) = Some(monitor.other()) {
                     items.push(Item::Term(pid));
                 }
             }
@@ -1621,8 +1607,7 @@ fn process_info_item_monitored_by(
         result = info_produce(factory, process, *reserve, words, |block| {
             let term = match &item {
                 Item::Term(term) => *term,
-                Item::ExternalPid(pid) => crate::dist::external_pid_term(block.heap_alloc(), *pid)
-                    .map_err(|_| TermError::BadArg)?,
+                Item::ExternalPid(pid) => block.copy_struct(*pid, 4)?,
                 Item::Magic(owner) => block.magic_ref(owner.clone()),
             };
             Ok(block.cons(term, result))
@@ -2017,7 +2002,7 @@ fn gc_info_entries(
 #[inline(never)]
 fn process_info_item_registered_name(process: &Process, pid: Pid) -> Result<Term, VmError> {
     Ok({
-        let runtime = process.runtime.as_ref().ok_or_else(badarg)?;
+        let runtime = process.runtime;
         match runtime
             .scheduler()
             .map_err(|_| badarg())?
@@ -2361,12 +2346,7 @@ fn current_stacktrace(
 }
 
 pub(crate) fn live(process: &Process, pid: Pid) -> Result<bool, VmError> {
-    Ok(process
-        .runtime
-        .as_ref()
-        .ok_or_else(badarg)?
-        .scheduler()?
-        .lookup(pid))
+    Ok(process.runtime.scheduler()?.lookup(pid))
 }
 
 /// Charge the reductions of one `process_info` call (erl_bif_info.c:1601 and :1424, BUMP_REDS),
@@ -2455,7 +2435,7 @@ pub(crate) fn process_info_call(
     // erts publishes no pending signal before the sig-free try-lock
     // (erl_bif_info.c:1381-1417); a held monitor goes out with the next signal to its target.
     if readable {
-        let runtime = process.runtime.ok_or_else(badarg)?;
+        let runtime = process.runtime;
         let scheduler = runtime.scheduler()?;
         let read = scheduler.inspect_signal_free(pid, |target| {
             Some(process_info(
@@ -3339,11 +3319,7 @@ fn suspending_term(
     process: &mut Process,
     reserve: &mut usize,
 ) -> Result<Term, VmError> {
-    let rows = process
-        .runtime
-        .as_ref()
-        .map(|_| crate::suspend::suspending_of(process))
-        .unwrap_or_default();
+    let rows = crate::suspend::suspending_of(process);
     let extra = rows.len().checked_mul(6).ok_or_else(badarg)?;
     *reserve = reserve.checked_add(extra).ok_or_else(badarg)?;
     let mut result = Term::NIL;
@@ -3483,11 +3459,7 @@ pub(crate) fn trace(
             tracer = crate::trace::Tracer::Pid(pid);
         } else if target.as_port().is_some() {
             let id = target.as_port().unwrap();
-            if !process
-                .runtime
-                .as_ref()
-                .is_some_and(|runtime| runtime.ports.contains(id))
-            {
+            if !process.runtime.ports.contains(id) {
                 return Err(badarg());
             }
             tracer = crate::trace::Tracer::Port(id);
@@ -3517,27 +3489,23 @@ pub(crate) fn trace(
         }
         if !apply(process, ctx, pid) {
             // Port of erts/emulator/beam/erl_bif_trace.c:1172-1176 (already_traced), OTP-29.1.1.
-            if let Some(runtime) = process.runtime {
-                let group_leader = process
-                    .group_leader_pid(ctx.pid())
-                    .to_term()
-                    .unwrap_or(Term::NIL);
-                crate::utils::send_error_to_logger_str(
-                    runtime,
-                    ctx.pid(),
-                    group_leader,
-                    "** can only have one tracer per process\n",
-                );
-            }
+            let runtime = process.runtime;
+            let group_leader = process
+                .group_leader_pid(ctx.pid())
+                .to_term()
+                .unwrap_or(Term::NIL);
+            crate::utils::send_error_to_logger_str(
+                runtime,
+                ctx.pid(),
+                group_leader,
+                "** can only have one tracer per process\n",
+            );
             return Err(badarg());
         }
         1
     } else if spec.as_port().is_some() {
         let id = spec.as_port().unwrap();
-        let known = process
-            .runtime
-            .as_ref()
-            .is_some_and(|runtime| runtime.ports.contains(id));
+        let known = process.runtime.ports.contains(id);
         if !known {
             return Err(badarg());
         }
@@ -3567,13 +3535,7 @@ pub(crate) fn trace(
                 }
                 if matches!(spec_name, "all" | "existing") {
                     let mut ports: Vec<u64> = Vec::new();
-                    ports.extend(
-                        process
-                            .runtime
-                            .as_ref()
-                            .map(|runtime| runtime.ports.ids())
-                            .unwrap_or_default(),
-                    );
+                    ports.extend(process.runtime.ports.ids());
                     for port in &ports {
                         crate::trace::configure_port(
                             process,
@@ -3618,13 +3580,7 @@ pub(crate) fn trace(
             }
             Some("ports" | "existing_ports") => {
                 let mut ports: Vec<u64> = Vec::new();
-                ports.extend(
-                    process
-                        .runtime
-                        .as_ref()
-                        .map(|runtime| runtime.ports.ids())
-                        .unwrap_or_default(),
-                );
+                ports.extend(process.runtime.ports.ids());
                 for port in &ports {
                     crate::trace::configure_port(
                         process,
@@ -3675,11 +3631,7 @@ pub(crate) fn trace_session_create(
         }
         crate::trace::Tracer::Pid(pid)
     } else if let Some(id) = tracer_term.as_port() {
-        if !process
-            .runtime
-            .as_ref()
-            .is_some_and(|runtime| runtime.ports.contains(id))
-        {
+        if !process.runtime.ports.contains(id) {
             return Err(badarg());
         }
         crate::trace::Tracer::Port(id)
@@ -3809,7 +3761,7 @@ pub(crate) fn trace_session_info(
         if atom_name(item).as_deref() != Some("all") {
             return Err(badarg());
         }
-        let runtime = process.runtime.as_ref().ok_or_else(badarg)?;
+        let runtime = process.runtime;
         let state = runtime
             .session_monitors
             .lock()
@@ -4254,7 +4206,8 @@ fn trace_info_function(
         // trace_info_finisher phases 0-2), OTP-29.1.1.
         // Resumed after the last barrier, the caller builds the result again
         // (bif_trace_info_finish_trap).
-        let finish = process.runtime.and_then(|runtime| {
+        let finish = {
+            let runtime = process.runtime;
             let mut pending = runtime
                 .trace_finish
                 .lock()
@@ -4266,14 +4219,13 @@ fn trace_info_function(
                         && finish.result.is_none()
                 })
                 .map(|boxed| *boxed)
-        });
+        };
         let counters = if let Some(finish) = finish {
             (finish.timem_time, finish.timem_memory)
         } else {
             crate::trace_bp::prepare_timem_info(process, session, bp_function.local_ci, want);
             let finish = crate::trace_bp::TraceFinish::timem(bp_function.clone(), session);
-            let finish = advance_timem_trace_finish(process, ctx, finish)?;
-            (finish.timem_time.clone(), finish.timem_memory.clone())
+            return Err(advance_timem_trace_finish(process, ctx, finish));
         };
         info = crate::trace_bp::function_info(process, session, &bp_function, want, false);
         if let Some(time) = counters.0 {
@@ -4598,7 +4550,7 @@ pub(crate) fn with_code_mod_permission(
     let runtime = process.runtime;
     // `trace_info_state` and `finish_bp` are node state in erl_bif_trace.c. The caller
     // retries only after its runtime-owned finisher has completed all barrier stages.
-    let skip_seize = runtime.is_some_and(|runtime| {
+    let skip_seize = {
         let finish = runtime
             .trace_finish
             .lock()
@@ -4606,17 +4558,14 @@ pub(crate) fn with_code_mod_permission(
         finish.as_ref().is_some_and(|finish| {
             finish.resume_pid == Some(pid) && finish.stages.is_empty() && finish.result.is_none()
         })
-    });
-    if !skip_seize
-        && let Some(runtime) = &runtime
-        && !crate::natives::code::try_seize_code_mod_permission(runtime, process, pid)
-    {
+    };
+    if !skip_seize && !crate::natives::code::try_seize_code_mod_permission(runtime, process, pid) {
         return Err(crate::natives::bif::erts_bif_yield(
             process, bif_number, args,
         ));
     }
     let result = body(vm, process, ctx);
-    let pending_result = runtime.and_then(|runtime| {
+    let pending_result = {
         let finish = runtime
             .trace_finish
             .lock()
@@ -4625,7 +4574,7 @@ pub(crate) fn with_code_mod_permission(
             .as_ref()
             .filter(|finish| finish.resume_pid == Some(pid))
             .map(|finish| (finish.result, finish.result_term))
-    });
+    };
     let pending = pending_result.is_some();
     if matches!(result, Err(VmError::Yield)) && pending {
         // Port of erl_bif_trace.c:516 (`ERTS_BIF_YIELD_RETURN`) when `finish.result` is
@@ -4640,7 +4589,7 @@ pub(crate) fn with_code_mod_permission(
             process, bif_number, args,
         ));
     }
-    if !pending && let Some(runtime) = &runtime {
+    if !pending {
         crate::natives::code::release_code_mod_permission(runtime);
     }
     result
@@ -4736,15 +4685,14 @@ fn wait_code_barriers(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     finish: crate::trace_bp::TraceFinish,
-) -> Result<crate::trace_bp::TraceFinish, VmError> {
+) -> VmError {
     debug_assert!(
         finish
             .stages
             .iter()
             .all(|stage| *stage == crate::trace_bp::FinishStage::Wait)
     );
-    let mut vm = Vm {};
-    park_trace_finish(&mut vm, process, ctx, finish)
+    park_trace_finish(process, ctx, finish)
 }
 
 /// Runs the stages of a breakpoint update, each after a code barrier. Yields with the
@@ -4752,67 +4700,37 @@ fn wait_code_barriers(
 // Port of erts/emulator/beam/erl_bif_trace.c:535-590 (smp_bp_finisher) and 2052-2100
 // (trace_info_finisher), OTP-29.1.1.
 fn advance_trace_finish(
-    vm: &mut Vm,
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     finish: crate::trace_bp::TraceFinish,
     _barrier_passed: bool,
-) -> Result<crate::trace_bp::TraceFinish, VmError> {
-    park_trace_finish(vm, process, ctx, finish)
+) -> VmError {
+    park_trace_finish(process, ctx, finish)
 }
 
 fn park_trace_finish(
-    vm: &mut Vm,
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     mut finish: crate::trace_bp::TraceFinish,
-) -> Result<crate::trace_bp::TraceFinish, VmError> {
-    if let Some(runtime) = process.runtime {
-        finish.resume_pid = Some(ctx.pid());
-        finish.caller_exiting = false;
-        crate::suspend::suspend_self(process);
-        let mut pending = runtime
-            .trace_finish
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        debug_assert!(pending.is_none());
-        *pending = Some(Box::new(finish));
-        let finish = pending.as_deref().expect("trace finisher was installed");
-        crate::code_ix::erts_schedule_code_barrier_from_ctx(
-            ctx,
-            &finish.barrier,
-            resume_trace_finish,
-            std::ptr::from_ref(runtime).cast_mut().cast(),
-        );
-        return Err(VmError::Yield);
-    }
-    // No scheduler: erts_blocking_code_barrier between stages.
-    loop {
-        ctx.block_thread_progress(std::time::Duration::ZERO);
-        let Some(stage) = finish.stages.pop_front() else {
-            return Ok(finish);
-        };
-        dispatch_finish_stage(vm, process, &mut finish, stage);
-    }
-}
-
-/// Runs one stage with the runner of the finisher that owns it: `trace_info_finisher`
-/// phases for the call-counter stages, `erts_finish_breakpointing` for the rest.
-fn dispatch_finish_stage(
-    vm: &mut Vm,
-    process: &Process,
-    finish: &mut crate::trace_bp::TraceFinish,
-    stage: crate::trace_bp::FinishStage,
-) {
-    if matches!(
-        stage,
-        crate::trace_bp::FinishStage::TimemCommitBack
-            | crate::trace_bp::FinishStage::TimemConsolidate
-    ) {
-        run_timem_finish_stage(process, finish, stage);
-    } else {
-        run_finish_stage(vm, process, &finish.functions, stage);
-    }
+) -> VmError {
+    let runtime = process.runtime;
+    finish.resume_pid = Some(ctx.pid());
+    finish.caller_exiting = false;
+    crate::suspend::suspend_self(process);
+    let mut pending = runtime
+        .trace_finish
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    debug_assert!(pending.is_none());
+    *pending = Some(Box::new(finish));
+    let finish = pending.as_deref().expect("trace finisher was installed");
+    crate::code_ix::erts_schedule_code_barrier_from_ctx(
+        ctx,
+        &finish.barrier,
+        resume_trace_finish,
+        std::ptr::from_ref(runtime).cast_mut().cast(),
+    );
+    VmError::Yield
 }
 
 /// [`dispatch_finish_stage`] from `smp_bp_finisher` (node-global `finish_bp`).
@@ -4838,36 +4756,8 @@ fn advance_timem_trace_finish(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     finish: crate::trace_bp::TraceFinish,
-) -> Result<crate::trace_bp::TraceFinish, VmError> {
-    let mut vm = Vm {};
-    park_trace_finish(&mut vm, process, ctx, finish)
-}
-
-// Port of erts/emulator/beam/erl_bif_trace.c:2065-2078 (trace_info_finisher), OTP-29.1.1.
-fn run_timem_finish_stage(
-    process: &Process,
-    finish: &mut crate::trace_bp::TraceFinish,
-    stage: crate::trace_bp::FinishStage,
-) {
-    if let (Some(session), Some(function)) = (finish.timem_session, finish.functions.first()) {
-        match stage {
-            crate::trace_bp::FinishStage::TimemCommitBack => {
-                (finish.timem_time_base, finish.timem_memory_base) =
-                    crate::trace_bp::collect_timem_info(process, session, function.local_ci);
-                crate::trace_bp::commit_staged(process);
-            }
-            crate::trace_bp::FinishStage::TimemConsolidate => {
-                (finish.timem_time, finish.timem_memory) = crate::trace_bp::consolidate_timem_info(
-                    process,
-                    session,
-                    function.local_ci,
-                    finish.timem_time_base.take(),
-                    finish.timem_memory_base.take(),
-                );
-            }
-            _ => unreachable!("not a trace_info_finisher stage"),
-        }
-    }
+) -> VmError {
+    park_trace_finish(process, ctx, finish)
 }
 
 fn run_timem_finish_stage_runtime(
@@ -4901,31 +4791,6 @@ fn run_timem_finish_stage_runtime(
     }
 }
 
-// Port of erts/emulator/beam/erl_bif_trace.c:2842-2935 (erts_finish_breakpointing), OTP-29.1.1.
-fn run_finish_stage(
-    vm: &mut Vm,
-    process: &Process,
-    functions: &[crate::trace_bp::BpFunction],
-    stage: crate::trace_bp::FinishStage,
-) {
-    use crate::trace_bp::FinishStage;
-    match stage {
-        FinishStage::Install => {
-            vm.refresh_trace_functions(crate::trace_bp::node_of(process), functions, true);
-        }
-        FinishStage::Commit => crate::trace_bp::commit_staged(process),
-        FinishStage::Uninstall => {
-            vm.refresh_trace_functions(crate::trace_bp::node_of(process), functions, false);
-        }
-        FinishStage::Consolidate => crate::trace_bp::consolidate_staged(process, functions),
-        FinishStage::Free => crate::trace_bp::free_breakpoints(process),
-        FinishStage::TimemCommitBack | FinishStage::TimemConsolidate => {
-            unreachable!("call-counter phases are handled by run_timem_finish_stage")
-        }
-        FinishStage::Wait => {}
-    }
-}
-
 fn run_finish_stage_runtime(
     runtime: &crate::process::Runtime,
     functions: &[crate::trace_bp::BpFunction],
@@ -4953,9 +4818,7 @@ fn run_finish_stage_runtime(
 // Port of erts/emulator/beam/erl_bif_trace.c:2016-2050 (`trace_info_trap_destructor`) and
 // 535-590 (`smp_bp_finisher`), OTP-29.1.1.
 pub(crate) fn trace_finish_process_exit(process: &Process) {
-    let Some(runtime) = process.runtime else {
-        return;
-    };
+    let runtime = process.runtime;
     let Some(pid) = process.self_pid() else {
         return;
     };
@@ -4987,14 +4850,11 @@ pub(crate) fn trace_finish_process_exit(process: &Process) {
 /// Destroy a session while the BIF holds code modification permission.
 // Port of erts/emulator/beam/erl_bif_trace.c:1278-1316 (erts_internal_trace_session_destroy_1), OTP-29.1.1.
 pub(crate) fn trace_session_destroy(
-    vm: &mut Vm,
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     session: crate::trace::raw::SessionRef,
 ) -> Result<Term, VmError> {
-    let Some(runtime) = process.runtime else {
-        return Ok(Term::atom(arinsal_term::atoms::FALSE));
-    };
+    let runtime = process.runtime;
     if !crate::trace::begin_destroy_session(runtime, session.get()) {
         return Ok(Term::atom(arinsal_term::atoms::FALSE));
     }
@@ -5003,13 +4863,10 @@ pub(crate) fn trace_session_destroy(
     let mut finish = crate::trace_bp::TraceFinish::destroy_session(functions, session.clone());
     finish.result = Some(1);
     finish.result_term = Some(Term::atom(arinsal_term::atoms::TRUE));
-    let _finish = advance_trace_finish(vm, process, ctx, finish, false)?;
-    crate::trace::finish_destroy_session(runtime, &session);
-    Ok(Term::atom(arinsal_term::atoms::TRUE))
+    Err(advance_trace_finish(process, ctx, finish, false))
 }
 
 pub(crate) fn trace_pattern(
-    vm: &mut Vm,
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     session: u64,
@@ -5048,9 +4905,11 @@ pub(crate) fn trace_pattern(
         crate::trace::set_event_pattern(process, session, &event, enabled, match_spec);
         // stage_trace_event_pattern is neither local nor global: the commit and consolidate
         // stages wait, plus the initial barrier.
-        let finish =
-            wait_code_barriers(process, ctx, crate::trace_bp::TraceFinish::wait(3, Some(1)))?;
-        return Term::small(finish.result.unwrap_or(1)).ok_or_else(badarg);
+        return Err(wait_code_barriers(
+            process,
+            ctx,
+            crate::trace_bp::TraceFinish::wait(3, Some(1)),
+        ));
     }
     let flag_values = list(flags).ok_or_else(badarg)?;
     // Port of erts/emulator/beam/erl_bif_trace.c:344-420 (trace_pattern flag list), OTP-29.1.1.
@@ -5198,9 +5057,7 @@ pub(crate) fn trace_pattern(
         on != crate::trace_bp::BreakOp::Nop,
         count as i64,
     );
-    let finish = advance_trace_finish(vm, process, ctx, finish, false)?;
-    let count = finish.result.unwrap_or(count as i64);
-    Term::small(count).ok_or_else(badarg)
+    Err(advance_trace_finish(process, ctx, finish, false))
 }
 
 /// `&ep->info` of the active export entry of `module:function/arity`, zero without one.
@@ -5291,7 +5148,7 @@ pub(crate) fn bp_functions(
 }
 
 fn live_pids(process: &Process) -> Result<Vec<Pid>, VmError> {
-    let runtime = process.runtime.as_ref().ok_or_else(badarg)?;
+    let runtime = process.runtime;
     let mut pids = runtime.process_pids();
     pids.sort_by_key(|pid| crate::process::pid_table_index(*pid));
     Ok(pids)
@@ -5327,7 +5184,7 @@ fn processes_next(process: &mut Process, cursor: Term) -> Result<Term, VmError> 
     if index > limit {
         return Err(badarg());
     }
-    let runtime = process.runtime.as_ref().ok_or_else(badarg)?;
+    let runtime = process.runtime;
     let scheduler = runtime.scheduler()?;
     let (pids, scan_end) = scheduler.pids_in_table_range(index, limit, max_pids as usize);
     let pid_terms = pids
@@ -5612,7 +5469,7 @@ process_info_looper(Parent) ->
 
     #[test]
     fn suspend_process_self_and_non_pid_return_badarg_atom() {
-        let mut process = crate::Process::new();
+        let mut process = crate::Process::new(crate::boot::test_runtime());
         let me = arinsal_sched::Pid::new(1, 0);
         let self_pid = me.to_term().expect("self pid");
         let (self_bad, _) =

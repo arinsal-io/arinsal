@@ -76,6 +76,9 @@ pub fn call_owned_as(
     args: &[O],
     pid: Option<O>,
 ) -> Result<O, O> {
+    // erl_start sizes the process table (erts_ptab_init_table) before any pid word exists:
+    // the pid words below are encoded with the layout that boot installs.
+    arinsal_difftest::start_nif_test_scheduler();
     let terms = args
         .iter()
         .map(|arg| from_owned(arg, &mut *heap).unwrap())
@@ -123,6 +126,8 @@ pub fn zstd_call_owned_as(
     args: &[O],
     pid: Option<O>,
 ) -> Result<O, O> {
+    // Boot sizes the process table before any pid word exists (erts_ptab_init_table).
+    arinsal_difftest::start_nif_test_scheduler();
     let terms = args
         .iter()
         .map(|arg| from_owned(arg, &mut *heap).unwrap())

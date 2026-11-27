@@ -3,13 +3,13 @@
 use crate::alloc_util::{
     AllocError, AllocUtil, AllocUtilOptions, Allocation, AllocatorInfo, BLOCK_HEADER,
     CRR_ALCTR_FLG_IN_POOL, CarrierPool, Strategy, get_used_allctr, get_used_allctr_cpool,
-    homecoming_carrier,
+    homecoming_carrier, is_sbc_blk_hdr,
 };
 use crate::ddq::{DdHead, DdStatus, DdTail, node_info};
 use crate::raw::WordView;
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -26,7 +26,7 @@ thread_local! {
 /// Scheduler numbers whose thread currently owns the instance of that number.
 static CLAIMED: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
 
-static OWNER_NOTIFIER: OnceLock<fn(usize)> = OnceLock::new();
+static OWNER_NOTIFIER: OnceLock<[fn(usize); 2]> = OnceLock::new();
 
 /// `erts_set_aux_work_timeout` of erl_process.c, bound once by the scheduler crate.
 static AUX_WORK_TIMEOUT: OnceLock<fn(usize, u32, bool) -> u32> = OnceLock::new();
@@ -121,6 +121,18 @@ pub fn register_thread(kind: ThreadKind) -> Result<usize, RegisterError> {
     Ok(ix)
 }
 
+/// Register the aux thread that drains the shared allocator instance at `ix`.
+// Port of erts/emulator/beam/erl_alloc.c (erts_alloc_register_delayed_dealloc_handler_thread),
+// OTP-29.1.1.
+pub fn register_delayed_dealloc_handler_thread(ix: usize) {
+    debug_assert!(
+        ix == 0
+            || crate::typed::configured()
+                .is_some_and(|(normal, dirty)| normal < ix && ix <= normal + dirty)
+    );
+    ALC_IX.with(|current| current.set(ix));
+}
+
 /// The allocator instance index the calling thread registered, 0 for a thread that did not.
 ///
 /// Port of `erts_get_thr_alloc_ix` in erl_alloc.h, OTP-29.1.1. A scheduler reads this once and
@@ -150,12 +162,12 @@ pub fn thread_alloc_ix_and_scheduler() -> (usize, bool) {
 /// Set in a normal scheduler's thread word, above any allocator index.
 const NORMAL_SCHEDULER_BIT: usize = 1 << 32;
 
-/// Installs the callback that wakes the owner of a scheduler instance (once).
+/// Binds the emulator's delayed-deallocation notification and immediate ensure call.
 ///
-/// Port of `erts_alloc_notify_delayed_dealloc` in erl_alloc.c, OTP-29.1.1. The callback receives
-/// the instance index; returns false when one is already installed.
-pub fn set_owner_notifier(notify: fn(usize)) -> bool {
-    OWNER_NOTIFIER.set(notify).is_ok()
+/// Port of `erts_alloc_notify_delayed_dealloc` and `erts_alloc_ensure_handle_delayed_dealloc_call`
+/// (erl_process.c), OTP-29.1.1. Returns false when they are already bound.
+pub fn set_owner_notifier(notify: fn(usize), ensure: fn(usize)) -> bool {
+    OWNER_NOTIFIER.set([notify, ensure]).is_ok()
 }
 
 /// Binds `erts_set_aux_work_timeout(ix, type, enable)` (erl_process.c), which the allocator
@@ -166,8 +178,16 @@ pub fn set_aux_work_timeout_fn(set_timeout: fn(usize, u32, bool) -> u32) -> bool
 
 /// Wakes the owner of `instance` so it handles its delayed frees; a no-op until a notifier is set.
 pub fn notify_owner(instance: usize) {
-    if let Some(notify) = OWNER_NOTIFIER.get() {
+    if let Some([notify, _]) = OWNER_NOTIFIER.get() {
         notify(instance);
+    }
+}
+
+/// Set the owner's delayed-deallocation flag immediately, as
+/// `erts_alloc_ensure_handle_delayed_dealloc_call` (erl_process.c) does.
+pub(crate) fn ensure_owner_work(instance: usize) {
+    if let Some([_, ensure]) = OWNER_NOTIFIER.get() {
+        ensure(instance);
     }
 }
 
@@ -242,7 +262,6 @@ struct Shared {
     /// so the owner tests for work without taking the lock.
     requests: Mutex<std::collections::VecDeque<OwnerRequest>>,
     request_count: AtomicUsize,
-    work_scheduled: AtomicBool,
 }
 
 /// The allocator state of one instance, reachable through a shared reference.
@@ -460,7 +479,6 @@ impl ThreadSpecificAllocators {
             .map(|_| Shared {
                 requests: Mutex::new(std::collections::VecDeque::new()),
                 request_count: AtomicUsize::new(0),
-                work_scheduled: AtomicBool::new(false),
             })
             .collect();
         let progress = crate::sspa::progress_ops();
@@ -824,22 +842,15 @@ impl ThreadSpecificAllocators {
     ///
     /// Port of the `ERTS_SSI_AUX_WORK_DD` handler (`erts_alloc_handle_delayed_dealloc`,
     /// erl_alloc.c) and of `erts_alloc_notify_delayed_dealloc`, OTP-29.1.1: the owner calls this
-    /// from its aux work and is notified again while queued frees remain. A thread that does not
-    /// own a scheduler instance does nothing.
+    /// from its aux work and keeps the flag set while queued frees remain. A thread that does
+    /// not own a scheduler instance does nothing.
     pub fn handle_owner_work(&self, instance: usize) -> Result<DdStatus, AllocError> {
         if self.lock_free(instance) && thread_alloc_ix() != instance {
             return Ok(DdStatus::default());
         }
-        self.shared[instance]
-            .work_scheduled
-            .store(false, Ordering::Release);
         let mut state = self.lock_instance(instance);
         self.run_requests_on(instance, &mut state);
         let (_, status) = self.drain_limited(instance, &mut state, OWNER_WORK_DD_LIMIT, true)?;
-        drop(state);
-        if status.more_work {
-            self.schedule_owner_work(instance);
-        }
         Ok(status)
     }
 
@@ -867,16 +878,6 @@ impl ThreadSpecificAllocators {
             let Some(request) = request else { break };
             shared.request_count.fetch_sub(1, Ordering::AcqRel);
             request(self, state);
-        }
-    }
-
-    fn schedule_owner_work(&self, instance: usize) {
-        // Port of erts/emulator/beam/erl_alloc_util.c (enqueue_dealloc_other_instance): erts
-        // notifies the owner only when `ddq_enqueue` found its queue idle. Test first, so a
-        // delayed free while the request is pending does not write the shared flag again.
-        let flag = &self.shared[instance].work_scheduled;
-        if !flag.load(Ordering::Acquire) && !flag.swap(true, Ordering::AcqRel) {
-            notify_owner(instance);
         }
     }
 
@@ -915,7 +916,7 @@ impl ThreadSpecificAllocators {
                 }));
             shared.request_count.fetch_add(1, Ordering::AcqRel);
         }
-        self.schedule_owner_work(instance);
+        ensure_owner_work(instance);
         let own = thread_alloc_ix();
         let mut waited = 0u32;
         loop {
@@ -936,7 +937,7 @@ impl ThreadSpecificAllocators {
                 drop(claims);
                 waited += 1;
                 if waited.is_multiple_of(50) {
-                    notify_owner(instance);
+                    ensure_owner_work(instance);
                 }
             } else {
                 let mut state = self.lock_unowned(instance, &claims);
@@ -1141,7 +1142,7 @@ impl ThreadSpecificAllocators {
             instance.wrapping_sub(current),
             crate::sspa::progress_ops(),
         ) {
-            self.schedule_owner_work(instance);
+            notify_owner(instance);
         }
     }
 
@@ -1196,12 +1197,21 @@ impl ThreadSpecificAllocators {
             let fix_ix = info & ((1 << FIX_INFO_SHIFT) - 1);
             let size = info >> FIX_INFO_SHIFT;
             let allocation = Allocation::from_payload(node as *mut u64, size);
-            let (used, mut busy) = get_used_allctr_cpool(instance, node);
-            if used.instance != instance {
-                // Carrier migrated; need to redirect block to new owner...
-                self.enqueue_fix(used.instance, instance, fix_ix, allocation);
-                continue;
-            }
+            // erl_alloc_util.c (dealloc_block / handle_delayed_fix_dealloc): an SBC or
+            // a block on an instance without carrier migration is already at its owner.
+            let mut busy = if state.allocator.cpool_enabled()
+                && !is_sbc_blk_hdr(
+                    WordView::new(allocation.id() as *mut u64, 1).as_slice()[0] as usize,
+                ) {
+                let (used, busy) = get_used_allctr_cpool(instance, node);
+                if used.instance != instance {
+                    self.enqueue_fix(used.instance, instance, fix_ix, allocation);
+                    continue;
+                }
+                busy
+            } else {
+                None
+            };
             let released = if fix_ix == NOT_FIX {
                 state.allocator.free_busy(allocation, &mut busy)
             } else {
@@ -1975,12 +1985,15 @@ mod tests {
         static NOTIFIED: AtomicUsize = AtomicUsize::new(usize::MAX);
         notify_owner(2);
         assert_eq!(NOTIFIED.load(Ordering::Relaxed), usize::MAX);
-        assert!(set_owner_notifier(|instance| {
-            NOTIFIED.store(instance, Ordering::Relaxed);
-        }));
-        assert!(!set_owner_notifier(|_| {}));
+        assert!(set_owner_notifier(
+            |instance| NOTIFIED.store(instance, Ordering::Relaxed),
+            |instance| NOTIFIED.store(instance + 100, Ordering::Relaxed),
+        ));
+        assert!(!set_owner_notifier(|_| {}, |_| {}));
         notify_owner(3);
         assert_eq!(NOTIFIED.load(Ordering::Relaxed), 3);
+        ensure_owner_work(4);
+        assert_eq!(NOTIFIED.load(Ordering::Relaxed), 104);
     }
 
     #[test]
@@ -2456,7 +2469,7 @@ mod tests {
     #[test]
     fn homecoming_notifies_the_origin_owner() {
         static HOME: AtomicUsize = AtomicUsize::new(usize::MAX);
-        let _ = set_owner_notifier(|instance| HOME.store(instance, Ordering::Relaxed));
+        let _ = set_owner_notifier(|instance| HOME.store(instance, Ordering::Relaxed), |_| {});
         let _serial = registration();
         let allocators = pooling_allocators(3);
         let (first, live) = pooled_carrier(&allocators);

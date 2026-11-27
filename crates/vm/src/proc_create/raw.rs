@@ -18,7 +18,7 @@ pub(crate) use arinsal_sched::erl_process_psd::{
     ERTS_PSD_CALL_MEMORY_BP, ERTS_PSD_CALL_TIME_BP, ERTS_PSD_DELAYED_GC_TASK_QS,
     ERTS_PSD_DIST_ENTRY, ERTS_PSD_ERROR_HANDLER, ERTS_PSD_ETS_FIXED_TABLES,
     ERTS_PSD_ETS_OWNED_TABLES, ERTS_PSD_NFUNC_TRAP_WRAPPER, ERTS_PSD_PRIO_Q_INFO,
-    ERTS_PSD_SAVED_CALLS_BUF, ERTS_PSD_SIZE, ErtsPSD,
+    ERTS_PSD_SAVED_CALLS_BUF, ERTS_PSD_SIZE, ERTS_PSD_SYSMON_MSGQ_LEN_LOW, ErtsPSD,
 };
 
 /// The raw slot pointer `erts_psd_get` returns, or null when the process has no PSD.
@@ -213,12 +213,20 @@ pub(crate) fn destroy_psd(process_psd: &mut AtomicPtr<ErtsPSD>) {
         drop_dist_entry_slot(psd, ERTS_PSD_DIST_ENTRY);
         drop_slot::<Vec<crate::trace_bp::ProcBpTrace>>(psd, ERTS_PSD_CALL_MEMORY_BP);
         drop_slot::<crate::receive::PrioQInfo>(psd, ERTS_PSD_PRIO_Q_INFO);
+        // `if (psd->data[ERTS_PSD_SYSMON_MSGQ_LEN_LOW]) erts_clear_all_msgq_low_sessions(p)`.
+        drop_slot::<crate::natives::erts_debug::ErtsSysMonMsgqLow>(
+            psd,
+            ERTS_PSD_SYSMON_MSGQ_LEN_LOW,
+        );
         drop(Box::from_raw(psd));
     }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
+        // erts_proc_sig_cleanup_queues: the middle queue's signals are freed with the process;
+        // its receive markers stay for their block, freed with `receive_marker_block`.
+        self.sig_cont_mut().clear();
         arg_reg_free(&mut self.heap.abi);
         destroy_psd(&mut self.psd);
     }
@@ -226,13 +234,14 @@ impl Drop for Process {
 
 /// Initialize a spawned process in the process block allocated by the scheduler.
 // Port of erts/emulator/beam/erl_process.c:erl_create_process, OTP-29.1.1.
-pub(crate) fn initialize_spawned(
-    slot: &mut MaybeUninit<Process>,
+pub(crate) fn initialize_spawned<'a>(
+    slot: &'a mut MaybeUninit<Process>,
+    runtime: &'static crate::process::Runtime,
     x_registers: usize,
     heap_words: usize,
     alloc_ix: Option<usize>,
     min_heap: usize,
-) -> &mut Process {
+) -> &'a mut Process {
     #[cfg(feature = "pf-mem-counters")]
     let started = std::time::Instant::now();
 
@@ -241,13 +250,12 @@ pub(crate) fn initialize_spawned(
     let seq_trace_epoch = crate::seq_trace::current_epoch();
     let stats = ProcessStats::default();
     let inbox = process::MessageQueue::default();
-    let sig_cont = arinsal_sched::SignalQueue::default();
+    let sig_cont = arinsal_sched::SigContToken::default();
     let receive_marker_block: Option<Box<crate::receive::ReceiveMarkers>> = None;
     let links = LinkTree::default();
     let monitors = MonitorTree::default();
     let lt_monitors = TargetMonitorList::default();
     let apply_inline = [Term::NIL, Term::NIL, Term::NIL];
-    let slow = Process::SLOW_INIT;
 
     let process = slot.as_mut_ptr();
     // SAFETY: the scheduler allocated this slot for exactly one Process and has not made it
@@ -281,14 +289,13 @@ pub(crate) fn initialize_spawned(
         });
         #[cfg(target_arch = "aarch64")]
         std::ptr::addr_of_mut!((*process).native_pc).write(std::sync::atomic::AtomicUsize::new(0));
-        std::ptr::addr_of_mut!((*process).slow).write(slow);
         std::ptr::addr_of_mut!((*process).gc_live).write(x_registers);
         std::ptr::addr_of_mut!((*process).reductions_used).write(0);
         std::ptr::addr_of_mut!((*process).gc_deferred).write(false);
         std::ptr::addr_of_mut!((*process).uniq_counter).write(0);
         std::ptr::addr_of_mut!((*process).stats).write(stats);
         std::ptr::addr_of_mut!((*process).final_exit_reason).write(None);
-        std::ptr::addr_of_mut!((*process).runtime).write(None);
+        std::ptr::addr_of_mut!((*process).runtime).write(runtime);
         std::ptr::addr_of_mut!((*process).scheduler_data)
             .write(arinsal_sched::ProcSchedData::default());
         std::ptr::addr_of_mut!((*process).signal_probe).write(None);
@@ -401,7 +408,7 @@ pub(super) fn arg_reg_grow(abi: &mut arinsal_term::NativeAbi, arity: u8) {
 
 /// `if (p->arg_reg != p->def_arg_reg) erts_free(ERTS_ALC_T_ARG_REG, p->arg_reg)`.
 // Port of erts/emulator/beam/erl_process.c:13455-13457 (delete_process), OTP-29.1.1.
-fn arg_reg_free(abi: &mut arinsal_term::NativeAbi) {
+pub(super) fn arg_reg_free(abi: &mut arinsal_term::NativeAbi) {
     let max = usize::from(abi.max_arg_reg);
     if max > DEF_ARG_REG {
         // SAFETY: `arg_reg_grow` leaked a boxed slice of exactly `max` terms at `arg_reg`;
@@ -426,7 +433,7 @@ mod psd_tests {
 
     #[test]
     fn array_is_lazy_and_set_returns_the_previous_slot() {
-        let mut process = Process::new();
+        let mut process = Process::new(crate::boot::test_runtime());
         assert!(process.psd.load(Ordering::Acquire).is_null());
         assert!(erts_psd_get::<u32>(&process.psd, ERTS_PSD_TS_EVENT).is_none());
         assert_eq!(
@@ -451,9 +458,32 @@ mod psd_tests {
         assert!(!process.psd.load(Ordering::Acquire).is_null());
     }
 
+    /// beam_common.c erts_hibernate: an `arg_reg` grown past `def_arg_reg` is freed when the
+    /// hibernate arity fits `def_arg_reg`, and kept when it does not.
+    #[test]
+    fn hibernate_returns_a_grown_arg_reg_to_def_arg_reg() {
+        let mut process = Process::new(crate::boot::test_runtime());
+        process.set_arity_arg_reg(8);
+        assert_eq!(usize::from(process.heap.abi.max_arg_reg), 8);
+        assert_eq!(process.arg_reg_bytes(), 8 * 8);
+        process.hibernate_shrink_arg_reg(7);
+        assert_eq!(usize::from(process.heap.abi.max_arg_reg), 8);
+        process.hibernate_shrink_arg_reg(3);
+        assert_eq!(usize::from(process.heap.abi.max_arg_reg), DEF_ARG_REG);
+        assert_eq!(
+            process.heap.abi.arg_reg.cast_const(),
+            process.heap.abi.def_arg_reg.as_ptr().cast::<u64>()
+        );
+        let registers = [Term::NIL, Term::small(1).unwrap(), Term::small(2).unwrap()];
+        process.heap.abi.arity = 3;
+        process.copy_out_registers(&registers);
+        assert_eq!(process.arg_reg(), registers.as_slice());
+        assert_eq!(process.arg_reg_bytes(), 0);
+    }
+
     #[test]
     fn immediate_slots_store_and_return_the_previous_word() {
-        let process = Process::new();
+        let process = Process::new(crate::boot::test_runtime());
         assert_eq!(erts_psd_get_word(&process.psd, ERTS_PSD_SCHED_ID), 0);
         assert_eq!(erts_psd_set_word(&process.psd, ERTS_PSD_SCHED_ID, 3), 0);
         assert_eq!(erts_psd_get_word(&process.psd, ERTS_PSD_SCHED_ID), 3);
@@ -463,7 +493,7 @@ mod psd_tests {
 
     #[test]
     fn get_ptr_is_null_until_the_slot_is_set() {
-        let mut process = Process::new();
+        let mut process = Process::new(crate::boot::test_runtime());
         assert!(erts_psd_get_ptr(&process.psd, ERTS_PSD_SAVED_CALLS_BUF).is_null());
         let _ = erts_psd_set(
             &mut process.psd,

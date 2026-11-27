@@ -314,7 +314,6 @@ impl BeamGlobalAssembler {
         };
         ga.emit_garbage_collect()?;
         ga.emit_bs_init_bits_shared()?;
-        ga.emit_do_schedule()?;
         ga.emit_dispatch_return()?;
         ga.emit_i_test_yield_shared()?;
         ga.emit_context_switch_simplified()?;
@@ -847,22 +846,6 @@ impl BeamGlobalAssembler {
         code.emit(|e| e.ret(Gpr::x(30))).map_err(fail)
     }
 
-    /// Emits `do_schedule`: `c_p->i` is set (erts_set_self_exiting points it at `beam_exit`;
-    /// hibernate_3 at `beam_run_process`) and `c_p->arity` / `c_p->arg_reg` are whatever the
-    /// code that jumped here left: erts_hibernate saved its three registers there. erts'
-    /// do_schedule_local only computes reds_used and goes to schedule_next; it never writes
-    /// `c_p->arity`.
-    // Port of erts/emulator/beam/jit/arm/process_main.cpp:93-99, 306-317 (`do_schedule`),
-    // OTP-29.1.1.
-    fn emit_do_schedule(&mut self) -> Result<(), ExecError> {
-        let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
-        self.bind(GlobalLabels::DoSchedule)?;
-        self.code
-            .emit(|e| e.ldr_uoff(ARG3, C_P, PROCESS_I))
-            .map_err(fail)?;
-        self.code.b(context_switch).map_err(fail)
-    }
-
     /// Emits `dispatch_return`: the caller's `x30` is the return address to resume at.
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp (emit_dispatch_return), OTP-29.1.1.
     fn emit_dispatch_return(&mut self) -> Result<(), ExecError> {
@@ -898,35 +881,82 @@ impl BeamGlobalAssembler {
             .map_err(fail)
     }
 
-    /// Emits `context_switch_simplified`: ARG3 is the resume PC.
-    // Port of erts/emulator/beam/jit/arm/process_main.cpp:124-162
-    // (context_switch_simplified_local), OTP-29.1.1.
+    /// Emits `context_switch_simplified` (ARG3 is the resume PC) and `do_schedule`, the two
+    /// ways native code leaves to the scheduler loop. `context_switch_simplified` stores
+    /// `c_p->i`; an exiting process continues at `process_exit` with no live register,
+    /// any other saves its `c_p->arity` live X registers (copy_out_registers). `do_schedule`
+    /// saves nothing: `c_p->i`, `c_p->arity` and `c_p->arg_reg` are whatever the code that
+    /// jumped there left (erts_set_self_exiting points `c_p->i` at `beam_exit`; erts_hibernate
+    /// saved its three registers and collected with them as roots). Both then return to the
+    /// Rust scheduler loop, the stand-in for process_main's `schedule_next`, which takes
+    /// reds_used from `c_p->fcalls`.
+    // Port of erts/emulator/beam/jit/arm/process_main.cpp:93-99 (do_schedule_local), 119-162
+    // (context_switch_simplified_local) and 291-317 (`context_switch_simplified`,
+    // `do_schedule`), OTP-29.1.1.
     fn emit_context_switch_simplified(&mut self) -> Result<(), ExecError> {
+        const TMP1_X: Gpr = Gpr::x(8);
+        let state = self.offsets.state;
+        let copy_out_registers = self.process_main_runtime.copy_out_registers;
+        let process_exit = self.label(GlobalLabels::ProcessExit);
+        let do_schedule = self.label(GlobalLabels::DoSchedule);
+        let not_exiting = self.code.new_label();
+        let do_schedule_local = self.code.new_label();
+        let update = Update::HEAP_ALLOC
+            .union(Update::REDUCTIONS)
+            .union(Update::X_REGS);
         self.bind(GlobalLabels::ContextSwitchSimplified)?;
-        emit_enter_runtime(
-            &mut self.code,
-            6,
-            Update::HEAP_ALLOC
-                .union(Update::REDUCTIONS)
-                .union(Update::X_REGS),
-        )
+        let code = &mut self.code;
+        emit_enter_runtime(code, 6, update).map_err(fail)?;
+        code.emit(|e| {
+            e.str_uoff(ARG3, C_P, PROCESS_I)?;
+            e.ldr_uoff(TMP1, C_P, state)?;
+            e.tst_imm(
+                TMP1,
+                u64::from(crate::common::process_offsets::ERTS_PSFLG_EXITING),
+            )
+        })
         .map_err(fail)?;
-        self.code
-            .emit(|e| {
-                e.str_uoff(ARG3, C_P, PROCESS_I)?;
-                e.mov_const(Gpr::x(0), 1)?;
-                e.str_uoff(
-                    Gpr::x(0),
-                    SCHEDULER_REGS,
-                    crate::arm::beam_asm::tmp_mem_ref(3),
-                )?;
-                e.mov_const(
-                    Gpr::x(30),
-                    crate::rt::arinsal_enter_native_return as *const () as u64,
-                )?;
-                e.ret(Gpr::x(30))
-            })
-            .map_err(fail)
+        code.b_cond(Cond::Eq, not_exiting).map_err(fail)?;
+        // Process exiting.
+        code.adr(TMP1_X, process_exit).map_err(fail)?;
+        code.emit(|e| {
+            e.str_uoff(TMP1_X, C_P, PROCESS_I)?;
+            e.strb_uoff(Gpr::wzr(), C_P, PROCESS_ARITY)?;
+            e.str_uoff(Gpr::xzr(), C_P, PROCESS_CURRENT)
+        })
+        .map_err(fail)?;
+        code.b(do_schedule_local).map_err(fail)?;
+        code.bind(not_exiting).map_err(fail)?;
+        // Copy out X registers.
+        code.emit(|e| {
+            e.mov_reg(ARG1, C_P)?;
+            crate::arm::beam_asm::load_x_reg_array(e, ARG2)?;
+            e.mov_const(SUPER_TMP, copy_out_registers as u64)?;
+            e.blr(SUPER_TMP)
+        })
+        .map_err(fail)?;
+        // The exit bridge spills the register-backed X registers again (XREG4/XREG5 are
+        // caller-saved): reload them so it stores what copy_out_registers saved.
+        emit_leave_runtime(code, 6, Update::X_REGS).map_err(fail)?;
+        code.b(do_schedule_local).map_err(fail)?;
+
+        code.bind(do_schedule).map_err(fail)?;
+        emit_enter_runtime(code, 6, update).map_err(fail)?;
+        code.bind(do_schedule_local).map_err(fail)?;
+        code.emit(|e| {
+            e.mov_const(Gpr::x(0), 1)?;
+            e.str_uoff(
+                Gpr::x(0),
+                SCHEDULER_REGS,
+                crate::arm::beam_asm::tmp_mem_ref(3),
+            )?;
+            e.mov_const(
+                Gpr::x(30),
+                crate::rt::arinsal_enter_native_return as *const () as u64,
+            )?;
+            e.ret(Gpr::x(30))
+        })
+        .map_err(fail)
     }
 }
 

@@ -45,9 +45,7 @@ pub(super) enum SliceStep {
 enum Phase {
     /// The process was just scheduled in.
     Begin,
-    /// The plain continuation loop; `first` until the schedule-in GC check ran.
-    Fast { first: bool },
-    /// The full loop; `first` until its schedule-in checks ran.
+    /// The loop; `first` until its schedule-in checks ran.
     Full { first: bool },
 }
 
@@ -66,36 +64,8 @@ pub(super) struct Slice {
     /// none.
     #[cfg(target_arch = "aarch64")]
     schedule_started: Option<std::time::Instant>,
-    /// erts_schedule's `state & ERTS_PSFLG_SYS_TASKS` of this schedule-in.
-    sys_task_run: bool,
     phase: Phase,
     pending: Option<Pending>,
-}
-
-impl Slice {
-    /// erts_schedule's `state & ERTS_PSFLG_SYS_TASKS` of this schedule-in.
-    pub(super) fn sys_task_run(&self) -> bool {
-        self.sys_task_run
-    }
-
-    /// Whether the plain continuation loop has not run its schedule-in GC check yet.
-    pub(super) fn fast_first(&self) -> bool {
-        self.phase == (Phase::Fast { first: true })
-    }
-
-    /// The plain continuation loop ran its schedule-in GC check.
-    pub(super) fn clear_fast_first(&mut self) {
-        self.phase = Phase::Fast { first: false };
-    }
-
-    /// Hand out the prepared entry of the plain continuation loop: `jmp c_p->i`.
-    pub(super) fn enter(&mut self, entry: crate::native_bridge::NativeEntry) -> SliceStep {
-        self.pending = Some(Pending {
-            entry,
-            function: None,
-        });
-        SliceStep::Enter(entry)
-    }
 }
 
 /// One process slice on this scheduler: the loop body of erts process_main driven until
@@ -160,15 +130,12 @@ pub(super) fn slice_begin(
     #[cfg(target_arch = "aarch64")]
     let schedule_started =
         crate::natives::erts_debug::long_schedule_monitored(process).then(std::time::Instant::now);
+    // The RUNNING_SYS signal handling, system tasks and GC check already ran inside
+    // erts_schedule (`Task::schedule_in`, `schedule_in_running_sys`).
     schedule_next(process, ctx, reg);
-    // erts_schedule's `state & ERTS_PSFLG_SYS_TASKS` of this schedule-in, a local. The
-    // RUNNING_SYS signal handling, system tasks and GC check already ran inside erts_schedule
-    // (`Task::schedule_in`, `schedule_in_running_sys`).
-    let sys_task_run = ctx.sys_task_run();
     Slice {
         #[cfg(target_arch = "aarch64")]
         schedule_started,
-        sys_task_run,
         phase: Phase::Begin,
         pending: None,
     }
@@ -228,7 +195,7 @@ pub(super) fn slice_step(
     slice: &mut Slice,
     exit: Option<arinsal_beamasm::ExitReason>,
 ) -> SliceStep {
-    let mut native = exit.map(|exit| {
+    let native = exit.map(|exit| {
         let pending = slice
             .pending
             .take()
@@ -243,20 +210,9 @@ pub(super) fn slice_step(
             // process_main: `jmp c_p->i` enters beam_exit.
             let result = error_action_code(process, reg);
             return SliceStep::End(slice_end(process, result));
-        } else if fast_entry_ok(process, ctx, slice.sys_task_run) {
-            Phase::Fast { first: true }
         } else {
             Phase::Full { first: true }
         };
-    }
-    if let Phase::Fast { .. } = slice.phase {
-        match process_main_dispatch(process, ctx, reg, slice, native.take()) {
-            Some(SliceStep::End(result)) => {
-                return SliceStep::End(slice_end(process, result));
-            }
-            Some(step) => return step,
-            None => slice.phase = Phase::Full { first: true },
-        }
     }
     match full_loop(process, ctx, reg, slice, native) {
         Ok(SliceStep::End(result)) => SliceStep::End(slice_end(process, result)),
@@ -265,8 +221,7 @@ pub(super) fn slice_step(
     }
 }
 
-/// The full loop of the process_main body: every exit and scheduling case the plain
-/// continuation loop hands over.
+/// The loop of the process_main body: every native exit and scheduling case of the slice.
 fn full_loop(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
@@ -305,6 +260,7 @@ fn full_loop(
                     if !ctx.scheduler_type().is_dirty()
                         && let Some(kind) = dirty_proc_kind(ctx.proc_state())
                     {
+                        rust_context_switch(process, reg);
                         break Err(VmError::Dirty(kind));
                     }
                     // Port of erts/emulator/beam/beam_common.c (erts_dirty_process_main)
@@ -351,12 +307,8 @@ fn full_loop(
                     if !ctx.scheduler_type().is_dirty() {
                         // A caught exception re-enters this loop without replenishing its process slice.
                         if process.heap.abi.fcalls <= 0 {
+                            rust_context_switch(process, reg);
                             break Ok(RunState::Yield);
-                        }
-                        // g_proc_sched: a hibernating process stays waiting until a message
-                        // arrives, then continues at apply/3.
-                        if let Some(wait) = schedule_hibernate(process, ctx, reg)? {
-                            break Ok(wait);
                         }
                     }
                     process.native_transfer = false;
@@ -415,17 +367,6 @@ fn full_loop(
                             && process.native_pc().is_some()
                             && native_transfer_continues(process)
                         {
-                            continue;
-                        }
-                        if hibernate_stopped(process) {
-                            if hibernate_fetch_collect(process, ctx)? {
-                                if process.runtime.is_some() {
-                                    // Port of erts `F_HIBERNATE_SCHED` in `p->flags`: the process tests its own flag.
-                                    process.set_hibernate_sched(true);
-                                }
-                                break Ok(RunState::Wait);
-                            }
-                            hibernate_wakeup(process, reg)?;
                             continue;
                         }
                         let trap = match result {
@@ -565,6 +506,17 @@ fn full_loop(
     Ok(SliceStep::End(result))
 }
 
+/// A switch-out of the arm Rust process_main itself (not native code leaving through
+/// `context_switch_simplified`): the live X register count of where the process stands goes
+/// to `c_p->arity` and those registers to `c_p->arg_reg`, as context_switch_simplified does.
+// Port of erts/emulator/beam/jit/arm/process_main.cpp:148-158 (context_switch_simplified_local:
+// copy_out_registers), OTP-29.1.1.
+fn rust_context_switch(process: &mut Process, reg: &SchedulerRegisters) {
+    #[cfg(target_arch = "aarch64")]
+    slice_end_arm_arity(process);
+    crate::beam_common::copy_out_registers(process, &reg.x_reg_array);
+}
+
 /// do_schedule: the slice's outcome as `erts_schedule` takes it, with the live X register
 /// count saved in `c_p->arity`.
 // Port of erts/emulator/beam/jit/x86/process_main.cpp (do_schedule) and erl_process.c
@@ -626,7 +578,6 @@ fn slice_end_arm_arity(process: &mut Process) {
             process.native_pc()
         );
     }
-    // The scheduler loop's copy_out_registers saves these `c_p->arity` registers.
 }
 
 /// The `ERTS_PSFLG_RUNNING_SYS` part of a normal scheduler's `erts_schedule` schedule-in,

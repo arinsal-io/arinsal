@@ -417,13 +417,9 @@ impl Drop for BpNode {
     }
 }
 
-/// The breakpoint node of `process`; a process without a runtime has a node of its own kind.
+/// The breakpoint node of `process`'s runtime.
 fn bp_node(process: &Process) -> &BpNode {
-    static DETACHED: OnceLock<BpNode> = OnceLock::new();
-    match process.runtime {
-        Some(runtime) => &runtime.breakpoints,
-        None => DETACHED.get_or_init(BpNode::new),
-    }
+    &process.runtime.breakpoints
 }
 
 /// Identity of a breakpoint node, which tags the breakpoints of its runtime.
@@ -773,8 +769,12 @@ fn consolidate_staged_node(node: &BpNode, functions: &[BpFunction]) {
     for function in functions.iter().filter(|function| function.local_ci != 0) {
         raw::consolidate(function.local_ci, node, runtime, &permission);
     }
+    // `clean_export_entries` before the export breakpoint data is consolidated.
     for function in functions {
         if function.export_ci != 0 {
+            crate::export::clean_export_entry(crate::natives::raw::export_of_info(
+                function.export_ci,
+            ));
             raw::consolidate(function.export_ci, node, runtime, &permission);
         }
         if function.exported {
@@ -989,12 +989,14 @@ pub(crate) fn set_trace_pattern(
         flags,
         meta_tracer,
     );
-    // `erts_finish_breakpointing` with thread progress blocked: new sessions are linked, the
-    // data committed, then consolidated and freed.
-    for function in functions {
-        install_additional_session_bp(function);
+    // Every stage of `erts_finish_breakpointing`: the caller blocks thread progress, so no
+    // code barrier separates them (`is_blocking`).
+    let node = bp_node(process);
+    if on != BreakOp::Nop {
+        crate::Vm {}.refresh_trace_functions(node, functions, true);
     }
     commit_staged(process);
+    crate::Vm {}.refresh_trace_functions(node, functions, false);
     consolidate_staged(process, functions);
     free_breakpoints(process);
 }
@@ -1076,10 +1078,14 @@ pub(crate) fn stage_trace_pattern(
             }
         }
     }
-    // Then the export entries, once the code breakpoints are set.
+    // Then the export entries, once the code breakpoints are set and `Export.is_bif_traced`
+    // can be updated.
+    let runtime = node_id(node);
     for function in functions.iter().filter(|function| function.export_ci != 0) {
         let ci = function.export_ci;
+        let export = crate::natives::raw::export_of_info(ci);
         if on != BreakOp::Nop && !flags.breakpoint {
+            crate::export::set_export_trace_breakpoint(export);
             set_function_break(
                 ci,
                 node,
@@ -1096,6 +1102,11 @@ pub(crate) fn stage_trace_pattern(
             // Turn off global tracing, explicitly or before turning on breakpoint tracing.
             clear_function_break(ci, node, &permission, session, BPF_GLOBAL_TRACE);
         }
+        // `erts_export_is_bif_traced`: some session's breakpoint data is still linked.
+        export.set_bif_traced(
+            function_has_breakpoint(function, runtime, node.active_bp_ix())
+                || function_has_breakpoint(function, runtime, node.staging_bp_ix()),
+        );
     }
 }
 
@@ -1320,12 +1331,6 @@ pub(crate) fn prepare_timem_info(process: &Process, session: u64, ci: usize, wan
     });
 }
 
-/// Collect the old counters after the temporary hashes have become active.
-// Port of erts/emulator/beam/beam_bp.c:1564-1575 (erts_timem_info_collect), OTP-29.1.1.
-pub(crate) fn collect_timem_info(process: &Process, session: u64, ci: usize) -> TimemInfoSnapshot {
-    collect_timem_info_on(bp_node(process), session, ci)
-}
-
 /// [`collect_timem_info`] from `smp_bp_finisher`.
 pub(crate) fn collect_timem_info_runtime(
     runtime: &crate::process::Runtime,
@@ -1362,18 +1367,6 @@ fn merge_timem_snapshots(base: TimemSnapshot, temporary: TimemSnapshot) -> Timem
         .into_iter()
         .map(|(pid, (count, accumulator))| (pid, count, accumulator))
         .collect()
-}
-
-/// Consolidate the stable temporary hashes into the restored active hashes.
-// Port of erts/emulator/beam/beam_bp.c:1564-1595 (erts_timem_info_consolidate), OTP-29.1.1.
-pub(crate) fn consolidate_timem_info(
-    process: &Process,
-    session: u64,
-    ci: usize,
-    time_base: Option<TimemSnapshot>,
-    memory_base: Option<TimemSnapshot>,
-) -> TimemInfoSnapshot {
-    consolidate_timem_info_on(bp_node(process), session, ci, time_base, memory_base)
 }
 
 /// [`consolidate_timem_info`] from `smp_bp_finisher`.
@@ -1542,22 +1535,6 @@ pub(crate) fn breakpoint_kinds(node: &BpNode, function: &BpFunction, staged: boo
     (any(function.local_ci), any(function.export_ci))
 }
 
-/// Whether some session has any breakpoint flag on the function, as `breakpoint_kinds` sees it.
-// Port of erts/emulator/beam/beam_bp.c:321-330 (erts_export_is_bif_traced), OTP-29.1.1.
-pub(crate) fn any_breakpoint(node: &BpNode, function: &BpFunction, staged: bool) -> bool {
-    let bp_ix = if staged {
-        node.staging_bp_ix()
-    } else {
-        node.active_bp_ix()
-    };
-    function_has_breakpoint(function, node_id(node), bp_ix)
-}
-
-/// The breakpoint node of a process, for the code installation of `erts_finish_breakpointing`.
-pub(crate) fn node_of(process: &Process) -> &BpNode {
-    bp_node(process)
-}
-
 pub(crate) fn runtime_id(process: &Process) -> usize {
     node_id(bp_node(process))
 }
@@ -1664,15 +1641,14 @@ pub(crate) fn on_load_pattern(process: &Process, session: u64) -> Option<OnLoadP
 /// The on_load patterns of all sessions of this runtime.
 pub(crate) fn on_load_patterns_of(process: &Process) -> Vec<(u64, OnLoadPattern)> {
     let mut patterns = Vec::new();
-    if let Some(runtime) = process.runtime.as_ref() {
-        crate::trace::walk_sessions(runtime, |session| {
-            let pattern = session.on_load.read().unwrap().clone();
-            if pattern.is_on {
-                patterns.push((session.key(), pattern));
-            }
-            true
-        });
-    }
+    let runtime = process.runtime;
+    crate::trace::walk_sessions(runtime, |session| {
+        let pattern = session.on_load.read().unwrap().clone();
+        if pattern.is_on {
+            patterns.push((session.key(), pattern));
+        }
+        true
+    });
     patterns
 }
 
@@ -1722,7 +1698,7 @@ pub(crate) fn debugger_registration(process: &Process) -> Option<DebuggerRegistr
         pid: state.pid?,
         session: u64::from(state.session),
     };
-    let runtime_ref = process.runtime.as_ref()?;
+    let runtime_ref = process.runtime;
     runtime_ref
         .scheduler()
         .ok()?
@@ -1733,11 +1709,10 @@ pub(crate) fn debugger_registration(process: &Process) -> Option<DebuggerRegistr
 pub(crate) fn register_debugger(process: &Process, pid: Pid) -> Result<u64, ()> {
     let mut registration = bp_node(process).debugger_registration.lock().unwrap();
     if registration.pid.is_some_and(|old_pid| {
-        process.runtime.as_ref().is_some_and(|runtime| {
-            runtime
-                .scheduler()
-                .is_ok_and(|scheduler| scheduler.lookup(old_pid))
-        })
+        process
+            .runtime
+            .scheduler()
+            .is_ok_and(|scheduler| scheduler.lookup(old_pid))
     }) {
         return Err(());
     }

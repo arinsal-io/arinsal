@@ -757,7 +757,9 @@ pub(crate) extern "C" fn fun_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
             let value = if local {
                 process
                     .runtime
-                    .and_then(|runtime| runtime.init_process_id.get().copied())
+                    .init_process_id
+                    .get()
+                    .copied()
                     .and_then(|pid| pid.to_term())
                     .expect("erts_init_process_id is set before any process runs")
             } else {
@@ -933,7 +935,8 @@ pub(crate) extern "C" fn erts_internal_is_system_process_1(
     if let Some(pid) = Pid::from_term(target) {
         let is_system = process
             .runtime
-            .and_then(|runtime| runtime.scheduler().ok())
+            .scheduler()
+            .ok()
             .and_then(|scheduler| scheduler.static_flags(pid))
             .is_some_and(|flags| flags & crate::proc_create::ERTS_STC_FLG_SYSTEM_PROC != 0);
         return crate::native_hooks::raw(Term::atom(if is_system {
@@ -997,7 +1000,7 @@ fn erts_system_check_request(
     process: &mut Process,
     ctx: &mut arinsal_sched::RunCtx<'_, crate::Process>,
 ) -> Result<Term, VmError> {
-    let runtime = process.runtime.ok_or_else(badarg)?;
+    let runtime = process.runtime;
     let caller = ctx.pid();
     let id = process.next_ref();
     let reference = crate::signals::reference(process, id);

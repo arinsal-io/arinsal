@@ -29,7 +29,7 @@ impl std::fmt::Debug for ErtsAlcType {
 
 /// Name and serving allocator (index in `ALLOCATOR_NAMES`, mapped like erl_alloc.types) of each
 /// type, indexed by the type number.
-const ALC_TYPES: [(&str, u8); 40] = [
+const ALC_TYPES: [(&str, u8); 42] = [
     ("HEAP", 4),
     ("OLD_HEAP", 4),
     ("HEAP_FRAG", 4),
@@ -70,6 +70,8 @@ const ALC_TYPES: [(&str, u8); 40] = [
     ("THR_Q_EL_SL", 6),
     ("LL_PTIMER", 6),
     ("HL_PTIMER", 6),
+    ("LINK_EXT", 2),
+    ("ESTACK", 0),
 ];
 
 // Fixed-size type indices encoded in the generated allocation types in erl_alloc.h.
@@ -158,7 +160,7 @@ impl ErtsAlcType {
     pub const DIST_TABLE: Self = Self(31);
     /// Distribution entries (`ERTS_ALC_T_DIST_ENTRY`).
     pub const DIST_ENTRY: Self = Self(32);
-    /// Saved ESTACK/WSTACK arrays which can outlive the scheduler slice (`ERTS_ALC_T_SAVED_ESTACK`).
+    /// Saved stack arrays which can outlive the scheduler slice (`ERTS_ALC_T_SAVED_ESTACK`).
     pub const SAVED_ESTACK: Self = Self(33);
     /// Named ETS table bucket array (`ERTS_ALC_T_DB_TABLES`).
     pub const DB_TABLES: Self = Self(34);
@@ -172,6 +174,10 @@ impl ErtsAlcType {
     pub const LL_PTIMER: Self = Self(38);
     /// The same too far ahead for the wheel (`ERTS_ALC_T_HL_PTIMER`), served by fix_alloc.
     pub const HL_PTIMER: Self = Self(39);
+    /// External link pairs (`ERTS_ALC_T_LINK_EXT`, erl_alloc.types).
+    pub const LINK_EXT: Self = Self(40);
+    /// Scheduler-local work stacks (`ERTS_ALC_T_ESTACK`), served by temp_alloc.
+    pub const ESTACK: Self = Self(41);
 
     /// Name generated from `erl_alloc.types`.
     pub const fn name(self) -> &'static str {
@@ -2046,65 +2052,20 @@ pub fn ets_free_words(user: *mut u64, words: usize) {
     }
 }
 
-/// `erts_alloc(ERTS_ALC_T_ESTACK, bytes)`: the grown array of an ESTACK/WSTACK, served by
-/// temp_alloc as `ESTACK` is in erl_alloc.types.
-// Port of erts/emulator/beam/utils.c (erl_grow_estack, erl_grow_wstack), OTP-29.1.1.
-pub fn estack_alloc(bytes: usize) -> Result<std::ptr::NonNull<u8>, AllocError> {
-    let allocators = allocator_for(ErtsAlcType::TMP)?;
-    let base = allocators.alloc_thr_spec(NOT_FIX, crate::instances::thread_alloc_ix(), bytes)?;
-    std::ptr::NonNull::new(base.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
-}
-
-/// `erts_realloc(ERTS_ALC_T_ESTACK, ...)` of an [`estack_alloc`] block of `old_bytes`.
-// Port of erts/emulator/beam/utils.c (erl_grow_estack), OTP-29.1.1.
-pub fn estack_realloc(
+/// Resize a non-fixed [`erts_alloc_fnf`] block of `old_bytes` with the same allocation type.
+// Port of erts/emulator/beam/erl_alloc.h (erts_realloc), OTP-29.1.1.
+pub fn erts_realloc(
+    allocation_type: ErtsAlcType,
     block: std::ptr::NonNull<u8>,
     old_bytes: usize,
     new_bytes: usize,
 ) -> Result<std::ptr::NonNull<u8>, AllocError> {
-    let allocators = allocator_for(ErtsAlcType::TMP)?;
-    let (instance, id, _) = crate::alloc_util::used_block_from_payload(block.as_ptr() as usize);
-    let handle = InstanceAllocation::from_parts(instance, id, old_bytes);
-    let (_, base) = allocators.realloc_with_ptr(handle, new_bytes)?;
+    let base = allocator_for(allocation_type)?.realloc_payload(
+        block.as_ptr().cast(),
+        old_bytes,
+        new_bytes,
+    )?;
     std::ptr::NonNull::new(base.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
-}
-
-/// `DESTROY_ESTACK`: `erts_free(ERTS_ALC_T_ESTACK, start)` of an [`estack_alloc`] block.
-// Port of erts/emulator/beam/global.h (DESTROY_ESTACK), OTP-29.1.1.
-pub fn estack_free(block: std::ptr::NonNull<u8>, _bytes: usize) {
-    erts_free(ErtsAlcType::TMP, block);
-}
-
-/// `erts_alloc(ERTS_ALC_T_SAVED_ESTACK, bytes)`: an ESTACK saved across a process yield.
-// Port of erts/emulator/beam/global.h (ESTACK_CHANGE_ALLOCATOR / ESTACK_SAVE), OTP-29.1.1.
-pub fn saved_estack_alloc(bytes: usize) -> Result<std::ptr::NonNull<u8>, AllocError> {
-    let allocators = allocator_for(ErtsAlcType::SAVED_ESTACK)?;
-    let base = allocators.alloc_thr_spec(NOT_FIX, crate::instances::thread_alloc_ix(), bytes)?;
-    std::ptr::NonNull::new(base.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
-}
-
-/// `erts_realloc(ERTS_ALC_T_SAVED_ESTACK, ...)` of a saved stack block.
-// Port of erts/emulator/beam/utils.c (erl_grow_estack), OTP-29.1.1.
-pub fn saved_estack_realloc(
-    block: std::ptr::NonNull<u8>,
-    old_bytes: usize,
-    new_bytes: usize,
-) -> Result<std::ptr::NonNull<u8>, AllocError> {
-    let allocators = allocator_for(ErtsAlcType::SAVED_ESTACK)?;
-    let (instance, id, _) = crate::alloc_util::used_block_from_payload(block.as_ptr() as usize);
-    let handle = InstanceAllocation::from_parts(instance, id, old_bytes);
-    let (_, base) = allocators.realloc_with_ptr(handle, new_bytes)?;
-    std::ptr::NonNull::new(base.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
-}
-
-/// `DESTROY_SAVED_ESTACK`: release a stack block that outlived its defining scheduler slice.
-// Port of erts/emulator/beam/global.h (DESTROY_SAVED_ESTACK), OTP-29.1.1.
-pub fn saved_estack_free(block: std::ptr::NonNull<u8>, bytes: usize) {
-    let (instance, id, _) = crate::alloc_util::used_block_from_payload(block.as_ptr() as usize);
-    let handle = InstanceAllocation::from_parts(instance, id, bytes);
-    if let Ok(allocators) = allocator_for(ErtsAlcType::SAVED_ESTACK) {
-        let _ = allocators.free_at(crate::instances::thread_alloc_ix(), handle);
-    }
 }
 
 /// `erts_alloc(ERTS_ALC_T_MSG, bytes)`: a message node of the eheap allocator, with no header of

@@ -124,8 +124,9 @@ union NodeLinks {
 #[repr(C)]
 pub(crate) struct MonLnkNode {
     node: NodeLinks,
-    /// `other.item`: the pid (data) or other id at the far end.
-    other: u64,
+    /// `other.item`: the far end as an `Eterm` word (internal pid or port, boxed external pid,
+    /// node name atom, ...), or the immediate reason of a queued monitor-down signal.
+    other: Term,
     /// Offset from the start of the containing structure to this node.
     offset: u16,
     /// Offset from this node to its key.
@@ -134,7 +135,7 @@ pub(crate) struct MonLnkNode {
 }
 
 impl MonLnkNode {
-    fn new(other: u64, offset: usize, key_offset: usize, flags: u32) -> Self {
+    fn new(other: Term, offset: usize, key_offset: usize, flags: u32) -> Self {
         Self {
             node: NodeLinks {
                 tree: TreeLinks {
@@ -153,9 +154,12 @@ impl MonLnkNode {
 
 /// Order of keys in a tree (erts `ml_cmp_keys` for the key kinds this tree holds).
 pub(crate) trait KeyOrder {
+    /// The key as stored in a node.
     type Key: Copy;
+    /// What callers look a node up by.
+    type Id: Copy;
 
-    fn from_id(id: u64) -> Self::Key;
+    fn from_id(id: Self::Id) -> Self::Key;
     fn compare(left: Self::Key, right: Self::Key) -> Ordering;
 }
 
@@ -182,14 +186,18 @@ impl ReferenceKey {
     }
 }
 
-/// The ordinary reference thing copied into `ErtsMonitorDataHeap.ref_heap`.
-// Port of erts/emulator/beam/erl_term.h (ERTS_REF_THING_HEADER, ERTS_ORDINARY_REF_MARKER), OTP-29.1.1.
+/// The ordinary or pid reference thing copied into `ErtsMonitorDataHeap.ref_heap`
+/// (`ErtsORefThing` / `ErtsPRefThing`): a pid reference carries its creator in `num[3..5]`.
+// Port of erts/emulator/beam/erl_term.h (ERTS_REF_THING_HEADER, ERTS_PID_REF_THING_HEADER,
+// ERTS_ORDINARY_REF_MARKER, write_pid_ref_thing), OTP-29.1.1.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct InlineReference {
     header: u64,
     marker: u32,
     numbers: ReferenceKey,
+    /// `num[3]`, `num[4]` of a pid reference: the low and high halves of the creator pid.
+    pid: [u32; 2],
 }
 
 /// References compare as erts compares internal references: `ml_cmp_keys` uses `sys_memcmp` on
@@ -198,6 +206,7 @@ pub(crate) struct ReferenceOrder;
 
 impl KeyOrder for ReferenceOrder {
     type Key = ReferenceKey;
+    type Id = u64;
 
     /// Port of erts/emulator/beam/erl_monitor_link.c (`ml_cmp_keys`), OTP-29.1.1: compare the
     /// inline reference-number bytes in the same order as `sys_memcmp`.
@@ -212,27 +221,34 @@ impl KeyOrder for ReferenceOrder {
     }
 }
 
-/// Pids compare by value, as erts compares immediate keys of one tag.
+/// Link keys: the `Eterm` word at the far end (internal pid, internal port, boxed external
+/// pid), ordered as `ml_cmp_keys` orders them.
 pub(crate) struct PidOrder;
 
 impl KeyOrder for PidOrder {
-    type Key = u64;
+    type Key = Term;
+    type Id = Term;
 
-    /// Port of erts/emulator/beam/erl_monitor_link.c (ml_cmp_keys), OTP-29.1.1: immediate
-    /// keys by value before boxed external pid keys, which compare by their contents. The
-    /// external tag is the top two bits, so a plain `u64` compare already orders an internal
-    /// key before an external one; only two external keys need the boxed compare.
     #[inline(always)]
-    fn from_id(id: u64) -> Self::Key {
+    fn from_id(id: Term) -> Self::Key {
         id
     }
 
+    /// Port of erts/emulator/beam/erl_monitor_link.c:91 (ml_cmp_keys), OTP-29.1.1: equal words
+    /// are equal; two immediates compare by `_TAG_IMMED1_MASK` tag (pid < port), then by
+    /// word; an immediate sorts before a boxed key; two boxed keys compare by contents.
     #[inline(always)]
     fn compare(left: Self::Key, right: Self::Key) -> Ordering {
-        if left & right & EXTERNAL_KEY == EXTERNAL_KEY {
-            return external_keys_cmp(left, right);
+        let (left, right) = (left.word(), right.word());
+        if left == right {
+            return Ordering::Equal;
         }
-        left.cmp(&right)
+        match (left & 3 == 3, right & 3 == 3) {
+            (true, true) => (left & 0xf).cmp(&(right & 0xf)).then(left.cmp(&right)),
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => external_keys_cmp(left, right),
+        }
     }
 }
 
@@ -240,11 +256,10 @@ impl KeyOrder for PidOrder {
 #[cold]
 #[inline(never)]
 fn external_keys_cmp(left: u64, right: u64) -> Ordering {
-    let pid = |key: u64| (key & !EXTERNAL_KEY) as *const ExternalPid;
-    // SAFETY: a key with `EXTERNAL_KEY` is made only by `external_key`, from an external pid
-    // inside a live `ELink` in the tree or one the looking-up caller borrows for the whole
-    // lookup.
-    unsafe { external_ml_cmp(&*pid(left), &*pid(right)) }
+    arinsal_term::raw::compare_external_pid_keys(
+        raw::external_link_key(left),
+        raw::external_link_key(right),
+    )
 }
 
 /// A handle that owns one node.
@@ -288,7 +303,7 @@ fn set_node_flags(node: NodePtr, flags: u32) {
     unsafe { (*node.as_ptr()).flags = flags }
 }
 
-fn node_other(node: NodePtr) -> u64 {
+fn node_other(node: NodePtr) -> Term {
     // SAFETY: as in `node_flags`.
     unsafe { (*node.as_ptr()).other }
 }
@@ -738,7 +753,7 @@ impl<H: NodeHandle> MonLnkTree<H> {
     }
 
     /// `erts_monitor_tree_delete` / `erts_link_tree_delete` of the node with `key`.
-    pub(crate) fn remove(&mut self, key: u64) -> Option<H> {
+    pub(crate) fn remove(&mut self, key: <H::Order as KeyOrder>::Id) -> Option<H> {
         let node = self.lookup_node(H::Order::from_id(key))?;
         self.delete_node(node);
         set_node_flags(node, node_flags(node) & !node_flag::IN_TABLE);
@@ -752,7 +767,7 @@ impl<H: NodeHandle> MonLnkTree<H> {
     /// `erts_monitor_tree_delete`), OTP-29.1.1: delete the node found by the reference lookup.
     pub(crate) fn remove_if(
         &mut self,
-        key: u64,
+        key: <H::Order as KeyOrder>::Id,
         predicate: impl FnOnce(u32) -> bool,
     ) -> Result<Option<H>, u32> {
         let Some(node) = self.lookup_node(H::Order::from_id(key)) else {
@@ -1294,7 +1309,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorData<I, O, S> {
     }
 
     /// The originating pid in the target half, until it becomes a monitor-down signal.
-    pub(crate) fn origin_id(&self) -> u64 {
+    pub(crate) fn origin_id(&self) -> Term {
         // SAFETY: `other` is written when the halves are created and never changes.
         unsafe { (*self.target.get()).other }
     }
@@ -1322,7 +1337,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorData<I, O, S> {
     pub(crate) fn half_down_signal(
         this: Monitor<I, O, S>,
         from: Term,
-        reason: u64,
+        reason: Term,
     ) -> Result<arinsal_term::message::OwnedSignal<S>, Monitor<I, O, S>>
     where
         S: HalfSignal<I, O>,
@@ -1345,7 +1360,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorData<I, O, S> {
         this: Monitor<I, O, S>,
         op: u32,
         from: Term,
-        down_reason: Option<u64>,
+        down_reason: Option<Term>,
     ) -> arinsal_term::message::OwnedSignal<S>
     where
         S: HalfSignal<I, O>,
@@ -1559,8 +1574,8 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
     pub(crate) fn create(
         kind: u32,
         reference: MonitorReference,
-        origin: u64,
-        target: u64,
+        origin: Term,
+        target: Term,
         flags: u32,
         info: I,
         origin_state: O,
@@ -1585,8 +1600,8 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
         ix: Option<usize>,
         kind: u32,
         reference: MonitorReference,
-        origin: u64,
-        target: u64,
+        origin: Term,
+        target: Term,
         flags: u32,
         info: I,
         origin_state: O,
@@ -1616,6 +1631,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
         let (origin_owner, target_owner) = raw::create_monitor_pair(
             owner_ix,
             reference.id,
+            reference.is_pid_ref().then_some(origin),
             target,
             origin,
             kind | origin_flags,
@@ -1648,7 +1664,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
     }
 
     /// The origin pid stored in the target node, used to validate its signal sender.
-    pub(crate) fn origin_id(&self) -> u64 {
+    pub(crate) fn origin_id(&self) -> Term {
         MonitorData::<I, O, S>::from_node(self.node).origin_id()
     }
 
@@ -1722,7 +1738,7 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
     }
 
     /// `other.item`: the far end.
-    pub(crate) fn other(self) -> u64 {
+    pub(crate) fn other(self) -> Term {
         node_other(self.node)
     }
 
@@ -1733,12 +1749,17 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
             .id()
     }
 
-    pub(crate) fn reference_creator(self) -> Option<u64> {
+    pub(crate) fn reference_creator(self) -> Option<Term> {
         let node = node_flags(self.node);
         if node & node_flag::PID_REF == 0 {
             return None;
         }
-        Some(MonitorData::<I, O, S>::from_node(self.node).origin_id())
+        // pid_ref_thing_get_pid(mdp->ref): the creator stays in the copied reference, while
+        // the target half's `other.item` becomes the DOWN reason once it is queued.
+        let [low, high] = MonitorData::<I, O, S>::from_node(self.node).reference.pid;
+        Some(Term::pid_from_pixdata(
+            (u64::from(low) | (u64::from(high) << 32)) >> 4,
+        ))
     }
 
     // Port of erts/emulator/beam/erl_monitor_link.h (ERTS_ML_STATE_ALIAS_*), OTP-29.1.1.
@@ -1919,35 +1940,6 @@ struct ILink {
 
 /// `ERTS_ALC_T_LINK`, as the fix_alloc type parameter of [`ILink`] blocks.
 const ILINK_ALC_TYPE: u8 = arinsal_alloc::typed::ErtsAlcType::LINK.number() as u8;
-
-/// Tag of a link key that is a boxed external pid (erts: a boxed `Eterm` key pointing into
-/// `ErtsELink::heap`). Internal pid keys are 60-bit table data and port keys set only bit 63
-/// (`proc_create::port_link_key`), so with both top bits external pids sort after both, as in
-/// erts `ml_cmp_keys`: internal pid < internal port < external pid.
-const EXTERNAL_KEY: u64 = 3 << 62;
-
-fn is_external_key(key: u64) -> bool {
-    key & EXTERNAL_KEY == EXTERNAL_KEY
-}
-
-/// The external pid an external link is keyed by: the `ExternalThing` erts copies into
-/// `ErtsELink::heap` with `STORE_NC` (node sysname and creation, then the data words).
-pub(crate) use arinsal_sched::ExternalPid;
-
-/// Port of erts/emulator/beam/erl_monitor_link.c (ml_cmp_keys, external keys), OTP-29.1.1:
-/// node sysname atom, then creation, then the data words. Like erts this is not term order.
-fn external_ml_cmp(left: &ExternalPid, right: &ExternalPid) -> Ordering {
-    left.sysname
-        .cmp(&right.sysname)
-        .then(left.creation.cmp(&right.creation))
-        .then(left.number.cmp(&right.number))
-        .then(left.serial.cmp(&right.serial))
-}
-
-/// The boxed key of `pid` while it stays in place.
-fn external_key(pid: &ExternalPid) -> u64 {
-    EXTERNAL_KEY | std::ptr::from_ref(pid) as u64
-}
 
 /// Distribution state attached to an external link or monitor (`ErtsMonLnkDist`): the
 /// connection the dist half was inserted in, or the dead-dist record of a link made while the
@@ -2250,7 +2242,7 @@ struct ELink {
     /// `unlinking`.
     unlinking: u64,
     /// `heap`: the key of `proc_half`.
-    pid: ExternalPid,
+    heap: arinsal_term::raw::InlineExternalPid,
 }
 
 /// A link half owned by the process at one end, or by a dist entry (`ErtsLink`): one node of
@@ -2298,10 +2290,10 @@ impl NodeHandle for Link {
 
 impl Link {
     /// `erts_link_internal_create`: a link to `other`.
-    pub(crate) fn create(kind: u32, other: u64, flags: u32) -> Self {
+    pub(crate) fn create(kind: u32, other: Term, flags: u32) -> Self {
         debug_assert!((node_type::LINK_PROC..=node_type::LINK_DIST_PORT).contains(&kind));
         debug_assert_eq!(flags & node_flag::RESERVED, 0);
-        debug_assert!(!is_external_key(other));
+        debug_assert!(other.is_immed());
         // Port of erts/emulator/beam/erl_monitor_link.h (erts_link_internal_create):
         // erts_alloc(ERTS_ALC_T_LINK, sizeof(ErtsILink)), no reference count.
         let data = arinsal_alloc::typed::FixAllocBox::<ILink, ILINK_ALC_TYPE>::new_with(|| ILink {
@@ -2321,13 +2313,13 @@ impl Link {
     /// an external link from local process `this` to `other`. The first half (`ld.proc`) is
     /// keyed by `other` and goes into the process link tree; the second (`ld.dist`) has
     /// `this` as its other item and goes into the dist entry's link list.
-    pub(crate) fn create_external(kind: u32, this: u64, other: ExternalPid) -> (Self, Self) {
+    pub(crate) fn create_external(kind: u32, this: Term, other: Term) -> (Self, Self) {
         debug_assert!(kind == node_type::LINK_DIST_PROC || kind == node_type::LINK_DIST_PORT);
-        debug_assert!(!is_external_key(this));
+        debug_assert!(this.is_immed());
         let flags = node_flag::EXTENDED | kind;
-        let elink = Box::new(ELink {
+        let (proc_half, dist_half) = raw::alloc_external_link(ELink {
             proc_half: MonLnkNode::new(
-                0,
+                Term::NON_VALUE,
                 offset_of!(ELink, proc_half),
                 offset_of!(MonLnkNode, other),
                 flags,
@@ -2341,23 +2333,8 @@ impl Link {
             reference_count: AtomicU32::new(2),
             dist: None,
             unlinking: 0,
-            pid: other,
+            heap: arinsal_term::raw::InlineExternalPid::copy_from(other),
         });
-        let main = NonNull::from(Box::leak(elink));
-        // SAFETY: `main` is the only pointer to the fresh allocation; the proc half's key is
-        // a boxed pointer to the external pid in the same allocation, as erts stores the key
-        // `Eterm` into `elnk->heap`. Neither field is written again while the link lives.
-        unsafe {
-            let pid = std::ptr::addr_of!((*main.as_ptr()).pid);
-            (*main.as_ptr()).proc_half.other = EXTERNAL_KEY | pid as u64;
-        }
-        // SAFETY: as above; these form pointers to the two node fields of the live allocation.
-        let (proc_half, dist_half) = unsafe {
-            (
-                NonNull::new_unchecked(std::ptr::addr_of_mut!((*main.as_ptr()).proc_half)),
-                NonNull::new_unchecked(std::ptr::addr_of_mut!((*main.as_ptr()).dist_half)),
-            )
-        };
         (Self { node: proc_half }, Self { node: dist_half })
     }
 
@@ -2492,15 +2469,13 @@ impl Link {
 #[inline(never)]
 fn elink_release(node: NodePtr, count: u32) {
     let main = node_to_main(node).cast::<ELink>();
-    // SAFETY: an extended link node lives in an `ELink` that `Link::create_external`
-    // leaked from a `Box`; the caller gives up `count` owners of it.
+    // SAFETY: an extended link node lives in an `ELink`; the caller owns `count` halves.
     let old = unsafe { main.as_ref() }
         .reference_count
         .fetch_sub(count, AtomicOrdering::AcqRel);
     debug_assert!(old >= count);
     if old == count {
-        // SAFETY: these were the last owners, so nothing else reaches the allocation.
-        drop(unsafe { Box::from_raw(main.as_ptr()) });
+        raw::free_external_link(main);
     }
 }
 
@@ -2541,7 +2516,7 @@ impl<'a> LinkRef<'a> {
         node_flags(self.node)
     }
 
-    pub(crate) fn other(self) -> u64 {
+    pub(crate) fn other(self) -> Term {
         node_other(self.node)
     }
 
@@ -2566,13 +2541,13 @@ impl<'a> LinkRef<'a> {
     }
 
     /// The external pid of an external link (`erts_link_to_elink(lnk)->ld.proc.other.item`).
-    pub(crate) fn external_pid(self) -> Option<ExternalPid> {
-        // SAFETY: the view borrows the link; `pid` is never written after creation.
-        elink_of(self.node).map(|elink| unsafe { elink.as_ref() }.pid)
+    pub(crate) fn external_pid(self) -> Option<Term> {
+        // SAFETY: the view borrows the link; its inline heap is never written after creation.
+        elink_of(self.node).map(|elink| unsafe { elink.as_ref() }.heap.term())
     }
 
     /// The local pid of an external link (`ld.dist.other.item`).
-    pub(crate) fn external_local(self) -> Option<u64> {
+    pub(crate) fn external_local(self) -> Option<Term> {
         // SAFETY: as in `external_pid`.
         elink_of(self.node).map(|elink| unsafe { elink.as_ref().dist_half.other })
     }
@@ -2629,20 +2604,18 @@ impl LinkMut<'_> {
 
 impl MonLnkTree<Link> {
     /// `erts_link_tree_lookup`.
-    pub(crate) fn get(&self, other: u64) -> Option<LinkRef<'_>> {
-        self.lookup_node(PidOrder::from_id(other))
-            .map(|node| LinkRef {
-                node,
-                _link: PhantomData,
-            })
+    pub(crate) fn get(&self, other: Term) -> Option<LinkRef<'_>> {
+        self.lookup_node(other).map(|node| LinkRef {
+            node,
+            _link: PhantomData,
+        })
     }
 
-    pub(crate) fn get_mut(&mut self, other: u64) -> Option<LinkMut<'_>> {
-        self.lookup_node(PidOrder::from_id(other))
-            .map(|node| LinkMut {
-                node,
-                _link: PhantomData,
-            })
+    pub(crate) fn get_mut(&mut self, other: Term) -> Option<LinkMut<'_>> {
+        self.lookup_node(other).map(|node| LinkMut {
+            node,
+            _link: PhantomData,
+        })
     }
 
     /// Port of erts/emulator/beam/erl_monitor_link.c (erts_link_internal_tree_lookup_create),
@@ -2650,10 +2623,10 @@ impl MonLnkTree<Link> {
     /// one tree walk when the link exists.
     pub(crate) fn lookup_create(
         &mut self,
-        other: u64,
+        other: Term,
         create: impl FnOnce() -> Link,
     ) -> (LinkMut<'_>, bool) {
-        if let Some(node) = self.lookup_node(PidOrder::from_id(other)) {
+        if let Some(node) = self.lookup_node(other) {
             return (
                 LinkMut {
                     node,
@@ -2681,10 +2654,10 @@ impl MonLnkTree<Link> {
     // (handle_unlink / handle_unlink_ack).
     pub(crate) fn delete_if(
         &mut self,
-        other: u64,
+        other: Term,
         delete: impl FnOnce(LinkRef<'_>) -> bool,
     ) -> Option<Link> {
-        let node = self.lookup_node(PidOrder::from_id(other))?;
+        let node = self.lookup_node(other)?;
         if !delete(LinkRef {
             node,
             _link: PhantomData,
@@ -2700,24 +2673,22 @@ impl MonLnkTree<Link> {
     }
 
     /// `erts_link_tree_lookup` of an external pid key.
-    pub(crate) fn get_external(&self, pid: &ExternalPid) -> Option<LinkRef<'_>> {
-        self.lookup_node(PidOrder::from_id(external_key(pid)))
-            .map(|node| LinkRef {
-                node,
-                _link: PhantomData,
-            })
+    pub(crate) fn get_external(&self, pid: Term) -> Option<LinkRef<'_>> {
+        self.lookup_node(pid).map(|node| LinkRef {
+            node,
+            _link: PhantomData,
+        })
     }
 
-    pub(crate) fn get_external_mut(&mut self, pid: &ExternalPid) -> Option<LinkMut<'_>> {
-        self.lookup_node(PidOrder::from_id(external_key(pid)))
-            .map(|node| LinkMut {
-                node,
-                _link: PhantomData,
-            })
+    pub(crate) fn get_external_mut(&mut self, pid: Term) -> Option<LinkMut<'_>> {
+        self.lookup_node(pid).map(|node| LinkMut {
+            node,
+            _link: PhantomData,
+        })
     }
 
-    pub(crate) fn remove_external(&mut self, pid: &ExternalPid) -> Option<Link> {
-        self.remove(external_key(pid))
+    pub(crate) fn remove_external(&mut self, pid: Term) -> Option<Link> {
+        self.remove(pid)
     }
 
     /// Port of erts/emulator/beam/erl_monitor_link.c (erts_link_external_tree_lookup_create),
@@ -2727,10 +2698,10 @@ impl MonLnkTree<Link> {
     pub(crate) fn lookup_create_external(
         &mut self,
         kind: u32,
-        this: u64,
-        other: ExternalPid,
+        this: Term,
+        other: Term,
     ) -> (LinkMut<'_>, Option<Link>) {
-        if let Some(node) = self.lookup_node(PidOrder::from_id(external_key(&other))) {
+        if let Some(node) = self.lookup_node(other) {
             return (
                 LinkMut {
                     node,
@@ -2828,51 +2799,76 @@ mod tests {
         *state
     }
 
-    fn external(number: u32) -> ExternalPid {
-        ExternalPid {
-            sysname: 7,
-            creation: 3,
+    /// An internal pid word with permuted table data `pixdata`.
+    fn pid(pixdata: u64) -> Term {
+        Term::pid_from_pixdata(pixdata)
+    }
+
+    fn port(number: u64) -> Term {
+        Term::port(number).unwrap()
+    }
+
+    fn external(heap: &mut arinsal_term::VecHeap, number: u32) -> Term {
+        let name = arinsal_term::global_atoms()
+            .intern("links@localhost")
+            .unwrap();
+        arinsal_term::TermBuilder::new(heap).external_pid(
+            arinsal_term::Node::new(name, 3),
             number,
-            serial: 0,
-        }
+            0,
+        )
     }
 
     #[test]
     fn external_links_share_the_link_tree_with_internal_ones() {
+        let mut heap = arinsal_term::VecHeap::default();
         let mut tree = MonLnkTree::<Link>::default();
         for other in [5_u64, 1, 9] {
-            tree.insert(Link::create(node_type::LINK_PROC, other, 0));
+            tree.insert(Link::create(node_type::LINK_PROC, pid(other), 0));
         }
         let mut dist_halves = Vec::new();
         for number in [40_u32, 2, 17] {
-            let (link, dist) =
-                tree.lookup_create_external(node_type::LINK_DIST_PROC, 5, external(number));
+            let (link, dist) = tree.lookup_create_external(
+                node_type::LINK_DIST_PROC,
+                pid(5),
+                external(&mut heap, number),
+            );
             assert!(link.view().is_external());
             dist_halves.push(dist.expect("created"));
         }
         check_tree(&tree);
-        tree.insert(Link::create(node_type::LINK_PORT, (1 << 63) | 4, 0));
+        tree.insert(Link::create(node_type::LINK_PORT, port(4), 0));
         // A second lookup-create finds the link by an equal pid stored elsewhere.
-        let probe = external(17);
-        let (found, dist) = tree.lookup_create_external(node_type::LINK_DIST_PROC, 5, probe);
+        let probe = external(&mut heap, 17);
+        let (found, dist) = tree.lookup_create_external(node_type::LINK_DIST_PROC, pid(5), probe);
         assert!(dist.is_none());
-        assert_eq!(found.view().external_pid(), Some(probe));
-        assert_eq!(found.view().external_local(), Some(5));
-        // ml_cmp_keys: internal pids before external pids.
+        assert!(arinsal_term::exact_eq(
+            found.view().external_pid().unwrap(),
+            probe
+        ));
+        assert_eq!(found.view().external_local(), Some(pid(5)));
+        // ml_cmp_keys: internal pid < internal port < external pid, whatever the words.
         let order = tree
             .iter()
             .map(|link| link.is_external())
             .collect::<Vec<_>>();
         assert_eq!(order.iter().filter(|external| **external).count(), 3);
         assert_eq!(tree.iter_nodes().count(), 7);
-        assert!(PidOrder::compare((1 << 63) | 4, external_key(&probe)).is_lt());
-        assert!(PidOrder::compare(9, (1 << 63) | 4).is_lt());
-        assert!(tree.get(9).is_some_and(|link| !link.is_external()));
-        assert!(tree.get_external(&external(3)).is_none());
-        let removed = tree.remove_external(&external(2)).expect("present");
+        assert!(PidOrder::compare(port(4), probe).is_lt());
+        assert!(PidOrder::compare(pid(1 << 59), port(0)).is_lt());
+        assert!(PidOrder::compare(pid(1 << 59), probe).is_lt());
+        assert!(PidOrder::compare(probe, pid(1)).is_gt());
+        assert!(PidOrder::compare(pid(9), pid(5)).is_gt());
+        assert!(tree.get(pid(9)).is_some_and(|link| !link.is_external()));
+        assert!(tree.get(port(4)).is_some());
+        assert!(tree.get(pid(4)).is_none());
+        assert!(tree.get_external(external(&mut heap, 3)).is_none());
+        let removed = tree
+            .remove_external(external(&mut heap, 2))
+            .expect("present");
         let dist = dist_halves.remove(1);
         Link::release_both(removed, dist);
-        assert!(tree.get_external(&external(2)).is_none());
+        assert!(tree.get_external(external(&mut heap, 2)).is_none());
         check_tree(&tree);
         // The tree drops the proc halves; the dist halves are released on their own.
         drop(dist_halves);
@@ -2880,15 +2876,21 @@ mod tests {
 
     #[test]
     fn dist_halves_enter_and_leave_the_connection_list() {
+        let mut heap = arinsal_term::VecHeap::default();
         let mld = std::sync::Arc::new(MonLnkDist::with_connection(42, 7));
         let mut tree = MonLnkTree::<Link>::default();
         for number in [1_u32, 2, 3] {
-            let (_, dist) =
-                tree.lookup_create_external(node_type::LINK_DIST_PROC, 11, external(number));
+            let (_, dist) = tree.lookup_create_external(
+                node_type::LINK_DIST_PROC,
+                pid(11),
+                external(&mut heap, number),
+            );
             assert!(dist.expect("created").dist_insert(&mld).is_ok());
         }
         // erts_link_dist_delete through the proc half: removed once, then not in the list.
-        let link = tree.remove_external(&external(2)).expect("present");
+        let link = tree
+            .remove_external(external(&mut heap, 2))
+            .expect("present");
         assert_eq!(
             link.view().external_dist().map(|d| d.connection_id),
             Some(7)
@@ -2901,14 +2903,22 @@ mod tests {
         let taken = mld.take_links();
         let pids = taken
             .iter()
-            .map(|half| half.view().external_pid().map(|pid| pid.number))
+            .map(
+                |half| match half.view().external_pid().and_then(Term::identity) {
+                    Some(arinsal_term::Identity::Pid { index, .. }) => Some(index),
+                    _ => None,
+                },
+            )
             .collect::<Vec<_>>();
         assert_eq!(pids, [Some(1), Some(3)]);
         assert!(!mld.is_alive());
-        let link = tree.remove_external(&external(1)).expect("present");
+        let link = tree
+            .remove_external(external(&mut heap, 1))
+            .expect("present");
         assert!(!link.dist_delete_other());
         link.release_external(false);
-        let (_, dist) = tree.lookup_create_external(node_type::LINK_DIST_PROC, 11, external(9));
+        let (_, dist) =
+            tree.lookup_create_external(node_type::LINK_DIST_PROC, pid(11), external(&mut heap, 9));
         assert!(dist.expect("created").dist_insert(&mld).is_err());
         drop(taken);
     }
@@ -2918,46 +2928,51 @@ mod tests {
     /// list, and a replacement on a dead connection gets a dead dist of its own.
     #[test]
     fn unlinking_link_of_an_old_connection_is_replaced() {
+        let mut heap = arinsal_term::VecHeap::default();
+        let remote = external(&mut heap, 5);
         let old = std::sync::Arc::new(MonLnkDist::with_connection(42, 1));
         let new = std::sync::Arc::new(MonLnkDist::with_connection(42, 2));
         let mut tree = MonLnkTree::<Link>::default();
         let (mut link, dist) =
-            tree.lookup_create_external(node_type::LINK_DIST_PROC, 11, external(5));
+            tree.lookup_create_external(node_type::LINK_DIST_PROC, pid(11), remote);
         link.set_unlinking(7);
         assert!(dist.expect("created").dist_insert(&old).is_ok());
         let (proc_half, dist_half) =
-            Link::create_external(node_type::LINK_DIST_PROC, 11, external(5));
-        let replaced = tree.remove_external(&external(5)).expect("present");
+            Link::create_external(node_type::LINK_DIST_PROC, pid(11), remote);
+        let replaced = tree.remove_external(remote).expect("present");
         let deleted = replaced.dist_delete_other();
         assert!(deleted);
         replaced.release_external(deleted);
         tree.insert(proc_half);
         assert!(dist_half.dist_insert(&new).is_ok());
         assert!(old.take_links().is_empty());
-        let view = tree.get_external(&external(5)).expect("replaced");
+        let view = tree.get_external(remote).expect("replaced");
         assert_eq!(view.unlinking(), 0);
         assert_eq!(view.external_dist().map(|d| d.connection_id), Some(2));
         assert_eq!(new.take_links().len(), 1);
         // Not connected: the replacement carries a dead dist and its dist half is the one
         // the `noconnection` exit is built from.
+        let other = external(&mut heap, 6);
         let (proc_half, mut dist_half) =
-            Link::create_external(node_type::LINK_DIST_PROC, 11, external(6));
+            Link::create_external(node_type::LINK_DIST_PROC, pid(11), other);
         dist_half.view_mut().set_dead_dist(42);
         tree.insert(proc_half);
         let view = dist_half.view();
         assert_eq!(view.external_dist().map(|d| d.connection_id), Some(!0));
-        assert_eq!(view.external_local(), Some(11));
+        assert_eq!(view.external_local(), Some(pid(11)));
         drop(dist_half);
-        let link = tree.remove_external(&external(6)).expect("present");
+        let link = tree.remove_external(other).expect("present");
         assert!(!link.dist_delete_other());
         link.release_external(false);
     }
 
     #[test]
     fn dead_dist_and_unlinking_live_in_the_external_link() {
+        let mut heap = arinsal_term::VecHeap::default();
+        let remote = external(&mut heap, 1);
         let mut tree = MonLnkTree::<Link>::default();
         let (mut link, dist) =
-            tree.lookup_create_external(node_type::LINK_DIST_PROC, 11, external(1));
+            tree.lookup_create_external(node_type::LINK_DIST_PROC, pid(11), remote);
         link.set_dead_dist(42);
         link.set_unlinking(99);
         let mut dist = dist.expect("created");
@@ -2968,12 +2983,7 @@ mod tests {
         assert!(!mld.is_alive());
         assert_eq!(view.unlinking(), 99);
         dist.view_mut().set_unlinking(0);
-        assert_eq!(
-            tree.get_external(&external(1))
-                .expect("present")
-                .unlinking(),
-            0
-        );
+        assert_eq!(tree.get_external(remote).expect("present").unlinking(), 0);
     }
 
     #[test]
@@ -2984,10 +2994,10 @@ mod tests {
         for step in 0..20_000u64 {
             let key = next_random(&mut state) % 512;
             if next_random(&mut state).is_multiple_of(3) {
-                let removed = tree.remove(key).map(|link| link.view().unlinking());
+                let removed = tree.remove(pid(key)).map(|link| link.view().unlinking());
                 assert_eq!(removed, model.remove(&key));
             } else if let std::collections::btree_map::Entry::Vacant(entry) = model.entry(key) {
-                let mut link = Link::create(node_type::LINK_PROC, key, 0);
+                let mut link = Link::create(node_type::LINK_PROC, pid(key), 0);
                 link.view_mut().set_unlinking(step);
                 tree.insert(link);
                 entry.insert(step);
@@ -2996,12 +3006,12 @@ mod tests {
                 check_tree(&tree);
             }
             assert_eq!(
-                tree.get(key).map(LinkRef::unlinking),
+                tree.get(pid(key)).map(LinkRef::unlinking),
                 model.get(&key).copied()
             );
         }
         check_tree(&tree);
-        let mut keys: Vec<u64> = tree.iter().map(LinkRef::other).collect();
+        let mut keys: Vec<u64> = tree.iter().map(|link| link.other().word() >> 4).collect();
         keys.sort_unstable();
         assert_eq!(keys, model.keys().copied().collect::<Vec<_>>());
         assert_eq!(tree.drain().count(), model.len());
@@ -3012,22 +3022,26 @@ mod tests {
     fn foreach_visits_both_subtrees_before_the_node() {
         let mut tree = MonLnkTree::<Link>::default();
         for key in 1..=7 {
-            tree.insert(Link::create(node_type::LINK_PROC, key, 0));
+            tree.insert(Link::create(node_type::LINK_PROC, pid(key), 0));
         }
         // Inserting 1..=7 in order gives root 2 with subtrees {1} and {4: 3, {6: 5, 7}}.
-        let order: Vec<u64> = tree.iter().map(LinkRef::other).collect();
+        let order: Vec<u64> = tree.iter().map(|link| link.other().word() >> 4).collect();
         assert_eq!(order, vec![1, 3, 5, 7, 6, 4, 2]);
     }
 
     #[test]
     fn lookup_insert_returns_the_duplicate() {
         let mut tree = MonLnkTree::<Link>::default();
-        tree.insert(Link::create(node_type::LINK_PROC, 5, 0));
+        tree.insert(Link::create(node_type::LINK_PROC, pid(5), 0));
         let duplicate = tree
-            .lookup_insert(Link::create(node_type::LINK_PROC, 5, node_flag::PRIO_ML))
+            .lookup_insert(Link::create(
+                node_type::LINK_PROC,
+                pid(5),
+                node_flag::PRIO_ML,
+            ))
             .unwrap_err();
         assert_eq!(duplicate.view().flags() & node_flag::IN_TABLE, 0);
-        assert_eq!(tree.get(5).unwrap().flags() & node_flag::PRIO_ML, 0);
+        assert_eq!(tree.get(pid(5)).unwrap().flags() & node_flag::PRIO_ML, 0);
     }
 
     /// erts_monitor_dist_insert / erts_monitor_dist_delete / con_monitor_link_seq_cleanup:
@@ -3047,8 +3061,8 @@ mod tests {
             let (origin, target) = TestMonitor::create(
                 node_type::MONITOR_DIST_PROC,
                 MonitorReference::ordinary(reference),
-                0,
-                11,
+                Term::NIL,
+                pid(11),
                 flags,
                 0,
                 0,
@@ -3059,7 +3073,7 @@ mod tests {
         // DOP_DEMONITOR_P by name: looked up in the name tree only.
         assert!(mld.name_monitor_remove::<u32, u32, ()>(1).is_none());
         let named = mld.name_monitor_remove::<u32, u32, ()>(2).expect("named");
-        assert_eq!(named.view().other(), 11);
+        assert_eq!(named.view().other(), pid(11));
         assert!(mld.monitor_delete_other(&targets[1]).is_none());
         TestMonitor::release_both(named, targets.remove(1));
         // Demonitor through the target half: removed once.
@@ -3078,8 +3092,8 @@ mod tests {
         let (origin, _target) = TestMonitor::create(
             node_type::MONITOR_DIST_PROC,
             MonitorReference::ordinary(5),
-            0,
-            11,
+            Term::NIL,
+            pid(11),
             0,
             0,
             0,
@@ -3093,15 +3107,15 @@ mod tests {
         let (origin, target) = TestMonitor::create(
             node_type::MONITOR_PROC,
             MonitorReference::ordinary(77),
-            1,
-            2,
+            pid(1),
+            pid(2),
             node_flag::TAG,
             9,
             3,
         );
         assert!(origin.is_other_half_of(&target));
-        assert_eq!(origin.view().other(), 2);
-        assert_eq!(target.view().other(), 1);
+        assert_eq!(origin.view().other(), pid(2));
+        assert_eq!(target.view().other(), pid(1));
         assert!(target.view().is_target());
         assert_eq!(*target.view().info(), 9);
         assert_eq!(origin.view().origin_state(), Some(&3));
@@ -3125,8 +3139,8 @@ mod tests {
                     1,
                     0,
                 ])),
-                1,
-                2,
+                pid(1),
+                pid(2),
                 0,
                 reference as u32,
                 0,
@@ -3165,8 +3179,8 @@ mod tests {
         let (origin, target) = Monitor::<u32, u32, Half>::create(
             node_type::MONITOR_PROC,
             MonitorReference::ordinary(5),
-            1,
-            2,
+            pid(1),
+            pid(2),
             0,
             7,
             0,
@@ -3189,8 +3203,8 @@ mod tests {
         let (origin, target) = TestMonitor::create(
             node_type::MONITOR_PROC,
             MonitorReference::ordinary(1),
-            1,
-            2,
+            pid(1),
+            pid(2),
             0,
             0,
             0,

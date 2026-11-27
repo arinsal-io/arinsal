@@ -3,6 +3,7 @@
 //! Port of erts/emulator/beam/external.c (`decoded_size`), OTP-29.1.1.
 
 use arinsal_term::TermError;
+use arinsal_term::erl_term::BIG_ARITY_MAX;
 
 /// `ctx->u.sc`: the state of `decoded_size` between slices.
 // Port of erts/emulator/beam/external.c (B2TContext.u.sc), OTP-29.1.1.
@@ -140,7 +141,7 @@ pub(crate) fn decoded_size(
                 }
                 111 => {
                     let n = rd32!() as usize;
-                    if n > 65_535 * 4 {
+                    if n > BIG_ARITY_MAX * size_of::<u64>() {
                         return Err(error());
                     }
                     skip2!(n, 1);

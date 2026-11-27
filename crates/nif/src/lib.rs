@@ -333,8 +333,8 @@ impl ProcEnv {
         if word & 15 != 3 {
             return None;
         }
-        let data = arinsal_term::ptab::process_table_layout().pixdata2data(word >> 4);
-        arinsal_sched::Pid::from_data(data).to_term()
+        // erl_nif.c (enif_self): `c_p->common.id`, the tagged word as is.
+        arinsal_sched::Pid::from_pixdata(word >> 4).to_term()
     }
 
     pub(crate) fn proc_mut(&mut self) -> &mut ProcessHeap {

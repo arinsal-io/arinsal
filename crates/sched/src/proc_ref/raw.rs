@@ -1,6 +1,8 @@
 use super::ProcRef;
 use super::TaskCell;
 use crate::Task;
+use crate::process_lock::ErtsProcLocks;
+use crate::process_lock::flags::{self, ErtsProcLock};
 #[cfg(debug_assertions)]
 use std::cell::RefCell;
 use std::marker::PhantomData;
@@ -49,7 +51,7 @@ pub unsafe fn with_task_main_lock<T: Task, R>(task: *mut T, f: impl FnOnce(&mut 
     const { assert!(crate::Process::<T>::TASK_OFFSET == 0) };
     // SAFETY: the caller guarantees the task is the first member of a live process block.
     let process = unsafe { &*task.cast::<crate::Process<T>>() };
-    let mut cell = process.cell.lock();
+    let mut cell = process.lock_main();
     let task = cell.task_mut();
     debug_assert!(std::ptr::eq(task, process as *const _ as *mut T));
     f(task)
@@ -164,27 +166,30 @@ pub(crate) fn psd<T: Task>(
     Some(unsafe { &*psd })
 }
 
-/// The process main lock and the data it protects, data first.
+/// Data guarded by one of the process locks, and nothing else: the lock itself is a bit of the
+/// process lock word (`p->lock.flags`, [`ErtsProcLock`]), which a guard holds with its bit.
 ///
-/// Port of erts/emulator/beam/erl_process_lock.h (`ErtsProcLock lock` embedded in `Process`),
-/// OTP-29.1.1: the lock lives in the process struct. The task is the first member so the
-/// pointer generated code gets as `c_p` is the address of the process struct itself, and the
-/// process state word is at a fixed offset from it (`offsetof(Process, state)`).
+/// Port of erts/emulator/beam/erl_process_lock.h (`erts_proc_lock_t lock` embedded in
+/// `Process`, the data it guards as plain fields of `Process`), OTP-29.1.1. The task is the
+/// first member so the pointer generated code gets as `c_p` is the address of the process
+/// struct itself, and the process state word is at a fixed offset from it
+/// (`offsetof(Process, state)`).
 #[repr(C)]
 pub(crate) struct ProcLock<C> {
     data: std::cell::UnsafeCell<C>,
-    raw: parking_lot::RawMutex,
 }
 
-// SAFETY: the data is reached only through a guard that holds `raw`, or through `&mut self`;
-// that is the contract of `parking_lot::Mutex`, which is `Send`/`Sync` for `C: Send`.
+// SAFETY: the data is reached only through a guard that holds its process lock bit, or through
+// `&mut self`; that is the contract of a mutex, which is `Send`/`Sync` for `C: Send`.
 unsafe impl<C: Send> Send for ProcLock<C> {}
 // SAFETY: as for `Send`.
 unsafe impl<C: Send> Sync for ProcLock<C> {}
 
-/// A held [`ProcLock`].
-pub(crate) struct ProcLockGuard<'a, C> {
-    lock: &'a ProcLock<C>,
+/// A held [`ProcLock`]: `locks` held in the process lock word `lock`.
+pub struct ProcLockGuard<'a, C> {
+    cell: &'a ProcLock<C>,
+    lock: &'a ErtsProcLock,
+    locks: ErtsProcLocks,
     _thread: PhantomData<*mut ()>,
 }
 
@@ -200,37 +205,63 @@ impl<C> ProcLock<C> {
     pub(crate) const DATA_OFFSET: usize = std::mem::offset_of!(ProcLock<C>, data);
 
     pub(crate) fn new(data: C) -> Self {
-        use parking_lot::lock_api::RawMutex as _;
         Self {
             data: std::cell::UnsafeCell::new(data),
-            raw: parking_lot::RawMutex::INIT,
         }
     }
 
-    pub(crate) fn lock(&self) -> ProcLockGuard<'_, C> {
-        self.lock_raw();
-        self.guard()
+    /// `erts_proc_lock(p, locks)` for the data `locks` guard.
+    #[inline(always)]
+    pub(crate) fn lock<'a>(
+        &'a self,
+        lock: &'a ErtsProcLock,
+        locks: ErtsProcLocks,
+    ) -> ProcLockGuard<'a, C> {
+        self.lock_raw(lock, locks);
+        self.guard(lock, locks)
     }
 
-    pub(crate) fn try_lock(&self) -> Option<ProcLockGuard<'_, C>> {
-        use parking_lot::lock_api::RawMutex as _;
-        self.raw.try_lock().then(|| {
+    /// `erts_proc_trylock(p, locks)` for the data `locks` guard.
+    #[inline(always)]
+    pub(crate) fn try_lock<'a>(
+        &'a self,
+        lock: &'a ErtsProcLock,
+        locks: ErtsProcLocks,
+    ) -> Option<ProcLockGuard<'a, C>> {
+        flags::erts_proc_trylock(lock, locks).then(|| {
             #[cfg(debug_assertions)]
             self.record_lock();
-            self.guard()
+            self.guard(lock, locks)
         })
     }
 
-    fn guard(&self) -> ProcLockGuard<'_, C> {
+    /// The guard of `locks` on `lock`, which the caller just took together with other locks
+    /// of the same process in one `erts_proc_lock(p, locks)` / `erts_proc_trylock`.
+    #[inline(always)]
+    pub(crate) fn guard_locked<'a>(
+        &'a self,
+        lock: &'a ErtsProcLock,
+        locks: ErtsProcLocks,
+    ) -> ProcLockGuard<'a, C> {
+        debug_assert_eq!(lock.flags_read() & locks, locks);
+        #[cfg(debug_assertions)]
+        self.record_lock();
+        self.guard(lock, locks)
+    }
+
+    #[inline(always)]
+    fn guard<'a>(&'a self, lock: &'a ErtsProcLock, locks: ErtsProcLocks) -> ProcLockGuard<'a, C> {
         ProcLockGuard {
-            lock: self,
+            cell: self,
+            lock,
+            locks,
             _thread: PhantomData,
         }
     }
 
-    fn lock_raw(&self) {
-        use parking_lot::lock_api::RawMutex as _;
-        self.raw.lock();
+    #[inline(always)]
+    fn lock_raw(&self, lock: &ErtsProcLock, locks: ErtsProcLocks) {
+        flags::erts_proc_lock(lock, locks);
         #[cfg(debug_assertions)]
         self.record_lock();
     }
@@ -246,9 +277,15 @@ impl<C> ProcLock<C> {
         HELD_PROC_LOCKS.with_borrow(|held| held.contains(&std::ptr::from_ref(self).cast()))
     }
 
-    fn unlock_raw(&self) {
-        use parking_lot::lock_api::RawMutex as _;
+    #[inline(always)]
+    fn unlock_raw(&self, lock: &ErtsProcLock, locks: ErtsProcLocks) {
         #[cfg(debug_assertions)]
+        self.record_unlock();
+        flags::erts_proc_unlock(lock, locks);
+    }
+
+    #[cfg(debug_assertions)]
+    fn record_unlock(&self) {
         HELD_PROC_LOCKS.with_borrow_mut(|held| {
             let index = held
                 .iter()
@@ -256,8 +293,6 @@ impl<C> ProcLock<C> {
                 .expect("process lock is held by this thread");
             held.remove(index);
         });
-        // SAFETY: the guard or safelock caller releases only a mutex held by this thread.
-        unsafe { self.raw.unlock() };
     }
 
     pub(crate) fn get_mut(&mut self) -> &mut C {
@@ -284,9 +319,20 @@ pub(crate) struct HeldMainLock {
 }
 
 impl<C> ProcLockGuard<'_, C> {
+    /// End this guard without unlocking: the caller releases its locks together with other
+    /// locks of the same process in one `erts_proc_unlock(p, locks)`; returns its locks.
+    #[inline(always)]
+    pub(crate) fn into_unlocked_by_caller(self) -> ErtsProcLocks {
+        #[cfg(debug_assertions)]
+        self.cell.record_unlock();
+        let locks = self.locks;
+        std::mem::forget(self);
+        locks
+    }
+
     /// Keep the lock held after this guard ends.
     pub(crate) fn keep_locked(self) -> HeldMainLock {
-        let lock = std::ptr::from_ref(self.lock).cast::<()>();
+        let lock = std::ptr::from_ref(self.cell).cast::<()>();
         std::mem::forget(self);
         HeldMainLock { lock }
     }
@@ -295,12 +341,18 @@ impl<C> ProcLockGuard<'_, C> {
 impl<C> ProcLock<C> {
     /// The guard of this lock, which `held` (from [`ProcLockGuard::keep_locked`] of a guard of
     /// this lock) proves is held.
-    pub(crate) fn resume_locked(&self, held: HeldMainLock) -> ProcLockGuard<'_, C> {
+    pub(crate) fn resume_locked<'a>(
+        &'a self,
+        lock: &'a ErtsProcLock,
+        locks: ErtsProcLocks,
+        held: HeldMainLock,
+    ) -> ProcLockGuard<'a, C> {
         assert!(
             std::ptr::eq(held.lock, std::ptr::from_ref(self).cast::<()>()),
             "a held main lock resumes on its own process"
         );
-        self.guard()
+        debug_assert_eq!(lock.flags_read() & locks, locks);
+        self.guard(lock, locks)
     }
 }
 
@@ -311,14 +363,20 @@ impl<C> ProcLock<C> {
     /// caller retakes it with [`Self::safelock_relock`] before it returns to `c_p`'s code.
     // Port of erts/emulator/beam/erl_process_lock.c:690-711 (proc_safelock: unlock the locks
     // in the range that must be retaken in order), OTP-29.1.1.
-    pub(crate) fn safelock_unlock(&self) {
-        self.unlock_raw();
+    pub(crate) fn safelock_unlock(&self, lock: &ErtsProcLock, locks: ErtsProcLocks) {
+        self.unlock_raw(lock, locks);
     }
 
     /// `erts_proc_lock(c_p, ERTS_PROC_LOCK_MAIN)` inside erts_proc_safelock: retake the main
     /// lock [`Self::safelock_unlock`] released, leaving it held without a guard as before.
-    pub(crate) fn safelock_relock(&self) {
-        self.lock_raw();
+    pub(crate) fn safelock_relock(&self, lock: &ErtsProcLock, locks: ErtsProcLocks) {
+        self.lock_raw(lock, locks);
+    }
+
+    /// `erts_proc_unlock(p, locks)` of locks held without a guard after
+    /// [`ProcLockGuard::keep_locked`] on this thread.
+    pub(crate) fn unlock_kept(&self, lock: &ErtsProcLock, locks: ErtsProcLocks) {
+        self.unlock_raw(lock, locks);
     }
 }
 
@@ -326,20 +384,20 @@ impl<C> std::ops::Deref for ProcLockGuard<'_, C> {
     type Target = C;
     fn deref(&self) -> &C {
         // SAFETY: the guard holds the lock, so no other reference to the data exists.
-        unsafe { &*self.lock.data.get() }
+        unsafe { &*self.cell.data.get() }
     }
 }
 
 impl<C> std::ops::DerefMut for ProcLockGuard<'_, C> {
     fn deref_mut(&mut self) -> &mut C {
         // SAFETY: as for `deref`; `&mut self` makes this the only guard reference.
-        unsafe { &mut *self.lock.data.get() }
+        unsafe { &mut *self.cell.data.get() }
     }
 }
 
 impl<C> Drop for ProcLockGuard<'_, C> {
     fn drop(&mut self) {
-        self.lock.unlock_raw();
+        self.cell.unlock_raw(self.lock, self.locks);
     }
 }
 
@@ -404,17 +462,20 @@ pub(crate) fn release_process<T: crate::Task>(data: *mut ()) {
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::ProcLock;
+    use crate::process_lock::ERTS_PROC_LOCK_MAIN as MAIN;
+    use crate::process_lock::flags::ErtsProcLock;
     use similar_asserts::assert_eq;
 
     #[test]
     fn pid2proc_safelock_rejects_another_threads_main_lock() {
+        let word = ErtsProcLock::new(0);
         let lock = ProcLock::new(());
-        let guard = lock.lock();
+        let guard = lock.lock(&word, MAIN);
         assert!(lock.is_owned());
         std::thread::scope(|scope| {
             let attempted_unlock = scope.spawn(|| {
                 assert!(!lock.is_owned());
-                lock.safelock_unlock();
+                lock.safelock_unlock(&word, MAIN);
             });
             let panic = attempted_unlock
                 .join()
@@ -425,7 +486,7 @@ mod tests {
             );
         });
         assert!(lock.is_owned());
-        assert!(lock.try_lock().is_none());
+        assert!(lock.try_lock(&word, MAIN).is_none());
         drop(guard);
         assert!(!lock.is_owned());
     }

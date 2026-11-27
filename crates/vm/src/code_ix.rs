@@ -41,10 +41,9 @@ struct Permission {
     /// The staging index's tables while staging is open (`erts_start_staging_code_ix` to
     /// `erts_end_staging_code_ix`).
     work: Option<CodeTables>,
-    aborted: bool,
-    /// Ticket of a staging area that ended (`erts_end_staging_code_ix`) and waits for its code
-    /// barrier before the commit; `work` holds its tables until the stager commits them.
-    ended: Option<u64>,
+    /// A staging area ended (`erts_end_staging_code_ix`) and waits for its code barrier before
+    /// the commit; `work` holds its tables until then.
+    ended: bool,
 }
 
 /// Port of erts/emulator/beam/code_ix.h (`ErtsCodeBarrier`), OTP-29.1.1.
@@ -166,8 +165,6 @@ pub(crate) struct CodeIndexes {
     coverage_mode: Mutex<arinsal_loader::CoverageMode>,
     /// `committer_state.barrier` of beam_bif_load.c: the later-op node of a staged commit.
     pub(crate) barrier: ErtsCodeBarrier,
-    /// Ticket of a staging area waiting for `commit_code_ix` after its code barrier.
-    pub(crate) commit_ticket: AtomicU64,
     /// Pid of the stager `commit_code_ix` resumes (`updater_process` analogue).
     pub(crate) commit_pid: AtomicU64,
 }
@@ -190,7 +187,6 @@ impl CodeIndexes {
             released: Condvar::new(),
             coverage_mode: Mutex::new(arinsal_loader::CoverageMode::None),
             barrier: ErtsCodeBarrier::new(),
-            commit_ticket: AtomicU64::new(0),
             commit_pid: AtomicU64::new(0),
         }
     }
@@ -272,10 +268,18 @@ impl CodeIndexes {
         &self.bccix
     }
 
-    /// Publishes `vec` as the catch table of code index `ix`; the table it replaces is
-    /// released after thread progress (`gc_old_vec`).
-    pub(crate) fn store_catch_vec(&self, ix: usize, vec: Arc<crate::beam_catches::CatchVec>) {
-        self.store_raw_slot(&self.catches[ix], vec);
+    /// Makes `vec` the catch table of the staging code index `ix` and drops that index's
+    /// reference to the table it replaces, which is freed at once when no pool holds it
+    /// (`gc_old_vec`). No thread reads the staging index: it was last active before the
+    /// previous commit, and every commit follows a code barrier or blocked thread progress.
+    // Port of erts/emulator/beam/beam_catches.c:77-100,122-132 (gc_old_vec), OTP-29.1.1.
+    pub(crate) fn store_staging_catch_vec(
+        &self,
+        ix: usize,
+        vec: Arc<crate::beam_catches::CatchVec>,
+    ) {
+        debug_assert_eq!(ix, self.staging());
+        self.catches[ix].store_unread(vec);
     }
 
     /// Read ranges and module tables from one active code index without cloning their `Arc`s.
@@ -379,8 +383,8 @@ impl CodeIndexes {
 
     /// Takes the staging tables for this thread, waiting while another thread holds them.
     /// While an ended staging area waits for its commit only callers that change code in
-    /// place (`join_ended`) get them: a new staging area waits for that commit, which the
-    /// stager makes once its code barrier passed, never another thread on its behalf.
+    /// place (`join_ended`) get them: a new staging area waits for that commit, which is made
+    /// once the stager's code barrier passed, never by another thread on its behalf.
     /// Returns whether this thread already held them.
     // Port of erts/emulator/beam/code_ix.c:214-290 (try_seize_code_permission), OTP-29.1.1.
     // Processes queue on the process-based code modification permission
@@ -394,15 +398,15 @@ impl CodeIndexes {
                     permission.depth += 1;
                     return true;
                 }
-                None if join_ended || permission.ended.is_none() => {
+                None if join_ended || !permission.ended => {
                     permission.owner = Some(me);
                     permission.depth = 1;
                     return false;
                 }
                 _ => {
                     // The thread that runs a queued process still waits here for the owner
-                    // thread or for an ended staging area's commit, which its stager makes
-                    // only after its code barrier. The waiting thread must not hold back that
+                    // thread or for an ended staging area's commit, which happens only
+                    // after its stager's code barrier. The waiting thread must not hold back that
                     // thread progress, and drops the permission lock before re-entering it.
                     // Port of erts/emulator/beam/erl_thr_progress.c:884-913
                     // (erts_thr_progress_prepare_wait / finalize_wait), OTP-29.1.1.
@@ -414,7 +418,7 @@ impl CodeIndexes {
                         let guard = self.lock_permission();
                         let free = match guard.owner {
                             Some(owner) => owner == me,
-                            None => join_ended || guard.ended.is_none(),
+                            None => join_ended || !guard.ended,
                         };
                         if !free {
                             drop(
@@ -436,9 +440,8 @@ impl CodeIndexes {
         if permission.depth == 0 {
             permission.owner = None;
             // The tables of an ended staging area stay until its commit.
-            if permission.ended.is_none() {
+            if !permission.ended {
                 permission.work = None;
-                permission.aborted = false;
             }
             drop(permission);
             self.released.notify_all();
@@ -452,41 +455,43 @@ impl CodeIndexes {
     }
 
     /// Opens the staging area: the active tables are copied to the staging code index, where
-    /// the returned guard's changes stay invisible to running code until it commits them when
-    /// dropped. A thread that already stages joins its open staging area.
+    /// the returned guard's changes stay invisible to running code until it is ended and
+    /// committed. Staging areas do not nest, as in erts.
     // Port of erts/emulator/beam/code_ix.c:120-129 (erts_start_staging_code_ix), module.c
     // (module_start_staging) and export.c:277-280 (export_start_staging), OTP-29.1.1.
     // Purge markers also hold erts' stage permission (beam_bif_load.c:2112-2118).
     pub(crate) fn start_staging(self: &Arc<Self>) -> Staging {
-        let nested = loop {
+        loop {
             let nested = self.seize(false);
-            if nested || !crate::natives::code::erts_purge_state().stage_permission_held() {
-                break nested;
+            debug_assert!(!nested, "erts_start_staging_code_ix does not nest");
+            if !crate::natives::code::erts_purge_state().stage_permission_held() {
+                break;
             }
             self.release();
             crate::natives::code::erts_purge_state().wait_for_stage_permission();
-        };
-        if !nested {
-            let mut copy = CodeTables::clone(&self.active_tables());
-            // Port of erts/emulator/beam/module.c:270-308 (`copy_module` /
-            // `module_start_staging`), OTP-29.1.1: each code index has its own `Module`
-            // objects; `curr` / `old` / `on_load` are copied from active onto them.
-            copy.loaded = copy.loaded.unique();
-            copy.stage_fun_entries(self.active(), self.staging());
-            crate::export::export_start_staging(&copy, self.active(), self.staging());
-            self.lock_permission().work = Some(copy);
-            self.stage_code_ranges();
-            crate::beam_catches::beam_catches_start_staging(self);
         }
+        let mut copy = CodeTables::clone(&self.active_tables());
+        // Port of erts/emulator/beam/module.c:270-308 (`copy_module` /
+        // `module_start_staging`), OTP-29.1.1: each code index has its own `Module`
+        // objects; `curr` / `old` / `on_load` are copied from active onto them.
+        copy.loaded = copy.loaded.unique();
+        copy.stage_fun_entries(self.active(), self.staging());
+        crate::export::export_start_staging(&copy, self.active(), self.staging());
+        self.lock_permission().work = Some(copy);
+        self.stage_code_ranges();
+        crate::beam_catches::beam_catches_start_staging(self);
         Staging {
             code: Arc::clone(self),
             ended: false,
         }
     }
 
-    /// Commits the ended staging area `ticket` and lets threads stage again.
-    // Port of erts/emulator/beam/beam_bif_load.c:301-320 (commit_code_ix), OTP-29.1.1.
-    pub(crate) fn commit_ended(&self, ticket: u64) {
+    /// `erts_commit_staging_code_ix` of the ended staging area, and lets threads stage again.
+    /// Only reached after the stager's code barrier (`commit_code_ix`), with thread progress
+    /// blocked, or before the scheduler threads start.
+    // Port of erts/emulator/beam/beam_bif_load.c:301-320 (commit_code_ix) and 515-519
+    // (staging_epilogue), erl_init.c:2536, OTP-29.1.1.
+    pub(crate) fn commit_ended(&self) {
         let mut permission = self.lock_permission();
         // A thread changing code in place also changes the ended tables: wait for it.
         while permission.owner.is_some() {
@@ -495,11 +500,9 @@ impl CodeIndexes {
                 .wait(permission)
                 .unwrap_or_else(|error| error.into_inner());
         }
-        if permission.ended != Some(ticket) {
+        if !std::mem::take(&mut permission.ended) {
             return;
         }
-        permission.ended = None;
-        permission.aborted = false;
         let tables = permission.work.take();
         // Commit under the lock: no thread may copy the active tables into a new staging
         // area before they are the committed ones.
@@ -513,7 +516,6 @@ impl CodeIndexes {
     /// Publishes `tables` as the staging code index's tables and makes that index active.
     // Port of erts/emulator/beam/code_ix.c:142-171 (erts_commit_staging_code_ix), OTP-29.1.1.
     fn commit_tables(&self, mut tables: CodeTables) {
-        crate::beam_catches::beam_catches_end_staging(self, true);
         self.end_staging_code_ranges();
         tables.generation = next_generation();
         let tables = Arc::new(tables);
@@ -534,7 +536,7 @@ impl CodeIndexes {
         let nested = self.seize(true);
         let (work, ended) = {
             let mut permission = self.lock_permission();
-            let ended = permission.ended.is_some();
+            let ended = permission.ended;
             (
                 (nested || ended).then(|| permission.work.take()).flatten(),
                 ended,
@@ -569,7 +571,7 @@ impl CodeIndexes {
         let nested = self.seize(true);
         let (work, ended) = {
             let mut permission = self.lock_permission();
-            let ended = permission.ended.is_some();
+            let ended = permission.ended;
             (
                 (nested || ended).then(|| permission.work.take()).flatten(),
                 ended,
@@ -613,21 +615,6 @@ impl CodeIndexes {
         };
         self.release();
         result
-    }
-
-    /// Applies a change of code memory, which every code index shares (breakpoints and NIF
-    /// bodies are patched in place in erts), to the active tables and an open staging area.
-    pub(crate) fn patch_all(&self, mut change: impl FnMut(&mut CodeTables)) {
-        self.seize(true);
-        let mut tables = self.tables[self.active()].read(CodeTables::clone);
-        change(&mut tables);
-        self.publish_everywhere(tables);
-        let work = self.lock_permission().work.take();
-        if let Some(mut work) = work {
-            change(&mut work);
-            self.lock_permission().work = Some(work);
-        }
-        self.release();
     }
 
     /// Publishes `tables` changed in place as the active tables. The tables of the other code
@@ -689,37 +676,25 @@ impl CodeIndexes {
 }
 
 /// An open staging area (`erts_start_staging_code_ix` .. `erts_end_staging_code_ix`) holding
-/// the code modification permission. Dropping it commits the staging code index
-/// (`erts_commit_staging_code_ix`) unless [`Staging::abort`] was called.
+/// the code modification permission. [`Staging::end`] ends it for a later commit; dropping it
+/// without that aborts it (`erts_abort_staging_code_ix`). Nothing commits implicitly.
 pub(crate) struct Staging {
     code: Arc<CodeIndexes>,
-    /// Set by [`Staging::end`]: the commit is left to the returned [`EndedStaging`].
     ended: bool,
 }
 
-/// A staging area after `erts_end_staging_code_ix`, still holding the code modification
-/// permission until its commit. Dropping it commits (`commit_code_ix`), which also happens
-/// when its stager exits while suspended, as erts commits without resuming an exiting stager.
+/// A staging area after `erts_end_staging_code_ix`. The staging code index stays inactive until
+/// [`CodeIndexes::commit_ended`].
+#[must_use = "an ended staging area is committed by `commit` or by `commit_code_ix`"]
 pub(crate) struct EndedStaging {
-    pub(crate) code: Arc<CodeIndexes>,
-    pub(crate) ticket: u64,
+    code: Arc<CodeIndexes>,
 }
 
 impl EndedStaging {
-    /// Makes the staged code active: the code barrier of the stager passed.
+    /// `erts_commit_staging_code_ix`, for a stager that has thread progress blocked or runs
+    /// before the scheduler threads.
     pub(crate) fn commit(self) {
-        drop(self);
-    }
-
-    /// Drop without committing; the later op of `commit_code_ix` calls [`CodeIndexes::commit_ended`].
-    pub(crate) fn disarm(self) -> u64 {
-        raw::disarm_ended_staging(self)
-    }
-}
-
-impl Drop for EndedStaging {
-    fn drop(&mut self) {
-        self.code.commit_ended(self.ticket);
+        self.code.commit_ended();
     }
 }
 
@@ -745,63 +720,39 @@ impl Staging {
     }
 
     /// Ends staging without committing (`erts_end_staging_code_ix`): running code keeps the
-    /// active code index until the returned area commits after the stager's code barrier.
-    /// A staging area nested in an outer one, or an aborted one, finishes as on drop.
-    // Port of erts/emulator/beam/beam_bif_load.c:539-571 (staging_epilogue), OTP-29.1.1.
-    pub(crate) fn end(mut self) -> Option<EndedStaging> {
-        static TICKETS: AtomicU64 = AtomicU64::new(1);
+    /// active code index until the commit. The stager keeps the process-based code
+    /// modification permission until then; the thread is free for other processes, which may
+    /// change code in place but not stage before the commit.
+    // Port of erts/emulator/beam/code_ix.c:131-140 (erts_end_staging_code_ix), OTP-29.1.1.
+    pub(crate) fn end(mut self) -> EndedStaging {
+        crate::beam_catches::beam_catches_end_staging(&self.code, true);
         {
             let mut permission = self.code.lock_permission();
-            if permission.depth != 1 || permission.aborted || permission.work.is_none() {
-                return None;
-            }
-            let ticket = TICKETS.fetch_add(1, Ordering::Relaxed);
-            // The stager keeps the process-based code modification permission until the
-            // commit; the thread is free for other processes, which may change code in
-            // place but not stage before the commit.
+            debug_assert!(permission.depth == 1 && permission.work.is_some());
             permission.owner = None;
             permission.depth = 0;
-            permission.ended = Some(ticket);
-            self.ended = true;
-            drop(permission);
-            self.code.released.notify_all();
-            Some(EndedStaging {
-                code: Arc::clone(&self.code),
-                ticket,
-            })
+            permission.ended = true;
+        }
+        self.ended = true;
+        self.code.released.notify_all();
+        EndedStaging {
+            code: Arc::clone(&self.code),
         }
     }
 
     /// Discards every change of this staging area.
-    // Port of erts/emulator/beam/code_ix.c:173-182 (erts_abort_staging_code_ix), OTP-29.1.1.
     pub(crate) fn abort(self) {
-        self.code.lock_permission().aborted = true;
+        drop(self);
     }
 }
 
 impl Drop for Staging {
-    // Port of erts/emulator/beam/code_ix.c:131-171 (erts_end_staging_code_ix,
-    // erts_commit_staging_code_ix), OTP-29.1.1.
+    // Port of erts/emulator/beam/code_ix.c:173-182 (erts_abort_staging_code_ix), OTP-29.1.1.
     fn drop(&mut self) {
-        if self.ended {
-            return;
+        if !self.ended {
+            crate::beam_catches::beam_catches_end_staging(&self.code, false);
+            self.code.release();
         }
-        let committed = {
-            let mut permission = self.code.lock_permission();
-            if permission.depth == 1 && !permission.aborted {
-                permission.work.take()
-            } else {
-                if permission.depth == 1 {
-                    // erts_abort_staging_code_ix.
-                    crate::beam_catches::beam_catches_end_staging(&self.code, false);
-                }
-                None
-            }
-        };
-        if let Some(tables) = committed {
-            self.code.commit_tables(tables);
-        }
-        self.code.release();
     }
 }
 
@@ -892,7 +843,7 @@ mod tests {
         // Running code still sees the active index without the change.
         assert!(!code.active_tables().loaded.contains_key("staged_mod"));
         assert_eq!(code.active(), active);
-        drop(staging);
+        staging.end().commit();
         assert_eq!(code.active(), staging_ix);
         let after = code.active_tables();
         assert_eq!(after.loaded.get("staged_mod"), Some(&7));
@@ -905,7 +856,7 @@ mod tests {
             next.with(|tables| tables.loaded.get("staged_mod").copied()),
             Some(7)
         );
-        drop(next);
+        next.abort();
     }
 
     #[test]
@@ -936,18 +887,21 @@ mod tests {
     }
 
     #[test]
-    fn ended_staging_commit_then_immediate_commit_rotate_indexes() {
+    fn only_a_commit_rotates_the_code_indexes() {
         let code = node();
         let staging = code.start_staging();
         staging.with(|tables| {
             tables.loaded.insert("barrier_mod", 11);
         });
-        let ended = staging.end().unwrap();
+        let ended = staging.end();
+        // Ended but not committed: the code barrier has not passed yet.
+        assert_eq!((code.active(), code.staging()), (0, 0));
+        assert!(!code.active_tables().loaded.contains_key("barrier_mod"));
         ended.commit();
         assert!(code.active_tables().loaded.contains_key("barrier_mod"));
         let active = code.active();
         drop(code.start_staging());
-        assert_ne!(code.active(), active);
+        assert_eq!(code.active(), active);
     }
 
     #[test]
@@ -970,23 +924,6 @@ mod tests {
     }
 
     #[test]
-    fn nested_staging_joins_and_commits_once() {
-        let code = node();
-        let generation = code.active_tables().generation;
-        let outer = code.start_staging();
-        let inner = code.start_staging();
-        inner.with(|tables| {
-            tables.loaded.insert("inner_mod", 2);
-        });
-        drop(inner);
-        assert_eq!(code.active_tables().generation, generation);
-        assert!(!code.active_tables().loaded.contains_key("inner_mod"));
-        drop(outer);
-        assert_ne!(code.active_tables().generation, generation);
-        assert!(code.active_tables().loaded.contains_key("inner_mod"));
-    }
-
-    #[test]
     fn staging_holds_the_code_modification_permission() {
         let code = node();
         let staging = code.start_staging();
@@ -1005,7 +942,7 @@ mod tests {
         staging.with(|tables| {
             tables.loaded.insert("first_mod", 3);
         });
-        drop(staging);
+        staging.end().commit();
         // The second loader stages on top of the first one's committed tables.
         assert_eq!(
             receiver
@@ -1034,7 +971,7 @@ mod tests {
             tables.loaded.set_old("staged_purge", 5);
         });
         assert!(!code.active_tables().loaded.has_old("staged_purge"));
-        drop(staging);
+        staging.end().commit();
         assert_eq!(code.active_tables().loaded.old("staged_purge"), Some(5));
     }
 }

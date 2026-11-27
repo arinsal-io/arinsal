@@ -528,6 +528,9 @@ impl arinsal_sched::SignalMessage for Message {
     type TraceSessionOwner = crate::TraceSessionRef;
     type MonitorHalf = crate::proc_create::ProcessMonitor;
     type SysTask = crate::signals::Pending;
+    // `p->state` is `NativeAbi.state` of the process prefix (PROCESS_STATE_OFFSET).
+    const STATE_WORD_DELTA: Option<isize> =
+        Some(arinsal_sched::state_word_delta::<crate::Process>());
 
     fn monitor_reference(half: &Self::MonitorHalf) -> u64 {
         half.view().reference()
@@ -606,7 +609,7 @@ impl arinsal_sched::SignalMessage for Message {
                 match ProcessMonitorData::half_down_signal(
                     half,
                     from_term,
-                    Term::atom(arinsal_term::atoms::NOPROC).word(),
+                    Term::atom(arinsal_term::atoms::NOPROC),
                 ) {
                     Ok(node) => node,
                     Err(half) => arinsal_sched::plain_event_node(
@@ -616,12 +619,12 @@ impl arinsal_sched::SignalMessage for Message {
                 }
             }
             arinsal_sched::Signal::Monitor { half }
-                if half.view().is_target() && half.origin_id() == from.data() =>
+                if half.view().is_target() && half.origin_id() == from_term =>
             {
                 ProcessMonitorData::half_signal(half, from_term)
             }
             arinsal_sched::Signal::DemonitorOrigin(half)
-                if !half.view().is_target() && half.origin_id() == from.data() =>
+                if !half.view().is_target() && half.origin_id() == from_term =>
             {
                 ProcessMonitorData::half_signal(half, from_term)
             }
@@ -717,17 +720,15 @@ pub(crate) fn erts_queue_dist_message(
     rcvr: Pid,
     dist_ext: crate::natives::external_dist::ErtsDistExternal,
     token: Option<Box<crate::seq_trace::Token>>,
-    from: Pid,
-) -> Result<(), VmError> {
-    sched
-        .send_node(
-            rcvr,
-            arinsal_sched::plain_event_node(
-                from.into(),
-                Payload::Message(Message::dist_external(dist_ext, token)),
-            ),
-        )
-        .map_err(|error| VmError::Unsupported(format!("dist send: {error}")))
+    from: Term,
+) {
+    let node = Term::atom(dist_ext.dep);
+    let message = Message::dist_external(dist_ext, token);
+    sched.erts_queue_dist_message(
+        rcvr,
+        from,
+        arinsal_sched::plain_event_node(node, Payload::Message(message)),
+    );
 }
 
 /// `erts_proc_sig_decode_dist(proc, proc_locks, msgp, force_off_heap)`: decode the payload of

@@ -127,10 +127,7 @@ fn unloaded_fun_error_handler(
     arity: u32,
 ) -> usize {
     let code_ix = registers.active_code_ix as usize;
-    let Some(runtime) = process.runtime.as_ref() else {
-        crate::native_hooks::set_error(process, "undef");
-        return 0;
-    };
+    let runtime = process.runtime;
     if runtime.with_active_code(|_, tables| tables.loaded.get(&module).is_some()) {
         // EXC_BADFUN with the fun as its value: the error term is {badfun, Fun}.
         process.heap.abi.current = std::ptr::null();
@@ -183,10 +180,7 @@ fn pending_purge_lambda(
     arity: u32,
 ) -> usize {
     let code_ix = registers.active_code_ix as usize;
-    let Some(runtime) = process.runtime else {
-        crate::native_hooks::set_error(process, "undef");
-        return 0;
-    };
+    let runtime = process.runtime;
     if let (Some(pid), Some(name)) = (
         process.self_pid(),
         arinsal_term::global_atoms().text(module),
@@ -323,11 +317,11 @@ pub extern "C" fn beam_jit_wait_locked(header: *mut ProcessHeader, cp: usize) {
     process.heap.abi.i = cp as *const std::ffi::c_void;
 }
 
-/// The process's signal queue handle, which the receive helper installs before any wait.
+/// The process's signal queue handle, set when the process was created.
 fn receive_probe(process: &crate::Process) -> &arinsal_sched::SignalProbe<crate::process::Message> {
     process
         .signal_probe()
-        .expect("a receive installs its signal probe before it waits")
+        .expect("erl_create_process set the process's signal probe")
 }
 
 /// Takes the receive lock (`ERTS_PROC_LOCKS_MSG_RECEIVE`), for a wait not reached from the
@@ -338,14 +332,6 @@ fn receive_probe(process: &crate::Process) -> &arinsal_sched::SignalProbe<crate:
 pub extern "C" fn beam_jit_take_receive_lock(header: *mut ProcessHeader) {
     let process = crate::native_hooks::enter_runtime(header)
         .expect("the wait instruction runs on its own process");
-    if process.signal_probe().is_none() {
-        let probe = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
-            arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.signal_probe())
-        })
-        .flatten()
-        .flatten();
-        process.set_signal_probe(probe);
-    }
     receive_probe(process).take_receive_lock();
 }
 
@@ -533,9 +519,8 @@ mod tests {
     #[test]
     fn beam_jit_call_bif_runs_the_body_and_gc_epilogue() {
         let _node = crate::boot::test_node();
-        let mut process = crate::Process::new();
+        let mut process = crate::Process::new(crate::boot::test_runtime());
         arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
-        process.runtime = crate::erl_init::erts_runtime();
         let value =
             arinsal_term::TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap))
                 .tuple(&[
@@ -680,7 +665,8 @@ pub extern "C" fn beam_jit_load_nif(
     let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(c_p, reg) else {
         return BeamJitNifLoadRet::Error;
     };
-    let (Some(runtime), Some(pid)) = (process.runtime, process.self_pid()) else {
+    let runtime = process.runtime;
+    let Some(pid) = process.self_pid() else {
         return BeamJitNifLoadRet::Error;
     };
     if !crate::natives::code::try_seize_code_mod_permission(runtime, process, pid) {
@@ -736,7 +722,7 @@ pub extern "C" fn beam_jit_decode_dist(
         .peek_mut()
         .is_some_and(|event| match &mut event.payload {
             arinsal_sched::Payload::Message(message) => {
-                crate::process::erts_proc_sig_decode_dist(runtime, message, false)
+                crate::process::erts_proc_sig_decode_dist(Some(runtime), message, false)
             }
             _ => false,
         });

@@ -381,7 +381,7 @@ mod tests {
             ))
             .unwrap();
 
-        let mut process = Process::new();
+        let mut process = Process::new(crate::boot::test_runtime());
         let (lhs, rhs) = {
             let mut heap = crate::ProcessHeapHandle(&mut process.heap);
             let mut builder = arinsal_term::TermBuilder::new(&mut heap);
@@ -518,7 +518,7 @@ mod tests {
 
         let mut actual_cases = Vec::with_capacity(cases.len());
         for (a, b, c) in cases {
-            let mut process = Process::new();
+            let mut process = Process::new(crate::boot::test_runtime());
             let (a_term, b_term, c_term) = {
                 let mut heap = crate::ProcessHeapHandle(&mut process.heap);
                 (
@@ -582,7 +582,7 @@ mod tests {
     /// that made `size_object` spin during boot on x86).
     #[test]
     fn arithmetic_results_never_move_htop() {
-        let mut process = Process::new();
+        let mut process = Process::new(crate::boot::test_runtime());
         let big = {
             let mut heap = crate::ProcessHeapHandle(&mut process.heap);
             arinsal_term::TermBuilder::new(&mut heap).int_from_i128((1_i128 << 100) + 123)

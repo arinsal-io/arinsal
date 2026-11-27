@@ -158,6 +158,14 @@ impl<T> RawSlot<T> {
         unsafe { Arc::from_raw(ptr) }
     }
 
+    /// Publish `value` in a slot no thread reads (a staging code index) and release the former
+    /// slot ownership now, as erts frees the old `beam_catches` area (`gc_old_vec`).
+    pub(crate) fn store_unread(&self, value: Arc<T>) {
+        if let Some(former) = self.store(value) {
+            former.release();
+        }
+    }
+
     /// Publish `value` and transfer the former slot ownership to a later operation.
     pub(crate) fn store(&self, value: Arc<T>) -> Option<RetireOp> {
         let next = Arc::into_raw(value).cast_mut();
@@ -189,15 +197,6 @@ fn release_arc<T>(ptr: *const ()) {
 fn run_retire(data: *mut ()) {
     // SAFETY: `data` is the `RetireOp` box `RetireOp::schedule` allocated; this later op runs once.
     drop(unsafe { Box::from_raw(data.cast::<RetireOp>()) });
-}
-
-/// Drop [`super::EndedStaging`] without committing its ticket.
-pub(super) fn disarm_ended_staging(ended: super::EndedStaging) -> u64 {
-    let mut this = std::mem::ManuallyDrop::new(ended);
-    let ticket = this.ticket;
-    // SAFETY: `Drop` for `EndedStaging` is skipped; the `Arc` is dropped here so it is not leaked.
-    unsafe { std::ptr::drop_in_place(&mut this.code) };
-    ticket
 }
 
 /// The live object `erts_schedule_thr_prgr_later_op` stored as `later_data`.

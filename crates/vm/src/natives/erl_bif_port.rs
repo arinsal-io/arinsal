@@ -110,14 +110,7 @@ pub(crate) extern "C" fn erts_internal_open_port_2(
     };
     let [spec, opts] = crate::bif_table::bif_args::<2>(reg);
     let result = with_sched(process, reg, |vm, process, ctx| {
-        let result = crate::port::start(vm, process, ctx, spec, opts);
-        // `erts_internal_open_port_2` moves the caller's receive save pointer before
-        // returning the init-ack reference, so the driver's reply cannot overtake it.
-        if matches!(result.as_ref(), Ok(value) if matches!(value.identity(), Some(Identity::Ref { .. })))
-        {
-            crate::port::set_save_end(process, ctx);
-        }
-        result
+        crate::port::start(vm, process, ctx, spec, opts)
     });
     bif_ret(c_p, i, result.and_then(port_reply))
 }

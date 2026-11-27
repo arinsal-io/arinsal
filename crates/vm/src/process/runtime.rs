@@ -40,7 +40,6 @@ pub(crate) struct Runtime {
     /// `system_monitor` state of dynamic trace sessions, keyed by session id.
     pub(crate) session_monitors: Mutex<Vec<(u64, crate::natives::erts_debug::SystemMonitorState)>>,
     pub(crate) system_monitor_flags: AtomicU8,
-    pub(crate) long_message_queues: Mutex<Vec<(Pid, Option<u64>)>>,
     /// Port identifier table's free id ring, like `erts_port.ptab`.
     pub(crate) port_ids: PtabIdRing,
     /// `meta_name_tab`, read without taking the global ETS registry lock.
@@ -107,14 +106,20 @@ pub(crate) struct TimerPause {
 
 /// Value and process info returned by a scheduler-backed entry process.
 pub struct ScheduledResult {
-    /// Printed Erlang result.
-    pub text: String,
     /// Owned result for differential tests and callers that need structure.
     pub term: arinsal_etf::OwnedTerm,
     /// `process_info(self(), total_heap_size)` after the call, in words.
     pub heap_words: usize,
     /// `process_info(self(), garbage_collection)`'s `minor_gcs` value, reset by a major GC.
     pub minor_gcs: u64,
+}
+
+impl ScheduledResult {
+    /// The printed Erlang result, rendered when asked for: printing a bignum in decimal is
+    /// quadratic in its size, as erts' `write_big` is, so no result is printed unread.
+    pub fn text(&self) -> String {
+        self.term.to_string()
+    }
 }
 
 impl Runtime {

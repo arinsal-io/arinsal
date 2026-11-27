@@ -289,21 +289,7 @@ fn ptab_list(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, processes: bool) ->
     };
     let reds_left = process.heap.abi.fcalls.max(0) as u32;
 
-    let Some(runtime) = process.runtime.as_ref() else {
-        if processes {
-            return fail(c_p, TermError::BadArg);
-        }
-        let port = match Term::port(0) {
-            Some(port) => port,
-            None => return fail(c_p, TermError::SystemLimit),
-        };
-        return match TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-            .list_from_iter([port])
-        {
-            Ok(value) => crate::native_hooks::raw(value),
-            Err(_) => fail(c_p, TermError::SystemLimit),
-        };
-    };
+    let runtime = process.runtime;
 
     let ptab = if processes {
         let scheduler = match runtime.scheduler_arc() {

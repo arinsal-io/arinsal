@@ -86,15 +86,14 @@ impl Process {
         let mut pend_spawn_monitors = self.exit_stage3(ctx, reason);
         // This synchronous exit cannot suspend: pending-spawn monitors whose child is not
         // known yet are dropped (see `crate::dist::pend_spawn_exit`).
-        if let Some(runtime) = self.runtime {
-            let _ = crate::dist::pend_spawn_exit(
-                runtime,
-                ctx.pid(),
-                reason,
-                None,
-                &mut pend_spawn_monitors,
-            );
-        }
+        let runtime = self.runtime;
+        let _ = crate::dist::pend_spawn_exit(
+            runtime,
+            ctx.pid(),
+            reason,
+            None,
+            &mut pend_spawn_monitors,
+        );
     }
 
     /// Process exit up to the release of owned ETS tables.
@@ -128,8 +127,8 @@ impl Process {
         if resources & proc_flags::REG != 0
             && let Some(index) = self
                 .runtime
-                .as_ref()
-                .and_then(|runtime| runtime.scheduler().ok())
+                .scheduler()
+                .ok()
                 .and_then(|scheduler| scheduler.registered_atom_index(ctx.pid()))
         {
             crate::trace::emit(
@@ -176,7 +175,8 @@ impl Process {
         if ctx.exit_flags().load(Ordering::Acquire) & proc_flags::USING_DB == 0 {
             return true;
         }
-        let (Some(runtime), Some(owner)) = (self.runtime, ctx.pid().to_term()) else {
+        let runtime = self.runtime;
+        let Some(owner) = ctx.pid().to_term() else {
             return true;
         };
         // FREE_OWNED_TABLE: finish the table whose release was interrupted.
@@ -386,8 +386,7 @@ impl Process {
         }
         let resources = proc_flags::resources_to_clean(ctx.exit_flags());
         if resources & proc_flags::DDLL != 0
-            && let Some(runtime) = self.runtime
-            && let Ok(scheduler) = runtime.scheduler_arc()
+            && let Ok(scheduler) = self.runtime.scheduler_arc()
         {
             // Port of erts/emulator/beam/erl_process.c:14415-14417
             // (ERTS_CONTINUE_EXIT_FREE), OTP-29.1.1.
@@ -396,8 +395,7 @@ impl Process {
         // ERTS_CONTINUE_EXIT_FREE releases the registered name before removing the pid from
         // the process table. The name index is stored on the process-table entry.
         if ctx.exit_flags().load(Ordering::Acquire) & proc_flags::REG != 0
-            && let Some(runtime) = &self.runtime
-            && let Ok(scheduler) = runtime.scheduler()
+            && let Ok(scheduler) = self.runtime.scheduler()
             && let Some(index) = scheduler.registered_atom_index(ctx.pid())
         {
             // Port of erts/emulator/beam/erl_process.c:14424-14426
@@ -405,7 +403,7 @@ impl Process {
             // The registered name is the last Erlang resource released, and only when
             // p->common.u.alive.reg != NULL.
             let name = Atom(index);
-            let mut table = runtime.reg.write();
+            let mut table = self.runtime.reg.write();
             if matches!(table.fetch(name), Some(crate::register::RegId::Proc(pid)) if pid == ctx.pid())
             {
                 table.erase(name);
@@ -417,9 +415,8 @@ impl Process {
         // the exit of an F_DISTRIBUTION process runs erts_do_net_exits on its dist entry
         // (`ERTS_PROC_SET_DIST_ENTRY(p, NULL)`): a distribution controller's connection, or
         // net_kernel's `erts_this_dist_entry`.
-        if self.heap.has_flag(arinsal_term::pflags::F_DISTRIBUTION)
-            && let Some(runtime) = self.runtime
-        {
+        if self.heap.has_flag(arinsal_term::pflags::F_DISTRIBUTION) {
+            let runtime = self.runtime;
             let reason = if reason == Term::atom(arinsal_term::atoms::KILL) {
                 Term::atom(arinsal_term::atoms::KILLED)
             } else {
@@ -463,16 +460,15 @@ impl Process {
                 let half = monitor.view();
                 let reference = half.reference();
                 if half.kind() == crate::monitor_link::node_type::MONITOR_PORT {
-                    if let Some(runtime) = self.runtime.as_ref() {
-                        crate::port::fire_port_monitor(runtime, half.other(), reference);
-                    }
+                    let runtime = self.runtime;
+                    crate::port::fire_port_monitor(runtime, half.other(), reference);
                     continue;
                 }
                 if half.info().external_origin().is_some() {
                     crate::dist::proc_exit_handle_target(self.runtime, ctx.pid(), monitor, reason);
                     continue;
                 }
-                let pid = Pid::from_data(half.other());
+                let pid = Pid::from_internal(half.other());
                 if reason.is_pointer() {
                     if let Ok(message) = down_message_on_sender(
                         self,
@@ -503,7 +499,7 @@ impl Process {
             }
             match monitor.state() {
                 Some(crate::proc_create::OriginMonitor::Process(_)) => {
-                    let target = Pid::from_data(monitor.view().other());
+                    let target = Pid::from_internal(monitor.view().other());
                     let _ = ctx.signal(target, arinsal_sched::Signal::DemonitorOrigin(monitor));
                 }
                 Some(crate::proc_create::OriginMonitor::Port {
@@ -537,12 +533,11 @@ impl Process {
             let half = target.view();
             let reference = half.reference();
             if half.kind() == crate::monitor_link::node_type::MONITOR_PORT {
-                if let Some(runtime) = self.runtime.as_ref() {
-                    crate::port::fire_port_monitor(runtime, half.other(), reference);
-                }
+                let runtime = self.runtime;
+                crate::port::fire_port_monitor(runtime, half.other(), reference);
                 continue;
             }
-            let pid = Pid::from_data(half.other());
+            let pid = Pid::from_internal(half.other());
             if reason.is_pointer() {
                 if let Ok(message) = down_message_on_sender(
                     self,
@@ -573,16 +568,15 @@ impl Process {
         // Port of erl_process.c:14589 (ERTS_CONTINUE_EXIT_HANDLE_PROC_SIG) for the spawn replies
         // fetched before the links phase (erl_proc_sig_queue.c:5927
         // handle_dist_spawn_reply_exiting): they answer with the actual exit reason.
-        if let Some(runtime) = self.runtime {
-            for shared in &spawn_replies {
-                crate::dist::handle_dist_spawn_reply_exiting(
-                    runtime,
-                    ctx.pid(),
-                    reason,
-                    shared,
-                    &mut pend_spawn_monitors,
-                );
-            }
+        let runtime = self.runtime;
+        for shared in &spawn_replies {
+            crate::dist::handle_dist_spawn_reply_exiting(
+                runtime,
+                ctx.pid(),
+                reason,
+                shared,
+                &mut pend_spawn_monitors,
+            );
         }
         pend_spawn_monitors
     }
@@ -604,22 +598,20 @@ impl Process {
             return;
         }
         if node.view().kind() == crate::monitor_link::node_type::LINK_PORT {
-            if let Some(runtime) = self.runtime {
-                crate::port::owner_exit(
-                    runtime,
-                    ctx.pid(),
-                    reason,
-                    &[crate::proc_create::port_of_link_key(node.view().other())],
-                );
-            }
+            let runtime = self.runtime;
+            crate::port::owner_exit(
+                runtime,
+                ctx.pid(),
+                reason,
+                &[node
+                    .view()
+                    .other()
+                    .as_port()
+                    .expect("a port link holds an internal port")],
+            );
             return;
         }
-        let pid = Pid::from_data(node.view().other());
-        if self.runtime.as_ref().is_some_and(|runtime| {
-            crate::dist::forward_link_exit_if_proxy(runtime, pid, ctx.pid(), reason)
-        }) {
-            return;
-        }
+        let pid = Pid::from_internal(node.view().other());
         if let Ok(mut message) = Message::copy_from(reason) {
             // Port of erts/emulator/beam/erl_proc_sig_queue.c (send_gen_exit_signal),
             // OTP-29.1.1: the exit signal carries the exiting process's token and counts as
@@ -640,9 +632,7 @@ pub(super) fn report_process_error(
     ctx: &mut RunCtx<'_, crate::Process>,
     reason: Term,
 ) {
-    let Some(runtime) = process.runtime else {
-        return;
-    };
+    let runtime = process.runtime;
     let Some(pid) = ctx.pid().to_term() else {
         return;
     };
@@ -825,7 +815,7 @@ impl Process {
         mut state: crate::proc_create::ExitCont,
     ) {
         let zero = [Term::small(0).expect("small zero")];
-        let runtime = self.runtime.expect("an exiting process has a runtime");
+        let runtime = self.runtime;
         if !state.pend_spawn {
             let initial = self.heap.abi.fcalls.max(0) as isize;
             let mut reds = initial;

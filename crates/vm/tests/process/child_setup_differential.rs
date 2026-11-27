@@ -143,7 +143,10 @@ run() ->
     Echo = receive {Cat, {data, D}} -> D after 5000 -> timeout end,
     true = port_close(Cat),
     {'EXIT', {MissingReason, _}} = (catch open_port({spawn_executable, "/nonexistent/prog"}, [])),
-    NoRead = open_port({spawn, "cat"}, [binary, in]),
+    %% An `in` port does not give the child a pipe for stdin: a `cat` would read the emulator's
+    %% stdin and exit at once under /dev/null, closing the port before port_close (badarg in erl
+    %% too). The child's lifetime must not depend on the host's stdin.
+    NoRead = open_port({spawn, "sleep 2"}, [binary, in]),
     Info = erlang:port_info(NoRead, os_pid),
     true = port_close(NoRead),
     {Cmd, Echo, MissingReason, element(1, Info)}.

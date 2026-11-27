@@ -186,7 +186,7 @@ mod tests {
     type UnaryBif = extern "C" fn(*mut ProcessHeader, *mut u64, u64) -> u64;
 
     fn call_unary(function: UnaryBif, value: f64) -> u64 {
-        let mut process = Process::new();
+        let mut process = Process::new(crate::boot::test_runtime());
         let argument = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).float(value);
         let mut regs = [crate::native_hooks::raw(argument)];
         function(

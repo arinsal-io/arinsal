@@ -172,13 +172,15 @@ fn yielding_merge_matches_unbounded_merge() {
     let left = int_map(&mut heap, 1..=5000, 0);
     let right = int_map(&mut heap, 2500..=7500, 7);
     let expected = keys_line(merge(left, right, &mut heap).unwrap());
-    let mut ctx = HashmapMergeContext::new(left, right, false);
+    let mut ctx = HashmapMergeContext::default();
+    let mut maps = [left, right];
     let mut yields = 0;
     let merged = loop {
         let mut reds = 50;
-        if let Some(map) = hashmap_merge(&mut ctx, &mut reds, &mut heap) {
+        if let Some(map) = hashmap_merge(maps, false, &mut ctx, &mut reds, &mut heap) {
             break map;
         }
+        maps = [Term::NIL; 2];
         yields += 1;
     };
     assert!(yields > 10, "{yields}");

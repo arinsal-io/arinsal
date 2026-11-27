@@ -85,9 +85,8 @@ impl Process {
         let mut spawn_replies = Vec::new();
         // Port of erts/emulator/beam/erl_proc_sig_queue.c:7426 (erts_proc_exit_handle_signal),
         // OTP-29.1.1: the signals left in the inner queue come before the outer queue's.
-        let mut unhandled = std::mem::take(&mut *self.sig_cont_mut());
         loop {
-            let signal = match unhandled.pop_front_signal() {
+            let signal = match self.sig_cont_mut().pop_front_signal() {
                 // A receive marker goes with the marker block (erts_proc_sig_cleanup_queues).
                 Some(signal) if arinsal_sched::RecvMarker::is_marker(&signal) => {
                     arinsal_sched::RecvMarker::from_signal(signal);
@@ -118,9 +117,8 @@ impl Process {
                     // (erts_proc_exit_handle_monitor).
                     let reference = half.view().reference();
                     if half.view().kind() == crate::monitor_link::node_type::MONITOR_PORT {
-                        if let Some(runtime) = self.runtime.as_ref() {
-                            crate::port::fire_port_monitor(runtime, half.view().other(), reference);
-                        }
+                        let runtime = self.runtime;
+                        crate::port::fire_port_monitor(runtime, half.view().other(), reference);
                     } else if half.view().info().external_origin().is_some() {
                         crate::dist::proc_exit_handle_target(
                             self.runtime,
@@ -154,9 +152,8 @@ impl Process {
                     }
                 }
                 Payload::Signal(Signal::DistUnlink(op)) => {
-                    if let Some(runtime) = self.runtime {
-                        crate::dist::reply_dist_unlink_ack(runtime, &op);
-                    }
+                    let runtime = self.runtime;
+                    crate::dist::reply_dist_unlink_ack(runtime, &op);
                 }
                 // Port of erl_proc_sig_queue.c:7400 (erts_proc_exit_handle_signal,
                 // ERTS_SIG_Q_OP_IS_ALIVE): an exiting process answers `false`.
@@ -185,7 +182,7 @@ impl Process {
                     crate::signals::alive_response(self, ctx, from, id, false);
                 }
                 Payload::Signal(Signal::Unlink(id)) => {
-                    self.links.remove(from.data());
+                    self.links.remove(from.into());
                     let _ = ctx.signal(from, Signal::UnlinkAckSignal(id));
                 }
                 Payload::Signal(Signal::LiteralAreaCopy(copy)) => {
@@ -337,8 +334,10 @@ impl Process {
             .as_ref()
             .and_then(|entry| entry.view().reference_creator())
         {
-            Some(owner) => crate::signals::pid_reference(self, reference, Pid::from_data(owner))
-                .expect("a monitor reference creator is a representable pid"),
+            Some(owner) => {
+                crate::signals::pid_reference(self, reference, Pid::from_internal(owner))
+                    .expect("a monitor reference creator is a representable pid")
+            }
             None => crate::signals::reference(self, reference),
         };
         let (from_type, from) = if let Some(object) = port_object {
@@ -399,7 +398,7 @@ impl Process {
 pub(crate) fn down_message_on_sender(
     process: &mut Process,
     reference: u64,
-    reference_creator: Option<u64>,
+    reference_creator: Option<Term>,
     data: &crate::proc_create::MonitorInfo,
     target: Pid,
     reason: Term,
@@ -413,7 +412,9 @@ pub(crate) fn down_message_on_sender(
         None => Term::atom(arinsal_term::atoms::DOWN),
     };
     let reference_term = match reference_creator {
-        Some(owner) => crate::signals::pid_reference(process, reference, Pid::from_data(owner))?,
+        Some(owner) => {
+            crate::signals::pid_reference(process, reference, Pid::from_internal(owner))?
+        }
         None => crate::signals::reference(process, reference),
     };
     let from = target

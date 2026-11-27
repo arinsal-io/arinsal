@@ -299,3 +299,45 @@ fn term_to_binary_pins_writable_sub_binary_like_erts() {
     let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap().term;
     assert_eq!(actual, expected);
 }
+
+/// `LARGE_BIG_EXT` up to `BIG_ARITY_MAX` digits of `ErtsDigit` (external.c `decoded_size`):
+/// the encoding of `max_integer` decodes, one digit byte more is `badarg` even when that byte
+/// is zero.
+const LARGE_BIG_LIMIT_SOURCE: &str = r#"
+-module(etf_large_big_limit_diff).
+-export([run/0]).
+digits(N, Top) -> <<131, 111, N:32, 0, 0:((N - 1) * 8), Top>>.
+try_decode(Bin) ->
+    try binary_to_term(Bin) of
+        V -> {ok, erlang:phash2(V), erlang:external_size(V)}
+    catch error:Reason -> {error, Reason}
+    end.
+roundtrip(V, Opts) ->
+    Bin = term_to_binary(V, Opts),
+    {byte_size(Bin), V =:= binary_to_term(Bin), V =:= binary_to_term(Bin, [safe])}.
+run() ->
+    Max = erlang:system_info(max_integer),
+    {roundtrip(Max, []),
+     roundtrip(-Max, []),
+     roundtrip([Max, {-Max}], []),
+     roundtrip(Max, [compressed]),
+     erlang:phash2(Max),
+     [try_decode(digits(N, Top)) || N <- [262140, 262141, 524280, 524281], Top <- [0, 1]]}.
+"#;
+
+#[test]
+fn binary_to_term_large_big_limit_matches_erts() {
+    let reference = RefErl::start().expect("OTP 29.1.1 reference");
+    let module = "etf_large_big_limit_diff";
+    let beam = reference
+        .compile_named(module, LARGE_BIG_LIMIT_SOURCE, &[])
+        .unwrap();
+    reference.load(module, &beam).unwrap();
+    let CallResult::Ok(expected) = reference.call(module, "run", &[]) else {
+        panic!("reference call failed");
+    };
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap().term;
+    assert_eq!(actual, expected);
+}

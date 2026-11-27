@@ -109,7 +109,10 @@ struct ChunkHeader {
 
 /// A scheduler-private preallocated pool. The chunks and intrusive remote lists follow ERTS.
 pub struct SspaPool {
-    base: NonNull<u8>,
+    /// `data->start` of the arena header: the first chunk.
+    start: usize,
+    /// `data->end` of the arena header: one past the last chunk.
+    end: usize,
     allocation: InstanceAllocation,
     chunk_size: usize,
     block_size: usize,
@@ -166,7 +169,8 @@ impl SspaPool {
             );
         }
         let pool = Self {
-            base,
+            start,
+            end,
             allocation,
             chunk_size,
             block_size,
@@ -465,15 +469,14 @@ impl SspaPool {
         }
     }
 
+    // Port of `erts_sspa_ptr2cix`, erl_sched_spec_pre_alloc.h, OTP-29.1.1.
+    #[inline]
     fn ptr_to_index(&self, pointer: *mut u8) -> Option<usize> {
-        let start = self.base.as_ptr() as usize
-            + align_up(std::mem::size_of::<SspaDataHeader>(), CACHE_LINE)?;
-        let end = start + self.chunk_size * self.threads;
         let address = pointer as usize;
-        if address < start || address >= end {
+        if address < self.start || address >= self.end {
             return None;
         }
-        Some((address - start) / self.chunk_size)
+        Some((address - self.start) / self.chunk_size)
     }
 
     /// Size of each preallocated block.
@@ -486,10 +489,10 @@ impl SspaPool {
             + align_up(std::mem::size_of::<ChunkHeader>(), CACHE_LINE).unwrap()
     }
 
+    // Port of `erts_sspa_cix2chunk`, erl_sched_spec_pre_alloc.h, OTP-29.1.1.
+    #[inline]
     fn chunk_header_start(&self, ix: usize) -> usize {
-        self.base.as_ptr() as usize
-            + align_up(std::mem::size_of::<SspaDataHeader>(), CACHE_LINE).unwrap()
-            + ix * self.chunk_size
+        self.start + ix * self.chunk_size
     }
 
     // SAFETY: `ix` is checked against `threads`; each chunk is aligned within the live arena.

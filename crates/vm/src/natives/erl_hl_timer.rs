@@ -357,7 +357,6 @@ fn send_async_info(
     let me = process.self_pid().ok_or_else(badarg)?;
     process
         .runtime
-        .ok_or_else(badarg)?
         .scheduler()?
         .send(me, me, Message::copy_from(message)?)
         .map_err(|error| VmError::Unsupported(format!("timer answer: {error}")))?;

@@ -181,8 +181,13 @@ fn dist_spawn_request(
         )?;
         return Ok(result);
     }
+    let dep = crate::node_tables::find_or_insert_dist_entry_atom(
+        arinsal_term::global_atoms()
+            .intern(&node)
+            .map_err(|_| badarg())?,
+    );
     let (connection_id, mld, connected, dflags) =
-        match crate::dist::dsig_prepare(process, ctx, &node)? {
+        match crate::dist::dsig_prepare(process, ctx, &dep, true, true)? {
             crate::dist::DsigPrepare::Connected {
                 connection_id,
                 mld,
@@ -198,6 +203,9 @@ fn dist_spawn_request(
                     no_error_msg,
                 )?;
                 return Ok(result);
+            }
+            crate::dist::DsigPrepare::WouldSuspend => {
+                unreachable!("spawn request allows suspension")
             }
         };
     if connected && dflags & crate::node_tables::DFLAG_SPAWN == 0 {
@@ -224,11 +232,7 @@ fn dist_spawn_request(
         OwnedTerm::Int(list_owned_len(&values[2]).ok_or_else(badarg)? as i64),
     ]);
     let me = ctx.pid();
-    let leader = process.group_leader_pid(me);
-    let group_leader = match crate::dist::remote_pid_term(&mut process.heap, leader) {
-        Some(remote) => remote,
-        None => crate::dist::local_pid_term(leader),
-    };
+    let group_leader = crate::dist::local_pid_term(process.group_leader_pid(me));
     let mut ctl = crate::dist::CtlHeap::new();
     let fields = [
         reference,
@@ -264,8 +268,8 @@ fn dist_spawn_request(
     let (mut origin, target) = crate::monitor_link::Monitor::create(
         crate::monitor_link::node_type::MONITOR_DIST_PROC,
         crate::monitor_link::MonitorReference::ordinary(id),
-        me.data(),
-        0,
+        me.into(),
+        arinsal_term::Term::atom(arinsal_term::atoms::PENDING),
         0,
         info,
         crate::proc_create::OriginMonitor::Distributed,
@@ -274,11 +278,7 @@ fn dist_spawn_request(
     process.monitors.insert(origin);
     if let Err(target) = mld.monitor_insert(target) {
         drop(target);
-        crate::dist::send_monitor_down_noconnection(
-            process.runtime.as_ref().ok_or_else(badarg)?.scheduler()?,
-            me,
-            id,
-        );
+        crate::dist::send_monitor_down_noconnection(process.runtime.scheduler()?, me, id);
     }
     if monitor_priority {
         process.prio_item_added(crate::receive::PrioItemType::Monitor);
@@ -286,13 +286,12 @@ fn dist_spawn_request(
     let sent = crate::dist::queue_outgoing_with_options(
         process,
         ctx,
-        &node,
+        &dep,
+        connection_id,
         control,
         Some(spawn_args),
-        false,
         true,
         true,
-        Some(connection_id),
     );
     match sent {
         Ok(crate::dist::DistSendResult::Queued | crate::dist::DistSendResult::NotConnected) => {}

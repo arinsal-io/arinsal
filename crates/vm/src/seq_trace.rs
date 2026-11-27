@@ -132,8 +132,8 @@ fn tracer_enabled(process: &Process, tracee: Pid) -> Option<bool> {
                 pid != tracee
                     && process
                         .runtime
-                        .as_ref()
-                        .and_then(|runtime| runtime.scheduler().ok())
+                        .scheduler()
+                        .ok()
                         .is_some_and(|scheduler| scheduler.lookup(pid)),
             )
         }
@@ -192,8 +192,8 @@ pub(crate) fn set_system_tracer(process: &mut Process, value: Term) -> Result<Te
     if let Some(pid) = Pid::from_term(value)
         && !process
             .runtime
-            .as_ref()
-            .and_then(|runtime| runtime.scheduler().ok())
+            .scheduler()
+            .ok()
             .is_some_and(|scheduler| scheduler.lookup(pid))
     {
         return Err(badarg());
@@ -647,8 +647,8 @@ fn emit(
     {
         if let Some(ctx) = ctx {
             let _ = ctx.send(target_pid, message);
-        } else if let (Some(runtime), Some(sender)) = (&process.runtime, process.self_pid())
-            && let Ok(scheduler) = runtime.scheduler()
+        } else if let Some(sender) = process.self_pid()
+            && let Ok(scheduler) = process.runtime.scheduler()
         {
             let _ = scheduler.send(sender, target_pid, message);
         }
@@ -968,7 +968,7 @@ mod tests {
 
     #[test]
     fn seq_trace_label_flags_and_serial_are_mutable() {
-        let mut process = Process::new();
+        let mut process = Process::new(crate::boot::test_runtime());
         let pid = Pid::new(8101, 1);
         let label = Term::small(99).unwrap();
         set_component(
@@ -991,7 +991,7 @@ mod tests {
 
     #[test]
     fn seq_trace_reset_clears_active_tokens() {
-        let mut process = Process::new();
+        let mut process = Process::new(crate::boot::test_runtime());
         let pid = Pid::new(8102, 1);
         set_component(
             &mut process,

@@ -3,8 +3,6 @@ use arinsal_etf::{EncodeOptions, OwnedTerm, decode, encode};
 use arinsal_term::Term;
 #[cfg(target_arch = "aarch64")]
 use arinsal_term::TermBuilder;
-#[cfg(target_arch = "aarch64")]
-use arinsal_vm::Process;
 use similar_asserts::assert_eq;
 use std::process::Command;
 use std::sync::Mutex;
@@ -20,7 +18,7 @@ fn no_line_info_module_compiles_fully_native_and_matches_otp() {
         let mut vm = crate::common::node();
         vm.load_bytes(&std::fs::read(path).unwrap()).unwrap();
         let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
-        println!("RESULT:{}", actual.text);
+        println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);
     }
 
@@ -93,12 +91,12 @@ fn native_try_end_keeps_success_value_for_fun_call() {
     if let Some(path) = std::env::var_os(CHILD) {
         let mut vm = crate::common::node();
         vm.load_bytes(&std::fs::read(path).unwrap()).unwrap();
-        let mut input_heap = Process::new();
+        let mut input_heap = vm.new_process();
         let input = TermBuilder::new(&mut input_heap.heap)
             .binary(&[1, 2, 3])
             .unwrap();
         let actual = vm.eval_scheduled(MODULE, "run", &[input], 1).unwrap();
-        println!("RESULT:{}", actual.text);
+        println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);
     }
 
@@ -206,7 +204,7 @@ fn native_external_return_preserves_tuple_for_native_guards() {
     let mut vm = crate::common::node();
     vm.load_bytes(&target_beam).unwrap();
     vm.load_bytes(&beam).unwrap();
-    let mut input_heap = Process::new();
+    let mut input_heap = vm.new_process();
     let input = TermBuilder::new(&mut input_heap.heap)
         .tuple(&[
             Term::small(1).unwrap(),
@@ -254,7 +252,7 @@ fn native_tail_export_transitions_preserve_cp_only_frames() {
                 .unwrap();
         }
         let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
-        println!("RESULT:{}", actual.text);
+        println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);
     }
 
@@ -365,7 +363,7 @@ fn native_tail_fun_returns_preserve_recursive_y_frames() {
                 1,
             )
             .unwrap();
-        println!("RESULT:false:{}", result.text);
+        println!("RESULT:false:{}", result.text());
         arinsal_vm::erts_exit(0);
     }
 
@@ -547,7 +545,7 @@ fn native_boolean_bifs_keep_tagged_comparison_results() {
         let mut vm = crate::common::node();
         vm.load_bytes(&beam).unwrap();
         let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
-        println!("RESULT:{}", actual.text);
+        println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);
     }
 
@@ -617,7 +615,7 @@ fn inet_udp_open_trace_matches_otp_with_native_open() {
         vm.load_bytes(&inet).unwrap();
         vm.load_bytes(&wrapper).unwrap();
         let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
-        println!("RESULT:{}", actual.text);
+        println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);
     }
 
@@ -1279,7 +1277,7 @@ fn native_send_matches_otp_for_names_ports_and_tracing() {
         let mut vm = crate::common::node();
         vm.load_bytes(&beam).unwrap();
         let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
-        println!("RESULT:{}", actual.text);
+        println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);
     }
 
@@ -1366,7 +1364,7 @@ fn native_node_instruction_matches_otp() {
         let mut vm = crate::common::node();
         vm.load_bytes(&beam).unwrap();
         let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
-        println!("RESULT:{}", actual.text);
+        println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);
     }
 
@@ -1428,7 +1426,7 @@ fn native_build_stacktrace_matches_otp() {
         let mut vm = crate::common::node();
         vm.load_bytes(&beam).unwrap();
         let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
-        println!("RESULT:{}", actual.text);
+        println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);
     }
 
@@ -1493,7 +1491,7 @@ fn native_spawn_entry_catch_preserves_arguments_after_throw() {
         let mut vm = crate::common::node();
         vm.load_bytes(&beam).unwrap();
         let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
-        println!("RESULT:{}", actual.text);
+        println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);
     }
 
@@ -1566,7 +1564,7 @@ fn native_body_recursion_grows_a_minimum_heap_before_stack_collision() {
         let actual = vm
             .eval_scheduled(MODULE, "run", &[Term::small(10_000).unwrap()], 1)
             .unwrap();
-        println!("RESULT:{}", actual.text);
+        println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);
     }
 
@@ -1643,7 +1641,7 @@ fn native_large_bif_result_keeps_the_heap_redzone_before_a_fun_call() {
         let mut vm = crate::common::node();
         vm.load_bytes(&beam).unwrap();
         let actual = vm.eval_scheduled(MODULE, "run", &[], 0).unwrap();
-        println!("RESULT:{}", actual.text);
+        println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);
     }
 

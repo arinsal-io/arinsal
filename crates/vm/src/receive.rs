@@ -142,6 +142,12 @@ pub(crate) const FS_PRIO_MQ: u32 = 1 << 4;
 pub(crate) const FS_FLUSHING_SIGS: u32 = 1 << 7;
 /// `FS_FLUSHED_SIGS`: flushing of signals completed (erl_process.h:1667).
 pub(crate) const FS_FLUSHED_SIGS: u32 = 1 << 8;
+/// `FS_MON_MSGQ_LEN_HIGH`: a system monitor session has a long_message_queue limit this
+/// process has not reached (erl_process.h:1671).
+pub(crate) const FS_MON_MSGQ_LEN_HIGH: u32 = 1 << 12;
+/// `FS_MON_MSGQ_LEN_LOW`: this process reached the limit of some session and is on its way
+/// down to that session's lower limit (erl_process.h:1672).
+pub(crate) const FS_MON_MSGQ_LEN_LOW: u32 = 1 << 13;
 /// The save info of `sig_qs.flags` (erl_process.h:1705-1710): how the save pointer was set.
 const FS_SET_SAVE_INFO_MASK: u32 = 3 << 2;
 const FS_SET_SAVE_INFO_FIRST: u32 = 0;
@@ -1139,12 +1145,7 @@ pub extern "C" fn erts_msgq_recv_marker_insert(header: *mut arinsal_beamasm::Pro
         return 0;
     };
     arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-            if process.signal_probe().is_none() {
-                process.set_signal_probe(ctx.signal_probe());
-            }
-            process.fetch_signals(ctx)
-        })
+        arinsal_sched::RunCtx::with_current(esdp, |ctx| process.fetch_signals(ctx))
     })
     .expect("native code runs inside an executor slice, which publishes its scheduler data");
     match process.reserve_receive_marker() {
@@ -1210,11 +1211,7 @@ pub extern "C" fn erts_proc_sig_receive_helper(
     let Some(process) = crate::native_hooks::enter_runtime(header) else {
         return 0;
     };
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        process.receive_helper(esdp, fcalls - neg_o_reds)
-    })
-    .expect("native code runs inside an executor slice, which publishes its scheduler data");
-    let (consumed, message, get_out) = match result {
+    let (consumed, message, get_out) = match process.receive_helper(fcalls - neg_o_reds) {
         (consumed, crate::process::ReceiveHelper::Message) => (
             consumed,
             process
@@ -1249,7 +1246,7 @@ mod tests {
 
     #[test]
     fn marker_block_is_allocated_only_for_a_nonempty_mailbox() {
-        let mut process = Process::new();
+        let mut process = Process::new(crate::boot::test_runtime());
         arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
         similar_asserts::assert_eq!(
             process.reserve_receive_marker().unwrap(),
@@ -1274,7 +1271,7 @@ mod tests {
 
     #[test]
     fn marker_ids_continue_as_bignums_past_the_small_range() {
-        let mut process = Process::new();
+        let mut process = Process::new(crate::boot::test_runtime());
         arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
         process.inbox.push_back(Term::small(7).unwrap());
         process.uniq_counter = arinsal_term::MAX_SMALL - arinsal_term::MIN_SMALL + 1;
@@ -1292,7 +1289,7 @@ mod tests {
 
     #[test]
     fn marker_count_stays_bounded_through_100k_call_cycles() {
-        let mut process = Process::new();
+        let mut process = Process::new(crate::boot::test_runtime());
         arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
         for i in 0..100_000 {
             process.inbox.push_back(Term::small(i).unwrap());
@@ -1318,7 +1315,7 @@ mod tests {
         // insert_prepared_prio_msg) and :2331 (erts_msgq_set_save_first after unlink): a
         // priority EXIT is at save ahead of an ordinary message already in the inner queue;
         // after it is received, save is the ordinary message, not a prio-queue marker.
-        let mut process = Process::new();
+        let mut process = Process::new(crate::boot::test_runtime());
         arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
         let first = Term::small(1).unwrap();
         let exit = Term::small(2).unwrap();
@@ -1339,7 +1336,7 @@ mod tests {
         // (erts_msgq_unlink_msg_set_save_first) and erl_proc_sig_queue.h:2366, OTP-29.1.1:
         // a scheduled port-op reply sets SAVE_INFO_LAST; receiving it must restore FIRST
         // so insert_prepared_prio_msg retargets save ahead of an ordinary message.
-        let mut process = Process::new();
+        let mut process = Process::new(crate::boot::test_runtime());
         arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
         let reply = Term::small(0).unwrap();
         let first = Term::small(1).unwrap();

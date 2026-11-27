@@ -325,24 +325,6 @@ impl ExportIndex {
         }
     }
 
-    fn note_beam(&mut self, beam: &BeamFile) {
-        for export in &beam.exports {
-            let Some(function) = beam.atom(export.function_atom) else {
-                continue;
-            };
-            self.put(&beam.module, function, export.arity);
-        }
-        for import in &beam.imports {
-            let (Some(module), Some(function)) = (
-                beam.atom(import.module_atom),
-                beam.atom(import.function_atom),
-            ) else {
-                continue;
-            };
-            self.put(module, function, import.arity);
-        }
-    }
-
     /// `erts_export_put` on this code index's export table: `export` becomes the entry of
     /// `key`. Every code index of a node shares one `Export` per MFA, so an existing entry is
     /// the same object.
@@ -673,19 +655,6 @@ impl Vm {
         Self {}
     }
 
-    /// Record a BEAM file's exports then imports in global export-index order
-    /// without installing the module.
-    ///
-    /// Replaying `lists:reverse(erlang:loaded())` this way reproduces
-    /// `module_info(exports)` on a booted node.
-    pub fn note_beam_exports(&mut self, bytes: &[u8]) -> Result<(), VmError> {
-        let beam = arinsal_beam::read(bytes).map_err(|e| VmError::Load(e.to_string()))?;
-        let staging = crate::code_ix::global().start_staging();
-        staging.with(|tables| tables.exports.note_beam(&beam));
-        drop(staging);
-        Ok(())
-    }
-
     /// Live module versions. A purged version is omitted once its slot can be reused.
     pub fn module_storage_count(&self) -> usize {
         code_tables(erts_active_code_ix())
@@ -822,51 +791,37 @@ impl Vm {
         })
     }
 
-    /// Install the next version of a module after its old version has been purged.
-    ///
-    /// `erts_finish_loading` rejects a module that still has old code. Purge completion
-    /// owns removing that instance and releasing its native resources.
-    pub fn load_next_version(&mut self, bytes: &[u8]) -> Result<(), VmError> {
-        let beam = arinsal_beam::read(bytes).map_err(|e| VmError::Load(e.to_string()))?;
-        let name = beam.module.clone();
-        let prepared = self
-            .prepare_loading(beam, bytes)
-            .map_err(PrepareLoadingError::into_vm_error)?;
-        let staging = crate::code_ix::global().start_staging();
-        let not_purged = staging.with(|tables| tables.loaded.has_old(&name));
-        if not_purged {
-            staging.abort();
-            return Err(VmError::Load(format!("{name}: not_purged")));
+    /// Loads `bytes` as `erlang:load_module/2` run by a process of the node, so the code is
+    /// committed after a code barrier, without running its on_load code. A module that is
+    /// already loaded, or pending on_load, is left as it is. Returns the module instance.
+    pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<usize, VmError> {
+        let name = arinsal_beam::read(bytes)
+            .map_err(|e| VmError::Load(e.to_string()))?
+            .module;
+        let instance = || {
+            let loaded = &code_tables(erts_active_code_ix()).loaded;
+            loaded.get(&name).copied().or_else(|| loaded.on_load(&name))
+        };
+        if let Some(id) = instance() {
+            return Ok(id);
         }
-        Self::finish_loading(&staging, prepared, false);
-        drop(staging);
-        Ok(())
+        let mut process = Process::new(
+            crate::erl_init::erts_runtime().expect("erl_init built the runtime before eval"),
+        );
+        let binary = arinsal_term::from_owned(
+            &arinsal_etf::OwnedTerm::Binary(bytes.to_vec()),
+            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
+        )
+        .map_err(|error| VmError::Load(format!("{name}: {error:?}")))?;
+        let result = self.eval_scheduled(
+            "erlang",
+            "load_module",
+            &[crate::atom_cache::put(&name), binary],
+            1,
+        )?;
+        instance().ok_or_else(|| VmError::Load(format!("{name}: {}", result.text())))
     }
 
-    /// Load bytes without executing module-level code.
-    pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<usize, VmError> {
-        let beam = arinsal_beam::read(bytes).map_err(|e| VmError::Load(e.to_string()))?;
-        let name = beam.module.clone();
-        if let Some(&id) = code_tables(erts_active_code_ix()).loaded.get(&name) {
-            return Ok(id);
-        }
-        if let Some(id) = code_tables(erts_active_code_ix()).loaded.on_load(&name) {
-            return Ok(id);
-        }
-        let prepared = self
-            .prepare_loading(beam, bytes)
-            .map_err(PrepareLoadingError::into_vm_error)?;
-        let staging = crate::code_ix::global().start_staging();
-        // Another scheduler may have loaded the module since preparation began.
-        if let Some(id) = staging.with(|tables| tables.loaded.get(&name).copied()) {
-            staging.abort();
-            return Ok(id);
-        }
-        let on_load = prepared.has_on_load();
-        let id = Self::finish_loading(&staging, prepared, on_load);
-        drop(staging);
-        Ok(id)
-    }
     /// Patch the code and export entries of exactly these functions after their breakpoint data
     /// changed: `erts_install_breakpoints` / `install_exp_breakpoints` with `staged` (the new
     /// breakpoints are still disabled in the active data), `erts_uninstall_breakpoints` /
@@ -906,30 +861,28 @@ impl Vm {
         functions: &[&crate::trace_bp::BpFunction],
         staged: bool,
     ) {
-        let Some(module) = code_tables(erts_active_code_ix())
+        if code_tables(erts_active_code_ix())
             .modules
             .get(module_id)
-            .cloned()
-        else {
+            .is_none()
+        {
             return;
-        };
+        }
         let mut native_patches = Vec::new();
-        let mut exports_retargeted = false;
         for function in functions {
             let (local, global) = crate::trace_bp::breakpoint_kinds(node, function, staged);
             if function.local_ci != 0 {
                 native_patches.push((function.local_ci, local));
             }
-            if function.exported
-                && let Some(function_atom) = arinsal_term::global_atoms().get(&function.function)
-            {
-                let traced = global || crate::trace_bp::any_breakpoint(node, function, staged);
-                exports_retargeted = true;
-                crate::export::set_export_breakpoint(
-                    (module.name_atom, function_atom, u32::from(function.arity)),
-                    global,
-                    traced,
-                );
+            if function.export_ci != 0 {
+                let export = crate::natives::raw::export_of_info(function.export_ci);
+                if staged {
+                    if global {
+                        crate::export::install_exp_breakpoint(export);
+                    }
+                } else {
+                    crate::export::uninstall_exp_breakpoint(export, global);
+                }
             }
         }
         crate::beamasm_integration::patch_native_breakpoints(module_id, &native_patches);
@@ -938,12 +891,6 @@ impl Vm {
                 crate::trace_bp::install_additional_session_bp(function);
             }
         }
-        if !exports_retargeted {
-            return;
-        }
-        // The new table generation makes import caches holding the old export target resolve
-        // again.
-        crate::code_ix::global().patch_all(|_| {});
     }
 }
 
@@ -986,19 +933,6 @@ mod purge_free_tests {
         crate::natives::code::erts_purge_state().hold_stage_permission_for_test(true);
         drop(native);
         crate::natives::code::erts_purge_state().hold_stage_permission_for_test(false);
-    }
-
-    #[test]
-    fn loading_next_version_rejects_an_existing_old_instance() {
-        let Some(beam) = beam("-module(purge_free_mod).\n-export([f/0]).\nf() -> ok.\n") else {
-            eprintln!("erlc unavailable; skipping old-instance load test");
-            return;
-        };
-        let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
-        vm.load_next_version(&beam).unwrap();
-        let error = vm.load_next_version(&beam).unwrap_err();
-        assert!(error.to_string().contains("not_purged"));
     }
 
     // erts_internal:purge_module/2 `complete` queues the old code's literals for release when

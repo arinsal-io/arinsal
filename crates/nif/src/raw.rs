@@ -307,6 +307,36 @@ pub(crate) fn binary_view<'a>(t: Term) -> Option<BinaryRef<'a>> {
     unsafe { t.binary_ref() }
 }
 
+/// Copy an iovec entry into its byte-aligned slot in the fresh common Binary.
+// Port of erts/emulator/beam/erl_nif.c (marshal_iovec_binary), erl_bits.h
+// (copy_binary_to_buffer), and erl_bits.c (erts_copy_bits_fwd), OTP-29.1.1.
+#[inline]
+pub(crate) fn copy_iovec_binary(binary: &BinaryRef<'_>, destination: *mut u8) {
+    let size = binary.bit_len() / 8;
+    if size == 0 {
+        return;
+    }
+    let start = binary.start_bit();
+    let source = &binary.bytes()[start / 8..];
+    let shift = start % 8;
+    // SAFETY: fill's size pass reserved this many bytes at destination in the newly
+    // allocated common Binary. It does not overlap any input and can be uninitialized.
+    // The view holds size bytes starting at start, plus the last partial byte if shifted.
+    unsafe {
+        if shift == 0 {
+            std::ptr::copy_nonoverlapping(source.as_ptr(), destination, size);
+        } else {
+            let mut bits = source[0];
+            for (index, &next) in source[1..=size].iter().enumerate() {
+                destination
+                    .add(index)
+                    .write((bits << shift) | (next >> (8 - shift)));
+                bits = next;
+            }
+        }
+    }
+}
+
 /// View of a float term. The term's heap is live throughout the NIF call.
 pub(crate) fn float_view<'a>(t: Term) -> Option<FloatRef<'a>> {
     // SAFETY: the term's heap stays live and unmoved for the NIF call.

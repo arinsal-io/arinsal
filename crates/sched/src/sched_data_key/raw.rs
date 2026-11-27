@@ -2,7 +2,7 @@
 // Port of erts/emulator/beam/erl_process.h (erts_get_scheduler_data), OTP-29.1.1.
 
 use crate::{
-    ErtsAuxWorkData, ErtsSchedulerData, MatchPseudoProcess, PendingSlot, SchedulerType, Task,
+    ErtsAuxWorkData, ErtsSchedulerData, MatchPseudoProcess, SchedulerType, Task,
     unique::SchedRefUnique,
 };
 use std::any::TypeId;
@@ -20,14 +20,13 @@ pub(super) struct Previous(Slot);
 
 /// The task-independent prefix of every `ErtsSchedulerData<T>`: erts has one
 /// scheduler data type, and code that does not know the task type (erl_bif_unique.c,
-/// erl_nif.c `enif_thread_type`, `esdp->pending_signal` on every send) reads these through
+/// erl_nif.c `enif_thread_type`) reads these through
 /// `erts_get_scheduler_data()` as well. `ErtsSchedulerData` is `#[repr(C)]` and starts with
 /// exactly these fields in this order, so they sit at the same offsets for every `T`.
 #[repr(C)]
 pub(crate) struct Head {
     pub(crate) worker: Option<usize>,
     pub(crate) sched_type: SchedulerType,
-    pub(crate) pending_signal: PendingSlot,
     pub(crate) ref_unique: SchedRefUnique,
     pub(crate) match_pseudo_process: MatchPseudoProcess,
     pub(crate) worker_count: usize,
@@ -47,11 +46,6 @@ pub(super) fn set<T: Task>(esdp: &ErtsSchedulerData<T>) -> Previous {
                 // SAFETY: `base` is the address of `esdp`; `addr_of!` only computes the
                 // field address of the `Head` view, nothing is read.
                 unsafe { std::ptr::addr_of!((*base).sched_type) }
-            )
-            && std::ptr::eq(
-                std::ptr::addr_of!(esdp.pending_signal),
-                // SAFETY: as above.
-                unsafe { std::ptr::addr_of!((*base).pending_signal) }
             )
             && std::ptr::eq(
                 std::ptr::addr_of!(esdp.ref_unique),

@@ -260,7 +260,7 @@ impl NifBinding {
         // Port of erts/emulator/beam/erl_nif.c:3437-3483 (static_schedule_dirty_nif), OTP-29.1.1:
         // a dirty callback schedules its `ErlNifFunc` pointer with the corresponding flag.
         let value = match crate::natives::raw::process_from_heap(heap) {
-            Some(process) if process.runtime.is_some() => {
+            Some(process) => {
                 let mut reg = args.to_vec();
                 let current = CurrentNif {
                     c_p: std::ptr::from_mut(process),
@@ -813,11 +813,11 @@ fn bset_dirty_bits(state: &std::sync::atomic::AtomicU32, flag: u32) {
 /// [`bset_running_dirty_psflg`] for a process that is not running on this thread (its dirty
 /// job, or the dirty scheduler that takes the job), through the process table.
 pub(crate) fn bset_dirty_psflg(
-    runtime: Option<&'static crate::process::Runtime>,
+    runtime: &'static crate::process::Runtime,
     pid: Option<Pid>,
     flag: u32,
 ) {
-    let (Some(runtime), Some(pid)) = (runtime, pid) else {
+    let Some(pid) = pid else {
         return;
     };
     if let Ok(scheduler) = runtime.scheduler() {
@@ -1815,8 +1815,8 @@ fn load_image(
     };
     let scheduler = process
         .runtime
-        .as_ref()
-        .and_then(|runtime| runtime.scheduler().ok())
+        .scheduler()
+        .ok()
         .map_or_else(Weak::new, Arc::downgrade);
     install_stubs(caller_id, library, &binds, scheduler)?;
     Ok(Term::atom(arinsal_term::atoms::OK))

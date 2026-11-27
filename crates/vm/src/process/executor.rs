@@ -1,4 +1,3 @@
-use super::executor_after_native::context_switch;
 use super::*;
 
 /// Turns a legacy interpreter exception into a trap, attaching the `undef` call arguments.
@@ -172,125 +171,6 @@ pub(crate) fn trace_native_return_event(
     }
 }
 
-/// Whether the slice can enter `fast_resume`: a native continuation with none of the rare
-/// per-slice work pending. Each test is a field the full path reads before it enters
-/// native code; when one holds, the full path does the work.
-// Port of erts/emulator/beam/erl_process.c (erts_schedule tests `p->state` and `p->flags`
-// once) and jit/arm/process_main.cpp (process_main: copy_in_registers, FCALLS, `br c_p->i`),
-// OTP-29.1.1.
-#[inline(always)]
-pub(super) fn fast_entry_ok(
-    process: &Process,
-    ctx: &RunCtx<'_, crate::Process>,
-    sys_task_run: bool,
-) -> bool {
-    !ctx.has_pending_nmsg() && fast_entry_ok_before_signals(process, ctx, sys_task_run)
-}
-
-/// [`fast_entry_ok`] before the schedule-in signal handling: everything but the
-/// queued non-message signals, which the scheduler handles first (erts_schedule).
-#[inline(always)]
-pub(super) fn fast_entry_ok_before_signals(
-    process: &Process,
-    ctx: &RunCtx<'_, crate::Process>,
-    sys_task_run: bool,
-) -> bool {
-    process.slice_is_plain()
-        && !process.hibernate_sched()
-        && process.reds_in() > 0
-        && ctx.fast_slice_ok_before_signals(sys_task_run)
-        && !crate::suspend::ctx_suspended(ctx)
-        && !trace_boot_enabled()
-        && !process
-            .native_pc()
-            .is_some_and(|pc| crate::trace::TraceFrameKind::of(pc).is_some())
-}
-
-/// The native entry loop of the full path, for the common slices: enter native code at the
-/// continuation, and handle the two exits every receive-driven process takes (a yield and a
-/// wait) and the signal fetch of `loop_rec`. `None` hands the slice to the full loop with
-/// the process state untouched; every other exit goes through `after_native`, the same
-/// dispatch the full loop uses. `native` is the exit of the entry this loop handed out.
-// Port of erts/emulator/beam/jit/arm/process_main.cpp (process_main: the scheduler enters
-// `c_p->i` directly), OTP-29.1.1.
-#[inline(always)]
-pub(super) fn process_main_dispatch(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    reg: &mut SchedulerRegisters,
-    slice: &mut super::executor_run::Slice,
-    mut native: Option<(
-        Result<arinsal_beamasm::ExitReason, VmError>,
-        super::executor_run::Pending,
-    )>,
-) -> Option<super::executor_run::SliceStep> {
-    use super::executor_run::SliceStep;
-    loop {
-        let native = match native.take() {
-            Some((native, _pending)) => native,
-            None => {
-                let code_ptr = process.native_pc()?;
-                let first = slice.fast_first();
-                if !first && !fast_entry_ok(process, ctx, slice.sys_task_run()) {
-                    return None;
-                }
-                // `jmp c_p->i` at beam_exit: the process was made exiting during this slice.
-                if super::executor_run::at_beam_exit(process) {
-                    return Some(SliceStep::End(super::executor_run::error_action_code(
-                        process, reg,
-                    )));
-                }
-                if first {
-                    slice.clear_fast_first();
-                }
-                #[cfg(target_arch = "aarch64")]
-                crate::beamasm_integration::count_native_call();
-                process.native_transfer = false;
-                process.set_native_pc(None);
-                match crate::native_bridge::native_prepare(process, &mut *reg, code_ptr) {
-                    Ok(entry) => return Some(slice.enter(entry)),
-                    Err(error) => Err(error),
-                }
-            }
-        };
-        let outcome = match native {
-            Ok(outcome) => outcome,
-            Err(VmError::Trap(trap)) => {
-                match crate::exceptions::resume(&mut Vm {}, process, trap) {
-                    Err(error) => return Some(SliceStep::End(Err(error))),
-                    Ok(Some(error)) => {
-                        return Some(SliceStep::End(Err(error)));
-                    }
-                    Ok(None) => {
-                        process.heap.abi.exc.freason = 0;
-                        process.heap.abi.exc.fvalue = 0;
-                        process.heap.abi.ftrace = 0;
-                        continue;
-                    }
-                }
-            }
-            Err(error) => return Some(SliceStep::End(Err(error))),
-        };
-        if matches!(outcome, arinsal_beamasm::ExitReason::Returned) {
-            // The entry function returned: the process continues in its caller or is done.
-            if !resume_after_native_return(process) {
-                return Some(SliceStep::End(Ok(RunState::Done(reg.x_reg_array[0]))));
-            }
-            continue;
-        }
-        if !matches!(outcome, arinsal_beamasm::ExitReason::Yield) {
-            match context_switch(process, ctx, reg, outcome) {
-                Ok(Flow::Continue) => continue,
-                Ok(Flow::Break(result)) => return Some(SliceStep::End(result)),
-                Err(error) => return Some(SliceStep::End(Err(error))),
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        crate::beamasm_integration::count_native_yield();
-        return Some(SliceStep::End(do_schedule_outcome(ctx)));
-    }
-}
-
 /// The outcome of a slice whose native code went to `context_switch*` / `do_schedule`, as
 /// `schedule_out_process` reads it from `p->state`: a receive's wait cleared
 /// ERTS_PSFLG_ACTIVE (beam_jit_wait_locked); dirty work set ERTS_PSFLG_DIRTY_*_PROC
@@ -308,74 +188,6 @@ pub(super) fn do_schedule_outcome(ctx: &RunCtx<'_, crate::Process>) -> Result<Ru
         return Err(VmError::Dirty(kind));
     }
     Ok(RunState::Yield)
-}
-
-// g_proc_sched. A hibernating process waits until the inbox is non-empty, then continues
-// at `erlang:apply/3`. Port of beam_common.c:1568 (`erts_hibernate`), OTP-29.1.1. A suspended
-// process is not handled here: erts_schedule leaves it out of the run queues
-// (check_enqueue_in_prio_queue, `is_suspended`).
-pub(super) fn schedule_hibernate(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    reg: &mut SchedulerRegisters,
-) -> Result<Option<RunState>, VmError> {
-    if process.runtime.is_none() {
-        return Ok(None);
-    }
-    if process.hibernate_sched() {
-        // Port of beam_common.c:1586-1596 (`erts_hibernate`): fetch only; do not drain the
-        // middle queue. `erts_proc_sig_fetch` returns `mq_len`.
-        process.fetch_signals(ctx);
-        if process.inbox.is_empty() {
-            // Signals queued since the drain keep the process active for the next one.
-            return Ok(Some(if ctx.clear_active_unless_queued() {
-                RunState::Wait
-            } else {
-                RunState::Yield
-            }));
-        }
-        // elixir_loop1: unlike hibernate/3, hibernate/0 keeps its stack.
-        let resume_in_place = process
-            .cold
-            .as_ref()
-            .and_then(|cold| cold.hibernate.as_ref())
-            .is_some_and(|cont| cont.resume_in_place);
-        if resume_in_place {
-            // Port of erts `F_HIBERNATE_SCHED` in `p->flags`: the process tests its own flag.
-            process.set_hibernate_sched(false);
-        } else {
-            hibernate_wakeup(process, reg)?;
-        }
-    }
-    Ok(None)
-}
-
-// g_proc_sched. Port of bif.c:1402 (`hibernate_3` resumes via apply/3), OTP-29.1.1.
-pub(super) fn hibernate_wakeup(
-    process: &mut Process,
-    reg: &mut SchedulerRegisters,
-) -> Result<(), VmError> {
-    if process.runtime.is_none() {
-        return Err(VmError::Unsupported("hibernate without a scheduler".into()));
-    }
-    process
-        .cold_mut()
-        .hibernate
-        .take()
-        .ok_or_else(|| VmError::Unsupported("hibernate continuation missing".into()))?;
-    // Port of erts `F_HIBERNATE_SCHED` in `p->flags`: the process tests its own flag.
-    process.set_hibernate_sched(false);
-    // hibernate/3 left `apply(M, F, A)` in X0..X2.
-    if reg.x_reg_array.len() < 3 {
-        return Err(VmError::Unsupported("hibernate registers".into()));
-    }
-    // Port of erts/emulator/beam/bif.c:1426-1427 (hibernate_3: erts_hibernate, then
-    // BIF_TRAP_CODE_PTR(beam_run_process, 3)), OTP-29.1.1: the process wakes in the
-    // beam_run_process stub, which applies X0..X2.
-    process.set_run_process_entry()?;
-    process.msgq_set_save_first();
-    process.cancel_receive_timer();
-    Ok(())
 }
 
 /// Exact live X register count of a switched-out process, erts `c_p->arity`. Every
@@ -417,7 +229,7 @@ pub(super) fn resume_after_native_return(process: &mut Process) -> bool {
 ///
 /// Port of erts/emulator/beam/erl_node_container_utils.h:128 (internal_pid_index), OTP-29.1.1.
 pub(crate) fn pid_table_index(pid: Pid) -> u32 {
-    arinsal_term::ptab::process_table_layout().data2pix(pid.data())
+    arinsal_term::ptab::process_table_layout().pixdata2pix(pid.pixdata())
 }
 
 impl Process {

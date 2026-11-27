@@ -490,19 +490,18 @@ impl<T: SignalHost> MessageQueueList<T> {
     pub fn append(&mut self, other: &mut SignalQueue<T>) {
         self.debug_check_anchor();
         debug_assert_eq!(other.non_messages, 0, "the message queue holds messages");
-        let Some(other_first) = super::raw::signal_queue_first_mut(other).take() else {
+        let len = other.len();
+        let Some((other_first, other_last)) = other.take_chain() else {
             return;
         };
-        let other_last = other.last.take().expect("a nonempty queue has a last node");
         // SAFETY: `last` names a `next` field of this list; `other_last` is the last node of
         // the spliced chain.
         unsafe {
             let q = self.q_mut();
             *q.last = Some(other_first);
             q.last = &raw mut (*other_last.as_ptr()).next;
+            q.len += len;
         }
-        self.q_mut().len += std::mem::take(&mut other.len);
-        other.non_messages = 0;
     }
 
     /// Unlink the node `field` points at; `last` follows. The save pointer is the caller's.

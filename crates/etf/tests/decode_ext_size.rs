@@ -61,3 +61,17 @@ fn validated_body_is_bound_to_the_scanned_input_and_term_end() {
     other[1] = 41;
     assert!(walk.validated_body(&other).is_none());
 }
+
+/// `LARGE_BIG_EXT` is limited to `BIG_ARITY_MAX` words of eight bytes (external.c
+/// `decoded_size`), leading zeroes included.
+#[test]
+fn large_big_limit() {
+    let big = |n: u32| {
+        let mut bytes = vec![131, 111];
+        bytes.extend_from_slice(&n.to_be_bytes());
+        bytes.resize(bytes.len() + 1 + n as usize, 0);
+        bytes
+    };
+    assert!(decode_ext_size(&big(524_280)).is_ok());
+    assert!(decode_ext_size(&big(524_281)).is_err());
+}

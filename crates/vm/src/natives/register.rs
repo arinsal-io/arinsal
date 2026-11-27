@@ -44,7 +44,7 @@ fn erts_register_name(
         .as_atom()
         .filter(|&name| name != atoms::UNDEFINED)
         .ok_or(none)?;
-    let rt = process.runtime.ok_or(none)?;
+    let rt = process.runtime;
     if let Some(pid) = Pid::from_term(id) {
         let scheduler = rt.scheduler().map_err(|_| none)?;
         let mut table = rt.reg.write();
@@ -144,9 +144,7 @@ pub(crate) extern "C" fn unregister_1(c_p: *mut ProcessHeader, reg: *mut u64, i:
 /// `erts_unregister_name(c_p, ..., name)`: whether the name was registered.
 // Port of erts/emulator/beam/register.c (erts_unregister_name), OTP-29.1.1.
 fn erts_unregister_name(process: &mut Process, reg: *mut u64, name: Atom) -> bool {
-    let Some(rt) = process.runtime else {
-        return false;
-    };
+    let rt = process.runtime;
     let mut table = rt.reg.write();
     match table.erase(name) {
         Some(RegId::Proc(pid)) => {
@@ -191,9 +189,7 @@ pub(crate) extern "C" fn whereis_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u
 // Port of erts/emulator/beam/register.c (erts_whereis_name_to_id), OTP-29.1.1.
 pub(crate) fn erts_whereis_name_to_id(process: &Process, name: Atom) -> Term {
     let undefined = Term::atom(atoms::UNDEFINED);
-    let Some(rt) = process.runtime else {
-        return undefined;
-    };
+    let rt = process.runtime;
     match rt.reg.whereis(name) {
         Some(RegId::Proc(pid)) => pid.to_term().unwrap_or(undefined),
         Some(RegId::Port(id)) => Term::port(id).unwrap_or(undefined),
@@ -215,7 +211,7 @@ pub(crate) extern "C" fn registered_0(c_p: *mut ProcessHeader, _reg: *mut u64, i
 /// before the lock is released.
 // Port of erts/emulator/beam/register.c (registered_0, registered_foreach), OTP-29.1.1.
 fn registered(process: &mut Process) -> Result<Term, VmError> {
-    let rt = process.runtime.ok_or_else(badarg)?;
+    let rt = process.runtime;
     let registry = rt.reg.read();
     let need = registry.registered_count() * 2;
     if need == 0 {

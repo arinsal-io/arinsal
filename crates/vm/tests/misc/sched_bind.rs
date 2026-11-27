@@ -63,3 +63,45 @@ run() ->
     let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
     assert_eq!(expected, CallResult::Ok(canonical));
 }
+
+/// A process bound to a scheduler that goes offline stays on that scheduler's run queue
+/// (erl_process.c evacuate_run_queue: "Bound processes get stuck here") and runs there once
+/// the scheduler is back online.
+#[test]
+fn bound_process_stays_on_offline_scheduler_like_otp() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping stuck-bound-process differential test");
+        return;
+    };
+    let source = r#"
+-module(sched_bind_stuck_probe).
+-export([run/0]).
+
+run() ->
+    Self = self(),
+    Online = erlang:system_info(schedulers_online),
+    P = spawn_opt(fun() ->
+                          receive go -> Self ! {ran, erlang:system_info(scheduler_id)} end
+                  end, [{scheduler, 2}]),
+    receive after 50 -> ok end,
+    _ = erlang:system_flag(schedulers_online, 1),
+    P ! go,
+    Offline = receive {ran, S1} -> {ran, S1} after 300 -> stuck end,
+    _ = erlang:system_flag(schedulers_online, Online),
+    Back = receive {ran, S2} -> {ran, S2} after 5000 -> lost end,
+    {Offline, Back}.
+"#;
+    let beam = reference
+        .compile_named("sched_bind_stuck_probe", source, &[])
+        .expect("compile stuck bound process probe");
+    reference.load("sched_bind_stuck_probe", &beam).unwrap();
+    let expected = reference.call("sched_bind_stuck_probe", "run", &[]);
+
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    let actual = vm
+        .eval_scheduled("sched_bind_stuck_probe", "run", &[], 2)
+        .unwrap_or_else(|error| panic!("stuck bound process VM error: {error:?}"));
+    let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
+    assert_eq!(expected, CallResult::Ok(canonical));
+}

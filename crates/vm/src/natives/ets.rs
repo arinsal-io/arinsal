@@ -129,7 +129,7 @@ pub(crate) fn ets_new_2(
     mut options: Term,
 ) -> Result<Term, VmError> {
     use arinsal_term::atoms;
-    let rt = process.runtime.ok_or_else(badarg)?;
+    let rt = process.runtime;
     let caller_pid = process.self_pid().ok_or_else(badarg)?;
     let mut opts = TableOptions {
         name: name.as_atom().ok_or_else(badarg)?,
@@ -301,7 +301,7 @@ pub(crate) fn ets_give_away(
     new_owner: Term,
     gift: Term,
 ) -> Result<Term, VmError> {
-    let runtime = process.runtime.ok_or_else(badarg)?;
+    let runtime = process.runtime;
     let caller = direct_caller(process).ok_or_else(badarg)?;
     let caller_pid = ctx.pid();
     let group = ctx.esdp().no() - 1;
@@ -1631,9 +1631,7 @@ fn help_busy_table_at(
     own_list_insert: bool,
     group: usize,
 ) -> Result<(), VmError> {
-    let Some(rt) = process.runtime.as_ref() else {
-        return Ok(());
-    };
+    let rt = process.runtime;
     let tid = {
         let registry = rt.ets.read().unwrap();
         match resolve(&registry, target) {
@@ -1641,7 +1639,7 @@ fn help_busy_table_at(
             _ => return Ok(()),
         }
     };
-    let rt = process.runtime.ok_or_else(badarg)?;
+    let rt = process.runtime;
     let finished = {
         let registry = rt.ets.read().unwrap();
         let Ok(shared) = registry.shared(&tid) else {
@@ -1677,7 +1675,7 @@ pub(crate) fn ets_delete_1(
     ctx: &mut RunCtx<'_, Process>,
     target: Term,
 ) -> Result<Term, VmError> {
-    let rt = process.runtime.ok_or_else(badarg)?;
+    let rt = process.runtime;
     let caller = direct_caller(process).ok_or_else(badarg)?;
     let caller_pid = ctx.pid();
     let initial = process.heap.abi.fcalls.max(0) as isize;
@@ -1841,7 +1839,7 @@ fn ets_select(
     use select_chunk::{HashSelectContext, TreeSelectContext};
     let caller_pid = process.self_pid().ok_or_else(badarg)?;
     let caller = caller_pid.to_term().ok_or_else(badarg)?;
-    let rt = process.runtime.ok_or_else(badarg)?;
+    let rt = process.runtime;
     let items = if specification.is_none() {
         if end_of_table(target) {
             return Ok(Term::atom(arinsal_term::atoms::EOT));
@@ -1984,7 +1982,7 @@ fn db_select_hash(
         table.local_unfix_hash();
     }
     if fixed? {
-        let runtime = process.runtime.ok_or_else(badarg)?;
+        let runtime = process.runtime;
         let pid = process.self_pid().ok_or_else(badarg)?;
         let _ = runtime.publish_proc_flag(pid, arinsal_sched::proc_flags::USING_DB);
     }
@@ -2178,7 +2176,7 @@ pub(crate) fn ets_select_modify(
     } else {
         None
     };
-    let rt = process.runtime.ok_or_else(badarg)?;
+    let rt = process.runtime;
     let caller_pid = process.self_pid().ok_or_else(badarg)?;
     let caller = caller_pid.to_term().ok_or_else(badarg)?;
     let target = continuation_items.as_ref().map_or(target, |items| items[0]);
@@ -2549,7 +2547,8 @@ fn suspend_until_thr_prg(
     ctx: Option<&mut RunCtx<'_, crate::Process>>,
     pid: Pid,
 ) -> Result<(), VmError> {
-    let (Some(runtime), Some(ctx)) = (process.runtime, ctx) else {
+    let runtime = process.runtime;
+    let Some(ctx) = ctx else {
         return Err(needs_context());
     };
     let bin = MagicBin::with_erts_payload_size(
@@ -2603,7 +2602,7 @@ pub(crate) fn info_counters(
     caller_pid: Pid,
     args: &[Term],
 ) -> Result<Option<Term>, VmError> {
-    let rt = process.runtime.ok_or_else(badarg)?;
+    let rt = process.runtime;
     let am_memory = ETS_ATOMS.get("memory").copied();
     let key = match args {
         [snapshot, key] => {
@@ -2679,7 +2678,7 @@ pub(crate) fn info_counters(
                 _ => return Err(badarg()),
             }
         } else if let Some(work) = counters.try_begin_snapshot() {
-            let runtime = process.runtime.ok_or_else(needs_context)?;
+            let runtime = process.runtime;
             trap_with = Some(TrapKind::Snapshot(MagicBin::with_erts_payload_size(
                 DecentralizedReadSnapshotInfo {
                     later_op: ErtsThrPrgrLaterOp::new(),

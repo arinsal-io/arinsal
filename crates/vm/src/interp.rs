@@ -57,7 +57,9 @@ impl Vm {
         if args.len() > 1024 {
             return Err(VmError::Unsupported("more than 1024 arguments".into()));
         }
-        let mut process = Process::new();
+        let mut process = Process::new(
+            crate::erl_init::erts_runtime().expect("erl_init built the runtime before eval"),
+        );
         let frame = format!("{module}:{function}/{}", args.len());
         let bif_number = u8::try_from(args.len())
             .ok()

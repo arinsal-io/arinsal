@@ -1,4 +1,5 @@
 //! Runtime-wide node names, distribution entries, and node monitors.
+//! Port of erts/emulator/beam/erl_node_tables.c, OTP-29.1.1.
 
 pub(crate) mod raw;
 
@@ -51,6 +52,19 @@ pub(crate) struct NodeEntry {
     pub(crate) pending_out: VecDeque<ErtsDistOutputBuf>,
     /// `dep->mld`: the links and monitors of the current (pending or up) connection.
     pub(crate) mld: Option<std::sync::Arc<crate::monitor_link::MonLnkDist>>,
+}
+
+impl NodeEntry {
+    /// Take a connection id and create the link/monitor lists for an idle entry.
+    // Port of erts/emulator/beam/erl_node_tables.c (erts_set_dist_entry_pending), OTP-29.1.1.
+    pub(crate) fn set_pending(&mut self) {
+        debug_assert_eq!(self.state, ConnState::Idle);
+        self.connection_id = (self.connection_id + 1) & CON_ID_MASK;
+        self.state = ConnState::Pending;
+        self.connected = false;
+        self.dist = None;
+        self.mld = Some(new_mld(&self.name, self.connection_id));
+    }
 }
 
 /// One element of the dist table: a (potential) connection to a node, keyed by name.
@@ -133,6 +147,11 @@ impl DistEntryRef {
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
+
+    /// Whether this entry is the local node's `erts_this_dist_entry`.
+    pub(crate) fn is_this(&self) -> bool {
+        self.0 == arinsal_term::this_node_dist_entry_addr()
+    }
 }
 
 impl Clone for DistEntryRef {
@@ -199,9 +218,6 @@ pub(crate) struct DistState {
     pub(crate) busy: bool,
     pub(crate) suspended_senders: Vec<Pid>,
     pub(crate) flags: u64,
-    pub(crate) remote_pids: HashMap<(u32, u32, u32), Pid>,
-    /// Reverse map for local proxy pids created by [`Self::remote_pids`].
-    pub(crate) proxy_to_remote: HashMap<Pid, OwnedTerm>,
 }
 
 /// Reassembly state for an OTP `DIST_FRAG_HEADER` signal.
@@ -235,8 +251,6 @@ impl DistState {
             busy: false,
             suspended_senders: Vec::new(),
             flags,
-            remote_pids: HashMap::new(),
-            proxy_to_remote: HashMap::new(),
         }
     }
 }
@@ -438,7 +452,7 @@ pub(crate) fn dist_entry_name_text(sysname: arinsal_term::Atom) -> String {
 
 /// `erts_find_or_insert_dist_entry`: atom lookup, write-lock insertion on miss, then one ref.
 // Port of erts/emulator/beam/erl_node_tables.c (erts_find_or_insert_dist_entry), OTP-29.1.1.
-fn find_or_insert_dist_entry_atom(sysname: arinsal_term::Atom) -> DistEntryRef {
+pub(crate) fn find_or_insert_dist_entry_atom(sysname: arinsal_term::Atom) -> DistEntryRef {
     {
         let table = dist_table()
             .read()
@@ -651,6 +665,12 @@ pub(crate) fn find_dist_entry(sysname: &str) -> Option<DistEntryRef> {
     find_dist_entry_atom(arinsal_term::global_atoms().get(sysname)?)
 }
 
+/// `external_dist_entry(term)`, while the boxed term still holds its node reference.
+// Port of erts/emulator/beam/erl_term.h (external_dist_entry), OTP-29.1.1.
+pub(crate) fn external_dist_entry(term: Term) -> Option<DistEntryRef> {
+    raw::dist_entry_ref_from_addr(arinsal_term::raw::external_dist_entry_addr(term)?)
+}
+
 /// Atom-keyed snapshot of `erts_dist_table`; every returned entry owns one reference.
 pub(crate) fn dist_entries() -> Vec<(arinsal_term::Atom, DistEntryRef)> {
     dist_table_entries()
@@ -794,16 +814,8 @@ impl NodeTables {
         }
         let dep = self.find_or_insert(node)?;
         let mut entry = dep.lock();
-        match entry.state {
-            ConnState::Connected | ConnState::Exiting | ConnState::Pending => {}
-            ConnState::Idle => {
-                // Port of erl_node_tables.c:689 (erts_set_dist_entry_pending), OTP-29.1.1.
-                entry.connection_id = (entry.connection_id + 1) & CON_ID_MASK;
-                entry.state = ConnState::Pending;
-                entry.connected = false;
-                entry.dist = None;
-                entry.mld = Some(new_mld(&entry.name, entry.connection_id));
-            }
+        if entry.state == ConnState::Idle {
+            entry.set_pending();
         }
         Some((entry.connection_id, entry.entry_ref))
     }

@@ -17,7 +17,7 @@ pub extern "C" fn get_on_load_address(header: *mut ProcessHeader, module_raw: u6
         .as_atom()
         .and_then(|module| arinsal_term::global_atoms().text(module))
         .and_then(|module| {
-            runtime?.with_active_code(|_, tables| {
+            runtime.with_active_code(|_, tables| {
                 let id = tables.loaded.on_load(module)?;
                 let meta = tables.code_meta.get(id)?.as_ref()?;
                 meta.beamasm.as_ref()?.on_load_address()
@@ -568,7 +568,8 @@ pub extern "C" fn arinsal_beamasm_fun_resolver(
             // which calls the error handler; a process saving calls enters
             // `beam_save_calls_export`. The fragment passes the Export* in ARG1.
             let code_ix = registers.active_code_ix as usize;
-            let export = process.runtime.as_ref().and_then(|runtime| {
+            let export = {
+                let runtime = process.runtime;
                 runtime
                     .export_entry((entry.module(), entry.function(), entry.arity()), code_ix)
                     .or_else(|| {
@@ -578,7 +579,7 @@ pub extern "C" fn arinsal_beamasm_fun_resolver(
                             entry.arity(),
                         )))
                     })
-            });
+            };
             match export {
                 Some(export) if std::ptr::eq(export, entry) => export.address(code_ix),
                 _ => {
@@ -670,8 +671,7 @@ fn lookup_apply_export(
 ) -> Option<ApplyTarget> {
     process
         .runtime
-        .as_ref()
-        .and_then(|runtime| runtime.export_entry(mfa, code_ix))
+        .export_entry(mfa, code_ix)
         .map(|export| ApplyTarget {
             export: std::ptr::from_ref(export),
         })

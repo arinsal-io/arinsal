@@ -172,7 +172,7 @@ const BF_NODE_SIZE: usize = RB_NODE_SIZE + WORD;
 
 /// Port of `IS_SBC_BLK`, erts/emulator/beam/erl_alloc_util.h:424, OTP-29.1.1.
 #[inline(always)]
-const fn is_sbc_blk_hdr(bhdr: usize) -> bool {
+pub(crate) const fn is_sbc_blk_hdr(bhdr: usize) -> bool {
     (bhdr & SBC_BLK_HDR_FLG) == SBC_BLK_HDR_FLG
 }
 

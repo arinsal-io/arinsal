@@ -567,8 +567,7 @@ pub(crate) extern "C" fn maps_merge_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
     }
     if map_a.is_hashmap() {
         if map_b.is_hashmap() {
-            let merge = HashmapMergeContext::new(map_a, map_b, false);
-            return hashmap_merge(c_p, i, process, merge, None);
+            return hashmap_merge(c_p, i, process, [map_a, map_b], false, None);
         }
         if map_b.is_flatmap() {
             return map_merge_mixed(c_p, i, process, map_b, map_a, true);
@@ -594,10 +593,7 @@ fn map_merge_mixed(
     };
     match converted {
         Ok(None) => crate::native_hooks::raw(tree),
-        Ok(Some(res)) => {
-            let merge = HashmapMergeContext::new(res, tree, swap_args);
-            hashmap_merge(c_p, i, process, merge, None)
-        }
+        Ok(Some(res)) => hashmap_merge(c_p, i, process, [res, tree], swap_args, None),
         Err(_) => bif_system_limit(c_p),
     }
 }
@@ -614,7 +610,14 @@ pub(crate) extern "C" fn maps_merge_trap_1(c_p: *mut ProcessHeader, reg: *mut u6
         .with_magic_payload_mut::<MergeState, _>(|state| state.0.take())
         .flatten();
     match merge {
-        Some(merge) => hashmap_merge(c_p, i, process, merge, Some(state_mref)),
+        Some(merge) => hashmap_merge(
+            c_p,
+            i,
+            process,
+            [Term::NIL; 2],
+            false,
+            Some((merge, state_mref)),
+        ),
         None => bif_badarg(c_p),
     }
 }
@@ -628,15 +631,20 @@ fn hashmap_merge(
     c_p: *mut ProcessHeader,
     i: u64,
     process: &mut crate::Process,
-    mut merge: HashmapMergeContext,
-    trap_bin: Option<Term>,
+    maps: [Term; 2],
+    swap_args: bool,
+    context: Option<(HashmapMergeContext, Term)>,
 ) -> u64 {
+    let (mut merge, trap_bin) = match context {
+        Some((ctx, state_mref)) => (ctx, Some(state_mref)),
+        None => (HashmapMergeContext::default(), None),
+    };
     let factor = MAP_MERGE_LOOP_FACTOR;
     let initial_reds = (process.heap.abi.fcalls.max(0) as isize).saturating_mul(factor);
     let mut reds = initial_reds;
     let merged = {
         let mut heap = ProcessHeapHandle(&mut process.heap);
-        arinsal_maps::hashmap_merge(&mut merge, &mut reds, &mut heap)
+        arinsal_maps::hashmap_merge(maps, swap_args, &mut merge, &mut reds, &mut heap)
     };
     match merged {
         Some(value) => {

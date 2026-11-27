@@ -13,6 +13,8 @@ use std::sync::Arc;
 use arinsal_term::ExportEntry;
 use arinsal_term::{Atom, OP_CALL_ERROR_HANDLER, OP_I_GENERIC_BREAKPOINT, TRAMPOLINE_NONE};
 
+use crate::code_ix::erts_active_code_ix;
+
 type Mfa = (Atom, Atom, u32);
 
 /// `erts_find_export_entry`: the export of `mfa` in the export table of `code_ix`.
@@ -217,37 +219,43 @@ pub(crate) fn finish_after_on_load(
     }
 }
 
-/// Turns the global call breakpoint of `mfa` on or off and publishes `Export.is_bif_traced`,
-/// as a staged code change.
-// Port of erts/emulator/beam/erl_bif_trace.c:2690-2720 (erts_set_trace_pattern),
-// 2942-3005 (install_exp_breakpoints, uninstall_exp_breakpoints, clean_export_entries),
+// The global call breakpoint of an export is installed and removed in place in the active
+// code index, never as a staged code change: `trampoline` is written first, and the stages of
+// erts_finish_breakpointing, each after a code barrier, switch `addresses[active_code_ix]`.
+
+/// The export part of `erts_set_trace_pattern` turning global tracing on: the trampoline holds
+/// `op_i_generic_breakpoint` and the address it continues with, not yet entered.
+// Port of erts/emulator/beam/erl_bif_trace.c:2692-2706 (erts_set_trace_pattern), OTP-29.1.1.
+pub(crate) fn set_export_trace_breakpoint(ep: &ExportEntry) {
+    let ix = erts_active_code_ix();
+    if !is_export_trampoline_active(ep, ix) {
+        ep.set_trampoline_op(OP_I_GENERIC_BREAKPOINT);
+        ep.set_trampoline_address(ep.address(ix));
+    }
+}
+
+/// `install_exp_breakpoints`: calls through `ep` enter its trampoline.
+// Port of erts/emulator/beam/erl_bif_trace.c:2942-2958 (install_exp_breakpoints), OTP-29.1.1.
+pub(crate) fn install_exp_breakpoint(ep: &ExportEntry) {
+    activate_export_trampoline(ep, erts_active_code_ix());
+}
+
+/// `uninstall_exp_breakpoints`: an export no session traces globally (`traced` is false) calls
+/// its code again.
+// Port of erts/emulator/beam/erl_bif_trace.c:2961-2981 (uninstall_exp_breakpoints),
 // OTP-29.1.1.
-pub(crate) fn set_export_breakpoint(mfa: Mfa, enabled: bool, bif_traced: bool) {
-    let code = crate::code_ix::global();
-    let Some(ep) = active_export_entry(mfa) else {
-        return;
-    };
-    if has_export_breakpoint(ep) == enabled {
-        return;
+pub(crate) fn uninstall_exp_breakpoint(ep: &ExportEntry, traced: bool) {
+    let ix = erts_active_code_ix();
+    if !traced && is_export_trampoline_active(ep, ix) && has_export_breakpoint(ep) {
+        ep.set_address(ix, ep.trampoline_address());
     }
-    let staging = code.start_staging();
-    let ix = staging.ix();
-    if enabled {
-        if !is_export_trampoline_active(ep, ix) {
-            ep.set_trampoline_op(OP_I_GENERIC_BREAKPOINT);
-            ep.set_trampoline_address(ep.address(ix));
-        }
-        ep.set_bif_traced(bif_traced);
-        activate_export_trampoline(ep, ix);
-    } else {
-        ep.set_bif_traced(bif_traced);
-        if is_export_trampoline_active(ep, ix) && has_export_breakpoint(ep) {
-            ep.set_address(ix, ep.trampoline_address());
-        }
-        if !is_export_trampoline_active(ep, ix) && has_export_breakpoint(ep) {
-            ep.set_trampoline_op(TRAMPOLINE_NONE);
-            ep.set_trampoline_address(0);
-        }
+}
+
+/// `clean_export_entries`: forgets the breakpoint of a trampoline no call enters any more.
+// Port of erts/emulator/beam/erl_bif_trace.c:2983-3003 (clean_export_entries), OTP-29.1.1.
+pub(crate) fn clean_export_entry(ep: &ExportEntry) {
+    if !is_export_trampoline_active(ep, erts_active_code_ix()) && has_export_breakpoint(ep) {
+        ep.set_trampoline_op(TRAMPOLINE_NONE);
+        ep.set_trampoline_address(0);
     }
-    drop(staging);
 }

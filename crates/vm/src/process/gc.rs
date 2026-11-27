@@ -1,15 +1,5 @@
 use super::*;
 
-/// Scheduling state of a hibernating process; `apply(M, F, A)` waits in X0..X2.
-///
-/// g_proc_sched. Port of erts/emulator/beam/beam_common.c:1568 (`erts_hibernate`), OTP-29.1.1.
-pub(crate) struct HibernateCont {
-    /// The BIF has discarded the stack and the executor must leave the slice.
-    pub stop: bool,
-    /// elixir_loop1: `hibernate/0` resumes at its call site with the stack intact.
-    pub resume_in_place: bool,
-}
-
 /// Collect when a slice starts and the heap wants it.
 ///
 /// The caller has already drained the outer queue, so a message that woke this
@@ -37,69 +27,6 @@ pub(super) fn collect_on_schedule_in(process: &mut Process) -> bool {
     // `if (p->flags & (F_DIRTY_MAJOR_GC|F_DIRTY_MINOR_GC)) goto sched_out_proc;`: a delayed
     // collection leaves at once, before the process runs an instruction on this scheduler.
     process.heap.abi.fcalls <= 0 || process.heap.has_flag(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC)
-}
-
-// g_proc_sched
-pub(super) fn hibernate_resumes_in_place(process: &Process) -> bool {
-    process
-        .cold
-        .as_ref()
-        .and_then(|cold| cold.hibernate.as_ref())
-        .is_some_and(|cont| cont.resume_in_place)
-}
-
-/// `erts_hibernate`'s message check: fetch, and without messages collect and fetch again.
-/// Returns whether the message queue is still empty, so the process stops being active.
-// Port of erts/emulator/beam/beam_common.c:1584-1596 (erts_hibernate), OTP-29.1.1.
-pub(super) fn hibernate_fetch_collect(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-) -> Result<bool, VmError> {
-    process.fetch_signals(ctx);
-    if !process.inbox.is_empty() {
-        return Ok(false);
-    }
-    hibernate_collect(process);
-    process.fetch_signals(ctx);
-    // erts_hibernate: `if (!erts_proc_sig_fetch(c_p))` clear ERTS_PSFLG_ACTIVE, under the msgq
-    // lock senders enqueue under.
-    Ok(process.inbox.is_empty() && ctx.clear_active_unless_queued())
-}
-
-/// `hibernate/3` with no waiting messages: shrink the heap to the `apply(M, F, A)`
-/// arguments in X0..X2. Run after the BIF has unwound so no caller keeps stale terms.
-// Port of erts/emulator/beam/beam_common.c:1584-1592 (erts_hibernate), OTP-29.1.1.
-fn hibernate_collect(process: &mut Process) {
-    // hibernate/0 reaches erts_hibernate with arity 0: no X register is live and the
-    // stack stays a root. hibernate/3 keeps apply(M, F, A) in X0..X2.
-    let live = if hibernate_resumes_in_place(process) {
-        0
-    } else {
-        3
-    };
-    process.gc_live = live;
-    process.heap.abi.arity = live as u8;
-    if !process.heap.gc_enabled() {
-        return;
-    }
-    process.garbage_collect_hibernate(live);
-}
-
-// Port of erts/emulator/beam/beam_common.c:1568 (erts_hibernate), OTP-29.1.1: the parked
-// continuation is process state (`cold.hibernate`), read and cleared by the process itself.
-pub(super) fn hibernate_stopped(process: &mut Process) -> bool {
-    let Some(cont) = process
-        .cold
-        .as_mut()
-        .and_then(|cold| cold.hibernate.as_mut())
-    else {
-        return false;
-    };
-    if !cont.stop {
-        return false;
-    }
-    cont.stop = false;
-    true
 }
 
 impl Process {

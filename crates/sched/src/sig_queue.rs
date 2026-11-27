@@ -65,13 +65,17 @@ pub(crate) mod test_value {
     }
 }
 
+mod cont;
 mod msgq;
 mod raw;
+pub use cont::{SigCont, SigContRef, SigContToken};
 pub use msgq::{
     MessageQueueList, NextField, RECV_MARKER_TYPE_PRIO_Q_CONT, RECV_MARKER_TYPE_PRIO_Q_END,
     RECV_MARKER_TYPE_RECV, RECV_MARKER_TYPE_YIELD, RecvMarker, YieldAdjMsgQ,
 };
-pub(crate) use raw::HeldNode;
+
+/// A link to a node of a queue (`ErtsMessage *`).
+pub(crate) type NodePtr<T> = NonNull<SignalNode<T>>;
 
 /// A queue of signal nodes (`first`/`last` of `ErtsSignalInQueue` and of the private queues),
 /// with the count of its signals and of its non-message signals (erts tracks the latter with
@@ -79,8 +83,6 @@ pub(crate) use raw::HeldNode;
 #[repr(C)]
 pub struct SignalQueue<T: SignalHost> {
     first: Option<NonNull<SignalNode<T>>>,
-    /// `sig_qs.cont` of the process prefix once bound; null while this queue is standalone.
-    bound_first: *mut Option<NonNull<SignalNode<T>>>,
     last: Option<NonNull<SignalNode<T>>>,
     len: usize,
     non_messages: usize,
@@ -90,17 +92,10 @@ pub struct SignalQueue<T: SignalHost> {
 // SAFETY: the queue owns its nodes like a `Vec` owns its values.
 unsafe impl<T: SignalHost + Send> Send for SignalQueue<T> {}
 
-impl<T: SignalHost> SignalQueue<T> {
-    /// Byte offset of `first` (`sig_qs.cont` for the middle queue). The layout does not depend
-    /// on `T`.
-    pub const FIRST_OFFSET: usize = std::mem::offset_of!(SignalQueue<T>, first);
-}
-
 impl<T: SignalHost> Default for SignalQueue<T> {
     fn default() -> Self {
         Self {
             first: None,
-            bound_first: std::ptr::null_mut(),
             last: None,
             len: 0,
             non_messages: 0,
@@ -129,21 +124,12 @@ impl<T: SignalHost + std::fmt::Debug> std::fmt::Debug for SignalQueue<T> {
 }
 
 impl<T: SignalHost> SignalQueue<T> {
-    /// Bind `first` to `c_p->sig_qs.cont` in the process prefix.
-    pub fn bind(&mut self, qs: &mut arinsal_term::ErtsSignalPrivQueues) {
-        debug_assert!(
-            self.is_empty(),
-            "bind_erts_prefix only on an empty middle queue"
-        );
-        self.bound_first = std::ptr::addr_of_mut!(qs.cont).cast::<Option<NonNull<SignalNode<T>>>>();
-    }
-
     pub fn len(&self) -> usize {
         self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        raw::signal_queue_first(self).is_none()
+        self.first.is_none()
     }
 
     /// Non-message signals in the queue.
@@ -155,21 +141,21 @@ impl<T: SignalHost> SignalQueue<T> {
     /// half queued as the signal itself, which has no value to lend before it is taken out).
     pub fn front(&self) -> Option<&T> {
         // The queue owns its nodes; the borrow of the queue covers the node.
-        OwnedSignal::value_of(raw::signal_queue_first(self)?)
+        OwnedSignal::value_of(self.first?)
     }
 
     /// [`SignalQueue::front`], mutably.
     pub fn front_mut(&mut self) -> Option<&mut T> {
         // As in `front`, with the queue borrowed exclusively.
-        OwnedSignal::value_mut_of(raw::signal_queue_first(self)?)
+        OwnedSignal::value_mut_of(self.first?)
     }
 
     /// Unlink the first node.
     fn pop_front_node(&mut self) -> Option<NonNull<SignalNode<T>>> {
-        let first = raw::signal_queue_first_mut(self).take()?;
+        let first = self.first.take()?;
         // SAFETY: `first` is a node this queue owns.
         let next = unsafe { (*first.as_ptr()).next.take() };
-        *raw::signal_queue_first_mut(self) = next;
+        self.first = next;
         if next.is_none() {
             self.last = None;
         }
@@ -180,29 +166,39 @@ impl<T: SignalHost> SignalQueue<T> {
     /// Append the whole of `other`, leaving it empty (the splice of erts_proc_sig_fetch__ and
     /// enqueue_signals: `*last = first; last = other_last`).
     pub fn append(&mut self, other: &mut Self) {
-        let Some(other_first) = raw::signal_queue_first_mut(other).take() else {
+        let Some(other_first) = other.first.take() else {
             return;
         };
         match self.last {
             // SAFETY: `last` is a node this queue owns, and has no successor.
             Some(last) => unsafe { (*last.as_ptr()).next = Some(other_first) },
-            None => *raw::signal_queue_first_mut(self) = Some(other_first),
+            None => self.first = Some(other_first),
         }
         self.last = other.last.take();
         self.len += std::mem::take(&mut other.len);
         self.non_messages += std::mem::take(&mut other.non_messages);
     }
 
+    /// Take the whole chain out as its first and last node, leaving the queue empty (the
+    /// `sig_inq.first`/`sig_inq.last` pair erts_proc_sig_fetch__ splices).
+    pub(crate) fn take_chain(&mut self) -> Option<(NodePtr<T>, NodePtr<T>)> {
+        let first = self.first.take()?;
+        let last = self.last.take().expect("a nonempty queue has a last node");
+        self.len = 0;
+        self.non_messages = 0;
+        Some((first, last))
+    }
+
     pub fn iter(&self) -> Iter<'_, T> {
         Iter {
-            node: raw::signal_queue_first(self),
+            node: self.first,
             _queue: PhantomData,
         }
     }
 
     pub fn iter_mut(&mut self) -> IterMut<'_, T> {
         IterMut {
-            node: raw::signal_queue_first(self),
+            node: self.first,
             _queue: PhantomData,
         }
     }
@@ -216,17 +212,11 @@ impl<T: InSignal> SignalQueue<T> {
         match self.last {
             // SAFETY: `last` is a node this queue owns, and has no successor.
             Some(last) => unsafe { (*last.as_ptr()).next = Some(node) },
-            None => *raw::signal_queue_first_mut(self) = Some(node),
+            None => self.first = Some(node),
         }
         self.last = Some(node);
         self.len += 1;
         self.non_messages += usize::from(non_message);
-    }
-
-    /// Restore a delayed non-message signal at the front of the middle queue.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:367-382 (`save_delayed_nm_signal`), OTP-29.1.1.
-    pub fn push_front_node(&mut self, signal: OwnedSignal<T>) {
-        raw::push_front(self, signal);
     }
 
     /// Allocate a node for `value` and link it at the end.
